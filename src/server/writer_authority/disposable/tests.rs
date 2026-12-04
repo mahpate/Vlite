@@ -1595,6 +1595,64 @@ mod flow {
         enroll(authority).unwrap();
     }
 
+    /// S3's review of C1'' (ruling 6): a start whose reservation would push
+    /// the volume's capacity ledger past C1's bound refuses with 503
+    /// `writer_attempt_work_unavailable` (`capacity ledger full`), never 507:
+    /// growing the volume would not clear it, and no retry does. The refusal
+    /// comes before the attempt: nothing under the root changes, and the
+    /// ledger keeps its bytes.
+    #[test]
+    fn a_full_capacity_ledger_refuses_the_reservation_with_503() {
+        // C1's `MAX_LEDGER_BYTES`. Were it larger, the start below would
+        // reserve; were it smaller, the ledger written here would not read.
+        const LEDGER_BOUND: usize = 1024 * 1024;
+        let fixture = Fixture::transferred(DISPOSABLE, true);
+        // A restore that fails keeps its charge: a real record to copy.
+        image::queue_nonce([0xd8; 16]);
+        let staging = fixture.attempt(&hex(0xd8)).join("download");
+        inject::arm(&staging, Phase::DownloadWrite, 1).unwrap();
+        let error = fixture
+            .authority(BUDGET)
+            .prepare_image(&fixture.root)
+            .unwrap_err();
+        refused(&error, "writer_image_space_insufficient");
+        // Copies of it, of one byte and one inode each, until one more
+        // charge would pass the bound: the ledger still reads, and the next
+        // reservation's write cannot.
+        let path = fixture
+            .root
+            .join(image::capacity::CAPACITY_DIR)
+            .join("ledger.json");
+        let mut ledger = fixture.ledger();
+        let mut copy = ledger["reservations"][0].clone();
+        for field in ["bytes", "inodes", "peak_bytes", "peak_inodes"] {
+            copy[field] = json!(1);
+        }
+        let step = serde_json::to_vec(&copy).unwrap().len() + 1;
+        let count = (LEDGER_BOUND - serde_json::to_vec(&ledger).unwrap().len()) / step;
+        let reservations = ledger["reservations"].as_array_mut().unwrap();
+        for i in 0..count {
+            let mut charge = copy.clone();
+            charge["id"] = json!(format!("{i:032x}"));
+            reservations.push(charge);
+        }
+        let bytes = serde_json::to_vec(&ledger).unwrap();
+        assert!(bytes.len() <= LEDGER_BOUND && bytes.len() + step > LEDGER_BOUND);
+        std::fs::write(&path, &bytes).unwrap();
+        let before = tree(&fixture.root);
+
+        image::queue_nonce([0xd9; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_attempt_work_unavailable");
+        assert!(error.contains("capacity ledger full"), "{error}");
+        assert_eq!(WriterAuthority::refusal_line(&error)["status"], 503);
+        assert_eq!(tree(&fixture.root), before);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!fixture.attempt(&hex(0xd9)).exists());
+        assert!(authority.image_paths().is_none());
+    }
+
     /// S3's review of C1'' (4): a restored attempt whose release fails is not
     /// served and is quarantined, and the release is never retried: what the
     /// ledger holds stays as it is.
@@ -1620,6 +1678,46 @@ mod flow {
             "restored",
         );
         assert_eq!(std::fs::read(&ledger).unwrap(), b"{}");
+        assert!(authority.image_paths().is_none());
+        assert_eq!(fixture.puts(), 0);
+    }
+
+    /// S3's review of C1'' (ruling 5) and agent decision 28: a restore release
+    /// that finds its record gone (`Missing`) is an error, never success. The
+    /// restored attempt is not served: it is quarantined at `restored` with
+    /// 409 `writer_image_root_unverified`, because the ledger lost a record
+    /// this start created, and starting again would not clear that. Nothing
+    /// is written to the ledger after the record went.
+    #[test]
+    fn a_release_that_finds_its_record_gone_quarantines_the_restored_attempt() {
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let ledger = fixture
+            .root
+            .join(image::capacity::CAPACITY_DIR)
+            .join("ledger.json");
+        let edited = ledger.clone();
+        fixture.env.data.hook(Op::Get, "/objects/", move || {
+            let mut value: Value =
+                serde_json::from_slice(&std::fs::read(&edited).unwrap()).unwrap();
+            value["reservations"] = json!([]);
+            std::fs::write(&edited, serde_json::to_vec(&value).unwrap()).unwrap();
+        });
+        image::queue_nonce([0xda; 16]);
+        let mut authority = fixture.authority(BUDGET);
+        let error = authority.prepare_image(&fixture.root).unwrap_err();
+        refused(&error, "writer_image_root_unverified");
+        assert!(
+            error.contains("release") && error.contains("capacity reservation"),
+            "{error}"
+        );
+        quarantined(
+            &fixture.attempt(&hex(0xda)),
+            "writer_image_root_unverified",
+            "restored",
+        );
+        let ledger = fixture.ledger();
+        assert_eq!(ledger["reservations"], json!([]), "{ledger}");
+        assert_eq!(ledger["revision"], 2, "initialized, reserved, then nothing");
         assert!(authority.image_paths().is_none());
         assert_eq!(fixture.puts(), 0);
     }

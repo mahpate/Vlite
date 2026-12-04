@@ -147,6 +147,9 @@ pub(in crate::server) fn capacity_invalid(message: impl Into<String>) -> String 
 ///   cannot be measured while `measuring`, which fails closed.
 /// - Live charges admitted under another capacity file are 409
 ///   `writer_image_capacity_invalid`.
+/// - A full ledger, whose next write would pass C1's bound, is 503
+///   `writer_attempt_work_unavailable` (S3's review of C1'', ruling 6): no
+///   retry clears it, and growing the volume would not.
 /// - Ledger metadata or a volume identity that is missing, invalid, replaced
 ///   or unreadable is 409 `writer_image_root_unverified`: the volume's
 ///   lifetime cannot be proved.
@@ -163,6 +166,13 @@ pub(in crate::server) fn capacity_refusal(what: &str, error: &Unknown, measuring
         Unknown::Invalid("capacity file mismatch") => capacity_invalid(format!(
             "cannot {what}: the volume's live charges were admitted under another capacity file"
         )),
+        Unknown::Invalid("capacity ledger full") => refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer_attempt_work_unavailable",
+            format!(
+                "cannot {what}: the image volume's capacity ledger is full (capacity ledger full); no retry clears it"
+            ),
+        ),
         Unknown::Missing(reason) | Unknown::Invalid(reason) | Unknown::Unreadable(reason) => {
             root_unverified(format!(
                 "cannot {what}: the image volume's capacity ledger is unproven ({reason})"

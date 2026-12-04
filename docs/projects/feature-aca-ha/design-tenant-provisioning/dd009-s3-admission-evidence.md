@@ -15,7 +15,8 @@ makes that assertion obsolete. It is outside this brief's permitted
 and were killed with exit 101 and a failing test result, not compilation errors.
 
 **Resolved by S3 (2026-12-03):** that test now expects both attempt objects, and
-the full lib is green with both feature sets. See "Needed from S3", Resolution.
+the full lib is green with both feature sets on Windows. Batch 34's CI ran the
+all-features suite green on Linux. See "Needed from S3", Resolution.
 
 The adapter implements the actual E5 trait at
 `server::failover::operations::phase_two::lifecycle::suffix::driver::AdmissionPort`.
@@ -213,6 +214,17 @@ directories. No commit, push or branch switch was performed.
   - Full lib with `--features server`: 3500 passed, 0 failed, 10 ignored.
   - Full lib with `--features "server ha-fault-barriers"`: 3539 passed, 0 failed, 10 ignored.
   - `python tests/api_reference.py`: OK, 952 items, unchanged.
+  - Linux, from CI (recorded after landing, because the worker had no WSL):
+    batch 34's run 47201303233 at 58f63004, which contains d3706456 and
+    6c8d898b. Its step "Test full feature suite with Nextest on Linux and
+    macOS" (`cargo nextest run --locked --workspace --all-targets
+    --all-features`) passed in all four Linux jobs: ubuntu-latest and
+    ubuntu-24.04-arm, each on stable and 1.89.0. Both stable job logs
+    (144633005639 on x86-64, 144633082072 on arm64) read `6388 tests run:
+    6388 passed`, 104 skipped. In each, all 22
+    `server::writer_fence::admission_record::tests` pass, as do all 63
+    `server::writer_fence::` tests, including this one. The 1.89.0 logs were
+    not inspected.
 - **Mutants.** None new: the change is test-only. The 26 producer mutants above
   stand, and this test is now one of their observers.
 - **Review of the producer diff** (S3, the design's author): no findings. The

@@ -2,6 +2,7 @@
 param([switch]$Mutants, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-log-channel.ps1')
+. (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
     $script:Checks++
@@ -48,32 +49,31 @@ $script:NotBefore = [DateTime]::new(2026, 12, 3, 10, 0, 0, [DateTimeKind]::Utc).
 $script:PollStart = [DateTime]::new(2026, 12, 3, 10, 6, 29, [DateTimeKind]::Utc).AddMilliseconds(500)
 
 # The pinned request texts, written out by hand.
-$script:BindingQuery = "ContainerAppConsoleLogs_CL | where ContainerJobName_s == 'vha-s8-0123456789ab-drv-binding'" +
-    " | where ContainerGroupName_s startswith_cs 'vha-s8-0123456789ab-drv-binding-k3x9q2a-'" +
-    " | where Log_s startswith_cs 'vlite.dd009-product-binding/1 ' or Log_s startswith_cs 'vlite.dd009-seed-authorization/1 '" +
-    " or Log_s startswith_cs 'vlite.dd009-seed-intent/1 ' or Log_s startswith_cs 'vlite.dd009-seed-receipt/1 '" +
-    ' | project TimeGenerated, ContainerJobName_s, ContainerGroupName_s, Log_s | order by TimeGenerated asc, ContainerGroupName_s asc, Log_s asc'
-$script:StageQuery = "ContainerAppConsoleLogs_CL | where ContainerJobName_s == 'vha-s8-0123456789ab-drv-stage'" +
-    " | where ContainerGroupName_s startswith_cs 'vha-s8-0123456789ab-drv-stage-p4w8r1c-' | where Log_s startswith_cs 'vlite.dd009-c4-stage/1 '" +
-    ' | project TimeGenerated, ContainerJobName_s, ContainerGroupName_s, Log_s | order by TimeGenerated asc, ContainerGroupName_s asc, Log_s asc'
+$script:EnvironmentLiteral = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.App/managedEnvironments/vlite-ha-qual-env-20261128'
+Assert ($script:VLiteS8EnvironmentId -ceq $script:EnvironmentLiteral) 'the query is scoped to the pinned qual environment'
+$script:BindingQuery = "ContainerAppConsoleLogs | where _ResourceId =~ '$script:EnvironmentLiteral' | where JobName == 'vha-s8-0123456789ab-drv-binding'" +
+    " | where ContainerGroupName startswith_cs 'vha-s8-0123456789ab-drv-binding-k3x9q2a-'" +
+    " | where Log startswith_cs 'vlite.dd009-product-binding/1 ' or Log startswith_cs 'vlite.dd009-seed-authorization/1 '" +
+    " or Log startswith_cs 'vlite.dd009-seed-intent/1 ' or Log startswith_cs 'vlite.dd009-seed-receipt/1 '" +
+    ' | project TimeGenerated, JobName, ContainerGroupName, Log, _ResourceId, IngestedTime = ingestion_time() | order by TimeGenerated asc, ContainerGroupName asc, Log asc'
+$script:StageQuery = "ContainerAppConsoleLogs | where _ResourceId =~ '$script:EnvironmentLiteral' | where JobName == 'vha-s8-0123456789ab-drv-stage'" +
+    " | where ContainerGroupName startswith_cs 'vha-s8-0123456789ab-drv-stage-p4w8r1c-' | where Log startswith_cs 'vlite.dd009-c4-stage/1 '" +
+    ' | project TimeGenerated, JobName, ContainerGroupName, Log, _ResourceId, IngestedTime = ingestion_time() | order by TimeGenerated asc, ContainerGroupName asc, Log asc'
 # The first GET of a campaign-binding read: NotBefore 10:00:00.9 less 300 s, rounded down, to the poll at 10:06:29.5, rounded up.
-$script:BindingUrl = 'https://api.loganalytics.io/v1/workspaces/5c0b6a3e-8f1d-4e2a-9b7c-0d1e2f3a4b5c/query?query=ContainerAppConsole' +
-    'Logs_CL%20%7C%20where%20ContainerJobName_s%20%3D%3D%20%27vha-s8-0123456789ab-drv-binding%27%20%7C%20where%20Co' +
-    'ntainerGroupName_s%20startswith_cs%20%27vha-s8-0123456789ab-drv-binding-k3x9q2a-%27%20%7C%20where%20Log_s%20st' +
-    'artswith_cs%20%27vlite.dd009-product-binding%2F1%20%27%20or%20Log_s%20startswith_cs%20%27vlite.dd009-seed-auth' +
-    'orization%2F1%20%27%20or%20Log_s%20startswith_cs%20%27vlite.dd009-seed-intent%2F1%20%27%20or%20Log_s%20startsw' +
-    'ith_cs%20%27vlite.dd009-seed-receipt%2F1%20%27%20%7C%20project%20TimeGenerated%2C%20ContainerJobName_s%2C%20Co' +
-    'ntainerGroupName_s%2C%20Log_s%20%7C%20order%20by%20TimeGenerated%20asc%2C%20ContainerGroupName_s%20asc%2C%20Lo' +
-    'g_s%20asc&timespan=2026-12-03T09%3A55%3A00Z%2F2026-12-03T10%3A06%3A30Z'
-$script:AccessQuery = 'ContainerAppConsoleLogs_CL | take 0'
-$script:AccessUrl = 'https://api.loganalytics.io/v1/workspaces/5c0b6a3e-8f1d-4e2a-9b7c-0d1e2f3a4b5c/query?query=ContainerAppConsoleLogs_CL%20%7C%20take%200&timespan=PT1H'
+$script:BindingUrl = "https://api.loganalytics.io/v1/workspaces/$script:Workspace/query?query=" +
+    [Uri]::EscapeDataString($script:BindingQuery).Replace("'", '%27').Replace('(', '%28').Replace(')', '%29') +
+    '&timespan=2026-12-03T09%3A55%3A00Z%2F2026-12-03T10%3A06%3A30Z'
+$script:AccessQuery = 'ContainerAppConsoleLogs | take 0'
+$script:AccessUrl = 'https://api.loganalytics.io/v1/workspaces/5c0b6a3e-8f1d-4e2a-9b7c-0d1e2f3a4b5c/query?query=ContainerAppConsoleLogs%20%7C%20take%200&timespan=PT1H'
 $script:AccessRefusal = "s8_log_refused: the run actor cannot query the environment's Log Analytics workspace; phase 2 does not start (no grant is ever created for it)"
 
 # Query API 200 bodies (Query - Get), in the documented member order.
-$script:Columns = '[{"name":"TimeGenerated","type":"datetime"},{"name":"ContainerJobName_s","type":"string"},' +
-    '{"name":"ContainerGroupName_s","type":"string"},{"name":"Log_s","type":"string"}]'
-function New-Row([string]$Line, [string]$Replica = $script:Replica, [string]$Job = $script:Job, [string]$Time = '2026-12-03T10:00:05.1000000Z') {
-    return @{ Time = $Time; Job = $Job; Replica = $Replica; Line = $Line }
+$script:Columns = '[{"name":"TimeGenerated","type":"datetime"},{"name":"JobName","type":"string"},' +
+    '{"name":"ContainerGroupName","type":"string"},{"name":"Log","type":"string"},' +
+    '{"name":"_ResourceId","type":"string"},{"name":"IngestedTime","type":"datetime"}]'
+function New-Row([string]$Line, [string]$Replica = $script:Replica, [string]$Job = $script:Job, [string]$Time = '2026-12-03T10:00:05.1000000Z',
+    [string]$Environment = $script:VLiteS8EnvironmentId.ToLowerInvariant(), [string]$Ingested = '2026-12-03T10:04:05.1000000Z') {
+    return @{ Time = $Time; Job = $Job; Replica = $Replica; Line = $Line; Environment = $Environment; Ingested = $Ingested }
 }
 function New-StageRow([string]$Line, [string]$Replica = $script:StageReplica, [string]$Job = $script:StageJob) {
     return (New-Row $Line $Replica $Job '2026-12-03T10:00:07.2000000Z')
@@ -81,7 +81,7 @@ function New-StageRow([string]$Line, [string]$Replica = $script:StageReplica, [s
 function New-Bytes([string]$Text) { return ,([Text.UTF8Encoding]::new($false).GetBytes($Text)) }
 function New-Json($Rows, [string]$Columns = $script:Columns) {
     $cells = @(foreach ($row in @($Rows)) {
-        '[' + (@(foreach ($cell in @($row.Time, $row.Job, $row.Replica, $row.Line)) { ConvertTo-VLiteS8JsonString $cell }) -join ',') + ']'
+        '[' + (@(foreach ($cell in @($row.Time, $row.Job, $row.Replica, $row.Line, $row.Environment, $row.Ingested)) { ConvertTo-VLiteS8JsonString $cell }) -join ',') + ']'
     })
     return '{"tables":[{"name":"PrimaryResult","columns":' + $Columns + ',"rows":[' + ($cells -join ',') + ']}]}'
 }
@@ -91,10 +91,10 @@ function New-Response($Rows = @(), [int]$Status = 200, $Body = $null, [switch]$N
     if ($NoResponse) { $Throw = 'fixture: no response' }
     return @{ Status = $Status; Body = [byte[]]$Body; Throw = $Throw }
 }
-# The table's columns as `ContainerAppConsoleLogs_CL | take 0` would list them.
-$script:TableColumns = @(@('TenantId', 'string'), @('SourceSystem', 'string'), @('TimeGenerated', 'datetime'), @('ContainerAppName_s', 'string'),
-    @('ContainerGroupId_g', 'guid'), @('ContainerGroupName_s', 'string'), @('ContainerJobName_s', 'string'), @('ContainerName_s', 'string'),
-    @('EnvironmentName_s', 'string'), @('Log_s', 'string'), @('RevisionName_s', 'string'), @('Stream_s', 'string'), @('_timestamp_d', 'real'),
+# The resource-specific table's schema, independently pinned by the fake.
+$script:TableColumns = @(@('TenantId', 'string'), @('TimeGenerated', 'datetime'), @('ContainerAppName', 'string'),
+    @('ContainerGroupName', 'string'), @('JobName', 'string'), @('ContainerName', 'string'),
+    @('Log', 'string'), @('RevisionName', 'string'), @('Stream', 'string'),
     @('Type', 'string'), @('_ResourceId', 'string'))
 function New-SchemaBody($Columns = $script:TableColumns, [string]$Rows = '') {
     $json = @(foreach ($column in $Columns) { '{"name":' + (ConvertTo-VLiteS8JsonString $column[0]) + ',"type":' + (ConvertTo-VLiteS8JsonString $column[1]) + '}' })
@@ -174,6 +174,32 @@ function Test-Access($Responses) {
     return $fixture
 }
 
+# A resource-specific service has no legacy job rows. Against the old query this spends the
+# full bound Pending; it must find the row on its first GET instead.
+$resourceSend = {
+    param($Url)
+    $query = [Uri]::UnescapeDataString(($Url -split 'query=')[1].Split('&')[0])
+    $cells = ''
+    if ($query.StartsWith('ContainerAppConsoleLogs | where _ResourceId =~ ', [StringComparison]::Ordinal)) {
+        $cells = '[' + (@(@('2026-12-03T10:00:07.2000000Z', $script:StageJob, $script:StageReplica,
+            $script:GoldenStage, $script:VLiteS8EnvironmentId.ToLowerInvariant(), '2026-12-03T10:04:07.2000000Z') |
+            ForEach-Object { ConvertTo-VLiteS8JsonString $_ }) -join ',') + ']'
+    }
+    $columns = '[{"name":"TimeGenerated","type":"datetime"},{"name":"JobName","type":"string"},' +
+        '{"name":"ContainerGroupName","type":"string"},{"name":"Log","type":"string"},' +
+        '{"name":"_ResourceId","type":"string"},{"name":"IngestedTime","type":"datetime"}]'
+    # The legacy table exists too, but contains no rows for this environment's jobs.
+    if ($query.StartsWith('ContainerAppConsoleLogs_CL ', [StringComparison]::Ordinal)) {
+        $columns = '[{"name":"TimeGenerated","type":"datetime"},{"name":"ContainerJobName_s","type":"string"},' +
+            '{"name":"ContainerGroupName_s","type":"string"},{"name":"Log_s","type":"string"}]'
+    }
+    return @{ StatusCode = 200; Body = (New-Bytes ('{"tables":[{"name":"PrimaryResult","columns":' + $columns + ',"rows":[' + $cells + ']}]}')) }
+}
+$resourceFixture = New-Fixture @((New-Response))
+$resourceFixture.Channel.Send = $resourceSend
+$resourceResult = Read-Stage $resourceFixture
+Assert ($resourceResult.status -ceq 'Found' -and $resourceResult.attempts -eq 1) "resource-specific fake: expected Found in 1, got $($resourceResult.status) in $($resourceResult.attempts)"
+
 # The exact KQL text and GET URL, byte for byte (the same literals on both shells).
 Assert ((Get-VLiteS8LogQuery $script:Job $script:Execution $script:BindingMarkers) -ceq $script:BindingQuery) 'campaign-binding query text is pinned'
 Assert ((Get-VLiteS8LogQuery $script:StageJob $script:StageExecution @($script:StageMarker)) -ceq $script:StageQuery) 'transfer-stage query text is pinned'
@@ -185,7 +211,7 @@ Assert ((Assert-VLiteS8LogUrl $script:BindingUrl).AbsoluteUri -ceq $script:Bindi
 $longJob = 'v' + ('a' * 30) + 'b'
 $longMarkers = @(1..8 | ForEach-Object { 'vlite.' + ('m' * 63) + $_ + '/9999' })
 $longest = Get-VLiteS8LogUrl $script:Workspace (Get-VLiteS8LogQuery $longJob "$longJob-$('c' * 16)" $longMarkers) (Get-VLiteS8LogTimespan $script:NotBefore $script:PollStart)
-Assert ($longest.Length -eq 1511 -and $longest.Length -le $script:VLiteS8LogMaxUrl) 'the longest URL is 1511 characters, within the GET bound'
+Assert ($longest.Length -eq 1744 -and $longest.Length -le $script:VLiteS8LogMaxUrl) 'the longest output URL is 1744 characters, within the GET bound'
 Assert ((Assert-VLiteS8LogUrl $longest).AbsoluteUri -ceq $longest) 'the gate admits the longest URL'
 $c4 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 's8-c4-evidence.test.ps1'))
 foreach ($golden in @($script:GoldenProduct, $script:GoldenSeedIntent, $script:GoldenSeedReceipt, $script:GoldenStage)) {
@@ -276,9 +302,9 @@ foreach ($body in @((New-Bytes '{"tables":['), (New-Bytes '{}'), (New-Bytes '{"t
         (New-Bytes ('{"tables":[{"name":"PrimaryResult","columns":' + $script:Columns + ',"rows":[["2026-12-03T10:00:07Z",' + $cell + ',null]]}]}')),
         (New-Bytes ('{"tables":[{"name":"PrimaryResult","columns":' + $script:Columns + ',"rows":[["2026-12-03T10:00:07Z",' + $cell + ',5]]}]}')),
         (New-Bytes ('{"tables":[{"name":"PrimaryResult","columns":' + $script:Columns + ',"rows":[[null,' + $cell + ',"x"]]}]}')),
-        (New-Bytes $good.Replace('"name":"Log_s"', '"name":"Message"')), (New-Bytes $good.Replace(',{"name":"Log_s","type":"string"}', '')),
-        (New-Bytes $good.Replace('"name":"ContainerJobName_s"', '"name":"ContainerGroupName_s"').Replace('"name":"ContainerGroupName_s","type":"string"},{"name":"Log_s"', '"name":"ContainerJobName_s","type":"string"},{"name":"Log_s"')),
-        (New-Bytes $good.Replace('"type":"datetime"', '"type":"string"')), (New-Bytes $good.Replace('{"name":"Log_s","type":"string"}', '{"name":"Log_s","type":"string","x":1}')),
+        (New-Bytes $good.Replace('"name":"Log"', '"name":"Message"')), (New-Bytes $good.Replace(',{"name":"Log","type":"string"}', '')),
+        (New-Bytes $good.Replace('"name":"JobName"', '"name":"ContainerGroupName"').Replace('"name":"ContainerGroupName","type":"string"},{"name":"Log"', '"name":"JobName","type":"string"},{"name":"Log"')),
+        (New-Bytes $good.Replace('"type":"datetime"', '"type":"string"')), (New-Bytes $good.Replace('{"name":"Log","type":"string"}', '{"name":"Log","type":"string","x":1}')),
         ([byte[]](@(0xEF, 0xBB, 0xBF) + [byte[]](New-Bytes $good))), $invalid)) {
     Assert-ReadRefuses @((New-Response -Body $body)) 'response' 'a malformed response'
 }
@@ -387,7 +413,7 @@ foreach ($token in $tokens) {
 }
 $code = [string]::new($chars)
 Assert ($errors.Count -eq 0 -and $code -notmatch 'post') 'no POST outside comments'
-Assert ($code -notmatch 'getAuthToken|monitor|management\.azure|Invoke-RestMethod|Invoke-WebRequest|HttpMethod\]::new') 'no ARM, log stream or other client outside comments'
+Assert ($code -notmatch 'getAuthToken|management\.azure|Invoke-RestMethod|Invoke-WebRequest|HttpMethod\]::new') 'no log stream or other HTTP client outside comments'
 $methods = @([regex]::Matches($code, 'HttpMethod\]::(\w+)') | ForEach-Object { $_.Groups[1].Value })
 Assert ($methods.Count -eq 1 -and $methods[0] -ceq 'Get') 'the one HTTP method is GET'
 foreach ($name in @('s8-log-channel.ps1', 's8-log-channel.test.ps1')) {
@@ -421,12 +447,16 @@ foreach ($plan in @(@((New-Response -Status 503 -Body $unavailable), (New-Respon
 $refusals = @{}
 foreach ($status in @(403, 401, 404, 400, 409, 204, 301)) { $refusals["HTTP $status"] = @((New-Response -Status $status -Body $tokenBody)) }
 $refusals['HTTP 204 with the schema'] = @((New-Response -Status 204 -Body $schema))
-foreach ($name in @('TimeGenerated', 'ContainerJobName_s', 'ContainerGroupName_s', 'Log_s')) {
+foreach ($name in @('TimeGenerated', 'JobName', 'ContainerGroupName', 'Log', '_ResourceId')) {
     $refusals["no $name"] = @((New-Response -Body (New-SchemaBody @($script:TableColumns | Where-Object { $_[0] -cne $name }))))
+    $duplicates = @($script:TableColumns) + @(,@($name, 'string'))
+    $retyped = @($script:TableColumns | ForEach-Object { if ($_[0] -ceq $name) { ,@($name, 'long') } else { ,$_ } })
+    $refusals["duplicate $name"] = @((New-Response -Body (New-SchemaBody $duplicates)))
+    $refusals["retyped $name"] = @((New-Response -Body (New-SchemaBody $retyped)))
 }
-$refusals['log_s spelled lowercase'] = @((New-Response -Body (New-SchemaBody @($script:TableColumns | ForEach-Object { if ($_[0] -ceq 'Log_s') { ,@('log_s', 'string') } else { ,$_ } }))))
+$refusals['Log spelled lowercase'] = @((New-Response -Body (New-SchemaBody @($script:TableColumns | ForEach-Object { if ($_[0] -ceq 'Log') { ,@('log', 'string') } else { ,$_ } }))))
 $refusals['TimeGenerated as a string'] = @((New-Response -Body (New-SchemaBody @($script:TableColumns | ForEach-Object { if ($_[0] -ceq 'TimeGenerated') { ,@('TimeGenerated', 'string') } else { ,$_ } }))))
-$refusals['Log_s twice'] = @((New-Response -Body (New-SchemaBody (@($script:TableColumns) + @(,@('Log_s', 'string'))))))
+$refusals['extra legacy table'] = @((New-Response -Body (New-Bytes ([Text.Encoding]::UTF8.GetString($schema).Replace(']}]}', ']},{"name":"ContainerAppConsoleLogs_CL","columns":[],"rows":[]}]}')))))
 $refusals['a row from take 0'] = @((New-Response -Body (New-SchemaBody $script:TableColumns '["x"]')))
 $refusals['a PartialError member'] = @((New-Response -Body (New-Bytes ([Text.Encoding]::ASCII.GetString($schema).TrimEnd('}') + ',"error":{"code":"PartialError"}}'))))
 $refusals['not JSON'] = @((New-Response -Body (New-Bytes 'denied')))
@@ -446,16 +476,317 @@ Refuses { Test-VLiteS8LogQueryAccess 'channel' $f.Retention } 'channel'
 Refuses { Test-VLiteS8LogQueryAccess $f.Channel $null } 'retention'
 Assert ($f.Send.State.Urls.Count -eq 0) 'malformed preflight inputs refuse before any request'
 
+function Test-LogSchemaDrift([string]$Text) {
+    return $Text -cnotmatch '_CL|_s'
+}
+Assert (Test-LogSchemaDrift $source) 'channel and witness reader must have no legacy table or suffixed columns, even in comments'
+foreach ($legacy in @('ContainerAppConsoleLogs_CL', 'JobName_s', 'ContainerGroupName_s', 'Log_s', 'RevisionName_s')) {
+    Assert (-not (Test-LogSchemaDrift ($source + "`n# $legacy"))) "the source drift guard detects $legacy"
+}
+
+# Exact scope is independently checked on the response as well as in KQL.
+$foreignRow = New-Row $script:GoldenStage $script:StageReplica $script:StageJob -Environment '/subscriptions/other'
+Assert-ReadRefuses @((New-Response @($foreignRow))) 'foreign' 'another environment'
+$delayRow = New-Row $script:GoldenStage $script:StageReplica $script:StageJob -Time '2026-12-03T10:00:00Z' -Ingested '2026-12-03T10:03:50Z'
+$delayResult = Read-Stage (New-Fixture @((New-Response @($delayRow))))
+Assert ($delayResult.delaySeconds[$script:StageMarker] -eq 230 -and $delayResult.maxDelaySeconds -eq 230) 'the measured ingestion delay is retained per line and at step level'
+$negativeRow = New-Row $script:GoldenStage $script:StageReplica $script:StageJob -Time '2026-12-03T10:00:00Z' -Ingested '2026-12-03T09:55:00Z'
+$negativeResult = Read-Stage (New-Fixture @((New-Response @($negativeRow))))
+Assert ($negativeResult.delaySeconds[$script:StageMarker] -eq -300 -and $negativeResult.maxDelaySeconds -eq -300) 'negative delay within pinned skew is retained, never clamped'
+$negativeRow.Ingested = '2026-12-03T09:54:59Z'
+Assert-ReadRefuses @((New-Response @($negativeRow))) 'delay' 'negative delay beyond skew'
+foreach ($badTime in @('', 'yesterday', '2026-02-31T10:00:00Z', '2026-12-03T10:00:00+01:00')) {
+    $delayRow.Ingested = $badTime
+    Assert-ReadRefuses @((New-Response @($delayRow))) 'response' 'invalid ingestion timestamp'
+}
+$multi = @((New-Row $script:BindingLines[0] -Ingested '2026-12-03T10:03:05.1000000Z'),
+    (New-Row $script:BindingLines[1]), (New-Row $script:BindingLines[2]), (New-Row $script:BindingLines[3]))
+$multiResult = Read-Binding (New-Fixture @((New-Response $multi)))
+Assert ($multiResult.delaySeconds.Count -eq 4 -and $multiResult.delaySeconds[$script:BindingMarkers[0]] -eq 180 -and
+    $multiResult.delaySeconds[$script:BindingMarkers[1]] -eq 240 -and $multiResult.maxDelaySeconds -eq 240) 'each line keeps its own delay and the step keeps the maximum'
+$pendingDelay = Read-Binding (New-Fixture @((New-Response @($multi[0])), (New-Response)))
+Assert ($pendingDelay.status -ceq 'Pending' -and $pendingDelay.lines.Count -eq 0 -and
+    $pendingDelay.delaySeconds[$script:BindingMarkers[0]] -eq 180) 'Pending retains observed delays without returning partial marker lines'
+
+# The preflight makes exactly these two injected GETs, with no transport or write authority.
+$script:ArmPaths = @("$($script:EnvironmentLiteral)?api-version=2024-03-01",
+    "$script:EnvironmentLiteral/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview")
+Assert (((Get-VLiteS8LogPreflightRequests) -join '|') -ceq ($script:ArmPaths -join '|')) 'the two ARM request paths and versions are pinned'
+$script:WorkspaceArmId = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.OperationalInsights/workspaces/workspace-vlitehatest202611267IQS'
+$script:EnvironmentJson = '{"properties":{"appLogsConfiguration":{"destination":"azure-monitor","logAnalyticsConfiguration":null}}}'
+$script:DiagnosticsJson = '{"value":[{"name":"vlite-ha-qual-env-20261128","properties":{"workspaceId":"' + $script:WorkspaceArmId +
+    '","logs":[{"category":"ContainerAppConsoleLogs","enabled":true}]}}]}'
+function New-ArmRead([string]$Json, [int]$Status = 200) { return @{ status = $Status; bytes = (New-Bytes $Json) } }
+function Test-FullPreflight($EnvironmentRead = (New-ArmRead $script:EnvironmentJson), $DiagnosticRead = (New-ArmRead $script:DiagnosticsJson)) {
+    $fixture = New-Fixture @((New-Response -Body (New-SchemaBody)))
+    $state = @{ Paths = [Collections.Generic.List[string]]::new(); Responses = @($EnvironmentRead, $DiagnosticRead) }
+    $paths = $script:ArmPaths
+    $get = {
+        param($Path)
+        $state.Paths.Add($Path)
+        if ($Path -cne $paths[$state.Paths.Count - 1]) { throw 'fixture: unexpected ARM path' }
+        return $state.Responses[$state.Paths.Count - 1]
+    }.GetNewClosure()
+    $fixture.Arm = $state
+    $fixture.Message = Get-Message { $fixture.Result = Test-VLiteS8LogPreflight $fixture.Channel $fixture.Retention $get }
+    return $fixture
+}
+$full = Test-FullPreflight
+Assert ($full.Message -ceq '' -and $full.Result.reads.Count -eq 2 -and $full.Send.State.Urls.Count -eq 1) 'whole preflight passes with exactly two ARM reads and a schema query'
+for ($i = 0; $i -lt 2; $i++) {
+    $read = $full.Result.reads[$i]
+    Assert ($read.method -ceq 'GET' -and $read.request -ceq $script:ArmPaths[$i] -and $read.status -eq 200 -and
+        $read.responseSha256 -ceq (Get-VLiteS8Sha256 $full.Arm.Responses[$i].bytes)) 'each ARM read retains the exact request, status and response SHA-256'
+}
+Assert ($full.Result.reads[0].decidingFields.destination -ceq 'azure-monitor' -and
+    $null -eq $full.Result.reads[0].decidingFields.logAnalyticsConfiguration -and
+    $full.Result.reads[1].decidingFields.workspaceId -ceq $script:WorkspaceArmId -and
+    $full.Result.reads[1].decidingFields.category -ceq 'ContainerAppConsoleLogs' -and
+    $full.Result.reads[1].decidingFields.enabled -eq $true -and $full.Result.reads[1].decidingFields.settingCount -eq 1) 'ARM deciding fields are recorded'
+$caseMatch = Test-FullPreflight -DiagnosticRead (New-ArmRead $script:DiagnosticsJson.Replace($script:WorkspaceArmId, $script:WorkspaceArmId.ToUpperInvariant()))
+Assert ($caseMatch.Message -ceq '') 'original workspace ARM ID match is case-insensitive'
+foreach ($badEnvironment in @(
+        $script:EnvironmentJson.Replace('azure-monitor', 'log-analytics'),
+        $script:EnvironmentJson.Replace('azure-monitor', 'Azure-Monitor'),
+        $script:EnvironmentJson.Replace('null', '{}'),
+        $script:EnvironmentJson.Replace(',"logAnalyticsConfiguration":null', ''),
+        '{}', '[]', '{', '{"properties":null}')) {
+    $full = Test-FullPreflight (New-ArmRead $badEnvironment)
+    Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 1 -and $full.Send.State.Urls.Count -eq 0) 'invalid environment refuses exactly before diagnostics or schema query'
+}
+$settingJson = $script:DiagnosticsJson.Substring(10, $script:DiagnosticsJson.Length - 12)
+foreach ($badDiagnostics in @(
+        '{"value":[]}', ('{"value":[' + $settingJson + ',' + $settingJson + ']}'),
+        $script:DiagnosticsJson.Replace($script:WorkspaceArmId, "$script:WorkspaceArmId-other"),
+        $script:DiagnosticsJson.Replace('"enabled":true', '"enabled":false'),
+        $script:DiagnosticsJson.Replace('"enabled":true', '"enabled":"true"'),
+        $script:DiagnosticsJson.Replace('ContainerAppConsoleLogs', 'ContainerAppSystemLogs'),
+        $script:DiagnosticsJson.Replace('"logs":[{"category":"ContainerAppConsoleLogs","enabled":true}]', '"logs":[]'),
+        $script:DiagnosticsJson.Replace(']}', '],"nextLink":"https://unexpected"}'),
+        '{}', '[]', '{')) {
+    $full = Test-FullPreflight -DiagnosticRead (New-ArmRead $badDiagnostics)
+    Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 2 -and $full.Send.State.Urls.Count -eq 0) 'invalid diagnostic settings refuse exactly before the schema query'
+}
+foreach ($badRead in @((New-ArmRead $script:EnvironmentJson 403), (New-ArmRead $script:EnvironmentJson 500),
+        @{ status = '200'; bytes = (New-Bytes '{}') }, @{ status = 200; bytes = '{}' }, $null)) {
+    $full = Test-FullPreflight $badRead
+    Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 1) 'environment read failures refuse with the pinned message'
+    $full = Test-FullPreflight -DiagnosticRead $badRead
+    Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 2) 'diagnostic read failures refuse with the pinned message'
+}
+$fullFixture = New-Fixture @((New-Response -Body (New-SchemaBody)))
+Assert ((Get-Message { Test-VLiteS8LogPreflight $fullFixture.Channel $fullFixture.Retention { throw 'sensitive body' } }) -ceq $script:AccessRefusal) 'ARM callback errors are replaced with the pinned message'
+Assert ((Get-Message { Test-VLiteS8LogPreflight $fullFixture.Channel $fullFixture.Retention $null }) -ceq $script:AccessRefusal) 'missing ARM callback refuses'
+
+# The new app reader preserves the event parser's exact receipt/quarantine and run-identity checks.
+$witnessApp = 'vha-s8-123456abcdef-w0'
+$witnessRevision = "$witnessApp--abc"
+$witnessReplica = "$witnessRevision-5d9f-pod1"
+$identity = @{ installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; lineage = '0123456789abcdef' }
+$event = @{ event = 'writer_image_receipt'; installation_id = $identity.installationId; scope_id = $identity.scopeId; lineage = $identity.lineage
+    epoch = 2; nonce = ('9' * 32); revision = ('f' * 32); etag = '"0x8DC0123456789AB"'
+    base = @{ set_id = '20261202T090000Z-0123456789abcdef'; epoch = 1; sequence = 5; manifest_sha256 = ('c' * 64) }
+    writer_id_prefix = '1a2b3c4d'; claim_epoch = 2; claim_revision = ('e' * 32); claimed_unix_ms = [long]1764670000000 }
+$witnessLine = ConvertTo-VLiteS8Canonical $event
+Assert ($witnessLine.StartsWith('{"base":', [StringComparison]::Ordinal)) 'the default witness marker is the actual sorted-key server prefix'
+$witnessRow = @{ ContainerAppName = $witnessApp; RevisionName = $witnessRevision; ContainerGroupName = $witnessReplica
+    Log = $witnessLine; _ResourceId = $script:EnvironmentLiteral.ToLowerInvariant() }
+$witnessEvents = @(ConvertFrom-VLiteS8WitnessConsoleRows @($witnessRow) $identity $witnessApp)
+Assert ($witnessEvents.Count -eq 1 -and $witnessEvents[0].replicaId -ceq $witnessReplica -and
+    $witnessEvents[0].acaRevision -ceq $witnessRevision -and $witnessEvents[0].writerIdPrefix -ceq '1a2b3c4d' -and
+    $witnessEvents[0].claimRevision -ceq ('e' * 32) -and $witnessEvents[0].authorityRevision -ceq ('f' * 32) -and
+    $witnessEvents[0].base.sequence -eq 5 -and $witnessEvents[0].attemptId -ceq ('e-00000000000000000002/a-' + ('9' * 32))) 'object witness receipt keeps its run, attempt, revision and replica bindings'
+$witnessColumns = @('ContainerAppName', 'RevisionName', 'ContainerGroupName', 'Log', '_ResourceId')
+$witnessTable = @{ tables = @(@{ name = 'PrimaryResult'; columns = @($witnessColumns | ForEach-Object { @{ name = $_; type = 'string' } })
+    rows = @(,@($witnessColumns | ForEach-Object { $witnessRow[$_] })) }) }
+$tableEvents = @(ConvertFrom-VLiteS8WitnessConsoleRows $witnessTable $identity $witnessApp)
+Assert ($tableEvents.Count -eq 1 -and $tableEvents[0].replicaId -ceq $witnessReplica -and $tableEvents[0].acaRevision -ceq $witnessRevision) 'query API table witness keeps revision and replica'
+foreach ($requiredName in $witnessColumns) {
+    $missingTable = @{ tables = @(@{ name = 'PrimaryResult'; rows = @()
+        columns = @($witnessTable.tables[0].columns | Where-Object { $_.name -cne $requiredName }) }) }
+    Refuses { ConvertFrom-VLiteS8WitnessConsoleRows $missingTable $identity $witnessApp } 'witness'
+    $duplicateTable = @{ tables = @(@{ name = 'PrimaryResult'; rows = @()
+        columns = @($witnessTable.tables[0].columns) + @(@{ name = $requiredName; type = 'string' }) }) }
+    Refuses { ConvertFrom-VLiteS8WitnessConsoleRows $duplicateTable $identity $witnessApp } 'witness'
+    $retypedTable = @{ tables = @(@{ name = 'PrimaryResult'; rows = @()
+        columns = @($witnessTable.tables[0].columns | ForEach-Object {
+            if ($_.name -ceq $requiredName) { @{ name = $requiredName; type = 'long' } } else { $_ }
+        }) }) }
+    Refuses { ConvertFrom-VLiteS8WitnessConsoleRows $retypedTable $identity $witnessApp } 'witness'
+}
+foreach ($badTable in @(@{ tables = @() }, @{ tables = @($witnessTable.tables[0], $witnessTable.tables[0]) },
+        @{ tables = @(@{ name = 'PrimaryResult'; columns = $witnessTable.tables[0].columns; rows = @(,@('short')) }) },
+        @{ tables = $witnessTable.tables; error = @{ code = 'PartialError' } },
+        @{ tables = @(@{ name = 'ContainerAppConsoleLogs_CL'; columns = $witnessTable.tables[0].columns; rows = @() }) })) {
+    Refuses { ConvertFrom-VLiteS8WitnessConsoleRows $badTable $identity $witnessApp } 'witness'
+}
+$quarantine = @{}
+foreach ($key in $event.Keys) { if ($key -cnotin @('writer_id_prefix', 'claim_epoch', 'claim_revision', 'claimed_unix_ms')) { $quarantine[$key] = $event[$key] } }
+$quarantine.event = 'writer_image_quarantined'; $quarantine.reason = 'writer_image_base_mismatch'
+$quarantine.stage = 'restored'; $quarantine.quarantined_unix_ms = [long]1764670001000
+$quarantineRow = $witnessRow.Clone(); $quarantineRow.Log = ConvertTo-VLiteS8Canonical $quarantine
+$quarantined = @(ConvertFrom-VLiteS8WitnessConsoleRows @($quarantineRow) $identity $witnessApp)
+Assert ($quarantined.Count -eq 1 -and $quarantined[0].reason -ceq 'writer_image_base_mismatch' -and
+    $quarantined[0].stage -ceq 'restored' -and $quarantined[0].quarantinedUnixMs -eq 1764670001000) 'quarantine witness keeps reason, stage and timestamp'
+foreach ($columnName in $witnessColumns) {
+    foreach ($badValue in @($null, 5, @())) {
+        $badRow = $witnessRow.Clone(); $badRow[$columnName] = $badValue
+        Refuses { ConvertFrom-VLiteS8WitnessConsoleRows @($badRow) $identity $witnessApp } 'witness'
+    }
+    $badRow = $witnessRow.Clone(); $null = $badRow.Remove($columnName)
+    Refuses { ConvertFrom-VLiteS8WitnessConsoleRows @($badRow) $identity $witnessApp } 'witness'
+}
+foreach ($pair in @(@('ContainerAppName', 'another-app'), @('_ResourceId', '/another/environment'),
+        @('RevisionName', 'another-app--abc'), @('RevisionName', "$witnessApp--"), @('RevisionName', "$witnessApp--ABC"),
+        @('ContainerGroupName', "$witnessApp--other-5d9f-pod1"), @('ContainerGroupName', "$witnessRevision-5d9f"),
+        @('ContainerGroupName', "$witnessRevision-5d9f-pod1-extra"), @('ContainerGroupName', ' '))) {
+    $badRow = $witnessRow.Clone(); $badRow[$pair[0]] = $pair[1]
+    Refuses { ConvertFrom-VLiteS8WitnessConsoleRows @($badRow) $identity $witnessApp } 'witness'
+}
+# A matching replica on the wrong app revision still refuses.
+$badRow = $witnessRow.Clone(); $badRow.RevisionName = 'another-app--abc'; $badRow.ContainerGroupName = 'another-app--abc-hash-pod'
+Refuses { ConvertFrom-VLiteS8WitnessConsoleRows @($badRow) $identity $witnessApp } 'witness'
+$noiseRow = $witnessRow.Clone(); $noiseRow.Log = 'listening'
+Assert (@(ConvertFrom-VLiteS8WitnessConsoleRows @($noiseRow) $identity $witnessApp).Count -eq 0) 'non-witness stdout is ignored'
+$foreignIdentity = $identity.Clone(); $foreignIdentity.scopeId = 'scope-2'
+Assert ((Get-Message { ConvertFrom-VLiteS8WitnessConsoleRows @($witnessRow) $foreignIdentity $witnessApp }) -match 'scope_id') 'witness event identity is checked by the existing parser'
+$secretRow = $witnessRow.Clone(); $secretRow.Log = $witnessLine.Replace('"event":', '"account_key":"secret","event":')
+Assert ((Get-Message { ConvertFrom-VLiteS8WitnessConsoleRows @($secretRow) $identity $witnessApp }) -match 'key or secret field') 'witness event field checks are not weakened'
+$witnessQuery = "ContainerAppConsoleLogs | where _ResourceId =~ '$script:EnvironmentLiteral' | where ContainerAppName == '$witnessApp'" +
+    ' | where Log startswith_cs ''{"base":'' | project ContainerAppName, RevisionName, ContainerGroupName, Log, _ResourceId'
+Assert ((Get-VLiteS8WitnessConsoleQuery $witnessApp) -ceq $witnessQuery) 'witness query pins table, environment first, app and exact server marker prefix'
+Assert ((Get-VLiteS8WitnessConsoleQuery $witnessApp @('marker-a ', 'marker-b ')) -ceq
+    ("ContainerAppConsoleLogs | where _ResourceId =~ '$script:EnvironmentLiteral' | where ContainerAppName == '$witnessApp'" +
+        " | where Log startswith_cs 'marker-a ' or Log startswith_cs 'marker-b ' | project ContainerAppName, RevisionName, ContainerGroupName, Log, _ResourceId")) 'each witness marker has its own case-sensitive startswith predicate'
+Refuses { Get-VLiteS8WitnessConsoleQuery "app' or true" } 'witness'
+Refuses { Get-VLiteS8WitnessConsoleQuery $witnessApp @() } 'witness'
+Refuses { Get-VLiteS8WitnessConsoleQuery $witnessApp @("bad`nline") } 'witness'
+
+# Coordinator ruling 5: the sender reads its body within a deadline, and a body past it is no response: the read
+# polls on within its bound and ends Pending there, and the preflight counts it as a transient failure. The stalls
+# end at the fixture's outer bound, and each case runs on its own, so a red run reports every one.
+$late = $script:VLiteS8BodyDeadlineError
+$outer = $script:VLiteS8FakeBodyOuterMilliseconds
+$deadlineFailures = [Collections.Generic.List[string]]::new()
+function Deadline([string]$Name, [scriptblock]$Test) {
+    try { & $Test } catch { $deadlineFailures.Add("$Name : $($_.Exception.Message)") }
+}
+function New-FakeSender([object[]]$Responses, [int]$Deadline = 250) {
+    # The live sender, its token a fixture's and its handler a FixtureHandler that answers $Responses in order.
+    $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+    foreach ($response in $Responses) { $handler.Enqueue($response) }
+    $send = New-VLiteS8LogSender -TokenRunner ({ param([string[]]$Arguments) 'fixture-log-token' }) -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds $Deadline
+    # A sender without the handler seam would reach api.loganalytics.io: stop before any request.
+    $limits = $send.Module.SessionState.PSVariable.GetValue('limits')
+    if ($limits -isnot [Collections.IDictionary] -or $limits['Handler'] -isnot [scriptblock]) { throw 'fixture: the log sender took no handler seam; nothing was sent' }
+    return @{ Handler = $handler; Send = $send }
+}
+Deadline 'the sender: a body that stalls after its headers is no response at its deadline' {
+    $stalled = New-VLiteS8FakeBody (New-Bytes '{"tables":[') -Stall
+    $response = New-VLiteS8FakeResponse 200 @{} $stalled
+    $fake = New-FakeSender @($response)
+    $outcome = Measure-VLiteS8Read { & $fake.Send $script:BindingUrl }
+    Assert ($outcome.Message -ceq $late -and $outcome.Milliseconds -lt $outer) "the sender did not end at its body deadline: '$($outcome.Message)' after $($outcome.Milliseconds) ms"
+    Assert (-not $late.StartsWith('s8_log_refused: ', [StringComparison]::Ordinal)) 'the body deadline is one of the sender''s refusals, not no response'
+    Assert ($response.Content.Disposed -and $stalled.Disposed -and -not $stalled.OuterBoundReached) 'the sender left the stalled response undisposed'
+    Assert ($fake.Handler.Requests.Count -eq 1 -and $fake.Handler.Requests[0] -ceq "GET $script:BindingUrl" -and
+        $fake.Handler.Authorizations[0] -ceq 'Bearer fixture-log-token') 'the sender''s one request is not the GET of the pinned URL with the bearer token'
+}
+Deadline 'the sender: a slow body within the deadline is read whole, and its caps are its own' {
+    $body = New-Bytes (New-Json @((New-StageRow $script:GoldenStage)))
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody $body -Chunk 64 -DelayMilliseconds 5))) 3000
+    $answer = & $fake.Send $script:BindingUrl
+    Assert ($answer.StatusCode -eq 200 -and $answer.Body -is [byte[]] -and (Test-Same $answer.Body $body)) 'the sender did not read a slow body whole'
+    $unread = New-VLiteS8FakeBody ([byte[]]::new(16))
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{ 'Content-Length' = [string](16MB + 1) } $unread))
+    Refuses { & $fake.Send $script:BindingUrl } 'oversized'
+    Assert ($unread.Reads -eq 0) 'the sender read a body whose declared length is over its cap'
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody ([byte[]]::new(16MB + 1)))))
+    Refuses { & $fake.Send $script:BindingUrl } 'oversized'
+}
+Deadline 'the read: a body past its deadline is no response, so the read polls on to Found' {
+    $stalled = New-VLiteS8FakeBody (New-Bytes '{"tables":[') -Stall
+    $found = New-Response @((New-StageRow $script:GoldenStage))
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} $stalled), (New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody $found.Body)))
+    $sleep = New-Sleep
+    $publisher = New-Publisher
+    $channel = New-VLiteS8LogChannel $script:Workspace $fake.Send (New-Clock $script:PollStart).Clock $sleep.Sleep
+    $result = Read-VLiteS8StepOutput $channel $script:StageJob $script:StageExecution @($script:StageMarker) $script:NotBefore (New-VLiteS8C4Retention $publisher.Publish)
+    Assert ($result.status -ceq 'Found' -and $result.attempts -eq 2 -and $result.lines[$script:StageMarker] -ceq $script:GoldenStage) 'a stalled first GET did not poll on to Found'
+    Assert ((@($sleep.State.Seconds) -join ',') -ceq '15' -and $fake.Handler.Requests.Count -eq 2 -and $stalled.Disposed) 'a stalled first GET was not one poll and one wait'
+    Assert (Test-Same ([byte[]]$publisher.Store[$result.response.name].bytes) $found.Body) 'the retained response is not the second, deciding one'
+}
+Deadline 'the read: with every body past its deadline it is Pending at the bound, with no response to retain' {
+    $f = New-Fixture @((New-Response -Throw $late))
+    $result = Read-Stage $f
+    Assert ($result.status -ceq 'Pending' -and $result.attempts -eq 60 -and $f.Send.State.Urls.Count -eq 60) 'a read whose every body stalls did not send exactly 60 GETs'
+    Assert ($f.Sleep.State.Seconds.Count -eq 59 -and $result.lines -is [Collections.IDictionary] -and $result.lines.Count -eq 0) 'a read whose every body stalls did not wait 59 times, or has lines'
+    Assert ($null -eq $result.response -and (Test-Same (Get-Retained $f $result.query) (New-Bytes $script:StageQuery)) -and $f.Publisher.Store.Count -eq 1) 'a read with no response retained a response, or not its query'
+    # The bound's last GET stalls: Pending retains the last response that came.
+    $last = New-Response @((New-StageRow 'stdout that claims no marker'))
+    $f = New-Fixture (@(1..58 | ForEach-Object { New-Response @() }) + @($last) + @((New-Response -Throw $late)))
+    $result = Read-Stage $f
+    Assert ($result.status -ceq 'Pending' -and $result.attempts -eq 60 -and (Test-Same (Get-Retained $f $result.response) $last.Body)) 'Pending after a stalled last GET does not retain the last response that came'
+}
+Deadline 'the preflight: a body past its deadline is a transient failure, within its three GETs' {
+    $a = Test-Access @((New-Response -Throw $late), (New-Response -Body $schema))
+    Assert ($a.Message -ceq '' -and $a.Result.attempts -eq 2 -and (@($a.Sleep.State.Seconds) -join ',') -ceq '15') "the preflight did not pass after one stalled body: '$($a.Message)'"
+    $a = Test-Access @((New-Response -Throw $late), (New-Response -Throw $late), (New-Response -Throw $late), (New-Response -Body $schema))
+    Assert ($a.Message -ceq $script:AccessRefusal -and $a.Send.State.Urls.Count -eq 3 -and (@($a.Sleep.State.Seconds) -join ',') -ceq '15,15') 'three stalled bodies did not refuse after exactly three GETs'
+    # Through the live sender: its first body stalls, its second passes.
+    $stalled = New-VLiteS8FakeBody (New-Bytes '{"tables":[') -Stall
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} $stalled), (New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody $schema)))
+    $sleep = New-Sleep
+    $channel = New-VLiteS8LogChannel $script:Workspace $fake.Send (New-Clock $script:PollStart).Clock $sleep.Sleep
+    $record = Test-VLiteS8LogQueryAccess $channel (New-VLiteS8C4Retention (New-Publisher).Publish)
+    Assert ($record.attempts -eq 2 -and $record.responseSha256 -ceq (Get-VLiteS8Sha256 $schema) -and (@($sleep.State.Seconds) -join ',') -ceq '15' -and
+        $stalled.Disposed) 'the preflight through the live sender did not pass after one stalled body'
+}
+Deadline 'the read: delays measured before a late GET stay, and a late GET adds none' {
+    $answered = New-Response @((New-Row $script:BindingLines[0] -Ingested '2026-12-03T10:03:05.1000000Z'))
+    $f = New-Fixture @($answered, (New-Response -Throw $late))
+    $result = Read-Binding $f
+    Assert ($result.status -ceq 'Pending' -and $result.attempts -eq 60 -and $result.lines.Count -eq 0 -and $result.delaySeconds.Count -eq 1 -and
+        $result.delaySeconds[$script:BindingMarkers[0]] -eq 180 -and $result.maxDelaySeconds -eq 180) 'a late GET lost the delay measured before it, or added one'
+    Assert (Test-Same (Get-Retained $f $result.response) $answered.Body) 'Pending after late GETs does not retain the last response that came'
+}
+Deadline 'the whole preflight: an ARM read past its body deadline refuses at once, and a late query body is transient' {
+    # Its two ARM reads are single GETs: one past its deadline stops the run before phase 2, as any failed read does.
+    # Only its query access, which has its own bound, counts a late body as no response.
+    $lateMessage = $late
+    $reads = @((New-ArmRead $script:EnvironmentJson), (New-ArmRead $script:DiagnosticsJson))
+    foreach ($stalledRead in 1, 2) {
+        $f = New-Fixture @((New-Response -Body $schema))
+        $state = @{ Paths = [Collections.Generic.List[string]]::new() }
+        $get = {
+            param($Path)
+            $state.Paths.Add($Path)
+            if ($state.Paths.Count -eq $stalledRead) { throw $lateMessage }
+            return $reads[$state.Paths.Count - 1]
+        }.GetNewClosure()
+        $message = Get-Message { Test-VLiteS8LogPreflight $f.Channel $f.Retention $get }
+        Assert ($message -ceq $script:AccessRefusal -and $state.Paths.Count -eq $stalledRead -and $f.Send.State.Urls.Count -eq 0 -and
+            $f.Sleep.State.Seconds.Count -eq 0) "ARM read $stalledRead past its body deadline did not refuse at once with the pinned message: '$message'"
+    }
+    $f = New-Fixture @((New-Response -Throw $late), (New-Response -Body $schema))
+    $state = @{ Paths = [Collections.Generic.List[string]]::new() }
+    $get = { param($Path) $state.Paths.Add($Path); return $reads[$state.Paths.Count - 1] }.GetNewClosure()
+    $result = Test-VLiteS8LogPreflight $f.Channel $f.Retention $get
+    Assert ($result.reads.Count -eq 2 -and ($state.Paths -join '|') -ceq ($script:ArmPaths -join '|') -and $result.queryAccess.attempts -eq 2 -and
+        $f.Send.State.Urls.Count -eq 2 -and (@($f.Sleep.State.Seconds) -join ',') -ceq '15') 'the whole preflight did not pass after one late query body'
+}
+if ($deadlineFailures.Count) { throw "ruling 5: $($deadlineFailures.Count) failing cases: $($deadlineFailures -join '; ')" }
+
 Write-Output "s8-log-channel: $script:Checks checks passed"
 
 if ($Mutants) {
     $changes = @(
         # The output read (Read-VLiteS8StepOutput).
         @('L01', 's8-log-channel.ps1', '-not $row.replica.StartsWith($prefix, [StringComparison]::Ordinal) -or', '$false -or'),
-        @('L02', 's8-log-channel.ps1', ' | where ContainerGroupName_s startswith_cs ''$ExecutionName-''', ''),
+        @('L02', 's8-log-channel.ps1', ' | where ContainerGroupName startswith_cs ''$ExecutionName-''', ''),
         @('L03', 's8-log-channel.ps1', 'if ($found.Contains($marker)) { throw ''s8_log_refused: duplicate'' }', 'if ($false) { throw ''s8_log_refused: duplicate'' }'),
         @('L04', 's8-log-channel.ps1', 'if ($lines.Count -eq $list.Count)', 'if ($lines.Count -gt 0)'),
-        @('L05', 's8-log-channel.ps1', '{ if ($found.Contains($marker)) { $lines[$marker] = $found[$marker] } }', '{ if ($found.Contains($marker)) { $lines[$marker] = $found[$marker] } else { $lines[$marker] = '''' } }'),
+        @('L05', 's8-log-channel.ps1', '{ if ($found.Contains($marker)) { $lines[$marker] = $found[$marker].line } }', '{ if ($found.Contains($marker)) { $lines[$marker] = $found[$marker].line } else { $lines[$marker] = '''' } }'),
         @('L06', 's8-log-channel.ps1', '$attempt -le $script:VLiteS8LogAttempts;', '$attempt -le $script:VLiteS8LogAttempts + 1;'),
         @('L07', 's8-log-channel.ps1', '$attempt -le $script:VLiteS8LogAttempts;', '$attempt -lt $script:VLiteS8LogAttempts;'),
         @('L08', 's8-log-channel.ps1', '$line.Length -gt $script:VLiteS8LogMaxLine -or ', ''),
@@ -466,12 +797,12 @@ if ($Mutants) {
         @('L13', 's8-log-channel.ps1', ' -or $line.Length -le $marker.Length + 1', ''),
         @('L14', 's8-log-channel.ps1', '$line -cmatch ''[^\x20-\x7e]'' -or', '$false -or'),
         @('L15', 's8-log-channel.ps1', '$row.job -cne $JobName -or ', ''),
-        @('L16', 's8-log-channel.ps1', '"Log_s startswith_cs ''$marker ''"', '"Log_s startswith ''$marker ''"'),
+        @('L16', 's8-log-channel.ps1', '"Log startswith_cs ''$marker ''"', '"Log startswith ''$marker ''"'),
         @('L17', 's8-log-channel.ps1', 'AddSeconds(-$script:VLiteS8LogSkewSeconds)', 'AddSeconds(0)'),
         @('L18', 's8-log-channel.ps1', '$uri = & $limits.AssertUrl $Url', '$uri = [Uri]::new($Url)'),
         @('L19', 's8-log-channel.ps1', 'if ($Response.StatusCode -ne 200)', 'if ($Response.StatusCode -ge 400)'),
         @('L20', 's8-log-channel.ps1', '(Get-VLiteS8SortedKeys $document[0]) -ceq ''tables'' -and', '$document[0].Contains(''tables'') -and'),
-        @('L21', 's8-log-channel.ps1', 'if ($column[''name''] -cne $script:VLiteS8LogColumns[$i][0] -or ', 'if ('),
+        @('L21', 's8-log-channel.ps1', 'if ($column[''name''] -cne $columns[$i][0] -or ', 'if ('),
         @('L22', 's8-log-channel.ps1', 'if ($Body.Length -gt $script:VLiteS8LogMaxBytes) { throw ''s8_log_refused: oversized'' }', ''),
         @('L23', 's8-log-channel.ps1', '$Body.Length -gt $script:VLiteS8LogMaxBytes', '$Body.Length -ge $script:VLiteS8LogMaxBytes'),
         @('L24', 's8-log-channel.ps1', '[a-z0-9.-]{1,64}/[0-9]{1,4}', '[^/]{1,64}/[0-9]{1,4}'),
@@ -493,12 +824,32 @@ if ($Mutants) {
         @('P05', 's8-log-channel.ps1', 'try { $response = & $Channel.Send $url } catch { $refused = ', '$response = & $Channel.Send $url; if ($false) { $refused = '),
         @('P06', 's8-log-channel.ps1', 'if ($table[''rows''].Count -ne 0) { return $false }', ''),
         @('P07', 's8-log-channel.ps1', ' -or $hits[0][''type''] -cne $required[1]', ''),
-        @('P08', 's8-log-channel.ps1', '$hits.Count -ne 1', '$hits.Count -lt 1'),
+        @('P08', 's8-log-channel.ps1', 'if ($hits.Count -ne 1 -or $hits[0][''type''] -cne $required[1])', 'if ($hits.Count -lt 1 -or $hits[0][''type''] -cne $required[1])'),
         @('P09', 's8-log-channel.ps1', '''phase 2 does not start (no grant is ever created for it)''', '''phase 2 does not start'''),
         @('P10', 's8-log-channel.ps1', '($status -ge 500 -and $status -le 599)', '($status -ge 500 -and $status -le 503)'),
         @('P11', 's8-log-channel.ps1', 'if ($status -ne 200 -or', 'if ($status -ge 300 -or'),
         @('P12', 's8-log-channel.ps1', 'if ($attempt -gt 1) { & $Channel.Sleep $script:VLiteS8LogAccessIntervalSeconds }', '& $Channel.Sleep $script:VLiteS8LogAccessIntervalSeconds'),
-        @('P13', 's8-log-channel.ps1', 'if ($refused) { throw $script:VLiteS8LogAccessRefusal }', 'if ($false) { throw $script:VLiteS8LogAccessRefusal }')
+        @('P13', 's8-log-channel.ps1', 'if ($refused) { throw $script:VLiteS8LogAccessRefusal }', 'if ($false) { throw $script:VLiteS8LogAccessRefusal }'),
+        @('T01', 's8-log-channel.ps1', ' | where _ResourceId =~ ''$script:VLiteS8EnvironmentId''', ''),
+        @('T02', 's8-log-channel.ps1', '_ResourceId =~', '_ResourceId =='),
+        @('T03', 's8-log-channel.ps1', 'Table = ''ContainerAppConsoleLogs''', 'Table = ''ContainerAppConsoleLogs_CL'''),
+        @('T04', 's8-log-channel.ps1', '@(''JobName'', ''string'')', '@(''JobName_s'', ''string'')'),
+        @('T05', 's8-log-channel.ps1', '$logs.destination -cne ''azure-monitor''', '$false'),
+        @('T06', 's8-log-channel.ps1', '$document.value.Count -ne 1', '$document.value.Count -lt 1'),
+        @('T07', 's8-log-channel.ps1', '$properties.workspaceId -ine $workspace[0].id', '$properties.workspaceId -cne $workspace[0].id'),
+        @('T08', 's8-log-channel.ps1', '$categories.Count -ne 1 -or $categories[0].enabled -isnot [bool] -or -not $categories[0].enabled', '$false'),
+        @('T09', 's8-log-channel.ps1', '$delays[$marker] = $found[$marker].delaySeconds', '$null = $found[$marker].delaySeconds'),
+        @('T10', 's8-log-channel.ps1', '$row.RevisionName -cnotmatch (''\A'' + [regex]::Escape($AppName) + ''--[a-z0-9]+(?:-[a-z0-9]+)*\z'')', '$false'),
+        @('T11', 's8-log-channel.test.ps1', 'return $Text -cnotmatch ''_CL|_s''', 'return $true'),
+        # Coordinator ruling 5: the old unbounded read back in the sender, a body past its deadline ending the read early
+        # or refusing it, an empty body retained when no response came, the sender refusing at its deadline, and the
+        # whole preflight skipping an ARM read past its deadline instead of refusing.
+        @('L35', 's8-log-channel.ps1', '$body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized''', '$length = $response.Content.Headers.ContentLength; if ($null -ne $length -and $length -gt $limits.MaxBytes) { throw ''s8_log_refused: oversized'' }; $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult(); $memory = [IO.MemoryStream]::new(); $buffer = New-Object byte[] 8192; while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { if ($memory.Length + $read -gt $limits.MaxBytes) { throw ''s8_log_refused: oversized'' }; $memory.Write($buffer, 0, $read) }; $body = $memory.ToArray()'),
+        @('L36', 's8-log-channel.ps1', 'if ($late) { continue }', 'if ($late) { break }'),
+        @('L37', 's8-log-channel.ps1', 'catch { if ($_.Exception.Message -cne $script:VLiteS8BodyDeadlineError) { throw }; $late = $true }', 'catch { throw }'),
+        @('L38', 's8-log-channel.ps1', '$responseRef = $null', '$responseRef = New-VLiteS8C4Artifact ([byte[]]::new(0)) ''application/json'' $Retention'),
+        @('P14', 's8-log-channel.ps1', '$body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized''', 'try { $body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized'' } catch { throw ''s8_log_refused: deadline'' }'),
+        @('P15', 's8-log-channel.ps1', '} catch { throw $script:VLiteS8LogAccessRefusal }', '} catch { if ($_.Exception.Message -ceq $script:VLiteS8BodyDeadlineError) { continue }; throw $script:VLiteS8LogAccessRefusal }')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-log-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "L01,L02" arrives as one string.
@@ -514,11 +865,15 @@ if ($Mutants) {
             $directory = Join-Path (Join-Path $scratch $change[0]) 'deploy\azure-container-apps\ha'
             $null = [IO.Directory]::CreateDirectory($directory)
             Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $directory
-            if ($change[0] -cne 'L00') {
+            if ($change[0] -ceq 'L00') {
+                Add-Content -LiteralPath (Join-Path $directory 's8-log-channel.ps1') -Value '# Comment-only control.' -Encoding ASCII
+            } else {
                 $path = Join-Path $directory $change[1]
                 $source = [IO.File]::ReadAllText($path)
                 $count = [regex]::Matches($source, [regex]::Escape($change[2])).Count
-                if ($count -ne 1) { throw "Mutant $($change[0]) target must match exactly once, matched $($count): $($change[2])" }
+                $expected = 1
+                if ($change[0] -cin @('T01', 'T02')) { $expected = 2 }
+                if ($count -ne $expected) { throw "Mutant $($change[0]) target must match exactly $expected times, matched $($count): $($change[2])" }
                 [IO.File]::WriteAllText($path, $source.Replace($change[2], $change[3]), [Text.UTF8Encoding]::new($false))
             }
             $process = [Diagnostics.Process]::new()
@@ -539,7 +894,8 @@ if ($Mutants) {
                 Write-Output 'L00 SURVIVED'
             } else {
                 Assert ($exitCode -ne 0 -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) must be behaviorally killed: $output"
-                Write-Output "$($change[0]) KILLED"
+                $deciding = @($output -split "`r?`n" | Where-Object { $_ -match 'Expected|must|pinned|refuses|refuse|retained|preflight|query text|scope|drift|delay' } | Select-Object -First 1)
+                Write-Output "$($change[0]) KILLED $($deciding -join '')"
             }
         }
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }

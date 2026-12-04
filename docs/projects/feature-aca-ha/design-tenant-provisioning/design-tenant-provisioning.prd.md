@@ -3279,8 +3279,8 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - R8 (docs only):
     - F3, for C2's runbook: the volume identity (`st_dev`, `st_ino`, `f_fsid`) is strict across remounts and reboots. If it changes, every volume operation refuses `Invalid("volume identity")` (fail closed). Recovery is an operator action: replace the volume, never edit identity metadata or reset the ledger. On ACA the root is the replica's EmptyDir, so a new replica replaces it. C2's runbook (S2) records this operator path.
     - F10, a generator requirement under 24(d): overhead H covers the ledger plus one temp copy, at most 2 × `MAX_LEDGER_BYTES` = 2 MiB, on top of its other allowances. The supplied budget isn't adjusted automatically.
-    - F11, for C2's runbook (open S2 item): a crashed attempt's outstanding remainder and leftover `ledger.json.*.tmp` files stay charged by design; temps count in U and are never deleted here. Reclaiming orphaned charges is C2's call. Neither process exit nor record compaction authorizes reclaiming a file.
-  - Evidence: the Windows checks pass, and mutants M1-M4 and M7-M9 were killed on Windows. The Linux-only code (LM6, the post-lock identity recheck, the replaced-lock test, reincarnation and the native platform checks) wasn't compiled on the pool; the coordinator replays it on Linux.
+    - F11, for C2's runbook (decided: S2 agent decision 27): a crashed attempt's outstanding remainder and leftover `ledger.json.*.tmp` files stay charged by design; temps count in U and are never deleted here. C2 reclaims none of them; the operator replaces the volume (on ACA, a new replica). Neither process exit nor record compaction authorizes reclaiming a file.
+  - Evidence: the Windows checks pass, and mutants M1-M4 and M7-M9 were killed on Windows. The Linux-only code (LM6, the post-lock identity recheck, the replaced-lock test, reincarnation and the native platform checks) wasn't compiled on the pool; the coordinator replays it on Linux. LM6 was replayed on Linux at HA a3e5861c and killed; the five Linux-only capacity tests pass there.
   - Gates stay NOT PASSED.
 - **B2 ↔ C port (2026-12-02):** S3 `4aa22cb7` is accepted with S2's amendments. CR-S3-7 (C2 wires the port) goes to S2.
   - Interim until C2: a disposable runtime without the port keeps its spools uncharged and registers no uploads. That disk exposure must be documented. The flip to a 503 `writer_attempt_work_unavailable` lands in the same batch as CR-S3-7.
@@ -3750,6 +3750,40 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
 
 The residuals are unchanged, and production C4 stays NOT PASSED.
 
+# Decision 41: D9 v1, G's readers, the acceptance verb and the producers (2026-12-04)
+
+**Context.**
+- At HA `21e9a23b` (batch 52) plus batch 53, 8 of G's 13 `LiveBindings` readers refuse `qualification_missing`.
+- No D9 acceptance verb exists, and the harness has no D9 producer.
+- So no invocation can qualify a suffix, and decision 34's ACA-first minimum can't run.
+
+Sources: pool plan `454b9b8f` (Tasks A and B; Task C was cancelled), and the owner memos of S2 and S3.
+
+**Decision.** [dd009-d9-v1.md](dd009-d9-v1.md) is the frozen v1 contract for the `s8-campaign` domain:
+- **(a) G is unchanged.** Its readers run in one of two modes:
+  - mode (a), at seed preflight: attributed, and only while the record has no base and E has no S2 attempt evidence;
+  - mode (b), at every `work`: the successor is resolved from E's `claim.json` and membership, never "the latest member".
+- **(b) `runtime()`:** a freshly hashed binary, with OS and architecture compiled in. The filesystem and image digest are attributed (S2).
+- **(c) Capacity:** in mode (a), the candidate's retained file. In mode (b), w0's create-only `members/<nonce>.capacity.json`, sampled under its ledger lock before its claim.
+- **(d) `verify_wp_b1()`:** WP-B1's pre-claim seed-origin chain verifier, `load_no_readers_authorization`. The four-argument verifier stays post-claim (S3).
+- **(e) `acceptance_provenance()`:** S3's option A. The publisher is drv by the C4 evidence, plus a revocation marker. This amends 35(b): C4 also refuses unledgered writers on the operations container.
+- **(f) `authorize()`:**
+  - the self-observed managed-identity claims;
+  - the compiled C4 producer policy W1a and D9 acceptor policy W1b, approved only by landing them on HA;
+  - the actor-only control markers.
+- **(g) `verify_prerequisite()`:**
+  - compiled protocol constants, the policy entry and retained CI results, with no ancestry check;
+  - `s3-b2` is accepted with the RS7-B06-spool and D6 S6 residuals.
+- **(h) `verify_s7()`:** the run actor's retained W2 result for the 117 target-qualified required cases.
+- **(i) The verb and requests:**
+  - the verb is `vlite-server tenant-deployment d9-accept`;
+  - every drv step after the checkpoint uses a fixed request locator (W6);
+  - the 0935 start-override ruling is withdrawn;
+  - drv's projected files grow to 4, adding `evidence-target.json`.
+- **(j) Wire and packets:** wire W1a, W1b and W2-W7, product packets P1-P6, and the CI child's harness half, each with an exclusive scope.
+
+Section 4 of that document records the residuals. Gates stay NOT PASSED. Outside `s8-campaign`, D9 stays `qualification_missing`.
+
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.
   - K2-M9 was outside the worker's write allowlist, so the worker did not execute it. The coordinator replayed it.
@@ -3781,7 +3815,7 @@ The residuals are unchanged, and production C4 stays NOT PASSED.
   - `cloud_backup_collection_disabled` (409; lands with S6 slice B1, the S3 child; not yet in code or `docs/HA-ACA.md`): collection on a missing or unmarked authority refuses when `{prefix}writer-attempts/` holds any object (managed history), and a List error there also refuses. Legacy-visible change with B1: an unreadable or invalid authority refuses `Sets::collect` before `catalog()`, so the old partial janitor pass no longer runs. See the decision 24 addendum.
   - `reader_memory_bindings_unsupported` (409; implemented by K1c `dd6fb81d`, which adds the `docs/HA-ACA.md` row; merged locally into batch 17, and on HA once batch 17 lands): a reader with a strict enrollment target refuses a configured memory-bindings file during configuration validation. See decision 27 addendum 1.
   - `transfer_cli_only`, `transfer_dispatched`, `transfer_target_not_managed`, `lifecycle_target_mismatch`, `transfer_acknowledgement_mismatch`, `transfer_indeterminate` and `transfer_refused` (land with S5's verbs slice; not yet in `docs/HA-ACA.md`): the `transfer` verb refusals and outcomes. `lifecycle_target_mismatch` already exists in the slot primitive (`failover_lifecycle.rs:120`) but has no production caller; the others are not yet in code. `transfer_cli_only` also gets REG-008 docs on the REST cancel route. See the decision 23 addendum.
-  - `writer_image_capacity_invalid` (409; lands with C2; not yet in `docs/HA-ACA.md`): the capacity file is invalid for this volume or binary. See the slice C split. C2's runbook (S2) also records C1″ F3 (strict volume identity; the operator replaces the volume) and F11 (orphaned charges stay charged; reclaiming them is C2's call). See the C1″ rulings.
+  - `writer_image_capacity_invalid` (409; in `docs/HA-ACA.md` since C2): the capacity file is invalid for this volume or binary. See the slice C split. C2's runbook (S2) also records C1″ F3 (strict volume identity; the operator replaces the volume) and F11 (orphaned charges stay charged; C2 reclaims none of them, S2 agent decision 27). See the C1″ rulings.
   - `writer_image_space_insufficient` (507; B2 and C2): its `docs/HA-ACA.md` row cites the decision 31(b) budget, including J and the sizing-only remedy (S3, 3c973195 and f94b25f5). That row is the operator runbook entry for the formula and the 507; no separate S2 runbook note is needed. See decision 31.
   - `writer_attempt_work_unavailable` (503): its `docs/HA-ACA.md` row exists. A port-less disposable runtime starts answering it only with CR-S3-7. See "B2 ↔ C port".
   - `writer_image_attempt_exists` (409; S2d G6): its `docs/HA-ACA.md` row exists. See the coordinator rulings of 2026-12-02, 16:00-17:20 PST.
