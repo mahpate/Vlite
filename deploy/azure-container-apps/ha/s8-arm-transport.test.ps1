@@ -202,6 +202,130 @@ try {
         Assert ($write.path.Substring(0, $write.path.IndexOf('?')) -cin $owned) "Write outside the plan-owned IDs: $($write.method) $($write.path)"
     }
 
+    # Driver step jobs (item 5): the one POST starts an owned job with no body (no template
+    # override), its executions are read by name, and the reused environment's usages are listed.
+    $arm = New-VLiteS8FakeArm
+    $transport = New-TestTransport $arm
+    $guardState = @{ Send = $arm.Send }
+    foreach ($path in @("$($ids.job)/stop?api-version=2024-03-01", "$($ids.apps.w0)/restart?api-version=2024-03-01", "$($ids.job)/start",
+        "$($ids.job)/start?api-version=2024-03-01&x=1", "$($ids.job)?api-version=2024-03-01", "$($ids.job)/start/x?api-version=2024-03-01",
+        "$root/providers/Microsoft.App/jobs/X-JOB/start?api-version=2024-03-01")) {
+        Refuses { Invoke-VLiteS8Arm $guardState 'POST' $path $null } 'unsupported ARM method: a POST only starts a job'
+    }
+    Refuses { Invoke-VLiteS8Arm $guardState 'POST' "$($ids.job)/start?api-version=2024-03-01" '{"template":{}}' } 'only a PUT carries a body'
+    Refuses { Invoke-VLiteS8Arm $guardState 'POST' "/subscriptions/$subscription/resourceGroups/other/providers/Microsoft.App/jobs/x1/start?api-version=2024-03-01" $null } 'write outside the S8 resource group'
+    Assert ($arm.Requests.Count -eq 0) 'A refused POST reached ARM'
+    $foreignJob = (Get-VLiteS8RunIds 'ffffffffffff').job
+    foreach ($request in @(@{ action = 'StartJob'; id = $ids.apps.w0 }, @{ action = 'StartJob'; id = $foreignJob }, @{ action = 'StartJob'; id = $originalApp },
+        @{ action = 'StartJob'; id = $environment }, @{ action = 'ListExecutions'; id = $ids.apps.w0 }, @{ action = 'GetExecution'; id = $foreignJob; name = 'x' },
+        @{ action = 'WaitExecution'; id = $foreignJob; name = 'x'; deadlineSeconds = 5 })) {
+        Refuses { & $transport $request } 'a job execution request reaches only an exact plan-owned job'
+    }
+    Refuses { & $transport @{ action = 'StartJob'; id = "$($ids.job)/executions/x" } } 'not an exact S8 resource ID'
+    Assert ($arm.Requests.Count -eq 0) 'A refused job request reached ARM'
+    $jobBody = ConvertTo-Json -InputObject @{ location = 'westus2'; tags = $markers; properties = @{ environmentId = $environment
+        configuration = @{ triggerType = 'Manual'; replicaTimeout = 60; replicaRetryLimit = 0 }
+        template = @{ containers = @(@{ name = 'vlite'; image = 'example.azurecr.io/vlite@sha256:0'; args = @('authority', 'show'); resources = @{ cpu = 0.5; memory = '1Gi' }
+            volumeMounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' }) }) } } } -Depth 10 -Compress
+    $null = & $transport @{ action = 'CreateExact'; id = $ids.job; body = $jobBody }
+    $document = & $transport @{ action = 'GetExact'; id = $ids.job; document = $true }
+    Assert ($document.document -is [Collections.IDictionary] -and $document.document.properties.configuration.replicaRetryLimit -eq 0 -and
+        $document.document.id -ieq $ids.job -and -not (& $transport @{ action = 'GetExact'; id = $ids.job }).Contains('document')) 'GetExact did not return its document only on request'
+    $start = & $transport @{ action = 'StartJob'; id = $ids.job }
+    Assert ($null -eq $start.name -and @($start.executions).Count -eq 1 -and $start.executions[0].name -cmatch "\Avha-s8-$runId-drv-[0-9a-f]{7}\z" -and
+        $start.executions[0].status -ceq 'Running') 'A 202 start did not find its one execution in the job''s list'
+    $posts = @($arm.Requests | Where-Object { $_.method -ceq 'POST' })
+    Assert ($posts.Count -eq 1 -and $posts[0].path -ceq "$($ids.job)/start?api-version=2024-03-01" -and [string]::IsNullOrEmpty($posts[0].body)) 'The start was not one POST without a body'
+    $name = $start.executions[0].name
+    $execution = & $transport @{ action = 'GetExecution'; id = $ids.job; name = $name }
+    Assert ((Get-VLiteS8SortedKeys $execution) -ceq 'endTime,name,startTime,status,template' -and $execution.name -ceq $name -and $execution.status -ceq 'Running' -and
+        (@($execution.template.containers[0].args) -join ' ') -ceq 'authority show' -and -not $execution.template.containers[0].Contains('volumeMounts')) 'The execution readback lacks its status or its template'
+    $script:Sleeps.Clear()
+    $ended = & $transport @{ action = 'WaitExecution'; id = $ids.job; name = $name; deadlineSeconds = 60 }
+    Assert ($ended.status -ceq 'Succeeded' -and $null -ne $ended.endTime -and $script:Sleeps.Count -eq 1) "The wait did not poll the execution to its end (slept $($script:Sleeps.Count))"
+    $listed = @(& $transport @{ action = 'ListExecutions'; id = $ids.job })
+    Assert ($listed.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $listed[0]) -ceq "{`"name`":`"$name`",`"status`":`"Succeeded`"}") 'The executions list is not each execution''s name and status'
+    $arm.StartStatus = 200
+    $second = & $transport @{ action = 'StartJob'; id = $ids.job }
+    Assert ($second.name -cmatch "\Avha-s8-$runId-drv-[0-9a-f]{7}\z" -and @($second.executions).Count -eq 2 -and $second.executions[1].name -ceq $second.name) 'A 200 start did not name its execution'
+    $arm.PageSize = 1
+    Assert (@(& $transport @{ action = 'ListExecutions'; id = $ids.job }).Count -eq 2 -and @($arm.Requests | Where-Object { $_.path -clike '*/executions?*skiptoken*' }).Count -ge 1) 'The executions list was not read through its pages'
+    $arm.PageSize = 3
+    $executionPath = "$($ids.job)/executions/$name[?]*"
+    foreach ($fault in @(
+        @(200, (ConvertTo-Json -Compress -Depth 5 -InputObject @{ name = 'other'; id = "$($ids.job)/executions/other"; properties = @{ status = 'Running' } }), 'foreign or malformed execution readback'),
+        @(200, (ConvertTo-Json -Compress -Depth 5 -InputObject @{ name = $name; id = "$($ids.apps.w0)/executions/$name"; properties = @{ status = 'Running' } }), 'foreign or malformed execution readback'),
+        @(200, (ConvertTo-Json -Compress -Depth 5 -InputObject @{ name = $name; properties = @{ status = 'Running' } }), 'foreign or malformed execution readback'),
+        @(200, (ConvertTo-Json -Compress -Depth 5 -InputObject @{ name = $name; id = "$($ids.job)/executions/$name"; properties = @{ status = 'Done' } }), 'foreign or malformed execution readback'),
+        @(200, (ConvertTo-Json -Compress -Depth 5 -InputObject @{ name = $name; id = "$($ids.job)/executions/$name" }), 'foreign or malformed execution readback'),
+        @(200, '[1]', 'malformed ARM execution body'),
+        @(404, (ConvertTo-ErrorBody 'ResourceNotFound'), 'GetExecution failed: HTTP 404 ResourceNotFound'),
+        @(500, '', 'GetExecution failed: HTTP 500'))) {
+        Add-Fault $arm GET $executionPath $fault[0] $fault[1]
+        Refuses { & $transport @{ action = 'GetExecution'; id = $ids.job; name = $name } } $fault[2]
+    }
+    foreach ($bad in @('bad name', '', ('x' * 129), "$name/../x")) {
+        Refuses { & $transport @{ action = 'GetExecution'; id = $ids.job; name = $bad } } 'not an execution name'
+    }
+    foreach ($deadline in @(0, 7201, '60', $null)) {
+        Refuses { & $transport @{ action = 'WaitExecution'; id = $ids.job; name = $name; deadlineSeconds = $deadline } } 'an execution deadline is 1\.\.7200 seconds'
+    }
+    foreach ($body in @('{"value":[{"name":"x y","properties":{"status":"Running"}}]}', '{"value":[{"name":"x","properties":{"status":"Done"}}]}',
+        '{"value":[{"name":"x"}]}', '{"value":[{"properties":{"status":"Running"}}]}', '{"value":[{"name":"x","properties":{"status":5}}]}')) {
+        Add-Fault $arm GET "$($ids.job)/executions[?]*" 200 $body
+        Refuses { & $transport @{ action = 'ListExecutions'; id = $ids.job } } 'malformed ARM execution list item|malformed ARM list item'
+    }
+    Add-Fault $arm POST "$($ids.job)/start[?]*" 409 (ConvertTo-ErrorBody 'Conflict')
+    Refuses { & $transport @{ action = 'StartJob'; id = $ids.job } } 'StartJob failed: HTTP 409 Conflict'
+    Add-Fault $arm POST "$($ids.job)/start[?]*" 200 '{"id":"x"}'
+    Refuses { & $transport @{ action = 'StartJob'; id = $ids.job } } 'malformed ARM start body'
+    # A start whose execution never shows, and an execution that never ends, stop at their deadlines.
+    $quiet = New-VLiteS8FakeArm
+    $quietTransport = New-TestTransport $quiet 3
+    $null = & $quietTransport @{ action = 'CreateExact'; id = $ids.job; body = $jobBody }
+    $quiet.Faults.Add(@{ method = 'POST'; path = "$($ids.job)/start[?]*"; status = 202; body = ''; times = 1 })
+    $script:Sleeps.Clear()
+    Refuses { & $quietTransport @{ action = 'StartJob'; id = $ids.job } } 'no execution appeared before the deadline'
+    Assert ($script:Sleeps.Count -eq 3 -and @($quiet.Requests | Where-Object { $_.path -clike '*/executions?*' }).Count -eq 4) 'The start did not poll the list to its deadline'
+    $quiet.ExecutionPolls = 100000
+    $hung = (& $quietTransport @{ action = 'StartJob'; id = $ids.job }).executions[0].name
+    $script:Sleeps.Clear()
+    Refuses { & $quietTransport @{ action = 'WaitExecution'; id = $ids.job; name = $hung; deadlineSeconds = 5 } } 'the execution did not end before the deadline'
+    Assert ($script:Sleeps.Count -eq 5) "The wait slept $($script:Sleeps.Count) times before its deadline, expected 5"
+    # Degraded is not an end: the wait polls past it to the execution's terminal status.
+    $quiet.ExecutionPolls = 0
+    $degraded = @((& $quietTransport @{ action = 'StartJob'; id = $ids.job }).executions | Where-Object { $_.name -cne $hung } | ForEach-Object { $_.name })
+    Assert ($degraded.Count -eq 1) "The second start did not add one execution beside the hung one: $($degraded -join ',')"
+    $degraded = $degraded[0]
+    Add-Fault $quiet GET "$($ids.job)/executions/$degraded[?]*" 200 (ConvertTo-Json -Compress -Depth 5 -InputObject @{ name = $degraded
+        id = "$($ids.job)/executions/$degraded"; properties = @{ status = 'Degraded' } })
+    $script:Sleeps.Clear()
+    $ended = & $quietTransport @{ action = 'WaitExecution'; id = $ids.job; name = $degraded; deadlineSeconds = 5 }
+    Assert ($ended.status -ceq 'Succeeded' -and $script:Sleeps.Count -eq 1) "The wait took a Degraded execution as ended (slept $($script:Sleeps.Count))"
+    # settle waits out a create in progress before it answers; an absence is already settled.
+    Add-VLiteS8FakeArmItem $arm $ids.apps.w1 'Microsoft.App/containerApps' @{ name = "vha-s8-$runId-w1"; location = 'westus2'; tags = @{}; properties = @{} }
+    $arm.Items[$ids.apps.w1].pending = 2
+    $script:Sleeps.Clear()
+    $settled = & $transport @{ action = 'GetExact'; id = $ids.apps.w1; settle = $true }
+    Assert ($settled.status -ceq 'Present' -and $settled.settled -eq $true -and $script:Sleeps.Count -eq 2) 'A settling readback did not wait out the create in progress'
+    Assert ((& $transport @{ action = 'GetExact'; id = $ids.apps.gw; settle = $true }).status -ceq 'Absent' -and $script:Sleeps.Count -eq 2) 'A settling readback waited on an absence'
+    $arm.Items[$ids.apps.w1].pending = 50
+    Refuses { & (New-TestTransport $arm 3) @{ action = 'GetExact'; id = $ids.apps.w1; settle = $true } } 'readback not settled before the deadline'
+    # Usages: the reused environment's quota list, through its pages; nothing else.
+    $usages = @(& $transport @{ action = 'EnvironmentUsages'; environmentId = $environment })
+    Assert ($usages.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $usages[0]) -ceq '{"currentValue":0.5,"limit":10,"name":"ManagedEnvironmentConsumptionCores","unit":"Count"}') "The usages differ: $(ConvertTo-VLiteS8Canonical $usages)"
+    Assert ((@($arm.Requests | Where-Object { $_.path -clike '*/usages?*' } | ForEach-Object { "$($_.method) $($_.path)" }) -join ',') -ceq "GET $environment/usages?api-version=2024-03-01") 'Usages were read from another path'
+    Refuses { & $transport @{ action = 'EnvironmentUsages'; environmentId = $script:VLiteS8Originals[2].id } } 'usages are read only for the reused qual environment'
+    Add-Fault $arm GET "$environment/usages[?]*" 200 '{"value":[{"name":"ManagedEnvironmentConsumptionCores","currentValue":0,"limit":10}]}'
+    Refuses { & $transport @{ action = 'EnvironmentUsages'; environmentId = $environment } } 'malformed ARM usage'
+    Add-Fault $arm GET "$environment/usages[?]*" 403 (ConvertTo-ErrorBody 'AuthorizationFailed')
+    Refuses { & $transport @{ action = 'EnvironmentUsages'; environmentId = $environment } } 'ARM list failed: HTTP 403 AuthorizationFailed'
+    foreach ($write in @(Get-Writes $arm) + @(Get-Writes $quiet)) {
+        $target = $write.path.Substring(0, $write.path.IndexOf('?'))
+        if ($write.method -ceq 'POST') { $target = $target.Substring(0, $target.Length - '/start'.Length) }
+        Assert ($target -cin $owned -and $write.method -cin @('PUT', 'POST')) "A job request wrote outside the plan-owned IDs: $($write.method) $($write.path)"
+    }
+
     # Inventory (decision 20e): the group, the subscription's ME_ groups, grants at or under the group.
     $arm = New-VLiteS8FakeArm
     $transport = New-TestTransport $arm
