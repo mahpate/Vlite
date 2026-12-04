@@ -754,3 +754,19 @@ and M13-M23. Synthetic directory-sync faults passing on Windows do not qualify
 the Unix syscall path. The full library's ten ignored tests remain ignored.
 The required twelve-mutant rerun remains incomplete for the isolation reason
 above. **Gates stay NOT PASSED.**
+
+### R3T mutant campaign (coordinator record)
+
+Pool campaign 87f96e52 (report `reports/87f96e52ccf94016a2bea72ca2749000/b47683d1ff0d47878222163f597a8a3c.md` at 74333693) ran on this code, in one external copy, restoring and hash-checking A between mutants. Selector: `cargo test --locked --features server --lib -- server::tenant_provisioning::seed`. The pristine baseline was 176 passed.
+
+| Mutants | Outcome |
+|---|---|
+| The 11 R3 call-site reversions (S at `PristinePresent`, `OwnStagingSync`, `LocalPresent`, `LocalSync`; R at `LocalExistingRead`, `LocalRaceRead`, `LocalReadback`, `SeedPresent`, `SeedPreflightRead`, `Seed`, `SeedRead`) | **11/11 killed.** Each failed 1 test with an assertion failure, Cargo exit 101 after `Compiling vlite`. |
+| R3-read-Unresolved (`Unavailable \| Unresolved` → `Unavailable`) | **Killed** by the direct helper test. Production `AuthorityStore::read()` still cannot return `Unresolved`, so this is pinned at the helper. |
+| H1 hook control (`local_fault::check` never fires) | **Killed.** |
+
+Coordinator verification of this code:
+- `cargo fmt --check` and clippy 1.100.0 (`--workspace --all-targets --all-features -D warnings`) are clean.
+- `server::tenant_provisioning::seed server::writer_authority::seed_publication`: 182 passed on `server` and 182 passed on `server ha-fault-barriers`.
+
+**Residual WPB1-R3 is closed on Windows.** The Unix directory-sync sites are pinned by the same hooks; real `cfg(unix)` failures still run only in CI's Linux jobs. M13-M23 remain NOT RUN (decision 37). Gates stay NOT PASSED.
