@@ -214,6 +214,50 @@ mod tests {
             .unwrap();
     }
 
+    /// Owner review R-F1: once a suffix owner is installed, the generic,
+    /// unfenced transitions (decision 23(a)'s `hand_over`,
+    /// `establish_authority`'s `hold` and `enable_writes`) neither clear the
+    /// fence nor acknowledge a handoff they did not make; only the fenced
+    /// `handoff_suffix` enables writes. The terminal `release` still ends
+    /// the operation, after which no suffix step is admitted.
+    #[test]
+    fn generic_transitions_never_bypass_the_suffix_fence() {
+        let (_, guards, tenant) = setup();
+        let operation = owner(1).operation_id;
+        for handed_over in [false, true] {
+            if handed_over {
+                guards
+                    .handoff_suffix(&tenant, &owner(1), || Ok(()))
+                    .unwrap();
+            }
+            let before = guards.current().unwrap().unwrap();
+            assert_eq!(before.suffix_owner, Some(owner(1)));
+            for (what, result) in [
+                ("enable_writes", guards.enable_writes(&tenant, &operation)),
+                ("hold", guards.hold(&tenant, &operation)),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    "lifecycle_guard_suffix_owned",
+                    "{what}, handed over: {handed_over}"
+                );
+                assert_eq!(guards.current().unwrap().unwrap(), before, "{what}");
+            }
+        }
+        guards.release(&tenant, &operation).unwrap();
+        assert_eq!(guards.current().unwrap().unwrap().state, State::Released);
+        assert!(
+            guards
+                .take_over_suffix(&tenant, &owner(2), || Ok(()))
+                .is_err()
+        );
+        assert!(
+            guards
+                .handoff_suffix(&tenant, &owner(1), || Ok(()))
+                .is_err()
+        );
+    }
+
     #[test]
     fn guard_rejects_wrong_owner_and_legacy_bytes_are_identical() {
         let legacy = format!(

@@ -40,6 +40,11 @@
 //! (`enable_writes`), so the successor can claim at E+1, and keeps custody
 //! through [`Guards::check_owner_after_transfer`], which also admits its
 //! write-enabled guard. No grant admits a transfer once writes are enabled.
+//!
+//! DD-009 E7 packet R: once a suffix owner is installed
+//! (`take_over_suffix`), only its fenced `handoff_suffix` enables writes;
+//! the generic `hold` and `enable_writes` refuse
+//! `lifecycle_guard_suffix_owned` (owner review R-F1).
 
 use super::*;
 use crate::server::authority::AuthorityStore;
@@ -443,6 +448,15 @@ impl Guards {
             None if to == State::Held => Cond::Create,
             None => return Err(not_held()),
             Some((guard, etag)) if guard.tenant == tenant && guard.operation_id == operation_id => {
+                // Owner review R-F1: these transitions are unfenced, so once a
+                // suffix owner is installed only its fenced handoff enables
+                // writes; the terminal release still ends the operation.
+                if guard.suffix_owner.is_some() && to != State::Released {
+                    return Err(conflict(
+                        "lifecycle_guard_suffix_owned",
+                        "a suffix owner holds this lifecycle guard; only its fenced handoff enables writes",
+                    ));
+                }
                 if guard.state == to {
                     return Ok(next);
                 }
