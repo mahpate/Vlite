@@ -7,6 +7,7 @@ use crate::server::{
     tenant_provisioning::{
         no_reader_sources::{C4Stage, SuffixLiveStage, VerifiedCampaignC4},
         no_readers_seam::{NoReadersAuthorizer, VerifiedNoReaders},
+        trusted_invocation::AbsentRoster,
     },
 };
 use cloud::fake::{Fault, Memory, Op};
@@ -23,13 +24,64 @@ struct State {
     plan: Result<Plan>,
     route: Result<Route>,
     authorized: bool,
+    generation: Result<u64>,
+    target: Result<control_state::Route>,
 }
 
-// Test-only closed inventory and route sources, not a WP-B1/C4 producer.
-pub(super) struct Sources {
+// Fake amendment-3 inputs, not a WP-B1/C4 producer.
+#[derive(Clone)]
+pub(in crate::server) struct Sources {
     state: Arc<Mutex<State>>,
-    data: Arc<Memory>,
     authorization: Vec<u8>,
+}
+
+fn startup(verified: &VerifiedEnrollment) -> StartupBinding {
+    use crate::server::failover::operations::phase_two::lifecycle::suffix::contract::ReceiptRef;
+    let b = verified.binding();
+    let reference = |o: &enrollment::ObjectBinding| ReceiptRef {
+        locator: o.name.clone(),
+        digest: o.sha256.clone(),
+        revision: o.etag.clone(),
+    };
+    StartupBinding {
+        claim: reference(&b.claim),
+        epoch: b.epoch,
+        writer: b.writer_id.clone(),
+        nonce: verified.target().startup_attempt_nonce.clone(),
+        first_head: Some(reference(&b.first_head)),
+    }
+}
+
+fn target_route(startup: &StartupBinding) -> control_state::Route {
+    let mut route = control_state::Route::dedicated_for_test(&"c".repeat(32), startup.epoch);
+    route.writer = format!("https://{}.internal", startup.writer);
+    route.reader = None;
+    route
+}
+
+impl AbsentPlanInputs for Sources {
+    fn roster(&self) -> Result<AbsentRoster> {
+        let state = self.state.lock().unwrap();
+        let plan = state.plan.as_ref().map_err(Clone::clone)?;
+        AbsentRoster::new(
+            plan.inventory.configuration_sha256.clone(),
+            plan.inventory.revision.clone(),
+        )
+    }
+
+    fn target_route(&self, startup: &StartupBinding) -> Result<control_state::Route> {
+        let target = self.state.lock().unwrap().target.clone()?;
+        assert_eq!(target.writer, target_route(startup).writer);
+        Ok(target)
+    }
+
+    fn control_generation(&self) -> Result<u64> {
+        self.state.lock().unwrap().generation.clone()
+    }
+
+    fn live_route(&self) -> Result<Route> {
+        self.state.lock().unwrap().route.clone()
+    }
 }
 
 struct FakeAuthorizer {
@@ -120,43 +172,6 @@ impl NoReadersAuthorizer for FakeAuthorizer {
     }
 }
 
-impl Sources {
-    pub(super) fn plan(&self, binding: &Binding) -> Result<Plan> {
-        let plan = self.state.lock().unwrap().plan.clone()?;
-        if &plan.binding != binding {
-            return Err(ClosureError::Changed("source binding"));
-        }
-        validate_plan(&plan)?;
-        if !matches!(binding.authority, Authority::NoReadersAuthorization(_))
-            || !plan.inventory.writer_roots.is_empty()
-        {
-            return Err(ClosureError::Unavailable(SOURCES));
-        }
-        kind(binding, &plan.inventory, &[])?;
-        Ok(plan)
-    }
-
-    pub(super) fn route(&self) -> Result<Route> {
-        self.state.lock().unwrap().route.clone()
-    }
-
-    pub(super) fn closure(&self, sets: &cloud::Sets, head: &HeadRef) -> Result<ReferenceClosure> {
-        let plan = self.state.lock().unwrap().plan.clone()?;
-        let reference = plan
-            .inventory
-            .current
-            .iter()
-            .chain(&plan.inventory.replacement)
-            .find(|reference| &reference.head == head)
-            .ok_or(ClosureError::Unavailable("archive member"))?;
-        let actual = archive_reference(sets, &self.data, head)?;
-        if &actual != reference {
-            return Err(ClosureError::Changed("archive object references"));
-        }
-        Ok(actual)
-    }
-}
-
 fn archive_reference(
     sets: &cloud::Sets,
     data: &Memory,
@@ -169,7 +184,7 @@ fn archive_reference(
     let root = format!("{prefix}sets/{}/", head.set_id);
     let object = |name: String, digest: &str| -> Result<ObjectRef> {
         let blob = data
-            .get(&name, u64::MAX)
+            .get(&name, 64 << 20)
             .map_err(|_| ClosureError::Unavailable("archive object"))?;
         if cloud::sha_hex(&blob.bytes) != digest {
             return Err(ClosureError::Changed("archive object digest"));
@@ -243,7 +258,7 @@ fn fixture() -> (
             desired: 0,
             old: vec![],
             successors: vec![],
-            current: vec![base, head.clone()],
+            current: vec![base],
             replacement: vec![head],
             inflight: vec![],
             restores: vec![],
@@ -251,7 +266,7 @@ fn fixture() -> (
         },
         route: Route {
             generation: 8,
-            sha256: "e".repeat(64),
+            sha256: control_state::route_digest(&target_route(&startup(&verified))),
             readers: vec![],
             binding_generation: target.memory_binding_generation,
         },
@@ -261,8 +276,9 @@ fn fixture() -> (
             route: Ok(plan.route.clone()),
             plan: Ok(plan),
             authorized: true,
+            generation: Ok(7),
+            target: Ok(target_route(&startup(&verified))),
         })),
-        data: env.data.clone(),
         authorization,
     };
     (env, verified, sources)
@@ -282,11 +298,37 @@ fn backend<'a>(
         .unwrap()
         .binding
         .clone();
-    let mut backend = Backend::verified(sets, verified, &binding)
+    Backend::verified(sets, verified, &binding)
         .unwrap()
-        .with_no_readers(FakeAuthorizer::new(sources));
-    backend.sources = Some(sources);
-    backend
+        .with_no_readers(FakeAuthorizer::new(sources))
+        .with_absent(Arc::new(sources.clone()))
+        .with_startup(startup(verified))
+}
+
+pub(in crate::server) fn adapter_fixture() -> (
+    crate::server::cloud_recovery::tests::Env,
+    VerifiedEnrollment,
+    Binding,
+    Sources,
+    Arc<dyn NoReadersAuthorizer>,
+    StartupBinding,
+) {
+    let (env, verified, sources) = fixture();
+    let binding = sources.state.lock().unwrap().plan.clone().unwrap().binding;
+    let authorizer = FakeAuthorizer::new(&sources);
+    let startup = startup(&verified);
+    (env, verified, binding, sources, authorizer, startup)
+}
+
+impl Sources {
+    pub(in crate::server) fn advance_route(&self) {
+        let mut state = self.state.lock().unwrap();
+        let plan = state.plan.as_mut().unwrap();
+        plan.route.generation += 1;
+        let generation = plan.route.generation;
+        state.route = Ok(plan.route.clone());
+        state.generation = Ok(generation - 1);
+    }
 }
 
 fn owner(fence: u64) -> Owner {
@@ -553,11 +595,11 @@ fn prepared_restart_keeps_fixed_ids_and_never_adopts_an_unindexed_checkpoint() {
 
 #[test]
 fn drained_and_every_partial_release_resume_with_exact_retained_history() {
-    for released in 0..=2 {
+    for released in 0..=1 {
         let (env, verified, sources) = fixture();
         let a = backend(&env.sets, &verified, &sources);
         let receipt = drained(&a);
-        assert_eq!(receipt.old_holds.len(), 2);
+        assert_eq!(receipt.old_holds.len(), 1);
         let drained_digest = journal::load(&a, &a, &a.binding, &owner(1))
             .unwrap()
             .digest
@@ -594,7 +636,7 @@ fn drained_and_every_partial_release_resume_with_exact_retained_history() {
         for reference in &receipt.replacement_holds {
             assert_eq!(b.held(&reference.id).unwrap().as_ref(), Some(reference));
         }
-        assert_eq!(b.read().unwrap().unwrap().0.holds.len(), 3);
+        assert_eq!(b.read().unwrap().unwrap().0.holds.len(), 2);
     }
 }
 
@@ -669,7 +711,7 @@ fn lost_prepared_readback_retains_all_holds_and_retry_adopts_exact_payload() {
     });
     assert!(begin(&a, &a, &env.sets, &verified, &a.binding, &owner(1)).is_err());
     let before = a.read().unwrap().unwrap().0;
-    assert_eq!(before.holds.len(), 3);
+    assert_eq!(before.holds.len(), 2);
     assert!(before.holds.values().all(|hold| !hold.released));
     assert!(before.entries.is_empty());
     assert!(matches!(
@@ -678,7 +720,7 @@ fn lost_prepared_readback_retains_all_holds_and_retry_adopts_exact_payload() {
     ));
     let held = begin(&a, &a, &env.sets, &verified, &a.binding, &owner(1)).unwrap();
     assert_eq!(before.holds, a.read().unwrap().unwrap().0.holds);
-    assert_eq!(held.receipt.old_holds.len(), 2);
+    assert_eq!(held.receipt.old_holds.len(), 1);
 }
 
 #[test]
@@ -770,14 +812,17 @@ fn missing_old_hold_or_changed_release_content_never_releases_another_protection
     );
     assert_eq!(a.read().unwrap().unwrap().0.holds, before.holds);
 
+    let (env, verified, sources) = fixture();
+    let a = backend(&env.sets, &verified, &sources);
+    let receipt = drained(&a);
     let (mut ledger, etag) = a.read().unwrap().unwrap();
-    ledger.holds.remove(&receipt.old_holds[1].id);
+    ledger.holds.remove(&receipt.old_holds[0].id);
     a.commit(&ledger, Some(&etag)).unwrap();
     assert!(matches!(
         resumed(&a, &owner(1)),
         Err(ClosureError::Changed("unexplained old hold"))
     ));
-    assert!(a.held(&receipt.old_holds[0].id).unwrap().is_some());
+    assert!(a.held(&receipt.replacement_holds[0].id).unwrap().is_some());
 }
 
 #[test]
@@ -831,22 +876,13 @@ fn absent_verification_is_unavailable_without_authorizer_and_reader_sources_refu
             .err(),
         Some(ClosureError::Unavailable(AUTHORIZATION))
     );
-    assert!(matches!(a.plan(), Err(ClosureError::Unavailable(_))));
+    assert!(matches!(a.plan(), Err(ClosureError::Changed(_))));
     assert!(a.drain().is_err());
     assert!(a.serving("reader").is_err());
 
     let a = backend(&env.sets, &verified, &sources);
-    let mut state = sources.state.lock().unwrap();
-    let plan = state.plan.as_mut().unwrap();
-    plan.inventory.writer_roots.push(Root {
-        volume: "C:".into(),
-        ancestors: vec!["C:\\reader".into()],
-    });
-    drop(state);
-    assert!(
-        a.plan().is_err(),
-        "a pathname is not a handle-resolved root"
-    );
+    sources.state.lock().unwrap().plan = Err(ClosureError::Unavailable("roster"));
+    assert!(a.plan().is_err(), "an unavailable roster must refuse");
     let (_, _, enrolled) = super::super::tests::fixture();
     let mut plan = enrolled.plan.borrow().clone();
     plan.inventory.old[0].slot = Root {
@@ -910,16 +946,541 @@ fn route_generation_supersession_preserves_authority_closures_and_hold_ids() {
     let held = start(&a);
     let before = a.read().unwrap().unwrap().0.holds;
     let authority = a.binding.authority.clone();
+    assert!(matches!(
+        backend(&env.sets, &verified, &sources).superseding().plan(),
+        Err(ClosureError::Changed("superseding route generation"))
+    ));
     let mut state = sources.state.lock().unwrap();
     let plan = state.plan.as_mut().unwrap();
     plan.route.generation += 1;
-    plan.route.sha256 = "f".repeat(64);
     state.route = Ok(plan.route.clone());
+    state.generation = Ok(8);
     drop(state);
-    let held = held.supersede(&a, &a, &env.sets, &verified).unwrap();
+    let superseding = backend(&env.sets, &verified, &sources).superseding();
+    superseding.take_over(&owner(1)).unwrap();
+    let held = held
+        .supersede(&superseding, &superseding, &env.sets, &verified)
+        .unwrap();
     assert!(held.superseded().is_some());
     assert_eq!(a.read().unwrap().unwrap().0.holds, before);
     let resolved = held.finish(&a, &a, &env.sets, &verified).unwrap();
     assert_eq!(resolved.route().generation, 9);
     assert_eq!(a.binding.authority, authority);
+}
+
+#[test]
+fn absent_plan_uses_checkpoint_a_and_fresh_roster_target_and_live_route() {
+    {
+        let (env, verified, sources) = fixture();
+        let grant = GrantAuthorizer::new(&sources, &verified, env.meta.clone());
+        let a = backend(&env.sets, &verified, &sources).with_no_readers(grant);
+        let held = start(&a);
+        check_sources(&a, &env.sets, &verified, &held.receipt).unwrap();
+        a.drain().unwrap();
+        held.finish(&a, &a, &env.sets, &verified).unwrap();
+    }
+    let (env, verified, sources) = fixture();
+    let a = backend(&env.sets, &verified, &sources);
+    let expected = sources.state.lock().unwrap().plan.clone().unwrap();
+    assert_eq!(a.plan().unwrap(), expected);
+    let held = start(&a);
+    sources.state.lock().unwrap().generation = Ok(99);
+    assert_eq!(a.plan().unwrap(), expected, "checkpoint A is immutable");
+    check_sources(&a, &env.sets, &verified, &held.receipt).unwrap();
+    let b = backend(&env.sets, &verified, &sources);
+    b.take_over(&owner(1)).unwrap();
+    assert!(matches!(resumed(&b, &owner(1)), Ok(Resumed::Prepared(_))));
+    let mut state = sources.state.lock().unwrap();
+    state.plan.as_mut().unwrap().inventory.revision = "1".repeat(64);
+    state.plan.as_mut().unwrap().inventory.configuration_sha256 = "2".repeat(64);
+    state.target.as_mut().unwrap().audience.push_str("-new");
+    state.route.as_mut().unwrap().sha256 = "3".repeat(64);
+    drop(state);
+    let changed = a.plan().unwrap();
+    assert_eq!(changed.inventory.revision, "1".repeat(64));
+    assert_eq!(changed.inventory.configuration_sha256, "2".repeat(64));
+    assert_ne!(changed.route.sha256, expected.route.sha256);
+    assert_ne!(changed.route.sha256, a.route().unwrap().sha256);
+    assert_eq!(a.route().unwrap().sha256, "3".repeat(64));
+    assert_eq!(
+        changed.route.binding_generation,
+        a.binding.binding_generation
+    );
+    assert_ne!(changed.route.binding_generation, changed.route.generation);
+    assert_ne!(
+        changed.route.binding_generation,
+        a.binding.lifecycle_generation
+    );
+    assert_eq!(changed.inventory.current.len(), 1);
+    assert_eq!(changed.inventory.replacement.len(), 1);
+    assert_eq!(
+        changed.inventory.current[0].head,
+        expected.inventory.current[0].head
+    );
+    assert_eq!(
+        changed.inventory.replacement[0].head,
+        expected.inventory.replacement[0].head
+    );
+}
+
+#[test]
+fn absent_inputs_fail_closed_without_startup_and_pass_each_error_through() {
+    for error in [
+        ClosureError::Unavailable("input unreadable"),
+        ClosureError::Changed("input changed"),
+        ClosureError::Invalid("input invalid"),
+    ] {
+        for input in ["roster", "target", "generation", "live"] {
+            let (env, verified, sources) = fixture();
+            let mut a = backend(&env.sets, &verified, &sources);
+            a.startup = None;
+            assert!(matches!(a.plan(), Err(ClosureError::Changed(_))));
+            a.startup = Some(startup(&verified));
+            let mut state = sources.state.lock().unwrap();
+            match input {
+                "roster" => state.plan = Err(error.clone()),
+                "target" => state.target = Err(error.clone()),
+                "generation" => state.generation = Err(error.clone()),
+                "live" => state.route = Err(error.clone()),
+                _ => unreachable!(),
+            }
+            drop(state);
+            assert_eq!(
+                if input == "live" {
+                    a.route().err()
+                } else {
+                    a.plan().err()
+                },
+                Some(error.clone()),
+                "{input}"
+            );
+        }
+    }
+    let (env, verified, sources) = fixture();
+    let a = backend(&env.sets, &verified, &sources);
+    sources.state.lock().unwrap().generation = Ok(u64::MAX);
+    assert!(a.plan().is_err(), "A must not wrap");
+}
+
+#[test]
+fn reader_enrollment_never_uses_absent_inputs_closures_or_ledger_holds() {
+    let (env, verified, sources) = fixture();
+    let mut a = backend(&env.sets, &verified, &sources);
+    let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+    let Authority::NoReadersAuthorization(object) = a.binding.authority else {
+        unreachable!()
+    };
+    a.binding.authority = Authority::ReaderEnrollment(object);
+    sources.state.lock().unwrap().plan = Err(ClosureError::Invalid("must not read"));
+    assert_eq!(a.plan().err(), Some(ClosureError::Unavailable(SOURCES)));
+    assert_eq!(
+        a.closure(&plan.inventory.replacement[0].head).err(),
+        Some(ClosureError::Unavailable(
+            "complete archive object references"
+        ))
+    );
+    assert!(matches!(a.route(), Err(ClosureError::Unavailable(_))));
+    assert_eq!(
+        a.hold("id", &plan.inventory.current[0], "reason").err(),
+        Some(ClosureError::Unavailable(SOURCES))
+    );
+}
+
+struct Pages {
+    inner: Arc<Memory>,
+    calls: AtomicUsize,
+    mode: &'static str,
+    reads: Mutex<Vec<(String, u64)>>,
+}
+
+impl ObjectStore for Pages {
+    fn get(&self, name: &str, max: u64) -> std::result::Result<cloud::Blob, StoreError> {
+        self.reads.lock().unwrap().push((name.into(), max));
+        self.inner.get(name, max)
+    }
+    fn download(
+        &self,
+        name: &str,
+        out: &mut dyn std::io::Write,
+        max: u64,
+    ) -> std::result::Result<u64, StoreError> {
+        self.inner.download(name, out, max)
+    }
+    fn put(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        cond: Cond<'_>,
+    ) -> std::result::Result<String, StoreError> {
+        self.inner.put(name, bytes, cond)
+    }
+    fn put_file(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        cond: Cond<'_>,
+    ) -> std::result::Result<String, StoreError> {
+        self.inner.put_file(name, path, cond)
+    }
+    fn delete(&self, name: &str) -> std::result::Result<(), StoreError> {
+        self.inner.delete(name)
+    }
+    fn list(&self, prefix: &str) -> std::result::Result<Vec<String>, StoreError> {
+        self.inner.list(prefix)
+    }
+    fn list_page(
+        &self,
+        prefix: &str,
+        marker: Option<&str>,
+        _count: usize,
+    ) -> std::result::Result<cloud::ObjectPage, StoreError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(match self.mode {
+            "empty" if n == 0 => cloud::ObjectPage {
+                names: vec![],
+                next_marker: Some("opaque".into()),
+            },
+            "empty" => {
+                assert_eq!(marker, Some("opaque"));
+                cloud::ObjectPage {
+                    names: vec![format!("{prefix}set/pin.json")],
+                    next_marker: None,
+                }
+            }
+            "cycle" => cloud::ObjectPage {
+                names: vec![],
+                next_marker: Some(format!("marker-{}", n % 2)),
+            },
+            "budget" => {
+                assert!(n < 1025, "unbounded page enumeration");
+                cloud::ObjectPage {
+                    names: vec![],
+                    next_marker: Some(format!("marker-{n}")),
+                }
+            }
+            _ => unreachable!(),
+        })
+    }
+}
+
+#[test]
+fn pin_paging_accepts_empty_continuations_but_bounds_cycles_and_page_count() {
+    for mode in ["empty", "cycle", "budget"] {
+        let (env, verified, sources) = fixture();
+        let mut a = backend(&env.sets, &verified, &sources);
+        let pages = Arc::new(Pages {
+            inner: env.meta.clone(),
+            calls: AtomicUsize::new(0),
+            mode,
+            reads: Mutex::new(vec![]),
+        });
+        a.store = pages.clone();
+        let result = a.pin_names();
+        match mode {
+            "empty" => {
+                assert_eq!(result.unwrap(), vec!["vlite/prod/reader-pins/set/pin.json"]);
+                assert_eq!(pages.calls.load(Ordering::SeqCst), 2);
+            }
+            "cycle" => {
+                assert_eq!(
+                    result.err(),
+                    Some(ClosureError::Invalid("raw pin continuation"))
+                );
+                assert_eq!(pages.calls.load(Ordering::SeqCst), 3);
+            }
+            "budget" => {
+                assert_eq!(
+                    result.err(),
+                    Some(ClosureError::Unavailable("raw pin page budget"))
+                );
+                assert_eq!(pages.calls.load(Ordering::SeqCst), 1024);
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn enumerated_archive_objects_restore_completely_and_retain_conservative_earlier_bundles() {
+    let (env, authority, claim) = crate::server::cloud_recovery::tests::setup_ha();
+    crate::server::cloud_recovery::tests::checkpoint_ha(&env, &authority, &claim, 5..=6);
+    crate::server::cloud_recovery::tests::checkpoint_ha(&env, &authority, &claim, 7..=8);
+    let head = authority.read().unwrap().record.head.unwrap();
+    let objects = env.sets.ha_head_objects(&head).unwrap();
+    let expected = archive_reference(&env.sets, &env.data, &head).unwrap();
+    let mut names = expected
+        .segments
+        .iter()
+        .map(|o| o.name.clone())
+        .collect::<BTreeSet<_>>();
+    names.insert(expected.manifest.name);
+    names.insert(expected.index.unwrap().name);
+    assert_eq!(
+        objects
+            .iter()
+            .map(|o| o.name.clone())
+            .collect::<BTreeSet<_>>(),
+        names
+    );
+    assert!(objects.windows(2).all(|pair| pair[0].name < pair[1].name));
+    let archive = env.sets.open_archive_ha_at(&head).unwrap();
+    for checkpoint in archive.checkpoints() {
+        assert!(
+            objects
+                .iter()
+                .any(|o| o.sha256 == checkpoint.checkpoint.bundle_sha256)
+        );
+    }
+    let pin = env
+        .sets
+        .pin(
+            &head.set_id,
+            "closure-completeness",
+            cloud::PinKind::Operation,
+            10,
+        )
+        .unwrap();
+    let restore = |omitted: Option<&str>| {
+        let data = Arc::new(Memory::default());
+        for object in &objects {
+            if omitted != Some(object.name.as_str()) {
+                data.set_raw(&object.name, &env.data.raw(&object.name).unwrap());
+            }
+        }
+        let sets = cloud::fake::reader_view(&env.meta, &data, "vlite/prod/");
+        sets.open_archive_ha_at(&head)?;
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = sets.fetch(&head.set_id, &pin.id, dir.path())?;
+        let replayed = sets.restore_ha_head(&fetched, dir.path(), &head)?.unwrap();
+        assert_eq!(replayed.checkpoint.sequence, head.sequence);
+        assert_eq!(
+            std::fs::read(&fetched.database).unwrap(),
+            std::fs::read(env.dir.path().join("source.vlite")).unwrap(),
+            "restore must reproduce the source database exactly",
+        );
+        Ok::<(), crate::server::ApiError>(())
+    };
+    restore(None).unwrap();
+    let mut unneeded = BTreeSet::new();
+    for object in &objects {
+        if restore(Some(&object.name)).is_ok() {
+            unneeded.insert(object.sha256.clone());
+        }
+        let original = env.data.raw(&object.name).unwrap();
+        env.data.remove(&object.name);
+        assert!(
+            env.sets.ha_head_objects(&head).is_err(),
+            "closure must retain {}",
+            object.name
+        );
+        env.data.set_raw(&object.name, &original);
+    }
+    assert_eq!(
+        unneeded,
+        archive.checkpoints()[..archive.checkpoints().len() - 1]
+            .iter()
+            .map(|checkpoint| checkpoint.checkpoint.bundle_sha256.clone())
+            .collect(),
+        "only non-final checkpoint bundles are conservative extras for restore at H",
+    );
+}
+
+#[test]
+fn archive_object_digests_and_etag_read_bound_are_enforced() {
+    let (env, verified, sources) = fixture();
+    let a = backend(&env.sets, &verified, &sources);
+    let head = &a.plan().unwrap().inventory.replacement[0].head;
+    let objects = env.sets.ha_head_objects(head).unwrap();
+    for object in &objects {
+        let original = env.data.raw(&object.name).unwrap();
+        env.data.set_raw(&object.name, b"wrong bytes");
+        assert!(env.sets.ha_head_objects(head).is_err(), "{}", object.name);
+        assert!(a.closure(head).is_err(), "{}", object.name);
+        env.data.set_raw(&object.name, &original);
+    }
+    let database = &a.plan().unwrap().inventory.replacement[0].segments[0].name;
+    env.data.set_raw(database, &vec![0; (64 << 20) + 1]);
+    let error = env.sets.ha_head_objects(head).err().unwrap();
+    assert_eq!(
+        error.code, "ha_head_objects_unavailable",
+        "oversize must refuse at the read bound, before digest validation"
+    );
+    assert!(matches!(a.closure(head), Err(ClosureError::Unavailable(_))));
+}
+
+#[test]
+fn absent_run_reads_each_archive_payload_37_times_and_every_get_is_bounded() {
+    let (env, verified, sources) = fixture();
+    let data = Arc::new(Pages {
+        inner: env.data.clone(),
+        calls: AtomicUsize::new(0),
+        mode: "reads",
+        reads: Mutex::new(vec![]),
+    });
+    let sets = cloud::Sets::new(env.meta.clone(), data.clone(), false, "vlite/prod/".into());
+    let a = backend(&sets, &verified, &sources);
+    data.reads.lock().unwrap().clear();
+    let held = start(&a);
+    held.finish(&a, &a, &sets, &verified).unwrap();
+    let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+    let reads = data.reads.lock().unwrap();
+    for closure in plan
+        .inventory
+        .current
+        .iter()
+        .chain(&plan.inventory.replacement)
+    {
+        for object in &closure.segments {
+            assert_eq!(
+                reads
+                    .iter()
+                    .filter(|(name, _)| name == &object.name)
+                    .count(),
+                37,
+                "each object is read once per closure() call for its head"
+            );
+        }
+    }
+    assert!(reads.iter().all(|(_, max)| *max > 0 && *max <= 64 << 20));
+    assert!(reads.iter().any(|(_, max)| *max == 64 << 20));
+    let total: usize = reads
+        .iter()
+        .map(|(name, _)| env.data.raw(name).unwrap().len())
+        .sum();
+    eprintln!(
+        "ABSENT begin+finish: {} data GETs, {total} data bytes (including K1 metadata)",
+        reads.len()
+    );
+}
+
+struct GrantAuthorizer {
+    inner: Arc<FakeAuthorizer>,
+    store: Arc<Memory>,
+    invocation: Mutex<(String, Vec<u8>)>,
+    packet_stage: Vec<u8>,
+    now_ms: std::sync::atomic::AtomicU64,
+}
+
+impl GrantAuthorizer {
+    fn new(sources: &Sources, verified: &VerifiedEnrollment, store: Arc<Memory>) -> Arc<Self> {
+        let inner = FakeAuthorizer::new(sources);
+        let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+        let proof = inner
+            .authorize(&sources.authorization, verified, &plan)
+            .unwrap();
+        let stage = serde_json::to_vec(proof.c4().stage()).unwrap();
+        Arc::new(Self {
+            inner,
+            store,
+            invocation: Mutex::new(("invocation-1".into(), stage.clone())),
+            packet_stage: stage,
+            now_ms: std::sync::atomic::AtomicU64::new(1_000_000),
+        })
+    }
+}
+
+impl NoReadersAuthorizer for GrantAuthorizer {
+    fn authorize(
+        &self,
+        bytes: &[u8],
+        verified: &VerifiedEnrollment,
+        plan: &Plan,
+    ) -> Result<VerifiedNoReaders> {
+        const OBSERVED_MS: u64 = 1_000_000;
+        const MAX_AGE_MS: u64 = 300_000;
+        const SKEW_MS: u64 = 30_000;
+        let now = self.now_ms.load(Ordering::SeqCst);
+        if now.saturating_add(SKEW_MS) < OBSERVED_MS || now > OBSERVED_MS + MAX_AGE_MS + SKEW_MS {
+            return Err(ClosureError::Changed("C4 freshness"));
+        }
+        let invocation = self.invocation.lock().unwrap();
+        if invocation.1 != self.packet_stage {
+            return Err(ClosureError::Invalid("C4 stage"));
+        }
+        let record = serde_json::to_vec(&*invocation).unwrap();
+        let name = "test-c4/single-packet-use.json";
+        match self.store.put(name, &record, Cond::Create) {
+            Ok(_) | Err(StoreError::Conflict) => {}
+            Err(_) => return Err(ClosureError::Unavailable("C4 use journal")),
+        }
+        let readback = self
+            .store
+            .get(name, MAX_BYTES as u64)
+            .map_err(|_| ClosureError::Unavailable("C4 use readback"))?;
+        if readback.bytes != record {
+            return Err(ClosureError::Invalid("C4 single use"));
+        }
+        self.inner.authorize(bytes, verified, plan)
+    }
+}
+
+#[test]
+fn one_grant_adopts_repeated_authorizations_and_restart_but_never_another_grant_or_stale_packet() {
+    let (env, verified, sources) = fixture();
+    let grant = GrantAuthorizer::new(&sources, &verified, env.meta.clone());
+    let a = backend(&env.sets, &verified, &sources).with_no_readers(grant.clone());
+    let held = start(&a);
+    check_sources(&a, &env.sets, &verified, &held.receipt).unwrap();
+    a.drain().unwrap();
+    let journal = env.meta.raw("test-c4/single-packet-use.json").unwrap();
+    drop(held);
+    let restarted = GrantAuthorizer::new(&sources, &verified, env.meta.clone());
+    let b = backend(&env.sets, &verified, &sources).with_no_readers(restarted.clone());
+    b.take_over(&owner(1)).unwrap();
+    let Resumed::Prepared(held) = resumed(&b, &owner(1)).unwrap() else {
+        panic!("Prepared restart")
+    };
+    let resolved = held.finish(&b, &b, &env.sets, &verified).unwrap();
+    assert!(matches!(resolved.kind(), ClosureKind::NoReadersRequired(_)));
+    assert_eq!(
+        env.meta.raw("test-c4/single-packet-use.json").unwrap(),
+        journal
+    );
+    let plan = b.plan().unwrap();
+    restarted.now_ms.store(1_330_001, Ordering::SeqCst);
+    assert_eq!(
+        b.verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+            .err(),
+        Some(ClosureError::Changed("C4 freshness"))
+    );
+    restarted.now_ms.store(969_999, Ordering::SeqCst);
+    assert_eq!(
+        b.verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+            .err(),
+        Some(ClosureError::Changed("C4 freshness"))
+    );
+    restarted.now_ms.store(1_000_000, Ordering::SeqCst);
+    restarted.invocation.lock().unwrap().0 = "invocation-2".into();
+    assert_eq!(
+        b.verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+            .err(),
+        Some(ClosureError::Invalid("C4 single use"))
+    );
+    {
+        let mut invocation = restarted.invocation.lock().unwrap();
+        let mut stage: C4Stage = serde_json::from_slice(&invocation.1).unwrap();
+        let C4Stage::SuffixLive(ref mut live) = stage else {
+            unreachable!()
+        };
+        live.attempt_id = "second-grant".into();
+        live.fence += 1;
+        invocation.1 = serde_json::to_vec(&stage).unwrap();
+    }
+    assert_eq!(
+        b.verify_no_readers_authorization(&sources.authorization, &verified, &plan)
+            .err(),
+        Some(ClosureError::Invalid("C4 stage"))
+    );
+    assert_eq!(
+        env.meta.raw("test-c4/single-packet-use.json").unwrap(),
+        journal
+    );
+    let c = backend(&env.sets, &verified, &sources).with_no_readers(restarted);
+    c.take_over(&owner(2)).unwrap();
+    let holds = c.read().unwrap().unwrap().0.holds;
+    assert!(matches!(
+        resumed(&c, &owner(2)),
+        Err(ClosureError::Invalid("C4 stage"))
+    ));
+    assert_eq!(c.read().unwrap().unwrap().0.holds, holds);
 }

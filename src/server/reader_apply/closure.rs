@@ -468,6 +468,10 @@ pub(in crate::server) fn begin(
 }
 
 impl ParentHeld {
+    pub(in crate::server) fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
     pub(in crate::server) fn route(&self) -> &Route {
         &self.receipt.plan.route
     }

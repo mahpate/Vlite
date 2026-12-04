@@ -2231,3 +2231,79 @@ mod tests {
         );
     }
 }
+
+pub(in crate::server) struct HaObject {
+    pub name: String,
+    pub sha256: String,
+    pub etag: String,
+}
+
+impl Sets {
+    /// Amendment 3 AB4's completeness statement (`dd009-e7-scope.md`):
+    /// H reads manifest.json, every manifest object, every checkpoint's
+    /// segment and bundle, and the index. Return that exact set, ordered
+    /// by name, after reading and hashing each data-store object.
+    ///
+    /// Whole-object ETag reads are limited to 64 MiB per object and 256 MiB
+    /// total per closure to bound memory/I/O until RK1 is resolved: add an
+    /// ObjectStore properties method with an Azure HEAD override before
+    /// production-sized baselines. Opening also reads bounded metadata.
+    pub(in crate::server) fn ha_head_objects(
+        &self,
+        head: &HeadRef,
+    ) -> Result<Vec<HaObject>, ApiError> {
+        const MAX_HA_OBJECT_BYTES: u64 = 64 << 20;
+        const MAX_HA_CLOSURE_BYTES: u64 = 256 << 20;
+        let archive = self.open_archive_ha_at(head)?;
+        let mut objects = std::collections::BTreeMap::new();
+        objects.insert(
+            self.manifest_key(&head.set_id),
+            head.manifest_sha256.clone(),
+        );
+        for object in &archive.manifest.manifest.objects {
+            objects.insert(
+                self.object_key(&head.set_id, &object.sha256),
+                object.sha256.clone(),
+            );
+        }
+        for checkpoint in archive.checkpoints() {
+            for digest in [
+                &checkpoint.checkpoint.segment_sha256,
+                &checkpoint.checkpoint.bundle_sha256,
+            ] {
+                objects.insert(self.object_key(&head.set_id, digest), digest.clone());
+            }
+        }
+        if let Some(digest) = &head.index_sha256 {
+            objects.insert(self.object_key(&head.set_id, digest), digest.clone());
+        }
+        let mut total = 0u64;
+        let mut references = Vec::with_capacity(objects.len());
+        for (name, sha256) in objects {
+            let unavailable = || {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ha_head_objects_unavailable",
+                    "HA closure object is unreadable or exceeds the bounded ETag read budget",
+                )
+            };
+            let remaining = MAX_HA_CLOSURE_BYTES
+                .saturating_sub(total)
+                .min(MAX_HA_OBJECT_BYTES);
+            let blob = self.data.get(&name, remaining).map_err(|_| unavailable())?;
+            if blob.bytes.len() as u64 > remaining {
+                return Err(unavailable());
+            }
+            total += blob.bytes.len() as u64;
+            if sha_hex(&blob.bytes) != sha256 || blob.etag.is_empty() {
+                return Err(corrupt("the HA closure object digest or ETag is invalid"));
+            }
+            references.push(HaObject {
+                name,
+                sha256,
+                etag: blob.etag,
+            });
+        }
+        Ok(references)
+    }
+}
