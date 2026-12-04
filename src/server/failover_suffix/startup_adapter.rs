@@ -10,7 +10,7 @@
 //! Production construction belongs to I, after G's qualification (D9).
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use super::{
     contract,
@@ -19,7 +19,7 @@ use super::{
 use crate::server::{
     authority::{self, AuthorityError, AuthorityStore, WriterProfile},
     cloud_backup::{self as cloud, StoreError},
-    image_quarantine::{Context, Unknown},
+    image_quarantine::{Context, Evidence, Unknown},
     tenant_provisioning::TransferLanded,
     writer_authority::image::{self, Receipt, history},
 };
@@ -33,13 +33,53 @@ fn pending(category: &str, subject: &str) -> PortError {
     })
 }
 
+pub(super) trait ClaimHistory: Send + Sync {
+    fn registered(&self, nonce: &str) -> Evidence<history::Registered>;
+}
+
+pub(super) struct LocalClaimHistory {
+    history_epoch: PathBuf,
+}
+
+impl LocalClaimHistory {
+    pub(super) fn new(history_epoch: PathBuf) -> Self {
+        Self { history_epoch }
+    }
+}
+
+impl ClaimHistory for LocalClaimHistory {
+    fn registered(&self, nonce: &str) -> Evidence<history::Registered> {
+        history::read(&self.history_epoch)?
+            .into_iter()
+            .find(|entry| entry.registration.attempt.nonce == nonce)
+            .ok_or(Unknown::Invalid("claim nonce"))
+    }
+}
+
+fn same_store(attempt: &cloud::Target, target: &cloud::Target) -> bool {
+    let cloud::Target {
+        endpoint,
+        account,
+        container,
+        coordination_container,
+        prefix,
+        auth: _,
+        client_id: _,
+    } = attempt;
+    endpoint == &target.endpoint
+        && account == &target.account
+        && container == &target.container
+        && coordination_container == &target.coordination_container
+        && prefix == &target.prefix
+}
+
 /// E5's `StartupPort` for one suffix-owned transfer (packet S).
 pub(super) struct StartupAdapter {
     sets: cloud::Sets,
     target: cloud::Target,
     authority_store_id: String,
     context: Context,
-    history_epoch: PathBuf,
+    history: Arc<dyn ClaimHistory>,
 }
 
 impl StartupAdapter {
@@ -51,14 +91,14 @@ impl StartupAdapter {
         target: cloud::Target,
         authority_store_id: String,
         context: Context,
-        history_epoch: PathBuf,
+        history: Arc<dyn ClaimHistory>,
     ) -> Self {
         Self {
             sets,
             target,
             authority_store_id,
             context,
-            history_epoch,
+            history,
         }
     }
 
@@ -115,7 +155,6 @@ impl StartupAdapter {
         if record.epoch != receipt.claim_epoch
             || record.writer_id.as_deref() != Some(receipt.writer_id.as_str())
             || record.base != original.base
-            || record.claimed_unix_ms != Some(receipt.claimed_unix_ms)
             || (record.phase == authority::Phase::Recovering
                 && record.revision != receipt.claim_revision)
         {
@@ -166,7 +205,7 @@ impl StartupPort for StartupAdapter {
             || attempt.installation_id != original.installation_id
             || attempt.scope_id != original.scope_id
             || attempt.lineage != original.lineage
-            || attempt.target != self.target
+            || !same_store(&attempt.target, &self.target)
             || attempt.revision != original.revision
             || attempt.base
                 != (image::BaseRef {
@@ -178,20 +217,17 @@ impl StartupPort for StartupAdapter {
         {
             return Err(pending("Invalid", "claim binding"));
         }
-        let history = history::read(&self.history_epoch).map_err(|error| {
-            pending(
-                match error {
-                    Unknown::Missing(_) => "Missing",
-                    Unknown::Unreadable(_) => "Unreadable",
-                    _ => "Invalid",
-                },
-                "attempt history",
-            )
+        let registered = self.history.registered(&attempt.nonce).map_err(|error| {
+            let (category, subject) = match error {
+                Unknown::Missing(subject) => ("Missing", subject),
+                Unknown::Unreadable(subject) => ("Unreadable", subject),
+                Unknown::Invalid(subject) => ("Invalid", subject),
+                Unknown::Changed => ("Changed", "attempt history"),
+                Unknown::Persistence => ("Persistence", "attempt history"),
+                Unknown::Capacity => ("Capacity", "attempt history"),
+            };
+            pending(category, subject)
         })?;
-        let registered = history
-            .iter()
-            .find(|entry| entry.registration.attempt.nonce == attempt.nonce)
-            .ok_or_else(|| pending("Invalid", "claim nonce"))?;
         if registered.registration.attempt != *attempt
             || registered.registration.context != self.context
         {
