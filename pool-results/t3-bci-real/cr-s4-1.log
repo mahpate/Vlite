@@ -1,0 +1,48 @@
+cr-s4-1: job ha-cr-s4-1, 21 required cases from src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json
+::group::lib (19 named tests)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.59s
+     Running unittests src\lib.rs (target\debug\deps\vlite-382f6b4fd8056f62.exe)
+
+running 19 tests
+test server::reader_apply::closure::authority_tests::absent_closes_resolves_and_restarts_without_holds_or_k2b ... ok
+test server::tenant_provisioning::worker::readers::tests::dd009_evidence_binding_dispatches_like_the_worker ... ok
+test server::reader_apply::closure::production::tests::reader_enrollment_never_uses_absent_inputs_closures_or_ledger_holds ... ok
+test server::tenant_provisioning::worker::readers::tests::dd009_managed_change_never_reaches_ordinary_resolve_the_adapter_or_a_claim ... ok
+test server::reader_apply::closure::production::tests::absent_refuses_holds_and_ambiguous_checkpoint_settles_without_them ... ok
+test server::tenant_provisioning::worker::readers::tests::dd009_enrollment_binding_is_recorded_fence_held_after_the_claim ... ok
+test server::reader_apply::closure::production::tests::no_readers_seam_rechecks_name_sha256_and_etag_on_every_proof ... ok
+test server::reader_apply::closure::authority_tests::absent_rejects_current_and_replacement_even_when_authorizer_accepts ... ok
+test server::reader_apply::tests::strict_marked_authority_refuses_a_legacy_config_before_listing_pins_or_slots ... ok
+test server::reader_apply::closure::production::tests::absent_plan_uses_checkpoint_a_and_fresh_roster_target_and_live_route ... ok
+test server::reader_apply::tests::strict_reader_binding_generation_must_match_its_service ... ok
+test server::tenant_provisioning::seed::no_readers_authorization::tests::k4_composition::k4_real_wp_b1_accepts_production_begin_finish_and_rejects_k3_inventory ... ok
+test server::tenant_provisioning::worker::readers::tests::dd009_authority_moving_before_the_claim_is_stale_and_claims_nothing ... ok
+test server::tenant_provisioning::worker::readers::tests::dd009_profile_disagreement_or_bad_authority_refuses_without_fallback ... ok
+test server::reader_apply::closure::production::tests::absent_inputs_fail_closed_without_startup_and_pass_each_error_through ... ok
+test server::reader_apply::closure::production::tests::absent_plan_is_byte_stable_across_successor_appends_finish_resume_and_supersede ... ok
+test server::reader_apply::tests::strict_reenrollment_accepts_only_a_later_baseline_of_the_same_claim ... ok
+test server::reader_apply::tests::strict_enroll_authenticates_both_objects_before_pins_or_slots ... ok
+test server::reader_apply::enrollment::tests::enrollment_verify_refuses_forged_replayed_stale_or_missing_linkage ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 4047 filtered out; finished in 0.95s
+
+tested-executable lib sha256=a9ac0fec89bfa3cd399c618bc98bffb34f2663e0c58b50f21926a84636408b76
+::endgroup::
+::group::server_reader_apply_cli
+   Compiling vlite v0.7.12 (C:\Users\mahpate\.copilot-peer\work\9370b34c0890499f8e2a22fc6c45cf3e-a1\checkout)
+note: did not finalize incremental compilation session directory `\\?\Q:\CopilotPool\worker-work-cpc-mahpa-z9s8k\9370b34c0890499f8e2a22fc6c45cf3e-a1\checkout\target\debug\incremental\vlite-0ssahxz9nicf1\s-hos2g3nt4p-15ax96z-working`: Access is denied. (os error 5)
+  |
+  = help: the next build will not be able to reuse work from this compilation
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 29s
+     Running tests\server_reader_apply_cli.rs (target\debug\deps\server_reader_apply_cli-579b5191bfdc776e.exe)
+
+running 2 tests
+test legacy_reader_with_memory_bindings_is_unchanged ... ok
+test strict_reader_refuses_memory_bindings_before_any_effect ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 6.33s
+
+tested-executable server_reader_apply_cli sha256=f599adff0c7cb0d88661fc70a13a31a794b945eef8cce3673aa7f93422893cbd
+::endgroup::
+All 21 cr-s4-1 required cases passed in 2 targets.
