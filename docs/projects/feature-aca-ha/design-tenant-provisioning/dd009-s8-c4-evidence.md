@@ -1,6 +1,6 @@
 # DD-009 S8 C4 evidence wire contract, v1
 
-**Production C4: NOT PASSED.** This is the wire contract of the S8 C4 collector, `deploy/azure-container-apps/ha/s8-c4-evidence.ps1`. Version 1 conforms to decision 36 and its amendment 1, which fold in S5's item-0 amendment 2 (`20952d5d`). Lane B's verifier is written against this text. Where this text and those decisions differ, the decisions win and this text is corrected.
+**Production C4: NOT PASSED.** This is the wire contract of the S8 C4 collector, `deploy/azure-container-apps/ha/s8-c4-evidence.ps1`. Version 1 conforms to decision 36 and its amendment 1, which fold in S5's item-0 amendment 2 (`20952d5d`). It also reads the lines of item-0 amendment 3 (`2100cd80`). Lane B's verifier is written against this text. Where this text and those decisions differ, the decisions win and this text is corrected.
 
 The collector makes GET calls only and is tested offline against a synthetic ARM fake. Decision 35's predicate, `no-legitimate-unretained-reader/1`, covers product-issued or deployment-configured reader paths in the exact S8 resource group. The protocol participants are w0, gw, drv and the authenticated run actor. Inherited subscription, management-group and root principals are bypass principals: enumerated and retained, never exempted by omission, and never written to this repository. A CANDIDATE packet does not establish historical absence.
 
@@ -24,7 +24,10 @@ v0 is the pool's collector (`3ebfa0d3`, pool ec19e2c9). v1:
 Dot-source `deploy/azure-container-apps/ha/s8-c4-evidence.ps1`. It imports the qualification helpers without invoking the harness. Every function has the `VLiteS8C4` prefix, and arguments are positional.
 
 ```text
-ConvertFrom-VLiteS8C4ProductLines Lines                    -> {scope, archive, archive_target_digest, seed_authorization:{bytes, name, etag}}
+ConvertFrom-VLiteS8C4ProductLines Lines                    -> {scope, archive, archive_target_digest, seed_authorization, seed_intent, seed_receipt}
+ConvertFrom-VLiteS8C4StageLine Lines Binding OperationId   -> {operation_id, attempt_id, fence, reservation}
+New-VLiteS8C4SeedPreflightStage Product Retention          -> the seed-preflight stage
+New-VLiteS8C4SuffixLiveStage Stage Retention               -> the suffix-live stage
 New-VLiteS8C4Retention Publish                             -> a retention context
 New-VLiteS8C4Artifact Bytes MediaType Retention            -> ArtifactRef
 New-VLiteS8C4CampaignBinding Expected Product Incarnations -> CampaignBinding
@@ -38,6 +41,7 @@ Format-VLiteS8C4Summary Evidence
 ```
 
 - `State` is `@{ Send; Publish }`. `Send` is wrapped GET-only before any call: a non-GET refuses `non-GET` and is never sent. `Publish` is the create-only publisher described under Retention. Without one, collection refuses `retention`.
+- A product object (`seed_authorization`, `seed_intent`, `seed_receipt`, `reservation`) is `{bytes, name, etag}`: the product object's exact bytes, and its product name and ETag, which never become a `retention_revision`.
 - `Expected` holds `runId`, `subscriptionId`, `resourceGroupId`, `directoryId`, `accountId`, `evidenceContainerId`, `containerIds` (every run container, the evidence container included), `identities={w0,gw,drv}`, `apps={w0,gw}`, `jobs`, plan-shaped `grants`, `imageDigest`, `binarySha256`, `candidateCommit`, `harnessCommit`, `toolSha256`, `platform`, `phase1Plan`, `phase2Plan`, `templates` (workload ID to `Get-VLiteS8C4Projection`), `runActorObjectId`, the baseline resource IDs `originals`, and `binding`. Every value the binding also carries must agree with it, or the call refuses `c4_binding_mismatch`. The archive container is never an input: it derives from the binding.
 - `LedgerBytes` are the run ledger's exact JSONL bytes, as `New-VLiteS8LedgerWriter` appends them: at most 16 MiB of strict UTF-8, empty or LF-terminated, each line a JSON object with a string `resourceId`. `ledger_records` counts these lines, as packet B does. It is not the number of latest records, because a run appends a line for every state change.
 - `LedgerRecords` must be exactly the latest line for each resource, in first-seen order: what `Read-VLiteS8Ledger` returns for those bytes. Otherwise the builder refuses `ledger`, so a packet is always evaluated over the ledger it retains.
@@ -45,22 +49,27 @@ Format-VLiteS8C4Summary Evidence
 - A builder returns `Bytes` (the packet's canonical bytes), `Sha256` (raw), `Digest` (the packet's `TaggedDigest`), `Ref` (the packet's own `ArtifactRef`, already published), `Binding`, `Artifacts` (raw hash to bytes), the protected `Bypass` rows and local `RunResourceIds`.
 - `ConvertFrom-VLiteS8C4Packet` checks canonical bytes, closed shapes, the scan matrix, page chains, order, digests and result consistency. A live packet names no binding, so it is read against the trusted binding, the second argument; without one the parser refuses. It is a parser, not packet B's verifier.
 
-Refusals throw `s8_c4_refused: <rule>`. The rules are `non-GET`, `retention`, `product-half`, `incarnation`, `binding`, `c4_binding_mismatch`, `foundation-input`, `ledger`, `foundation`, `foundation-time`, `stage`, `c4_ledger_rewritten`, `packet-schema`, `canonical-profile`, `expected`, and the scan-local rules an incomplete scan records.
+Refusals throw `s8_c4_refused: <rule>`. The rules are `non-GET`, `retention`, `product-half`, `incarnation`, `binding`, `c4_binding_mismatch`, `foundation-input`, `ledger`, `foundation`, `foundation-time`, `stage`, `stage-line`, `c4_ledger_rewritten`, `packet-schema`, `canonical-profile`, `expected`, and the scan-local rules an incomplete scan records.
 
 ## The product half and the binding
 
-S5's read-only verb `vlite-server tenant-deployment campaign-binding` prints two lines first. Each is `<marker> <JCS>`, printable ASCII, at most 16 KiB:
+S5's read-only verb `vlite-server tenant-deployment campaign-binding` prints four lines first (item 0 amendments 2 and 3). Each is `<marker> <JCS>`, printable ASCII, at most 16 KiB:
 
 ```text
 vlite.dd009-product-binding/1 {"archive":TrustedStoreScope,"archive_target_digest":ArchiveTargetDigest,"schema":"vlite.dd009-product-binding/1","scope":Scope}
-vlite.dd009-seed-authorization/1 {"byte_length":SafeUInt,"bytes_base64":Base64,"etag":String,"name":String,"raw_sha256":Hash,"schema":"vlite.dd009-seed-authorization/1","tenant_id":Hex32}
+vlite.dd009-seed-authorization/1 ProductObject
+vlite.dd009-seed-intent/1 ProductObject
+vlite.dd009-seed-receipt/1 ProductObject
+
+ProductObject = {"byte_length":SafeUInt,"bytes_base64":Base64,"etag":String,"name":String,"raw_sha256":Hash,"schema":<its marker>,"tenant_id":Hex32}
 ```
 
-`ConvertFrom-VLiteS8C4ProductLines` reads only those two lines, in that order, and never the report after them.
+`ConvertFrom-VLiteS8C4ProductLines` reads only those four lines, in that order, and never the report after them.
 - Each JSON must equal its own canonical form, carry its marker as `schema`, and have exactly its fields.
 - `bytes_base64` is standard padded base64 that re-encodes to itself. The decoded bytes must match `raw_sha256` and `byte_length`, and `tenant_id` must equal `scope.tenant_id`.
+- Each object's `name` must be WP-B1's (`60f0956b`): `{scope.authority.prefix}seed-origins/v1/{scope.tenant_id}/` followed by `no-readers-authorization.json`, `seed-intent.json` or `seed-receipt.json`. The verb reads them through the authority target whose coordination store and prefix are `scope.authority`.
 - Anything else refuses `product-half`.
-- The pinned vector is S5's golden line from `campaign_binding::tests::amendment2_the_two_lines_are_frozen` at `20952d5d`. The suite checks it, and every shared type's fields, against S5's source whenever that source is in the checkout.
+- The pinned vectors are S5's golden lines: the product line from `campaign_binding::tests::amendment2_the_two_lines_are_frozen` at `20952d5d`, and the seed intent, seed receipt and stage lines from `amendment3_the_stage_lines_are_frozen` at `2100cd80`. The suite checks them, and every shared type's fields, against S5's source whenever that source is in the checkout.
 
 `New-VLiteS8C4CampaignBinding` builds item 0's `CampaignBinding` once:
 - `scope`, `archive` and `archive_target_digest` are the first line's values, verbatim;
@@ -274,7 +283,7 @@ BypassRow = {principalId:GUID, principalType:String, roleDefinitionId:lowercase 
 Decision 36(f), as amendment 1 changes it. On every producer call B checks:
 - **shape:** canonical bytes and the closed shapes above;
 - **integrity:**
-  - each referenced artifact, read through the evidence store under its prefix with `If-Match: retention_revision`, has the right `raw_sha256` and length;
+  - each referenced artifact, read through the evidence store under its prefix by a bounded GET, has the right name, `raw_sha256` and length, and the GET's returned ETag equals `retention_revision` exactly (decision 36 amendment 2; no conditional request header);
   - the tagged digests and their domains are right;
   - the foundation's binding equals the trusted `CampaignBinding`;
   - `live.binding_digest` equals `foundation.binding_digest`, and `live.foundation_digest` matches the foundation's bytes;
@@ -290,7 +299,7 @@ B does not re-run the classifier in v1.
 
 ## Worked vectors
 
-`dd009-s8-c4-vectors/` holds one foundation packet and one live packet. The suite's fixture builds them with the clock and invocation ID fixed, and every dependent reference and digest recomputed. The suite regenerates them on every run and fails if any byte differs; `-WriteVectors` rewrites them. It also checks packet B's ledger rule on them. The fixture is synthetic: its principals are generated GUIDs and its ETags come from a fixture publisher. Its list bodies use fixed orders, never a hashtable's, so every run on either shell gives the same bytes.
+`dd009-s8-c4-vectors/` holds one foundation packet and one live packet. The suite's fixture builds them with the clock and invocation ID fixed, and every dependent reference and digest recomputed. The suite regenerates them on every run and fails if any byte differs; `-WriteVectors` rewrites them. It also checks packet B's ledger rule on them. The fixture is synthetic: its principals are generated GUIDs and its ETags come from a fixture publisher. Its list bodies use fixed orders, never a hashtable's, so every run on either shell gives the same bytes. Its grants include an evidence-container Reader for w0, which decision 35(e) allowed. Decision 36's grants (item 6) give evidence access only to run (writer) and drv (reader), and the real plan issues no other evidence grant: an unledgered one refuses `c4_unledgered_assignment`. The vectors keep the fixture's grant so they stay byte-identical; it is test data, not policy.
 
 **Correction** (lane B round 2, pool c6963c78): the first v1 vectors retained a 16-byte placeholder ledger, `ledger-original\n`, under `ledger_records` 13, which B correctly held Pending. The fixture now retains its ledger records' exact JSONL, and the live ledger byte-extends the foundation's. The collector had also counted the latest records rather than lines. A real ledger, with a line per state change, would have exposed that, so the collector now counts lines and refuses records that are not the bytes' latest lines (`ledger`). Only the ledger references changed: in the live packet, also its foundation reference and digest.
 
@@ -321,12 +330,17 @@ B does not re-run the classifier in v1.
   - the harness republishes those bytes create-only as evidence objects, so the stage's `ArtifactRef`s are ordinary evidence references: `name` is `objects/<raw_sha256>` and `retention_revision` is the evidence ETag;
   - B derives the expected stage itself: it reads the product objects through its trusted store pairs and compares their exact bytes, `raw_sha256` and `byte_length` with the evidence references;
   - B never compares `retention_revision` with a product ETag. If a product ETag is ever needed, it gets its own field, `product_etag`.
-  - The collector's `stage` check is unchanged.
+  - The packet's `stage` shape is unchanged.
   - Amendment 3 (`2100cd80`, golden in `amendment3_the_stage_lines_are_frozen`) froze the lines. Each carries a product object, `{schema, tenant_id, name, etag, raw_sha256, byte_length, bytes_base64}`, as the seed-authorization line does:
     - for the seed-preflight stage, `campaign-binding` prints `vlite.dd009-seed-intent/1` and `vlite.dd009-seed-receipt/1` after its first two lines, which are unchanged;
     - for the suffix-live stage, the read-only `transfer-stage --operation <id>` prints `vlite.dd009-c4-stage/1`: the reservation claim's product object, read from the operations store, plus `operation_id`, `attempt_id` and `fence`. One stage serves exactly one `work` run, so each transfer collects a fresh one.
-  - The harness parses and republishes these lines with decision 35(h)'s driver steps. This version of the collector takes a stage that is already built.
-- **P4, the evidence target: confirmed.** Names are `objects/<raw_sha256>`, relative to the evidence prefix. `retention_revision` is the create-only PUT's ETag exactly as returned, quotes included, so B reads each object with `If-Match` on it. The evidence container must be in the archive's account: the collector requires it, and B checks it too.
+  - The collector reads the lines and builds both stages:
+    - `New-VLiteS8C4SeedPreflightStage` takes the parsed `campaign-binding` lines and republishes the seed intent's and receipt's exact bytes;
+    - `ConvertFrom-VLiteS8C4StageLine` reads only `transfer-stage`'s first line, checked like the product lines. Its `operation_id` must be the operation the harness asked about, its IDs and fence must be in the live packet's grammar, its `tenant_id` must be the binding's, and the reservation's `name` must be under the operations store's failover journal, `{scope.operations.prefix}failover/`. Anything else refuses `stage-line`;
+    - `New-VLiteS8C4SuffixLiveStage` republishes the reservation's exact bytes with that operation, attempt and fence;
+    - both builders check their input before any PUT, so a refused stage publishes nothing; they refuse `stage`.
+  - Decision 35(h)'s driver steps wire them, with `work --suffix-attempt` and `--suffix-fence` taken from the same stage. That wiring is still to come.
+- **P4, the evidence target: confirmed.** Names are `objects/<raw_sha256>`, relative to the evidence prefix. `retention_revision` is the create-only PUT's ETag exactly as returned, quotes included. B reads each object with a bounded GET and requires the returned ETag to equal it exactly (decision 36 amendment 2). The evidence container must be in the archive's account: the collector requires it, and B checks it too.
 
 ## Residuals
 
@@ -364,3 +378,9 @@ No ARM listing proves historical credential absence. Production C4 stays NOT PAS
 - **red first,** with the final suite's assertions made non-fatal, the same on both shells: against `a58df27f` it evaluated 475 checks, and 17 failed with none throwing. They are the 9 `ledger` refusals, the forged foundation's `c4_ledger_rewritten`, the 15- and 26-line counts, the 16 MiB pin, B's ledger rule on the vectors, and the three vector files that change;
 - **mutants:** 11 new, D21-D31, all killed on both shells, with C25 rechecked and the control C00 surviving. They count the latest records instead of lines; drop the record-count check or the per-record comparison; drop the torn-tail, object-line or string-`resourceId` check; decode lossily; drop, raise or include the 16 MiB bound; and leave the foundation's line count unchecked;
 - **fresh worktree** of the commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+
+**Amendment 3's lines and stages** (item 0 amendment 3, `2100cd80`, and the P3 ruling), with pwsh 7.6 and Windows PowerShell 5.1:
+- **green:** 523 checks on both shells with S5's item-0 sources as on HA before batch 41, where `campaign_binding.rs` is still amendment 2's and the drift guard checks the pinned amendment 3 lines; 512 where the sources are absent. With amendment 3's `campaign_binding.rs` present (`2100cd80`; HA batch 41's `c0d7adad` carries the same file), 529: the drift guard reads the four golden lines from `amendment3_the_stage_lines_are_frozen` and requires the pinned lines to equal them byte for byte. With one byte of a pinned line changed, the suite fails with `drift: the pinned amendment 3 lines are S5's frozen lines`. The worked vectors are unchanged, and regenerate byte for byte on both shells;
+- **red first,** with the final suite's assertions made non-fatal, the same on both shells: against `7a1fced6` it evaluated 439 checks; 48 failed and 16 threw. `7a1fced6` has neither the stage-line parser nor the builders, so the 17 stage-line refusals (16 cases and the 16 KiB bound), the 5 builder refusals, the 5 live packets built on a suffix stage and 5 decode and shape checks fail. Its two-line parser never reads the seed lines, so the 15 seed-object refusals and the authorization-name refusal pass there;
+- **mutants:** 19 new, D32-D50, and the two whose targets moved into the shared object parser, D07 (a non-canonical line admitted) and D15 (an object's hash unchecked): all are killed on both shells, and the control C00 survives. The new ones drop the seed objects' exact names, the tenant check, the closed field set or the base64 round trip; accept a stage for another operation, a reservation outside the failover journal or the journal prefix itself, fence 0, or attempt and operation IDs outside the grammar; raise the 16 KiB bound by one byte; drop the marker or the `schema` check; put the product ETag in a seed or reservation reference's `retention_revision`; republish the intent's bytes as the receipt; publish before the suffix stage's grammar is checked; drop the seed builder's receipt check; and stop requiring the seed receipt line;
+- **fresh worktree** of the pushed head, which also merges HA batch 41 and the w1 drop: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).

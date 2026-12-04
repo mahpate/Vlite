@@ -281,7 +281,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2282 checks | 2282 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 584 checks | 584 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 472 checks | 472 checks |
-| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 475 checks | 475 checks |
+| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 523 checks | 523 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
@@ -361,6 +361,12 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - red first: against `a58df27f`, 17 of its 475 checks fail on both shells, and none throws;
   - mutants: 11 new (D21-D31), all killed on both shells, with C25 rechecked and the control C00 surviving;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+- **Evidence for amendment 3's lines and stages** (item 0 amendment 3 and the P3 ruling, 2026-12-03), under the same conditions. [`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Producer inputs (amendment 3)" and "Executed evidence", has the full record:
+  - change: the collector reads `campaign-binding`'s four lines and `transfer-stage`'s stage line. Each object is checked against its pinned name, tenant, hash, length and canonical form. Both stages are built by republishing the objects' exact bytes create-only as evidence, so no `retention_revision` is ever a product ETag. A refused line or stage publishes nothing (`product-half`, `stage-line`, `stage`);
+  - green: `s8-c4-evidence.test.ps1` passes 523 checks on both shells, and 512 with S5's item-0 sources absent. With amendment 3's `campaign_binding.rs` present, as on HA from batch 41, it passes 529: the drift guard then compares the four pinned lines with S5's goldens byte for byte;
+  - red first: against `7a1fced6`, 48 of its 439 checks fail and 16 throw, the same on both shells;
+  - mutants: 19 new (D32-D50) and 2 retargeted (D07, D15), all killed on both shells, with the control C00 surviving;
+  - a fresh worktree of the pushed head, which also merges HA batch 41 and the w1 drop: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
