@@ -802,8 +802,10 @@ mod tests {
     }
 
     /// Step 1: the verb reads both target files before anything else. A
-    /// file it cannot read refuses `invalid_target` before any store is
-    /// connected, and nothing is written.
+    /// file it cannot read refuses `invalid_target`, 400, before any store
+    /// is connected, and nothing is written. Connecting first would refuse
+    /// 502 instead: the missing authority target's `invalid_target`, or
+    /// the missing key file's `invalid_shared_key`.
     #[test]
     fn e7_the_verb_reads_both_target_files_first() {
         let operations = Operations::new(Arc::new(Memory::default()), "control/tenant-operations");
@@ -811,11 +813,23 @@ mod tests {
         let present = dir.path().join("present.json");
         std::fs::write(&present, MANAGED).unwrap();
         let missing = dir.path().join("missing.json");
+        let key = dir.path().join("missing-key");
         for (control, authority) in [(&missing, &present), (&present, &missing)] {
             let mut out = Vec::new();
-            let error = campaign_binding(&operations, control, authority, None, TENANT, &mut out)
-                .unwrap_err();
-            assert_eq!(error.code, "invalid_target", "{control:?} {authority:?}");
+            let error = campaign_binding(
+                &operations,
+                control,
+                authority,
+                Some(&key),
+                TENANT,
+                &mut out,
+            )
+            .unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::BAD_REQUEST, "invalid_target"),
+                "{control:?} {authority:?}"
+            );
             assert!(out.is_empty());
         }
     }
@@ -1078,6 +1092,86 @@ mod tests {
         let (result, out) = seeded.render(MANAGED.as_bytes(), TENANT);
         assert_eq!(result.unwrap_err().code, "cloud_store_unavailable");
         assert!(out.is_empty());
+    }
+
+    /// Runs `change` once, just before the `nth` (from 1) Get of `name`,
+    /// counting only Gets of `name`.
+    fn before_get(
+        memory: &Arc<Memory>,
+        name: &str,
+        nth: usize,
+        change: impl FnOnce() + Send + 'static,
+    ) {
+        use crate::server::cloud_backup::fake::Op;
+        if nth <= 1 {
+            memory.hook(Op::Get, name, change);
+            return;
+        }
+        let (again, needle) = (memory.clone(), name.to_owned());
+        memory.hook(Op::Get, name, move || {
+            before_get(&again, &needle, nth - 1, change)
+        });
+    }
+
+    /// Step 6, through the verb: after WP-B1's last read of each printed
+    /// object, the verb reads it once more, by its digest and ETag. The
+    /// first world pins each object's read count, WP-B1's and then the
+    /// verb's own. Then, in a fresh world each time, the object changes
+    /// just before the verb's read: other bytes, the same bytes under a
+    /// new ETag, or removed. Each is WP-B1's `Changed`: 503, and nothing
+    /// is printed. A read by name alone would print the changed bytes or
+    /// the stale ETag.
+    #[test]
+    fn e7_render_reads_each_printed_object_again_by_its_digest_and_etag() {
+        use crate::server::cloud_backup::{
+            StoreError,
+            fake::{Fault, Op},
+        };
+        let leaves = [
+            ("no-readers-authorization.json", 4),
+            ("seed-intent.json", 3),
+            ("seed-receipt.json", 3),
+        ];
+        let name = |leaf: &str| format!("seed/seed-origins/v1/{TENANT}/{leaf}");
+        let pinned = Seeded::new();
+        for (leaf, reads) in leaves {
+            pinned
+                .meta
+                .fault(Op::Get, &name(leaf), Fault::Before, reads, 1);
+        }
+        let (result, out) = pinned.render(MANAGED.as_bytes(), TENANT);
+        result.unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 4);
+        for (leaf, _) in leaves {
+            assert!(
+                matches!(
+                    pinned.meta.get(&name(leaf), 1 << 20),
+                    Err(StoreError::Unknown(_))
+                ),
+                "{leaf}: the verb's read is its last"
+            );
+        }
+        for (leaf, reads) in leaves {
+            for change in ["other bytes", "a new ETag", "removed"] {
+                let seeded = Seeded::new();
+                let (target, bytes, _) = seeded.object(leaf);
+                let memory = seeded.meta.clone();
+                let object = target.clone();
+                before_get(&seeded.meta, &target, reads, move || match change {
+                    "other bytes" => memory.set_raw(&object, b"{}"),
+                    "a new ETag" => memory.set_raw(&object, &bytes),
+                    _ => memory.remove(&object),
+                });
+                let (result, out) = seeded.render(MANAGED.as_bytes(), TENANT);
+                let error = result.unwrap_err();
+                assert_eq!(
+                    (error.status, error.code),
+                    (StatusCode::SERVICE_UNAVAILABLE, "cloud_store_unavailable"),
+                    "{leaf}: {change}"
+                );
+                assert!(out.is_empty(), "{leaf}: {change}");
+            }
+        }
     }
 
     /// The CLI verb takes the tenant and the authority target, beside the
