@@ -10,7 +10,11 @@ headers) that returns @{ StatusCode = <int>; Body = <string>; Headers = <map> },
 it against a fake and never reach Azure. The live Send (New-VLiteS8ArmSender) follows the
 repository's existing way (secret-projection-collection.ps1): an Azure CLI token for the explicit
 S8 subscription, then bounded HttpClient requests to management.azure.com. Request bodies, and
-any secret values in them, stay in memory: they never reach a command line or a file.
+any secret values in them, stay in memory: they never reach a command line or a file. Each response
+body is read within a byte cap and a deadline (Read-VLiteS8BoundedBody, coordinator ruling 5). A body
+past its deadline is an unknown outcome: a write is never replayed, a poll counts its GET as one poll
+with no answer, within the poll's own bound, and any other read fails. A poll with no answer decides
+nothing: it is never a job create's terminal body (ruling 2), and never an absence.
 
 Every path is under the S8 subscription; PUT and DELETE only reach the exact plan-owned IDs the
 transport was built with, never an original or the reused environment. The one POST is Jobs_Start
@@ -57,6 +61,13 @@ $script:VLiteS8ArmRouteApi = '2026-07-01'
 $script:VLiteS8ArmAbsentCodes = @('ResourceNotFound', 'ParentResourceNotFound', 'ContainerNotFound', 'RoleAssignmentNotFound')
 $script:VLiteS8ArmMaxPages = 50
 $script:VLiteS8ArmMaxBytes = 16MB
+# Coordinator ruling 5 (2026-12-04): a live sender reads its body through Read-VLiteS8BoundedBody, within its byte cap
+# and a deadline, because HttpClient's Timeout ends once the headers are in (ResponseHeadersRead) and a server that
+# then stalls would hold the read. The ARM sender's deadline is its default timeout: a body gets as long after its
+# headers as the headers had, so one exchange ends within twice the timeout. A body past its deadline is an unknown
+# outcome: a write is never replayed, and a poll counts the GET as one poll with no answer, within its own bound.
+$script:VLiteS8ArmBodySeconds = 60
+$script:VLiteS8BodyDeadlineError = 'response body not read before its deadline'
 # Job executions (Jobs API 2024-03-01): ACA names one <job>-<suffix>; JobExecution's status enum.
 $script:VLiteS8ArmExecutionPattern = '\A[A-Za-z0-9_.()-]{1,128}\z'
 $script:VLiteS8ArmExecutionStatuses = @('Running', 'Processing', 'Stopped', 'Degraded', 'Failed', 'Unknown', 'Succeeded')
@@ -440,12 +451,19 @@ function Get-VLiteS8ArmExact($State, [string]$Id, [switch]$WithDocument) {
     return $readback
 }
 
+function Test-VLiteS8ArmNoResponse($ErrorRecord) {
+    # Coordinator ruling 5: a GET whose body passed its deadline had no answer. A poll counts it as one poll and reads
+    # again within its own bound; a single read fails, and any other failure ends a poll, as before.
+    return $ErrorRecord.Exception.Message -ceq $script:VLiteS8BodyDeadlineError
+}
+
 function Wait-VLiteS8ArmSettled($State, [string]$Id, [switch]$WithDocument, [string]$Label = 'readback') {
     # An exact readback that waits out a create or delete still in progress: absent, or present and settled.
     $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
     for ($attempt = 0; $attempt -le $polls; $attempt++) {
-        $readback = Get-VLiteS8ArmExact $State $Id -WithDocument:$WithDocument
-        if ($readback.settled -eq $true) { return $readback }
+        $readback = $null
+        try { $readback = Get-VLiteS8ArmExact $State $Id -WithDocument:$WithDocument } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+        if ($null -ne $readback -and $readback.settled -eq $true) { return $readback }
         if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
     }
     throw "$Label not settled before the deadline"
@@ -454,8 +472,9 @@ function Wait-VLiteS8ArmSettled($State, [string]$Id, [switch]$WithDocument, [str
 function Wait-VLiteS8ArmState($State, [string]$Id, [string]$Want) {
     $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
     for ($attempt = 0; $attempt -le $polls; $attempt++) {
-        $readback = Get-VLiteS8ArmExact $State $Id
-        if ($readback.status -ceq $Want -and $readback.settled -eq $true) { return $readback }
+        $readback = $null
+        try { $readback = Get-VLiteS8ArmExact $State $Id } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+        if ($null -ne $readback -and $readback.status -ceq $Want -and $readback.settled -eq $true) { return $readback }
         if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
     }
     throw "$Want state not settled before the deadline"
@@ -507,7 +526,10 @@ function Wait-VLiteS8ArmOperation($State, [string]$Url, [string]$Kind, $Headers 
         if ($elapsed + $delay -gt $State.DeadlineSeconds) { throw 'ARM operation not settled before the deadline' }
         & $State.Sleep $delay
         $elapsed += $delay
-        $response = Invoke-VLiteS8Arm $State 'GET' $path $null
+        $response = $null
+        try { $response = Invoke-VLiteS8Arm $State 'GET' $path $null } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+        # No answer: no Retry-After, so the next poll waits the poll interval, and no terminal body is retained.
+        if ($null -eq $response) { $Headers = @{}; continue }
         $code = $response.StatusCode
         $Headers = $response.Headers
         if ($Kind -ceq 'Location') {
@@ -637,7 +659,8 @@ function Invoke-VLiteS8ArmStart($State, [string]$Id) {
     }
     $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
     for ($attempt = 0; $attempt -le $polls; $attempt++) {
-        $executions = Get-VLiteS8ArmExecutionList $State $Id
+        $executions = @()
+        try { $executions = Get-VLiteS8ArmExecutionList $State $Id } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
         if ($executions.Count) { return [ordered]@{ name = $name; executions = $executions } }
         if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
     }
@@ -666,8 +689,9 @@ function Wait-VLiteS8ArmExecution($State, [string]$Id, [string]$Name, $DeadlineS
     }
     $polls = [Math]::Max(1, [int][Math]::Ceiling($DeadlineSeconds / $State.PollSeconds))
     for ($attempt = 0; $attempt -le $polls; $attempt++) {
-        $execution = Get-VLiteS8ArmExecution $State $Id $Name
-        if ($execution.status -cin $script:VLiteS8ArmExecutionEnded) { return $execution }
+        $execution = $null
+        try { $execution = Get-VLiteS8ArmExecution $State $Id $Name } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+        if ($null -ne $execution -and $execution.status -cin $script:VLiteS8ArmExecutionEnded) { return $execution }
         if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
     }
     throw 'the execution did not end before the deadline'
@@ -767,13 +791,56 @@ function ConvertFrom-VLiteS8ArmBodyBytes([byte[]]$Bytes) {
     try { return [Text.UTF8Encoding]::new($false, $true).GetString($Bytes) } catch { throw 'ARM response is not valid UTF-8' }
 }
 
+function Read-VLiteS8BoundedBody($Response, [long]$MaxBytes, [int]$DeadlineMilliseconds, [string]$Oversized) {
+    # Coordinator ruling 5 (2026-12-04): the one body read of every live sender (ARM, evidence store, log channel),
+    # once its headers are in. The cap is the sender's: a declared length over it refuses with Oversized before any
+    # read, and so does the first read past it. The deadline bounds the whole read, the stream's opening included:
+    # each step is a task waited on for what is left of the deadline (Task.Wait, the same on both editions). At the
+    # deadline the response is disposed, which ends its stream, and the read throws VLiteS8BodyDeadlineError. No
+    # message carries a body byte.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $declared = $Response.Content.Headers.ContentLength
+    if ($null -ne $declared -and $declared -gt $MaxBytes) { throw $Oversized }
+    $memory = [IO.MemoryStream]::new()
+    $buffer = [byte[]]::new(65536)
+    $stream = $null
+    try {
+        $pending = $Response.Content.ReadAsStreamAsync()
+        while ($true) {
+            # A faulted task is done too: GetResult throws its own exception.
+            $done = $true
+            try { $done = $pending.Wait([int][Math]::Max(0, $DeadlineMilliseconds - $clock.ElapsedMilliseconds)) } catch { $done = $true }
+            if (-not $done) {
+                $Response.Dispose()
+                throw $script:VLiteS8BodyDeadlineError
+            }
+            if ($null -eq $stream) { $stream = $pending.GetAwaiter().GetResult() }
+            else {
+                $read = $pending.GetAwaiter().GetResult()
+                if ($read -le 0) { return ,$memory.ToArray() }
+                if ($memory.Length + $read -gt $MaxBytes) { throw $Oversized }
+                $memory.Write($buffer, 0, $read)
+            }
+            $pending = $stream.ReadAsync($buffer, 0, $buffer.Length)
+        }
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() }
+        $memory.Dispose()
+    }
+}
+
 function New-VLiteS8ArmSender {
     # The live Send: an Azure CLI token for the S8 subscription (refreshed every four minutes) and
-    # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does.
-    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60)
+    # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does. Its body is read
+    # by Read-VLiteS8BoundedBody, within the byte cap and BodyDeadlineMilliseconds (coordinator ruling 5). Handler
+    # returns the HttpMessageHandler for one request and exists for the suites; by default it is the live
+    # HttpClientHandler without redirects.
+    param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$Handler = $null,
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8ArmBodySeconds)
     $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
         MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
-        Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes} }
+        Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}; ReadBody = ${function:Read-VLiteS8BoundedBody}
+        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler }
     return {
         param([string]$Method, [string]$Path, [string]$Body, $Headers = @{})
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
@@ -783,8 +850,11 @@ function New-VLiteS8ArmSender {
             $limits.Token = ($output -join '').Trim()
             $limits.TokenAt = [DateTime]::UtcNow
         }
-        $handler = [Net.Http.HttpClientHandler]::new()
-        $handler.AllowAutoRedirect = $false
+        if ($null -ne $limits.Handler) { $handler = & $limits.Handler }
+        else {
+            $handler = [Net.Http.HttpClientHandler]::new()
+            $handler.AllowAutoRedirect = $false
+        }
         $client = [Net.Http.HttpClient]::new($handler)
         $client.Timeout = [TimeSpan]::FromSeconds($limits.Timeout)
         try {
@@ -800,22 +870,10 @@ function New-VLiteS8ArmSender {
             }
             $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             try {
-                $length = $response.Content.Headers.ContentLength
-                if ($null -ne $length -and $length -gt $limits.MaxBytes) { throw 'oversized ARM response' }
-                $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
-                $memory = [IO.MemoryStream]::new()
-                $buffer = New-Object byte[] 8192
-                try {
-                    while ($true) {
-                        $read = $stream.Read($buffer, 0, $buffer.Length)
-                        if ($read -eq 0) { break }
-                        if ($memory.Length + $read -gt $limits.MaxBytes) { throw 'oversized ARM response' }
-                        $memory.Write($buffer, 0, $read)
-                    }
-                    $responseHeaders = @{}
-                    foreach ($header in $response.Headers) { $responseHeaders[$header.Key] = $header.Value -join ',' }
-                    return @{ StatusCode = [int]$response.StatusCode; Body = (& $limits.Decode $memory.ToArray()); Headers = $responseHeaders }
-                } finally { $memory.Dispose(); $stream.Dispose() }
+                $bytes = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline 'oversized ARM response'
+                $responseHeaders = @{}
+                foreach ($header in $response.Headers) { $responseHeaders[$header.Key] = $header.Value -join ',' }
+                return @{ StatusCode = [int]$response.StatusCode; Body = (& $limits.Decode $bytes); Headers = $responseHeaders }
             } finally { $response.Dispose() }
         } finally { $client.Dispose(); $handler.Dispose() }
     }.GetNewClosure()

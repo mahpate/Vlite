@@ -548,8 +548,8 @@ jobs:
   # its log channel) under Windows PowerShell 5.1 as well, which they also support. They mock Azure, ACR and
   # Docker and need only git, so nothing is built and Azure is never reached. Each suite runs in its own process
   # even after another one fails; the step prints a per-suite table and fails at the end. No suite is excluded:
-  # all of them run offline. archive-authority.test-helper.ps1 and s8-arm-fake.test-helper.ps1 are helpers, not
-  # suites, and the .py files there are not run here.
+  # all of them run offline. archive-authority.test-helper.ps1, s8-arm-fake.test-helper.ps1 and
+  # s8-body-fake.test-helper.ps1 are helpers, not suites, and the .py files there are not run here.
   ha-powershell:
     needs: changes
     if: needs.changes.outputs.full == 'true'

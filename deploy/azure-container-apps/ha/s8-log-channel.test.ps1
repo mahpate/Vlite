@@ -2,6 +2,7 @@
 param([switch]$Mutants, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-log-channel.ps1')
+. (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
     $script:Checks++
@@ -661,6 +662,121 @@ Refuses { Get-VLiteS8WitnessConsoleQuery "app' or true" } 'witness'
 Refuses { Get-VLiteS8WitnessConsoleQuery $witnessApp @() } 'witness'
 Refuses { Get-VLiteS8WitnessConsoleQuery $witnessApp @("bad`nline") } 'witness'
 
+# Coordinator ruling 5: the sender reads its body within a deadline, and a body past it is no response: the read
+# polls on within its bound and ends Pending there, and the preflight counts it as a transient failure. The stalls
+# end at the fixture's outer bound, and each case runs on its own, so a red run reports every one.
+$late = $script:VLiteS8BodyDeadlineError
+$outer = $script:VLiteS8FakeBodyOuterMilliseconds
+$deadlineFailures = [Collections.Generic.List[string]]::new()
+function Deadline([string]$Name, [scriptblock]$Test) {
+    try { & $Test } catch { $deadlineFailures.Add("$Name : $($_.Exception.Message)") }
+}
+function New-FakeSender([object[]]$Responses, [int]$Deadline = 250) {
+    # The live sender, its token a fixture's and its handler a FixtureHandler that answers $Responses in order.
+    $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+    foreach ($response in $Responses) { $handler.Enqueue($response) }
+    $send = New-VLiteS8LogSender -TokenRunner ({ param([string[]]$Arguments) 'fixture-log-token' }) -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds $Deadline
+    # A sender without the handler seam would reach api.loganalytics.io: stop before any request.
+    $limits = $send.Module.SessionState.PSVariable.GetValue('limits')
+    if ($limits -isnot [Collections.IDictionary] -or $limits['Handler'] -isnot [scriptblock]) { throw 'fixture: the log sender took no handler seam; nothing was sent' }
+    return @{ Handler = $handler; Send = $send }
+}
+Deadline 'the sender: a body that stalls after its headers is no response at its deadline' {
+    $stalled = New-VLiteS8FakeBody (New-Bytes '{"tables":[') -Stall
+    $response = New-VLiteS8FakeResponse 200 @{} $stalled
+    $fake = New-FakeSender @($response)
+    $outcome = Measure-VLiteS8Read { & $fake.Send $script:BindingUrl }
+    Assert ($outcome.Message -ceq $late -and $outcome.Milliseconds -lt $outer) "the sender did not end at its body deadline: '$($outcome.Message)' after $($outcome.Milliseconds) ms"
+    Assert (-not $late.StartsWith('s8_log_refused: ', [StringComparison]::Ordinal)) 'the body deadline is one of the sender''s refusals, not no response'
+    Assert ($response.Content.Disposed -and $stalled.Disposed -and -not $stalled.OuterBoundReached) 'the sender left the stalled response undisposed'
+    Assert ($fake.Handler.Requests.Count -eq 1 -and $fake.Handler.Requests[0] -ceq "GET $script:BindingUrl" -and
+        $fake.Handler.Authorizations[0] -ceq 'Bearer fixture-log-token') 'the sender''s one request is not the GET of the pinned URL with the bearer token'
+}
+Deadline 'the sender: a slow body within the deadline is read whole, and its caps are its own' {
+    $body = New-Bytes (New-Json @((New-StageRow $script:GoldenStage)))
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody $body -Chunk 64 -DelayMilliseconds 5))) 3000
+    $answer = & $fake.Send $script:BindingUrl
+    Assert ($answer.StatusCode -eq 200 -and $answer.Body -is [byte[]] -and (Test-Same $answer.Body $body)) 'the sender did not read a slow body whole'
+    $unread = New-VLiteS8FakeBody ([byte[]]::new(16))
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{ 'Content-Length' = [string](16MB + 1) } $unread))
+    Refuses { & $fake.Send $script:BindingUrl } 'oversized'
+    Assert ($unread.Reads -eq 0) 'the sender read a body whose declared length is over its cap'
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody ([byte[]]::new(16MB + 1)))))
+    Refuses { & $fake.Send $script:BindingUrl } 'oversized'
+}
+Deadline 'the read: a body past its deadline is no response, so the read polls on to Found' {
+    $stalled = New-VLiteS8FakeBody (New-Bytes '{"tables":[') -Stall
+    $found = New-Response @((New-StageRow $script:GoldenStage))
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} $stalled), (New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody $found.Body)))
+    $sleep = New-Sleep
+    $publisher = New-Publisher
+    $channel = New-VLiteS8LogChannel $script:Workspace $fake.Send (New-Clock $script:PollStart).Clock $sleep.Sleep
+    $result = Read-VLiteS8StepOutput $channel $script:StageJob $script:StageExecution @($script:StageMarker) $script:NotBefore (New-VLiteS8C4Retention $publisher.Publish)
+    Assert ($result.status -ceq 'Found' -and $result.attempts -eq 2 -and $result.lines[$script:StageMarker] -ceq $script:GoldenStage) 'a stalled first GET did not poll on to Found'
+    Assert ((@($sleep.State.Seconds) -join ',') -ceq '15' -and $fake.Handler.Requests.Count -eq 2 -and $stalled.Disposed) 'a stalled first GET was not one poll and one wait'
+    Assert (Test-Same ([byte[]]$publisher.Store[$result.response.name].bytes) $found.Body) 'the retained response is not the second, deciding one'
+}
+Deadline 'the read: with every body past its deadline it is Pending at the bound, with no response to retain' {
+    $f = New-Fixture @((New-Response -Throw $late))
+    $result = Read-Stage $f
+    Assert ($result.status -ceq 'Pending' -and $result.attempts -eq 60 -and $f.Send.State.Urls.Count -eq 60) 'a read whose every body stalls did not send exactly 60 GETs'
+    Assert ($f.Sleep.State.Seconds.Count -eq 59 -and $result.lines -is [Collections.IDictionary] -and $result.lines.Count -eq 0) 'a read whose every body stalls did not wait 59 times, or has lines'
+    Assert ($null -eq $result.response -and (Test-Same (Get-Retained $f $result.query) (New-Bytes $script:StageQuery)) -and $f.Publisher.Store.Count -eq 1) 'a read with no response retained a response, or not its query'
+    # The bound's last GET stalls: Pending retains the last response that came.
+    $last = New-Response @((New-StageRow 'stdout that claims no marker'))
+    $f = New-Fixture (@(1..58 | ForEach-Object { New-Response @() }) + @($last) + @((New-Response -Throw $late)))
+    $result = Read-Stage $f
+    Assert ($result.status -ceq 'Pending' -and $result.attempts -eq 60 -and (Test-Same (Get-Retained $f $result.response) $last.Body)) 'Pending after a stalled last GET does not retain the last response that came'
+}
+Deadline 'the preflight: a body past its deadline is a transient failure, within its three GETs' {
+    $a = Test-Access @((New-Response -Throw $late), (New-Response -Body $schema))
+    Assert ($a.Message -ceq '' -and $a.Result.attempts -eq 2 -and (@($a.Sleep.State.Seconds) -join ',') -ceq '15') "the preflight did not pass after one stalled body: '$($a.Message)'"
+    $a = Test-Access @((New-Response -Throw $late), (New-Response -Throw $late), (New-Response -Throw $late), (New-Response -Body $schema))
+    Assert ($a.Message -ceq $script:AccessRefusal -and $a.Send.State.Urls.Count -eq 3 -and (@($a.Sleep.State.Seconds) -join ',') -ceq '15,15') 'three stalled bodies did not refuse after exactly three GETs'
+    # Through the live sender: its first body stalls, its second passes.
+    $stalled = New-VLiteS8FakeBody (New-Bytes '{"tables":[') -Stall
+    $fake = New-FakeSender @((New-VLiteS8FakeResponse 200 @{} $stalled), (New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody $schema)))
+    $sleep = New-Sleep
+    $channel = New-VLiteS8LogChannel $script:Workspace $fake.Send (New-Clock $script:PollStart).Clock $sleep.Sleep
+    $record = Test-VLiteS8LogQueryAccess $channel (New-VLiteS8C4Retention (New-Publisher).Publish)
+    Assert ($record.attempts -eq 2 -and $record.responseSha256 -ceq (Get-VLiteS8Sha256 $schema) -and (@($sleep.State.Seconds) -join ',') -ceq '15' -and
+        $stalled.Disposed) 'the preflight through the live sender did not pass after one stalled body'
+}
+Deadline 'the read: delays measured before a late GET stay, and a late GET adds none' {
+    $answered = New-Response @((New-Row $script:BindingLines[0] -Ingested '2026-12-03T10:03:05.1000000Z'))
+    $f = New-Fixture @($answered, (New-Response -Throw $late))
+    $result = Read-Binding $f
+    Assert ($result.status -ceq 'Pending' -and $result.attempts -eq 60 -and $result.lines.Count -eq 0 -and $result.delaySeconds.Count -eq 1 -and
+        $result.delaySeconds[$script:BindingMarkers[0]] -eq 180 -and $result.maxDelaySeconds -eq 180) 'a late GET lost the delay measured before it, or added one'
+    Assert (Test-Same (Get-Retained $f $result.response) $answered.Body) 'Pending after late GETs does not retain the last response that came'
+}
+Deadline 'the whole preflight: an ARM read past its body deadline refuses at once, and a late query body is transient' {
+    # Its two ARM reads are single GETs: one past its deadline stops the run before phase 2, as any failed read does.
+    # Only its query access, which has its own bound, counts a late body as no response.
+    $lateMessage = $late
+    $reads = @((New-ArmRead $script:EnvironmentJson), (New-ArmRead $script:DiagnosticsJson))
+    foreach ($stalledRead in 1, 2) {
+        $f = New-Fixture @((New-Response -Body $schema))
+        $state = @{ Paths = [Collections.Generic.List[string]]::new() }
+        $get = {
+            param($Path)
+            $state.Paths.Add($Path)
+            if ($state.Paths.Count -eq $stalledRead) { throw $lateMessage }
+            return $reads[$state.Paths.Count - 1]
+        }.GetNewClosure()
+        $message = Get-Message { Test-VLiteS8LogPreflight $f.Channel $f.Retention $get }
+        Assert ($message -ceq $script:AccessRefusal -and $state.Paths.Count -eq $stalledRead -and $f.Send.State.Urls.Count -eq 0 -and
+            $f.Sleep.State.Seconds.Count -eq 0) "ARM read $stalledRead past its body deadline did not refuse at once with the pinned message: '$message'"
+    }
+    $f = New-Fixture @((New-Response -Throw $late), (New-Response -Body $schema))
+    $state = @{ Paths = [Collections.Generic.List[string]]::new() }
+    $get = { param($Path) $state.Paths.Add($Path); return $reads[$state.Paths.Count - 1] }.GetNewClosure()
+    $result = Test-VLiteS8LogPreflight $f.Channel $f.Retention $get
+    Assert ($result.reads.Count -eq 2 -and ($state.Paths -join '|') -ceq ($script:ArmPaths -join '|') -and $result.queryAccess.attempts -eq 2 -and
+        $f.Send.State.Urls.Count -eq 2 -and (@($f.Sleep.State.Seconds) -join ',') -ceq '15') 'the whole preflight did not pass after one late query body'
+}
+if ($deadlineFailures.Count) { throw "ruling 5: $($deadlineFailures.Count) failing cases: $($deadlineFailures -join '; ')" }
+
 Write-Output "s8-log-channel: $script:Checks checks passed"
 
 if ($Mutants) {
@@ -724,7 +840,16 @@ if ($Mutants) {
         @('T08', 's8-log-channel.ps1', '$categories.Count -ne 1 -or $categories[0].enabled -isnot [bool] -or -not $categories[0].enabled', '$false'),
         @('T09', 's8-log-channel.ps1', '$delays[$marker] = $found[$marker].delaySeconds', '$null = $found[$marker].delaySeconds'),
         @('T10', 's8-log-channel.ps1', '$row.RevisionName -cnotmatch (''\A'' + [regex]::Escape($AppName) + ''--[a-z0-9]+(?:-[a-z0-9]+)*\z'')', '$false'),
-        @('T11', 's8-log-channel.test.ps1', 'return $Text -cnotmatch ''_CL|_s''', 'return $true')
+        @('T11', 's8-log-channel.test.ps1', 'return $Text -cnotmatch ''_CL|_s''', 'return $true'),
+        # Coordinator ruling 5: the old unbounded read back in the sender, a body past its deadline ending the read early
+        # or refusing it, an empty body retained when no response came, the sender refusing at its deadline, and the
+        # whole preflight skipping an ARM read past its deadline instead of refusing.
+        @('L35', 's8-log-channel.ps1', '$body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized''', '$length = $response.Content.Headers.ContentLength; if ($null -ne $length -and $length -gt $limits.MaxBytes) { throw ''s8_log_refused: oversized'' }; $stream = $response.Content.ReadAsStreamAsync().GetAwaiter().GetResult(); $memory = [IO.MemoryStream]::new(); $buffer = New-Object byte[] 8192; while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { if ($memory.Length + $read -gt $limits.MaxBytes) { throw ''s8_log_refused: oversized'' }; $memory.Write($buffer, 0, $read) }; $body = $memory.ToArray()'),
+        @('L36', 's8-log-channel.ps1', 'if ($late) { continue }', 'if ($late) { break }'),
+        @('L37', 's8-log-channel.ps1', 'catch { if ($_.Exception.Message -cne $script:VLiteS8BodyDeadlineError) { throw }; $late = $true }', 'catch { throw }'),
+        @('L38', 's8-log-channel.ps1', '$responseRef = $null', '$responseRef = New-VLiteS8C4Artifact ([byte[]]::new(0)) ''application/json'' $Retention'),
+        @('P14', 's8-log-channel.ps1', '$body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized''', 'try { $body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized'' } catch { throw ''s8_log_refused: deadline'' }'),
+        @('P15', 's8-log-channel.ps1', '} catch { throw $script:VLiteS8LogAccessRefusal }', '} catch { if ($_.Exception.Message -ceq $script:VLiteS8BodyDeadlineError) { continue }; throw $script:VLiteS8LogAccessRefusal }')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-log-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "L01,L02" arrives as one string.
