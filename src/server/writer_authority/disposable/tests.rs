@@ -1121,7 +1121,7 @@ mod flow {
     /// registers no attempt, reads no set and writes nothing.
     #[test]
     fn refusals_of_the_observation_register_nothing_and_write_nothing() {
-        let check = |fixture: &Fixture, code: &str| {
+        let check = |fixture: &Fixture, code: &str| -> String {
             let set = format!("{PREFIX}sets/{}/record.json", fixture.env.set_id);
             fixture.env.meta.hook(Op::Get, &set, || {
                 panic!("a refused writer read the base set")
@@ -1136,6 +1136,7 @@ mod flow {
             assert_eq!(fixture.env.meta.raw(AUTHORITY), before, "{code}");
             assert_eq!((fixture.gets(), fixture.puts()), (1, 0), "{code}");
             assert!(authority.image_paths().is_none());
+            error
         };
         // Fresh install: E=1 with no base, so there is nothing to restore,
         // and a disposable writer never creates a database.
@@ -1143,7 +1144,7 @@ mod flow {
         let (objects, prefix) = env.sets.coordination();
         let store = AuthorityStore::new(objects, prefix);
         store
-            .create_profiled("installation", "scope", "0123456789abcdef", DISPOSABLE)
+            .create_profiled("fedcba9876543210", "scope", "0123456789abcdef", DISPOSABLE)
             .unwrap();
         check(&Fixture::over(env, store), "writer_image_base_missing");
         // A writer already holds the record.
@@ -1163,6 +1164,22 @@ mod flow {
             .meta
             .set_raw(AUTHORITY, &serde_json::to_vec(&record).unwrap());
         check(&fixture, "writer_authority_base_mismatch");
+        // S7a finding 1 (coordinator ruling): an installation ID the
+        // attempt's archive runtime can never seed is refused before the
+        // claim, as that runtime refuses it, instead of after it.
+        let fixture = Fixture::transferred(DISPOSABLE, false);
+        let mut record = fixture.record();
+        record.installation_id = "installation".into();
+        fixture
+            .env
+            .meta
+            .set_raw(AUTHORITY, &serde_json::to_vec(&record).unwrap());
+        let error = check(&fixture, "archive_policy_invalid");
+        let state = tempfile::tempdir().unwrap();
+        let runtime =
+            crate::server::backup_policy::Runtime::open(state.path().join("cloud-backup")).unwrap();
+        let theirs = runtime.seed_installation("installation").unwrap_err();
+        assert_eq!(error, format!("{}: {}", theirs.code, theirs.message));
     }
 
     /// Section 4: an attempt is prepared once, and a later start never
@@ -2326,7 +2343,9 @@ mod flow {
             let fixture = Fixture::transferred(DISPOSABLE, false);
             let mut record = fixture.record();
             if installation {
-                record.installation_id = "other".into();
+                // Another installation the archive runtime could seed, so
+                // the start reaches the restore (S7a finding 1).
+                record.installation_id = "fedcba9876543210".into();
             } else {
                 record.scope_id = "other".into();
             }
