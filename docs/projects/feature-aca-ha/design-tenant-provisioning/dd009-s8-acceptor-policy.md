@@ -39,7 +39,7 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
 - a named case with no plain, ungated `#[test]` function in its module's files;
 - a source that is missing or isn't UTF-8.
 
-## The prerequisite kinds' jobs (B-CI)
+## The required-case jobs (B-CI)
 
 `ha-s3-b2` and `ha-cr-s4-1` in `.github/workflows/ci.yml` each run `deploy/azure-container-apps/ha/s8-required-cases.py --kind <kind>`, which takes the kind's cases from this file. `ha-s2-c` comes with S2's cases.
 - **One cargo invocation per target, with libtest, never Nextest.** It is `cargo test --locked --features server --lib` for `lib` and `--test <target>` otherwise, each with `-- --exact` and the target's cases in ordinal order. It runs inside the log section W2 reads, `::group::lib (<n> named tests)` or `::group::<target>`, closed by `::endgroup::`.
@@ -64,6 +64,12 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
   - retains its summary only on success.
 
   The jobs run on Linux because s3-b2's I/O spies watch with inotify.
+- **`ha-azurite` (S7).**
+  - **Hash lines.** Each target's section ends with `tested-executable <target> sha256=<64 lowercase hex>`, written by `s8-required-cases.py --tested-executable <target> --log <file>`. That call hashes the one executable its cargo output ran. This is W2's frozen line, and the verifier cross-checks it (the coordinator's ruling), so the log is the hashes' only source.
+  - **Record step.** After a successful run, `--kind s7 --logs <dir>` reads each S7 target's `<target>.log`. It requires every W1b S7 case to be `ok`, and nothing failed or ignored. Other cases may run, as W2 allows.
+  - **No second section.** The record step prints no section, because a second one would make W2 refuse the log.
+  - **Upload.** The job uploads the summary as `ha-azurite-result`.
+  - **Pins.** `tests/ci_workflows.py` holds the two hash calls, each just before its `::endgroup::`, and the record step and its upload between the run step and the failure-only sanitizer.
 
 ## Not in it
 
@@ -92,16 +98,22 @@ The draft (pwsh 7.6 and Windows PowerShell 5.1, at HA batch 52 with decision 41'
   - read job names from outside `jobs:`.
 
 The prerequisite jobs and their runner (Python 3.15 on Windows, and real cargo 1.99 on Windows and on Linux under WSL; the three Python files parse under the Python 3.11 grammar CI uses):
-- **offline:** `s8-required-cases.test.py` has 7 tests, run with a fake cargo, and is green. Against a stub module it is red: 34 failures and 2 errors.
-- **mutants:** 37, P01-P37, each run in its own process. All are killed, and the comment-only control P00 survives. Each mutant drops one guard, so every check fails a scenario of its own:
+- **offline:** `s8-required-cases.test.py` has 13 tests, run with a fake cargo, and is green. Against a stub module it is red: 64 failures and 2 errors.
+- **mutants:** 50, P01-P50, each run in its own process. All are killed, and the comment-only control P00 survives. Each mutant drops one guard, so every check fails a scenario of its own:
   - the exact-path flag, the `server` feature, the section label or its markers, or the hash's place inside the section;
   - the exit-code, result-line, count, outcome-set, outcome, run-twice or one-executable check;
   - the placeholder, repeat, field-set, grammar, kind, single-entry, job, case, top-level-object or missing-file refusal;
   - the size bound, strict UTF-8, the BOM refusal or the duplicate-key hook;
-  - the ordinal sorts, the path join, the hash-failure refusal, the summary's result, or the refusal exit code.
-- **the workflow guard:** `tests/ci_workflows.py` (74 tests) is green. Ten ci.yml mutants, C01-C10, are each killed: they rename a job, drop it from `CI required`, run another kind, retain a failed run, add `name:`, key the cache by job, ignore a missing summary, move the job to Windows, drop its routing, or add a Nextest step. The comment-only control C00 survives.
-- **real cargo:** a scratch crate with a `server` feature, nested lib tests and an integration target, through 8 scenarios on both OSes.
-  - The passing run printed the real executables' SHA-256s, confirmed with `sha256sum` and `Get-FileHash`.
-  - `--exact` left a longer sibling of a named case unrun.
-  - A renamed case, a bare module path (0 tests run), an ignored case (with and without a reason), a failing case and an unknown target each failed the job.
+  - the ordinal sorts, the path join, the hash-failure refusal, the summary's result, or the refusal exit code;
+  - S7 mode: the required-case check, the all-outcomes check, the executed count, the no-section rule, the no-cargo rule, the missing-entry refusal and the unreadable-log problem;
+  - `--tested-executable`: the target grammar, the one-executable rule, the refusal of an unreadable log or executable, and the path join;
+  - each mode's argument rules.
+- **the workflow guard:** `tests/ci_workflows.py` (75 tests) is green. Seventeen ci.yml mutants, C01-C17, are each killed:
+  - the prerequisite jobs: rename a job, drop it from `CI required`, run another kind, retain a failed run, add `name:`, key the cache by job, ignore a missing summary, move the job to Windows, drop its routing, or add a Nextest step;
+  - ha-azurite: drop or misplace a hash call, hash the wrong target, record on failure or the wrong kind, upload on failure, or rename the result.
+
+  The comment-only control C00 survives.
+- **real cargo:** a scratch crate with a `server` feature, nested lib tests and an integration target.
+  - **Run mode, 8 scenarios on both OSes.** The passing run printed the real executables' SHA-256s, confirmed with `sha256sum` and `Get-FileHash`. `--exact` left a longer sibling of a named case unrun. A renamed case, a bare module path (0 tests run), an ignored case (with and without a reason), a failing case and an unknown target each failed the job.
+  - **S7 and hash modes, on Linux.** This mirrored ha-azurite: bash `tee`'d logs, cargo's runner wrapper set, and the hash call inside each section. The hashes equal `sha256sum`'s. The record step passed with an extra, non-required case, and failed on a missing required case and on a failing non-required one.
 - **not run here:** the real kinds' 32 and 21 cases. They run in the jobs, in CI.

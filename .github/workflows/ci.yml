@@ -719,6 +719,9 @@ jobs:
   # in fault-barrier builds) are the only ones built and run with `--features server,ha-fault-barriers`. The
   # harness's fixture roots live under TMPDIR, and a failed case of either S7 target copies its secret-scanned
   # evidence into ha-azurite-logs/<target>/ through VLITE_HA_S7_EVIDENCE_DIR, set for that cargo only.
+  # DD-009 decision 41 (B-CI): each section ends with its test executable's SHA-256 (`tested-executable <target>
+  # sha256=<hex>`), where W2's producer reads it; on success, s8-required-cases.py --kind s7 requires every W1b S7
+  # case `ok` in its target's log, nothing failed or ignored, and retains the result as ha-azurite-result.
   ha-azurite:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -827,6 +830,8 @@ jobs:
             env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \
               -- --ignored --test-threads=1 2>&1 | tee "$log"
             code=${PIPESTATUS[0]}
+            # The executable's hash, inside the target's section, where W2's producer reads it.
+            python3 deploy/azure-container-apps/ha/s8-required-cases.py --tested-executable "$target" --log "$log"
             echo "::endgroup::"
             counts="$(grep -E '^test result: ' "$log" | tail -n 1)"
             passed="$(sed -nE 's/.* ([0-9]+) passed;.*/\1/p' <<<"$counts")"
@@ -892,6 +897,7 @@ jobs:
             for name in "${made[@]}"; do
               python3 "$root/container.py" delete "$name" || cleaned=false
             done
+            python3 deploy/azure-container-apps/ha/s8-required-cases.py --tested-executable lib --log "$log"
             echo "::endgroup::"
             counts="$(grep -E '^test result: ' "$log" 2>/dev/null | tail -n 1)"
             passed="$(sed -nE 's/.* ([0-9]+) passed;.*/\1/p' <<<"$counts")"
@@ -915,6 +921,15 @@ jobs:
             exit 1
           fi
           echo "All ${#rows[@]} HA Azurite targets passed."
+      - name: Record the S7 targets' outcomes and tested executables
+        if: success()
+        run: python3 deploy/azure-container-apps/ha/s8-required-cases.py --kind s7 --logs "$RUNNER_TEMP/ha-azurite-logs" --summary "$RUNNER_TEMP/ha-azurite-result.json"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ha-azurite-result
+          path: ${{ runner.temp }}/ha-azurite-result.json
+          if-no-files-found: error
       - name: Sanitize the Azurite and test logs
         id: sanitize
         if: failure()

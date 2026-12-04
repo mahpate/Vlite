@@ -555,7 +555,9 @@ class Policy(unittest.TestCase):
         self.assertLess(sanitize.index("sed -i -E"), sanitize.index(verify))
         self.assertNotIn('find "$logs"', sanitize, "the raw logs are copied, never edited")
         # A failed sanitizer withholds the upload, and only the sanitized copy is ever uploaded.
-        upload = steps["uses: actions/upload-artifact@v4"]
+        uploads = [step for step in job.split("\n      - ")[1:] if step.startswith("uses: actions/upload-artifact@v4")]
+        self.assertEqual(len(uploads), 2)
+        upload = next(step for step in uploads if "\n        if: failure()" in step)
         self.assertIn("        if: failure() && steps.sanitize.outcome == 'success'\n", upload)
         self.assertIn("path: ${{ runner.temp }}/ha-azurite-artifact\n", upload)
         self.assertNotIn("path: ${{ runner.temp }}/ha-azurite-logs\n", job)
@@ -596,6 +598,39 @@ class Policy(unittest.TestCase):
         self.assertIn('if [ "$code" -eq 0 ] && [ "${passed:-0}" -eq "${#lib_tests[@]}" ] && [ "$cleaned" = true ];'
                       ' then\n', run)
         self.assertIn('log="$logs/lib.log"\n', run)
+
+    def test_azurite_hashes_each_section_and_retains_its_s7_result_only_on_success(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = text.split("\n  ha-azurite:\n", 1)[1].split("\n  wasm:\n", 1)[0]
+        steps = job.split("\n      - ")[1:]
+        names = [step.split("\n", 1)[0] for step in steps]
+        helper = "python3 deploy/azure-container-apps/ha/s8-required-cases.py"
+        run_name = "name: Run every Azurite target and named lib test against Azurite 3.38.0, then fail if any failed"
+        run = steps[names.index(run_name)]
+        # Each section's last line is its executable's hash (W2's frozen line), printed by the helper alone.
+        self.assertEqual(run.count("--tested-executable"), 2)
+        self.assertIn('            code=${PIPESTATUS[0]}\n            # The executable\'s hash, inside the target\'s section, '
+                      'where W2\'s producer reads it.\n'
+                      f'            {helper} --tested-executable "$target" --log "$log"\n'
+                      '            echo "::endgroup::"\n', run)
+        self.assertIn('              python3 "$root/container.py" delete "$name" || cleaned=false\n            done\n'
+                      f'            {helper} --tested-executable lib --log "$log"\n'
+                      '            echo "::endgroup::"\n', run)
+        self.assertEqual(run.count('echo "::endgroup::"'), 2)
+        # After a successful run, and before the failure-only sanitizer: the S7 record, then its upload.
+        record = "name: Record the S7 targets' outcomes and tested executables"
+        index = names.index(record)
+        self.assertEqual(names[index - 1], run_name)
+        self.assertEqual(steps[index].rstrip("\n"),
+                         f"{record}\n        if: success()\n        run: {helper} --kind s7 --logs "
+                         '"$RUNNER_TEMP/ha-azurite-logs" --summary "$RUNNER_TEMP/ha-azurite-result.json"')
+        upload = steps[index + 1]
+        self.assertTrue(upload.startswith("uses: actions/upload-artifact@v4\n        if: success()\n"), upload)
+        self.assertIn("          name: ha-azurite-result\n", upload)
+        self.assertIn("          path: ${{ runner.temp }}/ha-azurite-result.json\n", upload)
+        self.assertTrue(upload.endswith("\n          if-no-files-found: error"), upload)
+        self.assertEqual(names[index + 2], "name: Sanitize the Azurite and test logs")
+        self.assertEqual(job.count(f"{helper} --kind"), 1)
 
     def test_each_prerequisite_kind_runs_its_w1b_cases_in_the_job_w1b_names(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
