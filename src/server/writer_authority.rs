@@ -89,6 +89,18 @@ fn summary(record: &Record) -> Value {
 /// (`None`: legacy, the absent marker), checked before its claim.
 fn check_profile(record: &Record, profile: Option<WriterProfile>) -> Result<(), String> {
     if record.writer_profile == profile {
+        // S7a finding 1 (coordinator ruling): a disposable writer's archive
+        // runtime seeds the record's installation ID, so an ID that runtime
+        // refuses is refused here first, before the claim, with its code and
+        // text. A legacy writer keeps the general ID rule.
+        if profile == Some(WriterProfile::DisposableV1)
+            && !super::backup_policy::valid_installation(&record.installation_id)
+        {
+            return Err(base_refusal(
+                "archive_policy_invalid",
+                super::backup_policy::INVALID_INSTALLATION,
+            ));
+        }
         return Ok(());
     }
     let name = |profile: Option<WriterProfile>| match profile {
@@ -182,6 +194,15 @@ fn authority_command_with(
         } else {
             None
         };
+        // S7a finding 1 (coordinator ruling): a disposable-v1 target's
+        // installation ID must be one its writers' archive runtime can seed.
+        if profile == Some(WriterProfile::DisposableV1)
+            && init.as_ref().is_some_and(|(installation, _, _)| {
+                !super::backup_policy::valid_installation(installation)
+            })
+        {
+            return Err(usage(super::backup_policy::INVALID_INSTALLATION));
+        }
         let key = values.remove("--shared-key-file").map(PathBuf::from);
         let store = connect(&target, key.as_deref())?.store;
         let observed = match init {
@@ -1043,9 +1064,15 @@ mod tests {
             assert_eq!(shown["etag"], etag, "{profile:?}");
         }
         let memory = Arc::new(Memory::default());
+        // S7a finding 1: a disposable target's installation ID is the
+        // archive runtime's (16 lowercase hex); the legacy ones above keep
+        // the general rule.
+        let mut disposable = init;
+        assert_eq!(disposable[3], "--installation-id");
+        disposable[4] = "fedcba9876543210";
         let created = run(
             &memory,
-            &[&init[..], &["--writer-profile", "disposable-v1"]].concat(),
+            &[&disposable[..], &["--writer-profile", "disposable-v1"]].concat(),
         )
         .unwrap();
         assert_eq!(created["writer_profile"], "disposable-v1");
@@ -1164,7 +1191,7 @@ mod tests {
                 "--target-file",
                 &target,
                 "--installation-id",
-                "installation",
+                "fedcba9876543210",
                 "--scope-id",
                 "scope",
                 "--archive-policy-file",
@@ -1233,7 +1260,7 @@ mod tests {
         let record = &observed.record;
         assert_eq!(
             (record.installation_id.as_str(), record.scope_id.as_str()),
-            ("installation", "scope")
+            ("fedcba9876543210", "scope")
         );
         assert_eq!(record.writer_profile, Some(WriterProfile::DisposableV1));
         assert_eq!((record.phase, record.epoch), (Phase::Serving, 1));

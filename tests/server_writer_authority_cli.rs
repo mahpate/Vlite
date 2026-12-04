@@ -114,7 +114,7 @@ fn authority_init_writer_profile_is_validated_before_the_target_is_read() {
         "--target-file",
         target,
         "--installation-id",
-        "installation",
+        "fedcba9876543210",
         "--scope-id",
         "scope",
         "--lineage",
@@ -168,6 +168,60 @@ fn authority_init_writer_profile_is_validated_before_the_target_is_read() {
         "invalid_arguments",
         "is not an option of this command",
     );
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
+/// S7a finding 1 (coordinator ruling): a `disposable-v1` target's
+/// installation ID is its writer's archive runtime's, 16 lowercase
+/// hexadecimal characters. `init` refuses any other before the target is
+/// read, with the runtime's own text and without echoing the value. A legacy
+/// target keeps the general ID rule.
+#[test]
+fn a_disposable_init_refuses_an_installation_id_its_archive_cannot_seed() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = directory.path().join("missing.json");
+    let target = target.to_str().unwrap();
+    let init = |installation: &str, profile: &[&str]| {
+        let args = [
+            "authority",
+            "init",
+            "--target-file",
+            target,
+            "--installation-id",
+            installation,
+            "--scope-id",
+            "scope",
+            "--lineage",
+            "0123456789abcdef",
+        ];
+        startup_error(&[&args[..], profile].concat(), &[])
+    };
+    let disposable = ["--writer-profile", "disposable-v1"];
+    for installation in [
+        "do-not-echo-this-secret",
+        "installation",
+        "0123456789ABCDEF",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdeg",
+        "",
+    ] {
+        let error = init(installation, &disposable);
+        assert!(
+            error.starts_with(
+                "invalid_arguments: installation-id must be 16 lowercase hexadecimal characters; usage: "
+            ),
+            "{installation:?}: {error}"
+        );
+        assert!(!error.contains("do-not-echo-this-secret"), "{error}");
+    }
+    let reaches_the_target = |error: String| {
+        assert!(error.starts_with("invalid_target: "), "{error}");
+    };
+    reaches_the_target(init("0123456789abcdef", &disposable));
+    for profile in [&[][..], &["--writer-profile", "legacy"]] {
+        reaches_the_target(init("installation", profile));
+    }
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
 
