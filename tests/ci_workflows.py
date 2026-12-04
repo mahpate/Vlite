@@ -567,7 +567,9 @@ class Policy(unittest.TestCase):
         self.assertEqual(tests, [
             "server::tenant_provisioning::guard::suffix::tests::guard_azurite_paused_after_final_owner_check",
             "server::failover::operations::phase_two::lifecycle::suffix::route_adapter::tests::"
-            "route_azurite_paused_after_final_owner_check"])
+            "route_azurite_paused_after_final_owner_check",
+            "server::image_quarantine::production::tests::"
+            "azurite_old_owner_append_rejected_at_actual_store_request"])
         self.assertEqual(re.search(r"\n      HA_AZURITE_LIB_CONTAINERS: (.+)\n", job).group(1).split(),
                          ["VLITE_AZURITE_E7_CONTAINER"])
         steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
