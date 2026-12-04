@@ -13,6 +13,16 @@ function Refuses([scriptblock]$Action, [string]$Rule) {
     Assert ($message -ceq "s8_c4_refused: $Rule") "Expected $Rule, got '$message'"
 }
 function Copy-Value($Value) { ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Value) }
+function ConvertTo-LedgerBytes($Records) {
+    # The run ledger's form: New-VLiteS8LedgerWriter appends each record as canonical JSON and LF.
+    $text = -join @(foreach ($record in $Records) { (ConvertTo-VLiteS8Canonical $record) + "`n" })
+    return ,([Text.UTF8Encoding]::new($false).GetBytes($text))
+}
+function New-JobLines($Fixture) {
+    # A driver step job's Planned then Confirmed lines: two ledger lines, one latest record.
+    $job = $Fixture.Expected.jobs[0]
+    return @(@{ resourceId = $job; resourceType = 'Microsoft.App/jobs'; result = 'Planned' }, @{ resourceId = $job; resourceType = 'Microsoft.App/jobs'; result = 'Confirmed' })
+}
 # S5's frozen first line (src/server/tenant_provisioning/campaign_binding.rs at 20952d5d,
 # amendment2_the_two_lines_are_frozen). The fixture renames its account to the run's.
 $script:GoldenProduct = 'vlite.dd009-product-binding/1 {"archive":{"account":"vhas8run","container":"s8-data","endpoint":"https://vhas8run.blob.core.windows.net","prefix":"seed/","resolver_id":"vlite.trusted-store/1"},"archive_target_digest":{"protocol":"vlite.archive-target-sha256/1","value":"2b7cea3d1053aafae79f7368e6c7a4e651104616f90f2c3696db660a488e7533"},"schema":"vlite.dd009-product-binding/1","scope":{"authority":{"account":"vhas8run","container":"s8-authority","endpoint":"https://vhas8run.blob.core.windows.net","prefix":"seed/","resolver_id":"vlite.trusted-store/1"},"installation_id":"installation","lineage":"0123456789abcdef","operations":{"account":"vhas8run","container":"s8-control","endpoint":"https://vhas8run.blob.core.windows.net","prefix":"control/tenant-operations/","resolver_id":"vlite.trusted-store/1"},"scope_id":"scope","tenant_id":"11111111111111111111111111111111"}}'
@@ -288,7 +298,7 @@ try {
     Assert ((Evaluate $limited).result -ceq 'INCOMPLETE') 'page-limit truncation must be INCOMPLETE'
 } finally { $script:VLiteS8ArmMaxPages = $oldLimit }
 $f = New-Fixture
-$bytes = [Text.Encoding]::UTF8.GetBytes("ledger-original`n")
+$bytes = ConvertTo-LedgerBytes $f.Ledger
 $policy = New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes('policy')) 'text/plain' $f.Retention
 $foundation = New-VLiteS8C4Foundation $f.State $f.Expected $f.Ledger $bytes $policy $f.SeedAuthorization
 $parsed = ConvertFrom-VLiteS8C4Packet $foundation.Bytes
@@ -313,13 +323,50 @@ $changed = Copy-Value $f.Expected; $changed.binarySha256 = 'f' * 64
 Refuses { New-VLiteS8C4Live $f.State $changed $f.Ledger $bytes $foundation $stage } 'c4_binding_mismatch'
 Refuses { New-VLiteS8C4Live $f.State $f.Expected $f.Ledger $bytes $foundation @{ kind = 'suffix-live'; operation_id = 'op'; attempt_id = 'attempt'; reservation = $policy } } 'stage'
 Refuses { New-VLiteS8C4Live $f.State $f.Expected $f.Ledger $bytes $foundation @{ kind = 'suffix-live'; operation_id = 'op'; attempt_id = 'attempt'; fence = 0; reservation = $policy } } 'stage'
-$rewritten = [byte[]]$bytes.Clone()
-$rewritten[0] = [byte][char]'X'
-Refuses { New-VLiteS8C4Live $f.State $f.Expected $f.Ledger $rewritten $foundation $stage } 'c4_ledger_rewritten'
+# The live ledger must byte-extend the foundation's: the same lines reordered, or the last dropped, rewrite it.
+$swappedRecords = @($f.Ledger[1], $f.Ledger[0]) + @($f.Ledger | Select-Object -Skip 2)
+Refuses { New-VLiteS8C4Live $f.State $f.Expected $swappedRecords (ConvertTo-LedgerBytes $swappedRecords) $foundation $stage } 'c4_ledger_rewritten'
+$shorter = @($f.Ledger[0..($f.Ledger.Count - 2)])
+Refuses { New-VLiteS8C4Live $f.State $f.Expected $shorter (ConvertTo-LedgerBytes $shorter) $foundation $stage } 'c4_ledger_rewritten'
+# A foundation whose ledger_records is not its own ledger's line count is never extended.
+$forged = Copy-Value $parsed; $forged.ledger_records = 12
+Refuses { New-VLiteS8C4Live $f.State $f.Expected $f.Ledger $bytes @{ Bytes = (Get-VLiteS8C4CanonicalBytes $forged); Artifacts = $foundation.Artifacts } $stage } 'c4_ledger_rewritten'
 $suffix = @{ kind = 'suffix-live'; operation_id = 'op'; attempt_id = 'attempt'; fence = 1; reservation = $policy }
-$appended = [Text.Encoding]::UTF8.GetBytes("ledger-original`nappended`n")
-$null = New-VLiteS8C4Live $f.State $f.Expected $f.Ledger $appended $foundation $suffix
-Assert ($true) 'ledger append and suffix stage accepted'
+$jobLines = New-JobLines $f
+$appended = ConvertTo-LedgerBytes (@($f.Ledger) + $jobLines)
+$appendedLive = ConvertFrom-VLiteS8C4Packet (New-VLiteS8C4Live $f.State $f.Expected (@($f.Ledger) + @($jobLines[1])) $appended $foundation $suffix).Bytes $f.Expected.binding
+Assert ($appendedLive.ledger_records -eq 15 -and $appendedLive.result -ceq 'CANDIDATE') 'an appended ledger and a suffix stage are accepted: 15 lines, 14 latest records'
+# The ledger artifact is the run ledger's exact JSONL, read as packet B reads it: ledger_records counts its lines,
+# never its latest records, and LedgerRecords must be exactly its latest line per resource, in first-seen order.
+Assert ($parsed.ledger_records -eq 13 -and $parsed.ledger.raw_sha256 -ceq (Get-VLiteS8Sha256 $bytes) -and $parsed.ledger.byte_length -eq $bytes.Length -and
+    $parsed.ledger.media_type -ceq 'application/x-ndjson') 'the foundation retains the exact 13-line ledger'
+$planned = @(foreach ($record in $f.Ledger) { $copy = Copy-Value $record; $copy.result = 'Planned'; $copy })
+$history = ConvertTo-LedgerBytes (@($planned) + @($f.Ledger))
+$historyPacket = ConvertFrom-VLiteS8C4Packet (New-VLiteS8C4Foundation $f.State $f.Expected $f.Ledger $history $policy $f.SeedAuthorization).Bytes
+Assert ($historyPacket.ledger_records -eq 26 -and $historyPacket.result -ceq 'CANDIDATE') 'each grant''s Planned line is counted and its latest line evaluated'
+$ledgerText = [Text.Encoding]::UTF8.GetString($bytes)
+$utf8 = [Text.UTF8Encoding]::new($false)
+$invalid = $utf8.GetBytes($ledgerText + "{`"resourceId`":`"xZy`",`"result`":`"Confirmed`"}`n")
+$invalid[[Array]::LastIndexOf($invalid, [byte][char]'Z')] = 0xFF
+foreach ($case in @(@{ records = $f.Ledger; bytes = $utf8.GetBytes($ledgerText + '{"resourceId":"torn"') },
+    @{ records = $f.Ledger; bytes = $utf8.GetBytes('[' + (ConvertTo-VLiteS8Canonical $f.Ledger[0]) + "]`n" + $ledgerText) },
+    @{ records = (@($f.Ledger) + @(@{ resourceId = 5 })); bytes = $utf8.GetBytes($ledgerText + "{`"resourceId`":5}`n") },
+    @{ records = (@($f.Ledger) + @(@{ resourceId = "x$([char]0xFFFD)y"; result = 'Confirmed' })); bytes = $invalid },
+    @{ records = $planned; bytes = $history }, @{ records = @($f.Ledger | Select-Object -Skip 1); bytes = $bytes },
+    @{ records = (@($f.Ledger) + @($jobLines[1])); bytes = $bytes }, @{ records = $swappedRecords; bytes = $bytes })) {
+    $candidate = $case
+    Refuses { New-VLiteS8C4Foundation $f.State $f.Expected $candidate.records $candidate.bytes $policy $f.SeedAuthorization } 'ledger'
+}
+# Packet B reads a ledger with a 16 MiB cap, as Read-VLiteS8Ledger does; the bound is a script constant so the
+# edge can be tested without parsing 16 MiB.
+Assert ($script:VLiteS8C4LedgerLimit -eq 16777216) 'the ledger bound is B''s 16 MiB read cap'
+try {
+    $script:VLiteS8C4LedgerLimit = $bytes.Length
+    $null = New-VLiteS8C4Foundation $f.State $f.Expected $f.Ledger $bytes $policy $f.SeedAuthorization
+    Assert ($true) 'a ledger exactly at the bound is read'
+    $script:VLiteS8C4LedgerLimit = $bytes.Length - 1
+    Refuses { New-VLiteS8C4Foundation $f.State $f.Expected $f.Ledger $bytes $policy $f.SeedAuthorization } 'ledger'
+} finally { $script:VLiteS8C4LedgerLimit = 16MB }
 
 # Decision 36 and its amendment 1: the product half, the binding, the tagged digests, pages and retention.
 $goldenLines = @($script:GoldenProduct, (New-AuthorizationLine $script:AuthorizationBytes), 'pretty report')
@@ -489,7 +536,9 @@ Assert ($nestedPacket.result -ceq 'REFUSED' -and @($nestedPacket.findings | Wher
 # every dependent reference and digest recomputed. The committed files must equal a fresh generation.
 function New-C4Vectors {
     $v = New-Fixture
-    $ledgerBytes = [Text.Encoding]::UTF8.GetBytes("ledger-original`n")
+    # The foundation retains the fixture ledger's exact JSONL, one Confirmed line per grant; the live ledger
+    # byte-extends it with a step job's Planned and Confirmed lines.
+    $ledgerBytes = ConvertTo-LedgerBytes $v.Ledger
     $policyRef = New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes('policy')) 'text/plain' $v.Retention
     $first = New-VLiteS8C4Foundation $v.State $v.Expected $v.Ledger $ledgerBytes $policyRef $v.SeedAuthorization
     $packet = ConvertFrom-VLiteS8C4Packet $first.Bytes
@@ -498,7 +547,8 @@ function New-C4Vectors {
     $null = ConvertFrom-VLiteS8C4Packet $foundationBytes $v.Expected.binding
     $stageRef = New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes('{"claim":"reservation"}')) 'application/json' $v.Retention
     $suffix = @{ kind = 'suffix-live'; operation_id = 'operation-1'; attempt_id = 'attempt-1'; fence = 7; reservation = $stageRef }
-    $second = New-VLiteS8C4Live $v.State $v.Expected $v.Ledger $ledgerBytes @{ Bytes = $foundationBytes; Artifacts = $first.Artifacts } $suffix
+    $jobLines = New-JobLines $v
+    $second = New-VLiteS8C4Live $v.State $v.Expected (@($v.Ledger) + @($jobLines[1])) (ConvertTo-LedgerBytes (@($v.Ledger) + $jobLines)) @{ Bytes = $foundationBytes; Artifacts = $first.Artifacts } $suffix
     $packet = ConvertFrom-VLiteS8C4Packet $second.Bytes $v.Expected.binding
     $packet.observed_from = '2026-12-01T00:05:00Z'; $packet.observed_to = '2026-12-01T00:05:00Z'; $packet.invocation_id = '0123456789abcdef0123456789abcdef'
     $liveBytes = Get-VLiteS8C4CanonicalBytes $packet
@@ -528,6 +578,23 @@ foreach ($name in $vectors.Keys) {
     $path = Join-Path $vectorDirectory $name
     Assert ((Test-Path -LiteralPath $path) -and (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($path))) -ceq (Get-VLiteS8Sha256 $vectors[$name])) "worked vector $name matches a fresh generation"
 }
+# Packet B's ledger rule (no_reader_sources.rs, verify_ledger_prefix) on the vectors themselves: each ledger object
+# is exactly ledger_records LF-terminated JSON-object lines, and the live ledger starts with the foundation's bytes.
+function Test-BLedger([byte[]]$Bytes, $Records) {
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+    $lines = @($text.Split([char]10))
+    return ($text.EndsWith("`n") -and $lines.Count - 1 -eq $Records -and
+        @($lines[0..($lines.Count - 2)] | Where-Object { -not $_.StartsWith('{') -or (ConvertFrom-VLiteS8Json $_) -isnot [Collections.IDictionary] }).Count -eq 0)
+}
+$vectorObjects = @{}
+foreach ($object in (ConvertFrom-VLiteS8Json ([Text.Encoding]::UTF8.GetString($vectors['objects.json'])))) { $vectorObjects[$object.name] = [Convert]::FromBase64String($object.bytes_base64) }
+$vectorFoundation = ConvertFrom-VLiteS8C4Packet $vectors['foundation.json']
+$vectorLive = ConvertFrom-VLiteS8C4Packet $vectors['live.json'] (ConvertFrom-VLiteS8Json ([Text.Encoding]::UTF8.GetString($vectors['binding.json'])))
+$foundationLedger = $vectorObjects[$vectorFoundation.ledger.name]
+$liveLedger = $vectorObjects[$vectorLive.ledger.name]
+Assert ($vectorFoundation.ledger_records -eq 13 -and $vectorLive.ledger_records -eq 15 -and (Test-BLedger $foundationLedger $vectorFoundation.ledger_records) -and
+    (Test-BLedger $liveLedger $vectorLive.ledger_records) -and $liveLedger.Length -gt $foundationLedger.Length -and
+    [Convert]::ToBase64String($liveLedger, 0, $foundationLedger.Length) -ceq [Convert]::ToBase64String($foundationLedger)) 'the worked vectors satisfy packet B''s ledger rule'
 # Item 0 drift guard: once S5's amendment 2 is in this checkout, the golden line and every shared
 # type's fields must match its source (decision 36 amendment 1(a)).
 $itemZero = 'S5 source absent; the pinned 20952d5d golden line was used'
@@ -618,7 +685,19 @@ if ($Mutants) {
         @('D17', 's8-c4-evidence.ps1', '$escaped = [regex]::Escape($rg)', '$escaped = ''/subscriptions/[0-9a-f-]+/resourcegroups/[a-z0-9._()-]+'''),
         @('D18', 's8-c4-evidence.ps1', '$deduplicated["$($finding.code)|$($finding.subject)"] = $finding', '$deduplicated["$($finding.code)|$($finding.subject)|$($finding.disposition)"] = $finding'),
         @('D19', 's8-c4-evidence.ps1', 'Where-Object { $kind -cmatch $_ }', 'Where-Object { $kind -match $_ }'),
-        @('D20', 's8-c4-evidence.ps1', 'if ($packet.binding_digest.value -cne (Get-VLiteS8C4Digest ''vlite.s8-c4-binding/1'' (Get-VLiteS8C4CanonicalBytes $Binding))) { throw ''binding-digest'' }', '')
+        @('D20', 's8-c4-evidence.ps1', 'if ($packet.binding_digest.value -cne (Get-VLiteS8C4Digest ''vlite.s8-c4-binding/1'' (Get-VLiteS8C4CanonicalBytes $Binding))) { throw ''binding-digest'' }', ''),
+        # The ledger correction (lane B round 2): ledger_records counts lines, and the records are the bytes' latest lines.
+        @('D21', 's8-c4-evidence.ps1', 'return [long]($lines.Count - 1)', 'return [long]$order.Count'),
+        @('D22', 's8-c4-evidence.ps1', 'if ($records.Count -ne $order.Count) { throw ''records'' }', ''),
+        @('D23', 's8-c4-evidence.ps1', 'if ((ConvertTo-VLiteS8Canonical $records[$i]) -cne (ConvertTo-VLiteS8Canonical $latest[$order[$i]])) { throw ''records'' }', ''),
+        @('D24', 's8-c4-evidence.ps1', 'if ($jsonl.Length -gt 0 -and -not $jsonl.EndsWith("`n")) { throw ''torn'' }', ''),
+        @('D25', 's8-c4-evidence.ps1', 'if (-not $lines[$i].StartsWith(''{'', [StringComparison]::Ordinal)) { throw ''line'' }', ''),
+        @('D26', 's8-c4-evidence.ps1', ' -or $record.resourceId -isnot [string]', ''),
+        @('D27', 's8-c4-evidence.ps1', '$jsonl = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)', '$jsonl = [Text.UTF8Encoding]::new($false, $false).GetString($Bytes)'),
+        @('D28', 's8-c4-evidence.ps1', '$Bytes.Length -gt $script:VLiteS8C4LedgerLimit', '$false'),
+        @('D29', 's8-c4-evidence.ps1', '$script:VLiteS8C4LedgerLimit = 16MB', '$script:VLiteS8C4LedgerLimit = 32MB'),
+        @('D30', 's8-c4-evidence.ps1', '$foundationLines -ne $foundationPacket.ledger_records', '$false'),
+        @('D31', 's8-c4-evidence.ps1', '$Bytes.Length -gt $script:VLiteS8C4LedgerLimit', '$Bytes.Length -ge $script:VLiteS8C4LedgerLimit')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-c4-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "C01,C02" arrives as one string.

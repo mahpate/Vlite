@@ -806,9 +806,10 @@ function New-VLiteS8C4PacketResult($Packet, $Observations, $Evaluation, $Expecte
 function New-VLiteS8C4Foundation($State, $Expected, $LedgerRecords, [byte[]]$LedgerBytes, $PolicyApproval, $SeedAuthorization) {
     # Decision 36(d): taken after seed genesis; seed_authorization holds WP-B1's exact retained bytes.
     try { Assert-VLiteS8C4Schema $PolicyApproval 'artifact'; Assert-VLiteS8C4Schema $SeedAuthorization 'artifact' } catch { throw 's8_c4_refused: foundation-input' }
+    $ledgerLines = Measure-VLiteS8C4Ledger $LedgerBytes $LedgerRecords
     $observations = Invoke-VLiteS8C4Collect $State $Expected
     $evaluation = Test-VLiteS8C4 $observations $Expected $LedgerRecords
-    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $LedgerRecords $LedgerBytes
+    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $ledgerLines $LedgerBytes
     $packet.schema = 'vlite.s8-c4-foundation/1'
     $packet.binding = $Expected.binding
     $packet.binding_digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $Expected.binding)
@@ -818,14 +819,46 @@ function New-VLiteS8C4Foundation($State, $Expected, $LedgerRecords, [byte[]]$Led
     return (New-VLiteS8C4PacketResult $packet $observations $evaluation $Expected)
 }
 
-function New-VLiteS8C4PacketCommon($Observations, $Evaluation, $LedgerRecords, [byte[]]$LedgerBytes) {
+# Packet B reads a ledger artifact with a 16 MiB cap, the bound Read-VLiteS8Ledger also enforces.
+$script:VLiteS8C4LedgerLimit = 16MB
+
+function Measure-VLiteS8C4Ledger([byte[]]$Bytes, $LedgerRecords) {
+    # The ledger artifact is the run ledger's exact JSONL, read as packet B reads it: strict UTF-8, empty or
+    # LF-terminated, each line a JSON object. ledger_records counts those lines, never the latest records, since a
+    # run appends a line per state change. LedgerRecords must be exactly the latest line per resource in first-seen
+    # order, which Read-VLiteS8Ledger returns for these bytes, so a packet is evaluated over the ledger it retains.
+    try {
+        if ($null -eq $Bytes -or $Bytes.Length -gt $script:VLiteS8C4LedgerLimit) { throw 'size' }
+        $jsonl = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+        if ($jsonl.Length -gt 0 -and -not $jsonl.EndsWith("`n")) { throw 'torn' }
+        $lines = $jsonl.Split([char]10)
+        $latest = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        $order = [Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+            # The parser reads a one-element array as its element, so the line itself must open an object.
+            if (-not $lines[$i].StartsWith('{', [StringComparison]::Ordinal)) { throw 'line' }
+            $record = ConvertFrom-VLiteS8Json $lines[$i]
+            if ($record -isnot [Collections.IDictionary] -or $record.resourceId -isnot [string]) { throw 'line' }
+            if (-not $latest.ContainsKey($record.resourceId)) { $order.Add($record.resourceId) }
+            $latest[$record.resourceId] = $record
+        }
+        $records = @($LedgerRecords)
+        if ($records.Count -ne $order.Count) { throw 'records' }
+        for ($i = 0; $i -lt $order.Count; $i++) {
+            if ((ConvertTo-VLiteS8Canonical $records[$i]) -cne (ConvertTo-VLiteS8Canonical $latest[$order[$i]])) { throw 'records' }
+        }
+        return [long]($lines.Count - 1)
+    } catch { throw 's8_c4_refused: ledger' }
+}
+
+function New-VLiteS8C4PacketCommon($Observations, $Evaluation, [long]$LedgerLines, [byte[]]$LedgerBytes) {
     $scans = @{}
     foreach ($scan in $Observations.scans) {
         $scans[$scan.kind] = @{ kind = $scan.kind; request_sha256 = $scan.request_sha256; pages = $scan.pages; status = $scan.status }
     }
     return @{ predicate = 'no-legitimate-unretained-reader/1'
         ledger = (New-VLiteS8C4Artifact $LedgerBytes 'application/x-ndjson' $Observations)
-        ledger_records = [long]@($LedgerRecords).Count
+        ledger_records = $LedgerLines
         scans = @(foreach ($key in (Get-VLiteS8C4SortedStrings @($scans.Keys))) { $scans[$key] })
         bypass = @{ digest = (Get-VLiteS8C4Tagged 'vlite.s8-c4-bypass/1' (Get-VLiteS8C4CanonicalBytes @($Evaluation.bypass)))
             nonempty = (@($Evaluation.bypass).Count -gt 0) }
@@ -839,20 +872,27 @@ function New-VLiteS8C4Live($State, $Expected, $LedgerRecords, [byte[]]$LedgerByt
     if ($foundationPacket.schema -cne 'vlite.s8-c4-foundation/1') { throw 's8_c4_refused: foundation' }
     Assert-VLiteS8C4Schema $Stage 'stage'
     Assert-VLiteS8C4Expected $Expected
+    $ledgerLines = Measure-VLiteS8C4Ledger $LedgerBytes $LedgerRecords
     $bindingDigest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $Expected.binding)
     if ((ConvertTo-VLiteS8C4Canonical $foundationPacket.binding_digest) -cne (ConvertTo-VLiteS8C4Canonical $bindingDigest)) { throw 's8_c4_refused: c4_binding_mismatch' }
+    # Packet B's prefix rule: the live ledger starts with the foundation's exact bytes, which are exactly
+    # foundation.ledger_records lines.
     $original = $Foundation.Artifacts[$foundationPacket.ledger.raw_sha256]
-    if ($original -isnot [byte[]] -or (Get-VLiteS8Sha256 $original) -cne $foundationPacket.ledger.raw_sha256 -or $LedgerBytes.Length -lt $original.Length) {
+    $foundationLines = 0
+    if ($original -is [byte[]]) {
+        for ($at = [Array]::IndexOf($original, [byte]10); $at -ge 0; $at = [Array]::IndexOf($original, [byte]10, $at + 1)) { $foundationLines++ }
+    }
+    if ($original -isnot [byte[]] -or (Get-VLiteS8Sha256 $original) -cne $foundationPacket.ledger.raw_sha256 -or $LedgerBytes.Length -lt $original.Length -or
+        $foundationLines -ne $foundationPacket.ledger_records) {
         throw 's8_c4_refused: c4_ledger_rewritten'
     }
     for ($i = 0; $i -lt $original.Length; $i++) {
         if ($LedgerBytes[$i] -ne $original[$i]) { throw 's8_c4_refused: c4_ledger_rewritten' }
     }
-    if (@($LedgerRecords).Count -lt $foundationPacket.ledger_records) { throw 's8_c4_refused: c4_ledger_rewritten' }
     $observations = Invoke-VLiteS8C4Collect $State $Expected
     if ([string]::CompareOrdinal($observations.observed_from, $foundationPacket.observed_to) -lt 0) { throw 's8_c4_refused: foundation-time' }
     $evaluation = Test-VLiteS8C4 $observations $Expected $LedgerRecords
-    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $LedgerRecords $LedgerBytes
+    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $ledgerLines $LedgerBytes
     $packet.schema = 'vlite.s8-c4-live/1'
     $packet.foundation = New-VLiteS8C4Artifact $Foundation.Bytes 'application/json' $observations
     $packet.foundation_digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $Foundation.Bytes

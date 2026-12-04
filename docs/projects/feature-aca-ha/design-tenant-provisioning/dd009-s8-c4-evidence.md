@@ -39,11 +39,13 @@ Format-VLiteS8C4Summary Evidence
 
 - `State` is `@{ Send; Publish }`. `Send` is wrapped GET-only before any call: a non-GET refuses `non-GET` and is never sent. `Publish` is the create-only publisher described under Retention. Without one, collection refuses `retention`.
 - `Expected` holds `runId`, `subscriptionId`, `resourceGroupId`, `directoryId`, `accountId`, `evidenceContainerId`, `containerIds` (every run container, the evidence container included), `identities={w0,gw,drv}`, `apps={w0,gw}`, `jobs`, plan-shaped `grants`, `imageDigest`, `binarySha256`, `candidateCommit`, `harnessCommit`, `toolSha256`, `platform`, `phase1Plan`, `phase2Plan`, `templates` (workload ID to `Get-VLiteS8C4Projection`), `runActorObjectId`, the baseline resource IDs `originals`, and `binding`. Every value the binding also carries must agree with it, or the call refuses `c4_binding_mismatch`. The archive container is never an input: it derives from the binding.
-- `LedgerRecords` are `Read-VLiteS8Ledger`'s latest records; `LedgerBytes` are the ledger's exact JSONL bytes.
+- `LedgerBytes` are the run ledger's exact JSONL bytes, as `New-VLiteS8LedgerWriter` appends them: at most 16 MiB of strict UTF-8, empty or LF-terminated, each line a JSON object with a string `resourceId`. `ledger_records` counts these lines, as packet B does. It is not the number of latest records, because a run appends a line for every state change.
+- `LedgerRecords` must be exactly the latest line for each resource, in first-seen order: what `Read-VLiteS8Ledger` returns for those bytes. Otherwise the builder refuses `ledger`, so a packet is always evaluated over the ledger it retains.
+- `New-VLiteS8C4Live` refuses `c4_ledger_rewritten` unless the live ledger starts with the foundation's exact ledger bytes, and those are exactly `foundation.ledger_records` lines.
 - A builder returns `Bytes` (the packet's canonical bytes), `Sha256` (raw), `Digest` (the packet's `TaggedDigest`), `Ref` (the packet's own `ArtifactRef`, already published), `Binding`, `Artifacts` (raw hash to bytes), the protected `Bypass` rows and local `RunResourceIds`.
 - `ConvertFrom-VLiteS8C4Packet` checks canonical bytes, closed shapes, the scan matrix, page chains, order, digests and result consistency. A live packet names no binding, so it is read against the trusted binding, the second argument; without one the parser refuses. It is a parser, not packet B's verifier.
 
-Refusals throw `s8_c4_refused: <rule>`. The rules are `non-GET`, `retention`, `product-half`, `incarnation`, `binding`, `c4_binding_mismatch`, `foundation-input`, `foundation`, `foundation-time`, `stage`, `c4_ledger_rewritten`, `packet-schema`, `canonical-profile`, `expected`, and the scan-local rules an incomplete scan records.
+Refusals throw `s8_c4_refused: <rule>`. The rules are `non-GET`, `retention`, `product-half`, `incarnation`, `binding`, `c4_binding_mismatch`, `foundation-input`, `ledger`, `foundation`, `foundation-time`, `stage`, `c4_ledger_rewritten`, `packet-schema`, `canonical-profile`, `expected`, and the scan-local rules an incomplete scan records.
 
 ## The product half and the binding
 
@@ -277,7 +279,7 @@ Decision 36(f), as amendment 1 changes it. On every producer call B checks:
   - the foundation's binding equals the trusted `CampaignBinding`;
   - `live.binding_digest` equals `foundation.binding_digest`, and `live.foundation_digest` matches the foundation's bytes;
   - `foundation.evidence_container_id` equals the evidence target's container (amendment 3 P4);
-- **ledger:** the live ledger's first `foundation.ledger_records` records equal the foundation's ledger bytes;
+- **ledger:** each ledger is exactly its `ledger_records` LF-terminated lines, each a JSON object, and the live ledger's first `foundation.ledger_records` lines are the foundation's ledger, byte for byte;
 - **stage:** it equals the stage B derives from the product objects (P3, under Producer inputs);
 - **freshness:** `now - live.observed_from <= 300 s`, `live.observed_to <= now + 30 s`, and `live.observed_from >= foundation.observed_to`;
 - **single use:** the `invocation_id` journal;
@@ -288,27 +290,29 @@ B does not re-run the classifier in v1.
 
 ## Worked vectors
 
-`dd009-s8-c4-vectors/` holds one foundation packet and one live packet. The suite's fixture builds them with the clock and invocation ID fixed, and every dependent reference and digest recomputed. The suite regenerates them on every run and fails if any byte differs; `-WriteVectors` rewrites them. The fixture is synthetic: its principals are generated GUIDs and its ETags come from a fixture publisher. Its list bodies use fixed orders, never a hashtable's, so every run on either shell gives the same bytes.
+`dd009-s8-c4-vectors/` holds one foundation packet and one live packet. The suite's fixture builds them with the clock and invocation ID fixed, and every dependent reference and digest recomputed. The suite regenerates them on every run and fails if any byte differs; `-WriteVectors` rewrites them. It also checks packet B's ledger rule on them. The fixture is synthetic: its principals are generated GUIDs and its ETags come from a fixture publisher. Its list bodies use fixed orders, never a hashtable's, so every run on either shell gives the same bytes.
+
+**Correction** (lane B round 2, pool c6963c78): the first v1 vectors retained a 16-byte placeholder ledger, `ledger-original\n`, under `ledger_records` 13, which B correctly held Pending. The fixture now retains its ledger records' exact JSONL, and the live ledger byte-extends the foundation's. The collector had also counted the latest records rather than lines. A real ledger, with a line per state change, would have exposed that, so the collector now counts lines and refuses records that are not the bytes' latest lines (`ledger`). Only the ledger references changed: in the live packet, also its foundation reference and digest.
 
 | File | Content |
 |---|---|
 | `binding.json` | `C(CampaignBinding)` |
-| `foundation.json` | the foundation packet: CANDIDATE, 35 scans, no findings, 13 ledger records, both times `2026-12-01T00:00:00Z` |
-| `live.json` | the live packet: CANDIDATE, a suffix-live stage with fence 7, `invocation_id` `0123456789abcdef0123456789abcdef`, both times `2026-12-01T00:05:00Z` |
+| `foundation.json` | the foundation packet: CANDIDATE, 35 scans, no findings, a 13-line ledger (one Confirmed line per grant), both times `2026-12-01T00:00:00Z` |
+| `live.json` | the live packet: CANDIDATE, a suffix-live stage with fence 7, a 15-line ledger that byte-extends the foundation's with a step job's Planned and Confirmed lines (14 latest records), `invocation_id` `0123456789abcdef0123456789abcdef`, both times `2026-12-01T00:05:00Z` |
 | `bypass.json` | `C(bypass rows)`: the fixture's four synthetic rows |
-| `objects.json` | every artifact either packet references, as `[{bytes_base64, media_type, name, retention_revision}]` sorted by name: 75 objects |
+| `objects.json` | every artifact either packet references, as `[{bytes_base64, media_type, name, retention_revision}]` sorted by name: 76 objects |
 
 | Value | Lowercase hex |
 |---|---|
 | `binding.json`, raw SHA-256 | `9686f6dd6f7028c7ef99fdc74d2f199c2963182b89872f0ca2c0cf336ab1d22a` |
 | `binding_digest.value` | `f05979adb4e1d1064ccddfb51f88c106469587ac732da775b089f8447f0a1626` |
-| `foundation.json` (36504 bytes), raw SHA-256 | `3526ebf8195589aa52ed9ee65354ccd010a48bc0645172097277be5a97958121` |
-| foundation digest, `live.foundation_digest.value` | `fc4efc2929c31fd1b05d03f367fec116986d6976710c74cc3e2f5a864bc60e9e` |
-| `live.json` (32390 bytes), raw SHA-256 | `4daa7131c10e1acb851c7412dc0c9368e48c354151d8b371260f8b7da4895fed` |
-| live packet digest | `70e93bfd524a4c2847fd58ed36d7d0d44cdd0dde32bcc29ea5f2bff20a7c1e28` |
+| `foundation.json` (36506 bytes), raw SHA-256 | `43cd854315bad1edc328640debbf32f297a9647880b566615af7b8d2097fb833` |
+| foundation digest, `live.foundation_digest.value` | `fa8e0d3441a490a9f831195ed3a44c4114f6bbc87f00809438e6dae57f743784` |
+| `live.json` (32393 bytes), raw SHA-256 | `8d39dba2665a8f1ab4846678ff0536b3ccc43d9b5a4c6f2d344a7475bc785169` |
+| live packet digest | `df48a1d31608897b189086d0f4436441a67744c03646c156438f1050cc3ba8a9` |
 | `bypass.json`, raw SHA-256 | `8a8db9bd87bfa076bc345b266879649bd3b6ca52eed9bf2d7b9b180531349065` |
 | `bypass.digest.value` | `887c275dc98467884c5cff0a098b05de7f0fa1e78f3bfb502877fae59b937d19` |
-| `objects.json`, raw SHA-256 | `7c697f5331e9b43fa563bd8eaadb345decce024abe8aef73f547c187bfe74624` |
+| `objects.json`, raw SHA-256 | `327b826f32271f772c3c82c5aee9173182771470d45f648719b2f144adf98361` |
 
 ## Producer inputs (amendment 3)
 
@@ -353,4 +357,10 @@ No ARM listing proves historical credential absence. Production C4 stays NOT PAS
 - **encoder and decoder mutants,** through the repository mutant runner, each file restored byte for byte after its run, on both shells:
   - 7 in the transport. T02-T06 are killed on both shells: lowercase hex, `~` escaped, a lossy decode, and the sender decoding without the helper, two ways. T01, `EscapeDataString` back in the principal filter, is equivalent on pwsh, where .NET escapes the same characters, and is killed on 5.1. T00 is the comment-only control;
   - 2 in the collector: E01, `EscapeDataString` back in `atScope()`, likewise survives pwsh and is killed on 5.1, by the worked vectors. E00 is the comment-only control.
+- **fresh worktree** of the commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+
+**The ledger correction** (lane B round 2, pool c6963c78), with pwsh 7.6 and Windows PowerShell 5.1:
+- **green:** 475 checks with S5's item-0 sources present, in two separate processes on each shell, each regenerating the vectors byte for byte; 464 where the sources are absent;
+- **red first,** with the final suite's assertions made non-fatal, the same on both shells: against `a58df27f` it evaluated 475 checks, and 17 failed with none throwing. They are the 9 `ledger` refusals, the forged foundation's `c4_ledger_rewritten`, the 15- and 26-line counts, the 16 MiB pin, B's ledger rule on the vectors, and the three vector files that change;
+- **mutants:** 11 new, D21-D31, all killed on both shells, with C25 rechecked and the control C00 surviving. They count the latest records instead of lines; drop the record-count check or the per-record comparison; drop the torn-tail, object-line or string-`resourceId` check; decode lossily; drop, raise or include the 16 MiB bound; and leave the foundation's line count unchecked;
 - **fresh worktree** of the commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
