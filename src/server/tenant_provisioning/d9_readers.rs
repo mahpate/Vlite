@@ -7,11 +7,15 @@
 //! so concurrent packets merge cleanly.
 
 // P1: the producer policy, authorize and the controls.
+pub(super) mod authorize;
+pub(super) mod controls;
+pub(super) mod policy;
 
 // P2: runtime and capacity.
 pub(super) mod capacity;
 pub(super) mod runtime;
 
 // P3: the S7 result.
+pub(super) mod s7;
 
 // P4: WP-B1, acceptance provenance and the prerequisites.
