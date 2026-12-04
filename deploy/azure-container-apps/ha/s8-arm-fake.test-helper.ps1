@@ -45,6 +45,9 @@ $script:VLiteS8FakeArmApi = @{
 }
 $script:VLiteS8FakeArmAsync = @('Microsoft.App/containerApps', 'Microsoft.App/jobs', 'Microsoft.Storage/storageAccounts',
     'Microsoft.ContainerRegistry/registries')
+# The original workspace's customer ID: synthetic (the repository never names the real one), and the qualify
+# suite's logWorkspaceCustomerId.
+$script:VLiteS8FakeArmWorkspaceCustomer = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
 
 function New-VLiteS8FakeArmGuid([string]$Text) {
     $algorithm = [Security.Cryptography.SHA256]::Create()
@@ -80,6 +83,7 @@ function New-VLiteS8FakeArm {
         # @{ method; path (-clike pattern); times; skip (optional); after (optional); action = { param($Arm) } }
         Hooks = [Collections.Generic.List[object]]::new()
         Usages = [Collections.Generic.List[object]]::new()
+        Diagnostics = [Collections.Generic.List[object]]::new()
         ExecutionPolls = 2
         ExecutionOutcome = 'Succeeded'
         ExecutionCount = 0
@@ -113,7 +117,8 @@ function New-VLiteS8FakeArm {
                 infrastructureResourceGroup = $(if ($qual) { $managedName } else { $null })
                 vnetConfiguration = $(if ($qual) { @{ internal = $false; infrastructureSubnetId = "$($script:VLiteS8Root)/providers/Microsoft.Network/virtualNetworks/vlitehaqualvnet1128/subnets/aca-infra" } } else { $null })
                 workloadProfiles = @(@{ name = 'Consumption'; workloadProfileType = 'Consumption' })
-                appLogsConfiguration = @{ destination = 'log-analytics'; logAnalyticsConfiguration = @{ customerId = '00000000-0000-0000-0000-00000000c0de' } }
+                # The coordinator's live probe (s8-log-channel.ps1, fact 1): azure-monitor, with no workspace of its own.
+                appLogsConfiguration = @{ destination = 'azure-monitor'; logAnalyticsConfiguration = $null }
                 zoneRedundant = $false
                 peerAuthentication = @{ mtls = @{ enabled = $false } }
             }
@@ -131,7 +136,7 @@ function New-VLiteS8FakeArm {
                 subnets = @(@{ name = 'aca-infra'; properties = @{ addressPrefix = '10.0.0.0/23'
                     delegations = @(); networkSecurityGroup = @{ id = $script:VLiteS8Originals[3].id } } }) }
         } elseif ($original.type -ceq 'Microsoft.OperationalInsights/workspaces') {
-            $properties = @{ sku = @{ name = 'PerGB2018' }; retentionInDays = 30 }
+            $properties = @{ sku = @{ name = 'PerGB2018' }; retentionInDays = 30; customerId = $script:VLiteS8FakeArmWorkspaceCustomer }
         }
         Add-VLiteS8FakeArmItem $arm $original.id $original.type @{ name = $original.name; location = 'westus2'
             tags = @{ owner = 'ha' }; properties = $properties }
@@ -150,6 +155,11 @@ function New-VLiteS8FakeArm {
             roleDefinitionId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c" } })
     $arm.Storages.Add(@{ id = "$($script:VLiteS8EnvironmentId)/storages/qual-share"; name = 'qual-share'
         properties = @{ azureFile = @{ accountName = 'vlitehaqualfiles'; shareName = 'share'; accessMode = 'ReadOnly' } } })
+    # The qual environment's one diagnostic setting (s8-log-channel.ps1, fact 1): console logs to the original workspace.
+    $workspace = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.OperationalInsights/workspaces' })[0].id
+    $arm.Diagnostics.Add(@{ id = "$($script:VLiteS8EnvironmentId)/providers/microsoft.insights/diagnosticSettings/vlite-ha-qual-env-20261128"
+        name = 'vlite-ha-qual-env-20261128'; properties = @{ workspaceId = $workspace
+            logs = @(@{ category = 'ContainerAppConsoleLogs'; enabled = $true }, @{ category = 'ContainerAppSystemLogs'; enabled = $true }) } })
     # The Jobs spec's ManagedEnvironmentUsages_List example (api-version 2024-03-01).
     $arm.Usages.Add(@{ name = @{ value = 'ManagedEnvironmentConsumptionCores'; localizedValue = 'Managed Environment Consumption Cores' }
         currentValue = 0.5; limit = 10; unit = 'Count' })
@@ -225,7 +235,31 @@ function New-VLiteS8FakeArmPage($Arm, [string]$Resource, [string]$Api, [object[]
     return (New-VLiteS8FakeArmResponse 200 $body)
 }
 
-function Get-VLiteS8FakeArmList($Arm, [string]$Resource) {
+function Get-VLiteS8FakeArmAssignment($Item) {
+    # One assignment as every list returns it: the document, its scope spelled like its ID.
+    $doc = Get-VLiteS8FakeArmDocument $Item $null
+    $doc.properties.scope = $doc.properties.scope -replace '/resourceGroups/', '/resourcegroups/'
+    return $doc
+}
+
+# Built-in role definitions the fake answers by GUID (Role Definitions - Get), with their documented permissions.
+$script:VLiteS8FakeArmRoles = @{
+    '7f951dda-4ed3-4680-a7ca-43fe172d538d' = @('AcrPull', @('Microsoft.ContainerRegistry/registries/pull/read'), @(), @(), @())
+    'ba92f5b4-2d11-453d-a403-e96b0029c9fe' = @('Storage Blob Data Contributor', @('Microsoft.Storage/storageAccounts/blobServices/containers/delete',
+        'Microsoft.Storage/storageAccounts/blobServices/containers/read', 'Microsoft.Storage/storageAccounts/blobServices/containers/write',
+        'Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey/action'), @(),
+        @('Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete', 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read',
+            'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write', 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/move/action',
+            'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action'), @())
+    '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' = @('Storage Blob Data Reader', @('Microsoft.Storage/storageAccounts/blobServices/containers/read',
+        'Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey/action'), @(),
+        @('Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'), @())
+    'acdd72a7-3385-48ef-bd42-f606fba81ae7' = @('Reader', @('*/read'), @(), @(), @())
+    'b24988ac-6180-42a0-ab88-20f7382dd24c' = @('Contributor', @('*'), @('Microsoft.Authorization/*/Delete', 'Microsoft.Authorization/*/Write',
+        'Microsoft.Authorization/elevateAccess/Action'), @(), @())
+}
+
+function Get-VLiteS8FakeArmList($Arm, [string]$Resource, $Query = @{}) {
     $environment = $script:VLiteS8EnvironmentId
     if ($Resource -ceq "$($Arm.Root)/resources") {
         return @('2021-04-01', @(foreach ($item in @($Arm.Items.Values)) {
@@ -243,18 +277,56 @@ function Get-VLiteS8FakeArmList($Arm, [string]$Resource) {
     }
     if ($Resource -ceq "$($Arm.Root)/providers/Microsoft.Authorization/roleAssignments") {
         $own = @(foreach ($item in @($Arm.Items.Values)) {
-            if ($item.type -ceq 'Microsoft.Authorization/roleAssignments') {
-                $doc = Get-VLiteS8FakeArmDocument $item $null
-                $doc.properties.scope = $doc.properties.scope -replace '/resourceGroups/', '/resourcegroups/'
-                $doc
-            }
+            if ($item.type -ceq 'Microsoft.Authorization/roleAssignments') { Get-VLiteS8FakeArmAssignment $item }
         })
         return @('2022-04-01', @(@($Arm.Inherited) + $own))
     }
     foreach ($pair in @(@('httpRouteConfigs', '2026-07-01', 'Routes'), @('storages', '2024-03-01', 'Storages'),
-        @('daprComponents', '2024-03-01', 'Dapr'), @('usages', '2024-03-01', 'Usages'))) {
+        @('daprComponents', '2024-03-01', 'Dapr'), @('usages', '2024-03-01', 'Usages'),
+        @('providers/Microsoft.Insights/diagnosticSettings', '2021-05-01-preview', 'Diagnostics'))) {
         if ($Resource -ceq "$environment/$($pair[0])") { return @($pair[1], @($Arm[$pair[2]])) }
     }
+    # The C4 request matrix (dd009-s8-c4-evidence.md, Requests): the group's workloads, an app's revisions (one per
+    # app, on its template), an account's containers and local users, a container's assignments at or above it, an
+    # identity's federated credentials and the group's eligible assignments (none). The collector reads workload IDs
+    # in the group's own spelling (Get-VLiteS8ArmType), so the workload lists keep it.
+    foreach ($kind in @(@('containerApps', 'Microsoft.App/containerApps'), @('jobs', 'Microsoft.App/jobs'))) {
+        if ($Resource -ceq "$($Arm.Root)/providers/Microsoft.App/$($kind[0])") {
+            return @('2024-03-01', @(foreach ($item in @($Arm.Items.Values)) {
+                if ($item.type -ceq $kind[1]) { $doc = Get-VLiteS8FakeArmDocument $item $null; $doc.id = $item.id; $doc }
+            }))
+        }
+    }
+    if ($Resource -cmatch '\A(?<app>.+/providers/Microsoft\.App/containerApps/[^/]+)/revisions\z' -and $Arm.Items.ContainsKey($Matches['app'])) {
+        $appId = $Matches['app']
+        $app = Get-VLiteS8FakeArmDocument $Arm.Items[$appId] $null
+        return @('2024-03-01', @(@{ id = "$appId/revisions/$($app.name)--fake1"; name = "$($app.name)--fake1"
+            type = 'Microsoft.App/containerApps/revisions'; properties = @{ active = $true; template = $app.properties.template } }))
+    }
+    if ($Resource -cmatch '\A(?<account>.+/providers/Microsoft\.Storage/storageAccounts/[^/]+)/(?<rest>blobServices/default/containers|localUsers)\z') {
+        $account = $Matches['account']
+        if ($Matches['rest'] -ceq 'localUsers') { return @('2023-05-01', @()) }
+        return @('2023-05-01', @(foreach ($item in @($Arm.Items.Values)) {
+            if ($item.type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers' -and
+                $item.id.StartsWith("$account/blobServices/default/containers/", [StringComparison]::OrdinalIgnoreCase)) { Get-VLiteS8FakeArmDocument $item $null }
+        }))
+    }
+    if ($Resource -cmatch '\A(?<scope>.+/providers/Microsoft\.Storage/storageAccounts/[^/]+/blobServices/default/containers/[^/]+)/providers/Microsoft\.Authorization/roleAssignments\z') {
+        if ($Query['$filter'] -cne 'atScope()') { throw "fake ARM: a container's assignments are listed atScope(): $Resource" }
+        $scope = $Matches['scope']
+        $own = @(foreach ($item in @($Arm.Items.Values)) {
+            if ($item.type -ceq 'Microsoft.Authorization/roleAssignments') {
+                $at = $item.doc.properties.scope
+                if ($scope -ieq $at -or $scope.StartsWith("$at/", [StringComparison]::OrdinalIgnoreCase)) { Get-VLiteS8FakeArmAssignment $item }
+            }
+        })
+        return @('2022-04-01', @(@($Arm.Inherited) + $own))
+    }
+    if ($Resource -ceq "$($Arm.Root)/providers/Microsoft.Authorization/roleEligibilityScheduleInstances") {
+        if ($Query['$filter'] -cne 'atScope()') { throw 'fake ARM: eligibility is listed atScope()' }
+        return @('2020-10-01', @())
+    }
+    if ($Resource -cmatch '\A.+/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[^/]+/federatedIdentityCredentials\z') { return @('2023-01-31', @()) }
     return $null
 }
 
@@ -382,7 +454,7 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
             }
             $principal = $Matches[1]
             $all = @($Arm.Inherited) + @(foreach ($item in $Arm.Items.Values) {
-                if ($item.type -ceq 'Microsoft.Authorization/roleAssignments') { Get-VLiteS8FakeArmDocument $item $null }
+                if ($item.type -ceq 'Microsoft.Authorization/roleAssignments') { Get-VLiteS8FakeArmAssignment $item }
             })
             $values = @($all | Where-Object { $_.properties.principalId -ceq $principal })
             $skip = $(if ($query.ContainsKey('$skiptoken')) { [int]$query['$skiptoken'] } else { 0 })
@@ -394,11 +466,30 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
             }
             return $page
         }
-        $list = Get-VLiteS8FakeArmList $Arm $resource
+        $list = Get-VLiteS8FakeArmList $Arm $resource $query
         if ($null -ne $list) {
             if ($query['api-version'] -cne $list[0]) { throw "fake ARM: wrong api-version $($query['api-version']) for $resource" }
             $skip = $(if ($query.ContainsKey('$skiptoken')) { [int]$query['$skiptoken'] } else { 0 })
-            return (New-VLiteS8FakeArmPage $Arm $resource $list[0] @($list[1]) $skip)
+            $page = New-VLiteS8FakeArmPage $Arm $resource $list[0] @($list[1]) $skip
+            # Like the principal-scoped list, a filtered list's nextLink keeps its filter.
+            if ($query.ContainsKey('$filter') -and $page.Body -match 'nextLink') {
+                $d = ConvertFrom-VLiteS8Json $page.Body
+                $d.nextLink += '&%24filter=' + (ConvertTo-VLiteS8PercentEncoded $query['$filter'])
+                $page.Body = ConvertTo-Json -InputObject $d -Depth 50 -Compress
+            }
+            return $page
+        }
+        $roleRoot = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleDefinitions/"
+        if ($resource.StartsWith($roleRoot, [StringComparison]::Ordinal)) {
+            if ($query['api-version'] -cne '2022-04-01') { throw "fake ARM: wrong api-version $($query['api-version']) for a role definition" }
+            $guid = $resource.Substring($roleRoot.Length)
+            if (-not $script:VLiteS8FakeArmRoles.ContainsKey($guid)) {
+                return (New-VLiteS8FakeArmResponse 404 @{ error = @{ code = 'RoleDefinitionDoesNotExist'; message = 'fake ARM: no such role' } })
+            }
+            $role = $script:VLiteS8FakeArmRoles[$guid]
+            return (New-VLiteS8FakeArmResponse 200 @{ id = $resource; name = $guid; type = 'Microsoft.Authorization/roleDefinitions'
+                properties = @{ roleName = $role[0]; type = 'BuiltInRole'; assignableScopes = @('/')
+                    permissions = @(@{ actions = @($role[1]); notActions = @($role[2]); dataActions = @($role[3]); notDataActions = @($role[4]) }) } })
         }
     }
     $type = $null

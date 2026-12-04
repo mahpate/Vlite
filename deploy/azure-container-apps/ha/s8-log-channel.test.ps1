@@ -508,18 +508,22 @@ $pendingDelay = Read-Binding (New-Fixture @((New-Response @($multi[0])), (New-Re
 Assert ($pendingDelay.status -ceq 'Pending' -and $pendingDelay.lines.Count -eq 0 -and
     $pendingDelay.delaySeconds[$script:BindingMarkers[0]] -eq 180) 'Pending retains observed delays without returning partial marker lines'
 
-# The preflight makes exactly these two injected GETs, with no transport or write authority.
-$script:ArmPaths = @("$($script:EnvironmentLiteral)?api-version=2024-03-01",
-    "$script:EnvironmentLiteral/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview")
-Assert (((Get-VLiteS8LogPreflightRequests) -join '|') -ceq ($script:ArmPaths -join '|')) 'the two ARM request paths and versions are pinned'
+# The preflight makes exactly these three injected GETs, with no transport or write authority.
 $script:WorkspaceArmId = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.OperationalInsights/workspaces/workspace-vlitehatest202611267IQS'
+$script:ArmPaths = @("$($script:EnvironmentLiteral)?api-version=2024-03-01",
+    "$script:EnvironmentLiteral/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview",
+    "$($script:WorkspaceArmId)?api-version=2023-09-01")
+Assert (((Get-VLiteS8LogPreflightRequests) -join '|') -ceq ($script:ArmPaths -join '|')) 'the three ARM request paths and versions are pinned'
 $script:EnvironmentJson = '{"properties":{"appLogsConfiguration":{"destination":"azure-monitor","logAnalyticsConfiguration":null}}}'
 $script:DiagnosticsJson = '{"value":[{"name":"vlite-ha-qual-env-20261128","properties":{"workspaceId":"' + $script:WorkspaceArmId +
     '","logs":[{"category":"ContainerAppConsoleLogs","enabled":true}]}}]}'
+# D5 ruling: the workspace the setting names is the one whose customerId is the run's input (the channel's).
+$script:WorkspaceJson = '{"id":"' + $script:WorkspaceArmId.Replace('/resourceGroups/', '/resourcegroups/') + '","properties":{"customerId":"' + $script:Workspace + '","sku":{"name":"PerGB2018"}}}'
 function New-ArmRead([string]$Json, [int]$Status = 200) { return @{ status = $Status; bytes = (New-Bytes $Json) } }
-function Test-FullPreflight($EnvironmentRead = (New-ArmRead $script:EnvironmentJson), $DiagnosticRead = (New-ArmRead $script:DiagnosticsJson)) {
+function Test-FullPreflight($EnvironmentRead = (New-ArmRead $script:EnvironmentJson), $DiagnosticRead = (New-ArmRead $script:DiagnosticsJson),
+    $WorkspaceRead = (New-ArmRead $script:WorkspaceJson), [switch]$Buffer) {
     $fixture = New-Fixture @((New-Response -Body (New-SchemaBody)))
-    $state = @{ Paths = [Collections.Generic.List[string]]::new(); Responses = @($EnvironmentRead, $DiagnosticRead) }
+    $state = @{ Paths = [Collections.Generic.List[string]]::new(); Responses = @($EnvironmentRead, $DiagnosticRead, $WorkspaceRead) }
     $paths = $script:ArmPaths
     $get = {
         param($Path)
@@ -528,23 +532,29 @@ function Test-FullPreflight($EnvironmentRead = (New-ArmRead $script:EnvironmentJ
         return $state.Responses[$state.Paths.Count - 1]
     }.GetNewClosure()
     $fixture.Arm = $state
-    $fixture.Message = Get-Message { $fixture.Result = Test-VLiteS8LogPreflight $fixture.Channel $fixture.Retention $get }
+    $retention = $fixture.Retention
+    if ($Buffer) { $retention = $null }
+    $fixture.Message = Get-Message { $fixture.Result = Test-VLiteS8LogPreflight $fixture.Channel $retention $get -Buffer:$Buffer }
     return $fixture
 }
 $full = Test-FullPreflight
-Assert ($full.Message -ceq '' -and $full.Result.reads.Count -eq 2 -and $full.Send.State.Urls.Count -eq 1) 'whole preflight passes with exactly two ARM reads and a schema query'
-for ($i = 0; $i -lt 2; $i++) {
+Assert ($full.Message -ceq '' -and $full.Result.reads.Count -eq 3 -and $full.Send.State.Urls.Count -eq 1) 'whole preflight passes with exactly three ARM reads and a schema query'
+for ($i = 0; $i -lt 3; $i++) {
     $read = $full.Result.reads[$i]
     Assert ($read.method -ceq 'GET' -and $read.request -ceq $script:ArmPaths[$i] -and $read.status -eq 200 -and
-        $read.responseSha256 -ceq (Get-VLiteS8Sha256 $full.Arm.Responses[$i].bytes)) 'each ARM read retains the exact request, status and response SHA-256'
+        $read.responseSha256 -ceq (Get-VLiteS8Sha256 $full.Arm.Responses[$i].bytes) -and -not $read.Contains('response')) 'each ARM read retains the exact request, status and response SHA-256'
 }
 Assert ($full.Result.reads[0].decidingFields.destination -ceq 'azure-monitor' -and
     $null -eq $full.Result.reads[0].decidingFields.logAnalyticsConfiguration -and
     $full.Result.reads[1].decidingFields.workspaceId -ceq $script:WorkspaceArmId -and
     $full.Result.reads[1].decidingFields.category -ceq 'ContainerAppConsoleLogs' -and
-    $full.Result.reads[1].decidingFields.enabled -eq $true -and $full.Result.reads[1].decidingFields.settingCount -eq 1) 'ARM deciding fields are recorded'
+    $full.Result.reads[1].decidingFields.enabled -eq $true -and $full.Result.reads[1].decidingFields.settingCount -eq 1 -and
+    $full.Result.reads[2].decidingFields.customerId -ceq $script:Workspace -and
+    $full.Result.reads[2].decidingFields.id -ceq $script:WorkspaceArmId.Replace('/resourceGroups/', '/resourcegroups/')) 'ARM deciding fields are recorded'
 $caseMatch = Test-FullPreflight -DiagnosticRead (New-ArmRead $script:DiagnosticsJson.Replace($script:WorkspaceArmId, $script:WorkspaceArmId.ToUpperInvariant()))
 Assert ($caseMatch.Message -ceq '') 'original workspace ARM ID match is case-insensitive'
+$upperCustomer = Test-FullPreflight -WorkspaceRead (New-ArmRead $script:WorkspaceJson.Replace($script:Workspace, $script:Workspace.ToUpperInvariant()))
+Assert ($upperCustomer.Message -ceq '' -and $upperCustomer.Result.reads[2].decidingFields.customerId -ceq $script:Workspace) 'the customer IDs compare as lowercase canonical GUIDs'
 foreach ($badEnvironment in @(
         $script:EnvironmentJson.Replace('azure-monitor', 'log-analytics'),
         $script:EnvironmentJson.Replace('azure-monitor', 'Azure-Monitor'),
@@ -573,7 +583,44 @@ foreach ($badRead in @((New-ArmRead $script:EnvironmentJson 403), (New-ArmRead $
     Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 1) 'environment read failures refuse with the pinned message'
     $full = Test-FullPreflight -DiagnosticRead $badRead
     Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 2) 'diagnostic read failures refuse with the pinned message'
+    $full = Test-FullPreflight -WorkspaceRead $badRead
+    Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 3 -and $full.Send.State.Urls.Count -eq 0) 'workspace read failures refuse with the pinned message'
 }
+# D5 ruling: a setting that names the original workspace, whose customerId is not the run's, refuses before the query.
+$otherCustomer = '0f0e0d0c-0b0a-4909-8807-060504030201'
+foreach ($badWorkspace in @(
+        $script:WorkspaceJson.Replace($script:Workspace, $otherCustomer),
+        $script:WorkspaceJson.Replace($script:Workspace, $script:Workspace.Replace('-', '')),
+        $script:WorkspaceJson.Replace($script:Workspace, "{$script:Workspace}"),
+        $script:WorkspaceJson.Replace($script:Workspace, ''),
+        $script:WorkspaceJson.Replace('"customerId":"' + $script:Workspace + '",', ''),
+        $script:WorkspaceJson.Replace('"' + $script:Workspace + '"', '7'),
+        $script:WorkspaceJson.Replace('workspace-vlitehatest202611267IQS', 'workspace-other'),
+        $script:WorkspaceJson.Replace(',"properties":', ',"other":'),
+        '{}', '[]', '{')) {
+    $full = Test-FullPreflight -WorkspaceRead (New-ArmRead $badWorkspace)
+    Assert ($full.Message -ceq $script:AccessRefusal -and $full.Arm.Paths.Count -eq 3 -and $full.Send.State.Urls.Count -eq 0) 'a workspace other than the run''s refuses exactly before the schema query'
+}
+# h-wiring D1: buffered, the preflight retains nothing and keeps each deciding byte for a later create-only publish.
+$buffered = Test-FullPreflight -Buffer
+Assert ($buffered.Message -ceq '' -and $buffered.Publisher.Store.Count -eq 0 -and $buffered.Result.reads.Count -eq 3) 'a buffered preflight passes and retains nothing'
+for ($i = 0; $i -lt 3; $i++) {
+    $read = $buffered.Result.reads[$i]
+    Assert ($read.response -is [byte[]] -and (Test-Same $read.response $buffered.Arm.Responses[$i].bytes) -and
+        $read.responseSha256 -ceq (Get-VLiteS8Sha256 $read.response)) 'each buffered ARM read keeps its exact bytes beside their SHA-256'
+}
+$access = $buffered.Result.queryAccess
+Assert ((Get-VLiteS8SortedKeys $access) -ceq 'attempts,query,response,responseSha256,status' -and $access.query -is [byte[]] -and
+    (Test-Same $access.query (New-Bytes $script:AccessQuery)) -and $access.response -is [byte[]] -and (Test-Same $access.response (New-SchemaBody)) -and
+    $access.responseSha256 -ceq (Get-VLiteS8Sha256 $access.response) -and $access.status -eq 200 -and $access.attempts -eq 1) 'the buffered query record holds the exact query text and deciding response'
+$buffered.Arm.Responses[0].bytes[0] = [byte]0x20
+Assert ($buffered.Result.reads[0].response[0] -eq [byte]0x7B) 'a buffered read is a copy of the response bytes'
+$f = New-Fixture @((New-Response -Body (New-SchemaBody)))
+Refuses { Test-VLiteS8LogQueryAccess $f.Channel $f.Retention -Buffer } 'retention'
+Refuses { Test-VLiteS8LogPreflight $f.Channel $f.Retention { throw 'fixture: never read' } -Buffer } 'retention'
+Assert ($f.Send.State.Urls.Count -eq 0 -and $f.Publisher.Store.Count -eq 0) 'a buffered preflight with a retention refuses before any request'
+$f = New-Fixture @((New-Response -Status 403 -Body $tokenBody))
+Assert ((Get-Message { Test-VLiteS8LogQueryAccess $f.Channel $null -Buffer }) -ceq $script:AccessRefusal -and $f.Publisher.Store.Count -eq 0) 'a buffered refusal is the same pinned message'
 $fullFixture = New-Fixture @((New-Response -Body (New-SchemaBody)))
 Assert ((Get-Message { Test-VLiteS8LogPreflight $fullFixture.Channel $fullFixture.Retention { throw 'sensitive body' } }) -ceq $script:AccessRefusal) 'ARM callback errors are replaced with the pinned message'
 Assert ((Get-Message { Test-VLiteS8LogPreflight $fullFixture.Channel $fullFixture.Retention $null }) -ceq $script:AccessRefusal) 'missing ARM callback refuses'
@@ -751,11 +798,11 @@ Deadline 'the read: delays measured before a late GET stay, and a late GET adds 
     Assert (Test-Same (Get-Retained $f $result.response) $answered.Body) 'Pending after late GETs does not retain the last response that came'
 }
 Deadline 'the whole preflight: an ARM read past its body deadline refuses at once, and a late query body is transient' {
-    # Its two ARM reads are single GETs: one past its deadline stops the run before phase 2, as any failed read does.
+    # Its three ARM reads are single GETs: one past its deadline stops the run before phase 2, as any failed read does.
     # Only its query access, which has its own bound, counts a late body as no response.
     $lateMessage = $late
-    $reads = @((New-ArmRead $script:EnvironmentJson), (New-ArmRead $script:DiagnosticsJson))
-    foreach ($stalledRead in 1, 2) {
+    $reads = @((New-ArmRead $script:EnvironmentJson), (New-ArmRead $script:DiagnosticsJson), (New-ArmRead $script:WorkspaceJson))
+    foreach ($stalledRead in 1, 2, 3) {
         $f = New-Fixture @((New-Response -Body $schema))
         $state = @{ Paths = [Collections.Generic.List[string]]::new() }
         $get = {
@@ -772,8 +819,15 @@ Deadline 'the whole preflight: an ARM read past its body deadline refuses at onc
     $state = @{ Paths = [Collections.Generic.List[string]]::new() }
     $get = { param($Path) $state.Paths.Add($Path); return $reads[$state.Paths.Count - 1] }.GetNewClosure()
     $result = Test-VLiteS8LogPreflight $f.Channel $f.Retention $get
-    Assert ($result.reads.Count -eq 2 -and ($state.Paths -join '|') -ceq ($script:ArmPaths -join '|') -and $result.queryAccess.attempts -eq 2 -and
+    Assert ($result.reads.Count -eq 3 -and ($state.Paths -join '|') -ceq ($script:ArmPaths -join '|') -and $result.queryAccess.attempts -eq 2 -and
         $f.Send.State.Urls.Count -eq 2 -and (@($f.Sleep.State.Seconds) -join ',') -ceq '15') 'the whole preflight did not pass after one late query body'
+    # Phase 2's buffered preflight (h-wiring D1) is the same: the late body is no response, the next one decides.
+    $f = New-Fixture @((New-Response -Throw $late), (New-Response -Body $schema))
+    $state = @{ Paths = [Collections.Generic.List[string]]::new() }
+    $get = { param($Path) $state.Paths.Add($Path); return $reads[$state.Paths.Count - 1] }.GetNewClosure()
+    $result = Test-VLiteS8LogPreflight $f.Channel $null $get -Buffer
+    Assert ($result.reads.Count -eq 3 -and $result.queryAccess.attempts -eq 2 -and (Test-Same $result.queryAccess.response $schema) -and
+        $f.Send.State.Urls.Count -eq 2 -and $f.Publisher.Store.Count -eq 0) 'the buffered preflight did not pass after one late query body, keeping the deciding bytes'
 }
 if ($deadlineFailures.Count) { throw "ruling 5: $($deadlineFailures.Count) failing cases: $($deadlineFailures -join '; ')" }
 

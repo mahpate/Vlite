@@ -12,9 +12,10 @@ with a fixed bound; an absent line is Pending, never a default.
   https://api.loganalytics.io/v1/workspaces/<workspace customer ID>/query?query=<KQL>&timespan=<ISO 8601 period>
   with an Azure CLI token for https://api.loganalytics.io on the S8 subscription. It is a read-only
   data-plane query; the ruling ledgers only a POST query (as a read), and nothing here ever sends one.
-  The preflight's injected ARM callback makes only its two pinned GETs; nothing calls the log-stream
+  The preflight's injected ARM callback makes only its three pinned GETs; nothing calls the log-stream
   endpoints or `az monitor`. The workspace customer ID (the workspace's ARM properties.customerId) is an
-  input, validated as a lowercase GUID.
+  input, validated as a lowercase GUID, and the preflight's third GET reads the original workspace to
+  check that its properties.customerId is that input (the h-wiring D5 ruling).
 - Get-VLiteS8LogQuery is the exact KQL text, built only from inputs that passed their grammars. A driver
   step runs once in its own job vha-s8-<run>-drv-<step> (s8-driver-steps.ps1), and the harness knows the
   job's name and the execution name its start returned.
@@ -423,7 +424,7 @@ function Test-VLiteS8LogAccessColumns([byte[]]$Body) {
     return $true
 }
 
-function Test-VLiteS8LogQueryAccess($Channel, $Retention) {
+function Test-VLiteS8LogQueryAccess($Channel, $Retention, [switch]$Buffer) {
     # The preflight before phase 2. The run actor has no grant on the workspace and gets none, so one pinned read
     # in the output's GET form proves it can query the workspace and that the output query's columns exist. No
     # response, a 408, a 429 or a 5xx is retried within the fixed bound; any other non-pass, the sender's own refusals
@@ -431,8 +432,11 @@ function Test-VLiteS8LogQueryAccess($Channel, $Retention) {
     # failure is the one pinned message with nothing appended; malformed inputs refuse first, as Read's do. A pass
     # returns the read record: the query text's and the deciding response's ArtifactRefs, the status, the response's
     # raw SHA-256 and the GETs sent. It reads, retains and returns; it creates nothing in Azure.
+    # -Buffer (h-wiring D1: phase 2 runs this before its evidence container exists) takes no retention and retains
+    # nothing: the record holds the query's and the deciding response's exact bytes where the references go.
     Assert-VLiteS8LogChannel $Channel
-    if ($Retention -isnot [Collections.IDictionary] -or $Retention.Publish -isnot [scriptblock]) { throw 's8_log_refused: retention' }
+    if ($Buffer) { if ($null -ne $Retention) { throw 's8_log_refused: retention' } }
+    elseif ($Retention -isnot [Collections.IDictionary] -or $Retention.Publish -isnot [scriptblock]) { throw 's8_log_refused: retention' }
     $url = Get-VLiteS8LogUrl $Channel.WorkspaceCustomerId $script:VLiteS8LogAccessQuery $script:VLiteS8LogAccessTimespan
     for ($attempt = 1; $attempt -le $script:VLiteS8LogAccessAttempts; $attempt++) {
         if ($attempt -gt 1) { & $Channel.Sleep $script:VLiteS8LogAccessIntervalSeconds }
@@ -450,6 +454,10 @@ function Test-VLiteS8LogQueryAccess($Channel, $Retention) {
         $status = $response.StatusCode
         if ($status -eq 408 -or $status -eq 429 -or ($status -ge 500 -and $status -le 599)) { continue }
         if ($status -ne 200 -or -not (Test-VLiteS8LogAccessColumns $response.Body)) { throw $script:VLiteS8LogAccessRefusal }
+        if ($Buffer) {
+            return @{ query = [Text.Encoding]::UTF8.GetBytes($script:VLiteS8LogAccessQuery); status = $status; response = [byte[]]$response.Body.Clone()
+                responseSha256 = (Get-VLiteS8Sha256 $response.Body); attempts = $attempt }
+        }
         $queryRef = New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes($script:VLiteS8LogAccessQuery)) 'text/plain' $Retention
         $responseRef = New-VLiteS8C4Artifact $response.Body 'application/json' $Retention
         return @{ query = $queryRef; status = $status; response = $responseRef; responseSha256 = (Get-VLiteS8Sha256 $response.Body)
@@ -462,14 +470,21 @@ function Get-VLiteS8LogPreflightRequests {
     # Managed Environments - Get, the harness's Microsoft.App version.
     # Diagnostic Settings - List:
     # https://learn.microsoft.com/rest/api/monitor/diagnostic-settings/list?view=rest-monitor-2021-05-01-preview
+    # Workspaces - Get, the harness's Microsoft.OperationalInsights version (D5 ruling: the settings must resolve to the
+    # workspace whose properties.customerId is the run's input).
+    $workspace = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.OperationalInsights/workspaces' })
     return @("$($script:VLiteS8EnvironmentId)?api-version=2024-03-01",
-        "$script:VLiteS8EnvironmentId/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview")
+        "$script:VLiteS8EnvironmentId/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview",
+        "$($workspace[0].id)?api-version=2023-09-01")
 }
 
-function Test-VLiteS8LogPreflight($Channel, $Retention, [scriptblock]$ArmGet) {
-    # ArmGet(exact path) -> @{ status = <int>; bytes = <byte[]> }; the owner records these as reads.
+function Test-VLiteS8LogPreflight($Channel, $Retention, [scriptblock]$ArmGet, [switch]$Buffer) {
+    # ArmGet(exact path) -> @{ status = <int>; bytes = <byte[]> }; the owner records these as reads. The third read
+    # is the original workspace: its properties.customerId must be the channel's workspace, as lowercase canonical
+    # GUIDs. -Buffer (h-wiring D1) retains nothing: each read and the query record keep their exact bytes instead.
     Assert-VLiteS8LogChannel $Channel
-    if ($Retention -isnot [Collections.IDictionary] -or $Retention.Publish -isnot [scriptblock]) { throw 's8_log_refused: retention' }
+    if ($Buffer) { if ($null -ne $Retention) { throw 's8_log_refused: retention' } }
+    elseif ($Retention -isnot [Collections.IDictionary] -or $Retention.Publish -isnot [scriptblock]) { throw 's8_log_refused: retention' }
     if ($null -eq $ArmGet) { throw $script:VLiteS8LogAccessRefusal }
     $workspace = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.OperationalInsights/workspaces' })
     if ($workspace.Count -ne 1) { throw $script:VLiteS8LogAccessRefusal }
@@ -491,7 +506,7 @@ function Test-VLiteS8LogPreflight($Channel, $Retention, [scriptblock]$ArmGet) {
                     throw $script:VLiteS8LogAccessRefusal
                 }
                 $fields = @{ destination = $logs.destination; logAnalyticsConfiguration = $logs.logAnalyticsConfiguration }
-            } else {
+            } elseif ($reads.Count -eq 1) {
                 if ($document.value -isnot [array] -or $document.value.Count -ne 1 -or $document.Contains('nextLink')) {
                     throw $script:VLiteS8LogAccessRefusal
                 }
@@ -505,12 +520,21 @@ function Test-VLiteS8LogPreflight($Channel, $Retention, [scriptblock]$ArmGet) {
                 }
                 $fields = @{ name = $setting.name; workspaceId = $properties.workspaceId
                     category = $categories[0].category; enabled = $categories[0].enabled; settingCount = $document.value.Count }
+            } else {
+                $customer = [guid]::Empty
+                if ($document.id -isnot [string] -or $document.id -ine $workspace[0].id -or $document.properties -isnot [Collections.IDictionary] -or
+                    $document.properties.customerId -isnot [string] -or
+                    -not [guid]::TryParseExact($document.properties.customerId, 'D', [ref]$customer) -or
+                    $customer.ToString('D') -cne $Channel.WorkspaceCustomerId) { throw $script:VLiteS8LogAccessRefusal }
+                $fields = @{ id = $document.id; customerId = $customer.ToString('D') }
             }
-            $reads.Add(@{ method = 'GET'; request = $path; status = $response.status
-                responseSha256 = (Get-VLiteS8Sha256 $response.bytes); decidingFields = $fields })
+            $read = @{ method = 'GET'; request = $path; status = $response.status
+                responseSha256 = (Get-VLiteS8Sha256 $response.bytes); decidingFields = $fields }
+            if ($Buffer) { $read.response = [byte[]]$response.bytes.Clone() }
+            $reads.Add($read)
         } catch { throw $script:VLiteS8LogAccessRefusal }
     }
-    return @{ reads = $reads.ToArray(); queryAccess = (Test-VLiteS8LogQueryAccess $Channel $Retention) }
+    return @{ reads = $reads.ToArray(); queryAccess = (Test-VLiteS8LogQueryAccess $Channel $Retention -Buffer:$Buffer) }
 }
 
 function Assert-VLiteS8WitnessConsoleApp($AppName) {

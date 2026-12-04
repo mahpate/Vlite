@@ -32,7 +32,8 @@ Publish(name, bytes, media_type), where name is objects/<raw SHA-256 of bytes>, 
 Refusals throw `s8_evidence_refused: <rule>`.
 #>
 
-. (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
+# qualify-disposable-writer.ps1 loads this module, so it is imported only when this loads alone.
+if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1') }
 
 # x-ms-version on every request. Entra bearer authorization needs 2017-11-09 or later; 2023-11-03 is a GA
 # Blob service version with everything used here: a create-only Put Blob through If-None-Match: * (409

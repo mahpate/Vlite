@@ -32,6 +32,11 @@ decision 20(e):
   S4: configuration fields only, never derived back-references) and workspace SKU/retention, form
   the safety projection that cleanup and postflight compare.
 PrincipalAssignments separately lists every scope for each strictly validated run principal.
+ReadRaw(path) (h-wiring) is one GET answered as @{ status; bytes; headers }, the exact octets for
+strict-UTF-8 evidence, and admits only the LA preflight's reads, the C4 request matrix with its
+nextLink continuations, and the identities' exact GETs (Assert-VLiteS8ArmReadPath). It goes through
+the same Send as every other request, so it keeps the sender's byte cap and body deadline (ruling 5):
+a single read, never repeated, that fails when its body passes the deadline.
 Conditional requests and systemData detect collisions/replacements where the provider supports
 them; exclusive write use of the resource group is still required. Accepted async operations are
 journaled through onAccepted, URL and kind, before polling a validated ARM operation URL to
@@ -710,6 +715,75 @@ function Get-VLiteS8ArmUsages($State, [string]$EnvironmentId) {
     return ,$usages.ToArray()
 }
 
+function Assert-VLiteS8ArmReadPath([string]$Path) {
+    # ReadRaw's admission (h-wiring): the LA preflight's three reads (the qual environment, its diagnostic settings
+    # and the original workspace), the C4 request matrix (dd009-s8-c4-evidence.md, Requests) with its nextLink
+    # continuations, and the identities' exact GETs. A continuation keeps its request's path, api-version and
+    # $filter, and adds only $skiptoken.
+    if ($Path -isnot [string] -or $Path.Length -gt 4096 -or $Path -match '[\s#\\]' -or $Path.IndexOf('?') -lt 1) { throw 'ReadRaw path not admitted' }
+    $resource = $Path.Substring(0, $Path.IndexOf('?'))
+    $query = @{}
+    foreach ($pair in $Path.Substring($Path.IndexOf('?') + 1).Split([char]'&')) {
+        $parts = $pair.Split([char]'=', 2)
+        $key = ''
+        $value = ''
+        if ($parts.Count -eq 2) { $key = [Uri]::UnescapeDataString($parts[0]); $value = [Uri]::UnescapeDataString($parts[1]) }
+        if ($key -cnotin @('api-version', '$filter', '$skiptoken') -or $query.ContainsKey($key) -or $value.Length -eq 0) {
+            throw 'ReadRaw path not admitted'
+        }
+        $query[$key] = $value
+    }
+    $guid = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    $subscription = "/subscriptions/$script:VLiteS8Subscription"
+    $workspace = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.OperationalInsights/workspaces' } | ForEach-Object { $_.id })
+    # Each admitted request: its api-version, its exact $filter (or none), and whether it is a list.
+    $want = $null
+    if ($resource -ceq $script:VLiteS8EnvironmentId) { $want = @('2024-03-01', $null, $false) }
+    elseif ($resource -ceq "$script:VLiteS8EnvironmentId/providers/Microsoft.Insights/diagnosticSettings") { $want = @('2021-05-01-preview', $null, $false) }
+    elseif ($workspace.Count -eq 1 -and $resource -ceq $workspace[0]) { $want = @('2023-09-01', $null, $false) }
+    elseif ($resource -ceq "$script:VLiteS8Root/resources") { $want = @('2021-04-01', $null, $true) }
+    elseif ($resource -ceq "$script:VLiteS8Root/providers/Microsoft.Authorization/roleAssignments") { $want = @('2022-04-01', $null, $true) }
+    elseif ($resource -ceq "$script:VLiteS8Root/providers/Microsoft.Authorization/roleEligibilityScheduleInstances") { $want = @('2020-10-01', 'atScope()', $true) }
+    elseif ($resource -ceq "$script:VLiteS8Root/providers/Microsoft.App/containerApps" -or $resource -ceq "$script:VLiteS8Root/providers/Microsoft.App/jobs") {
+        $want = @('2024-03-01', $null, $true)
+    } elseif ($resource -ceq "$subscription/providers/Microsoft.Authorization/roleAssignments" -and
+        $query['$filter'] -cmatch "\AprincipalId eq '$guid'\z") { $want = @('2022-04-01', $query['$filter'], $true) }
+    elseif ($resource -cmatch ('\A' + [regex]::Escape("$subscription/providers/Microsoft.Authorization/roleDefinitions/") + "$guid\z")) {
+        $want = @('2022-04-01', $null, $false)
+    } else {
+        foreach ($row in @(
+            @('', 'Microsoft.Storage/storageAccounts', '2023-05-01', $null, $false),
+            @('/blobServices/default/containers', 'Microsoft.Storage/storageAccounts', '2023-05-01', $null, $true),
+            @('/localUsers', 'Microsoft.Storage/storageAccounts', '2023-05-01', $null, $true),
+            @('', 'Microsoft.Storage/storageAccounts/blobServices/containers', '2023-05-01', $null, $false),
+            @('/providers/Microsoft.Authorization/roleAssignments', 'Microsoft.Storage/storageAccounts/blobServices/containers', '2022-04-01', 'atScope()', $true),
+            @('', 'Microsoft.ManagedIdentity/userAssignedIdentities', '2023-01-31', $null, $false),
+            @('/federatedIdentityCredentials', 'Microsoft.ManagedIdentity/userAssignedIdentities', '2023-01-31', $null, $true),
+            @('/revisions', 'Microsoft.App/containerApps', '2024-03-01', $null, $true),
+            @('/executions', 'Microsoft.App/jobs', '2024-03-01', $null, $true))) {
+            if (-not $resource.EndsWith($row[0], [StringComparison]::Ordinal)) { continue }
+            $type = $null
+            try { $type = Get-VLiteS8ArmType $resource.Substring(0, $resource.Length - $row[0].Length) } catch { continue }
+            if ($type -ceq $row[1]) { $want = @($row[2], $row[3], $row[4]); break }
+        }
+    }
+    if ($null -eq $want -or $query['api-version'] -cne $want[0] -or $query['$filter'] -cne $want[1] -or
+        ($query.ContainsKey('$skiptoken') -and -not $want[2])) { throw 'ReadRaw path not admitted' }
+}
+
+function Read-VLiteS8ArmRaw($State, [string]$Path) {
+    # One admitted GET, answered with its exact bytes: the sender decodes a body strictly
+    # (ConvertFrom-VLiteS8ArmBodyBytes), so its strict re-encoding is the octets ARM sent.
+    Assert-VLiteS8ArmReadPath $Path
+    $response = Invoke-VLiteS8Arm $State 'GET' $Path $null
+    $body = ''
+    if ($null -ne $response.Body) { $body = $response.Body }
+    try { $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($body) } catch { throw 'ARM response is not valid UTF-8' }
+    $headers = @{}
+    if ($response.Headers -is [Collections.IDictionary]) { foreach ($key in @($response.Headers.Keys)) { $headers[[string]$key] = [string]$response.Headers[$key] } }
+    return @{ status = $response.StatusCode; bytes = $bytes; headers = $headers }
+}
+
 function New-VLiteS8ArmTransport {
     # OwnedIds are the plan's exact resource and grant IDs: the only IDs PUT or DELETE may reach,
     # and, with the originals and both groups, the spellings readback IDs are mapped back to.
@@ -781,6 +855,7 @@ function New-VLiteS8ArmTransport {
         # Lists are returned item by item, so a caller collects them with @().
         if ($Request.action -ceq 'ListExecutions') { return (Get-VLiteS8ArmExecutionList $state $Request.id) }
         if ($Request.action -ceq 'EnvironmentUsages') { return (Get-VLiteS8ArmUsages $state $Request.environmentId) }
+        if ($Request.action -ceq 'ReadRaw') { return (Read-VLiteS8ArmRaw $state $Request.path) }
         throw 'unsupported transport request'
     }.GetNewClosure()
 }
