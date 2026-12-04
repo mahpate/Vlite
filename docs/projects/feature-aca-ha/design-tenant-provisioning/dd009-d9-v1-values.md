@@ -1,8 +1,8 @@
-# DD-009 decision 41, section 1.8 addendum: the drv steps' request `values` (DRAFT)
+# DD-009 decision 41, section 1.8 addendum: the drv steps' request `values`
 
-**Status:** S5's product-side draft, for freezing with the CI child (decision 41, section 1.8 and W6). Nothing is frozen until:
-- both sides' golden vectors match byte for byte;
-- the coordinator lands the addendum.
+**Status:** frozen by S5 (product side) and the CI child (harness side), 2026-12-04, for the coordinator to land (decision 41, section 1.8 and W6):
+- both sides' golden vectors match byte for byte (section G);
+- the coordinator ruled on its open points (section F).
 
 It changes no W6 envelope field. It names the steps, the request flags, each step's closed `values`, and the trusted input each envelope field is checked against. The coordinator ruled on its open points on 2026-12-04 (section F). It becomes decision 41's section 1.8 addendum when it lands.
 
@@ -152,9 +152,10 @@ Every step checks `step` and `n` against its own step and flag.
    - S8-14's verb is the CI child's to enumerate.
 
    P5 lands `xfer`. `rdrs` and S8-14's step land with their scenario rows, with no shape change.
-5. **Open, for the CI child to confirm:** the evidence prefix is per run. If so, a request of another run cannot be at a step's locator, and the form-only `run_id` of the binding-less steps is bounded by location.
+5. **Answered by the CI child: the evidence store is per run.** The harness's evidence target is `{account: "vhas8<runId>", container: "s8-evidence", prefix: ""}`: a plan-owned account named after the 12-hex run ID, with a dedicated container, so the prefix is empty. A request of another run cannot be at a step's locator, so the form-only `run_id` of the binding-less steps is bounded by location, as R-W6-1 assumes.
+6. **S8-14** runs no product verb of its own: what it refuses is w0's own scheduled collection. If its container inventories need a drv listing verb, the verb lands with the row, in the `{request}` shape.
 
-## G. Golden vectors (draft)
+## G. Golden vectors
 
 **Fixture:**
 - `run_id` `0123456789ab`;
@@ -176,17 +177,25 @@ The canonical envelopes, with their byte length and SHA-256, are in `dd009-d9-v1
 | `work` | 335 | `2b10ee17a5b2201ba06dd118cbfb9c9664fa8194f272345f6815f147134e0358` |
 | `stage` | 336 | `d9e562d47b67e879a77f9d4df2fe645e8c81fb677afc5fdad9df53df028ee97f` |
 | `suffix` | 1229 | `f2c3829f86d47a274109d983ec7233621f74466d5d0677fa7a5a97791ec97697` |
+| `xfer`, quoted ETag (escaping) | 556 | `7ae8e30e42a340cfa7435eab7e088cb1a8ebf9e9a0e9fc5c0fb84293f369d563` |
 
-The draft vectors come from an encoder written to G's restricted profile. P6's and P5's tests must reproduce them with the product's own encoder.
+The sixth vector is `xfer`'s with `retention_revision` `"\"0x8DD0000000000001\""`, a real quoted ETag: two encoders diverge in escaping, and the first five never exercise it (the CI child's case).
 
-**Negative vectors**, to freeze together: each refuses before any write.
-- whitespace added;
+The vectors come from an encoder written to G's restricted profile. The CI child's harness encoder (`ConvertTo-VLiteS8C4Canonical`) reproduces all six byte for byte, on pwsh and on Windows PowerShell 5.1. P6's and P5's tests must reproduce them with the product's own encoder.
+
+**Negative vectors**, frozen together with the CI child: each refuses before any write.
+- whitespace added, a BOM prefix, or a trailing LF;
 - keys out of order;
 - an unknown key in `values` and at the top level;
 - a duplicate key;
-- `n` of 10, or `"0"` as a string;
+- `n` of 10, -1, or `"0"` as a string;
 - `step` not the verb's;
 - a boolean or a null anywhere;
 - each required field missing;
+- a string of 4097 characters, a non-ASCII character (U+00E9), or a C0 control (U+001F);
+- uppercase hex in `run_id`, `tenant_id` or `operation_id`;
+- a `binding_digest.domain` other than `vlite.s8-c4-binding/1`, or an `expected_candidate_digest.domain` other than `vlite.dd009-d9-candidate/1`;
 - `suffix_fence` 0;
-- an ArtifactRef whose `name` is not its content address.
+- an ArtifactRef whose `name` is not its content address, or whose `byte_length` is 0 or 1 MiB + 1;
+- a `d9` `idempotency_key` that is not the stem of `acceptance_key(candidate.binding)`;
+- an envelope over 16 KiB.
