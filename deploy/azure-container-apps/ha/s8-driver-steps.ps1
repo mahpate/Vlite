@@ -405,6 +405,7 @@ function Invoke-VLiteS8DriverStep {
     $stepJobs = @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $_.step } | ForEach-Object { $_.id })
     foreach ($intent in $Ledger) {
         if ($intent.resourceId -ceq $entry.id) { throw "driver step '$Step' already ran: its job runs exactly once" }
+        if ($intent.resourceType -ceq 'Microsoft.App/jobs' -and $intent.result -ceq 'Absent' -and $intent.cleanupState -ceq 'Confirmed') { continue }
         if ($intent.resourceId -cin $stepJobs) {
             if ($intent.result -cne 'Absent' -or $intent.cleanupState -cne 'Confirmed') {
                 throw "driver step job $($intent.exactName) is $($intent.result)/$($intent.cleanupState): the run stopped at that step"
@@ -443,12 +444,19 @@ function Invoke-VLiteS8DriverStep {
         catch { throw "$label is foreign: $($_.Exception.Message); the run stops, and the job is not deleted" }
         if ($intent.result -cne 'Confirmed') { throw "$label is $($intent.result) after its exact readback; no retry, and the run stops" }
         # Ours, but its create's own checks never ran: it must have provisioned before it starts.
-        Assert-VLiteS8StepJob $Plan $intent $expected (Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id
-            document = $true }) 'before its start'
+        $readback = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id; document = $true }
+        Assert-VLiteS8StepJob $Plan $intent $expected $readback 'before its start'
+        $evidence = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $intent.jobCreate)
+        $evidence.outcome = 'Succeeded'; $evidence.matched = $true; $evidence.provisioningState = 'Succeeded'
+        if ($null -eq $evidence.readbackBody) {
+            $evidence.readbackBody = $readback.rawBody
+            $evidence.readbackSha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($readback.rawBody))
+        }
+        Update-VLiteS8LedgerOperation $intent @{ jobCreate = $evidence } $Persist
     }
     # Condition 2: started once. The Dispatched start is flushed first, so no process starts it again.
     Update-VLiteS8LedgerOperation $intent @{ executionStatus = 'Dispatched' } $Persist
-    $start = Invoke-VLiteS8Transport Transport $Transport @{ action = 'StartJob'; id = $entry.id } $Plan $intent
+    $start = Invoke-VLiteS8Transport Transport $Transport @{ action = 'StartJob'; id = $entry.id; ledger = $Ledger } $Plan $intent
     $executions = @($start.executions)
     if ($executions.Count -ne 1 -or ($null -ne $start.name -and $start.name -cne $executions[0].name)) {
         throw "$label shows $($executions.Count) executions after its one start; the run stops"

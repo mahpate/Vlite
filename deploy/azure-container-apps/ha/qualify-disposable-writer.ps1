@@ -901,7 +901,11 @@ function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collec
         }
         if ($Request.action -ceq 'StartJob' -and ($null -eq $Intent -or $Intent.resourceId -cne $Request.id -or
             $Intent.planSha256 -cne $Plan.planSha256 -or $Intent.runId -cne $Plan.runId -or $Intent.result -cne 'Confirmed' -or
-            $Intent.cleanupState -cne 'NotStarted' -or $Intent.executionStatus -cne 'Dispatched' -or $null -ne $Intent.executionName)) {
+            $Intent.cleanupState -cne 'NotStarted' -or $Intent.executionStatus -cne 'Dispatched' -or $null -ne $Intent.executionName -or
+            $Intent.jobCreate.outcome -cne 'Succeeded' -or $Intent.jobCreate.matched -ne $true -or
+            $Intent.jobCreate.provisioningState -cne 'Succeeded' -or
+            $Request.ledger -isnot [Collections.Generic.List[object]] -or
+            @($Request.ledger | Where-Object { $_.resourceId -ceq $Request.id } | Select-Object -Last 1)[0] -ne $Intent)) {
             throw 'a start needs its confirmed step job with a flushed Dispatched start and no execution yet'
         }
     }
@@ -1060,7 +1064,7 @@ $script:VLiteS8LedgerSetOnce = @('principalId', 'clientId', 'apiVersion', 'creat
 
 function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
     if ($Record -isnot [Collections.IDictionary]) { throw "$Label is not a ledger record object" }
-    foreach ($key in @($Record.Keys)) { if ($key -cnotin $script:VLiteS8LedgerFields) { throw "$Label has unknown field $key" } }
+    foreach ($key in @($Record.Keys)) { if ($key -cnotin ($script:VLiteS8LedgerFields + @('jobCreate'))) { throw "$Label has unknown field $key" } }
     foreach ($field in $script:VLiteS8LedgerFields) { if (-not $Record.Contains($field)) { throw "$Label is missing $field" } }
     if ($Record.runId -isnot [string] -or $Record.runId -cnotmatch '\A[0-9a-f]{12}\z') { throw "$Label runId malformed" }
     Assert-VLiteS8Hash $Record.planSha256 "$Label planSha256"
@@ -1118,6 +1122,51 @@ function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
         throw "$Label executionStatus must be Dispatched until the execution is named, and its status after"
     }
     if ($null -ne $Record.executionName -and $null -eq $status) { throw "$Label names an execution without its status" }
+    if ($Record.Contains('jobCreate')) {
+        $evidence = $Record.jobCreate
+        if ($Record.resourceType -cne 'Microsoft.App/jobs' -or $evidence -isnot [Collections.IDictionary] -or
+            (Get-VLiteS8SortedKeys $evidence) -cne 'matched,operationBody,operationSha256,outcome,provisioningState,readbackBody,readbackSha256' -or
+            $evidence.matched -isnot [bool] -or ($null -ne $evidence.outcome -and $evidence.outcome -cnotin @('Succeeded', 'Failed'))) {
+            throw "$Label job create evidence malformed"
+        }
+        foreach ($kind in 'operation', 'readback') {
+            $body = $evidence["${kind}Body"]; $hash = $evidence["${kind}Sha256"]
+            if ($null -ne $body) {
+                if ($body -isnot [string] -or $hash -cne (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($body)))) {
+                    throw "$Label job create evidence hash mismatch"
+                }
+                if ($kind -ceq 'readback' -or $body -cmatch '\A\s*[\{\[]') {
+                    Assert-VLiteS8JobEvidenceSafe (ConvertFrom-VLiteS8Json $body)
+                }
+            } elseif ($null -ne $hash) { throw "$Label job create evidence body missing" }
+        }
+    }
+}
+
+function Assert-VLiteS8JobEvidenceSafe($Value) {
+    if ($Value -is [Collections.IDictionary]) {
+        foreach ($key in @($Value.Keys)) {
+            if ($key -ieq 'secrets') {
+                foreach ($secret in @($Value[$key])) {
+                    if ($secret -is [Collections.IDictionary] -and @($secret.Keys | Where-Object { $_ -ieq 'value' }).Count) {
+                        throw 'job create evidence carries a secret value'
+                    }
+                }
+            }
+            Assert-VLiteS8JobEvidenceSafe $Value[$key]
+        }
+    } elseif ($Value -is [array]) { foreach ($item in $Value) { Assert-VLiteS8JobEvidenceSafe $item } }
+}
+
+function Assert-VLiteS8JobRetry($Entry, $Previous, [string]$OperationId) {
+    $base = Get-VLiteS8OperationId $Entry
+    $retry = if ($Previous.operationId -ceq $base) { 1 } elseif ($Previous.operationId -ceq "$base-retry1") { 2 } else { 0 }
+    if ($Entry.type -cne 'Microsoft.App/jobs' -or $retry -eq 0 -or $OperationId -cne "$base-retry$retry" -or
+        $Previous.result -cne 'Absent' -or $Previous.cleanupState -cne 'Confirmed' -or
+        $null -eq $Previous.cleanupReceiptHash -or $Previous.jobCreate.outcome -cne 'Failed' -or
+        $null -eq $Previous.jobCreate.operationBody -or $null -eq $Previous.jobCreate.readbackBody) {
+        throw 'job retry requires a retained known Failed attempt and confirmed exact deletion'
+    }
 }
 
 function New-VLiteS8LedgerWriter([string]$Path) {
@@ -1154,13 +1203,18 @@ function Read-VLiteS8Ledger([string]$Path, $Plan) {
         $operation = $record.operationId
         if (-not $first.ContainsKey($operation)) {
             if ($record.result -cne 'Planned' -or $record.cleanupState -cne 'NotStarted' -or
-                $record.sequence -ne $order.Count + 1 -or $owners.ContainsKey($record.resourceId)) {
+                $record.sequence -ne $order.Count + 1) {
                 throw "$label does not open a new operation (Planned, next sequence, one operation per resource)"
+            }
+            if ($owners.ContainsKey($record.resourceId)) {
+                try { Assert-VLiteS8JobRetry $entry $latest[$owners[$record.resourceId]] $operation }
+                catch { throw "$label does not open a new operation: $($_.Exception.Message)" }
             }
             $first[$operation] = $record
             $owners[$record.resourceId] = $operation
             $order.Add($operation)
         } else {
+            if ($owners[$record.resourceId] -cne $operation) { throw "$label changes a superseded job attempt" }
             foreach ($field in $script:VLiteS8LedgerIdentity) {
                 if ((ConvertTo-VLiteS8Canonical $record[$field]) -cne (ConvertTo-VLiteS8Canonical $first[$operation][$field])) {
                     throw "$label changes the operation's $field"
@@ -1170,6 +1224,13 @@ function Read-VLiteS8Ledger([string]$Path, $Plan) {
                 $recorded = $latest[$operation][$field]
                 if ($null -ne $recorded -and (ConvertTo-VLiteS8Canonical $record[$field]) -cne (ConvertTo-VLiteS8Canonical $recorded)) {
                     throw "$label changes the operation's $field"
+                }
+                if ($latest[$operation].Contains('jobCreate')) {
+                    foreach ($field in 'outcome', 'operationBody', 'operationSha256', 'readbackBody', 'readbackSha256', 'provisioningState') {
+                        $saved = $latest[$operation].jobCreate[$field]
+                        if ($null -ne $saved -and $record.jobCreate[$field] -cne $saved) { throw "$label changes job create evidence $field" }
+                    }
+                    if ($latest[$operation].jobCreate.matched -and -not $record.jobCreate.matched) { throw "$label clears job readback match" }
                 }
             }
             # A step job's start, once flushed, is never cleared: its job runs exactly once.
@@ -1326,8 +1387,13 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
     Assert-VLiteS8Hash $DesiredBodySha256 'desired body projection'
     if (($null -ne $entry.step) -ne ($null -ne $StepValues)) { throw 'run-time values are recorded exactly for a driver step job' }
     if ([string]::IsNullOrWhiteSpace($OperationId) -or
-        @($Ledger | Where-Object { $_.operationId -ceq $OperationId -or $_.resourceId -ieq $ResourceId }).Count) {
+        @($Ledger | Where-Object { $_.operationId -ceq $OperationId }).Count) {
         throw 'duplicate/missing ledger operation or resource ID'
+    }
+    $previous = @($Ledger | Where-Object { $_.resourceId -ieq $ResourceId } | Select-Object -Last 1)
+    if ($previous.Count) {
+        try { Assert-VLiteS8JobRetry $entry $previous[0] $OperationId }
+        catch { throw "duplicate/missing ledger operation or resource ID: $($_.Exception.Message)" }
     }
     $isGrant = $ResourceId -cin @($Plan.grants | ForEach-Object { $_.id })
     if ($isGrant -and ($PrincipalId -isnot [string] -or $PrincipalId -cnotmatch $script:VLiteS8GuidPattern)) {
@@ -1359,6 +1425,10 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
         deleteAccepted = $false; exclusiveResourceGroup = ($Plan.exclusiveResourceGroup -eq $true)
         operationKind = $null; deleteOperationKind = $null
         stepValues = $StepValues; executionName = $null; executionStatus = $null }
+    if ($entry.type -ceq 'Microsoft.App/jobs') {
+        $intent.jobCreate = @{ outcome = $null; provisioningState = $null; operationBody = $null; operationSha256 = $null
+            readbackBody = $null; readbackSha256 = $null; matched = $false }
+    }
     if (-not $isGrant -and $entry.type -cne 'Microsoft.Storage/storageAccounts/blobServices/containers') {
         $intent.tagsExpected = @{ vliteMeasurement = $Plan.runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $Plan.expires }
     }
@@ -1371,7 +1441,7 @@ function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledge
 
 function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
     [scriptblock]$Persist = { param($entry) throw 'durable ledger persist callback required' }, $ExpectedProjection, [switch]$Settle,
-    [switch]$ForDeleteReconciliation) {
+    [switch]$ForDeleteReconciliation, [ref]$ObservedReadback) {
     # ExpectedProjection (item 5): the readback must be the admitted body, not only carry its
     # markers. Settle waits out a create still in progress before it judges.
     $null = Get-VLiteS8OwnedEntry $Plan $Intent.resourceId
@@ -1380,14 +1450,27 @@ function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
     }
     if ($Intent.ownershipProof -ceq 'foreign') { throw 'foreign/conflicting operation is never adopted or deleted' }
     $request = @{ action = 'GetExact'; id = $Intent.resourceId; operationUrl = $Intent.operationUrl; operationKind = $Intent.operationKind }
-    if ($null -ne $ExpectedProjection) { $request.document = $true }
+    if ($null -ne $ExpectedProjection -or $null -ne $ObservedReadback) { $request.document = $true }
+    if ($Intent.resourceType -ceq 'Microsoft.App/jobs' -and $Intent.Contains('jobCreate')) {
+        $request.document = $true; $request.jobCreate = $true
+        $request.onTerminal = New-VLiteS8JobTerminalCallback $Plan $Intent $Persist
+    }
     if ($Settle) { $request.settle = $true }
     $readback = Invoke-VLiteS8Transport Transport $Transport $request
+    if ($PSBoundParameters.ContainsKey('ObservedReadback')) { $ObservedReadback.Value = $readback }
     if ($readback.id -cne $Intent.resourceId) { throw 'foreign readback identity' }
     if ($Intent.cleanupState -cin @('Dispatched', 'Unknown') -and -not $ForDeleteReconciliation) {
         throw 'Unknown/pending delete requires settled operation reconciliation'
     }
     $next = ConvertFrom-VLiteS8Json ($Intent | ConvertTo-Json -Depth 50)
+    if ($Intent.resourceType -ceq 'Microsoft.App/jobs' -and $Intent.Contains('jobCreate') -and
+        $Intent.jobCreate.outcome -ceq 'Failed' -and $null -eq $Intent.jobCreate.readbackBody -and $readback.status -ceq 'Present') {
+        Assert-VLiteS8JobEvidenceSafe $readback.document
+        $next.jobCreate.readbackBody = $readback.rawBody
+        $next.jobCreate.readbackSha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($readback.rawBody))
+        $next.jobCreate.provisioningState = $readback.provisioningState
+        Update-VLiteS8LedgerOperation $Intent @{ jobCreate = $next.jobCreate } $Persist
+    }
     # The phase-1 registry carries its creating plan's hash (Import-VLiteS8Registry).
     $creationPlan = $Plan.planSha256
     if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($Intent.resourceId)) {
@@ -1464,6 +1547,29 @@ function New-VLiteS8AcceptedCallback($Intent, [scriptblock]$Persist, [switch]$De
         else { $next.operationUrl = $Url; $next.operationKind = $Kind }
         $null = & $Persist $next
         foreach ($key in @($next.Keys)) { $Intent[$key] = $next[$key] }
+    }.GetNewClosure()
+}
+
+function New-VLiteS8JobTerminalCallback($Plan, $Intent, [scriptblock]$Persist, $Injection) {
+    return {
+        param($Outcome, $Body)
+        if ($Outcome -cnotin @('Succeeded', 'Failed')) { throw 'job create has no known terminal outcome' }
+        if ($Body) {
+            if ($Body -cmatch '\A\s*[\{\[]') { Assert-VLiteS8JobEvidenceSafe (ConvertFrom-VLiteS8Json $Body) }
+            if ($null -ne $Injection) {
+                $clientId = @($Injection.ledger | Where-Object { $_.resourceId -ceq (Get-VLiteS8RunIds $Plan.runId).identities.drv })[0].clientId
+                $values = Get-VLiteS8SecretValues $Plan 'drv' $Injection.material $clientId
+                foreach ($value in $values.Values) {
+                    if ($Body.Contains($value) -or $Body.Contains((ConvertTo-VLiteS8JsonString $value).Trim('"'))) {
+                        throw 'job create evidence carries a secret value'
+                    }
+                }
+            }
+        }
+        $evidence = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Intent.jobCreate)
+        $evidence.outcome = $Outcome; $evidence.operationBody = $Body
+        $evidence.operationSha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes([string]$Body))
+        Update-VLiteS8LedgerOperation $Intent @{ jobCreate = $evidence; operationUrl = $null; operationKind = $null } $Persist
     }.GetNewClosure()
 }
 
@@ -1651,34 +1757,68 @@ function Invoke-VLiteS8Create($Plan, [Collections.Generic.List[object]]$Ledger, 
     } else {
         $body = Get-VLiteS8DesiredBody $Plan $Entry $principal
     }
-    $intent = Add-VLiteS8LedgerIntent $Plan $Ledger $Entry.id (Get-VLiteS8OperationId $Entry) (Get-VLiteS8BodySha256 $body) `
-        $Transport $Persist -PrincipalId $principal -StepValues $StepValues
-    $dispatched = ConvertFrom-VLiteS8Json ($intent | ConvertTo-Json -Depth 50)
-    $dispatched.result = 'Dispatched'
-    $dispatched.apiVersion = $script:VLiteS8ArmApi[$Entry.type]
-    # Flushed before the request: a crash after it leaves Dispatched, which is never replayed.
-    $null = & $Persist $dispatched
-    foreach ($key in @($dispatched.Keys)) { $intent[$key] = $dispatched[$key] }
-    try {
-        $created = Invoke-VLiteS8Transport Transport $Transport @{ action = 'CreateExact'; id = $Entry.id
-            onAccepted = (New-VLiteS8AcceptedCallback $intent $Persist) } $Plan $intent $Injection
-        $null = Resolve-VLiteS8Operation $Plan $intent $Transport $Persist -ExpectedProjection $ExpectedProjection
-    } catch {
-        if ($intent.result -cne 'Unknown') {
-            $unknown = ConvertFrom-VLiteS8Json ($intent | ConvertTo-Json -Depth 50)
-            $unknown.result = 'Unknown'
-            if ($_.Exception.Message -match 'HTTP (409|412)|foreign|systemData') { $unknown.ownershipProof = 'foreign' }
-            $unknown.endedAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
-            $null = & $Persist $unknown
-            foreach ($key in @($unknown.Keys)) { $intent[$key] = $unknown[$key] }
+    if (@($Ledger | Where-Object { $_.resourceId -ceq $Entry.id }).Count) { throw 'create never resumes or replays an existing operation' }
+    $job = $Entry.type -ceq 'Microsoft.App/jobs'
+    if ($job -and $null -eq $ExpectedProjection) { $ExpectedProjection = Get-VLiteS8JobProjection $body }
+    for ($attempt = 0; $attempt -le 2; $attempt++) {
+        $operation = Get-VLiteS8OperationId $Entry
+        if ($attempt -gt 0) { $operation += "-retry$attempt" }
+        $intent = Add-VLiteS8LedgerIntent $Plan $Ledger $Entry.id $operation (Get-VLiteS8BodySha256 $body) `
+            $Transport $Persist -PrincipalId $principal -StepValues $StepValues
+        $dispatched = ConvertFrom-VLiteS8Json ($intent | ConvertTo-Json -Depth 50)
+        $dispatched.result = 'Dispatched'
+        $dispatched.apiVersion = $script:VLiteS8ArmApi[$Entry.type]
+        # Flushed before the request: a crash after it leaves Dispatched, which is never replayed.
+        $null = & $Persist $dispatched
+        foreach ($key in @($dispatched.Keys)) { $intent[$key] = $dispatched[$key] }
+        $terminal = if ($job) { New-VLiteS8JobTerminalCallback $Plan $intent $Persist $Injection } else { $null }
+        try {
+            $created = Invoke-VLiteS8Transport Transport $Transport @{ action = 'CreateExact'; id = $Entry.id
+                onAccepted = (New-VLiteS8AcceptedCallback $intent $Persist); onTerminal = $terminal } $Plan $intent $Injection
+            if ($job) {
+                Assert-VLiteS8JobEvidenceSafe $created.document
+                $evidence = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $intent.jobCreate)
+                $evidence.readbackBody = $created.rawBody
+                $evidence.readbackSha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($created.rawBody))
+                $evidence.provisioningState = $created.provisioningState
+                Update-VLiteS8LedgerOperation $intent @{ jobCreate = $evidence } $Persist
+            }
+            $observed = $null
+            if ($job) { $null = Resolve-VLiteS8Operation $Plan $intent $Transport $Persist -ObservedReadback ([ref]$observed) }
+            else { $null = Resolve-VLiteS8Operation $Plan $intent $Transport $Persist }
+        } catch {
+            if ($intent.result -cne 'Unknown') {
+                $unknown = ConvertFrom-VLiteS8Json ($intent | ConvertTo-Json -Depth 50)
+                $unknown.result = 'Unknown'
+                if ($_.Exception.Message -match 'HTTP (409|412)|foreign|systemData') { $unknown.ownershipProof = 'foreign' }
+                $unknown.endedAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
+                $null = & $Persist $unknown
+                foreach ($key in @($unknown.Keys)) { $intent[$key] = $unknown[$key] }
+            }
+            throw "create of $($Entry.id) is Unknown; no retry: $($_.Exception.Message)"
         }
-        throw "create of $($Entry.id) is Unknown; no retry: $($_.Exception.Message)"
+        if ($intent.result -cne 'Confirmed') { throw "create of $($Entry.id) is $($intent.result); no retry" }
+        if ($job) {
+            if ($intent.jobCreate.outcome -ceq 'Failed') {
+                if ($attempt -eq 2) { throw 'job create Failed after three attempts; the run stops and normal cleanup deletes it by exact ID' }
+                if ([string]::IsNullOrEmpty([string]$intent.etag)) { throw 'job retry requires the failed job ETag; no re-create' }
+                Remove-VLiteS8LedgeredResource $Plan $intent $Transport $Persist
+                continue
+            }
+            if ($intent.jobCreate.outcome -cne 'Succeeded' -or $created.provisioningState -cne 'Succeeded' -or $observed.provisioningState -cne 'Succeeded') {
+                throw 'job create did not provision Succeeded; the run stops and cleanup deletes it by exact ID'
+            }
+            Assert-VLiteS8JobProjection $ExpectedProjection $created.document 'after its create'
+            Assert-VLiteS8JobProjection $ExpectedProjection $observed.document 'after its create'
+            $evidence = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $intent.jobCreate)
+            $evidence.matched = $true
+            Update-VLiteS8LedgerOperation $intent @{ jobCreate = $evidence } $Persist
+        }
+        if (-not [string]::IsNullOrEmpty([string]$created.provisioningState) -and $created.provisioningState -cne 'Succeeded') {
+            throw "$($Entry.id) provisioned $($created.provisioningState); the run stops and cleanup deletes it by exact ID"
+        }
+        return $intent
     }
-    if ($intent.result -cne 'Confirmed') { throw "create of $($Entry.id) is $($intent.result); no retry" }
-    if (-not [string]::IsNullOrEmpty([string]$created.provisioningState) -and $created.provisioningState -cne 'Succeeded') {
-        throw "$($Entry.id) provisioned $($created.provisioningState); the run stops and cleanup deletes it by exact ID"
-    }
-    return $intent
 }
 
 function Invoke-VLiteS8Provision($Plan, [Collections.Generic.List[object]]$Ledger, [scriptblock]$Transport,
@@ -1686,6 +1826,7 @@ function Invoke-VLiteS8Provision($Plan, [Collections.Generic.List[object]]$Ledge
     # Slice D2: the registry import, then the identities, storage account, containers and grants
     # in plan order. Confirmed operations are skipped; anything else stops the run unreplayed.
     foreach ($intent in $Ledger) {
+        if ($intent.resourceType -ceq 'Microsoft.App/jobs' -and $intent.result -ceq 'Absent' -and $intent.cleanupState -ceq 'Confirmed') { continue }
         if ($intent.result -cne 'Confirmed' -or $intent.cleanupState -cne 'NotStarted') {
             throw "provisioning never replays: $($intent.operationId) is $($intent.result)/$($intent.cleanupState); reconcile it first"
         }
@@ -1718,6 +1859,7 @@ function Invoke-VLiteS8ProvisionApps($Plan, [Collections.Generic.List[object]]$L
         if ($role -cnotin @('w0', 'gw', 'drv') -or -not $seen.Add($role)) { throw 'app roles are w0, gw and drv, each at most once' }
     }
     foreach ($intent in $Ledger) {
+        if ($intent.resourceType -ceq 'Microsoft.App/jobs' -and $intent.result -ceq 'Absent' -and $intent.cleanupState -ceq 'Confirmed') { continue }
         if ($intent.result -cne 'Confirmed' -or $intent.cleanupState -cne 'NotStarted') {
             throw "provisioning never replays: $($intent.operationId) is $($intent.result)/$($intent.cleanupState); reconcile it first"
         }
@@ -1735,7 +1877,13 @@ function Invoke-VLiteS8ProvisionApps($Plan, [Collections.Generic.List[object]]$L
     $ids = Get-VLiteS8RunIds $Plan.runId
     foreach ($role in $Roles) {
         $id = if ($role -ceq 'drv') { $ids.job } else { $ids.apps[$role] }
-        if (@($Ledger | Where-Object { $_.resourceId -ceq $id }).Count) { continue }
+        $existing = @($Ledger | Where-Object { $_.resourceId -ceq $id } | Select-Object -Last 1)
+        if ($existing.Count) {
+            if ($existing[0].result -cne 'Confirmed' -or $existing[0].cleanupState -cne 'NotStarted') {
+                throw 'app creation never resumes a deleted or interrupted job attempt; clean up and rerun'
+            }
+            continue
+        }
         $Material.used.Add($id)
         $null = Invoke-VLiteS8Create $Plan $Ledger (Get-VLiteS8OwnedEntry $Plan $id) $Transport $Persist -Injection @{
             material = $Material; ledger = $Ledger }
@@ -1876,6 +2024,9 @@ function Remove-VLiteS8LedgeredResource($Plan, $Intent, [scriptblock]$Transport,
         }
         # Validate the same incarnation before allowing a replay; do not adopt replacements.
         $null = Resolve-VLiteS8Operation $Plan $Intent $Transport $Persist -ForDeleteReconciliation
+        if ($Intent.resourceType -ceq 'Microsoft.App/jobs' -and $Intent.jobCreate.outcome -ceq 'Failed') {
+            throw 'interrupted failed-job deletion is still present; no delete replay or re-create; reconcile by hand'
+        }
     } else { $null = Resolve-VLiteS8Operation $Plan $Intent $Transport $Persist }
     if ($Intent.result -cne 'Confirmed') { throw 'unresolved cleanup identity' }
     $next = ConvertFrom-VLiteS8Json ($Intent | ConvertTo-Json -Depth 50)

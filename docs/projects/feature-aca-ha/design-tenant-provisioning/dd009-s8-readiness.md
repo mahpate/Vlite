@@ -200,6 +200,8 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
   4. One PUT with `If-None-Match: *`. If ARM accepts it with an operation header, the URL and its kind are journaled before they are polled to a terminal state; a 202 without one refuses. Then GETs until it is present and settled (every 10 seconds, for at most 30 minutes).
   5. The readback must carry the operation, plan and body markers and the tags. A grant must also show the same principal, role and scope. Then the record is `Confirmed`, and an identity's principal and client IDs are recorded, once. On that first confirmation `systemData` must show a genuine create (`createdAt` equal to `lastModifiedAt`, by the same creator), and its `createdAt` and the ETag are recorded (`ownershipProof=systemData`, or `markers-only` when the provider returns no `systemData`).
   - Anything else is `Unknown`. An `Unknown` create is never retried or replayed, and cleanup refuses it, because a GET 404 cannot exclude a delayed create. Provisioning refuses to continue past any operation that isn't `Confirmed`. A 409 or 412, or `systemData` that shows an update, also marks the record foreign, and a foreign record is never adopted or deleted.
+- **Job-create retry** (coordinator ruling 2, 2026-12-04). For drv and each per-command step job only, the operation's known terminal `Failed` permits at most two same-name re-creates, never an update. Each failed attempt retains the operation's terminal body and the exact GET body with their SHA-256 in `jobCreate`. Its ownership-confirmed, ETag-conditional DELETE is ledgered and polled like cleanup; an exact settled 404 must follow, then the next attempt's own absence GET, `Planned` and `Dispatched`. The operation IDs are the base ID, `-retry1` and `-retry2`. A third failure stops with `job create Failed after three attempts; the run stops and normal cleanup deletes it by exact ID`. A `Succeeded` job must also provision `Succeeded` and match the admitted PUT's job projection; a mismatch is never started and stays owned for cleanup. Container app creates are unchanged. `Unknown`, canceled operations, malformed responses, deadlines and HTTP errors never authorize this retry. Both printed job-create lists include the two conditional DELETE/404/PUT/poll branches.
+- **Job-create crashes.** No new process replays any create or re-create, even after a completely flushed deleted attempt. The ledger reader admits a new same-resource operation only after its immediate, retained Failed predecessor is `Absent/Confirmed`, with the deterministic next ID; superseded attempts cannot change. Existing reconciliation may poll a saved accepted create and confirm ownership for cleanup, retaining its Failed bodies, but never creates or starts it. An interrupted failed-job DELETE is read/polled only: accepted deletion plus exact absence confirms it without replay; still-present or ambiguous state stops for manual reconciliation. The safety document lists every flush boundary.
 - **Fixed fields.** An operation's sequence, resource, body hash and absence hash never change after its first record. Its principal, client and API version are set once.
 - **Driver step jobs** (item 5). Three more fields are null on every other record. `stepValues` holds the step's admitted run-time values, fixed from its first record; they are command-line arguments, which ARM returns in every readback, so never secret. `executionStatus` is `Dispatched`, flushed before the one start, then the execution's last read status. `executionName` is set once, with the first status. The reader refuses a step value on another record, an execution without a step, a status cleared once set, `Dispatched` with a name, a status without one, and a renamed execution.
 - **Torn records.** A crash can tear only the last append, whose action never ran. The reader refuses a torn ledger, and a person reconciles it.
@@ -299,9 +301,9 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2505 checks | 2505 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2665 checks | 2665 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 597 checks | 597 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 471 checks | 471 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 486 checks | 486 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 534 checks | 534 checks |
 | `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 631 checks | 631 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 171 checks | 171 checks |
@@ -546,6 +548,17 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - the witness revision check dropped (T10);
     - the source drift guard skipped (T11);
   - not exercised: live Azure, the network and token acquisition. The ARM reader's binding to the transport, and the preflight's wiring before phase 2's first write, are the h-wiring slice's;
+  - a fresh worktree of the pushed head, which carries this commit: every HA PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass there too (27 runs).
+- **Evidence for the job-create retry** (coordinator ruling 2, 2026-12-04), under the same conditions. [`dd009-s8-safety.md`](dd009-s8-safety.md), "Job-create retry", has the full record:
+  - change: this replays pool plan `b1a86d98` (`a7c01d8e`).
+    - A job create's known terminal `Failed` permits at most two same-name re-creates (section 1, "Job-create retry"), for drv and every step job. Container apps keep their no-retry behavior.
+    - Each attempt retains the operation's terminal body and the failed GET body, with their SHA-256. It deletes conditionally and confirms the exact 404 before the next attempt.
+    - No resumed process replays a create, a delete or a re-create.
+    - A start needs the latest attempt to be confirmed, provisioned `Succeeded` and matched by its readback;
+  - green at the pool's base, whose harness is `625e57d7`'s, on both shells: `qualify-disposable-writer.test.ps1` went from 2340 checks to 2498, and `s8-arm-transport.test.ps1` from 469 to 484. Every other suite kept its count. The pool's note that section 4's table showed 173 for the evidence suite, which then had 178, is fixed above;
+  - merged here, after the seed and binding steps and the log table: `qualify-disposable-writer.test.ps1` passes 2665 checks on both shells: the steps' 165, the retry's 158, and 2 more where they meet: the retry's check that no secret value is retained runs once per drv secret in each of its two runs, and the steps add drv's third secret, `archive-policy-g1`. `s8-arm-transport.test.ps1` passes 486: the steps' 2 and the retry's 15;
+  - red first, on both shells, before any module changed: the new drv retry case fails with `Job retry: wrong attempt count`, because the base creates the job only once;
+  - mutants: 12, each killed on both shells, and the comment-only control survives. `dd009-s8-safety.md` lists each with its killing check;
   - a fresh worktree of the pushed head, which carries this commit: every HA PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass there too (27 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
@@ -830,6 +843,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - The probe verb is confirmed: `vlite-server writer-image-probe --writer-image-root <dir>` (C2a `27fb9ac4`).
   - The writers' root as a direct child of `/data` is accepted as design. S2 owns the code.
   - J's form below is accepted as a conservative instance of J = n·ℓ + r·σ: n lines of at most ℓ bytes and r rotations, each writing a summary of at most σ bytes.
+- **Job creation amendment** (coordinator ruling 2, 2026-12-04). The probe's drv job and every step job use section 1's bounded Failed-only create retry. `StartJob` requires the latest same-ID ledger attempt itself to be `Confirmed`, provisioned `Succeeded` and readback-matched, with its flushed one-start record. Earlier failed attempts cannot authorize a start. This does not retry executions or change the capacity-file design.
 - **The parser it must satisfy.** S6 slice C1 parses the file in `src/server/writer_authority/image/capacity.rs`. C1′ `bd1b126f` has been on HA since batch 26, and C1″ `1cd33b88` (its review fixes, in batch 27) keeps the same fields and rules. The generator must produce exactly what that parser admits:
   - strict JSON, with no unknown or missing field, at most 16 KiB;
   - `schema` `vlite.writer-image-capacity/1` and `writer_profile` `disposable-v1`;
