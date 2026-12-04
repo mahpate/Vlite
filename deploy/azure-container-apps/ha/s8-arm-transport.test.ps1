@@ -1545,6 +1545,85 @@ try {
         Refuses { & $transport @{ action = 'CreateExact'; id = $ids.job; body = '{"properties":{}}'; onTerminal = $capture } } 'refusing|not settled before the deadline'
         Assert ($terminal.Count -eq 0 -and @($arm.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) "Job $status was treated as retryable Failed"
     }
+    # h-wiring: ReadRaw is one admitted GET answered with its exact bytes. It admits the LA preflight's three reads,
+    # the C4 request matrix with its nextLink continuations, and the identities' exact GETs, and nothing else.
+    function Get-Message([scriptblock]$Action) {
+        try { & $Action | Out-Null } catch { return $_.Exception.Message }
+        return ''
+    }
+    $workspaceId = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.OperationalInsights/workspaces' })[0].id
+    $atScope = '&%24filter=atScope%28%29'
+    $principalFilter = '&%24filter=principalId%20eq%20%27' + $runActor.objectId + '%27'
+    $roleDefinition = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-e96b0029c9fe?api-version=2022-04-01"
+    $admittedReads = @("$($environment)?api-version=2024-03-01",
+        "$environment/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview",
+        "$($workspaceId)?api-version=2023-09-01",
+        "$root/resources?api-version=2021-04-01", "$($ids.account)?api-version=2023-05-01",
+        "$($ids.account)/blobServices/default/containers?api-version=2023-05-01", "$($ids.account)/localUsers?api-version=2023-05-01",
+        "$root/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01",
+        "$root/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01$atScope",
+        "$root/providers/Microsoft.App/containerApps?api-version=2024-03-01", "$root/providers/Microsoft.App/jobs?api-version=2024-03-01",
+        "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01$principalFilter",
+        $roleDefinition, "$($ids.apps.w0)/revisions?api-version=2024-03-01", "$originalApp/revisions?api-version=2024-03-01",
+        "$($ids.job)/executions?api-version=2024-03-01")
+    foreach ($container in @($ids.containers.Values)) {
+        $admittedReads += @("$($container)?api-version=2023-05-01", "$container/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01$atScope")
+    }
+    foreach ($identity in @($ids.identities.Values)) {
+        $admittedReads += @("$($identity)?api-version=2023-01-31", "$identity/federatedIdentityCredentials?api-version=2023-01-31")
+    }
+    foreach ($path in $admittedReads) {
+        Assert ((Get-Message { Assert-VLiteS8ArmReadPath $path }) -ceq '') "ReadRaw does not admit $path"
+    }
+    # A list's nextLink adds only $skiptoken to its request.
+    foreach ($path in @("$root/resources?api-version=2021-04-01&%24skiptoken=3", "$root/providers/Microsoft.App/jobs?api-version=2024-03-01&%24skiptoken=abc",
+        "$root/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01$atScope&%24skiptoken=3",
+        "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01$principalFilter&%24skiptoken=3",
+        "$($ids.job)/executions?api-version=2024-03-01&`$skiptoken=3")) {
+        Assert ((Get-Message { Assert-VLiteS8ArmReadPath $path }) -ceq '') "ReadRaw does not admit the continuation $path"
+    }
+    $otherRg = "/subscriptions/$subscription/resourceGroups/rg-unrelated"
+    foreach ($bad in @("$($environment)?api-version=2023-05-01", "$($environment)?api-version=2024-03-01&%24skiptoken=3",
+        "$($environment)?api-version=2024-03-01&api-version=2024-03-01", "$($environment)?api-version=2024-03-01&%24expand=all",
+        "$environment/storages?api-version=2024-03-01", "$environment/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01",
+        "$($workspaceId)?api-version=2024-03-01", "$($script:VLiteS8Originals[5].id)?api-version=2024-05-01",
+        "$root/resources?api-version=2021-04-01$atScope", "$root/resources?api-version=2021-04-01&%24filter=", "$root/resources",
+        "$root/resources?api-version", "$root/resources?api-version=2021-04-01&", "$root/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01",
+        "$root/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01$atScope",
+        "$($ids.containers['s8-data'])/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01",
+        "$($ids.containers['s8-data'])?api-version=2023-05-01&%24skiptoken=3",
+        "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01",
+        "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&%24filter=principalId%20eq%20%27x%27",
+        "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/ba92f5b4-2d11-453d-a403-E96B0029C9FE?api-version=2022-04-01",
+        "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01",
+        "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/vlite-ha-test-20261126/resources?api-version=2021-04-01",
+        "$otherRg/resources?api-version=2021-04-01", "$otherRg/providers/Microsoft.App/containerApps/x1?api-version=2024-03-01",
+        "/subscriptions/$subscription/resourcegroups?api-version=2021-04-01", "$($ids.apps.w0)?api-version=2024-03-01",
+        "$($ids.job)?api-version=2024-03-01", "$($ids.registry)?api-version=2023-07-01", "$(Get-VLiteS8ArmUsagesPath)",
+        "$($ids.job)/start?api-version=2024-03-01", "$($ids.apps.w0)/revisions/x?api-version=2024-03-01",
+        "$($ids.account)/blobServices/default/containers?api-version=2023-05-01#x", "$root/resources?api-version=2021-04-01 ")) {
+        Assert ((Get-Message { Assert-VLiteS8ArmReadPath $bad }) -ceq 'ReadRaw path not admitted') "ReadRaw admits $bad"
+    }
+    # The answer is the response's exact octets, with its status and headers; a 404 is an answer, not a refusal.
+    $arm = New-VLiteS8FakeArm
+    $rawText = '{"id":"' + $environment + '","properties":{"note":"caf' + [char]0xE9 + ' ' + [char]0x2603 + '"}}'
+    $arm.Faults.Add(@{ method = 'GET'; path = "$($environment)?api-version=2024-03-01"; status = 200; body = $rawText; times = 1 })
+    $transport = New-TestTransport $arm
+    $raw = & $transport @{ action = 'ReadRaw'; path = "$($environment)?api-version=2024-03-01" }
+    Assert ($raw.status -is [int] -and $raw.status -eq 200 -and $raw.bytes -is [byte[]] -and
+        [Linq.Enumerable]::SequenceEqual($raw.bytes, $utf8.GetBytes($rawText)) -and $raw.headers -is [Collections.IDictionary]) 'ReadRaw did not return the exact response octets'
+    $absent = & $transport @{ action = 'ReadRaw'; path = "$($ids.account)?api-version=2023-05-01" }
+    Assert ($absent.status -eq 404 -and ($utf8.GetString($absent.bytes)) -match 'ResourceNotFound') 'ReadRaw refused a 404 instead of answering it'
+    Refuses { & $transport @{ action = 'ReadRaw'; path = "$($ids.apps.w0)?api-version=2024-03-01" } } 'ReadRaw path not admitted'
+    Refuses { & $transport @{ action = 'ReadRaw'; path = $null } } 'ReadRaw path not admitted'
+    Assert ($arm.Requests.Count -eq 2 -and @($arm.Requests | Where-Object { $_.method -cne 'GET' -or -not [string]::IsNullOrEmpty($_.body) }).Count -eq 0) 'ReadRaw sent more than its GETs, or a refused path reached ARM'
+    # The harness admits ReadRaw only on an admitted path, before the transport runs.
+    $script:RawCalls = 0
+    $stub = { param($Request) $script:RawCalls++; return @{ status = 200; bytes = [byte[]]@(); headers = @{} } }
+    $null = Invoke-VLiteS8Transport 'Transport' $stub @{ action = 'ReadRaw'; path = "$($environment)?api-version=2024-03-01" }
+    Refuses { Invoke-VLiteS8Transport 'Transport' $stub @{ action = 'ReadRaw'; path = "$($ids.apps.w0)?api-version=2024-03-01" } } 'ReadRaw path not admitted'
+    Refuses { Invoke-VLiteS8Transport 'Plan' $stub @{ action = 'ReadRaw'; path = "$($environment)?api-version=2024-03-01" } } 'offline Plan prohibits Azure transport'
+    Assert ($script:RawCalls -eq 1) 'the harness passed a refused ReadRaw to the transport'
     Write-Output "s8-arm-transport: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

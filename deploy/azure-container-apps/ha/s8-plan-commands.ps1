@@ -18,8 +18,9 @@ Values that exist only at run time are placeholders: <repository>, <worktree> an
 identity grant's principal (read back from its identity; the run actor's grant names the plan's
 runActor), the secret values only an app PUT carries
 (their names are listed) and a driver step's execution, <execution>. An s8-image-inputs manifest lists phase 1: the baseline, the run ACR's
-create and the image build. An s8-inputs manifest lists phase 2: keygen, the start check, the
-environment's core quota, the registry import, every create, then cleanup of the complete run and the postflight reads. A run
+create and the image build. An s8-inputs manifest lists phase 2: keygen, the start check, the LA
+preflight (h-wiring: its three exact GETs, the query API's token, then its one pinned query by its
+exact URL), the environment's core quota, the registry import, every create, then cleanup of the complete run and the postflight reads. A run
 that stops earlier cleans up the subset it ledgered, in the same order. The scenario steps are
 not listed: -Mode Plan prints them as the scenario table (s8-scenarios.ps1), and they stay refused
 until the coordinator's go. Get-VLiteS8DriverStepCommands lists one driver step (item 5): its
@@ -28,10 +29,11 @@ wait, then the job's conditional exact-ID delete with its operation polls, as th
 the driver slice prints it with the steps that run it.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
-subscription's group list, the reused environment's lists and the originals' projections. The
-one POST starts a driver step job, with no body, and only a step job's executions are read. az runs
-only for the S8 token and, in phase 1, the run ACR's build; git only for phase 1's checkout; the
-pinned tool only for gateway-keygen.
+subscription's group list, the reused environment's lists (its diagnostic settings included) and
+the originals' projections. The one POST starts a driver step job, with no body, and only a step
+job's executions are read. The one data-plane URL is the preflight's pinned query of the run's
+workspace. az runs only for the S8 token, phase 2's Log Analytics token and, in phase 1, the run
+ACR's build; git only for phase 1's checkout; the pinned tool only for gateway-keygen.
 The suites compare each list with the requests the fake ARM and the fake runners record.
 #>
 
@@ -48,6 +50,22 @@ function New-VLiteS8ArmCommand([string]$Phase, [string]$Step, [string]$Method, [
 
 function New-VLiteS8LocalCommand([string]$Phase, [string]$Step, [string]$File, [string[]]$Arguments, [string]$Purpose) {
     return [ordered]@{ phase = $Phase; step = $Step; method = 'RUN'; file = $File; arguments = @($Arguments); purpose = $Purpose }
+}
+
+function New-VLiteS8UrlCommand([string]$Phase, [string]$Step, [string]$Method, [string]$Url, [string]$Purpose) {
+    # A data-plane request, by its exact URL: the Log Analytics query API (s8-log-channel.ps1).
+    return [ordered]@{ phase = $Phase; step = $Step; method = $Method; url = $Url; purpose = $Purpose }
+}
+
+function Get-VLiteS8PreflightCommands($Plan) {
+    # h-wiring step 2, Test-VLiteS8LogPreflight: its three exact ARM GETs (the environment, its diagnostic settings,
+    # the original workspace), the query API's token, then the one pinned query of the run's workspace.
+    $commands = @(foreach ($path in Get-VLiteS8LogPreflightRequests) { New-VLiteS8ArmCommand 'run' 'preflight' 'GET' $path 'preflight' })
+    $commands += New-VLiteS8LocalCommand 'run' 'preflight' 'az' (Get-VLiteS8LogTokenArguments) 'log-token'
+    $query = New-VLiteS8UrlCommand 'run' 'preflight' 'GET' (Get-VLiteS8LogUrl $Plan.logWorkspaceCustomerId $script:VLiteS8LogAccessQuery $script:VLiteS8LogAccessTimespan) 'log-query'
+    $query.when = 'no response, 408, 429 or 5xx: again 15 seconds later, at most three GETs in all'
+    $commands += $query
+    return ,$commands
 }
 
 function Get-VLiteS8TokenCommand([string]$Phase) {
@@ -268,6 +286,7 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands = @(Get-VLiteS8TokenCommand 'run')
     $commands += Get-VLiteS8KeygenCommand $Plan
     $commands += Get-VLiteS8InventoryCommands 'run' 'start'
+    $commands += Get-VLiteS8PreflightCommands $Plan
     $commands += New-VLiteS8ArmCommand 'run' 'capacity' 'GET' (Get-VLiteS8ArmUsagesPath) 'list'
     $commands += @((Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'import'),
         (Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'readback'))
@@ -315,7 +334,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
     # Item 5: phase 2 reads the environment's usages, and each driver step job is started with no
     # body and has its executions read.
     $starts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    # h-wiring: phase 2's LA preflight reads its three exact paths and queries the run's workspace once, pinned.
+    $queries = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     if (-not $imagePhase) {
+        foreach ($path in Get-VLiteS8LogPreflightRequests) { $null = $reads.Add($path) }
+        $null = $queries.Add((Get-VLiteS8LogUrl $Plan.logWorkspaceCustomerId $script:VLiteS8LogAccessQuery $script:VLiteS8LogAccessTimespan))
         $null = $reads.Add((Get-VLiteS8ArmUsagesPath))
         foreach ($entry in @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $null -ne $_.step })) {
             $null = $starts.Add((Get-VLiteS8ArmJobPath $entry.id 'start'))
@@ -325,9 +348,14 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
     }
     foreach ($command in @($Commands)) {
         if ($command -isnot [Collections.IDictionary]) { throw 'command list entries must be commands' }
-        $label = "$($command.method) $($command.path)$($command.file) $(@($command.arguments) -join ' ')".Trim()
+        $label = "$($command.method) $($command.path)$($command.url)$($command.file) $(@($command.arguments) -join ' ')".Trim()
+        if ($command.Contains('url') -and ($command.method -cne 'GET' -or $command.url -isnot [string] -or -not $queries.Contains($command.url) -or
+            $command.Contains('path') -or $command.Contains('body'))) {
+            throw "the command list queries beyond the run's Log Analytics workspace: $label"
+        }
         switch -CaseSensitive ($command.method) {
             'GET' {
+                if ($command.Contains('url')) { continue }
                 if ($command.path -ceq "/subscriptions/$script:VLiteS8Subscription/<validated-operation-path-and-query>" -and
                     $command.purpose -ceq 'until-operation-terminal' -and $command.when -is [string] -and -not $command.Contains('body')) { continue }
                 if ($command.path -ceq (Get-VLiteS8PrincipalCommandPath) -and $command.purpose -ceq 'principal-assignments' -and
@@ -358,7 +386,8 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
                 $arguments = [string[]]@($command.arguments)
                 if ($command.file -ceq 'az') {
                     $subscription = Get-VLiteS8ArgumentValue $arguments '--subscription'
-                    $token = ($arguments -join "`n") -ceq ((Get-VLiteS8ArmTokenArguments) -join "`n")
+                    $token = ($arguments -join "`n") -ceq ((Get-VLiteS8ArmTokenArguments) -join "`n") -or
+                        (-not $imagePhase -and ($arguments -join "`n") -ceq ((Get-VLiteS8LogTokenArguments) -join "`n"))
                     $build = $imagePhase -and $arguments.Count -ge 2 -and $arguments[0] -ceq 'acr' -and $arguments[1] -ceq 'build' -and
                         (Get-VLiteS8ArgumentValue $arguments '--registry') -ceq $registryName -and
                         (Get-VLiteS8ArgumentValue $arguments '--resource-group') -ceq $script:VLiteS8Group
