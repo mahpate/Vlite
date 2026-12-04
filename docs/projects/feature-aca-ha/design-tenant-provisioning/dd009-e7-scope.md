@@ -1020,3 +1020,83 @@ All 13 guard mutants and the 3 reds are killed in their final round.
 - **NOT RUN offline:** the mapping of `--target-file` to the invocation's control target. Every offline invocation refuses at the binding parse, before the control target's bytes are compared with anything. Live, P1 pins the operations pair to `ops`'s store and root.
 - **A malformed `--operation` with the suffix flags** is refused after the connect, which reads the authority record, rather than before any store request, as `work_with` refuses it without them.
 - **The audit event** still names the work's own attempt. The suffix claim's attempt is the stage's, which the journal records and `transfer-stage` printed.
+
+
+## 12. Lane I: G's `LiveBindings` view of the invocation (item 8)
+
+`impl LiveBindings for TrustedInvocation` (amendment 3, the G view) is in `trusted_invocation.rs`. It reads only through the invocation.
+
+**Readers with an authentic input:**
+- `now_unix_ms` is the invocation's trusted clock.
+- `trusted_binding` is `binding()`, per amendment 3's ruling. `connect` resolved its product half live. Its harness half is authenticated only by G's `verify`, against the accepted candidate.
+- `operations_store` is the operations pair's store and scope prefix. P1 pins it to the binding's operations root (`{ops.prefix}/`).
+- `artifact` reads only a bounded content address: `objects/<raw SHA-256>`, 1 byte to 1 MiB (G's bound). It reads through the evidence pair, under its prefix (`{prefix}objects/<sha>`, B's convention).
+  - `ObjectStore` has no conditional GET, so `If-Match: retention_revision` is implemented as the read's ETag equalling the reference's retention revision. The exact length and raw SHA-256 are then checked.
+  - Each refusal is 409 `qualification_missing` and names its check.
+- `verify_target` is G's "existing trusted target binder against its retained bytes":
+  - the retained `candidate.archive_target` must be byte for byte the authority target file `connect` read, whose digest the binding's live-verified product half carries;
+  - `candidate.archive_target_digest` must be the binding's.
+
+  It adds no digest algorithm.
+
+**Readers that refuse.** Every other reader refuses 409 `qualification_missing` ("no authentic … exists yet"), naming the input it lacks, as G's finalized contract requires:
+
+| Reader | The authentic input it lacks |
+|---|---|
+| `runtime` | an observation of the running image's admitted digest |
+| `capacity_file` | the successor's admitted capacity file (S2's evidence) |
+| `acceptance_provenance` | authentication of the acceptance's publisher and protected create-only retention |
+| `authorize` | the committed acceptor policy and the acceptor's current authorization |
+| `verify_prerequisite` | an accepted S2 C, S3 B2 or CR-S4-1 capability |
+| `verify_capacity` | S2's accepted measurement, envelope and live volume sample |
+| `verify_s7` | immutable S7 CI provenance |
+| `verify_wp_b1` | WP-B1's verification of the candidate's seed-origin chain |
+
+So G's `verify` over an invocation refuses at its first `authorize` call, right after the clock and the binding. No invocation qualifies a suffix, and a staged `work` run (section 11) still refuses before any claim.
+
+**Tests** (in `server::tenant_provisioning::trusted_invocation::tests`; selector `cargo test --locked --features server --lib -- server::tenant_provisioning::trusted_invocation::tests`, 16 tests, 4 of them new). They run over the `Live` fixture's in-memory pairs, through the trait:
+- `item8_g_reads_the_invocations_clock_binding_and_operations_pair`: the clock is the invocation's (`NOW`), the binding is the live binding, and the operations reader is `ops`'s own store (pointer identity) with the binding's operations root, `{OPERATIONS}/`.
+- `item8_g_reads_an_artifact_only_at_its_revision_and_digest`:
+  - a retained object reads back its exact bytes;
+  - six edits of its reference refuse, each naming its check: another revision (the revision), a digest that is not a SHA-256 (the address), another digest (unread), another length (the bytes), 0 bytes and more than 1 MiB (the address);
+  - a retained object whose name is not its content address (`objects/planted`) refuses at the address;
+  - an object outside the evidence prefix is never read;
+  - a rewrite under the same name refuses at the revision;
+  - other bytes of the same length at the address, named at their new revision, refuse at the bytes.
+- `item8_g_verifies_the_target_against_the_bytes_connect_read`: the retained target that is the authority target file `connect` read passes. An equal target written differently refuses, and so do another `archive_target_digest` and an unretained target.
+- `item8_g_refuses_every_reader_without_an_authentic_input`: each of the 8 readers in the table refuses 409 `qualification_missing` with a "no authentic …" message.
+**Red.** The tests use the new trait implementation, so the pre-change tree does not compile them. The red is the pre-change behaviour restored in place (item 0 had no reader: each restores a refusing reader), each failing by assertion:
+- **R1:** `artifact` refuses as unauthentic. `item8_g_reads_an_artifact_only_at_its_revision_and_digest` and `item8_g_verifies_the_target_against_the_bytes_connect_read` fail: "no authentic artifact exists yet".
+- **R2:** the clock, binding and operations readers refuse. `item8_g_reads_the_invocations_clock_binding_and_operations_pair` fails: "no authentic clock exists yet".
+- **R3:** `verify_target` refuses. `item8_g_verifies_the_target_against_the_bytes_connect_read` fails: "no authentic target exists yet".
+
+**Mutants** (`mutations-i8g.ps1`, `mutate2.ps1`, the selector above; base 16 passed; `i8g-mutants.txt`). All 15 killed, R1-R3 included. "Pair" is `item8_g_reads_the_invocations_clock_binding_and_operations_pair`, "artifact" is `item8_g_reads_an_artifact_only_at_its_revision_and_digest`, "target" is `item8_g_verifies_the_target_against_the_bytes_connect_read`, and "refuses" is `item8_g_refuses_every_reader_without_an_authentic_input`.
+
+| ID | Mutation | Killed by (how) |
+|---|---|---|
+| I8G-R1 | `artifact` refuses | artifact, target |
+| I8G-R2 | the clock, binding and operations readers refuse | pair |
+| I8G-R3 | `verify_target` refuses | target |
+| I8G-M1 | the content-address name unchecked | artifact (the planted name is read) |
+| I8G-M2 | the digest's form unchecked | artifact (the read is attempted: `NotFound`) |
+| I8G-M3 | the byte bound unchecked | artifact (0 bytes reaches the bytes check) |
+| I8G-M4 | the artifact read outside the evidence prefix | artifact, target (the retained object is not found) |
+| I8G-M5 | the retention revision unchecked | artifact (the rewrite is accepted), target (the unretained target is accepted) |
+| I8G-M6 | the length unchecked | artifact (another length is accepted) |
+| I8G-M7 | the digest unchecked | artifact (other bytes at the address are accepted) |
+| I8G-M8 | the target's bytes compared only for emptiness | target (an equal target written differently is accepted) |
+| I8G-M9 | the target digest unchecked | target (another digest is accepted) |
+| I8G-M10 | the operations reader returns the evidence store | pair (pointer identity) |
+| I8G-M11 | the clock is 0 | pair |
+| I8G-M12 | `authorize` accepts | refuses |
+
+**Validation:**
+- `cargo fmt --all -- --check`: exit 0.
+- `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 596 checks passed.
+- `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3917 passed, 0 failed, 13 ignored.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -j 6 -- -D warnings`: the first run failed `type_complexity` on the artifact test's row type; with a `Row` alias, exit 0. The selector then passed 16 of 16 again.
+
+**Residuals:**
+- `artifact` cannot observe an object's media type or publisher through `ObjectStore`. Amendment 3's revision, digest and length checks are the whole check.
+- `verify_wp_b1` could run WP-B1's verifier over the authority pair, as the campaign-binding verb does. It is deferred because production refuses at `authorize` before reaching it.
+- `runtime` could hash the executing binary, but the admitted image digest has no trusted in-process source.
