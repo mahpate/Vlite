@@ -10,8 +10,10 @@
 //! The rows start from an authentic bootstrap (`bootstrap`): a seed
 //! publication at E=1, taken to R(E) by the binary's own
 //! `authority prepare-transfer`. Scenario rows (section 2) land here only
-//! once their D0-D8 dependencies have landed: R02 first. The others (B01-B11,
-//! C01, R01, R03, N01, F01-F02, A01-A02) are not here yet.
+//! once their D0-D8 dependencies have landed: R02, R01, R03 and N01 so far.
+//! B01-B03, B10, B11, C01, F01 and F02 are not here yet; A01, A02 and B04-B09
+//! are S3's (`ha_disposable_writer_admission`). Rows whose restore must replay
+//! start from the seeded base at E=3 (`seeding`).
 //!
 //! Every test is ignored. Run them on Linux against a loopback Azurite 3.38.0
 //! Blob endpoint:
@@ -56,6 +58,7 @@ use ha_disposable_writer::refusals::{
     self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_AUTHORITY_CONFLICT,
     WRITER_IMAGE_ATTEMPT_EXISTS, WRITER_IMAGE_BASE_MISSING,
 };
+use ha_disposable_writer::seeding::{self, Seeded};
 use ha_disposable_writer::successor::{self, SuccessorProbes};
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
@@ -76,7 +79,7 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 84] = [
+const EXPECTED_TESTS: [&str; 86] = [
     "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
@@ -147,6 +150,8 @@ const EXPECTED_TESTS: [&str; 84] = [
     "secret_bearing_names_never_reach_diagnostics_or_stderr",
     "secret_scan_demonstrably_runs_and_finds_planted_secrets",
     "seed_publication_prints_its_staged_receipt_and_show_reads_it_back",
+    "seeded_bootstrap_freezes_two_archived_checkpoints_as_the_base",
+    "seeding_checks_refuse_any_single_field_mismatch",
     "setup_failures_and_panics_retain_evidence_through_the_fixture_guard",
     "spawns_the_real_server_as_a_plain_local_legacy_writer",
     "startup_refusal_lines_parse_strictly",
@@ -6112,6 +6117,145 @@ s7_test! {
     }
 }
 
+// The E=3 seeded base (ruling (b)): its checks, and the seeding against the real binary.
+
+s7_test! {
+    /// Ruling (b)'s seeding checks, on synthetic values. H_seed is in the seeding writer's own
+    /// set and names an index, kept at `<prefix>sets/<set>/objects/<index_sha256>`. The index's
+    /// bytes hash to that digest, and it lists exactly one checkpoint per seed record, each the
+    /// seeding writer's at H_seed's epoch, contiguous from the baseline to H_seed's sequence
+    /// and chain. Each single-field mismatch is refused, with its reason.
+    fn seeding_checks_refuse_any_single_field_mismatch() {
+        let sha = |digit: char| digit.to_string().repeat(64);
+        let set = "20261204T000000Z-fedcba9876543210";
+        let h1 = bootstrap::Head { epoch: 1, set_id: "20261203T000000Z-0123456789abcdef".into(), manifest_sha256: sha('a'), index_sha256: None, sequence: 0, chain_sha256: sha('c') };
+        let authority = json!({"writer_id": "1".repeat(32), "epoch": 2, "scope_id": "s7-scope", "lineage": "0123456789abcdef"});
+        let checkpoint = |from: u64, to: u64, chain: char| {
+            json!({
+                "schema": seeding::HA_CHECKPOINT_SCHEMA, "authority": authority,
+                "checkpoint": {"sequence": to, "base_sequence": from, "segment_sha256": sha('d'), "segment_bytes": 96,
+                    "bundle_sha256": sha('e'), "bundle_bytes": 512, "chain_sha256": sha(chain), "captured_unix_ms": 1_000 + to},
+            })
+        };
+        let index = json!({
+            "schema": seeding::HA_INDEX_SCHEMA, "authority": authority, "prior_head_sha256": sha('f'),
+            "prior_head": {"epoch": 2, "set_id": set, "manifest_sha256": sha('5'), "index_sha256": sha('6'), "sequence": 4, "chain_sha256": sha('1')},
+            "set_id": set, "installation_id": "0123456789abcdef", "header_sha256": sha('b'),
+            "baseline_sequence": 3, "baseline_sha256": sha('9'), "checkpoints": [checkpoint(3, 4, '1'), checkpoint(4, 5, '2')],
+        });
+        // H_seed naming an index's exact bytes.
+        let head_of = |index: &Value| {
+            let bytes = serde_json::to_vec(index).unwrap();
+            let head = bootstrap::Head { epoch: 2, set_id: set.into(), manifest_sha256: sha('5'), index_sha256: Some(capacity::sha256_hex(&bytes)), sequence: 5, chain_sha256: sha('2') };
+            (head, bytes)
+        };
+        let (h_seed, bytes) = head_of(&index);
+        let digest = h_seed.index_sha256.clone().unwrap();
+        let key = seeding::index_key("s7/seeded/", &h_seed).expect("H_seed's index key");
+        assert_eq!(key, format!("s7/seeded/sets/{set}/objects/{digest}"));
+        assert_eq!(seeding::check_seed_head(&h1, &h_seed), Ok(()));
+        let span = |from, to, chain| seeding::IndexCheckpoint { base_sequence: from, sequence: to, chain_sha256: sha(chain) };
+        let read = seeding::SeedIndex { key: key.clone(), sha256: digest, baseline_sequence: 3, checkpoints: vec![span(3, 4, '1'), span(4, 5, '2')] };
+        assert_eq!(seeding::check_seed_index(&h_seed, &key, &bytes, 2), Ok(read));
+        // H_seed in H1's set, or naming no index, is refused.
+        let in_h1 = bootstrap::Head { set_id: h1.set_id.clone(), ..h_seed.clone() };
+        assert!(seeding::check_seed_head(&h1, &in_h1).unwrap_err().contains("in H1's set"));
+        let unindexed = bootstrap::Head { index_sha256: None, ..h_seed.clone() };
+        assert!(seeding::check_seed_head(&h1, &unindexed).unwrap_err().contains("names no archive index"));
+        assert_eq!(seeding::index_key("s7/seeded/", &unindexed), None);
+        assert!(seeding::check_seed_index(&unindexed, &key, &bytes, 2).unwrap_err().contains("names no archive index"));
+        // Other bytes than the ones H_seed names, and another count of records.
+        let mut flipped = bytes.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert!(seeding::check_seed_index(&h_seed, &key, &flipped, 2).unwrap_err().contains("do not hash"));
+        for records in [1, 3] {
+            let error = seeding::check_seed_index(&h_seed, &key, &bytes, records).unwrap_err();
+            assert!(error.contains(&format!("lists 2 checkpoints, not {records}")), "{error}");
+        }
+        // Each single-field change of the index, with H_seed naming the changed bytes.
+        type Change<'a> = Box<dyn Fn(&mut Value) + 'a>;
+        let cases: Vec<(&str, Change<'_>, &str)> = vec![
+            ("the legacy schema", Box::new(|index| index["schema"] = json!("vlite.cloud-backup-archive/1")), "the index's schema is"),
+            ("another set", Box::new(|index| index["set_id"] = json!("20261204T000000Z-0000000000000000")), "of the set"),
+            ("no baseline", Box::new(|index| { index.as_object_mut().unwrap().remove("baseline_sequence"); }), "no baseline sequence"),
+            ("no list", Box::new(|index| index["checkpoints"] = json!({})), "lists no checkpoints"),
+            ("one checkpoint fewer", Box::new(|index| { index["checkpoints"].as_array_mut().unwrap().pop(); }), "lists 1 checkpoints, not 2"),
+            ("a checkpoint's schema", Box::new(|index| index["checkpoints"][0]["schema"] = json!(seeding::HA_INDEX_SCHEMA)), "checkpoint 0's schema"),
+            ("another epoch's checkpoint", Box::new(|index| index["checkpoints"][1]["authority"]["epoch"] = json!(3)), "checkpoint 1 was archived at 3"),
+            ("an empty span", Box::new(|index| index["checkpoints"][0]["checkpoint"]["sequence"] = json!(3)), "checkpoint 0 spans 3 to 3"),
+            ("an overlap", Box::new(|index| index["checkpoints"][1]["checkpoint"]["base_sequence"] = json!(3)), "checkpoint 1 spans 3 to 5, not from 4"),
+            ("no chain", Box::new(|index| { index["checkpoints"][1]["checkpoint"].as_object_mut().unwrap().remove("chain_sha256"); }), "checkpoint 1 names no sequences or chain"),
+            ("another chain", Box::new(|index| index["checkpoints"][1]["checkpoint"]["chain_sha256"] = json!(sha('7'))), "not at H_seed's sequence 5"),
+        ];
+        for (why, change, expected) in cases {
+            let mut changed = index.clone();
+            change(&mut changed);
+            let (head, bytes) = head_of(&changed);
+            let error = seeding::check_seed_index(&head, &key, &bytes, 2).expect_err(why);
+            assert!(error.contains(expected), "{why}: {error}");
+        }
+        // H_seed's own sequence or chain moved past the index.
+        for (why, head) in [("a later sequence", bootstrap::Head { sequence: 6, ..h_seed.clone() }), ("another chain", bootstrap::Head { chain_sha256: sha('7'), ..h_seed.clone() })] {
+            let error = seeding::check_seed_index(&head, &key, &bytes, 2).expect_err(why);
+            assert!(error.contains("not at H_seed's sequence"), "{why}: {error}");
+        }
+    }
+}
+
+s7_test! {
+    /// Ruling (b)'s seeding against the real binary, and its three pins. (1) H_seed's index is
+    /// present: the one object at the key its head names in the data container, whose bytes
+    /// hash to the head's digest. (2) It lists two checkpoints, one per seed record, each one
+    /// commit, from the baseline to H_seed. (3) The transfer froze the base at H_seed: R(3), at
+    /// E=3, recovering, with no head and no writer. A writer at 3 then restores H_seed: it
+    /// parks at its second replay frame (`during-restore-replay@2`) and, released, claims at 3
+    /// and serves both seed records.
+    fn seeded_bootstrap_freezes_two_archived_checkpoints_as_the_base() {
+        run_case("seeded", |fixture| {
+            let files = fixture.authority_files("seeded")?;
+            let seeded = fixture.bootstrap_seeded("boot", &files, soon(120))?;
+            let h1 = seeded.bootstrap.base().clone();
+            let h_seed = seeded.serving.head.clone().expect("H_seed");
+            // 1. Present: the one object at its key, hashing to H_seed's digest.
+            let listed: Vec<String> = fixture.list_blobs(fixture.containers().data(), &seeded.index.key)?.into_iter().map(|item| item.name).collect();
+            assert_eq!(listed, std::slice::from_ref(&seeded.index.key));
+            assert_eq!(Some(&seeded.index.sha256), h_seed.index_sha256.as_ref());
+            // 2. Two checkpoints, one per seed record, each one commit.
+            let base = seeded.index.baseline_sequence;
+            let spans: Vec<(u64, u64)> = seeded.index.checkpoints.iter().map(|checkpoint| (checkpoint.base_sequence, checkpoint.sequence)).collect();
+            assert_eq!(spans, [(base, base + 1), (base + 1, base + 2)]);
+            assert_eq!((h_seed.epoch, h_seed.sequence, seeded.serving.base.as_ref()), (2, base + 2, Some(&h1)));
+            // 3. R(3), with H_seed frozen as the base.
+            let recovering = &seeded.recovering;
+            assert_eq!((seeded.epoch(), recovering.phase, recovering.writer_present, recovering.head.as_ref()), (3, Phase::Recovering, false, None));
+            assert_eq!(seeded.base(), &h_seed);
+            // The seeded base replays: A at 3 parks at its second replay frame.
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: 3 };
+            let capability = fixture.capability("seeded-a")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            let second = control.arm(BarrierPoint::DuringRestoreReplay, BarrierScope::Attempt, NonZeroU32::new(2).unwrap())?;
+            control.continue_attempt()?;
+            control.wait_arrival(&second, soon(30))?;
+            control.release(&second, soon(30))?;
+            // Released, A claims at 3 and serves both seed records.
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            for (id, vector) in Seeded::records() {
+                let path = format!("/v1/vectors/{id}");
+                let get = port.call(&RequestSpec::get(&path), soon(10))?;
+                let what = format!("GET {path}");
+                assert_eq!(successor::check_answer(&what, &get, 200, None, 3).and_then(|()| successor::check_record(&what, &get, id, &vector)), Ok(()));
+            }
+            let attempts = image_root::attempts(&files, seeded.lineage(), 3)?;
+            assert_eq!(successor::check_attempt(&attempts, 3, &h_seed).map(|attempt| attempt.base_sequence), Ok(h_seed.sequence));
+            Ok(())
+        });
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
@@ -6121,6 +6265,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 84);
+        assert_eq!(EXPECTED_TESTS.len(), 86);
     }
 }
