@@ -10,10 +10,11 @@
 //! The rows start from an authentic bootstrap (`bootstrap`): a seed
 //! publication at E=1, taken to R(E) by the binary's own
 //! `authority prepare-transfer`. Scenario rows (section 2) land here only
-//! once their D0-D8 dependencies have landed: R02, R01, R03, N01, B03, C01, B11,
-//! F01 and F02 so far. B01, B02 and B10 are not here yet; A01, A02 and B04-B09
-//! are S3's (`ha_disposable_writer_admission`). Rows whose restore must replay
-//! start from the seeded base at E=3 (`seeding`).
+//! once their D0-D8 dependencies have landed: R02, R01, R03, N01, B01, B02, B03,
+//! B10, C01, B11, F01 and F02, all twelve of S7a's. A01, A02 and B04-B09 are
+//! S3's (`ha_disposable_writer_admission`). Rows whose restore must replay, and
+//! rows whose B reads the seed records, start from the seeded base at E=3
+//! (`seeding`).
 //!
 //! Every test is ignored. Run them on Linux against a loopback Azurite 3.38.0
 //! Blob endpoint:
@@ -80,12 +81,17 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 92] = [
+const EXPECTED_TESTS: [&str; 97] = [
     "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
+    "b01_a_lost_head_cas_never_moves_the_transferred_record",
+    "b01_reverse_a_stale_transfer_is_refused_without_a_cas",
+    "b01_reverse_the_won_head_is_the_transferred_base",
+    "b02_a_final_checked_put_may_ack_after_the_transfer",
     "b03_a_transfer_refuses_a_restored_claim",
+    "b10_a_late_backup_state_write_stays_private",
     "b11_a_replay_crash_is_kept_not_resumed",
     "barrier_arming_checks_scope_and_order_before_sending",
     "blob_listing_xml_parses_strictly_with_entities_and_markers",
@@ -6990,6 +6996,706 @@ s7_test! {
     }
 }
 
+// B01, B02 and B10: a serving A on the seeded base races a transfer.
+
+/// A's own write in B01 and B02: an ID that neither the seed records (1 and 2) nor the
+/// successor's probes ([`seeded_probes`]) use.
+const TAIL: u64 = 5_000_001;
+/// The tail's vector.
+const TAIL_VECTOR: [f32; 3] = [4.0, -2.0, 0.5];
+/// The write a fenced A is probed with (rule 5); it is never admitted.
+const FENCED_PUT: u64 = 5_000_002;
+/// The read no row writes, as B03's successor probes it (rule 14).
+const SEEDED_ABSENT: u64 = 4_000_000_001;
+
+/// Rule 11's probes on the seeded base, as B03 makes them: the absent read, both seed records
+/// with their vectors, and the designated write.
+fn seeded_probes() -> SuccessorProbes {
+    SuccessorProbes {
+        absent: SEEDED_ABSENT,
+        seeds: Seeded::records(),
+        designated: 7,
+        vector: vec![0.25, -1.5, 3.0],
+    }
+}
+
+/// `PUT /v1/vectors/{id}` with `vector`.
+fn put_vector(id: u64, vector: &[f32]) -> RequestSpec {
+    RequestSpec::put_json(&format!("/v1/vectors/{id}"), &json!({ "vector": vector }))
+}
+
+/// Sends `request` alone on `port` and asserts its exact oracle (rule 2,
+/// `successor::check_answer`): `status`, the refusal's `code`, and `x-vlite-epoch` `epoch`.
+fn answered(
+    port: &DataPort,
+    request: RequestSpec,
+    status: u16,
+    code: Option<&str>,
+    epoch: u64,
+) -> HarnessResult<HttpObservation> {
+    let what = format!("{request:?}");
+    let answer = port.call(&request, soon(10))?;
+    assert_eq!(
+        successor::check_answer(&what, &answer, status, code, epoch),
+        Ok(())
+    );
+    Ok(answer)
+}
+
+/// Rule 5: a fenced A refuses a read, a write and `/ready` with 503
+/// `writer_authority_unavailable`, at its own epoch.
+fn refuses_every_route(port: &DataPort, epoch: u64) -> HarnessResult<()> {
+    for request in [
+        RequestSpec::get(&format!("/v1/vectors/{SEEDED_ABSENT}")),
+        put_vector(FENCED_PUT, &TAIL_VECTOR),
+        RequestSpec::get("/ready"),
+    ] {
+        answered(
+            port,
+            request,
+            503,
+            Some("writer_authority_unavailable"),
+            epoch,
+        )?;
+    }
+    Ok(())
+}
+
+/// A's `writer_fenced`: fenced at its own `epoch` by the transferred `epoch + 1`.
+fn fenced_by_the_transfer(a: &WriterProcess, epoch: u64) -> HarnessResult<LogEvent> {
+    let fenced = a.wait_event(soon(15), "writer_fenced", |_| true)?;
+    assert_eq!(
+        (
+            fenced.fields["local_epoch"].as_u64(),
+            fenced.fields["observed_epoch"].as_u64()
+        ),
+        (Some(epoch), Some(epoch + 1)),
+        "{}",
+        fenced.fields
+    );
+    Ok(fenced)
+}
+
+/// How many of `events` are `name`.
+fn named_count(events: &[LogEvent], name: &str) -> usize {
+    events.iter().filter(|event| event.event == name).count()
+}
+
+/// T(X): the transfer's exact outcome, recovering at the next epoch with no writer and no head,
+/// and `x` frozen as the base, with the revision and ETag `after` read.
+fn transferred_to(
+    current: &AuthorityView,
+    x: &bootstrap::Head,
+    after: &AuthorityView,
+) -> AuthorityView {
+    AuthorityView {
+        epoch: current.epoch + 1,
+        phase: Phase::Recovering,
+        writer_present: false,
+        head: None,
+        base: Some(x.clone()),
+        revision: after.revision.clone(),
+        etag: after.etag.clone(),
+        ..current.clone()
+    }
+}
+
+/// Both of the fixture's containers, listed whole, by container and name (rule 7).
+type Listing = BTreeMap<(String, String), BlobItem>;
+
+/// Rule 7's checkpoint: every object of both containers.
+fn listing(fixture: &Fixture) -> HarnessResult<Listing> {
+    let mut objects = Listing::new();
+    for container in fixture.containers().names() {
+        for item in fixture.list_blobs(container, "")? {
+            objects.insert((container.to_owned(), item.name.clone()), item);
+        }
+    }
+    Ok(objects)
+}
+
+/// Rule 7: nothing listed at `earlier` is gone. A data object is written only by create, so it
+/// also keeps its ETag and length; the coordination container's records are rewritten in place
+/// by conditional writes, so only their presence is checked.
+fn nothing_deleted(fixture: &Fixture, earlier: &Listing, what: &str) -> HarnessResult<()> {
+    let now = listing(fixture)?;
+    let data = fixture.containers().data().to_owned();
+    for (key, item) in earlier {
+        let later = now
+            .get(key)
+            .unwrap_or_else(|| panic!("{what}: {}/{} was deleted", key.0, key.1));
+        if key.0 == data {
+            assert_eq!(later, item, "{what}: data object {} changed", key.1);
+        }
+    }
+    Ok(())
+}
+
+/// An attempt's directory under `files`' image root, `<fp>/e-<E:020>/a-<nonce>`, where the
+/// fingerprint is the SHA-256 of the installation, scope and lineage (section 1).
+fn attempt_dir(files: &fixture::AuthorityFiles, lineage: &str, epoch: u64, nonce: &str) -> PathBuf {
+    let identity = [
+        files.installation_id.as_str(),
+        files.scope_id.as_str(),
+        lineage,
+    ]
+    .join("\0");
+    files
+        .image_root
+        .join(sha256_of(identity.as_bytes()))
+        .join(format!("e-{epoch:020}"))
+        .join(format!("a-{nonce}"))
+}
+
+/// A bounded poll of A's archive status view (decision 12c) until its checkpoint at `sequence`
+/// is recorded and no cycle runs: the runtime records `last_checkpoint_sequence` only once the
+/// checkpoint's head CAS and receipt are confirmed, and `running` holds until the cycle ends.
+/// It is a poll of an observable, not a timed wait; B10 never sends it (contract 5).
+fn archived(port: &DataPort, sequence: u64, epoch: u64) -> HarnessResult<Value> {
+    let deadline = soon(30);
+    loop {
+        let view = answered(
+            port,
+            RequestSpec::get("/v1/admin/cloud-backup"),
+            200,
+            None,
+            epoch,
+        )?
+        .json()?;
+        let recorded = view["status"]["archive"]["last_checkpoint_sequence"].as_u64();
+        if recorded == Some(sequence) && view["running"] == json!(false) {
+            return Ok(view);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no checkpoint at {sequence}: {view}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A serving on the seeded base, for B01, B02 and B10.
+struct SeededServing {
+    files: fixture::AuthorityFiles,
+    lineage: String,
+    epoch: u64,
+    a: WriterProcess,
+    control: Control,
+    port: DataPort,
+    /// S_A(E,H_A), once A's worker took its baseline (rule 13).
+    s_a: AuthorityView,
+    h_a: bootstrap::Head,
+    /// R_A, A's one attempt at E: claimed, with no Q.
+    r_a: AttemptView,
+}
+
+/// Starts A at E=3 on the seeded base (ruling 1), with a control and no barrier, and waits for
+/// its worker's baseline (rule 13). `show` is then exactly S_A(E,H_A): serving, with A present,
+/// H_A A's own head at E at C0, H_seed's sequence, and H_seed still the base. R_A, A's one
+/// attempt, binds A's nonce and H_seed with no Q, and A serves both seed records.
+fn seeded_serving(fixture: &mut Fixture, label: &str) -> HarnessResult<SeededServing> {
+    let files = fixture.authority_files(label)?;
+    let seeded = fixture.bootstrap_seeded("boot", &files, soon(120))?;
+    let (epoch, h_seed, lineage) = (
+        seeded.epoch(),
+        seeded.base().clone(),
+        seeded.lineage().to_owned(),
+    );
+    let expected = AttemptExpectation {
+        tenant: files.scope_id.clone(),
+        epoch,
+    };
+    let capability = fixture.capability(&format!("{label}-a"))?;
+    let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+    let mut control = a.wait_control(soon(30))?;
+    control.go()?;
+    let site = control.wait_attempt(&expected, soon(30))?;
+    control.continue_attempt()?;
+    let port = a.wait_listening(soon(30))?;
+    a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+    a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+    let served = fixture.show("show-baseline", &files)?;
+    let h_a = served.head.clone().expect("H_A");
+    let s_a = AuthorityView {
+        phase: Phase::Serving,
+        writer_present: true,
+        head: Some(h_a.clone()),
+        revision: served.revision.clone(),
+        etag: served.etag.clone(),
+        ..seeded.recovering.clone()
+    };
+    assert_eq!(served, s_a, "S_A(E,H_A), with H_seed still the base");
+    assert_eq!(
+        (h_a.epoch, h_a.sequence),
+        (epoch, h_seed.sequence),
+        "H_A is epoch E's head at C0"
+    );
+    assert!(
+        h_a.set_id != h_seed.set_id,
+        "H_A is A's own baseline: {h_a:?}"
+    );
+    let attempts = image_root::attempts(&files, &lineage, epoch)?;
+    let [r_a] = attempts.as_slice() else {
+        panic!("exactly A's attempt at E={epoch}: {attempts:#?}")
+    };
+    assert!(
+        matches!(&r_a.outcome, AttemptOutcome::Claimed(claim) if claim.claim_epoch == epoch),
+        "R_A and no Q_A: {r_a:#?}"
+    );
+    assert_eq!(
+        (
+            r_a.nonce.as_str(),
+            r_a.base_set_id.as_str(),
+            r_a.base_sequence
+        ),
+        (
+            site.attempt.as_str(),
+            h_seed.set_id.as_str(),
+            h_seed.sequence
+        ),
+        "R_A binds A's nonce and H_seed"
+    );
+    for (id, vector) in Seeded::records() {
+        let path = format!("/v1/vectors/{id}");
+        let what = format!("GET {path}");
+        let answer = port.call(&RequestSpec::get(&path), soon(10))?;
+        assert_eq!(
+            successor::check_answer(&what, &answer, 200, None, epoch)
+                .and_then(|()| successor::check_record(&what, &answer, id, &vector)),
+            Ok(())
+        );
+    }
+    let r_a = r_a.clone();
+    Ok(SeededServing {
+        files,
+        lineage,
+        epoch,
+        a,
+        control,
+        port,
+        s_a,
+        h_a,
+        r_a,
+    })
+}
+
+s7_test! {
+    /// B01, a head CAS loses to a transfer, on the seeded base (ruling 1), so H1 reads as H_seed.
+    /// A serves at E=3 from its worker's baseline H_A and writes one record. With A's monitor and
+    /// shutdown parked, an archive trigger (a control `OK`, not an HTTP success) starts a
+    /// checkpoint, which uploads its objects, passes its authorization and parks immediately
+    /// before its head CAS (`before-head-cas@1`). A transfer from A's control host, conditioned on
+    /// the `show` just before it, takes the record to exactly T(H_A) at E+1. Released, A's head
+    /// write, conditioned on the ETag it observed before the transfer, loses its compare-and-swap
+    /// (a Blob 412), and the archive's ownership latch fences A (E, E+1): the checkpoint fails 503
+    /// `writer_authority_unavailable`. The record stays exactly T(H_A), revision and ETag
+    /// included, until B starts at E+1 on its own root and reaches S_B(E+1, H_B; H_A) without A's
+    /// unarchived record, while A refuses every route, before B and after it. A exits 1 once
+    /// unparked, R_A stays with no startup Q invented, R_B is present with no Q_B, and every object
+    /// listed stays, the checkpoint's uploads included. D6, those uploads' classification as
+    /// inventory debt, is INCOMPLETE.
+    fn b01_a_lost_head_cas_never_moves_the_transferred_record() {
+        run_case("b01", |fixture| {
+            let SeededServing { files, lineage, epoch, a, mut control, port, s_a, h_a, r_a } = seeded_serving(fixture, "b01")?;
+            // Step 1: a record to archive; park the monitor and the shutdown; the checkpoint parks before its head CAS.
+            answered(&port, put_vector(TAIL, &TAIL_VECTOR), 204, None, epoch)?;
+            let before = listing(fixture)?;
+            let parked = control.arm(BarrierPoint::BeforeHeadCas, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            // Rule 6: everything up to the monitor's unpark, B's start included, fits the control timeout (30 s).
+            let bound = soon(25);
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            control.archive_trigger(soon(15))?;
+            control.wait_arrival(&parked, soon(30))?;
+            // Step 2: uploaded and authorized, and no head moved. Transfer: exactly T(H_A).
+            let listed = listing(fixture)?;
+            let data = fixture.containers().data().to_owned();
+            let uploaded: Vec<&String> = listed.keys().filter(|key| key.0 == data && !before.contains_key(*key)).map(|key| &key.1).collect();
+            assert!(!uploaded.is_empty(), "the checkpoint uploaded its objects");
+            let current = fixture.show("show-parked", &files)?;
+            assert_eq!(current, s_a, "still S_A(E,H_A): the head CAS is not sent yet");
+            let transfer = control.prepare_transfer(&current)?;
+            let t = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &t), Ok(()));
+            assert_eq!(t, transferred_to(&current, &h_a, &t), "T(H_A)");
+            // Step 3: released, the head write loses its compare-and-swap, and the archive's latch fences A.
+            control.release(&parked, soon(30))?;
+            let fenced = fenced_by_the_transfer(&a, epoch)?;
+            let failed = a.wait_event(soon(15), "cloud_backup_archive_failed", |_| true)?;
+            assert_eq!(failed.fields["code"].as_str(), Some("writer_authority_unavailable"), "{}", failed.fields);
+            assert!(fenced.seq < failed.seq, "the fence precedes the checkpoint's failure");
+            // Before B, exactly T(H_A), revision and ETag included; every object listed stays.
+            assert_eq!(fixture.show("show-released", &files)?, t, "exactly T(H_A): the lost head write moved nothing");
+            nothing_deleted(fixture, &listed, "B01")?;
+            // Step 4: the shutdown waits parked while A refuses every route.
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            refuses_every_route(&port, epoch)?;
+            // Step 5: B at E+1 from H_A, on its own root, while A is parked: S_B(E+1, H_B; H_A),
+            // without A's unarchived record (the accepted tail loss).
+            let b = fixture.start_successor("writer-b", &files, "b", &t, &seeded_probes(), bound)?;
+            assert_eq!((b.epoch, &b.base, b.head.epoch), (epoch + 1, &h_a, epoch + 1));
+            answered(&b.port, RequestSpec::get(&format!("/v1/vectors/{TAIL}")), 404, Some("not_found"), epoch + 1)?;
+            // After B, exactly S_B, and A still refuses every route.
+            assert_eq!(fixture.show("show-after-b", &files)?, b.record, "S_B(E+1, H_B; H_A)");
+            refuses_every_route(&port, epoch)?;
+            // Step 6: A exits 1; R_A stays with no Q_A, R_B is B's one attempt, and nothing is deleted.
+            control.unpark(ParkTask::Monitor)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            for (name, count) in [("writer_fenced", 1), ("cloud_backup_archive_failed", 1), ("writer_archive_position_unknown", 0)] {
+                assert_eq!(named_count(&events, name), count, "{name}");
+            }
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, [r_a], "R_A, and no startup Q invented");
+            assert_eq!(image_root::attempts(&b.files, &lineage, epoch + 1)?, std::slice::from_ref(&b.attempt), "R_B, and no Q_B");
+            nothing_deleted(fixture, &listed, "B01, after B")?;
+            Ok(())
+        });
+    }
+}
+
+/// B01's reverse ordering (S5's control-host T races, section 2), on the seeded base. A's
+/// checkpoint parks before its head CAS as in B01, and `show` then reads S_A(E,H_A): the
+/// observation a racing transfer would be conditioned on. Released before any transfer, the head
+/// CAS wins: the checkpoint is recorded, and `show` reads exactly S_A(E,H_A2), with H_A2 A's
+/// checkpoint at C0+1 in H_A's set, which holds A's record.
+///
+/// With `stale`, the transfer is conditioned on the parked S_A(E,H_A): A's control host observes
+/// S_A(E,H_A2) and refuses it `authority_mismatch`, with no CAS, so the record stays exactly
+/// S_A(E,H_A2). Unparked, the monitor rechecks and keeps A serving, and A stops cleanly. Without
+/// it, the transfer is conditioned on S_A(E,H_A2) and selects H_A2 as the base: exactly
+/// T(H_A2). The unparked monitor fences A (E, E+1), A refuses every route and exits 1, and B at
+/// E+1 restores H_A2 and reads A's record back. Either way R_A stays with no Q_A.
+fn b01_reverse(case: &str, stale: bool) {
+    run_case(case, |fixture| {
+        let SeededServing {
+            files,
+            lineage,
+            epoch,
+            a,
+            mut control,
+            port,
+            s_a,
+            h_a,
+            r_a,
+        } = seeded_serving(fixture, case)?;
+        let c0 = h_a.sequence;
+        answered(&port, put_vector(TAIL, &TAIL_VECTOR), 204, None, epoch)?;
+        let parked = control.arm(
+            BarrierPoint::BeforeHeadCas,
+            BarrierScope::Attempt,
+            NonZeroU32::MIN,
+        )?;
+        let monitor = control.park(ParkTask::Monitor, soon(15))?;
+        assert!(
+            monitor.entered.is_some(),
+            "the monitor waits at its park point: {monitor:?}"
+        );
+        let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+        assert_eq!(
+            shutdown.entered, None,
+            "the shutdown enters its park point only once A stops"
+        );
+        control.archive_trigger(soon(15))?;
+        control.wait_arrival(&parked, soon(30))?;
+        let raced = fixture.show("show-parked", &files)?;
+        assert_eq!(
+            raced, s_a,
+            "S_A(E,H_A): the observation a racing transfer takes"
+        );
+        // Released before any transfer, the head CAS wins: S_A(E,H_A2).
+        control.release(&parked, soon(30))?;
+        archived(&port, c0 + 1, epoch)?;
+        let moved = fixture.show("show-moved", &files)?;
+        let h_a2 = moved.head.clone().expect("H_A2");
+        assert_eq!(
+            (h_a2.epoch, h_a2.set_id.as_str(), h_a2.sequence),
+            (epoch, h_a.set_id.as_str(), c0 + 1),
+            "H_A2 is A's checkpoint at C0+1, in H_A's set"
+        );
+        let s_a2 = AuthorityView {
+            head: Some(h_a2.clone()),
+            revision: moved.revision.clone(),
+            etag: moved.etag.clone(),
+            ..s_a.clone()
+        };
+        assert_eq!(moved, s_a2, "S_A(E,H_A2)");
+        assert!(
+            moved.revision != s_a.revision && moved.etag != s_a.etag,
+            "the head CAS wrote the record"
+        );
+        if stale {
+            // The stale transfer: observed, refused, and never sent as a CAS.
+            let refused = control
+                .prepare_transfer(&raced)
+                .expect_err("a transfer conditioned on S_A(E,H_A) is refused");
+            assert_eq!(
+                (refused.kind(), refused.code()),
+                (Kind::Control, Some("authority_mismatch")),
+                "{refused}"
+            );
+            let observed = a.journal_event(soon(10), |event| event.event == "transfer_observed")?;
+            assert_eq!(
+                observed.detail["etag"].as_str(),
+                moved.etag.as_deref(),
+                "the control observed S_A(E,H_A2): {}",
+                observed.detail
+            );
+            assert_eq!(
+                fixture.show("show-refused", &files)?,
+                moved,
+                "exactly S_A(E,H_A2): nothing was written"
+            );
+            // Unparked, the monitor rechecks twice and keeps A serving; only then is the journal
+            // read whole, so a CAS, had one been sent, would be in it.
+            let cursor = control.journal_cursor();
+            control.unpark(ParkTask::Monitor)?;
+            control.monitor_rechecked(cursor, soon(15))?;
+            let transfer: Vec<String> = a
+                .journal_events()
+                .into_iter()
+                .filter(|event| event.event.starts_with("transfer_"))
+                .map(|event| event.event)
+                .collect();
+            assert_eq!(
+                transfer,
+                ["transfer_intent", "transfer_observed"],
+                "observed, with no CAS"
+            );
+            answered(&port, RequestSpec::get("/ready"), 200, None, epoch)?;
+            let get = answered(
+                &port,
+                RequestSpec::get(&format!("/v1/vectors/{TAIL}")),
+                200,
+                None,
+                epoch,
+            )?;
+            assert_eq!(
+                successor::check_record("A's record", &get, TAIL, &TAIL_VECTOR),
+                Ok(())
+            );
+            control.unpark(ParkTask::Shutdown)?;
+            let stopped = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
+            assert_eq!(named_count(&a.events_after_exit()?, "writer_fenced"), 0);
+        } else {
+            // The transfer from the new observation selects H_A2: exactly T(H_A2).
+            let transfer = control.prepare_transfer(&moved)?;
+            let t = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&moved, &transfer, &t), Ok(()));
+            assert_eq!(t, transferred_to(&moved, &h_a2, &t), "T(H_A2)");
+            control.unpark(ParkTask::Monitor)?;
+            fenced_by_the_transfer(&a, epoch)?;
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            refuses_every_route(&port, epoch)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            assert_eq!(named_count(&a.events_after_exit()?, "writer_fenced"), 1);
+            assert_eq!(
+                fixture.show("show-after-a", &files)?,
+                t,
+                "T(H_A2) until B claims"
+            );
+            // B's baseline restores H_A2, A's record included.
+            let b =
+                fixture.start_successor("writer-b", &files, "b", &t, &seeded_probes(), soon(60))?;
+            assert_eq!((b.epoch, &b.base), (epoch + 1, &h_a2));
+            let get = answered(
+                &b.port,
+                RequestSpec::get(&format!("/v1/vectors/{TAIL}")),
+                200,
+                None,
+                epoch + 1,
+            )?;
+            assert_eq!(
+                successor::check_record("B's read of A's record", &get, TAIL, &TAIL_VECTOR),
+                Ok(())
+            );
+            assert_eq!(
+                fixture.show("show-after-b", &files)?,
+                b.record,
+                "S_B(E+1, H_B; H_A2)"
+            );
+        }
+        assert_eq!(
+            image_root::attempts(&files, &lineage, epoch)?,
+            [r_a],
+            "R_A, and no Q_A"
+        );
+        Ok(())
+    });
+}
+
+s7_test! {
+    /// B01's reverse ordering, the transfer from the won head (see `b01_reverse`): exactly
+    /// T(H_A2), and B restores H_A2 with A's record.
+    fn b01_reverse_the_won_head_is_the_transferred_base() {
+        b01_reverse("b01-won", false);
+    }
+}
+
+s7_test! {
+    /// B01's reverse ordering, the stale transfer (see `b01_reverse`): refused
+    /// `authority_mismatch` with no CAS, and A keeps serving S_A(E,H_A2).
+    fn b01_reverse_a_stale_transfer_is_refused_without_a_cas() {
+        b01_reverse("b01-stale", true);
+    }
+}
+
+s7_test! {
+    /// B02, the final-check residual, on the seeded base (ruling 1). A serves at E=3 from its
+    /// worker's baseline H_A. With A's monitor and shutdown parked before the dispatch, a PUT of a
+    /// new record parks on its own request at `after-final-authority-check-before-ack@1`: A has
+    /// committed it locally and passed its last authority check and its local guard, and only the
+    /// acknowledgement remains. A transfer from A's control host takes the record to exactly
+    /// T(H_A), and B, on its own root, reaches S_B(E+1, H_B; H_A) while A holds the PUT, and
+    /// answers 404 for the record. Released without A rechecking first, A acknowledges the PUT 204
+    /// at E, after T: the explicitly permitted residual, not a zero-stale-ack test. The authority
+    /// stays exactly S_B, and B still answers 404. Once the monitor runs it fences A (E, E+1), and A
+    /// refuses every route and exits 1. R_A stays with no Q_A and R_B with no Q_B, and a scratch
+    /// copy of A's database holds the record as its only commit after C0. D6, A's classification
+    /// as an old owner, is INCOMPLETE.
+    fn b02_a_final_checked_put_may_ack_after_the_transfer() {
+        run_case("b02", |fixture| {
+            let SeededServing { files, lineage, epoch, a, mut control, port, s_a, h_a, r_a } = seeded_serving(fixture, "b02")?;
+            let c0 = h_a.sequence;
+            // Step 1: park the monitor and the shutdown before the dispatch.
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            // Rule 6: everything up to the monitor's unpark, B's start included, fits the control timeout (30 s).
+            let bound = soon(25);
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            // Step 2: the PUT parks once committed and finally checked, before its acknowledgement.
+            let request = port.next_request_id()?;
+            let parked = control.arm(BarrierPoint::AfterFinalAuthorityCheckBeforeAck, BarrierScope::Request(request), NonZeroU32::MIN)?;
+            let pending = port.begin_call(&put_vector(TAIL, &TAIL_VECTOR), soon(90))?;
+            control.wait_arrival(&parked, soon(30))?;
+            // Step 3: T(H_A), and B from H_A while A holds the PUT.
+            let current = fixture.show("show-parked", &files)?;
+            assert_eq!(current, s_a, "still S_A(E,H_A)");
+            let transfer = control.prepare_transfer(&current)?;
+            let t = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &t), Ok(()));
+            assert_eq!(t, transferred_to(&current, &h_a, &t), "T(H_A)");
+            let b = fixture.start_successor("writer-b", &files, "b", &t, &seeded_probes(), bound)?;
+            assert_eq!((b.epoch, &b.base, b.head.epoch), (epoch + 1, &h_a, epoch + 1));
+            let tail = || RequestSpec::get(&format!("/v1/vectors/{TAIL}"));
+            answered(&b.port, tail(), 404, Some("not_found"), epoch + 1)?;
+            // Step 4: released, the PUT is acknowledged 204 at E, after T: the permitted residual.
+            control.release(&parked, soon(30))?;
+            let acked = pending.finish(soon(30))?;
+            assert_eq!(successor::check_answer("the selected PUT", &acked, 204, None, epoch), Ok(()), "{acked:?}");
+            assert_eq!(fixture.show("show-acked", &files)?, b.record, "the authority stays exactly S_B(E+1, H_B; H_A)");
+            answered(&b.port, tail(), 404, Some("not_found"), epoch + 1)?;
+            // Step 5: once the monitor runs it fences A, which refuses every route and exits 1.
+            control.unpark(ParkTask::Monitor)?;
+            fenced_by_the_transfer(&a, epoch)?;
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            refuses_every_route(&port, epoch)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            assert_eq!(named_count(&a.events_after_exit()?, "writer_fenced"), 1);
+            // Step 6: R_A and R_B with no Q, and A's own file holds the record as its only commit after C0.
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, std::slice::from_ref(&r_a), "R_A, and no fabricated Q");
+            assert_eq!(image_root::attempts(&b.files, &lineage, epoch + 1)?, std::slice::from_ref(&b.attempt), "R_B, and no Q_B");
+            let copy = fixture.attempt_copy(&files, &r_a, "a.vlite")?;
+            assert_eq!(copy.revision(TAIL)?, Some(c0 + 1), "A's copy holds the record, at C0+1");
+            let log = copy.log_after(c0)?;
+            assert_eq!((log.base_sequence, log.last_sequence, log.head_sequence), (c0, c0 + 1, c0 + 1), "the record is the copy's only commit after C0");
+            assert_eq!(fixture.show("show-after-a", &files)?, b.record, "still S_B(E+1, H_B; H_A)");
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// B10, the private backup-state residual, on the seeded base (ruling 1). A serves at E=3 from
+    /// its worker's baseline H_A. With A's monitor and shutdown parked, an archive trigger starts a
+    /// cycle whose first status write, already past its local guard, parks before its atomic write
+    /// (`before-backup-state-write@1`) holding the runtime's state, so no status view is sent to A
+    /// while it waits (contract 5). A transfer from A's control host takes the record to exactly
+    /// T(H_A), and B, on its own root, reaches S_B(E+1, H_B; H_A) and ends its initial-base cycle;
+    /// B's state (hashed when present, section 2), its receipt and R_B are then read. Released,
+    /// A's already-authorized status write finishes, and the cycle's ownership check fences A (E,
+    /// E+1): the archive fails 503 `writer_authority_unavailable`, with no HTTP request involved.
+    /// Under A's root only A's own `backup-state` changed, its `state.json` included. A's next PUT
+    /// answers 503 `writer_authority_unavailable`. The authority stays exactly S_B; B's state,
+    /// present, its receipt and R_B are unchanged, and B still serves both seed records. A exits 1
+    /// once unparked, and R_A stays with no Q_A. D6, the retained open owner's classification, is
+    /// INCOMPLETE.
+    fn b10_a_late_backup_state_write_stays_private() {
+        run_case("b10", |fixture| {
+            let SeededServing { files, lineage, epoch, a, mut control, port, s_a, h_a, r_a } = seeded_serving(fixture, "b10")?;
+            let digest = |path: &Path| sha256_of(&std::fs::read(path).unwrap());
+            // Section 2: B's own state is hashed when present.
+            let when_present = |path: &Path| std::fs::read(path).ok().map(|bytes| sha256_of(&bytes));
+            let a_state = attempt_dir(&files, &lineage, epoch, &r_a.nonce).join("backup-state");
+            let a_state = a_state.strip_prefix(&files.image_root).unwrap().to_path_buf();
+            // Step 1: park the monitor and the shutdown; the cycle's first status write parks before its atomic write.
+            let parked = control.arm(BarrierPoint::BeforeBackupStateWrite, BarrierScope::Attempt, NonZeroU32::MIN)?;
+            let monitor = control.park(ParkTask::Monitor, soon(15))?;
+            // Rule 6: everything up to the monitor's unpark, B's start included, fits the control timeout (30 s).
+            let bound = soon(25);
+            assert!(monitor.entered.is_some(), "the monitor waits at its park point: {monitor:?}");
+            let shutdown = control.park(ParkTask::Shutdown, soon(15))?;
+            assert_eq!(shutdown.entered, None, "the shutdown enters its park point only once A stops");
+            control.archive_trigger(soon(15))?;
+            control.wait_arrival(&parked, soon(30))?;
+            let a_before = file_digests(&files.image_root);
+            // Step 2: T(H_A), and B from H_A, whose initial-base cycle ends (rule 13); then B's state, receipt and R_B.
+            let current = fixture.show("show-parked", &files)?;
+            assert_eq!(current, s_a, "still S_A(E,H_A)");
+            let transfer = control.prepare_transfer(&current)?;
+            let t = fixture.show("show-transferred", &files)?;
+            assert_eq!(bootstrap::check_transferred(&current, &transfer, &t), Ok(()));
+            assert_eq!(t, transferred_to(&current, &h_a, &t), "T(H_A)");
+            let b = fixture.start_successor("writer-b", &files, "b", &t, &seeded_probes(), bound)?;
+            assert_eq!((b.epoch, &b.base, b.head.epoch), (epoch + 1, &h_a, epoch + 1));
+            b.writer.wait_event(bound, "writer_archive_initial_base_published", |_| true)?;
+            let b_dir = attempt_dir(&b.files, &lineage, epoch + 1, &b.attempt.nonce);
+            let b_witnesses = (when_present(&b_dir.join("backup-state/state.json")), digest(&b_dir.join("receipt.json")));
+            // Step 3: released, A's write finishes, and the cycle's ownership check fences A.
+            control.release(&parked, soon(30))?;
+            let fenced = fenced_by_the_transfer(&a, epoch)?;
+            let failed = a.wait_event(soon(15), "cloud_backup_archive_failed", |_| true)?;
+            assert_eq!(failed.fields["code"].as_str(), Some("writer_authority_unavailable"), "{}", failed.fields);
+            assert!(fenced.seq < failed.seq, "the fence precedes the archive's failure");
+            control.wait_parked(ParkTask::Shutdown, soon(15))?;
+            // Under A's root only A's own backup-state changed, and its parked write finished.
+            let changed = changes(&a_before, &file_digests(&files.image_root));
+            assert!(changed.iter().all(|(name, _)| name.starts_with(&a_state)), "only A's backup-state changes: {changed:?}");
+            assert!(changed.contains(&(a_state.join("state.json"), "changed")), "A's status write finished: {changed:?}");
+            // Step 4: A's next PUT is refused after its ownership check; B is untouched.
+            answered(&port, put_vector(TAIL, &TAIL_VECTOR), 503, Some("writer_authority_unavailable"), epoch)?;
+            assert_eq!(fixture.show("show-released", &files)?, b.record, "exactly S_B(E+1, H_B; H_A)");
+            assert_eq!((when_present(&b_dir.join("backup-state/state.json")), digest(&b_dir.join("receipt.json"))), b_witnesses, "B's state and receipt");
+            assert!(b_witnesses.0.is_some(), "B's state was present once its initial-base cycle ended");
+            assert_eq!(image_root::attempts(&b.files, &lineage, epoch + 1)?, std::slice::from_ref(&b.attempt), "R_B, and no Q_B");
+            for (id, vector) in Seeded::records() {
+                let get = answered(&b.port, RequestSpec::get(&format!("/v1/vectors/{id}")), 200, None, epoch + 1)?;
+                assert_eq!(successor::check_record(&format!("B's seed record {id}"), &get, id, &vector), Ok(()));
+            }
+            // Step 5: A exits 1, and R_A stays with no Q_A.
+            control.unpark(ParkTask::Monitor)?;
+            control.unpark(ParkTask::Shutdown)?;
+            let status = a.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let events = a.events_after_exit()?;
+            for (name, count) in [("writer_fenced", 1), ("cloud_backup_archive_failed", 1)] {
+                assert_eq!(named_count(&events, name), count, "{name}");
+            }
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, [r_a], "R_A, and no Q_A");
+            Ok(())
+        });
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
@@ -6999,6 +7705,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 92);
+        assert_eq!(EXPECTED_TESTS.len(), 97);
     }
 }
