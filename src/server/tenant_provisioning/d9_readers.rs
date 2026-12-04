@@ -9,6 +9,8 @@
 // P1: the producer policy, authorize and the controls.
 
 // P2: runtime and capacity.
+pub(super) mod capacity;
+pub(super) mod runtime;
 
 // P3: the S7 result.
 

@@ -107,6 +107,25 @@ pub(in crate::server) fn generate(
     generate_with(record, measurement_line, Fixtures::Refuse)
 }
 
+/// What the probe measured free on the volume, from a manifest line
+/// [`generate`] accepts, with the same refusals (decision 41: D9's mode (a)
+/// admits the restore's peak on a fresh volume of this size).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server) struct MeasuredVolume {
+    pub available_bytes: u64,
+    pub available_inodes: u64,
+}
+
+pub(in crate::server) fn measured_volume(
+    measurement_line: &[u8],
+) -> Result<MeasuredVolume, &'static str> {
+    let volume = read_measurement(measurement_line)?.volume;
+    Ok(MeasuredVolume {
+        available_bytes: volume.available_bytes,
+        available_inodes: volume.available_inodes,
+    })
+}
+
 fn generate_with(
     record: &[u8],
     measurement_line: &[u8],
