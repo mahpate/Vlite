@@ -777,12 +777,14 @@ fn commit_residual(fixture: &mut Fixture, label: &str, barrier: BarrierPoint) ->
 }
 
 s7_test! {
-    /// A01, admission before the baseline, under its fallback until request 7: A's post-bind
-    /// worker parks before its first head (`after-claim-before-first-head@2`) while A listens.
-    /// Before any receipt every data route, `/ready`, and every wrong method or path near the
-    /// two exemptions answers 503 `writer_archive_not_ready` with epoch 2; only the status view,
-    /// the diagnostics and the manual run are admitted. The run publishes and confirms H_A at C0
-    /// with its first-head receipt; released, the worker takes its own baseline; then the data
+    /// A01, admission before the baseline: A's post-bind worker parks before its first head
+    /// (`after-claim-before-first-head@2`) while A listens. Before any receipt every data route,
+    /// `/ready`, and every wrong method or path near the two exemptions answers 503
+    /// `writer_archive_not_ready` with epoch 2; only the status view, the diagnostics and the
+    /// manual run are admitted. The run parks at its first head (`after-first-head-before-ready@1`):
+    /// H_A is the authority's head, yet beside the pending run (request 7) the data path and
+    /// `/ready` stay closed and no first-head receipt exists. Released, the run publishes the
+    /// receipt and confirms H_A at C0; released, the worker takes its own baseline; then the data
     /// path opens. A stops cleanly, having confirmed its baseline once, and nothing is deleted.
     fn a01_admission_before_baseline() {
         run_case("a01", |fixture| {
@@ -796,8 +798,10 @@ s7_test! {
             let mut control = a.wait_control(soon(30))?;
             control.go()?;
             let site = control.wait_attempt(&expected, soon(30))?;
-            // Step 1 (fallback): only the post-bind worker's park.
+            // Step 1: the post-bind worker's park and the run's first-head park, both acknowledged
+            // before `continue`.
             let worker = control.arm(BarrierPoint::AfterClaimBeforeFirstHead, BarrierScope::Attempt, NonZeroU32::new(2).unwrap())?;
+            let first_head = control.arm(BarrierPoint::AfterFirstHeadBeforeReady, BarrierScope::Attempt, NonZeroU32::MIN)?;
             control.continue_attempt()?;
             // Step 2: A listens while its worker is parked before the run slot.
             let port = a.wait_listening(soon(30))?;
@@ -835,18 +839,34 @@ s7_test! {
             for path in ["/health", "/metrics", "/v1/admin/serve-status"] {
                 probe(&port, RequestSpec::get(path), 200, None, epoch)?;
             }
-            // Steps 4 and 5 (fallback): the manual run, then its answer's oracles.
-            let run = probe(&port, RequestSpec::post_empty(RUN), 201, None, epoch)?.json()?;
+            // Step 4: the manual run parks at its first head, the only path to this attempt-site
+            // occurrence while the worker is parked; the step's probes go beside it (request 7).
+            let mut run = port.begin_call(&RequestSpec::post_empty(RUN), soon(60))?;
+            let arrival = control.wait_arrival(&first_head, soon(30))?;
+            run.arrived_at_exclusive_site(&arrival)?;
             let served = fixture.show("show-first-head", &files)?;
             let h_a = served.head.clone().expect("H_A");
-            assert_eq!(served, serving(&c_a, &h_a, &served), "S_A(2,H_A)");
+            assert_eq!(served, serving(&c_a, &h_a, &served), "S_A(2,H_A) while the run is parked");
             assert_eq!((h_a.epoch, h_a.sequence), (epoch, c0), "H_A is epoch 2's head at C0");
-            assert_eq!(run["set_id"].as_str(), Some(h_a.set_id.as_str()), "{run}");
-            let published = a.wait_event(soon(10), "writer_first_head_published", |_| true)?;
-            let confirmed = a.wait_event(soon(10), "writer_archive_baseline_confirmed", |_| true)?;
+            probe(&port, RequestSpec::get(&vector(ABSENT)), 503, Some("writer_archive_not_ready"), epoch)?;
+            probe(&port, RequestSpec::get("/ready"), 503, Some("writer_archive_not_ready"), epoch)?;
+            probe(&port, RequestSpec::get(STATUS), 200, None, epoch)?;
+            let receipt_name = first_head_name(&files, epoch);
+            let early = fixture.list_blobs(fixture.containers().coord(), &receipt_name)?;
+            assert!(early.is_empty(), "no first-head receipt while the run is parked: {early:?}");
+            let parked = a.event_cursor();
+            // Step 5: released, the run publishes the receipt, then confirms H_A at C0; neither
+            // event was kept while it was parked.
+            control.release(&first_head, soon(30))?;
+            let answered = run.finish(soon(30))?;
+            assert_eq!(answer(&answered), expect(201, None, epoch), "{answered:?}");
+            let body = answered.json()?;
+            assert_eq!(body["set_id"].as_str(), Some(h_a.set_id.as_str()), "{body}");
+            let published = a.wait_event_from(parked, soon(10), "writer_first_head_published", |_| true)?;
+            let confirmed = a.wait_event_from(parked, soon(10), "writer_archive_baseline_confirmed", |_| true)?;
             assert!(published.seq < confirmed.seq, "the receipt precedes the confirmation");
             assert_eq!(confirmed.fields["archived_sequence"].as_u64(), Some(c0), "{}", confirmed.fields);
-            let receipt = fixture.get_blob(fixture.containers().coord(), &first_head_name(&files, epoch))?;
+            let receipt = fixture.get_blob(fixture.containers().coord(), &receipt_name)?;
             let receipt: Value = serde_json::from_slice(&receipt.bytes).expect("the first-head receipt is JSON");
             let bound = (receipt["epoch"].as_u64(), receipt["attempt_nonce"].as_str(), receipt["head"]["set_id"].as_str(), receipt["head"]["sequence"].as_u64());
             assert_eq!(bound, (Some(epoch), Some(site.attempt.as_str()), Some(h_a.set_id.as_str()), Some(c0)), "{receipt}");
