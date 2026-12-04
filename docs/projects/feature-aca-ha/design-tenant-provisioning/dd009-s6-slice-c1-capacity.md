@@ -195,7 +195,7 @@ there is no Linux C cross toolchain. The coordinator must compile and run
 Linux capacity tests, including `native_walk_errors_are_never_counted_as_zero`,
 `replaced_lock_file_refuses_after_locking`, reincarnation, native filesystem
 and platform checks. LM6 (native `walk` errors replaced by zero usage) is
-Linux-only and **not run here**; the three-entry root with injected cap 2 must
+Linux-only and not run on the pool; replayed by S2 on Linux at HA a3e5861c and killed; the three-entry root with injected cap 2 must
 kill it in `native_walk_errors_are_never_counted_as_zero`. Default builds do
 not include the cap injection table or seam.
 
@@ -209,7 +209,7 @@ not include the cap injection table or seam.
 | F4 | R3 | Bounded ledger/volume reads, pre-write size refusal, compact fully released charges | `ledger_and_volume_reads_are_bounded_at_the_exact_limit`; `oversized_ledger_write_is_refused_before_any_file_is_written`; `full_release_compacts_but_partial_release_keeps_the_charge` | M8 and M9 killed |
 | F5 | R4 | Retain random ID generation; prove path reuse creates a new ID | `a_new_volume_at_the_same_path_has_a_new_random_id`; Linux additionally checks old handle refusal | M2 killed on Windows |
 | F6 | R5 | Valid capacity JSON padded to exactly 16 KiB and +1; u64 overflow in an otherwise valid document | `load_bounds_and_hashes_the_exact_regular_file`; `parser_rejects_unknown_duplicate_and_oversized_documents` | M1 killed |
-| F7 | R5 | Parameterized walk cap, pinned production 100,000, test/barrier native-path cap injection | `walk_cap_accepts_exactly_the_cap_including_root`; Linux `native_walk_errors_are_never_counted_as_zero` | M4 killed; LM6 not run, coordinator replays on Linux |
+| F7 | R5 | Parameterized walk cap, pinned production 100,000, test/barrier native-path cap injection | `walk_cap_accepts_exactly_the_cap_including_root`; Linux `native_walk_errors_are_never_counted_as_zero` | M4 killed; LM6 killed on Linux (HA a3e5861c: 36/0 pristine, 35/1 under LM6, only `native_walk_errors_are_never_counted_as_zero`) |
 | F8 | R6 | Recheck root identity after acquiring lock, including opening/initialization | Identity/reincarnation tests; Linux post-lock identity code not compiled here | No additional requested Windows mutant |
 | F9 | R6 | Compare locked fd's device/inode with lock pathname after locking | Linux `replaced_lock_file_refuses_after_locking` (not run here) | Linux validation deferred |
 | F10 | R8 | H covers ledger plus one temporary copy (2 MiB maximum); generator obligation under 24(d) | Operational requirement above | Documentation only |
