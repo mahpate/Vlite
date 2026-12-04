@@ -5541,8 +5541,9 @@ fn attempt_object(files: &fixture::AuthorityFiles, epoch: u64, leaf: &str) -> St
 
 /// Epoch `epoch`'s attempt objects in the authority store, split into the rest (full names) and
 /// its membership (decision 38: the names under `members/`, sorted). Every start registers its
-/// member there before its reservation, and publishes its central claim request there just
-/// before its claim's compare-and-swap, so a receipt is only ever among the rest.
+/// member there before its reservation, and publishes its capacity record and central claim
+/// request there just before its claim's compare-and-swap, so a receipt is only ever among the
+/// rest.
 fn epoch_objects(
     fixture: &Fixture,
     files: &fixture::AuthorityFiles,
@@ -5563,11 +5564,15 @@ fn epoch_objects(
     Ok((rest, names))
 }
 
-/// An epoch's membership names: `count` members, the central claim requests of the nonces
-/// `requested`, and the head.
+/// An epoch's membership names: `count` members, the capacity records and central claim
+/// requests of the nonces `requested` (decision 41 P2a: a start publishes its capacity record
+/// just before its claim request), and the head.
 fn membership_names(count: u64, requested: &[&str]) -> Vec<String> {
     let mut names: Vec<String> = (1..=count).map(|seq| format!("{seq:020}.json")).collect();
-    names.extend(requested.iter().map(|nonce| format!("{nonce}.claim.json")));
+    for nonce in requested {
+        names.push(format!("{nonce}.capacity.json"));
+        names.push(format!("{nonce}.claim.json"));
+    }
     names.push("head.json".to_owned());
     names.sort();
     names
