@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod contract_tests;
 mod inventory;
+// DD-009 E7 packet V: the production classification and round sources.
+pub(super) mod production;
 pub(super) mod records;
 #[cfg(test)]
 mod tests;
