@@ -464,6 +464,50 @@ This Windows worker compiles out `#[cfg(unix)]` cases, including the new
 T-F1d private-directory symlink case; the coordinator must run them on
 Linux. No live Azure/network qualification or WP-B4 integration was run.
 
+## WP-B1: S2 owner review of the CLI (`072828ee`, `a1670a92`)
+
+S2 reviewed the CLI half on `3387d833`: `seed_publication.rs`, its tests, and
+the `server_cli` usage test. The facade and verifier are unchanged.
+
+- Review 28357fb0 F2: an approved publication refuses every target refusal
+  that `connect` returns (code `invalid_target`) with exactly Amendment 1's
+  `invalid_target: the authority target could not be read consistently`.
+  Credential and store refusals keep their own codes, and `connect` and the
+  unapproved publication are unchanged. The test uses the real connector.
+- Approval refusals name the flag and the form it needs, never the value
+  given: `--tenant-id must be 32 lowercase hexadecimal characters`,
+  `--approve-no-readers must be absent-v1`, and `--tenant-id and
+  --approve-no-readers are required together`. All are `invalid_arguments`,
+  with the usage.
+- Command-level tests of the binding and the approved path:
+  - the exact target-file bytes are what the request's
+    `archive_target_sha256` hashes;
+  - the receipt is `/2` with the pair and `/1` without, and no
+    seed-origins object is written without the pair;
+  - a target rewritten, removed, or swapped and restored around the
+    connection refuses, and nothing is written.
+
+  The seed-only, missing-value and repeated-flag cases now assert their exact
+  refusals.
+- `a1670a92`: S2's binary test
+  `authority_usage_lists_exactly_the_flags_each_verb_accepts` now lists the
+  approval pair. It failed on `61eb9eee` and `3387d833`: pool lanes run
+  library tests only.
+- N4 needs no CLI change. A refusal leaves the staging directory empty, with
+  no `<seed-id>.seed-absent-v1/`.
+
+Evidence:
+- Mutants W1-W11 (Windows, single edits in isolated copies, each rebuilt):
+  all killed.
+- Linux lane on `072828ee`:
+  - fmt and clippy (all features): 0;
+  - library: 3777/0/10;
+  - writer authority and tenant provisioning with barriers: 1079/0;
+  - authority CLI: 7;
+  - `writer_authority_azurite` seed publication: 1/0;
+  - api_reference: 952.
+- `a1670a92`: `server_cli` 36/0, and 38/0 with barriers; clippy (all features) 0.
+
 ## Original S5 facade: test-first evidence
 
 First added the facade signature with `Err(failed())` and 11 in-memory tests,
