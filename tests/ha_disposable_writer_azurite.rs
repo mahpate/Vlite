@@ -35,7 +35,7 @@ use ha_disposable_writer::capability::{Capability, RunId};
 use ha_disposable_writer::capacity;
 use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
 use ha_disposable_writer::control::{
-    self, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
+    self, Arrival, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
 };
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
@@ -75,7 +75,9 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 76] = [
+const EXPECTED_TESTS: [&str; 80] = [
+    "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
+    "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
@@ -101,6 +103,7 @@ const EXPECTED_TESTS: [&str; 76] = [
     "control_token_authenticates_and_a_wrong_token_or_run_is_refused",
     "control_transfer_is_conditioned_one_shot_and_read_back",
     "data_port_calls_are_serialized_and_request_ids_tracked",
+    "data_port_calls_beside_a_pending_request_only_after_its_arrival",
     "data_port_requests_encode_each_method_with_and_without_a_json_body",
     "data_port_sends_every_method_with_a_json_body_or_none",
     "disposable_starts_take_their_roots_generated_capacity_file",
@@ -135,6 +138,7 @@ const EXPECTED_TESTS: [&str; 76] = [
     "refusal_before_announce_surfaces_through_the_client",
     "registered_tests_match_the_static_expectation",
     "row_refusals_match_the_servers_refusal_lines",
+    "scratch_copy_of_an_attempt_waits_for_every_writer_on_its_root",
     "secret_bearing_names_never_reach_diagnostics_or_stderr",
     "secret_scan_demonstrably_runs_and_finds_planted_secrets",
     "seed_publication_prints_its_staged_receipt_and_show_reads_it_back",
@@ -3706,6 +3710,47 @@ fn fake_server(
     (address, release, server)
 }
 
+/// A loopback fake writer for request 7. It reads the first connection's request and reports
+/// that arrival, answers each later connection at once, in order, and answers the first one
+/// last. It returns the request lines it read, the first one first.
+fn deferring_server(
+    first: Vec<u8>,
+    later: Vec<Vec<u8>>,
+) -> (
+    SocketAddr,
+    mpsc::Receiver<()>,
+    std::thread::JoinHandle<Vec<String>>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (arrived, arrival) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let request_line = |stream: &mut TcpStream| {
+            let mut head = Vec::new();
+            let mut chunk = [0; 4096];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk).unwrap() {
+                    0 => break,
+                    count => head.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let head = String::from_utf8(head).unwrap();
+            head.lines().next().unwrap_or_default().to_owned()
+        };
+        let (mut held, _) = listener.accept().unwrap();
+        let mut lines = vec![request_line(&mut held)];
+        let _ = arrived.send(());
+        for answer in later {
+            let (mut stream, _) = listener.accept().unwrap();
+            lines.push(request_line(&mut stream));
+            stream.write_all(&answer).unwrap();
+        }
+        let _ = held.write_all(&first);
+        lines
+    });
+    (address, arrival, server)
+}
+
 /// A 200 that carries exactly `body`, with `headers`.
 fn ok_with(headers: &str, body: &[u8]) -> Vec<u8> {
     let mut answer = format!(
@@ -3849,6 +3894,103 @@ s7_test! {
         let heads = server.join().unwrap();
         let lines: Vec<&str> = heads.iter().map(|head| head.lines().next().unwrap_or_default()).collect();
         assert_eq!(lines, ["HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1", "GET /health HTTP/1.1", "HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1"]);
+    }
+}
+
+s7_test! {
+    /// Request 7, against a fake writer that answers a held first call last. A call beside a
+    /// pending one is refused until an arrival shows that the pending call reached the writer:
+    /// a request-scoped arrival on its own predicted ID, or an arrival at the attempt's own
+    /// site that the row declares only that call can reach. An arrival of another request or
+    /// child, or at the other kind of site, is refused and leaves the port busy, and so is a
+    /// second one. Calls beside it then take the IDs after its own, a pending call beside it
+    /// still holds the port, and the first call must still answer with its own ID. Its answer
+    /// with another ID, a call beside it answering with its ID (a wrong exclusive claim), or
+    /// the call dropped unfinished refuses the port.
+    fn data_port_calls_beside_a_pending_request_only_after_its_arrival() {
+        let answer = |status: &str, id: &str| format!("HTTP/1.1 {status}\r\nx-request-id: {id}\r\ncontent-length: 0\r\n\r\n").into_bytes();
+        let at = |pid: u32, request: Option<&str>| {
+            let barrier = if request.is_some() { BarrierPoint::BeforeNewWriteAdmission } else { BarrierPoint::AfterFirstHeadBeforeReady };
+            Arrival::self_test(pid, barrier, request)
+        };
+        let run = RequestSpec::post_empty("/v1/admin/cloud-backup/run");
+        let ready = RequestSpec::get("/ready");
+        let busy = |port: &DataPort| {
+            let refused = port.call(&ready, soon(10)).unwrap_err();
+            assert!(refused.kind() == Kind::DataPort && refused.message().contains("is busy"), "{refused}");
+        };
+        // A request-scoped arrival on the pending call's own ID.
+        let later = vec![answer("200 OK", "4242-2"), answer("503 Service Unavailable", "4242-3"), answer("200 OK", "4242-4")];
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-1"), later);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        assert_eq!(pending.request_id(), "4242-1");
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        busy(&port);
+        for (wrong, why) in [
+            (at(4242, Some("4242-2")), "names request 4242-2, not this call's 4242-1"),
+            (at(4343, Some("4242-1")), "pid 4343's"),
+            (at(4242, None), "the attempt's own site"),
+        ] {
+            let refused = pending.arrived(&wrong).unwrap_err();
+            assert!(refused.kind() == Kind::DataPort && refused.message().contains(why), "{refused}");
+            busy(&port);
+        }
+        let refused = pending.arrived_at_exclusive_site(&at(4242, Some("4242-1"))).unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("arrived checks"), "{refused}");
+        busy(&port);
+        assert_eq!(port.next_request_id().unwrap(), "4242-1");
+        pending.arrived(&at(4242, Some("4242-1"))).unwrap();
+        assert_eq!(port.next_request_id().unwrap(), "4242-2");
+        let beside = port.call(&ready, soon(10)).unwrap();
+        assert_eq!((beside.status, beside.request_id.as_str(), beside.counter), (200, "4242-2", 2));
+        let again = pending.arrived(&at(4242, Some("4242-1"))).unwrap_err();
+        assert!(again.kind() == Kind::DataPort && again.message().contains("already shown"), "{again}");
+        let beside = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10)).unwrap();
+        assert_eq!((beside.status, beside.request_id.as_str(), beside.counter), (503, "4242-3", 3));
+        let health = port.begin_call(&RequestSpec::get("/health"), soon(20)).unwrap();
+        assert_eq!(health.request_id(), "4242-4");
+        let finished = pending.finish(soon(10)).unwrap();
+        assert_eq!((finished.status, finished.request_id.as_str(), finished.counter), (201, "4242-1", 1));
+        busy(&port);
+        let health = health.finish(soon(10)).unwrap();
+        assert_eq!((health.status, health.request_id.as_str(), health.counter), (200, "4242-4", 4));
+        assert_eq!(port.next_request_id().unwrap(), "4242-5");
+        let lines = server.join().unwrap();
+        assert_eq!(lines, ["POST /v1/admin/cloud-backup/run HTTP/1.1", "GET /ready HTTP/1.1", "GET /v1/vectors/1 HTTP/1.1", "GET /health HTTP/1.1"]);
+        // The pending call answers with another ID than its own.
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-3"), vec![answer("200 OK", "4242-2")]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        pending.arrived(&at(4242, Some("4242-1"))).unwrap();
+        assert_eq!(port.call(&ready, soon(10)).unwrap().counter, 2);
+        let refused = pending.finish(soon(10)).unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("4242-3 is not the expected counter 4242-1"), "{refused}");
+        assert!(port.next_request_id().is_err(), "the port is refused");
+        server.join().unwrap();
+        // A wrong exclusive claim: the call beside it answers with the pending call's ID.
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-2"), vec![answer("200 OK", "4242-1")]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        pending.arrived_at_exclusive_site(&at(4242, None)).unwrap();
+        let refused = port.call(&ready, soon(10)).unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("4242-1 is not the expected counter 4242-2"), "{refused}");
+        assert!(port.next_request_id().is_err(), "the port is refused");
+        let _ = pending.finish(soon(10));
+        server.join().unwrap();
+        // The pending call dropped unfinished after its arrival.
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-1"), vec![answer("200 OK", "4242-2")]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        pending.arrived(&at(4242, Some("4242-1"))).unwrap();
+        assert_eq!(port.call(&ready, soon(10)).unwrap().counter, 2);
+        drop(pending);
+        let refused = port.next_request_id().unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("dropped without finish"), "{refused}");
+        server.join().unwrap();
     }
 }
 
@@ -4678,6 +4820,8 @@ s7_test! {
             control.unpark(ParkTask::Shutdown)?;
             let status = a.wait_exit(soon(30))?;
             assert_eq!(status.code(), Some(1), "{status:?}");
+            // The reap does not wait for the stderr drain, which still holds A's last frames.
+            assert!(a.handle().drains_done(soon(10)), "A's journal is complete");
             let events = a.journal_events();
             let unpark = position(&events, shutdown.applied, |event| event.event == "command_received" && event.command == json!({"op": "unpark", "task": "shutdown"}));
             let completion = position(&events, waiting + 1, |event| event.event == "park_point_completed" && event.command == json!({"task": "shutdown"}));
@@ -4962,6 +5106,242 @@ s7_test! {
     }
 }
 
+s7_test! {
+    /// Request 12. A private copy of H1's database serves a legacy writer on an existing file,
+    /// with group commit, and the original stays byte for byte as H1 published it. The copy is
+    /// created new and owner-only; a taken or bad name, a directory, a link or a missing source
+    /// is refused, with nothing written. The writer passes no `--create-if-missing`, so a
+    /// missing file refuses its start, and nothing creates it.
+    fn a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates() {
+        run_case("private-copy", |fixture| {
+            let files = fixture.authority_files("copy")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let original = boot.seed.database();
+            let published = std::fs::read(&original).unwrap();
+            let copy = fixture.private_copy(&original, "h1.vlite")?;
+            let copies = fixture.root().join("copies");
+            assert_eq!(copy, copies.join("h1.vlite"));
+            assert_eq!(std::fs::read(&copy).unwrap(), published);
+            let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&copies), mode(&copy)), (0o700, 0o600));
+            let link = fixture.root().join("h1-link");
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            let long = "a".repeat(65);
+            let missing = copies.join("gone.vlite");
+            // `/proc/self/mem` is a regular file whose read at offset 0 fails (EIO): a copy that
+            // fails mid-way leaves nothing behind.
+            let unreadable = Path::new("/proc/self/mem");
+            let refusals = [
+                (original.as_path(), "h1.vlite", "File exists"),
+                (original.as_path(), "", "is not 1-64"),
+                (original.as_path(), ".h1", "is not 1-64"),
+                (original.as_path(), "-h1", "is not 1-64"),
+                (original.as_path(), "H1.vlite", "is not 1-64"),
+                (original.as_path(), "h1.Vlite", "is not 1-64"),
+                (original.as_path(), "h1/x", "is not 1-64"),
+                (original.as_path(), "..", "is not 1-64"),
+                (original.as_path(), long.as_str(), "is not 1-64"),
+                (files.dir.as_path(), "dir.vlite", "not a regular file"),
+                (link.as_path(), "link.vlite", "not a regular file"),
+                (missing.as_path(), "missing.vlite", "No such file"),
+                (unreadable, "mem.vlite", "copy into"),
+            ];
+            for (source, name, why) in refusals {
+                let refused = fixture.private_copy(source, name).expect_err(name);
+                assert!(refused.kind() == Kind::Fixture && refused.message().contains(why), "{name:?}: {refused}");
+            }
+            assert_eq!(entry_names(&copies), ["h1.vlite"], "a refused copy writes nothing");
+            assert_eq!(std::fs::read(&copy).unwrap(), published, "nor touches the taken one");
+            assert!(fixture.private_copy(&original, &"a".repeat(64))?.is_file(), "64 bytes is a name");
+            // A legacy writer on the existing copy, with group commit.
+            let spec = WriterSpec::legacy_existing(&copy).group_commit(8, 0);
+            let args: Vec<String> = spec.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args[0], copy.to_string_lossy());
+            assert!(!args.iter().any(|arg| arg == "--create-if-missing" || arg == "--create-format"), "{args:?}");
+            let group = ["--group-commit", "--group-commit-requests", "8", "--group-commit-delay-ms", "0"];
+            assert!(args.windows(5).any(|window| window == group), "{args:?}");
+            for pair in [["--serve-mode", "writer"], ["--durability", "full"], ["--bind", "127.0.0.1:0"]] {
+                assert!(args.windows(2).any(|window| window == pair), "{args:?}");
+            }
+            assert!(args.iter().any(|arg| arg == "--insecure-local"), "{args:?}");
+            let mut writer = fixture.spawn_writer("legacy-copy", spec)?;
+            let port = writer.wait_listening(soon(30))?;
+            let body = json!({"vector": [0.5, 1.0, -2.0], "payload_base64": "AAAAAAAAAAA="});
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/1", &body), soon(10))?;
+            assert_eq!(put.status, 204, "{put:?}");
+            let get = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((get.status, &get.json()?["vector"]), (200, &json!([0.5, 1.0, -2.0])), "{get:?}");
+            let termination = writer.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert!(matches!(termination, Termination::AfterTerm(_)), "{termination:?}");
+            assert!(std::fs::metadata(&copy).unwrap().len() > published.len() as u64, "the PUT grew the copy");
+            assert_eq!(std::fs::read(&original).unwrap(), published, "H1's file is unchanged");
+            // A missing database refuses the start, and nothing creates it.
+            let absent = copies.join("absent.vlite");
+            let refused = fixture.spawn_writer("legacy-absent", WriterSpec::legacy_existing(&absent))?;
+            let status = refused.wait_exit(soon(30))?;
+            assert!(!status.success() && !listening(&refused), "{status:?}");
+            refused.wait_event(soon(10), "startup_or_shutdown_failure", |_| true)?;
+            assert!(!absent.exists(), "the start created nothing");
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// Request 9. A scratch copy of an attempt's database waits for every child this fixture
+    /// started on the attempt's image root. While A runs, between two starts on its root that
+    /// refused, the copy is refused; so is a root no child used. A view that is not one of the
+    /// authority's attempts and a taken name are refused, with nothing copied. Once A has
+    /// exited, a writer still running on no image root does not hold the copy back. The copy
+    /// is `copies/<name>`, byte for byte A's file, and the library opens only the copy,
+    /// read-only: A's two PUTs are its only commits after C0, each cut of its log holds every
+    /// later commit, and reading changes no byte.
+    fn scratch_copy_of_an_attempt_waits_for_every_writer_on_its_root() {
+        run_case("scratch-copy", |fixture| {
+            let files = fixture.authority_files("scratch")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, lineage) = (boot.epoch(), boot.lineage().to_owned());
+            let copies = fixture.root().join("copies");
+            // Starts on A's root that refuse at the precheck, before A and while it runs.
+            let missing = files.dir.join("no-capacity.json");
+            let refused_start = |fixture: &mut Fixture, label: &str| -> HarnessResult<()> {
+                let start = fixture.spawn_writer(label, files.disposable().capacity_file(&missing))?;
+                let status = start.wait_exit(soon(30))?;
+                assert!(!status.success() && !listening(&start), "{label}: {status:?}");
+                Ok(())
+            };
+            refused_start(fixture, "writer-early")?;
+            assert!(!files.image_root.exists(), "a start refused at the precheck creates no root");
+            let mut a = fixture.spawn_writer("writer-a", files.disposable())?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let c0 = fixture.show("show-served", &files)?.head.expect("H_A").sequence;
+            refused_start(fixture, "writer-late")?;
+            let attempts = image_root::attempts(&files, &lineage, epoch)?;
+            let [attempt] = attempts.as_slice() else { panic!("exactly A's attempt: {attempts:#?}") };
+            assert!(matches!(attempt.outcome, AttemptOutcome::Claimed(_)), "R_A while A runs: {attempt:#?}");
+            let running = fixture.attempt_copy(&files, attempt, "a.vlite").expect_err("A runs");
+            assert!(running.kind() == Kind::Fixture && running.message().contains("still runs"), "{running}");
+            assert!(!copies.exists(), "a refused copy creates nothing");
+            // A's two PUTs, then A stops.
+            for (id, vector) in [(1, [0.5, 1.0, -2.0]), (2, [1.5, -0.25, 4.0])] {
+                let body = json!({"vector": vector, "payload_base64": "AAAAAAAAAAA="});
+                let put = port.call(&RequestSpec::put_json(&format!("/v1/vectors/{id}"), &body), soon(10))?;
+                assert_eq!(put.status, 204, "{put:?}");
+            }
+            let termination = a.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert!(matches!(termination, Termination::AfterTerm(_)), "{termination:?}");
+            // A writer on no image root keeps running, and does not hold the copy back.
+            let mut other = fixture.spawn_writer("writer-other", legacy(fixture, "other"))?;
+            other.wait_listening(soon(30))?;
+            // Views that are not one of the authority's attempts, and a root no child used.
+            let unused = files.writer_root("z")?;
+            let view = |change: &dyn Fn(&mut AttemptView)| {
+                let mut view = attempt.clone();
+                change(&mut view);
+                view
+            };
+            let forged = [
+                (view(&|view| view.scope_id = "s7-other".into()), &files, Kind::Fixture, "not of these files' authority"),
+                (view(&|view| view.installation_id = "0123456789abcdef".into()), &files, Kind::Fixture, "not of these files' authority"),
+                (view(&|view| view.nonce = format!("../{}", &view.nonce[3..])), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce = format!("{}F", &view.nonce[..31])), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce.truncate(31)), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce.push('0')), &files, Kind::Fixture, "32 lowercase hex"),
+                (view(&|view| view.nonce = "0".repeat(32)), &files, Kind::Protocol, "offline attempt reader refused"),
+                (view(&|view| view.epoch += 1), &files, Kind::Protocol, "offline attempt reader refused"),
+                (view(&|view| view.lineage = "0".repeat(16)), &files, Kind::Protocol, "offline attempt reader refused"),
+                (attempt.clone(), &unused, Kind::Fixture, "no child of this fixture used"),
+            ];
+            for (forged, files, kind, why) in &forged {
+                let refused = fixture.attempt_copy(files, forged, "forged.vlite").expect_err(why);
+                assert!(refused.kind() == *kind && refused.message().contains(why), "{forged:?}: {refused}");
+            }
+            assert!(!copies.exists(), "a refused copy creates nothing");
+            // The copy: A's file byte for byte, opened read-only.
+            let scratch = fixture.attempt_copy(&files, attempt, "a.vlite")?;
+            let (original, _) = image_root::attempt_database(&files, attempt)?;
+            assert!(original.starts_with(&files.image_root) && original.ends_with("database.vlite"), "{original:?}");
+            assert_eq!(scratch.path(), copies.join("a.vlite"));
+            let bytes = std::fs::read(&original).unwrap();
+            assert_eq!(std::fs::read(scratch.path()).unwrap(), bytes, "the copy is A's file");
+            let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&copies), mode(scratch.path())), (0o700, 0o600));
+            assert!(scratch.database().is_read_only());
+            assert_eq!(scratch.attempt(), attempt, "A's exit left its attempt as it was");
+            // A's two PUTs are its only commits after C0, and every one is in the log's cut.
+            assert_eq!(scratch.sequence()?, c0 + 2);
+            assert_eq!((scratch.revision(1)?, scratch.revision(2)?), (Some(c0 + 1), Some(c0 + 2)));
+            assert_eq!(scratch.record(1)?.map(|record| record.vector), Some(vec![0.5, 1.0, -2.0]));
+            assert_eq!(scratch.record(2)?.map(|record| record.vector), Some(vec![1.5, -0.25, 4.0]));
+            assert_eq!((scratch.record(3)?, scratch.revision(3)?), (None, None));
+            let cut = |after: u64| -> HarnessResult<(u64, u64, u64, bool)> {
+                let log = scratch.log_after(after)?;
+                Ok((log.base_sequence, log.last_sequence, log.head_sequence, log.frames.is_empty()))
+            };
+            assert_eq!(cut(c0)?, (c0, c0 + 2, c0 + 2, false), "the log after C0");
+            assert_eq!(cut(c0 + 1)?, (c0 + 1, c0 + 2, c0 + 2, false), "the log after C0+1");
+            assert_eq!(cut(c0 + 2)?, (c0 + 2, c0 + 2, c0 + 2, true), "nothing after C0+2");
+            // A taken name copies nothing more.
+            let taken = fixture.attempt_copy(&files, attempt, "a.vlite").expect_err("taken");
+            assert!(taken.kind() == Kind::Fixture && taken.message().contains("File exists"), "{taken}");
+            assert_eq!(entry_names(&copies), ["a.vlite"]);
+            drop(scratch);
+            assert_eq!(std::fs::read(copies.join("a.vlite")).unwrap(), bytes, "reading changed no byte");
+            assert_eq!(std::fs::read(&original).unwrap(), bytes, "and A's file is as A left it");
+            other.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            Ok(())
+        });
+    }
+}
+
+s7_test! {
+    /// Request 7 against the real binary. A's PUT, paused at `before-new-write-admission` on its
+    /// own request ID, holds the data port until the barrier's arrival is shown for it. Then
+    /// `GET /ready` and a `GET` of the PUT's ID pass beside it, with the IDs after its own, and
+    /// the ID is still absent: the PUT is not admitted yet. Released, the PUT answers 204 with
+    /// its own predicted ID, and the record is there.
+    fn a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id() {
+        run_case("beside", |fixture| {
+            let files = fixture.authority_files("beside")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+            let capability = fixture.capability("beside")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let id = port.next_request_id()?;
+            let n: u64 = id.rsplit_once('-').and_then(|(_, counter)| counter.parse().ok()).expect("<pid>-<counter>");
+            let armed = control.arm(BarrierPoint::BeforeNewWriteAdmission, BarrierScope::Request(id.clone()), NonZeroU32::MIN)?;
+            let body = json!({"vector": [0.5, 1.0, -2.0], "payload_base64": "AAAAAAAAAAA="});
+            let mut put = port.begin_call(&RequestSpec::put_json("/v1/vectors/1", &body), soon(60))?;
+            assert_eq!(put.request_id(), id);
+            let arrival = control.wait_arrival(&armed, soon(30))?;
+            assert_eq!((arrival.pid(), arrival.barrier(), arrival.request()), (a.pid(), BarrierPoint::BeforeNewWriteAdmission, Some(id.as_str())));
+            let busy = port.call(&RequestSpec::get("/ready"), soon(10)).expect_err("the PUT holds the port");
+            assert!(busy.kind() == Kind::DataPort && busy.message().contains("is busy"), "{busy}");
+            put.arrived(&arrival)?;
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.counter), (200, n + 1), "{ready:?}");
+            let absent = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((absent.status, absent.counter, error_code(&absent).as_deref()), (404, n + 2, Some("not_found")), "{absent:?}");
+            control.release(&armed, soon(30))?;
+            let answer = put.finish(soon(30))?;
+            assert_eq!((answer.status, answer.request_id.as_str(), answer.counter), (204, id.as_str(), n), "{answer:?}");
+            let got = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((got.status, got.counter, &got.json()?["vector"]), (200, n + 3, &json!([0.5, 1.0, -2.0])), "{got:?}");
+            assert_eq!(port.next_request_id()?, format!("{}-{}", a.pid(), n + 4));
+            Ok(())
+        });
+    }
+}
+
 // Scenario rows (section 2). Each lands only once its D0-D8 dependencies
 // have landed (decision 22(g)).
 
@@ -5079,6 +5459,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 76);
+        assert_eq!(EXPECTED_TESTS.len(), 80);
     }
 }

@@ -3,15 +3,19 @@
 DD-009 S8 Azure transport (coordinator decisions 20(e) and 21, gaps G9 and G10).
 
 The harness asks for Inventory, GetExact(id), CreateExact(id, body), DeleteExact(id) and
-PrincipalAssignments(principalId). New-VLiteS8ArmTransport maps them to ARM requests through an injected
-Send(method, path, body, headers) that returns @{ StatusCode = <int>; Body = <string>; Headers = <map> }, so the suites run
+PrincipalAssignments(principalId), plus the driver step requests (item 5): StartJob(id),
+ListExecutions(id), GetExecution(id, name), WaitExecution(id, name, deadline) and EnvironmentUsages.
+New-VLiteS8ArmTransport maps them to ARM requests through an injected Send(method, path, body,
+headers) that returns @{ StatusCode = <int>; Body = <string>; Headers = <map> }, so the suites run
 it against a fake and never reach Azure. The live Send (New-VLiteS8ArmSender) follows the
 repository's existing way (secret-projection-collection.ps1): an Azure CLI token for the explicit
 S8 subscription, then bounded HttpClient requests to management.azure.com. Request bodies, and
 any secret values in them, stay in memory: they never reach a command line or a file.
 
 Every path is under the S8 subscription; PUT and DELETE only reach the exact plan-owned IDs the
-transport was built with, never an original or the reused environment. Inventory follows
+transport was built with, never an original or the reused environment. The one POST is Jobs_Start
+on an owned job, with no body, so the job runs its own admitted template; its executions are read
+only on owned jobs. EnvironmentUsages reads only the reused environment's usages list. Inventory follows
 decision 20(e):
 - resources: every resource in the group (the seven originals at baseline);
 - groups: the target group plus every ME_ group in the subscription;
@@ -53,6 +57,10 @@ $script:VLiteS8ArmRouteApi = '2026-07-01'
 $script:VLiteS8ArmAbsentCodes = @('ResourceNotFound', 'ParentResourceNotFound', 'ContainerNotFound', 'RoleAssignmentNotFound')
 $script:VLiteS8ArmMaxPages = 50
 $script:VLiteS8ArmMaxBytes = 16MB
+# Job executions (Jobs API 2024-03-01): ACA names one <job>-<suffix>; JobExecution's status enum.
+$script:VLiteS8ArmExecutionPattern = '\A[A-Za-z0-9_.()-]{1,128}\z'
+$script:VLiteS8ArmExecutionStatuses = @('Running', 'Processing', 'Stopped', 'Degraded', 'Failed', 'Unknown', 'Succeeded')
+$script:VLiteS8ArmExecutionEnded = @('Succeeded', 'Failed', 'Stopped')
 
 function Get-VLiteS8ArmType([string]$Id) {
     $root = [regex]::Escape($script:VLiteS8Root)
@@ -78,10 +86,35 @@ function Get-VLiteS8ArmExactPath([string]$Id) {
     return "$($Id)?api-version=$($script:VLiteS8ArmApi[(Get-VLiteS8ArmType $Id)])"
 }
 
+function ConvertTo-VLiteS8PercentEncoded([string]$Value) {
+    # RFC 3986: every UTF-8 byte outside the unreserved set becomes %XX (uppercase hex). .NET Framework's
+    # EscapeDataString leaves ( ) ' ! * unescaped where .NET's escapes them, so a request must not use it:
+    # the same request has to be the same bytes under Windows PowerShell 5.1 and PowerShell 7.
+    $builder = [Text.StringBuilder]::new()
+    foreach ($byte in [Text.Encoding]::UTF8.GetBytes($Value)) {
+        if (($byte -ge 0x30 -and $byte -le 0x39) -or ($byte -ge 0x41 -and $byte -le 0x5A) -or ($byte -ge 0x61 -and $byte -le 0x7A) -or
+            $byte -in 0x2D, 0x2E, 0x5F, 0x7E) {
+            $null = $builder.Append([char]$byte)
+        } else { $null = $builder.Append('%').Append($byte.ToString('X2')) }
+    }
+    return $builder.ToString()
+}
+
 function Get-VLiteS8PrincipalAssignmentsPath([string]$PrincipalId) {
     if ($PrincipalId -cnotmatch '\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z') { throw 'invalid run principal GUID' }
     return "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&%24filter=" +
-        [Uri]::EscapeDataString("principalId eq '$PrincipalId'")
+        (ConvertTo-VLiteS8PercentEncoded "principalId eq '$PrincipalId'")
+}
+
+function Get-VLiteS8ArmJobPath([string]$Id, [string]$Suffix) {
+    # A job's start, its executions list or one execution, shared with the planned command list.
+    if ((Get-VLiteS8ArmType $Id) -cne 'Microsoft.App/jobs') { throw 'not an exact S8 job ID' }
+    return "$Id/$($Suffix)?api-version=$($script:VLiteS8ArmApi['Microsoft.App/jobs'])"
+}
+
+function Get-VLiteS8ArmUsagesPath {
+    # ManagedEnvironmentUsages_List on the reused environment.
+    return "$($script:VLiteS8EnvironmentId)/usages?api-version=$($script:VLiteS8ArmApi['Microsoft.App/managedEnvironments'])"
 }
 
 function Get-VLiteS8ArmListPaths {
@@ -118,7 +151,10 @@ function Get-VLiteS8ArmErrorCode([string]$Body) {
 }
 
 function Invoke-VLiteS8Arm($State, [string]$Method, [string]$Path, [string]$Body, $Headers = @{}) {
-    if ($Method -cnotin @('GET', 'PUT', 'DELETE')) { throw 'unsupported ARM method' }
+    if ($Method -cnotin @('GET', 'PUT', 'DELETE', 'POST')) { throw 'unsupported ARM method' }
+    if ($Method -ceq 'POST' -and $Path -cnotmatch '/providers/Microsoft\.App/jobs/[a-z0-9-]{2,32}/start\?api-version=\d{4}-\d{2}-\d{2}\z') {
+        throw 'unsupported ARM method: a POST only starts a job'
+    }
     if (-not $Path.StartsWith("/subscriptions/$script:VLiteS8Subscription/", [StringComparison]::Ordinal) -or
         $Path -match '[\s#\\]') { throw 'ARM path outside the S8 subscription' }
     if ($Method -cne 'GET' -and -not $Path.StartsWith("$script:VLiteS8Root/providers/", [StringComparison]::Ordinal)) {
@@ -158,7 +194,8 @@ function Read-VLiteS8ArmDocument($Response, [string]$Label) {
     return $document[0]
 }
 
-function Get-VLiteS8ArmList($State, [string]$Path) {
+function Get-VLiteS8ArmList($State, [string]$Path, [string]$Key = 'id') {
+    # Key is the field every item must carry as a string: an ID, an execution's name, or none (usages).
     $items = [Collections.Generic.List[object]]::new()
     $next = $Path
     for ($page = 0; $null -ne $next; $page++) {
@@ -170,7 +207,7 @@ function Get-VLiteS8ArmList($State, [string]$Path) {
         $document = Read-VLiteS8ArmDocument $response 'list'
         if (-not $document.Contains('value') -or $document.value -isnot [array]) { throw 'malformed ARM list page' }
         foreach ($item in $document.value) {
-            if ($item -isnot [Collections.IDictionary] -or $item.id -isnot [string]) { throw 'malformed ARM list item' }
+            if ($item -isnot [Collections.IDictionary] -or ($Key -and $item[$Key] -isnot [string])) { throw 'malformed ARM list item' }
             $items.Add($item)
         }
         $next = $null
@@ -368,7 +405,7 @@ function Get-VLiteS8ArmMarkers([string]$Type, $Document, $Tags) {
     return $markers
 }
 
-function Get-VLiteS8ArmExact($State, [string]$Id) {
+function Get-VLiteS8ArmExact($State, [string]$Id, [switch]$WithDocument) {
     $type = Get-VLiteS8ArmType $Id
     $response = Invoke-VLiteS8Arm $State 'GET' (Get-VLiteS8ArmExactPath $Id) $null
     if ($response.StatusCode -eq 404) {
@@ -393,11 +430,25 @@ function Get-VLiteS8ArmExact($State, [string]$Id) {
     $etag = $document.etag
     if (-not $etag -and $response.Headers -is [Collections.IDictionary]) { $etag = $response.Headers['ETag'] }
     if ($null -ne $etag -and ($etag -isnot [string] -or $etag.Length -gt 1024 -or $etag -match '[\r\n]')) { throw 'malformed ARM ETag' }
-    return [ordered]@{ id = $Id; status = 'Present'; settled = $settled; provisioningState = $state
+    $readback = [ordered]@{ id = $Id; status = 'Present'; settled = $settled; provisioningState = $state
         etag = $etag; systemData = $document.systemData
         operationId = $markers.operationId; planSha256 = $markers.planSha256; bodySha256 = $markers.bodySha256; tags = $tags
         principalId = $properties.principalId; clientId = $properties.clientId
         roleDefinitionId = $properties.roleDefinitionId; scope = $properties.scope }
+    # The whole response document, for a caller that compares it with an admitted body.
+    if ($WithDocument) { $readback.document = $document }
+    return $readback
+}
+
+function Wait-VLiteS8ArmSettled($State, [string]$Id, [switch]$WithDocument) {
+    # An exact readback that waits out a create or delete still in progress: absent, or present and settled.
+    $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
+    for ($attempt = 0; $attempt -le $polls; $attempt++) {
+        $readback = Get-VLiteS8ArmExact $State $Id -WithDocument:$WithDocument
+        if ($readback.settled -eq $true) { return $readback }
+        if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
+    }
+    throw 'readback not settled before the deadline'
 }
 
 function Wait-VLiteS8ArmState($State, [string]$Id, [string]$Want) {
@@ -520,6 +571,90 @@ function Invoke-VLiteS8ArmDelete($State, [string]$Id, $Request) {
     return (Wait-VLiteS8ArmState $State $Id 'Absent')
 }
 
+function Assert-VLiteS8ArmJob($State, [string]$Id) {
+    if ((Get-VLiteS8ArmType $Id) -cne 'Microsoft.App/jobs' -or -not $State.Owned.Contains($Id)) {
+        throw 'a job execution request reaches only an exact plan-owned job'
+    }
+}
+
+function Get-VLiteS8ArmExecutionList($State, [string]$Id) {
+    # JobsExecutions_List: each execution's name and status, every page read.
+    Assert-VLiteS8ArmJob $State $Id
+    $executions = [Collections.Generic.List[object]]::new()
+    foreach ($item in (Get-VLiteS8ArmList $State (Get-VLiteS8ArmJobPath $Id 'executions') 'name')) {
+        $status = $null
+        if ($item.properties -is [Collections.IDictionary]) { $status = $item.properties.status }
+        if ($item.name -cnotmatch $script:VLiteS8ArmExecutionPattern -or $status -isnot [string] -or
+            $status -cnotin $script:VLiteS8ArmExecutionStatuses) { throw 'malformed ARM execution list item' }
+        $executions.Add([ordered]@{ name = $item.name; status = $status })
+    }
+    return ,$executions.ToArray()
+}
+
+function Invoke-VLiteS8ArmStart($State, [string]$Id) {
+    # Jobs_Start with no body: the job runs its own admitted template, never an override. A 200
+    # names the execution; a 202 carries only a Location, so the job's executions list finds it.
+    Assert-VLiteS8ArmJob $State $Id
+    $response = Invoke-VLiteS8Arm $State 'POST' (Get-VLiteS8ArmJobPath $Id 'start') $null
+    $name = $null
+    if ($response.StatusCode -eq 200) {
+        $document = Read-VLiteS8ArmDocument $response 'start'
+        if ($document.name -isnot [string] -or $document.name -cnotmatch $script:VLiteS8ArmExecutionPattern) { throw 'malformed ARM start body' }
+        $name = $document.name
+    } elseif ($response.StatusCode -ne 202) {
+        throw "StartJob failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)"
+    }
+    $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
+    for ($attempt = 0; $attempt -le $polls; $attempt++) {
+        $executions = Get-VLiteS8ArmExecutionList $State $Id
+        if ($executions.Count) { return [ordered]@{ name = $name; executions = $executions } }
+        if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
+    }
+    throw 'no execution appeared before the deadline'
+}
+
+function Get-VLiteS8ArmExecution($State, [string]$Id, [string]$Name) {
+    # One execution of an owned job: its status and the template it runs (JobExecution).
+    Assert-VLiteS8ArmJob $State $Id
+    if ($Name -cnotmatch $script:VLiteS8ArmExecutionPattern) { throw 'not an execution name' }
+    $response = Invoke-VLiteS8Arm $State 'GET' (Get-VLiteS8ArmJobPath $Id "executions/$Name") $null
+    if ($response.StatusCode -ne 200) { throw "GetExecution failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)" }
+    $document = Read-VLiteS8ArmDocument $response 'execution'
+    $properties = $document.properties
+    if ($document.name -cne $Name -or $document.id -isnot [string] -or $document.id -ine "$Id/executions/$Name" -or
+        $properties -isnot [Collections.IDictionary] -or $properties.status -isnot [string] -or
+        $properties.status -cnotin $script:VLiteS8ArmExecutionStatuses) { throw 'foreign or malformed execution readback' }
+    return [ordered]@{ name = $Name; status = $properties.status; startTime = $properties.startTime; endTime = $properties.endTime
+        template = $properties.template }
+}
+
+function Wait-VLiteS8ArmExecution($State, [string]$Id, [string]$Name, $DeadlineSeconds) {
+    # Polls one execution until it ends: Succeeded, Failed or Stopped.
+    if (($DeadlineSeconds -isnot [int] -and $DeadlineSeconds -isnot [long]) -or $DeadlineSeconds -lt 1 -or $DeadlineSeconds -gt 7200) {
+        throw 'an execution deadline is 1..7200 seconds'
+    }
+    $polls = [Math]::Max(1, [int][Math]::Ceiling($DeadlineSeconds / $State.PollSeconds))
+    for ($attempt = 0; $attempt -le $polls; $attempt++) {
+        $execution = Get-VLiteS8ArmExecution $State $Id $Name
+        if ($execution.status -cin $script:VLiteS8ArmExecutionEnded) { return $execution }
+        if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
+    }
+    throw 'the execution did not end before the deadline'
+}
+
+function Get-VLiteS8ArmUsages($State, [string]$EnvironmentId) {
+    # ManagedEnvironmentUsages_List: each quota's name, current value, limit and unit.
+    if ($EnvironmentId -cne $script:VLiteS8EnvironmentId) { throw 'usages are read only for the reused qual environment' }
+    $usages = [Collections.Generic.List[object]]::new()
+    foreach ($item in (Get-VLiteS8ArmList $State (Get-VLiteS8ArmUsagesPath) '')) {
+        $name = $null
+        if ($item.name -is [Collections.IDictionary]) { $name = $item.name.value }
+        if ($name -isnot [string]) { throw 'malformed ARM usage' }
+        $usages.Add([ordered]@{ name = $name; currentValue = $item.currentValue; limit = $item.limit; unit = $item.unit })
+    }
+    return ,$usages.ToArray()
+}
+
 function New-VLiteS8ArmTransport {
     # OwnedIds are the plan's exact resource and grant IDs: the only IDs PUT or DELETE may reach,
     # and, with the originals and both groups, the spellings readback IDs are mapped back to.
@@ -559,6 +694,7 @@ function New-VLiteS8ArmTransport {
         if ($Request.action -ceq 'GetExact') {
             # A journaled operation (URL and kind) settles before the exact GET. reconcile (S3) reports
             # a terminal failure as operationOutcome = Failed instead of refusing, so the GET decides.
+            # settle waits out a create or delete in progress; document adds the response document.
             $url = $Request.operationUrl
             $kind = $Request.operationKind
             if (-not $url -and $state.Operations.ContainsKey($Request.id)) {
@@ -569,14 +705,29 @@ function New-VLiteS8ArmTransport {
                 $outcome = Wait-VLiteS8ArmOperation $state $url $kind -AllowFailure:($Request.reconcile -eq $true)
                 $state.Operations.Remove($Request.id)
             }
-            $readback = Get-VLiteS8ArmExact $state $Request.id
+            if ($Request.settle -eq $true) { $readback = Wait-VLiteS8ArmSettled $state $Request.id -WithDocument:($Request.document -eq $true) }
+            else { $readback = Get-VLiteS8ArmExact $state $Request.id -WithDocument:($Request.document -eq $true) }
             if ($null -ne $outcome) { $readback.operationOutcome = $outcome }
             return $readback
         }
         if ($Request.action -ceq 'CreateExact') { return (Invoke-VLiteS8ArmCreate $state $Request.id $Request.body $Request) }
         if ($Request.action -ceq 'DeleteExact') { return (Invoke-VLiteS8ArmDelete $state $Request.id $Request) }
+        if ($Request.action -ceq 'StartJob') { return (Invoke-VLiteS8ArmStart $state $Request.id) }
+        if ($Request.action -ceq 'GetExecution') { return (Get-VLiteS8ArmExecution $state $Request.id $Request.name) }
+        if ($Request.action -ceq 'WaitExecution') {
+            return (Wait-VLiteS8ArmExecution $state $Request.id $Request.name $Request.deadlineSeconds)
+        }
+        # Lists are returned item by item, so a caller collects them with @().
+        if ($Request.action -ceq 'ListExecutions') { return (Get-VLiteS8ArmExecutionList $state $Request.id) }
+        if ($Request.action -ceq 'EnvironmentUsages') { return (Get-VLiteS8ArmUsages $state $Request.environmentId) }
         throw 'unsupported transport request'
     }.GetNewClosure()
+}
+
+function ConvertFrom-VLiteS8ArmBodyBytes([byte[]]$Bytes) {
+    # Strict UTF-8 (decision 36 amendment 1(f)): invalid bytes refuse instead of decoding to U+FFFD, so a
+    # body the C4 collector retains is the exact octets ARM sent. A BOM stays a U+FEFF character.
+    try { return [Text.UTF8Encoding]::new($false, $true).GetString($Bytes) } catch { throw 'ARM response is not valid UTF-8' }
 }
 
 function New-VLiteS8ArmSender {
@@ -584,7 +735,8 @@ function New-VLiteS8ArmSender {
     # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does.
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60)
     $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
-        MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue }
+        MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
+        Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes} }
     return {
         param([string]$Method, [string]$Path, [string]$Body, $Headers = @{})
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
@@ -605,6 +757,9 @@ function New-VLiteS8ArmSender {
             foreach ($key in $Headers.Keys) { $null = $request.Headers.TryAddWithoutValidation([string]$key, [string]$Headers[$key]) }
             if (-not [string]::IsNullOrEmpty($Body)) {
                 $request.Content = [Net.Http.StringContent]::new($Body, [Text.UTF8Encoding]::new($false), 'application/json')
+            } elseif ($Method -ceq 'POST') {
+                # A job start has no body; send Content-Length 0, as the Azure CLI's start does.
+                $request.Content = [Net.Http.ByteArrayContent]::new([byte[]]::new(0))
             }
             $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             try {
@@ -622,7 +777,7 @@ function New-VLiteS8ArmSender {
                     }
                     $responseHeaders = @{}
                     foreach ($header in $response.Headers) { $responseHeaders[$header.Key] = $header.Value -join ',' }
-                    return @{ StatusCode = [int]$response.StatusCode; Body = [Text.Encoding]::UTF8.GetString($memory.ToArray()); Headers = $responseHeaders }
+                    return @{ StatusCode = [int]$response.StatusCode; Body = (& $limits.Decode $memory.ToArray()); Headers = $responseHeaders }
                 } finally { $memory.Dispose(); $stream.Dispose() }
             } finally { $response.Dispose() }
         } finally { $client.Dispose(); $handler.Dispose() }

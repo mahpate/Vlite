@@ -12,16 +12,20 @@ DD-009 S8 exact command lists (coordinator decision 21 slice E3).
 - each local command with its exact arguments: the ARM token request, the image build's git and
   az acr commands, and gateway-keygen.
 Values that exist only at run time are placeholders: <repository>, <worktree> and <keygen-dir>, a
-grant's principal (read back from its identity) and the secret values only an app PUT carries
-(their names are listed). An s8-image-inputs manifest lists phase 1: the baseline, the run ACR's
+grant's principal (read back from its identity), the secret values only an app PUT carries
+(their names are listed) and a driver step's execution, <execution>. An s8-image-inputs manifest lists phase 1: the baseline, the run ACR's
 create and the image build. An s8-inputs manifest lists phase 2: keygen, the start check, the
-registry import, every create, then cleanup of the complete run and the postflight reads. A run
+environment's core quota, the registry import, every create, then cleanup of the complete run and the postflight reads. A run
 that stops earlier cleans up the subset it ledgered, in the same order. The scenario steps are
 not listed: -Mode Plan prints them as the scenario table (s8-scenarios.ps1), and they stay refused
-until the coordinator's go.
+until the coordinator's go. Get-VLiteS8DriverStepCommands lists one driver step (item 5): its
+job's conditional create with its operation polls, one start, the execution and job checks, the
+wait, then the job's conditional exact-ID delete with its operation polls, as the main path's;
+the driver slice prints it with the steps that run it.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
-subscription's group list, the reused environment's lists and the originals' projections. az runs
+subscription's group list, the reused environment's lists and the originals' projections. The
+one POST starts a driver step job, with no body, and only a step job's executions are read. az runs
 only for the S8 token and, in phase 1, the run ACR's build; git only for phase 1's checkout; the
 pinned tool only for gateway-keygen.
 The suites compare each list with the requests the fake ARM and the fake runners record.
@@ -30,6 +34,7 @@ The suites compare each list with the requests the fake ARM and the fake runners
 $script:VLiteS8RepositoryPlaceholder = '<repository>'
 $script:VLiteS8WorktreePlaceholder = '<worktree>'
 $script:VLiteS8KeygenPlaceholder = '<keygen-dir>'
+$script:VLiteS8ExecutionPlaceholder = '<execution>'
 
 function New-VLiteS8ArmCommand([string]$Phase, [string]$Step, [string]$Method, [string]$Path, [string]$Purpose, $Body) {
     $command = [ordered]@{ phase = $Phase; step = $Step; method = $Method; path = $Path; purpose = $Purpose }
@@ -89,6 +94,47 @@ function Get-VLiteS8CreateCommands([string]$Phase, $Plan, $Entry) {
         (Get-VLiteS8OperationCommand $Phase $operation),
         (New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'until-present'),
         (New-VLiteS8ArmCommand $Phase $operation 'GET' $path 'readback'))
+}
+
+function Get-VLiteS8DriverStepCommands($Plan, [string]$Step) {
+    # Invoke-VLiteS8DriverStep (item 5): its job's create (If-None-Match, the body named by its
+    # operation, its hash when it has no run-time values, the values' names and the injected secret
+    # names) with its operation polls when accepted, the start with no body, the executions list
+    # until the execution shows, the execution and the job after the start, the reads until the
+    # execution ends, the job after it, the list again, then the job's exact-ID delete (If-Match on
+    # the last ownership readback's ETag) with its operation polls, as the main path's creates and
+    # deletes. The execution's name exists only at run time.
+    $definition = Get-VLiteS8PlanStep $Plan $Step
+    $entry = Get-VLiteS8OwnedEntry $Plan "$script:VLiteS8Root/providers/Microsoft.App/jobs/$($definition.job)"
+    $operation = Get-VLiteS8OperationId $entry
+    $names = [string[]]@($definition.values.Keys)
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $sha256 = $null
+    if ($names.Count -eq 0) { $sha256 = Get-VLiteS8BodySha256 (Get-VLiteS8AppHashedBody $Plan $entry ([ordered]@{})) }
+    $body = [ordered]@{ operationId = $operation; sha256 = $sha256; values = $names
+        injectedSecrets = @(@($Plan.bodies.drv.properties.configuration.secrets) | ForEach-Object { [string]$_.name }) }
+    $path = Get-VLiteS8ArmExactPath $entry.id
+    $list = Get-VLiteS8ArmJobPath $entry.id 'executions'
+    $execution = Get-VLiteS8ArmJobPath $entry.id "executions/$script:VLiteS8ExecutionPlaceholder"
+    $put = New-VLiteS8ArmCommand 'step' $operation 'PUT' $path 'create' $body
+    $put.headers = @{ 'If-None-Match' = '*' }
+    $delete = New-VLiteS8ArmCommand 'step' $operation 'DELETE' $path 'delete'
+    $delete.headers = @{ 'If-Match' = '<last-ownership-readback-etag-if-returned>' }
+    return ,@((New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'absence'), $put,
+        (Get-VLiteS8OperationCommand 'step' $operation),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'until-present'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'readback'),
+        (New-VLiteS8ArmCommand 'step' $operation 'POST' (Get-VLiteS8ArmJobPath $entry.id 'start') 'start'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $list 'until-listed'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $execution 'execution'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'job-after-start'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $execution 'until-ended'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'job-after-execution'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $list 'executions'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'readback'), $delete,
+        (Get-VLiteS8OperationCommand 'step' $operation),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'until-absent'),
+        (New-VLiteS8ArmCommand 'step' $operation 'GET' $path 'absence'))
 }
 
 function Get-VLiteS8RunLedgerOrder($Plan) {
@@ -182,6 +228,7 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands = @(Get-VLiteS8TokenCommand 'run')
     $commands += Get-VLiteS8KeygenCommand $Plan
     $commands += Get-VLiteS8InventoryCommands 'run' 'start'
+    $commands += New-VLiteS8ArmCommand 'run' 'capacity' 'GET' (Get-VLiteS8ArmUsagesPath) 'list'
     $commands += @((Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'import'),
         (Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'readback'))
     foreach ($entry in @($entries | Select-Object -Skip 1)) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
@@ -225,6 +272,17 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
     if ($Plan.imports -is [Collections.IDictionary]) { $imported = @(@($Plan.imports.Keys) | ForEach-Object { Get-VLiteS8ArmExactPath $_ }) }
     $registryName = $Plan.image.registryId.Substring($Plan.image.registryId.LastIndexOf('/') + 1)
     $imagePhase = $Plan.phase -ceq 'image'
+    # Item 5: phase 2 reads the environment's usages, and each driver step job is started with no
+    # body and has its executions read.
+    $starts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if (-not $imagePhase) {
+        $null = $reads.Add((Get-VLiteS8ArmUsagesPath))
+        foreach ($entry in @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $null -ne $_.step })) {
+            $null = $starts.Add((Get-VLiteS8ArmJobPath $entry.id 'start'))
+            $null = $reads.Add((Get-VLiteS8ArmJobPath $entry.id 'executions'))
+            $null = $reads.Add((Get-VLiteS8ArmJobPath $entry.id "executions/$script:VLiteS8ExecutionPlaceholder"))
+        }
+    }
     foreach ($command in @($Commands)) {
         if ($command -isnot [Collections.IDictionary]) { throw 'command list entries must be commands' }
         $label = "$($command.method) $($command.path)$($command.file) $(@($command.arguments) -join ' ')".Trim()
@@ -249,6 +307,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
             'DELETE' {
                 if ($command.path -isnot [string] -or -not $owned.ContainsKey($command.path) -or $command.Contains('body')) {
                     throw "the command list deletes beyond the run's own resources: $label"
+                }
+            }
+            'POST' {
+                if ($command.path -isnot [string] -or -not $starts.Contains($command.path) -or $command.Contains('body')) {
+                    throw "the command list starts beyond the run's driver step jobs: $label"
                 }
             }
             'RUN' {

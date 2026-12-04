@@ -77,7 +77,17 @@ pub(in crate::server) fn seed_publish(input: &Publish<'_>) -> Result<PublishRece
         return Err(unsupported("encrypted seed publication is not supported"));
     }
     input.policy.check().map_err(internal)?;
+    super::no_readers_authorization::legacy_preflight(input)
+        .map_err(super::no_readers_authorization::api)?;
     let seed = seed(input.staging, input.seed_id, input.config, None)?;
+    publish_seed(input, &seed, true)
+}
+
+pub(super) fn publish_seed(
+    input: &Publish<'_>,
+    seed: &SeedReceipt,
+    legacy: bool,
+) -> Result<PublishReceipt, ApiError> {
     let lineage = cloud::lineage_hex(seed.lineage);
     let observed = match input.authority.read() {
         Ok(observed) => observed,
@@ -96,7 +106,7 @@ pub(in crate::server) fn seed_publish(input: &Publish<'_>) -> Result<PublishRece
     identity(input, &observed, &lineage)?;
     let record = &observed.record;
     if record.phase == Phase::Serving && record.head.is_some() && record.base.is_none() {
-        return recover(input, &seed, &observed);
+        return recover(input, seed, &observed, legacy);
     }
     // Seed review B1: a recovery base means a transfer froze a head, so a
     // writer claimed over it is that transfer's successor, not a seed
@@ -129,7 +139,7 @@ pub(in crate::server) fn seed_publish(input: &Publish<'_>) -> Result<PublishRece
             AuthorityError::Lost => claimed(),
             error => error.into(),
         })?;
-    let (ha, uploads) = baseline(input, &seed, &claim, &claimed, now)?;
+    let (ha, uploads) = baseline(input, seed, &claim, &claimed, now)?;
     let authorize = || {
         input
             .authority
@@ -143,7 +153,7 @@ pub(in crate::server) fn seed_publish(input: &Publish<'_>) -> Result<PublishRece
         .sets
         .publish_ha(input.authority, &claim, &ha, &uploads, now, &authorize)
         .map_err(ApiError::from)?;
-    recover(input, &seed, &committed)
+    recover(input, seed, &committed, legacy)
 }
 
 fn baseline(
@@ -228,6 +238,7 @@ fn recover(
     input: &Publish<'_>,
     seed: &SeedReceipt,
     expected: &Observed,
+    legacy: bool,
 ) -> Result<PublishReceipt, ApiError> {
     let (observed, _, ha) = input
         .sets
@@ -271,7 +282,9 @@ fn recover(
         epoch: record.epoch,
         head: head.clone(),
     };
-    write_receipt(input, &receipt)?;
+    if legacy {
+        write_receipt(input, &receipt)?;
+    }
     Ok(receipt)
 }
 

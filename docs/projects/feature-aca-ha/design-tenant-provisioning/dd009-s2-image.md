@@ -1429,3 +1429,19 @@ Single-edit mutants on `3756cd66`, a scratch commit whose `src/` is identical to
 - 19. On Linux, a `/proc` identity that cannot be read refuses the start (503). It is never recorded as `Unavailable`, which is reserved for platforms without one.
 - 20. The provenance is observed after the base check, not before the authority read, so S8-03's guarded exits stay part 1's.
 - 21. `child` (`a-<nonce>`) is fixed before the allocation, so it is in the registration, not the claim request. `operation_id` is `start-<nonce>`, derived from the nonce, with no new flag or input (amendment 1).
+
+## Validation (C2c, merged head `c3efa273` with HA `8c422bb1`)
+
+The lane ran on WSL Ubuntu 24.04 with stable 1.99.1, as root (euid 0, umask 0022), on the committed tree, extracted and touched:
+- `cargo fmt --all -- --check`: 0.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: 0.
+- `cargo test --locked --features server --lib --no-fail-fast`: 3756 passed, 0 failed, 10 ignored.
+- `--features "server ha-fault-barriers" --lib -- server::writer_authority server::image_quarantine server::cloud_backup server::backup_policy`: 465 passed, 0 failed, 2 ignored. This includes the C2c flow tests and the module's 11 unit tests.
+- `--test server_writer_authority_cli`: 7 passed. `--test server_cli`: 36 passed, and 38 with barriers.
+- `authority_bootstrap_azurite` (barriers, a private Azurite 3.38.0, `--ignored --test-threads=1`), three runs: 2 passed each.
+- `ha_disposable_writer_azurite` (S7a's harness, barriers, `--ignored --test-threads=1`): 74 passed, 0 failed. Every start in it that claims went through the binary's history registration and claim request on Linux, including the `/proc` identity.
+- `python tests/api_reference.py`: OK, 952 items.
+- `python tests/graph_build_boundary.py`, in a clean detached worktree of `c3efa273`: 10 tests OK.
+- S8-03's guard, `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 584 checks pass on pwsh 7.6.10 and on Windows PowerShell 5.1.
+
+The mutants above ran on `3756cd66`, whose `src/` is identical to `03c34349`'s and `c3efa273`'s.

@@ -1324,7 +1324,7 @@ pub(in crate::server) struct RestorePermit { /* private: attempt, epoch, base, p
 impl RestorePermit {
     /// Refuses `Unknown::Invalid` for an all-zero nonce, E = 0, a base that
     /// does not precede E, an empty reservation id, sample revision 0 or no
-    /// inode; and `Unknown::Capacity` for a peak below `plan.needed()`.
+    /// inode; and `Unknown::Capacity` for a peak below the plan's exact peak, or past `u64`.
     pub(in crate::server) fn new(attempt: AttemptNonce, epoch: u64, base: HeadRef,
         plan: RestorePlan, reservation: Reservation, destination: PathBuf) -> Evidence<Self>;
 }
@@ -1395,7 +1395,7 @@ impl Runtime {
    - After a successful restore, and before serving, C releases the whole restore reservation, whose bytes are then in U. On failure it stays charged (C1″ review, ruling 4).
    - `RestorePermit::new` binds the pre-claim attempt (A1): its nonce and E, never `AttemptIdentity`, which needs the claim's writer. After the claim, C builds the `AttemptWork` port on the same ledger handle, and its `attempt().attempt` equals the permit's nonce. It refuses:
      - `Unknown::Invalid` for an all-zero nonce, E = 0, a base whose epoch is not below E, an empty reservation id, sample revision 0, or no inode (A3);
-     - `Unknown::Capacity` for a reservation peak below `plan.needed()` (equality admitted).
+     - `Unknown::Capacity` for a reservation peak below the plan's exact peak, 2(D + S_seg) + B + 64 MiB (equality admitted), or for a plan whose exact peak exceeds `u64`, where `plan.needed()` saturates (review 852b99d6, below).
    - Before creating anything, `restore_permitted` checks:
      - the destination is an existing, real, empty directory;
      - the plan, re-derived from the base's metadata, equals the permit's exactly. The record must also name the base's manifest, and its database and bundle must have the plan's sizes;
@@ -1725,9 +1725,35 @@ impl Runtime {
       - with `server ha-fault-barriers`: 152 passed, 0 failed, 1 ignored. These include the three `flow::gate` tests (`an_attempt_occupied_at_the_continue_gate_is_refused_and_kept`, `a_download_write_injection_armed_at_the_continue_gate_is_consumed` and `a_replay_write_injection_armed_at_the_continue_gate_is_consumed`), S2's C1 tests (`only_a_typed_local_full_write_is_space_insufficient`, `a_store_error_that_only_mentions_a_full_volume_is_not_space_insufficient`, `storage_full_on_a_download_or_replay_write_quarantines_at_intent` and `the_replay_barrier_is_reached_once_per_archived_checkpoint`), B2's 17 tests and (f)'s golden;
       - with `server`: 150 passed, 0 failed, 1 ignored, again with B2's 17 tests and the golden.
 
+### Review 852b99d6: the permit's exact peak (2026-12-03)
+
+Pool review 852b99d6 of S2's C2d part 1 (report `reports/852b99d63ce14b00aa2608d0da0d6e2a/fa8c9ae9c341407ea342212cf798dae1.md`, commit `a75cd023`) tested a pre-existing gap in this slice's permit. S2 and the coordinator routed it to S3 as low-priority hardening.
+
+- **Finding.** `RestorePermit::new` compared the reserved peak with `RestorePlan::needed`, which saturates. A direct call with D = `u64::MAX`, S_seg = 1, B = 0 and a reserved peak of `u64::MAX` was admitted, although the exact peak, 2(D + S_seg) + B + 64 MiB = 36893488147486212096, exceeds `u64`. Production was already guarded earlier: S2's `CapacityFile::restore_peak` proves the same sum with checked arithmetic before any nonce or reservation, and that guard stays. So this is defense in depth.
+- **Change** (`cloud_backup/work.rs`). The permit computes the plan's exact peak with checked arithmetic (`exact_peak`: D + S_seg, doubled, plus B, plus the margin). It refuses `Unknown::Capacity` when that sum overflows or exceeds the reserved peak; equality is still admitted. A permit's plan therefore never saturates, so the later space checks of `Space::Permit`, which use `needed()`, see the exact value. `RestorePlan::needed` is unchanged.
+- **New test, `b2_a_restore_permit_refuses_a_peak_beyond_u64`** (`backup_policy_b2_tests.rs`). It is the review's `review_restore_permit_rejects_an_overflowing_peak`, adapted to B2's permit tests; it needs no fixture.
+  - A plan whose exact peak is exactly `u64::MAX` (D = (`u64::MAX` - margin - 1) / 2, S_seg 0, B 1) is admitted with a reserved peak of `u64::MAX`, and refused `Capacity` with one byte less.
+  - Five plans overflow, one at each step of the sum: the review's probe (D + S_seg), 2(D + S_seg), the bundle, the margin one byte past `u64::MAX`, and the margin with S_seg counted twice. For each, `needed()` saturates to `u64::MAX`, and the permit refuses `Capacity` with a reserved peak of `u64::MAX`.
+- **Red** on Windows, on the unchanged permit, selector `server::backup_policy::b2_tests::b2_a_restore_permit`: `test result: FAILED. 1 passed; 1 failed`. `b2_a_restore_permit_refuses_a_peak_beyond_u64`: `overflow at D + S_seg (the review's probe)`, `left: None`, `right: Some(Capacity)`.
+  - **Not failing-first:** the exact-`u64::MAX` admission and its one-byte-short refusal held before the change; the test failed at its first overflow.
+- **Green.** Selector `server::backup_policy::b2_tests::b2_a_restore_permit server::backup_policy::b2_tests::b2_restore`: 4 passed, 0 failed on Windows.
+- **Mutations**, on Linux (WSL, stable 1.99.1), through `mutate.py` in its own mirror and target dir; it restores every file and re-checks its SHA-256. Selector `server::backup_policy::b2_tests::b2_a_restore_permit` (2 tests). Both are killed.
+
+  | ID | Condition | Exact mutation | Result | Failing tests and message |
+  |---|---|---|---|---|
+  | P-a | The review's ask: the saturating compare restored | The `exact_peak` match became `if reservation.peak.additional_bytes < plan.needed() { return Err(Unknown::Capacity); }` | 1 passed, 1 failed | `b2_a_restore_permit_refuses_a_peak_beyond_u64`: `overflow at D + S_seg (the review's probe)`, `left: None` |
+  | P-b | The exact peak counts S_seg once | `checked_add(plan.segments)` moved after `checked_mul(2)` | 0 passed, 2 failed | `b2_a_restore_permit_binds_the_attempt_and_covers_the_plan`: the one-byte-short peak admitted (`left: None`); `b2_a_restore_permit_refuses_a_peak_beyond_u64`: `overflow at the margin, with S_seg counted twice`, `left: None` |
+
+  - P-b shows that the exact peak is pinned to `needed()` wherever neither overflows: B2's equality and one-byte-short cases fail as soon as the two formulas differ.
+- **Validation**, on this branch with HA `8c422bb1` (batch 35) merged, `64310be2`:
+  - `cargo fmt --check` passes on Windows. On Linux, `cargo +1.100.0 fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` exit 0.
+  - Full lib with `--features server`: 3656 passed, 0 failed, 10 ignored. With `--features "server ha-fault-barriers"`: 3704 passed, 0 failed, 10 ignored. Both include B2's permit tests, (f)'s legacy golden and the legacy selectors of design section 5.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged; nothing public changed.
+  - S3's rows on Linux: 13 of 13 (`dd009-s7-harness.md`, evidence ledger, run 7).
+
 ## S7 rows: A01, A02 and B04-B09 (coordinator row split, 2026-12-02)
 
-- **Design:** `dd009-s7-harness.md`, section "S7 rows (S3)". It is STATIC: no row code exists yet, because every row needs the E=1 to E=2 bootstrap (S2's `authority prepare-transfer` adapter, then S7a's helper). It gives each row's steps, exact oracles and watched effects, 37 mutants with the step each must fail, 14 requests to S7a, and three points for a ruling.
+- **Design:** `dd009-s7-harness.md`, section "S7 rows (S3)": each row's steps, exact oracles and watched effects, the mutants with the step each must fail, the requests to S7a, and the points for a ruling. **Status (2026-12-04):** A01 (in its full form), A02 and B04 to B09 are implemented in `tests/ha_disposable_writer_admission.rs` and green on Linux, with their mutants killed; that section's status and its evidence ledger are current. Every B starts through S7a's `start_successor` (request 13). A01's step 4 probes beside its pending run (request 7), and B07 to B09 read A's database through request 9's `attempt_copy`. The rest of this section is the record of 2026-12-02, before any row code existed.
 - **B04 needs a re-freeze.** The scenario table expects B04's A to bind after the transfer and fail its first archive. A disposable start installs its archive policy, which checks ownership, inside `configure_then_bind`, before the listener binds. So a transfer during the pre-bind park refuses the start: 503 `writer_authority_unavailable`, with no listener. The design pins that, and adds a post-bind test at `@2`, where the table's outcome does occur.
 - **S7a's answers (2026-12-02).** S7a accepted all 14 requests:
   - Three are amended: request 1 becomes `Fixture::bootstrap`; 9 gives a scratch database copy only after its writer has exited; and in 11 the policy has no installation field.
@@ -2188,6 +2214,44 @@ Pool review 9e5b16c8 of 31(c) at HA `d38a57d3` (report `reports/9e5b16c89bc1400e
     - `the_pre_bind_claim_barrier_parks_before_any_service_and_the_worker_passes_unarmed`
   - Not run here: the real binary's disposable writer has no port until S2's part 2 installs one in `admin.rs`. On this branch alone, it therefore refuses every archive step, its latch never opens, and the S7 Azurite targets fail (`ha_disposable_writer_azurite` and `ha_disposable_writer_admission`). They run in the ha-azurite job of the batch that carries both.
 
+## E7 lane A: S3's admission adapter under E5's driver (decision 34)
+
+**Status (2026-12-04): implemented on `mahpate-ha-s3-lane-a` (`4833d0ac`).** This is decision 34, from pool report `d63743b7` (section 4.3). The branch is the E7 lane base for S and V (`ebfcdf8d`: lane base `7faa55f1` with S2's C2c), with CR-A-1 merged (`4cf4fd2a`, `Landed::over`; S5 adopted it in `6d95ad81`). It changes one file, `src/server/failover_suffix/admission_adapter_tests.rs`, which item 0 registers; the file's scaffold test is replaced. Nothing changes in `writer_admission.rs`, in B2 or in startup.
+
+- **What the tests compose.**
+  - **A real world.** `cloud_recovery::tests::setup_ha_profiled(DisposableV1)` gives a disposable-v1 archive serving at E with head H. T moves its authority to E+1 over that store (`Landed::over`). The successor B claims E+1 and republishes H's objects as its first set at E+1, as `enrollment::tests::setup_strict_ha` does. B writes S2's canonical claim receipt, which binds T's revision, ETag and base. B's fence (`WriterFence::disposable`, whose `ClaimLinkage` binds generation 0) then confirms that set as its first head: its latch opens, and its admission record is published.
+  - **S's result.** E5's `StartupPort` returns the canonical `claim.json` as a `StartupBinding` with no first head. Packet S's `StartupAdapter` is still `unwired()` at `ebfcdf8d`, so the tests read that binding from `claim.json` themselves. When S's result is merged, its adapter replaces this stand-in, and no assertion changes.
+  - **The construction.** Lane I's `ProductionPorts` has no constructor until item 8, so `World::admission_port` stands in for it: `Adapter::new(sets, target, landed.record().clone(), 0)`. The route binding generation is the trusted profile's. It is 0, because a disposable writer refuses any memory-bindings file at startup (decision 27), so its claim binds generation 0. It is never L (`landed.lifecycle_generation()`, 1 here) and never a route generation A.
+- **Tests** (5; selector `server::failover::operations::phase_two::lifecycle::suffix::admission_adapter_tests`). The adapter's own checks (its codec, each refused field and each pending category) stay in `writer_admission_tests` and are not repeated.
+  1. `the_production_port_composes_ss_claim_with_its_first_head_and_record`: S's claim, then K1's first head over T's record, then the admission record's exact receipt (its name, the SHA-256 of its bytes and its ETag). S's claim is carried unchanged, and the receipt's revision is neither the first head's ETag nor the claim's (A4).
+  2. `the_route_binding_generation_is_the_profiles_never_l_or_a`: built with L's generation or a route generation (8), the port refuses B's first head as Pending `Invalid` `first-head`, so no admission is ever read. Built with the profile's, it passes (A2).
+  3. `missing_changed_or_unreadable_admission_makes_no_route_call`: under E5's driver, the run stops at admission when the record is missing, unreadable (a refused Get) or malformed, or binds another startup (its nonce) or an earlier opened head. It then makes no closure binding (the step after admission), no route call and no `AdmissionConfirmed`. Unbroken, the same run journals the record's exact receipt and reaches the closure binding once (A1).
+  4. `admission_may_lag_a_latch_that_is_already_open`: the record's first publication fails, so B's latch is open (`admit_mutation` passes) with no record, and the run stops at admission. Once `retry_admission_record` publishes it, a rerun confirms it.
+  5. `a_rerun_rereads_admission_and_never_trusts_its_event`: after a run has journaled `AdmissionConfirmed`, the record is rewritten with the same bytes (a new ETag), then removed. Each rerun stops at admission, and the journal keeps its one event (A3).
+- **Not failing-first.** The adapter, the driver and the fence are unchanged, so every assertion holds on its first run: 5 passed. The red evidence is by mutation.
+- **Mutations (A1-A4).** One exact, unique text replacement each, run by `mutate-multi.ps1` (Windows lane), which restores each file and re-checks its SHA-256. The selector is lane A's tests and the adapter's own (`server::writer_fence::admission_record::tests`, 22 tests); for the driver mutants, E5's driver tests too (`...suffix::driver::tests`, 23). All 9 are killed.
+
+  | ID | Mutation | Result | Lane A's failing tests | Other failing tests |
+  |---|---|---|---|---|
+  | A1a | `admitted` returns the first head's receipt without reading the record | 16 passed, 11 failed | 4: all but the generation test | 7 of the adapter's |
+  | A1b | A missing or unreadable record falls back to the first head's receipt | 24 passed, 3 failed | tests 3 and 4 | `admitted_reads_a_missing_unreadable_or_malformed_record_as_pending` |
+  | A1c | The driver takes the first head as admission and never asks | 31 passed, 19 failed | tests 3, 4 and 5 | 16 of E5's driver tests |
+  | A2a | The construction binds the route generation A (8) | 22 passed, 5 failed | all 5 | none |
+  | A2l | The construction binds L's generation (1) | 22 passed, 5 failed | all 5 | none |
+  | A2k | K1 ignores the route binding generation (`enrollment.rs`) | 26 passed, 1 failed | test 2 | none in this selector |
+  | A3 | The driver uses its journaled `AdmissionConfirmed` when there is one | 49 passed, 1 failed | test 5 | none: E5's 23 driver tests pass |
+  | A4f | The receipt carries the first head's ETag | 22 passed, 5 failed | tests 1, 3, 4 and 5 | `admitted_returns_the_records_exact_receipt` |
+  | A4c | The receipt carries the claim's ETag | 22 passed, 5 failed | tests 1, 3, 4 and 5 | `admitted_returns_the_records_exact_receipt` |
+
+  - Only lane A's rerun test catches A3. E5's own driver tests cover a rerun's completion (`completion_rereads_every_dependency_instead_of_trusting_events`), not the drive path's admission step.
+  - A2a and A2l mutate only the stand-in, because lane I's item 8 owns the production construction. Test 2 is the oracle for item 8; the coordinator passed it to S5.
+  - A1a and A1b ran with an earlier, equivalent form of one assertion in test 5 (`[exact.clone()]`), and A1c's build may have read either form. A2a onward ran with the final form, `std::slice::from_ref(&exact)`, which clippy 1.100.0's `cloned_ref_to_slice_refs` requires.
+- **Validation**, on the final tree (`4833d0ac`, whose test file's blob is the linted bytes):
+  - `cargo fmt --check` passes. On Linux, `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes (449 s); its first run failed only on that `cloned_ref_to_slice_refs`.
+  - Full lib with `--features server` (Windows): 3683 passed, 0 failed, 10 ignored.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged. The file adds no public API.
+- **When S lands.** `World::startup` gives way to packet S's `StartupAdapter` over the same claim, and the assertions stay.
+
 ## Change requests
 
 Raised by this slice series for files outside its write scope. Each names its owner, the exact change, and the S3 test that proves the S3 side.
@@ -2227,7 +2291,7 @@ Raised by this slice series for files outside its write scope. Each names its ow
   4. In the same batch, S3 flips a port-less disposable snapshot to refuse (port section, item 6). S2's disposable tests then install a port; B2's test fake (`cloud_backup::work::fake`) is available for that. Done: see "The port-mandatory flip".
   - S3 side: B2's tests, listed in the port section, item 7.
 - **CR-S3-8 (owner: E5 or E7, the production `SuffixPorts`). Construct S3's `AdmissionPort` adapter** (see "Admission evidence" above, items 7 and 9).
-  1. Make it the production `SuffixPorts::Admission`, constructed with the four inputs it needs: the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route-binding generation of E5's step 4.
+  1. Make it the production `SuffixPorts::Admission`, constructed with the four inputs it needs: the coordination `Sets`, the archive target bytes, T's record (`landed.record()`) and the route binding generation. Decision 34 fixes that generation's source: the trusted plan or profile, 0 for a disposable-v1 writer, never L and never a route generation A. Lane A's `the_route_binding_generation_is_the_profiles_never_l_or_a` is its oracle (section "E7 lane A").
   2. Map its error type one to one onto `PortError::{Pending, Refused}`, unless E5's `driver.rs` exists when S3 implements it, in which case the adapter returns `PortError` itself.
   - S3 side: the producer and verifier tests in that section's item 8, including the end-to-end `a_published_admission_record_verifies_against_its_startup`.
 - **CR-S3-9 (owner: the coordinator, the PRD). Decision 31(c)'s order, after review 9e5b16c8 F1.**
