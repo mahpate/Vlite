@@ -306,11 +306,12 @@ pub struct Service {
     /// EPIC-002: serve mode and drain flag, shared across generations.
     serve: Arc<serve_mode::State>,
     writer_fence: writer_fence::WriterFence,
-    /// DD-009 S2: a disposable writer's claimed attempt, the identity its
-    /// fence was built with. Its archive runtime opens only on that
-    /// attempt's fresh backup-state (`Runtime::open_attempt`). Unset for
+    /// DD-009 S2: a disposable writer's claimed attempt, through its work
+    /// port (slice C2d), whose `attempt()` is the identity its fence was
+    /// built with. Its archive runtime opens only on that attempt's fresh
+    /// backup-state (`Runtime::open_attempt`), with that port. Unset for
     /// every other server.
-    writer_attempt: Option<Arc<writer_fence::attempt::AttemptIdentity>>,
+    writer_attempt: Option<Arc<dyn cloud_backup::work::AttemptWork>>,
     /// feature-aca-ha ITEM-010/014: when set, the backend trusts only a
     /// signed gateway principal envelope checked against its own fresh
     /// control state; standalone servers leave it unset.
@@ -679,14 +680,14 @@ impl Service {
         Ok(self)
     }
 
-    /// DD-009 S2: records a disposable writer's claimed attempt, the
-    /// identity `with_writer_fence`'s fence was built with, for its archive
-    /// runtime (`admin::configured_service`).
+    /// DD-009 S2: records a disposable writer's claimed attempt through its
+    /// work port (slice C2d), whose identity `with_writer_fence`'s fence was
+    /// built with, for its archive runtime (`admin::configured_service`).
     pub(in crate::server) fn with_writer_attempt(
         mut self,
-        attempt: writer_fence::attempt::AttemptIdentity,
+        work: Arc<dyn cloud_backup::work::AttemptWork>,
     ) -> Self {
-        self.writer_attempt = Some(Arc::new(attempt));
+        self.writer_attempt = Some(work);
         self
     }
 

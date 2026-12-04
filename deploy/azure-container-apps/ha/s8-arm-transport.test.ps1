@@ -575,6 +575,7 @@ try {
             $f.transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
             if ($reconcile) {
                 $r.cleanupState = 'Unknown'; $r.deleteAccepted = $true; $r.deleteOperationUrl = $url
+                $r.deleteOperationKind = 'AzureAsyncOperation'
                 $null = $a.Items.Remove($r.resourceId)
             }
             Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($r) } } 'operation.*Failed'
@@ -711,7 +712,8 @@ try {
         $deleted = & $t @{ action = 'DeleteExact'; id = $r.resourceId
             onAccepted = (New-VLiteS8AcceptedCallback $r { param($r) } -Delete) }
         Assert ($deleted.status -ceq 'Absent' -and $poll.absentReads -eq 1 -and $script:Sleeps[0] -eq 2) 'F6 polling or Retry-After incorrect'
-        Assert ($r.deleteAccepted -eq $true -and $r.deleteOperationUrl -ceq $url) 'F6 accepted operation not journaled'
+        Assert ($r.deleteAccepted -eq $true -and $r.deleteOperationUrl -ceq $url -and
+            $r.deleteOperationKind -ceq 'AzureAsyncOperation') 'F6 accepted operation not journaled with its kind'
     }
     Safety 'F6 accepted DELETE without operation header cannot settle absence' {
         foreach ($status in @(201, 202)) {
@@ -719,6 +721,321 @@ try {
             $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
             Refuses { & $t @{ action = 'DeleteExact'; id = $ids.identities.w0 } } 'no operation URL'
         }
+    }
+    # Owner review S1-S5 (coordinator, 2026-12-03): Location polls, settled create operations,
+    # failed-delete reconciliation, the subnet projection, and the checks the extra mutants needed.
+    $armHost = 'https://management.azure.com'
+    function New-RecordingPersist($Records) { return { param($x) $Records.Add((Copy-VLiteS8FakeArmValue $x)) }.GetNewClosure() }
+    Safety 'S1 Location create polls 202 then 200 and confirms' {
+        $f = New-SafetyFixture
+        $a = $f.arm
+        $loc = "/subscriptions/$subscription/providers/Microsoft.Storage/locations/westus2/asyncoperations/s1a?monitor=true&api-version=2023-05-01"
+        $records = [Collections.Generic.List[object]]::new()
+        $state = @{ polls = 0; journaledFirst = $false }
+        $send = {
+            param($m, $p, $b, $h)
+            if ($p -ceq $loc) {
+                $state.polls++
+                if ($state.polls -eq 1) {
+                    $state.journaledFirst = @($records | Where-Object { $_.operationUrl -ceq "$armHost$loc" -and $_.operationKind -ceq 'Location' }).Count -gt 0
+                    return @{ StatusCode = 202; Body = ''; Headers = @{ 'Retry-After' = '17' } }
+                }
+                return (Invoke-VLiteS8FakeArm $a 'GET' "$($ids.account)?api-version=2023-05-01" $null @{})
+            }
+            $response = Invoke-VLiteS8FakeArm $a $m $p $b $h
+            if ($m -ceq 'PUT' -and $p -clike "$($ids.account)?*") {
+                $a.Items[$ids.account].pending = 0
+                return @{ StatusCode = 202; Body = ''; Headers = @{ Location = "$armHost$loc"; 'Retry-After' = '17' } }
+            }
+            $response
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+        $r = Invoke-VLiteS8Create $plan $f.ledger (Get-VLiteS8OwnedEntry $plan $ids.account) $t (New-RecordingPersist $records)
+        Assert ($r.result -ceq 'Confirmed' -and $state.polls -eq 2) "S1 Location create not polled 202 then 200 once: $($state.polls) polls"
+        Assert $state.journaledFirst 'S5 create operation URL and kind not durable before the first poll'
+        Assert ($null -eq $r.operationUrl -and $null -eq $r.operationKind) 'S2 confirmed create kept its operation URL'
+    }
+    Safety 'S1 Location delete polls 202 then 204 and confirms absence' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $a = $f.arm
+        $loc = "/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationResults/s1b?api-version=2024-03-01"
+        $records = [Collections.Generic.List[object]]::new()
+        $state = @{ polls = 0; journaledFirst = $false }
+        $send = {
+            param($m, $p, $b, $h)
+            if ($p -ceq $loc) {
+                $state.polls++
+                if ($state.polls -eq 1) {
+                    $state.journaledFirst = @($records | Where-Object { $_.deleteAccepted -eq $true -and
+                        $_.deleteOperationUrl -ceq "$armHost$loc" -and $_.deleteOperationKind -ceq 'Location' }).Count -gt 0
+                    return @{ StatusCode = 202; Body = ''; Headers = @{ 'Retry-After' = '2' } }
+                }
+                $null = $a.Items.Remove($r.resourceId)
+                return @{ StatusCode = 204; Body = ''; Headers = @{} }
+            }
+            if ($m -ceq 'DELETE') { return @{ StatusCode = 202; Body = ''; Headers = @{ Location = "$armHost$loc"; 'Retry-After' = '1' } } }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+        Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup (New-RecordingPersist $records)
+        Assert ($r.result -ceq 'Absent' -and $r.cleanupState -ceq 'Confirmed' -and $state.polls -eq 2) "S1 Location delete not polled 202 then 204: $($state.polls) polls"
+        Assert $state.journaledFirst 'S5 delete receipt not durable before the first operation poll'
+    }
+    Safety 'S1 Location error status refuses and stays pending' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $a = $f.arm
+        $loc = "/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationResults/s1c?api-version=2024-03-01"
+        $send = {
+            param($m, $p, $b, $h)
+            if ($p -ceq $loc) { return @{ StatusCode = 500; Body = '{"error":{"code":"InternalServerError"}}'; Headers = @{} } }
+            if ($m -ceq 'DELETE') { return @{ StatusCode = 202; Body = ''; Headers = @{ Location = "$armHost$loc" } } }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'operation poll failed: HTTP 500'
+        Assert ($r.cleanupState -ceq 'Unknown' -and $r.deleteOperationKind -ceq 'Location') 'S1 Location failure not kept pending with its kind'
+    }
+    Safety 'S1 any other AsyncOperation status runs until a terminal one' {
+        foreach ($case in @(@{ statuses = @('Provisioning', 'waiting', 'Succeeded'); want = 'ok' }, @{ statuses = @('Waiting'); want = 'deadline' })) {
+            $f = New-SafetyFixture
+            $r = Add-SafetyIdentity $f
+            $a = $f.arm
+            $op = "/subscriptions/$subscription/providers/Microsoft.ManagedIdentity/locations/westus2/operations/s1d?api-version=2023-01-31"
+            $poll = @{ count = 0 }
+            $statuses = $case.statuses
+            $send = {
+                param($m, $p, $b, $h)
+                if ($p -ceq $op) {
+                    $status = $statuses[[Math]::Min($poll.count, $statuses.Count - 1)]
+                    $poll.count++
+                    if ($status -ceq 'Succeeded') { $null = $a.Items.Remove($r.resourceId) }
+                    return @{ StatusCode = 200; Body = (ConvertTo-Json -InputObject @{ status = $status } -Compress); Headers = @{} }
+                }
+                if ($m -ceq 'DELETE') { return @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "$armHost$op" } } }
+                Invoke-VLiteS8FakeArm $a $m $p $b $h
+            }.GetNewClosure()
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+            if ($case.want -ceq 'ok') {
+                Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) }
+                Assert ($r.result -ceq 'Absent' -and $poll.count -eq 3) 'S1 a non-terminal AsyncOperation status did not mean running'
+            } else {
+                Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'not settled before the deadline'
+                Assert ($r.cleanupState -ceq 'Unknown') 'S1 an endless operation was not kept pending'
+            }
+        }
+    }
+    Safety 'S5 create 202 without an operation header refuses' {
+        $f = New-SafetyFixture
+        $a = $f.arm
+        $send = {
+            param($m, $p, $b, $h)
+            $response = Invoke-VLiteS8FakeArm $a $m $p $b $h
+            if ($m -ceq 'PUT') { return @{ StatusCode = 202; Body = ''; Headers = @{} } }
+            $response
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+        Refuses { Invoke-VLiteS8Create $plan $f.ledger (Get-VLiteS8OwnedEntry $plan $ids.account) $t { param($x) } } 'no operation URL'
+        Assert ($f.ledger[0].result -ceq 'Unknown' -and $null -eq $f.ledger[0].operationUrl) 'S5 an accepted create without an operation header settled'
+    }
+    Safety 'S2 a confirmed create does not re-poll its operation' {
+        $f = New-SafetyFixture
+        $a = $f.arm
+        $op = "/subscriptions/$subscription/providers/Microsoft.ManagedIdentity/locations/westus2/operations/s2?api-version=2023-01-31"
+        $state = @{ expired = $false; polls = 0 }
+        $send = {
+            param($m, $p, $b, $h)
+            if ($p -ceq $op) {
+                $state.polls++
+                if ($state.expired) { return @{ StatusCode = 404; Body = '{"error":{"code":"NotFound"}}'; Headers = @{} } }
+                return @{ StatusCode = 200; Body = '{"status":"Succeeded"}'; Headers = @{} }
+            }
+            $response = Invoke-VLiteS8FakeArm $a $m $p $b $h
+            if ($m -ceq 'PUT') { $response.StatusCode = 201; $response.Headers = @{ 'Azure-AsyncOperation' = "$armHost$op" } }
+            $response
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+        $r = Invoke-VLiteS8Create $plan $f.ledger (Get-VLiteS8OwnedEntry $plan $ids.identities.w0) $t { param($x) }
+        Assert ($r.result -ceq 'Confirmed' -and $state.polls -eq 1 -and $null -eq $r.operationUrl) "S2 create operation polled $($state.polls) times or kept"
+        $state.expired = $true
+        Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) }
+        Assert ($r.result -ceq 'Absent' -and $state.polls -eq 1) 'S2 cleanup re-polled a settled create operation'
+    }
+    Safety 'S3 a failed delete operation re-dispatches a present owned resource' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $a = $f.arm
+        $op = "/subscriptions/$subscription/providers/Microsoft.ManagedIdentity/locations/westus2/operations/s3a?api-version=2023-01-31"
+        $state = @{ deletes = 0; ifMatch = [Collections.Generic.List[string]]::new() }
+        $send = {
+            param($m, $p, $b, $h)
+            if ($p -ceq $op) { return @{ StatusCode = 200; Body = '{"status":"Failed","error":{"code":"InternalError"}}'; Headers = @{} } }
+            if ($m -ceq 'DELETE') {
+                $state.deletes++
+                $state.ifMatch.Add([string]$h['If-Match'])
+                if ($state.deletes -eq 1) { return @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "$armHost$op" } } }
+            }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'operation Failed'
+        Assert ($r.cleanupState -ceq 'Unknown' -and $r.deleteOperationUrl -ceq "$armHost$op") 'S3 failed delete not kept pending with its operation'
+        Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) }
+        Assert ($r.result -ceq 'Absent' -and $r.cleanupState -ceq 'Confirmed' -and $state.deletes -eq 2 -and
+            $state.ifMatch[1] -ceq $r.etag -and $r.etag) 'S3 a present owned resource was not re-deleted conditionally after its failed operation'
+    }
+    Safety 'S3 a failed delete operation with the resource absent refuses' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $a = $f.arm
+        $op = "/subscriptions/$subscription/providers/Microsoft.ManagedIdentity/locations/westus2/operations/s3b?api-version=2023-01-31"
+        $state = @{ deletes = 0 }
+        $send = {
+            param($m, $p, $b, $h)
+            if ($p -ceq $op) { return @{ StatusCode = 200; Body = '{"status":"Canceled"}'; Headers = @{} } }
+            if ($m -ceq 'DELETE') {
+                $state.deletes++
+                $null = $a.Items.Remove($r.resourceId)
+                return @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "$armHost$op" } }
+            }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'operation Canceled'
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'absent: ambiguous'
+        Assert ($r.cleanupState -cne 'Confirmed' -and $state.deletes -eq 1) 'S3 settled or re-sent an ambiguous failed delete'
+    }
+    $vnetId = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.Network/virtualNetworks' })[0].id
+    $workspaceId = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.OperationalInsights/workspaces' })[0].id
+    Safety 'S4 subnet back-references are not drift' {
+        $f = New-SafetyFixture
+        $subnet = $f.arm.Items[$vnetId].doc.properties.subnets[0].properties
+        $nic = "/subscriptions/$subscription/resourceGroups/ME_x/providers/Microsoft.Network/networkInterfaces/n1/ipConfigurations/ipconfig1"
+        $subnet.ipConfigurations = @(@{ id = $nic })
+        $subnet.ipConfigurationProfiles = @(@{ id = "$nic/profile" })
+        $subnet.serviceAssociationLinks = @(@{ name = 'legionservicelink'; properties = @{ linkedResourceType = 'Microsoft.App/environments' } })
+        $subnet.resourceNavigationLinks = @(@{ name = 'navigation'; properties = @{ link = $nic } })
+        $subnet.privateEndpoints = @(@{ id = "$nic/endpoint" })
+        $null = Test-VLiteS8Postflight $plan $f.baseline $f.ledger $f.transport
+        Add-VLiteS8FakeArmItem $f.arm $ids.registry 'Microsoft.ContainerRegistry/registries' @{
+            name = 'registry'; tags = @{ vliteMeasurement = $runId }; properties = @{} }
+        $phasePlan = Copy-VLiteS8FakeArmValue $plan; $phasePlan.image = @{ registryId = $ids.registry }
+        Assert-VLiteS8PhaseTwoStart $phasePlan $f.baseline $f.transport
+    }
+    $subnetCases = @(
+        @('name', { param($s) $s.name = 'renamed' }),
+        @('addressPrefix', { param($s) $s.properties.addressPrefix = '10.0.8.0/23' }),
+        @('addressPrefixes', { param($s) $s.properties.addressPrefixes = @('10.0.8.0/23') }),
+        @('delegation serviceName', { param($s) $s.properties.delegations = @(@{ name = 'd'; properties = @{ serviceName = 'Microsoft.Web/serverFarms' } }) }),
+        @('NSG', { param($s) $s.properties.networkSecurityGroup = @{ id = "$($script:VLiteS8Root)/providers/Microsoft.Network/networkSecurityGroups/other" } }),
+        @('route table', { param($s) $s.properties.routeTable = @{ id = "$($script:VLiteS8Root)/providers/Microsoft.Network/routeTables/rt" } }),
+        @('NAT gateway', { param($s) $s.properties.natGateway = @{ id = "$($script:VLiteS8Root)/providers/Microsoft.Network/natGateways/nat" } }),
+        @('serviceEndpoints', { param($s) $s.properties.serviceEndpoints = @(@{ service = 'Microsoft.Storage'; locations = @('westus2') }) }),
+        @('privateEndpointNetworkPolicies', { param($s) $s.properties.privateEndpointNetworkPolicies = 'Enabled' }),
+        @('privateLinkServiceNetworkPolicies', { param($s) $s.properties.privateLinkServiceNetworkPolicies = 'Disabled' }),
+        @('defaultOutboundAccess', { param($s) $s.properties.defaultOutboundAccess = $false }),
+        @('VNET addressSpace', $null))
+    foreach ($case in $subnetCases) {
+        Safety "S4 subnet $($case[0]) drift refuses" {
+            $f = New-SafetyFixture
+            if ($null -eq $case[1]) { $f.arm.Items[$vnetId].doc.properties.addressSpace.addressPrefixes = @('10.1.0.0/16') }
+            else { & $case[1] $f.arm.Items[$vnetId].doc.properties.subnets[0] }
+            Refuses { Test-VLiteS8Postflight $plan $f.baseline $f.ledger $f.transport } 'safety|changed|drift'
+        }
+    }
+    foreach ($case in @(@('retentionInDays', { param($p) $p.retentionInDays = 90 }), @('sku', { param($p) $p.sku = @{ name = 'CapacityReservation' } }))) {
+        Safety "S5 workspace $($case[0]) drift refuses" {
+            $f = New-SafetyFixture
+            & $case[1] $f.arm.Items[$workspaceId].doc.properties
+            Refuses { Test-VLiteS8Postflight $plan $f.baseline $f.ledger $f.transport } 'safety|changed|drift'
+        }
+    }
+    Safety 'S5 cleanup refuses ordinary tag drift before any delete' {
+        $f = New-SafetyFixture
+        $null = Add-SafetyIdentity $f
+        $f.arm.Items[$originalApp].doc.tags.owner = 'drift'
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $f.transport $cleanup { param($x) } } 'baseline|drift|changed'
+        Assert (@($f.arm.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 0) 'S5 cleanup deleted after baseline drift'
+    }
+    Safety 'S3 reconciliation refuses transient poll errors and lets an unknown operation reach the exact GET' {
+        foreach ($case in @(@{ code = 500; want = 'refuse' }, @{ code = 503; want = 'refuse' }, @{ code = 429; want = 'refuse' },
+            @{ code = 408; want = 'refuse' }, @{ code = 404; want = 'redispatch' })) {
+            $f = New-SafetyFixture
+            $r = Add-SafetyIdentity $f
+            $a = $f.arm
+            $loc = "/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationResults/s3c?api-version=2024-03-01"
+            $state = @{ deletes = 0; reconciling = $false }
+            $code = $case.code
+            $send = {
+                param($m, $p, $b, $h)
+                if ($p -ceq $loc) {
+                    if (-not $state.reconciling) { return @{ StatusCode = 500; Body = '{"error":{"code":"InternalServerError"}}'; Headers = @{} } }
+                    return @{ StatusCode = $code; Body = '{"error":{"code":"Fixture"}}'; Headers = @{} }
+                }
+                if ($m -ceq 'DELETE') {
+                    $state.deletes++
+                    if ($state.deletes -eq 1) { return @{ StatusCode = 202; Body = ''; Headers = @{ Location = "$armHost$loc" } } }
+                }
+                Invoke-VLiteS8FakeArm $a $m $p $b $h
+            }.GetNewClosure()
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'poll failed: HTTP 500'
+            $state.reconciling = $true
+            if ($case.want -ceq 'refuse') {
+                Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } "poll failed: HTTP $code"
+                Assert ($r.cleanupState -ceq 'Unknown' -and $state.deletes -eq 1) "S3 a transient HTTP $code in reconciliation re-dispatched or settled"
+            } else {
+                Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) }
+                Assert ($r.result -ceq 'Absent' -and $r.cleanupState -ceq 'Confirmed' -and $state.deletes -eq 2) 'S3 an operation the provider no longer knows did not let the exact GET decide'
+            }
+        }
+    }
+    Safety 'S1 ledger operation kinds pair with their URLs' {
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $url = "$armHost/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationResults/s1k?api-version=2024-03-01"
+        foreach ($pair in @(@('operationUrl', 'operationKind'), @('deleteOperationUrl', 'deleteOperationKind'))) {
+            foreach ($case in @(@($url, $null), @($url, 'Bogus'), @($url, 'location'), @($null, 'Location'))) {
+                $record = ConvertFrom-VLiteS8Json ($r | ConvertTo-Json -Depth 50)
+                $record[$pair[0]] = $case[0]; $record[$pair[1]] = $case[1]
+                Refuses { Assert-VLiteS8LedgerRecord $record 'kind' } "$($pair[1]) malformed"
+            }
+            foreach ($kind in @('AzureAsyncOperation', 'Location')) {
+                $record = ConvertFrom-VLiteS8Json ($r | ConvertTo-Json -Depth 50)
+                $record[$pair[0]] = $url; $record[$pair[1]] = $kind
+                Assert-VLiteS8LedgerRecord $record 'kind'
+            }
+        }
+    }
+    Safety 'S5 a record marked foreign by a conflicting delete operation blocks the next cleanup' {
+        # Kills X13: without the whole-cleanup foreign guard, the reconciler would confirm this
+        # accepted delete (deleteAccepted is durable) once its operation later reads Succeeded.
+        $f = New-SafetyFixture
+        $r = Add-SafetyIdentity $f
+        $a = $f.arm
+        $op = "/subscriptions/$subscription/providers/Microsoft.ManagedIdentity/locations/westus2/operations/s5f?api-version=2023-01-31"
+        $state = @{ conflict = $true; deletes = 0 }
+        $send = {
+            param($m, $p, $b, $h)
+            if ($p -ceq $op) {
+                if ($state.conflict) { return @{ StatusCode = 409; Body = '{"error":{"code":"Conflict"}}'; Headers = @{} } }
+                return @{ StatusCode = 200; Body = '{"status":"Succeeded"}'; Headers = @{} }
+            }
+            if ($m -ceq 'DELETE') {
+                $state.deletes++
+                $null = $a.Items.Remove($r.resourceId)
+                return @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "$armHost$op" } }
+            }
+            Invoke-VLiteS8FakeArm $a $m $p $b $h
+        }.GetNewClosure()
+        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'poll failed: HTTP 409'
+        Assert ($r.ownershipProof -ceq 'foreign' -and $r.cleanupState -ceq 'Unknown' -and $r.deleteAccepted -eq $true) 'S5 a conflicting delete operation was not marked foreign'
+        $state.conflict = $false
+        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'foreign ledger; refusing cleanup'
+        Assert ($r.result -ceq 'Confirmed' -and $r.cleanupState -ceq 'Unknown' -and $r.ownershipProof -ceq 'foreign' -and
+            $state.deletes -eq 1) 'S5 a foreign-marked record was reconciled automatically'
     }
     if ($safetyFailures.Count) { throw "S8 safety: $($safetyFailures.Count) failing checks: $($safetyFailures -join '; ')" }
     Write-Output "s8-arm-transport: $script:Checks checks passed"
