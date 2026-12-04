@@ -39,9 +39,35 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
 - a named case with no plain, ungated `#[test]` function in its module's files;
 - a source that is missing or isn't UTF-8.
 
+## The prerequisite kinds' jobs (B-CI)
+
+`ha-s3-b2` and `ha-cr-s4-1` in `.github/workflows/ci.yml` each run `deploy/azure-container-apps/ha/s8-required-cases.py --kind <kind>`, which takes the kind's cases from this file. `ha-s2-c` comes with S2's cases.
+- **One cargo invocation per target, with libtest, never Nextest.** It is `cargo test --locked --features server --lib` for `lib` and `--test <target>` otherwise, each with `-- --exact` and the target's cases in ordinal order. It runs inside the log section W2 reads, `::group::lib (<n> named tests)` or `::group::<target>`, closed by `::endgroup::`.
+- **A target passes only if:**
+  - cargo exits 0;
+  - its single `test result:` line is `ok` with exactly n passed and none failed or ignored;
+  - its `test <case> ... ok` lines are exactly the required cases, each once;
+  - exactly one test executable ran.
+
+  A path that matches nothing runs nothing, so a renamed, moved or ignored case fails the job.
+- **Provenance.** Inside the section it prints `tested-executable <target> sha256=<hex>`, the hash of the executable cargo ran. It writes a summary, `vlite.s8-required-cases-run/1`: the policy's SHA-256, each target's cases, outcomes and executable hashes, and the result. A successful run uploads it as `<job>-result`.
+- **It refuses before running anything** (exit 2):
+  - a kind outside decision 41's three, or a kind without exactly one entry;
+  - no job or no cases;
+  - a case that isn't exactly `{target, case}`, or is outside the grammar;
+  - a repeated case, or the draft placeholder;
+  - duplicate keys, a BOM, non-UTF-8 bytes, or more than 64 KiB.
+- **Held by `tests/ci_workflows.py`.** Every kind whose cases aren't the placeholder must have exactly one job, named as here and listed in `CI required`. That job:
+  - runs on ubuntu-24.04 with full-matrix routing and has no `name:`, so its name is W1b's;
+  - runs the runner for its kind only, with no other cargo step and no Nextest;
+  - shares the `ha-prerequisites` dependency cache;
+  - retains its summary only on success.
+
+  The jobs run on Linux because s3-b2's I/O spies watch with inotify.
+
 ## Not in it
 
-- **The cases' run-time proof.** B-CI's jobs run the required cases, and W2 (P3) checks each one is `ok` in the retained raw log. A named case's full module path is proved by its job's exact count: `--exact` with a path that matches nothing runs nothing.
+- **The cases' run-time proof.** B-CI's jobs run the required cases (above), and W2 (P3) checks each one is `ok` in the retained raw log. A named case's full module path is proved by its job's exact count: `--exact` with a path that matches nothing runs nothing.
 - **`s2-c`'s cases.** S2 sends them after its P2 tests land.
 
 ## Executed evidence
@@ -64,3 +90,18 @@ The draft (pwsh 7.6 and Windows PowerShell 5.1, at HA batch 52 with decision 41'
   - read CRLF sources unnormalized;
   - drop the bootstrap target's tests or the named lib tests;
   - read job names from outside `jobs:`.
+
+The prerequisite jobs and their runner (Python 3.15 on Windows, and real cargo 1.99 on Windows and on Linux under WSL; the three Python files parse under the Python 3.11 grammar CI uses):
+- **offline:** `s8-required-cases.test.py` has 7 tests, run with a fake cargo, and is green. Against a stub module it is red: 34 failures and 2 errors.
+- **mutants:** 37, P01-P37, each run in its own process. All are killed, and the comment-only control P00 survives. Each mutant drops one guard, so every check fails a scenario of its own:
+  - the exact-path flag, the `server` feature, the section label or its markers, or the hash's place inside the section;
+  - the exit-code, result-line, count, outcome-set, outcome, run-twice or one-executable check;
+  - the placeholder, repeat, field-set, grammar, kind, single-entry, job, case, top-level-object or missing-file refusal;
+  - the size bound, strict UTF-8, the BOM refusal or the duplicate-key hook;
+  - the ordinal sorts, the path join, the hash-failure refusal, the summary's result, or the refusal exit code.
+- **the workflow guard:** `tests/ci_workflows.py` (74 tests) is green. Ten ci.yml mutants, C01-C10, are each killed: they rename a job, drop it from `CI required`, run another kind, retain a failed run, add `name:`, key the cache by job, ignore a missing summary, move the job to Windows, drop its routing, or add a Nextest step. The comment-only control C00 survives.
+- **real cargo:** a scratch crate with a `server` feature, nested lib tests and an integration target, through 8 scenarios on both OSes.
+  - The passing run printed the real executables' SHA-256s, confirmed with `sha256sum` and `Get-FileHash`.
+  - `--exact` left a longer sibling of a named case unrun.
+  - A renamed case, a bare module path (0 tests run), an ignored case (with and without a reason), a failing case and an unknown target each failed the job.
+- **not run here:** the real kinds' 32 and 21 cases. They run in the jobs, in CI.

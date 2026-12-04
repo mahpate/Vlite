@@ -648,6 +648,64 @@ jobs:
           fi
           echo "All ${#tests[@]} HA Python tests passed."
 
+  # DD-009 decision 41 W3 (B-CI): the D9 prerequisite kinds' required cases. W1b
+  # (src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json) names each kind's job and its cases, and
+  # the job runs exactly those cases by exact path with libtest, never Nextest, because the D9 provenance reader
+  # (W2) checks libtest's `test <case> ... ok` lines in the job's raw log. deploy/azure-container-apps/ha/
+  # s8-required-cases.py runs one cargo invocation per target inside the log section W2 reads (`lib (<n> named
+  # tests)` or the target's name) and passes a target only when exactly its required cases ran and passed, so a
+  # renamed or moved case fails here instead of passing unseen. It prints each tested executable's SHA-256 in
+  # that section and writes a summary, which only a successful run retains. Linux, because s3-b2's I/O spies
+  # watch with inotify. The two jobs share one dependency cache. Their names are W1b's job names, so they set no
+  # `name:`. A kind still holding W1b's draft placeholder (s2-c) has no job yet.
+  ha-s3-b2:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ha-prerequisites
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Run the s3-b2 required cases that W1b names
+        run: python deploy/azure-container-apps/ha/s8-required-cases.py --kind s3-b2 --summary "$RUNNER_TEMP/ha-s3-b2-result.json"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ha-s3-b2-result
+          path: ${{ runner.temp }}/ha-s3-b2-result.json
+          if-no-files-found: error
+
+  ha-cr-s4-1:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ha-prerequisites
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Run the cr-s4-1 required cases that W1b names
+        run: python deploy/azure-container-apps/ha/s8-required-cases.py --kind cr-s4-1 --summary "$RUNNER_TEMP/ha-cr-s4-1-result.json"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ha-cr-s4-1-result
+          path: ${{ runner.temp }}/ha-cr-s4-1-result.json
+          if-no-files-found: error
+
   # The Azurite-backed HA process tests that the all-features suites skip as #[ignore] (coordinator decision 7;
   # 16 at the pool baseline in report 9138a000): every ignored test of the targets in HA_AZURITE_TARGETS,
   # against Azurite 3.38.0 installed from npm under RUNNER_TEMP (Blob service only, 127.0.0.1:10000, the
@@ -938,7 +996,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-azurite]
+    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-s3-b2, ha-cr-s4-1, ha-azurite]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable check
