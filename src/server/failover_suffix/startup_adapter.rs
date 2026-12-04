@@ -21,7 +21,10 @@ use crate::server::{
     cloud_backup::{self as cloud, StoreError},
     image_quarantine::{Context, Evidence, Unknown},
     tenant_provisioning::TransferLanded,
-    writer_authority::image::{self, Receipt, history},
+    writer_authority::image::{
+        self, Receipt, history,
+        membership::{self, Member, Membership},
+    },
 };
 
 const MAX_CLAIM_BYTES: u64 = 64 * 1024;
@@ -34,7 +37,61 @@ fn pending(category: &str, subject: &str) -> PortError {
 }
 
 pub(super) trait ClaimHistory: Send + Sync {
-    fn registered(&self, nonce: &str) -> Evidence<history::Registered>;
+    fn registered(&self, nonce: &str) -> Evidence<ClaimEvidence>;
+}
+
+/// What a [`ClaimHistory`] holds of one attempt's registration: exactly the
+/// fields both readers source (S2's round 3 ruling). S compares them with
+/// the claim receipt's attempt; the receipt's target stays identity-checked
+/// by `same_store`, and the context carries the installation, scope and
+/// lineage. Each reader has already validated `claim` against its own
+/// record: C2c's `ClaimRequest::requests`, and `Membership::lookup`'s
+/// contract (dd009-s2-membership.md section 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ClaimEvidence {
+    pub nonce: String,
+    pub operation_id: String,
+    pub epoch: u64,
+    pub revision: String,
+    pub etag: String,
+    pub base: image::BaseRef,
+    pub context: Context,
+    pub claim: Option<history::ClaimRequest>,
+}
+
+impl ClaimEvidence {
+    /// C2c's local registration, from the attempt's own volume.
+    pub(super) fn local(registered: history::Registered) -> Self {
+        let history::Registered {
+            registration,
+            claim,
+        } = registered;
+        let attempt = registration.attempt;
+        Self {
+            nonce: attempt.nonce,
+            operation_id: registration.operation_id,
+            epoch: attempt.epoch,
+            revision: attempt.revision,
+            etag: attempt.etag,
+            base: attempt.base,
+            context: registration.context,
+            claim,
+        }
+    }
+
+    /// Producer 1's linked member and its published claim request.
+    pub(super) fn central(member: Member, claim: Option<membership::ClaimRequest>) -> Self {
+        Self {
+            nonce: member.nonce,
+            operation_id: member.operation_id,
+            epoch: member.epoch,
+            revision: member.expected.revision,
+            etag: member.expected.etag,
+            base: member.expected.base,
+            context: member.context,
+            claim,
+        }
+    }
 }
 
 pub(super) struct LocalClaimHistory {
@@ -48,11 +105,42 @@ impl LocalClaimHistory {
 }
 
 impl ClaimHistory for LocalClaimHistory {
-    fn registered(&self, nonce: &str) -> Evidence<history::Registered> {
+    fn registered(&self, nonce: &str) -> Evidence<ClaimEvidence> {
         history::read(&self.history_epoch)?
             .into_iter()
             .find(|entry| entry.registration.attempt.nonce == nonce)
+            .map(ClaimEvidence::local)
             .ok_or(Unknown::Invalid("claim nonce"))
+    }
+}
+
+/// Producer 1's central [`ClaimHistory`]: epoch E's attempt membership
+/// ledger in the adapter's own trusted coordination store, read with
+/// `Membership::lookup` (open or sealed; no seal needed). On ACA the suffix
+/// runs on the control side, so it cannot read the successor's volume. A
+/// nonce the ledger has not linked (and the unwired scaffold) is `Missing`,
+/// which S answers as Pending, or as the fence once the authority is past E
+/// (S-3).
+pub(super) struct MembershipClaimHistory {
+    sets: cloud::Sets,
+    epoch: u64,
+}
+
+impl MembershipClaimHistory {
+    /// `sets` must be the adapter's own trusted store sets; `epoch` is the
+    /// epoch the attempts claim, T's E+1.
+    pub(super) fn new(sets: cloud::Sets, epoch: u64) -> Self {
+        Self { sets, epoch }
+    }
+}
+
+impl ClaimHistory for MembershipClaimHistory {
+    fn registered(&self, nonce: &str) -> Evidence<ClaimEvidence> {
+        let (store, prefix) = self.sets.coordination();
+        let membership = Membership::open(store.as_ref(), &prefix, self.epoch)
+            .map_err(|_| Unknown::Invalid("attempt membership"))?;
+        let (member, claim) = membership.lookup(nonce)?;
+        Ok(ClaimEvidence::central(member, claim))
     }
 }
 
@@ -167,7 +255,41 @@ impl StartupAdapter {
 }
 
 impl StartupPort for StartupAdapter {
+    /// S-3: once this lineage's authority is past E+1, nothing at E+1 can be
+    /// admitted, so any Pending on the evidence path is the definite fence
+    /// instead. An unreadable or foreign authority keeps the Pending.
     fn claim(&self, landed: &TransferLanded) -> Result<contract::StartupBinding, PortError> {
+        match self.observe(landed) {
+            Err(PortError::Pending(reason)) => {
+                Err(self.fence(landed).unwrap_or(PortError::Pending(reason)))
+            }
+            other => other,
+        }
+    }
+}
+
+impl StartupAdapter {
+    /// This lineage's authority past E+1, if observed: a definite fence.
+    fn fence(&self, landed: &TransferLanded) -> Option<PortError> {
+        let (store, prefix) = self.sets.coordination();
+        let record = AuthorityStore::new(store, prefix).read().ok()?.record;
+        let original = landed.record();
+        (record.installation_id == original.installation_id
+            && record.scope_id == original.scope_id
+            && record.lineage == original.lineage
+            && record.writer_profile == Some(WriterProfile::DisposableV1)
+            && record.epoch > landed.epoch())
+        .then(|| {
+            PortError::Refused(
+                AuthorityError::Fenced {
+                    observed_epoch: record.epoch,
+                }
+                .into(),
+            )
+        })
+    }
+
+    fn observe(&self, landed: &TransferLanded) -> Result<contract::StartupBinding, PortError> {
         let original = landed.record();
         let (_, prefix) = self.sets.coordination();
         if self.target.validate().is_err()
@@ -228,8 +350,13 @@ impl StartupPort for StartupAdapter {
             };
             pending(category, subject)
         })?;
-        if registered.registration.attempt != *attempt
-            || registered.registration.context != self.context
+        if registered.nonce != attempt.nonce
+            || registered.operation_id.strip_prefix("start-") != Some(attempt.nonce.as_str())
+            || registered.epoch != attempt.epoch
+            || registered.revision != attempt.revision
+            || registered.etag != attempt.etag
+            || registered.base != attempt.base
+            || registered.context != self.context
         {
             return Err(pending("Invalid", "claim history"));
         }
