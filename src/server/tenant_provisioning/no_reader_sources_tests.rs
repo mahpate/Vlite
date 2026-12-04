@@ -10,6 +10,87 @@ use crate::server::{
 use no_readers::Sources;
 use serde_json::json;
 
+const VECTOR_BINDING: &[u8] = include_bytes!(
+    "../../../docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors/binding.json"
+);
+const VECTOR_FOUNDATION: &[u8] = include_bytes!(
+    "../../../docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors/foundation.json"
+);
+const VECTOR_LIVE: &[u8] = include_bytes!(
+    "../../../docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors/live.json"
+);
+const VECTOR_BYPASS: &[u8] = include_bytes!(
+    "../../../docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors/bypass.json"
+);
+const VECTOR_OBJECTS: &[u8] = include_bytes!(
+    "../../../docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors/objects.json"
+);
+
+#[test]
+fn c4_v1_vectors_pin_every_published_digest() {
+    let table = [
+        (
+            VECTOR_BINDING,
+            "9686f6dd6f7028c7ef99fdc74d2f199c2963182b89872f0ca2c0cf336ab1d22a",
+            "vlite.s8-c4-binding/1",
+            "f05979adb4e1d1064ccddfb51f88c106469587ac732da775b089f8447f0a1626",
+        ),
+        (
+            VECTOR_FOUNDATION,
+            "3526ebf8195589aa52ed9ee65354ccd010a48bc0645172097277be5a97958121",
+            C4_FOUNDATION_SCHEMA,
+            "fc4efc2929c31fd1b05d03f367fec116986d6976710c74cc3e2f5a864bc60e9e",
+        ),
+        (
+            VECTOR_LIVE,
+            "4daa7131c10e1acb851c7412dc0c9368e48c354151d8b371260f8b7da4895fed",
+            C4_LIVE_SCHEMA,
+            "70e93bfd524a4c2847fd58ed36d7d0d44cdd0dde32bcc29ea5f2bff20a7c1e28",
+        ),
+        (
+            VECTOR_BYPASS,
+            "8a8db9bd87bfa076bc345b266879649bd3b6ca52eed9bf2d7b9b180531349065",
+            "vlite.s8-c4-bypass/1",
+            "887c275dc98467884c5cff0a098b05de7f0fa1e78f3bfb502877fae59b937d19",
+        ),
+    ];
+    for (bytes, raw, domain, digest) in table {
+        assert_eq!(sha256_hex(bytes), raw);
+        let value: serde_json::Value = decode_canonical(bytes).unwrap();
+        assert_eq!(tagged(domain, &value).unwrap().value, digest);
+    }
+    assert_eq!(
+        sha256_hex(VECTOR_OBJECTS),
+        "7c697f5331e9b43fa563bd8eaadb345decce024abe8aef73f547c187bfe74624"
+    );
+}
+
+#[test]
+fn c4_v1_binding_profile_rejects_noncanonical_scope_and_principal_values() {
+    let binding: CampaignBinding = decode_canonical(VECTOR_BINDING).unwrap();
+    verify_binding(&binding).unwrap();
+    for mutation in 0..6 {
+        let mut other = binding.clone();
+        match mutation {
+            0 => other.platform.filesystem = "ext4X".into(),
+            1 => other.archive.endpoint = "https://another.blob.core.windows.net".into(),
+            2 => other.principals.run.directory_id = "00000000-0000-0000-0000-000000000000".into(),
+            3 => {
+                other.principals.w0.resource_id =
+                    other.principals.w0.resource_id.to_ascii_uppercase()
+            }
+            4 => other.archive.container = "invalid--container".into(),
+            _ => {
+                other.scope.tenant_id = other.scope.tenant_id.to_ascii_uppercase().replace('1', "A")
+            }
+        }
+        assert!(matches!(
+            verify_binding(&other),
+            Err(no_readers::Outcome::Refused { .. })
+        ));
+    }
+}
+
 #[test]
 fn authentic_transfer_constructs_sources_but_missing_identity_is_pending() {
     let lab = Landed::new();
@@ -25,6 +106,88 @@ fn authentic_transfer_constructs_sources_but_missing_identity_is_pending() {
     assert!(matches!(
         sources.route_history(),
         Err(no_readers::Outcome::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn paired_inventory_domain_uses_exact_store_identity_roots_and_transfer() {
+    let lab = Landed::new();
+    let Payload::Transfer { target, .. } = &lab.intent().payload else {
+        unreachable!()
+    };
+    let (endpoint, container) = target.authority_store_id.rsplit_once('/').unwrap();
+    let mut binding: CampaignBinding =
+        serde_json::from_value(qualification::tests::candidate()["binding"].clone()).unwrap();
+    binding.scope.tenant_id = lab.intent().tenant_id.clone();
+    binding.scope.installation_id = target.installation_id.clone();
+    binding.scope.scope_id = target.scope_id.clone();
+    binding.scope.lineage = target.lineage.clone();
+    binding.scope.authority = qualification::TrustedStoreScope {
+        endpoint: endpoint.into(),
+        account: "target".into(),
+        container: container.into(),
+        prefix: target.authority_prefix.clone(),
+        ..binding.scope.authority
+    };
+    binding.scope.operations = qualification::TrustedStoreScope {
+        container: "control".into(),
+        prefix: "ops/".into(),
+        ..binding.scope.authority.clone()
+    };
+    binding.archive = qualification::TrustedStoreScope {
+        container: "data".into(),
+        ..binding.scope.authority.clone()
+    };
+    let candidate: D9Candidate = serde_json::from_value(qualification::tests::candidate()).unwrap();
+    let make = |binding: CampaignBinding| {
+        let authority = Arc::new(Memory::default());
+        let archive = Arc::new(Memory::default());
+        let evidence = Arc::new(Memory::default());
+        TrustedInvocation::for_test(
+            lab.operations(),
+            VECTOR_NOW,
+            binding.clone(),
+            b"target".to_vec(),
+            crate::server::cloud_backup::Sets::new(
+                authority.clone(),
+                archive.clone(),
+                false,
+                binding.scope.authority.prefix.clone(),
+            ),
+            StorePair::for_test(authority, binding.scope.authority.clone()),
+            StorePair::for_test(lab.memory().clone(), binding.scope.operations.clone()),
+            StorePair::for_test(archive, binding.archive.clone()),
+            StorePair::for_test(
+                evidence,
+                qualification::TrustedStoreScope {
+                    container: "evidence".into(),
+                    ..binding.archive.clone()
+                },
+            ),
+            super::super::trusted_invocation::C4Refs::for_test(
+                candidate.c4.foundation.clone(),
+                candidate.c4.foundation.clone(),
+            ),
+        )
+        .unwrap()
+    };
+    let invocation = make(binding.clone());
+    let domain = lab
+        .operations()
+        .no_reader_domain(&invocation, lab.intent())
+        .unwrap();
+    assert_eq!(domain.authority.store_id, target.authority_store_id);
+    assert_eq!(domain.authority.prefix, target.authority_prefix);
+    assert_eq!(domain.operation_root.prefix, "ops");
+    assert!(std::ptr::eq(
+        domain.operations,
+        invocation.operations().store().as_ref()
+    ));
+    binding.scope.scope_id = "another-scope".into();
+    let foreign = make(binding);
+    assert!(matches!(
+        lab.operations().no_reader_domain(&foreign, lab.intent()),
+        Err(no_readers::Outcome::Refused { .. })
     ));
 }
 
@@ -55,19 +218,11 @@ fn decision36_stage_is_closed_and_drops_wire_custody() {
 
 #[test]
 fn incomplete_c4_is_never_an_inventory_authority() {
-    let candidate: D9Candidate = serde_json::from_value(qualification::tests::candidate()).unwrap();
-    let lab = Landed::new();
-    let evidence = Memory::default();
+    let world = VectorWorld::new();
+    let invocation = world.invocation(&world.foundation_ref, &world.live_ref, VECTOR_NOW);
+    world.evidence.memory.remove(&world.live_ref.name);
     assert!(matches!(
-        lab.operations().verify_campaign_c4(
-            &evidence,
-            &candidate.binding,
-            &candidate.c4.foundation,
-            &candidate.c4.foundation,
-            C4Expected::SeedPreflight {
-                coordination: &evidence
-            },
-        ),
+        world.verify(&invocation),
         Err(no_readers::Outcome::Pending { .. })
     ));
 }
@@ -349,17 +504,19 @@ fn complete_scan_requires_raw_artifacts_exact_chain_status_and_terminal() {
 fn complete_multipage_scan_links_each_exact_next_request() {
     let store = Memory::default();
     let mut scan = scan(&store);
+    let terminal_response = scan.pages[0].response.clone();
     let request = retain(
         &store,
-        br#"{"method":"GET","path":"/subscriptions/test?api-version=1&next=2"}"#,
+        br#"{"method":"GET","path":"/subscriptions/test?api-version=1&$skiptoken=2"}"#,
     );
     scan.pages[0].continuation = C4Continuation::Next {
         request_sha256: request.raw_sha256.clone(),
     };
+    scan.pages[0].response = retain(&store, br#"{"nextLink":"https://management.azure.com/subscriptions/test?api-version=1&$skiptoken=2","value":[]}"#);
     scan.pages.push(C4Page {
         ordinal: 1,
         request,
-        response: scan.pages[0].response.clone(),
+        response: terminal_response,
         status_code: 200,
         continuation: C4Continuation::Terminal,
     });
@@ -495,13 +652,13 @@ fn changed_errors_remain_changed_at_the_b_to_k_seam() {
 }
 
 #[test]
-fn c4_invocation_journal_is_create_only_and_never_adopts_reuse() {
+fn c4_invocation_journal_adopts_only_the_identical_stage() {
     let candidate: D9Candidate = serde_json::from_value(qualification::tests::candidate()).unwrap();
     let memory = Arc::new(Memory::default());
     let ops = Operations::new(memory.clone(), "actual-operation-root");
-    let live = retain(memory.as_ref(), b"live packet");
+    let stage = journal_stage(memory.as_ref());
     let invocation = "a".repeat(32);
-    ops.consume_c4_invocation(&candidate.binding, &invocation, &live)
+    ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
         .unwrap();
     let journal: Vec<_> = memory
         .names()
@@ -509,19 +666,30 @@ fn c4_invocation_journal_is_create_only_and_never_adopts_reuse() {
         .filter(|name| name.starts_with("actual-operation-root/c4-invocations/"))
         .collect();
     assert_eq!(journal.len(), 1);
-    assert!(matches!(
-        ops.consume_c4_invocation(&candidate.binding, &invocation, &live),
-        Err(no_readers::Outcome::Pending {
-            category: no_readers::Category::Changed,
-            ..
-        })
-    ));
+    ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
+        .unwrap();
     let restarted = Operations::new(memory, "actual-operation-root");
-    assert!(
-        restarted
-            .consume_c4_invocation(&candidate.binding, &invocation, &live)
-            .is_err()
-    );
+    restarted
+        .consume_c4_invocation(&candidate.binding, &invocation, &stage)
+        .unwrap();
+    let mut other = stage.clone();
+    let C4Stage::SuffixLive(ref mut suffix) = other else {
+        unreachable!()
+    };
+    suffix.fence += 1;
+    assert!(matches!(
+        restarted.consume_c4_invocation(&candidate.binding, &invocation, &other),
+        Err(no_readers::Outcome::Refused { .. })
+    ));
+}
+
+fn journal_stage(memory: &Memory) -> C4Stage {
+    C4Stage::SuffixLive(Box::new(SuffixLiveStage {
+        operation_id: "operation".into(),
+        attempt_id: "attempt".into(),
+        fence: 1,
+        reservation: retain(memory, b"reservation"),
+    }))
 }
 
 #[test]
@@ -530,18 +698,475 @@ fn ambiguous_invocation_journal_never_authorizes_a_call() {
     for fault in [Fault::Before, Fault::After] {
         let memory = Arc::new(Memory::default());
         let ops = Operations::new(memory.clone(), "ops");
-        let live = retain(memory.as_ref(), b"live packet");
+        let stage = journal_stage(memory.as_ref());
         let invocation = "a".repeat(32);
         memory.fault(Op::Put, "/c4-invocations/", fault, 0, 1);
         assert!(
-            ops.consume_c4_invocation(&candidate.binding, &invocation, &live)
+            ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
                 .is_err()
         );
         if fault == Fault::After {
-            assert!(
-                ops.consume_c4_invocation(&candidate.binding, &invocation, &live)
-                    .is_err()
+            ops.consume_c4_invocation(&candidate.binding, &invocation, &stage)
+                .unwrap();
+        }
+    }
+}
+
+const VECTOR_NOW: u64 = 1_796_083_500_000;
+
+struct VectorStore {
+    memory: Memory,
+    revisions: std::collections::BTreeMap<String, String>,
+}
+
+impl ObjectStore for VectorStore {
+    fn get(&self, name: &str, max: u64) -> Result<crate::server::cloud_backup::Blob, StoreError> {
+        let mut blob = self.memory.get(name, max)?;
+        if let Some(revision) = self.revisions.get(name) {
+            blob.etag = revision.clone();
+        }
+        Ok(blob)
+    }
+    fn download(
+        &self,
+        name: &str,
+        out: &mut dyn std::io::Write,
+        max: u64,
+    ) -> Result<u64, StoreError> {
+        self.memory.download(name, out, max)
+    }
+    fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
+        self.memory.put(name, bytes, cond)
+    }
+    fn put_file(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        cond: Cond<'_>,
+    ) -> Result<String, StoreError> {
+        self.memory.put_file(name, path, cond)
+    }
+    fn delete(&self, name: &str) -> Result<(), StoreError> {
+        self.memory.delete(name)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        self.memory.list(prefix)
+    }
+}
+
+struct VectorWorld {
+    evidence: Arc<VectorStore>,
+    evidence_pair: StorePair,
+    authority: Arc<Memory>,
+    operations: Operations,
+    binding: CampaignBinding,
+    foundation_ref: ArtifactRef,
+    live_ref: ArtifactRef,
+}
+
+impl VectorWorld {
+    fn new() -> Self {
+        use base64::Engine;
+        #[derive(Deserialize)]
+        struct Object {
+            bytes_base64: String,
+            name: String,
+            retention_revision: String,
+        }
+        let objects: Vec<Object> = serde_json::from_slice(VECTOR_OBJECTS).unwrap();
+        let memory = Memory::default();
+        let mut revisions = std::collections::BTreeMap::new();
+        for object in objects {
+            let name = format!("retained/{}", object.name);
+            memory.set_raw(
+                &name,
+                &base64::engine::general_purpose::STANDARD
+                    .decode(object.bytes_base64)
+                    .unwrap(),
+            );
+            revisions.insert(name, object.retention_revision);
+        }
+        let evidence = Arc::new(VectorStore { memory, revisions });
+        let binding: CampaignBinding = decode_canonical(VECTOR_BINDING).unwrap();
+        let live: Live = decode_canonical(VECTOR_LIVE).unwrap();
+        let foundation_ref = live.foundation.clone();
+        let evidence_pair = StorePair::for_test(evidence.clone(),
+                    crate::server::failover::operations::phase_two::lifecycle::suffix::qualification::TrustedStoreScope {
+                        container: "s8-evidence".into(), prefix: "retained/".into(), ..binding.archive.clone()
+                    });
+        let operations = Operations::new(
+            Arc::new(Memory::default()),
+            binding.scope.operations.prefix.trim_end_matches('/'),
+        );
+        let mut world = Self {
+            evidence,
+            evidence_pair,
+            authority: Arc::new(Memory::default()),
+            operations,
+            binding,
+            foundation_ref: foundation_ref.clone(),
+            live_ref: foundation_ref,
+        };
+        world.live_ref = world.publish(VECTOR_LIVE);
+        world
+    }
+
+    fn publish(&self, bytes: &[u8]) -> ArtifactRef {
+        let hash = sha256_hex(bytes);
+        let name = format!("objects/{hash}");
+        let full = format!("retained/{name}");
+        let revision = match self.evidence.get(&full, 16 * 1024 * 1024) {
+            Ok(blob) => {
+                assert_eq!(blob.bytes, bytes);
+                blob.etag
+            }
+            Err(StoreError::NotFound) => self.evidence.put(&full, bytes, Cond::Create).unwrap(),
+            Err(error) => panic!("publish: {error:?}"),
+        };
+        ArtifactRef {
+            name,
+            raw_sha256: hash,
+            byte_length: bytes.len() as u64,
+            media_type: "application/json".into(),
+            retention_revision: revision,
+        }
+    }
+
+    fn invocation(
+        &self,
+        foundation: &ArtifactRef,
+        live: &ArtifactRef,
+        now: u64,
+    ) -> TrustedInvocation {
+        let archive: Arc<dyn ObjectStore> = Arc::new(Memory::default());
+        TrustedInvocation::for_test(
+            &self.operations,
+            now,
+            self.binding.clone(),
+            b"target".to_vec(),
+            crate::server::cloud_backup::Sets::new(
+                self.authority.clone(),
+                archive.clone(),
+                false,
+                self.binding.scope.authority.prefix.clone(),
+            ),
+            StorePair::for_test(self.authority.clone(), self.binding.scope.authority.clone()),
+            StorePair::for_test(
+                self.operations.store.clone(),
+                self.binding.scope.operations.clone(),
+            ),
+            StorePair::for_test(archive, self.binding.archive.clone()),
+            self.evidence_pair.clone(),
+            super::super::trusted_invocation::C4Refs::for_test(foundation.clone(), live.clone()),
+        )
+        .unwrap()
+    }
+
+    fn verify(&self, invocation: &TrustedInvocation) -> no_readers::Result<VerifiedCampaignC4> {
+        self.operations.verify_campaign_c4(
+            invocation.evidence().store().as_ref(),
+            invocation.binding(),
+            invocation.c4().foundation(),
+            invocation.c4().live(),
+            C4Expected::SeedPreflight { invocation },
+        )
+    }
+
+    fn preflight(&self) -> (ArtifactRef, ArtifactRef) {
+        let live: Live = decode_canonical(VECTOR_LIVE).unwrap();
+        let C4Stage::SuffixLive(suffix) = live.stage else {
+            unreachable!()
+        };
+        let seed = suffix.reservation;
+        let bytes = Evidence {
+            pair: &self.evidence_pair,
+        }
+        .read(&seed, MAX_BYTES)
+        .unwrap();
+        for leaf in ["seed-intent.json", "seed-receipt.json"] {
+            self.authority.set_raw(
+                &format!(
+                    "{}seed-origins/v1/{}/{leaf}",
+                    self.binding.scope.authority.prefix, self.binding.scope.tenant_id
+                ),
+                &bytes,
             );
         }
+        let mut live: Live = decode_canonical(VECTOR_LIVE).unwrap();
+        let mut foundation: Foundation = decode_canonical(VECTOR_FOUNDATION).unwrap();
+        let ledger = (0..foundation.ledger_records)
+            .map(|event| format!("{{\"event\":{event}}}\n"))
+            .collect::<String>();
+        let mut reference = self.publish(ledger.as_bytes());
+        reference.media_type = "application/x-ndjson".into();
+        foundation.ledger = reference.clone();
+        live.ledger = reference;
+        live.ledger_records = foundation.ledger_records;
+        let foundation_ref = self.publish(&canonical(&foundation).unwrap());
+        live.foundation = foundation_ref.clone();
+        live.foundation_digest = tagged(C4_FOUNDATION_SCHEMA, &foundation).unwrap();
+        live.stage = C4Stage::SeedPreflight {
+            seed_intent: seed.clone(),
+            seed_receipt: seed,
+        };
+        (foundation_ref, self.publish(&canonical(&live).unwrap()))
+    }
+}
+
+#[test]
+fn c4_v1_vectors_verify_all_retained_packets_and_seed_preflight_end_to_end() {
+    let world = VectorWorld::new();
+    assert_eq!(
+        time_seconds("2026-12-01T00:05:00Z").unwrap() * 1000,
+        VECTOR_NOW
+    );
+    let foundation: Foundation = decode_canonical(VECTOR_FOUNDATION).unwrap();
+    let live: Live = decode_canonical(VECTOR_LIVE).unwrap();
+    assert!(matches!(verify_packets(
+        &Evidence {
+            pair: &world.evidence_pair,
+        },
+        &world.binding,
+        &world.foundation_ref,
+        &foundation,
+        &live,
+        VECTOR_NOW,
+    ), Err(no_readers::Outcome::Pending { reason, .. }) if reason.contains("ledger")));
+    let (foundation_ref, preflight) = world.preflight();
+    let invocation = world.invocation(&foundation_ref, &preflight, VECTOR_NOW);
+    let proof = world
+        .verify(&invocation)
+        .expect("retained vector preflight should verify");
+    assert_eq!(
+        proof.foundation_digest(),
+        &tagged(
+            C4_FOUNDATION_SCHEMA,
+            &decode_canonical::<Foundation>(
+                &Evidence {
+                    pair: &world.evidence_pair
+                }
+                .read(&foundation_ref, MAX_BYTES)
+                .unwrap()
+            )
+            .unwrap()
+        )
+        .unwrap()
+    );
+    world
+        .verify(&invocation)
+        .expect("same invocation and stage adopts exact readback");
+    let stale = world.invocation(&foundation_ref, &preflight, VECTOR_NOW + 301_000);
+    assert!(
+        matches!(
+            world.verify(&stale),
+            Err(no_readers::Outcome::Pending { .. })
+        ),
+        "freshness must be checked even after invocation adoption"
+    );
+}
+
+#[test]
+fn c4_v1_matrix_pages_bindings_and_artifacts_fail_closed() {
+    let world = VectorWorld::new();
+    let (foundation_ref, live_ref) = world.preflight();
+    let store = Evidence {
+        pair: &world.evidence_pair,
+    };
+    let first: Foundation =
+        decode_canonical(&store.read(&foundation_ref, MAX_BYTES).unwrap()).unwrap();
+    let current: Live = decode_canonical(&store.read(&live_ref, MAX_BYTES).unwrap()).unwrap();
+    verify_packets(
+        &store,
+        &world.binding,
+        &foundation_ref,
+        &first,
+        &current,
+        VECTOR_NOW,
+    )
+    .unwrap();
+    for mutation in 0..25 {
+        let mut foundation = first.clone();
+        let mut live = current.clone();
+        match mutation {
+                    0 => live.scans[0].kind = live.scans[0].kind.to_ascii_uppercase(),
+                    1 => live.scans.push(live.scans[0].clone()),
+                    2 => live.scans.retain(|scan| !scan.kind.ends_with(&world.binding.principals.run.object_id)),
+                    3 => live.scans[0].kind = "unknown:/subscriptions/other".into(),
+                    4 => live.scans[0].kind = "revisions:/subscriptions/other/resourcegroups/other/providers/microsoft.app/containerapps/app".into(),
+                    5 => live.scans[0].status = C4ScanStatus::Incomplete,
+                    6 => live.scans[0].pages[0].status_code = 403,
+                    7 => live.scans[0].pages[0].ordinal = 2,
+                    8 => live.scans[0].request_sha256 = "f".repeat(64),
+                    9 => live.scans[0].pages[0].continuation = C4Continuation::Next { request_sha256: "f".repeat(64) },
+                    10 => live.scans[0].pages[0].response.byte_length += 1,
+                    11 => live.scans[0].pages[0].response.retention_revision = "\"foreign\"".into(),
+                    12 => live.binding_digest.value = "f".repeat(64),
+                    13 => foundation.binding.scope.tenant_id = "f".repeat(32),
+                    14 => live.foundation_digest.domain = "sha256".into(),
+                    15 => foundation.evidence_container_id = container_id(&world.binding, "otheraccount", "s8-evidence"),
+                    16 => foundation.evidence_container_id = container_id(&world.binding, &world.binding.archive.account, &world.binding.archive.container),
+                    17 => live.observed_to = "2026-12-01T00:05:31Z".into(),
+                    18 => live.observed_from = "2026-11-30T23:59:59Z".into(),
+                    19 => live.ledger_records += 1,
+                    20 => live.bypass.digest.domain = "raw-sha256".into(),
+                    21 => {
+                        let scan = live.scans.iter_mut().find(|scan| scan.kind.starts_with("identity:")).unwrap();
+                        scan.kind = scan.kind.replace("identity:/subscriptions/", "identity:/SUBSCRIPTIONS/");
+                        live.scans.sort_by(|left, right| left.kind.cmp(&right.kind));
+                    }
+                    22 => live.scans.iter_mut().find(|scan| scan.kind.starts_with("role-definition:")).unwrap().status = C4ScanStatus::Incomplete,
+                    23 => live.scans[0].pages[0].response.name = "foreign/object".into(),
+                    _ => live.bypass.nonempty = false,
+                }
+        if [13, 15, 16].contains(&mutation) {
+            live.foundation_digest = tagged(C4_FOUNDATION_SCHEMA, &foundation).unwrap();
+        }
+        assert!(
+            verify_packets(
+                &store,
+                &world.binding,
+                &foundation_ref,
+                &foundation,
+                &live,
+                VECTOR_NOW
+            )
+            .is_err(),
+            "accepted mutation {mutation}"
+        );
+    }
+}
+
+#[test]
+fn c4_v1_suffix_grant_comes_from_live_custody_not_packet_fields() {
+    let lab = Landed::new();
+    let owned = lab.claim("suffix").unwrap();
+    retain_identity(&lab, &owned);
+    let sources = lab
+        .operations()
+        .no_reader_sources(lab.objects(), lab.intent(), &owned)
+        .unwrap();
+    let stage = SuffixLiveStage {
+        operation_id: owned.operation_id().into(),
+        attempt_id: owned.attempt().into(),
+        fence: owned.fence_generation(),
+        reservation: retain(&Memory::default(), b"reservation"),
+    };
+    sources.verify_stage_grant(&stage).unwrap();
+    for mutation in 0..3 {
+        let mut other = stage.clone();
+        match mutation {
+            0 => other.operation_id = "another-operation".into(),
+            1 => other.attempt_id = "another-attempt".into(),
+            _ => other.fence += 1,
+        }
+        assert!(matches!(
+            sources.verify_stage_grant(&other),
+            Err(no_readers::Outcome::Refused { .. })
+        ));
+    }
+}
+
+#[test]
+fn c4_v1_evidence_scope_checks_account_and_container_independently_of_the_packet() {
+    let world = VectorWorld::new();
+    let (foundation_ref, live_ref) = world.preflight();
+    let store = Evidence {
+        pair: &world.evidence_pair,
+    };
+    let foundation: Foundation =
+        decode_canonical(&store.read(&foundation_ref, MAX_BYTES).unwrap()).unwrap();
+    let live: Live = decode_canonical(&store.read(&live_ref, MAX_BYTES).unwrap()).unwrap();
+    for mutation in 0..2 {
+        let mut scope = world.evidence_pair.scope().clone();
+        if mutation == 0 {
+            scope.account = "anotheraccount".into();
+        } else {
+            scope.container = world.binding.archive.container.clone();
+        }
+        let mut foundation = foundation.clone();
+        foundation.evidence_container_id =
+            container_id(&world.binding, &scope.account, &scope.container);
+        let mut live = live.clone();
+        live.foundation_digest = tagged(C4_FOUNDATION_SCHEMA, &foundation).unwrap();
+        let pair = StorePair::for_test(world.evidence.clone(), scope);
+        assert!(matches!(
+            verify_packets(
+                &Evidence { pair: &pair },
+                &world.binding,
+                &foundation_ref,
+                &foundation,
+                &live,
+                VECTOR_NOW
+            ),
+            Err(no_readers::Outcome::Refused { .. })
+        ));
+    }
+}
+#[test]
+fn c4_v1_stage_bytes_are_product_bytes_not_product_etags() {
+    let world = VectorWorld::new();
+    let (foundation_ref, preflight) = world.preflight();
+    let invocation = world.invocation(&foundation_ref, &preflight, VECTOR_NOW);
+    world.verify(&invocation).unwrap();
+    let name = format!(
+        "{}seed-origins/v1/{}/seed-intent.json",
+        world.binding.scope.authority.prefix, world.binding.scope.tenant_id
+    );
+    let old = world.authority.get(&name, MAX_BYTES).unwrap();
+    world.authority.set_raw(&name, &old.bytes);
+    world
+        .verify(&invocation)
+        .expect("product ETag is not retention_revision");
+    world.authority.set_raw(&name, b"changed");
+    assert!(matches!(
+        world.verify(&invocation),
+        Err(no_readers::Outcome::Refused { .. })
+    ));
+}
+
+#[test]
+fn c4_v1_closed_findings_report_codes_and_enforce_order_and_disposition() {
+    let refused = Finding {
+        code: "c4_binding_mismatch".into(),
+        disposition: "refuse".into(),
+        subject: "/identity".into(),
+    };
+    assert!(
+        matches!(verify_findings("REFUSED", std::slice::from_ref(&refused)),
+                Err(no_readers::Outcome::Refused { reason, .. }) if reason.contains("c4_reader_capable_credential") && reason.contains("c4_binding_mismatch"))
+    );
+    assert!(matches!(
+        verify_findings(
+            "INCOMPLETE",
+            &[Finding {
+                code: "c4_scan_incomplete".into(),
+                disposition: "pending".into(),
+                subject: "resources".into()
+            }]
+        ),
+        Err(no_readers::Outcome::Pending { .. })
+    ));
+    for findings in [
+        vec![refused.clone(), refused.clone()],
+        vec![Finding {
+            code: "unrecognized".into(),
+            ..refused.clone()
+        }],
+        vec![Finding {
+            disposition: "pending".into(),
+            ..refused.clone()
+        }],
+        vec![
+            Finding {
+                code: "c4_w1_present".into(),
+                ..refused.clone()
+            },
+            refused.clone(),
+        ],
+    ] {
+        assert!(matches!(
+            verify_findings("REFUSED", &findings),
+            Err(no_readers::Outcome::Pending { .. })
+        ));
     }
 }
