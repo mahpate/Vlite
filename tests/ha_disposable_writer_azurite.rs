@@ -5533,6 +5533,40 @@ fn attempt_object(files: &fixture::AuthorityFiles, epoch: u64, leaf: &str) -> St
     format!("{prefix}writer-attempts/v1/e-{epoch:020}/{leaf}")
 }
 
+/// Epoch `epoch`'s attempt objects in the authority store, split into the rest (full names) and
+/// its membership (decision 38: the names under `members/`, sorted). Every start registers its
+/// member there before its reservation, and publishes its central claim request there just
+/// before its claim's compare-and-swap, so a receipt is only ever among the rest.
+fn epoch_objects(
+    fixture: &Fixture,
+    files: &fixture::AuthorityFiles,
+    epoch: u64,
+) -> HarnessResult<(Vec<String>, Vec<String>)> {
+    let members = attempt_object(files, epoch, "members/");
+    let (mut rest, mut names) = (Vec::new(), Vec::new());
+    for item in fixture.list_blobs(
+        fixture.containers().coord(),
+        &attempt_object(files, epoch, ""),
+    )? {
+        match item.name.strip_prefix(&members) {
+            Some(leaf) => names.push(leaf.to_owned()),
+            None => rest.push(item.name),
+        }
+    }
+    names.sort();
+    Ok((rest, names))
+}
+
+/// An epoch's membership names: `count` members, the central claim requests of the nonces
+/// `requested`, and the head.
+fn membership_names(count: u64, requested: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = (1..=count).map(|seq| format!("{seq:020}.json")).collect();
+    names.extend(requested.iter().map(|nonce| format!("{nonce}.claim.json")));
+    names.push("head.json".to_owned());
+    names.sort();
+    names
+}
+
 /// R01, same-E contenders, with `winner` (0 for A, 1 for B) released first. A and B start at
 /// E from the unclaimed R(E), each on its own image root, so the roots and nonces differ, and
 /// each parks once restored, before its claim. Released first, the winner claims and parks
@@ -5600,10 +5634,11 @@ fn r01_same_e_contenders(case: &str, winner: usize) {
             a.site.attempt != b.site.attempt && a.files.image_root != b.files.image_root,
             "the nonces and roots differ"
         );
-        let objects = attempt_object(&files, epoch, "");
+        // Each contender registered its member in E's membership before its reservation;
+        // neither has published a claim request or a claim.
         assert_eq!(
-            fixture.list_blobs(fixture.containers().coord(), &objects)?,
-            [],
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![], membership_names(2, &[])),
             "no claim published yet"
         );
         let (mut w, mut l) = if winner == 0 { (a, b) } else { (b, a) };
@@ -5661,12 +5696,15 @@ fn r01_same_e_contenders(case: &str, winner: usize) {
         );
         // The one claim receipt published is exactly the winner's `receipt.json`.
         let claim_name = attempt_object(&files, epoch, "claim.json");
-        let published: Vec<String> = fixture
-            .list_blobs(fixture.containers().coord(), &objects)?
-            .into_iter()
-            .map(|item| item.name)
-            .collect();
-        assert_eq!(published, [claim_name.as_str()], "one claim receipt");
+        // Beside it, E's membership holds the winner's central claim request.
+        assert_eq!(
+            epoch_objects(fixture, &files, epoch)?,
+            (
+                vec![claim_name.clone()],
+                membership_names(2, &[w.site.attempt.as_str()])
+            ),
+            "one claim receipt"
+        );
         let (database, _) = image_root::attempt_database(&w.files, attempt)?;
         let receipt_bytes = std::fs::read(database.with_file_name("receipt.json")).unwrap();
         assert_eq!(
@@ -5746,12 +5784,13 @@ fn r01_same_e_contenders(case: &str, winner: usize) {
             c_w,
             "the record is still exactly C_W(E)"
         );
-        let published: Vec<String> = fixture
-            .list_blobs(fixture.containers().coord(), &objects)?
-            .into_iter()
-            .map(|item| item.name)
-            .collect();
-        assert_eq!(published, [claim_name], "still one claim receipt");
+        // The loser's central claim request was published before its compare-and-swap lost.
+        let requested = [w.site.attempt.as_str(), l.site.attempt.as_str()];
+        assert_eq!(
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![claim_name], membership_names(2, &requested)),
+            "still one claim receipt"
+        );
         // Released, the winner binds, publishes its first head and confirms it: S_W(E,H_W;H1).
         w.control.release(&parked, soon(30))?;
         let port = w.writer.wait_listening(soon(30))?;
@@ -5894,7 +5933,8 @@ s7_test! {
                     quarantined_unix_ms: *quarantined_unix_ms,
                 };
                 assert_eq!(attempt, &view(contender, epoch, outcome), "Q(writer_authority_conflict, restored), with no receipt");
-                assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch, ""))?, [], "no claim receipt at E={epoch}");
+                // Its member and its central claim request, published before its compare-and-swap lost.
+                assert_eq!(epoch_objects(fixture, &files, epoch)?, (vec![], membership_names(1, &[contender.site.attempt.as_str()])), "no claim receipt at E={epoch}");
             }
             // Neither stale claim changed the record: exactly (E+2, Recovering, head null, base H1).
             assert_eq!(fixture.show("show-final", &files)?, t2, "the second transfer's record");
@@ -6025,7 +6065,8 @@ s7_test! {
     /// on the same root. Once B is announced, and before it continues, the harness occupies B's
     /// nonce, its intent and its attempt directory, with a strict copy of A's retained attempt,
     /// which the server's own offline reader reads as an attempt of B's nonce. Continued, B
-    /// registers its attempt in the epoch's history (C2c) and then refuses its create-new
+    /// registers its attempt in the epoch's history (C2c) and its member in the epoch's
+    /// membership in the authority store (decision 38), and then refuses its create-new
     /// intent: `writer_image_attempt_exists` (409), exit 1, no HTTP. Under the root only that
     /// registration and the capacity ledger, whose reservation B released, change: the occupied
     /// attempt, A's attempt and every other byte are kept, and no Q is written. The record stays
@@ -6118,7 +6159,8 @@ s7_test! {
             // Kept: both attempts as they were, the record exactly R(E), and no claim receipt.
             assert_eq!(image_root::attempts(&files, &lineage, epoch)?, kept, "no Q, no adoption");
             assert_eq!(fixture.show("show-refused", &files)?, boot.recovering, "R(E)");
-            assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch, ""))?, [], "no claim receipt");
+            // E's membership: A's member and B's, each registered before its reservation, and no claim request.
+            assert_eq!(epoch_objects(fixture, &files, epoch)?, (vec![], membership_names(2, &[])), "no claim receipt");
             Ok(())
         });
     }
@@ -6326,9 +6368,10 @@ s7_test! {
             let AttemptOutcome::Quarantined { quarantined_unix_ms, .. } = &attempt.outcome else { panic!("Q_A: {attempt:#?}") };
             let q_a = view(AttemptOutcome::Quarantined { reason: WRITER_AUTHORITY_CONFLICT.code.into(), stage: "restored".into(), claim: None, quarantined_unix_ms: *quarantined_unix_ms });
             assert_eq!(attempt, &q_a, "Q_A(writer_authority_conflict, restored), with no receipt");
-            for at in [epoch, epoch + 1] {
-                assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, at, ""))?, [], "no claim receipt at E={at}");
-            }
+            // At E, A's member and its central claim request, published before its
+            // compare-and-swap lost; at E+1, nothing before B starts.
+            assert_eq!(epoch_objects(fixture, &files, epoch)?, (vec![], membership_names(1, &[nonce.as_str()])), "no claim receipt at E={epoch}");
+            assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch + 1, ""))?, [], "nothing at E+1 before B");
             // Before B, exactly T(H_seed).
             assert_eq!(fixture.show("show-before-b", &files)?, t, "exactly T(H_seed)");
             // B at E+1, on its own root: S_B(E+1, H_B; H_seed), with R_B and no Q_B, serving
@@ -6494,12 +6537,10 @@ fn killed_then_fresh(case: &str, crash: Crash) {
             seeded.recovering,
             "exactly R(E), revision and ETag included"
         );
+        // E's membership: A's member, registered before its reservation, and no claim request.
         assert_eq!(
-            fixture.list_blobs(
-                fixture.containers().coord(),
-                &attempt_object(&files, epoch, "")
-            )?,
-            [],
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![], membership_names(1, &[])),
             "no claim receipt"
         );
         // B, on the same root at the same E, with a fresh nonce.
@@ -6844,12 +6885,10 @@ fn storage_full_then_fresh(case: &str, fault: Fault) {
             attempt, &q_a,
             "Q_A(writer_image_space_insufficient, intent), with no receipt"
         );
+        // E's membership: A's member, registered before its reservation, and no claim request.
         assert_eq!(
-            fixture.list_blobs(
-                fixture.containers().coord(),
-                &attempt_object(&files, epoch, "")
-            )?,
-            [],
+            epoch_objects(fixture, &files, epoch)?,
+            (vec![], membership_names(1, &[])),
             "no claim receipt"
         );
         assert_eq!(
