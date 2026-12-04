@@ -2,6 +2,13 @@
 
 You are a worker for the HA CI-green session of `mahpate/Vlite`. This is a **validation-only** task. Do not change any tracked file. You produce exactly one new file, the results file named below.
 
+**Explicitly allowed, and required by this task.** These do not breach the checkout-only or no-commit rules, because nothing in this task's own checkout changes except the results file:
+- `git worktree add --detach` scratch worktrees **outside** this checkout;
+- the suite's own fixture, which creates a temporary foreign git repository with a commit under `%TEMP%`, outside the checkout. This runs on every invocation; CI does the same;
+- the runner's in-place edits inside those scratch worktrees, each restored byte for byte.
+
+Do not refuse on these grounds. A previous attempt marked all 47 NOT RUN for this reason. Another worker ran the identical brief on Windows PowerShell 5.1 without issue.
+
 ## What is under test
 
 The base commit of this task's checkout contains the h-steps commit. It is the parent of the commit that added this `pool-briefs/` directory. That commit binds the S8 harness's two driver steps, `seed` (`authority seed-publish`) and `binding` (`tenant-deployment campaign-binding`), in `deploy/azure-container-apps/ha/s8-driver-steps.ps1`. It also does the following:
