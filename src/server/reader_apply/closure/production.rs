@@ -341,6 +341,48 @@ impl<'a> Backend<'a> {
         }
         Ok(Some(receipt.plan))
     }
+
+    fn archive_closure(&self, head: &HeadRef) -> Result<ReferenceClosure> {
+        self.fresh()?;
+        let (_, prefix) = self.sets.coordination();
+        let root = format!("{prefix}sets/{}/", head.set_id);
+        let mut objects = self
+            .sets
+            .ha_head_objects(head)
+            .map_err(|_| ClosureError::Unavailable("complete archive object references"))?
+            .into_iter()
+            .map(|object| {
+                (
+                    object.name.clone(),
+                    ObjectRef {
+                        name: object.name,
+                        sha256: object.sha256,
+                        etag: object.etag,
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let manifest = objects
+            .remove(&format!("{root}manifest.json"))
+            .ok_or(ClosureError::Unavailable("archive manifest reference"))?;
+        let index = head
+            .index_sha256
+            .as_ref()
+            .map(|digest| {
+                objects
+                    .remove(&format!("{root}objects/{digest}"))
+                    .ok_or(ClosureError::Unavailable("archive index reference"))
+            })
+            .transpose()?;
+        let closure = ReferenceClosure {
+            head: head.clone(),
+            manifest,
+            segments: objects.into_values().collect(),
+            index,
+        };
+        validate_closure(&closure)?;
+        Ok(closure)
+    }
 }
 
 fn valid_owner(owner: &Owner) -> bool {
@@ -380,21 +422,6 @@ impl ClosurePort for Backend<'_> {
         };
         let roster = inputs.roster()?;
         let target = inputs.target_route(startup)?;
-        let observed = self
-            .sets
-            .read_authority()
-            .map_err(|_| ClosureError::Unavailable("authority"))?
-            .ok_or(ClosureError::Unavailable("authority"))?;
-        let base = observed
-            .record
-            .base
-            .as_ref()
-            .ok_or(ClosureError::Changed("current base"))?;
-        let head = observed
-            .record
-            .head
-            .as_ref()
-            .ok_or(ClosureError::Changed("current head"))?;
         let plan = Plan {
             binding: self.binding.clone(),
             inventory: Inventory {
@@ -403,8 +430,8 @@ impl ClosurePort for Backend<'_> {
                 desired: 0,
                 old: vec![],
                 successors: vec![],
-                current: vec![self.closure(base)?],
-                replacement: vec![self.closure(head)?],
+                current: vec![],
+                replacement: vec![],
                 inflight: vec![],
                 restores: vec![],
                 writer_roots: vec![],
@@ -510,88 +537,24 @@ impl ClosurePort for Backend<'_> {
         Ok((blob.bytes, blob.etag))
     }
 
-    fn closure(&self, head: &HeadRef) -> Result<ReferenceClosure> {
-        self.fresh()?;
-        if !matches!(self.binding.authority, Authority::NoReadersAuthorization(_)) {
-            return Err(ClosureError::Unavailable(
+    fn closure(&self, _: &HeadRef) -> Result<ReferenceClosure> {
+        match self.binding.authority {
+            Authority::NoReadersAuthorization(_) => {
+                Err(ClosureError::Invalid("an ABSENT plan names no closure"))
+            }
+            Authority::ReaderEnrollment(_) => Err(ClosureError::Unavailable(
                 "complete archive object references",
-            ));
+            )),
         }
-        let (_, prefix) = self.sets.coordination();
-        let root = format!("{prefix}sets/{}/", head.set_id);
-        let mut objects = self
-            .sets
-            .ha_head_objects(head)
-            .map_err(|_| ClosureError::Unavailable("complete archive object references"))?
-            .into_iter()
-            .map(|object| {
-                (
-                    object.name.clone(),
-                    ObjectRef {
-                        name: object.name,
-                        sha256: object.sha256,
-                        etag: object.etag,
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        let manifest = objects
-            .remove(&format!("{root}manifest.json"))
-            .ok_or(ClosureError::Unavailable("archive manifest reference"))?;
-        let index = head
-            .index_sha256
-            .as_ref()
-            .map(|digest| {
-                objects
-                    .remove(&format!("{root}objects/{digest}"))
-                    .ok_or(ClosureError::Unavailable("archive index reference"))
-            })
-            .transpose()?;
-        let closure = ReferenceClosure {
-            head: head.clone(),
-            manifest,
-            segments: objects.into_values().collect(),
-            index,
-        };
-        validate_closure(&closure)?;
-        Ok(closure)
     }
 
-    fn hold(&self, id: &str, closure: &ReferenceClosure, reason: &str) -> Result<HeldReference> {
-        if !matches!(self.binding.authority, Authority::NoReadersAuthorization(_)) {
-            return Err(ClosureError::Unavailable(SOURCES));
-        }
-        let plan = self.plan()?;
-        // Amendment 3 AB2 admits ledger-only holds for ABSENT, never Handoff.
-        if self.closure(&closure.head)? != *closure {
-            return Err(ClosureError::Changed("hold archive closure"));
-        }
-        let old = plan.inventory.current.contains(closure)
-            && hold_id(&self.binding, "old", closure, reason)? == id;
-        let replacement = plan.inventory.replacement.contains(closure)
-            && hold_id(&self.binding, "replacement", closure, reason)? == id;
-        if reason != format!("lifecycle:{}", self.binding.operation) || !(old || replacement) {
-            return Err(ClosureError::Invalid("hold identity or content"));
-        }
-        let reference = HeldReference {
-            id: id.into(),
-            reason: reason.into(),
-            closure: closure.clone(),
-        };
-        let hold = Hold {
-            plan,
-            reference: reference.clone(),
-            released: false,
-        };
-        self.update(|ledger| match ledger.holds.get(id) {
-            Some(prior) if prior == &hold => Ok(()),
-            Some(_) => Err(ClosureError::Changed("create-only hold content")),
-            None => {
-                ledger.holds.insert(id.into(), hold);
-                Ok(())
+    fn hold(&self, _: &str, _: &ReferenceClosure, _: &str) -> Result<HeldReference> {
+        match self.binding.authority {
+            Authority::NoReadersAuthorization(_) => {
+                Err(ClosureError::Invalid("an ABSENT plan names no closure"))
             }
-        })?;
-        Ok(reference)
+            Authority::ReaderEnrollment(_) => Err(ClosureError::Unavailable(SOURCES)),
+        }
     }
 
     fn held(&self, id: &str) -> Result<Option<HeldReference>> {

@@ -247,9 +247,6 @@ fn fixture() -> (
             etag,
         }),
     };
-    let record = env.sets.read_authority().unwrap().unwrap().record;
-    let base = archive_reference(&env.sets, &env.data, record.base.as_ref().unwrap()).unwrap();
-    let head = archive_reference(&env.sets, &env.data, record.head.as_ref().unwrap()).unwrap();
     let plan = Plan {
         binding,
         inventory: Inventory {
@@ -258,8 +255,8 @@ fn fixture() -> (
             desired: 0,
             old: vec![],
             successors: vec![],
-            current: vec![base],
-            replacement: vec![head],
+            current: vec![],
+            replacement: vec![],
             inflight: vec![],
             restores: vec![],
             writer_roots: vec![],
@@ -594,72 +591,60 @@ fn prepared_restart_keeps_fixed_ids_and_never_adopts_an_unindexed_checkpoint() {
 }
 
 #[test]
-fn drained_and_every_partial_release_resume_with_exact_retained_history() {
-    for released in 0..=1 {
+fn absent_drained_resume_has_no_holds_or_release_events() {
+    for fence in [1, 2] {
         let (env, verified, sources) = fixture();
         let a = backend(&env.sets, &verified, &sources);
         let receipt = drained(&a);
-        assert_eq!(receipt.old_holds.len(), 1);
-        let drained_digest = journal::load(&a, &a, &a.binding, &owner(1))
-            .unwrap()
-            .digest
-            .unwrap();
-        for reference in receipt.old_holds.iter().take(released) {
-            intent(&a, reference);
-            a.release(reference, &a.binding, &owner(1)).unwrap();
-            let entries = a.entries(&a.binding).unwrap();
-            journal::append(
-                &a,
-                &a.binding,
-                &owner(1),
-                &entries,
-                Event::ReleaseSettled {
-                    hold: reference.id.clone(),
-                    drained: drained_digest.clone(),
-                },
-            )
-            .unwrap();
-        }
+        assert!(receipt.old_holds.is_empty());
+        assert!(receipt.replacement_holds.is_empty());
         let b = backend(&env.sets, &verified, &sources);
-        b.take_over(&owner(2)).unwrap();
-        let Resumed::Drained(resolved) = resumed(&b, &owner(2)).unwrap() else {
+        b.take_over(&owner(fence)).unwrap();
+        let Resumed::Drained(resolved) = resumed(&b, &owner(fence)).unwrap() else {
             panic!("must recover Drained");
         };
         assert!(matches!(resolved.kind(), ClosureKind::NoReadersRequired(_)));
         assert!(matches!(
-            resumed(&b, &owner(2)).unwrap(),
+            resumed(&b, &owner(fence)).unwrap(),
             Resumed::Closed(_)
         ));
-        for reference in &receipt.old_holds {
-            assert!(b.held(&reference.id).unwrap().is_none());
-        }
-        for reference in &receipt.replacement_holds {
-            assert_eq!(b.held(&reference.id).unwrap().as_ref(), Some(reference));
-        }
-        assert_eq!(b.read().unwrap().unwrap().0.holds.len(), 2);
+        let ledger = b.read().unwrap().unwrap().0;
+        assert!(ledger.holds.is_empty());
+        assert!(
+            ledger
+                .entries
+                .iter()
+                .all(|entry| matches!(entry.event, Event::Checkpoint { .. }))
+        );
     }
 }
 
 #[test]
-fn ambiguous_hold_checkpoint_and_release_keep_protections_and_settle_exactly() {
+fn absent_refuses_holds_and_ambiguous_checkpoint_settles_without_them() {
     for fault in [Fault::Before, Fault::After] {
         let (env, verified, sources) = fixture();
         let a = backend(&env.sets, &verified, &sources);
         a.take_over(&owner(1)).unwrap();
-        let plan = a.plan().unwrap();
-        let reference = &plan.inventory.current[0];
+        let head = env
+            .sets
+            .read_authority()
+            .unwrap()
+            .unwrap()
+            .record
+            .head
+            .unwrap();
+        let reference = archive_reference(&env.sets, &env.data, &head).unwrap();
         let reason = format!("lifecycle:{}", a.binding.operation);
-        let id = hold_id(&a.binding, "old", reference, &reason).unwrap();
-        env.meta.fault(Op::Put, "head.json", fault, 0, 1);
-        let outcome = a.hold(&id, reference, &reason);
-        if fault == Fault::Before {
-            assert!(outcome.is_err());
-            assert!(a.held(&id).unwrap().is_none());
-        } else {
-            assert!(outcome.is_ok());
-            assert!(a.held(&id).unwrap().is_some());
-        }
-        a.hold(&id, reference, &reason).unwrap();
+        let id = hold_id(&a.binding, "old", &reference, &reason).unwrap();
+        assert_eq!(
+            a.hold(&id, &reference, &reason),
+            Err(ClosureError::Invalid("an ABSENT plan names no closure"))
+        );
+        assert_eq!(
+            a.closure(&head),
+            Err(ClosureError::Invalid("an ABSENT plan names no closure"))
+        );
+        assert!(a.read().unwrap().unwrap().0.holds.is_empty());
         env.meta.fault(Op::Put, "checkpoints/", fault, 0, 1);
         let outcome = begin(&a, &a, &env.sets, &verified, &a.binding, &owner(1));
         if fault == Fault::Before {
@@ -677,27 +662,6 @@ fn ambiguous_hold_checkpoint_and_release_keep_protections_and_settle_exactly() {
             assert!(outcome.is_ok());
         }
     }
-    let (env, verified, sources) = fixture();
-    let a = backend(&env.sets, &verified, &sources);
-    let receipt = drained(&a);
-    let reference = &receipt.old_holds[0];
-    intent(&a, reference);
-    env.meta.fault(Op::Put, "head.json", Fault::After, 0, 1);
-    let meta = env.meta.clone();
-    env.meta.hook(Op::Put, &a.head_key(), move || {
-        meta.fault(Op::Get, "head.json", Fault::Before, 0, 1);
-    });
-    assert!(a.release(reference, &a.binding, &owner(1)).is_err());
-    assert!(a.held(&reference.id).unwrap().is_none());
-    let b = backend(&env.sets, &verified, &sources);
-    b.take_over(&owner(2)).unwrap();
-    assert!(matches!(
-        resumed(&b, &owner(2)).unwrap(),
-        Resumed::Drained(_)
-    ));
-    for replacement in receipt.replacement_holds {
-        assert!(b.held(&replacement.id).unwrap().is_some());
-    }
 }
 
 #[test]
@@ -711,7 +675,7 @@ fn lost_prepared_readback_retains_all_holds_and_retry_adopts_exact_payload() {
     });
     assert!(begin(&a, &a, &env.sets, &verified, &a.binding, &owner(1)).is_err());
     let before = a.read().unwrap().unwrap().0;
-    assert_eq!(before.holds.len(), 2);
+    assert!(before.holds.is_empty());
     assert!(before.holds.values().all(|hold| !hold.released));
     assert!(before.entries.is_empty());
     assert!(matches!(
@@ -720,27 +684,16 @@ fn lost_prepared_readback_retains_all_holds_and_retry_adopts_exact_payload() {
     ));
     let held = begin(&a, &a, &env.sets, &verified, &a.binding, &owner(1)).unwrap();
     assert_eq!(before.holds, a.read().unwrap().unwrap().0.holds);
-    assert_eq!(held.receipt.old_holds.len(), 1);
+    assert!(held.receipt.old_holds.is_empty());
 }
 
 #[test]
-fn takeover_rejects_paused_append_hold_and_release_at_store_cas() {
-    for effect in ["append", "hold", "release"] {
+fn takeover_rejects_paused_absent_append_at_store_cas() {
+    {
+        let effect = "append";
         let (env, verified, sources) = fixture();
         let a = backend(&env.sets, &verified, &sources);
-        let reference = if effect == "hold" {
-            a.take_over(&owner(1)).unwrap();
-            None
-        } else {
-            Some(drained(&a).old_holds[0].clone())
-        };
-        if effect == "release" {
-            intent(&a, reference.as_ref().unwrap());
-        }
-        let plan = a.plan().unwrap();
-        let extra = &plan.inventory.replacement[0];
-        let reason = format!("lifecycle:{}", a.binding.operation);
-        let id = hold_id(&a.binding, "replacement", extra, &reason).unwrap();
+        let receipt = drained(&a);
         let entries = a.entries(&a.binding).unwrap();
         let entry = Entry {
             schema: INDEX_SCHEMA.into(),
@@ -749,15 +702,8 @@ fn takeover_rejects_paused_append_hold_and_release_at_store_cas() {
             previous: entries
                 .last()
                 .map(|entry| cloud::sha_hex(&encode(entry).unwrap())),
-            event: Event::ReleaseIntent {
-                hold: reference
-                    .as_ref()
-                    .map(|reference| reference.id.clone())
-                    .unwrap_or_default(),
-                drained: journal::load(&a, &a, &a.binding, &owner(1))
-                    .unwrap()
-                    .digest
-                    .unwrap_or_default(),
+            event: Event::Checkpoint {
+                digest: cloud::sha_hex(&encode(&receipt).unwrap()),
             },
         };
         let before = a.read().unwrap().unwrap().0;
@@ -771,16 +717,8 @@ fn takeover_rejects_paused_append_hold_and_release_at_store_cas() {
         });
         std::thread::scope(|scope| {
             let a = &a;
-            let reference = &reference;
             let entry = &entry;
-            let id = &id;
-            let reason = &reason;
-            let worker = scope.spawn(move || match effect {
-                "append" => a.append(entry),
-                "hold" => a.hold(id, extra, reason).map(|_| ()),
-                "release" => a.release(reference.as_ref().unwrap(), &a.binding, &owner(1)),
-                _ => unreachable!(),
-            });
+            let worker = scope.spawn(move || a.append(entry));
             ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let b = backend(&env.sets, &verified, &sources);
             b.take_over(&owner(2)).unwrap();
@@ -797,44 +735,31 @@ fn takeover_rejects_paused_append_hold_and_release_at_store_cas() {
 }
 
 #[test]
-fn missing_old_hold_or_changed_release_content_never_releases_another_protection() {
+fn absent_release_cannot_create_or_release_an_unplanned_hold() {
     let (env, verified, sources) = fixture();
     let a = backend(&env.sets, &verified, &sources);
-    let receipt = drained(&a);
+    drained(&a);
     let before = a.read().unwrap().unwrap().0;
-    let mut forged = receipt.old_holds[0].clone();
-    forged.reason.push_str("-forged");
-    intent(&a, &receipt.old_holds[0]);
+    let head = env
+        .sets
+        .read_authority()
+        .unwrap()
+        .unwrap()
+        .record
+        .head
+        .unwrap();
+    let forged = HeldReference {
+        id: "f".repeat(64),
+        reason: "forged".into(),
+        closure: archive_reference(&env.sets, &env.data, &head).unwrap(),
+    };
     assert!(a.release(&forged, &a.binding, &owner(1)).is_err());
-    assert!(
-        a.release(&receipt.replacement_holds[0], &a.binding, &owner(1))
-            .is_err()
-    );
     assert_eq!(a.read().unwrap().unwrap().0.holds, before.holds);
-
-    let (env, verified, sources) = fixture();
-    let a = backend(&env.sets, &verified, &sources);
-    let receipt = drained(&a);
-    let (mut ledger, etag) = a.read().unwrap().unwrap();
-    ledger.holds.remove(&receipt.old_holds[0].id);
-    a.commit(&ledger, Some(&etag)).unwrap();
-    assert!(matches!(
-        resumed(&a, &owner(1)),
-        Err(ClosureError::Changed("unexplained old hold"))
-    ));
-    assert!(a.held(&receipt.replacement_holds[0].id).unwrap().is_some());
 }
 
 #[test]
 fn live_authority_roster_route_drain_and_archive_changes_stop_replay() {
-    for source in [
-        "roster",
-        "route",
-        "authority",
-        "manifest",
-        "segment",
-        "authorization",
-    ] {
+    for source in ["roster", "route", "authority", "authorization"] {
         let (env, verified, sources) = fixture();
         let a = backend(&env.sets, &verified, &sources);
         let held = start(&a);
@@ -846,14 +771,6 @@ fn live_authority_roster_route_drain_and_archive_changes_stop_replay() {
             "route" => sources.state.lock().unwrap().route = Err(ClosureError::Unavailable("E4")),
             "authorization" => sources.state.lock().unwrap().authorized = false,
             "authority" => env.meta.delete("vlite/prod/authority.json").unwrap(),
-            "manifest" => env
-                .data
-                .delete(&held.receipt.plan.inventory.current[0].manifest.name)
-                .unwrap(),
-            "segment" => env
-                .data
-                .delete(&held.receipt.plan.inventory.replacement[0].segments[0].name)
-                .unwrap(),
             _ => unreachable!(),
         }
         assert!(
@@ -968,6 +885,61 @@ fn route_generation_supersession_preserves_authority_closures_and_hold_ids() {
     assert_eq!(a.binding.authority, authority);
 }
 
+fn append_successor(env: &crate::server::cloud_recovery::tests::Env, id: u64) {
+    let (store, prefix) = env.sets.coordination();
+    let authority = crate::server::authority::AuthorityStore::new(store, prefix);
+    let record = authority.read().unwrap().record;
+    let claim = crate::server::authority::Claim {
+        writer_id: record.writer_id.unwrap(),
+        epoch: record.epoch,
+        revision: record.revision,
+    };
+    crate::server::cloud_recovery::tests::checkpoint_ha(env, &authority, &claim, id..=id);
+}
+
+#[test]
+fn absent_plan_is_byte_stable_across_successor_appends_finish_resume_and_supersede() {
+    let (env, verified, sources) = fixture();
+    let a = backend(&env.sets, &verified, &sources);
+    let original = encode(&a.plan().unwrap()).unwrap();
+    append_successor(&env, 7);
+    assert_eq!(encode(&a.plan().unwrap()).unwrap(), original);
+    let held = start(&a);
+    append_successor(&env, 8);
+    assert_eq!(encode(&a.plan().unwrap()).unwrap(), original);
+    drop(held);
+    let Resumed::Prepared(held) = resumed(&a, &owner(1)).unwrap() else {
+        panic!("appending successor must preserve Prepared");
+    };
+    append_successor(&env, 9);
+    assert_eq!(encode(&a.plan().unwrap()).unwrap(), original);
+    held.finish(&a, &a, &env.sets, &verified).unwrap();
+    append_successor(&env, 10);
+    assert!(matches!(
+        resumed(&a, &owner(1)).unwrap(),
+        Resumed::Closed(_)
+    ));
+    assert_eq!(encode(&a.plan().unwrap()).unwrap(), original);
+    assert!(a.read().unwrap().unwrap().0.holds.is_empty());
+
+    let (env, verified, sources) = fixture();
+    let a = backend(&env.sets, &verified, &sources);
+    let held = start(&a);
+    let generation = held.route().generation;
+    let authority = a.binding.authority.clone();
+    append_successor(&env, 7);
+    sources.advance_route();
+    let b = backend(&env.sets, &verified, &sources).superseding();
+    b.take_over(&owner(1)).unwrap();
+    let held = held.supersede(&b, &b, &env.sets, &verified).unwrap();
+    assert!(held.route().generation > generation);
+    assert_eq!(held.receipt.plan.binding.authority, authority);
+    assert!(held.receipt.plan.inventory.current.is_empty());
+    assert!(held.receipt.plan.inventory.replacement.is_empty());
+    append_successor(&env, 8);
+    held.finish(&a, &a, &env.sets, &verified).unwrap();
+}
+
 #[test]
 fn absent_plan_uses_checkpoint_a_and_fresh_roster_target_and_live_route() {
     {
@@ -1011,16 +983,8 @@ fn absent_plan_uses_checkpoint_a_and_fresh_roster_target_and_live_route() {
         changed.route.binding_generation,
         a.binding.lifecycle_generation
     );
-    assert_eq!(changed.inventory.current.len(), 1);
-    assert_eq!(changed.inventory.replacement.len(), 1);
-    assert_eq!(
-        changed.inventory.current[0].head,
-        expected.inventory.current[0].head
-    );
-    assert_eq!(
-        changed.inventory.replacement[0].head,
-        expected.inventory.replacement[0].head
-    );
+    assert!(changed.inventory.current.is_empty());
+    assert!(changed.inventory.replacement.is_empty());
 }
 
 #[test]
@@ -1066,7 +1030,15 @@ fn absent_inputs_fail_closed_without_startup_and_pass_each_error_through() {
 fn reader_enrollment_never_uses_absent_inputs_closures_or_ledger_holds() {
     let (env, verified, sources) = fixture();
     let mut a = backend(&env.sets, &verified, &sources);
-    let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+    let head = env
+        .sets
+        .read_authority()
+        .unwrap()
+        .unwrap()
+        .record
+        .head
+        .unwrap();
+    let reference = archive_reference(&env.sets, &env.data, &head).unwrap();
     let Authority::NoReadersAuthorization(object) = a.binding.authority else {
         unreachable!()
     };
@@ -1074,14 +1046,14 @@ fn reader_enrollment_never_uses_absent_inputs_closures_or_ledger_holds() {
     sources.state.lock().unwrap().plan = Err(ClosureError::Invalid("must not read"));
     assert_eq!(a.plan().err(), Some(ClosureError::Unavailable(SOURCES)));
     assert_eq!(
-        a.closure(&plan.inventory.replacement[0].head).err(),
+        a.closure(&head).err(),
         Some(ClosureError::Unavailable(
             "complete archive object references"
         ))
     );
     assert!(matches!(a.route(), Err(ClosureError::Unavailable(_))));
     assert_eq!(
-        a.hold("id", &plan.inventory.current[0], "reason").err(),
+        a.hold("id", &reference, "reason").err(),
         Some(ClosureError::Unavailable(SOURCES))
     );
 }
@@ -1289,27 +1261,46 @@ fn enumerated_archive_objects_restore_completely_and_retain_conservative_earlier
 fn archive_object_digests_and_etag_read_bound_are_enforced() {
     let (env, verified, sources) = fixture();
     let a = backend(&env.sets, &verified, &sources);
-    let head = &a.plan().unwrap().inventory.replacement[0].head;
-    let objects = env.sets.ha_head_objects(head).unwrap();
+    let head = env
+        .sets
+        .read_authority()
+        .unwrap()
+        .unwrap()
+        .record
+        .head
+        .unwrap();
+    let objects = env.sets.ha_head_objects(&head).unwrap();
     for object in &objects {
         let original = env.data.raw(&object.name).unwrap();
         env.data.set_raw(&object.name, b"wrong bytes");
-        assert!(env.sets.ha_head_objects(head).is_err(), "{}", object.name);
-        assert!(a.closure(head).is_err(), "{}", object.name);
+        assert!(env.sets.ha_head_objects(&head).is_err(), "{}", object.name);
+        assert!(a.archive_closure(&head).is_err(), "{}", object.name);
+        assert_eq!(
+            a.closure(&head).err(),
+            Some(ClosureError::Invalid("an ABSENT plan names no closure"))
+        );
         env.data.set_raw(&object.name, &original);
     }
-    let database = &a.plan().unwrap().inventory.replacement[0].segments[0].name;
+    let reference = archive_reference(&env.sets, &env.data, &head).unwrap();
+    let database = &reference.segments[0].name;
     env.data.set_raw(database, &vec![0; (64 << 20) + 1]);
-    let error = env.sets.ha_head_objects(head).err().unwrap();
+    let error = env.sets.ha_head_objects(&head).err().unwrap();
     assert_eq!(
         error.code, "ha_head_objects_unavailable",
         "oversize must refuse at the read bound, before digest validation"
     );
-    assert!(matches!(a.closure(head), Err(ClosureError::Unavailable(_))));
+    assert!(matches!(
+        a.archive_closure(&head),
+        Err(ClosureError::Unavailable(_))
+    ));
+    assert_eq!(
+        a.closure(&head).err(),
+        Some(ClosureError::Invalid("an ABSENT plan names no closure"))
+    );
 }
 
 #[test]
-fn absent_run_reads_each_archive_payload_37_times_and_every_get_is_bounded() {
+fn absent_run_reads_no_archive_payload_and_archive_enumeration_is_bounded() {
     let (env, verified, sources) = fixture();
     let data = Arc::new(Pages {
         inner: env.data.clone(),
@@ -1322,27 +1313,27 @@ fn absent_run_reads_each_archive_payload_37_times_and_every_get_is_bounded() {
     data.reads.lock().unwrap().clear();
     let held = start(&a);
     held.finish(&a, &a, &sets, &verified).unwrap();
-    let plan = sources.state.lock().unwrap().plan.clone().unwrap();
+    let head = env
+        .sets
+        .read_authority()
+        .unwrap()
+        .unwrap()
+        .record
+        .head
+        .unwrap();
+    let reference = archive_reference(&env.sets, &env.data, &head).unwrap();
     let reads = data.reads.lock().unwrap();
-    for closure in plan
-        .inventory
-        .current
-        .iter()
-        .chain(&plan.inventory.replacement)
-    {
-        for object in &closure.segments {
-            assert_eq!(
-                reads
-                    .iter()
-                    .filter(|(name, _)| name == &object.name)
-                    .count(),
-                37,
-                "each object is read once per closure() call for its head"
-            );
-        }
+    for object in &reference.segments {
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|(name, _)| name == &object.name)
+                .count(),
+            0,
+            "ABSENT never reads archive payloads"
+        );
     }
     assert!(reads.iter().all(|(_, max)| *max > 0 && *max <= 64 << 20));
-    assert!(reads.iter().any(|(_, max)| *max == 64 << 20));
     let total: usize = reads
         .iter()
         .map(|(name, _)| env.data.raw(name).unwrap().len())
@@ -1351,6 +1342,12 @@ fn absent_run_reads_each_archive_payload_37_times_and_every_get_is_bounded() {
         "ABSENT begin+finish: {} data GETs, {total} data bytes (including K1 metadata)",
         reads.len()
     );
+    drop(reads);
+    data.reads.lock().unwrap().clear();
+    sets.ha_head_objects(&head).unwrap();
+    let reads = data.reads.lock().unwrap();
+    assert!(reads.iter().all(|(_, max)| *max > 0 && *max <= 64 << 20));
+    assert!(reads.iter().any(|(_, max)| *max == 64 << 20));
 }
 
 struct GrantAuthorizer {
