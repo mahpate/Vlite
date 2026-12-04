@@ -234,11 +234,7 @@ pub(in crate::server) fn verify_capacity(
         return Err(missing("capacity: the parsed file is not the admitted one"));
     }
     let approved_record = sha_hex(approval.approved_record);
-    if !approval
-        .approved_records
-        .iter()
-        .any(|approved| *approved == approved_record)
-    {
+    if !approval.approved_records.contains(&approved_record) {
         return Err(missing(
             "capacity: the approved record is not listed in the committed acceptor policy",
         ));
