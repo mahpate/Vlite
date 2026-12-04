@@ -22,7 +22,8 @@ use super::capacity::{CapacityFile, CapacityOptions};
 use super::endpoint::{self, Emulator};
 use super::evidence::{self, ScanReport, SecretSet};
 use super::frames;
-use super::process::{DRAIN_GRACE, WriterHandle, WriterProcess, WriterSpec, exit_text};
+use super::image_root::{self, ScratchDatabase};
+use super::process::{ChildCell, DRAIN_GRACE, WriterHandle, WriterProcess, WriterSpec, exit_text};
 use super::watchdog::Watchdog;
 use super::{HarnessError, HarnessResult, Kind, fresh_bytes, hex, slug};
 use serde_json::{Value, json};
@@ -36,7 +37,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use vlite::server::AttemptView;
 
 /// Where failed cases copy their evidence for the CI artifact.
 pub const EVIDENCE_VAR: &str = "VLITE_HA_S7_EVIDENCE_DIR";
@@ -510,6 +513,9 @@ pub struct Fixture {
     secrets: SecretSet,
     capabilities: Vec<Capability>,
     writers: Vec<WriterHandle>,
+    /// Every child's `--writer-image-root`, if it named one, with its cell:
+    /// an attempt's scratch copy waits for every child on the attempt's root.
+    image_roots: Vec<(Option<PathBuf>, Arc<ChildCell>)>,
     /// Each image root's generated capacity file, by root.
     capacity_files: BTreeMap<PathBuf, CapacityFile>,
     watchdog: Watchdog,
@@ -729,6 +735,7 @@ impl Fixture {
             secrets,
             capabilities: Vec::new(),
             writers: Vec::new(),
+            image_roots: Vec::new(),
             capacity_files: BTreeMap::new(),
             watchdog,
             artifact_dir,
@@ -883,6 +890,54 @@ impl Fixture {
         Ok(path)
     }
 
+    /// Request 9: a scratch copy of `attempt`'s database, as `copies/<name>`
+    /// ([`Self::private_copy`]), opened read-only with the library
+    /// ([`ScratchDatabase`]). The copy waits for every child this fixture
+    /// started on `files.image_root`: while one has not exited and been
+    /// reaped, or when none ever named that root, it is refused with
+    /// `Kind::Fixture` and nothing is copied. Children on other roots do
+    /// not hold it back. `attempt` must be one of the authority's attempts
+    /// that the server's offline reader still reads
+    /// ([`image_root::attempt_database`]). Only the copy is ever opened, and
+    /// the library never writes it; a copy the library refuses stays in
+    /// `copies/` as evidence.
+    pub fn attempt_copy(
+        &self,
+        files: &AuthorityFiles,
+        attempt: &AttemptView,
+        name: &str,
+    ) -> HarnessResult<ScratchDatabase> {
+        let mut used = false;
+        for (root, cell) in &self.image_roots {
+            if root.as_deref() != Some(files.image_root.as_path()) {
+                continue;
+            }
+            used = true;
+            if cell.exited()?.is_none() {
+                return Err(HarnessError::new(
+                    Kind::Fixture,
+                    format!(
+                        "{} still runs on the image root {}: an attempt's scratch copy waits for every child on its root to exit",
+                        cell.describe(),
+                        files.image_root.display()
+                    ),
+                ));
+            }
+        }
+        if !used {
+            return Err(HarnessError::new(
+                Kind::Fixture,
+                format!(
+                    "no child of this fixture used the image root {}",
+                    files.image_root.display()
+                ),
+            ));
+        }
+        let (source, now) = image_root::attempt_database(files, attempt)?;
+        let copy = self.private_copy(&source, name)?;
+        ScratchDatabase::open(copy, now)
+    }
+
     /// Spawns a child the fixture and its watchdog own. A disposable-v1
     /// start with no capacity file of its own gets its image root's
     /// generated one ([`Self::generated_capacity`]) first.
@@ -904,6 +959,7 @@ impl Fixture {
             }
             None => spec,
         };
+        let image_root = spec.image_root().map(Path::to_path_buf);
         let process = WriterProcess::spawn(
             label,
             &spec,
@@ -912,6 +968,8 @@ impl Fixture {
             &self.secrets,
         )?;
         self.writers.push(process.handle());
+        self.image_roots
+            .push((image_root, Arc::clone(process.cell())));
         self.watchdog.watch(process.cell())?;
         Ok(process)
     }
