@@ -31,6 +31,7 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub(in crate::server) use super::history::ClaimRequest;
 use super::{
@@ -38,10 +39,11 @@ use super::{
     history::{Process, Provenance},
 };
 use crate::server::{
-    cloud_backup::ObjectStore,
+    cloud_backup::{Cond, ObjectStore, StoreError, lower_hex, sha_hex},
     image_quarantine::{Context, Evidence, Unknown},
 };
 
+pub mod harness;
 #[cfg(test)]
 mod tests;
 
@@ -173,10 +175,69 @@ pub(in crate::server) struct Membership<'a> {
     epoch: u64,
 }
 
-const UNWIRED: &str = "the attempt membership ledger is not wired yet (membership unwired)";
+fn unavailable(reason: impl std::fmt::Debug) -> String {
+    format!("writer_authority_unavailable: attempt membership {reason:?}")
+}
 
-fn unwired() -> String {
-    format!("writer_authority_unavailable: {UNWIRED}")
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Evidence<T> {
+    if bytes.len() as u64 > MAX_OBJECT_BYTES {
+        return Err(Unknown::Invalid("membership object size"));
+    }
+    serde_json::from_slice(bytes).map_err(|_| Unknown::Invalid("membership object encoding"))
+}
+
+fn encode<T: Serialize>(value: &T) -> Evidence<Vec<u8>> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|_| Unknown::Invalid("membership object encoding"))?;
+    if bytes.len() as u64 > MAX_OBJECT_BYTES {
+        return Err(Unknown::Invalid("membership object size"));
+    }
+    Ok(bytes)
+}
+
+fn read_error(error: StoreError) -> Unknown {
+    match error {
+        StoreError::NotFound | StoreError::TooLarge => Unknown::Invalid("membership linked object"),
+        _ => Unknown::Unreadable("membership store"),
+    }
+}
+
+fn hex(value: &str, len: usize) -> bool {
+    value.len() == len && lower_hex(value.as_bytes())
+}
+
+fn valid_member(member: &Member, epoch: u64) -> Evidence<()> {
+    if member.schema != MEMBER_SCHEMA
+        || member.epoch != epoch
+        || member.seq == 0
+        || member.seq > MAX_MEMBERS
+        || (member.seq == 1) != member.prior.is_none()
+        || member.prior.as_ref().is_some_and(|prior| !hex(prior, 64))
+        || !hex(&member.nonce, 32)
+        || member.operation_id != format!("start-{}", member.nonce)
+        || member.child != format!("a-{}", member.nonce)
+        || !member.context.valid()
+        || member.volume.is_empty()
+    {
+        return Err(Unknown::Invalid("membership member identity"));
+    }
+    Ok(())
+}
+
+fn same_context(left: &Context, right: &Context) -> bool {
+    left.incarnation == right.incarnation
+        && left.scope == right.scope
+        && left.lineage == right.lineage
+        && left.store_prefix == right.store_prefix
+}
+
+fn requests(request: &ClaimRequest, member: &Member) -> bool {
+    request.schema == super::history::CLAIM_REQUEST_SCHEMA
+        && request.operation_id == member.operation_id
+        && request.nonce == member.nonce
+        && request.epoch == member.epoch
+        && request.revision == member.expected.revision
+        && request.etag == member.expected.etag
 }
 
 impl<'a> Membership<'a> {
@@ -227,8 +288,98 @@ impl<'a> Membership<'a> {
     /// `writer_authority_unavailable`. Either refuses before the attempt's
     /// first effect.
     pub(in crate::server) fn register(&self, draft: MemberDraft) -> Result<Member, String> {
-        let _ = draft;
-        Err(unwired())
+        let mut own = Member {
+            schema: MEMBER_SCHEMA.into(),
+            seq: 1,
+            prior: None,
+            epoch: self.epoch,
+            operation_id: format!("start-{}", draft.nonce),
+            child: format!("a-{}", draft.nonce),
+            nonce: draft.nonce,
+            context: draft.context,
+            volume: draft.volume,
+            replica: draft.provenance.replica,
+            process: draft.provenance.process,
+            binary_sha256: draft.provenance.binary_sha256,
+            expected: draft.expected,
+            registered_unix_ms: draft.registered_unix_ms,
+        };
+        valid_member(&own, self.epoch).map_err(unavailable)?;
+        encode(&own).map_err(unavailable)?;
+        for _ in 0..REGISTER_RETRIES {
+            let (mut head, etag) = self.read_head().map_err(unavailable)?;
+            if head.seal.is_some() {
+                return Err(sealed_refusal(self.epoch));
+            }
+            if head.count == MAX_MEMBERS {
+                return Err(unavailable("membership full"));
+            }
+            let members = self.walk(&head).map_err(unavailable)?;
+            if members.iter().any(|member| member.nonce == own.nonce) {
+                return Err(unavailable("duplicate membership nonce"));
+            }
+            if members
+                .first()
+                .is_some_and(|member| !same_context(&member.context, &own.context))
+            {
+                return Err(unavailable("membership context"));
+            }
+            own.seq = head.count + 1;
+            own.prior = head.tip.clone();
+            let bytes = encode(&own).map_err(unavailable)?;
+            let stored = match self
+                .store
+                .put(&self.member_name(own.seq), &bytes, Cond::Create)
+            {
+                Ok(_) => bytes.clone(),
+                Err(StoreError::Conflict | StoreError::Unknown(_)) => {
+                    self.store
+                        .get(&self.member_name(own.seq), MAX_OBJECT_BYTES)
+                        .map_err(unavailable)?
+                        .bytes
+                }
+                Err(error) => return Err(unavailable(error)),
+            };
+            let candidate: Member = decode(&stored).map_err(unavailable)?;
+            valid_member(&candidate, self.epoch).map_err(unavailable)?;
+            if candidate.seq != own.seq
+                || candidate.prior != head.tip
+                || !same_context(&candidate.context, &own.context)
+                || members.iter().any(|member| {
+                    member.nonce == candidate.nonce
+                        || (member.volume == candidate.volume && member.child == candidate.child)
+                })
+            {
+                return Err(unavailable("unlinked membership identity"));
+            }
+            head.count = candidate.seq;
+            head.tip = Some(sha_hex(&stored));
+            let result = self.write_head(&head, etag.as_deref());
+            if stored != bytes {
+                match result {
+                    Ok(_) | Err(StoreError::Conflict | StoreError::Unknown(_)) => continue,
+                    Err(error) => return Err(unavailable(error)),
+                }
+            }
+            match result {
+                Ok(_) => return Ok(own),
+                Err(StoreError::Conflict | StoreError::Unknown(_)) => {
+                    let (current, _) = self.read_head().map_err(unavailable)?;
+                    if current.count >= own.seq {
+                        let linked = self.walk(&current).map_err(unavailable)?;
+                        if linked.get((own.seq - 1) as usize) == Some(&own) {
+                            return Ok(own);
+                        }
+                        return Err(unavailable("membership changed"));
+                    }
+                    if current.seal.is_some() {
+                        return Err(sealed_refusal(self.epoch));
+                    }
+                }
+                Err(error) => return Err(unavailable(error)),
+            }
+        }
+        Err(unavailable("membership registration retries exhausted"))
     }
 
     /// Start side, immediately before the one claim CAS: publishes the claim
@@ -237,8 +388,30 @@ impl<'a> Membership<'a> {
     /// already there are 409 `writer_image_attempt_exists`, as for the local
     /// twin; anything unsettled is 503 `writer_authority_unavailable`.
     pub(in crate::server) fn request_claim(&self, request: &ClaimRequest) -> Result<(), String> {
-        let _ = request;
-        Err(unwired())
+        let member = self.linked(&request.nonce).map_err(unavailable)?;
+        if !requests(request, &member) {
+            return Err(unavailable("claim request identity"));
+        }
+        let bytes = encode(request).map_err(unavailable)?;
+        let name = self.claim_name(&request.nonce);
+        match self.store.put(&name, &bytes, Cond::Create) {
+            Ok(_) => Ok(()),
+            Err(StoreError::Conflict | StoreError::Unknown(_)) => {
+                let existing = self
+                    .store
+                    .get(&name, MAX_OBJECT_BYTES)
+                    .map_err(unavailable)?;
+                if existing.bytes == bytes {
+                    Ok(())
+                } else {
+                    Err(
+                        "writer_image_attempt_exists: different membership claim request bytes"
+                            .into(),
+                    )
+                }
+            }
+            Err(error) => Err(unavailable(error)),
+        }
     }
 
     /// The retiring operation's seal on its retired epoch, after
@@ -249,21 +422,92 @@ impl<'a> Membership<'a> {
         seal: Seal,
         ownership: &dyn MembershipOwnership,
     ) -> Evidence<SealedRoster> {
-        let _ = (seal, ownership);
-        Err(Unknown::Missing(UNWIRED))
+        ownership.check(&seal)?;
+        if self.epoch.checked_add(1) != Some(seal.successor_epoch) {
+            return Err(Unknown::Invalid("membership successor epoch"));
+        }
+        for _ in 0..REGISTER_RETRIES {
+            let (mut head, etag) = self.read_head()?;
+            if let Some(existing) = &head.seal {
+                if existing.operation_id != seal.operation_id
+                    || existing.transfer_digest != seal.transfer_digest
+                    || existing.successor_epoch != seal.successor_epoch
+                    || existing.fence > seal.fence
+                    || existing.lifecycle_generation > seal.lifecycle_generation
+                {
+                    return Err(Unknown::Changed);
+                }
+                return self.sealed();
+            }
+            head.seal = Some(seal.clone());
+            ownership.check(&seal)?;
+            match self.write_head(&head, etag.as_deref()) {
+                Ok(_) => return self.sealed(),
+                Err(StoreError::Conflict | StoreError::Unknown(_)) => {}
+                Err(error) => return Err(read_error(error)),
+            }
+        }
+        // A final read also settles a successful last CAS whose reply was lost.
+        let (head, _) = self.read_head()?;
+        if let Some(existing) = &head.seal
+            && existing.operation_id == seal.operation_id
+            && existing.transfer_digest == seal.transfer_digest
+            && existing.successor_epoch == seal.successor_epoch
+            && existing.fence <= seal.fence
+            && existing.lifecycle_generation <= seal.lifecycle_generation
+        {
+            return self.sealed();
+        }
+        Err(Unknown::Changed)
     }
 
     /// The sealed roster, every member verified against the sealed chain;
     /// `Missing` until the epoch is sealed.
     pub(in crate::server) fn sealed(&self) -> Evidence<SealedRoster> {
-        Err(Unknown::Missing(UNWIRED))
+        let (head, etag) = self.read_head()?;
+        let seal = head
+            .seal
+            .clone()
+            .ok_or(Unknown::Missing("membership not sealed"))?;
+        let members = self.walk(&head)?;
+        Ok(SealedRoster {
+            epoch: self.epoch,
+            seal,
+            revision: etag.ok_or(Unknown::Invalid("membership sealed head"))?,
+            inventory: head.tip.unwrap_or_else(|| sha_hex(b"")),
+            members,
+        })
     }
 
     /// The exact resolver: the member of `roster` with `nonce`, read only
     /// from immutable objects the sealed chain names, so it survives restarts.
     pub(in crate::server) fn member(&self, roster: &SealedRoster, nonce: &str) -> Evidence<Member> {
-        let _ = (roster, nonce);
-        Err(Unknown::Missing(UNWIRED))
+        let index = roster
+            .members
+            .iter()
+            .position(|member| member.nonce == nonce)
+            .ok_or(Unknown::Missing("membership nonce"))?;
+        let expected = &roster.members[index];
+        if roster.epoch != self.epoch || expected.seq != index as u64 + 1 {
+            return Err(Unknown::Invalid("membership roster identity"));
+        }
+        let digest = match roster.members.get(index + 1) {
+            Some(next) => next
+                .prior
+                .as_deref()
+                .ok_or(Unknown::Invalid("membership roster prior"))?,
+            None => &roster.inventory,
+        };
+        let blob = self
+            .store
+            .get(&self.member_name(expected.seq), MAX_OBJECT_BYTES)
+            .map_err(read_error)?;
+        let member: Member = decode(&blob.bytes)?;
+        valid_member(&member, self.epoch)?;
+        if sha_hex(&blob.bytes) != digest || member != *expected {
+            return Err(Unknown::Invalid("membership member digest"));
+        }
+        Ok(member)
     }
 
     /// Lane S: the linked member with `nonce`, found by walking the current
@@ -273,7 +517,101 @@ impl<'a> Membership<'a> {
         &self,
         nonce: &str,
     ) -> Evidence<(Member, Option<ClaimRequest>)> {
-        let _ = nonce;
-        Err(Unknown::Missing(UNWIRED))
+        let member = self.linked(nonce)?;
+        let claim = match self.store.get(&self.claim_name(nonce), MAX_OBJECT_BYTES) {
+            Ok(blob) => {
+                let request = decode(&blob.bytes)?;
+                if !requests(&request, &member) {
+                    return Err(Unknown::Invalid("membership claim request identity"));
+                }
+                Some(request)
+            }
+            Err(StoreError::NotFound) => None,
+            Err(error) => return Err(read_error(error)),
+        };
+        Ok((member, claim))
+    }
+
+    fn linked(&self, nonce: &str) -> Evidence<Member> {
+        let (head, _) = self.read_head()?;
+        self.walk(&head)?
+            .into_iter()
+            .find(|member| member.nonce == nonce)
+            .ok_or(Unknown::Missing("membership nonce"))
+    }
+
+    fn read_head(&self) -> Evidence<(Head, Option<String>)> {
+        let blob = match self.store.get(&self.head_name(), MAX_OBJECT_BYTES) {
+            Ok(blob) => blob,
+            Err(StoreError::NotFound) => {
+                return Ok((
+                    Head {
+                        schema: HEAD_SCHEMA.into(),
+                        epoch: self.epoch,
+                        tip: None,
+                        count: 0,
+                        seal: None,
+                    },
+                    None,
+                ));
+            }
+            Err(error) => return Err(read_error(error)),
+        };
+        let head: Head = decode(&blob.bytes)?;
+        if head.schema != HEAD_SCHEMA
+            || head.epoch != self.epoch
+            || head.count > MAX_MEMBERS
+            || (head.count == 0) != head.tip.is_none()
+            || head.tip.as_ref().is_some_and(|tip| !hex(tip, 64))
+            || head
+                .seal
+                .as_ref()
+                .is_some_and(|seal| self.epoch.checked_add(1) != Some(seal.successor_epoch))
+            || blob.etag.is_empty()
+        {
+            return Err(Unknown::Invalid("membership head"));
+        }
+        Ok((head, Some(blob.etag)))
+    }
+
+    fn write_head(&self, head: &Head, etag: Option<&str>) -> Result<String, StoreError> {
+        let bytes = encode(head).map_err(|reason| StoreError::Failed(format!("{reason:?}")))?;
+        let condition = match etag {
+            Some(etag) => Cond::Match(etag),
+            None => Cond::Create,
+        };
+        self.store.put(&self.head_name(), &bytes, condition)
+    }
+
+    fn walk(&self, head: &Head) -> Evidence<Vec<Member>> {
+        let mut members = Vec::<Member>::new();
+        let mut digest = head.tip.clone();
+        let mut nonces = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        for seq in (1..=head.count).rev() {
+            let blob = self
+                .store
+                .get(&self.member_name(seq), MAX_OBJECT_BYTES)
+                .map_err(read_error)?;
+            let member: Member = decode(&blob.bytes)?;
+            valid_member(&member, self.epoch)?;
+            if member.seq != seq
+                || Some(sha_hex(&blob.bytes)) != digest
+                || !nonces.insert(member.nonce.clone())
+                || !roots.insert((member.volume.clone(), member.child.clone()))
+                || members
+                    .first()
+                    .is_some_and(|next| !same_context(&next.context, &member.context))
+            {
+                return Err(Unknown::Invalid("membership chain"));
+            }
+            digest = member.prior.clone();
+            members.push(member);
+        }
+        if digest.is_some() {
+            return Err(Unknown::Invalid("membership genesis"));
+        }
+        members.reverse();
+        Ok(members)
     }
 }

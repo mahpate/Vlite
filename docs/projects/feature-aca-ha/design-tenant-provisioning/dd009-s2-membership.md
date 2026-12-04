@@ -200,3 +200,380 @@ The request is write-ahead: the CAS may have been sent, and an absent receipt is
 
 - An epoch whose starts predate the ledger seals with an empty roster. Any local registration of it is then `Invalid("unregistered root")` and fails `validate`, so it fails closed. No such epoch exists before the ACA activation.
 - Producer 4 (qualified process/root and measured-volume binding) is deferred until after S8 (decision 38 item 2). On ACA, every member is honestly `Missing("exact root observation")`.
+
+## Internals (pool)
+
+Implemented against the frozen section 4 API; no type, wire field, constant or
+cross-lane signature changed. The original scaffold description above is
+historical. Start-side wiring remains S2's work, and production qualification is
+unchanged.
+
+### Implementation notes
+
+- All objects use bounded, strict JSON decoding and `serde_json::to_vec`
+  encoding. The chain hashes exact stored bytes, not a decoded/re-encoded
+  representation. Head validation enforces schema, epoch, count/tip consistency,
+  the membership bound and successor epoch.
+- Registration creates the sequence object before advancing the ETag-conditioned
+  head. A conflicting, valid unlinked member is linked first; the caller then
+  retries. Unknown create replies are compared byte-for-byte, and unknown or
+  conflicting head replies are settled against the current verified chain,
+  including when another start has already advanced and sealed it. Eight failed
+  iterations refuse with 503. An initially sealed head causes no write.
+- Seal publication uses the same conditional head, including create-only for an
+  absent head. Custody is checked first and again after reading the version,
+  before publication. Retry exhaustion is `Changed`; the final read settles a
+  lost last reply. Existing seals preserve their original roster and bytes,
+  and require the same operation/transfer/successor and a caller fence and
+  lifecycle generation at least as high as the stored seal.
+- A shared bounded chain walker verifies every digest/prior, dense position,
+  epoch, schema, nonce/operation/child identity, unique nonce/root, valid context
+  and common incarnation/scope/lineage/store prefix. Missing linked objects and
+  malformed/oversized objects are `Invalid`; transport/store failures are
+  `Unreadable`. No operation lists objects, and no roster/lookup walk reads
+  members past `count`; registration alone inspects the prospective `count+1`
+  object to settle creates and perform M1 linking.
+- `member` re-reads the immutable sequence object and compares both exact-byte
+  digest and decoded member against its roster position. `lookup` works on an
+  open head and verifies an optional central claim request. `request_claim`
+  finds the linked member without accepting the existing claim as authority:
+  even malformed conflicting claim bytes remain unchanged and return 409.
+- The hidden Azurite driver pauses immediately before the real head PUT, after
+  the version has been captured. It checks both orders: a seal defeats a paused
+  registration, and a registration defeats a paused seal, whose retry must
+  include that member. It also checks restart resolution. Waits are bounded;
+  the wrapper refuses listing. The ignored integration test creates its own
+  uniquely named container and deletes it on exit, failing on cleanup errors.
+  CI's HA target list and its exact pin include `writer_membership_azurite`.
+
+### Red and green evidence
+
+The initial red run was
+`cargo test --locked --features server --lib writer_authority::image::membership -- --nocapture`.
+It compiled the refusing scaffold: **3 passed, 11 failed**. These were behavioral
+failures, not compile errors:
+
+| Failing test suffix | Scaffold failure |
+|---|---|
+| `register_lookup_claim_seal_and_restart_resolver` | `register happy path`: 503 membership unwired |
+| `sealed_registration_refuses_without_writing_any_object` | Seal returned `Missing(...membership unwired)` |
+| `lost_create_and_head_replies_are_settled` | `settle lost reply`: 503 membership unwired |
+| `crashed_creator_is_linked_first_but_unlinked_is_not_lookup_or_sealed_membership` | Registration returned 503 membership unwired |
+| `racing_creators_link_both_with_dense_sequences` | Registration returned 503 membership unwired |
+| `eight_head_conflicts_exhaust_registration_budget` | Lookup returned unwired Missing instead of `Missing("membership nonce")` |
+| `every_register_seal_interleaving_is_included_or_refused` | Seal returned unwired Missing |
+| `seal_identity_fence_generation_successor_and_custody_are_checked` | Registration returned 503 membership unwired |
+| `sealed_verifies_every_link_identity_context_and_strict_codec` | Bad prior returned Missing instead of Invalid |
+| `missing_link_is_invalid_store_fault_is_unreadable_and_member_digest_is_rechecked` | Registration returned 503 membership unwired |
+| `conflicting_claim_bytes_are_never_overwritten_and_mismatches_are_invalid` | Registration returned 503 membership unwired |
+
+Final-source checks on this Windows peer, with all Cargo outputs outside the
+checkout:
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | PASS |
+| `cargo test --locked --features server --lib writer_authority::image::membership` | 19 passed, 0 failed |
+| Same selector with `--features "server ha-fault-barriers"` | 19 passed, 0 failed |
+| `cargo test --locked --features server --lib --no-fail-fast` | 3712 passed, 0 failed, 10 ignored |
+| `python tests/api_reference.py` | PASS, all 952 public items covered; hidden driver adds no documented API |
+| `python tests/ci_workflows.py` | 72 passed |
+| `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1` | 584 checks passed |
+| `cargo test --locked --features server --test writer_membership_azurite -- --ignored --nocapture` | 1 passed against locally started Azurite 3.38.0; both real-CAS interleavings executed |
+| `git diff --check` | PASS |
+
+**Follow-up P1-1 (S2 owner review).** The race now reads its endpoint from
+`VLITE_AZURITE_BLOB_ENDPOINT`, as every other Azurite target does, and asserts
+loopback `http` and the `/devstoreaccount1` path. CI already exports
+`http://127.0.0.1:10000/devstoreaccount1`. Run it locally as:
+
+`VLITE_AZURITE_BLOB_ENDPOINT=http://127.0.0.1:<port>/devstoreaccount1 cargo test --locked --features server --test writer_membership_azurite -- --ignored`
+
+The 19 membership tests include the twelve hook-driven register/seal scheduling
+points, twelve independently constructed invalid chains, invalid heads and
+unlinked members, full-chain and invalid-draft refusal, unknown claim writes,
+lost seal replies, bounded seal retries, and settlement after a successor has
+already linked and sealed. Duplicate nonce coverage uses different volumes so
+the root-uniqueness check cannot mask a missing nonce-uniqueness check. A
+duplicate valid `(volume, child)` necessarily also duplicates the nonce because
+`child == a-<nonce>` is independently required; the wrong-child case separately
+exercises this identity constraint.
+
+### Mutant protocol
+
+Each semantic edit is isolated outside the checkout, with a distinct checkout
+and target directory per mutant. Dependencies may be copied from an external
+baseline target, but every mutant and every pristine restore must print
+`Compiling vlite` before its result counts. The invocation is
+`cargo test --locked --features server --lib writer_authority::image::membership::tests::<test> -- --nocapture --test-threads=1`.
+External mutation runs use the test profile with debug info disabled; they do
+not alter a repository manifest or share a live target directory.
+
+**14/14 behavioral kills; 14/14 pristine restores green.** Every counted mutant
+compiled and failed its named assertion (one selected test, zero passed, one
+failed); every restore recompiled and passed that same test (one passed, zero
+failed). The external baseline passed all 19 membership tests.
+
+| Mutant | Semantic change | Killing test suffix | Result |
+|---|---|---|---|
+| MM1 | Skip the sealed-head check | `sealed_registration_refuses_without_writing_any_object` | KILLED |
+| MM2 | Ignore an unlinked creator instead of linking it | `crashed_creator_is_linked_first_but_unlinked_is_not_lookup_or_sealed_membership` | KILLED |
+| MM3 | Blindly refresh a conflicted head's ETag and overwrite it | `every_register_seal_interleaving_is_included_or_refused` | KILLED |
+| MM4 | Accept another operation's seal | `seal_identity_fence_generation_successor_and_custody_are_checked` | KILLED |
+| MM5 | Accept a higher stored fence | `seal_identity_fence_generation_successor_and_custody_are_checked` | KILLED |
+| MM6 | Skip digest/prior-chain comparison | `sealed_verifies_every_link_identity_context_and_strict_codec` | KILLED |
+| MM7 | Accept duplicate nonces | `sealed_verifies_every_link_identity_context_and_strict_codec` | KILLED |
+| MM8 | Resolve an unlinked member past count | `crashed_creator_is_linked_first_but_unlinked_is_not_lookup_or_sealed_membership` | KILLED |
+| MM9 | Overwrite different claim bytes | `conflicting_claim_bytes_are_never_overwritten_and_mismatches_are_invalid` | KILLED |
+| MM10 | Permit a ninth registration iteration | `eight_head_conflicts_exhaust_registration_budget` | KILLED |
+| MM11 | Skip exact-byte member digest re-verification | `missing_link_is_invalid_store_fault_is_unreadable_and_member_digest_is_rechecked` | KILLED |
+| MM12 | Accept a successor other than E+1 | `seal_identity_fence_generation_successor_and_custody_are_checked` | KILLED |
+| MM13 | Return an unknown head-CAS reply as an error without settlement | `lost_create_and_head_replies_are_settled` | KILLED |
+| MM14 | Include an unlinked object past sealed count | `crashed_creator_is_linked_first_but_unlinked_is_not_lookup_or_sealed_membership` | KILLED |
+
+`ObjectStore` deliberately has no unconditional-write variant. MM3 therefore
+models a blind overwrite by refreshing and retrying the head CAS without
+revalidating its state; the captured original seal must remain terminal. MM12
+removes both the publication check and the independent head decoder check, so
+the test kills actual wrong-successor acceptance, not merely a readback error.
+
+An initial MM8 patch still returned the pre-refactor `(Member, None)` from the
+shared member-only resolver and did not compile. That result was discarded, not
+counted as a kill. The corrected `Ok(unlinked)` patch below compiled, failed
+behaviorally, and passed after restore in a fresh external copy. The initial
+batch runner consequently reported an error for that discarded attempt even
+though its remaining independent cases and restores completed; final evidence
+was verified per mutant rather than inferred from the runner's overall status.
+
+<details>
+<summary>Exact counted mutation patches (all in membership.rs)</summary>
+
+Each patch is applied independently to
+`src/server/writer_authority/image/membership.rs`; hunk positions refer to this
+implementation before mutation. Blank context lines below omit the diff's
+single-space prefix to avoid trailing whitespace in this document.
+
+MM1:
+```diff
+@@ -308,7 +308,7 @@
+         encode(&own).map_err(unavailable)?;
+         for _ in 0..REGISTER_RETRIES {
+             let (mut head, etag) = self.read_head().map_err(unavailable)?;
+-            if head.seal.is_some() {
++            if false && head.seal.is_some() {
+                 return Err(sealed_refusal(self.epoch));
+             }
+             if head.count == MAX_MEMBERS {
+```
+
+MM2:
+```diff
+@@ -340,6 +340,7 @@
+                 }
+                 Err(error) => return Err(unavailable(error)),
+             };
++            if stored != bytes { return Err(unavailable("ignore unlinked member")); }
+             let candidate: Member = decode(&stored).map_err(unavailable)?;
+             valid_member(&candidate, self.epoch).map_err(unavailable)?;
+             if candidate.seq != own.seq
+```
+
+MM3:
+```diff
+@@ -580,7 +580,13 @@
+             Some(etag) => Cond::Match(etag),
+             None => Cond::Create,
+         };
+-        self.store.put(&self.head_name(), &bytes, condition)
++        let mut result = self.store.put(&self.head_name(), &bytes, condition);
++        for _ in 0..16 {
++            if !matches!(result, Err(StoreError::Conflict)) { return result; }
++            let current = self.store.get(&self.head_name(), MAX_OBJECT_BYTES)?;
++            result = self.store.put(&self.head_name(), &bytes, Cond::Match(&current.etag));
++        }
++        result
+     }
+
+     fn walk(&self, head: &Head) -> Evidence<Vec<Member>> {
+```
+
+MM4:
+```diff
+@@ -429,7 +429,7 @@
+         for _ in 0..REGISTER_RETRIES {
+             let (mut head, etag) = self.read_head()?;
+             if let Some(existing) = &head.seal {
+-                if existing.operation_id != seal.operation_id
++                if false
+                     || existing.transfer_digest != seal.transfer_digest
+                     || existing.successor_epoch != seal.successor_epoch
+                     || existing.fence > seal.fence
+```
+
+MM5:
+```diff
+@@ -432,7 +432,7 @@
+                 if existing.operation_id != seal.operation_id
+                     || existing.transfer_digest != seal.transfer_digest
+                     || existing.successor_epoch != seal.successor_epoch
+-                    || existing.fence > seal.fence
++                    || false
+                     || existing.lifecycle_generation > seal.lifecycle_generation
+                 {
+                     return Err(Unknown::Changed);
+```
+
+MM6:
+```diff
+@@ -596,7 +596,7 @@
+             let member: Member = decode(&blob.bytes)?;
+             valid_member(&member, self.epoch)?;
+             if member.seq != seq
+-                || Some(sha_hex(&blob.bytes)) != digest
++                || false
+                 || !nonces.insert(member.nonce.clone())
+                 || !roots.insert((member.volume.clone(), member.child.clone()))
+                 || members
+```
+
+MM7:
+```diff
+@@ -597,7 +597,7 @@
+             valid_member(&member, self.epoch)?;
+             if member.seq != seq
+                 || Some(sha_hex(&blob.bytes)) != digest
+-                || !nonces.insert(member.nonce.clone())
++                || { nonces.insert(member.nonce.clone()); false }
+                 || !roots.insert((member.volume.clone(), member.child.clone()))
+                 || members
+                     .first()
+```
+
+MM8:
+```diff
+@@ -534,6 +534,10 @@
+
+     fn linked(&self, nonce: &str) -> Evidence<Member> {
+         let (head, _) = self.read_head()?;
++        if let Ok(blob) = self.store.get(&self.member_name(head.count + 1), MAX_OBJECT_BYTES) {
++            let unlinked: Member = decode(&blob.bytes)?;
++            if unlinked.nonce == nonce { return Ok(unlinked); }
++        }
+         self.walk(&head)?
+             .into_iter()
+             .find(|member| member.nonce == nonce)
+```
+
+MM9:
+```diff
+@@ -404,10 +404,8 @@
+                 if existing.bytes == bytes {
+                     Ok(())
+                 } else {
+-                    Err(
+-                        "writer_image_attempt_exists: different membership claim request bytes"
+-                            .into(),
+-                    )
++                    self.store.put(&name, &bytes, Cond::Match(&existing.etag)).map_err(unavailable)?;
++                    Ok(())
+                 }
+             }
+             Err(error) => Err(unavailable(error)),
+```
+
+MM10:
+```diff
+@@ -306,7 +306,7 @@
+         };
+         valid_member(&own, self.epoch).map_err(unavailable)?;
+         encode(&own).map_err(unavailable)?;
+-        for _ in 0..REGISTER_RETRIES {
++        for _ in 0..(REGISTER_RETRIES + 1) {
+             let (mut head, etag) = self.read_head().map_err(unavailable)?;
+             if head.seal.is_some() {
+                 return Err(sealed_refusal(self.epoch));
+```
+
+MM11:
+```diff
+@@ -504,7 +504,7 @@
+             .map_err(read_error)?;
+         let member: Member = decode(&blob.bytes)?;
+         valid_member(&member, self.epoch)?;
+-        if sha_hex(&blob.bytes) != digest || member != *expected {
++        if member != *expected {
+             return Err(Unknown::Invalid("membership member digest"));
+         }
+         Ok(member)
+```
+
+MM12:
+```diff
+@@ -423,9 +423,6 @@
+         ownership: &dyn MembershipOwnership,
+     ) -> Evidence<SealedRoster> {
+         ownership.check(&seal)?;
+-        if self.epoch.checked_add(1) != Some(seal.successor_epoch) {
+-            return Err(Unknown::Invalid("membership successor epoch"));
+-        }
+         for _ in 0..REGISTER_RETRIES {
+             let (mut head, etag) = self.read_head()?;
+             if let Some(existing) = &head.seal {
+@@ -563,10 +560,6 @@
+             || head.count > MAX_MEMBERS
+             || (head.count == 0) != head.tip.is_none()
+             || head.tip.as_ref().is_some_and(|tip| !hex(tip, 64))
+-            || head
+-                .seal
+-                .as_ref()
+-                .is_some_and(|seal| self.epoch.checked_add(1) != Some(seal.successor_epoch))
+             || blob.etag.is_empty()
+         {
+             return Err(Unknown::Invalid("membership head"));
+```
+
+MM13:
+```diff
+@@ -361,6 +361,9 @@
+                     Err(error) => return Err(unavailable(error)),
+                 }
+             }
++            if matches!(result, Err(StoreError::Unknown(_))) {
++                return Err(unavailable("lost CAS reply"));
++            }
+             match result {
+                 Ok(_) => return Ok(own),
+                 Err(StoreError::Conflict | StoreError::Unknown(_)) => {
+```
+
+MM14:
+```diff
+@@ -469,6 +469,11 @@
+             .seal
+             .clone()
+             .ok_or(Unknown::Missing("membership not sealed"))?;
++        let mut head = head;
++        if let Ok(blob) = self.store.get(&self.member_name(head.count + 1), MAX_OBJECT_BYTES) {
++            head.count += 1;
++            head.tip = Some(sha_hex(&blob.bytes));
++        }
+         let members = self.walk(&head)?;
+         Ok(SealedRoster {
+             epoch: self.epoch,
+```
+
+</details>
+
+### Scope and residuals
+
+No requested interface changes. Only the assigned internals, tests, hidden
+re-export, CI target pin and this appended section were changed. No branch
+switch, commit or push was performed.
+
+All requested local validation commands were runnable. The full library's ten
+pre-existing ignored tests were not forced by that command; the new ignored
+Azurite target was run explicitly. Linux/ACA deployment, S7 process/capacity
+qualification, live S8 campaign rows and positive old-volume closure are
+**NOT RUN / NOT PASSED** by this implementation evidence. The ledger is closed
+membership evidence, not proof that any process or volume is closed.

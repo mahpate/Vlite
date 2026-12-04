@@ -664,7 +664,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite ha_disposable_writer_admission authority_bootstrap_azurite
+      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite ha_disposable_writer_admission authority_bootstrap_azurite writer_membership_azurite
+      # Lib unit tests that need the emulator, each by its exact path: DD-009 E7 lane R's D2 pair.
+      HA_AZURITE_LIB_TESTS: >-
+        server::tenant_provisioning::guard::suffix::tests::guard_azurite_paused_after_final_owner_check
+        server::failover::operations::phase_two::lifecycle::suffix::route_adapter::tests::route_azurite_paused_after_final_owner_check
+      # The variables through which those tests take a pre-created container: each names a fresh disposable one.
+      HA_AZURITE_LIB_CONTAINERS: VLITE_AZURITE_E7_CONTAINER
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -687,10 +693,14 @@ jobs:
             esac
           done
           cargo test --locked --features server --no-run "${legacy[@]/#/--test=}"
-          # The fault-barrier-only targets (DD-009 S7's harness and rows, and its bootstrap verb).
-          cargo test --locked --features server,ha-fault-barriers --no-run \
+          # The fault-barrier-only targets (DD-009 S7's harness and rows, and its bootstrap verb), and the lib
+          # test binary when HA_AZURITE_LIB_TESTS names a test.
+          read -ra lib_tests <<<"$HA_AZURITE_LIB_TESTS"
+          lib=()
+          if [ "${#lib_tests[@]}" -gt 0 ]; then lib=(--lib); fi
+          cargo test --locked --features server,ha-fault-barriers --no-run "${lib[@]}" \
             --test ha_disposable_writer_azurite --test ha_disposable_writer_admission --test authority_bootstrap_azurite
-      - name: Run every Azurite target against Azurite 3.38.0, then fail if any failed
+      - name: Run every Azurite target and named lib test against Azurite 3.38.0, then fail if any failed
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -767,6 +777,73 @@ jobs:
             fi
             rows+=("| $target | $result | ${passed:--} | ${failures:--} | $((SECONDS - start)) |")
           done
+          # The named lib tests (HA_AZURITE_LIB_TESTS) run once, together, each by its exact path. Each variable in
+          # HA_AZURITE_LIB_CONTAINERS names a fresh disposable container, created here (201) and deleted after the
+          # run (202 or 404); only that cargo process learns it, and no other container is touched. Every named
+          # test must run and pass, and every container must be deleted.
+          read -ra lib_tests <<<"$HA_AZURITE_LIB_TESTS"
+          if [ "${#lib_tests[@]}" -gt 0 ]; then
+            cat >"$root/container.py" <<'PY'
+          import base64, email.utils, hashlib, hmac, http.client, os, sys, urllib.parse
+          verb, name = sys.argv[1:]
+          endpoint = urllib.parse.urlsplit(os.environ["VLITE_AZURITE_BLOB_ENDPOINT"])
+          if (endpoint.scheme, endpoint.hostname, endpoint.path) != ("http", "127.0.0.1", "/devstoreaccount1"):
+              sys.exit("the container helper serves the loopback emulator only")
+          method, expected = {"create": ("PUT", {201}), "delete": ("DELETE", {202, 404})}[verb]
+          # Azurite's published development key: the emulator's own, never a credential.
+          key = base64.b64decode("Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==")
+          date = email.utils.formatdate(usegmt=True)
+          signed = (method + "\n" * 12 + f"x-ms-date:{date}\nx-ms-version:2021-08-06\n"
+                    f"/devstoreaccount1/devstoreaccount1/{name}\nrestype:container")
+          signature = base64.b64encode(hmac.new(key, signed.encode(), hashlib.sha256).digest()).decode()
+          connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=10)
+          connection.request(method, f"/devstoreaccount1/{name}?restype=container", headers={
+              "x-ms-date": date, "x-ms-version": "2021-08-06", "Content-Length": "0",
+              "Authorization": f"SharedKey devstoreaccount1:{signature}"})
+          status = connection.getresponse().status
+          print(f"{verb} container {name}: {status}")
+          sys.exit(0 if status in expected else 1)
+          PY
+            log="$logs/lib.log"
+            echo "::group::lib (${#lib_tests[@]} named tests)"
+            start=$SECONDS
+            code=0
+            made=()
+            bindings=()
+            read -ra variables <<<"$HA_AZURITE_LIB_CONTAINERS"
+            for variable in "${variables[@]}"; do
+              if [[ ! "$variable" =~ ^VLITE_AZURITE_[A-Z0-9_]*CONTAINER$ ]]; then
+                echo "::error::$variable is not a container variable"; code=1; break
+              fi
+              name="ha-lib-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+              if ! python3 "$root/container.py" create "$name"; then code=1; break; fi
+              made+=("$name")
+              bindings+=("$variable=$name")
+            done
+            if [ "$code" -eq 0 ]; then
+              env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \
+                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>&1 | tee "$log"
+              code=${PIPESTATUS[0]}
+            fi
+            cleaned=true
+            for name in "${made[@]}"; do
+              python3 "$root/container.py" delete "$name" || cleaned=false
+            done
+            echo "::endgroup::"
+            counts="$(grep -E '^test result: ' "$log" 2>/dev/null | tail -n 1)"
+            passed="$(sed -nE 's/.* ([0-9]+) passed;.*/\1/p' <<<"$counts")"
+            failures="$(sed -nE 's/.*; ([0-9]+) failed;.*/\1/p' <<<"$counts")"
+            if [ "$code" -eq 0 ] && [ "${passed:-0}" -eq "${#lib_tests[@]}" ] && [ "$cleaned" = true ]; then
+              result=pass
+            else
+              if [ "$code" -ne 0 ]; then result="FAIL (exit $code)"
+              elif [ "$cleaned" != true ]; then result="FAIL (a container was not deleted)"
+              else result="FAIL (${passed:-0} of ${#lib_tests[@]} named tests passed)"; fi
+              failed=$((failed + 1))
+              echo "::error title=HA Azurite lib tests failed::$result"
+            fi
+            rows+=("| lib (${#lib_tests[@]} named tests) | $result | ${passed:--} | ${failures:--} | $((SECONDS - start)) |")
+          fi
           table="$(printf '%s\n' '| Target | Result | Passed | Failed | Seconds |' '|---|---|---:|---:|---:|' "${rows[@]}")"
           echo "$table"
           echo "$table" >> "$GITHUB_STEP_SUMMARY"

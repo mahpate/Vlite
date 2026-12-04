@@ -222,37 +222,513 @@ impl MembershipOwnership for Accepting {
     }
 }
 
+fn other() -> MemberDraft {
+    MemberDraft {
+        nonce: "fedcba9876543210fedcba9876543210".into(),
+        ..draft()
+    }
+}
+
+fn unavailable(error: String) {
+    assert!(
+        error.starts_with("writer_authority_unavailable: "),
+        "{error}"
+    );
+}
+
 #[test]
-fn every_method_refuses_with_no_effect_until_it_is_wired() {
+fn register_lookup_claim_seal_and_restart_resolver() {
     let memory = Memory::default();
     let membership = Membership::open(&memory, PREFIX, 2).unwrap();
-    let unavailable = |error: String| {
-        assert!(
-            error.starts_with("writer_authority_unavailable: ")
-                && error.contains("membership unwired"),
-            "{error}"
+    assert!(matches!(membership.sealed(), Err(Unknown::Missing(_))));
+    let first = membership.register(draft()).expect("register happy path");
+    assert_eq!((first.seq, first.prior.clone()), (1, None));
+    assert_eq!(membership.lookup(NONCE), Ok((first.clone(), None)));
+    let claim = claim_request();
+    membership.request_claim(&claim).expect("publish claim");
+    membership.request_claim(&claim).expect("identical claim");
+    assert_eq!(membership.lookup(NONCE), Ok((first.clone(), Some(claim))));
+    let second = membership.register(other()).unwrap();
+    let roster = membership.seal(seal(), &Accepting).expect("seal roster");
+    assert_eq!(roster.members, vec![first.clone(), second]);
+    let restarted = Membership::open(&memory, PREFIX, 2).unwrap();
+    assert_eq!(restarted.sealed(), Ok(roster.clone()));
+    assert_eq!(restarted.member(&roster, NONCE), Ok(first));
+}
+
+#[test]
+fn sealed_registration_refuses_without_writing_any_object() {
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    let roster = membership.seal(seal(), &Accepting).unwrap();
+    assert!(roster.members.is_empty());
+    assert_eq!(roster.inventory, crate::server::cloud_backup::sha_hex(b""));
+    let before = memory.names();
+    let bytes = memory.raw(&membership.head_name());
+    assert_eq!(membership.register(draft()), Err(sealed_refusal(2)));
+    assert_eq!(memory.names(), before);
+    assert_eq!(memory.raw(&membership.head_name()), bytes);
+}
+
+#[test]
+fn lost_create_and_head_replies_are_settled() {
+    use crate::server::cloud_backup::fake::{Fault, Op};
+    for leaf in ["00000000000000000001.json", "head.json"] {
+        let memory = Memory::default();
+        let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+        memory.fault(Op::Put, leaf, Fault::After, 0, 1);
+        assert_eq!(
+            membership.register(draft()).expect("settle lost reply").seq,
+            1
         );
-    };
-    unavailable(membership.register(draft()).unwrap_err());
-    unavailable(membership.request_claim(&claim_request()).unwrap_err());
-    let pending = |unknown: Unknown| {
-        assert!(
-            matches!(unknown, Unknown::Missing(why) if why.contains("membership unwired")),
-            "{unknown:?}"
+        assert_eq!(
+            membership.seal(seal(), &Accepting).unwrap().members.len(),
+            1
         );
-    };
-    pending(membership.seal(seal(), &Accepting).unwrap_err());
-    let roster = SealedRoster {
+    }
+}
+
+fn unlinked(memory: &Memory, membership: &Membership<'_>, draft: MemberDraft) -> Member {
+    let member = Member {
+        schema: MEMBER_SCHEMA.into(),
+        seq: 1,
+        prior: None,
         epoch: 2,
-        seal: seal(),
-        revision: "\"0x1\"".into(),
-        inventory: "a".repeat(64),
-        members: vec![member()],
+        operation_id: format!("start-{}", draft.nonce),
+        child: format!("a-{}", draft.nonce),
+        nonce: draft.nonce,
+        context: draft.context,
+        volume: draft.volume,
+        replica: draft.provenance.replica,
+        process: draft.provenance.process,
+        binary_sha256: draft.provenance.binary_sha256,
+        expected: draft.expected,
+        registered_unix_ms: draft.registered_unix_ms,
     };
-    pending(membership.sealed().unwrap_err());
-    pending(membership.member(&roster, NONCE).unwrap_err());
-    pending(membership.lookup(NONCE).unwrap_err());
-    assert_eq!(memory.names(), Vec::<String>::new());
+    memory.set_raw(
+        &membership.member_name(1),
+        &serde_json::to_vec(&member).unwrap(),
+    );
+    member
+}
+
+#[test]
+fn crashed_creator_is_linked_first_but_unlinked_is_not_lookup_or_sealed_membership() {
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    let first = unlinked(&memory, &membership, draft());
+    assert!(matches!(membership.lookup(NONCE), Err(Unknown::Missing(_))));
+    unavailable(membership.request_claim(&claim_request()).unwrap_err());
+    assert!(memory.raw(&membership.claim_name(NONCE)).is_none());
+    assert_eq!(membership.register(other()).unwrap().seq, 2);
+    assert_eq!(
+        membership.seal(seal(), &Accepting).unwrap().members[0],
+        first
+    );
+
+    let empty = Memory::default();
+    let membership = Membership::open(&empty, PREFIX, 2).unwrap();
+    unlinked(&empty, &membership, draft());
+    assert!(
+        membership
+            .seal(seal(), &Accepting)
+            .unwrap()
+            .members
+            .is_empty()
+    );
+}
+
+#[test]
+fn racing_creators_link_both_with_dense_sequences() {
+    use crate::server::cloud_backup::fake::Op;
+    let memory = std::sync::Arc::new(Memory::default());
+    let membership = Membership::open(memory.as_ref(), PREFIX, 2).unwrap();
+    let contender = memory.clone();
+    memory.hook(Op::Put, "00000000000000000001.json", move || {
+        Membership::open(contender.as_ref(), PREFIX, 2)
+            .unwrap()
+            .register(other())
+            .unwrap();
+    });
+    assert_eq!(membership.register(draft()).unwrap().seq, 2);
+    let roster = membership.seal(seal(), &Accepting).unwrap();
+    assert_eq!(
+        roster.members.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(roster.members[0].nonce, other().nonce);
+    assert_eq!(roster.members[1].nonce, NONCE);
+}
+
+#[test]
+fn eight_head_conflicts_exhaust_registration_budget() {
+    use crate::server::cloud_backup::{Cond, fake::Op};
+    fn conflict(memory: std::sync::Arc<Memory>, remaining: usize) {
+        let captured = memory.clone();
+        memory.hook(Op::Put, "head.json", move || {
+            let membership = Membership::open(captured.as_ref(), PREFIX, 2).unwrap();
+            let bytes = serde_json::to_vec(&Head {
+                schema: HEAD_SCHEMA.into(),
+                epoch: 2,
+                tip: None,
+                count: 0,
+                seal: None,
+            })
+            .unwrap();
+            captured.set_raw(&membership.head_name(), &bytes);
+            if remaining > 1 {
+                conflict(captured, remaining - 1);
+            }
+        });
+    }
+    let memory = std::sync::Arc::new(Memory::default());
+    let membership = Membership::open(memory.as_ref(), PREFIX, 2).unwrap();
+    let initial = Head {
+        schema: HEAD_SCHEMA.into(),
+        epoch: 2,
+        tip: None,
+        count: 0,
+        seal: None,
+    };
+    memory
+        .put(
+            &membership.head_name(),
+            &serde_json::to_vec(&initial).unwrap(),
+            Cond::Create,
+        )
+        .unwrap();
+    conflict(memory.clone(), 8);
+    unavailable(
+        membership
+            .register(draft())
+            .expect_err("eight conflicts must refuse"),
+    );
+    assert_eq!(
+        membership.lookup(NONCE),
+        Err(Unknown::Missing("membership nonce"))
+    );
+}
+
+#[test]
+fn every_register_seal_interleaving_is_included_or_refused() {
+    for step in 0..12 {
+        let memory = std::sync::Arc::new(Memory::default());
+        let captured = memory.clone();
+        let sealed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let captured_seal = sealed.clone();
+        memory.hook_nth(step, move || {
+            *captured_seal.lock().unwrap() = Some(
+                Membership::open(captured.as_ref(), PREFIX, 2)
+                    .unwrap()
+                    .seal(seal(), &Accepting)
+                    .unwrap(),
+            );
+        });
+        let membership = Membership::open(memory.as_ref(), PREFIX, 2).unwrap();
+        let start = membership.register(draft());
+        memory.disarm_nth();
+        let roster = sealed
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| membership.seal(seal(), &Accepting).unwrap());
+        assert_eq!(
+            membership.sealed(),
+            Ok(roster.clone()),
+            "terminal head at step {step}"
+        );
+        match start {
+            Ok(member) => assert!(roster.members.contains(&member), "step {step}"),
+            Err(error) => assert_eq!(error, sealed_refusal(2), "step {step}"),
+        }
+    }
+}
+
+#[test]
+fn seal_identity_fence_generation_successor_and_custody_are_checked() {
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    membership.register(draft()).unwrap();
+    let roster = membership.seal(seal(), &Accepting).unwrap();
+    let mut takeover = seal();
+    takeover.fence += 1;
+    takeover.lifecycle_generation += 1;
+    assert_eq!(membership.seal(takeover, &Accepting), Ok(roster));
+    for field in 0..5 {
+        let mut wrong = seal();
+        match field {
+            0 => wrong.operation_id.push('x'),
+            1 => wrong.transfer_digest = "a".repeat(64),
+            2 => wrong.fence -= 1,
+            3 => wrong.lifecycle_generation -= 1,
+            _ => wrong.successor_epoch += 1,
+        }
+        assert!(membership.seal(wrong, &Accepting).is_err(), "field {field}");
+    }
+    struct Refusing;
+    impl MembershipOwnership for Refusing {
+        fn check(&self, _: &Seal) -> Evidence<()> {
+            Err(Unknown::Capacity)
+        }
+    }
+    assert_eq!(membership.seal(seal(), &Refusing), Err(Unknown::Capacity));
+    let empty = Memory::default();
+    let membership = Membership::open(&empty, PREFIX, 2).unwrap();
+    let mut wrong = seal();
+    wrong.successor_epoch = 4;
+    assert!(matches!(
+        membership.seal(wrong, &Accepting),
+        Err(Unknown::Invalid(_))
+    ));
+    assert!(empty.names().is_empty());
+}
+
+fn install(memory: &Memory, membership: &Membership<'_>, members: &[Value]) {
+    let mut prior = None;
+    for (index, value) in members.iter().enumerate() {
+        let mut value = value.clone();
+        if value.get("prior").is_none() {
+            value["prior"] = json!(prior);
+        }
+        let bytes = serde_json::to_vec(&value).unwrap();
+        memory.set_raw(&membership.member_name(index as u64 + 1), &bytes);
+        prior = Some(crate::server::cloud_backup::sha_hex(&bytes));
+    }
+    memory.set_raw(
+        &membership.head_name(),
+        &serde_json::to_vec(&Head {
+            schema: HEAD_SCHEMA.into(),
+            epoch: 2,
+            tip: prior,
+            count: members.len() as u64,
+            seal: Some(seal()),
+        })
+        .unwrap(),
+    );
+}
+
+#[test]
+fn sealed_verifies_every_link_identity_context_and_strict_codec() {
+    for corruption in 0..12 {
+        let memory = Memory::default();
+        let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+        let mut first = serde_json::to_value(member()).unwrap();
+        first["seq"] = json!(1);
+        first["prior"] = Value::Null;
+        let mut second = first.clone();
+        second["seq"] = json!(2);
+        second["nonce"] = json!(other().nonce);
+        second["operation_id"] = json!(format!("start-{}", other().nonce));
+        second["child"] = json!(format!("a-{}", other().nonce));
+        second.as_object_mut().unwrap().remove("prior");
+        match corruption {
+            0 => {
+                second["prior"] = json!("f".repeat(64));
+            }
+            1 => {
+                second["seq"] = json!(3);
+            }
+            2 => {
+                second["nonce"] = first["nonce"].clone();
+                second["operation_id"] = first["operation_id"].clone();
+                second["child"] = first["child"].clone();
+                second["volume"] = json!("a-different-volume");
+            }
+            3 => {
+                second["epoch"] = json!(3);
+            }
+            4 => {
+                second["unknown"] = json!(true);
+            }
+            5 => {
+                second["replica"] = json!("x".repeat(MAX_OBJECT_BYTES as usize));
+            }
+            6 => {
+                second["context"]["scope"] = json!("another");
+            }
+            7 => {
+                second["context"]["incarnation"] = json!("");
+            }
+            8 => {
+                first["prior"] = json!("a".repeat(64));
+            }
+            9 => {
+                second["child"] = first["child"].clone();
+            }
+            10 => {
+                second["schema"] = json!("future/2");
+            }
+            _ => {
+                second["nonce"] = json!("UPPERCASE");
+            }
+        }
+        install(&memory, &membership, &[first, second]);
+        assert!(
+            matches!(membership.sealed(), Err(Unknown::Invalid(_))),
+            "corruption {corruption}: {:?}",
+            membership.sealed()
+        );
+    }
+}
+
+#[test]
+fn missing_link_is_invalid_store_fault_is_unreadable_and_member_digest_is_rechecked() {
+    use crate::server::cloud_backup::fake::{Fault, Op};
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    membership.register(draft()).unwrap();
+    let roster = membership.seal(seal(), &Accepting).unwrap();
+    memory.fault(Op::Get, "00000000000000000001.json", Fault::Before, 0, 1);
+    assert!(matches!(membership.sealed(), Err(Unknown::Unreadable(_))));
+    let name = membership.member_name(1);
+    let mut same_decoding = memory.raw(&name).unwrap();
+    same_decoding.push(b' ');
+    memory.set_raw(&name, &same_decoding);
+    assert!(matches!(
+        membership.member(&roster, NONCE),
+        Err(Unknown::Invalid(_))
+    ));
+    memory.remove(&name);
+    assert!(matches!(membership.sealed(), Err(Unknown::Invalid(_))));
+}
+
+#[test]
+fn conflicting_claim_bytes_are_never_overwritten_and_mismatches_are_invalid() {
+    use crate::server::cloud_backup::fake::{Fault, Op};
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    membership.register(draft()).unwrap();
+    memory.fault(Op::Put, ".claim.json", Fault::After, 0, 1);
+    membership.request_claim(&claim_request()).unwrap();
+    let name = membership.claim_name(NONCE);
+    let original = memory.raw(&name).unwrap();
+    let mut different = claim_request();
+    different.requested_unix_ms += 1;
+    let error = membership.request_claim(&different).unwrap_err();
+    assert!(error.starts_with("writer_image_attempt_exists:"), "{error}");
+    assert_eq!(memory.raw(&name).unwrap(), original);
+    different.etag.push('x');
+    memory.set_raw(&name, &serde_json::to_vec(&different).unwrap());
+    assert!(matches!(membership.lookup(NONCE), Err(Unknown::Invalid(_))));
+    unavailable(membership.request_claim(&different).unwrap_err());
+    memory.set_raw(&name, b"not a claim request");
+    let error = membership.request_claim(&claim_request()).unwrap_err();
+    assert!(error.starts_with("writer_image_attempt_exists:"), "{error}");
+    assert_eq!(memory.raw(&name).unwrap(), b"not a claim request");
+}
+
+#[test]
+fn malformed_head_and_unlinked_member_refuse_before_a_head_effect() {
+    for corruption in 0..6 {
+        let memory = Memory::default();
+        let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+        let mut candidate = serde_json::to_value(unlinked(&memory, &membership, other())).unwrap();
+        match corruption {
+            0 => candidate["prior"] = json!("a".repeat(64)),
+            1 => candidate["seq"] = json!(2),
+            2 => candidate["epoch"] = json!(3),
+            3 => candidate["schema"] = json!("future/2"),
+            4 => candidate["unknown"] = json!(1),
+            _ => candidate["context"]["scope"] = json!("another"),
+        };
+        memory.set_raw(
+            &membership.member_name(1),
+            &serde_json::to_vec(&candidate).unwrap(),
+        );
+        unavailable(membership.register(draft()).unwrap_err());
+        assert!(memory.raw(&membership.head_name()).is_none());
+    }
+    for corruption in 0..5 {
+        let memory = Memory::default();
+        let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+        let mut value = serde_json::to_value(head()).unwrap();
+        match corruption {
+            0 => value["schema"] = json!("future/2"),
+            1 => value["count"] = json!(MAX_MEMBERS + 1),
+            2 => value["tip"] = Value::Null,
+            3 => value["unknown"] = json!(1),
+            _ => value["epoch"] = json!(3),
+        };
+        memory.set_raw(
+            &membership.head_name(),
+            &serde_json::to_vec(&value).unwrap(),
+        );
+        assert!(matches!(membership.sealed(), Err(Unknown::Invalid(_))));
+        unavailable(membership.register(draft()).unwrap_err());
+        assert_eq!(memory.names().len(), 1);
+    }
+}
+
+#[test]
+fn full_chain_and_invalid_draft_refuse_without_new_objects() {
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    let mut invalid = draft();
+    invalid.nonce.push('x');
+    unavailable(membership.register(invalid).unwrap_err());
+    assert!(memory.names().is_empty());
+    let full = Head {
+        schema: HEAD_SCHEMA.into(),
+        epoch: 2,
+        tip: Some("a".repeat(64)),
+        count: MAX_MEMBERS,
+        seal: None,
+    };
+    memory.set_raw(&membership.head_name(), &serde_json::to_vec(&full).unwrap());
+    unavailable(membership.register(draft()).unwrap_err());
+    assert_eq!(memory.names().len(), 1);
+}
+
+#[test]
+fn seal_lost_reply_is_settled_and_retries_are_bounded() {
+    use crate::server::cloud_backup::fake::{Fault, Op};
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    memory.fault(Op::Put, "head.json", Fault::After, 0, 1);
+    assert!(membership.seal(seal(), &Accepting).is_ok());
+    let empty = Memory::default();
+    let membership = Membership::open(&empty, PREFIX, 2).unwrap();
+    empty.fault(Op::Put, "head.json", Fault::Before, 0, REGISTER_RETRIES);
+    assert_eq!(membership.seal(seal(), &Accepting), Err(Unknown::Changed));
+    assert!(empty.names().is_empty());
+}
+
+#[test]
+fn claim_unknown_and_oversized_objects_fail_closed() {
+    use crate::server::cloud_backup::fake::{Fault, Op};
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    membership.register(draft()).unwrap();
+    memory.fault(Op::Put, ".claim.json", Fault::Before, 0, 1);
+    unavailable(membership.request_claim(&claim_request()).unwrap_err());
+    memory.set_raw(
+        &membership.claim_name(NONCE),
+        &vec![b' '; MAX_OBJECT_BYTES as usize + 1],
+    );
+    assert!(matches!(membership.lookup(NONCE), Err(Unknown::Invalid(_))));
+    memory.set_raw(
+        &membership.head_name(),
+        &vec![b' '; MAX_OBJECT_BYTES as usize + 1],
+    );
+    assert!(matches!(membership.sealed(), Err(Unknown::Invalid(_))));
+}
+
+#[test]
+fn lost_head_reply_is_settled_even_if_a_successor_links_and_seals_first() {
+    use crate::server::cloud_backup::fake::{Fault, Op};
+    let memory = std::sync::Arc::new(Memory::default());
+    let membership = Membership::open(memory.as_ref(), PREFIX, 2).unwrap();
+    memory.fault(Op::Put, "head.json", Fault::After, 0, 1);
+    let captured = memory.clone();
+    // Head read, chain member create, head CAS, then the settlement read.
+    memory.hook_nth(3, move || {
+        let membership = Membership::open(captured.as_ref(), PREFIX, 2).unwrap();
+        membership.register(other()).unwrap();
+        membership.seal(seal(), &Accepting).unwrap();
+    });
+    let member = membership.register(draft()).unwrap();
+    assert_eq!(member.seq, 1);
+    assert_eq!(membership.sealed().unwrap().members.len(), 2);
 }
 
 #[test]

@@ -56,6 +56,186 @@ fn approved_local_receipt(env: &Env) -> PathBuf {
     private_staging(env).join(format!("{}.seed-publish-receipt.json", env.input().seed_id))
 }
 
+fn remote_bytes(env: &Env) -> Vec<(String, Vec<u8>, String)> {
+    [&env.meta, &env.data]
+        .into_iter()
+        .flat_map(|store| {
+            store.names().into_iter().map(|name| {
+                let blob = store.get(&name, u64::MAX).unwrap();
+                (name, blob.bytes, blob.etag)
+            })
+        })
+        .collect()
+}
+
+fn assert_unreadable<T: std::fmt::Debug>(result: Result<T>) {
+    assert_eq!(
+        result.err(),
+        Some(AuthorizationError::Pending(Pending::Unreadable)),
+        "local-I/O 503 must remain Pending(Unreadable)"
+    );
+}
+
+#[test]
+fn authority_read_error_unresolved_is_pending() {
+    assert_eq!(
+        authority_read_error(crate::server::authority::AuthorityError::Unresolved),
+        AuthorizationError::Pending(Pending::Unreadable),
+        "Unresolved authority read must remain Pending(Unreadable)"
+    );
+}
+
+#[test]
+fn pristine_unsearchable_staging_is_pending() {
+    let env = Env::new();
+    let _fault = local_fault::arm(local_fault::Site::PristinePresent);
+    assert_unreadable(pristine(&env.input(), &names("seed/", TENANT)[0]));
+    assert!(remote_bytes(&env).is_empty());
+    pristine(&env.input(), &names("seed/", TENANT)[0]).unwrap();
+}
+
+#[test]
+fn private_directory_sync_503_is_pending() {
+    let env = Env::new();
+    let _fault = local_fault::arm(local_fault::Site::OwnStagingSync);
+    assert_unreadable(run(&env));
+    assert_eq!(env.meta.names(), vec![names("seed/", TENANT)[0].clone()]);
+    assert!(env.data.names().is_empty());
+    let request = remote_bytes(&env);
+    assert!(private_staging(&env).is_dir());
+    assert!(
+        !paths(&private_staging(&env), env.input().seed_id)
+            .unwrap()
+            .0
+            .exists()
+    );
+    assert!(matches!(
+        env.input().authority.read(),
+        Err(crate::server::authority::AuthorityError::Missing)
+    ));
+    run(&env).unwrap();
+    assert!(remote_bytes(&env).contains(&request[0]));
+    load(&env).unwrap();
+}
+
+#[test]
+fn local_receipt_metadata_503_is_pending() {
+    let env = Env::new();
+    let _fault = local_fault::arm(local_fault::Site::LocalPresent);
+    assert_unreadable(write_local(&env.input(), b"{}"));
+    assert!(remote_bytes(&env).is_empty());
+    assert!(!local_receipt(&env.input()).exists());
+    write_local(&env.input(), b"{}").unwrap();
+    assert_eq!(std::fs::read(local_receipt(&env.input())).unwrap(), b"{}");
+}
+
+fn local_read_fault(site: local_fault::Site, existing: bool, race: bool) {
+    let env = Env::new();
+    let path = local_receipt(&env.input());
+    if existing {
+        std::fs::write(&path, b"{}").unwrap();
+    }
+    let competitor = path.clone();
+    let prepare: Option<Box<dyn FnOnce()>> = race
+        .then(|| Box::new(move || std::fs::write(competitor, b"{}").unwrap()) as Box<dyn FnOnce()>);
+    let _fault = local_fault::arm_with(site, prepare);
+    assert_unreadable(write_local(&env.input(), b"{}"));
+    assert!(remote_bytes(&env).is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    write_local(&env.input(), b"{}").unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"{}");
+    assert!(remote_bytes(&env).is_empty());
+}
+
+#[test]
+fn existing_local_receipt_open_503_is_pending() {
+    local_read_fault(local_fault::Site::LocalExistingRead, true, false);
+}
+
+#[test]
+fn raced_local_receipt_open_503_is_pending() {
+    local_read_fault(local_fault::Site::LocalRaceRead, false, true);
+}
+
+#[test]
+fn new_local_receipt_readback_503_is_pending() {
+    local_read_fault(local_fault::Site::LocalReadback, false, false);
+}
+
+#[test]
+fn local_publication_directory_sync_503_is_pending() {
+    local_read_fault(local_fault::Site::LocalSync, false, false);
+}
+
+fn retained_seed_fault(site: local_fault::Site) {
+    let env = Env::new();
+    let published = run(&env).unwrap();
+    let remote = remote_bytes(&env);
+    let (database, receipt) = paths(&private_staging(&env), env.input().seed_id).unwrap();
+    let local_paths = [database, receipt, approved_local_receipt(&env)];
+    let local = local_paths
+        .each_ref()
+        .map(|path| std::fs::read(path).unwrap());
+    let _fault = local_fault::arm(site);
+    assert_unreadable(run(&env));
+    assert_eq!(
+        remote_bytes(&env),
+        remote,
+        "fault must not change remote objects"
+    );
+    assert_eq!(run(&env).unwrap(), published);
+    assert_eq!(
+        remote_bytes(&env),
+        remote,
+        "retry must preserve retained bytes and etags"
+    );
+    assert_eq!(
+        local_paths.map(|path| std::fs::read(path).unwrap()),
+        local,
+        "fault and retry must preserve all local seed bytes"
+    );
+}
+
+#[test]
+fn private_seed_receipt_metadata_503_is_pending() {
+    retained_seed_fault(local_fault::Site::SeedPresent);
+}
+
+#[test]
+fn private_seed_receipt_precheck_open_503_is_pending() {
+    retained_seed_fault(local_fault::Site::SeedPreflightRead);
+}
+
+#[test]
+fn approved_seed_database_io_503_remains_pending() {
+    retained_seed_fault(local_fault::Site::Seed);
+}
+
+#[test]
+fn retained_engine_receipt_open_503_is_pending() {
+    let env = Env::new();
+    let _fault = local_fault::arm(local_fault::Site::SeedRead);
+    assert_unreadable(run(&env));
+    assert_eq!(env.meta.names(), vec![names("seed/", TENANT)[0].clone()]);
+    assert!(env.data.names().is_empty());
+    assert!(matches!(
+        env.input().authority.read(),
+        Err(crate::server::authority::AuthorityError::Missing)
+    ));
+    let request = remote_bytes(&env);
+    let (database, receipt) = paths(&private_staging(&env), env.input().seed_id).unwrap();
+    let original = [
+        std::fs::read(&database).unwrap(),
+        std::fs::read(&receipt).unwrap(),
+    ];
+    assert!(!approved_local_receipt(&env).exists());
+    run(&env).unwrap();
+    assert!(remote_bytes(&env).contains(&request[0]));
+    assert_eq!(std::fs::read(database).unwrap(), original[0]);
+    assert_eq!(std::fs::read(receipt).unwrap(), original[1]);
+    load(&env).unwrap();
+}
+
 #[test]
 fn review_racing_legacy_seed_must_not_be_adopted_on_retry() {
     use cloud::fake::Op;
