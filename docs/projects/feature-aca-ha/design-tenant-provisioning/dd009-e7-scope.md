@@ -742,16 +742,17 @@ Lane I implements the verb's body (section 4's "(a) The verb", and amendment 3's
 
 The verb is read-only: it writes no object and authorizes nothing. B re-reads and re-verifies every printed object itself. The verb calls `ResolvedSeedOrigin::from_transfer` only to read, with the identity taken from the authority record, never from the wire.
 
-**Tests**, under `server::tenant_provisioning::campaign_binding`: 15, of which these 6 are lane I's. They replace item 0's `amendment2_the_verb_refuses_until_wp_b1`. `Seeded` is WP-B1's approved ABSENT genesis (`approved_publish`) over fake stores, published with the managed authority target's exact bytes.
+**Tests**, under `server::tenant_provisioning::campaign_binding`: 16, of which these 7 are lane I's. They replace item 0's `amendment2_the_verb_refuses_until_wp_b1`. `Seeded` is WP-B1's approved ABSENT genesis (`approved_publish`) over fake stores, published with the managed authority target's exact bytes.
 
 | Test | Pins |
 |---|---|
-| `e7_the_verb_reads_both_target_files_first` | a missing control or authority target file is `invalid_target`, and nothing is written |
+| `e7_the_verb_reads_both_target_files_first` | a missing control or authority target file is 400 `invalid_target`, and nothing is written. It also passes a missing key file, so connecting first would refuse 502: `invalid_target` or `invalid_shared_key` |
 | `e7_the_verb_prints_the_verified_chains_four_lines` | the four lines, in order, byte for byte: the record's identity, and the verified chain's authorization, intent and receipt objects by name, ETag and exact bytes |
 | `e7_the_verb_refuses_an_unverified_chain_and_prints_nothing` | another tenant's chain, and the chain read with an equal target written differently, are `seed_publish_receipt_mismatch`, with nothing printed |
 | `e7_the_verb_names_only_a_disposable_v1_authority` | a legacy authority is `profile_unsupported`, with nothing printed |
 | `e7_each_product_object_is_read_by_its_digest_and_etag` | another SHA-256, ETag or name is 503 `cloud_store_unavailable`; an unconfirmed read is 503 and a refused one 502 `cloud_store_failed`; the object then reads again |
 | `e7_a_read_that_fails_after_the_chain_verified_prints_nothing` | the chain verifies, then the verb's own last read is unconfirmed: 503, and nothing is printed. A first world pins the read count (WP-B1 reads the receipt twice, the verb once more), so the fault lands on the verb's read |
+| `e7_render_reads_each_printed_object_again_by_its_digest_and_etag` | the review follow-up below. A first world pins each printed object's read count: the authorization 4, the intent 3 and the receipt 3, the last being the verb's own. Then each object changes just before the verb's read: other bytes, the same bytes under a new ETag, or removed. Each is 503 `cloud_store_unavailable`, with nothing printed |
 
 **Red.** The first 5 tests were written first, against stub `render` and `read_exact` seams that kept the scaffold's refusal. All 5 failed by assertion: `campaign_binding_unavailable` where `invalid_target`, `seed_publish_receipt_mismatch` or `profile_unsupported` was expected, and an `Err` where the success and exact-read tests unwrap. CB-0 and CB-0r replay those stubs against all 6 final tests.
 
@@ -777,3 +778,20 @@ The verb is read-only: it writes no object and authorizes nothing. B re-reads an
 - `admin.rs` is unchanged, so `s8-scenarios.test.ps1`'s pins are unaffected; it was not rerun.
 
 **Residual, NOT RUN.** Steps 2 and 3 (connecting to the authority and re-reading its target) are not exercised offline: they need a live store, Azurite or the S8 campaign. No Azure call was made.
+
+**Review follow-up (batch 47).** The coordinator's independent review of `2e6cbfee` was ACCEPT WITH FINDINGS, with no bug in the verb. It found two guards whose tests still passed with the guard removed:
+- Medium: step 6 was never tested through `render`. A read by name alone (`store.get(name, MAX_CHAIN_OBJECT)?.bytes`) compiles through `From<StoreError> for ApiError`, and an unconfirmed read is 503 either way. So CB-3 and CB-4 covered `read_exact`'s internals, but not whether `render` calls it.
+- Low: the step-1 test also passed with the reads moved after `connect_explicit`. A missing authority target is `invalid_target` from `connect_explicit` too, and a managed-identity connect does no I/O.
+
+The follow-up is test-only:
+- The step-1 test now passes a missing key file and requires 400. Connecting first refuses 502 instead: `invalid_target` or `invalid_shared_key`.
+- `e7_render_reads_each_printed_object_again_by_its_digest_and_etag` changes each object just before the verb's own read. `before_get` counts only that object's Gets, so the change lands after WP-B1's last read.
+
+`mutations-cbt.ps1` runs each mutant against the 15 old tests on `2e6cbfee` (`-Tag old`), then against the 16 new ones (`-Tag new`), each after a genuine baseline (`Compiling vlite`, 15 and 16 passed). All compiled. Each file is restored and its SHA-256 checked.
+
+| Id | Patch | Old tests (15) | New tests (16) |
+|---|---|---|---|
+| CB-9 | both target reads moved after `connect_explicit` | survived, 15 passed | killed by `reads_both_target_files_first`: `(502, "invalid_shared_key")` where `(400, "invalid_target")` |
+| CB-10a | `let authorization = read_exact(store.as_ref(), verified.reference())?;` → `let authorization = store.get(&verified.reference().name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by `render_reads_each_printed_object_again_by_its_digest_and_etag`: other bytes give 409 `seed_publish_receipt_mismatch` |
+| CB-10b | `let intent = read_exact(store.as_ref(), &chain.seed_intent)?;` → `let intent = store.get(&chain.seed_intent.name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by the same test: the changed intent is printed (`Ok`) |
+| CB-10c | `let receipt = read_exact(store.as_ref(), &chain.seed_receipt)?;` → `let receipt = store.get(&chain.seed_receipt.name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by the same test: the changed receipt is printed (`Ok`) |
