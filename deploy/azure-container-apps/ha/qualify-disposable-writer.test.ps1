@@ -158,8 +158,8 @@ try {
         flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file', '--reader-apply-file',
             '--writer-profile', '--writer-image-root')
         slices = @{}; configurations = @{}; bodies = @{}
-        identity = @{ deploymentId = 'deployment-1'; tenantId = 'synthetic-1'; incarnationId = 'incarnation-1'
-            installationId = 'installation-1'; scopeId = 'scope-1'; lineage = '0123456789abcdef'; writerProfile = 'disposable-v1' }
+        identity = @{ deploymentId = 'deployment-1'; tenantId = 'fedcba9876543210fedcba9876543210'; incarnationId = 'incarnation-1'
+            installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; lineage = '0123456789abcdef'; writerProfile = 'disposable-v1' }
         infrastructure = @{ subscriptionId = $subscription; resourceGroup = 'vlite-ha-test-20261126'; originals = $originals
             managedGroupId = $managed; environmentId = $environmentId }
         limits = @{ commitBudget = 8; byteBudget = 1024; reserveBytes = 512; maxReplicas = 2
@@ -331,6 +331,17 @@ try {
         @('profile digest identity', { param($m) $m.identity.profileSha256 = $hash }, 'unknown input field: identity\.profileSha256'),
         @('lineage not 16 hex', { param($m) $m.identity.lineage = 'lineage-1' }, 'identity\.lineage'),
         @('installation ID with a slash', { param($m) $m.identity.installationId = 'a/b' }, 'identity\.installationId'),
+        # S7a finding 1 (HA batch 45): seed-publish, authority init and the writer start refuse an installation ID
+        # that isn't 16 lowercase hex (backup_policy::valid_installation). The seed and binding driver steps pass
+        # identity.tenantId as their tenant, which both verbs require as 32 lowercase hex (tenant_provisioning::is_hex).
+        @('installation ID the old grammar admitted', { param($m) $m.identity.installationId = 'installation-1' }, 'identity\.installationId must be 16 lowercase hex'),
+        @('installation ID in uppercase hex', { param($m) $m.identity.installationId = 'A1B2C3D4E5F60718' }, 'identity\.installationId must be 16 lowercase hex'),
+        @('installation ID of 15 hex', { param($m) $m.identity.installationId = 'a1b2c3d4e5f6071' }, 'identity\.installationId must be 16 lowercase hex'),
+        @('installation ID of 17 hex', { param($m) $m.identity.installationId = 'a1b2c3d4e5f607180' }, 'identity\.installationId must be 16 lowercase hex'),
+        @('tenant ID not hex', { param($m) $m.identity.tenantId = 'synthetic-1' }, 'identity\.tenantId must be 32 lowercase hex'),
+        @('tenant ID in uppercase hex', { param($m) $m.identity.tenantId = 'FEDCBA9876543210FEDCBA9876543210' }, 'identity\.tenantId must be 32 lowercase hex'),
+        @('tenant ID of 31 hex', { param($m) $m.identity.tenantId = 'fedcba9876543210fedcba987654321' }, 'identity\.tenantId must be 32 lowercase hex'),
+        @('tenant ID of 33 hex', { param($m) $m.identity.tenantId = 'fedcba9876543210fedcba98765432100' }, 'identity\.tenantId must be 32 lowercase hex'),
         @('S5 without the profile marker', { param($m) Remove-Artifact $m 'S5' 'profileMarker' }, 'S5 missing logical artifact mapping: profileMarker'),
         @('S5 without the managed transfer', { param($m) Remove-Artifact $m 'S5' 'managedTransfer' }, 'S5 missing logical artifact mapping: managedTransfer'),
         @('S2 without the witness log', { param($m) Remove-Artifact $m 'S2' 'witnessLog' }, 'S2 missing logical artifact mapping: witnessLog'),
@@ -499,6 +510,29 @@ try {
     }
     Assert (-not (Test-VLiteS8Inputs $manifest $scratch @{ head = $sha; dirty = $true }).Valid) 'Dirty checkout admitted'
     Assert (-not (Test-VLiteS8Inputs $manifest $scratch @{ head = ('e' * 40); dirty = $false }).Valid) 'Wrong HEAD admitted'
+    # Drift guards: identity.installationId and identity.tenantId follow the product's own checks, read from this checkout.
+    function Get-IdentityRustBody([string]$Path, [string]$Signature) {
+        # The trimmed body lines, joined by single spaces, of the one function whose whole first line matches
+        # $Signature, through its closing brace at the same indentation.
+        $lines = [IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo $Path))
+        $starts = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -cmatch $Signature) { $i } })
+        if ($starts.Count -ne 1) { return "$Path has $($starts.Count) functions matching $Signature" }
+        $first = $lines[$starts[0]]
+        $close = $first.Substring(0, $first.Length - $first.TrimStart().Length) + '}'
+        for ($j = $starts[0] + 1; $j -lt $lines.Count; $j++) {
+            if ($lines[$j] -ceq $close) { return (@($lines[($starts[0] + 1)..($j - 1)] | ForEach-Object { $_.Trim() }) -join ' ') }
+        }
+        return "$Path $Signature does not close"
+    }
+    $hexRule = ".bytes() .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))"
+    Assert ((Get-IdentityRustBody 'src/server/backup_policy.rs' '\A(?:pub\(super\) )?fn valid_installation\(id: &str\) -> bool \{\z') -ceq "id.len() == 16 && id $hexRule") 'backup_policy::valid_installation is no longer 16 lowercase hex, which identity.installationId follows'
+    Assert ((Get-IdentityRustBody 'src/server/tenant_provisioning.rs' '\Apub\(super\) fn is_hex\(value: &str, len: usize\) -> bool \{\z') -ceq "value.len() == len && value $hexRule") 'tenant_provisioning::is_hex is no longer lowercase hex of its length, which identity.tenantId follows'
+    $seedLines = @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'src/server/writer_authority/seed_publication.rs')) | ForEach-Object { $_.Trim() })
+    $tenantAt = @(for ($i = 0; $i -lt $seedLines.Count - 1; $i++) {
+        if ($seedLines[$i] -ceq '.filter(|id| tenant_provisioning::is_hex(id, 32))' -and
+            $seedLines[$i + 1] -ceq '.ok_or_else(|| usage("--tenant-id must be 32 lowercase hexadecimal characters"))?;') { $i }
+    })
+    Assert ($tenantAt.Count -eq 1 -and @($seedLines | Where-Object { $_ -ceq 'if !backup_policy::valid_installation(&installation) {' }).Count -eq 1) 'seed-publish no longer checks --installation-id with valid_installation and --tenant-id as 32 lowercase hex'
 
     # The plan is derived from runId alone (decisions 20(e), (f) and (i)).
     $plan = New-VLiteS8Plan $manifest $scratch

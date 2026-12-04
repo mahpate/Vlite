@@ -619,13 +619,20 @@ function Test-VLiteS8Inputs {
                 throw "runtime flag absent from image help: $flag"
             }
         }
-        # Decision 20(h): the identity that `authority init --writer-profile` records.
+        # Decision 20(h): the identity that `authority init --writer-profile` records. S7a finding 1 (HA batch 45):
+        # seed-publish, authority init and the writer start refuse an installation ID that isn't 16 lowercase hex
+        # (backup_policy::valid_installation). The seed and binding driver steps pass tenantId as their tenant, which
+        # both verbs require as 32 lowercase hex (tenant_provisioning::is_hex).
         Check-Exact $Inputs.identity @('deploymentId', 'tenantId', 'incarnationId', 'installationId', 'scopeId', 'lineage',
             'writerProfile') 'identity'
-        foreach ($field in 'installationId', 'scopeId') {
-            if ($Inputs.identity[$field] -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z') {
-                throw "identity.$field must be 1-128 characters of A-Za-z0-9._- (authority init)"
-            }
+        if ($Inputs.identity.installationId -isnot [string] -or $Inputs.identity.installationId -cnotmatch '\A[0-9a-f]{16}\z') {
+            throw 'identity.installationId must be 16 lowercase hex (backup_policy::valid_installation, S7a finding 1)'
+        }
+        if ($Inputs.identity.scopeId -isnot [string] -or $Inputs.identity.scopeId -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z') {
+            throw 'identity.scopeId must be 1-128 characters of A-Za-z0-9._- (authority init)'
+        }
+        if ($Inputs.identity.tenantId -isnot [string] -or $Inputs.identity.tenantId -cnotmatch '\A[0-9a-f]{32}\z') {
+            throw 'identity.tenantId must be 32 lowercase hex (seed-publish --tenant-id, campaign-binding --tenant)'
         }
         if ($Inputs.identity.lineage -cnotmatch '\A[0-9a-f]{16}\z') { throw 'identity.lineage must be 16 lowercase hex (authority init --lineage)' }
         if ($Inputs.identity.writerProfile -cne $script:VLiteS8WriterProfile) {

@@ -100,6 +100,9 @@ Built-in roles only, with no conditions, each at the exact registry or container
 - **Image.** `image.reference` is a `repository@sha256:<64 hex>` digest for `linux/amd64`, equal to the phase-1 receipt's (`Test-VLiteS8ImageReceipt`).
 - **Help and flags** (G2). `configurations.localImageHelp`, the image's own help output, contains the frozen S2 help line. Every flag in `flags` appears in it, and the list includes `--writer-profile` and `--writer-image-root`.
 - **Identity** (20(h)). `installationId`, `scopeId`, a 16-hex `lineage` and `writerProfile: disposable-v1`, as seed-publish records them.
+  - `installationId` is 16 lowercase hex: S7a finding 1 (HA batch 45) makes seed-publish, `authority init` and the writer start refuse any other (`backup_policy::valid_installation`).
+  - `tenantId` is 32 lowercase hex, because the seed and binding driver steps pass it as their tenant (`seed-publish --tenant-id`, `campaign-binding --tenant`; `tenant_provisioning::is_hex`).
+  - The qualify suite drift-guards both rules against the product's source.
 - **Limits** (G1, 20(g)).
   - `commitBudget` and `byteBudget` are nonnegative (zero is valid). Each equals the archive policy's `disposable_writer` block (`configurations.budget`), which must also set `drill_every: 0` and `retention_enabled: false` (12b).
   - `reserveBytes`, `maxReplicas`, `costUsd`, `activeSeconds` and `cleanupSeconds` must be positive. Nothing enforces the last three yet: that is the driver's.
