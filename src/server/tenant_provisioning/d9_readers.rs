@@ -13,3 +13,5 @@
 // P3: the S7 result.
 
 // P4: WP-B1, acceptance provenance and the prerequisites.
+pub(super) mod provenance;
+pub(super) mod wp_b1;
