@@ -5,7 +5,7 @@
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
   - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-plan-commands.ps1` (the printed command lists), `s8-driver-steps.ps1` (the driver step jobs), `s8-scenarios.ps1` (the scenario table), `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks) and `s8-c4-evidence.ps1` (the C4 collector).
-- **Safety.** [`dd009-s8-safety.md`](dd009-s8-safety.md) records the harness's safety hardening (pool 1a7ee5eb's findings F1-F6 and its secret-error fix) and the S8 owner's review of it (S1-S5). Creates send `If-None-Match: *` and deletes `If-Match`. Ownership rests on `systemData` as well as the markers. Postflight looks for each run principal's grants anywhere in the subscription. Phase two's start, cleanup and postflight compare the full baseline projection. Accepted ARM operations are journaled with their kind and polled, and cleanup reconciles an interrupted delete. Live modes also require `-AttestExclusiveResourceGroup`. A driver step job's create and delete follow the same rules (section 8). Section 1 summarizes these steps; that document has the exact rules.
+- **Safety.** [`dd009-s8-safety.md`](dd009-s8-safety.md) records the harness's safety hardening (pool 1a7ee5eb's findings F1-F6 and its secret-error fix) and the S8 owner's review of it (S1-S5). Creates send `If-None-Match: *` and deletes `If-Match`. Ownership rests on `systemData` as well as the markers. Postflight looks for each run identity's grants anywhere in the subscription (not the run actor's, section 1). Phase two's start, cleanup and postflight compare the full baseline projection. Accepted ARM operations are journaled with their kind and polled, and cleanup reconciles an interrupted delete. Live modes also require `-AttestExclusiveResourceGroup`. A driver step job's create and delete follow the same rules (section 8). Section 1 summarizes these steps; that document has the exact rules.
 - **C4 evidence.** [`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md) is the wire contract of the GET-only C4 collector, version 1: decision 35's predicate, as decision 36 and its amendment 1 shape the packets, with worked vectors that lane B's verifier is written against. The collector is offline only: the run doesn't call it yet (decision 35(h) wires it), and production C4 stays NOT PASSED.
 - **History.** Decision 19 asked for this report at HA `6aabf3fa` (commit `69ad042a`), and decision 20 ruled on its gaps G1-G13. Sections 1-4 held that snapshot until slice F2 rewrote them against the implemented harness; the snapshot stays in Git history at `69ad042a`. Section 3 records how each gap was resolved.
 - **Protocol.** `dd009-s8-protocol.md` is the imported pool report, amended by decision 20 and then by decisions 21-27 with rulings A and B. Where they conflict, the later amendment governs.
@@ -18,24 +18,24 @@
 
 | Mode | Manifest | Azure calls | Prints |
 |---|---|---|---|
-| `ValidateInputs` | `s8-inputs` version 5 | none | `S8_INPUTS_VALID`, or `S8_REFUSED` with every reason |
+| `ValidateInputs` | `s8-inputs` version 6 | none | `S8_INPUTS_VALID`, or `S8_REFUSED` with every reason |
 | `Plan` | `s8-image-inputs` version 1 | none | `S8_PLAN`: phase 1's plan and `commands=`, its exact command list |
-| `Plan` | `s8-inputs` version 5 | none | `S8_PLAN`: phase 2's plan, `commands=` and `scenarios=` (section 6) |
+| `Plan` | `s8-inputs` version 6 | none | `S8_PLAN`: phase 2's plan, `commands=` and `scenarios=` (section 6) |
 | `Tool` | any, with `runId` and `candidateSha` | none | `S8_TOOL_BUILT` and `tools=`: the harness's own `vlite-server` build of `candidateSha` (section 5) |
 | `Image` | any | none | always `S8_REFUSED` until the go |
-| `Run` | `s8-inputs` version 5 | none | `S8_REFUSED` until the go, after the same validation |
-| `Postflight` | `s8-inputs` version 5 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
+| `Run` | `s8-inputs` version 6 | none | `S8_REFUSED` until the go, after the same validation |
+| `Postflight` | `s8-inputs` version 6 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
 
 - Phase 1 (`Invoke-VLiteS8ImagePhase`) and phase 2 up to the scenario steps (`Invoke-VLiteS8PhaseTwo`) are implemented. Until the go, only the suites call them, with a fake ARM and fake runners.
 - `Image` and `Run` also require `-AttestExclusiveResourceGroup`: exclusive write use of the group for the whole run (`dd009-s8-safety.md`). With or without it, both refuse until the go.
 - Postflight runs after the input window, so it re-derives the plan without the freshness and checkout checks. Its transport admits only Inventory and GetExact (`New-VLiteS8ReadOnlyTransport`).
-- The printed command lists are exact: each ARM request the transport sends and each local command with its arguments. Values that exist only at run time are placeholders: `<repository>`, `<worktree>`, `<keygen-dir>`, a grant's principal and the secret values. `Assert-VLiteS8CommandScope` refuses a list that reaches beyond the group and the run.
+- The printed command lists are exact: each ARM request the transport sends and each local command with its arguments. Values that exist only at run time are placeholders: `<repository>`, `<worktree>`, `<keygen-dir>`, an identity grant's principal and the secret values. The run actor's grant prints its principal and type, which `runActor` fixes at plan time. `Assert-VLiteS8CommandScope` refuses a list that reaches beyond the group and the run.
 
 ### Boundary, names and tags
 
 - **Scope.** Subscription `82506e98-9fdb-41f5-ab67-031005041a26` and resource group `vlite-ha-test-20261126` are constants. Each manifest repeats them, and every request the transport sends is under that subscription. The token request names the subscription, so the CLI default is never used. Below, `ROOT` is `/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126`.
 - **Baseline** (decisions 20(e) and 20(i)). The seven originals by exact ID, type and name, the one managed group `ME_vlite-ha-qual-env-20261128_vlite-ha-test-20261126_westus2` and the reused environment `vlite-ha-qual-env-20261128` are constants too. Each manifest repeats them, and any difference refuses.
-- **Run names.** `R` is the manifest's `runId`, 12 lowercase hex characters. Every run resource and grant is derived from it (`Get-VLiteS8RunIds`), so a manifest can neither list nor widen them. The region is `westus2`.
+- **Run names.** `R` is the manifest's `runId`, 12 lowercase hex characters. Every run resource and grant is derived from it (`Get-VLiteS8RunIds`), and the run actor's grant also from `runActor` (Inputs, below), so a manifest can neither list nor widen them. The region is `westus2`.
 - **Tags.** Every taggable temporary (the registry, identities, account, apps and job) carries `vliteMeasurement=R`, `vliteMeasurementOwner=ha-harness` and `vliteMeasurementExpires` (the manifest's `createdAt` plus one day). The harness adds them, and an app or job body that carries one refuses (G8).
 - **Readback markers.** Each create also records its ledger operation, plan hash and body hash on the resource: as three more tags (`vliteMeasurementOperation`, `vliteMeasurementPlan` and `vliteMeasurementBody`), as metadata on a blob container, or as the description `vlite-s8 operation=<op> plan=<sha256> body=<sha256>` on a role assignment. A readback with other markers is foreign (`Resolve-VLiteS8Operation`).
 
@@ -53,37 +53,42 @@
 | Data container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-data` | no | 4 |
 | Coordination container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-authority` | no | 4 |
 | Control container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-control` | no | 4 |
+| Evidence container | `Microsoft.Storage/storageAccounts/vhas8R/blobServices/default/containers/s8-evidence` | no | 4 |
 | Writer app w0 | `Microsoft.App/containerApps/vha-s8-R-w0` | yes | 2 |
 | Gateway app gw | `Microsoft.App/containerApps/vha-s8-R-gw` | yes | 2 |
 | Driver job drv | `Microsoft.App/jobs/vha-s8-R-drv` | yes | 1 |
 
-- **Counts.** 11 resources, plus 10 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee, so a retried run derives the same exact IDs.
+- **Counts.** 12 resources, plus 12 role assignments at rank 0, each `<registry or container ID>/providers/Microsoft.Authorization/roleAssignments/<GUID>`. The GUID is derived from `R`, the scope, the role and the assignee (an identity's resource ID, or the run actor's object ID), so a retried run derives the same exact IDs.
 - **Driver step jobs** (item 5, F2g; section 8). One more job per driver command line, `Microsoft.App/jobs/vha-s8-R-drv-<step>`, after the driver job in plan order, tagged, at rank 1. Each is plan-owned, so cleanup and postflight cover it, but only as a backstop: its step creates it just in time and deletes it by exact ID once its execution ends. The step catalog stays empty until the driver slice binds its command lines, so today's plan has none and the counts above don't change. A step name is lowercase letters and digits in hyphen-separated words, at most 8 characters with `R`'s 12, because the job name must fit the Container Apps grammar (2-32 characters, starting with a letter and ending alphanumeric). A step that can't fit refuses the plan in every mode, phase 1's too, and no name is ever truncated or hashed.
 - **Nothing else.** No environment, workspace, network, file share or environment storage binding is created, and the reused environment is never written.
 - **No reader** (decision 32; F2e ruling 1). Readers on seeded tenants are absent, so the plan has no reader identity, app, grant, body or secret set, and no reader control container. CR-HA-R1 adds back what it needs (section 2).
 - **No second writer** (decision 35(h); coordinator ruling 2026-12-03). The seeded bootstrap is the tenant's only transfer, so the plan has no w1 identity, app, grant, body or secret set, and w0 is its one writer. w1 is deferred with the BLOCKED second-transfer rows, and CR-HA-R3 adds it back (section 2).
+- **Evidence container** (decision 35(h)). `s8-evidence` holds the run's evidence packets. It is the fourth container, plan-owned like the others, so cleanup and postflight cover it; its two grants are below.
 - **Phases.** Phase 1's plan owns only the registry. Phase 2 imports it by its receipt and creates the rest.
-- **Bodies.** The registry is Basic with no admin user. The account is StorageV2 `Standard_ZRS`, HTTPS only, TLS 1.2, with shared-key and public blob access disabled. The containers have no public access. The apps and the job are the admitted bodies described under Inputs.
+- **Bodies.** The registry is Basic with no admin user. The account is StorageV2 `Standard_ZRS`, HTTPS only, TLS 1.2, with shared-key and public blob access disabled, and local users, SFTP and the hierarchical namespace off (`isLocalUserEnabled`, `isSftpEnabled` and `isHnsEnabled` false in its creating PUT, decisions 35(c)5 and 35(h)). The containers have no public access. The apps and the job are the admitted bodies described under Inputs.
 - The suite `s8-scenarios.test.ps1` checks that this table and the next equal the plan.
 
 ### Grants
 
 Built-in roles only, with no conditions, each at the exact registry or container scope (decisions 20(f) and 25(b)). `Assert-VLiteS8PlanShape` refuses any other role or scope.
 
-| Identity | AcrPull on the registry | Storage Blob Data Contributor | Storage Blob Data Reader |
+| Assignee | AcrPull on the registry | Storage Blob Data Contributor | Storage Blob Data Reader |
 |---|---|---|---|
 | w0 | yes | `s8-data`, `s8-authority` | `s8-control` |
 | gw | yes | | `s8-control` |
-| drv | yes | `s8-data`, `s8-authority`, `s8-control` | |
+| drv | yes | `s8-data`, `s8-authority`, `s8-control` | `s8-evidence` |
+| run actor | | `s8-evidence` | |
 
-- **The driver** gets only container-scope data roles, for the containers the decision-23 verbs and seed-publish write (25(b)). It has no ARM right.
+- **The driver** gets only container-scope data roles, for the containers the decision-23 verbs and seed-publish write (25(b)), and it reads the evidence container so packet B can read the packets (decision 36 item 6). It has no ARM right.
+- **The run actor** (decision 36 item 6) is the authenticated deployer, not a run identity: the principal phase 2 runs as. The manifest names it in `runActor` (Inputs, below), and its grant's exact ID derives from that object ID. It is the evidence container's only writer. At Run, phase 2 checks that its ARM token is that principal's before any write (Phase 2, step 3). No other assignee has evidence access, and nobody has archive (`s8-data`) access beyond w0's and drv's grants.
 - **The reader's grants are dropped** (F2e ruling 1): AcrPull, Contributor on `s8-authority` (decision 26 Q9: the product keeps reader pins there), and Reader on `s8-data` and `s8-reader-control`. So are that container and the driver's Contributor on it, which nothing in S8 reaches (section 6, finding 11).
 - **w1's grants are dropped** (decision 35(h)): AcrPull, Contributor on `s8-data` and `s8-authority`, and Reader on `s8-control`.
 
-### Inputs (`s8-inputs` version 5)
+### Inputs (`s8-inputs` version 6)
 
 `Test-VLiteS8Inputs` checks every field before any Azure call and returns every reason it finds. Each record maps a `path` and its `sha256`, relative to the manifest's directory.
 
+- **Run actor** (version 6, decision 36 item 6). `runActor` is exactly `{ objectId, principalType }`: the authenticated deployer's object ID as a lowercase GUID, and `User` or `ServicePrincipal`. A missing or malformed `runActor`, an extra field, or a version-5 manifest refuses. The run actor's grant derives its ID from that object ID and its body's `principalType` from that type, and phase 2 checks the token against it (Phase 2, step 3).
 - **Freshness and checkout.** `createdAt` is at most one hour old and five minutes ahead. The checkout is clean and at `candidateSha`, and `harnessSha` and each slice SHA are its ancestors.
 - **Slices S1-S7.** Each slice gives a SHA, artifact mappings, exact tests and a failing-first record.
   - Each artifact is hashed from its exact Git blob, at both the slice SHA and `candidateSha`.
@@ -142,19 +147,20 @@ Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
    - It runs in a fresh private directory outside the repository, input and evidence trees, ACL'd to the current user. Both files are read into memory, then deleted with the directory. Any failure refuses, with no retry.
    - The seed lives only in memory and in the gw PUT body.
 3. **Start check** (`Assert-VLiteS8PhaseTwoStart`). A complete Inventory must equal the phase-1 baseline plus exactly the run ACR, tagged with this run. There must be no role assignment, route or shared reference.
+   - **Run actor** (decision 36 item 6). Then the principal phase 2 runs as must be the manifest's `runActor`. The live probe runs the sender's own token command (`az account get-access-token --subscription <S8 subscription> --resource https://management.azure.com/`) and decodes only the token payload's `oid` claim, locally. The token is never printed, logged or kept. That value must equal `runActor.objectId` exactly (ordinal, so a case variant refuses), or phase 2 refuses with `the authenticated run actor is not the plan's runActor`, before the capacity read and any write.
 4. **Capacity** (item 5 condition 6, `Test-VLiteS8EnvironmentCapacity`). One read of the reused environment's usages (ManagedEnvironmentUsages_List). Its `ManagedEnvironmentConsumptionCores` quota must have room for the plan's demand: each app at its maximum replicas times its `resources.cpu`, the driver job's one replica, and the largest step concurrency (one step job) at drv's cpu. That is `limit − currentValue ≥ demand`, with equality admitted, in decimal arithmetic. A missing, duplicate or malformed quota, another unit than `Count`, or a shortfall refuses before any write, and phase 2 doesn't start. A body without a positive cpu refuses the plan.
    - The coordinator asked for the environment's app and job limit. ACA's quotas page (dated 2026-10-09) lists no count of apps or jobs per environment. For consumption workloads, its one per-environment quota is Managed Environment Consumption Cores: "the sum of cores requested by each active replica across all apps in the environment". So that is what this checks. The page doesn't say whether a job execution's replica counts, so the demand counts it, which is conservative.
    - The ruling says "before go". No Azure read happens before the coordinator's go, so the check is phase 2's first step after the start inventory, before its first write. The evidence is the quota's name, limit and current value, and the demand.
    - The demand assumes no two revisions of an app run at once: the driver activates and deactivates revisions (ruling A) and never changes an app's template. A driver step that does would add that app's overlap.
 5. **Import** (`Import-VLiteS8Registry`). The ACR must read back `Succeeded`, with the receipt's operation, plan and body markers and its tags. It is ledgered as `IMPORT`.
-6. **Creates** (`Invoke-VLiteS8Provision`), in plan order: the three identities, the account, the three containers, then the 10 grants. A grant binds the principal that its identity's readback recorded.
+6. **Creates** (`Invoke-VLiteS8Provision`), in plan order: the three identities, the account, the four containers, then the 12 grants. An identity's grant binds the principal that its identity's readback recorded; the run actor's binds `runActor.objectId`, with `runActor.principalType` as its `principalType`.
 7. **The capacity probe** (designed in section 8 and ruled on there, F2d rulings 1-3; not implemented). Once S2's slice C2 lands, the driver job is created first, and one execution of its own template runs the probe on the writers' volume spec. Like all of phase 2, it waits only for Run's go. The collector reads the probe's manifest, and the capacity file is generated before any writer exists. The order in step 8 then becomes drv, w0, gw (F2d ruling 3).
 8. **Apps and the job** (`Invoke-VLiteS8ProvisionApps`), in the order w0, gw, drv, once every create above is `Confirmed`.
    - Each body is the admitted body plus the run tags and the run ACR, pulled with the role's own identity. The ledger hashes that body, and only the PUT adds the secret values.
    - The keygen material exists only in this process, so app creation never resumes in another one. A failed run is cleaned up and run again.
    - The plan has no reader app, and provisioning refuses rd (decision 32, section 2). Nor has it a second writer, and provisioning refuses w1 (decision 35(h), section 2).
 
-A complete phase 2 ledgers 21 operations: the import and 20 creates. `-Mode Plan` prints the usages read after the start inventory, and for each create the absence GET, the PUT with its `If-None-Match` (named by its operation and body hash, with the injected secret names), the operation polls when the PUT is accepted, the GETs until it settles and the readback.
+A complete phase 2 ledgers 24 operations: the import and 23 creates. `-Mode Plan` prints the usages read after the start inventory, and for each create the absence GET, the PUT with its `If-None-Match` (named by its operation and body hash, with the injected secret names), the operation polls when the PUT is accepted, the GETs until it settles and the readback.
 
 ### Inventory (decision 20(e))
 
@@ -179,7 +185,7 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 
 - **Fields.** The report's ledger fields (its section 4), plus the safety fields `createdAt`, `ownershipProof`, `operationUrl` and `operationKind`, `deleteOperationUrl` and `deleteOperationKind`, `deleteAccepted` and `exclusiveResourceGroup` (`dd009-s8-safety.md`); `etag` now holds the last ownership readback's ETag. `result` is `Planned`, `Dispatched`, `Confirmed`, `Unknown` or `Absent`, and `cleanupState` is `NotStarted`, `Dispatched`, `Confirmed` or `Unknown`.
 - **A create** (`Add-VLiteS8LedgerIntent`, `Invoke-VLiteS8Create`):
-  1. The ID must be plan-owned. A container's account and a grant's scope must already be `Confirmed`, and so must a grant's identity, with its principal.
+  1. The ID must be plan-owned. A container's account and a grant's scope must already be `Confirmed`, and so must an identity grant's identity, with its principal. The run actor's grant binds `runActor` instead.
   2. An exact GET must report it absent and settled. The hash of that observation is recorded.
   3. `Planned` is flushed, with the expected tags and the desired body's SHA-256, and then `Dispatched`, with the API version.
   4. One PUT with `If-None-Match: *`. If ARM accepts it with an operation header, the URL and its kind are journaled before they are polled to a terminal state; a 202 without one refuses. Then GETs until it is present and settled (every 10 seconds, for at most 30 minutes).
@@ -219,7 +225,7 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 - every ledgered resource is `Absent` with cleanup `Confirmed`, and an exact GET confirms it;
 - every planned resource and grant reads absent, ledgered or not;
 - a fresh Inventory passes the baseline rules, and its safety projection equals the baseline's byte for byte;
-- no principal in the ledger's history holds a role assignment that the subscription's principal-scoped list returns (F3). A survivor fails postflight by its ID and is never deleted automatically;
+- no run identity's principal in the ledger's history holds a role assignment that the subscription's principal-scoped list returns (F3). A survivor fails postflight by its ID and is never deleted automatically. The run actor is left out of this scan (decision 36 item 6): it holds pre-existing, inherited assignments the run never made. Its run grant is read exact-absent with every planned grant (above), and the baseline's zero role assignments at or under the group cover the rest;
 - it prints the four counts. The expected end state is `7 resources / 0 tagged / 1 ME_ group / 0 role assignments` (20(e)).
 
 ## 2. What the live run still waits for
@@ -282,10 +288,10 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2152 checks | 2152 checks |
-| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 596 checks | 596 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 466 checks | 466 checks |
-| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 529 checks | 529 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2321 checks | 2321 checks |
+| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 597 checks | 597 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 469 checks | 469 checks |
+| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 534 checks | 534 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
@@ -388,6 +394,25 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - 7 edits to `s8-scenarios.ps1`, against its suite: S8-01 or S8-02 using w1 again, which the refusal stops (S01, S02) and, with the refusal dropped too, the pinned table catches (S04, S05); the refusal dropped (S03); w1 a fault target again (S06); and S8-05's deferred record dropped (S07);
     - 4 edits to the tables, which the mirrors catch: w1's identity row (D01) and app row (D02) in section 1's resources, its grants row (D03), and w1 among S8-01's apps in section 6 (D04);
     - the four grant edits again (C03-C06), against `s8-c4-evidence.test.ps1`: each makes the baseline refuse, with the collector's `c4_w1_present` among the findings;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+- **Evidence for H1** (decisions 35(h), 35(c)5 and 36 item 6, coordinator rulings 2026-12-03), under the same conditions:
+  - change: the plan adds the evidence container `s8-evidence`, its fourth, with drv's Storage Blob Data Reader and the run actor's Storage Blob Data Contributor on it: 12 resources and 12 grants, and the ten earlier grants keep their exact IDs (section 1). `s8-inputs` version 6 names the run actor in `runActor`, exactly its object ID and its type. The run actor's grant derives its ID from that object ID and binds it with that type, and `-Mode Plan` prints both. At Run, phase 2 refuses before the quota read and any write unless the ARM token's `oid` is `runActor.objectId` exactly. Postflight's principal-wide scan leaves out the run actor alone. The account's creating PUT also turns off local users, SFTP and the hierarchical namespace. Nothing is granted on the original Log Analytics workspace. The C4 worked vectors are unchanged byte for byte: the suite's fixture drops the plan's two evidence grants for its own three, and a new check evaluates the baseline with the plan's real grants;
+  - green, on both shells: `qualify-disposable-writer.test.ps1` passes 2321 checks, `s8-scenarios.test.ps1` 597, `s8-arm-transport.test.ps1` 469, `s8-c4-evidence.test.ps1` 534 and `s8-disposable-writer-evidence.test.ps1` 173;
+  - the counts, against the base `ebde7d0c`:
+    - `qualify-disposable-writer.test.ps1` has 169 more, compared call site by call site with an instrumented copy of each version. 58 come from loops over more entries: one check per ARM call (22), and the per-create (15), per-grant (18) and per-container (3) checks over the evidence container and its two grants. 73 come from case tables: 12 new manifest cases, version 5 and 11 for `runActor`, with two checks each; four refused run actors (another principal, the object ID in uppercase, none and two), with five checks each: the pinned refusal, one probe call after keygen, no `Dispatched` record and no PUT, no write and no quota read, and no ledger or keygen files; the probe not asked in each of the five start-check refusals; 20 decoder refusals; and four refusals of the live probe. 38 are new single checks: ten on the plan (its 12 resources, the container's shape, rank and body, its `runActor`, the matrix in order, the two evidence grants exactly, none for w0 or gw, none for the run actor elsewhere, and two `runActor` refusals when the plan or its grants are derived directly), seven on cleanup and postflight over the container and its grants, six on postflight's exclusion (the run actor's inherited assignment passes and is not scanned, each run identity's principal still is, and a surviving w0 assignment refuses by its ID), three on the run grant's body and its guard, three on its create without a run identity, one that the offline modes never call the probe, two that the right actor passes on to the quota read, and six on the decoder and the live probe. Three are replaced one for one: the grant count, the storage pin, and the capacity refusal, now with the probe;
+    - `s8-scenarios.test.ps1` has 1 more: every planned grant's assignee has a row in section 1's grants table;
+    - `s8-arm-transport.test.ps1` has 3 more: one check per plan entry (21 to 24);
+    - `s8-c4-evidence.test.ps1` has 5 more: the real-grants check;
+  - red first: the final suites, with their assertions made non-fatal, run against the base:
+    - `qualify-disposable-writer.test.ps1` refuses the new manifest at once, because the base knows no `runActor`. On pwsh it evaluated 2174 checks: 365 failed and 17 threw. On Windows PowerShell 5.1 the counts were 2174, 366 and 17: the base reports only the first unknown field, and 5.1's fixed hashtable order puts `runActor` before the unknown-field case's own;
+    - `s8-scenarios.test.ps1` evaluated 597 checks on both shells, and 1 failed, with nothing thrown: the grants mirror, which has no run actor's row to read;
+    - `s8-c4-evidence.test.ps1` evaluated 162 checks on both shells: 51 failed and 137 threw, because the base plan has no evidence container for the fixture to name;
+    - `s8-arm-transport.test.ps1` passes there on both shells, with 466 checks: its fixture only carries the new `runActor`. `s8-disposable-writer-evidence.test.ps1` is unchanged;
+  - mutants: 45, each run on pwsh in scratch worktrees in parallel, one at a time in each, with each file restored byte for byte and re-hashed after its run. All are killed except the three controls, H00 and C00 (comments) and D00 (prose):
+    - 32 edits to the harness, against `qualify-disposable-writer.test.ps1`. The plan: drv's evidence Reader dropped (H01), a w0 evidence Reader added (H02), drv's evidence Reader given to w0 (H31), the run actor's Contributor made a Reader (H32), the container and its two grants dropped (H16), the run grant keeping an `assigneeId` (H17), and the plan without `runActor` (H24). The inputs: version 5 accepted (H15), an uppercase object ID (H18), a `Group` (H19), an extra field (H20), and the early `runActor` check dropped, so a malformed one refuses only after the image (H25). The run grant: its body typed `ServicePrincipal` (H03), its create binding an identity's principal (H04), the same without the body's guard (H05), the guard dropped (H06), and its planned PUT with `principalFrom` (H23) or typed `ServicePrincipal` (H30). The actor check: skipped (H07), case-insensitive (H08), before the start check (H09), after the quota read (H10), or taking two answers (H29). The decoder and the probe: another token command (H21), the header read for the payload (H22), the claim's name case-insensitive (H26), a payload that is not an object (H27), and az's exit code ignored (H28). Postflight scanning the run actor (H11), and each storage flag dropped (H12-H14);
+    - 6 edits against `s8-scenarios.test.ps1`, which its mirror catches: the run actor's grants row dropped (D01) or made a Reader (D04), drv's evidence cell emptied (D02), a w0 evidence Reader in the table (D05), the evidence container's resources row dropped (D03), and drv's evidence Reader dropped from the harness (D06);
+    - 4 edits against `s8-c4-evidence.test.ps1`: the fixture's evidence-grant filter dropped (C01), which changes three worked vectors (foundation, live and objects) and packet B's ledger rule; the old container append back (C02); and drv's evidence Reader dropped or a w0 evidence Reader added in the harness (C03, C04), which the real-grants check catches;
+    - on Windows PowerShell 5.1, the six scenarios edits, the four C4 edits and seven decoder, probe and actor-check edits (H08, H21, H22 and H26-H29) are killed too, and the three controls survive;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))

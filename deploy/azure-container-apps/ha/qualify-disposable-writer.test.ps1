@@ -2,6 +2,11 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
 $script:Checks = 0
+# Decision 36 item 6: the live run-actor probe runs the Azure CLI, so no offline case may reach it.
+# The suite replaces the default; the probe's own case runs it against a stand-in az.
+$liveActorProbe = $script:VLiteS8ActorProbe
+$script:LiveActorProbeCalls = 0
+$script:VLiteS8ActorProbe = { $script:LiveActorProbeCalls++; throw 'offline: the live run-actor probe is never called' }
 function Assert($Value, [string]$Message) {
     $script:Checks++
     if (-not $Value) { throw $Message }
@@ -60,13 +65,18 @@ try {
     $managed = "/subscriptions/$subscription/resourceGroups/$managedName"
     $environmentId = $originals[1].id
     $runId = '123456abcdef'
+    # Decision 36 item 6 (s8-inputs version 6): the run actor, the authenticated deployer, by a
+    # generated object ID. It is a User here, so a run actor's grant typed as the identities' are
+    # (ServicePrincipal) differs from the plan's.
+    $runActor = @{ objectId = (New-VLiteS8Guid 'fixture-run-actor'); principalType = 'User' }
+    $runActorProbe = { $runActor.objectId }.GetNewClosure()
     $login = "vhas8${runId}acr.azurecr.io"
     $digest = "sha256:$('b' * 64)"
     $imageReference = "$login/vlite-s8@$digest"
     $registryId = "$provider/Microsoft.ContainerRegistry/registries/vhas8${runId}acr"
     $accountId = "$provider/Microsoft.Storage/storageAccounts/vhas8$runId"
     $containerIds = @{}
-    foreach ($container in 's8-data', 's8-authority', 's8-control') {
+    foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') {
         $containerIds[$container] = "$accountId/blobServices/default/containers/$container"
     }
     $identityId = @{}
@@ -150,8 +160,9 @@ try {
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
         baselineSha256 = ('d' * 64) }
     $manifest = @{
-        schema = 's8-inputs'; version = 5; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 6; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
+        runActor = @{ objectId = $runActor.objectId; principalType = $runActor.principalType }
         image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-JsonRecord 'receipt.json' $receipt) }
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
         protocolVersion = 'p/1'
@@ -409,9 +420,23 @@ try {
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
-        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 5 required'),
-        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 5 required'),
-        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 5 required'),
+        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 6 required'),
+        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 6 required'),
+        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 6 required'),
+        # Decision 36 item 6 (version 6): runActor is the run actor, exactly its object ID and type.
+        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 6 required'),
+        @('missing run actor', { param($m) $m.Remove('runActor') }, 'missing required input: s8-inputs\.runActor'),
+        @('run actor as a string', { param($m) $m.runActor = $runActor.objectId }, '\ArunActor must be an object with exactly objectId and principalType\z'),
+        @('run actor with an extra field', { param($m) $m.runActor.tenantId = (New-VLiteS8Guid 'fixture-tenant') }, '\Aunknown input field: runActor\.tenantId\z'),
+        @('run actor without its object ID', { param($m) $m.runActor.Remove('objectId') }, '\ArunActor\.objectId must be the run actor''s object ID as a lowercase GUID\z'),
+        @('run actor with an uppercase GUID', { param($m) $m.runActor.objectId = $runActor.objectId.ToUpperInvariant() }, '\ArunActor\.objectId must be the run actor''s object ID as a lowercase GUID\z'),
+        @('run actor that is not a GUID', { param($m) $m.runActor.objectId = 'run-actor-1' }, '\ArunActor\.objectId must be the run actor''s object ID as a lowercase GUID\z'),
+        @('run actor GUID in braces', { param($m) $m.runActor.objectId = '{' + $runActor.objectId + '}' }, '\ArunActor\.objectId must be the run actor''s object ID as a lowercase GUID\z'),
+        @('run actor without its type', { param($m) $m.runActor.Remove('principalType') }, '\ArunActor\.principalType must be User or ServicePrincipal\z'),
+        @('run actor that is a group', { param($m) $m.runActor.principalType = 'Group' }, '\ArunActor\.principalType must be User or ServicePrincipal\z'),
+        @('run actor type in lower case', { param($m) $m.runActor.principalType = 'user' }, '\ArunActor\.principalType must be User or ServicePrincipal\z'),
+        # Validation reads the run actor among the top-level fields, before any record.
+        @('run actor and image both malformed', { param($m) $m.runActor.principalType = 'Group'; $m.image.reference = 'repo:tag' }, '\ArunActor\.principalType must be User or ServicePrincipal\z'),
         @('missing documents', { param($m) $m.Remove('documents') }, 'missing required input: s8-inputs\.documents'),
         @('missing document', { param($m) $m.documents.Remove('backend-trust') }, 'missing required input: documents\.backend-trust'),
         @('unknown document', { param($m) $m.documents['admin-token'] = $m.documents['backend-trust'] }, 'unknown input field: documents\.admin-token'),
@@ -500,20 +525,36 @@ try {
     Assert (-not (Test-VLiteS8Inputs $manifest $scratch @{ head = $sha; dirty = $true }).Valid) 'Dirty checkout admitted'
     Assert (-not (Test-VLiteS8Inputs $manifest $scratch @{ head = ('e' * 40); dirty = $false }).Valid) 'Wrong HEAD admitted'
 
-    # The plan is derived from runId alone (decisions 20(e), (f) and (i)).
+    # The plan is derived from runId alone (decisions 20(e), (f) and (i)), and the run actor's grant
+    # also from runActor (decision 36 item 6).
     $plan = New-VLiteS8Plan $manifest $scratch
     Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest $scratch))) 'Plan not deterministic'
+    # Twelve resources: decision 35(h)'s evidence container s8-evidence is the fourth container.
     $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
-        @(foreach ($container in 's8-data', 's8-authority', 's8-control') { $containerIds[$container] }) +
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) +
         @(foreach ($role in 'w0', 'gw') { $appId[$role] }) + @($jobId)
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
+    Assert ($plan.resources.Count -eq 12) 'The plan does not have its 12 resources'
+    $evidenceEntry = @($plan.resources | Where-Object { $_.id -ceq $containerIds['s8-evidence'] })
+    Assert ($evidenceEntry.Count -eq 1 -and $evidenceEntry[0].type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers' -and
+        $evidenceEntry[0].name -ceq "vhas8$runId/default/s8-evidence" -and $evidenceEntry[0].parentId -ceq "$accountId/blobServices/default" -and
+        (Get-VLiteS8CleanupRank $evidenceEntry[0].id) -eq 4 -and (Get-VLiteS8OperationId $evidenceEntry[0]) -ceq 'create-s8-evidence') 'The evidence container is not a plan-owned blob container at cleanup rank 4'
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8DesiredBody $plan $evidenceEntry[0] $null)) -ceq '{"properties":{"publicAccess":"None"}}') 'The evidence container is not created without public access'
+    Assert ((ConvertTo-VLiteS8Canonical $plan.runActor) -ceq (ConvertTo-VLiteS8Canonical $runActor)) 'The plan does not carry the manifest''s runActor'
     Assert ($plan.environmentId -ceq $environmentId -and $plan.managedGroupId -ceq $managed) 'Plan does not reuse the frozen environment and ME_ group'
     Assert ($plan.imports[$registryId].planSha256 -ceq $phase1Plan.planSha256 -and $plan.imports[$registryId].operationId -ceq 'create-registry' -and
         $plan.imports[$registryId].bodySha256 -ceq $receipt.registryBodySha256) 'Registry is not bound to its phase-1 creation'
     Assert ($plan.baseline.planSha256 -ceq $phase1Plan.planSha256 -and $plan.baseline.sha256 -ceq ('d' * 64)) 'The plan does not bind the phase-1 baseline'
     $builtIn = @{ '7f951dda-4ed3-4680-a7ca-43fe172d538d' = 'AcrPull'; 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' = 'Contributor'
         '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' = 'Reader' }
-    Assert ($plan.grants.Count -eq 10) 'Grant matrix size changed'
+    # Twelve grants: the identities' ten, then decision 36 item 6's two on the evidence container.
+    Assert ($plan.grants.Count -eq 12) 'Grant matrix size changed'
+    $acr = "vhas8${runId}acr"
+    Assert ((@($plan.grants | ForEach-Object { "$($_.roleName)|$($_.scope.Substring($_.scope.LastIndexOf('/') + 1))|$($_.assigneeRole)" }) -join "`n") -ceq (@(
+        "AcrPull|$acr|w0", "AcrPull|$acr|gw", "AcrPull|$acr|drv", 'Storage Blob Data Contributor|s8-data|w0',
+        'Storage Blob Data Contributor|s8-authority|w0', 'Storage Blob Data Contributor|s8-authority|drv', 'Storage Blob Data Reader|s8-control|w0',
+        'Storage Blob Data Reader|s8-control|gw', 'Storage Blob Data Contributor|s8-control|drv', 'Storage Blob Data Contributor|s8-data|drv',
+        'Storage Blob Data Reader|s8-evidence|drv', 'Storage Blob Data Contributor|s8-evidence|run') -join "`n")) 'The grant matrix is not decision 36''s, in its order'
     $grantIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($grant in $plan.grants) {
         $guid = $grant.roleDefinitionId.Substring($grant.roleDefinitionId.LastIndexOf('/') + 1)
@@ -525,11 +566,30 @@ try {
         $scopeType = @($plan.resources | Where-Object { $_.id -ceq $grant.scope })[0].type
         if ($builtIn[$guid] -ceq 'AcrPull') { Assert ($scopeType -ceq 'Microsoft.ContainerRegistry/registries') 'AcrPull outside the run ACR' }
         else { Assert ($scopeType -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers') 'Blob role outside a run container' }
-        Assert ($grant.assigneeId -cin @($identityId.Values)) 'Grant to a principal outside the plan'
+        # An identity's grant derives its exact ID from the identity, as before; the run actor's from
+        # its object ID, so existing grant IDs do not move.
+        if ($grant.assigneeRole -ceq 'run') {
+            Assert ($null -eq $grant.assigneeId -and $grant.assigneeObjectId -ceq $runActor.objectId -and $grant.name -ceq
+                (New-VLiteS8Guid "vlite-s8-grant|$runId|$($grant.scope)|$guid|$($runActor.objectId)")) 'The run actor''s grant does not name the manifest''s runActor by object ID'
+        } else {
+            Assert ($grant.assigneeId -ceq $identityId[$grant.assigneeRole] -and $null -eq $grant.assigneeObjectId -and $grant.name -ceq
+                (New-VLiteS8Guid "vlite-s8-grant|$runId|$($grant.scope)|$guid|$($grant.assigneeId)")) 'Grant to a principal outside the plan'
+        }
     }
     foreach ($role in 'w0', 'gw', 'drv') {
         Assert (@($plan.grants | Where-Object { $_.assigneeId -ceq $identityId[$role] -and $builtIn[$_.roleDefinitionId.Substring($_.roleDefinitionId.LastIndexOf('/') + 1)] -ceq 'AcrPull' }).Count -eq 1) "$role cannot pull the run image"
     }
+    # Decision 35(h) and decision 36 item 6: drv reads the evidence container, so packet B can read
+    # the packets, and the run actor writes it. No other assignee has evidence access.
+    $evidenceId = $containerIds['s8-evidence']
+    $evidenceRoles = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions"
+    $evidenceReader = New-VLiteS8Guid "vlite-s8-grant|$runId|$evidenceId|2a2b9908-6ea1-4ae2-8e65-a410df84e7d1|$($identityId.drv)"
+    $evidenceWriter = New-VLiteS8Guid "vlite-s8-grant|$runId|$evidenceId|ba92f5b4-2d11-453d-a403-e96b0029c9fe|$($runActor.objectId)"
+    Assert ((@($plan.grants | Where-Object { $_.scope -ceq $evidenceId } | ForEach-Object { "$($_.id)|$($_.roleDefinitionId)|$($_.assigneeRole)|$($_.assigneeId)|$($_.assigneeObjectId)" }) -join "`n") -ceq (@(
+        "$evidenceId/providers/Microsoft.Authorization/roleAssignments/$evidenceReader|$evidenceRoles/2a2b9908-6ea1-4ae2-8e65-a410df84e7d1|drv|$($identityId.drv)|",
+        "$evidenceId/providers/Microsoft.Authorization/roleAssignments/$evidenceWriter|$evidenceRoles/ba92f5b4-2d11-453d-a403-e96b0029c9fe|run||$($runActor.objectId)") -join "`n")) 'The evidence grants are not exactly drv''s Reader and the run actor''s Contributor'
+    Assert (@($plan.grants | Where-Object { $_.scope -ceq $evidenceId -and $_.assigneeRole -cin @('w0', 'gw') }).Count -eq 0) 'w0 or gw has evidence access'
+    Assert (@($plan.grants | Where-Object { $_.assigneeRole -ceq 'run' -and $_.scope -cne $evidenceId }).Count -eq 0) 'The run actor has a grant beyond the evidence container'
     $contributor = '/ba92f5b4-2d11-453d-a403-e96b0029c9fe'
     # Decision 32 and F2e ruling 1: readers on seeded tenants are absent, so the plan carries no
     # reader identity, app or grant, and no reader control container; CR-HA-R1 adds back what it needs.
@@ -551,6 +611,11 @@ try {
     $otherRun = Copy-Doc $manifest
     $otherRun.runId = 'fedcba654321'
     Refuses { New-VLiteS8Plan $otherRun $scratch } 'not for this run'
+    # Postflight derives the plan without Test-VLiteS8Inputs, so the grants check runActor themselves.
+    $badActor = Copy-Doc $manifest
+    $badActor.runActor.objectId = $runActor.objectId.ToUpperInvariant()
+    Refuses { New-VLiteS8Plan $badActor $scratch } '\ArunActor\.objectId must be the run actor''s object ID as a lowercase GUID\z'
+    Refuses { Get-VLiteS8PlanGrants $runId $null } '\ArunActor must be an object with exactly objectId and principalType\z'
     # The derived plan is also checked directly, so a future matrix edit cannot widen it.
     foreach ($shape in @(
         { $g = Copy-Doc $plan.grants; $g[0].scope = $rg; $g[0].id = "$rg/providers/Microsoft.Authorization/roleAssignments/$($g[0].name)"; $g },
@@ -595,6 +660,8 @@ try {
         Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) "$mode did not refuse the live campaign"
         Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') "$mode touched transport or did not refuse"
     }
+    # Decision 36 item 6: only phase 2 asks who the run actor is, after its start check.
+    Assert ($script:LiveActorProbeCalls -eq 0) 'ValidateInputs, Plan, Run or Image called the run-actor probe'
     Assert ($script:VLiteS8LiveRefusal -cmatch '\Alive campaign not authorized: it waits for the coordinator go') 'Live refusal wording changed'
     $hostExecutable = (Get-Process -Id $PID).Path
     $entryPoint = Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'
@@ -921,8 +988,9 @@ try {
     function Get-D2Op($Run, [string]$Id) { @($Run.Ledger | Where-Object { $_.resourceId -ceq $Id })[0] }
     $d2 = New-D2Run 'd2-provision'
     Invoke-VLiteS8Provision $d2Plan $d2.Ledger $d2.Transport $d2.Persist
+    # The evidence container is created with the others, and its two grants with the rest (H1).
     $d2Created = @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
-        @(foreach ($container in 's8-data', 's8-authority', 's8-control') { $containerIds[$container] }) +
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) +
         @($d2Plan.grants | ForEach-Object { $_.id })
     Assert ((@($d2.Ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq ((@($registryId) + $d2Created) -join "`n")) 'Provisioning order differs from the plan (registry import, identities, storage, grants)'
     Assert (@($d2.Ledger | Where-Object { $_.result -cne 'Confirmed' -or $_.cleanupState -cne 'NotStarted' }).Count -eq 0) 'Provisioning left an unconfirmed operation'
@@ -977,10 +1045,15 @@ try {
         switch ($op.resourceType) {
             'Microsoft.Authorization/roleAssignments' {
                 $grant = @($d2Plan.grants | Where-Object { $_.id -ceq $id })[0]
+                # Decision 36 item 6: the run actor's grant binds the plan's runActor, with its type; an
+                # identity's binds the principal its readback recorded, as a ServicePrincipal.
+                $assignee = $principalOf[[string]$grant.assigneeId]
+                $assigneeType = 'ServicePrincipal'
+                if ($grant.assigneeRole -ceq 'run') { $assignee = $runActor.objectId; $assigneeType = $runActor.principalType }
                 Assert ((@($body.Keys) -join ',') -ceq 'properties' -and
                     ((@($body.properties.Keys) | Sort-Object) -join ',') -ceq 'description,principalId,principalType,roleDefinitionId') "Grant body shape differs: $id"
-                Assert ($body.properties.roleDefinitionId -ceq $grant.roleDefinitionId -and $body.properties.principalType -ceq 'ServicePrincipal' -and
-                    $body.properties.principalId -ceq $principalOf[$grant.assigneeId] -and $op.principalId -ceq $principalOf[$grant.assigneeId] -and
+                Assert ($null -ne $assignee -and $body.properties.roleDefinitionId -ceq $grant.roleDefinitionId -and $body.properties.principalType -ceq $assigneeType -and
+                    $body.properties.principalId -ceq $assignee -and $op.principalId -ceq $assignee -and
                     $op.roleDefinitionId -ceq $grant.roleDefinitionId -and $op.scope -ceq $grant.scope) "Grant $id is not bound to its assignee principal"
                 Assert ($body.properties.description -ceq "vlite-s8 operation=$($op.operationId) plan=$($d2Plan.planSha256) body=$($op.desiredBodySha256)") "Grant marker differs: $id"
                 $unmarked.properties.Remove('description')
@@ -1002,8 +1075,10 @@ try {
                 if ($op.resourceType -ceq 'Microsoft.Storage/storageAccounts') {
                     Assert ((((@($body.Keys) | Sort-Object) -join ',') -ceq 'kind,location,properties,sku,tags') -and $body.kind -ceq 'StorageV2' -and
                         $body.sku.name -ceq 'Standard_ZRS' -and @($body.sku.Keys).Count -eq 1) 'Storage account kind or SKU differs'
+                    # Decision 35(c)5 and 35(h): the creating PUT also turns off local users, SFTP and the
+                    # hierarchical namespace (storage API 2023-05-01).
                     Assert ((ConvertTo-VLiteS8Canonical $body.properties) -ceq
-                        '{"allowBlobPublicAccess":false,"allowSharedKeyAccess":false,"minimumTlsVersion":"TLS1_2","supportsHttpsTrafficOnly":true}') 'Storage account hardening differs'
+                        '{"allowBlobPublicAccess":false,"allowSharedKeyAccess":false,"isHnsEnabled":false,"isLocalUserEnabled":false,"isSftpEnabled":false,"minimumTlsVersion":"TLS1_2","supportsHttpsTrafficOnly":true}') 'Storage account hardening differs'
                 } else {
                     Assert (((@($body.Keys) | Sort-Object) -join ',') -ceq 'location,tags') "Identity body shape differs: $id"
                 }
@@ -1017,9 +1092,40 @@ try {
     $d2Cleanup.planSha256 = $d2Plan.planSha256
     Remove-VLiteS8Run $d2Plan $d2.Ledger $d2.Baseline $d2.Transport $d2Cleanup $d2.Persist
     Assert (@($d2.Ledger | Where-Object { $_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' }).Count -eq 0) 'Cleanup left a provisioned resource'
+    $d2PostStart = $d2.Arm.Requests.Count
     Assert ((ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $d2Plan $d2.Baseline $d2.Ledger $d2.Transport)) -ceq
         '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') 'Provisioned run did not clean up to 7/0/1/0'
     Assert (@($d2.Arm.Items.Keys | Where-Object { $_ -cin $d2Owned }).Count -eq 0) 'A run resource remains in the fake ARM'
+    # H1: cleanup deletes the evidence container and its two grants once each, and postflight reads each absent.
+    $d2Evidence = @($containerIds['s8-evidence']) + @($d2Plan.grants | Where-Object { $_.scope -ceq $containerIds['s8-evidence'] } | ForEach-Object { $_.id })
+    Assert ($d2Evidence.Count -eq 3) 'The evidence container does not have exactly its two grants'
+    foreach ($id in $d2Evidence) {
+        Assert (@($d2.Arm.Requests | Where-Object { $_.method -ceq 'DELETE' -and $_.path -ceq "$($id)?api-version=$($script:VLiteS8ArmApi[(Get-VLiteS8ArmType $id)])" }).Count -eq 1 -and
+            (Get-D2Op $d2 $id).result -ceq 'Absent' -and (Get-D2Op $d2 $id).cleanupState -ceq 'Confirmed') "Cleanup did not delete $id once and confirm it absent"
+        Assert (@($d2.Arm.Requests | Select-Object -Skip $d2PostStart | Where-Object { $_.method -ceq 'GET' -and $_.path -clike "$id`?api-version=*" }).Count -ge 2) "Postflight did not read $id absent as ledgered and as planned"
+    }
+    # Decision 36 item 6: the run actor holds pre-existing inherited assignments the run never made,
+    # so postflight's principal-wide scan leaves out exactly the plan's runActor. Its run grant is read
+    # exact-absent with every planned grant, and the baseline covers the group.
+    $d2Roles = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions"
+    $d2Inherited = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments/$(New-VLiteS8Guid 'fixture-run-actor-inherited')"
+    $d2.Arm.Inherited.Add(@{ id = $d2Inherited; properties = @{ scope = "/subscriptions/$subscription"; principalId = $runActor.objectId
+        principalType = $runActor.principalType; roleDefinitionId = "$d2Roles/acdd72a7-3385-48ef-bd42-f606fba81ae7" } })
+    $d2Scans = $d2.Arm.Requests.Count
+    Assert ((ConvertTo-VLiteS8Canonical (Test-VLiteS8Postflight $d2Plan $d2.Baseline $d2.Ledger $d2.Transport)) -ceq
+        '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') 'The run actor''s inherited assignment failed postflight as a surviving run grant'
+    $d2Scanned = @($d2.Arm.Requests | Select-Object -Skip $d2Scans | Where-Object { $_.path -clike '*%24filter=principalId*' })
+    Assert (@($d2Scanned | Where-Object { $_.path.Contains($runActor.objectId) }).Count -eq 0) 'Postflight scanned the run actor''s principal-wide assignments'
+    foreach ($principal in @($principalOf.Values)) {
+        Assert (@($d2Scanned | Where-Object { $_.path.Contains($principal) }).Count -gt 0) "Postflight did not scan run identity principal $principal"
+    }
+    # A surviving workload identity's assignment still fails postflight, by its ID alone.
+    $d2Survivor = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments/$(New-VLiteS8Guid 'fixture-w0-survivor')"
+    $d2.Arm.Inherited.Add(@{ id = $d2Survivor; properties = @{ scope = "/subscriptions/$subscription"; principalId = $principalOf[$identityId.w0]
+        principalType = 'ServicePrincipal'; roleDefinitionId = "$d2Roles/acdd72a7-3385-48ef-bd42-f606fba81ae7" } })
+    Refuses { Test-VLiteS8Postflight $d2Plan $d2.Baseline $d2.Ledger $d2.Transport } ('\Asurviving run-principal role assignments \(never automatically deleted outside RG\): ' + [regex]::Escape($d2Survivor) + '\z')
+    $d2.Arm.Inherited.RemoveAt($d2.Arm.Inherited.Count - 1)
+    $d2.Arm.Inherited.RemoveAt($d2.Arm.Inherited.Count - 1)
 
     # A failed create is Unknown and ends provisioning; nothing replays it, from memory or from the file.
     $d2Fault = New-D2Run 'd2-fault'
@@ -1167,6 +1273,13 @@ try {
     )) {
         Refuses { Get-VLiteS8DesiredBody $d2Plan (Get-VLiteS8OwnedEntry $d2Plan $case[0]) $case[1] } $case[2]
     }
+    # Decision 36 item 6: the run actor's grant body binds the plan's runActor alone, typed as it says.
+    $grantRun = @($d2Plan.grants | Where-Object { $_.assigneeRole -ceq 'run' })[0]
+    Assert ((ConvertTo-VLiteS8Canonical (Get-VLiteS8DesiredBody $d2Plan $grantRun $runActor.objectId)) -ceq
+        ('{"properties":{"principalId":"' + $runActor.objectId + '","principalType":"User","roleDefinitionId":"' + $grantRun.roleDefinitionId + '"}}')) 'The run actor''s grant body is not its runActor''s'
+    foreach ($principal in @((New-VLiteS8Guid 'fixture-another-actor'), $principalOf[$identityId.drv])) {
+        Refuses { Get-VLiteS8DesiredBody $d2Plan $grantRun $principal } '(?-i)\Athe run actor''s grant binds the plan''s runActor alone\z'
+    }
     # A grant binds only to its own assignee identity, confirmed with a principal and not being cleaned up.
     $grantW0 = @($d2Plan.grants | Where-Object { $_.assigneeId -ceq $identityId.w0 })[0]
     $principalW0 = New-VLiteS8FakeArmGuid 'principal|direct-w0'
@@ -1185,6 +1298,22 @@ try {
         Refuses { Invoke-VLiteS8Create $d2Plan $identityLedger $grantW0 $gateRecord $recordPersist } 'assignee identity not ledger-confirmed'
     }
     Assert ($gateCalls.Count -eq 0 -and $d2Persisted.Count -eq 0) 'A grant without its confirmed identity reached the transport or the ledger'
+    # The run actor's grant needs no run identity (decision 36 item 6): with none in the ledger it
+    # binds the plan's runActor, and its record names that principal. drv's Reader on the same
+    # container still needs drv's confirmed identity.
+    $d2Actor = New-D2Run 'd2-run-actor'
+    foreach ($id in @($accountId, $containerIds['s8-evidence'])) {
+        $null = Invoke-VLiteS8Create $d2Plan $d2Actor.Ledger (Get-VLiteS8OwnedEntry $d2Plan $id) $d2Actor.Transport $d2Actor.Persist
+    }
+    $d2RunOp = Invoke-VLiteS8Create $d2Plan $d2Actor.Ledger $grantRun $d2Actor.Transport $d2Actor.Persist
+    $d2RunPut = ConvertFrom-VLiteS8Json (@($d2Actor.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path.StartsWith("$($grantRun.id)?", [StringComparison]::Ordinal) })[0].body)
+    Assert ($d2RunOp.result -ceq 'Confirmed' -and $d2RunOp.principalId -ceq $runActor.objectId -and
+        $d2RunPut.properties.principalId -ceq $runActor.objectId -and $d2RunPut.properties.principalType -ceq 'User' -and
+        @($d2Actor.Ledger | Where-Object { $_.resourceType -ceq 'Microsoft.ManagedIdentity/userAssignedIdentities' }).Count -eq 0) 'The run actor''s grant did not bind the plan''s runActor without a run identity'
+    $drvEvidence = @($d2Plan.grants | Where-Object { $_.assigneeRole -ceq 'drv' -and $_.scope -ceq $containerIds['s8-evidence'] })[0]
+    $d2ActorPuts = $d2Actor.Puts.Count
+    Refuses { Invoke-VLiteS8Create $d2Plan $d2Actor.Ledger $drvEvidence $d2Actor.Transport $d2Actor.Persist } 'grant assignee identity not ledger-confirmed'
+    Assert ($d2Actor.Puts.Count -eq $d2ActorPuts) 'drv''s evidence Reader was sent without drv''s confirmed identity'
     # Intents bind a principal for grants only, before any transport call.
     $intentLedger = [Collections.Generic.List[object]]::new()
     Refuses { Add-VLiteS8LedgerIntent $d2Plan $intentLedger $grantZero.id 'grant-op' ('f' * 64) $gateRecord $recordPersist } 'grant intent needs the assignee principal'
@@ -2598,7 +2727,7 @@ try {
     $e3KeygenAt = @{}
     $e3Keygen = { param([string]$Tool, [string[]]$Arguments) $e3KeygenAt.requests = $e3Arm.Requests.Count; & $d3Runner $Tool $Arguments }
     $e3Two = Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $e3Transport -LedgerPath $e3LedgerTwo `
-        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen -ActorProbe $runActorProbe
     Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
     $e3Apps = @($appId.w0, $appId.gw, $jobId)
@@ -2617,7 +2746,7 @@ try {
     $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
     $e3DeleteOrder = @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.gw) +
         @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) +
-        @(foreach ($container in 's8-data', 's8-authority', 's8-control') { $containerIds[$container] }) + @($registryId, $accountId)
+        @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) + @($registryId, $accountId)
     Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "Cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
     $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
     $e3GrantOp = Get-VLiteS8OperationId $e3Two.plan.grants[0]
@@ -2630,16 +2759,24 @@ try {
     $e3Writes = @(@($e3ImageCommands) + @($e3TwoCommands) | Where-Object { $_.method -cin @('PUT', 'DELETE') })
     Assert ($e3Writes.Count -gt 0 -and @($e3Writes | Where-Object { (ConvertTo-VLiteS8Canonical $_.headers) -cne
         $(if ($_.method -ceq 'PUT') { '{"If-None-Match":"*"}' } else { '{"If-Match":"<last-ownership-readback-etag-if-returned>"}' }) }).Count -eq 0) 'A planned PUT is not If-None-Match, or a planned DELETE is not If-Match on the last ownership readback''s ETag'
-    # Each planned body is the ledger's: hash and operation, a grant's principal from its identity's
-    # readback, an app's secret names (the values exist only in its PUT).
+    # Each planned body is the ledger's: hash and operation, an identity grant's principal from its
+    # identity's readback, the run actor's grant's principal and type as the plan's runActor names
+    # them (decision 36 item 6), an app's secret names (the values exist only in its PUT).
     foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' })) {
         $id = $command.path.Substring(0, $command.path.IndexOf('?'))
         $op = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $id })[0]
         Assert ($command.body.operationId -ceq $op.operationId) "The planned operation of $id is not the ledger's"
         if ($op.resourceType -ceq 'Microsoft.Authorization/roleAssignments') {
-            $assignee = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $command.body.principalFrom })[0]
-            Assert ($op.principalId -ceq $assignee.principalId -and $op.roleDefinitionId -ceq $command.body.roleDefinitionId -and
-                $null -eq $command.body.sha256) "The planned grant $id is not bound to its assignee's readback principal"
+            $grant = @($e3Two.plan.grants | Where-Object { $_.id -ceq $id })[0]
+            if ($grant.assigneeRole -ceq 'run') {
+                Assert ((@($command.body.Keys) -join ',') -ceq 'operationId,roleDefinitionId,principalId,principalType' -and
+                    $command.body.principalId -ceq $runActor.objectId -and $command.body.principalType -ceq $runActor.principalType -and
+                    $op.principalId -ceq $runActor.objectId -and $op.roleDefinitionId -ceq $command.body.roleDefinitionId) "The planned run actor's grant $id is not bound to the plan's runActor"
+            } else {
+                $assignee = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $command.body.principalFrom })[0]
+                Assert ((@($command.body.Keys) -join ',') -ceq 'operationId,roleDefinitionId,principalFrom' -and $command.body.principalFrom -ceq $grant.assigneeId -and
+                    $op.principalId -ceq $assignee.principalId -and $op.roleDefinitionId -ceq $command.body.roleDefinitionId) "The planned grant $id is not bound to its assignee's readback principal"
+            }
         } else {
             Assert ($command.body.sha256 -ceq $op.desiredBodySha256) "The planned body hash of $id is not the ledger's"
         }
@@ -2709,7 +2846,8 @@ try {
         }
     } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
     # Phase 2 refuses before any Azure call on bad inputs, an existing ledger, no baseline or a
-    # failed keygen; without the run ACR it stops at the start check, having only read.
+    # failed keygen; without the run ACR it stops at the start check, having only read. None of
+    # them asks who the run actor is: that comes after the start check (decision 36 item 6).
     foreach ($case in @(
         @('stale inputs', @{ Inputs = (& { $m = Copy-Doc $e3Manifest; $m.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o'); $m }) }, @{}, 'createdAt stale/future', 0),
         @('an existing ledger', @{ LedgerPath = $e3LedgerTwo }, @{}, 'the ledger file already exists; phase 2 never replaces one', 0),
@@ -2719,8 +2857,9 @@ try {
     )) {
         $arm = New-VLiteS8FakeArm
         $ledgerPath = Join-Path $scratch ('e3-refused-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $probed = [Collections.Generic.List[string]]::new()
         $parameters = @{ Inputs = $e3Manifest; InputRoot = $scratch; LocalState = $local; LedgerPath = $ledgerPath; BaselinePath = $e3Paths.BaselinePath
-            PrivateRoot = $d3Private; KeygenRunner = $d3Runner
+            PrivateRoot = $d3Private; KeygenRunner = $d3Runner; ActorProbe = { $probed.Add('probe'); $runActor.objectId }.GetNewClosure()
             Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10) }
         foreach ($key in @($case[1].Keys)) { $parameters[$key] = $case[1][$key] }
         $script:D3Change = $case[2]
@@ -2729,6 +2868,7 @@ try {
         Assert ($script:D3Calls.Count -eq $case[4] -and @($arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
             ($case[0] -ceq 'no run ACR' -or $arm.Requests.Count -eq 0) -and -not (Test-Path -LiteralPath $ledgerPath)) "Phase 2 ($($case[0])) called Azure, wrote or ledgered before refusing"
         Assert (@(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "Phase 2 ($($case[0])) left keygen files"
+        Assert ($probed.Count -eq 0) "Phase 2 ($($case[0])) asked for the run actor before its start check passed"
     }
     $script:D3Change = @{}
     # Slice E4: Plan prints the scenario table after the command list, for phase 2 only, with this
@@ -3342,9 +3482,113 @@ try {
     $f2gPhaseLedger = Join-Path $scratch 'f2g-phase2-short.jsonl'
     $script:D3Change = @{}
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $f2gPhase.Transport -LedgerPath $f2gPhaseLedger `
-        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner } 'the run needs 2\.5 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start'
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe } 'the run needs 2\.5 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start'
     Assert (@($f2gPhase.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and -not (Test-Path -LiteralPath $f2gPhaseLedger) -and
         $f2gPhase.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01" -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) 'Phase 2 wrote, ledgered or read past a short core quota'
+
+    # Decision 36 item 6: right after its start check, before the capacity read and any write, phase 2
+    # requires the authenticated principal to be the plan's runActor, by its exact (lowercase) object
+    # ID. Another principal, a case variant, no answer or two answers refuse; nothing is written,
+    # ledgered or dispatched, and keygen's files are gone.
+    foreach ($case in @(
+        @('another principal', { New-VLiteS8Guid 'fixture-another-actor' }),
+        @('the object ID in uppercase', { $runActor.objectId.ToUpperInvariant() }.GetNewClosure()),
+        @('no object ID', { $null }),
+        @('two object IDs', { $runActor.objectId; $runActor.objectId }.GetNewClosure())
+    )) {
+        $h1Actor = New-F2gCapacity
+        Add-VLiteS8FakeArmItem $h1Actor.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+            tags = $f2gTags; properties = @{ loginServer = $login } }
+        $h1Ledger = Join-Path $scratch ('h1-actor-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $h1Probed = [Collections.Generic.List[string]]::new()
+        $h1Probe = $case[1]
+        $h1Counted = { $h1Probed.Add('probe'); & $h1Probe }.GetNewClosure()
+        $script:D3Change = @{}
+        $script:D3Calls.Clear()
+        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $h1Actor.Transport -LedgerPath $h1Ledger `
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $h1Counted } '(?-i)\Athe authenticated run actor is not the plan''s runActor\z'
+        $h1Requests = @($h1Actor.Arm.Requests)
+        $h1Dispatched = @(if (Test-Path -LiteralPath $h1Ledger) {
+            [IO.File]::ReadAllLines($h1Ledger) | Where-Object { (ConvertFrom-VLiteS8Json $_).result -ceq 'Dispatched' }
+        })
+        Assert ($h1Probed.Count -eq 1 -and $script:D3Calls.Count -eq 1) "The run-actor check ($($case[0])) did not ask once, after keygen"
+        Assert ($h1Dispatched.Count -eq 0 -and @($h1Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 0) "The run-actor check ($($case[0])) dispatched or sent a PUT before refusing"
+        Assert ($h1Requests.Count -gt 0 -and @($h1Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
+            @($h1Requests | Where-Object { $_.path -clike '*/usages?*' }).Count -eq 0) "The run-actor check ($($case[0])) wrote, or read the quota, before refusing"
+        Assert (-not (Test-Path -LiteralPath $h1Ledger) -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "The run-actor check ($($case[0])) left a ledger or keygen files"
+    }
+    # The same run with the plan's runActor passes the check and reaches the quota read.
+    $h1Actor = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
+    Add-VLiteS8FakeArmItem $h1Actor.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+        tags = $f2gTags; properties = @{ loginServer = $login } }
+    Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $h1Actor.Transport -LedgerPath (Join-Path $scratch 'h1-actor-pass.jsonl') `
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe } 'the run needs 2\.5 .*; phase 2 does not start'
+    Assert ($h1Actor.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01" -and @($h1Actor.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The plan''s runActor did not pass on to the quota read'
+    # The live probe reads the run actor from the S8 subscription's ARM token: the sender's own az
+    # token command, then ONLY its payload's oid claim, decoded locally (base64url, strict UTF-8 JSON);
+    # the token is never printed, kept or put in a message. A synthetic unsigned JWT stands in: its
+    # payload segment uses both base64url-only characters and needs padding, and its header names
+    # another oid, which is never read.
+    function ConvertTo-H1Segment([string]$Json) { ConvertTo-D3Key ($utf8.GetBytes($Json)) }
+    $jwtOid = New-VLiteS8Guid 'fixture-jwt-oid'
+    $jwtHeader = ConvertTo-H1Segment ('{"alg":"none","oid":"' + (New-VLiteS8Guid 'fixture-jwt-header-oid') + '","typ":"JWT"}')
+    $jwtPayload = ConvertTo-H1Segment ('{"x":"???~~~","aud":"https://management.azure.com/","oid":"' + $jwtOid + '","tid":"' + (New-VLiteS8Guid 'fixture-jwt-tid') + '"}')
+    Assert ($jwtPayload.Contains('-') -and $jwtPayload.Contains('_') -and $jwtPayload.Length % 4 -eq 2) 'The synthetic JWT payload does not exercise base64url and its padding'
+    foreach ($token in @("$jwtHeader.$jwtPayload.", "$jwtHeader.$jwtPayload.c2lnbmF0dXJl")) {
+        Assert ((ConvertFrom-VLiteS8JwtObjectId $token) -ceq $jwtOid) 'The run actor''s object ID is not its token payload''s oid'
+    }
+    foreach ($case in @(
+        @("$jwtHeader.$jwtPayload", 'is not a JWT'),
+        @("$jwtHeader.$jwtPayload.c2ln.c2ln", 'is not a JWT'),
+        @("$jwtHeader..c2ln", 'is not a JWT'),
+        @(".$jwtPayload.c2ln", 'is not a JWT'),
+        @("$jwtHeader.$($jwtPayload.Replace('-', '+')).c2ln", 'is not a JWT'),
+        @("$jwtHeader.$jwtPayload==.c2ln", 'is not a JWT'),
+        @(" $jwtHeader.$jwtPayload.c2ln", 'is not a JWT'),
+        @('', 'is not a JWT'),
+        @("$jwtHeader.$($jwtPayload)ABC.c2ln", 'payload is not a base64url JSON object'),
+        @("$jwtHeader.$(ConvertTo-H1Segment 'not json').c2ln", 'payload is not a base64url JSON object'),
+        @("$jwtHeader.$(ConvertTo-D3Key ([byte[]](0x7b, 0xff, 0x7d))).c2ln", 'payload is not a base64url JSON object'),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('[{"oid":"' + $jwtOid + '"}]')).c2ln", 'payload is not a base64url JSON object'),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('"' + $jwtOid + '"')).c2ln", 'payload is not a base64url JSON object'),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","oid":"' + $jwtOid + '"}')).c2ln", 'payload is not a base64url JSON object'),
+        @("$jwtHeader.$(ConvertTo-H1Segment '{"sub":"x"}').c2ln", 'has no oid claim'),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"OID":"' + $jwtOid + '"}')).c2ln", 'has no oid claim'),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"x":{"oid":"' + $jwtOid + '"}}')).c2ln", 'has no oid claim'),
+        @("$jwtHeader.$(ConvertTo-H1Segment '{"oid":5}').c2ln", 'has no oid claim'),
+        @("$jwtHeader.$(ConvertTo-H1Segment '{"oid":null}').c2ln", 'has no oid claim'),
+        @(($jwtHeader + '.' + (ConvertTo-H1Segment '{"oid":""}') + '.c2ln'), 'has no oid claim')
+    )) {
+        Refuses { ConvertFrom-VLiteS8JwtObjectId $case[0] } "(?-i)\Athe run actor's token $($case[1])\z"
+    }
+    # The default probe runs az exactly as the live sender does; a stand-in az function (which takes
+    # precedence over the CLI) answers, and an empty Azure CLI configuration backs it up.
+    $h1AzConfig = Join-Path $scratch 'h1-az-config'
+    $null = New-Item -ItemType Directory $h1AzConfig
+    $h1SavedConfig = $env:AZURE_CONFIG_DIR
+    $script:H1Az = @{ Calls = [Collections.Generic.List[string]]::new(); Exit = 0; Output = @("$jwtHeader.$jwtPayload.c2lnbmF0dXJl") }
+    # A native az receives the token arguments one by one; the function stand-in flattens them so.
+    function az { $script:H1Az.Calls.Add((@($args | ForEach-Object { $_ }) -join ' ')); $global:LASTEXITCODE = $script:H1Az.Exit; $script:H1Az.Output }
+    try {
+        $env:AZURE_CONFIG_DIR = $h1AzConfig
+        Assert (@(Get-Command -Name az)[0].CommandType -eq [Management.Automation.CommandTypes]::Function) 'The az stand-in does not take precedence over the Azure CLI'
+        Assert ((& $liveActorProbe) -ceq $jwtOid -and ($script:H1Az.Calls -join "`n") -ceq ((Get-VLiteS8ArmTokenArguments) -join ' ')) 'The live probe asked az for another token than the sender''s, or read another oid'
+        $script:H1Az.Output = @('', "$jwtHeader.$jwtPayload.c2lnbmF0dXJl  ")
+        Assert ((& $liveActorProbe) -ceq $jwtOid) 'The live probe did not read the token as the sender does (joined and trimmed)'
+        foreach ($case in @(
+            @(1, @("$jwtHeader.$jwtPayload.c2lnbmF0dXJl"), 'no ARM token for the S8 subscription'),
+            @(0, @(), 'no ARM token for the S8 subscription'),
+            @(0, @('   '), 'no ARM token for the S8 subscription'),
+            @(0, @("$jwtHeader.$(ConvertTo-H1Segment '{"sub":"x"}').c2lnbmF0dXJl"), 'the run actor''s token has no oid claim')
+        )) {
+            $script:H1Az.Exit = $case[0]
+            $script:H1Az.Output = $case[1]
+            Refuses { & $liveActorProbe } ('(?-i)\A' + $case[2] + '\z')
+        }
+    } finally {
+        function az { throw 'az must not be called after the run-actor probe case' }
+        $env:AZURE_CONFIG_DIR = $h1SavedConfig
+    }
 
     # The command lists: a step's start is its one POST, with no body, on a step job; only a step
     # job's executions and the reused environment's usages are read.

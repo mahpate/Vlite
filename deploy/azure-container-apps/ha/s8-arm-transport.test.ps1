@@ -22,14 +22,16 @@ try {
     $subscription = $script:VLiteS8Subscription
     $environment = $script:VLiteS8EnvironmentId
     $resources = Get-VLiteS8PlanResources $runId
-    $grants = Get-VLiteS8PlanGrants $runId
+    # Decision 36 item 6: the run actor's grant is named from the plan's runActor (a generated GUID).
+    $runActor = @{ objectId = (New-VLiteS8Guid 'fixture-run-actor'); principalType = 'User' }
+    $grants = Get-VLiteS8PlanGrants $runId $runActor
     $owned = @(foreach ($entry in @($resources) + @($grants)) { $entry.id })
     $ids = Get-VLiteS8RunIds $runId
     $originalIds = @($script:VLiteS8Originals | ForEach-Object { $_.id })
     $originalApp = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/containerApps' })[0].id
     $plan = @{ runId = $runId; planSha256 = ('a' * 64); originals = @($script:VLiteS8Originals)
         managedGroupId = $script:VLiteS8ManagedGroupId; environmentId = $environment
-        resources = $resources; grants = $grants; expires = '2026-12-03T09:00:00Z' }
+        resources = $resources; grants = $grants; runActor = $runActor; expires = '2026-12-03T09:00:00Z' }
     $script:Sleeps = [Collections.Generic.List[int]]::new()
     $sleep = { param($Seconds) $script:Sleeps.Add($Seconds) }
     function New-TestTransport($Arm, [int]$Deadline = 20) {
