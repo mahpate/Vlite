@@ -567,6 +567,9 @@ fn child(root: &Path, name: &str, budget: u64) -> std::process::Child {
         .env("VLITE_C1_CHILD_ROOT", root)
         .env("VLITE_C1_CHILD_NAME", name)
         .env("VLITE_C1_CHILD_BUDGET", budget.to_string())
+        // The child's own libtest lines must not join the parent's stdout,
+        // which CI reads as one section per required group (W2).
+        .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap()
 }

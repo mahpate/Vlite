@@ -186,14 +186,12 @@ S2's slice C, from a Linux `--list` at 349ec029: every test under
 `image::capacity` (C1, P2b and P2c), `image::probe` (C2a), `image::journal`
 (C2b) and `image::history` (C2c); the W4 capacity-record tests of
 `image::membership` (P2a); C2c's, C2d's and P2a's named start tests in
-`disposable::tests`; and two integration tests. Sorted by target, then case.
+`disposable::tests`; and the CLI's capacity-file precheck. Sorted by target,
+then case. The Azurite case
+`authority_bootstrap_azurite::two_starts_at_the_capacity_boundary_reserve_the_restore_once`
+is one of S7's required cases (the `ha-azurite` job), and D9 checks S7 at
+the same candidate commit, so `s2-c` doesn't repeat it.
 All 130 lib cases passed on Linux with `server,ha-fault-barriers`.
-
-`authority_bootstrap_azurite` (ignored; Azurite, `--ignored` in the `ha-azurite` job), 1:
-
-```text
-two_starts_at_the_capacity_boundary_reserve_the_restore_once
-```
 
 `lib` (`cargo test --locked --features server,ha-fault-barriers --lib`), 130:
 
