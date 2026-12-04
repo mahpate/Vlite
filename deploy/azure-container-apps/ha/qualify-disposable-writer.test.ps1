@@ -71,14 +71,22 @@ try {
     }
     $identityId = @{}
     $appId = @{}
-    foreach ($role in 'w0', 'w1', 'gw', 'drv') {
+    foreach ($role in 'w0', 'gw', 'drv') {
         $identityId[$role] = "$provider/Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-$runId-id-$role"
     }
-    foreach ($role in 'w0', 'w1', 'gw') { $appId[$role] = "$provider/Microsoft.App/containerApps/vha-s8-$runId-$role" }
+    foreach ($role in 'w0', 'gw') { $appId[$role] = "$provider/Microsoft.App/containerApps/vha-s8-$runId-$role" }
     $jobId = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv"
     # Decision 32 and F2e ruling 1: what the plan no longer carries for the absent reader.
     $absentReader = @{ identity = "$provider/Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-$runId-id-rd"
         app = "$provider/Microsoft.App/containerApps/vha-s8-$runId-rd"; container = "$accountId/blobServices/default/containers/s8-reader-control" }
+    # Decision 35(h): what the plan no longer carries for the deferred second writer, and the pinned
+    # refusals of its body, app and secrets. The seeded bootstrap is the tenant's only transfer, so
+    # no row starts w1; CR-HA-R3 adds it back.
+    $deferredWriter = @{ identity = "$provider/Microsoft.ManagedIdentity/userAssignedIdentities/vha-s8-$runId-id-w1"
+        app = "$provider/Microsoft.App/containerApps/vha-s8-$runId-w1" }
+    $deferredBody = '\Abodies\.w1 is deferred \(decision 35\(h\)\): the seeded bootstrap is the tenant''s only transfer, so the plan has no second writer until CR-HA-R3\z'
+    $deferredApp = '\Athe second writer w1 is deferred by decision 35\(h\): the seeded bootstrap is the tenant''s only transfer, so w1 stays refused and uncreated \(boundary CR-HA-R3\)\z'
+    $deferredSecrets = '\Athe second writer w1 is deferred by decision 35\(h\): no w1 secrets are projected \(boundary CR-HA-R3\)\z'
     function New-TestBody([string]$Role) {
         $assigned = @{}
         $assigned[$identityId[$Role]] = @{}
@@ -87,7 +95,6 @@ try {
             '--archive-policy-file', '/run/vlite/archive-policy.json')
         $arguments = switch ($Role) {
             'w0' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
-            'w1' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
             'gw' { @('gateway', '--config', '/run/vlite/gateway.json') }
             'drv' { @('authority', 'show', '--target-file', '/run/vlite/archive-target.json') }
         }
@@ -223,7 +230,7 @@ try {
         & $Change $copy | Out-Null
         $Manifest.documents[$Name] = Write-JsonRecord (New-Name "document-$Name") $copy
     }
-    foreach ($role in 'w0', 'w1', 'gw', 'drv') { $manifest.bodies[$role] = Write-JsonRecord "body-$role.json" (New-TestBody $role) }
+    foreach ($role in 'w0', 'gw', 'drv') { $manifest.bodies[$role] = Write-JsonRecord "body-$role.json" (New-TestBody $role) }
     function Set-Body($Manifest, [string]$Role, [scriptblock]$Change) {
         $body = New-TestBody $Role
         & $Change $body | Out-Null
@@ -344,7 +351,7 @@ try {
         @('strict reader config', { param($m) $copy = Copy-Doc $readerConfig; $copy.enrollment_target = @{ prefix = 'x' }; $m.configurations.reader = Write-JsonRecord (New-Name 'reader') $copy }, 'configurations\.reader is retired \(decision 26\)'),
         @('reader config by reference only', { param($m) $m.configurations.reader = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.reader is retired \(decision 26\)'),
         # D3 ruling 4 (slice F): the hash-only records that the bodies, documents and identity supersede.
-        @('retired writer record', { param($m) $m.configurations.writer = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.writer is retired \(D3 ruling 4\): bodies\.w0 and w1 carry the writers'' command lines'),
+        @('retired writer record', { param($m) $m.configurations.writer = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.writer is retired \(D3 ruling 4\): bodies\.w0 carries the writer''s command line, and the documents, configurations\.budget and the in-run key bundle every file it reads\z'),
         @('retired archive authority record', { param($m) $m.configurations.archiveAuthority = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.archiveAuthority is retired \(D3 ruling 4\): documents\.archive-target and identity'),
         @('retired gateway trust record', { param($m) $m.configurations.trustGateway = @{ path = 'record.txt'; sha256 = $hash } }, 'configurations\.trustGateway is retired \(D3 ruling 4\): documents\.gateway-config and backend-trust'),
         @('a retired record in another case', { param($m) $m.configurations.TrustGateway = @{ path = 'record.txt'; sha256 = $hash } }, 'unknown input field: configurations\.TrustGateway'),
@@ -370,27 +377,28 @@ try {
         @('missing gateway body', { param($m) $m.bodies.Remove('gw') }, 'bodies\.gw'),
         # Decision 32 and F2e ruling 1: the reader is absent, so its body is a retired input.
         @('a reader body', { param($m) $m.bodies.rd = $m.bodies.gw }, 'bodies\.rd is retired \(decision 32'),
-        @('body in the test environment', { param($m) Set-Body $m 'w1' { param($b) $b.properties.managedEnvironmentId = $originals[2].id } }, 'qual environment'),
-        @('body naming both environment fields', { param($m) Set-Body $m 'w1' { param($b) $b.properties.environmentId = $environmentId } }, 'qual environment'),
+        # Decision 35(h): the seeded bootstrap is the tenant's only transfer, so the plan has no second
+        # writer, and its body is a deferred input until CR-HA-R3 adds w1 back.
+        @('a second writer body', { param($m) $m.bodies.w1 = $m.bodies.w0 }, $deferredBody),
+        @('body in the test environment', { param($m) Set-Body $m 'w0' { param($b) $b.properties.managedEnvironmentId = $originals[2].id } }, 'qual environment'),
+        @('body naming both environment fields', { param($m) Set-Body $m 'w0' { param($b) $b.properties.environmentId = $environmentId } }, 'qual environment'),
         @('body with a tag image', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].image = "$login/vlite-s8:latest" } }, 'phase-1 digest'),
-        @('body with the S7 hook capability', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_HA_CONTROL'; value = '/run/vlite/control' } } }, 'VLITE_HA_CONTROL'),
+        @('body with the S7 hook capability', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_HA_CONTROL'; value = '/run/vlite/control' } } }, 'VLITE_HA_CONTROL'),
         @('body with a file share', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1] = @{ name = 'vlite-data'; storageType = 'AzureFile'; storageName = 'share' } } }, 'no file shares'),
         @('body with a secret value', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.secrets[0].value = 'x' } }, 'names only'),
         @('body with a Key Vault secret', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.secrets[0].keyVaultUrl = 'https://vault.invalid/secrets/x' } }, 'names only'),
         @('volume with an undeclared secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets[0].secretRef = 'other-g1' } }, 'undeclared secret'),
         @('body with public ingress', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.ingress.external = $true } }, 'internal'),
-        @('disposable writer without its profile', { param($m) Set-Body $m 'w1' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @($a[4..($a.Count - 1)]) } }, 'disposable-v1'),
-        @('disposable writer with the legacy profile', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].args[1] = 'legacy' } }, 'disposable-v1'),
-        @('disposable writer root outside /data', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].args[3] = '/tmp/writer-images' } }, 'disposable-v1'),
+        @('disposable writer without its profile', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @($a[4..($a.Count - 1)]) } }, 'disposable-v1'),
         @('env with an undeclared secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_TOKEN'; secretRef = 'other-g1' } } }, 'must not read a secret from env'),
         @('env reading a declared secret', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_SIGNING_KEY'; secretRef = 'gw-seed-g1' } } }, 'must not read a secret from env'),
         # Decision 25 ruling 1: each role's exact templates.ps1 generation-1 set, projected as files.
         @('writer with a token secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.secrets += @{ name = 'admin-token-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'admin-token-g1'; path = 'admin-token' } } }, 'exactly the w0 set'),
         @('gateway without its signing seed', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.secrets = @($b.properties.configuration.secrets | Where-Object { $_.name -cne 'gw-seed-g1' }); $b.properties.template.volumes[0].secrets = @($b.properties.template.volumes[0].secrets | Where-Object { $_.secretRef -cne 'gw-seed-g1' }) } }, 'exactly the gw set'),
-        @('writer with the gateway seed', { param($m) Set-Body $m 'w1' { param($b) $b.properties.configuration.secrets += @{ name = 'gw-seed-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'gw-seed-g1'; path = 'signing-key' } } }, 'exactly the w1 set'),
+        @('writer with the gateway seed', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.secrets += @{ name = 'gw-seed-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'gw-seed-g1'; path = 'signing-key' } } }, 'exactly the w0 set'),
         @('gateway with the archive policy', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.secrets += @{ name = 'archive-policy-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'archive-policy-g1'; path = 'archive-policy.json' } } }, 'exactly the gw set'),
         @('driver with the gateway config', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.secrets += @{ name = 'gateway-config-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'gateway-config-g1'; path = 'gateway.json' } } }, 'exactly the drv set'),
-        @('secret projected to another file', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.volumes[0].secrets[0].path = 'policy.json' } }, 'projects each secret once, to its templates.ps1 file name'),
+        @('secret projected to another file', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets[0].path = 'policy.json' } }, 'projects each secret once, to its templates.ps1 file name'),
         @('secrets projected to each other''s files', { param($m) Set-Body $m 'gw' { param($b) $s = $b.properties.template.volumes[0].secrets; $p = $s[0].path; $s[0].path = $s[1].path; $s[1].path = $p } }, 'to its templates.ps1 file name'),
         @('secret projected twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets += @{ secretRef = 'verify-g1'; path = 'public-keys.json' } } }, 'projects each secret once'),
         @('projection with a file mode', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets[0].mode = 420 } }, 'projects each secret once'),
@@ -399,7 +407,7 @@ try {
         @('two Secret volumes', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.volumes += @{ name = 'vlite-keys'; storageType = 'Secret'; secrets = @(@{ secretRef = 'verify-g1'; path = 'public-keys.json' }) } } }, 'exactly one Secret volume'),
         @('secrets mounted outside /run/vlite', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].volumeMounts[0].mountPath = '/etc/vlite' } }, 'must mount its secrets at /run/vlite'),
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
-        @('secrets not mounted', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
+        @('secrets not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
         @('version 2 manifest', { param($m) $m.version = 2 }, 'version 5 required'),
         @('version 3 manifest', { param($m) $m.version = 3 }, 'version 5 required'),
@@ -454,16 +462,14 @@ try {
         # F2 ruling 4: a disposable-v1 writer serves no memory bindings (decision 27(a)). The product's
         # startup refusal, writer_memory_bindings_unsupported, stays the backstop.
         @('w0 with a memory bindings file', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--memory-bindings-file', '/run/vlite/memory-bindings.json') } }, 'bodies\.w0 must not configure memory bindings'),
-        @('w1 with a memory bindings file', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].args += @('--memory-bindings-file', '/data/memory-bindings.json') } }, 'bodies\.w1 must not configure memory bindings'),
         @('w0 with memory bindings from env', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @(@{ name = 'VLITE_MEMORY_BINDINGS_FILE'; value = '/run/vlite/memory-bindings.json' }) } }, 'bodies\.w0 must not configure memory bindings'),
-        @('w1 with memory bindings from env', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].env += @(@{ name = 'VLITE_MEMORY_BINDINGS_FILE'; value = '/data/memory-bindings.json' }) } }, 'bodies\.w1 must not configure memory bindings'),
         # Every body runs the server binary itself, so the argument checks see its whole command line.
         @('w0 with the bindings flag in its command', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].command = @('/usr/local/bin/vlite-server', '--memory-bindings-file', '/run/vlite/memory-bindings.json') } }, 'bodies\.w0 command must be exactly \["/usr/local/bin/vlite-server"\]'),
         @('gateway under a shell', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].command = @('/bin/sh', '-c') } }, 'bodies\.gw command must be exactly'),
         @('driver job without a command', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].Remove('command') } }, 'bodies\.drv command must be exactly'),
-        @('second writer command as one string', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.containers[0].command = '/usr/local/bin/vlite-server' } }, 'bodies\.w1 command must be exactly'),
+        @('writer command as one string', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].command = '/usr/local/bin/vlite-server' } }, 'bodies\.w0 command must be exactly'),
         @('gateway outside gateway mode', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args = @('--serve-mode', 'writer') } }, 'gateway'),
-        @('second writer with two replicas', { param($m) Set-Body $m 'w1' { param($b) $b.properties.template.scale.maxReplicas = 2 } }, 'maxReplicas'),
+        @('writer with two replicas', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.scale.maxReplicas = 2 } }, 'maxReplicas'),
         @('gateway above the replica cap', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.maxReplicas = 3 } }, 'maxReplicas'),
         @('body using another role identity', { param($m) Set-Body $m 'gw' { param($b) $assigned = @{}; $assigned[$identityId.w0] = @{}; $b.identity.userAssignedIdentities = $assigned } }, 'run identity'),
         @('body with its own measurement tag', { param($m) Set-Body $m 'w0' { param($b) $b.tags.vliteMeasurement = $runId } }, 'measurement tags'),
@@ -497,9 +503,9 @@ try {
     # The plan is derived from runId alone (decisions 20(e), (f) and (i)).
     $plan = New-VLiteS8Plan $manifest $scratch
     Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest $scratch))) 'Plan not deterministic'
-    $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'w1', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
+    $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control') { $containerIds[$container] }) +
-        @(foreach ($role in 'w0', 'w1', 'gw') { $appId[$role] }) + @($jobId)
+        @(foreach ($role in 'w0', 'gw') { $appId[$role] }) + @($jobId)
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
     Assert ($plan.environmentId -ceq $environmentId -and $plan.managedGroupId -ceq $managed) 'Plan does not reuse the frozen environment and ME_ group'
     Assert ($plan.imports[$registryId].planSha256 -ceq $phase1Plan.planSha256 -and $plan.imports[$registryId].operationId -ceq 'create-registry' -and
@@ -507,7 +513,7 @@ try {
     Assert ($plan.baseline.planSha256 -ceq $phase1Plan.planSha256 -and $plan.baseline.sha256 -ceq ('d' * 64)) 'The plan does not bind the phase-1 baseline'
     $builtIn = @{ '7f951dda-4ed3-4680-a7ca-43fe172d538d' = 'AcrPull'; 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' = 'Contributor'
         '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' = 'Reader' }
-    Assert ($plan.grants.Count -eq 14) 'Grant matrix size changed'
+    Assert ($plan.grants.Count -eq 10) 'Grant matrix size changed'
     $grantIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($grant in $plan.grants) {
         $guid = $grant.roleDefinitionId.Substring($grant.roleDefinitionId.LastIndexOf('/') + 1)
@@ -521,7 +527,7 @@ try {
         else { Assert ($scopeType -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers') 'Blob role outside a run container' }
         Assert ($grant.assigneeId -cin @($identityId.Values)) 'Grant to a principal outside the plan'
     }
-    foreach ($role in 'w0', 'w1', 'gw', 'drv') {
+    foreach ($role in 'w0', 'gw', 'drv') {
         Assert (@($plan.grants | Where-Object { $_.assigneeId -ceq $identityId[$role] -and $builtIn[$_.roleDefinitionId.Substring($_.roleDefinitionId.LastIndexOf('/') + 1)] -ceq 'AcrPull' }).Count -eq 1) "$role cannot pull the run image"
     }
     $contributor = '/ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -529,6 +535,11 @@ try {
     # reader identity, app or grant, and no reader control container; CR-HA-R1 adds back what it needs.
     Assert (@($plan.resources | Where-Object { $_.id -cin @($absentReader.Values) -or $_.role -ceq 'rd' }).Count -eq 0) 'The plan still carries the absent reader''s identity, app or control container'
     Assert (@($plan.grants | Where-Object { $_.assigneeRole -ceq 'rd' -or $_.assigneeId -ceq $absentReader.identity -or $_.scope -ceq $absentReader.container }).Count -eq 0) 'A grant still names the absent reader or its control container'
+    # Decision 35(h): the seeded bootstrap is the tenant's only transfer, so the plan carries no
+    # second writer: no w1 identity, app or grant (its AcrPull, its two Contributors and its Reader).
+    # CR-HA-R3 adds it back.
+    Assert (@($plan.resources | Where-Object { $_.id -cin @($deferredWriter.Values) -or $_.role -ceq 'w1' }).Count -eq 0) 'The plan still carries the deferred second writer''s identity or app (decision 35(h))'
+    Assert (@($plan.grants | Where-Object { $_.assigneeRole -ceq 'w1' -or $_.assigneeId -ceq $deferredWriter.identity }).Count -eq 0) 'A grant still names the deferred second writer (decision 35(h))'
     Assert (@($plan.resources | Where-Object { $_.name -clike '*pins*' }).Count -eq 0) 'Plan creates a pins container the product never uses'
     # Decisions 23 and 25(b): the driver writes the control state and operations (s8-control), the
     # authority (s8-authority) and archive data for seed-publish (s8-data). Its write to the reader
@@ -910,7 +921,7 @@ try {
     function Get-D2Op($Run, [string]$Id) { @($Run.Ledger | Where-Object { $_.resourceId -ceq $Id })[0] }
     $d2 = New-D2Run 'd2-provision'
     Invoke-VLiteS8Provision $d2Plan $d2.Ledger $d2.Transport $d2.Persist
-    $d2Created = @(foreach ($role in 'w0', 'w1', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
+    $d2Created = @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control') { $containerIds[$container] }) +
         @($d2Plan.grants | ForEach-Object { $_.id })
     Assert ((@($d2.Ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq ((@($registryId) + $d2Created) -join "`n")) 'Provisioning order differs from the plan (registry import, identities, storage, grants)'
@@ -949,7 +960,7 @@ try {
     Assert ((Get-D2Op $d2 $registryId).requestMethod -ceq 'IMPORT' -and (Get-D2Op $d2 $registryId).operationId -ceq $d2Import.operationId -and
         (Get-D2Op $d2 $registryId).desiredBodySha256 -ceq $d2Import.bodySha256) 'Registry import not bound to its phase-1 identity'
     $principalOf = @{}
-    foreach ($role in 'w0', 'w1', 'gw', 'drv') {
+    foreach ($role in 'w0', 'gw', 'drv') {
         $op = Get-D2Op $d2 $identityId[$role]
         Assert ($op.principalId -ceq (New-VLiteS8FakeArmGuid "principal|vha-s8-$runId-id-$role") -and
             $op.clientId -ceq (New-VLiteS8FakeArmGuid "client|vha-s8-$runId-id-$role")) "Identity $role principal and client IDs not recorded"
@@ -1017,10 +1028,10 @@ try {
     Assert ((Get-D2Op $d2Fault $identityId.gw).result -ceq 'Unknown' -and
         -not [string]::IsNullOrEmpty([string](Get-D2Op $d2Fault $identityId.gw).endedAtUtc) -and
         (ConvertFrom-VLiteS8Json ([IO.File]::ReadAllLines($d2Fault.Path)[-1])).result -ceq 'Unknown') 'Failed create not recorded Unknown'
-    Assert (($d2Fault.Puts -join ',') -ceq ((@('w0', 'w1', 'gw') | ForEach-Object { "Dispatched|$($identityId[$_])|$($identityId[$_])" }) -join ',')) 'Provisioning continued after an unknown create'
+    Assert (($d2Fault.Puts -join ',') -ceq ((@('w0', 'gw') | ForEach-Object { "Dispatched|$($identityId[$_])|$($identityId[$_])" }) -join ',')) 'Provisioning continued after an unknown create'
     Refuses { Invoke-VLiteS8Provision $d2Plan $d2Fault.Ledger $d2Fault.Transport $d2Fault.Persist } 'never replays'
     Refuses { Invoke-VLiteS8Provision $d2Plan (Read-VLiteS8Ledger $d2Fault.Path $d2Plan) $d2Fault.Transport $d2Fault.Persist } 'never replays'
-    Assert ($d2Fault.Puts.Count -eq 3) 'An unknown create was replayed'
+    Assert ($d2Fault.Puts.Count -eq 2) 'An unknown create was replayed'
     # A create whose readback is gone afterwards is Unknown (a 404 cannot exclude a delayed create).
     $d2Gone = New-D2Run 'd2-gone'
     $goneGets = [Collections.Generic.List[object]]::new()
@@ -1125,7 +1136,7 @@ try {
         @('a Planned intent', $identityId.w0, @{ result = 'Planned' }, 'not a dispatched ledger-owned exact ID'),
         @('an Unknown intent', $identityId.w0, @{ result = 'Unknown' }, 'not a dispatched ledger-owned exact ID'),
         @('a cleaned intent', $identityId.w0, @{ cleanupState = 'Dispatched' }, 'not a dispatched ledger-owned exact ID'),
-        @('another resource', $identityId.w1, @{}, 'not a dispatched ledger-owned exact ID'),
+        @('another resource', $identityId.gw, @{}, 'not a dispatched ledger-owned exact ID'),
         @('another plan', $identityId.w0, @{ planSha256 = 'e' * 64 }, 'not a dispatched ledger-owned exact ID'),
         @('another run', $identityId.w0, @{ runId = 'other-run' }, 'not a dispatched ledger-owned exact ID'),
         @('a baseline intent', $identityId.w0, @{ baseline = $true }, 'not a dispatched ledger-owned exact ID'),
@@ -1167,7 +1178,7 @@ try {
         @{ resourceId = $identityId.w0; result = 'Unknown'; cleanupState = 'NotStarted'; principalId = $principalW0 },
         @{ resourceId = $identityId.w0; result = 'Confirmed'; cleanupState = 'NotStarted'; principalId = $null },
         @{ resourceId = $identityId.w0; result = 'Confirmed'; cleanupState = 'NotStarted'; principalId = 'not-a-guid' },
-        @{ resourceId = $identityId.w1; result = 'Confirmed'; cleanupState = 'NotStarted'; principalId = $principalW0 }
+        @{ resourceId = $identityId.gw; result = 'Confirmed'; cleanupState = 'NotStarted'; principalId = $principalW0 }
     )) {
         $identityLedger = [Collections.Generic.List[object]]::new()
         if ($null -ne $identityRecord) { $identityLedger.Add($identityRecord) }
@@ -1424,9 +1435,12 @@ try {
         $gwValues['gateway-config-g1'] -ceq $d2Plan.documents['gateway-config'].text -and $gwValues['verify-g1'] -ceq $material.bundle) 'gw values differ'
     Assert ((@((Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0).Keys) -join ',') -ceq 'archive-target-g1,control-target-g1') 'drv values differ'
     # F2e ruling 1: the absent reader's secret set, and with it its reader.json projection, is dropped.
-    Assert ((Get-VLiteS8SortedKeys $script:VLiteS8SecretNames) -ceq 'drv,gw,w0,w1' -and @($script:VLiteS8SecretFiles.Values) -cnotcontains 'reader.json' -and
+    # Decision 35(h): so is the deferred second writer's, so the sets are exactly w0's, gw's and drv's.
+    Assert ((Get-VLiteS8SortedKeys $script:VLiteS8SecretNames) -ceq 'drv,gw,w0') "The secret sets are not exactly drv's, gw's and w0's: $(Get-VLiteS8SortedKeys $script:VLiteS8SecretNames)"
+    Assert (-not $script:VLiteS8SecretNames.ContainsKey('rd') -and @($script:VLiteS8SecretFiles.Values) -cnotcontains 'reader.json' -and
         -not $script:VLiteS8SecretFiles.ContainsKey('reader-config-g1')) 'The absent reader''s secret set or its reader.json projection is still defined'
-    foreach ($role in 'w0', 'w1', 'drv') {
+    Assert (-not $script:VLiteS8SecretNames.ContainsKey('w1')) 'The deferred second writer''s secret set is still defined (decision 35(h))'
+    foreach ($role in 'w0', 'drv') {
         Assert (-not ((Get-VLiteS8SecretValues $d2Plan $role $material $clientW0).Values -ccontains $material.seed)) "$role received the gateway seed"
     }
     $otherMaterial = [ordered]@{}
@@ -1434,6 +1448,7 @@ try {
     $otherMaterial.runId = 'aaaaaaaaaaaa'
     foreach ($case in @(
         @('rd', $material, $clientW0, 'reader app is absent by decision 32'),
+        @('w1', $material, $clientW0, $deferredSecrets),
         @('w2', $material, $clientW0, 'no secret set for w2'),
         @('w0', $otherMaterial, $clientW0, "this run's in-memory keygen material"),
         @('w0', $null, $clientW0, "this run's in-memory keygen material"),
@@ -1477,7 +1492,7 @@ try {
         @{ resourceId = $identityId.w0; result = 'Unknown'; cleanupState = 'NotStarted'; clientId = $clientW0 },
         @{ resourceId = $identityId.w0; result = 'Confirmed'; cleanupState = 'Dispatched'; clientId = $clientW0 },
         @{ resourceId = $identityId.w0; result = 'Confirmed'; cleanupState = 'NotStarted'; clientId = $null },
-        @{ resourceId = $identityId.w1; result = 'Confirmed'; cleanupState = 'NotStarted'; clientId = $clientW0 }
+        @{ resourceId = $identityId.gw; result = 'Confirmed'; cleanupState = 'NotStarted'; clientId = $clientW0 }
     )) {
         $identityLedger = [Collections.Generic.List[object]]::new()
         $identityLedger.Add($identityRecord)
@@ -1488,11 +1503,15 @@ try {
     Refuses { Get-VLiteS8OwnedEntry $d2Plan $absentReader.app } 'ID is not exact plan-owned'
     $readerEntry = @{ id = $absentReader.app; type = 'Microsoft.App/containerApps'; name = "vha-s8-$runId-rd"; parentId = $rg; role = 'rd' }
     Refuses { Get-VLiteS8AppBodies $d2Plan $readerEntry $gateLedger $material } 'reader app is absent by decision 32'
+    # Decision 35(h): nor a second writer's app, and an app entry for w1 refuses as deferred.
+    Refuses { Get-VLiteS8OwnedEntry $d2Plan $deferredWriter.app } 'ID is not exact plan-owned'
+    $writerEntry = @{ id = $deferredWriter.app; type = 'Microsoft.App/containerApps'; name = "vha-s8-$runId-w1"; parentId = $rg; role = 'w1' }
+    Refuses { Get-VLiteS8AppBodies $d2Plan $writerEntry $gateLedger $material } $deferredApp
     Refuses { Get-VLiteS8AppBodies $d2Plan (Get-VLiteS8OwnedEntry $d2Plan $identityId.w0) $gateLedger $material } 'not an app or the driver job'
     Refuses { Invoke-VLiteS8Create $d2Plan $gateLedger $appEntry $gateRecord $recordPersist } 'needs the per-run secret injection'
     Assert ($gateCalls.Count -eq 0 -and $d2Persisted.Count -eq 0) 'A refused app create reached the transport or the ledger'
 
-    # Provisioning over the fake ARM, after D2, in the caller's order (writers, driver, gateway last).
+    # Provisioning over the fake ARM, after D2, in the caller's order (the writer, driver, gateway last).
     $d3 = New-D2Run 'd3-provision'
     Invoke-VLiteS8Provision $d2Plan $d3.Ledger $d3.Transport $d3.Persist
     $d3D2 = [Collections.Generic.List[object]]::new()
@@ -1503,7 +1522,10 @@ try {
     foreach ($case in @(
         @(@('rd'), $d3Material, 'reader app is absent by decision 32'),
         @(@('w0', 'rd'), $d3Material, 'reader app is absent by decision 32'),
-        @(@('w2'), $d3Material, 'app roles are w0, w1, gw and drv'),
+        # Decision 35(h): provisioning refuses the deferred second writer by name.
+        @(@('w1'), $d3Material, $deferredApp),
+        @(@('w0', 'w1'), $d3Material, $deferredApp),
+        @(@('w2'), $d3Material, 'app roles are w0, gw and drv'),
         @(@('w0', 'w0'), $d3Material, 'each at most once'),
         @(@('w0'), $otherMaterial, "this run's in-memory keygen material"),
         @(@('w0'), $null, "this run's in-memory keygen material")
@@ -1521,14 +1543,14 @@ try {
     }
     Assert (@($d3.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq $d3Writes -and $d3.Ledger.Count -eq $d3D2.Count -and
         $d3Material.used.Count -eq 0) 'A refused app provisioning wrote, entered the ledger or marked material used'
-    $d3Order = @('w0', 'w1', 'drv', 'gw')
+    $d3Order = @('w0', 'drv', 'gw')
     $d3Ids = @(foreach ($role in $d3Order) { if ($role -ceq 'drv') { $jobId } else { $appId[$role] } })
     $d3Output = @(Invoke-VLiteS8ProvisionApps $d2Plan $d3.Ledger $d3Order $d3Material $d3.Transport $d3.Persist *>&1)
     Assert ($d3Output.Count -eq 1 -and $d3Output[0] -is [Collections.IDictionary]) "App provisioning wrote other output: $($d3Output | Out-String)"
     $evidence = $d3Output[0]
     Assert ((@($d3.Ledger | Select-Object -Skip $d3D2.Count | ForEach-Object { "$($_.resourceId)|$($_.result)|$($_.cleanupState)" }) -join "`n") -ceq
         (@($d3Ids | ForEach-Object { "$_|Confirmed|NotStarted" }) -join "`n")) 'Apps were not created and confirmed in the caller order'
-    Assert ((@($d3.Puts | Select-Object -Skip ($d3.Puts.Count - 4)) -join "`n") -ceq (@($d3Ids | ForEach-Object { "Dispatched|$_|$_" }) -join "`n")) 'An app PUT went out without its flushed Dispatched record'
+    Assert ((@($d3.Puts | Select-Object -Skip ($d3.Puts.Count - 3)) -join "`n") -ceq (@($d3Ids | ForEach-Object { "Dispatched|$_|$_" }) -join "`n")) 'An app PUT went out without its flushed Dispatched record'
     Assert ((@($d3Material.used) -join "`n") -ceq ($d3Ids -join "`n")) 'The material does not record the apps it was injected into'
     $d3History = @{}
     foreach ($line in [IO.File]::ReadAllLines($d3.Path)) {
@@ -1537,7 +1559,7 @@ try {
     }
     foreach ($id in $d3Ids) { Assert (($d3History[$id] -join ',') -ceq 'Planned,Dispatched,Confirmed') "Ledger history of $id is not Planned, Dispatched, Confirmed" }
     $appPuts = @($d3.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path.Substring(0, $_.path.IndexOf('?')) -cin $d3Ids })
-    Assert ($appPuts.Count -eq 4) 'Not one PUT per app'
+    Assert ($appPuts.Count -eq 3) 'Not one PUT per app'
     $seedPuts = @($d3.Arm.Requests | Where-Object { $null -ne $_.body -and $_.body.Contains($d3Seed) })
     Assert ($seedPuts.Count -eq 1 -and $seedPuts[0].method -ceq 'PUT' -and $seedPuts[0].path.StartsWith("$($appId.gw)?", [StringComparison]::Ordinal)) 'The seed went somewhere other than the gw PUT body'
     foreach ($request in $appPuts) {
@@ -1580,7 +1602,7 @@ try {
     $expectedEvidence = [ordered]@{ schema = 'vlite.s8-secret-injection/1'; runId = $runId
         generator = [ordered]@{ harness = 'vlite-s8-secrets/1'; tool = 'vlite-server gateway-keygen'; toolSha256 = $manifest.tools.vliteServer.sha256 }
         kid = 's8-kid'; generation = 1; verifyBundleSha256 = (Get-VLiteS8Sha256 $utf8.GetBytes($script:D3Bundle))
-        apps = [ordered]@{ w0 = [ordered]@{ count = 5; names = $script:VLiteS8SecretNames.w0 }; w1 = [ordered]@{ count = 5; names = $script:VLiteS8SecretNames.w1 }
+        apps = [ordered]@{ w0 = [ordered]@{ count = 5; names = $script:VLiteS8SecretNames.w0 }
             drv = [ordered]@{ count = 2; names = $script:VLiteS8SecretNames.drv }; gw = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.gw } } }
     Assert ((ConvertTo-VLiteS8Canonical $evidence) -ceq (ConvertTo-VLiteS8Canonical $expectedEvidence)) "Injection evidence differs: $(ConvertTo-VLiteS8Canonical $evidence)"
     # The seed exists only in memory and the gw PUT: not in the ledger, its file, the evidence,
@@ -1594,7 +1616,7 @@ try {
     # (app creation never resumes), from memory or from the ledger file.
     $before = $d3.Arm.Requests.Count
     $again = Invoke-VLiteS8ProvisionApps $d2Plan $d3.Ledger @('w0') $d3Material $d3.Transport $d3.Persist
-    Assert (@($d3.Arm.Requests | Select-Object -Skip $before | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and $d3Material.used.Count -eq 4 -and
+    Assert (@($d3.Arm.Requests | Select-Object -Skip $before | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and $d3Material.used.Count -eq 3 -and
         (Get-VLiteS8SortedKeys $again.apps) -ceq 'w0') 'Same-process provisioning recreated an app'
     $secondMaterial = Invoke-D3Keygen
     Refuses { Invoke-VLiteS8ProvisionApps $d2Plan $d3.Ledger @('w0') $secondMaterial $d3.Transport $d3.Persist } "another process's keygen material; app creation never resumes"
@@ -2401,7 +2423,7 @@ try {
     $e2Manifest = Copy-Doc $manifest
     $e2Manifest.image.receipt = @{ path = 'e2-receipt.json'; sha256 = $e2.receiptSha256 }
     $e2Manifest.image.reference = $e2.reference
-    foreach ($role in 'w0', 'w1', 'gw', 'drv') {
+    foreach ($role in 'w0', 'gw', 'drv') {
         Set-Body $e2Manifest $role { param($b) foreach ($container in @($b.properties.template.containers)) { $container.image = $e2.reference } }
     }
     $e2Admitted = Test-VLiteS8Inputs $e2Manifest $scratch $local
@@ -2560,7 +2582,7 @@ try {
     $e3Manifest = Copy-Doc $manifest
     $e3Manifest.image.receipt = @{ path = 'e3-receipt.json'; sha256 = $e3One.receiptSha256 }
     $e3Manifest.image.reference = $e3One.reference
-    foreach ($role in 'w0', 'w1', 'gw', 'drv') {
+    foreach ($role in 'w0', 'gw', 'drv') {
         Set-Body $e3Manifest $role { param($b) foreach ($container in @($b.properties.template.containers)) { $container.image = $e3One.reference } }
     }
     $e3TwoPlan = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
@@ -2579,11 +2601,11 @@ try {
         -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen
     Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
-    $e3Apps = @($appId.w0, $appId.w1, $appId.gw, $jobId)
+    $e3Apps = @($appId.w0, $appId.gw, $jobId)
     $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
     Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
-        (@($e3Two.ledger | Select-Object -Last 4 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, then w0, w1, gw, drv)'
-    Assert (@($e3Two.ledger | Where-Object { $_.result -cne 'Confirmed' }).Count -eq 0 -and (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,w1,gw,drv') "Phase 2 left an operation unconfirmed or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+        (@($e3Two.ledger | Select-Object -Last 3 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, then w0, gw, drv)'
+    Assert (@($e3Two.ledger | Where-Object { $_.result -cne 'Confirmed' }).Count -eq 0 -and (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
     $e3Cleanup = Copy-Doc $cleanup
     $e3Cleanup.planSha256 = $e3Two.plan.planSha256
     Remove-VLiteS8Run $e3Two.plan $e3Two.ledger $e3Two.baseline $e3Transport $e3Cleanup (New-VLiteS8LedgerWriter $e3LedgerTwo)
@@ -2593,8 +2615,8 @@ try {
     Assert (((ConvertTo-E3Lines $e3TwoRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3TwoCommands) -join "`n")) "Phase 2's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3TwoRequests) -join "`n")"
     # Cleanup deletes dependents before parents and, within a rank, in ledger order, on both editions.
     $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
-    $e3DeleteOrder = @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.w1, $appId.gw) +
-        @(foreach ($role in 'w0', 'w1', 'gw', 'drv') { $identityId[$role] }) +
+    $e3DeleteOrder = @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.gw) +
+        @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control') { $containerIds[$container] }) + @($registryId, $accountId)
     Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "Cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
     $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
@@ -2729,7 +2751,7 @@ try {
         ${function:Get-VLiteS8Scenarios} = $e4Scenarios
         ${function:Get-VLiteS8FaultActions} = { param($Plan, $Fault) [ordered]@{ method = 'POST'; path = "$jobId/revisions/<revision>/restart?api-version=2024-03-01" } }
         $e4Refused = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
-        Assert ($e4Refused.status -ceq 'S8_REFUSED' -and -not $e4Refused.Contains('scenarios') -and ($e4Refused.reasons -join ';') -cmatch 'reaches beyond w0, w1 and gw') "Plan printed a fault on the driver job: $($e4Refused.reasons -join '; ')"
+        Assert ($e4Refused.status -ceq 'S8_REFUSED' -and -not $e4Refused.Contains('scenarios') -and ($e4Refused.reasons -join ';') -cmatch 'reaches beyond w0 and gw of this run') "Plan printed a fault on the driver job: $($e4Refused.reasons -join '; ')"
     } finally {
         ${function:Get-VLiteS8Scenarios} = $e4Scenarios
         ${function:Get-VLiteS8FaultActions} = $e4Actions
@@ -2801,12 +2823,13 @@ try {
     }
     Assert ($f2gPlan.planSha256 -ceq $d2Plan.planSha256) 'The step catalog changed the plan hash (it is harness code, bound by harnessSha)'
     # Condition 6: the run's consumption cores are its apps at their maximum replicas, the driver
-    # job and the largest step concurrency (one step job), at each body's cpu.
-    Assert ((Get-VLiteS8SortedKeys $f2gPlan.capacity) -ceq 'cores,quota,stepJobs' -and $f2gPlan.capacity.cores -eq 3 -and $f2gPlan.capacity.stepJobs -eq 1 -and
-        $f2gPlan.capacity.quota -ceq 'ManagedEnvironmentConsumptionCores' -and $d2Plan.capacity.cores -eq 2.5 -and $d2Plan.capacity.stepJobs -eq 0) 'The plan''s core demand is not 2.5 cores of apps and driver plus 0.5 per concurrent step job'
+    # job and the largest step concurrency (one step job), at each body's cpu. Decision 35(h) leaves
+    # one writer, so the apps and the driver hold 2 cores: w0 at 0.5, gw at 2 x 0.5 and drv at 0.5.
+    Assert ((Get-VLiteS8SortedKeys $f2gPlan.capacity) -ceq 'cores,quota,stepJobs' -and $f2gPlan.capacity.cores -eq 2.5 -and $f2gPlan.capacity.stepJobs -eq 1 -and
+        $f2gPlan.capacity.quota -ceq 'ManagedEnvironmentConsumptionCores' -and $d2Plan.capacity.cores -eq 2 -and $d2Plan.capacity.stepJobs -eq 0) 'The plan''s core demand is not 2 cores of apps and driver plus 0.5 per concurrent step job'
     foreach ($case in @(@('gw', { param($b) $b.properties.template.containers[0].resources.Remove('cpu') }),
         @('drv', { param($b) $b.properties.template.containers[0].resources.cpu = 0 }),
-        @('w1', { param($b) $b.properties.template.containers[0].resources.cpu = '0.5' }))) {
+        @('w0', { param($b) $b.properties.template.containers[0].resources.cpu = '0.5' }))) {
         $changed = Copy-Doc $manifest
         Set-Body $changed $case[0] $case[1]
         Refuses { New-VLiteS8Plan $changed $scratch } "bodies\.$($case[0]) sets no positive resources\.cpu, so the run's consumption cores are unknown"
@@ -3288,13 +3311,13 @@ try {
     $f2gCap = New-F2gCapacity
     $f2gEvidence = Test-VLiteS8EnvironmentCapacity $f2gPlan $f2gCap.Transport
     Assert ((Get-VLiteS8SortedKeys $f2gEvidence) -ceq 'currentValue,demand,limit,quota' -and $f2gEvidence.quota -ceq 'ManagedEnvironmentConsumptionCores' -and
-        $f2gEvidence.currentValue -eq 0.5 -and $f2gEvidence.limit -eq 10 -and $f2gEvidence.demand -eq 3) 'The capacity evidence is not the quota, its use, its limit and the run''s demand'
+        $f2gEvidence.currentValue -eq 0.5 -and $f2gEvidence.limit -eq 10 -and $f2gEvidence.demand -eq 2.5) 'The capacity evidence is not the quota, its use, its limit and the run''s demand'
     Assert ((@($f2gCap.Arm.Requests | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq "GET $environmentId/usages?api-version=2024-03-01") 'The capacity check read other than the reused environment''s usages, once'
-    $f2gCap = New-F2gCapacity { param($Usages) $Usages[0].limit = 3.5 }
-    Assert ((Test-VLiteS8EnvironmentCapacity $f2gPlan $f2gCap.Transport).demand -eq 3) 'A quota with exactly the run''s cores free was refused'
+    $f2gCap = New-F2gCapacity { param($Usages) $Usages[0].limit = 3.0 }
+    Assert ((Test-VLiteS8EnvironmentCapacity $f2gPlan $f2gCap.Transport).demand -eq 2.5) 'A quota with exactly the run''s cores free was refused'
     foreach ($case in @(
-        @({ param($Usages) $Usages[0].limit = 3.25 }, "\Athe environment has 2\.75 of its ManagedEnvironmentConsumptionCores free, and the run needs 3 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start\z"),
-        @({ param($Usages) $Usages[0].currentValue = 9.5 }, 'has 0\.5 of its ManagedEnvironmentConsumptionCores free, and the run needs 3'),
+        @({ param($Usages) $Usages[0].limit = 2.75 }, "\Athe environment has 2\.25 of its ManagedEnvironmentConsumptionCores free, and the run needs 2\.5 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start\z"),
+        @({ param($Usages) $Usages[0].currentValue = 9.5 }, 'has 0\.5 of its ManagedEnvironmentConsumptionCores free, and the run needs 2\.5'),
         @({ param($Usages) $Usages.Clear() }, "\Athe environment reports 0 ManagedEnvironmentConsumptionCores usages, so its capacity is unknown; phase 2 does not start\z"),
         @({ param($Usages) $Usages.Add(@{ name = @{ value = 'ManagedEnvironmentConsumptionCores' }; currentValue = 0; limit = 100; unit = 'Count' }) }, 'reports 2 ManagedEnvironmentConsumptionCores usages'),
         @({ param($Usages) $Usages[0].name.value = 'ManagedEnvironmentCores' }, 'reports 0 ManagedEnvironmentConsumptionCores usages'),
@@ -3310,7 +3333,7 @@ try {
         Assert (@($f2gCap.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The capacity check wrote'
     }
     # Phase 2 reads the quota right after its start check and refuses before any write or ledger.
-    $f2gPhase = New-F2gCapacity { param($Usages) $Usages[0].limit = 3.25 }
+    $f2gPhase = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
     $f2gImport = $e3TwoPlan.plan.imports[$registryId]
     $f2gTags = @{ vliteMeasurementOperation = $f2gImport.operationId; vliteMeasurementPlan = $f2gImport.planSha256; vliteMeasurementBody = $f2gImport.bodySha256 }
     foreach ($key in @($f2gImport.tagsExpected.Keys)) { $f2gTags[$key] = $f2gImport.tagsExpected[$key] }
@@ -3319,7 +3342,7 @@ try {
     $f2gPhaseLedger = Join-Path $scratch 'f2g-phase2-short.jsonl'
     $script:D3Change = @{}
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $f2gPhase.Transport -LedgerPath $f2gPhaseLedger `
-        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner } 'the run needs 3 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start'
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner } 'the run needs 2\.5 \(its apps at their maximum replicas, the driver job and 1 step job\); phase 2 does not start'
     Assert (@($f2gPhase.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and -not (Test-Path -LiteralPath $f2gPhaseLedger) -and
         $f2gPhase.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01" -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) 'Phase 2 wrote, ledgered or read past a short core quota'
 

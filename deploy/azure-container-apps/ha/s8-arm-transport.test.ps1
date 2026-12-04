@@ -101,33 +101,33 @@ try {
     $grant = & $transport @{ action = 'GetExact'; id = $grants[5].id }
     Assert ($grant.status -ceq 'Absent') 'A grant under a missing scope is not an absence'
     foreach ($code in 'ResourceNotFound', 'ParentResourceNotFound', 'ContainerNotFound', 'RoleAssignmentNotFound') {
-        Add-Fault $arm GET "$($ids.apps.w1)?*" 404 (ConvertTo-ErrorBody $code)
-        Assert ((& $transport @{ action = 'GetExact'; id = $ids.apps.w1 }).status -ceq 'Absent') "$code is not an absence"
+        Add-Fault $arm GET "$($ids.apps.gw)?*" 404 (ConvertTo-ErrorBody $code)
+        Assert ((& $transport @{ action = 'GetExact'; id = $ids.apps.gw }).status -ceq 'Absent') "$code is not an absence"
     }
     foreach ($fault in @(@(404, (ConvertTo-ErrorBody 'ResourceGroupNotFound')), @(404, (ConvertTo-ErrorBody 'AuthorizationFailed')),
         @(404, ''), @(404, 'not json'), @(404, '{"error":{"code":"Resource Not Found"}}'), @(403, (ConvertTo-ErrorBody 'AuthorizationFailed')),
         @(500, ''), @(429, (ConvertTo-ErrorBody 'TooManyRequests')))) {
-        Add-Fault $arm GET "$($ids.apps.w1)?*" $fault[0] $fault[1]
-        Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.w1 } } 'is not an absence|GetExact failed'
+        Add-Fault $arm GET "$($ids.apps.gw)?*" $fault[0] $fault[1]
+        Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.gw } } 'is not an absence|GetExact failed'
     }
     function New-Doc([string]$Id, [hashtable]$Properties, [hashtable]$Tags = @{}) {
         ConvertTo-Json -InputObject @{ id = $Id; name = 'fixture'; tags = $Tags; properties = $Properties } -Depth 10 -Compress
     }
-    Add-Fault $arm GET "$($ids.apps.w1)?*" 200 (New-Doc $ids.apps.w0 @{ provisioningState = 'Succeeded' })
-    Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.w1 } } 'foreign readback identity'
-    Add-Fault $arm GET "$($ids.apps.w1)?*" 200 (New-Doc ($ids.apps.w1.ToUpperInvariant()) @{ provisioningState = 'Succeeded' })
-    $variant = & $transport @{ action = 'GetExact'; id = $ids.apps.w1 }
-    Assert ($variant.status -ceq 'Present' -and $variant.id -ceq $ids.apps.w1) 'A case variant of the exact ID was refused or respelled'
-    foreach ($body in @('not json', '[1,2]', ('[' + (New-Doc $ids.apps.w1 @{ provisioningState = 'Succeeded' }) + ']'), '"text"')) {
-        Add-Fault $arm GET "$($ids.apps.w1)?*" 200 $body
-        Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.w1 } } 'malformed ARM resource body'
+    Add-Fault $arm GET "$($ids.apps.gw)?*" 200 (New-Doc $ids.apps.w0 @{ provisioningState = 'Succeeded' })
+    Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.gw } } 'foreign readback identity'
+    Add-Fault $arm GET "$($ids.apps.gw)?*" 200 (New-Doc ($ids.apps.gw.ToUpperInvariant()) @{ provisioningState = 'Succeeded' })
+    $variant = & $transport @{ action = 'GetExact'; id = $ids.apps.gw }
+    Assert ($variant.status -ceq 'Present' -and $variant.id -ceq $ids.apps.gw) 'A case variant of the exact ID was refused or respelled'
+    foreach ($body in @('not json', '[1,2]', ('[' + (New-Doc $ids.apps.gw @{ provisioningState = 'Succeeded' }) + ']'), '"text"')) {
+        Add-Fault $arm GET "$($ids.apps.gw)?*" 200 $body
+        Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.gw } } 'malformed ARM resource body'
     }
 
     # Settled means the provider finished: a terminal provisioning state, or a UAMI principal.
     foreach ($case in @(@('InProgress', $false), @('Succeeded', $true), @('Failed', $true), @('Canceled', $true),
         @('Deleting', $false), @('succeeded', $false), @('', $false))) {
-        Add-Fault $arm GET "$($ids.apps.w1)?*" 200 (New-Doc $ids.apps.w1 @{ provisioningState = $case[0] })
-        $read = & $transport @{ action = 'GetExact'; id = $ids.apps.w1 }
+        Add-Fault $arm GET "$($ids.apps.gw)?*" 200 (New-Doc $ids.apps.gw @{ provisioningState = $case[0] })
+        $read = & $transport @{ action = 'GetExact'; id = $ids.apps.gw }
         Assert ($read.status -ceq 'Present' -and $read.settled -eq $case[1]) "provisioningState '$($case[0])' settled=$($read.settled)"
     }
     $principal = New-VLiteS8Guid 'principal'
@@ -140,8 +140,8 @@ try {
     }
     Assert ($read.principalId -ceq $principal -and $read.clientId -ceq (New-VLiteS8Guid 'client')) 'UAMI principal/client not returned'
     $markers = @{ vliteMeasurementOperation = 'op-7'; vliteMeasurementPlan = ('b' * 64); vliteMeasurementBody = ('c' * 64) }
-    Add-Fault $arm GET "$($ids.apps.w1)?*" 200 (New-Doc $ids.apps.w1 @{ provisioningState = 'Succeeded' } $markers)
-    $read = & $transport @{ action = 'GetExact'; id = $ids.apps.w1 }
+    Add-Fault $arm GET "$($ids.apps.gw)?*" 200 (New-Doc $ids.apps.gw @{ provisioningState = 'Succeeded' } $markers)
+    $read = & $transport @{ action = 'GetExact'; id = $ids.apps.gw }
     Assert ($read.operationId -ceq 'op-7' -and $read.planSha256 -ceq ('b' * 64) -and $read.bodySha256 -ceq ('c' * 64) -and
         $read.tags.vliteMeasurementOperation -ceq 'op-7') 'Tag markers not read back'
     Add-Fault $arm GET "$($ids.containers['s8-data'])?*" 200 (New-Doc $ids.containers['s8-data'] @{ publicAccess = 'None'
@@ -172,17 +172,17 @@ try {
     Assert ($puts.Count -eq 1 -and $puts[0].method -ceq 'PUT' -and $puts[0].path -ceq "$($ids.apps.w0)?api-version=2024-03-01" -and
         $puts[0].body -ceq $body) 'Create was not one exact PUT of the given body'
     foreach ($status in 400, 409, 500) {
-        Add-Fault $arm PUT "$($ids.apps.w1)?*" $status (ConvertTo-ErrorBody 'Conflict')
-        Refuses { & $transport @{ action = 'CreateExact'; id = $ids.apps.w1; body = $body } } "CreateExact failed: HTTP $status Conflict"
+        Add-Fault $arm PUT "$($ids.apps.gw)?*" $status (ConvertTo-ErrorBody 'Conflict')
+        Refuses { & $transport @{ action = 'CreateExact'; id = $ids.apps.gw; body = $body } } "CreateExact failed: HTTP $status Conflict"
     }
     $arm.Outcome = 'Failed'
-    $failed = & $transport @{ action = 'CreateExact'; id = $ids.apps.w1; body = $body }
+    $failed = & $transport @{ action = 'CreateExact'; id = $ids.apps.gw; body = $body }
     Assert ($failed.status -ceq 'Present' -and $failed.settled -and $failed.provisioningState -ceq 'Failed') 'A failed create was not reported as settled Failed'
     $arm.Outcome = 'Succeeded'
     $arm.PutDelay = 50
     $script:Sleeps.Clear()
     $slow = New-TestTransport $arm 3
-    Refuses { & $slow @{ action = 'CreateExact'; id = $ids.apps.gw; body = $body } } 'Present state not settled before the deadline'
+    Refuses { & $slow @{ action = 'CreateExact'; id = $ids.job; body = $body } } 'Present state not settled before the deadline'
     Assert ($script:Sleeps.Count -eq 3) "Deadline polling slept $($script:Sleeps.Count) times, expected 3"
     $arm.PutDelay = 2
     $script:Sleeps.Clear()
@@ -192,11 +192,11 @@ try {
     Add-Fault $arm DELETE "$($ids.apps.w0)?*" 404 (ConvertTo-ErrorBody 'ResourceNotFound')
     Assert ((& $transport @{ action = 'DeleteExact'; id = $ids.apps.w0 }).status -ceq 'Absent') 'A ResourceNotFound delete was refused'
     foreach ($fault in @(@(409, (ConvertTo-ErrorBody 'Conflict')), @(404, (ConvertTo-ErrorBody 'ResourceGroupNotFound')), @(500, ''))) {
-        Add-Fault $arm DELETE "$($ids.apps.w1)?*" $fault[0] $fault[1]
-        Refuses { & $transport @{ action = 'DeleteExact'; id = $ids.apps.w1 } } 'DeleteExact failed'
+        Add-Fault $arm DELETE "$($ids.apps.gw)?*" $fault[0] $fault[1]
+        Refuses { & $transport @{ action = 'DeleteExact'; id = $ids.apps.gw } } 'DeleteExact failed'
     }
     $arm.DeleteDelay = 50
-    Refuses { & $slow @{ action = 'DeleteExact'; id = $ids.apps.w1 } } 'operation not settled before the deadline'
+    Refuses { & $slow @{ action = 'DeleteExact'; id = $ids.apps.gw } } 'operation not settled before the deadline'
     $arm.DeleteDelay = 2
     foreach ($write in Get-Writes $arm) {
         Assert ($write.path.Substring(0, $write.path.IndexOf('?')) -cin $owned) "Write outside the plan-owned IDs: $($write.method) $($write.path)"
@@ -303,14 +303,14 @@ try {
     $ended = & $quietTransport @{ action = 'WaitExecution'; id = $ids.job; name = $degraded; deadlineSeconds = 5 }
     Assert ($ended.status -ceq 'Succeeded' -and $script:Sleeps.Count -eq 1) "The wait took a Degraded execution as ended (slept $($script:Sleeps.Count))"
     # settle waits out a create in progress before it answers; an absence is already settled.
-    Add-VLiteS8FakeArmItem $arm $ids.apps.w1 'Microsoft.App/containerApps' @{ name = "vha-s8-$runId-w1"; location = 'westus2'; tags = @{}; properties = @{} }
-    $arm.Items[$ids.apps.w1].pending = 2
+    Add-VLiteS8FakeArmItem $arm $ids.apps.w0 'Microsoft.App/containerApps' @{ name = "vha-s8-$runId-w0"; location = 'westus2'; tags = @{}; properties = @{} }
+    $arm.Items[$ids.apps.w0].pending = 2
     $script:Sleeps.Clear()
-    $settled = & $transport @{ action = 'GetExact'; id = $ids.apps.w1; settle = $true }
+    $settled = & $transport @{ action = 'GetExact'; id = $ids.apps.w0; settle = $true }
     Assert ($settled.status -ceq 'Present' -and $settled.settled -eq $true -and $script:Sleeps.Count -eq 2) 'A settling readback did not wait out the create in progress'
     Assert ((& $transport @{ action = 'GetExact'; id = $ids.apps.gw; settle = $true }).status -ceq 'Absent' -and $script:Sleeps.Count -eq 2) 'A settling readback waited on an absence'
-    $arm.Items[$ids.apps.w1].pending = 50
-    Refuses { & (New-TestTransport $arm 3) @{ action = 'GetExact'; id = $ids.apps.w1; settle = $true } } 'readback not settled before the deadline'
+    $arm.Items[$ids.apps.w0].pending = 50
+    Refuses { & (New-TestTransport $arm 3) @{ action = 'GetExact'; id = $ids.apps.w0; settle = $true } } 'readback not settled before the deadline'
     # Usages: the reused environment's quota list, through its pages; nothing else.
     $usages = @(& $transport @{ action = 'EnvironmentUsages'; environmentId = $environment })
     Assert ($usages.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $usages[0]) -ceq '{"currentValue":0.5,"limit":10,"name":"ManagedEnvironmentConsumptionCores","unit":"Count"}') "The usages differ: $(ConvertTo-VLiteS8Canonical $usages)"
@@ -633,7 +633,7 @@ try {
     Safety 'F4 durable interrupted delete resumes remaining cleanup' {
         $f = New-SafetyFixture
         $null = Add-SafetyIdentity $f
-        $null = Add-SafetyIdentity $f w1
+        $null = Add-SafetyIdentity $f gw
         $path = Join-Path $scratch 'safety-delete.jsonl'
         $disk = New-VLiteS8LedgerWriter $path
         # Replay the initial states to a durable journal, then inject one failed terminal append.
