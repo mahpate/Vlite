@@ -349,11 +349,24 @@ pub(super) fn seed_receipt(tenant_id: &str, name: &str, etag: &str, bytes: &[u8]
 
 /// The live packet's grammar for an operation or attempt ID:
 /// `[A-Za-z0-9._-]{1,128}`.
-fn stage_id(value: &str) -> bool {
+pub(super) fn stage_id(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// A stage's fence as `work --suffix-fence` takes it: a positive safe
+/// integer in decimal digits with no sign and no leading zero, as
+/// `transfer-stage` prints it.
+pub(super) fn stage_fence(value: &str) -> Option<u64> {
+    let digits = (1..=16).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && !value.starts_with('0');
+    digits
+        .then(|| value.parse().ok())
+        .flatten()
+        .filter(|fence| (1..=MAX_SAFE_INTEGER).contains(fence))
 }
 
 /// `transfer-stage`'s value: the stage the next `work` run for

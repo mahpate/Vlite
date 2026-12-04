@@ -1108,3 +1108,242 @@ fn amendment3_the_absent_roster_is_two_sha256_digests() {
         }
     }
 }
+
+/// Retains `bytes` in `live`'s evidence store at their content address,
+/// under the evidence prefix, and returns their reference.
+fn retain(live: &Live, bytes: &[u8]) -> ArtifactRef {
+    let raw_sha256 = sha_hex(bytes);
+    let name = format!("objects/{raw_sha256}");
+    let retention_revision = live
+        .evidence
+        .put(
+            &format!("c4/{name}"),
+            bytes,
+            crate::server::cloud_backup::Cond::Create,
+        )
+        .unwrap();
+    ArtifactRef {
+        name,
+        raw_sha256,
+        byte_length: bytes.len() as u64,
+        media_type: "application/json".into(),
+        retention_revision,
+    }
+}
+
+/// G's candidate, from G's own fixture.
+fn candidate() -> D9Candidate {
+    serde_json::from_value(qualification::tests::candidate()).unwrap()
+}
+
+/// Item 8, the G view (amendment 3): an invocation's `LiveBindings` read
+/// its own trusted clock and binding, and its operations pair's store and
+/// scope prefix, which is the binding's operations root.
+#[test]
+fn item8_g_reads_the_invocations_clock_binding_and_operations_pair() {
+    let live = Live::new();
+    let invocation = live.assemble().unwrap();
+    let view: &dyn LiveBindings = &invocation;
+    assert_eq!(view.now_unix_ms().unwrap(), NOW);
+    assert_eq!(view.trusted_binding().unwrap(), live.binding());
+    let (store, root) = view.operations_store().unwrap();
+    assert!(std::ptr::addr_eq(store, live.ops.store.as_ref()));
+    assert_eq!(root, live.binding().scope.operations.prefix);
+    assert_eq!(root, format!("{OPERATIONS}/"));
+}
+
+/// Item 8, the G view: `artifact` reads only a bounded content address
+/// (`objects/<raw SHA-256>`) through the evidence pair, under its prefix,
+/// at the reference's retention revision, and only the exact bytes the
+/// reference names. Each refusal names its own check: a retained object
+/// at a name that is not its content address is not read, nor are the
+/// same bytes outside the evidence prefix, and a rewrite moves the
+/// revision.
+#[test]
+fn item8_g_reads_an_artifact_only_at_its_revision_and_digest() {
+    let live = Live::new();
+    let invocation = live.assemble().unwrap();
+    let bytes = br#"{"retained":true}"#;
+    let reference = retain(&live, bytes);
+    assert_eq!(invocation.artifact(&reference).unwrap(), bytes);
+    const ADDRESS: &str = "reference is not a bounded content address";
+    const UNREAD: &str = "could not be read";
+    const REVISION: &str = "is not at its retention revision";
+    const BYTES: &str = "is not the bytes its reference names";
+    // What one row breaks, its edit of the reference, and its refusal.
+    type Row = (&'static str, fn(&mut ArtifactRef), &'static str);
+    let rows: [Row; 6] = [
+        (
+            "another revision",
+            |r| r.retention_revision = "other".into(),
+            REVISION,
+        ),
+        (
+            "a digest that is not a SHA-256",
+            |r| {
+                r.raw_sha256 = "x".into();
+                r.name = "objects/x".into();
+            },
+            ADDRESS,
+        ),
+        (
+            "another digest",
+            |r| {
+                r.raw_sha256 = "0".repeat(64);
+                r.name = format!("objects/{}", "0".repeat(64));
+            },
+            UNREAD,
+        ),
+        ("another length", |r| r.byte_length += 1, BYTES),
+        ("no bytes", |r| r.byte_length = 0, ADDRESS),
+        (
+            "more than G's bound",
+            |r| r.byte_length = 1024 * 1024 + 1,
+            ADDRESS,
+        ),
+    ];
+    let refusal = |reference: &ArtifactRef| {
+        let error = refused(invocation.artifact(reference));
+        assert_eq!(error.code, "qualification_missing");
+        error.message
+    };
+    for (what, edit, expected) in rows {
+        let mut changed = reference.clone();
+        edit(&mut changed);
+        let message = refusal(&changed);
+        assert!(message.contains(expected), "{what}: {message}");
+    }
+    let put = |name: &str, bytes: &[u8]| {
+        live.evidence
+            .put(name, bytes, crate::server::cloud_backup::Cond::Create)
+            .unwrap()
+    };
+    let planted = ArtifactRef {
+        name: "objects/planted".into(),
+        retention_revision: put("c4/objects/planted", bytes),
+        ..reference.clone()
+    };
+    let message = refusal(&planted);
+    assert!(message.contains(ADDRESS), "a planted name: {message}");
+    let outside = br#"{"outside":true}"#;
+    let sha = sha_hex(outside);
+    let message = refusal(&ArtifactRef {
+        name: format!("objects/{sha}"),
+        raw_sha256: sha.clone(),
+        byte_length: outside.len() as u64,
+        media_type: "application/json".into(),
+        retention_revision: put(&format!("objects/{sha}"), outside),
+    });
+    assert!(message.contains(UNREAD), "outside the prefix: {message}");
+    let address = format!("c4/{}", reference.name);
+    live.evidence.set_raw(&address, bytes);
+    let message = refusal(&reference);
+    assert!(message.contains(REVISION), "a rewrite: {message}");
+    let other = br#"{"retained":null}"#;
+    assert_eq!(other.len(), bytes.len());
+    live.evidence.set_raw(&address, &other[..]);
+    let tampered = ArtifactRef {
+        retention_revision: live.evidence.get(&address, 1024).unwrap().etag,
+        ..reference.clone()
+    };
+    let message = refusal(&tampered);
+    assert!(
+        message.contains(BYTES),
+        "other bytes at its address: {message}"
+    );
+}
+/// Item 8, the G view: `verify_target` requires the retained archive
+/// target to be the exact bytes `connect` read, whose digest is the
+/// binding's: not an equal target written differently, not another
+/// digest, and not an unretained one.
+#[test]
+fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
+    let live = Live::new();
+    let invocation = live.assemble().unwrap();
+    let mut candidate = candidate();
+    candidate.archive_target = retain(&live, AUTHORITY_TARGET.as_bytes());
+    candidate.archive_target_digest = live.binding().archive_target_digest;
+    invocation.verify_target(&candidate).unwrap();
+    let mut written_differently = candidate.clone();
+    written_differently.archive_target =
+        retain(&live, AUTHORITY_TARGET.replace(',', ", ").as_bytes());
+    let mut another_digest = candidate.clone();
+    another_digest.archive_target_digest.value = "0".repeat(64);
+    let mut unretained = candidate.clone();
+    unretained.archive_target.retention_revision = "other".into();
+    for (what, changed) in [
+        ("an equal target written differently", written_differently),
+        ("another digest", another_digest),
+        ("an unretained target", unretained),
+    ] {
+        let error = refused(invocation.verify_target(&changed));
+        assert_eq!(error.code, "qualification_missing", "{what}");
+    }
+}
+
+/// Item 8, the G view: every reader without an authentic accepted input
+/// refuses `qualification_missing`, naming the input it lacks, so no
+/// invocation qualifies a suffix yet (G's finalized contract).
+#[test]
+fn item8_g_refuses_every_reader_without_an_authentic_input() {
+    let live = Live::new();
+    let invocation = live.assemble().unwrap();
+    let candidate = candidate();
+    let binding = live.binding();
+    let acceptor = AuthenticatedAcceptor {
+        principal: candidate.binding.principals.drv.principal.clone(),
+        authentication_kind: "entra-managed-identity".into(),
+    };
+    let capacity = CapacityFile::parse(
+        &serde_json::to_vec(&json!({
+            "schema": crate::server::writer_authority::image::capacity::CAPACITY_SCHEMA,
+            "writer_profile": "disposable-v1",
+            "measurement_profile_id": "test-profile.1",
+            "measurement_sha256": "a".repeat(64),
+            "platform": {
+                "os": std::env::consts::OS, "architecture": std::env::consts::ARCH,
+                "filesystem": "test", "binary_sha256": "b".repeat(64)
+            },
+            "budget_bytes": 1000, "overhead_bytes": 10, "free_reserve_bytes": 20,
+            "restore_envelope": {
+                "max_database_bytes": 100, "max_bundle_bytes": 50,
+                "max_replay_segment_bytes": 30, "max_restored_bytes": 130,
+                "additional_peak_bytes": 1000000000, "additional_peak_inodes": 2
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rows: [(&str, Result<(), ApiError>); 8] = [
+        ("runtime", invocation.runtime().map(drop)),
+        ("capacity_file", invocation.capacity_file().map(drop)),
+        (
+            "acceptance_provenance",
+            invocation.acceptance_provenance(&binding, "acceptance", b"{}", "etag"),
+        ),
+        ("authorize", invocation.authorize(&candidate, &acceptor)),
+        (
+            "verify_prerequisite",
+            invocation.verify_prerequisite(&binding, &candidate.prerequisites[0]),
+        ),
+        (
+            "verify_capacity",
+            invocation.verify_capacity(&candidate, &capacity),
+        ),
+        ("verify_s7", invocation.verify_s7(&binding, &candidate.s7)),
+        ("verify_wp_b1", invocation.verify_wp_b1(&candidate)),
+    ];
+    for (reader, result) in rows {
+        let error = refused(result);
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "qualification_missing"),
+            "{reader}"
+        );
+        assert!(
+            error.message.contains("no authentic"),
+            "{reader}: {}",
+            error.message
+        );
+    }
+}
