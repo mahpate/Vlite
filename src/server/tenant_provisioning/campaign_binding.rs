@@ -1725,6 +1725,148 @@ mod tests {
         assert!(out.is_empty());
     }
 
+    /// Arms `then` to run just before the verb's own read of the claim
+    /// `name`: the second read of that object, after the first
+    /// resolution's and before the second resolution's.
+    fn before_the_verbs_read(lab: &Landed, name: &str, then: impl FnOnce(&Memory) + Send + 'static) {
+        use crate::server::cloud_backup::fake::Op;
+        let memory = lab.memory().clone();
+        let needle = name.to_owned();
+        lab.memory().hook(Op::Get, name, move || {
+            let inner = memory.clone();
+            memory.hook(Op::Get, &needle, move || then(&inner));
+        });
+    }
+
+    /// The transfer-stage review's Medium: the line carries a claim that
+    /// nothing supersedes. A newer-generation claim, written after the
+    /// first resolution and just before the verb's own read of the claim,
+    /// is 409 `transfer_refused`. Only the resolution after that read can
+    /// see it. Nothing is printed.
+    #[test]
+    fn e7_transfer_stage_refuses_a_reservation_superseded_before_its_read() {
+        let (lab, _, authority) = transferred(true);
+        let (name, _, _) = reservation_claim(&lab);
+        let stem = name.strip_suffix(".json").unwrap();
+        let (directory, generation) = stem.split_at(stem.len() - 20);
+        let newer = format!(
+            "{directory}{:020}.json",
+            generation.parse::<u64>().unwrap() + 1
+        );
+        let written = newer.clone();
+        before_the_verbs_read(&lab, &name, move |memory| memory.set_raw(&written, b"{}"));
+        let (result, out) = staged(&lab, &authority, &lab.intent().operation_id);
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "transfer_refused")
+        );
+        assert!(out.is_empty());
+        assert!(lab.memory().raw(&newer).is_some(), "the newer claim exists");
+    }
+
+    /// The transfer-stage review's first Low: the verb's own read of the
+    /// claim, between the two resolutions, tells a claim that vanished (409
+    /// `transfer_refused`) from one it could not read now (503
+    /// `transfer_indeterminate`). The messages are the verb's own, not a
+    /// resolution's. Nothing is printed.
+    #[test]
+    fn e7_transfer_stage_tells_a_vanished_claim_from_an_unreadable_one() {
+        use crate::server::cloud_backup::fake::{Fault, Op};
+        let (lab, _, authority) = transferred(true);
+        let (name, _, _) = reservation_claim(&lab);
+        lab.memory().fault(Op::Get, &name, Fault::Before, 1, 1);
+        let unreadable = staged(&lab, &authority, &lab.intent().operation_id);
+        let (gone, _, authority) = transferred(true);
+        let (name, _, _) = reservation_claim(&gone);
+        let removed = name.clone();
+        before_the_verbs_read(&gone, &name, move |memory| memory.remove(&removed));
+        let vanished = staged(&gone, &authority, &gone.intent().operation_id);
+        for ((result, out), status, code, detail) in [
+            (
+                unreadable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transfer_indeterminate",
+                "could not be read now; nothing was printed; retry",
+            ),
+            (
+                vanished,
+                StatusCode::CONFLICT,
+                "transfer_refused",
+                "vanished or changed while it was read",
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!((error.status, error.code), (status, code));
+            assert!(error.message.contains(detail), "{}", error.message);
+            assert!(out.is_empty(), "{code}");
+        }
+    }
+
+    /// The transfer-stage review's other Lows: a stage is a transfer's,
+    /// after T and before its end.
+    /// - An operation that is not a transfer is 422 `not_a_transfer`.
+    /// - A transfer whose T has not landed is 409 `transfer_not_landed`.
+    /// - An ended transfer is 409 `operation_terminal`, though its T landed
+    ///   and its reservation still resolves.
+    ///
+    /// Nothing is printed.
+    #[test]
+    fn e7_transfer_stage_refuses_a_non_transfer_an_unlanded_transfer_and_an_ended_one() {
+        use super::super::{Fleet, Payload, SCHEMA, Terminal, TerminalOutcome};
+        const NOW: u64 = 1_700_000_000_000;
+        let (lab, _, authority) = transferred(true);
+        let intent = lab.intent().clone();
+        let accept = |key: &str, payload: &Payload| {
+            lab.operations()
+                .accept("admin", key, payload, &[], NOW)
+                .unwrap()
+                .intent
+                .operation_id
+        };
+        let readers = accept(
+            "readers",
+            &Payload::SetReaders {
+                tenant_id: intent.tenant_id.clone(),
+                fleet: Fleet::Absent {},
+            },
+        );
+        let unlanded = accept("transfer-unlanded", &intent.payload);
+        let ended = || {
+            let terminal = Terminal {
+                schema: SCHEMA.into(),
+                operation_id: intent.operation_id.clone(),
+                tenant_id: intent.tenant_id.clone(),
+                request_digest: intent.request_digest.clone(),
+                outcome: TerminalOutcome::Cancelled,
+                sealed_unix_ms: NOW,
+            };
+            let name = lab.operations().name(&intent.operation_id, "terminal.json");
+            lab.memory()
+                .set_raw(&name, &serde_json::to_vec(&terminal).unwrap());
+            intent.operation_id.clone()
+        };
+        let rows: [&dyn Fn() -> String; 3] = [&|| readers.clone(), &|| unlanded.clone(), &ended];
+        let outcomes: Vec<_> = rows
+            .into_iter()
+            .map(|operation| {
+                let (result, out) = staged(&lab, &authority, &operation());
+                (result.err().map(|e| (e.status, e.code)), out.is_empty())
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    Some((StatusCode::UNPROCESSABLE_ENTITY, "not_a_transfer")),
+                    true
+                ),
+                (Some((StatusCode::CONFLICT, "transfer_not_landed")), true),
+                (Some((StatusCode::CONFLICT, "operation_terminal")), true),
+            ]
+        );
+    }
+
     /// The CLI stage verb takes the operation and the authority target,
     /// beside the flags every verb takes, and refuses anything else before
     /// the admin directory is touched.

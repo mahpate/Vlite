@@ -319,11 +319,7 @@ fn staged_transfer(
 ) -> Result<Intent, ApiError> {
     let intent = ops.load(operation)?.intent;
     let Payload::Transfer { target, .. } = &intent.payload else {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "not_a_transfer",
-            "the operation is not a transfer, so it has no suffix to stage",
-        ));
+        return Err(transfer::not_a_transfer());
     };
     if intent.tenant_id != invocation.binding().scope.tenant_id {
         return Err(ApiError::new(
