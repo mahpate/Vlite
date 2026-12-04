@@ -350,3 +350,52 @@ The live rehearsal fills this table with one probe per ARM type, on run-owned re
 | Microsoft.Authorization/roleAssignments | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
 | Microsoft.App/containerApps | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
 | Microsoft.App/jobs | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) | unverified (offline) |
+
+### The rehearsal's safety probes (slice R1)
+
+`s8-safety-probes.ps1` holds the probes that fill this table; `s8-safety-probes.test.ps1` checks
+it offline, against a fake ARM, through its seams only (`ArmGet`, `ArmList`, `ArmProbePut`,
+`Persist`). It is not wired yet: R2 wires it to the transport, `-Mode Rehearsal` and `-Mode Plan`.
+The rehearsal runs phase 1 and phase 2 up to the evidence readiness probe, never a driver step,
+then the probes, then normal cleanup and postflight.
+
+- Targets (`Get-VLiteS8SafetyProbeTargets`): one per type, in this table's row order, the first
+  planned resource of the type in plan order (resources, then grants), never a driver step job:
+  the registry, identity `w0`, the account, container `s8-data`, the first grant (`w0`'s AcrPull
+  on the registry), app `w0` and job `drv`. Its latest ledger record must be this run's
+  `Confirmed` create with cleanup `NotStarted`, its ownership proved by `systemData` or markers,
+  never foreign. Otherwise the module refuses (`s8_probe_refused: target`); it probes no other
+  resource of the type instead.
+- Body (`Get-VLiteS8SafetyProbeBody`): the identical body comes from the exact bytes of the
+  target's readback (strict UTF-8, one JSON object of the target's type). It drops exactly the
+  top-level `id`, `name`, `type`, `etag` and `systemData` and `properties.provisioningState`,
+  each spelled so, and keeps every other member and value as read back, in canonical JSON. A
+  secret the readback lacks stays absent.
+- Probe (`Invoke-VLiteS8SafetyProbe`): the exact GET before (with an app's revisions or a job's
+  executions) must carry the target's markers and its ledgered `systemData.createdAt`, or
+  nothing is sent. Then one PUT of the body with `If-None-Match: *` (kind `IfNoneMatch`) or
+  `If-Match: "vlite-s8-probe-mismatch"` (kind `IfMatch`), and the same reads after it. The two
+  readbacks compare in canonical JSON without `systemData` and `etag`, and by
+  `systemData.createdAt`; an app's also by `latestRevisionName` and its revision count, a job's
+  by its execution count, since a job has no revisions (its record says so).
+- Outcomes: `honoured` (412), `not honoured` (2xx, nothing else changed) and `inconclusive` (any
+  other answer, or none), each recorded as answered; for a role assignment, `answer`: the
+  provider's answer as it is. A change beyond `systemData` and `etag`, or a readback after that
+  can't be read, is `not honoured with effect`, a role assignment's included: the probe's record
+  (`vlite.s8-safety-probe/1`: kind and header, the answer's status and error code, the hashes of
+  the body, the answer and both readbacks, the counts, the changes and the outcome) is written
+  first, then the run stops (`s8_probe_stop`).
+- Rows (`ConvertTo-VLiteS8SafetyTableRows`): the ledgers give the first column (the create PUT
+  with `If-None-Match: *` was confirmed, or answered with an operation header), `systemData`
+  (each resolved readback's ownership proof), `createdAt == lastModifiedAt` (a create proved by
+  `systemData`) and the last two columns (each accepted DELETE's operation header, and the
+  headers' kinds); the probe records give the two `honours` columns. A cell reads
+  `rehearsal: <value>`, for example `rehearsal: yes (HTTP 412 PreconditionFailed)`, and what the
+  run did not observe stays `unverified (offline)`. A create's operation header shows only in
+  the ledger's own records: owner review S2 clears it from the operation's latest record. These
+  cells count toward no gate or row.
+
+Residuals. An effect that lands after the readback after (a 202 still running, say) goes unseen
+by the probe. A provider that applies the PUT and stamps a field of its own besides `systemData`
+and `etag` (a container's `lastModifiedTime`, a role assignment's `updatedOn`) reads as an effect
+and stops the run: the probe errs toward stopping.
