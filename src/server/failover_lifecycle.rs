@@ -623,13 +623,25 @@ impl<A: OfflineAdapter, S: LifecycleSlots> Driver<'_, Managed<A, S>> {
 /// canonical form (a final backslash or space, which parsing the endpoint
 /// alone drops) is refused rather than given another location's ID.
 pub(in crate::server) fn store_id(target: &Target) -> Result<String, String> {
-    let endpoint = target.endpoint_url()?;
-    let url = reqwest::Url::parse(&endpoint)
-        .map_err(|_| "the authority endpoint must be an absolute URL".to_owned())?;
     let container = target
         .coordination_container
         .as_deref()
         .unwrap_or(&target.container);
+    canonical_store(target, container).map(|(_, id)| id)
+}
+
+/// [`store_id`]'s location of `container` on `target`'s blob endpoint:
+/// the canonical endpoint, and `{endpoint}/{container}`, under the same
+/// one-path and length rules. DD-009 E7 item 0 amendment 2: a
+/// `TrustedStoreScope` binds exactly this endpoint, so a scope's
+/// `{endpoint}/{container}` is the store ID the transfer verbs derive.
+pub(in crate::server) fn canonical_store(
+    target: &Target,
+    container: &str,
+) -> Result<(String, String), String> {
+    let endpoint = target.endpoint_url()?;
+    let url = reqwest::Url::parse(&endpoint)
+        .map_err(|_| "the authority endpoint must be an absolute URL".to_owned())?;
     let canonical = url.as_str().trim_end_matches('/');
     let id = format!("{canonical}/{container}");
     let joined = |base: &str| reqwest::Url::parse(&format!("{base}/")).map(String::from);
@@ -641,7 +653,7 @@ pub(in crate::server) fn store_id(target: &Target) -> Result<String, String> {
     if id.len() > 512 || !id.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("the authority store's endpoint is too long to bind".to_owned());
     }
-    Ok(id)
+    Ok((canonical.to_owned(), id))
 }
 
 /// The phase-two intent of lifecycle transfer `operation_id` on `target`.
