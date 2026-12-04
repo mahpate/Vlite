@@ -12,8 +12,8 @@ function Refuses([scriptblock]$Action, [string]$Pattern) {
 }
 # Slice E4 (decision 21): the scenario table -Mode Plan prints after the command list. Every
 # protocol case has a row; the coordinator's rulings hold; each code is the product's, and each
-# refusal's code is drift-guarded against the product's source order; faults reach only w0, w1 and
-# gw of this run; no row runs before the go. qualify-disposable-writer.test.ps1 tests the Plan wiring.
+# refusal's code is drift-guarded against the product's source order; faults reach only w0 and gw
+# of this run; no row runs before the go. qualify-disposable-writer.test.ps1 tests the Plan wiring.
 $faultActions = ${function:Get-VLiteS8FaultActions}
 try {
     $repoRoot = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
@@ -21,8 +21,11 @@ try {
     $plan = @{ runId = $runId }
     $group = '/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126'
     $appId = @{}
+    # The deferred w1 and the absent rd keep fabricated IDs: the scope check must refuse both.
     foreach ($role in 'w0', 'w1', 'rd', 'gw') { $appId[$role] = "$group/providers/Microsoft.App/containerApps/vha-s8-$runId-$role" }
     $jobId = "$group/providers/Microsoft.App/jobs/vha-s8-$runId-drv"
+    # Decision 35(h): the pinned refusal of a row that uses the deferred second writer.
+    $deferredWriter = ' uses the second writer w1, which is deferred by decision 35\(h\): the seeded bootstrap is the tenant''s only transfer \(boundary CR-HA-R3\)\z'
     $rows = Get-VLiteS8Scenarios
     Assert-VLiteS8Scenarios $rows
     $row = @{}
@@ -39,8 +42,8 @@ try {
         'campaign-driver live uses=drv requires=S5 slice E transfer=none faults= codes= covered=',
         'campaign-create-primitive not-passed uses= requires= transfer=none faults= codes=create_primitive_unproven covered=',
         'campaign-od-006 not-passed uses= requires= transfer=none faults= codes=qualification_missing+quota_unproven+budget_unapproved covered=',
-        'S8-01 live uses=w0+w1+gw+drv requires=S5 slice E transfer=bootstrap faults=revision-restart@w0+replica-deletion@w0+emptydir-loss@w0+scale-zero-one@w0 codes= covered=',
-        'S8-02 live uses=w0+w1+gw requires= transfer=none faults= codes= covered=',
+        'S8-01 live uses=w0+gw+drv requires=S5 slice E transfer=bootstrap faults=revision-restart@w0+replica-deletion@w0+emptydir-loss@w0+scale-zero-one@w0 codes= covered=',
+        'S8-02 live uses=w0+gw requires= transfer=none faults= codes= covered=',
         "S8-02-isolation incomplete $offline covered=",
         'S8-03 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= covered=',
         'S8-03-authority-missing refusal uses=w0 requires= transfer=none faults= codes=writer_authority_missing covered=',
@@ -281,7 +284,15 @@ try {
         'S8-05=blocked/second,S8-06A=blocked/second,S8-08=blocked/second,S8-11=blocked/second,S8-12=blocked/second') 'The blocked rows are not exactly the five second-transfer rows decision 33(d) names'
     foreach ($id in 'S8-05', 'S8-06A', 'S8-08', 'S8-11', 'S8-12') {
         Assert ($row[$id].note -cmatch 'Decision 33\(d\)' -and $row[$id].note -cmatch 'NOT EXECUTED' -and $row[$id].note -cmatch 'Slice E alone does not unblock') "$id does not say why decision 33(d) blocks it"
+        # Decision 35(h): w1 is deferred with the blocked rows, and CR-HA-R3 adds it back.
+        Assert ($row[$id].note.EndsWith(' w1, the second writer this transfer would start, is deferred with the row (decision 35(h)); CR-HA-R3 adds w1 back.', [StringComparison]::Ordinal)) "$id does not record the second writer w1 as deferred with it (decision 35(h))"
     }
+    # Decision 35(h): the seeded bootstrap is the tenant's only transfer, so no row starts w1: no row
+    # uses or faults it, S8-01 and S8-02 observe w0 and gw only, and a fault targets w0 or gw.
+    Assert ((@($rows | Where-Object { @($_.uses) -ccontains 'w1' -or @($_.faults | Where-Object { $_.target -ceq 'w1' }).Count } | ForEach-Object { $_.id }) -join ',') -ceq '') 'A row uses or faults the second writer w1, which decision 35(h) defers'
+    Assert ((@($row['S8-01'].uses) -join ',') -ceq 'w0,gw,drv' -and (@($row['S8-02'].uses) -join ',') -ceq 'w0,gw') 'S8-01 or S8-02 still observes the deferred second writer w1 (decision 35(h))'
+    Assert ((@($script:VLiteS8FaultTargets) -join ',') -ceq 'w0,gw') 'A platform fault can still target the deferred second writer w1 (decision 35(h))'
+    Assert ((@($rows | Where-Object { $_.disposition -cne 'blocked' -and ($_.note -cmatch '\bw1\b' -or ($null -ne $_.coveredBy -and $_.coveredBy.gap -cmatch '\bw1\b')) } | ForEach-Object { $_.id }) -join ',') -ceq '') 'A row that is not blocked still names the deferred second writer w1, as at 0 replicas (decision 35(h))'
     Assert ($row['S8-01'].note -cmatch 'explicit failover is required' -and $row['S8-01'].note -cmatch 'records the exact app, revision, replica and container identities and Pending' -and
         $row['S8-01'].note -cmatch 'nothing is inferred as disposal' -and $row['S8-01'].note -cnotmatch 'until a transfer') 'S8-01''s fault repetitions do not record exact identities and Pending (33(d))'
     foreach ($id in 'S8-03', 'S8-09') {
@@ -341,8 +352,8 @@ try {
     Assert ((@(@($table | Where-Object { $_.id -ceq 'S8-01' })[0].actions | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq (@(
         "POST $fault/restart?api-version=2024-03-01", "POST $fault/restart?api-version=2024-03-01", "POST $fault/restart?api-version=2024-03-01",
         "POST $fault/deactivate?api-version=2024-03-01", "POST $fault/activate?api-version=2024-03-01") -join "`n")) 'S8-01''s platform faults are not restart x3, then deactivate and activate, on w0'
-    # Get-VLiteS8FaultActions on each target, and only on w0, w1 or gw with a known fault.
-    foreach ($role in 'w0', 'w1', 'gw') {
+    # Get-VLiteS8FaultActions on each target, and only on w0 or gw with a known fault.
+    foreach ($role in 'w0', 'gw') {
         $actions = @(Get-VLiteS8FaultActions $plan (New-VLiteS8Fault 'scale-zero-one' $role))
         Assert ((@($actions | ForEach-Object { "$($_.method) $($_.path)" }) -join ',') -ceq "POST $($appId[$role])/revisions/<revision>/deactivate?api-version=2024-03-01,POST $($appId[$role])/revisions/<revision>/activate?api-version=2024-03-01") "scale 0<->1 on $role is not deactivate, then activate"
         Assert-VLiteS8FaultActionScope $plan $actions
@@ -351,15 +362,16 @@ try {
             Assert ((@($actions | ForEach-Object { "$($_.method) $($_.path)" }) -join ',') -ceq "POST $($appId[$role])/revisions/<revision>/restart?api-version=2024-03-01") "$name on $role is not one revision restart"
         }
     }
-    foreach ($role in 'drv', 'rd', 'W0', '') { Refuses { Get-VLiteS8FaultActions $plan (New-VLiteS8Fault 'revision-restart' $role) } 'targets w0, w1 or gw' }
-    Refuses { Get-VLiteS8FaultActions $plan ([ordered]@{ fault = 'revision-restart'; target = @('w0') }) } 'targets w0, w1 or gw'
+    foreach ($role in 'drv', 'rd', 'w1', 'W0', '') { Refuses { Get-VLiteS8FaultActions $plan (New-VLiteS8Fault 'revision-restart' $role) } 'targets w0 or gw\z' }
+    Refuses { Get-VLiteS8FaultActions $plan ([ordered]@{ fault = 'revision-restart'; target = @('w0') }) } 'targets w0 or gw\z'
     foreach ($name in 'replica-kill', 'Revision-Restart', '') { Refuses { Get-VLiteS8FaultActions $plan (New-VLiteS8Fault $name 'w0') } 'unknown platform fault' }
     Refuses { Get-VLiteS8FaultActions $plan ([ordered]@{ fault = @('revision-restart'); target = 'w0' }) } 'unknown platform fault'
-    # The scope check: only POST, by exact ID of this run's w0, w1 or gw, one of the three revision
+    # The scope check: only POST, by exact ID of this run's w0 or gw, one of the three revision
     # actions on the placeholder revision, at the containerApps API version.
     foreach ($case in @(
         @('the driver job', 'POST', "$jobId/revisions/<revision>/restart?api-version=2024-03-01"),
         @('the reader app', 'POST', "$($appId.rd)/revisions/<revision>/restart?api-version=2024-03-01"),
+        @('the deferred second writer', 'POST', "$($appId.w1)/revisions/<revision>/restart?api-version=2024-03-01"),
         @('the original app', 'POST', "$group/providers/Microsoft.App/containerApps/vlite-ha-test-20261126/revisions/<revision>/restart?api-version=2024-03-01"),
         @('another run', 'POST', "$group/providers/Microsoft.App/containerApps/vha-s8-000000000000-w0/revisions/<revision>/restart?api-version=2024-03-01"),
         @('another group', 'POST', "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/other/providers/Microsoft.App/containerApps/vha-s8-$runId-w0/revisions/<revision>/restart?api-version=2024-03-01"),
@@ -373,10 +385,10 @@ try {
         @('a lowercase method', 'post', "$fault/restart?api-version=2024-03-01"),
         @('a path that is not text', 'POST', @("$fault/restart?api-version=2024-03-01"))
     )) {
-        Refuses { Assert-VLiteS8FaultActionScope $plan @([ordered]@{ method = $case[1]; path = $case[2] }) } 'reaches beyond w0, w1 and gw'
+        Refuses { Assert-VLiteS8FaultActionScope $plan @([ordered]@{ method = $case[1]; path = $case[2] }) } 'reaches beyond w0 and gw of this run'
     }
-    Refuses { Assert-VLiteS8FaultActionScope $plan @("POST $fault/restart") } 'reaches beyond w0, w1 and gw'
-    Refuses { Assert-VLiteS8FaultActionScope $plan @([pscustomobject]@{ method = 'POST'; path = "$fault/restart?api-version=2024-03-01" }) } 'reaches beyond w0, w1 and gw'
+    Refuses { Assert-VLiteS8FaultActionScope $plan @("POST $fault/restart") } 'reaches beyond w0 and gw of this run'
+    Refuses { Assert-VLiteS8FaultActionScope $plan @([pscustomobject]@{ method = 'POST'; path = "$fault/restart?api-version=2024-03-01" }) } 'reaches beyond w0 and gw of this run'
     # Each invariant refuses on its own: one change to a fresh table per case.
     function Test-Mutation([string]$Label, [scriptblock]$Change, [string]$Pattern) {
         $rows = Get-VLiteS8Scenarios
@@ -409,9 +421,9 @@ try {
         @('an unknown prerequisite', { param($r, $b) $b['S8-02'].requires = @('S5 slice F') }, 'unknown or repeated prerequisite'),
         @('a repeated prerequisite', { param($r, $b) $b['S8-03'].requires = @('S5 slice E', 'S5 slice E') }, 'unknown or repeated prerequisite'),
         @('an unknown transfer', { param($r, $b) $b['S8-03'].transfer = 'third' }, 'unknown transfer'),
-        @('a live second transfer', { param($r, $b) $s = $b['S8-05']; $s.disposition = 'live'; $s.uses = @('w0', 'w1', 'drv'); $s.requires = @('S5 slice E') },
+        @('a live second transfer', { param($r, $b) $s = $b['S8-05']; $s.disposition = 'live'; $s.uses = @('w0', 'drv'); $s.requires = @('S5 slice E') },
             'transfers the tenant a second time, which decision 33\(d\) blocks'),
-        @('a second transfer as a refusal', { param($r, $b) $s = $b['S8-12']; $s.disposition = 'refusal'; $s.uses = @('w0', 'w1', 'drv'); $s.requires = @('S5 slice E')
+        @('a second transfer as a refusal', { param($r, $b) $s = $b['S8-12']; $s.disposition = 'refusal'; $s.uses = @('w0', 'drv'); $s.requires = @('S5 slice E')
             $s.codes = @('writer_authority_claimed') }, 'transfers the tenant a second time, which decision 33\(d\) blocks'),
         @('a second transfer offline', { param($r, $b) $b['S8-06B'].transfer = 'second' }, 'transfers the tenant a second time, which decision 33\(d\) blocks'),
         @('a blocked row that is not a second transfer', { param($r, $b) $b['S8-02-isolation'].disposition = 'blocked' }, 'decision 33\(d\) blocks only the second-transfer rows'),
@@ -424,19 +436,26 @@ try {
         @('a blocked row with a suite', { param($r, $b) $b['S8-06A'].coveredBy = (New-VLiteS8Coverage 'S7' 'B01') }, 'is blocked, with no code or covering suite'),
         @('the driver before slice E', { param($r, $b) $b['S8-03'].requires = @() }, 'driver before S5 slice E'),
         @('a transfer without the driver', { param($r, $b) $b['S8-02'].transfer = 'bootstrap' }, 'transfers without the driver'),
-        @('a live row on the reader app', { param($r, $b) $b['S8-01'].uses = @('rd', 'w0', 'w1', 'gw', 'drv') }, 'reader app, which is absent by decision 32'),
+        @('a live row on the reader app', { param($r, $b) $b['S8-01'].uses = @('rd', 'w0', 'gw', 'drv') }, 'reader app, which is absent by decision 32'),
         @('a refusal on the reader app', { param($r, $b) $b['S8-09-set-readers'].uses = @('rd', 'drv') }, 'reader app, which is absent by decision 32'),
-        @('the reseed live again', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'w1', 'drv')
+        @('the reseed live again', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'drv')
             $s.requires = @('S5 slice E', 'K2b'); $s.transfer = 'second' }, 'reader app, which is absent by decision 32'),
-        @('the reseed with its old prerequisites', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'w1', 'drv')
+        @('the reseed with its old prerequisites', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'drv')
             $s.requires = @('S5 slice E', 'K1b', 'K2b'); $s.transfer = 'second' }, 'reader app, which is absent by decision 32'),
+        # Decision 35(h): a row that uses the deferred second writer refuses before any other rule
+        # but the reader's, whatever its disposition.
+        @('a live row on the deferred second writer', { param($r, $b) $b['S8-01'].uses = @('w0', 'w1', 'gw', 'drv') }, "\Ascenario S8-01$deferredWriter"),
+        @('S8-02 observing the deferred second writer', { param($r, $b) $b['S8-02'].uses = @('w0', 'w1', 'gw') }, "\Ascenario S8-02$deferredWriter"),
+        @('a refusal on the deferred second writer', { param($r, $b) $b['S8-03-authority-missing'].uses = @('w1') }, "\Ascenario S8-03-authority-missing$deferredWriter"),
+        @('a blocked row on the deferred second writer', { param($r, $b) $b['S8-05'].uses = @('w1') }, "\Ascenario S8-05$deferredWriter"),
+        @('a fault on the deferred second writer', { param($r, $b) $b['S8-02'].faults = @((New-VLiteS8Fault 'revision-restart' 'w1')) }, 'faults an app it does not use, or the driver job'),
         @('a row waiting for K1b', { param($r, $b) $b['S8-03'].requires = @('S5 slice E', 'K1b') }, 'unknown or repeated prerequisite'),
         @('faults that are not a list', { param($r, $b) $b['S8-01'].faults = $b['S8-01'].faults[0] }, 'faults must be a list'),
         @('an unknown fault', { param($r, $b) $b['S8-01'].faults[0].fault = 'replica-kill' }, 'unknown platform fault'),
         @('a fault in another case', { param($r, $b) $b['S8-01'].faults[0].fault = 'Revision-Restart' }, 'unknown platform fault'),
         @('a fault with another field', { param($r, $b) $b['S8-01'].faults[0].revision = 'x' }, 'unknown platform fault'),
         @('a fault on the driver job', { param($r, $b) $b['S8-01'].faults[0].target = 'drv' }, 'or the driver job'),
-        @('a fault on an app the row does not use', { param($r, $b) $b['S8-03'].faults = @((New-VLiteS8Fault 'revision-restart' 'w1')) }, 'faults an app it does not use'),
+        @('a fault on an app the row does not use', { param($r, $b) $b['S8-03'].faults = @((New-VLiteS8Fault 'revision-restart' 'gw')) }, 'faults an app it does not use'),
         @('a fault on the reader', { param($r, $b) $b['S8-09'].faults = @((New-VLiteS8Fault 'revision-restart' 'rd')) }, 'or the driver job'),
         @('a code that is not the product''s form', { param($r, $b) $b['campaign-od-006'].codes = @('Quota-Unproven') }, 'distinct product codes'),
         @('a repeated code', { param($r, $b) $b['campaign-od-006'].codes = @('quota_unproven', 'quota_unproven') }, 'distinct product codes'),
@@ -482,7 +501,7 @@ try {
     # The table refuses a table that breaks an invariant, and a fault action that leaves the run.
     Refuses { Get-VLiteS8ScenarioTable $plan { $all = Get-VLiteS8Scenarios; ,@($all | Where-Object { $_.id -cne 'S8-13' }) } } 'no row for S8-13'
     ${function:Get-VLiteS8FaultActions} = { param($Plan, $Fault) [ordered]@{ method = 'POST'; path = "$jobId/revisions/<revision>/restart?api-version=2024-03-01" } }
-    Refuses { Get-VLiteS8ScenarioTable $plan } 'reaches beyond w0, w1 and gw'
+    Refuses { Get-VLiteS8ScenarioTable $plan } 'reaches beyond w0 and gw of this run'
     ${function:Get-VLiteS8FaultActions} = $faultActions
     Write-Output "s8-scenarios: $script:Checks checks passed"
 } finally {
