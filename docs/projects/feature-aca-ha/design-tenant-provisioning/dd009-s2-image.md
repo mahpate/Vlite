@@ -593,7 +593,7 @@ Agent decisions, for confirmation:
 2. `NOT_FROM_PANEL_ROUTES` is unchanged. Its scan reads only `tenant_provisioning.rs`, `tenant_provisioning/admin.rs` and `control_state.rs`, and the facade raises the three seed-publish codes in `seed/bootstrap.rs`. Listing them fails the test's own check. With the facade's snippet applied in a detached worktree at `f8e74e68`, `node --test tests/admin_tools.test.cjs` failed `codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES`, naming exactly the three codes. Their runbook rows, with `authority_identity_mismatch`'s, are in `docs/HA-ACA.md`.
 3. The receipt is printed whole, including the claim's full `writer_id` (it is in the facade's receipt schema). `authority show` prints only `writer_present`. The same receipt is in the staging directory.
 4. The CLI does not pre-validate installation and scope IDs. As for `init`, the authority record's validation refuses a malformed ID (`writer_authority_invalid`). The facade seeds before it reads the authority, so a malformed ID leaves a verified seed, which a corrected rerun reuses.
-5. No environment variable is read, `VLITE_ENCRYPTION_KEY` included. The authority commands take explicit files only, and the seed is unencrypted by construction.
+5. No configuration comes from the environment, `VLITE_ENCRYPTION_KEY` included. The authority commands take explicit files only, and the seed is unencrypted by construction. (Corrected in C2c; S5 flagged that this said "no environment variable is read".) `azure::connect` still reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, the platform's managed-identity endpoint. Only a `managed_identity` target uses them, and without them it uses the VM metadata service.
 
 Red:
 - The lib tests (Windows, `ha-fault-barriers`): `1 passed; 4 failed`. Each of the four new tests failed with `invalid_arguments: the verb must be init or show`; `authority_init_writes_the_requested_profile_and_show_names_it` passed on the new connection.
@@ -826,7 +826,7 @@ The verb:
 vlite-server authority prepare-transfer --target-file <json> [--shared-key-file <path>] --expected-epoch <n> --expected-revision <32 lowercase hex> --expected-etag <etag>
 ```
 
-- Explicit files only; no environment variable is read.
+- Explicit files only; no configuration comes from the environment. Like every authority command, it connects through `azure::connect`, which reads the managed-identity endpoint variables (`IDENTITY_ENDPOINT`, `IDENTITY_HEADER`); see seed-publish's decision 5.
 - Every argument is checked before the target is read:
   - each of the four flags is required;
   - the epoch is a positive decimal integer: digits only, within `u64`, above 0;
@@ -1305,11 +1305,13 @@ V (S6's production round adapters) codes against this interface. C2c itself land
 
 - `fn read(epoch: &Path) -> Evidence<Vec<Registered>>`:
   - `epoch` is `<root>/<fp>/e-<E:020>`, where `fp` is `image::fingerprint(installation_id, scope_id, lineage)`.
-  - It returns the epoch's registered attempts in nonce order, each with its claim request when it reached its claim CAS. It writes nothing.
-  - `Err(Unknown::Missing("attempt history"))`: there is no `history/`.
-  - `Err(Unknown::Unreadable("attempt history"))`: the directory, or an entry in it, cannot be read whole (a partial scan).
+  - It returns the epoch's registered attempts in nonce order, each with its claim request when it published one before its claim CAS. The request is write-ahead: the CAS may then have been sent, and a request without a receipt is unresolved (pool review `5f67da02` F2). It writes nothing.
+  - The listing is one point in time, not a closed roster: a start that runs concurrently may register after it (`5f67da02`'s consumer note).
+  - `Err(Unknown::Missing("attempt history"))`: there is no `history/` (or no epoch directory, `<fp>` or root) inside a directory that resolves.
+  - `Err(Unknown::Unreadable("attempt history"))`: the directory, or an entry in it, cannot be read whole (a partial scan), or the directory above an absent one cannot be resolved (on Linux, an absent `/proc`).
   - `Err(Unknown::Invalid(..))`, for any of:
     - an epoch directory not named `e-<20 digits>`;
+    - a link or reparse point at the root, `<fp>`, the epoch directory or `history/`, refused before anything is listed (`"attempt history path is linked"`; pool review `5f67da02` F1);
     - an entry other than a regular file named `<nonce>.json` or `<nonce>.claim.json` (lowercase, nonzero 32-hex), or one reached through a link;
     - a record that is malformed, over `MAX_RECORD_BYTES` (64 KiB), or not this module's exact encoding;
     - a record of another nonce, epoch or lineage than its name and directory;
@@ -1334,3 +1336,171 @@ V (S6's production round adapters) codes against this interface. C2c itself land
   - `Unavailable`: off Linux. S6 treats it as Unknown for liveness.
 - Constants: `HISTORY` (`history`), `STAGING` (`history-staging`), `MAX_RECORD_BYTES`, `REGISTRATION_SCHEMA` and `CLAIM_REQUEST_SCHEMA`.
 - Retention: no record is ever rewritten or deleted on its own. The records leave with their epoch directory, under S6's terminal release.
+
+## C2c: the attempt history (register-before-work)
+
+Coordinator approval (2026-12-03) with amendments 1 to 7. The reader interface frozen above for decision 34 is unchanged. Code: `src/server/writer_authority/image/history.rs` (`image::history`), wired in `disposable.rs`.
+
+**What a start writes, and when:**
+1. **After the authority's checks and before the attempt's first effect** (its nonce, announcement and reservation), `Provenance::observe()` records:
+   - the process: on Linux, the pid, the start time in clock ticks (`/proc/self/stat` field 22, counted after the command name's last `)`) and the boot ID; off Linux, `Unavailable` (amendment 2);
+   - the replica: `CONTAINER_APP_REPLICA_NAME` verbatim when it is 1-256 bytes of `[A-Za-z0-9._-]`, otherwise null, and never decisive alone;
+   - the running binary's SHA-256, the digest the capacity check already computed.
+
+   On Linux, an unreadable or malformed identity refuses 503 `writer_authority_unavailable`, before anything of the attempt exists.
+2. **After the restore's reservation and before the intent,** `History::register` publishes `history/<nonce>.json`, the registration.
+3. **Immediately before the one claim CAS,** `History::request_claim` publishes `history/<nonce>.claim.json`, the claim request. The request is write-ahead: with it, the CAS may have been sent, and a request without a receipt is unresolved. It proves neither that the CAS was sent nor that it was not, so a consumer such as lane S corroborates with the authority and the attempt's receipt and never infers either (pool review `5f67da02` F2).
+
+**Publication** (amendment 3). Each record goes through these steps:
+1. It is encoded: checked, at most 64 KiB, and in this module's exact bytes.
+2. It is written create-new and owner-only (0600) in `history-staging/`, and the file and its directory are synced.
+3. It is renamed into `history/` without replacing (`rename_no_replace`), and `history/` is synced.
+4. It is read back byte for byte: no link is followed, the file must be regular, and the read is bounded.
+
+The refusals:
+- a record or staging name already there: 409 `writer_image_attempt_exists`. The existing file is kept and never opened.
+- a full volume: 507 `writer_image_space_insufficient`.
+- anything else, or a record that does not read back exactly: 503 `writer_authority_unavailable`.
+
+A registration refusal creates no intent and releases the reservation once (review F1; agent decision 17). A claim request refusal sends no CAS, and the restored attempt is quarantined at `restored`.
+
+**Retention** (amendment 5). No record is ever rewritten or deleted on its own. The records leave with their epoch directory, under S6's terminal release. The module's doc and the runbook's `writer_image_attempt_exists` and `writer_authority_unavailable` rows say so.
+
+**Environment reads** (amendment 7). Seed-publish's decision 5 and the prepare-transfer verb above no longer say that no environment variable is read:
+- `azure::connect` reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, the platform's managed-identity endpoint;
+- a disposable writer's start reads `CONTAINER_APP_REPLICA_NAME` for its history.
+
+**S8-03's drift guard.** The provenance is observed after the base check, so `prepare_image`'s exits up to that check are still part 1's. S8's guard needs only part 1's re-derivation.
+
+**Tests:**
+- Unit tests (`image/history/tests.rs`, 11):
+  - `a_registration_and_its_claim_request_are_published_whole_and_read_back`;
+  - `a_record_is_never_replaced_or_reopened`;
+  - `a_record_that_does_not_read_back_exactly_refuses`;
+  - `the_reader_is_closed`: 15 invalid cases (16 on Unix, with a link), and an oversized record refused for its size;
+  - `an_absent_or_unreadable_history_is_never_an_empty_roster`;
+  - `a_record_is_bounded_before_it_is_written`;
+  - `every_field_of_a_record_is_checked`;
+  - `a_replica_name_is_recorded_verbatim_or_as_null`;
+  - `the_process_identity_names_this_process_of_this_boot`;
+  - `the_history_is_owner_only` (Unix);
+  - `a_registration_under_a_root_is_in_its_attempts_epoch`.
+- Flow tests (`disposable/tests.rs`):
+  - the layout test now lists `history/<nonce>.json` and `history-staging/`, and a claim request after the enrollment;
+  - `a_start_registers_its_history_after_its_reservation_and_before_its_intent`: every field, a failed restore's kept charge, and three registrations that cannot be published (one already there, a taken staging name, one that does not read back). Each creates no intent or attempt directory, and its reservation is released;
+  - `the_claim_request_is_published_before_the_one_claim_cas`: the authority's Put hook reads the history at the CAS;
+  - `a_claim_request_that_cannot_be_published_sends_no_claim`.
+
+Red (Windows, `ha-fault-barriers`, on `6fda11c6` with the module and the tests but not the wiring): the 4 flow tests failed, on `Missing("attempt history")` and on NotFound for the planted claim file. The module's unit tests passed.
+
+Green: the 4 flow tests and the module's 11 unit tests pass, with every other disposable test; the full lane is in the validation section below.
+
+### Mutants (C2c, Linux)
+
+Single-edit mutants on `3756cd66`, a scratch commit whose `src/` is identical to this change's (WSL Ubuntu 24.04, stable 1.99.1). Each ran in a fresh copy outside the checkout, with `--features "server ha-fault-barriers" --lib -- server::writer_authority::disposable server::writer_authority::image::history` (73 tests). All 22 are killed, including amendment 6's two: HM3 (the claim request after the CAS) and HM6 (a record not read back).
+
+| ID | Mutation | Killed by |
+|---|---|---|
+| HM1 | the history is registered after the intent | `flow::a_start_registers_its_history_after_its_reservation_and_before_its_intent` |
+| HM2 | no claim request is published | `flow::a_claim_request_that_cannot_be_published_sends_no_claim`, `flow::a_disposable_writer_restores_into_a_fresh_attempt_and_claims_it_once`, `flow::the_claim_request_is_published_before_the_one_claim_cas` |
+| HM3 | the claim request is published after the claim CAS | `flow::a_claim_request_that_cannot_be_published_sends_no_claim`, `flow::the_claim_request_is_published_before_the_one_claim_cas` |
+| HM4 | a claim request refusal is ignored (`let _ = …`) | `flow::a_claim_request_that_cannot_be_published_sends_no_claim` |
+| HM5 | a record is published by a replacing rename (`std::fs::rename`) | `flow::a_claim_request_that_cannot_be_published_sends_no_claim`, `flow::a_start_registers_its_history_after_its_reservation_and_before_its_intent`, `history::tests::a_record_is_never_replaced_or_reopened` |
+| HM6 | a record is not read back | `flow::a_claim_request_that_cannot_be_published_sends_no_claim`, `flow::a_start_registers_its_history_after_its_reservation_and_before_its_intent`, `history::tests::a_record_that_does_not_read_back_exactly_refuses` |
+| HM7 | the staging write truncates (`std::fs::write`, not create-new and owner-only) | `flow::a_start_registers_its_history_after_its_reservation_and_before_its_intent`, `history::tests::a_record_is_never_replaced_or_reopened`, `history::tests::the_history_is_owner_only` |
+| HM8 | an orphan claim request is accepted | `history::tests::the_reader_is_closed` |
+| HM9 | a claim request that differs from its registration is accepted | `history::tests::the_reader_is_closed` |
+| HM10 | an absent history is an empty roster | `history::tests::an_absent_or_unreadable_history_is_never_an_empty_roster` |
+| HM11 | an unknown entry is skipped | `history::tests::the_reader_is_closed` |
+| HM12 | a record not in this module's exact encoding is accepted | `history::tests::the_reader_is_closed` |
+| HM13a | a record of another epoch is accepted | `history::tests::an_absent_or_unreadable_history_is_never_an_empty_roster`, `history::tests::the_reader_is_closed` |
+| HM13b | a record of another lineage's directory is accepted | `history::tests::the_reader_is_closed` |
+| HM14 | the replica name is recorded unvalidated | `history::tests::a_replica_name_is_recorded_verbatim_or_as_null` |
+| HM15 | the stat line's pid is not cross-checked | `history::tests::the_process_identity_names_this_process_of_this_boot` |
+| HM16 | the context's incarnation is not bound to the attempt | `history::tests::every_field_of_a_record_is_checked` |
+| HM17 | the reader has no size bound | `history::tests::the_reader_is_closed` |
+| HM17b | the writer has no size bound | `history::tests::a_record_is_bounded_before_it_is_written`, `history::tests::a_registration_under_a_root_is_in_its_attempts_epoch` |
+| HM18 | a record is read through a link (`metadata`, not `symlink_metadata`) | `history::tests::the_reader_is_closed` |
+| HM19 | an unreadable `/proc` identity on Linux is `Unavailable` | `history::tests::the_process_identity_names_this_process_of_this_boot` |
+| HM20 | a failed registration keeps its reservation (no F1 release) | `flow::a_start_registers_its_history_after_its_reservation_and_before_its_intent` |
+
+**Agent decisions, for confirmation:**
+- 16. Each record is versioned by its schema string (`vlite.writer-image-history/1`, `vlite.writer-image-claim-request/1`), not by a separate `v: 1` field.
+- 17. A registration that fails is the same synchronous, pre-work case as F1's failed allocation, so it releases the reservation once.
+- 18. Each record is published through `history-staging/` with a rename that never replaces, so `history/` never holds a torn record and its listing is the roster.
+- 19. On Linux, a `/proc` identity that cannot be read refuses the start (503). It is never recorded as `Unavailable`, which is reserved for platforms without one.
+- 20. The provenance is observed after the base check, not before the authority read, so S8-03's guarded exits stay part 1's.
+- 21. `child` (`a-<nonce>`) is fixed before the allocation, so it is in the registration, not the claim request. `operation_id` is `start-<nonce>`, derived from the nonce, with no new flag or input (amendment 1).
+
+## Validation (C2c, merged head `c3efa273` with HA `8c422bb1`)
+
+The lane ran on WSL Ubuntu 24.04 with stable 1.99.1, as root (euid 0, umask 0022), on the committed tree, extracted and touched:
+- `cargo fmt --all -- --check`: 0.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: 0.
+- `cargo test --locked --features server --lib --no-fail-fast`: 3756 passed, 0 failed, 10 ignored.
+- `--features "server ha-fault-barriers" --lib -- server::writer_authority server::image_quarantine server::cloud_backup server::backup_policy`: 465 passed, 0 failed, 2 ignored. This includes the C2c flow tests and the module's 11 unit tests.
+- `--test server_writer_authority_cli`: 7 passed. `--test server_cli`: 36 passed, and 38 with barriers.
+- `authority_bootstrap_azurite` (barriers, a private Azurite 3.38.0, `--ignored --test-threads=1`), three runs: 2 passed each.
+- `ha_disposable_writer_azurite` (S7a's harness, barriers, `--ignored --test-threads=1`): 74 passed, 0 failed. Every start in it that claims went through the binary's history registration and claim request on Linux, including the `/proc` identity.
+- `python tests/api_reference.py`: OK, 952 items.
+- `python tests/graph_build_boundary.py`, in a clean detached worktree of `c3efa273`: 10 tests OK.
+- S8-03's guard, `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 584 checks pass on pwsh 7.6.10 and on Windows PowerShell 5.1.
+
+The mutants above ran on `3756cd66`, whose `src/` is identical to `03c34349`'s and `c3efa273`'s.
+
+## C2c review `5f67da02`: F1 to F3 (fix forward)
+
+Pool review `5f67da02` of `2bd4c4ea`. Coordinator ruling (2026-12-03): fix forward, test-first, in one commit on the S2 line. The commit is on HA `86ce6582` (batch 38), which contains `2bd4c4ea`.
+
+**F1 (Medium, reproduced): the reader followed directory links.** `read()` listed `epoch.join("history")` by path, so a link at `history/`, or at a directory above it, was followed. The review put a junction at `history/` that targets an empty directory, and `read` returned `Ok([])` while the registration was still retained. On Linux `read_dir` follows a symlink the same way. `read_record`'s `O_NOFOLLOW` guards only a record's own name.
+- Before anything is listed, the reader now walks from the root above `<fp>` through `<fp>`, the epoch directory and `history/`. A link or reparse point at any of them is `Invalid("attempt history path is linked")`. The root's own ancestors are trusted, as the root's validation trusts them (decision 11).
+- On Linux the walk is handle-relative. Each directory is opened `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` through `/proc/self/fd/<the directory above>/<name>`, which is the seed custody's pattern, so no name is resolved again after its check. `history/` is then listed, and its records opened, through its own handle (`/proc/self/fd/<history>`). There is no new `unsafe`.
+- Off Linux, where only test builds validate a root (decision 11), each directory's own metadata is checked with `symlink_metadata` and `reader::linked` before the history is listed by path. `reader::linked` is now `pub(super)`: it is the `0x400` reparse attribute on Windows, and a symlink everywhere. The race between that check and the listing is accepted there.
+- An absent directory is `Missing` only inside a directory that resolves. Otherwise it is `Unreadable`, so on Linux an absent `/proc` never reads as an absent history.
+
+**F2 (Low, wording): the claim request is write-ahead.** With a request, the CAS may have been sent. A request without a receipt is unresolved: it proves neither that the CAS was sent nor that it was not, so a consumer such as lane S corroborates with the authority and the attempt's receipt and never infers. This is reworded in history.rs (the module doc, `Registered`, `request_claim` and `read`), in disposable.rs's comment at the call, and in this document's frozen reader and C2c step 3.
+
+**F3 (Low, runbook).** HA-ACA.md's `writer_authority_unavailable` row now separates the two failures:
+- a registration failure comes before the intent;
+- an allocation failure comes before any restore work, but may leave the intent or a quarantined attempt directory, because `Attempt::allocate` writes the intent before the directory (section 9, steps 3 and 4).
+
+Either releases the restore reservation once.
+
+**Consumer note for lane V** (the review's "Consumer fit"). `read(epoch)` is one point-in-time listing of one accessible epoch. It is not a closed roster: a concurrent start may register after it, and an inaccessible volume's history cannot be read at all. The frozen reader now says so. Closure is producer 1's job, in the design note to the coordinator.
+
+**Tests** (`image/history/tests.rs`, now 12):
+- New: `a_linked_history_epoch_or_fingerprint_directory_is_never_read`. It uses symlinks on Unix and junctions on Windows, which need no privilege. Its cases:
+  - `history/` linked to an empty directory (the review's repro);
+  - `history/` linked to the retained records;
+  - the epoch directory, `<fp>` and the root, each moved aside and linked back under its own name.
+
+  After each link is removed, the same history reads whole again.
+- `an_absent_or_unreadable_history_is_never_an_empty_roster` gains the `Missing`/`Unreadable` rule: a root absent inside a directory that exists is `Missing`, and a root inside an absent directory is `Unreadable`.
+
+Red: the unfixed reader, with the new test, on Windows (junction) and on Linux (symlink):
+
+```text
+assertion `left == right` failed: a linked empty history
+  left: Ok([])
+ right: Err(Invalid("attempt history path is linked"))
+```
+
+Green: the history module's tests pass (10 on Windows, 12 on Linux).
+
+### Mutants (review `5f67da02` F1)
+
+Single-edit mutants of `history.rs`, each in a fresh copy outside the checkout, selector `--features server --lib -- server::writer_authority::image::history`. The Linux ones ran on WSL Ubuntu 24.04 with stable 1.99.1. The Windows ones exercise the non-Linux walk. All 6 are killed, and every log shows the copy being compiled.
+
+| ID | Platform | Mutation | Killed by |
+|---|---|---|---|
+| MF1-1 | Linux | the walk follows links: `O_NOFOLLOW` is dropped from the component open | `a_linked_history_epoch_or_fingerprint_directory_is_never_read`: "a linked empty history", `left: Ok([])`, the review's repro |
+| MF1-2 | Linux | the root is opened through a link (`File::open`) | `a_linked_history_epoch_or_fingerprint_directory_is_never_read` (the linked root) and `an_absent_or_unreadable_history_is_never_an_empty_roster` |
+| MF1-4 | Windows | the component check is dropped: the coordinator's "drop the component check", off Linux | `a_linked_history_epoch_or_fingerprint_directory_is_never_read` ("a linked empty history") and `an_absent_or_unreadable_history_is_never_an_empty_roster` |
+| MF1-5 | Windows | off Linux, `reader::linked` is not consulted | `a_linked_history_epoch_or_fingerprint_directory_is_never_read`, by classification only: the junction is then refused as `Unreadable`, because `is_dir` is false for it |
+| MF1-6 | Linux | an absent directory is `Missing` even where the directory above cannot be resolved | `an_absent_or_unreadable_history_is_never_an_empty_roster`: `Missing` for a root inside an absent directory |
+| MF1-6w | Windows | the same, off Linux | the same |
+
+**Agent decisions, for confirmation:**
+- 22. The walk starts at the root, so a linked root is refused too. This matches the root's own `O_NOFOLLOW` validation (decision 11).
+- 23. An absent directory is `Missing` only inside a directory that resolves. Otherwise it is `Unreadable`, so a NotFound from an unresolvable `/proc` is never evidence of an absent history.
+- 24. Off Linux, the walk checks and then lists by path, accepting the residual race there. Only test builds validate a root off Linux (decision 11).

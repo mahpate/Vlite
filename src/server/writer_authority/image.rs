@@ -10,9 +10,11 @@
 //! `docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s2-interface.md`.
 //!
 //! ```text
+//! <root>/<fp>/e-<E:020>/history/<nonce>.json     the registration, before the intent (C2c)
+//! <root>/<fp>/e-<E:020>/history/<nonce>.claim.json   the claim request, before the claim CAS
 //! <root>/<fp>/e-<E:020>/intents/a-<nonce>.json   the intent, before the directory
 //! <root>/<fp>/e-<E:020>/a-<nonce>/               this attempt, mode 0700
-//!     download/ database.vlite image.json receipt.json quarantine.json backup-state/
+//!     download/ database.vlite image.json receipt.json quarantine.json backup-state/ work/
 //! ```
 #![cfg_attr(
     any(
@@ -40,7 +42,9 @@ use super::super::{
 };
 
 pub(in crate::server) mod capacity;
+pub(in crate::server) mod history;
 pub(in crate::server) mod journal;
+pub(in crate::server) mod membership;
 mod root;
 #[cfg(test)]
 mod tests;

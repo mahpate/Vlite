@@ -40,6 +40,11 @@
 //! (`enable_writes`), so the successor can claim at E+1, and keeps custody
 //! through [`Guards::check_owner_after_transfer`], which also admits its
 //! write-enabled guard. No grant admits a transfer once writes are enabled.
+//!
+//! DD-009 E7 packet R: once a suffix owner is installed
+//! (`take_over_suffix`), only its fenced `handoff_suffix` enables writes;
+//! the generic `hold` and `enable_writes` refuse
+//! `lifecycle_guard_suffix_owned` (owner review R-F1).
 
 use super::*;
 use crate::server::authority::AuthorityStore;
@@ -66,6 +71,8 @@ pub(in crate::server) struct Guard {
     pub(in crate::server) tenant: String,
     pub(in crate::server) operation_id: String,
     pub(in crate::server) state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    suffix_owner: Option<control_state::ResourceOwner>,
 }
 
 /// Why a guard check refused.
@@ -148,7 +155,12 @@ impl Guards {
             Err(_) => return Err(Refusal::Unavailable),
         };
         let guard: Guard = serde_json::from_slice(&blob.bytes).map_err(|_| Refusal::Invalid)?;
-        if guard.schema != SCHEMA || !is_hex(&guard.tenant, 32) || !is_hex(&guard.operation_id, 32)
+        if guard.schema != SCHEMA
+            || !is_hex(&guard.tenant, 32)
+            || !is_hex(&guard.operation_id, 32)
+            || guard.suffix_owner.as_ref().is_some_and(|owner| {
+                !owner.follows(None) || owner.operation_id != guard.operation_id
+            })
         {
             return Err(Refusal::Invalid);
         }
@@ -436,6 +448,15 @@ impl Guards {
             None if to == State::Held => Cond::Create,
             None => return Err(not_held()),
             Some((guard, etag)) if guard.tenant == tenant && guard.operation_id == operation_id => {
+                // Owner review R-F1: these transitions are unfenced, so once a
+                // suffix owner is installed only its fenced handoff enables
+                // writes; the terminal release still ends the operation.
+                if guard.suffix_owner.is_some() && to != State::Released {
+                    return Err(conflict(
+                        "lifecycle_guard_suffix_owned",
+                        "a suffix owner holds this lifecycle guard; only its fenced handoff enables writes",
+                    ));
+                }
                 if guard.state == to {
                     return Ok(next);
                 }
@@ -480,6 +501,7 @@ fn guard(tenant: &str, operation_id: &str, state: State) -> Result<Guard, ApiErr
         tenant: tenant.to_owned(),
         operation_id: operation_id.to_owned(),
         state,
+        suffix_owner: None,
     })
 }
 

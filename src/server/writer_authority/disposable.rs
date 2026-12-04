@@ -43,6 +43,7 @@ use super::{
     image::{
         self, Attempt, AttemptRecord, BaseRef, Restored,
         capacity::{CapacityFile, Volume},
+        history,
         journal::WorkJournal,
     },
     mismatch, restore_error, restore_permitted,
@@ -109,13 +110,14 @@ fn release_restore(volume: &Volume, reservation: &Reservation) -> Evidence<()> {
     released
 }
 
-/// Pool review `852b99d6` F1 (coordinator ruling): a start whose allocation
-/// fails synchronously, after its reservation and before any restore work
-/// could start (no download directory, no permit), releases that exact
-/// reservation, once, and refuses with the allocation's own `error`. A
-/// release whose answer is lost is never retried; the refusal says so, and
-/// the ledger holds what that one release left. A crash, or a reserve whose
-/// answer was lost, keeps the charge (decision 24(j)).
+/// Pool review `852b99d6` F1 (coordinator ruling): a start whose history
+/// registration (C2c) or allocation fails synchronously, after its
+/// reservation and before any restore work could start (no download
+/// directory, no permit), releases that exact reservation, once, and refuses
+/// with the registration's or allocation's own `error`. A release whose
+/// answer is lost is never retried; the refusal says so, and the ledger holds
+/// what that one release left. A crash, or a reserve whose answer was lost,
+/// keeps the charge (decision 24(j)).
 fn release_unused(volume: &Volume, reservation: &Reservation, error: String) -> String {
     match release_restore(volume, reservation) {
         Ok(()) => error,
@@ -165,6 +167,9 @@ pub(super) struct PreparedImage {
     site: Site,
     lineage: u64,
     sequence: u64,
+    /// Slice C2c: the attempt's published registration, which its claim
+    /// request extends.
+    history: history::History,
     /// Taken once, by the claim.
     work: Option<WorkParts>,
     claimed: bool,
@@ -189,17 +194,21 @@ impl WriterAuthority {
     /// validates `root` (creating it if absent); refuses a capacity file that
     /// is not this binary's measured profile on the root's filesystem; opens
     /// the volume's capacity ledger (C1); reads the authority once and
-    /// refuses a record this writer cannot claim; plans the exact-base
+    /// refuses a record this writer cannot claim; observes this process's
+    /// identity, replica and binary (C2c); plans the exact-base
     /// restore from metadata and refuses a plan outside the capacity file's
     /// measured restore envelope. Only then does it draw the attempt's nonce,
     /// register its restore with the injection seam and announce it (test
     /// and fault-barrier builds; review G6), reserve the restore's measured
-    /// peak on the ledger, allocate the fresh attempt (intent, then
+    /// peak on the ledger, publish the attempt's registration in its epoch's
+    /// history (C2c), allocate the fresh attempt (intent, then
     /// directory; an existing one is `writer_image_attempt_exists`) and
-    /// restore the exact base into it through C's restore permit. A restored
-    /// attempt releases its whole reservation before it serves; a failed one
-    /// keeps it. Returns the restore report. One shot: a second call, or one
-    /// after [`Self::prepare_database`], is refused.
+    /// restore the exact base into it through C's restore permit. A
+    /// registration or allocation that fails releases the reservation once
+    /// (review F1). A restored attempt releases its whole reservation before
+    /// it serves; a failed restore keeps it. Returns the restore report. One
+    /// shot: a second call, or one after [`Self::prepare_database`], is
+    /// refused.
     #[doc(hidden)]
     pub fn prepare_image(&mut self, root: &Path) -> Result<Value, String> {
         if self.prepared.is_some() || self.image.is_some() {
@@ -252,6 +261,10 @@ impl WriterAuthority {
         if record.phase != Phase::Recovering || base.epoch >= record.epoch {
             return Err(mismatch("the base must precede the recovering epoch"));
         }
+        // Slice C2c: this process's identity, replica and binary, observed
+        // once, after the authority's checks and before the attempt's first
+        // effect (its nonce, announcement and reservation).
+        let provenance = history::Provenance::observe()?;
         // Decision 24: capacity admission precedes the attempt, from the
         // exact base's metadata (no pin, no payload) and the same
         // observation. Slice C: the plan must lie inside the capacity file's
@@ -309,6 +322,24 @@ impl WriterAuthority {
             measurement: Some(capacity.measurement()),
         };
         let reservation = reserve_restore(&volume, &context, &nonce, peak)?;
+        // Slice C2c: the attempt's registration, published in its epoch's
+        // history before its intent. Review F1: a registration or an
+        // allocation that fails synchronously, before any restore work,
+        // releases the reservation once.
+        let history = match history::History::register(
+            &root,
+            history::Registration::new(
+                planned.clone(),
+                context.clone(),
+                volume.id(),
+                &reservation,
+                &provenance,
+                now(),
+            ),
+        ) {
+            Ok(history) => history,
+            Err(error) => return Err(release_unused(&volume, &reservation, error)),
+        };
         let mut attempt = match Attempt::allocate(&root, planned, now()) {
             Ok(attempt) => attempt,
             Err(error) => return Err(release_unused(&volume, &reservation, error)),
@@ -353,6 +384,7 @@ impl WriterAuthority {
                     site,
                     lineage,
                     sequence: base.sequence,
+                    history,
                     work: Some(WorkParts {
                         context,
                         volume,
@@ -555,6 +587,11 @@ fn claim_steps(
     Guards::of(&store)
         .check_write_enable()
         .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
+    // Slice C2c: the claim request is published in the history before the
+    // one claim CAS. It is write-ahead: the CAS may have been sent, and a
+    // request without a receipt is unresolved, neither sent nor unsent (pool
+    // review 5f67da02 F2). A refusal sends no CAS.
+    image.history.request_claim(now())?;
     // The one claim: an unknown outcome is resolved by readback inside
     // `claim`, and any refusal is final for this attempt.
     let (claim, _) = store.claim(&image.observed, now()).map_err(describe)?;
