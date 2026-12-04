@@ -592,7 +592,7 @@ Agent decisions, for confirmation:
 1. The policy admission above (the coordinator confirmed it).
 2. `NOT_FROM_PANEL_ROUTES` is unchanged. Its scan reads only `tenant_provisioning.rs`, `tenant_provisioning/admin.rs` and `control_state.rs`, and the facade raises the three seed-publish codes in `seed/bootstrap.rs`. Listing them fails the test's own check. With the facade's snippet applied in a detached worktree at `f8e74e68`, `node --test tests/admin_tools.test.cjs` failed `codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES`, naming exactly the three codes. Their runbook rows, with `authority_identity_mismatch`'s, are in `docs/HA-ACA.md`.
 3. The receipt is printed whole, including the claim's full `writer_id` (it is in the facade's receipt schema). `authority show` prints only `writer_present`. The same receipt is in the staging directory.
-4. The CLI does not pre-validate installation and scope IDs. As for `init`, the authority record's validation refuses a malformed ID (`writer_authority_invalid`). The facade seeds before it reads the authority, so a malformed ID leaves a verified seed, which a corrected rerun reuses.
+4. The CLI does not pre-validate installation and scope IDs. As for `init`, the authority record's validation refuses a malformed ID (`writer_authority_invalid`). The facade seeds before it reads the authority, so a malformed ID leaves a verified seed, which a corrected rerun reuses. (Amended for the installation ID by the S7a finding 1 ruling, below: it is now checked first, against the archive runtime's format. The scope ID is unchanged.)
 5. No configuration comes from the environment, `VLITE_ENCRYPTION_KEY` included. The authority commands take explicit files only, and the seed is unencrypted by construction. (Corrected in C2c; S5 flagged that this said "no environment variable is read".) `azure::connect` still reads `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, the platform's managed-identity endpoint. Only a `managed_identity` target uses them, and without them it uses the VM metadata service.
 
 Red:
@@ -1504,3 +1504,103 @@ Single-edit mutants of `history.rs`, each in a fresh copy outside the checkout, 
 - 22. The walk starts at the root, so a linked root is refused too. This matches the root's own `O_NOFOLLOW` validation (decision 11).
 - 23. An absent directory is `Missing` only inside a directory that resolves. Otherwise it is `Unreadable`, so a NotFound from an unresolvable `/proc` is never evidence of an absent history.
 - 24. Off Linux, the walk checks and then lists by path, accepting the residual race there. Only test builds validate a root off Linux (decision 11).
+
+## The installation ID's early refusal (S7a finding 1, coordinator ruling)
+
+S7a found that only the archive runtime enforced its installation-ID format, and only late. `Runtime::seed_installation` refuses an ID that is not exactly 16 lowercase hexadecimal characters (409 `archive_policy_invalid`), but a disposable writer reaches it only after its claim. `authority init` and `seed-publish` accepted any ID the authority record allows. So a disposable record or seed could be created that no archive-backed writer could ever start.
+
+Under the ruling:
+- **One predicate.** `backup_policy::valid_installation` is now `pub(super)`, and its refusal text is the const `INVALID_INSTALLATION`, which `seed_installation` itself uses (`d69e4da6`, no behaviour change). Nothing copies either.
+- **`authority init --writer-profile disposable-v1`** refuses any other ID before it reads the target: `invalid_arguments: installation-id must be 16 lowercase hexadecimal characters; usage: …`. The value is never echoed. Legacy `init`, with or without `--writer-profile legacy`, keeps the general ID rule.
+- **A disposable writer's start** refuses a record that holds such an ID inside `check_profile`, for `DisposableV1` only.
+  - The refusal is `archive_policy_invalid: installation-id must be 16 lowercase hexadecimal characters`, the runtime's own code and text (409).
+  - The check runs after the one authority read and before the attempt's first effect, so nothing of the attempt is created and nothing is claimed.
+  - It sits in an existing pinned `?` exit of `prepare_image`, so S8-03's guard is unchanged: `s8-scenarios.test.ps1` on `d764bd59` passes 584 checks on pwsh and on Windows PowerShell 5.1.
+  - A legacy writer's `check_profile(record, None)` is unchanged (`d764bd59`).
+- **`seed-publish`** refuses such an ID before its approval is read or anything is connected or written. It lands on the WP-B1 branch, where the command now lives (`seed_publication.rs`): `5d2a0e7b`, on `3f1b6c29` (the same predicate change) and WP-B1's landing commit `60f0956b`.
+- **No claim CLI exists.** `prepare-transfer` (test and fault-barrier builds only) moves an existing record to its next epoch and claims nothing.
+
+Not changed:
+- `tenant_provisioning::establish_authority` also creates profiled records, but it has no production caller today. That file is not S2's.
+- The S8 evidence parsers' `installation-1` fixtures are parser-only and never reach a binary.
+
+Tests (red first):
+
+| Test | Red, before the checks (Windows) | Green |
+|---|---|---|
+| `server_writer_authority_cli::a_disposable_init_refuses_an_installation_id_its_archive_cannot_seed`: seven non-conforming IDs (including `""` and a never-echoed secret) refuse with the exact text; a conforming ID, and `installation` on legacy (default and explicit), reach the target | the disposable init reached the target: `"do-not-echo-this-secret": invalid_target: the authority target could not be read consistently` (7 passed, 1 failed) | 8/8 |
+| `flow::refusals_of_the_observation_register_nothing_and_write_nothing`, new case: a record with `installation` refuses `archive_policy_invalid`, after one authority read, with nothing written or reserved, and its text equals `Runtime::seed_installation`'s own refusal | the start went on to the restore: "a refused writer read the base set" | passes |
+| `seed_publication::tests::an_installation_id_no_archive_runtime_can_seed_refuses_before_connect` (WP-B1 branch): the same seven IDs, with and without the approval pair, refuse before the target is connected | the publication reached the target (10 passed, 1 failed) | passes; with `tenant_provisioning::seed`, 175/0 |
+
+Fixtures that gave a disposable record or seed a non-conforming ID now use `fedcba9876543210`:
+- `authority_init_writes_the_requested_profile_and_show_names_it`'s disposable init;
+- `a_restored_base_of_another_scope_is_refused_and_quarantined`'s other installation, so that start still reaches the restore;
+- the `Seeding` fixture of the seed-publish and seed→transfer→start tests, with the same edit on both branches;
+- the fresh-install base-missing case;
+- the CR-S5-S2b binary test's init;
+- `server_cli`'s seed-publish refusals (WP-B1 branch).
+
+Their legacy cases keep `installation`.
+
+Green on Windows (`server ha-fault-barriers`): the `server::writer_authority`, `tenant_provisioning`, `backup_policy`, `cloud_backup`, `image_quarantine`, `writer_admission` and `failover` selectors pass 1487/0/2.
+
+The commits were first written as `06da758b` and `68e02948` on the C2c head `2bd4c4ea`, and as `50247b04` on the earlier WP-B1 review head. They were rebased unchanged:
+- `d764bd59`'s code and test files are byte-identical to `68e02948`'s;
+- `5d2a0e7b`'s `seed_publication.rs`, its tests and `backup_policy.rs` are byte-identical to `50247b04`'s.
+
+The mutants and the Windows runs above ran on those pre-rebase trees.
+
+### Mutants (installation-ID refusal, Windows)
+
+Single-edit mutants, each in a fresh copy outside the checkout. Every log shows the copy being rebuilt. IM1, IM2 and IM4 to IM7 ran on `d29f448f`, whose `src/` is identical to `68e02948`'s. IM3 ran on `5e2b0b14`, whose `src/` equals `50247b04`'s except one `server_cli` fixture. All 7 are killed.
+
+| ID | Site | Mutation | Killed by |
+|---|---|---|---|
+| IM1 | `authority init` | the check is bypassed | `a_disposable_init_refuses_an_installation_id_its_archive_cannot_seed` (7 passed, 1 failed) |
+| IM4 | `authority init` | the check refuses legacy targets too | the same |
+| IM7 | `authority init` | the refusal has another text | the same |
+| IM2 | the start (`check_profile`) | the check is bypassed | `flow::refusals_of_the_observation_register_nothing_and_write_nothing` |
+| IM5 | the start (`check_profile`) | the check refuses legacy writers too | ten legacy writer authority tests, among them `fresh_authority_is_claimed_once_and_output_redacts_writer` and `claim_cas_conflict_does_not_retry` |
+| IM6 | the start (`check_profile`) | the refusal has another code | `flow::refusals_of_the_observation_register_nothing_and_write_nothing` |
+| IM3 | `seed-publish` | the check is bypassed | `seed_publication::tests::an_installation_id_no_archive_runtime_can_seed_refuses_before_connect` |
+
+## Validation (installation-ID refusal)
+
+The pre-rebase lane on `68e02948` ran on WSL Ubuntu 24.04 with stable 1.99.1, as root (euid 0, umask 0022):
+- `cargo fmt --all -- --check`: 0.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: 0.
+- `cargo test --locked --features server --lib --no-fail-fast`: 3756 passed, 0 failed, 10 ignored.
+- With `ha-fault-barriers`, the `writer_authority`, `image_quarantine`, `cloud_backup` and `backup_policy` selectors: 465 passed, 0 failed, 2 ignored.
+- `server_writer_authority_cli` 8/0; `server_cli` 36/0, and 38/0 with `ha-fault-barriers`.
+- On a private Azurite: `authority_bootstrap_azurite` 2/0; `ha_disposable_writer_azurite` 74/0.
+- `python tests/api_reference.py`: OK, 952 public API items.
+
+**The landing line.** HA moved to batch 42 (`d1245302`), which contains C2c F1–F3 (`4aeeb805`) and WP-B1's landing commit (`60f0956b`). The two halves are now one linear line on `d1245302`:
+- `91f13a75`: the shared predicate, first `d69e4da6`. The WP-B1 half's `3f1b6c29` had the same patch ID and is dropped.
+- `93a0cf25`: the `authority init` and start refusals, first `d764bd59`.
+- `ec70f5d7`: the record above, first `1e006735`.
+- `e5442081`: the seed-publish refusal, first `5d2a0e7b`, minus the `Seeding` fixture hunk that `93a0cf25` already carries.
+
+Every commit's patch ID equals its original's, except `e5442081`'s, as described. `e5442081`'s tree equals HA `d1245302` merged with `1e006735` and `5d2a0e7b`. Decision 25 still holds for where the code lives: the seed-publish refusal is in WP-B1's `seed_publication.rs`.
+
+Validation on WSL Ubuntu 24.04, stable 1.99.1, as root (umask 0022), with every file of the extracted tree touched:
+
+| Check | `1e006735` (the S2 half on `4aeeb805`) | `e5442081` (both halves on `d1245302`) |
+|---|---|---|
+| `cargo fmt --all -- --check` | 0 | 0 |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | 0 | 0 |
+| `--features server --lib` | 3777 passed, 0 failed, 10 ignored | 3893 passed, 0 failed, 13 ignored |
+| `--features "server ha-fault-barriers" --lib` | 468/0/2 (the `writer_authority`, `image_quarantine`, `cloud_backup` and `backup_policy` selectors) | 3897/0/13 (the whole library) |
+| `server_writer_authority_cli` | 8/0 | 8/0 |
+| `server_cli`, then with `ha-fault-barriers` | 36/0, 38/0 | 36/0, 38/0 |
+| `authority_bootstrap_azurite` (private Azurite 3.38.0) | 2/0 | 2/0 |
+| `ha_disposable_writer_azurite` (S7a's harness) | 77/0 | 80/0 |
+| `python tests/api_reference.py` | OK, 952 items | OK, 952 items |
+| `python tests/graph_build_boundary.py`, in a clean detached worktree on Windows | OK (and OK on `5d2a0e7b`) | OK |
+| S8-03's guard, on pwsh and Windows PowerShell 5.1 | 584 checks (on `d764bd59`) | 584 checks |
+
+On `e5442081`, the barrier run covers the whole library. So every test that batch 42 added (lanes R, K2 and V, and the membership scaffold) runs against the start-side refusal, and none of them builds a disposable record with a non-conforming ID. A lane on `5d2a0e7b` alone was stopped at its start, because `e5442081`'s lane supersedes it.
+
+Agent decisions, for confirmation:
+- 25. The ruling's seed-publish site is implemented on the WP-B1 branch, not on the pre-WP-B1 command. This avoids a conflict between the two branches. Both carry the same `backup_policy.rs` change, which merges cleanly.
+- 26. Fixtures whose disposable records or inits used non-conforming IDs now use 16-hex IDs. Their legacy cases keep `installation`, which proves the legacy rule unchanged.

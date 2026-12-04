@@ -91,6 +91,12 @@ pub(super) fn command(
     };
     let target = PathBuf::from(required("--target-file")?);
     let installation = utf8("--installation-id", required("--installation-id")?)?;
+    // S7a finding 1 (coordinator ruling): the seed's installation ID must be
+    // one its disposable writers' archive runtime can seed. Refused before
+    // the target is read, the approval written or anything seeded.
+    if !backup_policy::valid_installation(&installation) {
+        return Err(usage(backup_policy::INVALID_INSTALLATION));
+    }
     let scope = utf8("--scope-id", required("--scope-id")?)?;
     let policy = PathBuf::from(required("--archive-policy-file")?);
     let staging = PathBuf::from(required("--staging-dir")?);

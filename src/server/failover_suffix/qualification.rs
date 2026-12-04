@@ -25,14 +25,17 @@
 //!   - It takes B's [`VerifiedCampaignC4`] for that invocation's stage:
 //!     B's per-call verification of the C4 packets (decision 35(e)).
 //!
-//! Item 0 scaffold (`dd009-e7-scope.md`): every function refuses
-//! `qualification_missing` until packet G implements it.
+//! Missing trusted readers or accepted evidence refuse `qualification_missing`.
 #![allow(dead_code)]
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 use crate::server::{
-    ApiError, cloud_backup::ObjectStore, tenant_provisioning::no_reader_sources::VerifiedCampaignC4,
+    ApiError,
+    cloud_backup::{Cond, ObjectStore, StoreError, is_sha256, sha_hex},
+    tenant_provisioning::no_reader_sources::{C4Stage, VerifiedCampaignC4},
+    writer_authority::image::capacity::CapacityFile,
 };
 
 /// A closed literal: a one-value type that parses only from `$value`.
@@ -385,18 +388,64 @@ pub(in crate::server) struct Runtime {
 }
 
 /// What G reads live on every invocation (section 6.3), besides B's C4.
-/// Provisional: G finalizes it, and lane I supplies the production
-/// readers. Each reader reports what it observes now, and an error or
+/// Finalized by G; lane I supplies the production readers.
+/// Each reader reports what it observes now, and an error or
 /// anything unreadable refuses.
 pub(in crate::server) trait LiveBindings {
-    /// The running writer's image digest, binary SHA-256 and platform.
+    /// The running writer's image digest, freshly hashed executable and
+    /// observed platform, never record-selected or cached qualification.
     fn runtime(&self) -> Result<Runtime, ApiError>;
     /// The successor's admitted capacity file, exactly (S2's evidence).
     fn capacity_file(&self) -> Result<Vec<u8>, ApiError>;
-    /// `artifact`'s exact retained bytes, from the protected evidence store.
+    /// `artifact`'s exact retained bytes, from the protected evidence store,
+    /// after authenticating its current native retention revision and publisher.
     fn artifact(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, ApiError>;
     /// The trusted clock, in Unix milliseconds.
     fn now_unix_ms(&self) -> Result<u64, ApiError>;
+    /// Resolve deployment/seed/operation context, never candidate-selected context.
+    fn trusted_binding(&self) -> Result<CampaignBinding, ApiError>;
+    /// The protected operations store and root resolved from trusted context.
+    fn operations_store(&self) -> Result<(&dyn ObjectStore, &str), ApiError>;
+    /// Verify current protected create-only publisher/retention provenance for
+    /// these exact acceptance bytes and native revision, including revocation.
+    fn acceptance_provenance(
+        &self,
+        binding: &CampaignBinding,
+        name: &str,
+        bytes: &[u8],
+        revision: &str,
+    ) -> Result<(), ApiError>;
+    /// Check the independently committed policy, actual authenticated identity,
+    /// exact verb/campaign authorization, current campaign status and revocation.
+    fn authorize(
+        &self,
+        candidate: &D9Candidate,
+        acceptor: &AuthenticatedAcceptor,
+    ) -> Result<(), ApiError>;
+    /// Re-resolve the existing archive target semantic digest from retained
+    /// target bytes. Qualification must not invent a target digest algorithm.
+    fn verify_target(&self, candidate: &D9Candidate) -> Result<(), ApiError>;
+    /// Resolve an accepted typed S2 C, S3 B2 or CR-S4-1 capability, including
+    /// deployed build/platform/profile/branch and protected approval provenance.
+    fn verify_prerequisite(
+        &self,
+        binding: &CampaignBinding,
+        prerequisite: &Prerequisite,
+    ) -> Result<(), ApiError>;
+    /// Check the accepted measurement, approved record/envelope/arithmetic and
+    /// fresh real-volume capacity sample, not merely a syntactically valid file.
+    fn verify_capacity(
+        &self,
+        candidate: &D9Candidate,
+        capacity: &CapacityFile,
+    ) -> Result<(), ApiError>;
+    /// Verify actual CI run/job/attempt/workflow provenance, complete required
+    /// process/isolation case membership and exact deployed artifact. A fixture,
+    /// authored report, log phrase or counts alone cannot satisfy this reader.
+    fn verify_s7(&self, binding: &CampaignBinding, s7: &S7Evidence) -> Result<(), ApiError>;
+    /// Invoke WP-B1's existing verifier on its authentic seed-origin chain;
+    /// verify its original semantic approval digest, not a new raw-byte binder.
+    fn verify_wp_b1(&self, candidate: &D9Candidate) -> Result<(), ApiError>;
 }
 
 /// G's verified qualification for one invocation. Opaque: no public field,
@@ -418,9 +467,7 @@ fn missing(what: &str) -> ApiError {
     ApiError::new(
         axum::http::StatusCode::CONFLICT,
         "qualification_missing",
-        format!(
-            "DD-009 E7 packet G: the D9 {what} is not implemented yet, so the steps after T do not run"
-        ),
+        format!("DD-009 E7 packet G: D9 {what}; qualification refused before suffix effects"),
     )
 }
 
@@ -429,10 +476,28 @@ fn missing(what: &str) -> ApiError {
 /// campaign domain, the exact RG, the run, the installation, scope, tenant
 /// and lineage, and the authority and operation roots. It excludes the
 /// candidate, evidence and build hashes, so contradictory candidates
-/// collide. Refuses until G implements it.
+/// collide.
 pub(in crate::server) fn acceptance_key(binding: &CampaignBinding) -> Result<String, ApiError> {
-    let _ = binding;
-    Err(missing("acceptance key"))
+    check_binding(binding)?;
+    let scope = &binding.scope;
+    let authority = canonical(&scope.authority)?;
+    let operations = canonical(&scope.operations)?;
+    let fields = [
+        b"vlite.dd009-d9-acceptance-key/1".as_slice(),
+        b"s8-campaign",
+        binding.resource_group_id.as_bytes(),
+        binding.run_id.as_bytes(),
+        scope.installation_id.as_bytes(),
+        scope.scope_id.as_bytes(),
+        scope.tenant_id.as_bytes(),
+        scope.lineage.as_bytes(),
+        &authority,
+        &operations,
+    ];
+    Ok(format!(
+        "dd009-d9/acceptances/{}.json",
+        framed_hash(&fields)
+    ))
 }
 
 /// G's create-only publication (section 6.2, frozen by item 0), the body
@@ -446,7 +511,6 @@ pub(in crate::server) fn acceptance_key(binding: &CampaignBinding) -> Result<Str
 /// - An existing acceptance is adopted only for the same candidate and
 ///   acceptor, after the fresh checks, with its original bytes.
 ///
-/// Refuses until G implements it.
 pub(in crate::server) fn publish_acceptance(
     store: &dyn ObjectStore,
     operation_root: &str,
@@ -455,20 +519,117 @@ pub(in crate::server) fn publish_acceptance(
     c4: &VerifiedCampaignC4,
     live: &dyn LiveBindings,
 ) -> Result<D9Acceptance, ApiError> {
-    let _ = (store, operation_root, candidate, acceptor, c4, live);
-    Err(missing("acceptance publication"))
+    check_root(operation_root, &candidate.binding)?;
+    if !matches!(c4.stage(), C4Stage::SeedPreflight { .. }) {
+        return Err(missing("publication requires seed-preflight C4"));
+    }
+    check_candidate(candidate, acceptor, c4, live)?;
+    let key = store_key(operation_root, &acceptance_key(&candidate.binding)?);
+    let accepted = match store.get(&key, MAX_RECORD_BYTES) {
+        Ok(_) => read_acceptance(store, operation_root, &candidate.binding)?,
+        Err(StoreError::NotFound) => {
+            let now = live.now_unix_ms()?;
+            let digest = candidate_digest(candidate)?;
+            let receipt = PublicationVerification {
+                schema: "vlite.dd009-d9-publication-verification/1".into(),
+                candidate_digest: digest.clone(),
+                acceptor: Acceptor {
+                    principal: acceptor.principal.clone(),
+                    authentication_kind: acceptor.authentication_kind.clone(),
+                    authorization_policy: candidate.acceptor_policy.clone(),
+                },
+                checked_at_unix_ms: now,
+                c4_live_digest: c4.live_digest().clone(),
+                stage: c4.stage().clone(),
+            };
+            let receipt_bytes = canonical(&receipt)?;
+            let publication_verification = retain_receipt(store, operation_root, &receipt_bytes)?;
+            let proposed = D9Acceptance {
+                schema: AcceptanceSchema::Only,
+                candidate: candidate.clone(),
+                candidate_digest: digest,
+                acceptor: receipt.acceptor,
+                accepted_at_unix_ms: now,
+                verifier_protocol: VerifierProtocol::Only,
+                publication_verification,
+            };
+            // Mutable guards are checked again after receipt persistence, before
+            // the acceptance's conditional create and again before returning.
+            check_candidate(candidate, acceptor, c4, live)?;
+            match store.put(&key, &canonical(&proposed)?, Cond::Create) {
+                Ok(_) | Err(StoreError::Conflict) | Err(StoreError::Unknown(_)) => {}
+                Err(error) => return Err(store_error("acceptance create", error)),
+            }
+            read_acceptance(store, operation_root, &candidate.binding)?
+        }
+        Err(error) => return Err(store_error("acceptance lookup", error)),
+    };
+    if accepted.candidate != *candidate
+        || accepted.acceptor.principal != acceptor.principal
+        || accepted.acceptor.authentication_kind != acceptor.authentication_kind
+    {
+        return Err(missing(
+            "acceptance conflicts with the original candidate or acceptor",
+        ));
+    }
+    verify(
+        &accepted,
+        &Invocation {
+            binding: &live.trusted_binding()?,
+        },
+        c4,
+        live,
+    )?;
+    Ok(accepted)
 }
 
 /// G's exact read-back (frozen by item 0): the acceptance stored under
 /// `binding`'s key in `operation_root`, verified byte for byte, with its
-/// publisher and retention provenance. Refuses until G implements it.
+/// publication receipt. The trusted live reader additionally authenticates
+/// publisher/retention provenance before this record can qualify an invocation.
 pub(in crate::server) fn read_acceptance(
     store: &dyn ObjectStore,
     operation_root: &str,
     binding: &CampaignBinding,
 ) -> Result<D9Acceptance, ApiError> {
-    let _ = (store, operation_root, binding);
-    Err(missing("acceptance read-back"))
+    check_root(operation_root, binding)?;
+    let key = store_key(operation_root, &acceptance_key(binding)?);
+    let blob = store
+        .get(&key, MAX_RECORD_BYTES)
+        .map_err(|error| store_error("acceptance read-back", error))?;
+    if blob.etag.is_empty() {
+        return Err(missing("acceptance has no native revision"));
+    }
+    let accepted: D9Acceptance = decode(&blob.bytes)?;
+    if accepted.candidate.binding != *binding
+        || accepted.candidate_digest != candidate_digest(&accepted.candidate)?
+        || accepted.acceptor.authorization_policy != accepted.candidate.acceptor_policy
+    {
+        return Err(missing("acceptance binding or candidate digest changed"));
+    }
+    let reference = &accepted.publication_verification;
+    check_artifact_ref(reference)?;
+    let receipt_blob = store
+        .get(
+            &store_key(operation_root, &format!("dd009-d9/{}", reference.name)),
+            MAX_RECORD_BYTES,
+        )
+        .map_err(|error| store_error("publication receipt read-back", error))?;
+    check_artifact_bytes(reference, &receipt_blob.bytes)?;
+    if receipt_blob.etag != reference.retention_revision {
+        return Err(missing("publication receipt revision changed"));
+    }
+    let receipt: PublicationVerification = decode(&receipt_blob.bytes)?;
+    if receipt.schema != "vlite.dd009-d9-publication-verification/1"
+        || receipt.candidate_digest != accepted.candidate_digest
+        || receipt.acceptor != accepted.acceptor
+        || receipt.checked_at_unix_ms != accepted.accepted_at_unix_ms
+        || !matches!(receipt.stage, C4Stage::SeedPreflight { .. })
+    {
+        return Err(missing("publication receipt does not match acceptance"));
+    }
+    check_tagged(&receipt.c4_live_digest, "vlite.s8-c4-live/1")?;
+    Ok(accepted)
 }
 
 /// G's verifier (frozen by item 0). It runs section 6.3's checks on every
@@ -479,15 +640,457 @@ pub(in crate::server) fn read_acceptance(
 /// - everything `live` observes now: runtime, capacity, artifacts and
 ///   expiry.
 ///
-/// Refuses `qualification_missing` until G implements it.
 pub(in crate::server) fn verify(
     acceptance: &D9Acceptance,
     invocation: &Invocation<'_>,
     c4: &VerifiedCampaignC4,
     live: &dyn LiveBindings,
 ) -> Result<VerifiedSuffixQualification, ApiError> {
-    let _ = (acceptance, invocation, c4, live);
-    Err(missing("qualification verifier"))
+    if acceptance.candidate.binding != *invocation.binding
+        || live.trusted_binding()? != *invocation.binding
+    {
+        return Err(missing(
+            "invocation differs from trusted scope, target or build",
+        ));
+    }
+    let (store, root) = live.operations_store()?;
+    let stored = read_acceptance(store, root, invocation.binding)?;
+    if stored != *acceptance {
+        return Err(missing(
+            "acceptance was not read back from the trusted operations store",
+        ));
+    }
+    let key = store_key(root, &acceptance_key(invocation.binding)?);
+    let blob = store
+        .get(&key, MAX_RECORD_BYTES)
+        .map_err(|error| store_error("acceptance provenance read-back", error))?;
+    if blob.bytes != canonical(acceptance)? || blob.etag.is_empty() {
+        return Err(missing("acceptance changed during read-back"));
+    }
+    live.acceptance_provenance(invocation.binding, &key, &blob.bytes, &blob.etag)?;
+    let acceptor = AuthenticatedAcceptor {
+        principal: acceptance.acceptor.principal.clone(),
+        authentication_kind: acceptance.acceptor.authentication_kind.clone(),
+    };
+    let capacity = check_candidate(&acceptance.candidate, &acceptor, c4, live)?;
+    let candidate = &acceptance.candidate;
+    if acceptance.accepted_at_unix_ms < candidate.valid_from_unix_ms
+        || acceptance.accepted_at_unix_ms >= candidate.expires_unix_ms
+        || acceptance.accepted_at_unix_ms > live.now_unix_ms()?
+    {
+        return Err(missing(
+            "acceptance timestamp is outside its validity interval",
+        ));
+    }
+    Ok(VerifiedSuffixQualification {
+        measurement_profile: capacity.measurement_profile_id,
+    })
+}
+
+const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
+const S8_RG: &str =
+    "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourcegroups/vlite-ha-test-20261126";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationVerification {
+    schema: String,
+    candidate_digest: TaggedDigest,
+    acceptor: Acceptor,
+    checked_at_unix_ms: u64,
+    c4_live_digest: TaggedDigest,
+    stage: C4Stage,
+}
+
+fn framed_hash(fields: &[&[u8]]) -> String {
+    let mut hash = Sha256::new();
+    for field in fields {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field);
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
+    // This profile permits only printable ASCII strings and safe unsigned
+    // integers. Sorted serde_json maps therefore have JCS key/number ordering.
+    fn restricted(value: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(s) => s.len() <= 4096 && s.bytes().all(|b| (0x20..=0x7e).contains(&b)),
+            Value::Number(n) => n.as_u64().is_some_and(|n| n <= MAX_SAFE_UINT),
+            Value::Array(values) => values.iter().all(restricted),
+            Value::Object(values) => values.iter().all(|(k, v)| k.is_ascii() && restricted(v)),
+            _ => false,
+        }
+    }
+    let value = serde_json::to_value(value).map_err(|_| missing("record encoding failed"))?;
+    if !restricted(&value) {
+        return Err(missing(
+            "record is outside the restricted canonical profile",
+        ));
+    }
+    let bytes = serde_json::to_vec(&value).map_err(|_| missing("record encoding failed"))?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(missing("record exceeds the bounded size"));
+    }
+    Ok(bytes)
+}
+
+fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, ApiError> {
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(missing("record exceeds the bounded size"));
+    }
+    let value: T = serde_json::from_slice(bytes).map_err(|_| missing("record is malformed"))?;
+    if canonical(&value)? != bytes {
+        return Err(missing("record is not canonical"));
+    }
+    Ok(value)
+}
+
+fn candidate_digest(candidate: &D9Candidate) -> Result<TaggedDigest, ApiError> {
+    Ok(TaggedDigest {
+        algorithm: "sha256".into(),
+        domain: "vlite.dd009-d9-candidate/1".into(),
+        value: framed_hash(&[b"vlite.dd009-d9-candidate/1", &canonical(candidate)?]),
+    })
+}
+
+fn check_binding(binding: &CampaignBinding) -> Result<(), ApiError> {
+    canonical(binding)?;
+    let scope = &binding.scope;
+    if binding.resource_group_id != S8_RG
+        || binding.subscription_id != "82506e98-9fdb-41f5-ab67-031005041a26"
+        || !hex(&binding.run_id, 12)
+        || !hex(&scope.tenant_id, 32)
+        || !hex(&scope.lineage, 16)
+        || !uuid(&binding.directory_id)
+        || [
+            scope.installation_id.as_str(),
+            &scope.scope_id,
+            &scope.tenant_id,
+            &scope.lineage,
+            &binding.directory_id,
+        ]
+        .iter()
+        .any(|s| s.is_empty())
+    {
+        return Err(missing(
+            "unsupported domain, resource group or incomplete campaign scope",
+        ));
+    }
+    let principals = &binding.principals;
+    for principal in [
+        &principals.drv.principal,
+        &principals.gw.principal,
+        &principals.w0.principal,
+        &principals.run,
+    ] {
+        if principal.directory_id != binding.directory_id || !uuid(&principal.object_id) {
+            return Err(missing("principal is outside the campaign directory"));
+        }
+    }
+    for workload in [&principals.drv, &principals.gw, &principals.w0] {
+        if !uuid(&workload.client_id)
+            || !arm_child(
+                &workload.resource_id,
+                "microsoft.managedidentity/userassignedidentities",
+            )
+        {
+            return Err(missing("invalid workload identity binding"));
+        }
+    }
+    for store in [&scope.authority, &scope.operations, &binding.archive] {
+        if !trusted_store(store) {
+            return Err(missing("invalid trusted store scope"));
+        }
+    }
+    Ok(())
+}
+
+/// Amendment 2's resolved form for this domain (`campaign_binding::scope_of`
+/// over a managed-identity target): a storage account name, its default
+/// public endpoint (a managed-identity target names no other), a container
+/// name and a byte-exact root ending in `/`.
+fn trusted_store(store: &TrustedStoreScope) -> bool {
+    let account = store.account.as_str();
+    let container = store.container.as_str();
+    (3..=24).contains(&account.len())
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && store.endpoint == format!("https://{account}.blob.core.windows.net")
+        && (3..=63).contains(&container.len())
+        && container
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !container.starts_with('-')
+        && store.prefix.ends_with('/')
+        && !store.prefix.starts_with('/')
+        && !store.prefix.contains('\\')
+        && !store
+            .prefix
+            .split('/')
+            .any(|part| matches!(part, "." | ".."))
+}
+
+fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
+}
+
+fn arm_child(value: &str, provider_and_type: &str) -> bool {
+    let prefix = format!("{S8_RG}/providers/{provider_and_type}/");
+    value.strip_prefix(&prefix).is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    })
+}
+
+fn hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn check_tagged(digest: &TaggedDigest, domain: &str) -> Result<(), ApiError> {
+    if digest.algorithm != "sha256" || digest.domain != domain || !is_sha256(&digest.value) {
+        return Err(missing("invalid labelled evidence digest"));
+    }
+    Ok(())
+}
+
+fn check_artifact_ref(reference: &ArtifactRef) -> Result<(), ApiError> {
+    if !is_sha256(&reference.raw_sha256)
+        || reference.name != format!("objects/{}", reference.raw_sha256)
+        || reference.byte_length == 0
+        || reference.byte_length > MAX_RECORD_BYTES
+        || reference.retention_revision.is_empty()
+        || reference.media_type.is_empty()
+    {
+        return Err(missing("invalid protected artifact reference"));
+    }
+    Ok(())
+}
+
+fn check_artifact_bytes(reference: &ArtifactRef, bytes: &[u8]) -> Result<(), ApiError> {
+    check_artifact_ref(reference)?;
+    if bytes.len() as u64 != reference.byte_length || sha_hex(bytes) != reference.raw_sha256 {
+        return Err(missing("retained artifact bytes or digest changed"));
+    }
+    Ok(())
+}
+
+fn check_candidate(
+    candidate: &D9Candidate,
+    acceptor: &AuthenticatedAcceptor,
+    c4: &VerifiedCampaignC4,
+    live: &dyn LiveBindings,
+) -> Result<CapacityFile, ApiError> {
+    check_binding(&candidate.binding)?;
+    canonical(candidate)?;
+    let binding = &candidate.binding;
+    let now = live.now_unix_ms()?;
+    if live.trusted_binding()? != *binding
+        || candidate.valid_from_unix_ms > now
+        || now >= candidate.expires_unix_ms
+        || candidate.valid_from_unix_ms >= candidate.expires_unix_ms
+        || candidate.archive_target_digest != binding.archive_target_digest
+        || !is_sha256(&candidate.archive_target_digest.value)
+        || !hex(&binding.candidate_commit, 40)
+        || !hex(&binding.harness_commit, 40)
+        || !is_sha256(&binding.tool_sha256)
+        || !is_sha256(&binding.binary_sha256)
+        || !binding
+            .image_digest
+            .strip_prefix("sha256:")
+            .is_some_and(is_sha256)
+        || binding.platform.os.is_empty()
+        || binding.platform.architecture.is_empty()
+        || binding.platform.filesystem.is_empty()
+        || acceptor.principal != binding.principals.drv.principal
+        || acceptor.authentication_kind != "entra-managed-identity"
+    {
+        return Err(missing(
+            "campaign, validity, target, build or acceptor mismatch",
+        ));
+    }
+    live.authorize(candidate, acceptor)?;
+    let runtime = live.runtime()?;
+    if runtime.binary_sha256 != binding.binary_sha256
+        || runtime.image_digest != binding.image_digest
+        || runtime.platform != binding.platform
+    {
+        return Err(missing("running binary, image or platform changed"));
+    }
+    check_tagged(&candidate.c4.foundation_digest, "vlite.s8-c4-foundation/1")?;
+    check_tagged(&candidate.c4.binding_digest, "vlite.s8-c4-binding/1")?;
+    check_tagged(c4.live_digest(), "vlite.s8-c4-live/1")?;
+    if c4.foundation_digest() != &candidate.c4.foundation_digest
+        || c4.binding_digest() != &candidate.c4.binding_digest
+        || c4.seed_authorization() != &candidate.wp_b1.artifact
+    {
+        return Err(missing("C4 foundation, campaign or WP-B1 binding mismatch"));
+    }
+    if candidate
+        .wp_b1
+        .semantic_digest
+        .as_ref()
+        .is_none_or(|d| d.protocol != "vlite.wp-b1-approval/1" || !is_sha256(&d.value))
+    {
+        return Err(missing("WP-B1 approval digest missing"));
+    }
+    let mut artifacts = vec![
+        &binding.phase1_plan,
+        &binding.phase2_plan,
+        &binding.principals.drv.incarnation,
+        &binding.principals.gw.incarnation,
+        &binding.principals.w0.incarnation,
+        &candidate.archive_target,
+        &candidate.capacity.file,
+        &candidate.capacity.measurement,
+        &candidate.capacity.approved_record,
+        &candidate.s7.retained_result,
+        &candidate.wp_b1.artifact,
+        &candidate.c4.foundation,
+        &candidate.c4.producer_policy_approval,
+        &candidate.acceptor_policy,
+    ];
+    for prerequisite in &candidate.prerequisites {
+        artifacts.push(&prerequisite.evidence.artifact);
+    }
+    for artifact in artifacts {
+        check_artifact_ref(artifact)?;
+        check_artifact_bytes(artifact, &live.artifact(artifact)?)?;
+    }
+    live.verify_target(candidate)?;
+    let capacity_bytes = live.capacity_file()?;
+    check_artifact_bytes(&candidate.capacity.file, &capacity_bytes)?;
+    let capacity = CapacityFile::parse(&capacity_bytes)
+        .map_err(|reason| missing(&format!("capacity parse failed: {reason}")))?;
+    if capacity.measurement_sha256 != candidate.capacity.measurement.raw_sha256
+        || capacity.platform.binary_sha256 != runtime.binary_sha256
+        || capacity.platform.os != runtime.platform.os
+        || capacity.platform.architecture != runtime.platform.architecture
+        || capacity.platform.filesystem != runtime.platform.filesystem
+    {
+        return Err(missing("capacity measurement, binary or platform mismatch"));
+    }
+    live.verify_capacity(candidate, &capacity)?;
+    let s7 = &candidate.s7;
+    if s7.counts.expected == 0
+        || s7.counts.expected != s7.counts.passed
+        || s7.counts.failed != 0
+        || s7.counts.ignored != 0
+        || s7.implementation_commit != binding.candidate_commit
+        || !hex(&s7.workflow_commit, 40)
+        || s7.ci_run_id == 0
+        || s7.run_attempt == 0
+        || s7.job_id == 0
+        || s7.job_name.is_empty()
+        || !is_sha256(&s7.required_cases_sha256)
+    {
+        return Err(missing(
+            "S7 process evidence is incomplete or for another build",
+        ));
+    }
+    live.verify_s7(binding, s7)?;
+    for (prerequisite, kind) in candidate.prerequisites.iter().zip([
+        PrerequisiteKind::S2C,
+        PrerequisiteKind::S3B2,
+        PrerequisiteKind::CrS41,
+    ]) {
+        if prerequisite.kind != kind
+            || prerequisite.implementation_commit != binding.candidate_commit
+            || prerequisite.protocol.is_empty()
+            || prerequisite
+                .evidence
+                .semantic_digest
+                .as_ref()
+                .is_some_and(|d| d.protocol.is_empty() || !is_sha256(&d.value))
+        {
+            return Err(missing(
+                "accepted prerequisite kind, implementation or digest mismatch",
+            ));
+        }
+        live.verify_prerequisite(binding, prerequisite)?;
+    }
+    live.verify_wp_b1(candidate)?;
+    // The source adapters must bracket their mutable inventories themselves.
+    // Recheck common guards after collecting all dependencies as well.
+    live.authorize(candidate, acceptor)?;
+    if live.trusted_binding()? != *binding
+        || live.runtime()? != runtime
+        || live.now_unix_ms()? >= candidate.expires_unix_ms
+        || live.capacity_file()? != capacity_bytes
+    {
+        return Err(missing("live bindings changed during qualification"));
+    }
+    Ok(capacity)
+}
+
+fn check_root(root: &str, binding: &CampaignBinding) -> Result<(), ApiError> {
+    if root.is_empty() || root != binding.scope.operations.prefix {
+        return Err(missing(
+            "operations root differs from trusted campaign scope",
+        ));
+    }
+    Ok(())
+}
+
+fn store_key(root: &str, key: &str) -> String {
+    if root.ends_with('/') {
+        format!("{root}{key}")
+    } else {
+        format!("{root}/{key}")
+    }
+}
+
+fn store_error(action: &str, error: StoreError) -> ApiError {
+    missing(&format!("{action} failed: {error:?}"))
+}
+
+fn create_exact(store: &dyn ObjectStore, key: &str, bytes: &[u8]) -> Result<String, ApiError> {
+    match store.put(key, bytes, Cond::Create) {
+        Ok(_) | Err(StoreError::Conflict) | Err(StoreError::Unknown(_)) => {}
+        Err(error) => return Err(store_error("conditional create", error)),
+    }
+    let blob = store
+        .get(key, MAX_RECORD_BYTES)
+        .map_err(|error| store_error("conditional create read-back", error))?;
+    if blob.bytes != bytes || blob.etag.is_empty() {
+        return Err(missing(
+            "conditional create conflicts or read-back is uncertain",
+        ));
+    }
+    Ok(blob.etag)
+}
+
+fn retain_receipt(
+    store: &dyn ObjectStore,
+    root: &str,
+    bytes: &[u8],
+) -> Result<ArtifactRef, ApiError> {
+    let digest = sha_hex(bytes);
+    let name = format!("objects/{digest}");
+    let revision = create_exact(store, &store_key(root, &format!("dd009-d9/{name}")), bytes)?;
+    Ok(ArtifactRef {
+        name,
+        raw_sha256: digest,
+        byte_length: bytes.len() as u64,
+        media_type: "application/json".into(),
+        retention_revision: revision,
+    })
 }
 
 #[cfg(test)]

@@ -860,12 +860,19 @@ fn read_document(dir: &FilePath) -> std::io::Result<Option<Document>> {
     Ok(Some(document))
 }
 
-fn valid_installation(id: &str) -> bool {
+/// The archive runtime's installation ID: exactly 16 lowercase hexadecimal
+/// characters. A disposable writer's `init` and start refuse any other
+/// earlier, with [`INVALID_INSTALLATION`] (S7a finding 1).
+pub(super) fn valid_installation(id: &str) -> bool {
     id.len() == 16
         && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+
+/// The refusal of an installation ID that [`valid_installation`] rejects.
+pub(super) const INVALID_INSTALLATION: &str =
+    "installation-id must be 16 lowercase hexadecimal characters";
 
 #[cfg(test)]
 thread_local! {
@@ -1146,10 +1153,7 @@ fn next_archive(loaded: &Loaded) -> Option<u64> {
 impl Runtime {
     pub(super) fn seed_installation(&self, id: &str) -> Result<(), ApiError> {
         if !valid_installation(id) {
-            return Err(conflict(
-                "archive_policy_invalid",
-                "installation-id must be 16 lowercase hexadecimal characters",
-            ));
+            return Err(conflict("archive_policy_invalid", INVALID_INSTALLATION));
         }
         let mut loaded = lock(&self.state)?;
         if let Some(existing) = &loaded.installation {

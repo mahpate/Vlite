@@ -2675,7 +2675,7 @@ fn authority_seed_publish_refuses_before_any_effect_and_exits_without_serving() 
         "--shared-key-file".into(),
         path("emulator.key"),
         "--installation-id".into(),
-        "installation".into(),
+        "fedcba9876543210".into(),
         "--scope-id".into(),
         "scope".into(),
         "--archive-policy-file".into(),
