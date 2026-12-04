@@ -35,7 +35,7 @@ use ha_disposable_writer::capability::{Capability, RunId};
 use ha_disposable_writer::capacity;
 use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
 use ha_disposable_writer::control::{
-    self, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
+    self, Arrival, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
 };
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
@@ -75,8 +75,9 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 78] = [
+const EXPECTED_TESTS: [&str; 80] = [
     "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
+    "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
@@ -102,6 +103,7 @@ const EXPECTED_TESTS: [&str; 78] = [
     "control_token_authenticates_and_a_wrong_token_or_run_is_refused",
     "control_transfer_is_conditioned_one_shot_and_read_back",
     "data_port_calls_are_serialized_and_request_ids_tracked",
+    "data_port_calls_beside_a_pending_request_only_after_its_arrival",
     "data_port_requests_encode_each_method_with_and_without_a_json_body",
     "data_port_sends_every_method_with_a_json_body_or_none",
     "disposable_starts_take_their_roots_generated_capacity_file",
@@ -3708,6 +3710,47 @@ fn fake_server(
     (address, release, server)
 }
 
+/// A loopback fake writer for request 7. It reads the first connection's request and reports
+/// that arrival, answers each later connection at once, in order, and answers the first one
+/// last. It returns the request lines it read, the first one first.
+fn deferring_server(
+    first: Vec<u8>,
+    later: Vec<Vec<u8>>,
+) -> (
+    SocketAddr,
+    mpsc::Receiver<()>,
+    std::thread::JoinHandle<Vec<String>>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (arrived, arrival) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let request_line = |stream: &mut TcpStream| {
+            let mut head = Vec::new();
+            let mut chunk = [0; 4096];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk).unwrap() {
+                    0 => break,
+                    count => head.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let head = String::from_utf8(head).unwrap();
+            head.lines().next().unwrap_or_default().to_owned()
+        };
+        let (mut held, _) = listener.accept().unwrap();
+        let mut lines = vec![request_line(&mut held)];
+        let _ = arrived.send(());
+        for answer in later {
+            let (mut stream, _) = listener.accept().unwrap();
+            lines.push(request_line(&mut stream));
+            stream.write_all(&answer).unwrap();
+        }
+        let _ = held.write_all(&first);
+        lines
+    });
+    (address, arrival, server)
+}
+
 /// A 200 that carries exactly `body`, with `headers`.
 fn ok_with(headers: &str, body: &[u8]) -> Vec<u8> {
     let mut answer = format!(
@@ -3851,6 +3894,103 @@ s7_test! {
         let heads = server.join().unwrap();
         let lines: Vec<&str> = heads.iter().map(|head| head.lines().next().unwrap_or_default()).collect();
         assert_eq!(lines, ["HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1", "GET /health HTTP/1.1", "HEAD /health HTTP/1.1", "HEAD /health HTTP/1.1"]);
+    }
+}
+
+s7_test! {
+    /// Request 7, against a fake writer that answers a held first call last. A call beside a
+    /// pending one is refused until an arrival shows that the pending call reached the writer:
+    /// a request-scoped arrival on its own predicted ID, or an arrival at the attempt's own
+    /// site that the row declares only that call can reach. An arrival of another request or
+    /// child, or at the other kind of site, is refused and leaves the port busy, and so is a
+    /// second one. Calls beside it then take the IDs after its own, a pending call beside it
+    /// still holds the port, and the first call must still answer with its own ID. Its answer
+    /// with another ID, a call beside it answering with its ID (a wrong exclusive claim), or
+    /// the call dropped unfinished refuses the port.
+    fn data_port_calls_beside_a_pending_request_only_after_its_arrival() {
+        let answer = |status: &str, id: &str| format!("HTTP/1.1 {status}\r\nx-request-id: {id}\r\ncontent-length: 0\r\n\r\n").into_bytes();
+        let at = |pid: u32, request: Option<&str>| {
+            let barrier = if request.is_some() { BarrierPoint::BeforeNewWriteAdmission } else { BarrierPoint::AfterFirstHeadBeforeReady };
+            Arrival::self_test(pid, barrier, request)
+        };
+        let run = RequestSpec::post_empty("/v1/admin/cloud-backup/run");
+        let ready = RequestSpec::get("/ready");
+        let busy = |port: &DataPort| {
+            let refused = port.call(&ready, soon(10)).unwrap_err();
+            assert!(refused.kind() == Kind::DataPort && refused.message().contains("is busy"), "{refused}");
+        };
+        // A request-scoped arrival on the pending call's own ID.
+        let later = vec![answer("200 OK", "4242-2"), answer("503 Service Unavailable", "4242-3"), answer("200 OK", "4242-4")];
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-1"), later);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        assert_eq!(pending.request_id(), "4242-1");
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        busy(&port);
+        for (wrong, why) in [
+            (at(4242, Some("4242-2")), "names request 4242-2, not this call's 4242-1"),
+            (at(4343, Some("4242-1")), "pid 4343's"),
+            (at(4242, None), "the attempt's own site"),
+        ] {
+            let refused = pending.arrived(&wrong).unwrap_err();
+            assert!(refused.kind() == Kind::DataPort && refused.message().contains(why), "{refused}");
+            busy(&port);
+        }
+        let refused = pending.arrived_at_exclusive_site(&at(4242, Some("4242-1"))).unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("arrived checks"), "{refused}");
+        busy(&port);
+        assert_eq!(port.next_request_id().unwrap(), "4242-1");
+        pending.arrived(&at(4242, Some("4242-1"))).unwrap();
+        assert_eq!(port.next_request_id().unwrap(), "4242-2");
+        let beside = port.call(&ready, soon(10)).unwrap();
+        assert_eq!((beside.status, beside.request_id.as_str(), beside.counter), (200, "4242-2", 2));
+        let again = pending.arrived(&at(4242, Some("4242-1"))).unwrap_err();
+        assert!(again.kind() == Kind::DataPort && again.message().contains("already shown"), "{again}");
+        let beside = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10)).unwrap();
+        assert_eq!((beside.status, beside.request_id.as_str(), beside.counter), (503, "4242-3", 3));
+        let health = port.begin_call(&RequestSpec::get("/health"), soon(20)).unwrap();
+        assert_eq!(health.request_id(), "4242-4");
+        let finished = pending.finish(soon(10)).unwrap();
+        assert_eq!((finished.status, finished.request_id.as_str(), finished.counter), (201, "4242-1", 1));
+        busy(&port);
+        let health = health.finish(soon(10)).unwrap();
+        assert_eq!((health.status, health.request_id.as_str(), health.counter), (200, "4242-4", 4));
+        assert_eq!(port.next_request_id().unwrap(), "4242-5");
+        let lines = server.join().unwrap();
+        assert_eq!(lines, ["POST /v1/admin/cloud-backup/run HTTP/1.1", "GET /ready HTTP/1.1", "GET /v1/vectors/1 HTTP/1.1", "GET /health HTTP/1.1"]);
+        // The pending call answers with another ID than its own.
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-3"), vec![answer("200 OK", "4242-2")]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        pending.arrived(&at(4242, Some("4242-1"))).unwrap();
+        assert_eq!(port.call(&ready, soon(10)).unwrap().counter, 2);
+        let refused = pending.finish(soon(10)).unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("4242-3 is not the expected counter 4242-1"), "{refused}");
+        assert!(port.next_request_id().is_err(), "the port is refused");
+        server.join().unwrap();
+        // A wrong exclusive claim: the call beside it answers with the pending call's ID.
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-2"), vec![answer("200 OK", "4242-1")]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        pending.arrived_at_exclusive_site(&at(4242, None)).unwrap();
+        let refused = port.call(&ready, soon(10)).unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("4242-1 is not the expected counter 4242-2"), "{refused}");
+        assert!(port.next_request_id().is_err(), "the port is refused");
+        let _ = pending.finish(soon(10));
+        server.join().unwrap();
+        // The pending call dropped unfinished after its arrival.
+        let (address, arrival, server) = deferring_server(answer("201 Created", "4242-1"), vec![answer("200 OK", "4242-2")]);
+        let port = DataPort::new(address, 4242).unwrap();
+        let mut pending = port.begin_call(&run, soon(20)).unwrap();
+        arrival.recv_timeout(Duration::from_secs(10)).unwrap();
+        pending.arrived(&at(4242, Some("4242-1"))).unwrap();
+        assert_eq!(port.call(&ready, soon(10)).unwrap().counter, 2);
+        drop(pending);
+        let refused = port.next_request_id().unwrap_err();
+        assert!(refused.kind() == Kind::DataPort && refused.message().contains("dropped without finish"), "{refused}");
+        server.join().unwrap();
     }
 }
 
@@ -4680,6 +4820,8 @@ s7_test! {
             control.unpark(ParkTask::Shutdown)?;
             let status = a.wait_exit(soon(30))?;
             assert_eq!(status.code(), Some(1), "{status:?}");
+            // The reap does not wait for the stderr drain, which still holds A's last frames.
+            assert!(a.handle().drains_done(soon(10)), "A's journal is complete");
             let events = a.journal_events();
             let unpark = position(&events, shutdown.applied, |event| event.event == "command_received" && event.command == json!({"op": "unpark", "task": "shutdown"}));
             let completion = position(&events, waiting + 1, |event| event.event == "park_point_completed" && event.command == json!({"task": "shutdown"}));
@@ -5154,6 +5296,52 @@ s7_test! {
     }
 }
 
+s7_test! {
+    /// Request 7 against the real binary. A's PUT, paused at `before-new-write-admission` on its
+    /// own request ID, holds the data port until the barrier's arrival is shown for it. Then
+    /// `GET /ready` and a `GET` of the PUT's ID pass beside it, with the IDs after its own, and
+    /// the ID is still absent: the PUT is not admitted yet. Released, the PUT answers 204 with
+    /// its own predicted ID, and the record is there.
+    fn a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id() {
+        run_case("beside", |fixture| {
+            let files = fixture.authority_files("beside")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch: boot.epoch() };
+            let capability = fixture.capability("beside")?;
+            let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+            let mut control = a.wait_control(soon(30))?;
+            control.go()?;
+            control.wait_attempt(&expected, soon(30))?;
+            control.continue_attempt()?;
+            let port = a.wait_listening(soon(30))?;
+            a.wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?;
+            a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
+            let id = port.next_request_id()?;
+            let n: u64 = id.rsplit_once('-').and_then(|(_, counter)| counter.parse().ok()).expect("<pid>-<counter>");
+            let armed = control.arm(BarrierPoint::BeforeNewWriteAdmission, BarrierScope::Request(id.clone()), NonZeroU32::MIN)?;
+            let body = json!({"vector": [0.5, 1.0, -2.0], "payload_base64": "AAAAAAAAAAA="});
+            let mut put = port.begin_call(&RequestSpec::put_json("/v1/vectors/1", &body), soon(60))?;
+            assert_eq!(put.request_id(), id);
+            let arrival = control.wait_arrival(&armed, soon(30))?;
+            assert_eq!((arrival.pid(), arrival.barrier(), arrival.request()), (a.pid(), BarrierPoint::BeforeNewWriteAdmission, Some(id.as_str())));
+            let busy = port.call(&RequestSpec::get("/ready"), soon(10)).expect_err("the PUT holds the port");
+            assert!(busy.kind() == Kind::DataPort && busy.message().contains("is busy"), "{busy}");
+            put.arrived(&arrival)?;
+            let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+            assert_eq!((ready.status, ready.counter), (200, n + 1), "{ready:?}");
+            let absent = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((absent.status, absent.counter, error_code(&absent).as_deref()), (404, n + 2, Some("not_found")), "{absent:?}");
+            control.release(&armed, soon(30))?;
+            let answer = put.finish(soon(30))?;
+            assert_eq!((answer.status, answer.request_id.as_str(), answer.counter), (204, id.as_str(), n), "{answer:?}");
+            let got = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((got.status, got.counter, &got.json()?["vector"]), (200, n + 3, &json!([0.5, 1.0, -2.0])), "{got:?}");
+            assert_eq!(port.next_request_id()?, format!("{}-{}", a.pid(), n + 4));
+            Ok(())
+        });
+    }
+}
+
 // Scenario rows (section 2). Each lands only once its D0-D8 dependencies
 // have landed (decision 22(g)).
 
@@ -5271,6 +5459,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 78);
+        assert_eq!(EXPECTED_TESTS.len(), 80);
     }
 }

@@ -393,6 +393,51 @@ impl ArmedBarrier {
     }
 }
 
+/// Request 7: an armed barrier's occurrence that paused at the server, as
+/// `Control::wait_arrival` answered it, with its child's pid and its site: a
+/// request's (`<pid>-<counter>`) or the attempt's own. `PendingHttp::arrived`
+/// checks a pending call against it.
+#[derive(Clone, Debug)]
+pub struct Arrival {
+    pid: u32,
+    barrier: BarrierPoint,
+    site: Site,
+}
+
+impl Arrival {
+    /// Self-test only: an arrival no barrier answered, for the data port's
+    /// own tests against a fake writer.
+    pub fn self_test(pid: u32, barrier: BarrierPoint, request: Option<&str>) -> Self {
+        Self {
+            pid,
+            barrier,
+            site: Site {
+                tenant: "s7-self-test".into(),
+                attempt: "0".repeat(32),
+                epoch: 1,
+                request: request.map(str::to_owned),
+            },
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn barrier(&self) -> BarrierPoint {
+        self.barrier
+    }
+
+    pub fn site(&self) -> &Site {
+        &self.site
+    }
+
+    /// The request the barrier paused, or `None` at the attempt's own site.
+    pub fn request(&self) -> Option<&str> {
+        self.site.request.as_deref()
+    }
+}
+
 /// A failure that answered definitely: nothing happened at the server.
 fn definite(error: &ha_control::Error) -> bool {
     matches!(
@@ -954,15 +999,20 @@ impl Control {
     }
 
     /// Waits, until `deadline` but never past the server's bound, for the
-    /// armed occurrence to pause.
-    pub fn wait_arrival(&self, armed: &ArmedBarrier, deadline: Instant) -> HarnessResult<()> {
+    /// armed occurrence to pause, and answers with that [`Arrival`].
+    pub fn wait_arrival(&self, armed: &ArmedBarrier, deadline: Instant) -> HarnessResult<Arrival> {
         self.armed_here(armed, "wait-arrival")?;
         let Some(timeout_ms) = wait_budget(deadline, Instant::now()) else {
             return Err(self.local("wait-arrival's deadline has passed"));
         };
         self.client
             .wait_arrival(&armed.site, armed.barrier.name(), timeout_ms)
-            .map_err(|error| self.failed("wait-arrival", error))
+            .map_err(|error| self.failed("wait-arrival", error))?;
+        Ok(Arrival {
+            pid: self.pid(),
+            barrier: armed.barrier,
+            site: armed.site.clone(),
+        })
     }
 
     /// Resumes the paused occurrence. It succeeds only when the server
