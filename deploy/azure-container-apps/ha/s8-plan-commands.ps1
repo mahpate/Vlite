@@ -8,11 +8,15 @@ DD-009 S8 exact command lists (coordinator decision 21 slice E3).
   is one PUT, then validated operation-status GETs when a 201/202 has an operation header (an
   Azure-AsyncOperation status, or a Location's 202 until 200/204), then GETs until the resource is
   present and settled. DeleteExact is one DELETE, then the same operation-status GETs, then GETs
-  until it is absent. Postflight also lists all scopes for each principal retained in ledger history;
-- each local command with its exact arguments: the ARM token request, the image build's git and
-  az acr commands, and gateway-keygen.
-Values that exist only at run time are placeholders: <repository>, <worktree> and <keygen-dir>, a
-grant's principal (read back from its identity), the secret values only an app PUT carries
+  until it is absent. Postflight also lists all scopes for each run identity's principal retained
+  in ledger history (not the run actor's, decision 36 item 6: it holds inherited assignments the
+  run never made, and its grant is read exact-absent with the others);
+- each local command with its exact arguments: the ARM token request (phase 2's run-actor check
+  reads the oid of one more, decision 36 item 6), the image build's git and az acr commands, and
+  gateway-keygen.
+Values that exist only at run time are placeholders: <repository>, <worktree> and <keygen-dir>, an
+identity grant's principal (read back from its identity; the run actor's grant names the plan's
+runActor), the secret values only an app PUT carries
 (their names are listed) and a driver step's execution, <execution>. An s8-image-inputs manifest lists phase 1: the baseline, the run ACR's
 create and the image build. An s8-inputs manifest lists phase 2: keygen, the start check, the
 environment's core quota, the registry import, every create, then cleanup of the complete run and the postflight reads. A run
@@ -47,7 +51,9 @@ function New-VLiteS8LocalCommand([string]$Phase, [string]$Step, [string]$File, [
 }
 
 function Get-VLiteS8TokenCommand([string]$Phase) {
-    # The live sender's ARM token: before the phase's first request, then every four minutes.
+    # The live sender's ARM token: before the phase's first request, then every four minutes. In
+    # phase 2 the run-actor check runs the same command once after the start check and reads only
+    # its token's oid (decision 36 item 6).
     return (New-VLiteS8LocalCommand $Phase 'token' 'az' (Get-VLiteS8ArmTokenArguments) 'arm-token')
 }
 
@@ -76,9 +82,14 @@ function Get-VLiteS8PrincipalCommandPath {
 
 function Get-VLiteS8CreateCommands([string]$Phase, $Plan, $Entry) {
     # Invoke-VLiteS8Create: the exact-absence GET, the PUT, the reads until it settles, the readback.
-    # The body is named by its operation and the hash the ledger records for it.
+    # The body is named by its operation and the hash the ledger records for it. An identity's grant
+    # names the identity its principal is read back from; the run actor's grant names its principal
+    # and type, which the plan's runActor fixes (decision 36 item 6).
     $operation = Get-VLiteS8OperationId $Entry
-    if ($Entry.type -ceq 'Microsoft.Authorization/roleAssignments') {
+    if ($Entry.type -ceq 'Microsoft.Authorization/roleAssignments' -and $Entry.assigneeRole -ceq 'run') {
+        $body = [ordered]@{ operationId = $operation; roleDefinitionId = $Entry.roleDefinitionId
+            principalId = $Plan.runActor.objectId; principalType = $Plan.runActor.principalType }
+    } elseif ($Entry.type -ceq 'Microsoft.Authorization/roleAssignments') {
         $body = [ordered]@{ operationId = $operation; roleDefinitionId = $Entry.roleDefinitionId; principalFrom = $Entry.assigneeId }
     } elseif ($Entry.type -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
         $hashed = Get-VLiteS8AppHashedBody $Plan $Entry
