@@ -85,8 +85,15 @@ implies approval. Admission validates the pair before connecting and the
 disposable policy before any write. The ordinary engine configuration and
 engine `/1` receipt are unchanged, as are legacy publication `/1` bytes.
 
+Installation ID (batch 45, S7a finding 1): `--installation-id` must be 16
+lowercase hexadecimal characters, the archive runtime's format; any other is
+refused (`invalid_arguments`) before the target is read or anything is
+approved, seeded or written.
+
 Approved local effects use the private real directory
-`S' = {staging}/{seed_id}.seed-absent-v1/`:
+`S' = {staging}/{seed_id}.seed-absent-v1-{d}/`, where `d` is the first
+32 lowercase hex characters of SHA-256 of the canonical approval-request
+bytes retained as `approval-request.json`:
 
 ```text
 S'/{seed_id}.vlite
@@ -181,9 +188,9 @@ publication refusal.
 |---|---|
 | Before request | No approved origin; fresh preflight is required. |
 | Request, before `S'` | Exact request alone cannot resume effects: post-request pristine, create real `S'`, sync parent. Ambiguous legacy/history states remain refused on every retry. |
-| `S'`, before/during seed | Resume only inside the real directory; torn artifacts remain refused. |
+| `S'`, before/during seed | Resume only inside the real directory; torn artifacts remain refused. If the authority is missing, R2's history predicate runs again before it is created (N5). |
 | Seed, before intent | Verify the seed inside `S'`, retain its exact receipt and finalize intent. |
-| Intent, before authority/claim | Resume normal authority admission; never adopt a pre-intent authority. |
+| Intent, before authority/claim | Resume normal authority admission; never adopt a pre-intent authority. If the authority is missing, R2's history predicate runs again before it is created (N5). |
 | Claimed, no head | Refuse; only managed headless transfer can clear the claim. |
 | Head, before local/remote receipt | Verify the unextended seed baseline, without another claim/publication. |
 | Receipt, before authorization | Retain only the identical chain, then finalize authorization. |
@@ -770,3 +777,141 @@ Coordinator verification of this code:
 - `server::tenant_provisioning::seed server::writer_authority::seed_publication`: 182 passed on `server` and 182 passed on `server ha-fault-barriers`.
 
 **Residual WPB1-R3 is closed on Windows.** The Unix directory-sync sites are pinned by the same hooks; real `cfg(unix)` failures still run only in CI's Linux jobs. M13-M23 remain NOT RUN (decision 37). Gates stay NOT PASSED.
+
+## N5: authority recreation and request-keyed staging
+
+The S' layout above supersedes the older unkeyed path references in this
+document's historical evidence. Derive `d` once from SHA-256 of the exact
+canonical `request_bytes` passed to `retain`, taking its first 32 lowercase
+hex characters. Pass it through fresh admission and directory ownership.
+Different requests, including the same tenant/seed/staging with a different
+archive target, cannot resume each other's S'. Pristine local admission
+also rejects and preserves the old `{staging}/{seed_id}.seed-absent-v1`
+path. Existing real-directory ownership, symlink refusal, parent sync and
+staging rebinding are unchanged.
+
+Pristine admission is split into local paths, the R2 history predicate and
+the seed-origins "only this request" predicate, retaining the original
+local/authority/history/origins read order. The history predicate requires
+no owner, sets or tombstones and empty bounded one-entry listings of both
+`reader-pins/` and `writer-attempts/`, with no continuation marker.
+Immediately before a new intent's `create_profiled`, require that predicate
+again. On an existing-intent resume, read the authority before `publish_seed`;
+if Missing, require the same predicate before permitting recreation.
+Present authority admission/recovery is unchanged; read errors still use
+`authority_read_error`. History observations preserve their R3/R3T mappings.
+
+This tightens the crash table's `S', before/during seed` and `Intent, before
+authority/claim` rows: an owned directory or finalized intent does not make
+lost-authority history pristine. Observed history refuses
+`Refused(LegacyOrigin)` before any authority creation, genesis upload or
+local/remote `/2` receipt write. Retaining the intent itself can precede
+this refusal. Empty-history crashes in either window still resume.
+No wire struct, canonical receipt bytes, stdout schema, dependency or
+`local_fault` hook changed.
+
+### Red, coverage and checks
+
+Six initial `n5_` tests were added before production edits. With
+`CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_TEST_INCREMENTAL=false` and
+`CARGO_BUILD_JOBS=2`, ran:
+
+```text
+cargo test --locked --features server --lib -- server::tenant_provisioning::seed::no_readers_authorization::tests::n5_ --nocapture
+```
+
+Result: **1 passed, 5 assertion failures**, 3768 filtered, exit 101.
+Both authority-create windows incorrectly admitted owner history; lost
+authority after publication reached `Conflict` instead of `LegacyOrigin`;
+the digest-path assertion failed; an existing unkeyed directory was adopted
+on the request-present retry. The empty-history recovery test already passed.
+After implementation, strengthened the cross-request test with successful
+independent-directory creation after history removal, an actually different
+archive account, and added the seventh test for retryable authority/history
+read failures. These strengthenings are green coverage, not red-first claims.
+
+The final seven tests cover all five history sources in both create windows,
+both empty-history recoveries, lost authority after a completed genesis,
+unchanged remote bytes/ETags and local receipt on refusal, exact request-hash
+path derivation, a second request's post-request pristine check, preservation
+of unkeyed directory contents before/after request, and unchanged unknown-read
+mapping/retry for authority, owner, both set stores, pins and attempts.
+
+Commands below ran in this checkout on Windows. Cargo used the test settings
+above; Clippy additionally used `CARGO_PROFILE_DEV_DEBUG=0` and
+`CARGO_PROFILE_DEV_INCREMENTAL=false`. Build artifacts stayed in the checkout's
+ignored `target` directory. No dependency installation was needed.
+
+| Command | Observed result |
+|---|---|
+| `rustfmt --edition 2024 src\server\tenant_provisioning\seed\no_readers_authorization.rs` | Passed; formatted only the allowed module and its tests |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Passed, exit 0 |
+| `cargo test --locked --features server --lib -- server::tenant_provisioning::seed server::writer_authority::seed_publication` | Initial green: 188 passed, 0 failed |
+| `cargo test --locked --features server --lib -- server::tenant_provisioning::seed server::writer_authority::seed_publication --quiet` | 189 passed, 0 failed, 3586 filtered; repeated after restoring all mutants |
+| `cargo test --locked --features "server ha-fault-barriers" --lib -- server::tenant_provisioning::seed server::writer_authority::seed_publication --quiet` | 189 passed, 0 failed, 3643 filtered; repeated after restoring all mutants |
+| `cargo test --locked --features server --test server_cli -- --quiet` | 35 passed, 0 failed |
+| `python tests\api_reference.py` | Passed: all 952 public API items documented |
+| `git diff --check` | Passed |
+
+### Seven behavioral mutant kills
+
+The controlling peer instruction permits work only inside this checkout.
+Instead of external scratch copies, each mutant was applied sequentially
+only to the allowed production file, compiled and tested, then restored
+before the next mutation. No concurrent build ran during a mutation.
+After each restoration, `Get-FileHash
+src\server\tenant_provisioning\seed\no_readers_authorization.rs -Algorithm SHA256`
+matched the pre-campaign production SHA-256:
+`d0bfca0b38a06ff21a9904f268e8ecd8f2e3fca5176c89df0fd365e2bfcb475d`.
+All seven restores were verified; no mutation instrumentation remains.
+
+Each row ran this command with the table's full test-name suffix:
+
+```text
+cargo test --locked --features server --lib -- server::tenant_provisioning::seed::no_readers_authorization::tests::<test-name> --quiet
+```
+
+Every run printed `Compiling vlite`, executed one test, failed an assertion
+and exited 101: **7 compiled behavioral kills, 0 survivors, 0 invalid runs**.
+N5a-3 reached the sets fixture after correctly refusing the owner; N5a-4
+reached the writer-attempt fixture after refusing the other four histories.
+The N5b-1/2 killing assertion precedes the later archive-account fixture
+strengthening and was not changed by it.
+
+| Mutant | Applied change | Test-name | Observed assertion |
+|---|---|---|---|
+| N5a-1 | Drop history predicate on missing-authority resume | `n5_resume_rechecks_all_history_before_authority` | Success instead of `LegacyOrigin` |
+| N5a-2 | Drop history predicate before new-intent create | `n5_new_intent_rechecks_all_history_before_authority` | Success instead of `LegacyOrigin` |
+| N5a-3 | History predicate checks owner only | `n5_resume_rechecks_all_history_before_authority` | Success instead of `LegacyOrigin` |
+| N5a-4 | Skip `writer-attempts/` | `n5_resume_rechecks_all_history_before_authority` | Success instead of `LegacyOrigin` |
+| N5b-1 | Restore unkeyed S' | `n5_request_digest_keys_staging_and_other_target_rechecks_pristine` | Canonical-request-keyed directory missing |
+| N5b-2 | Use tenant instead of request digest | `n5_request_digest_keys_staging_and_other_target_rechecks_pristine` | Canonical-request-keyed directory missing |
+| N5b-3 | Drop old unkeyed path from pristine | `n5_legacy_unkeyed_directory_is_preserved_and_refused` | Success instead of `LegacyOrigin` |
+
+**NOT RUN:** Unix-only symlink fixtures/real directory-sync syscall failures
+(this worker is Windows), live Azure qualification, the full library suite,
+and older non-N5 mutation campaigns. No commit, push or branch switch was
+performed. **Gates stay NOT PASSED.**
+
+### Reviews and residuals
+
+S3's first-pass owner review accepted N5 with no High, Medium or Low finding,
+re-running the seed and seed_publication selector (189 passed, with and
+without `ha-fault-barriers`), `server_cli` (35) and its own mutants N5a-1 and
+N5b-2 (both killed). S5's final check approved it for landing.
+
+- **RN5-1 (accepted, no code change).** `publish_seed`'s own authority create
+  has no history predicate. It is reached only after the guarded resume read,
+  or if the authority is deleted externally *and* new history appears inside
+  the window between a passing predicate and `publish_seed`'s read.
+- **RN5-2 (outside N5; PRD owner's backlog).** The legacy unapproved flow still
+  creates a missing authority without R2, by its contract (Legacy step 2).
+  `legacy_preflight` refuses any prefix that holds a seed-origin object, so no
+  managed DD-009 target reaches it. Changing it would change the legacy
+  contract.
+- **Upgrade note.** An approved publication started before N5 cannot resume
+  after it: its unkeyed `S'` refuses with `LegacyOrigin` and is preserved
+  (`n5_legacy_unkeyed_directory_is_preserved_and_refused`). This fails closed,
+  and is acceptable because no production installation exists. An S8
+  environment holding such a run must use a fresh prefix.

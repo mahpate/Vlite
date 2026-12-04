@@ -424,10 +424,10 @@ pub(super) fn legacy_preflight(input: &bootstrap::Publish<'_>) -> Result<()> {
     Ok(())
 }
 
-fn approved_staging(input: &bootstrap::Publish<'_>) -> PathBuf {
+fn approved_staging(input: &bootstrap::Publish<'_>, request_digest: &str) -> PathBuf {
     input
         .staging
-        .join(format!("{}.seed-absent-v1", input.seed_id))
+        .join(format!("{}.seed-absent-v1-{request_digest}", input.seed_id))
 }
 
 fn authority_read_error(error: crate::server::authority::AuthorityError) -> AuthorizationError {
@@ -440,14 +440,17 @@ fn authority_read_error(error: crate::server::authority::AuthorityError) -> Auth
     }
 }
 
-fn pristine(input: &bootstrap::Publish<'_>, request: &str) -> Result<()> {
+fn pristine_local_paths(input: &bootstrap::Publish<'_>, request_digest: &str) -> Result<()> {
     let (database, receipt) =
         paths(input.staging, input.seed_id).map_err(|_| refused(Code::Identity))?;
     for path in [
         database,
         receipt,
         local_receipt(input),
-        approved_staging(input),
+        approved_staging(input, request_digest),
+        input
+            .staging
+            .join(format!("{}.seed-absent-v1", input.seed_id)),
     ] {
         if local_io!(PristinePresent, present(&path), staging_unavailable)
             .map_err(|error| api_error(error, Code::Store))?
@@ -455,11 +458,10 @@ fn pristine(input: &bootstrap::Publish<'_>, request: &str) -> Result<()> {
             return Err(refused(Code::LegacyOrigin));
         }
     }
-    match input.authority.read() {
-        Err(crate::server::authority::AuthorityError::Missing) => {}
-        Ok(_) => return Err(refused(Code::LegacyOrigin)),
-        Err(error) => return Err(authority_read_error(error)),
-    }
+    Ok(())
+}
+
+fn pristine_history(input: &bootstrap::Publish<'_>) -> Result<()> {
     if input
         .sets
         .owner()
@@ -484,6 +486,11 @@ fn pristine(input: &bootstrap::Publish<'_>, request: &str) -> Result<()> {
             return Err(refused(Code::LegacyOrigin));
         }
     }
+    Ok(())
+}
+
+fn pristine_seed_origins(input: &bootstrap::Publish<'_>, request: &str) -> Result<()> {
+    let (store, prefix) = input.sets.coordination();
     let page = store
         .list_page(&format!("{prefix}seed-origins/v1/"), None, 2)
         .map_err(store_error)?;
@@ -493,15 +500,30 @@ fn pristine(input: &bootstrap::Publish<'_>, request: &str) -> Result<()> {
     Ok(())
 }
 
-fn own_staging(input: &bootstrap::Publish<'_>, request: &str) -> Result<PathBuf> {
-    let path = approved_staging(input);
+fn pristine(input: &bootstrap::Publish<'_>, request: &str, request_digest: &str) -> Result<()> {
+    pristine_local_paths(input, request_digest)?;
+    match input.authority.read() {
+        Err(crate::server::authority::AuthorityError::Missing) => {}
+        Ok(_) => return Err(refused(Code::LegacyOrigin)),
+        Err(error) => return Err(authority_read_error(error)),
+    }
+    pristine_history(input)?;
+    pristine_seed_origins(input, request)
+}
+
+fn own_staging(
+    input: &bootstrap::Publish<'_>,
+    request: &str,
+    request_digest: &str,
+) -> Result<PathBuf> {
+    let path = approved_staging(input, request_digest);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_dir() => return Ok(path),
         Ok(_) => return Err(refused(Code::LegacyOrigin)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(AuthorizationError::Pending(Pending::Unreadable)),
     }
-    pristine(input, request)?;
+    pristine(input, request, request_digest)?;
     match std::fs::create_dir(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -647,12 +669,14 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
         no_readers_approval: approval(),
     };
     let request_bytes = canonical(&request)?;
+    let request_digest = sha256_hex(&request_bytes);
+    let request_digest = &request_digest[..32];
     let fresh = read(store.as_ref(), &paths[0])?.is_none();
     if fresh {
-        pristine(input, &paths[0])?;
+        pristine(input, &paths[0], request_digest)?;
     }
     let request_ref = retain(store.as_ref(), &paths[0], &request_bytes)?;
-    let staging = own_staging(input, &paths[0])?;
+    let staging = own_staging(input, &paths[0], request_digest)?;
     let input = &bootstrap::Publish {
         staging: &staging,
         ..*input
@@ -716,6 +740,7 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
     }
     let intent_ref = retain(store.as_ref(), &paths[2], &intent_bytes)?;
     if new_intent {
+        pristine_history(input)?;
         input
             .authority
             .create_profiled(
@@ -731,6 +756,12 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
                 }
                 _ => refused(Code::LegacyOrigin),
             })?;
+    } else {
+        match input.authority.read() {
+            Err(crate::server::authority::AuthorityError::Missing) => pristine_history(input)?,
+            Ok(_) => {}
+            Err(error) => return Err(authority_read_error(error)),
+        }
     }
     let published = bootstrap::publish_seed(input, &seed, false).map_err(publication_error)?;
     if published.seed_receipt_digest != seed_ref.sha256 {
