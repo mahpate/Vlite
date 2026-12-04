@@ -22,7 +22,9 @@ item 6's run actor and the h-wiring rulings' workspace and producer policy:
   properties.customerId must be this GUID, and reads step output from it.
 - (h-wiring D4, decision 35(g), version 7) producerPolicyApproval is optional: exactly {path, sha256,
   commit}, the producer policy document at its pinned repository path, read from git at commit (a
-  landed HA commit, an ancestor of candidateSha) and bound by its SHA-256. Invoke-VLiteS8PhaseTwo
+  landed HA commit, an ancestor of candidateSha) and bound by its SHA-256. The document must be
+  exactly the policy of the running checkout (s8-producer-policy.ps1), so a run uses only the
+  approved producer. Invoke-VLiteS8PhaseTwo
   refuses before any Azure call without it, unless -AllowNoProducerPolicy (a rehearsal before the
   document lands), which stops at the checkpoint instead; -Mode Run always refuses without it.
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
@@ -654,7 +656,8 @@ function Test-VLiteS8Inputs {
             try { Check-Ancestor $Inputs.producerPolicyApproval.commit } catch {
                 throw 'producerPolicyApproval.commit must be a landed HA commit, an ancestor of candidateSha'
             }
-            $null = Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval
+            # Decision 35(g): the approved document is exactly the running producer's policy (s8-producer-policy.ps1).
+            Assert-VLiteS8ProducerPolicy (Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval)
         }
         # Decisions 20(b) and (d): the phase-1 receipt digest of the production build.
         Check-Exact $Inputs.image @('reference', 'platform', 'receipt') 'image'
@@ -2349,6 +2352,8 @@ function Format-VLiteS8Result($Result) {
 # this file itself only when it is loaded alone.
 . (Join-Path $PSScriptRoot 's8-log-channel.ps1')
 . (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
+# Decision 35(g): input validation checks a producer policy approval against the running producer.
+. (Join-Path $PSScriptRoot 's8-producer-policy.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'

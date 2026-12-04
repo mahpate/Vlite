@@ -599,9 +599,15 @@ try {
     }
     # h-wiring D4: an approval binds the producer policy document's exact bytes at its landed commit. The owner lands
     # the document later, so the suite points the pinned path at a committed fixture for the positive cases.
+    # Decision 35(g): validation also requires that document to be exactly the running producer's policy.
+    # s8-producer-policy.test.ps1 tests that comparison; here a recorder stands in for it, so this suite never
+    # depends on the checkout's blobs (a mutant of any producer script would otherwise fail it).
     Assert ($script:VLiteS8ProducerPolicyPath -ceq 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy.json') 'the producer policy path is not the ruling''s'
     $policyPinned = $script:VLiteS8ProducerPolicyPath
+    $policyCheck = (Get-Item -LiteralPath 'function:Assert-VLiteS8ProducerPolicy').ScriptBlock
+    $policyChecked = [Collections.Generic.List[object]]::new()
     $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
+    Set-Item -LiteralPath 'function:script:Assert-VLiteS8ProducerPolicy' -Value ({ param([byte[]]$Approved) $policyChecked.Add($Approved) }.GetNewClosure())
     try {
         $policyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
         $copy = Copy-Doc $manifest
@@ -611,6 +617,7 @@ try {
         $policyBytes = Read-VLiteS8ProducerPolicy $policyApproval
         Assert ($policyBytes -is [byte[]] -and (Get-VLiteS8Sha256 $policyBytes) -ceq $policyApproval.sha256 -and
             [Linq.Enumerable]::SequenceEqual($policyBytes, (Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($policyApproval.path)") -Bytes))) 'The approval is not the document''s bytes at its commit'
+        Assert ($policyChecked.Count -eq 1 -and [Linq.Enumerable]::SequenceEqual([byte[]]$policyChecked[0], $policyBytes)) 'Validation did not check the approved document''s exact bytes against the running producer'
         $copy.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes('another document'))
         $result = Test-VLiteS8Inputs $copy $scratch $local
         Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "A changed policy pin was admitted: $($result.Reasons -join '; ')"
@@ -618,7 +625,17 @@ try {
         $copy.producerPolicyApproval.commit = $policyRootCommit
         $result = Test-VLiteS8Inputs $copy $scratch $local
         Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.path is not a document at producerPolicyApproval.commit') "The pin was read at another commit: $($result.Reasons -join '; ')"
-    } finally { $script:VLiteS8ProducerPolicyPath = $policyPinned }
+        Assert ($policyChecked.Count -eq 1) 'A refused approval was still compared with the running producer'
+        # A document that is not the running producer's policy refuses with the comparison's own reason.
+        $stale = 's8_producer_policy_refused: producer: not the approved blob: deploy/azure-container-apps/ha/s8-secrets.ps1'
+        Set-Item -LiteralPath 'function:script:Assert-VLiteS8ProducerPolicy' -Value ({ param([byte[]]$Approved) throw $stale }.GetNewClosure())
+        $copy.producerPolicyApproval = Copy-Doc $policyApproval
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq $stale) "A stale producer policy was admitted: $($result.Reasons -join '; ')"
+    } finally {
+        $script:VLiteS8ProducerPolicyPath = $policyPinned
+        Set-Item -LiteralPath 'function:script:Assert-VLiteS8ProducerPolicy' -Value $policyCheck
+    }
     # cloud_backup.rs prefix rules, for both projected targets.
     foreach ($prefix in @('tenants/a', '/tenants/a/', 'tenants//a/', 'tenants/./a/', 'tenants/../', './', 'Tenants/a/', 'tenants/a b/',
         (('t' * 200) + '/'), 7)) {
@@ -3123,6 +3140,32 @@ try {
         Assert ($probed.Count -eq 0 -and $world.State.LogUrls.Count -eq 0) "Phase 2 ($($case[0])) asked for the run actor, or queried the workspace, before its start check passed"
     }
     $script:D3Change = @{}
+    # Decision 35(g): a landed approval whose document is not the running producer's policy refuses at the same
+    # start check, before anything else; the recorder stands in for s8-producer-policy.ps1's comparison, as above.
+    $policyPinned = $script:VLiteS8ProducerPolicyPath
+    $policyCheck = (Get-Item -LiteralPath 'function:Assert-VLiteS8ProducerPolicy').ScriptBlock
+    $stale = 's8_producer_policy_refused: producer: not the approved blob: deploy/azure-container-apps/ha/s8-secrets.ps1'
+    $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
+    Set-Item -LiteralPath 'function:script:Assert-VLiteS8ProducerPolicy' -Value ({ param([byte[]]$Approved) throw $stale }.GetNewClosure())
+    try {
+        $arm = New-VLiteS8FakeArm
+        $ledgerPath = Join-Path $scratch ('e3-refused-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $probed = [Collections.Generic.List[string]]::new()
+        $world = New-HwWorld $arm
+        $staleInputs = Copy-Doc $e3Manifest
+        $staleInputs.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+        $parameters = @{ Inputs = $staleInputs; InputRoot = $scratch; LocalState = $local; LedgerPath = $ledgerPath; BaselinePath = $e3Paths.BaselinePath
+            PrivateRoot = $d3Private; KeygenRunner = $d3Runner; ActorProbe = { $probed.Add('probe'); $runActor.objectId }.GetNewClosure()
+            Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10)
+            Senders = $world.Seams.Senders; Clock = $world.Seams.Clock; Sleep = $world.Seams.Sleep }
+        $script:D3Calls.Clear()
+        Refuses { Invoke-VLiteS8PhaseTwo @parameters } ('(?-i)\A' + [regex]::Escape($stale) + '\z')
+        Assert ($script:D3Calls.Count -eq 0 -and $arm.Requests.Count -eq 0 -and -not (Test-Path -LiteralPath $ledgerPath) -and
+            @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0 -and $probed.Count -eq 0 -and $world.State.LogUrls.Count -eq 0) 'A stale producer policy reached keygen, Azure, the ledger, the run actor or the workspace'
+    } finally {
+        $script:VLiteS8ProducerPolicyPath = $policyPinned
+        Set-Item -LiteralPath 'function:script:Assert-VLiteS8ProducerPolicy' -Value $policyCheck
+    }
     # Slice E4: Plan prints the scenario table after the command list, for phase 2 only, with this
     # run's exact fault actions. s8-scenarios.test.ps1 tests the table itself.
     $e4Table = @($e3TwoPlan.scenarios)
@@ -4146,9 +4189,13 @@ try {
     # h-wiring D4: with the producer policy approval the live run, without the rehearsal switch, passes its start check
     # (here on to a short quota); if the document's bytes at that commit do not hash to the pin, it refuses before
     # keygen and any Azure call. Run mode names a missing approval. The suite points the pinned path at a committed
-    # fixture, since the owner lands the document later.
+    # fixture, since the owner lands the document later, and a recorder stands in for the producer comparison
+    # (decision 35(g); s8-producer-policy.test.ps1 tests it).
     $hwPinned = $script:VLiteS8ProducerPolicyPath
+    $hwCheck = (Get-Item -LiteralPath 'function:Assert-VLiteS8ProducerPolicy').ScriptBlock
+    $hwChecked = [Collections.Generic.List[object]]::new()
     $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
+    Set-Item -LiteralPath 'function:script:Assert-VLiteS8ProducerPolicy' -Value ({ param([byte[]]$Approved) $hwChecked.Add($Approved) }.GetNewClosure())
     try {
         $hwApproved = Copy-Doc $e3Manifest
         $hwApproved.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
@@ -4162,6 +4209,8 @@ try {
         Assert ($hwWorld.State.LogUrls.Count -eq 1 -and $hwArm.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01") 'An approved live run did not pass its start check on to the preflight and the quota read'
         $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
         Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.reasons -ccontains $script:VLiteS8LiveRefusal -and $hwRun.reasons -cnotcontains $script:VLiteS8NoPolicyStart) "Run with the approval still names it missing: $($hwRun.reasons -join '; ')"
+        $hwBytes = Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($script:VLiteS8ProducerPolicyPath)") -Bytes
+        Assert ($hwChecked.Count -ge 2 -and @($hwChecked | Where-Object { -not [Linq.Enumerable]::SequenceEqual([byte[]]$_, [byte[]]$hwBytes) }).Count -eq 0) 'The approved live run did not compare the approved document''s exact bytes with the running producer'
         $hwApproved.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 $utf8.GetBytes('another policy document')
         $hwArm = New-F2gCapacity
         $hwWorld = New-HwWorld $hwArm.Arm
@@ -4174,7 +4223,10 @@ try {
         $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
         Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and
             $hwRun.reasons -ccontains 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "Run admitted a changed policy pin: $($hwRun.reasons -join '; ')"
-    } finally { $script:VLiteS8ProducerPolicyPath = $hwPinned }
+    } finally {
+        $script:VLiteS8ProducerPolicyPath = $hwPinned
+        Set-Item -LiteralPath 'function:script:Assert-VLiteS8ProducerPolicy' -Value $hwCheck
+    }
     $hwRun = Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local
     Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and $hwRun.reasons -ccontains $script:VLiteS8NoPolicyStart) "Run without the approval does not name it: $($hwRun.reasons -join '; ')"
     Assert ($script:VLiteS8NoPolicyStart -ceq 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead') 'The live run''s no-policy refusal changed'
