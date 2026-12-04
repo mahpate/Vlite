@@ -486,6 +486,8 @@ fn absent_authority_supersedes_and_finishes_after_restart() {
         plan.inventory.desired = 0;
         plan.inventory.old.clear();
         plan.inventory.successors.clear();
+        plan.inventory.current.clear();
+        plan.inventory.replacement.clear();
         plan.inventory.inflight.clear();
         plan.route.readers.clear();
     }
