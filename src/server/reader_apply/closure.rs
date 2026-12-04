@@ -468,6 +468,10 @@ pub(in crate::server) fn begin(
 }
 
 impl ParentHeld {
+    pub(in crate::server) fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
     pub(in crate::server) fn route(&self) -> &Route {
         &self.receipt.plan.route
     }
@@ -980,6 +984,10 @@ fn authenticate(
                     "no-readers authorization configuration",
                 ));
             }
+            if !plan.inventory.current.is_empty() || !plan.inventory.replacement.is_empty() {
+                return Err(ClosureError::Invalid("an ABSENT plan names no closure"));
+            }
+            return Ok(());
         }
     }
     let anchor = &t.selected_head;

@@ -2011,3 +2011,5 @@ fn b1_new_records_have_independent_canonical_goldens() {
         }
     }
 }
+#[path = "no_readers_authorization_k4_tests.rs"]
+mod k4_composition;
