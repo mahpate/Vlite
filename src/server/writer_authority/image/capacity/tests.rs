@@ -988,6 +988,9 @@ fn ledger_and_volume_reads_are_bounded_at_the_exact_limit() {
     }
 }
 
+/// S3's review of C1'' (ruling 6): a ledger write over `MAX_LEDGER_BYTES` is
+/// a full ledger, `Invalid("capacity ledger full")` (503), never `Capacity`
+/// (507): growing the volume would not clear it.
 #[test]
 fn oversized_ledger_write_is_refused_before_any_file_is_written() {
     let (_dir, volume, work) = fixture();
@@ -1005,7 +1008,10 @@ fn oversized_ledger_write_is_refused_before_any_file_is_written() {
     let path = volume.directory().join("ledger.json");
     let before = fs::read(&path).unwrap();
     let entries = fs::read_dir(volume.directory()).unwrap().count();
-    assert_eq!(volume.write_ledger(&ledger), Err(Unknown::Capacity));
+    assert_eq!(
+        volume.write_ledger(&ledger),
+        Err(Unknown::Invalid("capacity ledger full"))
+    );
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::read_dir(volume.directory()).unwrap().count(), entries);
 }
