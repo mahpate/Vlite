@@ -68,7 +68,7 @@ The pool implements R, S, K, B, V and G on item 0. I reviews each lane as owner 
 
 | Lane (accountable) | Exclusive new files | Exclusive hunks in existing files |
 |---|---|---|
-| **I** (S5, final integrator) | `failover_suffix/production.rs`, `failover_suffix/production_tests.rs`, `failover_suffix/reservation_context.rs`, `tenant_provisioning/suffix_context.rs`, `tenant_provisioning/no_readers_seam.rs` (the B→K seam), `tenant_provisioning/campaign_binding.rs` (amendment 2's verb) | Item 0's declarations in `failover_suffix.rs`, `failover_phase_two.rs` and `tenant_provisioning.rs`. In `failover_phase_two.rs` (S5's own file): the journal-only claim check the resolver shares with the driver (section 7). In `failover_lifecycle.rs` (S5's own file): `canonical_store`, which `store_id` and the store scopes share (amendment 2). In `tenant_provisioning/transfer.rs`: the invocation context, the resource takeover barrier, requalification and resume. In `admin.rs`: the D9 acceptance CLI verb (decision 35(f)), the `campaign-binding` verb (amendment 2), and replacing the CLI's `Unqualified` only after verified construction, keeping every other refusal. `suffix_seal.rs` and `suffix_seal_tests.rs`: only a demonstrated D2 gap. `admin/tests/transfer_verbs.rs` (and its `transfer_composition.rs` child): the E7 end-to-end tests. |
+| **I** (S5, final integrator) | `failover_suffix/production.rs`, `failover_suffix/production_tests.rs`, `failover_suffix/reservation_context.rs`, `tenant_provisioning/suffix_context.rs`, `tenant_provisioning/no_readers_seam.rs` (the B→K seam), `tenant_provisioning/campaign_binding.rs` (amendment 2's verb), `tenant_provisioning/trusted_invocation.rs` and `trusted_invocation_tests.rs` (amendment 3) | Item 0's declarations in `failover_suffix.rs`, `failover_phase_two.rs` and `tenant_provisioning.rs`. In `failover_phase_two.rs` (S5's own file): the journal-only claim check the resolver shares with the driver (section 7). In `failover_lifecycle.rs` (S5's own file): `canonical_store`, which `store_id` and the store scopes share (amendment 2). In `tenant_provisioning/transfer.rs`: the invocation context, the resource takeover barrier, requalification and resume. In `admin.rs`: the D9 acceptance CLI verb (decision 35(f)), the `campaign-binding` verb (amendment 2), the `transfer-stage` verb and `work`'s suffix flags (amendment 3), and replacing the CLI's `Unqualified` only after verified construction, keeping every other refusal. `suffix_seal.rs` and `suffix_seal_tests.rs`: only a demonstrated D2 gap. `admin/tests/transfer_verbs.rs` (and its `transfer_composition.rs` child): the E7 end-to-end tests. |
 | **R** (S5) | `control_state_suffix.rs`, `tenant_provisioning/guard_suffix.rs`, `failover_suffix/route_adapter.rs`, `failover_suffix/route_adapter_tests.rs` | In `control_state.rs`, beyond item 0's declaration: the optional transfer provenance and resource-fence state, the E4 and reservation atomic linkage, the takeover and history accessor, the conditional-write integration, and focused inline tests. In `tenant_provisioning/guard.rs`, beyond the declaration: the fence-aware handoff helper and version envelope, with no change to the generic guard's semantics. |
 | **S** (S2 C) | `failover_suffix/startup_adapter.rs`, `failover_suffix/startup_adapter_tests.rs` | None. No edit to S2's in-flight C2c, C2d or startup files; a missing producer accessor is S2's serialized follow-up. |
 | **A** (S3 B2) | `failover_suffix/admission_adapter_tests.rs` | None. S3's `Adapter` is the port, with no duplicate and no `writer_admission.rs` change. Its route binding generation comes from the trusted plan and profile, never L or A. |
@@ -111,6 +111,8 @@ impl Backend {
 }
 pub(super) struct ClosureAdapter; impl ClosureReplayPort for ClosureAdapter // Refused
 ```
+
+Amendment 3 ratifies round 1's shapes, `Backend<'a>` (it borrows K1's proof) and `ClosureAdapter::verified(sets, VerifiedEnrollment, &Binding)`, and adds `Backend::with_absent` for the ABSENT plan (section 4).
 
 **B** (`no_reader_sources.rs`):
 
@@ -164,7 +166,7 @@ trait NoReadersAuthorizer: Send + Sync {
     - runs WP-B1's `verify_no_readers_authorization(origin, RetainedAuthorization { name, bytes, etag, expected }, verified, plan)`. Here `expected` is the plan's authority object, and `origin` is a `ResolvedSeedOrigin` built from the held Transfer's trusted context, never from wire fields;
     - runs `Operations::verify_campaign_c4(.., C4Expected::SuffixLive { sources })`, and requires the C4 proof's `seed_authorization().raw_sha256` to equal the authorization's SHA-256;
     - maps WP-B1's and C4's errors: `Pending(Changed)` → `Changed`; other `Pending` and `Unsupported` → `Unavailable`; `Refused` → `Invalid`.
-  - B owns its authorizer and its factory (an `Operations` method that returns `Arc<dyn NoReadersAuthorizer>`). B proposes the factory's signature in its next round, and I freezes it on review.
+  - B owns its authorizer and its factory. Amendment 3 freezes the factory as `Operations::no_readers_authorizer(&self, campaign: NoReadersCampaign) -> Arc<dyn NoReadersAuthorizer>`, with `no_reader_roster`, and changes `C4Expected::SeedPreflight` to `{ invocation: &TrustedInvocation }` (section 4).
   - `VerifiedNoReaders::for_test` and `VerifiedCampaignC4::for_test` exist only under `cfg(test)`, so K can test its projection with a fake authorizer before WP-B1 is in its base.
 
 **V** (`image_quarantine/production.rs`):
@@ -310,7 +312,7 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
       --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]
   ```
 
-  - It is read-only and unaudited. On success it writes exactly two stdout lines, in order, before `vlite-server`'s report, which is not part of the contract.
+  - It is read-only and unaudited. On success it writes exactly two stdout lines, in order, before `vlite-server`'s report, which is not part of the contract. (Amendment 3 adds a third and a fourth line, below.)
   - Each line is `<marker> <JSON>`: printable ASCII, at most 16 KiB, with the JSON in RFC 8785 (JCS) form.
     1. `vlite.dd009-product-binding/1 {...}`: `{schema, scope, archive, archive_target_digest}`. The harness copies `scope`, `archive` and `archive_target_digest` into `CampaignBinding` verbatim.
     2. `vlite.dd009-seed-authorization/1 {...}`: `{schema, tenant_id, name, etag, raw_sha256, byte_length, bytes_base64}`. These are WP-B1's retained `no-readers-authorization.json` bytes in standard padded base64; they become the C4 foundation's `seed_authorization` artifact.
@@ -346,6 +348,192 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     | A2-M6: no line check | `if line.len() > MAX_LINE \|\| !line.bytes().all(\|b\| b == b' ' \|\| b.is_ascii_graphic()) {` → `if false {` | `a_line_is_printable_ascii_and_bounded` |
     | A2-M7: the digest over re-serialized bytes | `value: sha256_hex(bytes),` → `value: sha256_hex(&serde_json::to_vec(&serde_json::from_slice::<Target>(bytes).unwrap()).unwrap()),` | `the_archive_target_digest_is_the_exact_bytes` |
     | A2-M8 (`failover_lifecycle.rs`): no one-path check in `canonical_store` | `if joined(&format!("{endpoint}/{container}")) != joined(&id) {` → `if false {` | `store_scopes_are_the_transfer_store_ids`, `transfer::tests::dd009_the_store_id_names_the_path_the_connection_reads` |
+
+**Item 0 amendment 3: the trusted invocation inputs.** This covers the coordinator's proposal P0-P4, the rulings on S5's review of lane K round 1 (AB1-AB4, KF1-KF3), and lane V's request 2. The types are frozen in I's new `tenant_provisioning/trusted_invocation.rs`; the evidence resolver and the two stage lines are in `campaign_binding.rs`.
+
+- **P0. One context per verb invocation.**
+
+  ```rust
+  struct StorePair { store: Arc<dyn ObjectStore>, scope: TrustedStoreScope }   // store(), scope()
+  struct C4Refs { foundation: ArtifactRef, live: ArtifactRef }                 // foundation(), live()
+  struct InvocationFiles<'a> { control_target, authority_target, authority_key, evidence_target,
+      campaign_binding, c4_foundation, c4_live }                               // the verb's files
+  struct TrustedInvocation;                     // no serde, Clone or Default
+  impl TrustedInvocation {
+      fn connect(ops: &Operations, files: &InvocationFiles<'_>) -> Result<Self, ApiError>; // item 8
+      fn now_unix_ms(&self) -> Result<u64, ApiError>;  // the server's clock, read on every call
+      fn binding(&self) -> &CampaignBinding;
+      fn archive_target_bytes(&self) -> &[u8];
+      fn sets(&self) -> &Sets;
+      fn authority(&self) -> &StorePair;
+      fn operations(&self) -> &StorePair;
+      fn archive(&self) -> &StorePair;
+      fn evidence(&self) -> &StorePair;
+      fn c4(&self) -> &C4Refs;
+      fn claimed(self, objects: Objects, intent: Intent, landed: TransferLanded, owned: SuffixOwned)
+          -> Result<ClaimedInvocation, ApiError>;
+  }
+  struct ClaimedInvocation;                     // not Clone
+  impl ClaimedInvocation {
+      fn invocation(&self) -> &TrustedInvocation;
+      fn held(&self) -> &Held;                  // objects(), intent(), landed(), owned()
+      fn no_readers_campaign(&self) -> NoReadersCampaign;        // B
+      fn absent_plan_inputs(&self) -> Arc<dyn AbsentPlanInputs>;  // K
+      fn suffix_custody(&self) -> Arc<dyn SuffixCustody>;         // V
+  }
+  ```
+
+  - Only item 8's verb path calls `connect`, from the files the verb was given, through amendment 2's resolvers. Nothing deserializes an invocation. No packet or request field selects any part of it; the C4 refs select a packet, never a store.
+  - One invocation serves both verbs. The D9 acceptance verb uses it unclaimed: seed preflight, before any claim, with no Transfer. A transfer `work` run claims its suffix, then binds the invocation to the held Transfer with `claimed`.
+  - The binding's two halves:
+    - `scope`, `archive` and `archive_target_digest` are resolved live, as amendment 2's product half, and must equal those in `--campaign-binding-file`.
+    - The file's harness half is authenticated only by G's `verify`, against the create-only, provenance-checked acceptance (5(a), 35(f)). Nothing else trusts it.
+  - Item 0 scaffold: `connect` refuses `qualification_missing`, and K's and V's views refuse.
+- **P1. The invariants.** `TrustedInvocation` checks them when it is assembled, and `claimed` when it binds; anything else refuses `invocation_binding_mismatch`.
+  - Each pair's scope is the binding's: `authority` is `scope.authority`, `operations` is `scope.operations`, `archive` is `archive`.
+  - The sets read the authority pair's store under its prefix. `Sets` does not expose its data store, so `connect` builds the sets from the authority and archive pairs it connected.
+  - The operations pair is the operation records' own store (the same `Arc`) under their root, `{Operations::prefix}/`. B's `no_reader_domain` takes this pair and no other store.
+  - The archive and the authority are one archive target's: one endpoint, account and prefix.
+  - The evidence store is a container of its own in the archive's account: not the archive's, the authority's or the operation records' container (P4, and the C4 v1 contract's "the evidence container is in the archive's account").
+  - `claimed` requires:
+    - a Transfer of the binding's tenant, in both the payload and the intent;
+    - a grant and a T of that operation;
+    - a target whose `authority_store_id` is the authority pair's `{endpoint}/{container}`, and whose prefix is the pair's;
+    - the binding's installation, scope and lineage in the target.
+- **The views.** Each is a view of one claimed invocation (G's also of an unclaimed one); none replaces it.
+  - **G.** Item 8 implements G's `LiveBindings` over the invocation:
+    - `now_unix_ms` is `now_unix_ms()`, and `trusted_binding` is `binding()`;
+    - `operations_store` is `operations()`'s store and scope prefix;
+    - `artifact` reads only through `evidence()`, with `If-Match: retention_revision`, and checks the raw SHA-256 and length;
+    - G's `Invocation { binding }` is built from `binding()`.
+
+    G's other `LiveBindings` methods stay G's contract; item 8 implements them over the same invocation.
+  - **B.** `NoReadersCampaign` replaces B round 1's proposed struct. It is two shared `Arc`s (`Send + Sync + 'static`), with `invocation()` and `held()`. **The factory is frozen as follows**, replacing B's proposal:
+
+    ```rust
+    impl Operations {
+        fn no_readers_authorizer(&self, campaign: NoReadersCampaign) -> Arc<dyn NoReadersAuthorizer>;
+        fn no_reader_roster(&self, campaign: &NoReadersCampaign) -> Result<AbsentRoster, ClosureError>;
+    }
+    enum C4Expected<'a> { SeedPreflight { invocation: &'a TrustedInvocation },
+        SuffixLive { sources: &'a NoReaderSources<'a> } }
+    ```
+
+    - `no_reader_roster` gives K's ABSENT roster:
+      - `configuration_sha256` is WP-B1's approval digest, from the per-call verifier;
+      - `revision` is `H("vlite.dd009-absent-roster/1", C({authorization: ObjectRef, configuration_sha256}))`, stable for the transfer.
+    - `C4Expected::SeedPreflight` now takes the invocation, amending item 0's `{ coordination }`. B reads the seed chain through the authority pair, and the packets through the evidence pair.
+  - **K (AB1).**
+
+    ```rust
+    struct AbsentRoster { configuration_sha256, revision }  // new(): two lower-case SHA-256 hex digests
+    trait AbsentPlanInputs: Send + Sync {
+        fn roster(&self) -> Result<AbsentRoster, ClosureError>;                      // B
+        fn target_route(&self, startup: &contract::StartupBinding)
+            -> Result<control_state::Route, ClosureError>;                           // R
+        fn control_generation(&self) -> Result<u64, ClosureError>;                   // R
+        fn live_route(&self) -> Result<closure::Route, ClosureError>;                // R
+    }
+    impl Backend<'_> { fn with_absent(self, inputs: Arc<dyn AbsentPlanInputs>) -> Self; } // K round 3
+    ```
+
+    K's ABSENT `plan()`:
+    - `A` is the checkpointed plan's when K's ledger has one, because resume and `check_sources` require that exact plan. Otherwise it is `control_generation() + 1`. Only inside the adapter's `supersede` is `A` planned afresh, as `control_generation() + 1`, which must exceed the checkpointed `A`.
+    - `route.sha256` is `control_state::route_digest(target_route(startup))`, for the `startup` K received in `binding(identity, startup)`. `readers` is empty, and `binding_generation` comes from the binding.
+    - The inventory is exactly the closures K3's `authenticate` requires: the base in current, and the head (K1's anchor) in replacement.
+    - `desired` is 0 and every list is empty. Holds are K-ledger only (AB2), and `hold()` stays `Unavailable` for `ReaderEnrollment`.
+    - `live_route()` serves `route()` and `check_route`.
+  - **V (lane V request 2).**
+
+    ```rust
+    trait SuffixCustody: RecordOwnership + Send + Sync {
+        fn expected_lifecycle(&self, identity: &contract::SuffixIdentity, round: &contract::VolumeRoundRef,
+            readers: &closure::ResolvedClosure) -> Evidence<image_quarantine::Lifecycle>;
+    }
+    ```
+
+    - `expected_lifecycle` is the exact lifecycle that `round` records:
+      - `context`: the binding's installation (as `incarnation`), scope and lineage, the disposable-v1 profile, the authority prefix, and `identity`'s measurement profile;
+      - `operation`, `generation` (L), `owner`, `fence` and `transfer_digest` (T): the held grant's, which `identity` must name;
+      - `reservation` and `reservation_generation`: the retained reservation (`resolve_suffix_reservation`), which `identity` must name;
+      - `successor` and `successor_head`: the successor's claim and first head as the authority pair reads them now, which must be the startup this run observed;
+      - `reader`: `readers`' requirement; `round`: `round.round`.
+    - `check`, its `RecordOwnership`, accepts exactly a lifecycle that `expected_lifecycle` returned in this invocation, field for field. It accepts it only while live custody holds: `Operations::suffix_holds`, the tenant's slot at L, and the retained reservation. Every read is fresh, any error is Pending, and custody stays held.
+    - V's `ObjectRecordStore::fenced` takes it as `ownership`.
+    - V's items 1 and 4 go to S2 as producers. Item 3 follows K rounds 2 and 3.
+- **P3. The stage lines** (with the coordinator's ruling on stage references). Each stage line carries a product object's exact bytes, in the `vlite.dd009-seed-authorization/1` line's shape. The harness republishes the bytes create-only as an evidence object (`objects/<raw_sha256>`, `application/json`), so every packet reference, the stage's included, is an ordinary evidence reference. B derives the expected stage by reading the product objects through the invocation's pairs, and compares exact bytes, `raw_sha256` and `byte_length` with the packet's references. It never compares a `retention_revision` with a product ETag; a product ETag on the packet wire would be a separate `product_etag` field.
+  - **`ProductObject` = `{schema, tenant_id, name, etag, raw_sha256, byte_length, bytes_base64}`**: the product name, the product ETag, and the exact bytes in standard padded base64.
+  - `campaign-binding` writes four lines. After amendment 2's two, it writes:
+    3. `vlite.dd009-seed-intent/1`: a `ProductObject` of WP-B1's retained `{prefix}seed-origins/v1/{tenant}/seed-intent.json`;
+    4. `vlite.dd009-seed-receipt/1`: likewise, of `seed-receipt.json`.
+
+    The seed-preflight stage is `{kind: "seed-preflight", seed_intent, seed_receipt}` over the republished bytes. B reads both leaves through the authority pair.
+  - A new read-only verb prints the suffix-live stage:
+
+    ```text
+    vlite-server tenant-deployment transfer-stage --operation <32 hex>
+        --authority-target-file <file> [--authority-shared-key-file <file>]
+        --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]
+    ```
+
+    - Its one line is `vlite.dd009-c4-stage/1 {schema, tenant_id, operation_id, attempt_id, fence, name, etag, raw_sha256, byte_length, bytes_base64}`:
+      - `operation_id`: the transfer;
+      - `attempt_id`: a fresh product attempt without an execution label (`worker::attempt_id(None)`), so it is in the packet's `[A-Za-z0-9._-]{1,128}`;
+      - `fence`: the journal's fence plus one (`suffix_predecessor`), at least 1;
+      - the object fields: the reservation claim T ran under, by its name `SuffixReservation::reservation_id()` (`resolve_suffix_reservation`). **It is read through the operations pair**, not the authority pair as the proposal said: the phase-two journal is `{Operations::prefix}/failover/` in the operation records' store (`transfer.rs:140-141`).
+    - The suffix-live stage is `{kind: "suffix-live", operation_id, attempt_id, fence, reservation}`, with `reservation` over the republished bytes. B derives `operation_id`, `attempt_id` and `fence` from the held grant, and the reservation's bytes through the operations pair.
+    - It writes nothing.
+  - The suffix run then takes that stage:
+
+    ```text
+    vlite-server tenant-deployment work --operation <32 hex>
+        --authority-target-file <file> [--authority-shared-key-file <file>]
+        --suffix-attempt <attempt_id> --suffix-fence <fence>
+        --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>]
+        --c4-foundation-file <file> --c4-live-file <file>
+        --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>] [--aca-job <job>]
+    ```
+
+    - The suffix flags come all together or not at all. Without them, `work` keeps today's behaviour.
+    - The claim uses exactly `--suffix-attempt`. Before claiming, it refuses `fence_stale` unless the predecessor's fence plus one is `--suffix-fence`.
+    - **It never takes the lost-acknowledgement adoption path** (`claim_suffix`'s `journal.attempt == attempt` branch). A journal that already names the attempt refuses. Otherwise two runs given one stage would hold one grant, and AB3's same-grant re-verification would admit both. A lost acknowledgement therefore costs a new stage and a new live packet.
+    - Why a separate verb: attempt IDs are random per invocation (`worker.rs:140-156`), so only a product verb can name one in advance. The alternative, one invocation waiting for a packet at a stage-digest name, was rejected because it holds custody while it waits on the harness.
+  - Each line is bounded at 16 KiB, so a product object over about 12 KiB is refused (`campaign_binding_unencodable`) rather than printed. WP-B1 allows 64 KiB per leaf; its leaves are small JSON records today.
+  - The golden lines are pinned in `campaign_binding::tests::amendment3_the_stage_lines_are_frozen`, and the IDs and the fence in `amendment3_the_transfer_stage_is_in_the_packets_grammar`.
+  - Item 8 implements both verbs and the `work` flags, and runs `s8-scenarios.test.ps1`, which pins `admin.rs`'s `Command::Work`, `work(` and `work_with(`.
+- **P4. The evidence store.**
+  - `--evidence-target-file` names a `cloud_backup::Target` with one container. `campaign_binding::evidence_scope` resolves it through the same resolver, and refuses a coordination container.
+  - P1 requires it to be a container of its own in the archive's account.
+  - B requires `foundation.evidence_container_id` to be lower(`{rg}/providers/Microsoft.Storage/storageAccounts/{evidence.account}/blobServices/default/containers/{evidence.container}`).
+  - B reads every `ArtifactRef` through `evidence()` under its prefix, with `If-Match: retention_revision`.
+  - The binding is unchanged.
+- **The coordinator's rulings on lane K round 1, recorded.**
+  - **AB2, for ABSENT only.** Holds are K-ledger only: create-only, with a fixed ID, released only after Drained. Residual: GC is not hold-aware.
+  - **AB3.**
+    - B's single use is keyed by `invocation_id` and bound to exactly one `SuffixLiveStage`, the grant's.
+    - Re-verification within the grant (the same `invocation_id` and identical stage bytes) adopts the existing journal record after an exact readback. Anything else refuses.
+    - Freshness (300 s, with 30 s skew) is re-checked on every call.
+    - B adds one test, and K one with a real authorizer.
+  - **AB4.** `archive_reference` becomes production for ABSENT only. The Handoff domain stays gated until the archive owner states completeness. **The completeness statement** is defined here:
+    - For a head H, a reader of H reads exactly `manifest.json`, `objects/{d}` for each object the manifest names, each checkpoint's segment and bundle, and the index.
+    - Its executable check copies only those objects into an empty store, opens it at H, and reads everything.
+    - GC must protect unreleased K-ledger holds before Handoff relies on them.
+  - **K round 3** also takes:
+    - KF1: `pin_names` accepts an empty page that carries a marker, bounded by a page budget and the repeated-marker check;
+    - KF2: `current()` acts under the held's own owner, or the adapter is per grant and built per run (item 8 builds it per run either way);
+    - KF3: recorded as a residual (each hold embeds the full plan).
+- **Section 3 ratifications.** K's `Backend<'a>` (it borrows K1's proof) and `ClosureAdapter::verified(sets, VerifiedEnrollment, &Binding)` replace item 0's `Backend` and `Backend::verified` shapes.
+- **Evidence** (the amendment-3 commit; its mutants follow in a separate commit, as amendment 2's did).
+  - Tests:
+    - `trusted_invocation::tests::amendment3_{connect_refuses_until_item_8, an_invocation_holds_its_connected_pairs, every_pair_must_be_the_bindings (15 rows), claimed_binds_the_held_transfer_and_its_views_share_it, claimed_refuses_a_transfer_that_is_not_the_bindings (10 rows), k_absent_plan_inputs_refuse_until_item_8, v_suffix_custody_refuses_until_item_8, the_absent_roster_is_two_sha256_digests}`;
+    - `campaign_binding::tests::amendment3_{the_evidence_scope_is_one_container, the_stage_lines_are_frozen, the_transfer_stage_is_in_the_packets_grammar}`.
+  - These are new types and scaffolds, so there is no pre-change behavioural red. The mutants are the behavioural evidence.
+  - Validation:
+    - `cargo test --locked --features server --lib --no-fail-fast`: 3689 passed, 0 failed, 10 ignored;
+    - after the last test-only edits (type aliases and rustfmt): the selectors `server::tenant_provisioning::trusted_invocation`, `server::tenant_provisioning::campaign_binding` and `...::suffix::qualification`, 23 passed;
+    - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean;
+    - `s8-scenarios.test.ps1`: 584 passed.
+  - The seam line also adopts S3's CR-A-1 (`4cf4fd2a`, `Landed::over`), merged as `3d40688c`.
 
 ## 5. Sequence
 
