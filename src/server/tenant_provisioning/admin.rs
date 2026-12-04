@@ -1571,7 +1571,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// Bound for a request file: the operation records' own bound.
 fn read_request(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -1654,6 +1654,15 @@ pub(super) enum Command {
         control_target: PathBuf,
         authority_target: PathBuf,
         authority_key: Option<PathBuf>,
+    },
+    /// DD-009 E7 item 0 amendment 3 P3: the suffix-live stage of a transfer
+    /// as one stdout line, naming the fresh `attempt` the next `work` run
+    /// claims ([`super::campaign_binding::transfer_stage_verb`]); read-only,
+    /// unaudited.
+    TransferStage {
+        operation: String,
+        attempt: String,
+        authority: transfer::Authority,
     },
 }
 
@@ -2091,6 +2100,18 @@ pub(super) fn run(
             &tenant,
             &mut std::io::stdout().lock(),
         ),
+        Command::TransferStage {
+            operation,
+            attempt,
+            authority,
+        } => super::campaign_binding::transfer_stage_verb(
+            &deployments.ops,
+            &deployments.objects,
+            &authority,
+            &operation,
+            &attempt,
+            &mut std::io::stdout().lock(),
+        ),
         Command::Transfer {
             tenant,
             request,
@@ -2251,7 +2272,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         "migrate" => Some(Kind::Migrate),
         "retire" => Some(Kind::Retire),
         "status" | "archive-target" | "approve-readers" | "work" | "transfer-report"
-        | "transfer" | "campaign-binding" => None,
+        | "transfer" | "campaign-binding" | "transfer-stage" => None,
         other if Verb::parse(other).is_some() => None,
         _ => return Err(usage("the verb is not recognized")),
     };
@@ -2275,6 +2296,9 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         }
         None if verb == "transfer-report" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),
         None if verb == "campaign-binding" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),
+        None if verb == "transfer-stage" => {
+            allowed.extend(["--operation"].iter().chain(&AUTHORITY))
+        }
         None if verb == "transfer" => {
             allowed.extend(["--tenant", "--request-file"].iter().chain(&AUTHORITY))
         }
@@ -2372,6 +2396,16 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
                 authority_key,
             }
         }
+        // The attempt is fresh and carries no execution label
+        // (`worker::attempt_id(None)`): the live packet's grammar.
+        None if verb == "transfer-stage" => Command::TransferStage {
+            operation: utf8("--operation", required("--operation")?)?,
+            attempt: super::worker::attempt_id(None)
+                .map_err(|error| format!("{}: {}", error.code, error.message))?,
+            authority: connect(
+                authority_files.ok_or_else(|| usage("--authority-target-file is required"))?,
+            )?,
+        },
         None if verb == "work" => {
             let attempt = super::worker::attempt_id(aca_job)
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;

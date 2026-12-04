@@ -238,6 +238,13 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
   - the ABSENT K3 branch: WP-B1's approval digest and the C4 evidence digest;
   - the acceptor principal.
 - (c) G re-verifies every live-checkable binding on each invocation, before the claim: the running binary, the scope and target, the successor's capacity profile through S2's evidence, and the C4 evidence. A mismatch, or anything unreadable, refuses before any claim or effect.
+  - **Amended 2026-12-04 (CR-I8-1, coordinator ruling):** "before any claim or effect" means before any claim or fencing effect.
+    - B's pre-claim C4 check is `C4Expected::StagedSuffix` (lane B round 4). It verifies SuffixLive's stage, scope and reservation against the trusted `--suffix-attempt`, `--suffix-fence` and the landed Transfer, without a held grant.
+    - Its create-only C4 consumption record, written only after every check passes, is the only permitted pre-claim write. It fences nothing, and a refused check writes nothing.
+    - If G refuses after a staged C4, the record stays. A retry with the same stage adopts it, and a different stage refuses (AB3).
+    - After the staged claim, B's per-call `SuffixLive` verification adopts the record by exact readback.
+    - `work`'s order is: `TrustedInvocation::connect`; B's staged C4; G's `verify`; the staged non-adopting claim with its fence pre-check; `claimed`; the runner. Every refusal before the claim leaves the previous suffix owner unfenced.
+    - Until lane B round 4 lands, the staged-C4 step refuses in production.
 - (d) Any other domain refuses, so general production stays `qualification_missing` and its gates stay NOT PASSED.
 
 **Ruling 6:** C4 for S8 only.
@@ -795,3 +802,147 @@ The follow-up is test-only:
 | CB-10a | `let authorization = read_exact(store.as_ref(), verified.reference())?;` → `let authorization = store.get(&verified.reference().name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by `render_reads_each_printed_object_again_by_its_digest_and_etag`: other bytes give 409 `seed_publish_receipt_mismatch` |
 | CB-10b | `let intent = read_exact(store.as_ref(), &chain.seed_intent)?;` → `let intent = store.get(&chain.seed_intent.name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by the same test: the changed intent is printed (`Ok`) |
 | CB-10c | `let receipt = read_exact(store.as_ref(), &chain.seed_receipt)?;` → `let receipt = store.get(&chain.seed_receipt.name, MAX_CHAIN_OBJECT)?.bytes;` | survived, 15 passed | killed by the same test: the changed receipt is printed (`Ok`) |
+
+## 9. Lane I: the transfer-stage verb (item 8)
+
+Item 8 implements amendment 3 P3's read-only `transfer-stage` verb, in place of item 0's refusal:
+
+```text
+vlite-server tenant-deployment transfer-stage --operation <32 hex>
+    --authority-target-file <file> [--authority-shared-key-file <file>]
+    --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]
+```
+
+- **The CLI** (`admin.rs`) connects the authority target as the other transfer verbs do (`connect(files)`). It takes a fresh attempt without an execution label (`worker::attempt_id(None)`), so the attempt is in the live packet's grammar. `transfer-stage` is in the verb list and the usage text, and admits only `--operation` beside the authority flags.
+- **The verb** (`campaign_binding::transfer_stage_verb`) refuses a malformed operation ID 404 `operation_not_found` before any store request. It then loads the operation and takes its stage from `transfer::suffix_stage`, which reads, in this order:
+  1. the transfer's target and that target's authority names (`authority.names`): another authority is `lifecycle_target_mismatch`;
+  2. T landed and sealed (`landed`), else 409 `transfer_not_landed`;
+  3. a transfer that does not end at T (`ends_at_t`): the unrouted headless transfer is 409 `suffix_headless`;
+  4. the reservation T ran under, through `resolve_suffix_reservation` over the phase-two journal;
+  5. that reservation claim's exact bytes and ETag, by its name (`SuffixReservation::reservation_id()`), **through the operation records' store**, bounded at 64 KiB. A missing claim is 409 `transfer_refused`; any other failure is 503 `transfer_indeterminate`;
+  6. the reservation resolved again, so the claim read still holds: exactly the sealed reservation, with no newer generation. A refusal passes through. The reservation itself cannot differ, because both resolutions read it from the sealed `TransferPrepared` record, which T's receipt pins byte for byte;
+  7. the fence the next suffix claim takes: the suffix journal's predecessor fence plus one (`SuffixPredecessor::fence`, a new read-only accessor in `failover_suffix/journal.rs`).
+- It renders the one `vlite.dd009-c4-stage/1` line with amendment 3's frozen `transfer_stage` and `line`, writes it once, and returns a JSON summary. It writes no object and authorizes nothing; B derives the expected stage from the held grant and the operation records' store itself.
+
+**Tests**, under `server::tenant_provisioning::campaign_binding`. `transferred(head)` performs T over a served disposable-v1 authority in a store of its own (`Landed::over`).
+
+| Test | Pins |
+|---|---|
+| `e7_transfer_stage_prints_the_stage_the_next_claim_takes` | the line names the transfer, the attempt, the journal's fence plus one, and T's reservation claim by name, ETag and exact bytes, read through the operation records' store. Nothing is written, and the next claim from that predecessor takes exactly that fence |
+| `e7_transfer_stage_refuses_another_authority_a_transfer_without_a_suffix_or_no_operation` | another authority prefix is `lifecycle_target_mismatch`, an unrouted headless transfer `suffix_headless`, and an unknown operation `operation_not_found`. A malformed operation ID is `operation_not_found` while every read of the operation records' store refuses, so it is refused before any store request. Nothing is printed |
+| `e7_transfer_stage_resolves_the_reservation_again_after_reading_its_claim` | a first world pins the claim's read count (one per resolution, and the verb's own); then the second resolution cannot read the claim: 503 `transfer_indeterminate`, and nothing is printed |
+| `e7_the_cli_stage_verb_takes_the_operation_and_the_authority_target` | the CLI requires `--operation` and `--authority-target-file`, refuses any other option, and reads the authority target before the admin directory is touched |
+
+**Red.** The 4 tests were written first, against a stub verb that refused 409 `transfer_stage_unavailable` and a CLI without the verb. All 4 failed by assertion (`ts-red.txt`, 0 passed, 4 failed):
+- the CLI test: "invalid_arguments: the verb is not recognized";
+- the success and re-resolution tests: `unwrap()` on `Err(transfer_stage_unavailable)`;
+- the refusal test: `transfer_stage_unavailable` where `lifecycle_target_mismatch` was expected.
+
+**Green.** `server::tenant_provisioning::campaign_binding`: 19 passed, 0 failed.
+
+**Mutants.** Each is one exact replacement (`mutations-ts.ps1` over `mutate2.ps1` in the S5 session files), run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::campaign_binding` after a genuine baseline (`Compiling vlite`, 20 passed). Each file is then restored and its SHA-256 checked.
+
+All compiled, and all are killed by a failed assertion:
+
+| Id | Patch | Killed by |
+|---|---|---|
+| TS-1 | `authority.names(target)?;` deleted: any authority | `refuses_another_authority_...`: another authority's stage is printed (`unwrap_err` on `Ok`) |
+| TS-2 | `if ends_at_t(` → `if false && ends_at_t(` | `refuses_another_authority_...`: the headless transfer's stage is printed |
+| TS-3 | the second `resolve()?;` deleted | `resolves_the_reservation_again_after_reading_its_claim`: the pinned world's claim reads drop to two, so the armed fault is still pending after the verb |
+| TS-4 | `.checked_add(1)` → `.checked_add(0)` | `prints_the_stage_the_next_claim_takes`: the line names the journal's own fence, not the next claim's |
+| TS-5 | `ops.store.get(` → `authority.store.get(`: the claim read through the authority's store | `prints_the_stage_the_next_claim_takes` and `resolves_the_reservation_again_after_reading_its_claim`: 409 `transfer_refused`, the claim is not there |
+| TS-6 | `if !super::is_hex(operation, 32) {` → `if false {` | `refuses_another_authority_...`: `operation_store_unavailable` where `operation_not_found` |
+
+Two rows were strengthened during the campaign; the first-round logs are kept as `TS-3-r1.log` and `TS-6-r1.log`:
+- **TS-6 first survived** (20 passed). `Operations::load` also answers `operation_not_found` for a malformed ID, but only after a store request. The refusal test now refuses every read of the operation records' store before the malformed-ID call, and the rerun kills TS-6.
+- **TS-3** first replaced `if resolve()? != reservation {` with `if false && resolve()? != reservation {`, and was killed by the read-count pin. That comparison cannot fail, as step 6 explains, so the code is now `resolve()?;`, and TS-3 deletes it. It is killed again on the rerun.
+
+**Validation:**
+- `cargo test --locked --features server --lib --no-fail-fast`, with HA `73cb100d` (batch 47) merged: 3904 passed, 0 failed, 13 ignored.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo +1.100.0 fmt --check`: clean.
+- `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`, which pins `admin.rs`'s `Command::Work`, `work(` and `work_with(`: 596 checks passed.
+
+**Residual, NOT RUN.** Connecting to a live authority is not exercised offline, as for section 8. No Azure call was made.
+
+## 10. Lane I: the trusted invocation's `connect`, and the staged claim (item 8)
+
+**`TrustedInvocation::connect`** (P0, P1) replaces item 0's refusal. Amendment 3, note 3: `InvocationFiles` gains `evidence_key`, from `--evidence-shared-key-file`, which P3's `work` line already names. In this order:
+1. It reads each of the six files once, exactly and bounded (`backup_policy::read_limited`), before anything is connected. A target file it cannot read is 400 `invalid_target`; the binding or a C4 reference file is 400 `invocation_file_invalid`.
+2. It parses the authority and evidence targets, and resolves the evidence store's scope (`campaign_binding::evidence_scope`). An evidence target that names a coordination container is 400 `invalid_target` (P4).
+3. It reads only the explicit key files (502 `invalid_shared_key`), never an ambient key, and connects from the bytes it read:
+   - the authority target;
+   - the authority target's data container alone, as a target of its own (`archive_target`), because `Sets` does not expose its data store;
+   - the evidence target.
+
+   A refusal keeps its code, as 502. Connecting does no I/O.
+4. `assemble`, the testable core:
+   - parses the control target, the binding file (`CampaignBinding`, strict) and both C4 references (`ArtifactRef`);
+   - reads the authority record through the connected authority store. Only a disposable-v1 record is accepted (409 `profile_unsupported`);
+   - computes the live product half with amendment 2's `product_binding`, over the record's installation, scope and lineage, the binding's tenant, both targets, the authority target file's exact bytes and the operation records' root. It must equal the file's `scope`, `archive` and `archive_target_digest`, else 409 `invocation_binding_mismatch`;
+   - builds the sets over the authority and archive stores under the authority prefix, and each pair at its live scope, with the operations pair over `ops`'s own store. `new` then checks P1.
+
+   The binding's harness half is authenticated only by G's `verify` (P0).
+
+Unlike the campaign-binding verb, `connect` connects from the bytes it read, so it needs no re-read: every scope, the digest and the connection derive from one read of each file.
+
+`connect` is `connect_with` over production's connector, `azure::connect`'s coordination store. The seam is private, so `connect` stays the only production constructor; tests pass a connector that records each connection over fake stores.
+
+**The staged claim** (P3): `Operations::claim_staged_suffix(objects, intent, attempt, fence, landed, expected)`, in `failover_suffix/journal.rs`, claims exactly `--suffix-attempt` at `--suffix-fence`:
+- unless `fence` is the predecessor's fence plus one, it refuses `actuator_fence_stale` before anything is written;
+- it shares `claim_suffix`'s body (`claim_suffix_with`), without the lost-acknowledgement adoption. A journal that already names the attempt refuses `actuator_fence_stale`, so two runs given one stage never both hold its grant, and a lost acknowledgement costs a new stage;
+- `claim_suffix` is unchanged: it still adopts.
+
+`work`'s suffix flags, which take the staged claim, follow in the next slice.
+
+**Tests** (selector `cargo test --locked --features server --lib -- server::tenant_provisioning::trusted_invocation server::tenant_provisioning::suffix_journal`):
+- `trusted_invocation::tests::item8_connect_reads_every_file_before_connecting` (11 rows): each file is read before any key or connection, and refuses with its own code and name. A missing key file refuses only once every file was read. A binding that is not one refuses only after connecting, which does no I/O.
+- `trusted_invocation::tests::item8_connect_connects_the_authority_its_archive_and_the_evidence`: `connect`'s success path, offline, through a connector seam (`connect_with`; production's connector is `azure::connect`'s coordination store). It records exactly three connections, in order:
+  - the authority target, with its key;
+  - its data container alone, the archive, with that key;
+  - the evidence target, with its own key.
+
+  It then holds those stores, the binding, the authority target's bytes and the C4 references.
+- `trusted_invocation::tests::item8_connect_assembles_the_live_product_half_and_the_named_files`: each pair at its live scope, the operations pair over `ops`'s own store, and the sets over the authority and archive stores.
+- `trusted_invocation::tests::item8_the_archive_is_the_authority_targets_data_container`.
+- `trusted_invocation::tests::item8_connect_refuses_what_is_not_the_live_binding` (18 rows):
+  - the 8 product-half rows (installation, scope, lineage, authority container, operations root, archive container, archive target digest, and an equal authority target written differently) pin the product-half comparison's own message;
+  - the 2 evidence rows pin P1's own message;
+  - the rest pin their codes.
+- `suffix_journal::tests::item8_a_staged_claim_takes_exactly_its_attempt_and_fence`, and `item8_a_staged_claim_never_adopts_a_lost_acknowledgement`, which uses `Fault::After` on the claim's CAS.
+- Removed: item 0's scaffold pin `amendment3_connect_refuses_until_item_8`.
+
+**Red.** The tests use the new API, so the pre-change tree does not compile them. The red is the pre-change behaviour restored in place (mutants R1, R2 and R4 on the final tree), each failing by assertion:
+- **R1:** `connect` refuses at entry, as item 0's scaffold did. Killed by `item8_connect_reads_every_file_before_connecting` ("the control target": `(409, "qualification_missing")` instead of `(400, "invalid_target")`) and `item8_connect_connects_the_authority_its_archive_and_the_evidence` (42/2, round 2).
+- **R2:** `assemble` refuses at entry. Killed by `item8_connect_refuses_what_is_not_the_live_binding`, `item8_connect_assembles_the_live_product_half_and_the_named_files` and `item8_connect_reads_every_file_before_connecting` (40/3).
+- **R4:** the staged claim is `claim_suffix`: it adopts, and has no fence pre-check. Killed by both staged-claim tests (41/2).
+
+**Mutants** (`mutations-i8.ps1`, harness `mutate2.ps1`; one unique replacement each, restored and hash-checked). Round 1 ran on 46b9d053 with 43 tests. Round 2 ran on the final tree with 44 tests, re-running R1, M2 and M10 after the connector seam and the pinned rows. Results are passed/failed:
+
+| ID | Mutation | Result | Killed by |
+|---|---|---|---|
+| M0 | `archive_target` returns the authority target unchanged | 42/1 | `item8_the_archive_is_the_authority_targets_data_container` |
+| M1 | the product-half comparison off | 42/1 | `item8_connect_refuses_what_is_not_the_live_binding` |
+| M2 | the `archive` comparison dropped | round 1: survived; round 2: 43/1 | round 1: P1's `new` refused the same row with the same code (`:434`, over the same value). Round 2, with the row pinning the product-half message: "another archive container: … the archive store is not the binding's archive scope" |
+| M3 | the `archive_target_digest` comparison dropped | 42/1 | `item8_connect_refuses_what_is_not_the_live_binding` |
+| M4 | the disposable-v1 check off | 42/1 | `item8_connect_refuses_what_is_not_the_live_binding` |
+| M5 | the digest over re-serialized authority bytes, not the file's | 42/1 | `item8_connect_refuses_what_is_not_the_live_binding` ("an equal authority target, written differently") |
+| M8 | the key files read before the six files | 42/1 | `item8_connect_reads_every_file_before_connecting` |
+| M9 | the evidence-scope pre-check removed | 42/1 | `item8_connect_reads_every_file_before_connecting` |
+| M10 | the archive connected with the authority target, not its data container | round 1: survived; round 2: 43/1 | round 1: no offline test observed the connected container. Round 2: `item8_connect_connects_the_authority_its_archive_and_the_evidence` (the second connection is the authority target) |
+| M11 | the evidence key read from the authority key file | 42/1 | `item8_connect_reads_every_file_before_connecting` |
+| S1 | the staged claim's fence pre-check off | 42/1 | `item8_a_staged_claim_takes_exactly_its_attempt_and_fence` |
+| S2 | the `!adopt` refusal off | 41/2 | both staged-claim tests |
+| S3 | `claim_suffix` without adoption | 41/2 | `item8_a_staged_claim_never_adopts_a_lost_acknowledgement`, and the existing `unknown_claim_retries_same_attempt_and_finishes_high_water_readback`: `claim_suffix` still settles its own lost acknowledgement |
+
+All 13 guard mutants and the 3 reds are killed in their final round.
+
+**Validation:**
+- the selector above: 44 passed, 0 failed;
+- `cargo fmt --all -- --check`: exit 0;
+- `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 596 checks passed;
+- `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3910 passed, 0 failed, 13 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: exit 0.
+
+**Residuals:**
+- `connect`'s success path now runs offline, through the connector seam over fake stores. NOT RUN: `azure::connect` itself against a live store, Azurite or the S8 campaign. No Azure call was made.
+- The operations scope is resolved from `--target-file`'s bytes as `connect` reads them, while the CLI connected `ops` from its own read of that file. A file replaced between the two reads could name another container than `ops`'s store. P1 pins the store (`Arc::ptr_eq`) and root, but the scope's container is not re-derived from `ops`. The campaign-binding verb has the same property (amendment 2).

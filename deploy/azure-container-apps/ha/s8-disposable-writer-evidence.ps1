@@ -337,9 +337,10 @@ function Test-VLiteS8SetId($Value) {
 }
 
 function Assert-VLiteS8RunIdentity($Identity) {
+    # S7a finding 1 (HA batch 45): an installation ID is 16 lowercase hex (backup_policy::valid_installation).
     $id = '\A[A-Za-z0-9._-]{1,128}\z'
     if ($Identity -isnot [Collections.IDictionary] -or
-        $Identity.installationId -isnot [string] -or $Identity.installationId -cnotmatch $id -or
+        -not (Test-VLiteS8Hex $Identity.installationId 16) -or
         $Identity.scopeId -isnot [string] -or $Identity.scopeId -cnotmatch $id -or
         -not (Test-VLiteS8Hex $Identity.lineage 16)) {
         throw 'run identity (installationId, scopeId, lineage) required'

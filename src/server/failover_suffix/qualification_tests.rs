@@ -1217,10 +1217,7 @@ fn suffix_stage_is_consumed_but_cannot_publish_seed_acceptance() {
             operation_id: "operation".into(),
             attempt_id: "attempt".into(),
             fence: 1,
-            reservation: reference.clone(),
-            custody_before: reference.clone(),
-            custody_after: reference.clone(),
-            route_history: reference,
+            reservation: reference,
         })),
     );
     assert!(

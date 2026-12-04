@@ -42,6 +42,14 @@ pub(in crate::server) struct SuffixPredecessor {
     generation: u64,
 }
 
+impl SuffixPredecessor {
+    /// The journal's fence when it was read: the next suffix claim takes
+    /// this plus one (`transfer-stage`, item 0 amendment 3 P3).
+    pub(in crate::server) fn fence(&self) -> u64 {
+        self.fence
+    }
+}
+
 #[derive(Debug)]
 pub(in crate::server) struct SuffixOwned {
     operation_id: String,
@@ -212,6 +220,43 @@ impl Operations {
         landed: &TransferLanded,
         expected: &SuffixPredecessor,
     ) -> Result<SuffixOwned, ApiError> {
+        self.claim_suffix_with(objects, intent, attempt, landed, expected, true)
+    }
+
+    /// DD-009 E7 item 0 amendment 3 P3: the claim a staged suffix run
+    /// takes, exactly `attempt` at `fence`, which `transfer-stage` printed
+    /// for the predecessor `expected`. It refuses `fence_stale` unless
+    /// `fence` is `expected`'s fence plus one, and whenever the journal
+    /// already names `attempt`: it never adopts a lost acknowledgement, so
+    /// two runs given one stage cannot both hold its grant. A lost
+    /// acknowledgement costs a new stage.
+    pub(in crate::server) fn claim_staged_suffix(
+        &self,
+        objects: &Objects,
+        intent: &Intent,
+        attempt: &str,
+        fence: u64,
+        landed: &TransferLanded,
+        expected: &SuffixPredecessor,
+    ) -> Result<SuffixOwned, ApiError> {
+        if expected.fence.checked_add(1) != Some(fence) {
+            return Err(fence_stale());
+        }
+        self.claim_suffix_with(objects, intent, attempt, landed, expected, false)
+    }
+
+    /// The suffix claim from the predecessor `expected`. Only with `adopt`
+    /// does the exact CAS made from that predecessor settle its own lost
+    /// acknowledgement; without it, a journal naming `attempt` refuses.
+    fn claim_suffix_with(
+        &self,
+        objects: &Objects,
+        intent: &Intent,
+        attempt: &str,
+        landed: &TransferLanded,
+        expected: &SuffixPredecessor,
+        adopt: bool,
+    ) -> Result<SuffixOwned, ApiError> {
         if !text(attempt) || attempt.len() > 128 {
             return Err(invalid("actuator attempt is invalid"));
         }
@@ -287,12 +332,16 @@ impl Operations {
             }
             // Only the exact CAS made from this predecessor can settle a
             // lost acknowledgement. Never refresh a losing predecessor.
-            if journal.attempt.as_deref() == Some(attempt)
-                && journal.fence == epoch
-                && journal.generation == generation
-                && journal.suffix.is_some()
-            {
-                return Ok((None, ()));
+            if journal.attempt.as_deref() == Some(attempt) {
+                if !adopt {
+                    return Err(fence_stale());
+                }
+                if journal.fence == epoch
+                    && journal.generation == generation
+                    && journal.suffix.is_some()
+                {
+                    return Ok((None, ()));
+                }
             }
             if journal.attempt != expected.attempt
                 || journal.fence != expected.fence

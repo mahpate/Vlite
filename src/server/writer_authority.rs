@@ -294,6 +294,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_image_capacity_invalid"
         | "writer_image_base_missing"
         | "writer_image_attempt_exists"
+        | "writer_image_membership_sealed"
         | "writer_archive_state_not_fresh"
         | "lifecycle_reserved"
         | "lifecycle_write_disabled"

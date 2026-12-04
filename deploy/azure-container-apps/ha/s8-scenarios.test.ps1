@@ -97,8 +97,9 @@ try {
     Assert (($mirror -join "`n") -ceq ($expected -join "`n")) "dd009-s8-readiness.md section 6 no longer mirrors the table:`n$($mirror -join "`n")"
     # Slice F2: section 1 mirrors the plan. Each planned resource's exact ID under ROOT/providers/
     # (R for the run ID), whether it is tagged and its cleanup rank, in creation order; and each
-    # identity's grants: AcrPull on the registry, then the containers per Blob role. Every row of
-    # the grants table is read, so a row for an identity the plan no longer has fails too (F2f).
+    # identity's grants, then the run actor's (decision 36 item 6): AcrPull on the registry, then
+    # the containers per Blob role. Every row of the grants table is read, so a row for an identity
+    # the plan no longer has fails too (F2f), and every planned grant's assignee has a row.
     $subsection = ''
     $resourceRows = [Collections.Generic.List[string]]::new()
     $grantRows = [Collections.Generic.List[string]]::new()
@@ -109,7 +110,7 @@ try {
         $cells = @($line.Split('|') | ForEach-Object { $_.Trim() })
         if ($subsection -ceq '### The planned temporaries' -and $cells[2] -cmatch '\A`([^`]+)`\z') {
             $resourceRows.Add("$($Matches[1]) tagged=$($cells[3]) rank=$($cells[4])")
-        } elseif ($subsection -ceq '### Grants' -and $cells[1] -cne 'Identity') {
+        } elseif ($subsection -ceq '### Grants' -and $cells[1] -cne 'Assignee') {
             $grantRows.Add("$($cells[1]) acr=$($cells[2]) contributor=$(& $containerNames $cells[3]) reader=$(& $containerNames $cells[4])")
         }
     }
@@ -119,16 +120,19 @@ try {
         "$($entry.id.Substring($providers.Length).Replace($runId, 'R')) tagged=$tagged rank=$(Get-VLiteS8CleanupRank $entry.id)"
     })
     Assert (($resourceRows -join "`n") -ceq ($expectedResources -join "`n")) "dd009-s8-readiness.md section 1 no longer mirrors the planned resources:`n$($resourceRows -join "`n")"
-    $planGrants = Get-VLiteS8PlanGrants $runId
-    $expectedGrants = @(foreach ($identityRole in $script:VLiteS8IdentityRoles) {
-        $mine = @($planGrants | Where-Object { $_.assigneeRole -ceq $identityRole })
+    $planGrants = Get-VLiteS8PlanGrants $runId @{ objectId = (New-VLiteS8Guid 'fixture-run-actor'); principalType = 'User' }
+    $assigneeRoles = @($script:VLiteS8IdentityRoles) + @('run')
+    Assert (@($planGrants | Where-Object { $_.assigneeRole -cnotin $assigneeRoles }).Count -eq 0) 'A planned grant''s assignee has no row in the grants table'
+    $expectedGrants = @(foreach ($assigneeRole in $assigneeRoles) {
+        $mine = @($planGrants | Where-Object { $_.assigneeRole -ceq $assigneeRole })
         $acr = if (@($mine | Where-Object { $_.roleName -ceq 'AcrPull' }).Count) { 'yes' } else { '' }
         $scoped = foreach ($roleName in 'Storage Blob Data Contributor', 'Storage Blob Data Reader') {
             @(foreach ($container in $script:VLiteS8Containers) {
                 if (@($mine | Where-Object { $_.roleName -ceq $roleName -and $_.scope.EndsWith("/containers/$container", [StringComparison]::Ordinal) }).Count) { $container }
             }) -join '+'
         }
-        "$identityRole acr=$acr contributor=$($scoped[0]) reader=$($scoped[1])"
+        $label = if ($assigneeRole -ceq 'run') { 'run actor' } else { $assigneeRole }
+        "$label acr=$acr contributor=$($scoped[0]) reader=$($scoped[1])"
     })
     Assert (($grantRows -join "`n") -ceq ($expectedGrants -join "`n")) "dd009-s8-readiness.md section 1 no longer mirrors the grants:`n$($grantRows -join "`n")"
     # Decision 23(c) and 23.5(d): S8-03 is a seeded install with a bootstrap transfer; its

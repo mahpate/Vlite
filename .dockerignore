@@ -19,6 +19,12 @@
 !deploy/**
 !tests/
 !tests/**
+!docs/
+!docs/projects/
+!docs/projects/feature-aca-ha/
+!docs/projects/feature-aca-ha/design-tenant-provisioning/
+!docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors/
+!docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors/**
 !examples/
 !examples/**
 !benchmarks/

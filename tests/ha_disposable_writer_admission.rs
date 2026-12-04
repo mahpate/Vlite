@@ -23,6 +23,7 @@ mod ha_disposable_writer;
 
 use ha_disposable_writer::blob::BlobItem;
 use ha_disposable_writer::bootstrap::{self, AuthorityView, Head, Phase};
+use ha_disposable_writer::capacity::sha256_hex;
 use ha_disposable_writer::capture::LogEvent;
 use ha_disposable_writer::control::{ArmedBarrier, BarrierPoint, BarrierScope, Control, ParkTask};
 use ha_disposable_writer::fixture::{AuthorityFiles, Fixture, PolicyOptions, run_case};
@@ -212,6 +213,23 @@ fn prefix(files: &AuthorityFiles) -> String {
 fn first_head_name(files: &AuthorityFiles, epoch: u64) -> String {
     format!(
         "{}writer-attempts/v1/e-{epoch:020}/first-head.json",
+        prefix(files)
+    )
+}
+
+/// Epoch `epoch`'s claim receipt (`image::CLAIM_FILE`, beside the first head).
+fn claim_name(files: &AuthorityFiles, epoch: u64) -> String {
+    format!(
+        "{}writer-attempts/v1/e-{epoch:020}/claim.json",
+        prefix(files)
+    )
+}
+
+/// Epoch `epoch`'s admission record (`writer_admission::admission_name`): written only once the
+/// latch opened under the claim.
+fn admission_name(files: &AuthorityFiles, epoch: u64) -> String {
+    format!(
+        "{}writer-attempts/v1/e-{epoch:020}/admission.json",
         prefix(files)
     )
 }
@@ -784,8 +802,11 @@ s7_test! {
     /// manual run are admitted. The run parks at its first head (`after-first-head-before-ready@1`):
     /// H_A is the authority's head, yet beside the pending run (request 7) the data path and
     /// `/ready` stay closed and no first-head receipt exists. Released, the run publishes the
-    /// receipt and confirms H_A at C0; released, the worker takes its own baseline; then the data
-    /// path opens. A stops cleanly, having confirmed its baseline once, and nothing is deleted.
+    /// receipt, confirms H_A at C0, and then records its admission: epoch 2's `admission.json`
+    /// binds the claim's and the receipt's exact bytes, H_A, and the authority the opening read.
+    /// Released, the worker takes its own baseline, which records nothing; then the data path
+    /// opens. A stops cleanly, having confirmed its baseline and recorded its admission once, and
+    /// nothing is deleted.
     fn a01_admission_before_baseline() {
         run_case("a01", |fixture| {
             let files = fixture.authority_files("a01")?;
@@ -867,9 +888,24 @@ s7_test! {
             assert!(published.seq < confirmed.seq, "the receipt precedes the confirmation");
             assert_eq!(confirmed.fields["archived_sequence"].as_u64(), Some(c0), "{}", confirmed.fields);
             let receipt = fixture.get_blob(fixture.containers().coord(), &receipt_name)?;
+            let receipt_sha256 = sha256_hex(&receipt.bytes);
             let receipt: Value = serde_json::from_slice(&receipt.bytes).expect("the first-head receipt is JSON");
             let bound = (receipt["epoch"].as_u64(), receipt["attempt_nonce"].as_str(), receipt["head"]["set_id"].as_str(), receipt["head"]["sequence"].as_u64());
             assert_eq!(bound, (Some(epoch), Some(site.attempt.as_str()), Some(h_a.set_id.as_str()), Some(c0)), "{receipt}");
+            // The opening's admission record, published after the confirmation: it binds the
+            // claim's and the receipt's exact bytes, H_A, and S_A(2,H_A), the authority the
+            // opening revalidation read.
+            let recorded = a.wait_event_from(parked, soon(10), "writer_admission_published", |_| true)?;
+            assert!(confirmed.seq < recorded.seq, "the record follows the opening");
+            let claim = fixture.get_blob(fixture.containers().coord(), &claim_name(&files, epoch))?;
+            let record = fixture.get_blob(fixture.containers().coord(), &admission_name(&files, epoch))?;
+            let record: Value = serde_json::from_slice(&record.bytes).expect("the admission record is JSON");
+            assert_eq!(record["schema"].as_str(), Some("vlite.writer-admission/1"), "{record}");
+            let bound = (record["epoch"].as_u64(), record["attempt_nonce"].as_str(), record["claim_receipt_sha256"].as_str(), record["first_head_sha256"].as_str());
+            let claim_sha256 = sha256_hex(&claim.bytes);
+            assert_eq!(bound, (Some(epoch), Some(site.attempt.as_str()), Some(claim_sha256.as_str()), Some(receipt_sha256.as_str())), "{record}");
+            let opened = (record["opened_head"]["set_id"].as_str(), record["opened_head"]["sequence"].as_u64(), record["opened_revision"].as_str(), record["opened_etag"].as_str());
+            assert_eq!(opened, (Some(h_a.set_id.as_str()), Some(c0), Some(served.revision.as_str()), served.etag.as_deref()), "{record}");
             // Step 6: released, the worker takes its own baseline.
             control.release(&worker, soon(30))?;
             a.wait_event(soon(45), "writer_archive_initial_base_published", |_| true)?;
@@ -887,6 +923,7 @@ s7_test! {
             assert_eq!(stopped.status().code(), Some(0), "{}", stopped.describe());
             let events = a.events_after_exit()?;
             assert_eq!(named_count(&events, "writer_archive_baseline_confirmed"), 1);
+            assert_eq!(named_count(&events, "writer_admission_published"), 1);
             assert_eq!(named_count(&events, "writer_fenced"), 0);
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A and no Q_A");
             nothing_deleted(fixture, &listed, "A01")?;
@@ -1207,7 +1244,8 @@ s7_test! {
     /// worker writes epoch 2's create-only first-head receipt naming H_A (a head E did publish),
     /// and only then revalidates ownership: A fences (2, 3) and its baseline fails with 503
     /// `writer_authority_unavailable`. A never confirms a baseline, refuses every route, and exits
-    /// 1 once unparked. B, from H_A, reaches S_B(3,H_B;H_A).
+    /// 1 once unparked. It writes no admission record: a first head whose latch never opened is
+    /// not an admission. B, from H_A, reaches S_B(3,H_B;H_A).
     fn b05_late_first_receipt_never_opens_the_latch() {
         run_case("b05-late", |fixture| {
             let FirstHeadParked { files, lineage, epoch, nonce, a, mut control, port, parked, s_a, h_a, r_a, listed } = first_head_parked(fixture, "b05l")?;
@@ -1244,9 +1282,11 @@ s7_test! {
             let status = a.wait_exit(soon(30))?;
             assert_eq!(status.code(), Some(1), "{status:?}");
             let events = a.events_after_exit()?;
-            for (name, count) in [("writer_first_head_published", 1), ("writer_fenced", 1), ("writer_archive_baseline_confirmed", 0), ("writer_archive_position_unknown", 0)] {
+            for (name, count) in [("writer_first_head_published", 1), ("writer_fenced", 1), ("writer_archive_baseline_confirmed", 0), ("writer_archive_position_unknown", 0), ("writer_admission_published", 0)] {
                 assert_eq!(named_count(&events, name), count, "{name}");
             }
+            let records = fixture.list_blobs(fixture.containers().coord(), &admission_name(&files, epoch))?;
+            assert!(records.is_empty(), "the latch never opened, so no admission record: {records:?}");
             // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");
@@ -1263,8 +1303,9 @@ s7_test! {
     /// parked with its first head H_A at the authority; only its shutdown is parked. The control
     /// transfers the authority to T(H_A), and A's monitor fences it (2, 3). Released, the
     /// confirmation's first check finds the fence and refuses before any receipt: the baseline
-    /// fails with 503 `writer_authority_unavailable`, and epoch 2 has no first-head receipt. A
-    /// refuses every route and exits 1 once unparked. B, from H_A, reaches S_B(3,H_B;H_A).
+    /// fails with 503 `writer_authority_unavailable`, and epoch 2 has no first-head receipt and no
+    /// admission record. A refuses every route and exits 1 once unparked. B, from H_A, reaches
+    /// S_B(3,H_B;H_A).
     fn b05_fenced_writer_refuses_its_first_receipt() {
         run_case("b05-fenced", |fixture| {
             let FirstHeadParked { files, lineage, epoch, nonce: _, a, mut control, port, parked, s_a, h_a, r_a, listed } = first_head_parked(fixture, "b05f")?;
@@ -1295,10 +1336,12 @@ s7_test! {
             let status = a.wait_exit(soon(30))?;
             assert_eq!(status.code(), Some(1), "{status:?}");
             let events = a.events_after_exit()?;
-            for (name, count) in [("writer_first_head_published", 0), ("writer_fenced", 1), ("writer_archive_baseline_confirmed", 0), ("writer_archive_position_unknown", 0)] {
+            for (name, count) in [("writer_first_head_published", 0), ("writer_fenced", 1), ("writer_archive_baseline_confirmed", 0), ("writer_archive_position_unknown", 0), ("writer_admission_published", 0)] {
                 assert_eq!(named_count(&events, name), count, "{name}");
             }
             assert!(fixture.list_blobs(fixture.containers().coord(), &first_head_name(&files, epoch))?.is_empty(), "still no receipt");
+            let records = fixture.list_blobs(fixture.containers().coord(), &admission_name(&files, epoch))?;
+            assert!(records.is_empty(), "no admission record at E=2: {records:?}");
             // After A: T(H_A) until B claims, R_A still claimed with no Q_A, and B from H_A.
             assert_eq!(fixture.show("show-after-a", &files)?, t_h_a, "T(H_A) until B claims");
             assert_eq!(the_claimed_attempt(&files, &lineage, epoch)?, r_a, "R_A, stage claimed, no Q_A");

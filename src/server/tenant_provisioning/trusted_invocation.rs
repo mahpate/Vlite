@@ -28,18 +28,19 @@
 //!   runs around every effect, and the ownership of epoch E's membership
 //!   seal (decision 39).
 //!
-//! Item 0 scaffold: `connect` refuses `qualification_missing`, and K's and
-//! V's views refuse. See `dd009-e7-scope.md`, section 4, "Item 0
-//! amendment 3".
+//! Item 8 implements `connect` (section 10 of `dd009-e7-scope.md`). Item
+//! 0's scaffolds remain for K's and V's views, which refuse. See
+//! `dd009-e7-scope.md`, section 4, "Item 0 amendment 3".
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use axum::http::StatusCode;
 
 use super::{ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded};
 use crate::server::{
-    cloud_backup::{ObjectStore, Sets},
+    authority::{AuthorityStore, WriterProfile},
+    cloud_backup::{ObjectStore, Sets, Target, azure},
     control_state::{self, Objects},
     failover::operations::phase_two::lifecycle::suffix::{
         contract,
@@ -53,14 +54,6 @@ use crate::server::{
 /// The trusted clock: the server's own, never a request's.
 type Clock = Arc<dyn Fn() -> Result<u64, ApiError> + Send + Sync>;
 
-fn missing(what: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "qualification_missing",
-        format!("DD-009 E7 amendment 3: {what}; nothing was read or written"),
-    )
-}
-
 fn invalid(what: &str) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
@@ -68,6 +61,75 @@ fn invalid(what: &str) -> ApiError {
         format!("DD-009 E7 amendment 3: {what}"),
     )
 }
+
+/// A target file that cannot be read, or is not a target: 400, as the
+/// campaign-binding verb refuses it.
+fn invalid_target(message: String) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_target", message)
+}
+
+/// The campaign binding file or a C4 reference file cannot be read, or is
+/// not what it names: 400.
+fn invalid_file(message: String) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invocation_file_invalid", message)
+}
+
+/// A refusal to connect keeps its code, as 502 (the campaign-binding
+/// verb's mapping of `cloud_recovery::connect_explicit`'s refusals).
+fn unconnected(error: ApiError) -> ApiError {
+    ApiError::new(StatusCode::BAD_GATEWAY, error.code, error.message)
+}
+
+/// `path`'s exact bytes, bounded as every admin file is
+/// (`backup_policy::read_limited`).
+fn read_file(path: &Path) -> Option<Vec<u8>> {
+    crate::server::backup_policy::read_limited(path)
+        .ok()
+        .flatten()
+}
+
+fn parse_target(bytes: &[u8], which: &str) -> Result<Target, ApiError> {
+    let target: Target = serde_json::from_slice(bytes)
+        .map_err(|_| invalid_target(format!("the {which} target file is not a target")))?;
+    target
+        .validate()
+        .map_err(|message| invalid_target(format!("the {which} target file: {message}")))?;
+    Ok(target)
+}
+
+/// The authority target's data container as a target of its own: its one
+/// container is both its data and its coordination store, so the sets it
+/// connects expose the archive store (`Sets` does not expose its data
+/// store).
+fn archive_target(authority: &Target) -> Target {
+    Target {
+        coordination_container: None,
+        ..authority.clone()
+    }
+}
+
+/// The exact bytes `connect` read from each file the verb was given, once,
+/// before connecting. Everything the invocation holds derives from them.
+struct InvocationBytes {
+    control_target: Vec<u8>,
+    authority_target: Vec<u8>,
+    evidence_target: Vec<u8>,
+    campaign_binding: Vec<u8>,
+    c4_foundation: Vec<u8>,
+    c4_live: Vec<u8>,
+}
+
+/// The stores `connect` connected: the authority target's coordination
+/// store, its data container alone, and the evidence target's one
+/// container.
+struct ConnectedStores {
+    authority: Arc<dyn ObjectStore>,
+    archive: Arc<dyn ObjectStore>,
+    evidence: Arc<dyn ObjectStore>,
+}
+
+/// What connects one target's store with its explicit key.
+type Connector<'a> = &'a dyn Fn(&Target, Option<Vec<u8>>) -> Result<Arc<dyn ObjectStore>, ApiError>;
 
 /// One connected store and the scope the product resolved it to, through
 /// amendment 2's resolvers. Only [`TrustedInvocation::connect`] pairs a
@@ -133,6 +195,8 @@ pub(in crate::server) struct InvocationFiles<'a> {
     pub authority_key: Option<&'a std::path::Path>,
     /// `--evidence-target-file`: the protected C4 evidence store (P4).
     pub evidence_target: &'a std::path::Path,
+    /// `--evidence-shared-key-file` (amendment 3, note 3).
+    pub evidence_key: Option<&'a std::path::Path>,
     /// `--campaign-binding-file`: the campaign binding the harness
     /// assembled. Its product half must equal the live product half.
     pub campaign_binding: &'a std::path::Path,
@@ -157,17 +221,175 @@ pub(in crate::server) struct TrustedInvocation {
 }
 
 impl TrustedInvocation {
-    /// Item 8: connects every store the `files` name through amendment 2's
-    /// resolvers, the operations store through `ops`, and assembles the
-    /// binding (P0). Refuses `qualification_missing` until item 8.
+    /// Item 8 (P0): the invocation of the verb given `files`, beside the
+    /// operation records `ops`, in this order:
+    /// 1. read every file once, exactly, before anything is connected: a
+    ///    target file that cannot be read or is not a target is 400
+    ///    `invalid_target`, and the binding or a C4 reference file 400
+    ///    `invocation_file_invalid`;
+    /// 2. resolve the evidence store's scope, which must be one container
+    ///    (P4);
+    /// 3. connect, from those bytes and only the explicit key files: the
+    ///    authority target, its data container alone (the archive), and
+    ///    the evidence target. A refusal keeps its code, as 502;
+    /// 4. [`Self::assemble`] the invocation from what was read and
+    ///    connected.
+    ///
+    /// Nothing is written.
     pub(in crate::server) fn connect(
         ops: &Operations,
         files: &InvocationFiles<'_>,
     ) -> Result<Self, ApiError> {
-        let _ = (ops, files);
-        Err(missing(
-            "the trusted invocation is constructed only by item 8's verb path",
-        ))
+        Self::connect_with(ops, files, &|target, key| {
+            Ok(azure::connect(target, key)
+                .map_err(unconnected)?
+                .coordination()
+                .0)
+        })
+    }
+
+    /// [`Self::connect`], where `connector` connects one target's store
+    /// with its explicit key: production's is `azure::connect`'s
+    /// coordination store.
+    fn connect_with(
+        ops: &Operations,
+        files: &InvocationFiles<'_>,
+        connector: Connector<'_>,
+    ) -> Result<Self, ApiError> {
+        let target = |path: &Path, which: &str| {
+            read_file(path)
+                .ok_or_else(|| invalid_target(format!("the {which} target file could not be read")))
+        };
+        let file = |path: &Path, which: &str| {
+            read_file(path)
+                .ok_or_else(|| invalid_file(format!("the {which} file could not be read")))
+        };
+        let bytes = InvocationBytes {
+            control_target: target(files.control_target, "control")?,
+            authority_target: target(files.authority_target, "authority")?,
+            evidence_target: target(files.evidence_target, "evidence")?,
+            campaign_binding: file(files.campaign_binding, "campaign binding")?,
+            c4_foundation: file(files.c4_foundation, "C4 foundation reference")?,
+            c4_live: file(files.c4_live, "C4 live reference")?,
+        };
+        let authority = parse_target(&bytes.authority_target, "authority")?;
+        let evidence = parse_target(&bytes.evidence_target, "evidence")?;
+        super::campaign_binding::evidence_scope(&evidence)?;
+        let key = |path: Option<&Path>| {
+            path.map(azure::read_shared_key)
+                .transpose()
+                .map_err(|message| {
+                    ApiError::new(StatusCode::BAD_GATEWAY, "invalid_shared_key", message)
+                })
+        };
+        let (authority_key, evidence_key) = (key(files.authority_key)?, key(files.evidence_key)?);
+        let stores = ConnectedStores {
+            authority: connector(&authority, authority_key.clone())?,
+            archive: connector(&archive_target(&authority), authority_key)?,
+            evidence: connector(&evidence, evidence_key)?,
+        };
+        let clock: Clock = Arc::new(|| Ok(crate::server::admin::now_ms() as u64));
+        Self::assemble(ops, clock, &bytes, stores)
+    }
+
+    /// `connect`'s core, over what it read and connected (P0, P1):
+    /// - each target file parses to a target, the binding file to a
+    ///   campaign binding, and each C4 reference file to an `ArtifactRef`;
+    /// - the authority record, read through the authority store, has the
+    ///   disposable-v1 profile (409 `profile_unsupported`);
+    /// - the live product half (amendment 2's, for the record's
+    ///   installation, scope and lineage, the binding's tenant, both
+    ///   targets, the authority target file's exact bytes and the
+    ///   operation records' root) equals the binding file's `scope`,
+    ///   `archive` and `archive_target_digest`. Otherwise
+    ///   `invocation_binding_mismatch`;
+    /// - the sets read the authority store and the archive store under the
+    ///   authority target's prefix;
+    /// - each pair is the store `connect` connected, at its live scope, and
+    ///   the operations pair is `ops`'s own store under its root.
+    ///
+    /// [`Self::new`] then checks P1. The binding's harness half is
+    /// authenticated only by G's `verify`.
+    fn assemble(
+        ops: &Operations,
+        clock: Clock,
+        bytes: &InvocationBytes,
+        stores: ConnectedStores,
+    ) -> Result<Self, ApiError> {
+        let control = parse_target(&bytes.control_target, "control")?;
+        let authority = parse_target(&bytes.authority_target, "authority")?;
+        let evidence = parse_target(&bytes.evidence_target, "evidence")?;
+        let binding: CampaignBinding =
+            serde_json::from_slice(&bytes.campaign_binding).map_err(|_| {
+                invalid_file("the campaign binding file is not a campaign binding".into())
+            })?;
+        let reference = |bytes: &[u8], which: &str| {
+            serde_json::from_slice::<ArtifactRef>(bytes)
+                .map_err(|_| invalid_file(format!("the {which} file is not an artifact reference")))
+        };
+        let c4 = C4Refs {
+            foundation: reference(&bytes.c4_foundation, "C4 foundation reference")?,
+            live: reference(&bytes.c4_live, "C4 live reference")?,
+        };
+        let record = AuthorityStore::new(stores.authority.clone(), authority.prefix.clone())
+            .read()?
+            .record;
+        if record.writer_profile != Some(WriterProfile::DisposableV1) {
+            return Err(super::conflict(
+                "profile_unsupported",
+                "only a disposable-v1 authority has a DD-009 campaign binding",
+            ));
+        }
+        let live =
+            super::campaign_binding::product_binding(&super::campaign_binding::Authenticated {
+                installation_id: &record.installation_id,
+                scope_id: &record.scope_id,
+                lineage: &record.lineage,
+                tenant_id: &binding.scope.tenant_id,
+                authority: &authority,
+                authority_bytes: &bytes.authority_target,
+                control: &control,
+                operations_prefix: &ops.prefix,
+            })?;
+        if live.scope != binding.scope
+            || live.archive != binding.archive
+            || live.archive_target_digest != binding.archive_target_digest
+        {
+            return Err(invalid(
+                "the campaign binding file's product half is not the live one",
+            ));
+        }
+        let sets = Sets::new(
+            stores.authority.clone(),
+            stores.archive.clone(),
+            authority.coordination_container.is_none(),
+            authority.prefix.clone(),
+        );
+        let evidence = super::campaign_binding::evidence_scope(&evidence)?;
+        Self::new(
+            ops,
+            clock,
+            binding,
+            bytes.authority_target.clone(),
+            sets,
+            StorePair {
+                store: stores.authority,
+                scope: live.scope.authority,
+            },
+            StorePair {
+                store: ops.store.clone(),
+                scope: live.scope.operations,
+            },
+            StorePair {
+                store: stores.archive,
+                scope: live.archive,
+            },
+            StorePair {
+                store: stores.evidence,
+                scope: evidence,
+            },
+            c4,
+        )
     }
 
     /// The invariants every invocation holds (P1):

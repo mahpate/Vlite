@@ -179,22 +179,539 @@ type InvocationRow = (
 /// the refusal it must meet.
 type ClaimRow = (&'static str, fn(&mut Value), fn(&mut Intent), &'static str);
 
-/// Item 0: only item 8's verb path connects an invocation.
+/// Loopback emulator targets on a closed port, with the run's containers:
+/// connecting to them does no I/O, and nothing below reads a store.
+const AUTHORITY_EMULATOR: &str = r#"{"account":"devstoreaccount1","container":"s8-data","coordination_container":"s8-authority","prefix":"seed/","endpoint":"http://127.0.0.1:9/devstoreaccount1","auth":"emulator_shared_key"}"#;
+const CONTROL_EMULATOR: &str = r#"{"account":"devstoreaccount1","container":"s8-control-data","coordination_container":"s8-control","prefix":"control/","endpoint":"http://127.0.0.1:9/devstoreaccount1","auth":"emulator_shared_key"}"#;
+const EVIDENCE_EMULATOR: &str = r#"{"account":"devstoreaccount1","container":"s8-evidence","prefix":"c4/","endpoint":"http://127.0.0.1:9/devstoreaccount1","auth":"emulator_shared_key"}"#;
+
+/// Item 8: `connect` reads every file the verb was given, and resolves the
+/// evidence store's one container, before it reads a key or connects. A
+/// file it cannot read is 400 (`invalid_target` for a target file,
+/// `invocation_file_invalid` for the binding and the C4 references), even
+/// beside a missing key file, which would otherwise refuse 502
+/// `invalid_shared_key`. It connects only with the explicit key files, never
+/// an ambient one, then parses what it read: a binding file that is not a
+/// binding is refused only after connecting, which does no I/O here.
 #[test]
-fn amendment3_connect_refuses_until_item_8() {
-    let world = World::new();
-    let file = std::path::Path::new("missing.json");
-    let files = InvocationFiles {
-        control_target: file,
-        authority_target: file,
-        authority_key: None,
-        evidence_target: file,
-        campaign_binding: file,
-        c4_foundation: file,
-        c4_live: file,
+fn item8_connect_reads_every_file_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
     };
-    let error = refused(TrustedInvocation::connect(world.lab.operations(), &files));
-    assert_eq!(error.code, "qualification_missing");
+    let control = write("control.json", CONTROL_EMULATOR.as_bytes());
+    let authority = write("authority.json", AUTHORITY_EMULATOR.as_bytes());
+    let evidence = write("evidence.json", EVIDENCE_EMULATOR.as_bytes());
+    let coordinated = write("coordinated.json", AUTHORITY_EMULATOR.as_bytes());
+    let binding = write("binding.json", b"{}");
+    let foundation = write("foundation.json", b"{}");
+    let live = write("live.json", b"{}");
+    let key = write("key", b"c2VjcmV0LWtleS1ub3QtZWNob2Vk");
+    let missing = dir.path().join("missing.json");
+    let no_key = dir.path().join("missing-key");
+    let base = InvocationFiles {
+        control_target: &control,
+        authority_target: &authority,
+        authority_key: Some(&no_key),
+        evidence_target: &evidence,
+        evidence_key: Some(&key),
+        campaign_binding: &binding,
+        c4_foundation: &foundation,
+        c4_live: &live,
+    };
+    let (bad, gateway) = (StatusCode::BAD_REQUEST, StatusCode::BAD_GATEWAY);
+    let rows = [
+        (
+            "the control target",
+            InvocationFiles {
+                control_target: &missing,
+                ..base
+            },
+            (bad, "invalid_target"),
+            "could not be read",
+        ),
+        (
+            "the authority target",
+            InvocationFiles {
+                authority_target: &missing,
+                ..base
+            },
+            (bad, "invalid_target"),
+            "could not be read",
+        ),
+        (
+            "the evidence target",
+            InvocationFiles {
+                evidence_target: &missing,
+                ..base
+            },
+            (bad, "invalid_target"),
+            "could not be read",
+        ),
+        (
+            "the campaign binding",
+            InvocationFiles {
+                campaign_binding: &missing,
+                ..base
+            },
+            (bad, "invocation_file_invalid"),
+            "could not be read",
+        ),
+        (
+            "the C4 foundation reference",
+            InvocationFiles {
+                c4_foundation: &missing,
+                ..base
+            },
+            (bad, "invocation_file_invalid"),
+            "could not be read",
+        ),
+        (
+            "the C4 live reference",
+            InvocationFiles {
+                c4_live: &missing,
+                ..base
+            },
+            (bad, "invocation_file_invalid"),
+            "could not be read",
+        ),
+        (
+            "an evidence target with a coordination container",
+            InvocationFiles {
+                evidence_target: &coordinated,
+                ..base
+            },
+            (bad, "invalid_target"),
+            "one container",
+        ),
+        (
+            "the authority key",
+            InvocationFiles { ..base },
+            (gateway, "invalid_shared_key"),
+            "cannot read the shared key file",
+        ),
+        (
+            "the evidence key",
+            InvocationFiles {
+                authority_key: Some(&key),
+                evidence_key: Some(&no_key),
+                ..base
+            },
+            (gateway, "invalid_shared_key"),
+            "cannot read the shared key file",
+        ),
+        (
+            "no evidence key file, and no ambient key",
+            InvocationFiles {
+                authority_key: Some(&key),
+                evidence_key: None,
+                ..base
+            },
+            (gateway, "invalid_input"),
+            "needs a shared key file",
+        ),
+        (
+            "connected, then a binding file that is not a binding",
+            InvocationFiles {
+                authority_key: Some(&key),
+                ..base
+            },
+            (bad, "invocation_file_invalid"),
+            "is not a campaign binding",
+        ),
+    ];
+    let ops = Operations::new(Arc::new(Memory::default()), OPERATIONS);
+    for (what, files, refusal, detail) in rows {
+        let error = refused(TrustedInvocation::connect(&ops, &files));
+        assert_eq!((error.status, error.code), refusal, "{what}");
+        assert!(error.message.contains(detail), "{what}: {}", error.message);
+    }
+}
+
+const LINEAGE: &str = "0123456789abcdef";
+const OPERATIONS: &str = "control/tenant-operations";
+const AUTHORITY_TARGET: &str = r#"{"account":"vhas8run","container":"s8-data","coordination_container":"s8-authority","prefix":"seed/","auth":"managed_identity","client_id":"00000000-0000-0000-0000-0000000000c1"}"#;
+const CONTROL_TARGET: &str = r#"{"account":"vhas8run","container":"s8-control-data","coordination_container":"s8-control","prefix":"control/","auth":"managed_identity","client_id":"00000000-0000-0000-0000-0000000000c1"}"#;
+const EVIDENCE_TARGET: &str = r#"{"account":"vhas8run","container":"s8-evidence","prefix":"c4/","auth":"managed_identity","client_id":"00000000-0000-0000-0000-0000000000c1"}"#;
+
+/// What item 8's `connect` read and connected for one run: the six files'
+/// bytes, and fake authority, archive and evidence stores beside the
+/// operation records. The authority holds a record of `profile`, and the
+/// binding file is G's candidate binding with the live product half.
+struct Live {
+    ops: Operations,
+    authority: Arc<Memory>,
+    archive: Arc<Memory>,
+    evidence: Arc<Memory>,
+    bytes: InvocationBytes,
+}
+
+impl Live {
+    fn new() -> Self {
+        Self::with(Some(WriterProfile::DisposableV1))
+    }
+
+    fn with(profile: Option<WriterProfile>) -> Self {
+        use super::super::campaign_binding::{Authenticated, product_binding};
+        let authority = Arc::new(Memory::default());
+        AuthorityStore::new(authority.clone(), "seed/".into())
+            .create_profiled("installation", "scope", LINEAGE, profile)
+            .unwrap();
+        let target = |text: &str| serde_json::from_str::<Target>(text).unwrap();
+        let product = product_binding(&Authenticated {
+            installation_id: "installation",
+            scope_id: "scope",
+            lineage: LINEAGE,
+            tenant_id: TENANT,
+            authority: &target(AUTHORITY_TARGET),
+            authority_bytes: AUTHORITY_TARGET.as_bytes(),
+            control: &target(CONTROL_TARGET),
+            operations_prefix: OPERATIONS,
+        })
+        .unwrap();
+        let mut binding = qualification::tests::candidate()["binding"].clone();
+        binding["scope"] = serde_json::to_value(&product.scope).unwrap();
+        binding["archive"] = serde_json::to_value(&product.archive).unwrap();
+        binding["archive_target_digest"] =
+            serde_json::to_value(&product.archive_target_digest).unwrap();
+        let c4 = c4();
+        Self {
+            ops: Operations::new(Arc::new(Memory::default()), OPERATIONS),
+            authority,
+            archive: Arc::new(Memory::default()),
+            evidence: Arc::new(Memory::default()),
+            bytes: InvocationBytes {
+                control_target: CONTROL_TARGET.into(),
+                authority_target: AUTHORITY_TARGET.into(),
+                evidence_target: EVIDENCE_TARGET.into(),
+                campaign_binding: serde_json::to_vec(&binding).unwrap(),
+                c4_foundation: serde_json::to_vec(c4.foundation()).unwrap(),
+                c4_live: serde_json::to_vec(c4.live()).unwrap(),
+            },
+        }
+    }
+
+    fn binding(&self) -> CampaignBinding {
+        serde_json::from_slice(&self.bytes.campaign_binding).unwrap()
+    }
+
+    /// The binding file after `edit` changes its JSON.
+    fn edit_binding(&mut self, edit: fn(&mut Value)) {
+        let mut binding: Value = serde_json::from_slice(&self.bytes.campaign_binding).unwrap();
+        edit(&mut binding);
+        self.bytes.campaign_binding = serde_json::to_vec(&binding).unwrap();
+    }
+
+    fn assemble(&self) -> Result<TrustedInvocation, ApiError> {
+        TrustedInvocation::assemble(
+            &self.ops,
+            Arc::new(|| Ok(NOW)),
+            &self.bytes,
+            ConnectedStores {
+                authority: self.authority.clone(),
+                archive: self.archive.clone(),
+                evidence: self.evidence.clone(),
+            },
+        )
+    }
+}
+
+/// Item 8 (P0, P1): over what `connect` read and connected, the invocation
+/// holds the binding file's binding, whose product half is the live one;
+/// the authority target file's exact bytes; each pair at its live scope,
+/// the operations pair over the operation records' own store; the sets
+/// over the authority and archive stores; and the named C4 references.
+#[test]
+fn item8_connect_assembles_the_live_product_half_and_the_named_files() {
+    let live = Live::new();
+    let invocation = live.assemble().unwrap();
+    let binding = live.binding();
+    assert_eq!(invocation.binding(), &binding);
+    assert_eq!(invocation.now_unix_ms().unwrap(), NOW);
+    assert_eq!(
+        invocation.archive_target_bytes(),
+        AUTHORITY_TARGET.as_bytes()
+    );
+    let evidence = super::super::campaign_binding::evidence_scope(
+        &serde_json::from_str(EVIDENCE_TARGET).unwrap(),
+    )
+    .unwrap();
+    let stores: [Arc<dyn ObjectStore>; 4] = [
+        live.authority.clone(),
+        live.ops.store.clone(),
+        live.archive.clone(),
+        live.evidence.clone(),
+    ];
+    for ((pair, scope), store) in [
+        (invocation.authority(), &binding.scope.authority),
+        (invocation.operations(), &binding.scope.operations),
+        (invocation.archive(), &binding.archive),
+        (invocation.evidence(), &evidence),
+    ]
+    .into_iter()
+    .zip(&stores)
+    {
+        assert!(Arc::ptr_eq(pair.store(), store), "{scope:?}");
+        assert_eq!(pair.scope(), scope);
+    }
+    assert_eq!(
+        (evidence.account.as_str(), evidence.container.as_str()),
+        ("vhas8run", "s8-evidence")
+    );
+    let (coordination, prefix) = invocation.sets().coordination();
+    assert!(Arc::ptr_eq(&coordination, &stores[0]));
+    assert_eq!(prefix, "seed/");
+    assert_eq!(invocation.c4(), &c4());
+}
+
+/// The archive is the authority target's data container alone: connected
+/// as its own target, its one store is the archive scope's container.
+#[test]
+fn item8_the_archive_is_the_authority_targets_data_container() {
+    use super::super::campaign_binding::{archive_scope, authority_scope};
+    let authority: Target = serde_json::from_str(AUTHORITY_TARGET).unwrap();
+    let archive = archive_target(&authority);
+    assert_eq!(archive.coordination_container, None);
+    assert_eq!(
+        authority_scope(&archive).unwrap(),
+        archive_scope(&authority).unwrap()
+    );
+    assert_eq!(
+        Target {
+            coordination_container: authority.coordination_container.clone(),
+            ..archive
+        },
+        authority
+    );
+}
+
+/// Item 8: `connect` connects exactly three stores, once each, from the
+/// bytes it read and only the explicit key files: the authority target with
+/// its key, the authority target's data container alone (the archive) with
+/// that key, and the evidence target with its own. Through a connector that
+/// records each connection over the live world's stores, it then holds
+/// those stores: `connect`'s success path, offline.
+#[test]
+fn item8_connect_connects_the_authority_its_archive_and_the_evidence() {
+    let live = Live::new();
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let control = write("control.json", &live.bytes.control_target);
+    let authority = write("authority.json", &live.bytes.authority_target);
+    let evidence = write("evidence.json", &live.bytes.evidence_target);
+    let binding = write("binding.json", &live.bytes.campaign_binding);
+    let foundation = write("foundation.json", &live.bytes.c4_foundation);
+    let reference = write("live.json", &live.bytes.c4_live);
+    let authority_key = write("authority-key", b"a2V5LWZvci10aGUtYXV0aG9yaXR5");
+    let evidence_key = write("evidence-key", b"a2V5LWZvci10aGUtZXZpZGVuY2U=");
+    let files = InvocationFiles {
+        control_target: &control,
+        authority_target: &authority,
+        authority_key: Some(&authority_key),
+        evidence_target: &evidence,
+        evidence_key: Some(&evidence_key),
+        campaign_binding: &binding,
+        c4_foundation: &foundation,
+        c4_live: &reference,
+    };
+    let stores: [Arc<dyn ObjectStore>; 3] = [
+        live.authority.clone(),
+        live.archive.clone(),
+        live.evidence.clone(),
+    ];
+    let connected = std::cell::RefCell::new(Vec::new());
+    let invocation = TrustedInvocation::connect_with(&live.ops, &files, &|target, key| {
+        connected.borrow_mut().push((target.clone(), key));
+        let index = match (
+            target.container.as_str(),
+            target.coordination_container.as_deref(),
+        ) {
+            ("s8-data", Some("s8-authority")) => 0,
+            ("s8-data", None) => 1,
+            ("s8-evidence", None) => 2,
+            other => panic!("not one of the run's targets: {other:?}"),
+        };
+        Ok(stores[index].clone())
+    })
+    .unwrap();
+    let target = |text: &str| serde_json::from_str::<Target>(text).unwrap();
+    let key = |path: &std::path::Path| Some(azure::read_shared_key(path).unwrap());
+    assert_eq!(
+        connected.into_inner(),
+        [
+            (target(AUTHORITY_TARGET), key(&authority_key)),
+            (
+                archive_target(&target(AUTHORITY_TARGET)),
+                key(&authority_key)
+            ),
+            (target(EVIDENCE_TARGET), key(&evidence_key)),
+        ]
+    );
+    for (pair, store) in [
+        invocation.authority(),
+        invocation.archive(),
+        invocation.evidence(),
+    ]
+    .into_iter()
+    .zip(&stores)
+    {
+        assert!(Arc::ptr_eq(pair.store(), store));
+    }
+    assert!(Arc::ptr_eq(
+        invocation.operations().store(),
+        &live.ops.store
+    ));
+    assert_eq!(invocation.binding(), &live.binding());
+    assert_eq!(
+        invocation.archive_target_bytes(),
+        AUTHORITY_TARGET.as_bytes()
+    );
+    assert_eq!(invocation.c4(), &c4());
+}
+
+/// One `connect` row: what it breaks, its edit of what was read and
+/// connected, and the refusal it must meet: its code, and its message too
+/// where the row names one.
+type ConnectRow = (&'static str, fn(&mut Live), &'static str);
+
+/// The refusal of a binding file whose product half is not the live one.
+const PRODUCT_HALF: &str = "invocation_binding_mismatch: DD-009 E7 amendment 3: the campaign binding file's product half is not the live one";
+/// P1's refusal of an evidence store that is not a container of its own in
+/// the archive's account.
+const OWN_EVIDENCE: &str = "invocation_binding_mismatch: DD-009 E7 amendment 3: the evidence store is not a container of its own in the archive's account";
+
+/// Item 8: a binding file whose product half is not the live one is
+/// refused by that comparison, before any pair is built: its scope, its
+/// archive, or its archive target digest, which is that of the authority
+/// target file's exact bytes. Any P1 break is refused by P1's own check. A
+/// file that is not what it names, operation records outside the control
+/// target's prefix, or an authority that is not disposable-v1, is refused
+/// by its own check.
+#[test]
+fn item8_connect_refuses_what_is_not_the_live_binding() {
+    let rows: [ConnectRow; 18] = [
+        (
+            "another installation",
+            |live| live.edit_binding(|b| b["scope"]["installation_id"] = "other".into()),
+            PRODUCT_HALF,
+        ),
+        (
+            "another scope",
+            |live| live.edit_binding(|b| b["scope"]["scope_id"] = "other".into()),
+            PRODUCT_HALF,
+        ),
+        (
+            "another lineage",
+            |live| live.edit_binding(|b| b["scope"]["lineage"] = "fedcba9876543210".into()),
+            PRODUCT_HALF,
+        ),
+        (
+            "another authority container",
+            |live| live.edit_binding(|b| b["scope"]["authority"]["container"] = "other".into()),
+            PRODUCT_HALF,
+        ),
+        (
+            "another operations root",
+            |live| {
+                live.edit_binding(|b| b["scope"]["operations"]["prefix"] = "control/other/".into())
+            },
+            PRODUCT_HALF,
+        ),
+        (
+            "another archive container",
+            |live| live.edit_binding(|b| b["archive"]["container"] = "other".into()),
+            PRODUCT_HALF,
+        ),
+        (
+            "another archive target digest",
+            |live| {
+                live.edit_binding(|b| b["archive_target_digest"]["value"] = "0".repeat(64).into())
+            },
+            PRODUCT_HALF,
+        ),
+        (
+            "an equal authority target, written differently",
+            |live| live.bytes.authority_target = AUTHORITY_TARGET.replace(',', ", ").into_bytes(),
+            PRODUCT_HALF,
+        ),
+        (
+            "evidence in the archive's container",
+            |live| {
+                live.bytes.evidence_target = EVIDENCE_TARGET
+                    .replace("s8-evidence", "s8-data")
+                    .into_bytes()
+            },
+            OWN_EVIDENCE,
+        ),
+        (
+            "evidence in another account",
+            |live| {
+                live.bytes.evidence_target = EVIDENCE_TARGET
+                    .replace("vhas8run", "otheraccount")
+                    .into_bytes()
+            },
+            OWN_EVIDENCE,
+        ),
+        (
+            "an evidence target with a coordination container",
+            |live| {
+                live.bytes.evidence_target = AUTHORITY_TARGET
+                    .replace("s8-data", "s8-evidence")
+                    .into_bytes()
+            },
+            "invalid_target",
+        ),
+        (
+            "a control target that is not a target",
+            |live| live.bytes.control_target = b"{}".to_vec(),
+            "invalid_target",
+        ),
+        (
+            "operation records outside the control target's prefix",
+            |live| {
+                live.ops = Operations::new(Arc::new(Memory::default()), "other/tenant-operations")
+            },
+            "invalid_target",
+        ),
+        (
+            "a binding file that is not a binding",
+            |live| live.bytes.campaign_binding = b"{}".to_vec(),
+            "invocation_file_invalid",
+        ),
+        (
+            "a foundation file that is not a reference",
+            |live| live.bytes.c4_foundation = b"{}".to_vec(),
+            "invocation_file_invalid",
+        ),
+        (
+            "a live file that is not a reference",
+            |live| live.bytes.c4_live = b"[]".to_vec(),
+            "invocation_file_invalid",
+        ),
+        (
+            "a legacy authority",
+            |live| *live = Live::with(None),
+            "profile_unsupported",
+        ),
+        (
+            "no authority record",
+            |live| live.authority = Arc::new(Memory::default()),
+            "writer_authority_missing",
+        ),
+    ];
+    for (what, edit, refusal) in rows {
+        let mut live = Live::new();
+        edit(&mut live);
+        let error = refused(live.assemble());
+        let shown = format!("{}: {}", error.code, error.message);
+        assert!(shown.starts_with(refusal), "{what}: {shown}");
+    }
 }
 
 /// P0, P1: over the binding's own scopes, an invocation holds exactly what

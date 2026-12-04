@@ -185,12 +185,12 @@ try {
     $closure = Close-Evidence $envelope
 
     # Decision 20(h): the profile is read from `vlite-server authority show`, never from a file.
-    $identity = @{ installationId = 'installation-1'; scopeId = 'scope-1'; lineage = '0123456789abcdef' }
+    $identity = @{ installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; lineage = '0123456789abcdef' }
     $head = [ordered]@{ epoch = 2; set_id = '20261202T100000Z-fedcba9876543210'; manifest_sha256 = ('a' * 64)
         index_sha256 = $null; sequence = 7; chain_sha256 = ('b' * 64) }
     $base = [ordered]@{ epoch = 1; set_id = '20261202T090000Z-0123456789abcdef'; manifest_sha256 = ('c' * 64)
         index_sha256 = ('d' * 64); sequence = 5; chain_sha256 = ('e' * 64) }
-    $show = [ordered]@{ schema = 'vlite.writer-authority/1'; installation_id = 'installation-1'; scope_id = 'scope-1'
+    $show = [ordered]@{ schema = 'vlite.writer-authority/1'; installation_id = 'a1b2c3d4e5f60718'; scope_id = 'scope-1'
         lineage = '0123456789abcdef'; epoch = 2; revision = ('f' * 32); etag = '"0x8DC0123456789AB"'; phase = 'serving'
         writer_present = $true; base = $base; head = $head; writer_profile = 'disposable-v1' }
     $showText = ConvertTo-Json -InputObject $show -Depth 10
@@ -210,7 +210,7 @@ try {
         @({ param($s) $s.writer_profile = 'legacy' }, 'disposable-v1'),
         @({ param($s) $s.lineage = 'fedcba9876543210' }, 'lineage'),
         @({ param($s) $s.scope_id = 'scope-2' }, 'scope_id'),
-        @({ param($s) $s.installation_id = 'installation-2' }, 'installation_id'),
+        @({ param($s) $s.installation_id = 'a1b2c3d4e5f60719' }, 'installation_id'),
         @({ param($s) $s.schema = 'vlite.writer-authority/2' }, 'schema'),
         @({ param($s) $s.profile_path = '/run/vlite/profile.json' }, 'unknown authority field'),
         @({ param($s) $s.Remove('revision') }, 'missing revision'),
@@ -252,9 +252,12 @@ try {
     Refuses { Test-VLiteS8AuthorityShow $duplicate $identity } 'duplicate'
     Refuses { Test-VLiteS8AuthorityShow '{"error":"authority_missing: no authority record"}' $identity } 'unknown authority field|missing'
     Refuses { Test-VLiteS8AuthorityShow "[$compact]" $identity } 'one JSON object'
-    Refuses { Test-VLiteS8AuthorityShow $showText @{ installationId = 'installation-1'; scopeId = 'scope-1' } } 'run identity'
-    # A malformed run identity is refused even when the evidence repeats it.
-    foreach ($pair in @(@('installation_id', 'installationId', 'bad/id'), @('scope_id', 'scopeId', 'bad/id'), @('lineage', 'lineage', 'not-hex'))) {
+    Refuses { Test-VLiteS8AuthorityShow $showText @{ installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1' } } 'run identity'
+    # A malformed run identity is refused even when the evidence repeats it. S7a finding 1 (HA batch 45): an
+    # installation ID is 16 lowercase hex (backup_policy::valid_installation), so the old grammar's IDs refuse too.
+    foreach ($pair in @(@('installation_id', 'installationId', 'bad/id'), @('installation_id', 'installationId', 'installation-1'),
+        @('installation_id', 'installationId', 'A1B2C3D4E5F60718'), @('installation_id', 'installationId', 'a1b2c3d4e5f6071'),
+        @('installation_id', 'installationId', 'a1b2c3d4e5f607180'), @('scope_id', 'scopeId', 'bad/id'), @('lineage', 'lineage', 'not-hex'))) {
         $copy = Copy-Doc $show; $copy[$pair[0]] = $pair[2]
         $badIdentity = Copy-Doc $identity; $badIdentity[$pair[1]] = $pair[2]
         Refuses { Test-VLiteS8AuthorityShow (ConvertTo-Json -InputObject $copy -Depth 10) $badIdentity } 'run identity'
@@ -272,7 +275,7 @@ try {
         return $sorted
     }
     $nonce = '9' * 32
-    $attempt = @{ installation_id = 'installation-1'; scope_id = 'scope-1'; lineage = '0123456789abcdef'
+    $attempt = @{ installation_id = 'a1b2c3d4e5f60718'; scope_id = 'scope-1'; lineage = '0123456789abcdef'
         epoch = 2; nonce = $nonce; revision = ('f' * 32); etag = '"0x8DC0123456789AB"'
         base = @{ set_id = '20261202T090000Z-0123456789abcdef'; epoch = 1; sequence = 5; manifest_sha256 = ('c' * 64) } }
     function New-Event([string]$Name, $Extra) {
@@ -324,7 +327,7 @@ try {
         @({ param($e) $e.claim_revision = 'e' * 31 }, 'claim_revision'),
         @({ param($e) $e.lineage = 'fedcba9876543210' }, 'lineage'),
         @({ param($e) $e.scope_id = 'scope-2' }, 'scope_id'),
-        @({ param($e) $e.installation_id = 'installation-2' }, 'installation_id'),
+        @({ param($e) $e.installation_id = 'a1b2c3d4e5f60719' }, 'installation_id'),
         @({ param($e) $e.nonce = '0' * 32 }, 'nonce'),
         @({ param($e) $e.nonce = 'abc' }, 'nonce'),
         @({ param($e) $e.revision = 'f' * 31 }, 'revision'),
@@ -375,6 +378,9 @@ try {
     $badEvent = ConvertFrom-VLiteS8Json $receiptLine; $badEvent.installation_id = 'bad/id'
     $badIdentity = Copy-Doc $identity; $badIdentity.installationId = 'bad/id'
     Refuses { ConvertFrom-VLiteS8WitnessLog @((ConvertTo-Json -InputObject $badEvent -Depth 10 -Compress)) 'replica-a' $badIdentity } 'run identity'
+    $oldEvent = ConvertFrom-VLiteS8Json $receiptLine; $oldEvent.installation_id = 'installation-1'
+    $oldIdentity = Copy-Doc $identity; $oldIdentity.installationId = 'installation-1'
+    Refuses { ConvertFrom-VLiteS8WitnessLog @((ConvertTo-Json -InputObject $oldEvent -Depth 10 -Compress)) 'replica-a' $oldIdentity } 'run identity'
     Refuses { ConvertFrom-VLiteS8WitnessLog @(, @($receiptLine)) 'replica-a' $identity } 'strings'
     $unknown = @(ConvertFrom-VLiteS8WitnessLog @('{"event":"writer_image_restore_started","nonce":"x"}') 'replica-a' $identity)
     Assert ($unknown.Count -eq 1 -and $unknown[0].event -ceq 'writer_image_restore_started' -and $unknown[0].interpreted -eq $false) 'Unknown writer_image event dropped silently or interpreted'
