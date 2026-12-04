@@ -328,6 +328,24 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - use `ArchiveTargetDigest` with `ArchiveTargetSha256::Only` for both `archive_target_digest` fields;
     - drop the incarnation from the acceptance key.
   - Item 0's shared `qualification::tests::candidate()` fixture already has these shapes. No other frozen signature changes.
+- **Evidence** (commit `20952d5d`).
+  - Tests: `campaign_binding::tests::amendment2_{store_scopes_are_the_transfer_store_ids, operations_scope_is_the_operation_records_root, the_archive_target_digest_is_the_exact_bytes, the_two_lines_are_frozen, a_line_is_printable_ascii_and_bounded, the_verb_refuses_until_wp_b1, the_cli_verb_takes_the_tenant_and_the_authority_target}` and `qualification::tests::amendment2_the_binding_has_no_incarnation_or_storage_arm_id`.
+  - Validation:
+    - `cargo test --locked --features server --lib --no-fail-fast`: 3677 passed, 0 failed, 10 ignored;
+    - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean;
+    - `s8-scenarios.test.ps1`: 584 passed.
+  - Mutants: each is one exact replacement, run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::campaign_binding server::failover::operations::phase_two::lifecycle::suffix::qualification server::tenant_provisioning::transfer::tests::dd009_the_store_id`, after which the file is restored and its SHA-256 checked. All 8 are killed.
+
+    | Mutant | Replacement | Killed by |
+    |---|---|---|
+    | A2-M1: the raw endpoint | `let (endpoint, _) = canonical_store(target, container).map_err(invalid_target)?;` → `let endpoint = target.endpoint_url().map_err(invalid_target)?;` | `store_scopes_are_the_transfer_store_ids` |
+    | A2-M2: the authority scope uses the data container | `scope_of(target, container, &target.prefix)` → `scope_of(target, &target.container, &target.prefix)` | `store_scopes_are_the_transfer_store_ids`, `the_two_lines_are_frozen` |
+    | A2-M3: the operations prefix without its `/` | `scope_of(control, container, &format!("{operations_prefix}/"))` → `scope_of(control, container, operations_prefix)` | `operations_scope_is_the_operation_records_root`, `the_two_lines_are_frozen` |
+    | A2-M4: no check that the operations prefix is the control target's | `if !operations_prefix.starts_with(&control.prefix) \|\| operations_prefix.ends_with('/') {` → `if false {` | `operations_scope_is_the_operation_records_root` |
+    | A2-M5: no check that the digested bytes are the authority target | `!= Some(input.authority)` → `!= Some(input.authority) && false` | `the_archive_target_digest_is_the_exact_bytes` |
+    | A2-M6: no line check | `if line.len() > MAX_LINE \|\| !line.bytes().all(\|b\| b == b' ' \|\| b.is_ascii_graphic()) {` → `if false {` | `a_line_is_printable_ascii_and_bounded` |
+    | A2-M7: the digest over re-serialized bytes | `value: sha256_hex(bytes),` → `value: sha256_hex(&serde_json::to_vec(&serde_json::from_slice::<Target>(bytes).unwrap()).unwrap()),` | `the_archive_target_digest_is_the_exact_bytes` |
+    | A2-M8 (`failover_lifecycle.rs`): no one-path check in `canonical_store` | `if joined(&format!("{endpoint}/{container}")) != joined(&id) {` → `if false {` | `store_scopes_are_the_transfer_store_ids`, `transfer::tests::dd009_the_store_id_names_the_path_the_connection_reads` |
 
 ## 5. Sequence
 
