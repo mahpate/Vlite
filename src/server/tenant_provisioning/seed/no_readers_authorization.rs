@@ -12,6 +12,103 @@ use crate::server::{
 
 const MAX_BYTES: u64 = 65_536;
 
+#[cfg(test)]
+mod local_fault {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Site {
+        PristinePresent,
+        OwnStagingSync,
+        LocalPresent,
+        LocalExistingRead,
+        LocalRaceRead,
+        LocalSync,
+        LocalReadback,
+        SeedPresent,
+        SeedPreflightRead,
+        Seed,
+        SeedRead,
+    }
+
+    struct Fault {
+        site: Site,
+        prepare: Option<Box<dyn FnOnce()>>,
+    }
+
+    thread_local! {
+        static FAULT: RefCell<Option<Fault>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let unused = FAULT.with_borrow_mut(Option::take);
+            if !std::thread::panicking() {
+                assert!(unused.is_none(), "armed local-I/O site was not reached");
+            }
+        }
+    }
+
+    pub(super) fn arm(site: Site) -> Guard {
+        arm_with(site, None)
+    }
+
+    pub(super) fn arm_with(site: Site, prepare: Option<Box<dyn FnOnce()>>) -> Guard {
+        FAULT.with_borrow_mut(|fault| {
+            assert!(fault.is_none(), "only one local-I/O fault may be armed");
+            *fault = Some(Fault { site, prepare });
+        });
+        Guard
+    }
+
+    pub(super) fn prepare(site: Site) {
+        let prepare = FAULT.with_borrow_mut(|fault| {
+            fault
+                .as_mut()
+                .filter(|fault| fault.site == site)
+                .and_then(|fault| fault.prepare.take())
+        });
+        if let Some(prepare) = prepare {
+            prepare();
+        }
+    }
+
+    pub(super) fn check(site: Site) -> std::io::Result<()> {
+        let armed = FAULT.with_borrow_mut(|fault| {
+            if fault.as_ref().is_some_and(|fault| fault.site == site) {
+                fault.take();
+                true
+            } else {
+                false
+            }
+        });
+        if armed {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// Match each seed helper's I/O-to-ApiError boundary, before the site's own mapper.
+macro_rules! local_io {
+    ($site:ident, $call:expr, $error:ident) => {{
+        #[cfg(test)]
+        {
+            match local_fault::check(local_fault::Site::$site) {
+                Ok(()) => $call,
+                Err(error) => Err(error).map_err(|_| $error()),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            $call
+        }
+    }};
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) enum AuthorizationError {
     Refused(Code),
@@ -352,7 +449,9 @@ fn pristine(input: &bootstrap::Publish<'_>, request: &str) -> Result<()> {
         local_receipt(input),
         approved_staging(input),
     ] {
-        if present(&path).map_err(|error| api_error(error, Code::Store))? {
+        if local_io!(PristinePresent, present(&path), staging_unavailable)
+            .map_err(|error| api_error(error, Code::Store))?
+        {
             return Err(refused(Code::LegacyOrigin));
         }
     }
@@ -414,23 +513,32 @@ fn own_staging(input: &bootstrap::Publish<'_>, request: &str) -> Result<PathBuf>
         }
         Err(_) => return Err(AuthorizationError::Pending(Pending::Unreadable)),
     }
-    sync_directory(input.staging).map_err(|error| api_error(error, Code::Store))?;
+    local_io!(OwnStagingSync, sync_directory(input.staging), failed)
+        .map_err(|error| api_error(error, Code::Store))?;
     Ok(path)
 }
 
 fn write_local(input: &bootstrap::Publish<'_>, bytes: &[u8]) -> Result<()> {
     bounded(bytes)?;
     let path = local_receipt(input);
-    if present(&path).map_err(|error| api_error(error, Code::Store))? {
-        let found = read_regular_within(&path, MAX_BYTES)
-            .map_err(|error| api_error(error, Code::ReceiptBinding))?
-            .ok_or_else(|| refused(Code::Capacity))?;
+    if local_io!(LocalPresent, present(&path), staging_unavailable)
+        .map_err(|error| api_error(error, Code::Store))?
+    {
+        let found = local_io!(
+            LocalExistingRead,
+            read_regular_within(&path, MAX_BYTES),
+            staging_unavailable
+        )
+        .map_err(|error| api_error(error, Code::ReceiptBinding))?
+        .ok_or_else(|| refused(Code::Capacity))?;
         return if found == bytes {
             Ok(())
         } else {
             Err(refused(Code::Conflict))
         };
     }
+    #[cfg(test)]
+    local_fault::prepare(local_fault::Site::LocalRaceRead);
     let mut file = match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -438,9 +546,13 @@ fn write_local(input: &bootstrap::Publish<'_>, bytes: &[u8]) -> Result<()> {
     {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let found = read_regular_within(&path, MAX_BYTES)
-                .map_err(|error| api_error(error, Code::ReceiptBinding))?
-                .ok_or_else(|| refused(Code::Capacity))?;
+            let found = local_io!(
+                LocalRaceRead,
+                read_regular_within(&path, MAX_BYTES),
+                staging_unavailable
+            )
+            .map_err(|error| api_error(error, Code::ReceiptBinding))?
+            .ok_or_else(|| refused(Code::Capacity))?;
             return if found == bytes {
                 Ok(())
             } else {
@@ -453,10 +565,15 @@ fn write_local(input: &bootstrap::Publish<'_>, bytes: &[u8]) -> Result<()> {
         .and_then(|()| file.sync_all())
         .map_err(|_| refused(Code::Store))?;
     drop(file);
-    sync_directory(input.staging).map_err(|error| api_error(error, Code::Store))?;
-    if read_regular_within(&path, MAX_BYTES)
-        .map_err(|error| api_error(error, Code::ReceiptBinding))?
-        .as_deref()
+    local_io!(LocalSync, sync_directory(input.staging), failed)
+        .map_err(|error| api_error(error, Code::Store))?;
+    if local_io!(
+        LocalReadback,
+        read_regular_within(&path, MAX_BYTES),
+        staging_unavailable
+    )
+    .map_err(|error| api_error(error, Code::ReceiptBinding))?
+    .as_deref()
         != Some(bytes)
     {
         return Err(refused(Code::ReadbackMismatch));
@@ -542,16 +659,30 @@ pub(in crate::server::tenant_provisioning) fn approved_publish(
     };
     let (_, seed_path) =
         super::paths(input.staging, input.seed_id).map_err(|_| refused(Code::Identity))?;
-    if present(&seed_path).map_err(|error| api_error(error, Code::ReceiptBinding))? {
-        read_regular_within(&seed_path, MAX_BYTES)
-            .map_err(|error| api_error(error, Code::ReceiptBinding))?
-            .ok_or_else(|| refused(Code::Capacity))?;
-    }
-    let seed = seed(input.staging, input.seed_id, input.config, None)
-        .map_err(|error| api_error(error, Code::ReceiptBinding))?;
-    let seed_bytes = read_regular_within(&seed_path, MAX_BYTES)
+    if local_io!(SeedPresent, present(&seed_path), staging_unavailable)
+        .map_err(|error| api_error(error, Code::ReceiptBinding))?
+    {
+        local_io!(
+            SeedPreflightRead,
+            read_regular_within(&seed_path, MAX_BYTES),
+            staging_unavailable
+        )
         .map_err(|error| api_error(error, Code::ReceiptBinding))?
         .ok_or_else(|| refused(Code::Capacity))?;
+    }
+    let seed = local_io!(
+        Seed,
+        seed(input.staging, input.seed_id, input.config, None),
+        failed
+    )
+    .map_err(|error| api_error(error, Code::ReceiptBinding))?;
+    let seed_bytes = local_io!(
+        SeedRead,
+        read_regular_within(&seed_path, MAX_BYTES),
+        staging_unavailable
+    )
+    .map_err(|error| api_error(error, Code::ReceiptBinding))?
+    .ok_or_else(|| refused(Code::Capacity))?;
     let retained_seed: SeedReceipt =
         serde_json::from_slice(&seed_bytes).map_err(|_| refused(Code::Schema))?;
     if retained_seed != seed {
