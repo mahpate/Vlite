@@ -441,7 +441,7 @@ impl Lab {
         completion: &ResolvedSuffixCompletion,
         receipt: &Receipt,
         forge: impl FnOnce(&mut Manifest),
-    ) {
+    ) -> contract::EventRef {
         let committed = self.completion(owned, receipt);
         let mut manifest = Manifest {
             schema: MANIFEST_SCHEMA.into(),
@@ -469,7 +469,7 @@ impl Lab {
                     receipt: reference,
                 },
             )
-            .unwrap();
+            .unwrap()
     }
 }
 
@@ -969,8 +969,10 @@ fn dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again() {
     for (name, forge) in forgeries {
         let lab = Lab::new();
         let (owned, receipt, completion) = lab.completed(true);
-        lab.forge(&owned, &completion, &receipt, forge);
-        lab.ops.close_transfer_suffix(&owned, &completion).unwrap();
+        let sealed = lab.forge(&owned, &completion, &receipt, forge);
+        lab.ops
+            .close_transfer_suffix(&owned, &completion, &sealed)
+            .unwrap();
         let before = lab.stores();
         assert_eq!(
             lab.finish(NOW).unwrap_err().code,
@@ -1318,4 +1320,223 @@ fn dd009_e6_an_old_end_never_touches_the_next_operations_slot_or_guard() {
         "lifecycle_guard_held"
     );
     assert_eq!(lab.stores(), before);
+}
+
+/// The E7 entry requirement (E6 review 8323edf5 ruling 3): per-grant single
+/// flight, enforced. The same grant commits a competing completion while
+/// another of its calls seals: `rival` names another quarantine, so its
+/// digest differs.
+fn single_flight_lab() -> (
+    Lab,
+    Arc<SuffixOwned>,
+    ResolvedSuffixCompletion,
+    contract::SuffixCompletion,
+) {
+    let lab = Lab::new();
+    let (owned, receipt, completion) = lab.completed(true);
+    let mut rival = lab.completion(&owned, &receipt);
+    rival.quarantines = vec![evidence("quarantine-2")];
+    assert_ne!(resolved(&rival).digest(), completion.digest());
+    (lab, Arc::new(owned), completion, rival)
+}
+
+/// What a seal that refused a tail it never validated must leave: the
+/// suffix open, with its slot, guard and custody held and no terminal.
+/// A suffix closed past such a tail could never seal: its last completion
+/// is not the one its `SealPrepared` names.
+fn assert_refused_and_held(
+    lab: &Lab,
+    owned: &SuffixOwned,
+    refused: Result<Sealed, ApiError>,
+    held: (Slot, (State, String)),
+) {
+    assert!(
+        !lab.ops.suffix_closed(lab.op()).unwrap(),
+        "never closed past a tail the seal did not validate"
+    );
+    assert_eq!(refused.unwrap_err().code, "suffix_tail_changed");
+    assert_eq!((lab.slot(), lab.guard()), held);
+    assert!(lab.terminal().is_none());
+    lab.ops.suffix_holds(owned).unwrap();
+}
+
+/// [`assert_refused_and_held`], and the grant's latest completion then
+/// still seals.
+fn assert_refused_and_still_sealable(
+    lab: &Lab,
+    owned: &SuffixOwned,
+    refused: Result<Sealed, ApiError>,
+    rival: &contract::SuffixCompletion,
+    held: (Slot, (State, String)),
+) {
+    assert_refused_and_held(lab, owned, refused, held);
+    lab.end(owned, &resolved(rival), NOW).unwrap();
+    assert!(lab.ops.suffix_closed(lab.op()).unwrap());
+}
+
+/// The competing completion lands after the seal validated the log and
+/// before its `SealPrepared` (the manifest write sits between them): no
+/// `SealPrepared` may follow it.
+#[test]
+fn dd009_e7_single_flight_the_seal_never_appends_past_an_unvalidated_tail() {
+    let (lab, owned, completion, rival) = single_flight_lab();
+    let (ops, grant, competing) = (lab.ops.clone(), owned.clone(), rival.clone());
+    lab.memory.hook(Op::Put, "transfer-completion/", move || {
+        commit_completion(&ops, &grant, &competing);
+    });
+    let held = (lab.slot(), lab.guard());
+    let refused = lab.end(&owned, &completion, NOW);
+    assert_refused_and_still_sealable(&lab, &owned, refused, &rival, held);
+}
+
+/// The competing completion lands once `SealPrepared` committed and before
+/// the close reads the journal (chained hooks: the manifest write arms the
+/// `SealPrepared` CAS, which arms the very next operation): the close must
+/// not close over it.
+#[test]
+fn dd009_e7_single_flight_the_close_never_closes_past_an_unvalidated_tail() {
+    let (lab, owned, completion, rival) = single_flight_lab();
+    let (ops, grant, competing) = (lab.ops.clone(), owned.clone(), rival.clone());
+    let memory = lab.memory.clone();
+    lab.memory.hook(Op::Put, "transfer-completion/", move || {
+        let next = memory.clone();
+        memory.hook(Op::Put, "journal.json", move || {
+            next.hook_nth(0, move || {
+                commit_completion(&ops, &grant, &competing);
+            });
+        });
+    });
+    let held = (lab.slot(), lab.guard());
+    let refused = lab.end(&owned, &completion, NOW);
+    let log = lab.ops.read_suffix_events(lab.op()).unwrap();
+    assert!(
+        matches!(
+            log.events.iter().rev().nth(1).map(|payload| &payload.event),
+            Some(contract::SuffixEvent::SealPrepared { .. })
+        ),
+        "the competing completion follows the committed SealPrepared"
+    );
+    assert_refused_and_still_sealable(&lab, &owned, refused, &rival, held);
+}
+
+/// After the seal's `SealPrepared` committed, the same grant appends a
+/// competing completion and then its own `SealPrepared` (through the
+/// generic append, naming a manifest no seal wrote). The log's last event
+/// is again this owner's `SealPrepared`, but not the one the seal
+/// committed: the close only closes over that exact reference.
+#[test]
+fn dd009_e7_single_flight_the_close_closes_only_over_the_seal_it_committed() {
+    let (lab, owned, completion, rival) = single_flight_lab();
+    let (ops, grant, competing) = (lab.ops.clone(), owned.clone(), rival.clone());
+    let memory = lab.memory.clone();
+    lab.memory.hook(Op::Put, "transfer-completion/", move || {
+        let next = memory.clone();
+        memory.hook(Op::Put, "journal.json", move || {
+            next.hook_nth(0, move || {
+                commit_completion(&ops, &grant, &competing);
+                ops.append_suffix_event(
+                    &grant,
+                    &contract::SuffixEvent::SealPrepared {
+                        identity: competing.identity.clone(),
+                        receipt: evidence("another-manifest"),
+                    },
+                )
+                .unwrap();
+            });
+        });
+    });
+    let held = (lab.slot(), lab.guard());
+    let refused = lab.end(&owned, &completion, NOW);
+    assert_refused_and_held(&lab, &owned, refused, held);
+}
+
+/// While the seal appends its `SealPrepared` (its event object is being
+/// written, before its journal compare-and-swap), the same grant appends a
+/// competing completion and then an exact copy of that `SealPrepared`. The
+/// seal's retry finds its own event last, but after another tail: it may
+/// adopt a lost acknowledgement only as the direct successor of the tail it
+/// validated.
+#[test]
+fn dd009_e7_single_flight_the_seal_adopts_only_its_validated_tails_successor() {
+    let (lab, owned, completion, rival) = single_flight_lab();
+    let (ops, grant, competing) = (lab.ops.clone(), owned.clone(), rival.clone());
+    let memory = lab.memory.clone();
+    lab.memory.hook(Op::Put, "suffix-events/", move || {
+        let manifest = memory
+            .names()
+            .into_iter()
+            .find(|name| name.contains("transfer-completion/"))
+            .unwrap();
+        let (bytes, etag) = ops.get(&manifest).unwrap().unwrap();
+        commit_completion(&ops, &grant, &competing);
+        ops.append_suffix_event(
+            &grant,
+            &contract::SuffixEvent::SealPrepared {
+                identity: competing.identity.clone(),
+                receipt: contract::ReceiptRef {
+                    digest: sha256_hex(&bytes),
+                    locator: manifest,
+                    revision: etag,
+                },
+            },
+        )
+        .unwrap();
+    });
+    let held = (lab.slot(), lab.guard());
+    let refused = lab.end(&owned, &completion, NOW);
+    let log = lab.ops.read_suffix_events(lab.op()).unwrap();
+    assert_eq!(
+        log.events.len(),
+        3,
+        "C1, the competing C2 and the copy only"
+    );
+    assert_refused_and_held(&lab, &owned, refused, held);
+}
+
+/// The ruling's own schedule, a competing seal and release on the same
+/// grant: once this seal validated the log (its manifest write is next), a
+/// competing call commits another completion and runs its whole seal and
+/// release. This seal then refuses, and changes nothing but its own
+/// manifest, which no event names: one seal and one release, the
+/// competitor's. A competitor that closes first was refused before the
+/// entry requirement too; this pins the schedule, not a new refusal.
+#[test]
+fn dd009_e7_single_flight_a_competing_seal_and_release_wins_alone() {
+    let (lab, owned, completion, rival) = single_flight_lab();
+    let lab = Arc::new(lab);
+    let won = Arc::new(std::sync::Mutex::new(None));
+    let (competitor, grant, competing, record) =
+        (lab.clone(), owned.clone(), rival.clone(), won.clone());
+    lab.memory.hook(Op::Put, "transfer-completion/", move || {
+        let resolved = commit_completion(&competitor.ops, &grant, &competing);
+        let sealed = competitor.end(&grant, &resolved, NOW).unwrap();
+        *record.lock().unwrap() = Some((sealed.digest().to_owned(), competitor.stores()));
+    });
+    let refused = lab.end(&owned, &completion, NOW);
+    assert_eq!(refused.unwrap_err().code, "operation_terminal");
+    let (digest, [ops, target]) = won.lock().unwrap().take().expect("the competitor sealed");
+    let [ops_now, target_now] = lab.stores();
+    assert_eq!(target_now, target, "the guard was released once");
+    let added = ops_now
+        .iter()
+        .filter(|object| !ops.contains(object))
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(added.as_slice(), [name] if name.contains("transfer-completion/")),
+        "only the refused seal's own manifest: {added:?}"
+    );
+    assert!(ops.iter().all(|object| ops_now.contains(object)));
+    assert!(
+        lab.ops
+            .read_suffix_events(lab.op())
+            .unwrap()
+            .events
+            .iter()
+            .all(|payload| !serde_json::to_string(&payload.event)
+                .unwrap()
+                .contains(added[0])),
+        "no event names the refused seal's manifest"
+    );
+    assert_eq!(lab.finish(LATER).unwrap().digest(), digest);
 }
