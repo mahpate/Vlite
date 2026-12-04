@@ -68,12 +68,12 @@ The pool implements R, S, K, B, V and G on item 0. I reviews each lane as owner 
 
 | Lane (accountable) | Exclusive new files | Exclusive hunks in existing files |
 |---|---|---|
-| **I** (S5, final integrator) | `failover_suffix/production.rs`, `failover_suffix/production_tests.rs`, `failover_suffix/reservation_context.rs`, `tenant_provisioning/suffix_context.rs` | Item 0's declarations in `failover_suffix.rs`, `failover_phase_two.rs` and `tenant_provisioning.rs`. In `tenant_provisioning/transfer.rs`: the invocation context, the resource takeover barrier, requalification and resume. In `admin.rs`: the D9 acceptance CLI verb (decision 35(f)), and replacing the CLI's `Unqualified` only after verified construction, keeping every other refusal. `suffix_seal.rs` and `suffix_seal_tests.rs`: only a demonstrated D2 gap. `admin/tests/transfer_verbs.rs` (and its `transfer_composition.rs` child): the E7 end-to-end tests. |
+| **I** (S5, final integrator) | `failover_suffix/production.rs`, `failover_suffix/production_tests.rs`, `failover_suffix/reservation_context.rs`, `tenant_provisioning/suffix_context.rs`, `tenant_provisioning/no_readers_seam.rs` (the B→K seam) | Item 0's declarations in `failover_suffix.rs`, `failover_phase_two.rs` and `tenant_provisioning.rs`. In `tenant_provisioning/transfer.rs`: the invocation context, the resource takeover barrier, requalification and resume. In `admin.rs`: the D9 acceptance CLI verb (decision 35(f)), and replacing the CLI's `Unqualified` only after verified construction, keeping every other refusal. `suffix_seal.rs` and `suffix_seal_tests.rs`: only a demonstrated D2 gap. `admin/tests/transfer_verbs.rs` (and its `transfer_composition.rs` child): the E7 end-to-end tests. |
 | **R** (S5) | `control_state_suffix.rs`, `tenant_provisioning/guard_suffix.rs`, `failover_suffix/route_adapter.rs`, `failover_suffix/route_adapter_tests.rs` | In `control_state.rs`, beyond item 0's declaration: the optional transfer provenance and resource-fence state, the E4 and reservation atomic linkage, the takeover and history accessor, the conditional-write integration, and focused inline tests. In `tenant_provisioning/guard.rs`, beyond the declaration: the fence-aware handoff helper and version envelope, with no change to the generic guard's semantics. |
 | **S** (S2 C) | `failover_suffix/startup_adapter.rs`, `failover_suffix/startup_adapter_tests.rs` | None. No edit to S2's in-flight C2c, C2d or startup files; a missing producer accessor is S2's serialized follow-up. |
 | **A** (S3 B2) | `failover_suffix/admission_adapter_tests.rs` | None. S3's `Adapter` is the port, with no duplicate and no `writer_admission.rs` change. Its route binding generation comes from the trusted plan and profile, never L or A. |
 | **K** (CR-S4-1) | `reader_apply/closure/production.rs`, `reader_apply/closure/production_tests.rs`, `failover_suffix/closure_adapter.rs` | In `reader_apply/closure.rs`, beyond item 0's declaration: only narrow exports for verified construction and takeover. The K3 algorithms and the v1 and v2 encodings stay intact. |
-| **B** (S5, WP-B4) | `tenant_provisioning/no_reader_sources.rs`, `tenant_provisioning/no_reader_sources_tests.rs` | None: its child `impl Operations` reaches provisioning's private helpers. It verifies decision 35's C4 packets on every producer call. It consumes WP-B1 and never edits `seed/bootstrap.rs`, `seed/bootstrap_tests.rs`, `seed.rs` or `SeedPublication`, which are WP-B1's until it lands. R owns the route provenance. |
+| **B** (S5, WP-B4) | `tenant_provisioning/no_reader_sources.rs`, `tenant_provisioning/no_reader_sources_tests.rs` | One hunk in I's `no_readers_seam.rs`: `VerifiedNoReaders::new`, once WP-B1 is in its base (section 3). Otherwise none: its child `impl Operations` reaches provisioning's private helpers. It verifies decision 35's C4 packets on every producer call. It consumes WP-B1 and never edits `seed/bootstrap.rs`, `seed/bootstrap_tests.rs`, `seed.rs` or `SeedPublication`, which are WP-B1's until it lands. R owns the route provenance. |
 | **V** (S2/S6) | `image_quarantine/production.rs`, `image_quarantine/production_tests.rs` | In `image_quarantine/records.rs`: resource-head owner and fence retirement, and the exact readback API. No inventory schema change concurrent with S2's D7. |
 | **G** (S5) | `failover_suffix/qualification.rs`, `failover_suffix/qualification_tests.rs` | None. G's record API (the key, the create-only publication and the exact read-back) lives in its own file; I's CLI verb calls it. |
 
@@ -119,8 +119,8 @@ struct NoReaderSources<'a>;                       // impl no_readers::Sources: t
 const C4_FOUNDATION_SCHEMA: &str = "vlite.s8-c4-foundation/1";
 const C4_LIVE_SCHEMA: &str = "vlite.s8-c4-live/1";
 const C4_PREDICATE: &str = "no-legitimate-unretained-reader/1";
-enum C4Stage { SeedPreflight { seed_intent, seed_receipt }, SuffixLive(Box<SuffixLiveStage>) } // report §4.2 LiveStage
-struct SuffixLiveStage { operation_id, attempt_id, fence, reservation, custody_before, custody_after, route_history }
+enum C4Stage { SeedPreflight { seed_intent, seed_receipt }, SuffixLive(Box<SuffixLiveStage>) } // decision 36(e) Stage
+struct SuffixLiveStage { operation_id, attempt_id, fence, reservation }  // decision 36(e); B re-checks custody and reads R's history itself
 enum C4Expected<'a> { SeedPreflight { coordination: &'a dyn ObjectStore }, SuffixLive { sources: &'a NoReaderSources<'a> } }
 struct VerifiedCampaignC4;                        // opaque, per call: foundation_digest(), binding_digest(),
                                                   // live_digest(), seed_authorization(), stage()
@@ -139,7 +139,33 @@ impl Operations {
   - from WP-B1's seed-origin chain in the coordination store, for the seed preflight;
   - from its own live sources for the suffix-owned transfer, for a suffix call.
 - `VerifiedCampaignC4::for_test` exists only under `cfg(test)`.
-- **Open seam B→K.** K's ABSENT branch reaches B through `ClosurePort::verify_no_readers_authorization`, which K's backend implements. The type B hands K is WP-B1's verified seed ABSENT together with this call's `VerifiedCampaignC4`. It is frozen once WP-B1 lands, by change request to I; until then, K's ABSENT verification stays `Unavailable`.
+- **The B→K seam** is frozen (an item-0 amendment). The new file `tenant_provisioning/no_readers_seam.rs` is I's.
+
+```rust
+struct VerifiedNoReaders;          // opaque, per call: no serde, Clone or Default
+impl VerifiedNoReaders {
+    fn authorization(&self) -> &closure::ObjectRef;  // WP-B1's final authorization, as observed
+    fn configuration_sha256(&self) -> &str;          // SHA-256 of WP-B1's canonical Approval
+    fn c4(&self) -> &VerifiedCampaignC4;             // this call's suffix-live C4
+}
+trait NoReadersAuthorizer: Send + Sync {
+    fn authorize(&self, bytes: &[u8], verified: &VerifiedEnrollment, plan: &closure::Plan)
+        -> Result<VerifiedNoReaders, ClosureError>;
+}
+```
+
+  - **K** adds `Backend::with_no_readers(self, authorizer: Arc<dyn NoReadersAuthorizer>) -> Backend` in its own file. Its `ClosurePort::verify_no_readers_authorization(bytes, verified, plan)`:
+    1. Without an authorizer, it stays `Unavailable`.
+    2. It requires the plan's authority to be `NoReadersAuthorization(expected)`; anything else is `Invalid`.
+    3. It calls `authorize` on every call and never caches.
+    4. It requires `proof.authorization() == expected`: name, SHA-256 and ETag. Otherwise `Changed`.
+    5. It returns `AuthorizedAbsent { target_sha256: verified.binding().target_sha256, configuration_sha256: proof.configuration_sha256() }`. The target hash always comes from K1, never from the seed archive (WP-B1's two hash domains). Nothing is derived from `desired == 0`.
+  - **B**, once WP-B1 is in its base, adds exactly one hunk to I's file: `pub(in crate::server::tenant_provisioning) fn VerifiedNoReaders::new(seed: VerifiedSeedAbsent, c4: VerifiedCampaignC4) -> Self`. It takes `seed.reference()` and `seed.configuration_sha256()`, and consumes both proofs. Its only caller is B's authorizer, which on every call:
+    - runs WP-B1's `verify_no_readers_authorization(origin, RetainedAuthorization { name, bytes, etag, expected }, verified, plan)`. Here `expected` is the plan's authority object, and `origin` is a `ResolvedSeedOrigin` built from the held Transfer's trusted context, never from wire fields;
+    - runs `Operations::verify_campaign_c4(.., C4Expected::SuffixLive { sources })`, and requires the C4 proof's `seed_authorization().raw_sha256` to equal the authorization's SHA-256;
+    - maps WP-B1's and C4's errors: `Pending(Changed)` → `Changed`; other `Pending` and `Unsupported` → `Unavailable`; `Refused` → `Invalid`.
+  - B owns its authorizer and its factory (an `Operations` method that returns `Arc<dyn NoReadersAuthorizer>`). B proposes the factory's signature in its next round, and I freezes it on review.
+  - `VerifiedNoReaders::for_test` and `VerifiedCampaignC4::for_test` exist only under `cfg(test)`, so K can test its projection with a fake authorizer before WP-B1 is in its base.
 
 **V** (`image_quarantine/production.rs`):
 - `ClassificationAdapter: ClassificationPort` (`Refused`);

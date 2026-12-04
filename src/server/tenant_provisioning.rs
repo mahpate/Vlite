@@ -2933,6 +2933,8 @@ mod digest;
 pub(super) mod guard;
 // DD-009 E7 packet B: the production no-reader sources (K3's `Sources`).
 pub(super) mod no_reader_sources;
+// DD-009 E7: the frozen B→K seam (lane I's item-0 amendment).
+pub(super) mod no_readers_seam;
 pub(super) mod projection;
 mod reader_inputs;
 mod resource_id;
