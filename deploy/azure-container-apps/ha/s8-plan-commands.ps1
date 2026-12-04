@@ -24,7 +24,10 @@ exact URL), the environment's core quota, the registry import, every create, the
 to 6) the storage token and the evidence container's readiness GET, the preflight's five buffered
 objects each published create-only and read back twice (D1), the seed step's and the binding step's
 commands, the binding's query by its URL template (<execution> and <timespan> exist only at run
-time) and its two retained objects, then cleanup of the complete run and the postflight reads. An
+time) and its two retained objects, the checkpoint (step 7: each identity's fresh exact GET and its
+incarnation, the seed's three objects, the ledger and, when the inputs approve one, the producer
+policy document, each published; phase 2 stops there), then cleanup of the complete run and the
+postflight reads. An
 evidence object is named by its bytes' raw SHA-256, <raw-sha256>. The step jobs are deleted by their
 own steps, so cleanup skips them and postflight checks them absent. A run
 that stops earlier cleans up the subset it ledgered, in the same order. The scenario steps are
@@ -268,6 +271,23 @@ function Get-VLiteS8BindingReadCommands($Plan) {
     return ,(@($query) + (Get-VLiteS8PublishCommands $Plan $operation 'the binding query text') + (Get-VLiteS8PublishCommands $Plan $operation 'the binding response'))
 }
 
+function Get-VLiteS8CheckpointCommands($Plan) {
+    # Step 7 (s8-checkpoint.ps1): each identity's fresh exact GET with its incarnation published, then the seed's three
+    # objects and the ledger through the checkpoint published, then the producer policy document when the inputs approve
+    # one (D4).
+    $ids = Get-VLiteS8RunIds $Plan.runId
+    $commands = @()
+    foreach ($role in 'w0', 'gw', 'drv') {
+        $commands += Get-VLiteS8GetCommand 'run' 'checkpoint' $ids.identities[$role] 'incarnation'
+        $commands += Get-VLiteS8PublishCommands $Plan 'checkpoint' "the $role identity's incarnation"
+    }
+    foreach ($object in 'the seed authorization', 'the seed intent', 'the seed receipt', 'the ledger through the checkpoint') {
+        $commands += Get-VLiteS8PublishCommands $Plan 'checkpoint' $object
+    }
+    if ($null -ne $Plan.producerPolicyApproval) { $commands += Get-VLiteS8PublishCommands $Plan 'checkpoint' 'the producer policy document' }
+    return ,$commands
+}
+
 function Get-VLiteS8CleanupCommands($Plan, $Entries) {
     # Remove-VLiteS8Run over a ledger holding $Entries with sequences 1..n: the inventory, then per
     # resource in (rank, sequence) order its dependents' absence, its readback, the DELETE, the
@@ -356,6 +376,7 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands += $seed
     $commands += Get-VLiteS8DriverStepCommands $Plan 'binding'
     $commands += Get-VLiteS8BindingReadCommands $Plan
+    $commands += Get-VLiteS8CheckpointCommands $Plan
     $commands += Get-VLiteS8CleanupCommands $Plan $main
     $commands += Get-VLiteS8PostflightCommands $Plan $entries
     return ,$commands
