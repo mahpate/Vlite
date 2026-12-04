@@ -2140,12 +2140,14 @@ fn disposable_confirmed_head_without_its_receipt_makes_the_position_unknown() {
 }
 
 /// DD-009 S3 (e), design 3.3: a head that names no intact archive leaves no
-/// archived position to continue. Its set's manifest is corrupt
-/// (`cloud_set_corrupt`), or the head was rolled back from under the writer
-/// (`pitr_baseline_missing`, an out-of-band mutation): the position becomes
-/// unknown, and the next archive cycle takes a new snapshot instead of
-/// failing checkpoints for good. A manifest that merely cannot be read
-/// keeps the position, and the next checkpoint succeeds.
+/// archived position to continue. Its set's manifest is corrupt, or its
+/// Published record is over the metadata bound (both `cloud_set_corrupt`,
+/// the latter since CR-S5-8), or the head was rolled back from under the
+/// writer (`pitr_baseline_missing`, an out-of-band mutation): the position
+/// becomes unknown, and the next archive cycle takes a new snapshot instead
+/// of failing checkpoints for good. That snapshot recovers even while the
+/// old record stays oversized. A manifest that merely cannot be read keeps
+/// the position, and the next checkpoint succeeds.
 #[test]
 fn disposable_unusable_archived_head_makes_the_position_unknown() {
     let budget = Budget {
@@ -2166,6 +2168,25 @@ fn disposable_unusable_archived_head_makes_the_position_unknown() {
     assert!(recovered.index_sha256.is_none());
     position_known(&env, "recovered from a corrupt manifest");
     assert_eq!(unknown_reasons(0x48), ["archive_head_unusable"]);
+
+    // One byte over cloud_backup's META_MAX (1 MiB).
+    let oversized = (1 << 20) + 1;
+    let (env, store, h) = archived(budget, 0x50);
+    let baseline = head(&store).unwrap();
+    let record = format!("vlite/prod/sets/{}/record.json", baseline.set_id);
+    env.meta.set_raw(&record, &vec![b'x'; oversized]);
+    assert_eq!(code(env.runtime.archive_now(&h)), "cloud_set_corrupt");
+    position_unknown(&env, "an oversized Published record at the head");
+    env.runtime.archive_now(&h).unwrap();
+    let recovered = head(&store).unwrap();
+    assert_ne!(recovered.set_id, baseline.set_id);
+    assert!(recovered.index_sha256.is_none());
+    assert_eq!(
+        env.meta.raw(&record).map(|bytes| bytes.len()),
+        Some(oversized)
+    );
+    position_known(&env, "recovered from an oversized Published record");
+    assert_eq!(unknown_reasons(0x50), ["archive_head_unusable"]);
 
     let (env, store, h) = archived(budget, 0x49);
     let mut record: Value = serde_json::from_slice(&env.meta.raw(AUTHORITY).unwrap()).unwrap();
