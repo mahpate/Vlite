@@ -664,7 +664,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
-      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite ha_disposable_writer_admission authority_bootstrap_azurite
+      HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite ha_disposable_writer_admission authority_bootstrap_azurite writer_membership_azurite
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
