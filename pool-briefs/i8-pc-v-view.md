@@ -70,3 +70,10 @@ Mutation (record in the report): for each check above, revert it (e.g. accept an
 ## Report
 
 The commit SHA, the selectors and counts, the mutants with their killing tests, and any place the trait's doc comment was ambiguous (do not resolve ambiguity by weakening a check: refuse, and report it).
+
+## Coordinator scaffolding note (overrides the module-line item above)
+
+The coordinator pre-registered this packet's `mod` line, with the exact comment above, in `src/server/tenant_provisioning.rs`, and committed an empty stub file for the module on this base. That keeps concurrent pool packets off a shared file, so they don't serialize. So:
+- do NOT edit `src/server/tenant_provisioning.rs`; it is not in your write scope;
+- replace the stub file's whole content with your module;
+- everything else in this brief stands.
