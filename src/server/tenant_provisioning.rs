@@ -2936,6 +2936,8 @@ mod d9_readers;
 mod digest;
 // DD-009 decision 41 W6: post-checkpoint drv requests at fixed locators.
 mod drv_request;
+// DD-009 decision 41 (P5): the D9 acceptance verb's core over a W6 request.
+mod d9_accept;
 pub(super) mod guard;
 // DD-009 E7 packet B: the production no-reader sources (K3's `Sources`).
 pub(super) mod no_reader_sources;

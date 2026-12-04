@@ -234,3 +234,10 @@ Report:
 - any contract disagreement.
 
 Refuse rather than weaken a check, widen a visibility, or edit outside your scope. In particular, if `publish_acceptance` can't be driven to success through these ports with fakes, stop and report why.
+
+## Coordinator scaffolding note (overrides the `tenant_provisioning.rs` item above)
+
+The coordinator pre-registered `mod d9_accept;` in `src/server/tenant_provisioning.rs`, next to `mod drv_request;`, and committed an empty stub `src/server/tenant_provisioning/d9_accept.rs` on this base. That keeps concurrent pool packets off a shared file, so they don't serialize. So:
+- do NOT edit `src/server/tenant_provisioning.rs`; it is not in your write scope;
+- replace the stub file's whole content with your module;
+- everything else in this brief stands, including the one accessor in `qualification.rs` (coordinator-approved: exactly G's own `decode` and `candidate_digest`, nothing else in that file).
