@@ -1,6 +1,7 @@
 //! Immutable payloads become visible only through the per-lineage CAS ledger.
 use super::*;
 use crate::server::cloud_backup::{Cond, ObjectStore, StoreError};
+use crate::server::tenant_provisioning::trusted_invocation::SuffixCustody;
 
 const MAX_RECORD: u64 = 1_048_576;
 const MAX_REPLAY: usize = 4096;
@@ -84,8 +85,15 @@ impl<'a, S: ObjectStore + ?Sized, O: RecordOwnership + ?Sized> ObjectRecordStore
         authority_prefix: &str,
         context: Context,
         ownership: &'a O,
-    ) -> Evidence<Self> {
+    ) -> Evidence<Self>
+    where
+        O: SuffixCustody,
+    {
         Self::open(store, authority_prefix, context, ownership)
+    }
+
+    pub fn locator(&self) -> String {
+        self.head.clone()
     }
 
     /// Retire every previously admitted append at the same conditional head.
@@ -228,7 +236,13 @@ impl<'a, S: ObjectStore + ?Sized, O: RecordOwnership + ?Sized> ObjectRecordStore
         Ok(false)
     }
 
-    fn immutable(&self, name: &str, bytes: &[u8]) -> Evidence<()> {
+    fn immutable(&self, name: &str, bytes: &[u8], lifecycle: &Lifecycle) -> Evidence<()> {
+        #[cfg(not(test))]
+        self.ownership.check(lifecycle)?;
+        #[cfg(test)]
+        if !self.legacy_fixture {
+            self.ownership.check(lifecycle)?;
+        }
         match self.store.put(name, bytes, Cond::Create) {
             Ok(_) => Ok(()),
             Err(StoreError::Conflict | StoreError::Unknown(_)) => {
@@ -437,10 +451,18 @@ impl<S: ObjectStore + ?Sized, O: RecordOwnership + ?Sized> DurableRecordStore
             reservation_generation: record.lifecycle.reservation_generation,
             round: record.lifecycle.round.clone(),
         };
-        self.immutable(&self.object("payloads", &commit.payload_digest), &bytes)?;
+        self.immutable(
+            &self.object("payloads", &commit.payload_digest),
+            &bytes,
+            &record.lifecycle,
+        )?;
         let commit_bytes = encode(&commit)?;
         let id = hash(&commit_bytes);
-        self.immutable(&self.object("commits", &id), &commit_bytes)?;
+        self.immutable(
+            &self.object("commits", &id),
+            &commit_bytes,
+            &record.lifecycle,
+        )?;
         let head_bytes = encode(&Head {
             commit: Some(id),
             owner: head.owner.clone(),
