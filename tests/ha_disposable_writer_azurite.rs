@@ -10,8 +10,8 @@
 //! The rows start from an authentic bootstrap (`bootstrap`): a seed
 //! publication at E=1, taken to R(E) by the binary's own
 //! `authority prepare-transfer`. Scenario rows (section 2) land here only
-//! once their D0-D8 dependencies have landed: R02, R01, R03, N01, B03, C01 and
-//! B11 so far. B01, B02, B10, F01 and F02 are not here yet; A01, A02 and B04-B09
+//! once their D0-D8 dependencies have landed: R02, R01, R03, N01, B03, C01, B11,
+//! F01 and F02 so far. B01, B02 and B10 are not here yet; A01, A02 and B04-B09
 //! are S3's (`ha_disposable_writer_admission`). Rows whose restore must replay
 //! start from the seeded base at E=3 (`seeding`).
 //!
@@ -37,7 +37,8 @@ use ha_disposable_writer::capability::{Capability, RunId};
 use ha_disposable_writer::capacity;
 use ha_disposable_writer::capture::{self, Capture, LogEvent, LogMiss};
 use ha_disposable_writer::control::{
-    self, Arrival, BarrierPoint, BarrierScope, Control, ParkState, ParkTask, Parked,
+    self, Arrival, BarrierPoint, BarrierScope, Control, Injection, ParkState, ParkTask, Parked,
+    StorageFullPhase,
 };
 use ha_disposable_writer::endpoint::{self, DEVELOPMENT_KEY, ENDPOINT_VAR, Emulator, KEY_VAR};
 use ha_disposable_writer::evidence::SecretSet;
@@ -56,7 +57,7 @@ use ha_disposable_writer::process::{
 };
 use ha_disposable_writer::refusals::{
     self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_AUTHORITY_CONFLICT,
-    WRITER_IMAGE_ATTEMPT_EXISTS, WRITER_IMAGE_BASE_MISSING,
+    WRITER_IMAGE_ATTEMPT_EXISTS, WRITER_IMAGE_BASE_MISSING, WRITER_IMAGE_SPACE_INSUFFICIENT,
 };
 use ha_disposable_writer::seeding::{self, Seeded};
 use ha_disposable_writer::successor::{self, SuccessorProbes};
@@ -79,7 +80,7 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 89] = [
+const EXPECTED_TESTS: [&str; 92] = [
     "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
@@ -121,6 +122,8 @@ const EXPECTED_TESTS: [&str; 89] = [
     "endpoint_gate_refuses_a_non_emulator_key",
     "endpoint_gate_refuses_a_non_loopback_endpoint",
     "endpoint_gate_refuses_an_absent_endpoint",
+    "f01_a_download_storage_full_refuses_507_at_intent",
+    "f02_a_replay_storage_full_refuses_507_at_intent",
     "failure_retains_the_tree_outside_the_checkout_with_a_container_manifest",
     "final_secret_scan_covers_every_retained_file_with_or_without_an_artifact",
     "finish_kills_a_child_parked_at_an_outstanding_barrier",
@@ -161,6 +164,7 @@ const EXPECTED_TESTS: [&str; 89] = [
     "stderr_capture_validates_journal_frames_and_keeps_one_refusal",
     "stdout_and_stderr_drain_on_separate_threads",
     "stdout_protocol_holds_for_each_childs_whole_stream",
+    "storage_full_events_match_the_injection_exactly",
     "success_removes_only_the_owned_tree",
     "successor_oracles_are_exact",
     "successor_starts_at_the_next_epoch_from_the_frozen_base",
@@ -6629,6 +6633,324 @@ s7_test! {
     }
 }
 
+// The storage-full injection (decision 22(b)): its journal check.
+
+s7_test! {
+    /// The storage-full injection's journal check, on synthetic events. Its armed and consumed
+    /// events are found by name from the cursor on, and only the exact detail, the injection's
+    /// phase and occurrence, is its own: another phase, another occurrence, a missing key, an
+    /// extra key or no detail is refused with its reason. No event yet is undecided.
+    fn storage_full_events_match_the_injection_exactly() {
+        let two = NonZeroU32::new(2).unwrap();
+        let download = StorageFullPhase::DownloadWrite;
+        assert_eq!((download.name(), StorageFullPhase::ReplayWrite.name()), ("download-write", "replay-write"));
+        let event = |name: &str, detail: Value| journal_line(name, Value::Null, detail);
+        let detail = json!({"phase": "download-write", "occurrence": 2});
+        let other = event("archive_trigger_consumed", Value::Null);
+        let events = [other.clone(), event("storage_full_armed", detail.clone()), other, event("storage_full_consumed", detail)];
+        assert_eq!(control::storage_full_event(&events, 0, "storage_full_armed", download, two), Some(Ok(1)));
+        assert_eq!(control::storage_full_event(&events, 0, "storage_full_consumed", download, two), Some(Ok(3)));
+        // From the cursor on: an earlier event is not this injection's, and none yet is undecided.
+        assert_eq!(control::storage_full_event(&events, 2, "storage_full_armed", download, two), None);
+        assert_eq!(control::storage_full_event(&events[..3], 2, "storage_full_consumed", download, two), None);
+        // Only the exact detail is the injection's.
+        for (why, detail) in [
+            ("another phase", json!({"phase": "replay-write", "occurrence": 2})),
+            ("another occurrence", json!({"phase": "download-write", "occurrence": 1})),
+            ("no occurrence", json!({"phase": "download-write"})),
+            ("an extra key", json!({"phase": "download-write", "occurrence": 2, "attempt": "0123"})),
+            ("no detail", Value::Null),
+        ] {
+            let events = [event("storage_full_consumed", detail)];
+            let refused = control::storage_full_event(&events, 0, "storage_full_consumed", download, two).expect(why).expect_err(why);
+            assert!(refused.starts_with("journal event 0, storage_full_consumed, names"), "{why}: {refused}");
+        }
+    }
+}
+
+// F01 and F02: a real StorageFull on the restore's own writes (decision 22(b)).
+
+/// Where F01 and F02 fail A's restore once with a real `StorageFull`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// F01: the base database's download write, armed before `continue`, on H1.
+    Download,
+    /// F02: the next replay write once A parks at its second replayed frame
+    /// (`during-restore-replay@2`), armed there, on the seeded base.
+    Replay,
+}
+
+/// F01 and F02. A's restore fails once with a real `StorageFull` on its own payload write
+/// (decision 22(b), S2d's `inject-storage-full`). A refuses 507 `writer_image_space_insufficient`
+/// before it binds, is quarantined at `intent` with no receipt, and keeps its restore's charge.
+/// The record stays exactly R(E), and a fresh B at the same E on the same root reaches S_B.
+fn storage_full_then_fresh(case: &str, fault: Fault) {
+    run_case(case, |fixture| {
+        let files = fixture.authority_files(case)?;
+        let (recovering, base, seeds) = match fault {
+            Fault::Download => {
+                let boot = fixture.bootstrap("boot", &files)?;
+                (boot.recovering.clone(), boot.base().clone(), Vec::new())
+            }
+            Fault::Replay => {
+                let seeded = fixture.bootstrap_seeded("boot", &files, soon(120))?;
+                (
+                    seeded.recovering.clone(),
+                    seeded.base().clone(),
+                    Seeded::records(),
+                )
+            }
+        };
+        let (epoch, lineage) = (recovering.epoch, recovering.lineage.clone());
+        let expected = AttemptExpectation {
+            tenant: files.scope_id.clone(),
+            epoch,
+        };
+        let ledger_path = files.image_root.join("capacity-v1/ledger.json");
+        let read = |path: &Path| -> Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let charges_of = |ledger: &Value, owner: &str| -> Vec<Value> {
+            ledger["reservations"]
+                .as_array()
+                .expect("the ledger's charges")
+                .iter()
+                .filter(|charge| charge["owner"] == owner)
+                .cloned()
+                .collect()
+        };
+        // A, with a control. An injection names the announced attempt.
+        let capability = fixture.capability(&format!("{case}-a"))?;
+        let mut a = fixture.spawn_writer("writer-a", files.disposable().control(&capability))?;
+        let mut control = a.wait_control(soon(30))?;
+        control.go()?;
+        let early = control
+            .inject_storage_full(StorageFullPhase::DownloadWrite, NonZeroU32::MIN, soon(10))
+            .expect_err("no attempt announced yet");
+        assert!(
+            early.message().contains("wait for it first")
+                && early.message().contains("nothing was sent"),
+            "{early}"
+        );
+        let site = control.wait_attempt(&expected, soon(30))?;
+        let refused = |error: HarnessError| {
+            assert_eq!(
+                refusals::reported(&error),
+                WRITER_IMAGE_SPACE_INSUFFICIENT.expected(),
+                "{error}"
+            )
+        };
+        let injection: Injection = match fault {
+            // The attempt gate: armed before `continue`, at the base's one download write.
+            Fault::Download => {
+                let injection = control.inject_storage_full(
+                    StorageFullPhase::DownloadWrite,
+                    NonZeroU32::MIN,
+                    soon(10),
+                )?;
+                // A can refuse and exit before continue's own reply is written.
+                if let Err(error) = control.continue_attempt() {
+                    refused(error);
+                }
+                injection
+            }
+            // At the second replayed frame's arrival: the next replay write fails.
+            Fault::Replay => {
+                let parked = control.arm(
+                    BarrierPoint::DuringRestoreReplay,
+                    BarrierScope::Attempt,
+                    NonZeroU32::new(2).unwrap(),
+                )?;
+                control.continue_attempt()?;
+                control.wait_arrival(&parked, soon(60))?;
+                let injection = control.inject_storage_full(
+                    StorageFullPhase::ReplayWrite,
+                    NonZeroU32::MIN,
+                    soon(10),
+                )?;
+                // A can refuse and exit before release's own reply is written.
+                if let Err(error) = control.release(&parked, soon(30)) {
+                    refused(error);
+                }
+                injection
+            }
+        };
+        // The injection is one-shot: a second is refused, with nothing sent.
+        let again = control
+            .inject_storage_full(StorageFullPhase::ReplayWrite, NonZeroU32::MIN, soon(10))
+            .expect_err("one-shot");
+        assert!(
+            again.message().contains("one-shot") && again.message().contains("nothing was sent"),
+            "{again}"
+        );
+        // A's write failed with StorageFull: 507 before the bind, with no restore and no claim.
+        let status = a.wait_exit(soon(30))?;
+        assert_eq!(status.code(), Some(1), "{status:?}");
+        control.wait_storage_full_consumed(&injection, soon(10))?;
+        let logged: Vec<String> = a
+            .events_after_exit()?
+            .into_iter()
+            .map(|event| event.event)
+            .collect();
+        for event in ["writer_image_restored", "writer_authority_claimed"] {
+            assert!(
+                !logged.iter().any(|logged| logged == event),
+                "{event}: {logged:?}"
+            );
+        }
+        let line = a.refusal().expect("A's structured startup error");
+        assert_eq!(
+            (line.code.as_deref(), line.status),
+            (
+                Some(WRITER_IMAGE_SPACE_INSUFFICIENT.code),
+                Some(WRITER_IMAGE_SPACE_INSUFFICIENT.status)
+            ),
+            "{line:?}"
+        );
+        assert!(!listening(&a), "no HTTP: the restore fails before the bind");
+        assert!(
+            a.journal_violations().is_empty(),
+            "{:?}",
+            a.journal_violations()
+        );
+        let attempts = image_root::attempts(&files, &lineage, epoch)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("A's attempt: {attempts:#?}")
+        };
+        let AttemptOutcome::Quarantined {
+            quarantined_unix_ms,
+            ..
+        } = &attempt.outcome
+        else {
+            panic!("Q_A: {attempt:#?}")
+        };
+        let q_a = AttemptView {
+            installation_id: files.installation_id.clone(),
+            scope_id: files.scope_id.clone(),
+            lineage: lineage.clone(),
+            epoch,
+            nonce: site.attempt.clone(),
+            base_set_id: base.set_id.clone(),
+            base_epoch: base.epoch,
+            base_sequence: base.sequence,
+            outcome: AttemptOutcome::Quarantined {
+                reason: WRITER_IMAGE_SPACE_INSUFFICIENT.code.into(),
+                stage: "intent".into(),
+                claim: None,
+                quarantined_unix_ms: *quarantined_unix_ms,
+            },
+        };
+        assert_eq!(
+            attempt, &q_a,
+            "Q_A(writer_image_space_insufficient, intent), with no receipt"
+        );
+        assert_eq!(
+            fixture.list_blobs(
+                fixture.containers().coord(),
+                &attempt_object(&files, epoch, "")
+            )?,
+            [],
+            "no claim receipt"
+        );
+        assert_eq!(
+            fixture.show("show-refused", &files)?,
+            recovering,
+            "exactly R(E)"
+        );
+        // D6, asserted: the failed restore keeps its charge, since its bytes may be on the volume.
+        let ledger = read(&ledger_path);
+        let a_charges = charges_of(&ledger, &site.attempt);
+        let [charge] = a_charges.as_slice() else {
+            panic!("A's one charge: {ledger}")
+        };
+        assert_eq!(charge["work"], "restore", "{ledger}");
+        // B, on the same root at the same E, with a fresh nonce: S_B(E, H_B; base).
+        let capability = fixture.capability(&format!("{case}-b"))?;
+        let mut b = fixture.spawn_writer("writer-b", files.disposable().control(&capability))?;
+        let mut control = b.wait_control(soon(30))?;
+        control.go()?;
+        let fresh = control.wait_attempt(&expected, soon(30))?;
+        assert_ne!(fresh.attempt, site.attempt, "a fresh nonce");
+        control.continue_attempt()?;
+        let port = b.wait_listening(soon(30))?;
+        let confirmed = b
+            .wait_event(soon(45), "writer_archive_baseline_confirmed", |_| true)?
+            .fields;
+        assert_eq!(
+            (
+                confirmed["epoch"].as_u64(),
+                confirmed["attempt_prefix"].as_str()
+            ),
+            (Some(epoch), Some(&fresh.attempt[..8])),
+            "{confirmed}"
+        );
+        let ready = port.call(&RequestSpec::get("/ready"), soon(10))?;
+        assert_eq!(
+            successor::check_answer("GET /ready", &ready, 200, None, epoch),
+            Ok(())
+        );
+        for (id, vector) in &seeds {
+            let path = format!("/v1/vectors/{id}");
+            let what = format!("GET {path}");
+            let get = port.call(&RequestSpec::get(&path), soon(10))?;
+            assert_eq!(
+                successor::check_answer(&what, &get, 200, None, epoch)
+                    .and_then(|()| successor::check_record(&what, &get, *id, vector)),
+                Ok(())
+            );
+        }
+        let served = fixture.show("show-served", &files)?;
+        let h_b = successor::check_serving(&recovering, &served).expect("S_B(E, H_B; base)");
+        assert!(h_b.set_id != base.set_id, "H_B is B's own head: {h_b:?}");
+        let mut attempts = image_root::attempts(&files, &lineage, epoch)?;
+        let position = attempts
+            .iter()
+            .position(|attempt| attempt.nonce == fresh.attempt)
+            .expect("B's attempt");
+        let r_b = attempts.remove(position);
+        assert_eq!(
+            successor::check_attempt(std::slice::from_ref(&r_b), epoch, &base),
+            Ok(r_b.clone()),
+            "R_B, with no Q_B"
+        );
+        assert_eq!(attempts, [q_a], "Q_A, as it was");
+        assert_eq!(
+            charges_of(&read(&ledger_path), &site.attempt),
+            a_charges,
+            "A's charge, as it was"
+        );
+        Ok(())
+    });
+}
+
+s7_test! {
+    /// F01, a real `StorageFull` on the base's download (decision 22(b); decision 16a's download
+    /// I/O translation). A starts at E=2 from R(2), and before `continue` its one download write
+    /// is armed to fail: H1's 32-byte database downloads in one write, as every base under 8 MiB
+    /// does. A refuses 507 `writer_image_space_insufficient` before it binds, with no restore
+    /// and no claim, and the injection is consumed. Q_A is at `intent`, with no receipt, and the
+    /// record stays exactly R(2). A fresh B at 2 on the same root reaches S_B(2, H_B; H1). D6,
+    /// asserted: A's failed restore keeps its charge, unchanged by B. S6's classification of A
+    /// is INCOMPLETE.
+    fn f01_a_download_storage_full_refuses_507_at_intent() {
+        storage_full_then_fresh("f01", Fault::Download);
+    }
+}
+
+s7_test! {
+    /// F02, a real `StorageFull` on a replay write, on the seeded base (ruling (b)). A starts at
+    /// E=3 from R(3) and parks at its second replayed frame (`during-restore-replay@2`); there
+    /// its next replay write is armed to fail, and A is released. A refuses 507
+    /// `writer_image_space_insufficient` before it binds, with no successful restore or claim,
+    /// and the injection is consumed. Q_A is at `intent`, not `restored`, with no receipt, and
+    /// the record stays exactly R(3). A fresh B at 3 on the same root restores every frame and
+    /// reaches S_B(3, H_B; H_seed), serving both seed records. D6, asserted: A's failed restore
+    /// keeps its charge, unchanged by B. S6's classification of A is INCOMPLETE.
+    fn f02_a_replay_storage_full_refuses_507_at_intent() {
+        storage_full_then_fresh("f02", Fault::Replay);
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
@@ -6638,6 +6960,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 89);
+        assert_eq!(EXPECTED_TESTS.len(), 92);
     }
 }
