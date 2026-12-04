@@ -1270,12 +1270,25 @@ None of this is S6 evidence. No row reads a classification, a cleanup-debt or no
 |---|---|---|
 | B04 | A's claimed attempt is retained | R_A at stage `claimed` with no Q_A; zero deletes |
 | B05 | None named; section 4 lists D6 | As B04 |
-| B06 | Unreferenced upload IDs and bytes stay charged and protected (cleanup debt, quarantine-only) | Every object listed persists: the uploaded checkpoint objects, or the snapshot's set record, still `Staging` with no manifest. No charge is asserted (point 3 of "Points for a ruling") |
+| B06 | Unreferenced upload IDs and bytes stay charged and protected (cleanup debt, quarantine-only) | Every object listed persists: the uploaded checkpoint objects, or the snapshot's set record, still `Staging` with no manifest. No charge is asserted (point 3 of "Points for a ruling"; residual RS7-B06-spool) |
 | B07 | None named; section 4 lists D6 | As B04 |
 | B08 | An old owner that is still open gives no permission to reclaim | A's file grew and B's did not; B still answers 404 for the write; zero deletes |
 | B09 | Handle retention | As B08 |
 
-Part of D6 has landed at HA `db195bc0` (batch 43): slice C's capacity ledger (C1) with S2's C2d parts 1 and 2, whose port charges every spool to it; slice B's collection guards (B1); and S3's B2 wiring with the flip (batch 36). Which of these portions a row could assert on that base, and through what reader, is open; none can be asserted through the current support layer.
+Part of D6 has landed at HA `db195bc0` (batch 43): slice C's capacity ledger (C1) with S2's C2d parts 1 and 2, whose port charges every spool to it; slice B's collection guards (B1); and S3's B2 wiring with the flip (batch 36). Which of these portions a row could assert on that base, and through what reader, is open; none can be asserted through the current support layer. For B06's charge it is settled: no product reader exists, and it is residual RS7-B06-spool (see "Residuals").
+
+### Residuals
+
+**RS7-B06-spool: B06's spool charge.** Ruled by the coordinator on S3's B06 scoping (2026-12-04): recorded as an S7 residual and deferred until after S8 live. No product change now, and the gates stay NOT PASSED.
+- **The portion.** Section 2's S6 cell for B06: upload IDs and bytes that no head references stay charged and protected (cleanup debt, quarantine-only). B06 asserts only that the uploaded objects persist (the table above), never their registration or charge.
+- **Why no row asserts it.** No product read path exposes either offline, at HA `73cb100d`:
+  - `read_attempt`'s `AttemptView` (`writer_authority/image/reader.rs:14-50`) carries the attempt's identity, base and outcome only;
+  - `writer-image-probe` (`image/probe.rs:20-41`) reports the platform and the volume only;
+  - the journal's open state (`journal::read`, `image/journal.rs:392`), whose upload records are `UploadObject` (:66), and the capacity ledger (`capacity-v1/ledger.json`, read at `image/capacity.rs:575`; `Volume::outstanding`, :675) are `pub(in crate::server)`.
+
+  S7a's support layer has no reader for any of them. The rows may use only a product read path, from their own file, with no product code and no support-layer change, so none can be added here.
+- **The exact need.** From S2: a `#[doc(hidden)]` read-only offline reader for an attempt's spool records, its upload registrations and C2's outstanding charge, with its `site/api.html` row.
+- **Then.** With that reader, B06 also asserts that the uploaded objects stay registered and charged after A exits, unchanged to the row's end.
 
 ### Mutants
 
@@ -1354,7 +1367,7 @@ S7a also confirms rule 3: a PUT answers 204, and section 2's "PUT 200" is an err
 
 1. **B04's oracle (re-frozen).** The scenario table expected B04's A to bind after the transfer, and its first archive to refuse with 503 `writer_authority_unavailable`. At `5a4bf2a2`, `configure_then_bind` installs the archive policy, whose `check_authority` verifies ownership, before the listener binds. So a transfer during the pre-bind park refuses A's start: a refusal line with 503 `writer_authority_unavailable`, no listener, exit 1. The invariant holds either way: no HTTP, no head, R_A retained. This design pins the code's behaviour in `b04_claim_is_not_readiness` and adds `b04_post_bind_claim_is_not_readiness` at `@2`, where the table's outcome does occur. **Ruled:** the coordinator re-froze B04 to these two oracles (its ruling on `b14ee0a8`, point 1: decision 22(e)'s pre-bind ordering test applied to batch 25's configure-then-bind), and section 2's B04 cell now states them.
 2. **Request 7 (settled by S7a; no ruling needed).** S7a added it last, at `9e887ac7`, and A01 runs its full form.
-3. **Charges.** The rows assert no charge. Until the flip (`mahpate-ha-s3-flip`, `dc0b9a5e`), the runtime had no port and charged nothing (ruling (a)'s interim). The flip ends that interim, and it landed only with S2's C2d part 2, whose port charges every spool to C2's ledger, in batch 36 (HA `82bc8c28`). The rows' oracles did not change, and they were re-run on that batch: on the flip alone, a disposable writer never opens its latch. The re-runs are CI run 47226841851 and runs 8 and 9 in the ledger below.
+3. **Charges.** The rows assert no charge. Until the flip (`mahpate-ha-s3-flip`, `dc0b9a5e`), the runtime had no port and charged nothing (ruling (a)'s interim). The flip ends that interim, and it landed only with S2's C2d part 2, whose port charges every spool to C2's ledger, in batch 36 (HA `82bc8c28`). The rows' oracles did not change, and they were re-run on that batch: on the flip alone, a disposable writer never opens its latch. The re-runs are CI run 47226841851 and runs 8 and 9 in the ledger below. **Ruled for B06** (coordinator, 2026-12-04): its charge needs a product reader that does not exist, so it is residual RS7-B06-spool (see "Residuals"), deferred until after S8 live.
 
 ### Evidence ledger (S3 rows)
 
@@ -1436,4 +1449,4 @@ The tree is the S3 branch at `bd81ebe5` (S3 `e2ccfce8`, which contains HA `ee1d9
 - **NOT FAILING-FIRST.** Every assertion here already holds on HA, so the first green proves nothing by itself; the red evidence is the mutants above.
 - **Observed, not asserted.** B04-a disables both of the archive's ownership checks, because both call `archive_authorized`: the check before its work, and `ha_error`'s latch after a failed protocol step (`backup_policy.rs`, `ha_error`, called by both `publish_ha` and `append_checkpoint_ha` on failure). So under B04-a the worker's first archive lost its head CAS to the transfer and failed 409 `writer_fenced` while A's fence stayed serving, until the parked monitor's control deadline fenced A (`ha_control_failed`). Unmutated, the check before the work fences A with observed epoch 3 (post-bind step 3), and a head CAS lost after a passing check (S7a's B01) is latched by `ha_error` as 503 `writer_authority_unavailable`.
 - **NOT RUN.** The flip without S2's C2d part 2 (point 3 above). CI runs the target from S7a's `0475d889` on, which adds it to the `ha-azurite` job (`.github` is not S3's to edit); it ran on the flip with C2d part 2 in CI run 47226841851, above.
-- **INCOMPLETE.** D6: the S6 portions of B04 to B09 (see "D6: the S6 portions"). No run above asserts any part of them.
+- **INCOMPLETE.** D6: the S6 portions of B04 to B09 (see "D6: the S6 portions"). No run above asserts any part of them. B06's charge is residual RS7-B06-spool (see "Residuals").
