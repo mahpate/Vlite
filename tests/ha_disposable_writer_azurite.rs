@@ -54,14 +54,14 @@ use ha_disposable_writer::process::{
 };
 use ha_disposable_writer::refusals::{
     self, ROW_REFUSALS, WRITER_AUTHORITY_CLAIMED, WRITER_AUTHORITY_CONFLICT,
-    WRITER_IMAGE_BASE_MISSING,
+    WRITER_IMAGE_ATTEMPT_EXISTS, WRITER_IMAGE_BASE_MISSING,
 };
 use ha_disposable_writer::successor::{self, SuccessorProbes};
 use ha_disposable_writer::watchdog::Watchdog;
 use ha_disposable_writer::{HarnessError, HarnessResult, Kind, registered_tests, s7_test};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -76,7 +76,7 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 83] = [
+const EXPECTED_TESTS: [&str; 84] = [
     "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "a_request_paused_at_its_barrier_lets_calls_pass_beside_it_and_keeps_its_id",
     "announced_attempt_parses_into_an_exact_site",
@@ -127,6 +127,7 @@ const EXPECTED_TESTS: [&str; 83] = [
     "journal_reads_find_commands_rechecks_and_consumed_triggers",
     "listening_frames_parse_and_validate_a_loopback_port",
     "log_events_are_kept_in_order_bounded_and_complete_only_after_exit",
+    "n01_an_occupied_attempt_is_refused_and_kept",
     "operator_stdout_bytes_are_kept_exactly_as_printed",
     "outer_watchdog_terminates_and_reaps",
     "packaging_fails_closed_when_the_scan_cannot_be_demonstrated",
@@ -5891,6 +5892,226 @@ s7_test! {
     }
 }
 
+// N01: a fixture-induced collision at a fresh start's own nonce.
+
+/// Every regular file under `dir`, by its path relative to `dir`, with the SHA-256 of its exact
+/// bytes. With `image_root::tree`, which keeps every name and each witness's bytes, it shows
+/// which bytes under a root changed. A link or a special file fails it.
+fn file_digests(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut digests = BTreeMap::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        for entry in std::fs::read_dir(dir.join(&relative)).unwrap() {
+            let name = relative.join(entry.unwrap().file_name());
+            let meta = std::fs::symlink_metadata(dir.join(&name)).unwrap();
+            if meta.is_dir() {
+                pending.push(name);
+            } else {
+                assert!(
+                    meta.is_file(),
+                    "{} is a link or a special file",
+                    name.display()
+                );
+                let digest = sha256_of(&std::fs::read(dir.join(&name)).unwrap());
+                digests.insert(name, digest);
+            }
+        }
+    }
+    digests
+}
+
+/// The names in `before` and `after` that differ, sorted, each "added", "removed" or "changed".
+fn changes<T: PartialEq>(
+    before: &BTreeMap<PathBuf, T>,
+    after: &BTreeMap<PathBuf, T>,
+) -> Vec<(PathBuf, &'static str)> {
+    let mut changes: Vec<(PathBuf, &'static str)> = after
+        .iter()
+        .filter_map(|(name, entry)| match before.get(name) {
+            None => Some((name.clone(), "added")),
+            Some(old) if old != entry => Some((name.clone(), "changed")),
+            Some(_) => None,
+        })
+        .collect();
+    changes.extend(
+        before
+            .keys()
+            .filter(|name| !after.contains_key(*name))
+            .map(|name| (name.clone(), "removed")),
+    );
+    changes.sort();
+    changes
+}
+
+/// N01's collision fixture: A's retained attempt, its intent and its whole attempt directory,
+/// copied to `to`'s names in the same epoch directory `epoch_dir`. A's nonce `from` is replaced
+/// by `to` in every JSON witness, and every other file is copied byte for byte. Each entry keeps
+/// its source's mode, and none is created over an existing name.
+fn occupy(epoch_dir: &Path, from: &str, to: &str) {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let copy = |source: &Path, target: &Path| {
+        let mut bytes = std::fs::read(source).unwrap();
+        if source
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            bytes = String::from_utf8(bytes)
+                .unwrap()
+                .replace(from, to)
+                .into_bytes();
+        }
+        let mode = std::fs::metadata(source).unwrap().permissions().mode() & 0o777;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(target)
+            .unwrap();
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .unwrap();
+    };
+    let intents = epoch_dir.join("intents");
+    copy(
+        &intents.join(format!("a-{from}.json")),
+        &intents.join(format!("a-{to}.json")),
+    );
+    let source = epoch_dir.join(format!("a-{from}"));
+    let target = epoch_dir.join(format!("a-{to}"));
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let mode = std::fs::metadata(source.join(&relative))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        std::fs::DirBuilder::new()
+            .mode(mode)
+            .create(target.join(&relative))
+            .unwrap();
+        for entry in std::fs::read_dir(source.join(&relative)).unwrap() {
+            let name = relative.join(entry.unwrap().file_name());
+            let meta = std::fs::symlink_metadata(source.join(&name)).unwrap();
+            if meta.is_dir() {
+                pending.push(name);
+            } else {
+                assert!(
+                    meta.is_file(),
+                    "{} is a link or a special file",
+                    name.display()
+                );
+                copy(&source.join(&name), &target.join(&name));
+            }
+        }
+    }
+}
+
+s7_test! {
+    /// N01, a fixture-induced collision at a fresh start's own nonce (review G6). A is prepared
+    /// at E from R(E) and killed by its pid while parked before its claim, so its first
+    /// allocation is retained at `restored`, with no receipt and no Q. B starts at the same E
+    /// on the same root. Once B is announced, and before it continues, the harness occupies B's
+    /// nonce, its intent and its attempt directory, with a strict copy of A's retained attempt,
+    /// which the server's own offline reader reads as an attempt of B's nonce. Continued, B
+    /// registers its attempt in the epoch's history (C2c) and then refuses its create-new
+    /// intent: `writer_image_attempt_exists` (409), exit 1, no HTTP. Under the root only that
+    /// registration and the capacity ledger, whose reservation B released, change: the occupied
+    /// attempt, A's attempt and every other byte are kept, and no Q is written. The record stays
+    /// exactly R(E). The collision is fixture-induced, not two natural draws of one nonce. D6:
+    /// B's registration is asserted as no-resume history; S6's classification of the duplicate
+    /// is INCOMPLETE.
+    fn n01_an_occupied_attempt_is_refused_and_kept() {
+        run_case("n01", |fixture| {
+            let files = fixture.authority_files("n01")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let (epoch, lineage) = (boot.epoch(), boot.lineage().to_owned());
+            let expected = AttemptExpectation { tenant: files.scope_id.clone(), epoch };
+            // A's first allocation, retained: A is prepared, then killed by its pid.
+            let a = prepare(fixture, "a", &files, &expected, false)?;
+            a.control.wait_arrival(&a.restored, soon(60))?;
+            let killed = a.writer.kill(Duration::from_secs(10))?;
+            assert!(matches!(killed, Termination::AfterKill(status) if status.signal() == Some(9)), "{}", killed.describe());
+            let attempts = image_root::attempts(&files, &lineage, epoch)?;
+            let [retained] = attempts.as_slice() else { panic!("A's attempt: {attempts:#?}") };
+            let restored = AttemptOutcome::Unresolved { stage: Some("restored".into()) };
+            assert_eq!((retained.nonce.as_str(), &retained.outcome), (a.site.attempt.as_str(), &restored), "A, restored and unclaimed");
+            // B, announced at the same E on the same root.
+            let capability = fixture.capability(&format!("{}-b", fixture.case()))?;
+            let mut writer = fixture.spawn_writer("writer-b", files.disposable().control(&capability))?;
+            let mut control = writer.wait_control(soon(30))?;
+            control.go()?;
+            let site = control.wait_attempt(&expected, soon(30))?;
+            assert_ne!(site.attempt, a.site.attempt, "a fresh nonce");
+            // The collision fixture: a strict attempt of B's nonce.
+            let (database, _) = image_root::attempt_database(&files, retained)?;
+            let epoch_dir = database.parent().and_then(Path::parent).expect("the epoch directory").to_owned();
+            occupy(&epoch_dir, &a.site.attempt, &site.attempt);
+            let occupied = AttemptView { nonce: site.attempt.clone(), ..retained.clone() };
+            let mut kept = vec![retained.clone(), occupied];
+            kept.sort_by(|x, y| x.nonce.cmp(&y.nonce));
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, kept, "the reader reads the copy as an attempt of B's nonce");
+            let (tree, digests) = (image_root::tree(&files.image_root)?, file_digests(&files.image_root));
+            let ledger_path = files.image_root.join("capacity-v1/ledger.json");
+            let ledger: Value = serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+            assert_eq!(fixture.show("show-occupied", &files)?, boot.recovering, "R(E)");
+            // Continued, B refuses its create-new intent.
+            match control.continue_attempt() {
+                Ok(()) => {}
+                // B can refuse and exit before continue's own reply is written.
+                Err(error) => assert_eq!(refusals::reported(&error), WRITER_IMAGE_ATTEMPT_EXISTS.expected(), "{error}"),
+            }
+            let status = writer.wait_exit(soon(30))?;
+            assert_eq!(status.code(), Some(1), "{status:?}");
+            let logged: Vec<String> = writer.events_after_exit()?.into_iter().map(|event| event.event).collect();
+            for event in ["writer_image_restored", "writer_authority_claimed", "writer_image_quarantined"] {
+                assert!(!logged.iter().any(|logged| logged == event), "{event}: {logged:?}");
+            }
+            let line = writer.refusal().expect("B's refusal line");
+            assert_eq!((line.code.as_deref(), line.status), (Some(WRITER_IMAGE_ATTEMPT_EXISTS.code), Some(WRITER_IMAGE_ATTEMPT_EXISTS.status)), "{line:?}");
+            assert!(line.error.contains("the attempt's intent already exists"), "the create-new intent collides: {line:?}");
+            assert!(!listening(&writer), "no HTTP");
+            assert!(writer.journal_violations().is_empty(), "{:?}", writer.journal_violations());
+            // Under the root, only B's registration and the ledger changed.
+            let relative = epoch_dir.strip_prefix(&files.image_root).unwrap().to_owned();
+            let registered = relative.join("history").join(format!("{}.json", site.attempt));
+            let mut expected_changes = vec![(PathBuf::from("capacity-v1/ledger.json"), "changed"), (registered.clone(), "added")];
+            expected_changes.sort();
+            assert_eq!(changes(&tree, &image_root::tree(&files.image_root)?), expected_changes, "the names and witnesses");
+            assert_eq!(changes(&digests, &file_digests(&files.image_root)), expected_changes, "the bytes");
+            // The ledger: B's reservation and its one release moved only its revision.
+            let released: Value = serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+            let without_revision = |ledger: &Value| {
+                let mut ledger = ledger.clone();
+                ledger.as_object_mut().expect("the ledger").remove("revision");
+                ledger
+            };
+            assert_eq!(released["revision"].as_u64(), ledger["revision"].as_u64().map(|revision| revision + 2), "{ledger} {released}");
+            assert_eq!(without_revision(&released), without_revision(&ledger), "the reservation released, nothing else");
+            // D6, asserted: B's registration is no-resume history for B's nonce.
+            let read = |path: &Path| -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
+            let registration = read(&files.image_root.join(&registered));
+            let intent = read(&epoch_dir.join("intents").join(format!("a-{}.json", site.attempt)));
+            let volume = read(&files.image_root.join("capacity-v1/volume.json"));
+            assert_eq!(registration["schema"], "vlite.writer-image-history/1");
+            assert_eq!(registration["operation_id"], format!("start-{}", site.attempt));
+            assert_eq!(registration["child"], format!("a-{}", site.attempt));
+            assert_eq!(registration["attempt"], intent["attempt"], "B registered exactly the attempt the occupied intent names");
+            assert_eq!(registration["volume"], volume["volume"]);
+            assert_eq!(registration["process"]["kind"], "linux");
+            assert_eq!(registration["process"]["pid"], writer.pid());
+            let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+            assert_eq!(registration["process"]["boot_id"], boot_id.trim());
+            assert_eq!(registration["binary_sha256"], capacity::binary_sha256(Path::new(env!("CARGO_BIN_EXE_vlite-server")))?);
+            assert!(!epoch_dir.join("history").join(format!("{}.claim.json", site.attempt)).exists(), "no claim request");
+            // Kept: both attempts as they were, the record exactly R(E), and no claim receipt.
+            assert_eq!(image_root::attempts(&files, &lineage, epoch)?, kept, "no Q, no adoption");
+            assert_eq!(fixture.show("show-refused", &files)?, boot.recovering, "R(E)");
+            assert_eq!(fixture.list_blobs(fixture.containers().coord(), &attempt_object(&files, epoch, ""))?, [], "no claim receipt");
+            Ok(())
+        });
+    }
+}
+
 // 7. The registered tests.
 
 s7_test! {
@@ -5900,6 +6121,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 83);
+        assert_eq!(EXPECTED_TESTS.len(), 84);
     }
 }
