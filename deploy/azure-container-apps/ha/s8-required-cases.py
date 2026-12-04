@@ -12,10 +12,18 @@ otherwise, closed by `::endgroup::`. Three modes:
   none failed or ignored, its `test ... ok` lines are exactly the required cases, and one executable ran. A path
   that matches nothing runs nothing, so a renamed or moved case fails here rather than passing unseen.
 - `--tested-executable <target> --log <file>` prints `tested-executable <target> sha256=<hex>` for the one test
-  executable that the cargo output in the file ran. The ha-azurite job calls it inside each target's section.
-- `--kind s7 --logs <dir> --summary <file>` reads the ha-azurite job's per-target logs (`<target>.log`) instead of
-  running cargo. Each S7 target must have run every required case ok, and nothing failed or ignored; other cases
-  may run too, as W2 allows. It prints no section, since a second one would make W2 refuse the log.
+  executable that the cargo output in the file ran: cargo's stderr, where it names the executable. The ha-azurite
+  job calls it inside each target's section.
+- `--kind s7 --logs <dir> --summary <file>` reads the ha-azurite job's per-target logs instead of running cargo:
+  libtest's stdout (`<target>.log`) and cargo's stderr (`<target>.stderr`). Each S7 target must have run every
+  required case ok, and nothing failed or ignored; other cases may run too, as W2 allows. It prints no section,
+  since a second one would make W2 refuse the log.
+
+Libtest's stdout and the tests' stderr never share a pipe. With `--test-threads=1` libtest prints `test <case> ... `
+before it runs the case, and a test that writes to stderr meanwhile lands inside that line: batch 55's ha-azurite
+log has 5 of S7's 117 required cases corrupted so. So stdout is echoed as it arrives, inside the section, and
+stderr follows the section in a group of its own with workflow commands stopped, so it can neither split a line
+nor open, close or forge a section.
 
 The run and S7 modes print each target's tested executable SHA-256 and write a machine-readable summary, which the
 workflow retains on success. Standard library only.
@@ -26,8 +34,10 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
+import threading
 
 POLICY = "src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json"
 MAX_POLICY_BYTES = 65536
@@ -113,13 +123,14 @@ def label(target, cases):
     return f"lib ({len(cases)} named tests)" if target == "lib" else target
 
 
-def check(target, cases, code, lines, exact=True):
+def check(target, cases, code, lines, errors, exact=True):
     """The target's outcomes, counts and executables from its output; the problems list is empty only on a pass.
 
-    Exactly the required cases must run when `exact`; otherwise (S7) other cases may run too, and none may fail.
-    `code` is cargo's exit code, or None when only its output is known.
+    `lines` is libtest's stdout, which alone has the outcomes and the result; `errors` is cargo's stderr, which alone
+    names the executable. Exactly the required cases must run when `exact`; otherwise (S7) other cases may run too,
+    and none may fail. `code` is cargo's exit code, or None when only its output is known.
     """
-    outcomes, results, executables, problems = {}, [], [], []
+    outcomes, results, problems = {}, [], []
     for line in lines:
         line = line.rstrip("\r\n")
         found = OUTCOME.match(line)
@@ -131,10 +142,7 @@ def check(target, cases, code, lines, exact=True):
         found = RESULT.match(line)
         if found:
             results.append(found)
-            continue
-        found = RUNNING.match(line)
-        if found:
-            executables.append(found.group(2))
+    executables = [found.group(2) for found in (RUNNING.match(line.rstrip("\r\n")) for line in errors) if found]
     if code is not None and code != 0:
         problems.append(f"cargo exited {code}")
     ran = len(cases) if exact else len(outcomes)
@@ -168,16 +176,34 @@ def sha256_file(path):
 
 
 def run_cargo(argv, cwd):
-    """Runs cargo, echoing its merged output, and returns (exit code, lines)."""
-    lines = []
-    with subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    """Runs cargo with stdout and stderr on pipes of their own, echoing stdout as it arrives, and returns
+    (exit code, stdout lines, stderr lines)."""
+    errors = []
+    with subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                           encoding="utf-8", errors="replace") as process:
+        # Drained concurrently, so neither pipe can fill and stall the other.
+        reader = threading.Thread(target=lambda: errors.extend(process.stderr), daemon=True)
+        reader.start()
+        lines = []
         for line in process.stdout:
             sys.stdout.write(line)
             lines.append(line)
+        reader.join()
         code = process.wait()
     sys.stdout.flush()
-    return code, lines
+    return code, lines, errors
+
+
+def print_stderr(title, errors):
+    """A target's stderr, after its section, in a group of its own with workflow commands stopped, so nothing in it
+    can open, close or forge a section."""
+    token = secrets.token_hex(16)
+    print(f"::group::{title} (stderr)")
+    print(f"::stop-commands::{token}")
+    for line in errors:
+        sys.stdout.write(line if line.endswith("\n") else line + "\n")
+    print(f"::{token}::")
+    print("::endgroup::", flush=True)
 
 
 def read_log(path):
@@ -207,9 +233,10 @@ def main(argv=None, runner=run_cargo, hasher=sha256_file):
     parser.add_argument("--kind", help=f"a prerequisite kind ({', '.join(KINDS)}), or {S7} with --logs")
     parser.add_argument("--root", default=".")
     parser.add_argument("--summary")
-    parser.add_argument("--logs", help=f"with --kind {S7}: the directory of the ha-azurite job's <target>.log files")
+    parser.add_argument("--logs", help=f"with --kind {S7}: the directory of the ha-azurite job's <target>.log "
+                                       "and <target>.stderr files")
     parser.add_argument("--tested-executable", metavar="TARGET")
-    parser.add_argument("--log")
+    parser.add_argument("--log", help="with --tested-executable: cargo's stderr for the target")
     args = parser.parse_args(argv)
     if args.tested_executable is not None:
         if args.log is None or args.kind is not None or args.summary is not None or args.logs is not None:
@@ -230,16 +257,17 @@ def main(argv=None, runner=run_cargo, hasher=sha256_file):
     for target, cases in groups.items():
         if s7:
             # The run step already printed this target's section; a second one would make W2 refuse the log.
-            code, problems = None, []
-            try:
-                lines = read_log(os.path.join(args.logs, f"{target}.log"))
-            except OSError as error:
-                lines, problems = [], [f"its log can't be read: {error}"]
+            code, problems, lines, errors = None, [], [], []
+            for suffix, kept in ((".log", lines), (".stderr", errors)):
+                try:
+                    kept += read_log(os.path.join(args.logs, f"{target}{suffix}"))
+                except OSError as error:
+                    problems.append(f"its {suffix[1:]} can't be read: {error}")
         else:
             print(f"::group::{label(target, cases)}", flush=True)
-            code, lines = runner(command(target, cases), args.root)
+            code, lines, errors = runner(command(target, cases), args.root)
             problems = []
-        outcomes, executables, found = check(target, cases, code, lines, exact=not s7)
+        outcomes, executables, found = check(target, cases, code, lines, errors, exact=not s7)
         problems += found
         hashes = []
         for path in executables:
@@ -253,6 +281,7 @@ def main(argv=None, runner=run_cargo, hasher=sha256_file):
             for digest in hashes:
                 print(f"tested-executable {target} sha256={digest}")
             print("::endgroup::", flush=True)
+            print_stderr(label(target, cases), errors)
         for problem in problems:
             print(f"::error title=Required cases failed::{label(target, cases)}: {problem}")
         failed += bool(problems)

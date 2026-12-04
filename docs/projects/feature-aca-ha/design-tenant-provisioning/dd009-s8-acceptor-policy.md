@@ -50,6 +50,9 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
   - exactly one test executable ran.
 
   A path that matches nothing runs nothing, so a renamed, moved or ignored case fails the job.
+- **Stderr is kept apart.** Cargo's stdout and stderr have pipes of their own. Stdout, libtest's, is echoed inside the section as it arrives. Stderr follows the section in a group of its own, `<section> (stderr)`, with workflow commands stopped under a fresh token, so nothing in it can open, close or forge a section. The executable is read from stderr, where cargo names it, and the outcomes and the result only from stdout.
+  - Why: with `--test-threads=1`, libtest prints `test <case> ... ` before the case runs. A test that writes straight to stderr meanwhile lands inside that line, before its `ok`. Examples are the server's JSON events (`src/server/logs.rs:142`) and the S7 fixture's and guard's notes.
+  - Batch 55's ha-azurite log (job 145415219767) has 5 of S7's 117 required cases corrupted that way, so W2 would have refused it.
 - **Provenance.** Inside the section it prints `tested-executable <target> sha256=<hex>`, the hash of the executable cargo ran. It writes a summary, `vlite.s8-required-cases-run/1`: the policy's SHA-256, each target's cases, outcomes and executable hashes, and the result. A successful run uploads it as `<job>-result`.
 - **It refuses before running anything** (exit 2):
   - a kind outside decision 41's three, or a kind without exactly one entry;
@@ -65,11 +68,16 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
 
   The jobs run on Linux because s3-b2's I/O spies watch with inotify.
 - **`ha-azurite` (S7).**
-  - **Hash lines.** Each target's section ends with `tested-executable <target> sha256=<64 lowercase hex>`, written by `s8-required-cases.py --tested-executable <target> --log <file>`. That call hashes the one executable its cargo output ran. This is W2's frozen line, and the verifier cross-checks it (the coordinator's ruling), so the log is the hashes' only source.
-  - **Record step.** After a successful run, `--kind s7 --logs <dir>` reads each S7 target's `<target>.log`. It requires every W1b S7 case to be `ok`, and nothing failed or ignored. Other cases may run, as W2 allows.
+  - **Hash lines.** Each target's section ends with `tested-executable <target> sha256=<64 lowercase hex>`, written by `s8-required-cases.py --tested-executable <target> --log <target>.stderr`. That call hashes the one executable cargo's stderr names. This is W2's frozen line, and the verifier cross-checks it (the coordinator's ruling), so the log is the hashes' only source.
+  - **Stderr.** Each cargo run sends its stderr to `<target>.stderr` (`lib.stderr` for the named lib tests), never into the `tee`'d stdout, and `print_stderr` prints it after the section in its own commands-stopped group.
+  - **Record step.** After a successful run, `--kind s7 --logs <dir>` reads each S7 target's `<target>.log` (stdout) and `<target>.stderr`. It requires every W1b S7 case to be `ok`, and nothing failed or ignored. Other cases may run, as W2 allows.
   - **No second section.** The record step prints no section, because a second one would make W2 refuse the log.
   - **Upload.** The job uploads the summary as `ha-azurite-result`.
-  - **Pins.** `tests/ci_workflows.py` holds the two hash calls, each just before its `::endgroup::`, and the record step and its upload between the run step and the failure-only sanitizer.
+  - **Pins.** `tests/ci_workflows.py` holds:
+    - the two hash calls, each reading its stderr file just before its `::endgroup::`;
+    - `print_stderr` just after each `::endgroup::`;
+    - no `2>&1 | tee`;
+    - the record step and its upload, between the run step and the failure-only sanitizer.
 - **W2's sources.** The run attempt, the job and its raw log are read from GitHub exactly as returned, by `s8-github-capture.ps1` ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)). It isn't wired yet: the W2 producer composes it with the evidence store.
 
 ## Not in it
@@ -99,24 +107,30 @@ The draft (pwsh 7.6 and Windows PowerShell 5.1, at HA batch 52 with decision 41'
   - read job names from outside `jobs:`.
 
 The prerequisite jobs and their runner (Python 3.15 on Windows, and real cargo 1.99 on Windows and on Linux under WSL; the three Python files parse under the Python 3.11 grammar CI uses):
-- **offline:** `s8-required-cases.test.py` has 13 tests, run with a fake cargo, and is green. Against a stub module it is red: 64 failures and 2 errors.
-- **mutants:** 50, P01-P50, each run in its own process. All are killed, and the comment-only control P00 survives. Each mutant drops one guard, so every check fails a scenario of its own:
+- **offline:** `s8-required-cases.test.py` has 16 tests, run with a fake cargo and, for the streams, a real child process, and is green. Against a stub module it is red: 71 failures and 5 errors.
+- **mutants:** 61, P01-P61, each run in its own process. All are killed, and the comment-only control P00 survives. Each mutant drops one guard, so every check fails a scenario of its own:
   - the exact-path flag, the `server` feature, the section label or its markers, or the hash's place inside the section;
   - the exit-code, result-line, count, outcome-set, outcome, run-twice or one-executable check;
   - the placeholder, repeat, field-set, grammar, kind, single-entry, job, case, top-level-object or missing-file refusal;
   - the size bound, strict UTF-8, the BOM refusal or the duplicate-key hook;
   - the ordinal sorts, the path join, the hash-failure refusal, the summary's result, or the refusal exit code;
-  - S7 mode: the required-case check, the all-outcomes check, the executed count, the no-section rule, the no-cargo rule, the missing-entry refusal and the unreadable-log problem;
+  - S7 mode: the required-case check, the all-outcomes check, the executed count, the no-section rule, the no-cargo rule, the missing-entry refusal and the unreadable-log and unreadable-stderr problems;
   - `--tested-executable`: the target grammar, the one-executable rule, the refusal of an unreadable log or executable, and the path join;
   - each mode's argument rules.
-- **the workflow guard:** `tests/ci_workflows.py` (75 tests) is green. Seventeen ci.yml mutants, C01-C17, are each killed:
+- **the streams kept apart** (P51-P61, each killed): merge stderr back into stdout; take the executable from stdout, or outcomes and results from stderr; read the two pipes one after the other (a MiB of stderr then stalls both processes until the child's watchdog); echo stderr inside the section; print it before the section closes, or not at all; drop the stopped commands, reuse a fixed token, or leave a last line without its newline. The suite now has 16 tests. Two of them run a real child process on two pipes: one interleaves `test a ... `, a stderr event and `ok`, the other writes a MiB of stderr before any stdout.
+- **the workflow guard:** `tests/ci_workflows.py` (75 tests) is green. 25 ci.yml mutants, C01-C25, are each killed:
   - the prerequisite jobs: rename a job, drop it from `CI required`, run another kind, retain a failed run, add `name:`, key the cache by job, ignore a missing summary, move the job to Windows, drop its routing, or add a Nextest step;
-  - ha-azurite: drop or misplace a hash call, hash the wrong target, record on failure or the wrong kind, upload on failure, or rename the result.
+  - ha-azurite: drop or misplace a hash call, hash the wrong target or from stdout, record on failure or the wrong kind, upload on failure, or rename the result;
+  - ha-azurite's stderr: merge it back into either `tee` (targets or lib), print it inside the section or not at all for lib, drop the stopped commands, use a fixed token, or drop the newline guard.
 
   The comment-only control C00 survives.
 - **real cargo:** a scratch crate with a `server` feature, nested lib tests and an integration target.
   - **Run mode, 8 scenarios on both OSes.** The passing run printed the real executables' SHA-256s, confirmed with `sha256sum` and `Get-FileHash`. `--exact` left a longer sibling of a named case unrun. A renamed case, a bare module path (0 tests run), an ignored case (with and without a reason), a failing case and an unknown target each failed the job.
   - **S7 and hash modes, on Linux.** This mirrored ha-azurite: bash `tee`'d logs, cargo's runner wrapper set, and the hash call inside each section. The hashes equal `sha256sum`'s. The record step passed with an extra, non-required case, and failed on a missing required case and on a failing non-required one.
+  - **Stderr, on Linux.** A second scratch crate's tests write straight to stderr, as `logs.rs` and the S7 fixture do. With `--test-threads=1`:
+    - the old `2>&1 | tee` fragment logged `test …::noisy_ignored ... {"event":"ignored"}` and `test noisy_target_case ... S7 fixture …`, and its S7 record failed;
+    - the new fragment logged whole `... ok` lines, read each hash from its stderr file (equal to `sha256sum`'s), printed stderr after each section between `::stop-commands::<token>` and `::<token>::`, and its record passed;
+    - under `RUST_TEST_THREADS=1`, the old runner failed on the same corruption and the new one passed.
 - **the real kinds, on Linux under WSL** (at `e8371a93`, cargo 1.99.1, the runner as the jobs call it):
   - `--kind s3-b2` passed its 32 lib cases in one section, with 4058 filtered out. Its I/O spies, which watch with inotify, passed under libtest;
   - `--kind cr-s4-1` passed its 19 lib cases and its 2 `server_reader_apply_cli` cases, each target in its own section;

@@ -7,7 +7,10 @@ import io
 import json
 import os
 import pathlib
+import re
+import sys
 import tempfile
+import time
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -35,14 +38,14 @@ def encoded(document=None):
 
 
 def output(names, *, outcome="ok", result=None, executables=(LIB_EXE,), extra=()):
-    """Libtest's output for names that all end with one outcome, as cargo prints it."""
-    lines = ["   Compiling vlite v0.1.0\n"] + [f"     Running unittests src/lib.rs ({path})\n" for path in executables]
-    lines += ["\n", f"running {len(names)} tests\n"] + [f"test {name} ... {outcome}\n" for name in names]
+    """Libtest's stdout for names that all end with one outcome, and cargo's stderr naming the executables."""
+    errors = ["   Compiling vlite v0.1.0\n"] + [f"     Running unittests src/lib.rs ({path})\n" for path in executables]
+    lines = ["\n", f"running {len(names)} tests\n"] + [f"test {name} ... {outcome}\n" for name in names]
     lines += [f"{line}\n" for line in extra]
     count = {kind: len(names) if outcome == kind else 0 for kind in ("ok", "FAILED", "ignored")}
     lines += ["\n", result or f"test result: {'FAILED' if count['FAILED'] else 'ok'}. {count['ok']} passed; "
               f"{count['FAILED']} failed; {count['ignored']} ignored; 0 measured; 3990 filtered out; finished in 0.10s\n"]
-    return lines
+    return lines, errors
 
 
 def name(path):
@@ -64,22 +67,24 @@ def with_s7(document=None, **override):
 
 
 def mixed(pairs, *, executables=(HA_EXE,), result=None):
-    """Libtest's output for (case, outcome) pairs, as the ha-azurite job's tee keeps it."""
+    """Libtest's stdout for (case, outcome) pairs, as the ha-azurite job's tee keeps it, and cargo's stderr."""
     count = {kind: sum(outcome == kind for _, outcome in pairs) for kind in ("ok", "FAILED", "ignored")}
-    lines = [f"     Running tests/ha_target.rs ({path})\n" for path in executables] + ["\n"]
-    lines += [f"test {case} ... {outcome}\n" for case, outcome in pairs] + ["\n"]
+    errors = [f"     Running tests/ha_target.rs ({path})\n" for path in executables]
+    lines = ["\n"] + [f"test {case} ... {outcome}\n" for case, outcome in pairs] + ["\n"]
     lines += [result or f"test result: {'FAILED' if count['FAILED'] else 'ok'}. {count['ok']} passed; "
               f"{count['FAILED']} failed; {count['ignored']} ignored; 0 measured; 0 filtered out; finished in 1.00s\n"]
-    return lines
+    return lines, errors
 
 
 def s7_logs(ha=None):
-    return {"ha_target.log": ha if ha is not None else mixed([("alpha", "ok"), ("beta", "ok"), ("extra_case", "ok")]),
-            "lib.log": output(["server::m::tests::gamma"])}
+    ha = ha if ha is not None else mixed([("alpha", "ok"), ("beta", "ok"), ("extra_case", "ok")])
+    lib = output(["server::m::tests::gamma"])
+    return {"ha_target.log": ha[0], "ha_target.stderr": ha[1], "lib.log": lib[0], "lib.stderr": lib[1]}
 
 
 class Fake:
-    """A cargo stand-in: answers each target with the lines a scenario gives, and records the commands."""
+    """A cargo stand-in: answers each target with the (exit code, stdout, stderr) a scenario gives, and records the
+    commands."""
 
     def __init__(self, answers):
         self.answers, self.commands = answers, []
@@ -125,7 +130,7 @@ class RequiredCases(unittest.TestCase):
             return code, printed.getvalue(), fake.commands, written, [os.path.relpath(p, root) for p in hasher.paths]
 
     def happy(self):
-        return {"lib": (0, output(sorted(LIB))), "cli_target": (0, output(CLI, executables=(CLI_EXE,)))}
+        return {"lib": (0, *output(sorted(LIB))), "cli_target": (0, *output(CLI, executables=(CLI_EXE,)))}
 
     def test_runs_exactly_the_policy_cases_per_target_inside_the_w2_sections(self):
         code, printed, commands, summary, hashed = self.run_main(policy(), self.happy())
@@ -137,13 +142,17 @@ class RequiredCases(unittest.TestCase):
              "server::m::tests::a_case", "server::m::tests::b_case"]])
         self.assertIn("::group::cli_target\n", printed)
         self.assertIn("::group::lib (2 named tests)\n", printed)
-        self.assertEqual(printed.count("::endgroup::"), 2)
+        self.assertEqual(printed.count("::endgroup::"), 4)
         self.assertEqual(hashed, [os.path.normpath(CLI_EXE), os.path.normpath(LIB_EXE)])
-        # Each hash sits inside its target's section, the part of the log that W2 reads.
+        # Each hash sits inside its target's section, the part of the log that W2 reads; each target's stderr
+        # follows in a group of its own.
         sections = {part.split("\n", 1)[0]: part.split("\n", 1)[1].split("::endgroup::", 1)[0]
                     for part in printed.split("::group::")[1:]}
-        self.assertEqual(sections, {"cli_target": f"tested-executable cli_target sha256={name(CLI_EXE)}\n",
-                                    "lib (2 named tests)": f"tested-executable lib sha256={name(LIB_EXE)}\n"})
+        self.assertEqual({key: value for key, value in sections.items() if not key.endswith(" (stderr)")},
+                         {"cli_target": f"tested-executable cli_target sha256={name(CLI_EXE)}\n",
+                          "lib (2 named tests)": f"tested-executable lib sha256={name(LIB_EXE)}\n"})
+        self.assertEqual(sorted(sections), ["cli_target", "cli_target (stderr)", "lib (2 named tests)",
+                                            "lib (2 named tests) (stderr)"])
         self.assertEqual({key: summary[key] for key in ("schema", "kind", "job_name", "result")},
                          {"schema": "vlite.s8-required-cases-run/1", "kind": "cr-s4-1", "job_name": "ha-cr-s4-1",
                           "result": "pass"})
@@ -156,25 +165,32 @@ class RequiredCases(unittest.TestCase):
 
     def test_each_check_alone_fails_the_target(self):
         cases_ok = sorted(LIB)
-        one_failed = [line.replace(" ... ok", " ... FAILED") if "b_case" in line else line for line in output(cases_ok)]
+        good, errors = output(cases_ok)
+        one_failed = [line.replace(" ... ok", " ... FAILED") if "b_case" in line else line for line in good]
         for scenario, lib in [
-            ("failed", (101, output(cases_ok, outcome="FAILED"))),
-            ("ignored", (0, output(cases_ok, outcome="ignored"))),
-            ("missing", (0, output(cases_ok[:1]))),
-            ("extra", (0, output(cases_ok + ["server::m::tests::c_case"]))),
+            ("failed", (101, *output(cases_ok, outcome="FAILED"))),
+            ("ignored", (0, *output(cases_ok, outcome="ignored"))),
+            ("missing", (0, *output(cases_ok[:1]))),
+            ("extra", (0, *output(cases_ok + ["server::m::tests::c_case"]))),
             # Each of these breaks one check and leaves every other one satisfied.
-            ("renamed", (0, output(["server::m::tests::a_case", "server::m::tests::z_case"]))),
-            ("one outcome not ok", (0, one_failed)),
-            ("twice", (0, output(cases_ok, extra=["test server::m::tests::a_case ... ok"]))),
-            ("exit", (1, output(cases_ok))),
-            ("no result", (0, output(cases_ok)[:-1])),
-            ("two results", (0, output(cases_ok) + output(cases_ok)[-1:])),
-            ("miscounted", (0, output(cases_ok, result="test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"))),
-            ("failed count", (0, output(cases_ok, result="test result: ok. 2 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out\n"))),
-            ("ignored count", (0, output(cases_ok, result="test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 1 filtered out\n"))),
-            ("result not ok", (0, output(cases_ok, result="test result: FAILED. 2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"))),
-            ("no executable", (0, output(cases_ok, executables=()))),
-            ("two executables", (0, output(cases_ok, executables=(LIB_EXE, "target/debug/deps/x-2")))),
+            ("renamed", (0, *output(["server::m::tests::a_case", "server::m::tests::z_case"]))),
+            ("one outcome not ok", (0, one_failed, errors)),
+            ("twice", (0, *output(cases_ok, extra=["test server::m::tests::a_case ... ok"]))),
+            ("exit", (1, good, errors)),
+            ("no result", (0, good[:-1], errors)),
+            ("two results", (0, good + good[-1:], errors)),
+            ("miscounted", (0, *output(cases_ok, result="test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"))),
+            ("failed count", (0, *output(cases_ok, result="test result: ok. 2 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out\n"))),
+            ("ignored count", (0, *output(cases_ok, result="test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 1 filtered out\n"))),
+            ("result not ok", (0, *output(cases_ok, result="test result: FAILED. 2 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n"))),
+            ("no executable", (0, *output(cases_ok, executables=()))),
+            ("two executables", (0, *output(cases_ok, executables=(LIB_EXE, "target/debug/deps/x-2")))),
+            # Each stream is read for its own lines only: an outcome or a result on stderr, or the executable on
+            # stdout, is not taken.
+            ("case on stderr", (0, [line for line in good if "b_case" not in line],
+                                errors + ["test server::m::tests::b_case ... ok\n"])),
+            ("result on stderr", (0, good[:-1], errors + good[-1:])),
+            ("executable on stdout", (0, errors[1:] + good, errors[:1])),
         ]:
             with self.subTest(scenario):
                 answers = self.happy()
@@ -259,6 +275,7 @@ class RequiredCases(unittest.TestCase):
 
     def test_s7_fails_a_target_missing_a_required_case_or_showing_any_failure(self):
         both = [("alpha", "ok"), ("beta", "ok")]
+        lines, errors = mixed(both)
         for scenario, ha in [
             ("missing", mixed([("alpha", "ok"), ("extra_case", "ok")])),
             ("required failed", mixed([("alpha", "ok"), ("beta", "FAILED")])),
@@ -268,14 +285,20 @@ class RequiredCases(unittest.TestCase):
             ("twice", mixed(both + [("alpha", "ok")], result="test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")),
             ("miscounted", mixed(both, result="test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")),
             ("result not ok", mixed(both, result="test result: FAILED. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")),
-            ("two results", mixed(both) + mixed(both)[-1:]),
+            ("two results", (lines + lines[-1:], errors)),
             ("no executable", mixed(both, executables=())),
+            # The executable is read from cargo's stderr alone, and the outcomes from libtest's stdout alone.
+            ("executable on stdout", (errors + lines, [])),
+            ("case on stderr", ([line for line in lines if "beta" not in line], errors + ["test beta ... ok\n"])),
             ("no log", None),
+            ("no stderr", "no stderr"),
         ]:
             with self.subTest(scenario):
-                logs = s7_logs(ha)
+                logs = s7_logs(ha if isinstance(ha, tuple) else None)
                 if ha is None:
                     del logs["ha_target.log"]
+                elif ha == "no stderr":
+                    del logs["ha_target.stderr"]
                 code, printed, commands, summary, _ = self.run_main(with_s7(), {}, args=S7_ARGS, logs=logs)
                 self.assertEqual((code, commands), (1, []), printed)
                 self.assertIn("::error title=Required cases failed::ha_target: ", printed)
@@ -284,6 +307,8 @@ class RequiredCases(unittest.TestCase):
                 self.assertEqual(summary["result"], "fail")
                 if ha is None:
                     self.assertIn("ha_target: its log can't be read", printed)
+                elif ha == "no stderr":
+                    self.assertIn("ha_target: its stderr can't be read", printed)
 
     def test_s7_refuses_a_policy_without_real_s7_cases(self):
         document = policy()
@@ -316,7 +341,7 @@ class RequiredCases(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
 
     def test_tested_executable_prints_the_one_executable_its_log_ran(self):
-        args = ("--tested-executable", "ha_target", "--log", "{root}/logs/ha_target.log")
+        args = ("--tested-executable", "ha_target", "--log", "{root}/logs/ha_target.stderr")
         code, printed, commands, summary, hashed = self.run_main(policy(), {}, args=args, logs=s7_logs())
         self.assertEqual((code, commands, summary), (0, [], None), printed)
         self.assertEqual(printed, f"tested-executable ha_target sha256={name(HA_EXE)}\n")
@@ -325,19 +350,70 @@ class RequiredCases(unittest.TestCase):
     def test_tested_executable_refuses_unless_one_named_executable_ran_and_hashes(self):
         both = [("alpha", "ok"), ("beta", "ok")]
         for scenario, target, ha, hasher in [
-            ("none", "ha_target", mixed(both, executables=()), None),
-            ("two", "ha_target", mixed(both, executables=(HA_EXE, LIB_EXE)), None),
-            ("not a target name", "ha target", mixed(both), None),
+            ("none", "ha_target", mixed(both, executables=())[1], None),
+            ("two", "ha_target", mixed(both, executables=(HA_EXE, LIB_EXE))[1], None),
+            ("not a target name", "ha target", mixed(both)[1], None),
+            # Libtest's stdout never names the executable.
+            ("stdout", "ha_target", mixed(both)[0], None),
             ("no log", "ha_target", None, None),
-            ("unhashable", "ha_target", mixed(both), Hasher(OSError("gone"))),
+            ("unhashable", "ha_target", mixed(both)[1], Hasher(OSError("gone"))),
         ]:
             with self.subTest(scenario):
-                logs = {} if ha is None else {"ha_target.log": ha}
-                args = ("--tested-executable", target, "--log", "{root}/logs/ha_target.log")
+                logs = {} if ha is None else {"ha_target.stderr": ha}
+                args = ("--tested-executable", target, "--log", "{root}/logs/ha_target.stderr")
                 code, printed, _, _, _ = self.run_main(policy(), {}, args=args, logs=logs, hasher=hasher)
                 self.assertEqual(code, 1, printed)
                 self.assertTrue(printed.startswith(f"::error title=Tested executable unknown::{target}: "), printed)
                 self.assertNotIn("sha256=", printed)
+
+    def test_stderr_follows_its_section_with_workflow_commands_stopped(self):
+        answers = self.happy()
+        code, lines, errors = answers["lib"]
+        # Stderr that would close the section or forge an outcome, and a last line without its newline.
+        errors = errors + ["::endgroup::\n", "test server::m::tests::a_case ... ok\n", '{"event":"x"}']
+        answers["lib"] = (code, lines, errors)
+        code, printed, _, summary, _ = self.run_main(policy(), answers)
+        self.assertEqual((code, summary["result"]), (0, "pass"), printed)
+        section = printed[printed.index("::group::lib (2 named tests)\n"):]
+        block = re.match(r"::group::lib \(2 named tests\)\ntested-executable lib sha256=[0-9a-f]{64}\n::endgroup::\n"
+                         r"::group::lib \(2 named tests\) \(stderr\)\n::stop-commands::([0-9a-f]{32})\n(.*?)"
+                         r"::\1::\n::endgroup::\n", section, re.S)
+        self.assertIsNotNone(block, section)
+        self.assertEqual(block.group(2), "".join(errors) + "\n")
+        tokens = re.findall(r"^::stop-commands::([0-9a-f]{32})$", printed, re.M)
+        self.assertEqual(len(set(tokens)), 2, "each stderr group stops commands with a fresh token")
+
+    def test_run_cargo_keeps_each_stream_whole_however_they_interleave(self):
+        # Libtest's `test <case> ... ` is flushed before the case runs; a test's stderr then arrives before `ok`.
+        child = ("import sys\n"
+                 "sys.stdout.write('test a ... '); sys.stdout.flush()\n"
+                 "sys.stderr.write('{\"event\":1}\\n'); sys.stderr.flush()\n"
+                 "sys.stdout.write('ok\\n'); sys.stdout.flush()\n"
+                 "sys.stderr.write('     Running unittests src/lib.rs (target/x)\\n'); sys.stderr.flush()\n"
+                 "sys.stdout.write('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\\n')\n")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            code, lines, errors = cases.run_cargo([sys.executable, "-I", "-S", "-c", child], HERE)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, ["test a ... ok\n",
+                                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"])
+        self.assertEqual(errors, ['{"event":1}\n', "     Running unittests src/lib.rs (target/x)\n"])
+        # Stdout is echoed as it arrives; stderr is printed later, after the section.
+        self.assertEqual(printed.getvalue(), "".join(lines))
+
+    def test_run_cargo_drains_both_pipes_at_once(self):
+        # A MiB of stderr before any stdout: pipes read one after the other would stall the child and the runner.
+        # The child's own watchdog ends such a stall after 20 seconds, so the test fails rather than hangs.
+        child = ("import os, sys, threading\n"
+                 "threading.Timer(20, os._exit, (3,)).start()\n"
+                 "sys.stderr.write('e' * 1048575 + '\\n'); sys.stderr.flush()\n"
+                 "sys.stdout.write('done\\n'); sys.stdout.flush()\n"
+                 "os._exit(0)\n")
+        start = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code, lines, errors = cases.run_cargo([sys.executable, "-I", "-S", "-c", child], HERE)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual((code, lines, [len(line) for line in errors]), (0, ["done\n"], [1048576]))
 
     def test_the_repository_policy_parses_for_the_real_kinds(self):
         raw = (HERE.parents[2] / cases.POLICY).read_bytes()

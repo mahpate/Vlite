@@ -532,7 +532,7 @@ class Policy(unittest.TestCase):
         # One cargo invocation per target, and one for the named lib tests: never retried or excused, and a
         # target's pass needs a nonzero count.
         self.assertIn('env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \\\n'
-                      '              -- --ignored --test-threads=1 2>&1 | tee "$log"\n'
+                      '              -- --ignored --test-threads=1 2>"$logs/$target.stderr" | tee "$log"\n'
                       "            code=${PIPESTATUS[0]}\n", run)
         self.assertEqual(run.count("cargo test"), 2)
         self.assertEqual(run.count("set +e"), 1)
@@ -581,7 +581,7 @@ class Policy(unittest.TestCase):
         # One run of every named test, by its exact path, after the targets, so a failing target never skips it;
         # only that cargo process learns the containers.
         self.assertIn('env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \\\n'
-                      '                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>&1 | tee "$log"\n'
+                      '                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>"$logs/lib.stderr" | tee "$log"\n'
                       "              code=${PIPESTATUS[0]}\n", run)
         self.assertEqual(run.count("--lib"), 1)
         self.assertLess(run.index('--test "$target"'), run.index("--lib"))
@@ -607,16 +607,32 @@ class Policy(unittest.TestCase):
         helper = "python3 deploy/azure-container-apps/ha/s8-required-cases.py"
         run_name = "name: Run every Azurite target and named lib test against Azurite 3.38.0, then fail if any failed"
         run = steps[names.index(run_name)]
-        # Each section's last line is its executable's hash (W2's frozen line), printed by the helper alone.
+        # Each section's last line is its executable's hash (W2's frozen line), printed by the helper alone from
+        # cargo's stderr, which names the executable; the target's stderr then follows in a group of its own.
         self.assertEqual(run.count("--tested-executable"), 2)
         self.assertIn('            code=${PIPESTATUS[0]}\n            # The executable\'s hash, inside the target\'s section, '
-                      'where W2\'s producer reads it.\n'
-                      f'            {helper} --tested-executable "$target" --log "$log"\n'
-                      '            echo "::endgroup::"\n', run)
+                      'where W2\'s producer reads it. Cargo names the\n            # executable on its stderr.\n'
+                      f'            {helper} --tested-executable "$target" --log "$logs/$target.stderr"\n'
+                      '            echo "::endgroup::"\n'
+                      '            print_stderr "$target" "$logs/$target.stderr"\n', run)
         self.assertIn('              python3 "$root/container.py" delete "$name" || cleaned=false\n            done\n'
-                      f'            {helper} --tested-executable lib --log "$log"\n'
-                      '            echo "::endgroup::"\n', run)
-        self.assertEqual(run.count('echo "::endgroup::"'), 2)
+                      f'            {helper} --tested-executable lib --log "$logs/lib.stderr"\n'
+                      '            echo "::endgroup::"\n'
+                      '            print_stderr "lib (${#lib_tests[@]} named tests)" "$logs/lib.stderr"\n', run)
+        # Two sections, and print_stderr's own group.
+        self.assertEqual(run.count('echo "::endgroup::"'), 3)
+        # Libtest's stdout never shares a pipe with stderr: with --test-threads=1 a test's stderr would land inside
+        # `test <case> ... ` before its `ok` (5 of S7's 117 required cases in batch 55's log). Stderr is printed
+        # with workflow commands stopped, under a fresh token, so it can neither split nor forge a section.
+        self.assertNotIn("2>&1 | tee", run)
+        self.assertEqual(run.count('2>"$logs/'), 2)
+        self.assertIn("          print_stderr() {\n            local token\n"
+                      "            token=\"$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')\"\n"
+                      '            echo "::group::$1 (stderr)"\n            echo "::stop-commands::$token"\n'
+                      "            sed -e '$a\\' \"$2\"\n            echo \"::$token::\"\n            echo \"::endgroup::\"\n"
+                      "          }\n", run)
+        self.assertLess(run.index("          print_stderr() {\n"), run.index("          for target in"))
+        self.assertEqual(run.count("print_stderr "), 2)
         # After a successful run, and before the failure-only sanitizer: the S7 record, then its upload.
         record = "name: Record the S7 targets' outcomes and tested executables"
         index = names.index(record)

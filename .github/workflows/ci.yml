@@ -656,7 +656,8 @@ jobs:
   # s8-required-cases.py runs one cargo invocation per target inside the log section W2 reads (`lib (<n> named
   # tests)` or the target's name) and passes a target only when exactly its required cases ran and passed, so a
   # renamed or moved case fails here instead of passing unseen. It prints each tested executable's SHA-256 in
-  # that section and writes a summary, which only a successful run retains. Linux, because s3-b2's I/O spies
+  # that section and writes a summary, which only a successful run retains. Cargo's stderr never shares a pipe
+  # with libtest's stdout; it follows the section. Linux, because s3-b2's I/O spies
   # watch with inotify. The two jobs share one dependency cache. Their names are W1b's job names, so they set no
   # `name:`. A kind still holding W1b's draft placeholder (s2-c) has no job yet.
   ha-s3-b2:
@@ -722,7 +723,8 @@ jobs:
   # evidence into ha-azurite-logs/<target>/ through VLITE_HA_S7_EVIDENCE_DIR, set for that cargo only.
   # DD-009 decision 41 (B-CI): each section ends with its test executable's SHA-256 (`tested-executable <target>
   # sha256=<hex>`), where W2's producer reads it; on success, s8-required-cases.py --kind s7 requires every W1b S7
-  # case `ok` in its target's log, nothing failed or ignored, and retains the result as ha-azurite-result.
+  # case `ok` in its target's log, nothing failed or ignored, and retains the result as ha-azurite-result. Cargo's
+  # stderr goes to <target>.stderr and is printed after the section, never into libtest's stdout (print_stderr).
   ha-azurite:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -811,6 +813,18 @@ jobs:
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="bash $root/test-runner.sh"
           # Not -e from here: a failing target must not stop the others.
           set +e
+          # A target's stderr, after its section, in a group of its own with workflow commands stopped. It never
+          # shares a pipe with libtest's stdout: with --test-threads=1 libtest prints `test <case> ... ` before the
+          # case runs, and stderr written meanwhile would land inside that line, where W2 reads `... ok`.
+          print_stderr() {
+            local token
+            token="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+            echo "::group::$1 (stderr)"
+            echo "::stop-commands::$token"
+            sed -e '$a\' "$2"
+            echo "::$token::"
+            echo "::endgroup::"
+          }
           read -ra targets <<<"$HA_AZURITE_TARGETS"
           rows=()
           failed=0
@@ -829,11 +843,13 @@ jobs:
               features=server,ha-fault-barriers
             fi
             env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \
-              -- --ignored --test-threads=1 2>&1 | tee "$log"
+              -- --ignored --test-threads=1 2>"$logs/$target.stderr" | tee "$log"
             code=${PIPESTATUS[0]}
-            # The executable's hash, inside the target's section, where W2's producer reads it.
-            python3 deploy/azure-container-apps/ha/s8-required-cases.py --tested-executable "$target" --log "$log"
+            # The executable's hash, inside the target's section, where W2's producer reads it. Cargo names the
+            # executable on its stderr.
+            python3 deploy/azure-container-apps/ha/s8-required-cases.py --tested-executable "$target" --log "$logs/$target.stderr"
             echo "::endgroup::"
+            print_stderr "$target" "$logs/$target.stderr"
             counts="$(grep -E '^test result: ' "$log" | tail -n 1)"
             passed="$(sed -nE 's/.* ([0-9]+) passed;.*/\1/p' <<<"$counts")"
             failures="$(sed -nE 's/.*; ([0-9]+) failed;.*/\1/p' <<<"$counts")"
@@ -891,15 +907,16 @@ jobs:
             done
             if [ "$code" -eq 0 ]; then
               env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \
-                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>&1 | tee "$log"
+                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>"$logs/lib.stderr" | tee "$log"
               code=${PIPESTATUS[0]}
             fi
             cleaned=true
             for name in "${made[@]}"; do
               python3 "$root/container.py" delete "$name" || cleaned=false
             done
-            python3 deploy/azure-container-apps/ha/s8-required-cases.py --tested-executable lib --log "$log"
+            python3 deploy/azure-container-apps/ha/s8-required-cases.py --tested-executable lib --log "$logs/lib.stderr"
             echo "::endgroup::"
+            print_stderr "lib (${#lib_tests[@]} named tests)" "$logs/lib.stderr"
             counts="$(grep -E '^test result: ' "$log" 2>/dev/null | tail -n 1)"
             passed="$(sed -nE 's/.* ([0-9]+) passed;.*/\1/p' <<<"$counts")"
             failures="$(sed -nE 's/.*; ([0-9]+) failed;.*/\1/p' <<<"$counts")"
