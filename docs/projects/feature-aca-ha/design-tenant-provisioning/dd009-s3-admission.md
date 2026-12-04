@@ -2220,7 +2220,7 @@ Pool review 9e5b16c8 of 31(c) at HA `d38a57d3` (report `reports/9e5b16c89bc1400e
 
 - **What the tests compose.**
   - **A real world.** `cloud_recovery::tests::setup_ha_profiled(DisposableV1)` gives a disposable-v1 archive serving at E with head H. T moves its authority to E+1 over that store (`Landed::over`). The successor B claims E+1 and republishes H's objects as its first set at E+1, as `enrollment::tests::setup_strict_ha` does. B writes S2's canonical claim receipt, which binds T's revision, ETag and base. B's fence (`WriterFence::disposable`, whose `ClaimLinkage` binds generation 0) then confirms that set as its first head: its latch opens, and its admission record is published.
-  - **S's result.** E5's `StartupPort` returns the canonical `claim.json` as a `StartupBinding` with no first head. Packet S's `StartupAdapter` is still `unwired()` at `ebfcdf8d`, so the tests read that binding from `claim.json` themselves. When S's result is merged, its adapter replaces this stand-in, and no assertion changes.
+  - **S's result.** E5's `StartupPort` returns the canonical `claim.json` as a `StartupBinding` with no first head. Since S round 3 (`mahpate-ha-s3-lane-s-r3`, on `05667773`), it is packet S's real `StartupAdapter`, over B's canonical claim, B's registered attempt history (`LocalClaimHistory`, until producer 1's ledger is wired) and the trusted target and context. Until then, packet S's adapter was `unwired()` at `ebfcdf8d`, so the tests read the binding from `claim.json` themselves; test 1 still checks S's result against that independent read.
   - **The construction.** Lane I's `ProductionPorts` has no constructor until item 8, so `World::admission_port` stands in for it: `Adapter::new(sets, target, landed.record().clone(), 0)`. The route binding generation is the trusted profile's. It is 0, because a disposable writer refuses any memory-bindings file at startup (decision 27), so its claim binds generation 0. It is never L (`landed.lifecycle_generation()`, 1 here) and never a route generation A.
 - **Tests** (5; selector `server::failover::operations::phase_two::lifecycle::suffix::admission_adapter_tests`). The adapter's own checks (its codec, each refused field and each pending category) stay in `writer_admission_tests` and are not repeated.
   1. `the_production_port_composes_ss_claim_with_its_first_head_and_record`: S's claim, then K1's first head over T's record, then the admission record's exact receipt (its name, the SHA-256 of its bytes and its ETag). S's claim is carried unchanged, and the receipt's revision is neither the first head's ETag nor the claim's (A4).
@@ -2250,7 +2250,9 @@ Pool review 9e5b16c8 of 31(c) at HA `d38a57d3` (report `reports/9e5b16c89bc1400e
   - `cargo fmt --check` passes. On Linux, `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` passes (449 s); its first run failed only on that `cloned_ref_to_slice_refs`.
   - Full lib with `--features server` (Windows): 3683 passed, 0 failed, 10 ignored.
   - `python tests/api_reference.py`: OK, 952 items, unchanged. The file adds no public API.
-- **When S lands.** `World::startup` gives way to packet S's `StartupAdapter` over the same claim, and the assertions stay.
+- **When S lands: done in S round 3.** `World::startup` is packet S's `StartupAdapter` over the same claim; the five assertions stay, and S round 3 adds two fence probes (`dd009-e7-s.md`, "Round 3"):
+  6. `a_later_transfer_fences_s_and_a_alike`: with B's claim present and the authority at E+2, S, A and `run_suffix` all refuse `writer_fenced`, with no closure binding, route call or admission event.
+  7. `a_fence_dominates_missing_or_invalid_claim_evidence`: with B's claim absent, its claim request absent or its claim malformed under E+2, A and S both refuse `writer_fenced` (S-3, found by this composition).
 
 ## Change requests
 
