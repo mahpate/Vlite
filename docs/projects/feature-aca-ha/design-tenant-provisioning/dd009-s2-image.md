@@ -1604,3 +1604,41 @@ On `e5442081`, the barrier run covers the whole library. So every test that batc
 Agent decisions, for confirmation:
 - 25. The ruling's seed-publish site is implemented on the WP-B1 branch, not on the pre-WP-B1 command. This avoids a conflict between the two branches. Both carry the same `backup_policy.rs` change, which merges cleanly.
 - 26. Fixtures whose disposable records or inits used non-conforming IDs now use 16-hex IDs. Their legacy cases keep `installation`, which proves the legacy rule unchanged.
+
+## C1″ F3, F10 and F11: orphaned charges and the operator path
+
+The coordinator's C1 status for C2 (2026-12-03) left C2 three operational items from the C1″ review (`dd009-s6-slice-c1-capacity.md`, "Operational requirements and open items"). C2 carries them in `docs/HA-ACA.md`'s refusal rows, and records them here.
+
+- **F3 (coordinator ruling R8): strict volume identity.**
+  - The identity (`st_dev`, `st_ino`, `f_fsid`) is strict across remounts and reboots.
+  - Once it changes, every volume operation refuses `Invalid("volume identity")`, and no retry clears it.
+  - The operator path is a new, empty writer image volume. On ACA that means a new replica, and so a new EmptyDir.
+  - Nothing under `capacity-v1` is edited or re-created to get past the refusal.
+  - The `writer_image_root_unverified` and `writer_attempt_work_unavailable` rows carry this.
+- **F10 (coordinator ruling): a generator requirement under 24(d).**
+  - The capacity file's overhead H covers the ledger plus one temporary copy: at most 2 × `MAX_LEDGER_BYTES` = 2 MiB.
+  - The coordinator routed it to the CI child's generator.
+  - The `writer_image_space_insufficient` row's sizing names the 2 MiB.
+- **F11 (left to C2): orphaned charges and leftover temporary files.**
+  - Most of it is already decided. Decision 24(j)'s conservative rule applies, as the coordinator's ruling on review F1 put it (section "Pool review `852b99d6` of part 1"): crashes and ambiguous outcomes keep the charge, and recovery is a new volume.
+  - **Only two cases return a charge, each exactly once:**
+    - a start whose own history registration or allocation fails releases its reservation, before any restore work (review F1 for the allocation, agent decision 17 for the registration);
+    - a restored attempt releases its whole reservation before it serves.
+  - **Every other failure keeps its charge under its nonce:** a crash, a reservation whose answer was lost, and a failed or interrupted restore. A later start reserves beside that charge and never reclaims it.
+  - **Leftover temporary files stay.** Each interrupted ledger write can leave a `ledger.json.<16 hex>.tmp` of at most `MAX_LEDGER_BYTES`. It is never deleted, and it counts in U (approved decision 1 of the slice C split). Nothing under `capacity-v1` is deleted.
+  - **Tests:**
+    - C2: `a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it`, `review_allocation_failure_does_not_leak_unused_restore_reservations`, `a_short_volume_at_the_download_quarantines_the_attempt_before_any_payload` and `a_restored_base_of_another_scope_is_refused_and_quarantined`;
+    - C1: `walk_includes_subtrees_temporary_files_and_deduplicates_hardlinks`, where temporary files count in U.
+  - The question still open was whether C2 reclaims a dead attempt's charge by its owner nonce once the attempt is proven dead. Agent decision 27 closes it.
+- **LM6 (C1′'s Linux survivor): killed by C1″, so C2 adds no test for it.** It was replayed on Linux at HA `a3e5861c` (WSL, rustc 1.99.1):
+  - the capacity module passes 36 pristine, including its five Linux-only tests;
+  - with a native walk error counted as zero usage, it fails exactly `native_walk_errors_are_never_counted_as_zero`.
+  - C2's half is already covered: an unmeasurable volume refuses 507 with no write (the "unmeasurable" case of `the_restore_reservation_precedes_the_attempt_and_admits_equality`).
+
+**Agent decisions, for confirmation:**
+- 27. C2 builds no reclamation of a dead attempt's charge in this delivery. 24(j)'s rule stands: the charge stays, and the operator replaces the volume.
+  - **Why: nothing on the volume proves an attempt dead.** An attempt holds no lock on the volume for its life: `ledger.lock` is held only for each ledger operation. So an attempt that will never run again looks the same as one whose process is hung. Freeing a charge on a wrong proof would let a live restore exceed C, which is the overcommit 24(d) forbids. Keeping the charge costs only availability, and the remedy is clear.
+  - **The consequence, accepted: a crash loop fills the volume.** ACA keeps a replica's EmptyDir when a container restarts ("If a container in a replica restarts, the files in the volume remain", Azure Container Apps storage mounts). So a crash loop in one replica keeps every dead attempt's charge, until starts refuse 507 `writer_image_space_insufficient`. The operator then replaces the replica, which brings a new EmptyDir. The rows already say so:
+    - the 507 row, the `writer_image_capacity_invalid` row and the `writer_attempt_work_unavailable` row;
+    - the spool paragraph, which says a dead attempt's files are never touched.
+  - **Later design:** reclaiming by owner nonce needs a liveness proof, for example a lock held for the attempt's life. That comes after S8, beside producer 4's classification of dead attempts.
