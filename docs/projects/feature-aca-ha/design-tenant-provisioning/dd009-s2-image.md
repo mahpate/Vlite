@@ -1695,3 +1695,29 @@ Tests:
   - Ruling 5 makes it an error, never success (`dd009-s3-admission.md`), though the coordinator's ruling message also said 503.
   - This start created the record, and nothing in C2 removes it except this one release. So its absence means the ledger was changed outside C2: the ledger is unproven, and 503's "start again" would never clear it.
   - On a running writer's port, a settle that finds its record gone is a failed settle. It is logged (`writer_attempt_work_unsettled`), and the spool is never offered for reclamation (`backup_policy.rs`).
+
+## C1″ LR6b: the identity check after the ledger lock
+
+The coordinator's Linux run of C1″ (2026-12-03) found mutant LR6b surviving. It replaces `Volume::locked`'s second identity check, the one after `check_lock_path`, with `if false {`, and all 36 capacity tests still passed. That check is not redundant:
+1. A reserve passes the first identity check and waits in `lock()`.
+2. The root path is made to name another directory that holds the same `capacity-v1` directory. The lock file is the same inode, so `check_lock_path` (LR6a's guard) passes.
+3. Without the second check the reserve proceeds: `read_ledger` still finds its volume ID, and `write_ledger` writes into the moved ledger.
+
+The identity both checks compare is the root directory's (device, inode, `f_fsid`), taken by `Volume::open_path`. `volume.json` is read only by `open_path`, so rewriting it reaches neither check. The test therefore replaces the root directory itself.
+
+**Test** (Linux, `capacity/tests.rs`): `a_root_replaced_while_a_reserve_waits_for_the_lock_is_refused_after_locking`.
+- The test holds the ledger lock and starts a reserve on another thread.
+- Once that thread waits for the lock, the test swaps the root as above and releases the lock.
+- The reserve must refuse `Invalid("volume identity")`, and the ledger's bytes must be unchanged.
+
+**Seam:** in its wait branch, `lock()` calls `tests::waiting_for_lock()`, under `#[cfg(test)]` only, which records the waiting thread. The swap happens only after the reserve is recorded as waiting, so no sleep decides the outcome. Default and `ha-fault-barriers` builds are unchanged.
+
+**Evidence** on `fb0dd51e` (Linux, WSL, rustc 1.99.1):
+- the capacity module: 37 passed, 0 failed with `server`, and 37/0 with `server ha-fault-barriers`;
+- the new test alone, 30 runs: 30 passed;
+- **LR6b, KILLED.** The edit is the coordinator's (`c1pp-wsl.py`'s pattern), applied at `capacity.rs:570`. Result: 36 passed, 1 failed, and only the new test fails. The reserve returned `Ok(Reservation { .. })` where `Err(Invalid("volume identity"))` was required. The source was restored and compared with `cmp`.
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean; `cargo fmt --all -- --check`: clean;
+- the whole library with `server`: 4074 passed, 0 failed, 13 ignored;
+- Windows: clippy with all features and all targets is clean; the capacity module passes 30/0 (the new test is Linux-only).
+
+**The name.** `dd009-s2-c2-split.md` listed an "LR6b" under C2d as an agent reading, because no document defined it then. That reading became the two-start boundary test `two_starts_at_the_capacity_boundary_reserve_the_restore_once`, which stays as boundary coverage. The C1″ message that defines LR6b as this mutant arrived later.
