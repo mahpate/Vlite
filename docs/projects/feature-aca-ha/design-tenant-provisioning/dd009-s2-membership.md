@@ -570,3 +570,39 @@ Azurite target was run explicitly. Linux/ACA deployment, S7 process/capacity
 qualification, live S8 campaign rows and positive old-volume closure are
 **NOT RUN / NOT PASSED** by this implementation evidence. The ledger is closed
 membership evidence, not proof that any process or volume is closed.
+
+## 10. Evidence
+
+### The scaffold (`036e8e90`)
+
+- The coordinator confirmed M1 to M7 on 2026-12-03.
+- Four pinning tests in `image/membership/tests.rs`:
+  - the ledger's names;
+  - the frozen wire fields, with an unknown field refused;
+  - every method's refusal, with no store effect;
+  - the 409 code.
+- On Windows, the selector `server::writer_authority::image::membership` passes 4/0.
+- `cargo fmt --all -- --check`: 0. `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`: 0. `python tests/api_reference.py`: OK, 952 items; every item is `pub(in crate::server)`.
+
+Single-edit mutants, each in a fresh copy outside the checkout with its own target directory. Every log shows the copy being compiled. All 6 are killed. MS2's first build ran out of host memory, and it was killed on its rerun.
+
+| ID | Mutation | Killed by |
+|---|---|---|
+| MS1 | a member accepts unknown fields (`deny_unknown_fields` dropped) | `the_wire_fields_are_frozen_and_refuse_unknown_fields` |
+| MS2 | a member's object name is not zero-padded | `the_ledger_names_are_frozen_under_the_epochs_attempt_objects`: `left: ".../members/1.json"` |
+| MS3 | `open` accepts epoch 0 | the same |
+| MS4 | an unwired start-side refusal has another code | `every_method_refuses_with_no_effect_until_it_is_wired` |
+| MS5 | an unwired seal is `Changed`, not Pending | the same |
+| MS6 | the sealed refusal has another code | `a_start_in_a_sealed_epoch_has_its_own_conflict_code` |
+
+### The start-side wiring (section 6)
+
+Red: on the merged scaffold branch with the tests but no wiring, with `server ha-fault-barriers` on Windows, all 6 tests fail for the intended reasons:
+- `typed_startup_refusals_name_their_code_and_status`: no `code` or `status` for `writer_image_membership_sealed`;
+- `a_start_in_a_sealed_epoch_refuses_before_any_effect`: the start succeeded;
+- `a_member_that_cannot_be_registered_refuses_before_any_effect`: the start succeeded;
+- `a_start_registers_its_member_before_its_reservation`: the member was never written;
+- `the_central_claim_request_precedes_the_claim_cas_with_the_local_bytes`: `left: None` at the CAS;
+- `a_central_claim_request_that_cannot_be_published_sends_no_claim`: the claim went through.
+
+Green, mutants MW1 to MW7 and the lanes need the pool's internals (plan `5ad00ab8`), and are recorded when they land.
