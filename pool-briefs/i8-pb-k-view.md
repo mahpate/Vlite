@@ -2,6 +2,8 @@
 
 **Base:** branch `mahpate-ha-pool-briefs-i8c`: the composition slice `mahpate-ha-s5-item8-compose` = bc6fa7bc4ee5d973c7b6a0654967df23b1fdb1c9 (S5 item 8, section 13 of `dd009-e7-scope.md`, merged with HA a7176202), plus the one commit that adds the PB, PC and PD briefs. Merge nothing else.
 
+**Revision 1 (2026-12-04).** The first attempt (plan 2f6dd444) found that `Objects::read()` rejects the receipt and route-record mismatches this brief expected `live_route` to report as `Changed`. They are now `Unavailable`, their mutants are "enforced upstream", and `Changed` stays for documents that read as valid but differ. Only `live_route`'s behaviour (item 4), its tests (item 4) and the mutant list changed.
+
 ## Goal
 
 K's ABSENT plan (AB1) needs four inputs that `(sets, verified, binding)` cannot give it. The trait `AbsentPlanInputs` (`src/server/tenant_provisioning/trusted_invocation.rs`) states them. Today `ClaimedInvocation::absent_plan_inputs` returns `Unwired`, which refuses every method, so K3 keeps custody.
@@ -53,11 +55,16 @@ Every method reads afresh, with no cache across calls. Any read error or mismatc
 2. **`target_route(startup)`** returns the route, cloned, only if `route.epoch == Some(startup.epoch)`. Otherwise it returns `ClosureError::Changed`: the successor this run observed isn't the route's epoch.
 3. **`control_generation()`** reads the control state now. If the slot holds, it returns the snapshot's generation. Otherwise it returns `ClosureError::Changed`, and a failed read is `ClosureError::Unavailable`.
 4. **`live_route()`** reads the control state now.
+   - **What the read already enforces.** `Objects::read()` validates every slot (`control_state.rs`, `valid_slot`). A published `receipt` must:
+     - have its slot's `operation_id` and `request_digest`;
+     - be on a slot with no cancellation requested;
+     - have a route record for the tenant whose `control_state::route_digest`, `lineage` and `epoch` are the receipt's.
+
+     Otherwise the whole document fails to read. A read that fails, including one rejected by this validation, is `ClosureError::Unavailable`.
    - If the slot doesn't hold, or holds with no `receipt`, it returns `ClosureError::Changed`. Before the route is published there is no receipt: K3's "Changed before it is published".
-   - With `receipt` `r`, `r.operation_id` and `r.request_digest` must be the transfer's.
-   - The tenant's route record must exist, `control_state::route_digest(record) == r.route_digest`, and the record must have no reader (`reader` is `None` and `read_routing` is `WriterOnly`: ABSENT).
+   - With `receipt` `r` on a slot that holds, the read already guarantees that `r` is the transfer's and the record matches it. Still compare them as defence in depth: `r.operation_id` and `r.request_digest` against the transfer's, and the record's existence and `route_digest` against `r.route_digest`. A difference is `ClosureError::Changed`.
+   - The record must have no reader (`reader` is `None` and `read_routing` is `WriterOnly`: ABSENT). Otherwise it's `ClosureError::Changed`. The read doesn't enforce this.
    - It then returns `closure::Route { generation: r.generation, sha256: r.route_digest, readers: vec![], binding_generation: record.binding_generation }`.
-   - Any mismatch is `ClosureError::Changed`, and a failed read is `ClosureError::Unavailable`.
 
 ## Tests (red first)
 
@@ -77,17 +84,22 @@ Use the existing offline worlds: the claimed-invocation setup in `trusted_invoca
 4. **`live_route`:**
    - before the receipt: `Changed`;
    - after a receipt published through the real control-state path, the exact `closure::Route`;
-   - `Changed` for each of: a receipt of another operation; a record whose digest isn't the receipt's; a record with a reader; no record;
+   - `Changed` for each of: the slot released; another operation; another request digest; another L; another kind;
+   - `Changed` for a published route record with a reader, if `Objects::read()` accepts that document. If the read rejects it, assert `Unavailable` instead and say so in your report;
+   - `Unavailable` for a document the read rejects: for example, the stored receipt's `route_digest` edited so it no longer matches its record, or the record removed while the receipt stays;
    - `Unavailable` on a store fault.
 
-## Mutants (each must be killed; record the killing test)
+## Mutants (record the killing test for each)
 
-Examples:
+Each of these must be killed:
 - `roster` builds its own `Operations` from a cloned store;
 - `target_route` skips the epoch check;
 - `control_generation` skips the slot check, or caches its first answer;
-- `live_route` skips the receipt's operation, the record's digest, or the no-reader check;
-- `live_route` takes `binding_generation` from the route instead of the record.
+- `live_route` skips the slot check, the receipt's presence, or the no-reader check;
+- `live_route` takes `binding_generation` from the route instead of the record;
+- a failed read becomes `Changed` instead of `Unavailable`.
+
+**Enforced upstream (expected to survive; record them as such).** `live_route` skipping the receipt's operation or request digest, the record's existence, or the record's digest. `Objects::read()`'s `valid_slot` rejects every document in which these differ, on a slot that holds. Run each of these mutants anyway and record its result, naming `valid_slot` as the reason. If one is killed, report the test that kills it.
 
 Use one exact text replacement per mutant: apply it, run, restore and hash-check. List every mutant with its result.
 
