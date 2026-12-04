@@ -330,6 +330,8 @@ fn lock(file: &File, exclusive: bool) -> Evidence<()> {
         match result {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                #[cfg(test)]
+                tests::waiting_for_lock();
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(std::fs::TryLockError::WouldBlock) => return Err(Unknown::Changed),
