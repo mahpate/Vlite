@@ -142,10 +142,7 @@ partial byte-only or inode-only remainders stay charged. Removed IDs refuse
   `2 * MAX_LEDGER_BYTES = 2 MiB`, in addition to its other required allowances.
   This is a requirement on the capacity-file generator, not an automatic
   adjustment of the supplied budget.
-- **F11 / open C2 (S2) item:** a crashed attempt's outstanding remainder and
-  leftover `ledger.json.*.tmp` files stay charged by design. Temporary files
-  remain in U and are never deleted here. C2 decides their reclamation policy;
-  neither process exit nor record compaction authorizes file reclamation.
+- **F11 / decided (S2 agent decision 27):** a crashed attempt's outstanding remainder and leftover `ledger.json.*.tmp` files stay charged; temporary files remain in U and are never deleted. C2 reclaims none of them (24(j)); the operator replaces the volume, on ACA a new replica. See `dd009-s2-image.md`, 'C1″ F3, F10 and F11'.
 
 ### Red-first evidence
 
