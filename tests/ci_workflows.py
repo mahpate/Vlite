@@ -168,9 +168,9 @@ class Policy(unittest.TestCase):
 
     def test_rust_caches_are_isolated_and_fork_writes_disabled(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(text.count("Swatinem/rust-cache@"), 9)
+        self.assertEqual(text.count("Swatinem/rust-cache@"), 11)
         # Pull requests never write a cache; the sharded Windows job lets only its first bucket write.
-        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 8)
+        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 10)
         self.assertEqual(
             text.count("save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 1 }}"), 1
         )
@@ -596,6 +596,46 @@ class Policy(unittest.TestCase):
         self.assertIn('if [ "$code" -eq 0 ] && [ "${passed:-0}" -eq "${#lib_tests[@]}" ] && [ "$cleaned" = true ];'
                       ' then\n', run)
         self.assertIn('log="$logs/lib.log"\n', run)
+
+    def test_each_prerequisite_kind_runs_its_w1b_cases_in_the_job_w1b_names(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = text.split("\njobs:\n", 1)[1]
+        names = re.findall(r"^  ([a-z0-9-]+):$", jobs, re.M)
+        w1b = json.loads((ROOT / "src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json").read_bytes())
+        ready = [entry for entry in w1b["capabilities"]
+                 if entry["required_cases"] != [{"case": "synthetic_placeholder", "target": "lib"}]]
+        self.assertEqual([entry["kind"] for entry in ready], ["s3-b2", "cr-s4-1"])
+        runner = "python deploy/azure-container-apps/ha/s8-required-cases.py"
+        self.assertEqual(text.count(runner), len(ready))
+        required = re.search(r"needs: \[(.*?)\]", text.split("\n  required:\n", 1)[1]).group(1).split(", ")
+        for entry in ready:
+            kind, name = entry["kind"], entry["job_name"]
+            with self.subTest(kind=kind):
+                self.assertEqual(names.count(name), 1)
+                self.assertIn(name, required)
+                job = re.split(r"\n  [a-z0-9-]+:\n", jobs.split(f"\n  {name}:\n", 1)[1], maxsplit=1)[0]
+                job = job.split("\n\n", 1)[0]  # not the next job's leading comment
+                # Ordinary full-matrix routing, on Linux, and the job's name is W1b's: no `name:` replaces it.
+                self.assertTrue(job.startswith("    needs: changes\n    if: needs.changes.outputs.full == 'true'\n"
+                                               "    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n"), job[:200])
+                self.assertNotRegex(job, r"\n    name:")
+                steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
+                cache = steps["uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2"]
+                self.assertIn("          shared-key: ha-prerequisites\n", cache)
+                self.assertTrue(steps["uses: actions/setup-python@v6"].endswith('\n          python-version: "3.11"'))
+                summary = f"$RUNNER_TEMP/{name}-result.json"
+                self.assertEqual(steps[f"name: Run the {kind} required cases that W1b names"].rstrip("\n"),
+                                 f"name: Run the {kind} required cases that W1b names\n"
+                                 f'        run: {runner} --kind {kind} --summary "{summary}"')
+                # Libtest by exact path through the runner only: no Nextest and no other cargo test here.
+                self.assertNotIn("nextest", job)
+                self.assertNotIn("cargo ", job)
+                # Only a successful run is retained, and it must have written its summary.
+                upload = steps["uses: actions/upload-artifact@v4"]
+                self.assertIn("        if: success()\n", upload)
+                self.assertIn(f"          name: {name}-result\n", upload)
+                self.assertIn(f"          path: ${{{{ runner.temp }}}}/{name}-result.json\n", upload)
+                self.assertIn("          if-no-files-found: error", upload)
 
 
 class MutantsWorkflow(unittest.TestCase):
