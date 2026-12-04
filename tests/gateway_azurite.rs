@@ -238,8 +238,9 @@ fn call(address: &str, method: &str, path: &str, body: &str, headers: &[(&str, &
     try_call(address, method, path, body, headers).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// Like `call`, but a connection that fails or closes without a response
-/// head is an error instead of a panic (a killed replica).
+/// Like `call`, but a connection that fails or closes before a complete
+/// response (its head, and a body of the declared length or through the final
+/// chunk) is an error instead of a panic (a killed replica).
 fn try_call(
     address: &str,
     method: &str,
@@ -273,11 +274,22 @@ fn try_call(
         .ok_or_else(|| format!("no response head: {response:?}"))?;
     let head = String::from_utf8(response[..split].to_vec()).unwrap();
     let mut payload = response[split + 4..].to_vec();
-    if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
+    let lower = head.to_ascii_lowercase();
+    if lower.contains("transfer-encoding: chunked") {
+        if !payload.ends_with(b"0\r\n\r\n") {
+            return Err(format!("truncated chunked body after: {head}"));
+        }
         payload = dechunk(&payload);
+    } else if let Some(length) = lower
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        && payload.len() < length
+    {
+        return Err(format!(
+            "truncated body, {} of {length} bytes, after: {head}",
+            payload.len()
+        ));
     }
     Ok(Reply {
         status: head.split_whitespace().nth(1).unwrap().parse().unwrap(),
