@@ -318,6 +318,33 @@ fn evidence_read_requires_exact_returned_version_hash_length_and_bounded_name() 
 }
 
 #[test]
+fn oversize_product_refuses_capacity_but_oversize_evidence_is_changed() {
+    let world = VectorWorld::new();
+    let evidence = Evidence {
+        pair: &world.evidence_pair,
+    };
+    let reference = world.publish(b"{}");
+    let product = Memory::default();
+    product.set_raw("stage.json", &vec![b' '; MAX_BYTES as usize + 1]);
+    assert!(matches!(
+        compare_product(&product, "stage.json", &evidence, &reference),
+        Err(no_readers::Outcome::Refused {
+            code: no_readers::Code::Capacity,
+            ..
+        })
+    ));
+    let mut tight = reference.clone();
+    tight.byte_length = 1;
+    assert!(matches!(
+        evidence.read(&tight, 1),
+        Err(no_readers::Outcome::Pending {
+            category: no_readers::Category::Changed,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn raw_operation_requires_a_real_retained_type_and_name() {
     let lab = Landed::new();
     let owned = lab.claim("suffix").unwrap();

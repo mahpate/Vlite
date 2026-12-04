@@ -172,7 +172,10 @@ fn evidence_error(error: StoreError) -> no_readers::Outcome {
         StoreError::Unknown(_) | StoreError::Failed(_) => {
             unreadable("retained evidence is unreadable")
         }
-        StoreError::TooLarge => changed("retained evidence exceeds its byte budget"),
+        StoreError::TooLarge => no_readers::Outcome::Refused {
+            code: no_readers::Code::Capacity,
+            reason: "retained evidence exceeds its byte budget".into(),
+        },
     }
 }
 
@@ -197,7 +200,14 @@ fn read_artifact(
     {
         return Err(changed("invalid or unbounded C4 artifact reference"));
     }
-    let blob = store.get(&reference.name, max).map_err(evidence_error)?;
+    let blob = store
+        .get(&reference.name, max)
+        .map_err(|error| match error {
+            // Its reference's length is within max, so an object over max no
+            // longer matches its reference, as with a digest mismatch.
+            StoreError::TooLarge => changed("C4 evidence exceeds its reference's byte length"),
+            other => evidence_error(other),
+        })?;
     if blob.etag != reference.retention_revision {
         return Err(changed("C4 evidence retention revision changed"));
     }
