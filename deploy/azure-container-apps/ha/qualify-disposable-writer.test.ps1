@@ -3026,8 +3026,12 @@ try {
     }
     # h-wiring: phase 2's log and evidence senders and its clock, offline. The suite replaced the live senders'
     # factory, so a case that forgot these refuses instead of reaching Azure. The log fake answers the preflight's
-    # pinned query with the table's columns (or LogStatus), and records each URL with how many ARM requests preceded
-    # it; nothing reads or writes the evidence container yet. Sleep advances the clock and is recorded, never slept.
+    # pinned query with the table's columns (or LogStatus), and the binding step's query with BindingLines as that
+    # execution's rows; it records each URL with how many ARM requests preceded it. The evidence fake is the evidence
+    # container in memory: create-only PUTs, exact GETs (Tamper may change a GET's bytes, given the URL's GET count),
+    # 404 BlobNotFound for an absent name, and Ready's scripted answers (a map's Status and Code, or a string the
+    # sender throws) to the readiness GETs first. The clock is the real one plus every second slept, since the ledger's
+    # times are real; Sleep records each wait with how many ARM requests preceded it, and never sleeps.
     $hwColumns = @(@('TenantId', 'string'), @('TimeGenerated', 'datetime'), @('ContainerAppName', 'string'), @('ContainerGroupName', 'string'),
         @('JobName', 'string'), @('ContainerName', 'string'), @('Log', 'string'), @('RevisionName', 'string'), @('Stream', 'string'),
         @('Type', 'string'), @('_ResourceId', 'string'))
@@ -3037,23 +3041,82 @@ try {
     $hwPreflightPaths = @("$environmentId`?api-version=2024-03-01", "$environmentId/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview",
         "$($originals[6].id)?api-version=2023-09-01")
     $hwRefusal = '(?-i)\A' + [regex]::Escape("s8_log_refused: the run actor cannot query the environment's Log Analytics workspace; phase 2 does not start (no grant is ever created for it)") + '\z'
+    # campaign-binding's four lines for this run, as S5's verb prints them (s8-c4-evidence.test.ps1 pins the format):
+    # the archive in the run's account, the identity's installation, scope and tenant, a synthetic lineage, and the
+    # three seed objects under the authority prefix's seed-origins.
+    $hwTenant = $manifest.identity.tenantId
+    $hwAccount = "vhas8$runId"
+    function New-HwTss([string]$Container, [string]$Prefix) {
+        @{ account = $hwAccount; container = $Container; endpoint = "https://$hwAccount.blob.core.windows.net"; prefix = $Prefix; resolver_id = 'vlite.trusted-store/1' }
+    }
+    function New-HwObjectLine([string]$Marker, [string]$Leaf, [string]$Text, [string]$Name = "seed/seed-origins/v1/$hwTenant/$Leaf") {
+        $bytes = $utf8.GetBytes($Text)
+        return "$Marker " + (ConvertTo-VLiteS8C4Canonical @{ schema = $Marker; tenant_id = $hwTenant; name = $Name; etag = '"0x8DD0000000000B01"'
+            raw_sha256 = (Get-VLiteS8Sha256 $bytes); byte_length = [long]$bytes.Length; bytes_base64 = [Convert]::ToBase64String($bytes) })
+    }
+    $hwScope = @{ authority = (New-HwTss 's8-authority' 'seed/'); installation_id = $manifest.identity.installationId; lineage = '5e1f0c2a9b7d3e64'
+        operations = (New-HwTss 's8-control' 'control/tenant-operations/'); scope_id = $manifest.identity.scopeId; tenant_id = $hwTenant }
+    $hwBindingLines = @(('vlite.dd009-product-binding/1 ' + (ConvertTo-VLiteS8C4Canonical @{ schema = 'vlite.dd009-product-binding/1'; scope = $hwScope
+                archive = (New-HwTss 's8-data' 'seed/'); archive_target_digest = @{ protocol = 'vlite.archive-target-sha256/1'
+                    value = (Get-VLiteS8Sha256 $utf8.GetBytes('fixture archive target')) } })),
+        (New-HwObjectLine 'vlite.dd009-seed-authorization/1' 'no-readers-authorization.json' '{"fixture":"no-readers-authorization"}'),
+        (New-HwObjectLine 'vlite.dd009-seed-intent/1' 'seed-intent.json' '{"fixture":"seed-intent"}'),
+        (New-HwObjectLine 'vlite.dd009-seed-receipt/1' 'seed-receipt.json' '{"fixture":"seed-receipt"}'))
+    $hwReadyName = 'objects/' + ('0' * 64)
     function New-HwWorld($Arm) {
         $state = @{ Arm = $Arm; LogUrls = [Collections.Generic.List[string]]::new(); LogAt = [Collections.Generic.List[int]]::new(); LogStatus = 200
-            Evidence = [Collections.Generic.List[string]]::new(); Sleeps = [Collections.Generic.List[object]]::new(); Now = [DateTime]::UtcNow }
+            BindingLines = $hwBindingLines; Evidence = [Collections.Generic.List[string]]::new(); EvidenceAt = [Collections.Generic.List[int]]::new()
+            Blobs = [Collections.Hashtable]::new([StringComparer]::Ordinal); Gets = [Collections.Hashtable]::new([StringComparer]::Ordinal); Serial = 0
+            Ready = [Collections.Generic.Queue[object]]::new(); Tamper = $null
+            Sleeps = [Collections.Generic.List[object]]::new(); SleepAt = [Collections.Generic.List[int]]::new(); Offset = 0 }
         $schema = $hwSchema
+        $access = $hwAccessUrl
+        $environment = $environmentId.ToLowerInvariant()
+        $readyName = $hwReadyName
+        $columns = '[{"name":"TimeGenerated","type":"datetime"},{"name":"JobName","type":"string"},{"name":"ContainerGroupName","type":"string"},' +
+            '{"name":"Log","type":"string"},{"name":"_ResourceId","type":"string"},{"name":"IngestedTime","type":"datetime"}]'
+        $text = ${function:ConvertTo-VLiteS8JsonString}
         $log = {
             param([string]$Url)
             $state.LogUrls.Add($Url)
             $state.LogAt.Add($state.Arm.Requests.Count)
-            return @{ StatusCode = $state.LogStatus; Body = [byte[]]$schema.Clone() }
+            if ($Url -ceq $access) { return @{ StatusCode = $state.LogStatus; Body = [byte[]]$schema.Clone() } }
+            # A step's read: that execution's replica prints the lines.
+            $query = [Uri]::UnescapeDataString($Url.Substring($Url.IndexOf('?query=') + 7, $Url.IndexOf('&timespan=') - $Url.IndexOf('?query=') - 7))
+            $job = [regex]::Match($query, "JobName == '([^']+)'").Groups[1].Value
+            $execution = [regex]::Match($query, "ContainerGroupName startswith_cs '([^']+)-'").Groups[1].Value
+            $rows = @(foreach ($line in @($state.BindingLines)) {
+                '[' + (@(foreach ($cell in @('2026-12-04T10:00:05.1000000Z', $job, "$execution-q7k2m", $line, $environment, '2026-12-04T10:01:05.1000000Z')) { & $text $cell }) -join ',') + ']'
+            })
+            return @{ StatusCode = 200; Body = $utf8.GetBytes('{"tables":[{"name":"PrimaryResult","columns":' + $columns + ',"rows":[' + ($rows -join ',') + ']}]}') }
         }.GetNewClosure()
         $evidence = {
             param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
             $state.Evidence.Add("$Method $Url")
-            throw 'fixture: no evidence request in this slice'
+            $state.EvidenceAt.Add($state.Arm.Requests.Count)
+            $fail = { param([int]$Status, [string]$Code) @{ StatusCode = $Status; Headers = @{ 'x-ms-error-code' = $Code }; Body = [byte[]]::new(0) } }
+            if ($Method -ceq 'GET' -and $Url.EndsWith("/$readyName", [StringComparison]::Ordinal) -and $state.Ready.Count -gt 0) {
+                $next = $state.Ready.Dequeue()
+                if ($next -is [string]) { throw $next }
+                return (& $fail $next.Status $next.Code)
+            }
+            if ($Method -ceq 'PUT') {
+                if ($Headers['If-None-Match'] -cne '*') { throw 'fixture evidence container: a PUT that is not create-only' }
+                if ($state.Blobs.ContainsKey($Url)) { return (& $fail 409 'BlobAlreadyExists') }
+                $state.Serial = $state.Serial + 1
+                $etag = '"0x8DD' + $state.Serial.ToString('X11') + '"'
+                $state.Blobs[$Url] = @{ Bytes = [byte[]]$Body.Clone(); ETag = $etag; ContentType = $Headers['Content-Type'] }
+                return @{ StatusCode = 201; Headers = @{ ETag = $etag }; Body = [byte[]]::new(0) }
+            }
+            if (-not $state.Blobs.ContainsKey($Url)) { return (& $fail 404 'BlobNotFound') }
+            $state.Gets[$Url] = 1 + [int]$state.Gets[$Url]
+            $blob = $state.Blobs[$Url]
+            $bytes = [byte[]]$blob.Bytes.Clone()
+            if ($null -ne $state.Tamper) { $bytes = [byte[]](& $state.Tamper $Url $bytes $state.Gets[$Url]) }
+            return @{ StatusCode = 200; Headers = @{ ETag = $blob.ETag; 'Content-Type' = $blob.ContentType }; Body = $bytes }
         }.GetNewClosure()
-        $clock = { $state.Now }.GetNewClosure()
-        $sleep = { param($Seconds) $state.Sleeps.Add($Seconds); $state.Now = $state.Now.AddSeconds($Seconds) }.GetNewClosure()
+        $clock = { [DateTime]::UtcNow.AddSeconds($state.Offset) }.GetNewClosure()
+        $sleep = { param($Seconds) $state.Sleeps.Add($Seconds); $state.SleepAt.Add($state.Arm.Requests.Count); $state.Offset = $state.Offset + $Seconds }.GetNewClosure()
         return @{ State = $state; Seams = @{ Senders = { @{ Log = $log; Evidence = $evidence } }.GetNewClosure(); Clock = $clock; Sleep = $sleep } }
     }
     $e3Arm = New-VLiteS8FakeArm
@@ -3121,16 +3184,24 @@ try {
     $e3KeygenAt = @{}
     $e3Keygen = { param([string]$Tool, [string[]]$Arguments) $e3KeygenAt.requests = $e3Arm.Requests.Count; & $d3Runner $Tool $Arguments }
     $e3World = New-HwWorld $e3Arm
+    # h-wiring D2: the run actor's grant on the evidence container takes effect after a 403 and a GET whose body passed
+    # its deadline (ruling 5), each polled again 15 s later.
+    $e3World.State.Ready.Enqueue(@{ Status = 403; Code = 'AuthorizationPermissionMismatch' })
+    $e3World.State.Ready.Enqueue('s8_evidence_refused: deadline')
     $e3Seams = $e3World.Seams
     $e3Two = Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $e3Transport -LedgerPath $e3LedgerTwo `
         -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen -ActorProbe $runActorProbe @e3Seams -AllowNoProducerPolicy
     Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
-    $e3Apps = @($appId.w0, $appId.gw, $jobId)
+    $e3SeedJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-seed"
+    $e3BindingJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-binding"
+    $e3Apps = @($appId.w0, $appId.gw, $jobId, $e3SeedJob, $e3BindingJob)
     $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
     Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
-        (@($e3Two.ledger | Select-Object -Last 3 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, then w0, gw, drv)'
-    Assert (@($e3Two.ledger | Where-Object { $_.result -cne 'Confirmed' }).Count -eq 0 -and (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+        (@($e3Two.ledger | Select-Object -Last 5 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, then the seed and binding step jobs)'
+    Assert (@($e3Two.ledger | Where-Object { $_.resourceId -cnotin @($e3SeedJob, $e3BindingJob) -and $_.result -cne 'Confirmed' }).Count -eq 0 -and
+        @($e3Two.ledger | Where-Object { $_.resourceId -cin @($e3SeedJob, $e3BindingJob) -and ($_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' -or $_.executionStatus -cne 'Succeeded') }).Count -eq 0 -and
+        (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed, a step job not deleted after its Succeeded execution, or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
     # h-wiring step 2: the LA preflight ran after the start check and the run-actor check, right before the quota
     # read and before any write: three exact GETs, then one pinned query of the input workspace.
     $hwRun = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
@@ -3138,7 +3209,7 @@ try {
     Assert ($hwUsages -ge 3 -and (@($hwRun[($hwUsages - 3)..($hwUsages - 1)] | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq
         (@($hwPreflightPaths | ForEach-Object { "GET $_" }) -join "`n") -and @($hwRun | Where-Object { $_.path -clike '*diagnosticSettings*' }).Count -eq 1 -and
         @($hwRun[0..($hwUsages - 1)] | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The preflight is not three exact GETs right before the quota read, with nothing written before it'
-    Assert ($e3World.State.LogUrls.Count -eq 1 -and $e3World.State.LogUrls[0] -ceq $hwAccessUrl -and $e3World.State.LogAt[0] -eq $e3OneRequests.Count + $hwUsages) 'The preflight did not query the input workspace once, between its reads and the quota read'
+    Assert ($e3World.State.LogUrls[0] -ceq $hwAccessUrl -and $e3World.State.LogAt[0] -eq $e3OneRequests.Count + $hwUsages) 'The preflight did not query the input workspace first, between its reads and the quota read'
     # D1: the phase-2 result records the buffered preflight by its requests, statuses, hashes and deciding fields only;
     # its bytes have no retention revision until the evidence container holds them.
     $hwRecord = $e3Two.preflight
@@ -3150,14 +3221,87 @@ try {
         (ConvertTo-VLiteS8Canonical $hwRecord.reads[2].decidingFields) -ceq ('{"customerId":"' + $manifest.logWorkspaceCustomerId + '","id":"' + ($originals[6].id -replace '/resourceGroups/', '/resourcegroups/') + '"}')) "The preflight decided on other fields: $(ConvertTo-VLiteS8Canonical $hwRecord)"
     Assert ((ConvertTo-VLiteS8Canonical $hwRecord.queryAccess) -ceq ('{"attempts":1,"querySha256":"' + (Get-VLiteS8Sha256 $utf8.GetBytes('ContainerAppConsoleLogs | take 0')) +
         '","responseSha256":"' + (Get-VLiteS8Sha256 $hwSchema) + '","status":200}')) "The query's record is not its text's and its response's SHA-256s: $(ConvertTo-VLiteS8Canonical $hwRecord.queryAccess)"
-    Assert ($e3World.State.Evidence.Count -eq 0 -and $script:LivePhaseTwoSenders -eq 0) 'Phase 2 reached the evidence container, or built a live sender, in this slice'
+    # h-wiring steps 4 to 6. D2: after the apps and before the seed, GETs of the evidence container's reserved name: the
+    # 403 and the late body each polled again 15 s later, then the 404.
+    $hwUrl = "https://$hwAccount.blob.core.windows.net/s8-evidence/"
+    $hwEvidence = @($e3World.State.Evidence)
+    $hwPaths = [string[]]@($e3Arm.Requests | ForEach-Object { $_.path })
+    $hwSeedFirst = [array]::IndexOf($hwPaths, "$e3SeedJob`?api-version=2024-03-01")
+    Assert ($hwSeedFirst -gt 0 -and $e3Arm.Requests[$hwSeedFirst - 1].path -clike "$jobId[?]*" -and
+        (ConvertTo-VLiteS8Canonical $e3Two.evidenceReady) -ceq '{"answers":["403","none","404"],"polls":3,"waits":[15,15]}' -and
+        ($hwEvidence[0..2] -join ',') -ceq ((@("GET $hwUrl$hwReadyName") * 3) -join ',')) "D2: the readiness probe is not three GETs of the reserved name, polled after a 403 and a late body: $(ConvertTo-VLiteS8Canonical $e3Two.evidenceReady)"
+    # D1: then the preflight's five buffered objects, in order: each published, read back by the publisher, then read as
+    # packet B reads it, its SHA-256 the one the result recorded at the preflight.
+    $hwRefs = @($e3Two.preflightEvidence.reads) + @($e3Two.preflightEvidence.query, $e3Two.preflightEvidence.response)
+    $hwHashes = @($hwRecord.reads | ForEach-Object { $_.responseSha256 }) + @($hwRecord.queryAccess.querySha256, $hwRecord.queryAccess.responseSha256)
+    Assert ((Get-VLiteS8SortedKeys $e3Two.preflightEvidence) -ceq 'query,reads,response' -and $hwRefs.Count -eq 5 -and
+        (@($hwRefs | ForEach-Object { $_.raw_sha256 }) -join ',') -ceq ($hwHashes -join ',') -and
+        (@($hwRefs | ForEach-Object { $_.media_type }) -join ',') -ceq 'application/json,application/json,application/json,text/plain,application/json' -and
+        @($hwRefs | Where-Object { $_.name -cne "objects/$($_.raw_sha256)" -or $_.retention_revision -cne $e3World.State.Blobs["$hwUrl$($_.name)"].ETag }).Count -eq 0) "D1: the preflight's references are not its five objects as the result recorded them: $(ConvertTo-VLiteS8Canonical $e3Two.preflightEvidence)"
+    Assert ((Get-VLiteS8Sha256 $e3World.State.Blobs["$hwUrl$($hwRefs[3].name)"].Bytes) -ceq (Get-VLiteS8Sha256 $utf8.GetBytes('ContainerAppConsoleLogs | take 0')) -and
+        (Get-VLiteS8Sha256 $e3World.State.Blobs["$hwUrl$($hwRefs[4].name)"].Bytes) -ceq (Get-VLiteS8Sha256 $hwSchema) -and
+        ($hwEvidence[3..17] -join "`n") -ceq (@(foreach ($ref in $hwRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
+        @($e3World.State.EvidenceAt[0..17] | Where-Object { $_ -ne $hwSeedFirst }).Count -eq 0) 'D1: the buffered objects were not published, read back and read again, in order, between the apps and the seed'
+    # D2: drv's grants' floor, from the last drv grant's ledgered confirmation, slept before the seed job's first request.
+    $hwParse = { param($Text) [DateTime]::ParseExact($Text, "yyyy-MM-dd'T'HH':'mm':'ss.fffffff'Z'", [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal) }
+    $hwDrvGrants = @($e3Two.plan.grants | Where-Object { $_.assigneeRole -ceq 'drv' } | ForEach-Object { $_.id })
+    $hwDrvTimes = @($e3Two.ledger | Where-Object { $_.resourceId -cin $hwDrvGrants } |
+        ForEach-Object { [DateTimeOffset]::Parse($_.endedAtUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } | Sort-Object)
+    $hwFloor = $e3Two.drvGrants
+    Assert ((Get-VLiteS8SortedKeys $hwFloor) -ceq 'lastGrantConfirmedAtUtc,notBeforeUtc,startedAtUtc,waits' -and $hwDrvGrants.Count -eq 5 -and $hwDrvTimes.Count -eq 5 -and
+        (& $hwParse $hwFloor.lastGrantConfirmedAtUtc) -eq $hwDrvTimes[-1] -and ((& $hwParse $hwFloor.notBeforeUtc) - $hwDrvTimes[-1]).TotalSeconds -eq 600 -and
+        (& $hwParse $hwFloor.startedAtUtc) -ge (& $hwParse $hwFloor.notBeforeUtc) -and @($hwFloor.waits).Count -eq 1 -and $hwFloor.waits[0] -gt 0 -and $hwFloor.waits[0] -le 600) "D2: the seed did not wait for 600 s after drv's last grant: $(ConvertTo-VLiteS8Canonical $hwFloor)"
+    Assert ((@($e3World.State.Sleeps) -join ',') -ceq "15,15,$($hwFloor.waits[0])" -and $e3World.State.SleepAt[2] -eq $hwSeedFirst) 'D2: the floor was not slept just before the seed job''s first request'
+    # D3: the seed ran seed-publish with the run identity and its derived seed ID, ended Succeeded, and nothing read its
+    # output: its result has none and no query named its job.
+    $hwSeedValues = [ordered]@{ installation = $manifest.identity.installationId; scope = $manifest.identity.scopeId; seed = (Get-VLiteS8SeedId $runId); tenant = $hwTenant }
+    $hwSeedPut = ConvertFrom-VLiteS8Json @($e3Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$e3SeedJob[?]*" })[0].body
+    Assert ($e3Two.seed.status -ceq 'Succeeded' -and $e3Two.seed.job -ceq $e3SeedJob -and -not $e3Two.seed.Contains('output') -and
+        (ConvertTo-VLiteS8Canonical $e3Two.seed.values) -ceq (ConvertTo-VLiteS8Canonical $hwSeedValues) -and
+        (@($hwSeedPut.properties.template.containers[0].args) -join ' ') -ceq ("authority seed-publish --target-file /run/vlite/archive-target.json --installation-id $($hwSeedValues.installation) " +
+            "--scope-id $($hwSeedValues.scope) --archive-policy-file /run/vlite/archive-policy.json --staging-dir /data --seed-id $($hwSeedValues.seed) --dimensions 8 " +
+            "--tenant-id $hwTenant --approve-no-readers absent-v1")) "D3: the seed step did not run seed-publish with the run identity, or kept an output: $(ConvertTo-VLiteS8Canonical $e3Two.seed)"
+    Assert (@($e3World.State.LogUrls | Where-Object { $_.Contains("vha-s8-$runId-drv-seed") }).Count -eq 0) 'D3: the seed step''s output was queried'
+    # The binding ran campaign-binding over the gateway's control object, after the seed; its four lines were read after
+    # its job's delete from that execution's replicas in the run's workspace, retained, and parsed as C4's product half.
+    $hwControlObject = $e3Two.plan.documents['gateway-config'].json.control_state.object
+    $hwBindingPut = ConvertFrom-VLiteS8Json @($e3Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$e3BindingJob[?]*" })[0].body
+    $hwBindingDelete = @(for ($index = 0; $index -lt $e3Arm.Requests.Count; $index++) { if ($e3Arm.Requests[$index].method -ceq 'DELETE' -and $e3Arm.Requests[$index].path -clike "$e3BindingJob[?]*") { $index } })
+    $hwBindingRead = Get-VLiteS8LogUrl $manifest.logWorkspaceCustomerId (Get-VLiteS8LogQuery "vha-s8-$runId-drv-binding" $e3Two.binding.execution $script:VLiteS8BindingMarkers) 'PT1H'
+    $hwBindingRead = $hwBindingRead.Substring(0, $hwBindingRead.IndexOf('&timespan=') + 10)
+    Assert ($e3Two.binding.status -ceq 'Succeeded' -and $hwBindingDelete.Count -eq 1 -and $hwBindingDelete[0] -gt $hwSeedFirst -and
+        (ConvertTo-VLiteS8Canonical $e3Two.binding.values) -ceq (ConvertTo-VLiteS8Canonical ([ordered]@{ object = $hwControlObject; tenant = $hwTenant })) -and
+        (@($hwBindingPut.properties.template.containers[0].args) -join ' ') -ceq ("tenant-deployment campaign-binding --tenant $hwTenant --authority-target-file /run/vlite/archive-target.json " +
+            "--target-file /run/vlite/control-target.json --object $hwControlObject --admin-dir /admin")) "The binding step did not run campaign-binding over the gateway's control object: $(ConvertTo-VLiteS8Canonical $e3Two.binding.values)"
+    Assert ($e3Two.binding.output.status -ceq 'Found' -and $e3Two.binding.output.attempts -eq 1 -and (@($e3Two.binding.output.lines.Keys) -join ',') -ceq ($script:VLiteS8BindingMarkers -join ',') -and
+        (@($e3Two.binding.output.lines.Values) -join "`n") -ceq ($hwBindingLines -join "`n") -and $e3World.State.LogUrls.Count -eq 2 -and
+        $e3World.State.LogUrls[1].StartsWith($hwBindingRead, [StringComparison]::Ordinal) -and $e3World.State.LogAt[1] -gt $hwBindingDelete[0]) 'The binding''s four lines were not read once, after its job''s delete, from its execution in the run''s workspace'
+    $hwRetained = @($e3Two.binding.output.query, $e3Two.binding.output.response)
+    Assert (($hwEvidence[18..21] -join "`n") -ceq (@(foreach ($ref in $hwRetained) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and $hwEvidence.Count -eq 22 -and
+        @($hwRetained | Where-Object { $_.retention_revision -cne $e3World.State.Blobs["$hwUrl$($_.name)"].ETag }).Count -eq 0 -and
+        @($e3World.State.EvidenceAt[18..21] | Where-Object { $_ -le $hwBindingDelete[0] }).Count -eq 0) 'The binding read''s query and response were not retained create-only in the evidence container, after the read'
+    Assert ($e3Two.product.scope.tenant_id -ceq $hwTenant -and $e3Two.product.scope.scope_id -ceq $manifest.identity.scopeId -and $e3Two.product.archive.account -ceq $hwAccount -and
+        $utf8.GetString($e3Two.product.seed_authorization.bytes) -ceq '{"fixture":"no-readers-authorization"}' -and
+        $utf8.GetString($e3Two.product.seed_receipt.bytes) -ceq '{"fixture":"seed-receipt"}') "The binding's lines were not parsed as C4's product half: $(ConvertTo-VLiteS8Canonical $e3Two.product.scope)"
+    Assert ($script:LivePhaseTwoSenders -eq 0) 'Phase 2 built a live sender'
     $e3Cleanup = Copy-Doc $cleanup
     $e3Cleanup.planSha256 = $e3Two.plan.planSha256
     Remove-VLiteS8Run $e3Two.plan $e3Two.ledger $e3Two.baseline $e3Transport $e3Cleanup (New-VLiteS8LedgerWriter $e3LedgerTwo)
     $e3Post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $e3Transport -LedgerPath $e3LedgerTwo -BaselinePath $e3Paths.BaselinePath
     Assert ($e3Post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $e3Post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 2 did not clean up to 7/0/1/0: $($e3Post.reasons -join '; ')"
     $e3TwoRequests = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
-    Assert (((ConvertTo-E3Lines $e3TwoRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3TwoCommands) -join "`n")) "Phase 2's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3TwoRequests) -join "`n")"
+    # A step's execution exists only at run time: the command list's <execution> is that step's.
+    $hwExecution = @{ "vha-s8-$runId-drv-seed" = $e3Two.seed.execution; "vha-s8-$runId-drv-binding" = $e3Two.binding.execution }
+    $hwFilled = @($e3TwoCommands | ForEach-Object {
+        $filled = @{ method = $_.method; path = $_.path; purpose = $_.purpose; retry = $_.retry }
+        if ($_.Contains('url')) { $filled.url = $_.url }
+        if ($filled.path -is [string] -and $filled.path.Contains('<execution>')) {
+            $filled.path = $filled.path.Replace('<execution>', $hwExecution[[regex]::Match($filled.path, '/jobs/([^/?]+)/').Groups[1].Value])
+        }
+        $filled
+    })
+    Assert (((ConvertTo-E3Lines $e3TwoRequests) -join "`n") -ceq ((ConvertTo-E3Lines $hwFilled) -join "`n")) "Phase 2's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3TwoRequests) -join "`n")"
     # h-wiring: the planned preflight sits between the start check and the quota read: its three GETs, the query API's
     # token on the S8 subscription, then its one query, which is the URL the run sent.
     $hwPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'preflight' })
@@ -3165,13 +3309,49 @@ try {
         @($hwPreflightPaths | ForEach-Object { "GET $_" }) + @("RUN az account get-access-token --subscription $subscription --resource https://api.loganalytics.io --query accessToken --output tsv --only-show-errors",
             "GET $hwAccessUrl")) -join "`n") -and $e3TwoCommands[[array]::IndexOf($e3TwoCommands, $hwPlanned[0]) - 1].step -ceq 'start' -and
         $e3TwoCommands[[array]::IndexOf($e3TwoCommands, $hwPlanned[-1]) + 1].step -ceq 'capacity') 'The planned preflight is not its GETs, the query API''s token and its one query, between the start check and the quota read'
-    Assert ((@($e3TwoCommands | Where-Object { $_.Contains('url') } | ForEach-Object { $_.url }) -join "`n") -ceq ($e3World.State.LogUrls -join "`n")) 'Phase 2 queried other than its command list''s URLs'
-    # Cleanup deletes dependents before parents and, within a rank, in ledger order, on both editions.
+    # The data-plane requests are the command list's URLs: the preflight's query, then the binding's by its template with
+    # its execution and timespan filled in; and the evidence container's, an object named by its bytes' SHA-256, a GET
+    # that a poll or a second read repeats compared as one.
+    $hwTimespan = '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}%3A[0-9]{2}%3A[0-9]{2}Z%2F[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}%3A[0-9]{2}%3A[0-9]{2}Z'
+    $hwLogPlanned = @($e3TwoCommands | Where-Object { $_.Contains('url') -and $_.url.StartsWith('https://api.loganalytics.io/', [StringComparison]::Ordinal) })
+    Assert ($hwLogPlanned.Count -eq 2 -and $hwLogPlanned[0].url -ceq $e3World.State.LogUrls[0] -and $e3World.State.LogUrls.Count -eq 2 -and
+        $e3World.State.LogUrls[1] -cmatch ('\A' + [regex]::Escape($hwLogPlanned[1].url).Replace('<execution>', $e3Two.binding.execution).Replace('<timespan>', $hwTimespan) + '\z')) 'Phase 2 queried other than its command list''s URLs'
+    $hwCollapse = {
+        param([string[]]$Lines)
+        $kept = [Collections.Generic.List[string]]::new()
+        foreach ($line in $Lines) { if (-not ($line.StartsWith('GET ', [StringComparison]::Ordinal) -and $kept.Count -and $kept[$kept.Count - 1] -ceq $line)) { $kept.Add($line) } }
+        return ,$kept.ToArray()
+    }
+    $hwEvidencePlanned = @($e3TwoCommands | Where-Object { $_.Contains('url') -and $_.url.StartsWith($hwUrl, [StringComparison]::Ordinal) } | ForEach-Object { "$($_.method) $($_.url)" })
+    $hwEvidenceSent = @($hwEvidence | ForEach-Object { $_ -creplace '/objects/(?!0{64}\z)[0-9a-f]{64}\z', '/objects/<raw-sha256>' })
+    Assert (((& $hwCollapse $hwEvidencePlanned) -join "`n") -ceq ((& $hwCollapse $hwEvidenceSent) -join "`n")) "Phase 2's evidence requests differ from its command list:`n$($hwEvidenceSent -join "`n")"
+    # The command list says when each bounded wait ends: the readiness probe's 40 GETs, the drv grants' floor before the
+    # seed job's first request, and the binding read's polls.
+    $hwReadyPlanned = @($e3TwoCommands | Where-Object { $_.purpose -ceq 'ready' })
+    $hwSeedPlanned = @($e3TwoCommands | Where-Object { $_.Contains('path') -and $_.path -clike "$e3SeedJob[?]*" })
+    Assert ($hwReadyPlanned.Count -eq 1 -and $hwReadyPlanned[0].url -ceq "$hwUrl$hwReadyName" -and
+        $hwReadyPlanned[0].when -ceq '404 BlobNotFound is ready; 403, no answer, 408, 429 or 5xx: again 15 seconds later (a 408, 429 or 5xx after its Retry-After when longer, at most 600), at most 40 GETs; a 200 refuses' -and
+        $hwSeedPlanned[0].purpose -ceq 'absence' -and $hwSeedPlanned[0].when -ceq 'no earlier than 600 seconds after the last drv grant''s confirmation (h-wiring D2)' -and
+        $hwLogPlanned[1].when -ceq 'from 300 seconds before the job''s start to each poll: until its four lines are found, again 15 seconds later, at most 60 GETs' -and
+        @($e3TwoCommands | Where-Object { $_.purpose -ceq 'evidence-token' }).Count -eq 1) 'The command list does not say when the readiness probe, the drv grants'' floor or the binding read ends'
+    # And it lists them where they run: the storage token and the readiness GET right after the apps' creates, then the
+    # five publishes, then the seed; the binding's query and its two publishes after the binding job's delete, then cleanup.
+    $hwAt = { param($Command) [array]::IndexOf($e3TwoCommands, $Command) }
+    $hwBindingQueryAt = & $hwAt $hwLogPlanned[1]
+    Assert ((& $hwAt $hwSeedPlanned[0]) - (& $hwAt $hwReadyPlanned[0]) -eq 16 -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 1].purpose -ceq 'evidence-token' -and
+        $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].path -clike "$jobId[?]*" -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].purpose -ceq 'readback' -and
+        $e3TwoCommands[$hwBindingQueryAt - 1].path -clike "$e3BindingJob[?]*" -and $e3TwoCommands[$hwBindingQueryAt - 1].purpose -ceq 'absence' -and
+        $e3TwoCommands[$hwBindingQueryAt + 5].phase -ceq 'cleanup' -and $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback') 'The command list does not place the evidence commands after the apps and before the seed, or the binding''s read after its job'
+    # The steps deleted their own jobs; then cleanup deletes dependents before parents and, within a rank, in ledger
+    # order, on both editions.
     $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
-    $e3DeleteOrder = @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.gw) +
+    $e3DeleteOrder = @($e3SeedJob, $e3BindingJob) + @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.gw) +
         @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) + @($registryId, $accountId)
-    Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "Cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
+    Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "The steps did not delete their jobs, or cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
+    Assert ((@($e3TwoCommands | Where-Object { $_.method -cin @('PUT', 'POST') -and $_.path -clike "*/jobs/vha-s8-$runId-drv-*" -and -not $_.retry } |
+                ForEach-Object { "$($_.method) $($_.path.Substring(0, $_.path.IndexOf('?')))" }) -join "`n") -ceq
+        (@("PUT $e3SeedJob", "POST $e3SeedJob/start", "PUT $e3BindingJob", "POST $e3BindingJob/start") -join "`n")) 'Phase 2 creates or starts another step job than the seed''s and the binding''s, once each'
     $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
     $e3GrantOp = Get-VLiteS8OperationId $e3Two.plan.grants[0]
     Assert ((@($e3TwoCommands | Where-Object { $_.phase -ceq 'cleanup' -and $_.step -ceq $e3GrantOp } | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
@@ -3185,8 +3365,9 @@ try {
         $(if ($_.method -ceq 'PUT') { '{"If-None-Match":"*"}' } else { '{"If-Match":"<last-ownership-readback-etag-if-returned>"}' }) }).Count -eq 0) 'A planned PUT is not If-None-Match, or a planned DELETE is not If-Match on the last ownership readback''s ETag'
     # Each planned body is the ledger's: hash and operation, an identity grant's principal from its
     # identity's readback, the run actor's grant's principal and type as the plan's runActor names
-    # them (decision 36 item 6), an app's secret names (the values exist only in its PUT).
-    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' -and -not $_.retry })) {
+    # them (decision 36 item 6), an app's secret names (the values exist only in its PUT). A step
+    # job's body has run-time values, so it is named by their names; the ledger holds the values.
+    foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' -and -not $_.retry -and -not $_.Contains('url') })) {
         $id = $command.path.Substring(0, $command.path.IndexOf('?'))
         $op = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $id })[0]
         Assert ($command.body.operationId -ceq $op.operationId) "The planned operation of $id is not the ledger's"
@@ -3201,6 +3382,11 @@ try {
                 Assert ((@($command.body.Keys) -join ',') -ceq 'operationId,roleDefinitionId,principalFrom' -and $command.body.principalFrom -ceq $grant.assigneeId -and
                     $op.principalId -ceq $assignee.principalId -and $op.roleDefinitionId -ceq $command.body.roleDefinitionId) "The planned grant $id is not bound to its assignee's readback principal"
             }
+        } elseif ($null -ne $op.stepValues) {
+            $hwNames = [string[]]@($op.stepValues.Keys)
+            [Array]::Sort($hwNames, [StringComparer]::Ordinal)
+            Assert ($null -eq $command.body.sha256 -and (@($command.body.values) -join ',') -ceq ($hwNames -join ',') -and
+                ($hwNames -join ',') -cin @('installation,scope,seed,tenant', 'object,tenant') -and $op.desiredBodySha256 -cmatch '\A[0-9a-f]{64}\z') "The planned step job $id is not named by its run-time values' names"
         } else {
             Assert ($command.body.sha256 -ceq $op.desiredBodySha256) "The planned body hash of $id is not the ledger's"
         }
@@ -3276,7 +3462,22 @@ try {
         @($e3Two.plan, 'a PUT to a case variant of an owned ID', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' ($e3IdPath.Substring(0, $e3IdPath.IndexOf('?')).ToUpperInvariant() + $e3IdPath.Substring($e3IdPath.IndexOf('?'))) 'create' $e3Body), 'writes beyond'),
         @($e3Two.plan, 'another program', (New-VLiteS8LocalCommand 'run' 'x' 'curl' @('https://management.azure.com/') 'x'), 'unknown program'),
         @($phase1Plan, 'the tool in phase 1', (New-VLiteS8LocalCommand 'image' 'x' $e3Two.plan.tools.vliteServer.path @('gateway-keygen') 'keygen'), 'unknown program'),
-        @($e3Two.plan, 'the tool beyond keygen', (New-VLiteS8LocalCommand 'run' 'x' $e3Two.plan.tools.vliteServer.path @('authority', 'init') 'x'), 'more than keygen')
+        @($e3Two.plan, 'the tool beyond keygen', (New-VLiteS8LocalCommand 'run' 'x' $e3Two.plan.tools.vliteServer.path @('authority', 'init') 'x'), 'more than keygen'),
+        # h-wiring: the evidence container takes only create-only PUTs and GETs of objects named by their SHA-256 and the
+        # GET of its reserved name; the storage token is phase 2's, on the S8 subscription; the binding's query is its
+        # job's.
+        @($e3Two.plan, 'a publish to another container', (& { $c = New-VLiteS8UrlCommand 'run' 'x' 'PUT' "https://$hwAccount.blob.core.windows.net/s8-data/objects/<raw-sha256>" 'publish'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a publish to another account', (& { $c = New-VLiteS8UrlCommand 'run' 'x' 'PUT' "https://vhas8000000000000.blob.core.windows.net/s8-evidence/objects/<raw-sha256>" 'publish'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a publish that is not create-only', (New-VLiteS8UrlCommand 'run' 'x' 'PUT' "$hwUrl`objects/<raw-sha256>" 'publish'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a publish that also matches', (& { $c = New-VLiteS8UrlCommand 'run' 'x' 'PUT' "$hwUrl`objects/<raw-sha256>" 'publish'; $c.headers = @{ 'If-None-Match' = '*'; 'If-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a publish of the reserved name', (& { $c = New-VLiteS8UrlCommand 'run' 'x' 'PUT' "$hwUrl$hwReadyName" 'publish'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a GET of another evidence name', (New-VLiteS8UrlCommand 'run' 'x' 'GET' "$hwUrl`objects/listing" 'readback'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a DELETE of an evidence object', (New-VLiteS8UrlCommand 'cleanup' 'x' 'DELETE' "$hwUrl`objects/<raw-sha256>" 'delete'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'an evidence read with a body', (& { $c = New-VLiteS8UrlCommand 'run' 'x' 'GET' "$hwUrl$hwReadyName" 'ready'; $c.body = $e3Body; $c }), 'reaches beyond the run''s evidence container'),
+        @($phase1Plan, 'the readiness GET in phase 1', (New-VLiteS8UrlCommand 'image' 'x' 'GET' "$hwUrl$hwReadyName" 'ready'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'the binding query of another job', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwLogPlanned[1].url.Replace("vha-s8-$runId-drv-binding", "vha-s8-$runId-drv-seed") 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($e3Two.plan, 'a storage token on the CLI default subscription', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('account', 'get-access-token', '--resource', 'https://storage.azure.com/', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'evidence-token'), 'runs az beyond'),
+        @($phase1Plan, 'a storage token in phase 1', (New-VLiteS8LocalCommand 'image' 'x' 'az' (Get-VLiteS8EvidenceTokenArguments) 'evidence-token'), 'runs az beyond')
     )) {
         $e3Base = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $e3TwoCommands }
         Refuses { Assert-VLiteS8CommandScope $case[0] (@($e3Base) + @($case[2])) } $case[3]
@@ -3354,6 +3555,157 @@ try {
     }
     Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
     Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
+    # h-wiring steps 4 to 6 stop phase 2 with their pinned messages. A stop leaves only Confirmed or Absent operations,
+    # so the run's normal cleanup removes it and postflight finds the group as phase 1 left it: the run reruns cleanly.
+    # Each case runs on a fresh fake ARM holding phase 1's run ACR.
+    $hwImport = $e3TwoPlan.plan.imports[$registryId]
+    $hwAcrTags = @{ vliteMeasurementOperation = $hwImport.operationId; vliteMeasurementPlan = $hwImport.planSha256; vliteMeasurementBody = $hwImport.bodySha256 }
+    foreach ($key in @($hwImport.tagsExpected.Keys)) { $hwAcrTags[$key] = $hwImport.tagsExpected[$key] }
+    $hwStepJobs = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-*"
+    function Invoke-HwStop([string]$Label, [scriptblock]$Change, [string]$Message) {
+        $arm = New-VLiteS8FakeArm
+        Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+            tags = $hwAcrTags; properties = @{ loginServer = $login } }
+        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+        $world = New-HwWorld $arm
+        $null = & $Change $arm $world
+        $ledgerPath = Join-Path $scratch ('hw-stop-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $result = @{}
+        $seams = $world.Seams
+        $script:D3Change = @{}
+        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $transport -LedgerPath $ledgerPath `
+                -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @seams -AllowNoProducerPolicy -Result $result } `
+            ('(?-i)\A' + [regex]::Escape($Message) + '\z')
+        $stopped = @($arm.Requests)
+        Assert (@($result.ledger | Where-Object { $_.result -cnotin @('Confirmed', 'Absent') }).Count -eq 0 -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "Phase 2 ($Label) stopped with an unresolved operation, or left keygen files"
+        $preconditions = Copy-Doc $cleanup
+        $preconditions.planSha256 = $result.plan.planSha256
+        Remove-VLiteS8Run $result.plan $result.ledger $result.baseline $transport $preconditions (New-VLiteS8LedgerWriter $ledgerPath)
+        $post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $transport -LedgerPath $ledgerPath -BaselinePath $e3Paths.BaselinePath
+        Assert ($post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 2 ($Label) did not clean up to 7/0/1/0 after its stop: $($post.reasons -join '; ')"
+        return @{ Arm = $arm; World = $world; Result = $result; Stopped = $stopped }
+    }
+    # D2: a grant that never takes effect is 40 GETs of the reserved name 15 s apart, then the pinned stop: nothing is
+    # published and no step job is created.
+    $hwStop = Invoke-HwStop 'the evidence grant never takes effect' { param($Arm, $World)
+        for ($i = 0; $i -lt 40; $i++) { $World.State.Ready.Enqueue(@{ Status = 403; Code = 'AuthorizationPermissionMismatch' }) } } $script:VLiteS8EvidenceNotReady
+    Assert ($hwStop.World.State.Evidence.Count -eq 40 -and @($hwStop.World.State.Evidence | Where-Object { $_ -cne "GET $hwUrl$hwReadyName" }).Count -eq 0 -and
+        (@($hwStop.World.State.Sleeps) -join ',') -ceq ((@(15) * 39) -join ',') -and $hwStop.World.State.LogUrls.Count -eq 1 -and
+        -not $hwStop.Result.Contains('evidenceReady') -and -not $hwStop.Result.Contains('preflightEvidence') -and $hwStop.Result.Contains('secrets') -and
+        @($hwStop.Stopped | Where-Object { $_.method -cne 'GET' -and $_.path -clike $hwStepJobs }).Count -eq 0) 'D2: the readiness stop is not 40 GETs 15 s apart, before any publish or step job'
+    Assert ($script:VLiteS8EvidenceNotReady -ceq 'the run actor''s grant on the evidence container did not take effect within 40 GETs 15 s apart (h-wiring D2); phase 2 stops, and cleanup removes the run') 'The readiness stop changed'
+    # A 200 on the reserved all-zero name is a foreign object in the run's container: the store's refusal, at once.
+    $hwStop = Invoke-HwStop 'a foreign object on the reserved name' { param($Arm, $World) $World.State.Ready.Enqueue(@{ Status = 200; Code = '' }) } 's8_evidence_refused: foreign-object'
+    Assert ($hwStop.World.State.Evidence.Count -eq 1 -and $hwStop.World.State.Sleeps.Count -eq 0 -and -not $hwStop.Result.Contains('preflightEvidence')) 'D2: a foreign object on the reserved name did not refuse at its first GET'
+    # D1: a buffered object that does not read back as the result recorded it, at the publisher's readback or at packet
+    # B's read, is the pinned refusal; the result keeps no reference, so nothing is retained under a provisional revision.
+    foreach ($case in @(@('the publisher''s readback', 1, 3), @('packet B''s read', 2, 4))) {
+        $hwGet = $case[1]
+        $hwStop = Invoke-HwStop "a preflight object changed at $($case[0])" { param($Arm, $World)
+            $World.State.Tamper = { param($Url, $Bytes, $Count) if ($Count -eq $hwGet) { $Bytes[$Bytes.Length - 1] = $Bytes[$Bytes.Length - 1] -bxor 1 }; , $Bytes }.GetNewClosure() } $script:VLiteS8PreflightEvidenceRefusal
+        Assert ($hwStop.World.State.Evidence.Count -eq $case[2] -and $hwStop.Result.Contains('evidenceReady') -and -not $hwStop.Result.Contains('preflightEvidence') -and
+            -not $hwStop.Result.Contains('drvGrants') -and @($hwStop.Stopped | Where-Object { $_.method -cne 'GET' -and $_.path -clike $hwStepJobs }).Count -eq 0) "D1: a changed object at $($case[0]) did not stop phase 2 at that object, before the seed"
+    }
+    Assert ($script:VLiteS8PreflightEvidenceRefusal -ceq 'the LA preflight''s evidence does not read back as the SHA-256 the phase-2 result recorded (h-wiring D1); phase 2 stops') 'The D1 refusal changed'
+    # D2 and D3: a seed execution that does not end Succeeded stops the run after the step deleted its job, with the one
+    # pinned message naming drv's grants: its output is never read, so a 403 cannot be told apart. No binding job runs.
+    $hwStop = Invoke-HwStop 'a failed seed' { param($Arm, $World)
+        $Arm.Hooks.Add(@{ method = 'POST'; path = "$e3SeedJob/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } }) } $script:VLiteS8SeedStop
+    $hwSeedRecord = @($hwStop.Result.ledger | Where-Object { $_.resourceId -ceq $e3SeedJob })
+    Assert ($hwStop.Result.seed.status -ceq 'Failed' -and -not $hwStop.Result.seed.Contains('output') -and -not $hwStop.Result.Contains('binding') -and
+        $hwSeedRecord.Count -eq 1 -and $hwSeedRecord[0].result -ceq 'Absent' -and $hwSeedRecord[0].executionStatus -ceq 'Failed' -and
+        @($hwStop.Stopped | Where-Object { $_.path -clike "$e3BindingJob[?/]*" }).Count -eq 0 -and $hwStop.World.State.LogUrls.Count -eq 1) 'The seed stop did not come after its job''s delete, or read its output, or ran the binding'
+    Assert ($script:VLiteS8SeedStop.Contains('drv archive grants not yet effective')) 'The seed stop does not name drv''s grants'
+    # The binding is the seed's check: an execution that does not end Succeeded, or lines that never appear, stop the run
+    # before the checkpoint; a Failed binding's output is not read.
+    $hwStop = Invoke-HwStop 'a failed binding' { param($Arm, $World)
+        $Arm.Hooks.Add(@{ method = 'POST'; path = "$e3BindingJob/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } }) } $script:VLiteS8BindingStop
+    Assert ($hwStop.Result.seed.status -ceq 'Succeeded' -and $hwStop.Result.binding.status -ceq 'Failed' -and $null -eq $hwStop.Result.binding.output -and
+        $hwStop.World.State.LogUrls.Count -eq 1 -and -not $hwStop.Result.Contains('product')) 'A failed binding did not stop phase 2, or its output was read'
+    $hwStop = Invoke-HwStop 'a binding whose lines never appear' { param($Arm, $World) $World.State.BindingLines = @() } $script:VLiteS8BindingPending
+    Assert ($hwStop.Result.binding.status -ceq 'Succeeded' -and $hwStop.Result.binding.output.status -ceq 'Pending' -and $hwStop.Result.binding.output.lines.Count -eq 0 -and
+        $hwStop.World.State.LogUrls.Count -eq 61 -and -not $hwStop.Result.Contains('product')) 'Lines that never appear did not stop phase 2 as Pending after the read''s bound'
+    # Wait-VLiteS8DrvGrants: the floor is 600 s after the LAST drv grant's ledgered confirmation; other grants never move
+    # it. A sleep of the time left, rounded up, passes it; a clock that does not move, or is not UTC, refuses.
+    $hwBase = [DateTime]::new(2026, 12, 4, 10, 0, 0, [DateTimeKind]::Utc)
+    $hwGrants = @($e3Two.plan.grants)
+    $hwDrvIds = @($hwGrants | Where-Object { $_.assigneeRole -ceq 'drv' } | ForEach-Object { $_.id })
+    function New-HwGrantLedger([int[]]$DrvSeconds, [int]$OtherSeconds = 0) {
+        $index = 0
+        return @(foreach ($grant in $hwGrants) {
+            $seconds = $OtherSeconds
+            if ($grant.assigneeRole -ceq 'drv') { $seconds = $DrvSeconds[$index]; $index++ }
+            @{ resourceId = $grant.id; result = 'Confirmed'; endedAtUtc = $hwBase.AddSeconds($seconds).ToString('o') }
+        })
+    }
+    function Invoke-HwFloor($Ledger, [double]$NowSeconds, [switch]$Frozen, [DateTimeKind]$Kind = [DateTimeKind]::Utc) {
+        $clock = @{ Now = [DateTime]::SpecifyKind($hwBase.AddSeconds($NowSeconds), $Kind); Slept = [Collections.Generic.List[int]]::new() }
+        $floor = Wait-VLiteS8DrvGrants $e3Two.plan $Ledger { $clock.Now }.GetNewClosure() { param($Seconds) $clock.Slept.Add($Seconds); if (-not $Frozen) { $clock.Now = $clock.Now.AddSeconds($Seconds) } }.GetNewClosure()
+        return @{ Floor = $floor; Slept = $clock.Slept.ToArray() }
+    }
+    Assert ($hwDrvIds.Count -eq 5) 'drv no longer has five grants'
+    $hwFloor = Invoke-HwFloor (New-HwGrantLedger @(10, 40, 20, 30, 0) 900) 100
+    Assert ($hwFloor.Floor.lastGrantConfirmedAtUtc -ceq '2026-12-04T10:00:40.0000000Z' -and $hwFloor.Floor.notBeforeUtc -ceq '2026-12-04T10:10:40.0000000Z' -and
+        (@($hwFloor.Floor.waits) -join ',') -ceq '540' -and (@($hwFloor.Slept) -join ',') -ceq '540' -and $hwFloor.Floor.startedAtUtc -ceq '2026-12-04T10:10:40.0000000Z') "The floor is not 600 s after the last drv grant: $(ConvertTo-VLiteS8Canonical $hwFloor.Floor)"
+    $hwFloor = Invoke-HwFloor (New-HwGrantLedger @(0, 0, 0, 0, 0)) 0.25
+    Assert ((@($hwFloor.Slept) -join ',') -ceq '600' -and $hwFloor.Floor.startedAtUtc -ceq '2026-12-04T10:10:00.2500000Z') 'A fraction of a second left was not slept, rounded up'
+    foreach ($now in 600, 601) {
+        $hwFloor = Invoke-HwFloor (New-HwGrantLedger @(0, 0, 0, 0, 0)) $now
+        Assert ($hwFloor.Slept.Count -eq 0 -and @($hwFloor.Floor.waits).Count -eq 0) "The floor waited at +$now s"
+    }
+    Refuses { Invoke-HwFloor (New-HwGrantLedger @(0, 0, 0, 0, 0)) 0 -Frozen } ('(?-i)\A' + [regex]::Escape("the phase-2 clock did not pass the drv grants' 600 s floor") + '\z')
+    foreach ($kind in [DateTimeKind]::Local, [DateTimeKind]::Unspecified) { Refuses { Invoke-HwFloor (New-HwGrantLedger @(0, 0, 0, 0, 0)) 0 -Kind $kind } '\Athe phase-2 clock gives no UTC time\z' }
+    $hwFloorRefusal = '(?-i)\A' + [regex]::Escape('the seed step waits for each drv grant''s ledgered confirmation') + '\z'
+    foreach ($case in @(
+        @('one drv grant missing', { param($Ledger) @($Ledger | Where-Object { $_.resourceId -cne $hwDrvIds[2] }) }),
+        @('one drv grant Unknown', { param($Ledger) foreach ($entry in $Ledger) { if ($entry.resourceId -ceq $hwDrvIds[4]) { $entry.result = 'Unknown' } }; $Ledger }),
+        @('one drv grant twice', { param($Ledger) @($Ledger) + @($Ledger | Where-Object { $_.resourceId -ceq $hwDrvIds[0] }) }),
+        @('one drv grant with no time', { param($Ledger) foreach ($entry in $Ledger) { if ($entry.resourceId -ceq $hwDrvIds[1]) { $entry.endedAtUtc = $null } }; $Ledger }),
+        @('one drv grant with a malformed time', { param($Ledger) foreach ($entry in $Ledger) { if ($entry.resourceId -ceq $hwDrvIds[3]) { $entry.endedAtUtc = 'soon' } }; $Ledger })
+    )) {
+        $hwLedger = & $case[1] (New-HwGrantLedger @(0, 0, 0, 0, 0))
+        Refuses { Invoke-HwFloor $hwLedger 0 } $hwFloorRefusal
+    }
+    # Publish-VLiteS8PreflightEvidence: bytes whose SHA-256 is not the recorded one refuse before their publish; the
+    # references are returned only when all five read back.
+    $hwTarget = @{ account = $hwAccount; container = 's8-evidence'; prefix = '' }
+    $hwItems = @(@($utf8.GetBytes('{"read":0}'), $utf8.GetBytes('{"read":1}'), $utf8.GetBytes('{"read":2}')), $utf8.GetBytes('query text'), $utf8.GetBytes('{"rows":[]}'))
+    function New-HwBuffered {
+        $preflight = @{ reads = @(foreach ($bytes in $hwItems[0]) { @{ response = [byte[]]$bytes.Clone() } }); queryAccess = @{ query = [byte[]]$hwItems[1].Clone(); response = [byte[]]$hwItems[2].Clone() } }
+        $record = @{ reads = @(foreach ($bytes in $hwItems[0]) { @{ responseSha256 = (Get-VLiteS8Sha256 $bytes) } })
+            queryAccess = @{ querySha256 = (Get-VLiteS8Sha256 $hwItems[1]); responseSha256 = (Get-VLiteS8Sha256 $hwItems[2]) } }
+        $world = New-HwWorld (New-VLiteS8FakeArm)
+        $send = (& $world.Seams.Senders).Evidence
+        return @{ Preflight = $preflight; Record = $record; World = $world; Send = $send
+            Retention = (New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $hwTarget $send { param($Seconds) })) }
+    }
+    $hwBuffered = New-HwBuffered
+    $hwPublished = Publish-VLiteS8PreflightEvidence $hwBuffered.Preflight $hwBuffered.Record $hwBuffered.Retention $hwTarget $hwBuffered.Send
+    $hwPublishedHashes = @($hwPublished.reads | ForEach-Object { $_.raw_sha256 }) + @($hwPublished.query.raw_sha256, $hwPublished.response.raw_sha256)
+    $hwItemHashes = @(@($hwItems[0]) + @($hwItems[1], $hwItems[2]) | ForEach-Object { Get-VLiteS8Sha256 $_ })
+    Assert (($hwPublishedHashes -join ',') -ceq ($hwItemHashes -join ',') -and $hwItemHashes.Count -eq 5 -and $hwBuffered.World.State.Blobs.Count -eq 5) 'The buffered objects were not published as recorded'
+    foreach ($case in @(
+        @('a read''s recorded hash', { param($b) $b.Record.reads[1].responseSha256 = Get-VLiteS8Sha256 $utf8.GetBytes('other') }, 1),
+        @('the query''s recorded hash', { param($b) $b.Record.queryAccess.querySha256 = ('0' * 64) }, 3),
+        @('the response''s bytes', { param($b) $b.Preflight.queryAccess.response[0] = 0x20 }, 4),
+        @('a missing record', { param($b) $b.Record.reads[2].responseSha256 = $null }, 2),
+        @('bytes that are not bytes', { param($b) $b.Preflight.reads[0].response = 'text' }, 0)
+    )) {
+        $hwBuffered = New-HwBuffered
+        $null = & $case[1] $hwBuffered
+        Refuses { Publish-VLiteS8PreflightEvidence $hwBuffered.Preflight $hwBuffered.Record $hwBuffered.Retention $hwTarget $hwBuffered.Send } ('(?-i)\A' + [regex]::Escape($script:VLiteS8PreflightEvidenceRefusal) + '\z')
+        Assert ($hwBuffered.World.State.Blobs.Count -eq $case[2]) "D1: $($case[0]) differing was published, or stopped another object"
+    }
+    # h-wiring D3: the seed's stdout is never parsed and nothing reads its staging receipt
+    # (<seed-id>.seed-publish-receipt.json): the binding step is its check. No HA module's code names that file.
+    $hwModules = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' | Where-Object { $_.Name -notlike '*.test.ps1' -and $_.Name -notlike '*.test-helper.ps1' })
+    $hwStaging = @(foreach ($module in $hwModules) {
+        $errors = $null
+        foreach ($token in [Management.Automation.PSParser]::Tokenize([IO.File]::ReadAllText($module.FullName), [ref]$errors)) {
+            if ($token.Type -ne [Management.Automation.PSTokenType]::Comment -and $token.Content -match 'seed-publish-receipt|seed_publish_receipt') { "$($module.Name):$($token.StartLine)" }
+        }
+    })
+    Assert (@($hwModules | Where-Object { $_.Name -ceq 'qualify-disposable-writer.ps1' }).Count -eq 1 -and $hwStaging.Count -eq 0) "D3: an HA module reads the seed's staging receipt: $($hwStaging -join ', ')"
 
     # Decision 35(h) ruling 3 (coordinator, 2026-12-04): the production catalog binds the two drv steps that exist
     # today, seed-publish and S5's campaign-binding (2e6cbfee, HA batch 46). Their run-time values are the run
@@ -3972,10 +4324,13 @@ try {
     Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger 'status' @{ operation = $f2gOperation } $f2g.Material $f2g.Transport $f2g.Persist } "driver step 'status' already ran: its job runs exactly once"
     Refuses { Invoke-VLiteS8DriverStep $f2gPlan (Read-VLiteS8Ledger $f2g.Path $f2gPlan) 'show' @{} $f2g.Material $f2g.Transport $f2g.Persist } "driver step 'show' already ran: its job runs exactly once"
     Assert ($f2g.Arm.Requests.Count -eq $before) 'A rerun step reached ARM'
-    $f2gTwoCommands = Get-VLiteS8PhaseTwoCommands $f2gPlan
-    Assert-VLiteS8CommandScope $f2gPlan $f2gTwoCommands
-    Assert (@($f2gTwoCommands | Where-Object { $_.method -cin @('PUT', 'POST') -and $_.path -clike "*/jobs/vha-s8-$runId-drv-*" }).Count -eq 0 -and
-        @($f2gTwoCommands | Where-Object { $_.phase -ceq 'postflight' -and $_.path -ceq "$($f2gJob.publish8)?api-version=2024-03-01" }).Count -eq 1) 'Phase 2 creates or starts a step job, or postflight does not check one absent'
+    # h-wiring: phase 2 runs the seed and binding steps, so a catalog without them has no phase-2 command list (its run
+    # refuses the same way at the seed); postflight still checks every planned step job absent.
+    Refuses { Get-VLiteS8PhaseTwoCommands $f2gPlan } "(?-i)\Adriver step 'seed' is not in the plan's catalog\z"
+    $f2gPostCommands = Get-VLiteS8PostflightCommands $f2gPlan @()
+    Assert-VLiteS8CommandScope $f2gPlan $f2gPostCommands
+    Assert (@($f2gPostCommands | Where-Object { $_.method -cne 'GET' -and $_.method -cne 'RUN' }).Count -eq 0 -and
+        @($f2gPostCommands | Where-Object { $_.phase -ceq 'postflight' -and $_.path -ceq "$($f2gJob.publish8)?api-version=2024-03-01" }).Count -eq 1) 'Postflight does not check a planned step job absent, or writes'
 
     # A Failed execution is a result, not a stop (refusal rows expect one); a 200 start names it.
     $f2gFail = New-F2gRun 'f2g-failed'
