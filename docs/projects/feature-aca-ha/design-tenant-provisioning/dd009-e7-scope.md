@@ -322,7 +322,7 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - the tenant's WP-B1 chain, verified against that record and the target file's exact bytes;
     - the store scopes above;
     - the authorization object, read by its name, ETag and SHA-256.
-  - Item 0 scaffold: the resolvers, builders and line form are implemented and pinned, and the CLI parses the verb. Its body refuses `campaign_binding_unavailable` and prints nothing until I wires WP-B1's loader, after WP-B1 lands.
+  - Lane I implements the body over WP-B1's loader, in the frozen order (section 8). The item 0 scaffold refused `campaign_binding_unavailable`.
 - **(e) Reconciliation.**
   - G's and B's in-flight rounds built on the earlier shapes. Their fixtures and constructors must:
     - drop `incarnation_id`;
@@ -440,8 +440,8 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     K's ABSENT `plan()`:
     - `A` is the checkpointed plan's when K's ledger has one, because resume and `check_sources` require that exact plan. Otherwise it is `control_generation() + 1`. Only inside the adapter's `supersede` is `A` planned afresh, as `control_generation() + 1`, which must exceed the checkpointed `A`.
     - `route.sha256` is `control_state::route_digest(target_route(startup))`, for the `startup` K received in `binding(identity, startup)`. `readers` is empty, and `binding_generation` comes from the binding.
-    - The inventory is exactly the closures K3's `authenticate` requires: the base in current, and the head (K1's anchor) in replacement.
-    - `desired` is 0 and every list is empty. Holds are K-ledger only (AB2), and `hold()` stays `Unavailable` for `ReaderEnrollment`.
+    - ~~The inventory is exactly the closures K3's `authenticate` requires: the base in current, and the head (K1's anchor) in replacement.~~ **Superseded by note 2:** the ABSENT inventory is WP-B1's approved-empty inventory, with `current` and `replacement` empty too.
+    - `desired` is 0 and every list is empty. ~~Holds are K-ledger only (AB2)~~ (an ABSENT plan holds nothing, note 2), and `hold()` stays `Unavailable` for `ReaderEnrollment`.
     - `live_route()` serves `route()` and `check_route`.
   - **V (lane V request 2).**
 
@@ -508,13 +508,13 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
   - B reads every `ArtifactRef` through `evidence()` under its prefix, with `If-Match: retention_revision`.
   - The binding is unchanged.
 - **The coordinator's rulings on lane K round 1, recorded.**
-  - **AB2, for ABSENT only.** Holds are K-ledger only: create-only, with a fixed ID, released only after Drained. Residual: GC is not hold-aware.
+  - **AB2, for ABSENT only.** Holds are K-ledger only: create-only, with a fixed ID, released only after Drained. Residual: GC is not hold-aware. *(Withdrawn for ABSENT by note 2: an ABSENT plan names no closure, so it holds nothing.)*
   - **AB3.**
     - B's single use is keyed by `invocation_id` and bound to exactly one `SuffixLiveStage`, the grant's.
     - Re-verification within the grant (the same `invocation_id` and identical stage bytes) adopts the existing journal record after an exact readback. Anything else refuses.
     - Freshness (300 s, with 30 s skew) is re-checked on every call.
     - B adds one test, and K one with a real authorizer.
-  - **AB4.** `archive_reference` becomes production for ABSENT only. The Handoff domain stays gated until the archive owner states completeness. **The completeness statement** is defined here:
+  - **AB4.** `archive_reference` becomes production for ABSENT only. The Handoff domain stays gated until the archive owner states completeness. *(Note 2 withdraws the ABSENT use: an ABSENT plan reads no closure. `Sets::ha_head_objects` and the completeness statement stay, for Handoff.)* **The completeness statement** is defined here:
     - For a head H, a reader of H reads exactly `manifest.json`, `objects/{d}` for each object the manifest names, each checkpoint's segment and bundle, and the index.
     - Its executable check copies only those objects into an empty store, opens it at H, and reads everything.
     - GC must protect unreleased K-ledger holds before Handoff relies on them.
@@ -523,7 +523,7 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - KF2: `current()` acts under the held's own owner, or the adapter is per grant and built per run (item 8 builds it per run either way);
     - KF3: recorded as a residual (each hold embeds the full plan).
 - **Section 3 ratifications.** K's `Backend<'a>` (it borrows K1's proof) and `ClosureAdapter::verified(sets, VerifiedEnrollment, &Binding)` replace item 0's `Backend` and `Backend::verified` shapes.
-- **Evidence** (the amendment-3 commit; its mutants follow in a separate commit, as amendment 2's did).
+- **Evidence** (the amendment-3 commit `2100cd80`; its mutants below were added in a follow-up commit, as amendment 2's were).
   - Tests:
     - `trusted_invocation::tests::amendment3_{connect_refuses_until_item_8, an_invocation_holds_its_connected_pairs, every_pair_must_be_the_bindings (15 rows), claimed_binds_the_held_transfer_and_its_views_share_it, claimed_refuses_a_transfer_that_is_not_the_bindings (10 rows), k_absent_plan_inputs_refuse_until_item_8, v_suffix_custody_refuses_until_item_8, the_absent_roster_is_two_sha256_digests}`;
     - `campaign_binding::tests::amendment3_{the_evidence_scope_is_one_container, the_stage_lines_are_frozen, the_transfer_stage_is_in_the_packets_grammar}`.
@@ -534,6 +534,98 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean;
     - `s8-scenarios.test.ps1`: 584 passed.
   - The seam line also adopts S3's CR-A-1 (`4cf4fd2a`, `Landed::over`), merged as `3d40688c`.
+  - Mutants, on the amendment-3 commit `2100cd80`. Each is one exact replacement, run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::trusted_invocation server::tenant_provisioning::campaign_binding`; afterwards the file is restored and its SHA-256 checked. All 34 compiled and all are killed. Test names drop their `amendment3_` prefix where unambiguous.
+
+    | Mutant | Replacement | Killed by |
+    |---|---|---|
+    | A3-M01: the authority pair's scope unchecked | `if authority.scope != binding.scope.authority {` → `if false {` | `every_pair_must_be_the_bindings` |
+    | A3-M02: the sets' coordination store may be another | `if !Arc::ptr_eq(&coordination, &authority.store) \|\| prefix != authority.scope.prefix {` → `if prefix != authority.scope.prefix {` | `every_pair_must_be_the_bindings` |
+    | A3-M03: the sets' coordination prefix unchecked | the same line → `if !Arc::ptr_eq(&coordination, &authority.store) {` | `every_pair_must_be_the_bindings` |
+    | A3-M04: the operations pair's scope unchecked | `if operations.scope != binding.scope.operations {` → `if false {` | `every_pair_must_be_the_bindings` |
+    | A3-M05: the operations store may be another than `Operations`' | `if !Arc::ptr_eq(&operations.store, &ops.store)` → `if false` | `every_pair_must_be_the_bindings` |
+    | A3-M06: the operations root unchecked | `\|\| operations.scope.prefix != format!("{}/", ops.prefix)` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M07: the archive pair's scope unchecked | `if archive.scope != binding.archive {` → `if false {` | `every_pair_must_be_the_bindings` |
+    | A3-M08: one target, the endpoint | `if archive.scope.endpoint != authority.scope.endpoint` → `if false` | `every_pair_must_be_the_bindings` |
+    | A3-M09: one target, the account | `\|\| archive.scope.account != authority.scope.account` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M10: one target, the prefix | `\|\| archive.scope.prefix != authority.scope.prefix` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M11: the evidence endpoint may be another | `if evidence.scope.endpoint != archive.scope.endpoint` → `if false` | `every_pair_must_be_the_bindings` |
+    | A3-M12: the evidence account may be another | `\|\| evidence.scope.account != archive.scope.account` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M13: the evidence container may be a role's | `\|\| shared` → `\|\| false` | `every_pair_must_be_the_bindings` |
+    | A3-M14: only the archive's container excluded | `[&archive.scope, &authority.scope, &operations.scope]` → `[&archive.scope]` | `every_pair_must_be_the_bindings` |
+    | A3-M15: the held operation unchecked (owned and landed together) | `if owned.operation_id() != intent.operation_id \|\| landed.operation_id() != intent.operation_id {` → `if false {` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M16: the payload tenant may differ from the intent's | `if *tenant_id != intent.tenant_id \|\| intent.tenant_id != self.binding.scope.tenant_id {` → `if intent.tenant_id != self.binding.scope.tenant_id {` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M17: the intent tenant may differ from the binding's | the same line → `if *tenant_id != intent.tenant_id {` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M18: the target's authority store ID unchecked | `if target.authority_store_id != format!("{}/{}", authority.endpoint, authority.container)` → `if false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M19: the target's authority prefix unchecked | `\|\| target.authority_prefix != authority.prefix` → `\|\| false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M20: the installation unchecked | `if target.installation_id != scope.installation_id` → `if false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M21: the scope unchecked | `\|\| target.scope_id != scope.scope_id` → `\|\| false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M22: the lineage unchecked | `\|\| target.lineage != scope.lineage` → `\|\| false` | `claimed_refuses_a_transfer_that_is_not_the_bindings` |
+    | A3-M23: upper-case roster hex | `.all(\|b\| b.is_ascii_digit() \|\| (b'a'..=b'f').contains(&b))` → `.all(\|b\| b.is_ascii_hexdigit())` | `the_absent_roster_is_two_sha256_digests` |
+    | A3-M24: longer roster digests | `value.len() == 64` → `value.len() >= 64` | `the_absent_roster_is_two_sha256_digests` |
+    | A3-M25: the roster revision unchecked | `if !digest(&configuration_sha256) \|\| !digest(&revision) {` → `if !digest(&configuration_sha256) {` | `the_absent_roster_is_two_sha256_digests` |
+    | A3-M26: the unwired V custody grants | `RecordOwnership::check`: `Err(Unknown::Missing(UNWIRED_CUSTODY))` → `Ok(())` | `v_suffix_custody_refuses_until_item_8` |
+    | A3-M27: the unwired K roster grants | `roster`: `Err(ClosureError::Unavailable(UNWIRED))` → `AbsentRoster::new("0".repeat(64), "0".repeat(64))` | `k_absent_plan_inputs_refuse_until_item_8` |
+    | A3-M28 (`campaign_binding.rs`): the evidence target may name a coordination container | `if target.coordination_container.is_some() {` → `if false {` | `the_evidence_scope_is_one_container` |
+    | A3-M29: unpadded base64 | `bytes_base64: BASE64_STANDARD.encode(bytes),` → `bytes_base64: base64::prelude::BASE64_STANDARD_NO_PAD.encode(bytes),` | `amendment2_the_two_lines_are_frozen`, `amendment3_the_stage_lines_are_frozen` |
+    | A3-M30: any graphic stage ID | `.all(\|b\| b.is_ascii_alphanumeric() \|\| b"._-".contains(&b))` → `.all(\|b\| b.is_ascii_graphic())` | `the_transfer_stage_is_in_the_packets_grammar`. Its campaign build failed out of memory, so it was rerun alone and compiled. |
+    | A3-M31: empty or 129-byte stage IDs | `(1..=128).contains(&value.len())` → `(0..=129).contains(&value.len())` | `the_transfer_stage_is_in_the_packets_grammar` |
+    | A3-M32: the stage's operation ID unchecked | `if !stage_id(operation_id) \|\| !stage_id(attempt_id) \|\| …` → the same without `!stage_id(operation_id) \|\|` | `the_transfer_stage_is_in_the_packets_grammar` |
+    | A3-M33: fence 0 | `!(1..=MAX_SAFE_INTEGER).contains(&fence)` → `!(0..=MAX_SAFE_INTEGER).contains(&fence)` | `the_transfer_stage_is_in_the_packets_grammar` |
+    | A3-M34: fences above 2^53-1 | `!(1..=MAX_SAFE_INTEGER).contains(&fence)` → `!(1..=u64::MAX).contains(&fence)` | `the_transfer_stage_is_in_the_packets_grammar` |
+
+**Amendment 3, note 1 (decision 39): the suffix custody owns V's membership seal.** This settles S2's V round 2 finding V2-1 (Medium; liveness, not safety; reproduced by S2).
+- **The finding.** V's `ClassificationAdapter::sealed()` called `custody.check(inputs.lifecycle)` before `Membership::seal`. `check` accepts only a lifecycle that `expected_lifecycle` returned, and that needs a `VolumeRoundRef`, which exists only after the seal. So no conforming custody could accept it, and `rounds()` and `assess` stayed Pending.
+- **S2's ruling is adopted, with two bindings added.** The shape is frozen in `trusted_invocation.rs`:
+
+  ```rust
+  trait SuffixCustody: RecordOwnership + MembershipOwnership + Send + Sync {
+      fn expected_lifecycle(&self, identity: &contract::SuffixIdentity, round: &contract::VolumeRoundRef,
+          readers: &closure::ResolvedClosure) -> Evidence<image_quarantine::Lifecycle>;   // unchanged
+  }
+  // writer_authority::image::membership, frozen by S2 (producer 1):
+  trait MembershipOwnership { fn check(&self, seal: &Seal) -> Evidence<()>; }
+  ```
+
+  - **The custody's `MembershipOwnership::check(seal)`** (item 8) accepts exactly a seal whose `operation_id`, `lifecycle_generation` (L), `fence` and `transfer_digest` (T) are the held grant's, and whose `successor_epoch` is T's landed epoch (E+1). It accepts only while live custody holds: `Operations::suffix_holds`, the tenant's slot at L still the transfer's, and the retained reservation. These are `RecordOwnership::check`'s conditions without the per-round fields, and every `Seal` field is a `Lifecycle` fact (S2's M6). Every read is fresh; any error is Pending, and custody stays held. `sealed_unix_ms` belongs to the ledger and is not compared.
+  - **V** (round 3):
+    - passes the custody as `Membership::seal`'s ownership (`&*custody` upcasts to `&dyn MembershipOwnership`);
+    - builds the seal's facts from the identity and from the observed startup, whose epoch is E+1, and compares them;
+    - drops the pre-round `check(inputs.lifecycle)`.
+
+    `assess` keeps its per-round `expected_lifecycle` comparison through `RecordOwnership`. Both supertraits name their method `check`, so a direct call on a `dyn SuffixCustody` names its trait.
+  - **Binding 1, on producer 1.** `Membership::seal` must refuse a seal whose `successor_epoch` is not its own `epoch() + 1`. It must call `ownership.check` with the requested seal around its effect, and compare any stored seal for idempotence only after that. Otherwise a check that sees only the seal could seal the wrong epoch, and a later attempt at a higher fence could never pass a check made against the stored seal.
+  - **Binding 2, on item 8.** Item 8 opens the membership V seals over the invocation's authority pair (`authority()`'s store and prefix), at epoch `successor_epoch - 1`, and nowhere else.
+  - The alternative, `check` accepting the held lifecycle modulo the round, is rejected as weaker (S2).
+- **Code.** `SuffixCustody` gains the supertrait. The scaffold refuses both checks, which `amendment3_v_suffix_custody_refuses_until_item_8` pins, together with the upcast `Membership::seal` takes.
+
+**Amendment 3, note 2 (decision 40, amendment 1): the ABSENT plan is WP-B1's approved-empty inventory.** It corrects AB1 and replaces K4's F1. The coordinator confirmed it after verifying the defect independently (`pool-briefs/dd009-decision-40a.md`).
+- **The contradiction.**
+  - WP-B1's `verify_no_readers_authorization` (`seed/no_readers_authorization.rs`) refuses `Configuration` unless `desired` is 0 and every inventory list is empty, `current` and `replacement` included, and the route names no reader.
+  - The frozen B-to-K seam has B's authorizer run that verifier on K's plan in every K3 call.
+  - K3's `authenticate` requires K1's anchor and the authority's current head in `replacement`, and the base in `current`, whatever the authority.
+  - So AB1's plan fails WP-B1, and an empty plan fails the anchor check. With B's real authorizer, `begin` never reaches Prepared, so E4 never publishes the route. K3's tests passed because their fake authorizer omits WP-B1's inventory predicate.
+- **The ruling** (K4's scope):
+  1. **ABSENT `plan()`:**
+     - `revision` and `configuration_sha256` come from `roster()`;
+     - `desired` is 0, and `old`, `successors`, `current`, `replacement`, `inflight`, `restores` and `writer_roots` are empty;
+     - the route is `{A, route_digest(target_route(startup)), readers: [], binding_generation}`, with A as AB1 rules;
+     - it reads no authority base or head.
+  2. **`authenticate`, `NoReadersAuthorization` arm.** After the authorization's digest and ETag and B's verification (WP-B1 and C4), it requires `current` and `replacement` to be empty (`Invalid` otherwise). It skips the anchor, base and current-head checks, which protect readers that ABSENT proves absent.
+     - The K1 binding check before the arm is unchanged, and so is the `ReaderEnrollment` arm.
+     - `kind()` already requires no raw pins when `desired` is 0, so `check_sources`' pin check stays vacuous.
+  3. **ABSENT `hold()` and `closure()` refuse `Invalid("an ABSENT plan names no closure")`.** An empty inventory never reaches them, and a non-empty ABSENT inventory fails loudly.
+     - AB2's and AB4's ABSENT parts are withdrawn. No protection is lost: GC never read K-ledger holds (AB2's residual).
+     - `Sets::ha_head_objects` stays, for Handoff's completeness. The K3 review's F2 (a per-run (name, ETag) verification cache) and F3 (corruption is `Invalid`) are deferred to a later K5 on the Handoff path: ABSENT never calls `closure()`, and `ReaderEnrollment` stays `Unavailable` in production, so neither is reachable in the ACA-first minimum. RK1 stays open for Handoff.
+  4. **K3-F1 is resolved by construction.** The plan no longer reads the moving head, so it is byte-stable across `begin`, `finish`, resume and `supersede` without a descent rule.
+  5. **K4** (pool 954e2a2c) composes a positive run through WP-B1's real verifier: an authorizer that runs `verify_no_readers_authorization` on K's actual plan over WP-B1's test seed origin, from `begin` through Prepared to Closed. The test lives in a child module of WP-B1's test module (`seed/no_readers_authorization_k4_tests.rs`). Mutants K4-1 to K4-7:
+     - a base back in `current`;
+     - a head back in `replacement`;
+     - the anchor check reapplied to ABSENT;
+     - the empty-lists check dropped, killed by a K-side accepting authorizer while the composition shows that WP-B1 refuses too;
+     - `hold()` returning `Ok`;
+     - `closure()` returning `Ok`;
+     - the authority re-read.
+  6. **B round 3** (pool 56d63689) pins the approved-empty plan, and the negative that a non-empty `current` or `replacement` is refused with WP-B1's `Configuration` through B's authorizer. Neither WP-B1 nor B is relaxed.
 
 ## 5. Sequence
 
@@ -634,3 +726,54 @@ A read that cannot settle now is 503 `transfer_indeterminate`; every other refus
 - `cargo test --locked --features server --test server_guard_differential`: 23 passed.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --check`: clean.
 - `node --test tests/admin_tools.test.cjs`, `python tests/api_reference.py` (952 items), `tests/openapi_contract.py`, `tests/admin_route_coverage.py` and `tests/dashboard_tours.py site`: pass.
+
+## 8. Lane I: the campaign-binding verb
+
+Lane I implements the verb's body (section 4's "(a) The verb", and amendment 3's third and fourth lines) over WP-B1's loader, in the frozen order:
+1. It reads both target files (`backup_policy::read_limited`). One it cannot read is 400 `invalid_target`, before any store is connected.
+2. It connects to the authority with `cloud_recovery::connect_explicit`: the explicit key file, or else the target's managed identity, never an ambient key. A refusal keeps `RecoveryError`'s code, as 502.
+3. It reads the authority target again and requires the same bytes, or `invalid_target`.
+4. `render`, the testable core, parses both targets and reads the authority record through the connected coordination store. It refuses 409 `profile_unsupported` unless the record's writer profile is disposable-v1.
+5. It verifies `--tenant`'s chain with `load_no_readers_authorization`, over the record's installation, scope and lineage and the authority target file's exact bytes. A refusal is WP-B1's own (`no_readers_authorization::api`), for example 409 `seed_publish_receipt_mismatch` or 503 `cloud_store_unavailable`.
+6. It reads the authorization object by the verified reference, then the chain's `seed-intent.json` and `seed-receipt.json` by the references the verified authorization names. Each read (`read_exact`) is by name, bounded at WP-B1's 64 KiB, and must still have the reference's ETag and SHA-256.
+   - An object that changed or vanished since the chain verified is WP-B1's `Changed`, and an unconfirmed read its `Unreadable`: both 503, retried.
+   - A refused read is its `Store`: 502.
+7. It renders all four lines, then writes them. Nothing is written unless every step succeeds.
+
+The verb is read-only: it writes no object and authorizes nothing. B re-reads and re-verifies every printed object itself. The verb calls `ResolvedSeedOrigin::from_transfer` only to read, with the identity taken from the authority record, never from the wire.
+
+**Tests**, under `server::tenant_provisioning::campaign_binding`: 15, of which these 6 are lane I's. They replace item 0's `amendment2_the_verb_refuses_until_wp_b1`. `Seeded` is WP-B1's approved ABSENT genesis (`approved_publish`) over fake stores, published with the managed authority target's exact bytes.
+
+| Test | Pins |
+|---|---|
+| `e7_the_verb_reads_both_target_files_first` | a missing control or authority target file is `invalid_target`, and nothing is written |
+| `e7_the_verb_prints_the_verified_chains_four_lines` | the four lines, in order, byte for byte: the record's identity, and the verified chain's authorization, intent and receipt objects by name, ETag and exact bytes |
+| `e7_the_verb_refuses_an_unverified_chain_and_prints_nothing` | another tenant's chain, and the chain read with an equal target written differently, are `seed_publish_receipt_mismatch`, with nothing printed |
+| `e7_the_verb_names_only_a_disposable_v1_authority` | a legacy authority is `profile_unsupported`, with nothing printed |
+| `e7_each_product_object_is_read_by_its_digest_and_etag` | another SHA-256, ETag or name is 503 `cloud_store_unavailable`; an unconfirmed read is 503 and a refused one 502 `cloud_store_failed`; the object then reads again |
+| `e7_a_read_that_fails_after_the_chain_verified_prints_nothing` | the chain verifies, then the verb's own last read is unconfirmed: 503, and nothing is printed. A first world pins the read count (WP-B1 reads the receipt twice, the verb once more), so the fault lands on the verb's read |
+
+**Red.** The first 5 tests were written first, against stub `render` and `read_exact` seams that kept the scaffold's refusal. All 5 failed by assertion: `campaign_binding_unavailable` where `invalid_target`, `seed_publish_receipt_mismatch` or `profile_unsupported` was expected, and an `Err` where the success and exact-read tests unwrap. CB-0 and CB-0r replay those stubs against all 6 final tests.
+
+**Mutants.** Each is one exact replacement in `campaign_binding.rs` (`mutations-cb.ps1` over `mutate2.ps1` in the S5 session files), run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::campaign_binding` after a genuine baseline (`Compiling vlite`, 15 passed). The file is then restored and its SHA-256 checked. All 11 compiled, and all are killed by a failed assertion.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| CB-0 | `render` refuses `campaign_binding_unavailable` first (the scaffold) | `names_only_a_disposable_v1_authority`, `prints_the_verified_chains_four_lines`, `refuses_an_unverified_chain_and_prints_nothing`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-0r | `read_exact` refuses `campaign_binding_unavailable` first | `each_product_object_is_read_by_its_digest_and_etag`, `prints_the_verified_chains_four_lines`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-1 | `if record.writer_profile != Some(WriterProfile::DisposableV1) {` → `if false && ...` | `names_only_a_disposable_v1_authority` |
+| CB-2 | the chain verified against `&serde_json::to_vec(&authority).unwrap()`, not the file's exact bytes | `refuses_an_unverified_chain_and_prints_nothing` (the managed target re-serializes byte-identically, so only the spaced form tells) |
+| CB-3 | `if blob.etag != reference.etag \|\| sha256_hex(&blob.bytes) != reference.sha256 {` → `if blob.etag != reference.etag {` | `each_product_object_is_read_by_its_digest_and_etag` |
+| CB-4 | the same line → `if sha256_hex(&blob.bytes) != reference.sha256 {` | `each_product_object_is_read_by_its_digest_and_etag` |
+| CB-5 | a missing object → `StoreError::NotFound.into()` (404 `cloud_object_not_found`) | `each_product_object_is_read_by_its_digest_and_etag` |
+| CB-5u | an unconfirmed read → WP-B1's `Refused(Store)` (502) | `each_product_object_is_read_by_its_digest_and_etag`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-6 | the intent and receipt references swapped | `prints_the_verified_chains_four_lines` |
+| CB-7 | `out.write_all(b"early\n").ok();` before the chain is verified | `refuses_an_unverified_chain_and_prints_nothing`, `prints_the_verified_chains_four_lines`, `a_read_that_fails_after_the_chain_verified_prints_nothing` |
+| CB-8 | a failed receipt read first writes a partial line; the success path is unchanged | `a_read_that_fails_after_the_chain_verified_prints_nothing` only |
+
+**Validation:**
+- `cargo test --locked --features server --lib --no-fail-fast`: 3808 passed, 0 failed, 13 ignored.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo +1.100.0 fmt --check`: clean.
+- `admin.rs` is unchanged, so `s8-scenarios.test.ps1`'s pins are unaffected; it was not rerun.
+
+**Residual, NOT RUN.** Steps 2 and 3 (connecting to the authority and re-reading its target) are not exercised offline: they need a live store, Azurite or the S8 campaign. No Azure call was made.

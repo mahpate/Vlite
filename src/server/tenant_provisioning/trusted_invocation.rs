@@ -24,8 +24,9 @@
 //! - K's [`AbsentPlanInputs`] (S5 review AB1), which I composes from R
 //!   and B;
 //! - V's [`SuffixCustody`] (lane V request 2): each classification
-//!   round's expected lifecycle, and the live ownership check S6's ledger
-//!   runs around every effect.
+//!   round's expected lifecycle, the live ownership check S6's ledger
+//!   runs around every effect, and the ownership of epoch E's membership
+//!   seal (decision 39).
 //!
 //! Item 0 scaffold: `connect` refuses `qualification_missing`, and K's and
 //! V's views refuse. See `dd009-e7-scope.md`, section 4, "Item 0
@@ -46,6 +47,7 @@ use crate::server::{
     },
     image_quarantine::{self, Evidence, Unknown, records::RecordOwnership},
     reader_apply::closure::{self, ClosureError},
+    writer_authority::image::membership::{MembershipOwnership, Seal},
 };
 
 /// The trusted clock: the server's own, never a request's.
@@ -537,7 +539,20 @@ const UNWIRED_CUSTODY: &str = "DD-009 E7 amendment 3: V's suffix custody is wire
 /// in this invocation, field for field, and only while the held grant
 /// still owns the suffix (`Operations::suffix_holds`), the tenant's slot is
 /// still the transfer's at L, and the reservation is still retained.
-pub(in crate::server) trait SuffixCustody: RecordOwnership + Send + Sync {
+///
+/// It is also the ownership under which the retiring transfer seals epoch
+/// E's attempt membership (`Membership::seal`; decision 39, S2's V2-1):
+/// [`MembershipOwnership::check`] accepts exactly a [`Seal`] whose
+/// `operation_id`, `lifecycle_generation` (L), `fence` and
+/// `transfer_digest` (T) are the held grant's, and whose `successor_epoch`
+/// is T's landed epoch (E+1), under the same live custody. The seal is per
+/// epoch, so no round is involved; `sealed_unix_ms` is the ledger's and is
+/// not an ownership fact. A direct call names its trait:
+/// `RecordOwnership::check(&*custody, ..)` or
+/// `MembershipOwnership::check(&*custody, ..)`.
+pub(in crate::server) trait SuffixCustody:
+    RecordOwnership + MembershipOwnership + Send + Sync
+{
     /// The lifecycle `round` of this transfer's suffix records:
     /// - `context`: the binding's installation (as `incarnation`), scope
     ///   and lineage, the disposable-v1 profile, the authority prefix, and
@@ -586,6 +601,12 @@ impl AbsentPlanInputs for Unwired {
 
 impl RecordOwnership for Unwired {
     fn check(&self, _: &image_quarantine::Lifecycle) -> Evidence<()> {
+        Err(Unknown::Missing(UNWIRED_CUSTODY))
+    }
+}
+
+impl MembershipOwnership for Unwired {
+    fn check(&self, _: &Seal) -> Evidence<()> {
         Err(Unknown::Missing(UNWIRED_CUSTODY))
     }
 }

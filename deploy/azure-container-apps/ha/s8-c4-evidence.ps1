@@ -727,37 +727,96 @@ function Assert-VLiteS8C4BindingMatches($Binding, $Expected) {
     }
 }
 
+function ConvertFrom-VLiteS8C4MarkerLine($Line, [string]$Marker) {
+    # One "<marker> <JCS>" line (item 0 amendments 2 and 3): printable ASCII, at most 16 KiB (MAX_LINE), and
+    # canonical JSON whose schema is the marker. A missing line is refused here; callers map the refusal.
+    if ($Line -isnot [string] -or $Line.Length -gt 16384 -or $Line -cmatch '[^\x20-\x7e]' -or
+        -not $Line.StartsWith("$Marker ", [StringComparison]::Ordinal)) { throw 'line' }
+    $json = $Line.Substring($Marker.Length + 1)
+    $value = ConvertFrom-VLiteS8Json $json
+    if ($value -isnot [Collections.IDictionary] -or (ConvertTo-VLiteS8C4Canonical $value) -cne $json -or $value.schema -cne $Marker) { throw 'json' }
+    return $value
+}
+
+function ConvertFrom-VLiteS8C4ProductObject($Object, [string]$TenantId, [string[]]$Extra = @()) {
+    # A ProductObject (amendment 3): a product object's exact bytes in standard padded base64, their SHA-256 and
+    # length, and its product name and ETag. Only the bytes are kept as evidence; the ETag is never a retention_revision.
+    Assert-VLiteS8C4Fields $Object (@('schema', 'tenant_id', 'name', 'etag', 'raw_sha256', 'byte_length', 'bytes_base64') + $Extra)
+    Assert-VLiteS8C4Strings $Object @('tenant_id', 'name', 'etag', 'raw_sha256', 'bytes_base64')
+    $bytes = [Convert]::FromBase64String($Object.bytes_base64)
+    if ([Convert]::ToBase64String($bytes) -cne $Object.bytes_base64 -or (Get-VLiteS8Sha256 $bytes) -cne $Object.raw_sha256 -or
+        ($Object.byte_length -isnot [int] -and $Object.byte_length -isnot [long]) -or $bytes.Length -ne $Object.byte_length -or
+        $Object.tenant_id -cne $TenantId -or $Object.name.Length -eq 0 -or $Object.etag.Length -eq 0) { throw 'object' }
+    return @{ bytes = $bytes; name = $Object.name; etag = $Object.etag }
+}
+
 function ConvertFrom-VLiteS8C4ProductLines([string[]]$Lines) {
-    # S5's read-only campaign-binding verb (amendment 1(a)): only its first two stdout lines, each
-    # "<marker> <JCS>", printable ASCII and at most 16 KiB. The pretty report after them is never read.
+    # S5's read-only campaign-binding verb (item 0 amendments 2 and 3): only its first four stdout lines, each
+    # "<marker> <JCS>". The pretty report after them is never read.
     try {
-        $markers = @('vlite.dd009-product-binding/1', 'vlite.dd009-seed-authorization/1')
-        if (@($Lines).Count -lt 2) { throw 'lines' }
-        $values = @{}
-        for ($i = 0; $i -lt 2; $i++) {
-            $line = $Lines[$i]
-            if ($line -isnot [string] -or $line.Length -gt 16384 -or $line -cmatch '[^\x20-\x7e]' -or
-                -not $line.StartsWith("$($markers[$i]) ", [StringComparison]::Ordinal)) { throw 'line' }
-            $json = $line.Substring($markers[$i].Length + 1)
-            $value = ConvertFrom-VLiteS8Json $json
-            if ($value -isnot [Collections.IDictionary] -or (ConvertTo-VLiteS8C4Canonical $value) -cne $json -or $value.schema -cne $markers[$i]) { throw 'json' }
-            $values[$i] = $value
-        }
-        $product = $values[0]
+        $product = ConvertFrom-VLiteS8C4MarkerLine $Lines[0] 'vlite.dd009-product-binding/1'
         Assert-VLiteS8C4Fields $product @('schema', 'scope', 'archive', 'archive_target_digest')
         Assert-VLiteS8C4Schema $product.scope 'scope'
         Assert-VLiteS8C4Schema $product.archive 'tss'
         Assert-VLiteS8C4Schema $product.archive_target_digest 'archive-digest'
-        $authorization = $values[1]
-        Assert-VLiteS8C4Fields $authorization @('schema', 'tenant_id', 'name', 'etag', 'raw_sha256', 'byte_length', 'bytes_base64')
-        Assert-VLiteS8C4Strings $authorization @('tenant_id', 'name', 'etag', 'raw_sha256', 'bytes_base64')
-        $bytes = [Convert]::FromBase64String($authorization.bytes_base64)
-        if ([Convert]::ToBase64String($bytes) -cne $authorization.bytes_base64 -or (Get-VLiteS8Sha256 $bytes) -cne $authorization.raw_sha256 -or
-            ($authorization.byte_length -isnot [int] -and $authorization.byte_length -isnot [long]) -or $bytes.Length -ne $authorization.byte_length -or
-            $authorization.tenant_id -cne $product.scope.tenant_id -or $authorization.name.Length -eq 0 -or $authorization.etag.Length -eq 0) { throw 'authorization' }
-        return @{ scope = $product.scope; archive = $product.archive; archive_target_digest = $product.archive_target_digest
-            seed_authorization = @{ bytes = $bytes; name = $authorization.name; etag = $authorization.etag } }
+        $result = @{ scope = $product.scope; archive = $product.archive; archive_target_digest = $product.archive_target_digest }
+        # WP-B1 keeps each seed object at {prefix}seed-origins/v1/{tenant}/{leaf} in the authority target's
+        # coordination store, which is this scope's authority.
+        $origins = "$($product.scope.authority.prefix)seed-origins/v1/$($product.scope.tenant_id)/"
+        foreach ($entry in @(@(1, 'vlite.dd009-seed-authorization/1', 'seed_authorization', 'no-readers-authorization.json'),
+            @(2, 'vlite.dd009-seed-intent/1', 'seed_intent', 'seed-intent.json'), @(3, 'vlite.dd009-seed-receipt/1', 'seed_receipt', 'seed-receipt.json'))) {
+            $object = ConvertFrom-VLiteS8C4ProductObject (ConvertFrom-VLiteS8C4MarkerLine $Lines[$entry[0]] $entry[1]) $product.scope.tenant_id
+            if ($object.name -cne "$origins$($entry[3])") { throw 'seed-name' }
+            $result[$entry[2]] = $object
+        }
+        return $result
     } catch { throw 's8_c4_refused: product-half' }
+}
+
+function Test-VLiteS8C4StageIds($Value) {
+    # The live packet's grammar for a suffix stage (amendment 3): operation and attempt IDs of 1-128
+    # [A-Za-z0-9._-], and a positive safe-integer fence.
+    return ($Value.operation_id -is [string] -and $Value.operation_id -cmatch '\A[A-Za-z0-9._-]{1,128}\z' -and
+        $Value.attempt_id -is [string] -and $Value.attempt_id -cmatch '\A[A-Za-z0-9._-]{1,128}\z' -and
+        ($Value.fence -is [int] -or $Value.fence -is [long]) -and $Value.fence -ge 1 -and $Value.fence -le [long]9007199254740991)
+}
+
+function ConvertFrom-VLiteS8C4StageLine([string[]]$Lines, $Binding, [string]$OperationId) {
+    # transfer-stage's one line (amendment 3 P3): the attempt and fence the next work run for this operation
+    # claims, and the reservation claim object in the operations store's failover journal ({prefix}failover/).
+    # One stage serves one run; a lost ack needs a fresh stage.
+    try {
+        $value = ConvertFrom-VLiteS8C4MarkerLine $Lines[0] 'vlite.dd009-c4-stage/1'
+        $reservation = ConvertFrom-VLiteS8C4ProductObject $value $Binding.scope.tenant_id @('operation_id', 'attempt_id', 'fence')
+        $journal = "$($Binding.scope.operations.prefix)failover/"
+        if (-not (Test-VLiteS8C4StageIds $value) -or $value.operation_id -cne $OperationId -or
+            -not $reservation.name.StartsWith($journal, [StringComparison]::Ordinal) -or $reservation.name.Length -le $journal.Length) { throw 'stage' }
+        return @{ operation_id = $value.operation_id; attempt_id = $value.attempt_id; fence = [long]$value.fence; reservation = $reservation }
+    } catch { throw 's8_c4_refused: stage-line' }
+}
+
+function New-VLiteS8C4SeedPreflightStage($Product, $Retention) {
+    # Decision 36(e) as amendment 3 P3 rules: campaign-binding's seed intent and receipt, their exact bytes
+    # republished create-only, so each reference's retention_revision is the evidence ETag.
+    if ($Product -isnot [Collections.IDictionary] -or $Product.seed_intent.bytes -isnot [byte[]] -or $Product.seed_receipt.bytes -isnot [byte[]]) {
+        throw 's8_c4_refused: stage'
+    }
+    $stage = @{ kind = 'seed-preflight' }
+    foreach ($field in @('seed_intent', 'seed_receipt')) { $stage[$field] = New-VLiteS8C4Artifact $Product[$field].bytes 'application/json' $Retention }
+    Assert-VLiteS8C4Schema $stage 'stage'
+    return $stage
+}
+
+function New-VLiteS8C4SuffixLiveStage($Stage, $Retention) {
+    # The suffix-live stage from a parsed transfer-stage line: its operation, attempt and fence, and the
+    # reservation claim's exact bytes republished create-only. Checked before anything is published.
+    if ($Stage -isnot [Collections.IDictionary] -or $Stage.reservation.bytes -isnot [byte[]] -or -not (Test-VLiteS8C4StageIds $Stage)) {
+        throw 's8_c4_refused: stage'
+    }
+    $reservation = New-VLiteS8C4Artifact $Stage.reservation.bytes 'application/json' $Retention
+    $result = @{ kind = 'suffix-live'; operation_id = $Stage.operation_id; attempt_id = $Stage.attempt_id; fence = $Stage.fence; reservation = $reservation }
+    Assert-VLiteS8C4Schema $result 'stage'
+    return $result
 }
 
 function New-VLiteS8C4CampaignBinding($Expected, $Product, $Incarnations) {
@@ -806,9 +865,10 @@ function New-VLiteS8C4PacketResult($Packet, $Observations, $Evaluation, $Expecte
 function New-VLiteS8C4Foundation($State, $Expected, $LedgerRecords, [byte[]]$LedgerBytes, $PolicyApproval, $SeedAuthorization) {
     # Decision 36(d): taken after seed genesis; seed_authorization holds WP-B1's exact retained bytes.
     try { Assert-VLiteS8C4Schema $PolicyApproval 'artifact'; Assert-VLiteS8C4Schema $SeedAuthorization 'artifact' } catch { throw 's8_c4_refused: foundation-input' }
+    $ledgerLines = Measure-VLiteS8C4Ledger $LedgerBytes $LedgerRecords
     $observations = Invoke-VLiteS8C4Collect $State $Expected
     $evaluation = Test-VLiteS8C4 $observations $Expected $LedgerRecords
-    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $LedgerRecords $LedgerBytes
+    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $ledgerLines $LedgerBytes
     $packet.schema = 'vlite.s8-c4-foundation/1'
     $packet.binding = $Expected.binding
     $packet.binding_digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $Expected.binding)
@@ -818,14 +878,46 @@ function New-VLiteS8C4Foundation($State, $Expected, $LedgerRecords, [byte[]]$Led
     return (New-VLiteS8C4PacketResult $packet $observations $evaluation $Expected)
 }
 
-function New-VLiteS8C4PacketCommon($Observations, $Evaluation, $LedgerRecords, [byte[]]$LedgerBytes) {
+# Packet B reads a ledger artifact with a 16 MiB cap, the bound Read-VLiteS8Ledger also enforces.
+$script:VLiteS8C4LedgerLimit = 16MB
+
+function Measure-VLiteS8C4Ledger([byte[]]$Bytes, $LedgerRecords) {
+    # The ledger artifact is the run ledger's exact JSONL, read as packet B reads it: strict UTF-8, empty or
+    # LF-terminated, each line a JSON object. ledger_records counts those lines, never the latest records, since a
+    # run appends a line per state change. LedgerRecords must be exactly the latest line per resource in first-seen
+    # order, which Read-VLiteS8Ledger returns for these bytes, so a packet is evaluated over the ledger it retains.
+    try {
+        if ($null -eq $Bytes -or $Bytes.Length -gt $script:VLiteS8C4LedgerLimit) { throw 'size' }
+        $jsonl = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+        if ($jsonl.Length -gt 0 -and -not $jsonl.EndsWith("`n")) { throw 'torn' }
+        $lines = $jsonl.Split([char]10)
+        $latest = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        $order = [Collections.Generic.List[string]]::new()
+        for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+            # The parser reads a one-element array as its element, so the line itself must open an object.
+            if (-not $lines[$i].StartsWith('{', [StringComparison]::Ordinal)) { throw 'line' }
+            $record = ConvertFrom-VLiteS8Json $lines[$i]
+            if ($record -isnot [Collections.IDictionary] -or $record.resourceId -isnot [string]) { throw 'line' }
+            if (-not $latest.ContainsKey($record.resourceId)) { $order.Add($record.resourceId) }
+            $latest[$record.resourceId] = $record
+        }
+        $records = @($LedgerRecords)
+        if ($records.Count -ne $order.Count) { throw 'records' }
+        for ($i = 0; $i -lt $order.Count; $i++) {
+            if ((ConvertTo-VLiteS8Canonical $records[$i]) -cne (ConvertTo-VLiteS8Canonical $latest[$order[$i]])) { throw 'records' }
+        }
+        return [long]($lines.Count - 1)
+    } catch { throw 's8_c4_refused: ledger' }
+}
+
+function New-VLiteS8C4PacketCommon($Observations, $Evaluation, [long]$LedgerLines, [byte[]]$LedgerBytes) {
     $scans = @{}
     foreach ($scan in $Observations.scans) {
         $scans[$scan.kind] = @{ kind = $scan.kind; request_sha256 = $scan.request_sha256; pages = $scan.pages; status = $scan.status }
     }
     return @{ predicate = 'no-legitimate-unretained-reader/1'
         ledger = (New-VLiteS8C4Artifact $LedgerBytes 'application/x-ndjson' $Observations)
-        ledger_records = [long]@($LedgerRecords).Count
+        ledger_records = $LedgerLines
         scans = @(foreach ($key in (Get-VLiteS8C4SortedStrings @($scans.Keys))) { $scans[$key] })
         bypass = @{ digest = (Get-VLiteS8C4Tagged 'vlite.s8-c4-bypass/1' (Get-VLiteS8C4CanonicalBytes @($Evaluation.bypass)))
             nonempty = (@($Evaluation.bypass).Count -gt 0) }
@@ -839,20 +931,27 @@ function New-VLiteS8C4Live($State, $Expected, $LedgerRecords, [byte[]]$LedgerByt
     if ($foundationPacket.schema -cne 'vlite.s8-c4-foundation/1') { throw 's8_c4_refused: foundation' }
     Assert-VLiteS8C4Schema $Stage 'stage'
     Assert-VLiteS8C4Expected $Expected
+    $ledgerLines = Measure-VLiteS8C4Ledger $LedgerBytes $LedgerRecords
     $bindingDigest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $Expected.binding)
     if ((ConvertTo-VLiteS8C4Canonical $foundationPacket.binding_digest) -cne (ConvertTo-VLiteS8C4Canonical $bindingDigest)) { throw 's8_c4_refused: c4_binding_mismatch' }
+    # Packet B's prefix rule: the live ledger starts with the foundation's exact bytes, which are exactly
+    # foundation.ledger_records lines.
     $original = $Foundation.Artifacts[$foundationPacket.ledger.raw_sha256]
-    if ($original -isnot [byte[]] -or (Get-VLiteS8Sha256 $original) -cne $foundationPacket.ledger.raw_sha256 -or $LedgerBytes.Length -lt $original.Length) {
+    $foundationLines = 0
+    if ($original -is [byte[]]) {
+        for ($at = [Array]::IndexOf($original, [byte]10); $at -ge 0; $at = [Array]::IndexOf($original, [byte]10, $at + 1)) { $foundationLines++ }
+    }
+    if ($original -isnot [byte[]] -or (Get-VLiteS8Sha256 $original) -cne $foundationPacket.ledger.raw_sha256 -or $LedgerBytes.Length -lt $original.Length -or
+        $foundationLines -ne $foundationPacket.ledger_records) {
         throw 's8_c4_refused: c4_ledger_rewritten'
     }
     for ($i = 0; $i -lt $original.Length; $i++) {
         if ($LedgerBytes[$i] -ne $original[$i]) { throw 's8_c4_refused: c4_ledger_rewritten' }
     }
-    if (@($LedgerRecords).Count -lt $foundationPacket.ledger_records) { throw 's8_c4_refused: c4_ledger_rewritten' }
     $observations = Invoke-VLiteS8C4Collect $State $Expected
     if ([string]::CompareOrdinal($observations.observed_from, $foundationPacket.observed_to) -lt 0) { throw 's8_c4_refused: foundation-time' }
     $evaluation = Test-VLiteS8C4 $observations $Expected $LedgerRecords
-    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $LedgerRecords $LedgerBytes
+    $packet = New-VLiteS8C4PacketCommon $observations $evaluation $ledgerLines $LedgerBytes
     $packet.schema = 'vlite.s8-c4-live/1'
     $packet.foundation = New-VLiteS8C4Artifact $Foundation.Bytes 'application/json' $observations
     $packet.foundation_digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $Foundation.Bytes
@@ -972,9 +1071,7 @@ function Assert-VLiteS8C4Schema($Value, [string]$Type, [string]$Domain = '') {
                     Assert-VLiteS8C4Schema $Value.seed_intent 'artifact'; Assert-VLiteS8C4Schema $Value.seed_receipt 'artifact'
                 } elseif ($Value.kind -ceq 'suffix-live') {
                     Assert-VLiteS8C4Fields $Value @('kind', 'operation_id', 'attempt_id', 'fence', 'reservation')
-                    Assert-VLiteS8C4Strings $Value @('operation_id', 'attempt_id')
-                    if (($Value.fence -isnot [int] -and $Value.fence -isnot [long]) -or $Value.fence -le 0 -or $Value.fence -gt [long]9007199254740991 -or
-                        $Value.operation_id -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z' -or $Value.attempt_id -cnotmatch '\A[A-Za-z0-9._-]{1,128}\z') { throw 's8_c4_refused: stage' }
+                    if (-not (Test-VLiteS8C4StageIds $Value)) { throw 's8_c4_refused: stage' }
                     Assert-VLiteS8C4Schema $Value.reservation 'artifact'
                 } else { throw 's8_c4_refused: stage' }
             } catch { throw 's8_c4_refused: stage' }

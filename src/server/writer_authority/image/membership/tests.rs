@@ -739,3 +739,103 @@ fn a_start_in_a_sealed_epoch_has_its_own_conflict_code() {
         "{refused}"
     );
 }
+
+/// Binding 1: the seal re-checks its custody immediately before its head
+/// write, so an owner that loses custody after the first check writes
+/// nothing and the epoch stays open (S2 owner mutant MO2).
+#[test]
+fn a_seal_that_loses_custody_before_its_head_write_writes_nothing() {
+    struct LostAfterFirst(std::sync::atomic::AtomicUsize);
+    impl MembershipOwnership for LostAfterFirst {
+        fn check(&self, _: &Seal) -> Evidence<()> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(Unknown::Changed)
+            }
+        }
+    }
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    membership.register(draft()).unwrap();
+    let names = memory.names();
+    let head = memory.raw(&membership.head_name());
+    assert_eq!(
+        membership.seal(seal(), &LostAfterFirst(0.into())),
+        Err(Unknown::Changed)
+    );
+    assert_eq!(memory.names(), names);
+    assert_eq!(memory.raw(&membership.head_name()), head);
+    assert!(matches!(membership.sealed(), Err(Unknown::Missing(_))));
+    assert!(membership.register(other()).is_ok(), "the epoch stays open");
+}
+
+/// A start whose context names another incarnation, scope, lineage or store
+/// prefix than the epoch's chain refuses before it creates its member, so
+/// the chain stays walkable (S2 owner mutant MO3).
+#[test]
+fn a_registration_from_another_context_family_refuses_and_writes_nothing() {
+    for field in ["incarnation", "scope", "lineage", "store_prefix"] {
+        let memory = Memory::default();
+        let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+        let first = membership.register(draft()).unwrap();
+        let mut foreign = other();
+        match field {
+            "incarnation" => foreign.context.incarnation = "fedcba9876543210".into(),
+            "scope" => foreign.context.scope = "tenant-b".into(),
+            "lineage" => foreign.context.lineage = "00000000000000bb".into(),
+            _ => foreign.context.store_prefix = "vlite/other/".into(),
+        }
+        let names = memory.names();
+        unavailable(membership.register(foreign).unwrap_err());
+        assert_eq!(memory.names(), names, "{field}");
+        assert_eq!(membership.lookup(NONCE), Ok((first, None)), "{field}");
+    }
+}
+/// An unlinked object that reuses a linked member's nonce is never linked:
+/// the registration refuses before any head effect, and the chain stays
+/// walkable (S2 owner mutant MO4).
+#[test]
+fn an_unlinked_duplicate_of_a_linked_nonce_is_never_linked() {
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    let first = membership.register(draft()).unwrap();
+    let head = memory.raw(&membership.head_name()).unwrap();
+    let mut duplicate = first.clone();
+    duplicate.seq = 2;
+    duplicate.prior = serde_json::from_slice::<Head>(&head).unwrap().tip;
+    duplicate.volume = "e".repeat(32);
+    memory.set_raw(
+        &membership.member_name(2),
+        &serde_json::to_vec(&duplicate).unwrap(),
+    );
+    unavailable(membership.register(other()).unwrap_err());
+    assert_eq!(memory.raw(&membership.head_name()), Some(head));
+    assert_eq!(membership.lookup(NONCE), Ok((first, None)));
+}
+/// An unlinked object whose `prior` is not the head's tip is never linked:
+/// the registration refuses before any head effect, and the chain stays
+/// walkable (S2 owner mutant MO5).
+#[test]
+fn an_unlinked_member_with_a_wrong_prior_is_never_linked() {
+    let memory = Memory::default();
+    let membership = Membership::open(&memory, PREFIX, 2).unwrap();
+    let first = membership.register(draft()).unwrap();
+    let head = memory.raw(&membership.head_name()).unwrap();
+    let nonce = "11".repeat(16);
+    let stray = Member {
+        seq: 2,
+        prior: Some("a".repeat(64)),
+        operation_id: format!("start-{nonce}"),
+        child: format!("a-{nonce}"),
+        nonce,
+        ..first.clone()
+    };
+    memory.set_raw(
+        &membership.member_name(2),
+        &serde_json::to_vec(&stray).unwrap(),
+    );
+    unavailable(membership.register(other()).unwrap_err());
+    assert_eq!(memory.raw(&membership.head_name()), Some(head));
+    assert_eq!(membership.lookup(NONCE), Ok((first, None)));
+}

@@ -28,14 +28,16 @@ The rulings are checked from each row's fields, not row by row:
   32; boundary CR-HA-R1), so rd stays refused and uncreated, and S8-09 is NOT PASSED. The
   bootstrap transfer runs the no-reader path. Its closure's only source is decision 32(b)'s
   authentic seeded-ABSENT proof, valid only while C1-C6 hold; without it the closure stays Pending;
-- a platform fault (decision 20(b)) targets w0, w1 or gw, never the driver job (F6). ARM has no
+- no row uses the second writer (w1): the seeded bootstrap is the tenant's only transfer, so w1 is
+  deferred with the blocked second-transfer rows (decision 35(h); boundary CR-HA-R3, which adds it
+  back), and the table refuses a row that uses it;
+- a platform fault (decision 20(b)) targets w0 or gw, never the driver job (F6). ARM has no
   replica delete (replicas are get and list only), and the EmptyDir volume lives with its replica,
   so replica deletion and EmptyDir loss are revision restarts; scale 0<->1 is deactivate, then
   activate, of the same revision.
-Both writers are disposable-v1 on the one seeded tenant (ruling A). The driver keeps the writer not
-in use at 0 replicas, with the same deactivate and activate actions, so exactly one writer contends
-for each claim after a transfer: w0 claims at the bootstrap transfer. w1 stays at 0 replicas,
-because its activation was the second transfer, which decision 33(d) blocks.
+w0 is the one writer, disposable-v1 on the one seeded tenant (ruling A), and it alone contends for
+the bootstrap transfer's claim. The writer a second transfer would start is w1, deferred with the
+rows that need that transfer.
 -Mode Plan prints the table with each row's status in this harness version. Run refuses until the
 go, so every live and refusal row waits for it and for its own prerequisites.
 #>
@@ -43,6 +45,7 @@ go, so every live and refusal row waits for it and for its own prerequisites.
 $script:VLiteS8ScenarioCases = @('S8-01', 'S8-02', 'S8-03', 'S8-04', 'S8-05', 'S8-06', 'S8-07', 'S8-08', 'S8-09', 'S8-10',
     'S8-11', 'S8-12', 'S8-13', 'S8-14', 'campaign')
 $script:VLiteS8ScenarioDispositions = @('live', 'refusal', 'offline', 'incomplete', 'not-passed', 'blocked')
+# rd and w1 stay known names, so a row that uses either refuses with its own decision (32, 35(h)).
 $script:VLiteS8ScenarioRoles = @('w0', 'w1', 'rd', 'gw', 'drv')
 # Prerequisites beyond the go itself. K1b was the reader's alone (decision 32).
 $script:VLiteS8ScenarioPrerequisites = @('S5 slice E', 'K2b')
@@ -60,7 +63,7 @@ $script:VLiteS8ScenarioSuites = [ordered]@{
     S7 = @('B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08', 'B09', 'B10', 'B11', 'C01', 'R01', 'R02', 'R03', 'N01',
         'F01', 'F02', 'A01', 'A02')
 }
-$script:VLiteS8FaultTargets = @('w0', 'w1', 'gw')
+$script:VLiteS8FaultTargets = @('w0', 'gw')
 $script:VLiteS8PlatformFaults = [ordered]@{
     'revision-restart' = @('restart')
     'replica-deletion' = @('restart')
@@ -84,6 +87,8 @@ function New-VLiteS8Coverage([string]$Suite, [string[]]$Scenarios = @(), [string
 function Get-VLiteS8Scenarios {
     # A fresh table on every call, so no caller can change another's.
     $slice = 'S5 slice E'
+    # Decision 35(h): each blocked second-transfer row records the deferred second writer.
+    $deferred = ' w1, the second writer this transfer would start, is deferred with the row (decision 35(h)); CR-HA-R3 adds w1 back.'
     $allFaults = @(foreach ($fault in $script:VLiteS8PlatformFaults.Keys) { New-VLiteS8Fault $fault 'w0' })
     return ,@(
         (New-VLiteS8Scenario 'campaign-driver' 'campaign' 'Driver job executions' 'live' -Uses 'drv' -Requires $slice -Note (
@@ -98,7 +103,7 @@ function Get-VLiteS8Scenarios {
             'product''s preflight refuses (aca.rs preflight), and the qualification protocol''s quota_storage gate stays ' +
             'quota_unproven. S8-11''s isolated disk-full quota is the same open decision. Live, set_readers refuses before ' +
             'preflight (S8-09-set-readers), so no S8 step reaches it (ruling B).')),
-        (New-VLiteS8Scenario 'S8-01' 'S8-01' 'Image, app, revision, replica, head and attempt identity' 'live' -Uses @('w0', 'w1', 'gw', 'drv') `
+        (New-VLiteS8Scenario 'S8-01' 'S8-01' 'Image, app, revision, replica, head and attempt identity' 'live' -Uses @('w0', 'gw', 'drv') `
             -Requires $slice -Transfer 'bootstrap' -Faults $allFaults -Note (
             'Every app runs the phase-1 receipt''s digest. App, revision, replica and container identity are captured at each ' +
             'observation; writer_image_receipt and writer_image_quarantined come from the logs (decisions 20(c), 25(c)); ' +
@@ -106,7 +111,7 @@ function Get-VLiteS8Scenarios {
             'restarted writer refuses writer_authority_claimed (explicit failover is required, 33(b)), and no transfer ' +
             'follows: decision 33(d) blocks the second. Each fault repetition records the exact app, revision, replica and ' +
             'container identities and Pending, the bootstrap suffix''s state; nothing is inferred as disposal (33(a), 33(d)).')),
-        (New-VLiteS8Scenario 'S8-02' 'S8-02' 'Private volume and no key: the ARM projections' 'live' -Uses @('w0', 'w1', 'gw') -Note (
+        (New-VLiteS8Scenario 'S8-02' 'S8-02' 'Private volume and no key: the ARM projections' 'live' -Uses @('w0', 'gw') -Note (
             'Each app''s template, identity, volumes and environment-variable names: no Azure Files or NFS volume, no ' +
             'environment storage binding and no shared key; secrets only as /run/vlite files. Each writer start checks its ' +
             'capacity file, whose filesystem is the private volume''s statfs name (decision 24(d)).')),
@@ -117,7 +122,7 @@ function Get-VLiteS8Scenarios {
         (New-VLiteS8Scenario 'S8-03' 'S8-03' 'Seeded install' 'live' -Uses @('w0', 'drv') -Requires $slice -Transfer 'bootstrap' -Note (
             'Decision 23(c): the seed, then authority seed-publish (the E=1 head), then tenant-deployment transfer-report | ' +
             'transfer --request-file | work moves E=1 to E=2 and hands the guard off; w0 restores the seed set and claims ' +
-            '(S2c), with w1 at 0 replicas so that w0 alone contends (ruling A). Route activation, which ends the ' +
+            '(S2c), as the plan''s one writer, so it alone contends (ruling A). Route activation, which ends the ' +
             'protocol''s one approved first install, is slice E''s (23.5(d)); until then S8 observes w0 directly. The ' +
             'bootstrap lands and w0 serves, but its suffix stays Pending with custody held (33(b)), so no row expects it ' +
             'to complete. Decision 32(b): its no-reader closure''s only source is the authentic seeded-ABSENT proof, valid ' +
@@ -134,8 +139,8 @@ function Get-VLiteS8Scenarios {
             'writer_image_base_missing.')),
         (New-VLiteS8Scenario 'S8-03-fresh-install' 'S8-03' 'True fresh install' 'offline' -Codes 'writer_image_base_missing' `
             -CoveredBy (New-VLiteS8Coverage 'S2' 'disposable-fresh-install' (
-                'Not live-qualified (E4 ruling 1): a live run would need a second tenant, and none is provisioned for it; w0 ' +
-                'and w1 share the seeded tenant''s one authority target.')) -Note (
+                'Not live-qualified (E4 ruling 1): a live run would need a second tenant, and none is provisioned for it; the ' +
+                'run''s one authority target is the seeded tenant''s.')) -Note (
             'authority init --writer-profile disposable-v1, then a disposable writer: refused, the PRD''s fresh-install ' +
             'boundary (decisions 20(a), 23(c)).')),
         (New-VLiteS8Scenario 'S8-03-interruptions' 'S8-03' 'Interruptions of the seeded install' 'offline' `
@@ -157,13 +162,13 @@ function Get-VLiteS8Scenarios {
             'on Container Apps the seeded bootstrap stays Pending with custody held (33(b)), so the held slot refuses the ' +
             'next transfer. Slice E alone does not unblock it. Its design: crash only the writer, then transfer-report | ' +
             'transfer | work; w1 restores the selected base with the route withheld (23.5(d)). The restarted writer''s ' +
-            'writer_authority_claimed refusal is observed in S8-01.')),
+            'writer_authority_claimed refusal is observed in S8-01.' + $deferred)),
         (New-VLiteS8Scenario 'S8-05-interruptions' 'S8-05' 'Interrupted replay and a kill after the claim' 'offline' `
             -CoveredBy (New-VLiteS8Coverage 'S7' @('B11', 'C01')) -Note 'A process stop at a precise point needs a barrier (decision 20(b)).'),
         (New-VLiteS8Scenario 'S8-06A' 'S8-06' 'Transfer ordering, case A' 'blocked' -Transfer 'second' -Note (
             'Decision 33(d): BLOCKED / NOT EXECUTED in this delivery. Case A needs a second transfer, which the seeded ' +
             'bootstrap''s held custody blocks (33(b)). Slice E alone does not unblock it. Its design: w0 stays alive and its ' +
-            'staged head CAS finishes before the transfer; the base includes exactly that publication (23.5(d)).')),
+            'staged head CAS finishes before the transfer; the base includes exactly that publication (23.5(d)).' + $deferred)),
         (New-VLiteS8Scenario 'S8-06B' 'S8-06' 'Transfer ordering, case B and transfer between restore and claim' 'offline' `
             -CoveredBy (New-VLiteS8Coverage 'S7' @('B01', 'B03')) -Note 'They need barriers, so they run only in S7 (23.5(d)).'),
         (New-VLiteS8Scenario 'S8-07' 'S8-07' 'Paused writer, open handles and the orphan' 'offline' `
@@ -173,7 +178,7 @@ function Get-VLiteS8Scenarios {
         (New-VLiteS8Scenario 'S8-08' 'S8-08' 'Acknowledgement after the transfer, live part' 'blocked' -Transfer 'second' -Note (
             'Decision 33(d): BLOCKED / NOT EXECUTED in this delivery. Its transfer is the tenant''s second, which the seeded ' +
             'bootstrap''s held custody blocks (33(b)). Slice E alone does not unblock it. Its design: the production verb; ' +
-            'the recheck observes E+1, and new checks refuse acknowledgement (23.5(d)).')),
+            'the recheck observes E+1, and new checks refuse acknowledgement (23.5(d)).' + $deferred)),
         (New-VLiteS8Scenario 'S8-08-residual' 'S8-08' 'Acknowledgement residual' 'offline' -CoveredBy (New-VLiteS8Coverage 'S7' @('B02', 'B07')) `
             -Note 'The paused acknowledgement needs barriers, so it runs in S7 (23.5(d)).'),
         (New-VLiteS8Scenario 'S8-09' 'S8-09' 'Reader new-epoch reseed' 'not-passed' -Codes @('reader_enrollment_unproven',
@@ -201,7 +206,7 @@ function Get-VLiteS8Scenarios {
             'Decision 33(d): BLOCKED / NOT EXECUTED in this delivery. It measures each claim after a transfer, through the ' +
             'second, which the seeded bootstrap''s held custody blocks (33(b)). Slice E alone does not unblock it. Its ' +
             'design: restore and readiness intervals at each claim, with the capacity file''s budgets from an approved ' +
-            'measurement manifest, never fixture numbers (decision 24(d)).')),
+            'measurement manifest, never fixture numbers (decision 24(d)).' + $deferred)),
         (New-VLiteS8Scenario 'S8-11-disk-full' 'S8-11' 'Full volume during download or replay' 'offline' `
             -CoveredBy (New-VLiteS8Coverage 'S7' @('F01', 'F02')) -Note (
             'The one-shot StorageFull injection stays out of deployed images (D-S8-1). An isolated live quota is OD-006 ' +
@@ -210,7 +215,7 @@ function Get-VLiteS8Scenarios {
             'Decision 33(d): BLOCKED / NOT EXECUTED in this delivery. A nonempty acknowledged suffix needs a serving writer, ' +
             'so its transfer is the tenant''s second, which the seeded bootstrap''s held custody blocks (33(b)). Slice E ' +
             'alone does not unblock it. Its design: the loss report is transfer-report''s output; the transfer request ' +
-            'acknowledges it, and T requires that exact acknowledgement (23.5(d)).')),
+            'acknowledges it, and T requires that exact acknowledgement (23.5(d)).' + $deferred)),
         (New-VLiteS8Scenario 'S8-13' 'S8-13' 'Admission budget' 'offline' -CoveredBy (New-VLiteS8Coverage 'S7' @('A01', 'A02')) -Note (
             'A stopped archive needs the fault seam (decision 20(b)).')),
         (New-VLiteS8Scenario 'S8-14' 'S8-14' 'Quarantine and lifecycle: no destructive collection' 'live' -Uses @('w0', 'drv') -Requires $slice `
@@ -260,6 +265,10 @@ function Assert-VLiteS8Scenarios($Rows) {
         # Decision 32, before any prerequisite, so no requirement can admit the absent reader.
         if ($row.uses -ccontains 'rd') {
             throw "$label uses the reader app, which is absent by decision 32: readers on seeded tenants (boundary CR-HA-R1)"
+        }
+        # Decision 35(h), likewise: the seeded bootstrap is the tenant's only transfer, so no row starts w1.
+        if ($row.uses -ccontains 'w1') {
+            throw "$label uses the second writer w1, which is deferred by decision 35(h): the seeded bootstrap is the tenant's only transfer (boundary CR-HA-R3)"
         }
         if (-not (Test-VLiteS8ScenarioNames $row.requires $script:VLiteS8ScenarioPrerequisites)) { throw "$label requires an unknown or repeated prerequisite" }
         if ($row.transfer -isnot [string] -or $row.transfer -cnotin $script:VLiteS8ScenarioTransfers) { throw "$label has an unknown transfer" }
@@ -322,7 +331,7 @@ function Assert-VLiteS8Scenarios($Rows) {
 function Get-VLiteS8FaultActions($Plan, $Fault) {
     # The exact ARM revision actions of one platform fault on a run-owned app, one per pipeline
     # item. The run reads the app's active revision first; it is a placeholder here.
-    if ($Fault.target -isnot [string] -or $Fault.target -cnotin $script:VLiteS8FaultTargets) { throw 'a platform fault targets w0, w1 or gw' }
+    if ($Fault.target -isnot [string] -or $Fault.target -cnotin $script:VLiteS8FaultTargets) { throw 'a platform fault targets w0 or gw' }
     if ($Fault.fault -isnot [string] -or $Fault.fault -cnotin @($script:VLiteS8PlatformFaults.Keys)) { throw "unknown platform fault '$($Fault.fault)'" }
     $id = (Get-VLiteS8RunIds $Plan.runId).apps[$Fault.target]
     $api = $script:VLiteS8ArmApi['Microsoft.App/containerApps']
@@ -332,15 +341,15 @@ function Get-VLiteS8FaultActions($Plan, $Fault) {
 }
 
 function Assert-VLiteS8FaultActionScope($Plan, $Actions) {
-    # Decision 21: a fault reaches only w0, w1 or gw of this run, by exact ID, through one of the
-    # three revision actions; never the driver job, the reader, an original or another group.
+    # Decision 21: a fault reaches only w0 or gw of this run, by exact ID, through one of the three
+    # revision actions; never the driver job, the reader, the deferred w1, an original or another group.
     $ids = Get-VLiteS8RunIds $Plan.runId
     $api = [regex]::Escape($script:VLiteS8ArmApi['Microsoft.App/containerApps'])
     $apps = @(foreach ($role in $script:VLiteS8FaultTargets) { [regex]::Escape($ids.apps[$role]) })
     $pattern = "\A(?:$($apps -join '|'))/revisions/$([regex]::Escape($script:VLiteS8RevisionPlaceholder))/(?:restart|activate|deactivate)\?api-version=$api\z"
     foreach ($action in @($Actions)) {
         if ($action -isnot [Collections.IDictionary] -or $action.method -cne 'POST' -or $action.path -isnot [string] -or $action.path -cnotmatch $pattern) {
-            throw "a platform fault reaches beyond w0, w1 and gw of this run: $($action.method) $($action.path)"
+            throw "a platform fault reaches beyond w0 and gw of this run: $($action.method) $($action.path)"
         }
     }
 }

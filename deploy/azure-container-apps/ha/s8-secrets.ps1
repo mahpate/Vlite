@@ -23,9 +23,9 @@ and no role gets a bearer or admin token (README "Private material").
 $script:VLiteS8SecretGeneration = 1
 # Decision 25 ruling 1: exactly templates.ps1's generation-1 set per role (sorted ordinally).
 # F2e ruling 1: the absent reader's set, and its reader.json projection, are dropped (decision 32).
+# Decision 35(h): so is the deferred second writer's; CR-HA-R3 adds w1 back.
 $script:VLiteS8SecretNames = @{
     w0 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1')
-    w1 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1')
     gw = @('control-target-g1', 'gateway-config-g1', 'gw-seed-g1', 'verify-g1')
     drv = @('archive-target-g1', 'control-target-g1')
 }
@@ -258,6 +258,7 @@ function Invoke-VLiteS8GatewayKeygen {
 
 function Get-VLiteS8SecretValues($Plan, [string]$Role, $Material, [string]$ClientId) {
     if ($Role -ceq 'rd') { throw 'the reader app is absent by decision 32: no reader secrets are projected (boundary CR-HA-R1)' }
+    if ($Role -ceq 'w1') { throw 'the second writer w1 is deferred by decision 35(h): no w1 secrets are projected (boundary CR-HA-R3)' }
     if (-not $script:VLiteS8SecretNames.ContainsKey($Role)) { throw "no secret set for $Role" }
     if ($null -eq $Material -or $Material.runId -cne $Plan.runId) { throw "secret values need this run's in-memory keygen material" }
     if ($ClientId -cnotmatch $script:VLiteS8GuidPattern) { throw "$Role targets need its identity's client ID" }

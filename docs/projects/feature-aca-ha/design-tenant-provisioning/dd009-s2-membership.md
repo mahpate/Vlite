@@ -283,6 +283,13 @@ checkout:
 | `cargo test --locked --features server --test writer_membership_azurite -- --ignored --nocapture` | 1 passed against locally started Azurite 3.38.0; both real-CAS interleavings executed |
 | `git diff --check` | PASS |
 
+**Follow-up P1-1 (S2 owner review).** The race now reads its endpoint from
+`VLITE_AZURITE_BLOB_ENDPOINT`, as every other Azurite target does, and asserts
+loopback `http` and the `/devstoreaccount1` path. CI already exports
+`http://127.0.0.1:10000/devstoreaccount1`. Run it locally as:
+
+`VLITE_AZURITE_BLOB_ENDPOINT=http://127.0.0.1:<port>/devstoreaccount1 cargo test --locked --features server --test writer_membership_azurite -- --ignored`
+
 The 19 membership tests include the twelve hook-driven register/seal scheduling
 points, twelve independently constructed invalid chains, invalid heads and
 unlinked members, full-chain and invalid-draft refusal, unknown claim writes,

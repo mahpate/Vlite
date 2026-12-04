@@ -275,9 +275,13 @@ impl Operations {
     /// It writes the completion manifest, appends `SealPrepared` naming it
     /// and closes the suffix. A `SealPrepared` already committed after this
     /// completion froze its manifest and is reused, so a retry seals the
-    /// same terminal bytes. Then the terminal is created from the manifest
-    /// ([`Self::sealed_suffix`]). Once the suffix is closed this only
-    /// finishes that, and refuses another completion.
+    /// same terminal bytes. Both writes are single flight (the E7 entry
+    /// requirement): the append only follows the log's tail validated here,
+    /// and the close only closes over that `SealPrepared`. An event the
+    /// same grant appended meanwhile refuses `suffix_tail_changed` and
+    /// leaves the suffix open, with custody held. Then the terminal is
+    /// created from the manifest ([`Self::sealed_suffix`]). Once the suffix
+    /// is closed this only finishes that, and refuses another completion.
     pub(in crate::server) fn seal_transfer_suffix(
         &self,
         intent: &Intent,
@@ -325,25 +329,31 @@ impl Operations {
             sealed_unix_ms: now,
             terminal_digest: String::new(),
         };
-        match prepared(&committed) {
+        // The E7 entry requirement (per-grant single flight): `SealPrepared`
+        // is appended only right after the tail validated here, and the
+        // close only closes over that exact `SealPrepared`.
+        let tail = log.references.last().ok_or_else(state_invalid)?.clone();
+        let sealed = match prepared(&committed) {
             Some(reference) => {
                 let frozen = self.read_manifest(&intent.operation_id, reference)?;
                 if frozen != expected.at(frozen.sealed_unix_ms)? {
                     return Err(mismatch());
                 }
+                tail
             }
             None => {
                 let reference = self.write_manifest(&expected.at(now)?)?;
-                self.append_suffix_event(
+                self.append_suffix_event_after(
                     owned,
                     &contract::SuffixEvent::SealPrepared {
                         identity: committed.identity.clone(),
                         receipt: reference,
                     },
-                )?;
+                    &tail,
+                )?
             }
-        }
-        self.close_transfer_suffix(owned, completion)?;
+        };
+        self.close_transfer_suffix(owned, completion, &sealed)?;
         self.sealed_suffix(intent)
     }
 

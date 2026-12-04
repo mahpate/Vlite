@@ -665,3 +665,108 @@ before the code is raised. `authority_identity_mismatch` is already exempt.
 These are CLI/facade-only refusals; no deployment panel route raises them.
 The runbook, CLI and JavaScript files are intentionally outside this peer's
 write scope, so their changes are supplied here as integration snippets.
+
+## R3T: per-site local-I/O mapping coverage
+
+Added eleven site-keyed, one-shot local-I/O fault points in
+`seed/no_readers_authorization.rs`. The thread-local state, arming guard and
+race preparation callback are all `#[cfg(test)]`. The `local_io!` macro expands
+to the original call alone in non-test builds; the existing call-site error
+mappings remain unchanged. An armed filesystem boundary produces an actual
+`std::io::ErrorKind::PermissionDenied` result and converts it with the same
+`staging_unavailable()` or `failed()` constructor as the real helper. The
+engine boundary returns the engine's own `failed()` 503. These are deterministic
+mapping tests, not evidence that a particular operating-system syscall failed.
+
+Only one site can be armed on a test thread. Matching consumes the fault once;
+the guard clears state during unwinding and otherwise asserts consumption.
+The raced-receipt test creates a competitor after the absence check so the
+real `create_new` reaches its `AlreadyExists` branch before the read fault.
+No sleeps, process-wide environment switches or dependencies were added.
+
+Eleven new entry-point tests assert the exact `Pending(Unreadable)` result,
+no downstream remote writes, successful retry after consumption, and byte
+preservation where artifacts already exist. Remote snapshots include bytes
+and etags from both stores. For the fresh directory-sync and post-engine-read
+failures, only the required approval request may exist: neither authority nor
+intent/publication/authorization is created. The twelfth test directly pins
+`authority_read_error(AuthorityError::Unresolved)`.
+
+### Mutant qualification: NOT RUN
+
+The peer's controlling instruction restricts work to this checkout and forbids
+commits. The brief instead requires each mutant in its own copy **outside**
+the checkout, with a private target directory. No external copy was created,
+no in-place substitute was represented as equivalent isolation, and no commit
+was made. Therefore **0 mutants executed, 0 confirmed kills, 12 unverified**.
+The following are named candidate killers, not observed mutant results.
+The earlier campaign's survivors are not relabeled killed based on inspection.
+
+| Exact prior survivor | New candidate killer | Result |
+|---|---|---|
+| R3-read-Unresolved | `authority_read_error_unresolved_is_pending` | NOT RUN |
+| R3-seed | `approved_seed_database_io_503_remains_pending` | NOT RUN |
+| R3-pristine-local-status | `pristine_unsearchable_staging_is_pending` | NOT RUN |
+| R3-own-staging-sync-status | `private_directory_sync_503_is_pending` | NOT RUN |
+| R3-write-local-present-status | `local_receipt_metadata_503_is_pending` | NOT RUN |
+| R3-write-local-sync-status | `local_publication_directory_sync_503_is_pending` | NOT RUN |
+| R3-write-local-existing-read-status | `existing_local_receipt_open_503_is_pending` | NOT RUN |
+| R3-write-local-race-read-status | `raced_local_receipt_open_503_is_pending` | NOT RUN |
+| R3-write-local-readback-status | `new_local_receipt_readback_503_is_pending` | NOT RUN |
+| R3-seed-path-present-status | `private_seed_receipt_metadata_503_is_pending` | NOT RUN |
+| R3-seed-preflight-read-status | `private_seed_receipt_precheck_open_503_is_pending` | NOT RUN |
+| R3-seed-read-status | `retained_engine_receipt_open_503_is_pending` | NOT RUN |
+
+For a permitted future isolated campaign, use the report's exact single-site
+edits, restoring original bytes between runs, and require `Compiling vlite`
+before accepting each result. The command per table row is
+`cargo test --locked --features server --lib -- server::tenant_provisioning::seed::no_readers_authorization::tests::<candidate-killer>`.
+The eleven entry-point tests assert with the message
+`local-I/O 503 must remain Pending(Unreadable)`; the helper test uses
+`Unresolved authority read must remain Pending(Unreadable)`.
+The mutations should instead produce their former `Refused(Store)` or
+`Refused(ReceiptBinding)` classifications; the helper mutation should produce
+`Refused(Store)`. Those are static expectations, not captured failures.
+
+### Executed Windows validation
+
+The initial default-profile seed build failed with
+`rustc-LLVM ERROR: IO failure on output stream: no space on device`;
+**0 tests executed** in that attempt. After cleaning this checkout's generated
+target artifacts, the commands succeeded with
+`CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_PROFILE_TEST_INCREMENTAL=false`,
+`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_DEV_INCREMENTAL=false`, and
+`CARGO_BUILD_JOBS=2`. These affect build footprint, not test selection.
+
+| Command | Observed result |
+|---|---|
+| `cargo fmt --all -- --check` | Passed, exit 0 |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | Passed, exit 0; no warnings |
+| `cargo test --locked --features server --lib -- tenant_provisioning::seed` | 176 passed, 0 failed, 0 ignored, 0 measured, 3539 filtered |
+| `cargo test --locked --features server --lib --no-fail-fast` | 3705 passed, 0 failed, 10 ignored, 0 measured, 0 filtered |
+| `python tests/api_reference.py` | Passed; all 952 public API items documented |
+| `git diff --check` | Passed, exit 0 |
+
+The seed selector includes all twelve new tests. **NOT RUN:** Linux
+real-permission fixtures (optional fixtures were not added), the Unix
+directory-sync syscall failure path, the existing Unix-only symlink fixtures,
+and M13-M23. Synthetic directory-sync faults passing on Windows do not qualify
+the Unix syscall path. The full library's ten ignored tests remain ignored.
+The required twelve-mutant rerun remains incomplete for the isolation reason
+above. **Gates stay NOT PASSED.**
+
+### R3T mutant campaign (coordinator record)
+
+Pool campaign 87f96e52 (report `reports/87f96e52ccf94016a2bea72ca2749000/b47683d1ff0d47878222163f597a8a3c.md` at 74333693) ran on this code, in one external copy, restoring and hash-checking A between mutants. Selector: `cargo test --locked --features server --lib -- server::tenant_provisioning::seed`. The pristine baseline was 176 passed.
+
+| Mutants | Outcome |
+|---|---|
+| The 11 R3 call-site reversions (S at `PristinePresent`, `OwnStagingSync`, `LocalPresent`, `LocalSync`; R at `LocalExistingRead`, `LocalRaceRead`, `LocalReadback`, `SeedPresent`, `SeedPreflightRead`, `Seed`, `SeedRead`) | **11/11 killed.** Each failed 1 test with an assertion failure, Cargo exit 101 after `Compiling vlite`. |
+| R3-read-Unresolved (`Unavailable \| Unresolved` → `Unavailable`) | **Killed** by the direct helper test. Production `AuthorityStore::read()` still cannot return `Unresolved`, so this is pinned at the helper. |
+| H1 hook control (`local_fault::check` never fires) | **Killed.** |
+
+Coordinator verification of this code:
+- `cargo fmt --check` and clippy 1.100.0 (`--workspace --all-targets --all-features -D warnings`) are clean.
+- `server::tenant_provisioning::seed server::writer_authority::seed_publication`: 182 passed on `server` and 182 passed on `server ha-fault-barriers`.
+
+**Residual WPB1-R3 is closed on Windows.** The Unix directory-sync sites are pinned by the same hooks; real `cfg(unix)` failures still run only in CI's Linux jobs. M13-M23 remain NOT RUN (decision 37). Gates stay NOT PASSED.

@@ -65,8 +65,17 @@ impl Drop for Container {
 }
 
 #[test]
-#[ignore = "requires Azurite Blob service on loopback port 10000"]
+#[ignore = "requires Azurite Blob service at a loopback VLITE_AZURITE_BLOB_ENDPOINT"]
 fn registrations_and_seal_are_serialized_at_the_real_head() {
+    let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT")
+        .expect("VLITE_AZURITE_BLOB_ENDPOINT, e.g. http://127.0.0.1:10000/devstoreaccount1");
+    let url = reqwest::Url::parse(&endpoint).unwrap();
+    assert_eq!(url.scheme(), "http");
+    assert_eq!(url.host_str(), Some("127.0.0.1"), "emulator only");
+    assert_eq!(
+        url.path().trim_end_matches('/').strip_prefix('/'),
+        Some(ACCOUNT)
+    );
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -77,7 +86,7 @@ fn registrations_and_seal_are_serialized_at_the_real_head() {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap(),
-        endpoint: format!("http://127.0.0.1:10000/{ACCOUNT}"),
+        endpoint: endpoint.trim_end_matches('/').into(),
         name: format!("membership-{}-{unique}", std::process::id()),
         key: STANDARD.decode(DEVELOPMENT_KEY).unwrap(),
     };

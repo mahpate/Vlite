@@ -511,13 +511,13 @@ class Policy(unittest.TestCase):
                       " | authority_bootstrap_azurite) ;;\n"
                       "              *) legacy+=(\"$target\") ;;\n", build)
         self.assertIn('cargo test --locked --features server --no-run "${legacy[@]/#/--test=}"\n', build)
-        self.assertIn("cargo test --locked --features server,ha-fault-barriers --no-run \\\n"
+        self.assertIn('cargo test --locked --features server,ha-fault-barriers --no-run "${lib[@]}" \\\n'
                       "            --test ha_disposable_writer_azurite --test ha_disposable_writer_admission"
                       " --test authority_bootstrap_azurite", build)
         self.assertEqual(build.count("ha-fault-barriers"), 1)
-        run = steps["name: Run every Azurite target against Azurite 3.38.0, then fail if any failed"]
-        self.assertTrue(run.startswith("name: Run every Azurite target against Azurite 3.38.0, then fail if any "
-                                       "failed\n        timeout-minutes: 45\n"), run[:200])
+        name = "name: Run every Azurite target and named lib test against Azurite 3.38.0, then fail if any failed"
+        run = steps[name]
+        self.assertTrue(run.startswith(name + "\n        timeout-minutes: 45\n"), run[:200])
         self.assertIn('            if [ "$target" = ha_disposable_writer_azurite ]'
                       ' || [ "$target" = ha_disposable_writer_admission ]; then\n'
                       "              features=server,ha-fault-barriers\n", run)
@@ -529,11 +529,12 @@ class Policy(unittest.TestCase):
         self.assertIn('evidence=("VLITE_HA_S7_EVIDENCE_DIR=$logs/$target")\n', run)
         self.assertIn("for name in $(compgen -e | grep -E '^(VLITE_|AZURITE_)' || true); do unset \"$name\"; done",
                       run)
-        # One cargo invocation per target: never retried or excused, and a pass needs a nonzero count.
+        # One cargo invocation per target, and one for the named lib tests: never retried or excused, and a
+        # target's pass needs a nonzero count.
         self.assertIn('env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \\\n'
                       '              -- --ignored --test-threads=1 2>&1 | tee "$log"\n'
                       "            code=${PIPESTATUS[0]}\n", run)
-        self.assertEqual(run.count("cargo test"), 1)
+        self.assertEqual(run.count("cargo test"), 2)
         self.assertEqual(run.count("set +e"), 1)
         self.assertIn('if [ "$code" -eq 0 ] && [ "${passed:-0}" -gt 0 ]; then', run)
         # Capability and key files never reach the artifact, whatever their content: the sanitizer edits a
@@ -558,6 +559,41 @@ class Policy(unittest.TestCase):
         self.assertIn("        if: failure() && steps.sanitize.outcome == 'success'\n", upload)
         self.assertIn("path: ${{ runner.temp }}/ha-azurite-artifact\n", upload)
         self.assertNotIn("path: ${{ runner.temp }}/ha-azurite-logs\n", job)
+
+    def test_named_lib_tests_run_once_against_the_emulator_with_fresh_disposable_containers(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = text.split("\n  ha-azurite:\n", 1)[1].split("\n  wasm:\n", 1)[0]
+        tests = re.search(r"\n      HA_AZURITE_LIB_TESTS: >-\n((?:        \S+\n)+)", job).group(1).split()
+        self.assertEqual(tests, [
+            "server::tenant_provisioning::guard::suffix::tests::guard_azurite_paused_after_final_owner_check",
+            "server::failover::operations::phase_two::lifecycle::suffix::route_adapter::tests::"
+            "route_azurite_paused_after_final_owner_check"])
+        self.assertEqual(re.search(r"\n      HA_AZURITE_LIB_CONTAINERS: (.+)\n", job).group(1).split(),
+                         ["VLITE_AZURITE_E7_CONTAINER"])
+        steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
+        build = steps["name: Build the Azurite test targets"]
+        self.assertIn('if [ "${#lib_tests[@]}" -gt 0 ]; then lib=(--lib); fi\n', build)
+        run = steps["name: Run every Azurite target and named lib test against Azurite 3.38.0, then fail if any failed"]
+        # One run of every named test, by its exact path, after the targets, so a failing target never skips it;
+        # only that cargo process learns the containers.
+        self.assertIn('env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \\\n'
+                      '                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>&1 | tee "$log"\n'
+                      "              code=${PIPESTATUS[0]}\n", run)
+        self.assertEqual(run.count("--lib"), 1)
+        self.assertLess(run.index('--test "$target"'), run.index("--lib"))
+        # Each container is fresh (its create answers 201) and is deleted after the run (202 or 404), through a
+        # helper that serves the loopback emulator only; a variable must name a container.
+        self.assertIn('method, expected = {"create": ("PUT", {201}), "delete": ("DELETE", {202, 404})}[verb]\n', run)
+        self.assertIn('if (endpoint.scheme, endpoint.hostname, endpoint.path) != ("http", "127.0.0.1", '
+                      '"/devstoreaccount1"):\n', run)
+        self.assertIn('if [[ ! "$variable" =~ ^VLITE_AZURITE_[A-Z0-9_]*CONTAINER$ ]]; then\n', run)
+        self.assertIn('name="ha-lib-$(od -An -N8 -tx1 /dev/urandom | tr -d \' \\n\')"\n', run)
+        self.assertIn('python3 "$root/container.py" delete "$name" || cleaned=false\n', run)
+        # A pass needs every named test to have run and passed, and every container deleted; the log is
+        # sanitized with the targets' logs.
+        self.assertIn('if [ "$code" -eq 0 ] && [ "${passed:-0}" -eq "${#lib_tests[@]}" ] && [ "$cleaned" = true ];'
+                      ' then\n', run)
+        self.assertIn('log="$logs/lib.log"\n', run)
 
 
 class MutantsWorkflow(unittest.TestCase):

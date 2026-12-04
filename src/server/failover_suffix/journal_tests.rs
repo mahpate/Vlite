@@ -15,6 +15,16 @@ const CONTROL: &str = "control/state.json";
 const PREFIX: &str = "ops";
 const NOW: u64 = 1_700_000_000_000;
 
+/// A reference no log holds, for closes refused before their tail is read
+/// (cancelled, fenced, already closed or with an action unsettled).
+fn never_sealed() -> contract::EventRef {
+    contract::EventRef {
+        sequence: 1,
+        parent: None,
+        digest: "0".repeat(64),
+    }
+}
+
 struct Lab {
     memory: Arc<Memory>,
     operations: Operations,
@@ -175,6 +185,18 @@ impl Lab {
             digest: "e".repeat(64),
             revision: "opaque-etag".into(),
         }
+    }
+    /// The owner's `SealPrepared`, appended: what a close closes over.
+    fn seal_prepared(&self, owned: &SuffixOwned) -> contract::EventRef {
+        self.ops()
+            .append_suffix_event(
+                owned,
+                &contract::SuffixEvent::SealPrepared {
+                    identity: self.identity(owned),
+                    receipt: self.receipt(),
+                },
+            )
+            .unwrap()
     }
     fn pending(&self, owned: &SuffixOwned) -> contract::SuffixEvent {
         contract::SuffixEvent::PendingClassification {
@@ -531,7 +553,11 @@ fn cancelled_suffix_settles_but_never_acts() {
     }
     assert!(
         lab.ops()
-            .close_transfer_suffix(&owned, &ResolvedSuffixCompletion::for_test("a".repeat(64)))
+            .close_transfer_suffix(
+                &owned,
+                &ResolvedSuffixCompletion::for_test("a".repeat(64)),
+                &never_sealed()
+            )
             .is_err()
     );
     assert_eq!(
@@ -559,8 +585,9 @@ fn closed_suffix_refuses_further_events_and_claims() {
     let lab = Lab::new();
     let owned = lab.claim("resume", &lab.predecessor()).unwrap();
     let completion = ResolvedSuffixCompletion::for_test("a".repeat(64));
+    let sealed = lab.seal_prepared(&owned);
     lab.ops()
-        .close_transfer_suffix(&owned, &completion)
+        .close_transfer_suffix(&owned, &completion, &sealed)
         .unwrap();
     let journal = lab.ops().journal(&lab.intent.operation_id).unwrap();
     assert!(journal.closed);
@@ -570,7 +597,7 @@ fn closed_suffix_refuses_further_events_and_claims() {
     );
     assert!(
         lab.ops()
-            .close_transfer_suffix(&owned, &completion)
+            .close_transfer_suffix(&owned, &completion, &sealed)
             .is_err()
     );
     assert!(
@@ -793,7 +820,11 @@ fn unindexed_payload_is_not_an_event_and_ambiguous_index_retries_once() {
     );
     assert!(
         lab.ops()
-            .close_transfer_suffix(&owned, &ResolvedSuffixCompletion::for_test("a".repeat(64)))
+            .close_transfer_suffix(
+                &owned,
+                &ResolvedSuffixCompletion::for_test("a".repeat(64)),
+                &never_sealed()
+            )
             .is_err()
     );
     lab.ops().suffix_holds(&next).unwrap();
@@ -807,7 +838,11 @@ fn uncertain_prefix_action_prevents_suffix_close() {
     let before = lab.raw();
     assert_eq!(
         lab.ops()
-            .close_transfer_suffix(&owned, &ResolvedSuffixCompletion::for_test("a".repeat(64)))
+            .close_transfer_suffix(
+                &owned,
+                &ResolvedSuffixCompletion::for_test("a".repeat(64)),
+                &never_sealed()
+            )
             .unwrap_err()
             .code,
         "prior_action_unknown"
@@ -1018,6 +1053,7 @@ fn review_f6_close_refuses_a_readback_without_its_exact_completion_digest() {
     for variant in ["another digest", "no digest", "unreadable"] {
         let lab = Lab::new();
         let owned = lab.claim("resume", &lab.predecessor()).unwrap();
+        let sealed = lab.seal_prepared(&owned);
         let name = lab.ops().name(&lab.intent.operation_id, "journal.json");
         let memory = lab.memory.clone();
         lab.memory.hook(Op::Put, "journal.json", move || {
@@ -1042,7 +1078,11 @@ fn review_f6_close_refuses_a_readback_without_its_exact_completion_digest() {
         });
         let error = lab
             .ops()
-            .close_transfer_suffix(&owned, &ResolvedSuffixCompletion::for_test("a".repeat(64)))
+            .close_transfer_suffix(
+                &owned,
+                &ResolvedSuffixCompletion::for_test("a".repeat(64)),
+                &sealed,
+            )
             .unwrap_err();
         if variant != "unreadable" {
             assert_eq!(error.code, "operation_indeterminate", "{variant}");

@@ -65,9 +65,10 @@
 //! - the seed intent and receipt: the verified chain's `seed-intent.json`
 //!   and `seed-receipt.json`, read the same way.
 //!
-//! Item 0 scaffold: the resolvers, the builders and the line form are
-//! implemented and pinned here. The verb itself refuses
-//! `campaign_binding_unavailable` until WP-B1's loader is in lane I's base.
+//! Lane I implements the verb over WP-B1's loader. The tests here cover
+//! step 1 and, over fake stores, steps 4-7 (`render`). Steps 2 and 3,
+//! connecting and re-reading the authority target, need a live store and
+//! are not exercised offline.
 #![allow(dead_code)]
 
 use std::path::Path;
@@ -79,7 +80,7 @@ use serde_json::Value;
 
 use super::{ApiError, Operations, sha256_hex};
 use crate::server::{
-    cloud_backup::Target,
+    cloud_backup::{ObjectStore, Sets, Target},
     failover::operations::phase_two::lifecycle::{
         canonical_store,
         suffix::qualification::{
@@ -87,6 +88,7 @@ use crate::server::{
             TrustedStoreScope,
         },
     },
+    reader_apply::closure::ObjectRef,
 };
 
 /// The first line's marker, which is also its JSON's `schema`.
@@ -409,21 +411,12 @@ pub(super) fn line<T: Serialize>(marker: &str, value: &T) -> Result<String, ApiE
     Ok(line)
 }
 
-fn unavailable() -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "campaign_binding_unavailable",
-        "DD-009 E7: campaign-binding needs WP-B1's verified seed chain; it prints nothing until lane I wires it after WP-B1 lands",
-    )
-}
-
 /// The verb (frozen by item 0 amendment 2; amendment 3 adds the third and
 /// fourth lines). The control target and the authority target are the
 /// files the CLI was given. `operations` holds the operation records beside
 /// the control state. `out` receives the four lines.
 ///
-/// Refuses `campaign_binding_unavailable` and writes nothing until lane I
-/// implements it over WP-B1's loader, in this order:
+/// In this order, and nothing is written unless every step succeeds:
 /// 1. read both target files;
 /// 2. connect to the authority;
 /// 3. read the authority target again, requiring the same bytes;
@@ -432,6 +425,9 @@ fn unavailable() -> ApiError {
 /// 6. read the authorization object, and the chain's `seed-intent.json`
 ///    and `seed-receipt.json`, each by its name, ETag and SHA-256;
 /// 7. render the four lines, then write them in order.
+///
+/// Read-only: it writes no object, and authorizes nothing. B re-reads and
+/// re-verifies every printed object itself.
 pub(super) fn campaign_binding(
     operations: &Operations,
     control_target: &Path,
@@ -440,15 +436,159 @@ pub(super) fn campaign_binding(
     tenant: &str,
     out: &mut dyn std::io::Write,
 ) -> Result<Value, ApiError> {
-    let _ = (
+    let read = |path: &Path, which: &str| {
+        crate::server::backup_policy::read_limited(path)
+            .ok()
+            .flatten()
+            .ok_or_else(|| invalid_target(format!("the {which} target file could not be read")))
+    };
+    let control_bytes = read(control_target, "control")?;
+    let authority_bytes = read(authority_target, "authority")?;
+    let sets = crate::server::cloud_recovery::connect_explicit(authority_target, authority_key)
+        .map_err(|error| ApiError::new(StatusCode::BAD_GATEWAY, error.code, error.message))?;
+    if read(authority_target, "authority")? != authority_bytes {
+        return Err(invalid_target(
+            "the authority target file changed while connecting".into(),
+        ));
+    }
+    render(
         operations,
-        control_target,
-        authority_target,
-        authority_key,
+        &control_bytes,
+        &authority_bytes,
+        &sets,
         tenant,
         out,
-    );
-    Err(unavailable())
+    )
+}
+
+/// The second line's object names the third's and fourth's: WP-B1's
+/// authorization records the exact references of the chain's
+/// `seed-intent.json` and `seed-receipt.json`, which
+/// `load_no_readers_authorization` checked against the objects themselves.
+#[derive(Deserialize)]
+struct ChainRefs {
+    seed_intent: ObjectRef,
+    seed_receipt: ObjectRef,
+}
+
+/// WP-B1 bounds every chain object at 64 KiB, so a larger one has changed.
+const MAX_CHAIN_OBJECT: u64 = 64 * 1024;
+
+/// Steps 4-7 over the connected authority `sets`, given both target files'
+/// bytes: the verb's testable core.
+fn render(
+    operations: &Operations,
+    control_bytes: &[u8],
+    authority_bytes: &[u8],
+    sets: &Sets,
+    tenant: &str,
+    out: &mut dyn std::io::Write,
+) -> Result<Value, ApiError> {
+    use super::seed::no_readers_authorization::{
+        self as wp_b1, ResolvedSeedOrigin, load_no_readers_authorization,
+    };
+    use crate::server::authority::{AuthorityStore, WriterProfile};
+
+    let parse = |bytes: &[u8], which: &str| {
+        serde_json::from_slice::<Target>(bytes)
+            .map_err(|_| invalid_target(format!("the {which} target file is not a target")))
+    };
+    let control = parse(control_bytes, "control")?;
+    let authority = parse(authority_bytes, "authority")?;
+    let (store, prefix) = sets.coordination();
+    let record = AuthorityStore::new(store.clone(), prefix).read()?.record;
+    if record.writer_profile != Some(WriterProfile::DisposableV1) {
+        return Err(super::conflict(
+            "profile_unsupported",
+            "only a disposable-v1 authority has a DD-009 campaign binding",
+        ));
+    }
+    let verified = load_no_readers_authorization(&ResolvedSeedOrigin::from_transfer(
+        sets,
+        tenant,
+        &record.installation_id,
+        &record.scope_id,
+        &record.lineage,
+        authority_bytes,
+    ))
+    .map_err(wp_b1::api)?;
+    let authorization = read_exact(store.as_ref(), verified.reference())?;
+    let chain: ChainRefs = serde_json::from_slice(&authorization)
+        .map_err(|_| wp_b1::api(wp_b1::AuthorizationError::Refused(wp_b1::Code::Schema)))?;
+    let intent = read_exact(store.as_ref(), &chain.seed_intent)?;
+    let receipt = read_exact(store.as_ref(), &chain.seed_receipt)?;
+    let binding = product_binding(&Authenticated {
+        installation_id: &record.installation_id,
+        scope_id: &record.scope_id,
+        lineage: &record.lineage,
+        tenant_id: tenant,
+        authority: &authority,
+        authority_bytes,
+        control: &control,
+        operations_prefix: &operations.prefix,
+    })?;
+    let reference = verified.reference();
+    let lines = [
+        line(BINDING_MARKER, &binding)?,
+        line(
+            AUTHORIZATION_MARKER,
+            &seed_authorization(tenant, &reference.name, &reference.etag, &authorization),
+        )?,
+        line(
+            SEED_INTENT_MARKER,
+            &seed_intent(
+                tenant,
+                &chain.seed_intent.name,
+                &chain.seed_intent.etag,
+                &intent,
+            ),
+        )?,
+        line(
+            SEED_RECEIPT_MARKER,
+            &seed_receipt(
+                tenant,
+                &chain.seed_receipt.name,
+                &chain.seed_receipt.etag,
+                &receipt,
+            ),
+        )?,
+    ];
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(crate::server::internal)?;
+    Ok(serde_json::json!({
+        "tenant_id": tenant,
+        "installation_id": record.installation_id,
+        "scope_id": record.scope_id,
+        "lineage": record.lineage,
+        "lines": [BINDING_MARKER, AUTHORIZATION_MARKER, SEED_INTENT_MARKER, SEED_RECEIPT_MARKER],
+    }))
+}
+
+/// The bytes of the object `reference` names, which must still have its
+/// SHA-256 and ETag. One that changed or vanished since the chain verified
+/// is WP-B1's `Changed`, and an unconfirmed read its `Unreadable`: both
+/// 503, retried. A refused read is its `Store`.
+fn read_exact(store: &dyn ObjectStore, reference: &ObjectRef) -> Result<Vec<u8>, ApiError> {
+    use super::seed::no_readers_authorization::{self as wp_b1, AuthorizationError, Pending};
+    use crate::server::cloud_backup::StoreError;
+
+    let changed = || wp_b1::api(AuthorizationError::Pending(Pending::Changed));
+    let blob = match store.get(&reference.name, MAX_CHAIN_OBJECT) {
+        Ok(blob) => blob,
+        Err(StoreError::NotFound | StoreError::TooLarge) => return Err(changed()),
+        Err(StoreError::Unknown(_)) => {
+            return Err(wp_b1::api(AuthorizationError::Pending(Pending::Unreadable)));
+        }
+        Err(StoreError::Conflict | StoreError::Failed(_)) => {
+            return Err(wp_b1::api(AuthorizationError::Refused(wp_b1::Code::Store)));
+        }
+    };
+    if blob.etag != reference.etag || sha256_hex(&blob.bytes) != reference.sha256 {
+        return Err(changed());
+    }
+    Ok(blob.bytes)
 }
 
 #[cfg(test)]
@@ -661,21 +801,282 @@ mod tests {
         );
     }
 
-    /// The item 0 scaffold refuses and writes nothing.
+    /// Step 1: the verb reads both target files before anything else. A
+    /// file it cannot read refuses `invalid_target` before any store is
+    /// connected, and nothing is written.
     #[test]
-    fn amendment2_the_verb_refuses_until_wp_b1() {
+    fn e7_the_verb_reads_both_target_files_first() {
+        let operations = Operations::new(Arc::new(Memory::default()), "control/tenant-operations");
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("present.json");
+        std::fs::write(&present, MANAGED).unwrap();
+        let missing = dir.path().join("missing.json");
+        for (control, authority) in [(&missing, &present), (&present, &missing)] {
+            let mut out = Vec::new();
+            let error = campaign_binding(&operations, control, authority, None, TENANT, &mut out)
+                .unwrap_err();
+            assert_eq!(error.code, "invalid_target", "{control:?} {authority:?}");
+            assert!(out.is_empty());
+        }
+    }
+
+    const SEED_ID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// WP-B1's approved ABSENT genesis of `TENANT` over fake stores,
+    /// published with the managed authority target's exact bytes, and the
+    /// operation records beside the control state.
+    struct Seeded {
+        _staging: tempfile::TempDir,
+        meta: Arc<Memory>,
+        sets: Sets,
+        lineage: String,
+        operations: Operations,
+    }
+
+    impl Seeded {
+        fn new() -> Self {
+            use super::super::seed::{
+                Encryption, SeedConfig, bootstrap::Publish,
+                no_readers_authorization::approved_publish,
+            };
+            use crate::server::{
+                authority::AuthorityStore,
+                cloud_backup::fake::policy_capture,
+                tenant_provisioning::{AbsentSeedApproval, guard::Guards},
+            };
+            let meta = Arc::new(Memory::default());
+            let staging = tempfile::tempdir().unwrap();
+            let authority = AuthorityStore::new(meta.clone(), "seed/".into());
+            let sets = Sets::new(
+                meta.clone(),
+                Arc::new(Memory::default()),
+                false,
+                "seed/".into(),
+            );
+            approved_publish(
+                &Publish {
+                    authority: &authority,
+                    sets: &sets,
+                    guards: &Guards::new(meta.clone(), "seed/"),
+                    policy: &policy_capture(),
+                    installation: "installation",
+                    scope: "scope",
+                    staging: staging.path(),
+                    seed_id: SEED_ID,
+                    config: &SeedConfig::new(3, Encryption::None, br#"{"mode":"empty"}"#).unwrap(),
+                },
+                &AbsentSeedApproval::new(TENANT.into(), "absent-v1").unwrap(),
+                MANAGED.as_bytes(),
+            )
+            .unwrap();
+            let lineage = authority.read().unwrap().record.lineage;
+            Self {
+                _staging: staging,
+                meta,
+                sets,
+                lineage,
+                operations: Operations::new(
+                    Arc::new(Memory::default()),
+                    "control/tenant-operations",
+                ),
+            }
+        }
+
+        /// The verb's core over this authority, with `authority_bytes` as
+        /// its target file and `tenant` as `--tenant`: its result and output.
+        fn render(
+            &self,
+            authority_bytes: &[u8],
+            tenant: &str,
+        ) -> (Result<Value, ApiError>, Vec<u8>) {
+            let mut out = Vec::new();
+            let result = render(
+                &self.operations,
+                CONTROL.as_bytes(),
+                authority_bytes,
+                &self.sets,
+                tenant,
+                &mut out,
+            );
+            (result, out)
+        }
+
+        /// The chain's object `leaf`: its name, exact bytes and ETag.
+        fn object(&self, leaf: &str) -> (String, Vec<u8>, String) {
+            let name = format!("seed/seed-origins/v1/{TENANT}/{leaf}");
+            let blob = self.meta.get(&name, 1 << 20).unwrap();
+            (name, blob.bytes, blob.etag)
+        }
+    }
+
+    /// Steps 4-7: the four lines, in order, name the record's identity and
+    /// the verified chain's own authorization, intent and receipt objects,
+    /// by name, ETag and exact bytes.
+    #[test]
+    fn e7_the_verb_prints_the_verified_chains_four_lines() {
+        let seeded = Seeded::new();
+        let (result, out) = seeded.render(MANAGED.as_bytes(), TENANT);
+        result.unwrap();
+        let (authority, control) = (target(MANAGED), target(CONTROL));
+        let binding = product_binding(&Authenticated {
+            installation_id: "installation",
+            scope_id: "scope",
+            lineage: &seeded.lineage,
+            tenant_id: TENANT,
+            authority: &authority,
+            authority_bytes: MANAGED.as_bytes(),
+            control: &control,
+            operations_prefix: "control/tenant-operations",
+        })
+        .unwrap();
+        let (authorization, intent, receipt) = (
+            seeded.object("no-readers-authorization.json"),
+            seeded.object("seed-intent.json"),
+            seeded.object("seed-receipt.json"),
+        );
+        let expected = [
+            line(BINDING_MARKER, &binding).unwrap(),
+            line(
+                AUTHORIZATION_MARKER,
+                &seed_authorization(TENANT, &authorization.0, &authorization.2, &authorization.1),
+            )
+            .unwrap(),
+            line(
+                SEED_INTENT_MARKER,
+                &seed_intent(TENANT, &intent.0, &intent.2, &intent.1),
+            )
+            .unwrap(),
+            line(
+                SEED_RECEIPT_MARKER,
+                &seed_receipt(TENANT, &receipt.0, &receipt.2, &receipt.1),
+            )
+            .unwrap(),
+        ]
+        .map(|line| line + "\n")
+        .concat();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
+    /// A chain that does not verify prints nothing: another tenant's, which
+    /// does not exist, or the chain read with other authority target bytes
+    /// than the ones it names (an equal target, written differently).
+    #[test]
+    fn e7_the_verb_refuses_an_unverified_chain_and_prints_nothing() {
+        let seeded = Seeded::new();
+        let spaced = MANAGED.replace(',', ", ");
+        for (authority_bytes, tenant) in [
+            (MANAGED.as_bytes(), "22222222222222222222222222222222"),
+            (spaced.as_bytes(), TENANT),
+        ] {
+            let (result, out) = seeded.render(authority_bytes, tenant);
+            assert_eq!(
+                result.unwrap_err().code,
+                "seed_publish_receipt_mismatch",
+                "{tenant}"
+            );
+            assert!(out.is_empty());
+        }
+    }
+
+    /// Step 4: only a disposable-v1 authority has a campaign binding; any
+    /// other refuses before its seed chain is read.
+    #[test]
+    fn e7_the_verb_names_only_a_disposable_v1_authority() {
+        let meta = Arc::new(Memory::default());
+        crate::server::authority::AuthorityStore::new(meta.clone(), "seed/".into())
+            .create_profiled("installation", "scope", "0123456789abcdef", None)
+            .unwrap();
+        let sets = Sets::new(meta, Arc::new(Memory::default()), false, "seed/".into());
         let operations = Operations::new(Arc::new(Memory::default()), "control/tenant-operations");
         let mut out = Vec::new();
-        let error = campaign_binding(
+        let error = render(
             &operations,
-            Path::new("control.json"),
-            Path::new("authority.json"),
-            None,
+            CONTROL.as_bytes(),
+            MANAGED.as_bytes(),
+            &sets,
             TENANT,
             &mut out,
         )
         .unwrap_err();
-        assert_eq!(error.code, "campaign_binding_unavailable");
+        assert_eq!(error.code, "profile_unsupported");
+        assert!(out.is_empty());
+    }
+
+    /// Step 6: each object is read by its name and must still have its
+    /// SHA-256 and ETag. One that changed or vanished after the chain
+    /// verified is WP-B1's `Changed`: 503, retried, never printed. An
+    /// unconfirmed read is its `Unreadable`, also 503; a refused read is
+    /// its `Store`, 502.
+    #[test]
+    fn e7_each_product_object_is_read_by_its_digest_and_etag() {
+        use crate::server::cloud_backup::fake::{Fault, Op};
+        let seeded = Seeded::new();
+        let (name, bytes, etag) = seeded.object("seed-intent.json");
+        let exact = ObjectRef {
+            name: name.clone(),
+            sha256: sha256_hex(&bytes),
+            etag,
+        };
+        assert_eq!(read_exact(seeded.meta.as_ref(), &exact).unwrap(), bytes);
+        for stale in [
+            ObjectRef {
+                sha256: sha256_hex(b"other"),
+                ..exact.clone()
+            },
+            ObjectRef {
+                etag: "\"other\"".into(),
+                ..exact.clone()
+            },
+            ObjectRef {
+                name: format!("{name}.absent"),
+                ..exact.clone()
+            },
+        ] {
+            assert_eq!(
+                read_exact(seeded.meta.as_ref(), &stale).unwrap_err().code,
+                "cloud_store_unavailable",
+                "{stale:?}"
+            );
+        }
+        for (fault, code) in [
+            (Fault::Before, "cloud_store_unavailable"),
+            (Fault::Refuse, "cloud_store_failed"),
+        ] {
+            seeded.meta.fault(Op::Get, &name, fault, 0, 1);
+            assert_eq!(
+                read_exact(seeded.meta.as_ref(), &exact).unwrap_err().code,
+                code,
+                "{fault:?}"
+            );
+        }
+        assert_eq!(read_exact(seeded.meta.as_ref(), &exact).unwrap(), bytes);
+    }
+
+    /// Step 7: the lines are written only after every read. Here the chain
+    /// verifies, and then the verb's own last read, of `seed-receipt.json`,
+    /// is not confirmed: 503, and nothing is printed. WP-B1 reads the
+    /// receipt twice and the verb once more; the first world pins that
+    /// count, so the fault in the second lands on the verb's read.
+    #[test]
+    fn e7_a_read_that_fails_after_the_chain_verified_prints_nothing() {
+        use crate::server::cloud_backup::{
+            StoreError,
+            fake::{Fault, Op},
+        };
+        let pinned = Seeded::new();
+        let (name, _, _) = pinned.object("seed-receipt.json");
+        pinned.meta.fault(Op::Get, &name, Fault::Before, 3, 1);
+        let (result, out) = pinned.render(MANAGED.as_bytes(), TENANT);
+        result.unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 4);
+        assert!(matches!(
+            pinned.meta.get(&name, 1 << 20),
+            Err(StoreError::Unknown(_))
+        ));
+        let seeded = Seeded::new();
+        seeded.meta.fault(Op::Get, &name, Fault::Before, 2, 1);
+        let (result, out) = seeded.render(MANAGED.as_bytes(), TENANT);
+        assert_eq!(result.unwrap_err().code, "cloud_store_unavailable");
         assert!(out.is_empty());
     }
 
