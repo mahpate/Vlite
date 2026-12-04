@@ -1575,7 +1575,31 @@ The pre-rebase lane on `68e02948` ran on WSL Ubuntu 24.04 with stable 1.99.1, as
 - On a private Azurite: `authority_bootstrap_azurite` 2/0; `ha_disposable_writer_azurite` 74/0.
 - `python tests/api_reference.py`: OK, 952 public API items.
 
-The rebased heads' lanes are recorded in the next commit.
+**The landing line.** HA moved to batch 42 (`d1245302`), which contains C2c F1–F3 (`4aeeb805`) and WP-B1's landing commit (`60f0956b`). The two halves are now one linear line on `d1245302`:
+- `91f13a75`: the shared predicate, first `d69e4da6`. The WP-B1 half's `3f1b6c29` had the same patch ID and is dropped.
+- `93a0cf25`: the `authority init` and start refusals, first `d764bd59`.
+- `ec70f5d7`: the record above, first `1e006735`.
+- `e5442081`: the seed-publish refusal, first `5d2a0e7b`, minus the `Seeding` fixture hunk that `93a0cf25` already carries.
+
+Every commit's patch ID equals its original's, except `e5442081`'s, as described. `e5442081`'s tree equals HA `d1245302` merged with `1e006735` and `5d2a0e7b`. Decision 25 still holds for where the code lives: the seed-publish refusal is in WP-B1's `seed_publication.rs`.
+
+Validation on WSL Ubuntu 24.04, stable 1.99.1, as root (umask 0022), with every file of the extracted tree touched:
+
+| Check | `1e006735` (the S2 half on `4aeeb805`) | `e5442081` (both halves on `d1245302`) |
+|---|---|---|
+| `cargo fmt --all -- --check` | 0 | 0 |
+| `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` | 0 | 0 |
+| `--features server --lib` | 3777 passed, 0 failed, 10 ignored | 3893 passed, 0 failed, 13 ignored |
+| `--features "server ha-fault-barriers" --lib` | 468/0/2 (the `writer_authority`, `image_quarantine`, `cloud_backup` and `backup_policy` selectors) | 3897/0/13 (the whole library) |
+| `server_writer_authority_cli` | 8/0 | 8/0 |
+| `server_cli`, then with `ha-fault-barriers` | 36/0, 38/0 | 36/0, 38/0 |
+| `authority_bootstrap_azurite` (private Azurite 3.38.0) | 2/0 | 2/0 |
+| `ha_disposable_writer_azurite` (S7a's harness) | 77/0 | 80/0 |
+| `python tests/api_reference.py` | OK, 952 items | OK, 952 items |
+| `python tests/graph_build_boundary.py`, in a clean detached worktree on Windows | OK (and OK on `5d2a0e7b`) | OK |
+| S8-03's guard, on pwsh and Windows PowerShell 5.1 | 584 checks (on `d764bd59`) | 584 checks |
+
+On `e5442081`, the barrier run covers the whole library. So every test that batch 42 added (lanes R, K2 and V, and the membership scaffold) runs against the start-side refusal, and none of them builds a disposable record with a non-conforming ID. A lane on `5d2a0e7b` alone was stopped at its start, because `e5442081`'s lane supersedes it.
 
 Agent decisions, for confirmation:
 - 25. The ruling's seed-publish site is implemented on the WP-B1 branch, not on the pre-WP-B1 command. This avoids a conflict between the two branches. Both carry the same `backup_policy.rs` change, which merges cleanly.
