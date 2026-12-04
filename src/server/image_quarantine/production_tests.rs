@@ -6,12 +6,23 @@ use crate::server::cloud_backup::{
     Blob, Cond, ObjectStore, StoreError,
     fake::{Memory, Op},
 };
+use crate::server::writer_authority::image::membership::MembershipOwnership;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 struct CurrentOwner;
 
 impl RecordOwnership for CurrentOwner {
     fn check(&self, _: &Lifecycle) -> Evidence<()> {
         Ok(())
+    }
+}
+
+impl MembershipOwnership for CurrentOwner {
+    fn check(&self, _: &Seal) -> Evidence<()> {
+        Err(Unknown::Missing("test has no membership custody"))
     }
 }
 
@@ -41,6 +52,12 @@ impl RecordOwnership for LiveCustody {
     }
 }
 
+impl MembershipOwnership for LiveCustody {
+    fn check(&self, _: &Seal) -> Evidence<()> {
+        Err(Unknown::Missing("test has no membership custody"))
+    }
+}
+
 impl SuffixCustody for LiveCustody {
     fn expected_lifecycle(
         &self,
@@ -48,9 +65,635 @@ impl SuffixCustody for LiveCustody {
         _: &contract::VolumeRoundRef,
         _: &closure::ResolvedClosure,
     ) -> Evidence<Lifecycle> {
-        self.check(&self.expected)?;
+        RecordOwnership::check(self, &self.expected)?;
         Ok(self.expected.clone())
     }
+}
+
+struct Faithful {
+    held: Lifecycle,
+    returned: Mutex<Vec<Lifecycle>>,
+    lost: AtomicBool,
+}
+
+impl Faithful {
+    fn new(held: Lifecycle) -> Self {
+        Self {
+            held,
+            returned: Mutex::new(Vec::new()),
+            lost: false.into(),
+        }
+    }
+}
+
+impl RecordOwnership for Faithful {
+    fn check(&self, lifecycle: &Lifecycle) -> Evidence<()> {
+        if !self.lost.load(Ordering::SeqCst) && self.returned.lock().unwrap().contains(lifecycle) {
+            Ok(())
+        } else {
+            Err(Unknown::Changed)
+        }
+    }
+}
+
+impl MembershipOwnership for Faithful {
+    fn check(&self, seal: &Seal) -> Evidence<()> {
+        if self.lost.load(Ordering::SeqCst)
+            || seal.operation_id != self.held.operation
+            || seal.lifecycle_generation != self.held.generation
+            || seal.fence != self.held.fence
+            || seal.transfer_digest != self.held.transfer_digest
+            || seal.successor_epoch != self.held.successor.epoch
+        {
+            Err(Unknown::Changed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl SuffixCustody for Faithful {
+    fn expected_lifecycle(
+        &self,
+        _: &contract::SuffixIdentity,
+        round: &contract::VolumeRoundRef,
+        _: &closure::ResolvedClosure,
+    ) -> Evidence<Lifecycle> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Err(Unknown::Changed);
+        }
+        let mut lifecycle = self.held.clone();
+        lifecycle.round.clone_from(&round.round);
+        self.returned.lock().unwrap().push(lifecycle.clone());
+        Ok(lifecycle)
+    }
+}
+
+struct Source(Arc<Memory>, u64);
+
+impl MembershipSource for Source {
+    fn membership(&self) -> Evidence<Membership<'_>> {
+        Membership::open(self.0.as_ref(), "authority/", self.1)
+            .map_err(|_| Unknown::Invalid("test membership"))
+    }
+}
+
+fn bound_identity(lifecycle: &Lifecycle) -> contract::SuffixIdentity {
+    let mut identity = identity();
+    identity.operation_id.clone_from(&lifecycle.operation);
+    identity.lifecycle_generation = lifecycle.generation;
+    identity.fence = lifecycle.fence;
+    identity.reservation_id.clone_from(&lifecycle.reservation);
+    identity.reservation_generation = lifecycle.reservation_generation;
+    identity
+        .transfer_receipt
+        .clone_from(&lifecycle.transfer_digest);
+    identity
+}
+
+fn real_membership(volumes: &[&str]) -> (Arc<Source>, Arc<Faithful>, contract::SuffixIdentity) {
+    use crate::server::writer_authority::image::{history::Provenance, membership::MemberDraft};
+    let mut lifecycle = classification().lifecycle;
+    lifecycle.context = sealed_roster(&["fixture"]).members[0].context.clone();
+    lifecycle.successor.context = lifecycle.context.clone();
+    assert!(valid_lifecycle(&lifecycle));
+    let source = Arc::new(Source(
+        Arc::new(Memory::default()),
+        lifecycle.successor.epoch - 1,
+    ));
+    let membership = source.membership().unwrap();
+    for member in sealed_roster(volumes).members {
+        membership
+            .register(MemberDraft {
+                nonce: member.nonce,
+                context: lifecycle.context.clone(),
+                volume: member.volume,
+                provenance: Provenance {
+                    replica: member.replica,
+                    process: member.process,
+                    binary_sha256: member.binary_sha256,
+                },
+                expected: member.expected,
+                registered_unix_ms: member.registered_unix_ms,
+            })
+            .unwrap();
+    }
+    let identity = bound_identity(&lifecycle);
+    (source, Arc::new(Faithful::new(lifecycle)), identity)
+}
+
+fn connected(source: Arc<Source>, custody: Arc<Faithful>, timestamp: u64) -> ClassificationAdapter {
+    ClassificationAdapter::new(source, custody.clone(), startup(&custody.held), timestamp)
+}
+
+fn startup(lifecycle: &Lifecycle) -> contract::StartupBinding {
+    contract::StartupBinding {
+        claim: contract::ReceiptRef {
+            locator: "successor/claim.json".into(),
+            digest: "a".repeat(64),
+            revision: "claim-etag".into(),
+        },
+        epoch: lifecycle.successor.epoch,
+        writer: lifecycle.successor.writer.clone(),
+        nonce: "02020202020202020202020202020202".into(),
+        first_head: None,
+    }
+}
+
+fn port_value<T>(result: Result<T, PortError>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(PortError::Pending(reason)) => panic!("{}: {}", reason.category, reason.subject),
+        Err(PortError::Unresolved(reason)) => panic!("unresolved: {reason:?}"),
+        Err(PortError::Refused(reason)) => panic!("refused: {reason:?}"),
+    }
+}
+
+#[test]
+fn faithful_custody_seals_real_membership_before_any_round() {
+    let (source, custody, identity) = real_membership(&["z-last", "a-first", "z-last", "middle"]);
+    assert_eq!(
+        RecordOwnership::check(&*custody, &custody.held),
+        Err(Unknown::Changed)
+    );
+    let rounds = port_value(connected(source.clone(), custody.clone(), 123).rounds(&identity));
+    assert_eq!(
+        rounds.iter().map(|r| r.volume.as_str()).collect::<Vec<_>>(),
+        ["z-last", "a-first", "middle"]
+    );
+    let sealed = source.membership().unwrap().sealed().unwrap();
+    for round in &rounds {
+        assert_eq!(round.roster_revision, sealed.revision);
+        assert_eq!(round.inventory_revision, sealed.inventory);
+    }
+    assert!(custody.returned.lock().unwrap().is_empty());
+}
+
+#[test]
+fn real_membership_reseal_ignores_timestamp_and_adopts_earlier_fence_and_l() {
+    let (source, custody, identity) = real_membership(&["one"]);
+    let first = port_value(connected(source.clone(), custody.clone(), 123).rounds(&identity));
+    assert_eq!(
+        port_value(connected(source.clone(), custody.clone(), 456).rounds(&identity)),
+        first
+    );
+    let mut next = custody.held.clone();
+    next.fence += 1;
+    next.generation += 1;
+    let next_identity = bound_identity(&next);
+    assert_eq!(
+        port_value(
+            connected(source.clone(), Arc::new(Faithful::new(next)), 789).rounds(&next_identity)
+        ),
+        first
+    );
+    assert_eq!(
+        source
+            .membership()
+            .unwrap()
+            .sealed()
+            .unwrap()
+            .seal
+            .sealed_unix_ms,
+        123
+    );
+}
+
+#[test]
+fn real_membership_refuses_lost_custody_and_mismatched_identity_without_a_seal() {
+    for field in ["lost", "operation", "generation", "fence", "transfer"] {
+        let (source, custody, mut identity) = real_membership(&["one"]);
+        let before = source
+            .0
+            .raw(&source.membership().unwrap().head_name())
+            .unwrap();
+        match field {
+            "lost" => custody.lost.store(true, Ordering::SeqCst),
+            "operation" => identity.operation_id.push_str("-other"),
+            "generation" => identity.lifecycle_generation += 1,
+            "fence" => identity.fence += 1,
+            "transfer" => identity.transfer_receipt = "e".repeat(64),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(connected(source.clone(), custody, 123).rounds(&identity),
+            Err(PortError::Pending(reason)) if reason.category == "Changed"),
+            "{field}"
+        );
+        assert_eq!(
+            source
+                .0
+                .raw(&source.membership().unwrap().head_name())
+                .unwrap(),
+            before,
+            "{field}"
+        );
+        assert_eq!(
+            source.membership().unwrap().sealed(),
+            Err(Unknown::Missing("membership not sealed"))
+        );
+    }
+}
+
+#[test]
+fn real_membership_refuses_a_stored_seal_from_a_foreign_or_newer_grant() {
+    for field in ["operation", "transfer", "fence", "generation"] {
+        let (source, custody, identity) = real_membership(&["one"]);
+        let mut stored = custody.held.clone();
+        match field {
+            "operation" => stored.operation.push_str("-other"),
+            "transfer" => stored.transfer_digest = "e".repeat(64),
+            "fence" => stored.fence += 1,
+            "generation" => stored.generation += 1,
+            _ => unreachable!(),
+        }
+        let seal = Seal {
+            operation_id: stored.operation.clone(),
+            lifecycle_generation: stored.generation,
+            fence: stored.fence,
+            transfer_digest: stored.transfer_digest.clone(),
+            successor_epoch: stored.successor.epoch,
+            sealed_unix_ms: 100,
+        };
+        source
+            .membership()
+            .unwrap()
+            .seal(seal, &Faithful::new(stored))
+            .unwrap();
+        assert!(
+            matches!(connected(source, custody, 123).rounds(&identity),
+            Err(PortError::Pending(reason)) if reason.category == "Changed"),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn stored_seal_readback_must_not_change_after_p1_idempotence_check() {
+    for field in [
+        "operation_id",
+        "transfer_digest",
+        "fence",
+        "lifecycle_generation",
+    ] {
+        let (source, custody, identity) = real_membership(&["one"]);
+        let adapter = connected(source.clone(), custody, 123);
+        port_value(adapter.rounds(&identity));
+        let name = source.membership().unwrap().head_name();
+        let memory = source.0.clone();
+        let mut changed: serde_json::Value =
+            serde_json::from_slice(&memory.raw(&name).unwrap()).unwrap();
+        changed["seal"][field] = match field {
+            "fence" | "lifecycle_generation" => {
+                (changed["seal"][field].as_u64().unwrap() + 1).into()
+            }
+            _ => "e".repeat(64).into(),
+        };
+        let bytes = serde_json::to_vec(&changed).unwrap();
+        let next = memory.clone();
+        let needle = name.clone();
+        memory.hook(Op::Get, &needle, move || {
+            let corrupt = next.clone();
+            let needle = name.clone();
+            next.hook(Op::Get, &needle, move || corrupt.set_raw(&name, &bytes));
+        });
+        assert!(
+            matches!(adapter.rounds(&identity),
+            Err(PortError::Pending(reason)) if reason.category == "Changed"),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn successor_epoch_mismatch_is_changed_before_membership_effects() {
+    for epoch in [3, 6, u64::MAX] {
+        let (source, custody, identity) = real_membership(&["one"]);
+        let before = source
+            .0
+            .raw(&source.membership().unwrap().head_name())
+            .unwrap();
+        let mut held = custody.held.clone();
+        held.successor.epoch = epoch;
+        let adapter = connected(source.clone(), Arc::new(Faithful::new(held)), 123);
+        assert!(matches!(adapter.rounds(&identity),
+            Err(PortError::Pending(reason)) if reason.category == "Changed"));
+        assert_eq!(
+            source
+                .0
+                .raw(&source.membership().unwrap().head_name())
+                .unwrap(),
+            before
+        );
+    }
+}
+
+struct AssessmentCustody {
+    inner: Arc<Faithful>,
+    different_round: bool,
+    lose_after_expected: bool,
+}
+
+impl MembershipOwnership for AssessmentCustody {
+    fn check(&self, seal: &Seal) -> Evidence<()> {
+        MembershipOwnership::check(&*self.inner, seal)
+    }
+}
+
+impl RecordOwnership for AssessmentCustody {
+    fn check(&self, lifecycle: &Lifecycle) -> Evidence<()> {
+        RecordOwnership::check(&*self.inner, lifecycle)
+    }
+}
+
+impl SuffixCustody for AssessmentCustody {
+    fn expected_lifecycle(
+        &self,
+        identity: &contract::SuffixIdentity,
+        round: &contract::VolumeRoundRef,
+        readers: &closure::ResolvedClosure,
+    ) -> Evidence<Lifecycle> {
+        let mut requested = round.clone();
+        if self.different_round {
+            requested.round.push_str("-other");
+        }
+        let expected = self
+            .inner
+            .expected_lifecycle(identity, &requested, readers)?;
+        if self.lose_after_expected {
+            self.inner.lost.store(true, Ordering::SeqCst);
+        }
+        Ok(expected)
+    }
+}
+
+#[test]
+fn assess_requires_the_requested_round_and_a_live_record_ownership_check() {
+    let readers = resolved_readers();
+    for different_round in [false, true] {
+        let (source, custody, identity) = real_membership(&["one"]);
+        let adapter = ClassificationAdapter::new(
+            source,
+            Arc::new(AssessmentCustody {
+                inner: custody.clone(),
+                different_round,
+                lose_after_expected: !different_round,
+            }),
+            startup(&custody.held),
+            123,
+        );
+        let rounds = port_value(adapter.rounds(&identity));
+        assert!(
+            matches!(port_value(adapter.assess(&identity, &rounds[0], &readers)),
+            VolumeOutcome::Pending(reasons) if reasons.len() == 1
+                && reasons[0].category == "Changed"
+                && reasons[0].subject.contains("round custody or inventory"))
+        );
+    }
+}
+
+fn resolved_readers() -> closure::ResolvedClosure {
+    use crate::server::{
+        authority::HeadRef,
+        cloud_backup as cloud,
+        reader_apply::enrollment::{self, Expect},
+    };
+    use closure::*;
+    use std::{cell::RefCell, collections::BTreeMap};
+    type Result<T> = std::result::Result<T, ClosureError>;
+    struct Port {
+        plan: Plan,
+        enrollment: Vec<u8>,
+        holds: RefCell<BTreeMap<String, HeldReference>>,
+        journal: RefCell<BTreeMap<String, Vec<u8>>>,
+        entries: RefCell<Vec<Entry>>,
+    }
+    impl ClosureIndex for Port {
+        fn owner(&self, _: &Binding) -> Result<Owner> {
+            Ok(Owner {
+                owner_digest: "a".repeat(64),
+                fence: 1,
+            })
+        }
+        fn entries(&self, _: &Binding) -> Result<Vec<Entry>> {
+            Ok(self.entries.borrow().clone())
+        }
+        fn append(&self, entry: &Entry) -> Result<()> {
+            self.entries.borrow_mut().push(entry.clone());
+            Ok(())
+        }
+    }
+    impl ClosurePort for Port {
+        fn plan(&self) -> Result<Plan> {
+            Ok(self.plan.clone())
+        }
+        fn enrollment(&self, _: &str) -> Result<(Vec<u8>, String)> {
+            Ok((self.enrollment.clone(), "enrollment-etag".into()))
+        }
+        fn pin_names(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn pin_object(&self, _: &str) -> Result<(Vec<u8>, String)> {
+            panic!("no pins")
+        }
+        fn closure(&self, head: &HeadRef) -> Result<ReferenceClosure> {
+            self.plan
+                .inventory
+                .current
+                .iter()
+                .chain(&self.plan.inventory.replacement)
+                .find(|c| c.head == *head)
+                .cloned()
+                .ok_or(ClosureError::Unavailable("test archive"))
+        }
+        fn hold(
+            &self,
+            id: &str,
+            closure: &ReferenceClosure,
+            reason: &str,
+        ) -> Result<HeldReference> {
+            let held = HeldReference {
+                id: id.into(),
+                reason: reason.into(),
+                closure: closure.clone(),
+            };
+            if let Some(prior) = self.holds.borrow_mut().insert(id.into(), held.clone()) {
+                assert_eq!(prior, held);
+            }
+            Ok(held)
+        }
+        fn held(&self, id: &str) -> Result<Option<HeldReference>> {
+            Ok(self.holds.borrow().get(id).cloned())
+        }
+        fn release(&self, held: &HeldReference, _: &Binding, _: &Owner) -> Result<()> {
+            assert_eq!(self.holds.borrow_mut().remove(&held.id), Some(held.clone()));
+            Ok(())
+        }
+        fn serving(&self, _: &str) -> Result<Serving> {
+            panic!("no reader fleet")
+        }
+        fn route(&self) -> Result<Route> {
+            Ok(self.plan.route.clone())
+        }
+        fn drain(&self) -> Result<DrainProof> {
+            self.read_drain()
+        }
+        fn read_drain(&self) -> Result<DrainProof> {
+            Ok(DrainProof {
+                inventory_revision: self.plan.inventory.revision.clone(),
+                settled: Vec::new(),
+                outstanding: Vec::new(),
+            })
+        }
+        fn journal(&self, digest: &str, bytes: &[u8]) -> Result<()> {
+            if let Some(prior) = self
+                .journal
+                .borrow_mut()
+                .insert(digest.into(), bytes.to_vec())
+            {
+                assert_eq!(prior, bytes);
+            }
+            Ok(())
+        }
+        fn read_journal(&self, digest: &str) -> Result<Vec<u8>> {
+            self.journal
+                .borrow()
+                .get(digest)
+                .cloned()
+                .ok_or(ClosureError::Unavailable("test journal"))
+        }
+    }
+    let (env, _, bytes) = enrollment::tests::fixture();
+    let verified = enrollment::verify(&env.sets, "vlite/prod/", &bytes, Expect::default()).unwrap();
+    let target = verified.target();
+    let mut record = serde_json::to_value(verified.binding()).unwrap();
+    record["schema"] = "vlite.reader-enrollment-binding/1".into();
+    record["operation_id"] = "reader-materialization".into();
+    let record = serde_json::to_vec(&record).unwrap();
+    let binding = Binding {
+        operation: "closure-test".into(),
+        lifecycle_generation: 1,
+        epoch: target.epoch,
+        writer: target.writer_id.clone(),
+        nonce: target.startup_attempt_nonce.clone(),
+        binding_generation: target.memory_binding_generation,
+        authority: Authority::ReaderEnrollment(ObjectRef {
+            name: "test/enrollment.json".into(),
+            sha256: cloud::sha_hex(&record),
+            etag: "enrollment-etag".into(),
+        }),
+    };
+    let reference = |head: HeadRef| ReferenceClosure {
+        manifest: ObjectRef {
+            name: format!("sets/{}/manifest", head.set_id),
+            sha256: head.manifest_sha256.clone(),
+            etag: "manifest-etag".into(),
+        },
+        segments: vec![ObjectRef {
+            name: format!("sets/{}/data", head.set_id),
+            sha256: "d".repeat(64),
+            etag: "data-etag".into(),
+        }],
+        index: head.index_sha256.as_ref().map(|sha| ObjectRef {
+            name: format!("sets/{}/index", head.set_id),
+            sha256: sha.clone(),
+            etag: "index-etag".into(),
+        }),
+        head,
+    };
+    let observed = env.sets.read_authority().unwrap().unwrap().record;
+    let anchor: HeadRef =
+        serde_json::from_value(serde_json::to_value(&target.selected_head).unwrap()).unwrap();
+    let mut replacement = vec![reference(anchor)];
+    let head = observed.head.unwrap();
+    if replacement[0].head != head {
+        replacement.push(reference(head));
+    }
+    let port = Port {
+        plan: Plan {
+            route: Route {
+                generation: 1,
+                sha256: "e".repeat(64),
+                readers: Vec::new(),
+                binding_generation: binding.binding_generation,
+            },
+            binding: binding.clone(),
+            inventory: Inventory {
+                revision: "closed-test-inventory".into(),
+                configuration_sha256: "f".repeat(64),
+                desired: 0,
+                old: Vec::new(),
+                successors: Vec::new(),
+                current: vec![reference(observed.base.unwrap())],
+                replacement,
+                inflight: Vec::new(),
+                restores: Vec::new(),
+                writer_roots: Vec::new(),
+            },
+        },
+        enrollment: record,
+        holds: RefCell::default(),
+        journal: RefCell::default(),
+        entries: RefCell::default(),
+    };
+    let owner = port.owner(&binding).unwrap();
+    closure::begin(&port, &port, &env.sets, &verified, &binding, &owner)
+        .unwrap()
+        .finish(&port, &port, &env.sets, &verified)
+        .unwrap()
+}
+
+#[test]
+fn faithful_real_rounds_assess_each_member_as_pending_and_recheck_custody() {
+    use crate::server::writer_authority::image::{
+        history::CLAIM_REQUEST_SCHEMA, membership::ClaimRequest,
+    };
+    let readers = resolved_readers();
+    let (source, custody, identity) = real_membership(&["z-last", "a-first", "z-last"]);
+    let membership = source.membership().unwrap();
+    let (member, _) = membership.lookup(&format!("{:032x}", 2)).unwrap();
+    membership
+        .request_claim(&ClaimRequest {
+            schema: CLAIM_REQUEST_SCHEMA.into(),
+            operation_id: member.operation_id.clone(),
+            nonce: member.nonce.clone(),
+            epoch: member.epoch,
+            revision: member.expected.revision.clone(),
+            etag: member.expected.etag.clone(),
+            requested_unix_ms: 101,
+        })
+        .unwrap();
+    let adapter = connected(source.clone(), custody.clone(), 123);
+    let rounds = port_value(adapter.rounds(&identity));
+    for round in &rounds {
+        let members = source.membership().unwrap().sealed().unwrap().members;
+        let expected: Vec<_> = members
+            .iter()
+            .filter(|m| m.volume == round.volume)
+            .collect();
+        let VolumeOutcome::Pending(reasons) =
+            port_value(adapter.assess(&identity, round, &readers))
+        else {
+            panic!("inaccessible members must never be Committed");
+        };
+        assert_eq!(reasons.len(), expected.len());
+        for (reason, member) in reasons.iter().zip(expected) {
+            assert_eq!(reason.category, "Missing");
+            assert!(reason.subject.contains(&member.nonce));
+            assert!(reason.subject.contains(&member.volume));
+            assert!(reason.subject.contains("producer 4"));
+        }
+    }
+    assert_eq!(custody.returned.lock().unwrap().len(), rounds.len());
+    let mut foreign = rounds[0].clone();
+    foreign.round.push_str("-other");
+    assert!(
+        matches!(port_value(adapter.assess(&identity, &foreign, &readers)),
+        VolumeOutcome::Pending(reasons) if reasons[0].category == "Changed")
+    );
+    custody.lost.store(true, Ordering::SeqCst);
+    assert!(matches!(adapter.assess(&identity, &rounds[0], &readers),
+        Err(PortError::Pending(reason)) if reason.category == "Changed"));
 }
 
 fn classification() -> Classification {
@@ -183,10 +826,7 @@ fn sealed_projection_duplicates_are_refused_by_s6() {
 #[test]
 fn seal_ownership_checks_every_fact_and_live_custody_each_time() {
     let lifecycle = classification().lifecycle;
-    let custody = LiveCustody {
-        expected: lifecycle.clone(),
-        held: true.into(),
-    };
+    let custody = Faithful::new(lifecycle.clone());
     let seal = Seal {
         operation_id: lifecycle.operation.clone(),
         lifecycle_generation: lifecycle.generation,
@@ -195,19 +835,13 @@ fn seal_ownership_checks_every_fact_and_live_custody_each_time() {
         successor_epoch: lifecycle.successor.epoch,
         sealed_unix_ms: 123,
     };
-    let ownership = SealOwnership {
-        custody: &custody,
-        lifecycle: &lifecycle,
-        seal: seal.clone(),
-    };
-    assert_eq!(ownership.check(&seal), Ok(()));
+    assert_eq!(MembershipOwnership::check(&custody, &seal), Ok(()));
     for field in [
         "operation_id",
         "lifecycle_generation",
         "fence",
         "transfer_digest",
         "successor_epoch",
-        "sealed_unix_ms",
     ] {
         let mut changed = serde_json::to_value(&seal).unwrap();
         changed[field] = if changed[field].is_number() {
@@ -216,15 +850,19 @@ fn seal_ownership_checks_every_fact_and_live_custody_each_time() {
             "changed".into()
         };
         assert_eq!(
-            ownership.check(&serde_json::from_value(changed).unwrap()),
+            MembershipOwnership::check(&custody, &serde_json::from_value(changed).unwrap()),
             Err(Unknown::Changed),
             "{field}"
         );
     }
-    custody
-        .held
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(ownership.check(&seal), Err(Unknown::Changed));
+    let mut resumed = seal.clone();
+    resumed.sealed_unix_ms += 1;
+    assert_eq!(MembershipOwnership::check(&custody, &resumed), Ok(()));
+    custody.lost.store(true, Ordering::SeqCst);
+    assert_eq!(
+        MembershipOwnership::check(&custody, &seal),
+        Err(Unknown::Changed)
+    );
 }
 
 #[test]
@@ -276,7 +914,7 @@ fn inaccessible_member_pending_names_nonce_volume_and_producer() {
 }
 
 #[test]
-fn membership_scaffold_is_producer_named_pending_with_no_store_effects() {
+fn empty_real_membership_is_producer_named_pending() {
     struct Source(std::sync::Arc<Memory>, u64);
     impl MembershipSource for Source {
         fn membership(&self) -> Evidence<Membership<'_>> {
@@ -286,10 +924,7 @@ fn membership_scaffold_is_producer_named_pending_with_no_store_effects() {
     }
     let memory = std::sync::Arc::new(Memory::default());
     let lifecycle = classification().lifecycle;
-    let custody = std::sync::Arc::new(LiveCustody {
-        expected: lifecycle.clone(),
-        held: true.into(),
-    });
+    let custody = std::sync::Arc::new(Faithful::new(lifecycle.clone()));
     let membership =
         Membership::open(memory.as_ref(), "authority/", lifecycle.successor.epoch - 1).unwrap();
     let mut identity = identity();
@@ -304,18 +939,18 @@ fn membership_scaffold_is_producer_named_pending_with_no_store_effects() {
     let adapter = ClassificationAdapter::new(
         std::sync::Arc::new(Source(memory.clone(), lifecycle.successor.epoch - 1)),
         custody,
-        lifecycle.clone(),
+        startup(&lifecycle),
         123,
     );
     assert!(matches!(adapter.rounds(&identity),
         Err(PortError::Pending(reason)) if reason.category == "Missing"
             && reason.subject.contains("producer 1")
-            && reason.subject.contains("membership unwired")));
+            && reason.subject.contains("no linked members")));
     assert!(matches!(
         RoundSources::new(&membership, &lifecycle.context).roster(),
-        Err(Unknown::Missing(_))
+        Ok(roster) if roster.registered.is_empty()
     ));
-    assert!(memory.names().is_empty());
+    assert_eq!(memory.names(), vec![membership.head_name()]);
 }
 
 #[test]
