@@ -1745,6 +1745,11 @@ Pool review 852b99d6 of S2's C2d part 1 (report `reports/852b99d63ce14b00aa2608d
   | P-b | The exact peak counts S_seg once | `checked_add(plan.segments)` moved after `checked_mul(2)` | 0 passed, 2 failed | `b2_a_restore_permit_binds_the_attempt_and_covers_the_plan`: the one-byte-short peak admitted (`left: None`); `b2_a_restore_permit_refuses_a_peak_beyond_u64`: `overflow at the margin, with S_seg counted twice`, `left: None` |
 
   - P-b shows that the exact peak is pinned to `needed()` wherever neither overflows: B2's equality and one-byte-short cases fail as soon as the two formulas differ.
+- **Validation**, on this branch with HA `8c422bb1` (batch 35) merged, `64310be2`:
+  - `cargo fmt --check` passes on Windows. On Linux, `cargo +1.100.0 fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings` exit 0.
+  - Full lib with `--features server`: 3656 passed, 0 failed, 10 ignored. With `--features "server ha-fault-barriers"`: 3704 passed, 0 failed, 10 ignored. Both include B2's permit tests, (f)'s legacy golden and the legacy selectors of design section 5.
+  - `python tests/api_reference.py`: OK, 952 items, unchanged; nothing public changed.
+  - S3's rows on Linux: 13 of 13 (`dd009-s7-harness.md`, evidence ledger, run 7).
 
 ## S7 rows: A01, A02 and B04-B09 (coordinator row split, 2026-12-02)
 
