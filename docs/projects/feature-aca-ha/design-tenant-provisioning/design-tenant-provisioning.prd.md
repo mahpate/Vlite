@@ -3497,6 +3497,104 @@ Coordinator decision 2 asked for this contract once S1 landed. Each identifier b
   - Follow-ups: the ABSENT producer, CR-S3-8, and the CI child's capacity measurement campaign with S2's probe `vlite-server writer-image-probe --writer-image-root <dir>` (C2a).
   - Wall-clock estimate to HA delivery: 50-75 hours, plus 15-25 hours if decision 33's disposal evidence is built.
     - *Reconciled by 33(a) and (c) (2026-12-03):* the 15-25 hours was option C's estimate, and option C stays not taken. No disposal evidence is built in this delivery, so that addition does not apply. CR-HA-R3's 100-160 h is deferred and is not part of the 50-75 hours.
+    - *Superseded by 34(f) (2026-12-03):* the 50-75-hour estimate no longer applies. The coordinator's inferred estimate to the HA-delivered milestone is about 4-7 days of wall-clock time.
+  - Gates stay NOT PASSED.
+- **Decision 34 (2026-12-03, E7: production suffix composition; source: pool plan `d63743b7`, report commit `81399d4017b82fd449e52a049238f849accc84a9`, `reports/d63743b70af54e6fb28b90532fc22137/ed5b4164893249a5ac585eac5cddc88c.md`):**
+  - The report is static implementation planning, not an implementation, qualification or S7/S8 result. Its estimates are inferred.
+  - (a) **Adopted.** The packets:
+    - R: resource fencing, the route adapter and retained route provenance;
+    - S: the startup-claim adapter;
+    - A: construction of the existing S3 admission adapter;
+    - B: WP-B4;
+    - K: the trusted CR-S4-1 K3 backend and the E5 replay wrapper;
+    - V: the S6 production round adapters and the classification resource fence;
+    - G: the typed D9 qualification verifier;
+    - I: the final runner, context and seal wiring.
+    - Also adopted: the report's exclusive write ownership (its section 4.1), its sequence (section 7), the ACA-first minimum (section 6.1) and its non-results (section 6.2), and D9 as typed qualification, not an enable switch (section 5).
+    - Estimates (inferred): 77-127 engineer-hours in all, of which the ACA-first subset is 60-100 (overlapping, not additive).
+  - (b) **Execution.**
+    - S5 is I, and first lands item 0: the module registration, refusing scaffolds, the frozen cross-lane signatures, and `dd009-e7-scope.md`.
+    - R, G and B stay S5-accountable. The pool implements R, K, G, S, V and B on item 0's SHA.
+    - S5 reviews R, K, G and B; S2 reviews S and V.
+    - S3 implements A after its flip. S7a owns the integrated E8 evidence.
+  - (c) **The D9 acceptance interface** (the coordinator supplies it, per the report's section 5):
+    - It is a typed, versioned, create-only acceptance record in the operations store, written only through an authenticated admin verb and read back. No flag, env var, config, default or fixture creates or waives it.
+    - It binds one coherent scope:
+      - installation, scope, lineage and tenant;
+      - the authority store and prefix, and the archive-target digest;
+      - the domain;
+      - the binary SHA-256 and platform;
+      - the capacity file SHA-256, `measurement_sha256` and the approved capacity record's digest;
+      - S7 evidence (commit, CI run and job IDs, counts, and a retained evidence object with its bytes);
+      - the K3 branch (ABSENT: the WP-B1 approval digest plus the C4 evidence digest);
+      - the acceptor principal.
+    - G re-verifies every live-checkable binding on each invocation, before the claim. A mismatch, or anything unreadable, refuses before any claim or effect.
+    - The only domain in this delivery is `s8-campaign` plus the exact RG resource ID. Any other domain refuses, so general production stays `qualification_missing`.
+  - (d) **C4 for the S8 RG only.**
+    - It is an evidence object the S8 harness produces from the run's exact grant ledger plus a principal-scoped inventory, including inherited subscription and management-group assignments. It shows that no reader-capable credential exists at the archive scope.
+    - WP-B4 refuses any other RG, tenant or identity, and the WP-B3 inventory is never C4.
+    - Production C4 stays NOT PASSED (decision 32(b)).
+  - (e) **Unchanged:**
+    - decision 33(b): on ACA the first transfer publishes the route and the successor serves; the suffix stays Pending with custody held; the second-transfer rows stay BLOCKED;
+    - D9's substance;
+    - the no-closure-source rule (33(a)).
+  - (f) **Estimate.** Decision 33's 50-75-hour wall-clock estimate is superseded. The coordinator's inferred estimate to the HA-delivered milestone is now about 4-7 days of wall-clock time, dominated by E7, then the S7 rows and the S8 campaign.
+  - Gates stay NOT PASSED.
+- **Decision 35 (2026-12-03, the C4 predicate and evidence contract for the S8 campaign; sources: pool plan `879c99a7`, merged report `0194c335b59d121c65dd2f74e4205c1bfd82d250:reports/879c99a72a8344ca92d0c1997174c889/915b18e2a2624108a82b6514ef7fabf2.md`; design B's red-team, `ba43aa1ecfa59e3dfefc4f0e5b93c114fc0e861d:reports/098ab4b050054bd1a56e1e1942e4f2a4/2f85875ff63741b38465a94a64d16b24.md`, its section 5 row C4 and its attacks 2 and 8):**
+  - The merged report is a static design: it made no Azure call and implements nothing. Its provider-behaviour claims stay proposals until fixtures confirm them.
+  - (a) **Predicate.** C4 means what 32(b) and its design-B source say: no *legitimate* (product-issued or deployment-configured) reader-capable credential or configuration without retained materialization, from inception. 34(d)'s wording, "no reader-capable credential exists at the archive scope", is amended to this. The literal reading (no principal can read archive bytes) is rejected for three reasons:
+    - the successor writer must read the archive to restore (33(b));
+    - the deploying actor always holds management rights;
+    - a read-only listing of the test RG's inherited role assignments (2026-12-03) found subscription- and management-group-scope principals with blob data-plane read, and others with management rights. No RG-scoped design can remove them.
+  - (b) **Trust boundary.** Design B's attack 8 requires it to be explicit.
+    - *Protocol participants:* the run's workload identities w0, drv and gw, plus the authenticated run actor as the deployer.
+    - *Bypass principals:* every principal whose archive read path (direct, or obtainable through keys, SAS, role assignment or workload control) is not issued by the run's ledger. That is every inherited subscription, management-group or root assignment, and its group members.
+      - They are outside B's boundary, as they are outside A's (a shared trust exclusion).
+      - The evidence enumerates each one, with its principal type, role, scope and capability class; none is ignored.
+      - The enumeration is retained only in the protected evidence store. Repository documents record only its digest, and whether it is nonempty.
+    - Any archive-applicable assignment at RG scope or below that is not in the run's ledger refuses.
+  - (c) **Positive C4 v1** (predicate `no-legitimate-unretained-reader/1`) requires all of the following, each proved:
+    1. **Nothing reader-capable issued.**
+       - The run's ledger is complete, and its grants equal their exact readback.
+       - No reader identity, app, job or configuration was issued: no `--reader-apply-file`, no `--serve-mode reader`, no SetReaders or reader endpoint, no reader profile secret, and no identity issued for reader pinning.
+       - w1 is absent.
+    2. **No writer-identity misuse.**
+       - w0's UAMI is attached only to app w0, and every retained revision runs the admitted writer template (image digest, command and args).
+       - drv's UAMI is attached only to the admitted drv-step jobs, and every retained execution ran the admitted template with no override.
+       - gw's UAMI is attached only to gw and holds no archive grant.
+    3. **No other binaries.** Every revision and execution uses the admitted image digest, whose binary SHA-256 D9 binds.
+    4. **No reader effect dispatched.** B3's empty materialization and pin scans, together with the ledger, show none.
+    5. **Storage controls:** Shared Key access explicitly false from the creating PUT; public access off on the account and containers; no local users, SFTP or HNS.
+    6. **The bypass set is retained** as in (b).
+    - Anything unknown or incomplete stays Pending. A product-path witness refuses with `c4_reader_capable_credential`.
+  - (d) **Bounded claim.** A pass means "no legitimate unretained reader path within the collected model", for the exact S8 RG at the observed times.
+    - Bypass principals can still read raw archive bytes. They cannot become a routed VLite reader (C3), and B3's scans refuse any raw pin that is present when they run.
+    - That residual is recorded in the evidence and the delivery record, together with out-of-band copies, other RGs and later mutation.
+    - Production C4 stays NOT PASSED.
+  - (e) **Collection and verification** (no new dependencies).
+    - *The S8 harness collects*, through a GET-only ARM collector (report section 3: no Graph, data-plane, key, SAS, exec or POST request).
+      - It produces the foundation at the checkpoint.
+      - Before each drv-step producer invocation, it produces a live packet bound to that invocation's stage. For seed-preflight, the stage is the seed intent and receipt. For suffix-live, it is the operation, attempt, fence and reservation.
+    - *The product makes no ARM call.* On every producer call (C5), B:
+      - verifies the packets: canonical bytes, digests, a binding equal to the foundation's, the stage binding, a freshness bound, and single use, which is recorded in its journal;
+      - re-checks everything it can itself: custody, route history, WP-B1 and the B3 reload.
+    - *Authenticity in v1 comes from protected retention, not signatures.*
+      - Packets are written create-only, with exact readback, to a dedicated evidence container. The run actor is the only protocol participant that can write there; workload identities can at most read.
+      - Ed25519 or ECDSA signing is not adopted: a self-issued key adds no independent trust, and Windows PowerShell 5.1 has no Ed25519.
+    - *Canonical form:* the report's single restricted RFC 8785/JCS profile (safe integers, printable-ASCII semantic text), raw SHA-256 artifact names, and labelled domain-separated semantic digests. The two kinds of digest are never substituted for each other.
+  - (f) **D9 acceptance.**
+    - The report's section 6.1 schemas, `vlite.dd009-d9-candidate/1` and `vlite.dd009-d9-acceptance/1`, finalize S5's provisional item-0 schema, with 5(b) as the floor.
+    - Also adopted from the report:
+      - section 6.2's order and create-only semantics;
+      - its acceptance key, which excludes the candidate and evidence hashes so that contradictory candidates collide;
+      - section 6.3's every-invocation rules.
+    - The verb must work before any writer claim, because D9 precedes the bootstrap reservation.
+      - A product admin CLI verb satisfies 34(c) if it runs in an admitted drv-step job, is authenticated by drv's Entra identity, and is authorized by the committed policy.
+      - A REST endpoint is not required. If one is added, it needs its `site/api.html` row.
+    - The recorded acceptor is the principal that actually authenticated.
+  - (g) **Producer and policy approval** precede D9: a canonical policy document committed at a landed HA SHA. D9 never approves its own producer.
+  - (h) **Sequence.** The report's section 7 is adopted with this predicate. Its step 8 stop-with-a-capability-witness rule applies only to a product-path witness, not to w0 or drv.
+    - The plan change is the S8 owner's: drop w1; add the evidence container and the drv-step job set; set the storage-account properties; thread `-AttestExclusiveResourceGroup` through.
   - Gates stay NOT PASSED.
 - **K2b accepted (2026-12-02):** pool plan `14c7a286` (result `1f9e957b`) plus the K2b-finish plan `8c7e7003` (result `9641b24b`); in HA batch 18b (`617be8f1`), on HA once 18b lands.
   - Worker evidence: a canonical first-head fixture; GREEN lib 3225/0/10; R1-R3 red; mutants K2-M5, M6, M7, M7b, M8 and K2a-M1 killed.

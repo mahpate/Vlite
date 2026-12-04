@@ -18,6 +18,7 @@
 
 use super::blob::{BlobClient, BlobItem, BlobObject, BlobReader, ContainerApi, ContainerPair};
 use super::capability::{Capability, RunId};
+use super::capacity::{CapacityFile, CapacityOptions};
 use super::endpoint::{self, Emulator};
 use super::evidence::{self, ScanReport, SecretSet};
 use super::frames;
@@ -26,6 +27,7 @@ use super::watchdog::Watchdog;
 use super::{HarnessError, HarnessResult, Kind, fresh_bytes, hex, slug};
 use serde_json::{Value, json};
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -86,6 +88,30 @@ impl AuthorityFiles {
     /// A disposable-v1 writer of this authority.
     pub fn disposable(&self) -> WriterSpec {
         WriterSpec::disposable(&self.image_root, &self.target, &self.key, &self.policy)
+    }
+
+    /// These files for another writer of the same authority, on its own
+    /// image root `<root>/writer-images` beside A's `a/` (section 1:
+    /// ordinary A/B cases share no image state). `root` is one to eight of
+    /// `[a-z0-9]`, and is created new, owner-only, so an existing root,
+    /// A's `a/` included, is refused.
+    pub fn writer_root(&self, root: &str) -> HarnessResult<AuthorityFiles> {
+        let valid = (1..=8).contains(&root.len())
+            && root
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        if !valid {
+            return Err(HarnessError::new(
+                Kind::Fixture,
+                format!("writer root {root:?} is not 1-8 of [a-z0-9]"),
+            ));
+        }
+        let dir = self.dir.join(root);
+        private_dir(&dir)?;
+        Ok(AuthorityFiles {
+            image_root: dir.join("writer-images"),
+            ..self.clone()
+        })
     }
 
     /// `--target-file <target> --shared-key-file <key>`: the store options
@@ -484,6 +510,8 @@ pub struct Fixture {
     secrets: SecretSet,
     capabilities: Vec<Capability>,
     writers: Vec<WriterHandle>,
+    /// Each image root's generated capacity file, by root.
+    capacity_files: BTreeMap<PathBuf, CapacityFile>,
     watchdog: Watchdog,
     artifact_dir: Option<PathBuf>,
     removed_secret_files: Vec<String>,
@@ -560,6 +588,41 @@ fn cleanup_deadline() -> Instant {
 fn private_dir(path: &Path) -> HarnessResult<()> {
     DirBuilder::new().mode(0o700).create(path).map_err(|error| {
         HarnessError::io(Kind::Fixture, &format!("create {}", path.display()), &error)
+    })
+}
+
+/// The authority directory, label and root name of an image root laid out
+/// as `<fixture root>/authority-<label>/<name>/writer-images`, with a label
+/// of 1-24 of [a-z0-9-] and a name of 1-8 of [a-z0-9].
+fn authority_layout(fixture_root: &Path, root: &Path) -> HarnessResult<(PathBuf, String, String)> {
+    fn layout(fixture_root: &Path, root: &Path) -> Option<(PathBuf, String, String)> {
+        if root.file_name()? != "writer-images" {
+            return None;
+        }
+        let parent = root.parent()?;
+        let dir = parent.parent()?;
+        let name = parent.file_name()?.to_str()?;
+        let label = dir.file_name()?.to_str()?.strip_prefix("authority-")?;
+        let label_valid = (1..=24).contains(&label.len())
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        let name_valid = (1..=8).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        (dir.parent()? == fixture_root && label_valid && name_valid)
+            .then(|| (dir.to_path_buf(), label.to_owned(), name.to_owned()))
+    }
+    layout(fixture_root, root).ok_or_else(|| {
+        HarnessError::new(
+            Kind::Fixture,
+            format!(
+                "the image root {} is not authority-<label>/<name>/writer-images in this \
+                 fixture's root, so it has no generated capacity file; give the start its own",
+                root.display()
+            ),
+        )
     })
 }
 
@@ -666,6 +729,7 @@ impl Fixture {
             secrets,
             capabilities: Vec::new(),
             writers: Vec::new(),
+            capacity_files: BTreeMap::new(),
             watchdog,
             artifact_dir,
             removed_secret_files: Vec::new(),
@@ -759,7 +823,9 @@ impl Fixture {
         self.secrets.add(label, bytes);
     }
 
-    /// Spawns a child the fixture and its watchdog own.
+    /// Spawns a child the fixture and its watchdog own. A disposable-v1
+    /// start with no capacity file of its own gets its image root's
+    /// generated one ([`Self::generated_capacity`]) first.
     pub fn spawn_writer(&mut self, label: &str, spec: WriterSpec) -> HarnessResult<WriterProcess> {
         let valid = (1..=40).contains(&label.len())
             && label
@@ -771,6 +837,13 @@ impl Fixture {
                 format!("writer label {label:?} is not 1-40 of [a-z0-9-]"),
             ));
         }
+        let spec = match spec.needs_capacity().map(Path::to_path_buf) {
+            Some(root) => {
+                let file = self.generated_capacity(&root)?;
+                spec.capacity_file(&file.path)
+            }
+            None => spec,
+        };
         let process = WriterProcess::spawn(
             label,
             &spec,
@@ -781,6 +854,31 @@ impl Fixture {
         self.writers.push(process.handle());
         self.watchdog.watch(process.cell())?;
         Ok(process)
+    }
+
+    /// The capacity file every disposable-v1 start on `root` takes unless
+    /// it has its own (C2d makes the flag mandatory). The first call for a
+    /// root generates it with the default [`CapacityOptions`]
+    /// ([`Self::capacity_file`]'s probe and checks) as `capacity-<name>.json`
+    /// in the authority's directory, probed by the operator
+    /// `probe-<label>-<name>`; every later call, such as a restart on the
+    /// same root, returns that same file. `root` must be
+    /// `authority-<label>/<name>/writer-images` in this fixture's root, as
+    /// [`AuthorityFiles`] lays it out; any other root is refused before
+    /// anything is probed or written.
+    pub fn generated_capacity(&mut self, root: &Path) -> HarnessResult<CapacityFile> {
+        if let Some(file) = self.capacity_files.get(root) {
+            return Ok(file.clone());
+        }
+        let (dir, label, name) = authority_layout(&self.root, root)?;
+        let file = self.write_capacity(
+            &format!("probe-{label}-{name}"),
+            &dir.join(format!("capacity-{name}.json")),
+            root,
+            &CapacityOptions::default(),
+        )?;
+        self.capacity_files.insert(root.to_path_buf(), file.clone());
+        Ok(file)
     }
 
     /// Writes one authority's target and archive policy for this fixture's

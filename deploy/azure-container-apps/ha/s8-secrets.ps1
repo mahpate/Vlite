@@ -215,8 +215,12 @@ function Invoke-VLiteS8GatewayKeygen {
     try {
         $result = & $Runner $tool.path @('gateway-keygen', '--kid', $kid, '--generation', [string]$generation,
             '--signing-key-out', $keyPath, '--public-bundle-out', $bundlePath)
-        if ($result -isnot [Collections.IDictionary] -or $result.ExitCode -ne 0) {
-            throw "gateway-keygen failed (exit $($result.ExitCode)): $($result.Stderr)"
+        if ($result -isnot [Collections.IDictionary] -or $result.ExitCode -isnot [int]) { throw 'gateway-keygen returned an invalid result' }
+        if ($result.ExitCode -ne 0) {
+            $failure = [InvalidOperationException]::new("gateway-keygen failed (exit $($result.ExitCode)): key generation refused")
+            $failure.Data['ExitCode'] = $result.ExitCode
+            throw [Management.Automation.ErrorRecord]::new($failure, 'VLiteS8.GatewayKeygenFailed',
+                [Management.Automation.ErrorCategory]::InvalidResult, $null)
         }
         try { $report = ConvertFrom-VLiteS8Json ([string]$result.Stdout) } catch { throw 'gateway-keygen printed no JSON report' }
         if ($report -isnot [Collections.IDictionary] -or

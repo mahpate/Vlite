@@ -288,6 +288,9 @@ pub struct WriterAuthority {
     image: Option<disposable::PreparedImage>,
     /// Decision 27: whether this start configures a memory-bindings file.
     memory_bindings: bool,
+    /// DD-009 slice C: the `--writer-image-capacity-file` a disposable start
+    /// loads at its precheck.
+    capacity_file: Option<PathBuf>,
 }
 
 struct Prepared {
@@ -333,6 +336,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_profile_mismatch"
         | "writer_memory_bindings_unsupported"
         | "writer_image_root_unverified"
+        | "writer_image_capacity_invalid"
         | "writer_image_base_missing"
         | "writer_image_attempt_exists"
         | "writer_archive_state_not_fresh"
@@ -347,6 +351,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         "writer_authority_missing"
         | "writer_authority_unavailable"
         | "writer_authority_unresolved"
+        | "writer_attempt_work_unavailable"
         | "lifecycle_guard_unavailable"
         | "lifecycle_guard_invalid" => StatusCode::SERVICE_UNAVAILABLE,
         "writer_authority_invalid" | "cloud_store_failed" => StatusCode::BAD_GATEWAY,
@@ -391,6 +396,15 @@ impl WriterAuthority {
         self.memory_bindings = configured;
     }
 
+    /// DD-009 slice C (decision 24(d)): the `--writer-image-capacity-file` a
+    /// disposable-v1 start loads at its precheck, before its root. A legacy
+    /// writer never reads it; the binary refuses the flag without
+    /// disposable-v1.
+    #[doc(hidden)]
+    pub fn set_capacity_file(&mut self, path: Option<PathBuf>) {
+        self.capacity_file = path;
+    }
+
     #[doc(hidden)]
     pub fn connect(target: &Path, key: Option<&Path>) -> Result<Self, String> {
         let invalid =
@@ -417,6 +431,7 @@ impl WriterAuthority {
             policy: None,
             image: None,
             memory_bindings: false,
+            capacity_file: None,
         })
     }
 
@@ -561,6 +576,71 @@ fn restore_base(
     pin_reason: &str,
     capacity: u64,
 ) -> Result<(PathBuf, u64), String> {
+    restore_pinned(sets, record, base, pin_reason, |pin| {
+        let fetched = sets
+            .fetch_with(&base.set_id, pin, download, capacity)
+            .map_err(restore_error)?;
+        check_fetched(&fetched, record, base)?;
+        sets.restore_ha_head(&fetched, download, base)
+            .map_err(restore_error)?;
+        Ok(fetched)
+    })
+}
+
+/// DD-009 slice C (CR-S3-7): [`restore_base`] for a disposable attempt,
+/// through C's restore permit. The permit's download and replay run with
+/// their strict space checks (B2's `Sets::restore_permitted`, the only
+/// disposable download and replay entrypoint), then the same verification.
+fn restore_permitted(
+    sets: &Sets,
+    record: &Record,
+    base: &HeadRef,
+    permit: super::cloud_backup::work::RestorePermit,
+    pin_reason: &str,
+) -> Result<(PathBuf, u64), String> {
+    restore_pinned(sets, record, base, pin_reason, |pin| {
+        let (fetched, _) = sets.restore_permitted(permit, pin).map_err(restore_error)?;
+        check_fetched(&fetched, record, base)?;
+        Ok(fetched)
+    })
+}
+
+/// The fetched base is the authority's: its HA scope, set, manifest, lineage
+/// and epoch.
+fn check_fetched(
+    fetched: &super::cloud_backup::Fetched,
+    record: &Record,
+    base: &HeadRef,
+) -> Result<(), String> {
+    let identity = fetched
+        .ha
+        .as_ref()
+        .ok_or_else(|| mismatch("the base has no HA manifest"))?;
+    identity
+        .check_scope(&fetched.manifest.installation_id, record)
+        .map_err(restore_error)?;
+    if fetched.record.set_id != base.set_id
+        || fetched.record.manifest_sha256 != base.manifest_sha256
+        || fetched.manifest.source_lineage.as_deref() != Some(record.lineage.as_str())
+        || identity.epoch != base.epoch
+    {
+        return Err(mismatch(
+            "the base set, manifest, epoch or lineage differs from the authority",
+        ));
+    }
+    Ok(())
+}
+
+/// One operation pin on `base` around `fetch` (given the pin's id), then the
+/// restored database's inspection (sequence and lineage) and sync. The pin
+/// is always released.
+fn restore_pinned(
+    sets: &Sets,
+    record: &Record,
+    base: &HeadRef,
+    pin_reason: &str,
+    fetch: impl FnOnce(&str) -> Result<super::cloud_backup::Fetched, String>,
+) -> Result<(PathBuf, u64), String> {
     let io_error = |error: std::io::Error| {
         image::note_local_write(&error);
         format!("writer_authority_unavailable: cannot install the archived base: {error}")
@@ -574,27 +654,7 @@ fn restore_base(
         )
         .map_err(restore_error)?;
     let verified = (|| {
-        let fetched = sets
-            .fetch_with(&base.set_id, &pin.id, download, capacity)
-            .map_err(restore_error)?;
-        let identity = fetched
-            .ha
-            .as_ref()
-            .ok_or_else(|| mismatch("the base has no HA manifest"))?;
-        identity
-            .check_scope(&fetched.manifest.installation_id, record)
-            .map_err(restore_error)?;
-        if fetched.record.set_id != base.set_id
-            || fetched.record.manifest_sha256 != base.manifest_sha256
-            || fetched.manifest.source_lineage.as_deref() != Some(record.lineage.as_str())
-            || identity.epoch != base.epoch
-        {
-            return Err(mismatch(
-                "the base set, manifest, epoch or lineage differs from the authority",
-            ));
-        }
-        sets.restore_ha_head(&fetched, download, base)
-            .map_err(restore_error)?;
+        let fetched = fetch(&pin.id)?;
         let detail = crate::maintenance::inspect_detail(&fetched.database).map_err(|error| {
             mismatch(format!("the restored database failed inspection: {error}"))
         })?;
@@ -1112,6 +1172,7 @@ mod tests {
             policy: None,
             image: None,
             memory_bindings: false,
+            capacity_file: None,
         }
     }
 
@@ -1453,6 +1514,10 @@ mod tests {
         let root = parent.path().join("writer-images");
         image::inject_free_bytes(&root, Some(u64::MAX));
         let mut authority = connected(&seeding.meta, &seeding.data);
+        authority.set_capacity_file(Some(super::disposable::tests::capacity_ready(
+            &root,
+            seeding.dir.path(),
+        )));
         authority
             .validate_archive_policy(&seeding.dir.path().join("policy.json"))
             .unwrap();
@@ -1866,6 +1931,10 @@ mod tests {
         let root = parent.path().join("writer-images");
         image::inject_free_bytes(&root, Some(u64::MAX));
         let mut authority = connected(&seeding.meta, &seeding.data);
+        authority.set_capacity_file(Some(super::disposable::tests::capacity_ready(
+            &root,
+            seeding.dir.path(),
+        )));
         authority
             .validate_archive_policy(&seeding.dir.path().join("policy.json"))
             .unwrap();
@@ -1962,6 +2031,7 @@ mod tests {
             policy: None,
             image: None,
             memory_bindings: false,
+            capacity_file: None,
         }
     }
 
@@ -2234,6 +2304,7 @@ mod tests {
                 policy: None,
                 image: None,
                 memory_bindings: false,
+                capacity_file: None,
             };
             let before = store.read().unwrap().record;
             let files = entries(env.dir.path());

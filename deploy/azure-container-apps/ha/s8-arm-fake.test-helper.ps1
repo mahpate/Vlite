@@ -30,6 +30,8 @@ $script:VLiteS8FakeArmApi = @{
     'Microsoft.App/managedEnvironments' = '2024-03-01'; 'Microsoft.ManagedIdentity/userAssignedIdentities' = '2023-01-31'
     'Microsoft.Storage/storageAccounts' = '2023-05-01'; 'Microsoft.Storage/storageAccounts/blobServices/containers' = '2023-05-01'
     'Microsoft.ContainerRegistry/registries' = '2023-07-01'; 'Microsoft.Authorization/roleAssignments' = '2022-04-01'
+    'Microsoft.Network/networkSecurityGroups' = '2024-05-01'; 'Microsoft.Network/virtualNetworks' = '2024-05-01'
+    'Microsoft.OperationalInsights/workspaces' = '2023-09-01'
 }
 $script:VLiteS8FakeArmAsync = @('Microsoft.App/containerApps', 'Microsoft.App/jobs', 'Microsoft.Storage/storageAccounts',
     'Microsoft.ContainerRegistry/registries')
@@ -43,6 +45,11 @@ function New-VLiteS8FakeArmGuid([string]$Text) {
 function Copy-VLiteS8FakeArmValue($Value) { ConvertFrom-VLiteS8Json (ConvertTo-Json -InputObject $Value -Depth 50) }
 
 function Add-VLiteS8FakeArmItem($Arm, [string]$Id, [string]$Type, $Document) {
+    $Arm.Serial++
+    $stamp = [DateTimeOffset]::Parse('2026-12-03T00:00:00Z').AddSeconds($Arm.Serial).ToString('o')
+    $Document.etag = '"fake-' + $Arm.Serial + '"'
+    $Document.systemData = @{ createdAt = $stamp; lastModifiedAt = $stamp
+        createdBy = 'fake-creator'; lastModifiedBy = 'fake-creator'; createdByType = 'Application'; lastModifiedByType = 'Application' }
     $Arm.Items[$Id] = @{ id = $Id; type = $Type; doc = $Document; pending = 0; deleting = -1; outcome = 'Succeeded' }
 }
 
@@ -64,7 +71,20 @@ function New-VLiteS8FakeArm {
         PutDelay = 2
         DeleteDelay = 2
         Outcome = 'Succeeded'
+        DeleteOutcome = 'Succeeded'
+        # Owner review S1: Container Apps and Jobs deletes answer 202 with a Location header (the
+        # Container Apps Delete REST reference); the other async types answer Azure-AsyncOperation.
+        DeleteOperationKind = @{ 'Microsoft.App/containerApps' = 'Location'; 'Microsoft.App/jobs' = 'Location' }
+        OperationSerial = 0
         ForeignNextLink = $false
+        Serial = 0
+        EnforceCreate = @{}
+        EnforceDelete = @{}
+        OmitSystemData = @{}
+        Operations = @{}
+    }
+    foreach ($type in $script:VLiteS8FakeArmTypes.Keys) {
+        $arm.EnforceCreate[$type] = $true; $arm.EnforceDelete[$type] = $true
     }
     foreach ($original in $script:VLiteS8Originals) {
         $properties = @{}
@@ -85,6 +105,14 @@ function New-VLiteS8FakeArm {
                 template = @{ containers = @(@{ name = 'vlite'; image = "ghcr.io/example/vlite@sha256:$('1' * 64)" }) }
                 configuration = @{ activeRevisionsMode = 'Single'; secrets = @(@{ name = 'admin-token' }) }
             }
+        } elseif ($original.type -ceq 'Microsoft.Network/networkSecurityGroups') {
+            $properties = @{ securityRules = @() }
+        } elseif ($original.type -ceq 'Microsoft.Network/virtualNetworks') {
+            $properties = @{ addressSpace = @{ addressPrefixes = @('10.0.0.0/16') }
+                subnets = @(@{ name = 'aca-infra'; properties = @{ addressPrefix = '10.0.0.0/23'
+                    delegations = @(); networkSecurityGroup = @{ id = $script:VLiteS8Originals[3].id } } }) }
+        } elseif ($original.type -ceq 'Microsoft.OperationalInsights/workspaces') {
+            $properties = @{ sku = @{ name = 'PerGB2018' }; retentionInDays = 30 }
         }
         Add-VLiteS8FakeArmItem $arm $original.id $original.type @{ name = $original.name; location = 'westus2'
             tags = @{ owner = 'ha' }; properties = $properties }
@@ -103,7 +131,7 @@ function New-VLiteS8FakeArm {
             roleDefinitionId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c" } })
     $arm.Storages.Add(@{ id = "$($script:VLiteS8EnvironmentId)/storages/qual-share"; name = 'qual-share'
         properties = @{ azureFile = @{ accountName = 'vlitehaqualfiles'; shareName = 'share'; accessMode = 'ReadOnly' } } })
-    $arm.Send = { param($Method, $Path, $Body) Invoke-VLiteS8FakeArm $arm $Method $Path $Body }.GetNewClosure()
+    $arm.Send = { param($Method, $Path, $Body, $Headers) Invoke-VLiteS8FakeArm $arm $Method $Path $Body $Headers }.GetNewClosure()
     return $arm
 }
 
@@ -192,8 +220,9 @@ function Get-VLiteS8FakeArmList($Arm, [string]$Resource) {
     return $null
 }
 
-function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Body) {
-    $Arm.Requests.Add([ordered]@{ method = $Method; path = $Path; body = $Body })
+function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Body, $Headers = @{}) {
+    if ($null -eq $Headers) { $Headers = @{} }
+    $Arm.Requests.Add([ordered]@{ method = $Method; path = $Path; body = $Body; headers = $Headers })
     foreach ($fault in $Arm.Faults) {
         if ($fault.times -gt 0 -and $fault.method -ceq $Method -and $Path -clike $fault.path) {
             $fault.times--
@@ -209,6 +238,40 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
         $query[[Uri]::UnescapeDataString($parts[0])] = [Uri]::UnescapeDataString($parts[1])
     }
     if ($Method -ceq 'GET') {
+        if ($Arm.Operations.ContainsKey($Path)) {
+            $operation = $Arm.Operations[$Path]
+            if ($operation.kind -ceq 'Location') {
+                # A Location URL: 202 with no body while running, then 204, or the failure's status.
+                if ($operation.remaining -gt 0) { $operation.remaining--; return @{ StatusCode = 202; Body = ''; Headers = @{} } }
+                if ($operation.outcome -ceq 'Succeeded') {
+                    Remove-VLiteS8FakeArmTree $Arm $operation.id
+                    return @{ StatusCode = 204; Body = ''; Headers = @{} }
+                }
+                return (New-VLiteS8FakeArmResponse 500 @{ error = @{ code = 'OperationFailed' } })
+            }
+            if ($operation.remaining -gt 0) { $operation.remaining--; return (New-VLiteS8FakeArmResponse 200 @{ status = 'InProgress' }) }
+            if ($operation.outcome -ceq 'Succeeded') { Remove-VLiteS8FakeArmTree $Arm $operation.id }
+            return (New-VLiteS8FakeArmResponse 200 @{ status = $operation.outcome })
+        }
+        if ($resource -ceq "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleAssignments") {
+            if ($query['api-version'] -cne '2022-04-01' -or
+                $query['$filter'] -cnotmatch "\AprincipalId eq '([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})'\z") {
+                throw 'fake ARM: invalid principal-scoped list'
+            }
+            $principal = $Matches[1]
+            $all = @($Arm.Inherited) + @(foreach ($item in $Arm.Items.Values) {
+                if ($item.type -ceq 'Microsoft.Authorization/roleAssignments') { Get-VLiteS8FakeArmDocument $item $null }
+            })
+            $values = @($all | Where-Object { $_.properties.principalId -ceq $principal })
+            $skip = $(if ($query.ContainsKey('$skiptoken')) { [int]$query['$skiptoken'] } else { 0 })
+            $page = New-VLiteS8FakeArmPage $Arm $resource '2022-04-01' $values $skip
+            if ($page.Body -match 'nextLink') {
+                $d = ConvertFrom-VLiteS8Json $page.Body
+                $d.nextLink += '&%24filter=' + [Uri]::EscapeDataString($query['$filter'])
+                $page.Body = ConvertTo-Json -InputObject $d -Depth 50 -Compress
+            }
+            return $page
+        }
         $list = Get-VLiteS8FakeArmList $Arm $resource
         if ($null -ne $list) {
             if ($query['api-version'] -cne $list[0]) { throw "fake ARM: wrong api-version $($query['api-version']) for $resource" }
@@ -238,9 +301,14 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
             $item.pending--
             $state = 'InProgress'
         }
-        return (New-VLiteS8FakeArmResponse 200 (Get-VLiteS8FakeArmDocument $item $state))
+        $doc = Get-VLiteS8FakeArmDocument $item $state
+        if ($Arm.OmitSystemData[$type]) { $doc.Remove('systemData') }
+        return (New-VLiteS8FakeArmResponse 200 $doc)
     }
     if ($Method -ceq 'PUT') {
+        if ($Arm.Items.ContainsKey($resource) -and $Arm.EnforceCreate[$type] -and $Headers['If-None-Match'] -ceq '*') {
+            return (New-VLiteS8FakeArmResponse 412 @{ error = @{ code = 'PreconditionFailed' } })
+        }
         if ([string]::IsNullOrEmpty($Body)) { throw 'fake ARM: PUT without a body' }
         $request = ConvertFrom-VLiteS8Json $Body
         if ($request -isnot [Collections.IDictionary]) { throw 'fake ARM: PUT body is not an object' }
@@ -257,7 +325,11 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
             $properties.scope = $resource.Substring(0, $resource.LastIndexOf('/providers/Microsoft.Authorization/', [StringComparison]::OrdinalIgnoreCase))
         }
         $existed = $Arm.Items.ContainsKey($resource)
+        $oldStamp = if ($existed) { Copy-VLiteS8FakeArmValue $Arm.Items[$resource].doc.systemData } else { $null }
         Add-VLiteS8FakeArmItem $Arm $resource $type @{ name = $name; location = $request.location; tags = $tags; properties = $properties }
+        if ($existed) {
+            foreach ($field in @('createdAt', 'createdBy', 'createdByType')) { $Arm.Items[$resource].doc.systemData[$field] = $oldStamp[$field] }
+        }
         $Arm.Items[$resource].pending = $pending
         $Arm.Items[$resource].outcome = $Arm.Outcome
         $state = $(if ($pending -gt 0) { 'InProgress' } else { $null })
@@ -266,12 +338,21 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
     if ($Method -ceq 'DELETE') {
         if (-not $Arm.Items.ContainsKey($resource)) { return (New-VLiteS8FakeArmResponse 204 $null) }
         $item = $Arm.Items[$resource]
+        if ($Arm.EnforceDelete[$type] -and $Headers['If-Match'] -and $Headers['If-Match'] -cne $item.doc.etag) {
+            return (New-VLiteS8FakeArmResponse 412 @{ error = @{ code = 'PreconditionFailed' } })
+        }
         if ($type -cnotin $script:VLiteS8FakeArmAsync -or $Arm.DeleteDelay -le 0) {
             Remove-VLiteS8FakeArmTree $Arm $item.id
             return (New-VLiteS8FakeArmResponse 200 $null)
         }
-        $item.deleting = $Arm.DeleteDelay
-        return (New-VLiteS8FakeArmResponse 202 $null)
+        $Arm.OperationSerial++
+        $operationPath = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Test/operations/$($Arm.OperationSerial)?api-version=2024-01-01"
+        $kind = $(if ($Arm.DeleteOperationKind[$type]) { $Arm.DeleteOperationKind[$type] } else { 'AzureAsyncOperation' })
+        $Arm.Operations[$operationPath] = @{ id = $resource; remaining = $Arm.DeleteDelay; outcome = $Arm.DeleteOutcome; kind = $kind }
+        $response = New-VLiteS8FakeArmResponse 202 $null
+        $header = $(if ($kind -ceq 'Location') { 'Location' } else { 'Azure-AsyncOperation' })
+        $response.Headers = @{ $header = "https://management.azure.com$operationPath"; 'Retry-After' = '1' }
+        return $response
     }
     throw "fake ARM: unexpected method $Method"
 }

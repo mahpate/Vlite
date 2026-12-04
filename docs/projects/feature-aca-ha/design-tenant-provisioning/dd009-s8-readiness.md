@@ -1,10 +1,11 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). All of its slices have landed on `mahpate-ha-ci-green`, the last being F2 and its follow-ups F2b to F2e. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below). F2g, the per-command driver jobs, follows. `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
   - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-plan-commands.ps1` (the printed command lists), `s8-scenarios.ps1` (the scenario table) and `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks).
+- **Safety.** [`dd009-s8-safety.md`](dd009-s8-safety.md) records the harness's safety hardening (pool 1a7ee5eb's findings F1-F6 and its secret-error fix) and the S8 owner's review of it (S1-S5). Creates send `If-None-Match: *` and deletes `If-Match`. Ownership rests on `systemData` as well as the markers. Postflight looks for each run principal's grants anywhere in the subscription. Phase two's start, cleanup and postflight compare the full baseline projection. Accepted ARM operations are journaled with their kind and polled, and cleanup reconciles an interrupted delete. Live modes also require `-AttestExclusiveResourceGroup`. Section 1 summarizes these steps; that document has the exact rules.
 - **History.** Decision 19 asked for this report at HA `6aabf3fa` (commit `69ad042a`), and decision 20 ruled on its gaps G1-G13. Sections 1-4 held that snapshot until slice F2 rewrote them against the implemented harness; the snapshot stays in Git history at `69ad042a`. Section 3 records how each gap was resolved.
 - **Protocol.** `dd009-s8-protocol.md` is the imported pool report, amended by decision 20 and then by decisions 21-27 with rulings A and B. Where they conflict, the later amendment governs.
 
@@ -25,6 +26,7 @@
 | `Postflight` | `s8-inputs` version 5 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
 
 - Phase 1 (`Invoke-VLiteS8ImagePhase`) and phase 2 up to the scenario steps (`Invoke-VLiteS8PhaseTwo`) are implemented. Until the go, only the suites call them, with a fake ARM and fake runners.
+- `Image` and `Run` also require `-AttestExclusiveResourceGroup`: exclusive write use of the group for the whole run (`dd009-s8-safety.md`). With or without it, both refuse until the go.
 - Postflight runs after the input window, so it re-derives the plan without the freshness and checkout checks. Its transport admits only Inventory and GetExact (`New-VLiteS8ReadOnlyTransport`).
 - The printed command lists are exact: each ARM request the transport sends and each local command with its arguments. Values that exist only at run time are placeholders: `<repository>`, `<worktree>`, `<keygen-dir>`, a grant's principal and the secret values. `Assert-VLiteS8CommandScope` refuses a list that reaches beyond the group and the run.
 
@@ -147,7 +149,7 @@ Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
    - The keygen material exists only in this process, so app creation never resumes in another one. A failed run is cleaned up and run again.
    - The plan has no reader app, and provisioning refuses rd (decision 32, section 2).
 
-A complete phase 2 ledgers 27 operations: the import and 26 creates. For each create, `-Mode Plan` prints the absence GET, the PUT (named by its operation and body hash, with the injected secret names), the GETs until it settles and the readback.
+A complete phase 2 ledgers 27 operations: the import and 26 creates. For each create, `-Mode Plan` prints the absence GET, the PUT with its `If-None-Match` (named by its operation and body hash, with the injected secret names), the operation polls when the PUT is accepted, the GETs until it settles and the readback.
 
 ### Inventory (decision 20(e))
 
@@ -157,7 +159,7 @@ A complete phase 2 ledgers 27 operations: the import and 26 creates. For each cr
 - the role assignments at or under the group. Inherited management-group and subscription grants are dropped as out of scope;
 - the reused environment's HTTP route configs, storages and Dapr components. A storage or component that names a run resource is a shared reference.
 
-Then it reads both original environments and the original app. With the reused environment's storages and Dapr components, they form the safety projection that cleanup and postflight compare.
+Then it reads both original environments, the original app, both NSGs, the VNET and the workspace (F5; the VNET's subnets by the fields S4 lists). With the reused environment's storages and Dapr components, they form the safety projection that phase two's start, cleanup and postflight compare, along with every original's and group's tags.
 
 `Assert-VLiteS8Inventory` requires:
 - exactly the seven originals;
@@ -170,14 +172,14 @@ Then it reads both original environments and the original app. With the reused e
 
 Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-VLiteS8LedgerWriter`). Each transition is one canonical JSON record, appended and flushed to disk before the harness acts on it. The latest record of each operation is its state (`Read-VLiteS8Ledger`).
 
-- **Fields.** The report's ledger fields (its section 4). `result` is `Planned`, `Dispatched`, `Confirmed`, `Unknown` or `Absent`, and `cleanupState` is `NotStarted`, `Dispatched`, `Confirmed` or `Unknown`.
+- **Fields.** The report's ledger fields (its section 4), plus the safety fields `createdAt`, `ownershipProof`, `operationUrl` and `operationKind`, `deleteOperationUrl` and `deleteOperationKind`, `deleteAccepted` and `exclusiveResourceGroup` (`dd009-s8-safety.md`); `etag` now holds the last ownership readback's ETag. `result` is `Planned`, `Dispatched`, `Confirmed`, `Unknown` or `Absent`, and `cleanupState` is `NotStarted`, `Dispatched`, `Confirmed` or `Unknown`.
 - **A create** (`Add-VLiteS8LedgerIntent`, `Invoke-VLiteS8Create`):
   1. The ID must be plan-owned. A container's account and a grant's scope must already be `Confirmed`, and so must a grant's identity, with its principal.
   2. An exact GET must report it absent and settled. The hash of that observation is recorded.
   3. `Planned` is flushed, with the expected tags and the desired body's SHA-256, and then `Dispatched`, with the API version.
-  4. One PUT, then GETs until it is present and settled (every 10 seconds, for at most 30 minutes).
-  5. The readback must carry the operation, plan and body markers and the tags. A grant must also show the same principal, role and scope. Then the record is `Confirmed`, and an identity's principal and client IDs are recorded, once.
-  - Anything else is `Unknown`. An `Unknown` create is never retried or replayed, and cleanup refuses it, because a GET 404 cannot exclude a delayed create. Provisioning refuses to continue past any operation that isn't `Confirmed`.
+  4. One PUT with `If-None-Match: *`. If ARM accepts it with an operation header, the URL and its kind are journaled before they are polled to a terminal state; a 202 without one refuses. Then GETs until it is present and settled (every 10 seconds, for at most 30 minutes).
+  5. The readback must carry the operation, plan and body markers and the tags. A grant must also show the same principal, role and scope. Then the record is `Confirmed`, and an identity's principal and client IDs are recorded, once. On that first confirmation `systemData` must show a genuine create (`createdAt` equal to `lastModifiedAt`, by the same creator), and its `createdAt` and the ETag are recorded (`ownershipProof=systemData`, or `markers-only` when the provider returns no `systemData`).
+  - Anything else is `Unknown`. An `Unknown` create is never retried or replayed, and cleanup refuses it, because a GET 404 cannot exclude a delayed create. Provisioning refuses to continue past any operation that isn't `Confirmed`. A 409 or 412, or `systemData` that shows an update, also marks the record foreign, and a foreign record is never adopted or deleted.
 - **Fixed fields.** An operation's sequence, resource, body hash and absence hash never change after its first record. Its principal, client and API version are set once.
 - **Torn records.** A crash can tear only the last append, whose action never ran. The reader refuses a torn ledger, and a person reconciles it.
 
@@ -192,25 +194,26 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 
 `Remove-VLiteS8Run` deletes only what the ledger owns, by exact ID.
 
-- **Preconditions.** Trusted controller observations bound to `planSha256`: the evidence exported (with its manifest's SHA-256), the processes stopped, handles closed, pins settled and operations settled. They are never a `WriterFenceProof` or `ActuatorStopped`. Every ledger record must be `Confirmed` or `Absent`, with no cleanup `Dispatched` or `Unknown`.
+- **Preconditions.** Trusted controller observations bound to `planSha256`: the evidence exported (with its manifest's SHA-256), the processes stopped, handles closed, pins settled and operations settled. They are never a `WriterFenceProof` or `ActuatorStopped`. Every ledger record must be `Confirmed` or `Absent`, and none may be foreign. A delete that an earlier run left `Dispatched` or `Unknown` is reconciled when its turn comes: its saved operation settles first, and the exact GET decides (F4 and S3 in `dd009-s8-safety.md`).
 - **Inventory check.** A fresh Inventory must still show:
-  - the originals, unchanged and untagged;
+  - the originals and both groups, unchanged in every projected field, ordinary tags included, and with no run tag;
   - the same safety projection and the one `ME_` group;
   - no routes or shared references, and nothing foreign.
   - A foreign resource or grant stops cleanup and is left untouched.
 - **Order.** By rank, then ledger sequence: grants, the job, apps, identities, containers, the registry, and the account last. Before each delete, every dependent must read absent: its children and grants, every grant, and, for an identity, the registry or the account, the apps and the job.
 - **Each delete.**
-  1. The readback must resolve to `Confirmed`.
+  1. The readback must resolve to `Confirmed`, with the `systemData.createdAt` its ledger recorded.
   2. Persist `cleanupState=Dispatched`.
-  3. One DELETE, then GETs until it is absent, then an absence check.
+  3. One DELETE, with `If-Match` set to the readback's ETag when it has one. Its acceptance is journaled as the accepted-delete receipt, with the operation URL and kind when ARM returns one, and that operation is polled; a 201 or 202 without one refuses. Then GETs until it is absent, then an absence check.
   4. Persist `Absent`, with the hash of the absence receipt.
-  - Any failure persists `Unknown` and stops.
+  - Any failure persists `Unknown` and stops; a 409 or 412 also marks the record foreign.
 - **Never:** delete by tag or query, delete the group, or touch an original, the reused environment or the `ME_` group.
 
 `-Mode Postflight` (`Test-VLiteS8Postflight`) only reads:
 - every ledgered resource is `Absent` with cleanup `Confirmed`, and an exact GET confirms it;
 - every planned resource and grant reads absent, ledgered or not;
 - a fresh Inventory passes the baseline rules, and its safety projection equals the baseline's byte for byte;
+- no principal in the ledger's history holds a role assignment that the subscription's principal-scoped list returns (F3). A survivor fails postflight by its ID and is never deleted automatically;
 - it prints the four counts. The expected end state is `7 resources / 0 tagged / 1 ME_ group / 0 role assignments` (20(e)).
 
 ## 2. What the live run still waits for
@@ -233,10 +236,12 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 - **The reader app: absent by decision 32** (coordinator, 2026-12-02). Readers on seeded tenants are absent in this delivery. rd stays refused and uncreated, S8-09 is NOT PASSED, S8-09-set-readers stays the `archive_target_unbound` refusal row, and there is no reader-bytes CLI or driver step. The boundary is CR-HA-R1.
   - What F2 found still holds. rd's `reader.json` would be the exact `generate_dd009` output for a `VerifiedEnrollment`, derived from the run's own authenticated `claim.json` and `first-head.json`, and no product entry point produces it: `generate` and `generate_dd009` (`tenant_provisioning/reader_inputs.rs`) are `pub(super)`, and nothing outside their tests calls them. `set_readers` refuses the seeded tenant first, at `archive_target_unbound` (ruling B).
   - A binding alone wouldn't help. The pool design report b641e9d6 (`6ad17c23`, `reports/b641e9d6dbc04a0f8cbbc73591d934b7/`) shows that a production reader also stops at `reader_enrollment_unproven`, `pin_scope_unproven`, `reader_secret_source_unproven` and `create_primitive_unproven`, and that the binary itself stops at `projection_freshness_unproven`. All five are NOT PASSED gates, and S8-09 records them.
-  - So every live transfer row runs the no-reader path, and slice E supplies its closure: an authenticated no-reader closure (K3's `NoReadersRequired`, from desired zero and empty reader inventories), never success by omission.
+  - So the one transfer S8 runs, the bootstrap, takes the no-reader path. Its closure's only source is decision 32(b)'s authentic seeded-ABSENT proof, valid only while all six of C1-C6 hold: WP-B3's evidence module (`dd009-no-readers-evidence.md`, `1ea5d332`), WP-B1's seed ABSENT approval record (S5 and S2) and WP-B4's production adapter (S5, with E7). For seeded tenants, 32(b) replaced the earlier premise, K3's `NoReadersRequired` from empty reader inventories (32(a)), and a desired count of zero was never evidence. Without that proof the closure fails closed and stays `Pending`, never success by omission.
   - K1b was a prerequisite of the reader alone, so no row waits for it now. K2b stays S8-09-set-readers'.
   - **Its footprint is dropped** (F2e ruling 1, coordinator, 2026-12-03): the rd identity, its four grants (including the Contributor on `s8-authority` that no process used), the `bodies.rd` input and its body rule, and rd's secret set with its `reader.json` projection. The reader control container `s8-reader-control` and the driver's Contributor on it went too, because nothing in S8 reaches them (section 6, finding 11). That takes the plan from 5 identities, 4 containers and 19 grants to 4, 3 and 14. The phase-1 baseline and postflight's end state stay 7/0/1/0. CR-HA-R1 adds back what it needs.
   - **An entry requirement for CR-HA-R1** (F2e ruling 2, coordinator, 2026-12-03). Any CR-HA-R1 binder must either go through `bind()` or extend the bind drift guard (section 6, ruling B) to cover itself, with a test. Otherwise a binder outside `bind()` could bind a seeded tenant's archive target without tripping the guard, and S8-09-set-readers' premise would go stale silently. The premise itself is unchanged, and the live row still fails closed on its exact code.
+- **Second transfers: blocked by decision 33(d)** (amending 23(f), 2026-12-03). On Container Apps the seeded bootstrap lands and serves, but its suffix stays `Pending` with custody held (33(b)), and the held slot refuses the tenant's next transfer. So the bootstrap is the only transfer S8 runs. S8-05, S8-06A, S8-08, S8-11 and S8-12 are BLOCKED / NOT EXECUTED, and slice E alone doesn't unblock them (section 6, finding 12).
+- **The safety rules' live behaviour.** `dd009-s8-safety.md` lists, for each ARM type the harness creates, what only a live call can show: whether the provider accepts and honours the conditional headers, whether it returns `systemData` with `createdAt` equal to `lastModifiedAt` on a genuine create, and which operation header each create and DELETE returns. All of it is unverified offline. The coordinator's planned rehearsal of phase 1 and phase 2's creates fills that table on run-owned resources only; a rehearsal is never S8 evidence.
 - **The capacity flag.** S6 slice C1's parser has been on HA since batch 26 (C1′ `bd1b126f`, in HA `ab294867`), and section 8 follows it. No writer start reads a capacity file yet: `--writer-image-capacity-file` is not in `src`, because S2's slice C2 wires it.
 - **Covered offline.** An offline row counts as covered only once its S7 or S6 case has landed and passes at `candidateSha`, as the inputs' slice mappings evidence. S7a (batch 23) landed only the harness infrastructure, and S7's scenario rows land one by one (decision 29).
 
@@ -266,9 +271,9 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2030 checks | 2030 checks |
-| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 568 checks | 568 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 255 checks | 255 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1` and `s8-plan-commands.ps1` | 2053 checks | 2053 checks |
+| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 583 checks | 583 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 385 checks | 385 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 173 checks | 173 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
@@ -312,6 +317,10 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - 12 edits to the harness, run against `qualify-disposable-writer.test.ps1` in four scratch worktrees in parallel, one at a time in each, with each file restored byte for byte and re-hashed after its run: rd's identity, app or AcrPull grant back in the plan, the reader control container back with and without the driver's grant, `bodies.rd` required again, the retired check dropped, rd's secret set or its `reader.json` projection back, and each explicit rd refusal dropped (the app body, the secret values and the provisioning). Without its explicit refusal, each of those three still refuses rd, but with another message, so the pinned decision-32 message kills it;
     - 4 edits to section 1's tables, which the mirror catches: rd's identity row, the reader control container's row, rd's grants row and the driver's Contributor on the container, each kept;
     - the tightening's red: D03, rd's grants row kept, survives F2e's mirror, which read only the rows for the plan's identities;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Evidence for the safety hardening and its owner review** (S1-S5, coordinator rulings of 2026-12-03), under the same conditions:
+  - `dd009-s8-safety.md` has the record: the pool's red, green and mutants (M1-M15), the owner's review of them, and the owner commit's red (11 checks failing on both shells), green and 34 mutants (all killed but the control);
+  - this branch merges the safety commits with F2h, which touch different files: `qualify-disposable-writer.test.ps1` passes 2053 checks and `s8-arm-transport.test.ps1` 385 on both shells, and `s8-scenarios.test.ps1` still passes 583;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
@@ -389,12 +398,13 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - `offline`: no live S8 step. `coveredBy` names the suite and its scenarios, or the gap where it has none.
   - `incomplete`: S8 can't evidence it inside the approved boundary, so the run reports it INCOMPLETE.
   - `not-passed`: a product gate the campaign reports NOT PASSED. No S8 result claims it.
-- **Transfers.** `transfer` names the tenant transfer a row runs at or after: none, the bootstrap transfer (E=1 to E=2, S8-03) or the second.
-- **Writers** (ruling A). w0 and w1 are both disposable-v1 writers on the one seeded tenant. Decision 23 retired 20(a)'s legacy seed writer: seed-publish creates the marked record, and no legacy writer runs on one, so body admission refuses a legacy w0. The driver keeps the writer not in use at 0 replicas, with the same deactivate and activate actions as scale 0↔1, so exactly one writer contends for each claim after a transfer. w0 claims at the bootstrap transfer, and w1 is activated for the second. S8-06A and the live S8-08 run with both processes alive.
+  - `blocked`: decision 33(d) blocks it in this delivery, so it is NOT EXECUTED. It uses no app and names no prerequisite, fault, code or covering suite. Its note keeps its design.
+- **Transfers.** `transfer` names the tenant transfer a row runs at or after: none, the bootstrap transfer (E=1 to E=2, S8-03) or the second, which decision 33(d) blocks.
+- **Writers** (ruling A). w0 and w1 are both disposable-v1 writers on the one seeded tenant. Decision 23 retired 20(a)'s legacy seed writer: seed-publish creates the marked record, and no legacy writer runs on one, so body admission refuses a legacy w0. The driver keeps the writer not in use at 0 replicas, with the same deactivate and activate actions as scale 0↔1, so exactly one writer contends for each claim after a transfer. w0 claims at the bootstrap transfer. w1 stays at 0 replicas, because its activation was the second transfer, which decision 33(d) blocks.
 - **Rulings, checked from each row's fields** (`Assert-VLiteS8Scenarios`), not row by row:
-  - a second transfer of the tenant waits for S5 slice E (`dd009-s5-prefix.md` 23.5(d));
-  - every driver execution waits for S5 slice E (D3 rulings 3 and 4), and every transfer runs on the driver;
-  - no row uses the reader app: readers on seeded tenants are absent in this delivery (decision 32; boundary CR-HA-R1). Every live transfer runs the no-reader path, whose closure slice E supplies;
+  - every second transfer of the tenant is blocked, and only a second transfer is (decision 33(d), amending 23(f)). On Container Apps the seeded bootstrap stays `Pending` with custody held (33(b)), so the held slot refuses the next transfer, and slice E alone doesn't unblock it. A second transfer that isn't blocked refuses, whatever its other fields say;
+  - every driver execution waits for S5 slice E (D3 rulings 3 and 4), and every transfer that runs is on the driver;
+  - no row uses the reader app: readers on seeded tenants are absent in this delivery (decision 32; boundary CR-HA-R1). The bootstrap transfer runs the no-reader path. Its closure's only source is decision 32(b)'s authentic seeded-ABSENT proof, valid only while C1-C6 hold (section 2); without it the closure stays `Pending`;
   - a platform fault targets w0, w1 or gw, never the driver job (F6), and only an app its row uses.
 - **Platform faults** (decision 20(b)).
   - ARM's replica operations are get and list only; there is no replica delete. The EmptyDir volume lives with its replica.
@@ -402,14 +412,14 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - Each action is a POST to `<app>/revisions/<revision>/{restart|deactivate|activate}?api-version=2024-03-01` on this run's w0, w1 or gw. The run reads the active revision first.
   - `Get-VLiteS8FaultActions` refuses an unknown fault, or a target other than w0, w1 or gw, on its own; the live driver will call it directly.
   - `Assert-VLiteS8FaultActionScope` refuses anything else: the driver job, the reader, an original, another run or group, another action, method or API version, a lowercase method, a case variant, a concrete revision name, or anything before the ID or after the API version.
-- **Status today.** Run refuses until the go, so every live and refusal row is `refused`. Each waits for `go` plus its own prerequisites.
+- **Status today.** Run refuses until the go, so every live and refusal row is `refused`. Each waits for `go` plus its own prerequisites. A blocked row prints as `blocked` and waits for nothing the run supplies.
 
 | Row | Disposition | Apps | Waits for, beyond the go | Codes, coverage or faults |
 |---|---|---|---|---|
 | campaign-driver | live | drv | S5 slice E | Executions only. D3 creates the job; it is never faulted (F6). |
 | campaign-create-primitive | not-passed | | | `create_primitive_unproven` |
 | campaign-od-006 | not-passed | | | `qualification_missing`, `quota_unproven`, `budget_unapproved` |
-| S8-01 | live, bootstrap transfer | w0, w1, gw, drv | S5 slice E | All four faults on w0 |
+| S8-01 | live, bootstrap transfer | w0, w1, gw, drv | S5 slice E | All four faults on w0; each repetition records the exact identities and Pending (33(d)) |
 | S8-02 | live | w0, w1, gw | | ARM projections; capacity file (24(d)) |
 | S8-02-isolation | incomplete | | | Needs an in-container read; no exec (E4 ruling 5) |
 | S8-03 | live, bootstrap transfer | w0, drv | S5 slice E | The seeded install (23(c)) |
@@ -419,19 +429,19 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | S8-03-interruptions | offline | | | S5 decision-23 crash table |
 | S8-04 | live, bootstrap transfer | w0, drv | S5 slice E | The latch until the first E=2 head |
 | S8-04-faults | offline | | | S7 B04, B05, A01; gap on S7's backlog: no Applied or Unresolved fault cases |
-| S8-05 | live, second transfer | w0, w1, drv | S5 slice E | Revision restart of w0 |
+| S8-05 | blocked, second transfer | | | Decision 33(d): NOT EXECUTED while bootstrap custody is held; S8-01 observes the restart refusal |
 | S8-05-interruptions | offline | | | S7 B11, C01 |
-| S8-06A | live, second transfer | w0, w1, drv | S5 slice E | |
+| S8-06A | blocked, second transfer | | | Decision 33(d): NOT EXECUTED while bootstrap custody is held |
 | S8-06B | offline | | | S7 B01, B03 |
 | S8-07 | offline | | | S7 B06, B08, B09, B10 |
-| S8-08 | live, second transfer | w0, w1, gw, drv | S5 slice E | |
+| S8-08 | blocked, second transfer | | | Decision 33(d): NOT EXECUTED while bootstrap custody is held |
 | S8-08-residual | offline | | | S7 B02, B07 |
 | S8-09 | not-passed | | | `reader_enrollment_unproven`, `pin_scope_unproven`, `reader_secret_source_unproven`, `create_primitive_unproven`, `projection_freshness_unproven`: readers on seeded tenants are absent (decision 32; boundary CR-HA-R1) |
 | S8-09-set-readers | refusal, bootstrap transfer | drv | S5 slice E, K2b | `archive_target_unbound`, after S8-03's bootstrap transfer |
 | S8-10 | offline | | | S7; gap on S7's backlog: no response-suppression scenario |
-| S8-11 | live, second transfer | w0, w1, drv | S5 slice E | |
+| S8-11 | blocked, second transfer | | | Decision 33(d): NOT EXECUTED while bootstrap custody is held |
 | S8-11-disk-full | offline | | | S7 F01, F02 |
-| S8-12 | live, second transfer | w0, w1, drv | S5 slice E | |
+| S8-12 | blocked, second transfer | | | Decision 33(d): NOT EXECUTED while bootstrap custody is held |
 | S8-13 | offline | | | S7 A01, A02 |
 | S8-14 | live, bootstrap transfer | w0, drv | S5 slice E | Collection refused; no archive object deleted |
 | S8-14-classification | offline | | | S6 T3, T4, T5, T8, T10; gap: no live path yet |
@@ -444,7 +454,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - the table above to mirror each row's disposition, transfer, apps, prerequisites and codes (each code in backticks in the last cell);
   - the product's source order, from which each refusal row is derived (E4b). Each anchor must sit on exactly one line of its function, so a reorder, a rename or a duplicate fails the guard. Since E4c, each guarded function's early exits (each `return` or `?`) up to the guarded call are also pinned line for line, so a new gate anywhere before it fails the guard too:
     - S8-03 (ruling A): `prepare_image` reads the authority, maps a refused read through `describe` (code first), then checks the profile, the claim (`writer_authority_claimed`) and the base (`image::base_missing`), in that order. `AuthorityError::Missing` is `writer_authority_missing`, and `base_missing` is `writer_image_base_missing`. Its only exits before the read are a retried preparation, a missing policy or budget, memory bindings and an invalid root: w0's own state and configuration, which body admission checks.
-    - S8-09-set-readers (ruling B, re-derived on HA `700a5a96` in E4c). The `work` verb without `--authority-target-file` is `Command::Work`, which runs `work`. Since S5's transfer verbs, `work` only hands `work_with` no transfer authority, and `work_with` holds the order:
+    - S8-09-set-readers (ruling B, re-derived on HA `700a5a96` in E4c, and again in batch 34 `58f63004`). The `work` verb without `--authority-target-file` is `Command::Work`, which runs `work`. Since S5's transfer verbs, `work` hands `work_with` no transfer authority, and since E5-W (`575561aa`) also the production suffix runner, `transfer::Unqualified`, which refuses `qualification_missing` (ruling D9). Only `work_transfer` uses a runner, and only with an authority, so the runner never reaches a reader change. The guard pins both arguments. `work_with` holds the order:
       - a malformed ID's refusal, before any store request;
       - the release sweep, which reads the published control state;
       - for a named operation, the load, then the decision-23(a) routing, which takes only a `Transfer` away (`work_transfer` with an authority, `transfer::cli_only` without one) and refuses an authority for any other kind;
@@ -491,6 +501,14 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - 3 edits that restore F2d's rd refusal messages, each run in its own scratch worktree against `qualify-disposable-writer.test.ps1`: the app body and the provisioning in `qualify-disposable-writer.ps1`, and the secret values in `s8-secrets.ps1`;
     - a first run, on a draft that checked rd after the prerequisites, left decision 26's condition alive as an equivalent mutant: with K1b gone from the prerequisites, their check refused first. The rule now runs before the prerequisites, and the case with the old prerequisites kills it;
   - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
+- **Evidence for F2h** (decisions 33(d) and 32(b), finding 12), under the same conditions:
+  - change: the five second-transfer rows are `blocked`, a new disposition. `Assert-VLiteS8Scenarios` refuses a second transfer that isn't blocked, and a blocked row that isn't a second transfer. S8-01's, S8-03's and S8-09's notes follow 33(d) and 32(b), and section 2's closure bullet names 32(b)'s source (the coordinator's request of 2026-12-03). The drift-guard bullet above records batch 34's re-derivation of S8-09-set-readers for E5-W's runner argument, which F2h confirms against `58f63004`;
+  - green: `s8-scenarios.test.ps1` passes 583 checks on both shells, 15 more than F2f's: the decision-33(d) and 32(b) assertions and the new mutation cases, less the old second-transfer checks they replace;
+  - red first: the final suite, with its assertions made non-fatal, run against batch 34 `58f63004`, the same on both shells. It evaluated 583 checks and 23 failed, with nothing thrown: the pinned table, the blocked set, the five blocked rows' notes, S8-01's note, S8-03's two and S8-09's, S8-01 as the only faulted row, and 11 mutation cases that the base admits or refuses with another message. The mirror passes there, because the base's table and its rows agree; the D mutants below are its red;
+  - mutants: 21, each run on pwsh in three scratch worktrees in parallel, one at a time in each, with each file restored byte for byte and re-hashed after its run. All are killed except the two controls, H00 (a comment) and D00 (prose):
+    - 15 edits to `s8-scenarios.ps1`: the 33(d) rule dropped or for live rows only; the blocked-only-second rule dropped; the driver exemption widened to every row that isn't live or dropped; the blocked case dropped or admitting a suite; `blocked` not a disposition; S8-11 live again; S8-05 blocked as a bootstrap transfer; S8-04 blocked as a sixth row; and S8-01's note inferring disposal, S8-09's naming the old closure, S8-03's without held custody and S8-06A's unblocked by slice E;
+    - 4 edits to the table above, which the mirror catches: S8-08 shown live, S8-12's row dropped, S8-11 with an app and S8-06A as a bootstrap transfer;
+  - a fresh worktree of this commit: every HA PowerShell suite passes on pwsh, and the four suites CI runs on 5.1 pass there too (19 runs).
 - **Findings and rulings.** The coordinator ruled on each E4 finding (2026-12-02), and E4b implements the rulings.
   1. **A true fresh install isn't live-qualified** (E4 ruling 1).
      - w0 and w1 share one authority target, so the run has one tenant, and that tenant is the seeded one.
@@ -522,7 +540,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
       - S8-09 is NOT PASSED, with the five gates in the order the decision lists them: `reader_enrollment_unproven`, `pin_scope_unproven`, `reader_secret_source_unproven`, `create_primitive_unproven` and the binary's `projection_freshness_unproven`. The boundary is CR-HA-R1.
       - No row uses rd, and `Assert-VLiteS8Scenarios` refuses one that does. K1b was the reader's prerequisite alone, so it is no longer one of the table's prerequisites, and a row that waits for it refuses as unknown.
       - S8-09-set-readers is unchanged: the `archive_target_unbound` refusal row, after the bootstrap transfer.
-      - Every live transfer row runs the no-reader path. Slice E supplies its closure, an authenticated no-reader closure, not success by omission.
+      - The bootstrap transfer runs the no-reader path. Its closure's only source is decision 32(b)'s seeded-ABSENT proof, valid only while C1-C6 hold (section 2, finding 12); without it the closure stays `Pending`, never success by omission.
   11. **Nothing in S8 reaches the reader control container** (F2e ruling 1's condition, coordinator, 2026-12-03). F2f checked it before dropping `s8-reader-control` and the driver's Contributor on it. The sources are HA `8d2c7cd5`'s, unchanged on this branch.
       - **Live `set_readers` refuses at `for_reader`, before `reader_inputs::dispatch`.**
         - `readers::run` (`tenant_provisioning/worker/readers.rs:269`) calls `startable` (:280), then `archive_target::for_reader` (:281), then `reader_inputs::dispatch` (:282) and `aca::preflight` (:301).
@@ -538,9 +556,16 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
         - A backend or gateway reads one only when its trust file names `control_projection` (`gateway_trust.rs:62-66`).
         - S8's documents admit only `control_state`. `s8-secrets.ps1:103` requires it for the gateway, and :106 refuses `control_projection` in the backend trust.
         - The control target names `s8-control`, and the archive target names `s8-data` and `s8-authority` (:113-114).
-      - **K3's no-reader closure never reads one.** It runs on every transfer row's path and reads the reader inventory (`reader_apply/closure.rs:594`, `kind`) and `{prefix}reader-pins/` in the coordination container, `s8-authority` (:612-614, `raw_pins`).
+      - **K3's no-reader closure never reads one.** On a transfer's path it reads the reader inventory (`reader_apply/closure.rs:594`, `kind`) and `{prefix}reader-pins/` in the coordination container, `s8-authority` (:612-614, `raw_pins`).
       - **In the harness at `070f35c8`, `s8-reader-control` appeared only in the plan**: in the container list (`qualify-disposable-writer.ps1:143`) and in its two grants (:164). No body, secret, document or scenario row named it.
       - So no S8 row, S8-09-set-readers included, reads or writes the container. F2f dropped it with the driver's grant: 4 identities, 3 containers and 14 grants, down from 5, 4 and 19.
+  12. **Second transfers are blocked, and the no-reader closure's source is 32(b)'s proof** (decision 33(d), amending 23(f), and decision 32(b); the coordinator's request of 2026-12-03, F2h).
+      - On Container Apps a landed transfer serves, but its suffix stays `Pending` with custody held while an old registered volume is inaccessible (33(b)). The seeded bootstrap is such a transfer, so the held slot refuses the tenant's next one.
+      - So S8-05, S8-06A, S8-08, S8-11 and S8-12, the rows that ran a second transfer, are `blocked`: NOT EXECUTED, with no app, prerequisite, fault, code or covering suite. Each note keeps its design for a later delivery. `Assert-VLiteS8Scenarios` refuses a second transfer that isn't blocked, and a blocked row that isn't a second transfer, so slice E's landing can't make one live.
+      - S8-05's revision restart of w0 went with it. S8-01 still injects that fault, and the restarted writer refuses `writer_authority_claimed` (explicit failover is required, 33(b)).
+      - S8-01's fault repetitions record the exact app, revision, replica and container identities and Pending; nothing is inferred as disposal (33(a)). Its note no longer says a transfer follows.
+      - No row expects the bootstrap's suffix to complete. S8-03's and S8-09's notes name 32(b)'s closure source (section 2) instead of slice E's closure from empty inventories, which was the old premise.
+      - w1 is now never activated, because its activation was the second transfer. The plan keeps it, and S8-01 and S8-02 still observe its app and revision at 0 replicas. Two questions for the coordinator: whether to keep w1 at all, and whether to add a live refusal row for a second transfer, with its code derived from the product's source order as S8-03's are.
 
 ## 7. Retired configuration records (slice F, D3 ruling 4)
 
@@ -687,3 +712,4 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 - No slice made an Azure call (not even a read), dispatched CI or changed a PRD.
 - No live inventory was taken. The originals and the `ME_` group are decision 20(e)'s, from the coordinator's read-only baseline at 2026-12-02T09:14:46Z, and phase 1 reads them again before its first create. Current quota, permissions and prices are unverified.
 - The scenario driver, the capacity probe step and the capacity-file generator are not implemented (sections 2 and 8). The reader is absent by decision 32, and F2f dropped its footprint from the plan (section 2).
+- Decision 33(d) blocks the second-transfer rows (S8-05, S8-06A, S8-08, S8-11 and S8-12), so the bootstrap is the only transfer S8 runs, and its suffix stays `Pending` (section 6, finding 12).

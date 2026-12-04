@@ -49,19 +49,19 @@ try {
         "S8-03-interruptions offline $offline covered=S5:decision-23-crash-table",
         'S8-04 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= covered=',
         "S8-04-faults offline $offline covered=S7:B04+B05+A01",
-        'S8-05 live uses=w0+w1+drv requires=S5 slice E transfer=second faults=revision-restart@w0 codes= covered=',
+        'S8-05 blocked uses= requires= transfer=second faults= codes= covered=',
         "S8-05-interruptions offline $offline covered=S7:B11+C01",
-        'S8-06A live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= covered=',
+        'S8-06A blocked uses= requires= transfer=second faults= codes= covered=',
         "S8-06B offline $offline covered=S7:B01+B03",
         "S8-07 offline $offline covered=S7:B06+B08+B09+B10",
-        'S8-08 live uses=w0+w1+gw+drv requires=S5 slice E transfer=second faults= codes= covered=',
+        'S8-08 blocked uses= requires= transfer=second faults= codes= covered=',
         "S8-08-residual offline $offline covered=S7:B02+B07",
         'S8-09 not-passed uses= requires= transfer=none faults= codes=reader_enrollment_unproven+pin_scope_unproven+reader_secret_source_unproven+create_primitive_unproven+projection_freshness_unproven covered=',
         'S8-09-set-readers refusal uses=drv requires=S5 slice E+K2b transfer=bootstrap faults= codes=archive_target_unbound covered=',
         "S8-10 offline $offline covered=S7:",
-        'S8-11 live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= covered=',
+        'S8-11 blocked uses= requires= transfer=second faults= codes= covered=',
         "S8-11-disk-full offline $offline covered=S7:F01+F02",
-        'S8-12 live uses=w0+w1+drv requires=S5 slice E transfer=second faults= codes= covered=',
+        'S8-12 blocked uses= requires= transfer=second faults= codes= covered=',
         "S8-13 offline $offline covered=S7:A01+A02",
         'S8-14 live uses=w0+drv requires=S5 slice E transfer=bootstrap faults= codes= covered=',
         "S8-14-classification offline $offline covered=S6:T3+T4+T5+T8+T10",
@@ -188,7 +188,11 @@ try {
     }
     # Ruling A: prepare_image reads the authority (a missing record is writer_authority_missing),
     # then checks the profile, the claim and the base. The gates before the read are w0's own
-    # configuration, which body admission checks.
+    # configuration: the policy, budget and memory-binding gates, which body admission checks, and,
+    # since C2d part 1 (decision 24(d)), the capacity flag and file, its platform check and its ledger
+    # open. Readiness section 8's generator writes that file from phase 2's probe of this binary on
+    # the writers' volume spec, so on a fresh EmptyDir the platform matches and the ledger initializes:
+    # w0's first refusal is still the read's once that wiring lands, and no live row runs before it.
     $prepare = Get-RustFunction 'src/server/writer_authority/disposable.rs' '    pub fn prepare_image('
     Assert (Test-SourceOrder $prepare @('let observed = self.store.read()', 'error => describe(error),', 'check_profile(record, Some(WriterProfile::DisposableV1))?;',
         'if record.writer_id.is_some() {', '"writer_authority_claimed:', 'return Err(image::base_missing());')) 'prepare_image no longer reads the authority, then checks the profile, the claim and the base: re-derive S8-03''s refusals'
@@ -196,8 +200,14 @@ try {
     $prepareExits = Get-SourceExits $prepare 1 ((Get-SourceLines $prepare @('return Err(image::base_missing());'))[0] + 1)
     Assert (($prepareExits -join "`n") -ceq (@('return Err(base_refusal(', 'None => return Err(NEEDS_POLICY.into()),',
         'Some(policy) if policy.disposable_writer.is_none() => return Err(NEEDS_BUDGET.into()),', 'return Err(memory_bindings_unsupported());',
-        'let root = image::validate_root(root)?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
+        'None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
+        'let root = image::validate_root(root)?;', '})?;', '})?;', '})?;', 'check_profile(record, Some(WriterProfile::DisposableV1))?;', 'return Err(',
         'return Err(image::base_missing());') -join "`n")) "prepare_image's gates up to the base check changed: re-derive S8-03's refusals:`n$($prepareExits -join "`n")"
+    # C2d part 1: the three closures ending in })?; are, in order, the platform check, the capacity
+    # ledger open and the authority read, so both capacity gates come before the read.
+    Assert (Test-SourceOrder $prepare @('None => return Err(NEEDS_CAPACITY.into()),', 'Some(path) => CapacityFile::load(path)?,',
+        'let root = image::validate_root(root)?;', 'capacity.check_platform(&root)', 'let volume = Volume::open(&root, &capacity)',
+        'let observed = self.store.read()')) 'prepare_image no longer checks the capacity file, its platform and its ledger before the authority read: re-derive S8-03''s refusals'
     Assert (Test-SourceOrder (Get-RustFunction 'src/server/authority.rs' 'impl From<AuthorityError> for ApiError {') @('AuthorityError::Missing => (',
         '"writer_authority_missing",', 'AuthorityError::Exists => (')) 'A missing authority record is no longer writer_authority_missing'
     Assert (Test-SourceOrder (Get-RustFunction 'src/server/writer_authority.rs' 'fn describe(') @('let error = ApiError::from(error);',
@@ -261,11 +271,24 @@ try {
     $expectedFn = Get-RustFunction $archiveTarget 'fn expected('
     Assert ($expectedFn -ccontains 'let Payload::Create {' -and $expectedFn -ccontains 'archive_target: Some(target),' -and
         (Get-RustFunction $archiveTarget 'pub(super) fn bind(') -ccontains 'let Some((target, bytes)) = expected(intent) else {') 'Something other than a create''s own target can now bind one: re-derive S8-09-set-readers'
-    # 25(f) and 23.5(d): the tenant's second transfer waits for slice E; S7 covers case B, the
-    # acknowledgement residual and unknown outcomes (S8-10 with its gap: S7 names no case yet).
-    foreach ($id in 'S8-05', 'S8-06A', 'S8-08', 'S8-12') {
-        Assert ($row[$id].disposition -ceq 'live' -and $row[$id].transfer -ceq 'second' -and @($row[$id].requires) -ccontains 'S5 slice E') "$id is not refused until S5 slice E"
+    # Decision 33(d), amending 23(f): on Container Apps the seeded bootstrap stays Pending with
+    # custody held (33(b)), so the second-transfer rows are BLOCKED / NOT EXECUTED, and slice E
+    # alone does not unblock them. No row expects the bootstrap's suffix to complete: S8-01's
+    # repetitions record Pending, and the no-reader closure's only source is decision 32(b)'s
+    # seeded-ABSENT proof. S7 covers case B, the acknowledgement residual and unknown outcomes
+    # (S8-10 with its gap: S7 names no case yet).
+    Assert ((@($rows | Where-Object { $_.transfer -ceq 'second' -or $_.disposition -ceq 'blocked' } | ForEach-Object { "$($_.id)=$($_.disposition)/$($_.transfer)" }) -join ',') -ceq
+        'S8-05=blocked/second,S8-06A=blocked/second,S8-08=blocked/second,S8-11=blocked/second,S8-12=blocked/second') 'The blocked rows are not exactly the five second-transfer rows decision 33(d) names'
+    foreach ($id in 'S8-05', 'S8-06A', 'S8-08', 'S8-11', 'S8-12') {
+        Assert ($row[$id].note -cmatch 'Decision 33\(d\)' -and $row[$id].note -cmatch 'NOT EXECUTED' -and $row[$id].note -cmatch 'Slice E alone does not unblock') "$id does not say why decision 33(d) blocks it"
     }
+    Assert ($row['S8-01'].note -cmatch 'explicit failover is required' -and $row['S8-01'].note -cmatch 'records the exact app, revision, replica and container identities and Pending' -and
+        $row['S8-01'].note -cmatch 'nothing is inferred as disposal' -and $row['S8-01'].note -cnotmatch 'until a transfer') 'S8-01''s fault repetitions do not record exact identities and Pending (33(d))'
+    foreach ($id in 'S8-03', 'S8-09') {
+        Assert ($row[$id].note -cmatch 'Decision 32\(b\)' -and $row[$id].note -cmatch 'seeded-ABSENT proof' -and $row[$id].note -cmatch 'C1-C6' -and
+            $row[$id].note -cmatch 'stays Pending' -and $row[$id].note -cnotmatch 'whose closure slice E supplies') "$id does not name decision 32(b)'s closure source"
+    }
+    Assert ($row['S8-03'].note -cmatch 'custody held \(33\(b\)\)') 'S8-03 does not say the seeded bootstrap stays Pending with custody held'
     foreach ($id in 'S8-06B', 'S8-08-residual', 'S8-10') {
         Assert ($row[$id].disposition -ceq 'offline' -and $row[$id].coveredBy.suite -ceq 'S7') "$id is not covered by S7"
     }
@@ -313,12 +336,11 @@ try {
         }
     }
     $fault = "$($appId.w0)/revisions/<revision>"
-    Assert ((@($table | Where-Object { $_.actions -isnot [array] -or $_.actions.Count } | ForEach-Object { "$($_.id)=$(@($_.actions).Count)" }) -join ',') -ceq 'S8-01=5,S8-05=1') 'Another row has platform faults'
+    Assert ((@($table | Where-Object { $_.actions -isnot [array] -or $_.actions.Count } | ForEach-Object { "$($_.id)=$(@($_.actions).Count)" }) -join ',') -ceq 'S8-01=5') 'Another row has platform faults'
     Assert ((@($row['S8-01'].faults | ForEach-Object { $_.fault }) -join ',') -ceq 'revision-restart,replica-deletion,emptydir-loss,scale-zero-one') 'S8-01 does not inject the four platform faults in order'
     Assert ((@(@($table | Where-Object { $_.id -ceq 'S8-01' })[0].actions | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq (@(
         "POST $fault/restart?api-version=2024-03-01", "POST $fault/restart?api-version=2024-03-01", "POST $fault/restart?api-version=2024-03-01",
         "POST $fault/deactivate?api-version=2024-03-01", "POST $fault/activate?api-version=2024-03-01") -join "`n")) 'S8-01''s platform faults are not restart x3, then deactivate and activate, on w0'
-    Assert ((@(@($table | Where-Object { $_.id -ceq 'S8-05' })[0].actions | ForEach-Object { "$($_.method) $($_.path)" }) -join "`n") -ceq "POST $fault/restart?api-version=2024-03-01") 'S8-05''s fault is not a restart of w0'
     # Get-VLiteS8FaultActions on each target, and only on w0, w1 or gw with a known fault.
     foreach ($role in 'w0', 'w1', 'gw') {
         $actions = @(Get-VLiteS8FaultActions $plan (New-VLiteS8Fault 'scale-zero-one' $role))
@@ -387,22 +409,34 @@ try {
         @('an unknown prerequisite', { param($r, $b) $b['S8-02'].requires = @('S5 slice F') }, 'unknown or repeated prerequisite'),
         @('a repeated prerequisite', { param($r, $b) $b['S8-03'].requires = @('S5 slice E', 'S5 slice E') }, 'unknown or repeated prerequisite'),
         @('an unknown transfer', { param($r, $b) $b['S8-03'].transfer = 'third' }, 'unknown transfer'),
-        @('a second transfer before slice E', { param($r, $b) $b['S8-05'].requires = @() }, 'second time before S5 slice E'),
+        @('a live second transfer', { param($r, $b) $s = $b['S8-05']; $s.disposition = 'live'; $s.uses = @('w0', 'w1', 'drv'); $s.requires = @('S5 slice E') },
+            'transfers the tenant a second time, which decision 33\(d\) blocks'),
+        @('a second transfer as a refusal', { param($r, $b) $s = $b['S8-12']; $s.disposition = 'refusal'; $s.uses = @('w0', 'w1', 'drv'); $s.requires = @('S5 slice E')
+            $s.codes = @('writer_authority_claimed') }, 'transfers the tenant a second time, which decision 33\(d\) blocks'),
+        @('a second transfer offline', { param($r, $b) $b['S8-06B'].transfer = 'second' }, 'transfers the tenant a second time, which decision 33\(d\) blocks'),
+        @('a blocked row that is not a second transfer', { param($r, $b) $b['S8-02-isolation'].disposition = 'blocked' }, 'decision 33\(d\) blocks only the second-transfer rows'),
+        @('a blocked bootstrap transfer', { param($r, $b) $b['S8-05'].transfer = 'bootstrap' }, 'decision 33\(d\) blocks only the second-transfer rows'),
+        @('a blocked row with an app', { param($r, $b) $b['S8-05'].uses = @('w0') }, 'has no live step'),
+        @('a blocked row with the driver', { param($r, $b) $b['S8-08'].uses = @('drv'); $b['S8-08'].requires = @('S5 slice E') }, 'has no live step'),
+        @('a blocked row with a prerequisite', { param($r, $b) $b['S8-11'].requires = @('S5 slice E') }, 'has no live step'),
+        @('a blocked row with a fault', { param($r, $b) $b['S8-05'].faults = @((New-VLiteS8Fault 'revision-restart' 'w0')) }, 'faults an app it does not use'),
+        @('a blocked row with a code', { param($r, $b) $b['S8-05'].codes = @('lifecycle_reserved') }, 'is blocked, with no code or covering suite'),
+        @('a blocked row with a suite', { param($r, $b) $b['S8-06A'].coveredBy = (New-VLiteS8Coverage 'S7' 'B01') }, 'is blocked, with no code or covering suite'),
         @('the driver before slice E', { param($r, $b) $b['S8-03'].requires = @() }, 'driver before S5 slice E'),
         @('a transfer without the driver', { param($r, $b) $b['S8-02'].transfer = 'bootstrap' }, 'transfers without the driver'),
-        @('a live row on the reader app', { param($r, $b) $b['S8-08'].uses = @('rd', 'w0', 'w1', 'gw', 'drv') }, 'reader app, which is absent by decision 32'),
+        @('a live row on the reader app', { param($r, $b) $b['S8-01'].uses = @('rd', 'w0', 'w1', 'gw', 'drv') }, 'reader app, which is absent by decision 32'),
         @('a refusal on the reader app', { param($r, $b) $b['S8-09-set-readers'].uses = @('rd', 'drv') }, 'reader app, which is absent by decision 32'),
         @('the reseed live again', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'w1', 'drv')
             $s.requires = @('S5 slice E', 'K2b'); $s.transfer = 'second' }, 'reader app, which is absent by decision 32'),
         @('the reseed with its old prerequisites', { param($r, $b) $s = $b['S8-09']; $s.disposition = 'live'; $s.codes = @(); $s.uses = @('rd', 'w0', 'w1', 'drv')
             $s.requires = @('S5 slice E', 'K1b', 'K2b'); $s.transfer = 'second' }, 'reader app, which is absent by decision 32'),
-        @('a row waiting for K1b', { param($r, $b) $b['S8-08'].requires = @('S5 slice E', 'K1b') }, 'unknown or repeated prerequisite'),
-        @('faults that are not a list', { param($r, $b) $b['S8-05'].faults = $b['S8-05'].faults[0] }, 'faults must be a list'),
-        @('an unknown fault', { param($r, $b) $b['S8-05'].faults[0].fault = 'replica-kill' }, 'unknown platform fault'),
-        @('a fault in another case', { param($r, $b) $b['S8-05'].faults[0].fault = 'Revision-Restart' }, 'unknown platform fault'),
-        @('a fault with another field', { param($r, $b) $b['S8-05'].faults[0].revision = 'x' }, 'unknown platform fault'),
-        @('a fault on the driver job', { param($r, $b) $b['S8-05'].faults[0].target = 'drv' }, 'or the driver job'),
-        @('a fault on an app the row does not use', { param($r, $b) $b['S8-05'].faults[0].target = 'gw' }, 'faults an app it does not use'),
+        @('a row waiting for K1b', { param($r, $b) $b['S8-03'].requires = @('S5 slice E', 'K1b') }, 'unknown or repeated prerequisite'),
+        @('faults that are not a list', { param($r, $b) $b['S8-01'].faults = $b['S8-01'].faults[0] }, 'faults must be a list'),
+        @('an unknown fault', { param($r, $b) $b['S8-01'].faults[0].fault = 'replica-kill' }, 'unknown platform fault'),
+        @('a fault in another case', { param($r, $b) $b['S8-01'].faults[0].fault = 'Revision-Restart' }, 'unknown platform fault'),
+        @('a fault with another field', { param($r, $b) $b['S8-01'].faults[0].revision = 'x' }, 'unknown platform fault'),
+        @('a fault on the driver job', { param($r, $b) $b['S8-01'].faults[0].target = 'drv' }, 'or the driver job'),
+        @('a fault on an app the row does not use', { param($r, $b) $b['S8-03'].faults = @((New-VLiteS8Fault 'revision-restart' 'w1')) }, 'faults an app it does not use'),
         @('a fault on the reader', { param($r, $b) $b['S8-09'].faults = @((New-VLiteS8Fault 'revision-restart' 'rd')) }, 'or the driver job'),
         @('a code that is not the product''s form', { param($r, $b) $b['campaign-od-006'].codes = @('Quota-Unproven') }, 'distinct product codes'),
         @('a repeated code', { param($r, $b) $b['campaign-od-006'].codes = @('quota_unproven', 'quota_unproven') }, 'distinct product codes'),
@@ -438,8 +472,8 @@ try {
         @('a disposition that is not text', { param($r, $b) $b['S8-02'].disposition = @('live') }, 'unknown disposition'),
         @('an app that is not text', { param($r, $b) $b['S8-02'].uses = @(, @('w0')) }, 'unknown or repeated app'),
         @('a transfer that is not text', { param($r, $b) $b['S8-03'].transfer = @('bootstrap') }, 'unknown transfer'),
-        @('a fault name that is not text', { param($r, $b) $b['S8-05'].faults[0].fault = @('revision-restart') }, 'unknown platform fault'),
-        @('a fault target that is not text', { param($r, $b) $b['S8-05'].faults[0].target = @('w0') }, 'or the driver job'),
+        @('a fault name that is not text', { param($r, $b) $b['S8-01'].faults[0].fault = @('revision-restart') }, 'unknown platform fault'),
+        @('a fault target that is not text', { param($r, $b) $b['S8-01'].faults[0].target = @('w0') }, 'or the driver job'),
         @('a code that is not text', { param($r, $b) $b['campaign-od-006'].codes = @(, @('quota_unproven')) }, 'distinct product codes'),
         @('a suite name that is not text', { param($r, $b) $b['S8-03-fresh-install'].coveredBy.suite = @('S2') }, 'needs the suite')
     )) {

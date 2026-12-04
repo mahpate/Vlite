@@ -604,10 +604,13 @@ fn classify(
 ) -> Item {
     let mut reasons = Vec::new();
     let mut exclusions = Vec::new();
+    // Evidence encodings v3 (unmeasured) and v4 (measured) carry the exact
+    // native observed revision (slice E ruling D7). v1 and v2 carried it as
+    // a number; digests recorded under them stay as recorded.
     let version = if attempt.key.context.measurement.is_some() {
-        2
+        4
     } else {
-        1
+        3
     };
     let evidence_digest = Sha256::digest(format!(
         "attempt-v{version}:{attempt:?}:{observation:?}:{owner:?}"
@@ -807,7 +810,7 @@ fn classify_registered(
         root: attempt.key.root.clone(),
         set_ids: attempt.set_ids.clone(),
         evidence_digest: Sha256::digest(format!(
-            "attempt-v2:{attempt:?}:{observation:?}:{owner:?}"
+            "attempt-v4:{attempt:?}:{observation:?}:{owner:?}"
         ))
         .into(),
         would_be_eligible: disposition == Disposition::Quarantined

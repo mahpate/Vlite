@@ -134,7 +134,7 @@ pub(in crate::server) struct VolumeMeasurement {
 This is the durable journal behind C's `AttemptWork`: B2's port, plus S3's decision 31(c) `reclaim_spool`.
 - One journal belongs to one attempt. C2d creates it at `<attempt>/work/` before the attempt's first work, and never reopens it: no resume.
 - The module takes the directory as an argument, so this slice does not depend on the attempt layout.
-- S6's inventory reads a dead attempt's journal with `read`.
+- S6 reads a dead attempt's outstanding work with `read`. Its open state is not an inventory of the attempt's retained files (pool review `9e5b16c8`). An unsettled spool leaves it at its settlement, and a reclaimed one when the reclamation is journaled, before the unlink, so either file may remain. S6 lists the files under the attempt itself.
 
 **Exclusive write scope:**
 - new `src/server/writer_authority/image/journal.rs`;
@@ -240,7 +240,8 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
 - `revision` and `etag` are 1 to 256 bytes.
 - A `HeadRef`'s `set_id` is 1 to 256 bytes, and its hashes are 64 lowercase hex.
 - A line over `MAX_LINE_BYTES` is `Invalid("work entry too large")`. Under ruling 31(c)-C2b below, no valid entry reaches that bound. The largest valid line is 39,367 bytes: an `uploads_registered` of 32 objects with every field at its maximum and the largest sequence. The largest `uploads_settled` line is 33,665 bytes, and every other kind is under 3 KiB. J12 pins 39,367; the check stays as a fail-closed guard.
-- **Coordinator ruling 31(c)-C2b (after the pool run):** every string the journal persists is JSON-inert printable ASCII, 0x20 to 0x7E without `"` and `\`, checked on append and on read (a read-side violation is `Invalid("work journal corrupt")`). The one exception is a reclaim's `etag`, which is quoted: printable ASCII, with `"` and `\` admitted. Only a reclaim line carries it, and a reclaim closes its spool, so no summary holds it.
+- **Coordinator ruling 31(c)-C2b (after the pool run):** every string the journal persists is JSON-inert printable ASCII, 0x20 to 0x7E without `"` and `\`, checked on append and on read (a read-side violation is `Invalid("work journal corrupt")`).
+- **The one exception (confirmed by the coordinator, 2026-12-03): `ReclaimRecord.superseded_by.etag`.** Azure ETags are quoted (`"0x8D…"`), so this field is printable ASCII 0x20 to 0x7E of 1 to 256 bytes, with `"` and `\` admitted. It is validated on append and on read like every other field. Only a reclaim line carries it, and a reclaim closes its spool, so no summary holds an ETag. Escaping at most doubles its 256 bytes: the worst reclaim line is 2,747 bytes.
 - So an item costs at most 2,206 bytes of summary: a one-object debt ticket with an advanced head at every maximum. B_s items fit in `SUMMARY_MAX_BYTES`: J14 pins the worst case at 9,036,016 bytes.
 
 **Upload debt.** This is the C1″ review ruling: never compact while objects are unconfirmed or a ticket is unsettled. Late uploads are remote cleanup debt that S6 reads.

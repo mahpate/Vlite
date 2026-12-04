@@ -235,8 +235,13 @@ name = "rest_graph"
 required-features = ["server"]
 
 # Password hashing is deliberately expensive; keep it fast in debug test runs.
+# SHA-256 too: the debug writer-image probe and the startup platform check
+# hash the whole ~418 MB debug vlite-server binary.
 [profile.dev.package.argon2]
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
