@@ -258,6 +258,16 @@ impl WriterSpec {
         self.capacity_root.as_deref()
     }
 
+    /// The `--writer-image-root` this spec names, if any: a disposable-v1
+    /// writer's root, or the one an operator such as the capacity probe
+    /// reads. `Fixture::attempt_copy` waits for every child on a root.
+    pub fn image_root(&self) -> Option<&Path> {
+        self.args
+            .windows(2)
+            .find(|pair| pair[0].as_os_str() == OsStr::new("--writer-image-root"))
+            .map(|pair| Path::new(&pair[1]))
+    }
+
     /// `--group-commit --group-commit-requests <requests>
     /// --group-commit-delay-ms <delay_ms>`: group commit with these limits,
     /// each after the flag, as the server requires. Set it once per spec:
