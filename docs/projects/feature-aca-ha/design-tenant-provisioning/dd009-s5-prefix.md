@@ -2569,9 +2569,33 @@ The choice is option A, the coordinator's preferred option: evidence bound to th
           - adopting without comparing the tail, killed by (b);
           - stopping even when the tail is the event, killed by (a).
       - **E7 entry requirements.** Each must hold before any production adapter or runner is wired (D9); they were added after E5 v2.
-        - **Per-grant single-flight, enforced** (E6 review `8323edf5`, ruling 3).
-          - The rule above is a precondition the code does not yet enforce: both runner entry points take a shared `&SuffixOwned`, and `close_transfer_suffix` (`journal.rs:477-511`) does not assert the log tail it observed.
-          - E7 must enforce it per grant, with a controlled concurrent-schedule test of a competing seal and release on the same grant.
+        - **Per-grant single-flight, enforced** (E6 review `8323edf5`, ruling 3). **Done**; the evidence follows.
+          - The requirement: the rule above was a precondition the code did not enforce. Both runner entry points take a shared `&SuffixOwned`, and `close_transfer_suffix` (`journal.rs:477-511` before this change) did not assert the log tail it observed. E7 must enforce it per grant, with a controlled concurrent-schedule test of a competing seal and release on the same grant.
+          - **The enforcement.** The seal's two journal writes are checked against what the seal validated, inside the journal's compare-and-swap:
+            - `Operations::append_suffix_event_after(owned, event, tail)` (`journal.rs`) appends only while the log's last reference is exactly `tail`. A lost acknowledgement is adopted only when the matching last event is `tail`'s direct successor: its parent is `tail`'s digest and its sequence is `tail`'s plus one. Anything else refuses `suffix_tail_changed` (409) and writes nothing. `append_suffix_event` is unchanged; it is the same code without a tail.
+            - `close_transfer_suffix(owned, completion, sealed)` takes the `SealPrepared` reference the seal committed or validated. After the settled-steps check, the log's last event must be this owner's `SealPrepared` (its attempt and fence), and the log's last reference must be exactly `sealed`. Otherwise it refuses `suffix_tail_changed`.
+            - `seal_transfer_suffix` (`suffix_seal.rs`) reads the tail once, after validating the log. On the reuse path it closes over that tail, the committed `SealPrepared` it validated. On the append path it appends after the tail and closes over the reference the append returns.
+            - Every refusal leaves the suffix open, with its slot, guard and custody held and no terminal, so the grant's latest completion still seals.
+          - **Tests** (`tenant_provisioning::suffix_seal::tests`). Each is a controlled schedule on the fake store's hooks. The same grant commits a competing completion C2, which names another quarantine and so has another digest:
+            - T-SF1 `dd009_e7_single_flight_the_seal_never_appends_past_an_unvalidated_tail`: C2 lands after the seal validated the log and before its `SealPrepared` (a hook on the manifest write).
+            - T-SF2 `dd009_e7_single_flight_the_close_never_closes_past_an_unvalidated_tail`: C2 lands right after `SealPrepared` commits and before the close (chained hooks: the manifest write, then the journal write, then `hook_nth(0)`).
+            - T-SF3 `dd009_e7_single_flight_the_close_closes_only_over_the_seal_it_committed`: as T-SF2, then the same grant appends its own `SealPrepared` naming another manifest. The tail is again an owner's `SealPrepared`, but not the one the seal committed.
+            - T-SF4 `dd009_e7_single_flight_the_seal_adopts_only_its_validated_tails_successor`: while the seal writes its event object (before its journal compare-and-swap), the same grant commits C2 and appends an exact copy of the seal's `SealPrepared`. The seal's retry finds its own event last, but after another tail.
+            - T-SF1 to T-SF4 assert that the refusal leaves the suffix open, with the slot, the guard and custody held and no terminal. T-SF1 and T-SF2 then seal C2.
+            - T-SF5 `dd009_e7_single_flight_a_competing_seal_and_release_wins_alone` is the ruling's literal schedule. Inside the same window, the competitor commits C2 and runs its whole `end_suffix`, the seal and the release. The first call refuses `operation_terminal` and adds only its own manifest, which no event names. The guard's store is unchanged, and `finish_suffix` returns the competitor's terminal. The pre-change code already refused this schedule (the competitor closed first), so T-SF5 pins the schedule rather than showing a red.
+            - The existing callers of `close_transfer_suffix` in `journal_tests.rs` and `e1_review_tests.rs` pass `never_sealed()` where the close must refuse earlier (cancelled, fenced, an unsettled action), and append a `SealPrepared` first where it must succeed.
+          - **Red**, on SF-0 below: the pre-change behaviour with the new signatures, all three guards removed. T-SF1 to T-SF4 fail at `suffix_seal_tests.rs:1353`, "never closed past a tail the seal did not validate": the pre-change code closed the suffix over C2 while its `SealPrepared` named C1's manifest. With the helper's two assertions in the other order, the same run failed with `left: "operation_state_invalid"`, `right: "suffix_tail_changed"`: a suffix closed that way refuses in `sealed_suffix`, so neither completion can ever seal, and custody is stuck. T-SF5 passes: 40 passed, 4 failed.
+          - **Mutants.** Each is one exact replacement in `journal.rs`, run as `cargo test --locked --features server --lib --no-fail-fast -- server::tenant_provisioning::suffix_seal server::tenant_provisioning::suffix_journal` (44 tests). Afterwards the file is restored by bytes and its SHA-256 checked. All compiled and all are killed:
+
+            | Mutant | Replacement | Killed by |
+            |---|---|---|
+            | SF-1 | the append's tail check becomes `if false {` | T-SF1 |
+            | SF-2 | the close's check becomes `if false {` | T-SF2, T-SF3 |
+            | SF-3 | the close's check becomes `if !owners_seal {`, dropping the exact reference | T-SF3 |
+            | SF-4 | the adoption's successor check becomes `if false {` | T-SF4 |
+            | SF-0 | all three: the pre-change behaviour | T-SF1, T-SF2, T-SF3, T-SF4 |
+
+          - **Validation:** `cargo test --locked --features server --lib --no-fail-fast`: 3699 passed, 0 failed, 10 ignored. `cargo +1.100.0 fmt --check` and `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean. No touched file has barrier-gated code, and clippy's all-features build compiles every caller of the two changed signatures.
         - **The E5 driver review's obligations** (pool `f1a65202`, report `92483d6a`, "Single-flight and remaining `work_transfer` obligations"):
           1. Serialize the runners, resolvers and sealers of one grant, and use unique attempt identities. Never advance after an ambiguous append until its exact tail is settled. Keep E6's appends out of a concurrent driver run.
           2. Settle or read T and claim suffix-only ownership; never re-enter prefix work.

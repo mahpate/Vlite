@@ -443,7 +443,11 @@ fn review_cancelled_owner_appends_all_nine_settling_variants_and_refuses_acting(
     );
     assert_eq!(
         lab.ops()
-            .close_transfer_suffix(&owned, &ResolvedSuffixCompletion::for_test("a".repeat(64)))
+            .close_transfer_suffix(
+                &owned,
+                &ResolvedSuffixCompletion::for_test("a".repeat(64)),
+                &never_sealed()
+            )
             .unwrap_err()
             .code,
         "operation_cancelled"
@@ -454,6 +458,7 @@ fn review_cancelled_owner_appends_all_nine_settling_variants_and_refuses_acting(
 fn close_with_changed_readback(change: &'static str) {
     let lab = Lab::new();
     let owned = lab.claim("resume", &lab.predecessor()).unwrap();
+    let sealed = lab.seal_prepared(&owned);
     let memory = lab.memory.clone();
     let name = lab.ops().name(owned.operation_id(), "journal.json");
     let attempt = owned.attempt().to_owned();
@@ -492,7 +497,11 @@ fn close_with_changed_readback(change: &'static str) {
     });
     assert!(
         lab.ops()
-            .close_transfer_suffix(&owned, &ResolvedSuffixCompletion::for_test("a".repeat(64)))
+            .close_transfer_suffix(
+                &owned,
+                &ResolvedSuffixCompletion::for_test("a".repeat(64)),
+                &sealed
+            )
             .is_err()
     );
     assert_eq!(reads.load(Ordering::SeqCst), 1);

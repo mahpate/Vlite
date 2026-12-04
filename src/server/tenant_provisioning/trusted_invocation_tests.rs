@@ -543,7 +543,22 @@ fn amendment3_v_suffix_custody_refuses_until_item_8() {
     }))
     .unwrap();
     assert!(matches!(
-        custody.check(&lifecycle),
+        RecordOwnership::check(&*custody, &lifecycle),
+        Err(Unknown::Missing(message)) if message == UNWIRED_CUSTODY
+    ));
+    // Decision 39: the same custody is the membership seal's ownership, as
+    // `Membership::seal` takes it.
+    let seal = Seal {
+        operation_id: world.lab.intent().operation_id.clone(),
+        lifecycle_generation: 1,
+        fence: 1,
+        transfer_digest: world.lab.landed().receipt().to_owned(),
+        successor_epoch: 2,
+        sealed_unix_ms: 1,
+    };
+    let ownership: &dyn MembershipOwnership = &*custody;
+    assert!(matches!(
+        ownership.check(&seal),
         Err(Unknown::Missing(message)) if message == UNWIRED_CUSTODY
     ));
 }
