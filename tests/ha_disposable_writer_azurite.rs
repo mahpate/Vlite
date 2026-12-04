@@ -75,7 +75,8 @@ use vlite::server::{AttemptClaim, AttemptOutcome, AttemptView, WriterAuthority};
 
 /// Every registered test of this target, sorted. A row lands by adding its
 /// test here, so a cfg'd-out, renamed or unignored test fails the run.
-const EXPECTED_TESTS: [&str; 76] = [
+const EXPECTED_TESTS: [&str; 77] = [
+    "a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates",
     "announced_attempt_parses_into_an_exact_site",
     "archive_trigger_waits_for_its_consumption_at_the_attempt_site",
     "barrier_arming_checks_scope_and_order_before_sending",
@@ -4962,6 +4963,87 @@ s7_test! {
     }
 }
 
+s7_test! {
+    /// Request 12. A private copy of H1's database serves a legacy writer on an existing file,
+    /// with group commit, and the original stays byte for byte as H1 published it. The copy is
+    /// created new and owner-only; a taken or bad name, a directory, a link or a missing source
+    /// is refused, with nothing written. The writer passes no `--create-if-missing`, so a
+    /// missing file refuses its start, and nothing creates it.
+    fn a_private_copy_of_h1_serves_a_legacy_writer_that_never_creates() {
+        run_case("private-copy", |fixture| {
+            let files = fixture.authority_files("copy")?;
+            let boot = fixture.bootstrap("boot", &files)?;
+            let original = boot.seed.database();
+            let published = std::fs::read(&original).unwrap();
+            let copy = fixture.private_copy(&original, "h1.vlite")?;
+            let copies = fixture.root().join("copies");
+            assert_eq!(copy, copies.join("h1.vlite"));
+            assert_eq!(std::fs::read(&copy).unwrap(), published);
+            let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&copies), mode(&copy)), (0o700, 0o600));
+            let link = fixture.root().join("h1-link");
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+            let long = "a".repeat(65);
+            let missing = copies.join("gone.vlite");
+            // `/proc/self/mem` is a regular file whose read at offset 0 fails (EIO): a copy that
+            // fails mid-way leaves nothing behind.
+            let unreadable = Path::new("/proc/self/mem");
+            let refusals = [
+                (original.as_path(), "h1.vlite", "File exists"),
+                (original.as_path(), "", "is not 1-64"),
+                (original.as_path(), ".h1", "is not 1-64"),
+                (original.as_path(), "-h1", "is not 1-64"),
+                (original.as_path(), "H1.vlite", "is not 1-64"),
+                (original.as_path(), "h1.Vlite", "is not 1-64"),
+                (original.as_path(), "h1/x", "is not 1-64"),
+                (original.as_path(), "..", "is not 1-64"),
+                (original.as_path(), long.as_str(), "is not 1-64"),
+                (files.dir.as_path(), "dir.vlite", "not a regular file"),
+                (link.as_path(), "link.vlite", "not a regular file"),
+                (missing.as_path(), "missing.vlite", "No such file"),
+                (unreadable, "mem.vlite", "copy into"),
+            ];
+            for (source, name, why) in refusals {
+                let refused = fixture.private_copy(source, name).expect_err(name);
+                assert!(refused.kind() == Kind::Fixture && refused.message().contains(why), "{name:?}: {refused}");
+            }
+            assert_eq!(entry_names(&copies), ["h1.vlite"], "a refused copy writes nothing");
+            assert_eq!(std::fs::read(&copy).unwrap(), published, "nor touches the taken one");
+            assert!(fixture.private_copy(&original, &"a".repeat(64))?.is_file(), "64 bytes is a name");
+            // A legacy writer on the existing copy, with group commit.
+            let spec = WriterSpec::legacy_existing(&copy).group_commit(8, 0);
+            let args: Vec<String> = spec.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert_eq!(args[0], copy.to_string_lossy());
+            assert!(!args.iter().any(|arg| arg == "--create-if-missing" || arg == "--create-format"), "{args:?}");
+            let group = ["--group-commit", "--group-commit-requests", "8", "--group-commit-delay-ms", "0"];
+            assert!(args.windows(5).any(|window| window == group), "{args:?}");
+            for pair in [["--serve-mode", "writer"], ["--durability", "full"], ["--bind", "127.0.0.1:0"]] {
+                assert!(args.windows(2).any(|window| window == pair), "{args:?}");
+            }
+            assert!(args.iter().any(|arg| arg == "--insecure-local"), "{args:?}");
+            let mut writer = fixture.spawn_writer("legacy-copy", spec)?;
+            let port = writer.wait_listening(soon(30))?;
+            let body = json!({"vector": [0.5, 1.0, -2.0], "payload_base64": "AAAAAAAAAAA="});
+            let put = port.call(&RequestSpec::put_json("/v1/vectors/1", &body), soon(10))?;
+            assert_eq!(put.status, 204, "{put:?}");
+            let get = port.call(&RequestSpec::get("/v1/vectors/1"), soon(10))?;
+            assert_eq!((get.status, &get.json()?["vector"]), (200, &json!([0.5, 1.0, -2.0])), "{get:?}");
+            let termination = writer.terminate(Duration::from_secs(20), Duration::from_secs(10))?;
+            assert!(matches!(termination, Termination::AfterTerm(_)), "{termination:?}");
+            assert!(std::fs::metadata(&copy).unwrap().len() > published.len() as u64, "the PUT grew the copy");
+            assert_eq!(std::fs::read(&original).unwrap(), published, "H1's file is unchanged");
+            // A missing database refuses the start, and nothing creates it.
+            let absent = copies.join("absent.vlite");
+            let refused = fixture.spawn_writer("legacy-absent", WriterSpec::legacy_existing(&absent))?;
+            let status = refused.wait_exit(soon(30))?;
+            assert!(!status.success() && !listening(&refused), "{status:?}");
+            refused.wait_event(soon(10), "startup_or_shutdown_failure", |_| true)?;
+            assert!(!absent.exists(), "the start created nothing");
+            Ok(())
+        });
+    }
+}
+
 // Scenario rows (section 2). Each lands only once its D0-D8 dependencies
 // have landed (decision 22(g)).
 
@@ -5079,6 +5161,6 @@ s7_test! {
         assert_eq!(expected, EXPECTED_TESTS, "EXPECTED_TESTS stays sorted");
         assert_eq!(registered_tests(false), EXPECTED_TESTS, "every registered test is expected");
         assert_eq!(registered_tests(true), EXPECTED_TESTS, "every registered test is ignored");
-        assert_eq!(EXPECTED_TESTS.len(), 76);
+        assert_eq!(EXPECTED_TESTS.len(), 77);
     }
 }
