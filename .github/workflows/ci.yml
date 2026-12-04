@@ -554,7 +554,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: windows-latest
-    timeout-minutes: 20
+    # The suites run serially on both shells and took 16-20 minutes by batch 53 (it timed out at 20).
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - name: Run every HA PowerShell suite, then fail if any failed
