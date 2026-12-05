@@ -627,8 +627,9 @@ function Invoke-VLiteS8ArmCreate($State, [string]$Id, [string]$Body, $Request) {
     }
     $State.Operations.Remove($Id)
     $readback.operationOutcome = $outcome
-    # A failed job is deleted and created again under a new operation: only a Succeeded create is a creation.
-    if ([string]::Equals($outcome, 'Succeeded', [StringComparison]::Ordinal)) { Register-VLiteS8ArmCreation $State $Id $type $Body }
+    # A failed job is deleted and created again under a new operation: only a Succeeded create is a creation, and only one
+    # that reads present (an operation can end Succeeded while the job reads absent).
+    if ([string]::Equals($outcome, 'Succeeded', [StringComparison]::Ordinal) -and [string]::Equals([string]$readback.status, 'Present', [StringComparison]::Ordinal)) { Register-VLiteS8ArmCreation $State $Id $type $Body }
     return $readback
 }
 

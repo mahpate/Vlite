@@ -4802,9 +4802,10 @@ try {
     }
     # R2c: the safety probes, run as the rehearsal runs them (its seams over this run's transport, the ledger read back from
     # its file, an eligibility for the checkpoint stop after a clean C4, and a gate per target) on the run's resources,
-    # choose Plan's targets and send exactly Plan's probe commands, less the operation polls a 2xx would start. The fake
-    # honours both headers, so each PUT answers 412 and changes nothing, and their requests are taken back out of the run's.
-    # The imported registry, which phase 1's process created, is recorded not sent, with no request (R2b).
+    # choose Plan's targets and send exactly Plan's probe commands, in the run order (the grant last), less the operation
+    # polls a 2xx would start. The fake honours both headers, so each PUT answers 412 and changes nothing, and their
+    # requests are taken back out of the run's. The imported registry, which phase 1's process created, is recorded not
+    # sent, with no request (R2b).
     $r2cFrom = $e3Arm.Requests.Count
     $r2cRecords = [Collections.Generic.List[object]]::new()
     $r2cGated = [Collections.Generic.List[string]]::new()
@@ -4823,9 +4824,13 @@ try {
     $r2cPlanned = Get-VLiteS8SafetyProbePlanTargets $e3Two.plan
     Assert ($r2cTargets.Count -eq 7 -and (@($r2cTargets | ForEach-Object { $_.id }) -join ',') -ceq
         (@($r2cPlanned | ForEach-Object { $_.id }) -join ',')) 'R2c: the run probes other targets than Plan lists'
-    Assert (($r2cGated -join '|') -ceq (@(for ($i = 0; $i -lt 7; $i++) { "$($i + 1) $($r2cTargets[$i].type) $($r2cTargets[$i].id)" }) -join '|')) "R2c: the runner did not gate each target once, in order: $($r2cGated -join ' | ')"
+    # The run order (the coordinator's ruling on call 4): the table's, with the grant last.
+    $r2cRun = @($r2cTargets | Where-Object { $_.type -cne 'Microsoft.Authorization/roleAssignments' }) +
+        @($r2cTargets | Where-Object { $_.type -ceq 'Microsoft.Authorization/roleAssignments' })
+    Assert (($r2cGated -join '|') -ceq (@(for ($i = 0; $i -lt 7; $i++) { "$($i + 1) $($r2cRun[$i].type) $($r2cRun[$i].id)" }) -join '|') -and
+        $r2cGated[6] -clike '7 Microsoft.Authorization/roleAssignments *') "R2c: the runner did not gate each target once, in the run order: $($r2cGated -join ' | ')"
     Assert ($r2cProbed.Count -eq 14 -and $r2cRecords.Count -eq 14 -and (@($r2cProbed | ForEach-Object { "$($_.kind):$($_.outcome)" }) -join ',') -ceq
-        ((@('inconclusive') + @('honoured') * 3 + @('answer') + @('honoured') * 2 | ForEach-Object { "IfNoneMatch:$_,IfMatch:$_" }) -join ',') -and
+        ((@('inconclusive') + @('honoured') * 5 + @('answer') | ForEach-Object { "IfNoneMatch:$_,IfMatch:$_" }) -join ',') -and
         @($r2cProbed | Select-Object -First 2 | Where-Object { $_.skipped -cne $script:VLiteS8SafetyProbeNoCreation }).Count -eq 0 -and
         @($r2cProbed | Select-Object -Skip 2 | Where-Object { $null -ne $_.skipped }).Count -eq 0) "R2c: the probes on the run's resources did not all answer as the fake does: $(@($r2cProbed | ForEach-Object { "$($_.type) $($_.kind):$($_.outcome)" }) -join ', ')"
     Assert (($r2cSentLines -join "`n") -ceq ($r2cListedLines -join "`n")) "R2c: the probes sent other requests than Plan listed:`n$($r2cSentLines -join "`n")"

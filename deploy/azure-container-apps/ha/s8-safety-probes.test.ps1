@@ -82,6 +82,9 @@ function Get-Entry([string]$Id) { return @(@($script:Plan.resources) + @($script
 $script:FirstGrant = @($script:Plan.grants)[0]
 $script:TargetIds = @($script:Ids.registry, $script:Ids.identities['w0'], $script:Ids.account, $script:Ids.containers['s8-data'],
     $script:FirstGrant.id, $script:Ids.apps['w0'], $script:Ids.job)
+# The order the runner probes in (coordinator, call 4): the table's, but the role assignment last.
+$script:RunIds = @(@($script:TargetIds | Where-Object { $_ -cne $script:FirstGrant.id }) + @($script:FirstGrant.id))
+$script:RunTypes = @(@($script:Types | Where-Object { $_ -cne $script:Role }) + @($script:Role))
 
 function New-Record($Entry, [hashtable]$Set = @{}) {
     # The latest ledger record of a confirmed create (Invoke-VLiteS8Create, then Resolve-VLiteS8Operation), or of the
@@ -419,11 +422,14 @@ function New-TestEligibility($Plan = $script:Plan) {
     return (New-VLiteS8ProbeEligibility -Plan $Plan -StopMessage $script:VLiteS8NoPolicyCheckpoint -C4 ([ordered]@{ scans = 5; codes = [string[]]@() }))
 }
 function New-Probe([string]$Type, [scriptblock]$Configure) {
-    # A fresh fake holding the readback of this type's target and its creation, the target, and an eligibility.
+    # A fresh fake holding the readback of this type's target and its creation, the target, and an eligibility claimed
+    # as its runner claims it: a single probe runs only inside its runner (N1).
     $record = Get-Record $script:TargetIds[[array]::IndexOf($script:Types, $Type)]
     $fake = New-Fake @($record)
     if ($Configure) { $null = & $Configure $fake }
-    return @{ Fake = $fake; Target = (New-Target $record); Eligibility = (New-TestEligibility) }
+    $eligibility = New-TestEligibility
+    (Get-VLiteS8ProbeEligibilityState $eligibility).claimed = $true
+    return @{ Fake = $fake; Target = (New-Target $record); Eligibility = $eligibility }
 }
 function Invoke-Probe($Probe, [string]$Kind) { Invoke-VLiteS8SafetyProbe $Probe.Target $Kind $Probe.Fake.Seams $Probe.Eligibility }
 function New-Row([Collections.IDictionary]$Values) {
@@ -970,6 +976,42 @@ Case 'probe: the readback before must be the target''s own as cleanup judges it,
     Assert ($record['outcome'] -ceq 'answer' -and $record['status'] -eq 412 -and (Get-Puts $probe.Fake).Count -eq 1) 'a role and scope ARM spells in capitals were refused'
 }
 
+Case 'probe: with no createdAt in the ledger, a readback''s systemData must prove a genuine create, as cleanup requires (N2)' {
+    # Resolve-VLiteS8Operation: a record that proved ownership by markers only, whose readback carries systemData, is the
+    # run's own only if that systemData shows its create was the last write. With createdAt in the ledger, only it counts.
+    $bad = [Collections.Generic.List[string]]::new()
+    $id = $script:Ids.identities['w0']
+    foreach ($case in @(
+        @('modified after its create', $true, { param($s) $s['lastModifiedAt'] = '2026-12-04T10:30:01.0000000Z' }),
+        @('modified by another', $true, { param($s) $s['lastModifiedBy'] = '6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c' }),
+        @('modified by its creator spelled in capitals', $true, { param($s) $s['lastModifiedBy'] = $script:Creator.ToUpperInvariant() }),
+        @('modified by another kind of principal', $true, { param($s) $s['lastModifiedByType'] = 'Application' }),
+        @('no creator', $true, { param($s) $s.Remove('createdBy') }),
+        @('a creator that is no text', $true, { param($s) $s['createdBy'] = 5; $s['lastModifiedBy'] = 5 }),
+        @('no last modifier', $true, { param($s) $s.Remove('lastModifiedBy') }),
+        @('no creator type', $true, { param($s) $s.Remove('createdByType') }),
+        @('no last modifier type', $true, { param($s) $s.Remove('lastModifiedByType') }),
+        @('no last modification time', $true, { param($s) $s.Remove('lastModifiedAt') }),
+        @('a last modification time that is no time', $true, { param($s) $s['lastModifiedAt'] = 'yesterday' }),
+        @('a genuine create', $false, { param($s) }),
+        @('a genuine create, its times spelled two ways', $false, { param($s) $s['lastModifiedAt'] = '2026-12-04T10:00:30.1234567+00:00' }))) {
+        foreach ($ledger in @('markers-only', 'systemData')) {
+            $edit = $case[2]
+            $probe = New-Probe $script:Identity { param($Fake) $null = & $edit $Fake.Items[$id].doc['systemData'] }.GetNewClosure()
+            if ($ledger -ceq 'markers-only') { $probe.Target['createdAt'] = $null }
+            $refusal = Get-Message { Invoke-Probe $probe 'IfNoneMatch' }
+            if ($case[1] -and $ledger -ceq 'markers-only') {
+                if ($refusal -cne 's8_probe_refused: readback' -or @($probe.Fake.Calls | Where-Object { $_.seam -cin @('ArmProbePut', 'Persist') }).Count -ne 0) {
+                    $bad.Add("$($case[0]) ($ledger): '$refusal', $((Get-Puts $probe.Fake).Count) PUTs")
+                }
+            } elseif ($refusal.Length -gt 0 -or (Get-Puts $probe.Fake).Count -ne 1) {
+                $bad.Add("$($case[0]) ($ledger) was refused: '$refusal'")
+            }
+        }
+    }
+    Assert ($bad.Count -eq 0) ($bad -join '; ')
+}
+
 Case 'probe: a readback after that can''t be read stops the run, with its record' {
     $gw = New-Bytes (ConvertTo-ArmJson (New-Document (Get-Record $script:Ids.identities['gw'])))
     $error404 = New-Bytes '{"error": {"code": "ResourceNotFound"}}'
@@ -1179,7 +1221,63 @@ Case 'eligibility: every probe checks it again just before its PUT (F4)' {
     Assert ($probe.Fake.Calls.Count -eq 0) 'a single probe under a revoked eligibility made a call'
 }
 
-Case 'runner: the target gate runs before each target''s first call, in the table''s order (L1-F6)' {
+Case 'eligibility: a single probe refuses one its runner hasn''t claimed, before any call (N1)' {
+    $probe = New-Probe $script:Identity
+    $issued = New-TestEligibility
+    Refuses { Invoke-VLiteS8SafetyProbe $probe.Target 'IfNoneMatch' $probe.Fake.Seams $issued } 'eligibility' 'a single probe under an unclaimed eligibility'
+    Assert ($probe.Fake.Calls.Count -eq 0) "a single probe under an unclaimed eligibility made $($probe.Fake.Calls.Count) calls"
+    $records = Invoke-Runner (New-RunnerFake) $issued
+    Assert ($records.Count -eq 14) 'the refusal spent an eligibility its runner had not claimed'
+}
+
+Case 'eligibility: any exception after a single probe''s PUT spends its eligibility first; a return or an earlier refusal leaves it (N1)' {
+    $bad = [Collections.Generic.List[string]]::new()
+    $effect = { param($Item, $Fake) $Item.doc['tags']['fixture-effect'] = 'changed' }
+    foreach ($case in @(
+        @('the effect stop', $script:Stop, { param($Fake) $Fake.EffectAlways = $true; $Fake.Effect = $effect }),
+        @('the PUT''s own exception', 'fixture: the PUT had no answer', { param($Fake) $Fake.PutThrows = 'before' }),
+        @('the unknown stop', $script:Unknown, { param($Fake) & $script:Ignore $Fake; $Fake.Reject = @{ status = 503; code = 'ServiceUnavailable' } }),
+        @('the ignored stop', $script:Ignored, $script:Ignore),
+        @('a record that could not be written', 'fixture: the record could not be written', {
+            param($Fake) $Fake.Seams.Persist = { param($Record) throw 'fixture: the record could not be written' } }))) {
+        $probe = New-Probe $script:Identity $case[2]
+        $message = Get-Message { Invoke-Probe $probe 'IfNoneMatch' }
+        if ($message -cne $case[1] -or (Get-Puts $probe.Fake).Count -ne 1) { $bad.Add("$($case[0]): '$message', $((Get-Puts $probe.Fake).Count) PUTs"); continue }
+        if ($null -ne (Get-VLiteS8ProbeEligibilityState $probe.Eligibility)) { $bad.Add("$($case[0]): the eligibility outlived it") }
+        $calls = $probe.Fake.Calls.Count
+        $next = Get-Message { Invoke-Probe $probe 'IfMatch' }
+        if ($next -cne 's8_probe_refused: eligibility' -or $probe.Fake.Calls.Count -ne $calls) {
+            $bad.Add("$($case[0]): the next probe answered '$next' after $($probe.Fake.Calls.Count - $calls) calls")
+        }
+    }
+    $probe = New-Probe $script:Identity
+    $record = Invoke-Probe $probe 'IfNoneMatch'
+    if ($record['outcome'] -cne 'honoured' -or $null -eq (Get-VLiteS8ProbeEligibilityState $probe.Eligibility)) { $bad.Add('a probe that returned spent its eligibility') }
+    $probe = New-Probe $script:Identity { param($Fake) $Fake.GetAnswers[1] = 'fixture: the GET had no answer' }
+    $refusal = Get-Message { Invoke-Probe $probe 'IfNoneMatch' }
+    if ($refusal -cne 's8_probe_refused: readback' -or $null -eq (Get-VLiteS8ProbeEligibilityState $probe.Eligibility)) { $bad.Add("a refusal before any PUT ('$refusal') spent its eligibility") }
+    Assert ($bad.Count -eq 0) ($bad -join '; ')
+}
+
+Case 'eligibility: a caller''s own loop that catches every stop sends one PUT under one eligibility (N1, the review''s case)' {
+    $fake = New-Fake $script:Ledger
+    $null = $fake.NoCreation.Add($script:Ids.registry)
+    & $script:Ignore $fake
+    $eligibility = New-TestEligibility
+    (Get-VLiteS8ProbeEligibilityState $eligibility).claimed = $true
+    $messages = [Collections.Generic.List[string]]::new()
+    $targets = Get-VLiteS8SafetyProbeTargets $script:Plan $script:Ledger
+    foreach ($target in $targets) {
+        foreach ($kind in @('IfNoneMatch', 'IfMatch')) {
+            try { $null = Invoke-VLiteS8SafetyProbe $target $kind $fake.Seams $eligibility } catch { $messages.Add($_.Exception.Message) }
+        }
+    }
+    Assert ((Get-Puts $fake).Count -eq 1) "a caller's own loop sent $((Get-Puts $fake).Count) PUTs under one eligibility"
+    Assert ($messages.Count -eq 12 -and $messages[0] -ceq $script:Ignored -and
+        @($messages | Select-Object -Skip 1 | Where-Object { $_ -cne 's8_probe_refused: eligibility' }).Count -eq 0) "the loop's exceptions: $($messages -join ' | ')"
+}
+
+Case 'runner: the target gate runs before each target''s first call, in the run order: the table''s, the grant last (L1-F6, call 4)' {
     $fake = New-RunnerFake
     $records = Invoke-Runner $fake
     Assert ($records.Count -eq 14) "the run returned $($records.Count) items, not its fourteen records"
@@ -1188,9 +1286,9 @@ Case 'runner: the target gate runs before each target''s first call, in the tabl
     Assert ($fake.Calls[0].seam -ceq 'TargetGate') 'a call before the first gate'
     for ($i = 0; $i -lt 7; $i++) {
         $at = $fake.Calls.IndexOf($gates[$i])
-        Assert ($gates[$i].text -ceq "TargetGate $($i + 1) $($script:Types[$i]) $($script:TargetIds[$i])" -and $gates[$i].extra -eq 0) "gate $($i + 1) was '$($gates[$i].text)'"
+        Assert ($gates[$i].text -ceq "TargetGate $($i + 1) $($script:RunTypes[$i]) $($script:RunIds[$i])" -and $gates[$i].extra -eq 0) "gate $($i + 1) was '$($gates[$i].text)'"
         Assert ($gates[$i].target -is [Collections.IDictionary] -and (Get-VLiteS8SortedKeys $gates[$i].target) -ceq 'id,index,type') "gate $($i + 1) got $(ConvertTo-VLiteS8Canonical $gates[$i].target)"
-        Assert ($fake.Calls[$at + 1].text -ceq "ArmCreation $($script:TargetIds[$i])") "gate $($i + 1) is not just before its target's first call"
+        Assert ($fake.Calls[$at + 1].text -ceq "ArmCreation $($script:RunIds[$i])") "gate $($i + 1) is not just before its target's first call"
         if ($i -gt 0) { Assert ($fake.Calls[$at - 1].seam -ceq 'Persist') "gate $($i + 1) ran inside the previous target's probes" }
     }
 }
@@ -1461,12 +1559,12 @@ Case 'R2b seams preserve requests and exact answers, and pass the gate on' {
     Refuses { New-VLiteS8SafetyProbeSeams -Transport $transport -TargetGate $gate } 'seams' 'missing Persist'
     Refuses { New-VLiteS8SafetyProbeSeams -Transport $transport -Persist $persist } 'seams' 'missing TargetGate'
 }
-Case 'R2b runner orders every target and both kinds' {
+Case 'R2b runner orders every target and both kinds, the grant last (call 4)' {
     $fake = New-RunnerFake
     $records = @(foreach ($record in (Invoke-Runner $fake)) { $record })
     Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14) 'runner did not run exactly fourteen probes'
     for ($i = 0; $i -lt 14; $i++) {
-        Assert ($records[$i].id -ceq $script:TargetIds[[int][Math]::Floor($i / 2)]) 'target order changed'
+        Assert ($records[$i].id -ceq $script:RunIds[[int][Math]::Floor($i / 2)]) "target order changed: record $i is for $($records[$i].id)"
         $kind = @('IfNoneMatch', 'IfMatch')[$i % 2]
         Assert ($records[$i].kind -ceq $kind -and $fake.Persisted[$i].kind -ceq $kind) 'kind/persistence order changed'
         Assert ($records[$i].beforeSha256 -ceq $fake.Persisted[$i].beforeSha256) 'runner returned a different record'
@@ -1487,6 +1585,29 @@ Case 'R2b runner: a 2xx stops the probing after its record (residual)' {
     $message = Get-Message { Invoke-Runner $fake }
     Assert ($message -ceq $script:Ignored) "a 2xx did not stop the probing: '$message'"
     Assert ($fake.Persisted.Count -eq 1 -and $fake.Persisted[0].outcome -ceq 'not honoured' -and (Get-Puts $fake).Count -eq 1) 'a PUT after the 2xx, or no record of it'
+}
+Case 'R2b runner: the grant goes last, so its 2xx stops the probing only after the app and the job (coordinator, call 4)' {
+    # Only the grant ignores its conditional, as a role assignment's identical re-PUT is the likeliest to.
+    $fake = New-RunnerFake
+    $grant = $script:FirstGrant.id
+    $fake.Seams.ArmProbePut = {
+        param($Id, $OperationId, $HeaderName, $HeaderValue)
+        $honour = -not [string]::Equals($Id, $grant, [StringComparison]::Ordinal)
+        $fake.HonourIfNoneMatch = $honour; $fake.HonourIfMatch = $honour
+        Invoke-FakePut $fake $Id $OperationId $HeaderName $HeaderValue @($args)
+    }.GetNewClosure()
+    $message = Get-Message { Invoke-Runner $fake }
+    Assert ($message -ceq $script:Ignored) "the grant's 2xx did not stop the probing: '$message'"
+    $expected = @(@(foreach ($id in $script:RunIds) { if ($id -cne $grant) { $id; $id } }) + @($grant))
+    $persisted = @($fake.Persisted | ForEach-Object { $_.id })
+    Assert (($persisted -join ' | ') -ceq ($expected -join ' | ')) "the records were for $($persisted -join ' | ')"
+    foreach ($type in @($script:App, $script:Job)) {
+        $probed = @($fake.Persisted | Where-Object { $_.type -ceq $type -and $_.outcome -ceq 'honoured' -and $_.status -eq 412 })
+        Assert ($probed.Count -eq 2) "$type was not probed both ways before the grant's stop"
+    }
+    $last = $fake.Persisted[$fake.Persisted.Count - 1]
+    Assert ($last.id -ceq $grant -and $last.kind -ceq 'IfNoneMatch' -and $last.status -eq 200 -and $last.outcome -ceq 'answer') "the grant's record was $(ConvertTo-VLiteS8Canonical $last)"
+    Assert ((Get-Puts $fake).Count -eq 13) "$((Get-Puts $fake).Count) PUTs, not thirteen"
 }
 Case 'R2b runner propagates readback and persistence refusals' {
     $fake = New-RunnerFake
@@ -1701,7 +1822,7 @@ W11 @@ s8-safety-probes.ps1 @@ headerValue = $HeaderValue @@ headerValue = '*'
 W12 @@ s8-safety-probes.ps1 @@ operationId = $OperationId; headerName = $HeaderName @@ operationId = 'create-other'; headerName = $HeaderName
 W13 @@ s8-safety-probes.ps1 @@ errorCode = $answer.errorCode @@ errorCode = $null
 W14 @@ s8-safety-probes.ps1 @@ Persist = { param($Record) $null = & $Persist $Record } @@ Persist = { param($Record) & $Persist $Record }
-W15 @@ s8-safety-probes.ps1 @@ foreach ($target in (Get-VLiteS8SafetyProbeTargets $Plan $Ledger)) @@ foreach ($target in @((Get-VLiteS8SafetyProbeTargets $Plan $Ledger)[0]))
+W15 @@ s8-safety-probes.ps1 @@ $targets = Get-VLiteS8SafetyProbeTargets $Plan $Ledger @@ $targets = @((Get-VLiteS8SafetyProbeTargets $Plan $Ledger)[0])
 W16 @@ s8-safety-probes.ps1 @@ foreach ($kind in @('IfNoneMatch', 'IfMatch')) @@ foreach ($kind in @('IfMatch', 'IfNoneMatch'))
 W17 @@ s8-safety-probes.ps1 @@ $records.Add((Invoke-VLiteS8SafetyProbe $target $kind $Seams $Eligibility)) @@ try { $records.Add((Invoke-VLiteS8SafetyProbe $target $kind $Seams $Eligibility)) } catch { }
 W19 @@ s8-safety-probes.ps1 @@ action = 'ReadRaw'; method = 'GET'; path = $Path @@ action = 'ReadRaw'; method = 'GET'; path = 'wrong-path'
@@ -1761,7 +1882,7 @@ E09 @@ s8-safety-probes.ps1 @@ $state.claimed = $true @@ $null = $state
 E10 @@ s8-safety-probes.ps1 @@ } finally { Revoke-VLiteS8ProbeEligibility $Eligibility } @@ } finally { }
 E11 @@ s8-safety-probes.ps1 @@ -not [string]::Equals([string]$Eligibility['runId'], [string]$Plan.runId, [StringComparison]::Ordinal) -or @@ $false -or
 E12 @@ s8-safety-probes.ps1 @@ -not [string]::Equals([string]$Eligibility['planSha256'], [string]$Plan.planSha256, [StringComparison]::Ordinal)) { @@ $false) {
-E13 @@ s8-safety-probes.ps1 @@ if ($null -eq (Get-VLiteS8ProbeEligibilityState $Eligibility)) { throw 's8_probe_refused: eligibility' } @@ <nothing>
+E13 @@ s8-safety-probes.ps1 @@ if ($null -eq $claim -or -not $claim.claimed) { throw 's8_probe_refused: eligibility' } @@ <nothing>
 E14 @@ s8-safety-probes.ps1 @@ if ($null -eq (Get-VLiteS8ProbeEligibilityState -Eligibility $Eligibility)) { throw 's8_probe_refused: eligibility' } @@ <nothing>
 E15 @@ s8-safety-probes.ps1 @@ try { $random.GetBytes($bytes) } finally { $random.Dispose() } @@ try { $null = $bytes } finally { $random.Dispose() }
 E16 @@ s8-safety-probes.ps1 @@ $script:VLiteS8ProbeEligibilities[$nonce] = @{ binding = ($Plan.runId + '|' + $Plan.planSha256 + '|' + $stop); claimed = $false } @@ <nothing>
@@ -1775,6 +1896,21 @@ G13 @@ s8-safety-probes.ps1 @@ $null -eq $Persist -or $null -eq $TargetGate) @@ 
 G14 @@ s8-safety-probes.ps1 @@ TargetGate = { param($Target) $null = & $TargetGate $Target }.GetNewClosure() @@ TargetGate = { param($Target) }.GetNewClosure()
 G15 @@ s8-safety-probes.ps1 @@ $null = & $Seams.TargetGate ( @@ & $Seams.TargetGate (
 G16 @@ s8-safety-probes.ps1 @@             $index++ @@             $null = $index
+Q01 @@ s8-safety-probes.ps1 @@ foreach ($target in $ordered) { @@ foreach ($target in $targets) {
+Q02 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeLast = 'Microsoft.Authorization/roleAssignments' @@ $script:VLiteS8SafetyProbeLast = 'Microsoft.App/jobs'
+Q03 @@ s8-safety-probes.ps1 @@ @(foreach ($target in $targets) { if ([string]::Equals($target.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal)) { $target } }) @@ @()
+N01 @@ s8-safety-probes.ps1 @@ } catch { Revoke-VLiteS8ProbeEligibility $Eligibility; throw } @@ } catch { throw }
+N02 @@ s8-safety-probes.ps1 @@ } catch { Revoke-VLiteS8ProbeEligibility $Eligibility; throw } @@ } catch { Revoke-VLiteS8ProbeEligibility $Eligibility }
+N03 @@ s8-safety-probes.ps1 @@ if ($null -eq $claim -or -not $claim.claimed) { @@ if ($null -eq $claim) {
+N04 @@ s8-safety-probes.ps1 @@ if ($null -eq $Target.createdAt -and $null -ne $State.systemData) { @@ if ($false) {
+N05 @@ s8-safety-probes.ps1 @@ if ($null -eq $Target.createdAt -and $null -ne $State.systemData) { @@ if ($null -ne $State.systemData) {
+N06 @@ s8-safety-probes.ps1 @@ try { $modified = ConvertTo-VLiteS8OwnershipTime $data['lastModifiedAt'] } catch { return $false } @@ $modified = $State.createdAt
+N07 @@ s8-safety-probes.ps1 @@ if (-not [string]::Equals($State.createdAt, $modified, [StringComparison]::Ordinal)) { return $false } @@ <nothing>
+N08 @@ s8-safety-probes.ps1 @@ foreach ($pair in @(@('createdBy', 'lastModifiedBy'), @('createdByType', 'lastModifiedByType'))) { @@ foreach ($pair in @(,@('createdByType', 'lastModifiedByType'))) {
+N09 @@ s8-safety-probes.ps1 @@ foreach ($pair in @(@('createdBy', 'lastModifiedBy'), @('createdByType', 'lastModifiedByType'))) { @@ foreach ($pair in @(,@('createdBy', 'lastModifiedBy'))) {
+N10 @@ s8-safety-probes.ps1 @@ if ($data[$pair[0]] -isnot [string] -or $data[$pair[1]] -isnot [string] -or @@ if (
+N11 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($data[$pair[0]], $data[$pair[1]], [StringComparison]::Ordinal)) { return $false } @@ -not [string]::Equals($data[$pair[0]], $data[$pair[1]], [StringComparison]::OrdinalIgnoreCase)) { return $false }
+N12 @@ s8-safety-probes.ps1 @@ $state.systemData = $document[$key] @@ $null = $document[$key]
 '@
     $changes = @(foreach ($line in ($table -split "`r?`n")) { if ($line.Trim()) { ,($line -split ' @@ ') } })
     foreach ($change in $changes) { if ($change.Count -ne 4) { throw "Malformed mutant line: $($change -join ' @@ ')" } }

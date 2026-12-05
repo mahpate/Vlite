@@ -388,10 +388,12 @@ live-safety fixes" below records it.
   (`s8_probe_refused: creation`) before anything is read.
 - Probe (`Invoke-VLiteS8SafetyProbe`): the exact GET before (with an app's revisions or a job's
   executions) must show the target's own resource as cleanup would judge it: its markers, its
-  ledgered `systemData.createdAt`, every expected tag (the name without case, the value exact),
-  an identity's principal and client, a grant's principal (exact), role and scope (without
-  case). Otherwise nothing is sent (`s8_probe_refused: readback`). The probe checks the
-  eligibility before any call and again just before its PUT: one PUT with `If-None-Match: *`
+  ledgered `systemData.createdAt` (with none ledgered, any `systemData` must prove a genuine
+  create: N2, below), every expected tag (the name without case, the value exact), an
+  identity's principal and client, a grant's principal (exact), role and scope (without case).
+  Otherwise nothing is sent (`s8_probe_refused: readback`). The probe runs only under the
+  eligibility its runner claimed, checks it before any call and again just before its PUT, and
+  from the PUT on spends it on any exception (N1): one PUT with `If-None-Match: *`
   (kind `IfNoneMatch`) or `If-Match: "vlite-s8-probe-mismatch"` (kind `IfMatch`), then the same
   reads after it. The two readbacks compare in canonical JSON without `systemData` and `etag`,
   and by `systemData.createdAt`; an app's also by `latestRevisionName` and its revision count, a
@@ -430,7 +432,8 @@ group.
 `ProbePut` takes an ID, an operation ID and a header, and no bytes. It admits only an exact
 owned target of the seven probe types, never an original or driver step job, one of the two
 exact conditional header/value pairs, and an ID whose `CreateExact` this transport saw confirmed
-in this process (present and settled; a job's only with the outcome `Succeeded`), naming that
+in this process (present and settled; a job's only with the outcome `Succeeded` and a readback
+that settled present, the F1 note below), naming that
 creation's operation. It sends that creation's body, the same string again, at the pinned API
 version. The transport keeps the body in memory only, never writes, logs or hashes it (an app's
 or job's body carries secret values), and forgets it once a `DeleteExact` of the ID is
@@ -448,16 +451,22 @@ the eligibility is this process's, unclaimed and bound to the plan's run and has
 (`s8_probe_refused: eligibility`), and unless the seams have a target gate
 (`s8_probe_refused: seams`). It claims the eligibility, so nothing else runs under it, and spends
 it when it returns, whatever happens; `Revoke-VLiteS8ProbeEligibility` withdraws one the caller
-won't use. It selects all seven targets in the table's order. Before each target's first call it
-calls `TargetGate` with `[ordered]@{ index; type; id }` (the index from 1), the rehearsal's step
-gate (lane 1, L1-F6), ignoring its output; a throw stops the probes there, passed on as it was,
-with nothing more sent or written. Then it runs `IfNoneMatch` then `IfMatch` on the target and
-returns the records in that order. The caller's create-only `Persist` writes each record in its
+won't use. It selects all seven targets and probes them in the table's order, but the role
+assignment last (`$script:VLiteS8SafetyProbeLast`, the coordinator's ruling on call 4): the
+registry, identity, account, container, app, job, then the grant. Before each target's first
+call it calls `TargetGate` with `[ordered]@{ index; type; id }` (the index from 1, in that
+order), the rehearsal's step gate (lane 1, L1-F6), ignoring its output; a throw stops the probes
+there, passed on as it was, with nothing more sent or written. Then it runs `IfNoneMatch` then
+`IfMatch` on the target and returns the records in that order. The caller's create-only `Persist` writes each record in its
 private evidence directory. Any stop, refusal or persistence failure ends the runner without a
-later probe; pre-read and target refusals send no PUT and write no record.
+later probe; pre-read and target refusals send no PUT and write no record. A single probe
+(`Invoke-VLiteS8SafetyProbe`) refuses, before any call, an eligibility its runner hasn't claimed,
+and from its PUT on any exception spends the eligibility before it propagates, so no PUT follows a
+stop even in a caller of its own that catches it (N1).
 
 `-Mode Plan` lists each probe's requests in its `rehearsal=` list (R2c, [`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)),
-on the same targets: `Get-VLiteS8SafetyProbePlanTargets` applies this choice at plan time. The imported registry has no
+on the same targets, in the run order (the grant last): `Get-VLiteS8SafetyProbePlanTargets` applies this choice at plan
+time. The imported registry has no
 requests there, since the run never sends it any. Each PUT names its body as the target's creation and that creation's
 operation (a job's may be a retry's, as the ledger shows), and each is followed by the operation polls a 2xx would
 start. The qualify suite runs the probes on a phase-2 run's resources and checks that they send exactly the listed
@@ -474,8 +483,9 @@ Residuals.
   runner side). A direct call still needs the creation binding, so it can only send a creation's
   own bytes again, to that creation's ID, from the process that created it.
 - The registry is never probed: its two `honours` cells read `rehearsal: inconclusive (not sent)`.
-- Any 2xx stops the probing, in the table's order: a role assignment that ignores its
-  conditional leaves the apps' and the job's `honours` cells `unverified (offline)`.
+- Any 2xx stops the probing. The role assignment, the likeliest to answer one, runs last, so its
+  2xx leaves no other row unprobed; a 2xx from an earlier target still leaves the targets after
+  it `unverified (offline)`.
 
 ### R2b live-safety fixes (review df86af61, batch 72)
 
@@ -498,7 +508,8 @@ step 7 of `dd009-s8-rehearsal.md`; and W1a (`s8-producer-policy.json`), regenera
 | Residual (coordinator): a 2xx means the conditional was ignored | any 2xx ends the probing after its record; an operation it names is waited out with GETs only first, and recorded |
 | L1-F6 (lane 1): one step gate per probe target | `TargetGate`, before each target's first call |
 
-Judgment calls, for the coordinator to confirm or overrule:
+Judgment calls. The coordinator confirmed each of these but the fourth, which it overruled, and
+accepted both residuals as recorded:
 - The imported registry is not probed. Phase 1 created it in another process, so its bytes are
   not here, and the brief allowed skipping it as inconclusive. Regenerating them from phase 1's
   plan was the other option; it would need a second body builder for one row.
@@ -507,8 +518,10 @@ Judgment calls, for the coordinator to confirm or overrule:
 - When several stops apply, the order is effect, the PUT's exception, unknown, ignored. A PUT
   exception with an observed effect is recorded `not honoured with effect`, with its message and
   an unknown outcome, and stops as an effect.
-- Any 2xx stops the probing, in the table's order, so a role assignment's 2xx ends it before the
-  apps and the job. Changing the order needs a ruling.
+- Any 2xx stops the probing. It was proposed in the table's order, and overruled: the runner
+  probes the role assignment last. Its identical re-PUT is the likeliest to answer 2xx, and in
+  table order that stop would leave the app's and the job's `honours` cells unverified every time
+  ("Run order", below).
 - `TargetGate` has no default. Its throw spends the eligibility, and the gated target has no
   record. The registry is gated too.
 - The eligibility lives in this process's memory, so a restarted process needs a new one, at a
@@ -545,12 +558,13 @@ empty `Revoke-VLiteS8ProbeEligibility`.
 #### Green
 
 From the checkout, with `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, all
-exit 0. The checks at `41d89c72` are in brackets.
+exit 0, on the final tree: the run order and the review fixes below included. The checks at
+`41d89c72` are in brackets.
 
 | Suite | pwsh 7 | Windows PowerShell 5.1 |
 |---|---|---|
-| `s8-safety-probes.test.ps1` | 3740 checks, 45 cases [2066, 32] | 3740 checks, 45 cases |
-| `s8-arm-transport.test.ps1` | 993 [911] | 993 |
+| `s8-safety-probes.test.ps1` | 3753 checks, 50 cases [2066, 32] | 3753 checks, 50 cases |
+| `s8-arm-transport.test.ps1` | 997 [911] | 997 |
 | `s8-ordinal.test.ps1` | 67 [67] | 67 |
 | `s8-rehearsal.test.ps1` | 153 [153] | 153 |
 | `s8-producer-policy.test.ps1` | 271 [271] | 271 |
@@ -563,17 +577,19 @@ six lanes with `-MutantIds`), on both shells; each transport mutant ran in memor
 (`s8-arm-transport.test.ps1 -Mutants`). Both comment-only controls survived, and both harnesses
 found the checkout unchanged.
 
-Probe suite: 173 mutants and the control. On pwsh the first pass killed 169. Four survived (C06,
-G07, E10 and O13), each a guard no case exercised; E10 showed that nothing pinned a spent
-eligibility refusing a single probe. Four test-only additions kill them (marked below), and those
-four and the control then ran again on the final suite. On Windows PowerShell 5.1 the whole table
-ran on the final suite. All 173 were killed on both shells, each by the same case. The table lost
+Probe suite: 188 mutants and the control. At `ca5e4277` the table had 173. On pwsh the first pass
+killed 169. Four survived (C06, G07, E10 and O13), each a guard no case exercised; E10 showed that
+nothing pinned a spent eligibility refusing a single probe. Four test-only additions kill them
+(marked below), and those four and the control then ran again on that suite. On Windows
+PowerShell 5.1 the whole table ran on that suite. All 173 were killed on both shells, each by the
+same case. The run order and the review fixes below added Q01-Q03 and N01-N12, and re-anchored
+E13 and W15; the whole table then ran again on both shells: all 188 killed, each by the same case on both shells. The table lost
 the mutants of code this fix removed: the readback body builder's (B01-B08, B14, B15 and P46), the
 record's probe body hash (P39) and the prefix-retention rethrow (W18). P07 is now equivalent
 (below).
 
-Transport: 60 mutants and the control, all killed on both shells. B01-B09, C01-C04 and W01-W06
-are new; P03, P18, P19, P23 and P24 are re-anchored on the creation's body; P13-P16, the
+Transport: 61 mutants and the control, all killed on both shells, each by the same case.
+B01-B10, C01-C04 and W01-W06 are new (B10 for the F1 note below, which re-anchored B02); P03, P18, P19, P23 and P24 are re-anchored on the creation's body; P13-P16, the
 caller-bytes checks, went with that code. After this document's last edit before the commit, D01
 and D02 (which alter the safety table above) and the control ran again on both shells: both
 killed, the control survived.
@@ -590,6 +606,7 @@ The fix's own mutants, each killed on both shells by the case named:
 | Transport B06, B07 | ignore the creation's operation, or a non-text one | F1: only the creation's own operation; another, none, a non-text one or caller bytes refuse, unsent |
 | Transport B08 | take the caller's `bodyBytes` again | F1: a raw ProbePut… |
 | Transport B09 | answer some other creation for an unknown ID | F1: a failed job create… (a deleted resource is still a creation) |
+| Transport B10 | keep a `Succeeded` job's creation though its readback settled absent | F1 note: a job create whose operation Succeeded but whose readback settled Absent holds no creation |
 | Transport C01 | `ProbeCreation` answers the whole creation, its body included | F2: ProbeCreation answers each creation's markers, never its bytes, nothing for an ID never created, and sends nothing |
 | Transport C02, C03 | `ProbeCreation` without its request-shape or target check | the same |
 | Transport C04 | the local request needs a method | F1: a failed job create… (`s8_probe_refused: method`) |
@@ -620,15 +637,98 @@ The fix's own mutants, each killed on both shells by the case named:
 | E06, E07, E11, E12 | ignore the binding, the shape, the run ID or the plan hash | eligibility: the runner refuses before any call without this run's live, unclaimed one (F4) |
 | E08, E09 | ignore the claim; never claim | eligibility: single use… |
 | E10 | never spend the eligibility when the runner returns | the same, after adding a single probe under the spent eligibility |
-| E13, E15 | the single probe's first check skipped; an all-zero nonce, which a forged one matches | probe: refuses a kind, target, seams or eligibility that are not one, before any call |
+| E13, E15 | the single probe's first check (its claim check since N1) skipped; an all-zero nonce, which a forged one matches | probe: refuses a kind, target, seams or eligibility that are not one, before any call |
 | E14 | the single probe's check before its PUT skipped | eligibility: every probe checks it again just before its PUT (F4) |
 | P13 | the effect stop before the record is written | probe: no answer is inconclusive… |
 | P38 | no seam checks in the single probe | probe: refuses a kind, target, seams or eligibility… |
 | R16 | two records of one type and kind | table: refuses a ledger record or probe record that is not one |
 | W17 | the runner swallows a probe's exception | probe: any PUT exception, whatever it says, is recorded with an unknown outcome and passed on as it is (F3) |
+| Q01 | the runner in the table's order | runner: the target gate runs before each target's first call, in the run order: the table's, the grant last (L1-F6, call 4) |
+| Q02 | the job last instead of the grant | runner: the target gate runs before each target's first call, in the run order: the table's, the grant last (L1-F6, call 4) |
+| Q03 | the grant never probed | eligibility: the runner refuses before any call without this run's live, unclaimed one (F4) |
+| N01 | the single probe keeps its eligibility after an exception that follows its PUT | eligibility: any exception after a single probe's PUT spends its eligibility first; a return or an earlier refusal leaves it (N1) |
+| N02 | the single probe swallows an exception that follows its PUT | probe: a 2xx that changed nothing beyond systemData and etag is not honoured: the record, then the stop (residual) |
+| N03 | the single probe takes an eligibility its runner hasn't claimed | eligibility: a single probe refuses one its runner hasn't claimed, before any call (N1) |
+| N04 | no genuine-create check of a markers-only readback's `systemData` | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N05 | the genuine-create check with `createdAt` ledgered too | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N06 | `lastModifiedAt` not read | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N07 | `createdAt` not compared with `lastModifiedAt` | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N08 | the creator not compared | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N09 | the creator's type not compared | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N10 | a creator or type that is no text compared | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N11 | the creator compared without case | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
+| N12 | the readback's `systemData` not kept | probe: with no createdAt in the ledger, a readback's systemData must prove a genuine create, as cleanup requires (N2) |
 
 Equivalent, so not in the table: initialising the probe's answer to a fake one (P07), since only
 a PUT without an exception reads it; target selection's check that a planned resource's ledgered
 expected tags are a dictionary, which `Assert-VLiteS8LedgerRecord` already requires; and, in the
 transport, requiring a method field on `ProbeCreation`, since a missing method compares equal to
 the empty one (replaced by a polarity mutant, C04).
+
+#### Run order (the coordinator's ruling on call 4)
+
+The coordinator kept "any 2xx stops" and overruled table order: the runner probes the role
+assignment last, and every other target in the table's order. The rendered table keeps its row
+order; only the execution order changed. `$script:VLiteS8SafetyProbeLast` names the type, and
+`Invoke-VLiteS8SafetyProbes` runs the other targets first.
+
+- Red first, the new tests against `ca5e4277`'s module, identical on both shells:
+  `3 of 46 cases failed (3714 checks passed)`. The new case, a fake whose grant alone ignores its
+  conditional and answers 200, stopped after nine records: the registry, identity, account and
+  container (two each), then the grant; the app and the job were never probed. The gate-order
+  case failed at gate 5 (`TargetGate 5 Microsoft.Authorization/roleAssignments …`) and the
+  record-order case at record 8 (the grant).
+- Green on both shells then: 3746 checks, 46 cases; the final counts are in "Green", above. W1a
+  was regenerated with `-WritePolicy`.
+- Mutants: Q01-Q03 (in the table above), killed on both shells. W15, the runner probing only
+  its first target, is re-anchored on the new target list.
+
+#### Review of `ca5e4277`: N1, N2 and the F1 note
+
+The coordinator's early review of `ca5e4277` (a local code-review agent, offline, both shells)
+found F1, F2, F3, F5 and the residual fixed: no path PUTs a protected resource, or anything this
+process didn't create. It found F4 and L1-F6 partial, through N1 below and the CI child's N3 (the
+rehearsal's default probe seam passes no eligibility or gate, in their batch-72 wiring). This
+commit fixes N1, N2 and the F1 note, with the run order.
+
+| Finding | Fix |
+|---|---|
+| N1, LOW: `Invoke-VLiteS8SafetyProbe` took any issued eligibility, claimed or not, and never spent it: a caller of its own that caught each stop kept PUTting | the single probe refuses, before any call, an eligibility its runner hasn't claimed; from its PUT on, any exception (a pinned stop, the PUT's own, a failed readback after or record) spends the eligibility before it propagates |
+| N2, LOW, latent: with no `createdAt` ledgered (ownership proved by markers only), a readback whose `systemData` cleanup refuses as a foreign update passed the probe's ownership check | cleanup's genuine-create check (`Resolve-VLiteS8Operation`, QDW :2172-2181): `createdAt` equal to `lastModifiedAt`, and the creator and its type equal to the last modifier and its type |
+| F1 note, LOW: a job whose create operation ended `Succeeded` but whose readback settled absent kept its creation, so a direct `ProbePut` could target that absent ID | `CreateExact` keeps a job's creation only when its outcome is `Succeeded` and its readback settled present |
+
+Judgment calls:
+- N1: a refusal before the PUT (the creation, the readback before, or the eligibility checked
+  again) leaves the eligibility, as the review asked: nothing was sent, and the runner stops on
+  the refusal and spends it anyway. Only the runner claims; there is no claim function.
+- N2: the probe is at least as strict as cleanup, never less. Cleanup compares the creator and
+  its type with `-cne`; the probe requires text on both sides and compares them ordinally, so a
+  value cleanup might accept by conversion (a number) refuses the probe, never the reverse. With
+  `createdAt` ledgered, only it is compared, as before.
+- The test helper `New-Probe` claims each single probe's eligibility, as its runner does.
+
+Red first, the new cases against the modules before these fixes (`ca5e4277` with the run order),
+identical on both shells:
+- `s8-arm-transport.test.ps1 -ProbeOnly`, exit 1: `probe binding: 1 of 7 failed: F1 note: a job
+  create whose operation Succeeded but whose readback settled Absent holds no creation : a job
+  that reads absent is a creation`. Its precondition held: the create read `Absent` with the
+  outcome `Succeeded`.
+- `s8-safety-probes.test.ps1`, exit 1: `4 of 50 cases failed (3750 checks passed)`.
+  - N2: each of the eleven markers-only variants (modified later, by another, by its creator in
+    capitals, or by another kind of principal; no creator, a creator that is no text, no last
+    modifier, no creator type, no last modifier type, no last modification time, or one that is
+    no time) was sent: `'', 1 PUTs`.
+  - N1, an unclaimed eligibility: `expected s8_probe_refused: eligibility, got ''`.
+  - N1, each of the five exceptions after a PUT (the effect, unknown and ignored stops, the PUT's
+    own exception, a record that could not be written): `the eligibility outlived it`, and the
+    next probe was sent.
+  - N1, the review's loop over every target and kind under one eligibility, every PUT answered
+    2xx: `a caller's own loop sent 12 PUTs under one eligibility`; fixed, it sends one.
+  The controls in those cases passed before the fixes, so they are no failing-first evidence: a
+  probe that returns, or refuses before its PUT, keeps its eligibility; genuine creates, and every
+  variant with `createdAt` ledgered, are sent.
+
+Green is in "Green", above. W1a was regenerated with `-WritePolicy` only: exactly the two modules'
+blobs changed (`s8-safety-probes.ps1` 478e78aa to f466c964, `s8-arm-transport.ps1` 4bfe37d6 to
+90efe738). N01-N12 and B10 are new mutants, and E13 and B02 are re-anchored; each is killed on
+both shells by the case named in the tables above.
