@@ -168,9 +168,9 @@ class Policy(unittest.TestCase):
 
     def test_rust_caches_are_isolated_and_fork_writes_disabled(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(text.count("Swatinem/rust-cache@"), 9)
+        self.assertEqual(text.count("Swatinem/rust-cache@"), 11)
         # Pull requests never write a cache; the sharded Windows job lets only its first bucket write.
-        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 8)
+        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 10)
         self.assertEqual(
             text.count("save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 1 }}"), 1
         )
@@ -532,7 +532,7 @@ class Policy(unittest.TestCase):
         # One cargo invocation per target, and one for the named lib tests: never retried or excused, and a
         # target's pass needs a nonzero count.
         self.assertIn('env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \\\n'
-                      '              -- --ignored --test-threads=1 2>&1 | tee "$log"\n'
+                      '              -- --ignored --test-threads=1 2>"$logs/$target.stderr" | tee "$log"\n'
                       "            code=${PIPESTATUS[0]}\n", run)
         self.assertEqual(run.count("cargo test"), 2)
         self.assertEqual(run.count("set +e"), 1)
@@ -555,7 +555,9 @@ class Policy(unittest.TestCase):
         self.assertLess(sanitize.index("sed -i -E"), sanitize.index(verify))
         self.assertNotIn('find "$logs"', sanitize, "the raw logs are copied, never edited")
         # A failed sanitizer withholds the upload, and only the sanitized copy is ever uploaded.
-        upload = steps["uses: actions/upload-artifact@v4"]
+        uploads = [step for step in job.split("\n      - ")[1:] if step.startswith("uses: actions/upload-artifact@v4")]
+        self.assertEqual(len(uploads), 2)
+        upload = next(step for step in uploads if "\n        if: failure()" in step)
         self.assertIn("        if: failure() && steps.sanitize.outcome == 'success'\n", upload)
         self.assertIn("path: ${{ runner.temp }}/ha-azurite-artifact\n", upload)
         self.assertNotIn("path: ${{ runner.temp }}/ha-azurite-logs\n", job)
@@ -579,7 +581,7 @@ class Policy(unittest.TestCase):
         # One run of every named test, by its exact path, after the targets, so a failing target never skips it;
         # only that cargo process learns the containers.
         self.assertIn('env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \\\n'
-                      '                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>&1 | tee "$log"\n'
+                      '                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>"$logs/lib.stderr" | tee "$log"\n'
                       "              code=${PIPESTATUS[0]}\n", run)
         self.assertEqual(run.count("--lib"), 1)
         self.assertLess(run.index('--test "$target"'), run.index("--lib"))
@@ -596,6 +598,95 @@ class Policy(unittest.TestCase):
         self.assertIn('if [ "$code" -eq 0 ] && [ "${passed:-0}" -eq "${#lib_tests[@]}" ] && [ "$cleaned" = true ];'
                       ' then\n', run)
         self.assertIn('log="$logs/lib.log"\n', run)
+
+    def test_azurite_hashes_each_section_and_retains_its_s7_result_only_on_success(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = text.split("\n  ha-azurite:\n", 1)[1].split("\n  wasm:\n", 1)[0]
+        steps = job.split("\n      - ")[1:]
+        names = [step.split("\n", 1)[0] for step in steps]
+        helper = "python3 deploy/azure-container-apps/ha/s8-required-cases.py"
+        run_name = "name: Run every Azurite target and named lib test against Azurite 3.38.0, then fail if any failed"
+        run = steps[names.index(run_name)]
+        # Each section's last line is its executable's hash (W2's frozen line), printed by the helper alone from
+        # cargo's stderr, which names the executable; the target's stderr then follows in a group of its own.
+        self.assertEqual(run.count("--tested-executable"), 2)
+        self.assertIn('            code=${PIPESTATUS[0]}\n            # The executable\'s hash, inside the target\'s section, '
+                      'where W2\'s producer reads it. Cargo names the\n            # executable on its stderr.\n'
+                      f'            {helper} --tested-executable "$target" --log "$logs/$target.stderr"\n'
+                      '            echo "::endgroup::"\n'
+                      '            print_stderr "$target" "$logs/$target.stderr"\n', run)
+        self.assertIn('              python3 "$root/container.py" delete "$name" || cleaned=false\n            done\n'
+                      f'            {helper} --tested-executable lib --log "$logs/lib.stderr"\n'
+                      '            echo "::endgroup::"\n'
+                      '            print_stderr "lib (${#lib_tests[@]} named tests)" "$logs/lib.stderr"\n', run)
+        # Two sections, and print_stderr's own group.
+        self.assertEqual(run.count('echo "::endgroup::"'), 3)
+        # Libtest's stdout never shares a pipe with stderr: with --test-threads=1 a test's stderr would land inside
+        # `test <case> ... ` before its `ok` (5 of S7's 117 required cases in batch 55's log). Stderr is printed
+        # with workflow commands stopped, under a fresh token, so it can neither split nor forge a section.
+        self.assertNotIn("2>&1 | tee", run)
+        self.assertEqual(run.count('2>"$logs/'), 2)
+        self.assertIn("          print_stderr() {\n            local token\n"
+                      "            token=\"$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')\"\n"
+                      '            echo "::group::$1 (stderr)"\n            echo "::stop-commands::$token"\n'
+                      "            sed -e '$a\\' \"$2\"\n            echo \"::$token::\"\n            echo \"::endgroup::\"\n"
+                      "          }\n", run)
+        self.assertLess(run.index("          print_stderr() {\n"), run.index("          for target in"))
+        self.assertEqual(run.count("print_stderr "), 2)
+        # After a successful run, and before the failure-only sanitizer: the S7 record, then its upload.
+        record = "name: Record the S7 targets' outcomes and tested executables"
+        index = names.index(record)
+        self.assertEqual(names[index - 1], run_name)
+        self.assertEqual(steps[index].rstrip("\n"),
+                         f"{record}\n        if: success()\n        run: {helper} --kind s7 --logs "
+                         '"$RUNNER_TEMP/ha-azurite-logs" --summary "$RUNNER_TEMP/ha-azurite-result.json"')
+        upload = steps[index + 1]
+        self.assertTrue(upload.startswith("uses: actions/upload-artifact@v4\n        if: success()\n"), upload)
+        self.assertIn("          name: ha-azurite-result\n", upload)
+        self.assertIn("          path: ${{ runner.temp }}/ha-azurite-result.json\n", upload)
+        self.assertTrue(upload.endswith("\n          if-no-files-found: error"), upload)
+        self.assertEqual(names[index + 2], "name: Sanitize the Azurite and test logs")
+        self.assertEqual(job.count(f"{helper} --kind"), 1)
+
+    def test_each_prerequisite_kind_runs_its_w1b_cases_in_the_job_w1b_names(self):
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        jobs = text.split("\njobs:\n", 1)[1]
+        names = re.findall(r"^  ([a-z0-9-]+):$", jobs, re.M)
+        w1b = json.loads((ROOT / "src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json").read_bytes())
+        ready = [entry for entry in w1b["capabilities"]
+                 if entry["required_cases"] != [{"case": "synthetic_placeholder", "target": "lib"}]]
+        self.assertEqual([entry["kind"] for entry in ready], ["s3-b2", "cr-s4-1"])
+        runner = "python deploy/azure-container-apps/ha/s8-required-cases.py"
+        self.assertEqual(text.count(runner), len(ready))
+        required = re.search(r"needs: \[(.*?)\]", text.split("\n  required:\n", 1)[1]).group(1).split(", ")
+        for entry in ready:
+            kind, name = entry["kind"], entry["job_name"]
+            with self.subTest(kind=kind):
+                self.assertEqual(names.count(name), 1)
+                self.assertIn(name, required)
+                job = re.split(r"\n  [a-z0-9-]+:\n", jobs.split(f"\n  {name}:\n", 1)[1], maxsplit=1)[0]
+                job = job.split("\n\n", 1)[0]  # not the next job's leading comment
+                # Ordinary full-matrix routing, on Linux, and the job's name is W1b's: no `name:` replaces it.
+                self.assertTrue(job.startswith("    needs: changes\n    if: needs.changes.outputs.full == 'true'\n"
+                                               "    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n"), job[:200])
+                self.assertNotRegex(job, r"\n    name:")
+                steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
+                cache = steps["uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2"]
+                self.assertIn("          shared-key: ha-prerequisites\n", cache)
+                self.assertTrue(steps["uses: actions/setup-python@v6"].endswith('\n          python-version: "3.11"'))
+                summary = f"$RUNNER_TEMP/{name}-result.json"
+                self.assertEqual(steps[f"name: Run the {kind} required cases that W1b names"].rstrip("\n"),
+                                 f"name: Run the {kind} required cases that W1b names\n"
+                                 f'        run: {runner} --kind {kind} --summary "{summary}"')
+                # Libtest by exact path through the runner only: no Nextest and no other cargo test here.
+                self.assertNotIn("nextest", job)
+                self.assertNotIn("cargo ", job)
+                # Only a successful run is retained, and it must have written its summary.
+                upload = steps["uses: actions/upload-artifact@v4"]
+                self.assertIn("        if: success()\n", upload)
+                self.assertIn(f"          name: {name}-result\n", upload)
+                self.assertIn(f"          path: ${{{{ runner.temp }}}}/{name}-result.json\n", upload)
+                self.assertIn("          if-no-files-found: error", upload)
 
 
 class MutantsWorkflow(unittest.TestCase):

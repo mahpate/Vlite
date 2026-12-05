@@ -349,7 +349,7 @@ Test 'the real harness: its closure, its policy and decision 36(g)''s residuals'
     # Closure paths exact: adding a module to the harness is deliberate, and regenerates the policy. At HA the entry
     # does not load this module or the C4 evidence yet; the h-wiring slices add them and regenerate the policy.
     $closure = Get-VLiteS8ProducerClosure $script:VLiteS8Repo
-    $expected = Get-Paths @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-build.ps1', 's8-disposable-writer-evidence.ps1',
+    $expected = Get-Paths @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-build.ps1', 's8-capacity.ps1', 's8-disposable-writer-evidence.ps1',
         's8-driver-steps.ps1', 's8-image.ps1', 's8-plan-commands.ps1', 's8-scenarios.ps1', 's8-secrets.ps1')
     Assert (($closure -join ',') -ceq ($expected -join ',')) "the harness closure changed: $($closure -join ', ')"
     $policy = New-VLiteS8ProducerPolicy -BlobIds $script:FakeBlobs

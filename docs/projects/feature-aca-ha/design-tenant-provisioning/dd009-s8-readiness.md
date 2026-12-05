@@ -140,11 +140,14 @@ Phase 1 (`Invoke-VLiteS8ImagePhase`, `s8-image.ps1`) runs from its own manifest,
    - `git worktree add --detach <worktree> <candidateSha>`, with HEAD verified and the tree clean.
    - `az acr build --registry vhas8Racr --image vlite-s8:<candidateSha> --file Dockerfile --target api --platform linux/amd64 --timeout 14400 --no-logs --output json <worktree>`. It uses the production target with default build arguments, so the image's build stage runs its tests (decision 20(b)).
    - `az acr repository show` reads the digest. The run must have pushed exactly that image, and nothing else.
+   - A separate ACR run hashes `/usr/local/bin/vlite-server` against that digest, never the tag. Its successful status and single hash marker are required (below).
    - The worktree is then removed.
-5. **Receipt** `vlite.s8-image-receipt/2`. It records:
+5. **Receipt** `vlite.s8-image-receipt/3`. It records:
    - the run ID, candidate, registry ID, login server, repository, tag, digest and platform;
    - the Dockerfile and target, `buildArgs: []`, the build's run ID and time;
-   - the phase-1 plan hash, the registry's operation ID, body hash and tags, and the baseline file's SHA-256.
+   - the phase-1 plan hash, the registry's operation ID, body hash and tags, and the baseline file's SHA-256;
+   - `binary_sha256`, the lowercase SHA-256 of `/usr/local/bin/vlite-server`, and `binary_run_id`, the hash run's ACR ID (distinct from the build run).
+   The 21 fields use canonical JSON: ordinal key order, printable-ASCII strings of at most 4096 bytes, arrays and objects only. No BOM or trailing LF. Phase 2 accepts only these exact v3 bytes; v2 refuses.
 
 ### Phase 2: the deployment
 
@@ -297,18 +300,21 @@ Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the s
 
 ## 4. Offline suites
 
-The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the eight S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the eleven S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1` and `s8-driver-steps.ps1` | 2665 checks | 2665 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1` and `s8-capacity.ps1` | 2789 checks | 2789 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 597 checks | 597 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 571 checks | 571 checks |
-| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 534 checks | 534 checks |
+| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 538 checks | 538 checks |
 | `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 631 checks | 631 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 171 checks | 171 checks |
 | `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the create-only evidence publisher and reader (not yet wired), against a fake Blob service | 339 checks | 339 checks |
 | `s8-log-channel.test.ps1` | `s8-log-channel.ps1`: a driver step's output lines, the app witness rows and the Log Analytics preflight (not yet wired), against fake query and ARM APIs | 517 checks | 517 checks |
+| `s8-producer-policy.test.ps1` | `s8-producer-policy.ps1`: W1a, the producer policy at the product's path, and its closure (decision 41 ruling 3) | 149 checks | 149 checks |
+| `s8-acceptor-policy.test.ps1` | `s8-acceptor-policy.ps1`: W1b's draft, its required cases resolved in the source, and its jobs in `ci.yml` ([`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md)) | 66 checks | 66 checks |
+| `s8-github-capture.test.ps1` | `s8-github-capture.ps1`: the raw run, job and log that W2 retains (not yet wired), against a fake GitHub API ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) | 278 checks | 278 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
 | `measure-gateway`, `measure`, `qualification-protocol`, `route-inventory-collection`, `runtime-capability-help`, `secret-materialization`, `secret-observation`, `secret-projection-collection`, `secret-projection` | their scripts | each passes; none prints a count | not run by CI |
@@ -606,6 +612,16 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - headers that each take their full 60-second timeout add as much again, as they could before this change;
     - out of scope, and still unbounded once their headers arrive: `secret-observation.ps1` (`ReadAsStringAsync`) and `secret-projection-collection.ps1` (its own `Stream.Read` loop). Neither is an S8 sender;
   - a fresh worktree of the pushed head, which carries this commit: every HA PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass there too (27 runs).
+- **Evidence for W7a** (decision 41 W7, 2026-12-04), under the same conditions:
+  - change: phase 1's receipt is `vlite.s8-image-receipt/3` (section 1, "Phase 1: the image"). Its `binary_sha256` and `binary_run_id` come from a separate ACR run that hashes `/usr/local/bin/vlite-server` against the digest. Phase 2 reads the receipt's exact bytes and accepts only canonical v3, so v2, a BOM, a trailing LF, whitespace and reordered keys refuse. The golden receipt is `dd009-s8-image-receipt-vectors/receipt-v3.json`. W1a's closure holds `s8-image.ps1` and `s8-plan-commands.ps1`, so W1a is regenerated in the same commit;
+  - green, from the pool on both shells: `qualify-disposable-writer.test.ps1` passes 2789 checks, `s8-producer-policy.test.ps1` 149 and `s8-capacity.test.ps1` 631;
+  - red first, on both shells: the final suite fails at the golden assertion against the base's modules;
+  - mutants: M01-M10, each killed on both shells, and the comment-only control M00 survives;
+  - integrated here with the golden moved under `docs/`: `-W7Only` runs 27 checks, and W1a's suite passes 149, on pwsh;
+  - a fresh worktree of `dd02e345`: every HA PowerShell suite passes on pwsh with the counts in the table above, the ten suites CI then ran on 5.1 pass there too, and the suite's W7a mutant run (`-W7Mutants`, 38 checks) passes on both shells.
+- **Evidence for B-CI and T2** (decision 41 W2 and W3, 2026-12-04). The full records are in [`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md), "The required-case jobs (B-CI)" and "Executed evidence", and in [`dd009-s8-github-capture.md`](dd009-s8-github-capture.md), "Executed offline evidence (2026-12-04)":
+  - B-CI: `ha-s3-b2` and `ha-cr-s4-1` run each prerequisite kind's W1b cases by exact name through `s8-required-cases.py`, and `ha-azurite` hashes each section's tested executable and retains its S7 result only on success. Every required-case log keeps cargo's stderr off libtest's stdout: in batch 55's `ha-azurite` log, server event lines written to stderr split 5 of S7's 117 required case lines. The runner's 16 tests and `tests/ci_workflows.py` pass, mutants P01-P61 and C01-C25 are killed, and their comment-only controls survive. Real runs in WSL pass s3-b2's 32 cases and cr-s4-1's 21;
+  - T2: `s8-github-capture.test.ps1` passes 278 checks on both shells, all 21 of its mutants are killed on each shell, and the comment-only control survives.
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
@@ -924,7 +940,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   2. `az acr task logs --registry vhas8Racr --run-id <run ID> --subscription <S8 subscription>`.
   - The `api` target is based on `debian:bookworm-slim`, so `sh` and `sha256sum` are present. The step runs the production image unchanged (20(b)) and creates no resource.
   - The run must have succeeded, and its log must hold exactly one marker line with 64 lowercase hex characters. Anything else refuses.
-  - The image receipt (then version 3) records the run ID, the hash and the task file's SHA-256. `-Mode Plan` prints both commands, and `Assert-VLiteS8CommandScope` admits them for the run ACR only.
+  - The v3 image receipt records `binary_run_id` and `binary_sha256`. The task file is derived from the digest, so its hash adds nothing (decision 41 W7). `-Mode Plan` prints both commands, and `Assert-VLiteS8CommandScope` admits them for the run ACR and S8 subscription in the image phase only.
 - **The capacity probe** (Q2), a new phase-2 step:
   - **What it is.** S2 builds it in slice C2, as the pool slice C2a frozen in `dd009-s2-c2-split.md`: `vlite-server writer-image-probe --writer-image-root <dir>`, a top-level verb (S2's agent decision 1, confirmed by the coordinator's item 5 rulings; C2a `27fb9ac4`). It prints one compact JSON line, schema `vlite.writer-image-measurement/1`. Its `platform` has exactly the capacity file's four keys, so the generator copies them, and its `volume` has `measured` (`root` or `parent`) and statvfs's total and available bytes and inodes. It writes nothing and reads no authority or environment. An error goes to stderr as one `{"error":…}` line, with exit 1. The generator follows C2a's code for the exact command and fields.
     - It runs before any writer exists, so its measurement never includes a ledger. The ledger and its temporary copy are budgeted by H alone (the coordinator's F2b ruling: the measurement excludes the ledger).
