@@ -622,3 +622,8 @@ fn c4_refused(outcome: no_readers::Outcome) -> ApiError {
 #[cfg(test)]
 #[path = "suffix_world.rs"]
 pub(super) mod world;
+
+/// DD-009 E7 item 8 (D3): `production::run` end to end over the world.
+#[cfg(test)]
+#[path = "suffix_context_tests.rs"]
+mod tests;

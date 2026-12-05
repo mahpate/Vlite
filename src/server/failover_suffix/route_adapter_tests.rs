@@ -193,13 +193,28 @@ fn route_target_is_frozen_and_requires_current_authentic_plan_evidence() {
     planned.binding_generation += 1;
     assert!(adapter.target(lab.landed(), &startup, &planned).is_err());
     adapter.binding.as_mut().unwrap().plan_digest = Arc::new(|_| {
-        Err(ApiError::new(
+        Err(PortError::Refused(ApiError::new(
             axum::http::StatusCode::CONFLICT,
             "plan_changed",
             "current K3 evidence changed",
-        ))
+        )))
     });
     assert!(adapter.publish(&plan).is_err());
+    // Evidence the plan digest finds pending stays E5's Pending (section 16).
+    adapter.binding.as_mut().unwrap().plan_digest = Arc::new(|_| {
+        Err(PortError::Pending(contract::PendingReason {
+            category: "Changed".into(),
+            subject: "current K3 evidence changed".into(),
+        }))
+    });
+    assert!(matches!(
+        adapter.publish(&plan),
+        Err(PortError::Pending(reason)) if reason.category == "Changed"
+    ));
+    assert!(matches!(
+        adapter.read(&plan),
+        Err(PortError::Pending(reason)) if reason.category == "Changed"
+    ));
     assert_eq!(
         lab.objects().read().unwrap().1,
         version,

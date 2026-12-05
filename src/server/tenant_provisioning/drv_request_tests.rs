@@ -1148,7 +1148,10 @@ fn malformed_values_name_the_field_without_echoing_input() {
 }
 
 fn retained_artifact() -> (Memory, ArtifactRef, Vec<u8>) {
-    let bytes = b"{\"retained\":1}".to_vec();
+    retained_artifact_of(b"{\"retained\":1}".to_vec())
+}
+
+fn retained_artifact_of(bytes: Vec<u8>) -> (Memory, ArtifactRef, Vec<u8>) {
     let raw_sha256 = format!("{:x}", Sha256::digest(&bytes));
     let reference = ArtifactRef {
         name: format!("objects/{raw_sha256}"),
@@ -1162,6 +1165,31 @@ fn retained_artifact() -> (Memory, ArtifactRef, Vec<u8>) {
         (bytes.clone(), reference.retention_revision.clone()),
     );
     (store, reference, bytes)
+}
+
+/// P5 (the coordinator's ruling on PE's clamp): the reader's own `max`
+/// bounds it, not the request fields' 1 MiB. The S7 log's 64 MiB bound
+/// reads an artifact of 1 MiB + 1 with one bounded GET; at 1 MiB the same
+/// reference refuses before any read.
+#[test]
+fn artifact_reader_reads_up_to_its_own_bound() {
+    let (store, reference, bytes) = retained_artifact_of(vec![b'x'; 1_048_577]);
+    assert_eq!(
+        read_artifact(&store, "ev/", "log", &reference, 64 * 1_048_576).unwrap(),
+        bytes
+    );
+    assert_error(
+        read_artifact(&store, "ev/", "log", &reference, 1_048_576),
+        StatusCode::CONFLICT,
+        "drv_request_invalid",
+        "log",
+    );
+    let state = store.0.lock().unwrap();
+    assert_eq!(
+        state.gets,
+        [(format!("ev/{}", reference.name), reference.byte_length)]
+    );
+    assert_eq!(state.puts, 0);
 }
 
 #[test]

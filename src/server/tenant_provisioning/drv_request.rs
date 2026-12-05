@@ -174,7 +174,7 @@ fn tagged_form(digest: &TaggedDigest, domain: &str) -> bool {
 fn artifact_form(reference: &ArtifactRef, max: u64) -> bool {
     super::is_hex(&reference.raw_sha256, 64)
         && reference.name == format!("objects/{}", reference.raw_sha256)
-        && (1..=max.min(MAX_ARTIFACT_BYTES)).contains(&reference.byte_length)
+        && (1..=max).contains(&reference.byte_length)
         && reference.media_type == "application/json"
         && !reference.retention_revision.is_empty()
 }
