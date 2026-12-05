@@ -1855,3 +1855,7 @@ impl Operations {
 #[cfg(test)]
 #[path = "no_reader_sources_tests.rs"]
 mod tests;
+// DD-009 E7 item 9, BK-G3: lane B's approved-empty campaign, for the B+K
+// pair under E5 in the suffix tree, which cannot name the test fixture.
+#[cfg(test)]
+pub(in crate::server) use tests::bk_composition::SuffixComposition;

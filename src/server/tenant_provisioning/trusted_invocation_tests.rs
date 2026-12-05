@@ -30,8 +30,9 @@ use serde_json::{Value, json};
 const TENANT: &str = "0123456789abcdef0123456789abcdef";
 pub(super) const NOW: u64 = 1_700_000_000_123;
 const ARCHIVE_TARGET: &[u8] = br#"{"account":"target","container":"data","prefix":"authority/"}"#;
-/// The evidence pair's prefix in [`World`]'s invocations.
-const EVIDENCE_PREFIX: &str = "c4/";
+/// The evidence pair's prefix in [`World`]'s invocations. The owners' tests
+/// read it (P5).
+pub(super) const EVIDENCE_PREFIX: &str = "c4/";
 
 fn store_scope(container: &str, prefix: &str) -> Value {
     json!({
@@ -1527,9 +1528,19 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 
 /// Item 8, the G view: every reader without an authentic accepted input
 /// refuses `qualification_missing`, naming the input it lacks, so no
-/// invocation qualifies a suffix yet (G's finalized contract). A reader
-/// still stubbed names it as having no authentic input; S2's wired readers
-/// (P5, `live_s2`) name the S2 evidence this world lacks, with P2's reason.
+/// invocation qualifies a suffix yet (G's finalized contract). Each row
+/// names its reader's own refusal (P5, section 17): every reader is wired,
+/// and names what this fixture lacks.
+/// - Lane I's `authorize` reads the candidate's retained policies first,
+///   and this fixture retained none.
+/// - S3's provenance derives the acceptance key, and this binding is
+///   outside G's S8 domain. Its prerequisite reader is under the compiled
+///   W1b, a draft. Its WP-B1 reader finds no seed authorization.
+/// - S7's reader reads the candidate's retained W2 result, and this
+///   fixture retained none.
+/// - S2's `runtime` reads W7, and this fixture retained none. Its capacity
+///   readers resolve the successor at `work`'s call point, and this
+///   fixture's record has no claim at its epoch.
 #[test]
 fn item8_g_refuses_every_reader_without_an_authentic_input() {
     let live = Live::new();
@@ -1560,39 +1571,58 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         .unwrap(),
     )
     .unwrap();
-    let rows: [(&str, Result<(), ApiError>); 8] = [
-        ("runtime", invocation.runtime().map(drop)),
-        ("capacity_file", invocation.capacity_file().map(drop)),
+    const UNCLAIMED: &str = "D9 successor: writer epoch 1 has no claim yet (pending)";
+    let rows: [(&str, Result<(), ApiError>, &str); 8] = [
+        (
+            "runtime",
+            invocation.runtime().map(drop),
+            "D9 image receipt (W7) is not retained",
+        ),
+        (
+            "capacity_file",
+            invocation.capacity_file().map(drop),
+            UNCLAIMED,
+        ),
         (
             "acceptance_provenance",
             invocation.acceptance_provenance(&binding, "acceptance", b"{}", "etag"),
+            "D9 unsupported domain, resource group or incomplete campaign scope",
         ),
-        ("authorize", invocation.authorize(&candidate, &acceptor)),
+        (
+            "authorize",
+            invocation.authorize(&candidate, &acceptor),
+            "could not be read: NotFound (the candidate's acceptor_policy)",
+        ),
         (
             "verify_prerequisite",
             invocation.verify_prerequisite(&binding, &candidate.prerequisites[0]),
+            "D9 prerequisite acceptor policy is not approved",
         ),
         (
             "verify_capacity",
             invocation.verify_capacity(&candidate, &capacity),
+            UNCLAIMED,
         ),
-        ("verify_s7", invocation.verify_s7(&binding, &candidate.s7)),
-        ("verify_wp_b1", invocation.verify_wp_b1(&candidate)),
+        (
+            "verify_s7",
+            invocation.verify_s7(&binding, &candidate.s7),
+            "the retained artifact could not be read: NotFound",
+        ),
+        (
+            "verify_wp_b1",
+            invocation.verify_wp_b1(&candidate),
+            "D9 WP-B1 seed-origin chain refused (Refused(MissingAuthorization))",
+        ),
     ];
-    for (reader, result) in rows {
+    for (reader, result, expected) in rows {
         let error = refused(result);
         assert_eq!(
             (error.status, error.code),
             (StatusCode::CONFLICT, "qualification_missing"),
             "{reader}"
         );
-        let reason = if matches!(reader, "runtime" | "capacity_file" | "verify_capacity") {
-            "DD-009 decision 41 (S2): D9 "
-        } else {
-            "no authentic"
-        };
         assert!(
-            error.message.contains(reason),
+            error.message.contains(expected),
             "{reader}: {}",
             error.message
         );
@@ -1700,8 +1730,9 @@ fn s8_campaign(binding: &mut Value) {
 }
 
 /// [`s8_campaign`], with the stores in a Blob account, so G's binding
-/// checks pass and G reads its acceptance back.
-fn s8_domain(binding: &mut Value) {
+/// checks pass and G reads its acceptance back. The owners' tests use it
+/// too (P5).
+pub(super) fn s8_domain(binding: &mut Value) {
     s8_campaign(binding);
     let blob = |store: &mut Value| {
         store["account"] = "vlitetarget".into();
@@ -3092,5 +3123,137 @@ fn p5_g_reads_evidence_within_the_callers_bound() {
     assert_eq!(
         invocation.read_evidence(&json, MIB).unwrap(),
         invocation.artifact(&json).unwrap()
+    );
+}
+
+/// P5's `authorize` fixture: an invocation whose binding is in the S8
+/// domain (`s8_domain`), so G's binding checks pass and its resource group
+/// is the compiled W1b's; an approved copy of that W1b naming the binding's
+/// run actor, as P1's own fixture builds it; G's candidate under the
+/// invocation's binding, retaining that copy and the compiled W1a; and
+/// drv's acceptor.
+fn authorized(
+    world: &World,
+) -> (
+    TrustedInvocation,
+    Vec<u8>,
+    D9Candidate,
+    AuthenticatedAcceptor,
+) {
+    let invocation = world.invoked(binding(s8_domain)).unwrap();
+    let binding = invocation.binding().clone();
+    assert_eq!(
+        binding.resource_group_id,
+        super::acceptor_policy().unwrap().resource_group_id
+    );
+    let mut policy: Value = serde_json::from_slice(super::ACCEPTOR_POLICY).unwrap();
+    policy["status"] = json!("approved");
+    policy["run_actor"]["directory_id"] = json!(binding.principals.run.directory_id);
+    policy["run_actor"]["object_id_sha256"] = json!(sha_hex(
+        binding
+            .principals
+            .run
+            .object_id
+            .to_ascii_lowercase()
+            .as_bytes()
+    ));
+    let approved = serde_json::to_vec(&policy).unwrap();
+    let mut candidate = candidate();
+    candidate.binding = binding.clone();
+    candidate.acceptor_policy = world.retain(&approved, "application/json");
+    candidate.c4.producer_policy_approval =
+        world.retain(super::PRODUCER_POLICY, "application/json");
+    let acceptor = AuthenticatedAcceptor {
+        principal: binding.principals.drv.principal.clone(),
+        authentication_kind: "entra-managed-identity".into(),
+    };
+    (invocation, approved, candidate, acceptor)
+}
+
+/// P5, G's `authorize` (decision 41 section 1.5), under approved compiled
+/// policies. P1's `authorize` passes only for the candidate's retained
+/// copies of both, each read through `artifact()` from its own field: a
+/// policy retained at the other's reference, or not retained, refuses, and
+/// an unretained one is named by its field. W5's controls are read on every
+/// call: a campaign-ended or a revocation marker refuses, and once it is
+/// gone the next call passes.
+#[test]
+fn p5_authorize_checks_both_retained_policies_and_w5s_markers() {
+    let world = World::new();
+    let (invocation, approved, candidate, acceptor) = authorized(&world);
+    let authorize = |candidate: &D9Candidate| {
+        invocation.authorize_under(&approved, super::PRODUCER_POLICY, candidate, &acceptor)
+    };
+    authorize(&candidate).unwrap();
+    let refusal = |candidate: &D9Candidate, expected: &str| {
+        let error = refused(authorize(candidate));
+        assert_eq!(error.code, "qualification_missing", "{expected}");
+        assert!(
+            error.message.contains(expected),
+            "{expected}: {}",
+            error.message
+        );
+    };
+    let mut swapped = candidate.clone();
+    swapped.acceptor_policy = candidate.c4.producer_policy_approval.clone();
+    refusal(
+        &swapped,
+        "retained acceptor policy differs from compiled bytes",
+    );
+    let mut swapped = candidate.clone();
+    swapped.c4.producer_policy_approval = candidate.acceptor_policy.clone();
+    refusal(
+        &swapped,
+        "retained producer policy differs from compiled bytes",
+    );
+    let mut unretained = candidate.clone();
+    unretained.acceptor_policy = artifact();
+    refusal(
+        &unretained,
+        "could not be read: NotFound (the candidate's acceptor_policy)",
+    );
+    let mut unretained = candidate.clone();
+    unretained.c4.producer_policy_approval = artifact();
+    refusal(
+        &unretained,
+        "could not be read: NotFound (the candidate's c4.producer_policy_approval)",
+    );
+    let binding = invocation.binding();
+    for (marker, expected) in [
+        (
+            format!("{EVIDENCE_PREFIX}control/v1/campaign-ended.json"),
+            "campaign ended",
+        ),
+        (
+            super::super::d9_readers::provenance::revocation_marker(EVIDENCE_PREFIX, binding)
+                .unwrap(),
+            "acceptance revoked",
+        ),
+    ] {
+        world
+            .evidence
+            .put(&marker, b"{}", crate::server::cloud_backup::Cond::Create)
+            .unwrap();
+        refusal(&candidate, expected);
+        world.evidence.delete(&marker).unwrap();
+        authorize(&candidate).unwrap();
+    }
+}
+
+/// P5: G's `authorize` is under this binary's compiled W1a and W1b. The
+/// compiled W1b is a draft, so it refuses before any other check, even for
+/// a candidate that retained an approved copy. Approving W1b (the
+/// coordinator lands `approved` bytes) updates this pin, as it does P1's
+/// `committed_draft_refuses_before_other_checks`.
+#[test]
+fn p5_authorize_is_under_the_compiled_draft_policy() {
+    let world = World::new();
+    let (invocation, _, candidate, acceptor) = authorized(&world);
+    let error = refused(LiveBindings::authorize(&invocation, &candidate, &acceptor));
+    assert_eq!(error.code, "qualification_missing");
+    assert!(
+        error.message.contains("acceptor policy is a draft"),
+        "{}",
+        error.message
     );
 }

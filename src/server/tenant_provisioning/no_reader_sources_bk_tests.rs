@@ -2,11 +2,13 @@
 //! BK-G2): B's real no-readers authorizer and roster under K's production
 //! closure `Backend`, over `Composition`'s approved-empty campaign.
 //!
-//! Lane I's `AbsentPlanInputs` is still `Unwired` in production (item 8), so
-//! `Glue` stands in for it. Its roster is B's real `no_reader_roster`, and
-//! its route is the successor's writer-only route, already live. Each test
-//! first asserts that B's side is real and live, so no mutant can hide
-//! behind a vacuous arrangement.
+//! Item 8 wires lane I's `AbsentPlanInputs` to PB's `absent_inputs`, over a
+//! claimed invocation (`ClaimedInvocation::absent_plan_inputs`).
+//! `Composition` builds no claimed invocation, so `Glue` stands in for PB.
+//! Its roster is B's real `no_reader_roster`, as PB's is, and its route is
+//! the successor's writer-only route, already live. Each test first asserts
+//! that B's side is real and live, so no mutant can hide behind a vacuous
+//! arrangement.
 
 use super::*;
 use crate::server::{
@@ -14,7 +16,7 @@ use crate::server::{
     tenant_provisioning::trusted_invocation::AbsentPlanInputs,
 };
 
-/// Test glue for lane I's item-8 `AbsentPlanInputs`, over B and R's state.
+/// Test glue in place of PB's `absent_inputs`, over B and R's state.
 struct Glue {
     ops: Operations,
     campaign: NoReadersCampaign,
@@ -287,4 +289,46 @@ fn bk_g2_b_roster_names_k_absent_plan_and_begin_accepts_it() {
         crate::server::cloud_backup::sha_hex(&serde_json::to_vec(&plan).unwrap()),
         "Prepared binds exactly the plan B's roster named"
     );
+}
+
+/// BK-G3's B side (`failover_suffix/driver_bk_tests.rs`, the pair under
+/// E5): `Composition::new(false)` for the suffix tree, which cannot name it.
+/// The suffix tree builds B's real authorizer from `operations` and
+/// `campaign` itself; this module keeps its own checks of B's side.
+pub(in crate::server) struct SuffixComposition(Composition);
+
+impl SuffixComposition {
+    pub(in crate::server) fn approved_empty() -> Self {
+        Self(Composition::new(false))
+    }
+
+    pub(in crate::server) fn operations(&self) -> &Operations {
+        &self.0.world.operations
+    }
+
+    pub(in crate::server) fn campaign(&self) -> &NoReadersCampaign {
+        &self.0.campaign
+    }
+
+    /// K's ABSENT binding: the verified enrollment's claim, and WP-B1's
+    /// approved-empty authorization.
+    pub(in crate::server) fn binding(&self) -> &closure::Binding {
+        &self.0.plan.binding
+    }
+
+    /// B is real and live, and has neither consumed C4 nor persisted an
+    /// inventory yet (`assert_real_b`).
+    pub(in crate::server) fn assert_real_b(&self) {
+        assert_real_b(&self.0);
+    }
+
+    /// B's C4 invocation records.
+    pub(in crate::server) fn c4_consumptions(&self) -> usize {
+        c4_consumptions(&self.0).len()
+    }
+
+    /// B's persisted inventory manifests.
+    pub(in crate::server) fn manifests(&self) -> Vec<String> {
+        manifests(&self.0)
+    }
 }

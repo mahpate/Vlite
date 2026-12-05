@@ -25,14 +25,14 @@ function ConvertTo-VLiteS8GitHubNumber($Value, [string]$Step, [switch]$Json) {
 }
 
 function Assert-VLiteS8GitHubNumber($Value, [uint64]$Expected, [string]$Step) {
-    if ((ConvertTo-VLiteS8GitHubNumber $Value $Step -Json) -ne $Expected) {
+    if ((ConvertTo-VLiteS8GitHubNumber $Value $Step -Json) -ne ([decimal]$Expected)) {
         Stop-VLiteS8GitHubCapture $Step
     }
 }
 
 function Get-VLiteS8GitHubRoot($Repository, $RunId, $Attempt) {
     if ($Repository -isnot [string] -or $Repository -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z' -or
-        $Repository -match '(?:\A|/)\.{1,2}(?:/|\z)') { Stop-VLiteS8GitHubCapture 'repository' }
+        $Repository -cmatch '(?:\A|/)\.{1,2}(?:/|\z)') { Stop-VLiteS8GitHubCapture 'repository' }
     $run = ConvertTo-VLiteS8GitHubNumber $RunId 'run id'
     $try = ConvertTo-VLiteS8GitHubNumber $Attempt 'attempt'
     if ($run -eq 0) { Stop-VLiteS8GitHubCapture 'run id' }
@@ -73,7 +73,7 @@ function New-VLiteS8GitHubSender {
                 # so an injected handler is reusable, and a started one that would follow redirects refuses.
                 $decoding = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
                 if ($handler.AllowAutoRedirect) { $handler.AllowAutoRedirect = $false }
-                if ($handler.AutomaticDecompression -ne $decoding) { $handler.AutomaticDecompression = $decoding }
+                if ($handler.AutomaticDecompression -ne ([int]$decoding)) { $handler.AutomaticDecompression = $decoding }
             }
             $client = [Net.Http.HttpClient]::new($handler, $false)
             $client.Timeout = [TimeSpan]::FromMilliseconds($state.Timeout)
@@ -83,7 +83,7 @@ function New-VLiteS8GitHubSender {
                 # Capture ALL streams, including Write-Host/information and terminating errors.
                 $tokenOutput = @(& $state.TokenSource *>&1)
                 if ($tokenOutput.Count -ne 1 -or $tokenOutput[0] -isnot [string] -or
-                    [string]::IsNullOrWhiteSpace($tokenOutput[0]) -or $tokenOutput[0] -match '[\r\n]') {
+                    [string]::IsNullOrWhiteSpace($tokenOutput[0]) -or $tokenOutput[0] -cmatch '[\r\n]') {
                     throw 'token unavailable'
                 }
                 $token = $tokenOutput[0].Trim()
@@ -139,13 +139,13 @@ function Invoke-VLiteS8GitHubCapture($Sender, [string]$Url, [long]$MaxBytes, [st
         $response.Headers -isnot [hashtable] -or $response.Body.LongLength -gt $MaxBytes) {
         Stop-VLiteS8GitHubCapture "$Step response"
     }
-    if ($response.StatusCode -ne $Status) { Stop-VLiteS8GitHubCapture "$Step status" }
+    if ($response.StatusCode -ne ([decimal]$Status)) { Stop-VLiteS8GitHubCapture "$Step status" }
     return $response
 }
 
 function Read-VLiteS8GitHubJson($Response, [string]$Step) {
     $types = @($Response.Headers['Content-Type'])
-    if ($types.Count -ne 1 -or $types[0] -notmatch '\Aapplication/(?:json|vnd\.github\+json)(?:\s*;.*)?\z') {
+    if ($types.Count -ne 1 -or $types[0] -isnot [string] -or $types[0].ToLowerInvariant() -cnotmatch '\Aapplication/(?:json|vnd\.github\+json)(?:\s*;.*)?\z') {
         Stop-VLiteS8GitHubCapture "$Step JSON content type"
     }
     try {
@@ -177,18 +177,18 @@ function Find-VLiteS8GitHubJob {
         $json = Read-VLiteS8GitHubJson $response 'jobs'
         $count = ConvertTo-VLiteS8GitHubNumber $json.total_count 'jobs total_count' -Json
         if ($null -eq $total) { $total = $count }
-        elseif ($count -ne $total) { Stop-VLiteS8GitHubCapture 'jobs total_count changed' }
+        elseif ($count -ne ([decimal]$total)) { Stop-VLiteS8GitHubCapture 'jobs total_count changed' }
         if ($json.jobs -isnot [array] -or $json.jobs.Count -gt 100) { Stop-VLiteS8GitHubCapture 'jobs page' }
         $items = $json.jobs
         $seen += $items.Count
-        if ($seen -gt $total -or ($items.Count -eq 0 -and $seen -lt $total)) { Stop-VLiteS8GitHubCapture 'jobs count' }
+        if ($seen -gt ([decimal]$total) -or ($items.Count -eq 0 -and $seen -lt ([decimal]$total))) { Stop-VLiteS8GitHubCapture 'jobs count' }
         foreach ($item in $items) {
             if ($item -isnot [Collections.IDictionary] -or $item.name -isnot [string]) { Stop-VLiteS8GitHubCapture 'jobs item' }
             $id = ConvertTo-VLiteS8GitHubNumber $item.id 'jobs id' -Json
             if ($id -eq 0 -or -not $ids.Add($id)) { Stop-VLiteS8GitHubCapture 'jobs duplicate id' }
             if ([string]::Equals($item.name, $JobName, [StringComparison]::Ordinal)) { $found.Add($id) }
         }
-        if ($seen -eq $total) { break }
+        if ($seen -eq ([decimal]$total)) { break }
     }
     if ($found.Count -ne 1) { Stop-VLiteS8GitHubCapture 'jobs match count' }
     return $found[0]

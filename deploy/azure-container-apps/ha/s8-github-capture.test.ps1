@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path $PSScriptRoot 's8-github-capture.ps1'
 if ($Mutation) {
     $mutants = @{
-        status = @('if ($response.StatusCode -ne $Status)', 'if ($false)')
+        status = @('if ($response.StatusCode -ne ([decimal]$Status))', 'if ($false)')
         runId = @("Assert-VLiteS8GitHubNumber `$run.id `$RunId 'run identity'", '# removed run id')
         runAttempt = @("Assert-VLiteS8GitHubNumber `$run.run_attempt `$Attempt 'run attempt'", '# removed run attempt')
         jobId = @("Assert-VLiteS8GitHubNumber `$job.id `$JobId 'job identity'", '# removed job id')
@@ -16,9 +16,9 @@ if ($Mutation) {
         duplicate = @('if ($found.Count -ne 1)', 'if ($found.Count -eq 0)')
         ordinal = @('[StringComparison]::Ordinal)) { $found.Add', '[StringComparison]::OrdinalIgnoreCase)) { $found.Add')
         redirects = @('if ($handler.AllowAutoRedirect) { $handler.AllowAutoRedirect = $false }', '$null = $handler')
-        decoding = @('if ($handler.AutomaticDecompression -ne $decoding) { $handler.AutomaticDecompression = $decoding }', '$null = $decoding')
-        total = @('elseif ($count -ne $total)', 'elseif ($false)')
-        overflow = @('if ($seen -gt $total -or ($items.Count -eq 0 -and $seen -lt $total))', 'if ($false)')
+        decoding = @('if ($handler.AutomaticDecompression -ne ([int]$decoding)) { $handler.AutomaticDecompression = $decoding }', '$null = $decoding')
+        total = @('elseif ($count -ne ([decimal]$total))', 'elseif ($false)')
+        overflow = @('if ($seen -gt ([decimal]$total) -or ($items.Count -eq 0 -and $seen -lt ([decimal]$total)))', 'if ($false)')
         pages = @('if ($page -gt 10)', 'if ($page -gt 11)')
         declared = @('$declared -gt $MaxBytes', '$false')
         streamed = @('$memory.Length + $read -gt $MaxBytes', '$false')
@@ -86,6 +86,11 @@ function Find($Send, [string]$Name = 'wanted') {
     Find-VLiteS8GitHubJob -Repository owner/repo -RunId 7 -Attempt 2 -JobName $Name -Sender $Send
 }
 try {
+    foreach ($codepoint in 0x200B, 0xFEFF) {
+        $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+        $handler.Enqueue((Response ('{"total_count":1,"jobs":[{"id":9,"name":"wanted' + [char]$codepoint + '"}]}')))
+        Refuses { Find (Sender $handler) } 'jobs match count'
+    }
     $handler = [VLiteS8BodyFake.FixtureHandler]::new()
     $runRaw = " {`"id`":7,`"run_attempt`":2}`r`n"
     $jobRaw = "{`"id`":9,`"run_id`":7,`"run_attempt`":2}`n"
@@ -212,6 +217,10 @@ try {
         $handler.Enqueue((Response '{"id":7,"run_attempt":2}' 200 @{'Content-Type'=$type}))
         Refuses { Sources (Sender $handler) } 'run JSON'
     }
+    # Ruling 6 phase 1 review: no Content-Type at all refuses too, rather than throwing on the missing value.
+    $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+    $handler.Enqueue((Response '{"id":7,"run_attempt":2}' 200 @{}))
+    Refuses { Sources (Sender $handler) } 'run JSON content type'
     foreach ($step in @('run', 'job', 'log')) {
         $handler = [VLiteS8BodyFake.FixtureHandler]::new()
         if (-not [string]::Equals($step, 'run', [StringComparison]::Ordinal)) { $handler.Enqueue((Response '{"id":7,"run_attempt":2}')) }

@@ -27,10 +27,10 @@ function Test-VLiteS8ImageInputs($Inputs, [Collections.IDictionary]$LocalState) 
     try {
         $fields = [string[]]@($script:VLiteS8ImageInputFields)
         [Array]::Sort($fields, [StringComparer]::Ordinal)
-        if ($Inputs -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $Inputs) -cne ($fields -join ',')) {
+        if ($Inputs -isnot [Collections.IDictionary] -or (-not [string]::Equals((Get-VLiteS8SortedKeys $Inputs), ($fields -join ','), [StringComparison]::Ordinal))) {
             throw "s8-image-inputs must hold exactly $($fields -join ',')"
         }
-        if ($Inputs.schema -cne 's8-image-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 1) {
+        if ((-not [string]::Equals($Inputs.schema, 's8-image-inputs', [StringComparison]::Ordinal)) -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 1) {
             throw 'unknown s8-image-inputs schema/version (version 1 required)'
         }
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -44,7 +44,7 @@ function Test-VLiteS8ImageInputs($Inputs, [Collections.IDictionary]$LocalState) 
         if ($Inputs.runId -isnot [string] -or $Inputs.runId -cnotmatch '\A[0-9a-f]{12}\z') { throw 'runId must be 12 lowercase hex characters' }
         if ($null -eq $LocalState) { $LocalState = Get-VLiteS8LocalState }
         if ($LocalState.dirty -isnot [bool] -or $LocalState.dirty) { throw 'dirty/unverified campaign checkout' }
-        if ($LocalState.head -cne $Inputs.candidateSha) { throw 'candidateSha does not match local HEAD' }
+        if ((-not [string]::Equals($LocalState.head, $Inputs.candidateSha, [StringComparison]::Ordinal))) { throw 'candidateSha does not match local HEAD' }
         $null = Invoke-VLiteS8Git @('merge-base', '--is-ancestor', $Inputs.harnessSha, $Inputs.candidateSha)
         $null = New-VLiteS8ImagePlan $Inputs
     } catch { $reasons.Add($_.Exception.Message) }
@@ -55,19 +55,19 @@ function New-VLiteS8ImagePlan($Inputs) {
     # The phase-1 plan owns exactly the run ACR: no grant, no import, nothing else to create.
     $infrastructure = $Inputs.infrastructure
     if ($infrastructure -isnot [Collections.IDictionary] -or
-        (Get-VLiteS8SortedKeys $infrastructure) -cne 'environmentId,managedGroupId,originals,resourceGroup,subscriptionId') {
+        (-not [string]::Equals((Get-VLiteS8SortedKeys $infrastructure), 'environmentId,managedGroupId,originals,resourceGroup,subscriptionId', [StringComparison]::Ordinal))) {
         throw 'infrastructure must hold exactly subscriptionId, resourceGroup, originals, managedGroupId and environmentId'
     }
-    if ($infrastructure.subscriptionId -cne $script:VLiteS8Subscription -or $infrastructure.resourceGroup -cne $script:VLiteS8Group) {
+    if ((-not [string]::Equals($infrastructure.subscriptionId, $script:VLiteS8Subscription, [StringComparison]::Ordinal)) -or (-not [string]::Equals($infrastructure.resourceGroup, $script:VLiteS8Group, [StringComparison]::Ordinal))) {
         throw 'plan subscription/RG mismatch'
     }
     Assert-VLiteS8Originals $infrastructure.originals $infrastructure.managedGroupId
-    if ($infrastructure.environmentId -cne $script:VLiteS8EnvironmentId) {
+    if ((-not [string]::Equals($infrastructure.environmentId, $script:VLiteS8EnvironmentId, [StringComparison]::Ordinal))) {
         throw 'plan environment must be the reused qual environment (decision 20i)'
     }
     $ids = Get-VLiteS8RunIds $Inputs.runId
     $resources = Get-VLiteS8PlanResources $Inputs.runId
-    $registry = @($resources | Where-Object { $_.id -ceq $ids.registry })
+    $registry = @($resources | Where-Object { [string]::Equals($_.id, $ids.registry, [StringComparison]::Ordinal) })
     Assert-VLiteS8PlanShape $registry @() $infrastructure.originals
     $planHash = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $Inputs)))
     return @{ phase = 'image'; runId = $Inputs.runId; planSha256 = $planHash; subscriptionId = $script:VLiteS8Subscription
@@ -126,7 +126,7 @@ function Invoke-VLiteS8ImageBuild {
         Assert-VLiteS8CandidateWorktree $worktree $candidate $Runner
         $run = ConvertFrom-VLiteS8AzOutput (Invoke-VLiteS8BuildStep $Runner 'az' (Get-VLiteS8ImageBuildArguments $Plan $worktree) `
             $worktree @() 'az acr build') 'az acr build'
-        if ($run.runId -isnot [string] -or $run.runId -cnotmatch '\A[A-Za-z0-9]{1,32}\z' -or $run.status -cne 'Succeeded') {
+        if ($run.runId -isnot [string] -or $run.runId -cnotmatch '\A[A-Za-z0-9]{1,32}\z' -or (-not [string]::Equals($run.status, 'Succeeded', [StringComparison]::Ordinal))) {
             throw "az acr build did not succeed (run $($run.runId), status $($run.status)); the run refuses"
         }
         $shown = ConvertFrom-VLiteS8AzOutput (Invoke-VLiteS8BuildStep $Runner 'az' (Get-VLiteS8ImageShowArguments $Plan) `
@@ -139,9 +139,9 @@ function Invoke-VLiteS8ImageBuild {
         # azure-cli's todict): runId, status and outputImages[{registry, repository, tag, digest}].
         $images = @($run.outputImages)
         if ($run.outputImages -isnot [array] -or $images.Count -ne 1 -or $images[0] -isnot [Collections.IDictionary] -or
-            $images[0].registry -cne $Plan.image.loginServer -or
-            $images[0].repository -cne $Plan.image.repository -or
-            $images[0].tag -cne $Plan.image.tag -or $images[0].digest -cne $shown.digest) {
+            (-not [string]::Equals($images[0].registry, $Plan.image.loginServer, [StringComparison]::Ordinal)) -or
+            (-not [string]::Equals($images[0].repository, $Plan.image.repository, [StringComparison]::Ordinal)) -or
+            (-not [string]::Equals($images[0].tag, $Plan.image.tag, [StringComparison]::Ordinal)) -or (-not [string]::Equals($images[0].digest, $shown.digest, [StringComparison]::Ordinal))) {
             throw 'the build run did not push exactly the shown image; the run refuses'
         }
         $builtAt = [DateTimeOffset]::UtcNow.ToString('o')

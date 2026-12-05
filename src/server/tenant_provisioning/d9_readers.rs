@@ -19,6 +19,9 @@ pub(super) mod runtime;
 pub(super) mod s7;
 
 // P4: WP-B1, acceptance provenance and the prerequisites.
+/// B-D9: the harness's candidate vectors through G's decode, digest and key.
+#[cfg(test)]
+mod candidate_tests;
 pub(super) mod prerequisite;
 pub(super) mod provenance;
 pub(super) mod wp_b1;

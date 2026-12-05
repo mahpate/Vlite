@@ -1785,3 +1785,7 @@ fn completed_suffix_keeps_the_e6_tail_shape_even_when_a_later_read_is_pending() 
         SuffixResult::Pending(_)
     ));
 }
+
+/// DD-009 E7 item 9 phase 2: the B+K pair under E5 (BK-G3).
+#[path = "driver_bk_tests.rs"]
+mod bk_e5;

@@ -76,6 +76,9 @@ $script:FixtureActor = ConvertTo-VLiteS8AcceptorRunActor '11111111-1111-4111-811
 $script:FixtureRecord = 'c' * 64
 
 # --- The fixture: what each source contributes, in P1's order. ---
+foreach ($codepoint in 0x200B, 0xFEFF) {
+    Refuses { New-VLiteS8AcceptorPolicy -Status ('draft' + [char]$codepoint) } 's8_acceptor_policy_refused: status'
+}
 Use-FixtureCapabilities {
     $root = New-Fixture
     try {
@@ -268,11 +271,12 @@ Assert (@($real.s7.required_cases).Count -eq 121) "S7 has $(@($real.s7.required_
 Same (Get-CaseSha256 $real.s7.required_cases) 'd54c85a308179466a2b638e0134db26c55647cd53b459bd2ff16793db33d3035' 'the S7 cases are not S7a''s list'
 Same "$($real.s7.workflow_path)/$($real.s7.job_name)" '.github/workflows/ci.yml/ha-azurite' 'the S7 job'
 Same (@($real.capabilities | ForEach-Object { "$($_.kind)/$($_.job_name)/$($_.protocol)/$(@($_.required_cases).Count)/$(@($_.residuals).Count)" }) -join ',') `
-    's2-c/ha-s2-c/vlite.s2-c/1/131/5,s3-b2/ha-s3-b2/vlite.s3-b2/1/32/2,cr-s4-1/ha-cr-s4-1/vlite.cr-s4-1/1/21/5' 'the capabilities are not the owners'''
+    's2-c/ha-s2-c/vlite.s2-c/1/134/5,s3-b2/ha-s3-b2/vlite.s3-b2/1/32/2,cr-s4-1/ha-cr-s4-1/vlite.cr-s4-1/1/21/5' 'the capabilities are not the owners'''
 Same (Get-CaseSha256 $real.capabilities[1].required_cases) '2a7d5d057dbb625c0bd45dd74ab0fe616919e9627a64363212805fbd4ebe8b7e' 'the s3-b2 cases are not S3''s 32'
 Same (Get-CaseSha256 $real.capabilities[2].required_cases) '138afb875070455c50cdabcf4f6d4907cda1d48e30d8d930f7cd6ee5a31105ca' 'the cr-s4-1 cases are not S5''s 21'
-# S2's 131 (dd009-s2-d9-readers.md, appendix): lib 130 and server_writer_authority_cli 1.
-Same (Get-CaseSha256 $real.capabilities[0].required_cases) '9da2b95b57d95d6b3885a85d887edd48d5ad25c0199911be16e3ee960798dcf1' 'the s2-c cases are not S2''s 131'
+# S2's 134 (dd009-s2-d9-readers.md, appendix, and J18-J20 of dd009-s2-c2-split.md since HA batch 59): lib 133 and
+# server_writer_authority_cli 1.
+Same (Get-CaseSha256 $real.capabilities[0].required_cases) 'a4ba1c59b1478f9b5961c60b5e50d3f9355381fffc8647b4bf3d8f3ca42d46f7' 'the s2-c cases are not S2''s 134'
 $path = Join-Path $script:RealRoot ($script:VLiteS8AcceptorPolicyPath.Replace('/', [IO.Path]::DirectorySeparatorChar))
 if ($WritePolicy) { [IO.File]::WriteAllBytes($path, (Get-VLiteS8AcceptorPolicyBytes -Root $script:RealRoot)) }
 Assert ([IO.File]::Exists($path)) 'the acceptor policy is missing: run s8-acceptor-policy.test.ps1 -WritePolicy'
@@ -285,7 +289,7 @@ if ($Mutants) {
         @('W02', 'if ($found.Count -ne 1 -or [regex]::Matches($text, ''(?m)^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) EXPECTED_TESTS\b'').Count -ne 1) { throw $refusal }', 'if ($found.Count -lt 1) { throw $refusal }'),
         @('W03', 'if (-not $Nested) { throw "s8_acceptor_policy_refused: source: $Path gates the test $($function.Groups[''name''].Value) with cfg" }', 'if (-not $Nested) { continue }'),
         @('W04', 'if (-not $Nested -and [regex]::Matches($text, ''(?m)^[ \t]*#\[test\]'').Count -ne $names.Count) {', 'if ($false) {'),
-        @('W05', 'if ($workflow.targets -cnotcontains $source[0]) {', 'if ($false) {'),
+        @('W05', 'if (([Array]::IndexOf([string[]]$workflow.targets, [string]$source[0]) -lt 0)) {', 'if ($false) {'),
         @('W06', 'if ($case -cnotmatch ''\A[a-z0-9_]+(?:::[a-z0-9_]+)+\z'') { throw "$refusal names a lib test outside the path grammar" }', '$null = $case'),
         @('W07', '[Array]::Sort($keys, [StringComparer]::Ordinal)', '[Array]::Sort($keys, [StringComparer]::InvariantCulture)'),
         @('W08', 'if ([string]::Equals($keys[$index - 1], $keys[$index], [StringComparison]::Ordinal)) { throw "s8_acceptor_policy_refused: $Label has a duplicate case" }', '$null = $index'),
@@ -296,7 +300,7 @@ if ($Mutants) {
         @('W13', '(Get-VLiteS8Sha256 ([Text.Encoding]::ASCII.GetBytes($ObjectId.ToLowerInvariant())))', '(Get-VLiteS8Sha256 ([Text.Encoding]::ASCII.GetBytes($ObjectId)))'),
         @('W14', 'throw "${refusal}: approval: the run actor is a placeholder"', '$null = $refusal'),
         @('W15', 'throw "${refusal}: approval: $($list[0]) still has the placeholder case"', '$null = $list'),
-        @('W16', 'foreach ($list in $lists) { if ($jobs -cnotcontains $list[1]) {', 'foreach ($list in $lists) { if ($false) {'),
+        @('W16', 'foreach ($list in $lists) { if (([Array]::IndexOf([string[]]$jobs, [string]$list[1]) -lt 0)) {', 'foreach ($list in $lists) { if ($false) {'),
         @('W17', '[Array]::Sort($records, [StringComparer]::Ordinal)', '$null = $records'),
         @('W18', ' -or ($index -gt 0 -and [string]::CompareOrdinal($records[$index - 1], $records[$index]) -ge 0)', ''),
         @('W19', 'if ($bytes.Length -gt $script:VLiteS8AcceptorPolicyMaxBytes) {', 'if ($false) {'),
@@ -305,11 +309,11 @@ if ($Mutants) {
         @('W22', 'return $text.Replace("`r`n", "`n")', 'return $text'),
         @('W23', 'foreach ($source in $script:VLiteS8AcceptorS7Functions) { foreach ($name in (Get-VLiteS8AcceptorTestFunctions $Root $source[1])) { $pairs.Add(@($source[0], $name)) } }', ''),
         @('W24', 'foreach ($case in $workflow.lib) { $pairs.Add(@(''lib'', $case)) }', ''),
-        @('W25', 'if ($records -ccontains $script:VLiteS8AcceptorZeroHash) { throw "${refusal}: approval: a capacity record is a placeholder" }', '$null = $records'),
+        @('W25', 'if (([Array]::IndexOf([string[]]$records, [string]$script:VLiteS8AcceptorZeroHash) -ge 0)) { throw "${refusal}: approval: a capacity record is a placeholder" }', '$null = $records'),
         @('W26', '$jobs = @(foreach ($job in [regex]::Matches($text.Substring($jobsAt[0].Index + $jobsAt[0].Length)', '$jobs = @(foreach ($job in [regex]::Matches($text'),
         # A gated named case: admit any gate, any allowlist line, an allowlist off a named capability, an allowed gate in a
         # target's file, an indented gate line, or cfg_attr.
-        @('W27', 'if (@($gates | Where-Object { $Cfgs -cnotcontains $_ }).Count -gt 0) { continue }', '$null = $gates'),
+        @('W27', 'if (@($gates | Where-Object { ([Array]::IndexOf([string[]]$Cfgs, [string]$_) -lt 0) }).Count -gt 0) { continue }', '$null = $gates'),
         @('W28', 'if ($cfg -cnotmatch ''\A#\[cfg\([a-z0-9_ ="(),-]+\)\]\z'') { throw "s8_acceptor_policy_refused: $($Capability.kind): cfg grammar: $cfg" }', '$null = $cfg'),
         @('W29', 'if ($capability.Contains(''cfgs'') -and -not [string]::Equals($capability.source, ''named'', [StringComparison]::Ordinal)) {', 'if ($false) {'),
         @('W30', '[Collections.Generic.HashSet[string]]::new([string[]](Get-VLiteS8AcceptorTestFunctions $Root $scope), [StringComparer]::Ordinal)',

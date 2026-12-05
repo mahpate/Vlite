@@ -46,6 +46,28 @@ struct Ledger {
     holds: BTreeMap<String, Hold>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The step [`on_ledger_checked_for_test`] armed on this thread.
+    static LEDGER_CHECKED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `step` once, on this thread, in the next [`Backend::update`] after
+/// its final owner check and before its write: a takeover landing between
+/// the two, deterministically (DD-009 E7 item 9, ruling 1).
+#[cfg(test)]
+fn on_ledger_checked_for_test(step: Option<Box<dyn FnMut()>>) {
+    LEDGER_CHECKED.set(step);
+}
+
+#[cfg(test)]
+fn ledger_checked_for_test() {
+    if let Some(mut step) = LEDGER_CHECKED.take() {
+        step();
+    }
+}
+
 pub(in crate::server) struct Backend<'a> {
     sets: cloud::Sets,
     verified: &'a VerifiedEnrollment,
@@ -265,6 +287,8 @@ impl<'a> Backend<'a> {
             return Err(ClosureError::Changed("closure owner or fence"));
         }
         drop(installed);
+        #[cfg(test)]
+        ledger_checked_for_test();
         self.commit(&ledger, Some(&etag))
     }
 

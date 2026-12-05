@@ -40,8 +40,9 @@ pub(in crate::server::writer_authority) enum Refused {
     Read(AuthorityError),
     /// The record read is not the expected one: nothing was sent.
     Mismatch(Observed),
-    /// The CAS failed, `Unresolved` when its outcome is unknown, and the
-    /// readback taken after it.
+    /// The CAS failed, and the readback taken after it. `Unresolved` when
+    /// its outcome is unknown: its answer lost, and its own record not read
+    /// back. `Lost` only when the store refused it definitely.
     Cas(AuthorityError, Result<Observed, AuthorityError>),
     /// The CAS applied, and the readback that would confirm it failed.
     Readback(Observed, AuthorityError),
@@ -50,9 +51,9 @@ pub(in crate::server::writer_authority) enum Refused {
 }
 
 /// One read, compared with `expected` and the caller's own `admits`, then one
-/// [`AuthorityStore::prepare_transfer`] and one readback, which must equal
-/// the CAS's result. Nothing is retried: an uncertain CAS is reported, never
-/// repeated.
+/// [`AuthorityStore::prepare_transfer_proven`] and one readback, which must
+/// equal the CAS's result. Nothing is retried: an uncertain CAS is reported,
+/// never repeated.
 // Each refusal keeps its observations whole, for the control's journal and
 // the command's report (as `AuthorityError::HeadMoved` does).
 #[allow(clippy::result_large_err)]
@@ -71,7 +72,7 @@ pub(in crate::server::writer_authority) fn prepare_transfer_once(
     {
         return Err(Refused::Mismatch(observed));
     }
-    let cas = store.prepare_transfer(&observed, expected.epoch, expected.revision);
+    let cas = store.prepare_transfer_proven(&observed, expected.epoch, expected.revision);
     step(Step::Cas(&cas));
     let readback = store.read();
     step(Step::Readback(&readback));
@@ -100,9 +101,9 @@ const MAX_ETAG: usize = 256;
 /// epoch, revision and ETag of one `authority show`. Every argument is
 /// checked before the target is read. It prints
 /// `{"cas": ..., "readback": ...}`. Its refusals carry the S2d control's
-/// codes, except that an unknown outcome, the CAS's answer or its readback
-/// lost, is `transfer_unresolved`, which the binary exits 4 with. Nothing is
-/// retried.
+/// codes, except that an unknown outcome is `transfer_unresolved`, which the
+/// binary exits 4 with: the CAS's answer lost and its own record not read
+/// back, or its readback lost. Nothing is retried.
 pub(in crate::server::writer_authority) fn command(
     mut values: BTreeMap<&'static str, OsString>,
     connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,

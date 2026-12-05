@@ -40,7 +40,9 @@ use axum::http::StatusCode;
 use super::{
     ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded,
     d9_readers::{
+        authorize,
         capacity::CallPoint,
+        controls,
         policy::{AcceptorPolicy, parse_acceptor_policy},
     },
     seed::no_readers_authorization as b1,
@@ -662,6 +664,49 @@ impl TrustedInvocation {
         Ok(blob.bytes)
     }
 
+    /// G's `authorize` (decision 41 section 1.5) under the compiled policies
+    /// `acceptor_policy` (W1b) and `producer_policy` (W1a). P1's `authorize`
+    /// checks them against the candidate's retained copies, each read
+    /// through `artifact()` from its own field (`acceptor_policy`, and C4's
+    /// `producer_policy_approval`), and the acceptor against W1b. Then W5's
+    /// controls: the campaign-ended and revocation markers in the evidence
+    /// pair, read on every call, since G calls `authorize` before and after
+    /// the qualification. A refused read names the candidate's field. Only
+    /// `LiveBindings::authorize` names the compiled bytes; tests name
+    /// approved ones.
+    fn authorize_under(
+        &self,
+        acceptor_policy: &[u8],
+        producer_policy: &[u8],
+        candidate: &D9Candidate,
+        acceptor: &AuthenticatedAcceptor,
+    ) -> Result<(), ApiError> {
+        let retained = |field: &str, artifact: &ArtifactRef| {
+            self.artifact(artifact).map_err(|error| ApiError {
+                message: format!("{} (the candidate's {field})", error.message),
+                ..error
+            })
+        };
+        let retained_acceptor = retained("acceptor_policy", &candidate.acceptor_policy)?;
+        let retained_producer = retained(
+            "c4.producer_policy_approval",
+            &candidate.c4.producer_policy_approval,
+        )?;
+        authorize::authorize(
+            acceptor_policy,
+            producer_policy,
+            &retained_acceptor,
+            &retained_producer,
+            candidate,
+            acceptor,
+        )?;
+        controls::check_controls(
+            self.evidence.store.as_ref(),
+            &self.evidence.scope.prefix,
+            &self.binding,
+        )
+    }
+
     pub(in crate::server) fn binding(&self) -> &CampaignBinding {
         &self.binding
     }
@@ -775,18 +820,6 @@ impl TrustedInvocation {
     }
 }
 
-/// A reader that has no authentic accepted input yet. G's finalized
-/// contract makes each such reader refuse explicitly.
-fn unauthentic(what: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "qualification_missing",
-        format!(
-            "DD-009 E7 lane I: no authentic {what} exists yet, so no invocation qualifies a suffix: the slot, the reservation and the guard stay held"
-        ),
-    )
-}
-
 /// A retained artifact that is not what its reference names.
 fn unretained(what: &str) -> ApiError {
     ApiError::new(
@@ -809,8 +842,12 @@ const MAX_EVIDENCE: u64 = 64 * 1024 * 1024;
 /// these bytes.
 const ACCEPTOR_POLICY: &[u8] = include_bytes!("d9_readers/s8-acceptor-policy.json");
 
+/// The producer policy (decision 41 W1a) this binary was built with. G
+/// authorizes only when the candidate retained exactly these bytes, so D9
+/// never approves its own producer (decision 35(g)).
+const PRODUCER_POLICY: &[u8] = include_bytes!("d9_readers/s8-producer-policy.json");
+
 /// The compiled acceptor policy, parsed (P1's `parse_acceptor_policy`).
-#[cfg_attr(not(test), allow(dead_code))] // P5's live readers read it.
 fn acceptor_policy() -> Result<AcceptorPolicy, ApiError> {
     parse_acceptor_policy(ACCEPTOR_POLICY)
 }
@@ -885,10 +922,12 @@ impl LiveBindings for TrustedInvocation {
         live_s3::acceptance_provenance(self, binding, name, bytes, revision)
     }
 
-    fn authorize(&self, _: &D9Candidate, _: &AuthenticatedAcceptor) -> Result<(), ApiError> {
-        Err(unauthentic(
-            "committed acceptor policy and current authorization of the acceptor",
-        ))
+    fn authorize(
+        &self,
+        candidate: &D9Candidate,
+        acceptor: &AuthenticatedAcceptor,
+    ) -> Result<(), ApiError> {
+        self.authorize_under(ACCEPTOR_POLICY, PRODUCER_POLICY, candidate, acceptor)
     }
 
     fn verify_target(&self, candidate: &D9Candidate) -> Result<(), ApiError> {

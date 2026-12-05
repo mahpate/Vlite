@@ -933,6 +933,45 @@ fn prepare_transfer_timeout_is_unresolved_and_never_retried() {
     assert_eq!(store.read().unwrap().record.epoch, 2);
 }
 
+/// The control's own site checks (its `admits`): an expectation for another
+/// epoch than the site's, or a record of another tenant, is
+/// `authority_mismatch` before any write, even when the record is exactly the
+/// expected one.
+#[test]
+fn prepare_transfer_refuses_a_site_mismatch_before_any_write() {
+    for case in ["epoch", "tenant"] {
+        let (control, site) = fixture();
+        activate(&control, &site);
+        let memory = Arc::new(Memory::default());
+        let store = Arc::new(AuthorityStore::new(memory.clone(), "hook-site/".into()));
+        let scope = if case == "tenant" {
+            "another-scope"
+        } else {
+            "scope"
+        };
+        let mut observed = store
+            .create("installation", scope, "0123456789abcdef")
+            .unwrap();
+        if case == "epoch" {
+            // The record is at E=2, as expected; the site is at E=1.
+            observed = store
+                .prepare_transfer(&observed, 1, &observed.record.revision)
+                .unwrap();
+        }
+        control.attach_authority(&site, store.clone()).unwrap();
+        let before = memory.raw("hook-site/authority.json");
+        let error = request(
+            &control,
+            json!({"op":"prepare-transfer","site":wire(&site),
+            "expected_epoch":observed.record.epoch,"expected_revision":observed.record.revision,
+            "expected_etag":observed.etag}),
+        )
+        .unwrap_err();
+        assert!(error.contains("authority_mismatch"), "{case}: {error}");
+        assert_eq!(memory.raw("hook-site/authority.json"), before, "{case}");
+    }
+}
+
 #[test]
 fn ordinary_build_has_no_control_module_and_does_not_evaluate_lazy_site() {
     let temp = tempfile::tempdir().unwrap();

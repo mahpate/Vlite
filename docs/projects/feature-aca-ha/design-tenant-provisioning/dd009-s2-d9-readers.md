@@ -367,11 +367,16 @@ invocation's trusted context (`9c2acb98`):
   the retained evidence, so a claim made between the reads is never "in the
   future".
 - **37.** Lane I's `item8_g_refuses_every_reader_without_an_authentic_input`
-  pinned the stubs' "no authentic" for S2's three readers. `1b0a5ed1`
-  (lane I's file, a request to S5) requires P2's prefix, "DD-009 decision
-  41 (S2): D9 ", for them instead, and "no authentic" for the readers still
-  stubbed. Without it the wired readers fail that test: "runtime: DD-009
-  decision 41 (S2): D9 image receipt (W7) is not retained".
+  pinned the stubs' "no authentic" for S2's three readers. Without a change
+  the wired readers fail it: "runtime: DD-009 decision 41 (S2): D9 image
+  receipt (W7) is not retained". `1b0a5ed1` (lane I's file, a request to S5)
+  required P2's prefix for them. Lane I's line had since given each row its
+  own reason, so the merge of that line (`ce384643`) into this branch
+  resolves to that form, with each S2 row's own reason: `runtime`, "D9 image receipt
+  (W7) is not retained"; `capacity_file` and `verify_capacity`, "D9
+  successor: writer epoch 1 has no claim yet (pending)". With every reader
+  wired, the merge also removes lane I's `unauthentic`, which no reader
+  calls any more, so dead code doesn't fail clippy.
 
 **Tests** (`trusted_invocation_live_s2_tests.rs`). The world is lane I's
 owner fixture with S2's evidence written by its product paths: the
@@ -480,8 +485,13 @@ then case. The Azurite case
 is one of S7's required cases (the `ha-azurite` job), and D9 checks S7 at
 the same candidate commit, so `s2-c` doesn't repeat it.
 All 130 lib cases passed on Linux with `server,ha-fault-barriers`.
+On 2026-12-05, C2b's byte-bound tests J18 to J20 joined (batch 59). The list
+now has 134 cases (lib 133, and the CLI's 1), and its SHA-256 is
+`a4ba1c59b1478f9b5961c60b5e50d3f9355381fffc8647b4bf3d8f3ca42d46f7`, which W1b
+pins from batch 61. J18 to J20 passed on Linux with
+`server,ha-fault-barriers` at `87030e65`.
 
-`lib` (`cargo test --locked --features server,ha-fault-barriers --lib`), 130:
+`lib` (`cargo test --locked --features server,ha-fault-barriers --lib`), 133:
 
 ```text
 server::writer_authority::disposable::tests::a_reservation_resamples_only_a_moved_ledger_and_at_most_four_times
@@ -586,8 +596,11 @@ server::writer_authority::image::history::tests::the_process_identity_names_this
 server::writer_authority::image::history::tests::the_reader_is_closed
 server::writer_authority::image::journal::tests::a_created_journal_reads_back_every_acknowledged_entry
 server::writer_authority::image::journal::tests::a_failed_append_changes_nothing_and_the_next_append_rotates
+server::writer_authority::image::journal::tests::a_line_is_read_up_to_its_byte_bound_and_refused_above_it
 server::writer_authority::image::journal::tests::a_reclaimed_name_reclaims_again_only_after_its_re_registration
 server::writer_authority::image::journal::tests::a_rotation_cut_after_its_summary_reads_as_that_summary
+server::writer_authority::image::journal::tests::a_segment_is_read_up_to_its_byte_bound_and_refused_above_it
+server::writer_authority::image::journal::tests::a_summary_is_read_up_to_its_byte_bound_and_refused_above_it
 server::writer_authority::image::journal::tests::a_torn_final_line_is_not_written_and_anywhere_else_is_corrupt
 server::writer_authority::image::journal::tests::a_torn_summary_is_ignored_and_a_segment_above_the_newest_summary_is_corrupt
 server::writer_authority::image::journal::tests::create_refuses_an_existing_directory
