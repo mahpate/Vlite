@@ -669,9 +669,16 @@ fn positive_publish_read_verify_and_exact_retry() {
         read_acceptance(&live.store, ROOT, &live.candidate.binding).unwrap()
     );
     assert_eq!(accepted, live.publish());
+    let verified = live.verify(&accepted).unwrap();
+    assert_eq!(verified.measurement_profile(), "measured-s8");
+    // Section 16: G's qualification carries the verified capacity file's
+    // measurement, exactly what an attempt registers under.
     assert_eq!(
-        live.verify(&accepted).unwrap().measurement_profile(),
-        "measured-s8"
+        verified.measurement(),
+        &MeasurementProfile {
+            measurement_profile_id: "measured-s8".into(),
+            capacity_profile_digest: accepted.candidate.capacity.file.raw_sha256.clone(),
+        }
     );
 }
 

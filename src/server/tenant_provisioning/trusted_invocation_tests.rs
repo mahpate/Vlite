@@ -6,15 +6,19 @@
 
 use super::*;
 use crate::server::{
+    authority::HeadRef,
     cloud_backup::fake::{Memory, Op},
-    failover::operations::phase_two::lifecycle::suffix::qualification,
+    failover::operations::phase_two::{
+        lifecycle::suffix::{SuffixPending, SuffixResult, production, qualification},
+        reservation_context::resolve_suffix_reservation,
+    },
     image_quarantine::Unknown,
     reader_apply::no_readers::{Category, Code, Outcome},
     tenant_provisioning::{
         DataDisposition,
         landed_fixture::Landed,
         no_reader_sources::{C4Stage, SuffixLiveStage, VerifiedCampaignC4},
-        suffix_context::{QualifiedSuffixRunner, StagedC4, StagedSuffix, verify_stage},
+        suffix_context::{self, QualifiedSuffixRunner, StagedC4, StagedSuffix, verify_stage},
         transfer,
     },
     writer_authority::image::membership::Seal,
@@ -92,6 +96,44 @@ impl World {
         Self {
             lab: Landed::new(),
             authority: Arc::new(Memory::default()),
+            archive: Arc::new(Memory::default()),
+            evidence: Arc::new(Memory::default()),
+        }
+    }
+
+    /// A landed transfer whose T moved this world's own authority
+    /// (`Landed::over`): the authority pair an invocation connects holds
+    /// T's record at E+1 and the lifecycle guard, as a production run
+    /// finds them (section 16).
+    fn over() -> Self {
+        let authority = Arc::new(Memory::default());
+        let store = AuthorityStore::new(authority.clone(), "authority/".into());
+        let created = store
+            .create_profiled(
+                "installation",
+                "scope",
+                "0123456789abcdef",
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+        let (claim, claimed) = store.claim(&created, 42).unwrap();
+        store
+            .advance_head(
+                &claim,
+                &claimed,
+                HeadRef {
+                    epoch: 1,
+                    set_id: "20261118T000000Z-0123456789abcdef".into(),
+                    manifest_sha256: "c".repeat(64),
+                    index_sha256: Some("d".repeat(64)),
+                    sequence: 10,
+                    chain_sha256: "e".repeat(64),
+                },
+            )
+            .unwrap();
+        Self {
+            lab: Landed::over(authority.clone(), "authority/"),
+            authority,
             archive: Arc::new(Memory::default()),
             evidence: Arc::new(Memory::default()),
         }
@@ -2028,14 +2070,15 @@ fn item8_b_then_g_qualify_a_stage_before_any_claim() {
 /// the work's own attempt. A stage whose fence is not the journal's next
 /// refuses (`actuator_fence_stale`) before anything is claimed. Once it is
 /// claimed, `run` binds the invocation to the held transfer, its T and the
-/// grant (`claimed_shared`), then refuses `qualification_missing` until its
-/// ports are wired, with custody held: the journal names the stage, the
-/// mark is its fence, and the slot stays reserved. A stage once claimed
-/// never claims again. An invocation that is not the held transfer's
-/// (another installation) is refused by that binding, after its claim.
+/// grant (`claimed_shared`), then runs the production suffix (section 16),
+/// which waits Pending for the successor with custody held: the journal
+/// names the stage, the mark is its fence, and the slot stays reserved. A
+/// stage once claimed never claims again. An invocation that is not the
+/// held transfer's (another installation) is refused by that binding,
+/// after its claim.
 #[test]
 fn item8_a_qualified_run_claims_exactly_its_verified_stage() {
-    let world = World::new();
+    let world = World::over();
     let (ops, state) = (world.lab.operations(), world.lab.objects());
     let intent = world.lab.intent().clone();
     let id = intent.operation_id.clone();
@@ -2046,7 +2089,7 @@ fn item8_a_qualified_run_claims_exactly_its_verified_stage() {
     );
     let runner = |attempt: &str, fence: u64| {
         QualifiedSuffixRunner::new(
-            qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+            qualification::VerifiedSuffixQualification::for_test(measured()),
             transfer::StagedClaim {
                 attempt: attempt.into(),
                 fence,
@@ -2075,12 +2118,10 @@ fn item8_a_qualified_run_claims_exactly_its_verified_stage() {
             "{stale}: nothing claimed"
         );
     }
-    let error = work(&runner("stage-1", next)).unwrap_err();
     assert_eq!(
-        (error.code, error.message.contains("suffix runner")),
-        ("qualification_missing", true),
-        "{}",
-        error.message
+        work(&runner("stage-1", next)).unwrap(),
+        Some(transfer::SuffixRun::Pending("suffix evidence pending")),
+        "the claimed stage runs E5, which waits for the successor"
     );
     let journal = ops.journal(&id).unwrap();
     assert_eq!(
@@ -2106,7 +2147,7 @@ fn item8_a_qualified_run_claims_exactly_its_verified_stage() {
     // `run` binds the grant it was given to its invocation: an invocation
     // of another installation is refused after the claim, custody held.
     let foreign = QualifiedSuffixRunner::new(
-        qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+        qualification::VerifiedSuffixQualification::for_test(measured()),
         transfer::StagedClaim {
             attempt: "stage-2".into(),
             fence: next + 1,
@@ -2159,7 +2200,7 @@ fn item8_a_cancellation_after_qualification_claims_nothing() {
     let settler = world.lab.claim("settler").unwrap();
     let next = ops.suffix_predecessor(&id).unwrap().fence() + 1;
     let runner = QualifiedSuffixRunner::new(
-        qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+        qualification::VerifiedSuffixQualification::for_test(measured()),
         transfer::StagedClaim {
             attempt: "stage-1".into(),
             fence: next,
@@ -2533,7 +2574,7 @@ fn cr_i8_2_a_claimed_run_checks_its_route_again() {
     );
     let runner = |attempt: &str, fence: u64, route: control_state::Route| {
         QualifiedSuffixRunner::new(
-            qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+            qualification::VerifiedSuffixQualification::for_test(measured()),
             transfer::StagedClaim {
                 attempt: attempt.into(),
                 fence,
@@ -2579,4 +2620,327 @@ fn cr_i8_2_a_claimed_run_checks_its_route_again() {
     let error = work(&qualified);
     route_refused("another route published", Err(error), "check 3 (published)");
     held("stage-2", next + 1);
+}
+
+/// G's measurement in lane I's composition tests: the capacity file's
+/// profile ID and raw SHA-256.
+fn measured() -> image_quarantine::MeasurementProfile {
+    image_quarantine::MeasurementProfile {
+        measurement_profile_id: "measured-s8".into(),
+        capacity_profile_digest: "c".repeat(64),
+    }
+}
+
+/// Item 8 (D1, section 16): lane I's identity context binds the
+/// reservation T ran under, G's verified measurement, and the digest of the
+/// successor's expected startup context: the disposable-v1 profile, T's
+/// installation, scope and lineage, the target's authority prefix, and the
+/// capacity file G verified. Another capacity digest is another context.
+/// T must be this transfer's.
+#[test]
+fn item8_the_identity_context_is_ts_reservation_and_gs_measurement() {
+    let world = World::new();
+    let ops = world.lab.operations();
+    let (intent, landed) = (world.lab.intent(), world.lab.landed());
+    let Payload::Transfer { target, .. } = &intent.payload else {
+        unreachable!("a transfer")
+    };
+    let reservation = resolve_suffix_reservation(
+        transfer::journal(ops),
+        landed.phase_two_id(),
+        target,
+        landed.receipt(),
+    )
+    .unwrap();
+    let qualification = qualification::VerifiedSuffixQualification::for_test(measured());
+    let context = ops
+        .suffix_context(intent, landed, &reservation, &qualification)
+        .unwrap();
+    assert_eq!(context.reservation_id, reservation.reservation_id());
+    assert_eq!(context.reservation_generation, reservation.generation());
+    assert_eq!(context.measurement_profile, "measured-s8");
+    let record = landed.record();
+    let expected = image_quarantine::Context {
+        writer_profile: "disposable-v1".into(),
+        incarnation: record.installation_id.clone(),
+        scope: record.scope_id.clone(),
+        lineage: record.lineage.clone(),
+        store_prefix: target.authority_prefix.clone(),
+        measurement: Some(measured()),
+    };
+    assert_eq!(
+        suffix_context::startup_context(intent, landed, &qualification).unwrap(),
+        expected
+    );
+    assert_eq!(
+        context.context_digest,
+        sha_hex(&serde_json::to_vec(&expected).unwrap())
+    );
+    let other = qualification::VerifiedSuffixQualification::for_test(
+        image_quarantine::MeasurementProfile {
+            capacity_profile_digest: "d".repeat(64),
+            ..measured()
+        },
+    );
+    assert_ne!(
+        ops.suffix_context(intent, landed, &reservation, &other)
+            .unwrap()
+            .context_digest,
+        context.context_digest
+    );
+    // T must be this transfer's: another operation, another L, or another
+    // installation, scope or lineage refuses.
+    type Edit = fn(&mut Intent);
+    let edits: [(&str, Edit); 5] = [
+        ("operation", |intent| intent.operation_id = "f".repeat(32)),
+        ("L", |intent| {
+            if let Payload::Transfer { target, .. } = &mut intent.payload {
+                let current: u64 = String::from(target.lifecycle_generation).parse().unwrap();
+                target.lifecycle_generation = (current + 1).into();
+            }
+        }),
+        ("installation", |intent| {
+            if let Payload::Transfer { target, .. } = &mut intent.payload {
+                target.installation_id = "another-installation".into();
+            }
+        }),
+        ("scope", |intent| {
+            if let Payload::Transfer { target, .. } = &mut intent.payload {
+                target.scope_id = "another-scope".into();
+            }
+        }),
+        ("lineage", |intent| {
+            if let Payload::Transfer { target, .. } = &mut intent.payload {
+                target.lineage = "fedcba9876543210".into();
+            }
+        }),
+    ];
+    for (what, edit) in edits {
+        let mut other = intent.clone();
+        edit(&mut other);
+        let refused = ops
+            .suffix_context(&other, landed, &reservation, &qualification)
+            .err()
+            .expect(what);
+        assert_eq!(
+            (refused.status.as_u16(), refused.code),
+            (409, "operation_state_invalid"),
+            "{what}"
+        );
+    }
+}
+
+/// The guard beside the authority pair's record, as stored.
+fn guard(world: &World) -> Value {
+    let name = format!("authority/{}", super::super::guard::OBJECT);
+    serde_json::from_slice(&world.authority.get(&name, 1 << 20).unwrap().bytes).unwrap()
+}
+
+/// The landed fixture's control state, as stored.
+fn stored_control(world: &World) -> Value {
+    serde_json::from_slice(&world.lab.memory().raw(CONTROL_STATE).unwrap()).unwrap()
+}
+
+/// Item 8 (D2, section 16): a qualified run installs its resource fences,
+/// the guard's and the control state's suffix owner (the grant's), before
+/// E5's driver dispatches anything. E5 then binds T and hands the guard
+/// over, and with no successor started stops Pending at the startup port.
+/// Custody holds: the slot stays reserved, the guard is not released and
+/// nothing is sealed. The next stage takes both fences over.
+#[test]
+fn item8_a_qualified_run_fences_its_resources_then_drives_e5() {
+    let world = World::over();
+    let (ops, state) = (world.lab.operations(), world.lab.objects());
+    let intent = world.lab.intent().clone();
+    let id = intent.operation_id.clone();
+    let authority = transfer::Authority::new(
+        world.authority.clone(),
+        "authority/",
+        "https://target.example/container",
+    );
+    let run = |attempt: &str, fence: u64| {
+        let runner = QualifiedSuffixRunner::new(
+            qualification::VerifiedSuffixQualification::for_test(measured()),
+            transfer::StagedClaim {
+                attempt: attempt.into(),
+                fence,
+            },
+            world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+            successor_route(&world),
+            intent.clone(),
+            control(&world),
+        );
+        transfer::suffix(ops, state, &authority, &intent, "worker-1", &runner, NOW)
+    };
+    let generation = state
+        .read()
+        .unwrap()
+        .0
+        .lifecycle(TENANT)
+        .unwrap()
+        .generation;
+    let owner = |attempt: &str, fence: u64| {
+        json!({
+            "operation_id": id,
+            "lifecycle_generation": generation,
+            "attempt": attempt,
+            "fence": fence,
+        })
+    };
+    let next = ops.suffix_predecessor(&id).unwrap().fence() + 1;
+    for (stage, fence) in [("stage-1", next), ("stage-2", next + 1)] {
+        assert_eq!(
+            run(stage, fence).unwrap(),
+            Some(transfer::SuffixRun::Pending("suffix evidence pending")),
+            "{stage}: E5 waits for the successor"
+        );
+        let guard = guard(&world);
+        assert_eq!(
+            (&guard["state"], &guard["suffix_owner"]),
+            (&json!("write_enabled"), &owner(stage, fence)),
+            "{stage}: the guard is handed over under the grant's fence"
+        );
+        assert_eq!(
+            stored_control(&world)["suffix_fences"],
+            json!([{"tenant": TENANT, "owner": owner(stage, fence)}]),
+            "{stage}: the control state's suffix fence is the grant's"
+        );
+        let events: Vec<_> = ops
+            .read_suffix_events(&id)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|payload| payload.event.identity().attempt == stage)
+            .map(|payload| match payload.event {
+                contract::SuffixEvent::LandedBound { .. } => "LandedBound",
+                contract::SuffixEvent::HandoffConfirmed { .. } => "HandoffConfirmed",
+                _ => "another event",
+            })
+            .collect();
+        assert_eq!(events, ["LandedBound", "HandoffConfirmed"], "{stage}");
+        assert!(
+            matches!(
+                state.read().unwrap().0.lifecycle(TENANT).map(|entry| &entry.slot),
+                Some(super::super::Slot::Reserved { operation_id, .. }) if *operation_id == id
+            ),
+            "{stage}: custody: the slot stays reserved"
+        );
+        assert!(ops.terminal(&id).unwrap().is_none(), "{stage}: no terminal");
+    }
+}
+
+/// Item 8 (D2, section 16): a suffix whose cancellation was requested
+/// installs no fence (the control state refuses a cancelled slot's) and E5
+/// only settles: the run is Pending, and the guard and the control state
+/// are as they were.
+#[test]
+fn item8_a_cancelled_suffix_installs_no_fence_and_only_settles() {
+    let world = World::over();
+    let (ops, state) = (world.lab.operations(), world.lab.objects());
+    let intent = world.lab.intent().clone();
+    let id = intent.operation_id.clone();
+    state
+        .update(NOW, |snapshot| snapshot.request_cancel(TENANT, &id, NOW))
+        .unwrap();
+    let owned = Arc::new(world.lab.claim("settler").unwrap());
+    assert!(owned.cancellation_requested());
+    let landed = Arc::new(transfer::landed(ops, &intent).unwrap().unwrap());
+    let runner = QualifiedSuffixRunner::new(
+        qualification::VerifiedSuffixQualification::for_test(measured()),
+        transfer::StagedClaim {
+            attempt: "stage-1".into(),
+            fence: owned.fence_generation(),
+        },
+        world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+        successor_route(&world),
+        intent.clone(),
+        control(&world),
+    );
+    let (guard_before, control_before) = (guard(&world), stored_control(&world));
+    assert_eq!(
+        transfer::SuffixRunner::run(&runner, ops, &owned, &landed).unwrap(),
+        SuffixResult::Pending(SuffixPending {
+            reason: "suffix evidence pending"
+        })
+    );
+    assert_eq!(guard(&world), guard_before, "no guard fence");
+    assert_eq!(
+        stored_control(&world),
+        control_before,
+        "no control-state fence"
+    );
+}
+
+/// Item 8 (D2, section 16): `production::run` needs the successor's
+/// startup context its identity binds (by digest), carrying G's verified
+/// measurement. Otherwise it refuses 409 `operation_state_invalid` before
+/// any port is built: nothing is fenced or written.
+#[test]
+fn item8_the_production_run_needs_the_startup_context_its_identity_binds() {
+    let world = World::over();
+    let claimed = world.claimed(binding(|_| {}), |_| {}).unwrap();
+    let ops = world.lab.operations();
+    let held = claimed.held();
+    let (intent, landed) = (held.intent(), held.landed());
+    let Payload::Transfer { target, .. } = &intent.payload else {
+        unreachable!("a transfer")
+    };
+    let reservation = resolve_suffix_reservation(
+        transfer::journal(ops),
+        landed.phase_two_id(),
+        target,
+        landed.receipt(),
+    )
+    .unwrap();
+    let qualification = qualification::VerifiedSuffixQualification::for_test(measured());
+    let context = ops
+        .suffix_context(intent, landed, &reservation, &qualification)
+        .unwrap();
+    let startup = suffix_context::startup_context(intent, landed, &qualification).unwrap();
+    let other = image_quarantine::MeasurementProfile {
+        capacity_profile_digest: "d".repeat(64),
+        ..measured()
+    };
+    let rows = [
+        (
+            "another startup context",
+            image_quarantine::Context {
+                store_prefix: "other/".into(),
+                ..startup.clone()
+            },
+            measured(),
+        ),
+        ("another measurement", startup, other),
+    ];
+    for (what, startup, measurement) in rows {
+        let before = (
+            objects(world.lab.memory()),
+            guard(&world),
+            stored_control(&world),
+        );
+        let error = production::run(
+            ops,
+            &claimed,
+            &context,
+            &startup,
+            &qualification::VerifiedSuffixQualification::for_test(measurement),
+            &successor_route(&world),
+        )
+        .expect_err(what);
+        assert_eq!(
+            (error.status.as_u16(), error.code),
+            (409, "operation_state_invalid"),
+            "{what}: {}",
+            error.message
+        );
+        assert_eq!(
+            (
+                objects(world.lab.memory()),
+                guard(&world),
+                stored_control(&world)
+            ),
+            before,
+            "{what}: nothing written"
+        );
+    }
 }
