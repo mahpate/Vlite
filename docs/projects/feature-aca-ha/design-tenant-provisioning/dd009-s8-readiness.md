@@ -366,18 +366,19 @@ Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the s
 
 ## 4. Offline suites
 
-The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the eighteen S8 suites on Windows PowerShell 5.1 as well, in four parallel legs (the harness suite alone on each shell, and the rest on each shell). Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the nineteen S8 suites on Windows PowerShell 5.1 as well, in four parallel legs (the harness suite alone on each shell, and the rest on each shell). Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
 | `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the fourteen modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1` and the rest), with phase 2 through the foundation over the fake ARM | 3434 checks | C3_51_COUNT |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 603 checks | 603 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 571 checks | 571 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 664 checks | 664 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 553 checks | 553 checks |
 | `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 641 checks | 641 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 184 checks | 184 checks |
-| `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the evidence container's readiness probe, the create-only evidence publisher and reader, and the fixed-name publisher (decision 41), against a fake Blob service, with a 64 MiB `text/plain` log path | 358 checks | 358 checks |
-| `s8-log-channel.test.ps1` | `s8-log-channel.ps1`: a driver step's output lines, the app witness rows and the Log Analytics preflight, against fake query and ARM APIs | 517 checks | 517 checks |
+| `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the evidence container's readiness probe, the create-only evidence publisher and reader, and the fixed-name publisher (decision 41), against a fake Blob service, with a 64 MiB `text/plain` log path | 483 checks | 483 checks |
+| `s8-evidence-export.test.ps1` | `s8-evidence-export.ps1`: the evidence exporter (rehearsal ruling 4; not yet wired), which copies the whole evidence container to a private local directory before cleanup, against fake list and blob senders and the live list sender's seams ([`dd009-s8-evidence-export.md`](dd009-s8-evidence-export.md)) | 31119 checks | 31119 checks |
+| `s8-log-channel.test.ps1` | `s8-log-channel.ps1`: a driver step's output lines, the app witness rows and the Log Analytics preflight, against fake query and ARM APIs | 547 checks | 547 checks |
 | `s8-producer-policy.test.ps1` | `s8-producer-policy.ps1`: W1a, the producer policy at the product's path, and its closure (decision 41 ruling 3), with drv conformed to W6 (`drv.requests`) | 264 checks | 264 checks |
 | `s8-acceptor-policy.test.ps1` | `s8-acceptor-policy.ps1`: W1b's draft, its required cases resolved in the source, and its jobs in `ci.yml` ([`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md)) | 78 checks | 78 checks |
 | `s8-github-capture.test.ps1` | `s8-github-capture.ps1`: the raw run, job and log that W2 retains (not yet wired), against a fake GitHub API ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) | 284 checks | 284 checks |
@@ -385,7 +386,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `s8-d9-prerequisites.test.ps1` | `s8-d9-prerequisites.ps1`: W3's producer, the D9 candidate's three prerequisites from one CI run (not yet wired), against fake GitHub and store APIs and the committed W1b, its residual names, and the product's golden vectors (`d9_readers/prerequisite_vectors.json`) ([`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md)) | 201 checks | 201 checks |
 | `s8-d9-candidate.test.ps1` | `s8-d9-candidate.ps1`: B-D9's candidate assembler (not yet wired), against G's static rules and two vectors the product computed (`d9_readers/candidate_vectors.json`) ([`dd009-s8-d9-candidate.md`](dd009-s8-d9-candidate.md)) | 160 checks | 160 checks |
 | `s8-successor-route.test.ps1` | `s8-successor-route.ps1`: the route a staged suffix run claims (CR-I8-2, the addendum's amendment 1; not yet wired), against the addendum's route vector ([`dd009-s8-successor-route.md`](dd009-s8-successor-route.md)) | 102 checks | 102 checks |
-| `s8-ordinal.test.ps1` | Every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`: ruling 6's AST guard against culture-sensitive comparisons, with nine modules pending its phase 2 ([`dd009-s8-ordinal.md`](dd009-s8-ordinal.md)) | 53 checks | 53 checks |
+| `s8-ordinal.test.ps1` | Every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`: ruling 6's AST guard against culture-sensitive comparisons, with nine modules pending its phase 2 ([`dd009-s8-ordinal.md`](dd009-s8-ordinal.md)) | 57 checks | 57 checks |
 | `s8-foundation.test.ps1` | `s8-foundation.ps1`: C3's platform check, the ReadRaw sender, the CANDIDATE gate, the retained ledger, the original app's baseline template, and the foundation's reads and commands against ReadRaw's admission. Phase 2's end through the foundation runs in `qualify-disposable-writer.test.ps1`, over the fake ARM | 128 checks | 128 checks |
 | `s8-d9-step.test.ps1` | `s8-d9-step.ps1`: B-D9 part 2's D9 request step under S5's d9-accept contract (not yet wired), against the product's candidate vectors (`d9_readers/candidate_vectors.json`), the real request envelope and the log channel's reader ([`dd009-s8-d9-step.md`](dd009-s8-d9-step.md)) | 794 checks | 794 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
@@ -771,7 +772,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - green: `s8-d9-step.test.ps1` 794 checks on both shells, with the product's `candidate_vectors.json` as the cross-implementation anchor and the real `ConvertTo-VLiteS8DrvRequest` and `Read-VLiteS8StepOutput`;
   - red first: against a stub module, it fails at the first check on both shells;
   - mutants: 100, all killed on both shells, and the comment-only control survives; `s8-ordinal.test.ps1` reports `s8-d9-step.ps1` with zero violations and no exemption;
-  - open, for S5: `drv_request.rs` also answers `drv_request_unavailable` when the marker create was not confirmed ("do not retry"). Under the contract, the step retries it at the next n with a fresh packet.
+  - settled with S5 (2026-12-05): `drv_request.rs`'s `drv_request_unavailable`, "marker create was not confirmed; do not retry", means never reuse that n. As the contract says, a retry takes the step's next n with a fresh packet, which is what the step does. S5 rewords both marker messages to say so, and pins the contract as amendment 2 of the addendum with its d9-accept CLI arm.
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
