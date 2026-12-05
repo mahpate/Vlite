@@ -1872,3 +1872,10 @@ The compiled W1b is a draft, so G refuses every candidate at `authorize` until t
 | AU-11 | A marker name that cannot be derived is read as absent | P1's `invalid_prefix_or_binding_refuses_without_effects` |
 
 The policies test is `p5_authorize_checks_both_retained_policies_and_w5s_markers`, the draft test is `p5_authorize_is_under_the_compiled_draft_policy`, and the item-8 table is `item8_g_refuses_every_reader_without_an_authentic_input`.
+
+**`authorize` validation**, of `cf3de199` (HA `0540140b` plus this change):
+- `cargo fmt --all -- --check`: clean;
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 603 checks passed;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4304 passed, 0 failed, 17 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
