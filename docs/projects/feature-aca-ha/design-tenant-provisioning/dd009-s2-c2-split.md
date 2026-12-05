@@ -307,6 +307,7 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
    - every complete line must be checksummed and a valid transition;
    - only the final line may be torn, and then it is not written;
    - anything else is corrupt.
+8. Every read is bounded by the byte bounds that J (decision 31(b)) charges. A summary over `SUMMARY_MAX_BYTES`, a segment over `SEGMENT_MAX_BYTES` and a complete line over `MAX_LINE_BYTES` are corrupt. An append leaves at most `MAX_LINE_BYTES` − 1 bytes of a torn line, so an unterminated final line of `MAX_LINE_BYTES` or more is corrupt too.
 
 **Errors (frozen).**
 
@@ -346,6 +347,11 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
 - J15 `a_rotation_cut_after_its_summary_reads_as_that_summary`: a valid `summary-n` with no `journal-n` reads as `summary-n`, and the next rotation uses n + 1.
 - J16 (Unix) `the_journal_is_owner_only`: `dir` is 0700, and every file is 0600.
 - J17 (ruling 31(c)-C2b) `persisted_strings_are_json_inert_printable_ascii`: a quote, a backslash, a control character, DEL or a non-ASCII character in any persisted string refuses and writes nothing, and a checksummed line or summary carrying one is corrupt; a quoted `etag` is admitted.
+- J18 to J20 (S2, 2026-12-04; the coordinator's 31(b) journal-term addition) test each byte bound at the bound and one byte over, on the read side. No compact line or summary reaches these bounds (J12, J14). So each test pads a valid checksummed record with insignificant JSON whitespace, which reads the same.
+  - J18 `a_line_is_read_up_to_its_byte_bound_and_refused_above_it`: a line of `MAX_LINE_BYTES` is read, and one of `MAX_LINE_BYTES` + 1 is corrupt. The same line cut before its newline (`MAX_LINE_BYTES` − 1 bytes) is torn, so not written, and an unterminated tail of `MAX_LINE_BYTES` is corrupt.
+  - J19 `a_summary_is_read_up_to_its_byte_bound_and_refused_above_it`: a summary of `SUMMARY_MAX_BYTES` is read, and one of `SUMMARY_MAX_BYTES` + 1 is corrupt.
+  - J20 `a_segment_is_read_up_to_its_byte_bound_and_refused_above_it`: a segment of `SEGMENT_MAX_BYTES`, 16 lines of `MAX_LINE_BYTES`, is read, and one byte more is corrupt.
+  - The write-side refusals (a line over `MAX_LINE_BYTES` on append, a summary over `SUMMARY_MAX_BYTES` at rotation) stay fail-closed guards that no valid entry or state reaches.
 
 **Named mutants.** Each is a single edit, and each must be killed.
 - JM1: rotation after B_e + 1 entries.
@@ -368,6 +374,8 @@ pub(in crate::server) fn read(dir: &Path) -> Evidence<OpenState>;
 - JM18: a segment above the newest valid summary tolerated.
 - JM19 (ruling 31(c)-C2b): the JSON-inert check dropped from the bounded strings.
 - JM20 (ruling 31(c)-C2b): the `etag` held to the JSON-inert rule, so a quoted ETag refuses.
+- JB1 to JB11 (J18 to J20): each read-side byte bound moved by one byte, inverted or removed. All are killed.
+- JW1 to JW4: the write-side guards inverted or removed. They are the exception to the rule above: they are equivalent, so they survive, because no valid entry or state reaches those guards (J12, J14). See the C2b evidence record, "Byte bounds at their boundaries (J18 to J20)".
 
 ## C2c and C2d (S2)
 

@@ -1588,17 +1588,19 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file>; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
-/// one transfer's `work`. All but the last are required together.
-const SUFFIX: [&str; 7] = [
+/// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
+/// the last are required together.
+const SUFFIX: [&str; 8] = [
     "--suffix-attempt",
     "--suffix-fence",
     "--campaign-binding-file",
     "--evidence-target-file",
     "--c4-foundation-file",
     "--c4-live-file",
+    "--successor-route-file",
     "--evidence-shared-key-file",
 ];
 
@@ -1611,6 +1613,7 @@ struct SuffixFlags {
     evidence_key: Option<PathBuf>,
     c4_foundation: PathBuf,
     c4_live: PathBuf,
+    successor_route: PathBuf,
 }
 
 impl SuffixFlags {
@@ -1636,6 +1639,7 @@ impl SuffixFlags {
             evidence_key: self.evidence_key,
             c4_foundation: self.c4_foundation,
             c4_live: self.c4_live,
+            successor_route: self.successor_route,
         }
     }
 }
@@ -1653,7 +1657,7 @@ fn suffix_flags(
     if given.iter().all(Option::is_none) {
         return Ok(None);
     }
-    if let Some(name) = SUFFIX[..6]
+    if let Some(name) = SUFFIX[..7]
         .iter()
         .zip(&given)
         .find_map(|(name, value)| value.is_none().then_some(name))
@@ -1675,7 +1679,8 @@ fn suffix_flags(
         evidence_target: PathBuf::from(take(3)),
         c4_foundation: PathBuf::from(take(4)),
         c4_live: PathBuf::from(take(5)),
-        evidence_key: given[6].take().map(PathBuf::from),
+        successor_route: PathBuf::from(take(6)),
+        evidence_key: given[7].take().map(PathBuf::from),
     }))
 }
 

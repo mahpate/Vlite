@@ -3,22 +3,228 @@
 use crate::server::{
     ApiError,
     cloud_backup::{Cond, ObjectStore, StoreError},
-    failover::operations::phase_two::lifecycle::suffix::qualification::TaggedDigest,
+    failover::operations::phase_two::lifecycle::suffix::qualification::{
+        ArtifactRef, TaggedDigest,
+    },
 };
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-pub(in crate::server) const STEPS: [&str; 4] = ["d9", "xfer", "stage", "work"];
-const MAX_BYTES: u64 = 65_536;
+pub(in crate::server) const STEPS: [&str; 5] = ["d9", "xfer", "stage", "work", "suffix"];
+const MAX_BYTES: u64 = 16_384;
+const MAX_ARTIFACT_BYTES: u64 = 1_048_576;
 const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 
 pub(in crate::server) struct Expected<'a> {
-    pub run_id: &'a str,
+    pub run_id: Option<&'a str>,
     pub tenant_id: &'a str,
-    pub binding_digest: &'a TaggedDigest,
+    pub binding_digest: Option<&'a TaggedDigest>,
     pub step: &'a str,
     pub n: u64,
+}
+
+pub(in crate::server) trait StepValues: DeserializeOwned + Serialize {
+    const STEPS: &'static [&'static str];
+    fn check_fields(_value: &serde_json::Value) -> Result<(), &'static str> {
+        Ok(())
+    }
+    fn check(&self) -> Result<(), &'static str>;
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct D9Values {
+    pub c4_packet: ArtifactRef,
+    pub candidate: ArtifactRef,
+    pub expected_candidate_digest: TaggedDigest,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct XferValues {
+    pub request: ArtifactRef,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct OperationValues {
+    pub operation_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct SuffixValues {
+    pub operation_id: String,
+    pub suffix_attempt: String,
+    pub suffix_fence: u64,
+    pub campaign_binding: ArtifactRef,
+    pub c4_foundation: ArtifactRef,
+    pub c4_live: ArtifactRef,
+    pub successor_route: ArtifactRef,
+}
+
+impl StepValues for D9Values {
+    const STEPS: &'static [&'static str] = &["d9"];
+
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<ArtifactRef>(value, "c4_packet")?;
+        field::<ArtifactRef>(value, "candidate")?;
+        field::<TaggedDigest>(value, "expected_candidate_digest")?;
+        field::<String>(value, "idempotency_key")
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        form(
+            artifact_form(&self.c4_packet, MAX_ARTIFACT_BYTES),
+            "c4_packet",
+        )?;
+        form(
+            artifact_form(&self.candidate, MAX_ARTIFACT_BYTES),
+            "candidate",
+        )?;
+        form(
+            tagged_form(
+                &self.expected_candidate_digest,
+                "vlite.dd009-d9-candidate/1",
+            ),
+            "expected_candidate_digest",
+        )?;
+        form(super::is_hex(&self.idempotency_key, 64), "idempotency_key")
+    }
+}
+impl StepValues for XferValues {
+    const STEPS: &'static [&'static str] = &["xfer"];
+
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<ArtifactRef>(value, "request")
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        form(artifact_form(&self.request, MAX_ARTIFACT_BYTES), "request")
+    }
+}
+impl StepValues for OperationValues {
+    const STEPS: &'static [&'static str] = &["work", "stage"];
+
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<String>(value, "operation_id")
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        form(super::is_hex(&self.operation_id, 32), "operation_id")
+    }
+}
+impl StepValues for SuffixValues {
+    const STEPS: &'static [&'static str] = &["suffix"];
+
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<String>(value, "operation_id")?;
+        field::<String>(value, "suffix_attempt")?;
+        field::<u64>(value, "suffix_fence")?;
+        field::<ArtifactRef>(value, "campaign_binding")?;
+        field::<ArtifactRef>(value, "c4_foundation")?;
+        field::<ArtifactRef>(value, "c4_live")?;
+        field::<ArtifactRef>(value, "successor_route")
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        form(super::is_hex(&self.operation_id, 32), "operation_id")?;
+        form(
+            super::campaign_binding::stage_id(&self.suffix_attempt),
+            "suffix_attempt",
+        )?;
+        form(
+            (1..=MAX_SAFE_UINT).contains(&self.suffix_fence),
+            "suffix_fence",
+        )?;
+        form(
+            artifact_form(&self.campaign_binding, MAX_ARTIFACT_BYTES),
+            "campaign_binding",
+        )?;
+        form(
+            artifact_form(&self.c4_foundation, MAX_ARTIFACT_BYTES),
+            "c4_foundation",
+        )?;
+        form(artifact_form(&self.c4_live, MAX_ARTIFACT_BYTES), "c4_live")?;
+        form(
+            artifact_form(&self.successor_route, 16_384),
+            "successor_route",
+        )
+    }
+}
+
+fn form(valid: bool, field: &'static str) -> Result<(), &'static str> {
+    if valid { Ok(()) } else { Err(field) }
+}
+
+fn field<T: DeserializeOwned + Serialize>(
+    value: &serde_json::Value,
+    name: &'static str,
+) -> Result<(), &'static str> {
+    let decoded: T = serde_json::from_value(value[name].clone()).map_err(|_| name)?;
+    canonical(&decoded).map(|_| ()).map_err(|_| name)
+}
+
+fn tagged_form(digest: &TaggedDigest, domain: &str) -> bool {
+    digest.algorithm == "sha256" && digest.domain == domain && super::is_hex(&digest.value, 64)
+}
+
+fn artifact_form(reference: &ArtifactRef, max: u64) -> bool {
+    super::is_hex(&reference.raw_sha256, 64)
+        && reference.name == format!("objects/{}", reference.raw_sha256)
+        && (1..=max.min(MAX_ARTIFACT_BYTES)).contains(&reference.byte_length)
+        && reference.media_type == "application/json"
+        && !reference.retention_revision.is_empty()
+}
+
+pub(in crate::server) fn read_artifact(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    field: &str,
+    reference: &ArtifactRef,
+    max: u64,
+) -> Result<Vec<u8>, ApiError> {
+    let invalid = |check: &str| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "drv_request_invalid",
+            format!("DD-009 W6 request artifact: {field}: {check}"),
+        )
+    };
+    if !artifact_form(reference, max) {
+        return Err(invalid("artifact reference has invalid form"));
+    }
+    if !prefix.is_empty() && !prefix.ends_with('/') {
+        return Err(invalid("prefix must be empty or end with /"));
+    }
+    let blob = store
+        .get(
+            &format!("{prefix}{}", reference.name),
+            reference.byte_length,
+        )
+        .map_err(|error| match error {
+            StoreError::NotFound => invalid("the referenced artifact is missing"),
+            StoreError::TooLarge | StoreError::Conflict => {
+                invalid("artifact fetch was oversized or conflicting")
+            }
+            StoreError::Unknown(_) | StoreError::Failed(_) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "drv_request_unavailable",
+                format!("DD-009 W6 request artifact: {field}: artifact fetch was not confirmed"),
+            ),
+        })?;
+    if blob.etag != reference.retention_revision {
+        return Err(invalid("artifact ETag differs from retention_revision"));
+    }
+    if blob.bytes.len() as u64 != reference.byte_length {
+        return Err(invalid("artifact length differs from byte_length"));
+    }
+    if format!("{:x}", Sha256::digest(&blob.bytes)) != reference.raw_sha256 {
+        return Err(invalid("artifact SHA-256 differs from raw_sha256"));
+    }
+    Ok(blob.bytes)
 }
 
 pub(in crate::server) fn locator(step: &str, n: u64) -> Result<String, ApiError> {
@@ -56,13 +262,16 @@ struct Envelope<V> {
     values: V,
 }
 
-pub(in crate::server) fn read<V: DeserializeOwned + Serialize>(
+pub(in crate::server) fn read<V: StepValues>(
     evidence: &dyn ObjectStore,
     evidence_prefix: &str,
     expected: &Expected<'_>,
 ) -> Result<Request<V>, ApiError> {
     let Expected { step, n, .. } = *expected;
     check_prefix(evidence_prefix, step, n)?;
+    if !V::STEPS.contains(&step) {
+        return Err(invalid(step, n, "step does not serve this values type"));
+    }
     let name = format!("{evidence_prefix}{}", locator(step, n)?);
     let blob = evidence
         .get(&name, MAX_BYTES)
@@ -88,25 +297,61 @@ pub(in crate::server) fn read<V: DeserializeOwned + Serialize>(
             "request ETag is empty or bytes exceed the bound",
         ));
     }
-    let envelope: Envelope<V> = serde_json::from_slice(&blob.bytes)
+    // Inspect field forms separately so even type errors name only the field,
+    // never serde's diagnostic (which can echo untrusted input).
+    let fields: serde_json::Value = serde_json::from_slice(&blob.bytes)
         .map_err(|_| invalid(step, n, "request envelope is malformed"))?;
+    for (field, valid) in [
+        (
+            "schema",
+            fields["schema"].as_str() == Some("vlite.s8-drv-request/1"),
+        ),
+        (
+            "run_id",
+            fields["run_id"]
+                .as_str()
+                .is_some_and(|s| super::is_hex(s, 12)),
+        ),
+        (
+            "tenant_id",
+            fields["tenant_id"]
+                .as_str()
+                .is_some_and(|s| super::is_hex(s, 32)),
+        ),
+        (
+            "binding_digest",
+            serde_json::from_value::<TaggedDigest>(fields["binding_digest"].clone())
+                .is_ok_and(|digest| tagged_form(&digest, "vlite.s8-c4-binding/1")),
+        ),
+        (
+            "step",
+            fields["step"].as_str().is_some_and(|s| STEPS.contains(&s)),
+        ),
+        ("n", fields["n"].as_u64().is_some_and(|n| n <= 9)),
+    ] {
+        if !valid {
+            return Err(invalid(step, n, &format!("{field} has invalid form")));
+        }
+    }
+    V::check_fields(&fields["values"])
+        .map_err(|field| invalid(step, n, &format!("{field} has invalid form")))?;
+    let envelope: Envelope<V> = serde_json::from_slice(&blob.bytes)
+        .map_err(|_| invalid(step, n, "values or envelope fields are malformed"))?;
     let encoded = canonical(&envelope).map_err(|check| invalid(step, n, check))?;
     if encoded != blob.bytes {
         return Err(invalid(step, n, "request bytes are not canonical"));
     }
-    if envelope.schema != "vlite.s8-drv-request/1" {
-        return Err(invalid(
-            step,
-            n,
-            "request schema is not vlite.s8-drv-request/1",
-        ));
-    }
     for (field, matches) in [
-        ("run_id", envelope.run_id == expected.run_id),
+        (
+            "run_id",
+            expected.run_id.is_none_or(|run| envelope.run_id == run),
+        ),
         ("tenant_id", envelope.tenant_id == expected.tenant_id),
         (
             "binding_digest",
-            &envelope.binding_digest == expected.binding_digest,
+            expected
+                .binding_digest
+                .is_none_or(|digest| &envelope.binding_digest == digest),
         ),
         ("step", envelope.step == step),
         ("n", envelope.n == n),
@@ -121,6 +366,10 @@ pub(in crate::server) fn read<V: DeserializeOwned + Serialize>(
             ));
         }
     }
+    envelope
+        .values
+        .check()
+        .map_err(|field| invalid(step, n, &format!("{field} has invalid form")))?;
     Ok(Request {
         run_id: envelope.run_id,
         tenant_id: envelope.tenant_id,
@@ -212,7 +461,7 @@ fn check_prefix(prefix: &str, step: &str, n: u64) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, &'static str> {
+pub(super) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, &'static str> {
     // G's restricted profile makes sorted JSON maps canonical without JCS.
     fn string(s: &str) -> bool {
         s.len() <= 4096 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))

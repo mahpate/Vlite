@@ -231,3 +231,73 @@ All 20 named mutants are killed: JM1 to JM18 on the peer, JM19 and JM20 here.
 - `python tests/graph_build_boundary.py`: OK, 10 tests, in a clean detached
   worktree of `d44d6c32`. The lane's `git archive` extraction has no `.git`,
   so its `git grep` test cannot run there.
+
+## Byte bounds at their boundaries (J18 to J20) (S2, 2026-12-04)
+
+**Why.** Decision 31(b)'s journal term J charges at most `MAX_LINE_BYTES`
+per line and `SUMMARY_MAX_BYTES` per summary. The coordinator asked for each
+byte bound to be tested at the bound and at one byte over. In code, B_e and
+B_s are the count bounds (`ENTRIES_PER_SEGMENT` and `MAX_OPEN_ITEMS`); J2
+and J4 already test those. So J18 to J20 test the byte bounds, on the read
+side. The write-side guards cannot be reached: the largest valid line is
+39,367 bytes (J12) and the largest summary 9,036,016 bytes (J14). The
+runbook's J formula is unchanged.
+
+**How.** Each test pads a valid checksummed record with insignificant JSON
+whitespace after its opening brace, which reads the same, to an exact size.
+The checksum covers the padded bytes, as `encode` would.
+
+- J18: a line of exactly `MAX_LINE_BYTES` is read; one of `MAX_LINE_BYTES` + 1
+  is corrupt. The same line cut before its newline (`MAX_LINE_BYTES` − 1
+  bytes) is a torn tail, so not written; an unterminated tail of
+  `MAX_LINE_BYTES` is corrupt.
+- J19: a `summary-2` of exactly `SUMMARY_MAX_BYTES`, with no `journal-2`
+  (J15's cut rotation), is read; one byte more is corrupt.
+- J20: a segment of exactly `SEGMENT_MAX_BYTES`, 16 lines of
+  `MAX_LINE_BYTES`, is read; one byte more is corrupt.
+
+**Red.** The bounds already existed, so J18 to J20 pass on the unchanged
+`journal.rs`. Their red is the mutants below: each read-side mutant fails at
+least one of them, and no mutant fails J1 to J17.
+
+**Mutants** (Windows, rustc 1.99.1; single edits in copies outside the
+checkout, base `87030e65`; `cargo test --locked --features server --lib --
+server::writer_authority::image::journal::tests`; pristine: 20 passed, 0
+failed):
+
+| Mutant | Single edit in `journal.rs` | Result | Killed by |
+|---|---|---|---|
+| JB1 | torn tail: `>= MAX_LINE_BYTES` to `>` | Killed, 19 passed, 1 failed | J18 |
+| JB2 | torn tail: `len + 1 >= MAX_LINE_BYTES` | Killed, 19 passed, 1 failed | J18 |
+| JB3 | torn-tail bound removed | Killed, 19 passed, 1 failed | J18 |
+| JB4 | complete line: `> MAX_LINE_BYTES` to `>=` | Killed, 18 passed, 2 failed | J18, J20 |
+| JB5 | complete-line bound removed | Killed, 19 passed, 1 failed | J18 |
+| JB6 | summary read at `SUMMARY_MAX_BYTES + 1` | Killed, 19 passed, 1 failed | J19 |
+| JB7 | summary read at `SUMMARY_MAX_BYTES - 1` | Killed, 19 passed, 1 failed | J19 |
+| JB8 | segment read at `SEGMENT_MAX_BYTES + 1` | Killed, 19 passed, 1 failed | J20 |
+| JB9 | segment read at `SEGMENT_MAX_BYTES - 1` | Killed, 19 passed, 1 failed | J20 |
+| JB10 | `read_bounded` takes `limit`, not `limit + 1` | Killed, 18 passed, 2 failed | J19, J20 |
+| JB11 | `read_bounded` refuses at `>= limit` | Killed, 18 passed, 2 failed | J19, J20 |
+| JW1 | append: `> MAX_LINE_BYTES` to `>=` | Survived, 20 passed | equivalent |
+| JW2 | append line guard removed | Survived, 20 passed | equivalent |
+| JW3 | rotation: `> SUMMARY_MAX_BYTES` to `>=` | Survived, 20 passed | equivalent |
+| JW4 | rotation summary guard removed | Survived, 20 passed | equivalent |
+
+JW1 to JW4 are equivalent: no valid entry reaches 65,536 bytes (J12 pins
+the largest at 39,367), and no valid state reaches 16,777,216 bytes (J14 pins
+the largest at 9,036,016). The guards stay as fail-closed defence.
+
+**Checks on `87030e65`** (WSL Ubuntu 24.04, rustc 1.99.1, as root, from a
+`git archive` of the commit):
+
+- `cargo test --locked --features server,ha-fault-barriers --lib
+  --no-fail-fast -- server::writer_authority::image::journal::tests`: 21
+  passed, 0 failed (J16 included).
+- `cargo test --locked --features server --lib --no-fail-fast`: 4223 passed,
+  0 failed, 13 ignored.
+- `cargo +1.100.1 clippy --locked --workspace --all-targets --all-features
+  -- -D warnings`: exit 0.
+- `cargo +1.89.0 check --locked --workspace --all-targets --all-features`
+  (MSRV): exit 0.
+- Windows: `cargo fmt --all -- --check` is clean, and the journal tests pass
+  (20 passed; J16 is Unix-only).

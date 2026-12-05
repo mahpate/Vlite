@@ -767,6 +767,17 @@ fn candidate_digest(candidate: &D9Candidate) -> Result<TaggedDigest, ApiError> {
     })
 }
 
+/// D9's candidate, decoded strictly and canonically, and its tagged digest
+/// (`vlite.dd009-d9-candidate/1`), for I's d9-accept verb (decision 41 P5,
+/// addendum section C). G's own decode and digest; no new derivation.
+pub(in crate::server) fn decode_candidate(
+    bytes: &[u8],
+) -> Result<(D9Candidate, TaggedDigest), ApiError> {
+    let candidate: D9Candidate = decode(bytes)?;
+    let digest = candidate_digest(&candidate)?;
+    Ok((candidate, digest))
+}
+
 fn check_binding(binding: &CampaignBinding) -> Result<(), ApiError> {
     canonical(binding)?;
     let scope = &binding.scope;

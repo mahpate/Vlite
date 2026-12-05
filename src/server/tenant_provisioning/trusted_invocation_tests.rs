@@ -1,13 +1,14 @@
 //! DD-009 E7 item 0 amendment 3: the trusted invocation (lane I). These
 //! pin P1's invariants in `TrustedInvocation::new` and `claimed`, that the
-//! views share one context (P0), and the scaffold's refusals: `connect` and
-//! K's ABSENT plan inputs refuse until item 8 (`dd009-e7-scope.md`,
-//! section 4, "Item 0 amendment 3").
+//! views share one context (P0), and item 8's wiring: `connect`, the staged
+//! runners, CR-I8-2's successor route and K's and V's views
+//! (`dd009-e7-scope.md`, sections 4, 10, 14 and 15).
 
 use super::*;
 use crate::server::{
     cloud_backup::fake::{Memory, Op},
     failover::operations::phase_two::lifecycle::suffix::qualification,
+    image_quarantine::Unknown,
     reader_apply::no_readers::{Category, Code, Outcome},
     tenant_provisioning::{
         DataDisposition,
@@ -16,6 +17,7 @@ use crate::server::{
         suffix_context::{QualifiedSuffixRunner, StagedC4, StagedSuffix, verify_stage},
         transfer,
     },
+    writer_authority::image::membership::Seal,
 };
 use serde_json::{Value, json};
 
@@ -1142,43 +1144,62 @@ fn amendment3_claimed_refuses_a_transfer_that_is_not_the_bindings() {
     }
 }
 
-/// AB1: K's ABSENT plan inputs refuse until item 8 composes them from R and
-/// B, so K3 keeps custody.
-#[test]
-fn amendment3_k_absent_plan_inputs_refuse_until_item_8() {
-    let world = World::new();
-    let inputs = world
-        .claimed(binding(|_| {}), |_| {})
-        .unwrap()
-        .absent_plan_inputs();
-    let unwired = |error: ClosureError| assert_eq!(error, ClosureError::Unavailable(UNWIRED));
-    unwired(inputs.roster().unwrap_err());
-    let startup = contract::StartupBinding {
+/// A startup at `epoch`, which no store holds: the views below only compare
+/// it.
+fn startup_at(epoch: u64) -> contract::StartupBinding {
+    contract::StartupBinding {
         claim: contract::ReceiptRef {
             locator: "claim".into(),
             digest: "0".repeat(64),
             revision: "1".into(),
         },
-        epoch: 2,
+        epoch,
         writer: "writer".into(),
         nonce: "nonce".into(),
         first_head: None,
-    };
-    unwired(inputs.target_route(&startup).unwrap_err());
-    unwired(inputs.control_generation().unwrap_err());
-    unwired(inputs.live_route().unwrap_err());
+    }
 }
 
-/// Lane V request 2: V's custody view refuses until item 8 wires it, so
-/// S6's ledger never appends on an unverified owner. (`expected_lifecycle`
-/// needs a K3-resolved closure, which only `reresolve` makes.)
+/// Item 8 (AB1, section 15): K's ABSENT plan inputs over a claimed
+/// invocation are PB's `absent_inputs`, with the run's frozen successor
+/// route: the route itself at its own epoch and `Changed` at another, the
+/// control state's generation now while the slot holds, and `Changed` for
+/// the live route before it is published.
 #[test]
-fn amendment3_v_suffix_custody_refuses_until_item_8() {
+fn item8_k_absent_plan_inputs_are_the_claimed_invocations() {
     let world = World::new();
-    let custody = world
+    let route = successor_route(&world);
+    let epoch = route.epoch.unwrap();
+    let inputs = world
         .claimed(binding(|_| {}), |_| {})
         .unwrap()
-        .suffix_custody();
+        .absent_plan_inputs(route.clone());
+    assert_eq!(inputs.target_route(&startup_at(epoch)), Ok(route));
+    assert!(matches!(
+        inputs.target_route(&startup_at(epoch + 1)),
+        Err(ClosureError::Changed(_))
+    ));
+    assert_eq!(
+        inputs.control_generation(),
+        Ok(world.lab.objects().read().unwrap().0.generation())
+    );
+    assert!(
+        matches!(inputs.live_route(), Err(ClosureError::Changed(_))),
+        "nothing is published yet"
+    );
+}
+
+/// Item 8 (lane V request 2, section 15): V's custody over a claimed
+/// invocation is PC's `held_custody`. It refuses a lifecycle it never
+/// returned (`Changed`), so S6's ledger never appends on it. As the
+/// membership seal's ownership (decision 39), it accepts exactly the held
+/// grant's seal at T's epoch under live custody, and refuses another
+/// epoch's.
+#[test]
+fn item8_v_suffix_custody_is_the_claimed_invocations() {
+    let world = World::new();
+    let claimed = world.claimed(binding(|_| {}), |_| {}).unwrap();
+    let custody = claimed.suffix_custody(startup_at(world.lab.landed().epoch()));
     let context = json!({
         "writer_profile": "disposable-v1",
         "incarnation": "installation",
@@ -1204,25 +1225,28 @@ fn amendment3_v_suffix_custody_refuses_until_item_8() {
     .unwrap();
     assert!(matches!(
         RecordOwnership::check(&*custody, &lifecycle),
-        Err(Unknown::Missing(message)) if message == UNWIRED_CUSTODY
+        Err(Unknown::Changed)
     ));
-    // Decision 39: the same custody is the membership seal's ownership, as
-    // `Membership::seal` takes it.
+    let owned = claimed.held().owned();
     let seal = Seal {
-        operation_id: world.lab.intent().operation_id.clone(),
-        lifecycle_generation: 1,
-        fence: 1,
-        transfer_digest: world.lab.landed().receipt().to_owned(),
-        successor_epoch: 2,
+        operation_id: owned.operation_id().to_owned(),
+        lifecycle_generation: owned.lifecycle_generation(),
+        fence: owned.fence_generation(),
+        transfer_digest: owned.transfer_receipt().to_owned(),
+        successor_epoch: claimed.held().landed().epoch(),
         sealed_unix_ms: 1,
     };
     let ownership: &dyn MembershipOwnership = &*custody;
-    assert!(matches!(
-        ownership.check(&seal),
-        Err(Unknown::Missing(message)) if message == UNWIRED_CUSTODY
-    ));
+    assert!(
+        matches!(ownership.check(&seal), Ok(())),
+        "the held grant's seal"
+    );
+    let other = Seal {
+        successor_epoch: seal.successor_epoch + 1,
+        ..seal
+    };
+    assert!(matches!(ownership.check(&other), Err(Unknown::Changed)));
 }
-
 /// AB1: the roster names two lower-case SHA-256 hex digests.
 #[test]
 fn amendment3_the_absent_roster_is_two_sha256_digests() {
@@ -1509,6 +1533,26 @@ fn staged_suffix() -> StagedSuffix {
         evidence_key: None,
         c4_foundation: path("foundation.json"),
         c4_live: path("live.json"),
+        successor_route: path("route.json"),
+    }
+}
+
+/// The successor route CR-I8-2's checks accept for the landed fixture: its
+/// tenant at T's epoch, dedicated and writer-only, with no reader, the
+/// binding's lineage, disposable-v1's binding generation, and a writer on
+/// the transfer target's app (`containerApps/writer`).
+fn successor_route(world: &World) -> control_state::Route {
+    control_state::Route {
+        tenant: TENANT.into(),
+        kind: control_state::Kind::Dedicated,
+        writer: "https://writer.example.azurecontainerapps.io".into(),
+        reader: None,
+        audience: "vlite-successor".into(),
+        lineage: 0x0123_4567_89ab_cdef,
+        epoch: Some(world.lab.landed().epoch()),
+        authority_mode: None,
+        binding_generation: 0,
+        read_routing: control_state::ReadRouting::WriterOnly,
     }
 }
 
@@ -1588,7 +1632,8 @@ fn s8_domain(binding: &mut Value) {
 /// transfer and its tenant's slot before B's C4 for the stage. Each run
 /// that cannot act refuses with B never asked, so no C4 invocation is
 /// consumed and nothing is claimed or written: another tenant's binding,
-/// an unknown operation, an operation that is not a transfer, a transfer
+/// a transfer whose T has not landed (CR-I8-2's check needs T's epoch), an
+/// unknown operation, an operation that is not a transfer, a transfer
 /// sealed terminal (the window before its slot is released), a slot that
 /// is not this transfer's reservation at its L, and a requested
 /// cancellation. In the last, the attempt settling the cancellation keeps
@@ -1614,13 +1659,29 @@ fn item8_a_staged_run_checks_its_transfer_before_b() {
         StatusCode,
         &'a str,
     );
-    let rows: [Row<'_>; 10] = [
+    let rows: [Row<'_>; 11] = [
         (
             "another tenant's binding",
             |b| b["scope"]["tenant_id"] = "f".repeat(32).into(),
             &transfer,
             StatusCode::CONFLICT,
             "invocation_binding_mismatch",
+        ),
+        (
+            "T not landed",
+            |_| {},
+            &|world| {
+                // The phase two's operation record gone: T reads as never
+                // dispatched, with the slot still the transfer's.
+                let record = format!(
+                    "ops/failover/failover-operations/{}.json",
+                    world.lab.landed().phase_two_id()
+                );
+                world.lab.memory().delete(&record).unwrap();
+                transfer(world)
+            },
+            StatusCode::CONFLICT,
+            "transfer_not_landed",
         ),
         (
             "an unknown operation",
@@ -1763,6 +1824,7 @@ fn item8_a_staged_run_checks_its_transfer_before_b() {
             world.lab.objects(),
             &operation,
             invocation,
+            successor_route(&world),
             control(&world),
             &|_, _, _| {
                 asked.set(asked.get() + 1);
@@ -1815,6 +1877,7 @@ fn item8_b_then_g_qualify_a_stage_before_any_claim() {
                 world.lab.objects(),
                 &operation,
                 world.invocation(binding(s8_domain), |_, _| {}).unwrap(),
+                successor_route(&world),
                 control(&world),
                 c4,
             )
@@ -1935,6 +1998,7 @@ fn item8_b_then_g_qualify_a_stage_before_any_claim() {
         world.lab.objects(),
         &operation,
         invocation,
+        successor_route(&world),
         control(&world),
         &|invocation, intent, claim| {
             verify_stage(world.lab.operations(), invocation, intent, claim)
@@ -1988,6 +2052,7 @@ fn item8_a_qualified_run_claims_exactly_its_verified_stage() {
                 fence,
             },
             world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+            successor_route(&world),
             intent.clone(),
             control(&world),
         )
@@ -2052,6 +2117,7 @@ fn item8_a_qualified_run_claims_exactly_its_verified_stage() {
                 |_, _| {},
             )
             .unwrap(),
+        successor_route(&world),
         intent.clone(),
         control(&world),
     );
@@ -2099,6 +2165,7 @@ fn item8_a_cancellation_after_qualification_claims_nothing() {
             fence: next,
         },
         world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+        successor_route(&world),
         intent.clone(),
         control(&world),
     );
@@ -2124,4 +2191,392 @@ fn item8_a_cancellation_after_qualification_claims_nothing() {
         settler.fence_generation(),
         "the mark is unchanged"
     );
+}
+
+/// The landed fixture's control-state object.
+const CONTROL_STATE: &str = "control/state.json";
+
+/// Edits the landed fixture's control state in place, as stored.
+fn edit_control(world: &World, edit: impl FnOnce(&mut Value)) {
+    let memory = world.lab.memory();
+    let mut control: Value = serde_json::from_slice(&memory.raw(CONTROL_STATE).unwrap()).unwrap();
+    edit(&mut control);
+    memory.set_raw(CONTROL_STATE, &serde_json::to_vec(&control).unwrap());
+}
+
+/// Routes the fixture's tenant: `record` (if any) is its directory record,
+/// and the transfer's slot anchors the route whose digest is `anchored`
+/// (the slot's `expected_route`), as a transfer of a routed tenant does.
+fn route_tenant(world: &World, record: Option<&control_state::Route>, anchored: &str) {
+    edit_control(world, |control| {
+        control["directory"] = json!(record.into_iter().collect::<Vec<_>>());
+        control["lifecycle"][0]["slot"]["expected_route"] = anchored.into();
+    });
+}
+
+/// The transfer published `route` (CR-I8-2's "published"): it is the
+/// tenant's directory record, and the slot's receipt names it.
+fn publish(world: &World, route: &control_state::Route) {
+    edit_control(world, |control| {
+        let slot = &control["lifecycle"][0]["slot"];
+        let receipt = json!({
+            "operation_id": slot["operation_id"],
+            "request_digest": slot["request_digest"],
+            "generation": control["generation"].as_u64().unwrap() + 1,
+            "route_digest": control_state::route_digest(route),
+            "lineage": route.lineage,
+            "epoch": route.epoch,
+            "proof_digest": "b".repeat(64),
+        });
+        control["lifecycle"][0]["slot"]["receipt"] = receipt;
+        control["directory"] = json!([route]);
+    });
+}
+
+/// One staged run of the landed transfer with `route`, from its transfer
+/// checks through B, which refuses when asked: `Ok(())` if the run reached
+/// B, else its refusal. B is asked at most once, nothing is written, and
+/// the attempt settling the transfer keeps its grant.
+fn staged_run(world: &World, route: control_state::Route) -> Result<(), ApiError> {
+    let settler = world.lab.claim("settler").unwrap();
+    let operation = world.lab.intent().operation_id.clone();
+    let invocation = world.invocation(binding(|_| {}), |_, _| {}).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let before = objects(world.lab.memory());
+    let error = refused(staged_suffix().qualify(
+        world.lab.operations(),
+        world.lab.objects(),
+        &operation,
+        invocation,
+        route,
+        control(world),
+        &|_, _, _| {
+            asked.set(asked.get() + 1);
+            Err(Outcome::Unsupported {
+                reason: "B was asked".into(),
+            })
+        },
+    ));
+    assert_eq!(objects(world.lab.memory()), before, "nothing written");
+    assert_eq!(
+        world.lab.operations().journal(&operation).unwrap().fence,
+        settler.fence_generation(),
+        "the settler's grant holds"
+    );
+    match asked.get() {
+        0 => Err(error),
+        1 => {
+            assert!(error.message.contains("B was asked"), "{}", error.message);
+            Ok(())
+        }
+        asked => panic!("B asked {asked} times"),
+    }
+}
+
+/// A refusal of CR-I8-2's `check`, which names it and never a value.
+fn route_refused(row: &str, result: Result<(), ApiError>, check: &str) {
+    let error = result.expect_err(row);
+    assert_eq!(
+        (error.status, error.code),
+        (StatusCode::CONFLICT, "invocation_binding_mismatch"),
+        "{row}: {}",
+        error.message
+    );
+    assert!(
+        error.message.contains("CR-I8-2") && error.message.contains(check),
+        "{row}: {}",
+        error.message
+    );
+}
+
+/// CR-I8-2 (addition 4): a staged run checks its successor route, frozen
+/// for the invocation, after its transfer checks and before B's C4 for the
+/// stage. Each field the checks derive (the binding's tenant and lineage,
+/// T's landed epoch, the target's app and disposable-v1's binding
+/// generation), each fixed field and each URL rule refuses 409
+/// `invocation_binding_mismatch`, naming the check, with B never asked,
+/// nothing written and the settler's grant held. The fixture's route
+/// reaches B, and so does the same route again: nothing was written, so the
+/// same file twice is idempotent.
+#[test]
+fn cr_i8_2_a_staged_run_checks_its_successor_route_before_b() {
+    type Edit = fn(&mut control_state::Route);
+    let rows: [(&str, Edit, &str); 21] = [
+        (
+            "another tenant",
+            |r| r.tenant = "f".repeat(32),
+            "check 1 (tenant)",
+        ),
+        (
+            "a shared-pool route",
+            |r| r.kind = control_state::Kind::SharedPool,
+            "check 1 (kind)",
+        ),
+        (
+            "a reader",
+            |r| r.reader = Some("https://reader.example.azurecontainerapps.io".into()),
+            "check 1 (reader)",
+        ),
+        (
+            "reader routing",
+            |r| r.read_routing = control_state::ReadRouting::Readers,
+            "check 1 (read_routing)",
+        ),
+        (
+            "an authority mode",
+            |r| r.authority_mode = Some(control_state::AuthorityMode::Off),
+            "check 1 (authority_mode)",
+        ),
+        (
+            "the epoch before T's",
+            |r| r.epoch = r.epoch.map(|epoch| epoch - 1),
+            "check 1 (epoch)",
+        ),
+        (
+            "the epoch after T's",
+            |r| r.epoch = r.epoch.map(|epoch| epoch + 1),
+            "check 1 (epoch)",
+        ),
+        ("no epoch", |r| r.epoch = None, "check 1 (epoch)"),
+        (
+            "another binding generation",
+            |r| r.binding_generation = 1,
+            "check 1 (binding_generation)",
+        ),
+        ("another lineage", |r| r.lineage += 1, "check 1 (lineage)"),
+        ("no audience", |r| r.audience.clear(), "check 1 (audience)"),
+        (
+            "http",
+            |r| r.writer = "http://writer.example.azurecontainerapps.io".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "userinfo",
+            |r| r.writer = "https://u@writer.example.azurecontainerapps.io".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "a port",
+            |r| r.writer = "https://writer.example.azurecontainerapps.io:443".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "a path",
+            |r| r.writer = "https://writer.example.azurecontainerapps.io/".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "a query",
+            |r| r.writer = "https://writer.example.azurecontainerapps.io?q".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "a fragment",
+            |r| r.writer = "https://writer.example.azurecontainerapps.io#f".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "upper case",
+            |r| r.writer = "https://Writer.example.azurecontainerapps.io".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "not a DNS label",
+            |r| r.writer = "https://writer.ex_ample.azurecontainerapps.io".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "one domain label",
+            |r| r.writer = "https://writer.io".into(),
+            "check 2 (writer)",
+        ),
+        (
+            "another app",
+            |r| r.writer = "https://other.example.azurecontainerapps.io".into(),
+            "check 2 (writer/app_resource_id)",
+        ),
+    ];
+    for (row, edit, check) in rows {
+        let world = World::new();
+        let mut route = successor_route(&world);
+        edit(&mut route);
+        route_refused(row, staged_run(&world, route), check);
+    }
+    let world = World::new();
+    let route = successor_route(&world);
+    staged_run(&world, route.clone()).expect("the fixture's route reaches B");
+    staged_run(&world, route).expect("and the same route again");
+}
+
+/// CR-I8-2 (addition 4, check 3): for a routed tenant, whose transfer's
+/// slot anchors the predecessor's route, the successor keeps the
+/// predecessor's audience and lineage, and the predecessor is the
+/// directory's record for the tenant only if it is the slot's anchored
+/// route. Each difference refuses before B, with nothing written.
+#[test]
+fn cr_i8_2_a_routed_tenant_checks_its_anchored_predecessor() {
+    let predecessor = |world: &World| control_state::Route {
+        writer: "https://writer.old.azurecontainerapps.io".into(),
+        epoch: Some(world.lab.landed().epoch() - 1),
+        ..successor_route(world)
+    };
+    let digest = |route: &control_state::Route| control_state::route_digest(route);
+    let world = World::new();
+    let record = predecessor(&world);
+    route_tenant(&world, Some(&record), &digest(&record));
+    staged_run(&world, successor_route(&world)).expect("the predecessor's audience and lineage");
+    type Row = (
+        &'static str,
+        fn(&mut control_state::Route),
+        bool,
+        bool,
+        &'static str,
+    );
+    // (row, predecessor edit, anchored at the record, in the directory, check)
+    let rows: [Row; 4] = [
+        (
+            "another audience",
+            |r| r.audience = "vlite-predecessor".into(),
+            true,
+            true,
+            "check 3 (audience)",
+        ),
+        (
+            "another lineage",
+            |r| r.lineage += 1,
+            true,
+            true,
+            "check 3 (lineage)",
+        ),
+        (
+            "an anchor of another route",
+            |_| {},
+            false,
+            true,
+            "check 3 (expected_route): the predecessor is not the slot's anchored route",
+        ),
+        (
+            "an anchored route not in the directory",
+            |_| {},
+            true,
+            false,
+            "check 3 (expected_route): the slot's anchored route is not in the directory",
+        ),
+    ];
+    for (row, edit, anchored, listed, check) in rows {
+        let world = World::new();
+        let mut record = predecessor(&world);
+        edit(&mut record);
+        let anchor = if anchored {
+            digest(&record)
+        } else {
+            digest(&successor_route(&world))
+        };
+        route_tenant(&world, listed.then_some(&record), &anchor);
+        route_refused(row, staged_run(&world, successor_route(&world)), check);
+    }
+}
+
+/// CR-I8-2: once the transfer published its successor route (the slot's
+/// receipt), the predecessor's record is gone and the published route is
+/// the tenant's record. A retry with the same route reaches B, for a
+/// bootstrap and for a routed tenant alike. A retry with another route,
+/// even one that passes checks 1 and 2, refuses before B (check 3,
+/// published), with nothing written: it can never publish.
+#[test]
+fn cr_i8_2_a_published_route_admits_only_itself() {
+    let other = |world: &World| control_state::Route {
+        writer: "https://writer.other.azurecontainerapps.io".into(),
+        ..successor_route(world)
+    };
+    for routed in [false, true] {
+        let world = World::new();
+        if routed {
+            let predecessor = control_state::Route {
+                epoch: Some(world.lab.landed().epoch() - 1),
+                ..other(&world)
+            };
+            route_tenant(
+                &world,
+                Some(&predecessor),
+                &control_state::route_digest(&predecessor),
+            );
+        }
+        publish(&world, &successor_route(&world));
+        staged_run(&world, successor_route(&world))
+            .unwrap_or_else(|error| panic!("{routed}: the same route: {}", error.message));
+        route_refused(
+            &format!("{routed}: another route"),
+            staged_run(&world, other(&world)),
+            "check 3 (published)",
+        );
+    }
+}
+
+/// CR-I8-2: `run` checks the frozen route again once its stage is claimed,
+/// against the claimed T and the control state read then. A runner whose
+/// route fails a check, or whose route another run of the transfer
+/// published over after it was qualified, refuses after the claim, never
+/// `qualification_missing`'s unwired runner: custody is held, for the
+/// journal names the claimed stage at its fence, unclosed, and the slot
+/// stays the transfer's.
+#[test]
+fn cr_i8_2_a_claimed_run_checks_its_route_again() {
+    let world = World::new();
+    let (ops, state) = (world.lab.operations(), world.lab.objects());
+    let intent = world.lab.intent().clone();
+    let id = intent.operation_id.clone();
+    let authority = transfer::Authority::new(
+        world.authority.clone(),
+        "authority/",
+        "https://target.example/container",
+    );
+    let runner = |attempt: &str, fence: u64, route: control_state::Route| {
+        QualifiedSuffixRunner::new(
+            qualification::VerifiedSuffixQualification::for_test("measured-s8"),
+            transfer::StagedClaim {
+                attempt: attempt.into(),
+                fence,
+            },
+            world.invocation(binding(|_| {}), |_, _| {}).unwrap(),
+            route,
+            intent.clone(),
+            control(&world),
+        )
+    };
+    let work = |runner: &QualifiedSuffixRunner| {
+        transfer::suffix(ops, state, &authority, &intent, "worker-1", runner, NOW).unwrap_err()
+    };
+    let held = |stage: &str, fence: u64| {
+        let journal = ops.journal(&id).unwrap();
+        assert_eq!(
+            (journal.attempt.as_deref(), journal.fence, journal.closed),
+            (Some(stage), fence, false),
+            "{stage}: the claimed stage holds"
+        );
+        assert!(
+            matches!(
+                state.read().unwrap().0.lifecycle(TENANT).map(|entry| &entry.slot),
+                Some(super::super::Slot::Reserved { operation_id, .. }) if *operation_id == id
+            ),
+            "{stage}: the slot stays reserved"
+        );
+    };
+    let next = ops.suffix_predecessor(&id).unwrap().fence() + 1;
+    let mut late = successor_route(&world);
+    late.epoch = late.epoch.map(|epoch| epoch + 1);
+    let error = work(&runner("stage-1", next, late));
+    route_refused("a route at another epoch", Err(error), "check 1 (epoch)");
+    held("stage-1", next);
+    let qualified = runner("stage-2", next + 1, successor_route(&world));
+    publish(
+        &world,
+        &control_state::Route {
+            writer: "https://writer.other.azurecontainerapps.io".into(),
+            ..successor_route(&world)
+        },
+    );
+    let error = work(&qualified);
+    route_refused("another route published", Err(error), "check 3 (published)");
+    held("stage-2", next + 1);
 }

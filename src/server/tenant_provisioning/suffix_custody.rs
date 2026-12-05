@@ -1,5 +1,5 @@
-#![cfg_attr(not(test), allow(dead_code))]
-// S5 wires it into ClaimedInvocation::suffix_custody (item 8).
+//! DD-009 E7 lane I (item 8, PC): V's custody over a claimed invocation,
+//! reached through `ClaimedInvocation::suffix_custody`.
 
 use super::{
     Operations, Payload, transfer,

@@ -28,9 +28,9 @@
 //!   runs around every effect, and the ownership of epoch E's membership
 //!   seal (decision 39).
 //!
-//! Item 8 implements `connect` (section 10 of `dd009-e7-scope.md`). Item
-//! 0's scaffolds remain for K's and V's views, which refuse. See
-//! `dd009-e7-scope.md`, section 4, "Item 0 amendment 3".
+//! Item 8 implements `connect` (section 10 of `dd009-e7-scope.md`), and
+//! K's and V's views are PB's `absent_inputs` and PC's `held_custody`
+//! (section 15). See `dd009-e7-scope.md`, section 4, "Item 0 amendment 3".
 #![allow(dead_code)]
 
 use std::{path::Path, sync::Arc};
@@ -49,12 +49,9 @@ use crate::server::{
             Prerequisite, Runtime, S7Evidence, TrustedStoreScope,
         },
     },
-    image_quarantine::{self, Evidence, Unknown, records::RecordOwnership},
+    image_quarantine::{self, Evidence, records::RecordOwnership},
     reader_apply::closure::{self, ClosureError},
-    writer_authority::image::{
-        capacity::CapacityFile,
-        membership::{MembershipOwnership, Seal},
-    },
+    writer_authority::image::{capacity::CapacityFile, membership::MembershipOwnership},
 };
 
 /// The trusted clock: the server's own, never a request's.
@@ -890,16 +887,24 @@ impl ClaimedInvocation {
         }
     }
 
-    /// K's ABSENT plan inputs (AB1), composed by I from R and B. Refuses
-    /// until item 8.
-    pub(in crate::server) fn absent_plan_inputs(&self) -> Arc<dyn AbsentPlanInputs> {
-        Arc::new(Unwired)
+    /// K's ABSENT plan inputs (AB1) over this claimed invocation, with the
+    /// run's frozen successor `route` (CR-I8-2): PB's
+    /// [`super::absent_inputs::absent_inputs`], composed from R and B.
+    pub(in crate::server) fn absent_plan_inputs(
+        &self,
+        route: control_state::Route,
+    ) -> Arc<dyn AbsentPlanInputs> {
+        super::absent_inputs::absent_inputs(self, route)
     }
 
-    /// V's custody view (lane V request 2), implemented by I over this
-    /// claimed invocation. Refuses until item 8.
-    pub(in crate::server) fn suffix_custody(&self) -> Arc<dyn SuffixCustody> {
-        Arc::new(Unwired)
+    /// V's custody view (lane V request 2) over this claimed invocation, for
+    /// the successor startup `observed` in this run: PC's
+    /// [`super::suffix_custody::held_custody`].
+    pub(in crate::server) fn suffix_custody(
+        &self,
+        observed: contract::StartupBinding,
+    ) -> Arc<dyn SuffixCustody> {
+        super::suffix_custody::held_custody(self, observed)
     }
 }
 
@@ -981,9 +986,6 @@ pub(in crate::server) trait AbsentPlanInputs: Send + Sync {
     fn live_route(&self) -> Result<closure::Route, ClosureError>;
 }
 
-const UNWIRED: &str = "DD-009 E7 amendment 3: K's ABSENT plan inputs are wired by item 8";
-const UNWIRED_CUSTODY: &str = "DD-009 E7 amendment 3: V's suffix custody is wired by item 8";
-
 /// V's view of the held transfer (lane V request 2): each round's exact
 /// expected lifecycle, and, as its [`RecordOwnership`], the live ownership
 /// check S6's ledger runs around every effect
@@ -1032,52 +1034,9 @@ pub(in crate::server) trait SuffixCustody:
     ) -> Evidence<image_quarantine::Lifecycle>;
 }
 
-struct Unwired;
-
-impl AbsentPlanInputs for Unwired {
-    fn roster(&self) -> Result<AbsentRoster, ClosureError> {
-        Err(ClosureError::Unavailable(UNWIRED))
-    }
-
-    fn target_route(
-        &self,
-        _: &contract::StartupBinding,
-    ) -> Result<control_state::Route, ClosureError> {
-        Err(ClosureError::Unavailable(UNWIRED))
-    }
-
-    fn control_generation(&self) -> Result<u64, ClosureError> {
-        Err(ClosureError::Unavailable(UNWIRED))
-    }
-
-    fn live_route(&self) -> Result<closure::Route, ClosureError> {
-        Err(ClosureError::Unavailable(UNWIRED))
-    }
-}
-
-impl RecordOwnership for Unwired {
-    fn check(&self, _: &image_quarantine::Lifecycle) -> Evidence<()> {
-        Err(Unknown::Missing(UNWIRED_CUSTODY))
-    }
-}
-
-impl MembershipOwnership for Unwired {
-    fn check(&self, _: &Seal) -> Evidence<()> {
-        Err(Unknown::Missing(UNWIRED_CUSTODY))
-    }
-}
-
-impl SuffixCustody for Unwired {
-    fn expected_lifecycle(
-        &self,
-        _: &contract::SuffixIdentity,
-        _: &contract::VolumeRoundRef,
-        _: &closure::ResolvedClosure,
-    ) -> Evidence<image_quarantine::Lifecycle> {
-        Err(Unknown::Missing(UNWIRED_CUSTODY))
-    }
-}
-
+#[cfg(test)]
+#[path = "trusted_invocation_connect_tests.rs"]
+mod connect_tests;
 #[cfg(test)]
 #[path = "trusted_invocation_tests.rs"]
 mod tests;

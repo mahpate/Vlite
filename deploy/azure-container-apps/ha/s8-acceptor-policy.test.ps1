@@ -265,9 +265,10 @@ try {
 
 # --- The real checkout: the owners' lists, decision 41's constants, and the committed bytes. ---
 $real = New-VLiteS8AcceptorPolicy -Root $script:RealRoot
-# S7a's 117 (decision 41 section 1.7), and its canonical bytes' SHA-256. Item 9's growth to 121 changes both deliberately.
-Assert (@($real.s7.required_cases).Count -eq 117) "S7 has $(@($real.s7.required_cases).Count) required cases, not S7a's 117"
-Same (Get-CaseSha256 $real.s7.required_cases) 'b3bf02db7e5b20cfc7d172a67c56e9c5691c271966b5c30b89ed68b6c2907278' 'the S7 cases are not S7a''s list'
+# S7a's list (decision 41 section 1.7), and its canonical bytes' SHA-256: 117 at HA batch 52, and 121 since E7 item 9
+# added its four D2 lib tests to HA_AZURITE_LIB_TESTS (the coordinator's ruling: that commit regenerates this draft).
+Assert (@($real.s7.required_cases).Count -eq 121) "S7 has $(@($real.s7.required_cases).Count) required cases, not S7a's 121"
+Same (Get-CaseSha256 $real.s7.required_cases) 'd54c85a308179466a2b638e0134db26c55647cd53b459bd2ff16793db33d3035' 'the S7 cases are not S7a''s list'
 Same "$($real.s7.workflow_path)/$($real.s7.job_name)" '.github/workflows/ci.yml/ha-azurite' 'the S7 job'
 Same (@($real.capabilities | ForEach-Object { "$($_.kind)/$($_.job_name)/$($_.protocol)/$(@($_.required_cases).Count)/$(@($_.residuals).Count)" }) -join ',') `
     's2-c/ha-s2-c/vlite.s2-c/1/131/5,s3-b2/ha-s3-b2/vlite.s3-b2/1/32/2,cr-s4-1/ha-cr-s4-1/vlite.cr-s4-1/1/21/5' 'the capabilities are not the owners'''

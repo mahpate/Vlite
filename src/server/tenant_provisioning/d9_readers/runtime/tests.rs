@@ -4,6 +4,7 @@
 use super::*;
 use crate::server::{
     cloud_backup::{
+        Blob, Cond,
         fake::{Fault, Memory, Op},
         sha_hex,
     },
@@ -331,6 +332,51 @@ fn the_image_receipt_is_read_once_and_bounded() {
     memory.set_raw(NAME, GOLDEN);
     memory.fault(Op::Get, NAME, Fault::Refuse, 0, 1);
     refused(read_image_receipt(&memory, NAME), "could not be read");
+    // A store that returns more than it was asked for is refused too.
+    let unbounded = Unbounded(Memory::default());
+    unbounded.0.set_raw(NAME, GOLDEN);
+    assert_eq!(read_image_receipt(&unbounded, NAME).unwrap(), GOLDEN);
+    unbounded
+        .0
+        .set_raw(NAME, &vec![b' '; MAX_IMAGE_RECEIPT_BYTES as usize + 1]);
+    refused(
+        read_image_receipt(&unbounded, NAME),
+        "larger than its bound",
+    );
+}
+
+/// A store that ignores `get`'s bound, as a misbehaving remote could.
+struct Unbounded(Memory);
+
+impl ObjectStore for Unbounded {
+    fn get(&self, name: &str, _: u64) -> Result<Blob, StoreError> {
+        self.0.get(name, u64::MAX)
+    }
+    fn download(
+        &self,
+        name: &str,
+        out: &mut dyn std::io::Write,
+        _: u64,
+    ) -> Result<u64, StoreError> {
+        self.0.download(name, out, u64::MAX)
+    }
+    fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
+        self.0.put(name, bytes, cond)
+    }
+    fn put_file(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+        cond: Cond<'_>,
+    ) -> Result<String, StoreError> {
+        self.0.put_file(name, path, cond)
+    }
+    fn delete(&self, name: &str) -> Result<(), StoreError> {
+        self.0.delete(name)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        self.0.list(prefix)
+    }
 }
 
 /// `runtime()`: W7's digest, the fresh hash and this process's platform,
