@@ -989,7 +989,7 @@ fn cli_prints_the_accepted_line_naming_the_stored_object() {
         &cli_args(&c, admin.path(), "3"),
         "usage",
         &mut out,
-        |files: &D9Files| {
+        |files: &DrvFiles| {
             let busy = super::super::admin::hold_admin_dir(admin.path(), "usage").unwrap_err();
             assert_eq!(busy.code, "admin_dir_busy");
             assert_eq!(files.control_target, Path::new("control-target.json"));
@@ -1030,7 +1030,7 @@ fn cli_prints_the_accepted_line_naming_the_stored_object() {
         &cli_args(&c, admin.path(), "4"),
         "usage",
         &mut adopted,
-        |_: &D9Files| Ok(&c),
+        |_: &DrvFiles| Ok(&c),
     )
     .unwrap();
     assert_eq!(only_line(&adopted), (marker, line));
@@ -1041,7 +1041,7 @@ fn cli_prints_the_accepted_line_naming_the_stored_object() {
 /// the line's code.
 fn refused_line<'a>(
     args: &[OsString],
-    connect: impl FnOnce(&D9Files) -> Result<&'a Connection, ApiError>,
+    connect: impl FnOnce(&DrvFiles) -> Result<&'a Connection, ApiError>,
 ) -> (String, Value) {
     let mut out = Vec::new();
     let error = cli(args, "usage", &mut out, connect).unwrap_err();
@@ -1065,7 +1065,7 @@ fn refused_line<'a>(
 fn cli_prints_the_refused_line_for_every_refusal() {
     let c = Connection::new();
     let admin = tempfile::tempdir().unwrap();
-    let never = |_: &D9Files| -> Result<&Connection, ApiError> { panic!("connected") };
+    let never = |_: &DrvFiles| -> Result<&Connection, ApiError> { panic!("connected") };
     let args = |n: &str, edit: &dyn Fn(&mut Vec<OsString>)| {
         let mut args = cli_args(&c, admin.path(), n);
         edit(&mut args);
@@ -1148,7 +1148,7 @@ fn cli_fails_when_the_accepted_line_cannot_be_written() {
         &cli_args(&c, admin.path(), "0"),
         "usage",
         &mut Closed,
-        |_: &D9Files| Ok(&c),
+        |_: &DrvFiles| Ok(&c),
     )
     .unwrap_err();
     assert!(error.starts_with("internal_error: "), "{error}");

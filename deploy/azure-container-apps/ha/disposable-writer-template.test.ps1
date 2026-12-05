@@ -146,6 +146,64 @@ foreach ($entry in @($projection.secrets)) {
     $name = $entry.secretRef -replace '-g7\z', '-g1'
     Assert ($script:VLiteS8SecretFiles[$name] -ceq $entry.path) "The S8 harness projects $name to another file than $($entry.path)."
 }
+# The /ready secret-projection witness plans each role's files in src/server/secret_projection.rs role_files, as
+# written there, and answers 503 for any file it did not plan. templates.ps1 must project exactly those sets,
+# the disposable-v1 writer's capacity profile included ("writer+capacity", --writer-image-capacity-file), and
+# secret-materialization.ps1 must plan the legacy ones.
+$roleFilesSource = Join-Path (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..' '..' '..')).Path 'src/server/secret_projection.rs'
+$roleFiles = [regex]::Match((Get-Content -Raw -LiteralPath $roleFilesSource), '(?s)\nfn role_files\(.*?\r?\n\}\r?\n').Value
+$planned = @{}
+foreach ($arm in [regex]::Matches($roleFiles, '(?s)\(?"([a-z]+)"(?:,\s*(true|false)\))?\s*=>\s*Some\(&\[(.*?)\]\)')) {
+    $key = $arm.Groups[1].Value + $(if ($arm.Groups[2].Value -ceq 'true') { '+capacity' } else { '' })
+    $names = [string[]]@([regex]::Matches($arm.Groups[3].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    $ordered = [string[]]$names.Clone(); [Array]::Sort($ordered, [StringComparer]::Ordinal)
+    Assert (($names -join ',') -ceq ($ordered -join ',')) "secret_projection.rs role_files lists the $key files out of byte order."
+    Assert (-not $planned.ContainsKey($key)) "secret_projection.rs role_files lists the $key files twice."
+    $planned[$key] = $names -join ','
+}
+function Get-TestProjectedFiles($Template) {
+    $paths = [string[]]@(@($Template.properties.template.volumes | Where-Object storageType -CEQ 'Secret')[0].secrets |
+        ForEach-Object { $_.path })
+    [Array]::Sort($paths, [StringComparer]::Ordinal)
+    $paths -join ','
+}
+$gatewaySecrets = @{
+    'verify-g7' = '{"test_only":"public-bundle"}'; 'control-target-g7' = '{"test_only":"control"}'
+    'gw-seed-g7' = 'TEST-ONLY-PRIVATE-SEED'; 'gateway-config-g7' = (ConvertTo-TestJson (New-VLiteHaGatewayConfig $config))
+}
+$readers = $config.Clone()
+$readerKeys = @{
+    EnableReaders = $true; ReaderName = 'test-reader'; ReaderAudience = 'test-reader'
+    ReaderIdentityId = "$groupId/providers/Microsoft.ManagedIdentity/userAssignedIdentities/test-reader"
+    ReaderCpu = 0.25; ReaderMemory = '0.5Gi'; ReaderMinReplicas = 1; ReaderMaxReplicas = 3; ReaderHttpConcurrency = 5
+    ReaderCapacityBytes = 1048576; ReaderStalenessBoundMs = 10000; ReaderPollIntervalMs = 100
+    ReaderTerminationGracePeriodSeconds = 4; ReaderStartupBudgetSeconds = 100; ReaderStopBudgetMs = 1000
+    ReaderTargetFile = '/run/vlite/archive-target.json'; FollowerDir = '/data'
+}
+foreach ($key in $readerKeys.Keys) { $readers[$key] = $readerKeys[$key] }
+$readerTrust = $readers.Clone(); $readerTrust.Audience = $readers.ReaderAudience
+$readerSecrets = @{
+    'verify-g7' = '{"test_only":"public-bundle"}'; 'control-target-g7' = '{"test_only":"control"}'
+    'backend-trust-g7' = (ConvertTo-TestJson (New-VLiteHaTrustConfig $readerTrust)); 'archive-target-g7' = '{"test_only":"archive"}'
+    'reader-config-g7' = (ConvertTo-TestJson (New-VLiteHaReaderApplyConfig $readers))
+}
+$rendered = @{
+    'gateway' = Get-TestProjectedFiles (New-VLiteHaGatewayTemplate $config $environmentId $gatewaySecrets 'rev7')
+    'writer' = Get-TestProjectedFiles $legacy
+    'writer+capacity' = Get-TestProjectedFiles $writer
+    'reader' = Get-TestProjectedFiles (New-VLiteHaReaderTemplate $readers $environmentId $readerSecrets 'rev7')
+}
+foreach ($key in @($rendered.Keys | Sort-Object)) {
+    Assert ($planned[$key] -ceq $rendered[$key]) "templates.ps1 projects the $key files [$($rendered[$key])], but secret_projection.rs role_files plans [$($planned[$key])]."
+}
+$plannedKeys = [string[]]@($planned.Keys); [Array]::Sort($plannedKeys, [StringComparer]::Ordinal)
+Assert (($plannedKeys -join ',') -ceq 'gateway,reader,writer,writer+capacity') "secret_projection.rs role_files plans other sets than templates.ps1 projects: $($plannedKeys -join ',')."
+Assert ($script:VLiteHaRoleProjections.Count -eq 3) 'secret-materialization.ps1 plans other roles than gateway, writer and reader.'
+foreach ($role in @('gateway', 'writer', 'reader')) {
+    $paths = [string[]]@($script:VLiteHaRoleProjections[$role] | ForEach-Object { $_[2] })
+    [Array]::Sort($paths, [StringComparer]::Ordinal)
+    Assert (($paths -join ',') -ceq $planned[$role]) "secret-materialization.ps1 plans the $role files [$($paths -join ',')], but secret_projection.rs role_files plans [$($planned[$role])]."
+}
 $missing = New-TestSecrets $clean; $missing.Remove('writer-image-capacity-g7')
 Assert-Throws { New-VLiteHaWriterTemplate $clean $environmentId $missing 'rev7' } 'writer-image-capacity-g7'
 $blank = New-TestSecrets $clean; $blank['writer-image-capacity-g7'] = ' '

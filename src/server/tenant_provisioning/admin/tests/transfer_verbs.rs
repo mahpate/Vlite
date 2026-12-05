@@ -210,7 +210,7 @@ impl Lab {
             Some(&self.log()),
             Command::Transfer {
                 tenant: request["request"]["tenant_id"].as_str().unwrap().into(),
-                request: request.to_string().into_bytes(),
+                request: RequestSource::File(request.to_string().into_bytes()),
                 authority: authority(&self.target, prefix),
             },
         )
@@ -388,10 +388,12 @@ fn work_on(
         control,
         log,
         Command::TransferWork {
-            operation: operation.into(),
+            work: TransferWorkSource::Operation {
+                operation: operation.into(),
+                suffix: None,
+            },
             attempt: attempt.into(),
             authority: authority(target, AUTHORITY),
-            suffix: None,
         },
     )
 }
@@ -1388,10 +1390,12 @@ fn dd009_work_and_cancel_act_only_over_the_authority_the_transfer_names() {
             &lab.control,
             Some(&lab.log()),
             Command::TransferWork {
-                operation: id.clone(),
+                work: TransferWorkSource::Operation {
+                    operation: id.clone(),
+                    suffix: None,
+                },
                 attempt: "worker-1".into(),
                 authority: other(&lab.target),
-                suffix: None,
             },
         )
         .unwrap_err();
@@ -2525,9 +2529,11 @@ async fn dd009_a_transfer_acts_only_from_the_command_line_over_its_store() {
     assert_eq!(report["tenant"], json!({"routed": true, "reserved": false}));
     let submitted = run_f(Command::Transfer {
         tenant: ROUTED.into(),
-        request: request("transfer-1", ROUTED, &report)
-            .to_string()
-            .into_bytes(),
+        request: RequestSource::File(
+            request("transfer-1", ROUTED, &report)
+                .to_string()
+                .into_bytes(),
+        ),
         authority: authority(&target, AUTHORITY),
     })
     .unwrap();
@@ -2581,10 +2587,12 @@ async fn dd009_a_transfer_acts_only_from_the_command_line_over_its_store() {
         .unwrap()
         .to_owned();
     let error = run_f(Command::TransferWork {
-        operation: readers,
+        work: TransferWorkSource::Operation {
+            operation: readers,
+            suffix: None,
+        },
         attempt: "worker-1".into(),
         authority: authority(&target, AUTHORITY),
-        suffix: None,
     })
     .unwrap_err();
     assert_eq!(error.code, "operation_request_invalid");
@@ -2617,9 +2625,11 @@ async fn dd009_an_https_cancel_of_a_transfer_changes_nothing_at_any_stage() {
             None,
             Command::Transfer {
                 tenant: ROUTED.into(),
-                request: request("transfer-1", ROUTED, &report)
-                    .to_string()
-                    .into_bytes(),
+                request: RequestSource::File(
+                    request("transfer-1", ROUTED, &report)
+                        .to_string()
+                        .into_bytes(),
+                ),
                 authority: authority(&target, AUTHORITY),
             },
         )
@@ -4570,3 +4580,7 @@ fn dd009_e5w_the_driver_keeps_a_pending_suffix_durable() {
 /// through `work`.
 #[path = "transfer_composition.rs"]
 mod composition;
+
+/// DD-009 decision 41 W6: these verbs in a drv job, over this harness.
+#[path = "transfer_requests.rs"]
+mod requests;
