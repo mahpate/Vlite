@@ -39,7 +39,7 @@ The coordinator issued these after decision 20, under the user's delegation. The
   - ValidateInputs, Plan and Tool make no Azure call, and Postflight only reads. Image and Run refuse until the go.
   - The proposed `CARGO_TARGET_DIR`, `TMP` and `AZURE_CONFIG_DIR` lines are not part of it. Tool builds into its own run-owned target directory, and every token request names the S8 subscription.
 - **Section 3, preconditions.**
-  - The inputs are `s8-inputs` version 6 (version 6 adds `runActor`, decision 36 item 6). The S1-S7 slice mappings, the frozen S2 help line and flags, and the hash-pinned records are checked before any Azure call.
+  - The inputs are `s8-inputs` version 7 (version 6 adds `runActor`, decision 36 item 6; version 7 adds `logWorkspaceCustomerId` and the optional `producerPolicyApproval`, the h-wiring rulings on D4 and D5). The S1-S7 slice mappings, the frozen S2 help line and flags, and the hash-pinned records are checked before any Azure call.
   - The writers' capacity input is `--writer-image-capacity-file` (decision 24(d), schema `vlite.writer-image-capacity/1`). Its budgets come from an approved measurement manifest, never fixture numbers, and startup refuses drift in its platform fields.
   - A disposable-v1 writer refuses a memory-bindings file, and so does a strict reader (decision 27 and its addendum 1). S8's tenant is not a memory tenant.
 - **Section 4, the resource plan** (decisions 20(d), 25(b) and 26 Q9).
