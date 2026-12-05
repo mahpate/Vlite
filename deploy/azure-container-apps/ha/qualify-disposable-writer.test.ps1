@@ -379,6 +379,13 @@ if ($GitEnvMutants) {
 }
 $scratch = Join-Path $env:TEMP ("vlite-s8-inputs-" + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory $scratch
+# No case may run the real Azure CLI, even through a regression that drops an injected seam: the whole suite runs with an
+# empty profile (no token to give) and without CLI telemetry (no process left behind), and its last check is that the
+# profile is still empty. A batch-72 mutant that dropped the cleanup exporter reached the live exporter's az.
+$suiteAzure = @{ config = $env:AZURE_CONFIG_DIR; telemetry = $env:AZURE_CORE_COLLECT_TELEMETRY; empty = (Join-Path $scratch 'no-azure-profile-suite') }
+$null = New-Item -ItemType Directory $suiteAzure.empty
+$env:AZURE_CONFIG_DIR = $suiteAzure.empty
+$env:AZURE_CORE_COLLECT_TELEMETRY = 'false'
 try {
     # Every path comes from the suite's own location, never its caller's: started from another
     # repository, a CWD-relative git call resolved that repository (HA-COORD 2026-12-02). So the
@@ -7115,8 +7122,16 @@ try {
         Refuses { Assert-VLiteS8CommandScope $case[0] (@($base) + @($case[2])) } $case[3]
     }
     $script:VLiteS8DriverSteps = $f2gProduction
+    # az writes its profile files on any run, so both empty profiles (the suite's and the command line cases') are still
+    # empty only if no case, in process or in a child, ran it.
+    $azRan = @(foreach ($azDir in @($suiteAzure.empty, (Join-Path $scratch 'no-azure-profile'))) {
+            if (Test-Path -LiteralPath $azDir) { Get-ChildItem -LiteralPath $azDir -Recurse -Force | ForEach-Object { $_.FullName } }
+        })
+    Assert ($azRan.Count -eq 0) "A case ran the Azure CLI: $($azRan -join ', ')"
     Write-Output "qualify-disposable-writer: $script:Checks checks passed"
 } finally {
+    $env:AZURE_CONFIG_DIR = $suiteAzure.config
+    $env:AZURE_CORE_COLLECT_TELEMETRY = $suiteAzure.telemetry
     # The caller's directories come back first: Windows can't delete a process's current directory.
     if ($script:ForeignPushed) { Pop-Location }
     [Environment]::CurrentDirectory = $callerDirectory
