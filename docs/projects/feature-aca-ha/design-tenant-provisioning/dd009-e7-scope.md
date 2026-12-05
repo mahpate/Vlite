@@ -204,6 +204,7 @@ fn verify(acceptance: &D9Acceptance, invocation: &Invocation<'_>, c4: &VerifiedC
 - Frozen: the wire, the opaque `VerifiedSuffixQualification` and its `measurement_profile()` (the verified capacity file's `measurement_profile_id`, which lane I binds into E5's `IdentityContext`), and the four functions' names, inputs and results.
 - Provisional: `LiveBindings`, which G finalizes and lane I implements.
 - **Amended 2026-12-04 (CR-I8-3, coordinator ruling):** `VerifiedSuffixQualification::for_test(measurement_profile)` exists only under `#[cfg(test)]`, never behind a feature, with `pub(in crate::server)` visibility, for lane I's composition tests. It mirrors `VerifiedCampaignC4::for_test` (`dd009-e7-g.md`). Production constructs one only through `verify`, and at least one composition test still goes through G's real `verify` and refuses (section 13).
+- **Amended (item 8, section 16):** `VerifiedSuffixQualification` keeps the verified capacity file's measurement (`CapacityFile::measurement`: its `measurement_profile_id`, and its raw SHA-256 as `capacity_profile_digest`). `measurement() -> &MeasurementProfile` returns it, `measurement_profile()` reads its ID, and `for_test(measurement: MeasurementProfile)` replaces `for_test(measurement_profile)`.
 
 **I** (`reservation_context.rs`, a phase-two child; `suffix_context.rs`; `production.rs`):
 
@@ -224,6 +225,7 @@ fn run(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded, context: 
 Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives in `suffix_context.rs`, so `transfer::SuffixRunner` stays `pub(super)`.
 - **Amended (item 8: amendment 3 note 4, section 11; the composition slice, section 13):** `QualifiedSuffixRunner::new(qualification, claim, invocation, intent, control)` replaces `new(VerifiedSuffixQualification)`. The runner keeps the invocation G verified, claims the stage B's C4 verified, and works on the control target that invocation was connected with.
 - **Amended (CR-I8-2, section 14):** `QualifiedSuffixRunner::new(qualification, claim, invocation, route, intent, control)` and `StagedSuffix::qualify(ops, objects, operation, invocation, route, control, c4)`. The run's successor route is read and decoded once (`--successor-route-file`), checked before the staged claim and again once claimed, and kept by the runner.
+- **Amended (item 8, section 16):** the run is `fn run(ops: &Operations, claimed: &ClaimedInvocation, context: &IdentityContext, startup: &image_quarantine::Context, qualification: &VerifiedSuffixQualification, route: &control_state::Route) -> Result<SuffixResult, ApiError>`. It takes the held transfer, T and the grant from `claimed`, and the frozen successor route from the runner. `startup` is `suffix_context::startup_context(intent, landed, qualification) -> Result<image_quarantine::Context, ApiError>`, the context `context` binds by digest. `ProductionPorts<'a>` borrows the claimed invocation. Lane I's views gain `Held::shared_objects() -> Arc<Objects>` and `NoReadersCampaign::no_readers_authorization() -> Result<closure::ObjectRef, ClosureError>`.
 - `transfer.rs` is no longer untouched: `SuffixRunner` gains `staged()` (section 11); `run` takes T and the grant shared (`&Arc<TransferLanded>`, `&Arc<SuffixOwned>`); and `resumable` refuses with a staged runner's `ready()` refusal (section 13).
 
 ## 4. D9 and C4 (rulings 5 and 6, as decision 35 amends them)
@@ -1492,5 +1494,139 @@ This slice wires both into `ClaimedInvocation` and deletes the scaffold.
 - `cargo fmt --all -- --check`: clean;
 - `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
 - `cargo test --locked --features server --lib --no-fail-fast`: 4177 passed, 0 failed, 13 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+
+## 16. Lane I: `production::run` (item 8)
+
+Item 0 froze `Operations::suffix_context` and `production::run` as stubs that refuse `qualification_missing`. This section wires both, and the runner that calls them, in two sub-slices: D1, the identity context; D2, the ports, the take-overs and the runner. D3 follows S2's offline world (`tenant_provisioning/suffix_world.rs`, pre-registered in `4383e663`): the end-to-end and interleaving tests through the real ports.
+
+**D1: the identity context.**
+- `Operations::suffix_context(intent, landed, reservation, qualification)` returns E5's `IdentityContext`:
+  - `reservation_id` and `reservation_generation`: the reservation T ran under (`resolve_suffix_reservation`, section 7);
+  - `measurement_profile`: G's `measurement_profile()`;
+  - `context_digest`: the SHA-256 of the JSON encoding of the successor's expected startup context, `startup_context` below.
+- `suffix_context::startup_context(intent, landed, qualification)` is that context, S2's `image_quarantine::Context`:
+  - `writer_profile`: `disposable-v1`;
+  - `incarnation`, `scope` and `lineage`: those of T's record;
+  - `store_prefix`: the transfer target's `authority_prefix`;
+  - `measurement`: G's verified measurement.
+
+  It is exactly the context a disposable-v1 attempt registers before `register_member` (`writer_authority/disposable.rs`). There `store_prefix` is the archive target's prefix, which every invocation binds to the transfer target's `authority_prefix`: `claimed_shared` checks it, and so do `reader_inputs.rs` and the closure adapter. The startup adapter requires the successor's registered context to equal it (`registered.context != self.context`), so the identity binds the one context S admits.
+- T must be this transfer's: its operation, at the target's L, over the target's installation, scope and lineage. Otherwise it is 409 `operation_state_invalid`.
+- **G's amendment.** S5 is G's accountable lane (section 2). `VerifiedSuffixQualification` now keeps the verified capacity file's measurement (`CapacityFile::measurement`): its `measurement_profile_id`, and its raw SHA-256 as `capacity_profile_digest`. `verify` sets it.
+  - `measurement_profile()` reads its ID, and `measurement()` returns it;
+  - `for_test` takes a `MeasurementProfile`. Section 3 is amended.
+  - This settles section 15's binding on `production::run`: the expected context's capacity digest is that of the capacity file G verified.
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::item8_the_identity_context_is_ts_reservation_and_gs_measurement` | Every field. `startup_context` is the expected `Context`. The digest is the SHA-256 of its JSON. Another capacity digest gives another digest. Another operation, L, installation, scope or lineage refuses 409 `operation_state_invalid` |
+| `suffix::qualification::tests::positive_publish_read_verify_and_exact_retry` (extended) | `verified.measurement()` is `measured-s8` with the accepted capacity file's raw SHA-256 |
+
+**D1 red.** Before D1, `suffix_context` refused `qualification_missing`, so the identity test panicked on that `Err` (`d1-red.txt`).
+
+**D1 mutants** (`mutations-d1.ps1` over `mutate2.ps1`, results in `d1-mutants.txt`). Each is one exact replacement, restored and hash-checked after its run.
+- They ran on `4383e663` plus the D1 working tree.
+- The selectors are `server::tenant_provisioning::trusted_invocation` and `suffix::qualification`, which hold every caller of `suffix_context`, `startup_context` and G's measurement. The baseline is 53 passed, 0 failed.
+- The D1 code then moved unchanged, by fast-forwards, onto batch 58 (`b16c099f`) and batch 59 (`85ac50c8`), where these selectors pass again (section 16's validation).
+
+| Id | Patch | Killed by |
+|---|---|---|
+| D1-R1 | `suffix_context` returns the pre-change refusal | the identity test |
+| D1-M1 | the expected context's measurement has no capacity digest | the identity test |
+| D1-M2 | the expected context has no measurement | the identity test |
+| D1-M3 | the reservation generation plus one | the identity test |
+| D1-M4 | the reservation ID taken from the operation | the identity test |
+| D1-M5 | the digest taken over the context without its measurement | the identity test |
+| D1-M6 | `store_prefix` from the authority store ID. The first run hit a locked test executable (LNK1104); the rerun is recorded | the identity test |
+| D1-M7 | `incarnation` from the scope | the identity test |
+| D1-M8 to D1-M12 | one T check removed each: operation, L, installation, scope, lineage | the identity test, at that check's row |
+| G-M1 | G's `verify` drops the capacity digest: the pre-change G | `positive_publish_read_verify_and_exact_retry` |
+| G-M2 | `measurement_profile()` reads the capacity digest | `positive_publish_read_verify_and_exact_retry` and the identity test |
+
+**D2: the ports, the take-overs and the runner.**
+
+`production::run(ops, claimed, context, startup, qualification, route)` (section 3 is amended) runs in this order:
+1. `startup` must be the context `context` binds (the SHA-256 of its JSON is `context_digest`), carrying G's verified measurement. Otherwise it is 409 `operation_state_invalid`, before any port exists.
+2. It builds `ProductionPorts` (below).
+3. Unless cancellation was requested, it installs every resource fence before E5 dispatches anything (I1):
+   - R's guard take-over (`Guards::take_over_suffix`);
+   - then R's control-state take-over (`Objects::take_over_suffix`, at the invocation's clock).
+
+   A cancelled suffix installs neither. The control state refuses a cancelled slot's fence, and under cancellation the driver only settles.
+4. It runs E5's driver (`run_suffix`) and returns its `SuffixResult`. Pending keeps custody, and only E5's resolved completion reaches E6.
+
+`ProductionPorts<'a>` builds one adapter per port over the claimed invocation:
+- **Handoff (R):** `HandoffAdapter` over the guard beside the authority pair's record (`Guards::new(authority store, authority prefix)`), for the binding's tenant. It is fenced at the grant's `ResourceOwner`.
+- **Route (R):** `RouteAdapter` over the held control state (`Held::shared_objects`; `Held` now keeps an `Arc<Objects>`). It is fenced at the same owner, toward the frozen route (CR-I8-2), with the plan digest below.
+  - Both of R's adapters take the grant's live journal check, `Operations::suffix_holds` over the held grant, as their owner check.
+- **Startup (S):** `StartupAdapter` over:
+  - the invocation's sets, and its archive target, decoded from the bytes `connect` read;
+  - the transfer target's authority store;
+  - the expected `startup` context;
+  - E+1's attempt membership (`MembershipClaimHistory` at T's epoch).
+- **Admission (A):** S3's `Adapter` over T's record, at the route's binding generation. That is addition 3's one value, which CR-I8-2 checks against `ROUTE_BINDING_GENERATION`.
+- **Closure (K):** `Replay`, built when E5 first binds it.
+  - It verifies the successor's strict enrollment at T's record and the route's binding generation, as A does.
+  - It binds the closure to that enrollment's epoch, writer, nonce and memory-binding generation, to the identity's operation and L, and to the seed's ABSENT authorization the held transfer names. That authorization comes from `NoReadersCampaign::no_readers_authorization`, which is B's loader as B's roster reads it.
+  - It wraps K's `ClosureAdapter::verified(..)` with PB's absent inputs and B's authorizer.
+  - Every later call requires that binding. Before E5 binds one, they are `Changed`.
+- **Classification (V):** `Classification`, built when E5 first reaches it, over the startup E5 bound K to:
+  - E's membership in the authority pair (`Membership::open` at the successor's epoch minus one);
+  - PC's custody of that startup;
+  - the invocation's clock, as the seal time.
+
+  Before a startup is bound, it is Pending.
+- **Plan digest (R's `PlanDigest`):** for every route read and publication:
+  - It re-reads S's startup and A's first head and admission, fresh.
+  - It resumes K3 under E5's own owner: the driver's `owner`, the SHA-256 of the identity's operation and attempt, at the grant's fence.
+  - The plan's proof must be the digest E5 derives from that startup, admission and K3 checkpoint. The plan's route must be K3's planned route: its digest, generation and binding generation.
+  - It then returns K3's retained plan digest.
+  - A pending or unresolved read is 503. A refusal stays itself.
+
+The runner, `QualifiedSuffixRunner::run`, after `claimed_shared` and CR-I8-2's second check:
+- resolves the reservation T ran under (`resolve_suffix_reservation` over the phase-two journal at T's receipt);
+- then `suffix_context` and `startup_context`;
+- then `production::run`.
+
+`trusted_invocation.rs` drops its module-level `allow(dead_code)`. `production::run` reaches every accessor, and clippy finds nothing dead.
+
+| Test (`server::tenant_provisioning::trusted_invocation::tests`) | Pins |
+|---|---|
+| `item8_a_qualified_run_claims_exactly_its_verified_stage` (amended) | It now runs over `World::over`: T moved the invocation's own authority pair, so its guard and record are where a production run finds them. The claimed stage runs E5 and is `Pending("suffix evidence pending")`, with custody held, where the scaffold refused |
+| `item8_a_qualified_run_fences_its_resources_then_drives_e5` | For two successive stages, each run: is Pending; leaves the guard `write_enabled`, with that stage's owner; leaves the control state's `suffix_fences` exactly that stage's owner; has E5 journal `LandedBound` then `HandoffConfirmed` for the stage; keeps the slot reserved, with no terminal (I3, for Pending at the startup port) |
+| `item8_a_cancelled_suffix_installs_no_fence_and_only_settles` | A cancelled grant, which the adopting claim takes: the run is Pending, and the guard and the control state are unchanged |
+| `item8_the_production_run_needs_the_startup_context_its_identity_binds` | Another startup context, or another measurement: 409 `operation_state_invalid`, with nothing written |
+
+**D2 red.** The first three tests failed on the pre-D2 runner, which refused `qualification_missing` ("the production suffix runner is not implemented yet"); see `d2-red.txt`. The fourth needs `run`'s new signature, so its red is D2-M4 and D2-M5.
+
+**D2 mutants** (`mutations-d2.ps1` over `mutate2.ps1`, results in `d2-mutants.txt`). They ran on `85ac50c8` plus the working tree. The selectors are `server::tenant_provisioning::trusted_invocation` (with PD's `connect_tests`) and `suffix::production`, which hold every caller of `production::run` and of the runner's `run`. The baseline is 38 passed, 0 failed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| D2-R1 | The runner refuses `qualification_missing` after its route check: the pre-change behaviour | the claims, fences and cancelled tests |
+| D2-M1 | I1: the guard take-over skipped. The handoff then finds no suffix owner | the fences and claims tests |
+| D2-M2 | I1: the control-state take-over skipped | the fences test |
+| D2-M3 | The take-overs run under cancellation | the cancelled test |
+| D2-M4 | The startup context's digest check skipped | the context test |
+| D2-M5 | The measurement check weakened to presence | the context test |
+| D2-M6 | The guard read beside another prefix than the authority pair's | the fences and claims tests |
+| D2-M7 | The fences name another owner: the grant's fence plus one | the fences test |
+| D2-M8 | The runner hands `production::run` another startup context than its identity binds | the claims, fences and cancelled tests |
+
+The tests are named by their middle words: the claims test is `item8_a_qualified_run_claims_exactly_its_verified_stage`, the fences test `item8_a_qualified_run_fences_its_resources_then_drives_e5`, the cancelled test `item8_a_cancelled_suffix_installs_no_fence_and_only_settles`, and the context test `item8_the_production_run_needs_the_startup_context_its_identity_binds`.
+
+**Not yet killable: D3.** Without a world where a successor claimed, was admitted and enrolled, these parts are reached by no test. D3 covers them over S2's world:
+- `Replay`'s enrollment and binding;
+- the plan digest's checks;
+- V's lazy construction;
+- `no_readers_authorization`;
+- mutants I2 and I4-I7, A3, R-CR82-1, and the interleavings (section 1 rule 5).
+
+**Validation**, of `ec0e1872`: HA `85ac50c8` (batch 59) plus D1 and D2:
+- `cargo fmt --all -- --check`: clean;
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4268 passed, 0 failed, 17 ignored;
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
