@@ -19,7 +19,6 @@
 //! "Fresh" in v1 is that claim-time sample, taken under the volume's ledger
 //! lock just before the claim, plus C2's re-sample and 507 on every
 //! reservation while serving. Residual: no headroom proof at D9 time.
-#![allow(dead_code)] // P5 delegates G's capacity readers here.
 
 use std::sync::Arc;
 
