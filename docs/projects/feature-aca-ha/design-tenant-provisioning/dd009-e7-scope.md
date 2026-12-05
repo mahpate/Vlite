@@ -876,6 +876,48 @@ Two rows were strengthened during the campaign; the first-round logs are kept as
 
 **Residual, NOT RUN.** Connecting to a live authority is not exercised offline, as for section 8. No Azure call was made.
 
+**Review follow-up (the coordinator's review of `c05e92c6`: ACCEPT WITH FINDINGS, 2026-12-04).** The review found one Medium and four Lows:
+- Medium: test 3 didn't pin the resolution after the verb's own read of the claim. A re-read of the same claim there, or the resolution moved above the read, survived.
+- Low 1: step 5's own read was never faulted, so `stage_changed` and `stage_unreadable` could be swapped undetected.
+- Low 2: `transfer_not_landed` was never reached by a test.
+- Low 3: an ended transfer still got a line.
+- Low 4: an operation that is not a transfer got 503 `operation_state_invalid`.
+
+Lows 3 and 4 were behaviour. `transfer::suffix_stage` now reads two things before step 1:
+- the operation's payload: anything but a transfer is 422 `not_a_transfer`. This is a new `transfer::not_a_transfer`, which the staged `work` run's `suffix_context::staged_transfer` (section 13) now uses too, so there is one derivation;
+- the transfer's terminal record: an ended transfer is 409 `operation_terminal` (`super::ended`), even though its T landed and its reservation still resolves.
+
+`not_a_transfer` comes only from the command line, so `tests/admin_tools.test.cjs` lists it in `NOT_FROM_PANEL_ROUTES`. The fixes for the Medium and Lows 1-2 are test-only.
+
+**Tests** (new, in `server::tenant_provisioning::campaign_binding`). The helper `before_the_verbs_read` arms a change to run just before the verb's own read of the claim. That read is the claim's second Get, after the first resolution's and before the second's. The helper uses two nested one-shot `Memory::hook`s.
+
+| Test | Pins |
+|---|---|
+| `e7_transfer_stage_refuses_a_reservation_superseded_before_its_read` | A newer-generation claim `{dir}{gen+1:020}.json`, written just before the verb's own read, is 409 `transfer_refused`. Only the resolution after that read can see it. Nothing is printed |
+| `e7_transfer_stage_tells_a_vanished_claim_from_an_unreadable_one` | A fault on the verb's own read is 503 `transfer_indeterminate` ("could not be read now; nothing was printed; retry"). A claim removed just before that read is 409 `transfer_refused` ("vanished or changed while it was read"). The messages are the verb's own, not a resolution's. Nothing is printed |
+| `e7_transfer_stage_refuses_a_non_transfer_an_unlanded_transfer_and_an_ended_one` | A set-readers operation is 422 `not_a_transfer`. A second accepted transfer whose T never ran is 409 `transfer_not_landed`. The landed transfer with its terminal record written is 409 `operation_terminal`. Nothing is printed |
+
+**Red** (`tsf-red.txt`; selector `server::tenant_provisioning::campaign_binding`: 13 passed, 1 failed). The third test failed by assertion. The left side was `[(503, "operation_state_invalid"), (409, "transfer_not_landed"), None]`, so the ended transfer printed a line. The first two tests pin existing behaviour, and the "Old tests" column below shows their value.
+
+**Mutants** (`mutations-tsf.ps1` and `mutations-tsf2.ps1` over `mutate2.ps1` in the S5 session files). Each is one exact replacement in `transfer.rs`, restored and hash-checked after its run. The selector is `server::tenant_provisioning`, after a genuine baseline (972 passed, 0 failed, 1 ignored). The "Old tests" column runs the same selector with the three new tests skipped.
+
+| Id | Patch | Old tests | All tests: killed by |
+|---|---|---|---|
+| TSF-M1 | the post-read `resolve()?;` becomes `let _ = ops.store.get(reservation.reservation_id(), MAX_STAGE_CLAIM);` | not run | superseded, and the old `resolves_the_reservation_again_after_reading_its_claim` (the read's fault is discarded, so a line is printed) |
+| TSF-M1b | the post-read `resolve()?;` becomes a re-read of the same claim, mapped to `stage_unreadable()`: the review's surviving mutant | survived (969 passed) | superseded alone |
+| TSF-M2 | the post-read resolution moved above the verb's read | survived (969 passed) | superseded, and vanished/unreadable |
+| TSF-M3 | `stage_changed` and `stage_unreadable` swapped in the verb's read | survived (969 passed) | vanished/unreadable |
+| TSF-M4 | `ok_or_else(not_landed)` becomes `ok_or_else(stage_changed)` | survived (969 passed) | non-transfer/unlanded/ended |
+| TSF-M5 | the terminal check deleted | the red | non-transfer/unlanded/ended |
+| TSF-M6 | `not_a_transfer()` becomes `state_invalid()`, the pre-change 503 | the red | non-transfer/unlanded/ended |
+
+**Validation**, on `6f07327b` (the composition, this follow-up, HA `291888f4` (batch 55) and PA's cherry-pick), with rustfmt's wrap of the new helper's signature:
+- `cargo fmt --all -- --check`: clean after that wrap;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4086 passed, 0 failed, 13 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed, and `node --test tests/admin_tools.test.cjs` passes;
+- cr-s4-1's `--exact` lists: 19 passed in the lib and 2 in `server_reader_apply_cli`.
+
 ## 10. Lane I: the trusted invocation's `connect`, and the staged claim (item 8)
 
 **`TrustedInvocation::connect`** (P0, P1) replaces item 0's refusal. Amendment 3, note 3: `InvocationFiles` gains `evidence_key`, from `--evidence-shared-key-file`, which P3's `work` line already names. In this order:

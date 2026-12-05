@@ -1728,7 +1728,11 @@ mod tests {
     /// Arms `then` to run just before the verb's own read of the claim
     /// `name`: the second read of that object, after the first
     /// resolution's and before the second resolution's.
-    fn before_the_verbs_read(lab: &Landed, name: &str, then: impl FnOnce(&Memory) + Send + 'static) {
+    fn before_the_verbs_read(
+        lab: &Landed,
+        name: &str,
+        then: impl FnOnce(&Memory) + Send + 'static,
+    ) {
         use crate::server::cloud_backup::fake::Op;
         let memory = lab.memory().clone();
         let needle = name.to_owned();
