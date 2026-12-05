@@ -515,6 +515,11 @@ S2 ported the wiring onto the CI line (`113451db`, on N5's `fa2dd8b9`) and, unde
   | ML21 | git's exit code ignored | `a commit without W1b, an unknown commit or a malformed candidateSha refuses` |
   | ML22 | W1b read from the working tree | `W1b is read at candidateSha, never from the working tree`; `a commit without W1b, an unknown commit or a malformed candidateSha refuses` |
 
+**The listing cases hold under either W1b status** (the coordinator, 2026-12-05, before the approval lands). The cases built every variant from the committed W1b by rewriting its literal `"status":"draft"`. Under an approved W1b that rewrite matched nothing, so three cases committed approved bytes where they meant a draft and failed: `the draft refuses, by G's criterion`, `W1b is read at candidateSha, never from the working tree` and `a malformed or oversized W1b refuses`. The fixture now rewrites the status and the records whatever they are, and refuses a rewrite that doesn't match exactly once (`Set-ListedField`), so no case can read the committed bytes unchanged by accident. The committed W1b itself is checked by its status: a draft refuses with its placeholder record; an approved one admits exactly the records it lists and refuses any other.
+- **Red:** the old cases, with the approved W1b (run actor `72f988bf…`, record `91b7fc83…`) written over the committed one: 657 checks, 3 failed, on pwsh 7.6.10.
+- **Green:** 657 checks, 0 failed, under the committed draft and under that approved W1b, on pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711.
+- **Mutants:** the status check removed (ML13's edit), W1b read from the working tree (ML22's), `approved` compared in any case (ML12's) and a comment-only control, each run under both statuses; the results are recorded with the approval.
+
 **The approvals record's listing: a deliberate non-check** (coordinator ruling, 2026-12-05). The approvals record is opaque and checked by hash only, by design. W1b's `approved_records` is the authoritative listing, and D9's `verify_capacity` enforces it in the product.
 
 **Agent decisions 1-3: confirmed** (coordinator, 2026-12-05):
