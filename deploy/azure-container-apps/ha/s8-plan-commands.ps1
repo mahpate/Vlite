@@ -26,8 +26,12 @@ objects each published create-only and read back twice (D1), the seed step's and
 commands, the binding's query by its URL template (<execution> and <timespan> exist only at run
 time) and its two retained objects, then (decision 41) the create of each request step's job, one
 per planned (step, n), then the checkpoint (step 7: each identity's fresh exact GET and its
-incarnation, the seed's three objects, the ledger and, when the inputs approve one, the producer
-policy document, each published; phase 2 stops there), then each (step, n)'s request and start
+incarnation, the seed's three objects, the ledger, both plans' bytes (C3) and, when the inputs
+approve one, the producer policy document, each published), then, with that approval only, the
+foundation (C3: every C4 scan in Invoke-VLiteS8C4Collect's order, each request's canonical bytes
+and response published around its GET through ReadRaw, the principal lists and role definitions
+by placeholder, then the ledger and the packet published; phase 2 stops after it), then each
+(step, n)'s request and start
 (phase `request`: its request's create-only PUT at its fixed locator and readback, the job's one
 start and its execution's reads), which only the step's caller runs after the checkpoint, then
 cleanup of the complete run and the postflight reads. An
@@ -43,7 +47,8 @@ phase 2 prints the seed's and the binding's.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
 subscription's group list, the reused environment's lists (its diagnostic settings included) and
-the originals' projections. The one POST starts a driver step job or a request step's job, with no
+the originals' projections; with the producer policy approval, also the foundation's C4 reads
+(Get-VLiteS8FoundationReads). The one POST starts a driver step job or a request step's job, with no
 body, and only those jobs' executions are read. The data-plane URLs are the preflight's pinned query
 and the binding's query template on the run's workspace, and the run's evidence container: GETs of
 its reserved name and of <raw-sha256> objects, whose PUTs are create-only (If-None-Match), and each
@@ -280,18 +285,89 @@ function Get-VLiteS8BindingReadCommands($Plan) {
 
 function Get-VLiteS8CheckpointCommands($Plan) {
     # Step 7 (s8-checkpoint.ps1): each identity's fresh exact GET with its incarnation published, then the seed's three
-    # objects and the ledger through the checkpoint published, then the producer policy document when the inputs approve
-    # one (D4).
+    # objects, the ledger through the checkpoint and both plans' bytes (C3) published, then the producer policy document
+    # when the inputs approve one (D4).
     $ids = Get-VLiteS8RunIds $Plan.runId
     $commands = @()
     foreach ($role in 'w0', 'gw', 'drv') {
         $commands += Get-VLiteS8GetCommand 'run' 'checkpoint' $ids.identities[$role] 'incarnation'
         $commands += Get-VLiteS8PublishCommands $Plan 'checkpoint' "the $role identity's incarnation"
     }
-    foreach ($object in 'the seed authorization', 'the seed intent', 'the seed receipt', 'the ledger through the checkpoint') {
+    foreach ($object in 'the seed authorization', 'the seed intent', 'the seed receipt', 'the ledger through the checkpoint',
+        'the phase-1 plan', 'the phase-2 plan') {
         $commands += Get-VLiteS8PublishCommands $Plan 'checkpoint' $object
     }
     if ($null -ne $Plan.producerPolicyApproval) { $commands += Get-VLiteS8PublishCommands $Plan 'checkpoint' 'the producer policy document' }
+    return ,$commands
+}
+
+$script:VLiteS8RoleDefinitionPlaceholder = '<role-definition-guid>'
+
+function Get-VLiteS8FoundationScanCommands($Plan, [string]$Kind, [string]$Path, [switch]$List) {
+    # One C4 scan (Read-VLiteS8C4Scan): its request's canonical bytes published, its GET through ReadRaw, then its
+    # response's bytes published. Bytes this collection already holds are not published again.
+    $get = New-VLiteS8ArmCommand 'run' 'foundation' 'GET' $Path 'c4-scan'
+    $get.scan = $Kind
+    if ($List) { $get.when = 'each nextLink page is one more GET, its request and response published the same way, at most 50 pages' }
+    return ,((Get-VLiteS8PublishCommands $Plan 'foundation' "the $Kind scan's request") + @($get) +
+        (Get-VLiteS8PublishCommands $Plan 'foundation' "the $Kind scan's response"))
+}
+
+function Get-VLiteS8FoundationReads($Plan) {
+    # The foundation's ARM reads, by kind and path, in Invoke-VLiteS8C4Collect's order (dd009-s8-c4-evidence.md,
+    # Requests): the group's resources, the account and its containers, each container and its assignments, the group's
+    # assignments and eligibility, the account's local users, each identity and its federated credentials, each bound
+    # principal's assignments, the group's apps with each app's revisions, its jobs with each job's executions, then each
+    # role definition the assignment scans name. Lists sort ordinally, as the collector does; the run actor's and the
+    # identities' principal IDs and the role definitions exist only at run time.
+    $ids = Get-VLiteS8RunIds $Plan.runId
+    $sorted = { param($Values) $strings = [string[]]@($Values); [Array]::Sort($strings, [StringComparer]::Ordinal); , $strings }
+    $reads = [Collections.Generic.List[object]]::new()
+    $add = { param([string]$Kind, [string]$Path, [bool]$List, $PrincipalFrom) $reads.Add(@{ kind = $Kind; path = $Path; list = $List; principalFrom = $PrincipalFrom }) }
+    & $add 'resources' (Get-VLiteS8C4Path 'resources' $script:VLiteS8Root) $true $null
+    & $add 'account' (Get-VLiteS8ArmExactPath $ids.account) $false $null
+    & $add 'containers' (Get-VLiteS8C4Path 'containers' $ids.account) $true $null
+    foreach ($id in (& $sorted @($ids.containers.Values))) {
+        & $add "container:$($id.ToLowerInvariant())" (Get-VLiteS8ArmExactPath $id) $false $null
+        & $add "container-assignments:$($id.ToLowerInvariant())" (Get-VLiteS8C4Path 'container-assignments' $id) $true $null
+    }
+    & $add 'rg-assignments' (Get-VLiteS8C4Path 'rg-assignments' $script:VLiteS8Root) $true $null
+    & $add 'eligibility' (Get-VLiteS8C4Path 'eligibility' $script:VLiteS8Root) $true $null
+    & $add 'local-users' (Get-VLiteS8C4Path 'local-users' $ids.account) $true $null
+    foreach ($id in (& $sorted @($ids.identities.Values))) {
+        & $add "identity:$($id.ToLowerInvariant())" (Get-VLiteS8C4Path 'identity' $id) $false $null
+        & $add "federation:$($id.ToLowerInvariant())" (Get-VLiteS8C4Path 'federation' $id) $true $null
+    }
+    & $add 'principal-assignments:run' (Get-VLiteS8PrincipalAssignmentsPath $Plan.runActor.objectId) $true 'runActor'
+    foreach ($role in 'w0', 'gw', 'drv') { & $add "principal-assignments:$role" (Get-VLiteS8PrincipalCommandPath) $true $ids.identities[$role] }
+    $apps = @($ids.apps.Values) + @(@($Plan.originals) | Where-Object { $_.type -ceq 'Microsoft.App/containerApps' } | ForEach-Object { $_.id })
+    & $add 'apps' (Get-VLiteS8C4Path 'apps' $script:VLiteS8Root) $true $null
+    foreach ($id in (& $sorted $apps)) { & $add "revisions:$($id.ToLowerInvariant())" (Get-VLiteS8C4Path 'revisions' $id) $true $null }
+    $jobs = @($ids.job) + @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $null -ne $_.requestStep } | ForEach-Object { $_.id })
+    & $add 'jobs' (Get-VLiteS8C4Path 'jobs' $script:VLiteS8Root) $true $null
+    foreach ($id in (& $sorted $jobs)) { & $add "executions:$($id.ToLowerInvariant())" (Get-VLiteS8C4Path 'executions' $id) $true $null }
+    & $add 'role-definition' ("/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Authorization/roleDefinitions/" +
+        "$script:VLiteS8RoleDefinitionPlaceholder`?api-version=2022-04-01") $false $null
+    return ,$reads.ToArray()
+}
+
+function Get-VLiteS8FoundationCommands($Plan) {
+    # C3, with the producer policy approval only (s8-foundation.ps1): every C4 scan as Get-VLiteS8FoundationScanCommands
+    # lists it, then the ledger through the checkpoint and the packet published. The checkpoint retained the ledger's
+    # bytes, so its create answers 409 and the readback reuses them.
+    $commands = @()
+    foreach ($read in (Get-VLiteS8FoundationReads $Plan)) {
+        $scan = Get-VLiteS8FoundationScanCommands $Plan $read.kind $read.path -List:$read.list
+        $get = $scan[2]
+        if ($null -ne $read.principalFrom) { $get.principalFrom = $read.principalFrom; $get.purpose = 'principal-assignments' }
+        if ($read.kind -ceq 'principal-assignments:run') { $get.when = 'with the identities'' three, one per bound object ID in ordinal order of the IDs; ' + $get.when }
+        if ($read.kind -ceq 'role-definition') { $get.when = 'one per distinct role definition GUID the assignment scans name, in ordinal order' }
+        $commands += $scan
+    }
+    $ledger = Get-VLiteS8PublishCommands $Plan 'foundation' 'the ledger through the checkpoint'
+    $ledger[0].when = 'the checkpoint retained these bytes: 409 BlobAlreadyExists, and the readback reuses them'
+    $commands += $ledger
+    $commands += Get-VLiteS8PublishCommands $Plan 'foundation' 'the foundation packet'
     return ,$commands
 }
 
@@ -417,6 +493,8 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands += Get-VLiteS8BindingReadCommands $Plan
     foreach ($entry in $requestJobs) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
     $commands += Get-VLiteS8CheckpointCommands $Plan
+    # C3: with the producer policy approval, the foundation follows the checkpoint and the platform check.
+    if ($null -ne $Plan.producerPolicyApproval) { $commands += Get-VLiteS8FoundationCommands $Plan }
     foreach ($entry in $requestJobs) { $commands += Get-VLiteS8RequestStepCommands $Plan $entry }
     $commands += Get-VLiteS8CleanupCommands $Plan $main
     $commands += Get-VLiteS8PostflightCommands $Plan $entries
@@ -484,6 +562,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
             $null = $reads.Add((Get-VLiteS8ArmJobPath $entry.id 'executions'))
             $null = $reads.Add((Get-VLiteS8ArmJobPath $entry.id "executions/$script:VLiteS8ExecutionPlaceholder"))
             if ($null -ne $entry.requestStep) { $null = $requestUrls.Add((Get-VLiteS8EvidenceUrl $Plan (Get-VLiteS8RequestName $entry.requestStep $entry.n))) }
+        }
+        # C3: with the producer policy approval, the foundation's C4 reads (Get-VLiteS8FoundationReads): the run's and
+        # the group's lists, the run's resources, the originals' app revisions and the role definitions' template.
+        if ($null -ne $Plan.producerPolicyApproval) {
+            foreach ($read in (Get-VLiteS8FoundationReads $Plan)) { if ($null -eq $read.principalFrom -or $read.principalFrom -ceq 'runActor') { $null = $reads.Add($read.path) } }
         }
     }
     foreach ($command in @($Commands)) {

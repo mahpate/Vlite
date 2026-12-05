@@ -12,6 +12,9 @@ taken over, each object create-only in the run's evidence container through the 
   second line, the foundation's SeedAuthorization), the intent and the receipt;
 - the ledger's exact bytes through the checkpoint (application/x-ndjson), read as packet B reads them
   (Measure-VLiteS8C4Ledger), with their line count;
+- both plans' exact canonical bytes (application/json; C3, foundation ruling (ii)): phase 1's manifest,
+  image.phase1Inputs, which hashes to the receipt's phase1PlanSha256, then the s8-inputs, which hash to the plan's
+  planSha256. They are the campaign binding's phase1_plan and phase2_plan;
 - with producerPolicyApproval (D4), the producer policy document's bytes, as the start check read them from git at the
   approval's commit and checked them against its pin (application/json, the foundation's PolicyApproval).
 The binding step's read has already retained its query and its deciding response.
@@ -21,11 +24,9 @@ job (Invoke-VLiteS8RequestJobs) to be ledgered with its confirmed, matched creat
 Get-VLiteS8C4ExpectedWorkloads gives the foundation's Expected apps, jobs and templates from the plan: the jobs are drv's
 and every pre-created one, since the seed and binding step jobs are deleted by their steps.
 
-Without the approval only a rehearsal (-AllowNoProducerPolicy) reaches the checkpoint, and it stops there after
-retaining these, with D4's message. With the approval the run stops there too, before any packet: the foundation's
-Expected needs three image facts that phase 2 has no source for. binary_sha256 and platform (its filesystem) are the
-writer-image probe's observation, which no catalog step runs, and phase1_plan is the retained bytes of phase 1's plan,
-of which phase 2 holds only the receipt's SHA-256. The run does not invent them (the h-wiring report's conflict).
+After the checkpoint, phase 2 checks the platform (s8-foundation.ps1, foundation ruling (i)) in every run. Without the
+approval only a rehearsal (-AllowNoProducerPolicy) reaches the checkpoint, and it stops there with D4's message. With the
+approval, phase 2 takes the foundation packet (s8-foundation.ps1).
 
 This module runs after the seed step. A reader of the binding's scope lineage belongs here, never in a module that
 runs before it (decision 35(h) ruling 3); qualify-disposable-writer.test.ps1 pins both lists.
@@ -36,7 +37,6 @@ if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptR
 
 $script:VLiteS8IncarnationRefusal = 'an identity''s fresh readback does not name the principal and client IDs its create ledgered (h-wiring D6); phase 2 stops before the foundation'
 $script:VLiteS8NoPolicyCheckpoint = 'no producer policy approval: the foundation is not produced'
-$script:VLiteS8FoundationConflict = 'the foundation packet is not produced: its Expected needs binary_sha256, platform and phase1_plan, which phase 2 has no source for (the h-wiring conflict, reported to the coordinator); phase 2 stops at the checkpoint'
 $script:VLiteS8RequestJobsMissing = 'a request step''s job is not ledgered with its confirmed, matched create and no start at the checkpoint, where the foundation fixes the admitted job set; no job is added after it (decision 41)'
 # The identities whose incarnations the campaign binding takes, in its order.
 $script:VLiteS8IncarnationRoles = @('w0', 'gw', 'drv')
@@ -114,16 +114,19 @@ function Get-VLiteS8LatestByResource($Records) {
     return ,@($latest.Values)
 }
 
-function Invoke-VLiteS8Checkpoint($Plan, $Ledger, [string]$LedgerPath, $Product, [scriptblock]$ArmGet, $Retention, [byte[]]$PolicyBytes) {
-    # Step 7's inputs in order: the incarnations (D6), the seed's objects and the ledger through the checkpoint, then
-    # the policy approval when the run has one (D4). Returns them for the phase-2 result. Every request step's job must
-    # exist first (decision 41).
+function Invoke-VLiteS8Checkpoint($Plan, $Ledger, [string]$LedgerPath, $Product, [scriptblock]$ArmGet, $Retention,
+    [byte[]]$PhaseOneBytes, [byte[]]$PhaseTwoBytes, [byte[]]$PolicyBytes) {
+    # Step 7's inputs in order: the incarnations (D6), the seed's objects and the ledger through the checkpoint, both
+    # plans' bytes (C3), then the policy approval when the run has one (D4). Returns them for the phase-2 result. Every
+    # request step's job must exist first (decision 41).
     Assert-VLiteS8RequestJobsCreated $Plan $Ledger
     $checkpoint = [ordered]@{ incarnations = (Get-VLiteS8Incarnations $Plan $Ledger $ArmGet $Retention) }
     $bytes = [IO.File]::ReadAllBytes($LedgerPath)
     $records = Read-VLiteS8Ledger $LedgerPath $Plan
     $objects = Save-VLiteS8CheckpointObjects $Product $bytes (Get-VLiteS8LatestByResource $records) $Retention
     foreach ($key in @($objects.Keys)) { $checkpoint[$key] = $objects[$key] }
+    $checkpoint.phase1Plan = New-VLiteS8C4Artifact $PhaseOneBytes 'application/json' $Retention
+    $checkpoint.phase2Plan = New-VLiteS8C4Artifact $PhaseTwoBytes 'application/json' $Retention
     $checkpoint.policyApproval = $null
     if ($null -ne $PolicyBytes) { $checkpoint.policyApproval = New-VLiteS8C4Artifact $PolicyBytes 'application/json' $Retention }
     return $checkpoint

@@ -213,7 +213,9 @@ try {
     # generated object ID. It is a User here, so a run actor's grant typed as the identities' are
     # (ServicePrincipal) differs from the plan's.
     $runActor = @{ objectId = (New-VLiteS8Guid 'fixture-run-actor'); principalType = 'User' }
-    $runActorProbe = { $runActor.objectId }.GetNewClosure()
+    # C3: the probe answers the token's oid and its tid, the directory the fake ARM's identities report.
+    $runActorDirectory = $script:VLiteS8FakeArmTenant
+    $runActorProbe = { [ordered]@{ objectId = $runActor.objectId; directoryId = $runActorDirectory } }.GetNewClosure()
     $login = "vhas8${runId}acr.azurecr.io"
     $digest = "sha256:$('b' * 64)"
     $imageReference = "$login/vlite-s8@$digest"
@@ -308,12 +310,14 @@ try {
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
         baselineSha256 = ('d' * 64); binary_sha256 = ('b7' * 32); binary_run_id = 'cb2' }
     $manifest = @{
-        schema = 's8-inputs'; version = 7; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 8; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
         runActor = @{ objectId = $runActor.objectId; principalType = $runActor.principalType }
         # h-wiring D5: a synthetic workspace customer ID; the repository never names the real one.
         logWorkspaceCustomerId = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
-        image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-Record 'receipt.json' (ConvertTo-VLiteS8Canonical $receipt)) }
+        # Foundation ruling (ii) (version 8): phase 1's own manifest, here as ConvertTo-Json writes it, not canonically.
+        image = @{ reference = $imageReference; platform = 'linux/amd64'; receipt = (Write-Record 'receipt.json' (ConvertTo-VLiteS8Canonical $receipt))
+            phase1Inputs = (Write-JsonRecord 'phase1-inputs.json' $imageInputs) }
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
         protocolVersion = 'p/1'
         flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file', '--reader-apply-file',
@@ -456,6 +460,11 @@ try {
         @('archive policy without the fields the product defaults', {
             param($m)
             Set-Policy $m { param($p) foreach ($key in 'interval_secs', 'keep_sets', 'keep_days', 'orphan_grace_hours') { $p.Remove($key) }; $p.archive.Remove('interval_secs') }
+        }),
+        # Foundation ruling (ii): the phase-1 manifest binds by its canonical bytes, whatever its file's layout.
+        @('the phase-1 manifest as its canonical text', {
+            param($m)
+            $m.image.phase1Inputs = Write-Record (New-Name 'phase1-canonical') (ConvertTo-VLiteS8Canonical $imageInputs)
         })
     )) {
         $copy = Copy-Doc $manifest
@@ -635,16 +644,30 @@ try {
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
-        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 7 required'),
-        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 7 required'),
-        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 7 required'),
+        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 8 required'),
+        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 8 required'),
+        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 8 required'),
         # Decision 36 item 6 (version 6): runActor is the run actor, exactly its object ID and type.
-        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 7 required'),
+        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 8 required'),
         # h-wiring D5 (version 7): logWorkspaceCustomerId, and D4's optional producerPolicyApproval.
-        @('version 6 manifest', { param($m) $m.version = 6 }, '\Aunknown s8-inputs schema/version \(version 7 required\)\z'),
+        @('version 6 manifest', { param($m) $m.version = 6 }, '\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
         @('version 6 manifest without the workspace', { param($m) $m.version = 6; $m.Remove('logWorkspaceCustomerId') }, '\Amissing required input: s8-inputs\.logWorkspaceCustomerId\z'),
-        @('version 8 manifest', { param($m) $m.version = 8 }, 'version 7 required'),
-        @('version 7 as a string', { param($m) $m.version = '7' }, 'version 7 required'),
+        # Foundation ruling (ii) (version 8): image.phase1Inputs, phase 1's own manifest.
+        @('version 7 manifest', { param($m) $m.version = 7 }, '(?-i)\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
+        @('version 7 manifest without the phase-1 manifest', { param($m) $m.version = 7; $m.image.Remove('phase1Inputs') }, '(?-i)\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
+        @('version 9 manifest', { param($m) $m.version = 9 }, 'version 8 required'),
+        @('version 8 as a string', { param($m) $m.version = '8' }, 'version 8 required'),
+        @('version 8 as a fraction', { param($m) $m.version = 8.0 }, 'version 8 required'),
+        @('missing phase-1 manifest', { param($m) $m.image.Remove('phase1Inputs') }, '(?-i)\Amissing required input: image\.phase1Inputs\z'),
+        @('phase-1 manifest by path alone', { param($m) $m.image.phase1Inputs = 'phase1-inputs.json' }, '(?-i)\Amissing object: image\.phase1Inputs\z'),
+        @('phase-1 manifest changed after hashing', { param($m) $m.image.phase1Inputs = @{ path = $m.image.phase1Inputs.path; sha256 = ('e' * 64) } }, '(?-i)\Aimage\.phase1Inputs hash mismatch\z'),
+        @('phase-1 manifest that is not JSON', { param($m) $m.image.phase1Inputs = Write-Record (New-Name 'phase1-text') 'schema=s8-image-inputs' }, '(?-i)\Aimage\.phase1Inputs is not valid JSON'),
+        @('phase-1 manifest in an array', { param($m) $m.image.phase1Inputs = Write-Record (New-Name 'phase1-array') ('[' + (ConvertTo-VLiteS8Canonical $imageInputs) + ']') }, '(?-i)\Aimage\.phase1Inputs must be a JSON object\z'),
+        @('another phase-1 manifest', { param($m) $copy = Copy-Doc $imageInputs; $copy.createdAt = [DateTimeOffset]::UtcNow.AddMinutes(-1).ToString('o'); $m.image.phase1Inputs = Write-JsonRecord (New-Name 'phase1-other') $copy }, '(?-i)\Aimage\.phase1Inputs is not phase 1''s manifest: its canonical bytes do not hash to the receipt''s phase1PlanSha256\z'),
+        @('phase-1 manifest with a field added', { param($m) $copy = Copy-Doc $imageInputs; $copy.note = 'x'; $m.image.phase1Inputs = Write-JsonRecord (New-Name 'phase1-extra') $copy }, '(?-i)\Aimage\.phase1Inputs is not phase 1''s manifest'),
+        @('the receipt as the phase-1 manifest', { param($m) $m.image.phase1Inputs = $m.image.receipt }, '(?-i)\Aimage\.phase1Inputs is not phase 1''s manifest'),
+        @('phase-1 manifest under another name', { param($m) $m.image.phase1Plan = $m.image.phase1Inputs; $m.image.Remove('phase1Inputs') }, '(?-i)\Amissing required input: image\.phase1Inputs\z'),
+        @('an extra image field', { param($m) $m.image.phase1Plan = $m.image.phase1Inputs }, '(?-i)\Aunknown input field: image\.phase1Plan\z'),
         @('missing workspace customer ID', { param($m) $m.Remove('logWorkspaceCustomerId') }, '\Amissing required input: s8-inputs\.logWorkspaceCustomerId\z'),
         @('uppercase workspace customer ID', { param($m) $m.logWorkspaceCustomerId = $m.logWorkspaceCustomerId.ToUpperInvariant() }, '\AlogWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID\z'),
         @('workspace customer ID in braces', { param($m) $m.logWorkspaceCustomerId = '{' + $m.logWorkspaceCustomerId + '}' }, '\AlogWorkspaceCustomerId must be the Log Analytics workspace customer ID as a lowercase GUID\z'),
@@ -839,11 +862,15 @@ try {
     Assert (($lineageReaders -join ',') -ceq 'Assert-VLiteS8RunIdentity,ConvertFrom-VLiteS8WitnessEvent,Test-VLiteS8AuthorityShow') "The evidence module reads a lineage outside its post-seed readers: $($lineageReaders -join ', ')"
     # h-wiring step 7 adds one post-seed module, the checkpoint (s8-checkpoint.ps1): that is where a reader of the
     # binding's scope lineage belongs. Its incarnations, seed objects, ledger and policy approval need none, so its
-    # reader list is exactly empty, and the eleven modules above stay the pre-seed list.
-    $checkpointAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 's8-checkpoint.ps1'), [ref]$null, [ref]$null)
-    $checkpointFunctions = @($checkpointAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
-    $checkpointReaders = @($checkpointFunctions | Where-Object { $_.Body.Extent.Text -match 'lineage' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
-    Assert ($checkpointFunctions.Count -gt 0 -and $checkpointReaders.Count -eq 0) "The checkpoint reads a lineage it does not need: $($checkpointReaders -join ', ')"
+    # reader list is exactly empty, and the eleven modules above stay the pre-seed list. C3's foundation
+    # (s8-foundation.ps1) is the second: it binds the run's directory, principals, binary, platform and plans, and
+    # needs none either.
+    foreach ($postSeed in 's8-checkpoint.ps1', 's8-foundation.ps1') {
+        $postSeedAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $postSeed), [ref]$null, [ref]$null)
+        $postSeedFunctions = @($postSeedAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
+        $postSeedReaders = @($postSeedFunctions | Where-Object { $_.Body.Extent.Text -match 'lineage' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
+        Assert ($postSeedFunctions.Count -gt 0 -and $postSeedReaders.Count -eq 0) "$postSeed reads a lineage it does not need: $($postSeedReaders -join ', ')"
+    }
 
     # The plan is derived from runId alone (decisions 20(e), (f) and (i)), and the run actor's grant
     # also from runActor (decision 36 item 6).
@@ -3059,6 +3086,8 @@ try {
             if ($request.path -clike "/subscriptions/$subscription/providers/Microsoft.Authorization/roleAssignments?*") {
                 $line = 'GET ' + (Get-VLiteS8PrincipalCommandPath)
             }
+            # C3: a role definition is read by the GUID an assignment scan named, which exists only at run time.
+            $line = $line -creplace '/roleDefinitions/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\?', "/roleDefinitions/$script:VLiteS8RoleDefinitionPlaceholder`?"
             if ($request.method -ceq 'GET' -and $lines.Count -and $lines[$lines.Count - 1] -ceq $line) { continue }
             $lines.Add($line)
         }
@@ -3230,7 +3259,13 @@ try {
     $e3World.State.Ready.Enqueue('s8_evidence_refused: deadline')
     $e3Seams = $e3World.Seams
     # Phase 2 runs to its checkpoint and, as a rehearsal without the producer policy approval, stops there (D4).
-    $e3Two = @{}
+    # C3, until the capacity pipeline fills it: the admitted capacity file phase 2 takes the binding's platform from, as
+    # the writer image's probe measures /data on ACA's EmptyDir (S2's measurement: ext4), for the receipt's binary.
+    $hwBinary = $e3TwoPlan.plan.image.binarySha256
+    function New-HwCapacity([string]$Filesystem = 'ext4', [string]$Binary = $hwBinary) {
+        [ordered]@{ platform = [ordered]@{ os = 'linux'; architecture = 'x86_64'; filesystem = $Filesystem; binary_sha256 = $Binary } }
+    }
+    $e3Two = @{ writerImageCapacity = (New-HwCapacity) }
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $e3Transport -LedgerPath $e3LedgerTwo `
             -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen -ActorProbe $runActorProbe @e3Seams -AllowNoProducerPolicy -Result $e3Two } `
         ('(?-i)\A' + [regex]::Escape('no producer policy approval: the foundation is not produced') + '\z')
@@ -3331,7 +3366,7 @@ try {
         (@($e3Two.binding.output.lines.Values) -join "`n") -ceq ($hwBindingLines -join "`n") -and $e3World.State.LogUrls.Count -eq 2 -and
         $e3World.State.LogUrls[1].StartsWith($hwBindingRead, [StringComparison]::Ordinal) -and $e3World.State.LogAt[1] -gt $hwBindingDelete[0]) 'The binding''s four lines were not read once, after its job''s delete, from its execution in the run''s workspace'
     $hwRetained = @($e3Two.binding.output.query, $e3Two.binding.output.response)
-    Assert (($hwEvidence[18..21] -join "`n") -ceq (@(foreach ($ref in $hwRetained) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and $hwEvidence.Count -eq 36 -and
+    Assert (($hwEvidence[18..21] -join "`n") -ceq (@(foreach ($ref in $hwRetained) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and $hwEvidence.Count -eq 40 -and
         @($hwRetained | Where-Object { $_.retention_revision -cne $e3World.State.Blobs["$hwUrl$($_.name)"].ETag }).Count -eq 0 -and
         @($e3World.State.EvidenceAt[18..21] | Where-Object { $_ -le $hwBindingDelete[0] }).Count -eq 0) 'The binding read''s query and response were not retained create-only in the evidence container, after the read'
     Assert ($e3Two.product.scope.tenant_id -ceq $hwTenant -and $e3Two.product.scope.scope_id -ceq $manifest.identity.scopeId -and $e3Two.product.archive.account -ceq $hwAccount -and
@@ -3354,25 +3389,35 @@ try {
             $hwIncarnation.ref.media_type -ceq 'application/json' -and $null -ne $hwBlob -and [Convert]::ToBase64String($hwBlob.Bytes) -ceq [Convert]::ToBase64String($hwIncarnation.bytes) -and
             $hwIncarnation.ref.retention_revision -ceq $hwBlob.ETag) "D6: $role's incarnation is not its fresh readback naming its ledgered principal and client IDs, retained create-only"
     }
-    # Then the seed's three objects exactly as campaign-binding printed them, and the ledger's exact bytes through the
-    # checkpoint with their line count; a rehearsal has no policy approval to retain.
+    # Then the seed's three objects exactly as campaign-binding printed them, the ledger's exact bytes through the
+    # checkpoint with their line count, and both plans' canonical bytes (foundation ruling (ii)): phase 1's manifest,
+    # which hashes to the receipt's phase1PlanSha256, and the s8-inputs, which hash to the plan's planSha256. A
+    # rehearsal has no policy approval to retain.
     $hwLedgerAtStop = [IO.File]::ReadAllBytes($e3LedgerTwo)
+    $hwPhaseOneBytes = $utf8.GetBytes((ConvertTo-VLiteS8Canonical $imageInputs))
+    $hwPhaseTwoBytes = $utf8.GetBytes((ConvertTo-VLiteS8Canonical $e3Manifest))
+    Assert ((Get-VLiteS8Sha256 $hwPhaseOneBytes) -ceq $phase1Plan.planSha256 -and (Get-VLiteS8Sha256 $hwPhaseOneBytes) -ceq $e3Two.plan.baseline.planSha256 -and
+        (Get-VLiteS8Sha256 $hwPhaseTwoBytes) -ceq $e3Two.plan.planSha256) 'The two plans'' hashes are not their manifests'' canonical bytes'
     foreach ($object in @(@('seedAuthorization', $e3Two.product.seed_authorization.bytes, 'application/json'), @('seedIntent', $e3Two.product.seed_intent.bytes, 'application/json'),
-        @('seedReceipt', $e3Two.product.seed_receipt.bytes, 'application/json'), @('ledger', $hwLedgerAtStop, 'application/x-ndjson'))) {
+        @('seedReceipt', $e3Two.product.seed_receipt.bytes, 'application/json'), @('ledger', $hwLedgerAtStop, 'application/x-ndjson'),
+        @('phase1Plan', $hwPhaseOneBytes, 'application/json'), @('phase2Plan', $hwPhaseTwoBytes, 'application/json'))) {
         $hwRef = $hwCheckpoint[$object[0]]
         $hwBlob = $e3World.State.Blobs["$hwUrl$($hwRef.name)"]
         Assert ($null -ne $hwBlob -and [Convert]::ToBase64String($hwBlob.Bytes) -ceq [Convert]::ToBase64String([byte[]]$object[1]) -and
             $hwRef.raw_sha256 -ceq (Get-VLiteS8Sha256 ([byte[]]$object[1])) -and $hwRef.media_type -ceq $object[2] -and $hwBlob.ContentType -ceq $object[2] -and
             $hwRef.retention_revision -ceq $hwBlob.ETag) "The checkpoint did not retain $($object[0]) exactly, create-only"
     }
-    Assert ((@($hwCheckpoint.Keys) -join ',') -ceq 'incarnations,seedAuthorization,seedIntent,seedReceipt,ledger,ledgerLines,policyApproval' -and
+    Assert ((@($hwCheckpoint.Keys) -join ',') -ceq 'incarnations,seedAuthorization,seedIntent,seedReceipt,ledger,ledgerLines,phase1Plan,phase2Plan,policyApproval' -and
         $hwCheckpoint.ledgerLines -eq $utf8.GetString($hwLedgerAtStop).Split([char]10).Count - 1 -and $hwCheckpoint.ledgerLines -gt 0 -and
-        $null -eq $hwCheckpoint.policyApproval -and $null -eq $e3Two.plan.producerPolicyApproval) 'The checkpoint''s record is not its incarnations, the seed''s objects and the ledger, with no policy approval in a rehearsal'
+        $null -eq $hwCheckpoint.policyApproval -and $null -eq $e3Two.plan.producerPolicyApproval) 'The checkpoint''s record is not its incarnations, the seed''s objects, the ledger and both plans, with no policy approval in a rehearsal'
+    # Foundation ruling (i): a rehearsal reads the platform too, from the admitted capacity file, before its stop.
+    Assert ((ConvertTo-VLiteS8Canonical $e3Two.platform) -ceq '{"architecture":"x86_64","filesystem":"ext4","os":"linux"}' -and
+        -not $e3Two.Contains('foundation')) 'The rehearsal did not take the platform from the capacity file, or went on to the foundation'
     $hwCheckpointRefs = @(foreach ($role in 'w0', 'gw', 'drv') { $hwCheckpoint.incarnations[$role].ref }) +
-        @($hwCheckpoint.seedAuthorization, $hwCheckpoint.seedIntent, $hwCheckpoint.seedReceipt, $hwCheckpoint.ledger)
+        @($hwCheckpoint.seedAuthorization, $hwCheckpoint.seedIntent, $hwCheckpoint.seedReceipt, $hwCheckpoint.ledger, $hwCheckpoint.phase1Plan, $hwCheckpoint.phase2Plan)
     $hwArmCount = $e3Arm.Requests.Count
-    Assert (($hwEvidence[22..35] -join "`n") -ceq (@(foreach ($ref in $hwCheckpointRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
-        (@($e3World.State.EvidenceAt[22..35]) -join ',') -ceq ((@($hwArmCount - 2) * 2 + @($hwArmCount - 1) * 2 + @($hwArmCount) * 10) -join ',')) 'The checkpoint did not publish each incarnation right after its GET, then the seed''s objects and the ledger, in order'
+    Assert (($hwEvidence[22..39] -join "`n") -ceq (@(foreach ($ref in $hwCheckpointRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
+        (@($e3World.State.EvidenceAt[22..39]) -join ',') -ceq ((@($hwArmCount - 2) * 2 + @($hwArmCount - 1) * 2 + @($hwArmCount) * 14) -join ',')) 'The checkpoint did not publish each incarnation right after its GET, then the seed''s objects, the ledger and both plans, in order'
     Assert ($script:LivePhaseTwoSenders -eq 0) 'Phase 2 built a live sender'
     # Decision 41 (W6): after the checkpoint, each drv step runs in its next pre-created job. Phase 2 stops at the
     # checkpoint, so the suite drives the request steps here as their caller (B-D9) will, over phase 2's plan, ledger,
@@ -3699,8 +3744,9 @@ try {
         @($e3TwoCommands | Where-Object { $_.purpose -ceq 'evidence-token' }).Count -eq 1) 'The command list does not say when the readiness probe, the drv grants'' floor or the binding read ends'
     # And it lists them where they run: the storage token and the readiness GET right after the apps' creates, then the
     # five publishes, then the seed; the binding's query and its two publishes after the binding job's delete; then the
-    # 12 request steps' job creates (decision 41), the checkpoint's 17 commands (each identity's GET and its
-    # incarnation's publish, then the seed's three objects and the ledger), each request step's commands, then cleanup.
+    # 12 request steps' job creates (decision 41), the checkpoint's 21 commands (each identity's GET and its
+    # incarnation's publish, then the seed's three objects, the ledger and both plans), each request step's commands,
+    # then cleanup. A rehearsal has no foundation commands.
     $hwAt = { param($Command) [array]::IndexOf($e3TwoCommands, $Command) }
     $hwBindingQueryAt = & $hwAt $hwLogPlanned[1]
     $hwCheckpointPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'checkpoint' })
@@ -3708,11 +3754,12 @@ try {
     $hwRequestCreates = @(foreach ($entry in $hwRequestEntries) { $created = Get-VLiteS8CreateCommands 'run' $e3Two.plan $entry; $created })
     $hwRequestPlanned = @(foreach ($entry in $hwRequestEntries) { $planned = Get-VLiteS8RequestStepCommands $e3Two.plan $entry; $planned })
     $hwCheckpointAt = $hwBindingQueryAt + 5 + $hwRequestCreates.Count
-    $hwStepsAt = $hwCheckpointAt + 17
+    $hwStepsAt = $hwCheckpointAt + 21
     Assert ((& $hwAt $hwSeedPlanned[0]) - (& $hwAt $hwReadyPlanned[0]) -eq 16 -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 1].purpose -ceq 'evidence-token' -and
         $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].path -clike "$jobId[?]*" -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].purpose -ceq 'readback' -and
         $e3TwoCommands[$hwBindingQueryAt - 1].path -clike "$e3BindingJob[?]*" -and $e3TwoCommands[$hwBindingQueryAt - 1].purpose -ceq 'absence' -and
-        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 17 -and $hwRequestPlanned.Count -eq 108 -and
+        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 21 -and $hwRequestPlanned.Count -eq 108 -and
+        @($e3TwoCommands | Where-Object { $_.step -ceq 'foundation' }).Count -eq 0 -and
         (ConvertTo-VLiteS8Canonical @($e3TwoCommands[($hwBindingQueryAt + 5)..($hwCheckpointAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestCreates) -and
         (& $hwAt $hwCheckpointPlanned[0]) -eq $hwCheckpointAt -and (& $hwAt $hwCheckpointPlanned[-1]) -eq $hwStepsAt - 1 -and
         (ConvertTo-VLiteS8Canonical @($e3TwoCommands[$hwStepsAt..($hwStepsAt + 107)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestPlanned) -and
@@ -3729,7 +3776,9 @@ try {
         @($hwRequestPlanned | Where-Object { $_.method -cin @('PUT', 'POST') -and $_.Contains('body') }).Count -eq 0) "The planned d9-0 step is not its request's PUT and readback, then its job's one start and reads:`n$((@($hwRequestPlanned[0..8] | ForEach-Object { "$($_.method) $($_.path)$($_.url) $($_.purpose)" }) -join "`n"))"
     Assert ((@($hwCheckpointPlanned | ForEach-Object { "$($_.method) $($_.path)$($_.url) $($_.purpose)" }) -join "`n") -ceq (@(
         foreach ($role in 'w0', 'gw', 'drv') { "GET $($identityId[$role])?api-version=2023-01-31 incarnation"; "PUT $hwUrl`objects/<raw-sha256> publish"; "GET $hwUrl`objects/<raw-sha256> readback" }
-        foreach ($n in 1..4) { "PUT $hwUrl`objects/<raw-sha256> publish"; "GET $hwUrl`objects/<raw-sha256> readback" }) -join "`n")) 'The planned checkpoint is not each identity''s GET and publish, then four publishes'
+        foreach ($n in 1..6) { "PUT $hwUrl`objects/<raw-sha256> publish"; "GET $hwUrl`objects/<raw-sha256> readback" }) -join "`n") -and
+        (@(for ($i = 9; $i -lt 21; $i += 2) { $hwCheckpointPlanned[$i].object }) -join ',') -ceq
+            'the seed authorization,the seed intent,the seed receipt,the ledger through the checkpoint,the phase-1 plan,the phase-2 plan') 'The planned checkpoint is not each identity''s GET and publish, then the seed''s three objects, the ledger and both plans'
     # The steps deleted their own jobs; then cleanup deletes dependents before parents and, within a rank, in ledger
     # order, on both editions: the request steps' jobs after drv's, before the apps.
     $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
@@ -3869,11 +3918,11 @@ try {
         @($phase1Plan, 'a storage token in phase 1', (New-VLiteS8LocalCommand 'image' 'x' 'az' (Get-VLiteS8EvidenceTokenArguments) 'evidence-token'), 'runs az beyond'),
         # Decision 41 (W6): a request goes only to its planned (step, n)'s fixed locator, create-only, and a start only to
         # a planned job.
-        @($e3Two.plan, 'a request past its step''s pool', (& { $c = New-VLiteS8UrlCommand 'request' 'x' 'PUT' "$hwUrl`requests/v1/d9/2.json" 'request'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container'),
-        @($e3Two.plan, 'a request that is not create-only', (New-VLiteS8UrlCommand 'request' 'x' 'PUT' "$hwUrl`requests/v1/d9/0.json" 'request'), 'reaches beyond the run''s evidence container'),
-        @($e3Two.plan, 'a read of the product''s consumed marker', (New-VLiteS8UrlCommand 'request' 'x' 'GET' "$hwUrl`requests/v1/consumed/d9/0.json" 'readback'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a request past its step''s pool', (& { $c = New-VLiteS8UrlCommand 'request' 'x' 'PUT' "$($hwUrl)requests/v1/d9/2.json" 'request'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a request that is not create-only', (New-VLiteS8UrlCommand 'request' 'x' 'PUT' "$($hwUrl)requests/v1/d9/0.json" 'request'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a read of the product''s consumed marker', (New-VLiteS8UrlCommand 'request' 'x' 'GET' "$($hwUrl)requests/v1/consumed/d9/0.json" 'readback'), 'reaches beyond the run''s evidence container'),
         @($e3Two.plan, 'a start past a step''s pool', (New-VLiteS8ArmCommand 'request' 'x' 'POST' "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-d9-2/start?api-version=2024-03-01" 'start'), "starts beyond the run's driver step jobs"),
-        @($phase1Plan, 'a request in phase 1', (& { $c = New-VLiteS8UrlCommand 'image' 'x' 'PUT' "$hwUrl`requests/v1/d9/0.json" 'request'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container')
+        @($phase1Plan, 'a request in phase 1', (& { $c = New-VLiteS8UrlCommand 'image' 'x' 'PUT' "$($hwUrl)requests/v1/d9/0.json" 'request'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container')
     )) {
         $e3Base = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $e3TwoCommands }
         Refuses { Assert-VLiteS8CommandScope $case[0] (@($e3Base) + @($case[2])) } $case[3]
@@ -3911,7 +3960,7 @@ try {
         $probed = [Collections.Generic.List[string]]::new()
         $world = New-HwWorld $arm
         $parameters = @{ Inputs = $e3Manifest; InputRoot = $scratch; LocalState = $local; LedgerPath = $ledgerPath; BaselinePath = $e3Paths.BaselinePath
-            PrivateRoot = $d3Private; KeygenRunner = $d3Runner; ActorProbe = { $probed.Add('probe'); $runActor.objectId }.GetNewClosure()
+            PrivateRoot = $d3Private; KeygenRunner = $d3Runner; ActorProbe = { $probed.Add('probe'); [ordered]@{ objectId = $runActor.objectId; directoryId = $runActorDirectory } }.GetNewClosure()
             Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10)
             Senders = $world.Seams.Senders; Clock = $world.Seams.Clock; Sleep = $world.Seams.Sleep; AllowNoProducerPolicy = $true }
         foreach ($key in @($case[1].Keys)) { $parameters[$key] = $case[1][$key] }
@@ -3958,7 +4007,8 @@ try {
     $hwAcrTags = @{ vliteMeasurementOperation = $hwImport.operationId; vliteMeasurementPlan = $hwImport.planSha256; vliteMeasurementBody = $hwImport.bodySha256 }
     foreach ($key in @($hwImport.tagsExpected.Keys)) { $hwAcrTags[$key] = $hwImport.tagsExpected[$key] }
     $hwStepJobs = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-*"
-    function Invoke-HwStop([string]$Label, [scriptblock]$Change, [string]$Message, $Inputs = $e3Manifest, [switch]$Live, [scriptblock]$Restore = { param($Arm, $World) }) {
+    function Invoke-HwStop([string]$Label, [scriptblock]$Change, [string]$Message, $Inputs = $e3Manifest, [switch]$Live, [scriptblock]$Restore = { param($Arm, $World) },
+        $Capacity = (New-HwCapacity)) {
         $arm = New-VLiteS8FakeArm
         Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
             tags = $hwAcrTags; properties = @{ loginServer = $login } }
@@ -3966,7 +4016,9 @@ try {
         $world = New-HwWorld $arm
         $null = & $Change $arm $world
         $ledgerPath = Join-Path $scratch ('hw-stop-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        # C3 interim: the capacity file phase 2 reads its platform from; $null is a run without one.
         $result = @{}
+        if ($null -ne $Capacity) { $result.writerImageCapacity = $Capacity }
         $seams = $world.Seams
         $script:D3Change = @{}
         # A live run has no rehearsal switch (h-wiring D4).
@@ -4064,31 +4116,113 @@ try {
     $hwRetainedLedger = $hwStop.World.State.Blobs["$hwUrl$($hwStop.Result.checkpoint.ledger.name)"]
     Assert ($hwRetried.Count -eq 2 -and $hwRetried[1].operationId -ceq "$($hwRetried[0].operationId)-retry1" -and $null -ne $hwRetainedLedger -and
         $hwStop.Result.checkpoint.ledgerLines -eq $utf8.GetString($hwRetainedLedger.Bytes).Split([char]10).Count - 1 -and
-        $hwStop.World.State.Evidence.Count -eq 34) 'A job create retried before the checkpoint kept phase 2 from retaining the ledger'
+        $hwStop.World.State.Evidence.Count -eq 38) 'A job create retried before the checkpoint kept phase 2 from retaining the ledger'
     # h-wiring D4: a live run with the approval also reaches the checkpoint; the producer policy document's bytes, as the
-    # start check read them from git at the approval's commit, are retained create-only last, and the run stops before
-    # the packet, whose Expected lacks three image facts phase 2 has no source for (the reported conflict). The suite
-    # points the pinned path at a committed fixture, since the owner lands the document later.
+    # start check read them from git at the approval's commit, are retained create-only last. C3: then the platform and
+    # the foundation packet, read through ReadRaw over what the checkpoint retained; it is CANDIDATE and retained, and
+    # phase 2 stops before any request step, whose campaign is B-POLICY's wiring (decision 41). The suite points the
+    # pinned path at a committed fixture, since the owner lands the document later.
     $hwPinnedPolicy = $script:VLiteS8ProducerPolicyPath
     $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
     try {
         $hwPolicyInputs = Copy-Doc $e3Manifest
         $hwPolicyInputs.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
         $hwPolicyBytes = Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($script:VLiteS8ProducerPolicyPath)") -Bytes
-        $hwStop = Invoke-HwStop 'a live run with the approval' { param($Arm, $World) } $script:VLiteS8FoundationConflict -Inputs $hwPolicyInputs -Live
+        $hwStop = Invoke-HwStop 'a live run with the approval' { param($Arm, $World) } $script:VLiteS8AfterFoundation -Inputs $hwPolicyInputs -Live
         $hwPolicyRef = $hwStop.Result.checkpoint.policyApproval
-        $hwPolicyBlob = $hwStop.World.State.Blobs["$hwUrl$($hwPolicyRef.name)"]
+        $hwBlobs = $hwStop.World.State.Blobs
+        $hwPolicyBlob = $hwBlobs["$hwUrl$($hwPolicyRef.name)"]
         Assert ($null -ne $hwPolicyBlob -and [Convert]::ToBase64String($hwPolicyBlob.Bytes) -ceq [Convert]::ToBase64String($hwPolicyBytes) -and
             $hwPolicyRef.raw_sha256 -ceq $hwPolicyInputs.producerPolicyApproval.sha256 -and $hwPolicyRef.media_type -ceq 'application/json' -and
-            $hwPolicyRef.retention_revision -ceq $hwPolicyBlob.ETag -and $hwStop.World.State.Evidence.Count -eq 36 -and
-            $hwStop.World.State.Evidence[34] -ceq "PUT $hwUrl$($hwPolicyRef.name)") 'D4: the approved run did not retain the policy document''s bytes last, create-only, at the checkpoint'
+            $hwPolicyRef.retention_revision -ceq $hwPolicyBlob.ETag -and
+            (@($hwStop.World.State.Evidence[38..39]) -join "`n") -ceq "PUT $hwUrl$($hwPolicyRef.name)`nGET $hwUrl$($hwPolicyRef.name)") 'D4: the approved run did not retain the policy document''s bytes last at the checkpoint, create-only'
         $hwPolicyCommands = Get-VLiteS8PhaseTwoCommands $hwStop.Result.plan
         $hwPolicyPlanned = @($hwPolicyCommands | Where-Object { $_.step -ceq 'checkpoint' })
-        Assert ($hwPolicyPlanned.Count -eq 19 -and $hwPolicyPlanned[17].object -ceq 'the producer policy document' -and
+        Assert ($hwPolicyPlanned.Count -eq 23 -and $hwPolicyPlanned[21].object -ceq 'the producer policy document' -and
             (ConvertTo-VLiteS8Canonical $hwStop.Result.plan.producerPolicyApproval) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyInputs.producerPolicyApproval)) 'D4: the approved run''s command list does not publish the policy document at the checkpoint'
+        # C3: the foundation is CANDIDATE under a binding whose image facts each have their source: the receipt's binary,
+        # the capacity file's platform, both plans' retained bytes, and the run actor's token's directory, which every
+        # identity's readback names.
+        $hwFoundation = $hwStop.Result.foundation
+        $hwBound = $hwFoundation.binding
+        Assert ($hwFoundation.result -ceq 'CANDIDATE' -and @($hwFoundation.codes).Count -eq 0) "C3: the approved run's foundation is $($hwFoundation.result): $(@($hwFoundation.codes) -join ', ')"
+        Assert ($hwBound.directory_id -ceq $script:VLiteS8FakeArmTenant -and $hwBound.principals.run.directory_id -ceq $script:VLiteS8FakeArmTenant -and
+            $hwBound.principals.run.object_id -ceq $runActor.objectId -and $hwStop.Result.runActor.directoryId -ceq $script:VLiteS8FakeArmTenant -and
+            $hwBound.binary_sha256 -ceq $hwBinary -and (ConvertTo-VLiteS8Canonical $hwBound.platform) -ceq '{"architecture":"x86_64","filesystem":"ext4","os":"linux"}' -and
+            (ConvertTo-VLiteS8Canonical $hwBound.phase1_plan) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.phase1Plan) -and
+            (ConvertTo-VLiteS8Canonical $hwBound.phase2_plan) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.phase2Plan) -and
+            $hwBound.phase1_plan.raw_sha256 -ceq $phase1Plan.planSha256 -and $hwBound.phase1_plan.byte_length -eq $hwPhaseOneBytes.Length -and
+            $hwBound.phase2_plan.raw_sha256 -ceq $hwStop.Result.plan.planSha256 -and $hwBound.image_digest -ceq $hwStop.Result.plan.image.digest -and
+            $hwBound.candidate_commit -ceq $sha -and $hwBound.harness_commit -ceq $sha -and
+            $hwBound.tool_sha256 -ceq $hwStop.Result.plan.tools.vliteServer.sha256) "C3: the foundation's binding is not the run's: $(ConvertTo-VLiteS8Canonical $hwBound)"
+        # The packet is retained create-only, and every artifact it names is in the evidence container with its exact bytes
+        # at its retention revision. The ledger and the policy document the checkpoint retained are the same objects:
+        # their creates answer 409 and the readback reuses them, never replaces them.
+        $hwPacketRef = $hwFoundation.packet
+        $hwPacketBlob = $hwBlobs["$hwUrl$($hwPacketRef.name)"]
+        Assert ($null -ne $hwPacketBlob -and (Get-VLiteS8Sha256 $hwPacketBlob.Bytes) -ceq $hwPacketRef.raw_sha256 -and $hwPacketRef.media_type -ceq 'application/json' -and
+            $hwPacketRef.retention_revision -ceq $hwPacketBlob.ETag -and
+            (ConvertTo-VLiteS8Canonical $hwFoundation.digest) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $hwPacketBlob.Bytes))) 'C3: the foundation packet is not retained create-only with its digest'
+        $hwPacket = ConvertFrom-VLiteS8C4Packet $hwPacketBlob.Bytes $hwBound
+        Assert ($hwPacket.result -ceq 'CANDIDATE' -and $hwPacket.schema -ceq 'vlite.s8-c4-foundation/1' -and
+            (ConvertTo-VLiteS8Canonical $hwPacket.ledger) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.ledger) -and
+            (ConvertTo-VLiteS8Canonical $hwPacket.producer_policy_approval) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyRef) -and
+            (ConvertTo-VLiteS8Canonical $hwPacket.seed_authorization) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.seedAuthorization)) 'C3: the packet does not name the checkpoint''s ledger, policy document and seed authorization'
+        $hwRefs = [Collections.Generic.List[object]]::new()
+        $hwWalk = { param($Value)
+            if ($Value -is [Collections.IDictionary]) {
+                if ((Get-VLiteS8SortedKeys $Value) -ceq 'byte_length,media_type,name,raw_sha256,retention_revision') { $hwRefs.Add($Value) }
+                foreach ($key in @($Value.Keys)) { & $hwWalk $Value[$key] }
+            } elseif ($Value -is [array]) { foreach ($item in $Value) { & $hwWalk $item } }
+        }
+        & $hwWalk $hwPacket
+        $hwUnretained = @($hwRefs | Where-Object { $hwBlob = $hwBlobs["$hwUrl$($_.name)"]
+            $null -eq $hwBlob -or (Get-VLiteS8Sha256 $hwBlob.Bytes) -cne $_.raw_sha256 -or $hwBlob.Bytes.Length -ne $_.byte_length -or
+                $hwBlob.ContentType -cne $_.media_type -or $hwBlob.ETag -cne $_.retention_revision })
+        Assert ($hwRefs.Count -ge 2 * @($hwPacket.scans).Count -and $hwUnretained.Count -eq 0) "C3: the packet names artifacts the evidence container does not hold as named: $(@($hwUnretained | Select-Object -First 3 | ForEach-Object { $_.name }) -join ', ')"
+        # Its ARM requests are the planned foundation commands' GETs in order, through ReadRaw, after the checkpoint's.
+        $hwFoundationPlanned = @($hwPolicyCommands | Where-Object { $_.step -ceq 'foundation' })
+        $hwFoundationFrom = [array]::LastIndexOf([string[]]@($hwStop.Stopped | ForEach-Object { $_.path }), (Get-VLiteS8C4Path 'resources' $script:VLiteS8Root))
+        $hwFoundationSent = @($hwStop.Stopped | Select-Object -Skip $hwFoundationFrom)
+        $hwSentLines = ConvertTo-E3Lines $hwFoundationSent
+        $hwPlannedLines = ConvertTo-E3Lines $hwFoundationPlanned
+        $hwFirstDiff = 0
+        while ($hwFirstDiff -lt [Math]::Min($hwSentLines.Count, $hwPlannedLines.Count) -and $hwSentLines[$hwFirstDiff] -ceq $hwPlannedLines[$hwFirstDiff]) { $hwFirstDiff++ }
+        Assert ($hwFoundationFrom -gt 0 -and @($hwFoundationSent | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
+            $hwStop.Stopped[$hwFoundationFrom - 1].path -ceq "$($identityId.drv)?api-version=2023-01-31" -and
+            ($hwSentLines -join "`n") -ceq ($hwPlannedLines -join "`n")) ("C3: the foundation's ARM reads are not its planned commands after the checkpoint's " +
+            "(they start at request $hwFoundationFrom, after $($hwStop.Stopped[$hwFoundationFrom - 1].method) $($hwStop.Stopped[$hwFoundationFrom - 1].path)); " +
+            "the first difference is line $hwFirstDiff of $($hwSentLines.Count) sent and $($hwPlannedLines.Count) planned: sent '$(@($hwSentLines)[$hwFirstDiff])', planned '$(@($hwPlannedLines)[$hwFirstDiff])'")
+        Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyCommands
+        $hwPolicyPlan = Invoke-VLiteS8Qualification Plan $hwPolicyInputs $scratch $local { throw 'Plan must not call Azure' }
+        Assert ($hwPolicyPlan.status -ceq 'S8_PLAN' -and (ConvertTo-VLiteS8Canonical @($hwPolicyPlan.commands)) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyCommands)) "Plan did not list the approved run's foundation: $($hwPolicyPlan.reasons -join '; ')"
+        # A packet that is not CANDIDATE stops phase 2 with its result and codes: here a job that no plan admitted appears
+        # in the group between the binding and the foundation. It is removed before cleanup. The hook runs inside the
+        # fake, so it carries the helpers it calls.
+        $hwStray = "$provider/Microsoft.App/jobs/vha-s8-$runId-stray"
+        $hwStrayName = "vha-s8-$runId-stray"
+        $hwCopyValue = ${function:Copy-VLiteS8FakeArmValue}
+        $hwAddItem = ${function:Add-VLiteS8FakeArmItem}
+        $hwStrayAdd = { param($A) $doc = & $hwCopyValue $A.Items[$jobId].doc; $doc.Remove('identity'); $doc.name = $hwStrayName
+            & $hwAddItem $A $hwStray 'Microsoft.App/jobs' $doc }.GetNewClosure()
+        $hwStop = Invoke-HwStop 'C3: an unadmitted job before the foundation' { param($Arm, $World)
+            $Arm.Hooks.Add(@{ method = 'DELETE'; path = "$e3BindingJob`?*"; times = 1; after = $true; action = $hwStrayAdd }) } `
+            ($script:VLiteS8FoundationNotCandidate -f 'REFUSED', 'c4_unadmitted_workload') -Inputs $hwPolicyInputs -Live -Restore { param($Arm, $World) Remove-VLiteS8FakeArmTree $Arm $hwStray }
+        Assert ($hwStop.Result.foundation.result -ceq 'REFUSED' -and
+            $null -ne $hwStop.World.State.Blobs["$hwUrl$($hwStop.Result.foundation.packet.name)"]) 'C3: a REFUSED foundation was not retained before phase 2 stopped'
     } finally { $script:VLiteS8ProducerPolicyPath = $hwPinnedPolicy }
-    Assert ($script:VLiteS8FoundationConflict -ceq 'the foundation packet is not produced: its Expected needs binary_sha256, platform and phase1_plan, which phase 2 has no source for (the h-wiring conflict, reported to the coordinator); phase 2 stops at the checkpoint' -and
-        $script:VLiteS8NoPolicyCheckpoint -ceq 'no producer policy approval: the foundation is not produced') 'The checkpoint''s stops changed'
+    Assert ($script:VLiteS8NoPolicyCheckpoint -ceq 'no producer policy approval: the foundation is not produced') 'The checkpoint''s stop changed'
+    # Foundation ruling (i): an overlay at the writer image root means /data is not the EmptyDir volume, so every run
+    # stops after the checkpoint, a rehearsal too; so does one with no admitted capacity file, or whose capacity file
+    # measured another binary than the receipt's. The checkpoint is retained first; nothing after it is read.
+    foreach ($case in @(
+        @('an overlay at the writer image root', (New-HwCapacity 'overlay'), $script:VLiteS8OverlayRefusal),
+        @('no admitted capacity file', $null, $script:VLiteS8CapacityMissing),
+        @('a capacity file for another binary', (New-HwCapacity 'ext4' ('c' * 64)), $script:VLiteS8PlatformBinaryRefusal))) {
+        $hwStop = Invoke-HwStop "C3: $($case[0])" { param($Arm, $World) } $case[2] -Capacity $case[1]
+        Assert ($hwStop.Result.Contains('checkpoint') -and -not $hwStop.Result.Contains('platform') -and -not $hwStop.Result.Contains('foundation') -and
+            $hwStop.World.State.Evidence.Count -eq 38 -and $hwStop.Stopped[-1].path -ceq "$($identityId.drv)?api-version=2023-01-31") "C3 ($($case[0])) did not stop phase 2 right after the checkpoint"
+    }
     # Wait-VLiteS8DrvGrants: the floor is 600 s after the LAST drv grant's ledgered confirmation; other grants never move
     # it. A sleep of the time left, rounded up, passes it; a clock that does not move, or is not UTC, refuses.
     $hwBase = [DateTime]::new(2026, 12, 4, 10, 0, 0, [DateTimeKind]::Utc)
@@ -5278,14 +5412,24 @@ try {
 
     # Decision 36 item 6: right after its start check, before the capacity read and any write, phase 2
     # requires the authenticated principal to be the plan's runActor, by its exact (lowercase) object
-    # ID. Another principal, a case variant, no answer or two answers refuse; nothing is written,
-    # ledgered or dispatched, and keygen's files are gone.
+    # ID and directory. Another principal, a case variant, no answer, two answers or another shape refuse, and so does a
+    # directory that is not a lowercase GUID; nothing is written, ledgered or dispatched, and keygen's files are gone.
+    $h1Other = New-VLiteS8Guid 'fixture-another-actor'
+    $h1NoDirectory = '(?-i)\Athe authenticated run actor''s token names no directory \(its tid is not a lowercase GUID\)\z'
     foreach ($case in @(
-        @('another principal', { New-VLiteS8Guid 'fixture-another-actor' }),
-        @('the object ID in uppercase', { $runActor.objectId.ToUpperInvariant() }.GetNewClosure()),
-        @('no object ID', { $null }),
-        @('two object IDs', { $runActor.objectId; $runActor.objectId }.GetNewClosure())
+        @('another principal', { [ordered]@{ objectId = $h1Other; directoryId = $runActorDirectory } }.GetNewClosure()),
+        @('the object ID in uppercase', { [ordered]@{ objectId = $runActor.objectId.ToUpperInvariant(); directoryId = $runActorDirectory } }.GetNewClosure()),
+        @('no answer', { $null }),
+        @('two answers', { & $runActorProbe; & $runActorProbe }.GetNewClosure()),
+        @('a bare object ID', { $runActor.objectId }.GetNewClosure()),
+        @('no directory', { [ordered]@{ objectId = $runActor.objectId } }.GetNewClosure()),
+        @('a third member', { [ordered]@{ objectId = $runActor.objectId; directoryId = $runActorDirectory; tenantId = $runActorDirectory } }.GetNewClosure()),
+        @('the directory in uppercase', { [ordered]@{ objectId = $runActor.objectId; directoryId = $runActorDirectory.ToUpperInvariant() } }.GetNewClosure(), $h1NoDirectory),
+        @('a directory that is no GUID', { [ordered]@{ objectId = $runActor.objectId; directoryId = 'common' } }.GetNewClosure(), $h1NoDirectory),
+        @('a directory that is no string', { [ordered]@{ objectId = $runActor.objectId; directoryId = 5 } }.GetNewClosure(), $h1NoDirectory)
     )) {
+        $h1Refusal = '(?-i)\Athe authenticated run actor is not the plan''s runActor\z'
+        if ($case.Count -gt 2) { $h1Refusal = $case[2] }
         $h1Actor = New-F2gCapacity
         Add-VLiteS8FakeArmItem $h1Actor.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
             tags = $f2gTags; properties = @{ loginServer = $login } }
@@ -5298,7 +5442,7 @@ try {
         $h1World = New-HwWorld $h1Actor.Arm
         $h1Seams = $h1World.Seams
         Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $h1Actor.Transport -LedgerPath $h1Ledger `
-            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $h1Counted @h1Seams -AllowNoProducerPolicy } '(?-i)\Athe authenticated run actor is not the plan''s runActor\z'
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $h1Counted @h1Seams -AllowNoProducerPolicy } $h1Refusal
         $h1Requests = @($h1Actor.Arm.Requests)
         $h1Dispatched = @(if (Test-Path -LiteralPath $h1Ledger) {
             [IO.File]::ReadAllLines($h1Ledger) | Where-Object { (ConvertFrom-VLiteS8Json $_).result -ceq 'Dispatched' }
@@ -5349,7 +5493,7 @@ try {
         $null = & $case[1] $hwArm.Arm $hwWorld
         $hwLedger = Join-Path $scratch ('hw-preflight-' + [guid]::NewGuid().ToString('N') + '.jsonl')
         $hwProbed = [Collections.Generic.List[string]]::new()
-        $hwProbe = { $hwProbed.Add('probe'); $runActor.objectId }.GetNewClosure()
+        $hwProbe = { $hwProbed.Add('probe'); & $runActorProbe }.GetNewClosure()
         $hwSeams = $hwWorld.Seams
         $script:D3Calls.Clear()
         Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath $hwLedger `
@@ -5398,18 +5542,22 @@ try {
     Assert ($script:VLiteS8NoPolicyStart -ceq 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead') 'The live run''s no-policy refusal changed'
     Assert ($script:LivePhaseTwoSenders -eq 0) 'A phase-2 case built the live log or evidence sender'
     # The live probe reads the run actor from the S8 subscription's ARM token: the sender's own az
-    # token command, then ONLY its payload's oid claim, decoded locally (base64url, strict UTF-8 JSON);
-    # the token is never printed, kept or put in a message. A synthetic unsigned JWT stands in: its
+    # token command, then ONLY its payload's oid and tid claims, decoded locally (base64url, strict UTF-8
+    # JSON); the token is never printed, kept or put in a message. A synthetic unsigned JWT stands in: its
     # payload segment uses both base64url-only characters and needs padding, and its header names
-    # another oid, which is never read.
+    # another oid and tid, which are never read.
     function ConvertTo-H1Segment([string]$Json) { ConvertTo-D3Key ($utf8.GetBytes($Json)) }
     $jwtOid = New-VLiteS8Guid 'fixture-jwt-oid'
-    $jwtHeader = ConvertTo-H1Segment ('{"alg":"none","oid":"' + (New-VLiteS8Guid 'fixture-jwt-header-oid') + '","typ":"JWT"}')
-    $jwtPayload = ConvertTo-H1Segment ('{"x":"???~~~","aud":"https://management.azure.com/","oid":"' + $jwtOid + '","tid":"' + (New-VLiteS8Guid 'fixture-jwt-tid') + '"}')
+    $jwtTid = New-VLiteS8Guid 'fixture-jwt-tid'
+    $jwtHeader = ConvertTo-H1Segment ('{"alg":"none","oid":"' + (New-VLiteS8Guid 'fixture-jwt-header-oid') + '","tid":"' + (New-VLiteS8Guid 'fixture-jwt-header-tid') + '","typ":"JWT"}')
+    $jwtPayload = ConvertTo-H1Segment ('{"x":"???~~~","aud":"https://management.azure.com/","oid":"' + $jwtOid + '","tid":"' + $jwtTid + '"}')
     Assert ($jwtPayload.Contains('-') -and $jwtPayload.Contains('_') -and $jwtPayload.Length % 4 -eq 2) 'The synthetic JWT payload does not exercise base64url and its padding'
     foreach ($token in @("$jwtHeader.$jwtPayload.", "$jwtHeader.$jwtPayload.c2lnbmF0dXJl")) {
-        Assert ((ConvertFrom-VLiteS8JwtObjectId $token) -ceq $jwtOid) 'The run actor''s object ID is not its token payload''s oid'
+        $jwtActor = ConvertFrom-VLiteS8JwtActor $token
+        Assert ($jwtActor -is [Collections.IDictionary] -and (@($jwtActor.Keys) -join ',') -ceq 'objectId,directoryId' -and $jwtActor.objectId -ceq $jwtOid -and
+            $jwtActor.directoryId -ceq $jwtTid) 'The run actor is not its token payload''s oid and tid'
     }
+    $jwtNoTid = 'has no tid claim naming its directory as a lowercase GUID'
     foreach ($case in @(
         @("$jwtHeader.$jwtPayload", 'is not a JWT'),
         @("$jwtHeader.$jwtPayload.c2ln.c2ln", 'is not a JWT'),
@@ -5430,9 +5578,18 @@ try {
         @("$jwtHeader.$(ConvertTo-H1Segment ('{"x":{"oid":"' + $jwtOid + '"}}')).c2ln", 'has no oid claim'),
         @("$jwtHeader.$(ConvertTo-H1Segment '{"oid":5}').c2ln", 'has no oid claim'),
         @("$jwtHeader.$(ConvertTo-H1Segment '{"oid":null}').c2ln", 'has no oid claim'),
-        @(($jwtHeader + '.' + (ConvertTo-H1Segment '{"oid":""}') + '.c2ln'), 'has no oid claim')
+        @(($jwtHeader + '.' + (ConvertTo-H1Segment '{"oid":""}') + '.c2ln'), 'has no oid claim'),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '"}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","TID":"' + $jwtTid + '"}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","tid":"' + $jwtTid.ToUpperInvariant() + '"}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","tid":"' + $jwtTid + ' "}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","tid":"common"}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","tid":5}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","tid":null}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","x":{"tid":"' + $jwtTid + '"}}')).c2ln", $jwtNoTid),
+        @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '","tid":"' + $jwtTid + '","tid":"' + $jwtTid + '"}')).c2ln", 'payload is not a base64url JSON object')
     )) {
-        Refuses { ConvertFrom-VLiteS8JwtObjectId $case[0] } "(?-i)\Athe run actor's token $($case[1])\z"
+        Refuses { ConvertFrom-VLiteS8JwtActor $case[0] } "(?-i)\Athe run actor's token $($case[1])\z"
     }
     # The default probe runs az exactly as the live sender does; a stand-in az function (which takes
     # precedence over the CLI) answers, and an empty Azure CLI configuration backs it up.
@@ -5445,14 +5602,17 @@ try {
     try {
         $env:AZURE_CONFIG_DIR = $h1AzConfig
         Assert (@(Get-Command -Name az)[0].CommandType -eq [Management.Automation.CommandTypes]::Function) 'The az stand-in does not take precedence over the Azure CLI'
-        Assert ((& $liveActorProbe) -ceq $jwtOid -and ($script:H1Az.Calls -join "`n") -ceq ((Get-VLiteS8ArmTokenArguments) -join ' ')) 'The live probe asked az for another token than the sender''s, or read another oid'
+        $h1Live = & $liveActorProbe
+        Assert ($h1Live.objectId -ceq $jwtOid -and $h1Live.directoryId -ceq $jwtTid -and ($script:H1Az.Calls -join "`n") -ceq ((Get-VLiteS8ArmTokenArguments) -join ' ')) 'The live probe asked az for another token than the sender''s, or read another oid or tid'
         $script:H1Az.Output = @('', "$jwtHeader.$jwtPayload.c2lnbmF0dXJl  ")
-        Assert ((& $liveActorProbe) -ceq $jwtOid) 'The live probe did not read the token as the sender does (joined and trimmed)'
+        $h1Live = & $liveActorProbe
+        Assert ($h1Live.objectId -ceq $jwtOid -and $h1Live.directoryId -ceq $jwtTid) 'The live probe did not read the token as the sender does (joined and trimmed)'
         foreach ($case in @(
             @(1, @("$jwtHeader.$jwtPayload.c2lnbmF0dXJl"), 'no ARM token for the S8 subscription'),
             @(0, @(), 'no ARM token for the S8 subscription'),
             @(0, @('   '), 'no ARM token for the S8 subscription'),
-            @(0, @("$jwtHeader.$(ConvertTo-H1Segment '{"sub":"x"}').c2lnbmF0dXJl"), 'the run actor''s token has no oid claim')
+            @(0, @("$jwtHeader.$(ConvertTo-H1Segment '{"sub":"x"}').c2lnbmF0dXJl"), 'the run actor''s token has no oid claim'),
+            @(0, @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '"}')).c2lnbmF0dXJl"), "the run actor's token $jwtNoTid")
         )) {
             $script:H1Az.Exit = $case[0]
             $script:H1Az.Output = $case[1]

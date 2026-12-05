@@ -86,6 +86,8 @@ function New-Fixture([switch]$PlanGrants) {
         candidateCommit = 'c' * 40; harnessCommit = 'd' * 40; templates = @{}
         runActorObjectId = '22222222-2222-2222-2222-222222222222'
         originals = @($script:VLiteS8Originals | ForEach-Object { $_.id })
+        # The batch-62 audit (N2): the original app's template projection, as the phase-1 baseline records it.
+        originalTemplates = @{}
         toolSha256 = 'e' * 64; platform = @{ os = 'linux'; architecture = 'x86_64'; filesystem = 'ext4' }
         phase1Plan = (New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes('{"phase":1}')) 'application/json' $retention)
         phase2Plan = (New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes('{"phase":2}')) 'application/json' $retention)
@@ -94,6 +96,10 @@ function New-Fixture([switch]$PlanGrants) {
     # worked vectors retain these list bodies byte for byte. The plan's containers end with the
     # evidence container (slice H1), the order the vectors were made with.
     $expected.containerIds = @(foreach ($name in $script:VLiteS8Containers) { $ids.containers[$name] })
+    # The scans leave the original app out unless a case adds it (Add-Original), so the worked vectors keep every byte.
+    $originalApp = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/containerApps' })[0].id
+    $originalTemplate = @{ containers = @(@{ name = 'vlite'; image = "ghcr.io/example/vlite@sha256:$('1' * 64)"; args = @('--serve-mode', 'writer') }) }
+    $expected.originalTemplates[$originalApp] = Get-VLiteS8ArmProjection $originalTemplate
     $principals = @{ run = $expected.runActorObjectId }
     $documents = @{}
     $incarnations = @{}
@@ -199,7 +205,8 @@ function New-Fixture([switch]$PlanGrants) {
     $fixture = @{ Expected = $expected; Ledger = $ledger; Documents = $documents; Lists = $lists; Faults = @{}
         Requests = [Collections.Generic.List[object]]::new(); Paged = (Get-VLiteS8C4Path 'rg-assignments' $expected.resourceGroupId)
         Retention = $retention; Published = $publisher.Store; Product = $product; Lines = $lines; Incarnations = $incarnations
-        SeedAuthorization = $seedAuthorization; Archive = $ids.containers['s8-data']; Bypass = $bypass }
+        SeedAuthorization = $seedAuthorization; Archive = $ids.containers['s8-data']; Bypass = $bypass
+        OriginalApp = $originalApp; OriginalTemplate = $originalTemplate }
     $armHost = $script:VLiteS8ArmHost
     $send = {
         param($Method, $Path, $Body, $Headers)
@@ -344,6 +351,96 @@ Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'executions' $f.Expected.jobs[
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'revisions' $f.Expected.apps.w0; $f.Lists[$p][0].properties.template.containers[0].image = 'foreign/repository@sha256:wrong' } 'c4_image_drift'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'apps' $f.Expected.resourceGroupId; $w = Copy-Value $f.Lists[$p][0]; $w.id += '-foreign'; $f.Lists[$p] += $w } 'c4_unadmitted_workload'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'resources' $f.Expected.resourceGroupId; $f.Lists[$p] += @{ id = "$($f.Expected.jobs[0])-foreign" } } 'c4_unadmitted_workload'
+# The batch-62 audit (N2): an original app keeps its own image and history. With it and two older revisions on other
+# images in the group's scans, held to the template projection the phase-1 baseline recorded, the packet is still a
+# candidate; a changed original template is drift, and an original revision configured as a reader is still refused.
+function Add-Original($Fixture) {
+    $name = $Fixture.OriginalApp.Split('/')[-1]
+    $Fixture.Lists[(Get-VLiteS8C4Path 'resources' $Fixture.Expected.resourceGroupId)] += @{ id = $Fixture.OriginalApp; name = $name; type = 'Microsoft.App/containerApps' }
+    $Fixture.Lists[(Get-VLiteS8C4Path 'apps' $Fixture.Expected.resourceGroupId)] += @{ id = $Fixture.OriginalApp; name = $name
+        properties = @{ template = (Copy-Value $Fixture.OriginalTemplate) } }
+    $Fixture.Lists[(Get-VLiteS8C4Path 'revisions' $Fixture.OriginalApp)] = @(foreach ($n in 6, 7) {
+        $template = Copy-Value $Fixture.OriginalTemplate
+        $template.containers[0].image = "ghcr.io/example/vlite@sha256:$([string]$n * 64)"
+        @{ id = "$($Fixture.OriginalApp)/revisions/$name--r$n"; properties = @{ template = $template } }
+    })
+}
+$withOriginal = New-Fixture
+Add-Original $withOriginal
+$originalEvaluation = Evaluate $withOriginal
+Assert ($originalEvaluation.result -ceq 'CANDIDATE' -and
+    @($withOriginal.Requests | Where-Object { $_.path -ceq (Get-VLiteS8C4Path 'revisions' $withOriginal.OriginalApp) }).Count -eq 1) "An original app on its own image, with its revisions, is not a candidate, or its revisions were not read: $(ConvertTo-VLiteS8Canonical $originalEvaluation.findings)"
+Check-Mutation { param($f) Add-Original $f; $p = Get-VLiteS8C4Path 'apps' $f.Expected.resourceGroupId; @($f.Lists[$p])[-1].properties.template.containers[0].image = "ghcr.io/example/vlite@sha256:$('9' * 64)" } 'c4_template_drift'
+Check-Mutation { param($f) Add-Original $f; $p = Get-VLiteS8C4Path 'revisions' $f.OriginalApp; $f.Lists[$p][0].properties.template.containers[0].args = @('--serve-mode', 'reader') } 'c4_reader_configuration'
+$unrecorded = New-Fixture
+$unrecorded.Expected.originalTemplates = @{}
+Refuses { Observe $unrecorded } 'expected'
+$unrecorded.Expected.originalTemplates = @{ $unrecorded.OriginalApp = 'A' * 64 }
+Refuses { Observe $unrecorded } 'expected'
+$unrecorded.Expected.originalTemplates = @{ $unrecorded.OriginalApp = 'a' * 64; "$script:VLiteS8Root/providers/Microsoft.App/jobs/other" = 'a' * 64 }
+Refuses { Observe $unrecorded } 'expected'
+# The batch-62 audit (N3): the census is the stage's, from the retained ledger. A just-in-time job its ledger records as
+# deleted (latest line Absent) is not required: gone, the packet is a candidate; still present, it is an unadmitted
+# workload. Every other admitted workload stays required.
+$deleted = New-Fixture
+$deletedJob = $deleted.Expected.jobs[0]
+$deleted.Ledger += @{ resourceId = $deletedJob; resourceType = 'Microsoft.App/jobs'; result = 'Absent'; cleanupState = 'Confirmed'; executionStatus = 'Succeeded' }
+foreach ($kind in 'resources', 'jobs') {
+    $p = Get-VLiteS8C4Path $kind $deleted.Expected.resourceGroupId
+    $deleted.Lists[$p] = @($deleted.Lists[$p] | Where-Object { $_.id -cne $deletedJob })
+}
+$deletedEvaluation = Evaluate $deleted
+Assert ($deletedEvaluation.result -ceq 'CANDIDATE') "A deleted just-in-time job is still required: $(ConvertTo-VLiteS8Canonical $deletedEvaluation.findings)"
+Check-Mutation { param($f) $f.Ledger += @{ resourceId = $f.Expected.jobs[0]; resourceType = 'Microsoft.App/jobs'; result = 'Absent'; cleanupState = 'Confirmed' } } 'c4_unadmitted_workload'
+# Either list alone still shows a deleted job that survives: the group's resources, or its jobs.
+foreach ($kind in 'jobs', 'resources') {
+    $lagging = $kind
+    Check-Mutation { param($f) $f.Ledger += @{ resourceId = $f.Expected.jobs[0]; resourceType = 'Microsoft.App/jobs'; result = 'Absent'; cleanupState = 'Confirmed' }
+        $p = Get-VLiteS8C4Path $lagging $f.Expected.resourceGroupId; $f.Lists[$p] = @($f.Lists[$p] | Where-Object { $_.id -cne $f.Expected.jobs[0] }) } 'c4_unadmitted_workload'
+}
+Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'jobs' $f.Expected.resourceGroupId; $f.Lists[$p] = @($f.Lists[$p] | Where-Object { $_.id -cne $f.Expected.jobs[0] }) } 'c4_template_drift'
+# The batch-62 audit (ARM spelling): Azure may spell listed IDs with "resourcegroups" or a namespace in lower case. The
+# collector reads identities, revisions and executions at the group's own spelling and retains the lists' bytes as
+# sent: the same reads, and the packet is still a candidate.
+$plain = New-Fixture
+$null = Observe $plain
+$spelled = New-Fixture
+foreach ($kind in 'resources', 'apps', 'jobs') {
+    $p = Get-VLiteS8C4Path $kind $spelled.Expected.resourceGroupId
+    $spelled.Lists[$p] = @(foreach ($item in $spelled.Lists[$p]) {
+        $copy = Copy-Value $item
+        $copy.id = $copy.id.Replace('/resourceGroups/', '/resourcegroups/').Replace('/providers/Microsoft.App/', '/providers/microsoft.app/').Replace(
+            '/providers/Microsoft.ManagedIdentity/', '/providers/microsoft.managedidentity/')
+        $copy
+    })
+}
+$spelledObservations = Observe $spelled
+$spelledEvaluation = Test-VLiteS8C4 $spelledObservations $spelled.Expected $spelled.Ledger
+$spelledResources = @($spelledObservations.scans | Where-Object { $_.kind -ceq 'resources' })[0]
+$spelledBytes = [Text.Encoding]::UTF8.GetString($spelledObservations.artifacts[$spelledResources.pages[0].response.raw_sha256])
+Assert ($spelledEvaluation.result -ceq 'CANDIDATE' -and (@($spelled.Requests | ForEach-Object { $_.path }) -join "`n") -ceq (@($plain.Requests | ForEach-Object { $_.path }) -join "`n") -and
+    $spelledBytes.Contains('/resourcegroups/') -and $spelledBytes.Contains('/providers/microsoft.managedidentity/')) "Lists in ARM's other spelling are not read at the group's, or their bytes were not retained as sent: $(ConvertTo-VLiteS8Canonical $spelledEvaluation.findings)"
+Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'resources' $f.Expected.resourceGroupId
+    $f.Lists[$p] += @{ id = "/subscriptions/$script:VLiteS8Subscription/resourcegroups/rg-unrelated/providers/microsoft.managedidentity/userassignedidentities/foreign"; name = 'foreign' } } 'c4_scan_incomplete' 'pending'
+# An identity outside the protocol's three, which only the group's resources list names, is read at the group's
+# spelling too.
+$extraIdentity = "$script:VLiteS8Root/providers/Microsoft.ManagedIdentity/userAssignedIdentities/fixture-id-extra"
+$extraRequests = @(foreach ($respelled in $false, $true) {
+    $extraFixture = New-Fixture
+    $extraFixture.Documents[$extraIdentity] = @{ id = $extraIdentity; name = 'fixture-id-extra'
+        properties = @{ principalId = (New-VLiteS8Guid 'principal-extra'); clientId = (New-VLiteS8Guid 'client-extra'); tenantId = $extraFixture.Expected.directoryId } }
+    $extraFixture.Lists[(Get-VLiteS8C4Path 'federation' $extraIdentity)] = @()
+    $listed = $extraIdentity
+    if ($respelled) { $listed = $extraIdentity.Replace('/resourceGroups/', '/resourcegroups/').Replace('/providers/Microsoft.ManagedIdentity/', '/providers/microsoft.managedidentity/') }
+    $extraFixture.Lists[(Get-VLiteS8C4Path 'resources' $extraFixture.Expected.resourceGroupId)] += @{ id = $listed; name = 'fixture-id-extra'; type = 'Microsoft.ManagedIdentity/userAssignedIdentities' }
+    $null = Observe $extraFixture
+    (@($extraFixture.Requests | ForEach-Object { $_.path }) -join "`n")
+})
+Assert ($extraRequests.Count -eq 2 -and $extraRequests[1] -ceq $extraRequests[0] -and
+    @($extraRequests[0].Split("`n") | Where-Object { $_ -ceq "$extraIdentity`?api-version=2023-01-31" }).Count -eq 1) "An identity only the resources list names, in ARM's other spelling, was not read once at the group's spelling"
+Assert ((ConvertTo-VLiteS8C4Spelling "$($script:VLiteS8Root.ToLowerInvariant())/providers/microsoft.app/jobs/x/executions/y") -ceq "$($script:VLiteS8Root.ToLowerInvariant())/providers/microsoft.app/jobs/x/executions/y" -and
+    (ConvertTo-VLiteS8C4Spelling "$($script:VLiteS8Root.ToLowerInvariant())/providers/microsoft.app/jobs/x") -ceq "$script:VLiteS8Root/providers/Microsoft.App/jobs/x" -and
+    (ConvertTo-VLiteS8C4Spelling $script:VLiteS8Root.ToLowerInvariant()) -ceq $script:VLiteS8Root.ToLowerInvariant()) 'The respelling reached beyond an identity, app or job inside the group, or missed one'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'apps' $f.Expected.resourceGroupId; $f.Lists[$p][0].id = '/malformed' } 'c4_scan_incomplete' 'pending'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'apps' $f.Expected.resourceGroupId; $f.Lists[$p][0].properties.Remove('template') } 'c4_scan_incomplete' 'pending'
 Check-Mutation { param($f) $f.Documents[$f.Expected.accountId].properties.allowSharedKeyAccess = $null } 'c4_storage_posture'
@@ -907,7 +1004,22 @@ if ($Mutants) {
         # Decision 41 section 1.4: the operations container's writers.
         @('D51', 's8-c4-evidence.ps1', 'if (-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) {', 'if ((-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) -and ((Test-VLiteS8C4Below $p.scope $archive) -or (Test-VLiteS8C4Below $archive $p.scope))) {'),
         @('D52', 's8-c4-evidence.ps1', 'if (-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) {', 'if ((-not $latest.ContainsKey($assignment.id) -or $assignment.id -inotIn @($Expected.grants | ForEach-Object { $_.id })) -and -not $p.scope.EndsWith(''/containers/s8-control'', [StringComparison]::OrdinalIgnoreCase)) {'),
-        @('D53', 's8-c4-evidence.ps1', '$bypass[$key] = @{ principalId = $p.principalId.ToLowerInvariant()', 'if ($cap.write) { Add-VLiteS8C4Finding $findings ''c4_unledgered_assignment'' ''refuse'' $entry.id }; $bypass[$key] = @{ principalId = $p.principalId.ToLowerInvariant()')
+        @('D53', 's8-c4-evidence.ps1', '$bypass[$key] = @{ principalId = $p.principalId.ToLowerInvariant()', 'if ($cap.write) { Add-VLiteS8C4Finding $findings ''c4_unledgered_assignment'' ''refuse'' $entry.id }; $bypass[$key] = @{ principalId = $p.principalId.ToLowerInvariant()'),
+        # The batch-62 audit: N2's originals, N3's census and ARM's other spelling.
+        @('D54', 's8-c4-evidence.ps1', 'if (-not $original -and $container.Contains(''image'')', 'if ($container.Contains(''image'')'),
+        @('D55', 's8-c4-evidence.ps1', 'if ($recorded.Count -ne 1 -or (Get-VLiteS8ArmProjection $template) -cne $recorded[0]) { Add-VLiteS8C4Finding $findings ''c4_template_drift'' ''refuse'' $item.id }', ''),
+        @('D56', 's8-c4-evidence.ps1', '$present = @($admitted | Where-Object { $null -eq $latest[$_] -or $latest[$_].result -cne ''Absent'' })', '$present = $admitted'),
+        @('D57', 's8-c4-evidence.ps1', '$resource.id -inotIn $present -and', '$resource.id -inotIn $admitted -and'),
+        @('D58', 's8-c4-evidence.ps1', 'foreach ($id in $present) {', 'foreach ($id in $admitted) {'),
+        @('D59', 's8-c4-evidence.ps1', 'try { $type = Get-VLiteS8ArmType (ConvertTo-VLiteS8C4Spelling $item.id) }', 'try { $type = Get-VLiteS8ArmType $item.id }'),
+        @('D60', 's8-c4-evidence.ps1', 'try { $null = Get-VLiteS8ArmType (ConvertTo-VLiteS8C4Spelling $item.id) }', 'try { $null = Get-VLiteS8ArmType $item.id }'),
+        @('D61', 's8-c4-evidence.ps1', '  ForEach-Object { ConvertTo-VLiteS8C4Spelling $_.id })', '  ForEach-Object { $_.id })'),
+        @('D62', 's8-c4-evidence.ps1', '$Id.IndexOf(''/'', $prefix.Length, [StringComparison]::Ordinal) -lt 0', '$true'),
+        @('D63', 's8-c4-evidence.ps1', '$Id.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)', '$Id.StartsWith($prefix, [StringComparison]::Ordinal)'),
+        @('D64', 's8-c4-evidence.ps1', 'if (@($Expected.originalTemplates.Keys).Count -ne $originalWorkloads.Count) { throw ''s8_c4_refused: expected'' }', ''),
+        @('D65', 's8-c4-evidence.ps1', ' -or $recorded[0] -cnotmatch ''\A[0-9a-f]{64}\z''', ''),
+        @('D66', 's8-c4-evidence.ps1', '@($workloads | ForEach-Object { ConvertTo-VLiteS8C4Spelling $_.id })', '@($workloads | ForEach-Object { $_.id })'),
+        @('D67', 's8-c4-evidence.ps1', 'if ($id -inotIn $present -and', 'if ($id -inotIn $admitted -and')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-c4-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "C01,C02" arrives as one string.

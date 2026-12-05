@@ -12,12 +12,19 @@ from candidateSha (s8-build.ps1) into the manifest directory and prints the tool
 Run and Image refuse until the coordinator's go. Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
 run-actor check, the LA preflight and the creates, then (h-wiring) the evidence container's
-readiness, the seed and binding steps and the checkpoint, where it stops; only the suites call it
-until then.
+readiness, the seed and binding steps and the checkpoint, then (C3) the platform check and, with
+the producer policy approval, the foundation packet (s8-foundation.ps1), where it stops; only the
+suites call it until then.
 
-Schema s8-inputs version 7 follows decision 20, with decision 25's documents and tools, the
+Schema s8-inputs version 8 follows decision 20, with decision 25's documents and tools, the
 harness's own tool build (D3 ruling 1), slice F's retired configuration records, decision 36
-item 6's run actor and the h-wiring rulings' workspace and producer policy:
+item 6's run actor, the h-wiring rulings' workspace and producer policy, and the foundation
+ruling's phase-1 manifest:
+- (foundation ruling (ii), version 8) image.phase1Inputs is phase 1's own s8-image-inputs
+  manifest, a record ({path, sha256}). Its canonical bytes must hash to the receipt's
+  phase1PlanSha256, phase 1's plan hash (New-VLiteS8ImagePlan); the checkpoint retains exactly
+  those bytes as the campaign binding's phase1_plan, and the s8-inputs' own canonical bytes, which
+  hash to planSha256, as its phase2_plan.
 - (h-wiring D5, version 7) logWorkspaceCustomerId is the qual environment's Log Analytics workspace
   customer ID as a lowercase GUID: a run input, never in the repository. Phase 2's LA preflight
   requires the environment's diagnostic setting to name the original workspace, whose ARM
@@ -34,7 +41,9 @@ item 6's run actor and the h-wiring rulings' workspace and producer policy:
 - (decision 36 item 6, version 6) runActor is exactly {objectId, principalType}: the
   authenticated deployer's object ID as a lowercase GUID, and User or ServicePrincipal. It is
   the evidence container's only writer (Storage Blob Data Contributor on s8-evidence, decision
-  35(h)), and phase 2 refuses before any write unless its ARM token's oid is that object ID.
+  35(h)), and phase 2 refuses before any write unless its ARM token's oid is that object ID. The
+  same token's tid is the run's directory (C3): the campaign binding's directory_id, which every
+  run identity's readback must name as its tenantId.
 - (f, decisions 26 and 32) Grants use built-in roles only, with no conditions. Readers on
   seeded tenants are absent (decision 32), so the plan has no reader identity, app, grant, body
   or secret set, and no reader control container (F2e ruling 1); CR-HA-R1 adds back what it
@@ -473,6 +482,22 @@ function Test-VLiteS8ImageReceipt($Receipt, $Inputs) {
     Test-VLiteS8RunTags $Receipt.registryTags $Inputs.runId 'image receipt registryTags'
 }
 
+function Get-VLiteS8PhaseOnePlanBytes([string]$Root, $Record, [string]$PlanSha256) {
+    # Foundation ruling (ii): phase 1's plan hash is its s8-image-inputs manifest's canonical bytes (New-VLiteS8ImagePlan),
+    # so image.phase1Inputs must be that manifest. Its canonical bytes are what the checkpoint retains as phase1_plan.
+    $text = Read-VLiteS8RecordText $Root $Record 'image.phase1Inputs'
+    try { $value = ConvertFrom-VLiteS8Json $text } catch { throw "image.phase1Inputs is not valid JSON: $($_.Exception.Message)" }
+    # ConvertFrom-VLiteS8Json yields a top-level array's items, so only the text tells an object from an array of one.
+    if (-not $text.TrimStart().StartsWith('{', [StringComparison]::Ordinal) -or $value -isnot [Collections.IDictionary]) {
+        throw 'image.phase1Inputs must be a JSON object'
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $value))
+    if ((Get-VLiteS8Sha256 $bytes) -cne $PlanSha256) {
+        throw 'image.phase1Inputs is not phase 1''s manifest: its canonical bytes do not hash to the receipt''s phase1PlanSha256'
+    }
+    return ,$bytes
+}
+
 function Test-VLiteS8ArgPair($Arguments, [string]$Flag, [string]$Value) {
     for ($i = 0; $i + 1 -lt $Arguments.Count; $i++) {
         if ($Arguments[$i] -ceq $Flag -and $Arguments[$i + 1] -ceq $Value) { return $true }
@@ -652,8 +677,8 @@ function Test-VLiteS8Inputs {
         $fields = @($script:VLiteS8InputFields)
         if ($Inputs -is [Collections.IDictionary] -and @($Inputs.Keys) -ccontains 'producerPolicyApproval') { $fields += 'producerPolicyApproval' }
         Check-Exact $Inputs $fields 's8-inputs'
-        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 7) {
-            throw 'unknown s8-inputs schema/version (version 7 required)'
+        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 8) {
+            throw 'unknown s8-inputs schema/version (version 8 required)'
         }
         Check-Placeholders $Inputs 's8-inputs'
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -682,11 +707,14 @@ function Test-VLiteS8Inputs {
             }
             $null = Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval
         }
-        # Decisions 20(b) and (d): the phase-1 receipt digest of the production build.
-        Check-Exact $Inputs.image @('reference', 'platform', 'receipt') 'image'
+        # Decisions 20(b) and (d): the phase-1 receipt digest of the production build. Foundation ruling (ii): phase 1's
+        # own manifest, bound by the receipt's phase1PlanSha256.
+        Check-Exact $Inputs.image @('reference', 'platform', 'receipt', 'phase1Inputs') 'image'
         if (-not (Test-VLiteS8ImageReference $Inputs.image.reference) -or
             $Inputs.image.platform -cne 'linux/amd64') { throw 'image must be repository@sha256 digest for linux/amd64' }
-        Test-VLiteS8ImageReceipt (Read-VLiteS8RecordJson $InputRoot $Inputs.image.receipt 'image.receipt') $Inputs
+        $receiptValue = Read-VLiteS8RecordJson $InputRoot $Inputs.image.receipt 'image.receipt'
+        Test-VLiteS8ImageReceipt $receiptValue $Inputs
+        $null = Get-VLiteS8PhaseOnePlanBytes $InputRoot $Inputs.image.phase1Inputs $receiptValue.phase1PlanSha256
         Check-Exact $Inputs.collector @('name', 'version', 'path', 'sha256') 'collector'
         Check-Record $Inputs.collector 'collector'
         # Decision 26 (amends 20f): no reader input. A disposable-v1 reader is strict enrollment v2,
@@ -904,7 +932,9 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
         logWorkspaceCustomerId = $Inputs.logWorkspaceCustomerId
         # h-wiring D4: the producer policy approval, when the inputs carry one; the checkpoint retains its document.
         producerPolicyApproval = $(if (@($Inputs.Keys) -ccontains 'producerPolicyApproval') { $Inputs.producerPolicyApproval } else { $null })
-        image = @{ reference = $Inputs.image.reference; digest = $receipt.digest; loginServer = $ids.loginServer; registryId = $ids.registry }
+        image = @{ reference = $Inputs.image.reference; digest = $receipt.digest; loginServer = $ids.loginServer; registryId = $ids.registry
+            # C3: the receipt's binary, the campaign binding's binary_sha256 (foundation conflict (a)).
+            binarySha256 = $receipt.binary_sha256 }
         # Phase 2 never takes its own baseline: it admits phase 1's by the receipt's hashes.
         baseline = @{ planSha256 = $receipt.phase1PlanSha256; sha256 = $receipt.baselineSha256 }
         expires = (ConvertTo-VLiteS8InputTime $Inputs.createdAt).ToUniversalTime().AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ') }
@@ -1411,10 +1441,10 @@ function Start-VLiteS8PhaseTwo($Plan, [string]$BaselinePath, [scriptblock]$Trans
 # the second writer deferred, decision 35(h)).
 $script:VLiteS8AppOrder = @('w0', 'gw', 'drv')
 
-function ConvertFrom-VLiteS8JwtObjectId([string]$Token) {
-    # Decision 36 item 6: whom an ARM token was issued to is its payload's oid claim. Only the payload
-    # is decoded (base64url, then strict UTF-8 JSON), and the signature is not checked: ARM checks the
-    # token, and this only names its subject. No message carries any part of the token.
+function ConvertFrom-VLiteS8JwtClaims([string]$Token) {
+    # Decision 36 item 6: whom an ARM token was issued to is in its payload's claims. Only the payload is decoded
+    # (base64url, then strict UTF-8 JSON), and the signature is not checked: ARM checks the token, and this only names
+    # its subject and directory. No message carries any part of the token.
     $parts = $Token.Split('.')
     if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '\A[A-Za-z0-9_-]+\z' -or $parts[1] -cnotmatch '\A[A-Za-z0-9_-]+\z' -or
         $parts[2] -cnotmatch '\A[A-Za-z0-9_-]*\z') { throw 'the run actor''s token is not a JWT' }
@@ -1429,19 +1459,29 @@ function ConvertFrom-VLiteS8JwtObjectId([string]$Token) {
     if ($null -eq $claims -or $claims.Count -ne 1 -or $claims[0] -isnot [Collections.IDictionary]) {
         throw 'the run actor''s token payload is not a base64url JSON object'
     }
-    # Claim names are case-sensitive (RFC 7519).
-    $oid = @(foreach ($key in @($claims[0].Keys)) { if ($key -ceq 'oid') { $claims[0][$key] } })
-    if ($oid.Count -ne 1 -or $oid[0] -isnot [string] -or $oid[0].Length -eq 0) { throw 'the run actor''s token has no oid claim' }
-    return $oid[0]
+    return $claims[0]
 }
 
-# The live run-actor probe: the object ID the S8 subscription's ARM token names, from the live
-# sender's own token command (Get-VLiteS8ArmTokenArguments). The token stays in this scriptblock:
-# it is never printed, logged or kept. The suites inject a probe instead.
+function ConvertFrom-VLiteS8JwtActor([string]$Token) {
+    # The token's oid is the run actor's object ID, and its tid the directory it was issued in (C3: the campaign
+    # binding's directory_id). Claim names are case-sensitive (RFC 7519).
+    $claims = ConvertFrom-VLiteS8JwtClaims $Token
+    $oid = @(foreach ($key in @($claims.Keys)) { if ($key -ceq 'oid') { $claims[$key] } })
+    if ($oid.Count -ne 1 -or $oid[0] -isnot [string] -or $oid[0].Length -eq 0) { throw 'the run actor''s token has no oid claim' }
+    $tid = @(foreach ($key in @($claims.Keys)) { if ($key -ceq 'tid') { $claims[$key] } })
+    if ($tid.Count -ne 1 -or $tid[0] -isnot [string] -or $tid[0] -cnotmatch $script:VLiteS8GuidPattern) {
+        throw 'the run actor''s token has no tid claim naming its directory as a lowercase GUID'
+    }
+    return [ordered]@{ objectId = $oid[0]; directoryId = $tid[0] }
+}
+
+# The live run-actor probe: the object ID and directory the S8 subscription's ARM token names, from the live sender's
+# own token command (Get-VLiteS8ArmTokenArguments). The token stays in this scriptblock: it is never printed, logged or
+# kept. The suites inject a probe instead.
 $script:VLiteS8ActorProbe = {
     $output = & az @(Get-VLiteS8ArmTokenArguments) 2>$null
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($output -join ''))) { throw 'no ARM token for the S8 subscription' }
-    return (ConvertFrom-VLiteS8JwtObjectId -Token (($output -join '').Trim()))
+    return (ConvertFrom-VLiteS8JwtActor -Token (($output -join '').Trim()))
 }
 
 # h-wiring: the live senders phase 2 reads the workspace (s8-log-channel.ps1) and writes the evidence container
@@ -1582,9 +1622,11 @@ function Invoke-VLiteS8PhaseTwo {
     # (D1), drv's grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
     # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
     # product half. Then (decision 41) every request step's job, one per planned (step, n), is created. Then (step 7)
-    # the checkpoint retains the foundation's inputs (D4, D6) and phase 2 stops there: a
-    # rehearsal with D4's message, a run with the approval before the packet (s8-checkpoint.ps1). Result is filled as
-    # phase 2 goes, so a caller that catches a stop still holds what it recorded.
+    # the checkpoint retains the foundation's inputs (D4, D6) and both plans' bytes (C3, foundation ruling (ii)). Then
+    # the platform (ruling (i)): the admitted capacity file's, never an overlay, which a rehearsal checks too before it
+    # stops with D4's message. A run with the approval then takes the foundation packet over ReadRaw (s8-foundation.ps1)
+    # and stops after it: with its result when it is not CANDIDATE, and before B-POLICY's campaign when it is. Result
+    # is filled as phase 2 goes, so a caller that catches a stop still holds what it recorded.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
@@ -1600,6 +1642,11 @@ function Invoke-VLiteS8PhaseTwo {
     elseif (-not $AllowNoProducerPolicy) { throw $script:VLiteS8NoPolicyStart }
     $plan = New-VLiteS8Plan $Inputs $InputRoot
     $Result.plan = $plan
+    # Foundation ruling (ii): the campaign binding's phase1_plan and phase2_plan are the two plans' canonical bytes,
+    # read before any Azure call and retained at the checkpoint.
+    $phaseOneBytes = Get-VLiteS8PhaseOnePlanBytes $InputRoot $Inputs.image.phase1Inputs $plan.baseline.planSha256
+    $phaseTwoBytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $Inputs))
+    if ((Get-VLiteS8Sha256 $phaseTwoBytes) -cne $plan.planSha256) { throw 'the s8-inputs are not the bytes the plan was made from' }
     $ledgerFile = Assert-VLiteS8ExternalPath $LedgerPath 'ledger'
     if (Test-Path -LiteralPath $ledgerFile) { throw 'the ledger file already exists; phase 2 never replaces one' }
     $baselineFile = Assert-VLiteS8ExternalPath $BaselinePath 'baseline' -MustExist
@@ -1608,9 +1655,15 @@ function Invoke-VLiteS8PhaseTwo {
     $baseline = Start-VLiteS8PhaseTwo $plan $baselineFile $Transport
     $Result.baseline = $baseline
     $actor = @(& $ActorProbe)
-    if ($actor.Count -ne 1 -or $actor[0] -isnot [string] -or $actor[0] -cne $plan.runActor.objectId) {
+    if ($actor.Count -ne 1 -or $actor[0] -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $actor[0]) -cne 'directoryId,objectId' -or
+        $actor[0].objectId -isnot [string] -or $actor[0].objectId -cne $plan.runActor.objectId) {
         throw 'the authenticated run actor is not the plan''s runActor'
     }
+    # C3: the token's tid is the run's directory, the campaign binding's directory_id.
+    if ($actor[0].directoryId -isnot [string] -or $actor[0].directoryId -cnotmatch $script:VLiteS8GuidPattern) {
+        throw 'the authenticated run actor''s token names no directory (its tid is not a lowercase GUID)'
+    }
+    $Result.runActor = [ordered]@{ objectId = $actor[0].objectId; directoryId = $actor[0].directoryId }
     $built = @(& $Senders)
     if ($built.Count -ne 1 -or $built[0] -isnot [Collections.IDictionary] -or $built[0].Log -isnot [scriptblock] -or
         $built[0].Evidence -isnot [scriptblock]) { throw 'phase 2 needs its log and evidence senders' }
@@ -1650,12 +1703,17 @@ function Invoke-VLiteS8PhaseTwo {
     # Decision 41 (W6): the jobs of every drv step after the checkpoint, one per planned (step, n), each created now
     # through the ledgered create path, since the foundation fixes the admitted job set at the checkpoint.
     $Result.requestJobs = Invoke-VLiteS8RequestJobs $plan $ledger $material $Transport $persist
-    # Step 7, the checkpoint (s8-checkpoint.ps1): the foundation's inputs, each retained create-only (D4, D6). A
-    # rehearsal stops there with D4's message; a run with the approval stops before the packet, whose Expected lacks
-    # three image facts phase 2 has no source for (the h-wiring conflict).
-    $Result.checkpoint = Invoke-VLiteS8Checkpoint $plan $ledger $ledgerFile $Result.product (New-VLiteS8RawReader $Transport) $retention $approval
+    # Step 7, the checkpoint (s8-checkpoint.ps1): the foundation's inputs, each retained create-only (D4, D6), with both
+    # plans' bytes (foundation ruling (ii)).
+    $Result.checkpoint = Invoke-VLiteS8Checkpoint $plan $ledger $ledgerFile $Result.product (New-VLiteS8RawReader $Transport) $retention `
+        $phaseOneBytes $phaseTwoBytes $approval
+    # Foundation ruling (i), in a rehearsal too: the platform is the admitted capacity file's, never an overlay.
+    $Result.platform = Get-VLiteS8FoundationPlatform $Result.writerImageCapacity $plan.image.binarySha256
     if ($null -eq $approval) { throw $script:VLiteS8NoPolicyCheckpoint }
-    throw $script:VLiteS8FoundationConflict
+    # C3: the foundation packet (s8-foundation.ps1). B-POLICY's campaign goes on from a CANDIDATE one.
+    $Result.foundation = Invoke-VLiteS8Foundation $plan $Inputs $Result $ledgerFile (New-VLiteS8RawReader $Transport) $retention
+    Assert-VLiteS8FoundationCandidate $Result.foundation
+    throw $script:VLiteS8AfterFoundation
 }
 
 function Add-VLiteS8LedgerIntent($Plan, [Collections.Generic.List[object]]$Ledger, [string]$ResourceId,
@@ -2535,10 +2593,11 @@ function Format-VLiteS8Result($Result) {
 }
 
 # h-wiring: phase 2 calls the log channel (which loads the C4 collector), the evidence store and, after the seed step,
-# the checkpoint. Each of them loads this file itself only when it is loaded alone.
+# the checkpoint and (C3) the foundation. Each of them loads this file itself only when it is loaded alone.
 . (Join-Path $PSScriptRoot 's8-log-channel.ps1')
 . (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
 . (Join-Path $PSScriptRoot 's8-checkpoint.ps1')
+. (Join-Path $PSScriptRoot 's8-foundation.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
     $ErrorActionPreference = 'Stop'

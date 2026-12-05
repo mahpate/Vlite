@@ -174,6 +174,20 @@ function Assert-VLiteS8C4Continuation([string]$Path, [string]$Initial, $Seen) {
     }
 }
 
+function ConvertTo-VLiteS8C4Spelling([string]$Id) {
+    # ARM may spell a listed ID's group or provider segments in another case than the group's own (Azure's
+    # "resourcegroups", a namespace in lower case). The collector derives read paths and types only from the group's
+    # spelling (Get-VLiteS8ArmType, the request matrix), so an identity, app or job ID inside the group is respelled to
+    # it, keeping its name; the scans retain the bytes exactly as ARM sent them. Any other ID is returned unchanged, so
+    # it refuses as before (the batch-62 audit).
+    foreach ($type in @('Microsoft.ManagedIdentity/userAssignedIdentities', 'Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
+        $prefix = "$script:VLiteS8Root/providers/$type/"
+        if ($Id.Length -gt $prefix.Length -and $Id.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+            $Id.IndexOf('/', $prefix.Length, [StringComparison]::Ordinal) -lt 0) { return $prefix + $Id.Substring($prefix.Length) }
+    }
+    return $Id
+}
+
 function Read-VLiteS8C4Scan($Context, [string]$Kind, [string]$Path, [switch]$List) {
     $scan = @{ kind = $Kind; request_sha256 = ''; pages = @(); status = 'incomplete' }
     $capture = @{ Pages = [Collections.Generic.List[object]]::new(); First = ''; Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
@@ -220,13 +234,13 @@ function Read-VLiteS8C4Scan($Context, [string]$Kind, [string]$Path, [switch]$Lis
             if ($item.id -isnot [string] -or -not $seen.Add($item.id)) { throw 's8_c4_refused: scan-shape' }
             if (-not $List -and $item.id -ine $Path.Split('?')[0]) { throw 's8_c4_refused: scan-shape' }
             if ($Kind -cin @('apps', 'jobs')) {
-                try { $type = Get-VLiteS8ArmType $item.id } catch { throw 's8_c4_refused: scan-shape' }
+                try { $type = Get-VLiteS8ArmType (ConvertTo-VLiteS8C4Spelling $item.id) } catch { throw 's8_c4_refused: scan-shape' }
                 $wanted = 'Microsoft.App/containerApps'
                 if ($Kind -ceq 'jobs') { $wanted = 'Microsoft.App/jobs' }
                 if ($type -cne $wanted) { throw 's8_c4_refused: scan-shape' }
             }
             if ($Kind -ceq 'resources' -and $item.id -imatch '/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[^/]+$') {
-                try { $null = Get-VLiteS8ArmType $item.id } catch { throw 's8_c4_refused: scan-shape' }
+                try { $null = Get-VLiteS8ArmType (ConvertTo-VLiteS8C4Spelling $item.id) } catch { throw 's8_c4_refused: scan-shape' }
             }
             if ($Kind -notmatch '^(resources|local-users|federation:)' -and $item.properties -isnot [Collections.IDictionary]) {
                 throw 's8_c4_refused: scan-shape'
@@ -297,7 +311,8 @@ function Invoke-VLiteS8C4Collect($State, $Expected) {
     $null = Read-VLiteS8C4Scan $context 'rg-assignments' (Get-VLiteS8C4Path 'rg-assignments' $Expected.resourceGroupId) -List
     $null = Read-VLiteS8C4Scan $context 'eligibility' (Get-VLiteS8C4Path 'eligibility' $Expected.resourceGroupId) -List
     $null = Read-VLiteS8C4Scan $context 'local-users' (Get-VLiteS8C4Path 'local-users' $Expected.accountId) -List
-    $identityIds = @($Expected.identities.Values) + @($context.data.resources | Where-Object { $_.id -imatch '/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[^/]+$' } | ForEach-Object { $_.id })
+    $identityIds = @($Expected.identities.Values) + @($context.data.resources | Where-Object { $_.id -imatch '/providers/Microsoft\.ManagedIdentity/userAssignedIdentities/[^/]+$' } |
+        ForEach-Object { ConvertTo-VLiteS8C4Spelling $_.id })
     foreach ($id in (Get-VLiteS8C4SortedStrings $identityIds -Unique)) {
         $key = $id.ToLowerInvariant()
         $null = Read-VLiteS8C4Scan $context "identity:$key" (Get-VLiteS8C4Path 'identity' $id)
@@ -313,7 +328,7 @@ function Invoke-VLiteS8C4Collect($State, $Expected) {
         $workloads = Read-VLiteS8C4Scan $context $kind (Get-VLiteS8C4Path $kind $Expected.resourceGroupId) -List
         $child = 'revisions'
         if ($kind -ceq 'jobs') { $child = 'executions' }
-        foreach ($id in (Get-VLiteS8C4SortedStrings @($workloads | ForEach-Object { $_.id }))) {
+        foreach ($id in (Get-VLiteS8C4SortedStrings @($workloads | ForEach-Object { ConvertTo-VLiteS8C4Spelling $_.id }))) {
             $null = Read-VLiteS8C4Scan $context "$($child):$($id.ToLowerInvariant())" (Get-VLiteS8C4Path $child $id) -List
         }
     }
@@ -555,15 +570,19 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
         if (@($data["federation:$id"]).Count -gt 0) { Add-VLiteS8C4Finding $findings 'c4_protocol_identity_federated' 'refuse' $id }
     }
     $admitted = @($Expected.apps.Values) + @($Expected.jobs)
+    # The batch-62 audit (N3): the census is the stage's. An admitted workload the retained ledger records as deleted
+    # (its latest line Absent, as a just-in-time step job after its run) must be gone, and every other admitted
+    # workload present. The scans still read the whole group, so a deleted job that survives is seen.
+    $present = @($admitted | Where-Object { $null -eq $latest[$_] -or $latest[$_].result -cne 'Absent' })
     foreach ($resource in $data.resources) {
         if ($resource.id -imatch '/providers/Microsoft\.App/(?:containerApps|jobs)/[^/]+$' -and
-            $resource.id -inotIn $admitted -and $resource.id -inotIn $Expected.originals) {
+            $resource.id -inotIn $present -and $resource.id -inotIn $Expected.originals) {
             Add-VLiteS8C4Finding $findings 'c4_unadmitted_workload' 'refuse' $resource.id
         }
     }
     foreach ($workload in @($data.apps) + @($data.jobs)) {
         $id = $workload.id
-        if ($id -inotIn $admitted -and $id -inotIn $Expected.originals) { Add-VLiteS8C4Finding $findings 'c4_unadmitted_workload' 'refuse' $id }
+        if ($id -inotIn $present -and $id -inotIn $Expected.originals) { Add-VLiteS8C4Finding $findings 'c4_unadmitted_workload' 'refuse' $id }
         $role = ''
         if ($id -ieq $Expected.apps.w0) { $role = 'w0' }
         if ($id -ieq $Expected.apps.gw) { $role = 'gw' }
@@ -578,7 +597,7 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
         }
         if ($bad) { Add-VLiteS8C4Finding $findings 'c4_identity_attachment' 'refuse' $id }
     }
-    foreach ($id in $admitted) {
+    foreach ($id in $present) {
         $kind = 'apps'
         if ($id -iin $Expected.jobs) { $kind = 'jobs' }
         if ($id -inotIn @(@($data.apps) + @($data.jobs) | ForEach-Object { $_.id }) -and (Test-VLiteS8C4Complete $Observations $kind)) {
@@ -596,6 +615,11 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
                 if ($key -match '^(apps$|jobs$|revisions:|executions:)') { Add-VLiteS8C4Finding $findings 'c4_scan_incomplete' 'pending' $key }
                 continue
             }
+            $parent = $item.id
+            if ($key -match '^(revisions|executions):(.+)$') { $parent = $Matches[2] }
+            # The batch-62 audit (N2): an original workload and its revisions are the phase-1 baseline's, not the run's,
+            # so the run image does not bind them; the reader check covers them like every item.
+            $original = $parent -iin $Expected.originals
             foreach ($container in @($template.initContainers) + @($template.containers)) {
                 if ($null -eq $container) { continue }
                 $tokens = @($container.command) + @($container.args)
@@ -609,15 +633,17 @@ function Test-VLiteS8C4($Observations, $Expected, $LedgerRecords) {
                 }
                 $ids = Get-VLiteS8RunIds $Expected.runId
                 $image = "$($ids.loginServer)/$script:VLiteS8ImageRepository@$($Expected.imageDigest)"
-                if ($container.Contains('image') -and $container.image -cne $image) { Add-VLiteS8C4Finding $findings 'c4_image_drift' 'refuse' $item.id }
+                if (-not $original -and $container.Contains('image') -and $container.image -cne $image) { Add-VLiteS8C4Finding $findings 'c4_image_drift' 'refuse' $item.id }
             }
-            $parent = $item.id
-            if ($key -match '^(revisions|executions):(.+)$') { $parent = $Matches[2] }
             if ($parent -iin $admitted) {
                 try {
                     $projection = Get-VLiteS8C4Projection $template -Execution:($key -clike 'executions:*')
                     if (-not (Test-VLiteS8C4Projection $projection $Expected.templates[$parent])) { Add-VLiteS8C4Finding $findings 'c4_template_drift' 'refuse' $item.id }
                 } catch { Add-VLiteS8C4Finding $findings 'c4_template_drift' 'refuse' $item.id }
+            } elseif ($original -and $key -match '^(apps|jobs)$') {
+                # Its template is the one the phase-1 baseline recorded (its safety projection, Get-VLiteS8ArmProjection).
+                $recorded = @(foreach ($id in @($Expected.originalTemplates.Keys)) { if ($id -ieq $item.id) { $Expected.originalTemplates[$id] } })
+                if ($recorded.Count -ne 1 -or (Get-VLiteS8ArmProjection $template) -cne $recorded[0]) { Add-VLiteS8C4Finding $findings 'c4_template_drift' 'refuse' $item.id }
             }
         }
     }
@@ -698,6 +724,15 @@ function Assert-VLiteS8C4Expected($Expected) {
         try { $null = Get-VLiteS8ArmType $id } catch { throw 's8_c4_refused: expected' }
     }
     if ($Expected.evidenceContainerId -cnotin $Expected.containerIds -or $Expected.toolSha256 -cnotmatch '\A[0-9a-f]{64}\z') { throw 's8_c4_refused: expected' }
+    # The batch-62 audit (N2): the template projection the phase-1 baseline recorded for each original workload, and
+    # for nothing else.
+    if ($Expected.originalTemplates -isnot [Collections.IDictionary]) { throw 's8_c4_refused: expected' }
+    $originalWorkloads = @($Expected.originals | Where-Object { $_ -imatch '/providers/Microsoft\.App/(?:containerApps|jobs)/[^/]+$' })
+    if (@($Expected.originalTemplates.Keys).Count -ne $originalWorkloads.Count) { throw 's8_c4_refused: expected' }
+    foreach ($id in $originalWorkloads) {
+        $recorded = @(foreach ($key in @($Expected.originalTemplates.Keys)) { if ($key -ieq $id) { $Expected.originalTemplates[$key] } })
+        if ($recorded.Count -ne 1 -or $recorded[0] -isnot [string] -or $recorded[0] -cnotmatch '\A[0-9a-f]{64}\z') { throw 's8_c4_refused: expected' }
+    }
     try { Assert-VLiteS8C4Schema $Expected.binding 'binding' } catch { throw 's8_c4_refused: binding' }
     Assert-VLiteS8C4BindingMatches $Expected.binding $Expected
 }

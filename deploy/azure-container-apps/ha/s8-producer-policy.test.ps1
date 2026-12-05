@@ -355,11 +355,11 @@ Test 'the blob seam hashes each script''s clean form in the checkout at Root, in
 Test 'the real harness: its closure, its policy and decision 36(g)''s residuals' {
     Assert ($script:VLiteS8ProducerPolicyPath -ceq 'src/server/tenant_provisioning/d9_readers/s8-producer-policy.json') 'the policy path is not decision 41''s W1a'
     # Closure paths exact: adding a module to the harness is deliberate, and regenerates the policy. The h-wiring
-    # slices (HW1-HW3) add the C4 evidence, the evidence store, the log channel and the checkpoint.
+    # slices (HW1-HW3) add the C4 evidence, the evidence store, the log channel and the checkpoint, and C3 the foundation.
     $closure = Get-VLiteS8ProducerClosure $script:VLiteS8Repo
     $expected = Get-Paths @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-build.ps1', 's8-c4-evidence.ps1', 's8-capacity.ps1',
-        's8-checkpoint.ps1', 's8-disposable-writer-evidence.ps1', 's8-driver-steps.ps1', 's8-evidence-store.ps1', 's8-image.ps1',
-        's8-log-channel.ps1', 's8-plan-commands.ps1', 's8-scenarios.ps1', 's8-secrets.ps1')
+        's8-checkpoint.ps1', 's8-disposable-writer-evidence.ps1', 's8-driver-steps.ps1', 's8-evidence-store.ps1', 's8-foundation.ps1',
+        's8-image.ps1', 's8-log-channel.ps1', 's8-plan-commands.ps1', 's8-scenarios.ps1', 's8-secrets.ps1')
     Assert (($closure -join ',') -ceq ($expected -join ',')) "the harness closure changed: $($closure -join ', ')"
     $policy = New-VLiteS8ProducerPolicy -BlobIds $script:FakeBlobs
     Assert ((@($policy.producer.scripts | ForEach-Object { $_.path }) -join ',') -ceq ($expected -join ',')) 'the policy does not name the closure'

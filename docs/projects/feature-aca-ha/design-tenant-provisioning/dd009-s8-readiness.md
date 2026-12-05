@@ -19,13 +19,13 @@
 
 | Mode | Manifest | Azure calls | Prints |
 |---|---|---|---|
-| `ValidateInputs` | `s8-inputs` version 6 | none | `S8_INPUTS_VALID`, or `S8_REFUSED` with every reason |
+| `ValidateInputs` | `s8-inputs` version 8 | none | `S8_INPUTS_VALID`, or `S8_REFUSED` with every reason |
 | `Plan` | `s8-image-inputs` version 1 | none | `S8_PLAN`: phase 1's plan and `commands=`, its exact command list |
-| `Plan` | `s8-inputs` version 6 | none | `S8_PLAN`: phase 2's plan, `commands=` and `scenarios=` (section 6) |
+| `Plan` | `s8-inputs` version 8 | none | `S8_PLAN`: phase 2's plan, `commands=` and `scenarios=` (section 6) |
 | `Tool` | any, with `runId` and `candidateSha` | none | `S8_TOOL_BUILT` and `tools=`: the harness's own `vlite-server` build of `candidateSha` (section 5) |
 | `Image` | any | none | always `S8_REFUSED` until the go |
-| `Run` | `s8-inputs` version 6 | none | `S8_REFUSED` until the go, after the same validation |
-| `Postflight` | `s8-inputs` version 6 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
+| `Run` | `s8-inputs` version 8 | none | `S8_REFUSED` until the go, after the same validation |
+| `Postflight` | `s8-inputs` version 8 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
 
 - Phase 1 (`Invoke-VLiteS8ImagePhase`) and phase 2 up to the scenario steps (`Invoke-VLiteS8PhaseTwo`) are implemented. Until the go, only the suites call them, with a fake ARM and fake runners.
 - `Image` and `Run` also require `-AttestExclusiveResourceGroup`: exclusive write use of the group for the whole run (`dd009-s8-safety.md`). With or without it, both refuse until the go.
@@ -87,11 +87,13 @@ Built-in roles only, with no conditions, each at the exact registry or container
 - **The reader's grants are dropped** (F2e ruling 1): AcrPull, Contributor on `s8-authority` (decision 26 Q9: the product keeps reader pins there), and Reader on `s8-data` and `s8-reader-control`. So are that container and the driver's Contributor on it, which nothing in S8 reaches (section 6, finding 11).
 - **w1's grants are dropped** (decision 35(h)): AcrPull, Contributor on `s8-data` and `s8-authority`, and Reader on `s8-control`.
 
-### Inputs (`s8-inputs` version 6)
+### Inputs (`s8-inputs` version 8)
 
 `Test-VLiteS8Inputs` checks every field before any Azure call and returns every reason it finds. Each record maps a `path` and its `sha256`, relative to the manifest's directory.
 
 - **Run actor** (version 6, decision 36 item 6). `runActor` is exactly `{ objectId, principalType }`: the authenticated deployer's object ID as a lowercase GUID, and `User` or `ServicePrincipal`. A missing or malformed `runActor`, an extra field, or a version-5 manifest refuses. The run actor's grant derives its ID from that object ID and its body's `principalType` from that type, and phase 2 checks the token against it (Phase 2, step 3).
+- **Workspace and producer policy** (version 7, the h-wiring rulings D5 and D4). `logWorkspaceCustomerId` is the qual environment's Log Analytics workspace customer ID, as a lowercase GUID. It is a run input and never in the repository. `producerPolicyApproval` is optional: exactly `{path, sha256, commit}`, the producer policy document at its pinned path, read from Git at `commit` (a landed HA commit, an ancestor of `candidateSha`) and bound by its SHA-256. Without it, phase 2 refuses before any Azure call, unless a rehearsal allows it (Phase 2's end, below).
+- **Phase 1's manifest** (version 8, the coordinator's foundation ruling (ii)). `image.phase1Inputs` is phase 1's own `s8-image-inputs` manifest, as a record. It must be a JSON object (an array holding the manifest refuses), and its canonical bytes must hash to the receipt's `phase1PlanSha256`, which is phase 1's plan hash. A version-7 manifest, a missing or changed manifest, another manifest or the receipt in its place refuses. The checkpoint retains those canonical bytes as the campaign binding's `phase1_plan`, and the s8-inputs' own canonical bytes, which hash to the plan's `planSha256`, as its `phase2_plan`.
 - **Freshness and checkout.** `createdAt` is at most one hour old and five minutes ahead. The checkout is clean and at `candidateSha`, and `harnessSha` and each slice SHA are its ancestors.
 - **Slices S1-S7.** Each slice gives a SHA, artifact mappings, exact tests and a failing-first record.
   - Each artifact is hashed from its exact Git blob, at both the slice SHA and `candidateSha`.
@@ -118,7 +120,7 @@ Built-in roles only, with no conditions, each at the exact registry or container
 - **Bodies** (`Assert-VLiteS8Body`). One redacted body per role (w0, gw, drv), carrying secret names only. A `bodies.rd` refuses as retired (decision 32, F2f), and a `bodies.w1` as deferred (decision 35(h)).
   - Each body is in the reused environment and `westus2`, uses only its own run identity and pulls only the phase-1 digest. It sets no registry (the harness binds the run ACR) and carries no measurement tag.
   - No file share (volumes are Secret or EmptyDir), no public ingress, no `VLITE_HA_CONTROL` (barriers are S7-only, 20(b)) and no secret read from an environment variable.
-  - Its secrets are exactly its role's generation-1 set from `templates.ps1`, projected as files under `/run/vlite` (`s8-secrets.ps1`). drv's set is decision 25 ruling 1's two targets plus `archive-policy-g1` (decision 35(h) ruling 3), because its seed step's seed-publish requires `--archive-policy-file`; the value is w0's exact bytes.
+  - Its secrets are exactly its role's generation-1 set from `templates.ps1`, projected as files under `/run/vlite` (`s8-secrets.ps1`). drv's set is decision 25 ruling 1's two targets plus `archive-policy-g1` (decision 35(h) ruling 3), because its seed step's seed-publish requires `--archive-policy-file`; the value is w0's exact bytes. Decision 41 ruling 1 adds a fourth, `evidence-target-g1`, the evidence target that every drv step after the checkpoint reads.
   - Its container's `command` is exactly `["/usr/local/bin/vlite-server"]`: no shell and no flag outside `args`, so the role checks below see the server's whole command line (F2d).
   - w0 runs `--writer-profile disposable-v1 --serve-mode writer`, with `--writer-image-root` under `/data` (ruling A). It configures no memory bindings, by flag or environment variable (`--memory-bindings-file`, `VLITE_MEMORY_BINDINGS_FILE`; decision 27(a), F2 ruling 4), and the product's startup refusal stays the backstop. gw runs `gateway`.
     - The driver job is one manual execution: parallelism 1, completions 1, retries 0 and no ingress. The writer has at most one replica. gw has at most `limits.maxReplicas`, which must equal `documents.gateway-config`'s `max_replicas`.
@@ -159,7 +161,7 @@ Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
    - It runs in a fresh private directory outside the repository, input and evidence trees, ACL'd to the current user. Both files are read into memory, then deleted with the directory. Any failure refuses, with no retry.
    - The seed lives only in memory and in the gw PUT body.
 3. **Start check** (`Assert-VLiteS8PhaseTwoStart`). A complete Inventory must equal the phase-1 baseline plus exactly the run ACR, tagged with this run. There must be no role assignment, route or shared reference.
-   - **Run actor** (decision 36 item 6). Then the principal phase 2 runs as must be the manifest's `runActor`. The live probe runs the sender's own token command (`az account get-access-token --subscription <S8 subscription> --resource https://management.azure.com/`) and decodes only the token payload's `oid` claim, locally. The token is never printed, logged or kept. That value must equal `runActor.objectId` exactly (ordinal, so a case variant refuses), or phase 2 refuses with `the authenticated run actor is not the plan's runActor`, before the capacity read and any write.
+   - **Run actor** (decision 36 item 6). Then the principal phase 2 runs as must be the manifest's `runActor`. The live probe runs the sender's own token command (`az account get-access-token --subscription <S8 subscription> --resource https://management.azure.com/`) and decodes only the token payload's `oid` and `tid` claims, locally. The token is never printed, logged or kept. The `oid` must equal `runActor.objectId` exactly (ordinal, so a case variant refuses), or phase 2 refuses with `the authenticated run actor is not the plan's runActor`, before the capacity read and any write. The `tid` must be a lowercase GUID, or phase 2 refuses with `the authenticated run actor's token names no directory (its tid is not a lowercase GUID)`. It is the run's directory: the campaign binding's `directory_id` (C3), which every run identity's readback must name as its `tenantId`.
 4. **Capacity** (item 5 condition 6, `Test-VLiteS8EnvironmentCapacity`). One read of the reused environment's usages (ManagedEnvironmentUsages_List). Its `ManagedEnvironmentConsumptionCores` quota must have room for the plan's demand: each app at its maximum replicas times its `resources.cpu`, the driver job's one replica, and the largest step concurrency (one step job) at drv's cpu. That is `limit − currentValue ≥ demand`, with equality admitted, in decimal arithmetic. A missing, duplicate or malformed quota, another unit than `Count`, or a shortfall refuses before any write, and phase 2 doesn't start. A body without a positive cpu refuses the plan.
    - The coordinator asked for the environment's app and job limit. ACA's quotas page (dated 2026-10-09) lists no count of apps or jobs per environment. For consumption workloads, its one per-environment quota is Managed Environment Consumption Cores: "the sum of cores requested by each active replica across all apps in the environment". So that is what this checks. The page doesn't say whether a job execution's replica counts, so the demand counts it, which is conservative.
    - The ruling says "before go". No Azure read happens before the coordinator's go, so the check is phase 2's first step after the start inventory, before its first write. The evidence is the quota's name, limit and current value, and the demand.
@@ -173,6 +175,32 @@ Phase 2 (`Invoke-VLiteS8PhaseTwo`) is implemented up to the scenario steps:
    - The plan has no reader app, and provisioning refuses rd (decision 32, section 2). Nor has it a second writer, and provisioning refuses w1 (decision 35(h), section 2).
 
 A complete phase 2 ledgers 24 operations: the import and 23 creates. `-Mode Plan` prints the usages read after the start inventory, and for each create the absence GET, the PUT with its `If-None-Match` (named by its operation and body hash, with the injected secret names), the operation polls when the PUT is accepted, the GETs until it settles and the readback.
+
+### Phase 2's end: the checkpoint, the platform and the foundation (C3)
+
+After the apps and the job, the h-wiring steps run (B-HW): the evidence container's readiness, the preflight's evidence, the seed and binding driver steps, the request steps' pre-created jobs (decision 41, W6) and the checkpoint (`Invoke-VLiteS8Checkpoint`, `s8-checkpoint.ps1`). The checkpoint retains the foundation's inputs create-only in the evidence container. C3 implements the coordinator's rulings (i) and (ii) on foundation conflict (a), 2026-12-04, and ends phase 2:
+1. **Both plans.** The checkpoint also retains phase 1's manifest's canonical bytes as `phase1Plan` and the s8-inputs' as `phase2Plan` (ruling (ii)).
+2. **The platform** (`Get-VLiteS8FoundationPlatform`, `s8-foundation.ps1`; G's mode (a)). It comes from the capacity file admitted in this run: `os` must be `linux`, `architecture` `x86_64`, and `filesystem` must fit packet B's grammar, `[a-z0-9][a-z0-9._-]{0,63}`. The file's `platform.binary_sha256` must equal the receipt's `binary_sha256`, which the plan carries as `image.binarySha256`.
+   - An `overlay` filesystem refuses (ruling (i)). The probe measured the image root, so `/data` is not the EmptyDir volume, and the writer's drift check at its start could not hold.
+   - Without an admitted capacity file there is no platform.
+   - Each refusal stops phase 2 at the checkpoint. Every run checks the platform, a rehearsal too.
+3. **No approval.** Without the producer policy approval (a rehearsal, `-AllowNoProducerPolicy`), phase 2 stops here: `no producer policy approval: the foundation is not produced`.
+4. **The foundation packet** (`Invoke-VLiteS8Foundation`). It is C4's foundation packet over the ledger bytes the checkpoint retained; if the ledger file changed since, it refuses. It carries the policy approval and the seed's authorization.
+   - It is taken under the campaign binding, built from the plan, the inputs and what phase 2 observed: the directory (the token's `tid`), the run actor's and the three identities' bound principals, the image digest, `binary_sha256`, the platform, both plans, the candidate and harness commits, and the tool's SHA-256.
+   - Its reads are the C4 request matrix, each a GET through the transport's GET-only ReadRaw. Each scan's request and response are published create-only in the evidence container, then the ledger and the packet. Bytes the checkpoint already retained answer 409, and are read back and reused.
+   - `-Mode Plan` lists its 219 commands: for each of the 43 planned scans, the request's publish, the GET and the response's publish, each publish with its readback; then the ledger's and the packet's publishes. The role definitions' reads are one per distinct GUID at run time.
+5. **Its result.** A packet that is not CANDIDATE stops phase 2 with its result and finding codes: `the foundation packet is <result> (<codes>); phase 2 stops before any request step`. A CANDIDATE packet also stops phase 2 once it is retained, because the campaign after it is B-POLICY's wiring (decision 41).
+
+**C3's pinned assumptions:**
+- **ACA's EmptyDir is not overlay.** S2 measured `/data` on the qual environment (Consumption, 0.5 vCPU, 2026-12-04). It is `/dev/sda2`, ext4 (statfs magic `0xef53`), while `/` is overlay. So the capacity probe reads `ext4` on the mounted volume, and reads `overlay` only without the mount, which the checkpoint refuses. If ACA's EmptyDir ever reports overlay, the rehearsal stops at the checkpoint and the coordinator decides. S2's opt-in `st_dev` mount check is the fallback.
+- **Sizes vary.** `/data`'s statfs is the node's disk (about 14.9 GB available), shared with the overlay's upper layer, while Microsoft documents 2 GiB in total at 0.5 vCPU. The capacity checks use the measured sizes only as lower bounds, and cap the budget, which charges the restore peak, by the allotment. Nothing pins the sizes between the probe and the writer's start.
+- **The directory is the token's `tid`.** The binding builder cross-checks it against every identity readback's `tenantId` (the coordinator's ruling, 2026-12-04).
+- **The batch-62 audit's C4 rules** ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md)):
+  - the original app is held to the phase-1 baseline's template projection, never to the run image (N2);
+  - each stage's census is the ledger's, so a just-in-time step job deleted after its run must be gone (N3);
+  - listed IDs in ARM's other spelling are read at the group's.
+
+  Whether an original's list template equals its exact GET's is unverified offline; the rehearsal will show it.
 
 ### Inventory (decision 20(e))
 
@@ -300,14 +328,14 @@ Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the s
 
 ## 4. Offline suites
 
-The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the sixteen S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the seventeen S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1` and `s8-capacity.ps1` | 2789 checks | 2789 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the fourteen modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1` and the rest), with phase 2 through the foundation over the fake ARM | 3434 checks | C3_51_COUNT |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 603 checks | 603 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 571 checks | 571 checks |
-| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 538 checks | 538 checks |
+| `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 553 checks | 553 checks |
 | `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 641 checks | 641 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 184 checks | 184 checks |
 | `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the create-only evidence publisher and reader (not yet wired), against a fake Blob service, with a 64 MiB `text/plain` log path | 358 checks | 358 checks |
@@ -319,7 +347,8 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `s8-d9-prerequisites.test.ps1` | `s8-d9-prerequisites.ps1`: W3's producer, the D9 candidate's three prerequisites from one CI run (not yet wired), against fake GitHub and store APIs and the committed W1b, its residual names, and the product's golden vectors (`d9_readers/prerequisite_vectors.json`) ([`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md)) | 201 checks | 201 checks |
 | `s8-d9-candidate.test.ps1` | `s8-d9-candidate.ps1`: B-D9's candidate assembler (not yet wired), against G's static rules and two vectors the product computed (`d9_readers/candidate_vectors.json`) ([`dd009-s8-d9-candidate.md`](dd009-s8-d9-candidate.md)) | 160 checks | 160 checks |
 | `s8-successor-route.test.ps1` | `s8-successor-route.ps1`: the route a staged suffix run claims (CR-I8-2, the addendum's amendment 1; not yet wired), against the addendum's route vector ([`dd009-s8-successor-route.md`](dd009-s8-successor-route.md)) | 102 checks | 102 checks |
-| `s8-ordinal.test.ps1` | Every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`: ruling 6's AST guard against culture-sensitive comparisons, with eight modules pending its phase 2 ([`dd009-s8-ordinal.md`](dd009-s8-ordinal.md)) | 47 checks | 47 checks |
+| `s8-ordinal.test.ps1` | Every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`: ruling 6's AST guard against culture-sensitive comparisons, with nine modules pending its phase 2 ([`dd009-s8-ordinal.md`](dd009-s8-ordinal.md)) | 53 checks | 53 checks |
+| `s8-foundation.test.ps1` | `s8-foundation.ps1`: C3's platform check, the ReadRaw sender, the CANDIDATE gate, the retained ledger, the original app's baseline template, and the foundation's reads and commands against ReadRaw's admission. Phase 2's end through the foundation runs in `qualify-disposable-writer.test.ps1`, over the fake ARM | 128 checks | 128 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
 | `measure-gateway`, `measure`, `qualification-protocol`, `route-inventory-collection`, `runtime-capability-help`, `secret-materialization`, `secret-observation`, `secret-projection-collection`, `secret-projection` | their scripts | each passes; none prints a count | not run by CI |
@@ -630,11 +659,25 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - W2's producer: `s8-s7-provenance.test.ps1` passes 286 checks on both shells against P3c's golden vector and the committed W1b; all 57 of its mutants are killed on each shell, and the comment-only control survives. The store's log path (`-Log`: 64 MiB, `text/plain` only) brings `s8-evidence-store.test.ps1` to 358 checks, and its mutants E53-E59 are killed on both shells. Full record: [`dd009-s8-s7-provenance.md`](dd009-s8-s7-provenance.md).
 - **Evidence for W3** (decision 41 B-EVID, 2026-12-04): `s8-d9-prerequisites.test.ps1` passes 201 checks on both shells. It produces the three prerequisites in G's order from one run attempt, refuses a W1b whose capabilities aren't exactly G's kinds in order with the compiled protocols, or whose entries don't name their accepted residuals as S3's `verify_prerequisite` reads them, before GitHub is reached, and checks each record against G's rules. It is red first against a stub module on both shells (and its residual tests against the module without the check), and all 22 of its mutants are killed on each shell, with the comment-only control surviving. It also pins the product's golden vectors, `d9_readers/prerequisite_vectors.json`, which S3's `verify_prerequisite` test reads. Full record: [`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md).
 - **Evidence for B-D9's candidate assembler** (decision 41, 2026-12-04): `s8-d9-candidate.test.ps1` passes 160 checks on both shells. It assembles the candidate G decodes, with G's candidate digest, acceptance key and B's binding digest as the product computed them for two candidates (G's own fixture and the suite's, whose exact bytes are committed in `d9_readers/candidate_vectors.json` for the product's own test), and refuses each static rule G checks. It is red first against a stub module on both shells, and all 31 of its mutants are killed on each shell, with the comment-only control surviving. Full record: [`dd009-s8-d9-candidate.md`](dd009-s8-d9-candidate.md).
-- **Evidence for the successor route** (decision 41's addendum, amendment 1, 2026-12-04): `s8-successor-route.test.ps1` passes 102 checks on both shells. It rebuilds the addendum's 300-byte route vector byte for byte, with the lineage as its exact unsigned decimal, and refuses each of CR-I8-2's check 1 and check 2 rules by its pinned message. The builder is a post-seed module, since the route names the seed's lineage. All 25 of its mutants are killed on each shell, with the comment-only control surviving. On 5.1 an earlier mutant survived because .NET Framework folds no non-ASCII character to ASCII, so the module now folds A to Z by hand, as Rust's `eq_ignore_ascii_case` does. Full record: [`dd009-s8-successor-route.md`](dd009-s8-successor-route.md). (decision 41, 2026-12-04): `s8-ordinal.test.ps1` parses every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`. It refuses culture-sensitive comparisons (rules R1-R5) in all of them except the eight modules pending phase 2, and passes 47 checks on both shells with no exemptions.
+- **Evidence for the successor route** (decision 41's addendum, amendment 1, 2026-12-04): `s8-successor-route.test.ps1` passes 102 checks on both shells. It rebuilds the addendum's 300-byte route vector byte for byte, with the lineage as its exact unsigned decimal, and refuses each of CR-I8-2's check 1 and check 2 rules by its pinned message. The builder is a post-seed module, since the route names the seed's lineage. All 25 of its mutants are killed on each shell, with the comment-only control surviving. On 5.1 an earlier mutant survived because .NET Framework folds no non-ASCII character to ASCII, so the module now folds A to Z by hand, as Rust's `eq_ignore_ascii_case` does. Full record: [`dd009-s8-successor-route.md`](dd009-s8-successor-route.md).
+- **Evidence for the ordinal guard** (decision 41 ruling 6 phase 1, 2026-12-04): `s8-ordinal.test.ps1` parses every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`. It refuses culture-sensitive comparisons (rules R1-R5) in all of them except the eight modules pending phase 2, and passes 47 checks on both shells with no exemptions.
   - The pool converted ten modules: 273 violations at its base, none after. It added U+200B and U+FEFF regressions, killed its suites' mutants on both shells and regenerated W1a.
   - The merge onto this line puts the D9 candidate assembler under the guard (7 sites).
   - It also gives both JSON decoders an explicit OrdinalIgnoreCase comparer. On Windows PowerShell 5.1, their map literals compared keys by culture and read a U+FEFF-prefixed key as the plain one. The new checks were red first on 5.1.
   - Full record: [`dd009-s8-ordinal.md`](dd009-s8-ordinal.md).
+- **Evidence for C3, phase 2's end** (decision 41 B-HW, the coordinator's foundation rulings (i) and (ii), and the batch-62 audit's N2, N3 and spelling fix, 2026-12-05), with pwsh 7.6 and Windows PowerShell 5.1 on a loaded host:
+  - change: `s8-foundation.ps1` (new) runs after the checkpoint. It checks the platform, refusing `overlay`, then sources the foundation packet's facts:
+    - `binary_sha256` from receipt v3;
+    - `platform` from the admitted capacity file;
+    - `phase1_plan` from `image.phase1Inputs` (`s8-inputs` version 8), whose canonical bytes must hash to the receipt's `phase1PlanSha256`; it is retained create-only, as `phase2_plan` is.
+  - It gates on `CANDIDATE`. The C4 collector binds the originals to the phase-1 baseline (`Expected.originalTemplates`), takes the stage's census from the retained ledger, and respells ARM's other spelling of listed IDs (`ConvertTo-VLiteS8C4Spelling`). The run actor's token gives `directoryId` from its `tid`. W1a's closure gains `s8-foundation.ps1`, so W1a is regenerated;
+  - green: `qualify-disposable-writer.test.ps1` 3434 checks on pwsh and C3_51_COUNT on 5.1; `s8-foundation.test.ps1` 128; `s8-c4-evidence.test.ps1` 553; `s8-producer-policy.test.ps1` 151; `s8-ordinal.test.ps1` 53, with `s8-foundation.ps1` at zero violations;
+  - red first: on both shells the foundation suite fails at its first check against a stub module that keeps the constants and empties the six functions. C4's 12 new checks failed against `b22f9379`'s collector ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Executed evidence");
+  - mutants: the foundation's 25 and C4's D54-D67 are all killed on both shells. Both comment-only controls survive;
+  - two latent test defects fixed:
+    - `"$script:VLiteS8RoleDefinitionPlaceholder?"` read `?` as part of the variable's name;
+    - four request-scope cases built `"$hwUrl`requests/..."`, whose `` `r `` is a carriage return, so they refused for the wrong reason. h-wiring's mutant MP21 found it, and the fix is h-wiring's (`a679cdc9`).
+  - A phase-1 manifest in an array is now refused by its text, since the JSON decoder enumerates a top-level array.
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 

@@ -21,6 +21,9 @@ create whose response was lost. Hooks run an action before a request is answered
 took effect, so a suite can change ARM's state at an exact point.
 #>
 
+# The directory every fake identity reports as its tenantId: the run actor's token names the same one (C3's
+# directory_id), so a suite's actor probe answers with it.
+$script:VLiteS8FakeArmTenant = '72f988bf-86f1-41af-91ab-2d7cd011db47'
 $script:VLiteS8FakeArmTypes = [ordered]@{
     'Microsoft.Authorization/roleAssignments' = '/providers/Microsoft\.Authorization/roleAssignments/[^/]+\z'
     'Microsoft.Storage/storageAccounts/blobServices/containers' = '/providers/Microsoft\.Storage/storageAccounts/[^/]+/blobServices/default/containers/[^/]+\z'
@@ -539,7 +542,7 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
         if ($type -ceq 'Microsoft.ManagedIdentity/userAssignedIdentities') {
             $properties.principalId = New-VLiteS8FakeArmGuid "principal|$name"
             $properties.clientId = New-VLiteS8FakeArmGuid "client|$name"
-            $properties.tenantId = '72f988bf-86f1-41af-91ab-2d7cd011db47'
+            $properties.tenantId = $script:VLiteS8FakeArmTenant
             $pending = $Arm.PutDelay
         } elseif ($type -ceq 'Microsoft.Authorization/roleAssignments') {
             $properties.scope = $resource.Substring(0, $resource.LastIndexOf('/providers/Microsoft.Authorization/', [StringComparison]::OrdinalIgnoreCase))

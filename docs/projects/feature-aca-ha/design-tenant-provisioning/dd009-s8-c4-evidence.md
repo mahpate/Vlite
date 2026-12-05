@@ -42,7 +42,8 @@ Format-VLiteS8C4Summary Evidence
 
 - `State` is `@{ Send; Publish }`. `Send` is wrapped GET-only before any call: a non-GET refuses `non-GET` and is never sent. `Publish` is the create-only publisher described under Retention. Without one, collection refuses `retention`.
 - A product object (`seed_authorization`, `seed_intent`, `seed_receipt`, `reservation`) is `{bytes, name, etag}`: the product object's exact bytes, and its product name and ETag, which never become a `retention_revision`.
-- `Expected` holds `runId`, `subscriptionId`, `resourceGroupId`, `directoryId`, `accountId`, `evidenceContainerId`, `containerIds` (every run container, the evidence container included), `identities={w0,gw,drv}`, `apps={w0,gw}`, `jobs`, plan-shaped `grants`, `imageDigest`, `binarySha256`, `candidateCommit`, `harnessCommit`, `toolSha256`, `platform`, `phase1Plan`, `phase2Plan`, `templates` (workload ID to `Get-VLiteS8C4Projection`), `runActorObjectId`, the baseline resource IDs `originals`, and `binding`. Every value the binding also carries must agree with it, or the call refuses `c4_binding_mismatch`. The archive container is never an input: it derives from the binding.
+- `Expected` holds `runId`, `subscriptionId`, `resourceGroupId`, `directoryId`, `accountId`, `evidenceContainerId`, `containerIds` (every run container, the evidence container included), `identities={w0,gw,drv}`, `apps={w0,gw}`, `jobs`, plan-shaped `grants`, `imageDigest`, `binarySha256`, `candidateCommit`, `harnessCommit`, `toolSha256`, `platform`, `phase1Plan`, `phase2Plan`, `templates` (workload ID to `Get-VLiteS8C4Projection`), `runActorObjectId`, the baseline resource IDs `originals`, `originalTemplates`, and `binding`. Every value the binding also carries must agree with it, or the call refuses `c4_binding_mismatch`. The archive container is never an input: it derives from the binding.
+- `originalTemplates` maps each original app or job in `originals` to the lowercase 64-hex `Get-VLiteS8ArmProjection` of its template, as the phase-1 baseline recorded it (`safety.originalApp.template`), which phase 2 admitted at its start. IDs compare ignoring case. It has exactly one entry per original workload and nothing else, or the call refuses `expected` (the batch-62 audit, N2).
 - `LedgerBytes` are the run ledger's exact JSONL bytes, as `New-VLiteS8LedgerWriter` appends them: at most 16 MiB of strict UTF-8, empty or LF-terminated, each line a JSON object with a string `resourceId`. `ledger_records` counts these lines, as packet B does. It is not the number of latest records, because a run appends a line for every state change.
 - `LedgerRecords` must be exactly the latest line for each resource, in first-seen order: what `Read-VLiteS8Ledger` returns for those bytes. Otherwise the builder refuses `ledger`, so a packet is always evaluated over the ledger it retains.
 - `New-VLiteS8C4Live` refuses `c4_ledger_rewritten` unless the live ledger starts with the foundation's exact ledger bytes, and those are exactly `foundation.ledger_records` lines.
@@ -202,6 +203,8 @@ Let `RG` be the pinned resource group ID and `SUB` its subscription. `A` is the 
 - A continuation must keep the path, `api-version` and `$filter`, may add only `$skiptoken`, and may not repeat.
 - Request paths are evidence, not something B recomputes: B reads them from the request artifacts.
 
+**ARM's other spelling (the batch-62 audit).** ARM may list an ID with its group or provider segments in another case, such as `resourcegroups` or a lower-case namespace. Before the collector derives a type, a read path or a dynamic kind from a listed ID, it respells an identity, app or job ID directly inside `RG` to `RG`'s own spelling, keeping its name. So the requests are the same in either spelling. Any other ID is unchanged: one outside `RG` still makes its scan incomplete. The scans retain each response's bytes exactly as ARM sent them.
+
 ### Pages
 
 Each request and its response form one `Page`:
@@ -248,6 +251,8 @@ The finding codes are closed:
 - **Order:** findings are unique by `(code, subject)` and sorted bytewise by code, then by subject. No code is a prefix of another, so this is also the bytewise order of `code + "|" + subject`.
 - **Result:** REFUSED if any finding is `refuse`; otherwise INCOMPLETE if any is `pending`; otherwise CANDIDATE.
 - **The operations container (decision 41 section 1.4, amending 35(b)).** `c4_unledgered_assignment` covers every assignment at the RG or below that isn't a ledgered, expected grant, whichever container it applies to. So an unledgered writer-capable assignment that applies to `s8-control`, where G's acceptance is published, refuses as an archive-applicable one does, whether it is at the container, its account or the RG. drv's Contributor there is the plan's own ledgered grant. An inherited writer (the subscription, a management group or `/`) stays a retained bypass row and is never refused: the bypass principals are provenance's recorded residual (decision 41 section 4).
+- **The stage's census (the batch-62 audit, N3).** The workloads a packet requires are the retained ledger's at its stage. An admitted workload whose latest ledger line is `Absent`, such as a just-in-time step job deleted after its run, is not required: if the `resources`, `apps` or `jobs` scan still shows it, that is `c4_unadmitted_workload`. Every other admitted workload must be in its complete list, or it is `c4_template_drift`. The scans still read the whole RG.
+- **Original workloads (the batch-62 audit, N2).** The baseline's apps and jobs (`originals`) keep their own images and history: `c4_image_drift` applies neither to them nor to their revisions and executions. An original app's or job's listed template must project to its `originalTemplates` entry, or it is `c4_template_drift`. `c4_reader_configuration` covers them and their history like every item.
 
 ## Bypass rows
 
@@ -353,7 +358,8 @@ B does not re-run the classifier in v1.
 - no continuity controls;
 - no in-product re-evaluation of the classifier;
 - storage immutability is not provable without ARM;
-- a product object over about 12 KiB, because each verb line is at most 16 KiB. WP-B1 allows 64 KiB per leaf, but today's leaves are small (amendment 3).
+- a product object over about 12 KiB, because each verb line is at most 16 KiB. WP-B1 allows 64 KiB per leaf, but today's leaves are small (amendment 3);
+- an original workload is held to the template its `apps` or `jobs` list item carries, while the phase-1 baseline projected the template of its exact GET. That ARM returns the same template both ways is unverified offline; the rehearsal shows it.
 
 No ARM listing proves historical credential absence. Production C4 stays NOT PASSED.
 
@@ -374,6 +380,31 @@ No ARM listing proves historical credential absence. Production C4 stays NOT PAS
   - 7 in the transport. T02-T06 are killed on both shells: lowercase hex, `~` escaped, a lossy decode, and the sender decoding without the helper, two ways. T01, `EscapeDataString` back in the principal filter, is equivalent on pwsh, where .NET escapes the same characters, and is killed on 5.1. T00 is the comment-only control;
   - 2 in the collector: E01, `EscapeDataString` back in `atScope()`, likewise survives pwsh and is killed on 5.1, by the worked vectors. E00 is the comment-only control.
 - **fresh worktree** of the commit: every HA PowerShell suite passes on pwsh, and the five suites CI runs on 5.1 pass there too (21 runs).
+
+**The batch-62 audit** (C3, on `b22f9379`), with pwsh 7.6 and Windows PowerShell 5.1:
+- **change:** the originals bound to the phase-1 baseline (N2, `Expected.originalTemplates`), the stage's census from the retained ledger (N3), and ARM's other spelling (`ConvertTo-VLiteS8C4Spelling`). The worked vectors are unchanged, byte for byte.
+- **green:** 553 checks on both shells, with S5's item-0 sources present.
+- **red first:** the final suite ran against `b22f9379`'s collector, with its assertions made non-fatal and the new respelling helper stubbed as the identity. Without S5's sources in the scratch copy, it evaluated 536 checks. Exactly the 12 new ones failed, and every older one passed. The failures were:
+  - the original's own image;
+  - its changed template;
+  - the three `originalTemplates` refusals;
+  - the deleted job still required;
+  - the three surviving-job cases;
+  - the two spelled-list cases;
+  - the respelling check.
+- **mutants:** 14, D54-D67, each in its own process through `-Mutants -MutantIds`, all killed on both shells:
+  - D54: the image check applied to originals;
+  - D55: the originals' template check dropped;
+  - D56: every admitted workload required;
+  - D57 and D67: the resources list's and the workload lists' unadmitted checks, each put back to every admitted workload;
+  - D58: the required-presence loop over every admitted workload;
+  - D59 and D60: the scan-shape checks without the respelling;
+  - D61 and D66: the identity IDs and the child-scan IDs not respelled;
+  - D62: a respelling beyond a direct child of the group;
+  - D63: a case-sensitive respelling;
+  - D64 and D65: `originalTemplates`' entry count and its values unchecked.
+
+  Two cases were added to kill D57/D67 and D61 separately: one where a single list still shows the deleted job, and one where an extra identity appears in the other spelling. The comment-only control C00 survives on both shells, with 553 checks.
 
 **The ledger correction** (lane B round 2, pool c6963c78), with pwsh 7.6 and Windows PowerShell 5.1:
 - **green:** 475 checks with S5's item-0 sources present, in two separate processes on each shell, each regenerating the vectors byte for byte; 464 where the sources are absent;
