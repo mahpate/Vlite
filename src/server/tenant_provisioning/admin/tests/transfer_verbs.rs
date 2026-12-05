@@ -2823,6 +2823,7 @@ fn cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer() {
         ["--evidence-target-file", "evidence.json"],
         ["--c4-foundation-file", "foundation.json"],
         ["--c4-live-file", "live.json"],
+        ["--successor-route-file", "route.json"],
     ];
     fn with<'a>(base: &[&'a str], flags: &[[&'a str; 2]]) -> Vec<&'a str> {
         base.iter()
@@ -2897,8 +2898,16 @@ fn cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer() {
         );
     }
     assert!(USAGE.contains(
-        "; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file>;"
+        "; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>;"
     ));
+}
+
+/// A route that decodes strictly (CR-I8-2's `--successor-route-file`). The
+/// runs below refuse before any check compares it with a transfer.
+fn successor_route() -> crate::server::control_state::Route {
+    let mut route = crate::server::control_state::Route::dedicated_for_test(SEEDED, 2);
+    route.reader = None;
+    route
 }
 
 /// DD-009 E7 item 0 amendment 3 P3 (ruling 5(c)): a staged suffix run's
@@ -2909,6 +2918,12 @@ fn cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer() {
 /// (`operation_not_found`), and a missing file refuses naming the flag's
 /// own file. Nothing contacts a store: every target is a loopback emulator
 /// on a closed port.
+///
+/// CR-I8-2 (addition 1): the successor route file is read first, once,
+/// bounded at 16 KiB, and decoded strictly as a route. A file that cannot be
+/// read, is larger than the bound, or is not exactly a route refuses 400
+/// `invocation_file_invalid`, naming the flag and never its contents, before
+/// any other file is read.
 #[test]
 fn cli_a_staged_work_decides_its_runner_first_from_its_own_files() {
     let directory = tempfile::tempdir().unwrap();
@@ -2930,6 +2945,8 @@ fn cli_a_staged_work_decides_its_runner_first_from_its_own_files() {
     );
     let binding = write("binding.json", "{}");
     let reference = write("reference.json", "{}");
+    let route = serde_json::to_string(&successor_route()).unwrap();
+    let route_file = write("route.json", &route);
     let key = value["shared_key_file"].as_str().unwrap();
     let admin = admin.to_str().unwrap();
     let mut work = vec![
@@ -2970,9 +2987,14 @@ fn cli_a_staged_work_decides_its_runner_first_from_its_own_files() {
         reference.as_str(),
         "--c4-live-file",
         reference.as_str(),
+        "--successor-route-file",
+        route_file.as_str(),
     ]);
     let error = run(&work);
-    assert!(error.starts_with("invocation_file_invalid"), "{error}");
+    assert!(
+        error.starts_with("invocation_file_invalid: the campaign binding file is not"),
+        "{error}"
+    );
     let missing = directory.path().join("missing.json");
     let missing = missing.to_str().unwrap();
     for (flag, refusal) in [
@@ -2992,6 +3014,10 @@ fn cli_a_staged_work_decides_its_runner_first_from_its_own_files() {
             "--c4-live-file",
             "invocation_file_invalid: the C4 live reference file could not be read",
         ),
+        (
+            "--successor-route-file",
+            "invocation_file_invalid: --successor-route-file: the file could not be read",
+        ),
         ("--evidence-shared-key-file", "invalid_shared_key: "),
     ] {
         let mut changed = work.clone();
@@ -3000,6 +3026,65 @@ fn cli_a_staged_work_decides_its_runner_first_from_its_own_files() {
         let error = run(&changed);
         assert!(error.starts_with(refusal), "{flag}: {error}");
     }
+    // The route is read before any other file, so its refusal wins over a
+    // missing evidence target file, and it never echoes the file.
+    let secret = "SECRET-ROUTE-VALUE";
+    let at_bound = format!("{route}{}", " ".repeat(16 * 1024 - route.len()));
+    let over = format!("{at_bound} ");
+    let mut extra: serde_json::Value = serde_json::from_str(&route).unwrap();
+    extra["extra"] = secret.into();
+    for (name, contents, refusal) in [
+        (
+            "over.json",
+            over,
+            "invocation_file_invalid: --successor-route-file: route exceeds the 16 KiB bound",
+        ),
+        (
+            "secret.json",
+            format!(r#"{{"tenant":"{secret}"}}"#),
+            "invocation_file_invalid: --successor-route-file: invalid route JSON",
+        ),
+        (
+            "extra.json",
+            extra.to_string(),
+            "invocation_file_invalid: --successor-route-file: invalid route JSON",
+        ),
+        (
+            "duplicate.json",
+            route.replacen('{', &format!(r#"{{"audience":"{secret}","#), 1),
+            "invocation_file_invalid: --successor-route-file: invalid route JSON",
+        ),
+    ] {
+        let file = write(name, &contents);
+        let mut changed = work.clone();
+        let at = changed
+            .iter()
+            .position(|value| *value == "--successor-route-file")
+            .unwrap();
+        changed[at + 1] = file.as_str();
+        let at = changed
+            .iter()
+            .position(|value| *value == "--evidence-target-file")
+            .unwrap();
+        changed[at + 1] = missing;
+        let error = run(&changed);
+        assert!(
+            error.starts_with(refusal) && !error.contains(secret),
+            "{name}: {error}"
+        );
+    }
+    let file = write("at-bound.json", &at_bound);
+    let mut changed = work.clone();
+    let at = changed
+        .iter()
+        .position(|value| *value == "--successor-route-file")
+        .unwrap();
+    changed[at + 1] = file.as_str();
+    let error = run(&changed);
+    assert!(
+        error.starts_with("invocation_file_invalid: the campaign binding file is not"),
+        "a route at the bound is read: {error}"
+    );
 }
 
 /// Review ac151bd1 test 6, end to end with the seed-publish facade

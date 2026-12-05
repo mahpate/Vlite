@@ -840,7 +840,8 @@ pub(super) struct SuffixStage {
 /// A reservation claim is a small JSON record; anything larger is not one.
 const MAX_STAGE_CLAIM: u64 = 64 * 1024;
 
-fn not_landed() -> ApiError {
+/// 409: T of the transfer has not landed and been sealed.
+pub(super) fn not_landed() -> ApiError {
     conflict(
         "transfer_not_landed",
         "T has not landed and been sealed, so the transfer has no suffix stage yet: run work --operation <id> first",
