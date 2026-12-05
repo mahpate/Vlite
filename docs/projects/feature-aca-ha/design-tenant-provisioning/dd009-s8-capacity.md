@@ -464,9 +464,19 @@ Done: the phase-1 step and image receipt v3 (decision 41 W7), then the rest on 2
 
 `Assert-VLiteS8CapacityVolume` also bounds the restore peak (`additional_peak_bytes` + `free_reserve_bytes`) by the CPU tier's allotment, with the same `restore volume fit` refusal. S2 measured statvfs at ACA's `/data` as the node's disk, so that bound held only through the budget before. The inode fit stays node-level. The suite's red run and its 647 checks on both shells are recorded in readiness section 8's last bullet.
 
+S2 ported the wiring onto the CI line (`b7815484`) and, under the coordinator's capacity rows ruling (2026-12-05), declared each w0 row's terms (`4e2d5809`):
+
+- The scenario table carries S, snapshots, checkpoints and failed appends for each live or refusal row on w0, derived in readiness section 8 ("S per scenario"): (1, 9, 96, 0) for S8-01, -02, -03, -04 and -14, and (0, 0, 0, 0) for the two S8-03 refusals. With the fixture record, S8-01 binds at 791,478,272 bytes.
+- ValidateInputs checks the record's budget over every w0 row before any Azure call, and refuses a run longer than 8 h or with snapshots more often than hourly or checkpoints more often than every 5 minutes. Generation checks the budget again.
+- **The generator against the product's, byte for byte.** D9's mode (a) regenerates the admitted file from the retained record and measurement with `writer_authority::image::capacity::generator::generate` (`d9_readers/capacity.rs`, `verify_capacity`), so the harness's file must be exactly that output. Both suites already pin the same 620-byte golden (`1dc90096…`; `generator/tests.rs` `the_golden_output_is_the_harness_bytes_and_production_refuses_its_profile`, and K26/K27 here). S2 also checked two more vectors once, outside the checkout (WSL, rustc 1.99.1, a scratch test over `git archive b7815484`):
+  - the qualify suite's own record (`vlite-s8-qual-0p5cpu.1`) and probe line, as phase 2 generates and publishes them: 656 bytes, SHA-256 `6c790f087fd8bb03daeeea15891f7674de8debac9984bb9178340e057f860e70`;
+  - an edge vector, with a u64::MAX budget and volume, `"measured":"root"` and an unnamed filesystem magic (`0x2fc12fc1`): 628 bytes, SHA-256 `39d04343e87b6c514468080d75df2d867bdce2400f572335baefc18b50b8a2a1`.
+  - `generate(record, line)` returned each file's exact bytes. A copy with one changed digit failed the same test, so the comparison is real.
+- **The filesystem.** S2 measured ACA's `EmptyDir` at `/data` as `ext4` (`0xef53`), and the foundation refuses `overlay`, so the rehearsal records `platform.filesystem` as measured (readiness section 8).
+
 Left:
 
-- each scenario row's S and counts. Until they are declared, phase 2 refuses after the probe, before any writer exists, with the pinned blocker;
+- **W1b's `capacity.approved_records`.** D9's `verify_capacity` refuses unless the approved record's SHA-256 is in the committed acceptor policy's list (`d9_readers/capacity.rs`), and the harness never checks it. The committed W1b is still a draft whose only entry is a placeholder (64 zeros), so a phase-2 check would refuse every run today, rehearsals included, although a rehearsal stops at the checkpoint before D9. S2's proposal, for the coordinator: `-Mode Run`'s start check refuses unless W1b at `candidateSha` is approved and lists `configurations.capacity.sha256`, so the refusal moves before any Azure write; the rehearsal is exempt. The start check is the CI child's (`Invoke-VLiteS8Qualification`), so the coordinator decides whose slice adds it.
 - the approvals record's listing of the capacity record, which nothing cross-checks yet.
 
 ## Live verification still required
