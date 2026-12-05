@@ -206,7 +206,7 @@ Test 'the policy derives every section from the checkout' {
         # Decision 41 ruling 1 adds drv's fourth file, its evidence target.
         Assert (($secrets -join ',') -ceq ('archive-policy-g1=/run/vlite/archive-policy.json|file,name,archive-target-g1=/run/vlite/archive-target.json|file,name,' +
             'control-target-g1=/run/vlite/control-target.json|file,name,evidence-target-g1=/run/vlite/evidence-target.json|file,name')) "drv secrets: $($secrets -join ',')"
-        Assert ($drv.steps.Count -eq $script:VLiteS8DriverSteps.Count -and $drv.steps.Count -eq 2) 'drv steps'
+        Assert ($drv.steps.Count -eq $script:VLiteS8DriverSteps.Count -and $drv.steps.Count -eq 3) 'drv steps'
         for ($i = 0; $i -lt $drv.steps.Count; $i++) {
             $step = $drv.steps[$i]
             $catalog = $script:VLiteS8DriverSteps[$i]
@@ -217,9 +217,12 @@ Test 'the policy derives every section from the checkout' {
                 Assert ($step.values[$name] -ceq $script:VLiteS8StepValueGrammars[$catalog.values[$name]]) "step $($catalog.step) value $name is not its grammar's pattern"
             }
         }
+        # N5 (rulings (a) to (c)): the control step publishes generation 1 after the binding.
         Assert ($drv.steps[0].step -ceq 'seed' -and $drv.steps[0].args[1] -ceq 'seed-publish' -and $drv.steps[1].step -ceq 'binding' -and
-            $drv.steps[1].args[1] -ceq 'campaign-binding') 'the steps are not the seed and binding, in catalog order'
-        Assert ($drv.steps[0].values.seed -ceq '\A[0-9a-f]{32}\z' -and $drv.steps[1].values.object -ceq $script:VLiteS8ObjectGrammar) 'value patterns'
+            $drv.steps[1].args[1] -ceq 'campaign-binding' -and $drv.steps[2].step -ceq 'control' -and
+            ($drv.steps[2].args[0..1] -join ' ') -ceq 'control-state publish') 'the steps are not the seed, binding and control, in catalog order'
+        Assert ($drv.steps[0].values.seed -ceq '\A[0-9a-f]{32}\z' -and $drv.steps[1].values.object -ceq $script:VLiteS8ObjectGrammar -and
+            (Get-VLiteS8SortedKeys $drv.steps[2].values) -ceq 'object' -and $drv.steps[2].values.object -ceq $script:VLiteS8ObjectGrammar) 'value patterns'
         # The trust boundary (decision 35(b)): the four participants and each one's grants, by scope then role.
         $boundary = $policy.trust_boundary
         Assert ((Get-VLiteS8SortedKeys $boundary) -ceq 'bypass,participants,unledgered') "boundary fields: $(Get-VLiteS8SortedKeys $boundary)"

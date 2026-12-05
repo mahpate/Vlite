@@ -12,7 +12,7 @@ from candidateSha (s8-build.ps1) into the manifest directory and prints the tool
 Run and Image refuse until the coordinator's go. Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
 run-actor check, the LA preflight and the creates, then (h-wiring) the evidence container's
-readiness, the seed and binding steps and the checkpoint, then (C3) the platform check and, with
+readiness, the seed, binding and control steps (N5) and the checkpoint, then (C3) the platform check and, with
 the producer policy approval, the foundation packet (s8-foundation.ps1), where it stops; only the
 suites call it until then.
 
@@ -1516,10 +1516,15 @@ $script:VLiteS8DrvGrantSeconds = 600
 $script:VLiteS8SeedStop = 'the seed step''s execution did not end Succeeded: drv archive grants not yet effective, or another seed-publish failure, since its output is never read (h-wiring D2 and D3); phase 2 stops, and cleanup removes the run so it reruns cleanly'
 $script:VLiteS8BindingStop = 'the binding step''s execution did not end Succeeded (campaign-binding is the seed''s check, h-wiring D3); phase 2 stops before the checkpoint'
 $script:VLiteS8BindingPending = 'the binding step''s four marker lines were not in the workspace within the read''s bound; phase 2 stops before the checkpoint'
+# N5 (coordinator rulings (a) to (c), 2026-12-05): control-state publish exits nonzero unless its conditional create of
+# generation 1 succeeded (control_state::Objects::create), and its one JSON line carries no marker, so, as for the seed,
+# its Succeeded execution is the result and its output is never read.
+$script:VLiteS8ControlStop = 'the control step''s execution did not end Succeeded: control-state publish did not create generation 1 of the run''s control state, and its output is never read (N5); phase 2 stops before the checkpoint'
 # campaign-binding's four marker lines, in order (item 0 amendments 2 and 3).
 $script:VLiteS8BindingMarkers = @('vlite.dd009-product-binding/1', 'vlite.dd009-seed-authorization/1', 'vlite.dd009-seed-intent/1', 'vlite.dd009-seed-receipt/1')
-# The driver steps phase 2 runs before the checkpoint, in order (decision 35(h) ruling 3).
-$script:VLiteS8PhaseTwoSteps = @('seed', 'binding')
+# The driver steps phase 2 runs before the checkpoint, in order (decision 35(h) ruling 3; N5 ruling (a): the control
+# step after the binding, before the request steps' jobs).
+$script:VLiteS8PhaseTwoSteps = @('seed', 'binding', 'control')
 # Decision 41 ruling 1: drv's fourth projected file, evidence-target.json, names the evidence container under this prefix,
 # which every evidence object and request is kept under. cloud_backup.rs requires a target's prefix to be non-empty and
 # end in /; the harness chooses it. The container is the run's own (the account is vhas8<runId>), so a request of another
@@ -1621,7 +1626,9 @@ function Invoke-VLiteS8PhaseTwo {
     # 6) the evidence container's readiness for the run actor (D2), the preflight's buffered evidence published there
     # (D1), drv's grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
     # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
-    # product half. Then (decision 41) every request step's job, one per planned (step, n), is created. Then (step 7)
+    # product half. Then (N5) the control step publishes generation 1 of the run's control state; it must end
+    # Succeeded, and its output is never read. Then (decision 41) every request step's job, one per planned (step, n),
+    # is created. Then (step 7)
     # the checkpoint retains the foundation's inputs (D4, D6) and both plans' bytes (C3, foundation ruling (ii)). Then
     # the platform (ruling (i)): the admitted capacity file's, never an overlay, which a rehearsal checks too before it
     # stops with D4's message. A run with the approval then takes the foundation packet over ReadRaw (s8-foundation.ps1)
@@ -1700,6 +1707,10 @@ function Invoke-VLiteS8PhaseTwo {
     if ($Result.binding.status -cne 'Succeeded') { throw $script:VLiteS8BindingStop }
     if ($Result.binding.output.status -cne 'Found') { throw $script:VLiteS8BindingPending }
     $Result.product = ConvertFrom-VLiteS8C4ProductLines ([string[]]@($Result.binding.output.lines.Values))
+    # N5 (rulings (a) to (c)): control-state publish over the same control object, from drv's empty EmptyDir as its admin
+    # directory and with no --directory-file, before any request step's job exists.
+    $Result.control = Invoke-VLiteS8DriverStep $plan $ledger 'control' ([ordered]@{ object = $bindingValues.object }) $material $Transport $persist
+    if ($Result.control.status -cne 'Succeeded') { throw $script:VLiteS8ControlStop }
     # Decision 41 (W6): the jobs of every drv step after the checkpoint, one per planned (step, n), each created now
     # through the ledgered create path, since the foundation fixes the admitted job set at the checkpoint.
     $Result.requestJobs = Invoke-VLiteS8RequestJobs $plan $ledger $material $Transport $persist

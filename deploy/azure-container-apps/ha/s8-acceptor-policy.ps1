@@ -259,7 +259,7 @@ function Get-VLiteS8AcceptorTestFunctions([string]$Root, [string]$Path, [switch]
         if ([regex]::IsMatch($attributes, '#\[cfg')) {
             if (-not $Nested) { throw "s8_acceptor_policy_refused: source: $Path gates the test $($function.Groups['name'].Value) with cfg" }
             $gates = @(foreach ($line in $attributes.Split("`n")) { if ($line.Contains('#[cfg')) { $line.Trim() } })
-            if (@($gates | Where-Object { ([Array]::IndexOf([string[]]$Cfgs, [string]$_) -lt 0) }).Count -gt 0) { continue }
+            if (@($gates | Where-Object { ([Array]::IndexOf([string[]]@($Cfgs), [string]$_) -lt 0) }).Count -gt 0) { continue }
         }
         $names.Add($function.Groups['name'].Value)
     }

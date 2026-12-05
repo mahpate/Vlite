@@ -39,6 +39,12 @@ use axum::http::StatusCode;
 
 use super::{
     ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded,
+    d9_readers::{
+        authorize,
+        capacity::CallPoint,
+        controls,
+        policy::{AcceptorPolicy, parse_acceptor_policy},
+    },
     seed::no_readers_authorization as b1,
 };
 use crate::server::{
@@ -47,6 +53,7 @@ use crate::server::{
     control_state::{self, Objects},
     failover::operations::phase_two::lifecycle::suffix::{
         contract,
+        driver::PortError,
         qualification::{
             ArtifactRef, AuthenticatedAcceptor, CampaignBinding, D9Candidate, LiveBindings,
             Prerequisite, Runtime, S7Evidence, TrustedStoreScope,
@@ -270,6 +277,18 @@ pub(in crate::server) struct TrustedInvocation {
     archive: StorePair,
     evidence: StorePair,
     c4: C4Refs,
+    mode: LiveMode,
+}
+
+/// G's call point for one invocation (decision 41 section 1; P5's mode
+/// plumbing), with what mode (a) reads there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LiveMode {
+    /// d9-accept's publication: mode (a) while S2's guard holds, over the
+    /// candidate's retained capacity file, and mode (b) otherwise.
+    Publication { retained_capacity: ArtifactRef },
+    /// Every `work`, staged or later: mode (b) only.
+    Work,
 }
 
 impl TrustedInvocation {
@@ -544,6 +563,7 @@ impl TrustedInvocation {
             archive,
             evidence,
             c4,
+            mode: LiveMode::Work,
         })
     }
 
@@ -578,6 +598,113 @@ impl TrustedInvocation {
     /// The trusted clock, in Unix milliseconds, read on every call.
     pub(in crate::server) fn now_unix_ms(&self) -> Result<u64, ApiError> {
         (self.clock)()
+    }
+
+    /// This invocation at d9-accept's publication call point, with the
+    /// candidate's retained capacity file that mode (a) reads. Until then
+    /// every invocation is at `work`'s call point (mode (b) only), so one
+    /// that skips this reads less, never more.
+    #[cfg_attr(not(test), allow(dead_code))] // P5's d9-accept assembler calls it.
+    pub(in crate::server) fn at_publication(mut self, retained_capacity: ArtifactRef) -> Self {
+        self.mode = LiveMode::Publication { retained_capacity };
+        self
+    }
+
+    /// G's call point for this invocation (P2's `CallPoint`).
+    #[cfg_attr(not(test), allow(dead_code))] // S2's live readers read it (P5).
+    pub(in crate::server) fn call_point(&self) -> CallPoint {
+        match self.mode {
+            LiveMode::Publication { .. } => CallPoint::Publication,
+            LiveMode::Work => CallPoint::Work,
+        }
+    }
+
+    /// The candidate's retained capacity file, which mode (a) reads: only
+    /// at d9-accept's publication.
+    #[cfg_attr(not(test), allow(dead_code))] // S2's live readers read it (P5).
+    pub(in crate::server) fn retained_capacity(&self) -> Option<&ArtifactRef> {
+        match &self.mode {
+            LiveMode::Publication { retained_capacity } => Some(retained_capacity),
+            LiveMode::Work => None,
+        }
+    }
+
+    /// G's evidence reader within `max` (decision 41 W2): `artifact()`'s
+    /// checks at the caller's bound. It reads only a content-addressed name
+    /// (`objects/<raw SHA-256>`) of 1 to `max` bytes through the evidence
+    /// pair, under its prefix, and refuses unless the read's ETag is the
+    /// reference's retention revision, and its length and raw SHA-256 are
+    /// the reference's. The media type is the caller's to check: P3's S7
+    /// reader and P4's prerequisite reader read a raw job log, `text/plain`,
+    /// at 64 MiB, and every other object at 1 MiB. `artifact()` is this at
+    /// G's 1 MiB, and no read is above the log's bound.
+    fn read_evidence(&self, artifact: &ArtifactRef, max: u64) -> Result<Vec<u8>, ApiError> {
+        if max > MAX_EVIDENCE {
+            return Err(unretained("is read above the raw job log's bound"));
+        }
+        if !is_sha256(&artifact.raw_sha256)
+            || artifact.name != format!("objects/{}", artifact.raw_sha256)
+            || !(1..=max).contains(&artifact.byte_length)
+        {
+            return Err(unretained("reference is not a bounded content address"));
+        }
+        let evidence = &self.evidence;
+        let blob = evidence
+            .store
+            .get(&format!("{}{}", evidence.scope.prefix, artifact.name), max)
+            .map_err(|error| unretained(&format!("could not be read: {error:?}")))?;
+        if blob.etag != artifact.retention_revision {
+            return Err(unretained("is not at its retention revision"));
+        }
+        if blob.bytes.len() as u64 != artifact.byte_length
+            || sha_hex(&blob.bytes) != artifact.raw_sha256
+        {
+            return Err(unretained("is not the bytes its reference names"));
+        }
+        Ok(blob.bytes)
+    }
+
+    /// G's `authorize` (decision 41 section 1.5) under the compiled policies
+    /// `acceptor_policy` (W1b) and `producer_policy` (W1a). P1's `authorize`
+    /// checks them against the candidate's retained copies, each read
+    /// through `artifact()` from its own field (`acceptor_policy`, and C4's
+    /// `producer_policy_approval`), and the acceptor against W1b. Then W5's
+    /// controls: the campaign-ended and revocation markers in the evidence
+    /// pair, read on every call, since G calls `authorize` before and after
+    /// the qualification. A refused read names the candidate's field. Only
+    /// `LiveBindings::authorize` names the compiled bytes; tests name
+    /// approved ones.
+    fn authorize_under(
+        &self,
+        acceptor_policy: &[u8],
+        producer_policy: &[u8],
+        candidate: &D9Candidate,
+        acceptor: &AuthenticatedAcceptor,
+    ) -> Result<(), ApiError> {
+        let retained = |field: &str, artifact: &ArtifactRef| {
+            self.artifact(artifact).map_err(|error| ApiError {
+                message: format!("{} (the candidate's {field})", error.message),
+                ..error
+            })
+        };
+        let retained_acceptor = retained("acceptor_policy", &candidate.acceptor_policy)?;
+        let retained_producer = retained(
+            "c4.producer_policy_approval",
+            &candidate.c4.producer_policy_approval,
+        )?;
+        authorize::authorize(
+            acceptor_policy,
+            producer_policy,
+            &retained_acceptor,
+            &retained_producer,
+            candidate,
+            acceptor,
+        )?;
+        controls::check_controls(
+            self.evidence.store.as_ref(),
+            &self.evidence.scope.prefix,
+            &self.binding,
+        )
     }
 
     pub(in crate::server) fn binding(&self) -> &CampaignBinding {
@@ -717,58 +844,66 @@ fn unretained(what: &str) -> ApiError {
 /// G's bound on one retained artifact.
 const MAX_ARTIFACT: u64 = 1024 * 1024;
 
+/// The raw job log's bound (decision 41 W2; P3's `MAX_LOG`): the most any
+/// evidence read asks for.
+const MAX_EVIDENCE: u64 = 64 * 1024 * 1024;
+
+/// The acceptor policy (decision 41 W1b) this binary was built with. Its
+/// `locators` name the evidence objects the live readers read, and G
+/// authorizes only when it is approved and the candidate retained exactly
+/// these bytes.
+const ACCEPTOR_POLICY: &[u8] = include_bytes!("d9_readers/s8-acceptor-policy.json");
+
+/// The producer policy (decision 41 W1a) this binary was built with. G
+/// authorizes only when the candidate retained exactly these bytes, so D9
+/// never approves its own producer (decision 35(g)).
+const PRODUCER_POLICY: &[u8] = include_bytes!("d9_readers/s8-producer-policy.json");
+
+/// The compiled acceptor policy, parsed (P1's `parse_acceptor_policy`).
+fn acceptor_policy() -> Result<AcceptorPolicy, ApiError> {
+    parse_acceptor_policy(ACCEPTOR_POLICY)
+}
+
+// P5 (decision 41; `dd009-e7-scope.md`, section 17): G's live readers, one
+// file per owner. Each file is its owner's, and so are its tests.
+#[path = "trusted_invocation_live_s2.rs"]
+mod live_s2;
+#[path = "trusted_invocation_live_s3.rs"]
+mod live_s3;
+#[path = "trusted_invocation_live_s7.rs"]
+mod live_s7;
+
 /// G's `LiveBindings` over one invocation (amendment 3, the G view). It
 /// reads only through the invocation:
 /// - `now_unix_ms` is its trusted clock, and `trusted_binding` its
 ///   binding, whose product half `connect` resolved live;
 /// - `operations_store` is the operations pair's store and scope prefix;
-/// - `artifact` reads only a content-addressed name (`objects/<raw
-///   SHA-256>`) through the evidence pair, under its prefix, and refuses
-///   unless the read's ETag is the reference's retention revision, and its
-///   length and raw SHA-256 are the reference's;
+/// - `artifact` is `read_evidence` at G's 1 MiB: it reads only a
+///   content-addressed name (`objects/<raw SHA-256>`) through the evidence
+///   pair, under its prefix, and refuses unless the read's ETag is the
+///   reference's retention revision, and its length and raw SHA-256 are the
+///   reference's;
 /// - `verify_target` requires the retained archive target to be the exact
 ///   bytes `connect` read, whose digest is the binding's.
 ///
-/// Every other reader needs an authentic accepted input the product does
-/// not have yet, so it refuses `qualification_missing`, naming the input.
-/// No invocation qualifies a suffix until they exist.
+/// P5 delegates every other reader to its owner's file: `runtime`,
+/// `capacity_file` and `verify_capacity` to S2's (`live_s2`);
+/// `acceptance_provenance`, `verify_prerequisite` and `verify_wp_b1` to
+/// S3's (`live_s3`); `verify_s7` to S7's (`live_s7`). `authorize` stays
+/// here. A reader whose authentic accepted input the product does not have
+/// yet refuses `qualification_missing`, naming the input, and no invocation
+/// qualifies a suffix until each reads it.
 impl LiveBindings for TrustedInvocation {
     fn runtime(&self) -> Result<Runtime, ApiError> {
-        Err(unauthentic(
-            "observation of the running image's admitted digest",
-        ))
+        live_s2::runtime(self)
     }
 
     fn capacity_file(&self) -> Result<Vec<u8>, ApiError> {
-        Err(unauthentic(
-            "admitted capacity file of the successor (S2's evidence)",
-        ))
+        live_s2::capacity_file(self)
     }
 
     fn artifact(&self, artifact: &ArtifactRef) -> Result<Vec<u8>, ApiError> {
-        if !is_sha256(&artifact.raw_sha256)
-            || artifact.name != format!("objects/{}", artifact.raw_sha256)
-            || !(1..=MAX_ARTIFACT).contains(&artifact.byte_length)
-        {
-            return Err(unretained("reference is not a bounded content address"));
-        }
-        let evidence = &self.evidence;
-        let blob = evidence
-            .store
-            .get(
-                &format!("{}{}", evidence.scope.prefix, artifact.name),
-                MAX_ARTIFACT,
-            )
-            .map_err(|error| unretained(&format!("could not be read: {error:?}")))?;
-        if blob.etag != artifact.retention_revision {
-            return Err(unretained("is not at its retention revision"));
-        }
-        if blob.bytes.len() as u64 != artifact.byte_length
-            || sha_hex(&blob.bytes) != artifact.raw_sha256
-        {
-            return Err(unretained("is not the bytes its reference names"));
-        }
-        Ok(blob.bytes)
+        self.read_evidence(artifact, MAX_ARTIFACT)
     }
 
     fn now_unix_ms(&self) -> Result<u64, ApiError> {
@@ -791,20 +926,20 @@ impl LiveBindings for TrustedInvocation {
 
     fn acceptance_provenance(
         &self,
-        _: &CampaignBinding,
-        _: &str,
-        _: &[u8],
-        _: &str,
+        binding: &CampaignBinding,
+        name: &str,
+        bytes: &[u8],
+        revision: &str,
     ) -> Result<(), ApiError> {
-        Err(unauthentic(
-            "authentication of the acceptance's publisher and protected create-only retention",
-        ))
+        live_s3::acceptance_provenance(self, binding, name, bytes, revision)
     }
 
-    fn authorize(&self, _: &D9Candidate, _: &AuthenticatedAcceptor) -> Result<(), ApiError> {
-        Err(unauthentic(
-            "committed acceptor policy and current authorization of the acceptor",
-        ))
+    fn authorize(
+        &self,
+        candidate: &D9Candidate,
+        acceptor: &AuthenticatedAcceptor,
+    ) -> Result<(), ApiError> {
+        self.authorize_under(ACCEPTOR_POLICY, PRODUCER_POLICY, candidate, acceptor)
     }
 
     fn verify_target(&self, candidate: &D9Candidate) -> Result<(), ApiError> {
@@ -818,24 +953,28 @@ impl LiveBindings for TrustedInvocation {
         Ok(())
     }
 
-    fn verify_prerequisite(&self, _: &CampaignBinding, _: &Prerequisite) -> Result<(), ApiError> {
-        Err(unauthentic("accepted S2 C, S3 B2 or CR-S4-1 capability"))
+    fn verify_prerequisite(
+        &self,
+        binding: &CampaignBinding,
+        prerequisite: &Prerequisite,
+    ) -> Result<(), ApiError> {
+        live_s3::verify_prerequisite(self, binding, prerequisite)
     }
 
-    fn verify_capacity(&self, _: &D9Candidate, _: &CapacityFile) -> Result<(), ApiError> {
-        Err(unauthentic(
-            "accepted measurement, envelope and live volume sample (S2)",
-        ))
+    fn verify_capacity(
+        &self,
+        candidate: &D9Candidate,
+        capacity: &CapacityFile,
+    ) -> Result<(), ApiError> {
+        live_s2::verify_capacity(self, candidate, capacity)
     }
 
-    fn verify_s7(&self, _: &CampaignBinding, _: &S7Evidence) -> Result<(), ApiError> {
-        Err(unauthentic("immutable S7 CI provenance"))
+    fn verify_s7(&self, binding: &CampaignBinding, s7: &S7Evidence) -> Result<(), ApiError> {
+        live_s7::verify_s7(self, binding, s7)
     }
 
-    fn verify_wp_b1(&self, _: &D9Candidate) -> Result<(), ApiError> {
-        Err(unauthentic(
-            "WP-B1 verification of the candidate's seed-origin chain",
-        ))
+    fn verify_wp_b1(&self, candidate: &D9Candidate) -> Result<(), ApiError> {
+        live_s3::verify_wp_b1(self, candidate)
     }
 }
 
@@ -938,16 +1077,17 @@ impl NoReadersCampaign {
     /// The seed's ABSENT authorization the held transfer names (WP-B1's
     /// retained object), which K's plan binding carries (section 16): B's
     /// loader over the held transfer's target, with this invocation's sets
-    /// and archive target, as B's own roster reads it. Its errors are K's,
-    /// as B maps them.
+    /// and archive target, as B's own roster reads it. Its refusals are
+    /// K's Pending (`authorization_pending`), so custody is kept.
     pub(in crate::server) fn no_readers_authorization(
         &self,
-    ) -> Result<closure::ObjectRef, ClosureError> {
+    ) -> Result<closure::ObjectRef, PortError> {
         let intent = self.held.intent();
         let Payload::Transfer { target, .. } = &intent.payload else {
-            return Err(ClosureError::Invalid(
-                "the held operation is not a transfer",
-            ));
+            return Err(PortError::Pending(contract::PendingReason {
+                category: "Invalid".into(),
+                subject: "K: the held operation is not a transfer".into(),
+            }));
         };
         let origin = b1::ResolvedSeedOrigin::from_transfer(
             self.invocation.sets(),
@@ -959,18 +1099,40 @@ impl NoReadersCampaign {
         );
         b1::load_no_readers_authorization(&origin)
             .map(|seed| seed.reference().clone())
-            .map_err(|error| match error {
-                b1::AuthorizationError::Pending(b1::Pending::Changed) => {
-                    ClosureError::Changed("seed authorization changed")
-                }
-                b1::AuthorizationError::Refused(_) => {
-                    ClosureError::Invalid("seed authorization refused")
-                }
-                b1::AuthorizationError::Pending(_) | b1::AuthorizationError::Unsupported(_) => {
-                    ClosureError::Unavailable("seed authorization unavailable")
-                }
-            })
+            .map_err(authorization_pending)
     }
+}
+
+/// B's refusal of the seed's ABSENT authorization, as K's Pending (S3's
+/// review L5). Custody is kept in every case, and the category tells a
+/// definitive refusal from a wait:
+/// - refused or unsupported is definitive: `Invalid`, which E5 logs at
+///   warn;
+/// - a changed authorization is `Changed`;
+/// - one that cannot be read now is `Unreadable`.
+fn authorization_pending(error: b1::AuthorizationError) -> PortError {
+    let (category, subject) = match error {
+        b1::AuthorizationError::Refused(code) => (
+            "Invalid",
+            format!("K: the seed's ABSENT authorization is refused ({code:?})"),
+        ),
+        b1::AuthorizationError::Unsupported(support) => (
+            "Invalid",
+            format!("K: the seed's ABSENT authorization is unsupported ({support:?})"),
+        ),
+        b1::AuthorizationError::Pending(b1::Pending::Changed) => (
+            "Changed",
+            "K: the seed's ABSENT authorization changed".to_owned(),
+        ),
+        b1::AuthorizationError::Pending(_) => (
+            "Unreadable",
+            "K: the seed's ABSENT authorization is unreadable".to_owned(),
+        ),
+    };
+    PortError::Pending(contract::PendingReason {
+        category: category.into(),
+        subject,
+    })
 }
 
 /// The ABSENT roster K's plan names (AB1): WP-B1's approval digest, and

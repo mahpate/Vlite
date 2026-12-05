@@ -30,9 +30,11 @@ group, on seven conditions:
 6. Before phase 2's first write, the environment's consumption-core quota must have room for the
    run, its largest step concurrency included (Test-VLiteS8EnvironmentCapacity).
 7. The suites run all of it against the fake ARM, with mutants.
-Decision 35(h) ruling 3 (coordinator, 2026-12-04) binds the two drv steps the product has today:
-seed (`authority seed-publish`) and binding (S5's `tenant-deployment campaign-binding`). They run
-before the checkpoint, so they stay just in time with their values baked into their args.
+Decision 35(h) ruling 3 (coordinator, 2026-12-04) binds two drv steps the product has today: seed
+(`authority seed-publish`) and binding (S5's `tenant-deployment campaign-binding`). N5 (coordinator
+rulings (a) to (c), 2026-12-05) adds a third after the binding, control (`control-state publish`),
+which publishes the run's control state before any request step reads it. All three run before the
+checkpoint, so they stay just in time with their values baked into their args.
 
 Decision 41 (W6, the CI child's design, accepted) binds every drv step after the checkpoint: D9's
 acceptance, the transfers, the unstaged T run, the stage and the staged suffix run. There is no
@@ -57,9 +59,17 @@ never replayed: a retry takes the step's next n, and a step with none left stops
 #   archive target and policy, stages in /data (drv's EmptyDir) and pins 8 dimensions, because it
 #   publishes the empty manifest and so writes no vectors. The account allows no shared key, so it
 #   passes none.
-# - binding: S5's read-only, unaudited campaign-binding (2e6cbfee, HA batch 46) over the control
-#   state the driver publishes; /admin is the image's own admin directory (Dockerfile runtime stage).
-# The qualify suite drift-guards both against the product's flags, values, paths and dimensions.
+# - binding: S5's read-only, unaudited campaign-binding (2e6cbfee, HA batch 46). It reads both target
+#   files, the authority record and the seed chain's objects, never the control state itself
+#   (campaign_binding.rs, steps 1 to 7), so it runs before the control step publishes it;
+#   /admin is the image's own admin directory (Dockerfile runtime stage).
+# - control: N5's control-state publish (rulings (a) to (c)). It creates generation 1 of the run's control
+#   object, which each request step's verb reads (control_state_missing without it) and the transfers and
+#   work then update (lifecycle_cas), so drv's Contributor on s8-control stays until cleanup (ruling (a)).
+#   Its admin directory is /data, drv's EmptyDir: empty and private to the step's own execution, so
+#   generation 1 has no credential and no tenant (ruling (b)). It passes no --directory-file (ruling (c))
+#   and no shared key, which the account doesn't allow.
+# The qualify suite drift-guards all three against the product's flags, values, paths and dimensions.
 $script:VLiteS8DriverSteps = @(
     @{ step = 'seed'
         args = @('authority', 'seed-publish', '--target-file', '/run/vlite/archive-target.json', '--installation-id', '<installation>',
@@ -69,12 +79,15 @@ $script:VLiteS8DriverSteps = @(
     @{ step = 'binding'
         args = @('tenant-deployment', 'campaign-binding', '--tenant', '<tenant>', '--authority-target-file', '/run/vlite/archive-target.json',
             '--target-file', '/run/vlite/control-target.json', '--object', '<object>', '--admin-dir', '/admin')
-        values = @{ object = 'object'; tenant = 'tenant' } }
+        values = @{ object = 'object'; tenant = 'tenant' } },
+    @{ step = 'control'
+        args = @('control-state', 'publish', '--target-file', '/run/vlite/control-target.json', '--object', '<object>', '--admin-dir', '/data')
+        values = @{ object = 'object' } }
 )
 # The only --dimensions a step passes: the seed's (decision 35(h) ruling 3).
 $script:VLiteS8SeedDimensions = '8'
-# The only directories a step names: the seed's staging (drv's EmptyDir) and campaign-binding's admin
-# directory (sorted ordinally).
+# The only directories a step names: drv's EmptyDir, the seed's staging and the control step's admin directory,
+# and campaign-binding's admin directory (sorted ordinally).
 $script:VLiteS8DriverDirectories = @('/admin', '/data')
 # Run-time value grammars, each the product's own check:
 # - operation: a tenant-deployment operation ID, the first 32 hex characters of a SHA-256
@@ -91,17 +104,19 @@ $script:VLiteS8DriverVerbs = @('authority', 'tenant-deployment', 'control-state'
 # Invoke-VLiteS8DriverStep deletes its job before it returns, and Invoke-VLiteS8RequestStep awaits its
 # execution's end before it returns, so at most one step job runs at a time.
 $script:VLiteS8MaxConcurrentSteps = 1
-# Decision 41 (W6): the drv steps after the checkpoint, ONE table, provisional until the coordinator lands
-# Decision 41's section 1.8 addendum, frozen on 2026-12-04 with amendment 1 folded in (dd009-d9-v1-values.md, sections
-# A and C): each step's verb, request flag and closed values shape; the pools are the harness's. A value names its type
+# Decision 41 (W6): the drv steps after the checkpoint, ONE table, frozen to Decision 41's section 1.8 addendum on
+# 2026-12-04 with amendment 1 folded in (dd009-d9-v1-values.md, sections A and C): each step's verb, request flag and
+# closed values shape; the pools are the harness's. A value names its type
 # in VLiteS8RequestValueTypes. n is one ASCII digit, so a pool holds at most 10 and every job name fits the job grammar
-# unchanged (suffix-9 is the longest, at 8 characters).
+# unchanged (suffix-9 is the longest, at 8 characters). Each pool is the step's planned uses plus one spare, a job that is
+# started only after a refused or lost request (coordinator ruling, 2026-12-05): d9 1 + 1; xfer 2 + 1, the bootstrap
+# transfer and ruling 3's second transfer; work 2 + 1; stage and suffix at most 2 + 1.
 $script:VLiteS8RequestSteps = @(
     [ordered]@{ step = 'd9'; verb = @('tenant-deployment', 'd9-accept'); flag = '--request'; pool = 2
         values = [ordered]@{ c4_packet = 'artifact'; candidate = 'artifact'; expected_candidate_digest = 'candidate-digest'; idempotency_key = 'hex64' } },
-    [ordered]@{ step = 'xfer'; verb = @('tenant-deployment', 'transfer'); flag = '--request'; pool = 2
+    [ordered]@{ step = 'xfer'; verb = @('tenant-deployment', 'transfer'); flag = '--request'; pool = 3
         values = [ordered]@{ request = 'artifact' } },
-    [ordered]@{ step = 'work'; verb = @('tenant-deployment', 'work'); flag = '--request'; pool = 2
+    [ordered]@{ step = 'work'; verb = @('tenant-deployment', 'work'); flag = '--request'; pool = 3
         values = [ordered]@{ operation_id = 'operation' } },
     [ordered]@{ step = 'stage'; verb = @('tenant-deployment', 'transfer-stage'); flag = '--request'; pool = 3
         values = [ordered]@{ operation_id = 'operation' } },

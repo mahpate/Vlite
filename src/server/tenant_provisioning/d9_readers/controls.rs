@@ -1,11 +1,8 @@
-#![cfg_attr(not(test), allow(dead_code))] // DD-009 decision 41: P5 wires this into G's LiveBindings.
-
+use super::provenance::revocation_marker;
 use crate::server::{
     ApiError,
-    cloud_backup::{ObjectStore, StoreError, is_sha256},
-    failover::operations::phase_two::lifecycle::suffix::qualification::{
-        CampaignBinding, acceptance_key,
-    },
+    cloud_backup::{ObjectStore, StoreError},
+    failover::operations::phase_two::lifecycle::suffix::qualification::CampaignBinding,
 };
 
 pub(in crate::server) fn check_controls(
@@ -28,17 +25,10 @@ pub(in crate::server) fn check_not_revoked(
     binding: &CampaignBinding,
 ) -> Result<(), ApiError> {
     check_prefix(evidence_prefix)?;
-    let key = acceptance_key(binding).map_err(|_| missing("acceptance key derivation failed"))?;
-    let hash = key
-        .strip_prefix("dd009-d9/acceptances/")
-        .and_then(|tail| tail.strip_suffix(".json"))
-        .filter(|hash| is_sha256(hash))
-        .ok_or_else(|| missing("acceptance key shape"))?;
-    absent(
-        evidence,
-        &format!("{evidence_prefix}control/v1/revoked/{hash}.json"),
-        "acceptance revoked",
-    )
+    // W5's one derivation of the marker's name (P4's integration note 1).
+    let marker = revocation_marker(evidence_prefix, binding)
+        .map_err(|_| missing("acceptance key derivation failed"))?;
+    absent(evidence, &marker, "acceptance revoked")
 }
 
 fn check_prefix(prefix: &str) -> Result<(), ApiError> {

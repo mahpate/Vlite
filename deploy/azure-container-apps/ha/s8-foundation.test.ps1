@@ -204,7 +204,7 @@ $wantKinds = @('resources', 'account', 'containers') +
     @('principal-assignments:run', 'principal-assignments:w0', 'principal-assignments:gw', 'principal-assignments:drv', 'apps') +
     @(foreach ($id in (Get-Sorted (@($ids.apps.Values) + @($originalApp)))) { "revisions:$($id.ToLowerInvariant())" }) + @('jobs') +
     @(foreach ($id in (Get-Sorted (@($ids.job) + $requestJobs))) { "executions:$($id.ToLowerInvariant())" }) + @('role-definition')
-Assert ($requestJobs.Count -eq 12 -and $reads.Count -eq 43 -and (@($reads | ForEach-Object { $_.kind }) -join "`n") -ceq ($wantKinds -join "`n")) "The foundation's reads are not the C4 matrix in the collector's order:`n$(@($reads | ForEach-Object { $_.kind }) -join "`n")"
+Assert ($requestJobs.Count -eq 14 -and $reads.Count -eq 45 -and (@($reads | ForEach-Object { $_.kind }) -join "`n") -ceq ($wantKinds -join "`n")) "The foundation's reads are not the C4 matrix in the collector's order:`n$(@($reads | ForEach-Object { $_.kind }) -join "`n")"
 $admitted = 0
 foreach ($read in $reads) {
     $path = $read.path.Replace('<principal-guid-from-ledger>', (New-VLiteS8Guid 'fixture-principal')).Replace('<role-definition-guid>', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
@@ -213,7 +213,7 @@ foreach ($read in $reads) {
     if ($read.list) { Assert-VLiteS8ArmReadPath $continued } else { Refuses { Assert-VLiteS8ArmReadPath $continued } 'ReadRaw path not admitted' }
     $admitted++
 }
-Assert ($admitted -eq 43) 'Not every foundation read was checked against ReadRaw''s admission'
+Assert ($admitted -eq 45) 'Not every foundation read was checked against ReadRaw''s admission'
 $principals = @($reads | Where-Object { $null -ne $_.principalFrom })
 Assert ((@($principals | ForEach-Object { "$($_.principalFrom) $($_.path)" }) -join "`n") -ceq (@("runActor $(Get-VLiteS8PrincipalAssignmentsPath $actor)") +
     @(foreach ($role in 'w0', 'gw', 'drv') { "$($ids.identities[$role]) $(Get-VLiteS8PrincipalCommandPath)" }) -join "`n")) 'The principal lists are not the run actor''s, then each identity''s by its principal'
@@ -224,8 +224,8 @@ Assert ((@($reads | Where-Object { $_.list } | ForEach-Object { $_.kind.Split(':
 # checkpoint's object, and the packet.
 $commands = Get-VLiteS8FoundationCommands $plan
 $evidence = "https://vhas8$runId.blob.core.windows.net/s8-evidence/s8/objects/<raw-sha256>"
-Assert ($commands.Count -eq 43 * 5 + 4) "The foundation lists $($commands.Count) commands"
-for ($i = 0; $i -lt 43; $i++) {
+Assert ($commands.Count -eq 45 * 5 + 4) "The foundation lists $($commands.Count) commands"
+for ($i = 0; $i -lt 45; $i++) {
     $scan = @($commands[(5 * $i)..(5 * $i + 4)])
     Assert ((@($scan | ForEach-Object { "$($_.phase) $($_.step) $($_.method) $($_.path)$($_.url) $($_.purpose)" }) -join "`n") -ceq (@(
         "run foundation PUT $evidence publish", "run foundation GET $evidence readback", "run foundation GET $($reads[$i].path) $(if ($null -ne $reads[$i].principalFrom) { 'principal-assignments' } else { 'c4-scan' })",

@@ -9,7 +9,9 @@ use crate::server::{
     authority::HeadRef,
     cloud_backup::fake::{Memory, Op},
     failover::operations::phase_two::{
-        lifecycle::suffix::{SuffixPending, SuffixResult, production, qualification},
+        lifecycle::suffix::{
+            SuffixPending, SuffixResult, driver::IdentityContext, production, qualification,
+        },
         reservation_context::resolve_suffix_reservation,
     },
     image_quarantine::Unknown,
@@ -26,8 +28,11 @@ use crate::server::{
 use serde_json::{Value, json};
 
 const TENANT: &str = "0123456789abcdef0123456789abcdef";
-const NOW: u64 = 1_700_000_000_123;
+pub(super) const NOW: u64 = 1_700_000_000_123;
 const ARCHIVE_TARGET: &[u8] = br#"{"account":"target","container":"data","prefix":"authority/"}"#;
+/// The evidence pair's prefix in [`World`]'s invocations. The owners' tests
+/// read it (P5).
+pub(super) const EVIDENCE_PREFIX: &str = "c4/";
 
 fn store_scope(container: &str, prefix: &str) -> Value {
     json!({
@@ -47,7 +52,7 @@ fn scope(container: &str, prefix: &str) -> TrustedStoreScope {
 /// (`https://target.example/container` under `authority/`, whose record has
 /// the binding's installation, scope and lineage) and its operation
 /// records' root `ops/`. `edit` changes the JSON first.
-fn binding(edit: fn(&mut Value)) -> CampaignBinding {
+pub(super) fn binding(edit: impl FnOnce(&mut Value)) -> CampaignBinding {
     let mut binding = qualification::tests::candidate()["binding"].clone();
     binding["scope"]["tenant_id"] = TENANT.into();
     binding["scope"]["authority"] = store_scope("container", "authority/");
@@ -83,16 +88,18 @@ struct Connected {
 }
 
 /// A landed transfer, and the authority, archive and evidence stores an
-/// invocation connects beside its operation records.
-struct World {
+/// invocation connects beside its operation records. It is also P5's owner
+/// fixture (`dd009-e7-scope.md`, section 17): the live readers' tests reach
+/// it as `super::super::tests::World`.
+pub(super) struct World {
     lab: Landed,
-    authority: Arc<dyn ObjectStore>,
-    archive: Arc<dyn ObjectStore>,
-    evidence: Arc<dyn ObjectStore>,
+    pub(super) authority: Arc<dyn ObjectStore>,
+    pub(super) archive: Arc<dyn ObjectStore>,
+    pub(super) evidence: Arc<dyn ObjectStore>,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             lab: Landed::new(),
             authority: Arc::new(Memory::default()),
@@ -161,10 +168,39 @@ impl World {
                 self.evidence.clone(),
                 TrustedStoreScope {
                     container: "evidence".into(),
-                    prefix: "c4/".into(),
+                    prefix: EVIDENCE_PREFIX.into(),
                     ..binding.archive.clone()
                 },
             ),
+        }
+    }
+
+    /// P5's owner fixture: an invocation over this world for `binding`,
+    /// with each pair as [`Self::connected`] scopes it.
+    pub(super) fn invoked(&self, binding: CampaignBinding) -> Result<TrustedInvocation, ApiError> {
+        self.invocation(binding, |_, _| {})
+    }
+
+    /// P5's owner fixture: retains `bytes` create-only in this world's
+    /// evidence store at their content address, under the evidence prefix,
+    /// and returns their reference, with `media_type`.
+    pub(super) fn retain(&self, bytes: &[u8], media_type: &str) -> ArtifactRef {
+        let raw_sha256 = sha_hex(bytes);
+        let name = format!("objects/{raw_sha256}");
+        let retention_revision = self
+            .evidence
+            .put(
+                &format!("{EVIDENCE_PREFIX}{name}"),
+                bytes,
+                crate::server::cloud_backup::Cond::Create,
+            )
+            .unwrap();
+        ArtifactRef {
+            name,
+            raw_sha256,
+            byte_length: bytes.len() as u64,
+            media_type: media_type.into(),
+            retention_revision,
         }
     }
 
@@ -1492,7 +1528,16 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 
 /// Item 8, the G view: every reader without an authentic accepted input
 /// refuses `qualification_missing`, naming the input it lacks, so no
-/// invocation qualifies a suffix yet (G's finalized contract).
+/// invocation qualifies a suffix yet (G's finalized contract). Each row
+/// names its reader's own refusal (P5, section 17): an owner's stub has
+/// "no authentic" input, and a wired reader names what this fixture lacks.
+/// - Lane I's `authorize` reads the candidate's retained policies first,
+///   and this fixture retained none.
+/// - S3's provenance derives the acceptance key, and this binding is
+///   outside G's S8 domain. Its prerequisite reader is under the compiled
+///   W1b, a draft. Its WP-B1 reader finds no seed authorization.
+/// - S7's reader reads the candidate's retained W2 result, and this
+///   fixture retained none.
 #[test]
 fn item8_g_refuses_every_reader_without_an_authentic_input() {
     let live = Live::new();
@@ -1523,26 +1568,42 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         .unwrap(),
     )
     .unwrap();
-    let rows: [(&str, Result<(), ApiError>); 8] = [
-        ("runtime", invocation.runtime().map(drop)),
-        ("capacity_file", invocation.capacity_file().map(drop)),
+    const STUB: &str = "no authentic";
+    let rows: [(&str, Result<(), ApiError>, &str); 8] = [
+        ("runtime", invocation.runtime().map(drop), STUB),
+        ("capacity_file", invocation.capacity_file().map(drop), STUB),
         (
             "acceptance_provenance",
             invocation.acceptance_provenance(&binding, "acceptance", b"{}", "etag"),
+            "D9 unsupported domain, resource group or incomplete campaign scope",
         ),
-        ("authorize", invocation.authorize(&candidate, &acceptor)),
+        (
+            "authorize",
+            invocation.authorize(&candidate, &acceptor),
+            "could not be read: NotFound (the candidate's acceptor_policy)",
+        ),
         (
             "verify_prerequisite",
             invocation.verify_prerequisite(&binding, &candidate.prerequisites[0]),
+            "D9 prerequisite acceptor policy is not approved",
         ),
         (
             "verify_capacity",
             invocation.verify_capacity(&candidate, &capacity),
+            STUB,
         ),
-        ("verify_s7", invocation.verify_s7(&binding, &candidate.s7)),
-        ("verify_wp_b1", invocation.verify_wp_b1(&candidate)),
+        (
+            "verify_s7",
+            invocation.verify_s7(&binding, &candidate.s7),
+            "the retained artifact could not be read: NotFound",
+        ),
+        (
+            "verify_wp_b1",
+            invocation.verify_wp_b1(&candidate),
+            "D9 WP-B1 seed-origin chain refused (Refused(MissingAuthorization))",
+        ),
     ];
-    for (reader, result) in rows {
+    for (reader, result, expected) in rows {
         let error = refused(result);
         assert_eq!(
             (error.status, error.code),
@@ -1550,7 +1611,7 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
             "{reader}"
         );
         assert!(
-            error.message.contains("no authentic"),
+            error.message.contains(expected),
             "{reader}: {}",
             error.message
         );
@@ -1658,8 +1719,9 @@ fn s8_campaign(binding: &mut Value) {
 }
 
 /// [`s8_campaign`], with the stores in a Blob account, so G's binding
-/// checks pass and G reads its acceptance back.
-fn s8_domain(binding: &mut Value) {
+/// checks pass and G reads its acceptance back. The owners' tests use it
+/// too (P5).
+pub(super) fn s8_domain(binding: &mut Value) {
     s8_campaign(binding);
     let blob = |store: &mut Value| {
         store["account"] = "vlitetarget".into();
@@ -2901,18 +2963,33 @@ fn item8_the_production_run_needs_the_startup_context_its_identity_binds() {
         capacity_profile_digest: "d".repeat(64),
         ..measured()
     };
+    // S3's review L1: the identity's measurement profile, which V's custody
+    // compares with the successor's, must be G's.
+    let other_profile = IdentityContext {
+        reservation_id: context.reservation_id.clone(),
+        reservation_generation: context.reservation_generation,
+        context_digest: context.context_digest.clone(),
+        measurement_profile: format!("{}-other", context.measurement_profile),
+    };
     let rows = [
         (
             "another startup context",
+            &context,
             image_quarantine::Context {
                 store_prefix: "other/".into(),
                 ..startup.clone()
             },
             measured(),
         ),
-        ("another measurement", startup, other),
+        ("another measurement", &context, startup.clone(), other),
+        (
+            "another measurement profile in the identity",
+            &other_profile,
+            startup,
+            measured(),
+        ),
     ];
-    for (what, startup, measurement) in rows {
+    for (what, context, startup, measurement) in rows {
         let before = (
             objects(world.lab.memory()),
             guard(&world),
@@ -2921,7 +2998,7 @@ fn item8_the_production_run_needs_the_startup_context_its_identity_binds() {
         let error = production::run(
             ops,
             &claimed,
-            &context,
+            context,
             &startup,
             &qualification::VerifiedSuffixQualification::for_test(measurement),
             &successor_route(&world),
@@ -2943,4 +3020,229 @@ fn item8_the_production_run_needs_the_startup_context_its_identity_binds() {
             "{what}: nothing written"
         );
     }
+}
+
+/// Item 8 (S3's review L5): every refusal of the seed's ABSENT
+/// authorization keeps custody (K's Pending), and its category tells a
+/// definitive refusal (`Invalid`, which E5 logs at warn) from a changed
+/// authorization (`Changed`) and one that cannot be read now
+/// (`Unreadable`).
+#[test]
+fn item8_b_refusals_are_pending_in_their_own_category() {
+    use super::b1::{AuthorizationError as E, Code, Pending, Support};
+    use crate::server::failover::operations::phase_two::lifecycle::suffix::driver::PortError;
+    let cases = [
+        (E::Refused(Code::Approval), "Invalid"),
+        (E::Refused(Code::Store), "Invalid"),
+        (E::Unsupported(Support::TenantProvenance), "Invalid"),
+        (E::Pending(Pending::Changed), "Changed"),
+        (E::Pending(Pending::Readback), "Unreadable"),
+        (E::Pending(Pending::Unreadable), "Unreadable"),
+    ];
+    for (error, category) in cases {
+        let case = format!("{error:?}");
+        let PortError::Pending(reason) = super::authorization_pending(error) else {
+            panic!("{case}: custody is kept")
+        };
+        assert_eq!(reason.category, category, "{case}");
+    }
+}
+
+/// P5's mode plumbing (decision 41 section 1): an invocation is at
+/// `work`'s call point (mode (b) only), with no retained capacity file,
+/// until d9-accept's assembler sets publication with the candidate's
+/// retained file. The compiled W1b parses, and its locators name the
+/// evidence objects the live readers read.
+#[test]
+fn p5_an_invocation_is_at_works_call_point_until_publication() {
+    use super::super::d9_readers::capacity::CallPoint;
+    let invocation = World::new().invoked(binding(|_| {})).unwrap();
+    assert_eq!(invocation.call_point(), CallPoint::Work);
+    assert_eq!(invocation.retained_capacity(), None);
+    let invocation = invocation.at_publication(artifact());
+    assert_eq!(invocation.call_point(), CallPoint::Publication);
+    assert_eq!(invocation.retained_capacity(), Some(&artifact()));
+    let policy = super::acceptor_policy().unwrap();
+    assert_eq!(
+        (
+            policy.locators.request_prefix.as_str(),
+            policy.locators.image_receipt.as_str(),
+        ),
+        ("requests/v1/", "receipts/v1/image.json")
+    );
+}
+
+/// P5 (decision 41 W2): G's evidence reader has `artifact()`'s checks at
+/// the caller's bound. A raw job log of 1 MiB + 1, `text/plain`, reads at
+/// the log's 64 MiB, which G's `artifact()` and a 1 MiB read refuse before
+/// any read. No read is above the log's bound, and at G's 1 MiB the reader
+/// is `artifact()`. The reads go through P5's owner fixture.
+#[test]
+fn p5_g_reads_evidence_within_the_callers_bound() {
+    const MIB: u64 = 1024 * 1024;
+    let world = World::new();
+    let invocation = world.invoked(binding(|_| {})).unwrap();
+    let log = vec![b'x'; MIB as usize + 1];
+    let reference = world.retain(&log, "text/plain");
+    assert_eq!(invocation.read_evidence(&reference, 64 * MIB).unwrap(), log);
+    const ADDRESS: &str = "reference is not a bounded content address";
+    const ABOVE: &str = "is read above the raw job log's bound";
+    for (what, read, expected) in [
+        ("G's artifact()", invocation.artifact(&reference), ADDRESS),
+        (
+            "a 1 MiB read",
+            invocation.read_evidence(&reference, MIB),
+            ADDRESS,
+        ),
+        (
+            "a read above the log's bound",
+            invocation.read_evidence(&reference, 64 * MIB + 1),
+            ABOVE,
+        ),
+    ] {
+        let error = refused(read);
+        assert_eq!(error.code, "qualification_missing", "{what}");
+        assert!(
+            error.message.contains(expected),
+            "{what}: {}",
+            error.message
+        );
+    }
+    let json = world.retain(br#"{"retained":true}"#, "application/json");
+    assert_eq!(
+        invocation.read_evidence(&json, MIB).unwrap(),
+        invocation.artifact(&json).unwrap()
+    );
+}
+
+/// P5's `authorize` fixture: an invocation whose binding is in the S8
+/// domain (`s8_domain`), so G's binding checks pass and its resource group
+/// is the compiled W1b's; an approved copy of that W1b naming the binding's
+/// run actor, as P1's own fixture builds it; G's candidate under the
+/// invocation's binding, retaining that copy and the compiled W1a; and
+/// drv's acceptor.
+fn authorized(
+    world: &World,
+) -> (
+    TrustedInvocation,
+    Vec<u8>,
+    D9Candidate,
+    AuthenticatedAcceptor,
+) {
+    let invocation = world.invoked(binding(s8_domain)).unwrap();
+    let binding = invocation.binding().clone();
+    assert_eq!(
+        binding.resource_group_id,
+        super::acceptor_policy().unwrap().resource_group_id
+    );
+    let mut policy: Value = serde_json::from_slice(super::ACCEPTOR_POLICY).unwrap();
+    policy["status"] = json!("approved");
+    policy["run_actor"]["directory_id"] = json!(binding.principals.run.directory_id);
+    policy["run_actor"]["object_id_sha256"] = json!(sha_hex(
+        binding
+            .principals
+            .run
+            .object_id
+            .to_ascii_lowercase()
+            .as_bytes()
+    ));
+    let approved = serde_json::to_vec(&policy).unwrap();
+    let mut candidate = candidate();
+    candidate.binding = binding.clone();
+    candidate.acceptor_policy = world.retain(&approved, "application/json");
+    candidate.c4.producer_policy_approval =
+        world.retain(super::PRODUCER_POLICY, "application/json");
+    let acceptor = AuthenticatedAcceptor {
+        principal: binding.principals.drv.principal.clone(),
+        authentication_kind: "entra-managed-identity".into(),
+    };
+    (invocation, approved, candidate, acceptor)
+}
+
+/// P5, G's `authorize` (decision 41 section 1.5), under approved compiled
+/// policies. P1's `authorize` passes only for the candidate's retained
+/// copies of both, each read through `artifact()` from its own field: a
+/// policy retained at the other's reference, or not retained, refuses, and
+/// an unretained one is named by its field. W5's controls are read on every
+/// call: a campaign-ended or a revocation marker refuses, and once it is
+/// gone the next call passes.
+#[test]
+fn p5_authorize_checks_both_retained_policies_and_w5s_markers() {
+    let world = World::new();
+    let (invocation, approved, candidate, acceptor) = authorized(&world);
+    let authorize = |candidate: &D9Candidate| {
+        invocation.authorize_under(&approved, super::PRODUCER_POLICY, candidate, &acceptor)
+    };
+    authorize(&candidate).unwrap();
+    let refusal = |candidate: &D9Candidate, expected: &str| {
+        let error = refused(authorize(candidate));
+        assert_eq!(error.code, "qualification_missing", "{expected}");
+        assert!(
+            error.message.contains(expected),
+            "{expected}: {}",
+            error.message
+        );
+    };
+    let mut swapped = candidate.clone();
+    swapped.acceptor_policy = candidate.c4.producer_policy_approval.clone();
+    refusal(
+        &swapped,
+        "retained acceptor policy differs from compiled bytes",
+    );
+    let mut swapped = candidate.clone();
+    swapped.c4.producer_policy_approval = candidate.acceptor_policy.clone();
+    refusal(
+        &swapped,
+        "retained producer policy differs from compiled bytes",
+    );
+    let mut unretained = candidate.clone();
+    unretained.acceptor_policy = artifact();
+    refusal(
+        &unretained,
+        "could not be read: NotFound (the candidate's acceptor_policy)",
+    );
+    let mut unretained = candidate.clone();
+    unretained.c4.producer_policy_approval = artifact();
+    refusal(
+        &unretained,
+        "could not be read: NotFound (the candidate's c4.producer_policy_approval)",
+    );
+    let binding = invocation.binding();
+    for (marker, expected) in [
+        (
+            format!("{EVIDENCE_PREFIX}control/v1/campaign-ended.json"),
+            "campaign ended",
+        ),
+        (
+            super::super::d9_readers::provenance::revocation_marker(EVIDENCE_PREFIX, binding)
+                .unwrap(),
+            "acceptance revoked",
+        ),
+    ] {
+        world
+            .evidence
+            .put(&marker, b"{}", crate::server::cloud_backup::Cond::Create)
+            .unwrap();
+        refusal(&candidate, expected);
+        world.evidence.delete(&marker).unwrap();
+        authorize(&candidate).unwrap();
+    }
+}
+
+/// P5: G's `authorize` is under this binary's compiled W1a and W1b. The
+/// compiled W1b is a draft, so it refuses before any other check, even for
+/// a candidate that retained an approved copy. Approving W1b (the
+/// coordinator lands `approved` bytes) updates this pin, as it does P1's
+/// `committed_draft_refuses_before_other_checks`.
+#[test]
+fn p5_authorize_is_under_the_compiled_draft_policy() {
+    let world = World::new();
+    let (invocation, _, candidate, acceptor) = authorized(&world);
+    let error = refused(LiveBindings::authorize(&invocation, &candidate, &acceptor));
+    assert_eq!(error.code, "qualification_missing");
+    assert!(
+        error.message.contains("acceptor policy is a draft"),
+        "{}",
+        error.message
+    );
 }

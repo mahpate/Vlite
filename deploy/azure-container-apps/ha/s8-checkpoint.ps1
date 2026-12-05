@@ -22,7 +22,7 @@ The binding step's read has already retained its query and its deciding response
 Decision 41: the foundation fixes the admitted job set, so the checkpoint first requires every request step's pre-created
 job (Invoke-VLiteS8RequestJobs) to be ledgered with its confirmed, matched create and no start, and refuses otherwise.
 Get-VLiteS8C4ExpectedWorkloads gives the foundation's Expected apps, jobs and templates from the plan: the jobs are drv's
-and every pre-created one, since the seed and binding step jobs are deleted by their steps.
+and every pre-created one, since the seed, binding and control step jobs are deleted by their steps.
 
 After the checkpoint, phase 2 checks the platform (s8-foundation.ps1, foundation ruling (i)) in every run. Without the
 approval only a rehearsal (-AllowNoProducerPolicy) reaches the checkpoint, and it stops there with D4's message. With the
@@ -54,7 +54,7 @@ function Assert-VLiteS8RequestJobsCreated($Plan, $Ledger) {
 function Get-VLiteS8C4ExpectedWorkloads($Plan) {
     # The foundation's Expected workloads, from the plan's admitted bodies (s8-c4-evidence.ps1): the two apps, and the
     # jobs that exist from the checkpoint on, drv's and every request step's pre-created job (decision 41), each with
-    # its template's C4 projection. The seed and binding step jobs are gone by then, deleted by their steps.
+    # its template's C4 projection. The seed, binding and control step jobs are gone by then, deleted by their steps.
     $ids = Get-VLiteS8RunIds $Plan.runId
     $apps = [ordered]@{}
     $templates = [ordered]@{}

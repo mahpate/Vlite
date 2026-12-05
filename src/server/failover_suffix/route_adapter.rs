@@ -17,7 +17,9 @@ use std::sync::Arc;
 pub(super) type OwnerCheck = Arc<dyn Fn() -> Result<(), ApiError> + Send + Sync>;
 /// Verifies the complete incoming plan/proof against fresh authentic K3,
 /// startup and admission evidence, then returns K3's retained plan digest.
-pub(super) type PlanDigest = Arc<dyn Fn(&RoutePlan) -> Result<String, ApiError> + Send + Sync>;
+/// Like any port's, its error is E5's: evidence that is pending or changed
+/// keeps the suffix Pending, and only a refusal refuses.
+pub(super) type PlanDigest = Arc<dyn Fn(&RoutePlan) -> Result<String, PortError> + Send + Sync>;
 
 fn refused(code: &'static str, message: &'static str) -> PortError {
     PortError::Refused(ApiError::new(
@@ -155,7 +157,7 @@ impl RouteAdapter {
         {
             return Err(changed());
         }
-        let digest = (resource.plan_digest)(plan).map_err(PortError::Refused)?;
+        let digest = (resource.plan_digest)(plan)?;
         if digest.len() != 64
             || !digest
                 .bytes()

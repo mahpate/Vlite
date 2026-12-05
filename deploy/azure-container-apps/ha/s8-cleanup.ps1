@@ -2,30 +2,39 @@
 <#
 DD-009 S8 cleanup and phase 1's postflight (the coordinator's rehearsal rulings 5, 12 and 13; dd009-s8-cleanup.md).
 
-Invoke-VLiteS8CleanupMode settles a stopped run from its files alone, whichever phase it reached; nothing comes from a
-live session's memory. The inputs' schema picks the phase: s8-image-inputs is phase 1's plan (New-VLiteS8ImagePlan)
-over phase 1's ledger, and s8-inputs is phase 2's (New-VLiteS8Plan) over phase 2's. Both take phase 1's baseline.
-Neither plan runs the freshness or checkout checks, which hold only inside the input window. In order:
-1. the operator's three attestations, each refused when absent: processes stopped, handles closed, pins settled;
+Invoke-VLiteS8Cleanup settles a stopped run from its files alone, whichever phase it reached; nothing comes from a
+live session's memory. Its plan is the one the run's files are bound to: phase 1's (New-VLiteS8ImagePlan) over phase
+1's ledger, or phase 2's (New-VLiteS8Plan) over phase 2's, both with phase 1's baseline, built without the freshness
+and checkout checks, which hold only inside the input window. In order:
+1. what the caller checked, each refused when absent: -ProcessesStopped and -HandlesClosed. pinsSettled is derived:
+   a pin is a reader's write, and the plan has no reader (decision 32);
 2. the ledger and baseline, bound to the plan, and phase 1's receipt when there is one, bound to the plan, the
    baseline and the registry's ledger record;
-3. the export, which stands for evidenceExported and evidenceManifestSha256, before any Azure call:
-   - when the run actor's grant on phase 2's evidence container ever read back, the exporter's directory
-     (Export-VLiteS8Evidence, vlite.s8-evidence-export/1), checked here as a whole against its manifest and the run's
-     evidence target, never taken on the exporter's word. With no export yet, an -Export callback runs the exporter;
+3. the export, which stands for evidenceExported and evidenceManifestSha256, before any Azure call.
+   Test-VLiteS8EvidenceExportRequired decides which, over the same evidence folder, so the caller exports exactly when
+   cleanup requires it:
+   - once the run actor's grant on phase 2's evidence container read back proved, -Export: the exporter's own result
+     (Export-VLiteS8Evidence), optionally with the folder it wrote into, for an export in the run's evidence folder,
+     checked with its directory as a whole against its manifest and the run's evidence target, never taken on the
+     exporter's word;
    - otherwise nothing could have written that container: the grant is the run actor's only write path, and phase 1
      creates no storage. A create-only local export stands for it: the ledger, baseline and receipt as cleanup
-     first read them, with their hashes (vlite.s8-local-export/1, one directory per phase);
+     first read them, with their hashes (vlite.s8-local-export/1, one directory per phase). Once written, it
+     decides every rerun, which is why the predicate reads the evidence folder too;
 4. each create the run left Planned, Dispatched or Unknown, settled by one exact GET after its saved operation is
    waited out. Present and owned resolves Confirmed (Resolve-VLiteS8Operation). Absent settles Absent only when no
-   PUT was sent (Planned), the accepted create failed, or the operator attests with -AttestAbsent that the create
-   never took effect, since a bare 404 cannot exclude a delayed create. Foreign refuses;
-5. Remove-VLiteS8Run, with operationsSettled from the resolved ledger: the inventory check, then each delete by rank,
-   reconciling an interrupted delete first (F4).
-Invoke-VLiteS8ImagePostflightMode is phase 1's postflight, read-only, against the baseline and the receipt when phase
-1 wrote one. Phase 2's is -Mode Postflight. Both modes here take an injected -Transport, or -Send, an ARM sender
-(New-VLiteS8ArmSender) the transport is built over from the plan's exact IDs: phase 1's plan names no run actor, so
-New-VLiteS8LiveTransport cannot build it.
+   PUT was sent (Planned) or the caller attests with -AttestAbsent that the create never took effect: neither a bare
+   404 nor a failed or unanswered operation excludes a delayed create. Foreign refuses;
+5. Remove-VLiteS8Run, with operationsSettled from the resolved ledger: the inventory check, which also refuses any
+   route or shared reference, then each delete by rank, reconciling an interrupted delete first (F4). A job a stop
+   left behind mid-step is a ledgered job like any other;
+6. every Absent record read again by exact GET, refused if present: Remove-VLiteS8Run skips Absent records, so a
+   create settled Absent that materialized later would otherwise pass a rerun as done.
+A refusal throws s8_cleanup_refused: <code> (<detail>), or QDW's own message unchanged. Test-VLiteS8ImagePostflight is
+phase 1's postflight, read-only, against the baseline and the receipt when phase 1 wrote one; phase 2's is
+-Mode Postflight. Invoke-VLiteS8CleanupMode and Invoke-VLiteS8ImagePostflightMode wrap both over the inputs, with an
+injected -Transport or -Send, an ARM sender the transport is built over from the plan's exact IDs
+(New-VLiteS8PlanTransport): phase 1's plan names no run actor, so New-VLiteS8LiveTransport cannot build it.
 #>
 if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1') }
 
@@ -40,8 +49,21 @@ $script:VLiteS8CleanupRenamePauseMs = 100
 
 function Stop-VLiteS8Cleanup([string]$Code, [string]$Detail) { throw "s8_cleanup_refused: $Code ($Detail)" }
 
+function Get-VLiteS8CleanupPhase($Plan) {
+    # 'image' for phase 1's plan, which New-VLiteS8ImagePlan marks so, and 'run' for phase 2's, which carries no phase
+    # and names its run actor and limits.
+    if ($Plan -isnot [Collections.IDictionary]) { Stop-VLiteS8Cleanup 'plan' 'not a plan' }
+    # Array.IndexOf compares strings ordinally.
+    $keys = [string[]]@($Plan.Keys)
+    $marked = [Array]::IndexOf($keys, 'phase') -ge 0
+    $actor = [Array]::IndexOf($keys, 'runActor') -ge 0
+    if ($marked -and [string]::Equals([string]$Plan['phase'], 'image', [StringComparison]::Ordinal) -and -not $actor) { return 'image' }
+    if (-not $marked -and $actor -and [Array]::IndexOf($keys, 'limits') -ge 0) { return 'run' }
+    Stop-VLiteS8Cleanup 'plan' 'neither phase 1''s plan (New-VLiteS8ImagePlan) nor phase 2''s (New-VLiteS8Plan)'
+}
+
 function Get-VLiteS8CleanupPlan($Inputs, [string]$InputRoot) {
-    # The plan a stopped run's files are bound to, by the inputs' schema.
+    # The wrappers' plan, by the inputs' schema.
     if ($Inputs -isnot [Collections.IDictionary]) { Stop-VLiteS8Cleanup 'inputs' 'not a JSON object' }
     $schema = [string]$Inputs['schema']
     if ([string]::Equals($schema, 's8-image-inputs', [StringComparison]::Ordinal)) {
@@ -51,11 +73,9 @@ function Get-VLiteS8CleanupPlan($Inputs, [string]$InputRoot) {
             ($Inputs['version'] -isnot [int] -and $Inputs['version'] -isnot [long]) -or $Inputs['version'] -ne 1) {
             Stop-VLiteS8Cleanup 'inputs' 's8-image-inputs version 1 with exactly its fields'
         }
-        return @{ phase = 'image'; plan = (New-VLiteS8ImagePlan $Inputs) }
+        return (New-VLiteS8ImagePlan $Inputs)
     }
-    if ([string]::Equals($schema, 's8-inputs', [StringComparison]::Ordinal)) {
-        return @{ phase = 'run'; plan = (New-VLiteS8Plan $Inputs $InputRoot) }
-    }
+    if ([string]::Equals($schema, 's8-inputs', [StringComparison]::Ordinal)) { return (New-VLiteS8Plan $Inputs $InputRoot) }
     Stop-VLiteS8Cleanup 'inputs' 'neither s8-image-inputs nor s8-inputs'
 }
 
@@ -130,15 +150,13 @@ function Get-VLiteS8ExportClass([string]$Name) {
     return 'other'
 }
 
-function Test-VLiteS8ExportManifest($Plan, [string]$Directory) {
-    # The exporter's directory, checked as a whole: its manifest is the exporter's canonical bytes for exactly the run's
-    # evidence target; each listed blob is there with its length and SHA-256, in ordinal order, once; a content object's
-    # name is its hash; the counts add up; and nothing else is there. Returns the manifest's SHA-256.
-    $root = [IO.Path]::Combine($Directory, 's8-evidence-export')
-    $manifestPath = [IO.Path]::Combine($root, 'manifest.json')
-    if (-not [IO.File]::Exists($manifestPath)) { Stop-VLiteS8Cleanup 'export-manifest' 'no manifest.json: a partial export is never export evidence' }
-    try { $tree = Get-VLiteS8CleanupTree $root } catch { Stop-VLiteS8Cleanup 'export-manifest' 'a link in the export' }
-    $read = Read-VLiteS8CleanupJson $manifestPath 'export-manifest' 'the exporter''s manifest'
+function Test-VLiteS8ExportManifest($Plan, [string]$Root) {
+    # The exporter's s8-evidence-export directory, checked as a whole: its manifest is the exporter's canonical bytes for
+    # exactly the run's evidence target; each listed blob is there with its length and SHA-256, in ordinal order, once; a
+    # content object's name is its hash; the counts add up; and nothing else is there. Returns the manifest's SHA-256 and
+    # its counts.
+    try { $tree = Get-VLiteS8CleanupTree $Root } catch { Stop-VLiteS8Cleanup 'export-manifest' 'a link in the export' }
+    $read = Read-VLiteS8CleanupJson ([IO.Path]::Combine($Root, 'manifest.json')) 'export-manifest' 'the exporter''s manifest'
     $manifest = $read.value
     if (-not [string]::Equals((Get-VLiteS8SortedKeys $manifest), 'account,blobs,container,counts,prefix,schema', [StringComparison]::Ordinal) -or
         -not [string]::Equals([string]$manifest['schema'], $script:VLiteS8ExportSchema, [StringComparison]::Ordinal)) {
@@ -162,7 +180,7 @@ function Test-VLiteS8ExportManifest($Plan, [string]$Directory) {
             Stop-VLiteS8Cleanup 'export-manifest' 'a blob entry is not the exporter''s'
         }
         $name = $blob['name']
-        $path = [IO.Path]::Combine($root, 'blobs')
+        $path = [IO.Path]::Combine($Root, 'blobs')
         foreach ($segment in $name.Split([char]'/')) {
             if ($segment -cnotmatch '\A[A-Za-z0-9._-]{1,255}\z' -or $segment.EndsWith('.', [StringComparison]::Ordinal) -or
                 $segment -cmatch '\A(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|\z)') {
@@ -200,7 +218,55 @@ function Test-VLiteS8ExportManifest($Plan, [string]$Directory) {
     foreach ($file in $tree) {
         if (-not $listed.Contains($file)) { Stop-VLiteS8Cleanup 'export-manifest' "an unlisted file $file" }
     }
-    return (Get-VLiteS8Sha256 $read.bytes)
+    return [ordered]@{ manifestSha256 = (Get-VLiteS8Sha256 $read.bytes); counts = $manifest['counts'] }
+}
+
+function Test-VLiteS8ExportResult($Plan, $Export, [string]$Directory) {
+    # -Export: the exporter's own result (Export-VLiteS8Evidence returns manifestPath, manifestSha256 and its counts),
+    # for an export in the run's evidence folder (ruling 11) with no link on its path. It may also name the folder the
+    # caller had the exporter write into (folder: its path, or its path under the evidence folder), which must be the
+    # export's. Its directory is checked as a whole, and the result must be what that directory shows: its manifest's
+    # hash and counts. Returns the export.
+    $keys = $null
+    if ($Export -is [Collections.IDictionary]) { $keys = Get-VLiteS8SortedKeys $Export }
+    $exact = [string]::Equals($keys, 'blobs,bytes,classes,manifestPath,manifestSha256', [StringComparison]::Ordinal)
+    $withFolder = [string]::Equals($keys, 'blobs,bytes,classes,folder,manifestPath,manifestSha256', [StringComparison]::Ordinal)
+    if (-not ($exact -or $withFolder) -or
+        $Export['manifestPath'] -isnot [string] -or [string]::IsNullOrWhiteSpace($Export['manifestPath'])) {
+        Stop-VLiteS8Cleanup 'export-result' 'not the exporter''s result: exactly manifestPath, manifestSha256, blobs, bytes and classes, and optionally folder'
+    }
+    $manifestPath = [IO.Path]::GetFullPath($Export['manifestPath'])
+    $root = [IO.Path]::GetDirectoryName($manifestPath)
+    if (-not [string]::Equals([IO.Path]::GetFileName($manifestPath), 'manifest.json', [StringComparison]::Ordinal) -or
+        -not [string]::Equals([IO.Path]::GetFileName($root), 's8-evidence-export', [StringComparison]::Ordinal)) {
+        Stop-VLiteS8Cleanup 'export-result' 'its manifestPath is not an export''s s8-evidence-export\manifest.json'
+    }
+    $parent = [IO.Path]::GetDirectoryName($root).TrimEnd('\', '/').ToLowerInvariant()
+    $folder = $Directory.TrimEnd('\', '/').ToLowerInvariant()
+    if (-not [string]::Equals($parent, $folder, [StringComparison]::Ordinal) -and
+        -not $parent.StartsWith($folder + [IO.Path]::DirectorySeparatorChar, [StringComparison]::Ordinal)) {
+        Stop-VLiteS8Cleanup 'export-result' 'its export is outside the run''s evidence folder'
+    }
+    if ($withFolder) {
+        # A relative folder is under the evidence folder; Combine keeps a rooted one as it is.
+        $given = $Export['folder']
+        $wrote = $null
+        if ($given -is [string] -and -not [string]::IsNullOrWhiteSpace($given)) {
+            try { $wrote = [IO.Path]::GetFullPath([IO.Path]::Combine($Directory, $given)).TrimEnd('\', '/').ToLowerInvariant() } catch { $wrote = $null }
+        }
+        if (-not [string]::Equals($wrote, $parent, [StringComparison]::Ordinal)) { Stop-VLiteS8Cleanup 'export-result' 'its folder is not the one its export is in' }
+    }
+    if (-not [IO.File]::Exists($manifestPath)) { Stop-VLiteS8Cleanup 'export-manifest' 'no manifest.json: a partial export is never export evidence' }
+    try { $null = Assert-VLiteS8NoLink $root } catch { Stop-VLiteS8Cleanup 'export-result' 'a link on its path' }
+    $checked = Test-VLiteS8ExportManifest $Plan $root
+    if (-not [string]::Equals([string]$Export['manifestSha256'], $checked.manifestSha256, [StringComparison]::Ordinal)) {
+        Stop-VLiteS8Cleanup 'export-result' 'its manifestSha256 is not its manifest''s'
+    }
+    $counts = [ordered]@{ blobs = $Export['blobs']; bytes = $Export['bytes']; classes = $Export['classes'] }
+    if (-not [string]::Equals((ConvertTo-VLiteS8Canonical $counts), (ConvertTo-VLiteS8Canonical $checked.counts), [StringComparison]::Ordinal)) {
+        Stop-VLiteS8Cleanup 'export-result' 'its counts are not its manifest''s'
+    }
+    return [ordered]@{ kind = 'exporter'; manifestPath = $manifestPath; manifestSha256 = $checked.manifestSha256 }
 }
 
 function Get-VLiteS8LocalExportFiles([byte[]]$Ledger, [byte[]]$Baseline, [byte[]]$Receipt) {
@@ -304,15 +370,32 @@ function Test-VLiteS8LocalExport([string]$Directory, [string]$Phase, $Plan, $Fil
     return (Get-VLiteS8Sha256 $read.bytes)
 }
 
-function Test-VLiteS8EvidenceWritable($Plan, $Ledger) {
-    # The run actor's grant is the only write grant on phase 2's evidence container (the grant matrix), and phase 2's
-    # first evidence write follows its provisioning, where that grant reads back Confirmed and records how its ownership
-    # was proved. A ledger whose record of that grant has no such proof (no record, or one never read back present)
-    # shows the container never held any evidence. Cleanup reads this before it resolves anything, and an export, once
-    # made, is reused, so the proof a later resolution records never changes the answer.
+function Get-VLiteS8LocalExport([string]$Phase, $Plan, [string]$Directory, $Files) {
+    # The local export: an earlier cleanup's, checked and kept, or a new one.
+    $root = [IO.Path]::Combine($Directory, (Get-VLiteS8LocalExportName $Phase))
+    if (Test-Path -LiteralPath $root) { $sha256 = Test-VLiteS8LocalExport $Directory $Phase $Plan $Files }
+    else { $sha256 = Write-VLiteS8LocalExport $Directory $Phase $Plan $Files }
+    return [ordered]@{ kind = 'local'; manifestPath = [IO.Path]::Combine($root, 'manifest.json'); manifestSha256 = $sha256 }
+}
+
+function Test-VLiteS8EvidenceExportRequired {
+    # Whether cleanup takes the exporter's export (-Export) rather than its local export, so the caller exports exactly
+    # when cleanup requires it. True once the run actor's grant on phase 2's evidence container read back proved: that
+    # grant is the container's only write grant (the grant matrix), and phase 2's first evidence write follows its
+    # provisioning, where the grant reads back Confirmed and records how its ownership was proved. A ledger whose record
+    # of that grant has no such proof (no record, or one never read back present) shows the container never held any
+    # evidence, and phase 1 creates no storage. A local export already in the evidence folder decides it for good:
+    # cleanup writes one only when this is false, before it resolves anything, so the proof a later resolution records
+    # never changes the answer. -Ledger is the ledger's path, read as cleanup reads it, or its records.
+    param($Plan, $Ledger, [string]$EvidenceDirectory)
+    $phase = Get-VLiteS8CleanupPhase $Plan
+    $folder = Assert-VLiteS8CleanupDirectory $EvidenceDirectory
+    if ([string]::Equals($phase, 'image', [StringComparison]::Ordinal)) { return $false }
+    if (Test-Path -LiteralPath ([IO.Path]::Combine($folder, (Get-VLiteS8LocalExportName $phase)))) { return $false }
     $grants = @($Plan.grants | Where-Object { [string]::Equals([string]$_.assigneeRole, 'run', [StringComparison]::Ordinal) })
     if ($grants.Count -ne 1) { Stop-VLiteS8Cleanup 'plan' 'phase 2''s plan has no single run actor grant' }
-    foreach ($intent in $Ledger) {
+    if ($Ledger -is [string]) { $Ledger = Read-VLiteS8Ledger $Ledger $Plan }
+    foreach ($intent in @($Ledger)) {
         $proof = [string]$intent.ownershipProof
         if ([string]::Equals([string]$intent.resourceId, $grants[0].id, [StringComparison]::Ordinal) -and
             ([string]::Equals($proof, 'systemData', [StringComparison]::Ordinal) -or [string]::Equals($proof, 'markers-only', [StringComparison]::Ordinal))) {
@@ -320,27 +403,6 @@ function Test-VLiteS8EvidenceWritable($Plan, $Ledger) {
         }
     }
     return $false
-}
-
-function Get-VLiteS8CleanupExport([string]$Phase, $Plan, $Ledger, [string]$Directory, $Files, [scriptblock]$Export) {
-    # What stands for evidenceExported and evidenceManifestSha256 (module header, step 3).
-    $exporter = [IO.Path]::Combine($Directory, 's8-evidence-export')
-    $local = [IO.Path]::Combine($Directory, (Get-VLiteS8LocalExportName $Phase))
-    $run = [string]::Equals($Phase, 'run', [StringComparison]::Ordinal)
-    if ($run -and -not (Test-Path -LiteralPath $exporter) -and -not (Test-Path -LiteralPath $local) -and (Test-VLiteS8EvidenceWritable $Plan $Ledger)) {
-        if ($null -eq $Export) {
-            Stop-VLiteS8Cleanup 'export-missing' 'the run actor''s evidence grant read back, so s8-evidence may hold evidence: export it first (Export-VLiteS8Evidence, -OutputRoot the evidence directory)'
-        }
-        $null = & $Export (Get-VLiteS8EvidenceTarget $Plan) $Directory
-        if (-not (Test-Path -LiteralPath $exporter)) { Stop-VLiteS8Cleanup 'export-missing' 'the exporter wrote no export' }
-    }
-    if ($run -and (Test-Path -LiteralPath $exporter)) {
-        return [ordered]@{ kind = 'exporter'; manifestSha256 = (Test-VLiteS8ExportManifest $Plan $Directory) }
-    }
-    if (Test-Path -LiteralPath $local) {
-        return [ordered]@{ kind = 'local'; manifestSha256 = (Test-VLiteS8LocalExport $Directory $Phase $Plan $Files) }
-    }
-    return [ordered]@{ kind = 'local'; manifestSha256 = (Write-VLiteS8LocalExport $Directory $Phase $Plan $Files) }
 }
 
 function Read-VLiteS8CleanupReceipt([string]$Path, $Plan, [byte[]]$Baseline, $Ledger) {
@@ -407,8 +469,10 @@ function Resolve-VLiteS8CleanupLedger($Plan, [Collections.Generic.List[object]]$
     [Collections.Generic.HashSet[string]]$Attested) {
     # Ruling 5: each create the run left Planned, Dispatched or Unknown, settled before Remove-VLiteS8Run, which takes
     # only Confirmed and Absent records. One exact GET decides, after the create's saved operation is waited out, with a
-    # terminal failure reported rather than refused. A delete the run left Dispatched or Unknown is Remove-VLiteS8Run's to
-    # reconcile (F4).
+    # terminal failure reported rather than refused. That outcome proves nothing about the create: with reconcile, the
+    # transport reports a failed operation and any 4xx poll but 408 and 429 as Failed, an operation the provider no
+    # longer knows (404) or a forbidden poll (403) included. A delete the run left Dispatched or Unknown is
+    # Remove-VLiteS8Run's to reconcile (F4).
     $summary = [ordered]@{ confirmed = 0; settledAbsent = 0; attestedAbsent = @() }
     foreach ($intent in @($Ledger)) {
         $result = [string]$intent.result
@@ -425,19 +489,19 @@ function Resolve-VLiteS8CleanupLedger($Plan, [Collections.Generic.List[object]]$
             Stop-VLiteS8Cleanup 'foreign' "$($intent.operationId): another resource's readback"
         }
         if ([string]::Equals([string]$observed.status, 'Absent', [StringComparison]::Ordinal) -and $observed.settled -eq $true) {
-            # No PUT left the process (Dispatched is flushed before it), or ARM reported the accepted create Failed, or
-            # the operator attests the create never took effect.
+            # Absent settles only when no PUT left the process (Planned: Dispatched is flushed before it) or when the
+            # operator attests the create never took effect. Neither a bare 404 nor a failed or unanswered operation
+            # excludes a delayed create.
             $never = [string]::Equals($result, 'Planned', [StringComparison]::Ordinal)
-            $failed = $null -ne $intent.operationUrl -and [string]::Equals([string]$observed.operationOutcome, 'Failed', [StringComparison]::Ordinal)
             $vouched = $null -ne $Attested -and $Attested.Contains([string]$intent.operationId)
-            if (-not ($never -or $failed -or $vouched)) {
+            if (-not ($never -or $vouched)) {
                 Stop-VLiteS8Cleanup 'unresolved' "$($intent.operationId) is $result and reads absent, but nothing shows its create never took effect: a bare 404 cannot exclude a delayed create. Once ARM's activity log shows no create of it took effect, rerun with -AttestAbsent $($intent.operationId)"
             }
             $changes = @{ result = 'Absent'; cleanupState = 'Confirmed'
                 cleanupReceiptHash = (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $observed)))) }
             if ($null -eq $intent.endedAtUtc) { $changes.endedAtUtc = [DateTimeOffset]::UtcNow.ToString('o') }
             Update-VLiteS8LedgerOperation $intent $changes $Persist
-            if ($never -or $failed) { $summary.settledAbsent++ } else { $summary.attestedAbsent = @($summary.attestedAbsent) + @([string]$intent.operationId) }
+            if ($never) { $summary.settledAbsent++ } else { $summary.attestedAbsent = @($summary.attestedAbsent) + @([string]$intent.operationId) }
             continue
         }
         $null = Resolve-VLiteS8Operation $Plan $intent (New-VLiteS8WaitedReadTransport $Transport $intent.resourceId) $Persist -Settle
@@ -460,6 +524,43 @@ function Test-VLiteS8CleanupSettled($Ledger) {
     return $true
 }
 
+function Assert-VLiteS8CleanupAbsences($Ledger, [scriptblock]$Transport) {
+    # After Remove-VLiteS8Run: every Absent record reads absent now, whether a confirmed delete or a create settled
+    # Absent made it so. Remove-VLiteS8Run skips an Absent record and its inventory admits a ledgered ID, so a create
+    # settled Absent that materialized later would otherwise pass a rerun as done over a billed resource. One exact GET
+    # each, which waits out a create or delete in progress and polls no saved operation.
+    foreach ($intent in @($Ledger)) {
+        if (-not [string]::Equals([string]$intent.result, 'Absent', [StringComparison]::Ordinal)) { continue }
+        $observed = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $intent.resourceId; settle = $true }
+        if (-not [string]::Equals([string]$observed.id, [string]$intent.resourceId, [StringComparison]::Ordinal)) {
+            Stop-VLiteS8Cleanup 'foreign' "$($intent.operationId): another resource's readback"
+        }
+        if (-not [string]::Equals([string]$observed.status, 'Absent', [StringComparison]::Ordinal)) {
+            Stop-VLiteS8Cleanup 'unresolved' "$($intent.operationId) was settled Absent but reads present"
+        }
+    }
+}
+
+function Test-VLiteS8CleanupPinsSettled($Plan) {
+    # pinsSettled, derived: a pin is a reader's write (the product keeps reader pins in s8-authority), and nothing in the
+    # run can hold one when its plan has no reader identity, app or grant (decision 32). A reference to the run in a
+    # retained shared store is Remove-VLiteS8Run's to refuse: its inventory requires no route or shared reference.
+    foreach ($entry in @($Plan.resources)) { if ([string]::Equals([string]$entry.role, 'rd', [StringComparison]::Ordinal)) { return $false } }
+    foreach ($grant in @($Plan.grants)) { if ([string]::Equals([string]$grant.assigneeRole, 'rd', [StringComparison]::Ordinal)) { return $false } }
+    return $true
+}
+
+function New-VLiteS8RemovalRecorder([scriptblock]$Persist, [Collections.Generic.List[string]]$Removed) {
+    # Remove-VLiteS8Run's ledger writer, recording each resource whose delete it confirms, in the order confirmed: it
+    # sets cleanupState Confirmed only there (Confirm-VLiteS8Deletion, after the absence check), so a delete an earlier
+    # cleanup left in flight counts once it is reconciled.
+    return {
+        param($Entry)
+        $null = & $Persist $Entry
+        if ([string]::Equals([string]$Entry.cleanupState, 'Confirmed', [StringComparison]::Ordinal)) { $Removed.Add([string]$Entry.resourceId) }
+    }.GetNewClosure()
+}
+
 function Get-VLiteS8CleanupAllowance($Plan) {
     # Phase 2's limits.cleanupSeconds, in any form New-VLiteS8Plan admits (a positive finite int, long, decimal or
     # double); protocol section 9's 2 h otherwise.
@@ -470,103 +571,123 @@ function Get-VLiteS8CleanupAllowance($Plan) {
     return [long]$script:VLiteS8CleanupSeconds
 }
 
+function Invoke-VLiteS8Cleanup {
+    # Ruling 5: cleanup of a stopped run, phase 1's or phase 2's, from its files (module header). Returns what it did and
+    # throws its refusal. A cleanup past its allowance is recorded, never cut short: stopping one would leave billed
+    # resources. A rerun of a cleanup that stopped continues it; a rerun of the campaign takes a new run ID (ruling 13).
+    param($Plan, [string]$LedgerPath, [string]$BaselinePath, [scriptblock]$Transport, $Export, [string]$EvidenceDirectory,
+        [string]$ReceiptPath, [string[]]$AttestAbsent, [switch]$ProcessesStopped, [switch]$HandlesClosed,
+        [scriptblock]$Clock = { [DateTimeOffset]::UtcNow })
+    $started = & $Clock
+    $phase = Get-VLiteS8CleanupPhase $Plan
+    $missing = @(foreach ($pair in @(@('processesStopped', $ProcessesStopped.IsPresent), @('handlesClosed', $HandlesClosed.IsPresent))) {
+        if (-not $pair[1]) { $pair[0] }
+    })
+    if ($missing.Count) { Stop-VLiteS8Cleanup 'attestation' "$($missing -join ', '): each is given only once it is checked" }
+    $pins = Test-VLiteS8CleanupPinsSettled $Plan
+    if (-not $pins) { Stop-VLiteS8Cleanup 'pins' 'the plan has a reader, whose pins cleanup cannot settle; decision 32 plans none' }
+    if ($null -eq $Transport) { Stop-VLiteS8Cleanup 'transport' 'no Azure transport' }
+    $directory = Assert-VLiteS8CleanupDirectory $EvidenceDirectory
+    $ledgerFile = Assert-VLiteS8ExternalPath $LedgerPath 'ledger' -MustExist
+    # The bytes the local export keeps; processesStopped and handlesClosed mean nothing else writes the file, and cleanup
+    # only appends to it, so they stay a prefix of the ledger.
+    $ledgerBytes = [IO.File]::ReadAllBytes($ledgerFile)
+    $ledger = Read-VLiteS8Ledger $ledgerFile $Plan
+    $attested = Assert-VLiteS8CleanupAttestations $ledger $AttestAbsent
+    $baselineFile = Assert-VLiteS8ExternalPath $BaselinePath 'baseline' -MustExist
+    $baselineBytes = [IO.File]::ReadAllBytes($baselineFile)
+    $baseline = Read-VLiteS8BaselineFile $baselineFile $Plan
+    $receiptBytes = $null
+    if (-not [string]::IsNullOrEmpty($ReceiptPath)) {
+        if (-not [string]::Equals($phase, 'image', [StringComparison]::Ordinal)) { Stop-VLiteS8Cleanup 'receipt' 'phase 2 reads its receipt from its inputs' }
+        $receiptBytes = Read-VLiteS8CleanupReceipt $ReceiptPath $Plan $baselineBytes $ledger
+    }
+    if (Test-VLiteS8EvidenceExportRequired -Plan $Plan -Ledger $ledger -EvidenceDirectory $directory) {
+        if ($null -eq $Export) {
+            Stop-VLiteS8Cleanup 'export-missing' 'the run actor''s evidence grant read back, so s8-evidence may hold evidence: export it into the evidence folder first (Export-VLiteS8Evidence) and pass its result as -Export'
+        }
+        $exported = Test-VLiteS8ExportResult $Plan $Export $directory
+    } elseif ($null -ne $Export) {
+        Stop-VLiteS8Cleanup 'export-unexpected' 'nothing could have written s8-evidence, so the local export stands for it: -Export is passed only when Test-VLiteS8EvidenceExportRequired holds'
+    } else {
+        $exported = Get-VLiteS8LocalExport $phase $Plan $directory (Get-VLiteS8LocalExportFiles $ledgerBytes $baselineBytes $receiptBytes)
+    }
+    $persist = New-VLiteS8LedgerWriter $ledgerFile
+    $removed = [Collections.Generic.List[string]]::new()
+    $recorder = New-VLiteS8RemovalRecorder $persist $removed
+    $resolved = Resolve-VLiteS8CleanupLedger $Plan $ledger $Transport $persist $attested
+    $preconditions = [ordered]@{ planSha256 = $Plan.planSha256; evidenceExported = $true; evidenceManifestSha256 = $exported.manifestSha256
+        processesStopped = $ProcessesStopped.IsPresent; handlesClosed = $HandlesClosed.IsPresent; pinsSettled = $pins
+        operationsSettled = (Test-VLiteS8CleanupSettled $ledger) }
+    Remove-VLiteS8Run $Plan $ledger $baseline $Transport $preconditions $recorder
+    Assert-VLiteS8CleanupAbsences $ledger $Transport
+    $ended = & $Clock
+    # Whole seconds are reported; the allowance is compared with the exact time.
+    $elapsed = ($ended - $started).TotalSeconds
+    $allowance = Get-VLiteS8CleanupAllowance $Plan
+    return [ordered]@{ phase = $phase; runId = $Plan.runId; planSha256 = $Plan.planSha256; export = $exported
+        preconditions = $preconditions; resolved = $resolved; records = $ledger.Count; removed = $removed.ToArray()
+        allowanceSeconds = $allowance; elapsedSeconds = [long][Math]::Floor($elapsed); withinAllowance = ([double]$elapsed -le [double]$allowance) }
+}
+
+function Test-VLiteS8ImagePostflight {
+    # Phase 1's postflight after a phase-1-only stop (ruling 5): read-only, as -Mode Postflight, over phase 1's plan, its
+    # ledger and baseline, and the receipt when phase 1 wrote one. Returns Test-VLiteS8Postflight's counts and throws its
+    # refusal; -Counter counts the reads its read-only transport passes. Phase 1's plan names no run actor, and its ledger
+    # holds only the registry, which binds no principal, so Test-VLiteS8Postflight reads no principal's assignments; the
+    # baseline's zero role assignments at or under the group still hold.
+    param($Plan, [string]$LedgerPath, [string]$BaselinePath, [string]$ReceiptPath, [scriptblock]$Transport,
+        [hashtable]$Counter = @{ calls = 0 })
+    if (-not [string]::Equals((Get-VLiteS8CleanupPhase $Plan), 'image', [StringComparison]::Ordinal)) {
+        Stop-VLiteS8Cleanup 'plan' 'phase 1''s postflight takes phase 1''s plan; phase 2''s is -Mode Postflight'
+    }
+    if ($null -eq $Transport) { Stop-VLiteS8Cleanup 'transport' 'no Azure transport for phase 1''s postflight' }
+    $ledger = Read-VLiteS8Ledger $LedgerPath $Plan
+    $baselineFile = Assert-VLiteS8ExternalPath $BaselinePath 'baseline' -MustExist
+    $baselineBytes = [IO.File]::ReadAllBytes($baselineFile)
+    $baseline = Read-VLiteS8BaselineFile $baselineFile $Plan
+    if (-not [string]::IsNullOrEmpty($ReceiptPath)) { $null = Read-VLiteS8CleanupReceipt $ReceiptPath $Plan $baselineBytes $ledger }
+    return (Test-VLiteS8Postflight $Plan $baseline $ledger (New-VLiteS8ReadOnlyTransport $Transport $Counter))
+}
+
 function Resolve-VLiteS8CleanupTransport($Plan, [scriptblock]$Transport, [scriptblock]$Send) {
     # Exactly one of them: an injected transport, or an ARM sender the transport is built over from the plan's exact IDs.
     if ($null -ne $Transport -and $null -ne $Send) { Stop-VLiteS8Cleanup 'transport' 'both -Transport and -Send' }
     if ($null -ne $Send) { return (New-VLiteS8PlanTransport $Plan $Send) }
-    if ($null -eq $Transport) { Stop-VLiteS8Cleanup 'transport' 'no Azure transport' }
+    if ($null -eq $Transport) { Stop-VLiteS8Cleanup 'transport' 'neither -Transport nor -Send' }
     return $Transport
 }
 
 function Invoke-VLiteS8CleanupMode {
-    # -Mode Cleanup (rulings 5, 12 and 13): settles a stopped run, phase 1's or phase 2's, from its files (module header).
-    # Returns status S8_CLEANUP_DONE or S8_REFUSED, the ARM calls made, and what cleanup did as far as it got. A run past
-    # cleanup's allowance is recorded, never cut short: stopping a cleanup would leave billed resources. A rerun of a
-    # cleanup that stopped continues it; a rerun of the campaign takes a new run ID (ruling 13).
+    # Invoke-VLiteS8Cleanup over the inputs: status S8_CLEANUP_DONE with its result, or S8_REFUSED with the refusal and
+    # the plan's phase, run and hash when it got that far, and the ARM calls made.
     param($Inputs, [string]$InputRoot, [scriptblock]$Transport, [scriptblock]$Send, [string]$LedgerPath, [string]$BaselinePath,
-        [string]$EvidenceDirectory, [string]$ReceiptPath, [scriptblock]$Export, [string[]]$AttestAbsent,
-        [switch]$AttestProcessesStopped, [switch]$AttestHandlesClosed, [switch]$AttestPinsSettled,
-        [scriptblock]$Clock = { [DateTimeOffset]::UtcNow })
+        [string]$EvidenceDirectory, [string]$ReceiptPath, $Export, [string[]]$AttestAbsent, [switch]$ProcessesStopped,
+        [switch]$HandlesClosed, [scriptblock]$Clock = { [DateTimeOffset]::UtcNow })
     $counter = @{ calls = 0 }
-    $cleanup = [ordered]@{}
-    $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @(); cleanup = $cleanup }
-    $started = & $Clock
-    $plan = $null
+    $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @(); cleanup = [ordered]@{} }
     try {
-        $derived = Get-VLiteS8CleanupPlan $Inputs $InputRoot
-        $plan = $derived.plan
-        $cleanup.phase = $derived.phase
-        $cleanup.runId = $plan.runId
-        $cleanup.planSha256 = $plan.planSha256
-        $missing = @(foreach ($pair in @(@('processesStopped', $AttestProcessesStopped.IsPresent),
-            @('handlesClosed', $AttestHandlesClosed.IsPresent), @('pinsSettled', $AttestPinsSettled.IsPresent))) {
-            if (-not $pair[1]) { $pair[0] }
-        })
-        if ($missing.Count) { Stop-VLiteS8Cleanup 'attestation' "$($missing -join ', '): the operator attests each, after checking it" }
+        $plan = Get-VLiteS8CleanupPlan $Inputs $InputRoot
+        $result.cleanup = [ordered]@{ phase = (Get-VLiteS8CleanupPhase $plan); runId = $plan.runId; planSha256 = $plan.planSha256 }
         $base = Resolve-VLiteS8CleanupTransport $plan $Transport $Send
-        $directory = Assert-VLiteS8CleanupDirectory $EvidenceDirectory
-        $ledgerFile = Assert-VLiteS8ExternalPath $LedgerPath 'ledger' -MustExist
-        # The bytes the local export keeps; the processesStopped and handlesClosed attestations mean nothing else writes
-        # the file, and cleanup only appends to it, so they stay a prefix of the ledger.
-        $ledgerBytes = [IO.File]::ReadAllBytes($ledgerFile)
-        $ledger = Read-VLiteS8Ledger $ledgerFile $plan
-        $attested = Assert-VLiteS8CleanupAttestations $ledger $AttestAbsent
-        $baselineFile = Assert-VLiteS8ExternalPath $BaselinePath 'baseline' -MustExist
-        $baselineBytes = [IO.File]::ReadAllBytes($baselineFile)
-        $baseline = Read-VLiteS8BaselineFile $baselineFile $plan
-        $receiptBytes = $null
-        if (-not [string]::IsNullOrEmpty($ReceiptPath)) {
-            if (-not [string]::Equals($derived.phase, 'image', [StringComparison]::Ordinal)) {
-                Stop-VLiteS8Cleanup 'receipt' 'phase 2 reads its receipt from its inputs'
-            }
-            $receiptBytes = Read-VLiteS8CleanupReceipt $ReceiptPath $plan $baselineBytes $ledger
-        }
-        $files = Get-VLiteS8LocalExportFiles $ledgerBytes $baselineBytes $receiptBytes
-        $exported = Get-VLiteS8CleanupExport $derived.phase $plan $ledger $directory $files $Export
-        $cleanup.export = $exported
-        $counted = New-VLiteS8CountingTransport $base $counter
-        $persist = New-VLiteS8LedgerWriter $ledgerFile
-        $cleanup.resolved = Resolve-VLiteS8CleanupLedger $plan $ledger $counted $persist $attested
-        $pending = @($ledger | Where-Object { -not [string]::Equals([string]$_.result, 'Absent', [StringComparison]::Ordinal) }).Count
-        $preconditions = @{ planSha256 = $plan.planSha256; evidenceExported = $true; evidenceManifestSha256 = $exported.manifestSha256
-            processesStopped = $AttestProcessesStopped.IsPresent; handlesClosed = $AttestHandlesClosed.IsPresent
-            pinsSettled = $AttestPinsSettled.IsPresent; operationsSettled = (Test-VLiteS8CleanupSettled $ledger) }
-        Remove-VLiteS8Run $plan $ledger $baseline $counted $preconditions $persist
-        $cleanup.records = $ledger.Count
-        $cleanup.removed = $pending
+        $result.cleanup = Invoke-VLiteS8Cleanup -Plan $plan -LedgerPath $LedgerPath -BaselinePath $BaselinePath -Transport (New-VLiteS8CountingTransport $base $counter) `
+            -Export $Export -EvidenceDirectory $EvidenceDirectory -ReceiptPath $ReceiptPath -AttestAbsent $AttestAbsent `
+            -ProcessesStopped:$ProcessesStopped -HandlesClosed:$HandlesClosed -Clock $Clock
         $result.status = 'S8_CLEANUP_DONE'
     } catch { $result.reasons = @($_.Exception.Message) }
-    $ended = & $Clock
-    # Whole seconds are reported; the allowance is compared with the exact time.
-    $elapsed = ($ended - $started).TotalSeconds
-    $cleanup.allowanceSeconds = Get-VLiteS8CleanupAllowance $plan
-    $cleanup.elapsedSeconds = [long][Math]::Floor($elapsed)
-    $cleanup.withinAllowance = [double]$elapsed -le [double]$cleanup.allowanceSeconds
     $result.azureCalls = $counter.calls
     return $result
 }
 
 function Invoke-VLiteS8ImagePostflightMode($Inputs, [string]$InputRoot, [scriptblock]$Transport, [string]$LedgerPath,
     [string]$BaselinePath, [string]$ReceiptPath, [scriptblock]$Send) {
-    # Phase 1's postflight after a phase-1-only stop (ruling 5): read-only, as -Mode Postflight, over phase 1's plan, its
-    # ledger and baseline, and the receipt when phase 1 wrote one. Phase 1's plan names no run actor, and its ledger holds
-    # only the registry, which binds no principal, so Test-VLiteS8Postflight reads no principal's assignments; the
-    # baseline's zero role assignments at or under the group still hold.
+    # Test-VLiteS8ImagePostflight over phase 1's inputs, shaped as -Mode Postflight's result.
     $counter = @{ calls = 0 }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @() }
     try {
-        $derived = Get-VLiteS8CleanupPlan $Inputs $InputRoot
-        if (-not [string]::Equals($derived.phase, 'image', [StringComparison]::Ordinal)) {
-            Stop-VLiteS8Cleanup 'inputs' 'phase 1''s postflight takes s8-image-inputs; phase 2''s is -Mode Postflight'
-        }
-        $plan = $derived.plan
-        $base = Resolve-VLiteS8CleanupTransport $plan $Transport $Send
-        $ledger = Read-VLiteS8Ledger $LedgerPath $plan
-        $baselineFile = Assert-VLiteS8ExternalPath $BaselinePath 'baseline' -MustExist
-        $baselineBytes = [IO.File]::ReadAllBytes($baselineFile)
-        $baseline = Read-VLiteS8BaselineFile $baselineFile $plan
-        if (-not [string]::IsNullOrEmpty($ReceiptPath)) { $null = Read-VLiteS8CleanupReceipt $ReceiptPath $plan $baselineBytes $ledger }
-        $result.postflight = Test-VLiteS8Postflight $plan $baseline $ledger (New-VLiteS8ReadOnlyTransport $base $counter)
+        $plan = Get-VLiteS8CleanupPlan $Inputs $InputRoot
+        $result.postflight = Test-VLiteS8ImagePostflight -Plan $plan -LedgerPath $LedgerPath -BaselinePath $BaselinePath -ReceiptPath $ReceiptPath `
+            -Transport (Resolve-VLiteS8CleanupTransport $plan $Transport $Send) -Counter $counter
         $result.status = 'S8_POSTFLIGHT_CLEAN'
     } catch { $result.reasons = @($_.Exception.Message) }
     $result.azureCalls = $counter.calls

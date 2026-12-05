@@ -803,7 +803,7 @@ Code:
   - `prepare_transfer_once(store, expected, admits, step)` runs, in order:
     1. one read;
     2. `Mismatch` unless the epoch, revision and ETag all equal the expectation and the caller's `admits` accepts the observation;
-    3. one `AuthorityStore::prepare_transfer`;
+    3. one `AuthorityStore::prepare_transfer` (since `143e3c3f`, `prepare_transfer_proven`: decision 3, as ruled below);
     4. one readback, which must equal the CAS's result.
   - Nothing is retried. `step` reports the observation, the CAS and the readback as each happens.
   - `command` is the CLI verb.
@@ -838,18 +838,18 @@ vlite-server authority prepare-transfer --target-file <json> [--shared-key-file 
 - Refusals, as `{"error":"<code>: …"}` on stderr:
   - `authority_read` (exit 1): the record could not be read. Nothing was sent.
   - `authority_mismatch` (exit 1): the record is not the expected one. Nothing was sent; the message carries the observation.
-  - `authority_cas` (exit 1): the CAS was refused definitely (`Lost`, `Invalid` or `Unavailable`). The message carries the readback.
+  - `authority_cas` (exit 1): the CAS was refused definitely (`Lost`, `Invalid` or `Unavailable`). The message carries the readback. Since `143e3c3f`, `Lost` means the store refused the write; an unknown outcome is never `Lost`.
   - `readback_changed` (exit 1): the CAS applied and a different record was read back.
-  - `transfer_unresolved` (exit 4): the outcome is unknown. Either the CAS's answer was lost and its own readback failed (`Unresolved`), or the CAS applied and the readback that would confirm it failed. Never retried.
+  - `transfer_unresolved` (exit 4): the outcome is unknown. Either the CAS's answer was lost and its own record was not read back (`Unresolved`: its readback failed, or, since `143e3c3f`, it read back another record), or the CAS applied and the readback that would confirm it failed. Never retried.
 
-Agent decisions, for confirmation:
+Agent decisions, for confirmation. The coordinator confirmed 1, 2, 4, 5 and 6 and ruled 3 and 7 (see "S7 bootstrap: decisions 3 and 7, as ruled" below):
 1. Exit 4 means `transfer_unresolved`. Exit 3 is cloud-restore's `CLEANUP_FAILED_EXIT`; 4 was unused.
 2. The unknown outcomes are only a CAS `Unresolved` and a confirmed CAS whose readback failed. The ruling names both ("answer or readback lost"). The control still reports the second as `authority_readback`, unchanged.
-3. A known gap, unchanged. `AuthorityStore::prepare_transfer` maps an `Unknown` put whose readback differs to `Lost`, although the request may still land. Review `69104bc4` F4 fixed this only for `transfer_exact`. The control and the CLI share the CAS, so both inherit it. Only a rival writing in between makes it observable, and R02 runs without one.
+3. A known gap, unchanged. `AuthorityStore::prepare_transfer` maps an `Unknown` put whose readback differs to `Lost`, although the request may still land. Review `69104bc4` F4 fixed this only for `transfer_exact`. The control and the CLI share the CAS, so both inherit it. Only a rival writing in between makes it observable, and R02 runs without one. Ruled: fixed in the shared CAS (`143e3c3f`).
 4. `etag` is printed by `init` and `show` in every build, so legacy output gains one key; the record's bytes are unchanged. The S8 parser now requires it.
 5. The binary's top-level usage line still lists `init|show|seed-publish` in every build. The verb is a test tool, not an operator verb, and only the `authority` usage of a barrier build names it. `python tests/api_reference.py` does not inventory `vlite-server` verbs, so there is no `api.html` row.
 6. A new Azurite target, rather than a case in `ha_disposable_writer_azurite` (S7-owned, with its own registered-test list) or in `writer_authority_azurite` (built without barriers).
-7. The control's own site checks had no control test before this change, and still have none: mutant M8 survives. `control_tests.rs` is pool-owned, so the test is offered below for its owner. It was run only in a scratch copy.
+7. The control's own site checks had no control test before this change, and still have none: mutant M8 survives. `control_tests.rs` is pool-owned, so the test is offered below for its owner. It was run only in a scratch copy. Ruled: added under a test-only exception to the pool's ownership (`143e3c3f`).
 
 Red (Windows, `server ha-fault-barriers`, the new tests written before the wiring):
 - First red: `5 passed; 7 failed`.
@@ -898,7 +898,7 @@ Green (tests in `writer_authority::tests` unless noted):
 - `s8-disposable-writer-evidence.test.ps1`: 173 checks passed.
 - `python tests/ci_workflows.py`: 72 tests OK.
 
-Offered to the owner of `control_tests.rs` (verified in a scratch copy only; see the validation below):
+Offered to the owner of `control_tests.rs` (verified in a scratch copy only; see the validation below). Added verbatim, apart from rustfmt's line breaks, in `143e3c3f` under the coordinator's test-only exception:
 
 ```rust
 /// The control's own site checks (its `admits`): an expectation for another
@@ -962,7 +962,7 @@ Mutants: single edits in a source copy outside the checkout (`Q:\Temp`), on Wind
 | M5 | an unknown outcome exits 1 like a refusal | killed by `prepare_transfer::authority_prepare_transfer_exits_4_on_an_unknown_outcome_and_never_retries` |
 | M6 | the result pretty-printed over many lines | killed by `prepare_transfer::authority_prepare_transfer_prints_one_line_of_one_cas_and_a_rerun_is_stale` |
 | M7 | `show` and `init` no longer print the observed ETag | killed by six tests, among them `authority_init_writes_the_requested_profile_and_show_names_it` and `a_seed_published_and_transferred_by_the_commands_is_restored_and_claimed` |
-| M8 | the control's site checks dropped (its `admits` always true) | survives the branch's tests, as expected (no control test). Killed in a scratch copy by the offered control test (Linux: `3 passed; 1 failed`, `prepare_transfer_refuses_a_site_mismatch_before_any_write`); the same copy passes 4 of 4 without the mutant. |
+| M8 | the control's site checks dropped (its `admits` always true) | survived the branch's tests at first (no control test). Killed in a scratch copy by the offered control test (Linux: `3 passed; 1 failed`, `prepare_transfer_refuses_a_site_mismatch_before_any_write`); the same copy passes 4 of 4 without the mutant. Since `143e3c3f`, killed on the branch by that test (see "decisions 3 and 7, as ruled"). |
 | M9a | an unknown CAS outcome reported as an ordinary CAS refusal | killed by `authority_prepare_transfer_reports_an_unknown_outcome_without_retrying` |
 | M9b | a lost readback after an applied CAS reported as a refusal, not unresolved | killed by the same test |
 | M10a | epoch 0 accepted | killed by `authority_prepare_transfer_refuses_its_arguments_before_the_store` |
@@ -971,7 +971,7 @@ Mutants: single edits in a source copy outside the checkout (`Q:\Temp`), on Wind
 | M10d | an ETag with a control character accepted | killed by the same test |
 | M10e | an ETag longer than 256 characters accepted | killed by the same test |
 
-Totals: 22 single edits in 23 runs (M2a ran in the lib lane and through the binary). Every edit but M8 is killed. M8 survives until its owner applies the offered control test.
+Totals: 22 single edits in 23 runs (M2a ran in the lib lane and through the binary). Every edit but M8 is killed. M8 survives until its owner applies the offered control test. Since `143e3c3f` it is killed too.
 
 ## Validation (S7 bootstrap, `32ba1249` plus the adapter)
 
@@ -992,6 +992,95 @@ Totals: 22 single edits in 23 runs (M2a ran in the lib lane and through the bina
 - `python tests/api_reference.py`: OK, 952 public API items, unchanged.
 - `python tests/graph_build_boundary.py`: OK, 10 tests.
 - HA moved to `43222806` during this work (batch 27: C1′ and C1″, B2 `ab4af157`, the D7 control-test deflake, E3′, S8 F1 and the S5, E1, S7a and CI child merges). It is merged at the start of C2, not into this push.
+
+## S7 bootstrap: decisions 3 and 7, as ruled (`143e3c3f`)
+
+The coordinator's answer to agent decisions 1–7 was sent with the adapter's acceptance into batch 29, but reached S2 only on 2026-12-04, as a replay. It confirmed 1, 2, 4, 5 and 6, and ruled:
+- **3.** Fix the known gap in the shared `prepare_transfer_once`, so the CLI and the S2d control both get it, with a red-first test and a mutant.
+  - The ruling's rule: "an Unknown put whose readback differs is Lost only if the readback proves your write never applied, i.e. the readback still equals the expected-before revision/ETag. Otherwise it is transfer_unresolved (exit 4)."
+  - Its reason: "Misclassifying an applied-then-overwritten write as Lost is an evidence error."
+- **7.** M8: add the offered site-mismatch test to the control's test file, a test-only exception to the file's pool ownership.
+
+**Agent decision, confirmed by the coordinator on `7a84ffba`.** The ruling's "i.e." inverts review 69104bc4 F4 (`f1ded332`, which fixed `transfer_exact`): a readback unchanged from the expected-before version is `Unresolved`, because the request may yet land.
+- So neither readback proves that the write never applied:
+  - unchanged, the request may yet land (F4);
+  - changed, the write may have applied first and been overwritten (the ruling).
+- The shared CAS therefore settles an unknown outcome only on its own record read back. Anything else is `Unresolved`, and only a definite refusal (a conflict) is `Lost`.
+- A record at the expected epoch under another ETag would prove `Lost` only if every writer kept epochs monotonic. The CAS does not rely on that.
+
+Code:
+- `src/server/authority.rs`:
+  - `prepare_transfer`'s body becomes the private `transfer(.., unknown)`. It answers an unknown outcome not read back as its own record with `unknown`.
+  - `prepare_transfer` passes `Lost`, so every other caller is unchanged. `fencing_fault_tests` and `authority::tests` pin it (PU4).
+  - The new `prepare_transfer_proven` passes `Unresolved`. Like its only caller, it exists only in test and `ha-fault-barriers` builds.
+- `src/server/writer_authority/bootstrap.rs`: `prepare_transfer_once` calls `prepare_transfer_proven`.
+  - The CLI reports the new `Refused::Cas(Unresolved, readback)` as `transfer_unresolved` (exit 4).
+  - The control journals `transfer_cas` as `{"ok":false,"error":"Unresolved"}` and answers with its own code, `authority_cas`, unchanged.
+- Tests:
+  - `writer_authority::tests::authority_prepare_transfer_settles_an_unknown_cas_only_on_its_own_record`, three cases with one write each:
+    - sent and not applied: the record is unchanged;
+    - applied, then a rival's transfer before the readback: E=3;
+    - not applied, while a rival's barrier rewrote the expected record: E=1 under a new ETag.
+  - `barrier::control_tests::prepare_transfer_refuses_a_site_mismatch_before_any_write`, the test offered above.
+
+Red (Windows, `server`): all three cases read `authority_cas: Lost`, each after one write, with the expected end state:
+`left: [("unchanged", "authority_cas: Lost", 1, 1, true), ("overwritten", "authority_cas: Lost", 1, 3, false), ("rewritten", "authority_cas: Lost", 1, 1, false)]`.
+The site-mismatch test passes on the unmutated control. It is M8's killer, so its red is M8 below.
+
+Green and validation:
+- `cargo fmt --all -- --check`: clean.
+- Windows, `server`: 47 passed over the five selectors (the prepare-transfer and shared-CAS tests, the control's `prepare_transfer` tests, `authority::tests` and `fencing_fault_tests`).
+- Linux, on `f4cb0b81`, the fix merged with HA `ed42d3b7`:
+  - the same selectors: 47 passed under `server`, and 47 under `server,ha-fault-barriers`;
+  - `tests/server_cli.rs -- authority`: 5 passed with `ha-fault-barriers` and 3 with `server` alone, as before;
+  - `cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings`: exit 0;
+  - `cargo test --locked --features server --lib --no-fail-fast`: 4371 passed, 0 failed, 17 ignored;
+  - `cargo +1.89.0 check --locked --workspace --all-targets --all-features` (MSRV): exit 0.
+- `python tests/api_reference.py`: OK, 952 public API items, unchanged. `python tests/graph_build_boundary.py`: OK, 10 tests.
+- Not rerun: the Azurite targets (`authority_bootstrap_azurite`, `writer_authority_azurite`). The change alters only an unknown CAS outcome, which their real-store runs never produce.
+
+Mutants: single edits in a copy outside the checkout (`Q:\Temp`), on Windows, `server`.
+- The selectors are the prepare-transfer and shared-CAS tests, the control's `prepare_transfer` tests, `authority::tests` and `fencing_fault_tests`.
+- Pristine: 47 passed. Eight edits, all killed.
+
+| ID | Single edit | Killed by |
+|---|---|---|
+| PU1 | the shared CAS calls the legacy `prepare_transfer` | `authority_prepare_transfer_settles_an_unknown_cas_only_on_its_own_record` |
+| PU2 | `prepare_transfer_proven` passes `Lost` | the same test |
+| PU3 | a definite conflict is answered like an unknown outcome | `authority_prepare_transfer_reports_a_lost_cas_and_a_changed_readback_once` (`authority_cas: Lost` expected) |
+| PU4 | the legacy `prepare_transfer` passes `Unresolved`, which changes every other caller | `authority::tests::authority_create_and_transfer_unknown_outcomes`, `fencing_fault_unknown_transfer_requires_exact_readback`, `fencing_fault_unknown_updates_reject_semantically_equal_nonexact_readback` |
+| PU5 | an unknown outcome read back as its own record is `Unresolved` | `authority_create_and_transfer_unknown_outcomes`, `fencing_fault_unknown_transfer_requires_exact_readback`, `control_tests::prepare_transfer_uses_real_cas_and_records_readback` |
+| M8 | the control's `admits` always true | `control_tests::prepare_transfer_refuses_a_site_mismatch_before_any_write` |
+| M8a | the control's epoch check dropped | the same test (its `epoch` case) |
+| M8b | the control's tenant check dropped | the same test (its `tenant` case) |
+
+Offered at `7a84ffba`, then made as authorized (`50331813`): the control answered a CAS `Unresolved` with `authority_cas`, its existing code (`control.rs:628`).
+- So the S7 harness ledgered it as "refused" (`definite`, `tests/support/ha_disposable_writer/control.rs:446-450` and `1164-1171`). It already did so for the store's own `Unresolved`, a failed readback.
+- Mapping `Refused::Cas(AuthorityError::Unresolved, _)` to `transfer_unresolved` makes the harness ledger "unresolved".
+
+### The control's unresolved arm (coordinator ruling on `7a84ffba`, `50331813`)
+
+The coordinator confirmed the agent decision above ("the shared CAS settles an unknown outcome only when the readback is its own record"). It also authorized this change to `control.rs`, which is pool-owned: `Refused::Cas(AuthorityError::Unresolved, _)` becomes `transfer_unresolved`, with `fail_run()` like the timeout path, "so an unresolved outcome is never ledgered as a definite refusal".
+- `control.rs`: that arm calls `fail_run()` (the owned barriers are disarmed and the gate closes) and answers `transfer_unresolved` ("CAS outcome unknown; it may still apply and is never retried").
+  - Every other refusal keeps its code.
+  - A lost readback after an applied CAS stays `authority_readback` (decision 2).
+- `control_tests.rs`: `transfer_unknown_cas_is_unresolved_and_disarms_owned_barriers_without_drop`. It uses the timeout test's helpers:
+  - a writer parked at an owned barrier is released;
+  - later `arm`, `release` and `disarm` answer `not_started`;
+  - in a child process, the journal has exactly one disarm, before `transfer_unresolved` is reported.
+  - The CAS is sent and not applied (`Fault::Before`), so the record is unchanged after it.
+- Red (Windows, `server`): the child answered `ERR authority_cas "Unresolved"`.
+- Green (Windows, `server`): 68 passed over `writer_authority::barrier`, the prepare-transfer and shared-CAS tests, `authority::tests` and `fencing_fault_tests`.
+- Mutants: single edits outside the checkout; Windows, `server`, selector `writer_authority::barrier`; pristine 25 passed. Three edits, all killed:
+  - CU1, the arm removed, so an unknown CAS is `authority_cas` again: the new test (the child answers `ERR authority_cas "Unresolved"`).
+  - CU2, the arm without `fail_run()`: the new test ("failure left its writer parked").
+  - CU3, every CAS refusal answered `transfer_unresolved`: `prepare_transfer_reports_cas_loss_and_changed_readback_without_retry`, where a definite loss stays `authority_cas`.
+- Linux (WSL Ubuntu, stable 1.99.1) on `50331813` (HA `6c311456` merged):
+  - `server`: 68 passed, 0 failed over the same selectors;
+  - `server,ha-fault-barriers`: 70 passed, 0 failed over them;
+  - the full lib, `server`: 4391 passed, 0 failed, 17 ignored;
+  - `cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+  - `cargo +1.89.0 check --locked --workspace --all-targets --all-features` (MSRV): clean.
 
 ## Slice C2: the split (coordinator ruling, 2026-12-02)
 
