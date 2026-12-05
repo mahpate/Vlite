@@ -12,23 +12,43 @@
 //!   (`text/plain`), and 1 MiB for the W2 result and the raw run and job
 //!   objects (decision 41, W2).
 //!
-//! The reader is the same at both of G's call points. Until it is wired, it
-//! refuses `qualification_missing`, naming its input.
+//! The reader is wired identically at both of G's call points. P3's
+//! refusals and the evidence reader's errors pass through unchanged.
 
-use super::{TrustedInvocation, unauthentic};
+use super::TrustedInvocation;
 use crate::server::{
     ApiError,
     failover::operations::phase_two::lifecycle::suffix::qualification::{
         CampaignBinding, S7Evidence,
     },
+    tenant_provisioning::d9_readers::s7::{S7Expectation, verify_s7_result},
 };
 
 /// G's `verify_s7(binding, s7)`: P3's `verify_s7_result` under the
 /// compiled W1b.
 pub(super) fn verify_s7(
-    _: &TrustedInvocation,
-    _: &CampaignBinding,
-    _: &S7Evidence,
+    invocation: &TrustedInvocation,
+    binding: &CampaignBinding,
+    s7: &S7Evidence,
 ) -> Result<(), ApiError> {
-    Err(unauthentic("immutable S7 CI provenance"))
+    let policy = super::acceptor_policy()?;
+    let required: Vec<_> = policy
+        .s7
+        .required_cases
+        .iter()
+        .map(|case| (case.target.as_str(), case.case.as_str()))
+        .collect();
+    let expected = S7Expectation {
+        repository: &policy.repository,
+        workflow_path: &policy.s7.workflow_path,
+        job_name: &policy.s7.job_name,
+        required: &required,
+    };
+    verify_s7_result(binding, s7, &expected, &|artifact, max| {
+        invocation.read_evidence(artifact, max)
+    })
 }
+
+#[cfg(test)]
+#[path = "trusted_invocation_live_s7_tests.rs"]
+mod tests;
