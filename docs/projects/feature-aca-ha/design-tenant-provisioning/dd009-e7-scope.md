@@ -203,6 +203,7 @@ fn verify(acceptance: &D9Acceptance, invocation: &Invocation<'_>, c4: &VerifiedC
 - Every function refuses `qualification_missing`.
 - Frozen: the wire, the opaque `VerifiedSuffixQualification` and its `measurement_profile()` (the verified capacity file's `measurement_profile_id`, which lane I binds into E5's `IdentityContext`), and the four functions' names, inputs and results.
 - Provisional: `LiveBindings`, which G finalizes and lane I implements.
+- **Amended 2026-12-04 (CR-I8-3, coordinator ruling):** `VerifiedSuffixQualification::for_test(measurement_profile)` exists only under `#[cfg(test)]`, never behind a feature, with `pub(in crate::server)` visibility, for lane I's composition tests. It mirrors `VerifiedCampaignC4::for_test` (`dd009-e7-g.md`). Production constructs one only through `verify`, and at least one composition test still goes through G's real `verify` and refuses (section 13).
 
 **I** (`reservation_context.rs`, a phase-two child; `suffix_context.rs`; `production.rs`):
 
@@ -214,13 +215,15 @@ impl Operations {
     fn suffix_context(&self, intent: &Intent, landed: &TransferLanded, reservation: &SuffixReservation,
         qualification: &VerifiedSuffixQualification) -> Result<IdentityContext, ApiError>;
 }
-pub(super) struct QualifiedSuffixRunner;          // new(VerifiedSuffixQualification); impl transfer::SuffixRunner
+pub(super) struct QualifiedSuffixRunner;          // new(qualification, claim, invocation, intent, control); impl transfer::SuffixRunner
 pub(super) struct ProductionPorts;                // impl SuffixPorts, one adapter per port above
 fn run(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded, context: &IdentityContext,
     qualification: &VerifiedSuffixQualification) -> Result<SuffixResult, ApiError>;
 ```
 
-Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives in `suffix_context.rs`, so `transfer::SuffixRunner` stays `pub(super)` and `transfer.rs` is untouched.
+Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives in `suffix_context.rs`, so `transfer::SuffixRunner` stays `pub(super)`.
+- **Amended (item 8: amendment 3 note 4, section 11; the composition slice, section 13):** `QualifiedSuffixRunner::new(qualification, claim, invocation, intent, control)` replaces `new(VerifiedSuffixQualification)`. The runner keeps the invocation G verified, claims the stage B's C4 verified, and works on the control target that invocation was connected with.
+- `transfer.rs` is no longer untouched: `SuffixRunner` gains `staged()` (section 11); `run` takes T and the grant shared (`&Arc<TransferLanded>`, `&Arc<SuffixOwned>`); and `resumable` refuses with a staged runner's `ready()` refusal (section 13).
 
 ## 4. D9 and C4 (rulings 5 and 6, as decision 35 amends them)
 
@@ -244,6 +247,15 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - If G refuses after a staged C4, the record stays. A retry with the same stage adopts it, and a different stage refuses (AB3).
     - After the staged claim, B's per-call `SuffixLive` verification adopts the record by exact readback.
     - `work`'s order is: `TrustedInvocation::connect`; B's staged C4; G's `verify`; the staged non-adopting claim with its fence pre-check; `claimed`; the runner. Every refusal before the claim leaves the previous suffix owner unfenced.
+      - **Amended 2026-12-04** (ruling (a) on S3's B4 review F1, and the slices 3-4 review's finding 1, both in section 13). The order is now:
+        1. `TrustedInvocation::connect`;
+        2. the held-transfer checks, so a run that cannot act consumes no C4 invocation;
+        3. B's staged C4;
+        4. the stage check: the stage B verified must be this run's (`stage_claim`);
+        5. G's `verify`;
+        6. the staged non-adopting claim, which also refuses a cancelled transfer (ruling (b));
+        7. `claimed`, in the runner's `run`;
+        8. the runner.
     - Until lane B round 4 lands, the staged-C4 step refuses in production.
 - (d) Any other domain refuses, so general production stays `qualification_missing` and its gates stay NOT PASSED.
 
@@ -864,6 +876,48 @@ Two rows were strengthened during the campaign; the first-round logs are kept as
 
 **Residual, NOT RUN.** Connecting to a live authority is not exercised offline, as for section 8. No Azure call was made.
 
+**Review follow-up (the coordinator's review of `c05e92c6`: ACCEPT WITH FINDINGS, 2026-12-04).** The review found one Medium and four Lows:
+- Medium: test 3 didn't pin the resolution after the verb's own read of the claim. A re-read of the same claim there, or the resolution moved above the read, survived.
+- Low 1: step 5's own read was never faulted, so `stage_changed` and `stage_unreadable` could be swapped undetected.
+- Low 2: `transfer_not_landed` was never reached by a test.
+- Low 3: an ended transfer still got a line.
+- Low 4: an operation that is not a transfer got 503 `operation_state_invalid`.
+
+Lows 3 and 4 were behaviour. `transfer::suffix_stage` now reads two things before step 1:
+- the operation's payload: anything but a transfer is 422 `not_a_transfer`. This is a new `transfer::not_a_transfer`, which the staged `work` run's `suffix_context::staged_transfer` (section 13) now uses too, so there is one derivation;
+- the transfer's terminal record: an ended transfer is 409 `operation_terminal` (`super::ended`), even though its T landed and its reservation still resolves.
+
+`not_a_transfer` comes only from the command line, so `tests/admin_tools.test.cjs` lists it in `NOT_FROM_PANEL_ROUTES`. The fixes for the Medium and Lows 1-2 are test-only.
+
+**Tests** (new, in `server::tenant_provisioning::campaign_binding`). The helper `before_the_verbs_read` arms a change to run just before the verb's own read of the claim. That read is the claim's second Get, after the first resolution's and before the second's. The helper uses two nested one-shot `Memory::hook`s.
+
+| Test | Pins |
+|---|---|
+| `e7_transfer_stage_refuses_a_reservation_superseded_before_its_read` | A newer-generation claim `{dir}{gen+1:020}.json`, written just before the verb's own read, is 409 `transfer_refused`. Only the resolution after that read can see it. Nothing is printed |
+| `e7_transfer_stage_tells_a_vanished_claim_from_an_unreadable_one` | A fault on the verb's own read is 503 `transfer_indeterminate` ("could not be read now; nothing was printed; retry"). A claim removed just before that read is 409 `transfer_refused` ("vanished or changed while it was read"). The messages are the verb's own, not a resolution's. Nothing is printed |
+| `e7_transfer_stage_refuses_a_non_transfer_an_unlanded_transfer_and_an_ended_one` | A set-readers operation is 422 `not_a_transfer`. A second accepted transfer whose T never ran is 409 `transfer_not_landed`. The landed transfer with its terminal record written is 409 `operation_terminal`. Nothing is printed |
+
+**Red** (`tsf-red.txt`; selector `server::tenant_provisioning::campaign_binding`: 13 passed, 1 failed). The third test failed by assertion. The left side was `[(503, "operation_state_invalid"), (409, "transfer_not_landed"), None]`, so the ended transfer printed a line. The first two tests pin existing behaviour, and the "Old tests" column below shows their value.
+
+**Mutants** (`mutations-tsf.ps1` and `mutations-tsf2.ps1` over `mutate2.ps1` in the S5 session files). Each is one exact replacement in `transfer.rs`, restored and hash-checked after its run. The selector is `server::tenant_provisioning`, after a genuine baseline (972 passed, 0 failed, 1 ignored). The "Old tests" column runs the same selector with the three new tests skipped.
+
+| Id | Patch | Old tests | All tests: killed by |
+|---|---|---|---|
+| TSF-M1 | the post-read `resolve()?;` becomes `let _ = ops.store.get(reservation.reservation_id(), MAX_STAGE_CLAIM);` | not run | superseded, and the old `resolves_the_reservation_again_after_reading_its_claim` (the read's fault is discarded, so a line is printed) |
+| TSF-M1b | the post-read `resolve()?;` becomes a re-read of the same claim, mapped to `stage_unreadable()`: the review's surviving mutant | survived (969 passed) | superseded alone |
+| TSF-M2 | the post-read resolution moved above the verb's read | survived (969 passed) | superseded, and vanished/unreadable |
+| TSF-M3 | `stage_changed` and `stage_unreadable` swapped in the verb's read | survived (969 passed) | vanished/unreadable |
+| TSF-M4 | `ok_or_else(not_landed)` becomes `ok_or_else(stage_changed)` | survived (969 passed) | non-transfer/unlanded/ended |
+| TSF-M5 | the terminal check deleted | the red | non-transfer/unlanded/ended |
+| TSF-M6 | `not_a_transfer()` becomes `state_invalid()`, the pre-change 503 | the red | non-transfer/unlanded/ended |
+
+**Validation**, on `6f07327b` (the composition, this follow-up, HA `291888f4` (batch 55) and PA's cherry-pick), with rustfmt's wrap of the new helper's signature:
+- `cargo fmt --all -- --check`: clean after that wrap;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4086 passed, 0 failed, 13 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed, and `node --test tests/admin_tools.test.cjs` passes;
+- cr-s4-1's `--exact` lists: 19 passed in the lib and 2 in `server_reader_apply_cli`.
+
 ## 10. Lane I: the trusted invocation's `connect`, and the staged claim (item 8)
 
 **`TrustedInvocation::connect`** (P0, P1) replaces item 0's refusal. Amendment 3, note 3: `InvocationFiles` gains `evidence_key`, from `--evidence-shared-key-file`, which P3's `work` line already names. In this order:
@@ -946,6 +1000,7 @@ All 13 guard mutants and the 3 reds are killed in their final round.
 **Residuals:**
 - `connect`'s success path now runs offline, through the connector seam over fake stores. NOT RUN: `azure::connect` itself against a live store, Azurite or the S8 campaign. No Azure call was made.
 - The operations scope is resolved from `--target-file`'s bytes as `connect` reads them, while the CLI connected `ops` from its own read of that file. A file replaced between the two reads could name another container than `ops`'s store. P1 pins the store (`Arc::ptr_eq`) and root, but the scope's container is not re-derived from `ops`. The campaign-binding verb has the same property (amendment 2).
+  - **Resolved for the staged run in section 13** (the slices 3-4 review's finding 4): `connect` now connects the control target itself, from its one read, and a staged run works on that store. The campaign-binding verb keeps the property.
 
 
 ## 11. Lane I: `work`'s staged suffix run (item 8, P3)
@@ -1024,6 +1079,7 @@ All 13 guard mutants and the 3 reds are killed in their final round.
 
 **Residuals:**
 - **Pending:** lane B round 4's `C4Expected::StagedSuffix` (CR-I8-1, ruled in `b533e49f`), and G's live readers (section 12). Until both are composed, the staged run refuses after connecting.
+  - **Update (section 13):** B round 4's staged C4 is now composed. G's live readers remain: the D9 ports, pool plan `454b9b8f`.
 - **NOT RUN offline:** the mapping of `--target-file` to the invocation's control target. Every offline invocation refuses at the binding parse, before the control target's bytes are compared with anything. Live, P1 pins the operations pair to `ops`'s store and root.
 - **A malformed `--operation` with the suffix flags** is refused after the connect, which reads the authority record, rather than before any store request, as `work_with` refuses it without them.
 - **The audit event** still names the work's own attempt. The suffix claim's attempt is the stage's, which the journal records and `transfer-stage` printed.
@@ -1059,7 +1115,7 @@ All 13 guard mutants and the 3 reds are killed in their final round.
 | `verify_s7` | immutable S7 CI provenance |
 | `verify_wp_b1` | WP-B1's verification of the candidate's seed-origin chain |
 
-So G's `verify` over an invocation refuses at its first `authorize` call, right after the clock and the binding. No invocation qualifies a suffix, and a staged `work` run (section 11) still refuses before any claim.
+So G's `verify` over an invocation never reaches `authorize`. It refuses at `acceptance_provenance` (`qualification.rs:680`), the first reader it calls that has no authentic input; it calls `authorize` only later, in `check_candidate`. A staged run with no published acceptance refuses earlier, at the acceptance read-back (section 13). Authorize-first is `publish_acceptance`'s order, not `verify`'s. (Corrected by the slices 3-4 review's finding 3: this sentence first said `verify` refused at its first `authorize` call.) No invocation qualifies a suffix, and a staged `work` run (section 11) still refuses before any claim.
 
 **Tests** (in `server::tenant_provisioning::trusted_invocation::tests`; selector `cargo test --locked --features server --lib -- server::tenant_provisioning::trusted_invocation::tests`, 16 tests, 4 of them new). They run over the `Live` fixture's in-memory pairs, through the trait:
 - `item8_g_reads_the_invocations_clock_binding_and_operations_pair`: the clock is the invocation's (`NOW`), the binding is the live binding, and the operations reader is `ops`'s own store (pointer identity) with the binding's operations root, `{OPERATIONS}/`.
@@ -1105,5 +1161,170 @@ So G's `verify` over an invocation refuses at its first `authorize` call, right 
 
 **Residuals:**
 - `artifact` cannot observe an object's media type or publisher through `ObjectStore`. Amendment 3's revision, digest and length checks are the whole check.
-- `verify_wp_b1` could run WP-B1's verifier over the authority pair, as the campaign-binding verb does. It is deferred because production refuses at `authorize` before reaching it.
+- `verify_wp_b1` could run WP-B1's verifier over the authority pair, as the campaign-binding verb does. It is deferred because production refuses at `acceptance_provenance` (or, with no acceptance, at the read-back) before reaching it.
 - `runtime` could hash the executing binary, but the admitted image digest has no trusted in-process source.
+
+
+## 13. Lane I: the composition slice (item 8): a staged run, qualified in CR-I8-1's order
+
+This slice composes `work`'s staged suffix run (section 11) with B's staged C4 (lane B round 4, `4e3602f4`, CR-I8-1) and G (section 12). It folds in:
+- the coordinator's rulings (a) and (b) on S3's B4 review F1;
+- the slices 3-4 review (ACCEPT WITH FINDINGS): finding 1 (the runner could not carry CR-I8-1's order), finding 2 (no test pinned the qualified runner's staged claim), finding 3 (section 12's sentence on where `verify` refuses) and finding 4 (G's root of trust, ruled a must-fix);
+- CR-I8-3, approved with conditions, and the coordinator's choices 1-3 with its sequencing condition.
+
+**What a staged `work` runs, in order.** `StagedSuffix::runner` decides the runner before `work_with` sweeps, claims or writes anything (ruling 5(c), as CR-I8-1 amends it; section 4(c)):
+1. **Connect** (`TrustedInvocation::connect`, which returns `(Control, TrustedInvocation)` and only reads). It reads `--target-file` once, among the invocation's files, and connects from those bytes, in order:
+   - the control target's coordination store, with `--shared-key-file` alone, never an ambient key;
+   - the authority target, its archive and the evidence target (section 10).
+
+   `Control` names the control state (`--object`) and the operation records (`Deployments::names`) in that store. The invocation's operations pair is the same store at the binding's operations scope, so G reads its acceptance from the store `work` runs on (finding 4).
+2. **The held transfer** (`staged_transfer`, ruling (a)). It writes nothing, and a run that cannot act consumes no C4 invocation. The operation `work` names must be:
+   - a transfer, else 422 `not_a_transfer`;
+   - of the campaign binding's tenant, else 409 `invocation_binding_mismatch`;
+   - not ended (no terminal record), else 409 `operation_terminal`;
+   - still its tenant's slot: `Reserved`, `Kind::Transfer`, the same operation and request digest, at the target's L. Else 409 `operation_terminal`, which also covers no slot;
+   - without a cancellation request, else 409 `operation_cancelled`. The attempt settling the cancellation keeps its grant.
+3. **B's C4 for the stage** (`verify_stage`: `verify_campaign_c4` over the invocation's evidence pair, with `C4Expected::StagedSuffix { invocation, intent, attempt_id, fence }`). Its create-only consumption record is the only pre-claim write. B's refusals (`c4_refused`) are:
+   - Pending `Unreadable`: 503 `cloud_store_unavailable`;
+   - any other Pending, Refused or Unsupported: 409 `qualification_missing`, naming B's outcome.
+
+   Each message ends "nothing was claimed".
+4. **The stage check** (`stage_claim`, finding 1). The stage B verified must be `C4Stage::SuffixLive`, of the intent's operation, at the flags' attempt and fence. Else 409 `qualification_missing` ("B's C4 verified another stage than the one this run claims"), before G. The runner's claim is derived from that stage.
+5. **G.** `read_acceptance` from the invocation's operations pair (`LiveBindings::operations_store`), then `verify` of it with B's verified C4 and the invocation's live readers. In production G refuses: at the read-back while no acceptance is published, and otherwise at `acceptance_provenance` (section 12).
+6. **The runner:** `QualifiedSuffixRunner::new(qualification, claim, invocation, intent, control)`.
+
+**Then `work_with` runs** over `Control::deployments()`, the control state and operation records of that one read, never over the CLI's `deployments`. With that runner:
+- **`resumable`.** A staged runner whose `ready()` refuses refuses `work` with that refusal, before anything is swept, claimed or written. It never falls through to steps 1-6 and T (finding 1). The qualified runner's `ready()` passes (finding 2).
+- **`transfer::suffix`** claims the stage with `claim_staged_suffix`: the fence pre-check, never adopting (section 10).
+  - Ruling (b): when the slot carries a cancellation request, the claim refuses 409 `operation_cancelled` before it raises the mark.
+  - `claim_suffix_with`'s `claimable` checks this before the CAS and again inside it.
+  - An adopting claim, the settler's, is unchanged (ruling D5).
+- **`run(ops, &Arc<SuffixOwned>, &Arc<TransferLanded>)`** binds the invocation to the held transfer, its T and the grant `work` claimed (`TrustedInvocation::claimed_shared`; finding 1's missing call site). Until the ports are wired it then refuses 409 `qualification_missing` ("suffix runner"). The journal names the stage and the mark is its fence; the slot, the reservation and the guard stay held.
+
+**Interfaces** (lane I's files, and the seams the coordinator approved):
+- `QualifiedSuffixRunner { qualification, claim, invocation: Arc<TrustedInvocation>, intent, control }`: `new(qualification, claim, invocation, intent, control)`; `ready()` is `Ok`; `staged()` is `Some(claim)`. Section 3 is amended.
+- `transfer::SuffixRunner::run(&self, ops, owned: &Arc<SuffixOwned>, landed: &Arc<TransferLanded>)`.
+  - `TransferLanded` and `SuffixOwned` have no `Clone` by design, and the views hold `'static` state (`Arc<Held>`), so T and the grant are shared, never copied.
+  - `claimed(self, ...)` keeps its by-value signature, which lane B's `no_reader_sources_tests.rs:1770` uses. It delegates to `claimed_shared(&Arc<Self>, objects, intent, Arc<TransferLanded>, Arc<SuffixOwned>)`.
+- `trusted_invocation::Control` (the store, the control-state name and the operations root), with `objects()`, `ops()` and `deployments()`.
+  - `TrustedInvocation::connect(files) -> (Control, Self)` no longer takes `ops`.
+  - `InvocationFiles` gains `control_key` (`--shared-key-file`) and `object` (`--object`).
+- `admin::Deployments::names(prefix, object)` is shared by `Deployments::connect` and `Control`. `Deployments` gains the accessors `ops()` and `objects()`.
+  - `SuffixFlags::staged` takes the control key, and `tenant_deployment_command` passes `--shared-key-file` to the staged run. It is still the source's key too.
+  - `run`'s `TransferWork` arm takes the deployments the staged runner returns.
+- `StagedSuffix::runner(&operation) -> (Deployments, QualifiedSuffixRunner)` and `StagedSuffix::qualify(ops, objects, operation, invocation, control, c4)`, with `StagedC4` (B's C4, as a seam) and `verify_stage`.
+- `Operations::claim_suffix_with`'s `claimable` (ruling (b)).
+- CR-I8-3: `VerifiedSuffixQualification::for_test(measurement_profile)`, `#[cfg(test)]` only, `pub(in crate::server)`.
+
+**The sequencing condition** (the coordinator's condition on choice 2; restated by decision 41, section 3, "Landing"). The qualified runner's `ready()` passes, and its `run()` refuses after the claim with custody held. That is acceptable only while G cannot pass in production. **No port that lets G pass in production (decision 41's D9 packets, and P5's delegations to them) lands before `run()` is wired, or else it lands in the same batch.**
+
+**Change requests:**
+- **CR-I8-1** (ruled in `b533e49f`; section 4(c), as amended there): composed here, steps 2-5. B round 4 is `4e3602f4`.
+- **CR-I8-2** (approved 2026-12-04, with additions 1-5): `--successor-route-file`. It is not in this slice; it follows. Under decision 41's W6, a request-mode `suffix` run carries the route as `values.successor_route`, an ArtifactRef to the exact bytes the harness retains create-only. That is amendment 1 to the section 1.8 addendum, accepted; it supersedes addition 5's baked file. Its byte rules and CR-I8-2's checks 1-3 are in the addendum's section C.
+- **CR-I8-3** (approved 2026-12-04, with conditions 1-4): implemented.
+  1. `for_test` is under `#[cfg(test)]` exactly, with `pub(in crate::server)` and a doc comment saying it is test-only and that production constructs one only through `verify`.
+  2. `dd009-e7-g.md`'s sentence is amended.
+  3. It is recorded here and in section 3.
+  4. G's real path stays covered. A staged run's G step is G's real `read_acceptance`, then `verify`. Test B's G row and the finding 4 test go through it and refuse at the read-back, for no acceptance is published. `for_test` is used only by the end-to-end test, which starts after qualification.
+
+**Tests.** Selectors:
+- `cargo test --locked --features server --lib -- item8_ dd009_e7_i8`: the composition's 19 tests;
+- `cargo test --locked --features server --lib -- server::tenant_provisioning`: the campaign's selector.
+
+New:
+- **`trusted_invocation::tests::item8_a_staged_run_checks_its_transfer_before_b`** (ruling (a)). It has 10 rows, each in its own world, where the attempt settling the transfer already holds the suffix's grant:
+  - another tenant's binding: 409 `invocation_binding_mismatch`;
+  - an unknown operation: 404 `operation_not_found`;
+  - not a transfer: 422 `not_a_transfer`;
+  - sealed terminal while its slot is still reserved: 409 `operation_terminal`;
+  - the slot of another operation, another request, another kind, or at another L, or no slot: each 409 `operation_terminal`;
+  - a requested cancellation: 409 `operation_cancelled`.
+
+  In every row B is never asked, nothing is written, and the journal's fence is still the settler's.
+- **`trusted_invocation::tests::item8_b_then_g_qualify_a_stage_before_any_claim`** (CR-I8-1, finding 1):
+  - B's four refusals (Refused, Pending Changed, Pending Unreadable, Unsupported), each asked once with this run's intent and claim. Each gives 409 `qualification_missing` or 503 `cloud_store_unavailable`, with a message naming B's outcome and ending "nothing was claimed".
+  - Four stages B verified that are not this run's (another transfer's, another attempt, another fence, a seed-preflight stage): each 409 `qualification_missing`, "B's C4 verified another stage", before G.
+  - This run's stage: G's real `read_acceptance` refuses at the read-back ("packet G", "acceptance read-back").
+  - B's real `verify_stage`, over an evidence pair whose reads are observed: B reads through that pair and refuses Pending `Changed`, for no packet is retained.
+  - B is asked 9 times in all, and nothing is consumed or claimed.
+- **`trusted_invocation::tests::item8_a_qualified_run_claims_exactly_its_verified_stage`** (finding 2), through `transfer::suffix` with a `QualifiedSuffixRunner` (G's `for_test`, CR-I8-3):
+  - a stage at the journal's current fence, or at the fence after its next, refuses `actuator_fence_stale` with nothing written;
+  - the stage at the next fence is claimed exactly: the journal names `stage-1` at that fence, and the mark is raised to it. `run` then refuses `qualification_missing` ("suffix runner"), and the slot stays reserved;
+  - the same stage again refuses `actuator_fence_stale`, with nothing written;
+  - a runner over another installation's invocation claims its fresh stage, then `run`'s `claimed_shared` refuses `invocation_binding_mismatch` ("not the binding's installation, scope and lineage"), with custody held.
+- **`trusted_invocation::tests::item8_a_cancellation_after_qualification_claims_nothing`** (ruling (b), end to end). Cancellation is requested after the runner was qualified and before `work` claims. The staged claim refuses `operation_cancelled`. Nothing is written, and the journal's fence and the mark are still the settler's.
+- **`trusted_invocation::tests::item8_g_reads_its_acceptance_from_the_one_read_of_the_control_target`** (finding 4):
+  - the control target is connected once. Any later connection of it would reach a container holding a valid-looking acceptance;
+  - the control state, the operation records and the invocation's operations pair are that one store, at the binding's operations scope. The control state is the object `--object` names (`deployments.json`, unparseable there, so `control_state_invalid`);
+  - G's read-back there is `NotFound`, while the other container's acceptance is readable.
+- **`suffix_journal::tests::item8_a_staged_claim_refuses_a_cancelled_transfer_and_keeps_its_settler`** (ruling (b)):
+  1. Cancellation is requested before the claim, between staging and the claim. The settler's adopting claim succeeds. The staged claim refuses `operation_cancelled`, nothing is written, the mark is unchanged, and the settler then appends its first event.
+  2. Cancellation is requested between the claim's journal read and its CAS (a `Memory::hook` on the journal's GET). The claim refuses `operation_cancelled`, nothing is written, the mark is unchanged, and the settler can still claim.
+- **`admin::tests::transfer_verbs::dd009_e7_i8_a_staged_run_that_is_not_ready_never_runs_t`** (finding 1). A staged runner whose `ready()` refuses refuses `work` with that refusal. The control objects are unchanged: no steps 1-6 and no T.
+
+Changed:
+- `item8_connect_reads_every_file_before_connecting`: 13 rows. Two are new: "the control key" (502 `invalid_shared_key`) and "no control key file, and no ambient key" (502 `invalid_input`).
+- `item8_connect_connects_the_authority_its_archive_and_the_evidence`: four connections in order, the control target with its key first. `Control::deployments` is over the control store, with the operations root and `Deployments::names`.
+- The runner signatures in `transfer_verbs.rs` and `transfer_composition.rs` take `&Arc<...>`.
+
+**Residuals:**
+- **The `TransferWork` arm's use of `Control::deployments`** over the CLI's `deployments` is reachable only once G passes.
+  - Offline and in production, `StagedSuffix::runner` refuses at G: its connector is production's, and G's real readers refuse.
+  - Its behavioural test lands with the first port that lets G pass, under the sequencing condition.
+  - Until then it is pinned by the types: `runner` returns the deployments together with the runner.
+- **The CLI still connects `Deployments::connect`** from its own read of `--target-file`, before the staged run's own read. On a staged run that store is never used. Connecting sends no request.
+- **The control key is explicit only.** A staged run over an emulator target needs `--shared-key-file`. `azure::connect` accepts a key only for `emulator_shared_key` targets, so S8's managed-identity targets are unaffected. A live connect was NOT RUN, and no Azure call was made.
+- **B's staged C4 against retained packets** (how the attempt and fence map onto B's live packet) is B's evidence (lane B round 4, `dd009-e7-b.md`). Offline, this slice observes it only as the Pending-`Changed` row, with the evidence pair read.
+- **Decision 41's W6** moves staged `work`'s per-invocation values from flags into its request's `values` (step `suffix`, `--suffix-request`; the section 1.8 addendum, with amendment 1's `successor_route`). P5 wires it. The order above is unchanged.
+
+**Red.** Each R mutant restores what this slice fixed, and the test named for it fails. The full campaign log is in the mutants table below; baseline at the campaign's start: 982 passed, 0 failed, 1 ignored (selector `server::tenant_provisioning`).
+- R1, nothing about the transfer is read before B's C4 (ruling (a)): `item8_a_staged_run_checks_its_transfer_before_b` fails.
+- R2, the runner claims the flags whatever stage B verified (finding 1): `item8_b_then_g_qualify_a_stage_before_any_claim` fails.
+- R3, the qualified runner is never ready (finding 2's scaffold): `item8_a_qualified_run_claims_exactly_its_verified_stage` fails.
+- R4, a staged runner that is not ready falls through to steps 1-6 and T (finding 1): `dd009_e7_i8_a_staged_run_that_is_not_ready_never_runs_t` fails.
+- Ruling (b)'s B1, the staged claim ignores a requested cancellation: `item8_a_staged_claim_refuses_a_cancelled_transfer_and_keeps_its_settler` fails, and so does the end-to-end `item8_a_cancellation_after_qualification_claims_nothing` (B1 rerun with its own baseline: 983 passed, 0 failed, 1 ignored).
+
+**Mutants** (`mutations-i8c.ps1` over `mutate2.ps1` in the S5 session files; each is one exact, unique replacement, restored and hash-checked after its run):
+
+| Mutant | What it reverts | Killed by |
+|---|---|---|
+| R1 | `staged_transfer` returns before any check | `item8_a_staged_run_checks_its_transfer_before_b` |
+| R2 | the runner's claim is the flags, not the verified stage | `item8_b_then_g_qualify_a_stage_before_any_claim` |
+| R3 | the qualified runner's `ready()` refuses | `item8_a_qualified_run_claims_exactly_its_verified_stage` |
+| R4 | `resumable` no longer refuses a staged runner that is not ready | `dd009_e7_i8_a_staged_run_that_is_not_ready_never_runs_t` |
+| A1 | no cancellation check before B | test A (its "a requested cancellation" row) |
+| A2 | no terminal check | test A |
+| A3a | the slot's operation is not compared | test A |
+| A3b | the slot's request digest is not compared | test A |
+| A3c | the slot's L is not compared | test A |
+| A4 | any reserved kind is accepted | test A |
+| A5 | no lifecycle entry passes | test A |
+| A6 | the binding's tenant is not compared | test A |
+| A7 | `not_a_transfer` is 503, not 422 | test A |
+| A8 | the transfer is checked after B's C4, not before | test A |
+| B1 | the staged claim ignores a requested cancellation | `item8_a_staged_claim_refuses_a_cancelled_transfer_and_keeps_its_settler` (case 1), `item8_a_cancellation_after_qualification_claims_nothing` |
+| B2 | the adopting claim refuses a cancelled transfer too | 6 tests, among them `cancelled_suffix_settles_but_never_acts`, the journal test, and `dd009_e6_a_cancellation_that_raced_the_suffix_claim_is_never_sealed` |
+| B3 | the in-CAS check is the slot check alone, so a cancellation requested between the claim's journal read and its CAS passes | `item8_a_staged_claim_refuses_a_cancelled_transfer_and_keeps_its_settler` (case 2) |
+| B4 | the pre-CAS check is the slot check alone | survives, **equivalent**: the in-CAS `claimable()` (B3's target) refuses the same cancellation before any write, so the pre-CAS check only saves a journal read |
+| Q2 | B's Pending `Unreadable` is 409 `qualification_missing`, not 503 `cloud_store_unavailable` | `item8_b_then_g_qualify_a_stage_before_any_claim` |
+| Q3 | the refusal no longer names B's outcome | `item8_b_then_g_qualify_a_stage_before_any_claim` |
+| Q4 | B reads the operation records' store, not the invocation's evidence pair | `item8_b_then_g_qualify_a_stage_before_any_claim` (its evidence-pair row) |
+| Q6 | B is asked about another fence than the flags' | `item8_b_then_g_qualify_a_stage_before_any_claim` |
+| S1 | the verified stage's operation is not compared | `item8_b_then_g_qualify_a_stage_before_any_claim` |
+| S2 | the verified stage's attempt and fence are not compared with the flags | `item8_b_then_g_qualify_a_stage_before_any_claim` |
+| S3 | a verified stage that is not `SuffixLive` is claimed as the flags | `item8_b_then_g_qualify_a_stage_before_any_claim` |
+| T1 | the qualified runner offers no staged claim, so `work` claims as its own attempt | `item8_a_qualified_run_claims_exactly_its_verified_stage` |
+| T4 | `run` never binds the invocation to the held transfer (`claimed_shared`) | `item8_a_qualified_run_claims_exactly_its_verified_stage` (its foreign row) |
+| C1 | the control store is connected from the authority target | `item8_connect_connects_the_authority_its_archive_and_the_evidence`, `item8_g_reads_its_acceptance_from_the_one_read_of_the_control_target` |
+| C2 | a second read and connection of the control target supplies the invocation's operations pair | `cli_a_staged_work_decides_its_runner_first_from_its_own_files`, `item8_connect_reads_every_file_before_connecting`, `item8_connect_connects_the_authority_its_archive_and_the_evidence`, `item8_g_reads_its_acceptance_from_the_one_read_of_the_control_target` |
+| C3 | the control state is a fixed object, not the one `--object` names | `item8_g_reads_its_acceptance_from_the_one_read_of_the_control_target` |
+| G1 | G's operations store is the authority store | `item8_g_reads_the_invocations_clock_binding_and_operations_pair` |
+
+30 of 31 killed; B4 is equivalent.
+
+**Validation** (`validate.ps1` in the S5 session files, on the slice's tree):
+- `cargo fmt --all -- --check`: exit 0.
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed.
+- `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3992 passed, 0 failed, 13 ignored. The four extra one-test results in its output are child-process re-runs of the lib binary.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -j 6 -- -D warnings`: exit 0 (CI's lint toolchain).
+- `node --test tests/admin_tools.test.cjs`: passed.

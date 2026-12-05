@@ -229,7 +229,9 @@ impl Operations {
     /// `fence` is `expected`'s fence plus one, and whenever the journal
     /// already names `attempt`: it never adopts a lost acknowledgement, so
     /// two runs given one stage cannot both hold its grant. A lost
-    /// acknowledgement costs a new stage.
+    /// acknowledgement costs a new stage. It refuses `operation_cancelled`
+    /// once cancellation was requested, before writing anything, so the
+    /// attempt settling the cancellation keeps its grant.
     pub(in crate::server) fn claim_staged_suffix(
         &self,
         objects: &Objects,
@@ -306,7 +308,22 @@ impl Operations {
             }
             Ok((*cancellation_requested, entry.generation))
         };
-        let (_, lifecycle_generation) = check_slot()?;
+        // A staged run never claims a cancelled transfer (S3's B4 review
+        // F1): its claim would fence out the attempt settling the
+        // cancellation. Both reads before the CAS refuse, so a refused stage
+        // writes nothing. The adopting claim settles under a cancellation
+        // (ruling D5), and every claim's final read captures a later request.
+        let claimable = || {
+            let (cancelled, generation) = check_slot()?;
+            if cancelled && !adopt {
+                return Err(conflict(
+                    "operation_cancelled",
+                    "cancellation was requested, so a staged suffix run claims nothing; the attempt settling it keeps its grant",
+                ));
+            }
+            Ok(generation)
+        };
+        let lifecycle_generation = claimable()?;
         let state = SuffixState {
             schema: SUFFIX_SCHEMA.to_owned(),
             phase_two_id: landed.phase_two_id().to_owned(),
@@ -321,7 +338,7 @@ impl Operations {
             .checked_add(1)
             .ok_or_else(state_invalid)?;
         let held = self.update_journal_at(&intent.operation_id, None, |journal| {
-            check_slot()?;
+            claimable()?;
             if journal.closed {
                 return Err(ended());
             }

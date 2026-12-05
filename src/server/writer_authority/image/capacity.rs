@@ -57,6 +57,9 @@ pub(in crate::server) struct CapacityFile {
     pub free_reserve_bytes: u64,
     pub restore_envelope: RestoreEnvelope,
     pub file_sha256: String,
+    /// The exact bytes parsed, which `file_sha256` hashes (decision 41: a
+    /// restored attempt publishes them before its claim).
+    bytes: Vec<u8>,
 }
 
 impl CapacityFile {
@@ -129,7 +132,13 @@ impl CapacityFile {
             free_reserve_bytes: input.free_reserve_bytes,
             restore_envelope: input.restore_envelope,
             file_sha256: digest(bytes),
+            bytes: bytes.to_vec(),
         })
+    }
+
+    /// The exact bytes this file was parsed from.
+    pub(in crate::server) fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     pub(in crate::server) fn measurement(&self) -> MeasurementProfile {
@@ -194,6 +203,29 @@ pub(in crate::server) fn observe_platform(root: &Path) -> Evidence<Platform> {
     })
 }
 
+/// DD-009 decision 41 (s2-c): the S2 C protocol this binary implements: C1's
+/// capacity file, ledger and volume records, the probe's measurement
+/// manifest, C2's work journal, attempt history and membership records, and
+/// their admission rules. Bump it with any change to one of them; an accepted
+/// policy entry names it.
+pub(in crate::server) const S2C_PROTOCOL: &str = "vlite.s2-c/1";
+
+/// DD-009 decision 41: the SHA-256 of the running binary's file, hashed
+/// afresh on every call for D9's `runtime()` reader, never from the memo.
+/// On Linux it reads `/proc/self/exe`, the executing file itself even if its
+/// path was since replaced.
+pub(in crate::server) fn fresh_binary_sha256() -> Option<String> {
+    #[cfg(test)]
+    if let Some(path) = tests::executable() {
+        return file_sha256(&path);
+    }
+    #[cfg(target_os = "linux")]
+    let executable = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe().ok()?;
+    file_sha256(&executable)
+}
+
 /// The SHA-256 of the running binary's file, hashed once per process: the
 /// running image cannot change, and a test binary is hundreds of MiB. Only a
 /// successful hash is kept; concurrent first callers wait for it.
@@ -201,19 +233,23 @@ pub(in crate::server) fn running_binary_sha256() -> Option<String> {
     static DIGEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let mut digest = DIGEST.lock().ok()?;
     if digest.is_none() {
-        let mut file = File::open(std::env::current_exe().ok()?).ok()?;
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer).ok()?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-        }
-        *digest = Some(format!("{:x}", hash.finalize()));
+        *digest = Some(file_sha256(&std::env::current_exe().ok()?)?);
     }
     digest.clone()
+}
+
+fn file_sha256(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Some(format!("{:x}", hash.finalize()))
 }
 
 fn invalid(reason: &str) -> String {
@@ -547,6 +583,20 @@ impl Volume {
         &self.0.id
     }
 
+    /// The capacity file this volume was opened with.
+    pub(in crate::server) fn file(&self) -> &CapacityFile {
+        &self.0.file
+    }
+
+    /// One sample of the volume under its ledger's shared lock: its measured
+    /// usage, the ledger's outstanding charges and the capacity file's limits.
+    pub(in crate::server) fn sample(&self) -> Evidence<CapacitySample> {
+        let _guard = self.locked(false)?;
+        let ledger = self.read_ledger()?;
+        self.check_binding(&ledger)?;
+        self.sample_with(&ledger, measure(&self.0.root)?)
+    }
+
     pub(in crate::server) fn work(&self, owner: &str, work: &str) -> Work {
         Work {
             volume: self.clone(),
@@ -704,11 +754,7 @@ fn totals(ledger: &Ledger) -> Evidence<(u64, u64)> {
 
 impl CapacityReservation for Work {
     fn sample(&self) -> Evidence<CapacitySample> {
-        let _guard = self.volume.locked(false)?;
-        let ledger = self.volume.read_ledger()?;
-        self.volume.check_binding(&ledger)?;
-        self.volume
-            .sample_with(&ledger, measure(&self.volume.0.root)?)
+        self.volume.sample()
     }
 
     fn reserve_atomic(&self, sample: &CapacitySample, peak: &Peak) -> Evidence<Reservation> {
@@ -762,7 +808,11 @@ impl CapacityReservation for Work {
     }
 }
 
-fn admit(sample: &CapacitySample, peak: &Peak) -> Evidence<()> {
+/// Decision 24(d)'s admission of `peak` on `sample`, equality admitted and
+/// every sum checked: `U + R + peak + H <= C`, `R + peak + reserve <=
+/// available bytes` and `R_inodes + peak inodes <= available inodes`. D9's
+/// capacity readers (decision 41) admit with it too.
+pub(in crate::server) fn admit(sample: &CapacitySample, peak: &Peak) -> Evidence<()> {
     let total = sample
         .used
         .checked_add(sample.reserved)
@@ -1087,5 +1137,6 @@ fn native_measure(_: &Path) -> Evidence<Usage> {
     ))
 }
 
+pub(in crate::server) mod generator;
 #[cfg(test)]
 mod tests;

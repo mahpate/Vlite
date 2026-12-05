@@ -54,11 +54,28 @@ impl Deployments {
         source: &control_state::Source,
     ) -> Result<Self, cloud_recovery::RecoveryError> {
         let (store, prefix) = source.coordination()?;
-        Ok(Self::new(
-            store,
-            &format!("{prefix}{}", source.object),
-            &format!("{prefix}tenant-operations"),
-        ))
+        let (object, operations) = Self::names(&prefix, &source.object);
+        Ok(Self::new(store, &object, &operations))
+    }
+
+    /// The names of the control-state object `object` and of the operation
+    /// records beside it, under a control target's `prefix`, as every
+    /// connection of a control target names them: [`Self::connect`], and
+    /// a staged suffix run's one read of its control target
+    /// (`trusted_invocation::Control`).
+    pub(in crate::server) fn names(prefix: &str, object: &str) -> (String, String) {
+        (
+            format!("{prefix}{object}"),
+            format!("{prefix}tenant-operations"),
+        )
+    }
+
+    pub(in crate::server) fn ops(&self) -> &Operations {
+        &self.ops
+    }
+
+    pub(in crate::server) fn objects(&self) -> &Objects {
+        &self.objects
     }
 
     /// DD-009 CR-S5-L1: the production lifecycle slot port over exactly
@@ -1597,16 +1614,21 @@ struct SuffixFlags {
 }
 
 impl SuffixFlags {
-    /// The staged run of the work whose control target is `control_target`
-    /// and whose authority target and key are `authority`.
+    /// The staged run of the work whose control target is `control_target`,
+    /// with the control-state object `object` and the explicit key file
+    /// `control_key`, and whose authority target and key are `authority`.
     fn staged(
         self,
         control_target: &std::path::Path,
+        object: &str,
+        control_key: Option<PathBuf>,
         (authority_target, authority_key): &(PathBuf, Option<PathBuf>),
     ) -> super::suffix_context::StagedSuffix {
         super::suffix_context::StagedSuffix {
             claim: self.claim,
             control_target: control_target.to_owned(),
+            control_key,
+            object: object.to_owned(),
             authority_target: authority_target.clone(),
             authority_key: authority_key.clone(),
             campaign_binding: self.campaign_binding,
@@ -2320,19 +2342,20 @@ pub(super) fn run(
         ),
         // A transfer's work needs no proof and builds no ARM adapter. A
         // staged suffix run's runner is decided first, before anything is
-        // swept, claimed or written (DD-009 E7 ruling 5(c)).
+        // swept, claimed or written (DD-009 E7 ruling 5(c)). It works on the
+        // control state and operation records its invocation connected from
+        // one read of the control target, never on `deployments` (the
+        // slices 3-4 review's finding 4).
         Command::TransferWork {
             operation,
             attempt,
             authority,
             suffix,
         } => {
-            let qualified = suffix
-                .map(|staged| staged.runner(&deployments.ops))
-                .transpose()?;
-            let runner: &dyn transfer::SuffixRunner = match &qualified {
-                Some(runner) => runner,
-                None => &transfer::Unqualified,
+            let staged = suffix.map(|staged| staged.runner(&operation)).transpose()?;
+            let (deployments, runner): (&Deployments, &dyn transfer::SuffixRunner) = match &staged {
+                Some((staged_deployments, runner)) => (staged_deployments, runner),
+                None => (deployments, &transfer::Unqualified),
             };
             work_with(
                 deployments,
@@ -2432,6 +2455,9 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
             "the suffix flags apply only to the work of one transfer (--operation and --authority-target-file)",
         ));
     }
+    // A staged run connects its control target from its own one read, with
+    // this key file alone (`trusted_invocation::Control`).
+    let control_key = values.get("--shared-key-file").map(PathBuf::from);
     // Connects to the target's coordination store (no request is sent).
     let connect = |(target, key): (PathBuf, Option<PathBuf>)| {
         transfer::Authority::connect(&target, key.as_deref())
@@ -2521,7 +2547,14 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
                 Some(files) => Command::TransferWork {
                     operation: utf8("--operation", required("--operation")?)?,
                     attempt,
-                    suffix: suffix.map(|flags| Box::new(flags.staged(&source.target_file, &files))),
+                    suffix: suffix.map(|flags| {
+                        Box::new(flags.staged(
+                            &source.target_file,
+                            &source.object,
+                            control_key,
+                            &files,
+                        ))
+                    }),
                     authority: connect(files)?,
                 },
                 None => Command::Work {

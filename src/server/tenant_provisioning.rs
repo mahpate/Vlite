@@ -2924,6 +2924,8 @@ pub(super) fn activate_create(
 
 // ---------------------------------------------------------------- routes
 
+// DD-009 E7 lane I (item 8): K's ABSENT plan inputs over a claimed invocation.
+mod absent_inputs;
 mod aca;
 mod admin;
 mod archive_target;
@@ -2945,8 +2947,12 @@ pub(super) mod projection;
 mod reader_inputs;
 mod resource_id;
 mod seed;
+// DD-009 E7 lane I (CR-I8-2): the successor route's decode and checks.
+mod successor_route;
 // DD-009 E7 lane I: the suffix's invocation context and qualified runner.
 mod suffix_context;
+// DD-009 E7 lane I (item 8): V's custody view over a claimed invocation.
+mod suffix_custody;
 // DD-009 slice E: the transfer suffix's journal methods. The file sits with
 // the suffix's other files, but the module is this one's child, so it
 // shares the journal's private compare-and-swap, fence and high-water

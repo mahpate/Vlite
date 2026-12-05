@@ -21,7 +21,7 @@ fn artifact(bytes: &[u8]) -> ArtifactRef {
         name: format!("objects/{sha}"),
         raw_sha256: sha,
         byte_length: bytes.len() as u64,
-        media_type: "application/octet-stream".into(),
+        media_type: "application/json".into(),
         retention_revision: "etag-1".into(),
     }
 }
@@ -69,6 +69,7 @@ impl Fixture {
         .unwrap();
         let run = json!({
             "id": 123, "run_attempt": 2, "head_sha": head, "conclusion": "success",
+            "event": "workflow_dispatch",
             "path": ".github/workflows/ci.yml", "repository": {"full_name": "mahpate/Vlite"},
             "github_extra_field": true,
         });
@@ -83,10 +84,12 @@ impl Fixture {
             "test alpha::one ... ok",
             "test beta ... ok",
             "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s",
+            "tested-executable ha_target sha256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
             "##[endgroup]",
             "##[group]lib (1 named tests)",
             "test gamma::three ... ok",
             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s",
+            "tested-executable lib sha256=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
             "##[endgroup]",
         ];
         let log = lines
@@ -125,7 +128,10 @@ impl Fixture {
             ("job", serde_json::to_vec(&self.job).unwrap()),
             ("log", self.log.as_bytes().to_vec()),
         ] {
-            let reference = artifact(&bytes);
+            let mut reference = artifact(&bytes);
+            if name == "log" {
+                reference.media_type = "text/plain".into();
+            }
             self.w2["sources"][name] = serde_json::to_value(&reference).unwrap();
             objects.insert(reference.name, bytes);
         }
@@ -140,6 +146,21 @@ impl Fixture {
         verify_s7_result(&self.binding, &self.s7, &expectation(), &|r, max| {
             read_object(&objects, r, max)
         })
+    }
+
+    fn replace_executable(&mut self, target: &str, replacement: &str) {
+        let exe = self.w2["tested_executables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|exe| exe["target"] == target)
+            .unwrap();
+        let line = format!(
+            "tested-executable {target} sha256={}",
+            exe["sha256"].as_str().unwrap()
+        );
+        assert!(self.log.contains(&line));
+        self.log = self.log.replace(&line, replacement);
     }
 }
 
@@ -318,6 +339,60 @@ fn raw_run_and_job_identity_matrix() {
 }
 
 #[test]
+fn raw_run_event_missing_refuses() {
+    let mut f = Fixture::new();
+    f.run.as_object_mut().unwrap().remove("event");
+    assert_raw_run_event_refused(&mut f);
+}
+
+fn assert_raw_run_event_refused(f: &mut Fixture) {
+    let error = f.check().expect_err("must refuse raw run event");
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(error.code, "qualification_missing");
+    assert_eq!(
+        error.message,
+        "DD-009 D9 v1 verify_s7: raw run event is not push or workflow_dispatch"
+    );
+}
+
+#[test]
+fn raw_run_event_pull_request_refuses() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("pull_request");
+    assert_raw_run_event_refused(&mut f);
+}
+
+#[test]
+fn raw_run_event_schedule_refuses() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("schedule");
+    assert_raw_run_event_refused(&mut f);
+}
+
+#[test]
+fn raw_run_event_non_string_refuses() {
+    for event in [json!(123), Value::Null, json!(true), json!([]), json!({})] {
+        let mut f = Fixture::new();
+        f.run["event"] = event;
+        assert_raw_run_event_refused(&mut f);
+    }
+}
+
+#[test]
+fn raw_run_event_pull_request_target_refuses() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("pull_request_target");
+    assert_raw_run_event_refused(&mut f);
+}
+
+#[test]
+fn raw_run_event_push_accepts() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("push");
+    f.check().unwrap();
+}
+
+#[test]
 fn cases_must_be_sorted_unique_and_cover_required() {
     for edit in [
         |f: &mut Fixture| f.w2["cases"].as_array_mut().unwrap().swap(0, 1),
@@ -446,6 +521,113 @@ fn tested_executables_must_match_required_targets_once_sorted() {
         edit(&mut f);
         refused(f.check());
     }
+}
+
+#[test]
+fn executable_log_line_is_required_in_each_target_section() {
+    for target in ["ha_target", "lib"] {
+        let mut f = Fixture::new();
+        f.replace_executable(target, "");
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_line_must_be_unique() {
+    for (target, hash) in [("ha_target", "d".repeat(64)), ("lib", "e".repeat(64))] {
+        let mut f = Fixture::new();
+        let line = format!("tested-executable {target} sha256={hash}");
+        f.replace_executable(target, &format!("{line}\n{PREFIX}{line}"));
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_target_must_match_current_section() {
+    for (target, other, hash) in [
+        ("ha_target", "lib", "d".repeat(64)),
+        ("lib", "ha_target", "e".repeat(64)),
+    ] {
+        let mut f = Fixture::new();
+        f.replace_executable(target, &format!("tested-executable {other} sha256={hash}"));
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_hash_must_match_w2() {
+    for target in ["ha_target", "lib"] {
+        let mut f = Fixture::new();
+        f.replace_executable(
+            target,
+            &format!("tested-executable {target} sha256={}", "f".repeat(64)),
+        );
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_uppercase_hex_refuses() {
+    let mut f = Fixture::new();
+    f.replace_executable(
+        "ha_target",
+        &format!("tested-executable ha_target sha256={}", "D".repeat(64)),
+    );
+    refused(f.check());
+}
+
+#[test]
+fn executable_log_short_hex_refuses() {
+    let mut f = Fixture::new();
+    f.replace_executable(
+        "lib",
+        &format!("tested-executable lib sha256={}", "e".repeat(63)),
+    );
+    refused(f.check());
+}
+
+#[test]
+fn executable_log_fields_and_spacing_are_exact() {
+    for replacement in [
+        format!(
+            "tested-executable ha_target sha256={} extra",
+            "d".repeat(64)
+        ),
+        "tested-executable ha_target".into(),
+        format!("tested-executable  ha_target sha256={}", "d".repeat(64)),
+        format!("tested-executable ha_target  sha256={}", "d".repeat(64)),
+        format!("tested-executable ha_target sha256={} ", "d".repeat(64)),
+        format!("tested-executable ha_target sha256=\t{}", "d".repeat(64)),
+    ] {
+        let mut f = Fixture::new();
+        // A valid line follows so malformed-line rejection is not just the missing-line gate.
+        let valid = format!("tested-executable ha_target sha256={}", "d".repeat(64));
+        f.replace_executable("ha_target", &format!("{replacement}\n{PREFIX}{valid}"));
+        refused(f.check());
+    }
+}
+
+#[test]
+fn executable_log_lines_in_non_required_section_are_ignored() {
+    let mut f = Fixture::new();
+    f.log = format!(
+        "{PREFIX}##[group]unrelated\n{PREFIX}tested-executable malformed\n\
+         {PREFIX}tested-executable lib sha256={}\n{PREFIX}##[endgroup]\n{}",
+        "f".repeat(64),
+        f.log
+    );
+    f.check().unwrap();
+}
+
+#[test]
+fn executable_log_lines_outside_sections_are_ignored() {
+    let mut f = Fixture::new();
+    f.log = format!(
+        "{PREFIX}tested-executable malformed\n{}{PREFIX}tested-executable lib sha256={}\n",
+        f.log,
+        "f".repeat(64)
+    );
+    f.check().unwrap();
 }
 
 #[test]
@@ -730,6 +912,9 @@ fn golden_vectors_hashes_and_complete_w2_acceptance() {
     assert_eq!(serde_json::to_vec(&w2).unwrap(), bytes);
     let s7: S7Evidence = serde_json::from_value(vector["s7_evidence"].clone()).unwrap();
     assert_eq!(s7.retained_result, artifact(bytes));
+    assert_eq!(s7.retained_result.media_type, "application/json");
+    let run: Value = serde_json::from_str(vector["run"].as_str().unwrap()).unwrap();
+    assert_eq!(run["event"], "workflow_dispatch");
     let mut objects = BTreeMap::new();
     objects.insert(s7.retained_result.name.clone(), bytes.to_vec());
     for name in ["run", "job", "log"] {
@@ -739,7 +924,14 @@ fn golden_vectors_hashes_and_complete_w2_acceptance() {
             vector[format!("{name}_sha256")].as_str().unwrap()
         );
         let reference: ArtifactRef = serde_json::from_value(w2["sources"][name].clone()).unwrap();
-        assert_eq!(reference, artifact(raw));
+        let mut expected = artifact(raw);
+        expected.media_type = if name == "log" {
+            "text/plain"
+        } else {
+            "application/json"
+        }
+        .into();
+        assert_eq!(reference, expected);
         objects.insert(reference.name, raw.to_vec());
     }
     verify_s7_result(&Fixture::new().binding, &s7, &expectation(), &|r, max| {

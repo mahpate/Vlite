@@ -839,3 +839,254 @@ fn an_unlinked_member_with_a_wrong_prior_is_never_linked() {
     assert_eq!(memory.raw(&membership.head_name()), Some(head));
     assert_eq!(membership.lookup(NONCE), Ok((first, None)));
 }
+
+/// A valid capacity file, for decision 41's capacity records (P2a).
+fn capacity_file() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema": "vlite.writer-image-capacity/1",
+        "writer_profile": "disposable-v1",
+        "measurement_profile_id": "s2-fixture.1",
+        "measurement_sha256": "d".repeat(64),
+        "platform": {
+            "os": "linux", "architecture": "x86_64", "filesystem": "ext4",
+            "binary_sha256": "e".repeat(64)
+        },
+        "budget_bytes": 1_000_000_000u64,
+        "overhead_bytes": 2_097_152u64,
+        "free_reserve_bytes": 1024u64,
+        "restore_envelope": {
+            "max_database_bytes": 11, "max_bundle_bytes": 13,
+            "max_replay_segment_bytes": 7, "max_restored_bytes": 23,
+            "additional_peak_bytes": 67_108_913u64, "additional_peak_inodes": 19
+        }
+    }))
+    .unwrap()
+}
+
+/// Epoch 2's membership with a member whose measurement is `profile` over
+/// [`capacity_file`]'s bytes, and the capacity record its start publishes.
+fn capacity_member<'a>(
+    memory: &'a Memory,
+    profile: &str,
+) -> (Membership<'a>, Member, ClaimCapacity) {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+    let file = capacity_file();
+    let membership = Membership::open(memory, PREFIX, 2).unwrap();
+    let mut draft = draft();
+    draft.context.measurement = Some(MeasurementProfile {
+        measurement_profile_id: profile.into(),
+        capacity_profile_digest: sha_hex(&file),
+    });
+    let member = membership.register(draft).unwrap();
+    let record = ClaimCapacity {
+        schema: CLAIM_CAPACITY_SCHEMA.into(),
+        epoch: 2,
+        nonce: NONCE.into(),
+        volume: member.volume.clone(),
+        capacity_file_sha256: sha_hex(&file),
+        capacity_file: BASE64_STANDARD.encode(&file),
+        sample: CapacitySample {
+            writer_profile: "disposable-v1".into(),
+            volume: member.volume.clone(),
+            used: 4096,
+            reserved: 0,
+            overhead: 2_097_152,
+            budget: 1_000_000_000,
+            available_bytes: 8_000_000_000,
+            available_inodes: 1000,
+            reserved_inodes: 0,
+            free_reserve: 1024,
+            revision: 3,
+            measurement: member.context.measurement.clone(),
+        },
+        sampled_unix_ms: NOW,
+    };
+    (membership, member, record)
+}
+
+/// Decision 41 (P2a): the capacity record's name, beside its claim request,
+/// and its wire fields.
+#[test]
+fn the_capacity_record_is_frozen_beside_its_claim_request() {
+    let memory = Memory::default();
+    let (membership, _, record) = capacity_member(&memory, "s2-fixture.1");
+    assert_eq!(
+        membership.capacity_name(NONCE),
+        format!(
+            "vlite/prod/writer-attempts/v1/e-00000000000000000002/members/{NONCE}.capacity.json"
+        )
+    );
+    frozen(
+        &record,
+        &[
+            "schema",
+            "epoch",
+            "nonce",
+            "volume",
+            "capacity_file_sha256",
+            "capacity_file",
+            "sample",
+            "sampled_unix_ms",
+        ],
+    );
+}
+
+/// Decision 41 (P2a): a linked member's capacity record is absent until it
+/// is published, create-only with exactly its bytes; it then reads back
+/// verified against the member, and publishing it again changes nothing.
+#[test]
+fn a_capacity_record_is_published_once_and_read_back_against_its_member() {
+    let memory = Memory::default();
+    let (membership, member, record) = capacity_member(&memory, "s2-fixture.1");
+    let name = membership.capacity_name(NONCE);
+    assert_eq!(membership.capacity(&member), Ok(None));
+    membership.publish_capacity(&record).unwrap();
+    let bytes = serde_json::to_vec(&record).unwrap();
+    assert_eq!(memory.raw(&name), Some(bytes.clone()));
+    assert_eq!(membership.capacity(&member), Ok(Some(record.clone())));
+    membership.publish_capacity(&record).unwrap();
+    assert_eq!(memory.raw(&name), Some(bytes));
+}
+
+/// Decision 41 (P2a): a capacity record that disagrees with its member, or
+/// whose bytes are not the capacity file its digest names, is refused (503)
+/// with nothing written; the same record found in the store fails the
+/// reader.
+#[test]
+fn a_capacity_record_that_disagrees_with_its_member_is_refused() {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+    let other_file = {
+        let mut value: Value = serde_json::from_slice(&capacity_file()).unwrap();
+        value["budget_bytes"] = json!(999_999_999u64);
+        serde_json::to_vec(&value).unwrap()
+    };
+    type Edit = Box<dyn Fn(&mut ClaimCapacity)>;
+    let cases: Vec<(&str, &str, Edit)> = vec![
+        ("schema", "s2-fixture.1", Box::new(|r| r.schema.push('2'))),
+        ("epoch", "s2-fixture.1", Box::new(|r| r.epoch = 3)),
+        (
+            "nonce",
+            "s2-fixture.1",
+            Box::new(|r| r.nonce = "1".repeat(32)),
+        ),
+        (
+            "volume",
+            "s2-fixture.1",
+            Box::new(|r| {
+                r.volume = "0".repeat(32);
+                r.sample.volume = "0".repeat(32);
+            }),
+        ),
+        (
+            "sample volume",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.volume = "0".repeat(32)),
+        ),
+        (
+            "profile",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.writer_profile = "legacy".into()),
+        ),
+        (
+            "no measurement",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.measurement = None),
+        ),
+        (
+            "digest",
+            "s2-fixture.1",
+            Box::new(|r| r.capacity_file_sha256 = "0".repeat(64)),
+        ),
+        (
+            "bytes",
+            "s2-fixture.1",
+            Box::new(move |r| r.capacity_file = BASE64_STANDARD.encode(&other_file)),
+        ),
+        (
+            "base64",
+            "s2-fixture.1",
+            Box::new(|r| r.capacity_file = "not base64".into()),
+        ),
+        ("time", "s2-fixture.1", Box::new(|r| r.sampled_unix_ms = 0)),
+        ("budget", "s2-fixture.1", Box::new(|r| r.sample.budget += 1)),
+        (
+            "overhead",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.overhead += 1),
+        ),
+        (
+            "free reserve",
+            "s2-fixture.1",
+            Box::new(|r| r.sample.free_reserve += 1),
+        ),
+        ("file profile", "s2-other.1", Box::new(|_| {})),
+    ];
+    for (case, profile, edit) in cases {
+        let memory = Memory::default();
+        let (membership, member, mut record) = capacity_member(&memory, profile);
+        edit(&mut record);
+        unavailable(membership.publish_capacity(&record).unwrap_err());
+        assert_eq!(memory.raw(&membership.capacity_name(NONCE)), None, "{case}");
+        assert_eq!(
+            memory.raw(&membership.capacity_name(&record.nonce)),
+            None,
+            "{case}"
+        );
+        memory.set_raw(
+            &membership.capacity_name(NONCE),
+            &serde_json::to_vec(&record).unwrap(),
+        );
+        assert_eq!(
+            membership.capacity(&member),
+            Err(Unknown::Invalid("membership capacity record identity")),
+            "{case}"
+        );
+    }
+    let memory = Memory::default();
+    let (membership, member, _) = capacity_member(&memory, "s2-fixture.1");
+    memory.set_raw(&membership.capacity_name(NONCE), b"{}");
+    assert_eq!(
+        membership.capacity(&member),
+        Err(Unknown::Invalid("membership object encoding"))
+    );
+}
+
+/// Decision 41 (P2a): the write is confirmed by its readback. Other bytes
+/// already under the name are 409 `writer_image_attempt_exists` and stay; a
+/// refused write, an unknown one that did not land or a failed readback is
+/// 503; an unknown write that landed is confirmed.
+#[test]
+fn a_capacity_record_is_confirmed_by_its_readback() {
+    use crate::server::cloud_backup::fake::{Fault, Op};
+    let memory = Memory::default();
+    let (membership, _, record) = capacity_member(&memory, "s2-fixture.1");
+    let name = membership.capacity_name(NONCE);
+    memory.set_raw(&name, b"planted");
+    let refused = membership.publish_capacity(&record).unwrap_err();
+    assert!(
+        refused.starts_with("writer_image_attempt_exists: "),
+        "{refused}"
+    );
+    assert_eq!(memory.raw(&name).as_deref(), Some(&b"planted"[..]));
+    for (op, fault, landed) in [
+        (Op::Put, Fault::Refuse, false),
+        (Op::Put, Fault::Before, false),
+        (Op::Put, Fault::After, true),
+        (Op::Get, Fault::Refuse, true),
+    ] {
+        let memory = Memory::default();
+        let (membership, _, record) = capacity_member(&memory, "s2-fixture.1");
+        memory.fault(op, ".capacity.json", fault, 0, 1);
+        let published = membership.publish_capacity(&record);
+        if (op, fault) == (Op::Put, Fault::After) {
+            assert_eq!(published, Ok(()));
+        } else {
+            unavailable(published.unwrap_err());
+        }
+        assert_eq!(
+            memory.raw(&membership.capacity_name(NONCE)).is_some(),
+            landed,
+            "{op:?} {fault:?}"
+        );
+    }
+}

@@ -29,7 +29,7 @@ item 6's run actor:
   or secret set, and no reader control container (F2e ruling 1); CR-HA-R1 adds back what it
   needs. There is no pins container and no reader input (decision 26).
 - (b, d) The image is the digest in the run-owned ACR recorded by the phase-1 receipt
-  (vlite.s8-image-receipt/2, s8-image.ps1) of the production Dockerfile target, built without
+  (vlite.s8-image-receipt/3, s8-image.ps1) of the production Dockerfile target, built without
   build arguments from a byte-exact worktree of candidateSha. The plan imports that ACR with
   its phase-1 creation identity and binds the phase-1 baseline by the receipt's hashes: phase 2
   never takes its own baseline, and starts only from that one plus exactly the run ACR.
@@ -108,6 +108,7 @@ param(
 . (Join-Path $PSScriptRoot 's8-driver-steps.ps1')
 . (Join-Path $PSScriptRoot 's8-build.ps1')
 . (Join-Path $PSScriptRoot 's8-image.ps1')
+. (Join-Path $PSScriptRoot 's8-capacity.ps1')
 . (Join-Path $PSScriptRoot 's8-plan-commands.ps1')
 . (Join-Path $PSScriptRoot 's8-scenarios.ps1')
 $script:VLiteS8Subscription = '82506e98-9fdb-41f5-ab67-031005041a26'
@@ -254,8 +255,18 @@ function Read-VLiteS8RecordText([string]$Root, $Record, [string]$Label) {
 }
 
 function Read-VLiteS8RecordJson([string]$Root, $Record, [string]$Label) {
-    $text = Read-VLiteS8RecordText $Root $Record $Label
+    $imageReceipt = [string]::Equals($Label, 'image.receipt', [StringComparison]::Ordinal)
+    if ($imageReceipt) {
+        $bytes = Read-VLiteS8RecordBytes $Root $Record $Label
+        try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) } catch { throw "$Label is not UTF-8 text" }
+    } else { $text = Read-VLiteS8RecordText $Root $Record $Label }
     try { $value = ConvertFrom-VLiteS8Json $text } catch { throw "$Label is not valid JSON: $($_.Exception.Message)" }
+    if ($imageReceipt) {
+        $canonical = [Text.Encoding]::UTF8.GetString((ConvertTo-VLiteS8ImageReceiptBytes $value))
+        if (-not [string]::Equals($text, $canonical, [StringComparison]::Ordinal)) {
+            throw 'image.receipt must be canonical v3 without BOM or trailing LF'
+        }
+    }
     return ,$value
 }
 
@@ -388,11 +399,17 @@ function Test-VLiteS8RunTags($Tags, [string]$RunId, [string]$Label) {
 function Test-VLiteS8ImageReceipt($Receipt, $Inputs) {
     $fields = @('schema', 'runId', 'candidateSha', 'registryId', 'loginServer', 'repository', 'tag', 'digest', 'platform',
         'dockerfile', 'target', 'buildArgs', 'buildRunId', 'builtAt', 'phase1PlanSha256', 'registryOperationId',
-        'registryBodySha256', 'registryTags', 'baselineSha256')
+        'registryBodySha256', 'registryTags', 'baselineSha256', 'binary_sha256', 'binary_run_id')
     if ($Receipt -isnot [Collections.IDictionary]) { throw 'image receipt must be a JSON object' }
-    foreach ($key in @($Receipt.Keys)) { if ($key -cnotin $fields) { throw "unknown image receipt field: $key" } }
+    Assert-VLiteS8ImageReceiptProfile $Receipt
+    foreach ($key in @($Receipt.Keys)) { if (-not [Linq.Enumerable]::Contains([string[]]$fields, [string]$key, [StringComparer]::Ordinal)) { throw "unknown image receipt field: $key" } }
     foreach ($field in $fields) { if (-not $Receipt.Contains($field)) { throw "image receipt missing $field" } }
-    if ($Receipt.schema -cne $script:VLiteS8ImageReceiptSchema) { throw 'unknown image receipt schema' }
+    if (-not [string]::Equals($Receipt.schema, $script:VLiteS8ImageReceiptSchema, [StringComparison]::Ordinal)) { throw 'unknown image receipt schema' }
+    Assert-VLiteS8Hash $Receipt.binary_sha256 'image receipt binary_sha256'
+    if ($Receipt.binary_run_id -isnot [string] -or $Receipt.binary_run_id -cnotmatch '\A[A-Za-z0-9]{1,32}\z' -or
+        [string]::Equals($Receipt.binary_run_id, $Receipt.buildRunId, [StringComparison]::Ordinal)) {
+        throw 'image receipt binary_run_id malformed or equals buildRunId'
+    }
     if ($Receipt.runId -cne $Inputs.runId -or $Receipt.candidateSha -cne $Inputs.candidateSha -or
         $Receipt.tag -cne $Inputs.candidateSha) { throw 'image receipt is not for this run and candidate' }
     $ids = Get-VLiteS8RunIds $Inputs.runId

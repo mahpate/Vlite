@@ -255,6 +255,8 @@ function Get-VLiteS8ImageCommands($Plan) {
         (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $worktree, 'status', '--porcelain', '--untracked-files=all') 'checkout'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageBuildArguments $Plan $worktree) 'acr-build'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageShowArguments $Plan) 'acr-show'),
+        (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageHashArguments $Plan '<binary-hash-task>') 'binary-hash'),
+        (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageHashLogArguments $Plan '<binary-run-id>') 'binary-hash-logs'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $repository, 'worktree', 'remove', '--force', $worktree) 'cleanup'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $repository, 'worktree', 'prune') 'cleanup'))
     return ,$commands
@@ -364,7 +366,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
                         (Get-VLiteS8ArgumentValue $arguments '--resource-group') -ceq $script:VLiteS8Group
                     $show = $imagePhase -and $arguments.Count -ge 3 -and ($arguments[0..2] -join ' ') -ceq 'acr repository show' -and
                         (Get-VLiteS8ArgumentValue $arguments '--name') -ceq $registryName
-                    if ($subscription -cne $script:VLiteS8Subscription -or -not ($token -or $build -or $show)) {
+                    $hash = [string]::Equals($Plan.phase, 'image', [StringComparison]::Ordinal) -and (
+                        ($arguments.Count -ge 2 -and [string]::Equals(($arguments[0..1] -join ' '), 'acr run', [StringComparison]::Ordinal)) -or
+                        ($arguments.Count -ge 3 -and [string]::Equals(($arguments[0..2] -join ' '), 'acr task logs', [StringComparison]::Ordinal))) -and
+                        [string]::Equals((Get-VLiteS8ArgumentValue $arguments '--registry'), $registryName, [StringComparison]::Ordinal)
+                    if (-not [string]::Equals($subscription, $script:VLiteS8Subscription, [StringComparison]::Ordinal) -or -not ($token -or $build -or $show -or $hash)) {
                         throw "the command list runs az beyond the S8 subscription and the run ACR: $label"
                     }
                 } elseif ($command.file -ceq 'git') {

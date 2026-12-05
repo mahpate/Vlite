@@ -715,12 +715,14 @@ pub(super) trait SuffixRunner {
         None
     }
     /// Runs the suffix `owned`, claimed over `landed`, to where it stands:
-    /// `Pending` keeps custody, and only `Complete` ends the transfer.
+    /// `Pending` keeps custody, and only `Complete` ends the transfer. T
+    /// and the grant are shared with the runner, which may bind them to its
+    /// invocation (`TrustedInvocation::claimed_shared`), never copied.
     fn run(
         &self,
         ops: &Operations,
-        owned: &suffix_journal::SuffixOwned,
-        landed: &TransferLanded,
+        owned: &Arc<suffix_journal::SuffixOwned>,
+        landed: &Arc<TransferLanded>,
     ) -> Result<SuffixResult, ApiError>;
 }
 
@@ -748,8 +750,8 @@ impl SuffixRunner for Unqualified {
     fn run(
         &self,
         _: &Operations,
-        _: &suffix_journal::SuffixOwned,
-        _: &TransferLanded,
+        _: &Arc<suffix_journal::SuffixOwned>,
+        _: &Arc<TransferLanded>,
     ) -> Result<SuffixResult, ApiError> {
         Err(unqualified())
     }
@@ -797,7 +799,8 @@ fn ends_at_t(
 /// does not end at T ([`ends_at_t`]). `None` before T, for a headless
 /// transfer of an unrouted tenant (decision 28 ends it), and always where
 /// no suffix runs (production, ruling D9), so `work` runs the lifecycle
-/// entry point ([`work`]) as before.
+/// entry point ([`work`]) as before. A staged run whose runner refuses
+/// readiness refuses with it instead: it never runs steps 1-6 or T.
 pub(super) fn resumable(
     ops: &Operations,
     objects: &Objects,
@@ -805,7 +808,12 @@ pub(super) fn resumable(
     intent: &Intent,
     runner: &dyn SuffixRunner,
 ) -> Result<Option<TransferLanded>, ApiError> {
-    if runner.ready().is_err() {
+    if let Err(error) = runner.ready() {
+        // A staged run is for its stage's suffix alone: it never falls
+        // through to steps 1-6 and T (the slices 3-4 review's finding 1).
+        if runner.staged().is_some() {
+            return Err(error);
+        }
         return Ok(None);
     }
     let found = match stage(ops, intent)? {
@@ -854,13 +862,27 @@ fn stage_unreadable() -> ApiError {
     )
 }
 
+/// 422: the operation is not a transfer, so it has no suffix stage.
+pub(super) fn not_a_transfer() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "not_a_transfer",
+        "the operation is not a transfer, so it has no suffix to stage",
+    )
+}
+
 /// DD-009 E7 (item 0 amendment 3 P3): the suffix-live stage of the
 /// transfer `intent`, read-only, in this order:
-/// - T landed and sealed (the [`landed`] read), in a transfer that does
-///   not end at T ([`ends_at_t`]);
+/// - a transfer (else 422 `not_a_transfer`) that has not ended (else 409
+///   `operation_terminal`);
+/// - T landed and sealed (the [`landed`] read; else 409
+///   `transfer_not_landed`), in a transfer that does not end at T
+///   ([`ends_at_t`]);
 /// - the reservation T ran under (`resolve_suffix_reservation`);
 /// - its retained claim's exact bytes and ETag, read through the operation
-///   records' store, which holds the phase-two journal ([`journal`]);
+///   records' store, which holds the phase-two journal ([`journal`]): 409
+///   `transfer_refused` if it vanished, 503 `transfer_indeterminate` if it
+///   cannot be read now;
 /// - the reservation resolved again, so the bytes are of a claim that
 ///   still names it;
 /// - the predecessor's fence plus one, which the next suffix claim takes.
@@ -873,7 +895,12 @@ pub(super) fn suffix_stage(
     intent: &Intent,
 ) -> Result<SuffixStage, ApiError> {
     use crate::server::failover::operations::phase_two::reservation_context::resolve_suffix_reservation;
-    let (target, _) = transfer_of(intent)?;
+    let Payload::Transfer { target, .. } = &intent.payload else {
+        return Err(not_a_transfer());
+    };
+    if ops.terminal(&intent.operation_id)?.is_some() {
+        return Err(super::ended());
+    }
     authority.names(target)?;
     let landed = landed(ops, intent)?.ok_or_else(not_landed)?;
     if ends_at_t(objects, intent, &landed)? {
@@ -937,13 +964,13 @@ pub(super) fn suffix(
 ) -> Result<Option<SuffixRun>, ApiError> {
     let (target, _) = transfer_of(intent)?;
     authority.names(target)?;
-    let landed = landed(ops, intent)?.ok_or_else(state_invalid)?;
+    let landed = Arc::new(landed(ops, intent)?.ok_or_else(state_invalid)?);
     if ends_at_t(objects, intent, &landed)? {
         return Ok(None);
     }
     runner.ready()?;
     let predecessor = ops.suffix_predecessor(&intent.operation_id)?;
-    let owned = match runner.staged() {
+    let owned = Arc::new(match runner.staged() {
         Some(staged) => ops.claim_staged_suffix(
             objects,
             intent,
@@ -953,7 +980,7 @@ pub(super) fn suffix(
             &predecessor,
         )?,
         None => ops.claim_suffix(objects, intent, attempt, &landed, &predecessor)?,
-    };
+    });
     match runner.run(ops, &owned, &landed)? {
         SuffixResult::Pending(pending) => Ok(Some(SuffixRun::Pending(pending.reason))),
         SuffixResult::Complete(completion) => {

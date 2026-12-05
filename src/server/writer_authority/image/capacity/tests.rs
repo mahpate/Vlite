@@ -66,6 +66,7 @@ fn parser_accepts_exact_bytes() {
         file.file_sha256,
         crate::server::cloud_backup::sha_hex(&bytes)
     );
+    assert_eq!(file.bytes(), bytes.as_slice());
 }
 
 #[test]
@@ -566,6 +567,9 @@ fn child(root: &Path, name: &str, budget: u64) -> std::process::Child {
         .env("VLITE_C1_CHILD_ROOT", root)
         .env("VLITE_C1_CHILD_NAME", name)
         .env("VLITE_C1_CHILD_BUDGET", budget.to_string())
+        // The child's own libtest lines must not join the parent's stdout,
+        // which CI reads as one section per required group (W2).
+        .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap()
 }
@@ -769,6 +773,36 @@ fn platform_checks_binary_filesystem_os_and_architecture() {
         ));
     }
 }
+
+thread_local! {
+    static EXECUTABLE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`fresh_binary_sha256`]'s test seam: this thread's stand-in executable.
+pub(super) fn executable() -> Option<PathBuf> {
+    EXECUTABLE.with(|executable| executable.borrow().clone())
+}
+
+/// Decision 41: D9's `runtime()` hashes the executable on every call, so a
+/// changed file changes the hash; the start's per-process memo is never
+/// consulted. Without a stand-in both hash the same running binary.
+#[test]
+fn the_fresh_binary_hash_reads_the_executable_on_every_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vlite-server");
+    fs::write(&path, b"first").unwrap();
+    EXECUTABLE.with(|executable| *executable.borrow_mut() = Some(path.clone()));
+    let first = fresh_binary_sha256();
+    fs::write(&path, b"second").unwrap();
+    let second = fresh_binary_sha256();
+    EXECUTABLE.with(|executable| *executable.borrow_mut() = None);
+    assert_eq!(first, Some(digest(b"first")));
+    assert_eq!(second, Some(digest(b"second")));
+    let running = fresh_binary_sha256();
+    assert_eq!(running, running_binary_sha256());
+    assert!(running.is_some_and(|digest| hex(&digest, 64)));
+}
+
 #[test]
 fn parser_rejects_unknown_duplicate_and_oversized_documents() {
     for pointer in ["", "/platform", "/restore_envelope"] {
