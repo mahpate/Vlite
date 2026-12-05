@@ -653,10 +653,51 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     $environment = @()
     if ($container.Contains('env')) { $environment = $container.env }
     if ($environment -isnot [array]) { throw "$label env must be an array" }
+    # Pre-go review F2 (rulings R1 and R2): env is exactly what templates.ps1 generates for this role, so no credential
+    # or other value reaches a body, the plan or evidence. An app carries the four projection-witness variables, in
+    # templates.ps1's order, with this run's values: identity.deploymentId (in the product witness's grammar), the planned
+    # app's name, its template role in lower case and the secret generation. The job carries none. No refusal echoes a value.
+    $witness = [string[]]@('VLITE_HA_PROJECTION_DEPLOYMENT_ID', 'VLITE_HA_PROJECTION_APP_NAME', 'VLITE_HA_PROJECTION_ROLE',
+        'VLITE_HA_PROJECTION_GENERATION')
+    $expected = [string[]]@()
+    $derived = [string[]]@()
+    if (-not $job) {
+        if ($Context.deploymentId -isnot [string] -or $Context.deploymentId -cnotmatch '\A[a-z0-9][a-z0-9-]{0,62}\z') {
+            throw ("identity.deploymentId must match ^[a-z0-9][a-z0-9-]{0,62}`$, the product's projection-witness grammar " +
+                "(secret_projection.rs): $label env carries it as VLITE_HA_PROJECTION_DEPLOYMENT_ID (pre-go review F2)")
+        }
+        $appName = $resourceId.Substring($resourceId.LastIndexOf([char]'/') + 1)
+        $templateRole = 'writer'
+        if ([string]::Equals($Role, 'gw', [StringComparison]::Ordinal)) { $templateRole = 'gateway' }
+        $generation = [string][int]$script:VLiteS8SecretGeneration
+        $expected = [string[]]@($Context.deploymentId, $appName, $templateRole, $generation)
+        $derived = [string[]]@('identity.deploymentId', "the planned app name $appName", $templateRole, $generation)
+    }
+    $listed = [Collections.Generic.List[string]]::new()
     foreach ($variable in $environment) {
         if ($variable -isnot [Collections.IDictionary] -or $variable.name -isnot [string]) { throw "$label env entries need a name" }
         if ($variable.name -ceq 'VLITE_HA_CONTROL') { throw "$label sets VLITE_HA_CONTROL: barrier hooks are S7-only (decision 20b)" }
         if ($variable.Contains('secretRef')) { throw "$label must not read a secret from env (secrets are files under /run/vlite)" }
+        # Decision 27(a): w0's own rule below refuses its memory bindings, with its own message.
+        if ([string]::Equals($Role, 'w0', [StringComparison]::Ordinal) -and
+            [string]::Equals($variable.name, 'VLITE_MEMORY_BINDINGS_FILE', [StringComparison]::Ordinal)) { continue }
+        if ($job) {
+            throw "$label env must be empty, as templates.ps1's job env is: no variable is admitted, so no credential reaches a body, the plan or evidence (pre-go review F2)"
+        }
+        $at = [Array]::IndexOf($witness, $variable.name)
+        if ($at -lt 0) {
+            throw "$label env may set only the four VLITE_HA_PROJECTION_* variables templates.ps1 generates for this role: no other variable is admitted, so no credential reaches a body, the plan or evidence (pre-go review F2)"
+        }
+        if (-not [string]::Equals((Get-VLiteS8SortedKeys $variable), 'name,value', [StringComparison]::Ordinal) -or $variable.value -isnot [string]) {
+            throw "$label env entries must be exactly {name, value} with a string value, as templates.ps1 generates them: no valueFrom or other field (pre-go review F2)"
+        }
+        if (-not [string]::Equals($variable.value, $expected[$at], [StringComparison]::Ordinal)) {
+            throw "$label env $($witness[$at]) must be $($derived[$at]), as templates.ps1 derives it for this role and run (pre-go review F2)"
+        }
+        $listed.Add($witness[$at])
+    }
+    if (-not $job -and -not [string]::Equals(($listed -join ','), ($witness -join ','), [StringComparison]::Ordinal)) {
+        throw "$label env must set each of the four VLITE_HA_PROJECTION_* variables once, in templates.ps1's order: VLITE_HA_PROJECTION_DEPLOYMENT_ID, VLITE_HA_PROJECTION_APP_NAME, VLITE_HA_PROJECTION_ROLE, VLITE_HA_PROJECTION_GENERATION (pre-go review F2)"
     }
     $volumes = @()
     if ($template.Contains('volumes')) { $volumes = $template.volumes }
@@ -1013,7 +1054,7 @@ function Test-VLiteS8Inputs {
         $admitted = @{}
         # F2d ruling 1: drv is admitted against w0's admitted body.
         $context = @{ ids = (Get-VLiteS8RunIds $Inputs.runId); imageReference = $Inputs.image.reference
-            maxReplicas = $Inputs.limits.maxReplicas; admitted = $admitted }
+            maxReplicas = $Inputs.limits.maxReplicas; admitted = $admitted; deploymentId = $Inputs.identity.deploymentId }
         foreach ($role in 'w0', 'gw', 'drv') {
             $admitted[$role] = Read-VLiteS8RecordJson $InputRoot $Inputs.bodies[$role] "bodies.$role"
             Assert-VLiteS8Body $role $admitted[$role] $context

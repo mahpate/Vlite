@@ -275,8 +275,17 @@ try {
             # F2d ruling 1 (section 8): drv's own template is the capacity probe on w0's root.
             'drv' { @('writer-image-probe', '--writer-image-root', '/data/writer-images') }
         }
+        # Pre-go review F2: each role's env is templates.ps1's for it, with this run's values. An app carries the four
+        # projection-witness variables (templates.ps1:646-652), and the job none (:972).
+        $environment = @()
+        if ($Role -cne 'drv') {
+            $environment = @(@{ name = 'VLITE_HA_PROJECTION_DEPLOYMENT_ID'; value = 'deployment-1' },
+                @{ name = 'VLITE_HA_PROJECTION_APP_NAME'; value = "vha-s8-$runId-$Role" },
+                @{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $(if ($Role -ceq 'gw') { 'gateway' } else { 'writer' }) },
+                @{ name = 'VLITE_HA_PROJECTION_GENERATION'; value = '1' })
+        }
         $container = @{ name = 'vlite'; image = $imageReference; command = @('/usr/local/bin/vlite-server'); args = $arguments
-            env = @(@{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $Role }); resources = @{ cpu = 0.5; memory = '1Gi' }
+            env = $environment; resources = @{ cpu = 0.5; memory = '1Gi' }
             volumeMounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' }, @{ volumeName = 'vlite-data'; mountPath = '/data' }) }
         $names = @($script:VLiteS8SecretNames[$Role])
         $template = @{ containers = @($container); volumes = @(
@@ -868,6 +877,130 @@ try {
     Assert (-not $noRows.Valid -and ($noRows.Reasons -join '; ') -ceq $script:VLiteS8CapacityNoWriterRow) "Validation admitted no writer row: $($noRows.Reasons -join '; ')"
     $undeclared = Test-VLiteS8Inputs $manifest $scratch $local -CapacityRows { Get-VLiteS8CapacityRows { , @([ordered]@{ id = 'S8-04'; disposition = 'live'; uses = @('w0'); capacity = $null }) } }
     Assert (-not $undeclared.Valid -and ($undeclared.Reasons -join '; ') -ceq $script:VLiteS8CapacityRowsUndeclared) "Validation admitted a w0 row without its terms: $($undeclared.Reasons -join '; ')"
+    # Pre-go review F2 (coordinator rulings R1 and R2): a body's env is exactly what templates.ps1 generates for its role.
+    # w0 and gw carry its four projection-witness variables with this run's values, in its order (templates.ps1:646-652):
+    # identity.deploymentId, the planned app name, the role in lower case and the secret generation. drv carries none, as
+    # templates.ps1's job carries none (:972). Every other variable, value or field refuses, and no refusal echoes a value,
+    # so a literal credential in a body never reaches the plan, its output or evidence.
+    # templates.ps1 needs PowerShell 7.2, so on both shells the suite reads its env lines rather than running it.
+    $templateLines = @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'deploy/azure-container-apps/ha/templates.ps1')) | ForEach-Object { $_.Trim() })
+    $templateEnv = @("@{ name = 'VLITE_HA_PROJECTION_DEPLOYMENT_ID'; value = `$Config.DeploymentId }",
+        "@{ name = 'VLITE_HA_PROJECTION_APP_NAME'; value = `$Config[`"`${Role}Name`"] }",
+        "@{ name = 'VLITE_HA_PROJECTION_ROLE'; value = `$Role.ToLowerInvariant() }",
+        "@{ name = 'VLITE_HA_PROJECTION_GENERATION'; value = [string][int]`$Config.SecretGeneration }")
+    $templateEnvAt = [Array]::IndexOf([string[]]$templateLines, $templateEnv[0])
+    Assert ($templateEnvAt -gt 0 -and $templateLines[$templateEnvAt - 1] -ceq 'env = @(' -and $templateLines[$templateEnvAt + 4] -ceq ')' -and
+        @(0..3 | Where-Object { $templateLines[$templateEnvAt + $_] -ceq $templateEnv[$_] }).Count -eq 4 -and
+        @($templateLines | Where-Object { $_.Contains('VLITE_HA_PROJECTION_') }).Count -eq 4) 'templates.ps1''s app env is no longer the four projection-witness variables S8 admits'
+    Assert (@($templateLines | Where-Object { $_ -ceq 'env = @()' }).Count -eq 1 -and @($templateLines | Where-Object { $_ -clike 'env = *' }).Count -eq 2) 'templates.ps1''s job env is no longer empty, or another template carries env'
+    # The product's witness reads exactly these variables, and DEPLOYMENT_ID's grammar is the one admission checks.
+    $projectionLines = @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'src/server/secret_projection.rs')) | ForEach-Object { $_.Trim() })
+    foreach ($line in @('pub const ENV_DEPLOYMENT_ID: &str = "VLITE_HA_PROJECTION_DEPLOYMENT_ID";', 'pub const ENV_APP_NAME: &str = "VLITE_HA_PROJECTION_APP_NAME";',
+        'pub const ENV_ROLE: &str = "VLITE_HA_PROJECTION_ROLE";', 'pub const ENV_GENERATION: &str = "VLITE_HA_PROJECTION_GENERATION";',
+        '"deployment ID must match ^[a-z0-9][a-z0-9-]{0,62}$",')) {
+        Assert (@($projectionLines | Where-Object { $_ -ceq $line }).Count -eq 1) "secret_projection.rs no longer has exactly one line: $line"
+    }
+    function Get-TemplateEnv([string]$Role, [string]$DeploymentId) {
+        # templates.ps1's derivation with S8's values: Config.DeploymentId is identity.deploymentId, the app name is the
+        # planned app's, the role is its template role's in lower case (w0 is a Writer, gw the Gateway), and the
+        # generation is s8-secrets.ps1's. The job's template carries no env.
+        if ($Role -ceq 'drv') { return , @() }
+        $templateRole = 'Writer'
+        if ($Role -ceq 'gw') { $templateRole = 'Gateway' }
+        return , @([ordered]@{ name = 'VLITE_HA_PROJECTION_DEPLOYMENT_ID'; value = $DeploymentId },
+            [ordered]@{ name = 'VLITE_HA_PROJECTION_APP_NAME'; value = "vha-s8-$runId-$Role" },
+            [ordered]@{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $templateRole.ToLowerInvariant() },
+            [ordered]@{ name = 'VLITE_HA_PROJECTION_GENERATION'; value = [string][int]$script:VLiteS8SecretGeneration })
+    }
+    function Get-EnvRefusal([string]$Kind, [string]$Role, [string]$Name, [string]$Derived) {
+        $label = "bodies.$Role"
+        if ($Kind -ceq 'other') { return "$label env may set only the four VLITE_HA_PROJECTION_* variables templates.ps1 generates for this role: no other variable is admitted, so no credential reaches a body, the plan or evidence (pre-go review F2)" }
+        if ($Kind -ceq 'job') { return "$label env must be empty, as templates.ps1's job env is: no variable is admitted, so no credential reaches a body, the plan or evidence (pre-go review F2)" }
+        if ($Kind -ceq 'entry') { return "$label env entries must be exactly {name, value} with a string value, as templates.ps1 generates them: no valueFrom or other field (pre-go review F2)" }
+        if ($Kind -ceq 'value') { return "$label env $Name must be $Derived, as templates.ps1 derives it for this role and run (pre-go review F2)" }
+        if ($Kind -ceq 'order') { return "$label env must set each of the four VLITE_HA_PROJECTION_* variables once, in templates.ps1's order: VLITE_HA_PROJECTION_DEPLOYMENT_ID, VLITE_HA_PROJECTION_APP_NAME, VLITE_HA_PROJECTION_ROLE, VLITE_HA_PROJECTION_GENERATION (pre-go review F2)" }
+        if ($Kind -ceq 'deployment') { return "identity.deploymentId must match ^[a-z0-9][a-z0-9-]{0,62}`$, the product's projection-witness grammar (secret_projection.rs): $label env carries it as VLITE_HA_PROJECTION_DEPLOYMENT_ID (pre-go review F2)" }
+        throw "unknown env refusal kind $Kind"
+    }
+    function Set-BodyEnv($Manifest, [string]$Role, $Environment) {
+        $body = New-TestBody $Role
+        $body.properties.template.containers[0].env = $Environment
+        $Manifest.bodies[$Role] = Write-JsonRecord (New-Name "body-$Role") $body
+    }
+    # The fixture's bodies are each role's template env, and admission takes each of them, rebuilt or with drv's absent.
+    foreach ($role in 'w0', 'gw', 'drv') {
+        Assert ((ConvertTo-VLiteS8Canonical @((New-TestBody $role).properties.template.containers[0].env)) -ceq
+            (ConvertTo-VLiteS8Canonical (Get-TemplateEnv $role $manifest.identity.deploymentId))) "The fixture's $role env is not templates.ps1's for it"
+    }
+    $longDeployment = 'd' + ('0' * 61) + 'z'
+    foreach ($case in @(
+        @('each role''s env rebuilt from templates.ps1''s derivation', { param($m) foreach ($role in 'w0', 'gw', 'drv') { Set-BodyEnv $m $role (Get-TemplateEnv $role 'deployment-1') } }),
+        @('drv without an env field', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].Remove('env') } }),
+        @('a 63-character deployment ID that both apps carry', { param($m) $m.identity.deploymentId = $longDeployment
+            foreach ($role in 'w0', 'gw') { Set-BodyEnv $m $role (Get-TemplateEnv $role $longDeployment) } })
+    )) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert $result.Valid "Env acceptance '$($case[0])' refused: $($result.Reasons -join '; ')"
+    }
+    # A synthetic credential: never a real one, and its value must appear in no refusal.
+    $envSecret = 'vlite-synthetic-' + [guid]::NewGuid().ToString('N')
+    $gwName = "vha-s8-$runId-gw"
+    foreach ($case in @(
+        @('a literal auth token on w0', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; value = $envSecret } } }, (Get-EnvRefusal 'other' 'w0')),
+        @('a literal auth token on gw', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; value = $envSecret } } }, (Get-EnvRefusal 'other' 'gw')),
+        @('a literal auth token on drv', { param($m) Set-BodyEnv $m 'drv' @(@{ name = 'VLITE_AUTH_TOKEN'; value = $envSecret }) }, (Get-EnvRefusal 'job' 'drv')),
+        @('an admin token before the witness', { param($m) Set-BodyEnv $m 'w0' (@(@{ name = 'VLITE_ADMIN_TOKEN'; value = $envSecret }) + (Get-TemplateEnv 'w0' 'deployment-1')) }, (Get-EnvRefusal 'other' 'w0')),
+        @('an unknown variable', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env += @{ name = 'RUST_LOG'; value = 'trace' } } }, (Get-EnvRefusal 'other' 'gw')),
+        @('memory bindings on gw', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_MEMORY_BINDINGS_FILE'; value = '/run/vlite/memory-bindings.json' } } }, (Get-EnvRefusal 'other' 'gw')),
+        @('memory bindings on drv', { param($m) Set-BodyEnv $m 'drv' @(@{ name = 'VLITE_MEMORY_BINDINGS_FILE'; value = '/run/vlite/memory-bindings.json' }) }, (Get-EnvRefusal 'job' 'drv')),
+        @('a witness name in another case', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env[2].name = 'vlite_ha_projection_role' } }, (Get-EnvRefusal 'other' 'w0')),
+        @('the witness on the job', { param($m) Set-BodyEnv $m 'drv' (Get-TemplateEnv 'gw' 'deployment-1') }, (Get-EnvRefusal 'job' 'drv')),
+        @('a credential as the deployment ID', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env[0].value = $envSecret } }, (Get-EnvRefusal 'value' 'gw' 'VLITE_HA_PROJECTION_DEPLOYMENT_ID' 'identity.deploymentId')),
+        @('another app''s name', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env[1].value = "vha-s8-$runId-w0" } }, (Get-EnvRefusal 'value' 'gw' 'VLITE_HA_PROJECTION_APP_NAME' "the planned app name $gwName")),
+        @('the writer role on the gateway', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env[2].value = 'writer' } }, (Get-EnvRefusal 'value' 'gw' 'VLITE_HA_PROJECTION_ROLE' 'gateway')),
+        @('S8''s own role name', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env[2].value = 'w0' } }, (Get-EnvRefusal 'value' 'w0' 'VLITE_HA_PROJECTION_ROLE' 'writer')),
+        @('another generation', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env[3].value = '2' } }, (Get-EnvRefusal 'value' 'w0' 'VLITE_HA_PROJECTION_GENERATION' '1')),
+        @('a noncanonical generation', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env[3].value = '01' } }, (Get-EnvRefusal 'value' 'gw' 'VLITE_HA_PROJECTION_GENERATION' '1')),
+        @('a credential as the generation', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env[3].value = $envSecret } }, (Get-EnvRefusal 'value' 'w0' 'VLITE_HA_PROJECTION_GENERATION' '1')),
+        @('a generation as a number', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env[3].value = 1 } }, (Get-EnvRefusal 'entry' 'gw')),
+        @('a variable from valueFrom', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env[3] = @{ name = 'VLITE_HA_PROJECTION_GENERATION'; valueFrom = @{ secretKeyRef = @{ name = 'gw-seed-g1'; key = 'seed' } } } } }, (Get-EnvRefusal 'entry' 'gw')),
+        @('a value beside valueFrom', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env[0].valueFrom = @{ fieldRef = @{ fieldPath = 'metadata.name' } } } }, (Get-EnvRefusal 'entry' 'w0')),
+        @('a witness without its value', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env[1].Remove('value') } }, (Get-EnvRefusal 'entry' 'w0')),
+        @('a witness with an extra field', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env[1].note = $envSecret } }, (Get-EnvRefusal 'entry' 'gw')),
+        @('a duplicate witness', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_HA_PROJECTION_ROLE'; value = 'gateway' } } }, (Get-EnvRefusal 'order' 'gw')),
+        @('a missing witness', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env = @($b.properties.template.containers[0].env[0..2]) } }, (Get-EnvRefusal 'order' 'w0')),
+        @('an app without env', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].Remove('env') } }, (Get-EnvRefusal 'order' 'gw')),
+        @('the witness out of order', { param($m) Set-Body $m 'w0' { param($b) $e = $b.properties.template.containers[0].env; $b.properties.template.containers[0].env = @($e[1], $e[0], $e[2], $e[3]) } }, (Get-EnvRefusal 'order' 'w0')),
+        @('a deployment ID other than the bodies''', { param($m) $m.identity.deploymentId = 'deployment-2' }, (Get-EnvRefusal 'value' 'w0' 'VLITE_HA_PROJECTION_DEPLOYMENT_ID' 'identity.deploymentId')),
+        @('an uppercase deployment ID', { param($m) $m.identity.deploymentId = 'Deployment-1' }, (Get-EnvRefusal 'deployment' 'w0')),
+        @('a 64-character deployment ID', { param($m) $m.identity.deploymentId = $longDeployment + 'z' }, (Get-EnvRefusal 'deployment' 'w0')),
+        @('a deployment ID that starts with a hyphen', { param($m) $m.identity.deploymentId = '-deployment-1' }, (Get-EnvRefusal 'deployment' 'w0')),
+        @('a deployment ID with a dot', { param($m) $m.identity.deploymentId = 'deployment.1' }, (Get-EnvRefusal 'deployment' 'w0')),
+        @('a deployment ID as a number', { param($m) $m.identity.deploymentId = 7 }, (Get-EnvRefusal 'deployment' 'w0'))
+    )) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        $reasons = @($result.Reasons) -join '; '
+        Assert (-not $result.Valid -and $reasons -ceq $case[2]) "Env case '$($case[0])' refused for the wrong reason: $($reasons.Replace($envSecret, '<synthetic>'))"
+        Assert (-not $reasons.Contains($envSecret)) "Env case '$($case[0])' echoed the synthetic value"
+    }
+    # A refused body reaches no output: ValidateInputs and Plan refuse it without a plan, and phase 2 refuses it before it
+    # builds the plan its result (and so the rehearsal's retained phase-2 result) would carry.
+    $envDeny = { param($request) throw 'offline: the env cases never reach a transport' }
+    $leaky = Copy-FreshManifest $manifest
+    Set-Body $leaky 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; value = $envSecret } }
+    foreach ($mode in 'ValidateInputs', 'Plan') {
+        $result = Invoke-VLiteS8Qualification $mode $leaky $scratch $local $envDeny
+        Assert ($result.status -ceq 'S8_REFUSED' -and -not $result.Contains('plan') -and (@($result.reasons) -join '; ') -ceq (Get-EnvRefusal 'other' 'w0')) "$mode admitted a body with a literal credential"
+        Assert (-not (@(Format-VLiteS8Result $result) -join "`n").Contains($envSecret) -and -not (ConvertTo-VLiteS8Canonical $result).Contains($envSecret)) "$mode output carries the synthetic credential"
+    }
+    $phaseTwoResult = @{}
+    Refuses { Invoke-VLiteS8PhaseTwo -Inputs $leaky -InputRoot $scratch -LocalState $local -Transport $envDeny -LedgerPath '' -BaselinePath '' `
+        -AllowNoProducerPolicy -Result $phaseTwoResult } ('(?-i)\A' + [regex]::Escape((Get-EnvRefusal 'other' 'w0')) + '\z')
+    Assert (-not $phaseTwoResult.Contains('plan') -and -not (ConvertTo-VLiteS8Canonical $phaseTwoResult).Contains($envSecret)) 'Phase 2''s result carries the refused body'
     # Section 8 (C2d): the frozen help line and the required flags are the candidate's own, so they can't drift from what
     # the image prints: vlite-server.rs's USAGE carries the line, and its SERVER_FLAGS lists each flag.
     $serverSource = [IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'src/bin/vlite-server.rs'))
@@ -6267,7 +6400,7 @@ try {
             "\Adriver step job vha-s8-$runId-drv-status: its readback after its start differs from the admitted body at template\.containers\[0\]\.volumeMounts\[0\]\.mountPath; $f2gStop\z", 'Running'),
         @('mount during the execution', 'GET', $f2gStatusExecution, 1, { param($Arm) $Arm.Items[$f2gStatusId].doc.properties.template.containers[0].volumeMounts[0].mountPath = '/run/elsewhere' }.GetNewClosure(),
             "its readback after its execution differs from the admitted body at template\.containers\[0\]\.volumeMounts\[0\]\.mountPath; $f2gStop\z", 'Running'),
-        @('template at the end', 'GET', $f2gStatusExecution, 1, { param($Arm) $Arm.Items[$f2gStatusId].executions[0].template.containers[0].env = @() }.GetNewClosure(),
+        @('template at the end', 'GET', $f2gStatusExecution, 1, { param($Arm) $Arm.Items[$f2gStatusId].executions[0].template.containers[0].env = @(@{ name = 'RUST_LOG'; value = 'trace' }) }.GetNewClosure(),
             "'s execution at its end differs from the admitted container at containers\[0\]\.env; $f2gStop\z", 'Running'),
         @('a second execution at the start', 'POST', $f2gStatusStart, 0, { param($Arm) & $f2gAddExecution $Arm 'vha-s8-foreign-1' 'Running' }.GetNewClosure(),
             "\Adriver step job vha-s8-$runId-drv-status shows 2 executions after its one start; the run stops\z", 'Dispatched'),
