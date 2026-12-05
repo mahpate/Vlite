@@ -1001,7 +1001,7 @@ The coordinator's answer to agent decisions 1–7 was sent with the adapter's ac
   - Its reason: "Misclassifying an applied-then-overwritten write as Lost is an evidence error."
 - **7.** M8: add the offered site-mismatch test to the control's test file, a test-only exception to the file's pool ownership.
 
-**Agent decision, for confirmation.** The ruling's "i.e." inverts review 69104bc4 F4 (`f1ded332`, which fixed `transfer_exact`): a readback unchanged from the expected-before version is `Unresolved`, because the request may yet land.
+**Agent decision, confirmed by the coordinator on `7a84ffba`.** The ruling's "i.e." inverts review 69104bc4 F4 (`f1ded332`, which fixed `transfer_exact`): a readback unchanged from the expected-before version is `Unresolved`, because the request may yet land.
 - So neither readback proves that the write never applied:
   - unchanged, the request may yet land (F4);
   - changed, the write may have applied first and been overwritten (the ruling).
@@ -1054,10 +1054,33 @@ Mutants: single edits in a copy outside the checkout (`Q:\Temp`), on Windows, `s
 | M8a | the control's epoch check dropped | the same test (its `epoch` case) |
 | M8b | the control's tenant check dropped | the same test (its `tenant` case) |
 
-Offered, not made: the control answers a CAS `Unresolved` with `authority_cas`, its existing code (`control.rs:628`).
-- So the S7 harness ledgers it as "refused" (`definite`, `tests/support/ha_disposable_writer/control.rs:446-450` and `1164-1171`). It already did so for the store's own `Unresolved`, a failed readback.
-- Mapping `Refused::Cas(AuthorityError::Unresolved, _)` to `transfer_unresolved` would make the harness ledger "unresolved".
-- `control.rs` is pool-owned, so this needs a ruling.
+Offered at `7a84ffba`, then made as authorized (`50331813`): the control answered a CAS `Unresolved` with `authority_cas`, its existing code (`control.rs:628`).
+- So the S7 harness ledgered it as "refused" (`definite`, `tests/support/ha_disposable_writer/control.rs:446-450` and `1164-1171`). It already did so for the store's own `Unresolved`, a failed readback.
+- Mapping `Refused::Cas(AuthorityError::Unresolved, _)` to `transfer_unresolved` makes the harness ledger "unresolved".
+
+### The control's unresolved arm (coordinator ruling on `7a84ffba`, `50331813`)
+
+The coordinator confirmed the agent decision above ("the shared CAS settles an unknown outcome only when the readback is its own record"). It also authorized this change to `control.rs`, which is pool-owned: `Refused::Cas(AuthorityError::Unresolved, _)` becomes `transfer_unresolved`, with `fail_run()` like the timeout path, "so an unresolved outcome is never ledgered as a definite refusal".
+- `control.rs`: that arm calls `fail_run()` (the owned barriers are disarmed and the gate closes) and answers `transfer_unresolved` ("CAS outcome unknown; it may still apply and is never retried").
+  - Every other refusal keeps its code.
+  - A lost readback after an applied CAS stays `authority_readback` (decision 2).
+- `control_tests.rs`: `transfer_unknown_cas_is_unresolved_and_disarms_owned_barriers_without_drop`. It uses the timeout test's helpers:
+  - a writer parked at an owned barrier is released;
+  - later `arm`, `release` and `disarm` answer `not_started`;
+  - in a child process, the journal has exactly one disarm, before `transfer_unresolved` is reported.
+  - The CAS is sent and not applied (`Fault::Before`), so the record is unchanged after it.
+- Red (Windows, `server`): the child answered `ERR authority_cas "Unresolved"`.
+- Green (Windows, `server`): 68 passed over `writer_authority::barrier`, the prepare-transfer and shared-CAS tests, `authority::tests` and `fencing_fault_tests`.
+- Mutants: single edits outside the checkout; Windows, `server`, selector `writer_authority::barrier`; pristine 25 passed. Three edits, all killed:
+  - CU1, the arm removed, so an unknown CAS is `authority_cas` again: the new test (the child answers `ERR authority_cas "Unresolved"`).
+  - CU2, the arm without `fail_run()`: the new test ("failure left its writer parked").
+  - CU3, every CAS refusal answered `transfer_unresolved`: `prepare_transfer_reports_cas_loss_and_changed_readback_without_retry`, where a definite loss stays `authority_cas`.
+- Linux (WSL Ubuntu, stable 1.99.1) on `50331813` (HA `6c311456` merged):
+  - `server`: 68 passed, 0 failed over the same selectors;
+  - `server,ha-fault-barriers`: 70 passed, 0 failed over them;
+  - the full lib, `server`: 4391 passed, 0 failed, 17 ignored;
+  - `cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+  - `cargo +1.89.0 check --locked --workspace --all-targets --all-features` (MSRV): clean.
 
 ## Slice C2: the split (coordinator ruling, 2026-12-02)
 

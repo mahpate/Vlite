@@ -625,6 +625,15 @@ impl Shared {
             Refused::Mismatch(_) => {
                 Error::new("authority_mismatch", "intent does not match observation")
             }
+            // Never a definite refusal: like the bounded wait, it fails the
+            // run, because the CAS may still apply.
+            Refused::Cas(AuthorityError::Unresolved, _) => {
+                self.fail_run();
+                Error::new(
+                    "transfer_unresolved",
+                    "CAS outcome unknown; it may still apply and is never retried",
+                )
+            }
             Refused::Cas(e, _) => Error::new("authority_cas", format!("{e:?}")),
             Refused::Readback(_, e) => Error::new("authority_readback", format!("{e:?}")),
             Refused::Changed(..) => Error::new("readback_changed", "authority changed after CAS"),
