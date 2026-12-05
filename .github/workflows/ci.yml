@@ -657,9 +657,35 @@ jobs:
   # tests)` or the target's name) and passes a target only when exactly its required cases ran and passed, so a
   # renamed or moved case fails here instead of passing unseen. It prints each tested executable's SHA-256 in
   # that section and writes a summary, which only a successful run retains. Cargo's stderr never shares a pipe
-  # with libtest's stdout; it follows the section. Linux, because s3-b2's I/O spies
-  # watch with inotify. The two jobs share one dependency cache. Their names are W1b's job names, so they set no
-  # `name:`. A kind still holding W1b's draft placeholder (s2-c) has no job yet.
+  # with libtest's stdout; it follows the section, uncoloured (`--color never`, whatever CARGO_TERM_COLOR says), since
+  # the executable is read from cargo's plain `Running` line. Linux, because s3-b2's I/O spies watch with inotify
+  # and s2-c's capacity tests are Linux's (statvfs, Unix modes); s2-c builds with the fault barriers (the runner's
+  # per-kind features). The three jobs share one dependency cache. Their names are W1b's job names, so they set no
+  # `name:`.
+  ha-s2-c:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ha-prerequisites
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Run the s2-c required cases that W1b names
+        run: python deploy/azure-container-apps/ha/s8-required-cases.py --kind s2-c --summary "$RUNNER_TEMP/ha-s2-c-result.json"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ha-s2-c-result
+          path: ${{ runner.temp }}/ha-s2-c-result.json
+          if-no-files-found: error
+
   ha-s3-b2:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -725,6 +751,8 @@ jobs:
   # sha256=<hex>`), where W2's producer reads it; on success, s8-required-cases.py --kind s7 requires every W1b S7
   # case `ok` in its target's log, nothing failed or ignored, and retains the result as ha-azurite-result. Cargo's
   # stderr goes to <target>.stderr and is printed after the section, never into libtest's stdout (print_stderr).
+  # Those cargo runs pass --color never: the toolchain action exports CARGO_TERM_COLOR=always, and the helper
+  # reads the executable from cargo's plain `Running` line only.
   ha-azurite:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -842,7 +870,7 @@ jobs:
               # DD-009 S7 bootstrap: `authority prepare-transfer` exists only in barrier builds.
               features=server,ha-fault-barriers
             fi
-            env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \
+            env "${evidence[@]}" cargo test --locked --color never --features "$features" --test "$target" \
               -- --ignored --test-threads=1 2>"$logs/$target.stderr" | tee "$log"
             code=${PIPESTATUS[0]}
             # The executable's hash, inside the target's section, where W2's producer reads it. Cargo names the
@@ -906,7 +934,7 @@ jobs:
               bindings+=("$variable=$name")
             done
             if [ "$code" -eq 0 ]; then
-              env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \
+              env "${bindings[@]}" cargo test --locked --color never --features server,ha-fault-barriers --lib \
                 -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>"$logs/lib.stderr" | tee "$log"
               code=${PIPESTATUS[0]}
             fi
@@ -1029,7 +1057,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-s3-b2, ha-cr-s4-1, ha-azurite]
+    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-s2-c, ha-s3-b2, ha-cr-s4-1, ha-azurite]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable check
