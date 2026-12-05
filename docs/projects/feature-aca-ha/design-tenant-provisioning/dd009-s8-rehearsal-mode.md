@@ -353,6 +353,8 @@ The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09
 | L3-F2: literal credential env | S7a's allowlist (`809ef8b1`): a body's env is exactly `templates.ps1`'s for its role | S7a's QDW block |
 | The writer witness's capacity file | S2's `55aeefd2`, in HA batch 71 | S2's drift guard and product tests |
 | W1b listing (coordinator ruling, 2026-12-05) | Run's start check calls `Assert-VLiteS8CapacityListed` | QDW: "Run did not check the W1b listing"; "A mode other than Run, or invalid inputs, checked the W1b listing"; "Run checked the W1b listing otherwise"; "Run's start check lost the W1b listing's refusal" |
+| Batch 72's merge of S3's run order: Plan's probe listing | `cc223e4f` wrapped `Get-VLiteS8SafetyProbePlanTargets`, which returns its list with a comma, in `@()`. One element then held all seven targets, so `-Mode Plan` and the rehearsal's command list refused valid inputs. `85261e84` takes the list as returned and orders it as the runner does | QDW: "Plan refused valid inputs" (red at `cc223e4f` on both shells, with "not an exact S8 resource ID"); "R2c: the probes sent other requests than Plan listed" (a Plan in the table's order) |
+| A suite case running the real Azure CLI (found by a batch-72 mutant) | With the cleanup exporter dropped, the e3 `-Mode Cleanup` case ran the live exporter, whose `az` asked the signed-in profile for a storage token. `ad31a960` runs the whole qualify suite with an empty Azure CLI profile and no CLI telemetry | QDW: "A case ran the Azure CLI" (its last check: its own empty profile and the command line cases' are still empty, since `az` writes its profile files on any run) |
 
 ## Not done
 
