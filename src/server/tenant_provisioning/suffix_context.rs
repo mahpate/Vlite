@@ -548,3 +548,10 @@ fn c4_refused(outcome: no_readers::Outcome) -> ApiError {
         format!("DD-009 E7 lane I: B's C4 for this stage {detail}; nothing was claimed"),
     )
 }
+
+/// DD-009 E7 item 8: the offline world that `production::run`'s end-to-end
+/// tests run over (S2's, `suffix_world.rs`): a seeded ABSENT tenant whose T
+/// landed and whose successor started at T's epoch.
+#[cfg(test)]
+#[path = "suffix_world.rs"]
+pub(super) mod world;
