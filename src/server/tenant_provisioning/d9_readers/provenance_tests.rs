@@ -166,12 +166,31 @@ fn provenance_refuses_a_name_that_is_not_the_bindings_key_under_the_operations_r
 }
 
 #[test]
+fn provenance_an_empty_evidence_prefix_roots_the_marker_at_the_container_root() {
+    // F.5: the S8 harness's per-run evidence target has the prefix "".
+    let binding = binding();
+    let at_root = format!("control/v1/revoked/{}.json", stem(&binding));
+    assert_eq!(revocation_marker("", &binding).unwrap(), at_root);
+    let evidence = Memory::default();
+    let verify = |evidence: &Memory| acceptance_provenance(&binding, &name(&binding), evidence, "");
+    verify(&evidence).expect("no marker at the container's root");
+    evidence.set_raw(&marker(&binding), b"{}");
+    verify(&evidence).expect("a marker under another prefix does not revoke");
+    evidence.set_raw(&at_root, b"{}");
+    refused(
+        verify(&evidence),
+        "acceptance is revoked",
+        "a marker at the container's root",
+    );
+}
+
+#[test]
 fn provenance_refuses_an_evidence_prefix_that_cannot_root_the_marker() {
     let binding = binding();
-    for prefix in ["s8-evidence/run-0123456789ab", ""] {
+    for prefix in ["s8-evidence/run-0123456789ab", "s8-evidence"] {
         refused(
             acceptance_provenance(&binding, &name(&binding), &Memory::default(), prefix),
-            "acceptance revocation marker has no evidence root",
+            "acceptance evidence prefix must be empty or end with /",
             prefix,
         );
     }

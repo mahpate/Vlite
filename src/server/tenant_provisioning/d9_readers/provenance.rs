@@ -11,8 +11,9 @@
 //!    `check_root`);
 //! 2. no W5 revocation marker exists for it. The reader makes one bounded GET
 //!    of `{evidence prefix}control/v1/revoked/{h}.json` in the actor-only
-//!    evidence store, where `{h}` is the key's 64-hex stem. NotFound passes.
-//!    A marker with any bytes refuses, and so does any other read outcome.
+//!    evidence store, where `{h}` is the key's 64-hex stem and the evidence
+//!    prefix is empty or ends with `/`. NotFound passes. A marker with any
+//!    bytes refuses, and so does any other read outcome.
 //!
 //! G reads the acceptance's exact bytes and native revision back from the
 //! trusted operations store before it calls this reader. Option A's
@@ -69,13 +70,18 @@ pub(in crate::server::tenant_provisioning) fn acceptance_provenance(
 
 /// W5's revocation marker for `binding`'s acceptance, in the evidence store
 /// rooted at `evidence_prefix`: `{evidence_prefix}control/v1/revoked/{h}.json`,
-/// where `{h}` is the 64-hex stem of G's acceptance key.
+/// where `{h}` is the 64-hex stem of G's acceptance key. The prefix is
+/// empty, the container's root as in the S8 harness's per-run evidence
+/// target (`dd009-d9-v1-values.md` F.5), or ends with `/`, as P1's
+/// `controls::check_prefix` requires.
 pub(in crate::server::tenant_provisioning) fn revocation_marker(
     evidence_prefix: &str,
     binding: &CampaignBinding,
 ) -> Result<String, ApiError> {
-    if !evidence_prefix.ends_with('/') {
-        return Err(missing("acceptance revocation marker has no evidence root"));
+    if !evidence_prefix.is_empty() && !evidence_prefix.ends_with('/') {
+        return Err(missing(
+            "acceptance evidence prefix must be empty or end with /",
+        ));
     }
     let key = acceptance_key(binding)?;
     let stem = key
