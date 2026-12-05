@@ -223,6 +223,7 @@ fn run(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded, context: 
 
 Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives in `suffix_context.rs`, so `transfer::SuffixRunner` stays `pub(super)`.
 - **Amended (item 8: amendment 3 note 4, section 11; the composition slice, section 13):** `QualifiedSuffixRunner::new(qualification, claim, invocation, intent, control)` replaces `new(VerifiedSuffixQualification)`. The runner keeps the invocation G verified, claims the stage B's C4 verified, and works on the control target that invocation was connected with.
+- **Amended (CR-I8-2, section 14):** `QualifiedSuffixRunner::new(qualification, claim, invocation, route, intent, control)` and `StagedSuffix::qualify(ops, objects, operation, invocation, route, control, c4)`. The run's successor route is read and decoded once (`--successor-route-file`), checked before the staged claim and again once claimed, and kept by the runner.
 - `transfer.rs` is no longer untouched: `SuffixRunner` gains `staged()` (section 11); `run` takes T and the grant shared (`&Arc<TransferLanded>`, `&Arc<SuffixOwned>`); and `resumable` refuses with a staged runner's `ready()` refusal (section 13).
 
 ## 4. D9 and C4 (rulings 5 and 6, as decision 35 amends them)
@@ -1012,7 +1013,7 @@ All 13 guard mutants and the 3 reds are killed in their final round.
 - **Amendment 3, note 4** (lane I's own scaffold): `QualifiedSuffixRunner::new(qualification, claim)` replaces item 0's `new(VerifiedSuffixQualification)`, because every qualified run claims its stage. `transfer::SuffixRunner::staged` defaults to `None`, so every other runner is unchanged.
 
 **`work`'s suffix flags** (P3's frozen line):
-- `work` admits `--suffix-attempt`, `--suffix-fence`, `--campaign-binding-file`, `--evidence-target-file`, `[--evidence-shared-key-file]`, `--c4-foundation-file` and `--c4-live-file`. No other verb does.
+- `work` admits `--suffix-attempt`, `--suffix-fence`, `--campaign-binding-file`, `--evidence-target-file`, `[--evidence-shared-key-file]`, `--c4-foundation-file` and `--c4-live-file`, and since CR-I8-2 (section 14) `--successor-route-file`. No other verb does.
 - They come all together: each missing one is named (`<flag> is required with the suffix flags`).
 - They apply only to the work of one transfer, so they need `--operation` and `--authority-target-file`.
 - `--suffix-attempt` must be in the live packet's grammar (`campaign_binding::stage_id`, `[A-Za-z0-9._-]{1,128}`). `--suffix-fence` must be a positive safe integer in canonical decimal (`campaign_binding::stage_fence`: digits only, no sign, no leading zero, at most 2^53-1). Both are as `transfer-stage` prints them.
@@ -1328,3 +1329,83 @@ Changed:
 - `cargo test --locked --features server --lib -j 6 --no-fail-fast`: 3992 passed, 0 failed, 13 ignored. The four extra one-test results in its output are child-process re-runs of the lib binary.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -j 6 -- -D warnings`: exit 0 (CI's lint toolchain).
 - `node --test tests/admin_tools.test.cjs`: passed.
+
+## 14. Lane I: CR-I8-2, the staged run's successor route (item 8)
+
+CR-I8-2 was approved on 2026-12-04 with additions 1-5. PA (pool plan 42e7bda4, `81292544`) is the pure core, `successor_route.rs`: `decode`, and `check`, which runs checks 1-3 and the URL rules. This slice wires it into flag mode. Request mode (`suffix.values.successor_route`, amendment 1 to the section 1.8 addendum) is P5's.
+
+**The flag.** `work`'s staged-suffix flags gain `--successor-route-file <file>`. It is required together with the others (`admin.rs`: `SUFFIX`, `USAGE`), so `work` now admits eight suffix flags, the last of which, `--evidence-shared-key-file`, is optional.
+
+**The read (addition 1).** `StagedSuffix::runner` reads the file before any other file, and before connecting (`successor_route::read`). The read:
+- reads the file once, taking at most 16 KiB + 1 bytes;
+- passes the bytes to `successor_route::decode`, which refuses anything over 16 KiB, anything that is not UTF-8 JSON, duplicate keys and unknown fields (`control_state::Route` is `deny_unknown_fields`);
+- refuses each failure with 400 `invocation_file_invalid`, naming the flag and never the contents.
+
+**The frozen value.** The decoded route is the invocation's one route:
+- `qualify` passes it to `staged_transfer`;
+- `QualifiedSuffixRunner` keeps it (`new(qualification, claim, invocation, route, intent, control)`; section 3 is amended);
+- `production::run` will give this same value to `RouteAdapter::new` and to K's `target_route` (PB's `absent_inputs(claimed, route)`).
+
+**Where the checks run.** Both checks run `check_route` and refuse 409 `invocation_binding_mismatch`, naming the check and never a value:
+- **before the staged claim:** in `staged_transfer`, after the transfer, slot and cancellation checks and before B's C4. T must have landed first (`transfer::landed`, else 409 `transfer_not_landed`), because check 1 needs T's epoch. A refusal consumes no C4 invocation and writes nothing;
+- **again once claimed:** in `QualifiedSuffixRunner::run`, immediately after `claimed_shared`, over the claimed T's epoch and a fresh read of the held control state. A refusal there leaves the grant, the slot, the reservation and the guard held.
+
+**What `check_route` compares with.** Every expected value comes from a trusted live source, never from the route:
+- the tenant: the campaign binding's `scope.tenant_id`;
+- the epoch: T's landed epoch (`TransferLanded::epoch`);
+- the lineage: the binding's `scope.lineage`. `connect` resolved the binding's product half from the live authority record, so it is the record's lineage;
+- the app: the Transfer target's `app_resource_id`;
+- the binding generation: `ROUTE_BINDING_GENERATION` = 0, disposable-v1's (addition 3). `production::run` gives the same constant to `writer_admission::Adapter::new`, and its pin test lands with it;
+- the predecessor, for a routed tenant (the slot's `expected_route` is `Some`): the directory's record for the tenant. It must be present, or the run refuses `check 3 (expected_route)`.
+
+**After publication (lane I's decision; the CR is silent).** Once this transfer has published its route, the slot holds a receipt, and the directory's record is the published route, not the predecessor. So check 3 cannot run again against the predecessor. A routed tenant's retry would otherwise always refuse. With a receipt, `check_route` instead requires the published route to be exactly this route: the receipt's `route_digest` and the directory's record. That is check 3 by induction, because a route is only published by a run that passed these checks. Any other route refuses `check 3 (published)` before B, so it can never publish.
+
+**Tests** (in `server::tenant_provisioning`):
+
+| Test | Pins |
+|---|---|
+| `admin::tests::transfer_verbs::cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer` | `--successor-route-file` is required with the other suffix flags; `USAGE` names it |
+| `admin::tests::transfer_verbs::cli_a_staged_work_decides_its_runner_first_from_its_own_files` | Addition 1: a missing file, a file one byte over 16 KiB, a file that is not a route, one with an unknown field and one with a duplicate key each refuse 400 `invocation_file_invalid`, naming the flag and never echoing a planted value. They refuse even when the evidence target file is missing, so the route is read first. A route padded to exactly 16 KiB is read |
+| `trusted_invocation::tests::item8_a_staged_run_checks_its_transfer_before_b` | Gains a row: a transfer whose T has not landed refuses 409 `transfer_not_landed` before B, because check 1 needs T's epoch |
+| `trusted_invocation::tests::cr_i8_2_a_staged_run_checks_its_successor_route_before_b` | Addition 4: 21 rows, one per derived field, fixed field and URL rule, each refused before B, with B never asked, nothing written and the settler's grant held. The fixture's route reaches B twice: the same file twice is idempotent |
+| `trusted_invocation::tests::cr_i8_2_a_routed_tenant_checks_its_anchored_predecessor` | Check 3: the predecessor's audience and lineage pass. Another audience, another lineage, an anchor of another route, and an anchored route missing from the directory each refuse before B |
+| `trusted_invocation::tests::cr_i8_2_a_published_route_admits_only_itself` | After publication, for a bootstrap and for a routed tenant: the same route reaches B; another route, which passes checks 1 and 2, refuses `check 3 (published)` |
+| `trusted_invocation::tests::cr_i8_2_a_claimed_run_checks_its_route_again` | After the claim: a route at another epoch, and a route that another run published over after qualification, each refuse in `run` with custody held. The journal names the claimed stage at its fence, unclosed, and the slot stays the transfer's |
+
+**Red.** The two CLI tests compile against the pre-change code, and both fail by assertion (`cri82-red-cli.txt`): the pre-change parser answers "argument N is not an option of this command". The four `trusted_invocation` tests cannot compile against the pre-change signatures, because `qualify` and `QualifiedSuffixRunner::new` gain the route. Their red is the R-mutants M1 and M2 below, which restore the pre-change behaviour.
+
+**Mutants** (`mutations-cri82.ps1` over `mutate2.ps1`, in the S5 session files). Each is one exact replacement, restored and hash-checked after its run. The selector is `server::tenant_provisioning`, after a genuine baseline (1114 passed, 1 failed, 1 ignored. The one failure was lane B's `seed::no_readers_authorization::tests::b1_foreign_tenant_lineage_identity_and_target_refuse`: its own `run(&env)` returned `Pending(Unreadable)` from its local staging I/O. It passed in all 16 mutant runs, 5 times out of 5 alone, and in its module's 52-test run. It is a load flake, unrelated to this slice, and I reported it to the coordinator).
+
+| Id | Patch | Killed by |
+|---|---|---|
+| CR82-M1 | the pre-claim `check_route(..)` in `staged_transfer` removed: the pre-change behaviour | `cr_i8_2_a_staged_run_checks_its_successor_route_before_b`, `cr_i8_2_a_routed_tenant_checks_its_anchored_predecessor`, `cr_i8_2_a_published_route_admits_only_itself` |
+| CR82-M2 | the claimed re-check in `run` removed: the pre-change behaviour | `cr_i8_2_a_claimed_run_checks_its_route_again` |
+| CR82-M3 | the receipt ignored: `match (None::<&control_state::Receipt>, expected_route)` | published, claimed |
+| CR82-M4 | the published route not compared: `if false && (..)` | published, claimed |
+| CR82-M4b | the receipt's digest compared, but not the directory record | survived: enforced upstream. `valid_slot` already requires the record's digest, lineage and epoch to be the receipt's |
+| CR82-M5 | an anchored route missing from the directory treated as no predecessor | routed |
+| CR82-M6 | `tenant: &route.tenant` | staged |
+| CR82-M7 | `landed_epoch: route.epoch.unwrap_or(landed_epoch)` | staged, claimed |
+| CR82-M8 | `lineage: &format!("{:016x}", route.lineage)` | staged |
+| CR82-M9 | `app_resource_id: &target.environment_resource_id` | staged, routed and published, plus `item8_a_qualified_run_claims_exactly_its_verified_stage` and `item8_b_then_g_qualify_a_stage_before_any_claim`: the fixture's route no longer passes |
+| CR82-M10 | `binding_generation: route.binding_generation` | staged |
+| CR82-M11 | `predecessor: predecessor.filter(\|_\| false)` | routed |
+| CR82-M12 | the route read after `connect` | `cli_a_staged_work_decides_its_runner_first_from_its_own_files` |
+| CR82-M13 | `file.take(MAX_ROUTE_BYTES as u64)`: the bound off by one | `cli_a_staged_work_decides_its_runner_first_from_its_own_files` |
+| CR82-M14 | `SUFFIX[..6]`: the flag optional | `cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer` |
+| CR82-M15 | an unlanded T refused `operation_terminal` (`ok_or_else(slot_ended)`) | survived the campaign: no row reached it. `item8_a_staged_run_checks_its_transfer_before_b` gained a "T not landed" row, which deletes the phase two's operation record so T reads as never dispatched. Rerun as CR82-M15r, it is killed by that test |
+
+"Staged", "routed", "published" and "claimed" are the four `cr_i8_2_*` tests, in the order of the test table.
+
+**Addition 4, item by item:**
+- each derived-field mismatch and URL-rule violation refuses before the staged claim with zero journal writes: the first `trusted_invocation` test (nothing is written, the journal included);
+- a routed tenant whose audience or lineage differs from the anchored predecessor refuses: the second;
+- the same file twice is idempotent: the first, before publication, and the third, after it;
+- a different file on retry never publishes: after publication it refuses before B (the third). Before publication, a different route that passes checks 1-3 still passes them; the retry's K3 plan digest then differs from the retained plan, so the suffix stays Pending. That needs `production::run`, and its test lands there (residual R-CR82-1).
+
+**Residuals.**
+- **Addition 5:** the writer's domain, and a bootstrap's audience, are trusted from the operator, as `create`'s route is before its readiness proof. On S8 the harness binds them. The CI child builds the route from the ARM readback of the successor app's `properties.configuration.ingress.fqdn`, and retains the exact bytes create-only in the evidence store before the first `suffix` request. Under amendment 1, a request-mode `suffix` run reads them as `values.successor_route` (P5); no job bakes a route file.
+- **R-CR82-1:** the Pending-with-custody behaviour for a different route before publication is pinned with `production::run`.
+- **M4b survives:** under a receipt, the directory record's comparison is defence in depth. `Objects::read()`'s `valid_slot` already rejects a document whose record is not the receipt's route.
+
+**Validation**, on batch 57 (`20a7b268`) plus this slice: `cargo fmt --all -- --check` is clean. The selectors `server::tenant_provisioning::trusted_invocation`, `server::tenant_provisioning::admin::tests::transfer_verbs::cli_` and `server::tenant_provisioning::successor_route` give 51 passed. The campaign's `server::tenant_provisioning` baseline is above. The full lib, clippy 1.100, s8-scenarios and node ran on this slice together with section 15's, and are recorded there.

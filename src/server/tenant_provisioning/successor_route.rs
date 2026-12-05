@@ -1,5 +1,6 @@
-#![cfg_attr(not(test), allow(dead_code))]
-// S5 wires it (CR-I8-2): the staged run's route.
+//! DD-009 E7 lane I, CR-I8-2: the staged run's successor route, decoded
+//! strictly and checked (checks 1-3 and the URL rules) before the staged
+//! claim and again once claimed (`suffix_context::check_route`).
 
 use crate::server::{ApiError, control_state};
 use axum::http::StatusCode;
@@ -25,6 +26,28 @@ pub(super) fn decode(bytes: &[u8], source: &str) -> Result<control_state::Route,
             format!("{source}: invalid route JSON"),
         )
     })
+}
+
+/// CR-I8-2 addition 1: reads the file `path` that the flag `flag` names,
+/// once, taking at most one byte more than [`MAX_ROUTE_BYTES`], and
+/// [`decode`]s it. A file that cannot be read is 400
+/// `invocation_file_invalid`, naming the flag only.
+pub(super) fn read(path: &std::path::Path, flag: &str) -> Result<control_state::Route, ApiError> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_ROUTE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invocation_file_invalid",
+                format!("{flag}: the file could not be read"),
+            )
+        })?;
+    decode(&bytes, flag)
 }
 
 /// The slot's anchored predecessor of a routed tenant.
@@ -55,7 +78,9 @@ pub(super) struct Expected<'a> {
     pub predecessor: Option<Predecessor<'a>>,
 }
 
-fn mismatch(check: &'static str) -> ApiError {
+/// 409 `invocation_binding_mismatch`: the route fails `check`, which names
+/// the check and never a value.
+pub(super) fn mismatch(check: &'static str) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
         "invocation_binding_mismatch",

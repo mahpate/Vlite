@@ -84,23 +84,28 @@ impl Operations {
 /// The production `SuffixRunner` (lane I). Only built from G's verified
 /// qualification, so it cannot exist until G qualifies an invocation. It
 /// keeps that invocation, and always claims the stage B's C4 verified for
-/// it: its live C4 packet is bound to that attempt and fence.
+/// it: its live C4 packet is bound to that attempt and fence. It keeps the
+/// successor route the run was given, frozen (CR-I8-2): checked before the
+/// claim and again once claimed ([`check_route`]).
 pub(super) struct QualifiedSuffixRunner {
     qualification: VerifiedSuffixQualification,
     claim: transfer::StagedClaim,
     invocation: Arc<TrustedInvocation>,
+    route: control_state::Route,
     intent: Intent,
     control: Control,
 }
 
 impl QualifiedSuffixRunner {
     /// The runner of the stage `claim` of the transfer `intent`, which B's
-    /// C4 verified ([`stage_claim`]), over the invocation G verified,
-    /// connected with the control target `control`.
+    /// C4 verified ([`stage_claim`]), over the invocation G verified, with
+    /// its frozen successor `route`, connected with the control target
+    /// `control`.
     pub(super) fn new(
         qualification: VerifiedSuffixQualification,
         claim: transfer::StagedClaim,
         invocation: TrustedInvocation,
+        route: control_state::Route,
         intent: Intent,
         control: Control,
     ) -> Self {
@@ -108,6 +113,7 @@ impl QualifiedSuffixRunner {
             qualification,
             claim,
             invocation: Arc::new(invocation),
+            route,
             intent,
             control,
         }
@@ -127,21 +133,32 @@ impl transfer::SuffixRunner for QualifiedSuffixRunner {
 
     /// Binds the invocation to the held transfer, its T and the grant
     /// `work` claimed for this stage, shared
-    /// (`TrustedInvocation::claimed_shared`). Until lane I wires the ports
-    /// after that, it then refuses `qualification_missing`, and the grant,
-    /// the slot, the reservation and the guard stay held.
+    /// (`TrustedInvocation::claimed_shared`), then checks the frozen
+    /// successor route again over that binding and the control state read
+    /// now (CR-I8-2, [`check_route`]). Until lane I wires the ports after
+    /// that, it then refuses `qualification_missing`. Any refusal leaves
+    /// the grant, the slot, the reservation and the guard held.
     fn run(
         &self,
         ops: &Operations,
         owned: &Arc<SuffixOwned>,
         landed: &Arc<TransferLanded>,
     ) -> Result<SuffixResult, ApiError> {
-        let _claimed = TrustedInvocation::claimed_shared(
+        let claimed = TrustedInvocation::claimed_shared(
             &self.invocation,
             self.control.objects(),
             self.intent.clone(),
             landed.clone(),
             owned.clone(),
+        )?;
+        let held = claimed.held();
+        let (snapshot, _) = held.objects().read()?;
+        check_route(
+            &self.route,
+            &snapshot,
+            held.intent(),
+            held.landed().epoch(),
+            claimed.invocation().binding(),
         )?;
         let _ = (ops, &self.qualification);
         Err(unwired("suffix runner"))
@@ -174,6 +191,9 @@ pub(super) struct StagedSuffix {
     pub c4_foundation: PathBuf,
     /// `--c4-live-file`.
     pub c4_live: PathBuf,
+    /// `--successor-route-file` (CR-I8-2): the successor's route, which
+    /// `runner` reads first, once.
+    pub successor_route: PathBuf,
 }
 
 impl StagedSuffix {
@@ -196,13 +216,16 @@ impl StagedSuffix {
     /// control state and operation records `work` runs it over, decided
     /// before `work` sweeps, claims or writes anything (ruling 5(c), as
     /// CR-I8-1 amends it), in this order:
-    /// 1. the invocation, connected from these files
+    /// 1. the successor route, read once from `--successor-route-file`,
+    ///    bounded and strictly decoded ([`successor_route::read`], CR-I8-2
+    ///    addition 1), before any other file is read;
+    /// 2. the invocation, connected from these files
     ///    ([`TrustedInvocation::connect`]), which only reads. Its one read
     ///    of the control target names the control state and operation
     ///    records `work` runs over ([`Control`], the slices 3-4 review's
     ///    finding 4);
-    /// 2. [`Self::qualify`]: the held transfer, B's C4 for this stage, and
-    ///    G's `verify` over the live readers.
+    /// 3. [`Self::qualify`]: the held transfer and the route's checks, B's
+    ///    C4 for this stage, and G's `verify` over the live readers.
     ///
     /// Until G's live readers authenticate every input, G refuses
     /// `qualification_missing`, so in production a staged run claims
@@ -211,6 +234,7 @@ impl StagedSuffix {
         &self,
         operation: &str,
     ) -> Result<(Deployments, QualifiedSuffixRunner), ApiError> {
+        let route = successor_route::read(&self.successor_route, "--successor-route-file")?;
         let (control, invocation) = TrustedInvocation::connect(&self.files())?;
         let deployments = control.deployments();
         let runner = self.qualify(
@@ -218,6 +242,7 @@ impl StagedSuffix {
             deployments.objects(),
             operation,
             invocation,
+            route,
             control,
             &|invocation, intent, claim| verify_stage(deployments.ops(), invocation, intent, claim),
         )?;
@@ -226,8 +251,8 @@ impl StagedSuffix {
 
     /// The qualification of this stage over the connected `invocation`,
     /// before any claim or fencing effect (CR-I8-1), in this order:
-    /// 1. the held transfer ([`staged_transfer`]): checked first, so a
-    ///    refused run consumes no C4 invocation;
+    /// 1. the held transfer and its successor `route` ([`staged_transfer`]):
+    ///    checked first, so a refused run consumes no C4 invocation;
     /// 2. B's C4 for this stage (`c4`, `C4Expected::StagedSuffix` in
     ///    production). Its create-only consumption record is the only
     ///    pre-claim write. It stays if a later check refuses, and the same
@@ -237,18 +262,20 @@ impl StagedSuffix {
     /// 4. G: the acceptance read back from the invocation's operations
     ///    pair, and `verify` of it, B's C4 and the live readers.
     ///
-    /// The runner keeps `invocation` and `control`, the control target it
-    /// was connected with.
+    /// The runner keeps `invocation`, `route` and `control`, the control
+    /// target it was connected with.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn qualify(
         &self,
         ops: &Operations,
         objects: &Objects,
         operation: &str,
         invocation: TrustedInvocation,
+        route: control_state::Route,
         control: Control,
         c4: StagedC4<'_>,
     ) -> Result<QualifiedSuffixRunner, ApiError> {
-        let intent = staged_transfer(ops, objects, operation, &invocation)?;
+        let intent = staged_transfer(ops, objects, operation, &invocation, &route)?;
         let verified = c4(&invocation, &intent, &self.claim).map_err(c4_refused)?;
         let claim = stage_claim(&verified, &intent, &self.claim)?;
         let (store, root) = LiveBindings::operations_store(&invocation)?;
@@ -265,6 +292,7 @@ impl StagedSuffix {
             qualification,
             claim,
             invocation,
+            route,
             intent,
             control,
         ))
@@ -310,12 +338,15 @@ pub(super) fn verify_stage(
 /// tenant's slot is still its reservation at its L (else
 /// `operation_terminal`), with no cancellation requested (else
 /// `operation_cancelled`: a staged run is for acting, and the attempt
-/// settling the cancellation keeps its grant). Writes nothing.
+/// settling the cancellation keeps its grant). Its T has landed (else 409
+/// `transfer_not_landed`), and the run's successor `route` passes
+/// CR-I8-2's checks against it ([`check_route`]). Writes nothing.
 fn staged_transfer(
     ops: &Operations,
     objects: &Objects,
     operation: &str,
     invocation: &TrustedInvocation,
+    route: &control_state::Route,
 ) -> Result<Intent, ApiError> {
     let intent = ops.load(operation)?.intent;
     let Payload::Transfer { target, .. } = &intent.payload else {
@@ -357,7 +388,92 @@ fn staged_transfer(
             "cancellation was requested, so a staged suffix run claims nothing; the attempt settling it keeps its grant",
         ));
     }
+    let landed = transfer::landed(ops, &intent)?.ok_or_else(transfer::not_landed)?;
+    check_route(
+        route,
+        &snapshot,
+        &intent,
+        landed.epoch(),
+        invocation.binding(),
+    )?;
     Ok(intent)
+}
+
+/// The memory-binding generation of the successor's route: disposable-v1's
+/// dedicated writer has no reader memory binding, so it is 0. This one
+/// value is what CR-I8-2's check requires of the route ([`check_route`]),
+/// and what the production suffix gives the admission adapter
+/// (`writer_admission::Adapter::new`'s `route_binding_generation`,
+/// addition 3).
+pub(super) const ROUTE_BINDING_GENERATION: u64 = 0;
+
+/// CR-I8-2: the frozen successor `route` of the transfer `intent`, whose T
+/// landed at `landed_epoch`, against the control state `snapshot`, where
+/// the transfer's slot must be reserved (else `operation_terminal`). It
+/// runs [`successor_route::check`] (checks 1-3 and the URL rules) with:
+/// - the tenant, and the lineage, of the campaign `binding`, whose product
+///   half `connect` resolved from the live authority record;
+/// - T's landed epoch, the transfer target's `app_resource_id`, and
+///   [`ROUTE_BINDING_GENERATION`];
+/// - as the predecessor of a routed tenant (the slot's `expected_route`),
+///   the directory's record for the tenant, which must be there.
+///
+/// Once the transfer published its route (the slot's receipt), the
+/// predecessor's record is gone, so the published route must be exactly
+/// this one: check 3 held when it was published, through these checks.
+/// Another route refuses (check 3, published). Every refusal is 409
+/// `invocation_binding_mismatch`, naming the check, never a value.
+fn check_route(
+    route: &control_state::Route,
+    snapshot: &Snapshot,
+    intent: &Intent,
+    landed_epoch: u64,
+    binding: &qualification::CampaignBinding,
+) -> Result<(), ApiError> {
+    let Payload::Transfer { target, .. } = &intent.payload else {
+        return Err(transfer::not_a_transfer());
+    };
+    let Some(Slot::Reserved {
+        expected_route,
+        receipt,
+        ..
+    }) = snapshot
+        .lifecycle(&intent.tenant_id)
+        .map(|entry| &entry.slot)
+    else {
+        return Err(slot_ended());
+    };
+    let record = snapshot.record_for(&intent.tenant_id);
+    let predecessor = match (receipt, expected_route) {
+        (Some(receipt), _) => {
+            if receipt.route_digest != control_state::route_digest(route) || record != Some(route) {
+                return Err(successor_route::mismatch(
+                    "check 3 (published): this transfer published another route",
+                ));
+            }
+            None
+        }
+        (None, None) => None,
+        (None, Some(expected_route)) => Some(successor_route::Predecessor {
+            route: record.ok_or_else(|| {
+                successor_route::mismatch(
+                    "check 3 (expected_route): the slot's anchored route is not in the directory",
+                )
+            })?,
+            expected_route,
+        }),
+    };
+    successor_route::check(
+        route,
+        &successor_route::Expected {
+            tenant: &binding.scope.tenant_id,
+            landed_epoch,
+            lineage: &binding.scope.lineage,
+            app_resource_id: &target.app_resource_id,
+            binding_generation: ROUTE_BINDING_GENERATION,
+            predecessor,
+        },
+    )
 }
 
 /// The claim of the stage B's C4 verified (the slices 3-4 review's finding
