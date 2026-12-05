@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ02",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "gate: drv's own job not admitted for its probe",
+    "edits": [
+      {
+        "find": "($null -eq $entry.step -and $null -eq $entry.requestStep -and -not $probeJob)",
+        "replace": "($null -eq $entry.step -and $null -eq $entry.requestStep)"
+      }
+    ]
+  }
+]

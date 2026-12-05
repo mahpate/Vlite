@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR06",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: snapshots down to the product's 300 s floor",
+    "edits": [
+      {
+        "find": "Test-VLiteS8Int $snapshotInterval $script:VLiteS8CapacitySnapshotSeconds",
+        "replace": "Test-VLiteS8Int $snapshotInterval 300"
+      }
+    ]
+  }
+]

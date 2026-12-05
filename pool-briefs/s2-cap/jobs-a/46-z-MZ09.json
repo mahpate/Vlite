@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ09",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "invariant: a term that is no integer admitted",
+    "edits": [
+      {
+        "find": "$capacity[$_] -isnot [int] -or $capacity[$_] -lt 0",
+        "replace": "$capacity[$_] -lt 0"
+      }
+    ]
+  }
+]

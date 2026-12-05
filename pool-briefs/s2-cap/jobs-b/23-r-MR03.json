@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR03",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: the rows' blocker swallowed",
+    "edits": [
+      {
+        "find": "$writerRows = & $CapacityRows",
+        "replace": "$writerRows = @(try { & $CapacityRows } catch { })"
+      }
+    ]
+  }
+]

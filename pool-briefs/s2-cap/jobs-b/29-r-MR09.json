@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR09",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: no checkpoint interval ceiling",
+    "edits": [
+      {
+        "find": "$script:VLiteS8CapacityCheckpointSeconds $script:VLiteS8PolicyCheckpointMaximum)",
+        "replace": "$script:VLiteS8CapacityCheckpointSeconds 99999999)"
+      }
+    ]
+  }
+]

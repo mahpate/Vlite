@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ03",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "constants: checkpoints every 10 min",
+    "edits": [
+      {
+        "find": "$script:VLiteS8CapacityCheckpointSeconds = 300",
+        "replace": "$script:VLiteS8CapacityCheckpointSeconds = 600"
+      }
+    ]
+  }
+]

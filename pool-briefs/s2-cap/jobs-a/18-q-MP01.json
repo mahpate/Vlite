@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MP01",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "why": "plan: the probe not listed after drv's create",
+    "edits": [
+      {
+        "find": "if ([string]::Equals($entry.id, $probeJob, [StringComparison]::Ordinal)) { $commands += Get-VLiteS8ProbeCommands $Plan }",
+        "replace": "if ($false) { $commands += Get-VLiteS8ProbeCommands $Plan }"
+      }
+    ]
+  }
+]

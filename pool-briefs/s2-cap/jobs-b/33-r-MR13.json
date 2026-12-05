@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR13",
+    "file": "deploy/azure-container-apps/ha/s8-secrets.ps1",
+    "why": "defaults: the checkpoint default drifted from backup_policy.rs (only the drift guard sees it)",
+    "edits": [
+      {
+        "find": "$script:VLiteS8PolicyCheckpointDefault = 300",
+        "replace": "$script:VLiteS8PolicyCheckpointDefault = 600"
+      }
+    ]
+  }
+]

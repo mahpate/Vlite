@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR15",
+    "file": "deploy/azure-container-apps/ha/s8-secrets.ps1",
+    "why": "maxima: the checkpoint maximum one beyond the product's",
+    "edits": [
+      {
+        "find": "$script:VLiteS8PolicyCheckpointMaximum = 86400",
+        "replace": "$script:VLiteS8PolicyCheckpointMaximum = 86401"
+      }
+    ]
+  }
+]

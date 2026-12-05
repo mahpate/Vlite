@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ14",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "rows: the scenario table read as one item, not unrolled",
+    "edits": [
+      {
+        "find": "foreach ($row in @($table)) {",
+        "replace": "foreach ($row in @(, $table)) {"
+      }
+    ]
+  }
+]

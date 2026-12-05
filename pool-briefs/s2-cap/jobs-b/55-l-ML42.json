@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML42",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "an unprintable line admitted",
+    "edits": [
+      {
+        "find": "$text -cnotmatch '\\A[\\x20-\\x7e]+\\z'",
+        "replace": "$false"
+      }
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML00",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "control: a comment line only",
+    "edits": [
+      {
+        "find": "function Find-VLiteS8LogLine($Rows, [string]$JobName, [string]$ExecutionName) {",
+        "replace": "# A comment-only control: nothing reads this line.\r\nfunction Find-VLiteS8LogLine($Rows, [string]$JobName, [string]$ExecutionName) {"
+      }
+    ]
+  }
+]

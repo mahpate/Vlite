@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ02",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "constants: snapshots every 30 min",
+    "edits": [
+      {
+        "find": "$script:VLiteS8CapacitySnapshotSeconds = 3600",
+        "replace": "$script:VLiteS8CapacitySnapshotSeconds = 1800"
+      }
+    ]
+  }
+]

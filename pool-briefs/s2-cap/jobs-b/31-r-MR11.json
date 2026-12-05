@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR11",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: an absent checkpoint interval not the product's default",
+    "edits": [
+      {
+        "find": "if ($policy.archive -is [Collections.IDictionary] -and $policy.archive.Contains('interval_secs')) { $checkpointInterval = $policy.archive.interval_secs }",
+        "replace": "$checkpointInterval = $policy.archive.interval_secs"
+      }
+    ]
+  }
+]

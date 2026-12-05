@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MK01",
+    "file": "deploy/azure-container-apps/ha/s8-capacity.ps1",
+    "why": "volume: the restore peak not bounded by the allotment (S2's ACA measurement)",
+    "edits": [
+      {
+        "find": "if ($peak -gt ([decimal]$allotment) -or $peak -gt ([decimal]$Measurement.volume.available_bytes)) {",
+        "replace": "if ($peak -gt ([decimal]$Measurement.volume.available_bytes)) {"
+      }
+    ]
+  }
+]

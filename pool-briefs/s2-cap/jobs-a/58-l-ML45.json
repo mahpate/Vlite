@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML45",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "the first response kept, not the deciding one",
+    "edits": [
+      {
+        "find": "$decided = [byte[]]$answer.Body.Clone()",
+        "replace": "if ($null -eq $decided) { $decided = [byte[]]$answer.Body.Clone() }"
+      }
+    ]
+  }
+]

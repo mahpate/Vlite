@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML43",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "the bound one GET short",
+    "edits": [
+      {
+        "find": "$poll -le $script:VLiteS8LogAttempts;",
+        "replace": "$poll -lt $script:VLiteS8LogAttempts;"
+      }
+    ]
+  }
+]

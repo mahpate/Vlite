@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ13",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "evidence: the file compared with the record's approved hash",
+    "edits": [
+      {
+        "find": "@{ bytes = $Capacity.fileBytes; media = 'application/json'; sha256 = $InjectedSha256 })",
+        "replace": "@{ bytes = $Capacity.fileBytes; media = 'application/json'; sha256 = $ApprovedSha256 })"
+      }
+    ]
+  }
+]

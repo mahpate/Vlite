@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR12",
+    "file": "deploy/azure-container-apps/ha/s8-secrets.ps1",
+    "why": "defaults: the snapshot default drifted from backup_policy.rs (only the drift guard sees it)",
+    "edits": [
+      {
+        "find": "$script:VLiteS8PolicySnapshotDefault = 3600",
+        "replace": "$script:VLiteS8PolicySnapshotDefault = 7200"
+      }
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ00",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "control: a comment line only",
+    "edits": [
+      {
+        "find": "$script:VLiteS8CapacityRowTerms = @('retainedSpools', 'snapshots', 'checkpoints', 'failedAppends')",
+        "replace": "# A comment-only control: nothing reads this line.\r\n$script:VLiteS8CapacityRowTerms = @('retainedSpools', 'snapshots', 'checkpoints', 'failedAppends')"
+      }
+    ]
+  }
+]

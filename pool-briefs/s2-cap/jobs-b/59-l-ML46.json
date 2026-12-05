@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML46",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "a foreign row admitted",
+    "edits": [
+      {
+        "find": "Assert-VLiteS8LogRow $entry $JobName $prefix",
+        "replace": "$null = $entry"
+      }
+    ]
+  }
+]

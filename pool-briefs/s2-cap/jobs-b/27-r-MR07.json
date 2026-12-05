@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR07",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: checkpoints down to the product's 60 s floor",
+    "edits": [
+      {
+        "find": "Test-VLiteS8Int $checkpointInterval $script:VLiteS8CapacityCheckpointSeconds",
+        "replace": "Test-VLiteS8Int $checkpointInterval 60"
+      }
+    ]
+  }
+]

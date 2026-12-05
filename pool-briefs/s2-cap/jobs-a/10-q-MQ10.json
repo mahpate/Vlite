@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ10",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "rows: an undeclared term skipped, not the pinned blocker",
+    "edits": [
+      {
+        "find": "if (-not $capacity.Contains($term)) { throw $script:VLiteS8CapacityRowsUndeclared }",
+        "replace": "if (-not $capacity.Contains($term)) { continue }"
+      }
+    ]
+  }
+]

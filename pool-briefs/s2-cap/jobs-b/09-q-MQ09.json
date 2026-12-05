@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ09",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "generation: no budgeted w0 row admitted",
+    "edits": [
+      {
+        "find": "if ($null -eq $budget.BindingRow) { throw $script:VLiteS8CapacityNoWriterRow }",
+        "replace": "if ($false) { throw $script:VLiteS8CapacityNoWriterRow }"
+      }
+    ]
+  }
+]

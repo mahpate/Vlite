@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ16",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "evidence: the three capacity objects never published",
+    "edits": [
+      {
+        "find": "$refs = Publish-VLiteS8BufferedEvidence $items $Retention $Target $Send $script:VLiteS8CapacityEvidenceRefusal",
+        "replace": "$refs = @($null, $null, $null)"
+      }
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR02",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: no budgeted w0 row admitted",
+    "edits": [
+      {
+        "find": "if ($null -eq $capacityBudget.BindingRow) { throw $script:VLiteS8CapacityNoWriterRow }",
+        "replace": "if ($false) { throw $script:VLiteS8CapacityNoWriterRow }"
+      }
+    ]
+  }
+]

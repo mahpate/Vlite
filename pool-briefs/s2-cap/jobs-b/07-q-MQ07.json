@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ07",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "generation: the volume fit skipped",
+    "edits": [
+      {
+        "find": "    Assert-VLiteS8CapacityVolume $record $measurement $cpu",
+        "replace": "    $null = $cpu"
+      }
+    ]
+  }
+]

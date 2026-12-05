@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR08",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: no snapshot interval ceiling",
+    "edits": [
+      {
+        "find": "$script:VLiteS8CapacitySnapshotSeconds $script:VLiteS8PolicySnapshotMaximum)",
+        "replace": "$script:VLiteS8CapacitySnapshotSeconds 99999999)"
+      }
+    ]
+  }
+]

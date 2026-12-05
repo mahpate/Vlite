@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ11",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "invariant: a w0 row without terms admitted",
+    "edits": [
+      {
+        "find": "if ($capacity -isnot [Collections.IDictionary] -or",
+        "replace": "if (($capacity -isnot [Collections.IDictionary] -and $false) -or"
+      }
+    ]
+  }
+]

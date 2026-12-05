@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR16",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "phase 2: validation ignores its rows seam",
+    "edits": [
+      {
+        "find": "$validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState -CapacityRows $CapacityRows",
+        "replace": "$validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState"
+      }
+    ]
+  }
+]

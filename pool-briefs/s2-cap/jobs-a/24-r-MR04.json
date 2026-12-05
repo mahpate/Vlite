@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR04",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: the 8 h window unchecked",
+    "edits": [
+      {
+        "find": "if ([double]$Inputs.limits.activeSeconds -gt $script:VLiteS8CapacityActiveSeconds) {",
+        "replace": "if ($false) {"
+      }
+    ]
+  }
+]

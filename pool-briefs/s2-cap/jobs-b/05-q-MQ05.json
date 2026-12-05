@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ05",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "probe: a non-Succeeded execution is read",
+    "edits": [
+      {
+        "find": "if (-not [string]::Equals($final.status, 'Succeeded', [StringComparison]::Ordinal)) { throw $script:VLiteS8ProbeStop }",
+        "replace": "if ($false) { throw $script:VLiteS8ProbeStop }"
+      }
+    ]
+  }
+]

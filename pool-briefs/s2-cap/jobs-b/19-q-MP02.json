@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MP02",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "why": "scope: the probe's start, executions and query not admitted",
+    "edits": [
+      {
+        "find": "        if ($probeJobs.Count -eq 1) {",
+        "replace": "        if ($false) {"
+      }
+    ]
+  }
+]

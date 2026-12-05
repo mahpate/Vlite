@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ10",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "invariant: other or missing terms admitted",
+    "edits": [
+      {
+        "find": "-not [string]::Equals((Get-VLiteS8SortedKeys $capacity), 'checkpoints,failedAppends,retainedSpools,snapshots', [StringComparison]::Ordinal) -or",
+        "replace": "$false -or"
+      }
+    ]
+  }
+]
