@@ -942,6 +942,179 @@ foreach ($root in @('', '/data', '/data/', '/data/.', '/data/..', '/data/a/b', '
     '/data/../a', '/other/a', 'data/a', '/DATA/a', '/data/a b', '/data/a\b', "/data/a`n", '/data/a?b', '/data/a%2fb')) {
     Check "root refuses [$root] (K28,K29)" { Refuses { Assert-VLiteS8ImageRoot -Root $root } }
 }
+# The W1b listing (coordinator ruling, 2026-12-05): Run starts only with a capacity record that the acceptor policy
+# (W1b) at candidateSha approves. Each case commits W1b variants to a scratch repository and names a commit.
+$script:ListedPath = 'src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json'
+$script:ListedDraft = [IO.File]::ReadAllText((Join-Path $CheckoutRoot ($script:ListedPath -replace '/', '\')))
+$script:ListedRecord = Hash ($script:Utf8.GetBytes('the approved capacity record'))
+$script:ListedRefusals = @{
+    Sha = 's8_capacity_refused: listing: candidateSha'
+    Absent = 's8_capacity_refused: listing: W1b is not a document at candidateSha'
+    Size = 's8_capacity_refused: listing: W1b exceeds 65536 bytes'
+    Malformed = 's8_capacity_refused: listing: W1b is malformed'
+    Draft = 's8_capacity_refused: listing: W1b at candidateSha is not approved'
+    Unlisted = 's8_capacity_refused: listing: W1b at candidateSha does not list the capacity record once'
+}
+function Listed-Policy([string]$Status = 'approved', [string[]]$Records = @($script:ListedRecord)) {
+    # The checkout's own W1b with its status and its capacity records replaced, so every case reads the real shape.
+    $text = $script:ListedDraft.Replace('"status":"draft"', ('"status":"' + $Status + '"'))
+    $list = @($Records | ForEach-Object { '"' + $_ + '"' }) -join ','
+    return [regex]::Replace($text, '"approved_records":\[[^\]]*\]', ('"approved_records":[' + $list + ']'))
+}
+function Invoke-ListedGit([string]$Root, [string[]]$Arguments) {
+    # Native stderr must not stop the suite on Windows PowerShell 5.1.
+    $ErrorActionPreference = 'Continue'
+    $output = @(& git -C $Root -c core.autocrlf=false -c commit.gpgsign=false -c user.name=s8 -c user.email=s8@example.invalid @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    if ($LASTEXITCODE -ne 0) { throw "git $($Arguments[0]) failed: $($output -join ' ')" }
+    return ($output -join "`n").Trim()
+}
+function New-ListedRepository([string]$Name) {
+    $root = Join-Path $script:ProfileScratch "listed-$Name"
+    $null = New-Item -ItemType Directory -Force -Path $root
+    $null = Invoke-ListedGit $root @('init', '-q')
+    return $root
+}
+function Set-ListedTree([string]$Root, $Text) {
+    # W1b's working-tree file: these exact ASCII bytes (or these bytes, for a byte array), or none for $null.
+    $path = Join-Path $Root ($script:ListedPath -replace '/', '\')
+    if ($null -eq $Text) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }; return }
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path $path -Parent)
+    if ($Text -is [byte[]]) { [IO.File]::WriteAllBytes($path, $Text); return }
+    [IO.File]::WriteAllBytes($path, [Text.Encoding]::ASCII.GetBytes($Text))
+}
+function Commit-Listed([string]$Root, $Text) {
+    # Commits W1b as these bytes (or without it, for $null) and returns the commit's full SHA.
+    Set-ListedTree $Root $Text
+    $null = Invoke-ListedGit $Root @('add', '-A')
+    $null = Invoke-ListedGit $Root @('commit', '-q', '--allow-empty', '-m', 'listed')
+    return (Invoke-ListedGit $Root @('rev-parse', 'HEAD'))
+}
+function Test-Listed([string]$Root, [string]$Sha, [string]$Record = $script:ListedRecord) {
+    Assert-VLiteS8CapacityListed -CandidateSha $Sha -CapacitySha256 $Record -Repository $Root
+}
+Check 'listing: an approved W1b at candidateSha that lists the record once admits it' {
+    $root = New-ListedRepository 'admit'
+    Equal @(Test-Listed $root (Commit-Listed $root (Listed-Policy))).Count 0
+    # Other approved records beside it, in the product's strictly ascending order, change nothing.
+    $records = [string[]]@((('0' * 63) + '1'), $script:ListedRecord, ('f' * 64))
+    Equal @($records | Where-Object { $_ -cmatch '\A[0-9a-f]{64}\z' }).Count 3
+    [Array]::Sort($records, [StringComparer]::Ordinal)
+    Equal @(Test-Listed $root (Commit-Listed $root (Listed-Policy -Records $records))).Count 0
+}
+Check 'listing: the draft refuses, by G''s criterion (status is not exactly "approved")' {
+    $root = New-ListedRepository 'draft'
+    RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'draft')) } $script:ListedRefusals.Draft
+    # The checkout's own committed W1b: the draft with its placeholder record.
+    RefusesWith { Test-Listed $root (Commit-Listed $root $script:ListedDraft) ('0' * 64) } $script:ListedRefusals.Draft
+    # serde's rename_all = "lowercase": no other spelling of the value, and no other spelling of the key.
+    RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'Approved')) } $script:ListedRefusals.Draft
+    RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'approved ')) } $script:ListedRefusals.Draft
+    $renamed = (Listed-Policy).Replace('"status":"approved"', '"Status":"approved"')
+    RefusesWith { Test-Listed $root (Commit-Listed $root $renamed) } $script:ListedRefusals.Draft
+    $dropped = (Listed-Policy).Replace(',"status":"approved"', '')
+    RefusesWith { Test-Listed $root (Commit-Listed $root $dropped) } $script:ListedRefusals.Draft
+}
+Check 'listing: a record W1b doesn''t list exactly once, compared ordinally, refuses' {
+    $root = New-ListedRepository 'unlisted'
+    foreach ($records in @(@('0' * 64), @($script:ListedRecord, $script:ListedRecord), @($script:ListedRecord.ToUpperInvariant()),
+            @($script:ListedRecord.Substring(0, 63)), @($script:ListedRecord + '0'), @())) {
+        RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Records $records)) } $script:ListedRefusals.Unlisted
+    }
+    $bare = [regex]::Replace((Listed-Policy), '"approved_records":\[[^\]]*\]', ('"approved_records":"' + $script:ListedRecord + '"'))
+    RefusesWith { Test-Listed $root (Commit-Listed $root $bare) } $script:ListedRefusals.Unlisted
+    $nested = [regex]::Replace((Listed-Policy), '"approved_records":\[[^\]]*\]', ('"approved_records":[["' + $script:ListedRecord + '"]]'))
+    RefusesWith { Test-Listed $root (Commit-Listed $root $nested) } $script:ListedRefusals.Unlisted
+    $renamed = (Listed-Policy).Replace('"approved_records":', '"Approved_Records":')
+    RefusesWith { Test-Listed $root (Commit-Listed $root $renamed) } $script:ListedRefusals.Unlisted
+    $outside = [regex]::Replace((Listed-Policy -Records @('0' * 64)), '"capacity":\{', ('"capacity":{"other":["' + $script:ListedRecord + '"],'))
+    RefusesWith { Test-Listed $root (Commit-Listed $root $outside) } $script:ListedRefusals.Unlisted
+    $flat = [regex]::Replace((Listed-Policy), '"capacity":\{"approved_records":\[[^\]]*\]\}', ('"capacity":"' + $script:ListedRecord + '"'))
+    RefusesWith { Test-Listed $root (Commit-Listed $root $flat) } $script:ListedRefusals.Unlisted
+    $capital = (Listed-Policy).Replace('"capacity":', '"Capacity":')
+    RefusesWith { Test-Listed $root (Commit-Listed $root $capital) } $script:ListedRefusals.Unlisted
+}
+Check 'listing: W1b is read at candidateSha, never from the working tree' {
+    $root = New-ListedRepository 'tree'
+    $draft = Commit-Listed $root (Listed-Policy -Status 'draft')
+    Set-ListedTree $root (Listed-Policy)
+    RefusesWith { Test-Listed $root $draft } $script:ListedRefusals.Draft
+    $approved = Commit-Listed $root (Listed-Policy)
+    Set-ListedTree $root (Listed-Policy -Status 'draft')
+    Equal @(Test-Listed $root $approved).Count 0
+    Set-ListedTree $root $null
+    Equal @(Test-Listed $root $approved).Count 0
+    # An earlier commit keeps its own W1b.
+    RefusesWith { Test-Listed $root $draft } $script:ListedRefusals.Draft
+    $unlisted = Commit-Listed $root (Listed-Policy -Records @('0' * 64))
+    Set-ListedTree $root (Listed-Policy)
+    RefusesWith { Test-Listed $root $unlisted } $script:ListedRefusals.Unlisted
+}
+Check 'listing: a commit without W1b, an unknown commit or a malformed candidateSha refuses' {
+    $root = New-ListedRepository 'absent'
+    $empty = Commit-Listed $root $null
+    Set-ListedTree $root (Listed-Policy)
+    RefusesWith { Test-Listed $root $empty } $script:ListedRefusals.Absent
+    RefusesWith { Test-Listed $root ('0' * 40) } $script:ListedRefusals.Absent
+    # candidateSha names a commit: a tree that holds W1b is not one.
+    $approved = Commit-Listed $root (Listed-Policy)
+    RefusesWith { Test-Listed $root (Invoke-ListedGit $root @('rev-parse', "$approved^{tree}")) } $script:ListedRefusals.Absent
+    Equal @(Test-Listed $root $approved).Count 0
+    foreach ($sha in @('HEAD', $empty.ToUpperInvariant(), $empty.Substring(0, 12), "$empty ", ('g' * 40), '')) {
+        RefusesWith { Test-Listed $root $sha } $script:ListedRefusals.Sha
+    }
+}
+Check 'listing: a malformed or oversized W1b refuses' {
+    $root = New-ListedRepository 'malformed'
+    foreach ($text in @('', 'not json', '[]', '"approved"', (Listed-Policy).Substring(1), ((Listed-Policy) + '}'),
+            ('[' + (Listed-Policy) + ']'),
+            (Listed-Policy).Replace('{"approved_records":', '{"approved_records":[],"approved_records":'))) {
+        RefusesWith { Test-Listed $root (Commit-Listed $root $text) } $script:ListedRefusals.Malformed
+    }
+    # A case alias of status that would hide the draft is a duplicate key, not a second field.
+    $alias = (Listed-Policy -Status 'draft').Replace('"status":"draft"', '"Status":"approved","status":"draft"')
+    RefusesWith { Test-Listed $root (Commit-Listed $root $alias) } $script:ListedRefusals.Malformed
+    # serde_json reads UTF-8 strictly: a byte that is not UTF-8 refuses, even inside a string W1b never reads.
+    $noted = (Listed-Policy).Replace('"status":"approved"', '"status":"approved","note":"x"')
+    $bytes = [Text.Encoding]::ASCII.GetBytes($noted)
+    $bytes[$noted.IndexOf('"note":"x"', [StringComparison]::Ordinal) + 8] = 0xFF
+    Assert ([Text.Encoding]::ASCII.GetString($bytes).Contains('"note":"?"')) 'the invalid byte is not inside the note'
+    RefusesWith { Test-Listed $root (Commit-Listed $root ([byte[]]$bytes)) } $script:ListedRefusals.Malformed
+    # policy.rs: a policy over 65536 bytes refuses; at the bound it is read.
+    $policy = Listed-Policy
+    $pad = 65536 - $policy.Length - ',"pad":""'.Length
+    $atBound = $policy.Substring(0, $policy.Length - 1) + ',"pad":"' + ('x' * $pad) + '"}'
+    Equal $atBound.Length 65536
+    Equal @(Test-Listed $root (Commit-Listed $root $atBound)).Count 0
+    $over = $policy.Substring(0, $policy.Length - 1) + ',"pad":"' + ('x' * ($pad + 1)) + '"}'
+    RefusesWith { Test-Listed $root (Commit-Listed $root $over) } $script:ListedRefusals.Size
+}
+Check 'listing: the record''s SHA-256 is lowercase hex' {
+    $root = New-ListedRepository 'record'
+    $sha = Commit-Listed $root (Listed-Policy)
+    foreach ($record in @($script:ListedRecord.ToUpperInvariant(), $script:ListedRecord.Substring(1), '', ('g' * 64))) {
+        RefusesWith { Test-Listed $root $sha $record } 's8_capacity_refused: SHA256 syntax'
+    }
+}
+Check 'listing: the pinned path, bound and criterion are the product''s' {
+    $constants = Get-VLiteS8CapacityConstants
+    Equal $constants.ACCEPTOR_POLICY_PATH $script:ListedPath
+    Equal $constants.ACCEPTOR_POLICY_MAX_BYTES 65536
+    Assert ((Source 'src\server\tenant_provisioning\trusted_invocation.rs').Contains('include_bytes!("d9_readers/s8-acceptor-policy.json")')) 'the product no longer compiles W1b in from the pinned path'
+    Assert ((Source 'deploy\azure-container-apps\ha\s8-acceptor-policy.ps1').Contains("`$script:VLiteS8AcceptorPolicyPath = '$($script:ListedPath)'")) 'the acceptor module writes W1b elsewhere'
+    $policyRs = Source 'src\server\tenant_provisioning\d9_readers\policy.rs'
+    Assert ($policyRs.Contains('if bytes.len() > 65_536 {')) 'policy.rs changed its size bound'
+    Assert ($policyRs -cmatch '#\[serde\(rename_all = "lowercase"\)\]\s*pub\(in crate::server\) enum PolicyStatus \{\s*Draft,\s*Approved,\s*\}') 'policy.rs changed PolicyStatus'
+    Assert ($policyRs.Contains('pub approved_records: Vec<String>,')) 'policy.rs changed approved_records'
+    $authorize = Source 'src\server\tenant_provisioning\d9_readers\authorize.rs'
+    Assert ($authorize -cmatch 'if policy\.status != PolicyStatus::Approved \{\s*return Err\(missing\("acceptor policy is a draft"\)\);') 'G no longer refuses the draft by its status'
+}
+Check 'errors never echo listing input' {
+    $root = New-ListedRepository 'echo'
+    $sha = Commit-Listed $root (Listed-Policy)
+    Refuses { Test-Listed $root $sha $script:Sentinel }
+    Refuses { Test-Listed $root $script:Sentinel }
+    Refuses { Test-Listed $root (Commit-Listed $root ('{"' + $script:Sentinel + '":')) }
+}
 Check 'errors never echo registry input' {
     Refuses { Get-VLiteS8BinaryHashTask -Registry ($script:Sentinel + ';') -Repository 'vlite-s8' -Digest ('sha256:' + $script:Binary) }
 }
