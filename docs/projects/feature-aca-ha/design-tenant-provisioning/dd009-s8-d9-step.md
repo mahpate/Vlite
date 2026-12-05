@@ -83,7 +83,8 @@ Why:
 
 ## S5's d9-accept contract (2026-12-04)
 
-S5 owns the `d9-accept` CLI arm and fixed its output; it is to be pinned as amendment 2 of `dd009-d9-v1-values.md`.
+S5 owns the `d9-accept` CLI arm and fixed its output, which is pinned as amendment 2, section I of
+[`dd009-d9-v1-values.md`](dd009-d9-v1-values.md); it landed with the arm (HA batch 69).
 The module keeps it in ONE table, `$script:VLiteS8D9StepContract`, the one place to edit.
 
 - Exit 0 is a confirmed acceptance, published now or adopted. Exit 1 is every refusal, `internal_error` (a caught
@@ -140,7 +141,8 @@ No refusal or stop echoes a value or an output line.
 - A refused line that fails parsing or verification is read as no code, so it retries like "any other code".
 - A request-step result of another shape, and an n already used or past the pool, are defects.
 - `drv_request_unavailable` retries, per the contract. `drv_request.rs` also returns it when the consumed marker's
-  create is not confirmed ("do not retry"): that n is never reused, and the retry is the next n with a fresh packet.
+  create or readback is not confirmed ("never reuse this n: a retry takes the step's next n"): that n is never reused,
+  and the retry is the next n with a fresh packet.
 - The candidate must also be in G's restricted profile and of G's schema, and a candidate result's own digest and
   key must be G's.
 - The live packet's contents are B's to verify; the step checks its size and that it is fresh (never a packet already
@@ -206,5 +208,4 @@ Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, on `0e4d9ce0` (B-HW WIP) with
 - The wiring: `qualify-disposable-writer.ps1` loading this module, and the CI child passing the plan, the ledger,
   the retention, the collector (from `New-VLiteS8C4SeedPreflightStage` and `New-VLiteS8C4Live`), the publishers and
   the log channel.
-- S5's amendment 2 of `dd009-d9-v1-values.md`, which pins the contract above, and the d9 pool's size, a row of the
-  request-step table in `s8-driver-steps.ps1`.
+- The d9 pool's size, a row of the request-step table in `s8-driver-steps.ps1`.
