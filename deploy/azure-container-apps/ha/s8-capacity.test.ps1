@@ -89,6 +89,11 @@ foreach ($codepoint in 0x200B, 0xFEFF) {
     Check "ordinal binary run status $codepoint" {
         Refuses { Read-VLiteS8BinaryHash ('Succeeded' + [char]$codepoint) "VLITE_S8_BINARY_SHA256=$script:Binary" }
     }
+    Check "ordinal JSON keys $codepoint" {
+        $parsed = ConvertFrom-VLiteS8CapacityJson ('{"' + [char]$codepoint + 'schema":"one","schema":"two"}')
+        Equal (@($parsed.PSObject.Properties).Count) 2
+        Equal $parsed.schema 'two'
+    }
 }
 function Measurement-Document {
     [ordered]@{

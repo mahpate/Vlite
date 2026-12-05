@@ -127,10 +127,15 @@ W1b is byte-identical to base, SHA-256
 
 ## Residuals and ownership
 
-Hashtables and ordered maps retain OrdinalIgnoreCase keys: policy field maps,
-scenario catalogs, parsed JSON maps, evidence indexes and build/environment
-receipts. JSON duplicate-key sets deliberately use OrdinalIgnoreCase to refuse
-case aliases; these are not culture comparisons.
+Maps keep case-insensitive keys, and their comparer depends on how they are built. A `@{}` or
+`[ordered]@{}` literal is OrdinalIgnoreCase on pwsh 7.6, but CurrentCultureIgnoreCase on Windows
+PowerShell 5.1, which ignores U+FEFF (not U+200B): there, `@{ 'ha-s2-c' = 1 }[[char]0xFEFF + 'ha-s2-c']`
+finds the entry. Maps built with an explicit comparer behave the same on both shells. The two JSON
+decoders in the scanned modules now build theirs that way (see "Merge onto the CI child's line"). Other
+literals are policy field maps, scenario catalogs, evidence indexes and build/environment receipts: either
+constant keys looked up by constants, or untrusted keys refused first by an ordinal closed-member check or
+a key pattern. Phase 2 checks that claim with a guard rule. JSON duplicate-key sets deliberately use
+OrdinalIgnoreCase to refuse case aliases; these are not culture comparisons.
 
 Deliberate case-insensitive semantics use invariant normalization followed by
 ordinal operations: fixture profile exclusions, secret-field detection, script
@@ -146,3 +151,42 @@ TEMP. Rust, Azure and the known Windows Python gateway-fixture failure were not
 run, as directed. `git diff --check` and changed-file ASCII checks passed;
 `git status --porcelain` lists only the 19 changed paths in the write scope.
 No required PowerShell check remains unfinished.
+
+## Merge onto the CI child's line (2026-12-04)
+
+The phase-1 result (`f9d442cc`) was cherry-picked onto `7c03f0f2`: W3's residual-name check and B-D9's
+candidate assembler. The pick was clean. The follow-up commit does four things.
+
+- **The new module.** The guard scans `s8-d9-candidate.ps1` without being told to, and found 7 R2 sites in it:
+  numeric and time comparisons between two variables, each after `Test-VLiteS8D9Count`'s integer check. They
+  now take an explicit `[decimal]` operand on the right, as the converted modules do, and the four mutant
+  anchors that quote them (`artifactMax`, `s7Counts`, `validityNow`, `validityFrom`) moved with them. The
+  suite still passes 150 checks, and all 30 of its mutants are killed on each shell, with the control surviving.
+  `s8-d9-prerequisites.ps1` with the residual check is clean. The guard passes 47 checks: one parse check and
+  one exemption pin more, for the new module.
+- **R2 and the left operand.** PowerShell compares by the left operand's type, so a numeric right operand alone
+  doesn't make a comparison numeric. On pwsh, `('1' + [char]0x200B) -eq 1` is True. At the merge, 235 R2 sites
+  pass on a non-text right operand only. Each was reviewed. A left operand read from JSON is always
+  type-checked first: by `-is [int]`, `-is [long]` or `-is [decimal]`, by `Test-VLiteS8Natural`,
+  `Test-VLiteS8D9Count` or `Test-VLiteS8HeadRef`, or by an `-is [string]` refusal followed by
+  `ConvertTo-VLiteS8CapacityU64`. Every other left operand is a length, a count, an index, a byte, an enum or
+  a method's numeric result. New code must keep that order: check the type, then compare.
+- **Maps on Windows PowerShell 5.1.** `ConvertFrom-VLiteS8Json` (in `s8-disposable-writer-evidence.ps1`) is
+  the JSON decoder of almost every S8 module. It built each object as a `@{}` literal. On 5.1 that literal
+  compares keys by culture, so a key with a leading U+FEFF read as the key without it: for
+  `{"\ufeffwriter_profile": ...}`, `.Contains('writer_profile')` was True, and the value read through.
+  `ConvertFrom-VLiteS8CapacityJson` built `[ordered]@{}`, where on 5.1 a U+FEFF-prefixed key and the same key
+  without it collapsed into one member, so the closed-member check never saw the extra key. Both now build
+  their maps with `[StringComparer]::OrdinalIgnoreCase`, which is what pwsh 7's literals already do, so pwsh's
+  behaviour is unchanged. New checks for U+200B and U+FEFF in each suite were red first on 5.1 only, against
+  the modules before the fix: `s8-disposable-writer-evidence.test.ps1` stopped at "a \ufeff-prefixed key read
+  as writer_profile", and `s8-capacity.test.ps1` failed its U+FEFF key check. With the fix they pass on both
+  shells: 177 and 639 checks. Those red runs are also these two lines' mutants. On pwsh, a reverted line is
+  equivalent.
+- **W1a and CI.** The closure holds both edited modules, so W1a is regenerated: 5514 bytes, SHA-256
+  `3fec247b456ab4cb21a94c6675417fe16146cfbcb68c291f37de933b49ce10f4`, and 151 checks on both shells. W1b is
+  unchanged. `ci.yml` runs this guard on Windows PowerShell 5.1 as well, so there are fifteen S8 suites.
+
+**Phase 2** owns the eight pending modules, and a rule R6 for maps. R6 refuses an empty `@{}` or
+`[ordered]@{}` literal in a scanned module. A map that takes keys at run time states its comparer, and the
+JSON decoders in the pending modules follow these two.

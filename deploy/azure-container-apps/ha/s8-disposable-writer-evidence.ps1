@@ -30,7 +30,9 @@ function ConvertFrom-VLiteS8Json([string]$Json) {
     function Convert-S8Value($Value) {
         if ($null -eq $Value) { return $null }
         if ($Value -is [Management.Automation.PSCustomObject]) {
-            $map = @{}
+            # An explicit comparer: Windows PowerShell 5.1's @{} compares keys by culture, so a key with a leading
+            # U+FEFF read as the key without it there; pwsh 7's literal is already OrdinalIgnoreCase.
+            $map = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($property in $Value.PSObject.Properties) { $map[$property.Name] = Convert-S8Value $property.Value }
             return $map
         }

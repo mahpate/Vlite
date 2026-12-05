@@ -19,6 +19,14 @@ function Write-Json([string]$Path, $Value) {
 try {
     Refuses { ConvertFrom-VLiteS8Json '{"schema":"one","schema":"two"}' } 'duplicate'
     Refuses { ConvertFrom-VLiteS8Json '{"sha":"one","\u0073ha":"two"}' } 'duplicate'
+    # Keys compare ordinally on both shells: an ignorable prefix is another key, never the named one.
+    foreach ($codepoint in 0x200B, 0xFEFF) {
+        $escape = '\u{0:x4}' -f $codepoint
+        $keyed = ConvertFrom-VLiteS8Json ('{"' + $escape + 'writer_profile":"disposable-v1"}')
+        Assert (-not $keyed.Contains('writer_profile') -and $null -eq $keyed['writer_profile']) "a $escape-prefixed key read as writer_profile"
+        $both = ConvertFrom-VLiteS8Json ('{"' + $escape + 'schema":"one","schema":"two"}')
+        Assert (@($both.Keys).Count -eq 2 -and [string]::Equals($both['schema'], 'two', [StringComparison]::Ordinal)) "a $escape-prefixed key merged with schema"
+    }
     $raw = Join-Path $scratch 'raw.txt'
     [IO.File]::WriteAllText($raw, 'safe synthetic observation')
     $hash = (Get-FileHash $raw -Algorithm SHA256).Hash.ToLowerInvariant()

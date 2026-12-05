@@ -121,7 +121,9 @@ function Read-VLiteS8CapacityJsonValue($State, [int]$Depth) {
     if ([string]::Equals($character, '"', [StringComparison]::Ordinal)) { return (Read-VLiteS8CapacityJsonString $State) }
     if ([string]::Equals($character, '{', [StringComparison]::Ordinal)) {
         $State.Position++
-        $map = [ordered]@{}
+        # Not [ordered]@{}: on Windows PowerShell 5.1 its keys compare by culture, so a U+FEFF-prefixed key
+        # and the same key without it collapsed into one member.
+        $map = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
         $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         Skip-VLiteS8CapacityJsonSpace $State
         if ($State.Position -lt $State.Text.Length -and [string]::Equals($State.Text[$State.Position], '}', [StringComparison]::Ordinal)) {

@@ -300,24 +300,25 @@ Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the s
 
 ## 4. Offline suites
 
-The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the fourteen S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the fifteen S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
 | `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1`, with `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1` and `s8-capacity.ps1` | 2789 checks | 2789 checks |
-| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 597 checks | 597 checks |
+| `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 603 checks | 603 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 571 checks | 571 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 538 checks | 538 checks |
-| `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 631 checks | 631 checks |
-| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 171 checks | 171 checks |
+| `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 639 checks | 639 checks |
+| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 177 checks | 177 checks |
 | `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the create-only evidence publisher and reader (not yet wired), against a fake Blob service, with a 64 MiB `text/plain` log path | 358 checks | 358 checks |
 | `s8-log-channel.test.ps1` | `s8-log-channel.ps1`: a driver step's output lines, the app witness rows and the Log Analytics preflight (not yet wired), against fake query and ARM APIs | 517 checks | 517 checks |
-| `s8-producer-policy.test.ps1` | `s8-producer-policy.ps1`: W1a, the producer policy at the product's path, and its closure (decision 41 ruling 3) | 149 checks | 149 checks |
-| `s8-acceptor-policy.test.ps1` | `s8-acceptor-policy.ps1`: W1b's draft, its required cases resolved in the source, and its jobs in `ci.yml` ([`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md)) | 76 checks | 76 checks |
-| `s8-github-capture.test.ps1` | `s8-github-capture.ps1`: the raw run, job and log that W2 retains (not yet wired), against a fake GitHub API ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) | 278 checks | 278 checks |
-| `s8-s7-provenance.test.ps1` | `s8-s7-provenance.ps1`: W2's producer (not yet wired), against P3c's golden vector, the committed W1b and fake GitHub and store APIs ([`dd009-s8-s7-provenance.md`](dd009-s8-s7-provenance.md)) | 286 checks | 286 checks |
+| `s8-producer-policy.test.ps1` | `s8-producer-policy.ps1`: W1a, the producer policy at the product's path, and its closure (decision 41 ruling 3) | 151 checks | 151 checks |
+| `s8-acceptor-policy.test.ps1` | `s8-acceptor-policy.ps1`: W1b's draft, its required cases resolved in the source, and its jobs in `ci.yml` ([`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md)) | 78 checks | 78 checks |
+| `s8-github-capture.test.ps1` | `s8-github-capture.ps1`: the raw run, job and log that W2 retains (not yet wired), against a fake GitHub API ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) | 282 checks | 282 checks |
+| `s8-s7-provenance.test.ps1` | `s8-s7-provenance.ps1`: W2's producer (not yet wired), against P3c's golden vector, the committed W1b and fake GitHub and store APIs ([`dd009-s8-s7-provenance.md`](dd009-s8-s7-provenance.md)) | 288 checks | 288 checks |
 | `s8-d9-prerequisites.test.ps1` | `s8-d9-prerequisites.ps1`: W3's producer, the D9 candidate's three prerequisites from one CI run (not yet wired), against fake GitHub and store APIs and the committed W1b, its residual names, and the product's golden vectors (`d9_readers/prerequisite_vectors.json`) ([`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md)) | 201 checks | 201 checks |
 | `s8-d9-candidate.test.ps1` | `s8-d9-candidate.ps1`: B-D9's candidate assembler (not yet wired), against G's static rules and two vectors the product computed ([`dd009-s8-d9-candidate.md`](dd009-s8-d9-candidate.md)) | 150 checks | 150 checks |
+| `s8-ordinal.test.ps1` | Every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`: ruling 6's AST guard against culture-sensitive comparisons, with eight modules pending its phase 2 ([`dd009-s8-ordinal.md`](dd009-s8-ordinal.md)) | 47 checks | 47 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
 | `measure-gateway`, `measure`, `qualification-protocol`, `route-inventory-collection`, `runtime-capability-help`, `secret-materialization`, `secret-observation`, `secret-projection-collection`, `secret-projection` | their scripts | each passes; none prints a count | not run by CI |
@@ -628,6 +629,11 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - W2's producer: `s8-s7-provenance.test.ps1` passes 286 checks on both shells against P3c's golden vector and the committed W1b; all 57 of its mutants are killed on each shell, and the comment-only control survives. The store's log path (`-Log`: 64 MiB, `text/plain` only) brings `s8-evidence-store.test.ps1` to 358 checks, and its mutants E53-E59 are killed on both shells. Full record: [`dd009-s8-s7-provenance.md`](dd009-s8-s7-provenance.md).
 - **Evidence for W3** (decision 41 B-EVID, 2026-12-04): `s8-d9-prerequisites.test.ps1` passes 201 checks on both shells. It produces the three prerequisites in G's order from one run attempt, refuses a W1b whose capabilities aren't exactly G's kinds in order with the compiled protocols, or whose entries don't name their accepted residuals as S3's `verify_prerequisite` reads them, before GitHub is reached, and checks each record against G's rules. It is red first against a stub module on both shells (and its residual tests against the module without the check), and all 22 of its mutants are killed on each shell, with the comment-only control surviving. It also pins the product's golden vectors, `d9_readers/prerequisite_vectors.json`, which S3's `verify_prerequisite` test reads. Full record: [`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md).
 - **Evidence for B-D9's candidate assembler** (decision 41, 2026-12-04): `s8-d9-candidate.test.ps1` passes 150 checks on both shells. It assembles the candidate G decodes, with G's candidate digest, acceptance key and B's binding digest as the product computed them for two candidates (G's own fixture and the suite's), and refuses each static rule G checks. It is red first against a stub module on both shells, and all 30 of its mutants are killed on each shell, with the comment-only control surviving. Full record: [`dd009-s8-d9-candidate.md`](dd009-s8-d9-candidate.md).
+- **Evidence for ruling 6, phase 1** (decision 41, 2026-12-04): `s8-ordinal.test.ps1` parses every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`. It refuses culture-sensitive comparisons (rules R1-R5) in all of them except the eight modules pending phase 2, and passes 47 checks on both shells with no exemptions.
+  - The pool converted ten modules: 273 violations at its base, none after. It added U+200B and U+FEFF regressions, killed its suites' mutants on both shells and regenerated W1a.
+  - The merge onto this line puts the D9 candidate assembler under the guard (7 sites).
+  - It also gives both JSON decoders an explicit OrdinalIgnoreCase comparer. On Windows PowerShell 5.1, their map literals compared keys by culture and read a U+FEFF-prefixed key as the plain one. The new checks were red first on 5.1.
+  - Full record: [`dd009-s8-ordinal.md`](dd009-s8-ordinal.md).
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
