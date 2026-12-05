@@ -25,8 +25,10 @@ COPY deploy/azure-container-apps/ha/meas006-collect.sh ./deploy/azure-container-
 
 FROM source AS test
 ARG TARGETARCH
-# Only the tests need the DD-009 S8 C4 vectors, which lib tests embed with include_bytes!.
+# Only the tests need the DD-009 S8 C4 vectors, which lib tests embed with include_bytes!, and the DD-009 decision 41
+# W6 golden request vectors, which drv_request's tests embed with include_str!.
 COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors
+COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target/debug,sharing=locked \
