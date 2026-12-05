@@ -1888,3 +1888,10 @@ The policies test is `p5_authorize_checks_both_retained_policies_and_w5s_markers
   - Lane I's test helpers `s8_domain` and `EVIDENCE_PREFIX` become `pub(super)`. S3's tests drop their copy of `s8_domain`, and S7's tests use `EVIDENCE_PREFIX`, not a literal `c4/`.
   - `acceptor_policy()` drops its `dead_code` allowance, because both readers call it.
 - The worker ran clippy on 1.99.1. This commit's validation runs it on 1.100.0.
+
+Validation of the merge (`21aea417`):
+- `cargo fmt --check`: clean.
+- `s8-scenarios.test.ps1`: 603 checks passed.
+- `cargo test --locked --features server --lib --no-fail-fast`: 4318 passed, 0 failed, 17 ignored. That is the authorize commit's 4304 plus the owners' 14 tests.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean, the pool's file included.
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
