@@ -1,0 +1,98 @@
+[
+  {
+    "id": "MW01",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "HW4-01: a request step job takes run-time values, appended to its args",
+    "edits": [
+      {
+        "find": "    elseif ($null -ne $StepValues) { throw 'only a driver step job takes run-time values; a request step''s job takes none (decision 41)' }",
+        "replace": "    elseif ($null -ne $StepValues -and $null -eq $Entry.requestStep) { throw 'only a driver step job takes run-time values; a request step''s job takes none (decision 41)' }"
+      },
+      {
+        "find": "    elseif ($null -ne $Entry.requestStep) { Set-VLiteS8RequestStepBody $Plan $Entry $hashed }",
+        "replace": "    elseif ($null -ne $Entry.requestStep) { Set-VLiteS8RequestStepBody $Plan $Entry $hashed; if ($null -ne $StepValues) { $hashed.properties.template.containers[0].args += @($StepValues.Values) } }"
+      }
+    ]
+  },
+  {
+    "id": "MW02",
+    "file": "deploy/azure-container-apps/ha/s8-driver-steps.ps1",
+    "why": "HW4-01: the plan-time refusal of a run-time value among the fixed args dropped",
+    "edits": [
+      {
+        "find": "        if ($argument -cmatch '[<>]' -and ($argument -cnotmatch '\\A<([a-z]+)>\\z' -or $Matches[1] -cnotin $script:VLiteS8RequestPlanValues)) {",
+        "replace": "        if ($false -and ($argument -cnotmatch '\\A<([a-z]+)>\\z' -or $Matches[1] -cnotin $script:VLiteS8RequestPlanValues)) {"
+      }
+    ]
+  },
+  {
+    "id": "MW03",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "HW4-02: the request jobs created after the checkpoint",
+    "edits": [
+      {
+        "find": "    $Result.requestJobs = Invoke-VLiteS8RequestJobs $plan $ledger $material $Transport $persist",
+        "replace": "    $null = $material"
+      },
+      {
+        "find": "    $Result.checkpoint = Invoke-VLiteS8Checkpoint $plan $ledger $ledgerFile $Result.product (New-VLiteS8RawReader $Transport) $retention $approval",
+        "replace": "    $Result.checkpoint = Invoke-VLiteS8Checkpoint $plan $ledger $ledgerFile $Result.product (New-VLiteS8RawReader $Transport) $retention $approval; $Result.requestJobs = Invoke-VLiteS8RequestJobs $plan $ledger $material $Transport $persist"
+      }
+    ]
+  },
+  {
+    "id": "MW04",
+    "file": "deploy/azure-container-apps/ha/s8-checkpoint.ps1",
+    "why": "HW4-02: the checkpoint admits the job set without every pre-created job",
+    "edits": [
+      {
+        "find": "            $null -ne $records[-1].executionStatus) { throw $script:VLiteS8RequestJobsMissing }",
+        "replace": "            $null -ne $records[-1].executionStatus) { }"
+      }
+    ]
+  },
+  {
+    "id": "MW05",
+    "file": "deploy/azure-container-apps/ha/s8-driver-steps.ps1",
+    "why": "HW4-02: the request jobs created again once ledgered",
+    "edits": [
+      {
+        "find": "        if ($intent.resourceId -cin @($entries | ForEach-Object { $_.id })) { throw 'a request step''s job is created once, never resumed or replayed' }",
+        "replace": "        if ($intent.resourceId -cin @($entries | ForEach-Object { $_.id })) { continue }"
+      }
+    ]
+  },
+  {
+    "id": "MW06",
+    "file": "deploy/azure-container-apps/ha/s8-driver-steps.ps1",
+    "why": "HW4-03: the slot takes a job whose start is Dispatched (Unknown) again",
+    "edits": [
+      {
+        "find": "        if ($null -ne $intent.executionStatus -or $intent.Contains('request')) { continue }",
+        "replace": "        if ($null -ne $intent.executionStatus -and $intent.executionStatus -cne 'Dispatched') { continue }"
+      }
+    ]
+  },
+  {
+    "id": "MW07",
+    "file": "deploy/azure-container-apps/ha/s8-driver-steps.ps1",
+    "why": "HW4-04: the request step's job readbacks after its start and its execution not compared",
+    "edits": [
+      {
+        "find": "    # Condition 4: the execution runs the admitted container, and the job still mounts drv's four files at /run/vlite.\r\n    $observed = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExecution'; id = $entry.id; name = $execution } $Plan\r\n    Assert-VLiteS8StepExecution $expectedExecution $observed $label 'after its start'\r\n    Assert-VLiteS8StepJob $Plan $intent $expected (Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id; document = $true }) 'after its start'\r\n    $final = Invoke-VLiteS8Transport Transport $Transport @{ action = 'WaitExecution'; id = $entry.id; name = $execution\r\n        deadlineSeconds = ([int]$timeout + 300) } $Plan\r\n    Assert-VLiteS8StepExecution $expectedExecution $final $label 'at its end'\r\n    Assert-VLiteS8StepJob $Plan $intent $expected (Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id; document = $true }) 'after its execution'",
+        "replace": "    # Condition 4: the execution runs the admitted container, and the job still mounts drv's four files at /run/vlite.\r\n    $observed = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExecution'; id = $entry.id; name = $execution } $Plan\r\n    Assert-VLiteS8StepExecution $expectedExecution $observed $label 'after its start'\r\n    $final = Invoke-VLiteS8Transport Transport $Transport @{ action = 'WaitExecution'; id = $entry.id; name = $execution\r\n        deadlineSeconds = ([int]$timeout + 300) } $Plan\r\n    Assert-VLiteS8StepExecution $expectedExecution $final $label 'at its end'"
+      }
+    ]
+  },
+  {
+    "id": "MW08",
+    "file": "deploy/azure-container-apps/ha/s8-driver-steps.ps1",
+    "why": "HW4-05: a pool of 11 admitted, so n takes two digits",
+    "edits": [
+      {
+        "find": "        if (-not (Test-VLiteS8Int $entry.pool 1 10)) { throw \"request step '$step' needs a pool of 1 to 10 jobs: n is one ASCII digit\" }",
+        "replace": "        if (-not (Test-VLiteS8Int $entry.pool 1 11)) { throw \"request step '$step' needs a pool of 1 to 10 jobs: n is one ASCII digit\" }"
+      }
+    ]
+  }
+]
