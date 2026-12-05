@@ -29,6 +29,13 @@ and no role gets a bearer or admin token (README "Private material").
   the other targets' non-secret shape (Assert-VLiteS8Target): the run account, s8-evidence, managed
   identity and the prefix, with drv's client_id added at injection. drv's grant on s8-evidence is a
   reader's, so no new grant.
+- dd009-s8-readiness.md section 8: w0 also projects writer-image-capacity-g1
+  (/run/vlite/writer-image-capacity.json), the measured capacity file its --writer-image-capacity-file
+  names, as templates.ps1's disposable-v1 writer does. Its value exists only once phase 2 has run drv's
+  probe and generated the file (s8-capacity.ps1), so it is not a document: phase 2 puts the file's exact
+  text into this process's material before w0's create, and a value read without it refuses. It is not
+  secret (the evidence keeps its bytes), but every file the writer reads comes through the one Secret
+  volume.
 #>
 
 $script:VLiteS8SecretGeneration = 1
@@ -39,15 +46,20 @@ $script:VLiteS8SecretGeneration = 1
 # step's seed-publish requires (--archive-policy-file); its value is w0's, the one configurations.budget.
 # Decision 41 ruling 1: drv's set grows by one to four, evidence-target-g1, which every drv step after the
 # checkpoint reads (--evidence-target-file) to read its request: the run's evidence container, by managed identity.
+# Section 8 (readiness): w0's set grows by one to six, writer-image-capacity-g1, its measured capacity file, as
+# templates.ps1's generation-1 disposable writer projects it (D3 ruling 1 keeps the two sets equal).
 $script:VLiteS8SecretNames = @{
-    w0 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1')
+    w0 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1', 'writer-image-capacity-g1')
     gw = @('control-target-g1', 'gateway-config-g1', 'gw-seed-g1', 'verify-g1')
     drv = @('archive-policy-g1', 'archive-target-g1', 'control-target-g1', 'evidence-target-g1')
 }
 # templates.ps1 projection file names, all under /run/vlite.
 $script:VLiteS8SecretFiles = @{ 'archive-policy-g1' = 'archive-policy.json'; 'archive-target-g1' = 'archive-target.json'
     'backend-trust-g1' = 'trust.json'; 'control-target-g1' = 'control-target.json'; 'evidence-target-g1' = 'evidence-target.json'
-    'gateway-config-g1' = 'gateway.json'; 'gw-seed-g1' = 'signing-key'; 'verify-g1' = 'public-keys.json' }
+    'gateway-config-g1' = 'gateway.json'; 'gw-seed-g1' = 'signing-key'; 'verify-g1' = 'public-keys.json'
+    'writer-image-capacity-g1' = 'writer-image-capacity.json' }
+# Section 8: w0's capacity value exists only after drv's probe; without it nothing reads w0's values.
+$script:VLiteS8CapacityFileMissing = 'w0''s writer-image capacity file does not exist yet: phase 2 generates it from drv''s probe, and no writer is created before it (dd009-s8-readiness.md section 8, F2d ruling 3)'
 $script:VLiteS8SecretMount = '/run/vlite'
 $script:VLiteS8DocumentNames = @('archive-target', 'backend-trust', 'control-target', 'gateway-config')
 $script:VLiteS8SecretHarness = 'vlite-s8-secrets/1'
@@ -62,6 +74,13 @@ $script:VLiteS8PolicyFields = @{
     ArchivePolicy = @('enabled', 'interval_secs')
     DisposableWriterPolicy = @('max_unarchived_bytes', 'max_unarchived_commits')
 }
+# backup_policy.rs's interval for an absent field (default_interval, default_archive_interval) and the largest it admits
+# (Policy::validate), each drift-guarded by the qualify suite. The capacity rows ruling reads an absent interval as its
+# default (dd009-s8-readiness.md section 8).
+$script:VLiteS8PolicySnapshotDefault = 3600
+$script:VLiteS8PolicyCheckpointDefault = 300
+$script:VLiteS8PolicySnapshotMaximum = 604800
+$script:VLiteS8PolicyCheckpointMaximum = 86400
 
 function Get-VLiteS8SortedKeys($Value) {
     # PSBase: a parsed object with a "keys" member would otherwise shadow the Keys property.
@@ -335,10 +354,20 @@ function Get-VLiteS8SecretValues($Plan, [string]$Role, $Material, [string]$Clien
             'control-target-g1' { Get-VLiteS8TargetValue $Plan.documents['control-target'].json $ClientId }
             'archive-target-g1' { Get-VLiteS8TargetValue $Plan.documents['archive-target'].json $ClientId }
             'evidence-target-g1' { Get-VLiteS8TargetValue (Get-VLiteS8EvidenceTargetDocument $Plan) $ClientId }
+            'writer-image-capacity-g1' { Get-VLiteS8CapacityFileValue $Material }
             default { throw "no value source for secret $name" }
         }
     }
     return $values
+}
+
+function Get-VLiteS8CapacityFileValue($Material) {
+    # Section 8: the generated capacity file's exact text, trailing newline included, which phase 2 puts into this
+    # process's material once drv's probe measured the volume. Nothing else supplies it.
+    $text = $null
+    if ($Material -is [Collections.IDictionary] -and $Material.Contains('writerImageCapacity')) { $text = $Material['writerImageCapacity'] }
+    if ($text -isnot [string] -or $text.Length -eq 0) { throw $script:VLiteS8CapacityFileMissing }
+    return $text
 }
 
 function Get-VLiteS8EvidenceTargetDocument($Plan) {

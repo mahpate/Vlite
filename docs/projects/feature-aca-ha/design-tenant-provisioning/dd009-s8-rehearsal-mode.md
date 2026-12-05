@@ -180,8 +180,6 @@ wiring check's three parts (a replaced seam, phase 2's parameters, and the call 
   probes, the export and cleanup ([`dd009-s8-rehearsal.md`](dd009-s8-rehearsal.md), slice R2).
 - S3's cleanup and phase 1's postflight, with `-Mode Cleanup` (ruling 5), aren't on the line yet; see
   [Wiring](#wiring).
-- S2's capacity port must fill phase 2's `writerImageCapacity`. Without it, phase 2 stops at the platform check,
-  before the checkpoint's no-policy stop, so no rehearsal reaches its planned stop.
 
 ## Residual trust
 

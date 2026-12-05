@@ -34,6 +34,11 @@ function Refuses([scriptblock]$Action) {
     Assert ($message -cmatch '^s8_capacity_refused: \S') "Expected a capacity rule refusal, got '$message'"
     Assert (-not $message.Contains($script:Sentinel)) 'Refusal leaked input'
 }
+function RefusesWith([scriptblock]$Action, [string]$Expected) {
+    $message = ''
+    try { & $Action | Out-Null } catch { $message = $_.Exception.Message }
+    Assert ([string]::Equals($message, $Expected, [StringComparison]::Ordinal)) "Expected '$Expected', got '$message'"
+}
 function Hash([byte[]]$Bytes) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { ([BitConverter]::ToString($sha.ComputeHash($Bytes))).Replace('-', '').ToLowerInvariant() }
@@ -790,6 +795,36 @@ Check 'volume E plus reserve independent equality and one byte short (K16)' {
     Equal @(Assert-VLiteS8CapacityVolume (Read-Record $doc) (Read-Measurement $observed) '4').Count 0
     $observed.volume.available_bytes -= 1
     Refuses { Assert-VLiteS8CapacityVolume (Read-Record $doc) (Read-Measurement $observed) '4' }
+}
+# S2's live measurement of ACA's EmptyDir at /data: statvfs there is the node disk (about 20 GB, shared with
+# the overlay's upper layer), not the CPU tier's allotment, so the restore peak is bounded by the allotment
+# itself, not only through the writer rows' budget.
+foreach ($tier in @(@('0.25', '1073741824'), @('0.5', '2147483648'), @('1', '4294967296'), @('4', '8589934592'))) {
+    Check "volume E plus reserve bounded by the CPU [$($tier[0])] allotment while the node has room" {
+        $doc = Record-Document; $doc.budget_bytes = [decimal]1
+        $observed = Measurement-Document
+        $observed.volume.total_bytes = [decimal]21474836480; $observed.volume.available_bytes = [decimal]21474836480
+        $doc.restore_envelope.additional_peak_bytes = [decimal]::Parse($tier[1]) - $doc.free_reserve_bytes
+        Equal @(Assert-VLiteS8CapacityVolume (Read-Record $doc) (Read-Measurement $observed) $tier[0]).Count 0
+        $doc.restore_envelope.additional_peak_bytes += 1
+        RefusesWith { Assert-VLiteS8CapacityVolume (Read-Record $doc) (Read-Measurement $observed) $tier[0] } 's8_capacity_refused: restore volume fit'
+    }
+}
+# Phase 2 admits a capacity file only after both checks pass for one record and measurement: neither implies the
+# other. A writer row over its budget refuses although the record fits the volume, and a volume without room refuses
+# although every writer row fits its budget.
+Check 'a writer row one byte over its budget refuses while the volume fits' {
+    $doc = Record-Document; $doc.budget_bytes = [decimal]86638714
+    $record = Read-Record $doc; $measurement = Read-Measurement
+    Equal @(Assert-VLiteS8CapacityVolume -Record $record -Measurement $measurement -Cpu '0.5').Count 0
+    RefusesWith { Measure-VLiteS8CapacityBudget -Record $record -Rows @((Writer-Row)) } 's8_capacity_refused: writer row budget'
+}
+Check 'a volume one byte short refuses while every writer row fits its budget' {
+    $doc = Record-Document; $doc.budget_bytes = [decimal]86638715
+    $observed = Measurement-Document; $observed.volume.available_bytes = $doc.budget_bytes + $doc.free_reserve_bytes - 1
+    $record = Read-Record $doc
+    Equal (Binding-Id (Measure-VLiteS8CapacityBudget -Record $record -Rows @((Writer-Row))).BindingRow) 'writer-row'
+    RefusesWith { Assert-VLiteS8CapacityVolume -Record $record -Measurement (Read-Measurement $observed) -Cpu '0.5' } 's8_capacity_refused: budget volume fit'
 }
 Check 'volume inodes independent equality and one inode short (K17)' {
     $doc = Record-Document; $observed = Measurement-Document
