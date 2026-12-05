@@ -90,6 +90,8 @@ function Test-W7ReceiptBehaviour {
         foreach ($verb in @(@('acr', 'run'), @('acr', 'task', 'logs'))) {
             $command = New-VLiteS8LocalCommand 'image' 'image-build' 'az' (@($verb) + @('--registry', $plan.image.registryName, '--subscription', $script:VLiteS8Subscription)) 'binary-hash'
             Assert-VLiteS8CommandScope $plan @($command)
+            # A phase-2 plan names its run's Log Analytics workspace (h-wiring HW1), which the scope check queries.
+            $plan.logWorkspaceCustomerId = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
             $plan.phase = 'run'
             Refuses { Assert-VLiteS8CommandScope $plan @($command) } 'runs az beyond'
             $plan.phase = 'image'
