@@ -30,14 +30,17 @@
 //!
 //! Item 8 implements `connect` (section 10 of `dd009-e7-scope.md`), and
 //! K's and V's views are PB's `absent_inputs` and PC's `held_custody`
-//! (section 15). See `dd009-e7-scope.md`, section 4, "Item 0 amendment 3".
-#![allow(dead_code)]
+//! (section 15), which `production::run` builds its ports over (section
+//! 16). See `dd009-e7-scope.md`, section 4, "Item 0 amendment 3".
 
 use std::{path::Path, sync::Arc};
 
 use axum::http::StatusCode;
 
-use super::{ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded};
+use super::{
+    ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded,
+    seed::no_readers_authorization as b1,
+};
 use crate::server::{
     authority::{AuthorityStore, WriterProfile},
     cloud_backup::{ObjectStore, Sets, Target, azure, is_sha256, sha_hex},
@@ -681,7 +684,7 @@ impl TrustedInvocation {
         Ok(ClaimedInvocation {
             invocation: invocation.clone(),
             held: Arc::new(Held {
-                objects,
+                objects: Arc::new(objects),
                 intent,
                 landed,
                 owned,
@@ -837,9 +840,9 @@ impl LiveBindings for TrustedInvocation {
 }
 
 /// The held Transfer and its suffix grant. T and the grant are the ones
-/// `work` read and claimed, shared.
+/// `work` read and claimed, shared, and so is the control state.
 pub(in crate::server) struct Held {
-    objects: Objects,
+    objects: Arc<Objects>,
     intent: Intent,
     landed: Arc<TransferLanded>,
     owned: Arc<SuffixOwned>,
@@ -848,6 +851,12 @@ pub(in crate::server) struct Held {
 impl Held {
     pub(in crate::server) fn objects(&self) -> &Objects {
         &self.objects
+    }
+
+    /// The held control state, shared: R's route adapter keeps it
+    /// (section 16).
+    pub(in crate::server) fn shared_objects(&self) -> Arc<Objects> {
+        self.objects.clone()
     }
 
     pub(in crate::server) fn intent(&self) -> &Intent {
@@ -924,6 +933,43 @@ impl NoReadersCampaign {
 
     pub(in crate::server) fn held(&self) -> &Held {
         &self.held
+    }
+
+    /// The seed's ABSENT authorization the held transfer names (WP-B1's
+    /// retained object), which K's plan binding carries (section 16): B's
+    /// loader over the held transfer's target, with this invocation's sets
+    /// and archive target, as B's own roster reads it. Its errors are K's,
+    /// as B maps them.
+    pub(in crate::server) fn no_readers_authorization(
+        &self,
+    ) -> Result<closure::ObjectRef, ClosureError> {
+        let intent = self.held.intent();
+        let Payload::Transfer { target, .. } = &intent.payload else {
+            return Err(ClosureError::Invalid(
+                "the held operation is not a transfer",
+            ));
+        };
+        let origin = b1::ResolvedSeedOrigin::from_transfer(
+            self.invocation.sets(),
+            &intent.tenant_id,
+            &target.installation_id,
+            &target.scope_id,
+            &target.lineage,
+            self.invocation.archive_target_bytes(),
+        );
+        b1::load_no_readers_authorization(&origin)
+            .map(|seed| seed.reference().clone())
+            .map_err(|error| match error {
+                b1::AuthorizationError::Pending(b1::Pending::Changed) => {
+                    ClosureError::Changed("seed authorization changed")
+                }
+                b1::AuthorizationError::Refused(_) => {
+                    ClosureError::Invalid("seed authorization refused")
+                }
+                b1::AuthorizationError::Pending(_) | b1::AuthorizationError::Unsupported(_) => {
+                    ClosureError::Unavailable("seed authorization unavailable")
+                }
+            })
     }
 }
 

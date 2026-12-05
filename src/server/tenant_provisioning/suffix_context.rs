@@ -3,9 +3,11 @@
 //!
 //! - `Operations::suffix_context` resolves E5's `IdentityContext` fresh for
 //!   one invocation:
-//!   - the trusted stores, the loaded intent and target;
 //!   - the reservation T ran under (`resolve_suffix_reservation`);
-//!   - the measurement binding of G's verified qualification.
+//!   - the measurement profile of G's verified qualification;
+//!   - the digest of the successor's expected startup context
+//!     ([`startup_context`]), which the startup adapter requires the
+//!     successor to have registered.
 //!
 //!   It never manufactures an identity from the operation.
 //! - [`QualifiedSuffixRunner`] is the one production `SuffixRunner`. It is
@@ -24,13 +26,13 @@
 //!   (ruling 5(c)), over the control state and operation records its
 //!   invocation connected from one read of the control target.
 //!
-//! Item 0 scaffold (`dd009-e7-scope.md`), as item 8 fills it: the context
-//! and `run`, after the binding, refuse `qualification_missing`. A staged
-//! run connects its invocation, checks its transfer, verifies B's C4 for
-//! its stage and runs G's `verify`, which refuses until G's live readers
-//! authenticate every input. No port that lets G pass in production lands
-//! before `run` is wired (the coordinator's ruling on CR-I8-3). Without the
-//! suffix flags `work` injects `transfer::Unqualified`.
+//! Item 8 wires the context and `run` (`dd009-e7-scope.md`, section 16). A
+//! staged run connects its invocation, checks its transfer, verifies B's
+//! C4 for its stage and runs G's `verify`, which refuses until G's live
+//! readers authenticate every input: in production a staged run still
+//! claims nothing until they land (P5, after `run` per the coordinator's
+//! ruling on CR-I8-3). Without the suffix flags `work` injects
+//! `transfer::Unqualified`.
 #![allow(dead_code)]
 
 use super::admin::Deployments;
@@ -41,34 +43,27 @@ use crate::server::failover::operations::phase_two::{
     lifecycle::suffix::{
         SuffixResult,
         driver::IdentityContext,
+        production,
         qualification::{self, Invocation, LiveBindings, VerifiedSuffixQualification},
     },
-    reservation_context::SuffixReservation,
+    reservation_context::{SuffixReservation, resolve_suffix_reservation},
 };
+use crate::server::image_quarantine;
 use crate::server::reader_apply::no_readers;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-fn unwired(what: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "qualification_missing",
-        format!(
-            "DD-009 E7 lane I: the production {what} is not implemented yet, so the steps after T do not run: the slot, the reservation and the guard stay held"
-        ),
-    )
-}
 
 impl Operations {
     /// Lane I's context (frozen by item 0): E5's `IdentityContext` for the
     /// suffix of the transfer `intent`, whose T `landed`.
     /// - It binds `reservation`, the reservation T ran under, resolved by
     ///   `resolve_suffix_reservation`.
-    /// - It binds the measurement profile and evidence references that
-    ///   `qualification` carries.
+    /// - It binds the measurement profile that `qualification` carries.
+    /// - `context_digest` is the SHA-256 of the JSON encoding of the
+    ///   successor's expected startup context ([`startup_context`]), the
+    ///   one value the startup adapter compares with the successor's
+    ///   registered context.
     /// - Every value is resolved for this invocation.
-    ///
-    /// Refuses until lane I implements it.
     pub(in crate::server) fn suffix_context(
         &self,
         intent: &Intent,
@@ -76,9 +71,61 @@ impl Operations {
         reservation: &SuffixReservation,
         qualification: &VerifiedSuffixQualification,
     ) -> Result<IdentityContext, ApiError> {
-        let _ = (intent, landed, reservation, qualification);
-        Err(unwired("suffix context"))
+        let startup = startup_context(intent, landed, qualification)?;
+        let bytes = serde_json::to_vec(&startup).map_err(|_| {
+            context_mismatch("the successor's startup context could not be encoded")
+        })?;
+        Ok(IdentityContext {
+            reservation_id: reservation.reservation_id().into(),
+            reservation_generation: reservation.generation(),
+            context_digest: crate::server::cloud_backup::sha_hex(&bytes),
+            measurement_profile: qualification.measurement_profile().into(),
+        })
     }
+}
+
+/// The successor's expected startup context (S2's `Context`) for the
+/// transfer `intent`, whose T `landed`, under G's `qualification`
+/// (section 16):
+/// - the disposable-v1 profile;
+/// - T's record's installation (as `incarnation`), scope and lineage;
+/// - the transfer target's authority prefix;
+/// - the measurement of the capacity file G verified.
+///
+/// The startup adapter requires the successor's registered context to be
+/// exactly this, and the identity binds its digest. T must be this
+/// transfer's, at its L, over the target's installation, scope and
+/// lineage.
+pub(in crate::server) fn startup_context(
+    intent: &Intent,
+    landed: &TransferLanded,
+    qualification: &VerifiedSuffixQualification,
+) -> Result<image_quarantine::Context, ApiError> {
+    let Payload::Transfer { target, .. } = &intent.payload else {
+        return Err(context_mismatch("the held operation is not a transfer"));
+    };
+    let record = landed.record();
+    if landed.operation_id() != intent.operation_id
+        || landed.lifecycle_generation() != target.lifecycle_generation
+        || record.installation_id != target.installation_id
+        || record.scope_id != target.scope_id
+        || record.lineage != target.lineage
+    {
+        return Err(context_mismatch("T is not this transfer's"));
+    }
+    Ok(image_quarantine::Context {
+        writer_profile: "disposable-v1".into(),
+        incarnation: record.installation_id.clone(),
+        scope: record.scope_id.clone(),
+        lineage: record.lineage.clone(),
+        store_prefix: target.authority_prefix.clone(),
+        measurement: Some(qualification.measurement().clone()),
+    })
+}
+
+/// The suffix context cannot be resolved from this transfer and its T.
+fn context_mismatch(message: &'static str) -> ApiError {
+    conflict("operation_state_invalid", message)
 }
 
 /// The production `SuffixRunner` (lane I). Only built from G's verified
@@ -135,9 +182,11 @@ impl transfer::SuffixRunner for QualifiedSuffixRunner {
     /// `work` claimed for this stage, shared
     /// (`TrustedInvocation::claimed_shared`), then checks the frozen
     /// successor route again over that binding and the control state read
-    /// now (CR-I8-2, [`check_route`]). Until lane I wires the ports after
-    /// that, it then refuses `qualification_missing`. Any refusal leaves
-    /// the grant, the slot, the reservation and the guard held.
+    /// now (CR-I8-2, [`check_route`]). It then resolves the reservation T
+    /// ran under, the invocation's identity context and the successor's
+    /// expected startup context, and runs the production suffix
+    /// (`production::run`, section 16). Any refusal leaves the grant, the
+    /// slot, the reservation and the guard held.
     fn run(
         &self,
         ops: &Operations,
@@ -160,8 +209,26 @@ impl transfer::SuffixRunner for QualifiedSuffixRunner {
             held.landed().epoch(),
             claimed.invocation().binding(),
         )?;
-        let _ = (ops, &self.qualification);
-        Err(unwired("suffix runner"))
+        let (intent, landed) = (held.intent(), held.landed());
+        let Payload::Transfer { target, .. } = &intent.payload else {
+            return Err(context_mismatch("the held operation is not a transfer"));
+        };
+        let reservation = resolve_suffix_reservation(
+            transfer::journal(ops),
+            landed.phase_two_id(),
+            target,
+            landed.receipt(),
+        )?;
+        let context = ops.suffix_context(intent, landed, &reservation, &self.qualification)?;
+        let startup = startup_context(intent, landed, &self.qualification)?;
+        production::run(
+            ops,
+            &claimed,
+            &context,
+            &startup,
+            &self.qualification,
+            &self.route,
+        )
     }
 }
 
