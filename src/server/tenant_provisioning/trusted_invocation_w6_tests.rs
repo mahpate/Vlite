@@ -533,3 +533,172 @@ fn w6_drv_connected_assembles_a_requested_run_at_work() {
         )
     );
 }
+
+/// The W6 review's M19, through the command line's own parse
+/// (`admin::parse_command`): `work --suffix-request` routes each target
+/// file to its role, so the requested run's production connection reads
+/// the authority target as its authority, and assembles over that file's
+/// bytes and store. Given the control target as its authority target, whose
+/// scope and bytes differ from the binding's, the run refuses at assembly,
+/// before its request's marker, and writes nothing: at the authority read
+/// where the control target's root holds no authority record, or else at
+/// the product half, whose archive-target digest is over the authority
+/// target's bytes. Targets of identical bytes would pass assembly instead
+/// (section 17, W6b-M19).
+#[test]
+fn w6_the_command_line_routes_a_requested_run_to_its_authority_target() {
+    use crate::server::tenant_provisioning::admin::{self, Command, TransferWorkSource};
+    let live = Live::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (control, authority, evidence) = (
+        file("control.json", CONTROL_TARGET),
+        file("authority.json", AUTHORITY_TARGET),
+        file("evidence.json", EVIDENCE_TARGET),
+    );
+    let admin_dir = dir.path().join("admin");
+    std::fs::create_dir(&admin_dir).unwrap();
+    let parsed = |authority_target: &str| {
+        let args = [
+            "work",
+            "--suffix-request",
+            "7",
+            "--tenant",
+            TENANT,
+            "--evidence-target-file",
+            &evidence,
+            "--authority-target-file",
+            authority_target,
+            "--target-file",
+            &control,
+            "--object",
+            "state.json",
+            "--admin-dir",
+            admin_dir.to_str().unwrap(),
+        ]
+        .map(std::ffi::OsString::from);
+        match admin::parse_command(&args).unwrap() {
+            (
+                Command::TransferWork {
+                    work: TransferWorkSource::Suffix(requested),
+                    ..
+                },
+                _,
+                _,
+            ) => *requested,
+            _ => panic!("work --suffix-request is a requested staged run"),
+        }
+    };
+    let path = std::path::PathBuf::from;
+    let requested = parsed(&authority);
+    assert_eq!((requested.tenant.as_str(), requested.n), (TENANT, 7));
+    let files = &requested.files;
+    assert_eq!(
+        (
+            &files.control_target,
+            &files.authority_target,
+            &files.evidence_target,
+            files.object.as_str()
+        ),
+        (
+            &path(&control),
+            &path(&authority),
+            &path(&evidence),
+            "state.json"
+        )
+    );
+
+    let control_store = Arc::new(Memory::default());
+    let control_archive = Arc::new(Memory::default());
+    let connect = |files: &DrvFiles| {
+        let connector = |target: &Target, _: Option<Vec<u8>>| {
+            let store: Arc<dyn ObjectStore> = match (
+                target.container.as_str(),
+                target.coordination_container.as_deref(),
+            ) {
+                ("s8-control-data", Some("s8-control")) => control_store.clone(),
+                // The control target in the authority role: its data
+                // container as the archive store.
+                ("s8-control-data", None) => control_archive.clone(),
+                ("s8-data", Some("s8-authority")) => live.authority.clone(),
+                ("s8-data", None) => live.archive.clone(),
+                ("s8-evidence", None) => live.evidence.clone(),
+                other => panic!("another target: {other:?}"),
+            };
+            Ok(store)
+        };
+        DrvConnected::connect_with(
+            files,
+            &connector,
+            Box::new(|_: &Target| -> Result<ManagedIdentityClaims, ApiError> {
+                panic!("a staged run reads no claims")
+            }),
+            Arc::new(|| Ok(NOW)),
+        )
+        .unwrap()
+    };
+    let binding = live.binding();
+    let c4 = c4();
+    let (_, invocation) = connect(files)
+        .staged(binding.clone(), c4.foundation(), c4.live())
+        .unwrap();
+    assert_eq!(
+        invocation.archive_target_bytes(),
+        AUTHORITY_TARGET.as_bytes()
+    );
+    let authority_store: Arc<dyn ObjectStore> = live.authority.clone();
+    assert!(Arc::ptr_eq(
+        invocation.authority().store(),
+        &authority_store
+    ));
+
+    let crossed = parsed(&control);
+    assert_eq!(crossed.files.authority_target, path(&control));
+    let stores = [
+        &control_store,
+        &control_archive,
+        &live.authority,
+        &live.archive,
+        &live.evidence,
+    ];
+    let snapshot = || {
+        stores.map(|store| {
+            let names = store.names();
+            names
+                .into_iter()
+                .map(|name| {
+                    let bytes = store.raw(&name);
+                    (name, bytes)
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = snapshot();
+    let error =
+        refused(connect(&crossed.files).staged(binding.clone(), c4.foundation(), c4.live()));
+    assert_eq!(error.code, "writer_authority_missing", "{}", error.message);
+    assert_eq!(snapshot(), before, "nothing is written");
+
+    AuthorityStore::new(control_store.clone(), "control/".into())
+        .create_profiled(
+            "installation",
+            "scope",
+            LINEAGE,
+            Some(WriterProfile::DisposableV1),
+        )
+        .unwrap();
+    let before = snapshot();
+    let error = refused(connect(&crossed.files).staged(binding, c4.foundation(), c4.live()));
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            "invocation_binding_mismatch",
+            "DD-009 E7 amendment 3: the suffix request's campaign binding's product half is not the live one"
+        )
+    );
+    assert_eq!(snapshot(), before, "nothing is written");
+}

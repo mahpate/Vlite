@@ -285,6 +285,7 @@ impl Lab {
             attempt,
             runner,
             NOW,
+            &mut Worked::default(),
         )
     }
 
@@ -375,6 +376,62 @@ fn run_on(
         command,
         NOW,
     )
+}
+
+/// Runs `command` as [`run_on`] does, over `lab`'s stores with its audit
+/// log, writing its stdout lines to a buffer: its result and those lines.
+fn run_lined(lab: &Lab, command: Command) -> (Result<Value, ApiError>, Vec<String>) {
+    let mut out = Vec::new();
+    let result = run_to(
+        &lab.deployments(),
+        &tenants::Store::for_test(Vec::new()),
+        Some(&lab.log()),
+        command,
+        NOW,
+        &mut out,
+    );
+    (result, lines_of(out))
+}
+
+/// The lines `out` holds.
+fn lines_of(out: Vec<u8>) -> Vec<String> {
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `line`'s JSON, checked against decision 41 amendment A's grammar
+/// (campaign-binding's): printable ASCII, at most 16 KiB, `marker`, one
+/// space and the JSON in JCS form, whose `schema` is `marker`.
+fn marked(line: &str, marker: &str) -> Value {
+    assert!(
+        line.len() <= 16 * 1024 && line.bytes().all(|b| b == b' ' || b.is_ascii_graphic()),
+        "{line}"
+    );
+    let json = line
+        .strip_prefix(marker)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("not a {marker} line: {line}"));
+    let value: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        serde_json::to_string(&value).unwrap(),
+        json,
+        "not JCS: {line}"
+    );
+    assert_eq!(value["schema"], marker, "{line}");
+    value
+}
+
+/// A `work` drv line's JSON ([`marked`]).
+fn drv_work_line(line: &str) -> Value {
+    marked(line, "vlite.dd009-drv-work/1")
+}
+
+/// A `transfer-report` line's JSON ([`marked`]).
+fn report_line(line: &str) -> Value {
+    marked(line, "vlite.dd009-transfer-report/1")
 }
 
 fn work_on(
@@ -4408,6 +4465,123 @@ fn dd009_e7_i8_a_staged_run_claims_exactly_its_stage() {
     assert_eq!(worked["transfer"]["ended"], true, "{worked}");
     assert_eq!(journal_of(&lab, &id).attempt.as_deref(), Some("stage-2"));
     ended_by_suffix(&lab, &id);
+}
+
+/// `work`'s staged runs for the W6 handoff test: a requested run is a
+/// [`Runner`] staged at `attempt` and `fence`, over the lab's deployments,
+/// for `operation`, and its suffix is pending. No suffix flags' run is
+/// asked for.
+struct Requested<'a> {
+    lab: &'a Lab,
+    operation: String,
+    attempt: &'static str,
+    fence: u64,
+}
+
+impl<'a> StagedRunners for Requested<'a> {
+    type Runner = Runner<'a>;
+
+    fn flagged(
+        &self,
+        _: &crate::server::tenant_provisioning::suffix_context::StagedSuffix,
+        _: &str,
+    ) -> Result<(Deployments, Runner<'a>), ApiError> {
+        unreachable!("a requested run has no suffix flags")
+    }
+
+    fn requested(
+        &self,
+        requested: &crate::server::tenant_provisioning::suffix_context::RequestedSuffix,
+    ) -> Result<(String, Deployments, Runner<'a>), ApiError> {
+        assert_eq!((requested.tenant.as_str(), requested.n), (SEEDED, 7));
+        Ok((
+            self.operation.clone(),
+            self.lab.deployments(),
+            Runner::staged(
+                self.lab,
+                Suffix::Pending("evidence-2"),
+                self.attempt,
+                self.fence,
+            ),
+        ))
+    }
+}
+
+/// The W6 review's M21: `work`'s handoff ([`transfer_work`]) runs a
+/// requested staged run with the runner its run qualified, on the
+/// deployments its invocation connected. That runner claims exactly its
+/// stage and runs (its suffix is pending here), and custody stays. The
+/// command's own deployments are another lab's, with no such transfer, so
+/// work that dropped the runner (`Unqualified`) or ran it there would
+/// refuse instead. Decision 41 amendment A: its only stdout line is the
+/// drv line, which says T stands landed, journaled and not ended, with the
+/// suffix's pending reason, exit 0.
+#[test]
+fn dd009_w6_work_hands_a_requested_run_its_qualified_runner() {
+    let lab = Lab::listed();
+    let report = lab.report(SEEDED).unwrap();
+    let id = lab.reserved(&request("transfer-1", SEEDED, &report));
+    let pending = Runner::new(&lab, Suffix::Pending("evidence-1"));
+    lab.work_by(&id, "worker-1", &pending).unwrap();
+    let next = journal_of(&lab, &id).fence + 1;
+    let requested = crate::server::tenant_provisioning::suffix_context::RequestedSuffix {
+        tenant: SEEDED.into(),
+        n: 7,
+        files: crate::server::tenant_provisioning::trusted_invocation::DrvFiles {
+            control_target: "control.json".into(),
+            control_key: None,
+            object: "control/state.json".into(),
+            authority_target: "authority.json".into(),
+            authority_key: None,
+            evidence_target: "evidence.json".into(),
+            evidence_key: None,
+        },
+    };
+    let other = Lab::listed();
+    let mut out = Vec::new();
+    let worked = transfer_work(
+        &other.deployments(),
+        Some(&lab.log()),
+        TransferWorkSource::Suffix(Box::new(requested)),
+        &authority(&lab.target, AUTHORITY),
+        "worker-2",
+        NOW,
+        &Requested {
+            lab: &lab,
+            operation: id.clone(),
+            attempt: "stage-1",
+            fence: next,
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        worked["transfer"]["suffix_pending"], "evidence-2",
+        "{worked}"
+    );
+    let journal = journal_of(&lab, &id);
+    assert_eq!(
+        (journal.attempt.as_deref(), journal.fence),
+        (Some("stage-1"), next)
+    );
+    custody(&lab, &id);
+    let lines = lines_of(out);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        drv_work_line(&lines[0]),
+        json!({
+            "attempt": "worker-2", "code": null, "operation_id": id, "outcome": "transferred",
+            "schema": "vlite.dd009-drv-work/1", "tenant_id": SEEDED,
+            "transfer": {
+                "ended": false,
+                "epoch": worked["transfer"]["epoch"],
+                "journal_recorded": true,
+                "phase_two_operation_id": worked["transfer"]["phase_two_operation_id"],
+                "receipt_digest": worked["transfer"]["receipt_digest"],
+                "suffix_pending": "evidence-2",
+            },
+        })
+    );
 }
 
 /// A staged run's runner that is not ready: it never claims or runs.

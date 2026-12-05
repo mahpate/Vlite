@@ -1935,6 +1935,7 @@ pub(super) fn work(
         attempt,
         &transfer::Unqualified,
         now,
+        &mut Worked::default(),
     )
 }
 
@@ -1942,7 +1943,8 @@ pub(super) fn work(
 /// the transfer `operation` (DD-009 decision 23(a)): the work of a transfer
 /// needs it and runs [`work_transfer`], and it serves nothing else. A
 /// transfer's suffix runs with `runner` (slice E): production passes
-/// [`transfer::Unqualified`] (ruling D9).
+/// [`transfer::Unqualified`] (ruling D9). `worked` receives what the work
+/// of a transfer did, as far as it got.
 #[allow(clippy::too_many_arguments)]
 fn work_with(
     deployments: &Deployments,
@@ -1954,6 +1956,7 @@ fn work_with(
     attempt: &str,
     runner: &dyn transfer::SuffixRunner,
     now: u64,
+    worked: &mut Worked,
 ) -> Result<Value, ApiError> {
     // A malformed ID is refused before any store request, sweep included.
     if operation.is_some_and(|id| !is_hex(id, 32)) {
@@ -2011,6 +2014,7 @@ fn work_with(
                     runner,
                     &recovered,
                     now,
+                    worked,
                 )
                 .map_err(decorate);
             }
@@ -2083,6 +2087,7 @@ fn not_a_transfer() -> ApiError {
 /// operation, T's epoch and receipt, whether the operation journal records
 /// T, whether the transfer ended (DD-009 decision 28), and why its suffix,
 /// if this work ran it, is pending (slice E).
+#[derive(Clone)]
 struct LandedT {
     phase_two_id: String,
     epoch: u64,
@@ -2101,6 +2106,72 @@ impl LandedT {
             journaled,
             ended: false,
             pending: None,
+        }
+    }
+}
+
+/// DD-009 decision 41 amendment A: the first stdout line of `work`'s drv
+/// forms (`--request`, `--suffix-request`), which is also its JSON's
+/// `schema`.
+pub(super) const DRV_WORK_MARKER: &str = "vlite.dd009-drv-work/1";
+
+/// What one `work` of a transfer did, as far as it got: the operation its
+/// run named ([`transfer_work`]), and once it worked that operation
+/// ([`work_transfer`]), its tenant, its outcome and where T stands.
+#[derive(Default)]
+struct Worked {
+    operation_id: Option<String>,
+    tenant_id: Option<String>,
+    outcome: Option<&'static str>,
+    landed: Option<LandedT>,
+}
+
+/// [`DRV_WORK_MARKER`]'s JSON. One member set on every outcome: a member
+/// the run did not reach is null, so a refusal before the operation is
+/// named carries only its `code`. `code` is null exactly when the verb
+/// succeeds (exit 0); a routed transfer's `qualification_missing` after T
+/// landed carries `code`, `outcome` `transferred` and `transfer`.
+#[derive(Serialize)]
+struct WorkLine<'a> {
+    attempt: Option<&'a str>,
+    code: Option<&'a str>,
+    operation_id: Option<&'a str>,
+    outcome: Option<&'static str>,
+    schema: &'static str,
+    tenant_id: Option<&'a str>,
+    transfer: Option<TransferLine<'a>>,
+}
+
+/// Where T stands, once it landed ([`LandedT`]).
+#[derive(Serialize)]
+struct TransferLine<'a> {
+    ended: bool,
+    epoch: u64,
+    journal_recorded: bool,
+    phase_two_operation_id: &'a str,
+    receipt_digest: &'a str,
+    suffix_pending: Option<&'static str>,
+}
+
+impl<'a> WorkLine<'a> {
+    /// The line of `worked`, run as `attempt`, refused with `code` or not.
+    /// The attempt is named once the operation is.
+    fn of(worked: &'a Worked, attempt: &'a str, code: Option<&'a str>) -> Self {
+        Self {
+            attempt: worked.operation_id.as_ref().map(|_| attempt),
+            code,
+            operation_id: worked.operation_id.as_deref(),
+            outcome: worked.outcome,
+            schema: DRV_WORK_MARKER,
+            tenant_id: worked.tenant_id.as_deref(),
+            transfer: worked.landed.as_ref().map(|t| TransferLine {
+                ended: t.ended,
+                epoch: t.epoch,
+                journal_recorded: t.journaled,
+                phase_two_operation_id: &t.phase_two_id,
+                receipt_digest: &t.receipt,
+                suffix_pending: t.pending,
+            }),
         }
     }
 }
@@ -2160,6 +2231,7 @@ fn work_transfer(
     runner: &dyn transfer::SuffixRunner,
     recovered: &[Value],
     now: u64,
+    worked: &mut Worked,
 ) -> Result<Value, ApiError> {
     let id = &intent.operation_id;
     let (ops, objects) = (&deployments.ops, &deployments.objects);
@@ -2221,6 +2293,9 @@ fn work_transfer(
             transfer::no_t_follows(ops, intent, attempt)
         }),
     };
+    worked.tenant_id = Some(intent.tenant_id.clone());
+    worked.outcome = Some(outcome);
+    worked.landed = landed.clone();
     let mut event = json!({
         "event": "tenant_deployment_attempt",
         "actor": CLI_ACTOR,
@@ -2283,12 +2358,34 @@ fn work_transfer(
 }
 
 /// Runs one command against open stores (blocking); the CLI's testable core.
+/// Its lines go to stdout ([`run_to`]).
 pub(super) fn run(
     deployments: &Deployments,
     store: &tenants::Store,
     log: Option<&audit::Log>,
     command: Command,
     now: u64,
+) -> Result<Value, ApiError> {
+    run_to(
+        deployments,
+        store,
+        log,
+        command,
+        now,
+        &mut std::io::stdout(),
+    )
+}
+
+/// [`run`], writing the command's stdout lines to `out`: campaign-binding's,
+/// transfer-stage's, and decision 41 amendment A's (`transfer-report`'s, and
+/// `work`'s drv forms'), each on every outcome of its verb.
+pub(super) fn run_to(
+    deployments: &Deployments,
+    store: &tenants::Store,
+    log: Option<&audit::Log>,
+    command: Command,
+    now: u64,
+    out: &mut dyn std::io::Write,
 ) -> Result<Value, ApiError> {
     fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
         serde_json::from_slice(bytes)
@@ -2323,7 +2420,7 @@ pub(super) fn run(
         }
         Command::Status { operation } => cli_status(deployments, &operation),
         Command::TransferReport { tenant, authority } => {
-            transfer::report(&deployments.objects, &authority, &tenant)
+            transfer::report_to(&deployments.objects, &authority, &tenant, out)
         }
         Command::CampaignBinding {
             tenant,
@@ -2336,7 +2433,7 @@ pub(super) fn run(
             &authority_target,
             authority_key.as_deref(),
             &tenant,
-            &mut std::io::stdout().lock(),
+            out,
         ),
         Command::TransferStage {
             operation,
@@ -2353,7 +2450,7 @@ pub(super) fn run(
                 &authority,
                 &operation,
                 &attempt,
-                &mut std::io::stdout().lock(),
+                out,
             )
         }
         Command::Transfer {
@@ -2500,50 +2597,165 @@ pub(super) fn run(
             &attempt,
             now,
         ),
-        // A transfer's work needs no proof and builds no ARM adapter. A
-        // staged suffix run's runner is decided first, before anything is
-        // swept, claimed or written (DD-009 E7 ruling 5(c)). It works on the
-        // control state and operation records its invocation connected from
-        // one read of the control target, never on `deployments` (the
-        // slices 3-4 review's finding 4).
+        // A transfer's work needs no proof and builds no ARM adapter
+        // ([`transfer_work`], with production's runners).
         Command::TransferWork {
             work,
             attempt,
             authority,
-        } => {
-            // A staged run's runner, its flags' or its request's (W6), is
-            // decided first; W6's `work` request (T, unstaged) is consumed.
-            // Either is before `work` sweeps, claims or writes anything.
-            let (operation, staged) = match work {
-                TransferWorkSource::Operation { operation, suffix } => {
-                    let staged = suffix.map(|staged| staged.runner(&operation)).transpose()?;
-                    (operation, staged)
-                }
-                TransferWorkSource::Drv(drv) => {
-                    (requested_operation(&deployments.ops, &drv, "work")?, None)
-                }
-                TransferWorkSource::Suffix(requested) => {
-                    let (operation, staged_deployments, runner) = requested.runner()?;
-                    (operation, Some((staged_deployments, runner)))
-                }
-            };
-            let (deployments, runner): (&Deployments, &dyn transfer::SuffixRunner) = match &staged {
-                Some((staged_deployments, runner)) => (staged_deployments, runner),
-                None => (deployments, &transfer::Unqualified),
-            };
-            work_with(
-                deployments,
-                log,
-                &super::worker::Proofs::default(),
-                &super::worker::production_arm(None),
-                Some(&operation),
-                Some(&authority),
-                &attempt,
-                runner,
-                now,
-            )
-        }
+        } => transfer_work(
+            deployments,
+            log,
+            work,
+            &authority,
+            &attempt,
+            now,
+            &QualifiedRunners,
+            out,
+        ),
     }
+}
+
+/// What `work` runs a transfer's staged suffix with: the suffix flags' run
+/// of an operation, or a requested run (W6), each with the deployments its
+/// invocation connected. Production's are [`QualifiedRunners`].
+trait StagedRunners {
+    type Runner: transfer::SuffixRunner;
+
+    /// The staged run `staged`'s flags name, of the transfer `operation`.
+    fn flagged(
+        &self,
+        staged: &super::suffix_context::StagedSuffix,
+        operation: &str,
+    ) -> Result<(Deployments, Self::Runner), ApiError>;
+
+    /// The staged run `requested` names, with its request's operation.
+    fn requested(
+        &self,
+        requested: &super::suffix_context::RequestedSuffix,
+    ) -> Result<(String, Deployments, Self::Runner), ApiError>;
+}
+
+/// Production's staged runs: each runner exists only once its run
+/// qualified (`suffix_context`).
+struct QualifiedRunners;
+
+impl StagedRunners for QualifiedRunners {
+    type Runner = super::suffix_context::QualifiedSuffixRunner;
+
+    fn flagged(
+        &self,
+        staged: &super::suffix_context::StagedSuffix,
+        operation: &str,
+    ) -> Result<(Deployments, Self::Runner), ApiError> {
+        staged.runner(operation)
+    }
+
+    fn requested(
+        &self,
+        requested: &super::suffix_context::RequestedSuffix,
+    ) -> Result<(String, Deployments, Self::Runner), ApiError> {
+        requested.runner()
+    }
+}
+
+/// `work` on a transfer. A staged run's runner, its flags' or its
+/// request's (W6), is decided first, from `runners`; W6's `work` request
+/// (T, unstaged) is consumed. Either is before `work` sweeps, claims or
+/// writes anything (DD-009 E7 ruling 5(c)). A staged run works with that
+/// runner, on the control state and operation records its invocation
+/// connected from one read of the control target, never on `deployments`
+/// (the slices 3-4 review's finding 4). Any other work runs
+/// [`transfer::Unqualified`] on `deployments`.
+///
+/// Decision 41 amendment A: a drv form's work (its request's or its staged
+/// run's) then writes [`DRV_WORK_MARKER`]'s line to `out`, on every outcome
+/// ([`WorkLine`]), in campaign-binding's grammar. A line that cannot be
+/// written fails a success `internal_error`, so exit 0 means it was
+/// written; a refusal keeps its own error. Work that names its operation
+/// writes nothing.
+#[allow(clippy::too_many_arguments)]
+fn transfer_work<R: StagedRunners>(
+    deployments: &Deployments,
+    log: Option<&audit::Log>,
+    work: TransferWorkSource,
+    authority: &transfer::Authority,
+    attempt: &str,
+    now: u64,
+    runners: &R,
+    out: &mut dyn std::io::Write,
+) -> Result<Value, ApiError> {
+    let drv = !matches!(work, TransferWorkSource::Operation { .. });
+    let mut worked = Worked::default();
+    let result = transfer_worked(
+        deployments,
+        log,
+        work,
+        authority,
+        attempt,
+        now,
+        runners,
+        &mut worked,
+    );
+    if !drv {
+        return result;
+    }
+    let code = result.as_ref().err().map(|error| error.code);
+    let written = super::campaign_binding::write_line(
+        out,
+        DRV_WORK_MARKER,
+        &WorkLine::of(&worked, attempt, code),
+    );
+    match (result, written) {
+        (Ok(_), Err(error)) => Err(error),
+        (result, _) => result,
+    }
+}
+
+/// [`transfer_work`]'s work, recording what it did in `worked`.
+#[allow(clippy::too_many_arguments)]
+fn transfer_worked<R: StagedRunners>(
+    deployments: &Deployments,
+    log: Option<&audit::Log>,
+    work: TransferWorkSource,
+    authority: &transfer::Authority,
+    attempt: &str,
+    now: u64,
+    runners: &R,
+    worked: &mut Worked,
+) -> Result<Value, ApiError> {
+    let (operation, staged) = match work {
+        TransferWorkSource::Operation { operation, suffix } => {
+            let staged = suffix
+                .map(|staged| runners.flagged(&staged, &operation))
+                .transpose()?;
+            (operation, staged)
+        }
+        TransferWorkSource::Drv(drv) => {
+            (requested_operation(&deployments.ops, &drv, "work")?, None)
+        }
+        TransferWorkSource::Suffix(requested) => {
+            let (operation, staged_deployments, runner) = runners.requested(&requested)?;
+            (operation, Some((staged_deployments, runner)))
+        }
+    };
+    worked.operation_id = Some(operation.clone());
+    let (deployments, runner): (&Deployments, &dyn transfer::SuffixRunner) = match &staged {
+        Some((staged_deployments, runner)) => (staged_deployments, runner),
+        None => (deployments, &transfer::Unqualified),
+    };
+    work_with(
+        deployments,
+        log,
+        &super::worker::Proofs::default(),
+        &super::worker::production_arm(None),
+        Some(&operation),
+        Some(authority),
+        attempt,
+        runner,
+        now,
+        worked,
+    )
 }
 
 /// `--admin-dir`'s control-state lock, held until the returned file drops;
@@ -2594,6 +2806,131 @@ pub(super) fn hold_admin_dir(
 /// with `control-state`, else `admin_dir_busy`). Blocking: call off the
 /// async runtime.
 pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
+    tenant_deployment_command_to(args, &mut std::io::stdout())
+}
+
+/// The command lines whose verb writes a marker line first on every outcome
+/// (decision 41 amendment A), from their args before they are parsed.
+#[derive(Clone, Copy)]
+enum Lined {
+    /// `transfer-report` ([`transfer::REPORT_MARKER`]).
+    Report,
+    /// `work` with `--request` or `--suffix-request` ([`DRV_WORK_MARKER`]).
+    DrvWork,
+}
+
+impl Lined {
+    /// Which `args` name. `work`'s flags are read where the flag parser
+    /// reads them: every other argument, each followed by its value.
+    fn of(args: &[OsString]) -> Option<Self> {
+        let (verb, rest) = args.split_first()?;
+        if verb == "transfer-report" {
+            return Some(Self::Report);
+        }
+        (verb == "work"
+            && rest
+                .iter()
+                .step_by(2)
+                .any(|flag| flag == "--request" || flag == "--suffix-request"))
+        .then_some(Self::DrvWork)
+    }
+
+    /// Writes the line of a refusal before the verb ran: `error`'s code
+    /// (its text before the first `: `), every other member null. Best
+    /// effort: the refusal stands whether or not it is written.
+    fn refused(self, out: &mut dyn std::io::Write, error: &str) {
+        let code = match error.split_once(": ") {
+            Some((code, _))
+                if !code.is_empty()
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
+            {
+                code
+            }
+            _ => "internal_error",
+        };
+        let _ = match self {
+            Self::Report => transfer::write_refused(out, code),
+            Self::DrvWork => super::campaign_binding::write_line(
+                out,
+                DRV_WORK_MARKER,
+                &WorkLine::of(&Worked::default(), "", Some(code)),
+            ),
+        };
+    }
+}
+
+/// [`tenant_deployment_command`], writing its stdout lines to `out`. A
+/// lined command's verb writes its own line ([`run_to`]); a refusal before
+/// it runs writes one with only its code ([`Lined::refused`]).
+pub(super) fn tenant_deployment_command_to(
+    args: &[OsString],
+    out: &mut dyn std::io::Write,
+) -> Result<Value, String> {
+    // DD-009 decision 41 P5: d9-accept parses its own flags, so that every
+    // refusal, an argument's included, prints its refusal line first.
+    if let Some((verb, rest)) = args.split_first()
+        && verb == "d9-accept"
+    {
+        return super::d9_accept::cli(rest, USAGE, out, |files| {
+            super::trusted_invocation::DrvConnected::connect(files)
+        });
+    }
+    let mut ran = false;
+    let result = command_to(args, out, &mut ran);
+    if let (Err(error), Some(lined), false) = (&result, Lined::of(args), ran) {
+        lined.refused(out, error);
+    }
+    result
+}
+
+/// [`tenant_deployment_command_to`] past d9-accept: `ran` is set once the
+/// verb runs.
+fn command_to(
+    args: &[OsString],
+    out: &mut dyn std::io::Write,
+    ran: &mut bool,
+) -> Result<Value, String> {
+    let (command, source, admin_dir) = parse_command(args)?;
+    let (directory, lock) = hold_admin_dir(&admin_dir, USAGE)
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let io = |what: &'static str| {
+        move |error: std::io::Error| format!("admin_dir_invalid: {what}: {}", error.kind())
+    };
+    let log = audit::Log::open(&directory).map_err(io("audit log"))?;
+    let store = tenants::Store::load(&directory).map_err(io("tenants"))?;
+    let deployments = Deployments::connect(&source)
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    let deployments = if matches!(
+        command,
+        Command::Submit {
+            kind: Kind::Create,
+            ..
+        } | Command::ArchiveTarget { .. }
+    ) {
+        Deployments {
+            locked_admin: Some((directory, lock)),
+            ..deployments
+        }
+    } else {
+        // The lock still spans the command, but workers receive no custody handle.
+        deployments
+    };
+    *ran = true;
+    run_to(&deployments, &store, Some(&log), command, now(), out)
+        .map_err(|error| format!("{}: {}", error.code, error.message))
+}
+
+/// The command `args` name (every verb but d9-accept), with its control
+/// target and its admin directory, before that directory is locked or any
+/// store is touched. The control-state object is a name only, so it is
+/// checked before the verb reads anything it names: a request file, or a
+/// target file it connects without sending a request (the W6 review's
+/// finding 1).
+pub(super) fn parse_command(
+    args: &[OsString],
+) -> Result<(Command, control_state::Source, PathBuf), String> {
     use crate::server::gateway_mode::{flags, utf8};
     let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {USAGE}");
     let (verb, rest) = args
@@ -2603,13 +2940,6 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         .to_str()
         .ok_or_else(|| usage("the verb is not recognized"))?
         .to_owned();
-    // DD-009 decision 41 P5: d9-accept parses its own flags, so that every
-    // refusal, an argument's included, prints its refusal line first.
-    if verb == "d9-accept" {
-        return super::d9_accept::cli(rest, USAGE, &mut std::io::stdout().lock(), |files| {
-            super::trusted_invocation::DrvConnected::connect(files)
-        });
-    }
     let kind = match verb.as_str() {
         "create" => Some(Kind::Create),
         "readers" => Some(Kind::SetReaders),
@@ -2812,6 +3142,10 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         shared_key_file: None,
     };
     let admin_dir = PathBuf::from(required("--admin-dir")?);
+    // Before the verb reads or connects anything (the W6 review's finding 1).
+    source
+        .validate()
+        .map_err(|error| format!("invalid_arguments: {error}"))?;
     let command = match kind {
         Some(kind) => Command::Submit {
             kind,
@@ -2957,35 +3291,7 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         shared_key_file: values.remove("--shared-key-file").map(PathBuf::from),
         ..source
     };
-    source
-        .validate()
-        .map_err(|error| format!("invalid_arguments: {error}"))?;
-    let (directory, lock) = hold_admin_dir(&admin_dir, USAGE)
-        .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    let io = |what: &'static str| {
-        move |error: std::io::Error| format!("admin_dir_invalid: {what}: {}", error.kind())
-    };
-    let log = audit::Log::open(&directory).map_err(io("audit log"))?;
-    let store = tenants::Store::load(&directory).map_err(io("tenants"))?;
-    let deployments = Deployments::connect(&source)
-        .map_err(|error| format!("{}: {}", error.code, error.message))?;
-    let deployments = if matches!(
-        command,
-        Command::Submit {
-            kind: Kind::Create,
-            ..
-        } | Command::ArchiveTarget { .. }
-    ) {
-        Deployments {
-            locked_admin: Some((directory, lock)),
-            ..deployments
-        }
-    } else {
-        // The lock still spans the command, but workers receive no custody handle.
-        deployments
-    };
-    run(&deployments, &store, Some(&log), command, now())
-        .map_err(|error| format!("{}: {}", error.code, error.message))
+    Ok((command, source, admin_dir))
 }
 
 #[cfg(test)]
