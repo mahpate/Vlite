@@ -298,6 +298,9 @@ pub(in crate::server) fn verify_s7_result(
     {
         return Err(missing("raw run identity differs"));
     }
+    if !matches!(run["event"].as_str(), Some("push" | "workflow_dispatch")) {
+        return Err(missing("raw run event is not push or workflow_dispatch"));
+    }
     let job = raw_json(&read(&result.sources.job, MAX_JSON)?)?;
     if job["id"].as_u64() != Some(result.job.id)
         || job["run_id"].as_u64() != Some(result.run.id)
