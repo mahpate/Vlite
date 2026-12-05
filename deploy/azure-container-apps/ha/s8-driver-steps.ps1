@@ -95,13 +95,15 @@ $script:VLiteS8MaxConcurrentSteps = 1
 # Decision 41's section 1.8 addendum, frozen on 2026-12-04 with amendment 1 folded in (dd009-d9-v1-values.md, sections
 # A and C): each step's verb, request flag and closed values shape; the pools are the harness's. A value names its type
 # in VLiteS8RequestValueTypes. n is one ASCII digit, so a pool holds at most 10 and every job name fits the job grammar
-# unchanged (suffix-9 is the longest, at 8 characters).
+# unchanged (suffix-9 is the longest, at 8 characters). Each pool is the step's planned uses plus one spare, a job that is
+# started only after a refused or lost request (coordinator ruling, 2026-12-05): d9 1 + 1; xfer 2 + 1, the bootstrap
+# transfer and ruling 3's second transfer; work 2 + 1; stage and suffix at most 2 + 1.
 $script:VLiteS8RequestSteps = @(
     [ordered]@{ step = 'd9'; verb = @('tenant-deployment', 'd9-accept'); flag = '--request'; pool = 2
         values = [ordered]@{ c4_packet = 'artifact'; candidate = 'artifact'; expected_candidate_digest = 'candidate-digest'; idempotency_key = 'hex64' } },
-    [ordered]@{ step = 'xfer'; verb = @('tenant-deployment', 'transfer'); flag = '--request'; pool = 2
+    [ordered]@{ step = 'xfer'; verb = @('tenant-deployment', 'transfer'); flag = '--request'; pool = 3
         values = [ordered]@{ request = 'artifact' } },
-    [ordered]@{ step = 'work'; verb = @('tenant-deployment', 'work'); flag = '--request'; pool = 2
+    [ordered]@{ step = 'work'; verb = @('tenant-deployment', 'work'); flag = '--request'; pool = 3
         values = [ordered]@{ operation_id = 'operation' } },
     [ordered]@{ step = 'stage'; verb = @('tenant-deployment', 'transfer-stage'); flag = '--request'; pool = 3
         values = [ordered]@{ operation_id = 'operation' } },

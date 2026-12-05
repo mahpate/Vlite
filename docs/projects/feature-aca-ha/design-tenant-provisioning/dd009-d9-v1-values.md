@@ -30,6 +30,7 @@ Every drv step after the checkpoint is a pre-created job whose admitted template
 
 **`n`:** one ASCII digit, `0`-`9`.
 - The job name `vha-s8-<12hex>-drv-<step>-<n>` must fit ACA's 32-character limit. `suffix-9` is the longest, at 8 characters, so the v1 pool bound is at most 10 per step.
+- Each step's pool, in the harness's request-step table, is its planned uses plus one spare, within that bound (coordinator ruling, 2026-12-05). A spare is a pre-created job, in C4's census like the others, that is started only after a refused or lost request.
 - The verb derives the request's locator, `{evidence prefix}requests/v1/{step}/{n}.json`, from its own step and `n`. No flag names a step, a prefix or a URL, so no job can read another step's request.
 
 **Why `work` has two steps.** `transfer-stage` needs T landed (`transfer_not_landed`), and a staged run never runs steps 1-6 or T (section 13 of `dd009-e7-scope.md`). So the unstaged T `work` is its own post-checkpoint step, with its own values. The flag, not the request, selects the step, as for every other verb.
@@ -177,7 +178,7 @@ Every step checks `step` and `n` against its own step and flag.
 2. **`--tenant` on `work`, `transfer-stage` and the staged run: ACCEPTED.** It is fixed in those job templates and admitted only with a request flag. The request's `tenant_id` must equal it (section A).
 3. **The five steps: ACCEPTED** (section A). P6 (pool plan `a06055d1`) was briefed with four `STEPS`. P5 adds `"suffix"` to `drv_request::STEPS` when it wires P6.
 4. **Scenario rows after the checkpoint: ACCEPTED.** They use the `xfer` shape, `{request: ArtifactRef}`:
-   - ruling 3's second `transfer` is step `xfer` at another `n`;
+   - ruling 3's second `transfer` is step `xfer` at another `n`, so `xfer` plans two uses and its pool is 3 (section A);
    - S8-09's `readers` would be step `rdrs`;
    - S8-14's verb is the CI child's to enumerate.
 

@@ -887,10 +887,10 @@ try {
         @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) +
         @(foreach ($role in 'w0', 'gw') { $appId[$role] }) + @($jobId) +
         @(foreach ($step in 'seed', 'binding') { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$step" }) +
-        @(foreach ($slot in 'd9-0', 'd9-1', 'xfer-0', 'xfer-1', 'work-0', 'work-1', 'stage-0', 'stage-1', 'stage-2', 'suffix-0', 'suffix-1', 'suffix-2') {
+        @(foreach ($slot in 'd9-0', 'd9-1', 'xfer-0', 'xfer-1', 'xfer-2', 'work-0', 'work-1', 'work-2', 'stage-0', 'stage-1', 'stage-2', 'suffix-0', 'suffix-1', 'suffix-2') {
             "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$slot" })
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
-    Assert ($plan.resources.Count -eq 26) 'The plan does not have its 26 resources'
+    Assert ($plan.resources.Count -eq 28) 'The plan does not have its 28 resources'
     $evidenceEntry = @($plan.resources | Where-Object { $_.id -ceq $containerIds['s8-evidence'] })
     Assert ($evidenceEntry.Count -eq 1 -and $evidenceEntry[0].type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers' -and
         $evidenceEntry[0].name -ceq "vhas8$runId/default/s8-evidence" -and $evidenceEntry[0].parentId -ceq "$accountId/blobServices/default" -and
@@ -3284,11 +3284,11 @@ try {
     $e3BindingJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-binding"
     $e3Apps = @($appId.w0, $appId.gw, $jobId, $e3SeedJob, $e3BindingJob)
     # Decision 41: then one pre-created job per planned (step, n) of the request steps, in the table's order.
-    $hwSlots = @(foreach ($pair in @(@('d9', 2), @('xfer', 2), @('work', 2), @('stage', 3), @('suffix', 3))) { for ($n = 0; $n -lt $pair[1]; $n++) { "$($pair[0])-$n" } })
+    $hwSlots = @(foreach ($pair in @(@('d9', 2), @('xfer', 3), @('work', 3), @('stage', 3), @('suffix', 3))) { for ($n = 0; $n -lt $pair[1]; $n++) { "$($pair[0])-$n" } })
     $hwRequestJobs = @(foreach ($slot in $hwSlots) { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$slot" })
     $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
     Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
-        (@($e3Two.ledger | Select-Object -Last 17 | ForEach-Object { $_.resourceId }) -join ',') -ceq (@($e3Apps) + @($hwRequestJobs) -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, the seed and binding step jobs, then the 12 request steps'' jobs)'
+        (@($e3Two.ledger | Select-Object -Last 19 | ForEach-Object { $_.resourceId }) -join ',') -ceq (@($e3Apps) + @($hwRequestJobs) -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, the seed and binding step jobs, then the 14 request steps'' jobs)'
     Assert (@($e3Two.ledger | Where-Object { $_.resourceId -cnotin @($e3SeedJob, $e3BindingJob) -and $_.result -cne 'Confirmed' }).Count -eq 0 -and
         @($e3Two.ledger | Where-Object { $_.resourceId -cin @($e3SeedJob, $e3BindingJob) -and ($_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' -or $_.executionStatus -cne 'Succeeded') }).Count -eq 0 -and
         (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed, a step job not deleted after its Succeeded execution, or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
@@ -3753,7 +3753,7 @@ try {
         @($e3TwoCommands | Where-Object { $_.purpose -ceq 'evidence-token' }).Count -eq 1) 'The command list does not say when the readiness probe, the drv grants'' floor or the binding read ends'
     # And it lists them where they run: the storage token and the readiness GET right after the apps' creates, then the
     # five publishes, then the seed; the binding's query and its two publishes after the binding job's delete; then the
-    # 12 request steps' job creates (decision 41), the checkpoint's 21 commands (each identity's GET and its
+    # 14 request steps' job creates (decision 41), the checkpoint's 21 commands (each identity's GET and its
     # incarnation's publish, then the seed's three objects, the ledger and both plans), each request step's commands,
     # then cleanup. A rehearsal has no foundation commands.
     $hwAt = { param($Command) [array]::IndexOf($e3TwoCommands, $Command) }
@@ -3767,7 +3767,7 @@ try {
     Assert ((& $hwAt $hwSeedPlanned[0]) - (& $hwAt $hwReadyPlanned[0]) -eq 16 -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 1].purpose -ceq 'evidence-token' -and
         $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].path -clike "$jobId[?]*" -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].purpose -ceq 'readback' -and
         $e3TwoCommands[$hwBindingQueryAt - 1].path -clike "$e3BindingJob[?]*" -and $e3TwoCommands[$hwBindingQueryAt - 1].purpose -ceq 'absence' -and
-        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 21 -and $hwRequestPlanned.Count -eq 108 -and
+        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 21 -and $hwRequestPlanned.Count -eq 126 -and
         @($e3TwoCommands | Where-Object { $_.step -ceq 'foundation' }).Count -eq 0 -and
         (ConvertTo-VLiteS8Canonical @($e3TwoCommands[($hwBindingQueryAt + 5)..($hwCheckpointAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestCreates) -and
         (& $hwAt $hwCheckpointPlanned[0]) -eq $hwCheckpointAt -and (& $hwAt $hwCheckpointPlanned[-1]) -eq $hwStepsAt - 1 -and
@@ -4333,8 +4333,8 @@ try {
     $hwTable = @(foreach ($step in (Get-VLiteS8RequestSteps $runId)) { "$($step.step)|$(@($step.verb) -join ' ')|$($step.flag)|$($step.pool)|$(ConvertTo-VLiteS8Canonical $step.values)|$(@($step.jobs) -join ',')" })
     Assert (($hwTable -join "`n") -ceq (@(
             "d9|tenant-deployment d9-accept|--request|2|{""c4_packet"":""artifact"",""candidate"":""artifact"",""expected_candidate_digest"":""candidate-digest"",""idempotency_key"":""hex64""}|vha-s8-$runId-drv-d9-0,vha-s8-$runId-drv-d9-1",
-            "xfer|tenant-deployment transfer|--request|2|{""request"":""artifact""}|vha-s8-$runId-drv-xfer-0,vha-s8-$runId-drv-xfer-1",
-            "work|tenant-deployment work|--request|2|{""operation_id"":""operation""}|vha-s8-$runId-drv-work-0,vha-s8-$runId-drv-work-1",
+            "xfer|tenant-deployment transfer|--request|3|{""request"":""artifact""}|vha-s8-$runId-drv-xfer-0,vha-s8-$runId-drv-xfer-1,vha-s8-$runId-drv-xfer-2",
+            "work|tenant-deployment work|--request|3|{""operation_id"":""operation""}|vha-s8-$runId-drv-work-0,vha-s8-$runId-drv-work-1,vha-s8-$runId-drv-work-2",
             "stage|tenant-deployment transfer-stage|--request|3|{""operation_id"":""operation""}|vha-s8-$runId-drv-stage-0,vha-s8-$runId-drv-stage-1,vha-s8-$runId-drv-stage-2",
             ("suffix|tenant-deployment work|--suffix-request|3|{""c4_foundation"":""artifact"",""c4_live"":""artifact"",""campaign_binding"":""artifact"",""operation_id"":""operation"",""successor_route"":""route-artifact"",""suffix_attempt"":""attempt"",""suffix_fence"":""fence""}|" +
                 "vha-s8-$runId-drv-suffix-0,vha-s8-$runId-drv-suffix-1,vha-s8-$runId-drv-suffix-2")) -join "`n")) "The request-step table is not the frozen addendum's:`n$($hwTable -join "`n")"
@@ -4845,7 +4845,7 @@ try {
     $f2gUnrequested = @($f2gPlan.resources | Where-Object { $null -eq $_.requestStep })
     Assert ((@($f2gUnrequested | Select-Object -Last 4 | ForEach-Object { $_.id }) -join "`n") -ceq (@($jobId, $f2gJob.status, $f2gJob.show, $f2gJob.publish8) -join "`n") -and
         (@($f2gPlan.resources | Select-Object -Skip $f2gUnrequested.Count | ForEach-Object { "$($_.requestStep)-$($_.n)" }) -join ',') -ceq
-            'd9-0,d9-1,xfer-0,xfer-1,work-0,work-1,stage-0,stage-1,stage-2,suffix-0,suffix-1,suffix-2' -and
+            'd9-0,d9-1,xfer-0,xfer-1,xfer-2,work-0,work-1,work-2,stage-0,stage-1,stage-2,suffix-0,suffix-1,suffix-2' -and
         (@($f2gSteps | ForEach-Object { "$($_.step)|$($_.name)|$($_.role)|$($_.type)|$($_.parentId)" }) -join "`n") -ceq
         (@(foreach ($step in 'status', 'show', 'publish8') { "$step|vha-s8-$runId-drv-$step|drv|Microsoft.App/jobs|$rg" }) -join "`n")) 'The plan does not own one job per driver step, after the driver job'
     Assert ("vha-s8-$runId-drv-publish8".Length -eq 32 -and @($f2gPlan.driverSteps).Count -eq 3 -and
