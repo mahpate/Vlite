@@ -136,6 +136,21 @@ function Test-ProbeBinding {
         }
         Assert ($sender.Sent.Count -eq $before) 'a probe of a forgotten creation reached the sender'
     }
+    $cases['F1 note: a job create whose operation Succeeded but whose readback settled Absent holds no creation'] = {
+        $arm = New-VLiteS8FakeArm
+        $sender = New-ProbeSender $arm
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        # The create's PUT answers 202 with an operation that ends Succeeded, while the job itself reads absent.
+        $operationPath = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Test/operations/f1-note?api-version=2024-01-01"
+        $arm.Operations[$operationPath] = @{ id = $ids.job; remaining = 0; outcome = 'Succeeded'; kind = 'AzureAsyncOperation'; action = 'none' }
+        $sender.Queue.Enqueue(@{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "https://management.azure.com$operationPath" } })
+        $job = & $t @{ action = 'CreateExact'; id = $ids.job; body = (New-ProbeCreation $ids.job 'create-job-drv') }
+        Assert ($job.operationOutcome -ceq 'Succeeded' -and $job.status -ceq 'Absent') "the job create read $($job.status), its outcome $($job.operationOutcome)"
+        Assert ($null -eq (& $t (New-ProbeCreationRequest $ids.job))) 'a job that reads absent is a creation'
+        $before = $sender.Sent.Count
+        Refuses { & $t (New-ProbePut $ids.job 'create-job-drv') } '\As8_probe_refused: no creation in this process\z'
+        Assert ($sender.Sent.Count -eq $before) 'a probe of a job that reads absent reached the sender'
+    }
     $cases['F2: ProbeCreation answers each creation''s markers, never its bytes, nothing for an ID never created, and sends nothing'] = {
         $sender = New-ProbeSender (New-VLiteS8FakeArm)
         $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
@@ -506,7 +521,7 @@ P22 @@ transport @@ $errorCode = $document[0].error.code @@ $errorCode = ''
 P23 @@ transport @@ $reply = ConvertTo-VLiteS8ArmRawReply $response @@ $null = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body $headers; $reply = ConvertTo-VLiteS8ArmRawReply $response
 P24 @@ transport @@ $reply = ConvertTo-VLiteS8ArmRawReply $response @@ $null = Complete-VLiteS8ArmResponse $State $response $Request; $reply = ConvertTo-VLiteS8ArmRawReply $response
 B01 @@ transport @@ $readback = Wait-VLiteS8ArmState $State $Id 'Present' @@ $readback = Wait-VLiteS8ArmState $State $Id 'Present'; return $readback
-B02 @@ transport @@ if ([string]::Equals($outcome, 'Succeeded', [StringComparison]::Ordinal)) { Register-VLiteS8ArmCreation @@ if ($true) { Register-VLiteS8ArmCreation
+B02 @@ transport @@ if ([string]::Equals($outcome, 'Succeeded', [StringComparison]::Ordinal) -and @@ if ($true -and
 B03 @@ transport @@ $null = $State.Created.Remove($Id) @@ $null = $Id
 B04 @@ transport @@ $markers = Get-VLiteS8ArmMarkers $Type $document[0] (ConvertTo-VLiteS8ArmTags $document[0].tags) @@ $null = $document
 B05 @@ transport @@ if ($null -eq $creation) { throw 's8_probe_refused: no creation in this process' } @@ if ($null -eq $creation) { $creation = @{ body = '{}'; operationId = $Request.operationId } }
@@ -514,6 +529,7 @@ B06 @@ transport @@ -not [string]::Equals($creation.operationId, $Request.operat
 B07 @@ transport @@ if ($Request.operationId -isnot [string] -or $creation.operationId -isnot [string] -or @@ if (
 B08 @@ transport @@ 'PUT' @('action', 'method', 'id', 'operationId', 'headerName' @@ 'PUT' @('action', 'method', 'id', 'bodyBytes', 'headerName'
 B09 @@ transport @@ if ($State.Created -isnot [Collections.Generic.Dictionary[string, object]] -or -not $State.Created.TryGetValue($Id, [ref]$creation)) { return $null } @@ if (-not $State.Created.TryGetValue($Id, [ref]$creation)) { $creation = @($State.Created.Values)[0] }
+B10 @@ transport @@ -and [string]::Equals([string]$readback.status, 'Present', [StringComparison]::Ordinal)) { Register-VLiteS8ArmCreation @@ ) { Register-VLiteS8ArmCreation
 C01 @@ transport @@ return @{ operationId = $creation.operationId; planSha256 = $creation.planSha256; bodySha256 = $creation.bodySha256 } @@ return $creation
 C02 @@ transport @@ Assert-VLiteS8ArmProbeRequest $Request '' @('action', 'id', 'subscriptionId', 'resourceGroup') @@ $null = $Request
 C03 @@ transport @@ $null = Assert-VLiteS8ArmProbeTarget $State ([string]$Request.id) @@ $null = $Request
