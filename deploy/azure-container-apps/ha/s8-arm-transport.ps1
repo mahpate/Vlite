@@ -37,6 +37,11 @@ strict-UTF-8 evidence, and admits only the LA preflight's reads, the C4 request 
 nextLink continuations, and the identities' exact GETs (Assert-VLiteS8ArmReadPath). It goes through
 the same Send as every other request, so it keeps the sender's byte cap and body deadline (ruling 5):
 a single read, never repeated, that fails when its body passes the deadline.
+ProbePut accepts only the seven probe types on exact owned IDs (no originals or driver step jobs), mandatory
+subscription/group pins and one exact conditional header pair. Its strict UTF-8 JSON bytes use the same string
+sender, with one response and no replay or operation following. ProbeList admits only owned app revisions or job
+executions and same-endpoint, pinned-version continuations. ReadRaw with an explicit GET method uses the same
+probe target and pin checks; the four newly admitted exact paths also require that explicit probe request.
 Conditional requests and systemData detect collisions/replacements where the provider supports
 them; exclusive write use of the resource group is still required. Accepted async operations are
 journaled through onAccepted, URL and kind, before polling a validated ARM operation URL to
@@ -758,6 +763,10 @@ function Assert-VLiteS8ArmReadPath([string]$Path) {
             @('', 'Microsoft.Storage/storageAccounts/blobServices/containers', '2023-05-01', $null, $false),
             @('/providers/Microsoft.Authorization/roleAssignments', 'Microsoft.Storage/storageAccounts/blobServices/containers', '2022-04-01', 'atScope()', $true),
             @('', 'Microsoft.ManagedIdentity/userAssignedIdentities', '2023-01-31', $null, $false),
+            @('', 'Microsoft.ContainerRegistry/registries', '2023-07-01', $null, $false),
+            @('', 'Microsoft.Authorization/roleAssignments', '2022-04-01', $null, $false),
+            @('', 'Microsoft.App/containerApps', '2024-03-01', $null, $false),
+            @('', 'Microsoft.App/jobs', '2024-03-01', $null, $false),
             @('/federatedIdentityCredentials', 'Microsoft.ManagedIdentity/userAssignedIdentities', '2023-01-31', $null, $true),
             @('/revisions', 'Microsoft.App/containerApps', '2024-03-01', $null, $true),
             @('/executions', 'Microsoft.App/jobs', '2024-03-01', $null, $true))) {
@@ -769,6 +778,139 @@ function Assert-VLiteS8ArmReadPath([string]$Path) {
     }
     if ($null -eq $want -or $query['api-version'] -cne $want[0] -or $query['$filter'] -cne $want[1] -or
         ($query.ContainsKey('$skiptoken') -and -not $want[2])) { throw 'ReadRaw path not admitted' }
+}
+
+function Assert-VLiteS8ArmProbeRequest($Request, [string]$Method, [string[]]$Fields) {
+    # These definitions are local: the transport is loaded before the safety module.
+    $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($field in $Fields) { $null = $allowed.Add($field) }
+    if ($Request.Count -ne $allowed.Count) { throw 's8_probe_refused: request fields' }
+    foreach ($key in $Request.Keys) {
+        if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_probe_refused: request fields' }
+    }
+    if (-not [string]::Equals($Request.method, $Method, [StringComparison]::Ordinal)) { throw 's8_probe_refused: method' }
+    if (-not [string]::Equals($Request.subscriptionId, $script:VLiteS8Subscription, [StringComparison]::Ordinal) -or
+        -not [string]::Equals($Request.resourceGroup, $script:VLiteS8Group, [StringComparison]::Ordinal)) {
+        throw 's8_probe_refused: pins'
+    }
+}
+
+function Assert-VLiteS8ArmProbeTarget($State, [string]$Id) {
+    foreach ($original in $script:VLiteS8Originals) {
+        if ([string]::Equals($Id, $original.id, [StringComparison]::OrdinalIgnoreCase)) { throw 's8_probe_refused: original' }
+    }
+    if (-not $State.Owned.Contains($Id)) { throw 's8_probe_refused: not exact owned' }
+    try { $type = Get-VLiteS8ArmType $Id } catch { throw 's8_probe_refused: target' }
+    $types = @('Microsoft.ContainerRegistry/registries', 'Microsoft.ManagedIdentity/userAssignedIdentities',
+        'Microsoft.Storage/storageAccounts', 'Microsoft.Storage/storageAccounts/blobServices/containers',
+        'Microsoft.Authorization/roleAssignments', 'Microsoft.App/containerApps', 'Microsoft.App/jobs')
+    if ([Array]::IndexOf($types, $type) -lt 0) { throw 's8_probe_refused: type' }
+    if ([string]::Equals($type, 'Microsoft.App/jobs', [StringComparison]::Ordinal) -and
+        $Id -cmatch '/vha-s8-[0-9a-f]{12}-drv-[a-z0-9-]+-[0-9]+\z') { throw 's8_probe_refused: driver job' }
+    return $type
+}
+
+function Get-VLiteS8ArmProbePath($State, [string]$Path, [switch]$List) {
+    if ([string]::IsNullOrEmpty($Path) -or $Path.Length -gt 4096 -or $Path -cmatch '[\s#\\]' -or
+        $Path.IndexOf('?', [StringComparison]::Ordinal) -lt 1) { throw 's8_probe_refused: path' }
+    $offset = $Path.IndexOf('?', [StringComparison]::Ordinal)
+    $resource = $Path.Substring(0, $offset)
+    $id = $resource
+    $suffix = ''
+    if ($List) {
+        foreach ($candidate in @('/revisions', '/executions')) {
+            if ($resource.EndsWith($candidate, [StringComparison]::Ordinal)) {
+                $suffix = $candidate; $id = $resource.Substring(0, $resource.Length - $candidate.Length); break
+            }
+        }
+        if ($suffix.Length -eq 0) { throw 's8_probe_refused: list path' }
+    }
+    $type = Assert-VLiteS8ArmProbeTarget $State $id
+    if ($List -and -not (
+        ([string]::Equals($type, 'Microsoft.App/containerApps', [StringComparison]::Ordinal) -and [string]::Equals($suffix, '/revisions', [StringComparison]::Ordinal)) -or
+        ([string]::Equals($type, 'Microsoft.App/jobs', [StringComparison]::Ordinal) -and [string]::Equals($suffix, '/executions', [StringComparison]::Ordinal)))) {
+        throw 's8_probe_refused: list type'
+    }
+    $query = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($pair in $Path.Substring($offset + 1).Split([char]'&')) {
+        $parts = $pair.Split([char]'=', 2)
+        if ($parts.Count -ne 2 -or $parts[0] -cnotmatch '\A(?:api-version|\$skiptoken|%24skiptoken)\z' -or
+            $parts[1] -cnotmatch '\A(?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+\z') { throw 's8_probe_refused: query' }
+        $key = [Uri]::UnescapeDataString($parts[0])
+        if ($query.ContainsKey($key)) { throw 's8_probe_refused: duplicate query' }
+        $query.Add($key, [Uri]::UnescapeDataString($parts[1]))
+    }
+    if (-not $query.ContainsKey('api-version') -or
+        -not [string]::Equals($query['api-version'], $script:VLiteS8ArmApi[$type], [StringComparison]::Ordinal) -or
+        (-not $List -and $query.Count -ne 1)) { throw 's8_probe_refused: api-version' }
+    return $resource
+}
+
+function ConvertTo-VLiteS8ArmRawReply($Response) {
+    $body = ''
+    if ($null -ne $Response.Body) { $body = $Response.Body }
+    try { $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($body) } catch { throw 'ARM response is not valid UTF-8' }
+    $headers = @{}
+    if ($Response.Headers -is [Collections.IDictionary]) { foreach ($key in @($Response.Headers.Keys)) { $headers[[string]$key] = [string]$Response.Headers[$key] } }
+    $errorCode = ''
+    try {
+        $document = @(ConvertFrom-VLiteS8Json ($body.TrimStart([char]0xfeff)))
+        if ($document.Count -eq 1 -and $document[0] -is [Collections.IDictionary] -and
+            $document[0].error -is [Collections.IDictionary] -and $document[0].error.code -is [string]) {
+            $errorCode = $document[0].error.code
+        }
+    } catch { }
+    return @{ status = $Response.StatusCode; bytes = $bytes; headers = $headers; errorCode = $errorCode }
+}
+
+function Invoke-VLiteS8ArmProbePut($State, $Request) {
+    Assert-VLiteS8ArmProbeRequest $Request 'PUT' @('action', 'method', 'id', 'headerName', 'headerValue', 'bodyBytes', 'subscriptionId', 'resourceGroup')
+    $null = Assert-VLiteS8ArmProbeTarget $State $Request.id
+    $none = [string]::Equals($Request.headerName, 'If-None-Match', [StringComparison]::Ordinal) -and
+        [string]::Equals($Request.headerValue, '*', [StringComparison]::Ordinal)
+    $match = [string]::Equals($Request.headerName, 'If-Match', [StringComparison]::Ordinal) -and
+        [string]::Equals($Request.headerValue, '"vlite-s8-probe-mismatch"', [StringComparison]::Ordinal)
+    if (-not ($none -or $match)) { throw 's8_probe_refused: conditional header' }
+    if ($Request.bodyBytes -isnot [byte[]]) { throw 's8_probe_refused: body bytes' }
+    try {
+        $body = [Text.UTF8Encoding]::new($false, $true).GetString($Request.bodyBytes)
+        if (-not $body.TrimStart().StartsWith('{', [StringComparison]::Ordinal)) { throw 'object required' }
+        $document = @(ConvertFrom-VLiteS8Json $body)
+        if ($document.Count -ne 1 -or $document[0] -isnot [Collections.IDictionary]) { throw 'object required' }
+    } catch { throw 's8_probe_refused: strict UTF-8 JSON body' }
+    $headers = @{}; $headers[$Request.headerName] = $Request.headerValue
+    # One exchange only: even 202, 429, 5xx or operation headers do not trigger completion or replay.
+    $response = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $body $headers
+    return (ConvertTo-VLiteS8ArmRawReply $response)
+}
+
+function Get-VLiteS8ArmProbeList($State, $Request) {
+    Assert-VLiteS8ArmProbeRequest $Request 'GET' @('action', 'method', 'path', 'subscriptionId', 'resourceGroup')
+    $endpoint = Get-VLiteS8ArmProbePath $State $Request.path -List
+    $next = $Request.path
+    $items = [Collections.Generic.List[object]]::new()
+    for ($page = 0; $null -ne $next; $page++) {
+        if ($page -ge $script:VLiteS8ArmMaxPages) { throw 's8_probe_refused: page limit' }
+        $response = Invoke-VLiteS8Arm $State 'GET' $next $null
+        if ($response.StatusCode -ne 200) { throw "s8_probe_refused: list HTTP $($response.StatusCode)" }
+        $document = Read-VLiteS8ArmDocument $response 'probe list'
+        if (-not $document.Contains('value') -or $document.value -isnot [array]) { throw 's8_probe_refused: list page' }
+        foreach ($item in $document.value) {
+            if ($item -isnot [Collections.IDictionary]) { throw 's8_probe_refused: list item' }
+            $items.Add($item)
+        }
+        $next = $null
+        if ($document.Contains('nextLink') -and $null -ne $document.nextLink) {
+            $link = $document.nextLink
+            if ($link -isnot [string] -or -not $link.StartsWith("$script:VLiteS8ArmHost/", [StringComparison]::Ordinal)) {
+                throw 's8_probe_refused: nextLink host'
+            }
+            $next = $link.Substring($script:VLiteS8ArmHost.Length)
+            $nextEndpoint = Get-VLiteS8ArmProbePath $State $next -List
+            if (-not [string]::Equals($nextEndpoint, $endpoint, [StringComparison]::Ordinal)) { throw 's8_probe_refused: nextLink endpoint' }
+        }
+    }
+    return $items.ToArray()
 }
 
 function Read-VLiteS8ArmRaw($State, [string]$Path) {
@@ -855,7 +997,16 @@ function New-VLiteS8ArmTransport {
         # Lists are returned item by item, so a caller collects them with @().
         if ($Request.action -ceq 'ListExecutions') { return (Get-VLiteS8ArmExecutionList $state $Request.id) }
         if ($Request.action -ceq 'EnvironmentUsages') { return (Get-VLiteS8ArmUsages $state $Request.environmentId) }
-        if ($Request.action -ceq 'ReadRaw') { return (Read-VLiteS8ArmRaw $state $Request.path) }
+        if ([string]::Equals($Request.action, 'ProbePut', [StringComparison]::Ordinal)) { return (Invoke-VLiteS8ArmProbePut $state $Request) }
+        if ([string]::Equals($Request.action, 'ProbeList', [StringComparison]::Ordinal)) { return (Get-VLiteS8ArmProbeList $state $Request) }
+        if ($Request.action -ceq 'ReadRaw') {
+            $newExact = $Request.path -cmatch '/(?:Microsoft\.ContainerRegistry/registries/[^/?]+|Microsoft\.App/(?:containerApps|jobs)/[^/?]+|Microsoft\.Authorization/roleAssignments/[^/?]+)\?'
+            if ($Request.Contains('method') -or $newExact) {
+                Assert-VLiteS8ArmProbeRequest $Request 'GET' @('action', 'method', 'path', 'subscriptionId', 'resourceGroup')
+                $null = Get-VLiteS8ArmProbePath $state $Request.path
+            }
+            return (Read-VLiteS8ArmRaw $state $Request.path)
+        }
         throw 'unsupported transport request'
     }.GetNewClosure()
 }
