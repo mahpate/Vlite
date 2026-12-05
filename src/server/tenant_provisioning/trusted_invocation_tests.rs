@@ -1591,8 +1591,10 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 /// - Lane I's `authorize` reads the candidate's retained policies first,
 ///   and this fixture retained none.
 /// - S3's provenance derives the acceptance key, and this binding is
-///   outside G's S8 domain. Its prerequisite reader is under the compiled
-///   W1b, a draft. Its WP-B1 reader finds no seed authorization.
+///   outside G's S8 domain. Its WP-B1 reader finds no seed authorization.
+///   Its prerequisite reader is under the compiled W1b, a draft, but for
+///   `s2-c`, this row's, S2's live member fact is read first, and it finds
+///   the successor pending.
 /// - S7's reader reads the candidate's retained W2 result, and this
 ///   fixture retained none.
 /// - S2's `runtime` reads W7, and this fixture retained none. Its capacity
@@ -1653,7 +1655,7 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         (
             "verify_prerequisite",
             invocation.verify_prerequisite(&binding, &candidate.prerequisites[0]),
-            "D9 prerequisite acceptor policy is not approved",
+            UNCLAIMED,
         ),
         (
             "verify_capacity",
@@ -3451,6 +3453,49 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
         error.message
     );
     assert!(connected_to.borrow().is_empty());
+}
+
+/// Decision 41 section 1.6 (P5): G's `verify_prerequisite` of `s2-c` reads
+/// S2's live member fact (`live_s2::s2c_live_fact`) first, then P4's check
+/// of the retained evidence, which every kind gets. In mode (b), `s2-c`
+/// refuses unless the claimed successor is a disposable-v1 writer of the
+/// admitted file running the binding's executable. A successor that is,
+/// and mode (a), which has no live fact, reach P4's check, which the
+/// compiled draft W1b refuses. `s3-b2` and `cr-s4-1` read no live fact.
+/// The world is S2's owner fixture (`live_s2::tests::S2`).
+#[test]
+fn p5_s2c_reads_s2s_live_fact_then_p4s_check() {
+    use super::live_s2::tests::{CLAIMED, OTHER, S2, bound};
+    const FACT: &str = "s2-c: the claimed successor is not a disposable-v1 writer of the admitted file and the binding's binary";
+    const P4: &str = "D9 prerequisite acceptor policy is not approved";
+    let candidate = candidate();
+    let [s2c, s3b2, crs41] = &candidate.prerequisites;
+    assert_eq!(
+        [s2c.kind, s3b2.kind, crs41.kind],
+        [
+            qualification::PrerequisiteKind::S2C,
+            qualification::PrerequisiteKind::S3B2,
+            qualification::PrerequisiteKind::CrS41,
+        ]
+    );
+    let refuses = |invocation: &TrustedInvocation, prerequisite: &Prerequisite, needle: &str| {
+        let error = refused(invocation.verify_prerequisite(invocation.binding(), prerequisite));
+        assert_eq!(error.code, "qualification_missing", "{}", error.message);
+        assert!(
+            error.message.contains(needle),
+            "{:?}: {}",
+            prerequisite.kind,
+            error.message
+        );
+    };
+    let other = S2::new().claimed(OTHER, CLAIMED);
+    refuses(&other.work(), s2c, FACT);
+    refuses(&other.work(), s3b2, P4);
+    refuses(&other.work(), crs41, P4);
+    let running = S2::new().claimed(&bound(), CLAIMED);
+    refuses(&running.work(), s2c, P4);
+    let seeded = S2::new().seeded();
+    refuses(&seeded.publication(&seeded.retained()), s2c, P4);
 }
 
 /// DD-009 decision 41 W6, step `suffix`: `work --suffix-request <n>`'s

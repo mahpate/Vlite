@@ -62,7 +62,7 @@ use crate::server::{
         driver::PortError,
         qualification::{
             ArtifactRef, AuthenticatedAcceptor, CampaignBinding, D9Candidate, LiveBindings,
-            Prerequisite, Runtime, S7Evidence, TrustedStoreScope,
+            Prerequisite, PrerequisiteKind, Runtime, S7Evidence, TrustedStoreScope,
         },
     },
     image_quarantine::{self, Evidence, records::RecordOwnership},
@@ -1301,11 +1301,20 @@ impl LiveBindings for TrustedInvocation {
         Ok(())
     }
 
+    /// S3's P4 check of the prerequisite's retained evidence, after, for
+    /// `s2-c`, S2's live member fact (decision 41 section 1.6): in mode (b)
+    /// the claimed successor is a disposable-v1 writer of the admitted file
+    /// running the binding's executable. Mode (a) has no live fact, and
+    /// neither have the other two kinds.
     fn verify_prerequisite(
         &self,
         binding: &CampaignBinding,
         prerequisite: &Prerequisite,
     ) -> Result<(), ApiError> {
+        match prerequisite.kind {
+            PrerequisiteKind::S2C => live_s2::s2c_live_fact(self)?,
+            PrerequisiteKind::S3B2 | PrerequisiteKind::CrS41 => {}
+        }
         live_s3::verify_prerequisite(self, binding, prerequisite)
     }
 

@@ -38,7 +38,7 @@ const ETAG: &str = "\"0x8DCAFE\"";
 /// The successor's claim-time sample, then its claim: both before the
 /// invocation's trusted clock.
 const SAMPLED: u64 = NOW - 1_000;
-const CLAIMED: u64 = NOW - 500;
+pub(in super::super) const CLAIMED: u64 = NOW - 500;
 /// w0's claim after T: the epoch mode (b) resolves.
 const CLAIMED_EPOCH: u64 = 2;
 const PROFILE: &str = "s2-p5-capacity.1";
@@ -49,7 +49,8 @@ const RESERVE: u64 = 4096;
 const PEAK: u64 = 67_108_913;
 const AVAILABLE: u64 = 50 << 30;
 /// An executable that is neither the binding's nor this process's.
-const OTHER: &str = "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7";
+pub(in super::super) const OTHER: &str =
+    "b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7";
 const MIB: usize = 1024 * 1024;
 
 /// W7's image digest.
@@ -58,7 +59,7 @@ fn digest() -> String {
 }
 
 /// The binding's executable (`qualification::tests::candidate`).
-fn bound() -> String {
+pub(in super::super) fn bound() -> String {
     binding(|_| {}).binary_sha256
 }
 
@@ -140,7 +141,7 @@ const PENDING: &str = "has no claim yet (pending)";
 
 /// Lane I's owner fixture with S2's evidence (see the module
 /// documentation).
-struct S2 {
+pub(in super::super) struct S2 {
     world: World,
     /// The binding's authority prefix: the authority pair's.
     prefix: String,
@@ -153,7 +154,7 @@ struct S2 {
 }
 
 impl S2 {
-    fn new() -> Self {
+    pub(in super::super) fn new() -> Self {
         let world = World::new();
         let record = approved_record(BUDGET);
         let file = generator::generate(&record, &measurement()).unwrap();
@@ -173,18 +174,18 @@ impl S2 {
     }
 
     /// An invocation over this world, at `work`'s call point.
-    fn work(&self) -> TrustedInvocation {
+    pub(in super::super) fn work(&self) -> TrustedInvocation {
         self.world.invoked(binding(|_| {})).unwrap()
     }
 
     /// An invocation at d9-accept's publication, offering `retained` as
     /// the candidate's capacity file.
-    fn publication(&self, retained: &ArtifactRef) -> TrustedInvocation {
+    pub(in super::super) fn publication(&self, retained: &ArtifactRef) -> TrustedInvocation {
         self.work().at_publication(retained.clone())
     }
 
     /// The candidate's retained capacity file.
-    fn retained(&self) -> ArtifactRef {
+    pub(in super::super) fn retained(&self) -> ArtifactRef {
         self.candidate.capacity.file.clone()
     }
 
@@ -218,7 +219,7 @@ impl S2 {
 
     /// Seed preflight: the record at epoch 1 with no base, and no S2
     /// attempt evidence at 1, so mode (a)'s guard holds.
-    fn seeded(self) -> Self {
+    pub(in super::super) fn seeded(self) -> Self {
         self.record(1, false);
         self
     }
@@ -227,7 +228,7 @@ impl S2 {
     /// claimed by [`WRITER`]; its successor [`NONCE`], running `binary`,
     /// registered over this world's file, with its capacity record and
     /// claim request; and its claim receipt at `claimed_unix_ms`.
-    fn claimed(self, binary: &str, claimed_unix_ms: u64) -> Self {
+    pub(in super::super) fn claimed(self, binary: &str, claimed_unix_ms: u64) -> Self {
         let epoch = CLAIMED_EPOCH;
         self.record(epoch, true);
         let membership =
