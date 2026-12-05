@@ -2630,10 +2630,9 @@ fn cr_i8_2_a_published_route_admits_only_itself() {
 /// CR-I8-2: `run` checks the frozen route again once its stage is claimed,
 /// against the claimed T and the control state read then. A runner whose
 /// route fails a check, or whose route another run of the transfer
-/// published over after it was qualified, refuses after the claim, never
-/// `qualification_missing`'s unwired runner: custody is held, for the
-/// journal names the claimed stage at its fence, unclosed, and the slot
-/// stays the transfer's.
+/// published over after it was qualified, refuses after the claim with the
+/// route's refusal: custody is held, for the journal names the claimed
+/// stage at its fence, unclosed, and the slot stays the transfer's.
 #[test]
 fn cr_i8_2_a_claimed_run_checks_its_route_again() {
     let world = World::new();
@@ -3256,4 +3255,143 @@ fn p5_authorize_is_under_the_compiled_draft_policy() {
         "{}",
         error.message
     );
+}
+
+/// P5: d9-accept's production connection (`D9Connected`).
+/// - It reads its three target files and connects each store from those
+///   bytes: the control target's, which holds the operation records, then
+///   the authority, its archive and the evidence store. It takes no binding
+///   or C4 file.
+/// - Its evidence pair is the evidence store under the target's prefix, and
+///   its claims are read for the control target.
+/// - Its invocation checks the candidate's binding against the live
+///   product half, holds the C4 pair it was given, and is at G's
+///   publication call point over the candidate's capacity file, over the
+///   operation records B verifies the pair against. B's refusal of the
+///   pair is a staged run's (`c4_refused`).
+/// - A target file it cannot read refuses before any connection.
+#[test]
+fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
+    let live = Live::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let files = D9Files {
+        control_target: file("control.json", CONTROL_TARGET),
+        control_key: None,
+        object: "state.json".into(),
+        authority_target: file("authority.json", AUTHORITY_TARGET),
+        authority_key: None,
+        evidence_target: file("evidence.json", EVIDENCE_TARGET),
+        evidence_key: None,
+    };
+    let control: Arc<dyn ObjectStore> = live.ops.store.clone();
+    let connected_to = std::cell::RefCell::new(Vec::new());
+    let connector = |target: &Target, key: Option<Vec<u8>>| {
+        assert!(key.is_none());
+        let store: Arc<dyn ObjectStore> = match (
+            target.container.as_str(),
+            target.coordination_container.as_deref(),
+        ) {
+            ("s8-control-data", Some("s8-control")) => control.clone(),
+            ("s8-data", Some("s8-authority")) => live.authority.clone(),
+            ("s8-data", None) => live.archive.clone(),
+            ("s8-evidence", None) => live.evidence.clone(),
+            other => panic!("another target: {other:?}"),
+        };
+        connected_to.borrow_mut().push(target.container.clone());
+        Ok(store)
+    };
+    let claims = || ManagedIdentityClaims {
+        directory_id: "00000000-0000-0000-0000-0000000000d1".into(),
+        object_id: "00000000-0000-0000-0000-0000000000d2".into(),
+        client_id: "00000000-0000-0000-0000-0000000000c1".into(),
+    };
+    let connected = D9Connected::connect_with(
+        &files,
+        &connector,
+        Box::new(move |target: &Target| {
+            assert_eq!(target.coordination_container.as_deref(), Some("s8-control"));
+            Ok(claims())
+        }),
+        Arc::new(|| Ok(NOW)),
+    )
+    .unwrap();
+    assert_eq!(
+        *connected_to.borrow(),
+        ["s8-control-data", "s8-data", "s8-data", "s8-evidence"]
+    );
+    let (evidence, prefix) = connected.evidence();
+    assert!(std::ptr::addr_eq(evidence, live.evidence.as_ref()));
+    assert_eq!(prefix, "c4/");
+    assert_eq!(connected.claims().unwrap(), claims());
+
+    let binding = live.binding();
+    let c4 = c4();
+    let capacity = artifact();
+    let assembled = connected
+        .invocation(&binding, c4.foundation(), c4.live(), &capacity)
+        .unwrap();
+    let invocation = &assembled.invocation;
+    assert_eq!(invocation.binding(), &binding);
+    assert_eq!(invocation.c4(), &c4);
+    assert_eq!(invocation.call_point(), CallPoint::Publication);
+    assert_eq!(invocation.retained_capacity(), Some(&capacity));
+    assert_eq!(invocation.now_unix_ms().unwrap(), NOW);
+    assert!(Arc::ptr_eq(
+        &assembled.ops.store,
+        invocation.operations().store()
+    ));
+    assert!(Arc::ptr_eq(&assembled.ops.store, &control));
+    assert_eq!(
+        invocation.operations().scope().prefix,
+        format!("{OPERATIONS}/")
+    );
+    let boxed = connected
+        .assemble(&binding, c4.foundation(), c4.live(), &capacity)
+        .unwrap();
+    assert_eq!(boxed.live().trusted_binding().unwrap(), binding);
+    let error = boxed.verify_seed_preflight().unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("DD-009 E7 lane I: B's C4 for this stage "),
+        "{}",
+        error.message
+    );
+
+    let mut other = binding.clone();
+    other.scope.lineage = "f".repeat(16);
+    let error = refused(connected.invocation(&other, c4.foundation(), c4.live(), &capacity));
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            "invocation_binding_mismatch",
+            "DD-009 E7 amendment 3: the candidate binding's product half is not the live one"
+        )
+    );
+
+    connected_to.borrow_mut().clear();
+    let unreadable = D9Files {
+        evidence_target: dir.path().join("absent.json"),
+        ..files
+    };
+    let error = refused(D9Connected::connect_with(
+        &unreadable,
+        &connector,
+        Box::new(|_: &Target| -> Result<ManagedIdentityClaims, ApiError> { panic!("claims read") }),
+        Arc::new(|| Ok(NOW)),
+    ));
+    assert_eq!(error.code, "invalid_target");
+    assert!(
+        error
+            .message
+            .contains("the evidence target file could not be read"),
+        "{}",
+        error.message
+    );
+    assert!(connected_to.borrow().is_empty());
 }

@@ -227,7 +227,7 @@ fn run(ops: &Operations, owned: &SuffixOwned, landed: &TransferLanded, context: 
 Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives in `suffix_context.rs`, so `transfer::SuffixRunner` stays `pub(super)`.
 - **Amended (item 8: amendment 3 note 4, section 11; the composition slice, section 13):** `QualifiedSuffixRunner::new(qualification, claim, invocation, intent, control)` replaces `new(VerifiedSuffixQualification)`. The runner keeps the invocation G verified, claims the stage B's C4 verified, and works on the control target that invocation was connected with.
 - **Amended (CR-I8-2, section 14):** `QualifiedSuffixRunner::new(qualification, claim, invocation, route, intent, control)` and `StagedSuffix::qualify(ops, objects, operation, invocation, route, control, c4)`. The run's successor route is read and decoded once (`--successor-route-file`), checked before the staged claim and again once claimed, and kept by the runner.
-- **Amended (item 8, section 16):** the run is `fn run(ops: &Operations, claimed: &ClaimedInvocation, context: &IdentityContext, startup: &image_quarantine::Context, qualification: &VerifiedSuffixQualification, route: &control_state::Route) -> Result<SuffixResult, ApiError>`. It takes the held transfer, T and the grant from `claimed`, and the frozen successor route from the runner. `startup` is `suffix_context::startup_context(intent, landed, qualification) -> Result<image_quarantine::Context, ApiError>`, the context `context` binds by digest. `ProductionPorts<'a>` borrows the claimed invocation. Lane I's views gain `Held::shared_objects() -> Arc<Objects>` and `NoReadersCampaign::no_readers_authorization() -> Result<closure::ObjectRef, ClosureError>`.
+- **Amended (item 8, section 16):** the run is `fn run(ops: &Operations, claimed: &ClaimedInvocation, context: &IdentityContext, startup: &image_quarantine::Context, qualification: &VerifiedSuffixQualification, route: &control_state::Route) -> Result<SuffixResult, ApiError>`. It takes the held transfer, T and the grant from `claimed`, and the frozen successor route from the runner. `startup` is `suffix_context::startup_context(intent, landed, qualification) -> Result<image_quarantine::Context, ApiError>`, the context `context` binds by digest. `ProductionPorts<'a>` borrows the claimed invocation. Lane I's views gain `Held::shared_objects() -> Arc<Objects>` and `NoReadersCampaign::no_readers_authorization() -> Result<closure::ObjectRef, ClosureError>`, whose error D3 makes E5's `PortError` (next bullet).
 - **Amended (item 8 D3, section 16; S3's review L5):** `NoReadersCampaign::no_readers_authorization() -> Result<closure::ObjectRef, PortError>`. B's refusals become K's Pending: `Invalid` when refused or unsupported, `Changed`, or `Unreadable`.
 - `transfer.rs` is no longer untouched: `SuffixRunner` gains `staged()` (section 11); `run` takes T and the grant shared (`&Arc<TransferLanded>`, `&Arc<SuffixOwned>`); and `resumable` refuses with a staged runner's `ready()` refusal (section 13).
 
@@ -1823,8 +1823,9 @@ The evidence test is `p5_g_reads_evidence_within_the_callers_bound`, and the cal
 - `super::acceptor_policy()`.
 
 **Lane I's remaining P5 parts.**
-- d9-accept's CLI arm (`admin.rs`), with the args W1a's `drv.requests` states; its production `D9Connection`, whose assembler calls `at_publication(candidate.capacity.file)`; the `vlite-server` help text; and amendment 2 to the section 1.8 addendum (the arm's stdout and exit contract).
 - W6 request mode for `transfer`, `work`, `transfer-stage` and the staged `work` (`--suffix-request`). `drv_request::STEPS` already lists `suffix`.
+- `s2-c`'s live fact: S2's `s2c_live_fact`, composed into `verify_prerequisite`.
+- FU-D3-1's test: D3-M9 over S2's `World::rewritten()`, through K's `Replay::connect`.
 
 **P5 skeleton validation**, of `e17acbc9`: D3's `b74e4a95` plus the skeleton, the same code as this branch's `89654bd1`, which differs from it only in the record:
 - `cargo fmt --all -- --check`: clean;
@@ -1895,3 +1896,60 @@ Validation of the merge (`21aea417`):
 - `cargo test --locked --features server --lib --no-fail-fast`: 4318 passed, 0 failed, 17 ignored. That is the authorize commit's 4304 plus the owners' 14 tests.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean, the pool's file included.
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+
+**d9-accept's CLI arm** (lane I; amendment 2 of the section 1.8 addendum, its section I). `tenant-deployment d9-accept` is the drv step `d9`:
+- **Routing.** `tenant_deployment_command` hands the verb to `d9_accept::cli` before the generic parser. So the verb parses its own flags, and every refusal, an argument's included, prints its refused line first. The usage text names the verb, its flags and its two lines. The `vlite-server` help defers to that text ("run without a verb for usage"), so it is unchanged.
+- **`cli`** takes the addendum's common fixed args, `--tenant` (32 lowercase hex) and `--request` (one ASCII digit), and no other flag. A bad or missing flag is 400 `invalid_arguments`, and no refusal echoes a value. Then, in this order:
+  1. it holds `--admin-dir`'s control-state lock for the rest of the verb (`hold_admin_dir`, which the generic parser now shares, with the same refusals);
+  2. it connects for the files the args name;
+  3. it runs `accept`;
+  4. its first stdout line is the accepted line, and the verb returns its JSON as the report.
+
+  A failed write of the accepted line is `internal_error`, so exit 0 means the line was written. Every refusal writes the refused line, then fails `<code>: <message>`, which `vlite-server` prints to stderr as `{"error":…}` with exit 1.
+- **`accept`** assembles at G's publication call point over the candidate's retained capacity file (`candidate.capacity.file`). It returns the acceptance with its stored object. G's new `acceptance_object` reads the acceptance back once more after `publish_acceptance`: under the binding's operations root (`check_root`), with a native revision, and byte-equal to the acceptance's canonical encoding. On adoption, the object is the original one.
+- **The production connection** is `trusted_invocation::D9Connected`:
+  - It reads the control, authority and evidence target files once each. It connects their stores, with only the explicit key files, through `connect_stores`, which the staged `connect` now shares.
+  - Its claims are those of the managed-identity token for the control target, whose store holds the operation records.
+  - Its invocation is `assemble_parsed`, which is split out of `assemble`, over the candidate's binding and the request's C4 pair, then `at_publication(candidate.capacity.file)`. A binding whose product half isn't the live one refuses "the candidate binding's product half is not the live one".
+  - B's `C4Expected::SeedPreflight` runs over the invocation's own C4 pair and evidence store. Its refusal maps as a staged run's does (`suffix_context::c4_refused`, now `pub(super)`).
+- **Allowances and drift.**
+  - `at_publication`, `call_point` and `retained_capacity` lose their `dead_code` allowances, and so do the modules `authorize.rs`, `policy.rs` and `s7.rs`. The arm and the owners' readers now call them in production.
+  - `drv_request.rs` keeps its allowance until W6's request mode reads the other steps' values.
+  - S7a's drift notes (2026-12-05) are fixed. `reservation_context.rs` and `closure_adapter.rs` now name their production callers, and lose their allowances. The CR-I8-2 test's doc no longer names the deleted unwired runner. Section 3's item-8 bullet points to D3's `PortError`.
+
+| Test | Pins |
+|---|---|
+| `d9_accept::tests::cli_prints_the_accepted_line_naming_the_stored_object` | Exit 0. `cli` connects for the files the fixed args name, while it holds the admin directory's lock. Its one line is the accepted line, in JCS. It names the acceptance object as the operations store holds it (name, ETag, raw SHA-256, length), with the acceptance's time, candidate digest and tenant. The report is that JSON. A second request adopts the acceptance, and its line names the same object |
+| `d9_accept::tests::cli_prints_the_refused_line_for_every_refusal` | Exit 1. Every refusal prints the refused line (code, schema, status), then fails `<code>: <message>`. These arguments are 400 `invalid_arguments`, connect nothing and echo no value: a per-invocation flag, no `--request`, an `n` of 10 or a letter, an uppercase tenant, and an object outside the set protocol. A busy admin directory is 409 `admin_dir_busy`, before any connection. A refused connection, and a refusal of the verb, keep their own code and status |
+| `d9_accept::tests::cli_fails_when_the_accepted_line_cannot_be_written` | A stdout that refuses the line fails `internal_error`, although the acceptance is published |
+| `d9_accept::tests::the_acceptance_object_is_read_back_byte_for_byte` | G's `acceptance_object` returns `accept`'s object. Other bytes at its name, a read without a revision, and another operations root that holds the same bytes each refuse `qualification_missing` |
+| `trusted_invocation::tests::p5_d9_connects_from_its_target_files_and_assembles_at_publication` | `D9Connected` reads its three target files and connects each store from those bytes (control, authority, archive, evidence); it reads no binding or C4 file. Its evidence pair is the evidence store's, and its claims are the control target's. Its invocation is at publication, over the candidate's capacity file and the operation records B verifies against. A binding whose product half isn't the live one refuses. B's refusal maps as a staged run's. An unreadable target file refuses before any connection |
+| `admin::tests::cli_routes_d9_accept_to_its_own_flags` | `tenant-deployment d9-accept` parses its own flags, never the generic parser's, and the usage text names it |
+| `d9_accept`'s existing tests (amended) | `assemble` gets the candidate's retained capacity file (the fixture asserts it), and `accept` returns the acceptance with its object |
+
+**Red.** The arm is new code, so its red is the R-mutants, which restore the pre-change behaviour. D9-R1 removes the routing, so the verb is the generic parser's unknown verb again. D9-R2 and D9-R3 remove the two lines. All three are killed (below).
+
+**Mutants** (`mutations-d9cli.ps1`, `d9cli-mutants.txt`): one exact replacement each, over the selectors `d9_accept`, `trusted_invocation`, `d9_readers`, `admin::tests::cli`, `suffix_context` and `suffix::qualification` (baseline 229 passed). All 18 are killed:
+
+| Mutant | Change | Killed by |
+|---|---|---|
+| D9-R1 | R: no routing; the generic parser takes the verb | `admin::tests::cli_routes_d9_accept_to_its_own_flags` |
+| D9-R2 | R: no accepted line | `cli_prints_the_accepted_line_naming_the_stored_object`, `cli_fails_when_the_accepted_line_cannot_be_written` |
+| D9-R3 | R: no refused line | `cli_prints_the_refused_line_for_every_refusal` |
+| D9-M1 | a failed write of the accepted line is ignored | `cli_fails_when_the_accepted_line_cannot_be_written` |
+| D9-M2 | the admin lock is not taken | both `cli_prints_…` tests |
+| D9-M3 | the lock is dropped before the connection | `cli_prints_the_accepted_line_naming_the_stored_object` |
+| D9-M4 | `--tenant` is not checked as 32 lowercase hex | `cli_prints_the_refused_line_for_every_refusal` |
+| D9-M5 | `--request` takes several digits | `cli_prints_the_refused_line_for_every_refusal` |
+| D9-M6 | the object name is not validated | `cli_prints_the_refused_line_for_every_refusal` |
+| D9-M7 | the line names the raw SHA-256 as the ETag | `cli_prints_the_accepted_line_naming_the_stored_object` |
+| D9-M8 | the object is not read back after publication | `cli_prints_the_accepted_line_naming_the_stored_object`, `the_acceptance_object_is_read_back_byte_for_byte` |
+| D9-M9 | the invocation is assembled over the capacity measurement, not the file | eleven `d9_accept` tests (the fixture's `assemble` asserts the file) |
+| D9-M10 | a read-back without a revision is accepted | `the_acceptance_object_is_read_back_byte_for_byte` |
+| D9-M11 | the read-back bytes are not compared | `the_acceptance_object_is_read_back_byte_for_byte` |
+| D9-M12 | the read-back does not check the operations root | `the_acceptance_object_is_read_back_byte_for_byte` |
+| D9-M13 | the invocation is not at G's publication call point | `p5_d9_connects_from_its_target_files_and_assembles_at_publication` |
+| D9-M14 | the claims are read for the authority target | `p5_d9_connects_from_its_target_files_and_assembles_at_publication` |
+| D9-M15 | B's refusal becomes `internal_error` | `p5_d9_connects_from_its_target_files_and_assembles_at_publication` |
+
+Four test cases exist because the mutants were designed first: the lock held during the connection (D9-M3), the object row (D9-M6), the read without a revision (D9-M10), and the other root holding the same bytes (D9-M12). Without them, those four survive.

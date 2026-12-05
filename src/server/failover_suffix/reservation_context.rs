@@ -6,8 +6,7 @@
 //! validation; it adds no decoder of its own. Its result is history, never
 //! a grant: no dispatch, reservation or authority-mutation capability.
 //!
-//! It has no production caller yet: lane I's runner composes it.
-#![allow(dead_code)]
+//! Its production caller is lane I's runner (`QualifiedSuffixRunner::run`).
 
 use super::*;
 use crate::server::{ApiError, cloud_backup::ObjectStore};

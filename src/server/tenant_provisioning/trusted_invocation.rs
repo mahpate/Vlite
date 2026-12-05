@@ -39,17 +39,23 @@ use axum::http::StatusCode;
 
 use super::{
     ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded,
+    d9_accept::{D9Connection, D9Files, D9Invocation},
     d9_readers::{
         authorize,
         capacity::CallPoint,
         controls,
         policy::{AcceptorPolicy, parse_acceptor_policy},
     },
+    no_reader_sources::{C4Expected, VerifiedCampaignC4},
     seed::no_readers_authorization as b1,
 };
 use crate::server::{
     authority::{AuthorityStore, WriterProfile},
-    cloud_backup::{ObjectStore, Sets, Target, azure, is_sha256, sha_hex},
+    cloud_backup::{
+        ObjectStore, Sets, Target,
+        azure::{self, ManagedIdentityClaims},
+        is_sha256, sha_hex,
+    },
     control_state::{self, Objects},
     failover::operations::phase_two::lifecycle::suffix::{
         contract,
@@ -135,6 +141,7 @@ struct InvocationBytes {
 /// The stores `connect` connected: the authority target's coordination
 /// store, its data container alone, and the evidence target's one
 /// container.
+#[derive(Clone)]
 struct ConnectedStores {
     authority: Arc<dyn ObjectStore>,
     archive: Arc<dyn ObjectStore>,
@@ -143,6 +150,52 @@ struct ConnectedStores {
 
 /// What connects one target's store with its explicit key.
 type Connector<'a> = &'a dyn Fn(&Target, Option<Vec<u8>>) -> Result<Arc<dyn ObjectStore>, ApiError>;
+
+/// `connect`'s steps 2 and 3, over the exact bytes of the control,
+/// authority and evidence target files, each read once: each parses to a
+/// target, and the evidence target resolves to one container (P4). Then,
+/// from those bytes and only the explicit `keys`, in this order, it
+/// connects the control target's coordination store ([`Control`], holding
+/// `object` and the operation records), the authority target, its data
+/// container alone (the archive), and the evidence target. A refusal to
+/// connect keeps its code, as 502. Nothing is read from a store.
+fn connect_stores(
+    [control, authority, evidence]: [&[u8]; 3],
+    [control_key, authority_key, evidence_key]: [Option<&Path>; 3],
+    object: &str,
+    connector: Connector<'_>,
+) -> Result<(Control, ConnectedStores), ApiError> {
+    let control = parse_target(control, "control")?;
+    let authority = parse_target(authority, "authority")?;
+    let evidence = parse_target(evidence, "evidence")?;
+    super::campaign_binding::evidence_scope(&evidence)?;
+    let key = |path: Option<&Path>| {
+        path.map(azure::read_shared_key)
+            .transpose()
+            .map_err(|message| {
+                ApiError::new(StatusCode::BAD_GATEWAY, "invalid_shared_key", message)
+            })
+    };
+    let (control_key, authority_key, evidence_key) =
+        (key(control_key)?, key(authority_key)?, key(evidence_key)?);
+    let control = Control::new(connector(&control, control_key)?, &control.prefix, object);
+    let stores = ConnectedStores {
+        authority: connector(&authority, authority_key.clone())?,
+        archive: connector(&archive_target(&authority), authority_key)?,
+        evidence: connector(&evidence, evidence_key)?,
+    };
+    Ok((control, stores))
+}
+
+/// What [`TrustedInvocation::assemble_parsed`] checks the binding against:
+/// the three targets `connect` read, parsed, and the authority target
+/// file's exact bytes.
+struct Targets<'a> {
+    control: Target,
+    authority: Target,
+    authority_bytes: &'a [u8],
+    evidence: Target,
+}
 
 /// The control target a staged run read once (the slices 3-4 review's
 /// finding 4, G's root of trust): its coordination store, connected from
@@ -343,32 +396,16 @@ impl TrustedInvocation {
             c4_foundation: file(files.c4_foundation, "C4 foundation reference")?,
             c4_live: file(files.c4_live, "C4 live reference")?,
         };
-        let control = parse_target(&bytes.control_target, "control")?;
-        let authority = parse_target(&bytes.authority_target, "authority")?;
-        let evidence = parse_target(&bytes.evidence_target, "evidence")?;
-        super::campaign_binding::evidence_scope(&evidence)?;
-        let key = |path: Option<&Path>| {
-            path.map(azure::read_shared_key)
-                .transpose()
-                .map_err(|message| {
-                    ApiError::new(StatusCode::BAD_GATEWAY, "invalid_shared_key", message)
-                })
-        };
-        let (control_key, authority_key, evidence_key) = (
-            key(files.control_key)?,
-            key(files.authority_key)?,
-            key(files.evidence_key)?,
-        );
-        let control = Control::new(
-            connector(&control, control_key)?,
-            &control.prefix,
+        let (control, stores) = connect_stores(
+            [
+                bytes.control_target.as_slice(),
+                bytes.authority_target.as_slice(),
+                bytes.evidence_target.as_slice(),
+            ],
+            [files.control_key, files.authority_key, files.evidence_key],
             files.object,
-        );
-        let stores = ConnectedStores {
-            authority: connector(&authority, authority_key.clone())?,
-            archive: connector(&archive_target(&authority), authority_key)?,
-            evidence: connector(&evidence, evidence_key)?,
-        };
+            connector,
+        )?;
         let clock: Clock = Arc::new(|| Ok(crate::server::admin::now_ms() as u64));
         let invocation = Self::assemble(&control.ops(), clock, &bytes, stores)?;
         Ok((control, invocation))
@@ -398,9 +435,12 @@ impl TrustedInvocation {
         bytes: &InvocationBytes,
         stores: ConnectedStores,
     ) -> Result<Self, ApiError> {
-        let control = parse_target(&bytes.control_target, "control")?;
-        let authority = parse_target(&bytes.authority_target, "authority")?;
-        let evidence = parse_target(&bytes.evidence_target, "evidence")?;
+        let targets = Targets {
+            control: parse_target(&bytes.control_target, "control")?,
+            authority: parse_target(&bytes.authority_target, "authority")?,
+            authority_bytes: &bytes.authority_target,
+            evidence: parse_target(&bytes.evidence_target, "evidence")?,
+        };
         let binding: CampaignBinding =
             serde_json::from_slice(&bytes.campaign_binding).map_err(|_| {
                 invalid_file("the campaign binding file is not a campaign binding".into())
@@ -413,6 +453,34 @@ impl TrustedInvocation {
             foundation: reference(&bytes.c4_foundation, "C4 foundation reference")?,
             live: reference(&bytes.c4_live, "C4 live reference")?,
         };
+        Self::assemble_parsed(
+            ops,
+            clock,
+            &targets,
+            (binding, "campaign binding file"),
+            c4,
+            stores,
+        )
+    }
+
+    /// [`Self::assemble`] after its parsing, over `targets`, the binding
+    /// (named in a refusal as `source`) and the C4 pair: d9-accept's
+    /// production connection assembles here, with the candidate's binding
+    /// and the request's C4 pair (decision 41 P5).
+    fn assemble_parsed(
+        ops: &Operations,
+        clock: Clock,
+        targets: &Targets<'_>,
+        (binding, source): (CampaignBinding, &str),
+        c4: C4Refs,
+        stores: ConnectedStores,
+    ) -> Result<Self, ApiError> {
+        let Targets {
+            control,
+            authority,
+            authority_bytes,
+            evidence,
+        } = targets;
         let record = AuthorityStore::new(stores.authority.clone(), authority.prefix.clone())
             .read()?
             .record;
@@ -430,19 +498,20 @@ impl TrustedInvocation {
                 // No live source names the tenant here. The held transfer
                 // does: a staged run checks it before B's C4 for its stage
                 // (`suffix_context::staged_transfer`), and `claimed` again.
+                // d9-accept's request anchors it to the job's `--tenant`.
                 tenant_id: &binding.scope.tenant_id,
-                authority: &authority,
-                authority_bytes: &bytes.authority_target,
-                control: &control,
+                authority,
+                authority_bytes,
+                control,
                 operations_prefix: &ops.prefix,
             })?;
         if live.scope != binding.scope
             || live.archive != binding.archive
             || live.archive_target_digest != binding.archive_target_digest
         {
-            return Err(invalid(
-                "the campaign binding file's product half is not the live one",
-            ));
+            return Err(invalid(&format!(
+                "the {source}'s product half is not the live one"
+            )));
         }
         let sets = Sets::new(
             stores.authority.clone(),
@@ -450,12 +519,12 @@ impl TrustedInvocation {
             authority.coordination_container.is_none(),
             authority.prefix.clone(),
         );
-        let evidence = super::campaign_binding::evidence_scope(&evidence)?;
+        let evidence = super::campaign_binding::evidence_scope(evidence)?;
         Self::new(
             ops,
             clock,
             binding,
-            bytes.authority_target.clone(),
+            authority_bytes.to_vec(),
             sets,
             StorePair {
                 store: stores.authority,
@@ -604,14 +673,12 @@ impl TrustedInvocation {
     /// candidate's retained capacity file that mode (a) reads. Until then
     /// every invocation is at `work`'s call point (mode (b) only), so one
     /// that skips this reads less, never more.
-    #[cfg_attr(not(test), allow(dead_code))] // P5's d9-accept assembler calls it.
     pub(in crate::server) fn at_publication(mut self, retained_capacity: ArtifactRef) -> Self {
         self.mode = LiveMode::Publication { retained_capacity };
         self
     }
 
     /// G's call point for this invocation (P2's `CallPoint`).
-    #[cfg_attr(not(test), allow(dead_code))] // S2's live readers read it (P5).
     pub(in crate::server) fn call_point(&self) -> CallPoint {
         match self.mode {
             LiveMode::Publication { .. } => CallPoint::Publication,
@@ -621,7 +688,6 @@ impl TrustedInvocation {
 
     /// The candidate's retained capacity file, which mode (a) reads: only
     /// at d9-accept's publication.
-    #[cfg_attr(not(test), allow(dead_code))] // S2's live readers read it (P5).
     pub(in crate::server) fn retained_capacity(&self) -> Option<&ArtifactRef> {
         match &self.mode {
             LiveMode::Publication { retained_capacity } => Some(retained_capacity),
@@ -850,6 +916,181 @@ const PRODUCER_POLICY: &[u8] = include_bytes!("d9_readers/s8-producer-policy.jso
 /// The compiled acceptor policy, parsed (P1's `parse_acceptor_policy`).
 fn acceptor_policy() -> Result<AcceptorPolicy, ApiError> {
     parse_acceptor_policy(ACCEPTOR_POLICY)
+}
+
+/// d9-accept's production connection (decision 41 P5; the section 1.8
+/// addendum, section A). It reads the control, authority and evidence
+/// target files once each, before anything is connected, and connects
+/// their stores from those reads with only the explicit key files
+/// ([`connect_stores`], as [`TrustedInvocation::connect`] does). It reads
+/// no campaign binding or C4 reference file: d9-accept takes its binding
+/// and C4 foundation from the request's candidate and its live packet from
+/// the request, and `assemble` checks that binding against the live
+/// product half.
+pub(in crate::server) struct D9Connected {
+    control: Control,
+    control_target: Target,
+    authority_target: Target,
+    authority_bytes: Vec<u8>,
+    evidence_target: Target,
+    evidence: TrustedStoreScope,
+    stores: ConnectedStores,
+    clock: Clock,
+    claims: Claims,
+}
+
+/// What reads the claims of the managed-identity token this process
+/// acquires for the control target, whose store holds the operation
+/// records (production: `azure::managed_identity_claims`).
+type Claims = Box<dyn Fn(&Target) -> Result<ManagedIdentityClaims, ApiError>>;
+
+impl D9Connected {
+    /// d9-accept's connection for `files`, over Azure, with the server's
+    /// clock.
+    pub(in crate::server) fn connect(files: &D9Files) -> Result<Self, ApiError> {
+        Self::connect_with(
+            files,
+            &|target, key| {
+                Ok(azure::connect(target, key)
+                    .map_err(unconnected)?
+                    .coordination()
+                    .0)
+            },
+            Box::new(|target| {
+                azure::managed_identity_claims(target, azure::IdentitySource::from_env())
+            }),
+            Arc::new(|| Ok(crate::server::admin::now_ms() as u64)),
+        )
+    }
+
+    /// [`Self::connect`], with `connector`, `claims` and `clock`.
+    fn connect_with(
+        files: &D9Files,
+        connector: Connector<'_>,
+        claims: Claims,
+        clock: Clock,
+    ) -> Result<Self, ApiError> {
+        let target = |path: &Path, which: &str| {
+            read_file(path)
+                .ok_or_else(|| invalid_target(format!("the {which} target file could not be read")))
+        };
+        let control_bytes = target(&files.control_target, "control")?;
+        let authority_bytes = target(&files.authority_target, "authority")?;
+        let evidence_bytes = target(&files.evidence_target, "evidence")?;
+        let (control, stores) = connect_stores(
+            [
+                control_bytes.as_slice(),
+                authority_bytes.as_slice(),
+                evidence_bytes.as_slice(),
+            ],
+            [
+                files.control_key.as_deref(),
+                files.authority_key.as_deref(),
+                files.evidence_key.as_deref(),
+            ],
+            &files.object,
+            connector,
+        )?;
+        let evidence_target = parse_target(&evidence_bytes, "evidence")?;
+        Ok(Self {
+            control,
+            control_target: parse_target(&control_bytes, "control")?,
+            authority_target: parse_target(&authority_bytes, "authority")?,
+            authority_bytes,
+            evidence: super::campaign_binding::evidence_scope(&evidence_target)?,
+            evidence_target,
+            stores,
+            clock,
+            claims,
+        })
+    }
+}
+
+impl D9Connection for D9Connected {
+    fn evidence(&self) -> (&dyn ObjectStore, &str) {
+        (self.stores.evidence.as_ref(), &self.evidence.prefix)
+    }
+
+    fn claims(&self) -> Result<ManagedIdentityClaims, ApiError> {
+        (self.claims)(&self.control_target)
+    }
+
+    /// [`TrustedInvocation::assemble_parsed`] over this connection's reads
+    /// and stores, the candidate's `binding` and the C4 pair, at G's
+    /// publication call point over the candidate's retained `capacity`
+    /// file.
+    fn assemble(
+        &self,
+        binding: &CampaignBinding,
+        foundation: &ArtifactRef,
+        live: &ArtifactRef,
+        capacity: &ArtifactRef,
+    ) -> Result<Box<dyn D9Invocation + '_>, ApiError> {
+        Ok(Box::new(
+            self.invocation(binding, foundation, live, capacity)?,
+        ))
+    }
+}
+
+impl D9Connected {
+    /// [`D9Connection::assemble`]'s invocation.
+    fn invocation(
+        &self,
+        binding: &CampaignBinding,
+        foundation: &ArtifactRef,
+        live: &ArtifactRef,
+        capacity: &ArtifactRef,
+    ) -> Result<D9Assembled, ApiError> {
+        let ops = self.control.ops();
+        let invocation = TrustedInvocation::assemble_parsed(
+            &ops,
+            self.clock.clone(),
+            &Targets {
+                control: self.control_target.clone(),
+                authority: self.authority_target.clone(),
+                authority_bytes: &self.authority_bytes,
+                evidence: self.evidence_target.clone(),
+            },
+            (binding.clone(), "candidate binding"),
+            C4Refs {
+                foundation: foundation.clone(),
+                live: live.clone(),
+            },
+            self.stores.clone(),
+        )?
+        .at_publication(capacity.clone());
+        Ok(D9Assembled { ops, invocation })
+    }
+}
+
+/// One d9-accept invocation over [`D9Connected`]: the trusted invocation,
+/// at G's publication call point, and the operation records it was
+/// assembled over, whose B verifies its C4 pair.
+struct D9Assembled {
+    ops: Operations,
+    invocation: TrustedInvocation,
+}
+
+impl D9Invocation for D9Assembled {
+    fn live(&self) -> &dyn LiveBindings {
+        &self.invocation
+    }
+
+    /// B's `C4Expected::SeedPreflight` over the invocation's own C4 pair,
+    /// read through its evidence pair, refused as a staged run's C4 is
+    /// (`suffix_context::c4_refused`).
+    fn verify_seed_preflight(&self) -> Result<VerifiedCampaignC4, ApiError> {
+        let invocation = &self.invocation;
+        self.ops
+            .verify_campaign_c4(
+                invocation.evidence.store.as_ref(),
+                &invocation.binding,
+                &invocation.c4.foundation,
+                &invocation.c4.live,
+                C4Expected::SeedPreflight { invocation },
+            )
+            .map_err(super::suffix_context::c4_refused)
+    }
 }
 
 // P5 (decision 41; `dd009-e7-scope.md`, section 17): G's live readers, one
