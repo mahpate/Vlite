@@ -341,8 +341,13 @@ then case. The Azurite case
 is one of S7's required cases (the `ha-azurite` job), and D9 checks S7 at
 the same candidate commit, so `s2-c` doesn't repeat it.
 All 130 lib cases passed on Linux with `server,ha-fault-barriers`.
+On 2026-12-05, C2b's byte-bound tests J18 to J20 joined (batch 59). The list
+now has 134 cases (lib 133, and the CLI's 1), and its SHA-256 is
+`a4ba1c59b1478f9b5961c60b5e50d3f9355381fffc8647b4bf3d8f3ca42d46f7`, which W1b
+pins from batch 61. J18 to J20 passed on Linux with
+`server,ha-fault-barriers` at `87030e65`.
 
-`lib` (`cargo test --locked --features server,ha-fault-barriers --lib`), 130:
+`lib` (`cargo test --locked --features server,ha-fault-barriers --lib`), 133:
 
 ```text
 server::writer_authority::disposable::tests::a_reservation_resamples_only_a_moved_ledger_and_at_most_four_times
@@ -447,8 +452,11 @@ server::writer_authority::image::history::tests::the_process_identity_names_this
 server::writer_authority::image::history::tests::the_reader_is_closed
 server::writer_authority::image::journal::tests::a_created_journal_reads_back_every_acknowledged_entry
 server::writer_authority::image::journal::tests::a_failed_append_changes_nothing_and_the_next_append_rotates
+server::writer_authority::image::journal::tests::a_line_is_read_up_to_its_byte_bound_and_refused_above_it
 server::writer_authority::image::journal::tests::a_reclaimed_name_reclaims_again_only_after_its_re_registration
 server::writer_authority::image::journal::tests::a_rotation_cut_after_its_summary_reads_as_that_summary
+server::writer_authority::image::journal::tests::a_segment_is_read_up_to_its_byte_bound_and_refused_above_it
+server::writer_authority::image::journal::tests::a_summary_is_read_up_to_its_byte_bound_and_refused_above_it
 server::writer_authority::image::journal::tests::a_torn_final_line_is_not_written_and_anywhere_else_is_corrupt
 server::writer_authority::image::journal::tests::a_torn_summary_is_ignored_and_a_segment_above_the_newest_summary_is_corrupt
 server::writer_authority::image::journal::tests::create_refuses_an_existing_directory
