@@ -1,7 +1,8 @@
 //! Decision 41 section 1.6: [`verify_prerequisite`] over the CI child's W1b
 //! file (made approved here) and, for a kind's entry, a complete retained
 //! W2 graph for its job: the result and its raw run, job and log captures,
-//! read through G's content-address checks.
+//! read through G's content-address checks. It also reads the harness's
+//! golden prerequisites (`prerequisite_vectors.json`) byte for byte.
 
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -19,6 +20,12 @@ use crate::server::{
 /// The CI child's W1b draft, which P5 builds in once approved.
 const POLICY: &[u8] = include_bytes!("s8-acceptor-policy.json");
 const STAMP: &str = "2026-12-04T12:00:00.0000000Z ";
+/// The harness's golden prerequisites, which `s8-d9-prerequisites.test.ps1
+/// -WriteVectors` writes and that suite pins: the D9 producer's three records
+/// for one CI run attempt at the vectors' candidate commit, in G's order,
+/// the approved fixture W1b they were produced under, and every object their
+/// W2 graphs name, as exact text.
+const VECTORS: &str = include_str!("prerequisite_vectors.json");
 
 struct World {
     objects: BTreeMap<String, Vec<u8>>,
@@ -215,6 +222,63 @@ impl World {
             &|artifact, max| self.read(artifact, max),
         )
     }
+
+    /// The golden vectors' `index`th record (G's order) under the vectors'
+    /// own W1b, at their candidate commit, with every vector object retained
+    /// by name, after `edit` changes the parsed vectors. Also returns the
+    /// record in canonical form.
+    fn golden(index: usize, edit: impl FnOnce(&mut Value)) -> (Self, String) {
+        let mut vectors: Value = serde_json::from_str(VECTORS).unwrap();
+        assert_eq!(vectors["schema"], "vlite.s8-d9-prerequisite-vectors/1");
+        edit(&mut vectors);
+        let mut binding: CampaignBinding =
+            serde_json::from_value(qualification::tests::candidate()["binding"].clone()).unwrap();
+        binding.candidate_commit = vectors["candidate_commit"].as_str().unwrap().into();
+        let policy = parse_acceptor_policy(vectors["acceptor_policy"].as_str().unwrap().as_bytes())
+            .expect("P1 parses the vectors' W1b, so its bytes are canonical");
+        let mut objects = BTreeMap::new();
+        for object in vectors["objects"].as_array().unwrap() {
+            let bytes = object["bytes"].as_str().unwrap().as_bytes().to_vec();
+            let name = format!("objects/{}", sha_hex(&bytes));
+            assert_eq!(
+                object["name"],
+                json!(name),
+                "an object is named by its bytes"
+            );
+            objects.insert(name, bytes);
+        }
+        let record = vectors["prerequisites"][index].clone();
+        let prerequisite =
+            serde_json::from_value(record.clone()).expect("G decodes the producer's record");
+        let world = Self {
+            objects,
+            reads: RefCell::default(),
+            binding,
+            policy,
+            prerequisite,
+        };
+        (world, serde_json::to_string(&record).unwrap())
+    }
+}
+
+/// The golden object named `name`, parsed.
+fn golden_object(vectors: &Value, name: &Value) -> Value {
+    let object = vectors["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|object| &object["name"] == name)
+        .unwrap();
+    serde_json::from_str(object["bytes"].as_str().unwrap()).unwrap()
+}
+
+/// Edit the JSON text at `pointer` in the golden vectors as a value, and
+/// write it back in canonical form (sorted members, no whitespace).
+fn edit_text(vectors: &mut Value, pointer: &str, edit: impl FnOnce(&mut Value)) {
+    let text = vectors.pointer_mut(pointer).unwrap();
+    let mut value: Value = serde_json::from_str(text.as_str().unwrap()).unwrap();
+    edit(&mut value);
+    *text = Value::String(serde_json::to_string(&value).unwrap());
 }
 
 #[track_caller]
@@ -436,4 +500,96 @@ fn prerequisite_a_malformed_w2_result_refuses() {
             retain(&mut world.objects, bytes, "application/json");
         refused(world.verify(), check, case);
     }
+}
+
+#[test]
+fn prerequisite_accepts_the_harness_golden_vectors_byte_for_byte() {
+    let vectors: Value = serde_json::from_str(VECTORS).unwrap();
+    assert_eq!(vectors["prerequisites"].as_array().unwrap().len(), 3);
+    for (index, kind) in [
+        PrerequisiteKind::S2C,
+        PrerequisiteKind::S3B2,
+        PrerequisiteKind::CrS41,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (world, record) = World::golden(index, |_| {});
+        assert_eq!(world.prerequisite.kind, kind, "G's order");
+        assert_eq!(world.policy.status, PolicyStatus::Approved);
+        let encoded = serde_json::to_value(&world.prerequisite)
+            .unwrap()
+            .to_string();
+        assert_eq!(encoded, record, "{kind:?}: G encodes the producer's record");
+        assert!(
+            VECTORS.contains(&encoded),
+            "{kind:?}: G's encoding is the committed record, byte for byte"
+        );
+        world
+            .verify()
+            .unwrap_or_else(|error| panic!("{kind:?}: {}", error.message));
+    }
+}
+
+#[test]
+fn prerequisite_refuses_broken_copies_of_the_golden_vectors() {
+    // Copies of s3-b2's golden record (the second) or of the vectors' W1b.
+    fn broken(edit: impl FnOnce(&mut Value)) -> Result<(), ApiError> {
+        World::golden(1, edit).0.verify()
+    }
+    refused(
+        broken(|v| v["prerequisites"][1]["protocol"] = json!("vlite.s3-b2/2")),
+        "prerequisite protocol is not the compiled one",
+        "another protocol",
+    );
+    refused(
+        broken(|v| v["prerequisites"][1]["implementation_commit"] = json!("a".repeat(40))),
+        "prerequisite S3B2 W2 result refused (DD-009 D9 v1 verify_s7: W2 identity, workflow or successful invocation differs)",
+        "another implementation commit",
+    );
+    refused(
+        broken(|v| {
+            v["prerequisites"][1]["evidence"]["semantic_digest"] =
+                json!({"protocol": "vlite.s3-b2/1", "value": "1".repeat(64)});
+        }),
+        "prerequisite evidence carries a semantic digest nothing verifies",
+        "a semantic digest",
+    );
+    refused(
+        broken(|v| {
+            let w2 = golden_object(v, &v["prerequisites"][1]["evidence"]["artifact"]["name"]);
+            v["prerequisites"][1]["evidence"]["artifact"] = w2["sources"]["run"].clone();
+        }),
+        "prerequisite W2 result names no run, job or workflow",
+        "evidence naming its W2's run object",
+    );
+    refused(
+        broken(|v| v["prerequisites"][1]["evidence"] = v["prerequisites"][0]["evidence"].clone()),
+        "prerequisite S3B2 W2 result refused (",
+        "evidence naming s2-c's W2 result",
+    );
+    refused(
+        broken(|v| edit_text(v, "/acceptor_policy", |p| p["status"] = json!("draft"))),
+        "prerequisite acceptor policy is not approved",
+        "a draft W1b",
+    );
+    refused(
+        broken(|v| {
+            edit_text(v, "/acceptor_policy", |p| {
+                p["capabilities"][1]["residuals"] = json!([]);
+            });
+        }),
+        "prerequisite policy entry does not name its accepted residuals",
+        "an s3-b2 entry without residuals",
+    );
+    refused(
+        broken(|v| {
+            edit_text(v, "/acceptor_policy", |p| {
+                p["capabilities"][1]["required_cases"] =
+                    json!([{"case": "backup::c_four", "target": "lib"}]);
+            });
+        }),
+        "prerequisite S3B2 W2 result refused (",
+        "an s3-b2 entry naming a case its W2 lacks",
+    );
 }

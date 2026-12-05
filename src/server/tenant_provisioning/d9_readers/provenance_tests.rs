@@ -167,7 +167,7 @@ fn provenance_refuses_a_name_that_is_not_the_bindings_key_under_the_operations_r
 
 #[test]
 fn provenance_an_empty_evidence_prefix_roots_the_marker_at_the_container_root() {
-    // F.5: the S8 harness's per-run evidence target has the prefix "".
+    // Readers keep accepting "" (F.5's erratum), the container's root.
     let binding = binding();
     let at_root = format!("control/v1/revoked/{}.json", stem(&binding));
     assert_eq!(revocation_marker("", &binding).unwrap(), at_root);
@@ -181,6 +181,39 @@ fn provenance_an_empty_evidence_prefix_roots_the_marker_at_the_container_root() 
         verify(&evidence),
         "acceptance is revoked",
         "a marker at the container's root",
+    );
+}
+
+#[test]
+fn provenance_the_s8_evidence_prefix_roots_the_marker_under_s8() {
+    // F.5 as amended by its erratum: the S8 harness's per-run evidence target
+    // has the prefix "s8/", since Target::validate refuses "".
+    let binding = binding();
+    let other = stem(&other_run());
+    let stem = stem(&binding);
+    let under_s8 = format!("s8/control/v1/revoked/{stem}.json");
+    assert_eq!(revocation_marker("s8/", &binding).unwrap(), under_s8);
+    let verify =
+        |evidence: &Memory| acceptance_provenance(&binding, &name(&binding), evidence, "s8/");
+    let evidence = Memory::default();
+    verify(&evidence).expect("no marker under s8/");
+    for decoy in [
+        format!("control/v1/revoked/{stem}.json"),
+        marker(&binding),
+        format!("s8/s8/control/v1/revoked/{stem}.json"),
+        format!("s8control/v1/revoked/{stem}.json"),
+        format!("S8/control/v1/revoked/{stem}.json"),
+        format!("s8/control/v1/revoked/{stem}"),
+        format!("s8/control/v1/revoked/{other}.json"),
+    ] {
+        evidence.set_raw(&decoy, b"{}");
+    }
+    verify(&evidence).expect("only a marker at exactly s8/control/v1/revoked/{h}.json revokes");
+    evidence.set_raw(&under_s8, b"{}");
+    refused(
+        verify(&evidence),
+        "acceptance is revoked",
+        "a marker under s8/",
     );
 }
 
