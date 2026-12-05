@@ -820,18 +820,6 @@ impl TrustedInvocation {
     }
 }
 
-/// A reader that has no authentic accepted input yet. G's finalized
-/// contract makes each such reader refuse explicitly.
-fn unauthentic(what: &str) -> ApiError {
-    ApiError::new(
-        StatusCode::CONFLICT,
-        "qualification_missing",
-        format!(
-            "DD-009 E7 lane I: no authentic {what} exists yet, so no invocation qualifies a suffix: the slot, the reservation and the guard stay held"
-        ),
-    )
-}
-
 /// A retained artifact that is not what its reference names.
 fn unretained(what: &str) -> ApiError {
     ApiError::new(

@@ -1529,8 +1529,8 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 /// Item 8, the G view: every reader without an authentic accepted input
 /// refuses `qualification_missing`, naming the input it lacks, so no
 /// invocation qualifies a suffix yet (G's finalized contract). Each row
-/// names its reader's own refusal (P5, section 17): an owner's stub has
-/// "no authentic" input, and a wired reader names what this fixture lacks.
+/// names its reader's own refusal (P5, section 17): every reader is wired,
+/// and names what this fixture lacks.
 /// - Lane I's `authorize` reads the candidate's retained policies first,
 ///   and this fixture retained none.
 /// - S3's provenance derives the acceptance key, and this binding is
@@ -1538,6 +1538,9 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 ///   W1b, a draft. Its WP-B1 reader finds no seed authorization.
 /// - S7's reader reads the candidate's retained W2 result, and this
 ///   fixture retained none.
+/// - S2's `runtime` reads W7, and this fixture retained none. Its capacity
+///   readers resolve the successor at `work`'s call point, and this
+///   fixture's record has no claim at its epoch.
 #[test]
 fn item8_g_refuses_every_reader_without_an_authentic_input() {
     let live = Live::new();
@@ -1568,10 +1571,18 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         .unwrap(),
     )
     .unwrap();
-    const STUB: &str = "no authentic";
+    const UNCLAIMED: &str = "D9 successor: writer epoch 1 has no claim yet (pending)";
     let rows: [(&str, Result<(), ApiError>, &str); 8] = [
-        ("runtime", invocation.runtime().map(drop), STUB),
-        ("capacity_file", invocation.capacity_file().map(drop), STUB),
+        (
+            "runtime",
+            invocation.runtime().map(drop),
+            "D9 image receipt (W7) is not retained",
+        ),
+        (
+            "capacity_file",
+            invocation.capacity_file().map(drop),
+            UNCLAIMED,
+        ),
         (
             "acceptance_provenance",
             invocation.acceptance_provenance(&binding, "acceptance", b"{}", "etag"),
@@ -1590,7 +1601,7 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         (
             "verify_capacity",
             invocation.verify_capacity(&candidate, &capacity),
-            STUB,
+            UNCLAIMED,
         ),
         (
             "verify_s7",
