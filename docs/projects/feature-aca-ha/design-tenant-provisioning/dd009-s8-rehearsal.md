@@ -34,27 +34,33 @@ group.
 
 ### The slices that land first
 
-This plan's base is `b22f9379` (`mahpate-ha-ci-wip-bhw`): HA batch 62's head plus B-HW and C1-C2, on the CI child's
-scratch line. None of B-HW is on HA yet. At this base no command line reaches Azure for `Image` or `Run`: both refuse
-(see "The go" below), and only the suites call `Invoke-VLiteS8ImagePhase`, `Invoke-VLiteS8PhaseTwo` and
-`Remove-VLiteS8Run`.
+This plan's base is `fa2dd8b9` (`mahpate-ha-ci-wip-bhw`), the CI child's scratch line. Since the first version's
+`b22f9379` it has gained:
+- the official h-wiring commits (HW4 `a679cdc9`);
+- C3 (`03e2e788`);
+- HA batch 64, merged in `845d4a4d`;
+- N5 (`5afd4622`);
+- HA batches 66-67 (`4d401639`).
 
-| Slice | What the rehearsal needs from it | At `b22f9379` |
+None of B-HW is on HA yet. At this base no command line reaches Azure for `Image` or `Run`: both refuse (see "The go"
+below), and only the suites call `Invoke-VLiteS8ImagePhase`, `Invoke-VLiteS8PhaseTwo` and `Remove-VLiteS8Run`.
+
+| Slice | What the rehearsal needs from it | At `fa2dd8b9` |
 |---|---|---|
-| B-HW, HW1 | `s8-inputs` version 7 (`logWorkspaceCustomerId`, the optional `producerPolicyApproval`), the transport's GET-only `ReadRaw`, and the Log Analytics preflight (`Test-VLiteS8LogPreflight`) inside phase 2. | On the scratch line, not on HA. Official: `6ee6681b`. |
-| B-HW, HW2 | The evidence readiness probe (`Wait-VLiteS8EvidenceReady`), the preflight's evidence, the floor after drv's grants (`Wait-VLiteS8DrvGrants`), and the `seed` and `binding` steps. | The same. Official: `022ffc59`. |
-| B-HW, HW3 | The checkpoint (`Invoke-VLiteS8Checkpoint`) and D4's stop. | The same. Official: `d1a4d724`, with h-wiring's docs in `0028a223`. |
-| B-HW, HW4 | The request steps' jobs, pre-created before the checkpoint and never started (`Invoke-VLiteS8RequestJobs`). | A WIP snapshot. Official: `a679cdc9`, being merged into the CI line, with module code identical to the snapshot's. |
+| B-HW, HW1 | `s8-inputs` version 7 (`logWorkspaceCustomerId`, the optional `producerPolicyApproval`), the transport's GET-only `ReadRaw`, and the Log Analytics preflight (`Test-VLiteS8LogPreflight`) inside phase 2. | In: official `6ee6681b`, on the scratch line, not on HA. |
+| B-HW, HW2 | The evidence readiness probe (`Wait-VLiteS8EvidenceReady`), the preflight's evidence, the floor after drv's grants (`Wait-VLiteS8DrvGrants`), and the `seed` and `binding` steps. | In: official `022ffc59`, the same. |
+| B-HW, HW3 | The checkpoint (`Invoke-VLiteS8Checkpoint`) and D4's stop. | In: official `d1a4d724`, with h-wiring's docs in `0028a223`; the same. |
+| B-HW, HW4 | The request steps' jobs, pre-created before the checkpoint and never started (`Invoke-VLiteS8RequestJobs`). | In: official `a679cdc9`, which replaced the WIP snapshot with identical module code; the same. |
 | C1, C2 | The request table frozen to the D9 addendum; W1a with drv's four secrets. | In. |
-| C3 | The foundation (`s8-foundation.ps1`): the platform check and the foundation packet. Today phase 2 has no source for the packet's `binary_sha256`, `platform` and `phase1_plan`, so it stops with `$script:VLiteS8FoundationConflict`. C3 also brings `s8-inputs` version 8, whose `image.phase1Inputs` carries phase 1's inputs into phase 2. | Not pushed. This base reads `s8-inputs` version 7. |
-| N2, N3 and the spelling fix (C3) | C4's collection and evaluation (`Invoke-VLiteS8C4Collect`, `Test-VLiteS8C4`), which ruling 10 has the rehearsal observe. N2: the originals are bound to the phase-1 baseline, so the original app isn't judged against the run's image. N3: the stage's census of jobs that must be present comes from the retained ledger, so deleted just-in-time jobs aren't required. The spelling fix: ARM's other spellings of a listed ID are respelled before the scans check it. | Met by C3, with a C4 suite case for each (ruling 15); not pushed. At this base the collection still refuses: `c4_image_drift` on the original app, whose image can't be the run's; `c4_template_drift` on a deleted job still in `Expected.jobs`; and `s8_c4_refused: path-id` (`Get-VLiteS8C4Path`) on a listed ID that `Get-VLiteS8ArmType` doesn't match case-sensitively. |
-| N5 | The `control` step (section 5). | Not at this base. |
-| N1 | The `source` stage copies C4's vectors and the D9 addendum's request vectors (`dd009-s8-c4-vectors`, `dd009-d9-v1-values-vectors.txt`). Phase 1 builds the `api` target with no build argument (`Invoke-VLiteS8ImageBuild`), so the build stage's default tests run (`VLITE_IMAGE_TESTS=1`); without the copies they can't compile (the pool's gap audit `347bd129`, N1). | Not at this base. Met by batch 64 (`6c8ca85a`): `0adffc12`, with `03ac3d60` for the measurement image. Batch 64 lands on HA, and the CI child merges HA into its line before B-HW's batch. |
-| The capacity pipeline | Phase 2 starts drv once as the capacity probe (`writer-image-probe`, on the writers' EmptyDir at `/data`), admits the capacity file through `s8-capacity.ps1`, and w0 carries `--writer-image-capacity-file` (readiness section 8, F2d rulings). | Design only. `s8-capacity.ps1` is called only by its suite, and `Invoke-VLiteS8Transport` refuses to start drv. |
-| R2 | R1's safety probes (`s8-safety-probes.ps1`, on `mahpate-ha-ci-wip-rehearsal-r1` at `bbcd424c`), rebased onto B-HW and wired to the transport, `-Mode Rehearsal` and `-Mode Plan`, plus the ruled command-line work listed below this table. | Not written; the CI child's. Cleanup and phase 1's postflight are split off to S3 (section 8). |
-| The evidence exporter | It exports `s8-evidence` (its objects, and a manifest with its SHA-256) to the evidence directory. Cleanup requires that export (`evidenceExported`, `evidenceManifestSha256`) and then deletes the container and the account. It is a new file with its own suite, and R2 calls it before cleanup (ruling 4). | Not written; the CI child's, possibly through the pool. |
+| C3 | The foundation (`s8-foundation.ps1`): the platform check and the foundation packet, with `s8-inputs` version 8, whose `image.phase1Inputs` carries phase 1's inputs into phase 2, the packet's source for `phase1_plan`. | In: `03e2e788`. Phase 2 reads version 8. C3 runs the platform check in a rehearsal too, after the checkpoint and before D4's stop; see the capacity pipeline's row. |
+| N2, N3 and the spelling fix (C3) | C4's collection and evaluation (`Invoke-VLiteS8C4Collect`, `Test-VLiteS8C4`), which ruling 10 has the rehearsal observe. N2: the originals are bound to the phase-1 baseline, so the original app isn't judged against the run's image. N3: the stage's census of jobs that must be present comes from the retained ledger, so deleted just-in-time jobs aren't required. The spelling fix: ARM's other spellings of a listed ID are respelled before the scans check it. | Met by C3 (`03e2e788`), with a C4 suite case for each (ruling 15): `ConvertTo-VLiteS8C4Spelling` (`s8-c4-evidence.ps1`); the originals' `Expected.originalTemplates` from `Get-VLiteS8FoundationOriginalTemplates`, through `New-VLiteS8FoundationExpected` (`s8-foundation.ps1`); and the stage's census from the retained ledger (`s8-c4-evidence.ps1`). |
+| N5 | The `control` step (section 5). | In: `5afd4622`. Its stop is `$script:VLiteS8ControlStop`. |
+| N1 | The `source` stage copies C4's vectors and the D9 addendum's request vectors (`dd009-s8-c4-vectors`, `dd009-d9-v1-values-vectors.txt`). Phase 1 builds the `api` target with no build argument (`Invoke-VLiteS8ImageBuild`), so the build stage's default tests run (`VLITE_IMAGE_TESTS=1`); without the copies they can't compile (the pool's gap audit `347bd129`, N1). | Met by batch 64 (`6c8ca85a`): `0adffc12`, with `03ac3d60` for the measurement image, merged into the CI line in `845d4a4d`. |
+| The capacity pipeline | Phase 2 starts drv once as the capacity probe (`writer-image-probe`, on the writers' EmptyDir at `/data`), admits the capacity file through `s8-capacity.ps1`, and w0 carries `--writer-image-capacity-file` (readiness section 8, F2d rulings). Since C3 the planned stop needs it too: C3's platform check (`Get-VLiteS8FoundationPlatform`) reads the admitted file's platform in a rehearsal as well. | **Not wired at this base, and since C3 it blocks the planned stop.** `s8-capacity.ps1` is dot-sourced, but nothing in phase 2 calls it. The transport starts only a driver step's job, never drv. Nothing fills the result's `writerImageCapacity`; only the suite injects it, as C3's interim. So at this base a rehearsal's phase 2 stops right after the checkpoint with `$script:VLiteS8CapacityMissing`. That is an unplanned stop, before D4's planned one, so no safety probe runs. S2's `mahpate-ha-s2-capacity` (`6895ba6e`, over this base) ports the CI child's `600d8e6d` as `113451db`: phase 2's probe fills `writerImageCapacity`, which retires C3's interim. The rehearsal waits for it in the CI line. |
+| R2 | R1's safety probes (`s8-safety-probes.ps1`, on `mahpate-ha-ci-wip-rehearsal-r1` at `bbcd424c`), rebased onto B-HW and wired to the transport, `-Mode Rehearsal` and `-Mode Plan`, plus the ruled command-line work listed below this table. | Not at this base; the CI child's. R2a, `-Mode Rehearsal` (`s8-rehearsal.ps1`), is in progress. R2b, the safety probes' wiring, is pool plan `c24550c4`. Cleanup and phase 1's postflight are S3's `s8-cleanup.ps1` (section 8). |
+| The evidence exporter | It exports `s8-evidence` (its objects, and a manifest with its SHA-256) to the evidence directory. Cleanup requires that export (`evidenceExported`, `evidenceManifestSha256`) and then deletes the container and the account. It is a new file with its own suite, and R2 calls it before cleanup (ruling 4). | `Export-VLiteS8Evidence` (`d59fedab`), not at this base; the CI child is integrating it. |
 | B-POLICY | For the foundation only: an approved W1a and its `producerPolicyApproval`. Without them the rehearsal stops at the checkpoint. | W1a's `drv` conformed (`eabbccf2`); no approval. |
-| The step pools | The coordinator's ruling: each post-checkpoint step's pool is its planned uses plus one spare, at most 10. A spare is pre-created, is never started unless a request is refused or lost, and stays in C4's census. This plan reads the pools from HW4's table (`$script:VLiteS8RequestSteps`) and never restates them. | Applied to HW4's table after C3. |
+| The step pools | The coordinator's ruling: each post-checkpoint step's pool is its planned uses plus one spare, at most 10. A spare is pre-created, is never started unless a request is refused or lost, and stays in C4's census. This plan reads the pools from HW4's table (`$script:VLiteS8RequestSteps`) and never restates them. | HW4's table at this base: `d9` 2, `xfer` 3, `work` 3, `stage` 3 and `suffix` 3. |
 
 The rulings (section 8) also add command-line work that no mode has today. It is R2's, apart from the cleanup split
 (section 8):
@@ -65,12 +71,18 @@ The rulings (section 8) also add command-line work that no mode has today. It is
 - one `-Mode Cleanup` that settles from whichever ledger exists, phase 1's or phase 2's, running
   `Resolve-VLiteS8Operation` for `Unknown` and `Dispatched` records; and a phase-1-only `Postflight` against the receipt
   and the baseline. Every stop has a command-line path to cleanup and postflight, and nothing is dot-sourced
-  (ruling 5). S3 writes both in a new `s8-cleanup.ps1`, and the CI child wires `-Mode Cleanup` into
-  `qualify-disposable-writer.ps1`;
+  (ruling 5). S3's `s8-cleanup.ps1` holds the core (`Invoke-VLiteS8Cleanup`, `Test-VLiteS8EvidenceExportRequired`,
+  `Test-VLiteS8ImagePostflight`; its interface is in `dd009-s8-cleanup.md`). The CI child wires `-Mode Cleanup` and
+  phase 1's `-Mode Postflight` into `qualify-disposable-writer.ps1`, and R2a calls the core in process;
 - phase 2's result, written create-only to the evidence directory, with its SHA-256 printed (ruling 7). Today
   `Invoke-VLiteS8PhaseTwo` keeps it in memory only;
-- C4's GET-only collection just before the planned stop, with or without an approval (ruling 10);
-- a check of elapsed time against `limits.activeSeconds` before each new step (ruling 12);
+- C4's GET-only collection, with or without an approval (ruling 10). Without one, R2a's `-Mode Rehearsal` runs it after
+  D4's checkpoint stop, through `New-VLiteS8FoundationExpected`, `Invoke-VLiteS8C4Collect` and `Test-VLiteS8C4`, not
+  inside `Invoke-VLiteS8PhaseTwo`. A refusal or a finding there makes the stop unplanned;
+- a check of elapsed time against `limits.activeSeconds` at each phase-2 step boundary, through a new `-StepGate` hook.
+  The active window opens at phase 1's baseline capture (`capturedAtUtc`) (ruling 12);
+- the help capture (ruling 9): `Invoke-VLiteS8ImageHelp` (`s8-image-help.ps1`), which `Invoke-VLiteS8ImagePhase` calls
+  after the receipt, against the receipt's digest. `-Mode Image` takes `-Receipt` and `-HelpOut` paths;
 - a success line for phase 1, which prints nothing of its own today.
 
 **The image.** Phase 1 builds the candidate commit, and the harness runs only from a clean checkout at that commit
@@ -124,7 +136,7 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
 | `s8-image-inputs` version 1 | Exactly `schema`, `version`, `createdAt`, `runId`, `candidateSha`, `harnessSha` and `infrastructure` (`Test-VLiteS8ImageInputs`). `createdAt` is at most one hour old and at most five minutes ahead. `runId` is 12 lowercase hex. `infrastructure` is the pins. | The operator, within the hour before phase 1. |
 | Phase 1's output paths | The ledger, the baseline and the receipt. Each is outside the checkout and must not exist yet (`Assert-VLiteS8ExternalPath`). | The operator. |
 | Tool mode's build | `-Mode Tool` builds `vlite-server` offline from a clean, detached worktree of `candidateSha`. It writes `vlite-server-build-<candidateSha>\` (the binary and `build.json`, `vlite.s8-tool-build/3`) beside the manifest, and prints `tools=`, which becomes `s8-inputs.tools` (`Assert-VLiteS8ToolBuild`). Phase 2 runs that binary locally for `gateway-keygen` before any Azure call. Postflight re-hashes the manifest's records, so it stays until then. | The operator, before phase 2, with the run's `runId`. |
-| `s8-inputs` version 8 | Version 8 (C3's), with `image.phase1Inputs`. This base reads version 7 (`Test-VLiteS8Inputs`, members `$script:VLiteS8InputFields`). `createdAt` is at most one hour old, so the document is finished right before phase 2. | The operator, after phase 1. |
+| `s8-inputs` version 8 | Version 8 (C3's), with `image.phase1Inputs`, which this base reads (`Test-VLiteS8Inputs`, members `$script:VLiteS8InputFields`). `createdAt` is at most one hour old, so the document is finished right before phase 2. | The operator, after phase 1. |
 | `runActor` | `{objectId, principalType}` of the identity that runs phase 2 (`Assert-VLiteS8RunActor`): the user's Azure CLI login on this machine, `principalType` `User` (ruling 14). Phase 2's ARM token must carry that `oid` (`$script:VLiteS8ActorProbe`), and the run's grant on `s8-evidence` names it. Nothing derives it. | The operator, from the login. Its object ID stays in the run's private folder, never in the repo. |
 | `logWorkspaceCustomerId` | The original workspace's `properties.customerId`, as lowercase. The preflight's third read checks it. | The operator. Never in the repo. |
 | `image` | `reference` (the receipt's digest), `platform` (`linux/amd64`), `receipt` (the receipt's record) and, from version 8, `phase1Inputs`. | From phase 1. |
@@ -139,6 +151,27 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
 | Phase 2's ledger path | Outside the checkout, and not existing yet: phase 2 never replaces a ledger. | The operator. |
 | The evidence directory | The run's private folder (section 7). | The operator. |
 
+**The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
+scenario"). A rehearsal's inputs must stay within the constants the rows assume:
+- **The constants** (`s8-scenarios.ps1`): the active window W = 28800 s (protocol section 9's 8 h cap), the shortest
+  snapshot interval P_s = 3600 s (`interval_secs`), and the shortest checkpoint interval P_c = 300 s
+  (`archive.interval_secs`).
+- **The checks.** S2's `mahpate-ha-s2-capacity` (`6895ba6e`) adds them to `-Mode ValidateInputs`, before any Azure
+  call. They are not at this base:
+  - `limits.activeSeconds` is at most 28800;
+  - `interval_secs` is at least 3600;
+  - `archive.interval_secs` is at least 300. An absent interval counts as the product's default.
+
+  The record must budget every w0 row, and generation re-checks it.
+- **The rows** (S, snapshots, checkpoints, failed appends):
+  - S8-01, -02, -03, -04 and -14 are (1, 9, 96, 0): one attempt per w0 volume, with snapshots = 1 + W/P_s and
+    checkpoints = W/P_c. 31(c) reclaims each superseded spool.
+  - The two S8-03 refusal rows are (0, 0, 0, 0): they refuse in `prepare_image` before any attempt.
+- **J** = 250,413,056 B (N = 237, k = 16, 14 rotations). With the fixture record, S8-01 binds at 791,478,272 B, against
+  C = 1 GiB.
+- **Recompute rule.** If W, P_s or P_c changes, or a row plans failed or unknown snapshots or failed appends, the rows,
+  J and the binding row are recomputed. The scenario suite pins all of them, so it fails until they are.
+
 **The baseline.** Phase 1 captures it, from one inventory before its ACR create (`Save-VLiteS8Baseline`,
 `vlite.s8-baseline/1`). Its `safety.originalApp` holds the original app's `template` and `configuration` as projection
 hashes from the app's exact GET. Phase 2 and postflight accept only the baseline the receipt binds
@@ -150,8 +183,9 @@ token's `oid`; phase 1 checks no identity, so a different login there would show
 ## 3. The sequence
 
 Steps 1 to 3 are offline, and step 5 makes one Azure call, the help capture. `-Mode Image` exists today but refuses
-until the go, and `-Mode Postflight` works today. `-Mode Rehearsal`, `-Mode Cleanup` and the phase-1-only postflight
-are R2's to add (section 1). Each step says what it prints and what it retains.
+until the go, and `-Mode Postflight` works today. `-Mode Rehearsal` is R2's to add. `-Mode Cleanup` and the
+phase-1-only postflight are the CI child's wiring of S3's core (section 1). Each step says what it prints and what it
+retains.
 
 1. **Check the checkout.** A clean worktree at the candidate commit (`git status`, `git rev-parse HEAD`). The harness
    refuses a dirty checkout, untracked files included, or a HEAD other than `candidateSha`.
@@ -179,7 +213,9 @@ are R2's to add (section 1). Each step says what it prints and what it retains.
 5. **Capture the help, then finish `s8-inputs`.**
    - Capture `configurations.localImageHelp` from the built image: `az acr run --subscription <pinned>` against the
      receipt's digest, never the tag, running `--help` on the image's entrypoint. Read its output with
-     `az acr task logs`. No local Docker is used (ruling 9).
+     `az acr task logs`. No local Docker is used (ruling 9). The CI child's `Invoke-VLiteS8ImageHelp`
+     (`s8-image-help.ps1`, not at this base) does it inside `Invoke-VLiteS8ImagePhase`, after the receipt, and
+     `-Mode Image` writes it to its `-HelpOut` path beside the `-Receipt` path.
    - Fill `image` from phase 1: `reference` and `receipt` from the receipt, and, in version 8, `phase1Inputs`. Then
      write a fresh `createdAt`.
    - `-Mode ValidateInputs` prints `S8_INPUTS_VALID`.
@@ -188,9 +224,10 @@ are R2's to add (section 1). Each step says what it prints and what it retains.
      the rehearsal never runs), then cleanup's and postflight's. The plan holds `runActor` and
      `logWorkspaceCustomerId`, so its output goes to the evidence directory only.
 6. **Phase 2, to its planned stop.** `-Mode Rehearsal -Manifest <inputs>\s8-inputs.json -AttestExclusiveResourceGroup`.
-   It refuses without the attestation, and until the go's commit unlocks it (rulings 1, 2 and 6). Before each new step
-   it checks the elapsed time against `limits.activeSeconds` (ruling 12). `Invoke-VLiteS8PhaseTwo` prints nothing; it
-   fills its result as it goes. In order, with each pending slice named at the step it adds:
+   It refuses without the attestation, and until the go's commit unlocks it (rulings 1, 2 and 6). At each step boundary
+   R2's `-StepGate` hook checks the time since phase 1's baseline capture (`capturedAtUtc`) against
+   `limits.activeSeconds` (ruling 12). `Invoke-VLiteS8PhaseTwo` prints nothing; it fills its result as it goes. In
+   order, with each pending slice named at the step it adds:
    1. the inputs and the policy gate, the plan, the ledger path (it must not exist), and `gateway-keygen`, locally
       (`Invoke-VLiteS8GatewayKeygen`);
    2. the start check (`Start-VLiteS8PhaseTwo`): one inventory equals the baseline plus exactly the tagged run ACR;
@@ -209,10 +246,14 @@ are R2's to add (section 1). Each step says what it prints and what it retains.
       through Log Analytics. Each step's job is created, started once, read to its end and deleted;
    10. the request jobs (`Invoke-VLiteS8RequestJobs`): one per planned (step, n) in HW4's table, never started;
    11. the checkpoint (`Invoke-VLiteS8Checkpoint`): the identities' fresh GETs, the seed objects, the ledger's bytes,
-       and the policy document when there is an approval. C3's platform check runs here;
+       and the policy document when there is an approval. Then C3's platform check (`Get-VLiteS8FoundationPlatform`),
+       in a rehearsal too, over the admitted capacity file. Without the capacity pipeline it stops here with
+       `$script:VLiteS8CapacityMissing`, an unplanned stop (section 1). Without an approval, D4's planned stop
+       (`$script:VLiteS8NoPolicyCheckpoint`) follows;
    12. C4's GET-only collection (`Invoke-VLiteS8C4Collect`) and its evaluation (`Test-VLiteS8C4`), with or without an
-       approval, so that rows (c) and (d) are observed (ruling 10). With an approval and C3, the foundation packet is
-       made from them. A refusal or a finding here is an unplanned stop; otherwise the planned stop follows.
+       approval, so that rows (c) and (d) are observed (ruling 10). Without an approval, R2a runs them after D4's stop,
+       over `New-VLiteS8FoundationExpected`, outside `Invoke-VLiteS8PhaseTwo`. With one, C3's foundation packet is made
+       from them. A refusal or a finding here is an unplanned stop; otherwise the planned stop stands.
 
    It writes its result create-only to the evidence directory and prints the result's SHA-256 (ruling 7). It retains
    phase 2's ledger. Under `s8/objects/` in `s8-evidence` it retains the preflight's objects, the binding read's query
@@ -227,18 +268,23 @@ are R2's to add (section 1). Each step says what it prints and what it retains.
    - A probe whose PUT changed its target (`not honoured with effect`) writes its record first, then stops with
      `s8_probe_stop`. That stop still goes on to step 8.
 8. **Export, then clean up.** `Rehearsal` does both after its probes, or straight after an unplanned stop (rulings 2
-   and 3). `-Mode Cleanup` does the same when `Rehearsal` can't finish, and after a phase-1-only stop. It settles from
-   whichever ledger exists, phase 1's or phase 2's, and runs `Resolve-VLiteS8Operation` for `Unknown` and `Dispatched`
-   records (ruling 5).
-   - The export comes first: the CI child's exporter copies `s8-evidence` to the evidence directory, with a manifest
-     and its SHA-256 (ruling 4). Cleanup refuses without `evidenceExported` and `evidenceManifestSha256`, and it deletes
-     the container and the account.
-   - Then `Remove-VLiteS8Run`, over a fresh read of the ledger. Its other preconditions are
-     `processesStopped`, `handlesClosed`, `pinsSettled` and `operationsSettled`, bound to the plan, and every ledger
-     record `Confirmed` or `Absent`, none foreign. First the originals must still match the baseline
-     (`Assert-VLiteS8BaselineUnchanged`). Then it deletes by rank (`Get-VLiteS8CleanupRank`): grants, jobs, apps,
-     identities, containers, the registry and the account. Each delete is by exact ID, after its dependents read
-     absent.
+   and 3). `-Mode Cleanup` does the same when `Rehearsal` can't finish, and after a phase-1-only stop. Both call S3's
+   `Invoke-VLiteS8Cleanup` over the files, which settles from whichever ledger exists, phase 1's or phase 2's, and runs
+   `Resolve-VLiteS8Operation` for `Unknown` and `Dispatched` records (ruling 5; `dd009-s8-cleanup.md`).
+   - The export comes first, exactly when `Test-VLiteS8EvidenceExportRequired` holds over the run folder: once the run
+     actor's grant on `s8-evidence` read back proved. The CI child's exporter (`Export-VLiteS8Evidence`) copies
+     `s8-evidence` into `export-<k>` in the run folder, with a manifest and its SHA-256 (ruling 4), and cleanup checks
+     that export as a whole. Otherwise nothing could have written the container, and cleanup keeps a create-only local
+     export of the ledger, baseline and receipt instead. Either one stands for `evidenceExported` and
+     `evidenceManifestSha256`. Cleanup deletes the container and the account.
+   - `processesStopped` and `handlesClosed` are the caller's observations. R2a gives them only once every recorded
+     execution has ended; otherwise cleanup refuses, and the operator settles the run with `-Mode Cleanup`.
+     `pinsSettled` is derived: the plan has no reader (decision 32).
+   - Then `Remove-VLiteS8Run`, over a fresh read of the ledger, with `operationsSettled` from the resolved ledger: every
+     record `Confirmed` or `Absent`, none foreign, all bound to the plan. First the originals must still match the
+     baseline (`Assert-VLiteS8BaselineUnchanged`). Then it deletes by rank (`Get-VLiteS8CleanupRank`): grants, jobs (a
+     step job a stop left mid-step, N5's included), apps, identities, containers, the registry and the account. Each
+     delete is by exact ID, after its dependents read absent.
 9. **Postflight**, in its own mode. After phase 2's cleanup: `-Mode Postflight -Manifest <inputs>\s8-inputs.json
    -Ledger <phase-2 ledger> -Baseline <phase-1 baseline>`. It prints `S8_POSTFLIGHT_CLEAN`, `qualification=INCOMPLETE`,
    `azureCalls=<n>`, `reasons=[]` and `postflight={"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}`. It
@@ -262,7 +308,7 @@ changed.
 | (d) ARM's spelling of listed IDs | The same collection: the list responses' IDs. | Lists may spell `resourcegroups` and lower-case provider namespaces. The inventory's prefix checks ignore case (`Get-VLiteS8ArmInventory`). C3's spelling fix respells each listed ID before C4's per-ID scans check it. | Record the spellings seen as patterns, never as IDs. `s8_c4_refused: path-id` means the candidate lacks the spelling fix. Either way the stop is unplanned: flag. |
 | (e) Log Analytics | The preflight's record; the binding read's `attempts`, `delaySeconds` and `maxDelaySeconds`. | The preflight passes. The binding's lines are `Found` within the read's 60 GETs, 15 s apart; the coordinator's earlier probe saw rows after 296 s. | The preflight refuses before any write (`$script:VLiteS8LogAccessRefusal`); a `Pending` read stops before the checkpoint (`$script:VLiteS8BindingPending`). Record the delays either way, and flag. |
 | (f) The core quota | `Test-VLiteS8EnvironmentCapacity`: `quota`, `limit`, `currentValue` and `demand` (`Get-VLiteS8CapacityDemand`). | `limit - currentValue >= demand` for `ManagedEnvironmentConsumptionCores`. | Phase 2 does not start. Flag. Never raise the quota or shrink the demand inside the run. |
-| (g) Duration and cost | Each ledger operation's `startedAtUtc` and `endedAtUtc`; the baseline's `capturedAtUtc`; the receipt's `builtAt`; the drv-grant and readiness waits; each phase's wall-clock start and end; the subscription's cost records once billing catches up. The harness keeps no execution start and end times, so record them from each execution's readback. | Within protocol section 9's caps (ruling 12): `limits.activeSeconds` 28800 (8 hours), `limits.cleanupSeconds` 7200 (2 hours) and `limits.costUsd` 50. R2 checks the elapsed time against `activeSeconds` before each new step; the operator watches the cost. | A breach stops new work and keeps cleanup's allowance. Flag. |
+| (g) Duration and cost | Each ledger operation's `startedAtUtc` and `endedAtUtc`; the baseline's `capturedAtUtc`; the receipt's `builtAt`; the drv-grant and readiness waits; each phase's wall-clock start and end; the subscription's cost records once billing catches up. The harness keeps no execution start and end times, so record them from each execution's readback. | Within protocol section 9's caps (ruling 12): `limits.activeSeconds` 28800 (8 hours), `limits.cleanupSeconds` 7200 (2 hours) and `limits.costUsd` 50. R2's `-StepGate` checks the time since phase 1's `capturedAtUtc` against `activeSeconds` at each step boundary; the operator watches the cost. | A breach stops new work and keeps cleanup's allowance. Flag. |
 | (h) The foundation | C3's packet: its `result` (`CANDIDATE`, `REFUSED` or `INCOMPLETE`), its finding codes, and the number of rows in the protected `bypass.json`. | `CANDIDATE`, with no finding. | `REFUSED` or `INCOMPLETE`: stop, and record the codes. The bypass rows' principals stay in `bypass.json`, outside the repo; only the count is reported. `Format-VLiteS8C4Summary` prints `bypass_nonempty`, not a count. |
 | (i) The log channel's assumed facts | `s8-log-channel.ps1`'s ASSUMED constants, which readiness section 4 lists for the first rehearsal to confirm: the execution suffix's grammar, the replica names, the GET URL's bound, `take 0` listing the columns, ingestion within the read's bound, a whole line of at most 16384 printable ASCII characters, and 300 s of clock skew. | Each holds. | Record which doesn't, and flag. |
 | (j) The safety table | The probe records and the ledgers, through `ConvertTo-VLiteS8SafetyTableRows`. | Each probe ends `honoured`, `not honoured` or `inconclusive`. | `not honoured with effect`: `s8_probe_stop`, then cleanup and postflight. Flag. |
@@ -295,10 +341,11 @@ N5 is the `control` step. It is not `dd009-seed-publish.md`'s N5, which is autho
   actor is not the plan's runActor"), the preflight (`$script:VLiteS8LogAccessRefusal`), the quota (each refusal
   ends "phase 2 does not start"), a create that isn't `Confirmed`, a job create Failed three times,
   `$script:VLiteS8EvidenceNotReady`, `$script:VLiteS8PreflightEvidenceRefusal`, `$script:VLiteS8SeedStop`,
-  `$script:VLiteS8BindingStop`, `$script:VLiteS8BindingPending`, the checkpoint's (`$script:VLiteS8RequestJobsMissing`,
-  `$script:VLiteS8IncarnationRefusal`, `s8_evidence_refused: <rule>`), the capacity admission's
-  (`s8_capacity_refused: <rule>`), C3's platform check and packet, C4's collection (`s8_c4_refused: <rule>`, or a
-  finding), and the elapsed-time check (ruling 12). The ledger
+  `$script:VLiteS8BindingStop`, `$script:VLiteS8BindingPending`, N5's `$script:VLiteS8ControlStop`, the checkpoint's
+  (`$script:VLiteS8RequestJobsMissing`, `$script:VLiteS8IncarnationRefusal`, `s8_evidence_refused: <rule>`), the
+  capacity admission's (`s8_capacity_refused: <rule>`), C3's platform check (`$script:VLiteS8CapacityMissing`,
+  `$script:VLiteS8PlatformRefusal`, `$script:VLiteS8OverlayRefusal`, `$script:VLiteS8PlatformBinaryRefusal`) and
+  packet, C4's collection (`s8_c4_refused: <rule>`, or a finding), and the elapsed-time check (ruling 12). The ledger
   gets no stop record; the stop is the thrown message, so the runner keeps it in the evidence directory.
 - **Stops that leave something by design.** An `Unknown` create is never retried. A driver job judged foreign is not
   deleted. A job whose readback differs from its admitted body is left for cleanup. Cleanup and a person settle each.
@@ -311,12 +358,17 @@ N5 is the `control` step. It is not `dd009-seed-publish.md`'s N5, which is autho
 - **An interrupted run.** Phase 2 is not restarted. `-Mode Cleanup` settles it from the ledger that exists (ruling 5):
   1. it re-reads the ledger (`Read-VLiteS8Ledger`). A torn last line refuses ("ledger ends with a torn record;
      reconcile it by hand"), and a person reconciles it;
-  2. it settles each `Unknown` or `Dispatched` create with `Resolve-VLiteS8Operation`;
+  2. it settles each `Unknown` or `Dispatched` create with `Resolve-VLiteS8Operation`. One that reads absent settles
+     only when no PUT left the process, or on the operator's `-AttestAbsent <op>` once ARM's activity log shows no
+     create of it took effect: neither a bare 404 nor a failed or unanswered operation can exclude a delayed create
+     (`dd009-s8-cleanup.md`);
   3. it cleans up with a fresh transport and a new ledger writer. An interrupted delete settles through its saved
      operation and an exact GET (`Confirm-VLiteS8Deletion`, `Resolve-VLiteS8Operation -ForDeleteReconciliation`).
      Its refusals stop for a person: "ARM delete operation Failed and the resource is absent: ambiguous; refusing",
      "delete acceptance not durably recorded; bare 404 cannot settle an unknown operation", and "interrupted
-     failed-job deletion is still present; no delete replay or re-create; reconcile by hand".
+     failed-job deletion is still present; no delete replay or re-create; reconcile by hand";
+  4. it reads every `Absent` record again, and one that reads present refuses (`<op> was settled Absent but reads
+     present`), so a create that appeared after its settlement never passes as done.
 
   Postflight follows.
 - **A cost or time breach** stops new work and keeps cleanup's allowance (ruling 12; protocol section 9).
@@ -395,8 +447,13 @@ audit (`347bd129`). The coordinator ruled on each; the CI child builds them into
     directory only. Azure is used only in the pinned subscription and `vlite-ha-test-20261126`.
 15. **N2, N3 and the spelling fix.** C3 carries them, with a C4 suite case for each. They land before the rehearsal,
     and the candidate carries them. Recording a refusal by C4's collection and pressing on is not allowed: no probe
-    runs on a group C4 hasn't passed. N1 lands on HA with batch 64, and the CI child merges HA into its line.
+    runs on a group C4 hasn't passed. N1 lands on HA with batch 64, and the CI child merges HA into its line. Both are
+    met at this base: N2, N3 and the spelling fix by C3 (`03e2e788`), N1 by batch 64 (`845d4a4d`).
 
-The CI child has split R2. Cleanup and phase 1's postflight come to S3 after P5, as new files (`s8-cleanup.ps1`, its
-suite and `dd009-s8-cleanup.md`). The CI child keeps `qualify-disposable-writer.ps1`, wires `-Mode Cleanup` itself, and
-keeps the exporter (ruling 4).
+The CI child has split R2. Cleanup and phase 1's postflight came to S3 after P5, as new files (`s8-cleanup.ps1`, its
+suite and `dd009-s8-cleanup.md`): `be3f48c2` over this base, merged over `db724a5e` as `9248f4ea` on
+`mahpate-ha-s3-cleanup`. It carries the fix for the live-safety review's MEDIUM finding (pool plan `166cd8f9`, report
+`b4852094`): an absent `Dispatched` or `Unknown` create settles only on `-AttestAbsent`, and every `Absent` record is
+read again after the deletes. Their core is what the command line and R2a call: `Invoke-VLiteS8Cleanup`,
+`Test-VLiteS8EvidenceExportRequired` and `Test-VLiteS8ImagePostflight`. The CI child keeps
+`qualify-disposable-writer.ps1`, wires `-Mode Cleanup` itself, and keeps the exporter (ruling 4).
