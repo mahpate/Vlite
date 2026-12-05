@@ -1079,6 +1079,129 @@ Case 'table: refuses a ledger record or probe record that is not one' {
     Refuses { ConvertTo-VLiteS8SafetyTableRows $null $probes } 'records' 'two probes of one type and kind'
 }
 
+Case 'R2b seams preserve requests and exact answers' {
+    $calls = [Collections.Generic.List[object]]::new()
+    $saved = [Collections.Generic.List[object]]::new()
+    $bytes = New-Bytes (' {"error":{"code":"PreconditionFailed"}}' + "`n")
+    $transport = {
+        param($Request)
+        $calls.Add($Request)
+        if ($Request.action -ceq 'ProbeList') { return @{ name = 'one' }, @{ name = 'two' } }
+        return @{ status = 412; bytes = $bytes; errorCode = 'PreconditionFailed'; headers = @{} }
+    }.GetNewClosure()
+    $persist = { param($Record) $saved.Add($Record); 'ignored output' }.GetNewClosure()
+    $seams = New-VLiteS8SafetyProbeSeams -Transport $transport -Persist $persist
+    $path = Get-VLiteS8ArmExactPath $script:TargetIds[0]
+    $answer = & $seams.ArmGet $path
+    Assert ([object]::ReferenceEquals($answer.bytes, $bytes)) 'GET octets changed'
+    Assert ($calls[0].action -ceq 'ReadRaw' -and $calls[0].method -ceq 'GET' -and $calls[0].path -ceq $path) 'GET request changed'
+    $items = @(& $seams.ArmList 'fixture-list')
+    Assert ($items.Count -eq 2 -and $items[1].name -ceq 'two') 'list shape changed'
+    Assert ($calls[1].action -ceq 'ProbeList' -and $calls[1].method -ceq 'GET' -and $calls[1].path -ceq 'fixture-list') 'list request changed'
+    foreach ($kind in 'IfNoneMatch', 'IfMatch') {
+        $header = $script:VLiteS8SafetyProbeHeaders[$kind]
+        $answer = & $seams.ArmProbePut $script:TargetIds[0] $header[0] $header[1] $bytes
+        $call = $calls[$calls.Count - 1]
+        Assert ($call.action -ceq 'ProbePut' -and $call.method -ceq 'PUT' -and $call.id -ceq $script:TargetIds[0]) 'PUT request changed'
+        Assert ($call.headerName -ceq $header[0] -and $call.headerValue -ceq $header[1]) 'conditional header changed'
+        Assert ([object]::ReferenceEquals($call.bodyBytes, $bytes)) 'PUT body octets changed'
+        Assert ($answer.status -eq 412 -and $answer.errorCode -ceq 'PreconditionFailed' -and [object]::ReferenceEquals($answer.bytes, $bytes)) 'PUT answer changed'
+    }
+    foreach ($call in $calls) {
+        Assert ($call.subscriptionId -ceq $script:VLiteS8Subscription -and $call.resourceGroup -ceq $script:VLiteS8Group) 'request pins missing'
+    }
+    $record = @{ fixture = 'one' }
+    Assert (@(& $seams.Persist $record).Count -eq 0) 'Persist leaked output'
+    Assert ($saved.Count -eq 1 -and [object]::ReferenceEquals($saved[0], $record)) 'Persist record changed'
+    Refuses { New-VLiteS8SafetyProbeSeams -Persist $persist } 'seams' 'missing transport'
+    Refuses { New-VLiteS8SafetyProbeSeams -Transport $transport } 'seams' 'missing Persist'
+}
+Case 'R2b runner orders every target and both kinds' {
+    $fake = New-Fake $script:Ledger
+    $records = @(foreach ($record in (Invoke-VLiteS8SafetyProbes -Plan $script:Plan -Ledger $script:Ledger -Seams $fake.Seams)) { $record })
+    Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14) 'runner did not run exactly fourteen probes'
+    for ($i = 0; $i -lt 14; $i++) {
+        Assert ($records[$i].id -ceq $script:TargetIds[[int][Math]::Floor($i / 2)]) 'target order changed'
+        $kind = @('IfNoneMatch', 'IfMatch')[$i % 2]
+        Assert ($records[$i].kind -ceq $kind -and $fake.Persisted[$i].kind -ceq $kind) 'kind/persistence order changed'
+        Assert ($records[$i].beforeSha256 -ceq $fake.Persisted[$i].beforeSha256) 'runner returned a different record'
+    }
+}
+Case 'R2b runner stops after persisted effect' {
+    $fake = New-Fake $script:Ledger
+    $fake.EffectAlways = $true
+    $fake.Effect = { param($Item, $Fake) $Item.doc['tags']['fixture-effect'] = 'changed' }
+    $message = Get-Message { Invoke-VLiteS8SafetyProbes -Plan $script:Plan -Ledger $script:Ledger -Seams $fake.Seams }
+    Assert ($message -ceq $script:Stop) 'runner lost stop'
+    Assert ($fake.Persisted.Count -eq 1 -and $fake.Persisted[0].outcome -ceq 'not honoured with effect') 'stopping record not persisted'
+    Assert (@($fake.Calls | Where-Object { $_.seam -ceq 'ArmProbePut' }).Count -eq 1) 'later probe ran after stop'
+}
+Case 'R2b runner propagates readback and persistence refusals' {
+    $fake = New-Fake $script:Ledger
+    $fake.GetAnswers[1] = 's8_probe_refused: fixture'
+    Refuses { Invoke-VLiteS8SafetyProbes -Plan $script:Plan -Ledger $script:Ledger -Seams $fake.Seams } 'readback' 'runner readback refusal'
+    Assert ($fake.Persisted.Count -eq 0 -and @($fake.Calls | Where-Object { $_.seam -ceq 'ArmProbePut' }).Count -eq 0) 'refused pre-read sent a probe'
+    $fake = New-Fake $script:Ledger
+    $persist = $fake.Seams.Persist
+    $fake.Seams.Persist = { param($Record) $null = & $persist $Record; throw 's8_probe_refused: persist' }.GetNewClosure()
+    Refuses { Invoke-VLiteS8SafetyProbes -Plan $script:Plan -Ledger $script:Ledger -Seams $fake.Seams } 'persist' 'runner Persist refusal'
+    Assert ($fake.Persisted.Count -eq 1 -and @($fake.Calls | Where-Object { $_.seam -ceq 'ArmProbePut' }).Count -eq 1) 'later probe ran after Persist refusal'
+}
+Case 'R2b runner persists a PUT refusal before propagating' {
+    $fake = New-Fake $script:Ledger
+    $fake.Seams.ArmProbePut = { throw 's8_probe_refused: transport' }
+    Refuses { Invoke-VLiteS8SafetyProbes -Plan $script:Plan -Ledger $script:Ledger -Seams $fake.Seams } 'transport' 'PUT refusal'
+    Assert ($fake.Persisted.Count -eq 1 -and $fake.Gets -eq 2) 'PUT refusal was swallowed or a later probe ran'
+    Assert ($fake.Persisted[0].outcome -ceq 'inconclusive' -and $null -eq $fake.Persisted[0].status) 'refusal invented an ARM answer'
+}
+Case 'R2b seams and runner use the real bounded transport over fake ARM' {
+    $fake = New-Fake $script:Ledger
+    $send = {
+        param($Method, $Path, $Body, $Headers)
+        if ($Method -ceq 'GET' -and $Path -cmatch '/(revisions|executions)\?') {
+            $items = @(& $fake.Seams.ArmList $Path)
+            return @{ StatusCode = 200; Body = (ConvertTo-ArmJson @{ value = $items }); Headers = @{} }
+        }
+        if ($Method -ceq 'GET') {
+            $answer = & $fake.Seams.ArmGet $Path
+        } elseif ($Method -ceq 'PUT') {
+            Assert ($Headers.Count -eq 1) 'transport added conditional headers'
+            $name = @($Headers.Keys)[0]
+            $answer = & $fake.Seams.ArmProbePut $Path.Split('?')[0] $name $Headers[$name] (New-Bytes $Body)
+        } else { throw "unexpected transport method $Method" }
+        return @{ StatusCode = [int]$answer.status; Body = (Get-Text $answer.bytes); Headers = @{} }
+    }.GetNewClosure()
+    $transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $script:TargetIds -Sleep { throw 'probe must never poll' }
+    $seams = New-VLiteS8SafetyProbeSeams -Transport $transport -Persist $fake.Seams.Persist
+    $records = Invoke-VLiteS8SafetyProbes -Plan $script:Plan -Ledger $script:Ledger -Seams $seams
+    Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14) 'transport runner incomplete'
+    Assert (@($fake.Calls | Where-Object { $_.seam -ceq 'ArmProbePut' }).Count -eq 14) 'transport replayed or skipped a PUT'
+    foreach ($record in $records) {
+        Assert ($record.status -eq 412 -and $record.errorCode -ceq 'PreconditionFailed') 'transport lost ARM answer'
+        Assert ($record.outcome -ceq $(if ($record.type -ceq $script:Role) { 'answer' } else { 'honoured' })) 'transport changed probe outcome'
+    }
+    foreach ($call in @($fake.Calls | Where-Object { $_.seam -ceq 'ArmProbePut' })) {
+        Assert $call.identical 'transport changed identical body bytes'
+    }
+}
+Case 'R2b ordinal text refuses ignorable characters but preserves ARM case aliases' {
+    foreach ($character in @([char]0x200B, [char]0xFEFF)) {
+        $probe = New-Probe $script:App
+        Assert (-not (Test-VLiteS8SafetyProbeTarget (@{ type = $script:App; id = $probe.Target.id; operationId = 'one'
+            planSha256 = $script:PlanSha; bodySha256 = $script:PlanSha; createdAt = $null; ([string]$character + 'extra') = 'x' }))) 'target keys ignored a character'
+        Refuses { Invoke-VLiteS8SafetyProbe $probe.Target ('IfMatch' + $character) $probe.Fake.Seams } 'kind' 'ignorable kind'
+        $document = New-Document (Get-Record $script:TargetIds[5])
+        $document['type'] += $character
+        Refuses { Get-VLiteS8SafetyProbeBody $script:App (New-Bytes (ConvertTo-ArmJson $document)) } 'body' 'ignorable ARM type'
+        $document['type'] = $script:App.ToUpperInvariant()
+        Assert ((Get-VLiteS8SafetyProbeBody $script:App (New-Bytes (ConvertTo-ArmJson $document))).Length -gt 0) 'ARM type case alias refused'
+        $document['id'] = $document['id'].ToUpperInvariant()
+        $probe.Fake.GetAnswers[1] = @{ status = 200; bytes = (New-Bytes (ConvertTo-ArmJson $document)) }
+        $state = Read-VLiteS8SafetyProbeState $probe.Target $probe.Fake.Seams
+        Assert $state.readable 'ARM ID case alias refused'
+    }
+}
+
 if ($script:Failed.Count) {
     Write-Output "s8-safety-probes: $($script:Failed.Count) of $script:Cases cases failed ($script:Checks checks passed)"
     exit 1
@@ -1090,18 +1213,18 @@ if ($Mutants) {
     # Each runs in its own copy under -Scratch, with this suite's shell; S00, a comment-only change, must survive.
     $table = @'
 T01 @@ s8-safety-probes.ps1 @@ $entry = $candidates[0] @@ $entry = $candidates[$candidates.Count - 1]
-T02 @@ s8-safety-probes.ps1 @@ $_.type -ceq $type -and $null -eq $_.step @@ $_.type -ceq $type
+T02 @@ s8-safety-probes.ps1 @@ [string]::Equals($_.type, $type, [StringComparison]::Ordinal) -and $null -eq $_.step @@ [string]::Equals($_.type, $type, [StringComparison]::Ordinal)
 T03 @@ s8-safety-probes.ps1 @@ try { $null = Get-VLiteS8OwnedEntry $Plan $entry.id } catch { throw 's8_probe_refused: target' } @@ $null = $entry.id
-T04 @@ s8-safety-probes.ps1 @@ $latest.result -cne 'Confirmed' -or @@ $false -or
-T05 @@ s8-safety-probes.ps1 @@ $latest.cleanupState -cne 'NotStarted' -or @@ $false -or
-T06 @@ s8-safety-probes.ps1 @@ $latest.ownershipProof -cnotin @('systemData', 'markers-only') @@ $false
-T07 @@ s8-safety-probes.ps1 @@ $latest.runId -cne $Plan.runId -or @@ $false -or
-T08 @@ s8-safety-probes.ps1 @@ $latest.planSha256 -cne $Plan.planSha256 -or @@ $false -or
-T09 @@ s8-safety-probes.ps1 @@ if ($record -is [Collections.IDictionary] -and $record['resourceId'] -ceq $entry.id) { $latest = $record } @@ if ($null -eq $latest -and $record -is [Collections.IDictionary] -and $record['resourceId'] -ceq $entry.id) { $latest = $record }
-T10 @@ s8-safety-probes.ps1 @@ Where-Object { $_.type -ceq $type -and $null -eq $_.step }) @@ Where-Object { $e = $_; $_.type -ceq $type -and $null -eq $_.step -and @($records | Where-Object { $_['resourceId'] -ceq $e.id }).Count })
+T04 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($latest.result, 'Confirmed', [StringComparison]::Ordinal) -or @@ $false -or
+T05 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($latest.cleanupState, 'NotStarted', [StringComparison]::Ordinal) -or @@ $false -or
+T06 @@ s8-safety-probes.ps1 @@ [Array]::IndexOf([string[]]@('systemData', 'markers-only'), [string]$latest.ownershipProof) -lt 0 @@ $false
+T07 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($latest.runId, $Plan.runId, [StringComparison]::Ordinal) -or @@ $false -or
+T08 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($latest.planSha256, $Plan.planSha256, [StringComparison]::Ordinal) -or @@ $false -or
+T09 @@ s8-safety-probes.ps1 @@ if ($record -is [Collections.IDictionary] -and [string]::Equals($record['resourceId'], $entry.id, [StringComparison]::Ordinal)) { $latest = $record } @@ if ($null -eq $latest -and $record -is [Collections.IDictionary] -and [string]::Equals($record['resourceId'], $entry.id, [StringComparison]::Ordinal)) { $latest = $record }
+T10 @@ s8-safety-probes.ps1 @@ Where-Object { [string]::Equals($_.type, $type, [StringComparison]::Ordinal) -and $null -eq $_.step }) @@ Where-Object { $e = $_; [string]::Equals($_.type, $type, [StringComparison]::Ordinal) -and $null -eq $_.step -and @($records | Where-Object { [string]::Equals($_['resourceId'], $e.id, [StringComparison]::Ordinal) }).Count })
 T11 @@ s8-safety-probes.ps1 @@ { $creationPlan = $Plan.imports[$entry.id].planSha256 } @@ { $creationPlan = $Plan.planSha256 }
 T12 @@ s8-safety-probes.ps1 @@ try { Assert-VLiteS8LedgerRecord $latest 'the target''s ledger record' } catch { throw 's8_probe_refused: target' } @@ <nothing>
-T13 @@ s8-safety-probes.ps1 @@ $latest.resourceType -cne $type -or @@ $false -or
+T13 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($latest.resourceType, $type, [StringComparison]::Ordinal) -or @@ $false -or
 B01 @@ s8-safety-probes.ps1 @@ @('id', 'name', 'type', 'etag', 'systemData', 'properties.provisioningState') @@ @('name', 'type', 'etag', 'systemData', 'properties.provisioningState')
 B02 @@ s8-safety-probes.ps1 @@ @('id', 'name', 'type', 'etag', 'systemData', 'properties.provisioningState') @@ @('id', 'type', 'etag', 'systemData', 'properties.provisioningState')
 B03 @@ s8-safety-probes.ps1 @@ @('id', 'name', 'type', 'etag', 'systemData', 'properties.provisioningState') @@ @('id', 'name', 'etag', 'systemData', 'properties.provisioningState')
@@ -1110,23 +1233,23 @@ B05 @@ s8-safety-probes.ps1 @@ @('id', 'name', 'type', 'etag', 'systemData', 'pr
 B06 @@ s8-safety-probes.ps1 @@ @('id', 'name', 'type', 'etag', 'systemData', 'properties.provisioningState') @@ @('id', 'name', 'type', 'etag', 'systemData')
 B07 @@ s8-safety-probes.ps1 @@ @('id', 'name', 'type', 'etag', 'systemData', 'properties.provisioningState') @@ @('id', 'name', 'type', 'etag', 'systemData', 'properties.provisioningState', 'location')
 B08 @@ s8-safety-probes.ps1 @@ @('id', 'name', 'type', 'etag', 'systemData', 'properties.provisioningState') @@ @('id', 'name', 'type', 'etag', 'systemData', 'provisioningState')
-B09 @@ s8-safety-probes.ps1 @@ if ([string]$key -ceq $Name) { return [string]$key } @@ if ([string]$key -ieq $Name) { return [string]$key }
+B09 @@ s8-safety-probes.ps1 @@ if ([string]::Equals([string]$key, $Name, [StringComparison]::Ordinal)) { return [string]$key } @@ if ([string]::Equals([string]$key, $Name, [StringComparison]::OrdinalIgnoreCase)) { return [string]$key }
 B10 @@ s8-safety-probes.ps1 @@ try { $text = ConvertFrom-VLiteS8ArmBodyBytes $Bytes } catch { throw 's8_probe_refused: body' } @@ $text = [Text.Encoding]::UTF8.GetString($Bytes)
 B11 @@ s8-safety-probes.ps1 @@ if ($text -cnotmatch '\A[\x20\x09\x0A\x0D]*\{') { throw 's8_probe_refused: body' } @@ <nothing>
-B12 @@ s8-safety-probes.ps1 @@ -or $document[$key] -ine $Type) @@ )
-B13 @@ s8-safety-probes.ps1 @@ $document[$key] -ine $Type @@ $document[$key] -cne $Type
+B12 @@ s8-safety-probes.ps1 @@ -or -not [string]::Equals($document[$key], $Type, [StringComparison]::OrdinalIgnoreCase)) @@ )
+B13 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($document[$key], $Type, [StringComparison]::OrdinalIgnoreCase) @@ -not [string]::Equals($document[$key], $Type, [StringComparison]::Ordinal)
 B14 @@ s8-safety-probes.ps1 @@ GetBytes((ConvertTo-VLiteS8Canonical $document)) @@ GetBytes(($document | ConvertTo-Json -Depth 50 -Compress))
-B15 @@ s8-safety-probes.ps1 @@ return ,([Text.UTF8Encoding]::new($false).GetBytes( @@ if ($Type -ceq 'Microsoft.App/containerApps') { foreach ($secret in @($document['properties']['configuration']['secrets'])) { $secret['value'] = '' } }; return ,([Text.UTF8Encoding]::new($false).GetBytes(
+B15 @@ s8-safety-probes.ps1 @@ return ,([Text.UTF8Encoding]::new($false).GetBytes( @@ if ([string]::Equals($Type, 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) { foreach ($secret in @($document['properties']['configuration']['secrets'])) { $secret['value'] = '' } }; return ,([Text.UTF8Encoding]::new($false).GetBytes(
 P01 @@ s8-safety-probes.ps1 @@ IfNoneMatch = @('If-None-Match', '*') @@ IfNoneMatch = @('If-None-Match', '"*"')
 P02 @@ s8-safety-probes.ps1 @@ IfMatch = @('If-Match', '"vlite-s8-probe-mismatch"') @@ IfMatch = @('If-Match', 'vlite-s8-probe-mismatch')
 P03 @@ s8-safety-probes.ps1 @@ IfNoneMatch = @('If-None-Match', '*') @@ IfNoneMatch = @('If-Match', '*')
 P04 @@ s8-safety-probes.ps1 @@ elseif ($status -eq 412) @@ elseif ($status -ge 400 -and $status -le 499)
 P05 @@ s8-safety-probes.ps1 @@ $status -ge 200 -and @@ $status -ge 100 -and
 P06 @@ s8-safety-probes.ps1 @@ $status -le 299 @@ $status -le 399
-P07 @@ s8-safety-probes.ps1 @@ catch { $answer = $null } @@ catch { $answer = @{ status = 412 } }
+P07 @@ s8-safety-probes.ps1 @@         $answer = $null @@         $answer = @{ status = 412 }
 P08 @@ s8-safety-probes.ps1 @@ $answer -is [Collections.IDictionary] -and $answer['status'] -is [int] @@ $answer -is [Collections.IDictionary] -and $null -ne $answer['status']
-P09 @@ s8-safety-probes.ps1 @@ elseif ($Target.type -ceq 'Microsoft.Authorization/roleAssignments') { $outcome = 'answer' } @@ <nothing>
-P10 @@ s8-safety-probes.ps1 @@ if ($changes.Count -gt 0) { throw $script:VLiteS8SafetyProbeStop } @@ if ($changes.Count -gt 0 -and $Target.type -cne 'Microsoft.Authorization/roleAssignments') { throw $script:VLiteS8SafetyProbeStop }
+P09 @@ s8-safety-probes.ps1 @@ elseif ([string]::Equals($Target.type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $outcome = 'answer' } @@ <nothing>
+P10 @@ s8-safety-probes.ps1 @@ if ($changes.Count -gt 0) { throw $script:VLiteS8SafetyProbeStop } @@ if ($changes.Count -gt 0 -and -not [string]::Equals($Target.type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { throw $script:VLiteS8SafetyProbeStop }
 P11 @@ s8-safety-probes.ps1 @@ if ($changes.Count -gt 0) { $outcome = 'not honoured with effect' } @@ if ($changes.Count -gt 0 -and $status -ne 412) { $outcome = 'not honoured with effect' }
 P12 @@ s8-safety-probes.ps1 @@ if ($changes.Count -gt 0) { throw $script:VLiteS8SafetyProbeStop } @@ <nothing>
 P13 @@ s8-safety-probes.ps1 @@ $null = & $Seams.Persist $record @@ if ($changes.Count -gt 0) { throw $script:VLiteS8SafetyProbeStop }; $null = & $Seams.Persist $record
@@ -1134,26 +1257,26 @@ P14 @@ s8-safety-probes.ps1 @@ ; the run stops, with its record written' @@ ; th
 P15 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeStamps = @('systemData', 'etag') @@ $script:VLiteS8SafetyProbeStamps = @('etag')
 P16 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeStamps = @('systemData', 'etag') @@ $script:VLiteS8SafetyProbeStamps = @('systemData')
 P17 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeStamps = @('systemData', 'etag') @@ $script:VLiteS8SafetyProbeStamps = @('systemData', 'etag', 'tags')
-P18 @@ s8-safety-probes.ps1 @@ if ($null -ne $before.createdAt -and $after.createdAt -cne $before.createdAt) { $changes.Add('createdAt') } @@ <nothing>
+P18 @@ s8-safety-probes.ps1 @@ if ($null -ne $before.createdAt -and -not [string]::Equals($after.createdAt, $before.createdAt, [StringComparison]::Ordinal)) { $changes.Add('createdAt') } @@ <nothing>
 P19 @@ s8-safety-probes.ps1 @@ $changes.Add('readback') @@ $null = $changes
-P20 @@ s8-safety-probes.ps1 @@ if ($after.latestRevisionName -cne $before.latestRevisionName) { $changes.Add('latestRevisionName') } @@ <nothing>
-P21 @@ s8-safety-probes.ps1 @@ if ($after.listCount -ne $before.listCount) { $changes.Add('revisionCount') } @@ <nothing>
-P22 @@ s8-safety-probes.ps1 @@ if ($Target.type -ceq 'Microsoft.App/jobs' -and $after.listCount -ne $before.listCount) { $changes.Add('executionCount') } @@ <nothing>
+P20 @@ s8-safety-probes.ps1 @@ if (-not [string]::Equals($after.latestRevisionName, $before.latestRevisionName, [StringComparison]::Ordinal)) { $changes.Add('latestRevisionName') } @@ <nothing>
+P21 @@ s8-safety-probes.ps1 @@ if ($after.listCount -ne [int]$before.listCount) { $changes.Add('revisionCount') } @@ <nothing>
+P22 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Target.type, 'Microsoft.App/jobs', [StringComparison]::Ordinal) -and $after.listCount -ne [int]$before.listCount) { $changes.Add('executionCount') } @@ <nothing>
 P23 @@ s8-safety-probes.ps1 @@ $record['countNote'] = $script:VLiteS8SafetyProbeJobNote @@ $record['countNote'] = $null
 P24 @@ s8-safety-probes.ps1 @@ { $list = 'executions' } @@ { $list = 'revisions' }
 P25 @@ s8-safety-probes.ps1 @@ $record['revisionCountAfter'] = $after.listCount @@ $record['revisionCountAfter'] = $before.listCount
 P26 @@ s8-safety-probes.ps1 @@ $document[$key] 'latestRevisionName' @@ $document[$key] 'latestReadyRevisionName'
-P27 @@ s8-safety-probes.ps1 @@ $markers.operationId -cne $Target.operationId -or @@ $false -or
-P28 @@ s8-safety-probes.ps1 @@ $markers.planSha256 -cne $Target.planSha256 -or @@ $false -or
-P29 @@ s8-safety-probes.ps1 @@ $markers.bodySha256 -cne $Target.bodySha256) @@ $false)
-P30 @@ s8-safety-probes.ps1 @@ return ($null -eq $Target.createdAt -or $State.createdAt -ceq $Target.createdAt) @@ return $true
-P31 @@ s8-safety-probes.ps1 @@ if ($null -eq $key -or $document[$key] -isnot [string] -or $document[$key] -ine $Target.id) { return $state } @@ <nothing>
+P27 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($markers.operationId, $Target.operationId, [StringComparison]::Ordinal) -or @@ $false -or
+P28 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($markers.planSha256, $Target.planSha256, [StringComparison]::Ordinal) -or @@ $false -or
+P29 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($markers.bodySha256, $Target.bodySha256, [StringComparison]::Ordinal)) @@ $false)
+P30 @@ s8-safety-probes.ps1 @@ return ($null -eq $Target.createdAt -or [string]::Equals($State.createdAt, $Target.createdAt, [StringComparison]::Ordinal)) @@ return $true
+P31 @@ s8-safety-probes.ps1 @@ if ($null -eq $key -or $document[$key] -isnot [string] -or -not [string]::Equals($document[$key], $Target.id, [StringComparison]::OrdinalIgnoreCase)) { return $state } @@ <nothing>
 P32 @@ s8-safety-probes.ps1 @@ if (-not (Test-VLiteS8SafetyProbeOwned $Target $before)) { throw 's8_probe_refused: readback' } @@ <nothing>
 P33 @@ s8-safety-probes.ps1 @@ if ($state.status -ne 200 -or $null -eq $state.bytes) { return $state } @@ if ($null -eq $state.bytes) { return $state }
 P34 @@ s8-safety-probes.ps1 @@ foreach ($item in $items) { if ($item -isnot [Collections.IDictionary] -or $item['name'] -isnot [string]) { return $state } } @@ <nothing>
-P35 @@ s8-safety-probes.ps1 @@ if ($Kind -cnotin @($script:VLiteS8SafetyProbeHeaders.Keys)) @@ if ($Kind -inotin @($script:VLiteS8SafetyProbeHeaders.Keys))
+P35 @@ s8-safety-probes.ps1 @@ if ([Array]::IndexOf([string[]]@($script:VLiteS8SafetyProbeHeaders.Keys), $Kind) -lt 0) @@ if ($Kind -inotin @($script:VLiteS8SafetyProbeHeaders.Keys))
 P36 @@ s8-safety-probes.ps1 @@ $id -cmatch '/providers/Microsoft\.App/jobs/vha-s8-[0-9a-f]{12}-drv-[a-z0-9-]+\z' @@ $false
-P37 @@ s8-safety-probes.ps1 @@ $id -iin @($script:VLiteS8Originals | ForEach-Object { $_.id }) -or @@ $false -or
+P37 @@ s8-safety-probes.ps1 @@ $originalIds.Contains($id) -or @@ $false -or
 P38 @@ s8-safety-probes.ps1 @@ foreach ($name in @('ArmGet', 'ArmList', 'ArmProbePut', 'Persist')) { if ($Seams[$name] -isnot [scriptblock]) { throw 's8_probe_refused: seams' } } @@ <nothing>
 P39 @@ s8-safety-probes.ps1 @@ probeBodySha256 = (Get-VLiteS8Sha256 $body) @@ probeBodySha256 = $before.sha256
 P40 @@ s8-safety-probes.ps1 @@ afterSha256 = $after.sha256 @@ afterSha256 = $before.sha256
@@ -1164,13 +1287,13 @@ P44 @@ s8-safety-probes.ps1 @@ & $Seams.ArmGet (Get-VLiteS8ArmExactPath $Target.
 P45 @@ s8-safety-probes.ps1 @@ try { $state.createdAt = ConvertTo-VLiteS8OwnershipTime $document[$key]['createdAt'] } catch { return $state } @@ $state.createdAt = [string]$document[$key]['createdAt']
 P46 @@ s8-safety-probes.ps1 @@ $body = Get-VLiteS8SafetyProbeBody $Target.type $before.bytes @@ $body = [Text.UTF8Encoding]::new($false).GetBytes((Get-VLiteS8SafetyProbeComparable $before.document))
 R01 @@ s8-safety-probes.ps1 @@ if ($put) { @@ if ($true) {
-R02 @@ s8-safety-probes.ps1 @@ @('Confirmed', 'Absent') -or $null -ne $record.operationKind) @@ @('Confirmed', 'Absent'))
-R03 @@ s8-safety-probes.ps1 @@ $record.result -cin @('Confirmed', 'Absent') @@ $record.result -cin @('Confirmed')
-R04 @@ s8-safety-probes.ps1 @@ elseif ($record.ownershipProof -ceq 'markers-only') { $null = $systemData.Add('no') } @@ <nothing>
-R05 @@ s8-safety-probes.ps1 @@ if ($record.ownershipProof -ceq 'systemData') { $null = $systemData.Add('yes') } @@ if ($put -and $record.ownershipProof -ceq 'systemData') { $null = $systemData.Add('yes') }
-R06 @@ s8-safety-probes.ps1 @@ if ($record.ownershipProof -ceq 'systemData') { $null = $genuine.Add('yes') } @@ if ($null -ne $record.ownershipProof) { $null = $genuine.Add('yes') }
+R02 @@ s8-safety-probes.ps1 @@ @('Confirmed', 'Absent'), [string]$record.result) -ge 0 -or $null -ne $record.operationKind) @@ @('Confirmed', 'Absent'), [string]$record.result) -ge 0)
+R03 @@ s8-safety-probes.ps1 @@ [Array]::IndexOf([string[]]@('Confirmed', 'Absent'), [string]$record.result) -ge 0 @@ [Array]::IndexOf([string[]]@('Confirmed'), [string]$record.result) -ge 0
+R04 @@ s8-safety-probes.ps1 @@ elseif ([string]::Equals($record.ownershipProof, 'markers-only', [StringComparison]::Ordinal)) { $null = $systemData.Add('no') } @@ <nothing>
+R05 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($record.ownershipProof, 'systemData', [StringComparison]::Ordinal)) { $null = $systemData.Add('yes') } @@ if ($put -and [string]::Equals($record.ownershipProof, 'systemData', [StringComparison]::Ordinal)) { $null = $systemData.Add('yes') }
+R06 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($record.ownershipProof, 'systemData', [StringComparison]::Ordinal)) { $null = $genuine.Add('yes') } @@ if ($null -ne $record.ownershipProof) { $null = $genuine.Add('yes') }
 R07 @@ s8-safety-probes.ps1 @@ else { $null = $deleteHeader.Add('no'); $null = $deleteKinds.Add('none') } @@ else { $null = $deleteKinds.Add('none') }
-R08 @@ s8-safety-probes.ps1 @@ elseif ($record.result -ceq 'Confirmed' -and $dispatched -and -not $kind) { $null = $createKinds.Add('none') } @@ <nothing>
+R08 @@ s8-safety-probes.ps1 @@ elseif ([string]::Equals($record.result, 'Confirmed', [StringComparison]::Ordinal) -and $dispatched -and -not $kind) { $null = $createKinds.Add('none') } @@ <nothing>
 R09 @@ s8-safety-probes.ps1 @@ -and $dispatched -and -not $kind @@ -and -not $kind
 R10 @@ s8-safety-probes.ps1 @@ @(@('create', $createKinds), @('DELETE', $deleteKinds)) @@ @(@('create', $deleteKinds), @('DELETE', $createKinds))
 R11 @@ s8-safety-probes.ps1 @@ (Format-VLiteS8SafetyProbeCell $probes $type 'IfNoneMatch') @@ (Format-VLiteS8SafetyProbeCell $probes $type 'IfMatch')
@@ -1187,6 +1310,29 @@ R21 @@ s8-safety-probes.ps1 @@ $answer = ('HTTP ' + $probe[0]['status'] + ' ' + 
 R22 @@ s8-safety-probes.ps1 @@ $answer = 'no answer' @@ $answer = 'HTTP 0'
 D01 @@ dd009-s8-safety.md @@ | honours If-Match | returns systemData | @@ | honours If-Match (rehearsal) | returns systemData |
 D02 @@ dd009-s8-safety.md @@ | Microsoft.App/jobs | unverified @@ | Microsoft.App/job | unverified
+W01 @@ s8-safety-probes.ps1 @@ $null -eq $Transport -or $null -eq $Persist @@ $false
+W02 @@ s8-safety-probes.ps1 @@ action = 'ReadRaw'; method = 'GET' @@ action = 'GetExact'; method = 'GET'
+W03 @@ s8-safety-probes.ps1 @@ action = 'ReadRaw'; method = 'GET' @@ action = 'ReadRaw'; method = 'PUT'
+W04 @@ s8-safety-probes.ps1 @@ action = 'ProbeList'; method = 'GET' @@ action = 'Inventory'; method = 'GET'
+W05 @@ s8-safety-probes.ps1 @@ action = 'ProbeList'; method = 'GET' @@ action = 'ProbeList'; method = 'POST'
+W06 @@ s8-safety-probes.ps1 @@ action = 'ProbePut'; method = 'PUT' @@ action = 'CreateExact'; method = 'PUT'
+W07 @@ s8-safety-probes.ps1 @@ action = 'ProbePut'; method = 'PUT' @@ action = 'ProbePut'; method = 'DELETE'
+W08 @@ s8-safety-probes.ps1 @@ $subscription = $script:VLiteS8Subscription @@ $subscription = 'foreign'
+W09 @@ s8-safety-probes.ps1 @@ $group = $script:VLiteS8Group @@ $group = 'foreign'
+W10 @@ s8-safety-probes.ps1 @@ headerName = $HeaderName @@ headerName = 'If-Unmodified-Since'
+W11 @@ s8-safety-probes.ps1 @@ headerValue = $HeaderValue @@ headerValue = '*'
+W12 @@ s8-safety-probes.ps1 @@ bodyBytes = $BodyBytes @@ bodyBytes = [byte[]]@(123,125)
+W13 @@ s8-safety-probes.ps1 @@ errorCode = $answer.errorCode @@ errorCode = $null
+W14 @@ s8-safety-probes.ps1 @@ Persist = { param($Record) $null = & $Persist $Record } @@ Persist = { param($Record) & $Persist $Record }
+W15 @@ s8-safety-probes.ps1 @@ foreach ($target in (Get-VLiteS8SafetyProbeTargets $Plan $Ledger)) @@ foreach ($target in @((Get-VLiteS8SafetyProbeTargets $Plan $Ledger)[0]))
+W16 @@ s8-safety-probes.ps1 @@ foreach ($kind in @('IfNoneMatch', 'IfMatch')) @@ foreach ($kind in @('IfMatch', 'IfNoneMatch'))
+W17 @@ s8-safety-probes.ps1 @@ $records.Add((Invoke-VLiteS8SafetyProbe $target $kind $Seams)) @@ try { $records.Add((Invoke-VLiteS8SafetyProbe $target $kind $Seams)) } catch { }
+W18 @@ s8-safety-probes.ps1 @@ if ($null -ne $refusal) { throw $refusal } @@ <nothing>
+W19 @@ s8-safety-probes.ps1 @@ action = 'ReadRaw'; method = 'GET'; path = $Path @@ action = 'ReadRaw'; method = 'GET'; path = 'wrong-path'
+W20 @@ s8-safety-probes.ps1 @@ return @{ status = $answer.status; bytes = $answer.bytes } @@ return @{ status = $answer.status; bytes = [byte[]]@(123,125) }
+W21 @@ s8-safety-probes.ps1 @@ action = 'ProbeList'; method = 'GET'; path = $Path @@ action = 'ProbeList'; method = 'GET'; path = 'wrong-path'
+W22 @@ s8-safety-probes.ps1 @@ action = 'ProbePut'; method = 'PUT'; id = $Id @@ action = 'ProbePut'; method = 'PUT'; id = 'wrong-id'
+W23 @@ s8-safety-probes.ps1 @@ $null = & $Persist $Record @@ $null = & $Persist @{ fixture = 'wrong' }
 '@
     $changes = @(foreach ($line in ($table -split "`r?`n")) { if ($line.Trim()) { ,($line -split ' @@ ') } })
     foreach ($change in $changes) { if ($change.Count -ne 4) { throw "Malformed mutant line: $($change -join ' @@ ')" } }

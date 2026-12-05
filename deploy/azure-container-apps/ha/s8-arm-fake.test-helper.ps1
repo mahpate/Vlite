@@ -105,12 +105,13 @@ function New-VLiteS8FakeArm {
         ForeignNextLink = $false
         Serial = 0
         EnforceCreate = @{}
+        EnforceProbeMatch = @{}
         EnforceDelete = @{}
         OmitSystemData = @{}
         Operations = @{}
     }
     foreach ($type in $script:VLiteS8FakeArmTypes.Keys) {
-        $arm.EnforceCreate[$type] = $true; $arm.EnforceDelete[$type] = $true
+        $arm.EnforceCreate[$type] = $true; $arm.EnforceDelete[$type] = $true; $arm.EnforceProbeMatch[$type] = $true
     }
     foreach ($original in $script:VLiteS8Originals) {
         $properties = @{}
@@ -529,6 +530,10 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
         return (New-VLiteS8FakeArmResponse 200 $doc)
     }
     if ($Method -ceq 'PUT') {
+        if ($Arm.Items.ContainsKey($resource) -and $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] -and
+            -not [string]::Equals($Headers['If-Match'], $Arm.Items[$resource].doc.etag, [StringComparison]::Ordinal)) {
+            return (New-VLiteS8FakeArmResponse 412 @{ error = @{ code = 'PreconditionFailed' } })
+        }
         if ($Arm.Items.ContainsKey($resource) -and $Arm.EnforceCreate[$type] -and $Headers['If-None-Match'] -ceq '*') {
             return (New-VLiteS8FakeArmResponse 412 @{ error = @{ code = 'PreconditionFailed' } })
         }

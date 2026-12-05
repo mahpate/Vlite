@@ -355,9 +355,9 @@ The live rehearsal fills this table with one probe per ARM type, on run-owned re
 
 `s8-safety-probes.ps1` holds the probes that fill this table; `s8-safety-probes.test.ps1` checks
 it offline, against a fake ARM, through its seams only (`ArmGet`, `ArmList`, `ArmProbePut`,
-`Persist`). It is not wired yet: R2 wires it to the transport, `-Mode Rehearsal` and `-Mode Plan`.
-The rehearsal runs phase 1 and phase 2 up to the evidence readiness probe, never a driver step,
-then the probes, then normal cleanup and postflight.
+`Persist`). R2b wires these seams to the ARM transport; the rehearsal caller supplies persistence.
+The probes run after the planned stop and before cleanup. After an unplanned stop no probe runs:
+the run goes straight to export, cleanup and postflight (coordinator ruling 3).
 
 - Targets (`Get-VLiteS8SafetyProbeTargets`): one per type, in this table's row order, the first
   planned resource of the type in plan order (resources, then grants), never a driver step job:
@@ -394,6 +394,24 @@ then the probes, then normal cleanup and postflight.
   run did not observe stays `unverified (offline)`. A create's operation header shows only in
   the ledger's own records: owner review S2 clears it from the operation's latest record. These
   cells count toward no gate or row.
+
+#### Wiring (R2b)
+
+`New-VLiteS8SafetyProbeSeams -Transport -Persist` binds `ArmGet` to `ReadRaw`, `ArmList`
+to `ProbeList`, and `ArmProbePut` to `ProbePut`. Every request carries the pinned subscription
+and resource group. `ProbePut` admits only an exact owned target of the seven probe types,
+never an original or driver step job, one of the two exact conditional header/value pairs,
+the pinned API version and the caller's JSON bytes. It returns exact response octets, status
+and ARM `error.code`, through the sender's byte cap and deadline; it neither retries nor follows
+operation headers. `ProbeList` reads only an owned app's revisions or job's executions,
+following next links only on that same endpoint and pinned API version.
+
+`Invoke-VLiteS8SafetyProbes -Plan -Ledger -Seams` selects all seven targets in the table's
+order, runs `IfNoneMatch` then `IfMatch` on each, and returns records in that order.
+The caller's create-only `Persist` writes each record in its private evidence directory.
+An effect stop follows its persisted record; a PUT refusal is recorded without inventing an ARM
+answer and then propagated. Any refusal or persistence failure stops the runner without a later
+probe. Pre-read/target refusals send no PUT and produce no probe record.
 
 Residuals. An effect that lands after the readback after (a 202 still running, say) goes unseen
 by the probe. A provider that applies the PUT and stamps a field of its own besides `systemData`
