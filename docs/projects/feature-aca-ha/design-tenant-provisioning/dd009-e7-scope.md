@@ -1755,3 +1755,82 @@ The tests are named by their middle words: the context test is `trusted_invocati
 - `cargo test --locked --features server --lib --no-fail-fast`: 4290 passed, 0 failed, 17 ignored;
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+
+## 17. Lane I: P5, G's live readers (decision 41)
+
+**The split.** The coordinator approved it on 2026-12-05, as lane I proposed. G's `LiveBindings` over the invocation (section 12) delegate each live reader to a file of its own, mounted in `trusted_invocation.rs` with `#[path]`. Each file and its tests are its owner's. Lane I reviews and integrates them.
+
+| File | Owner | Readers | Delegates to |
+|---|---|---|---|
+| `trusted_invocation_live_s2.rs` | S2 | `runtime`, `capacity_file`, `verify_capacity` | P2's `d9_readers::{runtime, capacity}` (`dd009-s2-d9-readers.md`, "P5's delegations") |
+| `trusted_invocation_live_s3.rs` | S3 | `acceptance_provenance`, `verify_prerequisite`, `verify_wp_b1` | P4's `d9_readers::{provenance, prerequisite, wp_b1}` (`dd009-s3-d9-p4.md`, "What P5 passes") |
+| `trusted_invocation_live_s7.rs` | the pool, on lane I's brief; S7a reviews | `verify_s7` | P3's `d9_readers::s7::verify_s7_result` |
+| `trusted_invocation.rs` | lane I | `authorize`, `verify_target`, `artifact`, `now_unix_ms`, `trusted_binding`, `operations_store` | P1's `authorize` and `controls` |
+
+- Each owner's tests go in `trusted_invocation_live_<owner>_tests.rs`, mounted from the owner's file with `#[cfg(test)] #[path = "..."] mod tests;`, so no owner edits another's file or lane I's.
+- **Landing.** Section 13's sequencing condition is met: `production::run` is wired (D1 and D2, batch 61). With the draft W1b, G still refuses at `authorize`, so each owner's file lands when it is ready.
+
+**The skeleton** moves each reader verbatim into its owner's file. Each still refuses `qualification_missing`, naming its input. It adds what the owners read:
+- **G's call point.** P2's `CallPoint`: Publication (mode (a) while S2's guard holds, else (b)) or Work ((b) only). An invocation is at `work`'s call point, with no retained capacity file, until d9-accept's assembler calls `at_publication(candidate.capacity.file)`. `call_point()` and `retained_capacity()` read it. Mode (a) needs the candidate's retained file, so the default fails closed: an invocation that skips `at_publication` reads less, never more.
+- **The compiled W1b.** `acceptor_policy()` is P1's `parse_acceptor_policy` over the bytes this binary was built with. Its `locators` name the evidence objects the live readers read (`image_receipt`, `request_prefix`), and its `s7` and `capabilities` sections are P3's and P4's expectations.
+- **G's evidence reader, `read_evidence(artifact, max)`** (decision 41 W2). It applies `artifact()`'s content-address, retention-revision, length and SHA-256 checks at the caller's bound, through the evidence pair, and refuses `qualification_missing` as `artifact()` does.
+  - It is capped at the raw job log's 64 MiB (P3's `MAX_LOG`), and it doesn't check the media type: P3's and P4's raw logs are `text/plain` (`dd009-d9-v1-p3.md`, `dd009-s8-s7-provenance.md`). `artifact()` is `read_evidence` at G's 1 MiB, unchanged.
+  - P3's `verify_s7_result` and P4's `verify_prerequisite` take it as their `read`: `&|artifact, max| invocation.read_evidence(artifact, max)`.
+  - PE's `drv_request::read_artifact` is W6's request-artifact reader. It keeps its JSON-only media type and its `drv_request_*` codes, so it is not G's evidence reader.
+- **The clamp** (the coordinator's ruling on PE's `read_artifact`). Its `max` was clamped to the request fields' 1 MiB, `1..=max.min(MAX_ARTIFACT_BYTES)`. It is now `1..=max`. W6's request forms still pass their own bounds (1 MiB, and 16 KiB for `successor_route`), so nothing they accept changes.
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::p5_an_invocation_is_at_works_call_point_until_publication` | An invocation is at Work with no retained capacity file. `at_publication(r)` moves it to Publication, offering `r`. The compiled W1b parses, and its locators are `requests/v1/` and `receipts/v1/image.json` |
+| `trusted_invocation::tests::p5_g_reads_evidence_within_the_callers_bound` | A `text/plain` log of 1 MiB + 1 reads at 64 MiB. G's `artifact()`, a 1 MiB read, and a read above 64 MiB each refuse `qualification_missing`, naming the check. At 1 MiB, `read_evidence` is `artifact()` |
+| `drv_request::tests::artifact_reader_reads_up_to_its_own_bound` | An artifact of 1 MiB + 1 reads at `max` = 64 MiB with one bounded GET; at 1 MiB it refuses `drv_request_invalid` before any GET |
+
+**Reds.**
+- The clamp: before the fix, `artifact_reader_reads_up_to_its_own_bound` failed on `drv_request_invalid` "artifact reference has invalid form" at `max` = 64 MiB (`p5-red-clamp.txt`).
+- `read_evidence`: written first with the pre-change behaviour, every evidence read at G's 1 MiB, `p5_g_reads_evidence_within_the_callers_bound` failed on `qualification_missing` "reference is not a bounded content address" (`p5-red-evidence.txt`).
+- The call point: its test passed on its first run; its evidence is mutants P5-M1 to P5-M3.
+
+**Mutants** (`mutations-p5.ps1` over `mutate2.ps1`, in the S5 session files; results in `p5-mutants.txt`). Each is one exact, unique replacement, restored and hash-checked after its run, on the skeleton's first commit (`b69a4310` here; built as `1a3ad39e`). The selectors are `server::tenant_provisioning::drv_request`, `server::tenant_provisioning::trusted_invocation` and `server::tenant_provisioning::d9_accept`, with a baseline of 102 passed, 0 failed. All seven are killed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| P5-C1 | The clamp restored: `1..=max.min(MAX_ARTIFACT_BYTES)` | `artifact_reader_reads_up_to_its_own_bound` |
+| P5-E1 | `read_evidence` at G's 1 MiB whatever the caller's bound: `1..=max.min(MAX_ARTIFACT)` | the evidence test |
+| P5-E2 | No cap at the log's bound: `if false && max > MAX_EVIDENCE` | the evidence test |
+| P5-E3 | G's `artifact()` reads at the log's 64 MiB | the evidence test, and `item8_g_reads_an_artifact_only_at_its_revision_and_digest` |
+| P5-M1 | An invocation is at Publication by default | the call-point test |
+| P5-M2 | `at_publication` keeps Work | the call-point test |
+| P5-M3 | At Publication, the retained capacity file is not offered | the call-point test |
+
+The evidence test is `p5_g_reads_evidence_within_the_callers_bound`, and the call-point test `p5_an_invocation_is_at_works_call_point_until_publication`.
+
+**The owners' fixture** (test-only, `89654bd1`). Lane I's `World` in `trusted_invocation_tests.rs` is the owners' fixture. From an owner's tests it is `super::super::tests::`:
+- `World::new()`;
+- `world.invoked(binding(|b| ..))`, an invocation over the world, with each pair as `connected` scopes it;
+- `world.retain(bytes, media_type)`, which retains the bytes create-only in the invocation's evidence store at their content address and returns the reference;
+- `world.{authority, archive, evidence}`;
+- `NOW`;
+- `binding(edit)`, which now takes any `FnOnce`.
+
+`TrustedInvocation::for_test` is also test-visible crate-wide.
+
+**s2-c in mode (b).** P4's doc leaves `s2-c`'s live member fact to P5 (decision 41 section 1.6). It is S2's: `live_s2::s2c_live_fact(inv)`, P2's `s2c_live_fact(&successor, &binding.binary_sha256)`. Lane I composes it into `verify_prerequisite` for `PrerequisiteKind::S2C` when S2's and S3's readers land. That integration is red-first: an `s2-c` prerequisite whose W2 passes still refuses when S2's live fact refuses in mode (b).
+
+**What each owner reads** (all `pub(in crate::server)`, or private to `trusted_invocation` and so visible to its children):
+- `invocation.binding()`, `sets()`, `archive_target_bytes()`, `authority()`, `evidence()` (each pair's `store` and `scope.prefix`), `now_unix_ms()`, `call_point()`, `retained_capacity()`;
+- `invocation.read_evidence(artifact, max)`, and `LiveBindings::artifact` (G's 1 MiB);
+- `super::acceptor_policy()`.
+
+**Lane I's remaining P5 parts.**
+- `authorize`: P1's `authorize` over the compiled W1b and W1a, the candidate's retained copies of both (through `artifact()`), and W5's controls (`check_controls`, with P4's `revocation_marker`).
+- d9-accept's CLI arm (`admin.rs`), with the args W1a's `drv.requests` states; its production `D9Connection`, whose assembler calls `at_publication(candidate.capacity.file)`; the `vlite-server` help text; and amendment 2 to the section 1.8 addendum (the arm's stdout and exit contract).
+- W6 request mode for `transfer`, `work`, `transfer-stage` and the staged `work` (`--suffix-request`). `drv_request::STEPS` already lists `suffix`.
+
+**P5 skeleton validation**, of `e17acbc9`: D3's `b74e4a95` plus the skeleton, the same code as this branch's `89654bd1`, which differs from it only in the record:
+- `cargo fmt --all -- --check`: clean;
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4293 passed, 0 failed, 17 ignored.
+  - A first run, sharing the CPU with D3's validation, failed `gateway_mode::tests::a_stalled_request_body_times_out_and_frees_its_slot`, a timing test P5 doesn't touch.
+  - That test then passed five runs out of five alone, and the full lib passed when re-run on its own.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
