@@ -76,13 +76,41 @@ fn k_pending(error: closure::ClosureError) -> PortError {
     pending(category, &format!("K3: {subject}"))
 }
 
+/// The successor's strict enrollment refused, as K's Pending (S3's review
+/// L5). Custody is kept in every case, and the category tells a definitive
+/// refusal from a wait:
+/// - a stale enrollment is `Changed`;
+/// - one that cannot be read now is `Unreadable`: a 503, or a receipt the
+///   enrollment could not read (`reader_enrollment_unproven`, "... receipt
+///   unavailable");
+/// - any other refusal is definitive: `Invalid`, which E5 logs at warn.
+fn enrollment_pending(error: &ApiError) -> PortError {
+    let category = if error.code == "reader_enrollment_stale" {
+        "Changed"
+    } else if error.status == StatusCode::SERVICE_UNAVAILABLE
+        || (error.code == "reader_enrollment_unproven"
+            && error.message.ends_with(" receipt unavailable"))
+    {
+        "Unreadable"
+    } else {
+        "Invalid"
+    };
+    pending(
+        category,
+        &format!(
+            "K: the successor's enrollment ({}: {})",
+            error.code, error.message
+        ),
+    )
+}
+
 fn mismatch(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, "operation_state_invalid", message)
 }
 
-/// A port's error where only an `ApiError` can carry it (R's plan digest,
-/// the take-overs): a refusal as itself, and evidence that is pending or
-/// an effect that is unresolved as 503.
+/// A port's error where only an `ApiError` can carry it (the take-overs):
+/// a refusal as itself, and evidence that is pending or an effect that is
+/// unresolved as 503.
 fn refusal(error: PortError) -> ApiError {
     match error {
         PortError::Refused(error) => error,
@@ -216,7 +244,7 @@ impl<'a> ProductionPorts<'a> {
                 fence: owned.fence_generation(),
             },
         };
-        let plan_digest: PlanDigest = Arc::new(move |plan| fresh.digest(plan).map_err(refusal));
+        let plan_digest: PlanDigest = Arc::new(move |plan| fresh.digest(plan));
         let route = RouteAdapter::new(
             held.shared_objects(),
             owner,
@@ -262,8 +290,8 @@ impl Fresh {
         let claim = self.startup.claim(landed)?;
         let startup = self.admission.first_head(landed, &claim)?;
         let admitted = self.admission.admitted(&startup)?;
-        let (binding, adapter) = self.replay.bound()?;
-        let (prepared, planned, digest) = match adapter.resume(binding, &self.owner)? {
+        let (binding, _) = self.replay.bound()?;
+        let (prepared, planned, digest) = match self.replay.resume(binding, &self.owner)? {
             closure::Resumed::Prepared(held) => (
                 held.checkpoint().to_owned(),
                 held.route().clone(),
@@ -325,20 +353,8 @@ impl Replay {
                 route_binding_generation: self.binding_generation,
             },
         )
-        .map_err(|error| {
-            pending(
-                if error.code == "reader_enrollment_stale" {
-                    "Changed"
-                } else {
-                    "Invalid"
-                },
-                "K: the successor's enrollment",
-            )
-        })?;
-        let authorization = self
-            .campaign
-            .no_readers_authorization()
-            .map_err(k_pending)?;
+        .map_err(|error| enrollment_pending(&error))?;
+        let authorization = self.campaign.no_readers_authorization()?;
         let target = verified.target();
         let binding = closure::Binding {
             operation: identity.operation_id.clone(),
@@ -377,11 +393,22 @@ impl ClosureReplayPort for Replay {
         Ok(binding)
     }
 
+    /// K's resume takes K3 over: it creates the ledger, or commits it again
+    /// under `owner`. A cancelled grant never reaches it, so it writes
+    /// nothing to K3 (S3's review L3). No settlement is lost: K drains only
+    /// after R published the route, R never publishes a slot whose
+    /// cancellation was requested, and the slot refuses a cancellation once
+    /// the route is activated. A cancelled grant meets K3 absent or
+    /// Prepared, never Drained or Closed. E5 begins, supersedes and
+    /// finishes only after `acting` or an observed route.
     fn resume(
         &self,
         binding: &closure::Binding,
         owner: &closure::Owner,
     ) -> Result<closure::Resumed, PortError> {
+        if self.campaign.held().owned().cancellation_requested() {
+            return Err(changed("K: the operation is cancelled"));
+        }
         self.bound()?.1.resume(binding, owner)
     }
 
@@ -493,11 +520,12 @@ impl MembershipSource for EpochMembership {
 /// (CR-I8-2).
 ///
 /// `startup` must be the context `context` binds (its digest), carrying
-/// G's verified measurement. Unless cancellation was requested, the run
-/// then installs the guard's and the control state's suffix owner before
-/// E5 dispatches anything; a cancelled suffix installs none and only
-/// settles. Every refusal leaves the grant, the slot, the reservation and
-/// the guard held.
+/// G's verified measurement, and `context` must name G's measurement
+/// profile, which V's custody compares with the successor's. Unless
+/// cancellation was requested, the run then installs the guard's and the
+/// control state's suffix owner before E5 dispatches anything; a cancelled
+/// suffix installs none and only settles. Every refusal leaves the grant,
+/// the slot, the reservation and the guard held.
 pub(in crate::server) fn run(
     ops: &Operations,
     claimed: &ClaimedInvocation,
@@ -508,6 +536,7 @@ pub(in crate::server) fn run(
 ) -> Result<SuffixResult, ApiError> {
     if sha(startup).map_err(refusal)? != context.context_digest
         || startup.measurement.as_ref() != Some(qualification.measurement())
+        || context.measurement_profile != qualification.measurement_profile()
     {
         return Err(mismatch(
             "the successor's startup context is not the one the suffix identity binds",

@@ -9,7 +9,9 @@ use crate::server::{
     authority::HeadRef,
     cloud_backup::fake::{Memory, Op},
     failover::operations::phase_two::{
-        lifecycle::suffix::{SuffixPending, SuffixResult, production, qualification},
+        lifecycle::suffix::{
+            SuffixPending, SuffixResult, driver::IdentityContext, production, qualification,
+        },
         reservation_context::resolve_suffix_reservation,
     },
     image_quarantine::Unknown,
@@ -2901,18 +2903,33 @@ fn item8_the_production_run_needs_the_startup_context_its_identity_binds() {
         capacity_profile_digest: "d".repeat(64),
         ..measured()
     };
+    // S3's review L1: the identity's measurement profile, which V's custody
+    // compares with the successor's, must be G's.
+    let other_profile = IdentityContext {
+        reservation_id: context.reservation_id.clone(),
+        reservation_generation: context.reservation_generation,
+        context_digest: context.context_digest.clone(),
+        measurement_profile: format!("{}-other", context.measurement_profile),
+    };
     let rows = [
         (
             "another startup context",
+            &context,
             image_quarantine::Context {
                 store_prefix: "other/".into(),
                 ..startup.clone()
             },
             measured(),
         ),
-        ("another measurement", startup, other),
+        ("another measurement", &context, startup.clone(), other),
+        (
+            "another measurement profile in the identity",
+            &other_profile,
+            startup,
+            measured(),
+        ),
     ];
-    for (what, startup, measurement) in rows {
+    for (what, context, startup, measurement) in rows {
         let before = (
             objects(world.lab.memory()),
             guard(&world),
@@ -2921,7 +2938,7 @@ fn item8_the_production_run_needs_the_startup_context_its_identity_binds() {
         let error = production::run(
             ops,
             &claimed,
-            &context,
+            context,
             &startup,
             &qualification::VerifiedSuffixQualification::for_test(measurement),
             &successor_route(&world),
@@ -2942,5 +2959,31 @@ fn item8_the_production_run_needs_the_startup_context_its_identity_binds() {
             before,
             "{what}: nothing written"
         );
+    }
+}
+
+/// Item 8 (S3's review L5): every refusal of the seed's ABSENT
+/// authorization keeps custody (K's Pending), and its category tells a
+/// definitive refusal (`Invalid`, which E5 logs at warn) from a changed
+/// authorization (`Changed`) and one that cannot be read now
+/// (`Unreadable`).
+#[test]
+fn item8_b_refusals_are_pending_in_their_own_category() {
+    use super::b1::{AuthorizationError as E, Code, Pending, Support};
+    use crate::server::failover::operations::phase_two::lifecycle::suffix::driver::PortError;
+    let cases = [
+        (E::Refused(Code::Approval), "Invalid"),
+        (E::Refused(Code::Store), "Invalid"),
+        (E::Unsupported(Support::TenantProvenance), "Invalid"),
+        (E::Pending(Pending::Changed), "Changed"),
+        (E::Pending(Pending::Readback), "Unreadable"),
+        (E::Pending(Pending::Unreadable), "Unreadable"),
+    ];
+    for (error, category) in cases {
+        let case = format!("{error:?}");
+        let PortError::Pending(reason) = super::authorization_pending(error) else {
+            panic!("{case}: custody is kept")
+        };
+        assert_eq!(reason.category, category, "{case}");
     }
 }

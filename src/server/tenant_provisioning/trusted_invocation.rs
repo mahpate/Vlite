@@ -47,6 +47,7 @@ use crate::server::{
     control_state::{self, Objects},
     failover::operations::phase_two::lifecycle::suffix::{
         contract,
+        driver::PortError,
         qualification::{
             ArtifactRef, AuthenticatedAcceptor, CampaignBinding, D9Candidate, LiveBindings,
             Prerequisite, Runtime, S7Evidence, TrustedStoreScope,
@@ -938,16 +939,17 @@ impl NoReadersCampaign {
     /// The seed's ABSENT authorization the held transfer names (WP-B1's
     /// retained object), which K's plan binding carries (section 16): B's
     /// loader over the held transfer's target, with this invocation's sets
-    /// and archive target, as B's own roster reads it. Its errors are K's,
-    /// as B maps them.
+    /// and archive target, as B's own roster reads it. Its refusals are
+    /// K's Pending (`authorization_pending`), so custody is kept.
     pub(in crate::server) fn no_readers_authorization(
         &self,
-    ) -> Result<closure::ObjectRef, ClosureError> {
+    ) -> Result<closure::ObjectRef, PortError> {
         let intent = self.held.intent();
         let Payload::Transfer { target, .. } = &intent.payload else {
-            return Err(ClosureError::Invalid(
-                "the held operation is not a transfer",
-            ));
+            return Err(PortError::Pending(contract::PendingReason {
+                category: "Invalid".into(),
+                subject: "K: the held operation is not a transfer".into(),
+            }));
         };
         let origin = b1::ResolvedSeedOrigin::from_transfer(
             self.invocation.sets(),
@@ -959,18 +961,40 @@ impl NoReadersCampaign {
         );
         b1::load_no_readers_authorization(&origin)
             .map(|seed| seed.reference().clone())
-            .map_err(|error| match error {
-                b1::AuthorizationError::Pending(b1::Pending::Changed) => {
-                    ClosureError::Changed("seed authorization changed")
-                }
-                b1::AuthorizationError::Refused(_) => {
-                    ClosureError::Invalid("seed authorization refused")
-                }
-                b1::AuthorizationError::Pending(_) | b1::AuthorizationError::Unsupported(_) => {
-                    ClosureError::Unavailable("seed authorization unavailable")
-                }
-            })
+            .map_err(authorization_pending)
     }
+}
+
+/// B's refusal of the seed's ABSENT authorization, as K's Pending (S3's
+/// review L5). Custody is kept in every case, and the category tells a
+/// definitive refusal from a wait:
+/// - refused or unsupported is definitive: `Invalid`, which E5 logs at
+///   warn;
+/// - a changed authorization is `Changed`;
+/// - one that cannot be read now is `Unreadable`.
+fn authorization_pending(error: b1::AuthorizationError) -> PortError {
+    let (category, subject) = match error {
+        b1::AuthorizationError::Refused(code) => (
+            "Invalid",
+            format!("K: the seed's ABSENT authorization is refused ({code:?})"),
+        ),
+        b1::AuthorizationError::Unsupported(support) => (
+            "Invalid",
+            format!("K: the seed's ABSENT authorization is unsupported ({support:?})"),
+        ),
+        b1::AuthorizationError::Pending(b1::Pending::Changed) => (
+            "Changed",
+            "K: the seed's ABSENT authorization changed".to_owned(),
+        ),
+        b1::AuthorizationError::Pending(_) => (
+            "Unreadable",
+            "K: the seed's ABSENT authorization is unreadable".to_owned(),
+        ),
+    };
+    PortError::Pending(contract::PendingReason {
+        category: category.into(),
+        subject,
+    })
 }
 
 /// The ABSENT roster K's plan names (AB1): WP-B1's approval digest, and
