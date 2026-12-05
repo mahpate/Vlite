@@ -36,7 +36,7 @@ fn pending(category: &str, subject: &str) -> PortError {
     })
 }
 
-pub(super) trait ClaimHistory: Send + Sync {
+pub(in crate::server) trait ClaimHistory: Send + Sync {
     fn registered(&self, nonce: &str) -> Evidence<ClaimEvidence>;
 }
 
@@ -48,7 +48,7 @@ pub(super) trait ClaimHistory: Send + Sync {
 /// record: C2c's `ClaimRequest::requests`, and `Membership::lookup`'s
 /// contract (dd009-s2-membership.md section 5).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ClaimEvidence {
+pub(in crate::server) struct ClaimEvidence {
     pub nonce: String,
     pub operation_id: String,
     pub epoch: u64,
@@ -120,7 +120,7 @@ impl ClaimHistory for LocalClaimHistory {
 /// runs on the control side, so it cannot read the successor's volume. A
 /// nonce the ledger has not linked is `Missing`, which S answers as Pending,
 /// or as the fence once the authority is past E (S-3).
-pub(super) struct MembershipClaimHistory {
+pub(in crate::server) struct MembershipClaimHistory {
     sets: cloud::Sets,
     epoch: u64,
 }
@@ -128,7 +128,7 @@ pub(super) struct MembershipClaimHistory {
 impl MembershipClaimHistory {
     /// `sets` must be the adapter's own trusted store sets; `epoch` is the
     /// epoch the attempts claim, T's E+1.
-    pub(super) fn new(sets: cloud::Sets, epoch: u64) -> Self {
+    pub(in crate::server) fn new(sets: cloud::Sets, epoch: u64) -> Self {
         Self { sets, epoch }
     }
 }
@@ -161,7 +161,7 @@ fn same_store(attempt: &cloud::Target, target: &cloud::Target) -> bool {
 }
 
 /// E5's `StartupPort` for one suffix-owned transfer (packet S).
-pub(super) struct StartupAdapter {
+pub(in crate::server) struct StartupAdapter {
     sets: cloud::Sets,
     target: cloud::Target,
     authority_store_id: String,
@@ -173,7 +173,7 @@ impl StartupAdapter {
     /// Inputs come from the trusted target/context resolver, never the claim
     /// or a CLI projection. `sets` must be connected to `target`; its store
     /// ID is independently bound by the invocation's accepted context.
-    pub(super) fn new(
+    pub(in crate::server) fn new(
         sets: cloud::Sets,
         target: cloud::Target,
         authority_store_id: String,

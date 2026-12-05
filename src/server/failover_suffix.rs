@@ -51,6 +51,10 @@ mod route_adapter;
 /// E7 packet S: the startup port.
 #[path = "failover_suffix/startup_adapter.rs"]
 mod startup_adapter;
+/// S2's offline world (`tenant_provisioning/suffix_world.rs`) drives the
+/// startup port directly. Test-only, and the module stays private.
+#[cfg(test)]
+pub(in crate::server) use startup_adapter::{ClaimHistory, MembershipClaimHistory, StartupAdapter};
 
 /// Where a transfer's suffix stands after a run.
 #[derive(Debug, PartialEq, Eq)]
