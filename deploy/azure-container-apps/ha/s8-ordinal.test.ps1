@@ -9,6 +9,36 @@ function Assert($Value, [string]$Message) {
     $script:Checks++
     if (-not $Value) { throw $Message }
 }
+# PowerShell resolves variable, type, member, command and parameter names with OrdinalIgnoreCase, and binds a
+# parameter by any prefix of its name or alias; an ambiguous prefix fails to bind.
+function Test-SyntaxName([string]$Value, [string[]]$Names) {
+    foreach ($name in $Names) {
+        if ([string]::Equals($Value, $name, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+function Test-SyntaxParameter([string]$Value, [string[]]$Names) {
+    foreach ($name in $Names) {
+        if ($name.StartsWith($Value, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+# Built-in aliases, the same on both shells; a module-qualified name resolves to its last segment.
+$commandSpellings = @(@('Sort-Object', 'sort'), @('Group-Object', 'group'), @('Compare-Object', 'compare', 'diff'),
+    @('Get-Unique', 'gu'), @('Select-Object', 'select'), @('Select-String', 'sls'), @('Where-Object', 'where', '?'))
+function Get-SyntaxCommand($Ast) {
+    $name = [string]$Ast.GetCommandName()
+    $name = $name.Substring($name.LastIndexOf([char]'\') + 1)
+    foreach ($spellings in $commandSpellings) {
+        if (Test-SyntaxName $name $spellings) { return $spellings[0] }
+    }
+    return ''
+}
+# Where-Object's comparison parameters; the I-prefixed names are their aliases.
+$whereComparisons = @(foreach ($prefix in @('', 'C', 'I')) {
+    foreach ($op in @('EQ', 'NE', 'GT', 'LT', 'GE', 'LE', 'Like', 'NotLike', 'Match', 'NotMatch',
+        'Contains', 'NotContains', 'In', 'NotIn')) { $prefix + $op }
+})
 function Test-NonTextOperand($Node) {
     if ($Node -is [Management.Automation.Language.ParenExpressionAst] -and
         $Node.Pipeline -is [Management.Automation.Language.PipelineAst] -and $Node.Pipeline.PipelineElements.Count -eq 1 -and
@@ -17,7 +47,7 @@ function Test-NonTextOperand($Node) {
     }
     if ($Node -is [Management.Automation.Language.ConstantExpressionAst] -and $Node.Value -is [ValueType]) { return $true }
     if ($Node -is [Management.Automation.Language.VariableExpressionAst]) {
-        return $Node.VariablePath.UserPath -cin @('null', 'true', 'false', 'LASTEXITCODE')
+        return (Test-SyntaxName $Node.VariablePath.UserPath @('null', 'true', 'false', 'LASTEXITCODE'))
     }
     if ($Node -is [Management.Automation.Language.ConvertExpressionAst]) {
         $typeName = $Node.Type.TypeName.FullName.ToLowerInvariant()
@@ -27,9 +57,15 @@ function Test-NonTextOperand($Node) {
             'single', 'double', 'decimal', 'float', 'bool', 'boolean', 'bigint', 'numerics.biginteger')
     }
     if ($Node -is [Management.Automation.Language.MemberExpressionAst]) {
-        return $Node.Member.Value -cin @('Count', 'Length', 'LongLength', 'get_Count', 'get_Length')
+        return (Test-SyntaxName $Node.Member.Value @('Count', 'Length', 'LongLength', 'get_Count', 'get_Length'))
     }
     return $false
+}
+function Test-ScannedModule([string]$Name) {
+    # Windows resolves file names case-insensitively.
+    $key = $Name.ToLowerInvariant()
+    return ([string]::Equals($key, 'qualify-disposable-writer.ps1', [StringComparison]::Ordinal) -or
+        ($key -cmatch '\As8-.*\.ps1\z' -and $key -cnotmatch '(?:\.test\.ps1\z|test-helper)'))
 }
 function Get-OrdinalViolations($Ast, [string]$Text) {
     $fixtureTokens = $null; $fixtureErrors = $null
@@ -55,31 +91,39 @@ function Get-OrdinalViolations($Ast, [string]$Text) {
         } elseif ($node -is [Management.Automation.Language.InvokeMemberExpressionAst]) {
             $name = $node.Member.Value
             $stringStatic = $node.Static -and $node.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
-                $node.Expression.TypeName.FullName -cin @('string', 'System.String')
-            if ((-not $node.Static -and $name -cin @('ToLower', 'ToUpper')) -or
-                ((-not $node.Static -and $name -cin @('StartsWith', 'EndsWith', 'IndexOf', 'LastIndexOf', 'CompareTo')) -or
-                    ($stringStatic -and $name -ieq 'Compare'))) {
+                (Test-SyntaxName $node.Expression.TypeName.FullName @('string', 'System.String'))
+            if ((-not $node.Static -and (Test-SyntaxName $name @('ToLower', 'ToUpper'))) -or
+                ((-not $node.Static -and (Test-SyntaxName $name @('StartsWith', 'EndsWith', 'IndexOf', 'LastIndexOf', 'CompareTo'))) -or
+                    ($stringStatic -and (Test-SyntaxName $name @('Compare'))))) {
                 $ordinal = @($node.Arguments | Where-Object {
                     $_ -is [Management.Automation.Language.MemberExpressionAst] -and $_.Static -and
                     $_.Expression -is [Management.Automation.Language.TypeExpressionAst] -and
-                    $_.Expression.TypeName.FullName -cin @('StringComparison', 'System.StringComparison') -and
-                    $_.Member.Value -ceq 'Ordinal'
+                    (Test-SyntaxName $_.Expression.TypeName.FullName @('StringComparison', 'System.StringComparison')) -and
+                    (Test-SyntaxName $_.Member.Value @('Ordinal'))
                 }).Count -gt 0
-                $char = $name -cin @('IndexOf', 'LastIndexOf') -and $node.Arguments.Count -gt 0 -and
+                $char = (Test-SyntaxName $name @('IndexOf', 'LastIndexOf')) -and $node.Arguments.Count -gt 0 -and
                     $node.Arguments[0] -is [Management.Automation.Language.ConvertExpressionAst] -and
-                    $node.Arguments[0].Type.TypeName.FullName -cin @('char', 'System.Char')
-                if ($name -cin @('ToLower', 'ToUpper') -or (-not $ordinal -and -not $char)) { $rule = 'R4' }
+                    (Test-SyntaxName $node.Arguments[0].Type.TypeName.FullName @('char', 'System.Char'))
+                if ((Test-SyntaxName $name @('ToLower', 'ToUpper')) -or (-not $ordinal -and -not $char)) { $rule = 'R4' }
             }
         } elseif ($node -is [Management.Automation.Language.CommandAst]) {
-            $name = $node.GetCommandName()
+            $name = Get-SyntaxCommand $node
             $parameters = @($node.CommandElements | Where-Object {
                 $_ -is [Management.Automation.Language.CommandParameterAst]
-            } | ForEach-Object { $_.ParameterName })
-            if ($name -cin @('Sort-Object', 'Group-Object', 'Compare-Object', 'Get-Unique') -or
-                ($name -ieq 'Select-Object' -and $parameters -icontains 'Unique') -or
-                ($name -ieq 'Select-String' -and $parameters -inotcontains 'CaseSensitive') -or
-                ($name -ieq 'Where-Object' -and @($parameters | Where-Object {
-                    $_ -imatch '\A[ci]?(?:eq|ne|lt|le|gt|ge|(?:not)?(?:like|match|in|contains))\z'
+            })
+            # -SimpleMatch compares by culture even with -CaseSensitive; 'ca' is CaseSensitive's shortest
+            # unambiguous prefix (Context, Culture), and a switch given a value (-CaseSensitive:$x) does not exempt.
+            if ((Test-SyntaxName $name @('Sort-Object', 'Group-Object', 'Compare-Object', 'Get-Unique')) -or
+                ((Test-SyntaxName $name @('Select-Object')) -and @($parameters | Where-Object {
+                    Test-SyntaxParameter $_.ParameterName @('Unique')
+                }).Count -gt 0) -or
+                ((Test-SyntaxName $name @('Select-String')) -and (@($parameters | Where-Object {
+                    Test-SyntaxParameter $_.ParameterName @('SimpleMatch')
+                }).Count -gt 0 -or @($parameters | Where-Object {
+                    $null -eq $_.Argument -and $_.ParameterName.Length -ge 2 -and (Test-SyntaxParameter $_.ParameterName @('CaseSensitive'))
+                }).Count -eq 0)) -or
+                ((Test-SyntaxName $name @('Where-Object')) -and @($parameters | Where-Object {
+                    -not (Test-SyntaxName $_.ParameterName @('Not')) -and (Test-SyntaxParameter $_.ParameterName $whereComparisons)
                 }).Count -gt 0)) { $rule = 'R5' }
         }
         if ($rule -and $exempt -notcontains $node.Extent.StartLineNumber) {
@@ -118,13 +162,58 @@ $x.IndexOf([char]'x')
 $ast = [Management.Automation.Language.Parser]::ParseInput($rewrite, [ref]$tokens, [ref]$errors)
 Assert ($errors.Count -eq 0) 'ordinal fixture does not parse'
 Assert (@(Get-OrdinalViolations $ast $rewrite).Count -eq 0) 'ordinal fixture must be clean'
+function Get-LineViolations([string]$Text) {
+    $lineTokens = $null; $lineErrors = $null
+    $lineAst = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$lineTokens, [ref]$lineErrors)
+    Assert ($lineErrors.Count -eq 0) "spelling fixture does not parse: $Text"
+    return @(Get-OrdinalViolations $lineAst $Text)
+}
+# Each line spells a refused name another way PowerShell resolves it: in another case, by alias,
+# module-qualified, or by a parameter prefix or alias.
+$spelledRefusals = @(
+    'R4 $x.startswith(''x'')', 'R4 $x.ENDSWITH(''x'')', 'R4 $x.indexOf(''x'')', 'R4 $x.lastindexof(''x'')',
+    'R4 $x.compareTo($y)', 'R4 $x.tolower()', 'R4 $x.ToUPPER()', 'R4 [STRING]::Compare($a, $b)',
+    'R4 [system.string]::COMPARE($a, $b)', 'R4 $x.StartsWith(''x'', [stringcomparison]::ordinalIgnoreCase)',
+    'R4 $x.IndexOf([string]''x'')', 'R4 $x.toupper([StringComparison]::Ordinal)',
+    'R5 $x | sort-object', 'R5 $x | GROUP-OBJECT Name', 'R5 compare-object $a $b', 'R5 $x | get-unique',
+    'R5 $x | sort Name', 'R5 $x | group Name', 'R5 COMPARE $a $b', 'R5 diff $a $b', 'R5 $x | gu',
+    'R5 Microsoft.PowerShell.Utility\Sort-Object -InputObject $x', 'R5 & ''sort-object'' -InputObject $x',
+    'R5 $x | select -Unique', 'R5 $x | Select-Object -u', 'R5 $x | select-object -UNIQUE',
+    'R5 sls x $path', 'R5 select-string x $path', 'R5 Select-String x $path -CaseSensitive:$false',
+    'R5 Select-String x $path -c', 'R5 Select-String x $path -CaseSensitive -SimpleMatch', 'R5 sls x $path -ca -s',
+    'R5 $x | where Name -eq ''x''', 'R5 $x | ? Name -Match ''x''', 'R5 $x | Where-Object Name -mat ''x''',
+    'R5 $x | where-object Name -NotCont ''x''', 'R5 $x | Where-Object Name -ieq ''x''',
+    'R5 $x | Where-Object Name -IIn $set', 'R5 $x | Where-Object Name -ie ''x''', 'R5 $x | Where-Object Name -CLike ''x*''')
+foreach ($case in $spelledRefusals) {
+    $rule = $case.Substring(0, 2); $text = $case.Substring(3)
+    $hits = @(Get-LineViolations $text)
+    Assert ($hits.Count -eq 1 -and [string]::Equals([string]$hits[0].Rule, $rule, [StringComparison]::Ordinal)) (
+        "spelling must refuse $rule once: $text (got $($hits.Count): $(@($hits | ForEach-Object { $_.Rule }) -join ','))")
+}
+$spelledClean = @(
+    '$x -eq $NULL', '$True -ne $x', '$x -eq $FALSE', '$LastExitCode -ne $exit', '$keys.count -eq $n',
+    '$x.LENGTH -gt $limit', '$x.longLength -gt $limit', '$keys.GET_COUNT() -gt $limit', '$x.get_length() -gt $limit',
+    '$x.StartsWith(''x'', [stringcomparison]::ordinal)', '$x.EndsWith(''x'', [System.StringComparison]::ORDINAL)',
+    '$x.IndexOf([CHAR]''x'')', '$x.LastIndexOf([system.char]''x'')', '$x.indexof([char]''x'')', '[STRING]::CompareOrdinal($a, $b)',
+    '$x | select -First 1', '$x | where { $_.Count -gt 0 }', 'sls x $path -CaseSensitive',
+    'Select-String x $path -casesens', 'Select-String x $path -CA', '$x | Where-Object -Not Name', '& $command -InputObject $x')
+foreach ($text in $spelledClean) {
+    $hits = @(Get-LineViolations $text)
+    Assert ($hits.Count -eq 0) "spelling must be clean: $text (got $($hits.Count): $(@($hits | ForEach-Object { $_.Rule }) -join ','))"
+}
+foreach ($name in @('qualify-disposable-writer.ps1', 'Qualify-Disposable-Writer.ps1', 's8-x.ps1', 'S8-X.PS1', 's8-x.Ps1')) {
+    Assert (Test-ScannedModule $name) "module must be scanned: $name"
+}
+foreach ($name in @('s8-x.test.ps1', 'S8-X.TEST.PS1', 's8-test-helper.ps1', 'S8-Test-Helper.ps1', 's8-x.ps1.bak',
+    'x-s8-x.ps1', 'qualify-disposable-writer.test.ps1', 'test.ps1')) {
+    Assert (-not (Test-ScannedModule $name)) "file must not be scanned: $name"
+}
 foreach ($name in $pending) {
     Assert (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf) "pending module missing: $name"
 }
 $total = 0
 foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -File) {
-    if (-not ([string]::Equals($file.Name, 'qualify-disposable-writer.ps1', [StringComparison]::Ordinal) -or
-        ($file.Name -cmatch '\As8-.*\.ps1\z' -and $file.Name -cnotmatch '(?:\.test\.ps1\z|test-helper)'))) { continue }
+    if (-not (Test-ScannedModule $file.Name)) { continue }
     $ast = [Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
     Assert ($errors.Count -eq 0) "$($file.Name): parse errors: $errors"
     if ([Array]::IndexOf([string[]]$pending, $file.Name) -ge 0) { continue }
