@@ -11,7 +11,10 @@ Phase 1 runs from its own external s8-image-inputs manifest, before the deployme
   linux/amd64) from a byte-exact worktree of candidateSha, and reads the digest back;
 - it writes the image receipt (vlite.s8-image-receipt/3). Phase 2 pins the digest and binds the
   phase-1 plan, registry markers and baseline by hash: it never takes its own baseline (the run
-  ACR is tagged by then), it admits this one only by the receipt's hash.
+  ACR is tagged by then), it admits this one only by the receipt's hash;
+- then it captures the image's own help from the receipt's digest (s8-image-help.ps1, rehearsal
+  ruling 9) and writes it create-only: s8-inputs' configurations.localImageHelp. A refusal there
+  still leaves the receipt.
 Every Azure-facing step goes through the injectable transport and runner, so the suites run it
 offline. The CLI refuses Image until the coordinator's go; a failure after the ACR create leaves
 it to exact-ID cleanup under the phase-1 plan, ledger and baseline.
@@ -218,16 +221,16 @@ function ConvertTo-VLiteS8ImageReceiptBytes($Receipt) {
 
 function Invoke-VLiteS8ImagePhase {
     # Phase 1, offline-testable: the transport and runner are injected. Returns the plan, ledger,
-    # baseline hash and receipt; the CLI refuses Image until the coordinator's go.
+    # baseline hash, receipt and the help's hash and run ID; the CLI refuses Image until the coordinator's go.
     param($Inputs, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath,
-        [string]$BaselinePath, [string]$ReceiptPath, [string]$Repository = $script:VLiteS8Repo,
+        [string]$BaselinePath, [string]$ReceiptPath, [string]$HelpPath, [string]$Repository = $script:VLiteS8Repo,
         [string]$BuildRoot = [IO.Path]::GetTempPath(), [scriptblock]$Runner = $script:VLiteS8BuildRunner,
         [scriptblock]$Remove = { param($Path) [IO.Directory]::Delete($Path, $true) })
     $validation = Test-VLiteS8ImageInputs $Inputs $LocalState
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
     $plan = New-VLiteS8ImagePlan $Inputs
     $outputs = @{}
-    foreach ($pair in @(@('ledger', $LedgerPath), @('baseline', $BaselinePath), @('image receipt', $ReceiptPath))) {
+    foreach ($pair in @(@('ledger', $LedgerPath), @('baseline', $BaselinePath), @('image receipt', $ReceiptPath), @('image help', $HelpPath))) {
         $outputs[$pair[0]] = Assert-VLiteS8ExternalPath $pair[1] $pair[0]
         if (Test-Path -LiteralPath $outputs[$pair[0]]) { throw "the $($pair[0]) file already exists; phase 1 never replaces one" }
     }
@@ -239,7 +242,10 @@ function Invoke-VLiteS8ImagePhase {
     $receipt = New-VLiteS8ImageReceipt $plan $intent $build $baselineSha256
     $bytes = ConvertTo-VLiteS8ImageReceiptBytes $receipt
     Write-VLiteS8NewFile $outputs['image receipt'] $bytes
+    # Rehearsal ruling 9: the help of the receipt's digest, after the receipt, so a refusal leaves the receipt.
+    $help = Invoke-VLiteS8ImageHelp $plan $receipt.digest @($build.buildRunId, $build.binary_run_id) $Repository $BuildRoot $Runner $Remove
+    Write-VLiteS8NewFile $outputs['image help'] $help.bytes
     return @{ plan = $plan; ledger = $ledger; baselineSha256 = $baselineSha256; receipt = $receipt
-        receiptSha256 = (Get-VLiteS8Sha256 $bytes)
+        receiptSha256 = (Get-VLiteS8Sha256 $bytes); helpSha256 = $help.sha256; helpRunId = $help.help_run_id
         reference = "$($plan.image.loginServer)/$($plan.image.repository)@$($build.digest)" }
 }

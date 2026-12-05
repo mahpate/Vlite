@@ -420,7 +420,8 @@ function Get-VLiteS8KeygenCommand($Plan) {
 
 function Get-VLiteS8ImageCommands($Plan) {
     # Invoke-VLiteS8ImagePhase: the baseline, the run ACR's create, then the image build from a
-    # byte-exact worktree of candidateSha, removed afterwards.
+    # byte-exact worktree of candidateSha, removed afterwards; once the receipt is written, the
+    # image's help from its digest (s8-image-help.ps1, rehearsal ruling 9), with the hash's arguments.
     if ($Plan.phase -cne 'image') { throw 'not a phase-1 plan' }
     $repository = $script:VLiteS8RepositoryPlaceholder
     $worktree = $script:VLiteS8WorktreePlaceholder
@@ -437,7 +438,9 @@ function Get-VLiteS8ImageCommands($Plan) {
         (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageHashArguments $Plan '<binary-hash-task>') 'binary-hash'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageHashLogArguments $Plan '<binary-run-id>') 'binary-hash-logs'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $repository, 'worktree', 'remove', '--force', $worktree) 'cleanup'),
-        (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $repository, 'worktree', 'prune') 'cleanup'))
+        (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $repository, 'worktree', 'prune') 'cleanup'),
+        (New-VLiteS8LocalCommand 'image' 'image-help' 'az' (Get-VLiteS8ImageHashArguments $Plan '<image-help-task>') 'image-help'),
+        (New-VLiteS8LocalCommand 'image' 'image-help' 'az' (Get-VLiteS8ImageHashLogArguments $Plan '<image-help-run-id>') 'image-help-logs'))
     return ,$commands
 }
 

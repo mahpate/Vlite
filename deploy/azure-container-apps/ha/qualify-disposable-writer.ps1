@@ -128,6 +128,7 @@ param(
 . (Join-Path $PSScriptRoot 's8-driver-steps.ps1')
 . (Join-Path $PSScriptRoot 's8-build.ps1')
 . (Join-Path $PSScriptRoot 's8-image.ps1')
+. (Join-Path $PSScriptRoot 's8-image-help.ps1')
 . (Join-Path $PSScriptRoot 's8-capacity.ps1')
 . (Join-Path $PSScriptRoot 's8-plan-commands.ps1')
 . (Join-Path $PSScriptRoot 's8-scenarios.ps1')

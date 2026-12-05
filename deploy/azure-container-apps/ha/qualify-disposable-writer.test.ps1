@@ -854,7 +854,7 @@ try {
     $retiredLineage = @("'lineage'", ('"identity.lineage is retired (decision 35(h) ruling 3): seed-publish generates the lineage, ' +
         'and the run identity takes it from the binding step''s scope.lineage"'))
     foreach ($module in 'qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-secrets.ps1', 's8-driver-steps.ps1', 's8-build.ps1',
-        's8-image.ps1', 's8-plan-commands.ps1', 's8-scenarios.ps1', 's8-capacity.ps1', 's8-log-channel.ps1', 's8-evidence-store.ps1') {
+        's8-image.ps1', 's8-image-help.ps1', 's8-plan-commands.ps1', 's8-scenarios.ps1', 's8-capacity.ps1', 's8-log-channel.ps1', 's8-evidence-store.ps1') {
         $named = @(Get-LineageTokens $module)
         $expected = @()
         if ($module -ceq 'qualify-disposable-writer.ps1') { $expected = $retiredLineage }
@@ -866,7 +866,7 @@ try {
     Assert (($lineageReaders -join ',') -ceq 'Assert-VLiteS8RunIdentity,ConvertFrom-VLiteS8WitnessEvent,Test-VLiteS8AuthorityShow') "The evidence module reads a lineage outside its post-seed readers: $($lineageReaders -join ', ')"
     # h-wiring step 7 adds one post-seed module, the checkpoint (s8-checkpoint.ps1): that is where a reader of the
     # binding's scope lineage belongs. Its incarnations, seed objects, ledger and policy approval need none, so its
-    # reader list is exactly empty, and the eleven modules above stay the pre-seed list. C3's foundation
+    # reader list is exactly empty, and the twelve modules above stay the pre-seed list. C3's foundation
     # (s8-foundation.ps1) is the second: it binds the run's directory, principals, binary, platform and plans, and
     # needs none either.
     foreach ($postSeed in 's8-checkpoint.ps1', 's8-foundation.ps1') {
@@ -2820,6 +2820,10 @@ try {
     $script:E2Change = @{}
     $script:E2Digest = "sha256:$('a' * 64)"
     $script:E2Run = { @{ runId = 'ca7'; status = 'Succeeded'; outputImages = @(@{ registry = $login; repository = 'vlite-s8'; tag = $sha; digest = $script:E2Digest }) } }
+    # Rehearsal ruling 9: the image's help, as `az acr task logs` prints it around the help run's container output.
+    $e2HelpText = "usage: vlite-server <database-path> $script:VLiteS8HelpLine`nserver flags: $($script:VLiteS8Flags -join ' ')`n"
+    $script:E2HelpLog = "2026/12/05 10:00:02 Launching container with name: acb_step_0`r`nVLITE_S8_HELP_BEGIN`r`n" + $e2HelpText.Replace("`n", "`r`n") +
+        "VLITE_S8_HELP_END`r`nRun ID: cb3 was successful after 10s`r`n"
     $e2Runner = {
         param([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string[]]$Unset)
         $line = "$File $($Arguments -join ' ')"
@@ -2842,11 +2846,20 @@ try {
         if ($line -clike 'az acr run *') {
             $taskPath = Get-VLiteS8ArgumentValue $Arguments '--file'
             $taskBytes = [IO.File]::ReadAllBytes($taskPath)
+            if ((Split-Path -Leaf $taskPath) -ceq 'image-help.yaml') {
+                Assert ([string]::Equals($utf8.GetString($taskBytes), (Get-VLiteS8ImageHelpTask -Registry "vhas8${runId}acr" -Repository 'vlite-s8' -Digest $script:E2Digest), [StringComparison]::Ordinal) -and $taskBytes[0] -eq 118) 'The help task is not pinned to the receipt''s DIGEST, UTF-8 without BOM'
+                Assert ([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($taskPath)) -ceq $toolBuildRoot -and
+                    (Split-Path -Leaf ([IO.Path]::GetDirectoryName($taskPath))) -cmatch "\Avlite-s8-help-$runId-[0-9a-f]{32}\z") 'The help task is outside its private run-owned directory'
+                return @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Succeeded"}'; Stderr = '' }
+            }
             Assert ([string]::Equals($utf8.GetString($taskBytes), (Get-VLiteS8BinaryHashTask -Registry "vhas8${runId}acr" -Repository 'vlite-s8' -Digest $script:E2Digest), [StringComparison]::Ordinal)) 'Hash task is not pinned to the readback DIGEST, UTF-8 without BOM'
             Assert ([string]::Equals([IO.Path]::GetDirectoryName($taskPath), [IO.Path]::GetDirectoryName($script:E2Calls[0].arguments[-2]), [StringComparison]::Ordinal)) 'Hash task is outside the private build directory'
             return @{ ExitCode = 0; Stdout = '{"runId":"cb2","status":"Succeeded"}'; Stderr = '' }
         }
-        if ($line -clike 'az acr task logs *') { return @{ ExitCode = 0; Stdout = ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32)); Stderr = '' } }
+        if ($line -clike 'az acr task logs *') {
+            if ((Get-VLiteS8ArgumentValue $Arguments '--run-id') -ceq 'cb3') { return @{ ExitCode = 0; Stdout = $script:E2HelpLog; Stderr = '' } }
+            return @{ ExitCode = 0; Stdout = ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32)); Stderr = '' }
+        }
         throw "unexpected command: $line"
     }
     function Invoke-E2Build([hashtable]$Change = @{}, [hashtable]$Parameters = @{}) {
@@ -2932,10 +2945,18 @@ try {
     $e2Arm = New-VLiteS8FakeArm
     $e2Transport = New-VLiteS8ArmTransport -Send $e2Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
     $e2Paths = @{ LedgerPath = (Join-Path $scratch 'e2-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-baseline.json')
-        ReceiptPath = (Join-Path $scratch 'e2-receipt.json') }
+        ReceiptPath = (Join-Path $scratch 'e2-receipt.json'); HelpPath = (Join-Path $scratch 'e2-help.txt') }
     $script:E2Change = @{}
     $script:E2Calls.Clear()
     $e2 = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2Transport @e2Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
+    # Ruling 9: after the receipt, the help of its digest, from its own run, written create-only as the help text.
+    $e2HelpBytes = [IO.File]::ReadAllBytes($e2Paths.HelpPath)
+    $e2HelpCalls = @($script:E2Calls | Select-Object -Last 2 | ForEach-Object { $_.line })
+    Assert ([Convert]::ToBase64String($e2HelpBytes) -ceq [Convert]::ToBase64String($utf8.GetBytes($e2HelpText)) -and $e2.helpSha256 -ceq (Get-VLiteS8Sha256 $e2HelpBytes) -and
+        $e2.helpRunId -ceq 'cb3' -and $e2HelpCalls[0] -clike "az acr run --registry vhas8${runId}acr --subscription $subscription * --file *image-help.yaml /dev/null" -and
+        $e2HelpCalls[1] -ceq "az acr task logs --registry vhas8${runId}acr --run-id cb3 --subscription $subscription" -and
+        $script:E2Calls[-3].line -clike 'git -C * worktree prune') "Phase 1 did not capture the image's help after its build, from its own run, as the help text: $($e2HelpCalls -join ' | ')"
+    Assert ((Read-VLiteS8RecordText $scratch @{ path = 'e2-help.txt'; sha256 = $e2.helpSha256 } 'configurations.localImageHelp').Contains($script:VLiteS8HelpLine)) 'The captured help does not read back as configurations.localImageHelp with the frozen line'
     $e2ReceiptBytes = [IO.File]::ReadAllBytes($e2Paths.ReceiptPath)
     $e2BodySha = Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $phase1Plan $phase1Plan.resources[0] $null)
     Assert ([string]::Equals($utf8.GetString($e2ReceiptBytes), (ConvertTo-VLiteS8Canonical $e2.receipt), [StringComparison]::Ordinal) -and $e2ReceiptBytes[-1] -eq 125 -and $e2ReceiptBytes[0] -eq 123 -and $e2.receiptSha256 -ceq (Get-VLiteS8Sha256 $e2ReceiptBytes)) 'The receipt file is not canonical v3 without BOM or trailing LF'
@@ -2959,7 +2980,7 @@ try {
         $e2Put.tags.vliteMeasurementPlan -ceq $phase1Plan.planSha256 -and $e2Put.tags.vliteMeasurementBody -ceq $e2BodySha) 'The registry PUT is not the marked phase-1 body'
     $e2FirstWrite = [array]::IndexOf(@($e2Arm.Requests), $e2Writes[0])
     Assert (@($e2Arm.Requests | Select-Object -First $e2FirstWrite | Where-Object { $_.path -clike '*/resources?*' }).Count -ge 1) 'The baseline was not read before the registry create'
-    Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 4) 'Phase 1 ran another az command'
+    Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 6) 'Phase 1 ran another az command'
     $e2Manifest = Copy-FreshManifest $manifest
     $e2Manifest.image.receipt = @{ path = 'e2-receipt.json'; sha256 = $e2.receiptSha256 }
     $e2Manifest.image.reference = $e2.reference
@@ -3019,11 +3040,11 @@ try {
     $e2FailArm = New-VLiteS8FakeArm
     $e2FailTransport = New-VLiteS8ArmTransport -Send $e2FailArm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
     $e2FailPaths = @{ LedgerPath = (Join-Path $scratch 'e2-fail-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-fail-baseline.json')
-        ReceiptPath = (Join-Path $scratch 'e2-fail-receipt.json') }
+        ReceiptPath = (Join-Path $scratch 'e2-fail-receipt.json'); HelpPath = (Join-Path $scratch 'e2-fail-help.txt') }
     $script:E2Change = @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: build failed' } }
     Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2FailTransport @e2FailPaths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } 'az acr build failed \(exit 1\)'
     $script:E2Change = @{}
-    Assert (-not (Test-Path -LiteralPath $e2FailPaths.ReceiptPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'A failed phase 1 left a receipt or its build directory'
+    Assert (-not (Test-Path -LiteralPath $e2FailPaths.ReceiptPath) -and -not (Test-Path -LiteralPath $e2FailPaths.HelpPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'A failed phase 1 left a receipt, a help file or its build directory'
     $e2FailLedger = Read-VLiteS8Ledger $e2FailPaths.LedgerPath $phase1Plan
     Assert ($e2FailLedger.Count -eq 1 -and $e2FailLedger[0].result -ceq 'Confirmed' -and $e2FailArm.Items.ContainsKey($registryId)) 'A failed phase 1 did not ledger its ACR'
     $e2FailBaseline = Read-VLiteS8BaselineFile $e2FailPaths.BaselinePath $phase1Plan
@@ -3049,12 +3070,33 @@ try {
         $arm = New-VLiteS8FakeArm
         $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) }
         $paths = @{ LedgerPath = (Join-Path $scratch (New-Name 'hash-ledger')); BaselinePath = (Join-Path $scratch (New-Name 'hash-baseline'))
-            ReceiptPath = (Join-Path $scratch (New-Name 'hash-receipt')) }
+            ReceiptPath = (Join-Path $scratch (New-Name 'hash-receipt')); HelpPath = (Join-Path $scratch (New-Name 'hash-help')) }
         $script:E2Change = @{ $case[1] = @{ ExitCode = $case[3]; Stdout = $case[2]; Stderr = 'fixture failure' } }
         $script:E2Calls.Clear()
         Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $transport @paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } $case[4]
-        Assert (-not [IO.File]::Exists($paths.ReceiptPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) "Hash refusal ($($case[0])) left a receipt or build directory"
+        Assert (-not [IO.File]::Exists($paths.ReceiptPath) -and -not [IO.File]::Exists($paths.HelpPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) "Hash refusal ($($case[0])) left a receipt, a help file or a build directory"
         Assert ($script:E2Calls[-2].line -clike 'git -C * worktree remove --force *' -and $script:E2Calls[-1].line -clike 'git -C * worktree prune') "Hash refusal ($($case[0])) skipped worktree cleanup"
+    }
+    # Rehearsal ruling 9: the help runs after the receipt, so a help refusal keeps the receipt for the phase-1
+    # postflight, writes no help file and leaves no directory; only the help's commands follow the build's cleanup.
+    foreach ($case in @(
+        @('a failed help run', @{ 'az acr run *image-help.yaml /dev/null' = @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Failed"}'; Stderr = '' } }, 's8_image_help_refused: help run status', 2),
+        @('a help log without the help', @{ 'az acr task logs * --run-id cb3 *' = @{ ExitCode = 0; Stdout = 'Run ID: cb3 was successful after 10s'; Stderr = '' } }, 's8_image_help_refused: help markers', 2),
+        @('a help run reusing the hash''s ID', @{ 'az acr run *image-help.yaml /dev/null' = @{ ExitCode = 0; Stdout = '{"runId":"cb2","status":"Succeeded"}'; Stderr = '' } },
+            's8_image_help_refused: help run ID malformed or equals another phase-1 run', 1)
+    )) {
+        $arm = New-VLiteS8FakeArm
+        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) }
+        $paths = @{ LedgerPath = (Join-Path $scratch (New-Name 'help-ledger')); BaselinePath = (Join-Path $scratch (New-Name 'help-baseline'))
+            ReceiptPath = (Join-Path $scratch (New-Name 'help-receipt')); HelpPath = (Join-Path $scratch (New-Name 'help-text')) }
+        $script:E2Change = $case[1]
+        $script:E2Calls.Clear()
+        Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $transport @paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } ('\A' + [regex]::Escape($case[2]) + '\z')
+        $lines = @($script:E2Calls | ForEach-Object { $_.line })
+        $after = @($lines | Select-Object -Last $case[3])
+        Assert ([IO.File]::Exists($paths.ReceiptPath) -and -not [IO.File]::Exists($paths.HelpPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0 -and
+            $lines[-1 - $case[3]] -clike 'git -C * worktree prune' -and $after[0] -clike 'az acr run *image-help.yaml /dev/null' -and
+            @($after | Where-Object { $_ -cnotlike 'az acr run *image-help.yaml /dev/null' -and $_ -cnotlike 'az acr task logs * --run-id cb3 *' }).Count -eq 0) "Help refusal ($($case[0])) did not keep the receipt, wrote the help, left a directory or ran another command: $($lines -join ' | ')"
     }
     $script:E2Change = @{}
     # Phase 1 refuses before any Azure call: an existing output, an output in the checkout, bad inputs.
@@ -3065,6 +3107,9 @@ try {
         @('an existing baseline', @{ BaselinePath = $e2Paths.BaselinePath }, 'the baseline file already exists'),
         @('an existing receipt', @{ ReceiptPath = $e2Paths.ReceiptPath }, 'the image receipt file already exists'),
         @('a receipt in the checkout', @{ ReceiptPath = (Join-Path $repoRoot 'receipt.json') }, 'image receipt must be outside the checkout'),
+        @('an existing help file', @{ HelpPath = $e2Paths.HelpPath }, 'the image help file already exists; phase 1 never replaces one'),
+        @('a help file in the checkout', @{ HelpPath = (Join-Path $repoRoot 'help.txt') }, 'image help must be outside the checkout'),
+        @('no help file', @{ HelpPath = '' }, 'missing required input: image help'),
         @('stale inputs', @{ Inputs = (& { $i = Copy-Doc $imageInputs; $i.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o'); $i }) }, 'stale/future'),
         @('a dirty checkout', @{ LocalState = @{ head = $sha; dirty = $true } }, 'dirty/unverified campaign checkout')
     )) {
@@ -3072,12 +3117,12 @@ try {
         $parameters = @{ Inputs = $imageInputs; LocalState = $local; Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e2Runner
             Transport = (New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10)
             LedgerPath = (Join-Path $scratch 'e2-new-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-new-baseline.json')
-            ReceiptPath = (Join-Path $scratch 'e2-new-receipt.json') }
+            ReceiptPath = (Join-Path $scratch 'e2-new-receipt.json'); HelpPath = (Join-Path $scratch 'e2-new-help.txt') }
         foreach ($key in @($case[1].Keys)) { $parameters[$key] = $case[1][$key] }
         $script:E2Calls.Clear()
         Refuses { Invoke-VLiteS8ImagePhase @parameters } $case[2]
         Assert ($arm.Requests.Count -eq 0 -and $script:E2Calls.Count -eq 0) "Phase 1 ($($case[0])) made a call before refusing"
-        foreach ($path in 'e2-new-ledger.jsonl', 'e2-new-baseline.json', 'e2-new-receipt.json') { Assert (-not (Test-Path -LiteralPath (Join-Path $scratch $path))) "Phase 1 ($($case[0])) wrote $path" }
+        foreach ($path in 'e2-new-ledger.jsonl', 'e2-new-baseline.json', 'e2-new-receipt.json', 'e2-new-help.txt') { Assert (-not (Test-Path -LiteralPath (Join-Path $scratch $path))) "Phase 1 ($($case[0])) wrote $path" }
     }
     # Slice E3: phase 2 wired from its start check, and the exact command lists -Mode Plan prints,
     # compared with what the fake ARM and the fake runners record. A list is read through its
@@ -3200,13 +3245,13 @@ try {
     $e3Arm = New-VLiteS8FakeArm
     $e3Transport = New-VLiteS8ArmTransport -Send $e3Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
     $e3Paths = @{ LedgerPath = (Join-Path $scratch 'e3-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e3-baseline.json')
-        ReceiptPath = (Join-Path $scratch 'e3-receipt.json') }
+        ReceiptPath = (Join-Path $scratch 'e3-receipt.json'); HelpPath = (Join-Path $scratch 'e3-help.txt') }
     $script:E2Change = @{}
     $script:E2Calls.Clear()
     $e3One = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e3Transport @e3Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
     $e3OneRequests = @($e3Arm.Requests)
     $e3OneCalls = @($script:E2Calls | ForEach-Object { $_ })
-    # Phase 1's list: the S8 token, the baseline, the ACR create, then the image build's commands.
+    # Phase 1's list: the S8 token, the baseline, the ACR create, then the image build's commands and the help's.
     $e3ImagePlan = Invoke-VLiteS8Qualification Plan $imageInputs $scratch $local { throw 'Plan must not call Azure' }
     Assert ($e3ImagePlan.status -ceq 'S8_PLAN' -and $e3ImagePlan.azureCalls -eq 0 -and $e3ImagePlan.plan.phase -ceq 'image' -and
         $e3ImagePlan.plan.planSha256 -ceq $phase1Plan.planSha256) "Plan refused the phase-1 manifest: $($e3ImagePlan.reasons -join '; ')"
@@ -3219,8 +3264,10 @@ try {
     Assert ((@($e3Limits.TokenArguments) -join ' ') -ceq ($e3Token -join ' ')) 'The live sender asks for another token than the planned one'
     Assert (((ConvertTo-E3Lines $e3OneRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3ImageCommands) -join "`n")) "Phase 1's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3OneRequests) -join "`n")"
     $e3Worktree = $e3OneCalls[0].arguments[-2]
+    # The help's task path exists only at run time, in its own private directory (s8-image-help.ps1).
+    $e3HelpTask = Get-VLiteS8ArgumentValue (@($e3OneCalls | Where-Object { $_.line -clike 'az acr run *image-help.yaml /dev/null' })[0].arguments) '--file'
     $e3Local = @(foreach ($command in @($e3ImageCommands | Where-Object { $_.method -ceq 'RUN' -and $_.purpose -cne 'arm-token' })) {
-        "$($command.file) " + (@($command.arguments | ForEach-Object { $_.Replace('<repository>', $repoRoot).Replace('<worktree>', $e3Worktree).Replace('<binary-hash-task>', (Join-Path ([IO.Path]::GetDirectoryName($e3Worktree)) 'binary-hash.yaml')).Replace('<binary-run-id>', 'cb2') }) -join ' ')
+        "$($command.file) " + (@($command.arguments | ForEach-Object { $_.Replace('<repository>', $repoRoot).Replace('<worktree>', $e3Worktree).Replace('<binary-hash-task>', (Join-Path ([IO.Path]::GetDirectoryName($e3Worktree)) 'binary-hash.yaml')).Replace('<binary-run-id>', 'cb2').Replace('<image-help-task>', $e3HelpTask).Replace('<image-help-run-id>', 'cb3') }) -join ' ')
     })
     Assert ((@($e3OneCalls | ForEach-Object { $_.line }) -join "`n") -ceq ($e3Local -join "`n")) "Phase 1's local commands differ from its command list:`n$($e3Local -join "`n")"
     $e3ImagePut = @($e3ImageCommands | Where-Object { $_.method -ceq 'PUT' })

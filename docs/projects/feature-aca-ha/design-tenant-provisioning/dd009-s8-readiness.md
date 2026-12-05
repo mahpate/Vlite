@@ -4,7 +4,7 @@
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
-  - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-plan-commands.ps1` (the printed command lists), `s8-driver-steps.ps1` (the driver step jobs), `s8-scenarios.ps1` (the scenario table), `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks) and `s8-c4-evidence.ps1` (the C4 collector);
+  - `s8-arm-transport.ps1` (ARM), `s8-secrets.ps1` (secrets and keygen), `s8-build.ps1` (the tool build), `s8-image.ps1` (phase 1), `s8-image-help.ps1` (phase 1's capture of the image's help, rehearsal ruling 9), `s8-plan-commands.ps1` (the printed command lists), `s8-driver-steps.ps1` (the driver step jobs), `s8-scenarios.ps1` (the scenario table), `s8-disposable-writer-evidence.ps1` (evidence, budget and witness checks) and `s8-c4-evidence.ps1` (the C4 collector);
   - three modules the h-wiring slice wires into phase 2: `s8-log-channel.ps1` (the run actor's Log Analytics preflight, and a driver step's output lines), `s8-evidence-store.ps1` (the evidence container's readiness probe, and the create-only evidence publisher and reader) and `s8-checkpoint.ps1` (phase 2's checkpoint, after the seed step);
   - one module the run doesn't call yet: `s8-capacity.ps1` (the capacity file, section 8).
 - **Safety.** [`dd009-s8-safety.md`](dd009-s8-safety.md) records the harness's safety hardening (pool 1a7ee5eb's findings F1-F6 and its secret-error fix) and the S8 owner's review of it (S1-S5). Creates send `If-None-Match: *` and deletes `If-Match`. Ownership rests on `systemData` as well as the markers. Postflight looks for each run identity's grants anywhere in the subscription (not the run actor's, section 1). Phase two's start, cleanup and postflight compare the full baseline projection. Accepted ARM operations are journaled with their kind and polled, and cleanup reconciles an interrupted delete. Live modes also require `-AttestExclusiveResourceGroup`. A driver step job's create and delete follow the same rules (section 8). Section 1 summarizes these steps; that document has the exact rules.
@@ -170,6 +170,11 @@ Phase 1 (`Invoke-VLiteS8ImagePhase`, `s8-image.ps1`) runs from its own manifest,
    - the phase-1 plan hash, the registry's operation ID, body hash and tags, and the baseline file's SHA-256;
    - `binary_sha256`, the lowercase SHA-256 of `/usr/local/bin/vlite-server`, and `binary_run_id`, the hash run's ACR ID (distinct from the build run).
    The 21 fields use canonical JSON: ordinal key order, printable-ASCII strings of at most 4096 bytes, arrays and objects only. No BOM or trailing LF. Phase 2 accepts only these exact v3 bytes; v2 refuses.
+6. **The image's help** (rehearsal ruling 9, [`dd009-s8-image-help.md`](dd009-s8-image-help.md)). After the receipt is written, so a refusal here still leaves it for the phase-1 postflight:
+   - a one-step ACR task runs `/usr/local/bin/vlite-server --help` in the image named by the receipt's digest, never the tag, between two marker lines that the task prints in split form. It runs with `az acr run`, using the binary hash's arguments, against the run ACR in the S8 subscription; its run ID must differ from the build's and the hash's;
+   - `az acr task logs` of that run is read raw. It must hold exactly one whole begin line and then one whole end line; the lines between them, each printable ASCII, are the help, LF-joined with a final LF, at most 64 KiB;
+   - the help is written create-only to the external help file (`-HelpPath`), and phase 1 returns its SHA-256 and run ID. The operator references that file as `configurations.localImageHelp`, whose frozen line and flags `-Mode ValidateInputs` checks (G2).
+   No local Docker is used. The receipt's schema is unchanged.
 
 ### Phase 2: the deployment
 
@@ -374,7 +379,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the fourteen modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1` and the rest), with phase 2 through the foundation over the fake ARM | 3434 checks | C3_51_COUNT |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the fifteen modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-image-help.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1` and the rest), with phase 2 through the foundation over the fake ARM | 3434 checks | C3_51_COUNT |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 603 checks | 603 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 571 checks | 571 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 553 checks | 553 checks |
