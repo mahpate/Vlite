@@ -2680,10 +2680,10 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
             Some((n, tenant, (PathBuf::from(target), key)))
         }
         None => {
-            if verb != "work" {
-                if let Some(name) = EVIDENCE.into_iter().find(|name| values.contains_key(name)) {
-                    return Err(usage(&format!("{name} applies only with --request")));
-                }
+            if verb != "work"
+                && let Some(name) = EVIDENCE.into_iter().find(|name| values.contains_key(name))
+            {
+                return Err(usage(&format!("{name} applies only with --request")));
             }
             if matches!(verb.as_str(), "work" | "transfer-stage") && values.contains_key("--tenant")
             {
