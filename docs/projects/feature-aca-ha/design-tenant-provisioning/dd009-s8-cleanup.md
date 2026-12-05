@@ -762,3 +762,11 @@ no error on both shells.
 - **The checks behind each observation and attestation:** the processes, the handles, and the activity log behind
   `-AttestAbsent`. They are the caller's and the operator's. The harness reads no Azure Monitor.
 - **Ruling 11's folder:** its Q: location, ACL and 30-day retention.
+
+At the go candidate (batch 72), the first three items are in:
+- the CI child's wiring: `-Mode Cleanup` calls this core through `Invoke-VLiteS8CleanupCommand` (`s8-rehearsal.ps1`)
+  and phase 1's `-Mode Postflight` calls `Invoke-VLiteS8ImagePostflightMode`, both over read-and-delete live transports
+  (`-ReadDelete`); `Format-VLiteS8Result` prints `cleanup=`, and W1a covers this module;
+- R1's ci.yml edit, resolved in the merge;
+- the exporter's cross-check: the rehearsal suite runs the real exporter over a fake `s8-evidence`, through the
+  rehearsal's export step, and `Test-VLiteS8ExportResult` admits both its result and the newest complete export.

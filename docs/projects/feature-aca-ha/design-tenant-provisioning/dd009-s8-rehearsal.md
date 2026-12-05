@@ -62,6 +62,17 @@ below), and only the suites call `Invoke-VLiteS8ImagePhase`, `Invoke-VLiteS8Phas
 | B-POLICY | For the foundation only: an approved W1a and its `producerPolicyApproval`. Without them the rehearsal stops at the checkpoint. | W1a's `drv` conformed (`eabbccf2`); no approval. |
 | The step pools | The coordinator's ruling: each post-checkpoint step's pool is its planned uses plus one spare, at most 10. A spare is pre-created, is never started unless a request is refused or lost, and stays in C4's census. This plan reads the pools from HW4's table (`$script:VLiteS8RequestSteps`) and never restates them. | HW4's table at this base: `d9` 2, `xfer` 3, `work` 3, `stage` 3 and `suffix` 3. |
 
+**At the go candidate (batch 72).** The table records the base, `fa2dd8b9`. Batch 70 put B-HW, C3, N5, S2's capacity
+pipeline (`6895ba6e`), R2a and R2b on HA, and batch 72 carries the rest of R2. At the candidate:
+- the capacity pipeline is wired: phase 2's probe fills `writerImageCapacity` and C3's platform check reads it, so a
+  rehearsal can reach D4's planned stop;
+- N2 and N3 stand as above. The rehearsal's C4 adapter (`Invoke-VLiteS8RehearsalC4`) reads `Test-VLiteS8C4`'s
+  findings, and the checkpoint stop is planned only for a `CANDIDATE` evaluation with no finding (pre-go lane 3, F1);
+- R2 is wired: `-Mode Rehearsal`, the safety probes, `-Mode Plan`'s rehearsal list (R2c), and `-Mode Cleanup` and phase
+  1's `-Mode Postflight` over S3's `s8-cleanup.ps1` ([`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md));
+- the exporter is wired into the rehearsal and `-Mode Cleanup`, and cleanup checks the exporter's own result in full
+  ([`dd009-s8-evidence-export.md`](dd009-s8-evidence-export.md)).
+
 The rulings (section 8) also add command-line work that no mode has today. It is R2's, apart from the cleanup split
 (section 8):
 - `-Mode Rehearsal` and the go's commit (rulings 1 and 2, under "The go" below);
