@@ -3995,7 +3995,10 @@ try {
         ReceiptPath = (Join-Path $scratch 'e3-receipt.json'); HelpPath = (Join-Path $scratch 'e3-help.txt') }
     $script:E2Change = @{}
     $script:E2Calls.Clear()
-    $e3One = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e3Transport @e3Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
+    # Phase 1 runs in a process of its own, -Mode Image's, so it goes through its own transport over the same ARM: phase 2's
+    # transport never holds the registry's creation, and its probe of the registry is recorded not sent (R2b).
+    $e3ImageTransport = New-VLiteS8ArmTransport -Send $e3Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $e3One = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e3ImageTransport @e3Paths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner
     $e3OneRequests = @($e3Arm.Requests)
     $e3OneCalls = @($script:E2Calls | ForEach-Object { $_ })
     # Phase 1's list: the S8 token, the baseline, the ACR create, then the image build's commands and the help's.
