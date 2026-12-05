@@ -554,6 +554,29 @@ pub(in crate::server) fn run(
     driver::run_suffix(ops, held.owned(), held.landed(), context, &ports)
 }
 
+/// K's replay port's binding in one run of `claimed`, as E5's driver asks
+/// for it at `ReaderPlanPrepared`, for the successor's `observed` startup
+/// (test-only). FU-D3-1 asks K's port directly: in a full run, A's
+/// admission checks T's record before E5 reaches K.
+#[cfg(test)]
+pub(in crate::server) fn k_binding(
+    ops: &Operations,
+    claimed: &ClaimedInvocation,
+    context: &IdentityContext,
+    startup: &image_quarantine::Context,
+    route: &control_state::Route,
+    observed: &contract::StartupBinding,
+) -> Result<closure::Binding, PortError> {
+    let ports =
+        ProductionPorts::new(ops, claimed, context, startup, route).map_err(PortError::Refused)?;
+    let held = claimed.held();
+    let identity = held
+        .owned()
+        .identity(held.landed(), context)
+        .map_err(PortError::Refused)?;
+    ports.closure().binding(&identity, observed)
+}
+
 #[cfg(test)]
 #[path = "production_tests.rs"]
 mod tests;

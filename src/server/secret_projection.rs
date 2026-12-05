@@ -39,24 +39,36 @@ const MOUNT: &str = "/run/vlite";
 /// The largest runtime configuration bound (`gateway_trust::MAX_CONFIG_BYTES`).
 const MAX_FILE_BYTES: u64 = 65_536;
 
-/// The mounted file names per role, in byte order; mirrors
-/// `secret-materialization.ps1` and `templates.ps1`.
-fn role_files(role: &str) -> Option<&'static [&'static str]> {
-    match role {
-        "gateway" => Some(&[
+/// The mounted file names per role, in byte order. `capacity` is a writer
+/// started with `--writer-image-capacity-file` (disposable-v1, DD-009 S2
+/// section 8), whose measured capacity profile is projected beside its
+/// archive policy. `templates.ps1` projects every set and
+/// `secret-materialization.ps1` plans the legacy ones;
+/// `disposable-writer-template.test.ps1` compares all three as written here.
+fn role_files(role: &str, capacity: bool) -> Option<&'static [&'static str]> {
+    match (role, capacity) {
+        ("gateway", false) => Some(&[
             "control-target.json",
             "gateway.json",
             "public-keys.json",
             "signing-key",
         ]),
-        "writer" => Some(&[
+        ("writer", false) => Some(&[
             "archive-policy.json",
             "archive-target.json",
             "control-target.json",
             "public-keys.json",
             "trust.json",
         ]),
-        "reader" => Some(&[
+        ("writer", true) => Some(&[
+            "archive-policy.json",
+            "archive-target.json",
+            "control-target.json",
+            "public-keys.json",
+            "trust.json",
+            "writer-image-capacity.json",
+        ]),
+        ("reader", false) => Some(&[
             "archive-target.json",
             "control-target.json",
             "public-keys.json",
@@ -140,7 +152,7 @@ impl SecretProjection {
         let (role, files) = ["gateway", "writer", "reader"]
             .into_iter()
             .find(|known| *known == role)
-            .and_then(|known| Some((known, role_files(known)?)))
+            .and_then(|known| Some((known, role_files(known, false)?)))
             .ok_or_else(|| invalid("role must be gateway, writer or reader"))?;
         let generation = generation
             .parse::<u32>()
@@ -169,6 +181,23 @@ impl SecretProjection {
                 self.role
             )))
         }
+    }
+
+    /// Plans the measured capacity profile of a writer started with
+    /// `--writer-image-capacity-file` (`capacity_file`, disposable-v1): the
+    /// file is then required. Without the flag the plan is unchanged, so a
+    /// mounted capacity profile stays unplanned.
+    pub fn plan_writer_image_capacity(self, capacity_file: bool) -> Result<Self, String> {
+        if !capacity_file {
+            return Ok(self);
+        }
+        let files = role_files(self.role, true).ok_or_else(|| {
+            invalid(&format!(
+                "the {} role reads no writer image capacity file",
+                self.role
+            ))
+        })?;
+        Ok(Self { files, ..self })
     }
 
     /// Public gateway `/ready` must not expose a fingerprint of its secret files.
@@ -520,6 +549,113 @@ mod tests {
         assert_eq!(
             body["error"]["code"], "secret_projection_incomplete",
             "{body}"
+        );
+        assert_no_contents(&body.to_string(), &vector);
+    }
+
+    /// The mount `templates.ps1` projects for a disposable-v1 writer: the
+    /// writer's five files and its measured capacity profile.
+    fn disposable_writer() -> Value {
+        let mut vector = vector();
+        vector["binding"]["role"] = json!("writer");
+        vector["binding"]["app_name"] = json!("test-writer");
+        vector["files"] = json!({
+            "archive-policy.json": "test-only-writer-archive-policy",
+            "archive-target.json": "test-only-writer-archive-target",
+            "control-target.json": "test-only-writer-control-target",
+            "public-keys.json": "test-only-verify",
+            "trust.json": "test-only-writer-trust",
+            "writer-image-capacity.json": "test-only-writer-image-capacity",
+        });
+        vector
+    }
+
+    #[test]
+    fn only_a_writer_plans_its_capacity_profile_and_the_digest_binds_it() {
+        let vector = disposable_writer();
+        let (dir, projection) = mounted(&vector);
+        assert_eq!(
+            projection
+                .clone()
+                .plan_writer_image_capacity(false)
+                .unwrap()
+                .files,
+            projection.files
+        );
+        let planned = projection.plan_writer_image_capacity(true).unwrap();
+        let report = planned.report().unwrap();
+        assert_eq!(
+            report["files"],
+            json!([
+                "archive-policy.json",
+                "archive-target.json",
+                "control-target.json",
+                "public-keys.json",
+                "trust.json",
+                "writer-image-capacity.json",
+            ])
+        );
+        assert_no_contents(&report.to_string(), &vector);
+        std::fs::write(
+            dir.path().join("writer-image-capacity.json"),
+            "test-only-other-capacity",
+        )
+        .unwrap();
+        assert_ne!(
+            planned.report().unwrap()["projection_sha256"],
+            report["projection_sha256"]
+        );
+        for role in ["gateway", "reader"] {
+            let other =
+                SecretProjection::for_test("test-ha", "test-app", role, "7", dir.path()).unwrap();
+            let error = other.clone().plan_writer_image_capacity(true).unwrap_err();
+            assert!(
+                error.starts_with("secret_projection_binding_invalid"),
+                "{error}"
+            );
+            assert_eq!(
+                other
+                    .clone()
+                    .plan_writer_image_capacity(false)
+                    .unwrap()
+                    .files,
+                other.files
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disposable_writer_is_ready_only_with_its_planned_capacity_file() {
+        let vector = disposable_writer();
+        let (dir, projection) = mounted(&vector);
+        // vlite-server plans the file for a writer started with
+        // --writer-image-capacity-file (disposable-v1).
+        let planned = projection.clone().plan_writer_image_capacity(true).unwrap();
+        let (status, body) = ready(backend().with_secret_projection(Some(planned.clone()))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["secret_projection"], planned.report().unwrap());
+        assert_no_contents(&body.to_string(), &vector);
+
+        // Without the flag the plan is unchanged: the capacity file is unplanned.
+        let unflagged = projection.plan_writer_image_capacity(false).unwrap();
+        let (status, body) = ready(backend().with_secret_projection(Some(unflagged))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "secret_projection_incomplete");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("missing: [], unplanned: [writer-image-capacity.json]"),
+            "{message}"
+        );
+
+        // With it, the file is required.
+        std::fs::remove_file(dir.path().join("writer-image-capacity.json")).unwrap();
+        let (status, body) = ready(backend().with_secret_projection(Some(planned))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "secret_projection_incomplete");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("missing: [writer-image-capacity.json], unplanned: []"),
+            "{message}"
         );
         assert_no_contents(&body.to_string(), &vector);
     }

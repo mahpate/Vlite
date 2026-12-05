@@ -1910,7 +1910,7 @@ mod tests {
                     "--tenant",
                     TENANT,
                 ],
-                "is not an option of this command",
+                "invalid_arguments: --tenant applies to transfer-stage only with --request;",
             ),
             (
                 &[

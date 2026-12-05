@@ -209,6 +209,17 @@ impl World {
         binding: CampaignBinding,
         edit: impl FnOnce(&Self, &mut Connected),
     ) -> Result<TrustedInvocation, ApiError> {
+        self.invocation_with(binding, c4(), edit)
+    }
+
+    /// [`Self::invocation`] with the C4 pair `c4`: W6's requested staged run
+    /// takes its own from its request.
+    fn invocation_with(
+        &self,
+        binding: CampaignBinding,
+        c4: C4Refs,
+        edit: impl FnOnce(&Self, &mut Connected),
+    ) -> Result<TrustedInvocation, ApiError> {
         let mut connected = self.connected(&binding);
         edit(self, &mut connected);
         let Connected {
@@ -228,7 +239,7 @@ impl World {
             operations,
             archive,
             evidence,
-            c4(),
+            c4,
         )
     }
 
@@ -704,6 +715,52 @@ fn run_target(target: &Target) -> usize {
         ("s8-evidence", None) => 3,
         other => panic!("not one of the run's targets: {other:?}"),
     }
+}
+
+/// DD-009 decision 41 W6: a drv step's evidence pair (`evidence_pair`),
+/// from one read of `--evidence-target-file` and only its explicit key
+/// file. The connector gets exactly the target that read parsed, and the
+/// pair's prefix is that target's scope prefix. A file that cannot be read,
+/// or a target that is not one container, refuses before anything is
+/// connected.
+#[test]
+fn w6_evidence_pair_connects_the_evidence_target_it_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("evidence.json");
+    std::fs::write(&file, EVIDENCE_TARGET).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(Memory::default());
+    let connected = std::cell::RefCell::new(Vec::new());
+    let connector = |target: &Target, key: Option<Vec<u8>>| {
+        connected.borrow_mut().push((run_target(target), key));
+        Ok(store.clone())
+    };
+    let (evidence, prefix) = evidence_pair_with(&file, None, &connector).unwrap();
+    assert!(Arc::ptr_eq(&evidence, &store));
+    assert_eq!(prefix, EVIDENCE_PREFIX);
+    assert_eq!(*connected.borrow(), [(3, None)]);
+
+    connected.borrow_mut().clear();
+    let error = refused(evidence_pair_with(
+        &dir.path().join("absent.json"),
+        None,
+        &connector,
+    ));
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            "invalid_target",
+            "the evidence target file could not be read"
+        )
+    );
+    std::fs::write(&file, CONTROL_TARGET).unwrap();
+    let error = refused(evidence_pair_with(&file, None, &connector));
+    assert_eq!(error.code, "invalid_target");
+    assert!(
+        error.message.contains("names one container"),
+        "{}",
+        error.message
+    );
+    assert!(connected.borrow().is_empty());
 }
 
 /// Item 8 (the slices 3-4 review's finding 4, G's root of trust): one read
@@ -1534,8 +1591,10 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 /// - Lane I's `authorize` reads the candidate's retained policies first,
 ///   and this fixture retained none.
 /// - S3's provenance derives the acceptance key, and this binding is
-///   outside G's S8 domain. Its prerequisite reader is under the compiled
-///   W1b, a draft. Its WP-B1 reader finds no seed authorization.
+///   outside G's S8 domain. Its WP-B1 reader finds no seed authorization.
+///   Its prerequisite reader is under the compiled W1b, a draft, but for
+///   `s2-c`, this row's, S2's live member fact is read first, and it finds
+///   the successor pending.
 /// - S7's reader reads the candidate's retained W2 result, and this
 ///   fixture retained none.
 /// - S2's `runtime` reads W7, and this fixture retained none. Its capacity
@@ -1596,7 +1655,7 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         (
             "verify_prerequisite",
             invocation.verify_prerequisite(&binding, &candidate.prerequisites[0]),
-            "D9 prerequisite acceptor policy is not approved",
+            UNCLAIMED,
         ),
         (
             "verify_capacity",
@@ -3257,7 +3316,7 @@ fn p5_authorize_is_under_the_compiled_draft_policy() {
     );
 }
 
-/// P5: d9-accept's production connection (`D9Connected`).
+/// P5: d9-accept's production connection (`DrvConnected`).
 /// - It reads its three target files and connects each store from those
 ///   bytes: the control target's, which holds the operation records, then
 ///   the authority, its archive and the evidence store. It takes no binding
@@ -3279,7 +3338,7 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
         std::fs::write(&path, text).unwrap();
         path
     };
-    let files = D9Files {
+    let files = DrvFiles {
         control_target: file("control.json", CONTROL_TARGET),
         control_key: None,
         object: "state.json".into(),
@@ -3310,7 +3369,7 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
         object_id: "00000000-0000-0000-0000-0000000000d2".into(),
         client_id: "00000000-0000-0000-0000-0000000000c1".into(),
     };
-    let connected = D9Connected::connect_with(
+    let connected = DrvConnected::connect_with(
         &files,
         &connector,
         Box::new(move |target: &Target| {
@@ -3375,11 +3434,11 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
     );
 
     connected_to.borrow_mut().clear();
-    let unreadable = D9Files {
+    let unreadable = DrvFiles {
         evidence_target: dir.path().join("absent.json"),
         ..files
     };
-    let error = refused(D9Connected::connect_with(
+    let error = refused(DrvConnected::connect_with(
         &unreadable,
         &connector,
         Box::new(|_: &Target| -> Result<ManagedIdentityClaims, ApiError> { panic!("claims read") }),
@@ -3395,3 +3454,51 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
     );
     assert!(connected_to.borrow().is_empty());
 }
+
+/// Decision 41 section 1.6 (P5): G's `verify_prerequisite` of `s2-c` reads
+/// S2's live member fact (`live_s2::s2c_live_fact`) first, then P4's check
+/// of the retained evidence, which every kind gets. In mode (b), `s2-c`
+/// refuses unless the claimed successor is a disposable-v1 writer of the
+/// admitted file running the binding's executable. A successor that is,
+/// and mode (a), which has no live fact, reach P4's check, which the
+/// compiled draft W1b refuses. `s3-b2` and `cr-s4-1` read no live fact.
+/// The world is S2's owner fixture (`live_s2::tests::S2`).
+#[test]
+fn p5_s2c_reads_s2s_live_fact_then_p4s_check() {
+    use super::live_s2::tests::{CLAIMED, OTHER, S2, bound};
+    const FACT: &str = "s2-c: the claimed successor is not a disposable-v1 writer of the admitted file and the binding's binary";
+    const P4: &str = "D9 prerequisite acceptor policy is not approved";
+    let candidate = candidate();
+    let [s2c, s3b2, crs41] = &candidate.prerequisites;
+    assert_eq!(
+        [s2c.kind, s3b2.kind, crs41.kind],
+        [
+            qualification::PrerequisiteKind::S2C,
+            qualification::PrerequisiteKind::S3B2,
+            qualification::PrerequisiteKind::CrS41,
+        ]
+    );
+    let refuses = |invocation: &TrustedInvocation, prerequisite: &Prerequisite, needle: &str| {
+        let error = refused(invocation.verify_prerequisite(invocation.binding(), prerequisite));
+        assert_eq!(error.code, "qualification_missing", "{}", error.message);
+        assert!(
+            error.message.contains(needle),
+            "{:?}: {}",
+            prerequisite.kind,
+            error.message
+        );
+    };
+    let other = S2::new().claimed(OTHER, CLAIMED);
+    refuses(&other.work(), s2c, FACT);
+    refuses(&other.work(), s3b2, P4);
+    refuses(&other.work(), crs41, P4);
+    let running = S2::new().claimed(&bound(), CLAIMED);
+    refuses(&running.work(), s2c, P4);
+    let seeded = S2::new().seeded();
+    refuses(&seeded.publication(&seeded.retained()), s2c, P4);
+}
+
+/// DD-009 decision 41 W6, step `suffix`: `work --suffix-request <n>`'s
+/// staged run over this world.
+#[path = "trusted_invocation_w6_tests.rs"]
+mod w6;
