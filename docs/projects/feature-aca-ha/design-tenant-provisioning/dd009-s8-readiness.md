@@ -1089,7 +1089,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 - **Why.** Once S2's slice C2 wires S6 slice C into startup, every disposable-v1 writer start requires `--writer-image-capacity-file <json>` (schema `vlite.writer-image-capacity/1`, the shape in `dd009-s6-wiring.md` section 4.3), and startup refuses any drift from it. The coordinator asked for its generator to be designed into the driver first (2026-12-02). The design below is now implemented offline (next bullet), and no Azure call has run it.
 - **Implemented** (2026-12-05; the evidence is the last bullet of this section).
-  - **Inputs.** `configurations.capacity` is the approved capacity record, `vlite.s8-capacity-record/1`, read by `Read-VLiteS8CapacityRecord` against its `sha256` as the approved hash. ValidateInputs refuses a record that isn't approved, carries a fixture or product test profile, or has a missing or extra field, before any Azure call. It also refuses, before any Azure call, a record that doesn't budget every w0 row of the scenario table, and a run beyond the window or below either interval those rows are counted at (the capacity rows ruling, under "S per scenario" below). The s8-inputs version is unchanged.
+  - **Inputs.** `configurations.capacity` is the approved capacity record, `vlite.s8-capacity-record/1`, read by `Read-VLiteS8CapacityRecord` against its `sha256` as the approved hash. ValidateInputs refuses a record that isn't approved, carries a fixture or product test profile, or has a missing or extra field, before any Azure call. It also refuses, before any Azure call, a record that doesn't budget every w0 row of the scenario table, and a run beyond the window or below either interval those rows are counted at (the capacity rows ruling, under "S per scenario" below). The s8-inputs version is unchanged. `Assert-VLiteS8CapacityListed` (S2, the W1b listing ruling of 2026-12-05) refuses, offline, unless W1b at `candidateSha`, read from git, is approved by G's criterion and its `capacity.approved_records` lists the record's SHA-256 exactly once. Run's start check calls it once the CI child wires the call; Rehearsal and Image are exempt. The approvals record's listing is a deliberate non-check: W1b's list is the authoritative one, and D9's `verify_capacity` enforces it.
   - **Body admission** (F2d ruling 1).
     - w0's `--writer-image-root` must be a direct child of `/data` (`Assert-VLiteS8ImageRoot`), and its args must pass `--writer-image-capacity-file /run/vlite/writer-image-capacity.json` exactly once.
     - w0's body and drv's each mount one `vlite-data` `EmptyDir` at `/data`, and nothing else at or under it.
@@ -1280,6 +1280,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - zero, two, malformed, upper-case or short marker lines refuse, and so does a failed run;
   - the platform table maps only `linux/amd64`;
   - a capacity record refuses when it is unapproved, carries a fixture value, or has a missing or extra field;
+  - the W1b listing refuses a draft, an unlisted or twice-listed record, a W1b present only in the working tree, a candidateSha that isn't a commit, and a malformed or oversized W1b. An approved W1b that lists the record once admits it;
   - a probe manifest refuses with another schema, a missing or extra field, no line or a second one, or another binary, OS or architecture than phase 1's (Q1). So does a failed or timed-out execution;
   - the probe's start request carries no template. A drv body refuses with other `args`, another data volume or mount, or other `resources` than the writers'. Phase 2 creates drv first, and no writer before the file exists;
   - a writer body whose `--writer-image-root` is `/data` or deeper than a direct child of it refuses, so the probe never meets a root without a parent;
@@ -1288,6 +1289,33 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - the volume checks: equality admitted and one byte more refused, against the probe's available bytes and inodes and against each size in the allotment table, so C + free_reserve is bound by the smaller of the two;
   - a writer body without the flag, with another path or without the secret refuses, and so does a gw or drv body with it;
   - a drift guard checks that the field list and rules equal C2's parser, the way E4b guards the product's source order.
+- **Evidence for the wiring** (S2, 2026-12-05, offline; pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711). S2's branch `mahpate-ha-s2-capacity` (`6895ba6e`) ports the CI child's `600d8e6d` (on `b22f9379`) onto N5's `fa2dd8b9` and adds the capacity rows ruling, so this evidence replaces that commit's:
+  - green, at `6895ba6e` in a fresh detached worktree, each suite in its own process as CI runs it:
+    - on both shells, `qualify-disposable-writer.test.ps1` passes 3642 checks, `s8-capacity.test.ps1` 647 (641 at `fa2dd8b9`), `s8-log-channel.test.ps1` 618 (547), `s8-scenarios.test.ps1` 649 (603) and `s8-producer-policy.test.ps1` 271, with W1a regenerated last. Every other suite on CI's 5.1 list passes on both shells as on the base;
+    - on pwsh, `disposable-writer-template.test.ps1` passes with 175 refusals (171), and every other suite of CI's pwsh leg passes, `test.ps1` included;
+  - red first, each changed suite against `fa2dd8b9`'s modules, the same on both shells:
+    - `qualify-disposable-writer.test.ps1` stops at its first new check: the image help lacks C2d's help line;
+    - `s8-capacity.test.ps1` evaluates 647 checks and fails the 4 allotment cases, one per CPU tier (0.25, 0.5, 1 and 4): a restore peak plus reserve that fits the node's available bytes but not the tier's allotment is admitted;
+    - `s8-log-channel.test.ps1` stops at the missing bare-line reader, `Get-VLiteS8LogLineQuery`;
+    - `s8-scenarios.test.ps1` stops at the ruling's pinned constants ("the capacity window or intervals changed");
+    - `disposable-writer-template.test.ps1` (pwsh) refuses the writer's capacity secret as an extra secret;
+  - the ruling's own red, its tests against the port (`113451db`), on both shells: `s8-scenarios.test.ps1` stops at the pinned constants, and `qualify-disposable-writer.test.ps1` admits "a capacity record one byte short of the binding row";
+  - mutants: single edits in each changed module, each family with a comment-only control, run by the worker pool against `6895ba6e`: on 5.1, plan `0bcc48b4` (results `05b71037` and `d19f5619`); on pwsh, plan `0f79d27c` (results `83b8ae87` and `e5cee6d4`):
+
+    | Family | Module | Mutants | Killed on 5.1 | Killed on pwsh |
+    |---|---|---|---|---|
+    | MQ | `qualify-disposable-writer.ps1`, its capacity paths | 18 | 17 | 17 |
+    | MR | The capacity rows ruling's checks (`qualify-disposable-writer.ps1`, `s8-secrets.ps1`) | 16 | 16 | 16 |
+    | MZ | `s8-scenarios.ps1` | 12 | 10 | 10 |
+    | ML | `s8-log-channel.ps1` | 12 | 11 | 11 |
+    | MK | `s8-capacity.ps1` | 2 | 1 | 1 |
+    | MP | `s8-plan-commands.ps1` | 2 | 2 | 2 |
+    | MS | `s8-secrets.ps1` | 1 | 1 | 1 |
+    | MT | `templates.ps1` (its suite runs on pwsh only) | 3 | - | 2 |
+
+    That is 58 of 63 killed on 5.1 and 60 of 66 on pwsh. The survivors are the comment-only controls (MQ00, MZ00, ML00, MK00 and MT00) and MZ11, which is equivalent: `Get-VLiteS8SortedKeys` reads `PSBase.Keys`, which is empty for every non-dictionary, so the exact-keys test refuses with the same message. MR has no control of its own: MQ00 is QDW's (agent decisions 2 and 3, confirmed);
+  - the generator against the product's, byte for byte: `dd009-s8-capacity.md` ("Wiring by the S8 owner");
+  - the W1b listing, `Assert-VLiteS8CapacityListed` (`2d94fceb`): its red, green and mutants are in `dd009-s8-capacity.md` ("Wiring by the S8 owner").
 
 ## Not done
 
