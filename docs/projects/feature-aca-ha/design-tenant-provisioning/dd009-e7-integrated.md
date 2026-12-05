@@ -1,17 +1,22 @@
-# DD-009 E7 item 9: integrated interleavings, phase 1
+# DD-009 E7 item 9: integrated interleavings, phase 1 and phase 2 part 1
 
-**Status: phase 1 EXECUTED; phase 2 NOT RUN; every gate NOT PASSED.**
-- Phase 1 is this document. It covers four things:
+**Status: phase 1 EXECUTED; phase 2 part 1 EXECUTED; phase 2 part 2 NOT RUN; every gate NOT PASSED.**
+- Phase 1 covers four things:
   - the D2 inventory at every resource boundary, with new real-emulator tests where a boundary had none;
   - the design's pair compositions, with new pair tests;
   - the refusal inventory;
   - the phase-2 selector list.
-- Phase 2 is the integrated run of design §7 steps 3-5 over item 8's wiring. It starts on the coordinator's go, after item 8 lands.
+- Phase 2 part 1 (§8) covers four more, for batch 63:
+  - ruling 1's three `#[cfg(test)]` hooks, at K3's ledger, the operation journal and the lifecycle guard, each with its killing test (§2.1);
+  - BK-G3, the B+K pair under E5 (§3.3.1);
+  - KV-G1, the K+V pair through lane I's custody view (§3.4);
+  - this document, re-based to batch 59.
+- Phase 2 part 2 is the integrated run of design §7 steps 3-5 over item 8's wiring, with KV-G4, SA-R2 and I+E6 (§3.5). It waited for S5's `production::run` slice, which landed in batch 61 (`4e15010a`), after this record's tree was measured. So wherever this record calls `production::run` item 0's scaffold, that holds at this record's tree only. Part 2 starts on batch 61 and re-bases this document there.
 - The production, D9 qualification, S7/S8, production C4 and `aca-old-volume-closure` gates all remain **NOT PASSED**.
-- The D2 tests are local Azurite 3.38.0 evidence on loopback, and the pair tests are in-process fixture evidence. Neither qualifies ACA, a production invocation or old-volume closure.
+- The D2 tests are local Azurite 3.38.0 evidence on loopback, and the pair and hook tests are in-process fixture evidence. None qualifies ACA, a production invocation or old-volume closure.
 
 **Sources**
-- The coordinator's assignment of 2026-12-04 11:15.
+- The coordinator's assignment of 2026-12-04 11:15, its rulings on §6, and its phase-2 scoping of 2026-12-05: the hooks, BK-G3, KV-G1 and the re-base ship as one commit range, now for batch 63, and the integrated run waits for S5's `production::run` slice, which batch 61 landed.
 - The E7 design adopted by decision 34: report commit `81399d40`, `reports/d63743b70af54e6fb28b90532fc22137/ed5b4164893249a5ac585eac5cddc88c.md`; "the design" below. This phase follows its §7, "Validation interleaving required of implementers", steps 2, 3 and 5.
 - The lane documents `dd009-e7-r.md`, `dd009-e7-b.md`, `dd009-e7-k.md` and `dd009-e7-v.md`.
 
@@ -22,13 +27,23 @@
   - to batch 55 (`291888f4`), which carries W1b's draft;
   - to batch 56 (`df0061aa`), which carries lane I's item 8 §13, the composition slice;
   - to batch 57 (`20a7b268`), which carries S5's transfer-stage follow-up, successor-route checks (PA) and custody view (PC), S2's P2, S7a's P2a oracle delta and the CI child's prerequisite-kind jobs.
-- **Commits.** Two, and neither changes a production source. The first carries everything here but BK-G1 and BK-G2. The second, stacked on it, adds those tests (§3.3) and records them, with their mutant campaign (§7.2).
-- **Parent.** The first commit stacks on the CI child's `2c9f7a16`, on batch 57: its `--color never` fix (`7009b00d`) and its s2-c slice. They change CI, its scripts and documents, and W1b's draft, and no Rust source. Of their files, this document cites only `readiness`: they edit two of its lines in place (316 and 623), and no cite here is on either.
-- Every line cite in this document is at batch 59, `85ac50c8`.
+- **Phase 1's commits.** Two, and neither changes a production source. The first carries everything in phase 1 but BK-G1 and BK-G2. The second, stacked on it, adds those tests (§3.3) and records them, with their mutant campaign (§7.2). Both landed in batch 58: `3e499469` merged the first (`71fee329`), and `b16c099f` the second (`9858a2fd`).
+- **Parent.** The first commit stacks on the CI child's `2c9f7a16`, on batch 57: its `--color never` fix (`7009b00d`) and its s2-c slice. They change CI, its scripts and documents, and W1b's draft, and no Rust source. Of their files, this document cites only `readiness`: they edit two of its lines in place (316 and 623 in the parent; 316 and 625 at `85ac50c8`), and no cite here is on either.
+- **Batches 58 and 59.** Batch 58 also carries S5's item 8 slices (CR-I8-2's flag mode, PB r1, and K's and V's views wired), S3's P4, PE's d9-accept core, S2's P2 follow-up, the CI child's W2 producer, the F.5 erratum and a Dockerfile change. Batch 59 (`85ac50c8`) adds tests, documents and CI only: W3, PD's connect tests, S3's golden vectors and S2's J18 to J20.
+- **Phase 2 part 1's commits.** Six, on batch 59, in this order:
+  1. `ee17fe20`: BK's module comment names PB's view, which item 8 wired (`no_reader_sources_bk_tests.rs`, comments only);
+  2. `d80050d4`: this document, re-based to batch 59, with §3's introduction and §4 re-verified there;
+  3. `637393af`: ruling 1's hooks and their killing tests (§2.1);
+  4. `2592fb3c`: BK-G3 (§3.3.1);
+  5. `83136254`: KV-G1 (§3.4);
+  6. this record (§8).
+
+  Commits 3 to 5 were written, and their mutants run, on batch 58 (`b16c099f`), as `ccd91d2c`, `e62111bf` and `266dbc8d`. They were then cherry-picked onto batch 59 without a change: batch 59 touches none of their files (§8.1).
+- Every line cite in this document is at this branch's phase-2 tree: batch 59 plus commits 1 to 5, whose code tree is commit 5's (`83136254`). Of the files cited here, those commits move lines only where the hooks are inserted, in `reader_apply/closure/production.rs`, `tenant_provisioning.rs` and `tenant_provisioning/guard.rs`. The 155 cites below those points were moved from `85ac50c8` by a line map, each to identical text (§4's introduction, §4.7.1 item 10).
 
 ## 1. Scope and changes
 
-**No production source changed.** Every change is a test, its mount, the CI lane, W1b's draft policy and its pins, or a document.
+**Phase 1 changed no production source.** Every change is a test, its mount, the CI lane, W1b's draft policy and its pins, or a document.
 
 | File | Change |
 |---|---|
@@ -48,6 +63,25 @@
 - **Placement.** Each new module is a child of its lane's own test module, so it reuses that lane's private fixtures without widening any visibility. The first commit edits no in-flight file: `no_reader_sources_tests.rs` and `trusted_invocation*.rs` are untouched. The second appends BK's mount to `no_reader_sources_tests.rs`, by ruling 2 (§6), and changes nothing else there.
 - **D2 tests.** They are `#[ignore]` and run only in the ha-azurite job's lib row, against a fresh disposable container named by `VLITE_AZURITE_E7_CONTAINER`.
 - **Pair tests.** They are ordinary in-memory lib tests, so every existing `--lib` lane runs them.
+
+**Phase 2 part 1 adds `#[cfg(test)]` hunks to four product files, and nothing else to them.** No build without `cfg(test)` changes: the server binary and the integration targets compile none of these lines.
+
+| File | Change |
+|---|---|
+| `src/server/reader_apply/closure/production.rs` | `#[cfg(test)]` only. The ledger hook: a thread-local step, its setter and its runner, and one call in `Backend::update`, after the installed-owner check and before `commit` (§2.1). |
+| `src/server/tenant_provisioning.rs` | `#[cfg(test)]` only. The journal hook, called in `update_journal_at` after the fenced read and `change`, and before `put` (§2.1). |
+| `src/server/tenant_provisioning/guard.rs` | `#[cfg(test)]` only. The guard hook, called in `move_to` after the holder and transition checks, and before `write`; and its test's mount, at the end of the file (§2.1). |
+| `src/server/tenant_provisioning/no_reader_sources.rs` | `#[cfg(test)]` only. One re-export, `pub(in crate::server) use tests::bk_composition::SuffixComposition;`, by ruling 3 (§3.3.1). |
+| `src/server/reader_apply/closure/production_r1_hook_tests.rs`, `src/server/tenant_provisioning/journal_r1_hook_tests.rs`, `src/server/tenant_provisioning/guard_r1_hook_tests.rs` | New. The hooks' killing tests (§2.1). |
+| `src/server/failover_suffix/driver_bk_tests.rs` | New. BK-G3 (§3.3.1). |
+| `src/server/tenant_provisioning/suffix_custody_kv_tests.rs` | New. KV-G1 (§3.4). |
+| `src/server/reader_apply/closure/production_tests.rs`, `src/server/tenant_provisioning/tests.rs`, `src/server/failover_suffix/driver_tests.rs`, `src/server/tenant_provisioning/suffix_custody_tests.rs` | One `#[path]` mount each, appended after the last line. |
+| `src/server/tenant_provisioning/no_reader_sources_tests.rs` | BK's mount becomes `pub(super) mod bk_composition;`, so the re-export can name it. |
+| `src/server/tenant_provisioning/no_reader_sources_bk_tests.rs` | Its module comment names PB's view, which batch 58 wired. It also gains `SuffixComposition`, a `pub(in crate::server)` handle on lane B's approved-empty campaign, for BK-G3 (§3.3.1). |
+| This document | Re-based to batch 59, plus this record. |
+
+- **No CI or W1b change.** Every phase-2 test is an ordinary in-memory lib test, and none is ignored. So the existing `--lib` lanes run them, and ha-azurite's lib row and S7's 121 cases don't change.
+- **Placement.** The K3 and journal tests are children of their lanes' test modules, so they reuse those lanes' private fixtures. The guard test is a sibling mounted at the end of `guard.rs`. Each hook's setter is private, which its test can call because it is a descendant of the module that defines it. BK-G3 is a child of E5's driver tests, where K's `ClosureAdapter` can be named (§3.3.1). KV-G1 is a child of PC's tests, where a claimed invocation can be built (§3.4).
 - **Decision 41.** The four D2 names join S7's required set. By the coordinator's ruling of 2026-12-04, the first commit regenerates W1b's draft with them: `s7.required_cases` goes from 117 to 121 cases, SHA-256 `d54c85a308179466a2b638e0134db26c55647cd53b459bd2ff16793db33d3035`. The suite's pins and the policy's document move with it (§7.6). The regeneration runs once, on the CI child's s2-c slice, so the draft carries both S7's 121 cases and s2-c's 131.
 
 ## 2. D2 at every resource boundary (design §7 step 2)
@@ -61,26 +95,26 @@
 - **The pause.**
   - A test-side `ObjectStore` wrapper around the real emulator store holds A inside its conditional write, before the request is sent. This follows lane V's `RequestPause` precedent.
   - The slot release instead uses the control state's existing test step, `on_prepared_for_test` (`control_state.rs:2039`). `update_guarded` runs it after A's change and slot check, and before A's guard and write (`:2149`).
-  - No product hook was added.
+  - Phase 1 added no product hook. Ruling 1's hooks are phase 2's (§2.1).
   - A and B synchronize through channels with a 60 s bound, never a sleep.
 - **No stale effect.** Each test compares the resource's exact bytes and ETag, as B installed them, at three points: before A resumes, after A resumes, and after A retries.
 - **What a write-time pause can't kill.** An R1-class mutant reads the version again after the final owner check. A pause inside the write comes after that read, which therefore still sees the version from before B acted. The mutant's CAS fails just as the original's does, and the mutant survives.
   - Guard handoff and route publication kill R1-class mutants through their `check_owner` callback (lane R's R2).
   - The slot release kills them through `on_prepared_for_test` (M-SR1 below).
-  - K3's ledger, the operation journal and the guard release check and capture the version in one read, with no store access in between, so they have no such seam. By ruling 1 (§6), phase 2 adds a `#[cfg(test)]` one at each.
+  - K3's ledger, the operation journal and the guard release check and capture the version in one read, with no store access in between, so they had no such seam. By ruling 1 (§6), phase 2 part 1 adds a `#[cfg(test)]` hook at each, and an in-memory test there kills the R1-class mutant (§2.1).
 
 | # | Boundary (lane) | Owner-fenced store effect | Real-emulator test | Where A pauses | Mutants killed on the emulator (§7) | Status |
 |---|---|---|---|---|---|---|
 | 1 | Guard handoff (R) | `Guards::handoff_suffix` (`tenant_provisioning/guard_suffix.rs:29`): the guard's If-Match write | `server::tenant_provisioning::guard::suffix::tests::guard_azurite_paused_after_final_owner_check` (`guard_suffix.rs:278`) | Inside `check_owner`, after the real ownership check | R2-guard (lane R's owner run, `dd009-e7-r.md`); M-GR (row 9's mutant, at the same `write`) | Existing; in CI's lib row |
 | 2 | Route publish (R) | `Objects::publish_suffix_route` (`control_state_suffix.rs:358`): the control state's If-Match write | `server::failover::operations::phase_two::lifecycle::suffix::route_adapter::tests::route_azurite_paused_after_final_owner_check` (`failover_suffix/route_adapter_tests.rs:431`) | Inside `check_owner` | R2-ROUTE; R7 (§3), at the test's last check (`route_adapter_tests.rs:482`): A's orphan link, left by its rejected publication, counts as history | Existing; in CI's lib row |
-| 3 | K3 hold (K) | None on this tree. `Backend::hold` (`reader_apply/closure/production.rs:557`) refuses `Invalid` on ABSENT and `Unavailable` on reader enrollment, and nothing inserts a ledger hold | Not applicable. Pinned by `absent_refuses_holds_and_ambiguous_checkpoint_settles_without_them` (`reader_apply/closure/production_tests.rs:620`) and `reader_enrollment_never_uses_absent_inputs_closures_or_ledger_holds` (`:1027`) | None | None | No store effect to interleave |
-| 4 | K3 index append (K) | `ClosureIndex::append` (`reader_apply/closure/production.rs:726`), then `Backend::update` (`:255`), then `commit` (`:234`): the ledger head's If-Match write | `server::reader_apply::closure::production::tests::azurite::k3_azurite_paused_after_final_owner_check` (`reader_apply/closure/production_azurite_tests.rs:126`), case "index append" | In the head write, after `update`'s installed-owner check | M-K3 | New |
-| 5 | K3 checkpoint admission (K) | `ClosurePort::journal` (`reader_apply/closure/production.rs:662`): a create-only payload, then the head write that admits it | The same test, case "checkpoint admission" | In the head write, with A's payload already written | M-K3 | New |
-| 6 | K3 release (K) | None on this tree. `release` (`reader_apply/closure/production.rs:578`) refuses `unexplained old hold` before any write, since no ledger hold can exist | Not applicable. Pinned by `absent_release_cannot_create_or_release_an_unplanned_hold` (`reader_apply/closure/production_tests.rs:735`) | None | None | No store effect to interleave |
+| 3 | K3 hold (K) | None on this tree. `Backend::hold` (`reader_apply/closure/production.rs:581`) refuses `Invalid` on ABSENT and `Unavailable` on reader enrollment, and nothing inserts a ledger hold | Not applicable. Pinned by `absent_refuses_holds_and_ambiguous_checkpoint_settles_without_them` (`reader_apply/closure/production_tests.rs:620`) and `reader_enrollment_never_uses_absent_inputs_closures_or_ledger_holds` (`:1027`) | None | None | No store effect to interleave |
+| 4 | K3 index append (K) | `ClosureIndex::append` (`reader_apply/closure/production.rs:750`), then `Backend::update` (`:277`), then `commit` (`:256`): the ledger head's If-Match write | `server::reader_apply::closure::production::tests::azurite::k3_azurite_paused_after_final_owner_check` (`reader_apply/closure/production_azurite_tests.rs:126`), case "index append" | In the head write, after `update`'s installed-owner check | M-K3 | New |
+| 5 | K3 checkpoint admission (K) | `ClosurePort::journal` (`reader_apply/closure/production.rs:686`): a create-only payload, then the head write that admits it | The same test, case "checkpoint admission" | In the head write, with A's payload already written | M-K3 | New |
+| 6 | K3 release (K) | None on this tree. `release` (`reader_apply/closure/production.rs:602`) refuses `unexplained old hold` before any write, since no ledger hold can exist | Not applicable. Pinned by `absent_release_cannot_create_or_release_an_unplanned_hold` (`reader_apply/closure/production_tests.rs:735`) | None | None | No store effect to interleave |
 | 7 | S6 append (V) | `ObjectRecordStore::append` (`image_quarantine/records.rs:420`): the lineage head's If-Match write | `server::image_quarantine::production::tests::azurite_old_owner_append_rejected_at_actual_store_request` (`image_quarantine/production_tests.rs:1531`), which provisions its own container | In the head request (V's `RequestPause`) | VM2-AZ; lane V had killed VM2 on Memory only | Existing; in CI's lib row |
-| 8 | E6 terminal (I) | `seal_transfer_suffix` (`tenant_provisioning/suffix_seal.rs:285`) makes two writes: the `SealPrepared` append (`append_suffix_event_at`, `failover_suffix/journal.rs:429`) and the close (`close_transfer_suffix`, `:592`). Each is the operation journal's If-Match write in `update_journal_at` (`tenant_provisioning.rs:1181`). The terminal is created only from a closed suffix's frozen manifest (`sealed_suffix`, `suffix_seal.rs:376`), so these two writes guard it | `server::tenant_provisioning::landed_fixture::e6_azurite::e6_seal_azurite_paused_after_final_owner_check` (`e6_azurite_tests.rs:245`), cases "SealPrepared append" and "close" | In the journal write, after the suffix-owner check inside the CAS | M-E6S | New |
-| 9 | E6 guard release (I and R) | `Guards::release` (`tenant_provisioning/guard.rs:349`), then `move_to` (`:444`), then `write` (`:427`). It runs after the seal, by any attempt (D8) | `server::tenant_provisioning::landed_fixture::e6_azurite::e6_guard_release_azurite_paused_after_final_owner_check` (`e6_azurite_tests.rs:310`) | In the guard write, after `move_to`'s holder check | M-GR | New |
-| 10 | E6 slot release (I) | `release_suffix` (`suffix_seal.rs:435`), then `lifecycle_cas` (`tenant_provisioning.rs:1664`), then `update_guarded` (`control_state.rs:2130`). It works from the exact terminal (D8) | `server::tenant_provisioning::landed_fixture::e6_azurite::e6_slot_release_azurite_paused_after_final_owner_check` (`e6_azurite_tests.rs:376`) | In `on_prepared_for_test`, after A's slot check and before its write | M-SR; M-SR1 | New |
+| 8 | E6 terminal (I) | `seal_transfer_suffix` (`tenant_provisioning/suffix_seal.rs:285`) makes two writes: the `SealPrepared` append (`append_suffix_event_at`, `failover_suffix/journal.rs:429`) and the close (`close_transfer_suffix`, `:592`). Each is the operation journal's If-Match write in `update_journal_at` (`tenant_provisioning.rs:1204`). The terminal is created only from a closed suffix's frozen manifest (`sealed_suffix`, `suffix_seal.rs:376`), so these two writes guard it | `server::tenant_provisioning::landed_fixture::e6_azurite::e6_seal_azurite_paused_after_final_owner_check` (`e6_azurite_tests.rs:245`), cases "SealPrepared append" and "close" | In the journal write, after the suffix-owner check inside the CAS | M-E6S | New |
+| 9 | E6 guard release (I and R) | `Guards::release` (`tenant_provisioning/guard.rs:372`), then `move_to` (`:467`), then `write` (`:450`). It runs after the seal, by any attempt (D8) | `server::tenant_provisioning::landed_fixture::e6_azurite::e6_guard_release_azurite_paused_after_final_owner_check` (`e6_azurite_tests.rs:310`) | In the guard write, after `move_to`'s holder check | M-GR | New |
+| 10 | E6 slot release (I) | `release_suffix` (`suffix_seal.rs:435`), then `lifecycle_cas` (`tenant_provisioning.rs:1689`), then `update_guarded` (`control_state.rs:2130`). It works from the exact terminal (D8) | `server::tenant_provisioning::landed_fixture::e6_azurite::e6_slot_release_azurite_paused_after_final_owner_check` (`e6_azurite_tests.rs:376`) | In `on_prepared_for_test`, after A's slot check and before its write | M-SR; M-SR1 | New |
 | 11 | C4 invocation consumption (B; batch 51's StagedSuffix uses it too) | `consume_c4_invocation` (`tenant_provisioning/no_reader_sources.rs:1576`): a create-only record, then an exact readback | None added | Not applicable | Not applicable | Not owner-fenced; see note |
 
 **Notes**
@@ -92,6 +126,32 @@
   - Its race reduces to the emulator's create-only precondition. S7's R01 already exercises that on the emulator: two same-E contenders, exactly one claim receipt.
 - **Counter-test runs.** Every mutant also ran its lane's own selectors without this phase's tests. §7 records whether the lane also kills it.
 
+### 2.1 Added in phase 2 part 1: ruling 1's hooks
+
+**The hook.** Each is a `#[cfg(test)]` thread-local step: a private setter arms it, and a private runner, called at one site after the function's final check and before its write, runs it once. It follows `control_state::on_prepared_for_test` (`control_state.rs:2039`).
+- The runner takes the step before running it. So B's own writes through the same function find it disarmed, and can't re-enter it.
+- libtest runs each test on its own thread, so an armed step never reaches another test.
+- S5 reviewed the three hunks and accepted them (2026-12-05).
+
+**The tests.** Each is an in-memory lib test, not ignored. B acts inside the step, through the real API, and records the resource's exact bytes and ETag. The test then asserts:
+1. that the step ran: B's record exists only if it did;
+2. A's exact refusal;
+3. B's bytes and ETag, after A's refusal and again at the end;
+4. that A's retry is refused, or that A has no later effect.
+
+An R1-class mutant reads the version again after the hook and uses it as the write's If-Match. It therefore sees B's version and overwrites B, and the test fails (§8.2).
+
+| Hook | Call site | Test | B, inside the step | A's refusal | Mutant (§8.2) |
+|---|---|---|---|---|---|
+| `on_ledger_checked_for_test` (`reader_apply/closure/production.rs:49-69`) | `Backend::update` (`reader_apply/closure/production.rs:277-292`): after `drop(installed)` (`:289`), which follows the installed-owner check, and before `commit` (`:292`) | `server::reader_apply::closure::production::tests::ledger_r1_hook::k3_takeover_after_the_final_owner_check_refuses_the_stale_commit` (`reader_apply/closure/production_r1_hook_tests.rs:25`), cases "index append" and "checkpoint admission" (§2, rows 4 and 5) | A second `Backend` takes over at `owner(2)` | `Changed("closure resource CAS")`, then on retry `Changed("closure owner or fence")`. A's checkpoint payload stays unindexed. | M-K3-R1: killed, by this test only |
+| `on_journal_checked_for_test` (`tenant_provisioning.rs:711-732`) | `update_journal_at` (`tenant_provisioning.rs:1204-1225`): inside its CAS loop, after the fenced read and `change`, and before `put` (`:1225`) | `server::tenant_provisioning::tests::journal_r1_hook::journal_takeover_after_the_final_fence_check_refuses_the_stale_mutation` (`tenant_provisioning/journal_r1_hook_tests.rs:28`), cases `record_fenced`, `observe_fenced` and `settle_fenced` | worker-b claims with an `ActuatorStopped` proof of worker-a's fence 1, and gets fence 2 | `actuator_fence_stale`, then the same on retry. The journal keeps worker-b, fence 2 and its steps. | M-J-R1: killed. The suffix seal's single-flight test also kills it. |
+| `on_guard_checked_for_test` (`tenant_provisioning/guard.rs:119-140`) | `move_to` (`tenant_provisioning/guard.rs:467-516`): after the holder and transition checks, and before `write` (`:516`) | `server::tenant_provisioning::guard::guard_r1_hook::guard_suffix_handoff_after_the_final_check_refuses_the_stale_transition` (`tenant_provisioning/guard_r1_hook_tests.rs:36`), cases `enable_writes` and `release` (§2, row 9's `release`) | The operation's suffix owner takes the guard over (`take_over_suffix`) and makes its fenced `handoff_suffix` | `lifecycle_guard_conflict`. The guard stays WriteEnabled with B's suffix owner, and a retried `enable_writes` is refused `lifecycle_guard_suffix_owned`. | M-G-R1: killed, by this test only |
+
+- **Mounts.** The ledger and journal tests are children of their lanes' test modules (`reader_apply/closure/production_tests.rs:1488`, `tenant_provisioning/tests.rs:10784`), so they reuse those lanes' fixtures. The guard test is mounted at the end of `guard.rs` (`tenant_provisioning/guard.rs:1380-1383`).
+- **The journal's lane kill is real.** The suffix append writes its event object between its check and its journal compare-and-swap. So the existing single-flight test already sees an R1 overwrite: 2 events instead of 3. The generic fenced verbs make no such write, and only the new test reaches them.
+- **`release` isn't retried.** After B's handoff, a retried `release` would be a new and legitimate decision on the handed-off guard, which owner review R-F1 keeps as the terminal release.
+- **Row 9 and the slot.** The guard hook also covers §2 row 9, the E6 guard release, since `release` calls `move_to`. §2's emulator rows still kill the CAS-class mutants (M-K3, M-E6S, M-GR), and the slot release keeps M-SR1 through `on_prepared_for_test`.
+
 ## 3. Pair compositions (design §7 step 3)
 
 The design names five pairs: S+A, R+B provenance, B+K ABSENT, K+V dependency binding, and I+E6 exact-history recovery. No production composition exists for any of them:
@@ -101,15 +161,15 @@ The design names five pairs: S+A, R+B provenance, B+K ABSENT, K+V dependency bin
 - since batch 58, I's K and V views are wired: `absent_plan_inputs(route)` is PB's `absent_inputs`, and `suffix_custody(observed)` is PC's `held_custody` (`tenant_provisioning/trusted_invocation.rs:890-908`; `tenant_provisioning/absent_inputs.rs:18-26`; `tenant_provisioning/suffix_custody.rs:30-39`). PC maps K3's kind and `ResolvedClosure::digest()` to V's reader (`tenant_provisioning/suffix_custody.rs:178-183`, at `:216`). But only tests call either accessor;
 - `production::run`, which is to build the ports and call those views (`dd009-e7-scope.md` §14-15), is still item 0's scaffold: it refuses `qualification_missing`, and nothing calls it (`failover_suffix/production.rs:79-92`). Until it calls the accessors, `trusted_invocation.rs` keeps its module-level `allow(dead_code)` (`tenant_provisioning/trusted_invocation.rs:34`).
 
-So every pair below is composed in tests only. Each new test is in-memory; its mutants are in §7. Every mutant a pair test kills is also killed by its own lane's suite (§7.2), except M-BK-ROSTER, which only BK-G1 and BK-G2 kill (§3.3). For the rest, these tests add the kill at the composition, not a first kill.
+So every pair below is composed in tests only. Each new test is in-memory; its mutants are in §7 and §8. Every mutant a pair test kills is also killed by its own lane's suite (§7.2, §8.3, §8.4), except two. M-BK-ROSTER is killed only by BK-G1 and BK-G2 (§3.3), and M-BK3-STARTUP only by BK-G3 (§3.3.1). For the rest, these tests add the kill at the composition, not a first kill.
 
-| Pair | Composing tests before this phase | Added here | Mutants it kills (§7) | Not composable yet |
+| Pair | Composing tests before this phase | Added here | Mutants it kills (§7, §8) | Not composable yet |
 |---|---|---|---|---|
 | S+A | 7, in `failover_suffix/admission_adapter_tests.rs` (`:558`, `:588`, `:615`, `:655`, `:677`, `:702`, `:750`). Five chain S's result into A, and two run real S and real A side by side. They cover all three composition cases of the design's §4.3. | None | None | SA-R2 (item 8's construction), SA-R3 (S2's claim publisher is `pub(super)`) |
 | R+B provenance | 4 over the unrouted reservation genesis (`no_reader_sources_tests.rs:95`, `:469`, `:2199`, `:2238`). Since batch 51, also lane B's round-4 `published_route_history_refuses_integrated_no_readers_authorization` (`:2110`) and `integrated_manifest_readback_tamper_refuses_no_readers_authorization` (`:2163`). | RB-G1, RB-G2, RB-G3 | B6 (all three), R6 (RB-G2), R7 (RB-G3) | None. My RB-G4 (an integrated B9 tamper) is now lane B's `:2163`. |
-| B+K ABSENT | 0 | BK-G1 (two tests) and BK-G2, in the second commit (§3.3) | M-BK-K10, M-BK-B10 and M-BK-CACHE, each shared with a lane; M-BK-ROSTER, which no lane kills | BK-G3 (phase 2, §6) |
-| K+V binding | 0 | KV-G3 | KV-V, KV-K | KV-G1 (item 8's wiring: I's mapping exists since batch 57, §3.2), KV-G2 (resolved: custody keeps it, §6), KV-G4 (item 8) |
-| I+E6 recovery | E6's own recovery tests, on E6's side only (design §4.7 cites `suffix_seal_tests.rs:486, 600, 720, 929, 1125, 1225, 1287`) | None | None | All of it: I's qualified runner exists since batch 56, but its `run` and I's context refuse until item 8 (§3.4) |
+| B+K ABSENT | 0 | BK-G1 (two tests) and BK-G2, in phase 1's second commit (§3.3); BK-G3, B+K under E5, in phase 2 part 1 (§3.3.1) | M-BK-K10, M-BK-B10, M-BK-CACHE and M-BK3-NR, each shared with a lane; M-BK-ROSTER and M-BK3-STARTUP, which no lane kills | Lane I's production run of E5 (item 8's `production::run`) |
+| K+V binding | 0 | KV-G3; KV-G1, through lane I's custody view, in phase 2 part 1 (§3.4) | KV-V (KV-G3, and KV-G1 as M-KV1-V154), KV-K; M-KV1-PREP, M-KV1-PLAN and M-KV1-KIND. Each is shared with a lane. | KV-G2 (resolved: custody keeps it, §6), KV-G4 (item 8's `production::run`) |
+| I+E6 recovery | E6's own recovery tests, on E6's side only (design §4.7 cites `suffix_seal_tests.rs:486, 600, 720, 929, 1125, 1225, 1287`) | None | None | All of it: I's qualified runner exists since batch 56, but its `run` and I's context refuse until item 8 (§3.5) |
 
 ### 3.1 Added: R+B (`failover_suffix/route_adapter_rb_tests.rs`)
 
@@ -155,7 +215,7 @@ It kills R7, the two-site "any retained link is history" mutant (`dd009-e7-r.md:
 
 *The mapping*
 - The kind and Closed digest map to `Lifecycle.reader`. Here that mapping is test glue.
-- Lane I's own mapping is batch 57's custody view (PC). Its `expected_lifecycle` builds `reader` from `readers.digest()` (`tenant_provisioning/suffix_custody.rs:216`, through `reader_requirement`, `:178-183`), as `SuffixCustody` specifies (`tenant_provisioning/trusted_invocation.rs:1027`). It is not wired yet (§3.4).
+- Lane I's own mapping is batch 57's custody view (PC). Its `expected_lifecycle` builds `reader` from `readers.digest()` (`tenant_provisioning/suffix_custody.rs:216`, through `reader_requirement`, `:178-183`), as `SuffixCustody` specifies (`tenant_provisioning/trusted_invocation.rs:1027`). Since batch 58, `suffix_custody()` returns PC's `held_custody` (`tenant_provisioning/trusted_invocation.rs:903-908`), but only tests call it (§3.5). KV-G1 runs this test's oracle through it (§3.4).
 - This test is the oracle that mapping must meet (KV-G1).
 
 *V side*
@@ -170,16 +230,16 @@ That other closure differs from the first only in `reader`. `ResourceOwner` excl
 - KV-V: that comparison reduced to the round. V's own `exact_readback_requires_index_full_lifecycle_and_current_boundary` kills it too.
 - KV-K: `reresolve` reporting the Prepared checkpoint as its digest (`reader_apply/closure.rs:687-688`). Eight of K's own `closure` tests kill it too.
 
-### 3.3 Added: B+K (`tenant_provisioning/no_reader_sources_bk_tests.rs`)
+### 3.3 Added: B+K (`tenant_provisioning/no_reader_sources_bk_tests.rs`, and BK-G3's `failover_suffix/driver_bk_tests.rs`)
 
 This is the second commit. It follows ruling 2 (§6): a test-only child module, with no fixture extraction.
 
-**Mount and selector.** The tests are mounted as `mod bk_composition` at the end of lane B's test module (`no_reader_sources_tests.rs:2315`). The selector is `server::tenant_provisioning::no_reader_sources::tests::bk_composition`. The mount is the commit's only edit to an existing file, and no product file changes.
+**Mount and selector.** The tests are mounted as `mod bk_composition` at the end of lane B's test module (`no_reader_sources_tests.rs:2315`). The selector is `server::tenant_provisioning::no_reader_sources::tests::bk_composition`. The mount was the commit's only edit to an existing file, and no product file changed. Phase 2 part 1 makes the mount `pub(super)`, for BK-G3's re-export (§3.3.1).
 
 **Shared arrange**
 1. `Composition::new(false)` (`no_reader_sources_tests.rs:1402`, `:1411`) builds lane B's approved-empty campaign over `VectorWorld` (`:941`), with the correct seed authorization.
 2. K's production `Backend` binds B's verified enrollment and a startup taken from it. Its no-readers authorizer is B's real one (`tenant_provisioning/no_reader_sources.rs:1618`), and one owner takes it over.
-3. `Glue` stands in for lane I's `AbsentPlanInputs` (`tenant_provisioning/trusted_invocation.rs:971`), which production leaves `Unwired` until item 8 (`:893-898`).
+3. `Glue` stands in for lane I's `AbsentPlanInputs` (`tenant_provisioning/trusted_invocation.rs:971`). Since batch 58, `absent_plan_inputs()` returns PB's `absent_inputs` (`:893-898`; `tenant_provisioning/absent_inputs.rs:18-26`). But PB needs a claimed invocation, which `Composition` doesn't build, and only tests call the accessor until item 8's `production::run` does (§3).
    - Its roster is B's real `no_reader_roster` (`tenant_provisioning/no_reader_sources.rs:1812`).
    - Its target route is the successor's writer-only route, and its control generation is the live one.
    - Its live route is that route, already published one generation later.
@@ -201,24 +261,106 @@ This is the second commit. It follows ruling 2 (§6): a test-only child module, 
 - `begin`'s Prepared receipt binds exactly that plan: its plan digest is the plan's.
 
 *Kills* (§7.2, BK's campaign)
-- **M-BK-K10**, K10's round-3 form (`dd009-e7-k.md:910`): K's `verify_no_readers_authorization` returns a fabricated projection in place of its freshness check and B's `authorize` (`reader_apply/closure/production.rs:484`). Both BK-G1 tests kill it: no C4 record exists, and K closes without B's live C4. Six of K's own `closure` tests kill it too.
+- **M-BK-K10**, K10's round-3 form (`dd009-e7-k.md:910`): K's `verify_no_readers_authorization` returns a fabricated projection in place of its freshness check and B's `authorize` (`reader_apply/closure/production.rs:508`). Both BK-G1 tests kill it: no C4 record exists, and K closes without B's live C4. Six of K's own `closure` tests kill it too.
 - **M-BK-B10**, lane B's B10 (`dd009-e7-b.md:503`): B's ABSENT authorizer calls K2b (`tenant_provisioning/no_reader_sources.rs:1527`). All three tests kill it at `begin`, with `Invalid("K2b on ABSENT")`. Five of B's own tests kill it too.
 - **M-BK-CACHE**, "Authorizer caches an earlier proof" (`dd009-e7-b.md:507`, `:565-570`). Only the lost-C4 test kills it: K closes on the cached proof. One of B's own tests kills it too.
 - **M-BK-ROSTER**: `no_reader_roster` names its revision as its configuration (`tenant_provisioning/no_reader_sources.rs:1851`).
   - All three tests kill it: BK-G2 on the configuration digest, and both BK-G1 tests at `begin`, with `Invalid("seed authorization refused: Configuration")`.
   - **No other lib test kills it.** Lane B's suite passes, and so does the whole library without BK's tests (§7.2).
-  - It is the only mutant in item 9 that no lane suite kills.
+  - In phase 1 it was the only mutant in item 9 that no lane suite kills. Phase 2 part 1 adds M-BK3-STARTUP (§3.3.1) and the hooks' M-K3-R1 and M-G-R1 (§2.1), which their lane selectors don't kill; the whole library wasn't run against those three.
 
-### 3.4 Not written here
+#### 3.3.1 Added in phase 2 part 1: BK-G3, B+K under E5 (`failover_suffix/driver_bk_tests.rs`)
+
+**Mount and selector.** The test is mounted as `mod bk_e5` under E5's driver tests (`failover_suffix/driver_tests.rs:1791`), where K's `pub(super)` `ClosureAdapter` can be named. The selector is `server::failover::operations::phase_two::lifecycle::suffix::driver::tests::bk_e5`.
+
+**Visibility, by ruling 3.** Lane B's campaign reaches the suffix tree through one `#[cfg(test)]` re-export (`tenant_provisioning/no_reader_sources.rs:1861`). It re-exports `SuffixComposition`, a `pub(in crate::server)` handle on `Composition` declared in BK's test module (`tenant_provisioning/no_reader_sources_bk_tests.rs:298-334`). Nothing is widened, and `ClosureAdapter` is untouched.
+
+**`bk_g3_e5_drives_k_adapter_with_real_b_from_prepared_to_closed`** (`failover_suffix/driver_bk_tests.rs:423`)
+
+*Arrange*
+1. B's side is `SuffixComposition::approved_empty()`, lane B's approved-empty campaign. BK-G1's checks that B is real and live run first.
+2. K's side is K's real `ClosureAdapter` over K's production backend. Its authorizer is B's real one (`no_readers_authorizer`), and its `AbsentPlanInputs` is BK-G1's `Glue`, whose target route takes K's binding generation, which E5 checks.
+3. A pass-through port records every call E5 makes on the adapter.
+4. E5's other ports are test glue: handoff, startup, admission, route and classification. They belong to other packets. A real R publication between K's `begin` and `finish` would also change B's route history, which would make this the R+B+K triple.
+5. E5 runs under its own context digest (`e` x64). `Composition` pre-appended a `LandedBound` under `d` x64, with a receipt E5 never writes, so E5 would otherwise refuse its first record as changed evidence.
+
+*Assertions*
+1. E5 calls the adapter exactly in this order:
+   - binding;
+   - resume, `NotStarted`;
+   - begin, `Prepared`;
+   - finish, Closed `NoReadersRequired`;
+   - binding;
+   - reresolve, Closed.
+2. `run_suffix` returns `Complete`, with E5's 11 events in order.
+3. B's (C4 records, manifests) are (1, 1), (1, 2) and (1, 3) after Prepared, Closed and the re-resolve. C4 is consumed once, and B persists the inventory it authorizes against on each authentication.
+4. K's Closed results agree:
+   - `finish`'s Closed equals `reresolve`'s;
+   - K's no-readers proof names B's real roster;
+   - E5's `ReaderPlanPrepared` is at K's Prepared checkpoint, and its `ReaderClosed` and completion are at K's Closed digest.
+5. K's ledger, read afresh, is Closed, with the same digest.
+
+*Kills* (§8.3)
+- **M-BK3-NR.** The adapter drops B's authorizer (`failover_suffix/closure_adapter.rs:127`), so K's `begin` is Pending. Two of K's adapter tests kill it too.
+- **M-BK3-STARTUP.** The adapter hands K a startup one epoch later than the one `binding()` checked (`failover_suffix/closure_adapter.rs:135`).
+  - K's plan then names the wrong route.
+  - B authorizes it anyway, because B never reads the route, so K reaches Prepared.
+  - E5 compares K's planned route with its target, and stops before `finish`.
+  - No lane selector kills it: K's fake sources check only the writer, and nothing else in the lanes drives the adapter.
+
+*Not composed:* lane I's `ProductionPorts` and `production::run`, and E6.
+
+### 3.4 Added in phase 2 part 1: K+V through lane I's custody (`tenant_provisioning/suffix_custody_kv_tests.rs`)
+
+**Mount and selector.** The test is mounted as `mod kv_custody` under PC's test module (`tenant_provisioning/suffix_custody_tests.rs:686`), so it reuses PC's `World`. The selector is `server::tenant_provisioning::suffix_custody::tests::kv_custody`.
+
+**Why under PC.**
+- A `ClaimedInvocation` needs T's `TransferLanded`, which only `tenant_provisioning`'s private `transfer` makes, so the test can't live under V.
+- From PC's tests, V's `fixture`, `run` and `committed` (`image_quarantine/production.rs:124`) are private, and `committed` can't be re-exported without widening it.
+- So the test runs V's real S6 core, `assess`, over minimal views of PC's lifecycle, and seals into V's fenced ledger. It asserts `read_exact`, which `committed` maps one to one: the receipt's record is Committed, and `Changed` is Pending with a Changed reason.
+
+**`kv_g1_custody_carries_each_k3_closed_digest_into_v_readback`** (`tenant_provisioning/suffix_custody_kv_tests.rs:159`)
+
+*K side.* As in KV-G3, K's production backend closes on fresh fixtures:
+- R1;
+- R1b, R1's `reresolve`;
+- R2, after a real route supersession.
+
+R1b's digest is R1's, R2's differs, and all three are `NoReadersRequired`.
+
+*The mapping, through lane I.* PC's custody, reached through the wired accessor `suffix_custody()` (`tenant_provisioning/suffix_custody_tests.rs:279-283`), builds each lifecycle with `expected_lifecycle`.
+- Each `reader` is `NoReadersRequired` of that closure's exact Closed digest.
+- R1b's lifecycle equals R1's.
+- R1's and R2's lifecycles differ only in `reader`.
+
+*V side*
+1. V's fenced ledger, in the authority pair's store, takes PC's custody as its ownership, as `SuffixCustody` specifies. R1's lifecycle takes it over.
+2. `assess` completes a round for R1's lifecycle and seals it into that ledger. The record's lifecycle is R1's.
+3. `read_exact` returns that record for R1's lifecycle and for R1b's.
+4. PC still owns R2's lifecycle, but `read_exact` refuses it with `Changed`. The ledger's resource owner omits `reader`, so only the lifecycle comparison at `image_quarantine/records.rs:154` refuses it.
+
+*Kills* (§8.4)
+- **Lane I's three wrong mappings.** KV-G1 kills each of them, and so do PC's own tests:
+  - M-KV1-PREP: `suffix_custody.rs:216` maps the Prepared checkpoint;
+  - M-KV1-PLAN: it maps the plan digest;
+  - M-KV1-KIND: `suffix_custody.rs:181` maps `NoReadersRequired` to `Handoff`.
+- **M-KV1-V154.** This is KV-V's edit, run again: KV-G1 fails at R2's readback, so its V half is load-bearing.
+
+*Not composed:* E5 and `production::run`. That is KV-G4 (§3.5).
+
+### 3.5 Not written yet
 
 - **SA-R1** (S over producer 1's central `MembershipClaimHistory`, composed with A under E5) can be written now, as a child of `admission_adapter_tests.rs`. It is not written: by the pair inventory's reading, its only mutant (`startup_adapter.rs:142`) is not pair-unique. That reading was not executed.
-- **BK-G3** (B+K under E5) needs `ClosureAdapter`, which is `pub(super)` in the private `suffix::closure_adapter`, and `Composition` in the same module tree. Ruling 3 (§6) reaches them through `#[cfg(test)]` code, so BK-G3 is written in phase 2, with ruling 1's hooks.
-- **KV-G1 and KV-G4** wait for item 8's wiring.
-  - I's custody mapping exists since batch 57 (§3.2), and PC's own tests expect the exact Closed digest (`tenant_provisioning/suffix_custody_tests.rs:333`, `:613`).
-  - But production's `suffix_custody()` still returns `Unwired` (`tenant_provisioning/trusted_invocation.rs:903-908`), and PC's `held_custody` has no caller outside its tests.
-  - KV-G4 also needs E5 to record K3's Closed digest in `PendingClassification` over real K and V adapters.
+- **SA-R2** waits for item 8's construction (§3's table).
+- **KV-G4** waits for item 8's `production::run`, which is to call the views wired in batch 58 (§3).
+  - It needs E5 to record K3's Closed digest in `PendingClassification`, over real K and V adapters.
+  - PC's own tests expect the exact Closed digest (`tenant_provisioning/suffix_custody_tests.rs:333`, `:613`), and KV-G1 composes the same mapping with real K3 and real V (§3.4).
+  - But only tests call `suffix_custody()`: `production::run` is still item 0's scaffold (`failover_suffix/production.rs:79-92`).
 - **KV-G2** is resolved by ruling 4 (§6): V's custody view keeps the comparison of `lifecycle.reader` with K3's readers, so `assess` gets no test of its own.
-- **I+E6** waits for item 8. Lane I's qualified runner exists since batch 56 (`tenant_provisioning/suffix_context.rs:84-166`), but its `run` binds the invocation and then refuses `qualification_missing` (`:141-165`), and in production G refuses before one is built. So no run reaches E6.
+- **I+E6** waits for item 8.
+  - Lane I's qualified runner exists since batch 56 (`tenant_provisioning/suffix_context.rs:84-166`).
+  - Its `run` binds the invocation, reads the control state again and re-checks the successor route (WK-53, WK-54), then refuses `qualification_missing` (`tenant_provisioning/suffix_context.rs:141-165`).
+  - In production, G refuses before a runner is built, so no run reaches E6.
 
 ## 4. Refusal inventory (design §7 step 5)
 
@@ -230,7 +372,7 @@ This is the second commit. It follows ruling 2 (§6): a test-only child module, 
   - the E7 lanes R, S, A, B, K, V and G.
 
   The inventory has 216 rows.
-- **Read, not run; not a gate.** The inventory was researched by a background agent of this session, reading source and docs at `8c38424b`, then checked by S7a. A background agent re-verified it at HA batch 56 (`df0061aa`), at batch 57 (`20a7b268`), and again at batch 59 (`85ac50c8`), which carries batch 58 (`b16c099f`).
+- **Read, not run; not a gate.** The inventory was researched by a background agent of this session, reading source and docs at `8c38424b`, then checked by S7a. A background agent re-verified it at HA batch 56 (`df0061aa`), at batch 57 (`20a7b268`), and again at batch 59 (`85ac50c8`), which carries batch 58 (`b16c099f`). S7a re-ran that audit at this branch's phase-2 tree (§4.7.1 item 10).
   - A pinning test is a test whose source asserts the code. It was found by reading, not by running.
   - Every gate in §4.5 is **NOT PASSED**.
 - **S7a's checks** (at `20a7b268`, over its 210 rows).
@@ -243,14 +385,15 @@ This is the second commit. It follows ruling 2 (§6): a test-only child module, 
   - All 2049 file:line cites resolve, through the aliases and the bare-cite rule, to a file at `85ac50c8` and fall within it; 1963 of them are in §3's introduction and this section. The design's 5 cites are at its report commit, and weren't checked. Eight bare cites in §3 give their file in prose, not in a cite (`failover_suffix/admission_adapter_tests.rs` and `no_reader_sources_tests.rs`); neither file changed after the document's commit. No bare cite in §3's introduction or this section continues a file from another table cell.
   - 346 cites follow a `Name::name` label. Each of the 338 test cites among them lands on its `fn`. The other eight were read by hand: seven are call sites, such as the call of `transfer::work` at `tp/admin.rs:2066` and the calls in `run` (WK-47, WK-53), and `for_test`'s range starts at its doc comment.
   - 145 of the 216 rows name a code, helper or function in the Code column; 71 are typed outcomes. For 139, the code literal or a status helper appears within 12 lines of a cited "Raised at" line. The other six (WK-29, B-03, B-05, B-08, B-13 and B-14) name a function, or for WK-29 a re-coding helper, found by hand at its cited line. The six new rows, WK-49 to WK-54, pass on their literals.
-- **Line numbers hold at `85ac50c8`.**
+- **Line numbers hold at this branch's phase-2 tree** (batch 59 plus phase 2 part 1).
   - Batch 51 changed `tp/no_reader_sources.rs` and its tests. Rows B-11 to B-14 cover its `C4Expected::StagedSuffix` and the consumption record it shares.
   - Batch 52 moved 28 `readiness` cites.
   - Batches 55 and 56 landed lane I's item 8 slices: `work`'s staged suffix run, G's `LiveBindings` view and the composition slice (`scope` §11-13). They changed `tp/admin.rs`, `tp/transfer.rs`, `tp/suffix_context.rs`, `tp/trusted_invocation.rs`, `tp/campaign_binding.rs`, `tp.rs`, `fs/journal.rs`, `fs/qualification.rs`, their tests, `scope` and `e7-g`. Rows WK-35 to WK-48, G-09 and G-10 were added.
   - Batch 57 landed `transfer-stage`'s review follow-up (`scope:881-921`), PA's successor route and PC's suffix custody (wired in by batch 58; 4.7.2), and S2's P2. In scope it changed `tp/transfer.rs`, `tp/suffix_context.rs`, `tp/campaign_binding.rs`'s tests, `tp.rs`'s module lines, `tests/admin_tools.test.cjs`, `scope`, `readiness` and `HA-ACA`. Rows TS-24 and TS-25 were added, TS-11 lost its non-transfer case, and TS-15, TS-19, TS-21 and TS-22 gained pins.
   - Batch 58 (`b16c099f`) landed S5's item 8 slices: CR-I8-2's flag mode, whose `--successor-route-file` is read first and checked before and after the staged claim (`scope` §14), and K's and V's views wired into the claimed invocation (PB and PC, `scope` §15), which deleted the `Unwired` scaffold and its two pins. It also landed S3's P4 readers, PE's d9-accept core and `drv_request` deltas, and two protocol constants, none of which production calls (4.7.2). In scope it changed `tp/admin.rs`, `tp/suffix_context.rs`, `tp/successor_route.rs`, `tp/transfer.rs`'s `not_landed`, `tp/trusted_invocation.rs`, `tp/absent_inputs.rs`, `tp/suffix_custody.rs`, `tp/drv_request.rs`, `fs/qualification.rs`, `ra/closure/production.rs`, `tp.rs`'s module lines, their tests, `scope`, `readiness` and `d9-values`. Rows WK-49 to WK-54 were added; K-10 and V-09 were rewritten for the wired views; WK-01, WK-12, WK-27, WK-34, WK-35, WK-47, WK-48, TS-15 and G-08 changed.
   - Batch 59 (`85ac50c8`) adds tests, docs and CI only. It moved cites in `readiness` and `tp/trusted_invocation.rs`, and PD's connect tests add a pin to WK-29 (`TIC::`).
-  - Every cite was re-based with `git diff` line maps, from `21e9a23b` to `df0061aa`, then to `20a7b268`, then to `85ac50c8`. Each cite whose code changed was re-read and rewritten.
+  - Phase 2 part 1 (§2.1) inserts `#[cfg(test)]` lines into three product files. At `85ac50c8` line numbers, `ra/closure/production.rs` gains 22 after line 48 and 2 after 267, `tp.rs` 23 after 710 and 2 after 1199, and `tp/guard.rs` 23 after 118, 2 after 490 and 5 at its end. No row's code or pin changes, and no row is added.
+  - Every cite was re-based with `git diff` line maps, from `21e9a23b` to `df0061aa`, then to `20a7b268`, then to `85ac50c8`, then to this branch's phase-2 tree. Each cite whose code changed was re-read and rewritten.
 - **What S8 reaches today** (§4.1, facts 2 and 3). S8's driver binds no `transfer-stage` or `work` step yet (`driver-steps:33-35`; `readiness:975`). So this reads the documented path, whose `work` takes no suffix flags:
   - the first `work` lands T, then refuses 409 `qualification_missing` before any claim, with custody held;
   - any rerun of `work` refuses 409 `actuator_fence_unproven`;
@@ -336,9 +479,9 @@ A bare cite (`:NNN`) continues the file of the nearest explicit cite before it o
 | `TV::composition::` | `…::transfer_verbs::composition::` | `tc.rs` (mounted at `tv.rs:4571-4572`) |
 | `AT::` | `server::tenant_provisioning::admin::tests::` | inline in `tp/admin.rs` |
 | `TT::` | `server::tenant_provisioning::transfer::tests::` | inline in `tp/transfer.rs` |
-| `TPT::` | `server::tenant_provisioning::tests::` | `tp/tests.rs` (`tp.rs:3101`) |
+| `TPT::` | `server::tenant_provisioning::tests::` | `tp/tests.rs` (`tp.rs:3126`) |
 | `CB::` | `server::tenant_provisioning::campaign_binding::tests::` | inline in `tp/campaign_binding.rs` |
-| `SJ::` | `server::tenant_provisioning::suffix_journal::tests::` | `fs/journal_tests.rs`. `fs/journal.rs` is mounted as `suffix_journal` at `tp.rs:2962-2963`. |
+| `SJ::` | `server::tenant_provisioning::suffix_journal::tests::` | `fs/journal_tests.rs`. `fs/journal.rs` is mounted as `suffix_journal` at `tp.rs:2987-2988`. |
 | `SJ::e1_review::` | `…::suffix_journal::tests::e1_review::` | `fs/e1_review_tests.rs` (`fs/journal_tests.rs:1251-1252`) |
 | `SS::` | `server::tenant_provisioning::suffix_seal::tests::` | `tp/suffix_seal_tests.rs` (`tp/suffix_seal.rs:467-468`) |
 | `TI::` | `server::tenant_provisioning::trusted_invocation::tests::` | `tp/trusted_invocation_tests.rs` (`tp/trusted_invocation.rs:1041-1042`) |
@@ -348,7 +491,7 @@ A bare cite (`:NNN`) continues the file of the nearest explicit cite before it o
 | `SCU::` | `server::tenant_provisioning::suffix_custody::tests::` | `tp/suffix_custody_tests.rs` (`tp/suffix_custody.rs:260-261`) |
 | `NRS::` | `server::tenant_provisioning::no_reader_sources::tests::` | `tp/no_reader_sources_tests.rs` (`tp/no_reader_sources.rs:1856-1857`) |
 | `GD::` | `server::tenant_provisioning::guard::tests::` | inline in `tp/guard.rs` |
-| `GS::` | `server::tenant_provisioning::guard::suffix::tests::` | inline in `tp/guard_suffix.rs` (mounted at `tp/guard.rs:516-517`) |
+| `GS::` | `server::tenant_provisioning::guard::suffix::tests::` | inline in `tp/guard_suffix.rs` (mounted at `tp/guard.rs:541-542`) |
 | `WT::` | `server::tenant_provisioning::worker::tests::` | inline in `tp/worker.rs` (`tp/worker.rs:545`) |
 | `SUF::` | `server::failover::operations::phase_two::lifecycle::suffix::` | `fs.rs`. The mount chain is `failover.rs:1020-1021`, `failover_operations.rs:282-283`, `failover_phase_two.rs:1205-1206`, `fl.rs:1112-1113`. |
 | `SUF::driver::tests::` | | `fs/driver_tests.rs` (`fs/driver.rs:898-899`) |
@@ -363,7 +506,7 @@ A bare cite (`:NNN`) continues the file of the nearest explicit cite before it o
 | `CSS::` | `server::control_state::suffix::tests::` | inline in `css.rs` (`css.rs:584`; mounted at `cs.rs:2642-2643`) |
 | `WA::` | `server::writer_fence::admission_record::tests::` | `writer_admission_tests.rs`. `writer_admission.rs` is mounted at `writer_fence.rs:23-24`, and its tests at `writer_admission.rs:380-381`. |
 | `NR::` | `server::reader_apply::no_readers::tests::` | `ra/no_readers_tests.rs` (`ra/no_readers.rs:668-669`) |
-| `KP::` | `server::reader_apply::closure::production::tests::` | `ra/closure/production_tests.rs` (`ra/closure/production.rs:753-754`) |
+| `KP::` | `server::reader_apply::closure::production::tests::` | `ra/closure/production_tests.rs` (`ra/closure/production.rs:777-778`) |
 | `IQP::` | `server::image_quarantine::production::tests::` | `iq/production_tests.rs` (`iq/production.rs:390-391`) |
 
 **HTTP status column**
@@ -421,10 +564,10 @@ Flow, in line order:
 | TS-06 | `admin_dir_invalid` | CLI | `tp/admin.rs:2601-2603`: the lock (`:2610`), the audit log (`:2615`) and the tenants file (`:2616`) | transfer-stage (shared CLI preamble) | The admin directory's lock, audit log or tenants file can't be opened | none found | Yes (now), on a local I/O fault |
 | TS-07 | `admin_dir_busy` | CLI | `tp/admin.rs:2611-2614` | transfer-stage (shared) | Another control-state command holds the admin-directory lock | `AT::cli_work_takes_an_optional_operation_under_the_admin_lock` (`tp/admin.rs:5585`; `:5618`); `AT::an_opened_runtime_holds_the_admin_directory_against_the_cli` (`tp/admin.rs:5682`). Both drive `work` over the same lock. | Yes (now), if two commands overlap on one admin directory |
 | TS-08 | (control-connect codes) | CLI | `tp/admin.rs:2617-2618` (`Deployments::connect`, `:53-59`) | transfer-stage (shared) | The operations or control store connection failed | not enumerated | Unknown: not enumerated (see "Method") |
-| TS-09 | `operation_not_found` | 404 | `tp/campaign_binding.rs:623-629` (`transfer_stage_verb`: the ID isn't 32 hex characters); `tp.rs:969-978` (`load`, called at `tp/campaign_binding.rs:630`) | transfer-stage | `--operation` is malformed or unknown | `CB::e7_transfer_stage_refuses_another_authority_a_transfer_without_a_suffix_or_no_operation` (`tp/campaign_binding.rs:1655`; `:1683`, `:1694`) | Yes (now), on operator error |
-| TS-10 | `operation_store_unavailable` | 503 | `tp.rs:590-596` (`unavailable`), through `get` (`tp.rs:791-798`): in `load` (`tp.rs:969-1000`, at `tp/campaign_binding.rs:630`), in the terminal read (`terminal`, `tp.rs:1472-1476`, at `tp/transfer.rs:902`) and in `suffix_predecessor` (`fs/journal.rs:206`, at `tp/transfer.rs:932`) | transfer-stage | The operations store can't be read | None through this verb. Through `work`: `TV::dd009_t_landed_but_unrecorded_keeps_the_slot_held` (`tv.rs:2047`; `:2057`); `TV::dd009_e5w_a_headless_transfer_of_an_unrouted_tenant_never_runs_a_suffix` (`tv.rs:4453`; `:4478`) | Yes (now), on a store fault |
-| TS-11 | `operation_state_invalid` | 503 | `tp.rs:598-604` (`state_invalid`), at: `load` (`tp.rs:979-982`); the record parse (`:800-802`); `get` on TooLarge (`:795`); `read_terminal` (`tp.rs:1482-1485`, from `terminal`, at `tp/transfer.rs:902`); `read_journal_at` (`tp.rs:1099-1101`); `read_mark` (`:1127-1129`); the fence overflow (`tp/transfer.rs:931-935`) | transfer-stage | A stored record (the intent, its terminal record, the journal or the mark) is corrupt or too large, or the fence would overflow. Since batch 57 an operation that isn't a transfer is TS-24 instead. | `TPT::stored_intent_with_unknown_fields_is_refused_on_recovery` (`tp/tests.rs:498`); `TPT::journal_is_strict` (`tp/tests.rs:1722`). Both are generic, not through this verb. | Yes (now), on corruption |
-| TS-12 | `operation_input_unavailable` | 503 | `tp.rs:983-997` (`load`) | transfer-stage | The operation's retained input is missing or corrupt | `TPT::missing_or_corrupt_retained_input_blocks_recovery` (`tp/tests.rs:262`) | Unknown: whether a Transfer intent retains input wasn't checked |
+| TS-09 | `operation_not_found` | 404 | `tp/campaign_binding.rs:623-629` (`transfer_stage_verb`: the ID isn't 32 hex characters); `tp.rs:992-1001` (`load`, called at `tp/campaign_binding.rs:630`) | transfer-stage | `--operation` is malformed or unknown | `CB::e7_transfer_stage_refuses_another_authority_a_transfer_without_a_suffix_or_no_operation` (`tp/campaign_binding.rs:1655`; `:1683`, `:1694`) | Yes (now), on operator error |
+| TS-10 | `operation_store_unavailable` | 503 | `tp.rs:590-596` (`unavailable`), through `get` (`tp.rs:814-821`): in `load` (`tp.rs:992-1023`, at `tp/campaign_binding.rs:630`), in the terminal read (`terminal`, `tp.rs:1497-1501`, at `tp/transfer.rs:902`) and in `suffix_predecessor` (`fs/journal.rs:206`, at `tp/transfer.rs:932`) | transfer-stage | The operations store can't be read | None through this verb. Through `work`: `TV::dd009_t_landed_but_unrecorded_keeps_the_slot_held` (`tv.rs:2047`; `:2057`); `TV::dd009_e5w_a_headless_transfer_of_an_unrouted_tenant_never_runs_a_suffix` (`tv.rs:4453`; `:4478`) | Yes (now), on a store fault |
+| TS-11 | `operation_state_invalid` | 503 | `tp.rs:598-604` (`state_invalid`), at: `load` (`tp.rs:1002-1005`); the record parse (`:823-825`); `get` on TooLarge (`:818`); `read_terminal` (`tp.rs:1507-1510`, from `terminal`, at `tp/transfer.rs:902`); `read_journal_at` (`tp.rs:1122-1124`); `read_mark` (`:1150-1152`); the fence overflow (`tp/transfer.rs:931-935`) | transfer-stage | A stored record (the intent, its terminal record, the journal or the mark) is corrupt or too large, or the fence would overflow. Since batch 57 an operation that isn't a transfer is TS-24 instead. | `TPT::stored_intent_with_unknown_fields_is_refused_on_recovery` (`tp/tests.rs:498`); `TPT::journal_is_strict` (`tp/tests.rs:1722`). Both are generic, not through this verb. | Yes (now), on corruption |
+| TS-12 | `operation_input_unavailable` | 503 | `tp.rs:1006-1020` (`load`) | transfer-stage | The operation's retained input is missing or corrupt | `TPT::missing_or_corrupt_retained_input_blocks_recovery` (`tp/tests.rs:262`) | Unknown: whether a Transfer intent retains input wasn't checked |
 | TS-13 | `operation_journal_rolled_back` | 409 | `tp.rs:657-662` (`rolled_back`), through `current` (`tp.rs:667-675`), at `tp/transfer.rs:932` | transfer-stage | The journal is older than its fence high-water mark: it was restored or rolled back | `TPT::a_restored_journal_never_revives_a_superseded_fence` (`tp/tests.rs:1440`) | Yes (now), only after a store rollback or restore |
 | TS-14 | `lifecycle_target_mismatch` | 409 | `tp/binding.rs:65-70`, through `Authority::names` (`tp/transfer.rs:124-130`), at `:905` | transfer-stage | The authority file names a different target from the transfer's | `CB::e7_transfer_stage_refuses_another_authority_a_transfer_without_a_suffix_or_no_operation` (`tp/campaign_binding.rs:1655`; `:1671`); `TV::dd009_a_transfer_names_exactly_the_authority_it_read` (`tv.rs:1311`); `TV::dd009_work_and_cancel_act_only_over_the_authority_the_transfer_names` (`tv.rs:1362`) | Yes (now), on operator error (the wrong target file) |
 | TS-15 | `transfer_not_landed` | 409 | `tp/transfer.rs:844-849` (`not_landed`), at `:906`. Since batch 58 a staged `work` raises it through the same helper (WK-50). A Dispatched T returns `Stage::Dispatched` (`fl.rs:985-987`) and ends here too. | transfer-stage | T hasn't landed: it wasn't sent, or it was dispatched with no landed record | `CB::e7_transfer_stage_refuses_a_non_transfer_an_unlanded_transfer_and_an_ended_one` (`tp/campaign_binding.rs:1819`; row `:1868`, asserted at `:1861-1871`): a second transfer whose T never ran | Unknown: only if `transfer-stage` runs before T lands. The S8 docs cite the stage line (`readiness:399`) but not when it is taken. |
@@ -437,7 +580,7 @@ Flow, in line order:
 | TS-22 | `transfer_refused` | 409 | `tp/transfer.rs:851-856` (`stage_changed`), at `:924` | transfer-stage | The stage's evidence changed between reads | `CB::e7_transfer_stage_tells_a_vanished_claim_from_an_unreadable_one` (`tp/campaign_binding.rs:1778`; row `:1799`, asserted at `:1804-1806`): a claim removed just before the read | Yes (now), on a concurrent change |
 | TS-23 | `campaign_binding_unencodable` | 500 | `tp/campaign_binding.rs:405-411` (checks at `:386-389`, `:418-424`), reached from `transfer_stage` and `line` (`tp/campaign_binding.rs:632-641`) | transfer-stage | The stage line wouldn't be printable ASCII within its length bound | `CB::amendment2_a_line_is_printable_ascii_and_bounded` (`tp/campaign_binding.rs:848`); `CB::amendment3_the_transfer_stage_is_in_the_packets_grammar` (`tp/campaign_binding.rs:1495`) | Unknown: only for a claim too large for the line's bound (about 12 KiB, `scope:522`) |
 | TS-24 | `not_a_transfer` | 422 | `tp/transfer.rs:867-873` (`not_a_transfer`), at `:899-901` (`suffix_stage`) | transfer-stage | `--operation` names an operation that isn't a transfer, so it has no suffix stage. Nothing is printed. Before batch 57 this was 503 `operation_state_invalid` (TS-11; `scope:886`, `:889`). | `CB::e7_transfer_stage_refuses_a_non_transfer_an_unlanded_transfer_and_an_ended_one` (`tp/campaign_binding.rs:1819`; row `:1865`, asserted at `:1861-1871`) | Yes (now), on operator error (an ID that isn't a transfer) |
-| TS-25 | `operation_terminal` | 409 | `tp.rs:610-612` (`ended`), at `tp/transfer.rs:902-904` (`suffix_stage`), when `terminal` (`tp.rs:1472-1476`) finds a terminal record | transfer-stage | The transfer has ended, so it has no stage to print, even though its T landed and its reservation still resolves (`scope:890`). Nothing is printed. | `CB::e7_transfer_stage_refuses_a_non_transfer_an_unlanded_transfer_and_an_ended_one` (`tp/campaign_binding.rs:1819`; row `:1869`, asserted at `:1861-1871`) | No on the documented path: the bootstrap never ends (Pending with custody held, `readiness:271`) |
+| TS-25 | `operation_terminal` | 409 | `tp.rs:610-612` (`ended`), at `tp/transfer.rs:902-904` (`suffix_stage`), when `terminal` (`tp.rs:1497-1501`) finds a terminal record | transfer-stage | The transfer has ended, so it has no stage to print, even though its T landed and its reservation still resolves (`scope:890`). Nothing is printed. | `CB::e7_transfer_stage_refuses_a_non_transfer_an_unlanded_transfer_and_an_ended_one` (`tp/campaign_binding.rs:1819`; row `:1869`, asserted at `:1861-1871`) | No on the documented path: the bootstrap never ends (Pending with custody held, `readiness:271`) |
 
 #### 4.3.2 work-staged (the `work` verb on a transfer)
 
@@ -471,7 +614,7 @@ So WK-24 to WK-54 read **No (now)**, and the clause after it reads the design.
 | WK-01 | `invalid_arguments` | CLI | `tp/admin.rs:2452-2456` (`--authority-target-file` without `--operation`), `:2472-2483` (`--aca-job`); the generic flag checks at `gateway_mode.rs:1283`, `:1289`, `:1292` and `:1302`. `work`'s allowed flags are at `tp/admin.rs:2420-2425`; they include the eight suffix flags (`SUFFIX`, `:1596-1605`), whose own checks are WK-35. | work-staged (CLI preamble) | A flag is unknown, has no value, is repeated or isn't UTF-8, `--aca-job` is malformed, or `--authority-target-file` is given without `--operation` | `TV::cli_transfer_verbs_take_the_targets_store_only_where_they_act_on_it` (`tv.rs:2690`; `:2728-2731`); `AT::cli_work_takes_an_optional_operation_under_the_admin_lock` (`tp/admin.rs:5585`; `:5587-5597`) | Yes (now), on operator error |
 | WK-02 | `invalid_target`, `invalid_shared_key`, connector codes, `admin_dir_invalid`, `admin_dir_busy`, control-connect codes | CLI | The same sites as TS-02 to TS-04 and TS-06 to TS-08. The `connect` closure (`tp/admin.rs:2467-2469`) serves both verbs. `work` calls it at the parse (`:2563`), with or without the suffix flags, before the admin lock (`:2604-2614`). | work-staged (CLI preamble) | as in those rows | As in those rows. With the suffix flags, the authority target file is still read here first: `TV::cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer` (`tv.rs:2795`; `:2892-2899`). | as in those rows |
 | WK-03 | `internal_error` | 500 | `server.rs:2221-2231`, from `tp/worker.rs:149` (the attempt nonce; `attempt_id(aca_job)` at `tp/admin.rs:2548-2549`) | work-staged (CLI preamble) | OS randomness failed | none found | Yes (now), on an OS fault only |
-| WK-04 | `operation_not_found` | 404 | `tp/admin.rs:1833-1840` (the malformed-ID check, before the sweep); `load` at `:1877` (`tp.rs:969-978`) | work-staged (no suffix flags: `work_with`) | `--operation` is malformed or names no operation. With the suffix flags, the held transfer's load refuses it instead (WK-36). | `AT::cli_work_takes_an_optional_operation_under_the_admin_lock` (`tp/admin.rs:5585`; `:5626`); `TV::cli_a_staged_work_decides_its_runner_first_from_its_own_files` (`tv.rs:2928`; `:2974`, without the flags) | Yes (now), on operator error |
+| WK-04 | `operation_not_found` | 404 | `tp/admin.rs:1833-1840` (the malformed-ID check, before the sweep); `load` at `:1877` (`tp.rs:992-1001`) | work-staged (no suffix flags: `work_with`) | `--operation` is malformed or names no operation. With the suffix flags, the held transfer's load refuses it instead (WK-36). | `AT::cli_work_takes_an_optional_operation_under_the_admin_lock` (`tp/admin.rs:5585`; `:5626`); `TV::cli_a_staged_work_decides_its_runner_first_from_its_own_files` (`tv.rs:2928`; `:2974`, without the flags) | Yes (now), on operator error |
 | WK-05 | `control_state_missing` | 503 | `cs.rs:2065-2068` (`read`), in the release sweep (`tp/worker.rs:288`), which `work_with` runs before loading the operation (`tp/admin.rs:1841-1869`) | work-staged (no suffix flags: sweep) | No control state is published | `CS::poller_fails_closed_without_a_snapshot_and_after_s_ctl` (`cs.rs:3020`; `:3028`), which is generic | No on the documented path: the bootstrap transfer needs a published control state (`readiness:830`). Yes (now) only if one is missing. |
 | WK-06 | `control_state_unavailable` | 503 | `cs.rs:2076-2081` (`read_published`), `:2094-2097` (`write`) | work-staged (no suffix flags: sweep) | The control store can't be read or written | `CS::poller_fails_closed_without_a_snapshot_and_after_s_ctl` (`cs.rs:3020`; `:3026`) | Yes (now), on a control-store fault |
 | WK-07 | `control_state_invalid` | 503 | `cs.rs:792-794` (`invalid`), at `:2075` | work-staged (no suffix flags: sweep) | The control state doesn't parse | `CS::parse_refuses_unknown_schema_fields_and_invalid_content` (`cs.rs:2917`) | Yes (now), on corruption |
@@ -479,7 +622,7 @@ So WK-24 to WK-54 read **No (now)**, and the clause after it reads the design.
 | WK-09 | `transfer_cli_only` | 409 | `tp/transfer.rs:164-169` (`cli_only`), at `tp/admin.rs:1892` | work-staged (no suffix flags) | A transfer was worked without an authority target (plain `work --operation`, or over HTTP) | `TV::dd009_a_transfer_acts_only_from_the_command_line_over_its_store` (`tv.rs:2507`); `TV::dd009_an_https_cancel_of_a_transfer_changes_nothing_at_any_stage` (`tv.rs:2601`) | Yes (now), on operator error |
 | WK-10 | `operation_request_invalid` | 422 | `tp/admin.rs:1953-1955` (`not_a_transfer`, through `invalid`, `tp.rs:158-164`), at `tp/admin.rs:1893`. `tp/admin.rs:1897` covers a missing `--operation`, which the CLI already refuses (`tp/admin.rs:2452-2456`). | work-staged (no suffix flags) | An authority target was given for an operation that isn't a transfer. With the suffix flags, the held transfer's check refuses it instead (WK-37). | `TV::dd009_a_transfer_acts_only_from_the_command_line_over_its_store` (`tv.rs:2507`; `:2590`) | Yes (now), on operator error |
 | WK-11 | `operation_terminal` | 409 | `tp/transfer.rs:355-357` (`ended`, `tp.rs:610-612`) | work-staged (no suffix flags: prefix) | The transfer has already ended | `TV::dd009_a_headless_transfer_ends_at_t_and_frees_the_tenant` (`tv.rs:857`; `:943`); `TV::dd009_a_cancel_sealed_before_the_dispatch_persisted_leaves_t_unlandable` (`tv.rs:1940`; `:1972`) | No on the documented path: the bootstrap never ends (Pending with custody held, `readiness:271`) |
-| WK-12 | `actuator_fence_unproven` | 409 | `tp.rs:643-648` (`fence_unproven`), in `claim` (`tp.rs:1241-1247`). It is carried through `fl.rs:201-203` and `:258-259` to `refusal` (`fl.rs:1030`) and `lifecycle_refusal` (`fl.rs:1085-1087`; status `:1097-1101`). | work-staged (no suffix flags: prefix) | Another `work` attempt claimed this transfer, and only it may continue | `TV::dd009_e5w_production_refuses_the_suffix_after_t_and_claims_nothing` (`tv.rs:4063`; `:4098`, `:4104`); `TV::dd009_a_work_that_lost_the_claim_reports_unknown_while_the_claimant_may_send_t` (`tv.rs:1594`; `:1605`) | **Yes (now).** Every `work` after the first mints a new attempt (`tp/worker.rs:140-156`) and refuses here, unless it passes the suffix flags (then the runner refuses first, WK-26 to WK-45 or WK-49 to WK-52). |
+| WK-12 | `actuator_fence_unproven` | 409 | `tp.rs:643-648` (`fence_unproven`), in `claim` (`tp.rs:1266-1272`). It is carried through `fl.rs:201-203` and `:258-259` to `refusal` (`fl.rs:1030`) and `lifecycle_refusal` (`fl.rs:1085-1087`; status `:1097-1101`). | work-staged (no suffix flags: prefix) | Another `work` attempt claimed this transfer, and only it may continue | `TV::dd009_e5w_production_refuses_the_suffix_after_t_and_claims_nothing` (`tv.rs:4063`; `:4098`, `:4104`); `TV::dd009_a_work_that_lost_the_claim_reports_unknown_while_the_claimant_may_send_t` (`tv.rs:1594`; `:1605`) | **Yes (now).** Every `work` after the first mints a new attempt (`tp/worker.rs:140-156`) and refuses here, unless it passes the suffix flags (then the runner refuses first, WK-26 to WK-45 or WK-49 to WK-52). |
 | WK-13 | `qualification_missing` | 409 | `tp/transfer.rs:760-765` (`unqualified`, from `Unqualified::ready`, `:746-748`; `Unqualified` is passed at `tp/admin.rs:2363`), called at `runner.ready()` (`tp/transfer.rs:972`). `resumable` returns `None` (`tp/transfer.rs:811-818`). It leaves `work_transfer` at `tp/admin.rs:2085`, and the CLI decorates it (`tp/admin.rs:2144-2154`). | work-staged (no suffix flags: after T) | There is no qualified suffix runner: refuse after T and before any claim | `TV::dd009_e5w_production_refuses_the_suffix_after_t_and_claims_nothing` (`tv.rs:4063`; `:4088`); `TV::dd009_the_transfer_verbs_move_a_managed_target_to_its_next_epoch` (`tv.rs:674`; `:817`); `TV::dd009_the_slot_binding_adapter_and_handoff_agree_on_one_transfer` (`tv.rs:1084`; `:1134`); `TV::dd009_e2_a_resumer_settles_a_landed_t_and_mints_it_from_the_sealed_bytes` (`tv.rs:3314`; `:3365`) | **Yes (now).** The first S8 `work` reaches it as soon as T lands. |
 | WK-14 | `transfer_acknowledgement_mismatch` | 409 | `fl.rs:1031-1035` (`Error::Acknowledgement` or `Error::Stale`) | work-staged (no suffix flags: prefix) | The acknowledged loss report no longer matches the authority record, so T wasn't sent | `TV::dd009_a_report_the_authority_outran_is_never_acknowledged` (`tv.rs:1542`; `:1552`); `TV::dd009_work_acknowledges_with_the_requests_acknowledgement_only` (`tv.rs:1732`; `:1752`) | Yes (now), if the authority record changes after `transfer-report` |
 | WK-15 | `transfer_indeterminate`, `transfer_refused` | 503, 409 | `fl.rs:1036-1069` (as in TS-17 and TS-20), reached from the prefix `transfer::work` (`tp/admin.rs:2066`) and from `landed` (`tp/transfer.rs:968`) | work-staged (no suffix flags: prefix) | as in TS-17 and TS-20 | as in TS-17 and TS-20 | Yes (now), on a fault, a race or tampering |
@@ -488,7 +631,7 @@ So WK-24 to WK-54 read **No (now)**, and the clause after it reads the design.
 | WK-18 | `lifecycle_slot_foreign` | 409 | `fl.rs:231-233`; message `:1078` | work-staged (no suffix flags: prefix) | Another operation holds the slot | `LT::dd009_control_slots_report_the_holder_and_the_target_it_bound` (`fl_tests.rs:1120`; `:1166`); `TV::dd009_e2_a_settlement_refuses_what_it_cannot_prove` (`tv.rs:3487`; `:3525`) | Unknown: needs a second operation on the tenant, and S8 runs one transfer (`readiness:271`) |
 | WK-19 | `lifecycle_target_mismatch` | 409 | `fl.rs:234-236`; message `:1079-1081` | work-staged (no suffix flags: prefix) | The reservation binds another target or generation | `TV::dd009_the_slot_binding_adapter_and_handoff_agree_on_one_transfer` (`tv.rs:1084`; `:1113`) | Unknown: tampering or a race only |
 | WK-20 | `lifecycle_cancellation_requested` | 409 | `fl.rs:237-239`; message `:1082-1084` | work-staged (no suffix flags: prefix) | Cancellation was requested, so no new step runs | `LT::dd009_a_requested_cancellation_still_settles_a_landed_transfer` (`fl_tests.rs:793`; `:824`); `TV::dd009_a_cancellation_requested_after_a_headless_t_keeps_the_slot_held` (`tv.rs:976`; `:1012`) | Unknown: needs a `cancel` of the bootstrap, and none appears in the S8 rows read (`readiness:722-751`) |
-| WK-21 | `lifecycle_transfer_write_enabled` | 409 | `tp/guard.rs:285-290`; message `fl.rs:1089-1091` | work-staged (no suffix flags: prefix) | Writes are already enabled on the target, so no transfer is admitted | `LT::dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are` (`fl_tests.rs:2192`; `:2211`); `LT::dd009_e2_a_resumer_seals_a_landed_t_only_with_custody` (`fl_tests.rs:2273`; `:2332`) | Unknown: the prefix paths that reach it weren't traced (see "Method") |
+| WK-21 | `lifecycle_transfer_write_enabled` | 409 | `tp/guard.rs:308-313`; message `fl.rs:1089-1091` | work-staged (no suffix flags: prefix) | Writes are already enabled on the target, so no transfer is admitted | `LT::dd009_writes_are_never_enabled_before_t_and_t_refuses_once_they_are` (`fl_tests.rs:2192`; `:2211`); `LT::dd009_e2_a_resumer_seals_a_landed_t_only_with_custody` (`fl_tests.rs:2273`; `:2332`) | Unknown: the prefix paths that reach it weren't traced (see "Method") |
 | WK-22 | `actuator_fence_stale` | 409 | `tp.rs:650-655` (`fence_stale`), through `owned` (`tp.rs:685-687`) and `current` (`tp.rs:668-670`); message `fl.rs:1088` | work-staged (no suffix flags: prefix) | Another `work` attempt took the transfer over | `LT::dd009_every_managed_transition_rechecks_the_lifecycle_owner` (`fl_tests.rs:392`; `:423`); `LT::dd009_the_managed_step_four_rechecks_the_lifecycle_owner` (`fl_tests.rs:1797`; `:1818`) | Unknown: needs two concurrent `work` attempts |
 | WK-23 | `operation_state_invalid` | 503 | `tp/admin.rs:2047` and `:2137` (the `(Ok(()), None)` arm); `tp/transfer.rs:968` | work-staged (no suffix flags) | An internal invariant broke (for example, success with no landed T) | none found | Unknown: an invariant only |
 
@@ -508,11 +651,11 @@ So WK-24 to WK-54 read **No (now)**, and the clause after it reads the design.
 | WK-33 | `profile_unsupported` | 409 | `tp/trusted_invocation.rs:397-402` | work-staged (suffix flags: `TrustedInvocation::connect`) | The authority isn't a disposable-v1 writer | `TI::item8_connect_refuses_what_is_not_the_live_binding` (`tp/trusted_invocation_tests.rs:742`; `:845`). The campaign-binding verb's own check (`tp/campaign_binding.rs:516`) is pinned by `CB::e7_the_verb_names_only_a_disposable_v1_authority` (`tp/campaign_binding.rs:1057`; `:1074`). | No: S8's only writer, w0, is disposable-v1 (`readiness:707`) |
 | WK-34 | `invocation_binding_mismatch` | 409 | `tp/trusted_invocation.rs:60-66` (helper); `assemble` (`tp/trusted_invocation.rs:417-424`); `new` (`:472-545`). The held transfer's tenant check (WK-38), `claimed_shared` (WK-47) and CR-I8-2's route checks (WK-52, WK-53) raise it too. | work-staged (suffix flags: `TrustedInvocation::connect`) | The binding file's product half isn't the live one, or the invocation's pairs aren't the binding's | `TI::amendment3_every_pair_must_be_the_bindings` (`tp/trusted_invocation_tests.rs:904`; `:1027`) | No (now), as WK-26. Then Unknown: for example, a binding file from another run, or a changed target. |
 | WK-35 | `invalid_arguments` | CLI | `suffix_flags` (`tp/admin.rs:1651-1685`, called at `:2457`) refuses: a required flag missing (`SUFFIX[..7]`, `:1660-1666`); a value that isn't UTF-8 (`:1668`, `:1674`, through `gateway_mode.rs:1302`); the attempt outside the packet's grammar (`tp/admin.rs:1669-1673`; `tp/campaign_binding.rs:352-357`); the fence not a canonical positive safe integer (`tp/admin.rs:1674-1675`; `tp/campaign_binding.rs:362-370`). `tp/admin.rs:2458-2462` refuses the flags without `--authority-target-file`. On any other verb they are unknown flags (`gateway_mode.rs:1283`). | work-staged (suffix flags: parse) | The suffix flags aren't all given (the seven required ones include `--successor-route-file`), aren't in `transfer-stage`'s grammar, or don't name the work of one transfer. The errors never echo a value (`scope:1021`). | `TV::cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer` (`tv.rs:2795`; the assertion `:2837` runs for each of the seven missing flags `:2841-2848` (the route flag's row is `:2826`), the key flag alone `:2849-2852`, no `--authority-target-file` `:2853-2859`, other verbs `:2860-2872`, and the attempt and fence grammar `:2873-2891`) | No (now): S8 passes no suffix flags. Unknown once S8 runs its staged step: `c4-evidence:344` passes `--suffix-attempt` and `--suffix-fence`, while decision 41's W6 passes `--suffix-request` instead (`d9-values:37-41`). |
-| WK-36 | `operation_not_found` | 404 | `tp.rs:969-978` (`load`), from `staged_transfer` (`tp/suffix_context.rs:351`) | work-staged (suffix flags: held transfer) | `--operation` names no operation. A malformed ID also gets here, after the connect, rather than before any store request as without the flags (`scope:1086`). Nothing is written, and B is never asked. | `TI::item8_a_staged_run_checks_its_transfer_before_b` (`tp/trusted_invocation_tests.rs:1642`; row `:1691`, asserted at `:1836-1841`; B never asked `:1842`; nothing written `:1843-1847`) | No (now), as WK-26. Then on operator error (a wrong `--operation`). |
+| WK-36 | `operation_not_found` | 404 | `tp.rs:992-1001` (`load`), from `staged_transfer` (`tp/suffix_context.rs:351`) | work-staged (suffix flags: held transfer) | `--operation` names no operation. A malformed ID also gets here, after the connect, rather than before any store request as without the flags (`scope:1086`). Nothing is written, and B is never asked. | `TI::item8_a_staged_run_checks_its_transfer_before_b` (`tp/trusted_invocation_tests.rs:1642`; row `:1691`, asserted at `:1836-1841`; B never asked `:1842`; nothing written `:1843-1847`) | No (now), as WK-26. Then on operator error (a wrong `--operation`). |
 | WK-37 | `not_a_transfer` | 422 | `tp/transfer.rs:867-873` (`not_a_transfer`), at `tp/suffix_context.rs:352-354` (`staged_transfer`). Since batch 57 `transfer-stage` raises it through the same helper (TS-24). | work-staged (suffix flags: held transfer) | The operation isn't a transfer, so it has no suffix to stage. Nothing is written. | `TI::item8_a_staged_run_checks_its_transfer_before_b` (`tp/trusted_invocation_tests.rs:1642`; row `:1709`, asserted at `:1836-1841`) | No (now), as WK-26. Then on operator error. |
 | WK-38 | `invocation_binding_mismatch` | 409 | `tp/suffix_context.rs:355-361` (`staged_transfer`) | work-staged (suffix flags: held transfer) | The transfer isn't the campaign binding's tenant. Nothing is written. | `TI::item8_a_staged_run_checks_its_transfer_before_b` (`tp/trusted_invocation_tests.rs:1642`; row `:1668`, asserted at `:1836-1841`) | No (now), as WK-26. Then on operator error (a binding file for another tenant). |
 | WK-39 | `operation_terminal` | 409 | `tp/suffix_context.rs:362-364` (a terminal record; `ended`, `tp.rs:610-612`). `slot_ended` (`tp/suffix_context.rs:511-516`) at `:366-368` (no slot), `:369-378` (not a Reserved Transfer) and `:379-384` (another operation, request digest or L). | work-staged (suffix flags: held transfer) | The transfer has ended, or its tenant's slot is no longer its reservation at its L (ruling (a)). Nothing is claimed or written. | `TI::item8_a_staged_run_checks_its_transfer_before_b` (`tp/trusted_invocation_tests.rs:1642`; rows `:1735`, `:1745`, `:1757`, `:1767`, `:1777`, `:1793`, asserted at `:1836-1841`) | No (now), as WK-26. Then No on the documented path: the bootstrap never ends (`readiness:271`), and S8 runs one transfer. |
-| WK-40 | `operation_store_unavailable`, `operation_state_invalid`, `operation_input_unavailable`, `control_state_missing`, `control_state_unavailable`, `control_state_invalid` | 503 | `staged_transfer`'s reads: `ops.load` (`tp/suffix_context.rs:351`; `tp.rs:969-1000`, through `get`, `tp.rs:791-798`), `ops.terminal` (`tp/suffix_context.rs:362`; `tp.rs:1472-1476`) and `objects.read()` (`tp/suffix_context.rs:365`; as WK-05 to WK-07) | work-staged (suffix flags: held transfer) | A read of the held transfer, its terminal or the control state failed, or found corruption. Nothing is written. | none found through this path | No (now), as WK-26. Then Yes, on a store fault or corruption. |
+| WK-40 | `operation_store_unavailable`, `operation_state_invalid`, `operation_input_unavailable`, `control_state_missing`, `control_state_unavailable`, `control_state_invalid` | 503 | `staged_transfer`'s reads: `ops.load` (`tp/suffix_context.rs:351`; `tp.rs:992-1023`, through `get`, `tp.rs:814-821`), `ops.terminal` (`tp/suffix_context.rs:362`; `tp.rs:1497-1501`) and `objects.read()` (`tp/suffix_context.rs:365`; as WK-05 to WK-07) | work-staged (suffix flags: held transfer) | A read of the held transfer, its terminal or the control state failed, or found corruption. Nothing is written. | none found through this path | No (now), as WK-26. Then Yes, on a store fault or corruption. |
 | WK-41 | `operation_cancelled` | 409 | `tp/suffix_context.rs:385-390` (`staged_transfer`) | work-staged (suffix flags: held transfer) | Cancellation was requested, so a staged run claims nothing, and the attempt settling it keeps its grant (ruling (a)). Nothing is written. | `TI::item8_a_staged_run_checks_its_transfer_before_b` (`tp/trusted_invocation_tests.rs:1642`; row `:1810`, asserted at `:1836-1841`; the settler's grant holds, `:1849-1853`) | No (now), as WK-26. Then Unknown: needs a `cancel` of the bootstrap, and none appears in the S8 rows read (`readiness:722-751`). |
 | WK-42 | `cloud_store_unavailable` | 503 | `c4_refused` (`tp/suffix_context.rs:519-550`; the arm `:521-528`), at `:279`, for B's Pending `Unreadable` from `verify_stage` (`tp/suffix_context.rs:313-331`; `verify_campaign_c4`, `tp/no_reader_sources.rs:1703-1810`) | work-staged (suffix flags: B's C4 for the stage) | B couldn't read the stage's C4 evidence or a source it checks (the Unreadable arms of B-02 to B-04, B-13 and B-14). Nothing was claimed. | `TI::item8_b_then_g_qualify_a_stage_before_any_claim` (`tp/trusted_invocation_tests.rs:1868`; row `:1913`, asserted at `:1932-1937`) | No (now), as WK-26. Then Yes, on an evidence- or operations-store fault. |
 | WK-43 | `qualification_missing` | 409 | `c4_refused` (`tp/suffix_context.rs:529-543`), at `:279`, for B's other Pending, Refused or Unsupported outcome from `verify_campaign_c4` (`tp/no_reader_sources.rs:1703-1810`): the input check (`:1718-1730`), the evidence reads (`:1734-1735`), `verify_packets` (`:1736-1743`), the `StagedSuffix` arm (`:1745-1764`) and the consumption record (`:1802`) | work-staged (suffix flags: B's C4 for the stage) | B's C4 doesn't verify this stage: B-01 to B-04 and B-11 to B-14 give the reasons. The message names B's outcome and ends "nothing was claimed". | `TI::item8_b_then_g_qualify_a_stage_before_any_claim` (`tp/trusted_invocation_tests.rs:1868`; rows `:1895`, `:1904`, `:1919`, asserted at `:1932-1937`; B's real `verify_stage` refuses Pending Changed for unretained packets, `:2007-2014`) | No (now), as WK-26. Then Unknown: it depends on the live C4 evidence (production C4 is NOT PASSED, `scope:274`). A retry with another stage refuses here (B-14). |
@@ -552,8 +695,8 @@ The driver's `outcome` (`fs/driver.rs:168-185`) translates port errors as follow
 | E5-06 | `operation_terminal` | 409 | `fs/journal.rs:134-136`, `:342-344` (through `ended`) | E5 (E1) | The operation or its suffix is already closed | `SJ::closed_suffix_refuses_further_events_and_claims` (`fs/journal_tests.rs:742`; `is_err` only) | No: the S8 suffix never closes (it stays Pending, `readiness:271`) |
 | E5-07 | `suffix_capacity` | 409 | `fs/journal.rs:186-196` (the byte-bound check; called at `:375`, `:507`, `:630`) | E5 (E1) | The encoded suffix exceeds its byte bound | none found | No (now); Unknown once qualified |
 | E5-08 | `suffix_capacity` | 409 | `fs/journal.rs:469-474` (`MAX_EVENTS` = 256, `fs/contract.rs:10`) | E5 (E1) | The suffix already holds 256 events | `SJ::review_f2_a_suffix_holds_at_most_256_events` (`fs/journal_tests.rs:1016`; `:1042`); `SJ::pending_invalid_and_capacity_refusals_do_not_write_payloads` (`:783`; `:846`) | No (now); Unknown once qualified (needs 256 events) |
-| E5-09 | `operation_indeterminate` | 503 | `tp.rs:582-588` (`indeterminate`; the code is the constant at `:573`). Raised at `tp.rs:811-814` (`create`, called from `fs/journal.rs:496`), `tp.rs:1161` (`raise_mark`) and `:1203` (`update_journal_at`), and at `fs/journal.rs:497-499`, `:511-513`, `:633-644` | E5 (E1) | A journal write's outcome is unknown | `SJ::review_f6_close_refuses_a_readback_without_its_exact_completion_digest` (`fs/journal_tests.rs:1210`; `:1246`) | No (now); Yes once qualified, on a store fault |
-| E5-10 | `operation_journal_conflict` | 409 | `tp.rs:1207-1210` (`update_journal_at`) | E5 (E1) | The journal compare-and-swap lost | none found | No (now); Yes once qualified, on a race |
+| E5-09 | `operation_indeterminate` | 503 | `tp.rs:582-588` (`indeterminate`; the code is the constant at `:573`). Raised at `tp.rs:834-837` (`create`, called from `fs/journal.rs:496`), `tp.rs:1184` (`raise_mark`) and `:1228` (`update_journal_at`), and at `fs/journal.rs:497-499`, `:511-513`, `:633-644` | E5 (E1) | A journal write's outcome is unknown | `SJ::review_f6_close_refuses_a_readback_without_its_exact_completion_digest` (`fs/journal_tests.rs:1210`; `:1246`) | No (now); Yes once qualified, on a store fault |
+| E5-10 | `operation_journal_conflict` | 409 | `tp.rs:1232-1235` (`update_journal_at`) | E5 (E1) | The journal compare-and-swap lost | none found | No (now); Yes once qualified, on a race |
 | E5-11 | `operation_state_invalid` | 409 | `fs/driver.rs:214-224` (`hash`, as `PortError::Refused`; called at `:151-154`, `:239`, `:381`, `:463`, `:488`) | E5 (driver) | Suffix evidence failed to encode. The status is 409 here, unlike `state_invalid`'s 503. | none found | No (now); Unknown once qualified (an encoding fault) |
 | E5-12 | (any port refusal) | the port's | `fs/driver.rs:168-170` (`outcome`); the acting check (`:268-275`); `suffix_holds` (`fs/journal.rs:399-403`). It propagates through `tp/transfer.rs:985` and is decorated at `tp/admin.rs:2144-2154`. | E5 (driver) | A port's definite refusal ends the run with the port's own code | `SUF::driver::tests::unresolved_and_refused_stop_without_later_effect_or_blind_retry` (`fs/driver_tests.rs:1042`; `:1053`). It uses the test-only code `operation_fence_stale` from the helper `step` (`:205-212`). | No (now); Yes once qualified (for example S-01, A-01 and the R rows) |
 | E5-13 | `PortError::Pending`, reported as `suffix_pending: "suffix evidence pending"` | — (success) | `fs/driver.rs:171-174`, `:184`; `SuffixRun::Pending` is reported at `tp/admin.rs:2087`, `:2111-2113`, `:2131` | E5 (driver) | The evidence can't decide yet; the landed checkpoint and custody stay | `SUF::driver::tests::pending_port_keeps_the_landed_checkpoint_without_completing` (`fs/driver_tests.rs:819`); `…::pending_at_each_boundary_stops_then_restart_adopts_effects` (`:986`); `…::replay_refuses_every_supersession_but_its_own_single_step` (`:1294`; `:1343`); `TV::composition::dd009_compose_a_pending_classification_keeps_custody_until_it_commits` (`tc.rs:854`; `:865`); `TV::dd009_e5w_the_driver_keeps_a_pending_suffix_durable` (`tv.rs:4510`; `:4520`, `:4547`) | No (now). **Yes once qualified: this is S8's designed end state** (`readiness:271`, `:709`; `PRD:3475`, `:3482`). |
@@ -596,12 +739,12 @@ E6 runs only after `SuffixResult::Complete`: `end_suffix` (`tp/transfer.rs:664-6
 | E6-06 | `operation_terminal_conflict` | 409 | `tp/suffix_seal.rs:110-115`, at `:419-421`; `cs.rs:1984-1985` (`release_lifecycle`), reached through the release at `tp/suffix_seal.rs:459` | E6 | Another terminal or release already exists | `SS::dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again` (`tp/suffix_seal_tests.rs:929`; `:1020`); `TV::dd009_a_transferred_release_reads_t_again_on_every_attempt` (`tv.rs:2416`; `:2429`) | No: E6 never runs on S8 |
 | E6-07 | `actuator_not_owner` | 409 | `tp/suffix_seal.rs:126-150` (`slot_receipt`) | E6 | An old end would touch the next operation's slot or guard | `SS::dd009_e6_an_old_end_never_touches_the_next_operations_slot_or_guard` (`tp/suffix_seal_tests.rs:1289`; `:1307`, `:1310`); `SS::dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again` (`:929`; `:1041`); `SS::dd009_e6_the_seal_takes_only_its_owners_completion_of_the_published_route` (`:720`; `:899`) | No: E6 never runs on S8 |
 | E6-08 | `operation_state_invalid` | 503 | `tp/suffix_seal.rs:117-121`, `:232`, `:242`, `:249-260`, `:293-297`, `:335`, `:389-412`, `:442-446` | E6 | The seal's inputs or history are inconsistent | `SS::dd009_e6_the_frozen_terminal_and_the_release_read_their_history_again` (`tp/suffix_seal_tests.rs:929`; `:979`) | No: E6 never runs on S8 |
-| E6-09 | `operation_indeterminate` | 503 | `tp/suffix_seal.rs:243`, `:416-418`; the `lifecycle_cas_guarded` remap (`tp.rs:1694-1699`) | E6 | A seal or release write's outcome is unknown | none found | No: E6 never runs on S8 |
+| E6-09 | `operation_indeterminate` | 503 | `tp/suffix_seal.rs:243`, `:416-418`; the `lifecycle_cas_guarded` remap (`tp.rs:1719-1724`) | E6 | A seal or release write's outcome is unknown | none found | No: E6 never runs on S8 |
 | E6-10 | `suffix_tail_changed` | 409 | `fs/journal.rs:148-153` (helper; raised at `:449-454`, `:475-477`, `:621-623`), at `tp/suffix_seal.rs:346-353` and `:356` | E6 / E5 (E1 appends) | The suffix tail moved past the one the step validated | The helper `SS::assert_refused_and_held` (`tp/suffix_seal_tests.rs:1347`; `:1357`) is used by `SS::dd009_e7_single_flight_the_seal_never_appends_past_an_unvalidated_tail` (`:1381`), `SS::dd009_e7_single_flight_the_close_never_closes_past_an_unvalidated_tail` (`:1397`), `SS::dd009_e7_single_flight_the_close_closes_only_over_the_seal_it_committed` (`:1428`) and `SS::dd009_e7_single_flight_the_seal_adopts_only_its_validated_tails_successor` (`:1460`) | Seal sites: No (E6 never runs on S8). The journal append sites (`fs/journal.rs:449-454`, `:475-477`): No (now); Unknown once qualified. |
 | E6-11 | `prior_action_unknown` | 409 | `fs/journal.rs:605-614` | E6 / E5 (E1 close) | A prefix action's outcome is still uncertain, so the suffix can't close | `SJ::uncertain_prefix_action_prevents_suffix_close` (`fs/journal_tests.rs:992`; `:1006`) | No: closing follows completion |
-| E6-12 | `operation_suffix_only` | 409 | `tp.rs:697-702` (`suffix_only`), from `owned` (`:681-684`) and `claim` (`:1239`). Its message on the prefix is at `fl.rs:1092-1094`. | E6 (generic verbs) | A generic claim, change, seal or cancel of a transfer its suffix owns | `SS::dd009_e6_the_generic_seal_refuses_a_suffix_owned_transfer_first` (`tp/suffix_seal_tests.rs:1227`); `SS::dd009_e6_a_generic_cancellation_refuses_a_suffix_owned_transfer` (`:1268`); `SS::dd009_e6_a_cancellation_that_raced_the_suffix_claim_is_never_sealed` (`:1127`; `:1194`, `:1206`) | No (now): production never writes a suffix claim (fact 2). Yes once qualified, if anyone runs a generic step (for example `cancel`) on the claimed bootstrap. |
-| E6-13 | `lifecycle_guard_held` | 409 | `tp/guard.rs:276-279`, through `finish_suffix` (`tp/transfer.rs:699-701`) | E6 | The end won't release a guard another operation holds | `TV::dd009_the_end_never_releases_a_guard_another_operation_holds` (`tv.rs:2214`; `:2227`); `SS::dd009_e6_an_old_end_never_touches_the_next_operations_slot_or_guard` (`tp/suffix_seal_tests.rs:1289`; `:1317`, `:1320`) | No: E6 never runs on S8 |
-| E6-14 | `lifecycle_conflict` | 409 | `tp.rs:1694-1699` (`lifecycle_cas_guarded` maps `control_state_conflict` to it), through `tp/suffix_seal.rs:447-461` | E6 | The release's compare-and-swap lost | none found | No: E6 never runs on S8 |
+| E6-12 | `operation_suffix_only` | 409 | `tp.rs:697-702` (`suffix_only`), from `owned` (`:681-684`) and `claim` (`:1264`). Its message on the prefix is at `fl.rs:1092-1094`. | E6 (generic verbs) | A generic claim, change, seal or cancel of a transfer its suffix owns | `SS::dd009_e6_the_generic_seal_refuses_a_suffix_owned_transfer_first` (`tp/suffix_seal_tests.rs:1227`); `SS::dd009_e6_a_generic_cancellation_refuses_a_suffix_owned_transfer` (`:1268`); `SS::dd009_e6_a_cancellation_that_raced_the_suffix_claim_is_never_sealed` (`:1127`; `:1194`, `:1206`) | No (now): production never writes a suffix claim (fact 2). Yes once qualified, if anyone runs a generic step (for example `cancel`) on the claimed bootstrap. |
+| E6-13 | `lifecycle_guard_held` | 409 | `tp/guard.rs:299-302`, through `finish_suffix` (`tp/transfer.rs:699-701`) | E6 | The end won't release a guard another operation holds | `TV::dd009_the_end_never_releases_a_guard_another_operation_holds` (`tv.rs:2214`; `:2227`); `SS::dd009_e6_an_old_end_never_touches_the_next_operations_slot_or_guard` (`tp/suffix_seal_tests.rs:1289`; `:1317`, `:1320`) | No: E6 never runs on S8 |
+| E6-14 | `lifecycle_conflict` | 409 | `tp.rs:1719-1724` (`lifecycle_cas_guarded` maps `control_state_conflict` to it), through `tp/suffix_seal.rs:447-461` | E6 | The release's compare-and-swap lost | none found | No: E6 never runs on S8 |
 
 #### 4.3.5 R: route, control-state suffix and guard
 
@@ -616,21 +759,21 @@ The R lane spans three files. The route and handoff adapter is `fs/route_adapter
 | R-05 | `suffix_resource_changed` | 409 | `css.rs:88-93` (`changed`); used at `:161`, `:194`, `:276` (through `update_guarded`, `cs.rs:2145`), `:298`, `:320`, `:330`, `:352`, `:374` | R (control state) | The suffix fence or slot changed under the step | none found | No (now); Yes once qualified, on a fence change |
 | R-06 | `transfer_provenance_unavailable` | 503 | `css.rs:95-100` (`persistence`; used at `:116`, `:121`, `:123`, `:186`). Reached through `update_guarded` (`cs.rs:2146`) and `publish_suffix_route` (`css.rs:385`). | R (control state) | The transfer-provenance record can't be read or written | none found | Through `update_guarded`: Unknown (now), because its callers on these verbs' prefix weren't traced (the `transfer` verb's reservation reaches it, outside this scope). Through `publish_suffix_route`: No (now); Yes once qualified, on a store fault. |
 | R-07 | `transfer_provenance_capacity` | 409 | `css.rs:187-192` (`link_transfer_provenance`, `:129-192`) | R (control state) | The provenance history is full | none found | Unknown |
-| R-08 | `control_state_indeterminate` | 503 | `cs.rs:2090-2093` (`write`). `css.rs:321` (`take_over_suffix`) and `fs/route_adapter.rs:236` absorb it as Unresolved. `tp.rs:1694-1699` remaps it to `operation_indeterminate`. | R (control state) | A control-state write's outcome is unknown | `CS::update_reports_unknown_outcomes_and_exhausted_contention` (`cs.rs:2994`; `:2999`) | No (now) on the suffix path; Yes once qualified, on a lost response (it surfaces as E5-14) |
-| R-09 | `control_state_conflict` | 409 | `cs.rs:2158-2162` (`update_guarded`); `tp.rs:1694-1699` remaps it to `lifecycle_conflict` | R (control state) | Control-state contention was exhausted | `CS::update_reports_unknown_outcomes_and_exhausted_contention` (`cs.rs:2994`; `:3015`) | No (now) on the suffix path; Yes once qualified, under contention |
+| R-08 | `control_state_indeterminate` | 503 | `cs.rs:2090-2093` (`write`). `css.rs:321` (`take_over_suffix`) and `fs/route_adapter.rs:236` absorb it as Unresolved. `tp.rs:1719-1724` remaps it to `operation_indeterminate`. | R (control state) | A control-state write's outcome is unknown | `CS::update_reports_unknown_outcomes_and_exhausted_contention` (`cs.rs:2994`; `:2999`) | No (now) on the suffix path; Yes once qualified, on a lost response (it surfaces as E5-14) |
+| R-09 | `control_state_conflict` | 409 | `cs.rs:2158-2162` (`update_guarded`); `tp.rs:1719-1724` remaps it to `lifecycle_conflict` | R (control state) | Control-state contention was exhausted | `CS::update_reports_unknown_outcomes_and_exhausted_contention` (`cs.rs:2994`; `:3015`) | No (now) on the suffix path; Yes once qualified, under contention |
 | R-10 | `lifecycle_not_reserved` | 409 | `cs.rs:1302-1315` (`slot_index`), through `check_suffix_slot` (`css.rs:341`) and `transfer_route` (`cs.rs:1833`) | R (control state) | The tenant's slot isn't Reserved | `CS::dd009_e4_a_transfer_route_refuses_what_its_slot_does_not_hold` (`cs.rs:4886`; `:4908`) | No (now); Unknown once qualified (the slot stays Reserved throughout) |
 | R-11 | `lifecycle_transition_unavailable` | 409 | `cs.rs:1894-1907` (`transfer_route`, reached through `css.rs:376`). It is 409 through `lifecycle_error` (`cs.rs:243-245`) despite its name. | R (control state) | The route or slot doesn't allow the transition | `CS::dd009_e4_a_transfer_route_refuses_what_its_slot_does_not_hold` (`cs.rs:4886`; `:4887`); `CS::dd009_a_transfer_reserves_a_routed_or_unrouted_tenant` (`cs.rs:3993`; `:4067`) | No (now); Unknown once qualified |
 | R-12 | `route_epoch_regression` | 409 | `cs.rs:837-850`, through `keep_route_epochs` (`:863-864`) in `update_guarded` (`:2143`). `publish_suffix_route` doesn't reach it. | R (control state) | A write would lower a route epoch floor | `CS::dd009_cas_retry_rechecks_the_winners_epoch_floor` (`cs.rs:3560`; `:3585`); the helper `CS::assert_epoch_refusal` (`cs.rs:3194`) | Unknown: `update_guarded`'s callers on this path weren't traced |
-| R-13 | `lifecycle_guard_suffix_owned` | 409 | `tp/guard.rs:454-459` | R (guard) | A generic guard transition hit a suffix-owned guard | `GS::generic_transitions_never_bypass_the_suffix_fence` (`tp/guard_suffix.rs:224`; `:241`) | No (now); Unknown once qualified |
+| R-13 | `lifecycle_guard_suffix_owned` | 409 | `tp/guard.rs:477-482` | R (guard) | A generic guard transition hit a suffix-owned guard | `GS::generic_transitions_never_bypass_the_suffix_fence` (`tp/guard_suffix.rs:224`; `:241`) | No (now); Unknown once qualified |
 | R-14 | `suffix_resource_changed` | 409 | `tp/guard_suffix.rs:71-76` (used at `:16`, `:37`, `:57`) | R (guard) | The guard isn't the one handed off | Behaviour: `GS::guard_requires_exact_handoff_readback` (`tp/guard_suffix.rs:200`); `GS::guard_rejects_wrong_owner_and_legacy_bytes_are_identical` (`:262`); `GS::guard_takeover_after_final_check_rejects_old_cas` (`:163`) | No (now); Yes once qualified, on a guard change |
-| R-15 | `lifecycle_guard_not_held` | 409 | `tp/guard.rs:508-513` (used at `:271`, `:273-274`) | R (guard) | The caller doesn't hold the guard | `GD::only_the_holder_moves_it_and_only_forward` (`tp/guard.rs:571`); `GD::only_the_holder_at_its_current_fence_may_transfer_while_it_holds` (`:979`); `GD::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer` (`:1178`) | Unknown |
-| R-16 | `lifecycle_guard_held` | 409 | `tp/guard.rs:276-279` (also `:329`, `:486`) | R (guard) | Another holder has the guard | `GD::only_the_holder_at_its_current_fence_may_transfer_while_it_holds` (`tp/guard.rs:979`; `:1026`, `:1031`); `GD::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer` (`:1178`; `:1249`) | Unknown |
-| R-17 | `operation_terminal` | 409 | `tp/guard.rs:291` (the guard is Released) | R (guard) | The guard was already released | none found | No: the S8 guard is never released (custody is held, `readiness:271`) |
-| R-18 | `lifecycle_guard_conflict` | 409 | `tp/guard.rs:431-434` (also `:243`, `:333`) | R (guard) | The guard's compare-and-swap lost | `GD::writes_are_compare_and_swap` (`tp/guard.rs:619`; `:628`) | No (now); Yes once qualified, under contention |
-| R-19 | `lifecycle_guard_indeterminate` | 503 | `tp/guard.rs:435-439`; `tp/guard_suffix.rs:61-68` absorbs it | R (guard) | A guard write's outcome is unknown | `GD::writes_are_compare_and_swap` (`tp/guard.rs:619`; `:635`); `GS::guard_lost_applied_and_unapplied_responses_are_read_first` (`tp/guard_suffix.rs:117`) | No (now); Yes once qualified, on a lost response |
-| R-20 | `lifecycle_guard_unavailable` | 503 | `tp/guard.rs:88-116` (`Refusal::Unavailable`; status at `:111-114`); read at `:150-168` | R (guard) | The guard can't be read | `GD::checks_fail_closed_on_an_unreadable_or_invalid_guard` (`tp/guard.rs:724`; `:750`); `TV::dd009_a_dispatched_transfer_is_never_cancelled` (`tv.rs:1775`; `:1784`) | Unknown (now): the prefix's guard reads weren't traced. Yes once qualified, on a guard-store fault. |
-| R-21 | `lifecycle_guard_invalid` | 503 | `tp/guard.rs:88-116` (`Refusal::Invalid`); read at `:150-168` | R (guard) | The guard is invalid | `GD::checks_fail_closed_on_an_unreadable_or_invalid_guard` (`tp/guard.rs:724`; `:750`); `TV::dd009_a_dispatched_transfer_is_never_cancelled` (`tv.rs:1775`; `:1784`) | As R-20, on corruption |
-| R-22 | `operation_request_invalid` | 422 | `tp/guard.rs:495-498` | R (guard) | The guard identifiers are malformed | none found | No (now); Unknown once qualified |
+| R-15 | `lifecycle_guard_not_held` | 409 | `tp/guard.rs:533-538` (used at `:294`, `:296-297`) | R (guard) | The caller doesn't hold the guard | `GD::only_the_holder_moves_it_and_only_forward` (`tp/guard.rs:596`); `GD::only_the_holder_at_its_current_fence_may_transfer_while_it_holds` (`:1004`); `GD::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer` (`:1203`) | Unknown |
+| R-16 | `lifecycle_guard_held` | 409 | `tp/guard.rs:299-302` (also `:352`, `:509`) | R (guard) | Another holder has the guard | `GD::only_the_holder_at_its_current_fence_may_transfer_while_it_holds` (`tp/guard.rs:1004`; `:1051`, `:1056`); `GD::dd009_only_the_holder_at_its_current_fence_keeps_custody_after_its_transfer` (`:1203`; `:1274`) | Unknown |
+| R-17 | `operation_terminal` | 409 | `tp/guard.rs:314` (the guard is Released) | R (guard) | The guard was already released | none found | No: the S8 guard is never released (custody is held, `readiness:271`) |
+| R-18 | `lifecycle_guard_conflict` | 409 | `tp/guard.rs:454-457` (also `:266`, `:356`) | R (guard) | The guard's compare-and-swap lost | `GD::writes_are_compare_and_swap` (`tp/guard.rs:644`; `:653`) | No (now); Yes once qualified, under contention |
+| R-19 | `lifecycle_guard_indeterminate` | 503 | `tp/guard.rs:458-462`; `tp/guard_suffix.rs:61-68` absorbs it | R (guard) | A guard write's outcome is unknown | `GD::writes_are_compare_and_swap` (`tp/guard.rs:644`; `:660`); `GS::guard_lost_applied_and_unapplied_responses_are_read_first` (`tp/guard_suffix.rs:117`) | No (now); Yes once qualified, on a lost response |
+| R-20 | `lifecycle_guard_unavailable` | 503 | `tp/guard.rs:88-116` (`Refusal::Unavailable`; status at `:111-114`); read at `:173-191` | R (guard) | The guard can't be read | `GD::checks_fail_closed_on_an_unreadable_or_invalid_guard` (`tp/guard.rs:749`; `:775`); `TV::dd009_a_dispatched_transfer_is_never_cancelled` (`tv.rs:1775`; `:1784`) | Unknown (now): the prefix's guard reads weren't traced. Yes once qualified, on a guard-store fault. |
+| R-21 | `lifecycle_guard_invalid` | 503 | `tp/guard.rs:88-116` (`Refusal::Invalid`); read at `:173-191` | R (guard) | The guard is invalid | `GD::checks_fail_closed_on_an_unreadable_or_invalid_guard` (`tp/guard.rs:749`; `:775`); `TV::dd009_a_dispatched_transfer_is_never_cancelled` (`tv.rs:1775`; `:1784`) | As R-20, on corruption |
+| R-22 | `operation_request_invalid` | 422 | `tp/guard.rs:520-523` | R (guard) | The guard identifiers are malformed | none found | No (now); Unknown once qualified |
 | R-23 | (typed `Unsupported`) | — (becomes B-07, then Pending) | `css.rs:398-530` (route history) | R, consumed by B | The route history is legacy or lacks provenance | `CSS::missing_legacy_history_is_unsupported` (`css.rs:608`); `CSS::provenance_missing_or_unknown_ancillary_record_is_unsupported` (`css.rs:679`) | No (now); Unknown once qualified: whether S8's seeded history counts as legacy wasn't checked |
 
 #### 4.3.6 S: the startup adapter (`fs/startup_adapter.rs`)
@@ -720,14 +863,14 @@ K's `pending` (`fs/closure_adapter.rs:25-35`) translates every `ClosureError`: I
 | ID | Code | HTTP status | Raised at (file:line, function) | Lane / layer | Meaning | Pinning tests | S8 bootstrap reachable? |
 |---|---|---|---|---|---|---|---|
 | K-01 | `qualification_missing` | 409 | `fs/closure_adapter.rs:17-23` (`unavailable`: "DD-009 E7: no verified K3 backend was supplied") | K | No verified K3 backend was supplied | `SUF::closure_adapter::tests::missing_qualification_refuses_without_effects` (`fs/closure_adapter.rs:257`; `:284`) | No (now): production never constructs it. Unknown once wired. |
-| K-02 | `ClosureError::Invalid`, becoming Pending Invalid "K3: …" | — (Pending) | `ra/closure/production.rs:141`, `:159`, `:175`, `:180`, `:186`, `:214`, `:273`, `:419`, `:460`, `:467`, `:482`, `:516`, `:523`, `:534`, `:541`, `:549`, `:560`, `:665`; translated at `fs/closure_adapter.rs:27` | K | K3 evidence is invalid | `SUF::closure_adapter::tests::k3_unknowns_remain_explicit_pending_reasons` (`fs/closure_adapter.rs:290`; `:292-297`); `KP::absent_refuses_holds_and_ambiguous_checkpoint_settles_without_them` (`ra/closure/production_tests.rs:620`); `KP::archive_object_digests_and_etag_read_bound_are_enforced` (`:1258`) | No (now); Unknown once qualified |
-| K-03 | `ClosureError::Changed`, becoming Pending Changed "K3: …" | — (Pending) | `ra/closure/production.rs:93`, `:108`, `:132`, `:229`, `:248`, `:265`, `:279`, `:309`, `:316`, `:341`, `:346`, `:407`, `:424`, `:487`, `:583`, `:588`, `:593`, `:603`, `:608`, `:613`, `:649`, `:670`, `:680`, `:694`, `:701`, `:710`, `:721`, `:739`, `:744`; the adapter at `fs/closure_adapter.rs:92`, `:103`, `:163`, `:177-178`, `:187-188`, `:195` | K | K3 evidence changed between reads | `SUF::closure_adapter::tests::k3_unknowns_remain_explicit_pending_reasons` (`fs/closure_adapter.rs:290`; `:293`); `SUF::closure_adapter::tests::replay_installs_resource_owner_but_never_turns_missing_sources_into_prepared` (`:303`; `:345`, `:350`); `KP::absent_inputs_fail_closed_without_startup_and_pass_each_error_through` (`ra/closure/production_tests.rs:988`); `KP::no_readers_seam_passes_each_authorizer_error_through_unchanged` (`:482`) | No (now); Yes once qualified, on a concurrent change |
-| K-04 | `ClosureError::Unavailable(SOURCES)`: "authenticated closed selection/work/root inventory unavailable" | — (Pending Unreadable) | The constant is at `ra/closure/production.rs:19`; used at `:402`, `:411`, `:562`, `:568`, `:580`, `:633`, `:644` | K | The closed selection, work and root inventory sources aren't supplied | `KP::absent_verification_is_unavailable_without_authorizer_and_reader_sources_refuse` (`ra/closure/production_tests.rs:784`) | No (now). Once qualified, reached whenever these sources are absent; whether production wires them for S8 is Unknown. |
-| K-05 | `ClosureError::Unavailable(AUTHORIZATION)`: "B-to-K verified seed ABSENT and live C4 seam unavailable" | — (Pending Unreadable) | The constant is at `ra/closure/production.rs:20`; used at `:480` | K | The B-to-K seed and live C4 seam aren't supplied | `KP::absent_verification_is_unavailable_without_authorizer_and_reader_sources_refuse` (`ra/closure/production_tests.rs:784`) | No (now). Once qualified, reached unless production supplies the B-to-K seam, which is S8's only closure source (`readiness:267`). |
-| K-06 | `ClosureError::Unavailable`: "complete archive object references" | — (Pending Unreadable) | `ra/closure/production.rs:358`, `:551-553` | K | The archive object references are incomplete | none found (the pin-finder matches code literals, not subjects) | No (now); Unknown once qualified |
-| K-07 | `ClosureError::Unavailable`: "authenticated reader serving identity" | — (Pending Unreadable) | `ra/closure/production.rs:622-624` | K | The reader serving identity isn't authenticated | none found | No (now); Unknown once qualified (S8 has no reader, `readiness:264`) |
-| K-08 | `ClosureError::Unavailable`: "live exact E4 route and slot receipt" | — (Pending Unreadable) | `ra/closure/production.rs:636-638` | K | The E4 route and slot receipt aren't available | none found | No (now); Unknown once qualified |
-| K-09 | `ClosureError::Unavailable` (store errors) | — (Pending Unreadable) | `ra/closure/production.rs:151`, `:223`, `:227`, `:245`, `:249`, `:263`, `:301`, `:314`, `:339`, `:373`, `:380`, `:506`, `:527`, `:539`, `:677`, `:681`, `:699`, `:714`; "adapter startup" at `fs/closure_adapter.rs:132`, `:185` | K | K3 store reads failed | none found that is specific to these sites | No (now); Yes once qualified, on a store fault |
+| K-02 | `ClosureError::Invalid`, becoming Pending Invalid "K3: …" | — (Pending) | `ra/closure/production.rs:163`, `:181`, `:197`, `:202`, `:208`, `:236`, `:297`, `:443`, `:484`, `:491`, `:506`, `:540`, `:547`, `:558`, `:565`, `:573`, `:584`, `:689`; translated at `fs/closure_adapter.rs:27` | K | K3 evidence is invalid | `SUF::closure_adapter::tests::k3_unknowns_remain_explicit_pending_reasons` (`fs/closure_adapter.rs:290`; `:292-297`); `KP::absent_refuses_holds_and_ambiguous_checkpoint_settles_without_them` (`ra/closure/production_tests.rs:620`); `KP::archive_object_digests_and_etag_read_bound_are_enforced` (`:1258`) | No (now); Unknown once qualified |
+| K-03 | `ClosureError::Changed`, becoming Pending Changed "K3: …" | — (Pending) | `ra/closure/production.rs:115`, `:130`, `:154`, `:251`, `:270`, `:287`, `:303`, `:333`, `:340`, `:365`, `:370`, `:431`, `:448`, `:511`, `:607`, `:612`, `:617`, `:627`, `:632`, `:637`, `:673`, `:694`, `:704`, `:718`, `:725`, `:734`, `:745`, `:763`, `:768`; the adapter at `fs/closure_adapter.rs:92`, `:103`, `:163`, `:177-178`, `:187-188`, `:195` | K | K3 evidence changed between reads | `SUF::closure_adapter::tests::k3_unknowns_remain_explicit_pending_reasons` (`fs/closure_adapter.rs:290`; `:293`); `SUF::closure_adapter::tests::replay_installs_resource_owner_but_never_turns_missing_sources_into_prepared` (`:303`; `:345`, `:350`); `KP::absent_inputs_fail_closed_without_startup_and_pass_each_error_through` (`ra/closure/production_tests.rs:988`); `KP::no_readers_seam_passes_each_authorizer_error_through_unchanged` (`:482`) | No (now); Yes once qualified, on a concurrent change |
+| K-04 | `ClosureError::Unavailable(SOURCES)`: "authenticated closed selection/work/root inventory unavailable" | — (Pending Unreadable) | The constant is at `ra/closure/production.rs:19`; used at `:426`, `:435`, `:586`, `:592`, `:604`, `:657`, `:668` | K | The closed selection, work and root inventory sources aren't supplied | `KP::absent_verification_is_unavailable_without_authorizer_and_reader_sources_refuse` (`ra/closure/production_tests.rs:784`) | No (now). Once qualified, reached whenever these sources are absent; whether production wires them for S8 is Unknown. |
+| K-05 | `ClosureError::Unavailable(AUTHORIZATION)`: "B-to-K verified seed ABSENT and live C4 seam unavailable" | — (Pending Unreadable) | The constant is at `ra/closure/production.rs:20`; used at `:504` | K | The B-to-K seed and live C4 seam aren't supplied | `KP::absent_verification_is_unavailable_without_authorizer_and_reader_sources_refuse` (`ra/closure/production_tests.rs:784`) | No (now). Once qualified, reached unless production supplies the B-to-K seam, which is S8's only closure source (`readiness:267`). |
+| K-06 | `ClosureError::Unavailable`: "complete archive object references" | — (Pending Unreadable) | `ra/closure/production.rs:382`, `:575-577` | K | The archive object references are incomplete | none found (the pin-finder matches code literals, not subjects) | No (now); Unknown once qualified |
+| K-07 | `ClosureError::Unavailable`: "authenticated reader serving identity" | — (Pending Unreadable) | `ra/closure/production.rs:646-648` | K | The reader serving identity isn't authenticated | none found | No (now); Unknown once qualified (S8 has no reader, `readiness:264`) |
+| K-08 | `ClosureError::Unavailable`: "live exact E4 route and slot receipt" | — (Pending Unreadable) | `ra/closure/production.rs:660-662` | K | The E4 route and slot receipt aren't available | none found | No (now); Unknown once qualified |
+| K-09 | `ClosureError::Unavailable` (store errors) | — (Pending Unreadable) | `ra/closure/production.rs:173`, `:245`, `:249`, `:267`, `:271`, `:285`, `:325`, `:338`, `:363`, `:397`, `:404`, `:530`, `:551`, `:563`, `:701`, `:705`, `:723`, `:738`; "adapter startup" at `fs/closure_adapter.rs:132`, `:185` | K | K3 store reads failed | none found that is specific to these sites | No (now); Yes once qualified, on a store fault |
 | K-10 | `AbsentPlanInputs` errors: `ClosureError::Changed`, `ClosureError::Unavailable` or `ClosureError::Invalid`, becoming Pending | — (Pending) | PB's view, which `ClaimedInvocation::absent_plan_inputs` builds (`tp/trusted_invocation.rs:893-898`; `tp/absent_inputs.rs:18-26`). Changed: `target_route` at another epoch (`tp/absent_inputs.rs:82-84`), `control_generation` once the slot no longer holds (`:90-92`), and `live_route` (`:96-131`: the slot `:98-100`, no published receipt `:110`, no record `:114`, another receipt `:119`, readers `:123`). Unavailable: the control state can't be read (`:41`). Invalid: the operations scope (`:72-74`); otherwise `roster` passes B's `no_reader_roster` outcome through (`:75`). | K (item 8's PB view) | K's ABSENT plan inputs no longer hold for the claimed transfer, can't be read, or B's roster refuses. Before publication `live_route` is Changed, as K3 expects, and `Objects::read()` rejects some receipt faults first, as Unavailable (`scope:1425-1429`). Every error keeps custody (`tp/trusted_invocation.rs:968-970`). Since batch 58 this replaces the scaffold's `ClosureError::Unavailable(UNWIRED)`, deleted with its pin (`scope:1467`). | `TI::item8_k_absent_plan_inputs_are_the_claimed_invocations` (`tp/trusted_invocation_tests.rs:1169`; `:1178-1181`, `:1186-1189`), through the accessor. PB's, over `absent_inputs` directly: `AI::target_route_refuses_epochs_above_below_and_absent` (`tp/absent_inputs_tests.rs:263`; `:267-270`, `:274-277`), `AI::control_generation_refuses_each_slot_mismatch` (`:328`; `:333-339`), `AI::control_generation_read_fault_is_unavailable` (`:344`; `:350-353`), `AI::live_route_requires_a_receipt` (`:357`; `:359-362`, `:375-378`), `AI::live_route_refuses_each_slot_mismatch` (`:393`; `:399-402`), `AI::live_route_refuses_a_reader_in_either_routing_mode` (`:407`; `:426-429`), `AI::live_route_rejected_receipt_documents_are_unavailable` (`:434`; `:445-448`), `AI::live_route_read_fault_is_unavailable` (`:453`; `:460-463`) and `AI::roster_passes_b_errors_through` (`:237`; `:246-247`) | No (now): nothing outside tests calls `absent_plan_inputs()`, and `production::run`, which is to call it (`scope:1348`), is still item 0's scaffold (G-07). Yes once qualified, on a concurrent change or a control-store fault, as K-03 and K-09. |
 
 #### 4.3.10 V: image quarantine (`iq/production.rs`, `iq/records.rs`)
@@ -877,7 +1020,7 @@ The scan finds 85 distinct codes across the six files, 72 of them in the three f
 
 ### 4.7 Method
 
-#### 4.7.1 Searches (reproducible; all read-only; items 1-7 at `8c38424b`, item 8 at `df0061aa` and `20a7b268`, item 9 at `85ac50c8`; cites at `85ac50c8`)
+#### 4.7.1 Searches (reproducible; all read-only; items 1-7 at `8c38424b`, item 8 at `df0061aa` and `20a7b268`, item 9 at `85ac50c8`, item 10 at this branch's phase-2 tree; cites at that tree)
 
 1. **Code sites.** I used ripgrep/`git grep -n` over `src/server/` (top-level files, `tenant_provisioning/`, `failover_suffix/`, `reader_apply/`, `image_quarantine/`) and `src/server.rs` with these patterns:
    - `conflict\("`, `ApiError::new\(`, `StatusCode::`, `lifecycle_error\(`, `unavailable\(`, `refused\(`, `Error::Lifecycle\(`;
@@ -903,6 +1046,10 @@ The scan finds 85 distinct codes across the six files, 72 of them in the three f
    - `suffix-attempt|suffix-fence` over `src/` still matches the same 18 lines. `successor-route-file` matches 22: 3 in `tp/admin.rs`, 12 in `tv.rs`, 3 in `tp/suffix_context.rs`, one in `tp/successor_route.rs` and 3 in its tests. `deploy/`, `readiness` and `protocol` name neither.
    - Pins: the `fn` and assertion lines of every new or changed row's pins were read, including PD's connect tests (`TIC::`), PA's (`SR::`), PB's (`AI::`) and PC's (`SCU::`).
    - The dashboard scan (item 6) was re-run at `85ac50c8`: the same 85 codes, every one covered.
+10. **Re-base to phase 2 part 1's tree** (read-only, no build or test run):
+   - Line maps: `git diff -U0 85ac50c8 <phase-2 tree>` per cited file. The same engine moved 155 cites, all in the three hooked files: 85 in `ra/closure/production.rs`, 33 in `tp.rs` and 37 in `tp/guard.rs`. Every moved cite points at the same text.
+   - It flagged three, which were re-read. BK's mount (`no_reader_sources_tests.rs:2315`) is edited in place, to `pub(super)`, so its line holds. Two are function ranges in §6 item 1 that now contain their hooks, and were rewritten by hand.
+   - The §4 introduction's audit was re-run at `83136254`, commit 5, whose tree is this record's except for this document. All 2091 checked cites resolve within their files, and each of the 155 moved cites names the same text as at `85ac50c8`. 339 of the 347 labelled cites land on their `fn`; the other 8 are the same hand-read call sites and `for_test`. 139 of the 145 code rows pass the 12-line check, and the same 6 were checked by hand.
 
 #### 4.7.2 Deliberate exclusions
 
@@ -911,7 +1058,7 @@ The scan finds 85 distinct codes across the six files, 72 of them in the three f
 - The worker and readers OD-006 `qualification_missing` (`tp/worker.rs`, `tp/worker/readers.rs`, `tp/aca.rs:1615`; `PRD:2675`) is a different gate and isn't on the transfer path.
 - The internals of the prefix `lifecycle::transfer` are not inventoried beyond its `refusal` and `lifecycle_refusal` arms (`fl.rs:1028-1103`) and the owner-check codes (`fl.rs:227-239`).
 - `C4Expected::StagedSuffix` doesn't exist at `8c38424b`. Lane B round 4 adds it (`4e3602f4`, merged as `385239b3` in batch 51); rows B-11 to B-14 cover it and the shared consumption record, at this document's commit. Since batch 56 a staged `work` composes it through `verify_stage` (WK-42, WK-43).
-- `tp.rs:924` (`operation_input_unavailable` at intent creation, in the `transfer` verb) and `cs.rs:2421` (`control_state_unavailable` in `current`) are outside these verbs or untraced.
+- `tp.rs:947` (`operation_input_unavailable` at intent creation, in the `transfer` verb) and `cs.rs:2421` (`control_state_unavailable` in `current`) are outside these verbs or untraced.
 - `lifecycle_reserved` and `writer_authority_claimed` are follow-on refusals of other verbs (see "Pending/held limitation"), not rows.
 - `suffix_not_ready_for_test` is a test runner's code (`NotReady`, `tv.rs:4404-4426`; the code at `tv.rs:4409`).
 - Decision 41's D9 readers refuse G's `qualification_missing`, but nothing outside their tests calls them: `tp/d9_readers/`'s `authorize`, `controls`, `policy` and `s7`; since batch 57 `capacity` and `runtime`; and since batch 58 S3's P4 readers, `acceptance_provenance` and `revocation_marker` (`tp/d9_readers/provenance.rs:47`, `:77`), `verify_prerequisite` (`tp/d9_readers/prerequisite.rs:94`) and `verify_wp_b1` (`tp/d9_readers/wp_b1.rs:43`). Each is dead code until P5 wires it into G's `LiveBindings` (for example `tp/d9_readers/capacity.rs:22`, `tp/d9_readers/runtime.rs:11`). In production G refuses through lane I's `unauthentic` and `unretained` instead (G-09, G-10). S3's `S3B2_PROTOCOL` (`src/server/cloud_backup/work.rs:37`) and S5's `CR_S4_1_PROTOCOL` (`ra/closure/production.rs:28`), both new in batch 58, are constants that only `verify_prerequisite` reads (`tp/d9_readers/prerequisite.rs:64-67`); they raise nothing.
@@ -938,13 +1085,13 @@ The scan finds 85 distinct codes across the six files, 72 of them in the three f
 10. **"Once qualified" readings** assume production wiring that doesn't exist at this commit. `work` has the staged flags, CR-I8-2's route file among them, and `StagedSuffix::runner` is `TrustedInvocation::connect`'s caller (fact 1). Still missing: G's authentic inputs (decision 41's readers, which P5 wires; 4.7.2) and a published acceptance (PE's `d9_accept`, which S5 wires; 4.7.2); the qualified runner's ports (`tp/suffix_context.rs:52-60`); `fs/production.rs`'s `run`, which is to call lane I's K and V views (wired since batch 58: K-10, V-09); the adapter constructors; and S8's staged step (item 14). They read design intent, not code.
 11. **Runbook drift (observation only):** `HA-ACA:1497-1498` cites `control_state.rs` lines that no longer hold `lifecycle_reserved` (see "Pending/held limitation").
 12. **A-07** ("lifecycle"): the exact condition at `writer_admission.rs:322-324` wasn't read for this inventory.
-13. **Later commits:** see the §4 introduction ("Line numbers hold at `85ac50c8`"). Every cite was re-based or re-read at `85ac50c8`.
+13. **Later commits:** see the §4 introduction ("Line numbers hold at this branch's phase-2 tree"). Every cite was re-based or re-read at `85ac50c8`, then moved by a line map to this branch's phase-2 tree.
 14. **S8's staged step** has two designs. `c4-evidence:344` passes `work --suffix-attempt` and `--suffix-fence` from the stage line. Decision 41's W6 runs `work --suffix-request <n>` instead, exclusive of those flags (`d9-values:20`, `:37-41`; `scope:1280`). `src/server/` has no `--suffix-request` (WK-35). Under decision 41's amendment 1 the request carries the successor route as `values.successor_route`, and `--suffix-request` excludes `--successor-route-file` (`d9-values:255-256`; `scope:1408`; WK-49).
 15. **WK-44** guards only the seam: with B's real `verify_stage`, B-11 refuses a stage that isn't suffix-live first (`tp/no_reader_sources.rs:1751-1761`). This was read from code; no test drives the real B into `stage_claim`'s refusal.
 
 ## 5. Phase-2 selectors (design §7 steps 3 and 4)
 
-Phase 2 runs these against the integrated sources once item 8 lands, with `--locked`, in a task-specific target directory. The counts are from each test binary's `--list` on this branch (§7.4). Phase 2 must recount after item 8.
+Phase 2 part 2 runs these against the integrated sources once S5's `production::run` slice lands, with `--locked`, in a task-specific target directory. The counts are from each test binary's `--list` at this branch's phase-2 tree (§8.5); part 2 recounts on its own tree.
 
 1. **The E7 selectors, under each feature set.**
 
@@ -953,7 +1100,7 @@ Phase 2 runs these against the integrated sources once item 8 lands, with `--loc
    cargo test --locked --features "server ha-fault-barriers" --lib -- <the same seven selectors>
    ```
 
-   Their union lists 1738 tests under each feature set, 7 of them ignored. Each selector lists the same under both: the suffix 118 (1 ignored), `tenant_provisioning` 1134 (4), `reader_apply` 191 (1), `image_quarantine` 68 (1), `control_state` 55, `writer_authority::image` 150 and `writer_fence::admission_record` 22. Those 7 ignored tests are step 2's emulator D2 tests, which run only with `--ignored`. The suffix filter is the actual module path, never `server::failover_suffix`.
+   Their union lists the same 1840 tests under each feature set, 7 of them ignored. Each selector lists the same under both: the suffix 119 (1 ignored), `tenant_provisioning` 1231 (4), `reader_apply` 192 (1), `image_quarantine` 68 (1), `control_state` 55, `writer_authority::image` 153 and `writer_fence::admission_record` 22. Those 7 ignored tests are step 2's emulator D2 tests, which run only with `--ignored`. The suffix filter is the actual module path, never `server::failover_suffix`.
 
 2. **The emulator D2 row, as ha-azurite's lib row runs it.**
 
@@ -963,7 +1110,7 @@ Phase 2 runs these against the integrated sources once item 8 lands, with `--loc
 
    Expect 7 passed, 0 failed, 0 ignored, everything else filtered. Lane V's test provisions its own container.
 
-3. **Library regressions, under each feature set:** `cargo test --locked --features server --lib` and `cargo test --locked --features "server ha-fault-barriers" --lib`. The library lists 4289 tests under `server` and 4293 under `server ha-fault-barriers`, 17 ignored in each.
+3. **Library regressions, under each feature set:** `cargo test --locked --features server --lib` and `cargo test --locked --features "server ha-fault-barriers" --lib`. The library lists 4391 tests under `server` and 4395 under `server ha-fault-barriers`, 17 ignored in each.
 
 4. **Transfer CLI, control-state, reader and writer guard regressions (design §7 step 4).**
 
@@ -981,9 +1128,12 @@ Phase 2 runs these against the integrated sources once item 8 lands, with `--loc
    - the MSRV check `cargo +1.89.0 check --locked --features server,ha-fault-barriers --lib --profile test`;
    - `python tests/ci_workflows.py`.
 
-**Added in phase 2:**
-- after item 8's wiring, KV-G1, KV-G4, SA-R2 and I+E6 (§3.4);
-- ruling 1's three `#[cfg(test)]` hooks with their killing tests, and BK-G3 (§6).
+**Added in phase 2 part 1.** These are in step 1's selectors and in step 3's library, and none is ignored:
+- the hooks' three killing tests (§2.1): `ledger_r1_hook` in `server::reader_apply`, and `journal_r1_hook` and `guard_r1_hook` in `server::tenant_provisioning`;
+- BK-G3 (§3.3.1), in the suffix selector;
+- KV-G1 (§3.4), in `server::tenant_provisioning`.
+
+**Still to add, in part 2:** after item 8's `production::run` and construction, KV-G4, SA-R2 and I+E6 (§3.5).
 
 BK-G1 and BK-G2 (§3.3) are in step 1's `server::tenant_provisioning` selector and in step 3's library.
 
@@ -991,24 +1141,28 @@ BK-G1 and BK-G2 (§3.3) are in step 1's `server::tenant_provisioning` selector a
 
 The coordinator ruled on these on 2026-12-04, after reading this section.
 
-1. **A seam for R1-class mutants at K3's ledger, the journal and the guard release. Ruled: yes, a `#[cfg(test)]` hook only.** Each of these checks and captures the version in one read:
-   - `Backend::update` (`reader_apply/closure/production.rs:255-268`);
-   - `update_journal_at` (`tenant_provisioning.rs:1181-1199`);
-   - `move_to`, which calls `write` (`tenant_provisioning/guard.rs:444-491`).
+1. **A seam for R1-class mutants at K3's ledger, the journal and the guard release. Ruled: yes, a `#[cfg(test)]` hook only. Done in phase 2 part 1 (§2.1).** Each of these checks and captures the version in one read:
+   - `Backend::update` (`reader_apply/closure/production.rs:277-292`);
+   - `update_journal_at` (`tenant_provisioning.rs:1204-1225`);
+   - `move_to`, which calls `write` (`tenant_provisioning/guard.rs:467-516`).
 
-   So a mutant that re-reads the version after the check survives every write-time pause (§2). The hook is a `#[cfg(test)]` step after each final check and before its write, like `control_state::on_prepared_for_test`. It adds no production surface, and no `ha-fault-barriers` variant unless a process test needs one. S7a writes the hooks and their killing tests in phase 2, and S5 reviews the three product-file hunks.
+   So a mutant that re-reads the version after the check survives every write-time pause (§2). The hook is a `#[cfg(test)]` step after each final check and before its write, like `control_state::on_prepared_for_test`. It adds no production surface. No process test needs it, so it has no `ha-fault-barriers` variant. S7a wrote the hooks and their killing tests, and S5 reviewed the three product-file hunks and accepted them on 2026-12-05. The ranges above include each hook's call.
 2. **BK-G1 and BK-G2 placement. Ruled: a child test module of `no_reader_sources_tests.rs`**, test-only, with no shared fixture extraction. The file isn't frozen for test-only additions: batch 51's freeze covered B's production seam (`no_readers_seam.rs`), not its tests. BK-G1 and BK-G2 are written that way, in the second commit (§3.3): one mount, and no product file changes.
 3. **BK-G3 visibility. Ruled: no production visibility is widened for a test.** BK-G3 uses a `#[cfg(test)] pub(in crate::server) use …` re-export, or a `#[cfg(test)]` fixture shared with the `suffix` tree. Only if a private type in a signature makes that impossible may `ClosureAdapter` be widened to `pub(in crate::server)`, as a last resort recorded here. Either way BK-G3 needs `#[cfg(test)]` hunks in product files, so it is written in phase 2 with item 1's hooks, for S5's review.
+   - **Done (§3.3.1), by the re-export.** `SuffixComposition` is declared `pub(in crate::server)` in BK's test module, and one `#[cfg(test)]` line re-exports it from `no_reader_sources.rs` (`tenant_provisioning/no_reader_sources.rs:1861`). That line is BK-G3's only product-file hunk.
+   - Nothing was widened, and `ClosureAdapter` is untouched. S5's review of that line goes with this commit range.
 4. **KV-G2. Ruled: custody keeps the duty.** The comparison of `lifecycle.reader` with K3's readers lives in V's custody view, which batch 57's PC maps through `ResolvedClosure::digest()` (`tenant_provisioning/suffix_custody.rs:216`). `assess` (`image_quarantine/production.rs:271-281`) doesn't duplicate it, and KV-G2 is resolved that way.
 5. **KV-G1, item 8 (lane I). Stands as written.** Lane I's mapping from K3's kind and Closed digest to `ReaderRequirement` must use `ResolvedClosure::digest()`, not `prepared_checkpoint()` or `plan_digest()`.
-   - Batch 57's PC custody view does (`tenant_provisioning/suffix_custody.rs:216`), and PC's tests expect it (`tenant_provisioning/suffix_custody_tests.rs:333`).
-   - Nothing is asked unless the wiring changes that. KV-G3 is the mapping's oracle, and KV-G1 runs it through PC once `suffix_custody()` is wired (§3.4).
+   - Batch 57's PC custody view does (`tenant_provisioning/suffix_custody.rs:216`), and PC's tests expect it (`tenant_provisioning/suffix_custody_tests.rs:333`), since batch 58 through `suffix_custody()` (`:279-283`).
+   - Batch 58's wiring didn't change that, so nothing is asked.
+   - KV-G3 is the mapping's oracle. KV-G1 runs it through PC's wired `suffix_custody()`, with real K3 closures and V's real readback, and kills the `prepared_checkpoint()`, `plan_digest()` and kind-swap mappings (§3.4).
+   - Only `production::run`'s call remains, which is KV-G4 (§3.5).
 6. **Defense in depth for B6-class histories. Ruled: deferred to post-S8 hardening, as a residual.** Only R's accessor compares `RouteHistory.current` and the last link's slot receipt with the live slot; B and WP-B3 don't. R's accessor and the RB-G1 to RB-G3 oracles already kill B6, and a change to B's product code now would add risk on the critical path.
 7. **W1b (decision 41; settled).** W1b's draft landed in batch 55 with S7's 117 cases. By the coordinator's ruling, the first commit regenerates it to 121 (`d54c85a3…`), with the CI child's steps (§7.6). It stacks on the CI child's s2-c slice (`2c9f7a16`), so one regeneration carries both S7's 121 cases and s2-c's 131. Nothing is open.
 
 ## 7. Evidence ledger
 
-Every row is **EXECUTED** unless it is labelled otherwise. Nothing here ran in CI: this branch's own CI result is recorded where it lands.
+Every row is **EXECUTED** unless it is labelled otherwise. §7 is phase 1's ledger, and §8 is phase 2 part 1's. This branch's own CI ran where phase 1 landed, in batch 58 (§7.7).
 
 ### 7.1 Environment and method
 
@@ -1052,7 +1206,7 @@ Every row is **EXECUTED** unless it is labelled otherwise. Nothing here ran in C
     - P0M2: `255abdb40ac197d5d71da30831d8a42b805086d43b721496f309c1948672605e`;
     - P0M3: `96f8cb84b9b05c22709c54db3b0f178a085ec2dd8fe4bafcfeaf5bc8d764901c`;
     - P0M4: `48f918afaf407ecc4f5002ae82dbce0bf8cdaa8aef8aae850dfd0eefd8edcb28`.
-  - **What moved.** Of the files a mutant edits, only `tenant_provisioning.rs` changed. Batches 55 and 57 add five `mod` declarations to it, none inside a mutated function, and every mutant's anchor still occurs exactly once at batch 57.
+  - **What moved.** Of the files a mutant edits, only `tenant_provisioning.rs` changed by batch 57. Batches 55 and 57 add five `mod` declarations to it, none inside a mutated function, and every mutant's anchor still occurs exactly once at batch 57. Batch 58 adds a sixth (`d9_accept`), and the `CR_S4_1_PROTOCOL` constant to `reader_apply/closure/production.rs`, neither inside a mutated function. At batch 59 (`85ac50c8`), a text check finds every anchor of these 12 mutants and BK's 4 exactly once, 21 edits in all; no control ran there. Phase 2 part 1's hooks then insert lines into `reader_apply/closure/production.rs`, `tenant_provisioning.rs` and `tenant_provisioning/guard.rs`. Of the mutated functions, only `update_journal_at` (M-E6S) gains one: its hook call sits just above the `put` whose result arms M-E6S edits (`tenant_provisioning.rs:1223-1234`), and runs only when a test arms it. The same check finds all 21 edits exactly once at this branch's phase-2 tree (§8.6).
   - **Lane counts.** Batch 52 changed no lib test. Batches 55 to 57 add lib tests, so the `tenant_provisioning` lane runs 985, 1054, 1070 and 1127 under P0M, P0M2, P0M3 and P0M4 (§7.4).
 - **Edits.** The exact diffs are the runner's, one per id. Each edit is the one named in §2 or §3, and the pair mutants' anchors are lane R's R6 and R7, lane B's B6, `records.rs:154` (KV-V) and `reader_apply/closure.rs:688` (KV-K).
 
@@ -1078,7 +1232,7 @@ Every row is **EXECUTED** unless it is labelled otherwise. Nothing here ran in C
 
 ### 7.3 Builds, lints and repository checks
 
-Each ran with this branch's changes on batch 57 (`20a7b268`). The last column keeps the earlier bases' results.
+Each ran with this branch's changes on batch 57 (`20a7b268`). The last column keeps the earlier bases' results. None of these ran again at batch 58 or 59: phase 2 part 1's checks, on its own tree, are in §8.5.
 
 The first commit lands on the CI child's `2c9f7a16`, which adds to batch 57 only CI, its scripts and documents, and W1b's draft. On it, after the one regeneration, these ran again:
 - the `d9_readers` tests over the regenerated draft: 70 passed, 0 failed;
@@ -1114,12 +1268,15 @@ The second commit (BK-G1 and BK-G2) was checked on its own tree:
 
 ### 7.4 Test lists and counts
 
-Counted from each test binary's `--list` at batch 57.
+Counted from each test binary's `--list` at batch 57. The phase-2 tree's lists are in §8.5.
 - **At HA `21e9a23b`** the lists were identical to the measured base's: 4098 and 4102.
 - **Batch 55** adds 78 lib tests and removes none. Most are the D9 readers' (`d9_readers`, 43) and `drv_request`'s (19).
 - **Batch 56** adds 16 and removes none: `d9_readers::s7` 9, `trusted_invocation` 5, and one each in `suffix_journal` and `transfer_verbs`.
 - **Batch 57** adds 94 and removes none. They are `writer_authority::image` 34 (29 of them the capacity generator's), lane I's `successor_route` 23 and `suffix_custody` 13, `d9_readers` 18, and `campaign_binding` and `writer_authority::disposable` 3 each.
 - **This branch's second commit** adds BK's 3 tests under both feature sets, and removes none (§3.3). Before it, the lists were 4286 and 4290, and the union 1735.
+- **Batch 58** adds 90 lib tests and removes 2, the deleted `Unwired` pins: `drv_request` 29, `d9_accept` 18, `absent_inputs` 13, `d9_readers` 24 and `trusted_invocation` 6.
+- **Batch 59** adds 9: `trusted_invocation`'s connect tests 3, `writer_authority::image::journal` 3 and `d9_readers` 3.
+- Batches 58 and 59 are counted by name, from `#[test]` functions. §8.5's `--list` at the phase-2 tree agrees: the table's 4289, plus these 97, plus phase 2 part 1's 5, is 4391.
 
 | Build | Lib tests | Ignored | The E7 selectors' union (§5) | Ignored in the union |
 |---|---:|---:|---:|---:|
@@ -1128,7 +1285,7 @@ Counted from each test binary's `--list` at batch 57.
 
 - **The union's 7 ignored tests** are exactly the emulator D2 tests of §2, the 7 names in CI's lib row.
 - **Feature-specific tests.** Five tests exist only with `ha-fault-barriers` and one only without it. All six are in `writer_authority::barrier` and `writer_authority::disposable`, and none is in the E7 selectors.
-- **Integration targets (§5, step 4).** They list 23, 1, 19, 8 and 9 tests: 60, none ignored. These were counted at HA `21e9a23b`. Batches 53 to 57 change none of these targets' files and no shared test support.
+- **Integration targets (§5, step 4).** They list 23, 1, 19, 8 and 9 tests: 60, none ignored. These were counted at HA `21e9a23b`. Batches 53 to 59 and phase 2 part 1 change none of these targets' files and no shared test support: under `tests/`, only `tests/ci_workflows.py` changed since batch 57, by the parent's and phase 1's own changes.
 
 ### 7.5 The refusal inventory's checks
 
@@ -1136,11 +1293,21 @@ Counted from each test binary's `--list` at batch 57.
   - The exception is WK-29. Its raising function re-codes the connector's refusal (`unconnected`, `tenant_provisioning/trusted_invocation.rs:80-84`), so no literal stands there. Its pin asserts `invalid_input` (`tenant_provisioning/trusted_invocation_tests.rs:334`, `:344`), checked by hand.
   - At `21e9a23b`, over 192 rows, the same check passed 119 of 120, before and after the merge. Its exception then, WK-02, the CLI preamble, passes now.
 - **The re-verification audit at batch 57**, by the background agent (§4's introduction). All 1750 cites resolve within their files at `20a7b268`, and each of the 305 labelled test cites lands on its `fn`. 133 of the 139 code rows pass its own 12-line check, and the other 6 were checked by hand.
-- **By hand.** K-04, K-07, V-03, V-06, E5's `outcome` and K's `pending` match their cited lines exactly (§4's introduction). Their files are unchanged from `21e9a23b` to `20a7b268`.
+- **The re-verification audit at batch 59**, by the background agent (§4's introduction).
+  - All 2049 cites resolve within their files at `85ac50c8`, 1963 of them in §3's introduction and §4.
+  - Of the 346 labelled cites, the 338 test cites land on their `fn`. The other 8, call sites and `for_test`, were read by hand.
+  - 139 of the 145 code rows pass the 12-line check. The other 6 (WK-29, B-03, B-05, B-08, B-13 and B-14) were checked by hand.
+- **The same audit at this branch's phase-2 tree** (`83136254`, §4.7.1 item 10).
+  - All 2091 checked cites resolve within their files, 1964 of them in §3's introduction and §4. The 155 cites moved from `85ac50c8` name the same text.
+  - 339 of the 347 labelled cites land on their `fn`. The other 8 are the hand-read ones above.
+  - 139 of the 145 code rows pass the 12-line check, and the same 6 were checked by hand.
+- **By hand.** K-04, K-07, V-03, V-06, E5's `outcome` and K's `pending` match their cited lines exactly (§4's introduction). Their files are unchanged from `21e9a23b` to `20a7b268`. To `85ac50c8`, only K-04's and K-07's `reader_apply/closure/production.rs` changed: batch 58's 6-line `CR_S4_1_PROTOCOL` sits above both, so their cites moved by 6 and name identical text. Phase 2 part 1's ledger hook moves them again (§4's introduction).
 - **Re-basing.**
   - Batch 51's cites were moved with a line map, and batch 52's 28 `readiness` cites were re-based with a check that each still names identical text.
   - Batches 55 to 57's were re-based with `git diff` line maps, and each cite in a changed hunk was re-read (§4's introduction).
   - Outside §3's introduction and §4, only three cites moved: §2 row 8's two `journal.rs` lines and §3.2's `trusted_invocation.rs` line. A check of every cite there against the files changed since `21e9a23b` found no other.
+  - Batches 58 and 59's were re-based in one map, from `9858a2fd` to `85ac50c8`: 577 cites moved, and 43 in changed hunks were re-read (§4.7.1 item 9). Outside §3's introduction and §4, 16 moved and 4 were re-read, in §2, §3.2, §3.3, §3.5, §6 and this section.
+  - Phase 2 part 1's were moved in one map, from `85ac50c8` to this branch's phase-2 tree: 155 cites in the three hooked files, each to identical text. Three were flagged and re-read (§4.7.1 item 10).
 
 ### 7.6 Decision 41's S7 required set
 
@@ -1153,7 +1320,7 @@ Built from this branch's sources, as the JCS of the sorted `[{target, case}]` li
   2. `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-acceptor-policy.test.ps1 -WritePolicy` rewrote the draft once, over the parent's (`2c9f7a16`), keeping its draft status and placeholders.
   3. The generator's own count and pin print `121 d54c85a3…` on pwsh and on Windows PowerShell 5.1: the same list as S7a's above.
   4. The suite, without `-WritePolicy`, passes 76 checks on each shell. It had 66 on batch 57, before the s2-c slice.
-- **The draft's change.** Only `s7.required_cases` changed: it gains exactly the four D2 tests, and nothing else in the document differs. It is still printable ASCII with no BOM and no line ending, now 39,254 bytes (38,720 in the parent, `2c9f7a16`, whose s2-c entry it keeps unchanged).
+- **The draft's change.** Only `s7.required_cases` changed: it gains exactly the four D2 tests, and nothing else in the document differs. It is still printable ASCII with no BOM and no line ending: 39,254 bytes in the first commit, SHA-256 `28f841d4ce4169f7371a6db3f27f8949a1b8ba2e7bc4c65ff53634702de8dc4b` (38,720 in the parent, `2c9f7a16`, whose s2-c entry it keeps unchanged). The CI child's later s2-c regeneration, for batch 61, leaves S7 at 121; it isn't on this branch.
 - **The S7 record, replayed on batch 57.** Batch 57's ha-azurite job ends with `s8-required-cases.py --kind s7`. It requires every W1b S7 case `ok` in its target's log, nothing failed or ignored, and one test executable per target. Its `lib` cases are the 7 of CI's lib row, so that row was replayed on P0M4's build exactly as ci.yml runs it:
   - ci.yml's 7 `HA_AZURITE_LIB_TESTS` names, with `--features server,ha-fault-barriers --lib -- --ignored --exact --test-threads=1`, libtest's stdout and cargo's stderr in separate files, and a fresh disposable container (201, then 202);
   - 7 passed, 0 failed, 0 ignored, 4283 filtered out, in 5.68 s;
@@ -1164,8 +1331,112 @@ Built from this branch's sources, as the JCS of the sorted `[{target, case}]` li
   - **Without `--color never`:** 7 passed, but cargo coloured its `Running` line, so the check found no executable (`0 test executables ran, not one`). Batch 57's first CI run (47454456182) failed this way: its S7 record found no executable for any ha-azurite target, and `ha-s3-b2` and `ha-cr-s4-1` failed the same way.
   - **With `--color never`, as ci.yml runs the row since `7009b00d`:** 7 passed, the check passed, and `--tested-executable lib` printed the same SHA-256. `7009b00d`, the CI child's fix, is an ancestor of this commit.
 
-### 7.7 Not run
+  CI's own S7 record then passed on batches 58 and 59, over this draft (§7.7).
 
-- **Phase 2.** It waits for item 8 and the coordinator's go (§5).
-- **CI.** This branch's own CI has not run.
+### 7.7 Not run, and CI
+
+- **Phase 2 part 2.** The integrated run (§5), and KV-G4, SA-R2 and I+E6 (§3.5), waited for S5's `production::run` slice. It landed in batch 61 (`4e15010a`), and part 2 starts there.
+- **CI.** Phase 1's two commits landed in batch 58. VLite CI passed on batch 58 (`b16c099f`, run 47471737255) and on batch 59 (`85ac50c8`, run 47475969292), 37 jobs each.
+  - In each, ha-azurite's run step and its S7 record step passed. These facts were read with `gh run view --json jobs`.
+  - Each run's `ha-azurite-result.json` artifact, downloaded and read, gives result `pass` and policy SHA-256 `28f841d4…` (the draft at this branch's tree). All 121 cases are `ok`: `authority_bootstrap_azurite` 2, `ha_disposable_writer_admission` 15, `ha_disposable_writer_azurite` 97 and `lib` 7.
+  - Phase 2 part 1's own CI runs where it lands, in batch 63.
 - **Gates.** No production, D9, S7/S8, production C4 or `aca-old-volume-closure` gate is claimed. Every result here is local emulator or in-process evidence.
+
+## 8. Phase 2 part 1: evidence ledger
+
+Every row is **EXECUTED** unless it is labelled otherwise.
+
+### 8.1 Commits, base and method
+
+- **Base.** Batch 59 (`85ac50c8`), plus the five commits in the header. Commit 5 (`83136254`) carries the phase-2 code tree, and this record's commit changes only this document.
+- **Written on batch 58, cherry-picked unchanged.** Commits 3 to 5 were written on batch 58 (`b16c099f`), each in its own worktree, where their mutant campaigns ran. They were then cherry-picked onto this branch.
+  - Each cherry-pick has its original's patch-id (`git patch-id --stable`): `ccd91d2c` and `637393af`, `e62111bf` and `2592fb3c`, `266dbc8d` and `83136254`.
+  - Batch 59 changes none of their files. So every phase-2 file at `83136254` equals its measured tree's, except BK's module comment: commit 1 rewrote it (8 lines in, 6 out, comments only).
+- **Environment.** As §7.1, but with no Azurite: every phase-2 test is in memory.
+- **Mutant runners.** These are session tooling, not committed: `hook_mutants.py`, `bk3_mutants.py` and `kv1_mutants.py`. Each follows §7.1's method:
+  - its own copy and target per id, each mutant's target a copy of its control's;
+  - `CARGO_INCREMENTAL=0`, no debug info, features `server`, and every build log showing `Compiling vlite v0.7.12 (<the id's copy>)`;
+  - each anchor occurring exactly once;
+  - a named run by exact name, and lane runs that `--skip` the new module, so no new test runs in a lane.
+
+### 8.2 The hooks' campaign
+
+The runner is `hook_mutants.py`, on batch 58 plus `ccd91d2c`. P0-H's snapshot is `d991f12e562a7e2a69ec379a4fa8bd5f767c0d16512013bec52ed1cd6d8807c4`, which the runner's digest of `git archive ccd91d2c` reproduces.
+
+Each mutant reads the version again, right after the hook and before the write, and uses it as the write's If-Match. If that read fails or finds nothing, the mutant keeps the original condition.
+
+| Id | Edit | Named run p/f/i (3 tests) | Lane selectors without the hook tests, p/f/i | Verdict | Build s |
+|---|---|---|---|---|---|
+| P0-H | none (pristine control) | 3/0/0; failed: none | `reader_apply::closure` 95/0/1; `tenant_provisioning` 1218/0/4; `tenant_provisioning::guard` 25/0/1 | **PRISTINE OK** | 690 |
+| M-K3-R1 | `reader_apply/closure/production.rs` `update`: the head's fresh ETag before `commit` | 2/1/0; failed: `k3_takeover_after_the_final_owner_check_refuses_the_stale_commit`. The stale index append committed: `Ok(())`, not `Changed("closure resource CAS")`. | `reader_apply::closure` 95/0/1 | **KILLED (no lane selector kills it)** | 464 |
+| M-J-R1 | `tenant_provisioning.rs` `update_journal_at`: the journal's fresh ETag as the `put`'s If-Match | 2/1/0; failed: `journal_takeover_after_the_final_fence_check_refuses_the_stale_mutation`. The stale `record_fenced` succeeded. | `tenant_provisioning` 1217/1/4: `suffix_seal::tests::dd009_e7_single_flight_the_seal_adopts_only_its_validated_tails_successor`, which finds 2 events, not 3 | **KILLED (lane also kills)** | 602 |
+| M-G-R1 | `tenant_provisioning/guard.rs` `move_to`: the guard's fresh ETag as the `write`'s If-Match | 2/1/0; failed: `guard_suffix_handoff_after_the_final_check_refuses_the_stale_transition`. The stale `enable_writes` succeeded, and erased B's suffix owner. | `tenant_provisioning::guard` 25/0/1 | **KILLED (no lane selector kills it)** | 582 |
+
+- **Specificity.** In each mutant's named run, the other two hook tests passed.
+- **First case only.** Each test stops at its first failing case, so each failure names the first: the index append, `record_fenced` and `enable_writes`.
+
+### 8.3 BK-G3's campaign
+
+The runner is `bk3_mutants.py`, on batch 58 plus `e62111bf`. P0-BK3's snapshot is `8710284ebed07c8cc85a4904fec76f64701cddd1df8a583f159d33abcca3ae5e`, which a `git archive` of `e62111bf` reproduces. The lanes are the suffix selector, with `--skip bk_e5`, and `tenant_provisioning::no_reader_sources`.
+
+| Id | Edit | Named run p/f/i (BK-G3) | Lane selectors without BK-G3, p/f/i | Verdict | Build s |
+|---|---|---|---|---|---|
+| P0-BK3 | none (pristine control) | 1/0/0; failed: none | suffix 117/0/1; `no_reader_sources` 41/0/0 | **PRISTINE OK** | 616 |
+| M-BK3-NR | `failover_suffix/closure_adapter.rs:127`: the adapter no longer hands B's authorizer to K | 0/1/0. K's `begin` was Pending `Unreadable`, not Prepared. | suffix 115/2/1: `closure_adapter::tests::absent_binding_carries_exact_startup_into_every_backend_and_supersedes_a` and `closure_adapter::tests::held_owner_not_last_installed_owner_controls_finish_and_supersede`; `no_reader_sources` 41/0/0 | **KILLED (lane also kills)** | 490 |
+| M-BK3-STARTUP | `failover_suffix/closure_adapter.rs:135`: K gets the startup at `epoch + 1` | 0/1/0. E5 stopped after `begin: Prepared`. | suffix 117/0/1; `no_reader_sources` 41/0/0 | **KILLED (no lane selector kills it)** | 623 |
+
+- **Where E5 stops.** The reason E5 stops under M-BK3-STARTUP, its route-plan check (§3.3.1), is read from `driver.rs`. E5 logs Pending reasons only at debug level, so the test observes only that E5 made no further adapter call.
+
+### 8.4 KV-G1's campaign
+
+The runner is `kv1_mutants.py`, on batch 58 plus `266dbc8d`. P0-KV1's snapshot is `04bdacbb469359695e5d63fbd497a3621fa7e5bb4fee2d3a33f011100df13cc9`, which a `git archive` of `266dbc8d` reproduces. The named run is KV-G1 and KV-G3. The lanes are `tenant_provisioning::suffix_custody`, `tenant_provisioning::trusted_invocation` and `image_quarantine`, each with `--skip kv_custody`.
+
+| Id | Edit | Named run p/f/i (KV-G1, KV-G3) | Lane selectors without KV-G1, p/f/i | Verdict | Build s |
+|---|---|---|---|---|---|
+| P0-KV1 | none (pristine control) | 2/0/0; failed: none | `suffix_custody` 13/0/0; `trusted_invocation` 25/0/0; `image_quarantine` 67/0/1 | **PRISTINE OK** | 643 |
+| M-KV1-PREP | `tenant_provisioning/suffix_custody.rs:216`: `readers.prepared_checkpoint()` in place of `readers.digest()` | 1/1/0; failed: KV-G1, "custody's lifecycle carries R1's requirement: its exact Closed digest" | `suffix_custody` 12/1/0: `lifecycle_uses_every_named_source_and_records_all_rounds`; the others clean | **KILLED (lane also kills)** | 466 |
+| M-KV1-PLAN | `tenant_provisioning/suffix_custody.rs:216`: `readers.plan_digest()` | 1/1/0; failed: KV-G1, the same assertion | `suffix_custody` 12/1/0, the same test; the others clean | **KILLED (lane also kills)** | 590 |
+| M-KV1-KIND | `tenant_provisioning/suffix_custody.rs:181`: `NoReadersRequired` maps to `Handoff` | 1/1/0; failed: KV-G1, the same assertion | `suffix_custody` 11/2/0, adding `both_reader_requirements_keep_the_exact_closure_digest`; the others clean | **KILLED (lane also kills)** | 590 |
+| M-KV1-V154 | `image_quarantine/records.rs:154`: KV-V's edit, only the round binds the committed lifecycle | 0/2/0; failed: KV-G1, "R2's lifecycle must not read back the round committed for R1's", and KV-G3 | `image_quarantine` 65/2/1: `production::tests::exact_readback_requires_index_full_lifecycle_and_current_boundary` and KV-G3; the others clean | **KILLED (lane also kills)** | 494 |
+
+- **Digests.** K3's digests differ from run to run, because the fixture isn't deterministic. Every assertion compares within one run.
+
+### 8.5 Checks on the phase-2 tree
+
+Every check here ran on commit 5's tree (`83136254`) unless noted.
+
+| Check | Result |
+|---|---|
+| `cargo test --locked --features server --lib` | 4374 passed, 0 failed, 17 ignored, in 213 s. The build had no warning. |
+| `cargo test --locked --features server,ha-fault-barriers --lib` | 4378 passed, 0 failed, 17 ignored, in 267 s. The build had no warning. |
+| Phase 2's 5 tests, and BK-G1 and BK-G2's 3, by name in those runs | All 8 ok under each feature set |
+| Earlier, on batch 59 with commits 3 and 4 only: the closure, `tenant_provisioning` and suffix selectors under `server` | 1440 passed, 0 failed, 6 ignored; no warning |
+| `cargo +1.100.1 fmt --all -- --check` | Clean |
+| `cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings` | Exit 0, no warning, 229 s |
+| `cargo +1.89.0 check --locked --features server,ha-fault-barriers --lib --profile test` | Exit 0, no warning, 200 s |
+| Windows `cargo check --locked --features server,ha-fault-barriers --tests` | Exit 0, no warning, 127 s |
+| `python tests/ci_workflows.py` | 75 tests, OK |
+| `s8-acceptor-policy.test.ps1`, on pwsh and Windows PowerShell 5.1 | 76 checks each. The committed W1b equals the generator's output here, with S7 at 121 cases and `d54c85a3…`. |
+| `git diff --check 85ac50c8`, over the code commits and this record | Clean |
+
+**Lists**, from each test binary's `--list`:
+
+| Build | Lib tests | Ignored | The E7 selectors' union (§5) | Ignored in the union |
+|---|---:|---:|---:|---:|
+| `--features server` | 4391 | 17 | 1840 | 7 |
+| `--features server,ha-fault-barriers` | 4395 | 17 | 1840 | 7 |
+
+- **Per selector** (§5, step 1), the same under each feature set: the suffix 119 (1 ignored), `tenant_provisioning` 1231 (4), `reader_apply` 192 (1), `image_quarantine` 68 (1), `control_state` 55, `writer_authority::image` 153 and `writer_fence::admission_record` 22. The union is the same set of 1840 names under both.
+- **Against §7.4.** Batch 57's lists plus batches 58 and 59's tests, counted by name (§7.4), give 4386 lib tests and a union of 1835 under `server`, and 4390 lib tests under `server,ha-fault-barriers`. Phase 2 part 1 adds 5 tests: three in the union's `tenant_provisioning` (the journal and guard hooks, and KV-G1), one in `reader_apply` (the ledger hook) and one in the suffix (BK-G3). So 4391, 4395 and 1840 are exactly the expected counts.
+- **Feature-specific tests.** The same six as §7.4: five exist only with `ha-fault-barriers` and one only without it, all in `writer_authority::barrier` and `writer_authority::disposable`.
+
+### 8.6 Phase 1's mutants on this tree
+
+Every anchor of §7.2's 12 mutants and BK's 4 occurs exactly once at `83136254`: 21 edits, by the same text check as at batch 59 (`anchors60.py`). No control ran here. The hooks are inert unless a test arms one, and no phase-1 test does.
+
+### 8.7 Not run
+
+- **No emulator run.** Every phase-2 test is in memory, and ha-azurite's lists don't change.
+- **The integrated run** of §5, and KV-G4, SA-R2 and I+E6, are phase 2 part 2's (§7.7).
+- **Whole-library kills.** M-K3-R1, M-G-R1 and M-BK3-STARTUP ran against their lane selectors only. Unlike M-BK-ROSTER (§7.2), the whole library wasn't run against them.
+- **CI.** Phase 2 part 1's own CI runs where it lands, in batch 63.
