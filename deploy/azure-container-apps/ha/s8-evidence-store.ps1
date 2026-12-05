@@ -11,6 +11,7 @@ Key, SAS or account-key authorization; a target, URL or header that would refuse
 Assert-VLiteS8EvidenceTarget Target                 -> refuses `target` unless exactly @{account; container; prefix}
 New-VLiteS8EvidenceSender [TimeoutSeconds]          -> the live Send(method, url, body, headers)
 New-VLiteS8EvidencePublisher Target [Send] [Sleep]  -> the C4 Publish(name, bytes, media_type)
+New-VLiteS8EvidenceFixedPublisher Target Steps [Send] [Sleep] -> the fixed-name Publish(name, bytes, media_type) (decision 41)
 Read-VLiteS8EvidenceObject Target Ref [Send]        -> an ArtifactRef's exact bytes, checked as packet B checks them
 Wait-VLiteS8EvidenceReady Target [Send] [Sleep]     -> @{ polls; answers; waits } once the run actor can use the container
 
@@ -31,6 +32,12 @@ Publish(name, bytes, media_type), where name is objects/<raw SHA-256 of bytes>, 
   all, then `unavailable`.
 - Any other status refuses `http <status> <x-ms-error-code>`.
 Refusals throw `s8_evidence_refused: <rule>`.
+
+The fixed-name publisher (decision 41: W6's requests, W7's receipt and W5's controls) writes with the same mechanics, under
+one of these closed names and nothing else: requests/v1/<step>/<n>.json for a planned (step, n) of the request-step table
+it is built with, s8-driver-steps.ps1's (n one digit below the step's pool; a malformed table refuses `steps`),
+receipts/v1/image.json, control/v1/campaign-ended.json and control/v1/revoked/<64 lowercase hex>.json, JSON only. Any
+other name refuses `name`; an existing different object at the name refuses `conflict`, so nothing is ever overwritten.
 
 Wait-VLiteS8EvidenceReady (h-wiring D2, coordinator ruling 2026-12-04) runs before phase 2's first publish, since the
 run actor's grant on the container takes effect some minutes after its create: GETs of the reserved name objects/ + 64
@@ -78,6 +85,10 @@ $script:VLiteS8EvidenceReadyPolls = 40
 $script:VLiteS8EvidenceReadySeconds = 15
 $script:VLiteS8EvidenceRetryAfterMaxSeconds = 600
 $script:VLiteS8EvidenceNoAnswer = @('send', 'receive', 'deadline')
+# Decision 41: the fixed names beside the requests (s8-driver-steps.ps1's table): W7's image receipt and W5's controls,
+# the campaign-ended control and a revocation marker named by an acceptance key's 64 lowercase hex.
+$script:VLiteS8EvidenceFixedNames = @('receipts/v1/image.json', 'control/v1/campaign-ended.json')
+$script:VLiteS8EvidenceRevokedPattern = '\Acontrol/v1/revoked/[0-9a-f]{64}\.json\z'
 
 function Assert-VLiteS8EvidenceTarget($Target) {
     # get_Keys and get_Count: a key named Keys or Count would otherwise answer .Keys or .Count itself.
@@ -294,6 +305,29 @@ function New-VLiteS8EvidenceState($Target, [scriptblock]$Send, [scriptblock]$Sle
         Publish = ${function:Invoke-VLiteS8EvidencePublish} }
 }
 
+function Get-VLiteS8RequestName([string]$Step, [int]$N) {
+    # W6's fixed locator of the request of (step, n), relative to the evidence prefix (decision 41).
+    return "requests/v1/$Step/$N.json"
+}
+
+function Get-VLiteS8EvidenceFixedNames($Steps) {
+    # Decision 41: the closed fixed names. Each request of a planned (step, n), n one digit below the step's pool, from
+    # the request-step table (s8-driver-steps.ps1's, the one place it is kept), then W7's receipt and W5's campaign-ended
+    # control. A malformed table refuses `steps`.
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($step in @($Steps)) {
+        if ($step -isnot [Collections.IDictionary] -or $step['step'] -isnot [string] -or $step['step'] -cnotmatch '\A[a-z0-9]+(?:-[a-z0-9]+)*\z' -or
+            ($step['pool'] -isnot [int] -and $step['pool'] -isnot [long]) -or $step['pool'] -lt 1 -or $step['pool'] -gt 10) {
+            throw 's8_evidence_refused: steps'
+        }
+        for ($n = 0; $n -lt $step['pool']; $n++) {
+            if (-not $names.Add((Get-VLiteS8RequestName $step['step'] $n))) { throw 's8_evidence_refused: steps' }
+        }
+    }
+    foreach ($name in $script:VLiteS8EvidenceFixedNames) { $null = $names.Add($name) }
+    return ,$names
+}
+
 function Invoke-VLiteS8EvidenceRequest($State, [string]$Method, [string]$Url, [byte[]]$Body, $Headers, $Outcome = $null) {
     # One call of the Send. A throw or a malformed answer is $null, an unknown outcome; its message is dropped. Outcome
     # (the readiness probe's map) keeps one fact of a throw: the rule of the sender's refusal, when it was one.
@@ -331,6 +365,22 @@ function Invoke-VLiteS8EvidencePublish($State, [string]$Name, [byte[]]$Bytes, [s
     # Content addressing, here too: the name is the bytes' raw SHA-256, so one name never holds two contents.
     $Bytes = [byte[]]$Bytes.Clone()
     if ((Get-VLiteS8Sha256 $Bytes) -cne $Name.Substring(8)) { throw 's8_evidence_refused: bytes' }
+    return (Invoke-VLiteS8EvidenceCreate $State $Name $Bytes $MediaType)
+}
+
+function Invoke-VLiteS8EvidencePublishFixed($State, [string]$Name, [byte[]]$Bytes, [string]$MediaType) {
+    # Decision 41 (W5, W6, W7): one fixed name of the closed grammars, never an object's name: a request of a planned
+    # (step, n), the image receipt, the campaign-ended control or a revocation marker. JSON only.
+    if (-not $State.FixedNames.Contains($Name) -and $Name -cnotmatch $State.RevokedPattern) { throw 's8_evidence_refused: name' }
+    if ($null -eq $Bytes) { throw 's8_evidence_refused: bytes' }
+    if ($MediaType -cne 'application/json') { throw 's8_evidence_refused: media-type' }
+    if ($State.MaxBytes -lt $Bytes.Length) { throw 's8_evidence_refused: size' }
+    return (Invoke-VLiteS8EvidenceCreate $State $Name ([byte[]]$Bytes.Clone()) $MediaType)
+}
+
+function Invoke-VLiteS8EvidenceCreate($State, [string]$Name, [byte[]]$Bytes, [string]$MediaType) {
+    # Both publishers' create-only PUT under one admitted name: the exact readback on 201, an existing or uncertain PUT
+    # resolved by an exact GET of the same name, never an overwrite.
     $url = $State.Base + $Name
     $headers = @{ 'x-ms-version' = $State.Version; 'x-ms-blob-type' = 'BlockBlob'; 'If-None-Match' = '*'; 'Content-Type' = $MediaType
         'Content-MD5' = (Get-VLiteS8EvidenceMd5 $Bytes) }
@@ -370,6 +420,20 @@ function New-VLiteS8EvidencePublisher($Target, [scriptblock]$Send, [scriptblock]
     return {
         param([string]$Name, [byte[]]$Bytes, [string]$MediaType)
         & $state.Publish $state $Name $Bytes $MediaType
+    }.GetNewClosure()
+}
+
+function New-VLiteS8EvidenceFixedPublisher($Target, $Steps, [scriptblock]$Send, [scriptblock]$Sleep) {
+    # Decision 41: the run actor's fixed-name publisher (W6's requests, W7's receipt, W5's controls): name, bytes, media
+    # type in; the ETag, exactly, out. It admits only the closed fixed names, its requests' from the request-step table
+    # Steps, and writes them as the C4 publisher writes objects.
+    $state = New-VLiteS8EvidenceState $Target $Send $Sleep
+    $state.FixedNames = Get-VLiteS8EvidenceFixedNames $Steps
+    $state.RevokedPattern = $script:VLiteS8EvidenceRevokedPattern
+    $state.PublishFixed = ${function:Invoke-VLiteS8EvidencePublishFixed}
+    return {
+        param([string]$Name, [byte[]]$Bytes, [string]$MediaType)
+        & $state.PublishFixed $state $Name $Bytes $MediaType
     }.GetNewClosure()
 }
 

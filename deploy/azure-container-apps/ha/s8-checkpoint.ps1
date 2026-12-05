@@ -16,6 +16,11 @@ taken over, each object create-only in the run's evidence container through the 
   approval's commit and checked them against its pin (application/json, the foundation's PolicyApproval).
 The binding step's read has already retained its query and its deciding response.
 
+Decision 41: the foundation fixes the admitted job set, so the checkpoint first requires every request step's pre-created
+job (Invoke-VLiteS8RequestJobs) to be ledgered with its confirmed, matched create and no start, and refuses otherwise.
+Get-VLiteS8C4ExpectedWorkloads gives the foundation's Expected apps, jobs and templates from the plan: the jobs are drv's
+and every pre-created one, since the seed and binding step jobs are deleted by their steps.
+
 Without the approval only a rehearsal (-AllowNoProducerPolicy) reaches the checkpoint, and it stops there after
 retaining these, with D4's message. With the approval the run stops there too, before any packet: the foundation's
 Expected needs three image facts that phase 2 has no source for. binary_sha256 and platform (its filesystem) are the
@@ -32,8 +37,35 @@ if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptR
 $script:VLiteS8IncarnationRefusal = 'an identity''s fresh readback does not name the principal and client IDs its create ledgered (h-wiring D6); phase 2 stops before the foundation'
 $script:VLiteS8NoPolicyCheckpoint = 'no producer policy approval: the foundation is not produced'
 $script:VLiteS8FoundationConflict = 'the foundation packet is not produced: its Expected needs binary_sha256, platform and phase1_plan, which phase 2 has no source for (the h-wiring conflict, reported to the coordinator); phase 2 stops at the checkpoint'
+$script:VLiteS8RequestJobsMissing = 'a request step''s job is not ledgered with its confirmed, matched create and no start at the checkpoint, where the foundation fixes the admitted job set; no job is added after it (decision 41)'
 # The identities whose incarnations the campaign binding takes, in its order.
 $script:VLiteS8IncarnationRoles = @('w0', 'gw', 'drv')
+
+function Assert-VLiteS8RequestJobsCreated($Plan, $Ledger) {
+    # Decision 41: every request step's pre-created job exists, as its create admitted it, and none has started.
+    foreach ($entry in @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $null -ne $_.requestStep })) {
+        $records = @($Ledger | Where-Object { $_.resourceId -ceq $entry.id })
+        if ($records.Count -eq 0 -or $records[-1].result -cne 'Confirmed' -or $records[-1].cleanupState -cne 'NotStarted' -or
+            $records[-1].jobCreate -isnot [Collections.IDictionary] -or $records[-1].jobCreate.matched -ne $true -or
+            $null -ne $records[-1].executionStatus) { throw $script:VLiteS8RequestJobsMissing }
+    }
+}
+
+function Get-VLiteS8C4ExpectedWorkloads($Plan) {
+    # The foundation's Expected workloads, from the plan's admitted bodies (s8-c4-evidence.ps1): the two apps, and the
+    # jobs that exist from the checkpoint on, drv's and every request step's pre-created job (decision 41), each with
+    # its template's C4 projection. The seed and binding step jobs are gone by then, deleted by their steps.
+    $ids = Get-VLiteS8RunIds $Plan.runId
+    $apps = [ordered]@{}
+    $templates = [ordered]@{}
+    foreach ($role in $script:VLiteS8AppRoles) {
+        $apps[$role] = $ids.apps[$role]
+        $templates[$ids.apps[$role]] = Get-VLiteS8C4Projection (Get-VLiteS8AppHashedBody $Plan (Get-VLiteS8OwnedEntry $Plan $ids.apps[$role])).properties.template
+    }
+    $jobs = @($ids.job) + @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $null -ne $_.requestStep } | ForEach-Object { $_.id })
+    foreach ($id in $jobs) { $templates[$id] = Get-VLiteS8C4Projection (Get-VLiteS8AppHashedBody $Plan (Get-VLiteS8OwnedEntry $Plan $id)).properties.template }
+    return [ordered]@{ apps = $apps; jobs = $jobs; templates = $templates }
+}
 
 function Get-VLiteS8Incarnations($Plan, $Ledger, [scriptblock]$ArmGet, $Retention) {
     # D6: one fresh exact GET per identity, never the create's readback. Returns role -> @{ ref; bytes }.
@@ -84,7 +116,9 @@ function Get-VLiteS8LatestByResource($Records) {
 
 function Invoke-VLiteS8Checkpoint($Plan, $Ledger, [string]$LedgerPath, $Product, [scriptblock]$ArmGet, $Retention, [byte[]]$PolicyBytes) {
     # Step 7's inputs in order: the incarnations (D6), the seed's objects and the ledger through the checkpoint, then
-    # the policy approval when the run has one (D4). Returns them for the phase-2 result.
+    # the policy approval when the run has one (D4). Returns them for the phase-2 result. Every request step's job must
+    # exist first (decision 41).
+    Assert-VLiteS8RequestJobsCreated $Plan $Ledger
     $checkpoint = [ordered]@{ incarnations = (Get-VLiteS8Incarnations $Plan $Ledger $ArmGet $Retention) }
     $bytes = [IO.File]::ReadAllBytes($LedgerPath)
     $records = Read-VLiteS8Ledger $LedgerPath $Plan

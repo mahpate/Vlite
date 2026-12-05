@@ -24,12 +24,16 @@ exact URL), the environment's core quota, the registry import, every create, the
 to 6) the storage token and the evidence container's readiness GET, the preflight's five buffered
 objects each published create-only and read back twice (D1), the seed step's and the binding step's
 commands, the binding's query by its URL template (<execution> and <timespan> exist only at run
-time) and its two retained objects, the checkpoint (step 7: each identity's fresh exact GET and its
+time) and its two retained objects, then (decision 41) the create of each request step's job, one
+per planned (step, n), then the checkpoint (step 7: each identity's fresh exact GET and its
 incarnation, the seed's three objects, the ledger and, when the inputs approve one, the producer
-policy document, each published; phase 2 stops there), then cleanup of the complete run and the
-postflight reads. An
+policy document, each published; phase 2 stops there), then each (step, n)'s request and start
+(phase `request`: its request's create-only PUT at its fixed locator and readback, the job's one
+start and its execution's reads), which only the step's caller runs after the checkpoint, then
+cleanup of the complete run and the postflight reads. An
 evidence object is named by its bytes' raw SHA-256, <raw-sha256>. The step jobs are deleted by their
-own steps, so cleanup skips them and postflight checks them absent. A run
+own steps, so cleanup skips them and postflight checks them absent; cleanup deletes the request
+steps' jobs. A run
 that stops earlier cleans up the subset it ledgered, in the same order. The scenario steps are
 not listed: -Mode Plan prints them as the scenario table (s8-scenarios.ps1), and they stay refused
 until the coordinator's go. Get-VLiteS8DriverStepCommands lists one driver step (item 5): its
@@ -39,10 +43,11 @@ phase 2 prints the seed's and the binding's.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
 subscription's group list, the reused environment's lists (its diagnostic settings included) and
-the originals' projections. The one POST starts a driver step job, with no body, and only a step
-job's executions are read. The data-plane URLs are the preflight's pinned query and the binding's
-query template on the run's workspace, and the run's evidence container: GETs of its reserved name
-and of <raw-sha256> objects, whose PUTs are create-only (If-None-Match). az runs only for the S8
+the originals' projections. The one POST starts a driver step job or a request step's job, with no
+body, and only those jobs' executions are read. The data-plane URLs are the preflight's pinned query
+and the binding's query template on the run's workspace, and the run's evidence container: GETs of
+its reserved name and of <raw-sha256> objects, whose PUTs are create-only (If-None-Match), and each
+planned request's fixed locator, a create-only PUT and its GET (decision 41). az runs only for the S8
 token, phase 2's Log Analytics and storage tokens and, in phase 1, the run ACR's build; git only
 for phase 1's checkout; the pinned tool only for gateway-keygen.
 The suites compare each list with the requests the fake ARM and the fake runners record.
@@ -211,7 +216,8 @@ function Get-VLiteS8DriverStepCommands($Plan, [string]$Step) {
 function Get-VLiteS8RunLedgerOrder($Plan) {
     # A complete phase-2 run's operations in ledger order: the registry import, the slice-D2
     # creates in Invoke-VLiteS8Provision's order, the apps and the job, then the seed and binding
-    # step jobs (h-wiring), each deleted by its own step.
+    # step jobs (h-wiring), each deleted by its own step, then the request steps' pre-created
+    # jobs (decision 41), which cleanup deletes.
     $ids = Get-VLiteS8RunIds $Plan.runId
     $order = @(Get-VLiteS8OwnedEntry $Plan $Plan.image.registryId)
     $order += @($Plan.resources | Where-Object {
@@ -225,6 +231,7 @@ function Get-VLiteS8RunLedgerOrder($Plan) {
     foreach ($step in $script:VLiteS8PhaseTwoSteps) {
         $order += @(Get-VLiteS8OwnedEntry $Plan "$script:VLiteS8Root/providers/Microsoft.App/jobs/$((Get-VLiteS8PlanStep $Plan $step).job)")
     }
+    $order += @($Plan.resources | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $null -ne $_.requestStep })
     return ,$order
 }
 
@@ -355,13 +362,43 @@ function Get-VLiteS8ImageCommands($Plan) {
     return ,$commands
 }
 
+function Get-VLiteS8RequestStepCommands($Plan, $Entry) {
+    # Invoke-VLiteS8RequestStep (decision 41, W6), after the checkpoint: one (step, n)'s request published create-only at
+    # its fixed locator and read back, then its pre-created job's one start with no body, the executions list until the
+    # execution shows, the execution and the job after the start, the reads until the execution ends, the job after it,
+    # then the list again. The job is never updated or deleted there: cleanup removes it. Phase 2 stops at the
+    # checkpoint, so it never runs these; the step's caller does, n above 0 only once every lower n of the step started.
+    $operation = Get-VLiteS8OperationId $Entry
+    $url = Get-VLiteS8EvidenceUrl $Plan (Get-VLiteS8RequestName $Entry.requestStep $Entry.n)
+    $path = Get-VLiteS8ArmExactPath $Entry.id
+    $list = Get-VLiteS8ArmJobPath $Entry.id 'executions'
+    $execution = Get-VLiteS8ArmJobPath $Entry.id "executions/$script:VLiteS8ExecutionPlaceholder"
+    $put = New-VLiteS8UrlCommand 'request' $operation 'PUT' $url 'request'
+    $put.headers = @{ 'If-None-Match' = '*' }
+    $put.when = 'no answer, 408, 429, 5xx or 409 BlobAlreadyExists: the readback decides, and an absent blob gets another create-only PUT 2 seconds later, three PUTs in all; another request at the name refuses'
+    $commands = @($put, (New-VLiteS8UrlCommand 'request' $operation 'GET' $url 'readback'),
+        (New-VLiteS8ArmCommand 'request' $operation 'POST' (Get-VLiteS8ArmJobPath $Entry.id 'start') 'start'),
+        (New-VLiteS8ArmCommand 'request' $operation 'GET' $list 'until-listed'),
+        (New-VLiteS8ArmCommand 'request' $operation 'GET' $execution 'execution'),
+        (New-VLiteS8ArmCommand 'request' $operation 'GET' $path 'job-after-start'),
+        (New-VLiteS8ArmCommand 'request' $operation 'GET' $execution 'until-ended'),
+        (New-VLiteS8ArmCommand 'request' $operation 'GET' $path 'job-after-execution'),
+        (New-VLiteS8ArmCommand 'request' $operation 'GET' $list 'executions'))
+    foreach ($command in $commands) {
+        $command.condition = "After the checkpoint, by the $($Entry.requestStep) step's caller, never phase 2; its request is ledgered, then its start flushed Dispatched, before the POST; n $($Entry.n) only once every lower n of the step started, since an Unknown start is never replayed"
+    }
+    return ,$commands
+}
+
 function Get-VLiteS8PhaseTwoCommands($Plan) {
     # Invoke-VLiteS8PhaseTwo, then Remove-VLiteS8Run and Postflight over the complete run. The step jobs are deleted by
-    # their own steps, so cleanup skips them and postflight checks them absent.
+    # their own steps, so cleanup skips them and postflight checks them absent. The request steps' jobs are created
+    # before the checkpoint and started after it, by their steps' caller (decision 41), so cleanup deletes them.
     if ($Plan.phase -ceq 'image') { throw 'not a phase-2 plan' }
     $entries = Get-VLiteS8RunLedgerOrder $Plan
     $registry = $entries[0]
     $main = @($entries | Where-Object { -not $_.step })
+    $requestJobs = @($main | Where-Object { $null -ne $_.requestStep })
     $commands = @(Get-VLiteS8TokenCommand 'run')
     $commands += Get-VLiteS8KeygenCommand $Plan
     $commands += Get-VLiteS8InventoryCommands 'run' 'start'
@@ -369,14 +406,16 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands += New-VLiteS8ArmCommand 'run' 'capacity' 'GET' (Get-VLiteS8ArmUsagesPath) 'list'
     $commands += @((Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'import'),
         (Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'readback'))
-    foreach ($entry in @($main | Select-Object -Skip 1)) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
+    foreach ($entry in @($main | Select-Object -Skip 1 | Where-Object { $null -eq $_.requestStep })) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
     $commands += Get-VLiteS8EvidenceCommands $Plan
     $seed = Get-VLiteS8DriverStepCommands $Plan 'seed'
     $seed[0].when = "no earlier than $script:VLiteS8DrvGrantSeconds seconds after the last drv grant's confirmation (h-wiring D2)"
     $commands += $seed
     $commands += Get-VLiteS8DriverStepCommands $Plan 'binding'
     $commands += Get-VLiteS8BindingReadCommands $Plan
+    foreach ($entry in $requestJobs) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
     $commands += Get-VLiteS8CheckpointCommands $Plan
+    foreach ($entry in $requestJobs) { $commands += Get-VLiteS8RequestStepCommands $Plan $entry }
     $commands += Get-VLiteS8CleanupCommands $Plan $main
     $commands += Get-VLiteS8PostflightCommands $Plan $entries
     return ,$commands
@@ -418,13 +457,15 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
     $registryName = $Plan.image.registryId.Substring($Plan.image.registryId.LastIndexOf('/') + 1)
     $imagePhase = $Plan.phase -ceq 'image'
     # Item 5: phase 2 reads the environment's usages, and each driver step job is started with no
-    # body and has its executions read.
+    # body and has its executions read; so is each request step's job (decision 41).
     $starts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # h-wiring: phase 2's LA preflight reads its three exact paths and queries the run's workspace once, pinned, and the
     # binding step's read queries it by its template. The evidence container takes the readiness GET of its reserved
     # name, and create-only PUTs and GETs of objects named by their bytes' SHA-256.
     $queries = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $evidenceUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    # Decision 41 (W6): each pre-created job's request, at its fixed locator: a create-only PUT and its readback GET.
+    $requestUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $objectUrl = $null
     if (-not $imagePhase) {
         foreach ($path in Get-VLiteS8LogPreflightRequests) { $null = $reads.Add($path) }
@@ -436,10 +477,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
         $null = $evidenceUrls.Add($objectUrl)
         $null = $evidenceUrls.Add((Get-VLiteS8EvidenceUrl $Plan $script:VLiteS8EvidenceReadyName))
         $null = $reads.Add((Get-VLiteS8ArmUsagesPath))
-        foreach ($entry in @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and $null -ne $_.step })) {
+        foreach ($entry in @(@($Plan.resources) | Where-Object { $_.type -ceq 'Microsoft.App/jobs' -and ($null -ne $_.step -or $null -ne $_.requestStep) })) {
             $null = $starts.Add((Get-VLiteS8ArmJobPath $entry.id 'start'))
             $null = $reads.Add((Get-VLiteS8ArmJobPath $entry.id 'executions'))
             $null = $reads.Add((Get-VLiteS8ArmJobPath $entry.id "executions/$script:VLiteS8ExecutionPlaceholder"))
+            if ($null -ne $entry.requestStep) { $null = $requestUrls.Add((Get-VLiteS8EvidenceUrl $Plan (Get-VLiteS8RequestName $entry.requestStep $entry.n))) }
         }
     }
     foreach ($command in @($Commands)) {
@@ -448,8 +490,8 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
         if ($command.Contains('url')) {
             $url = $command.url
             $exact = $url -is [string] -and -not $command.Contains('path') -and -not $command.Contains('body')
-            if ($exact -and $command.method -ceq 'GET' -and ($queries.Contains($url) -or $evidenceUrls.Contains($url))) { continue }
-            if ($exact -and $command.method -ceq 'PUT' -and $url -ceq $objectUrl -and $command.headers -is [Collections.IDictionary] -and
+            if ($exact -and $command.method -ceq 'GET' -and ($queries.Contains($url) -or $evidenceUrls.Contains($url) -or $requestUrls.Contains($url))) { continue }
+            if ($exact -and $command.method -ceq 'PUT' -and ($url -ceq $objectUrl -or $requestUrls.Contains($url)) -and $command.headers -is [Collections.IDictionary] -and
                 (ConvertTo-VLiteS8Canonical $command.headers) -ceq '{"If-None-Match":"*"}') { continue }
             if ($url -is [string] -and $url.StartsWith("$script:VLiteS8LogHost/", [StringComparison]::Ordinal)) {
                 throw "the command list queries beyond the run's Log Analytics workspace: $label"

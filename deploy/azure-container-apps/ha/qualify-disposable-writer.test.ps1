@@ -466,6 +466,8 @@ try {
         @('writer with the gateway seed', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.secrets += @{ name = 'gw-seed-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'gw-seed-g1'; path = 'signing-key' } } }, 'exactly the w0 set'),
         @('gateway with the archive policy', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.secrets += @{ name = 'archive-policy-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'archive-policy-g1'; path = 'archive-policy.json' } } }, 'exactly the gw set'),
         @('driver with the gateway config', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.secrets += @{ name = 'gateway-config-g1' }; $b.properties.template.volumes[0].secrets += @{ secretRef = 'gateway-config-g1'; path = 'gateway.json' } } }, 'exactly the drv set'),
+        # HW4-09: drv's fourth file (decision 41 ruling 1) is part of its exact set.
+        @('driver without its evidence target', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.secrets = @($b.properties.configuration.secrets | Where-Object { $_.name -cne 'evidence-target-g1' }); $b.properties.template.volumes[0].secrets = @($b.properties.template.volumes[0].secrets | Where-Object { $_.secretRef -cne 'evidence-target-g1' }) } }, 'exactly the drv set'),
         @('secret projected to another file', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets[0].path = 'policy.json' } }, 'projects each secret once, to its templates.ps1 file name'),
         @('secrets projected to each other''s files', { param($m) Set-Body $m 'gw' { param($b) $s = $b.properties.template.volumes[0].secrets; $p = $s[0].path; $s[0].path = $s[1].path; $s[1].path = $p } }, 'to its templates.ps1 file name'),
         @('secret projected twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets += @{ secretRef = 'verify-g1'; path = 'public-keys.json' } } }, 'projects each secret once'),
@@ -691,14 +693,17 @@ try {
     # also from runActor (decision 36 item 6).
     $plan = New-VLiteS8Plan $manifest $scratch
     Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest $scratch))) 'Plan not deterministic'
-    # Fourteen resources: decision 35(h)'s evidence container s8-evidence is the fourth container, and
-    # the seed and binding driver steps (decision 35(h) ruling 3) each own a job after the driver job.
+    # Twenty-six resources: decision 35(h)'s evidence container s8-evidence is the fourth container, the
+    # seed and binding driver steps (decision 35(h) ruling 3) each own a job after the driver job, and
+    # decision 41's request steps own one pre-created job per (step, n) after those, in table order.
     $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) +
         @(foreach ($role in 'w0', 'gw') { $appId[$role] }) + @($jobId) +
-        @(foreach ($step in 'seed', 'binding') { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$step" })
+        @(foreach ($step in 'seed', 'binding') { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$step" }) +
+        @(foreach ($slot in 'd9-0', 'd9-1', 'xfer-0', 'xfer-1', 'work-0', 'work-1', 'stage-0', 'stage-1', 'stage-2', 'suffix-0', 'suffix-1', 'suffix-2') {
+            "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$slot" })
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
-    Assert ($plan.resources.Count -eq 14) 'The plan does not have its 14 resources'
+    Assert ($plan.resources.Count -eq 26) 'The plan does not have its 26 resources'
     $evidenceEntry = @($plan.resources | Where-Object { $_.id -ceq $containerIds['s8-evidence'] })
     Assert ($evidenceEntry.Count -eq 1 -and $evidenceEntry[0].type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers' -and
         $evidenceEntry[0].name -ceq "vhas8$runId/default/s8-evidence" -and $evidenceEntry[0].parentId -ceq "$accountId/blobServices/default" -and
@@ -1728,15 +1733,41 @@ try {
         $gwValues['gateway-config-g1'] -ceq $d2Plan.documents['gateway-config'].text -and $gwValues['verify-g1'] -ceq $material.bundle) 'gw values differ'
     # Decision 35(h) ruling 3: the closed sets are decision 25 ruling 1's, with exactly archive-policy-g1 added to drv's,
     # because its seed step's seed-publish requires --archive-policy-file. Its bytes are w0's: the one hashed
-    # configurations.budget record, which carries no credential field (Assert-VLiteS8ArchivePolicy).
-    Assert (($script:VLiteS8SecretNames.drv -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1' -and
+    # configurations.budget record, which carries no credential field (Assert-VLiteS8ArchivePolicy). Decision 41 ruling 1:
+    # drv's grows by evidence-target-g1, which every drv step after the checkpoint reads its request with.
+    Assert (($script:VLiteS8SecretNames.drv -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1,evidence-target-g1' -and
         ($script:VLiteS8SecretNames.w0 -join ',') -ceq 'archive-policy-g1,archive-target-g1,backend-trust-g1,control-target-g1,verify-g1' -and
-        ($script:VLiteS8SecretNames.gw -join ',') -ceq 'control-target-g1,gateway-config-g1,gw-seed-g1,verify-g1') ('The closed secret sets are not decision 25 ' +
-        'ruling 1''s with exactly archive-policy-g1 added to drv''s (decision 35(h) ruling 3: seed-publish requires --archive-policy-file)')
+        ($script:VLiteS8SecretNames.gw -join ',') -ceq 'control-target-g1,gateway-config-g1,gw-seed-g1,verify-g1' -and
+        $script:VLiteS8SecretFiles['evidence-target-g1'] -ceq 'evidence-target.json') ('The closed secret sets are not decision 25 ' +
+        'ruling 1''s with exactly archive-policy-g1 (decision 35(h) ruling 3: seed-publish requires --archive-policy-file) and ' +
+        'evidence-target-g1, projected as evidence-target.json (decision 41 ruling 1), added to drv''s')
     $drvValues = Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0
-    Assert ((@($drvValues.Keys) -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1') 'drv values differ'
+    Assert ((@($drvValues.Keys) -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1,evidence-target-g1') 'drv values differ'
     Assert ($drvValues['archive-policy-g1'] -ceq $values['archive-policy-g1'] -and
         $drvValues['archive-policy-g1'] -ceq [IO.File]::ReadAllText((Resolve-VLiteS8EvidencePath $scratch $manifest.configurations.budget.path))) 'drv''s archive policy is not w0''s exact bytes, the hashed configurations.budget record'
+    # HW4-09: drv's fourth file is the other targets' non-secret shape, the run account's evidence container under the
+    # evidence prefix by managed identity, with drv's client ID and no key, SAS or endpoint; a target carrying a key,
+    # naming another container or without a valid prefix refuses.
+    Assert ($drvValues['evidence-target-g1'] -ceq ('{"account":"vhas8' + $runId + '","auth":"managed_identity","client_id":"' + $clientW0 +
+        '","container":"s8-evidence","prefix":"s8/"}')) "drv's evidence target is not the run's evidence container under its prefix: $($drvValues['evidence-target-g1'])"
+    $hwTarget = [ordered]@{ account = "vhas8$runId"; auth = 'managed_identity'; container = 's8-evidence'; prefix = 's8/' }
+    foreach ($case in @(@{ key = 'account_key'; value = 'c2VjcmV0' }, @{ key = 'sas'; value = 'sv=2023-11-03' }, @{ key = 'endpoint'; value = "https://vhas8$runId.blob.core.windows.net" })) {
+        $bad = Copy-Doc $hwTarget
+        $bad[$case.key] = $case.value
+        Refuses { Assert-VLiteS8Target $bad 'the evidence target' "vhas8$runId" 's8-evidence' '' } 'the evidence target must hold exactly account,auth,container,prefix'
+    }
+    foreach ($change in @(@{ container = 's8-data' }, @{ container = 's8-control' }, @{ account = 'vhas8aaaaaaaaaaaa' }, @{ auth = 'shared_key' })) {
+        $bad = Copy-Doc $hwTarget
+        foreach ($key in $change.Keys) { $bad[$key] = $change[$key] }
+        Refuses { Assert-VLiteS8Target $bad 'the evidence target' "vhas8$runId" 's8-evidence' '' } 'the evidence target must name the run account'
+    }
+    $hwPrefix = $script:VLiteS8EvidencePrefix
+    try {
+        foreach ($prefix in @('', 's8', '/s8/', 's8//')) {
+            $script:VLiteS8EvidencePrefix = $prefix
+            Refuses { Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0 } 'the evidence target prefix is not a valid blob prefix'
+        }
+    } finally { $script:VLiteS8EvidencePrefix = $hwPrefix }
     # F2e ruling 1: the absent reader's secret set, and with it its reader.json projection, is dropped.
     # Decision 35(h): so is the deferred second writer's, so the sets are exactly w0's, gw's and drv's.
     Assert ((Get-VLiteS8SortedKeys $script:VLiteS8SecretNames) -ceq 'drv,gw,w0') "The secret sets are not exactly drv's, gw's and w0's: $(Get-VLiteS8SortedKeys $script:VLiteS8SecretNames)"
@@ -1892,7 +1923,7 @@ try {
         if ($sent.Contains('verify-g1')) {
             Assert ((Get-VLiteS8Sha256 $utf8.GetBytes($sent['verify-g1'])) -ceq $evidence.verifyBundleSha256) "$role did not get the recorded bundle"
         }
-        foreach ($key in 'control-target-g1', 'archive-target-g1') {
+        foreach ($key in 'control-target-g1', 'archive-target-g1', 'evidence-target-g1') {
             if ($sent.Contains($key)) { Assert ((ConvertFrom-VLiteS8Json $sent[$key]).client_id -ceq $client) "$role $key is not bound to its own identity" }
         }
         # The ledger hash is the redacted body: no markers, no values.
@@ -1909,7 +1940,7 @@ try {
         generator = [ordered]@{ harness = 'vlite-s8-secrets/1'; tool = 'vlite-server gateway-keygen'; toolSha256 = $manifest.tools.vliteServer.sha256 }
         kid = 's8-kid'; generation = 1; verifyBundleSha256 = (Get-VLiteS8Sha256 $utf8.GetBytes($script:D3Bundle))
         apps = [ordered]@{ w0 = [ordered]@{ count = 5; names = $script:VLiteS8SecretNames.w0 }
-            drv = [ordered]@{ count = 3; names = $script:VLiteS8SecretNames.drv }; gw = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.gw } } }
+            drv = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.drv }; gw = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.gw } } }
     Assert ((ConvertTo-VLiteS8Canonical $evidence) -ceq (ConvertTo-VLiteS8Canonical $expectedEvidence)) "Injection evidence differs: $(ConvertTo-VLiteS8Canonical $evidence)"
     # The seed exists only in memory and the gw PUT: not in the ledger, its file, the evidence,
     # the output, or what ARM returns.
@@ -3017,12 +3048,21 @@ try {
     $e3SeedJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-seed"
     $e3BindingJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-binding"
     $e3Apps = @($appId.w0, $appId.gw, $jobId, $e3SeedJob, $e3BindingJob)
+    # Decision 41: then one pre-created job per planned (step, n) of the request steps, in the table's order.
+    $hwSlots = @(foreach ($pair in @(@('d9', 2), @('xfer', 2), @('work', 2), @('stage', 3), @('suffix', 3))) { for ($n = 0; $n -lt $pair[1]; $n++) { "$($pair[0])-$n" } })
+    $hwRequestJobs = @(foreach ($slot in $hwSlots) { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$slot" })
     $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
     Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
-        (@($e3Two.ledger | Select-Object -Last 5 | ForEach-Object { $_.resourceId }) -join ',') -ceq ($e3Apps -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, then the seed and binding step jobs)'
+        (@($e3Two.ledger | Select-Object -Last 17 | ForEach-Object { $_.resourceId }) -join ',') -ceq (@($e3Apps) + @($hwRequestJobs) -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, the seed and binding step jobs, then the 12 request steps'' jobs)'
     Assert (@($e3Two.ledger | Where-Object { $_.resourceId -cnotin @($e3SeedJob, $e3BindingJob) -and $_.result -cne 'Confirmed' }).Count -eq 0 -and
         @($e3Two.ledger | Where-Object { $_.resourceId -cin @($e3SeedJob, $e3BindingJob) -and ($_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' -or $_.executionStatus -cne 'Succeeded') }).Count -eq 0 -and
         (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed, a step job not deleted after its Succeeded execution, or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+    # Decision 41: phase 2 created every request step's job before the checkpoint, matched, and started none of them.
+    Assert ((ConvertTo-VLiteS8Canonical @($e3Two.requestJobs | ForEach-Object { "$($_.step)-$($_.n) $($_.job)" })) -ceq
+        (ConvertTo-VLiteS8Canonical @(for ($i = 0; $i -lt 12; $i++) { "$($hwSlots[$i]) $($hwRequestJobs[$i])" })) -and
+        @($e3Two.ledger | Where-Object { $_.resourceId -cin $hwRequestJobs -and ($_.result -cne 'Confirmed' -or $_.cleanupState -cne 'NotStarted' -or
+            $_.jobCreate.outcome -cne 'Succeeded' -or $_.jobCreate.matched -ne $true -or $null -ne $_.executionStatus -or $_.Contains('request') -or
+            $null -ne $_.stepValues -or $_.operationId -cne "create-job-drv-$($_.resourceId.Substring($_.resourceId.LastIndexOf('-drv-') + 5))") }).Count -eq 0) "Phase 2 did not create the request steps' jobs once each, matched and unstarted: $(ConvertTo-VLiteS8Canonical $e3Two.requestJobs)"
     # h-wiring step 2: the LA preflight ran after the start check and the run-actor check, right before the quota
     # read and before any write: three exact GETs, then one pinned query of the input workspace.
     $hwRun = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
@@ -3043,8 +3083,9 @@ try {
     Assert ((ConvertTo-VLiteS8Canonical $hwRecord.queryAccess) -ceq ('{"attempts":1,"querySha256":"' + (Get-VLiteS8Sha256 $utf8.GetBytes('ContainerAppConsoleLogs | take 0')) +
         '","responseSha256":"' + (Get-VLiteS8Sha256 $hwSchema) + '","status":200}')) "The query's record is not its text's and its response's SHA-256s: $(ConvertTo-VLiteS8Canonical $hwRecord.queryAccess)"
     # h-wiring steps 4 to 6. D2: after the apps and before the seed, GETs of the evidence container's reserved name: the
-    # 403 and the late body each polled again 15 s later, then the 404.
-    $hwUrl = "https://$hwAccount.blob.core.windows.net/s8-evidence/"
+    # 403 and the late body each polled again 15 s later, then the 404. Every evidence name is under the evidence prefix
+    # (decision 41 ruling 1: drv's evidence-target.json names it, and cloud_backup.rs needs one).
+    $hwUrl = "https://$hwAccount.blob.core.windows.net/s8-evidence/s8/"
     $hwEvidence = @($e3World.State.Evidence)
     $hwPaths = [string[]]@($e3Arm.Requests | ForEach-Object { $_.path })
     $hwSeedFirst = [array]::IndexOf($hwPaths, "$e3SeedJob`?api-version=2024-03-01")
@@ -3142,15 +3183,284 @@ try {
     Assert (($hwEvidence[22..35] -join "`n") -ceq (@(foreach ($ref in $hwCheckpointRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
         (@($e3World.State.EvidenceAt[22..35]) -join ',') -ceq ((@($hwArmCount - 2) * 2 + @($hwArmCount - 1) * 2 + @($hwArmCount) * 10) -join ',')) 'The checkpoint did not publish each incarnation right after its GET, then the seed''s objects and the ledger, in order'
     Assert ($script:LivePhaseTwoSenders -eq 0) 'Phase 2 built a live sender'
+    # Decision 41 (W6): after the checkpoint, each drv step runs in its next pre-created job. Phase 2 stops at the
+    # checkpoint, so the suite drives the request steps here as their caller (B-D9) will, over phase 2's plan, ledger,
+    # transport and evidence container, with a synthetic campaign binding and the section 1.8 addendum draft's values.
+    $hwRequestFrom = $e3Arm.Requests.Count
+    $hwRequestEvidenceFrom = $e3World.State.Evidence.Count
+    $hwPersist = New-VLiteS8LedgerWriter $e3LedgerTwo
+    $hwFixed = New-VLiteS8EvidenceFixedPublisher (Get-VLiteS8EvidenceTarget $e3Two.plan) $e3Two.plan.requestSteps (& $e3Seams.Senders).Evidence $e3Seams.Sleep
+    $hwBinding = [ordered]@{ campaign = 'fixture campaign binding'; run_id = $runId; tenant_id = $hwTenant }
+    $hwDigest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $hwBinding)
+    function New-HwRef([string]$Pair, [long]$Length) {
+        [ordered]@{ byte_length = $Length; media_type = 'application/json'; name = 'objects/' + ($Pair * 32); raw_sha256 = ($Pair * 32); retention_revision = '0x8DD0000000000001' }
+    }
+    $hwOperation = 'fedcba9876543210fedcba9876543210'
+    $hwValues = @{
+        d9 = [ordered]@{ c4_packet = (New-HwRef 'c4' 2048); candidate = (New-HwRef 'ca' 16384)
+            expected_candidate_digest = [ordered]@{ algorithm = 'sha256'; domain = 'vlite.dd009-d9-candidate/1'; value = ('cd' * 32) }; idempotency_key = ('1d' * 32) }
+        xfer = [ordered]@{ request = (New-HwRef '7e' 1024) }
+        work = [ordered]@{ operation_id = $hwOperation }
+        stage = [ordered]@{ operation_id = $hwOperation }
+        suffix = [ordered]@{ operation_id = $hwOperation; suffix_attempt = 'worker-0123456789abcdef0123456789abcdef'; suffix_fence = 2
+            campaign_binding = (New-HwRef 'bd' 4096); c4_foundation = (New-HwRef 'f0' 8192); c4_live = (New-HwRef '1e' 2048) } }
+    $hwReads = [Collections.Generic.List[string]]::new()
+    $hwRead = { param($Result) $hwReads.Add("$($Result.step)-$($Result.n)"); 'output' }.GetNewClosure()
+    function Get-HwJob([string]$Slot) { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$Slot" }
+    function Get-HwRecord([string]$Slot) { @($e3Two.ledger | Where-Object { $_.resourceId -ceq (Get-HwJob $Slot) })[-1] }
+    function Get-HwPosts([string]$Slot) { @($e3Arm.Requests | Where-Object { $_.method -ceq 'POST' -and $_.path -clike "$(Get-HwJob $Slot)/start[?]*" }).Count }
+    function Invoke-HwRequest([string]$Step, $Values = $hwValues[$Step], $Ledger = $e3Two.ledger) {
+        Invoke-VLiteS8RequestStep $e3Two.plan $Ledger $Step $Values $hwBinding $hwFixed $e3Transport $hwPersist -ReadOutput $hwRead
+    }
+    # d9-0: the request, the envelope over the run, the tenant, the campaign binding's C4 digest, the step, n and its
+    # values, is published create-only at its fixed locator and read back; its name, raw SHA-256 and ETag are ledgered,
+    # then the start is flushed Dispatched, both before the one POST, which has no body; then the execution and the job
+    # are checked and the output read once.
+    $hwD9 = Invoke-HwRequest 'd9'
+    $hwD9Url = $hwUrl + 'requests/v1/d9/0.json'
+    $hwD9Blob = $e3World.State.Blobs[$hwD9Url]
+    $hwD9Bytes = ConvertTo-VLiteS8DrvRequest (Get-VLiteS8PlanRequestStep $e3Two.plan 'd9') $runId $hwTenant $hwDigest 0 $hwValues.d9
+    $hwD9Ref = [ordered]@{ etag = $hwD9Blob.ETag; name = 'requests/v1/d9/0.json'; rawSha256 = (Get-VLiteS8Sha256 $hwD9Bytes) }
+    $hwD9Record = Get-HwRecord 'd9-0'
+    Assert ($hwD9.step -ceq 'd9' -and $hwD9.n -eq 0 -and $hwD9.job -ceq (Get-HwJob 'd9-0') -and $hwD9.status -ceq 'Succeeded' -and $hwD9.output -ceq 'output' -and
+        ($hwReads -join ',') -ceq 'd9-0' -and $null -ne $hwD9Blob -and [Convert]::ToBase64String($hwD9Blob.Bytes) -ceq [Convert]::ToBase64String($hwD9Bytes) -and
+        $hwD9Blob.ContentType -ceq 'application/json' -and (ConvertTo-VLiteS8Canonical $hwD9Record.request) -ceq (ConvertTo-VLiteS8Canonical $hwD9Ref) -and
+        (ConvertTo-VLiteS8Canonical $hwD9.request) -ceq (ConvertTo-VLiteS8Canonical $hwD9Ref) -and $hwD9Record.executionName -ceq $hwD9.execution -and
+        $hwD9Record.executionStatus -ceq 'Succeeded' -and $hwD9Record.result -ceq 'Confirmed' -and $hwD9Record.cleanupState -ceq 'NotStarted') "W6: the d9 step did not publish its request at its fixed locator, ledger it and run once: $(ConvertTo-VLiteS8Canonical $hwD9Record)"
+    $hwEnvelope = ConvertFrom-VLiteS8Json $utf8.GetString($hwD9Blob.Bytes)
+    Assert ((Get-VLiteS8SortedKeys $hwEnvelope) -ceq 'binding_digest,n,run_id,schema,step,tenant_id,values' -and $hwEnvelope.schema -ceq 'vlite.s8-drv-request/1' -and
+        $hwEnvelope.run_id -ceq $runId -and $hwEnvelope.tenant_id -ceq $hwTenant -and $hwEnvelope.step -ceq 'd9' -and $hwEnvelope.n -eq 0 -and
+        (ConvertTo-VLiteS8Canonical $hwEnvelope.binding_digest) -ceq (ConvertTo-VLiteS8Canonical $hwDigest) -and
+        (ConvertTo-VLiteS8Canonical $hwEnvelope.values) -ceq (ConvertTo-VLiteS8Canonical $hwValues.d9)) "W6: the d9 request is not its envelope: $($utf8.GetString($hwD9Blob.Bytes))"
+    $hwD9Commands = Get-VLiteS8RequestStepCommands $e3Two.plan (Get-VLiteS8OwnedEntry $e3Two.plan (Get-HwJob 'd9-0'))
+    $hwD9Planned = @($hwD9Commands | ForEach-Object {
+        $filled = @{ method = $_.method; purpose = $_.purpose }
+        if ($_.Contains('url')) { $filled.url = $_.url } else { $filled.path = $_.path.Replace('<execution>', $hwD9.execution) }
+        $filled })
+    $hwD9Requests = @($e3Arm.Requests | Select-Object -Skip $hwRequestFrom)
+    $hwD9Evidence = @($e3World.State.Evidence | Select-Object -Skip $hwRequestEvidenceFrom)
+    Assert (((ConvertTo-E3Lines $hwD9Requests) -join "`n") -ceq ((ConvertTo-E3Lines $hwD9Planned) -join "`n") -and $hwD9Requests[0].method -ceq 'POST' -and
+        [string]::IsNullOrEmpty([string]$hwD9Requests[0].body) -and ($hwD9Evidence -join "`n") -ceq "PUT $hwD9Url`nGET $hwD9Url" -and
+        ($hwD9Evidence -join "`n") -ceq (@($hwD9Planned | Where-Object { $_.Contains('url') } | ForEach-Object { "$($_.method) $($_.url)" }) -join "`n") -and
+        @($e3World.State.EvidenceAt | Select-Object -Skip $hwRequestEvidenceFrom | Where-Object { $_ -ne $hwRequestFrom }).Count -eq 0) "W6: the d9 step's requests are not its planned commands, its request's create-only PUT and readback before its one start:`n$((ConvertTo-E3Lines $hwD9Requests) -join "`n")"
+    # HW4-06: the ledger holds the request, then the Dispatched flush, both before the start's execution is named.
+    $hwAppended = @([IO.File]::ReadAllLines($e3LedgerTwo) | Select-Object -Skip $hwCheckpoint.ledgerLines | ForEach-Object { ConvertFrom-VLiteS8Json $_ })
+    Assert ((@($hwAppended | ForEach-Object { "$($_.resourceId -ceq (Get-HwJob 'd9-0'))|$($_.Contains('request'))|$($_.executionStatus)|$($null -ne $_.executionName)" }) -join ',') -ceq
+        'True|True||False,True|True|Dispatched|False,True|True|Running|True,True|True|Succeeded|True') "HW4-06: the d9 step did not ledger its request, then its Dispatched start, before the POST: $(ConvertTo-VLiteS8Canonical $hwAppended)"
+    # HW4-08: another object at the next request's locator stops the step before its start, and is never overwritten.
+    $hwD91Url = $hwUrl + 'requests/v1/d9/1.json'
+    $hwForeign = $utf8.GetBytes('{"n":1,"schema":"vlite.s8-drv-request/1","step":"d9"}')
+    $e3World.State.Blobs[$hwD91Url] = @{ Bytes = [byte[]]$hwForeign.Clone(); ETag = '"0x8DD00000000F01"'; ContentType = 'application/json' }
+    $hwArmAt = $e3Arm.Requests.Count
+    $hwEvidenceAt = $e3World.State.Evidence.Count
+    Refuses { Invoke-HwRequest 'd9' } '(?-i)\As8_evidence_refused: conflict\z'
+    $hwD91 = Get-HwRecord 'd9-1'
+    Assert ($e3Arm.Requests.Count -eq $hwArmAt -and (@($e3World.State.Evidence | Select-Object -Skip $hwEvidenceAt) -join "`n") -ceq "PUT $hwD91Url`nGET $hwD91Url" -and
+        [Convert]::ToBase64String($e3World.State.Blobs[$hwD91Url].Bytes) -ceq [Convert]::ToBase64String($hwForeign) -and $e3World.State.Blobs[$hwD91Url].ETag -ceq '"0x8DD00000000F01"' -and
+        -not $hwD91.Contains('request') -and $null -eq $hwD91.executionStatus -and ($hwReads -join ',') -ceq 'd9-0') 'HW4-08: another object at the d9 step''s next locator was overwritten, or the step started'
+    # HW4-03: an Unknown start is never replayed. A retry takes the step's next n, exactly one POST each, and a step with no
+    # n left stops the run before any request.
+    $hwXfer0 = Get-HwJob 'xfer-0'
+    $e3Arm.Faults.Add(@{ method = 'POST'; path = "$hwXfer0/start?*"; status = 500; body = '{"error":{"code":"InternalServerError"}}'; times = 1; apply = $true })
+    Refuses { Invoke-HwRequest 'xfer' } ('(?-i)\Arequest step job vha-s8-' + $runId + '-drv-xfer-0''s start is Unknown \(StartJob failed: HTTP 500 InternalServerError\); it is never replayed, and a retry takes the step''s next n\z')
+    $hwX0 = Get-HwRecord 'xfer-0'
+    Assert ((Get-HwPosts 'xfer-0') -eq 1 -and $hwX0.Contains('request') -and $hwX0.request.name -ceq 'requests/v1/xfer/0.json' -and $hwX0.executionStatus -ceq 'Dispatched' -and
+        $null -eq $hwX0.executionName) 'HW4-03: an Unknown start was not left Dispatched after its one POST'
+    $hwXfer = Invoke-HwRequest 'xfer'
+    Assert ($hwXfer.n -eq 1 -and $hwXfer.status -ceq 'Succeeded' -and (Get-HwPosts 'xfer-0') -eq 1 -and (Get-HwPosts 'xfer-1') -eq 1 -and
+        (Get-HwRecord 'xfer-0').executionStatus -ceq 'Dispatched' -and $null -ne $e3World.State.Blobs[$hwUrl + 'requests/v1/xfer/1.json'] -and
+        ($hwReads -join ',') -ceq 'd9-0,xfer-1') 'HW4-03: the retry did not take the step''s next n, or replayed the Unknown start'
+    $hwArmAt = $e3Arm.Requests.Count
+    $hwEvidenceAt = $e3World.State.Evidence.Count
+    Refuses { Invoke-HwRequest 'xfer' } '(?-i)\Arequest step ''xfer'' has no unstarted job left in its pool of 2; the run stops\z'
+    Assert ($e3Arm.Requests.Count -eq $hwArmAt -and $e3World.State.Evidence.Count -eq $hwEvidenceAt) 'HW4-03: an exhausted pool sent a request'
+    # HW4-04: after the start, the job's readback must still mount drv's four files at /run/vlite as admitted: a file
+    # dropped from the secret volume, or the volume mounted elsewhere, stops the step before its output is read.
+    foreach ($case in @(
+        @('work-0', 'template\.volumes\[[0-9]+\]\.secrets', { param($Doc)
+            $volume = @($Doc.properties.template.volumes | Where-Object { $_.storageType -ceq 'Secret' })[0]
+            $saved = $volume.secrets
+            $volume.secrets = @($saved | Where-Object { $_.path -cne 'evidence-target.json' })
+            { $volume.secrets = $saved }.GetNewClosure() }),
+        @('work-1', 'template\.containers\[0\]\.volumeMounts\[[0-9]+\]\.mountPath', { param($Doc)
+            $mount = @($Doc.properties.template.containers[0].volumeMounts | Where-Object { $_.mountPath -ceq '/run/vlite' })[0]
+            $mount.mountPath = '/run/vlite-other'
+            { $mount.mountPath = '/run/vlite' }.GetNewClosure() }))) {
+        $hwJob = Get-HwJob $case[0]
+        $hwChange = $case[2]
+        $hwUndo = @{}
+        $e3Arm.Hooks.Add(@{ method = 'POST'; path = "$hwJob/start?*"; times = 1; after = $true; action = { param($A) $hwUndo.action = & $hwChange $A.Items[$hwJob].doc }.GetNewClosure() })
+        Refuses { Invoke-HwRequest 'work' } ('(?-i)\Adriver step job vha-s8-' + $runId + '-drv-' + $case[0] + ': its readback after its start differs from the admitted body at ' + $case[1] +
+            '; the run stops before its output is read, and the job is left for cleanup\z')
+        & $hwUndo.action
+        Assert ((Get-HwPosts $case[0]) -eq 1 -and (Get-HwRecord $case[0]).executionStatus -ceq 'Running' -and ($hwReads -join ',') -ceq 'd9-0,xfer-1') "HW4-04: $($case[0])'s changed mount did not stop the step before its output"
+    }
+    Refuses { Invoke-HwRequest 'work' } '(?-i)\Arequest step ''work'' has no unstarted job left in its pool of 2; the run stops\z'
+    # A Failed execution is a result, not a stop: its output is read (a refusal row expects one).
+    $e3Arm.Hooks.Add(@{ method = 'POST'; path = "$(Get-HwJob 'stage-0')/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } })
+    $hwStage = Invoke-HwRequest 'stage'
+    $e3Arm.ExecutionOutcome = 'Succeeded'
+    Assert ($hwStage.n -eq 0 -and $hwStage.status -ceq 'Failed' -and $hwStage.output -ceq 'output' -and (Get-HwRecord 'stage-0').executionStatus -ceq 'Failed' -and
+        ($hwReads -join ',') -ceq 'd9-0,xfer-1,stage-0') 'A Failed request step was not a result whose output is read'
+    # HW4-06: the transport starts a request step's job only once its request is ledgered at its own locator; a flushed
+    # start without one, or naming another (step, n)'s locator, refuses before any request.
+    $hwStage1 = Get-HwRecord 'stage-1'
+    foreach ($request in @($null, [ordered]@{ etag = '"0x8DD0000000000001"'; name = 'requests/v1/stage/2.json'; rawSha256 = ('0' * 64) },
+        [ordered]@{ etag = '"0x8DD0000000000001"'; name = 'requests/v1/work/1.json'; rawSha256 = ('0' * 64) })) {
+        $hwGate = Copy-Doc $hwStage1
+        $hwGate.executionStatus = 'Dispatched'
+        if ($null -ne $request) { $hwGate.request = $request }
+        $hwGateLedger = [Collections.Generic.List[object]]::new()
+        foreach ($entry in $e3Two.ledger) { if ([object]::ReferenceEquals($entry, $hwStage1)) { $hwGateLedger.Add($hwGate) } else { $hwGateLedger.Add($entry) } }
+        $hwArmAt = $e3Arm.Requests.Count
+        Refuses { Invoke-VLiteS8Transport Transport $e3Transport @{ action = 'StartJob'; id = $hwStage1.resourceId; ledger = $hwGateLedger } $e3Two.plan $hwGate } `
+            'a request step''s job starts only once its request is published at its fixed locator and ledgered \(W6\)'
+        Assert ($e3Arm.Requests.Count -eq $hwArmAt -and (Get-HwPosts 'stage-1') -eq 0) 'HW4-06: a start without its ledgered request reached ARM'
+    }
+    # A step's values are its closed shape, refused before any write: a missing or extra value, or one of another type.
+    $hwArmAt = $e3Arm.Requests.Count
+    $hwEvidenceAt = $e3World.State.Evidence.Count
+    foreach ($case in @(
+        @({ param($v) $v.Remove('c4_live') }, 'the suffix request takes exactly the values \[c4_foundation, c4_live, campaign_binding, operation_id, suffix_attempt, suffix_fence\]'),
+        @({ param($v) $v.successor_route = (New-HwRef '5a' 512) }, 'the suffix request takes exactly the values'),
+        @({ param($v) $v.suffix_fence = 0 }, 'the suffix request''s value suffix_fence is not a valid fence'),
+        @({ param($v) $v.suffix_fence = '2' }, 'the suffix request''s value suffix_fence is not a valid fence'),
+        @({ param($v) $v.suffix_fence = 2.5 }, 'the suffix request''s value suffix_fence is not a valid fence'),
+        @({ param($v) $v.suffix_fence = 9007199254740992 }, 'the suffix request''s value suffix_fence is not a valid fence'),
+        @({ param($v) $v.operation_id = $hwOperation.ToUpperInvariant() }, 'the suffix request''s value operation_id is not a valid operation'),
+        @({ param($v) $v.suffix_attempt = 'worker 1' }, 'the suffix request''s value suffix_attempt is not a valid attempt'),
+        @({ param($v) $v.c4_live.name = 'objects/' + ('1f' * 32) }, 'the suffix request''s value c4_live is not a valid artifact'),
+        @({ param($v) $v.c4_live.media_type = 'text/plain' }, 'the suffix request''s value c4_live is not a valid artifact'),
+        @({ param($v) $v.c4_live.byte_length = 0 }, 'the suffix request''s value c4_live is not a valid artifact'),
+        @({ param($v) $v.c4_live.byte_length = 1048577 }, 'the suffix request''s value c4_live is not a valid artifact'),
+        @({ param($v) $v.c4_live.extra = 1 }, 'the suffix request''s value c4_live is not a valid artifact'))) {
+        $hwChanged = Copy-Doc $hwValues.suffix
+        $null = & $case[0] $hwChanged
+        Refuses { Invoke-HwRequest 'suffix' $hwChanged } $case[1]
+    }
+    foreach ($case in @(@('d9', { param($v) $v.expected_candidate_digest.domain = 'vlite.dd009-d9-candidate/2' }, 'expected_candidate_digest is not a valid candidate-digest'),
+        @('d9', { param($v) $v.idempotency_key = ('1d' * 31) }, 'idempotency_key is not a valid hex64'),
+        @('stage', { param($v) $v.operation_id = 7 }, 'operation_id is not a valid operation'))) {
+        $hwChanged = Copy-Doc $hwValues[$case[0]]
+        $null = & $case[1] $hwChanged
+        Refuses { Invoke-HwRequest $case[0] $hwChanged } $case[2]
+    }
+    Assert ($e3Arm.Requests.Count -eq $hwArmAt -and $e3World.State.Evidence.Count -eq $hwEvidenceAt -and $null -eq (Get-HwRecord 'suffix-0').executionStatus -and
+        -not (Get-HwRecord 'suffix-0').Contains('request')) 'A refused value reached the evidence container or ARM, or used the step''s n'
+    $hwSuffix = Invoke-HwRequest 'suffix'
+    $hwSuffixBlob = $e3World.State.Blobs[$hwUrl + 'requests/v1/suffix/0.json']
+    Assert ($hwSuffix.n -eq 0 -and $hwSuffix.status -ceq 'Succeeded' -and $null -ne $hwSuffixBlob -and [Convert]::ToBase64String($hwSuffixBlob.Bytes) -ceq
+        [Convert]::ToBase64String((ConvertTo-VLiteS8DrvRequest (Get-VLiteS8PlanRequestStep $e3Two.plan 'suffix') $runId $hwTenant $hwDigest 0 $hwValues.suffix))) 'W6: the suffix step did not publish its six values'
+    # A request step runs only in a job created before the checkpoint.
+    $hwPartial = [Collections.Generic.List[object]]::new()
+    foreach ($entry in $e3Two.ledger) { if ($entry.resourceId -cne (Get-HwJob 'suffix-1')) { $hwPartial.Add($entry) } }
+    Refuses { Invoke-HwRequest 'suffix' $hwValues.suffix $hwPartial } ('(?-i)\Avha-s8-' + $runId + '-drv-suffix-1 was never created: ' + [regex]::Escape($script:VLiteS8RequestJobsLate) + '\z')
+    # HW4-02: nothing is created, updated or deleted after the checkpoint: the request steps only start and read their
+    # pre-created jobs, and creating them again refuses once they are ledgered.
+    $hwBlock = @($e3Arm.Requests | Select-Object -Skip $hwRequestFrom)
+    Assert ($hwBlock.Count -gt 0 -and @($hwBlock | Where-Object { $_.method -cnotin @('GET', 'POST') -or ($_.method -ceq 'POST' -and $_.path -cnotlike '*/start[?]*') }).Count -eq 0) 'HW4-02: a request step created, updated or deleted after the checkpoint'
+    Refuses { Invoke-VLiteS8RequestJobs $e3Two.plan $e3Two.ledger @{ runId = $runId; used = [Collections.Generic.List[string]]::new() } $e3Transport $hwPersist } `
+        '(?-i)\Aa request step''s job is created once, never resumed or replayed\z'
+    # The checkpoint admits the job set only over every pre-created job, ledgered as its confirmed, matched create and
+    # never started (Assert-VLiteS8RequestJobsCreated): the ledger as the checkpoint read it passes, and one job missing,
+    # unmatched, unconfirmed or started refuses, as does the ledger once the request steps have run.
+    $hwAtCheckpoint = [Collections.Generic.List[object]]::new()
+    foreach ($line in @([IO.File]::ReadAllLines($e3LedgerTwo) | Select-Object -First $hwCheckpoint.ledgerLines)) { $hwAtCheckpoint.Add((ConvertFrom-VLiteS8Json $line)) }
+    $hwCreatedOk = $true
+    try { Assert-VLiteS8RequestJobsCreated $e3Two.plan $hwAtCheckpoint } catch { $hwCreatedOk = $false }
+    Assert $hwCreatedOk 'The checkpoint refused the pre-created jobs as phase 2 ledgered them'
+    Refuses { Assert-VLiteS8RequestJobsCreated $e3Two.plan $e3Two.ledger } ('(?-i)\A' + [regex]::Escape($script:VLiteS8RequestJobsMissing) + '\z')
+    foreach ($change in @($null, { param($r) $r.jobCreate.matched = $false }, { param($r) $r.result = 'Unknown' }, { param($r) $r.executionStatus = 'Dispatched' })) {
+        $hwChecked = [Collections.Generic.List[object]]::new()
+        foreach ($record in $hwAtCheckpoint) {
+            if ($record.resourceId -cne (Get-HwJob 'suffix-2')) { $hwChecked.Add($record) }
+            elseif ($null -ne $change) { $hwCopy = Copy-Doc $record; $null = & $change $hwCopy; $hwChecked.Add($hwCopy) }
+        }
+        Refuses { Assert-VLiteS8RequestJobsCreated $e3Two.plan $hwChecked } ('(?-i)\A' + [regex]::Escape($script:VLiteS8RequestJobsMissing) + '\z')
+    }
+    # HW4-01: a pre-created job's body takes no run-time value: its hash is its create's whatever the steps' values were,
+    # its args are its step's fixed args (the verb, drv's files, the run's tenant and control object, then the request
+    # flag and n), and a value offered to it refuses.
+    $hwVerbs = @{ d9 = 'tenant-deployment d9-accept --request'; xfer = 'tenant-deployment transfer --request'; work = 'tenant-deployment work --request'
+        stage = 'tenant-deployment transfer-stage --request'; suffix = 'tenant-deployment work --suffix-request' }
+    foreach ($slot in $hwSlots) {
+        $hwId = Get-HwJob $slot
+        $hwStep = $slot.Substring(0, $slot.LastIndexOf('-'))
+        $hwN = $slot.Substring($slot.LastIndexOf('-') + 1)
+        $hwVerb = $hwVerbs[$hwStep].Split(' ')
+        $hwPut = ConvertFrom-VLiteS8Json @($e3Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$hwId[?]*" })[0].body
+        $hwArgs = @($hwVerb[0], $hwVerb[1], '--tenant', $hwTenant, '--target-file', '/run/vlite/control-target.json', '--object', $hwControlObject, '--admin-dir', '/admin',
+            '--authority-target-file', '/run/vlite/archive-target.json', '--evidence-target-file', '/run/vlite/evidence-target.json', $hwVerb[2], $hwN)
+        Assert ((Get-VLiteS8BodySha256 (Get-VLiteS8AppHashedBody $e3Two.plan (Get-VLiteS8OwnedEntry $e3Two.plan $hwId))) -ceq (Get-HwRecord $slot).desiredBodySha256 -and
+            (@($hwPut.properties.template.containers[0].args) -join ' ') -ceq ($hwArgs -join ' ')) "HW4-01: $slot's job is not drv's admitted body with its step's fixed args only"
+    }
+    Refuses { Get-VLiteS8AppHashedBody $e3Two.plan (Get-VLiteS8OwnedEntry $e3Two.plan (Get-HwJob 'd9-0')) @{ operation = $hwOperation } } `
+        '(?-i)\Aonly a driver step job takes run-time values; a request step''s job takes none \(decision 41\)\z'
+    # HW4-10: the foundation's Expected workloads (Get-VLiteS8C4ExpectedWorkloads) are w0 and gw, then drv's job and every
+    # pre-created job, each with its admitted template. C4's evaluation over the apps and jobs ARM holds after the
+    # checkpoint finds none unadmitted and no template drift; with a pre-created job left out, it refuses that job.
+    $hwWorkloads = Get-VLiteS8C4ExpectedWorkloads $e3Two.plan
+    Assert ((ConvertTo-VLiteS8Canonical @($hwWorkloads.jobs)) -ceq (ConvertTo-VLiteS8Canonical (@($jobId) + $hwRequestJobs)) -and
+        (ConvertTo-VLiteS8Canonical $hwWorkloads.apps) -ceq (ConvertTo-VLiteS8Canonical ([ordered]@{ w0 = $appId.w0; gw = $appId.gw })) -and
+        (ConvertTo-VLiteS8Canonical @($hwWorkloads.templates.Keys)) -ceq (ConvertTo-VLiteS8Canonical (@($appId.w0, $appId.gw, $jobId) + $hwRequestJobs))) "HW4-10: the foundation's Expected workloads are not w0, gw, drv's job and the 12 pre-created jobs: $(ConvertTo-VLiteS8Canonical @($hwWorkloads.jobs))"
+    $hwObserved = @{ scans = @(); data = @{ account = @(); containers = @(); eligibility = @(); 'local-users' = @()
+            apps = @(foreach ($id in @($appId.w0, $appId.gw)) { Get-VLiteS8FakeArmDocument $e3Arm.Items[$id] $null })
+            jobs = @(foreach ($id in @($jobId) + $hwRequestJobs) { Get-VLiteS8FakeArmDocument $e3Arm.Items[$id] $null }) } }
+    foreach ($role in 'w0', 'gw', 'drv') {
+        $hwObserved.data["principal-assignments:$(New-VLiteS8Guid "hw4-principal-$role")"] = @()
+        $hwObserved.data["federation:$($identityId[$role].ToLowerInvariant())"] = @()
+    }
+    function Get-HwC4Findings($Jobs) {
+        $principals = @{ run = @{ object_id = $runActor.objectId } }
+        foreach ($role in 'w0', 'gw', 'drv') {
+            $principals[$role] = @{ resource_id = $identityId[$role].ToLowerInvariant(); principal = @{ object_id = (New-VLiteS8Guid "hw4-principal-$role") } }
+        }
+        $expected = @{ resourceGroupId = $script:VLiteS8Root; runId = $runId; imageDigest = $e3One.reference.Substring($e3One.reference.IndexOf('@') + 1)
+            identities = @{ w0 = $identityId.w0; gw = $identityId.gw; drv = $identityId.drv }; apps = $hwWorkloads.apps; jobs = @($Jobs)
+            templates = $hwWorkloads.templates; grants = @(); originals = @($originals | ForEach-Object { $_.id }); containerIds = @()
+            binding = @{ resource_group_id = $script:VLiteS8Root.ToLowerInvariant(); archive = @{ account = $hwAccount; container = 's8-data' }; principals = $principals } }
+        return @((Test-VLiteS8C4 $hwObserved $expected @()).findings | Where-Object { $_.code -cin @('c4_unadmitted_workload', 'c4_template_drift', 'c4_identity_attachment') } |
+            ForEach-Object { "$($_.code) $($_.subject)" })
+    }
+    $hwAdmitted = @(Get-HwC4Findings $hwWorkloads.jobs)
+    $hwSuffixJobs = @($hwRequestJobs | Where-Object { $_ -clike '*-drv-suffix-*' })
+    $hwOmitted = @(Get-HwC4Findings @($hwWorkloads.jobs | Where-Object { $_ -cnotin $hwSuffixJobs }))
+    Assert ($hwAdmitted.Count -eq 0 -and $hwSuffixJobs.Count -eq 3 -and @($hwOmitted | Where-Object { $_ -clike 'c4_unadmitted_workload *' }).Count -eq 3 -and
+        @(foreach ($id in $hwSuffixJobs) { $hwOmitted -ccontains "c4_unadmitted_workload $($id -replace '/resourceGroups/', '/resourcegroups/')" }) -notcontains $false) "HW4-10: C4 did not admit exactly the planned workloads: $($hwAdmitted -join '; ') / $($hwOmitted -join '; ')"
+    $hwRequestTo = $e3Arm.Requests.Count
+    Assert ((Read-VLiteS8Ledger $e3LedgerTwo $e3Two.plan).Count -eq $e3Two.ledger.Count) 'The ledger with the request steps does not read back'
+    # The ledger keeps a request only for its request step's job at its own locator, well formed and set once, and a
+    # start only with one.
+    $hwLedgerText = [IO.File]::ReadAllLines($e3LedgerTwo)
+    $hwParsed = @($hwLedgerText | ForEach-Object { ConvertFrom-VLiteS8Json $_ })
+    $hwD9Lines = @(for ($i = 0; $i -lt $hwParsed.Count; $i++) { if ($hwParsed[$i].resourceId -ceq (Get-HwJob 'd9-0') -and $hwParsed[$i].Contains('request')) { $i } })
+    $hwDrvLine = @(for ($i = 0; $i -lt $hwParsed.Count; $i++) { if ($hwParsed[$i].resourceId -ceq $jobId) { $i } })[-1]
+    foreach ($case in @(
+        @($hwD9Lines[0], { param($r) $r.request.name = 'requests/v1/d9/1.json' }, "records a request only for its request step's job, at its fixed locator"),
+        @($hwDrvLine, { param($r) $r.request = [ordered]@{ etag = '"0x8DD0000000000001"'; name = 'requests/v1/d9/0.json'; rawSha256 = ('0' * 64) } }, "records a request only for its request step's job, at its fixed locator"),
+        @($hwD9Lines[1], { param($r) $r.Remove('request') }, "records an execution without a driver step or a request step's request"),
+        @($hwD9Lines[1], { param($r) $r.request.etag = '"0x8DD00000000F02"' }, "changes the operation's request"),
+        @($hwD9Lines[0], { param($r) $r.request.rawSha256 = 'abc' }, 'request malformed'),
+        @($hwD9Lines[0], { param($r) $r.request.name = 'requests/v1/d9/10.json' }, 'request malformed'))) {
+        $hwTampered = [string[]]$hwLedgerText.Clone()
+        $hwRecordCopy = ConvertFrom-VLiteS8Json $hwTampered[$case[0]]
+        $null = & $case[1] $hwRecordCopy
+        $hwTampered[$case[0]] = ConvertTo-VLiteS8Canonical $hwRecordCopy
+        $hwTamperedPath = Join-Path $scratch ('hw4-ledger-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        [IO.File]::WriteAllText($hwTamperedPath, (($hwTampered -join "`n") + "`n"), $utf8)
+        Refuses { Read-VLiteS8Ledger $hwTamperedPath $e3Two.plan } ('(?-i)\Aledger line ' + ($case[0] + 1) + ' ' + [regex]::Escape($case[2]) + '\z')
+    }
     $e3Cleanup = Copy-Doc $cleanup
     $e3Cleanup.planSha256 = $e3Two.plan.planSha256
     Remove-VLiteS8Run $e3Two.plan $e3Two.ledger $e3Two.baseline $e3Transport $e3Cleanup (New-VLiteS8LedgerWriter $e3LedgerTwo)
     $e3Post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $e3Transport -LedgerPath $e3LedgerTwo -BaselinePath $e3Paths.BaselinePath
     Assert ($e3Post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $e3Post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 2 did not clean up to 7/0/1/0: $($e3Post.reasons -join '; ')"
-    $e3TwoRequests = @($e3Arm.Requests | Select-Object -Skip $e3OneRequests.Count)
-    # A step's execution exists only at run time: the command list's <execution> is that step's.
+    # Phase 2's requests, then cleanup's and postflight's: the request steps' block above is compared with its own commands.
+    $e3TwoRequests = @(for ($i = $e3OneRequests.Count; $i -lt $e3Arm.Requests.Count; $i++) { if ($i -lt $hwRequestFrom -or $i -ge $hwRequestTo) { $e3Arm.Requests[$i] } })
+    # A step's execution exists only at run time: the command list's <execution> is that step's. The request steps'
+    # commands run after the checkpoint, by their caller, never by phase 2.
     $hwExecution = @{ "vha-s8-$runId-drv-seed" = $e3Two.seed.execution; "vha-s8-$runId-drv-binding" = $e3Two.binding.execution }
-    $hwFilled = @($e3TwoCommands | ForEach-Object {
+    $hwFilled = @($e3TwoCommands | Where-Object { $_.phase -cne 'request' } | ForEach-Object {
         $filled = @{ method = $_.method; path = $_.path; purpose = $_.purpose; retry = $_.retry }
         if ($_.Contains('url')) { $filled.url = $_.url }
         if ($filled.path -is [string] -and $filled.path.Contains('<execution>')) {
@@ -3179,7 +3489,7 @@ try {
         foreach ($line in $Lines) { if (-not ($line.StartsWith('GET ', [StringComparison]::Ordinal) -and $kept.Count -and $kept[$kept.Count - 1] -ceq $line)) { $kept.Add($line) } }
         return ,$kept.ToArray()
     }
-    $hwEvidencePlanned = @($e3TwoCommands | Where-Object { $_.Contains('url') -and $_.url.StartsWith($hwUrl, [StringComparison]::Ordinal) } | ForEach-Object { "$($_.method) $($_.url)" })
+    $hwEvidencePlanned = @($e3TwoCommands | Where-Object { $_.phase -cne 'request' -and $_.Contains('url') -and $_.url.StartsWith($hwUrl, [StringComparison]::Ordinal) } | ForEach-Object { "$($_.method) $($_.url)" })
     $hwEvidenceSent = @($hwEvidence | ForEach-Object { $_ -creplace '/objects/(?!0{64}\z)[0-9a-f]{64}\z', '/objects/<raw-sha256>' })
     Assert (((& $hwCollapse $hwEvidencePlanned) -join "`n") -ceq ((& $hwCollapse $hwEvidenceSent) -join "`n")) "Phase 2's evidence requests differ from its command list:`n$($hwEvidenceSent -join "`n")"
     # The command list says when each bounded wait ends: the readiness probe's 40 GETs, the drv grants' floor before the
@@ -3193,30 +3503,48 @@ try {
         @($e3TwoCommands | Where-Object { $_.purpose -ceq 'evidence-token' }).Count -eq 1) 'The command list does not say when the readiness probe, the drv grants'' floor or the binding read ends'
     # And it lists them where they run: the storage token and the readiness GET right after the apps' creates, then the
     # five publishes, then the seed; the binding's query and its two publishes after the binding job's delete; then the
-    # checkpoint's 17 commands (each identity's GET and its incarnation's publish, then the seed's three objects and the
-    # ledger), then cleanup.
+    # 12 request steps' job creates (decision 41), the checkpoint's 17 commands (each identity's GET and its
+    # incarnation's publish, then the seed's three objects and the ledger), each request step's commands, then cleanup.
     $hwAt = { param($Command) [array]::IndexOf($e3TwoCommands, $Command) }
     $hwBindingQueryAt = & $hwAt $hwLogPlanned[1]
     $hwCheckpointPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'checkpoint' })
+    $hwRequestEntries = @(foreach ($id in $hwRequestJobs) { Get-VLiteS8OwnedEntry $e3Two.plan $id })
+    $hwRequestCreates = @(foreach ($entry in $hwRequestEntries) { $created = Get-VLiteS8CreateCommands 'run' $e3Two.plan $entry; $created })
+    $hwRequestPlanned = @(foreach ($entry in $hwRequestEntries) { $planned = Get-VLiteS8RequestStepCommands $e3Two.plan $entry; $planned })
+    $hwCheckpointAt = $hwBindingQueryAt + 5 + $hwRequestCreates.Count
+    $hwStepsAt = $hwCheckpointAt + 17
     Assert ((& $hwAt $hwSeedPlanned[0]) - (& $hwAt $hwReadyPlanned[0]) -eq 16 -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 1].purpose -ceq 'evidence-token' -and
         $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].path -clike "$jobId[?]*" -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].purpose -ceq 'readback' -and
         $e3TwoCommands[$hwBindingQueryAt - 1].path -clike "$e3BindingJob[?]*" -and $e3TwoCommands[$hwBindingQueryAt - 1].purpose -ceq 'absence' -and
-        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 17 -and
-        (& $hwAt $hwCheckpointPlanned[0]) -eq $hwBindingQueryAt + 5 -and (& $hwAt $hwCheckpointPlanned[-1]) -eq $hwBindingQueryAt + 21 -and
-        $e3TwoCommands[$hwBindingQueryAt + 22].phase -ceq 'cleanup') 'The command list does not place the evidence commands after the apps and before the seed, the binding''s read after its job, or the checkpoint before cleanup'
+        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 17 -and $hwRequestPlanned.Count -eq 108 -and
+        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[($hwBindingQueryAt + 5)..($hwCheckpointAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestCreates) -and
+        (& $hwAt $hwCheckpointPlanned[0]) -eq $hwCheckpointAt -and (& $hwAt $hwCheckpointPlanned[-1]) -eq $hwStepsAt - 1 -and
+        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[$hwStepsAt..($hwStepsAt + 107)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestPlanned) -and
+        @($e3TwoCommands | Where-Object { $_.phase -ceq 'request' }).Count -eq 108 -and $e3TwoCommands[$hwStepsAt + 108].phase -ceq 'cleanup') 'The command list does not place the evidence commands after the apps and before the seed, the binding''s read after its job, the request steps'' job creates before the checkpoint, or their requests and starts after it, before cleanup'
+    # Each request step's commands: its request's create-only PUT at its fixed locator and its readback, then its job's
+    # one start with no body and the reads that check its execution and its job.
+    $hwD9Slot = Get-HwJob 'd9-0'
+    Assert ((@($hwRequestPlanned[0..8] | ForEach-Object { "$($_.phase) $($_.step) $($_.method) $($_.path)$($_.url) $($_.purpose) $(ConvertTo-VLiteS8Canonical $_.headers)" }) -join "`n") -ceq (@(
+            "request create-job-drv-d9-0 PUT $($hwUrl)requests/v1/d9/0.json request {""If-None-Match"":""*""}", "request create-job-drv-d9-0 GET $($hwUrl)requests/v1/d9/0.json readback null",
+            "request create-job-drv-d9-0 POST $hwD9Slot/start?api-version=2024-03-01 start null", "request create-job-drv-d9-0 GET $hwD9Slot/executions?api-version=2024-03-01 until-listed null",
+            "request create-job-drv-d9-0 GET $hwD9Slot/executions/<execution>?api-version=2024-03-01 execution null", "request create-job-drv-d9-0 GET $hwD9Slot`?api-version=2024-03-01 job-after-start null",
+            "request create-job-drv-d9-0 GET $hwD9Slot/executions/<execution>?api-version=2024-03-01 until-ended null", "request create-job-drv-d9-0 GET $hwD9Slot`?api-version=2024-03-01 job-after-execution null",
+            "request create-job-drv-d9-0 GET $hwD9Slot/executions?api-version=2024-03-01 executions null") -join "`n") -and
+        @($hwRequestPlanned | Where-Object { $_.method -cin @('PUT', 'POST') -and $_.Contains('body') }).Count -eq 0) "The planned d9-0 step is not its request's PUT and readback, then its job's one start and reads:`n$((@($hwRequestPlanned[0..8] | ForEach-Object { "$($_.method) $($_.path)$($_.url) $($_.purpose)" }) -join "`n"))"
     Assert ((@($hwCheckpointPlanned | ForEach-Object { "$($_.method) $($_.path)$($_.url) $($_.purpose)" }) -join "`n") -ceq (@(
         foreach ($role in 'w0', 'gw', 'drv') { "GET $($identityId[$role])?api-version=2023-01-31 incarnation"; "PUT $hwUrl`objects/<raw-sha256> publish"; "GET $hwUrl`objects/<raw-sha256> readback" }
         foreach ($n in 1..4) { "PUT $hwUrl`objects/<raw-sha256> publish"; "GET $hwUrl`objects/<raw-sha256> readback" }) -join "`n")) 'The planned checkpoint is not each identity''s GET and publish, then four publishes'
     # The steps deleted their own jobs; then cleanup deletes dependents before parents and, within a rank, in ledger
-    # order, on both editions.
+    # order, on both editions: the request steps' jobs after drv's, before the apps.
     $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
-    $e3DeleteOrder = @($e3SeedJob, $e3BindingJob) + @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId, $appId.w0, $appId.gw) +
+    $e3DeleteOrder = @($e3SeedJob, $e3BindingJob) + @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId) + $hwRequestJobs + @($appId.w0, $appId.gw) +
         @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) + @($registryId, $accountId)
     Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "The steps did not delete their jobs, or cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
     Assert ((@($e3TwoCommands | Where-Object { $_.method -cin @('PUT', 'POST') -and $_.path -clike "*/jobs/vha-s8-$runId-drv-*" -and -not $_.retry } |
                 ForEach-Object { "$($_.method) $($_.path.Substring(0, $_.path.IndexOf('?')))" }) -join "`n") -ceq
-        (@("PUT $e3SeedJob", "POST $e3SeedJob/start", "PUT $e3BindingJob", "POST $e3BindingJob/start") -join "`n")) 'Phase 2 creates or starts another step job than the seed''s and the binding''s, once each'
+        (@("PUT $e3SeedJob", "POST $e3SeedJob/start", "PUT $e3BindingJob", "POST $e3BindingJob/start") + @($hwRequestJobs | ForEach-Object { "PUT $_" }) +
+            @($hwRequestJobs | ForEach-Object { "POST $_/start" }) -join "`n")) 'Phase 2 creates or starts another step job than the seed''s and the binding''s, once each, or the request steps'' jobs are not each created before the checkpoint and started once after it'
     $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
     $e3GrantOp = Get-VLiteS8OperationId $e3Two.plan.grants[0]
     Assert ((@($e3TwoCommands | Where-Object { $_.phase -ceq 'cleanup' -and $_.step -ceq $e3GrantOp } | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
@@ -3327,7 +3655,14 @@ try {
         @($phase1Plan, 'the readiness GET in phase 1', (New-VLiteS8UrlCommand 'image' 'x' 'GET' "$hwUrl$hwReadyName" 'ready'), 'reaches beyond the run''s evidence container'),
         @($e3Two.plan, 'the binding query of another job', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwLogPlanned[1].url.Replace("vha-s8-$runId-drv-binding", "vha-s8-$runId-drv-seed") 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
         @($e3Two.plan, 'a storage token on the CLI default subscription', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('account', 'get-access-token', '--resource', 'https://storage.azure.com/', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'evidence-token'), 'runs az beyond'),
-        @($phase1Plan, 'a storage token in phase 1', (New-VLiteS8LocalCommand 'image' 'x' 'az' (Get-VLiteS8EvidenceTokenArguments) 'evidence-token'), 'runs az beyond')
+        @($phase1Plan, 'a storage token in phase 1', (New-VLiteS8LocalCommand 'image' 'x' 'az' (Get-VLiteS8EvidenceTokenArguments) 'evidence-token'), 'runs az beyond'),
+        # Decision 41 (W6): a request goes only to its planned (step, n)'s fixed locator, create-only, and a start only to
+        # a planned job.
+        @($e3Two.plan, 'a request past its step''s pool', (& { $c = New-VLiteS8UrlCommand 'request' 'x' 'PUT' "$($hwUrl)requests/v1/d9/2.json" 'request'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a request that is not create-only', (New-VLiteS8UrlCommand 'request' 'x' 'PUT' "$($hwUrl)requests/v1/d9/0.json" 'request'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a read of the product''s consumed marker', (New-VLiteS8UrlCommand 'request' 'x' 'GET' "$($hwUrl)requests/v1/consumed/d9/0.json" 'readback'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a start past a step''s pool', (New-VLiteS8ArmCommand 'request' 'x' 'POST' "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-d9-2/start?api-version=2024-03-01" 'start'), "starts beyond the run's driver step jobs"),
+        @($phase1Plan, 'a request in phase 1', (& { $c = New-VLiteS8UrlCommand 'image' 'x' 'PUT' "$($hwUrl)requests/v1/d9/0.json" 'request'; $c.headers = @{ 'If-None-Match' = '*' }; $c }), 'reaches beyond the run''s evidence container')
     )) {
         $e3Base = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $e3TwoCommands }
         Refuses { Assert-VLiteS8CommandScope $case[0] (@($e3Base) + @($case[2])) } $case[3]
@@ -3637,6 +3972,102 @@ try {
     $admittedSteps = @($d2Plan.driverSteps | ForEach-Object { "$($_.step)|$($_.job)|$(@($_.args) -join ' ')|$(ConvertTo-VLiteS8Canonical $_.values)" })
     Assert (($admittedSteps -join "`n") -ceq ($productionSteps -join "`n")) "The production catalog is not the seed and binding steps:`n$($admittedSteps -join "`n")"
     Assert ("vha-s8-$runId-drv-binding".Length -eq 31 -and $script:VLiteS8SeedDimensions -ceq '8') 'The binding job name is not 31 characters, or the seed does not pin 8 dimensions'
+    # Decision 41 (W6): every drv step after the checkpoint runs in a job pre-created for one planned (step, n). The table
+    # is ONE place, provisional until the coordinator lands S5's section 1.8 addendum (its draft a6ecdad3): each step's
+    # verb, request flag, pool and values' types. The jobs are named for (step, n), suffix-9 at 32 characters the longest.
+    $hwTable = @(foreach ($step in (Get-VLiteS8RequestSteps $runId)) { "$($step.step)|$(@($step.verb) -join ' ')|$($step.flag)|$($step.pool)|$(ConvertTo-VLiteS8Canonical $step.values)|$(@($step.jobs) -join ',')" })
+    Assert (($hwTable -join "`n") -ceq (@(
+            "d9|tenant-deployment d9-accept|--request|2|{""c4_packet"":""artifact"",""candidate"":""artifact"",""expected_candidate_digest"":""candidate-digest"",""idempotency_key"":""hex64""}|vha-s8-$runId-drv-d9-0,vha-s8-$runId-drv-d9-1",
+            "xfer|tenant-deployment transfer|--request|2|{""request"":""artifact""}|vha-s8-$runId-drv-xfer-0,vha-s8-$runId-drv-xfer-1",
+            "work|tenant-deployment work|--request|2|{""operation_id"":""operation""}|vha-s8-$runId-drv-work-0,vha-s8-$runId-drv-work-1",
+            "stage|tenant-deployment transfer-stage|--request|3|{""operation_id"":""operation""}|vha-s8-$runId-drv-stage-0,vha-s8-$runId-drv-stage-1,vha-s8-$runId-drv-stage-2",
+            ("suffix|tenant-deployment work|--suffix-request|3|{""c4_foundation"":""artifact"",""c4_live"":""artifact"",""campaign_binding"":""artifact"",""operation_id"":""operation"",""suffix_attempt"":""attempt"",""suffix_fence"":""fence""}|" +
+                "vha-s8-$runId-drv-suffix-0,vha-s8-$runId-drv-suffix-1,vha-s8-$runId-drv-suffix-2")) -join "`n")) "The request-step table is not the addendum draft's:`n$($hwTable -join "`n")"
+    # The envelope encoder reproduces S5's five golden envelopes (s5-d9-values-vectors-a6ecdad3.txt) byte for byte: their
+    # length and raw SHA-256, over the draft's fixture (run 0123456789ab, n 0, binding digest b1 x 32).
+    $hwGoldenSteps = Get-VLiteS8RequestSteps '0123456789ab'
+    $hwGoldenDigest = [ordered]@{ algorithm = 'sha256'; domain = 'vlite.s8-c4-binding/1'; value = ('b1' * 32) }
+    function New-HwGoldenRef([string]$Pair, [long]$Length) {
+        [ordered]@{ name = 'objects/' + ($Pair * 32); raw_sha256 = ($Pair * 32); byte_length = $Length; media_type = 'application/json'; retention_revision = '0x8DD0000000000001' }
+    }
+    $hwGoldenValues = @{
+        d9 = [ordered]@{ c4_packet = (New-HwGoldenRef 'c4' 2048); candidate = (New-HwGoldenRef 'ca' 16384)
+            expected_candidate_digest = [ordered]@{ algorithm = 'sha256'; domain = 'vlite.dd009-d9-candidate/1'; value = ('cd' * 32) }; idempotency_key = ('1d' * 32) }
+        xfer = [ordered]@{ request = (New-HwGoldenRef '7e' 1024) }
+        work = [ordered]@{ operation_id = 'fedcba9876543210fedcba9876543210' }
+        stage = [ordered]@{ operation_id = 'fedcba9876543210fedcba9876543210' }
+        suffix = [ordered]@{ operation_id = 'fedcba9876543210fedcba9876543210'; suffix_attempt = 'worker-0123456789abcdef0123456789abcdef'; suffix_fence = 2
+            campaign_binding = (New-HwGoldenRef 'bd' 4096); c4_foundation = (New-HwGoldenRef 'f0' 8192); c4_live = (New-HwGoldenRef '1e' 2048) } }
+    foreach ($golden in @(@('d9', 1071, '42102318c87c45c2766d61f11f5b98b93a549b998b0e168014921c04e700d5b4'),
+        @('xfer', 552, 'cda66f93e9ab57b530f20aad64c3240380b85120950e782989848a739d816a98'),
+        @('work', 335, '2b10ee17a5b2201ba06dd118cbfb9c9664fa8194f272345f6815f147134e0358'),
+        @('stage', 336, 'd9e562d47b67e879a77f9d4df2fe645e8c81fb677afc5fdad9df53df028ee97f'),
+        @('suffix', 1229, 'f2c3829f86d47a274109d983ec7233621f74466d5d0677fa7a5a97791ec97697'))) {
+        $hwBytes = ConvertTo-VLiteS8DrvRequest @($hwGoldenSteps | Where-Object { $_.step -ceq $golden[0] })[0] '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwGoldenValues[$golden[0]]
+        Assert ($hwBytes.Length -eq $golden[1] -and (Get-VLiteS8Sha256 $hwBytes) -ceq $golden[2]) "The $($golden[0]) envelope is not S5's golden one: $($utf8.GetString($hwBytes))"
+    }
+    # An envelope's own fields refuse before any write: n at or past its pool or not an integer, the binding digest of
+    # another domain or form, a malformed run ID or tenant.
+    $hwD9Definition = @($hwGoldenSteps | Where-Object { $_.step -ceq 'd9' })[0]
+    foreach ($case in @(@{ n = 2 }, @{ n = -1 }, @{ n = '0' }, @{ n = 0.0 }, @{ n = $null })) {
+        Refuses { ConvertTo-VLiteS8DrvRequest $hwD9Definition '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest $case.n $hwGoldenValues.d9 } '(?-i)\Athe d9 request''s n is not below its pool of 2\z'
+    }
+    foreach ($digest in @([ordered]@{ algorithm = 'sha256'; domain = 'vlite.s8-c4-live/1'; value = ('b1' * 32) }, [ordered]@{ algorithm = 'sha256'; domain = 'vlite.s8-c4-binding/1'; value = ('B1' * 32) },
+        [ordered]@{ algorithm = 'sha512'; domain = 'vlite.s8-c4-binding/1'; value = ('b1' * 32) }, [ordered]@{ algorithm = 'sha256'; domain = 'vlite.s8-c4-binding/1'; value = ('b1' * 32); extra = 1 }, ('b1' * 32))) {
+        Refuses { ConvertTo-VLiteS8DrvRequest $hwD9Definition '0123456789ab' '0123456789abcdef0123456789abcdef' $digest 0 $hwGoldenValues.d9 } '(?-i)\Athe d9 request needs the campaign binding''s tagged digest \(vlite\.s8-c4-binding/1\)\z'
+    }
+    foreach ($pair in @(@('0123456789AB', '0123456789abcdef0123456789abcdef'), @('0123456789a', '0123456789abcdef0123456789abcdef'), @('0123456789ab', ('0' * 31)), @('0123456789ab', 'synthetic'))) {
+        Refuses { ConvertTo-VLiteS8DrvRequest $hwD9Definition $pair[0] $pair[1] $hwGoldenDigest 0 $hwGoldenValues.d9 } '(?-i)\Athe d9 request needs the run''s ID and tenant\z'
+    }
+    # HW4-05 and HW4-01: the table refuses at plan time, in every mode: a step whose job name for its last n would not fit
+    # the job grammar (never truncated), a pool past one digit or below one, a duplicate or unknown verb, flag or type, a
+    # run-time value or a route file among the fixed args. A 10-job pool of a 6-character step still fits.
+    $hwProduction = $script:VLiteS8RequestSteps
+    $hwProductionArgs = $script:VLiteS8RequestStepArgs
+    function Set-HwTable([int]$Index, [string]$Field, $Value) {
+        $script:VLiteS8RequestSteps = @(for ($i = 0; $i -lt $hwProduction.Count; $i++) {
+            $copy = [ordered]@{}
+            foreach ($key in @($hwProduction[$i].Keys)) { $copy[$key] = $hwProduction[$i][$key] }
+            if ($i -eq $Index) { if ($null -eq $Value) { $copy.Remove($Field) } else { $copy[$Field] = $Value } }
+            $copy })
+    }
+    try {
+        Set-HwTable 4 'pool' 10
+        Assert ((@((Get-VLiteS8RequestSteps $runId)[4].jobs) | Select-Object -Last 1) -ceq "vha-s8-$runId-drv-suffix-9" -and "vha-s8-$runId-drv-suffix-9".Length -eq 32) 'A pool of 10 does not name suffix-9 at 32 characters'
+        foreach ($case in @(
+            @(4, 'step', 'suffixx', "(?-i)driver step 'suffixx-0' makes the job name 'vha-s8-$runId-drv-suffixx-0' \(33 characters\), which doesn't fit the Container Apps job grammar .*never truncated or hashed\z"),
+            @(1, 'step', 'Xfer', "(?-i)\Adriver step name 'Xfer-0' must be lowercase letters and digits in hyphen-separated words\z"),
+            @(0, 'pool', 11, "(?-i)\Arequest step 'd9' needs a pool of 1 to 10 jobs: n is one ASCII digit\z"),
+            @(0, 'pool', 0, "(?-i)\Arequest step 'd9' needs a pool of 1 to 10 jobs: n is one ASCII digit\z"),
+            @(0, 'pool', '2', "(?-i)\Arequest step 'd9' needs a pool of 1 to 10 jobs: n is one ASCII digit\z"),
+            @(1, 'step', 'seed', "(?-i)\Arequest step 'seed' is listed twice\z"),
+            @(2, 'step', 'd9', "(?-i)\Arequest step 'd9' is listed twice\z"),
+            @(0, 'verb', @('gateway', 'serve'), "(?-i)\Arequest step 'd9' must run one of the server's offline verbs \(authority, tenant-deployment, control-state\)\z"),
+            @(0, 'verb', @('tenant-deployment'), "(?-i)\Arequest step 'd9' must run one of the server's offline verbs"),
+            @(0, 'flag', '--tenant', "(?-i)\Arequest step 'd9' needs its own request flag\z"),
+            @(0, 'flag', 'request', "(?-i)\Arequest step 'd9' needs its own request flag\z"),
+            @(3, 'values', [ordered]@{ operation_id = 'route' }, "(?-i)\Arequest step 'stage' value operation_id names no known type\z"),
+            @(3, 'values', [ordered]@{}, "(?-i)\Arequest step 'stage' must declare its values\z"),
+            @(3, 'route', '/run/vlite/route.json', "(?-i)\Aa request step is exactly its step name, verb, request flag, pool and values\z"),
+            @(3, 'pool', $null, "(?-i)\Aa request step is exactly its step name, verb, request flag, pool and values\z"))) {
+            Set-HwTable $case[0] $case[1] $case[2]
+            Refuses { Get-VLiteS8RequestSteps $runId } $case[3]
+        }
+        Set-HwTable 4 'step' 'suffixx'
+        Refuses { New-VLiteS8Plan $manifest $scratch } "makes the job name 'vha-s8-$runId-drv-suffixx-0' \(33 characters\)"
+        $script:VLiteS8RequestSteps = $hwProduction
+        foreach ($case in @(
+            @(@('--operation', '<operation>'), "(?-i)\Aa request step's fixed args name <operation>, but a pre-created job's body takes no run-time value: its per-invocation values arrive only in its request \(decision 41\)\z"),
+            @(@('--object=<object>'), "(?-i)\Aa request step's fixed args name --object=<object>, but a pre-created job's body takes no run-time value"),
+            @(@('--successor-route-file', '/run/vlite/route.json'), "(?-i)\Aa request step's fixed args name /run/vlite/route\.json: a step reads only drv's projected files"),
+            @(@('--staging-dir', '/data'), $null))) {
+            $script:VLiteS8RequestStepArgs = @($hwProductionArgs) + @($case[0])
+            if ($null -eq $case[1]) { $null = Get-VLiteS8RequestSteps $runId } else { Refuses { Get-VLiteS8RequestSteps $runId } $case[1] }
+        }
+    } finally {
+        $script:VLiteS8RequestSteps = $hwProduction
+        $script:VLiteS8RequestStepArgs = $hwProductionArgs
+    }
     # The seed ID is the first 32 hex characters of SHA-256("vlite.dd009-s8-seed-id/1|<runId>"), so a retried run
     # names the same seed. The golden values were computed outside PowerShell.
     Assert ((Get-VLiteS8SeedId $runId) -ceq '2a86946d68dedbf501061905a9466239' -and (Get-VLiteS8SeedId 'aaaaaaaaaaaa') -ceq 'd6047625fb01fcd6209bf8d47d60b485') 'The seed ID is not the first 32 hex characters of SHA-256(vlite.dd009-s8-seed-id/1|<runId>)'
@@ -3967,9 +4398,13 @@ try {
     Assert (-not $retryAccepted.Arm.Items.ContainsKey($jobId)) 'Job retry: reconciled failed create was not cleaned up'
 
     # Condition 1: one plan-owned job per step after the driver job, deleted at the jobs' cleanup
-    # rank before any identity, and checked absent by postflight.
+    # rank before any identity, and checked absent by postflight. Decision 41's pre-created request step jobs follow
+    # them, one per (step, n) in table order.
     $f2gSteps = @($f2gPlan.resources | Where-Object { $null -ne $_.step })
-    Assert ((@($f2gPlan.resources | Select-Object -Last 4 | ForEach-Object { $_.id }) -join "`n") -ceq (@($jobId, $f2gJob.status, $f2gJob.show, $f2gJob.publish8) -join "`n") -and
+    $f2gUnrequested = @($f2gPlan.resources | Where-Object { $null -eq $_.requestStep })
+    Assert ((@($f2gUnrequested | Select-Object -Last 4 | ForEach-Object { $_.id }) -join "`n") -ceq (@($jobId, $f2gJob.status, $f2gJob.show, $f2gJob.publish8) -join "`n") -and
+        (@($f2gPlan.resources | Select-Object -Skip $f2gUnrequested.Count | ForEach-Object { "$($_.requestStep)-$($_.n)" }) -join ',') -ceq
+            'd9-0,d9-1,xfer-0,xfer-1,work-0,work-1,stage-0,stage-1,stage-2,suffix-0,suffix-1,suffix-2' -and
         (@($f2gSteps | ForEach-Object { "$($_.step)|$($_.name)|$($_.role)|$($_.type)|$($_.parentId)" }) -join "`n") -ceq
         (@(foreach ($step in 'status', 'show', 'publish8') { "$step|vha-s8-$runId-drv-$step|drv|Microsoft.App/jobs|$rg" }) -join "`n")) 'The plan does not own one job per driver step, after the driver job'
     Assert ("vha-s8-$runId-drv-publish8".Length -eq 32 -and @($f2gPlan.driverSteps).Count -eq 3 -and
@@ -4050,7 +4485,7 @@ try {
         @(@{ step = 'x'; args = @('authority', 'seed-publish', '--dimensions'); values = @{} }, 'passes --dimensions other than the seed''s'),
         @(@{ step = 'x'; args = @('authority', 'seed-publish', '--dimensions', '8', '--dimensions', '8'); values = @{} }, 'passes --dimensions other than the seed''s'),
         # A step reads only drv's own projected files under /run/vlite, and writes only /data and /admin.
-        @(@{ step = 'x'; args = @('authority', 'show', '--target-file', '/run/vlite/gateway.json'); values = @{} }, "\Adriver step 'x' names /run/vlite/gateway\.json: a step reads only drv's projected files \(/run/vlite/archive-policy\.json, /run/vlite/archive-target\.json, /run/vlite/control-target\.json\) and writes only /admin and /data\z"),
+        @(@{ step = 'x'; args = @('authority', 'show', '--target-file', '/run/vlite/gateway.json'); values = @{} }, "\Adriver step 'x' names /run/vlite/gateway\.json: a step reads only drv's projected files \(/run/vlite/archive-policy\.json, /run/vlite/archive-target\.json, /run/vlite/control-target\.json, /run/vlite/evidence-target\.json\) and writes only /admin and /data\z"),
         @(@{ step = 'x'; args = @('authority', 'show', '--target-file', '/run/vlite/trust.json'); values = @{} }, "names /run/vlite/trust\.json: a step reads only drv's projected files"),
         @(@{ step = 'x'; args = @('authority', 'show', '--target-file', '/run/vlite/archive-target.json/'); values = @{} }, "names /run/vlite/archive-target\.json/: a step reads only"),
         @(@{ step = 'x'; args = @('authority', 'seed-publish', '--staging-dir', '/tmp'); values = @{} }, "names /tmp: a step reads only"),

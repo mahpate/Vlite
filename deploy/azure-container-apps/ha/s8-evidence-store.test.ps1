@@ -447,6 +447,92 @@ foreach ($malformed in @('HTTP/1.1 201 Created', @{ StatusCode = '201'; Headers 
     Assert ($etag -ceq $case.Service.Blobs[$blobUrl].ETag -and $calls.n -eq 4 -and (Get-Methods $case.Service) -ceq 'GET,PUT,GET') "unknown: a malformed answer, $(ConvertTo-Json $malformed -Compress)"
 }
 
+# --- Decision 41: the fixed-name publisher (W5, W6, W7) ------------------------------------------------------------
+# The run actor's requests at their fixed locators, the image receipt and the controls: only these closed names, each
+# written as the C4 publisher writes an object (create-only, the exact readback, never an overwrite), JSON only. The
+# requests' names come from the request-step table it is built with: here the provisional one's steps and pools (the
+# section 1.8 addendum's draft), which the qualify suite pins in s8-driver-steps.ps1.
+$requestSteps = @([ordered]@{ step = 'd9'; pool = 2 }, [ordered]@{ step = 'xfer'; pool = 2 }, [ordered]@{ step = 'work'; pool = 2 },
+    [ordered]@{ step = 'stage'; pool = 3 }, [ordered]@{ step = 'suffix'; pool = 3 })
+function New-FixedCase {
+    $case = New-Case
+    $case.Fixed = New-VLiteS8EvidenceFixedPublisher $case.Target $requestSteps $case.Service.Send $case.Sleep
+    return $case
+}
+$request = ConvertTo-Bytes '{"n":0,"schema":"vlite.s8-drv-request/1","step":"d9"}'
+$requestNames = @(foreach ($step in $requestSteps) { for ($n = 0; $n -lt $step.pool; $n++) { Get-VLiteS8RequestName $step.step $n } })
+Assert (($requestNames -join ',') -ceq ('requests/v1/d9/0.json,requests/v1/d9/1.json,requests/v1/xfer/0.json,requests/v1/xfer/1.json,' +
+    'requests/v1/work/0.json,requests/v1/work/1.json,requests/v1/stage/0.json,requests/v1/stage/1.json,requests/v1/stage/2.json,' +
+    'requests/v1/suffix/0.json,requests/v1/suffix/1.json,requests/v1/suffix/2.json')) "fixed: the requests are not the table's (step, n): $($requestNames -join ',')"
+$case = New-FixedCase
+foreach ($name in @($requestNames) + @('receipts/v1/image.json', 'control/v1/campaign-ended.json', "control/v1/revoked/$phase1Sha.json")) {
+    $before = $case.Service.Requests.Count
+    $etag = & $case.Fixed $name $request 'application/json'
+    $url = Get-Url $case $name
+    $sent = @($case.Service.Requests | Select-Object -Skip $before)
+    Assert ($etag -is [string] -and $etag -ceq $case.Service.Blobs[$url].ETag -and $case.Service.Blobs[$url].ContentType -ceq 'application/json' -and
+        (Get-VLiteS8Sha256 $case.Service.Blobs[$url].Bytes) -ceq (Get-VLiteS8Sha256 $request) -and $sent.Count -eq 2 -and
+        $sent[0].Method -ceq 'PUT' -and $sent[0].Url -ceq $url -and $sent[1].Method -ceq 'GET' -and $sent[1].Url -ceq $url -and
+        (Get-HeaderList $sent[0].Headers) -ceq ("Content-MD5=$(Get-VLiteS8EvidenceMd5 $request); Content-Type=application/json; If-None-Match=*; " +
+            'x-ms-blob-type=BlockBlob; x-ms-version=2023-11-03')) "fixed: $name is not one create-only PUT and its exact readback"
+}
+# HW4-07: any other name refuses before a request, an object's name included, and the C4 publisher takes no fixed name.
+$case = New-FixedCase
+foreach ($name in @('requests/v1/d9/01.json', 'requests/v1/d9/2.json', 'requests/v1/xfer/2.json', 'requests/v1/stage/3.json', 'requests/v1/suffix/10.json',
+    'requests/v1/other/0.json', 'requests/v1/D9/0.json', 'requests/v2/d9/0.json', 'requests/v1/d9/0', 'requests/v1/d9/0.json/', '/requests/v1/d9/0.json',
+    'evidence/requests/v1/d9/0.json', 'requests/v1/d9/-1.json', 'requests/v1/d9/0.JSON', 'requests/v1/d9/ 0.json', 'requests/v1/seed/0.json',
+    'requests/v1/binding/0.json', 'requests/v1/consumed/d9/0.json', "objects/$phase1Sha", 'receipts/v1/image.json.bak', 'receipts/v1/image.json/',
+    'receipts/v2/image.json', 'receipts/v1/other.json', 'control/v1/campaign-ended.json.tmp', 'control/v1/revoked/.json',
+    "control/v1/revoked/$($phase1Sha.Substring(1)).json", "control/v1/revoked/$($phase1Sha.ToUpperInvariant()).json", "control/v1/revoked/$phase1Sha.json.bak",
+    "control/v1/revoked/${phase1Sha}0.json", "control/v1/revoked/$phase1Sha", 'requests/v1/d9/0.json?comp=block', '', $null)) {
+    Refuses { & $case.Fixed $name $request 'application/json' } 'name'
+}
+Refuses { & $case.Publish 'requests/v1/d9/0.json' $request 'application/json' } 'name'
+foreach ($type in @('text/plain', 'application/x-ndjson', 'Application/json', 'application/json; charset=utf-8', '', $null)) {
+    Refuses { & $case.Fixed 'requests/v1/d9/0.json' $request $type } 'media-type'
+}
+Refuses { & $case.Fixed 'requests/v1/d9/0.json' $null 'application/json' } 'bytes'
+Refuses { & $case.Fixed 'requests/v1/d9/0.json' ([byte[]]::new(16MB + 1)) 'application/json' } 'size'
+Assert ($case.Service.Requests.Count -eq 0) 'fixed: a refused name, type or body sends nothing'
+$case = New-FixedCase
+$etag = & $case.Fixed 'receipts/v1/image.json' ([byte[]]::new(16MB)) 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[(Get-Url $case 'receipts/v1/image.json')].ETag -and $case.Service.Requests[0].BodyLength -eq 16777216) 'fixed: exactly 16 MiB is not published'
+# A malformed request-step table refuses before any request: a step outside the step grammar, a pool outside 1 to 10
+# (n is one digit) or not an integer, a step listed twice.
+$service = New-BlobService
+foreach ($steps in @(@($null), @('d9'), @([ordered]@{ step = 'D9'; pool = 2 }), @([ordered]@{ step = 'd9/x'; pool = 2 }), @([ordered]@{ step = ''; pool = 2 }),
+    @([ordered]@{ step = 'd9'; pool = 0 }), @([ordered]@{ step = 'd9'; pool = 11 }), @([ordered]@{ step = 'd9'; pool = '2' }), @([ordered]@{ step = 'd9'; pool = 2.0 }),
+    @([ordered]@{ step = 'd9' }), @([ordered]@{ step = 'd9'; pool = 2 }, [ordered]@{ step = 'd9'; pool = 1 }))) {
+    Refuses { New-VLiteS8EvidenceFixedPublisher $evidence $steps $service.Send } 'steps'
+}
+Assert ($service.Requests.Count -eq 0) 'fixed: a refused table sends nothing'
+$case = New-Case
+$case.Fixed = New-VLiteS8EvidenceFixedPublisher $case.Target @([ordered]@{ step = 'd9'; pool = 10 }) $case.Service.Send $case.Sleep
+$null = & $case.Fixed 'requests/v1/d9/9.json' $request 'application/json'
+Refuses { & $case.Fixed 'requests/v1/xfer/0.json' $request 'application/json' } 'name'
+Assert ((Get-Methods $case.Service) -ceq 'PUT,GET') 'fixed: the requests are exactly the table''s'
+# HW4-08: another request at the name stops the run, and nothing is overwritten; the same request returns its ETag.
+$case = New-FixedCase
+$prior = Add-Blob $case.Service 'requests/v1/d9/0.json' (ConvertTo-Bytes '{"n":0,"schema":"other"}') 'application/json'
+Refuses { & $case.Fixed 'requests/v1/d9/0.json' $request 'application/json' } 'conflict'
+$stored = $case.Service.Blobs[(Get-Url $case 'requests/v1/d9/0.json')]
+Assert ($stored.ETag -ceq $prior -and [Text.Encoding]::UTF8.GetString($stored.Bytes) -ceq '{"n":0,"schema":"other"}' -and $case.Service.Writes -eq 0 -and
+    (Get-Methods $case.Service) -ceq 'PUT,GET' -and $case.Service.Requests[0].Headers['If-None-Match'] -ceq '*') 'fixed: another request at the name was overwritten, or read other than once'
+$case = New-FixedCase
+$null = Add-Blob $case.Service 'requests/v1/d9/0.json' $request 'text/plain'
+Refuses { & $case.Fixed 'requests/v1/d9/0.json' $request 'application/json' } 'conflict'
+$case = New-FixedCase
+$same = Add-Blob $case.Service 'requests/v1/d9/0.json' $request 'application/json'
+Assert ((& $case.Fixed 'requests/v1/d9/0.json' $request 'application/json') -ceq $same -and $case.Service.Writes -eq 0) 'fixed: the same request does not return its ETag'
+# An unknown outcome is resolved by the same name's readback, then a second create-only PUT, as for an object.
+$case = New-FixedCase
+$case.Service.Faults.Add(@{ Method = 'PUT'; Throw = $true })
+$etag = & $case.Fixed 'requests/v1/suffix/2.json' $request 'application/json'
+Assert ($etag -ceq $case.Service.Blobs[(Get-Url $case 'requests/v1/suffix/2.json')].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET,PUT,GET' -and
+    ($case.Sleeps -join ',') -ceq '2') 'fixed: an unknown PUT is not resolved by its readback, then retried create-only'
+$fixedPuts = @($script:Services | ForEach-Object { $_.Requests } | Where-Object { $_.Method -ceq 'PUT' -and $_.Url.Contains('/requests/v1/') })
+Assert ($fixedPuts.Count -gt 0 -and @($fixedPuts | Where-Object { $_.Headers['If-None-Match'] -cne '*' }).Count -eq 0) 'fixed: a PUT without If-None-Match: *'
+
 # --- The live sender, offline: refusals before the token, then the HttpClient seam ----------------------------
 Assert (((Get-VLiteS8EvidenceTokenArguments) -join ' ') -ceq ("account get-access-token --subscription $script:VLiteS8Subscription " +
     '--resource https://storage.azure.com/ --query accessToken --output tsv --only-show-errors')) 'sender: the token request pins the S8 subscription and the storage resource'
