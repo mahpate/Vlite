@@ -1593,9 +1593,9 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 ///   and this fixture retained none.
 /// - S3's provenance derives the acceptance key, and this binding is
 ///   outside G's S8 domain. Its WP-B1 reader finds no seed authorization.
-///   Its prerequisite reader is under the compiled W1b, a draft, but for
-///   `s2-c`, this row's, S2's live member fact is read first, and it finds
-///   the successor pending.
+///   Its prerequisite reader is under the compiled W1b, but for `s2-c`,
+///   this row's, S2's live member fact is read first, and it finds the
+///   successor pending.
 /// - S7's reader reads the candidate's retained W2 result, and this
 ///   fixture retained none.
 /// - S2's `runtime` reads W7, and this fixture retained none. Its capacity
