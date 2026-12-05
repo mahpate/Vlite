@@ -28,8 +28,10 @@ use crate::server::{
 use serde_json::{Value, json};
 
 const TENANT: &str = "0123456789abcdef0123456789abcdef";
-const NOW: u64 = 1_700_000_000_123;
+pub(super) const NOW: u64 = 1_700_000_000_123;
 const ARCHIVE_TARGET: &[u8] = br#"{"account":"target","container":"data","prefix":"authority/"}"#;
+/// The evidence pair's prefix in [`World`]'s invocations.
+const EVIDENCE_PREFIX: &str = "c4/";
 
 fn store_scope(container: &str, prefix: &str) -> Value {
     json!({
@@ -49,7 +51,7 @@ fn scope(container: &str, prefix: &str) -> TrustedStoreScope {
 /// (`https://target.example/container` under `authority/`, whose record has
 /// the binding's installation, scope and lineage) and its operation
 /// records' root `ops/`. `edit` changes the JSON first.
-fn binding(edit: fn(&mut Value)) -> CampaignBinding {
+pub(super) fn binding(edit: impl FnOnce(&mut Value)) -> CampaignBinding {
     let mut binding = qualification::tests::candidate()["binding"].clone();
     binding["scope"]["tenant_id"] = TENANT.into();
     binding["scope"]["authority"] = store_scope("container", "authority/");
@@ -85,16 +87,18 @@ struct Connected {
 }
 
 /// A landed transfer, and the authority, archive and evidence stores an
-/// invocation connects beside its operation records.
-struct World {
+/// invocation connects beside its operation records. It is also P5's owner
+/// fixture (`dd009-e7-scope.md`, section 17): the live readers' tests reach
+/// it as `super::super::tests::World`.
+pub(super) struct World {
     lab: Landed,
-    authority: Arc<dyn ObjectStore>,
-    archive: Arc<dyn ObjectStore>,
-    evidence: Arc<dyn ObjectStore>,
+    pub(super) authority: Arc<dyn ObjectStore>,
+    pub(super) archive: Arc<dyn ObjectStore>,
+    pub(super) evidence: Arc<dyn ObjectStore>,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             lab: Landed::new(),
             authority: Arc::new(Memory::default()),
@@ -163,10 +167,39 @@ impl World {
                 self.evidence.clone(),
                 TrustedStoreScope {
                     container: "evidence".into(),
-                    prefix: "c4/".into(),
+                    prefix: EVIDENCE_PREFIX.into(),
                     ..binding.archive.clone()
                 },
             ),
+        }
+    }
+
+    /// P5's owner fixture: an invocation over this world for `binding`,
+    /// with each pair as [`Self::connected`] scopes it.
+    pub(super) fn invoked(&self, binding: CampaignBinding) -> Result<TrustedInvocation, ApiError> {
+        self.invocation(binding, |_, _| {})
+    }
+
+    /// P5's owner fixture: retains `bytes` create-only in this world's
+    /// evidence store at their content address, under the evidence prefix,
+    /// and returns their reference, with `media_type`.
+    pub(super) fn retain(&self, bytes: &[u8], media_type: &str) -> ArtifactRef {
+        let raw_sha256 = sha_hex(bytes);
+        let name = format!("objects/{raw_sha256}");
+        let retention_revision = self
+            .evidence
+            .put(
+                &format!("{EVIDENCE_PREFIX}{name}"),
+                bytes,
+                crate::server::cloud_backup::Cond::Create,
+            )
+            .unwrap();
+        ArtifactRef {
+            name,
+            raw_sha256,
+            byte_length: bytes.len() as u64,
+            media_type: media_type.into(),
+            retention_revision,
         }
     }
 
@@ -2996,7 +3029,7 @@ fn item8_b_refusals_are_pending_in_their_own_category() {
 #[test]
 fn p5_an_invocation_is_at_works_call_point_until_publication() {
     use super::super::d9_readers::capacity::CallPoint;
-    let invocation = World::new().invocation(binding(|_| {}), |_, _| {}).unwrap();
+    let invocation = World::new().invoked(binding(|_| {})).unwrap();
     assert_eq!(invocation.call_point(), CallPoint::Work);
     assert_eq!(invocation.retained_capacity(), None);
     let invocation = invocation.at_publication(artifact());
@@ -3016,17 +3049,14 @@ fn p5_an_invocation_is_at_works_call_point_until_publication() {
 /// the caller's bound. A raw job log of 1 MiB + 1, `text/plain`, reads at
 /// the log's 64 MiB, which G's `artifact()` and a 1 MiB read refuse before
 /// any read. No read is above the log's bound, and at G's 1 MiB the reader
-/// is `artifact()`.
+/// is `artifact()`. The reads go through P5's owner fixture.
 #[test]
 fn p5_g_reads_evidence_within_the_callers_bound() {
     const MIB: u64 = 1024 * 1024;
-    let live = Live::new();
-    let invocation = live.assemble().unwrap();
+    let world = World::new();
+    let invocation = world.invoked(binding(|_| {})).unwrap();
     let log = vec![b'x'; MIB as usize + 1];
-    let reference = ArtifactRef {
-        media_type: "text/plain".into(),
-        ..retain(&live, &log)
-    };
+    let reference = world.retain(&log, "text/plain");
     assert_eq!(invocation.read_evidence(&reference, 64 * MIB).unwrap(), log);
     const ADDRESS: &str = "reference is not a bounded content address";
     const ABOVE: &str = "is read above the raw job log's bound";
@@ -3051,7 +3081,7 @@ fn p5_g_reads_evidence_within_the_callers_bound() {
             error.message
         );
     }
-    let json = retain(&live, br#"{"retained":true}"#);
+    let json = world.retain(br#"{"retained":true}"#, "application/json");
     assert_eq!(
         invocation.read_evidence(&json, MIB).unwrap(),
         invocation.artifact(&json).unwrap()
