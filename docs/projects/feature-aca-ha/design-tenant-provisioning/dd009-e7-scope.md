@@ -1708,6 +1708,7 @@ Lane I's unit tests for L1, L4 and L5:
   - `EpochMembership` is unchanged: `Membership::open` does no I/O, so its `Invalid` is exact.
 
   The enrollment's two receipt cases are matched by message. **CR-D3-1**, to `reader_apply::enrollment`'s owner: give an unreadable claim or first-head receipt a 503, or a code of its own, so lane I can drop the message match.
+  **R-D3-1: CR-D3-1 is deferred past the campaign.** K's lane is closed, so the coordinator gave lane I both ends of CR-D3-1 (2026-12-05). `enrollment.rs` maps every error of each receipt read to one message: `map_err(|_| unproven("claim receipt unavailable"))` (line 127) and "first-head receipt unavailable" (line 170), so NotFound and a transient read look the same. Splitting them needs K's file and K's tests. Until then, lane I keeps the message match. It decides only a Pending's category, `Unreadable` rather than `Invalid`, and so its log level; custody holds either way. The cost is visibility: a receipt that is gone for good waits at debug, not warn.
 
 **D3 reds.**
 - L4: before the change, both plan-digest tests panicked on `Err(ApiError { status: 503, code: "suffix_evidence_pending", … })`, with "Missing: …/admission.json" and "Changed: the route plan is not fresh startup, admission and K3 evidence" (`d3-red-plandigest.txt`). D3-L4 restores that effect.
@@ -1822,7 +1823,6 @@ The evidence test is `p5_g_reads_evidence_within_the_callers_bound`, and the cal
 - `super::acceptor_policy()`.
 
 **Lane I's remaining P5 parts.**
-- `authorize`: P1's `authorize` over the compiled W1b and W1a, the candidate's retained copies of both (through `artifact()`), and W5's controls (`check_controls`, with P4's `revocation_marker`).
 - d9-accept's CLI arm (`admin.rs`), with the args W1a's `drv.requests` states; its production `D9Connection`, whose assembler calls `at_publication(candidate.capacity.file)`; the `vlite-server` help text; and amendment 2 to the section 1.8 addendum (the arm's stdout and exit contract).
 - W6 request mode for `transfer`, `work`, `transfer-stage` and the staged `work` (`--suffix-request`). `drv_request::STEPS` already lists `suffix`.
 
@@ -1834,3 +1834,41 @@ The evidence test is `p5_g_reads_evidence_within_the_callers_bound`, and the cal
   - That test then passed five runs out of five alone, and the full lib passed when re-run on its own.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+
+**`authorize`** (lane I; decision 41 section 1.5). `LiveBindings::authorize` is `TrustedInvocation::authorize_under(ACCEPTOR_POLICY, PRODUCER_POLICY, candidate, acceptor)`, over the W1b and W1a this binary was built with. `PRODUCER_POLICY`, the compiled `s8-producer-policy.json`, is new. In this order:
+1. It reads the candidate's retained W1b (`acceptor_policy`) and W1a (C4's `producer_policy_approval`) through `artifact()`. A refused read names the field, for example "could not be read: NotFound (the candidate's acceptor_policy)".
+2. P1's `authorize` checks the compiled bytes, the retained copies, the candidate and the acceptor.
+3. It reads W5's controls: P1's `check_controls` over the evidence pair's store and prefix and the invocation's binding, which reads the campaign-ended marker, then the revocation marker. G calls `authorize` before and after the qualification, so a marker created between the two calls refuses the second.
+
+The compiled W1b is a draft, so G refuses every candidate at `authorize` until the coordinator lands approved bytes. `authorize_under` takes the policies as arguments only so that tests can pass approved ones.
+
+- **One derivation of the revocation marker** (P4's integration note 1). P1's `check_not_revoked` now names its marker with P4's `provenance::revocation_marker`, and no longer derives the key's stem itself. Its refusals are unchanged: a name it cannot derive is still "acceptance key derivation failed". `controls.rs` drops its module-level `dead_code` allowance, because lane I now calls it. `authorize.rs` keeps its allowance until the CLI arm calls `acceptor_from_claims`.
+- **The item-8 table** (`item8_g_refuses_every_reader_without_an_authentic_input`) now gives each reader its own expected refusal. A row for an owner's stub keeps "no authentic", and `authorize`'s row is the unretained W1b, named by its field. When an owner's file lands, lane I sets that owner's rows in the same push. S3's three come first (S3 sends their texts), then S2's three and the pool's one.
+- **W6's marker wording.** `drv_request::consume`'s two 503 `drv_request_unavailable` messages said "do not retry". The CI child asked whether that meant "stop the step". It means never reuse the n, because an unconfirmed create may already have spent it. Both now say "never reuse this n: a retry takes the step's next n", the d9-accept contract's retry rule. The code is unchanged, and no test pins the text.
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::p5_authorize_checks_both_retained_policies_and_w5s_markers` | Under an approved W1b (P1's fixture) and the compiled W1a, over an `s8_domain` binding: the candidate's retained copies pass. A policy retained at the other's reference refuses with P1's "retained acceptor/producer policy differs from compiled bytes". An unretained one refuses "could not be read: NotFound", naming its field. A campaign-ended or revocation marker refuses ("campaign ended", "acceptance revoked"), and once it is deleted, the next call passes |
+| `trusted_invocation::tests::p5_authorize_is_under_the_compiled_draft_policy` | The trait refuses "acceptor policy is a draft", even for a candidate that retained an approved copy. **Tripwire:** landing an approved W1b updates this pin, as it does P1's `committed_draft_refuses_before_other_checks` |
+| `trusted_invocation::tests::item8_g_refuses_every_reader_without_an_authentic_input` (restructured) | Every reader refuses 409 `qualification_missing` with its own refusal. `authorize`'s row is "could not be read: NotFound (the candidate's acceptor_policy)" |
+
+**Red.** Both `authorize` tests were written first, against a stub `authorize_under` that refused as the skeleton did. Both failed (`p5-red-authorize.txt`): the first on its first call, with the stub's "no authentic committed acceptor policy …", and the second on its "acceptor policy is a draft" assertion. AU-R restores the stub.
+
+**Mutants** (`mutations-auth.ps1` over `mutate2.ps1`, in the S5 session files; results in `auth-mutants.txt`). Each is one exact, unique replacement, restored and hash-checked after its run, on `c26efca9` plus this change. The selectors are `server::tenant_provisioning::trusted_invocation`, `server::tenant_provisioning::d9_readers` and `server::tenant_provisioning::d9_accept`, with a baseline of 152 passed, 0 failed. All twelve are killed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| AU-R | The trait's `authorize` is the stub again (R) | the item-8 table and the draft test |
+| AU-1 | The retained W1b is read from C4's producer field | the policies test |
+| AU-2 | The retained W1a is read from the `acceptor_policy` field | the policies test |
+| AU-3b | P1's refusal is ignored (`.ok()`). AU-3's `.or(Ok(()))` did not compile, because P1 returns the parsed policy | the policies test and the draft test |
+| AU-4 | W5's controls are not read | the policies test |
+| AU-5 | The trait swaps the compiled W1b and W1a | the draft test |
+| AU-6 | The trait authorizes under the candidate's own retained W1b, not the compiled bytes | the item-8 table and the draft test |
+| AU-7 | A refused read no longer names the candidate's field | the item-8 table and the policies test |
+| AU-8 | The campaign-ended marker is not read | P1's `absent_markers_pass_in_order_with_exact_names_and_bounds` and `marker_presence_and_all_non_not_found_errors_refuse`, and the policies test |
+| AU-9 | The revocation marker is not read | the same three |
+| AU-10 | P4's `REVOKED_PREFIX` names another prefix | P1's `absent_markers_pass_in_order_with_exact_names_and_bounds`, `revocation_only_reader_also_fails_closed` and `marker_presence_and_all_non_not_found_errors_refuse`, and P4's four provenance tests: one derivation, which both see |
+| AU-11 | A marker name that cannot be derived is read as absent | P1's `invalid_prefix_or_binding_refuses_without_effects` |
+
+The policies test is `p5_authorize_checks_both_retained_policies_and_w5s_markers`, the draft test is `p5_authorize_is_under_the_compiled_draft_policy`, and the item-8 table is `item8_g_refuses_every_reader_without_an_authentic_input`.
