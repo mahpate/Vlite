@@ -21,6 +21,10 @@ function Refuses([scriptblock]$Action, [string]$Pattern) {
     Assert ($message -match $Pattern) "Expected $Pattern, got '$message'"
 }
 function Copy-Doc($Value) { ConvertFrom-VLiteS8Json ($Value | ConvertTo-Json -Depth 50) }
+# The s8-inputs admit a createdAt at most an hour old, by the real clock, and on a loaded host this suite runs longer
+# than that. A section that runs a freshness-checked mode (ValidateInputs, Plan, Run or phase 2) well after the suite's
+# start takes a copy with a fresh createdAt, before anything derives a plan or its hash from it.
+function Copy-FreshManifest($Value) { $copy = Copy-Doc $Value; $copy.createdAt = [DateTimeOffset]::UtcNow.ToString('o'); $copy }
 $goldenBytes = [IO.File]::ReadAllBytes((Join-Path $script:VLiteS8Repo 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-image-receipt-vectors/receipt-v3.json'))
 $golden = ConvertFrom-VLiteS8Json ([Text.Encoding]::ASCII.GetString($goldenBytes))
 $goldenPlan = @{ runId = $golden.runId; planSha256 = $golden.phase1PlanSha256; image = $golden }
@@ -2951,7 +2955,7 @@ try {
     $e2FirstWrite = [array]::IndexOf(@($e2Arm.Requests), $e2Writes[0])
     Assert (@($e2Arm.Requests | Select-Object -First $e2FirstWrite | Where-Object { $_.path -clike '*/resources?*' }).Count -ge 1) 'The baseline was not read before the registry create'
     Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 4) 'Phase 1 ran another az command'
-    $e2Manifest = Copy-Doc $manifest
+    $e2Manifest = Copy-FreshManifest $manifest
     $e2Manifest.image.receipt = @{ path = 'e2-receipt.json'; sha256 = $e2.receiptSha256 }
     $e2Manifest.image.reference = $e2.reference
     foreach ($role in 'w0', 'gw', 'drv') {
@@ -3234,7 +3238,7 @@ try {
         "GET $($originals[3].id)?api-version=2024-05-01 projection", "GET $($originals[4].id)?api-version=2024-05-01 projection",
         "GET $($originals[5].id)?api-version=2024-05-01 projection", "GET $($originals[6].id)?api-version=2023-09-01 projection") -join "`n")) "The planned inventory differs:`n$($e3Inventory -join "`n")"
     # Phase 2 from the receipt: Plan lists it before anything runs, then it runs and is cleaned up.
-    $e3Manifest = Copy-Doc $manifest
+    $e3Manifest = Copy-FreshManifest $manifest
     $e3Manifest.image.receipt = @{ path = 'e3-receipt.json'; sha256 = $e3One.receiptSha256 }
     $e3Manifest.image.reference = $e3One.reference
     foreach ($role in 'w0', 'gw', 'drv') {
@@ -4873,7 +4877,7 @@ try {
     $f2gLong = "driver step 'publish89' makes the job name 'vha-s8-$runId-drv-publish89' \(33 characters\), which doesn't fit the Container Apps job grammar \(2-32 characters, starting with a letter and ending alphanumeric\); a name is never truncated or hashed"
     $script:VLiteS8DriverSteps = @(@{ step = 'publish89'; args = @('control-state', 'publish'); values = @{} })
     foreach ($mode in 'ValidateInputs', 'Plan') {
-        $refused = Invoke-VLiteS8Qualification $mode $manifest $scratch $local { throw 'offline modes never call Azure' }
+        $refused = Invoke-VLiteS8Qualification $mode (Copy-FreshManifest $manifest) $scratch $local { throw 'offline modes never call Azure' }
         Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $f2gLong -and -not $refused.Contains('plan') -and
             -not $refused.Contains('commands')) "$mode admitted a step whose job name doesn't fit: $($refused.reasons -join '; ')"
     }
@@ -5393,6 +5397,9 @@ try {
         Refuses { Test-VLiteS8EnvironmentCapacity $f2gPlan $f2gCap.Transport } $case[1]
         Assert (@($f2gCap.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The capacity check wrote'
     }
+    # Every phase 2 below refuses before its ledger, so none depends on the E3 plan's hash, and each takes the E3
+    # manifest with a fresh createdAt (Copy-FreshManifest).
+    $e3Manifest = Copy-FreshManifest $e3Manifest
     # Phase 2 reads the quota right after its start check and refuses before any write or ledger.
     $f2gPhase = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
     $f2gImport = $e3TwoPlan.plan.imports[$registryId]

@@ -54,7 +54,11 @@ A script name that is only assigned or compared is admitted. The closure is stat
 
   Run `pwsh -File deploy/azure-container-apps/ha/s8-producer-policy.test.ps1 -WritePolicy`. The suite also pins the exact closure list, so adding a module to the harness is deliberate. CI runs the suite under pwsh and Windows PowerShell 5.1.
 - **In the product.** `vlite-server` compiles the file in with `include_bytes!` and never parses it: D9 requires `candidate.c4.producer_policy_approval`'s retained bytes to equal the compiled bytes exactly (decision 41, section 1.5).
-- **At run time.** With the h-wiring (B-HW, not yet on HA), `Test-VLiteS8Inputs` reads a `producerPolicyApproval` document from git at its landed commit and checks its pinned SHA-256 (h-wiring D4). It then calls `Assert-VLiteS8ProducerPolicy`, which regenerates the policy from the running checkout, already required clean at `candidateSha`, and requires the approved bytes exactly. So ValidateInputs, phase 2 and `-Mode Run` all refuse a stale approval before anything else. The refusal names what differs, the producer's scripts first: a script it loads but the policy doesn't name, a script the policy names but it doesn't load, or a changed blob.
+- **At run time.** With the h-wiring, `Test-VLiteS8Inputs` reads a `producerPolicyApproval` document from git at its landed commit and checks its pinned SHA-256 (h-wiring D4), and phase 2 refuses at its start check without one, unless `-AllowNoProducerPolicy` (a rehearsal). Two pieces are B-POLICY's integration, not done yet:
+  - the approval's pinned path is still the h-wiring's `docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy.json` (`$script:VLiteS8ProducerPolicyPath`), not this file's product path;
+  - the harness neither loads `s8-producer-policy.ps1` nor calls `Assert-VLiteS8ProducerPolicy`.
+
+  Once integrated, `Test-VLiteS8Inputs` calls it after the hash check. It regenerates the policy from the running checkout, already required clean at `candidateSha`, and requires the approved bytes exactly. So ValidateInputs, phase 2 and `-Mode Run` all refuse a stale approval before anything else. The refusal names what differs, the producer's scripts first: a script it loads but the policy doesn't name, a script the policy names but it doesn't load, or a changed blob.
 
 ## Not in it
 
