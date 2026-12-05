@@ -1774,6 +1774,58 @@ mod tests {
         }
     }
 
+    /// The coordinator's ruling on decision 3 (review 69104bc4 F4, carried to
+    /// the shared CAS): an unknown CAS outcome is settled only by its own
+    /// record read back. Read back as any other record, it is
+    /// `transfer_unresolved`, never `authority_cas: Lost`. Unchanged, the
+    /// request may yet land; changed, its own write may have applied first
+    /// and been overwritten. The cases: sent and not applied (unchanged);
+    /// applied, then a rival's transfer before the readback (overwritten);
+    /// not applied, while a rival's barrier rewrote the expected record
+    /// (rewritten). One write each, never retried.
+    #[test]
+    fn authority_prepare_transfer_settles_an_unknown_cas_only_on_its_own_record() {
+        let mut outcomes = Vec::new();
+        for (case, fault) in [
+            ("unchanged", Fault::Before),
+            ("overwritten", Fault::After),
+            ("rewritten", Fault::Before),
+        ] {
+            let seeding = Seeding::new();
+            seeding.run(&seeding.args()).unwrap();
+            let (epoch, revision, etag) = Seeding::expected(&seeding.show());
+            seeding.meta.fault(Op::Put, KEY, fault, 0, 1);
+            let rival = seeding.authority();
+            // After the observation (0) and the CAS (1), before its readback.
+            match case {
+                "overwritten" => seeding.meta.hook_nth(2, move || {
+                    let current = rival.read().unwrap();
+                    rival
+                        .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                        .unwrap();
+                }),
+                "rewritten" => seeding.meta.hook_nth(2, move || {
+                    rival.barrier().unwrap().unwrap();
+                }),
+                _ => {}
+            }
+            let (result, puts) = seeding.prepare_transfer((&epoch, &revision, &etag));
+            let error = result.unwrap_err();
+            let code = error.split("; ").next().unwrap_or_default().to_owned();
+            let after = seeding.authority().read().unwrap();
+            outcomes.push((case, code, puts, after.record.epoch, after.etag == etag));
+        }
+        let unresolved = "transfer_unresolved: the CAS outcome is unknown and it is never retried";
+        assert_eq!(
+            outcomes,
+            [
+                ("unchanged", unresolved.to_owned(), 1, 1, true),
+                ("overwritten", unresolved.to_owned(), 1, 3, false),
+                ("rewritten", unresolved.to_owned(), 1, 1, false),
+            ]
+        );
+    }
+
     /// `authority prepare-transfer`'s arguments are checked before the target
     /// is read: each of its four required flags; an epoch that is not a
     /// positive decimal integer; a revision that is not 32 lowercase hex; an
