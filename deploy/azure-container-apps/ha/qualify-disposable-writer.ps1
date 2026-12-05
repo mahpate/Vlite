@@ -25,7 +25,7 @@ Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
 run-actor check, the LA preflight and the creates (section 8: drv's job first, then its one
 capacity probe execution and w0's capacity file, and only then w0 and gw), then (h-wiring) the
-evidence container's readiness, the seed, binding and control steps (N5) and the checkpoint, then
+evidence container's readiness, the seed, binding, control and report steps (N5; batch 73) and the checkpoint, then
 (C3) the platform check and, with the producer policy approval, the foundation packet
 (s8-foundation.ps1), where it stops. A caller's -StepGate runs before each of its steps (ruling 12).
 
@@ -1736,17 +1736,26 @@ $script:VLiteS8BindingPending = 'the binding step''s four marker lines were not 
 # generation 1 succeeded (control_state::Objects::create), and its one JSON line carries no marker, so, as for the seed,
 # its Succeeded execution is the result and its output is never read.
 $script:VLiteS8ControlStop = 'the control step''s execution did not end Succeeded: control-state publish did not create generation 1 of the run''s control state, and its output is never read (N5); phase 2 stops before the checkpoint'
+# Batch 73 (S5's amendment A, 2026-12-05): transfer-report's first stdout line, "<marker> <JCS>" in d9-accept's grammar,
+# is the source of xfer's transfer request. The verb exits 0 exactly when the line's code is null, and a refusal (exit 1)
+# is never read. The line is read through the marker channel and checked against the run before it is kept, by
+# ConvertFrom-VLiteS8TransferReport in s8-checkpoint.ps1: the check reads the binding scope's lineage, so it belongs to
+# a module that runs after the seed step (decision 35(h) ruling 3).
+$script:VLiteS8ReportMarker = 'vlite.dd009-transfer-report/1'
+$script:VLiteS8ReportStop = 'the report step''s execution did not end Succeeded: transfer-report refused or failed, and its output is never read (S5 amendment A); phase 2 stops before the checkpoint'
+$script:VLiteS8ReportPending = 'the report step''s marker line was not in the workspace within the read''s bound; phase 2 stops before the checkpoint'
 # campaign-binding's four marker lines, in order (item 0 amendments 2 and 3).
 $script:VLiteS8BindingMarkers = @('vlite.dd009-product-binding/1', 'vlite.dd009-seed-authorization/1', 'vlite.dd009-seed-intent/1', 'vlite.dd009-seed-receipt/1')
 # The driver steps phase 2 runs before the checkpoint, in order (decision 35(h) ruling 3; N5 ruling (a): the control
-# step after the binding, before the request steps' jobs).
-$script:VLiteS8PhaseTwoSteps = @('seed', 'binding', 'control')
+# step after the binding, before the request steps' jobs; batch 73: the report step after the control step).
+$script:VLiteS8PhaseTwoSteps = @('seed', 'binding', 'control', 'report')
 # Rehearsal ruling 12: the steps before which phase 2 runs a caller's -StepGate, in order. Each starts new Azure work:
 # the start check, the preflight, the quota read, the creates, drv's job, its capacity probe's start, w0 and gw, the
-# evidence readiness, the seed (before drv's grants' floor, and again at its start, after that wait), the binding and
-# control steps, the request jobs, the checkpoint and, with the approval, the foundation packet (pre-go lane 1, F6).
+# evidence readiness, the seed (before drv's grants' floor, and again at its start, after that wait), the binding,
+# control and report steps, the request jobs, the checkpoint and, with the approval, the foundation packet (pre-go lane
+# 1, F6).
 $script:VLiteS8PhaseTwoGates = @('start', 'preflight', 'capacity', 'provision', 'apps', 'probe', 'w0', 'gw', 'evidence', 'seed', 'seed-start',
-    'binding', 'control', 'requestJobs', 'checkpoint', 'foundation')
+    'binding', 'control', 'report', 'requestJobs', 'checkpoint', 'foundation')
 
 function Invoke-VLiteS8StepGate([scriptblock]$Gate, [string]$Step) {
     # A gate's throw stops phase 2 before the step; its output is ignored.
@@ -2004,6 +2013,19 @@ function New-VLiteS8BindingReader($Channel, [string]$JobName, [DateTime]$NotBefo
     }.GetNewClosure()
 }
 
+function New-VLiteS8ReportReader($Channel, [string]$JobName, [DateTime]$NotBeforeUtc, $Retention) {
+    # The report step's ReadOutput (batch 73): after its execution Succeeded, its one marker line through the log channel,
+    # with the query and its deciding response retained. An execution that did not succeed has nothing to read.
+    # The closure carries the function it calls, since it may run where this file's functions are out of scope.
+    $read = ${function:Read-VLiteS8StepOutput}
+    $markers = @($script:VLiteS8ReportMarker)
+    return {
+        param($Result)
+        if ($Result.status -cne 'Succeeded') { return $null }
+        & $read $Channel $JobName $Result.execution $markers $NotBeforeUtc $Retention
+    }.GetNewClosure()
+}
+
 function Invoke-VLiteS8PhaseTwo {
     # Phase 2 up to the checkpoint, offline-testable: the transport, the keygen runner, the run-actor probe, the log and
     # evidence senders and the clock are injected, and the CLI refuses Run until the coordinator's go. It validates
@@ -2019,8 +2041,9 @@ function Invoke-VLiteS8PhaseTwo {
     # grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
     # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
     # product half. Then (N5) the control step publishes generation 1 of the run's control state; it must end
-    # Succeeded, and its output is never read. Then (decision 41) every request step's job, one per planned (step, n),
-    # is created. Then (step 7)
+    # Succeeded, and its output is never read. Then (batch 73) the report step's transfer-report line is read through
+    # the log channel, checked as the run's bootstrap report and retained as transferReport. Then (decision 41) every
+    # request step's job, one per planned (step, n), is created. Then (step 7)
     # the checkpoint retains the foundation's inputs (D4, D6) and both plans' bytes (C3, foundation ruling (ii)). Then
     # the platform (ruling (i)): the admitted capacity file's, never an overlay, which a rehearsal checks too before it
     # stops with D4's message. A run with the approval then takes the foundation packet over ReadRaw (s8-foundation.ps1)
@@ -2136,6 +2159,19 @@ function Invoke-VLiteS8PhaseTwo {
     Invoke-VLiteS8StepGate $StepGate 'control'
     $Result.control = Invoke-VLiteS8DriverStep $plan $ledger 'control' ([ordered]@{ object = $bindingValues.object }) $material $Transport $persist
     if ($Result.control.status -cne 'Succeeded') { throw $script:VLiteS8ControlStop }
+    # Batch 73 (S5's amendment A): transfer-report over the same control object, after the control step's generation 1
+    # and before any request step's job. It reads the target's authority record and that control state and writes
+    # neither, so its report stays exact through d9-accept, the only step before xfer, which writes neither either. Its
+    # one marker line is read from just before its start, checked as this run's bootstrap report, then retained
+    # create-only as transferReport, xfer's transfer-request source.
+    Invoke-VLiteS8StepGate $StepGate 'report'
+    $reportReader = New-VLiteS8ReportReader $channel (Get-VLiteS8StepJobName $plan.runId 'report') (& $Clock) $retention
+    $Result.report = Invoke-VLiteS8DriverStep $plan $ledger 'report' $bindingValues $material $Transport $persist -ReadOutput $reportReader
+    if ($Result.report.status -cne 'Succeeded') { throw $script:VLiteS8ReportStop }
+    if ($Result.report.output.status -cne 'Found') { throw $script:VLiteS8ReportPending }
+    $reportLine = [string]$Result.report.output.lines[$script:VLiteS8ReportMarker]
+    $null = ConvertFrom-VLiteS8TransferReport $reportLine $Result.product $plan $Inputs.identity
+    $Result.transferReport = New-VLiteS8C4Artifact ([Text.UTF8Encoding]::new($false, $true).GetBytes($reportLine)) 'text/plain' $retention
     # Decision 41 (W6): the jobs of every drv step after the checkpoint, one per planned (step, n), each created now
     # through the ledgered create path, since the foundation fixes the admitted job set at the checkpoint.
     Invoke-VLiteS8StepGate $StepGate 'requestJobs'
