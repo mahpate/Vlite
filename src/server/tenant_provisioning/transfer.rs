@@ -862,13 +862,27 @@ fn stage_unreadable() -> ApiError {
     )
 }
 
+/// 422: the operation is not a transfer, so it has no suffix stage.
+pub(super) fn not_a_transfer() -> ApiError {
+    ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "not_a_transfer",
+        "the operation is not a transfer, so it has no suffix to stage",
+    )
+}
+
 /// DD-009 E7 (item 0 amendment 3 P3): the suffix-live stage of the
 /// transfer `intent`, read-only, in this order:
-/// - T landed and sealed (the [`landed`] read), in a transfer that does
-///   not end at T ([`ends_at_t`]);
+/// - a transfer (else 422 `not_a_transfer`) that has not ended (else 409
+///   `operation_terminal`);
+/// - T landed and sealed (the [`landed`] read; else 409
+///   `transfer_not_landed`), in a transfer that does not end at T
+///   ([`ends_at_t`]);
 /// - the reservation T ran under (`resolve_suffix_reservation`);
 /// - its retained claim's exact bytes and ETag, read through the operation
-///   records' store, which holds the phase-two journal ([`journal`]);
+///   records' store, which holds the phase-two journal ([`journal`]): 409
+///   `transfer_refused` if it vanished, 503 `transfer_indeterminate` if it
+///   cannot be read now;
 /// - the reservation resolved again, so the bytes are of a claim that
 ///   still names it;
 /// - the predecessor's fence plus one, which the next suffix claim takes.
@@ -881,7 +895,12 @@ pub(super) fn suffix_stage(
     intent: &Intent,
 ) -> Result<SuffixStage, ApiError> {
     use crate::server::failover::operations::phase_two::reservation_context::resolve_suffix_reservation;
-    let (target, _) = transfer_of(intent)?;
+    let Payload::Transfer { target, .. } = &intent.payload else {
+        return Err(not_a_transfer());
+    };
+    if ops.terminal(&intent.operation_id)?.is_some() {
+        return Err(super::ended());
+    }
     authority.names(target)?;
     let landed = landed(ops, intent)?.ok_or_else(not_landed)?;
     if ends_at_t(objects, intent, &landed)? {
