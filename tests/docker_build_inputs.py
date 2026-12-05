@@ -82,9 +82,21 @@ class DockerInputs(unittest.TestCase):
                     needed == rule or (rule.endswith("/**") and needed.startswith(rule[:-2])) for rule in allowed))
 
     def test_test_stage_copies_every_embedded_file(self):
-        # include_bytes! and include_str! read their files at compile time, so the source and test stages must copy every one.
-        stages = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\r\n", "\n").split("FROM source AS build\n")[0]
-        copied = [match.group(1) for line in stages.splitlines() if (match := re.fullmatch(r"COPY (\S+) \./\1", line.strip()))]
+        # include_bytes! and include_str! read their files at compile time, so every stage that compiles the tests must
+        # copy every one: the test stage, and the build stage that the default api/runtime targets reach, whose
+        # VLITE_IMAGE_TESTS=1 default runs cargo test (the DD-009 S8 image build uses that default).
+        text = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\r\n", "\n")
+        source, rest = text.split("FROM source AS test\n")
+        test, rest = rest.split("FROM source AS build\n")
+        build = rest.split("\nFROM ")[0]
+        self.assertIn('ARG VLITE_IMAGE_TESTS=1\n', build)
+        self.assertIn("cargo test --locked --workspace --all-targets --all-features", build)
+        for stage, lines in (("test", source + test), ("build", source + build)):
+            copied = [match.group(1) for line in lines.splitlines() if (match := re.fullmatch(r"COPY (\S+) \./\1", line.strip()))]
+            with self.subTest(stage=stage):
+                self.check_embedded_files_copied(copied)
+
+    def check_embedded_files_copied(self, copied):
         allowed = [rule[1:] for rule in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines() if rule.startswith("!")]
         embedded = set()
         for directory in ("src", "tests", "crates"):
@@ -99,6 +111,7 @@ class DockerInputs(unittest.TestCase):
                 self.assertTrue(any(needed == source or needed.startswith(source + "/") for source in copied))
                 self.assertTrue(any(
                     needed == rule or (rule.endswith("/**") and needed.startswith(rule[:-2])) for rule in allowed))
+
     def test_release_images_build_only_the_shipped_binaries(self):
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("ARG VLITE_IMAGE_BINS=all\n", dockerfile.replace("\r\n", "\n"))

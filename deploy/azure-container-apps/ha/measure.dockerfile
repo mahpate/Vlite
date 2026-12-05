@@ -22,6 +22,8 @@ COPY deploy/azure-container-apps/ha/meas006-collect.sh ./deploy/azure-container-
 COPY deploy/azure-container-apps/ha/meas006-collect.sh /usr/local/bin/meas006-collect.sh
 COPY bindings/c ./bindings/c
 COPY crates ./crates
+COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors
+COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt
 ARG VLITE_RESOURCE_SOURCE_REVISION
 ARG VLITE_RESOURCE_SOURCE_DIRTY_PATHS=""
 ENV VLITE_RESOURCE_SOURCE_REVISION=${VLITE_RESOURCE_SOURCE_REVISION} \
