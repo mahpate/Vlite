@@ -1673,9 +1673,10 @@ async function tenantDeploymentWriteTests() {
   // The transfer and lifecycle codes (DD-009 decision 23(a)) come only from the command line's transfer verbs: no route accepts a
   // transfer. The cancel route refuses one with transfer_cli_only before anything is recorded, so that code is explained.
   // suffix_headless and transfer_not_landed (DD-009 E7 amendment 3 P3) come only from the command line's transfer-stage verb.
+  // not_a_transfer (DD-009 E7, the transfer-stage review) comes only from the command line's transfer-stage verb and staged work run.
   const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "authority_identity_mismatch",
     "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "lifecycle_cancellation_requested", "lifecycle_guard_held",
-    "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "operation_suffix_only",
+    "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "not_a_transfer", "operation_suffix_only",
     "projection_freshness_unproven", "qualification_missing", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch", "suffix_headless",
     "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_not_landed", "transfer_refused",
     "transfer_target_not_managed"]);
