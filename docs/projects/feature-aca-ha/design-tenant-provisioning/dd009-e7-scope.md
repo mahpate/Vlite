@@ -1850,7 +1850,7 @@ The compiled W1b is a draft, so G refuses every candidate at `authorize` until t
 | Test | Pins |
 |---|---|
 | `trusted_invocation::tests::p5_authorize_checks_both_retained_policies_and_w5s_markers` | Under an approved W1b (P1's fixture) and the compiled W1a, over an `s8_domain` binding: the candidate's retained copies pass. A policy retained at the other's reference refuses with P1's "retained acceptor/producer policy differs from compiled bytes". An unretained one refuses "could not be read: NotFound", naming its field. A campaign-ended or revocation marker refuses ("campaign ended", "acceptance revoked"), and once it is deleted, the next call passes |
-| `trusted_invocation::tests::p5_authorize_is_under_the_compiled_draft_policy` | The trait refuses "acceptor policy is a draft", even for a candidate that retained an approved copy. **Tripwire:** landing an approved W1b updates this pin, as it does P1's `committed_draft_refuses_before_other_checks` |
+| `trusted_invocation::tests::p5_authorize_is_under_the_compiled_draft_policy` | The trait is under the compiled W1b, never the candidate's copy. The candidate passes `authorize_under` with the approved copy it retained, yet the trait refuses it: "acceptor policy is a draft" while the compiled W1b is a draft, and "retained acceptor policy differs from compiled bytes" once it is approved. An explicit draft refuses at the draft check under either status. **Tripwire:** a trait that authorized under the candidate's retained copy (AU-6) fails under either status. Status-aware since the W1b approval repairs (below); until then it pinned the draft refusal alone, and approving W1b would have broken it |
 | `trusted_invocation::tests::item8_g_refuses_every_reader_without_an_authentic_input` (restructured) | Every reader refuses 409 `qualification_missing` with its own refusal. `authorize`'s row is "could not be read: NotFound (the candidate's acceptor_policy)" |
 
 **Red.** Both `authorize` tests were written first, against a stub `authorize_under` that refused as the skeleton did. Both failed (`p5-red-authorize.txt`): the first on its first call, with the stub's "no authentic committed acceptor policy …", and the second on its "acceptor policy is a draft" assertion. AU-R restores the stub.
@@ -1872,7 +1872,7 @@ The compiled W1b is a draft, so G refuses every candidate at `authorize` until t
 | AU-10 | P4's `REVOKED_PREFIX` names another prefix | P1's `absent_markers_pass_in_order_with_exact_names_and_bounds`, `revocation_only_reader_also_fails_closed` and `marker_presence_and_all_non_not_found_errors_refuse`, and P4's four provenance tests: one derivation, which both see |
 | AU-11 | A marker name that cannot be derived is read as absent | P1's `invalid_prefix_or_binding_refuses_without_effects` |
 
-The policies test is `p5_authorize_checks_both_retained_policies_and_w5s_markers`, the draft test is `p5_authorize_is_under_the_compiled_draft_policy`, and the item-8 table is `item8_g_refuses_every_reader_without_an_authentic_input`.
+The policies test is `p5_authorize_checks_both_retained_policies_and_w5s_markers`, the draft test is `p5_authorize_is_under_the_compiled_draft_policy`, and the item-8 table is `item8_g_refuses_every_reader_without_an_authentic_input`. These kills are historical: they are of the draft test's draft-only form, at `c26efca9`. Its status-aware form's are in the W1b approval repairs (below).
 
 **`authorize` validation**, of `cf3de199` (HA `0540140b` plus this change):
 - `cargo fmt --all -- --check`: clean;
@@ -2108,18 +2108,18 @@ The tests are named by their middle words. The qualify test is `w6::w6_a_suffix_
 
 **`s2-c`'s live member fact** (lane I; decision 41 section 1.6). G's `verify_prerequisite` of `s2-c` now reads S2's live member fact (`live_s2::s2c_live_fact`) first, then S3's P4 check of the retained evidence, which every kind still gets:
 - In mode (b), `s2-c` refuses unless the claimed successor is a disposable-v1 writer of the admitted file running the binding's executable. Mode (a) has no live fact, and neither have `s3-b2` and `cr-s4-1`. The match over `PrerequisiteKind` is exhaustive, so a new kind must decide.
-- **Why the fact comes first** (an agent decision; section 1.6 orders neither). Both are reads, and G refuses on either. With the fact first, the whole composition shows through the production trait even under the compiled draft W1b, which P4 refuses:
+- **Why the fact comes first** (an agent decision; section 1.6 orders neither). Both are reads, and G refuses on either. With the fact first, the whole composition shows through the production trait under either compiled W1b:
   - the fact's refusal;
   - the fact passing, then P4's refusal;
   - the other kinds reaching P4 directly.
 
-  With P4 first, nothing past P4 could be observed until W1b is approved, so the composition would need a seam.
+  With P4 first, nothing past P4 could be observed while W1b is a draft, so the composition would need a seam. P4's refusal follows the compiled W1b. A draft refuses at its status. An approved one refuses evidence that names a semantic digest, before it reads anything (the W1b approval repairs, below).
 - **The item-8 table.** Its `verify_prerequisite` row is `s2-c`'s, so it now refuses with S2's pending successor ("D9 successor: writer epoch 1 has no claim yet (pending)"), not P4's draft.
 - **S2's fixture.** S2's owner fixture (`live_s2::tests::S2`, with `bound`, `OTHER` and `CLAIMED`) is visible within `trusted_invocation`, test-only, so lane I's test reuses S2's claimed successor. `s2c_live_fact` loses its `dead_code` allowance.
 
 | Test | Pins |
 |---|---|
-| `trusted_invocation::tests::p5_s2c_reads_s2s_live_fact_then_p4s_check` | Over S2's fixture, through the trait. A claimed successor running another executable refuses `s2-c` with S2's fact ("s2-c: the claimed successor is not a disposable-v1 writer of the admitted file and the binding's binary"), and refuses `s3-b2` and `cr-s4-1` with P4's draft refusal. A claimed successor running the binding's executable, and mode (a) at publication, reach P4's draft refusal for `s2-c` |
+| `trusted_invocation::tests::p5_s2c_reads_s2s_live_fact_then_p4s_check` | Over S2's fixture, through the trait. A claimed successor running another executable refuses `s2-c` with S2's fact ("s2-c: the claimed successor is not a disposable-v1 writer of the admitted file and the binding's binary"), and refuses `s3-b2` and `cr-s4-1` with P4's refusal. A claimed successor running the binding's executable, and mode (a) at publication, reach P4's refusal for `s2-c`. P4's refusal is the compiled W1b's: the draft's "D9 prerequisite acceptor policy is not approved", or, once approved, "D9 prerequisite evidence carries a semantic digest nothing verifies", since each prerequisite here names one (status-aware since the W1b approval repairs, below) |
 | `trusted_invocation::tests::item8_g_refuses_every_reader_without_an_authentic_input` (one row) | `verify_prerequisite`'s row (`s2-c`) refuses with S2's pending successor |
 
 **Red.** Before the composition, the new test failed on its first assertion (`s2c-red.txt`). `s2-c`, over the claimed successor running another executable, refused with P4's "D9 prerequisite acceptor policy is not approved", not S2's fact. S2C-R restores that behaviour.
@@ -2134,6 +2134,8 @@ The tests are named by their middle words. The qualify test is `w6::w6_a_suffix_
 | S2C-M3 | The live fact's refusal is ignored | the `s2-c` test and the item-8 table |
 | S2C-M4 | `s2-c` skips P4's check once its live fact passes | the `s2-c` test |
 | S2C-M5 | `s3-b2` reads the live fact, not `s2-c` | the `s2-c` test, the item-8 table, and S3's test |
+
+These kills are of the `s2-c` test's draft-only form. Its status-aware form's are in the W1b approval repairs (below).
 
 **FU-D3-1: D3-M9 is killed** (lane I, over S2's `World::rewritten()` from `369579dd`). D3-M9 (section 16: K's enrollment check is given no lifecycle record) survived D3, because in S2's world the successor's attempt is T's record by construction.
 - **The world.** In `World::rewritten()`, the successor started over E+1's record as rewritten after T: T's epoch, writer state and base, but another revision. Its strict enrollment verifies unbound to a lifecycle, and refuses at T's record (S2's `the_rewritten_successor_enrolls_only_unbound_to_t`).
@@ -2215,3 +2217,79 @@ Both are killed by the routing test alone (121 passed, 1 failed each), so the su
 - `s8-scenarios.test.ps1`: 649 checks passed on pwsh 7 and on Windows PowerShell 5.1. Without the re-derived guard it fails "The work verb no longer runs work: re-derive S8-09-set-readers".
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
 - `qualify-disposable-writer.test.ps1` (pwsh): 3731 checks passed. Amendment A keeps every `admin.rs` line it pins.
+
+**W1b approval repairs** (the coordinator's items from the pool's approval-impact analysis: plan `73c95241`, report rows 59 and 60, and the doc rows 70 and 72; 2026-12-05). The analysis flipped W1b to `approved` in a scratch copy: 39,659 bytes, SHA-256 `0454bcdc2f67d953c64e49aaa7672c552b7919b14dd8e98a63a3978f41c112f7`. It differs only in its status, a run actor and a capacity record. Two of lane I's tests assumed the compiled W1b is a draft. Both are now status-aware, and keep their names and their claims. Each reads the compiled status (`compiled_w1b_approved`), as `live_s3`'s `p5_s3_prerequisite_reads_the_compiled_acceptor_policy` does.
+
+- **`p5_authorize_is_under_the_compiled_draft_policy`** (row 59). Under approval, the trait refuses the fixture's candidate with "retained acceptor policy differs from compiled bytes", correctly: the candidate's retained copy is rewritten for its actor, so it is not the compiled bytes. The test now:
+  - shows first that the candidate passes `authorize_under` with that copy, so the trait's refusal is the compiled policy's;
+  - expects the draft check's refusal under a draft, and the retained-bytes refusal under approval;
+  - refuses an explicit draft (the approved copy, with `status` set to `draft`) at the draft check through `authorize_under`, whatever the compiled status.
+
+  The tripwire stays. A trait that authorized under the candidate's retained copy (AU-6) would pass the candidate under either status, so the test would fail.
+- **`p5_s2c_reads_s2s_live_fact_then_p4s_check`** (row 60). S2's wrong-executable assertion is unchanged. Under approval, P4 reads further:
+  - Its first refusal past the status is the semantic digest's, which `s3-b2`'s fixture evidence names.
+  - `s2-c`'s and `cr-s4-1`'s name none, so they reach P4's read of the W2 result. G's reader refuses that read ("the retained artifact could not be read: NotFound"), since S2's world retains no W2 result. That is the reader's refusal, from inside P4.
+
+  So each prerequisite here now names a semantic digest. Every path that reaches P4 then refuses in P4's own words, before reading anything, under either status: "D9 prerequisite acceptor policy is not approved" under a draft, and "D9 prerequisite evidence carries a semantic digest nothing verifies" once approved. Under a draft the digest changes nothing, since the status check comes first. S2's fact reads no evidence, so it changes nothing there either. Authentic W2 coverage stays S3's (`live_s3`).
+
+**Red** (`p5-red-approved.txt`). Under the synthetic approved W1b, at `f723e5e3`, both tests fail as the analysis found:
+- the first at `:3312`, with "retained acceptor policy differs from compiled bytes", not the draft's refusal;
+- the second at `:3484`: `s3-b2` refuses "semantic digest nothing verifies", not the status.
+
+A probe in the same build recorded each path's refusal under approval (above). The explicit draft refused "acceptor policy is a draft", and a candidate that retained the exact compiled bytes passed both retained-policy checks and refused "run actor directory mismatch".
+
+**Green.** Both tests pass under the synthetic approved W1b (`p5-green-approved.txt`). Under the committed draft they pass with the rest of `server::tenant_provisioning` (1300 passed, in the serial run below) and with the full library (the validation below).
+
+**Mutants** (`p5-mutants-spec.ps1` over `mutate-multi.ps1`, in the S5 session files). Each is one exact, unique replacement in `trusted_invocation.rs`, restored and hash-checked after its run.
+- Under the synthetic approved W1b, the selector is the two tests alone (baseline 2 passed; `p5-mutants-approved.txt`), since other suites refuse approved bytes by design (the analysis's other rows).
+- Under the committed draft, the selectors are `server::tenant_provisioning::trusted_invocation`, `…::d9_readers` and `…::d9_accept`, on this change's final tree (baseline 187 passed, 0 failed; `p5-mutants-draft.txt`).
+
+All twelve are killed.
+
+| Id | Patch | Approved W1b | Committed draft |
+|---|---|---|---|
+| P5-M1 | The trait authorizes under the candidate's retained W1b, not the compiled bytes (AU-6) | the authorize test | the authorize test and the item-8 table |
+| S2C-M1 | The live fact is read after P4's check | the `s2-c` test | the `s2-c` test and the item-8 table |
+| S2C-M2 | Every kind reads the live fact | the `s2-c` test | the `s2-c` test, and S3's `p5_s3_prerequisite_reads_the_compiled_acceptor_policy` |
+| S2C-M3 | The live fact's refusal is ignored | the `s2-c` test | the `s2-c` test and the item-8 table |
+| S2C-M4 | `s2-c` skips P4's check once its live fact passes | the `s2-c` test | the `s2-c` test |
+| S2C-M5 | `s3-b2` reads the live fact, not `s2-c` | the `s2-c` test | the `s2-c` test, the item-8 table and S3's test |
+
+The authorize test is `p5_authorize_is_under_the_compiled_draft_policy`, the `s2-c` test `p5_s2c_reads_s2s_live_fact_then_p4s_check`, and the item-8 table `item8_g_refuses_every_reader_without_an_authentic_input`, all under `trusted_invocation::tests::`.
+
+The order (the coordinator's condition 2) is killed under both statuses: S2C-M1 reads the fact after P4, and S2C-M4 skips P4 after it. The approved column needs only the two tests, so the repairs alone keep each claim under approval.
+
+**W6b-M21 under approval.** The handoff test reaches the arm through a fixture `StagedRunners` (the W6 follow-ups, item 2), so it needs no approved fixture. Approving W1b makes the arm reachable in production too, and it stays fail-closed there.
+
+**Not in this change:** the analysis's rows 56 to 58, which are P1's `authorize_tests.rs` and `policy_tests.rs`, and row 69, the narrative of a universal draft refusal (`:1125`, `:1772`, `:1844` and `:1974`). Row 71, W6b-M21's draft-based rationale, is superseded in the W6 follow-ups.
+
+**Test output** (an amendment A follow-up). Amendment A's lines go to `out`, which in production is `std::io::stdout()` (`run` and `tenant_deployment_command`). libtest captures `print!`, not a write to `std::io::stdout()`. So the tests that ran commands through those wrappers printed their lines into the test runner's own output: 154 lines from 65 tests at `d78307f7`, in a serial run of `server::tenant_provisioning`. Most were `Lab::report`'s report lines, through `run_on`.
+
+One such line split a failing test's status line, so the mutant runner read A1-M6's kill as a survivor (values-doc section J). Anyone else parsing `cargo test` output could misread a kill the same way.
+
+The fix, in the tests only (production is unchanged):
+- `run_on` runs `run_to` into `std::io::sink()`, and so does `dd009_a_transfer_acts_only_from_the_command_line_over_its_store`'s own closure.
+- `admin::tests::command_line` is `tenant_deployment_command_to` into the sink. It replaces `tenant_deployment_command` at 21 call sites in the admin tests.
+- `campaign_binding`'s two calls stay, since their refusals print nothing. A test that reads the lines keeps its own buffer (`run_lined`, and the `_to` calls).
+
+**Evidence.** A serial run of `server::tenant_provisioning` (`--test-threads=1`, under the committed draft W1b) now prints no line: 1300 passed, 0 failed, 4 ignored (`p5-draft-tp-serial-3.txt`). Before the fix, the same run printed 154 lines (`p5-draft-tp-serial.txt`):
+
+| Marker | Lines |
+|---|---|
+| `vlite.dd009-transfer-report/1` | 121 |
+| `vlite.dd009-drv-work/1` | 30 |
+| `vlite.dd009-d9-refused/1` | 2 |
+| `vlite.dd009-c4-stage/1` | 1 |
+
+No test asserts the absence of output, since a test cannot capture a direct write to stdout. So this run is the evidence, and a mutant reverting the fix would survive every test.
+
+**Validation of this change** (the W1b approval repairs, the test-output fix and the A1 mutants' record, on `d78307f7`), under the committed draft W1b:
+- `cargo fmt --all -- --check`: clean.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- `cargo test --locked --features server --lib --no-fail-fast`: 4364 passed, 0 failed, 17 ignored, with no line printed to the runner's output. No test is added, renamed or removed, so every CI-required list keeps its count.
+- `cargo test --locked --features server --lib -- server::tenant_provisioning --test-threads=1`: 1300 passed, 0 failed, 4 ignored, no line printed.
+- `s8-scenarios.test.ps1` (pwsh): 649 checks passed.
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+- `qualify-disposable-writer.test.ps1` (pwsh): 3731 checks passed. This change's `admin.rs` edits are in its test module, and no harness suite pins those lines.
+
+The synthetic approved W1b was swapped in only for the red, the approved green and the approved mutants, then restored: the committed policy is `a61e985a…`, unchanged.

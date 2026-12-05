@@ -3317,6 +3317,19 @@ mod tests {
     const INIT: &str = r#"{"dimension":"from-approved-profile"}"#;
     const SECRET: &str = "archive-sas@3";
 
+    /// `vlite-server tenant-deployment`'s command line, with its stdout
+    /// lines discarded. libtest captures `print!`, not a write to
+    /// `std::io::stdout()`, so a test that runs a command which writes a
+    /// line (a transfer report, `work`'s drv forms, a campaign binding, a
+    /// stage, d9-accept) never runs it through the stdout wrappers
+    /// ([`tenant_deployment_command`] and [`run`]): the line would land in the
+    /// test runner's own output. It runs it here, or through
+    /// [`tenant_deployment_command_to`] or [`run_to`] with a sink or its own
+    /// buffer.
+    fn command_line(args: &[OsString]) -> Result<Value, String> {
+        tenant_deployment_command_to(args, &mut std::io::sink())
+    }
+
     fn sha(text: &str) -> String {
         sha256_hex(text.as_bytes())
     }
@@ -6067,7 +6080,7 @@ mod tests {
                 "x",
             ],
         ] {
-            let error = tenant_deployment_command(&args(refused)).unwrap_err();
+            let error = command_line(&args(refused)).unwrap_err();
             assert!(error.starts_with("invalid_arguments"), "{error}");
         }
     }
@@ -6183,7 +6196,7 @@ mod tests {
             ],
             &["approve-readers", "--request-file", "x", "--aca-job", JOB],
         ] {
-            let error = tenant_deployment_command(&args(refused)).unwrap_err();
+            let error = command_line(&args(refused)).unwrap_err();
             assert!(error.starts_with("invalid_arguments"), "{error}");
         }
         assert!(USAGE.contains("| approve-readers --request-file <file> |"));
@@ -6195,13 +6208,12 @@ mod tests {
     #[test]
     fn cli_routes_d9_accept_to_its_own_flags() {
         let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
-        let error = tenant_deployment_command(&args(&["d9-accept"])).unwrap_err();
+        let error = command_line(&args(&["d9-accept"])).unwrap_err();
         assert!(
             error.starts_with("invalid_arguments: --target-file is required; usage: "),
             "{error}"
         );
-        let error =
-            tenant_deployment_command(&args(&["d9-accept", "--operation", "x"])).unwrap_err();
+        let error = command_line(&args(&["d9-accept", "--operation", "x"])).unwrap_err();
         assert!(
             error.starts_with("invalid_arguments: argument 1 is not an option of this command"),
             "{error}"
@@ -6212,9 +6224,9 @@ mod tests {
     #[test]
     fn cli_refuses_literal_arguments_and_unknown_verbs() {
         let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
-        let error = tenant_deployment_command(&args(&["explode"])).unwrap_err();
+        let error = command_line(&args(&["explode"])).unwrap_err();
         assert!(error.starts_with("invalid_arguments"), "{error}");
-        let error = tenant_deployment_command(&args(&[
+        let error = command_line(&args(&[
             "cancel",
             "--operation",
             "0",
@@ -6224,8 +6236,7 @@ mod tests {
         .unwrap_err();
         assert!(error.starts_with("invalid_arguments"), "{error}");
         assert!(!error.contains("literal-secret"));
-        let error =
-            tenant_deployment_command(&args(&["status", "--request-file", "x"])).unwrap_err();
+        let error = command_line(&args(&["status", "--request-file", "x"])).unwrap_err();
         assert!(error.starts_with("invalid_arguments"), "{error}");
     }
 
@@ -6242,7 +6253,7 @@ mod tests {
             "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/jobs/Test-Worker",
             "/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/jobs/test-worker/executions/test-worker-abc12",
         ] {
-            let error = tenant_deployment_command(&args(&[
+            let error = command_line(&args(&[
                 "work",
                 "--aca-job",
                 job,
@@ -6271,7 +6282,7 @@ mod tests {
             &["work"],
             &["status", "--aca-job", JOB],
         ] {
-            let error = tenant_deployment_command(&args(refused)).unwrap_err();
+            let error = command_line(&args(refused)).unwrap_err();
             assert!(error.starts_with("invalid_arguments"), "{error}");
         }
         assert!(USAGE.contains("| work [--operation <id>] [--aca-job <job resource id>] |"));
@@ -6293,7 +6304,7 @@ mod tests {
             "--admin-dir",
             admin.to_str().unwrap(),
         ];
-        let error = tenant_deployment_command(&args(&work)).unwrap_err();
+        let error = command_line(&args(&work)).unwrap_err();
         assert!(error.starts_with("admin_dir_busy"), "{error}");
         drop(opened);
         // Refused before any store request: the target's port is closed.
@@ -6301,11 +6312,11 @@ mod tests {
             "--shared-key-file",
             value["shared_key_file"].as_str().unwrap(),
         ]);
-        let error = tenant_deployment_command(&args(&work)).unwrap_err();
+        let error = command_line(&args(&work)).unwrap_err();
         assert!(error.starts_with("operation_not_found"), "{error}");
         // A well-formed `--aca-job` changes nothing else.
         work.extend(["--aca-job", JOB]);
-        let error = tenant_deployment_command(&args(&work)).unwrap_err();
+        let error = command_line(&args(&work)).unwrap_err();
         assert!(error.starts_with("operation_not_found"), "{error}");
     }
 
@@ -6381,7 +6392,7 @@ mod tests {
         .iter()
         .map(OsString::from)
         .collect();
-        let error = tenant_deployment_command(&args).unwrap_err();
+        let error = command_line(&args).unwrap_err();
         assert!(error.starts_with("admin_dir_busy"), "{error}");
         let error = TenantDeploymentsConfig::read(&config)
             .unwrap()
