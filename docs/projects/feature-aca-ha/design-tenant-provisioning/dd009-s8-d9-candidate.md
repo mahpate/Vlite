@@ -14,7 +14,8 @@ bytes, publishes the request and starts the job.
 - **`Get-VLiteS8D9AcceptanceKey -Binding <binding>`** is G's `acceptance_key`: `dd009-d9/acceptances/<hex>.json`,
   framing the key's domain (`vlite.dd009-d9-acceptance-key/1`), `s8-campaign`, the RG, the run, the installation,
   scope, tenant and lineage, then the authority and operations roots as canonical bytes. The candidate, its evidence
-  and its build are not in it.
+  and its build are not in it. G frames each string's UTF-8 bytes, so a field that isn't a printable-ASCII string is
+  refused here rather than given a key with `?` in its place (the roots' canonical bytes refuse such text already).
 - **`New-VLiteS8D9Candidate`** takes the binding, the archive target's reference, the capacity references, the S7
   evidence, the three prerequisites, WP-B1's evidence, the C4 references, the acceptor policy's reference with W1b's
   bytes, W1a's bytes, the validity window and a clock. Before it builds anything, it checks:
@@ -28,8 +29,11 @@ bytes, publishes the request and starts the job.
     prerequisites' W2s, WP-B1, the foundation and both policies;
   - **the archive target** is the binding's: its `raw_sha256` is the binding's archive-target digest (G's
     `verify_target`);
-  - **S7:** G's checks (the repository, `success`, expected = passed > 0, none failed or ignored, nonzero IDs) at
-    the candidate commit, for both its implementation and its workflow, with W1b's S7 job and required-case digest;
+  - **S7:** G's checks (the repository, `success`, expected = passed > 0, none failed or ignored, nonzero IDs), with
+    W1b's S7 job and required-case digest, and the candidate commit as its implementation commit (P3's
+    `verify_s7_result` holds W2's `head_sha` to both). The harness also requires `workflow_commit` to be the
+    candidate commit, its own rule: G checks only that it is 40 hex characters, and P3 compares it with W2's workflow
+    commit. S7 is dispatched at the candidate commit, so both are that commit;
   - **the prerequisites:** G's three kinds in G's order at the candidate commit, with the compiled protocols and
     evidence that is a W2 reference alone (P4 ruling 1);
   - **WP-B1:** the approval digest `vlite.wp-b1-approval/1`;
@@ -47,28 +51,37 @@ Refusals throw `s8_d9_candidate_refused: <rule>`.
 
 ## The cross-implementation vectors
 
-[`dd009-s8-d9-candidate-vectors.json`](dd009-s8-d9-candidate-vectors.json) holds two vectors that the product
-computed at HA batch 57 with the colour fix, the s2-c slice and W2 and W3 (`92be4e32`), in a scratch test of
-`qualification_tests.rs` that is not committed:
+[`candidate_vectors.json`](../../../../src/server/tenant_provisioning/d9_readers/candidate_vectors.json), beside the
+product's readers, holds two vectors that the product computed at HA batch 57 with the colour fix, the s2-c slice and
+W2 and W3 (`92be4e32`), in a scratch test of `qualification_tests.rs` that is not committed:
 - **`product_fixture`:** G's own `scoped_candidate()`, its canonical bytes, `candidate_digest`, `acceptance_key` and
   B's binding digest. The suite recomputes all three from the bytes with the harness's functions.
-- **`harness_fixture`:** the suite's own candidate, assembled by the harness. The product decoded its bytes with
-  `decode::<D9Candidate>` (strict, canonical), passed them through `check_binding`, and computed the digest, the key
-  and B's binding digest that the suite pins.
+- **`harness_fixture`:** the suite's own candidate, assembled by the harness, with its exact bytes (`candidate`). The
+  product decoded those bytes with `decode::<D9Candidate>` (strict, canonical), passed them through `check_binding`,
+  and computed the digest, the key and B's binding digest that the suite pins. The suite compares its bytes with
+  `candidate` exactly. `-WriteVectors` writes `candidate` only when the bytes hash to the product's `raw_sha256` at
+  its `byte_length`; it never writes the product's values.
+
+S3's Rust test, which lands separately, reads the file with `include_str!` and runs both fixtures through G's real
+`decode_candidate` and `acceptance_key`.
 
 ## Executed offline evidence (2026-12-04)
 
-Pwsh 7.6 and Windows PowerShell 5.1, on `9523333a` with W3's residual check:
-- **`s8-d9-candidate.test.ps1`: 150 checks on both shells.**
+Pwsh 7.6 and Windows PowerShell 5.1, on `9523333a` with W3's residual check, then with S3's review (the committed
+bytes, the vectors beside their reader and the key's printable-ASCII fields):
+- **`s8-d9-candidate.test.ps1`: 160 checks on both shells.**
   - G's own fixture (`product_fixture`): its canonical bytes re-encode exactly, and the harness's framed hash gives
     the product's candidate digest, acceptance key and binding digest. The framed hash's empty field and its u64
     big-endian lengths are pinned directly.
-  - The fixture candidate (`harness_fixture`): its exact bytes and length, G's candidate digest, acceptance key and
-    B's binding digest, all as the product computed them; the idempotency key is the key's stem, from the binding
-    alone too; the closed literals; every part is its input, unchanged and in order; the validity window's edges.
+  - The fixture candidate (`harness_fixture`): its exact bytes, equal to the committed `candidate`, its length, G's
+    candidate digest, acceptance key and B's binding digest, all as the product computed them; the idempotency key
+    is the key's stem, from the binding alone too; the closed literals; every part is its input, unchanged and in
+    order; the validity window's edges.
   - G's acceptance key: unchanged by the build, the plans or the evidence (while the candidate digest changes), and
     changed by each of the tenant, run, lineage, installation, scope, authority root and operations root; a
-    character moved between the installation and the scope changes it.
+    character moved between the installation and the scope changes it. A key field that isn't a printable-ASCII
+    string refuses: an accented letter, U+200B, a tab or a number in the installation, and an accented letter in the
+    scope, tenant, lineage, RG and run.
   - W1b: absent, with a trailing LF, without its RG, with its capabilities out of G's order, for another RG, and an
     acceptor-policy reference naming other bytes, another media type or another length.
   - The binding: a member missing or extra, another domain, RG or subscription, an uppercase run, a short tenant, a
@@ -95,11 +108,12 @@ Pwsh 7.6 and Windows PowerShell 5.1, on `9523333a` with W3's residual check:
     and the policy is not in the key.
 - **Red:** against a stub module whose functions return nothing, both shells fail at
   `product fixture: G's acceptance key`.
-- **Mutants:** 30 and a comment-only control, each run in its own process by `-Mutants`. All are killed on both
-  shells, and the control survives. They break the framed hash's byte order, the key's domain, field order or stem,
-  the closed-member check or its ordinal names, each artifact rule, the policy's bytes and media type, the store
-  prefixes, the binding's profile, RG and artifacts, the target digest, each S7 rule, the prerequisites' order,
-  commit and evidence, WP-B1's protocol, the C4 binding digest and foundation domain, and the window's edges.
+- **Mutants:** 31 and a comment-only control, each run in its own process by `-Mutants`. All are killed on both
+  shells, and the control survives. They break the framed hash's byte order, the key's domain, field order, stem or
+  printable-ASCII fields, the closed-member check or its ordinal names, each artifact rule, the policy's bytes and
+  media type, the store prefixes, the binding's profile, RG and artifacts, the target digest, each S7 rule, the
+  prerequisites' order, commit and evidence, WP-B1's protocol, the C4 binding digest and foundation domain, and the
+  window's edges.
   - The count half of the closed-member check was tried too and is equivalent, so it is not in the table: every
     member is also checked by its own rule, so a missing one refuses either way.
 ## Not in it

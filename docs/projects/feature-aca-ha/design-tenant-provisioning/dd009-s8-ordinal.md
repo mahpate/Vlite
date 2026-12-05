@@ -161,7 +161,8 @@ candidate assembler. The pick was clean. The follow-up commit does four things.
   numeric and time comparisons between two variables, each after `Test-VLiteS8D9Count`'s integer check. They
   now take an explicit `[decimal]` operand on the right, as the converted modules do, and the four mutant
   anchors that quote them (`artifactMax`, `s7Counts`, `validityNow`, `validityFrom`) moved with them. The
-  suite still passes 150 checks, and all 30 of its mutants are killed on each shell, with the control surviving.
+  suite still passes 150 checks there, and all 30 of its mutants are killed on each shell, with the control
+  surviving.
   `s8-d9-prerequisites.ps1` with the residual check is clean. The guard passes 47 checks: one parse check and
   one exemption pin more, for the new module.
 - **R2 and the left operand.** PowerShell compares by the left operand's type, so a numeric right operand alone

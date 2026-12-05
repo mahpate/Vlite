@@ -40,8 +40,12 @@ function Get-VLiteS8D9FramedHash([object[]]$Fields) {
 function Get-VLiteS8D9AcceptanceKey($Binding) {
     # G's fields, in G's order: the key's domain, the campaign domain, the exact RG, the run, the installation, scope,
     # tenant and lineage, then the authority and operations roots as canonical bytes. No candidate, evidence or build.
+    # G frames each string's UTF-8 bytes, so only printable-ASCII strings, whose ASCII bytes are those, have a key here.
     $ascii = [Text.Encoding]::ASCII
     $scope = $Binding.scope
+    foreach ($text in @($Binding.resource_group_id, $Binding.run_id, $scope.installation_id, $scope.scope_id, $scope.tenant_id, $scope.lineage)) {
+        if ($text -isnot [string] -or $text -cnotmatch '\A[\x20-\x7e]*\z') { Stop-VLiteS8D9Candidate 'acceptance key field is not a printable-ASCII string' }
+    }
     $fields = @(
         $ascii.GetBytes('vlite.dd009-d9-acceptance-key/1'), $ascii.GetBytes('s8-campaign'),
         $ascii.GetBytes([string]$Binding.resource_group_id), $ascii.GetBytes([string]$Binding.run_id),
