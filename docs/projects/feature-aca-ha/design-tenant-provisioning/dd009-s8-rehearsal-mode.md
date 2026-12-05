@@ -268,12 +268,15 @@ polls (its fake answers each PUT 412), and that the exporter lists exactly Plan'
 The suite is `deploy/azure-container-apps/ha/s8-rehearsal.test.ps1`. It builds a private root and one run folder per
 case under the system temporary directory, and removes them. Its stubs record each seam's call order and arguments.
 
-Results on 2026-12-05:
+Results on 2026-12-05, at batch 72 (`18efc304`):
 
 | Shell | Base suite | Mutants | Comment-only control | Always-planned stub |
 | --- | --- | --- | --- | --- |
-| PowerShell 7.6.10 | 153 checks passed | R01-R41 killed | R00 survived, 153 checks passed | Failed the suite |
-| Windows PowerShell 5.1 | 153 checks passed | R01-R41 killed | R00 survived, 153 checks passed | Failed the suite |
+| PowerShell 7.6.10 | 232 checks passed | R01-R69 killed | R00 survived, 232 checks passed | Failed the suite |
+| Windows PowerShell 5.1 | 232 checks passed | R01-R69 killed | R00 survived, 232 checks passed | Failed the suite |
+
+Red-first for lane 1's F4: against the module before it, the suite fails at "refusal: private folder in a checkout",
+which the old admission let through.
 
 Run the file normally for the base suite. Add `-Mutants` for the in-file find-and-replace mutants, and `-RedFirst` for
 the always-planned stub. Each changed module is parsed, then run in a fresh process of the same shell. A mutant must
