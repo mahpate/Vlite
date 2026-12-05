@@ -2,7 +2,9 @@
 # DD-009 S8 D9 candidate (decision 41 B-D9): the assembler against G's rules, a fixture candidate whose bytes, digest
 # and acceptance key the product computed (qualification.rs), the product's own fixture, and the committed W1b,
 # offline. -Mutation <name> runs the suite against one mutant; -Mutants runs every mutant in its own process.
-param([string]$Mutation = '', [switch]$Mutants)
+# -WriteVectors adds the fixture candidate's exact bytes to the product's vectors, only if they are the bytes the
+# product hashed (raw_sha256, byte_length); the product's digests and keys are never written here.
+param([string]$Mutation = '', [switch]$Mutants, [switch]$WriteVectors)
 $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path $PSScriptRoot 's8-d9-candidate.ps1'
 # name -> exact text, found once in the module, and its replacement.
@@ -12,6 +14,7 @@ $mutantTable = [ordered]@{
     keyDomain = @("`$ascii.GetBytes('vlite.dd009-d9-acceptance-key/1'), `$ascii.GetBytes('s8-campaign'),", "`$ascii.GetBytes('vlite.dd009-d9-acceptance-key/1'),")
     keyOrder = @("`$ascii.GetBytes([string]`$scope.installation_id), `$ascii.GetBytes([string]`$scope.scope_id),", "`$ascii.GetBytes([string]`$scope.scope_id), `$ascii.GetBytes([string]`$scope.installation_id),")
     keyStem = @("`$key.Substring('dd009-d9/acceptances/'.Length, 64)", "`$key.Substring(0, 64)")
+    keyAscii = @("if (`$text -isnot [string] -or `$text -cnotmatch '\A[\x20-\x7e]*\z') { Stop-VLiteS8D9Candidate 'acceptance key field is not a printable-ASCII string' }", '')
     membersKnown = @("if (-not `$known) { return `$false }", '')
     membersOrdinal = @("if ([string]::Equals([string]`$key, `$name, [StringComparison]::Ordinal)) { `$known = `$true }", "if ([string]::Equals([string]`$key, `$name, [StringComparison]::OrdinalIgnoreCase)) { `$known = `$true }")
     artifactMin = @("-not (Test-VLiteS8D9Count `$Ref['byte_length'] 1)", "-not (Test-VLiteS8D9Count `$Ref['byte_length'] 0)")
@@ -97,7 +100,8 @@ function Refuses([scriptblock]$Action, [string]$Rule, [string]$Label) {
     Assert ($message.StartsWith("s8_d9_candidate_refused: $Rule", [StringComparison]::Ordinal)) "${Label}: expected '$Rule', got '$message'"
 }
 function Canonical($Value) { return (ConvertTo-VLiteS8C4Canonical $Value) }
-$vectors = ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText((Join-Path $root 'docs\projects\feature-aca-ha\design-tenant-provisioning\dd009-s8-d9-candidate-vectors.json')))
+$vectorsPath = Join-Path $root 'src\server\tenant_provisioning\d9_readers\candidate_vectors.json'
+$vectors = ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText($vectorsPath))
 
 # --- Fixtures: one S8 binding and every part of its candidate -----------------------------------------------------
 $group = $script:VLiteS8Root.ToLowerInvariant()
@@ -203,8 +207,17 @@ Same (Get-VLiteS8D9FramedHash @([byte[]]@(1, 2), [byte[]]@(3))) (Get-VLiteS8Sha2
 # --- The fixture candidate: the product decodes its bytes and computes the same digest and key -----------------------
 $result = Invoke-Candidate
 $harness = $vectors.harness_fixture
+if ($WriteVectors) {
+    if (-not [string]::Equals((Get-VLiteS8Sha256 $result.bytes), [string]$harness.raw_sha256, [StringComparison]::Ordinal) -or
+        $result.bytes.Length -ne [long]$harness.byte_length) { throw 'the fixture candidate is not the bytes the product computed: not written' }
+    $harness['candidate'] = $ascii.GetString($result.bytes)
+    [IO.File]::WriteAllText($vectorsPath, (Canonical $vectors) + "`n", $ascii)
+    Write-Output "wrote $vectorsPath"
+    return
+}
 Same (Get-VLiteS8Sha256 $result.bytes) $harness.raw_sha256 'golden: the candidate''s exact bytes'
 Same $result.bytes.Length $harness.byte_length 'golden: the candidate''s length'
+Same $ascii.GetString($result.bytes) $harness.candidate 'golden: the candidate''s bytes are the committed ones the product decodes'
 Same (Canonical $result.digest) (Canonical ([ordered]@{ algorithm = 'sha256'; domain = 'vlite.dd009-d9-candidate/1'; value = $harness.candidate_digest })) 'golden: G''s candidate digest'
 Same $result.acceptance_key $harness.acceptance_key 'golden: G''s acceptance key'
 Same (Get-VLiteS8C4Digest 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $result.candidate.binding)) $harness.binding_digest 'golden: B''s binding digest, as the product computed it'
@@ -241,6 +254,18 @@ foreach ($change in @(
 # The installation and scope are separate fields: moving a character between them changes the key.
 $moved = Invoke-Candidate { param($p) $p.Binding.scope.installation_id = 'installations'; $p.Binding.scope.scope_id = 'cope'; $p.C4.binding_digest = (New-BindingDigest $p.Binding) }
 Assert ($moved.acceptance_key -cne $key) 'key: each field is framed by its length'
+# G frames UTF-8: a field that isn't a printable-ASCII string has no key here, where ASCII would have written '?'.
+foreach ($bad in @(@('installation_id', ('install' + [char]0xE9)), @('installation_id', ('install' + [char]0x200B)), @('installation_id', "install`t"),
+    @('installation_id', [long]7), @('scope_id', ('scop' + [char]0xE9)), @('tenant_id', ('1' * 31 + [char]0xFC)), @('lineage', ('0123456789abcde' + [char]0xE9)))) {
+    $binding = New-Binding
+    $binding.scope[$bad[0]] = $bad[1]
+    Refuses { Get-VLiteS8D9AcceptanceKey $binding } 'acceptance key field is not a printable-ASCII string' "key: $($bad[0]) not printable ASCII"
+}
+foreach ($field in @('resource_group_id', 'run_id')) {
+    $binding = New-Binding
+    $binding[$field] = [string]$binding[$field] + [char]0xE9
+    Refuses { Get-VLiteS8D9AcceptanceKey $binding } 'acceptance key field is not a printable-ASCII string' "key: $field not printable ASCII"
+}
 
 # --- The acceptor policy (W1b) ------------------------------------------------------------------------------------
 Refused { param($p) $p.AcceptorPolicyBytes = [byte[]]::new(0) } 'acceptor policy: s8_s7_refused: policy size' 'no W1b'
