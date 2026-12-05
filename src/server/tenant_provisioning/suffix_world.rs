@@ -878,8 +878,8 @@ mod tests {
         }
     }
 
-    /// 1. Packet S resolves the started successor's claim at E+1 from its
-    /// exact receipt and E+1's membership; an unstarted one is Pending
+    /// Smoke 1: packet S resolves the started successor's claim at E+1 from
+    /// its exact receipt and E+1's membership; an unstarted one is Pending
     /// Missing on that receipt.
     #[test]
     fn startup_claims_the_successor_at_e_plus_1_and_an_unstarted_one_is_missing() {
@@ -913,9 +913,9 @@ mod tests {
         u.claimed("suffix");
     }
 
-    /// 2. S3's own admission adapter finds the successor's first head and
-    /// admission record, which S3's fence published, at the suffix's route
-    /// generation.
+    /// Smoke 2: S3's own admission adapter finds the successor's first head
+    /// and admission record, which S3's fence published, at the suffix's
+    /// route generation.
     #[test]
     fn s3s_fence_published_the_successors_first_head_and_admission() {
         let w = World::new();
@@ -939,7 +939,7 @@ mod tests {
         );
     }
 
-    /// 3. The successor enrolls strictly against T's landed record.
+    /// Smoke 3: the successor enrolls strictly against T's landed record.
     #[test]
     fn the_successor_enrolls_strictly_against_t() {
         let w = World::new();
@@ -953,8 +953,8 @@ mod tests {
         assert_eq!(target.memory_binding_generation, MEMORY_BINDING_GENERATION);
     }
 
-    /// 4. T's seed origin loads the seed's no-readers authorization, and C4's
-    /// foundation binds exactly its bytes.
+    /// Smoke 4: T's seed origin loads the seed's no-readers authorization,
+    /// and C4's foundation binds exactly its bytes.
     #[test]
     fn the_seed_authorization_loads_from_t_and_c4_binds_it() {
         let w = World::new();
@@ -972,8 +972,8 @@ mod tests {
         );
     }
 
-    /// 5. B authorizes the seeded ABSENT plan for a claimed attempt once it
-    /// has bound T; a second claim takes over at the next fence and
+    /// Smoke 5: B authorizes the seeded ABSENT plan for a claimed attempt
+    /// once it has bound T; a second claim takes over at the next fence and
     /// authorizes in turn, and the fenced attempt no longer does.
     #[test]
     fn each_claimed_attempt_authorizes_the_absent_plan_at_its_own_fence() {
@@ -1007,7 +1007,7 @@ mod tests {
         );
     }
 
-    /// 6. The route passes CR-I8-2 for this T.
+    /// Smoke 6: the route passes CR-I8-2 for this T.
     #[test]
     fn the_route_passes_cr_i8_2() {
         let w = World::new();
@@ -1024,9 +1024,9 @@ mod tests {
         .unwrap();
     }
 
-    /// 7. E's membership links its predecessor with a volume; E+1's links
-    /// the successor under the world's context, with its claim request only
-    /// once started.
+    /// Smoke 7: E's membership links its predecessor with a volume; E+1's
+    /// links the successor under the world's context, with its claim
+    /// request only once started.
     #[test]
     fn e_links_its_predecessor_and_e_plus_1_its_successor() {
         let w = World::new();
@@ -1061,8 +1061,8 @@ mod tests {
         assert!(claim.is_none());
     }
 
-    /// 8. The world's stores are every claimed invocation's own, so a fault
-    /// or hook on them reaches it.
+    /// Smoke 8: the world's stores are every claimed invocation's own, so a
+    /// fault or hook on them reaches it.
     #[test]
     fn the_world_stores_are_each_invocations_own() {
         let w = World::new();
