@@ -45,7 +45,7 @@ $mutations = [ordered]@{
         '$Record.phase2ResultSha256 = $null')
     R18 = @('& $gate ''c4''', '$null = 0')
     R19 = @('& $gate ''probes''', '$null = 0')
-    R20 = @('if (& $seam[''ExportRequired''] $result[''plan''] $ledger) {', 'if ($true) {')
+    R20 = @('if (& $seam[''ExportRequired''] $result[''plan''] $ledger $folder) {', 'if ($true) {')
     R21 = @('$ended = Test-VLiteS8RehearsalExecutionsEnded $ledger', '$ended = $true')
     R22 = @('[Array]::IndexOf([string[]]$script:VLiteS8ArmExecutionEnded, [string]$status) -lt 0', '$false')
     R23 = @('-not [IO.File]::Exists($LedgerPath)', '$false')
@@ -62,6 +62,11 @@ $mutations = [ordered]@{
     R34 = @('$map = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)', '$map = [ordered]@{}')
     R35 = @('$counter.calls++; ', '')
     R36 = @('if ($Value -is [byte[]]) {', 'if ($false) {')
+    R37 = @('if ($null -ne $Seams -and $Seams.Contains($seam)) { continue }', 'if ($false) { continue }')
+    R38 = @('if (-not $parameters.ContainsKey($parameter)) {', 'if ($false) {')
+    R39 = @('Assert-VLiteS8RehearsalWired $Seams $script:VLiteS8RehearsalNeeds', '$null = 0')
+    R40 = @('$Transport $export $folder $ended $ended', '$Transport $export $folder $true $true')
+    R41 = @('$ledger $folder) {', '$ledger $null) {')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -151,7 +156,7 @@ function Invoke-VLiteS8Rehearsal {
                 [ordered]@{ type = 'Microsoft.App/jobs'; kind = 'IfMatch'; outcome = 'honoured' })
             ProbeThrow = $null; Ledger = @([ordered]@{ executionStatus = 'Succeeded' }, [ordered]@{ executionStatus = $null })
             ExportRequired = $true; ExportResult = $null; CleanupThrow = $null; CleanupAdvance = 60
-            PhaseArgs = $null; C4Args = $null; ProbeArgs = $null; ExporterArgs = $null; CleanupArgs = $null }
+            PhaseArgs = $null; C4Args = $null; ProbeArgs = $null; ExportRequiredArgs = $null; ExporterArgs = $null; CleanupArgs = $null }
         foreach ($key in $Options.Keys) { $state[$key] = $Options[$key] }
         return $state
     }
@@ -200,7 +205,12 @@ function Invoke-VLiteS8Rehearsal {
                 if ($null -ne $s.ProbeThrow) { throw $s.ProbeThrow }
             }.GetNewClosure()
             ReadLedger = { param([string]$Path, $Plan) $s.Log.Add('ledger'); return ,@($s.Ledger) }.GetNewClosure()
-            ExportRequired = { param($Plan, $Ledger) $s.Log.Add('required'); $s.ExportRequired }.GetNewClosure()
+            ExportRequired = {
+                param($Plan, $Ledger, [string]$EvidenceDirectory)
+                $s.Log.Add('required')
+                $s.ExportRequiredArgs = @{ EvidenceDirectory = $EvidenceDirectory }
+                $s.ExportRequired
+            }.GetNewClosure()
             Exporter = {
                 param($Target, [string]$OutputRoot)
                 $s.Log.Add('export')
@@ -226,16 +236,18 @@ function Invoke-VLiteS8Rehearsal {
         }
     }
 
-    function Invoke-Case([hashtable]$Options = @{}, [scriptblock]$Prepare = $null, [switch]$NoAttest) {
+    function Invoke-Case([hashtable]$Options = @{}, [scriptblock]$Prepare = $null, [switch]$NoAttest, [string[]]$Drop = @()) {
         $run = New-Run
         $state = New-State $run $Options
         if ($null -ne $Prepare) { & $Prepare $run $state }
         $record = [ordered]@{}
         $outcome = $null
         $failure = ''
+        $seams = New-Seams $state
+        foreach ($name in $Drop) { $seams.Remove($name) }
         try {
             $outcome = Invoke-VLiteS8Rehearsal -Inputs $run.Inputs -InputRoot $run.Folder -LocalState @{} -Transport { param($Request) $null } `
-                -LedgerPath $run.Ledger -BaselinePath $run.Baseline -AttestExclusiveResourceGroup:(-not $NoAttest) -Seams (New-Seams $state) -Record $record
+                -LedgerPath $run.Ledger -BaselinePath $run.Baseline -AttestExclusiveResourceGroup:(-not $NoAttest) -Seams $seams -Record $record
         } catch { $failure = $_.Exception.Message }
         return @{ Run = $run; State = $state; Outcome = $outcome; Record = $record; Failure = $failure }
     }
@@ -294,6 +306,23 @@ function Invoke-VLiteS8Rehearsal {
     Refuses-R { Get-VLiteS8RehearsalSeams @{ Clock = 'now' } } 's8_rehearsal_refused: seam Clock' 'a seam must be a script block'
     Same-R (@((Get-VLiteS8RehearsalSeams @{}).Keys) -join ',') 'Validate,Plan,Go,Clock,Sleep,Senders,PhaseTwo,C4,Probes,ReadLedger,ExportRequired,Exporter,Cleanup' 'the seams'
 
+    # Before phase 2, each live function a default seam calls must exist, and phase 2 must take the gate and attestation.
+    $needs = [ordered]@{ Cleanup = @('Invoke-VLiteS8NoSuchCleanup'); Probes = @('Invoke-VLiteS8NoSuchProbe', 'Test-VLiteS8Inputs') }
+    Refuses-R { Assert-VLiteS8RehearsalWired @{} $needs } 's8_rehearsal_refused: not wired: Invoke-VLiteS8NoSuchCleanup, Invoke-VLiteS8NoSuchProbe' 'a missing live function refuses'
+    Refuses-R { Assert-VLiteS8RehearsalWired @{ Cleanup = { }; Probes = { } } $needs } '' 'a replaced seam needs nothing'
+    Refuses-R { Assert-VLiteS8RehearsalWired @{} ([ordered]@{ PhaseTwo = @('Invoke-VLiteS8PhaseTwo') }) } '' 'phase 2 takes the gate and the attestation'
+    $savedParameters = $script:VLiteS8RehearsalPhaseTwoParameters
+    $script:VLiteS8RehearsalPhaseTwoParameters = @('StepGate', 'NoSuchParameter')
+    try {
+        Refuses-R { Assert-VLiteS8RehearsalWired @{} ([ordered]@{ PhaseTwo = @('Invoke-VLiteS8PhaseTwo') }) } `
+            's8_rehearsal_refused: not wired: Invoke-VLiteS8PhaseTwo -NoSuchParameter' 'a phase 2 without a needed parameter refuses'
+    } finally { $script:VLiteS8RehearsalPhaseTwoParameters = $savedParameters }
+    $savedNeeds = $script:VLiteS8RehearsalNeeds
+    $script:VLiteS8RehearsalNeeds = [ordered]@{ Cleanup = @('Invoke-VLiteS8NoSuchCleanup') }
+    try { $case = Invoke-Case -Drop @('Cleanup') } finally { $script:VLiteS8RehearsalNeeds = $savedNeeds }
+    Same-R $case.Failure 's8_rehearsal_refused: not wired: Invoke-VLiteS8NoSuchCleanup' 'an unwired rehearsal refuses'
+    Assert-R (-not $case.State.Log.Contains('phase2')) 'an unwired rehearsal never reaches phase 2'
+
     # The planned stop without an approval: D4's checkpoint stop, then a clean GET-only C4 collection (ruling 10).
     $case = Invoke-Case
     $o = $case.Outcome
@@ -328,6 +357,7 @@ function Invoke-VLiteS8Rehearsal {
     Same-R $probe.kind 'IfMatch' 'a probe record as written'
     $c = $case.State.CleanupArgs
     Same-R "$($c.LedgerPath)|$($c.BaselinePath)|$($c.EvidenceDirectory)" "$($case.Run.Ledger)|$($case.Run.Baseline)|$($case.Run.Folder)" 'cleanup paths'
+    Same-R $case.State.ExportRequiredArgs.EvidenceDirectory $case.Run.Folder 'the export decision reads the run folder too'
     Assert-R ($c.ProcessesStopped -and $c.HandlesClosed) 'cleanup gets the observations'
     Same-R $c.Export.manifestPath (Join-Path $case.Run.Folder 'export-1\s8-evidence-export\manifest.json') 'cleanup gets the exporter''s own result'
     Same-R $c.Export.folder 'export-1' 'the export folder'

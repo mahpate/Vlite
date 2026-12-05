@@ -72,6 +72,14 @@ The diff check rejects modifications, renames, and changes to any other file.
 The parents check rejects root commits, merge commits, and a record naming a different parent.
 Git's parent and diff output must have the expected single LF-terminated line.
 
+## Callers
+
+`-Mode Image` (`Invoke-VLiteS8ImageMode`, in qualify-disposable-writer.ps1) asks for the Image go, and
+`-Mode Rehearsal` (`Invoke-VLiteS8Rehearsal`, in s8-rehearsal.ps1) for the Rehearsal go. Each passes candidateSha as
+Head and the UTC clock as Now. Each first checks the attestation and validates its inputs, and that validation refuses
+a dirty checkout or a HEAD other than candidateSha. The go comes before any Azure call, and its refusal is the mode's
+refusal, with azureCalls=0. Run never asks: it keeps the live refusal until the campaign's go.
+
 ## Executed checks
 
 The standalone suite is deploy/azure-container-apps/ha/s8-go.test.ps1.

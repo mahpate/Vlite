@@ -90,9 +90,18 @@ run ID; the help after the build's cleanup and the receipt; a refused help run, 
 run ID each keeping the receipt and writing no help file; an existing help file, one in the checkout and a missing
 path refusing before any call; and phase 1's printed commands against the fake runner, placeholders filled.
 
+The CLI's `-Mode Image` gives phase 1 its four new files: `-Ledger`, `-Baseline`, `-Receipt` and `-ImageHelp`, the help
+file. It runs only with `-AttestExclusiveResourceGroup` and under the go for Image (rulings 1 and 6). On success it
+prints `S8_IMAGE_BUILT`, then `go=`, then `image=`, which holds:
+
+- the receipt and its SHA-256;
+- the baseline's and the help file's SHA-256;
+- the help's run ID;
+- the image reference.
+
+The qualify suite runs it over the fake ARM with a stand-in go, and checks the refusal without a go.
+
 ## Not done
 
-- The CLI's `-Mode Image` still refuses until the go (rulings 1 and 6); its `-HelpOut` path and success line come
-  with R2's mode wiring.
 - The live ACR log format is assumed from `az acr task logs` as the binary hash's reader assumes it: the container's
   output lines unprefixed between ACR's own timestamped lines. The rehearsal shows it.

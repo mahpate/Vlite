@@ -46,6 +46,28 @@ $script:VLiteS8RehearsalSeamNames = @('Validate', 'Plan', 'Go', 'Clock', 'Sleep'
     'ReadLedger', 'ExportRequired', 'Exporter', 'Cleanup')
 $script:VLiteS8RehearsalRerunRefusal = 's8_rehearsal_refused: this run folder already holds a rehearsal; a rerun takes a new run ID (ruling 13)'
 $script:VLiteS8RehearsalLedgerRefusal = 'the ledger file already exists; phase 2 never replaces one'
+# The live functions each default seam calls. Before phase 2 starts, a seam the caller doesn't replace must find all of
+# them, and phase 2 its gate and attestation, so a rehearsal never creates what it can't then probe, export or clean up.
+$script:VLiteS8RehearsalNeeds = [ordered]@{ Validate = @('Test-VLiteS8Inputs'); Plan = @('New-VLiteS8Plan'); Go = @('Test-VLiteS8Go')
+    PhaseTwo = @('Invoke-VLiteS8PhaseTwo'); C4 = @('Invoke-VLiteS8C4Collect', 'Test-VLiteS8C4', 'New-VLiteS8FoundationExpected')
+    Probes = @('Invoke-VLiteS8SafetyProbes', 'New-VLiteS8SafetyProbeSeams'); ReadLedger = @('Read-VLiteS8Ledger')
+    ExportRequired = @('Test-VLiteS8EvidenceExportRequired'); Exporter = @('Export-VLiteS8Evidence'); Cleanup = @('Invoke-VLiteS8Cleanup') }
+$script:VLiteS8RehearsalPhaseTwoParameters = @('StepGate', 'AttestExclusiveResourceGroup', 'AllowNoProducerPolicy', 'Result')
+
+function Assert-VLiteS8RehearsalWired([Collections.IDictionary]$Seams, [Collections.IDictionary]$Needs) {
+    $missing = [Collections.Generic.List[string]]::new()
+    foreach ($seam in @($Needs.Keys)) {
+        if ($null -ne $Seams -and $Seams.Contains($seam)) { continue }
+        foreach ($name in @($Needs[$seam])) { if (-not (Test-Path -LiteralPath "Function:\$name")) { $missing.Add([string]$name) } }
+        if ([string]::Equals([string]$seam, 'PhaseTwo', [StringComparison]::Ordinal) -and (Test-Path -LiteralPath 'Function:\Invoke-VLiteS8PhaseTwo')) {
+            $parameters = (Get-Command -Name 'Invoke-VLiteS8PhaseTwo' -CommandType Function).Parameters
+            foreach ($parameter in $script:VLiteS8RehearsalPhaseTwoParameters) {
+                if (-not $parameters.ContainsKey($parameter)) { $missing.Add("Invoke-VLiteS8PhaseTwo -$parameter") }
+            }
+        }
+    }
+    if ($missing.Count -gt 0) { throw ('s8_rehearsal_refused: not wired: ' + ($missing -join ', ')) }
+}
 
 function Get-VLiteS8RehearsalSeams([Collections.IDictionary]$Seams) {
     # The live parts, each replaceable by a test; an unknown name or a non-script-block refuses.
@@ -63,7 +85,10 @@ function Get-VLiteS8RehearsalSeams([Collections.IDictionary]$Seams) {
             Invoke-VLiteS8SafetyProbes -Plan $Plan -Ledger $Ledger -Seams (New-VLiteS8SafetyProbeSeams -Transport $Transport -Persist $Persist)
         }
         ReadLedger = { param([string]$Path, $Plan) Read-VLiteS8Ledger $Path $Plan }
-        ExportRequired = { param($Plan, $Ledger) Test-VLiteS8EvidenceExportRequired -Plan $Plan -Ledger $Ledger }
+        ExportRequired = {
+            param($Plan, $Ledger, [string]$EvidenceDirectory)
+            Test-VLiteS8EvidenceExportRequired -Plan $Plan -Ledger $Ledger -EvidenceDirectory $EvidenceDirectory
+        }
         Exporter = { param($Target, [string]$OutputRoot) Export-VLiteS8Evidence -Target $Target -OutputRoot $OutputRoot }
         Cleanup = {
             param($Plan, [string]$LedgerPath, [string]$BaselinePath, [scriptblock]$Transport, $Export, [string]$EvidenceDirectory,
@@ -302,6 +327,7 @@ function Invoke-VLiteS8Rehearsal {
         [Collections.IDictionary]$Record = [ordered]@{})
     $seam = Get-VLiteS8RehearsalSeams $Seams
     if (-not $AttestExclusiveResourceGroup) { throw $script:VLiteS8RehearsalAttestRefusal }
+    Assert-VLiteS8RehearsalWired $Seams $script:VLiteS8RehearsalNeeds
     $folder = Assert-VLiteS8RehearsalFolder $InputRoot $Inputs
     foreach ($name in @($script:VLiteS8RehearsalResultName, $script:VLiteS8RehearsalRecordName)) {
         $path = [IO.Path]::Combine($folder, $name)
@@ -396,7 +422,7 @@ function Invoke-VLiteS8Rehearsal {
         try {
             $ledger = & $seam['ReadLedger'] $LedgerPath $result['plan']
             $export = $null
-            if (& $seam['ExportRequired'] $result['plan'] $ledger) {
+            if (& $seam['ExportRequired'] $result['plan'] $ledger $folder) {
                 $export = Invoke-VLiteS8RehearsalExport $folder $result['plan'] $seam['Exporter']
                 $Record.export = [ordered]@{ folder = $export['folder']; manifestSha256 = $export['manifestSha256']
                     blobs = $export['blobs']; bytes = $export['bytes'] }

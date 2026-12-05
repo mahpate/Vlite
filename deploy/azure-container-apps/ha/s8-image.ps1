@@ -16,7 +16,8 @@ Phase 1 runs from its own external s8-image-inputs manifest, before the deployme
   ruling 9) and writes it create-only: s8-inputs' configurations.localImageHelp. A refusal there
   still leaves the receipt.
 Every Azure-facing step goes through the injectable transport and runner, so the suites run it
-offline. The CLI refuses Image until the coordinator's go; a failure after the ACR create leaves
+offline. The CLI runs Image only under the go for Image at the candidate commit (s8-go.ps1) and with
+-AttestExclusiveResourceGroup (rehearsal rulings 1 and 6); a failure after the ACR create leaves
 it to exact-ID cleanup under the phase-1 plan, ledger and baseline.
 #>
 
@@ -221,14 +222,17 @@ function ConvertTo-VLiteS8ImageReceiptBytes($Receipt) {
 
 function Invoke-VLiteS8ImagePhase {
     # Phase 1, offline-testable: the transport and runner are injected. Returns the plan, ledger,
-    # baseline hash, receipt and the help's hash and run ID; the CLI refuses Image until the coordinator's go.
+    # baseline hash, receipt and the help's hash and run ID. -Mode Image (Invoke-VLiteS8ImageMode) calls it under the
+    # go for Image, with -AttestExclusiveResourceGroup, which the plan and so the ACR's ledger records then carry
+    # (rehearsal ruling 6).
     param($Inputs, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath,
         [string]$BaselinePath, [string]$ReceiptPath, [string]$HelpPath, [string]$Repository = $script:VLiteS8Repo,
         [string]$BuildRoot = [IO.Path]::GetTempPath(), [scriptblock]$Runner = $script:VLiteS8BuildRunner,
-        [scriptblock]$Remove = { param($Path) [IO.Directory]::Delete($Path, $true) })
+        [scriptblock]$Remove = { param($Path) [IO.Directory]::Delete($Path, $true) }, [switch]$AttestExclusiveResourceGroup)
     $validation = Test-VLiteS8ImageInputs $Inputs $LocalState
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
     $plan = New-VLiteS8ImagePlan $Inputs
+    if ($AttestExclusiveResourceGroup) { $plan.exclusiveResourceGroup = $true }
     $outputs = @{}
     foreach ($pair in @(@('ledger', $LedgerPath), @('baseline', $BaselinePath), @('image receipt', $ReceiptPath), @('image help', $HelpPath))) {
         $outputs[$pair[0]] = Assert-VLiteS8ExternalPath $pair[1] $pair[0]

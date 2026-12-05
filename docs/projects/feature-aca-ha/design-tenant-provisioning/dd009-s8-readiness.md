@@ -1,6 +1,6 @@
 # DD-009 S8 live-campaign readiness (offline)
 
-- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below), F2g, the per-command driver jobs, rebased onto it, the C4 collector's owner review and conformance to decision 36, and the second writer's drop (decision 35(h)). `-Mode Run` and `-Mode Image` refuse until the coordinator's go, which waits for the product work in section 2.
+- **Status: not ready for a live run.** Coordinator decision 21 assigned the offline-testable S8 harness to the HA CI green session, under the user's delegation ("Don't stop untill HA is delivered, take your best judement in my absens for any approval"). Its slices land on `mahpate-ha-ci-green`: F2 and its follow-ups F2b to F2f and F2h, then the safety hardening with its owner review (below), F2g, the per-command driver jobs, rebased onto it, the C4 collector's owner review and conformance to decision 36, and the second writer's drop (decision 35(h)). `-Mode Run` refuses until the coordinator's go, which waits for the product work in section 2. `-Mode Image` and `-Mode Rehearsal` refuse until the rehearsal's narrower go (section 2).
 - **No live action.** No slice made an Azure call (not even a read), dispatched CI or changed a PRD. The suites run every Azure-facing path against a fake ARM and fake runners.
 - **What this describes.** The harness in `deploy/azure-container-apps/ha/`, cited by function name:
   - `qualify-disposable-writer.ps1`: inputs, plan, ledger, creates, cleanup, postflight and the CLI;
@@ -16,7 +16,7 @@
 
 ### Modes
 
-`qualify-disposable-writer.ps1 -Mode <mode> -Manifest <file>` reads a manifest outside the checkout. Postflight also takes `-Ledger` and `-Baseline`, both outside the checkout. Every mode prints its status, `qualification=INCOMPLETE`, `azureCalls=<count>` and `reasons=[...]`; a refusal exits 1.
+`qualify-disposable-writer.ps1 -Mode <mode> -Manifest <file>` reads a manifest outside the checkout. Postflight and Rehearsal also take `-Ledger` and `-Baseline`, and Image takes `-Ledger`, `-Baseline`, `-Receipt` and `-ImageHelp`, phase 1's four new files; all are outside the checkout. Every mode prints its status, `qualification=INCOMPLETE`, `azureCalls=<count>` and `reasons=[...]`. A refusal exits 1, and so does a rehearsal unless it stopped as planned with its probes and cleanup done.
 
 | Mode | Manifest | Azure calls | Prints |
 |---|---|---|---|
@@ -24,12 +24,14 @@
 | `Plan` | `s8-image-inputs` version 1 | none | `S8_PLAN`: phase 1's plan and `commands=`, its exact command list |
 | `Plan` | `s8-inputs` version 8 | none | `S8_PLAN`: phase 2's plan, `commands=` and `scenarios=` (section 6) |
 | `Tool` | any, with `runId` and `candidateSha` | none | `S8_TOOL_BUILT` and `tools=`: the harness's own `vlite-server` build of `candidateSha` (section 5) |
-| `Image` | any | none | always `S8_REFUSED` until the go |
+| `Image` | `s8-image-inputs` version 1 | phase 1: the run ACR's create, the image build and its help run | `S8_IMAGE_BUILT`, `go=` and `image=` ([`dd009-s8-image-help.md`](dd009-s8-image-help.md)); `S8_REFUSED` without the attestation or the go for Image |
+| `Rehearsal` | `s8-inputs` version 8, in the run's private folder | phase 2 to its planned stop, then C4's GETs, the safety probes, the export and cleanup | `S8_REHEARSAL_STOPPED` and `stop=`, `probes=`, `cleanup=`, `phase2Result=` and `rehearsal=` ([`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)); `S8_REFUSED` without the attestation or the go for Rehearsal, and as not wired until the probes and cleanup are on the line |
 | `Run` | `s8-inputs` version 8 | none | `S8_REFUSED` until the go, after the same validation; without `producerPolicyApproval` it also names that refusal (h-wiring D4) |
 | `Postflight` | `s8-inputs` version 8 | reads only | `S8_POSTFLIGHT_CLEAN` and `postflight=` with the four counts |
 
-- Phase 1 (`Invoke-VLiteS8ImagePhase`) and phase 2 up to its checkpoint (`Invoke-VLiteS8PhaseTwo`) are implemented. Until the go, only the suites call them, with a fake ARM, fake runners and fake log and evidence senders.
-- `Image` and `Run` also require `-AttestExclusiveResourceGroup`: exclusive write use of the group for the whole run (`dd009-s8-safety.md`). With or without it, both refuse until the go.
+- Phase 1 (`Invoke-VLiteS8ImagePhase`) and phase 2 through its checkpoint and foundation (`Invoke-VLiteS8PhaseTwo`) are implemented. `Image` and `Rehearsal` call them only under the go for their mode at the candidate commit ([`dd009-s8-go.md`](dd009-s8-go.md)), and no commit carries one yet. Until then only the suites run them, with a fake ARM, fake runners and fake log and evidence senders.
+- `Image`, `Rehearsal` and `Run` also require `-AttestExclusiveResourceGroup`: exclusive write use of the group for the whole run (`dd009-s8-safety.md`). Every ledger record then carries it (rehearsal ruling 6). Without it, `Image` and `Rehearsal` refuse before anything else, and `Run` names it among its reasons. `Run` refuses until the campaign's go in any case.
+- Phase 2 takes a `-StepGate`, which runs before each step that starts new Azure work (`$script:VLiteS8PhaseTwoGates`: the start check, the preflight, the creates, the apps, the evidence readiness, the seed, the binding and control steps, the request jobs, the checkpoint and the foundation). A throw there stops phase 2 before the step; the rehearsal's gate enforces the active window (ruling 12).
 - Postflight runs after the input window, so it re-derives the plan without the freshness and checkout checks. Its transport admits only Inventory and GetExact (`New-VLiteS8ReadOnlyTransport`).
 - The printed command lists are exact: each ARM request the transport sends, each Log Analytics query and evidence-container request, and each local command with its arguments. Values that exist only at run time are placeholders: `<repository>`, `<worktree>`, `<keygen-dir>`, an identity grant's principal, the secret values, a step's `<execution>`, the binding read's `<timespan>` and an evidence object's `<raw-sha256>`. The run actor's grant prints its principal and type, which `runActor` fixes at plan time. `Assert-VLiteS8CommandScope` refuses a list that reaches beyond the group, the run, its Log Analytics workspace and its evidence container.
 
@@ -315,7 +317,7 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 
 ## 2. What the live run still waits for
 
-`-Mode Run` and `-Mode Image` refuse until the coordinator's go, with `$script:VLiteS8LiveRefusal`: "live campaign not authorized: it waits for the coordinator go (after S2c/S2d, S3 (d), S5 slice E with CR-S4-1, S6 wiring and S7)". The coordinator gives it only when the product side is ready for the campaign. The rehearsal's go is a separate, narrower one: a coordinator-reviewed commit that unlocks `-Mode Image` and `-Mode Rehearsal` for one candidate commit for 72 hours, while `-Mode Run` keeps its refusal ([`dd009-s8-rehearsal.md`](dd009-s8-rehearsal.md), the coordinator's ruling 1 of 2026-12-05). Beyond the go:
+`-Mode Run` refuses until the coordinator's go, with `$script:VLiteS8LiveRefusal`: "live campaign not authorized: it waits for the coordinator go (after S2c/S2d, S3 (d), S5 slice E with CR-S4-1, S6 wiring and S7)". The coordinator gives it only when the product side is ready for the campaign. The rehearsal's go is a separate, narrower one: a coordinator-reviewed commit that unlocks `-Mode Image` and `-Mode Rehearsal` for one candidate commit for 72 hours (`s8-go.ps1`, [`dd009-s8-go.md`](dd009-s8-go.md)), while `-Mode Run` keeps its refusal ([`dd009-s8-rehearsal.md`](dd009-s8-rehearsal.md), the coordinator's ruling 1 of 2026-12-05). Until such a commit exists, `-Mode Image` and `-Mode Rehearsal` refuse at their go, and `-Mode Rehearsal` refuses as not wired until R2b's probes and S3's cleanup are on the line. Beyond the go:
 
 | Prerequisite | What waits for it | How the harness holds it |
 |---|---|---|
@@ -363,10 +365,10 @@ Every create, import and delete is ledgered in an external `ledger.jsonl` (`New-
 | G4 fresh install | 20(a), amended by 23(c) | S8-03 is the seeded install: seed-publish, then the bootstrap transfer. The fresh install is an offline refusal row | Not live-qualified (E4 ruling 1) |
 | G5 barrier control | 20(b) | Production image only. Bodies with `VLITE_HA_CONTROL` refuse. Platform faults are revision actions | Barrier cases are S7's |
 | G6 attempt witnesses | 20(c), 25(c) | `ConvertFrom-VLiteS8WitnessEvent` admits exactly 25(c)'s fields | Live collection is the driver's |
-| G7 image path | 20(d) | Phase 1 and its receipt; the phase-1 baseline is bound into phase 2 | Image refuses until the go |
+| G7 image path | 20(d) | Phase 1 and its receipt; the phase-1 baseline is bound into phase 2 | Image refuses until its go |
 | G8 run tags | | The harness adds the run tags to each body before hashing it | |
 | G9 inventory scope | 20(e) | Assignments at or under the group, with inherited ones dropped; the target group and the `ME_` groups | |
-| G10 transport, creates, CLI | 21 | `s8-arm-transport.ps1`, the ledgered creates, the apps and job, the driver step jobs and the environment's core quota (item 5, F2g), Tool, Image and Postflight modes, and the exact command lists | Run refuses until the go |
+| G10 transport, creates, CLI | 21 | `s8-arm-transport.ps1`, the ledgered creates, the apps and job, the driver step jobs and the environment's core quota (item 5, F2g), Tool, Image, Rehearsal and Postflight modes, and the exact command lists | Run refuses until the go |
 | G11 reader | 20(f), amended by 26 (Q7, Q9) and 32 | No reader input and no pins container. Since F2f the plan has no reader at all: no identity, app, grant, body, secret set or control container | CR-HA-R1 (section 2) |
 | G12 capacity input | 24(d) | `configurations.capacity` stays hash-only | The generator (section 8) |
 | G13 originals | 20(e) | Constants that each manifest repeats | |
@@ -375,29 +377,33 @@ Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the s
 
 ## 4. Offline suites
 
-The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the nineteen S8 suites on Windows PowerShell 5.1 as well, in four parallel legs (the harness suite alone on each shell, and the rest on each shell). Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the twenty-three S8 suites on Windows PowerShell 5.1 as well, in four parallel legs (the harness suite alone on each shell, and the rest on each shell). Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the fifteen modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-image-help.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1` and the rest), with phase 2 through the foundation over the fake ARM | 3434 checks | C3_51_COUNT |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the fifteen modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-image-help.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1` and the rest), with phase 2 through the foundation over the fake ARM | 3434 checks | 3434 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 603 checks | 603 checks |
-| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 664 checks | 664 checks |
+| `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 667 checks | 667 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 553 checks | 553 checks |
 | `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 641 checks | 641 checks |
 | `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 184 checks | 184 checks |
 | `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the evidence container's readiness probe, the create-only evidence publisher and reader, and the fixed-name publisher (decision 41), against a fake Blob service, with a 64 MiB `text/plain` log path | 483 checks | 483 checks |
-| `s8-evidence-export.test.ps1` | `s8-evidence-export.ps1`: the evidence exporter (rehearsal ruling 4; not yet wired), which copies the whole evidence container to a private local directory before cleanup, against fake list and blob senders and the live list sender's seams ([`dd009-s8-evidence-export.md`](dd009-s8-evidence-export.md)) | 31119 checks | 31119 checks |
+| `s8-evidence-export.test.ps1` | `s8-evidence-export.ps1`: the evidence exporter (rehearsal ruling 4), which the rehearsal calls before cleanup and which copies the whole evidence container to a private local directory, against fake list and blob senders and the live list sender's seams ([`dd009-s8-evidence-export.md`](dd009-s8-evidence-export.md)) | 31119 checks | 31119 checks |
 | `s8-log-channel.test.ps1` | `s8-log-channel.ps1`: a driver step's output lines, the app witness rows and the Log Analytics preflight, against fake query and ARM APIs | 547 checks | 547 checks |
-| `s8-producer-policy.test.ps1` | `s8-producer-policy.ps1`: W1a, the producer policy at the product's path, and its closure (decision 41 ruling 3), with drv conformed to W6 (`drv.requests`) | 264 checks | 264 checks |
-| `s8-acceptor-policy.test.ps1` | `s8-acceptor-policy.ps1`: W1b's draft, its required cases resolved in the source, and its jobs in `ci.yml` ([`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md)) | 78 checks | 78 checks |
+| `s8-producer-policy.test.ps1` | `s8-producer-policy.ps1`: W1a, the producer policy at the product's path, and its closure (decision 41 ruling 3), with drv conformed to W6 (`drv.requests`) | 271 checks | 271 checks |
+| `s8-acceptor-policy.test.ps1` | `s8-acceptor-policy.ps1`: W1b's draft, its required cases resolved in the source, and its jobs in `ci.yml` ([`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md)) | 81 checks | 81 checks |
 | `s8-github-capture.test.ps1` | `s8-github-capture.ps1`: the raw run, job and log that W2 retains (not yet wired), against a fake GitHub API ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) | 284 checks | 284 checks |
 | `s8-s7-provenance.test.ps1` | `s8-s7-provenance.ps1`: W2's producer (not yet wired), against P3c's golden vector, the committed W1b and fake GitHub and store APIs ([`dd009-s8-s7-provenance.md`](dd009-s8-s7-provenance.md)) | 288 checks | 288 checks |
 | `s8-d9-prerequisites.test.ps1` | `s8-d9-prerequisites.ps1`: W3's producer, the D9 candidate's three prerequisites from one CI run (not yet wired), against fake GitHub and store APIs and the committed W1b, its residual names, and the product's golden vectors (`d9_readers/prerequisite_vectors.json`) ([`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md)) | 201 checks | 201 checks |
 | `s8-d9-candidate.test.ps1` | `s8-d9-candidate.ps1`: B-D9's candidate assembler (not yet wired), against G's static rules and two vectors the product computed (`d9_readers/candidate_vectors.json`) ([`dd009-s8-d9-candidate.md`](dd009-s8-d9-candidate.md)) | 160 checks | 160 checks |
 | `s8-successor-route.test.ps1` | `s8-successor-route.ps1`: the route a staged suffix run claims (CR-I8-2, the addendum's amendment 1; not yet wired), against the addendum's route vector ([`dd009-s8-successor-route.md`](dd009-s8-successor-route.md)) | 102 checks | 102 checks |
-| `s8-ordinal.test.ps1` | Every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`: ruling 6's AST guard against culture-sensitive comparisons, with nine modules pending its phase 2 ([`dd009-s8-ordinal.md`](dd009-s8-ordinal.md)) | 57 checks | 57 checks |
-| `s8-foundation.test.ps1` | `s8-foundation.ps1`: C3's platform check, the ReadRaw sender, the CANDIDATE gate, the retained ledger, the original app's baseline template, and the foundation's reads and commands against ReadRaw's admission. Phase 2's end through the foundation runs in `qualify-disposable-writer.test.ps1`, over the fake ARM | 128 checks | 128 checks |
+| `s8-ordinal.test.ps1` | Every non-test `s8-*.ps1` module and `qualify-disposable-writer.ps1`: ruling 6's AST guard against culture-sensitive comparisons, with nine modules pending its phase 2 ([`dd009-s8-ordinal.md`](dd009-s8-ordinal.md)) | 65 checks | 65 checks |
+| `s8-foundation.test.ps1` | `s8-foundation.ps1`: C3's platform check, the ReadRaw sender, the CANDIDATE gate, the retained ledger, the original app's baseline template, and the foundation's reads and commands against ReadRaw's admission. Phase 2's end through the foundation runs in `qualify-disposable-writer.test.ps1`, over the fake ARM | 130 checks | 130 checks |
 | `s8-d9-step.test.ps1` | `s8-d9-step.ps1`: B-D9 part 2's D9 request step under S5's d9-accept contract (not yet wired), against the product's candidate vectors (`d9_readers/candidate_vectors.json`), the real request envelope and the log channel's reader ([`dd009-s8-d9-step.md`](dd009-s8-d9-step.md)) | 794 checks | 794 checks |
+| `s8-image-help.test.ps1` | `s8-image-help.ps1`: the image's own help, run by `az acr run` against the receipt's digest and read from `az acr task logs` (rehearsal ruling 9), against a fake runner ([`dd009-s8-image-help.md`](dd009-s8-image-help.md)) | 110 checks | 110 checks |
+| `s8-go.test.ps1` | `s8-go.ps1`: the go commit that unlocks `Image` and `Rehearsal` for one candidate for 72 hours (rehearsal ruling 1), against real temporary Git repositories ([`dd009-s8-go.md`](dd009-s8-go.md)) | 96 checks | 96 checks |
+| `s8-evidence-dir.test.ps1` | `s8-evidence-dir.ps1`: the run's private evidence folder and its create-only files (rehearsal ruling 11), with real ACLs and junctions ([`dd009-s8-evidence-dir.md`](dd009-s8-evidence-dir.md)) | 85 checks | 85 checks |
+| `s8-rehearsal.test.ps1` | `s8-rehearsal.ps1`: `-Mode Rehearsal`'s orchestration, with every live part a stub ([`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)) | 153 checks | 153 checks |
 | `disposable-writer-template.test.ps1` | `templates.ps1`, disposable branch, through `deploy.ps1` | 171 refusals | not run (needs 7.2) |
 | `test.ps1` | `templates.ps1` and `deploy.ps1`, legacy branch, with a recording mock | passes; prints no count | not run (needs 7.2) |
 | `measure-gateway`, `measure`, `qualification-protocol`, `route-inventory-collection`, `runtime-capability-help`, `secret-materialization`, `secret-observation`, `secret-projection-collection`, `secret-projection` | their scripts | each passes; none prints a count | not run by CI |
@@ -764,7 +770,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
     - `platform` from the admitted capacity file;
     - `phase1_plan` from `image.phase1Inputs` (`s8-inputs` version 8), whose canonical bytes must hash to the receipt's `phase1PlanSha256`; it is retained create-only, as `phase2_plan` is.
   - It gates on `CANDIDATE`. The C4 collector binds the originals to the phase-1 baseline (`Expected.originalTemplates`), takes the stage's census from the retained ledger, and respells ARM's other spelling of listed IDs (`ConvertTo-VLiteS8C4Spelling`). The run actor's token gives `directoryId` from its `tid`. W1a's closure gains `s8-foundation.ps1`, so W1a is regenerated;
-  - green: `qualify-disposable-writer.test.ps1` 3434 checks on pwsh and C3_51_COUNT on 5.1; `s8-foundation.test.ps1` 128; `s8-c4-evidence.test.ps1` 553; `s8-producer-policy.test.ps1` 151; `s8-ordinal.test.ps1` 53, with `s8-foundation.ps1` at zero violations;
+  - green: `qualify-disposable-writer.test.ps1` 3434 checks on both shells; `s8-foundation.test.ps1` 128; `s8-c4-evidence.test.ps1` 553; `s8-producer-policy.test.ps1` 151; `s8-ordinal.test.ps1` 53, with `s8-foundation.ps1` at zero violations;
   - red first: on both shells the foundation suite fails at its first check against a stub module that keeps the constants and empties the six functions. C4's 12 new checks failed against `b22f9379`'s collector ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Executed evidence");
   - mutants: the foundation's 25 and C4's D54-D67 are all killed on both shells. Both comment-only controls survive;
   - two latent test defects fixed:

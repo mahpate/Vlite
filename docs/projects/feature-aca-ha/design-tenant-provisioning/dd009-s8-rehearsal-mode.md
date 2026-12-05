@@ -15,15 +15,18 @@ In order:
    and the active window's start.
 3. Phase 2 (`Invoke-VLiteS8PhaseTwo`). It receives the step gate, `AllowNoProducerPolicy` exactly when the inputs
    carry no producer policy approval, and the exclusive resource group attestation. Its stop message is caught.
-4. Phase 2's result, written create-only as `phase2-result.json`. Its SHA-256 is the outcome's `phase2Result` (ruling 7).
+4. Phase 2's result, written create-only as `phase2-result.json`. Its SHA-256 is the outcome's `phase2Result`
+   (ruling 7).
 5. After D4's checkpoint stop, without an approval only: the gate for `c4`, then the GET-only C4 collection
    over the ledger the checkpoint retained, and its evaluation (ruling 10).
 6. After a planned stop only: the gate for `probes`, then the safety probes (ruling 3).
    Each probe record is written create-only as `safety-probe-<nn>.json` before the probe acts on it.
 7. If phase 2 left no ledger, cleanup is `phase-1-only`: the operator settles phase 1's ACR with `-Mode Cleanup`,
    under phase 1's manifest, ledger and baseline.
-8. Otherwise the ledger is read, and the export runs if cleanup requires one, into the run folder's next free
-   `export-<k>` (ruling 4). Then the controller observations are taken, and cleanup runs (ruling 5).
+8. Otherwise the ledger is read. Cleanup's predicate, given that ledger and the run folder, decides whether the export
+   runs, into the run folder's next free `export-<k>` (ruling 4). Once cleanup has stood on its own local export in
+   that folder, the local export decides every rerun. Then the controller observations are taken, and cleanup runs
+   (ruling 5).
 9. `rehearsal.json`, whatever happened after the refusals.
 
 ## The planned stop
@@ -93,14 +96,15 @@ A result that can't be written is recorded as `phase2ResultError`, and the rehea
 
 1. An unknown seam name, or a seam that isn't a script block.
 2. `exclusive resource group write-use attestation required` (ruling 6).
-3. The folder: the inputs aren't a map, or the manifest's directory isn't the run's private folder named by its run ID.
-4. The rerun: the folder already holds `phase2-result.json` or `rehearsal.json`. A rerun takes a new run ID (ruling 13).
-5. The ledger path is empty or already exists. Phase 2 never replaces a ledger, and cleanup never takes another run's.
-6. The validation's reasons, or a malformed validation result.
-7. The go's refusal, then the plan's.
-8. The baseline: missing or inside the checkout, not the file the plan binds, or without a round-trip `capturedAtUtc`.
-9. `limits.activeSeconds` or `limits.cleanupSeconds` isn't a number above 0.
-10. The senders lack a log or an evidence sender.
+3. The wiring: `s8_rehearsal_refused: not wired: <names>` (see [Wiring](#wiring)).
+4. The folder: the inputs aren't a map, or the manifest's directory isn't the run's private folder named by its run ID.
+5. The rerun: the folder already holds `phase2-result.json` or `rehearsal.json`. A rerun takes a new run ID (ruling 13).
+6. The ledger path is empty or already exists. Phase 2 never replaces a ledger, and cleanup never takes another run's.
+7. The validation's reasons, or a malformed validation result.
+8. The go's refusal, then the plan's.
+9. The baseline: missing or inside the checkout, not the file the plan binds, or without a round-trip `capturedAtUtc`.
+10. `limits.activeSeconds` or `limits.cleanupSeconds` isn't a number above 0.
+11. The senders lack a log or an evidence sender.
 
 None of these writes anything into the run folder or reaches phase 2.
 
@@ -113,8 +117,26 @@ The module calls functions that other slices own:
 - S3's `Test-VLiteS8EvidenceExportRequired` and `Invoke-VLiteS8Cleanup` (`s8-cleanup.ps1`);
 - the exporter's `Export-VLiteS8Evidence` (`s8-evidence-export.ps1`).
 
-The CLI's `-Mode Rehearsal` calls `Invoke-VLiteS8Rehearsal` with the live transport. The suite replaces each of these
-with a seam, so it doesn't depend on them.
+Before anything else after the attestation, `Assert-VLiteS8RehearsalWired` checks two things:
+
+- every seam the caller doesn't replace finds its live functions;
+- phase 2 takes `-StepGate`, `-AttestExclusiveResourceGroup`, `-AllowNoProducerPolicy` and `-Result`.
+
+Otherwise it refuses `s8_rehearsal_refused: not wired: <names>`, naming each missing function. So a rehearsal never
+creates what it can't then probe, export or clean up. Until R2b's probes and S3's cleanup are on the line,
+`-Mode Rehearsal` refuses this way. The suite replaces each of these with a seam, so it doesn't depend on them.
+
+QDW loads this module after the foundation, and `-Mode Rehearsal` runs `Invoke-VLiteS8Rehearsal` through
+`Invoke-VLiteS8Qualification`. The command line is:
+
+`qualify-disposable-writer.ps1 -Mode Rehearsal -Manifest <run folder>\<s8-inputs> -Ledger <path> -Baseline <path>
+-AttestExclusiveResourceGroup`
+
+- The CLI builds the live ARM transport over the run's exact IDs (`New-VLiteS8LiveTransport`). It takes the Azure CLI
+  token at its first request.
+- A refusal before phase 2 prints `S8_REFUSED` with `azureCalls=0`, and exits 1.
+- Otherwise the CLI prints the outcome, then its `stop`, `probes`, `cleanup`, `phase2Result` and `rehearsal` lines.
+  It exits 0 only for a planned stop whose probes and cleanup are both `done`.
 
 ## Executed checks
 
@@ -129,9 +151,9 @@ Results on 2026-12-05:
 | Windows PowerShell 5.1 | 146 checks passed | R01-R36 killed | R00 survived, 146 checks passed | Failed the suite |
 
 Run the file normally for the base suite. Add `-Mutants` for the in-file find-and-replace mutants, and `-RedFirst` for
-the always-planned stub. Each changed module is parsed, then run in a fresh process of the same shell. A mutant must fail
-a suite assertion; a crash or setup failure doesn't count as a kill. The ordinal guard (`s8-ordinal.test.ps1`) reports
-no violation in the module.
+the always-planned stub. Each changed module is parsed, then run in a fresh process of the same shell. A mutant must
+fail a suite assertion; a crash or setup failure doesn't count as a kill. The ordinal guard (`s8-ordinal.test.ps1`)
+reports no violation in the module.
 
 The suite covers:
 
@@ -146,8 +168,9 @@ The suite covers:
 - an unwritable result, the plain form's conversions and bounds, and the stop classes and the gate directly.
 
 The mutants weaken each refusal, the window's boundary and checks, the stop classes, the C4 and probe ordering,
-the export decision, the controller observations, the phase-1-only test, the export folder and manifest checks,
-the limits' rounding, the result and probe files, the call counter and the plain form.
+the export decision and the run folder it is given, the controller observations, the phase-1-only test, the export
+folder and manifest checks, the limits' rounding, the result and probe files, the call counter, the plain form, and the
+wiring check's three parts (a replaced seam, phase 2's parameters, and the call itself).
 
 ## Residual trust
 

@@ -1011,13 +1011,25 @@ try {
     Refuses { Invoke-VLiteS8Transport ValidateInputs $deny @{ action = 'Inventory' } } 'offline'
     Refuses { Invoke-VLiteS8Transport Plan $deny @{ action = 'Inventory' } } 'offline'
     Assert ($script:Calls.Count -eq 0) 'Offline dispatcher reached injected transport'
-    foreach ($mode in 'Run', 'Image') {
+    $live = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
+    Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) 'Run did not refuse the live campaign'
+    Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') 'Run touched transport or did not refuse'
+    # Rehearsal rulings 1 and 6: Image and Rehearsal wait for their go, not the campaign's, and without the
+    # attestation they refuse before anything else, Azure included.
+    foreach ($mode in 'Image', 'Rehearsal') {
         $live = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny
-        Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) "$mode did not refuse the live campaign"
-        Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') "$mode touched transport or did not refuse"
+        Assert ((@($live.reasons) -join '|') -ceq 'exclusive resource group write-use attestation required') "$mode did not refuse first for the attestation: $($live.reasons -join '; ')"
+        Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED' -and
+            $live.exclusiveResourceGroup -eq $false) "$mode touched transport or did not refuse"
     }
+    # With the attestation, Rehearsal refuses next unless every default seam finds its live functions. Until R2b's probes
+    # and S3's cleanup land, it refuses as not wired: a rehearsal never creates what it can't then probe or clean up.
+    $unwiredRehearsal = 's8_rehearsal_refused: not wired: Invoke-VLiteS8SafetyProbes, New-VLiteS8SafetyProbeSeams, Test-VLiteS8EvidenceExportRequired, Invoke-VLiteS8Cleanup'
+    $live = Invoke-VLiteS8Qualification Rehearsal $manifest $scratch $local $deny -AttestExclusiveResourceGroup
+    Assert ((@($live.reasons) -join '|') -ceq $unwiredRehearsal -and $live.status -ceq 'S8_REFUSED' -and $live.azureCalls -eq 0 -and
+        $script:Calls.Count -eq 0 -and $live.exclusiveResourceGroup -eq $true) "Rehearsal ran unwired: $($live.reasons -join '; ')"
     # Decision 36 item 6: only phase 2 asks who the run actor is, after its start check.
-    Assert ($script:LiveActorProbeCalls -eq 0) 'ValidateInputs, Plan, Run or Image called the run-actor probe'
+    Assert ($script:LiveActorProbeCalls -eq 0) 'ValidateInputs, Plan, Run, Image or Rehearsal called the run-actor probe'
     Assert ($script:VLiteS8LiveRefusal -cmatch '\Alive campaign not authorized: it waits for the coordinator go') 'Live refusal wording changed'
     $hostExecutable = (Get-Process -Id $PID).Path
     $entryPoint = Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'
@@ -1026,14 +1038,26 @@ try {
     $env:AZURE_CONFIG_DIR = Join-Path $scratch 'no-azure-profile'
     $null = New-Item -ItemType Directory $env:AZURE_CONFIG_DIR
     try {
-        foreach ($mode in 'Run', 'Image') {
+        foreach ($mode in 'Run', 'Image', 'Rehearsal') {
             $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode)
             Assert ($LASTEXITCODE -eq 1) "CLI $mode refusal did not exit nonzero"
             Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") "CLI $mode refusal format changed"
-            Assert (($cliLines -join "`n").Contains('live campaign not authorized')) "CLI $mode hid the missing authorization"
+            Assert (($cliLines -join "`n").Contains('missing required input: Manifest')) "CLI $mode hid the missing manifest"
+            # Only Run still waits for the campaign's go.
+            Assert (($cliLines -join "`n").Contains('live campaign not authorized') -eq ($mode -ceq 'Run')) "CLI $mode names the campaign's go wrongly"
         }
         $manifestPath = Join-Path $scratch 'cli-manifest.json'
         [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject $manifest -Depth 50), $utf8)
+        # With a manifest, still in the mode's own order: the attestation first, even for a manifest phase 1 can't plan.
+        foreach ($mode in 'Image', 'Rehearsal') {
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode -Manifest $manifestPath)
+            Assert ($LASTEXITCODE -eq 1) "CLI $mode without the attestation did not exit nonzero"
+            Assert (($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
+                '["exclusive resource group write-use attestation required"]' + "`nexclusiveResourceGroup=false")) "CLI $mode without the attestation: $($cliLines -join ' / ')"
+        }
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Rehearsal -Manifest $manifestPath -AttestExclusiveResourceGroup)
+        Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
+            (ConvertTo-Json -InputObject @($unwiredRehearsal) -Compress) + "`nexclusiveResourceGroup=true")) "CLI Rehearsal ran unwired: $($cliLines -join ' / ')"
         $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Postflight -Manifest $manifestPath)
         Assert ($LASTEXITCODE -eq 1) 'CLI Postflight without a ledger did not refuse'
         Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI Postflight refusal format changed'
@@ -1808,7 +1832,7 @@ try {
         $material.used -is [Collections.Generic.List[string]] -and $material.used.Count -eq 0) 'Keygen material differs from the keygen outputs'
     # Keygen stderr is secret-bearing and must never cross the error/output boundary.
     $safetyRed = [Collections.Generic.List[string]]::new()
-    foreach ($liveMode in @('Image', 'Run')) {
+    foreach ($liveMode in @('Image', 'Run', 'Rehearsal')) {
         $refusal = Invoke-VLiteS8Qualification $liveMode $manifest $scratch $local
         $script:Checks++
         if (($refusal.reasons -join ';') -notmatch 'exclusive resource group' -or
@@ -2981,6 +3005,47 @@ try {
     $e2FirstWrite = [array]::IndexOf(@($e2Arm.Requests), $e2Writes[0])
     Assert (@($e2Arm.Requests | Select-Object -First $e2FirstWrite | Where-Object { $_.path -clike '*/resources?*' }).Count -ge 1) 'The baseline was not read before the registry create'
     Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 6) 'Phase 1 ran another az command'
+    Assert ((@(foreach ($line in [IO.File]::ReadAllLines($e2Paths.LedgerPath)) { (ConvertFrom-VLiteS8Json $line).exclusiveResourceGroup }) -join ',') -ceq 'False,False,False') 'Phase 1 without the attestation recorded one'
+    # -Mode Image (rehearsal rulings 1 and 6): the same phase 1 under its go and the attestation, which its ledger records
+    # carry. azureCalls is its count of ARM transport requests. The go seam stands in for the go commit.
+    $script:E2ModeTransport = New-VLiteS8ArmTransport -Send (New-VLiteS8FakeArm).Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+    $script:E2ModeRequests = 0
+    $e2ModeCounted = { param([Collections.IDictionary]$Request) $script:E2ModeRequests++; & $script:E2ModeTransport $Request }
+    $e2ModePaths = @{ LedgerPath = (Join-Path $scratch 'e2-mode-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-mode-baseline.json')
+        ReceiptPath = (Join-Path $scratch 'e2-mode-receipt.json'); HelpPath = (Join-Path $scratch 'e2-mode-help.txt') }
+    $script:E2Go = [ordered]@{ go = $sha; reviewed = ('6' * 40); modes = [string[]]@('Image'); committedAt = '2026-12-05T00:00:00Z'; expiresAt = '2026-12-08T00:00:00Z' }
+    $script:E2GoHeads = [Collections.Generic.List[string]]::new()
+    $e2PhaseOptions = @{ Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e2Runner }
+    $script:E2Calls.Clear()
+    $e2Mode = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2ModePaths -AttestExclusiveResourceGroup `
+        -ImageOptions @{ Go = { param($Head, $Now) $script:E2GoHeads.Add($Head); $script:E2Go }; PhaseOptions = $e2PhaseOptions }
+    Assert ($e2Mode.status -ceq 'S8_IMAGE_BUILT' -and @($e2Mode.reasons).Count -eq 0 -and $e2Mode.exclusiveResourceGroup -eq $true) "-Mode Image did not build: $($e2Mode.reasons -join '; ')"
+    Assert (($script:E2GoHeads -join ',') -ceq $sha -and [object]::ReferenceEquals($e2Mode.go, $script:E2Go)) 'Image did not ask the go once, for its candidate, and return it'
+    Assert ($script:E2ModeRequests -gt 0 -and $e2Mode.azureCalls -eq $script:E2ModeRequests) "Image's azureCalls ($($e2Mode.azureCalls)) is not its ARM requests ($script:E2ModeRequests)"
+    Assert (@($script:E2Calls | Where-Object { $_.line -clike 'az *' }).Count -eq 6) '-Mode Image ran another az command'
+    Assert ((Get-VLiteS8SortedKeys $e2Mode.image) -ceq 'baselineSha256,helpRunId,helpSha256,receipt,receiptSha256,reference' -and
+        $e2Mode.image.receiptSha256 -ceq (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($e2ModePaths.ReceiptPath))) -and
+        $e2Mode.image.baselineSha256 -ceq (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($e2ModePaths.BaselinePath))) -and
+        $e2Mode.image.helpSha256 -ceq (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($e2ModePaths.HelpPath))) -and $e2Mode.image.helpRunId -ceq 'cb3' -and
+        $e2Mode.image.reference -ceq "$login/vlite-s8@$($script:E2Digest)" -and $e2Mode.image.receipt.digest -ceq $script:E2Digest) 'Image returned another receipt, baseline, help or reference'
+    $e2ModeLedger = @(foreach ($line in [IO.File]::ReadAllLines($e2ModePaths.LedgerPath)) { ConvertFrom-VLiteS8Json $line })
+    Assert ((@($e2ModeLedger | ForEach-Object { "$($_.result):$($_.exclusiveResourceGroup)" }) -join ',') -ceq 'Planned:True,Dispatched:True,Confirmed:True') "-Mode Image's ledger does not carry the attestation: $(@($e2ModeLedger | ForEach-Object { $_.result }) -join ',')"
+    $e2ModeLines = @(Format-VLiteS8Result $e2Mode)
+    Assert (($e2ModeLines[0..4] -join "`n") -ceq "S8_IMAGE_BUILT`nqualification=INCOMPLETE`nazureCalls=$script:E2ModeRequests`nreasons=[]`nexclusiveResourceGroup=true" -and
+        $e2ModeLines[5] -ceq ('go=' + (ConvertTo-VLiteS8Canonical $script:E2Go)) -and $e2ModeLines[6] -ceq ('image=' + (ConvertTo-VLiteS8Canonical $e2Mode.image)) -and
+        $e2ModeLines.Count -eq 7) "-Mode Image prints otherwise: $($e2ModeLines -join ' / ')"
+    # Without its go, Image refuses before any Azure call, build or file.
+    $script:E2ModeRequests = 0
+    $script:E2Calls.Clear()
+    $e2NoGoPaths = @{ LedgerPath = (Join-Path $scratch 'e2-nogo-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-nogo-baseline.json')
+        ReceiptPath = (Join-Path $scratch 'e2-nogo-receipt.json'); HelpPath = (Join-Path $scratch 'e2-nogo-help.txt') }
+    $e2NoGo = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2NoGoPaths -AttestExclusiveResourceGroup `
+        -ImageOptions @{ Go = { param($Head, $Now) throw 's8_go_refused: absent' }; PhaseOptions = $e2PhaseOptions }
+    Assert ($e2NoGo.status -ceq 'S8_REFUSED' -and (@($e2NoGo.reasons) -join '|') -ceq 's8_go_refused: absent' -and $e2NoGo.azureCalls -eq 0 -and
+        $script:E2ModeRequests -eq 0 -and $script:E2Calls.Count -eq 0 -and -not $e2NoGo.Contains('go') -and
+        @($e2NoGoPaths.Values | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) "Image without its go did not refuse first: $($e2NoGo.reasons -join '; ')"
+    # The default seam reads the go record at the candidate commit; a head no go commit carries has none.
+    Refuses { & $script:VLiteS8ImageGo ('0' * 40) ([DateTime]::UtcNow) } '\As8_go_refused: absent\z'
     $e2Manifest = Copy-FreshManifest $manifest
     $e2Manifest.image.receipt = @{ path = 'e2-receipt.json'; sha256 = $e2.receiptSha256 }
     $e2Manifest.image.reference = $e2.reference
@@ -3322,9 +3387,25 @@ try {
         [ordered]@{ platform = [ordered]@{ os = 'linux'; architecture = 'x86_64'; filesystem = $Filesystem; binary_sha256 = $Binary } }
     }
     $e3Two = @{ writerImageCapacity = (New-HwCapacity) }
+    # Rehearsal ruling 12: the step gate runs before each step's new Azure work, given the counts of the ARM, evidence
+    # and log requests it sees. Each step does some, so their total grows strictly from one gate to the next.
+    $e3Gates = [Collections.Generic.List[string]]::new()
+    $e3Gate = { param([string]$Step) $e3Gates.Add("$Step@$($e3Arm.Requests.Count),$($e3World.State.Evidence.Count),$($e3World.State.LogUrls.Count)"); 'ignored output' }
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $e3Transport -LedgerPath $e3LedgerTwo `
-            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen -ActorProbe $runActorProbe @e3Seams -AllowNoProducerPolicy -Result $e3Two } `
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $e3Keygen -ActorProbe $runActorProbe @e3Seams -AllowNoProducerPolicy -Result $e3Two `
+            -StepGate $e3Gate -AttestExclusiveResourceGroup } `
         ('(?-i)\A' + [regex]::Escape('no producer policy approval: the foundation is not produced') + '\z')
+    $e3GateSteps = @($e3Gates | ForEach-Object { $_.Substring(0, $_.IndexOf('@')) })
+    $e3GateSeen = @($e3Gates | ForEach-Object { ,[int[]]@($_.Substring($_.IndexOf('@') + 1).Split(',')) })
+    Assert (($e3GateSteps -join ',') -ceq 'start,preflight,provision,apps,evidence,seed,binding,control,requestJobs,checkpoint' -and
+        (@($e3GateSeen[0]) -join ',') -ceq "$($e3OneRequests.Count),0,0" -and $e3GateSeen[4][1] -eq 0 -and $e3GateSeen[5][1] -gt 0 -and
+        @(for ($i = 1; $i -lt $e3GateSeen.Count; $i++) {
+            if (($e3GateSeen[$i][0] + $e3GateSeen[$i][1] + $e3GateSeen[$i][2]) -le ($e3GateSeen[$i - 1][0] + $e3GateSeen[$i - 1][1] + $e3GateSeen[$i - 1][2])) { $i }
+        }).Count -eq 0) "Phase 2 ran its gates otherwise: $($e3Gates -join ', ')"
+    $e3LedgerLines = @(foreach ($line in [IO.File]::ReadAllLines($e3LedgerTwo)) { ConvertFrom-VLiteS8Json $line })
+    Assert ($e3Two.plan.exclusiveResourceGroup -eq $true -and $e3LedgerLines.Count -gt 41 -and
+        @($e3LedgerLines | Where-Object { $_.exclusiveResourceGroup -ne $true }).Count -eq 0 -and
+        @($e3Two.ledger | Where-Object { $_.exclusiveResourceGroup -ne $true }).Count -eq 0) 'Phase 2 with the attestation left a ledger record without it'
     Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
     $e3SeedJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-seed"
@@ -4087,7 +4168,6 @@ try {
         ${function:Get-VLiteS8FaultActions} = $e4Actions
     }
     Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
-    Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
     # h-wiring steps 4 to 6 stop phase 2 with their pinned messages. A stop leaves only Confirmed or Absent operations,
     # so the run's normal cleanup removes it and postflight finds the group as phase 1 left it: the run reruns cleanly.
     # Each case runs on a fresh fake ARM holding phase 1's run ACR.
@@ -4096,7 +4176,7 @@ try {
     foreach ($key in @($hwImport.tagsExpected.Keys)) { $hwAcrTags[$key] = $hwImport.tagsExpected[$key] }
     $hwStepJobs = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-*"
     function Invoke-HwStop([string]$Label, [scriptblock]$Change, [string]$Message, $Inputs = $e3Manifest, [switch]$Live, [scriptblock]$Restore = { param($Arm, $World) },
-        $Capacity = (New-HwCapacity)) {
+        $Capacity = (New-HwCapacity), [scriptblock]$Gate = $null) {
         $arm = New-VLiteS8FakeArm
         Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
             tags = $hwAcrTags; properties = @{ loginServer = $login } }
@@ -4112,7 +4192,8 @@ try {
         # A live run has no rehearsal switch (h-wiring D4).
         $rehearsal = @{ AllowNoProducerPolicy = (-not $Live) }
         Refuses { Invoke-VLiteS8PhaseTwo -Inputs $Inputs -InputRoot $scratch -LocalState $local -Transport $transport -LedgerPath $ledgerPath `
-                -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @seams @rehearsal -Result $result } `
+                -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @seams @rehearsal -Result $result `
+                -StepGate $Gate } `
             ('(?-i)\A' + [regex]::Escape($Message) + '\z')
         $stopped = @($arm.Requests)
         Assert (@($result.ledger | Where-Object { $_.result -cnotin @('Confirmed', 'Absent') }).Count -eq 0 -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "Phase 2 ($Label) stopped with an unresolved operation, or left keygen files"
@@ -4228,7 +4309,11 @@ try {
         $hwPolicyInputs = Copy-Doc $e3Manifest
         $hwPolicyInputs.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
         $hwPolicyBytes = Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($script:VLiteS8ProducerPolicyPath)") -Bytes
-        $hwStop = Invoke-HwStop 'a live run with the approval' { param($Arm, $World) } $script:VLiteS8AfterFoundation -Inputs $hwPolicyInputs -Live
+        $hwGates = [Collections.Generic.List[string]]::new()
+        $hwGate = { param([string]$Step) $hwGates.Add($Step) }.GetNewClosure()
+        $hwStop = Invoke-HwStop 'a live run with the approval' { param($Arm, $World) } $script:VLiteS8AfterFoundation -Inputs $hwPolicyInputs -Live -Gate $hwGate
+        # Rehearsal ruling 12: with the approval, the foundation's gate is the last before the stop.
+        Assert (($hwGates -join ',') -ceq 'start,preflight,provision,apps,evidence,seed,binding,control,requestJobs,checkpoint,foundation') "The approved run ran its gates otherwise: $($hwGates -join ',')"
         $hwPolicyRef = $hwStop.Result.checkpoint.policyApproval
         $hwBlobs = $hwStop.World.State.Blobs
         $hwPolicyBlob = $hwBlobs["$hwUrl$($hwPolicyRef.name)"]
@@ -5639,6 +5724,36 @@ try {
             @($hwRequests | Where-Object { $_.path -clike '*/usages?*' }).Count -eq 0) "The preflight ($($case[0])) wrote, or read the quota, before refusing"
         Assert (-not (Test-Path -LiteralPath $hwLedger) -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "The preflight ($($case[0])) left a ledger or keygen files"
         if ($case.Count -gt 3) { Assert (& $case[3] $hwRequests) "The preflight ($($case[0])) repeated its failed read, or read on after it" }
+    }
+    # Rehearsal ruling 12: the step gates are the pinned list; a gate's output is ignored and an unknown step refuses.
+    Assert (($script:VLiteS8PhaseTwoGates -join ',') -ceq 'start,preflight,provision,apps,evidence,seed,binding,control,requestJobs,checkpoint,foundation') 'The phase-2 gates changed'
+    Assert (@(Invoke-VLiteS8StepGate { param($Step) 'output' } 'start').Count -eq 0 -and @(Invoke-VLiteS8StepGate $null 'foundation').Count -eq 0) 'A step gate''s output escaped, or no gate refused'
+    Refuses { Invoke-VLiteS8StepGate { param($Step) } 'Start' } '(?-i)\Aunknown phase-2 gate: Start\z'
+    # A gate's throw stops phase 2 before its step. At start, after keygen, nothing has reached Azure; at the
+    # preflight, only the start check's and the run-actor check's reads have. Neither ledgers, and keygen's files are gone.
+    foreach ($case in @(@('start', 'start'), @('preflight', 'start,preflight'))) {
+        $gsArm = New-F2gCapacity
+        Add-VLiteS8FakeArmItem $gsArm.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+            tags = $f2gTags; properties = @{ loginServer = $login } }
+        $gsWorld = New-HwWorld $gsArm.Arm
+        $gsSeams = $gsWorld.Seams
+        $gsLedger = Join-Path $scratch ('gate-stop-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $gsSeen = [Collections.Generic.List[string]]::new()
+        $gsStop = $case[0]
+        $gsGate = { param([string]$Step) $gsSeen.Add($Step); if ($Step -ceq $gsStop) { throw "rehearsal gate: stop before $Step" } }.GetNewClosure()
+        $gsProbed = [Collections.Generic.List[string]]::new()
+        $gsProbe = { $gsProbed.Add('probe'); & $runActorProbe }.GetNewClosure()
+        $script:D3Calls.Clear()
+        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $e3Manifest -InputRoot $scratch -LocalState $local -Transport $gsArm.Transport -LedgerPath $gsLedger `
+            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $gsProbe @gsSeams -AllowNoProducerPolicy `
+            -StepGate $gsGate } ('(?-i)\Arehearsal gate: stop before ' + $gsStop + '\z')
+        $gsRequests = @($gsArm.Arm.Requests)
+        Assert (($gsSeen -join ',') -ceq $case[1] -and $script:D3Calls.Count -eq 1) "The gate ($gsStop) did not stop phase 2 there, after keygen: $($gsSeen -join ',')"
+        Assert (-not (Test-Path -LiteralPath $gsLedger) -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) "The gate ($gsStop) left a ledger or keygen files"
+        Assert (@($gsRequests | Where-Object { $_.method -cne 'GET' -or $_.path -clike '*/usages?*' -or $_.path -clike '*/diagnosticSettings?*' }).Count -eq 0 -and
+            $gsWorld.State.LogUrls.Count -eq 0) "The gate ($gsStop) let phase 2 write, read the quota or run the preflight"
+        if ($gsStop -ceq 'start') { Assert ($gsRequests.Count -eq 0 -and $gsProbed.Count -eq 0) 'The start gate let phase 2 reach Azure or ask for the run actor' }
+        else { Assert ($gsRequests.Count -gt 0 -and $gsProbed.Count -eq 1) 'The preflight gate did not follow the start check and the run-actor check' }
     }
     # h-wiring D4: with the producer policy approval the live run, without the rehearsal switch, passes its start check
     # (here on to a short quota); if the document's bytes at that commit do not hash to the pin, it refuses before
