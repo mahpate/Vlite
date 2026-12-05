@@ -21,6 +21,12 @@ const AUTHORIZATION: &str = "B-to-K verified seed ABSENT and live C4 seam unavai
 // Empty continuation pages consume budget too; at most 1024 store requests.
 const MAX_PIN_PAGES: usize = 1024;
 
+/// The protocol of S5's accepted CR-S4-1 capability (`cr-s4-1`, decision 41
+/// section 1.6). A D9 prerequisite and W1b's `cr-s4-1` entry must both name
+/// it. Bump it when that capability's contract changes, so evidence for the
+/// earlier contract no longer qualifies.
+pub(in crate::server) const CR_S4_1_PROTOCOL: &str = "vlite.cr-s4-1/1";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hold {
