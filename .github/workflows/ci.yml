@@ -574,7 +574,11 @@ jobs:
           - { part: rest, shell: powershell.exe, timeout: 40 }
     timeout-minutes: ${{ matrix.timeout }}
     steps:
+      # Full history: the harness suite reads the history's root commit (git rev-list --max-parents=0 HEAD) as a landed
+      # commit that can never hold the producer policy document; in a shallow clone that root is HEAD itself.
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Run this leg's HA PowerShell suites, then fail if any failed
         shell: pwsh
         env:
