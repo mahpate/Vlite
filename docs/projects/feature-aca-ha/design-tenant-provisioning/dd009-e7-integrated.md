@@ -1786,7 +1786,7 @@ The serialized final-source run (`e7i-p3-final.sh`) ran §5's steps one after an
 | lib (7 named tests) | pass | 7 | 0 | 50 |
 
 - **The lib row** ran in one fresh disposable container, created 201 and deleted 202.
-- **The S7 record step** exited 0: "All 121 s7 required cases passed in 4 targets". Its `ha-azurite-result.json` gives result `pass`, policy SHA-256 `a61e985a…`, and `authority_bootstrap_azurite` 2, `ha_disposable_writer_admission` 15, `ha_disposable_writer_azurite` 97 and `lib` 7, every case `ok`.
+- **The S7 record step** exited 0: "All 121 s7 required cases passed in 4 targets". Its `ha-azurite-result.json` gives result `pass`, policy SHA-256 `a61e985a…` (the draft W1b as committed at `e0687abe`, so not evidence about an approved W1b), and `authority_bootstrap_azurite` 2, `ha_disposable_writer_admission` 15, `ha_disposable_writer_azurite` 97 and `lib` 7, every case `ok`.
 
 **Lists**, from each test binary's `--list`:
 
@@ -1807,15 +1807,15 @@ The serialized final-source run (`e7i-p3-final.sh`) ran §5's steps one after an
 - **Phase 2 part 1** landed in batch 63 (`6c311456`). S7a read its CI on that commit:
   - VLite CI run 47493445718: 37 of 37 jobs succeeded, including ha-azurite's run step and its S7 record step;
   - Dashboard UI run 47493456191: 2 of 2;
-  - ha-azurite's `ha-azurite-result.json` artifact: result `pass`, policy SHA-256 `a61e985a…` (W1b at batch 62), and all 121 S7 cases `ok`: `authority_bootstrap_azurite` 2, `ha_disposable_writer_admission` 15, `ha_disposable_writer_azurite` 97 and `lib` 7.
+  - ha-azurite's `ha-azurite-result.json` artifact: result `pass`, policy SHA-256 `a61e985a…` (W1b at batch 62: the same draft, `e0687abe`), and all 121 S7 cases `ok`: `authority_bootstrap_azurite` 2, `ha_disposable_writer_admission` 15, `ha_disposable_writer_azurite` 97 and `lib` 7.
 - **Phase 2 part 2** landed in batch 68 (`ad5265a6`): commits 1 to 4. S7a read its CI on that commit:
   - VLite CI run 47520598612: 37 of 37 jobs succeeded, including ha-azurite's run step and its S7 record step;
   - Dashboard UI run 47520601650: 2 of 2;
-  - ha-azurite's `ha-azurite-result.json` artifact: result `pass`, policy SHA-256 `a61e985a…`, and all 121 S7 cases `ok`, in the same four targets with the same counts as batch 63's.
+  - ha-azurite's `ha-azurite-result.json` artifact: result `pass`, policy SHA-256 `a61e985a…` (the same draft), and all 121 S7 cases `ok`, in the same four targets with the same counts as batch 63's.
 - **Batch 69** (`23f58f40`), which this branch merged as `a444b359`, carries no code of this branch's beyond batch 68's: `git diff 23f58f40 a444b359` is this document only. S7a read its CI:
   - VLite CI run 47524982941: 37 of 37;
   - Dashboard UI run 47524986091: 2 of 2;
-  - ha-azurite's artifact: result `pass`, policy `a61e985a…`, and all 121 S7 cases `ok` (2, 15, 97 and 7).
+  - ha-azurite's artifact: result `pass`, policy `a61e985a…` (the same draft), and all 121 S7 cases `ok` (2, 15, 97 and 7).
 
 ### 9.7 Not run
 
