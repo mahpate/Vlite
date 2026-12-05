@@ -290,3 +290,45 @@ fn bk_g2_b_roster_names_k_absent_plan_and_begin_accepts_it() {
         "Prepared binds exactly the plan B's roster named"
     );
 }
+
+/// BK-G3's B side (`failover_suffix/driver_bk_tests.rs`, the pair under
+/// E5): `Composition::new(false)` for the suffix tree, which cannot name it.
+/// The suffix tree builds B's real authorizer from `operations` and
+/// `campaign` itself; this module keeps its own checks of B's side.
+pub(in crate::server) struct SuffixComposition(Composition);
+
+impl SuffixComposition {
+    pub(in crate::server) fn approved_empty() -> Self {
+        Self(Composition::new(false))
+    }
+
+    pub(in crate::server) fn operations(&self) -> &Operations {
+        &self.0.world.operations
+    }
+
+    pub(in crate::server) fn campaign(&self) -> &NoReadersCampaign {
+        &self.0.campaign
+    }
+
+    /// K's ABSENT binding: the verified enrollment's claim, and WP-B1's
+    /// approved-empty authorization.
+    pub(in crate::server) fn binding(&self) -> &closure::Binding {
+        &self.0.plan.binding
+    }
+
+    /// B is real and live, and has neither consumed C4 nor persisted an
+    /// inventory yet (`assert_real_b`).
+    pub(in crate::server) fn assert_real_b(&self) {
+        assert_real_b(&self.0);
+    }
+
+    /// B's C4 invocation records.
+    pub(in crate::server) fn c4_consumptions(&self) -> usize {
+        c4_consumptions(&self.0).len()
+    }
+
+    /// B's persisted inventory manifests.
+    pub(in crate::server) fn manifests(&self) -> Vec<String> {
+        manifests(&self.0)
+    }
+}
