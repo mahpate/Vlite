@@ -1,0 +1,92 @@
+HW4 P1 Windows PowerShell 5.1 evidence
+STARTED=2026-12-05T02:04:59.6688549-08:00
+BASELINE_COMMAND=powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File deploy\azure-container-apps\ha\qualify-disposable-writer.test.ps1
+qualify-disposable-writer: 3140 checks passed
+BASELINE_LAST_LINE=qualify-disposable-writer: 3140 checks passed
+BASELINE_EXIT=0
+BASELINE_SECONDS=1885.7
+MUTANT_COMMAND=pwsh -NoProfile -File pool-briefs\hw4-p1\run-repo-mutants-hw.ps1 -MutantsFile pool-briefs\hw4-p1\hw4-mutants-qualify-p1.json -Scratch (Get-Location).Path -Suite deploy\azure-container-apps\ha\qualify-disposable-writer.test.ps1 -Shell powershell.exe
+
+Id      : MW01
+Result  : killed
+Exit    : 1
+Seconds : 586.2
+Killer  : 
+Summary : 
+
+Id      : MW02
+Result  : killed
+Exit    : 1
+Seconds : 1353
+Killer  : 
+Summary : 
+
+Id      : MW03
+Result  : killed
+Exit    : 1
+Seconds : 522.8
+Killer  : 
+Summary : 
+
+Id      : MW04
+Result  : killed
+Exit    : 1
+Seconds : 578.1
+Killer  : 
+Summary : 
+
+Id      : MW05
+Result  : killed
+Exit    : 1
+Seconds : 569.7
+Killer  : 
+Summary : 
+
+Id      : MW06
+Result  : killed
+Exit    : 1
+Seconds : 558.8
+Killer  : 
+Summary : 
+
+Id      : MW07
+Result  : killed
+Exit    : 1
+Seconds : 566.7
+Killer  : 
+Summary : 
+
+Id      : MW08
+Result  : killed
+Exit    : 1
+Seconds : 1355.5
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MW01 killed    1  586.20 +     if (-not $Value) { throw $Message }      0                   
+MW02 killed    1 1353.00 +     if (-not $Value) { throw $Message }      0                   
+MW03 killed    1  522.80 +     if (-not $Value) { throw $Message }      0                   
+MW04 killed    1  578.10 +     if (-not $Value) { throw $Message }      0                   
+MW05 killed    1  569.70 +     if (-not $Value) { throw $Message }      0                   
+MW06 killed    1  558.80                                                0                   
+MW07 killed    1  566.70 +     if (-not $Value) { throw $Message }      0                   
+MW08 killed    1 1355.50 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=8 KILLED=8 NOT_KILLED=0
+MUTANT_RUNNER_EXIT=0
+TOTAL_SECONDS=7977.3
+FINISHED=2026-12-05T04:17:57.0421877-08:00
+GIT_STATUS:
+?? pool-results/
+VERIFIED_GIT_STATUS (--short --untracked-files=all):
+?? pool-results/hw4-p1-51.txt
+TRACKED_DIFF_EXIT=0
+STAGED_DIFF_EXIT=0
+All requested runs completed. Runner Killer and Summary fields were blank for all mutants; MW06 Evidence was also blank.
+No BAD-MUTANT or restoration error was printed.
+Not committed: the peer instructions prohibit committing.
