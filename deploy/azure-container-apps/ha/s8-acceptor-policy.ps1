@@ -485,3 +485,18 @@ function Assert-VLiteS8AcceptorPolicyFile([byte[]]$Committed, [string]$Root = $s
     $expected = Get-VLiteS8AcceptorPolicyBytes -Root $Root -Status ([string]$document.status) -RunActor $document.run_actor -CapacityRecords ([string[]]@($document.capacity.approved_records))
     if (-not [string]::Equals([Convert]::ToBase64String($expected), [Convert]::ToBase64String($Committed), [StringComparison]::Ordinal)) { throw $refusal }
 }
+
+function Get-VLiteS8AcceptorPolicyRewrite([byte[]]$Committed, [string]$Root = $script:VLiteS8Repo) {
+    # -WritePolicy's bytes: every derived section from this checkout, with the committed file's own status and approval
+    # inputs, read as Assert-VLiteS8AcceptorPolicyFile reads them. A regeneration never turns the approved policy back
+    # into a draft (approval is the coordinator landing approved bytes on HA); with no committed file it is the draft.
+    if ($null -eq $Committed) { $bytes = Get-VLiteS8AcceptorPolicyBytes -Root $Root; return ,$bytes }
+    $refusal = 's8_acceptor_policy_refused: the committed policy is unreadable; restore it from git before regenerating'
+    try {
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($Committed)
+        $policy = ConvertFrom-VLiteS8Json $text
+    } catch { throw $refusal }
+    if ($policy -isnot [Collections.IDictionary] -or $policy.run_actor -isnot [Collections.IDictionary] -or $policy.capacity -isnot [Collections.IDictionary]) { throw $refusal }
+    $bytes = Get-VLiteS8AcceptorPolicyBytes -Root $Root -Status ([string]$policy.status) -RunActor $policy.run_actor -CapacityRecords ([string[]]@($policy.capacity.approved_records))
+    return ,$bytes
+}
