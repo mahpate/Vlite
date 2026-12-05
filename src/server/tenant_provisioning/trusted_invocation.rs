@@ -116,6 +116,40 @@ fn parse_target(bytes: &[u8], which: &str) -> Result<Target, ApiError> {
     Ok(target)
 }
 
+/// DD-009 decision 41 W6: the evidence pair a drv step reads its request
+/// through, from one read of `--evidence-target-file` and only
+/// `--evidence-shared-key-file`: the target's store, connected as
+/// [`TrustedInvocation::connect`] connects it, and its scope prefix. The
+/// target must resolve to one container (P4). No object is read.
+pub(in crate::server) fn evidence_pair(
+    target_file: &Path,
+    key_file: Option<&Path>,
+) -> Result<(Arc<dyn ObjectStore>, String), ApiError> {
+    evidence_pair_with(target_file, key_file, &|target, key| {
+        Ok(azure::connect(target, key)
+            .map_err(unconnected)?
+            .coordination()
+            .0)
+    })
+}
+
+/// [`evidence_pair`], where `connector` connects the target's store.
+fn evidence_pair_with(
+    target_file: &Path,
+    key_file: Option<&Path>,
+    connector: Connector<'_>,
+) -> Result<(Arc<dyn ObjectStore>, String), ApiError> {
+    let bytes = read_file(target_file)
+        .ok_or_else(|| invalid_target("the evidence target file could not be read".into()))?;
+    let target = parse_target(&bytes, "evidence")?;
+    let scope = super::campaign_binding::evidence_scope(&target)?;
+    let key = key_file
+        .map(azure::read_shared_key)
+        .transpose()
+        .map_err(|message| ApiError::new(StatusCode::BAD_GATEWAY, "invalid_shared_key", message))?;
+    Ok((connector(&target, key)?, scope.prefix))
+}
+
 /// The authority target's data container as a target of its own: its one
 /// container is both its data and its coordination store, so the sets it
 /// connects expose the archive store (`Sets` does not expose its data

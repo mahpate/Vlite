@@ -357,13 +357,7 @@ pub(in crate::server) fn read<V: StepValues>(
         ("n", envelope.n == n),
     ] {
         if !matches {
-            return Err(refusal(
-                step,
-                n,
-                StatusCode::CONFLICT,
-                "drv_request_mismatch",
-                &format!("{field} differs from trusted input"),
-            ));
+            return Err(mismatch(step, n, field));
         }
     }
     envelope
@@ -491,6 +485,19 @@ pub(super) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, &'static str
 
 fn invalid(step: &str, n: u64, check: &str) -> ApiError {
     refusal(step, n, StatusCode::CONFLICT, "drv_request_invalid", check)
+}
+
+/// A request field, or what it names, that differs from its trusted input
+/// (the addendum's section D): 409 `drv_request_mismatch`, naming the field
+/// and never a value.
+pub(in crate::server) fn mismatch(step: &str, n: u64, field: &str) -> ApiError {
+    refusal(
+        step,
+        n,
+        StatusCode::CONFLICT,
+        "drv_request_mismatch",
+        &format!("{field} differs from trusted input"),
+    )
 }
 
 fn unavailable(step: &str, n: u64, check: &str) -> ApiError {

@@ -706,6 +706,52 @@ fn run_target(target: &Target) -> usize {
     }
 }
 
+/// DD-009 decision 41 W6: a drv step's evidence pair (`evidence_pair`),
+/// from one read of `--evidence-target-file` and only its explicit key
+/// file. The connector gets exactly the target that read parsed, and the
+/// pair's prefix is that target's scope prefix. A file that cannot be read,
+/// or a target that is not one container, refuses before anything is
+/// connected.
+#[test]
+fn w6_evidence_pair_connects_the_evidence_target_it_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("evidence.json");
+    std::fs::write(&file, EVIDENCE_TARGET).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(Memory::default());
+    let connected = std::cell::RefCell::new(Vec::new());
+    let connector = |target: &Target, key: Option<Vec<u8>>| {
+        connected.borrow_mut().push((run_target(target), key));
+        Ok(store.clone())
+    };
+    let (evidence, prefix) = evidence_pair_with(&file, None, &connector).unwrap();
+    assert!(Arc::ptr_eq(&evidence, &store));
+    assert_eq!(prefix, EVIDENCE_PREFIX);
+    assert_eq!(*connected.borrow(), [(3, None)]);
+
+    connected.borrow_mut().clear();
+    let error = refused(evidence_pair_with(
+        &dir.path().join("absent.json"),
+        None,
+        &connector,
+    ));
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            "invalid_target",
+            "the evidence target file could not be read"
+        )
+    );
+    std::fs::write(&file, CONTROL_TARGET).unwrap();
+    let error = refused(evidence_pair_with(&file, None, &connector));
+    assert_eq!(error.code, "invalid_target");
+    assert!(
+        error.message.contains("names one container"),
+        "{}",
+        error.message
+    );
+    assert!(connected.borrow().is_empty());
+}
+
 /// Item 8 (the slices 3-4 review's finding 4, G's root of trust): one read
 /// of the control target names everything a staged run reads it for. The
 /// control state (the object `--object` names) and operation records

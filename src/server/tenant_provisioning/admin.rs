@@ -14,6 +14,7 @@
 //! command line. Requests are read from files, never from arguments.
 //!
 //! The legacy `POST /v1/admin/tenants` is unchanged (OD-001).
+use super::drv_request;
 use super::transfer;
 use super::*;
 use crate::server::admin::Role;
@@ -1588,7 +1589,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -1697,6 +1698,32 @@ fn read_request(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// W6: `--request`'s `n`, exactly one ASCII digit (the addendum's
+/// section A).
+fn request_n(value: &OsString) -> Option<u64> {
+    match value.to_str().map(str::as_bytes) {
+        Some(&[digit]) if digit.is_ascii_digit() => Some(u64::from(digit - b'0')),
+        _ => None,
+    }
+}
+
+/// W6: request `n` of `tenant`, to be read through the evidence pair this
+/// connects from `--evidence-target-file`'s one read and only
+/// `--evidence-shared-key-file` ([`super::trusted_invocation::evidence_pair`]).
+/// No object is read here.
+fn drv_request_of(
+    (n, tenant, (target, key)): (u64, String, (PathBuf, Option<PathBuf>)),
+) -> Result<DrvRequest, String> {
+    let (evidence, prefix) = super::trusted_invocation::evidence_pair(&target, key.as_deref())
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    Ok(DrvRequest {
+        tenant,
+        n,
+        evidence,
+        prefix,
+    })
+}
+
 /// What one command line asks for, after its flags are read.
 pub(super) enum Command {
     Submit {
@@ -1738,19 +1765,19 @@ pub(super) enum Command {
     },
     /// DD-009 decision 23(a): a transfer request, checked against the
     /// target's authority before it is accepted, then reserved and bound.
+    /// Its bytes are `--request-file`'s, or (W6) those its `xfer` request
+    /// references.
     Transfer {
         tenant: String,
-        request: Vec<u8>,
+        request: RequestSource,
         authority: transfer::Authority,
     },
-    /// DD-009 decision 23(a): `work --operation <id>` of a transfer, over
-    /// its target's coordination store ([`work_transfer`]). With `suffix`,
-    /// a staged suffix run (DD-009 E7 item 0 amendment 3 P3).
+    /// DD-009 decision 23(a): the `work` of one transfer, over its target's
+    /// coordination store ([`work_transfer`]), as `work` names it.
     TransferWork {
-        operation: String,
+        work: TransferWorkSource,
         attempt: String,
         authority: transfer::Authority,
-        suffix: Option<Box<super::suffix_context::StagedSuffix>>,
     },
     /// DD-009 decision 23(a): `cancel` of a transfer, over its target's
     /// coordination store ([`transfer::cancel`]).
@@ -1771,12 +1798,93 @@ pub(super) enum Command {
     /// DD-009 E7 item 0 amendment 3 P3: the suffix-live stage of a transfer
     /// as one stdout line, naming the fresh `attempt` the next `work` run
     /// claims ([`super::campaign_binding::transfer_stage_verb`]); read-only,
-    /// unaudited.
+    /// unaudited. W6: a `stage` request may name the operation, and its
+    /// single-use marker is then the verb's only write.
     TransferStage {
-        operation: String,
+        operation: OperationSource,
         attempt: String,
         authority: transfer::Authority,
     },
+}
+
+/// DD-009 decision 41 W6: one request of a post-checkpoint drv step,
+/// `--request <n>`, read through the evidence pair the verb connected from
+/// `--evidence-target-file` (the section 1.8 addendum, sections A and E).
+pub(super) struct DrvRequest {
+    /// `--tenant`, fixed in the job template: the request's `tenant_id`.
+    pub tenant: String,
+    /// `--request`'s `n`.
+    pub n: u64,
+    /// The evidence store, and its scope prefix.
+    pub evidence: Arc<dyn ObjectStore>,
+    pub prefix: String,
+}
+
+impl DrvRequest {
+    /// What this request must be for `step`: its tenant, step and `n`. The
+    /// binding-less steps check `run_id` and `binding_digest` for form
+    /// only (residual R-W6-1).
+    fn expected<'a>(&'a self, step: &'a str) -> drv_request::Expected<'a> {
+        drv_request::Expected {
+            run_id: None,
+            tenant_id: &self.tenant,
+            binding_digest: None,
+            step,
+            n: self.n,
+        }
+    }
+}
+
+/// `transfer`'s request bytes: `--request-file`'s, or W6's `xfer` request.
+pub(super) enum RequestSource {
+    File(Vec<u8>),
+    Drv(DrvRequest),
+}
+
+/// What names `transfer-stage`'s operation: `--operation`, or W6's `stage`
+/// request.
+pub(super) enum OperationSource {
+    Flag(String),
+    Drv(DrvRequest),
+}
+
+/// What a transfer's `work` runs:
+/// - the transfer `--operation` names: unstaged, or with `suffix` (the
+///   suffix flags) a staged suffix run (DD-009 E7 item 0 amendment 3 P3);
+/// - (W6) the transfer a `work` request names, unstaged (steps 1-6 and T).
+pub(super) enum TransferWorkSource {
+    Operation {
+        operation: String,
+        suffix: Option<Box<super::suffix_context::StagedSuffix>>,
+    },
+    Drv(DrvRequest),
+}
+
+/// W6: consumes `request`'s single-use marker under the operation records'
+/// root `{prefix}/`, where d9-accept consumes its own (P6), and returns
+/// nothing else.
+fn consume_request<V>(ops: &Operations, request: &drv_request::Request<V>) -> Result<(), ApiError> {
+    drv_request::consume(ops.store.as_ref(), &format!("{}/", ops.prefix), request).map(drop)
+}
+
+/// W6: the operation a `step` request (`work` or `stage`) names, once these
+/// checks pass, each a read, and its single-use marker is written:
+/// - the request is `--tenant`'s, at its step and `n` (P6's `read`);
+/// - its operation exists and is `--tenant`'s (the addendum's section D).
+///
+/// The marker precedes the verb's first write (section E), so a refused
+/// request spends no `n`.
+fn requested_operation(ops: &Operations, drv: &DrvRequest, step: &str) -> Result<String, ApiError> {
+    let request = drv_request::read::<drv_request::OperationValues>(
+        drv.evidence.as_ref(),
+        &drv.prefix,
+        &drv.expected(step),
+    )?;
+    if ops.load(&request.values.operation_id)?.intent.tenant_id != drv.tenant {
+        return Err(drv_request::mismatch(step, drv.n, "the operation's tenant"));
+    }
+    consume_request(ops, &request)?;
+    Ok(request.values.operation_id)
 }
 
 const CLI_ACTOR: &str = "cli:tenant-deployment";
@@ -2217,19 +2325,45 @@ pub(super) fn run(
             operation,
             attempt,
             authority,
-        } => super::campaign_binding::transfer_stage_verb(
-            &deployments.ops,
-            &deployments.objects,
-            &authority,
-            &operation,
-            &attempt,
-            &mut std::io::stdout().lock(),
-        ),
+        } => {
+            let operation = match operation {
+                OperationSource::Flag(operation) => operation,
+                OperationSource::Drv(drv) => requested_operation(&deployments.ops, &drv, "stage")?,
+            };
+            super::campaign_binding::transfer_stage_verb(
+                &deployments.ops,
+                &deployments.objects,
+                &authority,
+                &operation,
+                &attempt,
+                &mut std::io::stdout().lock(),
+            )
+        }
         Command::Transfer {
             tenant,
             request,
             authority,
         } => {
+            // W6: the TransferRequest an `xfer` request references, read
+            // through the evidence pair before anything is written.
+            let (request, drv) = match request {
+                RequestSource::File(bytes) => (bytes, None),
+                RequestSource::Drv(drv) => {
+                    let read = drv_request::read::<drv_request::XferValues>(
+                        drv.evidence.as_ref(),
+                        &drv.prefix,
+                        &drv.expected("xfer"),
+                    )?;
+                    let bytes = drv_request::read_artifact(
+                        drv.evidence.as_ref(),
+                        &drv.prefix,
+                        "request",
+                        &read.values.request,
+                        MAX_BYTES,
+                    )?;
+                    (bytes, Some(read))
+                }
+            };
             let submission: Submission = parse(&request)?;
             let payload = &submission.request;
             if payload.kind() != Kind::Transfer || payload.tenant_id() != Some(tenant.as_str()) {
@@ -2244,6 +2378,10 @@ pub(super) fn run(
             // DD-009 decision 23 addendum: the marker and the exact target,
             // from one read of the authority, before anything is written.
             let marked = transfer::check(&authority, &tenant, target)?;
+            // W6: the `xfer` request's single-use marker, the first write.
+            if let Some(read) = &drv {
+                consume_request(&deployments.ops, read)?;
+            }
             let accepted = accept(
                 deployments,
                 CLI_ACTOR,
@@ -2352,11 +2490,18 @@ pub(super) fn run(
         // one read of the control target, never on `deployments` (the
         // slices 3-4 review's finding 4).
         Command::TransferWork {
-            operation,
+            work,
             attempt,
             authority,
-            suffix,
         } => {
+            // W6's `work` request (T, unstaged) is consumed before `work`
+            // sweeps, claims or writes anything.
+            let (operation, suffix) = match work {
+                TransferWorkSource::Operation { operation, suffix } => (operation, suffix),
+                TransferWorkSource::Drv(drv) => {
+                    (requested_operation(&deployments.ops, &drv, "work")?, None)
+                }
+            };
             let staged = suffix.map(|staged| staged.runner(&operation)).transpose()?;
             let (deployments, runner): (&Deployments, &dyn transfer::SuffixRunner) = match &staged {
                 Some((staged_deployments, runner)) => (staged_deployments, runner),
@@ -2454,6 +2599,9 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
     // DD-009 decision 23(a): the target's coordination store, for the
     // transfer verbs and a transfer's work and cancel.
     const AUTHORITY: [&str; 2] = ["--authority-target-file", "--authority-shared-key-file"];
+    // DD-009 decision 41 W6: the evidence pair a drv step reads its request
+    // through (a staged run's files include them too).
+    const EVIDENCE: [&str; 2] = ["--evidence-target-file", "--evidence-shared-key-file"];
     let mut allowed = vec![
         "--target-file",
         "--object",
@@ -2467,25 +2615,85 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         None if verb == "archive-target" => allowed.push("--deployment"),
         None if verb == "approve-readers" => allowed.push("--request-file"),
         None if verb == "work" => allowed.extend(
-            ["--operation", "--aca-job"]
+            ["--operation", "--aca-job", "--request", "--tenant"]
                 .iter()
                 .chain(&AUTHORITY)
                 .chain(&SUFFIX),
         ),
         None if verb == "transfer-report" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),
         None if verb == "campaign-binding" => allowed.extend(["--tenant"].iter().chain(&AUTHORITY)),
-        None if verb == "transfer-stage" => {
-            allowed.extend(["--operation"].iter().chain(&AUTHORITY))
-        }
-        None if verb == "transfer" => {
-            allowed.extend(["--tenant", "--request-file"].iter().chain(&AUTHORITY))
-        }
+        None if verb == "transfer-stage" => allowed.extend(
+            ["--operation", "--request", "--tenant"]
+                .iter()
+                .chain(&AUTHORITY)
+                .chain(&EVIDENCE),
+        ),
+        None if verb == "transfer" => allowed.extend(
+            ["--tenant", "--request-file", "--request"]
+                .iter()
+                .chain(&AUTHORITY)
+                .chain(&EVIDENCE),
+        ),
         None if verb == "cancel" => {
             allowed.extend(["--operation", "--request-file"].iter().chain(&AUTHORITY))
         }
         None => allowed.extend(["--operation", "--request-file"]),
     }
     let mut values = flags(rest, &allowed, USAGE)?;
+    // W6: in a drv job, `--request <n>` names the step's request (the
+    // section 1.8 addendum, section A). It replaces `--request-file` or
+    // `--operation`, admits no staged run's flag, and needs `--tenant` (the
+    // job's tenant, 32 lowercase hex) and the evidence target. Without it,
+    // `work` and `transfer-stage` take no `--tenant`, and only `work` takes
+    // the evidence target, as a staged run's.
+    let drv_args = match values.remove("--request") {
+        Some(value) => {
+            let n = request_n(&value).ok_or_else(|| usage("--request must be one ASCII digit"))?;
+            if let Some(excluded) = [
+                "--request-file",
+                "--operation",
+                "--suffix-attempt",
+                "--suffix-fence",
+                "--campaign-binding-file",
+                "--c4-foundation-file",
+                "--c4-live-file",
+                "--successor-route-file",
+            ]
+            .into_iter()
+            .find(|name| values.contains_key(name))
+            {
+                return Err(usage(&format!("--request excludes {excluded}")));
+            }
+            let tenant = utf8(
+                "--tenant",
+                values
+                    .remove("--tenant")
+                    .ok_or_else(|| usage("--request needs --tenant"))?,
+            )?;
+            if !is_hex(&tenant, 32) {
+                return Err(usage("--tenant must be 32 lowercase hex"));
+            }
+            let target = values
+                .remove(EVIDENCE[0])
+                .ok_or_else(|| usage("--request needs --evidence-target-file"))?;
+            let key = values.remove(EVIDENCE[1]).map(PathBuf::from);
+            Some((n, tenant, (PathBuf::from(target), key)))
+        }
+        None => {
+            if verb != "work" {
+                if let Some(name) = EVIDENCE.into_iter().find(|name| values.contains_key(name)) {
+                    return Err(usage(&format!("{name} applies only with --request")));
+                }
+            }
+            if matches!(verb.as_str(), "work" | "transfer-stage") && values.contains_key("--tenant")
+            {
+                return Err(usage(&format!(
+                    "--tenant applies to {verb} only with --request"
+                )));
+            }
+            None
+        }
+    };
     let authority_files = match (
         values.remove(AUTHORITY[0]).map(PathBuf::from),
         values.remove(AUTHORITY[1]).map(PathBuf::from),
@@ -2498,10 +2706,17 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
             ));
         }
     };
-    if verb == "work" && authority_files.is_some() && !values.contains_key("--operation") {
+    if verb == "work"
+        && authority_files.is_some()
+        && drv_args.is_none()
+        && !values.contains_key("--operation")
+    {
         return Err(usage(
             "--authority-target-file applies only to the work of one transfer (--operation)",
         ));
+    }
+    if drv_args.is_some() && authority_files.is_none() {
+        return Err(usage("--request needs --authority-target-file"));
     }
     let suffix = suffix_flags(&mut values, &usage)?;
     if suffix.is_some() && authority_files.is_none() {
@@ -2565,12 +2780,27 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
                 authority_files.ok_or_else(|| usage("--authority-target-file is required"))?,
             )?,
         },
-        None if verb == "transfer" => Command::Transfer {
-            tenant: utf8("--tenant", required("--tenant")?)?,
-            request: read_request(&PathBuf::from(required("--request-file")?))?,
-            authority: connect(
-                authority_files.ok_or_else(|| usage("--authority-target-file is required"))?,
-            )?,
+        None if verb == "transfer" => match drv_args {
+            Some(args) => {
+                let drv = drv_request_of(args)?;
+                Command::Transfer {
+                    tenant: drv.tenant.clone(),
+                    request: RequestSource::Drv(drv),
+                    authority: connect(
+                        authority_files
+                            .ok_or_else(|| usage("--authority-target-file is required"))?,
+                    )?,
+                }
+            }
+            None => Command::Transfer {
+                tenant: utf8("--tenant", required("--tenant")?)?,
+                request: RequestSource::File(read_request(&PathBuf::from(required(
+                    "--request-file",
+                )?))?),
+                authority: connect(
+                    authority_files.ok_or_else(|| usage("--authority-target-file is required"))?,
+                )?,
+            },
         },
         // Connects nothing here: the verb reads both target files itself.
         None if verb == "campaign-binding" => {
@@ -2586,7 +2816,10 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         // The attempt is fresh and carries no execution label
         // (`worker::attempt_id(None)`): the live packet's grammar.
         None if verb == "transfer-stage" => Command::TransferStage {
-            operation: utf8("--operation", required("--operation")?)?,
+            operation: match drv_args {
+                Some(args) => OperationSource::Drv(drv_request_of(args)?),
+                None => OperationSource::Flag(utf8("--operation", required("--operation")?)?),
+            },
             attempt: super::worker::attempt_id(None)
                 .map_err(|error| format!("{}: {}", error.code, error.message))?,
             authority: connect(
@@ -2597,18 +2830,24 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
             let attempt = super::worker::attempt_id(aca_job)
                 .map_err(|error| format!("{}: {}", error.code, error.message))?;
             match authority_files {
-                // Checked above: a transfer's work names its operation.
+                // Checked above: a transfer's work names its operation, or
+                // its request does (W6).
                 Some(files) => Command::TransferWork {
-                    operation: utf8("--operation", required("--operation")?)?,
+                    work: match drv_args {
+                        Some(args) => TransferWorkSource::Drv(drv_request_of(args)?),
+                        None => TransferWorkSource::Operation {
+                            operation: utf8("--operation", required("--operation")?)?,
+                            suffix: suffix.map(|flags| {
+                                Box::new(flags.staged(
+                                    &source.target_file,
+                                    &source.object,
+                                    control_key,
+                                    &files,
+                                ))
+                            }),
+                        },
+                    },
                     attempt,
-                    suffix: suffix.map(|flags| {
-                        Box::new(flags.staged(
-                            &source.target_file,
-                            &source.object,
-                            control_key,
-                            &files,
-                        ))
-                    }),
                     authority: connect(files)?,
                 },
                 None => Command::Work {
