@@ -1953,3 +1953,12 @@ Validation of the merge (`21aea417`):
 | D9-M15 | B's refusal becomes `internal_error` | `p5_d9_connects_from_its_target_files_and_assembles_at_publication` |
 
 Four test cases exist because the mutants were designed first: the lock held during the connection (D9-M3), the object row (D9-M6), the read without a revision (D9-M10), and the other root holding the same bytes (D9-M12). Without them, those four survive.
+
+**The panel's code pin.** `hold_admin_dir` now builds its refusals as `ApiError`s, so the code scan in `tests/admin_tools.test.cjs` finds two more codes in `admin.rs`: `invalid_arguments` and `admin_dir_invalid`. Both come only from the command line, from its flags and its `--admin-dir` lock, so the test lists them in `NOT_FROM_PANEL_ROUTES` with that reason. `admin_dir_busy` keeps its dashboard hint, because the server raises it too.
+
+Validation of the arm, on S2's `e5afb5f9`:
+- `cargo fmt --check`: clean.
+- `s8-scenarios.test.ps1`: 603 checks passed.
+- `cargo test --locked --features server --lib --no-fail-fast`: 4333 passed, 0 failed, 17 ignored. The first run exited 101 with no test summary, and its filtered log kept no error line. The re-run of the same tree passed, and `validate.ps1` now keeps `error` lines.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed. Before the two codes were listed, it failed on them.
