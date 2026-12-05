@@ -650,6 +650,46 @@ pub(in crate::server) fn read_acceptance(
     Ok(accepted)
 }
 
+/// The stored object of a verified acceptance: its name in the operations
+/// store, native revision, raw SHA-256 and length. d9-accept's success line
+/// names them (amendment 2 of the section 1.8 addendum).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct AcceptanceObject {
+    pub name: String,
+    pub etag: String,
+    pub raw_sha256: String,
+    pub byte_length: u64,
+}
+
+/// `acceptance`'s object, read back once more from `store` under
+/// `operation_root` after [`publish_acceptance`] verified it. Its bytes must
+/// be `acceptance`'s canonical encoding, and its revision non-empty. On
+/// adoption, these are the original object's values.
+pub(in crate::server) fn acceptance_object(
+    store: &dyn ObjectStore,
+    operation_root: &str,
+    acceptance: &D9Acceptance,
+) -> Result<AcceptanceObject, ApiError> {
+    let binding = &acceptance.candidate.binding;
+    check_root(operation_root, binding)?;
+    let name = store_key(operation_root, &acceptance_key(binding)?);
+    let blob = store
+        .get(&name, MAX_RECORD_BYTES)
+        .map_err(|error| store_error("acceptance object read-back", error))?;
+    if blob.etag.is_empty() {
+        return Err(missing("acceptance has no native revision"));
+    }
+    if blob.bytes != canonical(acceptance)? {
+        return Err(missing("acceptance changed during read-back"));
+    }
+    Ok(AcceptanceObject {
+        name,
+        etag: blob.etag,
+        raw_sha256: sha_hex(&blob.bytes),
+        byte_length: blob.bytes.len() as u64,
+    })
+}
+
 /// G's verifier (frozen by item 0). It runs section 6.3's checks on every
 /// invocation, before any claim:
 /// - `acceptance` against `invocation`'s trusted binding;

@@ -85,6 +85,32 @@ impl ObjectStore for LoggingStore {
     }
 }
 
+/// A store whose reads carry no native revision.
+struct Revisionless<'a>(&'a dyn ObjectStore);
+
+impl ObjectStore for Revisionless<'_> {
+    fn get(&self, name: &str, max: u64) -> Result<Blob, StoreError> {
+        let mut blob = self.0.get(name, max)?;
+        blob.etag.clear();
+        Ok(blob)
+    }
+    fn download(&self, name: &str, out: &mut dyn Write, max: u64) -> Result<u64, StoreError> {
+        self.0.download(name, out, max)
+    }
+    fn put(&self, name: &str, bytes: &[u8], cond: Cond<'_>) -> Result<String, StoreError> {
+        self.0.put(name, bytes, cond)
+    }
+    fn put_file(&self, name: &str, path: &Path, cond: Cond<'_>) -> Result<String, StoreError> {
+        self.0.put_file(name, path, cond)
+    }
+    fn delete(&self, name: &str) -> Result<(), StoreError> {
+        self.0.delete(name)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        self.0.list(prefix)
+    }
+}
+
 fn scoped_candidate() -> D9Candidate {
     let mut candidate: D9Candidate =
         serde_json::from_value(qualification::tests::candidate()).unwrap();
@@ -359,6 +385,10 @@ impl Connection {
     }
 
     fn accept(&self, n: u64) -> Result<D9Acceptance, ApiError> {
+        self.accepted(n).map(|accepted| accepted.acceptance)
+    }
+
+    fn accepted(&self, n: u64) -> Result<Accepted, ApiError> {
         accept(
             &D9Args {
                 tenant: &self.live.candidate.binding.scope.tenant_id,
@@ -433,10 +463,12 @@ impl D9Connection for Connection {
         binding: &CampaignBinding,
         foundation: &ArtifactRef,
         live: &ArtifactRef,
+        capacity: &ArtifactRef,
     ) -> Result<Box<dyn D9Invocation + '_>, ApiError> {
         self.assembly_calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(binding, &self.live.candidate.binding);
         assert_eq!(foundation, &self.live.candidate.c4.foundation);
+        assert_eq!(capacity, &self.live.candidate.capacity.file);
         self.assembled.lock().unwrap().push(live.clone());
         if self.assembly_error {
             return Err(failure("assembly_refused"));
@@ -883,4 +915,287 @@ fn decoder_refuses_whitespace_reordering_unknown_duplicate_and_oversize() {
         );
         c.assert_read_only();
     }
+}
+
+/// The CLI tests' connection: `cli` takes what `connect` returns.
+impl D9Connection for &Connection {
+    fn evidence(&self) -> (&dyn ObjectStore, &str) {
+        (**self).evidence()
+    }
+    fn claims(&self) -> Result<ManagedIdentityClaims, ApiError> {
+        (**self).claims()
+    }
+    fn assemble(
+        &self,
+        binding: &CampaignBinding,
+        foundation: &ArtifactRef,
+        live: &ArtifactRef,
+        capacity: &ArtifactRef,
+    ) -> Result<Box<dyn D9Invocation + '_>, ApiError> {
+        (**self).assemble(binding, foundation, live, capacity)
+    }
+}
+
+/// d9-accept's fixed args (the addendum's section A) for request `n`, with
+/// the fixture's tenant and `admin` as the admin directory.
+fn cli_args(c: &Connection, admin: &Path, n: &str) -> Vec<OsString> {
+    [
+        "--target-file",
+        "control-target.json",
+        "--object",
+        "state.json",
+        "--admin-dir",
+        admin.to_str().unwrap(),
+        "--authority-target-file",
+        "archive-target.json",
+        "--evidence-target-file",
+        "evidence-target.json",
+        "--tenant",
+        &c.live.candidate.binding.scope.tenant_id,
+        "--request",
+        n,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect()
+}
+
+/// The one line `cli` wrote: its marker, which is its JSON's `schema`, and
+/// its JSON, which is JCS (the canonical encoding of what it decodes to).
+fn only_line(out: &[u8]) -> (String, Value) {
+    let text = std::str::from_utf8(out).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert!(text.ends_with('\n') && lines.len() == 1, "{text}");
+    let (marker, json) = lines[0].split_once(' ').unwrap();
+    let value: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(json, serde_json::to_string(&value).unwrap());
+    assert_eq!(value["schema"], marker);
+    (marker.to_owned(), value)
+}
+
+/// Amendment 2, exit 0. `cli` connects for the files the fixed args name,
+/// holding the admin directory's lock, and its one line is the accepted
+/// line. It names the acceptance object as the operations store holds it
+/// (name, ETag, raw SHA-256, length), with the acceptance's time, candidate
+/// digest and tenant. The report is that JSON. A second request adopts the
+/// acceptance, and its line names the same object.
+#[test]
+fn cli_prints_the_accepted_line_naming_the_stored_object() {
+    let c = Connection::new();
+    let admin = tempfile::tempdir().unwrap();
+    c.save(&c.request(3));
+    let mut out = Vec::new();
+    let report = cli(
+        &cli_args(&c, admin.path(), "3"),
+        "usage",
+        &mut out,
+        |files: &D9Files| {
+            let busy = super::super::admin::hold_admin_dir(admin.path(), "usage").unwrap_err();
+            assert_eq!(busy.code, "admin_dir_busy");
+            assert_eq!(files.control_target, Path::new("control-target.json"));
+            assert_eq!(files.object, "state.json");
+            assert_eq!(files.authority_target, Path::new("archive-target.json"));
+            assert_eq!(files.evidence_target, Path::new("evidence-target.json"));
+            assert!(files.control_key.is_none());
+            assert!(files.authority_key.is_none() && files.evidence_key.is_none());
+            Ok(&c)
+        },
+    )
+    .unwrap();
+    let (marker, line) = only_line(&out);
+    assert_eq!(marker, ACCEPTED_MARKER);
+    assert_eq!(report, line);
+    let name = format!(
+        "{ROOT}{}",
+        acceptance_key(&c.live.candidate.binding).unwrap()
+    );
+    let stored = c.live.store.memory.get(&name, 1024 * 1024).unwrap();
+    let acceptance = read_acceptance(&c.live.store, ROOT, &c.live.candidate.binding).unwrap();
+    assert_eq!(
+        line,
+        json!({
+            "accepted_at_unix_ms": acceptance.accepted_at_unix_ms,
+            "byte_length": stored.bytes.len(),
+            "candidate_digest": acceptance.candidate_digest,
+            "etag": stored.etag,
+            "name": name,
+            "raw_sha256": sha_hex(&stored.bytes),
+            "schema": ACCEPTED_MARKER,
+            "tenant_id": c.live.candidate.binding.scope.tenant_id,
+        })
+    );
+    c.save(&c.request(4));
+    let mut adopted = Vec::new();
+    cli(
+        &cli_args(&c, admin.path(), "4"),
+        "usage",
+        &mut adopted,
+        |_: &D9Files| Ok(&c),
+    )
+    .unwrap();
+    assert_eq!(only_line(&adopted), (marker, line));
+}
+
+/// `cli` over `args`, which must refuse: its one line is the refused line,
+/// with exactly `code`, `schema` and `status`, and its error starts with
+/// the line's code.
+fn refused_line<'a>(
+    args: &[OsString],
+    connect: impl FnOnce(&D9Files) -> Result<&'a Connection, ApiError>,
+) -> (String, Value) {
+    let mut out = Vec::new();
+    let error = cli(args, "usage", &mut out, connect).unwrap_err();
+    let (marker, line) = only_line(&out);
+    assert_eq!(marker, REFUSED_MARKER);
+    assert_eq!(line.as_object().unwrap().len(), 3, "{line}");
+    let code = line["code"].as_str().unwrap();
+    assert!(error.starts_with(&format!("{code}: ")), "{error}");
+    (error, line)
+}
+
+/// Amendment 2, exit 1: every refusal prints the refused line, with its
+/// code and status, and fails `<code>: <message>`. An argument's refusal is
+/// 400 `invalid_arguments`, connects nothing and echoes no value: a
+/// per-invocation flag, no `--request`, an `n` that is not one digit, an
+/// uppercase tenant, an object outside the set protocol. A busy admin
+/// directory is 409 `admin_dir_busy`, before any connection. A refused
+/// connection, and a refusal of the verb (no request at `n`), keep their
+/// own code and status.
+#[test]
+fn cli_prints_the_refused_line_for_every_refusal() {
+    let c = Connection::new();
+    let admin = tempfile::tempdir().unwrap();
+    let never = |_: &D9Files| -> Result<&Connection, ApiError> { panic!("connected") };
+    let args = |n: &str, edit: &dyn Fn(&mut Vec<OsString>)| {
+        let mut args = cli_args(&c, admin.path(), n);
+        edit(&mut args);
+        args
+    };
+    let upper = "ABCDEF0123456789".repeat(2);
+    for (what, args) in [
+        (
+            "a per-invocation flag",
+            args("0", &|a| a.extend(["--request-file".into(), "x".into()])),
+        ),
+        ("no --request", args("0", &|a| a.truncate(a.len() - 2))),
+        ("n of 10", args("10", &|_| {})),
+        ("n as a letter", args("a", &|_| {})),
+        (
+            "an uppercase tenant",
+            args("0", &|a| a[11] = upper.clone().into()),
+        ),
+        (
+            "an object outside the set protocol",
+            args("0", &|a| a[3] = "../state.json".into()),
+        ),
+    ] {
+        let (error, line) = refused_line(&args, never);
+        assert_eq!(
+            line,
+            json!({"code": "invalid_arguments", "schema": REFUSED_MARKER, "status": 400}),
+            "{what}"
+        );
+        assert!(
+            !error.contains(&upper) && !error.contains("10") && !error.contains("../"),
+            "{what}: {error}"
+        );
+    }
+    let held = super::super::admin::hold_admin_dir(admin.path(), "usage").unwrap();
+    let (_, line) = refused_line(&args("0", &|_| {}), never);
+    assert_eq!(
+        line,
+        json!({"code": "admin_dir_busy", "schema": REFUSED_MARKER, "status": 409})
+    );
+    drop(held);
+    let (error, line) = refused_line(&args("0", &|_| {}), |_| {
+        Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "cloud_store_unavailable",
+            "test: not connected",
+        ))
+    });
+    assert_eq!(
+        line,
+        json!({"code": "cloud_store_unavailable", "schema": REFUSED_MARKER, "status": 502})
+    );
+    assert_eq!(error, "cloud_store_unavailable: test: not connected");
+    let (_, line) = refused_line(&args("0", &|_| {}), |_| Ok(&c));
+    assert_eq!(
+        line,
+        json!({"code": "drv_request_missing", "schema": REFUSED_MARKER, "status": 409})
+    );
+    c.assert_read_only();
+}
+
+/// Amendment 2: exit 0 means the line was written. If stdout refuses it,
+/// the verb fails `internal_error` (exit 1), though the acceptance is
+/// published. A retry at the next `n` adopts it.
+#[test]
+fn cli_fails_when_the_accepted_line_cannot_be_written() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("closed"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let c = Connection::new();
+    let admin = tempfile::tempdir().unwrap();
+    c.save(&c.request(0));
+    let error = cli(
+        &cli_args(&c, admin.path(), "0"),
+        "usage",
+        &mut Closed,
+        |_: &D9Files| Ok(&c),
+    )
+    .unwrap_err();
+    assert!(error.starts_with("internal_error: "), "{error}");
+    read_acceptance(&c.live.store, ROOT, &c.live.candidate.binding).unwrap();
+}
+
+/// The accepted line's object (amendment 2): the acceptance's stored bytes,
+/// read back once more, with their ETag. Other bytes at its name, or another
+/// operations root, refuse `qualification_missing`, even when that root holds
+/// the same bytes.
+#[test]
+fn the_acceptance_object_is_read_back_byte_for_byte() {
+    let c = Connection::new();
+    c.save(&c.request(0));
+    let Accepted { acceptance, object } = c.accepted(0).unwrap();
+    assert_eq!(
+        acceptance_object(&c.live.store, ROOT, &acceptance).unwrap(),
+        object
+    );
+    let stored = c.live.store.memory.raw(&object.name).unwrap();
+    assert_eq!(
+        (object.raw_sha256.as_str(), object.byte_length),
+        (sha_hex(&stored).as_str(), stored.len() as u64)
+    );
+    let refused = |root: &str| {
+        let error = acceptance_object(&c.live.store, root, &acceptance).unwrap_err();
+        assert_eq!(error.code, "qualification_missing", "{}", error.message);
+        error.message
+    };
+    let other_root = "control/other-operations/";
+    let key = object.name.strip_prefix(ROOT).unwrap();
+    c.live
+        .store
+        .memory
+        .set_raw(&format!("{other_root}{key}"), &stored);
+    assert!(refused(other_root).contains("operations root differs from trusted campaign scope"));
+    let error = acceptance_object(&Revisionless(&c.live.store), ROOT, &acceptance).unwrap_err();
+    assert_eq!(error.code, "qualification_missing", "{}", error.message);
+    assert!(
+        error
+            .message
+            .contains("D9 acceptance has no native revision;"),
+        "{}",
+        error.message
+    );
+    let mut other = stored.clone();
+    other.push(b' ');
+    c.live.store.memory.set_raw(&object.name, &other);
+    assert!(refused(ROOT).contains("acceptance changed during read-back"));
 }

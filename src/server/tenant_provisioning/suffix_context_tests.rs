@@ -751,3 +751,7 @@ fn d3_l5_only_a_definitive_refusal_is_visible_at_warn() {
     assert_eq!(run(&w, &claimed).unwrap(), pending(EVIDENCE_PENDING));
     assert_eq!(events(&w, &claimed, "suffix"), TO_CLASSIFICATION);
 }
+
+/// DD-009 E7 item 9 phase 2 part 2: KV-G4 and SA-R2 over D3's helpers.
+#[path = "suffix_context_item9_tests.rs"]
+mod item9;

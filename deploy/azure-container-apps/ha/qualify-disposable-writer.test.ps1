@@ -4755,7 +4755,8 @@ try {
     $bindingArm = @(Get-RustBlock $adminLines 'None if verb == "campaign-binding" => {' '}')
     Assert ((Test-RustLine $adminLines 'target_file: PathBuf::from(required("--target-file")?),') -and (Test-RustLine $adminLines 'object: utf8("--object", required("--object")?)?,') -and
         (Test-RustLine $adminLines 'let admin_dir = PathBuf::from(required("--admin-dir")?);') -and
-        (Test-RustLine $adminLines '.ok_or_else(|| usage("--admin-dir must be an existing admin directory"))?;') -and
+        (Test-RustLine $adminLines 'let (directory, lock) = hold_admin_dir(&admin_dir, USAGE)') -and
+        (Test-RustLine $adminLines 'format!("--admin-dir must be an existing admin directory; usage: {usage}"),') -and
         $bindingArm -ccontains 'authority_files.ok_or_else(|| usage("--authority-target-file is required"))?;' -and
         $bindingArm -ccontains 'tenant: utf8("--tenant", required("--tenant")?)?,') 'campaign-binding no longer requires --target-file, --object, --admin-dir (an existing directory), --tenant and --authority-target-file'
     $bindingRequired = @('--target-file', '--object', '--admin-dir', '--tenant', '--authority-target-file')

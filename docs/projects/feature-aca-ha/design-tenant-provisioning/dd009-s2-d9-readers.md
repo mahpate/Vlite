@@ -329,6 +329,156 @@ P2d:
   - before: 13 failed;
   - after: 0 failed.
 
+## P5: G's live readers, wired (decision 41; `dd009-e7-scope.md` section 17)
+
+On lane I's skeleton `c26efca9` (`mahpate-ha-s5-item8-compose`), S2's file
+`trusted_invocation_live_s2.rs` wires "P5's delegations" above over the
+invocation's trusted context (`9c2acb98`):
+
+| Reader | P2's reader | Its inputs |
+|---|---|---|
+| `runtime(inv)` | `runtime_observation` | W7 from the evidence pair at W1b's `locators.image_receipt` under its prefix; the binding's `run_id` and `candidate_commit`; `Process::observe()`; the successor |
+| `capacity_file(inv)` | `capacity_bytes` | the authority pair's store and prefix; `call_point()`; the retained file |
+| `verify_capacity(inv, candidate, file)` | `verify_capacity` | the successor; `candidate.capacity.measurement` and `approved_record` through G's `artifact()`; W1b's `capacity.approved_records`; `now_unix_ms()` |
+| `s2c_live_fact(inv)`, new | `s2c_live_fact` | the successor and the binding's `binary_sha256`, for lane I to compose into `verify_prerequisite` for `s2-c` |
+
+- The successor is P2's `successor` over the authority pair's store and
+  prefix at `call_point()`, resolved again by every reader.
+- The retained file is `retained_capacity()` read through G's `artifact()`
+  (1 MiB). At `work`'s call point there is none, and asking for it refuses
+  `qualification_missing`: "capacity: work's call point has no retained
+  capacity file (mode (b) only)". P2 asks only in mode (a), which needs
+  publication.
+- `runtime()` reads W7, then observes the process, then the successor.
+  `verify_capacity()` reads the successor, then the retained evidence, then
+  the clock.
+- Two in-file test seams: `runtime_of(inv, observe)` takes the process
+  observer, and `verify_listed(inv, candidate, file, approved)` the approved
+  list, since the draft W1b lists only a placeholder. The production entry
+  points are pinned too: `runtime()` hashes the running executable, and
+  `verify_capacity()` refuses under the compiled W1b what a listing admits.
+
+**Agent decisions for confirmation.**
+
+- **34.** The seams are S2's, in S2's file: lane I needs no `Process` seam.
+- **35.** The retained file at `work`'s call point refuses with P2's
+  `missing`, S2's reason, not lane I's `unauthentic`.
+- **36.** `verify_capacity()` reads the clock last, after the successor and
+  the retained evidence, so a claim made between the reads is never "in the
+  future".
+- **37.** Lane I's `item8_g_refuses_every_reader_without_an_authentic_input`
+  pinned the stubs' "no authentic" for S2's three readers. Without a change
+  the wired readers fail it: "runtime: DD-009 decision 41 (S2): D9 image
+  receipt (W7) is not retained". `1b0a5ed1` (lane I's file, a request to S5)
+  required P2's prefix for them. Lane I's line had since given each row its
+  own reason, so the merge of that line (`ce384643`) into this branch
+  resolves to that form, with each S2 row's own reason: `runtime`, "D9 image receipt
+  (W7) is not retained"; `capacity_file` and `verify_capacity`, "D9
+  successor: writer epoch 1 has no claim yet (pending)". With every reader
+  wired, the merge also removes lane I's `unauthentic`, which no reader
+  calls any more, so dead code doesn't fail clippy.
+
+**Tests** (`trusted_invocation_live_s2_tests.rs`). The world is lane I's
+owner fixture with S2's evidence written by its product paths: the
+authority record; the successor's `Membership::register`,
+`publish_capacity` and `request_claim`, and its claim receipt; W7 at its
+locator; and the candidate's capacity evidence through `World::retain`.
+
+| Test | Pins |
+|---|---|
+| `capacity_file_is_the_retained_file_only_at_publication_in_mode_a` | Mode (a) at publication is the offered retained file, through `artifact()` (its retention revision, and G's 1 MiB); at `work` the same state is pending, and the retained file refuses |
+| `capacity_file_in_mode_b_is_the_claimed_members_record` | Mode (b) is the capacity record's file, at `work` and at publication, where the retained file is never read |
+| `runtime_observes_the_running_executable` | `runtime()` hashes this process: on Linux x86_64 it is W7's runtime; elsewhere it refuses the platform; W7 naming another executable refuses |
+| `runtime_reads_w7_at_its_locator_for_the_binding` | W7 at W1b's locator under the evidence prefix, for the binding's run and candidate; absent, outside the prefix, or another run's or candidate's refuses; at `work` before the claim, pending |
+| `runtime_in_mode_b_is_the_claimed_members_executable` | In mode (b) the executable must also be the member's; the filesystem is its record's file's |
+| `verify_capacity_reads_the_retained_evidence_under_the_compiled_w1b` | Listed, mode (a) verifies; the compiled draft W1b refuses it; a measurement off its revision, or another approved record, refuses; at `work`, pending |
+| `verify_capacity_in_mode_b_checks_the_claim_against_the_trusted_clock` | Mode (b) verifies; a claim after the trusted clock refuses |
+| `s2c_live_fact_is_the_claimed_member_running_the_bindings_executable` | The member running the binding's executable passes; another refuses; mode (a) has no live fact; at `work` before the claim, pending |
+
+**Red** (Windows, `server`, against the skeleton's stubs, with the seams
+already stubbed): all 8 failed on "no authentic ... exists yet" at the
+reader call, after every fixture was built (`p5-red/red-stub.txt`).
+**Green**: 8 passed, 0 failed.
+
+**Mutants** (single edits in a copy outside the checkout, `Q:\Temp\mut-p5`,
+from the git archive of `1b0a5ed1`; Windows, `server`, selector
+`server::tenant_provisioning::trusted_invocation`, whose pristine run is 43
+passed, 0 failed; each restored and compared byte for byte). All 19 are
+killed:
+
+| Id | Patch | Killed by |
+|---|---|---|
+| P5S-1 | `capacity_file` always at publication's call point | `capacity_file_is_the_retained_file_only_at_publication_in_mode_a` |
+| P5S-2 | `capacity_file` always at `work`'s call point | the same |
+| P5S-3 | the successor always at publication's call point | `runtime_reads_w7_at_its_locator_for_the_binding`, `s2c_live_fact_is_the_claimed_member_running_the_bindings_executable`, `verify_capacity_reads_the_retained_evidence_under_the_compiled_w1b` |
+| P5S-4 | the successor always at `work`'s call point | those three, and `runtime_observes_the_running_executable` |
+| P5S-5 | `work`'s call point offers an empty retained file | `capacity_file_is_the_retained_file_only_at_publication_in_mode_a` |
+| P5S-6 | the retained file read at the raw log's 64 MiB, not through `artifact()` | the same |
+| P5S-7 | W7 at W1b's `request_prefix`, not its `image_receipt` | the three `runtime` tests |
+| P5S-8 | W7 outside the evidence prefix | the three `runtime` tests |
+| P5S-9 | W7 from the authority store | the three `runtime` tests |
+| P5S-10 | W7 bound to the candidate commit as its run | the three `runtime` tests |
+| P5S-11 | `runtime()` against a seed of the admitted file, so no member | `runtime_in_mode_b_is_the_claimed_members_executable` |
+| P5S-12 | the measurement read from the candidate's capacity file | both `verify_capacity` tests |
+| P5S-13 | the approved record listed by itself, not by W1b | `verify_capacity_reads_the_retained_evidence_under_the_compiled_w1b` |
+| P5S-14 | an unbounded clock | `verify_capacity_in_mode_b_checks_the_claim_against_the_trusted_clock` |
+| P5S-15 | `s2-c` against the binding's image digest, not its executable | `s2c_live_fact_is_the_claimed_member_running_the_bindings_executable` |
+| P5S-16 | the successor under the evidence prefix | six of the eight |
+| P5S-17 | `capacity_file` from the archive store | both `capacity_file` tests |
+| P5S-18 | the platform not observed: always linux/x86_64 | `runtime_observes_the_running_executable` (on Windows; on Linux x86_64 the patch is equivalent) |
+| P5S-19 | the executable not hashed: a constant | `runtime_observes_the_running_executable` |
+
+**Validation.**
+
+- Windows, stable 1.99.1, `server`: `live_s2` 8 passed; `trusted_invocation`
+  43 passed at `1b0a5ed1` (the mutants' pristine run); `suffix_context` 21
+  passed at `369579dd`; `cargo fmt --all -- --check` clean.
+- Linux, WSL, stable 1.99.1, at `369579dd`. The tree was compared equal to
+  that commit's git archive.
+  - `trusted_invocation`, `d9_readers` and `suffix_context`: 161 passed, 0
+    failed. That includes the 8, with `runtime_observes_the_running_executable`
+    on its Linux x86_64 branch, and lane I's refusal test with `1b0a5ed1`.
+  - The full lib: 4407 passed, 0 failed, 17 ignored.
+  - clippy 1.100.1 `--workspace --all-targets --all-features -- -D
+    warnings`: clean.
+  - MSRV 1.89.0 `check --workspace --all-targets --all-features`: clean.
+- At `9c2acb98`, before `1b0a5ed1`, Linux's full lib had 4405 passed and 1
+  failed: lane I's refusal test (agent decision 37).
+- `tests/api_reference.py` (952 items) and `tests/graph_build_boundary.py`
+  pass. Every new item is `pub(super)` or private.
+- At `2338b8b1`, the merge of lane I's line `ce384643` (agent decision 37):
+  - Windows, `server`: `trusted_invocation`, `d9_readers` and
+    `suffix_context`, 179 passed, 0 failed;
+  - Linux (the tree compared equal to its git archive): the same selectors
+    179 passed, 0 failed; the full lib 4432 passed, 0 failed, 17 ignored;
+    clippy 1.100.1 and MSRV 1.89.0 clean.
+
+## FU-D3-1: the suffix world's rewritten variant (`369579dd`)
+
+S5's D3-M9 feeds K's enrollment check no lifecycle record instead of T's.
+It survives over `World::new`, whose successor claims T's record by
+construction. `World::rewritten()` (S2's `suffix_world.rs`):
+
+- T lands at E+1. Then E+1's record is rewritten raw with T's epoch, writer
+  state and base but another revision, `"f" x 32`.
+- The successor registers, claims and confirms its first head over that
+  revision, so its claim receipt's attempt names it.
+- So its strict enrollment verifies with no lifecycle record, and refuses at
+  T's: "strict enrollment lifecycle or route differs".
+- Nothing else differs from `World::new`. `build` takes a `Start`
+  (`Unstarted`, `Started`, `Rewritten`) instead of a `bool`.
+
+`the_rewritten_successor_enrolls_only_unbound_to_t` pins both outcomes. A's
+admission makes the same check, so a D3 test that kills D3-M9 calls K's
+replay port directly.
+
+- Windows, `server`, `server::tenant_provisioning::suffix_context`: 21
+  passed, 0 failed, the world's smoke tests and D3's end-to-end tests
+  unchanged. Linux: within the 161 above.
+- Mutant FU-M1, the rewritten world that does not rewrite (it is
+  `World::new`): killed by `the_rewritten_successor_enrolls_only_unbound_to_t`
+  (Windows, from the git archive of `369579dd`; pristine 21 passed).
+
 ## Appendix: `s2-c`'s required cases (for W1b)
 
 S2's slice C, from a Linux `--list` at 349ec029: every test under

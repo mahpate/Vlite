@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))] // DD-009 decision 41: P5 wires this into G's LiveBindings.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::http::StatusCode;

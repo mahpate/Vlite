@@ -1588,7 +1588,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -2377,13 +2377,55 @@ pub(super) fn run(
     }
 }
 
+/// `--admin-dir`'s control-state lock, held until the returned file drops;
+/// the OS releases it if the process dies. One command at a time runs per
+/// admin directory, shared with `control-state`: another is 409
+/// `admin_dir_busy`. A path that is not a directory is `invalid_arguments`,
+/// and a lock file that cannot be opened is `admin_dir_invalid`.
+pub(super) fn hold_admin_dir(
+    admin_dir: &std::path::Path,
+    usage: &str,
+) -> Result<(PathBuf, std::fs::File), ApiError> {
+    use crate::server::gateway_mode::CONTROL_STATE_LOCK;
+    let directory = std::fs::canonicalize(admin_dir)
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_arguments",
+                format!("--admin-dir must be an existing admin directory; usage: {usage}"),
+            )
+        })?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(CONTROL_STATE_LOCK))
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "admin_dir_invalid",
+                format!("control-state lock: {}", error.kind()),
+            )
+        })?;
+    lock.try_lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "admin_dir_busy",
+            "another control-state command is running on this admin directory",
+        )
+    })?;
+    Ok((directory, lock))
+}
+
 /// `vlite-server tenant-deployment`: the managed tenant-deployment surface
 /// from the command line (ITEM-005), with the REST routes' contracts. One
 /// command at a time runs per admin directory (`control-state.lock`, shared
 /// with `control-state`, else `admin_dir_busy`). Blocking: call off the
 /// async runtime.
 pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
-    use crate::server::gateway_mode::{CONTROL_STATE_LOCK, flags, utf8};
+    use crate::server::gateway_mode::{flags, utf8};
     let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {USAGE}");
     let (verb, rest) = args
         .split_first()
@@ -2392,6 +2434,13 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
         .to_str()
         .ok_or_else(|| usage("the verb is not recognized"))?
         .to_owned();
+    // DD-009 decision 41 P5: d9-accept parses its own flags, so that every
+    // refusal, an argument's included, prints its refusal line first.
+    if verb == "d9-accept" {
+        return super::d9_accept::cli(rest, USAGE, &mut std::io::stdout().lock(), |files| {
+            super::trusted_invocation::D9Connected::connect(files)
+        });
+    }
     let kind = match verb.as_str() {
         "create" => Some(Kind::Create),
         "readers" => Some(Kind::SetReaders),
@@ -2594,24 +2643,11 @@ pub fn tenant_deployment_command(args: &[OsString]) -> Result<Value, String> {
     source
         .validate()
         .map_err(|error| format!("invalid_arguments: {error}"))?;
-    let directory = std::fs::canonicalize(&admin_dir)
-        .ok()
-        .filter(|path| path.is_dir())
-        .ok_or_else(|| usage("--admin-dir must be an existing admin directory"))?;
+    let (directory, lock) = hold_admin_dir(&admin_dir, USAGE)
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
     let io = |what: &'static str| {
         move |error: std::io::Error| format!("admin_dir_invalid: {what}: {}", error.kind())
     };
-    // Held until the command returns; the OS releases it if the process dies.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(directory.join(CONTROL_STATE_LOCK))
-        .map_err(io("control-state lock"))?;
-    lock.try_lock().map_err(|_| {
-        "admin_dir_busy: another control-state command is running on this admin directory"
-            .to_owned()
-    })?;
     let log = audit::Log::open(&directory).map_err(io("audit log"))?;
     let store = tenants::Store::load(&directory).map_err(io("tenants"))?;
     let deployments = Deployments::connect(&source)
@@ -5528,6 +5564,26 @@ mod tests {
             assert!(error.starts_with("invalid_arguments"), "{error}");
         }
         assert!(USAGE.contains("| approve-readers --request-file <file> |"));
+    }
+
+    /// DD-009 decision 41 P5: `d9-accept` parses its own flags (amendment 2
+    /// of the section 1.8 addendum), never the generic parser's, so every
+    /// refusal of it prints its refused line first.
+    #[test]
+    fn cli_routes_d9_accept_to_its_own_flags() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        let error = tenant_deployment_command(&args(&["d9-accept"])).unwrap_err();
+        assert!(
+            error.starts_with("invalid_arguments: --target-file is required; usage: "),
+            "{error}"
+        );
+        let error =
+            tenant_deployment_command(&args(&["d9-accept", "--operation", "x"])).unwrap_err();
+        assert!(
+            error.starts_with("invalid_arguments: argument 1 is not an option of this command"),
+            "{error}"
+        );
+        assert!(USAGE.contains("| d9-accept --tenant <id> --request <n> |"));
     }
 
     #[test]
