@@ -289,6 +289,19 @@ class RequiredCases(unittest.TestCase):
         self.assertEqual((code, commands, summary), (2, [], None), printed)
         self.assertIn("::error title=Required cases refused::", printed)
 
+    def test_each_kind_builds_with_its_own_features(self):
+        # s2-c's start tests run in fault-barrier builds; the other kinds build the ordinary server.
+        cases_of = [{"case": c, "target": "lib"} for c in LIB] + [{"case": c, "target": "cli_target"} for c in CLI]
+        placeholder = [{"case": "synthetic_placeholder", "target": "lib"}]
+        for kind, features in (("s2-c", "server,ha-fault-barriers"), ("s3-b2", "server"), ("cr-s4-1", "server")):
+            with self.subTest(kind):
+                document = policy(capabilities=[
+                    {"kind": k, "protocol": "p", "job_name": f"ha-{k}", "residuals": [],
+                     "required_cases": cases_of if k == kind else placeholder} for k in ("s2-c", "s3-b2", "cr-s4-1")])
+                code, printed, commands, summary, _ = self.run_main(document, self.happy(), args=("--kind", kind))
+                self.assertEqual((code, summary["job_name"]), (0, f"ha-{kind}"), printed)
+                self.assertEqual([command[command.index("--features") + 1] for command in commands], [features, features])
+
     def test_only_a_prerequisite_kind_runs(self):
         document = policy()
         document["capabilities"].append(dict(document["capabilities"][-1], kind="s9-z"))
@@ -462,12 +475,13 @@ class RequiredCases(unittest.TestCase):
 
     def test_the_repository_policy_parses_for_the_real_kinds(self):
         raw = (HERE.parents[2] / cases.POLICY).read_bytes()
-        for kind, count in (("s3-b2", 32), ("cr-s4-1", 21)):
+        for kind, count in (("s2-c", 131), ("s3-b2", 32), ("cr-s4-1", 21)):
             job, groups = cases.required_cases(raw, kind)
             self.assertEqual(job, f"ha-{kind}")
             self.assertEqual(sum(len(names) for names in groups.values()), count)
-        with self.assertRaisesRegex(cases.Refused, "placeholder"):
-            cases.required_cases(raw, "s2-c")
+        # S2's 131: the lib cases and the CLI's capacity precheck, both built with the fault barriers.
+        self.assertEqual({target: len(names) for target, names in cases.required_cases(raw, "s2-c")[1].items()},
+                         {"lib": 130, "server_writer_authority_cli": 1})
         job, groups = cases.s7_cases(raw)
         self.assertEqual(job, "ha-azurite")
         listed = json.loads(raw)["s7"]["required_cases"]

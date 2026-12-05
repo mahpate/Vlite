@@ -1,12 +1,12 @@
 # DD-009 S8 acceptor policy, v1
 
-**Status:** a draft by the CI child, as decision 41 ruling 4 assigns. It carries P1's placeholders for the run actor, the capacity record and `s2-c`'s cases, so it can't authorize anything. The coordinator approves it on the user's behalf by landing `approved` bytes on HA: that landing is the approval. Production C4 stays NOT PASSED.
+**Status:** a draft by the CI child, as decision 41 ruling 4 assigns. It carries P1's placeholders for the run actor and the capacity record, so it can't authorize anything. The coordinator approves it on the user's behalf by landing `approved` bytes on HA: that landing is the approval. Production C4 stays NOT PASSED.
 
 [`s8-acceptor-policy.json`](../../../../src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json) is D9's acceptor policy, W1b `vlite.s8-acceptor-policy/1` ([`dd009-d9-v1.md`](dd009-d9-v1.md), section 2). `vlite-server` compiles it in and parses it (P1, `d9_readers/policy.rs`). D9 requires the candidate's retained `acceptor_policy` to equal the compiled bytes exactly, and only an `approved` policy authorizes. `deploy/azure-container-apps/ha/s8-acceptor-policy.ps1` derives it from the checkout, and its suite holds the committed bytes to that derivation.
 
 ## Bytes
 
-The file is `C(policy)` in the restricted profile ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Canonical bytes and types"): printable ASCII, keys sorted ordinally, no whitespace, no BOM and no line ending at all, at most 64 KiB. These are also the bytes P1's parser requires: `serde_json`'s sorted output. The draft is 20,755 bytes.
+The file is `C(policy)` in the restricted profile ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Canonical bytes and types"): printable ASCII, keys sorted ordinally, no whitespace, no BOM and no line ending at all, at most 64 KiB. These are also the bytes P1's parser requires: `serde_json`'s sorted output. The draft is 38,720 bytes.
 
 ## Fields
 
@@ -17,14 +17,14 @@ The file is `C(policy)` in the restricted profile ([`dd009-s8-c4-evidence.md`](d
 | `run_actor` | An approval input. `directory_id` is the run actor's Entra directory. `object_id_sha256` is the SHA-256 of the lowercase object ID's ASCII (decision 41, option (b)), so the object ID itself is never committed. A draft carries the all-zero GUID and hash. |
 | `capacity.approved_records` | An approval input: the approved capacity records' SHA-256s, sorted and unique. A draft carries one all-zero hash. |
 | `s7` | The `ha-azurite` job of `.github/workflows/ci.yml`, and S7a's required cases (decision 41 section 1.7), 117 at HA batch 52. They come from four sources: <ul><li>the `EXPECTED_TESTS` registries of `ha_disposable_writer_azurite` (97) and `ha_disposable_writer_admission` (15);</li><li>the `#[test]` functions of `authority_bootstrap_azurite` (2), which has no registry;</li><li>ci.yml's `HA_AZURITE_LIB_TESTS`, as target `lib` (3).</li></ul> Each of the three targets must be in `HA_AZURITE_TARGETS`. |
-| `capabilities` | In decision 41's order. <ul><li>`s2-c` (S2): pending until S2's tests land, so the draft carries P1's placeholder case.</li><li>`s3-b2` (S3): every `#[test]` function of the two test modules that `backup_policy.rs` mounts (32), with S3's two residuals.</li><li>`cr-s4-1` (S5): S5's 21 named cases, each checked against a `#[test]` function in source, with S5's five residuals.</li></ul> Their jobs, `ha-s2-c`, `ha-s3-b2` and `ha-cr-s4-1`, are B-CI's. |
+| `capabilities` | In decision 41's order. <ul><li>`s2-c` (S2): S2's 131 named cases ([`dd009-s2-d9-readers.md`](dd009-s2-d9-readers.md), appendix), 130 `lib` cases and `server_writer_authority_cli`'s capacity-file precheck, each checked against a `#[test]` function in source, with S2's five residuals. 13 `lib` cases are behind `cfg` gates (`unix`, `target_os = "linux"`, `any(unix, windows)`, `any(target_os = "linux", feature = "ha-fault-barriers")`) that hold on `ha-s2-c`'s runner; the capability's `cfgs` allowlist names each gate's exact line.</li><li>`s3-b2` (S3): every `#[test]` function of the two test modules that `backup_policy.rs` mounts (32), with S3's two residuals.</li><li>`cr-s4-1` (S5): S5's 21 named cases, each checked against a `#[test]` function in source, with S5's five residuals.</li></ul> Their jobs, `ha-s2-c`, `ha-s3-b2` and `ha-cr-s4-1`, are B-CI's. Each residual starts with the identifier S3's `prerequisite` reader names it by. |
 
 Every case list is sorted ordinally by target, then case. P1's parser requires that strictly ascending order.
 
 ## How it is held
 
 - **In CI.** `s8-acceptor-policy.test.ps1` regenerates the policy from the checkout, with the committed file's own status and approval inputs, and requires the committed bytes exactly. So a change to a source list regenerates the policy in the same commit: a registry, the bootstrap target's tests, ci.yml's named lib tests or a mounted `s3-b2` module.
-  - The suite also pins the lists' SHA-256s to the owners': S7a's `b3bf02db…` (117 cases), S3's `2a7d5d05…` (32) and S5's `138afb87…` (21). So no list changes silently. S7a's growth to 121 when item 9 lands is a deliberate change to the pin.
+  - The suite also pins the lists' SHA-256s to the owners': S7a's `b3bf02db…` (117 cases), S2's `9da2b95b…` (131), S3's `2a7d5d05…` (32) and S5's `138afb87…` (21). So no list changes silently. S7a's growth to 121 when item 9 lands is a deliberate change to the pin.
   - Run `pwsh -File deploy/azure-container-apps/ha/s8-acceptor-policy.test.ps1 -WritePolicy`. CI runs the suite under pwsh and Windows PowerShell 5.1.
 - **Approval.** `New-VLiteS8AcceptorPolicy -Status approved -RunActor (ConvertTo-VLiteS8AcceptorRunActor <directory ID> <object ID>) -CapacityRecords <hashes>` refuses a placeholder run actor, record or case, and a job that isn't in ci.yml.
 - **In the product.** P1's parser refuses everything else: an unknown or duplicate field, non-canonical bytes, an unordered list, and a constant that differs.
@@ -36,13 +36,14 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
 - a target missing from `HA_AZURITE_TARGETS`, or a missing or malformed `HA_AZURITE_LIB_TESTS`;
 - a duplicate case;
 - a test module that isn't mounted exactly once as `#[cfg(test)] #[path = "<file>"] mod <name>;`, or that has no test;
-- a named case with no plain, ungated `#[test]` function in its module's files;
+- a named case with no plain `#[test]` function in its module's files that is ungated, or gated only by lines its capability's `cfgs` allowlist names exactly. Only a `lib` case may be gated: a target's file is scanned strictly;
+- an allowlist entry that isn't a single `#[cfg(...)]` line, or an allowlist on a capability whose cases aren't named;
 - a source that is missing or isn't UTF-8.
 
 ## The required-case jobs (B-CI)
 
-`ha-s3-b2` and `ha-cr-s4-1` in `.github/workflows/ci.yml` each run `deploy/azure-container-apps/ha/s8-required-cases.py --kind <kind>`, which takes the kind's cases from this file. `ha-s2-c` comes with S2's cases.
-- **One cargo invocation per target, with libtest, never Nextest.** It is `cargo test --locked --color never --features server --lib` for `lib` and `--test <target>` otherwise, each with `-- --exact` and the target's cases in ordinal order. It runs inside the log section W2 reads, `::group::lib (<n> named tests)` or `::group::<target>`, closed by `::endgroup::`.
+`ha-s2-c`, `ha-s3-b2` and `ha-cr-s4-1` in `.github/workflows/ci.yml` each run `deploy/azure-container-apps/ha/s8-required-cases.py --kind <kind>`, which takes the kind's cases from this file.
+- **One cargo invocation per target, with libtest, never Nextest.** It is `cargo test --locked --color never --features <features> --lib` for `lib` and `--test <target>` otherwise, each with `-- --exact` and the target's cases in ordinal order. The features are `server`, and `server,ha-fault-barriers` for `s2-c`: S2 runs its start tests in fault-barrier builds, and one set serves both its targets. It runs inside the log section W2 reads, `::group::lib (<n> named tests)` or `::group::<target>`, closed by `::endgroup::`.
 - **A target passes only if:**
   - cargo exits 0;
   - its single `test result:` line is `ok` with exactly n passed and none failed or ignored;
@@ -69,7 +70,7 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
   - shares the `ha-prerequisites` dependency cache;
   - retains its summary only on success.
 
-  The jobs run on Linux because s3-b2's I/O spies watch with inotify.
+  The jobs run on Linux because s3-b2's I/O spies watch with inotify and s2-c's capacity tests are Linux's (statvfs, Unix modes).
 - **`ha-azurite` (S7).**
   - **Hash lines.** Each target's section ends with `tested-executable <target> sha256=<64 lowercase hex>`, written by `s8-required-cases.py --tested-executable <target> --log <target>.stderr`. That call hashes the one executable cargo's stderr names. This is W2's frozen line, and the verifier cross-checks it (the coordinator's ruling), so the log is the hashes' only source.
   - **Stderr.** Each cargo run, with `--color never`, sends its stderr to `<target>.stderr` (`lib.stderr` for the named lib tests), never into the `tee`'d stdout, and `print_stderr` prints it after the section in its own commands-stopped group.
@@ -87,7 +88,6 @@ Every case list is sorted ordinally by target, then case. P1's parser requires t
 ## Not in it
 
 - **The cases' run-time proof.** B-CI's jobs run the required cases (above), and W2 (P3) checks each one is `ok` in the retained raw log. A named case's full module path is proved by its job's exact count: `--exact` with a path that matches nothing runs nothing.
-- **`s2-c`'s cases.** S2 sends them after its P2 tests land.
 
 ## Executed evidence
 
@@ -110,10 +110,15 @@ The draft (pwsh 7.6 and Windows PowerShell 5.1, at HA batch 52 with decision 41'
   - drop the bootstrap target's tests or the named lib tests;
   - read job names from outside `jobs:`.
 
+`s2-c`'s cases (pwsh 7.6 and Windows PowerShell 5.1, on HA batch 57 with the colour fix, `7009b00d`):
+- **green:** 76 checks on both shells. The generator resolves all 131 of S2's cases in source, 13 of them through the `cfgs` allowlist. Their SHA-256, `9da2b95b…`, equals one computed independently in Python from S2's appendix. W1b grows to 38,720 bytes.
+- **mutants:** W01-W32, each killed on both shells; the control W00 survives. W27-W32 admit any gate, drop the allowlist's grammar or its named-only rule, scan a target's file through the allowlist, compare gate lines untrimmed, or miss `cfg_attr`. W03 now makes the strict scan skip a gated test instead of refusing it.
+- **the pending path:** with no real capability pending, a fixture capability keeps approval's placeholder refusal (W15) covered.
+
 The prerequisite jobs and their runner (Python 3.15 on Windows, and real cargo 1.99 on Windows and on Linux under WSL; the three Python files parse under the Python 3.11 grammar CI uses):
-- **offline:** `s8-required-cases.test.py` has 18 tests, run with a fake cargo and, for the streams, a real child process, and is green. Against a stub module it is red: 73 failures and 5 errors. Against batch 57's runner (no `--color never`) the argv test fails.
-- **mutants:** 64, P01-P64, each run in its own process. All are killed, and the comment-only control P00 survives. Each mutant drops one guard, so every check fails a scenario of its own:
-  - the exact-path flag, `--color never`, the `server` feature, the section label or its markers, or the hash's place inside the section;
+- **offline:** `s8-required-cases.test.py` has 19 tests, run with a fake cargo and, for the streams, a real child process, and is green. Against a stub module it is red: 73 failures and 8 errors. Against batch 57's runner (no `--color never`) the argv test fails.
+- **mutants:** 68, P01-P68, each run in its own process. All are killed, and the comment-only control P00 survives. Each mutant drops one guard, so every check fails a scenario of its own:
+  - the exact-path flag, `--color never`, the kind's features (s2-c without the barriers, a fixed `server`, s3-b2 with the barriers, another kind's set), the section label or its markers, or the hash's place inside the section;
   - the exit-code, result-line, count, outcome-set, outcome, run-twice or one-executable check;
   - the placeholder, repeat, field-set, grammar, kind, single-entry, job, case, top-level-object or missing-file refusal;
   - the size bound, strict UTF-8, the BOM refusal or the duplicate-key hook;
@@ -123,11 +128,12 @@ The prerequisite jobs and their runner (Python 3.15 on Windows, and real cargo 1
   - each mode's argument rules.
 - **the streams kept apart** (P51-P61, each killed): merge stderr back into stdout; take the executable from stdout, or outcomes and results from stderr; read the two pipes one after the other (a MiB of stderr then stalls both processes until the child's watchdog); echo stderr inside the section; print it before the section closes, or not at all; drop the stopped commands, reuse a fixed token, or leave a last line without its newline. Two of the suite's tests run a real child process on two pipes: one interleaves `test a ... `, a stderr event and `ok`, the other writes a MiB of stderr before any stdout.
 - **uncoloured stderr** (P62-P64, each killed): drop `--color never`, or strip colour codes before matching `Running` in the run and S7 modes or in `--tested-executable`. Batch 57's exact coloured line names no executable in every mode, and its build-dir executable is hashed under `--root`.
-- **the workflow guard:** `tests/ci_workflows.py` (75 tests) is green. 28 ci.yml mutants, C01-C28, are each killed:
+- **the workflow guard:** `tests/ci_workflows.py` (75 tests) is green. 33 ci.yml mutants, C01-C33, are each killed:
   - the prerequisite jobs: rename a job, drop it from `CI required`, run another kind, retain a failed run, add `name:`, key the cache by job, ignore a missing summary, move the job to Windows, drop its routing, or add a Nextest step;
   - ha-azurite: drop or misplace a hash call, hash the wrong target or from stdout, record on failure or the wrong kind, upload on failure, or rename the result;
   - ha-azurite's stderr: merge it back into either `tee` (targets or lib), print it inside the section or not at all for lib, drop the stopped commands, use a fixed token, or drop the newline guard;
-  - ha-azurite's colour: drop `--color never` from either cargo run, or ask for `--color always`.
+  - ha-azurite's colour: drop `--color never` from either cargo run, or ask for `--color always`;
+  - `ha-s2-c`: drop it from `CI required`, run another kind, retain a failed run, move it to Windows, or delete it.
 
   The comment-only control C00 survives.
 - **real cargo:** a scratch crate with a `server` feature, nested lib tests and an integration target.

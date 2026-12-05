@@ -168,9 +168,9 @@ class Policy(unittest.TestCase):
 
     def test_rust_caches_are_isolated_and_fork_writes_disabled(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(text.count("Swatinem/rust-cache@"), 11)
+        self.assertEqual(text.count("Swatinem/rust-cache@"), 12)
         # Pull requests never write a cache; the sharded Windows job lets only its first bucket write.
-        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 10)
+        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 11)
         self.assertEqual(
             text.count("save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 1 }}"), 1
         )
@@ -658,7 +658,7 @@ class Policy(unittest.TestCase):
         w1b = json.loads((ROOT / "src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json").read_bytes())
         ready = [entry for entry in w1b["capabilities"]
                  if entry["required_cases"] != [{"case": "synthetic_placeholder", "target": "lib"}]]
-        self.assertEqual([entry["kind"] for entry in ready], ["s3-b2", "cr-s4-1"])
+        self.assertEqual([entry["kind"] for entry in ready], ["s2-c", "s3-b2", "cr-s4-1"])
         runner = "python deploy/azure-container-apps/ha/s8-required-cases.py"
         self.assertEqual(text.count(runner), len(ready))
         required = re.search(r"needs: \[(.*?)\]", text.split("\n  required:\n", 1)[1]).group(1).split(", ")

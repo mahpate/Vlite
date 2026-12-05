@@ -181,6 +181,42 @@ Use-FixtureCapabilities {
     }
 }
 
+# --- A gated named case: only an exact line of its capability's allowlist admits it, and only in a module tree. ---
+Use-FixtureCapabilities {
+    $named = 'lib|server::reader_apply::tests::named_one,lib|server::tenant_provisioning::worker::readers::tests::named_two'
+    try {
+        $script:FixtureCapabilities[2].cfgs = @('#[cfg(unix)]', '#[cfg(any(target_os = "linux", feature = "ha-fault-barriers"))]')
+        foreach ($allowed in @(
+            "mod tests {`n    #[test]`n    #[cfg(unix)]`n    fn named_one() {}`n}`n",
+            "mod tests {`n    #[cfg(any(target_os = `"linux`", feature = `"ha-fault-barriers`"))]`n    #[test]`n    fn named_one() {}`n}`n")) {
+            $root = New-Fixture @{ 'src/server/reader_apply.rs' = $allowed }
+            try { Same (Get-Cases (New-VLiteS8AcceptorPolicy -Root $root).capabilities[2].required_cases) $named 'an allowed gate does not admit its case' } finally { Remove-Fixture $root }
+        }
+        # Another gate, an allowed gate beside another, cfg_attr, or a line that isn't exactly the allowed one.
+        foreach ($gated in @(
+            "mod tests {`n    #[test]`n    #[cfg(windows)]`n    fn named_one() {}`n}`n",
+            "mod tests {`n    #[cfg(unix)]`n    #[cfg(feature = `"x`")]`n    #[test]`n    fn named_one() {}`n}`n",
+            "mod tests {`n    #[test]`n    #[cfg_attr(unix, ignore)]`n    fn named_one() {}`n}`n",
+            "mod tests {`n    #[test]`n    #[cfg(unix )]`n    fn named_one() {}`n}`n")) {
+            $root = New-Fixture @{ 'src/server/reader_apply.rs' = $gated }
+            try { Refuses { New-VLiteS8AcceptorPolicy -Root $root } 's8_acceptor_policy_refused: cr-s4-1: no #[test] fn named_one in src/server/reader_apply' } finally { Remove-Fixture $root }
+        }
+        # A target's file is scanned strictly: an allowed gate there still refuses.
+        $script:FixtureCapabilities[0].cfgs = @('#[cfg(unix)]')
+        $root = New-Fixture @{ 'tests/cli_target.rs' = "#[test]`n#[cfg(unix)]`nfn cli_case() {}`n" }
+        try { Refuses { New-VLiteS8AcceptorPolicy -Root $root } 's8_acceptor_policy_refused: source: tests/cli_target.rs gates the test cli_case with cfg' } finally { Remove-Fixture $root }
+        # The allowlist holds single cfg lines, on a named capability only.
+        $root = New-Fixture
+        try {
+            $script:FixtureCapabilities[2].cfgs = @('#[cfg(unix)] #[cfg(windows)]')
+            Refuses { New-VLiteS8AcceptorPolicy -Root $root } 's8_acceptor_policy_refused: cr-s4-1: cfg grammar: #[cfg(unix)] #[cfg(windows)]'
+            $script:FixtureCapabilities[2].Remove('cfgs')
+            $script:FixtureCapabilities[1].cfgs = @('#[cfg(unix)]')
+            Refuses { New-VLiteS8AcceptorPolicy -Root $root } 's8_acceptor_policy_refused: s3-b2: cfgs are for named cases only'
+        } finally { Remove-Fixture $root }
+    } finally { foreach ($capability in $script:FixtureCapabilities) { $capability.Remove('cfgs') } }
+}
+
 # --- Approval: real inputs only, and every job in ci.yml. ---
 Use-FixtureCapabilities {
     $root = New-Fixture
@@ -216,9 +252,10 @@ Use-FixtureCapabilities {
 }
 $root = New-Fixture
 try {
-    # The real capabilities on the fixture's sources: s2-c is pending, so approval refuses its placeholder.
-    $script:VLiteS8AcceptorCapabilities = @($script:RealCapabilities[0], $script:FixtureCapabilities[1], $script:FixtureCapabilities[2])
-    Same (Get-Cases (New-VLiteS8AcceptorPolicy -Root $root).capabilities[0].required_cases) "lib|$script:VLiteS8AcceptorPlaceholderCase" 's2-c is not the placeholder while pending'
+    # A pending capability is the placeholder, so approval refuses it.
+    $pending = [ordered]@{ kind = 's2-c'; protocol = 'vlite.s2-c/1'; job_name = 'ha-s2-c'; source = 'pending'; residuals = @() }
+    $script:VLiteS8AcceptorCapabilities = @($pending, $script:FixtureCapabilities[1], $script:FixtureCapabilities[2])
+    Same (Get-Cases (New-VLiteS8AcceptorPolicy -Root $root).capabilities[0].required_cases) "lib|$script:VLiteS8AcceptorPlaceholderCase" 'a pending capability is not the placeholder'
     Refuses { New-VLiteS8AcceptorPolicy -Root $root -Status approved -RunActor $script:FixtureActor -CapacityRecords @($script:FixtureRecord) } `
         's8_acceptor_policy_refused: approval: s2-c still has the placeholder case'
 } finally { $script:VLiteS8AcceptorCapabilities = $script:RealCapabilities; Remove-Fixture $root }
@@ -230,9 +267,11 @@ Assert (@($real.s7.required_cases).Count -eq 117) "S7 has $(@($real.s7.required_
 Same (Get-CaseSha256 $real.s7.required_cases) 'b3bf02db7e5b20cfc7d172a67c56e9c5691c271966b5c30b89ed68b6c2907278' 'the S7 cases are not S7a''s list'
 Same "$($real.s7.workflow_path)/$($real.s7.job_name)" '.github/workflows/ci.yml/ha-azurite' 'the S7 job'
 Same (@($real.capabilities | ForEach-Object { "$($_.kind)/$($_.job_name)/$($_.protocol)/$(@($_.required_cases).Count)/$(@($_.residuals).Count)" }) -join ',') `
-    's2-c/ha-s2-c/vlite.s2-c/1/1/0,s3-b2/ha-s3-b2/vlite.s3-b2/1/32/2,cr-s4-1/ha-cr-s4-1/vlite.cr-s4-1/1/21/5' 'the capabilities are not the owners'''
+    's2-c/ha-s2-c/vlite.s2-c/1/131/5,s3-b2/ha-s3-b2/vlite.s3-b2/1/32/2,cr-s4-1/ha-cr-s4-1/vlite.cr-s4-1/1/21/5' 'the capabilities are not the owners'''
 Same (Get-CaseSha256 $real.capabilities[1].required_cases) '2a7d5d057dbb625c0bd45dd74ab0fe616919e9627a64363212805fbd4ebe8b7e' 'the s3-b2 cases are not S3''s 32'
 Same (Get-CaseSha256 $real.capabilities[2].required_cases) '138afb875070455c50cdabcf4f6d4907cda1d48e30d8d930f7cd6ee5a31105ca' 'the cr-s4-1 cases are not S5''s 21'
+# S2's 131 (dd009-s2-d9-readers.md, appendix): lib 130 and server_writer_authority_cli 1.
+Same (Get-CaseSha256 $real.capabilities[0].required_cases) '9da2b95b57d95d6b3885a85d887edd48d5ad25c0199911be16e3ee960798dcf1' 'the s2-c cases are not S2''s 131'
 $path = Join-Path $script:RealRoot ($script:VLiteS8AcceptorPolicyPath.Replace('/', [IO.Path]::DirectorySeparatorChar))
 if ($WritePolicy) { [IO.File]::WriteAllBytes($path, (Get-VLiteS8AcceptorPolicyBytes -Root $script:RealRoot)) }
 Assert ([IO.File]::Exists($path)) 'the acceptor policy is missing: run s8-acceptor-policy.test.ps1 -WritePolicy'
@@ -243,7 +282,7 @@ if ($Mutants) {
     $changes = @(
         @('W01', ' -or $names.Count -ne [int]$found[0].Groups[1].Value) { throw $refusal }', ') { throw $refusal }'),
         @('W02', 'if ($found.Count -ne 1 -or [regex]::Matches($text, ''(?m)^\s*(?:pub(?:\([^)]*\))? )?(?:const|static) EXPECTED_TESTS\b'').Count -ne 1) { throw $refusal }', 'if ($found.Count -lt 1) { throw $refusal }'),
-        @('W03', 'if ($Nested) { continue }', 'continue'),
+        @('W03', 'if (-not $Nested) { throw "s8_acceptor_policy_refused: source: $Path gates the test $($function.Groups[''name''].Value) with cfg" }', 'if (-not $Nested) { continue }'),
         @('W04', 'if (-not $Nested -and [regex]::Matches($text, ''(?m)^[ \t]*#\[test\]'').Count -ne $names.Count) {', 'if ($false) {'),
         @('W05', 'if ($workflow.targets -cnotcontains $source[0]) {', 'if ($false) {'),
         @('W06', 'if ($case -cnotmatch ''\A[a-z0-9_]+(?:::[a-z0-9_]+)+\z'') { throw "$refusal names a lib test outside the path grammar" }', '$null = $case'),
@@ -266,7 +305,16 @@ if ($Mutants) {
         @('W23', 'foreach ($source in $script:VLiteS8AcceptorS7Functions) { foreach ($name in (Get-VLiteS8AcceptorTestFunctions $Root $source[1])) { $pairs.Add(@($source[0], $name)) } }', ''),
         @('W24', 'foreach ($case in $workflow.lib) { $pairs.Add(@(''lib'', $case)) }', ''),
         @('W25', 'if ($records -ccontains $script:VLiteS8AcceptorZeroHash) { throw "${refusal}: approval: a capacity record is a placeholder" }', '$null = $records'),
-        @('W26', '$jobs = @(foreach ($job in [regex]::Matches($text.Substring($jobsAt[0].Index + $jobsAt[0].Length)', '$jobs = @(foreach ($job in [regex]::Matches($text')
+        @('W26', '$jobs = @(foreach ($job in [regex]::Matches($text.Substring($jobsAt[0].Index + $jobsAt[0].Length)', '$jobs = @(foreach ($job in [regex]::Matches($text'),
+        # A gated named case: admit any gate, any allowlist line, an allowlist off a named capability, an allowed gate in a
+        # target's file, an indented gate line, or cfg_attr.
+        @('W27', 'if (@($gates | Where-Object { $Cfgs -cnotcontains $_ }).Count -gt 0) { continue }', '$null = $gates'),
+        @('W28', 'if ($cfg -cnotmatch ''\A#\[cfg\([a-z0-9_ ="(),-]+\)\]\z'') { throw "s8_acceptor_policy_refused: $($Capability.kind): cfg grammar: $cfg" }', '$null = $cfg'),
+        @('W29', 'if ($capability.Contains(''cfgs'') -and -not [string]::Equals($capability.source, ''named'', [StringComparison]::Ordinal)) {', 'if ($false) {'),
+        @('W30', '[Collections.Generic.HashSet[string]]::new([string[]](Get-VLiteS8AcceptorTestFunctions $Root $scope), [StringComparer]::Ordinal)',
+            '[Collections.Generic.HashSet[string]]::new([string[]](Get-VLiteS8AcceptorTestFunctions $Root $scope -Nested -Cfgs $cfgs), [StringComparer]::Ordinal)'),
+        @('W31', 'if ($line.Contains(''#[cfg'')) { $line.Trim() }', 'if ($line.Contains(''#[cfg'')) { $line }'),
+        @('W32', 'if ($line.Contains(''#[cfg'')) { $line.Trim() }', 'if ($line.Contains(''#[cfg('')) { $line.Trim() }')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-acceptor-mutants-' + [guid]::NewGuid().ToString('N'))
     $MutantIds = @($MutantIds | ForEach-Object { $_ -split ',' } | Where-Object { $_ })

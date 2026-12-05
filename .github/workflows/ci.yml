@@ -658,9 +658,34 @@ jobs:
   # renamed or moved case fails here instead of passing unseen. It prints each tested executable's SHA-256 in
   # that section and writes a summary, which only a successful run retains. Cargo's stderr never shares a pipe
   # with libtest's stdout; it follows the section, uncoloured (`--color never`, whatever CARGO_TERM_COLOR says), since
-  # the executable is read from cargo's plain `Running` line. Linux, because s3-b2's I/O spies
-  # watch with inotify. The two jobs share one dependency cache. Their names are W1b's job names, so they set no
-  # `name:`. A kind still holding W1b's draft placeholder (s2-c) has no job yet.
+  # the executable is read from cargo's plain `Running` line. Linux, because s3-b2's I/O spies watch with inotify
+  # and s2-c's capacity tests are Linux's (statvfs, Unix modes); s2-c builds with the fault barriers (the runner's
+  # per-kind features). The three jobs share one dependency cache. Their names are W1b's job names, so they set no
+  # `name:`.
+  ha-s2-c:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ha-prerequisites
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Run the s2-c required cases that W1b names
+        run: python deploy/azure-container-apps/ha/s8-required-cases.py --kind s2-c --summary "$RUNNER_TEMP/ha-s2-c-result.json"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ha-s2-c-result
+          path: ${{ runner.temp }}/ha-s2-c-result.json
+          if-no-files-found: error
+
   ha-s3-b2:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -1032,7 +1057,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-s3-b2, ha-cr-s4-1, ha-azurite]
+    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-s2-c, ha-s3-b2, ha-cr-s4-1, ha-azurite]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable check
