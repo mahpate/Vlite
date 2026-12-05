@@ -1,13 +1,14 @@
 //! DD-009 E7 item 0 amendment 3: the trusted invocation (lane I). These
 //! pin P1's invariants in `TrustedInvocation::new` and `claimed`, that the
-//! views share one context (P0), and the scaffold's refusals: `connect` and
-//! K's ABSENT plan inputs refuse until item 8 (`dd009-e7-scope.md`,
-//! section 4, "Item 0 amendment 3").
+//! views share one context (P0), and item 8's wiring: `connect`, the staged
+//! runners, CR-I8-2's successor route and K's and V's views
+//! (`dd009-e7-scope.md`, sections 4, 10, 14 and 15).
 
 use super::*;
 use crate::server::{
     cloud_backup::fake::{Memory, Op},
     failover::operations::phase_two::lifecycle::suffix::qualification,
+    image_quarantine::Unknown,
     reader_apply::no_readers::{Category, Code, Outcome},
     tenant_provisioning::{
         DataDisposition,
@@ -16,6 +17,7 @@ use crate::server::{
         suffix_context::{QualifiedSuffixRunner, StagedC4, StagedSuffix, verify_stage},
         transfer,
     },
+    writer_authority::image::membership::Seal,
 };
 use serde_json::{Value, json};
 
@@ -1142,43 +1144,62 @@ fn amendment3_claimed_refuses_a_transfer_that_is_not_the_bindings() {
     }
 }
 
-/// AB1: K's ABSENT plan inputs refuse until item 8 composes them from R and
-/// B, so K3 keeps custody.
-#[test]
-fn amendment3_k_absent_plan_inputs_refuse_until_item_8() {
-    let world = World::new();
-    let inputs = world
-        .claimed(binding(|_| {}), |_| {})
-        .unwrap()
-        .absent_plan_inputs();
-    let unwired = |error: ClosureError| assert_eq!(error, ClosureError::Unavailable(UNWIRED));
-    unwired(inputs.roster().unwrap_err());
-    let startup = contract::StartupBinding {
+/// A startup at `epoch`, which no store holds: the views below only compare
+/// it.
+fn startup_at(epoch: u64) -> contract::StartupBinding {
+    contract::StartupBinding {
         claim: contract::ReceiptRef {
             locator: "claim".into(),
             digest: "0".repeat(64),
             revision: "1".into(),
         },
-        epoch: 2,
+        epoch,
         writer: "writer".into(),
         nonce: "nonce".into(),
         first_head: None,
-    };
-    unwired(inputs.target_route(&startup).unwrap_err());
-    unwired(inputs.control_generation().unwrap_err());
-    unwired(inputs.live_route().unwrap_err());
+    }
 }
 
-/// Lane V request 2: V's custody view refuses until item 8 wires it, so
-/// S6's ledger never appends on an unverified owner. (`expected_lifecycle`
-/// needs a K3-resolved closure, which only `reresolve` makes.)
+/// Item 8 (AB1, section 15): K's ABSENT plan inputs over a claimed
+/// invocation are PB's `absent_inputs`, with the run's frozen successor
+/// route: the route itself at its own epoch and `Changed` at another, the
+/// control state's generation now while the slot holds, and `Changed` for
+/// the live route before it is published.
 #[test]
-fn amendment3_v_suffix_custody_refuses_until_item_8() {
+fn item8_k_absent_plan_inputs_are_the_claimed_invocations() {
     let world = World::new();
-    let custody = world
+    let route = successor_route(&world);
+    let epoch = route.epoch.unwrap();
+    let inputs = world
         .claimed(binding(|_| {}), |_| {})
         .unwrap()
-        .suffix_custody();
+        .absent_plan_inputs(route.clone());
+    assert_eq!(inputs.target_route(&startup_at(epoch)), Ok(route));
+    assert!(matches!(
+        inputs.target_route(&startup_at(epoch + 1)),
+        Err(ClosureError::Changed(_))
+    ));
+    assert_eq!(
+        inputs.control_generation(),
+        Ok(world.lab.objects().read().unwrap().0.generation())
+    );
+    assert!(
+        matches!(inputs.live_route(), Err(ClosureError::Changed(_))),
+        "nothing is published yet"
+    );
+}
+
+/// Item 8 (lane V request 2, section 15): V's custody over a claimed
+/// invocation is PC's `held_custody`. It refuses a lifecycle it never
+/// returned (`Changed`), so S6's ledger never appends on it. As the
+/// membership seal's ownership (decision 39), it accepts exactly the held
+/// grant's seal at T's epoch under live custody, and refuses another
+/// epoch's.
+#[test]
+fn item8_v_suffix_custody_is_the_claimed_invocations() {
+    let world = World::new();
+    let claimed = world.claimed(binding(|_| {}), |_| {}).unwrap();
+    let custody = claimed.suffix_custody(startup_at(world.lab.landed().epoch()));
     let context = json!({
         "writer_profile": "disposable-v1",
         "incarnation": "installation",
@@ -1204,25 +1225,28 @@ fn amendment3_v_suffix_custody_refuses_until_item_8() {
     .unwrap();
     assert!(matches!(
         RecordOwnership::check(&*custody, &lifecycle),
-        Err(Unknown::Missing(message)) if message == UNWIRED_CUSTODY
+        Err(Unknown::Changed)
     ));
-    // Decision 39: the same custody is the membership seal's ownership, as
-    // `Membership::seal` takes it.
+    let owned = claimed.held().owned();
     let seal = Seal {
-        operation_id: world.lab.intent().operation_id.clone(),
-        lifecycle_generation: 1,
-        fence: 1,
-        transfer_digest: world.lab.landed().receipt().to_owned(),
-        successor_epoch: 2,
+        operation_id: owned.operation_id().to_owned(),
+        lifecycle_generation: owned.lifecycle_generation(),
+        fence: owned.fence_generation(),
+        transfer_digest: owned.transfer_receipt().to_owned(),
+        successor_epoch: claimed.held().landed().epoch(),
         sealed_unix_ms: 1,
     };
     let ownership: &dyn MembershipOwnership = &*custody;
-    assert!(matches!(
-        ownership.check(&seal),
-        Err(Unknown::Missing(message)) if message == UNWIRED_CUSTODY
-    ));
+    assert!(
+        matches!(ownership.check(&seal), Ok(())),
+        "the held grant's seal"
+    );
+    let other = Seal {
+        successor_epoch: seal.successor_epoch + 1,
+        ..seal
+    };
+    assert!(matches!(ownership.check(&other), Err(Unknown::Changed)));
 }
-
 /// AB1: the roster names two lower-case SHA-256 hex digests.
 #[test]
 fn amendment3_the_absent_roster_is_two_sha256_digests() {

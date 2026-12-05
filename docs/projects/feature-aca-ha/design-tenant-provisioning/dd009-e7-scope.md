@@ -409,6 +409,7 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
     - `scope`, `archive` and `archive_target_digest` are resolved live, as amendment 2's product half, and must equal those in `--campaign-binding-file`.
     - The file's harness half is authenticated only by G's `verify`, against the create-only, provenance-checked acceptance (5(a), 35(f)). Nothing else trusts it.
   - Item 0 scaffold: `connect` refuses `qualification_missing`, and K's and V's views refuse.
+  - **Amended (item 8, section 15):** `fn absent_plan_inputs(&self, route: control_state::Route) -> Arc<dyn AbsentPlanInputs>` and `fn suffix_custody(&self, observed: contract::StartupBinding) -> Arc<dyn SuffixCustody>`. K's view is PB's `absent_inputs(claimed, route)`, over the run's one successor route (CR-I8-2). V's is PC's `held_custody(claimed, observed)`, for the successor startup the driver observed in this run. Neither refuses any more.
 - **P1. The invariants.** `TrustedInvocation` checks them when it is assembled, and `claimed` when it binds; anything else refuses `invocation_binding_mismatch`.
   - Each pair's scope is the binding's: `authority` is `scope.authority`, `operations` is `scope.operations`, `archive` is `archive`.
   - The sets read the authority pair's store under its prefix. `Sets` does not expose its data store, so `connect` builds the sets from the authority and archive pairs it connected.
@@ -1409,3 +1410,80 @@ CR-I8-2 was approved on 2026-12-04 with additions 1-5. PA (pool plan 42e7bda4, `
 - **M4b survives:** under a receipt, the directory record's comparison is defence in depth. `Objects::read()`'s `valid_slot` already rejects a document whose record is not the receipt's route.
 
 **Validation**, on batch 57 (`20a7b268`) plus this slice: `cargo fmt --all -- --check` is clean. The selectors `server::tenant_provisioning::trusted_invocation`, `server::tenant_provisioning::admin::tests::transfer_verbs::cli_` and `server::tenant_provisioning::successor_route` give 51 passed. The campaign's `server::tenant_provisioning` baseline is above. The full lib, clippy 1.100, s8-scenarios and node ran on this slice together with section 15's, and are recorded there.
+
+## 15. Lane I: K's and V's views over the claimed invocation (item 8): PB and PC
+
+Item 0 amendment 3 scaffolded K's ABSENT plan inputs (AB1) and V's custody (lane V request 2) as refusing views. The pool wrote both on lane I's briefs. The coordinator did the first pass, and lane I did the final review:
+- **PB**, K's view (`absent_inputs.rs`): pool plan b51cd1f7 on revision 1 of the brief (`4b9ae3cb`, `pool-briefs/i8-pb-k-view.md`), result `48f45abc`;
+- **PC**, V's view (`suffix_custody.rs`): pool plan ad04dae0, result `cfda9501`.
+
+This slice wires both into `ClaimedInvocation` and deletes the scaffold.
+
+**PB: accepted on static review.**
+- It keeps the claimed invocation's two `Arc`s through `NoReadersCampaign`, so K reads the context B's authorizer keeps.
+- `roster` is B's `no_reader_roster`, over an `Operations` built on the operations pair's own store and root. So B's same-`Arc` check holds.
+- `target_route(startup)` returns the run's frozen route (CR-I8-2) only at `startup.epoch`. Any other epoch is `Changed`.
+- `control_generation` and `live_route` read the held control state fresh, and the slot must still hold: the transfer's operation, request digest and kind at L. As the brief rules, a requested cancellation doesn't change K's inputs, so it is not checked here.
+- `live_route` needs a published receipt of this operation and request, on a record with no reader that routes writer-only. Before publication it is `Changed`, as K3 expects.
+- Every failed read is `Unavailable`. A document that reads as valid but differs is `Changed`.
+- Revision 1: `Objects::read()`'s `valid_slot` rejects a foreign receipt operation, a route-digest mismatch and a missing record first, so those read as `Unavailable`. PB keeps the comparisons as defence in depth, and their mutants survive as enforced upstream.
+- Evidence (the worker's, on Rust 1.99.1): 13 tests. Killed mutants:
+  - a cloned roster store;
+  - the epoch skipped;
+  - the generation slot skipped or cached;
+  - the live slot skipped;
+  - a missing receipt, killed once a strengthened case was added;
+  - the reader check skipped;
+  - the target's binding generation;
+  - a read error mapped to `Changed`.
+
+  Survived, as revision 1 expects: the receipt operation, the request digest, and the record's existence and digest.
+
+**PC: accepted on static review.**
+- It keeps the same two `Arc`s, without copying either linear grant.
+- `live()` checks, each read fresh, any error Pending:
+  - `Operations::suffix_holds` on the held grant;
+  - the tenant's slot at L is still the transfer's, with no cancellation requested;
+  - the retained reservation, `resolve_suffix_reservation` at T's receipt.
+- `expected_lifecycle`:
+  - the identity must name the held grant's operation, L, attempt, fence and T receipt, and the retained reservation and its generation;
+  - the successor is read from the authority pair at T's epoch. Its claim receipt and first head must be exactly the observed startup's, by locator, digest and revision;
+  - the nonce is 32 lower-case hex, which `witness::decode` → `AttemptRecord::validate` already requires;
+  - the lifecycle is recorded only once it is built.
+- `RecordOwnership::check` accepts only a lifecycle this custody returned, under live custody.
+- `MembershipOwnership::check(seal)` is section 4's decision-39 check: the held grant's operation, L, fence and T receipt, the successor epoch at T's epoch, then live custody.
+- **Ambiguity resolved:** the capacity profile digest. The successor's context takes its measurement from the successor's own membership record, and the measurement profile ID must be the identity's. PC never derives a digest from that ID.
+  - **Binding on `production::run`:** the startup adapter's expected `Context` carries the acceptance's capacity digest (`candidate.capacity.file.raw_sha256`). So the membership V reads is one the startup check admitted.
+- Evidence (the worker's, on Rust 1.99.1): 13 tests. Seven mutant groups, all killed: identity, startup equality, lifecycle, grant, slot, reservation, and the seal at E or E+1. At integration (`0c71acb9`): fmt and clippy 1.100 clean, `server::tenant_provisioning` 1084 passed, 0 failed, 1 ignored (`pc-validate.txt`).
+
+**Integration.**
+- PC's source came in `0c71acb9`, with scaffold `80ac4918`'s two module lines and PB's stub.
+- PB r1 is cherry-picked alone as `583d3c76`. Its scaffold, `ffc83489`, has the same module lines and stubs as `80ac4918`, so only PB's two files change.
+
+**The wiring.**
+- `ClaimedInvocation::absent_plan_inputs(route)` is `absent_inputs(self, route)`, and `ClaimedInvocation::suffix_custody(observed)` is `held_custody(self, observed)`. Section 3 is amended.
+  - `route` is the runner's one decoded successor route (section 14).
+  - `observed` is the successor startup the driver observed in this run.
+- The scaffold is deleted: `Unwired`, `UNWIRED` and `UNWIRED_CUSTODY`. So are its pins, `amendment3_k_absent_plan_inputs_refuse_until_item_8` and `amendment3_v_suffix_custody_refuses_until_item_8`. Item 0's A3-M26 and A3-M27 mutated that scaffold, so they no longer apply.
+- PB's and PC's `#![cfg_attr(not(test), allow(dead_code))]` are removed, because the accessors reach them. `trusted_invocation.rs` keeps its module-level `allow(dead_code)` until `production::run` calls the accessors.
+- PC's test world now builds its custody through the accessor (`World::custody`). So PC's positive tests also pin that the accessor hands `held_custody` the observed startup unchanged.
+
+**Tests** (in `server::tenant_provisioning`):
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::item8_k_absent_plan_inputs_are_the_claimed_invocations` | Replaces the K scaffold pin. Through the accessor: `target_route` is the run's route at its epoch, and `Changed` one epoch above. `control_generation` is the held control state's generation. `live_route` is `Changed`, because nothing is published |
+| `trusted_invocation::tests::item8_v_suffix_custody_is_the_claimed_invocations` | Replaces the V scaffold pin. Through the accessor: a lifecycle the custody never returned is `Changed`. The held grant's seal at T's epoch passes under live custody. A seal one epoch above is `Changed` |
+| `suffix_custody::tests` (13) | PC's, now through the accessor |
+| `absent_inputs::tests` (13) | PB's, unchanged |
+
+**Red.** The two new tests cannot compile against the pre-change accessors, because each gains an argument. Their red is VW-R1 and VW-R2 below, which restore the pre-change refusals.
+
+**Mutants** (`mutations-views.ps1` over `mutate2.ps1`, in the S5 session files; results in `views-mutants.txt`). Each is one exact replacement in `trusted_invocation.rs`, restored and hash-checked after its run. The selectors are `server::tenant_provisioning::trusted_invocation`, `server::tenant_provisioning::absent_inputs` and `server::tenant_provisioning::suffix_custody`, which hold every caller of the two accessors and of `held_custody`. The baseline is 51 passed, 0 failed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| VW-R1 | `absent_plan_inputs` returns a local view whose four inputs refuse `Unavailable`: the pre-change behaviour | `item8_k_absent_plan_inputs_are_the_claimed_invocations` |
+| VW-R2 | `suffix_custody` returns a local custody whose three checks refuse `Missing`: the pre-change behaviour | `item8_v_suffix_custody_is_the_claimed_invocations`, and 11 of PC's 13 tests |
+| VW-M1 | K is handed the route at `epoch + 1` | `item8_k_absent_plan_inputs_are_the_claimed_invocations` |
+| VW-M2 | V is handed the observed startup without its first head | 10 of PC's tests, through `World::custody`. The item 8 V test alone cannot kill it: it never builds a lifecycle, the only use of `observed` |

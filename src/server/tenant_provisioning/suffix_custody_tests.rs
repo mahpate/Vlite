@@ -277,7 +277,9 @@ impl World {
     }
 
     fn custody(&self) -> Arc<dyn SuffixCustody> {
-        held_custody(&self.claimed, self.startup.clone())
+        // Through the claimed invocation's accessor (item 8), so these pin
+        // that it hands `held_custody` the startup unchanged.
+        self.claimed.suffix_custody(self.startup.clone())
     }
 
     fn lifecycle(&self, custody: &dyn SuffixCustody) -> Lifecycle {

@@ -1,5 +1,5 @@
-#![cfg_attr(not(test), allow(dead_code))]
-// S5 wires it into ClaimedInvocation::absent_plan_inputs (item 8).
+//! DD-009 E7 lane I (item 8, PB): K's ABSENT plan inputs over a claimed
+//! invocation, reached through `ClaimedInvocation::absent_plan_inputs`.
 
 use super::trusted_invocation::{
     AbsentPlanInputs, AbsentRoster, ClaimedInvocation, NoReadersCampaign,
