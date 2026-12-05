@@ -760,6 +760,54 @@ $null = Add-Blob $case.Service (Get-Name $phase2) $forged 'application/json'
 Refuses { New-VLiteS8C4Artifact $phase2 'application/json' $retention } 'conflict'
 Assert (-not $retention.refs.ContainsKey($phase2Sha)) 'C4: a refused publish leaves no reference'
 
+# --- The log path (-Log): a raw CI job log of up to 64 MiB, text/plain only (decision 41 W2) ----------------------
+$case = New-Case
+$logPublish = New-VLiteS8EvidencePublisher $case.Target $case.Service.Send $case.Sleep -Log
+$big = [byte[]]::new(16MB + 1)
+$bigName = Get-Name $big
+$etag = & $logPublish $bigName $big 'text/plain'
+Assert ($etag -ceq $case.Service.Blobs[(Get-Url $case $bigName)].ETag -and (Get-Methods $case.Service) -ceq 'PUT,GET' -and
+    $case.Service.Requests[0].BodyLength -eq 16777217) 'log: 16 MiB + 1 is published and read back'
+Refuses { & $case.Publish $bigName $big 'text/plain' } 'size'
+Assert ($case.Service.Requests.Count -eq 2) 'log: the ordinary publisher still refuses 16 MiB + 1, before any request'
+$bigRef = @{ name = $bigName; raw_sha256 = $bigName.Substring(8); byte_length = [long]$big.Length; media_type = 'text/plain'; retention_revision = $etag }
+$bytes = Read-VLiteS8EvidenceObject $case.Target $bigRef $case.Service.Send -Log
+Assert ($bytes.Length -eq 16777217 -and (Get-VLiteS8Sha256 $bytes) -ceq $bigRef.raw_sha256) 'log: the -Log reader reads it back'
+Refuses { Read-VLiteS8EvidenceObject $case.Target $bigRef $case.Service.Send } 'readback'
+$bytes = $null
+$big = [byte[]]::new(64MB)
+$etag = & $logPublish (Get-Name $big) $big 'text/plain'
+Assert ($case.Service.Requests[$case.Service.Requests.Count - 2].BodyLength -eq 67108864 -and $etag -cmatch '\A"0x8DD') 'log: exactly 64 MiB is published'
+$big = [byte[]]::new(64MB + 1)
+$count = $case.Service.Requests.Count
+Refuses { & $logPublish (Get-Name $big) $big 'text/plain' } 'size'
+Assert ($case.Service.Requests.Count -eq $count) 'log: 64 MiB + 1 refuses before any request'
+$big = $null
+foreach ($type in @('application/json', 'application/x-ndjson')) { Refuses { & $logPublish (Get-Name $phase1) $phase1 $type } 'media-type' }
+Assert ($case.Service.Requests.Count -eq $count) 'log: only text/plain, refused before any request'
+$jsonEtag = & $case.Publish (Get-Name $phase1) $phase1 'application/json'
+$jsonRef = @{ name = (Get-Name $phase1); raw_sha256 = $phase1Sha; byte_length = [long]11; media_type = 'application/json'; retention_revision = $jsonEtag }
+Refuses { Read-VLiteS8EvidenceObject $case.Target $jsonRef $case.Service.Send -Log } 'readback'
+# The -Log sender: its bodies, sent and read, within 64 MiB; text/plain alone.
+$exchange = New-StreamedExchange (16MB + 1)
+$response = & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock -Log) 'GET' $blobUrl $null $getHeaders
+Assert ($response.Body.Length -eq 16777217) 'log sender: a body past 16 MiB is read whole'
+$response = $null
+$exchange = New-StreamedExchange (64MB + 1)
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock -Log) 'GET' $blobUrl $null $getHeaders } 'response-size'
+$exchange = New-Exchange ({ param($Request, $Body) & $newResponse 201 @{ ETag = '"0x8DD00000000009"' } $null }.GetNewClosure())
+$big = [byte[]]::new(16MB + 1)
+$logHeaders = Copy-Map $putHeaders @{ 'Content-Type' = 'text/plain'; 'Content-MD5' = (Get-VLiteS8EvidenceMd5 $big) }
+$response = & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock -Log) 'PUT' $blobUrl $big $logHeaders
+Assert ($response.StatusCode -eq 201 -and $exchange.Log.Count -eq 1 -and (Get-HeaderList $exchange.Log[0].ContentHeaders).Contains('Content-Type=text/plain')) 'log sender: a 16 MiB + 1 text/plain PUT is sent'
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock -Log) 'PUT' $blobUrl $phase1 $putHeaders } 'header'
+$big = [byte[]]::new(64MB + 1)
+Refuses { & (New-VLiteS8EvidenceSender 60 $runner $exchange.Exchange $clockBlock -Log) 'PUT' $blobUrl $big (Copy-Map $logHeaders @{ 'Content-MD5' = (Get-VLiteS8EvidenceMd5 $big) }) } 'body'
+$big = $null
+Assert ($exchange.Log.Count -eq 1) 'log sender: refusals send nothing'
+# A -Log publisher or reader with no Send takes the live -Log sender, which has no seam offline: pin it.
+Assert (${function:New-VLiteS8EvidenceState}.ToString().Contains('$Send = New-VLiteS8EvidenceSender -Log:$Log')) 'log: the default sender of a -Log publisher or reader is a -Log sender'
+
 # --- Invariants over every request the suite made -----------------------------------------------------------------
 $all = @(foreach ($service in $script:Services) { $service.Requests })
 Assert ($all.Count -gt 100 -and @($all | Where-Object { $_.Method -cne 'PUT' -and $_.Method -cne 'GET' }).Count -eq 0) 'invariant: only PUT and GET ever reach the service'
@@ -825,7 +873,15 @@ if ($Mutants) {
         @('E50', 's8-evidence-store.ps1', ' -or $found.contentType -cne $MediaType)', ')'),
         # Coordinator ruling 5: the old unbounded read back in the sender, and a deadline read as an empty body.
         @('E51', 's8-evidence-store.ps1', '$bytes = Read-VLiteS8BoundedBody $Response $MaxBytes $DeadlineMilliseconds ''s8_evidence_refused: response-size''', 'if ($null -ne $declared -and $declared -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }; $stream = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult(); $memory = [IO.MemoryStream]::new(); $buffer = [byte[]]::new(65536); while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { if ($memory.Length + $read -gt $MaxBytes) { throw ''s8_evidence_refused: response-size'' }; $memory.Write($buffer, 0, $read) }; $bytes = $memory.ToArray()'),
-        @('E52', 's8-evidence-store.ps1', '{ throw ''s8_evidence_refused: deadline'' }', '{ return ,([byte[]]::new(0)) }')
+        @('E52', 's8-evidence-store.ps1', '{ throw ''s8_evidence_refused: deadline'' }', '{ return ,([byte[]]::new(0)) }'),
+        # Decision 41 W2: the log path's bound and type, and -Log reaching the sender, the publisher and the reader.
+        @('E53', 's8-evidence-store.ps1', '$script:VLiteS8EvidenceLogMaxBytes = 64MB', '$script:VLiteS8EvidenceLogMaxBytes = 64MB + 1'),
+        @('E54', 's8-evidence-store.ps1', '$script:VLiteS8EvidenceLogMediaTypes = @(''text/plain'')', '$script:VLiteS8EvidenceLogMediaTypes = $script:VLiteS8EvidenceMediaTypes'),
+        @('E55', 's8-evidence-store.ps1', '$limits = Get-VLiteS8EvidenceLimits -Log:$Log', '$limits = Get-VLiteS8EvidenceLimits'),
+        @('E56', 's8-evidence-store.ps1', '$objectLimits = Get-VLiteS8EvidenceLimits -Log:$Log', '$objectLimits = Get-VLiteS8EvidenceLimits'),
+        @('E57', 's8-evidence-store.ps1', '$Send = New-VLiteS8EvidenceSender -Log:$Log', '$Send = New-VLiteS8EvidenceSender'),
+        @('E58', 's8-evidence-store.ps1', 'if ($Log) { return @{ MaxBytes = $script:VLiteS8EvidenceLogMaxBytes', 'if ($true) { return @{ MaxBytes = $script:VLiteS8EvidenceLogMaxBytes'),
+        @('E59', 's8-evidence-store.ps1', '$state = New-VLiteS8EvidenceState $Target $Send $null -Log:$Log', '$state = New-VLiteS8EvidenceState $Target $Send $null')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-evstore-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "E01,E02" arrives as one string.

@@ -29,6 +29,13 @@ use crate::server::writer_fence::attempt::{AttemptIdentity, AttemptNonce};
 /// of the objects it lists.
 pub(in crate::server) const ROLE_MANIFEST: &str = "ha_manifest";
 
+/// The protocol of S3's accepted B2 capability (`s3-b2`, decision 41
+/// section 1.6): [`AttemptWork`] and the B2 runtime that drives it
+/// (`dd009-s3-admission.md`). A D9 prerequisite and W1b's `s3-b2` entry
+/// must both name it. Bump it when that contract changes, so evidence for
+/// the earlier contract no longer qualifies.
+pub(in crate::server) const S3B2_PROTOCOL: &str = "vlite.s3-b2/1";
+
 /// One attempt's work: C's capacity ledger on the attempt's private volume
 /// and its durable work journal. Implemented by C, called by B2. Every
 /// method blocks for a bounded time and fails closed.

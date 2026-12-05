@@ -180,6 +180,155 @@ qualify-disposable-writer.ps1:503), so `/proc/self/exe` is the file W7 hashes.
 - P2d red (each reader stubbed to refuse): `FAILED. 1 passed; 11 failed`
 - P2d green: `ok. 41 passed` (the 12 reader tests and the 29 generator tests)
 
+## Mutants
+
+Each mutant is a single edit, applied to a pristine copy outside the checkout
+(a `git archive` tar). The selector runs once, then the file is written anew
+from the tar and compared byte for byte before the next mutant. Stable 1.99.1;
+the Linux lanes ran in WSL Ubuntu 24.04.
+
+- **P2a and P2b**: 27 mutants at 709c6841 (Linux, `server`, selector
+  `server::writer_authority::`). 25 are killed.
+  - W4-V08 and W4-V09 survive alone, at 8d80eb25 too: they are an equivalent
+    pair. `valid_capacity` also checks the parsed file's measurement against
+    the member's, and that digest is the SHA-256 of the same bytes. So each
+    check follows from the other, and both refuse with the same error.
+  - Their double mutant drops both checks, and
+    `a_capacity_record_that_disagrees_with_its_member_is_refused` kills it
+    (at 8d80eb25).
+  - The first lane didn't apply mutants 0-14: the tar has CRLF line endings.
+    They were rerun with a CRLF-aware applier.
+  - In that rerun, W4-V08 was "killed" only by the probe flake that
+    8d80eb25 fixes. It was run again at 8d80eb25, where it survives.
+- **P2d**: 46 mutants at 5246524d (Windows, `server`, selectors `d9_readers::`
+  and `capacity::generator::`). 45 are killed.
+  - D9-R12 drops `read_image_receipt`'s own bound. It survived because the
+    fake store enforces `get`'s bound itself.
+  - 40cee435's `Unbounded` store test kills it (at 40cee435).
+- **P2c**: 50 of 50 are killed (the generator's tests, on Windows, by the P2c
+  agent).
+
+P2a and P2b:
+
+| Mutant | Verdict | Killed by |
+|---|---|---|
+| W4-V01 schema unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V02 epoch unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V03 nonce unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V04 volume unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V05 sample volume unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V06 sample profile unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V07 sample measurement unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V08 record digest vs member unchecked | SURVIVED (equivalent; see the pair) | - |
+| W4-V09 bytes vs record digest unchecked | SURVIVED (equivalent; see the pair) | - |
+| W4-V10 zero sample time accepted | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V11 file measurement unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V12 budget unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V13 overhead unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-V14 free reserve unchecked | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-P01 publish skips verification | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-P02 readback accepts other bytes | KILLED | `a_capacity_record_is_confirmed_by_its_readback`, `a_capacity_record_that_cannot_be_published_sends_no_claim` |
+| W4-P03 no readback after a put | KILLED | `a_capacity_record_is_confirmed_by_its_readback` |
+| W4-P04 unknown put not read back | KILLED | `a_capacity_record_is_confirmed_by_its_readback` |
+| W4-R01 absent record is an error | KILLED | `a_capacity_record_is_published_once_and_read_back_against_its_member` |
+| W4-R02 reader skips verification | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+| W4-D01 no publication | KILLED | `a_capacity_record_that_cannot_be_published_sends_no_claim`, `a_start_publishes_its_capacity_record_before_its_claim_request`, `a_volume_that_cannot_be_sampled_before_the_claim_sends_no_claim` |
+| W4-D02 publication after the claim request | KILLED | `a_capacity_record_that_cannot_be_published_sends_no_claim`, `a_start_publishes_its_capacity_record_before_its_claim_request` |
+| W4-D03 publication failure ignored | KILLED | `a_capacity_record_that_cannot_be_published_sends_no_claim` |
+| W4-D04 unmeasurable volume not 507 | KILLED | `a_volume_that_cannot_be_sampled_before_the_claim_sends_no_claim` |
+| P2b-01 fresh hash is the memo | KILLED | `the_fresh_binary_hash_reads_the_executable_on_every_call` |
+| P2b-02 fresh hash ignores the test seam | KILLED | `the_fresh_binary_hash_reads_the_executable_on_every_call` |
+| P2b-03 Linux hashes another file | KILLED | `the_fresh_binary_hash_reads_the_executable_on_every_call` |
+| W4-V08+V09 the record's digest bound to neither the member nor its bytes | KILLED | `a_capacity_record_that_disagrees_with_its_member_is_refused` |
+
+P2d:
+
+| Mutant | Verdict | Killed by |
+|---|---|---|
+| D9-S01 mode (a) ignores the base | KILLED | `seed_preflight_is_mode_a_only_while_s2s_guard_holds` |
+| D9-S02 mode (a) ignores the claim receipt | KILLED | `seed_preflight_is_mode_a_only_while_s2s_guard_holds` |
+| D9-S03 mode (a) ignores the membership head | KILLED | `seed_preflight_is_mode_a_only_while_s2s_guard_holds` |
+| D9-S04 work may be mode (a) | KILLED | `seed_preflight_is_mode_a_only_while_s2s_guard_holds` |
+| D9-S05 unreadable head treated as present | KILLED | `an_unreadable_record_receipt_or_head_refuses` |
+| D9-S06 unreadable claim receipt treated as absent | KILLED | `an_unreadable_record_receipt_or_head_refuses` |
+| D9-S07 receipt writer unchecked | KILLED | `a_claim_that_does_not_resolve_one_successor_exactly_is_refused` |
+| D9-S08 receipt epoch unchecked | KILLED | `a_claim_that_does_not_resolve_one_successor_exactly_is_refused` |
+| D9-S09 claim request not required | KILLED | `a_claim_that_does_not_resolve_one_successor_exactly_is_refused` |
+| D9-S10 member revision unchecked | KILLED | `a_claim_that_does_not_resolve_one_successor_exactly_is_refused` |
+| D9-S11 member etag unchecked | KILLED | `a_claim_that_does_not_resolve_one_successor_exactly_is_refused` |
+| D9-S12 member base unchecked | KILLED | `a_claim_that_does_not_resolve_one_successor_exactly_is_refused` |
+| D9-V01 parsed file not the admitted one | KILLED | `mode_a_verifies_the_approved_record_the_generator_and_the_measured_volume` |
+| D9-V02 approval list unchecked | KILLED | `mode_a_verifies_the_approved_record_the_generator_and_the_measured_volume` |
+| D9-V03 generator output not compared | KILLED | `mode_a_verifies_the_approved_record_the_generator_and_the_measured_volume` |
+| D9-V04 generator refusal ignored | KILLED | `mode_a_verifies_the_approved_record_the_generator_and_the_measured_volume` |
+| D9-V05 mode (a) admits a zero peak only | KILLED | `mode_a_verifies_the_approved_record_the_generator_and_the_measured_volume` |
+| D9-V06 measured volume is its total bytes | KILLED | `mode_a_verifies_the_approved_record_the_generator_and_the_measured_volume` |
+| D9-V07 measured volume is its total inodes | KILLED | `mode_a_verifies_the_approved_record_the_generator_and_the_measured_volume` |
+| D9-V08 record digest unchecked | KILLED | `mode_b_also_verifies_the_successors_claim_time_sample` |
+| D9-V09 record epoch unchecked | KILLED | `mode_b_also_verifies_the_successors_claim_time_sample` |
+| D9-V10 record nonce unchecked | KILLED | `mode_b_also_verifies_the_successors_claim_time_sample` |
+| D9-V11 claim-time sample not admitted | KILLED | `mode_b_also_verifies_the_successors_claim_time_sample` |
+| D9-V12 sample after the claim accepted | KILLED | `mode_b_also_verifies_the_successors_claim_time_sample` |
+| D9-V13 future claim accepted | KILLED | `mode_b_also_verifies_the_successors_claim_time_sample` |
+| D9-L01 live fact ignores the profile | KILLED | `s2c_live_fact_names_the_claimed_disposable_writer_of_the_admitted_file` |
+| D9-L02 live fact ignores the measurement | KILLED | `s2c_live_fact_names_the_claimed_disposable_writer_of_the_admitted_file` |
+| D9-L03 live fact ignores the binary | KILLED | `s2c_live_fact_names_the_claimed_disposable_writer_of_the_admitted_file` |
+| D9-R01 receipt not canonical | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R02 receipt not printable ASCII | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R03 receipt schema unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R04 digest hex unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R05 binary hash unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R06 run id length unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R07 run id alphabet unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R08 receipt platform unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R09 receipt campaign unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused`, `runtime_names_the_receipts_digest_only_for_the_running_executable` |
+| D9-R10 receipt candidate unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R11 receipt size unchecked | KILLED | `an_image_receipt_that_is_not_canonical_or_not_bound_is_refused` |
+| D9-R12 read bound unchecked | KILLED | `the_image_receipt_is_read_once_and_bounded` |
+| D9-T01 receipt executable unchecked | KILLED | `runtime_names_the_receipts_digest_only_for_the_running_executable` |
+| D9-T02 member executable unchecked | KILLED | `runtime_names_the_receipts_digest_only_for_the_running_executable` |
+| D9-T03 process OS unchecked | KILLED | `runtime_names_the_receipts_digest_only_for_the_running_executable` |
+| D9-T04 process architecture unchecked | KILLED | `runtime_names_the_receipts_digest_only_for_the_running_executable` |
+| D9-T05 filesystem not attributed | KILLED | `runtime_names_the_receipts_digest_only_for_the_running_executable` |
+| D9-T06 unhashed executable accepted | KILLED | `runtime_names_the_receipts_digest_only_for_the_running_executable` |
+
+## Validation at 8d80eb25 (P2 merged with HA 291888f4)
+
+- Windows, stable 1.99.1:
+  - `cargo fmt --all -- --check`: clean.
+  - clippy `--workspace --all-targets --all-features -- -D warnings`: clean,
+    at f7efe774. That's the same code except for two test files.
+  - `server,ha-fault-barriers`, `d9_readers::` (P1, P2, P3) and
+    `image::capacity::`: 115 passed.
+- Linux, WSL Ubuntu 24.04:
+  - `server,ha-fault-barriers`, `writer_authority::`, `d9_readers::` and
+    `image_quarantine::`: 410 passed, 0 failed, 1 ignored (an Azurite case).
+  - The full lib, `server`: 4204 passed, 0 failed, 13 ignored.
+  - clippy 1.100.1, `--workspace --all-targets --all-features -- -D
+    warnings`: clean.
+  - MSRV 1.89.0, `check --workspace --all-targets --all-features`: clean.
+  - The CLI case under `server,ha-fault-barriers`: 1 passed.
+- `tests/api_reference.py` and `tests/graph_build_boundary.py` pass.
+- 40cee435 adds only the D9-R12 test. On Windows the runtime tests pass (5),
+  and so do the D9 selectors (84, the R12 lane's pristine run).
+
+## Test fixes that ride with P2
+
+- **f7efe774: the capacity child's stdout.**
+  `two_real_processes_cannot_oversubscribe_and_exit_stays_charged` re-executes
+  the test binary. Its children inherited stdout, so their libtest lines
+  joined the parent's section, which W2 reads per group. Running the 130
+  `s2-c` lib cases by `--exact` with stderr dropped:
+  - before: 5 `test result:` lines, and 125 of 130 cases on whole lines;
+  - after: 1 `test result:` line, and 130 of 130.
+- **8d80eb25: the probe's statvfs test**
+  (`the_volume_is_statvfs_of_the_measured_directory`). Totals compare
+  exactly. Free counts must lie in the bracket of two samples taken around
+  the probe, widened by 1 GiB and 65536 inodes for churn. 30 runs while 4
+  loops churn /tmp:
+  - before: 13 failed;
+  - after: 0 failed.
+
 ## Appendix: `s2-c`'s required cases (for W1b)
 
 S2's slice C, from a Linux `--list` at 349ec029: every test under

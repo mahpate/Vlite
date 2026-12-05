@@ -2309,3 +2309,7 @@ fn authorizer_compares_c4_seed_authorization_before_inventory_reload() {
         ))
     ));
 }
+
+/// DD-009 E7 item 9: the B+K pair over K's production backend.
+#[path = "no_reader_sources_bk_tests.rs"]
+mod bk_composition;

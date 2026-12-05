@@ -168,9 +168,9 @@ class Policy(unittest.TestCase):
 
     def test_rust_caches_are_isolated_and_fork_writes_disabled(self):
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(text.count("Swatinem/rust-cache@"), 11)
+        self.assertEqual(text.count("Swatinem/rust-cache@"), 12)
         # Pull requests never write a cache; the sharded Windows job lets only its first bucket write.
-        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 10)
+        self.assertEqual(text.count("save-if: ${{ github.event_name != 'pull_request' }}"), 11)
         self.assertEqual(
             text.count("save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 1 }}"), 1
         )
@@ -531,7 +531,7 @@ class Policy(unittest.TestCase):
                       run)
         # One cargo invocation per target, and one for the named lib tests: never retried or excused, and a
         # target's pass needs a nonzero count.
-        self.assertIn('env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \\\n'
+        self.assertIn('env "${evidence[@]}" cargo test --locked --color never --features "$features" --test "$target" \\\n'
                       '              -- --ignored --test-threads=1 2>"$logs/$target.stderr" | tee "$log"\n'
                       "            code=${PIPESTATUS[0]}\n", run)
         self.assertEqual(run.count("cargo test"), 2)
@@ -571,7 +571,15 @@ class Policy(unittest.TestCase):
             "server::failover::operations::phase_two::lifecycle::suffix::route_adapter::tests::"
             "route_azurite_paused_after_final_owner_check",
             "server::image_quarantine::production::tests::"
-            "azurite_old_owner_append_rejected_at_actual_store_request"])
+            "azurite_old_owner_append_rejected_at_actual_store_request",
+            "server::reader_apply::closure::production::tests::azurite::"
+            "k3_azurite_paused_after_final_owner_check",
+            "server::tenant_provisioning::landed_fixture::e6_azurite::"
+            "e6_seal_azurite_paused_after_final_owner_check",
+            "server::tenant_provisioning::landed_fixture::e6_azurite::"
+            "e6_guard_release_azurite_paused_after_final_owner_check",
+            "server::tenant_provisioning::landed_fixture::e6_azurite::"
+            "e6_slot_release_azurite_paused_after_final_owner_check"])
         self.assertEqual(re.search(r"\n      HA_AZURITE_LIB_CONTAINERS: (.+)\n", job).group(1).split(),
                          ["VLITE_AZURITE_E7_CONTAINER"])
         steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}
@@ -580,7 +588,7 @@ class Policy(unittest.TestCase):
         run = steps["name: Run every Azurite target and named lib test against Azurite 3.38.0, then fail if any failed"]
         # One run of every named test, by its exact path, after the targets, so a failing target never skips it;
         # only that cargo process learns the containers.
-        self.assertIn('env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \\\n'
+        self.assertIn('env "${bindings[@]}" cargo test --locked --color never --features server,ha-fault-barriers --lib \\\n'
                       '                -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>"$logs/lib.stderr" | tee "$log"\n'
                       "              code=${PIPESTATUS[0]}\n", run)
         self.assertEqual(run.count("--lib"), 1)
@@ -626,6 +634,9 @@ class Policy(unittest.TestCase):
         # with workflow commands stopped, under a fresh token, so it can neither split nor forge a section.
         self.assertNotIn("2>&1 | tee", run)
         self.assertEqual(run.count('2>"$logs/'), 2)
+        # Both cargo runs are uncoloured: the toolchain action exports CARGO_TERM_COLOR=always, and the helper reads
+        # the executable from cargo's plain `Running` line only (batch 57's coloured one named none).
+        self.assertEqual(run.count("cargo test --locked --color never --features "), 2)
         self.assertIn("          print_stderr() {\n            local token\n"
                       "            token=\"$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')\"\n"
                       '            echo "::group::$1 (stderr)"\n            echo "::stop-commands::$token"\n'
@@ -655,7 +666,7 @@ class Policy(unittest.TestCase):
         w1b = json.loads((ROOT / "src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json").read_bytes())
         ready = [entry for entry in w1b["capabilities"]
                  if entry["required_cases"] != [{"case": "synthetic_placeholder", "target": "lib"}]]
-        self.assertEqual([entry["kind"] for entry in ready], ["s3-b2", "cr-s4-1"])
+        self.assertEqual([entry["kind"] for entry in ready], ["s2-c", "s3-b2", "cr-s4-1"])
         runner = "python deploy/azure-container-apps/ha/s8-required-cases.py"
         self.assertEqual(text.count(runner), len(ready))
         required = re.search(r"needs: \[(.*?)\]", text.split("\n  required:\n", 1)[1]).group(1).split(", ")

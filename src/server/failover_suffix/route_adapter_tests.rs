@@ -487,3 +487,7 @@ fn route_azurite_paused_after_final_owner_check() {
             .is_empty()
     );
 }
+
+/// DD-009 E7 item 9: the R+B pair over R's real E4 history.
+#[path = "route_adapter_rb_tests.rs"]
+mod rb_composition;

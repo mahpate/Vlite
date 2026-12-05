@@ -7,7 +7,9 @@ the job's raw log, inside the target's section: `::group::lib (<n> named tests)`
 otherwise, closed by `::endgroup::`. Three modes:
 
 - `--kind <prerequisite kind> --summary <file>` runs the kind's cases with libtest, never Nextest: one cargo
-  invocation per target (`--lib` for lib, `--test <target>` otherwise, each with `-- --exact`) inside its section.
+  invocation per target (`--lib` for lib, `--test <target>` otherwise, each with `--color never`, the kind's
+  features and `-- --exact`) inside its section. The features are `server`, and `server,ha-fault-barriers` for s2-c,
+  whose start tests S2 runs in fault-barrier builds.
   A target passes only if cargo exits 0, its `test result:` line counts exactly the required cases as passed with
   none failed or ignored, its `test ... ok` lines are exactly the required cases, and one executable ran. A path
   that matches nothing runs nothing, so a renamed or moved case fails here rather than passing unseen.
@@ -24,6 +26,11 @@ before it runs the case, and a test that writes to stderr meanwhile lands inside
 log has 5 of S7's 117 required cases corrupted so. So stdout is echoed as it arrives, inside the section, and
 stderr follows the section in a group of its own with workflow commands stopped, so it can neither split a line
 nor open, close or forge a section.
+
+Cargo's stderr must be uncoloured: the executable is read from cargo's plain `Running` line alone. The toolchain
+action exports CARGO_TERM_COLOR=always when it is unset, and batch 57's run (47454456182) found no executable in
+`<ESC>[1m<ESC>[92m     Running<ESC>[0m unittests src/lib.rs (...)`. So this runner passes `--color never` to cargo,
+as ci.yml's ha-azurite cargo runs do; a coloured line still names no executable, and the target fails.
 
 The run and S7 modes print each target's tested executable SHA-256 and write a machine-readable summary, which the
 workflow retains on success. Standard library only.
@@ -42,7 +49,9 @@ import threading
 POLICY = "src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json"
 MAX_POLICY_BYTES = 65536
 PLACEHOLDER = "synthetic_placeholder"
-KINDS = ("s2-c", "s3-b2", "cr-s4-1")
+# Each prerequisite kind's cargo features, one set for all its targets.
+FEATURES = {"s2-c": "server,ha-fault-barriers", "s3-b2": "server", "cr-s4-1": "server"}
+KINDS = tuple(FEATURES)
 S7 = "s7"
 TARGET = re.compile(r"\A[a-z0-9_]+\Z")
 CASE = re.compile(r"\A[a-z0-9_]+(?:::[a-z0-9_]+)*\Z")
@@ -114,9 +123,9 @@ def s7_cases(policy_bytes):
     return _grouped(S7, entry)
 
 
-def command(target, cases):
+def command(target, cases, features):
     selector = ["--lib"] if target == "lib" else ["--test", target]
-    return ["cargo", "test", "--locked", "--features", "server", *selector, "--", "--exact", *cases]
+    return ["cargo", "test", "--locked", "--color", "never", "--features", features, *selector, "--", "--exact", *cases]
 
 
 def label(target, cases):
@@ -265,7 +274,7 @@ def main(argv=None, runner=run_cargo, hasher=sha256_file):
                     problems.append(f"its {suffix[1:]} can't be read: {error}")
         else:
             print(f"::group::{label(target, cases)}", flush=True)
-            code, lines, errors = runner(command(target, cases), args.root)
+            code, lines, errors = runner(command(target, cases, FEATURES[args.kind]), args.root)
             problems = []
         outcomes, executables, found = check(target, cases, code, lines, errors, exact=not s7)
         problems += found

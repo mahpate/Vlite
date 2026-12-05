@@ -22,6 +22,11 @@ LIB = ["server::m::tests::b_case", "server::m::tests::a_case"]
 CLI = ["cli_case"]
 LIB_EXE = "target/debug/deps/x-1"
 CLI_EXE = "target/debug/deps/cli_target-2"
+# Batch 57's ha-s3-b2 log (run 47454456182): cargo 1.100's build-dir layout, and its `Running` line, coloured
+# because the toolchain action exports CARGO_TERM_COLOR=always.
+BUILD_EXE = "target/debug/build/vlite/1557b68eb92f3716/out/vlite-1557b68eb92f3716"
+BUILD_RUNNING = f"     Running unittests src/lib.rs ({BUILD_EXE})\n"
+COLOURED = f"\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs ({BUILD_EXE})\n"
 
 
 def policy(capabilities=None, **override):
@@ -135,10 +140,12 @@ class RequiredCases(unittest.TestCase):
     def test_runs_exactly_the_policy_cases_per_target_inside_the_w2_sections(self):
         code, printed, commands, summary, hashed = self.run_main(policy(), self.happy())
         self.assertEqual(code, 0, printed)
-        # Ordinal: cli_target before lib, and each target's cases sorted.
+        # Ordinal: cli_target before lib, and each target's cases sorted. Cargo's stderr uncoloured, whatever
+        # CARGO_TERM_COLOR says.
         self.assertEqual(commands, [
-            ["cargo", "test", "--locked", "--features", "server", "--test", "cli_target", "--", "--exact", "cli_case"],
-            ["cargo", "test", "--locked", "--features", "server", "--lib", "--", "--exact",
+            ["cargo", "test", "--locked", "--color", "never", "--features", "server", "--test", "cli_target", "--",
+             "--exact", "cli_case"],
+            ["cargo", "test", "--locked", "--color", "never", "--features", "server", "--lib", "--", "--exact",
              "server::m::tests::a_case", "server::m::tests::b_case"]])
         self.assertIn("::group::cli_target\n", printed)
         self.assertIn("::group::lib (2 named tests)\n", printed)
@@ -210,6 +217,44 @@ class RequiredCases(unittest.TestCase):
         self.assertEqual(summary["result"], "fail")
         self.assertEqual(summary["targets"][1]["tested_executables"], [])
 
+    def test_a_coloured_running_line_names_no_executable_in_any_mode(self):
+        # The runner and ha-azurite pass --color never; a coloured line, as batch 57's CI printed, never counts.
+        lines, errors = output(sorted(LIB))
+        answers = self.happy()
+        answers["lib"] = (0, lines, errors[:1] + [COLOURED])
+        code, printed, _, summary, hashed = self.run_main(policy(), answers)
+        self.assertEqual(code, 1, printed)
+        self.assertIn("::error title=Required cases failed::lib (2 named tests): 0 test executables ran, not one\n",
+                      printed)
+        self.assertEqual([t["result"] for t in summary["targets"]], ["pass", "fail"])
+        self.assertEqual(hashed, [os.path.normpath(CLI_EXE)])
+        args = ("--tested-executable", "lib", "--log", "{root}/logs/lib.stderr")
+        code, printed, _, _, hashed = self.run_main(policy(), {}, args=args, logs={"lib.stderr": [COLOURED]})
+        self.assertEqual((code, printed, hashed),
+                         (1, "::error title=Tested executable unknown::lib: 0 test executables ran, not one\n", []))
+        logs = s7_logs()
+        logs["lib.stderr"] = [COLOURED]
+        code, printed, _, summary, _ = self.run_main(with_s7(), {}, args=S7_ARGS, logs=logs)
+        self.assertEqual(code, 1, printed)
+        self.assertIn("::error title=Required cases failed::lib (1 named tests): 0 test executables ran, not one\n",
+                      printed)
+        self.assertEqual([t["result"] for t in summary["targets"]], ["pass", "fail"])
+
+    def test_a_build_dir_executable_is_hashed_under_the_root(self):
+        # Cargo names the executable relative to its working directory, the root, in its new build-dir layout too.
+        lines, errors = output(sorted(LIB))
+        answers = self.happy()
+        answers["lib"] = (0, lines, errors[:1] + [BUILD_RUNNING])
+        code, printed, _, summary, hashed = self.run_main(policy(), answers)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(hashed, [os.path.normpath(CLI_EXE), os.path.normpath(BUILD_EXE)])
+        self.assertIn(f"tested-executable lib sha256={name(BUILD_EXE)}\n", printed)
+        self.assertEqual(summary["targets"][1]["tested_executables"], [name(BUILD_EXE)])
+        args = ("--tested-executable", "lib", "--log", "{root}/logs/lib.stderr")
+        code, printed, _, _, hashed = self.run_main(policy(), {}, args=args, logs={"lib.stderr": [BUILD_RUNNING]})
+        self.assertEqual((code, printed, hashed),
+                         (0, f"tested-executable lib sha256={name(BUILD_EXE)}\n", [os.path.normpath(BUILD_EXE)]))
+
     def test_the_policy_must_name_real_cases_once(self):
         valid = encoded()
         for scenario, document, raw in [
@@ -243,6 +288,19 @@ class RequiredCases(unittest.TestCase):
         code, printed, commands, summary, _ = self.run_main(None, self.happy(), write=False)
         self.assertEqual((code, commands, summary), (2, [], None), printed)
         self.assertIn("::error title=Required cases refused::", printed)
+
+    def test_each_kind_builds_with_its_own_features(self):
+        # s2-c's start tests run in fault-barrier builds; the other kinds build the ordinary server.
+        cases_of = [{"case": c, "target": "lib"} for c in LIB] + [{"case": c, "target": "cli_target"} for c in CLI]
+        placeholder = [{"case": "synthetic_placeholder", "target": "lib"}]
+        for kind, features in (("s2-c", "server,ha-fault-barriers"), ("s3-b2", "server"), ("cr-s4-1", "server")):
+            with self.subTest(kind):
+                document = policy(capabilities=[
+                    {"kind": k, "protocol": "p", "job_name": f"ha-{k}", "residuals": [],
+                     "required_cases": cases_of if k == kind else placeholder} for k in ("s2-c", "s3-b2", "cr-s4-1")])
+                code, printed, commands, summary, _ = self.run_main(document, self.happy(), args=("--kind", kind))
+                self.assertEqual((code, summary["job_name"]), (0, f"ha-{kind}"), printed)
+                self.assertEqual([command[command.index("--features") + 1] for command in commands], [features, features])
 
     def test_only_a_prerequisite_kind_runs(self):
         document = policy()
@@ -417,12 +475,13 @@ class RequiredCases(unittest.TestCase):
 
     def test_the_repository_policy_parses_for_the_real_kinds(self):
         raw = (HERE.parents[2] / cases.POLICY).read_bytes()
-        for kind, count in (("s3-b2", 32), ("cr-s4-1", 21)):
+        for kind, count in (("s2-c", 131), ("s3-b2", 32), ("cr-s4-1", 21)):
             job, groups = cases.required_cases(raw, kind)
             self.assertEqual(job, f"ha-{kind}")
             self.assertEqual(sum(len(names) for names in groups.values()), count)
-        with self.assertRaisesRegex(cases.Refused, "placeholder"):
-            cases.required_cases(raw, "s2-c")
+        # S2's 131: the lib cases and the CLI's capacity precheck, both built with the fault barriers.
+        self.assertEqual({target: len(names) for target, names in cases.required_cases(raw, "s2-c")[1].items()},
+                         {"lib": 130, "server_writer_authority_cli": 1})
         job, groups = cases.s7_cases(raw)
         self.assertEqual(job, "ha-azurite")
         listed = json.loads(raw)["s7"]["required_cases"]

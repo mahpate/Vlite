@@ -543,12 +543,13 @@ jobs:
         run: helm template vectors deploy/helm/vlite --set auth.token=abcdefghijklmnopqrstuvwxyz012345 --set tls.existingSecret=vlite-tls
 
   # The offline suites of the HA deployment scripts: every deploy/azure-container-apps/ha/*.test.ps1 plus
-  # ha/test.ps1 under pwsh, and the eleven S8 suites (the disposable-writer harness, its evidence module, its
+  # ha/test.ps1 under pwsh, and the twelve S8 suites (the disposable-writer harness, its evidence module, its
   # ARM transport, its scenario table, its C4 evidence collector, its capacity-file core, its evidence store, its
-  # log channel, its producer policy, its acceptor policy and its GitHub capture) under Windows PowerShell 5.1 as
-  # well, which they also support. They mock Azure, ACR, Docker and GitHub and need only git, so nothing is built and
-  # neither Azure nor GitHub is ever reached. Each suite runs in its own process even after another one fails; the
-  # step prints a per-suite table and fails at the end. No suite is excluded: all of them run offline.
+  # log channel, its producer policy, its acceptor policy, its GitHub capture and its S7 provenance producer) under
+  # Windows PowerShell 5.1 as well, which they also support. They mock Azure, ACR, Docker and GitHub and need only
+  # git, so nothing is built and neither Azure nor GitHub is ever reached. Each suite runs in its own process even
+  # after another one fails; the step prints a per-suite table and fails at the end. No suite is excluded: all of
+  # them run offline.
   # archive-authority.test-helper.ps1, s8-arm-fake.test-helper.ps1 and s8-body-fake.test-helper.ps1 are helpers, not
   # suites, and the .py files there are not run here.
   ha-powershell:
@@ -570,7 +571,8 @@ jobs:
           $runs = @(foreach ($suite in $suites + (Join-Path $ha 'test.ps1')) { [pscustomobject]@{ Shell = 'pwsh'; Suite = $suite } })
           $runs += foreach ($name in 'qualify-disposable-writer.test.ps1', 's8-disposable-writer-evidence.test.ps1', 's8-arm-transport.test.ps1',
             's8-scenarios.test.ps1', 's8-c4-evidence.test.ps1', 's8-capacity.test.ps1', 's8-evidence-store.test.ps1',
-            's8-log-channel.test.ps1', 's8-producer-policy.test.ps1', 's8-acceptor-policy.test.ps1', 's8-github-capture.test.ps1') {
+            's8-log-channel.test.ps1', 's8-producer-policy.test.ps1', 's8-acceptor-policy.test.ps1', 's8-github-capture.test.ps1',
+            's8-s7-provenance.test.ps1') {
             [pscustomobject]@{ Shell = 'powershell.exe'; Suite = Join-Path $ha $name }
           }
           $results = foreach ($run in $runs) {
@@ -657,9 +659,35 @@ jobs:
   # tests)` or the target's name) and passes a target only when exactly its required cases ran and passed, so a
   # renamed or moved case fails here instead of passing unseen. It prints each tested executable's SHA-256 in
   # that section and writes a summary, which only a successful run retains. Cargo's stderr never shares a pipe
-  # with libtest's stdout; it follows the section. Linux, because s3-b2's I/O spies
-  # watch with inotify. The two jobs share one dependency cache. Their names are W1b's job names, so they set no
-  # `name:`. A kind still holding W1b's draft placeholder (s2-c) has no job yet.
+  # with libtest's stdout; it follows the section, uncoloured (`--color never`, whatever CARGO_TERM_COLOR says), since
+  # the executable is read from cargo's plain `Running` line. Linux, because s3-b2's I/O spies watch with inotify
+  # and s2-c's capacity tests are Linux's (statvfs, Unix modes); s2-c builds with the fault barriers (the runner's
+  # per-kind features). The three jobs share one dependency cache. Their names are W1b's job names, so they set no
+  # `name:`.
+  ha-s2-c:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ha-prerequisites
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Run the s2-c required cases that W1b names
+        run: python deploy/azure-container-apps/ha/s8-required-cases.py --kind s2-c --summary "$RUNNER_TEMP/ha-s2-c-result.json"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: ha-s2-c-result
+          path: ${{ runner.temp }}/ha-s2-c-result.json
+          if-no-files-found: error
+
   ha-s3-b2:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -725,6 +753,8 @@ jobs:
   # sha256=<hex>`), where W2's producer reads it; on success, s8-required-cases.py --kind s7 requires every W1b S7
   # case `ok` in its target's log, nothing failed or ignored, and retains the result as ha-azurite-result. Cargo's
   # stderr goes to <target>.stderr and is printed after the section, never into libtest's stdout (print_stderr).
+  # Those cargo runs pass --color never: the toolchain action exports CARGO_TERM_COLOR=always, and the helper
+  # reads the executable from cargo's plain `Running` line only.
   ha-azurite:
     needs: changes
     if: needs.changes.outputs.full == 'true'
@@ -732,11 +762,16 @@ jobs:
     timeout-minutes: 60
     env:
       HA_AZURITE_TARGETS: cloud_backup_azurite gateway_azurite reader_apply_azurite writer_authority_azurite ha_chaos_azurite ha_disposable_writer_azurite ha_disposable_writer_admission authority_bootstrap_azurite writer_membership_azurite
-      # Lib unit tests that need the emulator, each by its exact path: DD-009 E7 lane R's D2 pair and lane V's D2 test.
+      # Lib unit tests that need the emulator, each by its exact path: DD-009 E7 lane R's D2 pair, lane V's D2 test,
+      # and E7 item 9's D2 tests of K3's ledger and of E6's seal, guard release and slot release.
       HA_AZURITE_LIB_TESTS: >-
         server::tenant_provisioning::guard::suffix::tests::guard_azurite_paused_after_final_owner_check
         server::failover::operations::phase_two::lifecycle::suffix::route_adapter::tests::route_azurite_paused_after_final_owner_check
         server::image_quarantine::production::tests::azurite_old_owner_append_rejected_at_actual_store_request
+        server::reader_apply::closure::production::tests::azurite::k3_azurite_paused_after_final_owner_check
+        server::tenant_provisioning::landed_fixture::e6_azurite::e6_seal_azurite_paused_after_final_owner_check
+        server::tenant_provisioning::landed_fixture::e6_azurite::e6_guard_release_azurite_paused_after_final_owner_check
+        server::tenant_provisioning::landed_fixture::e6_azurite::e6_slot_release_azurite_paused_after_final_owner_check
       # The variables through which those tests take a pre-created container: each names a fresh disposable one.
       # A test that provisions and deletes its own container, as lane V's does, needs none.
       HA_AZURITE_LIB_CONTAINERS: VLITE_AZURITE_E7_CONTAINER
@@ -842,7 +877,7 @@ jobs:
               # DD-009 S7 bootstrap: `authority prepare-transfer` exists only in barrier builds.
               features=server,ha-fault-barriers
             fi
-            env "${evidence[@]}" cargo test --locked --features "$features" --test "$target" \
+            env "${evidence[@]}" cargo test --locked --color never --features "$features" --test "$target" \
               -- --ignored --test-threads=1 2>"$logs/$target.stderr" | tee "$log"
             code=${PIPESTATUS[0]}
             # The executable's hash, inside the target's section, where W2's producer reads it. Cargo names the
@@ -906,7 +941,7 @@ jobs:
               bindings+=("$variable=$name")
             done
             if [ "$code" -eq 0 ]; then
-              env "${bindings[@]}" cargo test --locked --features server,ha-fault-barriers --lib \
+              env "${bindings[@]}" cargo test --locked --color never --features server,ha-fault-barriers --lib \
                 -- --ignored --exact --test-threads=1 "${lib_tests[@]}" 2>"$logs/lib.stderr" | tee "$log"
               code=${PIPESTATUS[0]}
             fi
@@ -1029,7 +1064,7 @@ jobs:
   required:
     name: CI required
     if: always()
-    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-s3-b2, ha-cr-s4-1, ha-azurite]
+    needs: [changes, documentation, native, default-features, windows-tests, clients, manylinux, node-linux-package, lint, docker, go-client, dotnet-client, python-integrations, helm-chart, wasm, ha-powershell, ha-python, ha-s2-c, ha-s3-b2, ha-cr-s4-1, ha-azurite]
     runs-on: ubuntu-latest
     steps:
       - name: Require every applicable check
