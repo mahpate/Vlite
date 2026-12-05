@@ -1478,3 +1478,7 @@ fn one_grant_adopts_repeated_authorizations_and_restart_but_never_another_grant_
     ));
     assert_eq!(c.read().unwrap().unwrap().0.holds, holds);
 }
+
+/// DD-009 E7 item 9: the ledger's D2 interleavings on the real emulator.
+#[path = "production_azurite_tests.rs"]
+mod azurite;

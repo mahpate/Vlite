@@ -571,7 +571,15 @@ class Policy(unittest.TestCase):
             "server::failover::operations::phase_two::lifecycle::suffix::route_adapter::tests::"
             "route_azurite_paused_after_final_owner_check",
             "server::image_quarantine::production::tests::"
-            "azurite_old_owner_append_rejected_at_actual_store_request"])
+            "azurite_old_owner_append_rejected_at_actual_store_request",
+            "server::reader_apply::closure::production::tests::azurite::"
+            "k3_azurite_paused_after_final_owner_check",
+            "server::tenant_provisioning::landed_fixture::e6_azurite::"
+            "e6_seal_azurite_paused_after_final_owner_check",
+            "server::tenant_provisioning::landed_fixture::e6_azurite::"
+            "e6_guard_release_azurite_paused_after_final_owner_check",
+            "server::tenant_provisioning::landed_fixture::e6_azurite::"
+            "e6_slot_release_azurite_paused_after_final_owner_check"])
         self.assertEqual(re.search(r"\n      HA_AZURITE_LIB_CONTAINERS: (.+)\n", job).group(1).split(),
                          ["VLITE_AZURITE_E7_CONTAINER"])
         steps = {step.split("\n", 1)[0]: step for step in job.split("\n      - ")[1:]}

@@ -238,3 +238,7 @@ fn over_transfers_the_callers_authority_and_nothing_else() {
     );
     assert!(lab.claim("attempt").is_ok(), "the suffix claims over it");
 }
+
+/// DD-009 E7 item 9: E6's seal and release D2 interleavings on the real emulator.
+#[path = "e6_azurite_tests.rs"]
+mod e6_azurite;

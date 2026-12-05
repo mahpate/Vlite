@@ -1730,3 +1730,7 @@ fn assess_binds_the_record_lifecycle_reservation_to_the_identity() {
         );
     }
 }
+
+/// DD-009 E7 item 9: the K+V pair over K's production `Backend`.
+#[path = "production_kv_tests.rs"]
+mod kv_binding;
