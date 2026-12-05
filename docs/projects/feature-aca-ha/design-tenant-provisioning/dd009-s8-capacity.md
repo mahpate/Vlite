@@ -33,11 +33,13 @@ It does not commit, push, switch branches, or change any harness wiring.
 
 ## Public API
 
-All 28 functions are exposed by dot-sourcing
+All 30 functions are exposed by dot-sourcing
 `deploy\azure-container-apps\ha\s8-capacity.ps1`; there is no module export
 boundary. Its first line requires PowerShell 5.1. Dot-sourcing defines
 the functions and one empty cache of product test profiles, and emits
-nothing. The core is offline and has no new
+nothing. If the harness's JSON reader (`ConvertFrom-VLiteS8Json`) is not
+loaded yet, it first dot-sources `s8-disposable-writer-evidence.ps1` for
+the listing check; QDW loads that module before this one. The core is offline and has no new
 dependency. Deliberate refusals use fixed `s8_capacity_refused: <rule>`
 messages, not input contents. The helpers below expect their documented
 argument shapes; ordinary PowerShell parameter/type errors are not an
@@ -49,34 +51,36 @@ operation also propagates its helpers' refusals.
 
 | Function (M:line) | Inputs | Output and refusals |
 |---|---|---|
-| `Get-VLiteS8CapacityConstants` (3) | None | Object containing schemas, pinned bounds and ordered field lists below; no refusal. |
-| `Get-VLiteS8CapacitySha256` (29) | `Bytes: byte[]` | Lowercase SHA-256; refuses null hash bytes. |
-| `ConvertTo-VLiteS8CapacityU64` (36) | Integer string, integral CLR integer, or decimal | Exact UInt64; refuses sign, leading zero, fraction, exponent, unsupported type or out-of-range value. Numeric JSON fields separately refuse strings. |
-| `Add-VLiteS8CapacityU64` (54) | `Left`, `Right` u64-compatible values | UInt64 sum using decimal arithmetic; refuses invalid operands or intermediate u64 overflow. |
-| `Multiply-VLiteS8CapacityU64` (62) | `Left`, `Right` u64-compatible values | UInt64 product; refuses invalid operands, decimal overflow or u64 overflow. |
-| `Skip-VLiteS8CapacityJsonSpace` (72) | Parser state with `Text`, mutable `Position` | Advances across JSON space, tab, CR and LF; internal helper, no independent refusal. |
-| `Read-VLiteS8CapacityJsonString` (77) | Parser state | Decoded string and advanced position; refuses missing/unterminated strings, controls, invalid escapes or invalid Unicode. |
-| `Read-VLiteS8CapacityJsonValue` (119) | State and `Depth` | PSCustomObject, string or UInt64; refuses depth above 8, malformed objects/separators, duplicate keys (including case aliases), unsupported JSON values or invalid u64 tokens. |
-| `ConvertFrom-VLiteS8CapacityJson` (156) | JSON `Text` | Strict parsed value; refuses trailing content and parser failures. Arrays, booleans, null, comments, BOMs and non-u64 numeric lexemes are not accepted. |
-| `Get-VLiteS8CapacityField` (164) | Dictionary/object `Value`, field `Name` | Field value, or null if absent; no independent refusal. |
-| `Assert-VLiteS8CapacityFields` (172) | Object/dictionary and exact `Fields` | Refuses nonobjects, wrong field count or case-sensitive unknown names. Duplicate detection belongs to the parser. |
-| `Assert-VLiteS8CapacityHash` (184) | Hash | Refuses nonstring or anything other than 64 lowercase hex characters. |
-| `Get-VLiteS8BinaryHashTask` (190) | `Registry`, `Repository`, `Digest` | One-step ACR task YAML ending in LF, pinned to the digest, `entryPoint: sh`; refuses registry/repository/digest grammar. Registry is 5-50 ASCII alphanumerics. Repository is at most 255 characters: lowercase alphanumeric components separated by `/`, with internal `.`, `_`, `__` or runs of `-`. Digest is `sha256:` plus 64 lowercase hex. |
-| `Read-VLiteS8BinaryHash` (204) | Run `Status`, console `Log` | Binary hash only; requires case-sensitive `Succeeded` and exactly one marker-bearing line, exactly `VLITE_S8_BINARY_SHA256=<64 lowercase hex>`. Refuses all other statuses, malformed, prefixed, zero or multiple markers. |
-| `Get-VLiteS8CapacityPlatform` (213) | Platform string | `{ os = linux; architecture = x86_64 }`; refuses anything except exact `linux/amd64`. |
-| `Assert-VLiteS8CapacityPlatformTable` (218) | Platform object | Refuses OS/architecture other than `linux`/`x86_64`. |
-| `Assert-VLiteS8CapacityMeasurement` (225) | Measurement, platform, optional `WithHash` | Checks exact manifest/nested fields, schema, OS/architecture binding, binary-hash syntax, filesystem spelling, measured-directory enum, exact volume numbers and optional measurement-hash syntax. Also refuses zero total bytes/inodes or availability above totals. Does not authenticate measurement provenance or recompute its hash. |
-| `Read-VLiteS8Measurement` (257) | Console `Log`, phase-1 `BinarySha256`, platform | Parsed measurement plus `measurement_sha256`; requires exactly one nonempty line and Q1 binary/OS/architecture equality. Hashes that line's exact UTF-8 bytes, including its spaces but excluding log terminators and empty lines. Registers the returned object's identity and complete content (including the hash) in a script-local weak table. Refuses invalid UTF-8 encoding, line count, hash syntax or manifest validation. Execution success/timeout remains the caller's responsibility. |
-| `Get-VLiteS8ProductTestProfileIds` (279) | Optional `CheckoutRoot`, defaulting to the checkout the module sits in | The sorted product test profiles: every `measurement_profile_id` string literal in a Rust source under `src` or `tests`, plus `measured-profile`, read once per checkout and process. Refuses a checkout without `src`, `tests` or any such literal. The argument exists for the suite. |
-| `Assert-VLiteS8CapacityRecordFields` (306) | Record, optional `AllowFixture` | Validates exact record/envelope fields and all bounds below; refuses bad schema, ID, fixture prefix unless explicitly allowed, a product test profile ID even when fixtures are allowed, numeric strings/types, zero C/inodes, restored-size floor, H floor, envelope floor or arithmetic overflow. Does not establish approval provenance. |
-| `Get-VLiteS8CapacityRecordJson` (348) | Structurally valid record | Canonical compact record JSON, including `largest_spool_bytes`; used for approval-integrity comparison. Refuses invalid numeric conversions; not a substitute for record validation. |
-| `Read-VLiteS8CapacityRecord` (365) | UTF-8 `Bytes`, `ApprovedSha256` | Validated record; hashes original bytes before parsing, refuses mismatch, invalid UTF-8, strict JSON or record rules. Registers object identity and canonical content in a script-local weak table, initialized only on validation. |
-| `Get-VLiteS8JournalLinesPerSegment` (379) | Optional `EntriesPerSegment`, `SegmentMaxBytes`, `MaxLineBytes`, defaulting to the pinned constants | k = min(entries, floor(segment / line)) as UInt64, 16 at the pinned constants; refuses invalid operands, a zero line size or k = 0. The arguments exist for the suite. |
-| `Get-VLiteS8JournalBytes` (397) | `Snapshots`, `Checkpoints`, `FailedAppends` as exact unsigned integer strings | Checked UInt64 J using the formula below, with k from `Get-VLiteS8JournalLinesPerSegment`; refuses missing/malformed counts or any intermediate overflow. |
-| `Measure-VLiteS8CapacityBudget` (410) | Record and scenario `Rows` | `{ Rows = [{id, required_bytes}, ...]; BindingRow = row-or-null }`. Only rows containing exact `w0` participate; a row containing exact `w1` refuses, because decision 35(h) defers w1. Refuses missing/invalid S or counts, overflow or C below requirement; equality passes. Maximum requirement binds; first row wins ties. Nonwriter/empty inputs give no binding row. Structurally permits fixtures for offline arithmetic; does not encode or approve records. |
-| `Assert-VLiteS8CapacityVolume` (438) | Record, measurement with hash, CPU string | Refuses bad CPU syntax/range, overflow or any of the three volume inequalities. C + free reserve and the restore peak (`additional_peak_bytes` + free reserve) must each fit both the CPU tier's allotment and the probe's available bytes; the peak inodes fit the available inodes. CPU must be positive, at most 4, with at most two fractional digits, no exponent/sign/leading zero; decimal parsing is exact. Structurally permits fixture records for offline checks. |
-| `ConvertTo-VLiteS8CapacityFile` (466) | Validated record, checked measurement with hash, platform; test-only `AllowFixture` | `{ Bytes: byte[]; Sha256: string }`. Refuses record/measurement structural rules, missing or changed record approval provenance, fabricated/copied/modified measurement provenance, or output above 16 KiB. `AllowFixture` bypasses both provenance checks and fixture-prefix restrictions for the golden test only; never use it in live wiring. Does not itself run row-budget or volume checks. |
-| `Assert-VLiteS8ImageRoot` (511) | Root string | Admits only `/data/<name>` with ASCII `A-Za-z0-9._-`, excluding `.` and `..`; refuses `/data`, deeper paths, traversal, trailing separators or other characters. |
+| `Get-VLiteS8CapacityConstants` (6) | None | Object containing schemas, pinned bounds and ordered field lists below; no refusal. |
+| `Get-VLiteS8CapacitySha256` (36) | `Bytes: byte[]` | Lowercase SHA-256; refuses null hash bytes. |
+| `ConvertTo-VLiteS8CapacityU64` (43) | Integer string, integral CLR integer, or decimal | Exact UInt64; refuses sign, leading zero, fraction, exponent, unsupported type or out-of-range value. Numeric JSON fields separately refuse strings. |
+| `Add-VLiteS8CapacityU64` (61) | `Left`, `Right` u64-compatible values | UInt64 sum using decimal arithmetic; refuses invalid operands or intermediate u64 overflow. |
+| `Multiply-VLiteS8CapacityU64` (69) | `Left`, `Right` u64-compatible values | UInt64 product; refuses invalid operands, decimal overflow or u64 overflow. |
+| `Skip-VLiteS8CapacityJsonSpace` (79) | Parser state with `Text`, mutable `Position` | Advances across JSON space, tab, CR and LF; internal helper, no independent refusal. |
+| `Read-VLiteS8CapacityJsonString` (84) | Parser state | Decoded string and advanced position; refuses missing/unterminated strings, controls, invalid escapes or invalid Unicode. |
+| `Read-VLiteS8CapacityJsonValue` (124) | State and `Depth` | PSCustomObject, string or UInt64; refuses depth above 8, malformed objects/separators, duplicate keys (including case aliases), unsupported JSON values or invalid u64 tokens. |
+| `ConvertFrom-VLiteS8CapacityJson` (163) | JSON `Text` | Strict parsed value; refuses trailing content and parser failures. Arrays, booleans, null, comments, BOMs and non-u64 numeric lexemes are not accepted. |
+| `Get-VLiteS8CapacityField` (171) | Dictionary/object `Value`, field `Name` | Field value, or null if absent; no independent refusal. |
+| `Assert-VLiteS8CapacityFields` (179) | Object/dictionary and exact `Fields` | Refuses nonobjects, wrong field count or case-sensitive unknown names. Duplicate detection belongs to the parser. |
+| `Assert-VLiteS8CapacityHash` (191) | Hash | Refuses nonstring or anything other than 64 lowercase hex characters. |
+| `Get-VLiteS8BinaryHashTask` (197) | `Registry`, `Repository`, `Digest` | One-step ACR task YAML ending in LF, pinned to the digest, `entryPoint: sh`; refuses registry/repository/digest grammar. Registry is 5-50 ASCII alphanumerics. Repository is at most 255 characters: lowercase alphanumeric components separated by `/`, with internal `.`, `_`, `__` or runs of `-`. Digest is `sha256:` plus 64 lowercase hex. |
+| `Read-VLiteS8BinaryHash` (211) | Run `Status`, console `Log` | Binary hash only; requires case-sensitive `Succeeded` and exactly one marker-bearing line, exactly `VLITE_S8_BINARY_SHA256=<64 lowercase hex>`. Refuses all other statuses, malformed, prefixed, zero or multiple markers. |
+| `Get-VLiteS8CapacityPlatform` (220) | Platform string | `{ os = linux; architecture = x86_64 }`; refuses anything except exact `linux/amd64`. |
+| `Assert-VLiteS8CapacityPlatformTable` (225) | Platform object | Refuses OS/architecture other than `linux`/`x86_64`. |
+| `Assert-VLiteS8CapacityMeasurement` (232) | Measurement, platform, optional `WithHash` | Checks exact manifest/nested fields, schema, OS/architecture binding, binary-hash syntax, filesystem spelling, measured-directory enum, exact volume numbers and optional measurement-hash syntax. Also refuses zero total bytes/inodes or availability above totals. Does not authenticate measurement provenance or recompute its hash. |
+| `Read-VLiteS8Measurement` (264) | Console `Log`, phase-1 `BinarySha256`, platform | Parsed measurement plus `measurement_sha256`; requires exactly one nonempty line and Q1 binary/OS/architecture equality. Hashes that line's exact UTF-8 bytes, including its spaces but excluding log terminators and empty lines. Registers the returned object's identity and complete content (including the hash) in a script-local weak table. Refuses invalid UTF-8 encoding, line count, hash syntax or manifest validation. Execution success/timeout remains the caller's responsibility. |
+| `Get-VLiteS8ProductTestProfileIds` (286) | Optional `CheckoutRoot`, defaulting to the checkout the module sits in | The sorted product test profiles: every `measurement_profile_id` string literal in a Rust source under `src` or `tests`, plus `measured-profile`, read once per checkout and process. Refuses a checkout without `src`, `tests` or any such literal. The argument exists for the suite. |
+| `Assert-VLiteS8CapacityRecordFields` (313) | Record, optional `AllowFixture` | Validates exact record/envelope fields and all bounds below; refuses bad schema, ID, fixture prefix unless explicitly allowed, a product test profile ID even when fixtures are allowed, numeric strings/types, zero C/inodes, restored-size floor, H floor, envelope floor or arithmetic overflow. Does not establish approval provenance. |
+| `Get-VLiteS8CapacityRecordJson` (355) | Structurally valid record | Canonical compact record JSON, including `largest_spool_bytes`; used for approval-integrity comparison. Refuses invalid numeric conversions; not a substitute for record validation. |
+| `Read-VLiteS8CapacityRecord` (372) | UTF-8 `Bytes`, `ApprovedSha256` | Validated record; hashes original bytes before parsing, refuses mismatch, invalid UTF-8, strict JSON or record rules. Registers object identity and canonical content in a script-local weak table, initialized only on validation. |
+| `Get-VLiteS8JournalLinesPerSegment` (386) | Optional `EntriesPerSegment`, `SegmentMaxBytes`, `MaxLineBytes`, defaulting to the pinned constants | k = min(entries, floor(segment / line)) as UInt64, 16 at the pinned constants; refuses invalid operands, a zero line size or k = 0. The arguments exist for the suite. |
+| `Get-VLiteS8JournalBytes` (404) | `Snapshots`, `Checkpoints`, `FailedAppends` as exact unsigned integer strings | Checked UInt64 J using the formula below, with k from `Get-VLiteS8JournalLinesPerSegment`; refuses missing/malformed counts or any intermediate overflow. |
+| `Measure-VLiteS8CapacityBudget` (417) | Record and scenario `Rows` | `{ Rows = [{id, required_bytes}, ...]; BindingRow = row-or-null }`. Only rows containing exact `w0` participate; a row containing exact `w1` refuses, because decision 35(h) defers w1. Refuses missing/invalid S or counts, overflow or C below requirement; equality passes. Maximum requirement binds; first row wins ties. Nonwriter/empty inputs give no binding row. Structurally permits fixtures for offline arithmetic; does not encode or approve records. |
+| `Assert-VLiteS8CapacityVolume` (445) | Record, measurement with hash, CPU string | Refuses bad CPU syntax/range, overflow or any of the three volume inequalities. C + free reserve and the restore peak (`additional_peak_bytes` + free reserve) must each fit both the CPU tier's allotment and the probe's available bytes; the peak inodes fit the available inodes. CPU must be positive, at most 4, with at most two fractional digits, no exponent/sign/leading zero; decimal parsing is exact. Structurally permits fixture records for offline checks. |
+| `ConvertTo-VLiteS8CapacityFile` (473) | Validated record, checked measurement with hash, platform; test-only `AllowFixture` | `{ Bytes: byte[]; Sha256: string }`. Refuses record/measurement structural rules, missing or changed record approval provenance, fabricated/copied/modified measurement provenance, or output above 16 KiB. `AllowFixture` bypasses both provenance checks and fixture-prefix restrictions for the golden test only; never use it in live wiring. Does not itself run row-budget or volume checks. |
+| `Assert-VLiteS8ImageRoot` (518) | Root string | Admits only `/data/<name>` with ASCII `A-Za-z0-9._-`, excluding `.` and `..`; refuses `/data`, deeper paths, traversal, trailing separators or other characters. |
+| `Read-VLiteS8CapacityGit` (524) | `Repository`, git `Arguments` | One git command's exact stdout bytes, or null if it fails; its stderr is never surfaced. Internal helper of the listing check, which passes only a validated SHA and the pinned path. |
+| `Assert-VLiteS8CapacityListed` (550) | `CandidateSha`, `CapacitySha256`; `Repository` for the suite, defaulting to the checkout the module sits in | The W1b listing check (coordinator ruling, 2026-12-05). Reads W1b at `ACCEPTOR_POLICY_PATH` from git at `candidateSha` with `cat-file blob`, the byte-exact form of `git show <sha>:<path>`, never from the working tree. Refuses, in this order: a `candidateSha` that isn't 40 lowercase hex (`listing: candidateSha`); the record hash's syntax; a `candidateSha` that isn't a commit, or a commit without W1b (`W1b is not a document at candidateSha`); more than 65536 bytes; anything but a strict UTF-8 JSON object without repeated or case-alias keys (`W1b is malformed`); a `status` other than exactly `approved`, G's criterion (`not approved`); and a `capacity.approved_records` that doesn't list the record's SHA-256 exactly once, compared ordinally (`does not list the capacity record once`). Offline: git only, before any Azure call. |
 
 Record fields are exactly `schema`, `measurement_profile_id`, `budget_bytes`
 (C), `overhead_bytes` (H), `free_reserve_bytes`, `largest_spool_bytes` (L),
@@ -168,7 +172,9 @@ moving branch head.
 The pinned constants are: capacity file 16384 bytes, ledger 1048576,
 restore margin 67108864, entries per segment 4096, segment 1048576 bytes,
 line 65536 bytes, summary 16777216 bytes; capacity and measurement schemas
-are the strings above. Source-drift, field-order, probe-key, fixture-ID,
+are the strings above. The listing check pins W1b's path,
+`src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json`
+(`trusted_invocation.rs` compiles it in), and its 65536-byte bound (`policy.rs`). Source-drift, field-order, probe-key, fixture-ID,
 filesystem and dot-source-silence checks all passed on both shells.
 
 ## Journal assumptions verified
@@ -474,10 +480,48 @@ S2 ported the wiring onto the CI line (`113451db`, on N5's `fa2dd8b9`) and, unde
   - `generate(record, line)` returned each file's exact bytes. A copy with one changed digit failed the same test, so the comparison is real.
 - **The filesystem.** S2 measured ACA's `EmptyDir` at `/data` as `ext4` (`0xef53`), and the foundation refuses `overlay`, so the rehearsal records `platform.filesystem` as measured (readiness section 8).
 
-Left:
+**The W1b listing: done** (coordinator ruling, 2026-12-05). D9's `verify_capacity` refuses unless the approved record's SHA-256 is in the committed acceptor policy's list (`d9_readers/capacity.rs`). The harness now refuses the same thing before any Azure call, with `Assert-VLiteS8CapacityListed` (Public API above, `2d94fceb`, on HA `c75756db`):
 
-- **W1b's `capacity.approved_records`.** D9's `verify_capacity` refuses unless the approved record's SHA-256 is in the committed acceptor policy's list (`d9_readers/capacity.rs`), and the harness never checks it. The committed W1b is still a draft whose only entry is a placeholder (64 zeros), so a phase-2 check would refuse every run today, rehearsals included, although a rehearsal stops at the checkpoint before D9. S2's proposal, for the coordinator: `-Mode Run`'s start check refuses unless W1b at `candidateSha` is approved and lists `configurations.capacity.sha256`, so the refusal moves before any Azure write; the rehearsal is exempt. The start check is the CI child's (`Invoke-VLiteS8Qualification`), so the coordinator decides whose slice adds it.
-- the approvals record's listing of the capacity record, which nothing cross-checks yet.
+- It reads W1b from git at `candidateSha`, never from the working tree. It requires G's own approval criterion: `authorize.rs` refuses "acceptor policy is a draft" unless the status is `PolicyStatus::Approved`, which `policy.rs` spells `approved`.
+- `capacity.approved_records` must list `configurations.capacity.sha256` exactly once, compared ordinally.
+- The CI child adds its one call to Run's start check in `Invoke-VLiteS8Qualification`. Rehearsal and Image are exempt. The committed W1b is still the draft, with a 64-zero placeholder, so Run refuses until an approved W1b lists the record. That is the intent.
+- **Red** against the base's module (`c75756db`, the same blob as `41d89c72`'s), with the final tests, on both shells: 656 checks, 9 failed. They are the nine listing checks: the function and the two constants don't exist yet.
+- **Green** at `2d94fceb`: 656 checks, 0 failed, on pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711.
+- **Mutants:** 23 single edits of `s8-capacity.ps1`, each run on both shells in a detached worktree of `fe8b0c9a`, whose module and suite are byte-identical to `2d94fceb`'s. 21 are killed on both shells. The comment-only control survives, and ML10 is equivalent:
+
+  | ID | Mutant | Killed on both shells by |
+  |---|---|---|
+  | ML00 | Comment-only control | Survives (control) |
+  | ML01 | candidateSha's syntax check removed | `a commit without W1b, an unknown commit or a malformed candidateSha refuses` |
+  | ML02 | The record hash's syntax check removed | `the record's SHA-256 is lowercase hex` |
+  | ML03 | The commit check removed, so a tree SHA is read | `a commit without W1b, an unknown commit or a malformed candidateSha refuses` |
+  | ML04 | The absent-blob check removed | `a commit without W1b, an unknown commit or a malformed candidateSha refuses` |
+  | ML05 | The size check removed | `a malformed or oversized W1b refuses` |
+  | ML06 | The size bound off by one (`-ge`) | `a malformed or oversized W1b refuses` |
+  | ML07 | Lenient UTF-8 decoding | `a malformed or oversized W1b refuses` |
+  | ML08 | The top-level object check removed, so `[<policy>]` reads as the policy | `a malformed or oversized W1b refuses` |
+  | ML09 | The reader's refusal not mapped to the fixed message | `a malformed or oversized W1b refuses`; `errors never echo listing input` |
+  | ML10 | The object type check removed | Survives: equivalent. Past the top-level `{` check, the shared reader always returns a hashtable, so the check only keeps the refusal's fixed message. |
+  | ML11 | `status` matched in any case | `the draft refuses, by G's criterion` |
+  | ML12 | `approved` compared in any case | `the draft refuses, by G's criterion` |
+  | ML13 | The status check removed | `the draft refuses, by G's criterion`; `W1b is read at candidateSha, never from the working tree` |
+  | ML14 | `capacity` matched in any case | `a record W1b doesn't list exactly once, compared ordinally, refuses` |
+  | ML15 | `approved_records` matched in any case | `a record W1b doesn't list exactly once, compared ordinally, refuses` |
+  | ML16 | The capacity object check removed | `a record W1b doesn't list exactly once, compared ordinally, refuses` |
+  | ML17 | The records array check removed | `a record W1b doesn't list exactly once, compared ordinally, refuses` |
+  | ML18 | The record string check removed | `a record W1b doesn't list exactly once, compared ordinally, refuses` |
+  | ML19 | Records compared in any case | `a record W1b doesn't list exactly once, compared ordinally, refuses` |
+  | ML20 | At least once instead of exactly once | `a record W1b doesn't list exactly once, compared ordinally, refuses` |
+  | ML21 | git's exit code ignored | `a commit without W1b, an unknown commit or a malformed candidateSha refuses` |
+  | ML22 | W1b read from the working tree | `W1b is read at candidateSha, never from the working tree`; `a commit without W1b, an unknown commit or a malformed candidateSha refuses` |
+
+**The approvals record's listing: a deliberate non-check** (coordinator ruling, 2026-12-05). The approvals record is opaque and checked by hash only, by design. W1b's `approved_records` is the authoritative listing, and D9's `verify_capacity` enforces it in the product.
+
+**Agent decisions 1-3: confirmed** (coordinator, 2026-12-05):
+
+1. The capacity logic stays in QDW. There is no `s8-capacity-wiring.ps1`.
+2. MR00 is dropped. MQ00 is QDW's comment-only control.
+3. MZ11 is equivalent: `Get-VLiteS8SortedKeys` reads `PSBase.Keys`, which is empty for every non-dictionary, so the exact-keys test refuses with the same message. The type test stays, so W1a isn't re-staled.
 
 ## Live verification still required
 
