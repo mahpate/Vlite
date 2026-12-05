@@ -67,11 +67,25 @@ function Edit-Policy([byte[]]$Bytes, [scriptblock]$Change) {
     return ,([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8C4Canonical $policy)))
 }
 function Use-Tables([scriptblock]$Change, [scriptblock]$Body) {
-    # Changes the harness tables for one check, then restores them exactly.
-    $saved = @{ Grants = $script:VLiteS8GrantMatrix; Steps = $script:VLiteS8DriverSteps; Roles = $script:VLiteS8IdentityRoles }
+    # Changes the harness tables for one check, then restores them exactly. A change assigns a new table; it never
+    # edits one in place (Copy-RequestSteps, Copy-RequestWords).
+    $saved = @{ Grants = $script:VLiteS8GrantMatrix; Steps = $script:VLiteS8DriverSteps; Roles = $script:VLiteS8IdentityRoles
+        Requests = $script:VLiteS8RequestSteps; Types = $script:VLiteS8RequestValueTypes; Schema = $script:VLiteS8RequestSchema
+        Domain = $script:VLiteS8RequestBindingDomain; Envelope = $script:VLiteS8RequestMaxBytes; Artifact = $script:VLiteS8RequestArtifactMaxBytes
+        Route = $script:VLiteS8RequestRouteMaxBytes; Words = $script:VLiteS8ProducerRequestTypes }
     try { & $Change; & $Body } finally {
         $script:VLiteS8GrantMatrix = $saved.Grants; $script:VLiteS8DriverSteps = $saved.Steps; $script:VLiteS8IdentityRoles = $saved.Roles
+        $script:VLiteS8RequestSteps = $saved.Requests; $script:VLiteS8RequestValueTypes = $saved.Types; $script:VLiteS8RequestSchema = $saved.Schema
+        $script:VLiteS8RequestBindingDomain = $saved.Domain; $script:VLiteS8RequestMaxBytes = $saved.Envelope
+        $script:VLiteS8RequestArtifactMaxBytes = $saved.Artifact; $script:VLiteS8RequestRouteMaxBytes = $saved.Route
+        $script:VLiteS8ProducerRequestTypes = $saved.Words
     }
+}
+function Copy-RequestSteps { ,@(foreach ($entry in $script:VLiteS8RequestSteps) { ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $entry) }) }
+function Copy-RequestWords {
+    $copy = [ordered]@{}
+    foreach ($type in @($script:VLiteS8ProducerRequestTypes.Keys)) { $copy[$type] = $script:VLiteS8ProducerRequestTypes[$type] }
+    return $copy
 }
 
 Test 'the closure is the entry''s literal dot-sources, transitively, in path order' {
@@ -184,7 +198,7 @@ Test 'the policy derives every section from the checkout' {
         }
         # drv: the admitted step jobs (decision 35(f)), from the harness's own tables.
         $drv = $policy.drv
-        Assert ((Get-VLiteS8SortedKeys $drv) -ceq 'command,directories,job,max_concurrent,overrides,secrets,steps,verbs') "drv fields: $(Get-VLiteS8SortedKeys $drv)"
+        Assert ((Get-VLiteS8SortedKeys $drv) -ceq 'command,directories,job,max_concurrent,overrides,requests,secrets,steps,verbs') "drv fields: $(Get-VLiteS8SortedKeys $drv)"
         Assert ($drv.command -ceq '/usr/local/bin/vlite-server' -and $drv.job -ceq 'vha-s8-<run>-drv-<step>' -and $drv.max_concurrent -is [int] -and $drv.max_concurrent -eq 1) 'drv command, job or concurrency'
         Assert (($drv.verbs -join ',') -ceq 'authority,control-state,tenant-deployment' -and ($drv.directories -join ',') -ceq '/admin,/data') 'drv verbs or directories'
         Assert ($drv.overrides -ceq 'none: every execution runs its job''s admitted template, and the job''s readback must equal its admitted body') 'drv overrides'
@@ -275,6 +289,220 @@ Test 'the policy refuses tables that break the boundary' {
     } finally { Remove-Fixture $root }
 }
 
+# Decision 41 (W6): drv's steps after the checkpoint, each in jobs pre-created one per planned (step, n) and reading its
+# values from a request at a fixed locator. W1a states them from s8-driver-steps.ps1's request-step table.
+$script:RequestFixed = '--tenant,<tenant>,--target-file,/run/vlite/control-target.json,--object,<object>,--admin-dir,/admin,' +
+    '--authority-target-file,/run/vlite/archive-target.json,--evidence-target-file,/run/vlite/evidence-target.json'
+
+Test 'drv states W6''s request steps in table order, each as its pre-created jobs carry it' {
+    $drv = Get-VLiteS8ProducerDrv
+    Assert ($drv.Contains('requests')) 'drv states no request steps'
+    $requests = $drv.requests
+    Assert ((Get-VLiteS8SortedKeys $requests) -ceq 'bounds,envelope,job,n,start,steps,types') "requests fields: $(Get-VLiteS8SortedKeys $requests)"
+    Assert ($requests.job -ceq 'vha-s8-<run>-drv-<step>-<n>') "request job: $($requests.job)"
+    # The addendum's section A: each step's verb, the fixed args with the run's tenant and control object, then its
+    # request flag and n; and its closed values by type (section C). The pools are the harness's.
+    $expected = @(
+        "d9|tenant-deployment,d9-accept,$script:RequestFixed,--request,<n>|--request|c4_packet=artifact,candidate=artifact,expected_candidate_digest=candidate-digest,idempotency_key=hex64",
+        "xfer|tenant-deployment,transfer,$script:RequestFixed,--request,<n>|--request|request=artifact",
+        "work|tenant-deployment,work,$script:RequestFixed,--request,<n>|--request|operation_id=operation",
+        "stage|tenant-deployment,transfer-stage,$script:RequestFixed,--request,<n>|--request|operation_id=operation",
+        ("suffix|tenant-deployment,work,$script:RequestFixed,--suffix-request,<n>|--suffix-request|c4_foundation=artifact,c4_live=artifact," +
+            'campaign_binding=artifact,operation_id=operation,successor_route=route-artifact,suffix_attempt=attempt,suffix_fence=fence'))
+    $actual = @(foreach ($step in $requests.steps) {
+        Assert ((Get-VLiteS8SortedKeys $step) -ceq 'args,flag,pool,step,values' -and $step.args -is [string[]]) "request step $($step.step): $(Get-VLiteS8SortedKeys $step)"
+        $names = [string[]]@($step.values.Keys)
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        "$($step.step)|$($step.args -join ',')|$($step.flag)|" + (@(foreach ($name in $names) { "$name=$($step.values[$name])" }) -join ',')
+    })
+    Assert (($actual -join "`n") -ceq ($expected -join "`n")) "request steps: $($actual -join ' / ')"
+    Assert ($requests.steps.Count -eq @($script:VLiteS8RequestSteps).Count) 'request step count'
+    for ($i = 0; $i -lt $requests.steps.Count; $i++) {
+        $pool = $requests.steps[$i].pool
+        Assert ($pool -is [int] -and $pool -eq $script:VLiteS8RequestSteps[$i].pool -and $pool -ge 1 -and $pool -le 10) "request step $($requests.steps[$i].step) pool: $pool"
+    }
+    # Every planned (step, n): its job, as the harness names it, carries exactly these args with the run's tenant, control
+    # object and n filled in (Get-VLiteS8RequestStepArgs).
+    $table = Get-VLiteS8RequestSteps '0123456789ab'
+    $tenant = 'fedcba9876543210fedcba9876543210'
+    $plan = @{ requestSteps = $table; tenantId = $tenant; documents = @{ 'gateway-config' = @{ json = @{ control_state = @{ object = 'o1' } } } } }
+    foreach ($step in $requests.steps) {
+        $definition = @($table | Where-Object { $_.step -ceq $step.step })[0]
+        Assert (@($definition.jobs).Count -eq $step.pool) "request step $($step.step) jobs"
+        for ($n = 0; $n -lt $step.pool; $n++) {
+            Assert ($definition.jobs[$n] -ceq "vha-s8-0123456789ab-drv-$($step.step)-$n") "request step $($step.step) job $n is $($definition.jobs[$n])"
+            $carried = Get-VLiteS8RequestStepArgs $plan @{ requestStep = $step.step; n = $n; name = $definition.jobs[$n] }
+            $filled = @(foreach ($argument in $step.args) {
+                switch -CaseSensitive ($argument) { '<tenant>' { $tenant } '<object>' { 'o1' } '<n>' { [string]$n } default { $argument } }
+            })
+            Assert (($carried -join ' ') -ceq ($filled -join ' ')) "request step $($step.step) job $n carries $($carried -join ' ')"
+        }
+    }
+}
+
+Test 'drv states W6''s envelope, locator, bounds and n, each as the harness writes them' {
+    $requests = (Get-VLiteS8ProducerDrv).requests
+    Assert ($null -ne $requests) 'drv states no request steps'
+    $envelope = $requests.envelope
+    Assert ((Get-VLiteS8SortedKeys $envelope) -ceq 'binding_domain,locator,members,schema') "envelope fields: $(Get-VLiteS8SortedKeys $envelope)"
+    Assert ($envelope.schema -ceq 'vlite.s8-drv-request/1' -and $envelope.binding_domain -ceq 'vlite.s8-c4-binding/1') "envelope: $($envelope.schema) $($envelope.binding_domain)"
+    Assert ($envelope.members -is [string[]] -and ($envelope.members -join ',') -ceq 'binding_digest,n,run_id,schema,step,tenant_id,values') "envelope members: $($envelope.members -join ',')"
+    Assert ($envelope.locator -ceq 'requests/v1/<step>/<n>.json, relative to the evidence target''s prefix') "locator: $($envelope.locator)"
+    Assert ($requests.n -ceq 'one ASCII digit, from 0 to the step''s pool less one') "n: $($requests.n)"
+    $bounds = $requests.bounds
+    Assert ((Get-VLiteS8SortedKeys $bounds) -ceq 'artifact,envelope,route-artifact') "bounds: $(Get-VLiteS8SortedKeys $bounds)"
+    Assert ($bounds.envelope -is [int] -and $bounds.envelope -eq 16KB -and $bounds.artifact -is [int] -and $bounds.artifact -eq 1MB -and
+        $bounds['route-artifact'] -is [int] -and $bounds['route-artifact'] -eq 16KB) "bounds: $($bounds.envelope), $($bounds.artifact), $($bounds['route-artifact'])"
+    # Derived, never restated: each follows the harness's tables and functions.
+    Use-Tables { $script:VLiteS8RequestSchema = 'vlite.s8-drv-request/9'; $script:VLiteS8RequestBindingDomain = 'vlite.s8-c4-binding/9'
+        $script:VLiteS8RequestMaxBytes = 1000; $script:VLiteS8RequestArtifactMaxBytes = 2000; $script:VLiteS8RequestRouteMaxBytes = 3000 } {
+        $moved = (Get-VLiteS8ProducerDrv).requests
+        Assert ($moved.envelope.schema -ceq 'vlite.s8-drv-request/9' -and $moved.envelope.binding_domain -ceq 'vlite.s8-c4-binding/9') "the envelope is restated: $($moved.envelope.schema) $($moved.envelope.binding_domain)"
+        Assert ($moved.bounds.envelope -eq 1000 -and $moved.bounds.artifact -eq 2000 -and $moved.bounds['route-artifact'] -eq 3000) 'a bound is restated'
+    }
+    & {
+        function ConvertTo-VLiteS8DrvRequest {
+            ,[Text.Encoding]::ASCII.GetBytes('{"binding_digest":{"algorithm":"sha256","domain":"d/2","value":"00"},"extra":1,"n":0,"run_id":"r","schema":"s/2","step":"step","tenant_id":"t","values":{}}')
+        }
+        $moved = (Get-VLiteS8ProducerDrv).requests.envelope
+        Assert (($moved.members -join ',') -ceq 'binding_digest,extra,n,run_id,schema,step,tenant_id,values' -and $moved.schema -ceq 's/2' -and
+            $moved.binding_domain -ceq 'd/2') "the envelope is not ConvertTo-VLiteS8DrvRequest's: $($moved.members -join ',')"
+    }
+    & {
+        function Get-VLiteS8RequestName([string]$Step, [int]$N) { "requests/v2/$Step/$N.json" }
+        $moved = (Get-VLiteS8ProducerDrv).requests.envelope.locator
+        Assert ($moved -ceq 'requests/v2/<step>/<n>.json, relative to the evidence target''s prefix') "the locator is not Get-VLiteS8RequestName's: $moved"
+    }
+    & {
+        function Get-VLiteS8StepJobName([string]$RunId, [string]$Step) { "x-$RunId-$Step" }
+        $moved = Get-VLiteS8ProducerDrv
+        Assert ($moved.job -ceq 'x-<run>-<step>' -and $moved.requests.job -ceq 'x-<run>-<step>-<n>') "the request jobs are not Get-VLiteS8StepJobName's: $($moved.requests.job)"
+    }
+}
+
+Test 'drv states each request value type in words, as the harness admits it, and how a request step starts' {
+    $requests = (Get-VLiteS8ProducerDrv).requests
+    Assert ($null -ne $requests) 'drv states no request steps'
+    $types = $requests.types
+    Assert ((Get-VLiteS8SortedKeys $types) -ceq 'artifact,attempt,candidate-digest,fence,hex64,operation,route-artifact') "types: $(Get-VLiteS8SortedKeys $types)"
+    $words = [ordered]@{
+        artifact = ('an ArtifactRef: exactly {byte_length, media_type, name, raw_sha256, retention_revision}, where raw_sha256 is 64 lowercase ' +
+            'hex, name is objects/<raw_sha256>, byte_length is an integer from 1 to bounds.artifact, media_type is application/json and ' +
+            'retention_revision is 1 to 128 printable ASCII characters other than space; the object is read as evidence_store.read states')
+        attempt = 'a string of 1 to 128 characters, each an ASCII letter or digit, ''.'', ''_'' or ''-'''
+        'candidate-digest' = ('the D9 candidate''s TaggedDigest: exactly {algorithm, domain, value}, where algorithm is sha256, domain is ' +
+            'vlite.dd009-d9-candidate/1 and value is 64 lowercase hex')
+        fence = 'an integer from 1 to 9007199254740991'
+        hex64 = 'a string of 64 lowercase hex characters'
+        operation = 'a string of 32 lowercase hex characters'
+        'route-artifact' = 'an artifact whose byte_length is at most bounds.route-artifact'
+    }
+    foreach ($type in @($words.Keys)) { Assert ($types[$type] -ceq $words[$type]) "type ${type}: $($types[$type])" }
+    Assert ($requests.start -ceq ('each planned (step, n) has its own job, created before the checkpoint with these args and no other value; ' +
+        'it starts at most once, with no override and no body. Before that start POST, the run actor publishes the request create-only at ' +
+        'its locator with an exact readback, then ledgers its name, raw SHA-256 and ETag, then the start as Dispatched. An Unknown start ' +
+        'is never replayed: a retry takes the step''s next n, and a step with no n left stops the run')) "start: $($requests.start)"
+    # The words hold at their edges in the harness's own check (Test-VLiteS8RequestValue), so they can't drift from it.
+    $ref = { param([long]$Length, [string]$Field, $Value)
+        $r = [ordered]@{ byte_length = $Length; media_type = 'application/json'; name = "objects/$('ab' * 32)"; raw_sha256 = ('ab' * 32)
+            retention_revision = '"0x8DD0000000000001"' }
+        if ($Field) { $r[$Field] = $Value }
+        $r
+    }
+    $digest = { param([string]$Domain) [ordered]@{ algorithm = 'sha256'; domain = $Domain; value = ('cd' * 32) } }
+    foreach ($case in @(
+        @('artifact', (& $ref 1), $true), @('artifact', (& $ref 1MB), $true), @('artifact', (& $ref 0), $false), @('artifact', (& $ref (1MB + 1)), $false),
+        @('artifact', (& $ref 1 'name' "objects/$('cd' * 32)"), $false), @('artifact', (& $ref 1 'media_type' 'text/plain'), $false),
+        @('artifact', (& $ref 1 'retention_revision' ('x' * 128)), $true), @('artifact', (& $ref 1 'retention_revision' ('x' * 129)), $false),
+        @('artifact', (& $ref 1 'retention_revision' 'a b'), $false), @('artifact', (& $ref 1 'extra' 'x'), $false),
+        @('route-artifact', (& $ref 16KB), $true), @('route-artifact', (& $ref (16KB + 1)), $false),
+        @('candidate-digest', (& $digest 'vlite.dd009-d9-candidate/1'), $true), @('candidate-digest', (& $digest 'vlite.s8-c4-binding/1'), $false),
+        @('hex64', ('0a' * 32), $true), @('hex64', ('0A' * 32), $false), @('hex64', ('0' * 63), $false),
+        @('operation', ('0a' * 16), $true), @('operation', ('0a' * 32), $false),
+        @('attempt', (('A.z_9-' * 21) + 'Zz'), $true), @('attempt', ('a' * 129), $false), @('attempt', '', $false), @('attempt', 'a/b', $false),
+        @('fence', [long]1, $true), @('fence', [long]9007199254740991, $true), @('fence', [long]0, $false), @('fence', [long]9007199254740992, $false),
+        @('fence', '1', $false))) {
+        Assert ((Test-VLiteS8RequestValue $case[0] $case[1]) -eq $case[2]) "the $($case[0]) words and Test-VLiteS8RequestValue disagree on a sample"
+    }
+}
+
+Test 'drv refuses a request table the harness would not admit, and a value type it has no words for' {
+    $refusal = 's8_producer_policy_refused: drv: '
+    # A step whose jobs' names don't fit the Container Apps job grammar refuses as the harness does, as drv's refusal.
+    $tooLong = [ordered]@{ step = 'toolong'; verb = @('tenant-deployment', 'work'); flag = '--other-request'; pool = 1; values = [ordered]@{ operation_id = 'operation' } }
+    $fit = Get-Message { Get-VLiteS8StepJobName '0123456789ab' 'toolong-0' }
+    Assert ($fit.StartsWith('driver step ''toolong-0'' makes the job name ''vha-s8-0123456789ab-drv-toolong-0'' (33 characters)', [StringComparison]::Ordinal)) "fit: $fit"
+    $root = New-Fixture
+    try {
+        Use-Tables { $t = Copy-RequestSteps; $script:VLiteS8RequestSteps = $t + @($tooLong) } {
+            Refuses { New-VLiteS8ProducerPolicy -Root $root -BlobIds $script:FakeBlobs } ($refusal + $fit)
+        }
+        Use-Tables { $script:VLiteS8RequestValueTypes = @($script:VLiteS8RequestValueTypes) + 'bogus' } {
+            Refuses { New-VLiteS8ProducerPolicy -Root $root -BlobIds $script:FakeBlobs } ($refusal + 'request value type bogus has no words')
+        }
+    } finally { Remove-Fixture $root }
+    Use-Tables { $t = Copy-RequestSteps; $t[0].values.x = 'bogus'; $script:VLiteS8RequestSteps = $t } {
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + "request step 'd9' value x names no known type")
+    }
+    foreach ($codepoint in 0x200B, 0xFEFF) {
+        $alias = [string][char]$codepoint + 'hex64'
+        Use-Tables { $script:VLiteS8RequestValueTypes = @($script:VLiteS8RequestValueTypes) + $alias } {
+            Refuses { Get-VLiteS8ProducerDrv } ($refusal + "request value type $alias has no words")
+        }
+    }
+    Use-Tables { $words = Copy-RequestWords; $words['bogus'] = 'a type the table does not name'; $script:VLiteS8ProducerRequestTypes = $words } {
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + 'words for request value type bogus, which the table does not name')
+    }
+    # A type the table drops while its words stay refuses too, so no stale words survive.
+    Use-Tables { $t = Copy-RequestSteps; $t[4].values.suffix_attempt = 'operation'; $script:VLiteS8RequestSteps = $t
+        $script:VLiteS8RequestValueTypes = @($script:VLiteS8RequestValueTypes | Where-Object { $_ -cne 'attempt' }) } {
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + 'words for request value type attempt, which the table does not name')
+    }
+    # An envelope over the harness's own bound refuses as the harness does.
+    Use-Tables { $script:VLiteS8RequestMaxBytes = 100 } {
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + 'the step request is over 100 bytes')
+    }
+}
+
+Test 'drv refuses request jobs, args or locators that differ from what it states' {
+    # Each harness function is replaced for one check, in this scope only.
+    $refusal = 's8_producer_policy_refused: drv: '
+    Assert ($null -ne (Get-VLiteS8ProducerDrv).requests) 'drv states no request steps'
+    & {
+        $realArgs = ${function:Get-VLiteS8RequestStepArgs}
+        function Get-VLiteS8RequestStepArgs($Plan, $Entry) { $a = [string[]](& $realArgs $Plan $Entry); $a[-2], $a[-1] = $a[-1], $a[-2]; ,$a }
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + "request step 'd9' job 0 does not carry the stated args")
+    }
+    & {
+        $realSteps = ${function:Get-VLiteS8RequestSteps}
+        function Get-VLiteS8RequestSteps([string]$RunId) { $t = & $realSteps $RunId; $t[4].jobs[2] = "vha-s8-$RunId-drv-suffix-x"; ,$t }
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + "request step 'suffix' job 2 is not vha-s8-<run>-drv-<step>-<n>")
+    }
+    & {
+        $realSteps = ${function:Get-VLiteS8RequestSteps}
+        function Get-VLiteS8RequestSteps([string]$RunId) { $t = & $realSteps $RunId; $t[3].jobs = @($t[3].jobs[0], $t[3].jobs[1]); ,$t }
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + "request step 'stage' has 2 jobs for its pool of 3")
+    }
+    & {
+        $realJob = ${function:Get-VLiteS8StepJobName}
+        function Get-VLiteS8StepJobName([string]$RunId, [string]$Step) { if ($Step -ceq 'step-0') { 'vha-s8-x' } else { & $realJob $RunId $Step } }
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + 'the request jobs are not named as Get-VLiteS8StepJobName names them')
+    }
+    & {
+        function Get-VLiteS8RequestName([string]$Step, [int]$N) { "requests/v1/$Step/$N.json/" }
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + 'the request locator is not as Get-VLiteS8RequestName names it')
+    }
+    & {
+        $realNames = ${function:Get-VLiteS8EvidenceFixedNames}
+        function Get-VLiteS8EvidenceFixedNames($Steps) { $names = & $realNames $Steps; $null = $names.Remove('requests/v1/stage/2.json'); ,$names }
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + 'the evidence store does not admit requests/v1/stage/2.json')
+    }
+    & {
+        function ConvertTo-VLiteS8DrvRequest { ,[Text.Encoding]::ASCII.GetBytes('{"schema":"s/2"}') }
+        Refuses { Get-VLiteS8ProducerDrv } ($refusal + 'the request envelope is not as ConvertTo-VLiteS8DrvRequest builds it')
+    }
+}
+
 Test 'the run-time check accepts exactly the running producer''s policy, and names what differs' {
     $root = New-Fixture
     try {
@@ -314,6 +542,7 @@ Test 'the run-time check accepts exactly the running producer''s policy, and nam
         foreach ($case in @(
             @('drv', { param($p) $p.drv.steps[0].args[1] = 'seed-import' }),
             @('drv', { param($p) $p.drv.max_concurrent = 2 }),
+            @('drv', { param($p) $p.drv.requests.steps[4].pool = 9 }),
             @('trust_boundary', { param($p) $p.trust_boundary.participants[2].grants = @() }),
             @('evidence_store', { param($p) $p.evidence_store.readers = @('drv', 'w0') }),
             @('residuals', { param($p) $p.residuals = @($p.residuals[0], $p.residuals[1]) }),
@@ -435,6 +664,38 @@ if ($Mutants) {
         @('M38', 's8-producer-policy.ps1', '.Replace($run, ''<run>'')', '.Replace($run, ''<runid>'')'),
         @('M50', 's8-producer-policy.ps1', '[Array]::Sort($verbs, [StringComparer]::Ordinal)', '$null = $verbs'),
         @('M51', 's8-producer-policy.ps1', 'file = "$script:VLiteS8SecretMount/$($script:VLiteS8SecretFiles[$name])"', 'file = $script:VLiteS8SecretFiles[$name]'),
+        # drv's requests, decision 41's W6 (Get-VLiteS8ProducerRequests): the harness's refusals as drv's, each check
+        # against the harness function it restates, and each field from the table, not restated.
+        @('M57', 's8-producer-policy.ps1', 'throw "${refusal}: $($_.Exception.Message)"', 'throw $_'),
+        @('M58', 's8-producer-policy.ps1', 'if ($_.Exception.Message.StartsWith("${refusal}: ", [StringComparison]::Ordinal)) { throw }', '$null = $_'),
+        @('M59', 's8-producer-policy.ps1', 'if (-not $jobSample.EndsWith(''-step-0'', [StringComparison]::Ordinal) -or -not $jobSample.Contains($Run)) {', 'if ($false) {'),
+        @('M60', 's8-producer-policy.ps1', '.Replace($Run, ''<run>'') + ''<step>-<n>''', '.Replace($Run, ''<run>'') + ''<step><n>'''),
+        @('M61', 's8-producer-policy.ps1', 'if (@($definition.jobs).Count -ne $definition.pool) {', 'if ($false) {'),
+        @('M62', 's8-producer-policy.ps1', 'if (-not [string]::Equals([string]$definition.jobs[$n], $name, [StringComparison]::Ordinal)) {', 'if ($false) {'),
+        @('M63', 's8-producer-policy.ps1', 'if (-not $fixedNames.Contains($request)) {', 'if ($false) {'),
+        @('M64', 's8-producer-policy.ps1', 'if (-not [string]::Equals(($carried -join "`n"), ($filled -join "`n"), [StringComparison]::Ordinal)) {', 'if ($false) {'),
+        @('M65', 's8-producer-policy.ps1', '@([string]$definition.flag, ''<n>'')', '@(''<n>'', [string]$definition.flag)'),
+        @('M66', 's8-producer-policy.ps1', 'elseif ([string]::Equals($argument, ''<n>'', [StringComparison]::Ordinal)) { [string]$n }', 'elseif ($false) { [string]$n }'),
+        @('M67', 's8-producer-policy.ps1', '$values.Add([string]$value, [string]$definition.values[$value])', '$values.Add([string]$value, [string]$value)'),
+        @('M68', 's8-producer-policy.ps1', 'pool = [int]$definition.pool; values = $values }', 'pool = [int]$definition.pool + 1; values = $values }'),
+        @('M69', 's8-producer-policy.ps1', 'if ([Array]::IndexOf($described, $type) -lt 0) { throw "${refusal}: request value type $type has no words" }', '$null = $type'),
+        @('M70', 's8-producer-policy.ps1', 'if ([Array]::IndexOf($listed, $type) -lt 0) {', 'if ($false) {'),
+        @('M71', 's8-producer-policy.ps1', 'if ([Array]::IndexOf($described, $type) -lt 0) {', 'if ($type -cnotin $described) {'),
+        @('M72', 's8-producer-policy.ps1', '$types.Add($type, [string]$script:VLiteS8ProducerRequestTypes[$type])', '$types.Add($type, $type)'),
+        @('M73', 's8-producer-policy.ps1', '$members = [string[]]@($envelope.PSBase.Keys)', '$members = [string[]]@(''binding_digest'', ''n'', ''run_id'', ''schema'', ''step'', ''tenant_id'', ''values'')'),
+        @('M74', 's8-producer-policy.ps1', 'throw "${refusal}: the request envelope is not as ConvertTo-VLiteS8DrvRequest builds it"', '$null = $envelope'),
+        @('M75', 's8-producer-policy.ps1', 'schema = [string]$envelope[''schema'']', 'schema = [string]$script:VLiteS8RequestSchema'),
+        @('M76', 's8-producer-policy.ps1', 'binding_domain = [string]$envelope[''binding_digest''][''domain'']', 'binding_domain = ''vlite.s8-c4-binding/1'''),
+        @('M77', 's8-producer-policy.ps1', 'if (-not $locatorSample.EndsWith(''/step/0.json'', [StringComparison]::Ordinal)) {', 'if ($false) {'),
+        @('M78', 's8-producer-policy.ps1', '+ ''<step>/<n>.json''', '+ ''<step>-<n>.json'''),
+        @('M79', 's8-producer-policy.ps1', 'envelope = [int]$script:VLiteS8RequestMaxBytes', 'envelope = 16384'),
+        @('M80', 's8-producer-policy.ps1', 'artifact = [int]$script:VLiteS8RequestArtifactMaxBytes', 'artifact = [int]$script:VLiteS8RequestRouteMaxBytes'),
+        @('M81', 's8-producer-policy.ps1', '''route-artifact'' = [int]$script:VLiteS8RequestRouteMaxBytes', '''route-artifact'' = [int]$script:VLiteS8RequestMaxBytes'),
+        @('M82', 's8-producer-policy.ps1', 'start = $script:VLiteS8ProducerRules.start', 'start = $script:VLiteS8ProducerRules.overrides'),
+        @('M83', 's8-producer-policy.ps1', 'n = $script:VLiteS8ProducerRules.n', 'n = $script:VLiteS8ProducerRules.name'),
+        @('M84', 's8-producer-policy.ps1', 'requests = Get-VLiteS8ProducerRequests $run', ''),
+        @('M85', 's8-producer-policy.ps1', 'locator = "$locator, relative to the evidence target''s prefix" }', 'locator = $locator }'),
+        @('M86', 's8-producer-policy.ps1', 'domain = [string]$script:VLiteS8RequestBindingDomain; value = (''0'' * 64)', 'domain = ''vlite.s8-c4-binding/1''; value = (''0'' * 64)'),
         # The bytes and the run-time check (Assert-VLiteS8ProducerPolicy).
         @('M39', 's8-producer-policy.ps1', '(ConvertTo-VLiteS8C4Canonical (New-VLiteS8ProducerPolicy -Root $Root -BlobIds $BlobIds))', '(ConvertTo-VLiteS8Canonical (New-VLiteS8ProducerPolicy -Root $Root -BlobIds $BlobIds))'),
         @('M40', 's8-producer-policy.ps1', '-not [string]::Equals((ConvertTo-VLiteS8C4Canonical $document), $text, [StringComparison]::Ordinal)) { throw ''canonical'' }', '$false) { throw ''canonical'' }'),
