@@ -69,6 +69,10 @@ ruling's phase-1 manifest:
   (vlite.s8-capacity-record/1, s8-capacity.ps1), bound by its sha256: no fixture or product test
   profile is admitted. Phase 2 generates w0's capacity file from it, the receipt's binary and
   platform and drv's probe line, and w0's args name that file.
+- (section 8, the capacity rows ruling) the record must budget every live or refusal row that runs
+  w0, with the scenario table's capacity terms, before any Azure call; and since those terms charge
+  one writer attempt for limits.activeSeconds at most 28800, at the archive policy's interval_secs
+  of at least 3600 and archive.interval_secs of at least 300, a run beyond either refuses.
 - The help capture must contain the frozen S2 help line and every required flag.
 - Bodies are redacted app and job bodies (secret names only). Admission keeps each in
   the qual environment, on the receipt digest and its own run identity, with no file
@@ -691,7 +695,8 @@ function Assert-VLiteS8ProbeBody($Body, $Arguments, [Collections.IDictionary]$Co
 }
 
 function Test-VLiteS8Inputs {
-    param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState)
+    # CapacityRows gives the writer rows the capacity record must budget (section 8, Get-VLiteS8CapacityRows).
+    param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$CapacityRows = { Get-VLiteS8CapacityRows })
     $reasons = [Collections.Generic.List[string]]::new()
     $sourceHashes = @{}
     $ancestors = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -803,11 +808,18 @@ function Test-VLiteS8Inputs {
         # Section 8 (decision 24(d)): the approved capacity record, bound by its approved sha256; s8-capacity.ps1
         # admits no fixture or product test profile.
         try {
-            $null = Read-VLiteS8CapacityRecord (Read-VLiteS8RecordBytes $InputRoot $Inputs.configurations.capacity 'configurations.capacity') `
+            $capacityRecord = Read-VLiteS8CapacityRecord (Read-VLiteS8RecordBytes $InputRoot $Inputs.configurations.capacity 'configurations.capacity') `
                 $Inputs.configurations.capacity.sha256
         } catch {
             throw "configurations.capacity must be the approved capacity record (vlite.s8-capacity-record/1, section 8): $($_.Exception.Message)"
         }
+        # The capacity rows ruling (2026-12-05): before any Azure call, the record must budget every live or refusal row
+        # that runs w0 (decision 31(b) with J, Measure-VLiteS8CapacityBudget); a row without its terms refuses with the
+        # pinned blocker. Generation checks the budget again, beside the probe's volume fit.
+        $writerRows = & $CapacityRows
+        try { $capacityBudget = Measure-VLiteS8CapacityBudget $capacityRecord @($writerRows | Where-Object { $null -ne $_ }) }
+        catch { throw "configurations.capacity must budget every w0 row of the scenario table (section 8): $($_.Exception.Message)" }
+        if ($null -eq $capacityBudget.BindingRow) { throw $script:VLiteS8CapacityNoWriterRow }
         # G2: the S2 flags and their frozen help line, from the image's own help output.
         $help = Read-VLiteS8RecordText $InputRoot $Inputs.configurations.localImageHelp 'configurations.localImageHelp'
         if (-not $help.Contains($script:VLiteS8HelpLine)) {
@@ -917,6 +929,22 @@ function Test-VLiteS8Inputs {
         }
         if (-not (Test-VLiteS8Int $policy.drill_every 0 0) -or $policy.retention_enabled -isnot [bool] -or $policy.retention_enabled) {
             throw 'archive policy needs drill_every 0 and retention_enabled false for disposable-v1 (decision 12b)'
+        }
+        # The capacity rows ruling (2026-12-05): the scenario table's capacity terms charge one w0 attempt for at most
+        # the active window, at the shortest snapshot and checkpoint intervals the run admits (s8-scenarios.ps1). A run
+        # beyond them could take more snapshots or checkpoints than the rows declare, so it refuses here. An absent
+        # interval is the product's default (s8-secrets.ps1).
+        if ([double]$Inputs.limits.activeSeconds -gt $script:VLiteS8CapacityActiveSeconds) {
+            throw "limits.activeSeconds must be at most $script:VLiteS8CapacityActiveSeconds, the window the scenario table's capacity terms charge one writer attempt for (section 8)"
+        }
+        $snapshotInterval = $script:VLiteS8PolicySnapshotDefault
+        if ($policy.Contains('interval_secs')) { $snapshotInterval = $policy.interval_secs }
+        $checkpointInterval = $script:VLiteS8PolicyCheckpointDefault
+        if ($policy.archive -is [Collections.IDictionary] -and $policy.archive.Contains('interval_secs')) { $checkpointInterval = $policy.archive.interval_secs }
+        if (-not (Test-VLiteS8Int $snapshotInterval $script:VLiteS8CapacitySnapshotSeconds $script:VLiteS8PolicySnapshotMaximum) -or
+            -not (Test-VLiteS8Int $checkpointInterval $script:VLiteS8CapacityCheckpointSeconds $script:VLiteS8PolicyCheckpointMaximum)) {
+            throw ("archive policy needs interval_secs of at least $script:VLiteS8CapacitySnapshotSeconds and archive.interval_secs of at least " +
+                "$script:VLiteS8CapacityCheckpointSeconds, the intervals the scenario table's capacity terms are counted at (section 8)")
         }
         # Decision 32 and F2e ruling 1: the reader is absent, so its body is a retired input.
         if ($Inputs.bodies -is [Collections.IDictionary] -and @($Inputs.bodies.Keys) -ccontains 'rd') {
@@ -1665,28 +1693,29 @@ function Publish-VLiteS8PreflightEvidence($Preflight, $Record, $Retention, $Targ
 # then removes what it created.
 $script:VLiteS8ProbeStop = 'drv''s capacity probe did not end Succeeded within drv''s replicaTimeout plus 300 s (section 8, F2d ruling 3); its output is not read, and phase 2 stops before any writer exists'
 $script:VLiteS8ProbePending = 'drv''s capacity probe line was not in the workspace within the read''s bound (section 8); phase 2 stops before any writer exists'
-$script:VLiteS8CapacityRowsUndeclared = 'the scenario table declares no writer row''s capacity terms (S, planned snapshots and checkpoints and failed appends, section 8), so no capacity budget exists and none is assumed; phase 2 stops before any writer exists'
+$script:VLiteS8CapacityRowsUndeclared = 'a live or refusal row that runs w0 declares no capacity terms (S, planned snapshots and checkpoints and failed appends, section 8), so no capacity budget exists and none is assumed; no writer is created'
 $script:VLiteS8CapacityNoWriterRow = 'no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists'
 $script:VLiteS8CapacityEvidenceRefusal = 'the capacity evidence does not read back as the SHA-256 phase 2 generated it with (section 8); phase 2 stops'
-# The writer rows' capacity terms (Measure-VLiteS8CapacityBudget): S as retainedSpools, and the planned snapshots,
-# checkpoints and failed appends J is charged for.
-$script:VLiteS8CapacityRowTerms = @('retainedSpools', 'snapshots', 'checkpoints', 'failedAppends')
 
 function Get-VLiteS8CapacityRows([scriptblock]$Rows = { Get-VLiteS8Scenarios }) {
-    # Section 8 (item 5 rulings, decision 31(b)): every live or refusal row whose apps include w0 declares S and its
-    # planned snapshots, checkpoints and failed appends, and the budget refuses a row without them. Returns those rows
-    # as Measure-VLiteS8CapacityBudget takes them. A writer row that declares none refuses with the pinned blocker:
-    # no number is assumed for it.
+    # Section 8 (item 5 rulings, decision 31(b); the capacity rows ruling, 2026-12-05): every live or refusal row whose
+    # apps include w0 declares its capacity terms in its capacity field (s8-scenarios.ps1: S as retainedSpools, and the
+    # planned snapshots, checkpoints and failed appends J is charged for), and the budget refuses a row without them.
+    # Returns those rows as Measure-VLiteS8CapacityBudget takes them: id, apps and the four terms. A writer row that
+    # declares none refuses with the pinned blocker: no number is assumed for it.
     $budgeted = [Collections.Generic.List[object]]::new()
     # Get-VLiteS8Scenarios returns its table as one array, and a caller's seam may emit its rows one by one.
     $table = & $Rows
     foreach ($row in @($table)) {
         if ($row -isnot [Collections.IDictionary] -or [Array]::IndexOf([string[]]@('live', 'refusal'), [string]$row['disposition']) -lt 0 -or
             [Array]::IndexOf([string[]]@($row['uses']), 'w0') -lt 0) { continue }
+        $capacity = $null
+        if ($row.Contains('capacity')) { $capacity = $row['capacity'] }
+        if ($capacity -isnot [Collections.IDictionary]) { throw $script:VLiteS8CapacityRowsUndeclared }
         $terms = [ordered]@{ id = $row['id']; apps = @($row['uses']) }
         foreach ($term in $script:VLiteS8CapacityRowTerms) {
-            if (-not $row.Contains($term)) { throw $script:VLiteS8CapacityRowsUndeclared }
-            $terms[$term] = $row[$term]
+            if (-not $capacity.Contains($term)) { throw $script:VLiteS8CapacityRowsUndeclared }
+            $terms[$term] = $capacity[$term]
         }
         $budgeted.Add($terms)
     }
@@ -1882,7 +1911,8 @@ function Invoke-VLiteS8PhaseTwo {
     # stops with D4's message. A run with the approval then takes the foundation packet over ReadRaw (s8-foundation.ps1)
     # and stops after it: with its result when it is not CANDIDATE, and before B-POLICY's campaign when it is. Result
     # is filled as phase 2 goes, so a caller that catches a stop still holds what it recorded. CapacityRows gives the
-    # writer rows the capacity budget is measured over (Get-VLiteS8CapacityRows).
+    # writer rows the capacity budget is measured over (Get-VLiteS8CapacityRows), in its validation and again at
+    # generation.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
@@ -1890,7 +1920,7 @@ function Invoke-VLiteS8PhaseTwo {
         [scriptblock]$Senders = $script:VLiteS8PhaseTwoSenders, [scriptblock]$Clock = { [DateTime]::UtcNow },
         [scriptblock]$Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds }, [switch]$AllowNoProducerPolicy,
         [scriptblock]$CapacityRows = { Get-VLiteS8CapacityRows }, [Collections.IDictionary]$Result = @{})
-    $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState
+    $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState -CapacityRows $CapacityRows
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
     # h-wiring D4: without the approval only a rehearsal runs, and it stops at the checkpoint.
     $approval = $null

@@ -160,6 +160,27 @@ try {
     $s803 = @($rows | Where-Object { $_.case -ceq 'S8-03' -and $_.disposition -ceq 'refusal' } | ForEach-Object { "$($_.id)=$(@($_.codes) -join '+')@$(@($_.uses) -join '+')" })
     Assert (($s803 -join ',') -ceq 'S8-03-authority-missing=writer_authority_missing@w0,S8-03-seed-claimed=writer_authority_claimed@w0+drv') "S8-03's refusals are not w0's writer_authority_missing, then writer_authority_claimed: $($s803 -join ',')"
     Assert ($row['S8-03-fresh-install'].coveredBy.gap -cmatch '\ANot live-qualified \(E4 ruling 1\)') 'The fresh install is not recorded as not live-qualified'
+    # Section 8 (the coordinator's capacity rows ruling, 2026-12-05): one w0 volume holds one attempt at most, from the
+    # bootstrap claim to the first S8-01 fault, charged over the active window at the shortest intervals the run admits.
+    # The counts are re-derived here from the constants: snapshots are the baseline plus one per snapshot interval,
+    # checkpoints one per archive interval, S is 1 (decision 31(c) reclaims each superseded spool) and no append fails.
+    # The two S8-03 refusals refuse before any attempt and charge nothing, and every other row declares none.
+    Assert ($script:VLiteS8CapacityActiveSeconds -eq 28800 -and $script:VLiteS8CapacitySnapshotSeconds -eq 3600 -and
+        $script:VLiteS8CapacityCheckpointSeconds -eq 300) 'The capacity window or intervals changed: recompute the rows (readiness section 8) for the coordinator''s ruling'
+    $attempt = [ordered]@{ retainedSpools = 1
+        snapshots = 1 + [int][Math]::Ceiling($script:VLiteS8CapacityActiveSeconds / $script:VLiteS8CapacitySnapshotSeconds)
+        checkpoints = [int][Math]::Ceiling($script:VLiteS8CapacityActiveSeconds / $script:VLiteS8CapacityCheckpointSeconds); failedAppends = 0 }
+    Assert ("$($attempt.retainedSpools),$($attempt.snapshots),$($attempt.checkpoints),$($attempt.failedAppends)" -ceq '1,9,96,0') 'The derived attempt is not the ruling''s 1, 9, 96 and 0'
+    $none = New-VLiteS8ScenarioCapacity 0 0 0 0
+    $declared = @($rows | Where-Object { $null -ne $_.capacity } | ForEach-Object { "$($_.id)=$(ConvertTo-VLiteS8Canonical $_.capacity)" })
+    $expected = @(foreach ($id in 'S8-01', 'S8-02', 'S8-03', 'S8-03-authority-missing', 'S8-03-seed-claimed', 'S8-04', 'S8-14') {
+        $terms = if ($id.StartsWith('S8-03-', [StringComparison]::Ordinal)) { $none } else { $attempt }
+        "$id=$(ConvertTo-VLiteS8Canonical $terms)" })
+    Assert (($declared -join "`n") -ceq ($expected -join "`n")) "The rows' capacity terms are not the ruling's:`n$($declared -join "`n")"
+    Assert ((@($rows | Where-Object { $null -ne $_.capacity } | ForEach-Object { (@($_.capacity.Keys) -join ',') } | Sort-Object -Unique) -join ';') -ceq
+        ($script:VLiteS8CapacityRowTerms -join ',')) 'A row''s capacity terms are not Measure-VLiteS8CapacityBudget''s names, in order'
+    # The attempt's work journal, as s8-capacity.ps1 charges it: N = 5*9 + 2*96 = 237 lines and 14 rotations.
+    Assert ([string](Get-VLiteS8JournalBytes '9' '96' '0') -ceq '250413056') 'The attempt''s journal charge J is not 237 lines and 14 summaries (250413056 bytes)'
     # Drift guards on the product's source order, which the refusal rows are derived from.
     function Get-RustFunction([string]$Path, [string]$Signature) {
         # The trimmed lines of the one function whose first line starts with $Signature, through the
@@ -348,7 +369,7 @@ try {
     Assert ((@($table | ForEach-Object { $_.id }) -join ',') -ceq (@($rows | ForEach-Object { $_.id }) -join ',')) 'The printed table is not the scenario table'
     for ($index = 0; $index -lt $table.Count; $index++) {
         $entry = $table[$index]
-        Assert ((@($entry.Keys) -join ',') -ceq 'id,case,title,disposition,uses,requires,transfer,faults,codes,coveredBy,note,actions,status,waitsFor') "$($entry.id) has other fields"
+        Assert ((@($entry.Keys) -join ',') -ceq 'id,case,title,disposition,uses,requires,transfer,faults,codes,coveredBy,capacity,note,actions,status,waitsFor') "$($entry.id) has other fields"
         foreach ($field in $script:VLiteS8ScenarioFields) {
             Assert ((ConvertTo-VLiteS8Canonical $entry[$field]) -ceq (ConvertTo-VLiteS8Canonical $rows[$index][$field])) "$($entry.id) prints another $field"
         }
@@ -506,7 +527,20 @@ try {
         @('a fault name that is not text', { param($r, $b) $b['S8-01'].faults[0].fault = @('revision-restart') }, 'unknown platform fault'),
         @('a fault target that is not text', { param($r, $b) $b['S8-01'].faults[0].target = @('w0') }, 'or the driver job'),
         @('a code that is not text', { param($r, $b) $b['campaign-od-006'].codes = @(, @('quota_unproven')) }, 'distinct product codes'),
-        @('a suite name that is not text', { param($r, $b) $b['S8-03-fresh-install'].coveredBy.suite = @('S2') }, 'needs the suite')
+        @('a suite name that is not text', { param($r, $b) $b['S8-03-fresh-install'].coveredBy.suite = @('S2') }, 'needs the suite'),
+        # Section 8 (the capacity rows ruling): a live or refusal row on w0 declares exactly its four terms, each a
+        # non-negative integer, and no other row declares any.
+        @('a w0 row without capacity terms', { param($r, $b) $b['S8-03'].capacity = $null }, 'runs w0, so it declares its capacity terms'),
+        @('a w0 refusal without capacity terms', { param($r, $b) $b['S8-03-authority-missing'].capacity = $null }, 'runs w0, so it declares its capacity terms'),
+        @('a w0 row missing a term', { param($r, $b) $b['S8-04'].capacity.Remove('failedAppends') }, 'runs w0, so it declares its capacity terms'),
+        @('a w0 row with another term', { param($r, $b) $b['S8-14'].capacity.window = 28800 }, 'runs w0, so it declares its capacity terms'),
+        @('a negative term', { param($r, $b) $b['S8-01'].capacity.snapshots = -1 }, 'runs w0, so it declares its capacity terms'),
+        @('a term that is text', { param($r, $b) $b['S8-02'].capacity.checkpoints = '96' }, 'runs w0, so it declares its capacity terms'),
+        @('a fractional term', { param($r, $b) $b['S8-02'].capacity.checkpoints = 96.5 }, 'runs w0, so it declares its capacity terms'),
+        @('capacity terms that are not a map', { param($r, $b) $b['S8-03'].capacity = @(1, 9, 96, 0) }, 'runs w0, so it declares its capacity terms'),
+        @('terms on a live row without w0', { param($r, $b) $b['campaign-driver'].capacity = (New-VLiteS8ScenarioCapacity 0 0 0 0) }, 'runs no live w0 step, so it declares no capacity terms'),
+        @('terms on an offline row', { param($r, $b) $b['S8-03-fresh-install'].capacity = (New-VLiteS8ScenarioCapacity 1 9 96 0) }, 'runs no live w0 step, so it declares no capacity terms'),
+        @('terms on a blocked row', { param($r, $b) $b['S8-05'].capacity = (New-VLiteS8ScenarioCapacity 1 9 96 0) }, 'runs no live w0 step, so it declares no capacity terms')
     )) {
         Test-Mutation $case[0] $case[1] $case[2]
     }

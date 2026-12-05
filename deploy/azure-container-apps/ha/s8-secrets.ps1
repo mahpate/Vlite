@@ -74,6 +74,13 @@ $script:VLiteS8PolicyFields = @{
     ArchivePolicy = @('enabled', 'interval_secs')
     DisposableWriterPolicy = @('max_unarchived_bytes', 'max_unarchived_commits')
 }
+# backup_policy.rs's interval for an absent field (default_interval, default_archive_interval) and the largest it admits
+# (Policy::validate), each drift-guarded by the qualify suite. The capacity rows ruling reads an absent interval as its
+# default (dd009-s8-readiness.md section 8).
+$script:VLiteS8PolicySnapshotDefault = 3600
+$script:VLiteS8PolicyCheckpointDefault = 300
+$script:VLiteS8PolicySnapshotMaximum = 604800
+$script:VLiteS8PolicyCheckpointMaximum = 86400
 
 function Get-VLiteS8SortedKeys($Value) {
     # PSBase: a parsed object with a "keys" member would otherwise shadow the Keys property.

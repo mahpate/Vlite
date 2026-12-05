@@ -40,6 +40,17 @@ the bootstrap transfer's claim. The writer a second transfer would start is w1, 
 rows that need that transfer.
 -Mode Plan prints the table with each row's status in this harness version. Run refuses until the
 go, so every live and refusal row waits for it and for its own prerequisites.
+Capacity terms (readiness section 8; the coordinator's capacity rows ruling, 2026-12-05): every live
+or refusal row that uses w0 declares, in `capacity`, what one w0 volume's attempt is charged for:
+retainedSpools (S), snapshots, checkpoints and failedAppends; every other row declares none. Each
+writer volume holds one attempt at most, from the bootstrap claim to the first S8-01 fault: a fault
+restarts w0 on a fresh EmptyDir, which refuses writer_authority_claimed before any attempt (33(b)),
+and both S8-03 refusals refuse in prepare_image before any attempt, so they charge nothing. A
+serving row charges the whole attempt: S is 1 (decision 31(c) reclaims each superseded spool, and
+no row plans a failed or unknown snapshot), snapshots are the baseline plus one per snapshot
+interval and checkpoints one per archive interval over the active window, and no append fails.
+ValidateInputs refuses a run beyond the window or below either interval, so no attempt can exceed
+the counts; if a window or interval below changes, recompute the rows.
 #>
 
 $script:VLiteS8ScenarioCases = @('S8-01', 'S8-02', 'S8-03', 'S8-04', 'S8-05', 'S8-06', 'S8-07', 'S8-08', 'S8-09', 'S8-10',
@@ -51,7 +62,14 @@ $script:VLiteS8ScenarioRoles = @('w0', 'w1', 'rd', 'gw', 'drv')
 $script:VLiteS8ScenarioPrerequisites = @('S5 slice E', 'K2b')
 $script:VLiteS8ScenarioTransfers = @('none', 'bootstrap', 'second')
 $script:VLiteS8ScenarioFields = @('id', 'case', 'title', 'disposition', 'uses', 'requires', 'transfer', 'faults', 'codes', 'coveredBy',
-    'note')
+    'capacity', 'note')
+# Section 8: a writer row's capacity terms, in Measure-VLiteS8CapacityBudget's names (S as retainedSpools), and the
+# window and intervals they are derived for: protocol section 9's 8 h active cap, and the archive policy's shortest
+# snapshot (interval_secs) and checkpoint (archive.interval_secs) intervals the run admits.
+$script:VLiteS8CapacityRowTerms = @('retainedSpools', 'snapshots', 'checkpoints', 'failedAppends')
+$script:VLiteS8CapacityActiveSeconds = 28800
+$script:VLiteS8CapacitySnapshotSeconds = 3600
+$script:VLiteS8CapacityCheckpointSeconds = 300
 # The scenarios each covering suite names: S7's matrix (dd009-s7-harness.md section 2), the
 # decision-23 crash table and race tests (dd009-s5-prefix.md 23.3; protocol section 3, S5 row),
 # S6's failing-first tests (dd009-s6-quarantine.md) and S2's fresh-install refusal
@@ -73,9 +91,15 @@ $script:VLiteS8PlatformFaults = [ordered]@{
 $script:VLiteS8RevisionPlaceholder = '<revision>'
 
 function New-VLiteS8Scenario([string]$Id, [string]$Case, [string]$Title, [string]$Disposition, [string]$Note, [string[]]$Uses = @(),
-    [string[]]$Requires = @(), [string]$Transfer = 'none', [object[]]$Faults = @(), [string[]]$Codes = @(), $CoveredBy = $null) {
+    [string[]]$Requires = @(), [string]$Transfer = 'none', [object[]]$Faults = @(), [string[]]$Codes = @(), $CoveredBy = $null,
+    $Capacity = $null) {
     return [ordered]@{ id = $Id; case = $Case; title = $Title; disposition = $Disposition; uses = @($Uses); requires = @($Requires)
-        transfer = $Transfer; faults = @($Faults); codes = @($Codes); coveredBy = $CoveredBy; note = $Note }
+        transfer = $Transfer; faults = @($Faults); codes = @($Codes); coveredBy = $CoveredBy; capacity = $Capacity; note = $Note }
+}
+
+function New-VLiteS8ScenarioCapacity([int]$RetainedSpools, [int]$Snapshots, [int]$Checkpoints, [int]$FailedAppends) {
+    # Section 8: one writer row's capacity terms (this file's header).
+    return [ordered]@{ retainedSpools = $RetainedSpools; snapshots = $Snapshots; checkpoints = $Checkpoints; failedAppends = $FailedAppends }
 }
 
 function New-VLiteS8Fault([string]$Fault, [string]$Target) { return [ordered]@{ fault = $Fault; target = $Target } }
@@ -104,14 +128,15 @@ function Get-VLiteS8Scenarios {
             'quota_unproven. S8-11''s isolated disk-full quota is the same open decision. Live, set_readers refuses before ' +
             'preflight (S8-09-set-readers), so no S8 step reaches it (ruling B).')),
         (New-VLiteS8Scenario 'S8-01' 'S8-01' 'Image, app, revision, replica, head and attempt identity' 'live' -Uses @('w0', 'gw', 'drv') `
-            -Requires $slice -Transfer 'bootstrap' -Faults $allFaults -Note (
+            -Requires $slice -Transfer 'bootstrap' -Faults $allFaults -Capacity (New-VLiteS8ScenarioCapacity 1 9 96 0) -Note (
             'Every app runs the phase-1 receipt''s digest. App, revision, replica and container identity are captured at each ' +
             'observation; writer_image_receipt and writer_image_quarantined come from the logs (decisions 20(c), 25(c)); ' +
             'claim.json and first-head.json from {prefix}writer-attempts/v1/e-{E:020}/ (decision 26). After a fault the ' +
             'restarted writer refuses writer_authority_claimed (explicit failover is required, 33(b)), and no transfer ' +
             'follows: decision 33(d) blocks the second. Each fault repetition records the exact app, revision, replica and ' +
             'container identities and Pending, the bootstrap suffix''s state; nothing is inferred as disposal (33(a), 33(d)).')),
-        (New-VLiteS8Scenario 'S8-02' 'S8-02' 'Private volume and no key: the ARM projections' 'live' -Uses @('w0', 'gw') -Note (
+        (New-VLiteS8Scenario 'S8-02' 'S8-02' 'Private volume and no key: the ARM projections' 'live' -Uses @('w0', 'gw') `
+            -Capacity (New-VLiteS8ScenarioCapacity 1 9 96 0) -Note (
             'Each app''s template, identity, volumes and environment-variable names: no Azure Files or NFS volume, no ' +
             'environment storage binding and no shared key; secrets only as /run/vlite files. Each writer start checks its ' +
             'capacity file, whose filesystem is the private volume''s statfs name (decision 24(d)).')),
@@ -119,7 +144,8 @@ function Get-VLiteS8Scenarios {
             'The old attempt''s marker, the successor''s marker and the open database and sidecar descriptors need an ' +
             'in-container read, and no exec, relay or supervisor is approved (decisions 20(b) and 20(c), E4 ruling 5). A ' +
             'later proposal would be a non-interactive, read-only observation through the server''s own endpoints or logs.')),
-        (New-VLiteS8Scenario 'S8-03' 'S8-03' 'Seeded install' 'live' -Uses @('w0', 'drv') -Requires $slice -Transfer 'bootstrap' -Note (
+        (New-VLiteS8Scenario 'S8-03' 'S8-03' 'Seeded install' 'live' -Uses @('w0', 'drv') -Requires $slice -Transfer 'bootstrap' `
+            -Capacity (New-VLiteS8ScenarioCapacity 1 9 96 0) -Note (
             'Decision 23(c): the seed, then authority seed-publish (the E=1 head), then tenant-deployment transfer-report | ' +
             'transfer --request-file | work moves E=1 to E=2 and hands the guard off; w0 restores the seed set and claims ' +
             '(S2c), as the plan''s one writer, so it alone contends (ruling A). Route activation, which ends the ' +
@@ -128,11 +154,11 @@ function Get-VLiteS8Scenarios {
             'to complete. Decision 32(b): its no-reader closure''s only source is the authentic seeded-ABSENT proof, valid ' +
             'only while C1-C6 hold; without it the closure fails closed and stays Pending, never success by omission.')),
         (New-VLiteS8Scenario 'S8-03-authority-missing' 'S8-03' 'Writer start before any authority record' 'refusal' -Uses 'w0' `
-            -Codes 'writer_authority_missing' -Note (
+            -Codes 'writer_authority_missing' -Capacity (New-VLiteS8ScenarioCapacity 0 0 0 0) -Note (
             'The first of S8-03''s two refusals. w0 starts when D3 creates it, before any driver execution: no record ' +
             'exists, so prepare_image''s authority read refuses before anything is allocated.')),
         (New-VLiteS8Scenario 'S8-03-seed-claimed' 'S8-03' 'Writer start between seed-publish and the bootstrap transfer' 'refusal' `
-            -Uses @('w0', 'drv') -Requires $slice -Codes 'writer_authority_claimed' -Note (
+            -Uses @('w0', 'drv') -Requires $slice -Codes 'writer_authority_claimed' -Capacity (New-VLiteS8ScenarioCapacity 0 0 0 0) -Note (
             'The second, after S8-03-authority-missing (E4 ruling 2): the seed-publisher holds the claim, and only T clears ' +
             'it (dd009-s5-prefix.md 23.3). prepare_image (writer_authority/disposable.rs) reads the authority, then checks ' +
             'the profile, the claim and the base, in that order, so w0 refuses writer_authority_claimed, not ' +
@@ -149,7 +175,7 @@ function Get-VLiteS8Scenarios {
             'headless transfer) are rows of the 23.3 crash table. Stopping the driver at such a point needs a barrier, and ' +
             'the driver job is never faulted (F6).')),
         (New-VLiteS8Scenario 'S8-04' 'S8-04' 'First-head admission latch at the bootstrap claim' 'live' -Uses @('w0', 'drv') -Requires $slice `
-            -Transfer 'bootstrap' -Note (
+            -Transfer 'bootstrap' -Capacity (New-VLiteS8ScenarioCapacity 1 9 96 0) -Note (
             'From the claim until its first E=2 head is confirmed, /ready and every tenant write are refused; then w0 is ready.')),
         (New-VLiteS8Scenario 'S8-04-faults' 'S8-04' 'First-head failures and suppressed responses' 'offline' `
             -CoveredBy (New-VLiteS8Coverage 'S7' @('B04', 'B05', 'A01') (
@@ -219,7 +245,7 @@ function Get-VLiteS8Scenarios {
         (New-VLiteS8Scenario 'S8-13' 'S8-13' 'Admission budget' 'offline' -CoveredBy (New-VLiteS8Coverage 'S7' @('A01', 'A02')) -Note (
             'A stopped archive needs the fault seam (decision 20(b)).')),
         (New-VLiteS8Scenario 'S8-14' 'S8-14' 'Quarantine and lifecycle: no destructive collection' 'live' -Uses @('w0', 'drv') -Requires $slice `
-            -Transfer 'bootstrap' -Note (
+            -Transfer 'bootstrap' -Capacity (New-VLiteS8ScenarioCapacity 1 9 96 0) -Note (
             'With w0 serving after the seeded install, its scheduled collection is refused for the disposable target, and no ' +
             'archive object disappears between the run''s inventories of its containers. R1/F3 restore cases stay offline ' +
             '(protocol S8-14).')),
@@ -304,6 +330,18 @@ function Assert-VLiteS8Scenarios($Rows) {
         } elseif ($row.uses.Count -or $row.requires.Count) {
             # A transfer needs the driver and a fault needs its app, so neither gets this far.
             throw "$label has no live step, so it uses no app or prerequisite"
+        }
+        # Section 8 (the capacity rows ruling): a live or refusal row on w0 declares its four capacity terms, each a
+        # non-negative integer; no other row declares any.
+        if ($live -and ([Array]::IndexOf([string[]]$row.uses, [string]'w0') -ge 0)) {
+            $capacity = $row.capacity
+            if ($capacity -isnot [Collections.IDictionary] -or
+                -not [string]::Equals((Get-VLiteS8SortedKeys $capacity), 'checkpoints,failedAppends,retainedSpools,snapshots', [StringComparison]::Ordinal) -or
+                @($script:VLiteS8CapacityRowTerms | Where-Object { $capacity[$_] -isnot [int] -or $capacity[$_] -lt 0 }).Count) {
+                throw "$label runs w0, so it declares its capacity terms: retainedSpools, snapshots, checkpoints and failedAppends, each a non-negative integer (section 8)"
+            }
+        } elseif ($null -ne $row.capacity) {
+            throw "$label runs no live w0 step, so it declares no capacity terms (section 8)"
         }
         if ([string]::Equals($row.disposition, 'live', [StringComparison]::Ordinal)) { if ($row.codes.Count) { throw "$label is live, not a refusal" } }
         elseif ([string]::Equals($row.disposition, 'refusal', [StringComparison]::Ordinal)) {

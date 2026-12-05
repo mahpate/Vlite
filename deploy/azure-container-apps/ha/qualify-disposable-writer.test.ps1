@@ -480,6 +480,11 @@ try {
         @('the phase-1 manifest as its canonical text', {
             param($m)
             $m.image.phase1Inputs = Write-Record (New-Name 'phase1-canonical') (ConvertTo-VLiteS8Canonical $imageInputs)
+        }),
+        # The capacity rows ruling (2026-12-05): a record whose budget is exactly the binding row's requirement fits.
+        @('a capacity record budgeting exactly the binding row', {
+            param($m)
+            $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('"budget_bytes":1073741824', '"budget_bytes":791478272')
         })
     )) {
         $copy = Copy-Doc $manifest
@@ -819,7 +824,21 @@ try {
         @('capacity record of a product test profile', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('vlite-s8-qual-0p5cpu.1', 'measured-profile') }, 's8_capacity_refused: measurement_profile_id product test\z'),
         @('capacity record below the restore permit', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('"additional_peak_bytes":268435456', '"additional_peak_bytes":234881023') }, 's8_capacity_refused: additional_peak_bytes floor\z'),
         @('capacity record with an extra field', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('{"schema"', '{"approved_by":"x","schema"') }, 's8_capacity_refused: object fields\z'),
-        @('capacity record changed after hashing', { param($m) $m.configurations.capacity = @{ path = $m.configurations.capacity.path; sha256 = ('e' * 64) } }, 'configurations\.capacity hash mismatch')
+        @('capacity record changed after hashing', { param($m) $m.configurations.capacity = @{ path = $m.configurations.capacity.path; sha256 = ('e' * 64) } }, 'configurations\.capacity hash mismatch'),
+        # The capacity rows ruling (2026-12-05): the record must budget every w0 row before any Azure call, and the run
+        # may not take more snapshots or checkpoints than the rows charge: at most 8 h active, snapshots at least hourly
+        # apart and checkpoints at least 5 min apart. The fixture sits at all three caps, so equality is admitted.
+        @('a capacity record one byte short of the binding row', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('"budget_bytes":1073741824', '"budget_bytes":791478271') },
+            '(?-i)\Aconfigurations\.capacity must budget every w0 row of the scenario table \(section 8\): s8_capacity_refused: writer row budget\z'),
+        @('an active window a second beyond 8 h', { param($m) $m.limits.activeSeconds = 28801 },
+            '(?-i)\Alimits\.activeSeconds must be at most 28800, the window the scenario table''s capacity terms charge one writer attempt for \(section 8\)\z'),
+        @('snapshots a second more often than hourly', { param($m) Set-Policy $m { param($p) $p.interval_secs = 3599 } },
+            '(?-i)\Aarchive policy needs interval_secs of at least 3600 and archive\.interval_secs of at least 300, the intervals the scenario table''s capacity terms are counted at \(section 8\)\z'),
+        @('checkpoints a second more often than every 5 min', { param($m) Set-Policy $m { param($p) $p.archive.interval_secs = 299 } },
+            '(?-i)\Aarchive policy needs interval_secs of at least 3600 and archive\.interval_secs of at least 300, '),
+        @('a snapshot interval as a string', { param($m) Set-Policy $m { param($p) $p.interval_secs = '3600' } }, '(?-i)\Aarchive policy needs interval_secs of at least 3600 '),
+        @('a snapshot interval beyond the product''s', { param($m) Set-Policy $m { param($p) $p.interval_secs = 604801 } }, '(?-i)\Aarchive policy needs interval_secs of at least 3600 '),
+        @('a checkpoint interval beyond the product''s', { param($m) Set-Policy $m { param($p) $p.archive.interval_secs = 86401 } }, '(?-i)\Aarchive policy needs interval_secs of at least 3600 ')
     )) {
         $copy = Copy-Doc $manifest
         & $mutation[1] $copy | Out-Null
@@ -827,6 +846,13 @@ try {
         Assert (-not $result.Valid) "Manifest mutation admitted: $($mutation[0])"
         Assert (($result.Reasons -join '; ') -match $mutation[2]) "$($mutation[0]) refused for the wrong reason: $($result.Reasons -join '; ')"
     }
+    # The ruling's caps are the fixture's own values, so the admitted fixture is the equality case of each.
+    Assert ($manifest.limits.activeSeconds -eq 28800 -and $policy.interval_secs -eq 3600 -and $policy.archive.interval_secs -eq 300) 'The fixture no longer sits at the capacity rows ruling''s caps'
+    # Validation budgets the rows it is given: none is no budget, and a row without its terms is the pinned blocker.
+    $noRows = Test-VLiteS8Inputs $manifest $scratch $local -CapacityRows { @() }
+    Assert (-not $noRows.Valid -and ($noRows.Reasons -join '; ') -ceq $script:VLiteS8CapacityNoWriterRow) "Validation admitted no writer row: $($noRows.Reasons -join '; ')"
+    $undeclared = Test-VLiteS8Inputs $manifest $scratch $local -CapacityRows { Get-VLiteS8CapacityRows { , @([ordered]@{ id = 'S8-04'; disposition = 'live'; uses = @('w0'); capacity = $null }) } }
+    Assert (-not $undeclared.Valid -and ($undeclared.Reasons -join '; ') -ceq $script:VLiteS8CapacityRowsUndeclared) "Validation admitted a w0 row without its terms: $($undeclared.Reasons -join '; ')"
     # Section 8 (C2d): the frozen help line and the required flags are the candidate's own, so they can't drift from what
     # the image prints: vlite-server.rs's USAGE carries the line, and its SERVER_FLAGS lists each flag.
     $serverSource = [IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'src/bin/vlite-server.rs'))
@@ -886,6 +912,14 @@ try {
     $hexRule = ".bytes() .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))"
     Assert ((Get-IdentityRustBody 'src/server/backup_policy.rs' '\A(?:pub\(super\) )?fn valid_installation\(id: &str\) -> bool \{\z') -ceq "id.len() == 16 && id $hexRule") 'backup_policy::valid_installation is no longer 16 lowercase hex, which identity.installationId follows'
     Assert ((Get-IdentityRustBody 'src/server/tenant_provisioning.rs' '\Apub\(super\) fn is_hex\(value: &str, len: usize\) -> bool \{\z') -ceq "value.len() == len && value $hexRule") 'tenant_provisioning::is_hex is no longer lowercase hex of its length, which identity.tenantId follows'
+    # The capacity rows ruling reads an absent interval as the product's default and admits none beyond its maximum.
+    $policySource = [IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'src/server/backup_policy.rs'))
+    $snapshotRange = [regex]::Matches($policySource, '(?m)^\s*if !\([0-9_]+\.\.=([0-9_]+)\)\.contains\(&self\.interval_secs\) \{\r?$')
+    $checkpointRange = [regex]::Matches($policySource, '(?m)^\s*&& !\([0-9_]+\.\.=([0-9_]+)\)\.contains\(&archive\.interval_secs\)\r?$')
+    Assert ((Get-IdentityRustBody 'src/server/backup_policy.rs' '\Afn default_interval\(\) -> u64 \{\z') -ceq [string]$script:VLiteS8PolicySnapshotDefault -and
+        (Get-IdentityRustBody 'src/server/backup_policy.rs' '\Afn default_archive_interval\(\) -> u64 \{\z') -ceq [string]$script:VLiteS8PolicyCheckpointDefault -and
+        $snapshotRange.Count -eq 1 -and $snapshotRange[0].Groups[1].Value.Replace('_', '') -ceq [string]$script:VLiteS8PolicySnapshotMaximum -and
+        $checkpointRange.Count -eq 1 -and $checkpointRange[0].Groups[1].Value.Replace('_', '') -ceq [string]$script:VLiteS8PolicyCheckpointMaximum) 'backup_policy.rs''s interval defaults or maxima are no longer the ones the capacity rows ruling reads'
     $seedLines = @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'src/server/writer_authority/seed_publication.rs')) | ForEach-Object { $_.Trim() })
     $tenantAt = @(for ($i = 0; $i -lt $seedLines.Count - 1; $i++) {
         if ($seedLines[$i] -ceq '.filter(|id| tenant_provisioning::is_hex(id, 32))' -and
@@ -3212,8 +3246,8 @@ try {
     $hwReadyName = 'objects/' + ('0' * 64)
     # Section 8: drv's capacity probe prints one compact measurement line on success (C2a), on phase 1's binary and
     # platform, of an ext4 EmptyDir whose statvfs is the node's disk (S2's live measurement); its replica's row is the
-    # one line the probe's query reads. The writer rows the budget is measured over come through the CapacityRows seam,
-    # since the scenario table declares none yet (the default refuses: the blocker case below).
+    # one line the probe's query reads. Phase 2 budgets the scenario table's own w0 rows (the capacity rows ruling); the
+    # generation cases below pass their own rows.
     $hwMeasurement = '{"schema":"vlite.writer-image-measurement/1","platform":{"os":"linux","architecture":"x86_64","filesystem":"ext4","binary_sha256":"' +
         ('b7' * 32) + '"},"volume":{"measured":"parent","total_bytes":21474836480,"available_bytes":17179869184,"total_inodes":1310720,"available_inodes":1200000}}'
     $hwCapacityRows = { @([ordered]@{ id = 'S8-03'; apps = @('w0', 'drv'); retainedSpools = 1; snapshots = 2; checkpoints = 4; failedAppends = 0 }) }
@@ -3274,8 +3308,7 @@ try {
         }.GetNewClosure()
         $clock = { [DateTime]::UtcNow.AddSeconds($state.Offset) }.GetNewClosure()
         $sleep = { param($Seconds) $state.Sleeps.Add($Seconds); $state.SleepAt.Add($state.Arm.Requests.Count); $state.Offset = $state.Offset + $Seconds }.GetNewClosure()
-        return @{ State = $state; Seams = @{ Senders = { @{ Log = $log; Evidence = $evidence } }.GetNewClosure(); Clock = $clock; Sleep = $sleep
-                CapacityRows = $hwCapacityRows } }
+        return @{ State = $state; Seams = @{ Senders = { @{ Log = $log; Evidence = $evidence } }.GetNewClosure(); Clock = $clock; Sleep = $sleep } }
     }
     $e3Arm = New-VLiteS8FakeArm
     $e3Transport = New-VLiteS8ArmTransport -Send $e3Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
@@ -3458,22 +3491,35 @@ try {
     Assert ($hwOtherSha -cne $hwBaseSha -and $utf8.GetString($hwOtherFile.fileBytes).Replace($hwOtherSha, $hwBaseSha) -ceq $utf8.GetString($hwGenBase.fileBytes) -and
         [Convert]::ToBase64String($hwOtherFile.measurementBytes) -ceq [Convert]::ToBase64String($utf8.GetBytes($hwOtherNode))) 'Section 8: the node''s volume numbers reached the file beyond its measurement_sha256'
     # Get-VLiteS8CapacityRows takes the table as Get-VLiteS8Scenarios returns it, one array: the live and refusal rows
-    # that run w0, each with its four terms; a blocked row or one without w0 is not budgeted, and generation measures
-    # what it returns. The production table declares no terms yet, so it refuses with the pinned blocker.
+    # that run w0, each with its four terms in its capacity field; a blocked row or one without w0 is not budgeted, and
+    # generation measures what it returns.
     $hwTable = { , @(
-            [ordered]@{ id = 'S8-03'; disposition = 'live'; uses = @('w0', 'drv'); retainedSpools = 1; snapshots = 2; checkpoints = 4; failedAppends = 0 },
-            [ordered]@{ id = 'S8-01'; disposition = 'live'; uses = @('gw', 'drv') },
-            [ordered]@{ id = 'S8-05'; disposition = 'blocked'; uses = @('w0') },
-            [ordered]@{ id = 'S8-03-authority-missing'; disposition = 'refusal'; uses = @('w0'); retainedSpools = 0; snapshots = 0; checkpoints = 1; failedAppends = 1 }) }
+            [ordered]@{ id = 'S8-03'; disposition = 'live'; uses = @('w0', 'drv'); capacity = [ordered]@{ retainedSpools = 1; snapshots = 2; checkpoints = 4; failedAppends = 0 } },
+            [ordered]@{ id = 'S8-01'; disposition = 'live'; uses = @('gw', 'drv'); capacity = $null },
+            [ordered]@{ id = 'S8-05'; disposition = 'blocked'; uses = @('w0'); capacity = $null },
+            [ordered]@{ id = 'S8-03-authority-missing'; disposition = 'refusal'; uses = @('w0'); capacity = [ordered]@{ retainedSpools = 0; snapshots = 0; checkpoints = 1; failedAppends = 1 } }) }
     $hwTableRows = Get-VLiteS8CapacityRows $hwTable
     Assert (@($hwTableRows).Count -eq 2 -and (@($hwTableRows | ForEach-Object { $_.id }) -join ',') -ceq 'S8-03,S8-03-authority-missing' -and
         (@($hwTableRows[0].Keys) -join ',') -ceq 'id,apps,retainedSpools,snapshots,checkpoints,failedAppends' -and (@($hwTableRows[0].apps) -join ',') -ceq 'w0,drv' -and
         "$($hwTableRows[1].retainedSpools),$($hwTableRows[1].snapshots),$($hwTableRows[1].checkpoints),$($hwTableRows[1].failedAppends)" -ceq '0,0,1,1') "Section 8: the writer rows are not the table's live and refusal rows that run w0, with their terms: $(ConvertTo-VLiteS8Canonical $hwTableRows)"
     $hwFromTable = & $hwGen $hwMeasurement { Get-VLiteS8CapacityRows $hwTable } $hwGenPlan
     Assert ([Convert]::ToBase64String($hwFromTable.fileBytes) -ceq [Convert]::ToBase64String($hwExpectedFile.Bytes)) 'Section 8: generation did not budget the rows Get-VLiteS8CapacityRows returns'
-    Refuses { Get-VLiteS8CapacityRows { , @([ordered]@{ id = 'S8-04'; disposition = 'live'; uses = @('w0'); retainedSpools = 1; snapshots = 2; checkpoints = 4 }) } } `
-        ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityRowsUndeclared) + '\z')
-    Refuses { Get-VLiteS8CapacityRows } ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityRowsUndeclared) + '\z')
+    foreach ($hwUndeclared in @(
+            [ordered]@{ id = 'S8-04'; disposition = 'live'; uses = @('w0'); capacity = [ordered]@{ retainedSpools = 1; snapshots = 2; checkpoints = 4 } },
+            [ordered]@{ id = 'S8-04'; disposition = 'live'; uses = @('w0'); capacity = $null },
+            [ordered]@{ id = 'S8-04'; disposition = 'refusal'; uses = @('w0') })) {
+        $hwRow = $hwUndeclared
+        Refuses { Get-VLiteS8CapacityRows { , @($hwRow) }.GetNewClosure() } ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityRowsUndeclared) + '\z')
+    }
+    # The capacity rows ruling (2026-12-05): the production table's seven w0 rows, the five serving rows charging one
+    # attempt (S 1, 9 snapshots, 96 checkpoints) and the two S8-03 refusals nothing; the fixture record budgets them all,
+    # S8-01 binding as the first of the equal maxima: U0 + E + 2L + H + J = 96 + 256 + 160 + 4 MiB + 250413056 bytes.
+    $hwProductionRows = Get-VLiteS8CapacityRows
+    Assert ((@($hwProductionRows | ForEach-Object { "$($_.id)=$($_.retainedSpools),$($_.snapshots),$($_.checkpoints),$($_.failedAppends)" }) -join ';') -ceq
+        'S8-01=1,9,96,0;S8-02=1,9,96,0;S8-03=1,9,96,0;S8-03-authority-missing=0,0,0,0;S8-03-seed-claimed=0,0,0,0;S8-04=1,9,96,0;S8-14=1,9,96,0') "Section 8: the production writer rows are not the ruling's: $(ConvertTo-VLiteS8Canonical $hwProductionRows)"
+    $hwProductionBudget = Measure-VLiteS8CapacityBudget $hwFixtureRecord $hwProductionRows
+    Assert ($hwProductionBudget.BindingRow.id -ceq 'S8-01' -and [string]$hwProductionBudget.BindingRow.required_bytes -ceq '791478272' -and
+        @($hwProductionBudget.Rows).Count -eq 7) "Section 8: the fixture record does not budget the production rows with S8-01 binding at 791478272 bytes: $(ConvertTo-VLiteS8Canonical $hwProductionBudget.BindingRow)"
     # Decision 41: phase 2 created every request step's job before the checkpoint, matched, and started none of them.
     Assert ((ConvertTo-VLiteS8Canonical @($e3Two.requestJobs | ForEach-Object { "$($_.step)-$($_.n) $($_.job)" })) -ceq
         (ConvertTo-VLiteS8Canonical @(for ($i = 0; $i -lt 14; $i++) { "$($hwSlots[$i]) $($hwRequestJobs[$i])" })) -and
@@ -4211,6 +4257,11 @@ try {
         @('stale inputs', @{ Inputs = (& { $m = Copy-Doc $e3Manifest; $m.createdAt = [DateTimeOffset]::UtcNow.AddHours(-2).ToString('o'); $m }) }, @{}, 'createdAt stale/future', 0),
         @('an existing ledger', @{ LedgerPath = $e3LedgerTwo }, @{}, 'the ledger file already exists; phase 2 never replaces one', 0),
         @('no baseline', @{ BaselinePath = (Join-Path $scratch 'e3-missing-baseline.json') }, @{}, 'missing baseline file', 0),
+        # The capacity rows ruling: a w0 row without its terms, or one the record can't budget, refuses before keygen.
+        @('a w0 row without capacity terms', @{ CapacityRows = { Get-VLiteS8CapacityRows { , @([ordered]@{ id = 'S8-04'; disposition = 'live'; uses = @('w0'); capacity = $null }) } } }, @{},
+            ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityRowsUndeclared) + '\z'), 0),
+        @('a w0 row the record cannot budget', @{ CapacityRows = $hwOverRows }, @{},
+            '(?-i)\Aconfigurations\.capacity must budget every w0 row of the scenario table \(section 8\): s8_capacity_refused: writer row budget\z', 0),
         @('a failed keygen', @{}, @{ exit = 2 }, 'gateway-keygen failed \(exit 2\)', 1),
         @('no run ACR', @{}, @{}, 'phase 2 needs the run ACR from phase 1', 1),
         @('no producer policy approval', @{ AllowNoProducerPolicy = $false }, @{}, ('(?-i)\A' + [regex]::Escape($script:VLiteS8NoPolicyStart) + '\z'), 0),
@@ -4327,16 +4378,9 @@ try {
         $hwStop.World.State.LogUrls.Count -eq 61 -and (& $hwNoApps $hwStop)) 'Section 8: a probe line that never appears did not stop phase 2 as Pending after the read''s bound'
     Assert ($script:VLiteS8ProbeStop -ceq 'drv''s capacity probe did not end Succeeded within drv''s replicaTimeout plus 300 s (section 8, F2d ruling 3); its output is not read, and phase 2 stops before any writer exists' -and
         $script:VLiteS8ProbePending -ceq 'drv''s capacity probe line was not in the workspace within the read''s bound (section 8); phase 2 stops before any writer exists') 'The probe''s stops changed'
-    # Section 8: the scenario table declares no writer row's capacity terms yet, so by default phase 2 refuses after the
-    # probe with the pinned blocker; no budget is assumed. And a capacity file is admitted only after BOTH the writer
-    # rows' budget and the volume fit pass for that record and measurement: a w0 row over its budget refuses although
-    # the volume fits (S2: the restore peak is bounded by the allotment only through the budget).
-    $hwStop = Invoke-HwStop 'the scenario table''s undeclared capacity terms' { param($Arm, $World) $World.Seams.Remove('CapacityRows') } $script:VLiteS8CapacityRowsUndeclared
-    Assert ($hwStop.Result.writerImageProbe.read.status -ceq 'Found' -and -not $hwStop.Result.Contains('writerImageCapacity') -and (& $hwNoApps $hwStop) -and
-        $hwStop.World.State.LogUrls.Count -eq 2) 'Section 8: the default writer rows did not refuse with the pinned blocker after the probe, before w0'
-    Assert ($script:VLiteS8CapacityRowsUndeclared -ceq 'the scenario table declares no writer row''s capacity terms (S, planned snapshots and checkpoints and failed appends, section 8), so no capacity budget exists and none is assumed; phase 2 stops before any writer exists') 'The rows blocker changed'
-    $hwStop = Invoke-HwStop 'a writer row over its budget' { param($Arm, $World) $World.Seams.CapacityRows = $hwOverRows } 's8_capacity_refused: writer row budget'
-    Assert ($hwStop.Result.writerImageProbe.read.status -ceq 'Found' -and -not $hwStop.Result.Contains('writerImageCapacity') -and (& $hwNoApps $hwStop)) 'Section 8: a writer row over its budget did not refuse before w0 although the volume fits'
+    # The capacity rows ruling: undeclared writer rows, or a record that misses a row's budget, refuse in phase 2's
+    # validation before any Azure call (the refusal cases above); generation's own check is the cases after the probe's.
+    Assert ($script:VLiteS8CapacityRowsUndeclared -ceq 'a live or refusal row that runs w0 declares no capacity terms (S, planned snapshots and checkpoints and failed appends, section 8), so no capacity budget exists and none is assumed; no writer is created') 'The rows blocker changed'
     # D2: a grant that never takes effect is 40 GETs of the reserved name 15 s apart, then the pinned stop: nothing is
     # published and no step job is created.
     $hwStop = Invoke-HwStop 'the evidence grant never takes effect' { param($Arm, $World)
