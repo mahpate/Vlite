@@ -20,6 +20,8 @@ use crate::server::{
     writer_authority::image::membership::Membership,
     writer_fence::admission_record::admission_name,
 };
+use crate::test_globals::{Logged, logged};
+use log::Level;
 use serde_json::{Value, json};
 
 const CONTROL_STATE: &str = "control/state.json";
@@ -685,4 +687,67 @@ fn d3_i2_an_unstarted_successor_waits_without_reentering_the_prefix() {
     assert_eq!(names(w.evidence()), before.3, "no evidence object");
     assert_eq!(published(&claimed), None, "nothing published");
     assert_custody(&w, &claimed, &owner(&claimed, "suffix"), "unstarted");
+}
+
+/// Item 8 (D3; S3's review L5): a refusal of the seed's ABSENT
+/// authorization keeps custody either way, and only a definitive one is
+/// visible at warn.
+/// - The object gone: B refuses it as definitive (`MissingAuthorization`).
+///   The run is Pending at K's binding, custody holds, and E5 logs the
+///   refusal at warn.
+/// - The object's read unknown once: a wait, logged below warn. The next
+///   run goes on to V's classification.
+#[test]
+fn d3_l5_only_a_definitive_refusal_is_visible_at_warn() {
+    let authorization = |claimed: &ClaimedInvocation| {
+        claimed
+            .no_readers_campaign()
+            .no_readers_authorization()
+            .ok()
+            .expect("B's seed authorization")
+            .name
+    };
+    let lines = |records: &Logged, level: Level| -> Vec<String> {
+        records
+            .iter()
+            .filter(|(at, _, line)| *at == level && line.contains("ABSENT authorization"))
+            .map(|(_, _, line)| line.clone())
+            .collect()
+    };
+
+    let w = World::new();
+    let claimed = w.claimed("suffix");
+    let name = authorization(&claimed);
+    w.authority().remove(&name);
+    let (result, records) = logged(|| run(&w, &claimed));
+    assert_eq!(result.unwrap(), pending(EVIDENCE_PENDING));
+    assert_eq!(events(&w, &claimed, "suffix"), TO_CLASSIFICATION[..5]);
+    assert_custody(&w, &claimed, &owner(&claimed, "suffix"), "refused");
+    let warned = lines(&records, Level::Warn);
+    assert!(
+        matches!(&warned[..], [line] if line.contains("(Invalid)")
+            && line.contains(" is refused (MissingAuthorization)")),
+        "{records:#?}"
+    );
+
+    let w = World::new();
+    let claimed = w.claimed("suffix");
+    let name = authorization(&claimed);
+    w.authority().fault(Op::Get, &name, Fault::Before, 0, 1);
+    let (result, records) = logged(|| run(&w, &claimed));
+    assert_eq!(result.unwrap(), pending(EVIDENCE_PENDING));
+    assert_eq!(events(&w, &claimed, "suffix"), TO_CLASSIFICATION[..5]);
+    assert_eq!(
+        lines(&records, Level::Warn),
+        [] as [String; 0],
+        "{records:#?}"
+    );
+    assert!(
+        lines(&records, Level::Debug)
+            .iter()
+            .any(|line| line.contains("(Unreadable)")),
+        "{records:#?}"
+    );
+    assert_eq!(run(&w, &claimed).unwrap(), pending(EVIDENCE_PENDING));
+    assert_eq!(events(&w, &claimed, "suffix"), TO_CLASSIFICATION);
 }
