@@ -6,6 +6,11 @@ historical command output, not an integrated GREEN run. This documentation task
 does not authorize applying production/test patches. No code, dependency manifests,
 branches, commits, Azure resources, or encrypted-reader implementation were changed.
 
+**Update (coordinator, 2026-12-05).** CR-S4-3 and CR-S4-4 are resolved. Core,
+profile and CLI are integrated on HA `c75756db`, and the expanded CLI suite is
+GREEN there (see the change-request table). The paragraph above describes the
+original documentation checkout.
+
 **NOT done:** parent-held handoff stage, evidence binding, route CAS. D1 fleet
 freshness stays refused. Local strict enrollment is not fleet eligibility,
 admission completion, successful routing handoff, or permission to release the
@@ -234,8 +239,8 @@ These are explicit evidence gaps, not invented REDs or mutation kills.
 |---|---|---|
 | CR-S4-1 | Profile commit `reader_inputs.rs::resolve` calls `resolve_profile(..., false)`; new `resolve_dd009` calls it with `true`. Existing `worker/readers.rs:269` still calls ordinary `reader_inputs::resolve`; none of the three patches changes that caller. | Trusted tenant opt-in and dispatch to strict resolution/generation before adapter/claim remain unwired. A helper test is not managed-path downgrade prevention. Decision 26 adopts the [trusted dispatch and authenticated enrollment design](dd009-s4-cr1-design.md), slices K1-K3; implementation waits for the specified authentic receipts and prerequisites. |
 | CR-S4-2 | Core `strict.rs::validate` is `pub(super) fn validate(&self, file: &Path)`. Profile `generate_dd009` returns `Err(enrollment_unproven())` even with a target; strict `files` also unconditionally returns that error after digest/prefix checks. The regression explicitly expects `reader_enrollment_unproven`. | **RESOLVED:** pure server-visible `validate_bytes` is shared with projected-file validation; file-wrapper parity and bounds are covered below. Trusted dispatch remains CR-S4-1; generation/resolution still refuse `reader_enrollment_unproven`. |
-| CR-S4-3 | This checkout's HEAD is base and five-path base comparison exits 0. No prerequisite code is present. | Parent must apply the exact pinned results under its code ownership, then rerun all required gates. Documentation-only ownership prevents this peer from repairing the integration substrate. |
-| CR-S4-4 | L expanded run is 9 passed/6 failed with generic pre-core config rejection; C's final CLI run contains only four tests. | Expanded core+profile+CLI startup suite has no integrated GREEN. Do not combine counts from separate trees into a success claim. |
+| CR-S4-3 | This checkout's HEAD is base and five-path base comparison exits 0. No prerequisite code is present. | Parent must apply the exact pinned results under its code ownership, then rerun all required gates. Documentation-only ownership prevents this peer from repairing the integration substrate. **RESOLVED (coordinator, 2026-12-05):** core `3e077b0c`, profile `6b9ab77f` and CLI `1179d6a6` are ancestors of HA `c75756db`, where VLite CI run 47544095147 passed all 42 check-runs. |
+| CR-S4-4 | L expanded run is 9 passed/6 failed with generic pre-core config rejection; C's final CLI run contains only four tests. | Expanded core+profile+CLI startup suite has no integrated GREEN. Do not combine counts from separate trees into a success claim. **RESOLVED (coordinator, 2026-12-05):** one integrated tree is GREEN. At HA `c75756db`, run 47544095147, `tests/server_reader_apply_cli.rs` passed 19/19 on docker, on every native leg (Ubuntu x64 and ARM and macOS, each on stable and 1.89.0), and across each toolchain's three Windows shards. That includes all six tests listed as failing above. |
 | CR-S4-5 | T9 asserts applied sequence 8/data `p8` after predecessor sequence 4; no same-sequence control or in-flight response exists in that added test. T1-T8 gaps are enumerated above. | **RESOLVED:** the follow-up below adds the missing local interleavings, same-sequence distinct-content control, and response barrier, with a named compiling one-line fault killed by every new test. Receipt authentication remains explicitly outside this local-reader boundary. |
 
 No out-of-ownership fixes were attempted.
