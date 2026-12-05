@@ -22,13 +22,14 @@ COPY benchmarks/ha_gateway_support.rs ./benchmarks/ha_gateway_support.rs
 COPY bindings/c ./bindings/c
 COPY crates ./crates
 COPY deploy/azure-container-apps/ha/meas006-collect.sh ./deploy/azure-container-apps/ha/meas006-collect.sh
+# The lib tests embed the DD-009 S8 C4 vectors with include_bytes! and the DD-009 decision 41 W6 golden request vectors
+# with include_str!. Both test-running stages need them: test, and build, whose VLITE_IMAGE_TESTS=1 default (used by
+# the S8 image build of the api target) runs cargo test.
+COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors
+COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt
 
 FROM source AS test
 ARG TARGETARCH
-# Only the tests need the DD-009 S8 C4 vectors, which lib tests embed with include_bytes!, and the DD-009 decision 41
-# W6 golden request vectors, which drv_request's tests embed with include_str!.
-COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-c4-vectors
-COPY docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt ./docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target/debug,sharing=locked \

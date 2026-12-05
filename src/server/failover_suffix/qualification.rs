@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 use crate::server::{
     ApiError,
     cloud_backup::{Cond, ObjectStore, StoreError, is_sha256, sha_hex},
+    image_quarantine::MeasurementProfile,
     tenant_provisioning::no_reader_sources::{C4Stage, VerifiedCampaignC4},
     writer_authority::image::capacity::CapacityFile,
 };
@@ -452,24 +453,31 @@ pub(in crate::server) trait LiveBindings {
 /// no serde, no `Clone` and no `Default`; only [`verify`] makes one.
 #[derive(Debug)]
 pub(in crate::server) struct VerifiedSuffixQualification {
-    measurement_profile: String,
+    measurement: MeasurementProfile,
 }
 
 impl VerifiedSuffixQualification {
     /// The successor's `measurement_profile_id`, from the capacity file G
     /// verified. Lane I binds it into E5's `IdentityContext`.
     pub(in crate::server) fn measurement_profile(&self) -> &str {
-        &self.measurement_profile
+        &self.measurement.measurement_profile_id
+    }
+
+    /// The measurement of the capacity file G verified
+    /// (`CapacityFile::measurement`): its `measurement_profile_id` and its
+    /// raw SHA-256 as `capacity_profile_digest`, exactly what an attempt
+    /// registers under. Lane I's expected startup context carries it
+    /// (`dd009-e7-scope.md`, section 16).
+    pub(in crate::server) fn measurement(&self) -> &MeasurementProfile {
+        &self.measurement
     }
 
     /// Test-only (CR-I8-3): a qualification for lane I's composition tests,
     /// as `VerifiedCampaignC4::for_test` is B's. Production constructs one
     /// only through [`verify`].
     #[cfg(test)]
-    pub(in crate::server) fn for_test(measurement_profile: &str) -> Self {
-        Self {
-            measurement_profile: measurement_profile.to_owned(),
-        }
+    pub(in crate::server) fn for_test(measurement: MeasurementProfile) -> Self {
+        Self { measurement }
     }
 }
 
@@ -693,7 +701,7 @@ pub(in crate::server) fn verify(
         ));
     }
     Ok(VerifiedSuffixQualification {
-        measurement_profile: capacity.measurement_profile_id,
+        measurement: capacity.measurement(),
     })
 }
 

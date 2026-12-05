@@ -10778,3 +10778,7 @@ fn dd009_e0_review_a3_a_journal_without_a_suffix_keeps_its_exact_bytes() {
     );
     assert!(serde_json::from_slice::<PreE0>(&suffixed).is_err());
 }
+
+/// DD-009 E7 item 9, ruling 1: the R1 hook's killing test at `update_journal_at`.
+#[path = "journal_r1_hook_tests.rs"]
+mod journal_r1_hook;

@@ -116,6 +116,29 @@ impl Refusal {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The step [`on_guard_checked_for_test`] armed on this thread.
+    static GUARD_CHECKED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `step` once, on this thread, in the next [`Guards::move_to`] after
+/// its final holder and transition check and before its write: a
+/// concurrent transition landing between the two, deterministically
+/// (DD-009 E7 item 9, ruling 1).
+#[cfg(test)]
+fn on_guard_checked_for_test(step: Option<Box<dyn FnMut()>>) {
+    GUARD_CHECKED.set(step);
+}
+
+#[cfg(test)]
+fn guard_checked_for_test() {
+    if let Some(mut step) = GUARD_CHECKED.take() {
+        step();
+    }
+}
+
 /// The guard object of one coordination prefix.
 pub(in crate::server) struct Guards {
     store: Arc<dyn ObjectStore>,
@@ -488,6 +511,8 @@ impl Guards {
                 ));
             }
         };
+        #[cfg(test)]
+        guard_checked_for_test();
         self.write(&next, cond)
     }
 }
@@ -1351,3 +1376,8 @@ pub(in crate::server) mod tests {
         }
     }
 }
+
+/// DD-009 E7 item 9, ruling 1: the R1 hook's killing test at `move_to`.
+#[cfg(test)]
+#[path = "guard_r1_hook_tests.rs"]
+mod guard_r1_hook;

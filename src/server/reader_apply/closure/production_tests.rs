@@ -1482,3 +1482,7 @@ fn one_grant_adopts_repeated_authorizations_and_restart_but_never_another_grant_
 /// DD-009 E7 item 9: the ledger's D2 interleavings on the real emulator.
 #[path = "production_azurite_tests.rs"]
 mod azurite;
+
+/// DD-009 E7 item 9, ruling 1: the R1 hook's killing test at `Backend::update`.
+#[path = "production_r1_hook_tests.rs"]
+mod ledger_r1_hook;
