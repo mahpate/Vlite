@@ -365,6 +365,97 @@ foreach ($clock in @({ [DateTime]::new(2026, 12, 3, 10, 6, 0, [DateTimeKind]::Lo
 }
 Assert ($f.Send.State.Urls.Count -eq 0 -and $f.Publisher.Store.Count -eq 0) 'no input refusal sends a request or retains anything'
 
+# The capacity probe's bare line (dd009-s8-readiness.md section 8): drv's own job prints one compact JSON line and no
+# marker. It is read in the same GET form, bound and deadline rule, and nothing is retained here: phase 2 keeps the
+# query's and the deciding response's bytes, since its evidence container is not ready yet.
+$script:ProbeJob = 'vha-s8-0123456789ab-drv'
+$script:ProbeExecution = "$script:ProbeJob-k3x9q2a"
+$script:ProbeReplica = "$script:ProbeExecution-7zq4m"
+$script:ProbeLine = '{"schema":"vlite.writer-image-measurement/1","platform":{"os":"linux","architecture":"x86_64","filesystem":"ext4","binary_sha256":"' +
+    ('b7' * 32) + '"},"volume":{"measured":"parent","total_bytes":21474836480,"available_bytes":19327352832,"total_inodes":1310720,"available_inodes":1300000}}'
+$script:ProbeQuery = "ContainerAppConsoleLogs | where _ResourceId =~ '$script:EnvironmentLiteral' | where JobName == 'vha-s8-0123456789ab-drv'" +
+    " | where ContainerGroupName startswith_cs 'vha-s8-0123456789ab-drv-k3x9q2a-'" +
+    ' | project TimeGenerated, JobName, ContainerGroupName, Log, _ResourceId, IngestedTime = ingestion_time() | order by TimeGenerated asc, ContainerGroupName asc, Log asc'
+$script:ProbeUrl = "https://api.loganalytics.io/v1/workspaces/$script:Workspace/query?query=" +
+    [Uri]::EscapeDataString($script:ProbeQuery).Replace("'", '%27').Replace('(', '%28').Replace(')', '%29') +
+    '&timespan=2026-12-03T09%3A55%3A00Z%2F2026-12-03T10%3A06%3A30Z'
+function New-ProbeRow([string]$Line, [string]$Replica = $script:ProbeReplica, [string]$Job = $script:ProbeJob) { return (New-Row $Line $Replica $Job) }
+function Read-Probe($Fixture) { return (Read-VLiteS8StepLine $Fixture.Channel $script:ProbeJob $script:ProbeExecution $script:NotBefore) }
+function Assert-ProbeRefuses($Responses, [string]$Rule, [string]$Case) {
+    # A refusal is decided by the first response: no second GET, no wait.
+    $fixture = New-Fixture $Responses
+    Refuses { Read-Probe $fixture } $Rule
+    Assert ($fixture.Send.State.Urls.Count -eq 1 -and $fixture.Sleep.State.Seconds.Count -eq 0) "$Case refuses on its first response"
+}
+Assert ((Get-VLiteS8LogLineQuery $script:ProbeJob $script:ProbeExecution) -ceq $script:ProbeQuery) 'the probe''s query text is pinned: the execution''s rows with no marker filter'
+Assert ((Get-VLiteS8LogQuery $script:ProbeJob $script:ProbeExecution @($script:StageMarker)).StartsWith($script:ProbeQuery.Substring(0, $script:ProbeQuery.IndexOf(' | project')), [StringComparison]::Ordinal)) 'the marker and line queries share the execution''s scope'
+Assert ((Assert-VLiteS8LogUrl $script:ProbeUrl).AbsoluteUri -ceq $script:ProbeUrl) 'the live sender gate admits the probe''s URL unchanged'
+# Found on the first GET: an empty Log is no line, and the record keeps the query's and the response's exact bytes.
+$f = New-Fixture @((New-Response @((New-ProbeRow ''), (New-ProbeRow $script:ProbeLine))))
+$line = Read-Probe $f
+Assert ($line.status -ceq 'Found' -and $line.line -ceq $script:ProbeLine -and $line.attempts -eq 1 -and $f.Send.State.Urls.Count -eq 1 -and
+    $f.Send.State.Urls[0] -ceq $script:ProbeUrl -and $f.Sleep.State.Seconds.Count -eq 0) 'the probe line is not found on its first GET, the pinned URL'
+Assert ((Test-Same $line.query (New-Bytes $script:ProbeQuery)) -and (Test-Same $line.response $f.Send.State.Responses[0].Body) -and
+    $line.responseSha256 -ceq (Get-VLiteS8Sha256 $f.Send.State.Responses[0].Body) -and $line.delaySeconds -eq 240 -and
+    $f.Publisher.Store.Count -eq 0) 'the probe read does not keep the query''s and the deciding response''s exact bytes, or retained something'
+Assert ((Get-VLiteS8SortedKeys $line) -ceq 'attempts,delaySeconds,line,query,response,responseSha256,status') 'the probe read record does not have exactly its fields'
+# Found after two GETs without it (ingestion delay), 15 s apart, each window ending at its own poll.
+$f = New-Fixture @((New-Response @()), (New-Response @((New-ProbeRow ''))), (New-Response @((New-ProbeRow $script:ProbeLine))))
+$line = Read-Probe $f
+Assert ($line.status -ceq 'Found' -and $line.attempts -eq 3 -and (@($f.Sleep.State.Seconds) -join ',') -ceq '15,15' -and $f.Clock.State.Calls -eq 3 -and
+    $f.Send.State.Urls[2] -ceq $script:ProbeUrl.Replace('10%3A06%3A30Z', '10%3A07%3A00Z') -and (Test-Same $line.response $f.Send.State.Responses[2].Body)) 'the probe line is not found on its third GET'
+# Pending after exactly the bound: 60 GETs, 59 waits, no line, and the last response kept.
+$last = New-Response @((New-ProbeRow ''))
+$f = New-Fixture (@(1..59 | ForEach-Object { New-Response @() }) + @($last))
+$line = Read-Probe $f
+Assert ($line.status -ceq 'Pending' -and $null -eq $line.line -and $line.attempts -eq 60 -and $f.Send.State.Urls.Count -eq 60 -and
+    $f.Sleep.State.Seconds.Count -eq 59 -and @($f.Sleep.State.Seconds | Where-Object { $_ -ne 15 }).Count -eq 0 -and
+    (Test-Same $line.response $last.Body) -and $null -eq $line.delaySeconds) 'the probe read is not Pending after exactly 60 GETs and 59 waits, keeping the last response'
+# A body past its deadline is no answer: the read polls on, and with every body late it is Pending with no response.
+$f = New-Fixture @((New-Response -Throw $script:VLiteS8BodyDeadlineError), (New-Response @((New-ProbeRow $script:ProbeLine))))
+$line = Read-Probe $f
+Assert ($line.status -ceq 'Found' -and $line.attempts -eq 2 -and (@($f.Sleep.State.Seconds) -join ',') -ceq '15') 'a late first body did not poll on to the probe line'
+$f = New-Fixture @((New-Response -Throw $script:VLiteS8BodyDeadlineError))
+$line = Read-Probe $f
+Assert ($line.status -ceq 'Pending' -and $line.attempts -eq 60 -and $null -eq $line.response -and $null -eq $line.responseSha256) 'every late body did not end Pending with no response'
+$f = New-Fixture @((New-Response -Throw 'fixture: no response'))
+Assert ((Get-Message { Read-Probe $f }) -ceq 'fixture: no response' -and $f.Send.State.Urls.Count -eq 1) 'a transport failure other than the body deadline did not stop the probe read'
+# Refusals, each decided by the first response: a second non-empty line, whatever it says, a line that is not printable
+# ASCII within MAX_LINE, a row of another job, execution or environment, a status other than 200, a malformed body.
+Assert-ProbeRefuses @((New-Response @((New-ProbeRow $script:ProbeLine), (New-ProbeRow $script:ProbeLine)))) 'line-count' 'the probe line twice'
+Assert-ProbeRefuses @((New-Response @((New-ProbeRow $script:ProbeLine), (New-ProbeRow ' ')))) 'line-count' 'a blank-looking second line'
+Assert-ProbeRefuses @((New-Response @((New-ProbeRow '{"error":"writer_image_root_unverified: x"}'), (New-ProbeRow $script:ProbeLine)))) 'line-count' 'an error line beside the manifest'
+$longProbe = '{' + ('x' * 16382) + '}'
+Assert ($longProbe.Length -eq 16384 -and (Read-Probe (New-Fixture @((New-Response @((New-ProbeRow $longProbe)))))).line -ceq $longProbe) 'a 16384-character probe line is not accepted'
+Assert-ProbeRefuses @((New-Response @((New-ProbeRow ($longProbe + 'x'))))) 'line' 'a 16385-character probe line'
+foreach ($bad in @("{`"a`":`"$([char]1)`"}", "{`"a`":`"$([char]0x7F)`"}", "{`"a`":`"$([char]0xE9)`"}", "{`"a`":1}`t")) {
+    Assert-ProbeRefuses @((New-Response @((New-ProbeRow $bad)))) 'line' 'a probe line that is not printable ASCII'
+}
+Assert-ProbeRefuses @((New-Response @((New-ProbeRow $script:ProbeLine $script:ProbeReplica "$script:ProbeJob-seed")))) 'foreign' 'a step job''s line'
+foreach ($otherReplica in @("$($script:ProbeExecution)x-7zq4m", "$script:ProbeJob-zzzzzzz-7zq4m", "$script:ProbeExecution-", $script:ProbeExecution)) {
+    Assert-ProbeRefuses @((New-Response @((New-ProbeRow $script:ProbeLine $otherReplica)))) 'foreign' "probe replica $otherReplica of another execution"
+}
+Assert-ProbeRefuses @((New-Response @((New-Row $script:ProbeLine $script:ProbeReplica $script:ProbeJob -Environment '/subscriptions/x/resourcegroups/y/providers/microsoft.app/managedenvironments/z')))) 'foreign' 'another environment''s row'
+Assert-ProbeRefuses @((New-Response -Status 403 -Body $tokenBody)) 'http 403' 'an HTTP 403'
+Assert-ProbeRefuses @((New-Response -Body (New-Bytes '{"tables":[]}'))) 'response' 'a malformed response'
+# Every input refuses before any request.
+$f = New-Fixture @((New-Response @((New-ProbeRow $script:ProbeLine))))
+foreach ($badJob in @('Vha-s8-0123456789ab-drv', 'vha_s8', '', $null, 5)) {
+    Refuses { Get-VLiteS8LogLineQuery $badJob "$badJob-abc1234" } 'job'
+    Refuses { Read-VLiteS8StepLine $f.Channel $badJob "$badJob-abc1234" $script:NotBefore } 'job'
+}
+foreach ($badExecution in @("$script:StageJob-abc1234", "$script:ProbeJob-ABC1234", "$script:ProbeJob-", $script:ProbeJob, "$script:ProbeJob-abc'1", $null)) {
+    Refuses { Get-VLiteS8LogLineQuery $script:ProbeJob $badExecution } 'execution'
+    Refuses { Read-VLiteS8StepLine $f.Channel $script:ProbeJob $badExecution $script:NotBefore } 'execution'
+}
+foreach ($badNotBefore in @([DateTime]::new(2026, 12, 3, 10, 0, 0, [DateTimeKind]::Local), '2026-12-03T10:00:00Z', $null)) {
+    Refuses { Read-VLiteS8StepLine $f.Channel $script:ProbeJob $script:ProbeExecution $badNotBefore } 'not-before'
+}
+$channel = New-VLiteS8LogChannel $script:Workspace $f.Send.Send $f.Clock.Clock $f.Sleep.Sleep
+$channel.Attempts = 59
+Refuses { Read-VLiteS8StepLine $channel $script:ProbeJob $script:ProbeExecution $script:NotBefore } 'channel'
+Assert ($f.Send.State.Urls.Count -eq 0) 'a probe input refusal sent a request'
+
 # The live sender is GET-only and refuses every other URL before any token use.
 Assert (((Get-VLiteS8LogTokenArguments) -join ' ') -ceq "account get-access-token --subscription $script:VLiteS8Subscription --resource https://api.loganalytics.io --query accessToken --output tsv --only-show-errors") 'the token is for the query API on the S8 subscription'
 $runner = @{ Calls = [Collections.Generic.List[string]]::new() }
@@ -903,7 +994,20 @@ if ($Mutants) {
         @('L37', 's8-log-channel.ps1', 'catch { if ($_.Exception.Message -cne $script:VLiteS8BodyDeadlineError) { throw }; $late = $true }', 'catch { throw }'),
         @('L38', 's8-log-channel.ps1', '$responseRef = $null', '$responseRef = New-VLiteS8C4Artifact ([byte[]]::new(0)) ''application/json'' $Retention'),
         @('P14', 's8-log-channel.ps1', '$body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized''', 'try { $body = & $limits.ReadBody $response $limits.MaxBytes $limits.BodyDeadline ''s8_log_refused: oversized'' } catch { throw ''s8_log_refused: deadline'' }'),
-        @('P15', 's8-log-channel.ps1', '} catch { throw $script:VLiteS8LogAccessRefusal }', '} catch { if ($_.Exception.Message -ceq $script:VLiteS8BodyDeadlineError) { continue }; throw $script:VLiteS8LogAccessRefusal }')
+        @('P15', 's8-log-channel.ps1', '} catch { throw $script:VLiteS8LogAccessRefusal }', '} catch { if ($_.Exception.Message -ceq $script:VLiteS8BodyDeadlineError) { continue }; throw $script:VLiteS8LogAccessRefusal }'),
+        # The capacity probe's bare line (Read-VLiteS8StepLine, section 8): an empty Log counted as a line, a second
+        # line, an overlong or unprintable line or a foreign row admitted, the bound changed, a late body ending the
+        # read, the first response kept instead of the deciding one, the read going on after its line, a marker filter.
+        @('L39', 's8-log-channel.ps1', 'if ($text.Length -eq 0) { continue }', ''),
+        @('L40', 's8-log-channel.ps1', 'if ($null -ne $one) { throw ''s8_log_refused: line-count'' }', ''),
+        @('L41', 's8-log-channel.ps1', '$text.Length -gt $script:VLiteS8LogMaxLine -or ', ''),
+        @('L42', 's8-log-channel.ps1', '$text -cnotmatch ''\A[\x20-\x7e]+\z''', '$false'),
+        @('L43', 's8-log-channel.ps1', '$poll -le $script:VLiteS8LogAttempts;', '$poll -lt $script:VLiteS8LogAttempts;'),
+        @('L44', 's8-log-channel.ps1', 'if ($noAnswer) { continue }', 'if ($noAnswer) { break }'),
+        @('L45', 's8-log-channel.ps1', '$decided = [byte[]]$answer.Body.Clone()', 'if ($null -eq $decided) { $decided = [byte[]]$answer.Body.Clone() }'),
+        @('L46', 's8-log-channel.ps1', 'Assert-VLiteS8LogRow $entry $JobName $prefix', '$null = $entry'),
+        @('L47', 's8-log-channel.ps1', 'if ($null -ne $one) { break }', ''),
+        @('L48', 's8-log-channel.ps1', 'Get-VLiteS8LogExecutionQuery $JobName $ExecutionName '''')', 'Get-VLiteS8LogExecutionQuery $JobName $ExecutionName " | where Log startswith_cs ''{''")')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-log-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "L01,L02" arrives as one string.

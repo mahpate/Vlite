@@ -248,9 +248,11 @@ try {
             '/run/vlite/trust.json', '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
             '--archive-policy-file', '/run/vlite/archive-policy.json')
         $arguments = switch ($Role) {
-            'w0' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images') + $writer }
+            'w0' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images', '--writer-image-capacity-file',
+                '/run/vlite/writer-image-capacity.json') + $writer }
             'gw' { @('gateway', '--config', '/run/vlite/gateway.json') }
-            'drv' { @('authority', 'show', '--target-file', '/run/vlite/archive-target.json') }
+            # F2d ruling 1 (section 8): drv's own template is the capacity probe on w0's root.
+            'drv' { @('writer-image-probe', '--writer-image-root', '/data/writer-images') }
         }
         $container = @{ name = 'vlite'; image = $imageReference; command = @('/usr/local/bin/vlite-server'); args = $arguments
             env = @(@{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $Role }); resources = @{ cpu = 0.5; memory = '1Gi' }
@@ -281,7 +283,8 @@ try {
     $helpText = "usage: vlite-server [<db>] [--serve-mode writer|reader] [--gateway-trust-file <json>] [--reader-apply-file <json>]`n" +
         'Writer authority: --authority-target-file <json> [--authority-shared-key-file <path>] (explicit files only); ' +
         '[--archive-policy-file <json>] (enabled backup and archive policy); ' +
-        "[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)`n"
+        "[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] " +
+        "(disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)`n"
     # Decision 35(h) ruling 3: drv projects this policy too, for seed-publish, which admits it only with
     # documents.archive-target's own target (backup_policy::check_writer_target).
     $policy = @{ target = @{ account = "vhas8$runId"; container = 's8-data'; coordination_container = 's8-authority'
@@ -317,7 +320,7 @@ try {
         collector = @{ name = 'fixture'; version = '1'; path = 'record.txt'; sha256 = $hash }
         protocolVersion = 'p/1'
         flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file', '--reader-apply-file',
-            '--writer-profile', '--writer-image-root')
+            '--writer-profile', '--writer-image-root', '--writer-image-capacity-file')
         slices = @{}; configurations = @{}; bodies = @{}
         identity = @{ deploymentId = 'deployment-1'; tenantId = 'fedcba9876543210fedcba9876543210'; incarnationId = 'incarnation-1'
             installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; writerProfile = 'disposable-v1' }
@@ -347,9 +350,17 @@ try {
             record = @{ path = 'record.txt'; sha256 = $hash } })
             failingFirst = @{ path = 'record.txt'; sha256 = $hash } }
     }
-    foreach ($name in 'lifecycleFault', 'capacity') {
+    foreach ($name in 'lifecycleFault') {
         $manifest.configurations[$name] = @{ path = 'record.txt'; sha256 = $hash }
     }
+    # Section 8: configurations.capacity is the approved capacity record (vlite.s8-capacity-record/1), bound by its
+    # approved SHA-256: a budget for 0.5 vCPU writers under a measurement profile no fixture or product test uses.
+    $capacityRecord = [ordered]@{ schema = 'vlite.s8-capacity-record/1'; measurement_profile_id = 'vlite-s8-qual-0p5cpu.1'
+        budget_bytes = 1073741824; overhead_bytes = 4194304; free_reserve_bytes = 134217728; largest_spool_bytes = 83886080
+        restore_envelope = [ordered]@{ max_database_bytes = 67108864; max_bundle_bytes = 16777216; max_replay_segment_bytes = 8388608
+            max_restored_bytes = 100663296; additional_peak_bytes = 268435456; additional_peak_inodes = 64 } }
+    $capacityRecordText = ConvertTo-Json -InputObject $capacityRecord -Depth 5 -Compress
+    $manifest.configurations.capacity = Write-Record 'capacity-record.json' $capacityRecordText
     $manifest.configurations.budget = Write-JsonRecord 'archive-policy.json' $policy
     $manifest.configurations.localImageHelp = Write-Record 'help.txt' $helpText
     # Decision 25: the documents projected as secrets (templates.ps1 shapes) and the keygen tool.
@@ -525,8 +536,12 @@ try {
         # G2: the S2 flags and the frozen help line.
         @('missing --writer-profile', { param($m) $m.flags = @($m.flags | Where-Object { $_ -cne '--writer-profile' }) }, 'missing runtime flag: --writer-profile'),
         @('missing --writer-image-root', { param($m) $m.flags = @($m.flags | Where-Object { $_ -cne '--writer-image-root' }) }, 'missing runtime flag: --writer-image-root'),
+        # Section 8 (C2d): the capacity file's flag is a frozen S2 flag, and the help line names it.
+        @('missing --writer-image-capacity-file', { param($m) $m.flags = @($m.flags | Where-Object { $_ -cne '--writer-image-capacity-file' }) }, 'missing runtime flag: --writer-image-capacity-file\z'),
         @('only the old flag set', { param($m) $m.flags = @('--serve-mode') }, 'missing runtime flag'),
-        @('help without the frozen line', { param($m) $m.configurations.localImageHelp = Write-Record (New-Name 'help') ($helpText.Replace('(disposable-v1 only)', '(disposable only)')) }, 'frozen S2 help line'),
+        @('help without the frozen line', { param($m) $m.configurations.localImageHelp = Write-Record (New-Name 'help') ($helpText.Replace('[--writer-image-capacity-file <json>] ', '')) }, 'frozen S2 help line'),
+        @('help of the interface before C2d', { param($m) $m.configurations.localImageHelp = Write-Record (New-Name 'help') ("usage: vlite-server [<db>]`n" +
+            "[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)`n") }, '\Aimage help lacks the frozen S2 help line'),
         @('flag absent from the help', { param($m) $m.flags += '--writer-budget' }, 'runtime flag absent from image help: --writer-budget'),
         # G3 and decision 20(h): the profile comes from the authority marker.
         @('legacy writer profile', { param($m) $m.identity.writerProfile = 'legacy' }, 'writerProfile must be disposable-v1'),
@@ -747,13 +762,51 @@ try {
         @('second container', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers += @{ name = 'sidecar'; image = $imageReference } } }, 'single vlite container'),
         @('body in another region', { param($m) Set-Body $m 'w0' { param($b) $b.location = 'eastus' } }, 'location'),
         @('body for another app name', { param($m) Set-Body $m 'w0' { param($b) $b.name = 'vlite-ha-test-20261126' } }, 'planned resource'),
-        @('body with an unknown field', { param($m) Set-Body $m 'w0' { param($b) $b.kind = 'workflowapp' } }, 'unsupported field')
+        @('body with an unknown field', { param($m) Set-Body $m 'w0' { param($b) $b.kind = 'workflowapp' } }, 'unsupported field'),
+        # Section 8: w0's root is a direct child of /data, whose volume drv's probe measures as the root's parent, and its
+        # args name the capacity file phase 2 generates, once, at its projected path.
+        @('w0 root nested under /data', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[3] = '/data/writer-images/x' } }, '\Abodies\.w0 must run --writer-profile disposable-v1 with --writer-image-root a direct child of /data \(ruling A: no legacy writer runs on a marked record; section 8: drv''s probe measures that root''s parent, the /data volume\)\z'),
+        @('w0 root /data/..', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[3] = '/data/..' } }, 'bodies\.w0 must run --writer-profile disposable-v1 with --writer-image-root a direct child of /data'),
+        @('w0 root given twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--writer-image-root', '/data/writer-images') } }, 'bodies\.w0 must run --writer-profile disposable-v1 with --writer-image-root a direct child of /data'),
+        @('w0 without its capacity file', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @($a[0..3]) + @($a[6..($a.Count - 1)]) } }, '\Abodies\.w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity\.json once: the measured capacity file phase 2 generates \(section 8\)\z'),
+        @('w0 capacity file elsewhere', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[5] = '/data/writer-image-capacity.json' } }, 'bodies\.w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity\.json once'),
+        @('w0 capacity file given twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json') } }, 'bodies\.w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity\.json once'),
+        @('w0 data volume mounted elsewhere', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts[1].mountPath = '/var/lib/vlite' } }, '\Abodies\.w0 must mount one vlite-data EmptyDir at /data and nothing else at or under it: the writers'' volume spec, which drv''s probe measures \(section 8\)\z'),
+        @('w0 data volume under another name', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].name = 'vlite-scratch'; $b.properties.template.containers[0].volumeMounts[1].volumeName = 'vlite-scratch' } }, 'bodies\.w0 must mount one vlite-data EmptyDir at /data'),
+        @('w0 with a second volume under /data', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes += @{ name = 'vlite-cache'; storageType = 'EmptyDir' }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-cache'; mountPath = '/data/cache' } } }, 'bodies\.w0 must mount one vlite-data EmptyDir at /data and nothing else at or under it'),
+        @('gateway with the capacity file', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args += @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json') } }, '\Abodies\.gw must not pass --writer-image-capacity-file: only w0 reads the capacity file \(section 8\)\z'),
+        # F2d ruling 1: drv's own template is exactly the capacity probe on w0's root, with w0's data volume, mount and resources.
+        @('driver job running another verb', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args = @('authority', 'show', '--target-file', '/run/vlite/archive-target.json') } }, '\Abodies\.drv args must be exactly the capacity probe, writer-image-probe --writer-image-root with w0''s root \(F2d ruling 1\)\z'),
+        @('probe on another root', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args[2] = '/data/other-images' } }, 'bodies\.drv args must be exactly the capacity probe'),
+        @('probe with an extra argument', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args += @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json') } }, 'bodies\.drv args must be exactly the capacity probe'),
+        @('probe without its root', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args = @('writer-image-probe') } }, 'bodies\.drv args must be exactly the capacity probe'),
+        @('probe volume mounted elsewhere', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].volumeMounts[1].mountPath = '/scratch' } }, '\Abodies\.drv must mount one vlite-data EmptyDir at /data and nothing else at or under it'),
+        @('probe volume other than w0''s', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.volumes[1].mountOptions = 'uid=1000' } }, '\Abodies\.drv vlite-data volume and mount must equal w0''s \(F2d ruling 1\)\z'),
+        @('probe mount other than w0''s', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].volumeMounts[1].subPath = 'probe' } }, '\Abodies\.drv vlite-data volume and mount must equal w0''s \(F2d ruling 1\)\z'),
+        @('probe on fewer vCPUs', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].resources = @{ cpu = 0.25; memory = '0.5Gi' } } }, '\Abodies\.drv resources must equal w0''s: ACA sizes a replica''s ephemeral storage by its vCPUs \(F2d ruling 1\)\z'),
+        @('probe with more memory', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].resources.memory = '2Gi' } }, 'bodies\.drv resources must equal w0''s'),
+        # Section 8 (decision 24(d)): configurations.capacity is the approved capacity record, never a fixture or a
+        # product test profile, and every bound the generator checks holds.
+        @('capacity record that is no record', { param($m) $m.configurations.capacity = @{ path = 'record.txt'; sha256 = $hash } }, '\Aconfigurations\.capacity must be the approved capacity record \(vlite\.s8-capacity-record/1, section 8\): s8_capacity_refused: '),
+        @('capacity record of the S7 fixture profile', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('vlite-s8-qual-0p5cpu.1', 's7-harness-fixture-v1') }, '\Aconfigurations\.capacity must be the approved capacity record \(vlite\.s8-capacity-record/1, section 8\): s8_capacity_refused: measurement_profile_id fixture\z'),
+        @('capacity record of a product test profile', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('vlite-s8-qual-0p5cpu.1', 'measured-profile') }, 's8_capacity_refused: measurement_profile_id product test\z'),
+        @('capacity record below the restore permit', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('"additional_peak_bytes":268435456', '"additional_peak_bytes":234881023') }, 's8_capacity_refused: additional_peak_bytes floor\z'),
+        @('capacity record with an extra field', { param($m) $m.configurations.capacity = Write-Record (New-Name 'capacity') $capacityRecordText.Replace('{"schema"', '{"approved_by":"x","schema"') }, 's8_capacity_refused: object fields\z'),
+        @('capacity record changed after hashing', { param($m) $m.configurations.capacity = @{ path = $m.configurations.capacity.path; sha256 = ('e' * 64) } }, 'configurations\.capacity hash mismatch')
     )) {
         $copy = Copy-Doc $manifest
         & $mutation[1] $copy | Out-Null
         $result = Test-VLiteS8Inputs $copy $scratch $local
         Assert (-not $result.Valid) "Manifest mutation admitted: $($mutation[0])"
         Assert (($result.Reasons -join '; ') -match $mutation[2]) "$($mutation[0]) refused for the wrong reason: $($result.Reasons -join '; ')"
+    }
+    # Section 8 (C2d): the frozen help line and the required flags are the candidate's own, so they can't drift from what
+    # the image prints: vlite-server.rs's USAGE carries the line, and its SERVER_FLAGS lists each flag.
+    $serverSource = [IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'src/bin/vlite-server.rs'))
+    $serverFlags = [regex]::Match($serverSource, '(?s)const SERVER_FLAGS: &\[&str\] = &\[(.*?)\];')
+    Assert ($serverSource.Contains($script:VLiteS8HelpLine) -and $serverFlags.Success) 'The frozen help line is not vlite-server.rs''s USAGE line'
+    foreach ($flag in $script:VLiteS8Flags) {
+        Assert ($serverFlags.Groups[1].Value.Contains('"' + $flag + '"')) "vlite-server.rs's SERVER_FLAGS lacks the frozen flag $flag"
     }
     # h-wiring D4: an approval binds the producer policy document's exact bytes at its landed commit. The owner lands
     # the document later, so the suite points the pinned path at a committed fixture for the positive cases.
@@ -1873,8 +1926,17 @@ try {
 
     # Secret values: exactly each role's set; client_id is the role identity's, added to its targets.
     $clientW0 = New-VLiteS8FakeArmGuid 'client|values-w0'
+    # Section 8: w0's capacity file exists only once phase 2 generated it from drv's probe; until then w0 has no values.
+    Refuses { Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0 } ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityFileMissing) + '\z')
+    $d3CapacityText = '{"schema":"vlite.writer-image-capacity/1","fixture":"d3"}' + "`n"
+    foreach ($blank in @('', $null, 7)) {
+        $material.writerImageCapacity = $blank
+        Refuses { Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0 } ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityFileMissing) + '\z')
+    }
+    $material.writerImageCapacity = $d3CapacityText
     $values = Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0
     Assert ((@($values.Keys) -join ',') -ceq ($script:VLiteS8SecretNames.w0 -join ',')) 'w0 values are not its secret set'
+    Assert ($values['writer-image-capacity-g1'] -ceq $d3CapacityText) 'w0''s capacity value is not the generated file''s exact text'
     Assert ($values['verify-g1'] -ceq $material.bundle -and $values['archive-policy-g1'] -ceq $d2Plan.documents['archive-policy'].text -and
         $values['backend-trust-g1'] -ceq $d2Plan.documents['backend-trust'].text) 'w0 values are not the bundle and the hashed documents'
     Assert ($values['archive-policy-g1'] -ceq [IO.File]::ReadAllText((Resolve-VLiteS8EvidencePath $scratch $manifest.configurations.budget.path))) 'The archive policy value is not the exact hashed record'
@@ -1890,13 +1952,16 @@ try {
     # Decision 35(h) ruling 3: the closed sets are decision 25 ruling 1's, with exactly archive-policy-g1 added to drv's,
     # because its seed step's seed-publish requires --archive-policy-file. Its bytes are w0's: the one hashed
     # configurations.budget record, which carries no credential field (Assert-VLiteS8ArchivePolicy). Decision 41 ruling 1:
-    # drv's grows by evidence-target-g1, which every drv step after the checkpoint reads its request with.
+    # drv's grows by evidence-target-g1, which every drv step after the checkpoint reads its request with. Section 8: w0's
+    # grows by writer-image-capacity-g1, its measured capacity file, as templates.ps1's generation-1 writer projects it.
     Assert (($script:VLiteS8SecretNames.drv -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1,evidence-target-g1' -and
-        ($script:VLiteS8SecretNames.w0 -join ',') -ceq 'archive-policy-g1,archive-target-g1,backend-trust-g1,control-target-g1,verify-g1' -and
+        ($script:VLiteS8SecretNames.w0 -join ',') -ceq 'archive-policy-g1,archive-target-g1,backend-trust-g1,control-target-g1,verify-g1,writer-image-capacity-g1' -and
         ($script:VLiteS8SecretNames.gw -join ',') -ceq 'control-target-g1,gateway-config-g1,gw-seed-g1,verify-g1' -and
-        $script:VLiteS8SecretFiles['evidence-target-g1'] -ceq 'evidence-target.json') ('The closed secret sets are not decision 25 ' +
+        $script:VLiteS8SecretFiles['evidence-target-g1'] -ceq 'evidence-target.json' -and
+        $script:VLiteS8SecretFiles['writer-image-capacity-g1'] -ceq 'writer-image-capacity.json') ('The closed secret sets are not decision 25 ' +
         'ruling 1''s with exactly archive-policy-g1 (decision 35(h) ruling 3: seed-publish requires --archive-policy-file) and ' +
-        'evidence-target-g1, projected as evidence-target.json (decision 41 ruling 1), added to drv''s')
+        'evidence-target-g1, projected as evidence-target.json (decision 41 ruling 1), added to drv''s, and writer-image-capacity-g1, ' +
+        'projected as writer-image-capacity.json (section 8), added to w0''s')
     $drvValues = Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0
     Assert ((@($drvValues.Keys) -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1,evidence-target-g1') 'drv values differ'
     Assert ($drvValues['archive-policy-g1'] -ceq $values['archive-policy-g1'] -and
@@ -2018,10 +2083,13 @@ try {
         @(@('w2'), $d3Material, 'app roles are w0, gw and drv'),
         @(@('w0', 'w0'), $d3Material, 'each at most once'),
         @(@('w0'), $otherMaterial, "this run's in-memory keygen material"),
-        @(@('w0'), $null, "this run's in-memory keygen material")
+        @(@('w0'), $null, "this run's in-memory keygen material"),
+        # Section 8 (F2d ruling 3): w0 is never created before phase 2 generated its capacity file.
+        @(@('w0'), $d3Material, ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityFileMissing) + '\z'))
     )) {
         Refuses { Invoke-VLiteS8ProvisionApps $d2Plan $d3.Ledger $case[0] $case[1] $d3.Transport $d3.Persist } $case[2]
     }
+    $d3Material.writerImageCapacity = $d3CapacityText
     $listless = [ordered]@{}
     foreach ($key in @($d3Material.Keys)) { $listless[$key] = $d3Material[$key] }
     $listless.used = @()
@@ -2095,7 +2163,7 @@ try {
     $expectedEvidence = [ordered]@{ schema = 'vlite.s8-secret-injection/1'; runId = $runId
         generator = [ordered]@{ harness = 'vlite-s8-secrets/1'; tool = 'vlite-server gateway-keygen'; toolSha256 = $manifest.tools.vliteServer.sha256 }
         kid = 's8-kid'; generation = 1; verifyBundleSha256 = (Get-VLiteS8Sha256 $utf8.GetBytes($script:D3Bundle))
-        apps = [ordered]@{ w0 = [ordered]@{ count = 5; names = $script:VLiteS8SecretNames.w0 }
+        apps = [ordered]@{ w0 = [ordered]@{ count = 6; names = $script:VLiteS8SecretNames.w0 }
             drv = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.drv }; gw = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.gw } } }
     Assert ((ConvertTo-VLiteS8Canonical $evidence) -ceq (ConvertTo-VLiteS8Canonical $expectedEvidence)) "Injection evidence differs: $(ConvertTo-VLiteS8Canonical $evidence)"
     # The seed exists only in memory and the gw PUT: not in the ledger, its file, the evidence,
@@ -2125,6 +2193,7 @@ try {
     $d3Fault = New-D2Run 'd3-fault'
     Invoke-VLiteS8Provision $d2Plan $d3Fault.Ledger $d3Fault.Transport $d3Fault.Persist
     $faultMaterial = Invoke-D3Keygen
+    $faultMaterial.writerImageCapacity = $d3CapacityText
     $d3Fault.Arm.Faults.Add(@{ method = 'PUT'; path = "$($appId.gw)?*"; status = 500; times = 1
         body = (ConvertTo-Json -Compress -InputObject @{ error = @{ code = 'InternalServerError'; message = "rejected secret $d3Seed" } }) })
     $faultMessage = ''
@@ -3103,9 +3172,16 @@ try {
         (New-HwObjectLine 'vlite.dd009-seed-intent/1' 'seed-intent.json' '{"fixture":"seed-intent"}'),
         (New-HwObjectLine 'vlite.dd009-seed-receipt/1' 'seed-receipt.json' '{"fixture":"seed-receipt"}'))
     $hwReadyName = 'objects/' + ('0' * 64)
+    # Section 8: drv's capacity probe prints one compact measurement line on success (C2a), on phase 1's binary and
+    # platform, of an ext4 EmptyDir whose statvfs is the node's disk (S2's live measurement); its replica's row is the
+    # one line the probe's query reads. The writer rows the budget is measured over come through the CapacityRows seam,
+    # since the scenario table declares none yet (the default refuses: the blocker case below).
+    $hwMeasurement = '{"schema":"vlite.writer-image-measurement/1","platform":{"os":"linux","architecture":"x86_64","filesystem":"ext4","binary_sha256":"' +
+        ('b7' * 32) + '"},"volume":{"measured":"parent","total_bytes":21474836480,"available_bytes":17179869184,"total_inodes":1310720,"available_inodes":1200000}}'
+    $hwCapacityRows = { @([ordered]@{ id = 'S8-03'; apps = @('w0', 'drv'); retainedSpools = 1; snapshots = 2; checkpoints = 4; failedAppends = 0 }) }
     function New-HwWorld($Arm) {
         $state = @{ Arm = $Arm; LogUrls = [Collections.Generic.List[string]]::new(); LogAt = [Collections.Generic.List[int]]::new(); LogStatus = 200
-            BindingLines = $hwBindingLines; Evidence = [Collections.Generic.List[string]]::new(); EvidenceAt = [Collections.Generic.List[int]]::new()
+            BindingLines = $hwBindingLines; ProbeLines = @($hwMeasurement); Evidence = [Collections.Generic.List[string]]::new(); EvidenceAt = [Collections.Generic.List[int]]::new()
             Blobs = [Collections.Hashtable]::new([StringComparer]::Ordinal); Gets = [Collections.Hashtable]::new([StringComparer]::Ordinal); Serial = 0
             Ready = [Collections.Generic.Queue[object]]::new(); Tamper = $null
             Sleeps = [Collections.Generic.List[object]]::new(); SleepAt = [Collections.Generic.List[int]]::new(); Offset = 0 }
@@ -3113,6 +3189,7 @@ try {
         $access = $hwAccessUrl
         $environment = $environmentId.ToLowerInvariant()
         $readyName = $hwReadyName
+        $probeJob = "vha-s8-$runId-drv"
         $columns = '[{"name":"TimeGenerated","type":"datetime"},{"name":"JobName","type":"string"},{"name":"ContainerGroupName","type":"string"},' +
             '{"name":"Log","type":"string"},{"name":"_ResourceId","type":"string"},{"name":"IngestedTime","type":"datetime"}]'
         $text = ${function:ConvertTo-VLiteS8JsonString}
@@ -3121,11 +3198,13 @@ try {
             $state.LogUrls.Add($Url)
             $state.LogAt.Add($state.Arm.Requests.Count)
             if ($Url -ceq $access) { return @{ StatusCode = $state.LogStatus; Body = [byte[]]$schema.Clone() } }
-            # A step's read: that execution's replica prints the lines.
+            # A step's read: that execution's replica prints the lines; drv's own job's is the probe's.
             $query = [Uri]::UnescapeDataString($Url.Substring($Url.IndexOf('?query=') + 7, $Url.IndexOf('&timespan=') - $Url.IndexOf('?query=') - 7))
             $job = [regex]::Match($query, "JobName == '([^']+)'").Groups[1].Value
             $execution = [regex]::Match($query, "ContainerGroupName startswith_cs '([^']+)-'").Groups[1].Value
-            $rows = @(foreach ($line in @($state.BindingLines)) {
+            $printed = $state.BindingLines
+            if ($job -ceq $probeJob) { $printed = $state.ProbeLines }
+            $rows = @(foreach ($line in @($printed)) {
                 '[' + (@(foreach ($cell in @('2026-12-04T10:00:05.1000000Z', $job, "$execution-q7k2m", $line, $environment, '2026-12-04T10:01:05.1000000Z')) { & $text $cell }) -join ',') + ']'
             })
             return @{ StatusCode = 200; Body = $utf8.GetBytes('{"tables":[{"name":"PrimaryResult","columns":' + $columns + ',"rows":[' + ($rows -join ',') + ']}]}') }
@@ -3157,7 +3236,8 @@ try {
         }.GetNewClosure()
         $clock = { [DateTime]::UtcNow.AddSeconds($state.Offset) }.GetNewClosure()
         $sleep = { param($Seconds) $state.Sleeps.Add($Seconds); $state.SleepAt.Add($state.Arm.Requests.Count); $state.Offset = $state.Offset + $Seconds }.GetNewClosure()
-        return @{ State = $state; Seams = @{ Senders = { @{ Log = $log; Evidence = $evidence } }.GetNewClosure(); Clock = $clock; Sleep = $sleep } }
+        return @{ State = $state; Seams = @{ Senders = { @{ Log = $log; Evidence = $evidence } }.GetNewClosure(); Clock = $clock; Sleep = $sleep
+                CapacityRows = $hwCapacityRows } }
     }
     $e3Arm = New-VLiteS8FakeArm
     $e3Transport = New-VLiteS8ArmTransport -Send $e3Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
@@ -3238,16 +3318,118 @@ try {
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
     $e3SeedJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-seed"
     $e3BindingJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-binding"
-    $e3Apps = @($appId.w0, $appId.gw, $jobId, $e3SeedJob, $e3BindingJob)
+    $e3Apps = @($jobId, $appId.w0, $appId.gw, $e3SeedJob, $e3BindingJob)
     # Decision 41: then one pre-created job per planned (step, n) of the request steps, in the table's order.
     $hwSlots = @(foreach ($pair in @(@('d9', 2), @('xfer', 2), @('work', 2), @('stage', 3), @('suffix', 3))) { for ($n = 0; $n -lt $pair[1]; $n++) { "$($pair[0])-$n" } })
     $hwRequestJobs = @(foreach ($slot in $hwSlots) { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$slot" })
     $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
     Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
-        (@($e3Two.ledger | Select-Object -Last 17 | ForEach-Object { $_.resourceId }) -join ',') -ceq (@($e3Apps) + @($hwRequestJobs) -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, the seed and binding step jobs, then the 12 request steps'' jobs)'
+        (@($e3Two.ledger | Select-Object -Last 17 | ForEach-Object { $_.resourceId }) -join ',') -ceq (@($e3Apps) + @($hwRequestJobs) -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, drv, w0, gw, the seed and binding step jobs, then the 12 request steps'' jobs)'
     Assert (@($e3Two.ledger | Where-Object { $_.resourceId -cnotin @($e3SeedJob, $e3BindingJob) -and $_.result -cne 'Confirmed' }).Count -eq 0 -and
         @($e3Two.ledger | Where-Object { $_.resourceId -cin @($e3SeedJob, $e3BindingJob) -and ($_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' -or $_.executionStatus -cne 'Succeeded') }).Count -eq 0 -and
-        (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed, a step job not deleted after its Succeeded execution, or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+        (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'drv,w0,gw') "Phase 2 left an operation unconfirmed, a step job not deleted after its Succeeded execution, or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
+    # Section 8 (F2d ruling 3): drv's job was created first, then its own template ran once as the capacity probe, with
+    # no body, its Dispatched start flushed before the POST, before w0's create; it stays for cleanup. Its one line was
+    # read from its execution once it Succeeded, and w0's capacity file was generated from it before w0's PUT.
+    $hwArmLines = @($e3Arm.Requests | ForEach-Object { "$($_.method) $($_.path)" })
+    $hwProbeStart = @(for ($i = 0; $i -lt $hwArmLines.Count; $i++) { if ($hwArmLines[$i] -ceq "POST $jobId/start?api-version=2024-03-01") { $i } })
+    $hwDrvPut = @(for ($i = 0; $i -lt $hwArmLines.Count; $i++) { if ($hwArmLines[$i] -ceq "PUT $jobId`?api-version=2024-03-01") { $i } })
+    $hwW0Put = @(for ($i = 0; $i -lt $hwArmLines.Count; $i++) { if ($hwArmLines[$i] -ceq "PUT $($appId.w0)?api-version=2024-03-01") { $i } })
+    $hwProbe = $e3Two.writerImageProbe
+    $hwProbeEnded = @(for ($i = 0; $i -lt $hwArmLines.Count; $i++) { if ($hwArmLines[$i] -ceq "GET $jobId/executions/$($hwProbe.execution)?api-version=2024-03-01") { $i } })[-1]
+    Assert ($hwProbeStart.Count -eq 1 -and $hwDrvPut.Count -eq 1 -and $hwW0Put.Count -eq 1 -and $hwDrvPut[0] -lt $hwProbeStart[0] -and $hwProbeStart[0] -lt $hwW0Put[0] -and
+        [string]::IsNullOrEmpty([string]$e3Arm.Requests[$hwProbeStart[0]].body) -and
+        @($e3Arm.Requests | Select-Object -First $hwProbeStart[0] | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike '*/Microsoft.App/containerApps/*' }).Count -eq 0) 'Section 8: drv''s job was not created first and started once, with no body, before any app'
+    Assert ((@($hwProbe.Keys) -join ',') -ceq 'job,operationId,execution,status,read,line' -and $hwProbe.job -ceq $jobId -and $hwProbe.operationId -ceq 'create-job-drv' -and
+        $hwProbe.execution -ceq "vha-s8-$runId-drv-0000001" -and $hwProbe.status -ceq 'Succeeded' -and $hwProbe.line -ceq $hwMeasurement -and
+        (Get-VLiteS8SortedKeys $hwProbe.read) -ceq 'attempts,delaySeconds,querySha256,responseSha256,status' -and $hwProbe.read.status -ceq 'Found' -and $hwProbe.read.attempts -eq 1 -and
+        $hwProbe.read.querySha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes((Get-VLiteS8LogLineQuery "vha-s8-$runId-drv" $hwProbe.execution))) -and
+        $hwProbe.read.responseSha256 -cmatch '\A[0-9a-f]{64}\z' -and $hwProbe.read.delaySeconds -eq 60) "Section 8: the probe's record is not its job, operation, one execution, Succeeded and its one line: $(ConvertTo-VLiteS8Canonical $hwProbe)"
+    Assert ($e3World.State.LogUrls.Count -ge 2 -and $e3World.State.LogAt[1] -gt $hwProbeEnded -and $e3World.State.LogAt[1] -le $hwW0Put[0] -and
+        $e3World.State.LogUrls[1].Contains('JobName%20%3D%3D%20%27vha-s8-' + $runId + '-drv%27') -and
+        $e3World.State.LogUrls[1].Contains("$($hwProbe.execution)-%27")) 'Section 8: the probe''s line was not read once, after its execution ended and before w0''s create, from its execution'
+    $hwDrvHistory = @([IO.File]::ReadAllLines($e3LedgerTwo) | ForEach-Object { ConvertFrom-VLiteS8Json $_ } | Where-Object { $_.resourceId -ceq $jobId } |
+        ForEach-Object { "$($_.result)|$($_.executionStatus)|$($null -ne $_.executionName)" })
+    Assert (($hwDrvHistory -join ',') -ceq 'Planned||False,Dispatched||False,Dispatched||False,Dispatched||False,Confirmed||False,Confirmed||False,Confirmed|Dispatched|False,Confirmed|Running|True,Confirmed|Succeeded|True') "Section 8: drv's ledger does not hold its create, then its flushed Dispatched start, its execution and its Succeeded end: $($hwDrvHistory -join ',')"
+    # $Result.writerImageCapacity, the interface the foundation slice consumes: the file's platform, the three objects'
+    # exact bytes, and (after the publish) their ArtifactRefs. The file is the one s8-capacity.ps1 generates from the
+    # approved record and the probe's line, and w0's PUT carried exactly its text as writer-image-capacity-g1.
+    $hwCapacity = $e3Two.writerImageCapacity
+    $hwPlatform = Get-VLiteS8CapacityPlatform 'linux/amd64'
+    $hwExpectedFile = ConvertTo-VLiteS8CapacityFile (Read-VLiteS8CapacityRecord $utf8.GetBytes($capacityRecordText) $manifest.configurations.capacity.sha256) `
+        (Read-VLiteS8Measurement $hwMeasurement ('b7' * 32) $hwPlatform) $hwPlatform
+    Assert ((@($hwCapacity.Keys) -join ',') -ceq 'platform,fileBytes,measurementBytes,recordBytes,file,measurement,approved_record' -and
+        (@($hwCapacity.platform.Keys) -join ',') -ceq 'os,architecture,filesystem,binary_sha256' -and
+        (@($hwCapacity.platform.Values) -join ',') -ceq ('linux,x86_64,ext4,' + ('b7' * 32)) -and
+        $hwCapacity.fileBytes -is [byte[]] -and $hwCapacity.measurementBytes -is [byte[]] -and $hwCapacity.recordBytes -is [byte[]] -and
+        [Convert]::ToBase64String($hwCapacity.fileBytes) -ceq [Convert]::ToBase64String($hwExpectedFile.Bytes) -and
+        [Convert]::ToBase64String($hwCapacity.measurementBytes) -ceq [Convert]::ToBase64String($utf8.GetBytes($hwMeasurement)) -and
+        [Convert]::ToBase64String($hwCapacity.recordBytes) -ceq [Convert]::ToBase64String($utf8.GetBytes($capacityRecordText))) "Section 8: writerImageCapacity is not the file's platform and the three objects' exact bytes: $(@($hwCapacity.Keys) -join ',')"
+    $hwW0Body = ConvertFrom-VLiteS8Json $e3Arm.Requests[$hwW0Put[0]].body
+    $hwW0Capacity = @($hwW0Body.properties.configuration.secrets | Where-Object { $_.name -ceq 'writer-image-capacity-g1' })
+    Assert ($hwW0Capacity.Count -eq 1 -and $hwW0Capacity[0].value -ceq $utf8.GetString($hwExpectedFile.Bytes) -and
+        (@($hwW0Body.properties.template.containers[0].args) -join ' ').Contains('--writer-image-capacity-file /run/vlite/writer-image-capacity.json') -and
+        @($hwW0Body.properties.template.volumes[0].secrets | Where-Object { $_.secretRef -ceq 'writer-image-capacity-g1' -and $_.path -ceq 'writer-image-capacity.json' }).Count -eq 1) 'Section 8: w0''s PUT did not carry the generated file as writer-image-capacity-g1 at the path its args name'
+    # Section 8, generation (New-VLiteS8WriterImageCapacity), before w0 exists: the probe's line is read against phase
+    # 1's binary and platform (Q1), and the approved record must fit BOTH the writers' volume at w0's vCPUs and every w0
+    # row's budget before the file is generated: neither check is skipped (S2's ACA measurement: statvfs at /data is
+    # the node's disk, so the restore peak is bounded by the allotment only through the budget). An overlay filesystem
+    # is not refused here (the checkpoint refuses it), and the node's volume numbers are used once, never pinned: another
+    # node's line gives the same file but for its measurement_sha256.
+    $hwGenPlan = @{ bodies = @{ w0 = @{ properties = @{ template = @{ containers = @(@{ resources = @{ cpu = 0.5 } }) } } } } }
+    $hwQuarterPlan = @{ bodies = @{ w0 = @{ properties = @{ template = @{ containers = @(@{ resources = @{ cpu = 0.25 } }) } } } } }
+    $hwGen = { param([string]$Line, [scriptblock]$Rows, $Plan) New-VLiteS8WriterImageCapacity $e3Manifest $scratch $Plan $Line $Rows }
+    $hwGenBase = & $hwGen $hwMeasurement $hwCapacityRows $hwGenPlan
+    Assert ([Convert]::ToBase64String($hwGenBase.fileBytes) -ceq [Convert]::ToBase64String($hwExpectedFile.Bytes) -and $null -eq $hwGenBase.file -and
+        $null -eq $hwGenBase.measurement -and $null -eq $hwGenBase.approved_record) 'Section 8: generation is not the expected file, with no references before the publish'
+    $hwOverRows = { @([ordered]@{ id = 'S8-03'; apps = @('w0', 'drv'); retainedSpools = 12; snapshots = 2; checkpoints = 4; failedAppends = 0 }) }
+    $hwSmallVolume = $hwMeasurement.Replace('"available_bytes":17179869184', '"available_bytes":1207959551')
+    $hwFixtureRecord = Read-VLiteS8CapacityRecord $utf8.GetBytes($capacityRecordText) $manifest.configurations.capacity.sha256
+    Assert (@(Assert-VLiteS8CapacityVolume $hwFixtureRecord (Read-VLiteS8Measurement $hwMeasurement ('b7' * 32) $hwPlatform) '0.5').Count -eq 0 -and
+        $null -ne (Measure-VLiteS8CapacityBudget $hwFixtureRecord @(& $hwCapacityRows)).BindingRow) 'The fixture record does not fit the probe''s volume and the writer row, so the cases below decide nothing'
+    foreach ($case in @(
+        @('another binary (Q1)', $hwMeasurement.Replace('b7b7', 'b8b7'), $hwCapacityRows, $hwGenPlan, 's8_capacity_refused: measurement binary binding'),
+        @('another architecture (Q1)', $hwMeasurement.Replace('"x86_64"', '"aarch64"'), $hwCapacityRows, $hwGenPlan, 's8_capacity_refused: measurement platform binding'),
+        @('another os (Q1)', $hwMeasurement.Replace('"os":"linux"', '"os":"windows"'), $hwCapacityRows, $hwGenPlan, 's8_capacity_refused: measurement platform binding'),
+        @('a second line', "$hwMeasurement`n$hwMeasurement", $hwCapacityRows, $hwGenPlan, 's8_capacity_refused: measurement line count'),
+        @('a volume one byte short of the budget and reserve, every row fitting its budget', $hwSmallVolume, $hwCapacityRows, $hwGenPlan, 's8_capacity_refused: budget volume fit'),
+        @('one inode short of the restore peak', $hwMeasurement.Replace('"available_inodes":1200000', '"available_inodes":63'), $hwCapacityRows, $hwGenPlan, 's8_capacity_refused: restore inode fit'),
+        @('w0 at 0.25 vCPU, a 1 GiB allotment', $hwMeasurement, $hwCapacityRows, $hwQuarterPlan, 's8_capacity_refused: budget volume fit'),
+        @('a w0 row over its budget, the volume fitting', $hwMeasurement, $hwOverRows, $hwGenPlan, 's8_capacity_refused: writer row budget'),
+        @('a row that uses the deferred w1', $hwMeasurement, { @([ordered]@{ id = 'S8-03'; apps = @('w1'); retainedSpools = 1; snapshots = 2; checkpoints = 4; failedAppends = 0 }) }, $hwGenPlan, 's8_capacity_refused: writer row w1 deferred'),
+        @('no writer rows', $hwMeasurement, { @() }, $hwGenPlan, $script:VLiteS8CapacityNoWriterRow),
+        @('rows without w0', $hwMeasurement, { @([ordered]@{ id = 'S8-01'; apps = @('gw', 'drv') }) }, $hwGenPlan, $script:VLiteS8CapacityNoWriterRow)
+    )) {
+        $hwCase = $case
+        Refuses { & $hwGen $hwCase[1] $hwCase[2] $hwCase[3] } ('(?-i)\A' + [regex]::Escape($hwCase[4]) + '\z')
+    }
+    Assert ($script:VLiteS8CapacityNoWriterRow -ceq 'no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists') 'The no-writer-row refusal changed'
+    $hwOverlay = & $hwGen $hwMeasurement.Replace('"filesystem":"ext4"', '"filesystem":"overlay"') $hwCapacityRows $hwGenPlan
+    Assert ($hwOverlay.platform.filesystem -ceq 'overlay' -and $utf8.GetString($hwOverlay.fileBytes).Contains('"filesystem":"overlay"')) 'Section 8: generation refused an overlay filesystem, which the checkpoint refuses'
+    $hwOtherNode = $hwMeasurement.Replace('"total_bytes":21474836480,"available_bytes":17179869184', '"total_bytes":128849018880,"available_bytes":2415919104').Replace(
+        '"total_inodes":1310720,"available_inodes":1200000', '"total_inodes":7864320,"available_inodes":64')
+    $hwOtherFile = & $hwGen $hwOtherNode $hwCapacityRows $hwGenPlan
+    $hwOtherSha = Get-VLiteS8Sha256 $utf8.GetBytes($hwOtherNode)
+    $hwBaseSha = Get-VLiteS8Sha256 $utf8.GetBytes($hwMeasurement)
+    Assert ($hwOtherSha -cne $hwBaseSha -and $utf8.GetString($hwOtherFile.fileBytes).Replace($hwOtherSha, $hwBaseSha) -ceq $utf8.GetString($hwGenBase.fileBytes) -and
+        [Convert]::ToBase64String($hwOtherFile.measurementBytes) -ceq [Convert]::ToBase64String($utf8.GetBytes($hwOtherNode))) 'Section 8: the node''s volume numbers reached the file beyond its measurement_sha256'
+    # Get-VLiteS8CapacityRows takes the table as Get-VLiteS8Scenarios returns it, one array: the live and refusal rows
+    # that run w0, each with its four terms; a blocked row or one without w0 is not budgeted, and generation measures
+    # what it returns. The production table declares no terms yet, so it refuses with the pinned blocker.
+    $hwTable = { , @(
+            [ordered]@{ id = 'S8-03'; disposition = 'live'; uses = @('w0', 'drv'); retainedSpools = 1; snapshots = 2; checkpoints = 4; failedAppends = 0 },
+            [ordered]@{ id = 'S8-01'; disposition = 'live'; uses = @('gw', 'drv') },
+            [ordered]@{ id = 'S8-05'; disposition = 'blocked'; uses = @('w0') },
+            [ordered]@{ id = 'S8-03-authority-missing'; disposition = 'refusal'; uses = @('w0'); retainedSpools = 0; snapshots = 0; checkpoints = 1; failedAppends = 1 }) }
+    $hwTableRows = Get-VLiteS8CapacityRows $hwTable
+    Assert (@($hwTableRows).Count -eq 2 -and (@($hwTableRows | ForEach-Object { $_.id }) -join ',') -ceq 'S8-03,S8-03-authority-missing' -and
+        (@($hwTableRows[0].Keys) -join ',') -ceq 'id,apps,retainedSpools,snapshots,checkpoints,failedAppends' -and (@($hwTableRows[0].apps) -join ',') -ceq 'w0,drv' -and
+        "$($hwTableRows[1].retainedSpools),$($hwTableRows[1].snapshots),$($hwTableRows[1].checkpoints),$($hwTableRows[1].failedAppends)" -ceq '0,0,1,1') "Section 8: the writer rows are not the table's live and refusal rows that run w0, with their terms: $(ConvertTo-VLiteS8Canonical $hwTableRows)"
+    $hwFromTable = & $hwGen $hwMeasurement { Get-VLiteS8CapacityRows $hwTable } $hwGenPlan
+    Assert ([Convert]::ToBase64String($hwFromTable.fileBytes) -ceq [Convert]::ToBase64String($hwExpectedFile.Bytes)) 'Section 8: generation did not budget the rows Get-VLiteS8CapacityRows returns'
+    Refuses { Get-VLiteS8CapacityRows { , @([ordered]@{ id = 'S8-04'; disposition = 'live'; uses = @('w0'); retainedSpools = 1; snapshots = 2; checkpoints = 4 }) } } `
+        ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityRowsUndeclared) + '\z')
+    Refuses { Get-VLiteS8CapacityRows } ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityRowsUndeclared) + '\z')
     # Decision 41: phase 2 created every request step's job before the checkpoint, matched, and started none of them.
     Assert ((ConvertTo-VLiteS8Canonical @($e3Two.requestJobs | ForEach-Object { "$($_.step)-$($_.n) $($_.job)" })) -ceq
         (ConvertTo-VLiteS8Canonical @(for ($i = 0; $i -lt 12; $i++) { "$($hwSlots[$i]) $($hwRequestJobs[$i])" })) -and
@@ -3280,7 +3462,7 @@ try {
     $hwEvidence = @($e3World.State.Evidence)
     $hwPaths = [string[]]@($e3Arm.Requests | ForEach-Object { $_.path })
     $hwSeedFirst = [array]::IndexOf($hwPaths, "$e3SeedJob`?api-version=2024-03-01")
-    Assert ($hwSeedFirst -gt 0 -and $e3Arm.Requests[$hwSeedFirst - 1].path -clike "$jobId[?]*" -and
+    Assert ($hwSeedFirst -gt 0 -and $e3Arm.Requests[$hwSeedFirst - 1].path -clike "$($appId.gw)[?]*" -and
         (ConvertTo-VLiteS8Canonical $e3Two.evidenceReady) -ceq '{"answers":["403","none","404"],"polls":3,"waits":[15,15]}' -and
         ($hwEvidence[0..2] -join ',') -ceq ((@("GET $hwUrl$hwReadyName") * 3) -join ',')) "D2: the readiness probe is not three GETs of the reserved name, polled after a 403 and a late body: $(ConvertTo-VLiteS8Canonical $e3Two.evidenceReady)"
     # D1: then the preflight's five buffered objects, in order: each published, read back by the publisher, then read as
@@ -3295,6 +3477,22 @@ try {
         (Get-VLiteS8Sha256 $e3World.State.Blobs["$hwUrl$($hwRefs[4].name)"].Bytes) -ceq (Get-VLiteS8Sha256 $hwSchema) -and
         ($hwEvidence[3..17] -join "`n") -ceq (@(foreach ($ref in $hwRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
         @($e3World.State.EvidenceAt[0..17] | Where-Object { $_ -ne $hwSeedFirst }).Count -eq 0) 'D1: the buffered objects were not published, read back and read again, in order, between the apps and the seed'
+    # Section 8: then the capacity record's three objects, the same way, before the seed: the approved record, the probe's
+    # line and the capacity file, each application/json, named by its bytes' raw SHA-256, at its blob's ETag; they are
+    # $Result.writerImageCapacity's ArtifactRefs, the D9 candidate's capacity references.
+    $hwCapacityRefs = @($hwCapacity.approved_record, $hwCapacity.measurement, $hwCapacity.file)
+    $hwCapacityBytes = @(, $hwCapacity.recordBytes) + @(, $hwCapacity.measurementBytes) + @(, $hwCapacity.fileBytes)
+    for ($i = 0; $i -lt 3; $i++) {
+        $hwRef = $hwCapacityRefs[$i]
+        $hwBlob = $e3World.State.Blobs["$hwUrl$($hwRef.name)"]
+        Assert ((Get-VLiteS8SortedKeys $hwRef) -ceq 'byte_length,media_type,name,raw_sha256,retention_revision' -and $hwRef.raw_sha256 -ceq (Get-VLiteS8Sha256 ([byte[]]$hwCapacityBytes[$i])) -and
+            $hwRef.name -ceq "objects/$($hwRef.raw_sha256)" -and $hwRef.byte_length -eq ([byte[]]$hwCapacityBytes[$i]).Length -and $hwRef.media_type -ceq 'application/json' -and
+            $null -ne $hwBlob -and [Convert]::ToBase64String($hwBlob.Bytes) -ceq [Convert]::ToBase64String([byte[]]$hwCapacityBytes[$i]) -and $hwBlob.ContentType -ceq 'application/json' -and
+            $hwRef.retention_revision -ceq $hwBlob.ETag) "Section 8: capacity object $i is not retained create-only as its exact bytes"
+    }
+    Assert (($hwEvidence[18..26] -join "`n") -ceq (@(foreach ($ref in $hwCapacityRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
+        @($e3World.State.EvidenceAt[18..26] | Where-Object { $_ -ne $hwSeedFirst }).Count -eq 0 -and
+        $hwCapacity.measurement.raw_sha256 -ceq (ConvertFrom-VLiteS8Json $utf8.GetString($hwCapacity.fileBytes)).measurement_sha256) 'Section 8: the capacity objects were not published, read back and read again, after the preflight''s and before the seed, or the file binds another line'
     # D2: drv's grants' floor, from the last drv grant's ledgered confirmation, slept before the seed job's first request.
     $hwParse = { param($Text) [DateTime]::ParseExact($Text, "yyyy-MM-dd'T'HH':'mm':'ss.fffffff'Z'", [Globalization.CultureInfo]::InvariantCulture,
             [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal) }
@@ -3328,12 +3526,12 @@ try {
         (@($hwBindingPut.properties.template.containers[0].args) -join ' ') -ceq ("tenant-deployment campaign-binding --tenant $hwTenant --authority-target-file /run/vlite/archive-target.json " +
             "--target-file /run/vlite/control-target.json --object $hwControlObject --admin-dir /admin")) "The binding step did not run campaign-binding over the gateway's control object: $(ConvertTo-VLiteS8Canonical $e3Two.binding.values)"
     Assert ($e3Two.binding.output.status -ceq 'Found' -and $e3Two.binding.output.attempts -eq 1 -and (@($e3Two.binding.output.lines.Keys) -join ',') -ceq ($script:VLiteS8BindingMarkers -join ',') -and
-        (@($e3Two.binding.output.lines.Values) -join "`n") -ceq ($hwBindingLines -join "`n") -and $e3World.State.LogUrls.Count -eq 2 -and
-        $e3World.State.LogUrls[1].StartsWith($hwBindingRead, [StringComparison]::Ordinal) -and $e3World.State.LogAt[1] -gt $hwBindingDelete[0]) 'The binding''s four lines were not read once, after its job''s delete, from its execution in the run''s workspace'
+        (@($e3Two.binding.output.lines.Values) -join "`n") -ceq ($hwBindingLines -join "`n") -and $e3World.State.LogUrls.Count -eq 3 -and
+        $e3World.State.LogUrls[2].StartsWith($hwBindingRead, [StringComparison]::Ordinal) -and $e3World.State.LogAt[2] -gt $hwBindingDelete[0]) 'The binding''s four lines were not read once, after its job''s delete, from its execution in the run''s workspace'
     $hwRetained = @($e3Two.binding.output.query, $e3Two.binding.output.response)
-    Assert (($hwEvidence[18..21] -join "`n") -ceq (@(foreach ($ref in $hwRetained) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and $hwEvidence.Count -eq 36 -and
+    Assert (($hwEvidence[27..30] -join "`n") -ceq (@(foreach ($ref in $hwRetained) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and $hwEvidence.Count -eq 45 -and
         @($hwRetained | Where-Object { $_.retention_revision -cne $e3World.State.Blobs["$hwUrl$($_.name)"].ETag }).Count -eq 0 -and
-        @($e3World.State.EvidenceAt[18..21] | Where-Object { $_ -le $hwBindingDelete[0] }).Count -eq 0) 'The binding read''s query and response were not retained create-only in the evidence container, after the read'
+        @($e3World.State.EvidenceAt[27..30] | Where-Object { $_ -le $hwBindingDelete[0] }).Count -eq 0) 'The binding read''s query and response were not retained create-only in the evidence container, after the read'
     Assert ($e3Two.product.scope.tenant_id -ceq $hwTenant -and $e3Two.product.scope.scope_id -ceq $manifest.identity.scopeId -and $e3Two.product.archive.account -ceq $hwAccount -and
         $utf8.GetString($e3Two.product.seed_authorization.bytes) -ceq '{"fixture":"no-readers-authorization"}' -and
         $utf8.GetString($e3Two.product.seed_receipt.bytes) -ceq '{"fixture":"seed-receipt"}') "The binding's lines were not parsed as C4's product half: $(ConvertTo-VLiteS8Canonical $e3Two.product.scope)"
@@ -3371,8 +3569,8 @@ try {
     $hwCheckpointRefs = @(foreach ($role in 'w0', 'gw', 'drv') { $hwCheckpoint.incarnations[$role].ref }) +
         @($hwCheckpoint.seedAuthorization, $hwCheckpoint.seedIntent, $hwCheckpoint.seedReceipt, $hwCheckpoint.ledger)
     $hwArmCount = $e3Arm.Requests.Count
-    Assert (($hwEvidence[22..35] -join "`n") -ceq (@(foreach ($ref in $hwCheckpointRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
-        (@($e3World.State.EvidenceAt[22..35]) -join ',') -ceq ((@($hwArmCount - 2) * 2 + @($hwArmCount - 1) * 2 + @($hwArmCount) * 10) -join ',')) 'The checkpoint did not publish each incarnation right after its GET, then the seed''s objects and the ledger, in order'
+    Assert (($hwEvidence[31..44] -join "`n") -ceq (@(foreach ($ref in $hwCheckpointRefs) { "PUT $hwUrl$($ref.name)"; "GET $hwUrl$($ref.name)" }) -join "`n") -and
+        (@($e3World.State.EvidenceAt[31..44]) -join ',') -ceq ((@($hwArmCount - 2) * 2 + @($hwArmCount - 1) * 2 + @($hwArmCount) * 10) -join ',')) 'The checkpoint did not publish each incarnation right after its GET, then the seed''s objects and the ledger, in order'
     Assert ($script:LivePhaseTwoSenders -eq 0) 'Phase 2 built a live sender'
     # Decision 41 (W6): after the checkpoint, each drv step runs in its next pre-created job. Phase 2 stops at the
     # checkpoint, so the suite drives the request steps here as their caller (B-D9) will, over phase 2's plan, ledger,
@@ -3634,7 +3832,7 @@ try {
     foreach ($case in @(
         @($hwD9Lines[0], { param($r) $r.request.name = 'requests/v1/d9/1.json' }, "records a request only for its request step's job, at its fixed locator"),
         @($hwDrvLine, { param($r) $r.request = [ordered]@{ etag = '"0x8DD0000000000001"'; name = 'requests/v1/d9/0.json'; rawSha256 = ('0' * 64) } }, "records a request only for its request step's job, at its fixed locator"),
-        @($hwD9Lines[1], { param($r) $r.Remove('request') }, "records an execution without a driver step or a request step's request"),
+        @($hwD9Lines[1], { param($r) $r.Remove('request') }, "records an execution without a driver step, a request step's request or drv's own capacity probe"),
         @($hwD9Lines[1], { param($r) $r.request.etag = '"0x8DD00000000F02"' }, "changes the operation's request"),
         @($hwD9Lines[0], { param($r) $r.request.rawSha256 = 'abc' }, 'request malformed'),
         @($hwD9Lines[0], { param($r) $r.request.name = 'requests/v1/d9/10.json' }, 'request malformed'))) {
@@ -3655,7 +3853,8 @@ try {
     $e3TwoRequests = @(for ($i = $e3OneRequests.Count; $i -lt $e3Arm.Requests.Count; $i++) { if ($i -lt $hwRequestFrom -or $i -ge $hwRequestTo) { $e3Arm.Requests[$i] } })
     # A step's execution exists only at run time: the command list's <execution> is that step's. The request steps'
     # commands run after the checkpoint, by their caller, never by phase 2.
-    $hwExecution = @{ "vha-s8-$runId-drv-seed" = $e3Two.seed.execution; "vha-s8-$runId-drv-binding" = $e3Two.binding.execution }
+    $hwExecution = @{ "vha-s8-$runId-drv" = $e3Two.writerImageProbe.execution; "vha-s8-$runId-drv-seed" = $e3Two.seed.execution
+        "vha-s8-$runId-drv-binding" = $e3Two.binding.execution }
     $hwFilled = @($e3TwoCommands | Where-Object { $_.phase -cne 'request' } | ForEach-Object {
         $filled = @{ method = $_.method; path = $_.path; purpose = $_.purpose; retry = $_.retry }
         if ($_.Contains('url')) { $filled.url = $_.url }
@@ -3672,13 +3871,14 @@ try {
         @($hwPreflightPaths | ForEach-Object { "GET $_" }) + @("RUN az account get-access-token --subscription $subscription --resource https://api.loganalytics.io --query accessToken --output tsv --only-show-errors",
             "GET $hwAccessUrl")) -join "`n") -and $e3TwoCommands[[array]::IndexOf($e3TwoCommands, $hwPlanned[0]) - 1].step -ceq 'start' -and
         $e3TwoCommands[[array]::IndexOf($e3TwoCommands, $hwPlanned[-1]) + 1].step -ceq 'capacity') 'The planned preflight is not its GETs, the query API''s token and its one query, between the start check and the quota read'
-    # The data-plane requests are the command list's URLs: the preflight's query, then the binding's by its template with
-    # its execution and timespan filled in; and the evidence container's, an object named by its bytes' SHA-256, a GET
-    # that a poll or a second read repeats compared as one.
+    # The data-plane requests are the command list's URLs: the preflight's query, then the probe's and the binding's by
+    # their templates with their executions and timespans filled in; and the evidence container's, an object named by
+    # its bytes' SHA-256, a GET that a poll or a second read repeats compared as one.
     $hwTimespan = '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}%3A[0-9]{2}%3A[0-9]{2}Z%2F[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}%3A[0-9]{2}%3A[0-9]{2}Z'
     $hwLogPlanned = @($e3TwoCommands | Where-Object { $_.Contains('url') -and $_.url.StartsWith('https://api.loganalytics.io/', [StringComparison]::Ordinal) })
-    Assert ($hwLogPlanned.Count -eq 2 -and $hwLogPlanned[0].url -ceq $e3World.State.LogUrls[0] -and $e3World.State.LogUrls.Count -eq 2 -and
-        $e3World.State.LogUrls[1] -cmatch ('\A' + [regex]::Escape($hwLogPlanned[1].url).Replace('<execution>', $e3Two.binding.execution).Replace('<timespan>', $hwTimespan) + '\z')) 'Phase 2 queried other than its command list''s URLs'
+    Assert ($hwLogPlanned.Count -eq 3 -and $hwLogPlanned[0].url -ceq $e3World.State.LogUrls[0] -and $e3World.State.LogUrls.Count -eq 3 -and
+        $e3World.State.LogUrls[1] -cmatch ('\A' + [regex]::Escape($hwLogPlanned[1].url).Replace('<execution>', $e3Two.writerImageProbe.execution).Replace('<timespan>', $hwTimespan) + '\z') -and
+        $e3World.State.LogUrls[2] -cmatch ('\A' + [regex]::Escape($hwLogPlanned[2].url).Replace('<execution>', $e3Two.binding.execution).Replace('<timespan>', $hwTimespan) + '\z')) 'Phase 2 queried other than its command list''s URLs'
     $hwCollapse = {
         param([string[]]$Lines)
         $kept = [Collections.Generic.List[string]]::new()
@@ -3695,22 +3895,44 @@ try {
     Assert ($hwReadyPlanned.Count -eq 1 -and $hwReadyPlanned[0].url -ceq "$hwUrl$hwReadyName" -and
         $hwReadyPlanned[0].when -ceq '404 BlobNotFound is ready; 403, no answer, 408, 429 or 5xx: again 15 seconds later (a 408, 429 or 5xx after its Retry-After when longer, at most 600), at most 40 GETs; a 200 refuses' -and
         $hwSeedPlanned[0].purpose -ceq 'absence' -and $hwSeedPlanned[0].when -ceq 'no earlier than 600 seconds after the last drv grant''s confirmation (h-wiring D2)' -and
-        $hwLogPlanned[1].when -ceq 'from 300 seconds before the job''s start to each poll: until its four lines are found, again 15 seconds later, at most 60 GETs' -and
-        @($e3TwoCommands | Where-Object { $_.purpose -ceq 'evidence-token' }).Count -eq 1) 'The command list does not say when the readiness probe, the drv grants'' floor or the binding read ends'
-    # And it lists them where they run: the storage token and the readiness GET right after the apps' creates, then the
-    # five publishes, then the seed; the binding's query and its two publishes after the binding job's delete; then the
-    # 12 request steps' job creates (decision 41), the checkpoint's 17 commands (each identity's GET and its
-    # incarnation's publish, then the seed's three objects and the ledger), each request step's commands, then cleanup.
+        $hwLogPlanned[2].when -ceq 'from 300 seconds before the job''s start to each poll: until its four lines are found, again 15 seconds later, at most 60 GETs' -and
+        $hwLogPlanned[1].when -ceq 'from 300 seconds before the job''s start to each poll: until its one line is found, again 15 seconds later, at most 60 GETs' -and
+        @($e3TwoCommands | Where-Object { $_.purpose -ceq 'evidence-token' }).Count -eq 1) 'The command list does not say when the readiness probe, the drv grants'' floor, the probe''s read or the binding read ends'
     $hwAt = { param($Command) [array]::IndexOf($e3TwoCommands, $Command) }
-    $hwBindingQueryAt = & $hwAt $hwLogPlanned[1]
+    # Section 8: drv's create, then right after it the probe: its one start with no body, the reads that check its
+    # execution and its job, then its line's query, all before w0's create.
+    $hwProbePlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'probe' })
+    $hwProbeAt = & $hwAt $hwProbePlanned[0]
+    $hwDrvCreate = Get-VLiteS8CreateCommands 'run' $e3Two.plan (Get-VLiteS8OwnedEntry $e3Two.plan $jobId)
+    Assert ((@($hwProbePlanned | ForEach-Object { "$($_.method) $($_.path)$($_.url) $($_.purpose)" }) -join "`n") -ceq (@(
+            "POST $jobId/start?api-version=2024-03-01 start", "GET $jobId/executions?api-version=2024-03-01 until-listed",
+            "GET $jobId/executions/<execution>?api-version=2024-03-01 execution", "GET $jobId`?api-version=2024-03-01 job-after-start",
+            "GET $jobId/executions/<execution>?api-version=2024-03-01 until-ended", "GET $jobId`?api-version=2024-03-01 job-after-execution",
+            "GET $jobId/executions?api-version=2024-03-01 executions", "GET $($hwLogPlanned[1].url) log-query") -join "`n") -and
+        $hwProbePlanned[0].condition -ceq 'Once, before w0 and gw exist: its Dispatched start is flushed before the POST, and an Unknown start is never replayed (F2d ruling 3)' -and
+        $hwProbePlanned[4].when -ceq 'until the execution ends, within drv''s replicaTimeout plus 300 seconds; anything but Succeeded stops phase 2 unread' -and
+        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[($hwProbeAt - $hwDrvCreate.Count)..($hwProbeAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwDrvCreate) -and
+        $e3TwoCommands[$hwProbeAt + 8].step -ceq 'create-app-w0' -and $e3TwoCommands[$hwProbeAt + 8].purpose -ceq 'absence' -and
+        @($e3TwoCommands | Where-Object { $_.method -ceq 'POST' -and $_.path -clike "$jobId/start[?]*" }).Count -eq 1 -and
+        @($hwProbePlanned | Where-Object { $_.Contains('body') }).Count -eq 0) "Section 8: the planned probe is not drv's one start and reads, then its line's query, between drv's create and w0's:`n$((@($hwProbePlanned | ForEach-Object { "$($_.method) $($_.path)$($_.url) $($_.purpose)" }) -join "`n"))"
+    # And the capacity record's three publishes come right after the preflight's five.
+    $hwCapacityPlanned = @($e3TwoCommands | Where-Object { $_.Contains('object') -and $_.object.StartsWith('capacity: ', [StringComparison]::Ordinal) })
+    Assert ((@($hwCapacityPlanned | ForEach-Object { $_.object }) -join ',') -ceq 'capacity: the approved record,capacity: the probe''s measurement line,capacity: the capacity file' -and
+        (& $hwAt $hwCapacityPlanned[0]) -eq (& $hwAt $hwReadyPlanned[0]) + 16 -and (& $hwAt $hwSeedPlanned[0]) -eq (& $hwAt $hwCapacityPlanned[-1]) + 3) 'Section 8: the capacity publishes are not the three after the preflight''s five, before the seed'
+    # And it lists them where they run: the storage token and the readiness GET right after the apps' creates, then the
+    # preflight's five publishes and the capacity record's three, then the seed; the binding's query and its two publishes
+    # after the binding job's delete; then the 12 request steps' job creates (decision 41), the checkpoint's 17 commands
+    # (each identity's GET and its incarnation's publish, then the seed's three objects and the ledger), each request
+    # step's commands, then cleanup.
+    $hwBindingQueryAt = & $hwAt $hwLogPlanned[2]
     $hwCheckpointPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'checkpoint' })
     $hwRequestEntries = @(foreach ($id in $hwRequestJobs) { Get-VLiteS8OwnedEntry $e3Two.plan $id })
     $hwRequestCreates = @(foreach ($entry in $hwRequestEntries) { $created = Get-VLiteS8CreateCommands 'run' $e3Two.plan $entry; $created })
     $hwRequestPlanned = @(foreach ($entry in $hwRequestEntries) { $planned = Get-VLiteS8RequestStepCommands $e3Two.plan $entry; $planned })
     $hwCheckpointAt = $hwBindingQueryAt + 5 + $hwRequestCreates.Count
     $hwStepsAt = $hwCheckpointAt + 17
-    Assert ((& $hwAt $hwSeedPlanned[0]) - (& $hwAt $hwReadyPlanned[0]) -eq 16 -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 1].purpose -ceq 'evidence-token' -and
-        $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].path -clike "$jobId[?]*" -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].purpose -ceq 'readback' -and
+    Assert ((& $hwAt $hwSeedPlanned[0]) - (& $hwAt $hwReadyPlanned[0]) -eq 25 -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 1].purpose -ceq 'evidence-token' -and
+        $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].path -clike "$($appId.gw)[?]*" -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].purpose -ceq 'readback' -and
         $e3TwoCommands[$hwBindingQueryAt - 1].path -clike "$e3BindingJob[?]*" -and $e3TwoCommands[$hwBindingQueryAt - 1].purpose -ceq 'absence' -and
         $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 17 -and $hwRequestPlanned.Count -eq 108 -and
         (ConvertTo-VLiteS8Canonical @($e3TwoCommands[($hwBindingQueryAt + 5)..($hwCheckpointAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestCreates) -and
@@ -3824,7 +4046,11 @@ try {
         @($e3Two.plan, 'a GET of another subscription', (New-VLiteS8ArmCommand 'run' 'x' 'GET' '/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups?api-version=2021-04-01' 'list'), 'reads beyond'),
         @($e3Two.plan, 'a GET of an original network', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$($originals[5].id)?api-version=2024-03-01" 'projection'), 'reads beyond'),
         @($e3Two.plan, 'a GET with a body', (New-VLiteS8ArmCommand 'run' 'x' 'GET' $e3IdPath 'absence' $e3Body), 'reads beyond'),
-        @($e3Two.plan, 'a POST', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), "starts beyond the run's driver step jobs"),
+        @($e3Two.plan, 'drv''s start with a body', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start' $e3Body), "starts beyond the run's driver step jobs"),
+        @($e3Two.plan, 'drv''s stop', (New-VLiteS8ArmCommand 'run' 'x' 'POST' "$jobId/stop?api-version=2024-03-01" 'stop'), "starts beyond the run's driver step jobs"),
+        @($e3Two.plan, 'drv''s named execution', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$jobId/executions/vha-s8-x-1?api-version=2024-03-01" 'execution'), 'reads beyond'),
+        @($e3Two.plan, 'another job''s probe query', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwLogPlanned[1].url.Replace("vha-s8-$runId-drv%27", "vha-s8-$runId-gw%27") 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($phase1Plan, 'the probe query in phase 1', (New-VLiteS8UrlCommand 'image' 'x' 'GET' $hwLogPlanned[1].url 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
         @($e3Two.plan, 'a PATCH', (New-VLiteS8ArmCommand 'run' 'x' 'PATCH' $e3IdPath 'update' $e3Body), 'unknown method'),
         @($e3Two.plan, 'a query of another workspace', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwAccessUrl.Replace($manifest.logWorkspaceCustomerId, (New-VLiteS8Guid 'fixture-other-workspace')) 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
         @($e3Two.plan, 'another query of the workspace', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwAccessUrl.Replace('take%200', 'take%2010') 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
@@ -3864,7 +4090,8 @@ try {
         @($e3Two.plan, 'a DELETE of an evidence object', (New-VLiteS8UrlCommand 'cleanup' 'x' 'DELETE' "$hwUrl`objects/<raw-sha256>" 'delete'), 'reaches beyond the run''s evidence container'),
         @($e3Two.plan, 'an evidence read with a body', (& { $c = New-VLiteS8UrlCommand 'run' 'x' 'GET' "$hwUrl$hwReadyName" 'ready'; $c.body = $e3Body; $c }), 'reaches beyond the run''s evidence container'),
         @($phase1Plan, 'the readiness GET in phase 1', (New-VLiteS8UrlCommand 'image' 'x' 'GET' "$hwUrl$hwReadyName" 'ready'), 'reaches beyond the run''s evidence container'),
-        @($e3Two.plan, 'the binding query of another job', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwLogPlanned[1].url.Replace("vha-s8-$runId-drv-binding", "vha-s8-$runId-drv-seed") 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($e3Two.plan, 'the binding query of another job', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwLogPlanned[2].url.Replace("vha-s8-$runId-drv-binding", "vha-s8-$runId-drv-seed") 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
+        @($e3Two.plan, 'the probe query as the binding''s', (New-VLiteS8UrlCommand 'run' 'x' 'GET' $hwLogPlanned[1].url.Replace("vha-s8-$runId-drv%27", "vha-s8-$runId-drv-binding%27") 'log-query'), 'queries beyond the run''s Log Analytics workspace'),
         @($e3Two.plan, 'a storage token on the CLI default subscription', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('account', 'get-access-token', '--resource', 'https://storage.azure.com/', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'evidence-token'), 'runs az beyond'),
         @($phase1Plan, 'a storage token in phase 1', (New-VLiteS8LocalCommand 'image' 'x' 'az' (Get-VLiteS8EvidenceTokenArguments) 'evidence-token'), 'runs az beyond'),
         # Decision 41 (W6): a request goes only to its planned (step, n)'s fixed locator, create-only, and a start only to
@@ -3953,16 +4180,22 @@ try {
     Assert ((Invoke-VLiteS8Qualification Image $manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Image mode no longer refuses until the coordinator''s go'
     # h-wiring steps 4 to 6 stop phase 2 with their pinned messages. A stop leaves only Confirmed or Absent operations,
     # so the run's normal cleanup removes it and postflight finds the group as phase 1 left it: the run reruns cleanly.
+    # Test-VLiteS8Inputs admits inputs up to one hour old. Under load this suite outlasts that on Windows PowerShell 5.1
+    # (b22f9379's run there refused a late ValidateInputs as stale after 3694 s), so each long section that runs or
+    # validates phase 2 again measures the hour from its own start; the mutation cases test staleness itself.
+    function Update-HwCreatedAt([object[]]$Inputs) { foreach ($document in $Inputs) { $document.createdAt = [DateTimeOffset]::UtcNow.ToString('o') } }
+    Update-HwCreatedAt @($e3Manifest)
     # Each case runs on a fresh fake ARM holding phase 1's run ACR.
     $hwImport = $e3TwoPlan.plan.imports[$registryId]
     $hwAcrTags = @{ vliteMeasurementOperation = $hwImport.operationId; vliteMeasurementPlan = $hwImport.planSha256; vliteMeasurementBody = $hwImport.bodySha256 }
     foreach ($key in @($hwImport.tagsExpected.Keys)) { $hwAcrTags[$key] = $hwImport.tagsExpected[$key] }
     $hwStepJobs = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-*"
-    function Invoke-HwStop([string]$Label, [scriptblock]$Change, [string]$Message, $Inputs = $e3Manifest, [switch]$Live, [scriptblock]$Restore = { param($Arm, $World) }) {
+    function Invoke-HwStop([string]$Label, [scriptblock]$Change, [string]$Message, $Inputs = $e3Manifest, [switch]$Live, [scriptblock]$Restore = { param($Arm, $World) },
+        [int]$PollSeconds = 1) {
         $arm = New-VLiteS8FakeArm
         Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
             tags = $hwAcrTags; properties = @{ loginServer = $login } }
-        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds $PollSeconds -DeadlineSeconds (10 * $PollSeconds)
         $world = New-HwWorld $arm
         $null = & $Change $arm $world
         $ledgerPath = Join-Path $scratch ('hw-stop-' + [guid]::NewGuid().ToString('N') + '.jsonl')
@@ -3984,13 +4217,49 @@ try {
         Assert ($post.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $post.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}') "Phase 2 ($Label) did not clean up to 7/0/1/0 after its stop: $($post.reasons -join '; ')"
         return @{ Arm = $arm; World = $world; Result = $result; Stopped = $stopped }
     }
+    # Section 8 (F2d ruling 3): drv's capacity probe stops phase 2 before any writer exists, and the run's normal cleanup
+    # follows. An execution that ends other than Succeeded, or not within drv's replicaTimeout plus 300 s, is not read;
+    # an Unknown start is never replayed; a line that never appears is Pending after the read's bound.
+    $hwNoApps = { param($Stop) @($Stop.Stopped | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike '*/Microsoft.App/containerApps/*' }).Count -eq 0 }
+    $hwProbeStarts = { param($Stop) @($Stop.Stopped | Where-Object { $_.method -ceq 'POST' -and $_.path -clike '*/start[?]*' }).Count }
+    $hwStop = Invoke-HwStop 'a failed probe' { param($Arm, $World)
+        $Arm.Hooks.Add(@{ method = 'POST'; path = "$jobId/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } }) } $script:VLiteS8ProbeStop
+    Assert ($hwStop.Result.writerImageProbe.status -ceq 'Failed' -and -not $hwStop.Result.writerImageProbe.Contains('read') -and -not $hwStop.Result.Contains('writerImageCapacity') -and
+        @($hwStop.Result.ledger | Where-Object { $_.resourceId -ceq $jobId })[0].executionStatus -ceq 'Failed' -and $hwStop.World.State.LogUrls.Count -eq 1 -and
+        (& $hwNoApps $hwStop) -and (& $hwProbeStarts $hwStop) -eq 1) 'Section 8: a failed probe was read, or phase 2 went on to the apps'
+    $hwStop = Invoke-HwStop 'a probe that does not end' { param($Arm, $World) $Arm.ExecutionPolls = 100000 } $script:VLiteS8ProbeStop -PollSeconds 300
+    Assert ($hwStop.Result.writerImageProbe.Contains('execution') -and -not $hwStop.Result.writerImageProbe.Contains('status') -and
+        @($hwStop.Stopped | Where-Object { $_.path -clike "$jobId/executions/*" }).Count -eq 9 -and $hwStop.World.State.LogUrls.Count -eq 1 -and
+        (& $hwNoApps $hwStop) -and (& $hwProbeStarts $hwStop) -eq 1) 'Section 8: the probe''s wait did not poll an unending execution to drv''s replicaTimeout plus 300 s, or phase 2 went on'
+    $hwStop = Invoke-HwStop 'a probe whose start is Unknown' { param($Arm, $World)
+        $Arm.Faults.Add(@{ method = 'POST'; path = "$jobId/start?*"; status = 500; body = '{"error":{"code":"InternalServerError"}}'; times = 1; apply = $true }) } `
+        "drv's capacity probe job vha-s8-$runId-drv's start is Unknown (StartJob failed: HTTP 500 InternalServerError); it is never replayed, and phase 2 stops before any writer exists"
+    Assert ((& $hwProbeStarts $hwStop) -eq 1 -and @($hwStop.Result.ledger | Where-Object { $_.resourceId -ceq $jobId })[0].executionStatus -ceq 'Dispatched' -and
+        -not $hwStop.Result.writerImageProbe.Contains('execution') -and $hwStop.World.State.LogUrls.Count -eq 1 -and (& $hwNoApps $hwStop)) 'Section 8: an Unknown probe start was replayed, or not left Dispatched'
+    $hwStop = Invoke-HwStop 'a probe whose line never appears' { param($Arm, $World) $World.State.ProbeLines = @() } $script:VLiteS8ProbePending
+    Assert ($hwStop.Result.writerImageProbe.status -ceq 'Succeeded' -and $hwStop.Result.writerImageProbe.read.status -ceq 'Pending' -and
+        $hwStop.Result.writerImageProbe.read.attempts -eq 60 -and -not $hwStop.Result.writerImageProbe.Contains('line') -and -not $hwStop.Result.Contains('writerImageCapacity') -and
+        $hwStop.World.State.LogUrls.Count -eq 61 -and (& $hwNoApps $hwStop)) 'Section 8: a probe line that never appears did not stop phase 2 as Pending after the read''s bound'
+    Assert ($script:VLiteS8ProbeStop -ceq 'drv''s capacity probe did not end Succeeded within drv''s replicaTimeout plus 300 s (section 8, F2d ruling 3); its output is not read, and phase 2 stops before any writer exists' -and
+        $script:VLiteS8ProbePending -ceq 'drv''s capacity probe line was not in the workspace within the read''s bound (section 8); phase 2 stops before any writer exists') 'The probe''s stops changed'
+    # Section 8: the scenario table declares no writer row's capacity terms yet, so by default phase 2 refuses after the
+    # probe with the pinned blocker; no budget is assumed. And a capacity file is admitted only after BOTH the writer
+    # rows' budget and the volume fit pass for that record and measurement: a w0 row over its budget refuses although
+    # the volume fits (S2: the restore peak is bounded by the allotment only through the budget).
+    $hwStop = Invoke-HwStop 'the scenario table''s undeclared capacity terms' { param($Arm, $World) $World.Seams.Remove('CapacityRows') } $script:VLiteS8CapacityRowsUndeclared
+    Assert ($hwStop.Result.writerImageProbe.read.status -ceq 'Found' -and -not $hwStop.Result.Contains('writerImageCapacity') -and (& $hwNoApps $hwStop) -and
+        $hwStop.World.State.LogUrls.Count -eq 2) 'Section 8: the default writer rows did not refuse with the pinned blocker after the probe, before w0'
+    Assert ($script:VLiteS8CapacityRowsUndeclared -ceq 'the scenario table declares no writer row''s capacity terms (S, planned snapshots and checkpoints and failed appends, section 8), so no capacity budget exists and none is assumed; phase 2 stops before any writer exists') 'The rows blocker changed'
+    $hwStop = Invoke-HwStop 'a writer row over its budget' { param($Arm, $World) $World.Seams.CapacityRows = $hwOverRows } 's8_capacity_refused: writer row budget'
+    Assert ($hwStop.Result.writerImageProbe.read.status -ceq 'Found' -and -not $hwStop.Result.Contains('writerImageCapacity') -and (& $hwNoApps $hwStop)) 'Section 8: a writer row over its budget did not refuse before w0 although the volume fits'
     # D2: a grant that never takes effect is 40 GETs of the reserved name 15 s apart, then the pinned stop: nothing is
     # published and no step job is created.
     $hwStop = Invoke-HwStop 'the evidence grant never takes effect' { param($Arm, $World)
         for ($i = 0; $i -lt 40; $i++) { $World.State.Ready.Enqueue(@{ Status = 403; Code = 'AuthorizationPermissionMismatch' }) } } $script:VLiteS8EvidenceNotReady
     Assert ($hwStop.World.State.Evidence.Count -eq 40 -and @($hwStop.World.State.Evidence | Where-Object { $_ -cne "GET $hwUrl$hwReadyName" }).Count -eq 0 -and
-        (@($hwStop.World.State.Sleeps) -join ',') -ceq ((@(15) * 39) -join ',') -and $hwStop.World.State.LogUrls.Count -eq 1 -and
+        (@($hwStop.World.State.Sleeps) -join ',') -ceq ((@(15) * 39) -join ',') -and $hwStop.World.State.LogUrls.Count -eq 2 -and
         -not $hwStop.Result.Contains('evidenceReady') -and -not $hwStop.Result.Contains('preflightEvidence') -and $hwStop.Result.Contains('secrets') -and
+        $null -eq $hwStop.Result.writerImageCapacity.file -and $null -eq $hwStop.Result.writerImageCapacity.approved_record -and
         @($hwStop.Stopped | Where-Object { $_.method -cne 'GET' -and $_.path -clike $hwStepJobs }).Count -eq 0) 'D2: the readiness stop is not 40 GETs 15 s apart, before any publish or step job'
     Assert ($script:VLiteS8EvidenceNotReady -ceq 'the run actor''s grant on the evidence container did not take effect within 40 GETs 15 s apart (h-wiring D2); phase 2 stops, and cleanup removes the run') 'The readiness stop changed'
     # A 200 on the reserved all-zero name is a foreign object in the run's container: the store's refusal, at once.
@@ -4006,6 +4275,19 @@ try {
             -not $hwStop.Result.Contains('drvGrants') -and @($hwStop.Stopped | Where-Object { $_.method -cne 'GET' -and $_.path -clike $hwStepJobs }).Count -eq 0) "D1: a changed object at $($case[0]) did not stop phase 2 at that object, before the seed"
     }
     Assert ($script:VLiteS8PreflightEvidenceRefusal -ceq 'the LA preflight''s evidence does not read back as the SHA-256 the phase-2 result recorded (h-wiring D1); phase 2 stops') 'The D1 refusal changed'
+    # Section 8: so is a capacity object, after the preflight's five: the approved record changed at its publisher's
+    # readback or at packet B's read; the capacity record keeps no reference.
+    $hwRecordSha = $e3Manifest.configurations.capacity.sha256
+    foreach ($case in @(@('the publisher''s readback', 1, 18), @('packet B''s read', 2, 19))) {
+        $hwGet = $case[1]
+        $hwStop = Invoke-HwStop "the approved record changed at $($case[0])" { param($Arm, $World)
+            $World.State.Tamper = { param($Url, $Bytes, $Count)
+                if ($Count -eq $hwGet -and $Url.EndsWith($hwRecordSha, [StringComparison]::Ordinal)) { $Bytes[$Bytes.Length - 1] = $Bytes[$Bytes.Length - 1] -bxor 1 }; , $Bytes }.GetNewClosure() } $script:VLiteS8CapacityEvidenceRefusal
+        Assert ($hwStop.World.State.Evidence.Count -eq $case[2] -and $hwStop.World.State.Evidence[16] -ceq "PUT $hwUrl`objects/$hwRecordSha" -and
+            $hwStop.Result.Contains('preflightEvidence') -and $null -eq $hwStop.Result.writerImageCapacity.approved_record -and $null -eq $hwStop.Result.writerImageCapacity.file -and
+            -not $hwStop.Result.Contains('drvGrants') -and @($hwStop.Stopped | Where-Object { $_.method -cne 'GET' -and $_.path -clike $hwStepJobs }).Count -eq 0) "Section 8: the approved record changed at $($case[0]) did not stop phase 2 at that object, before the seed"
+    }
+    Assert ($script:VLiteS8CapacityEvidenceRefusal -ceq 'the capacity evidence does not read back as the SHA-256 phase 2 generated it with (section 8); phase 2 stops') 'The capacity evidence refusal changed'
     # D2 and D3: a seed execution that does not end Succeeded stops the run after the step deleted its job, with the one
     # pinned message naming drv's grants: its output is never read, so a 403 cannot be told apart. No binding job runs.
     $hwStop = Invoke-HwStop 'a failed seed' { param($Arm, $World)
@@ -4013,17 +4295,17 @@ try {
     $hwSeedRecord = @($hwStop.Result.ledger | Where-Object { $_.resourceId -ceq $e3SeedJob })
     Assert ($hwStop.Result.seed.status -ceq 'Failed' -and -not $hwStop.Result.seed.Contains('output') -and -not $hwStop.Result.Contains('binding') -and
         $hwSeedRecord.Count -eq 1 -and $hwSeedRecord[0].result -ceq 'Absent' -and $hwSeedRecord[0].executionStatus -ceq 'Failed' -and
-        @($hwStop.Stopped | Where-Object { $_.path -clike "$e3BindingJob[?/]*" }).Count -eq 0 -and $hwStop.World.State.LogUrls.Count -eq 1) 'The seed stop did not come after its job''s delete, or read its output, or ran the binding'
+        @($hwStop.Stopped | Where-Object { $_.path -clike "$e3BindingJob[?/]*" }).Count -eq 0 -and $hwStop.World.State.LogUrls.Count -eq 2) 'The seed stop did not come after its job''s delete, or read its output, or ran the binding'
     Assert ($script:VLiteS8SeedStop.Contains('drv archive grants not yet effective')) 'The seed stop does not name drv''s grants'
     # The binding is the seed's check: an execution that does not end Succeeded, or lines that never appear, stop the run
     # before the checkpoint; a Failed binding's output is not read.
     $hwStop = Invoke-HwStop 'a failed binding' { param($Arm, $World)
         $Arm.Hooks.Add(@{ method = 'POST'; path = "$e3BindingJob/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } }) } $script:VLiteS8BindingStop
     Assert ($hwStop.Result.seed.status -ceq 'Succeeded' -and $hwStop.Result.binding.status -ceq 'Failed' -and $null -eq $hwStop.Result.binding.output -and
-        $hwStop.World.State.LogUrls.Count -eq 1 -and -not $hwStop.Result.Contains('product')) 'A failed binding did not stop phase 2, or its output was read'
+        $hwStop.World.State.LogUrls.Count -eq 2 -and -not $hwStop.Result.Contains('product')) 'A failed binding did not stop phase 2, or its output was read'
     $hwStop = Invoke-HwStop 'a binding whose lines never appear' { param($Arm, $World) $World.State.BindingLines = @() } $script:VLiteS8BindingPending
     Assert ($hwStop.Result.binding.status -ceq 'Succeeded' -and $hwStop.Result.binding.output.status -ceq 'Pending' -and $hwStop.Result.binding.output.lines.Count -eq 0 -and
-        $hwStop.World.State.LogUrls.Count -eq 61 -and -not $hwStop.Result.Contains('product')) 'Lines that never appear did not stop phase 2 as Pending after the read''s bound'
+        $hwStop.World.State.LogUrls.Count -eq 62 -and -not $hwStop.Result.Contains('product')) 'Lines that never appear did not stop phase 2 as Pending after the read''s bound'
     # h-wiring D6: an identity whose fresh readback names another principal or client ID, or that cannot be read, stops
     # phase 2 at the checkpoint with the pinned message, after the identities before it were retained; nothing after it
     # is retained. The fault is set when the binding job is deleted, so only the checkpoint's GET sees it, and the
@@ -4034,11 +4316,11 @@ try {
     $hwThrow = { param($B) throw $hwDeadline }.GetNewClosure()
     $hwSaved = @{}
     foreach ($case in @(
-        @('gw''s client ID changed', $identityId.gw, 'clientId', 22),
-        @('drv''s principal ID changed', $identityId.drv, 'principalId', 24),
-        @('gw''s read names w0', $identityId.gw, 'id', 22),
-        @('w0 unreadable', $identityId.w0, 'fault', 20),
-        @('w0''s body past its deadline', $identityId.w0, 'deadline', 20)
+        @('gw''s client ID changed', $identityId.gw, 'clientId', 31),
+        @('drv''s principal ID changed', $identityId.drv, 'principalId', 33),
+        @('gw''s read names w0', $identityId.gw, 'id', 31),
+        @('w0 unreadable', $identityId.w0, 'fault', 29),
+        @('w0''s body past its deadline', $identityId.w0, 'deadline', 29)
     )) {
         $hwId = $case[1]
         $hwField = $case[2]
@@ -4064,7 +4346,7 @@ try {
     $hwRetainedLedger = $hwStop.World.State.Blobs["$hwUrl$($hwStop.Result.checkpoint.ledger.name)"]
     Assert ($hwRetried.Count -eq 2 -and $hwRetried[1].operationId -ceq "$($hwRetried[0].operationId)-retry1" -and $null -ne $hwRetainedLedger -and
         $hwStop.Result.checkpoint.ledgerLines -eq $utf8.GetString($hwRetainedLedger.Bytes).Split([char]10).Count - 1 -and
-        $hwStop.World.State.Evidence.Count -eq 34) 'A job create retried before the checkpoint kept phase 2 from retaining the ledger'
+        $hwStop.World.State.Evidence.Count -eq 43) 'A job create retried before the checkpoint kept phase 2 from retaining the ledger'
     # h-wiring D4: a live run with the approval also reaches the checkpoint; the producer policy document's bytes, as the
     # start check read them from git at the approval's commit, are retained create-only last, and the run stops before
     # the packet, whose Expected lacks three image facts phase 2 has no source for (the reported conflict). The suite
@@ -4080,8 +4362,8 @@ try {
         $hwPolicyBlob = $hwStop.World.State.Blobs["$hwUrl$($hwPolicyRef.name)"]
         Assert ($null -ne $hwPolicyBlob -and [Convert]::ToBase64String($hwPolicyBlob.Bytes) -ceq [Convert]::ToBase64String($hwPolicyBytes) -and
             $hwPolicyRef.raw_sha256 -ceq $hwPolicyInputs.producerPolicyApproval.sha256 -and $hwPolicyRef.media_type -ceq 'application/json' -and
-            $hwPolicyRef.retention_revision -ceq $hwPolicyBlob.ETag -and $hwStop.World.State.Evidence.Count -eq 36 -and
-            $hwStop.World.State.Evidence[34] -ceq "PUT $hwUrl$($hwPolicyRef.name)") 'D4: the approved run did not retain the policy document''s bytes last, create-only, at the checkpoint'
+            $hwPolicyRef.retention_revision -ceq $hwPolicyBlob.ETag -and $hwStop.World.State.Evidence.Count -eq 45 -and
+            $hwStop.World.State.Evidence[43] -ceq "PUT $hwUrl$($hwPolicyRef.name)") 'D4: the approved run did not retain the policy document''s bytes last, create-only, at the checkpoint'
         $hwPolicyCommands = Get-VLiteS8PhaseTwoCommands $hwStop.Result.plan
         $hwPolicyPlanned = @($hwPolicyCommands | Where-Object { $_.step -ceq 'checkpoint' })
         Assert ($hwPolicyPlanned.Count -eq 19 -and $hwPolicyPlanned[17].object -ceq 'the producer policy document' -and
@@ -4484,6 +4766,7 @@ try {
     # coordinator's seven conditions, over the fake ARM. The suite installs a fixture catalog for them:
     # a step with a run-time value, one without, and one whose job name is exactly 32 characters.
     $f2gProduction = $script:VLiteS8DriverSteps
+    Update-HwCreatedAt @($e3Manifest)
     $f2gOperation = (Get-VLiteS8Sha256 $utf8.GetBytes('f2g-operation')).Substring(0, 32)
     $f2gCatalog = @(
         @{ step = 'status'; args = @('tenant-deployment', 'status', '--operation', '<operation>'); values = @{ operation = 'operation' } },
@@ -4515,6 +4798,7 @@ try {
             Ledger = [Collections.Generic.List[object]]::new() }
         Invoke-VLiteS8Provision $f2gPlan $run.Ledger $run.Transport $run.Persist
         $run.Material = Invoke-D3Keygen $f2gPlan
+        $run.Material.writerImageCapacity = $d3CapacityText
         $roles = if ($WithoutDrv) { @('w0', 'gw') } else { $script:VLiteS8AppOrder }
         $null = Invoke-VLiteS8ProvisionApps $f2gPlan $run.Ledger $roles $run.Material $run.Transport $run.Persist
         $run.Start = $arm.Requests.Count
@@ -4739,7 +5023,10 @@ try {
     $f2gLong = "driver step 'publish89' makes the job name 'vha-s8-$runId-drv-publish89' \(33 characters\), which doesn't fit the Container Apps job grammar \(2-32 characters, starting with a letter and ending alphanumeric\); a name is never truncated or hashed"
     $script:VLiteS8DriverSteps = @(@{ step = 'publish89'; args = @('control-state', 'publish'); values = @{} })
     foreach ($mode in 'ValidateInputs', 'Plan') {
-        $refused = Invoke-VLiteS8Qualification $mode $manifest $scratch $local { throw 'offline modes never call Azure' }
+        # A fresh copy, so the inputs' one-hour window doesn't decide this case (Update-HwCreatedAt).
+        $fresh = Copy-Doc $manifest
+        Update-HwCreatedAt @($fresh)
+        $refused = Invoke-VLiteS8Qualification $mode $fresh $scratch $local { throw 'offline modes never call Azure' }
         Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $f2gLong -and -not $refused.Contains('plan') -and
             -not $refused.Contains('commands')) "$mode admitted a step whose job name doesn't fit: $($refused.reasons -join '; ')"
     }
@@ -5002,11 +5289,19 @@ try {
         return $intent
     }
     $f2gStartGate = 'a start needs its confirmed step job with a flushed Dispatched start and no execution yet'
+    $f2gOnlyJobs = 'only a driver step job, a request step''s job or drv''s own job for its capacity probe is started or read by execution'
+    # Section 8 (F2d ruling 3): drv's own job is started by execution only for its capacity probe, before any app exists.
+    $f2gProbeIntent = New-F2gIntent @{ resourceId = $jobId }
+    $f2gProbeLedger = [Collections.Generic.List[object]]::new()
+    $f2gProbeLedger.Add(@{ resourceId = $appId.w0; resourceType = 'Microsoft.App/containerApps' })
+    $f2gProbeLedger.Add($f2gProbeIntent)
     foreach ($case in @(
         @(@{ action = 'StartJob'; id = $f2gJob.status }, $null, (New-F2gIntent @{}), 'a job execution request needs the plan'),
-        @(@{ action = 'StartJob'; id = $jobId }, $f2gPlan, (New-F2gIntent @{ resourceId = $jobId }), 'only a driver step job is started or read by execution'),
-        @(@{ action = 'StartJob'; id = $appId.w0 }, $f2gPlan, (New-F2gIntent @{}), 'only a driver step job is started or read by execution'),
-        @(@{ action = 'ListExecutions'; id = $jobId }, $f2gPlan, $null, 'only a driver step job is started or read by execution'),
+        @(@{ action = 'StartJob'; id = $jobId }, $f2gPlan, (New-F2gIntent @{ resourceId = $jobId }), $f2gStartGate),
+        @(@{ action = 'StartJob'; id = $jobId; ledger = $f2gProbeLedger }, $f2gPlan, $f2gProbeIntent, 'drv''s own job starts its capacity probe only before any writer or gateway exists \(section 8, F2d ruling 3\)'),
+        @(@{ action = 'GetExecution'; id = $jobId; name = 'bad name' }, $f2gPlan, $null, 'an execution request names one execution'),
+        @(@{ action = 'StartJob'; id = $appId.w0 }, $f2gPlan, (New-F2gIntent @{}), $f2gOnlyJobs),
+        @(@{ action = 'ListExecutions'; id = $appId.gw }, $f2gPlan, $null, $f2gOnlyJobs),
         @(@{ action = 'GetExecution'; id = $f2gJob.status; name = 'bad name' }, $f2gPlan, $null, 'an execution request names one execution'),
         @(@{ action = 'WaitExecution'; id = $f2gJob.status; deadlineSeconds = 60 }, $f2gPlan, $null, 'an execution request names one execution'),
         @(@{ action = 'StartJob'; id = "$provider/Microsoft.App/jobs/vha-s8-ffffffffffff-drv-status" }, $f2gPlan, $null, 'not exact plan-owned'),
@@ -5260,6 +5555,7 @@ try {
         Assert (@($f2gCap.Arm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'The capacity check wrote'
     }
     # Phase 2 reads the quota right after its start check and refuses before any write or ledger.
+    Update-HwCreatedAt @($e3Manifest)
     $f2gPhase = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
     $f2gImport = $e3TwoPlan.plan.imports[$registryId]
     $f2gTags = @{ vliteMeasurementOperation = $f2gImport.operationId; vliteMeasurementPlan = $f2gImport.planSha256; vliteMeasurementBody = $f2gImport.bodySha256 }
@@ -5463,18 +5759,20 @@ try {
         $env:AZURE_CONFIG_DIR = $h1SavedConfig
     }
 
-    # The command lists: a step's start is its one POST, with no body, on a step job; only a step
-    # job's executions and the reused environment's usages are read.
+    # The command lists: a step's start is its one POST, with no body, on a step job or drv's own job (its capacity
+    # probe, section 8); only those jobs' executions and the reused environment's usages are read.
     $f2gStartPath = "$($f2gJob.status)/start?api-version=2024-03-01"
     foreach ($case in @(
         @($f2gPlan, 'a start with a body', (New-VLiteS8ArmCommand 'step' 'x' 'POST' $f2gStartPath 'start' @{ template = @{} }), "starts beyond the run's driver step jobs"),
-        @($f2gPlan, 'the driver job''s start', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), "starts beyond the run's driver step jobs"),
+        @($f2gPlan, 'the driver job''s start with a body', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start' @{ template = @{} }), "starts beyond the run's driver step jobs"),
+        @($phase1Plan, 'the driver job''s start in phase 1', (New-VLiteS8ArmCommand 'image' 'x' 'POST' "$jobId/start?api-version=2024-03-01" 'start'), 'starts beyond'),
         @($f2gPlan, 'a stop', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$($f2gJob.status)/stop?api-version=2024-03-01" 'stop'), 'starts beyond'),
         @($f2gPlan, 'a start under another API version', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$($f2gJob.status)/start?api-version=2023-05-01" 'start'), 'starts beyond'),
         @($f2gPlan, 'an app restart', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$($appId.w0)/restart?api-version=2024-03-01" 'restart'), 'starts beyond'),
         @($f2gPlan, 'another run''s step start', (New-VLiteS8ArmCommand 'step' 'x' 'POST' "$provider/Microsoft.App/jobs/vha-s8-ffffffffffff-drv-status/start?api-version=2024-03-01" 'start'), 'starts beyond'),
         @($f2gPlan, 'the test environment''s usages', (New-VLiteS8ArmCommand 'run' 'x' 'GET' "$($originals[2].id)/usages?api-version=2024-03-01" 'list'), 'reads beyond'),
-        @($f2gPlan, 'the driver job''s executions', (New-VLiteS8ArmCommand 'step' 'x' 'GET' "$jobId/executions?api-version=2024-03-01" 'list'), 'reads beyond'),
+        @($f2gPlan, 'the driver job''s named execution', (New-VLiteS8ArmCommand 'step' 'x' 'GET' "$jobId/executions/vha-s8-x-1?api-version=2024-03-01" 'execution'), 'reads beyond'),
+        @($phase1Plan, 'the driver job''s executions in phase 1', (New-VLiteS8ArmCommand 'image' 'x' 'GET' "$jobId/executions?api-version=2024-03-01" 'list'), 'reads beyond'),
         @($f2gPlan, 'an app''s revisions', (New-VLiteS8ArmCommand 'step' 'x' 'GET' "$($appId.w0)/revisions?api-version=2024-03-01" 'list'), 'reads beyond'),
         @($f2gPlan, 'a named execution', (New-VLiteS8ArmCommand 'step' 'x' 'GET' "$($f2gJob.status)/executions/vha-s8-x-1?api-version=2024-03-01" 'execution'), 'reads beyond'),
         @($phase1Plan, 'a step start in phase 1', (New-VLiteS8ArmCommand 'image' 'x' 'POST' $f2gStartPath 'start'), 'starts beyond'),

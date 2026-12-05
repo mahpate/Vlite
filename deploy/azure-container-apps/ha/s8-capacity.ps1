@@ -452,8 +452,12 @@ function Assert-VLiteS8CapacityVolume($Record, $Measurement, [string]$Cpu) {
     if ($wanted -gt ([decimal]$allotment) -or $wanted -gt ([decimal]$Measurement.volume.available_bytes)) {
         throw 's8_capacity_refused: budget volume fit'
     }
+    # The probe's statvfs on ACA's EmptyDir is the node's disk (S2's live measurement), not this allotment, so the
+    # restore peak is bounded by both here, whether or not the writer rows' budget was measured first.
     $peak = Add-VLiteS8CapacityU64 $Record.restore_envelope.additional_peak_bytes $Record.free_reserve_bytes
-    if ($peak -gt ([decimal]$Measurement.volume.available_bytes)) { throw 's8_capacity_refused: restore volume fit' }
+    if ($peak -gt ([decimal]$allotment) -or $peak -gt ([decimal]$Measurement.volume.available_bytes)) {
+        throw 's8_capacity_refused: restore volume fit'
+    }
     if ($Record.restore_envelope.additional_peak_inodes -gt ([decimal]$Measurement.volume.available_inodes)) {
         throw 's8_capacity_refused: restore inode fit'
     }

@@ -9,7 +9,10 @@
 # GatewayHttpConcurrency, SafetyMarginMs, WriterAudience, plus runtime inputs.
 # Legacy requires ShareName/WriterStorageName/AllowUnqualifiedWriterStorage.
 # WriterProfile disposable-v1 instead requires WriterImageRoot, AuthorityTarget
-# (exactly ArchiveTarget), WriterMaxUnarchivedCommits/WriterMaxUnarchivedBytes.
+# (exactly ArchiveTarget), WriterMaxUnarchivedCommits/WriterMaxUnarchivedBytes,
+# and its writer's Secrets add writer-image-capacity-g<SecretGeneration>, the
+# measured capacity file (vlite.writer-image-capacity/1, at most 16384 bytes)
+# that --writer-image-capacity-file reads (dd009-s8-readiness.md section 8).
 # Per enabled role: <Role>Name/Cpu/Memory/IdentityId/StartupBudgetSeconds/
 # TerminationGracePeriodSeconds; backends also require <Role>StopBudgetMs.
 # EnableReaders adds ReaderAudience/MinReplicas/MaxReplicas/HttpConcurrency and
@@ -513,7 +516,11 @@ function New-VLiteHaAppTemplate {
                 '--authority-target-file', '/run/vlite/archive-target.json',
                 '--archive-policy-file', '/run/vlite/archive-policy.json')
             if ($disposable) {
-                $arguments = @('--writer-profile', 'disposable-v1', '--writer-image-root', $Config.WriterImageRoot) +
+                # Section 8: the disposable-v1 writer starts only with its measured capacity file, projected
+                # beside the archive policy; the S8 harness's w0 set (s8-secrets.ps1) is this set.
+                $files['writer-image-capacity'] = 'writer-image-capacity.json'
+                $arguments = @('--writer-profile', 'disposable-v1', '--writer-image-root', $Config.WriterImageRoot,
+                    '--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json') +
                     $arguments[1..($arguments.Count - 1)]
             }
             if ($Config['InitializeTenant']) {
@@ -562,6 +569,9 @@ function New-VLiteHaAppTemplate {
                 -Expected $Config.ArchiveTarget -Label 'Writer archive target projection'
             Assert-VLiteHaConfigDocument -Json $Secrets["archive-policy-g$generation"] `
                 -Expected (New-VLiteHaWriterArchivePolicy -Config $Config) -Label 'Writer archive policy projection'
+            if ($disposable -and [Text.Encoding]::UTF8.GetByteCount($Secrets["writer-image-capacity-g$generation"]) -gt 16384) {
+                throw 'Writer image capacity file exceeds the runtime 16384-byte limit (capacity.rs MAX_CAPACITY_FILE_BYTES).'
+            }
         } elseif ($Role -eq 'Reader') {
             Assert-VLiteHaConfigDocument -Json $Secrets["reader-config-g$generation"] `
                 -Expected (New-VLiteHaReaderApplyConfig -Config $Config -IsolatedPins:$IsolatedReaderPins) `

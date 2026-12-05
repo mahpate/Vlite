@@ -29,6 +29,12 @@ with a fixed bound; an absent line is Pending, never a default.
   bound and decides nothing, so a bound in which no response came is Pending with response $null.
   The query text (text/plain) and the deciding response's bytes (application/json) are retained through
   the C4 retention context (New-VLiteS8C4Artifact), and their ArtifactRefs are returned.
+- Read-VLiteS8StepLine reads the capacity probe's one bare stdout line (dd009-s8-readiness.md section 8) in
+  the same GET form, with the same bound, waits and deadline rule. Get-VLiteS8LogLineQuery is the same
+  execution query with no marker filter, since the probe prints one compact JSON line and nothing else on
+  success. Found is exactly one non-empty line, printable ASCII and at most MAX_LINE; a second non-empty line
+  refuses at once. It retains nothing, because phase 2 reads it before its evidence container is ready: the
+  record keeps the query's and the deciding response's exact bytes for its caller.
 - Test-VLiteS8LogQueryAccess is the preflight before phase 2 (the coordinator's ruling: the run actor gets
   no grant on the workspace, and none is ever created for it). One pinned read in the same GET form,
   `ContainerAppConsoleLogs | take 0`, proves that the run actor can query the workspace and that the
@@ -128,14 +134,20 @@ $script:VLiteS8LogAccessIntervalSeconds = 15
 $script:VLiteS8LogAccessRefusal = "s8_log_refused: the run actor cannot query the environment's Log Analytics workspace; " +
     'phase 2 does not start (no grant is ever created for it)'
 
-function Assert-VLiteS8LogTarget($JobName, $ExecutionName, $Markers) {
+function Assert-VLiteS8LogExecution($JobName, $ExecutionName) {
     # No grammar admits a quote, a backslash or whitespace, so each value is safe inside a KQL single-quoted
     # literal, where only a quote ends it and a backslash is the only escape
     # (https://learn.microsoft.com/kusto/query/scalar-data-types/string); anything else refuses before a query
-    # exists. Returns the markers in their requested order.
+    # exists.
     if ($JobName -isnot [string] -or $JobName -cnotmatch $script:VLiteS8LogJobPattern) { throw 's8_log_refused: job' }
     if ($ExecutionName -isnot [string] -or -not $ExecutionName.StartsWith("$JobName-", [StringComparison]::Ordinal) -or
         $ExecutionName.Substring($JobName.Length + 1) -cnotmatch $script:VLiteS8LogExecutionSuffixPattern) { throw 's8_log_refused: execution' }
+}
+
+function Assert-VLiteS8LogTarget($JobName, $ExecutionName, $Markers) {
+    # The job and execution as Assert-VLiteS8LogExecution admits them, then the markers by their grammar. Returns the
+    # markers in their requested order.
+    Assert-VLiteS8LogExecution $JobName $ExecutionName
     $list = @($Markers)
     if ($null -eq $Markers -or $list.Count -lt 1 -or $list.Count -gt $script:VLiteS8LogMaxMarkers) { throw 's8_log_refused: marker' }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -147,18 +159,31 @@ function Assert-VLiteS8LogTarget($JobName, $ExecutionName, $Markers) {
     return ,([string[]]$list)
 }
 
-function Get-VLiteS8LogQuery($JobName, $ExecutionName, $Markers) {
-    # The exact KQL text: that job, that execution's replicas, lines that start with a marker and one space,
-    # projected and ordered so one ingested state has one response. The preflight proves each column exists.
-    # == and startswith_cs compare case-sensitively (https://learn.microsoft.com/kusto/query/datatypes-string-operators,
+function Get-VLiteS8LogExecutionQuery([string]$JobName, [string]$ExecutionName, [string]$Where) {
+    # The exact KQL text over one admitted execution: that job, that execution's replicas, then the caller's own
+    # filter clause (empty for a bare line), projected and ordered so one ingested state has one response. The
+    # preflight proves each column exists. == and startswith_cs compare case-sensitively
+    # (https://learn.microsoft.com/kusto/query/datatypes-string-operators,
     # https://learn.microsoft.com/kusto/query/startswith-cs-operator).
-    $list = Assert-VLiteS8LogTarget $JobName $ExecutionName $Markers
-    $lines = @(foreach ($marker in $list) { "Log startswith_cs '$marker '" }) -join ' or '
     $projection = (@($script:VLiteS8LogColumns | ForEach-Object { $_[0] }) -join ', ')
     return "$($script:VLiteS8LogSchema.Table) | where _ResourceId =~ '$script:VLiteS8EnvironmentId'" +
-        " | where JobName == '$JobName' | where ContainerGroupName startswith_cs '$ExecutionName-'" +
-        " | where $lines | project $projection, $($script:VLiteS8LogSchema.IngestionColumn[0]) = ingestion_time()" +
+        " | where JobName == '$JobName' | where ContainerGroupName startswith_cs '$ExecutionName-'" + $Where +
+        " | project $projection, $($script:VLiteS8LogSchema.IngestionColumn[0]) = ingestion_time()" +
         ' | order by TimeGenerated asc, ContainerGroupName asc, Log asc'
+}
+
+function Get-VLiteS8LogQuery($JobName, $ExecutionName, $Markers) {
+    # A driver step's marker lines: the execution's rows whose line starts with a marker and one space.
+    $list = Assert-VLiteS8LogTarget $JobName $ExecutionName $Markers
+    $lines = @(foreach ($marker in $list) { "Log startswith_cs '$marker '" }) -join ' or '
+    return (Get-VLiteS8LogExecutionQuery $JobName $ExecutionName " | where $lines")
+}
+
+function Get-VLiteS8LogLineQuery($JobName, $ExecutionName) {
+    # The capacity probe's bare line (dd009-s8-readiness.md section 8): every row of that execution, with no marker
+    # filter, since the probe prints one compact JSON line and nothing else on success (C2a).
+    Assert-VLiteS8LogExecution $JobName $ExecutionName
+    return (Get-VLiteS8LogExecutionQuery $JobName $ExecutionName '')
 }
 
 function Get-VLiteS8LogTimespan($NotBeforeUtc, $PollUtc) {
@@ -331,16 +356,21 @@ function ConvertFrom-VLiteS8LogResponse($Response) {
     return ,$rows.ToArray()
 }
 
+function Assert-VLiteS8LogRow($row, [string]$JobName, [string]$prefix) {
+    # Every row must be the job's and one of the execution's replicas (<execution>-<suffix>), or the response is foreign.
+    if ($row.environment -ine $script:VLiteS8EnvironmentId -or $row.job -cne $JobName -or -not $row.replica.StartsWith($prefix, [StringComparison]::Ordinal) -or
+        $row.replica.Length -le $prefix.Length) { throw 's8_log_refused: foreign' }
+}
+
 function Find-VLiteS8LogLines($Rows, [string]$JobName, [string]$ExecutionName, [string[]]$Markers) {
-    # Every row must be the job's and one of the execution's replicas (<execution>-<suffix>), or the response is
-    # foreign. A row claims a marker when its line starts with it and no digit continues the version, so
+    # Every row must be the job's and one of the execution's replicas (Assert-VLiteS8LogRow). A row claims a marker when
+    # its line starts with it and no digit continues the version, so
     # vlite.x/12 is not vlite.x/1's. A claimed line must be "<marker> <rest>", printable ASCII, at most MAX_LINE,
     # and the only one for its marker. Unclaimed lines are ignored. Returns marker -> line and measured delay.
     $prefix = "$ExecutionName-"
     $found = [ordered]@{}
     foreach ($row in $Rows) {
-        if ($row.environment -ine $script:VLiteS8EnvironmentId -or $row.job -cne $JobName -or -not $row.replica.StartsWith($prefix, [StringComparison]::Ordinal) -or
-            $row.replica.Length -le $prefix.Length) { throw 's8_log_refused: foreign' }
+        Assert-VLiteS8LogRow $row $JobName $prefix
         $line = $row.line
         foreach ($marker in $Markers) {
             if ($line -cnotmatch ('\A' + [regex]::Escape($marker) + '(?![0-9])')) { continue }
@@ -401,6 +431,62 @@ function Read-VLiteS8StepOutput($Channel, $JobName, $ExecutionName, $Markers, $N
     }
     # The bound is spent and a marker still has no line: Pending, with no lines at all.
     return (Complete-VLiteS8LogRead 'Pending' ([ordered]@{}) $query $deciding $requests $Retention $delays)
+}
+
+function Find-VLiteS8LogLine($Rows, [string]$JobName, [string]$ExecutionName) {
+    # The capacity probe's bare line (section 8): every row must be the job's and one of the execution's replicas, as
+    # for marker lines. An empty Log is skipped; the one non-empty line must be printable ASCII and at most MAX_LINE, and
+    # a second one refuses at once, whatever it says. Returns the line and its measured delay, or $null before it arrives.
+    $prefix = "$ExecutionName-"
+    $one = $null
+    foreach ($entry in $Rows) {
+        Assert-VLiteS8LogRow $entry $JobName $prefix
+        $text = $entry.line
+        if ($text.Length -eq 0) { continue }
+        if ($text.Length -gt $script:VLiteS8LogMaxLine -or $text -cnotmatch '\A[\x20-\x7e]+\z') { throw 's8_log_refused: line' }
+        if ($null -ne $one) { throw 's8_log_refused: line-count' }
+        $one = @{ line = $text; delaySeconds = $entry.delaySeconds }
+    }
+    return $one
+}
+
+function Read-VLiteS8StepLine($Channel, $JobName, $ExecutionName, $NotBeforeUtc) {
+    # The capacity probe's one stdout line (dd009-s8-readiness.md section 8; C2a prints one compact JSON line and
+    # nothing else on success): its execution's rows in Read-VLiteS8StepOutput's GET form, with the same fixed bound,
+    # waits, window and body deadline rule, and no marker. Found is exactly one non-empty line; rows of another job or
+    # execution, a second non-empty line, or a line that is not printable ASCII within MAX_LINE refuse at once. After
+    # the bound with no line it is Pending, with no line. It retains nothing: phase 2 reads it before its evidence
+    # container is ready, so the record keeps the query's exact bytes and the deciding response's (none when no GET's
+    # body came within its deadline) for its caller. Every input refuses before the first request.
+    # Returns @{ status = Found|Pending; line; query = <byte[]>; response = <byte[]> or $null; responseSha256;
+    # attempts = GETs sent; delaySeconds }.
+    Assert-VLiteS8LogChannel $Channel
+    $query = Get-VLiteS8LogLineQuery $JobName $ExecutionName
+    if ($NotBeforeUtc -isnot [DateTime] -or $NotBeforeUtc.Kind -ne [DateTimeKind]::Utc) { throw 's8_log_refused: not-before' }
+    $decided = $null
+    $sent = 0
+    $one = $null
+    for ($poll = 1; $poll -le $script:VLiteS8LogAttempts; $poll++) {
+        if ($poll -gt 1) { & $Channel.Sleep $script:VLiteS8LogIntervalSeconds }
+        $url = Get-VLiteS8LogUrl $Channel.WorkspaceCustomerId $query (Get-VLiteS8LogTimespan $NotBeforeUtc (& $Channel.Clock))
+        # A body past its deadline (coordinator ruling 5) is no answer: a GET of the bound that decides nothing.
+        $noAnswer = $false
+        try { $answer = & $Channel.Send $url } catch {
+            if (-not [string]::Equals($_.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { throw }
+            $noAnswer = $true
+        }
+        $sent++
+        if ($noAnswer) { continue }
+        $rows = ConvertFrom-VLiteS8LogResponse $answer
+        $decided = [byte[]]$answer.Body.Clone()
+        $one = Find-VLiteS8LogLine $rows $JobName $ExecutionName
+        if ($null -ne $one) { break }
+    }
+    $record = @{ status = 'Pending'; line = $null; query = [Text.Encoding]::UTF8.GetBytes($query); response = $decided
+        responseSha256 = $null; attempts = $sent; delaySeconds = $null }
+    if ($null -ne $decided) { $record.responseSha256 = Get-VLiteS8Sha256 $decided }
+    if ($null -ne $one) { $record.status = 'Found'; $record.line = $one.line; $record.delaySeconds = $one.delaySeconds }
+    return $record
 }
 
 function ConvertTo-VLiteS8LogTimestamp($Value) {

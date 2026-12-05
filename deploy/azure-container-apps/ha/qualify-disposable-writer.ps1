@@ -11,9 +11,10 @@ GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds v
 from candidateSha (s8-build.ps1) into the manifest directory and prints the tools block.
 Run and Image refuse until the coordinator's go. Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
-run-actor check, the LA preflight and the creates, then (h-wiring) the evidence container's
-readiness, the seed and binding steps and the checkpoint, where it stops; only the suites call it
-until then.
+run-actor check, the LA preflight and the creates (section 8: drv's job first, then its one
+capacity probe execution and w0's capacity file, and only then w0 and gw), then (h-wiring) the
+evidence container's readiness, the seed and binding steps and the checkpoint, where it stops; only
+the suites call it until then.
 
 Schema s8-inputs version 7 follows decision 20, with decision 25's documents and tools, the
 harness's own tool build (D3 ruling 1), slice F's retired configuration records, decision 36
@@ -55,6 +56,10 @@ item 6's run actor and the h-wiring rulings' workspace and producer policy:
   seed-publish's output (23(c)), so no input names it (decision 35(h) ruling 3).
 - (g) Zero unarchived budgets are valid; both must equal the disposable_writer block
   of the archive policy recorded as configurations.budget.
+- (section 8, decision 24(d)) configurations.capacity is the approved capacity record
+  (vlite.s8-capacity-record/1, s8-capacity.ps1), bound by its sha256: no fixture or product test
+  profile is admitted. Phase 2 generates w0's capacity file from it, the receipt's binary and
+  platform and drv's probe line, and w0's args name that file.
 - The help capture must contain the frozen S2 help line and every required flag.
 - Bodies are redacted app and job bodies (secret names only). Admission keeps each in
   the qual environment, on the receipt digest and its own run identity, with no file
@@ -84,7 +89,8 @@ subscription/RG-scoped; s8-arm-transport.ps1 maps them to ARM. Inventory returns
 resources/groups/assignments/routes/safety/sharedReferences. GETs return id/status/settled and,
 for Present, operationId/planSha256/bodySha256/tags. "settled" must represent reconciled
 provider operations, not just HTTP success. A driver step (item 5, s8-driver-steps.ps1) adds
-StartJob, ListExecutions, GetExecution and WaitExecution on its own step job only, and phase 2
+StartJob, ListExecutions, GetExecution and WaitExecution on its own step job only; drv's own job
+takes the same four for its one capacity probe (section 8), before any app exists, and phase 2
 reads EnvironmentUsages of the reused environment once. Persistence callbacks (New-VLiteS8LedgerWriter)
 append and fsync exact ledger records outside the checkout; failure blocks dispatch.
 Read-VLiteS8Ledger rebuilds the latest record of each operation.
@@ -96,7 +102,8 @@ principal its identity's readback recorded, and the run actor's grant binds the 
 Planned (after an exact-absence GET) and Dispatched are flushed before the PUT; a failed or
 unconfirmed create is Unknown and is never replayed.
 Apps and the driver job (slice D3, Invoke-VLiteS8ProvisionApps) follow once every D2 operation
-is Confirmed. Each body is the admitted redacted body plus the run tags and the run ACR pulled
+is Confirmed: drv's job, then (section 8, F2d ruling 3) its probe and the capacity file, then w0 and
+gw. Each body is the admitted redacted body plus the run tags and the run ACR pulled
 with the role's own identity; the ledger hashes that, and the PUT alone adds the secret values
 (s8-secrets.ps1) from this process's keygen material, so app creation never resumes in another
 process. The plan has no reader app, and provisioning refuses rd: readers on seeded tenants are absent in this delivery (decision 32).
@@ -144,10 +151,13 @@ $script:VLiteS8ManagedGroupId = "/subscriptions/$script:VLiteS8Subscription/reso
 $script:VLiteS8EnvironmentId = "$script:VLiteS8Root/providers/Microsoft.App/managedEnvironments/vlite-ha-qual-env-20261128"
 $script:VLiteS8WriterProfile = 'disposable-v1'
 $script:VLiteS8ServerCommand = '/usr/local/bin/vlite-server'
-# Frozen help text, dd009-s2-interface.md section 1; any change is an interface change.
-$script:VLiteS8HelpLine = '[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] (disposable-v1 only)'
+# Frozen help text, dd009-s2-interface.md section 1 as C2d extended it (dd009-s2-image.md, "C2d, part 1": the
+# capacity file flag); any change is an interface change.
+$script:VLiteS8HelpLine = '[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] (disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)'
 $script:VLiteS8Flags = @('--serve-mode', '--gateway-trust-file', '--authority-target-file', '--archive-policy-file',
-    '--reader-apply-file', '--writer-profile', '--writer-image-root')
+    '--reader-apply-file', '--writer-profile', '--writer-image-root', '--writer-image-capacity-file')
+# Section 8: the path w0's --writer-image-capacity-file names, its projected capacity secret's file.
+$script:VLiteS8CapacityFilePath = "$script:VLiteS8SecretMount/$($script:VLiteS8SecretFiles['writer-image-capacity-g1'])"
 $script:VLiteS8ImageRepository = 'vlite-s8'
 $script:VLiteS8DockerTarget = 'api'
 $script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'runActor', 'candidateSha', 'harnessSha', 'image', 'collector',
@@ -318,7 +328,8 @@ function Get-VLiteS8RunIds([string]$RunId) {
 }
 
 function Get-VLiteS8PlanResources([string]$RunId) {
-    # Creation order: the imported registry, identities, storage, then the apps and job, then one
+    # Plan order: the imported registry, identities, storage, then the apps and job (phase 2 creates drv's job first,
+    # for its capacity probe, section 8), then one
     # job per driver step, which only its step creates (item 5), then one job per request step's
     # planned (step, n), which phase 2 creates before the checkpoint (decision 41). A step whose job
     # name can't fit the job grammar refuses here, so every plan refuses it.
@@ -581,23 +592,76 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     }
     Assert-VLiteS8SecretProjection $Role $secretNames $volumes $container $label
     $arguments = @($container.args)
+    $capacityFlags = @($arguments | Where-Object { [string]::Equals([string]$_, '--writer-image-capacity-file', [StringComparison]::Ordinal) }).Count
     switch ($Role) {
         # Ruling A: w0 is disposable-v1. Decision 23 retired the legacy seed writer of 20(a):
-        # seed-publish creates the marked record, and no legacy writer runs on one.
+        # seed-publish creates the marked record, and no legacy writer runs on one. Section 8: its root
+        # is a direct child of /data, whose volume drv's probe measures through the root's parent.
         { $_ -ceq 'w0' } {
-            $root = [array]::IndexOf($arguments, '--writer-image-root')
+            $root = Get-VLiteS8ArgumentValue ([string[]]$arguments) '--writer-image-root'
+            $direct = $null -ne $root
+            if ($direct) { try { Assert-VLiteS8ImageRoot $root } catch { $direct = $false } }
             if (-not (Test-VLiteS8ArgPair $arguments '--writer-profile' 'disposable-v1') -or
-                -not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or $root -lt 0 -or $root + 1 -ge $arguments.Count -or
-                $arguments[$root + 1] -cnotmatch '\A/data/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\z') {
-                throw "$label must run --writer-profile disposable-v1 with --writer-image-root under /data (ruling A: no legacy writer runs on a marked record)"
+                -not (Test-VLiteS8ArgPair $arguments '--serve-mode' 'writer') -or -not $direct) {
+                throw "$label must run --writer-profile disposable-v1 with --writer-image-root a direct child of /data (ruling A: no legacy writer runs on a marked record; section 8: drv's probe measures that root's parent, the /data volume)"
             }
+            # Section 8: the writer starts only with the capacity file phase 2 generates, its own projected secret.
+            if ($capacityFlags -ne 1 -or -not (Test-VLiteS8ArgPair $arguments '--writer-image-capacity-file' $script:VLiteS8CapacityFilePath)) {
+                throw "$label must pass --writer-image-capacity-file $script:VLiteS8CapacityFilePath once: the measured capacity file phase 2 generates (section 8)"
+            }
+            $null = Get-VLiteS8DataVolume $Body $label
             # F2 ruling 4: the product refuses these at startup (writer_memory_bindings_unsupported); admission refuses first.
             if ($arguments -ccontains '--memory-bindings-file' -or
                 @($environment | Where-Object { $_.name -ceq 'VLITE_MEMORY_BINDINGS_FILE' }).Count) {
                 throw "$label must not configure memory bindings (--memory-bindings-file or VLITE_MEMORY_BINDINGS_FILE): a disposable-v1 writer serves none (decision 27(a))"
             }
         }
-        'gw' { if ($arguments.Count -eq 0 -or $arguments[0] -cne 'gateway') { throw "$label must run the gateway subcommand" } }
+        'gw' {
+            if ($arguments.Count -eq 0 -or $arguments[0] -cne 'gateway') { throw "$label must run the gateway subcommand" }
+            if ($capacityFlags -ne 0) { throw "$label must not pass --writer-image-capacity-file: only w0 reads the capacity file (section 8)" }
+        }
+        # F2d ruling 1: drv's own template is the capacity probe on the writers' volume spec.
+        { [string]::Equals($_, 'drv', [StringComparison]::Ordinal) } { Assert-VLiteS8ProbeBody $Body $arguments $Context $label }
+    }
+}
+
+function Get-VLiteS8DataVolume($Body, [string]$Label) {
+    # Section 8: the writers' volume spec, which drv's probe measures: one EmptyDir named vlite-data, the one mount at
+    # /data or under it.
+    $template = $Body.properties.template
+    $container = @($template.containers)[0]
+    $volumes = @(@($template.volumes) | Where-Object { $_ -is [Collections.IDictionary] -and [string]::Equals([string]$_.name, 'vlite-data', [StringComparison]::Ordinal) })
+    $mounts = @(@($container.volumeMounts) | Where-Object { $_ -is [Collections.IDictionary] -and [string]::Equals([string]$_.volumeName, 'vlite-data', [StringComparison]::Ordinal) })
+    $under = @(@($container.volumeMounts) | Where-Object { $_ -is [Collections.IDictionary] -and $_.mountPath -is [string] -and
+        ([string]::Equals($_.mountPath, '/data', [StringComparison]::Ordinal) -or $_.mountPath.StartsWith('/data/', [StringComparison]::Ordinal)) })
+    if ($volumes.Count -ne 1 -or -not [string]::Equals([string]$volumes[0].storageType, 'EmptyDir', [StringComparison]::Ordinal) -or
+        $mounts.Count -ne 1 -or -not [string]::Equals([string]$mounts[0].mountPath, '/data', [StringComparison]::Ordinal) -or $under.Count -ne 1) {
+        throw "$Label must mount one vlite-data EmptyDir at /data and nothing else at or under it: the writers' volume spec, which drv's probe measures (section 8)"
+    }
+    return @{ volume = $volumes[0]; mount = $mounts[0] }
+}
+
+function Assert-VLiteS8ProbeBody($Body, $Arguments, [Collections.IDictionary]$Context, [string]$Label) {
+    # F2d ruling 1 (section 8): drv's admitted body is the probe's command line, started with no template override,
+    # so it measures exactly the writers' volume: w0's root, w0's vlite-data volume and mount, and w0's resources,
+    # since ACA sizes a replica's ephemeral storage by its vCPUs.
+    $writer = $null
+    if ($Context.admitted -is [Collections.IDictionary] -and $Context.admitted.Contains('w0')) { $writer = $Context.admitted['w0'] }
+    if ($writer -isnot [Collections.IDictionary]) { throw "$Label is admitted against bodies.w0, which is admitted first" }
+    $writerContainer = @($writer.properties.template.containers)[0]
+    $probe = @('writer-image-probe', '--writer-image-root', [string](Get-VLiteS8ArgumentValue ([string[]]@($writerContainer.args)) '--writer-image-root'))
+    if (-not [string]::Equals((ConvertTo-VLiteS8Canonical @($Arguments)), (ConvertTo-VLiteS8Canonical $probe), [StringComparison]::Ordinal)) {
+        throw "$Label args must be exactly the capacity probe, writer-image-probe --writer-image-root with w0's root (F2d ruling 1)"
+    }
+    $data = Get-VLiteS8DataVolume $Body $Label
+    $writerData = Get-VLiteS8DataVolume $writer 'bodies.w0'
+    if (-not [string]::Equals((ConvertTo-VLiteS8Canonical $data.volume), (ConvertTo-VLiteS8Canonical $writerData.volume), [StringComparison]::Ordinal) -or
+        -not [string]::Equals((ConvertTo-VLiteS8Canonical $data.mount), (ConvertTo-VLiteS8Canonical $writerData.mount), [StringComparison]::Ordinal)) {
+        throw "$Label vlite-data volume and mount must equal w0's (F2d ruling 1)"
+    }
+    if (-not [string]::Equals((ConvertTo-VLiteS8Canonical @($Body.properties.template.containers)[0].resources),
+            (ConvertTo-VLiteS8Canonical $writerContainer.resources), [StringComparison]::Ordinal)) {
+        throw "$Label resources must equal w0's: ACA sizes a replica's ephemeral storage by its vCPUs (F2d ruling 1)"
     }
 }
 
@@ -708,6 +772,14 @@ function Test-VLiteS8Inputs {
         }
         Check-Exact $Inputs.configurations @('lifecycleFault', 'capacity', 'budget', 'localImageHelp') 'configurations'
         foreach ($name in @($Inputs.configurations.Keys)) { Check-Record $Inputs.configurations[$name] "configurations.$name" }
+        # Section 8 (decision 24(d)): the approved capacity record, bound by its approved sha256; s8-capacity.ps1
+        # admits no fixture or product test profile.
+        try {
+            $null = Read-VLiteS8CapacityRecord (Read-VLiteS8RecordBytes $InputRoot $Inputs.configurations.capacity 'configurations.capacity') `
+                $Inputs.configurations.capacity.sha256
+        } catch {
+            throw "configurations.capacity must be the approved capacity record (vlite.s8-capacity-record/1, section 8): $($_.Exception.Message)"
+        }
         # G2: the S2 flags and their frozen help line, from the image's own help output.
         $help = Read-VLiteS8RecordText $InputRoot $Inputs.configurations.localImageHelp 'configurations.localImageHelp'
         if (-not $help.Contains($script:VLiteS8HelpLine)) {
@@ -828,9 +900,10 @@ function Test-VLiteS8Inputs {
             throw 'bodies.w1 is deferred (decision 35(h)): the seeded bootstrap is the tenant''s only transfer, so the plan has no second writer until CR-HA-R3'
         }
         Check-Exact $Inputs.bodies @('w0', 'gw', 'drv') 'bodies'
-        $context = @{ ids = (Get-VLiteS8RunIds $Inputs.runId); imageReference = $Inputs.image.reference
-            maxReplicas = $Inputs.limits.maxReplicas }
         $admitted = @{}
+        # F2d ruling 1: drv is admitted against w0's admitted body.
+        $context = @{ ids = (Get-VLiteS8RunIds $Inputs.runId); imageReference = $Inputs.image.reference
+            maxReplicas = $Inputs.limits.maxReplicas; admitted = $admitted }
         foreach ($role in 'w0', 'gw', 'drv') {
             $admitted[$role] = Read-VLiteS8RecordJson $InputRoot $Inputs.bodies[$role] "bodies.$role"
             Assert-VLiteS8Body $role $admitted[$role] $context
@@ -968,10 +1041,14 @@ function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collec
     }
     if ($Request.action -cin $executionActions) {
         # Item 5: only a driver step job is started, and only its own executions are read. Decision 41: so is a request
-        # step's pre-created job, and it starts only once its request is published and ledgered.
+        # step's pre-created job, and it starts only once its request is published and ledgered. Section 8: so is drv's
+        # own job, for its one capacity probe, and it starts only before any app exists (F2d ruling 3).
         if ($null -eq $Plan) { throw 'a job execution request needs the plan' }
         $entry = Get-VLiteS8OwnedEntry $Plan $Request.id
-        if ($entry.type -cne 'Microsoft.App/jobs' -or ($null -eq $entry.step -and $null -eq $entry.requestStep)) { throw 'only a driver step job is started or read by execution' }
+        $probeJob = [string]::Equals($entry.id, (Get-VLiteS8RunIds $Plan.runId).job, [StringComparison]::Ordinal)
+        if ($entry.type -cne 'Microsoft.App/jobs' -or ($null -eq $entry.step -and $null -eq $entry.requestStep -and -not $probeJob)) {
+            throw 'only a driver step job, a request step''s job or drv''s own job for its capacity probe is started or read by execution'
+        }
         if ($Request.action -cin @('GetExecution', 'WaitExecution') -and
             ($Request.name -isnot [string] -or $Request.name -cnotmatch $script:VLiteS8ArmExecutionPattern)) {
             throw 'an execution request names one execution'
@@ -988,6 +1065,10 @@ function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collec
         if ($Request.action -ceq 'StartJob' -and $null -ne $entry.requestStep -and (-not $Intent.Contains('request') -or
             $Intent.request -isnot [Collections.IDictionary] -or $Intent.request.name -cne (Get-VLiteS8RequestName $entry.requestStep $entry.n))) {
             throw 'a request step''s job starts only once its request is published at its fixed locator and ledgered (W6)'
+        }
+        if ([string]::Equals($Request.action, 'StartJob', [StringComparison]::Ordinal) -and $probeJob -and @($Request.ledger | Where-Object {
+                [string]::Equals([string]$_.resourceType, 'Microsoft.App/containerApps', [StringComparison]::Ordinal) }).Count -ne 0) {
+            throw 'drv''s own job starts its capacity probe only before any writer or gateway exists (section 8, F2d ruling 3)'
         }
     }
     if ($Request.action -ceq 'CreateExact') {
@@ -1193,8 +1274,11 @@ function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
         foreach ($key in @($Record.stepValues.PSBase.Keys)) {
             if ($key -cnotmatch '\A[a-z][a-z0-9]*\z' -or $Record.stepValues[$key] -isnot [string]) { throw "$Label stepValues malformed" }
         }
-    } elseif (($null -ne $Record.executionName -or $null -ne $Record.executionStatus) -and -not $Record.Contains('request')) {
-        throw "$Label records an execution without a driver step or a request step's request"
+    } elseif (($null -ne $Record.executionName -or $null -ne $Record.executionStatus) -and -not $Record.Contains('request') -and
+        -not ([string]::Equals($Record.resourceType, 'Microsoft.App/jobs', [StringComparison]::Ordinal) -and
+            [string]::Equals($Record.resourceId, (Get-VLiteS8RunIds $Record.runId).job, [StringComparison]::Ordinal))) {
+        # Section 8: drv's own job records its one capacity probe execution, as a step job records its own.
+        throw "$Label records an execution without a driver step, a request step's request or drv's own capacity probe"
     }
     if ($Record.Contains('request')) {
         $request = $Record.request
@@ -1408,8 +1492,9 @@ function Start-VLiteS8PhaseTwo($Plan, [string]$BaselinePath, [scriptblock]$Trans
 }
 
 # Slice E3: the apps and the driver job, in creation order (the reader is absent, decision 32, and
-# the second writer deferred, decision 35(h)).
-$script:VLiteS8AppOrder = @('w0', 'gw', 'drv')
+# the second writer deferred, decision 35(h)). Section 8 (F2d ruling 3): drv's job comes first, since its one
+# capacity probe measures the writers' volume before w0, which starts only with the capacity file it yields.
+$script:VLiteS8AppOrder = @('drv', 'w0', 'gw')
 
 function ConvertFrom-VLiteS8JwtObjectId([string]$Token) {
     # Decision 36 item 6: whom an ARM token was issued to is its payload's oid claim. Only the payload
@@ -1492,12 +1577,33 @@ function Get-VLiteS8EvidenceTarget($Plan) {
     return @{ account = $account.Substring($account.LastIndexOf('/') + 1); container = 's8-evidence'; prefix = $script:VLiteS8EvidencePrefix }
 }
 
+function Publish-VLiteS8BufferedEvidence($Items, $Retention, $Target, [scriptblock]$Send, [string]$Refusal) {
+    # h-wiring D1, for every object phase 2 held in memory until the evidence container was ready: each item's bytes
+    # published create-only, read back as packet B reads it and compared with the SHA-256 the phase-2 result recorded
+    # when it was buffered. The references are returned only when every one matches, so nothing is ever kept under a
+    # provisional revision; any mismatch refuses with the caller's pinned message.
+    $refs = [Collections.Generic.List[object]]::new()
+    foreach ($item in $Items) {
+        if ($item.bytes -isnot [byte[]] -or $item.sha256 -isnot [string] -or (Get-VLiteS8Sha256 $item.bytes) -cne $item.sha256) {
+            throw $Refusal
+        }
+        # The publisher's own readback and packet B's read both compare the bytes; either mismatch is the pinned refusal.
+        try {
+            $ref = New-VLiteS8C4Artifact $item.bytes $item.media $Retention
+            $read = Read-VLiteS8EvidenceObject $Target $ref $Send
+        } catch { if ($_.Exception.Message -ceq 's8_evidence_refused: readback') { throw $Refusal }; throw }
+        if ($ref.raw_sha256 -cne $item.sha256 -or (Get-VLiteS8Sha256 $read) -cne $item.sha256 -or -not (Test-VLiteS8EvidenceSameBytes $read $item.bytes)) {
+            throw $Refusal
+        }
+        $refs.Add($ref)
+    }
+    return ,$refs.ToArray()
+}
+
 function Publish-VLiteS8PreflightEvidence($Preflight, $Record, $Retention, $Target, [scriptblock]$Send) {
     # h-wiring D1: the preflight ran before the evidence container existed, so its exact bytes waited in memory: each ARM
     # read's response, the query's text and its deciding response. Once the container is ready they are its first
-    # objects, each published create-only, read back as packet B reads it and compared with the SHA-256 the phase-2
-    # result recorded at the preflight. The references are returned only when every one matches, so nothing is ever
-    # kept under a provisional revision; any mismatch refuses.
+    # objects (Publish-VLiteS8BufferedEvidence), compared with the SHA-256 the phase-2 result recorded at the preflight.
     $items = [Collections.Generic.List[object]]::new()
     $reads = @($Preflight.reads)
     for ($i = 0; $i -lt $reads.Count; $i++) {
@@ -1505,22 +1611,162 @@ function Publish-VLiteS8PreflightEvidence($Preflight, $Record, $Retention, $Targ
     }
     $items.Add(@{ bytes = $Preflight.queryAccess.query; media = 'text/plain'; sha256 = $Record.queryAccess.querySha256 })
     $items.Add(@{ bytes = $Preflight.queryAccess.response; media = 'application/json'; sha256 = $Record.queryAccess.responseSha256 })
-    $refs = [Collections.Generic.List[object]]::new()
-    foreach ($item in $items) {
-        if ($item.bytes -isnot [byte[]] -or $item.sha256 -isnot [string] -or (Get-VLiteS8Sha256 $item.bytes) -cne $item.sha256) {
-            throw $script:VLiteS8PreflightEvidenceRefusal
-        }
-        # The publisher's own readback and packet B's read both compare the bytes; either mismatch is the pinned refusal.
-        try {
-            $ref = New-VLiteS8C4Artifact $item.bytes $item.media $Retention
-            $read = Read-VLiteS8EvidenceObject $Target $ref $Send
-        } catch { if ($_.Exception.Message -ceq 's8_evidence_refused: readback') { throw $script:VLiteS8PreflightEvidenceRefusal }; throw }
-        if ($ref.raw_sha256 -cne $item.sha256 -or (Get-VLiteS8Sha256 $read) -cne $item.sha256 -or -not (Test-VLiteS8EvidenceSameBytes $read $item.bytes)) {
-            throw $script:VLiteS8PreflightEvidenceRefusal
-        }
-        $refs.Add($ref)
-    }
+    $refs = Publish-VLiteS8BufferedEvidence $items $Retention $Target $Send $script:VLiteS8PreflightEvidenceRefusal
     return @{ reads = @($refs | Select-Object -First $reads.Count); query = $refs[$reads.Count]; response = $refs[$reads.Count + 1] }
+}
+
+# Section 8 (F2d rulings 1 and 3): drv's own job runs its template once, the capacity probe, before any writer exists,
+# and phase 2 generates w0's capacity file from its one line. Phase 2 stops on each of these; the run's normal cleanup
+# then removes what it created.
+$script:VLiteS8ProbeStop = 'drv''s capacity probe did not end Succeeded within drv''s replicaTimeout plus 300 s (section 8, F2d ruling 3); its output is not read, and phase 2 stops before any writer exists'
+$script:VLiteS8ProbePending = 'drv''s capacity probe line was not in the workspace within the read''s bound (section 8); phase 2 stops before any writer exists'
+$script:VLiteS8CapacityRowsUndeclared = 'the scenario table declares no writer row''s capacity terms (S, planned snapshots and checkpoints and failed appends, section 8), so no capacity budget exists and none is assumed; phase 2 stops before any writer exists'
+$script:VLiteS8CapacityNoWriterRow = 'no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists'
+$script:VLiteS8CapacityEvidenceRefusal = 'the capacity evidence does not read back as the SHA-256 phase 2 generated it with (section 8); phase 2 stops'
+# The writer rows' capacity terms (Measure-VLiteS8CapacityBudget): S as retainedSpools, and the planned snapshots,
+# checkpoints and failed appends J is charged for.
+$script:VLiteS8CapacityRowTerms = @('retainedSpools', 'snapshots', 'checkpoints', 'failedAppends')
+
+function Get-VLiteS8CapacityRows([scriptblock]$Rows = { Get-VLiteS8Scenarios }) {
+    # Section 8 (item 5 rulings, decision 31(b)): every live or refusal row whose apps include w0 declares S and its
+    # planned snapshots, checkpoints and failed appends, and the budget refuses a row without them. Returns those rows
+    # as Measure-VLiteS8CapacityBudget takes them. A writer row that declares none refuses with the pinned blocker:
+    # no number is assumed for it.
+    $budgeted = [Collections.Generic.List[object]]::new()
+    # Get-VLiteS8Scenarios returns its table as one array, and a caller's seam may emit its rows one by one.
+    $table = & $Rows
+    foreach ($row in @($table)) {
+        if ($row -isnot [Collections.IDictionary] -or [Array]::IndexOf([string[]]@('live', 'refusal'), [string]$row['disposition']) -lt 0 -or
+            [Array]::IndexOf([string[]]@($row['uses']), 'w0') -lt 0) { continue }
+        $terms = [ordered]@{ id = $row['id']; apps = @($row['uses']) }
+        foreach ($term in $script:VLiteS8CapacityRowTerms) {
+            if (-not $row.Contains($term)) { throw $script:VLiteS8CapacityRowsUndeclared }
+            $terms[$term] = $row[$term]
+        }
+        $budgeted.Add($terms)
+    }
+    return ,$budgeted.ToArray()
+}
+
+function Invoke-VLiteS8WriterImageProbe($Plan, [Collections.Generic.List[object]]$Ledger, [scriptblock]$Transport, [scriptblock]$Persist,
+    $Channel, [scriptblock]$Clock, [Collections.IDictionary]$Record) {
+    # Section 8 (F2d ruling 3): drv's own job, created first through the ledgered create path, runs its admitted template
+    # once with no override: the capacity probe (F2d ruling 1). Its Dispatched start is flushed before the one POST, and
+    # an Unknown start is never replayed. The execution and the job are checked as a step job's (item 5 condition 4), and
+    # its end is awaited within drv's replicaTimeout plus 300 s. It must end Succeeded, and only then is its one stdout
+    # line read through the log channel, from just before its start (Read-VLiteS8StepLine). The job stays for the run's
+    # cleanup (rank 1), and nothing starts it again. Record is filled as the probe goes; returns the line.
+    $entry = Get-VLiteS8OwnedEntry $Plan (Get-VLiteS8RunIds $Plan.runId).job
+    $label = "drv's capacity probe job $($entry.name)"
+    $records = @($Ledger | Where-Object { [string]::Equals([string]$_.resourceId, $entry.id, [StringComparison]::Ordinal) })
+    if ($records.Count -eq 0) { throw "$label was never created: the probe runs drv's own job, created first (F2d ruling 3)" }
+    $intent = $records[-1]
+    $hashed = Get-VLiteS8AppHashedBody $Plan $entry
+    if (-not [string]::Equals($intent.result, 'Confirmed', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($intent.cleanupState, 'NotStarted', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($intent.desiredBodySha256, (Get-VLiteS8BodySha256 $hashed), [StringComparison]::Ordinal) -or
+        -not [string]::Equals($intent.jobCreate.outcome, 'Succeeded', [StringComparison]::Ordinal) -or $intent.jobCreate.matched -ne $true -or
+        $null -ne $intent.executionStatus) {
+        throw "$label is not its confirmed, matched and unstarted create; its probe runs once (F2d ruling 3)"
+    }
+    if (@($Ledger | Where-Object { [string]::Equals([string]$_.resourceType, 'Microsoft.App/containerApps', [StringComparison]::Ordinal) }).Count) {
+        throw 'drv''s own job starts its capacity probe only before any writer or gateway exists (section 8, F2d ruling 3)'
+    }
+    $timeout = $hashed.properties.configuration.replicaTimeout
+    if (-not (Test-VLiteS8Int $timeout 1 6900)) { throw "$label needs drv's replicaTimeout within 1..6900 seconds, so its end is awaited" }
+    $expected = Get-VLiteS8JobProjection $hashed
+    $expectedExecution = Get-VLiteS8ExecutionProjection $hashed.properties.template
+    $notBefore = & $Clock
+    if ($notBefore -isnot [DateTime] -or $notBefore.Kind -ne [DateTimeKind]::Utc) { throw 'the phase-2 clock gives no UTC time' }
+    $Record.job = $entry.id
+    $Record.operationId = $intent.operationId
+    # Started once: the Dispatched start is flushed first, so no process starts it again.
+    Update-VLiteS8LedgerOperation $intent @{ executionStatus = 'Dispatched' } $Persist
+    try { $start = Invoke-VLiteS8Transport Transport $Transport @{ action = 'StartJob'; id = $entry.id; ledger = $Ledger } $Plan $intent }
+    catch { throw "$label's start is Unknown ($($_.Exception.Message)); it is never replayed, and phase 2 stops before any writer exists" }
+    $executions = @($start.executions)
+    if ($executions.Count -ne 1 -or ($null -ne $start.name -and -not [string]::Equals($start.name, $executions[0].name, [StringComparison]::Ordinal))) {
+        throw "$label shows $($executions.Count) executions after its one start; phase 2 stops before any writer exists"
+    }
+    $execution = $executions[0].name
+    Update-VLiteS8LedgerOperation $intent @{ executionName = $execution; executionStatus = $executions[0].status } $Persist
+    $Record.execution = $execution
+    # Condition 4: the execution runs the admitted container, and the job still mounts what was admitted.
+    $observed = Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExecution'; id = $entry.id; name = $execution } $Plan
+    Assert-VLiteS8StepExecution $expectedExecution $observed $label 'after its start'
+    Assert-VLiteS8StepJob $Plan $intent $expected (Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id; document = $true }) 'after its start'
+    try {
+        $final = Invoke-VLiteS8Transport Transport $Transport @{ action = 'WaitExecution'; id = $entry.id; name = $execution
+            deadlineSeconds = ([int]$timeout + 300) } $Plan
+    } catch {
+        if ([string]::Equals($_.Exception.Message, 'the execution did not end before the deadline', [StringComparison]::Ordinal)) { throw $script:VLiteS8ProbeStop }
+        throw
+    }
+    Assert-VLiteS8StepExecution $expectedExecution $final $label 'at its end'
+    Assert-VLiteS8StepJob $Plan $intent $expected (Invoke-VLiteS8Transport Transport $Transport @{ action = 'GetExact'; id = $entry.id; document = $true }) 'after its execution'
+    $listed = @(Invoke-VLiteS8Transport Transport $Transport @{ action = 'ListExecutions'; id = $entry.id } $Plan)
+    if ($listed.Count -ne 1 -or -not [string]::Equals($listed[0].name, $execution, [StringComparison]::Ordinal)) {
+        throw "$label shows another execution beside $execution; phase 2 stops before any writer exists"
+    }
+    Update-VLiteS8LedgerOperation $intent @{ executionStatus = $final.status } $Persist
+    $Record.status = $final.status
+    if (-not [string]::Equals($final.status, 'Succeeded', [StringComparison]::Ordinal)) { throw $script:VLiteS8ProbeStop }
+    $read = Read-VLiteS8StepLine $Channel $entry.name $execution $notBefore
+    $Record.read = [ordered]@{ status = $read.status; attempts = $read.attempts; querySha256 = (Get-VLiteS8Sha256 $read.query)
+        responseSha256 = $read.responseSha256; delaySeconds = $read.delaySeconds }
+    if (-not [string]::Equals($read.status, 'Found', [StringComparison]::Ordinal)) { throw $script:VLiteS8ProbePending }
+    $Record.line = $read.line
+    return $read.line
+}
+
+function New-VLiteS8WriterImageCapacity($Inputs, [string]$InputRoot, $Plan, [string]$Line, [scriptblock]$Rows) {
+    # Section 8, before w0 exists: the probe's line read against phase 1's binary and platform (Q1), the approved record's
+    # fit on the writers' volume at w0's vCPUs, its budget over the writer rows, then w0's capacity file. The probe's
+    # volume numbers are used here once and never compared with a later observation, since they vary across nodes and
+    # co-tenants: the file binds only the measurement's SHA-256 and its platform. An overlay filesystem is not refused
+    # here (the checkpoint refuses it). Returns $Result.writerImageCapacity; the publish sets its ArtifactRefs.
+    $recordBytes = Read-VLiteS8RecordBytes $InputRoot $Inputs.configurations.capacity 'configurations.capacity'
+    $record = Read-VLiteS8CapacityRecord $recordBytes $Inputs.configurations.capacity.sha256
+    $receipt = Read-VLiteS8RecordJson $InputRoot $Inputs.image.receipt 'image.receipt'
+    Test-VLiteS8ImageReceipt $receipt $Inputs
+    $platform = Get-VLiteS8CapacityPlatform $receipt.platform
+    $measurement = Read-VLiteS8Measurement $Line $receipt.binary_sha256 $platform
+    $cpu = ([decimal]@($Plan.bodies.w0.properties.template.containers)[0].resources.cpu).ToString([Globalization.CultureInfo]::InvariantCulture)
+    Assert-VLiteS8CapacityVolume $record $measurement $cpu
+    # Get-VLiteS8CapacityRows returns its rows as one array; a caller's seam may emit them one by one.
+    $writerRows = & $Rows
+    $budget = Measure-VLiteS8CapacityBudget $record @($writerRows | Where-Object { $null -ne $_ })
+    if ($null -eq $budget.BindingRow) { throw $script:VLiteS8CapacityNoWriterRow }
+    $file = ConvertTo-VLiteS8CapacityFile $record $measurement $platform
+    $measurementBytes = [Text.UTF8Encoding]::new($false, $true).GetBytes($Line)
+    if (-not [string]::Equals((Get-VLiteS8Sha256 $measurementBytes), $measurement.measurement_sha256, [StringComparison]::Ordinal)) {
+        throw 's8_capacity_refused: measurement bytes'
+    }
+    $fields = [ordered]@{}
+    foreach ($field in (Get-VLiteS8CapacityConstants).PlatformFields) { $fields[$field] = [string](Get-VLiteS8CapacityField $measurement.platform $field) }
+    return [ordered]@{ platform = $fields; fileBytes = [byte[]]$file.Bytes; measurementBytes = [byte[]]$measurementBytes
+        recordBytes = [byte[]]$recordBytes; file = $null; measurement = $null; approved_record = $null }
+}
+
+function Publish-VLiteS8CapacityEvidence([Collections.IDictionary]$Capacity, [string]$ApprovedSha256, [string]$InjectedSha256, $Retention,
+    $Target, [scriptblock]$Send) {
+    # Section 8, the capacity record: the approved record's, the probe line's and the capacity file's exact bytes, held
+    # since generation, published beside the preflight's objects (Publish-VLiteS8BufferedEvidence) as the D9 candidate's
+    # capacity references. Each must be what phase 2 used: the record by its approved SHA-256, the file by the SHA-256 of
+    # the text w0's PUT carried, and the line by the measurement_sha256 that file binds (G's check).
+    $measurementSha256 = $null
+    try {
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString([byte[]]$Capacity.fileBytes)
+        $measurementSha256 = [string](ConvertFrom-VLiteS8CapacityJson $text).measurement_sha256
+    } catch { throw $script:VLiteS8CapacityEvidenceRefusal }
+    $items = @(
+        @{ bytes = $Capacity.recordBytes; media = 'application/json'; sha256 = $ApprovedSha256 },
+        @{ bytes = $Capacity.measurementBytes; media = 'application/json'; sha256 = $measurementSha256 },
+        @{ bytes = $Capacity.fileBytes; media = 'application/json'; sha256 = $InjectedSha256 })
+    $refs = Publish-VLiteS8BufferedEvidence $items $Retention $Target $Send $script:VLiteS8CapacityEvidenceRefusal
+    $Capacity.approved_record = $refs[0]
+    $Capacity.measurement = $refs[1]
+    $Capacity.file = $refs[2]
 }
 
 function Wait-VLiteS8DrvGrants($Plan, $Ledger, [scriptblock]$Clock, [scriptblock]$Sleep) {
@@ -1577,21 +1823,24 @@ function Invoke-VLiteS8PhaseTwo {
     # the run ACR); then the authenticated principal must be the plan's runActor (decision 36 item 6: its grant names
     # it, by the exact object ID); then the LA preflight (h-wiring: before any write, with its bytes buffered, D1);
     # then the environment's core quota (item 5 condition 6: room for the run and its step jobs, read before any
-    # write), then the registry import and the slice-D2 creates, then the apps and the job. Then (h-wiring steps 4 to
+    # write), then the registry import and the slice-D2 creates, then (section 8, F2d ruling 3) drv's job, its one
+    # capacity probe, w0's capacity file generated from the probe's line, then w0 and gw. Then (h-wiring steps 4 to
     # 6) the evidence container's readiness for the run actor (D2), the preflight's buffered evidence published there
-    # (D1), drv's grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
+    # (D1) and then the capacity evidence (section 8: the approved record, the probe's line and the file), drv's
+    # grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
     # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
     # product half. Then (decision 41) every request step's job, one per planned (step, n), is created. Then (step 7)
     # the checkpoint retains the foundation's inputs (D4, D6) and phase 2 stops there: a
     # rehearsal with D4's message, a run with the approval before the packet (s8-checkpoint.ps1). Result is filled as
-    # phase 2 goes, so a caller that catches a stop still holds what it recorded.
+    # phase 2 goes, so a caller that catches a stop still holds what it recorded. CapacityRows gives the writer rows
+    # the capacity budget is measured over (Get-VLiteS8CapacityRows).
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
         [scriptblock]$KeygenRunner = $script:VLiteS8KeygenRunner, [scriptblock]$ActorProbe = $script:VLiteS8ActorProbe,
         [scriptblock]$Senders = $script:VLiteS8PhaseTwoSenders, [scriptblock]$Clock = { [DateTime]::UtcNow },
         [scriptblock]$Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds }, [switch]$AllowNoProducerPolicy,
-        [Collections.IDictionary]$Result = @{})
+        [scriptblock]$CapacityRows = { Get-VLiteS8CapacityRows }, [Collections.IDictionary]$Result = @{})
     $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
     # h-wiring D4: without the approval only a rehearsal runs, and it stops at the checkpoint.
@@ -1626,6 +1875,13 @@ function Invoke-VLiteS8PhaseTwo {
     $Result.ledger = $ledger
     $persist = New-VLiteS8LedgerWriter $ledgerFile
     Invoke-VLiteS8Provision $plan $ledger $Transport $persist
+    # Section 8 (F2d ruling 3): drv's job alone first, then its one capacity probe, then w0's capacity file from the
+    # probe's line, all before any writer exists; then w0 and gw (drv's Confirmed job is skipped).
+    $null = Invoke-VLiteS8ProvisionApps $plan $ledger @('drv') $material $Transport $persist
+    $Result.writerImageProbe = [ordered]@{}
+    $line = Invoke-VLiteS8WriterImageProbe $plan $ledger $Transport $persist $channel $Clock $Result.writerImageProbe
+    $Result.writerImageCapacity = New-VLiteS8WriterImageCapacity $Inputs $InputRoot $plan $line $CapacityRows
+    $material['writerImageCapacity'] = [Text.UTF8Encoding]::new($false, $true).GetString($Result.writerImageCapacity.fileBytes)
     $secrets = Invoke-VLiteS8ProvisionApps $plan $ledger $script:VLiteS8AppOrder $material $Transport $persist
     $Result.secrets = $secrets
     # h-wiring step 4 (D2): the run actor's writes to the evidence container wait for its grant to take effect.
@@ -1634,6 +1890,9 @@ function Invoke-VLiteS8PhaseTwo {
     catch { if ($_.Exception.Message -ceq 's8_evidence_refused: not-ready') { throw $script:VLiteS8EvidenceNotReady }; throw }
     $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $built.Evidence $Sleep)
     $Result.preflightEvidence = Publish-VLiteS8PreflightEvidence $preflight $Result.preflight $retention $target $built.Evidence
+    # Section 8: the capacity record's three objects, beside the preflight's; the file is the text w0's PUT carried.
+    Publish-VLiteS8CapacityEvidence $Result.writerImageCapacity $Inputs.configurations.capacity.sha256 `
+        (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes([string]$material['writerImageCapacity']))) $retention $target $built.Evidence
     # Step 5 (D2, D3): the seed, from the run identity and its derived seed ID, no earlier than drv's grants' floor.
     $Result.drvGrants = Wait-VLiteS8DrvGrants $plan $ledger $Clock $Sleep
     $seedValues = [ordered]@{ installation = $Inputs.identity.installationId; scope = $Inputs.identity.scopeId
@@ -2129,7 +2388,9 @@ function Invoke-VLiteS8ProvisionApps($Plan, [Collections.Generic.List[object]]$L
     [scriptblock]$Transport, [scriptblock]$Persist = { param($entry) throw 'durable ledger persist callback required' }) {
     # Slice D3: the apps and the driver job, in the caller's order, once every slice-D2 resource
     # and grant is Confirmed. The keygen material lives only in this process, so app creation
-    # never resumes in another one: clean up and rerun instead. Returns the injection evidence.
+    # never resumes in another one: clean up and rerun instead. Confirmed ones are skipped, so phase 2
+    # creates drv's job alone first, then the rest once its probe yielded w0's capacity file (section 8).
+    # Returns the injection evidence.
     if ($null -eq $Material -or $Material.runId -cne $Plan.runId -or $Material.used -isnot [Collections.Generic.List[string]]) {
         throw "app provisioning needs this run's in-memory keygen material"
     }
@@ -2165,6 +2426,8 @@ function Invoke-VLiteS8ProvisionApps($Plan, [Collections.Generic.List[object]]$L
             }
             continue
         }
+        # Section 8 (F2d ruling 3): w0 is created only with the capacity file drv's probe yielded.
+        if ([string]::Equals($role, 'w0', [StringComparison]::Ordinal)) { $null = Get-VLiteS8CapacityFileValue $Material }
         $Material.used.Add($id)
         $null = Invoke-VLiteS8Create $Plan $Ledger (Get-VLiteS8OwnedEntry $Plan $id) $Transport $Persist -Injection @{
             material = $Material; ledger = $Ledger }
