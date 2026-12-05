@@ -1035,5 +1035,8 @@ pub(in crate::server) trait SuffixCustody:
 }
 
 #[cfg(test)]
+#[path = "trusted_invocation_connect_tests.rs"]
+mod connect_tests;
+#[cfg(test)]
 #[path = "trusted_invocation_tests.rs"]
 mod tests;
