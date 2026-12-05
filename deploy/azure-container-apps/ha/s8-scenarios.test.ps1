@@ -28,6 +28,14 @@ try {
     $deferredWriter = ' uses the second writer w1, which is deferred by decision 35\(h\): the seeded bootstrap is the tenant''s only transfer \(boundary CR-HA-R3\)\z'
     $rows = Get-VLiteS8Scenarios
     Assert-VLiteS8Scenarios $rows
+    foreach ($codepoint in 0x200B, 0xFEFF) {
+        Assert (-not (Test-VLiteS8ScenarioNames @('live' + [char]$codepoint) @('live'))) 'Zero-width disposition alias admitted'
+        Assert (-not (Test-VLiteS8BuildCcName ('CL' + [char]$codepoint))) 'Zero-width compiler variable alias admitted'
+        $inputs = @{ schema = 's8-image-inputs' + [char]$codepoint; version = 1; createdAt = $null
+            runId = $null; candidateSha = $null; harnessSha = $null; infrastructure = $null }
+        $validation = Test-VLiteS8ImageInputs $inputs @{}
+        Assert ([string]::Equals($validation.Reasons[0], 'unknown s8-image-inputs schema/version (version 1 required)', [StringComparison]::Ordinal)) 'Zero-width image schema was not refused at schema admission'
+    }
     $row = @{}
     foreach ($entry in $rows) { $row[$entry.id] = $entry }
     # The whole table, pinned: a change to any row is deliberate. Titles and notes are free text

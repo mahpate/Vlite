@@ -238,7 +238,7 @@ function Read-VLiteS8S7Log([byte[]]$Log, [string[]]$Targets) {
                 if ($at -ge 0) {
                     $candidate = $body.Substring(0, $at)
                     $outcome = $body.Substring($at + 5)
-                    if ((Test-VLiteS8S7Text $candidate) -and $outcome -cin @('ok', 'FAILED', 'ignored')) {
+                    if ((Test-VLiteS8S7Text $candidate) -and ([Array]::IndexOf([string[]]@('ok', 'FAILED', 'ignored'), [string]$outcome) -ge 0)) {
                         if (-not [string]::Equals($outcome, 'ok', [StringComparison]::Ordinal)) { Stop-VLiteS8S7 "log case is $outcome" }
                         $name = $candidate
                     }
@@ -287,22 +287,22 @@ function Assert-VLiteS8S7String($Map, [string]$Name, [string]$Expected, [string]
 function Assert-VLiteS8S7Run([byte[]]$Bytes, $Expectation, [string]$HeadSha, [long]$RunId, [long]$Attempt) {
     # P3's raw run checks, and P3c's event.
     $run = Read-VLiteS8S7Raw $Bytes 'raw run'
-    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $run 'id' 'raw run id') 'raw run id' -Json) -ne $RunId) { Stop-VLiteS8S7 'raw run id' }
-    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $run 'run_attempt' 'raw run attempt') 'raw run attempt' -Json) -ne $Attempt) { Stop-VLiteS8S7 'raw run attempt' }
+    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $run 'id' 'raw run id') 'raw run id' -Json) -ne ([decimal]$RunId)) { Stop-VLiteS8S7 'raw run id' }
+    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $run 'run_attempt' 'raw run attempt') 'raw run attempt' -Json) -ne ([decimal]$Attempt)) { Stop-VLiteS8S7 'raw run attempt' }
     Assert-VLiteS8S7String $run 'head_sha' $HeadSha 'raw run head_sha'
     Assert-VLiteS8S7String $run 'conclusion' 'success' 'raw run conclusion'
     Assert-VLiteS8S7String $run 'path' $Expectation.workflow_path 'raw run path'
     Assert-VLiteS8S7String (Get-VLiteS8S7Member $run 'repository' 'raw run repository') 'full_name' $Expectation.repository 'raw run repository'
     $event = Get-VLiteS8S7Member $run 'event' 'raw run event'
-    if ($event -isnot [string] -or $event -cnotin $script:VLiteS8S7Events) { Stop-VLiteS8S7 'raw run event' }
+    if ($event -isnot [string] -or ([Array]::IndexOf([string[]]$script:VLiteS8S7Events, [string]$event) -lt 0)) { Stop-VLiteS8S7 'raw run event' }
 }
 
 function Assert-VLiteS8S7Job([byte[]]$Bytes, $Expectation, [string]$HeadSha, [long]$RunId, [long]$Attempt, [long]$JobId) {
     # P3's raw job checks.
     $job = Read-VLiteS8S7Raw $Bytes 'raw job'
-    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $job 'id' 'raw job id') 'raw job id' -Json) -ne $JobId) { Stop-VLiteS8S7 'raw job id' }
-    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $job 'run_id' 'raw job run_id') 'raw job run_id' -Json) -ne $RunId) { Stop-VLiteS8S7 'raw job run_id' }
-    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $job 'run_attempt' 'raw job attempt') 'raw job attempt' -Json) -ne $Attempt) { Stop-VLiteS8S7 'raw job attempt' }
+    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $job 'id' 'raw job id') 'raw job id' -Json) -ne ([decimal]$JobId)) { Stop-VLiteS8S7 'raw job id' }
+    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $job 'run_id' 'raw job run_id') 'raw job run_id' -Json) -ne ([decimal]$RunId)) { Stop-VLiteS8S7 'raw job run_id' }
+    if ((ConvertTo-VLiteS8S7Id (Get-VLiteS8S7Member $job 'run_attempt' 'raw job attempt') 'raw job attempt' -Json) -ne ([decimal]$Attempt)) { Stop-VLiteS8S7 'raw job attempt' }
     Assert-VLiteS8S7String $job 'head_sha' $HeadSha 'raw job head_sha'
     Assert-VLiteS8S7String $job 'name' $Expectation.job_name 'raw job name'
     Assert-VLiteS8S7String $job 'conclusion' 'success' 'raw job conclusion'
@@ -342,7 +342,7 @@ function Assert-VLiteS8S7Profile($Value, [int]$Depth = 0) {
     } elseif ($Value -is [string]) {
         if ($Value.Length -gt 4096 -or $Value -cmatch '[^\x20-\x7e]') { Stop-VLiteS8S7 'result profile' }
     } elseif ($Value -is [long] -or $Value -is [int]) {
-        if ($Value -lt 0 -or $Value -gt $script:VLiteS8S7MaxSafe) { Stop-VLiteS8S7 'result profile' }
+        if ($Value -lt 0 -or $Value -gt ([decimal]$script:VLiteS8S7MaxSafe)) { Stop-VLiteS8S7 'result profile' }
     } else { Stop-VLiteS8S7 'result profile' }
 }
 
@@ -410,7 +410,7 @@ function Invoke-VLiteS8S7Provenance {
     }
     $blob = Get-VLiteS8S7WorkflowBlob $HeadSha $expectation.workflow_path $Resolver
     try { $now = @(& $Clock) } catch { Stop-VLiteS8S7 'capture time' }
-    if ($now.Count -ne 1 -or ($now[0] -isnot [long] -and $now[0] -isnot [int]) -or $now[0] -le 0 -or $now[0] -gt $script:VLiteS8S7MaxSafe) { Stop-VLiteS8S7 'capture time' }
+    if ($now.Count -ne 1 -or ($now[0] -isnot [long] -and $now[0] -isnot [int]) -or $now[0] -le 0 -or $now[0] -gt ([decimal]$script:VLiteS8S7MaxSafe)) { Stop-VLiteS8S7 'capture time' }
     $digest = Get-VLiteS8S7RequiredCasesSha256 $expectation.required
     $facts = @{ captured = [long]$now[0]; cases = $log.cases; executables = $log.executables; head_sha = $HeadSha; job_id = $jobId
         job_name = $expectation.job_name; repository = $expectation.repository; attempt = $attempt; run_id = $run; blob_oid = $blob

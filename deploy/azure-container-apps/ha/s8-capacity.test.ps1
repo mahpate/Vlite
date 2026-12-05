@@ -77,6 +77,24 @@ function Record-Document {
     }
 }
 function Read-Record($Document = (Record-Document)) { Read-RecordText (Json $Document) }
+foreach ($codepoint in 0x200B, 0xFEFF) {
+    Check "ordinal platform $codepoint" {
+        Refuses { Get-VLiteS8CapacityPlatform ('linux/amd64' + [char]$codepoint) }
+    }
+    Check "ordinal record schema $codepoint" {
+        $document = Record-Document
+        $document.schema += [char]$codepoint
+        Refuses { Read-Record $document }
+    }
+    Check "ordinal binary run status $codepoint" {
+        Refuses { Read-VLiteS8BinaryHash ('Succeeded' + [char]$codepoint) "VLITE_S8_BINARY_SHA256=$script:Binary" }
+    }
+    Check "ordinal JSON keys $codepoint" {
+        $parsed = ConvertFrom-VLiteS8CapacityJson ('{"' + [char]$codepoint + 'schema":"one","schema":"two"}')
+        Equal (@($parsed.PSObject.Properties).Count) 2
+        Equal $parsed.schema 'two'
+    }
+}
 function Measurement-Document {
     [ordered]@{
         schema = 'vlite.writer-image-measurement/1'
@@ -709,6 +727,15 @@ Check 'nonwriter rows ignored even without counts; no binding row' {
         @{ id = 'driver'; apps = @('gw', 'drv') }, @{ id = 'lookalike'; apps = @('w01', 'not-w1') })
     Equal @($result.Rows).Count 0
     Assert ($null -eq $result.BindingRow) 'Nonwriter row bound the file'
+}
+# Ruling 6 phase 1 review: a row without apps, or with a null apps, is skipped as before, not an error.
+foreach ($other in @(@{ id = 'no-apps' }, @{ id = 'null-apps'; apps = $null })) {
+    Check "a row without apps is skipped and a w0 row still budgets [$($other.id)]" {
+        $result = Measure-VLiteS8CapacityBudget -Record (Read-Record) -Rows @($other, (Writer-Row))
+        Equal @($result.Rows).Count 1
+        Equal $result.Rows[0].id 'writer-row'
+        Equal (Binding-Id $result.BindingRow) 'writer-row'
+    }
 }
 Check 'empty rows yield empty requirements and null binding' {
     $result = Measure-VLiteS8CapacityBudget -Record (Read-Record) -Rows @()

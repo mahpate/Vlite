@@ -18,7 +18,7 @@ $mutantTable = [ordered]@{
     membersKnown = @("if (-not `$known) { return `$false }", '')
     membersOrdinal = @("if ([string]::Equals([string]`$key, `$name, [StringComparison]::Ordinal)) { `$known = `$true }", "if ([string]::Equals([string]`$key, `$name, [StringComparison]::OrdinalIgnoreCase)) { `$known = `$true }")
     artifactMin = @("-not (Test-VLiteS8D9Count `$Ref['byte_length'] 1)", "-not (Test-VLiteS8D9Count `$Ref['byte_length'] 0)")
-    artifactMax = @(" -or `$Ref['byte_length'] -gt `$script:VLiteS8D9MaxRecord -or", ' -or')
+    artifactMax = @(" -or `$Ref['byte_length'] -gt ([decimal]`$script:VLiteS8D9MaxRecord) -or", ' -or')
     artifactName = @("-not [string]::Equals([string]`$Ref['name'], `"objects/`$(`$Ref['raw_sha256'])`", [StringComparison]::Ordinal) -or", '')
     namesBytes = @("-not [string]::Equals([string]`$Ref['raw_sha256'], (Get-VLiteS8Sha256 `$Bytes), [StringComparison]::Ordinal) -or", '')
     namesMedia = @(" -or`r`n        -not [string]::Equals([string]`$Ref['media_type'], 'application/json', [StringComparison]::Ordinal)) { Stop-VLiteS8D9Candidate `$Rule }", ") { Stop-VLiteS8D9Candidate `$Rule }")
@@ -28,7 +28,7 @@ $mutantTable = [ordered]@{
     bindingGroup = @("Stop-VLiteS8D9Candidate 'binding resource group is not the acceptor policy''s'", "`$null = 0")
     bindingArtifacts = @("`$Binding.principals.w0.incarnation)) { Assert-VLiteS8D9Artifact `$ref 'binding artifact' }", "`$Binding.principals.w0.incarnation)) { }")
     targetDigest = @("Stop-VLiteS8D9Candidate 'archive target is not the binding''s'", "`$null = 0")
-    s7Counts = @("`$counts['passed'] -ne `$counts['expected'] -or", '')
+    s7Counts = @("`$counts['passed'] -ne ([decimal]`$counts['expected']) -or", '')
     s7Commit = @("-not [string]::Equals([string]`$S7['implementation_commit'], `$commit, [StringComparison]::Ordinal) -or", '')
     s7Workflow = @("-not [string]::Equals([string]`$S7['workflow_commit'], `$commit, [StringComparison]::Ordinal)) { Stop-VLiteS8D9Candidate 's7 is not the candidate commit''s' }", "`$false) { Stop-VLiteS8D9Candidate 's7 is not the candidate commit''s' }")
     s7Job = @("-not [string]::Equals([string]`$S7['job_name'], [string]`$policy.s7.job_name, [StringComparison]::Ordinal) -or", '')
@@ -39,8 +39,8 @@ $mutantTable = [ordered]@{
     wpProtocol = @("-not [string]::Equals([string]`$WpB1['semantic_digest']['protocol'], 'vlite.wp-b1-approval/1', [StringComparison]::Ordinal) -or", '')
     c4Binding = @("Stop-VLiteS8D9Candidate 'c4 binding digest is not this binding''s'", "`$null = 0")
     c4Domain = @("Assert-VLiteS8D9Tagged `$C4['foundation_digest'] 'vlite.s8-c4-foundation/1' 'c4'", "Assert-VLiteS8D9Tagged `$C4['foundation_digest'] ([string]`$C4['foundation_digest']['domain']) 'c4'")
-    validityNow = @(" -or`r`n        `$ValidFrom -gt `$now[0] -or `$now[0] -ge `$Expires) {", " -or`r`n        `$ValidFrom -gt `$now[0]) {")
-    validityFrom = @("`$ValidFrom -gt `$now[0] -or `$now[0] -ge `$Expires) {", "`$now[0] -ge `$Expires) {")
+    validityNow = @(" -or`r`n        `$ValidFrom -gt ([decimal]`$now[0]) -or `$now[0] -ge ([decimal]`$Expires)) {", " -or`r`n        `$ValidFrom -gt ([decimal]`$now[0])) {")
+    validityFrom = @("`$ValidFrom -gt ([decimal]`$now[0]) -or `$now[0] -ge ([decimal]`$Expires)) {", "`$now[0] -ge ([decimal]`$Expires)) {")
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
