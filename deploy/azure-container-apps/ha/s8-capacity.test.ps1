@@ -945,8 +945,20 @@ foreach ($root in @('', '/data', '/data/', '/data/.', '/data/..', '/data/a/b', '
 # The W1b listing (coordinator ruling, 2026-12-05): Run starts only with a capacity record that the acceptor policy
 # (W1b) at candidateSha approves. Each case commits W1b variants to a scratch repository and names a commit.
 $script:ListedPath = 'src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json'
-$script:ListedDraft = [IO.File]::ReadAllText((Join-Path $CheckoutRoot ($script:ListedPath -replace '/', '\')))
+# The checkout's own committed W1b, draft or approved: the cases rewrite its status and records, whatever they are, so
+# they hold before and after the approval lands.
+$script:ListedCommitted = [IO.File]::ReadAllText((Join-Path $CheckoutRoot ($script:ListedPath -replace '/', '\')))
 $script:ListedRecord = Hash ($script:Utf8.GetBytes('the approved capacity record'))
+function Set-ListedField([string]$Text, [string]$Pattern, [string]$Replacement) {
+    # Replaces the one match, so no case reads the committed bytes unchanged by accident (a rewrite of the committed
+    # status that matched nothing once left an approved W1b where a case meant a draft).
+    $found = [regex]::Matches($Text, $Pattern).Count
+    if ($found -ne 1) { throw "listing fixture: $Pattern matched $found times" }
+    return [regex]::Replace($Text, $Pattern, $Replacement)
+}
+# The checkout's W1b as the draft: status draft and P1's placeholder record.
+$script:ListedDraft = Set-ListedField (Set-ListedField $script:ListedCommitted '"status":"(?:draft|approved)"' '"status":"draft"') `
+    '"approved_records":\[[^\]]*\]' ('"approved_records":["' + ('0' * 64) + '"]')
 $script:ListedRefusals = @{
     Sha = 's8_capacity_refused: listing: candidateSha'
     Absent = 's8_capacity_refused: listing: W1b is not a document at candidateSha'
@@ -957,9 +969,14 @@ $script:ListedRefusals = @{
 }
 function Listed-Policy([string]$Status = 'approved', [string[]]$Records = @($script:ListedRecord)) {
     # The checkout's own W1b with its status and its capacity records replaced, so every case reads the real shape.
-    $text = $script:ListedDraft.Replace('"status":"draft"', ('"status":"' + $Status + '"'))
+    $text = Set-ListedField $script:ListedCommitted '"status":"(?:draft|approved)"' ('"status":"' + $Status + '"')
     $list = @($Records | ForEach-Object { '"' + $_ + '"' }) -join ','
-    return [regex]::Replace($text, '"approved_records":\[[^\]]*\]', ('"approved_records":[' + $list + ']'))
+    return (Set-ListedField $text '"approved_records":\[[^\]]*\]' ('"approved_records":[' + $list + ']'))
+}
+function Get-ListedCommittedRecords {
+    # The records the committed W1b lists.
+    $list = [regex]::Match($script:ListedCommitted, '"approved_records":\[([^\]]*)\]').Groups[1].Value
+    return [string[]]@($list.Split(',') | ForEach-Object { $_.Trim('"') } | Where-Object { $_ })
 }
 function Invoke-ListedGit([string]$Root, [string[]]$Arguments) {
     # Native stderr must not stop the suite on Windows PowerShell 5.1.
@@ -1004,8 +1021,17 @@ Check 'listing: an approved W1b at candidateSha that lists the record once admit
 Check 'listing: the draft refuses, by G''s criterion (status is not exactly "approved")' {
     $root = New-ListedRepository 'draft'
     RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'draft')) } $script:ListedRefusals.Draft
-    # The checkout's own committed W1b: the draft with its placeholder record.
+    # The draft with its placeholder record.
     RefusesWith { Test-Listed $root (Commit-Listed $root $script:ListedDraft) ('0' * 64) } $script:ListedRefusals.Draft
+    # The checkout's own committed W1b, by its status: a draft refuses; an approved one admits exactly what it lists.
+    $committed = Commit-Listed $root $script:ListedCommitted
+    if ($script:ListedCommitted.Contains('"status":"draft"')) {
+        RefusesWith { Test-Listed $root $committed ('0' * 64) } $script:ListedRefusals.Draft
+    } else {
+        Equal $script:ListedCommitted.Contains('"status":"approved"') $true
+        foreach ($record in (Get-ListedCommittedRecords)) { Equal @(Test-Listed $root $committed $record).Count 0 }
+        RefusesWith { Test-Listed $root $committed $script:ListedRecord } $script:ListedRefusals.Unlisted
+    }
     # serde's rename_all = "lowercase": no other spelling of the value, and no other spelling of the key.
     RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'Approved')) } $script:ListedRefusals.Draft
     RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'approved ')) } $script:ListedRefusals.Draft
