@@ -446,6 +446,12 @@ killed:
   failed: lane I's refusal test (agent decision 37).
 - `tests/api_reference.py` (952 items) and `tests/graph_build_boundary.py`
   pass. Every new item is `pub(super)` or private.
+- At `2338b8b1`, the merge of lane I's line `ce384643` (agent decision 37):
+  - Windows, `server`: `trusted_invocation`, `d9_readers` and
+    `suffix_context`, 179 passed, 0 failed;
+  - Linux (the tree compared equal to its git archive): the same selectors
+    179 passed, 0 failed; the full lib 4432 passed, 0 failed, 17 ignored;
+    clippy 1.100.1 and MSRV 1.89.0 clean.
 
 ## FU-D3-1: the suffix world's rewritten variant (`369579dd`)
 
