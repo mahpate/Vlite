@@ -230,3 +230,76 @@ fn lane_i_refuses_a_missing_corrupt_foreign_or_superseded_claim() {
         );
     }
 }
+
+/// Item 8 (S3's review L5): every refusal of the successor's strict
+/// enrollment keeps custody (K's Pending), and its category tells a
+/// definitive refusal (`Invalid`, which E5 logs at warn) from a moved
+/// enrollment (`Changed`) and one that cannot be read now (`Unreadable`).
+#[test]
+fn item8_enrollment_refusals_are_pending_in_their_own_category() {
+    use axum::http::StatusCode;
+    let cases = [
+        (
+            409,
+            "reader_enrollment_stale",
+            "strict enrollment evidence moved",
+            "Changed",
+        ),
+        (
+            503,
+            "writer_authority_unavailable",
+            "the store is unavailable",
+            "Unreadable",
+        ),
+        (
+            503,
+            "writer_authority_missing",
+            "the writer authority is missing",
+            "Unreadable",
+        ),
+        (
+            409,
+            "reader_enrollment_unproven",
+            "claim receipt unavailable",
+            "Unreadable",
+        ),
+        (
+            409,
+            "reader_enrollment_unproven",
+            "first-head receipt unavailable",
+            "Unreadable",
+        ),
+        (
+            409,
+            "reader_enrollment_unproven",
+            "strict enrollment requires a Serving claim",
+            "Invalid",
+        ),
+        (
+            409,
+            "reader_enrollment_unproven",
+            "invalid claim receipt",
+            "Invalid",
+        ),
+        (
+            409,
+            "reader_profile_mismatch",
+            "strict enrollment requires disposable-v1",
+            "Invalid",
+        ),
+        (
+            502,
+            "writer_authority_invalid",
+            "the writer authority record is invalid",
+            "Invalid",
+        ),
+    ];
+    for (status, code, message, category) in cases {
+        let error = ApiError::new(StatusCode::from_u16(status).unwrap(), code, message);
+        let super::PortError::Pending(reason) = super::enrollment_pending(&error) else {
+            panic!("{code} ({message}): custody is kept")
+        };
+        assert_eq!(reason.category, category, "{code} ({message})");
+        assert!(reason.subject.contains(code), "{code}: {}", reason.subject);
+    }
+}

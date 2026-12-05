@@ -448,6 +448,44 @@ impl AuthorityStore {
         expected_epoch: u64,
         expected_revision: &str,
     ) -> Result<Observed, AuthorityError> {
+        self.transfer(
+            current,
+            expected_epoch,
+            expected_revision,
+            AuthorityError::Lost,
+        )
+    }
+
+    /// [`Self::prepare_transfer`] for the DD-009 S7 bootstrap's shared CAS
+    /// (the coordinator's ruling on its decision 3): `Lost` only when the
+    /// store refused the write definitely. An unknown outcome read back as
+    /// any record but its own is `Unresolved`: unchanged, the request may yet
+    /// land (review 69104bc4 F4); changed, its own write may have applied
+    /// first and been overwritten.
+    #[cfg(any(test, feature = "ha-fault-barriers"))]
+    pub fn prepare_transfer_proven(
+        &self,
+        current: &Observed,
+        expected_epoch: u64,
+        expected_revision: &str,
+    ) -> Result<Observed, AuthorityError> {
+        self.transfer(
+            current,
+            expected_epoch,
+            expected_revision,
+            AuthorityError::Unresolved,
+        )
+    }
+
+    /// The transfer CAS. `unknown` answers an unknown outcome whose readback
+    /// is not its own record.
+    fn transfer(
+        &self,
+        current: &Observed,
+        expected_epoch: u64,
+        expected_revision: &str,
+        unknown: AuthorityError,
+    ) -> Result<Observed, AuthorityError> {
         current.record.validate()?;
         if current.record.epoch != expected_epoch || current.record.revision != expected_revision {
             return Err(AuthorityError::Invalid);
@@ -468,7 +506,7 @@ impl AuthorityStore {
             Err(StoreError::Conflict) => Err(AuthorityError::Lost),
             Err(StoreError::Unknown(_)) => match self.readback(&bytes)? {
                 (observed, true) => Ok(observed),
-                (_, false) => Err(AuthorityError::Lost),
+                (_, false) => Err(unknown),
             },
             Err(_) => Err(AuthorityError::Unavailable),
         }

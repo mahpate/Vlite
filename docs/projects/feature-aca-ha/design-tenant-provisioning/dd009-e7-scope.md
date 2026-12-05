@@ -97,6 +97,8 @@ pub(super) struct RouteAdapter;   impl RoutePort for RouteAdapter     // Refused
 pub(super) struct HandoffAdapter; impl HandoffPort for HandoffAdapter // Refused(qualification_missing)
 ```
 
+- **Amended (item 8 D3, section 16; S3's review L4):** R's `PlanDigest` is `Arc<dyn Fn(&RoutePlan) -> Result<String, PortError> + Send + Sync>`. Its error is E5's: evidence that is pending or changed keeps the suffix Pending, and only `Refused` refuses. D2's `ApiError` made such a read a 503 refusal.
+
 **S** (`startup_adapter.rs`): `pub(super) struct StartupAdapter; impl StartupPort for StartupAdapter`, which returns `Refused(qualification_missing)`.
 
 **A** (S3's, unchanged): `writer_fence::admission_record::Adapter: AdmissionPort`, built by `Adapter::new(sets: cloud::Sets, archive_target_bytes: Vec<u8>, lifecycle: authority::Record, route_binding_generation: u64)`.
@@ -226,6 +228,7 @@ Each of I's stubs refuses `qualification_missing`. `QualifiedSuffixRunner` lives
 - **Amended (item 8: amendment 3 note 4, section 11; the composition slice, section 13):** `QualifiedSuffixRunner::new(qualification, claim, invocation, intent, control)` replaces `new(VerifiedSuffixQualification)`. The runner keeps the invocation G verified, claims the stage B's C4 verified, and works on the control target that invocation was connected with.
 - **Amended (CR-I8-2, section 14):** `QualifiedSuffixRunner::new(qualification, claim, invocation, route, intent, control)` and `StagedSuffix::qualify(ops, objects, operation, invocation, route, control, c4)`. The run's successor route is read and decoded once (`--successor-route-file`), checked before the staged claim and again once claimed, and kept by the runner.
 - **Amended (item 8, section 16):** the run is `fn run(ops: &Operations, claimed: &ClaimedInvocation, context: &IdentityContext, startup: &image_quarantine::Context, qualification: &VerifiedSuffixQualification, route: &control_state::Route) -> Result<SuffixResult, ApiError>`. It takes the held transfer, T and the grant from `claimed`, and the frozen successor route from the runner. `startup` is `suffix_context::startup_context(intent, landed, qualification) -> Result<image_quarantine::Context, ApiError>`, the context `context` binds by digest. `ProductionPorts<'a>` borrows the claimed invocation. Lane I's views gain `Held::shared_objects() -> Arc<Objects>` and `NoReadersCampaign::no_readers_authorization() -> Result<closure::ObjectRef, ClosureError>`.
+- **Amended (item 8 D3, section 16; S3's review L5):** `NoReadersCampaign::no_readers_authorization() -> Result<closure::ObjectRef, PortError>`. B's refusals become K's Pending: `Invalid` when refused or unsupported, `Changed`, or `Unreadable`.
 - `transfer.rs` is no longer untouched: `SuffixRunner` gains `staged()` (section 11); `run` takes T and the grant shared (`&Arc<TransferLanded>`, `&Arc<SuffixOwned>`); and `resumable` refuses with a staged runner's `ready()` refusal (section 13).
 
 ## 4. D9 and C4 (rulings 5 and 6, as decision 35 amends them)
@@ -1408,7 +1411,7 @@ CR-I8-2 was approved on 2026-12-04 with additions 1-5. PA (pool plan 42e7bda4, `
 
 **Residuals.**
 - **Addition 5:** the writer's domain, and a bootstrap's audience, are trusted from the operator, as `create`'s route is before its readiness proof. On S8 the harness binds them. The CI child builds the route from the ARM readback of the successor app's `properties.configuration.ingress.fqdn`, and retains the exact bytes create-only in the evidence store before the first `suffix` request. Under amendment 1, a request-mode `suffix` run reads them as `values.successor_route` (P5); no job bakes a route file.
-- **R-CR82-1:** the Pending-with-custody behaviour for a different route before publication is pinned with `production::run`.
+- **R-CR82-1:** pinned in section 16 (D3, `d3_r_cr82_1_another_route_before_publication_never_publishes`). K's resume derives the plan for the route the run is given, so it finds K3's retained plan changed (`closed plan`). The retry is Pending before R is reached: nothing is journaled or published, and custody holds. The first route then publishes.
 - **M4b survives:** under a receipt, the directory record's comparison is defence in depth. `Objects::read()`'s `valid_slot` already rejects a document whose record is not the receipt's route.
 
 **Validation**, on batch 57 (`20a7b268`) plus this slice: `cargo fmt --all -- --check` is clean. The selectors `server::tenant_provisioning::trusted_invocation`, `server::tenant_provisioning::admin::tests::transfer_verbs::cli_` and `server::tenant_provisioning::successor_route` give 51 passed. The campaign's `server::tenant_provisioning` baseline is above. The full lib, clippy 1.100, s8-scenarios and node ran on this slice together with section 15's, and are recorded there.
@@ -1583,7 +1586,7 @@ Item 0 froze `Operations::suffix_context` and `production::run` as stubs that re
   - It resumes K3 under E5's own owner: the driver's `owner`, the SHA-256 of the identity's operation and attempt, at the grant's fence.
   - The plan's proof must be the digest E5 derives from that startup, admission and K3 checkpoint. The plan's route must be K3's planned route: its digest, generation and binding generation.
   - It then returns K3's retained plan digest.
-  - A pending or unresolved read is 503. A refusal stays itself.
+  - D2 made a pending or unresolved read a 503 refusal. D3 amends this (L4): the error is E5's `PortError`, so such a read keeps the suffix Pending, and a refusal stays itself.
 
 The runner, `QualifiedSuffixRunner::run`, after `claimed_shared` and CR-I8-2's second check:
 - resolves the reservation T ran under (`resolve_suffix_reservation` over the phase-two journal at T's receipt);
@@ -1628,5 +1631,206 @@ The tests are named by their middle words: the claims test is `item8_a_qualified
 - `cargo fmt --all -- --check`: clean;
 - `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
 - `cargo test --locked --features server --lib --no-fail-fast`: 4268 passed, 0 failed, 17 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+
+**D3: `production::run` end to end over S2's world.**
+
+S2's offline world (`tenant_provisioning/suffix_world.rs`, `43786eae`, in HA since batch 61) holds a started successor at E+1:
+- its claim, its first head and its admission at `ROUTE_BINDING_GENERATION`;
+- its strict enrollment, and B's seed authorization;
+- E's membership, open, with one predecessor member on `predecessor-volume`;
+- nothing sealed, and no P2a capacity record.
+
+`World::claimed(attempt)` takes the transfer over at the next fence, with its own live C4 packet.
+
+D3's tests are `tenant_provisioning/suffix_context_tests.rs`, mounted in `suffix_context.rs` beside the world, which is private there. Each test resolves the identity context and the expected startup context as the runner does:
+- `resolve_suffix_reservation`, `suffix_context` and `startup_context`;
+- under G's measurement of the successor's registered context (`for_test`).
+
+It then calls `production::run`. Faults and hooks sit in the fake stores, at the real backends' store calls. They are armed relative to E5's sixth event, ReaderPlanPrepared, which follows the driver's admission read and K3's begin, and precedes R's route read.
+
+**Where a run ends.** V classifies E's one volume as Pending, with one reason: producer 4, "no exact root observation". So every run in this world ends at PendingClassification, and E5's completion is out of `production::run`'s reach here. I4-I7 stay pinned at E6:
+- `suffix_seal_tests::dd009_e6_*`;
+- `transfer_composition::dd009_compose_a_driver_completion_ends_the_transfer_through_work`;
+- `transfer_verbs::dd009_e6_work_finishes_a_sealed_suffix_with_no_claim_and_no_t` and `dd009_the_end_never_releases_a_guard_another_operation_holds`.
+
+| Test (`server::tenant_provisioning::suffix_context::tests`) | Pins |
+|---|---|
+| `d3_a_qualified_run_drives_e5_from_t_to_classification` | E5 journals the ten events from LandedBound to PendingClassification over every production port. The run is Pending, with custody (I3): the slot is the transfer's reservation, nothing is terminal, the guard is `write_enabled` under the grant's owner, and the control state's one suffix fence is the grant's. R published exactly the frozen route. V's one round is E's volume. V sealed E's membership under the grant: its operation and fence, the successor's epoch, and the invocation's clock. The one reason is producer 4's |
+| `d3_a_rerun_resumes_without_new_effects` | The same invocation again appends nothing, and leaves the control state and the guard as they were. L2: K3's ledger is the grant's (E5's owner at the grant's fence), and the rerun keeps its bytes |
+| `d3_a_takeover_fences_the_previous_attempt_out` | Rule 5, two resumers. A second claim at the next fence fences the guard and the control state under its owner, takes K3's ledger over, and resumes K3's plan to the same classification. The fenced first attempt then refuses 409 and writes nothing: no journal, control-state, guard or K3 write |
+| `d3_a_raced_cancellation_before_the_first_run_only_settles` | Rule 5, cancel, before any run. The settler installs no fence, journals observations only, and dispatches no handoff, plan or route. It is Pending, with the guard and the control state as they were and nothing published or terminal. L3: no K3 ledger exists |
+| `d3_a_raced_cancellation_after_the_plan_never_publishes` | Rule 5, cancel, after K3 prepared the first attempt's plan and its publication was not applied. The settler never publishes and journals observations only. The guard and the control state's fence stay the first attempt's. L3: K3's ledger keeps its bytes and its revision |
+| `d3_an_unknown_publication_is_read_back_or_left_unresolved` | Rule 5, unknown, at R's control-state compare-and-swap. Applied: R reads it back within the run, which goes on to V's classification. Not applied: `suffix effect unresolved`, with no RouteObserved, nothing published and custody held; the next run publishes it |
+| `d3_r_cr82_1_another_route_before_publication_never_publishes` | Residual R-CR82-1 (section 14). Before publication, another route that passes checks 1-3 is Pending: K's resume derives the plan for the route the run is given, so it finds K3's retained plan changed before R is reached. Nothing is journaled or published, K3's ledger is still the grant's, and custody holds. The first route then publishes |
+| `d3_a3_a_resumed_run_reads_its_admission_again` | A3. With the admission record gone, a resumed run is Pending and appends nothing; custody holds |
+| `d3_the_plan_digest_rereads_the_admission` | R's plan digest reads A again. The admission vanishes just before ReaderPlanPrepared: R's route read is Pending, nothing is published or observed, and custody holds |
+| `d3_the_plan_digest_needs_the_proof_of_the_fresh_admission` | The plan's proof is the fresh admission's. The same bytes at a new revision make it stale: Pending, with nothing published or observed |
+| `d3_i2_an_unstarted_successor_waits_without_reentering_the_prefix` | I2. An unstarted successor is Pending at S's claim, after LandedBound and HandoffConfirmed. Those two events are the only objects created: no reservation, T or phase-two record, and no authority, archive or evidence object |
+| `d3_l5_only_a_definitive_refusal_is_visible_at_warn` | L5, end to end, through the lib test binary's log capture (`test_globals::logged`). With B's seed authorization gone, B refuses it (`MissingAuthorization`): the run is Pending at K's binding, with custody, and E5 logs exactly one warn, `(Invalid) … is refused (MissingAuthorization)`. With one unknown read of it: no warn, a debug `(Unreadable)`, and the next run reaches V's classification |
+
+Lane I's unit tests for L1, L4 and L5:
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::item8_the_production_run_needs_the_startup_context_its_identity_binds` (a third row) | L1: a context that names another measurement profile refuses 409 `operation_state_invalid`, with nothing written |
+| `suffix::route_adapter::tests::route_target_is_frozen_and_requires_current_authentic_plan_evidence` (amended) | L4: a Pending plan digest stays Pending for both publish and read, with no write; a refusal stays a refusal |
+| `suffix::production::tests::item8_enrollment_refusals_are_pending_in_their_own_category` | L5: stale is `Changed`; a 503, or an unread claim or first-head receipt, is `Unreadable`; every other refusal is `Invalid`. Each is Pending, and its subject names the code |
+| `trusted_invocation::tests::item8_b_refusals_are_pending_in_their_own_category` | L5: B's refused or unsupported is `Invalid`, changed is `Changed`, and readback or unreadable is `Unreadable`. Each is Pending |
+
+**S3's review of D1 and D2 (L1-L5), resolved.** The coordinator ruled that L1, L3 and L5 are fixed red-first in D3, and left L2 and L4 to lane I.
+- **L1, fixed.** `run` also refuses 409 `operation_state_invalid`, before any port, when `context.measurement_profile` is not G's `measurement_profile()`. PC's custody compares the successor's profile with the identity's, so such a run was Pending on every attempt.
+- **L2, documented and pinned.** K's `resume` runs `Backend::take_over(owner)`, which commits K3's ledger even for the same owner: the same bytes at a new revision. So E5's resume and R's plan digest (each route read and publication) write K3. These writes are:
+  - fenced: `take_over` refuses an owner that does not follow (`closure takeover fence`; K's `takeover_rejects_paused_absent_append_at_store_cas` and `held_owner_not_last_installed_owner_controls_finish_and_supersede`), and S7a's R1 hook `k3_takeover_after_the_final_owner_check_refuses_the_stale_commit` (`ccd91d2c`, batch 63) pins the commit after the final owner check;
+  - idempotent: the same owner writes the same bytes;
+  - never an effect: a failed commit is K's Pending.
+
+  A read-only K3 view would need an accessor in K's lane (`closure::encode` is private to `reader_apply::closure`). The rerun, takeover, cancel and R-CR82-1 tests pin the behaviour.
+- **L3: not reachable through E5, and pinned with a further layer.** Every run binds K before it resumes K. K's binding plans through B's roster (PB's `roster`, B's `no_reader_roster`). B's `live_transfer` refuses a cancelled grant twice:
+  - `suffix_holds` refuses the claim-time grant (`uncancelled`);
+  - the live slot must have `cancellation_requested: false` ("Transfer slot, L or cancellation changed").
+
+  So a cancelled grant is Pending at K's binding, and K3 is never created or committed. The two cancel tests pin this.
+  - `Replay::resume` also refuses under the claim's cancellation (`Changed`, "K: the operation is cancelled"), and R's plan digest resumes through it. This layer does not depend on B's roster.
+  - D3-L3 removes the new layer and survives. So does D3-L3d, which also removes the live slot's check, because the claim-time check holds. D3-L3e removes all three, and both cancel tests kill it.
+  - No settlement is lost, because a cancelled grant meets K3 absent or Prepared, never Drained or Closed:
+    - K drains only after R published the route;
+    - R never publishes a slot whose cancellation was requested;
+    - the slot refuses a cancellation once the route is activated.
+
+    E5 begins, supersedes and finishes only after `acting` or an observed route.
+- **L4, fixed.** R's `PlanDigest` returns E5's `PortError` (section 3 is amended). A Pending from `Fresh::digest` reaches E5 as Pending, so the run is `Ok(Pending)`, never `Err(503 suffix_evidence_pending)`. `refusal` no longer wraps the plan digest.
+- **L5, fixed.** The contract's Pending categories are closed (`contract.rs`, `category_valid`: Missing, Unreadable, Invalid, Changed, Persistence and Capacity), and a journaled reason with any other category fails to decode. So a definitive refusal is `Invalid`, as K's own and `EpochMembership`'s are, and never `Unreadable`:
+  - B (`authorization_pending`, section 3 is amended): refused or unsupported is `Invalid`, where unsupported was `Unreadable`;
+  - the enrollment (`enrollment_pending`): stale is `Changed`; a 503, or `reader_enrollment_unproven` with "… receipt unavailable", is `Unreadable`; every other refusal is `Invalid`. Before, every refusal but stale was `Invalid`, transient reads included;
+  - E5's `outcome` (S5's lane) logs an `Invalid` Pending at warn, and every other Pending at debug. Custody is kept either way;
+  - `EpochMembership` is unchanged: `Membership::open` does no I/O, so its `Invalid` is exact.
+
+  The enrollment's two receipt cases are matched by message. **CR-D3-1**, to `reader_apply::enrollment`'s owner: give an unreadable claim or first-head receipt a 503, or a code of its own, so lane I can drop the message match.
+
+**D3 reds.**
+- L4: before the change, both plan-digest tests panicked on `Err(ApiError { status: 503, code: "suffix_evidence_pending", … })`, with "Missing: …/admission.json" and "Changed: the route plan is not fresh startup, admission and K3 evidence" (`d3-red-plandigest.txt`). D3-L4 restores that effect.
+- L1 and L5: the mutants D3-L1, D3-L5a, D3-L5c and D3-L5f restore the pre-change behaviour, and the tests above fail on them.
+- L3 has no red. S3's write was not reachable through E5 before D3 (see L3 above), and D3-L3, which removes only the new layer, survives. D3-L3e removes all three checks, and both cancel tests kill it.
+- The other D3 tests passed on D2's code. They cover what D2 left unkillable, and their evidence is the mutants they kill.
+
+**D3 mutants** (`mutations-d3.ps1`, `double-d3.ps1` and `triple-d3.ps1` over `mutate2.ps1`, in the S5 session files; results in `d3-mutants.txt`). Each is one exact, unique replacement, except D3-L3d's two and D3-L3e's three, restored and hash-checked after its run. They ran on `b74e4a95` (HA `4e15010a` plus D3). The selectors are `server::tenant_provisioning::suffix_context`, `server::tenant_provisioning::trusted_invocation` and `lifecycle::suffix::`. The baseline is 171 passed, 0 failed, 1 ignored.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| D3-L1 | `run` no longer binds the context's measurement profile (L1; D2-M9) | the context test |
+| D3-L3 | `Replay::resume`'s cancellation guard removed (the new layer) | survives: B's roster refuses first (see below) |
+| D3-L3b | R's plan digest resumes K's adapter directly, past the guard | survives: the same reason |
+| D3-L3d | The guard and `live_transfer`'s live-slot check (`cancellation_requested: false`) removed | survives: `suffix_holds` refuses the claim-time grant |
+| D3-L3e | Every check removed: the guard, the live-slot check, and `suffix_holds`' `uncancelled(owned)` | both cancel tests |
+| D3-L4 | R refuses a Pending plan digest as 503 `suffix_evidence_pending` (L4's pre-change effect) | R's `route_target_is_frozen_and_requires_current_authentic_plan_evidence`, and both plan-digest tests |
+| D3-L5a | Every enrollment refusal but stale is `Invalid` (L5's pre-change mapping) | the enrollment mapping test |
+| D3-L5b | An enrollment receipt it could not read is `Invalid` | the enrollment mapping test |
+| D3-L5c | B's unsupported authorization is `Unreadable` (L5's pre-change mapping) | the B mapping test |
+| D3-L5d | B's refused authorization is `Unreadable` | the B mapping test and the L5 test |
+| D3-L5e | B's changed authorization is `Unreadable` | the B mapping test |
+| D3-L5f | E5 logs an `Invalid` Pending at debug, like a wait | the L5 test |
+| D3-M1 | R's plan digest resumes K3 under another owner: the grant's fence plus one | the end-to-end, rerun, takeover, unknown-publication, R-CR82-1 and L5 tests |
+| D3-M2 | R's plan digest no longer checks the plan's proof against the fresh evidence | the proof test |
+| D3-M3 | R's plan digest no longer checks the plan's route against K3's planned route | survives (see below) |
+| D3-M4 | K's binding names another operation | the nine D3 tests whose run passes K's binding: the end-to-end, rerun, takeover, cancel-after-the-plan, unknown-publication, R-CR82-1, both plan-digest and L5 tests |
+| D3-M5 | K's adapter is built without the ABSENT plan inputs | the same nine |
+| D3-M6 | K's adapter is built without B's no-readers authorizer | the same nine but the rerun test |
+| D3-M7 | K's replay doesn't record the startup E5 bound, so V never builds | the end-to-end, takeover, unknown-publication, R-CR82-1 and L5 tests |
+| D3-M8 | V classifies the successor's own membership, not E's | the end-to-end, takeover, unknown-publication, R-CR82-1 and L5 tests |
+| D3-M9 | K's enrollment check is given no lifecycle record, not T's | survives (see below) |
+| D3-M10 | The enrollment mapping keeps every refusal `Changed` | the enrollment mapping test |
+
+The tests are named by their middle words: the context test is `trusted_invocation::tests::item8_the_production_run_needs_the_startup_context_its_identity_binds`, the enrollment mapping test `suffix::production::tests::item8_enrollment_refusals_are_pending_in_their_own_category`, the B mapping test `trusted_invocation::tests::item8_b_refusals_are_pending_in_their_own_category`, and the rest are section 16's D3 tests above.
+
+**What survives, and why.**
+- **D3-L3, D3-L3b and D3-L3d** are unreachable. K binds before it resumes, and K's binding plans through B's roster, whose `live_transfer` refuses a cancelled grant at its claim-time check even without its live-slot check. So no run under a cancelled grant reaches `resume`. D3-L3e shows that the cancel tests catch the loss of all three.
+- **D3-M3** is masked. A plan whose route is not K3's planned route never reaches the plan digest: E5's `route_plan` compares the plan with the route it was given, and R's `validate` and `target` compare that route with the frozen one. The check stays, as defense in depth for a caller other than E5.
+- **D3-M9 is a coverage gap, not an equivalent.** K's own tests pin the check that `Expect.lifecycle` turns on: `enrollment.rs`, cases `lifecycle`, `lifecycle-epoch` and `lifecycle-base`. D3-M9 removes only lane I's passing of T's record. In S2's world, the successor's attempt is T's record's by construction, so no D3 test can tell. Killing it needs an enrolled successor whose attempt's revision, epoch or base differs from T's record. That is a follow-up for S2's world (**FU-D3-1**).
+
+**D3 validation**, of `b74e4a95` (HA `4e15010a` plus D3), with this record:
+- `cargo fmt --all -- --check`: clean;
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4290 passed, 0 failed, 17 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+
+## 17. Lane I: P5, G's live readers (decision 41)
+
+**The split.** The coordinator approved it on 2026-12-05, as lane I proposed. G's `LiveBindings` over the invocation (section 12) delegate each live reader to a file of its own, mounted in `trusted_invocation.rs` with `#[path]`. Each file and its tests are its owner's. Lane I reviews and integrates them.
+
+| File | Owner | Readers | Delegates to |
+|---|---|---|---|
+| `trusted_invocation_live_s2.rs` | S2 | `runtime`, `capacity_file`, `verify_capacity` | P2's `d9_readers::{runtime, capacity}` (`dd009-s2-d9-readers.md`, "P5's delegations") |
+| `trusted_invocation_live_s3.rs` | S3 | `acceptance_provenance`, `verify_prerequisite`, `verify_wp_b1` | P4's `d9_readers::{provenance, prerequisite, wp_b1}` (`dd009-s3-d9-p4.md`, "What P5 passes") |
+| `trusted_invocation_live_s7.rs` | the pool, on lane I's brief; S7a reviews | `verify_s7` | P3's `d9_readers::s7::verify_s7_result` |
+| `trusted_invocation.rs` | lane I | `authorize`, `verify_target`, `artifact`, `now_unix_ms`, `trusted_binding`, `operations_store` | P1's `authorize` and `controls` |
+
+- Each owner's tests go in `trusted_invocation_live_<owner>_tests.rs`, mounted from the owner's file with `#[cfg(test)] #[path = "..."] mod tests;`, so no owner edits another's file or lane I's.
+- **Landing.** Section 13's sequencing condition is met: `production::run` is wired (D1 and D2, batch 61). With the draft W1b, G still refuses at `authorize`, so each owner's file lands when it is ready.
+
+**The skeleton** moves each reader verbatim into its owner's file. Each still refuses `qualification_missing`, naming its input. It adds what the owners read:
+- **G's call point.** P2's `CallPoint`: Publication (mode (a) while S2's guard holds, else (b)) or Work ((b) only). An invocation is at `work`'s call point, with no retained capacity file, until d9-accept's assembler calls `at_publication(candidate.capacity.file)`. `call_point()` and `retained_capacity()` read it. Mode (a) needs the candidate's retained file, so the default fails closed: an invocation that skips `at_publication` reads less, never more.
+- **The compiled W1b.** `acceptor_policy()` is P1's `parse_acceptor_policy` over the bytes this binary was built with. Its `locators` name the evidence objects the live readers read (`image_receipt`, `request_prefix`), and its `s7` and `capabilities` sections are P3's and P4's expectations.
+- **G's evidence reader, `read_evidence(artifact, max)`** (decision 41 W2). It applies `artifact()`'s content-address, retention-revision, length and SHA-256 checks at the caller's bound, through the evidence pair, and refuses `qualification_missing` as `artifact()` does.
+  - It is capped at the raw job log's 64 MiB (P3's `MAX_LOG`), and it doesn't check the media type: P3's and P4's raw logs are `text/plain` (`dd009-d9-v1-p3.md`, `dd009-s8-s7-provenance.md`). `artifact()` is `read_evidence` at G's 1 MiB, unchanged.
+  - P3's `verify_s7_result` and P4's `verify_prerequisite` take it as their `read`: `&|artifact, max| invocation.read_evidence(artifact, max)`.
+  - PE's `drv_request::read_artifact` is W6's request-artifact reader. It keeps its JSON-only media type and its `drv_request_*` codes, so it is not G's evidence reader.
+- **The clamp** (the coordinator's ruling on PE's `read_artifact`). Its `max` was clamped to the request fields' 1 MiB, `1..=max.min(MAX_ARTIFACT_BYTES)`. It is now `1..=max`. W6's request forms still pass their own bounds (1 MiB, and 16 KiB for `successor_route`), so nothing they accept changes.
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::p5_an_invocation_is_at_works_call_point_until_publication` | An invocation is at Work with no retained capacity file. `at_publication(r)` moves it to Publication, offering `r`. The compiled W1b parses, and its locators are `requests/v1/` and `receipts/v1/image.json` |
+| `trusted_invocation::tests::p5_g_reads_evidence_within_the_callers_bound` | A `text/plain` log of 1 MiB + 1 reads at 64 MiB. G's `artifact()`, a 1 MiB read, and a read above 64 MiB each refuse `qualification_missing`, naming the check. At 1 MiB, `read_evidence` is `artifact()` |
+| `drv_request::tests::artifact_reader_reads_up_to_its_own_bound` | An artifact of 1 MiB + 1 reads at `max` = 64 MiB with one bounded GET; at 1 MiB it refuses `drv_request_invalid` before any GET |
+
+**Reds.**
+- The clamp: before the fix, `artifact_reader_reads_up_to_its_own_bound` failed on `drv_request_invalid` "artifact reference has invalid form" at `max` = 64 MiB (`p5-red-clamp.txt`).
+- `read_evidence`: written first with the pre-change behaviour, every evidence read at G's 1 MiB, `p5_g_reads_evidence_within_the_callers_bound` failed on `qualification_missing` "reference is not a bounded content address" (`p5-red-evidence.txt`).
+- The call point: its test passed on its first run; its evidence is mutants P5-M1 to P5-M3.
+
+**Mutants** (`mutations-p5.ps1` over `mutate2.ps1`, in the S5 session files; results in `p5-mutants.txt`). Each is one exact, unique replacement, restored and hash-checked after its run, on the skeleton's first commit (`b69a4310` here; built as `1a3ad39e`). The selectors are `server::tenant_provisioning::drv_request`, `server::tenant_provisioning::trusted_invocation` and `server::tenant_provisioning::d9_accept`, with a baseline of 102 passed, 0 failed. All seven are killed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| P5-C1 | The clamp restored: `1..=max.min(MAX_ARTIFACT_BYTES)` | `artifact_reader_reads_up_to_its_own_bound` |
+| P5-E1 | `read_evidence` at G's 1 MiB whatever the caller's bound: `1..=max.min(MAX_ARTIFACT)` | the evidence test |
+| P5-E2 | No cap at the log's bound: `if false && max > MAX_EVIDENCE` | the evidence test |
+| P5-E3 | G's `artifact()` reads at the log's 64 MiB | the evidence test, and `item8_g_reads_an_artifact_only_at_its_revision_and_digest` |
+| P5-M1 | An invocation is at Publication by default | the call-point test |
+| P5-M2 | `at_publication` keeps Work | the call-point test |
+| P5-M3 | At Publication, the retained capacity file is not offered | the call-point test |
+
+The evidence test is `p5_g_reads_evidence_within_the_callers_bound`, and the call-point test `p5_an_invocation_is_at_works_call_point_until_publication`.
+
+**The owners' fixture** (test-only, `89654bd1`). Lane I's `World` in `trusted_invocation_tests.rs` is the owners' fixture. From an owner's tests it is `super::super::tests::`:
+- `World::new()`;
+- `world.invoked(binding(|b| ..))`, an invocation over the world, with each pair as `connected` scopes it;
+- `world.retain(bytes, media_type)`, which retains the bytes create-only in the invocation's evidence store at their content address and returns the reference;
+- `world.{authority, archive, evidence}`;
+- `NOW`;
+- `binding(edit)`, which now takes any `FnOnce`.
+
+`TrustedInvocation::for_test` is also test-visible crate-wide.
+
+**s2-c in mode (b).** P4's doc leaves `s2-c`'s live member fact to P5 (decision 41 section 1.6). It is S2's: `live_s2::s2c_live_fact(inv)`, P2's `s2c_live_fact(&successor, &binding.binary_sha256)`. Lane I composes it into `verify_prerequisite` for `PrerequisiteKind::S2C` when S2's and S3's readers land. That integration is red-first: an `s2-c` prerequisite whose W2 passes still refuses when S2's live fact refuses in mode (b).
+
+**What each owner reads** (all `pub(in crate::server)`, or private to `trusted_invocation` and so visible to its children):
+- `invocation.binding()`, `sets()`, `archive_target_bytes()`, `authority()`, `evidence()` (each pair's `store` and `scope.prefix`), `now_unix_ms()`, `call_point()`, `retained_capacity()`;
+- `invocation.read_evidence(artifact, max)`, and `LiveBindings::artifact` (G's 1 MiB);
+- `super::acceptor_policy()`.
+
+**Lane I's remaining P5 parts.**
+- `authorize`: P1's `authorize` over the compiled W1b and W1a, the candidate's retained copies of both (through `artifact()`), and W5's controls (`check_controls`, with P4's `revocation_marker`).
+- d9-accept's CLI arm (`admin.rs`), with the args W1a's `drv.requests` states; its production `D9Connection`, whose assembler calls `at_publication(candidate.capacity.file)`; the `vlite-server` help text; and amendment 2 to the section 1.8 addendum (the arm's stdout and exit contract).
+- W6 request mode for `transfer`, `work`, `transfer-stage` and the staged `work` (`--suffix-request`). `drv_request::STEPS` already lists `suffix`.
+
+**P5 skeleton validation**, of `e17acbc9`: D3's `b74e4a95` plus the skeleton, the same code as this branch's `89654bd1`, which differs from it only in the record:
+- `cargo fmt --all -- --check`: clean;
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4293 passed, 0 failed, 17 ignored.
+  - A first run, sharing the CPU with D3's validation, failed `gateway_mode::tests::a_stalled_request_body_times_out_and_frees_its_slot`, a timing test P5 doesn't touch.
+  - That test then passed five runs out of five alone, and the full lib passed when re-run on its own.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.

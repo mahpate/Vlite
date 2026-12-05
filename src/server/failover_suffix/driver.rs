@@ -168,6 +168,17 @@ pub(in crate::server) fn resolve_completion(
 fn outcome(error: PortError) -> Result<SuffixResult, ApiError> {
     let reason = match error {
         PortError::Refused(error) => return Err(error),
+        // S3's review L5: an `Invalid` Pending is definitive (waiting
+        // cannot make it valid), so it is visible at warn while custody is
+        // kept; every other Pending is a wait.
+        PortError::Pending(reason) if reason.category == "Invalid" => {
+            log::warn!(
+                "suffix Pending, custody kept ({}): {}",
+                reason.category,
+                reason.subject
+            );
+            "suffix evidence pending"
+        }
         PortError::Pending(reason) => {
             log::debug!("suffix Pending ({}): {}", reason.category, reason.subject);
             "suffix evidence pending"
