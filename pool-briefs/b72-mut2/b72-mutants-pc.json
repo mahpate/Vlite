@@ -1,0 +1,88 @@
+[
+  {
+    "id": "PC00",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }",
+    "why": "Comment-only control (s8-plan-commands, prefix C5)",
+    "edits": []
+  },
+  {
+    "id": "PC01",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }",
+    "why": "Plan lists the imported registry's probes",
+    "edits": [
+      {
+        "find": "        if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($entry.id)) { continue }\r\n        $type = [string]$entry.type",
+        "replace": "        if ($false) { continue }\r\n        $type = [string]$entry.type"
+      }
+    ]
+  },
+  {
+    "id": "PC02",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }",
+    "why": "The scope admits a probe of the imported registry",
+    "edits": [
+      {
+        "find": "                if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($entry.id)) { continue }\r\n                $probes[",
+        "replace": "                if ($false) { continue }\r\n                $probes["
+      }
+    ]
+  },
+  {
+    "id": "PC03",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }",
+    "why": "The scope ignores the probe PUT's body",
+    "edits": [
+      {
+        "find": "                        -not [string]::Equals((ConvertTo-VLiteS8Canonical $command.body), $probes[$command.path], [StringComparison]::Ordinal)) {",
+        "replace": "                        $false) {"
+      }
+    ]
+  },
+  {
+    "id": "PC04",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }",
+    "why": "Plan lists no operation polls after a probe PUT",
+    "edits": [
+      {
+        "find": "            foreach ($command in @($reads['before']) + @($put, $poll) + @($reads['after'])) {",
+        "replace": "            foreach ($command in @($reads['before']) + @($put) + @($reads['after'])) {"
+      }
+    ]
+  },
+  {
+    "id": "PC05",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }",
+    "why": "A probe PUT's body names no creation operation",
+    "edits": [
+      {
+        "find": "    return [ordered]@{ from = 'creation'; operationId = (Get-VLiteS8OperationId $Entry) }",
+        "replace": "    return [ordered]@{ from = 'creation' }"
+      }
+    ]
+  },
+  {
+    "id": "PC06",
+    "file": "deploy/azure-container-apps/ha/s8-plan-commands.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Body = [ordered]@{ operationId = 'create-x'; sha256 = ('a' * 64) }",
+    "why": "The operation polls listed before the probe PUT",
+    "edits": [
+      {
+        "find": "            foreach ($command in @($reads['before']) + @($put, $poll) + @($reads['after'])) {",
+        "replace": "            foreach ($command in @($reads['before']) + @($poll, $put) + @($reads['after'])) {"
+      }
+    ]
+  }
+]
