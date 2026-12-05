@@ -2,11 +2,13 @@
 //! BK-G2): B's real no-readers authorizer and roster under K's production
 //! closure `Backend`, over `Composition`'s approved-empty campaign.
 //!
-//! Lane I's `AbsentPlanInputs` is still `Unwired` in production (item 8), so
-//! `Glue` stands in for it. Its roster is B's real `no_reader_roster`, and
-//! its route is the successor's writer-only route, already live. Each test
-//! first asserts that B's side is real and live, so no mutant can hide
-//! behind a vacuous arrangement.
+//! Item 8 wires lane I's `AbsentPlanInputs` to PB's `absent_inputs`, over a
+//! claimed invocation (`ClaimedInvocation::absent_plan_inputs`).
+//! `Composition` builds no claimed invocation, so `Glue` stands in for PB.
+//! Its roster is B's real `no_reader_roster`, as PB's is, and its route is
+//! the successor's writer-only route, already live. Each test first asserts
+//! that B's side is real and live, so no mutant can hide behind a vacuous
+//! arrangement.
 
 use super::*;
 use crate::server::{
@@ -14,7 +16,7 @@ use crate::server::{
     tenant_provisioning::trusted_invocation::AbsentPlanInputs,
 };
 
-/// Test glue for lane I's item-8 `AbsentPlanInputs`, over B and R's state.
+/// Test glue in place of PB's `absent_inputs`, over B and R's state.
 struct Glue {
     ops: Operations,
     campaign: NoReadersCampaign,
