@@ -17,6 +17,9 @@
 //!
 //! [`World::unstarted`] is the same world with the successor registered at
 //! E+1 but never claimed: no claim request, claim, first head or admission.
+//! [`World::rewritten`] (FU-D3-1) starts the successor over E+1's record as
+//! rewritten after T with another revision, so the successor's strict
+//! enrollment is not at T's record.
 //!
 //! The world appends no suffix event: E5's driver appends LandedBound
 //! first, and B's custody names a claimed attempt only once it has. It
@@ -119,19 +122,41 @@ pub(super) struct World {
     _fence: Option<WriterFence>,
 }
 
+/// How [`World::build`] starts the successor at E+1.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// Registered only.
+    Unstarted,
+    /// Registered, claimed and confirmed over T's landed record.
+    Started,
+    /// As `Started`, over E+1's record rewritten after T with another
+    /// revision ([`World::rewritten`]).
+    Rewritten,
+}
+
 impl World {
     /// The world with its successor started at E+1.
     pub(super) fn new() -> Self {
-        Self::build(true)
+        Self::build(Start::Started)
     }
 
     /// The world with its successor registered at E+1 but not claimed: no
     /// claim request, claim, first head or admission.
     pub(super) fn unstarted() -> Self {
-        Self::build(false)
+        Self::build(Start::Unstarted)
     }
 
-    fn build(started: bool) -> Self {
+    /// FU-D3-1: the world with its successor started over E+1's record as
+    /// rewritten after T, with T's epoch, writer state and base but another
+    /// revision. The successor registers, claims and confirms its first
+    /// head over that revision, so its claim receipt's attempt names it:
+    /// its strict enrollment verifies unbound, but not at T's record.
+    /// Nothing else differs from [`World::new`].
+    pub(super) fn rewritten() -> Self {
+        Self::build(Start::Rewritten)
+    }
+
+    fn build(start: Start) -> Self {
         let (evidence, revisions) = vector_objects();
         let mut binding: CampaignBinding = serde_json::from_slice(VECTOR_BINDING).unwrap();
         let evidence_pair = StorePair::for_test(
@@ -298,6 +323,22 @@ impl World {
         // receipt and S3's fence over them.
         let t = authority.read().unwrap();
         assert_eq!(&t.record, landed.record(), "T's landed record is live");
+        let t = if start == Start::Rewritten {
+            let mut record = t.record.clone();
+            record.revision = "f".repeat(32);
+            coordination
+                .put(
+                    &format!("{prefix}authority.json"),
+                    &serde_json::to_vec(&record).unwrap(),
+                    Cond::Match(&t.etag),
+                )
+                .unwrap();
+            let rewritten = authority.read().unwrap();
+            assert_ne!(rewritten.record.revision, landed.record().revision);
+            rewritten
+        } else {
+            t
+        };
         let base = t.record.base.clone().expect("T froze E's head");
         assert_eq!(base, seeded_head, "T's base is E's head");
         let successor = AttemptNonce::new(SUCCESSOR);
@@ -314,7 +355,7 @@ impl World {
                 },
             ))
             .unwrap();
-        let fence = started.then(|| {
+        let fence = (start != Start::Unstarted).then(|| {
             membership
                 .request_claim(&ClaimRequest {
                     schema: history::CLAIM_REQUEST_SCHEMA.into(),
@@ -951,6 +992,38 @@ mod tests {
             AttemptNonce::new(SUCCESSOR).hex()
         );
         assert_eq!(target.memory_binding_generation, MEMORY_BINDING_GENERATION);
+    }
+
+    /// FU-D3-1: over [`World::rewritten`], the successor's strict enrollment
+    /// verifies unbound to a lifecycle, and refuses at T's landed record,
+    /// whose revision its claim's attempt does not name. That is what K's
+    /// replay port loses if it verifies with no lifecycle record (D3-M9).
+    #[test]
+    fn the_rewritten_successor_enrolls_only_unbound_to_t() {
+        let w = World::rewritten();
+        let verify = |lifecycle| {
+            enrollment::verify(
+                &w.sets,
+                w.prefix(),
+                &w.target_bytes,
+                enrollment::Expect {
+                    lifecycle,
+                    route_binding_generation: ROUTE_BINDING_GENERATION,
+                },
+            )
+        };
+        match verify(None) {
+            Ok(verified) => assert_eq!(verified.target().epoch, w.landed().epoch()),
+            Err(error) => panic!("the rewritten successor's enrollment: {error:?}"),
+        }
+        let Err(error) = verify(Some(w.landed().record().clone())) else {
+            panic!("the rewritten successor enrolled at T's record")
+        };
+        assert_eq!(error.code, "reader_enrollment_unproven");
+        assert_eq!(
+            error.message,
+            "strict enrollment lifecycle or route differs"
+        );
     }
 
     /// Smoke 4: T's seed origin loads the seed's no-readers authorization,
