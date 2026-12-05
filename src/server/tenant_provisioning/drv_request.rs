@@ -427,14 +427,16 @@ pub(in crate::server) fn consume<V>(
             return Err(unavailable(
                 step,
                 n,
-                "marker create was not confirmed; do not retry",
+                "marker create was not confirmed; never reuse this n: a retry takes the step's next n",
             ));
         }
     }
     let blob = operations.get(&name, 4096).map_err(|error| match error {
-        StoreError::Unknown(_) | StoreError::Failed(_) => {
-            unavailable(step, n, "marker readback was not confirmed")
-        }
+        StoreError::Unknown(_) | StoreError::Failed(_) => unavailable(
+            step,
+            n,
+            "marker readback was not confirmed; never reuse this n: a retry takes the step's next n",
+        ),
         _ => invalid(
             step,
             n,
