@@ -5,7 +5,8 @@ CLI: -Mode ValidateInputs|Plan|Run|Image|Rehearsal|Postflight|Tool -Manifest <ex
 plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight and Rehearsal, and
 -Ledger, -Baseline, -Receipt and -ImageHelp, phase 1's four new files, for Image.
 ValidateInputs and Plan make no Azure call. Plan prints the plan and its exact command list
-(slice E3, s8-plan-commands.ps1), then the scenario table (slice E4, s8-scenarios.ps1); given
+(slice E3, s8-plan-commands.ps1), then the scenario table (slice E4, s8-scenarios.ps1), then (R2c)
+the rehearsal's own requests after phase 2's planned stop; given
 phase 1's s8-image-inputs manifest, it prints phase 1's plan and list.
 Postflight only reads (one inventory and exact
 GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds vlite-server
@@ -13,7 +14,9 @@ from candidateSha (s8-build.ps1) into the manifest directory and prints the tool
 Run refuses until the campaign's go. Image (phase 1, Invoke-VLiteS8ImageMode) and Rehearsal (phase 2 to its planned
 stop, then the probes, the export and cleanup: s8-rehearsal.ps1) run only with -AttestExclusiveResourceGroup, which
 every ledger record then carries, and under the go commit for their mode at the candidate commit (s8-go.ps1; the
-rehearsal plan's rulings 1, 2 and 6). Invoke-VLiteS8PhaseTwo is phase 2 up to the
+rehearsal plan's rulings 1, 2 and 6). Both refuse, before any Azure call, until every part of the rehearsal is wired
+(Assert-VLiteS8RehearsalWired), so phase 1 never creates what no wired rehearsal or cleanup then settles.
+Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
 run-actor check, the LA preflight and the creates (section 8: drv's job first, then its one
 capacity probe execution and w0's capacity file, and only then w0 and gw), then (h-wiring) the
@@ -2834,17 +2837,23 @@ function New-VLiteS8ImageLiveTransport($Plan) {
 $script:VLiteS8ImageGo = { param([string]$Head, $Now) Test-VLiteS8Go -Repository $script:VLiteS8Repo -Head $Head -Mode 'Image' -Now $Now }
 
 function Invoke-VLiteS8ImageMode {
-    # -Mode Image (rehearsal rulings 1 and 6): phase 1 with -AttestExclusiveResourceGroup, then the inputs' validation and
-    # the go, all before any Azure call. azureCalls counts the ARM transport's requests; the image build's az commands
-    # run through phase 1's runner. PhaseOptions passes Repository, BuildRoot, Runner and Remove to phase 1, for the suites.
+    # -Mode Image (rehearsal rulings 1 and 6): phase 1 with -AttestExclusiveResourceGroup, then the rehearsal's wiring, the
+    # inputs' validation and the go, all before any Azure call. azureCalls counts the ARM transport's requests; the image
+    # build's az commands run through phase 1's runner. PhaseOptions passes Repository, BuildRoot, Runner and Remove to
+    # phase 1, and RehearsalSeams stands in for the rehearsal's parts, for the suites.
     param($Inputs, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath, [string]$BaselinePath,
         [string]$ReceiptPath, [string]$HelpPath, [switch]$AttestExclusiveResourceGroup, [scriptblock]$Go = $script:VLiteS8ImageGo,
-        [scriptblock]$Clock = { [DateTime]::UtcNow }, [Collections.IDictionary]$PhaseOptions = @{})
+        [scriptblock]$Clock = { [DateTime]::UtcNow }, [Collections.IDictionary]$PhaseOptions = @{},
+        [Collections.IDictionary]$RehearsalSeams = @{})
     $counter = @{ calls = 0 }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @()
         exclusiveResourceGroup = [bool]$AttestExclusiveResourceGroup }
     try {
         if (-not $AttestExclusiveResourceGroup) { throw 'exclusive resource group write-use attestation required' }
+        # Phase 1 runs only when the rehearsal after it can: the rehearsal's own seam and wiring checks, so phase 1 never
+        # creates the run ACR that only a wired rehearsal or cleanup would then settle.
+        $null = Get-VLiteS8RehearsalSeams $RehearsalSeams
+        Assert-VLiteS8RehearsalWired $RehearsalSeams $script:VLiteS8RehearsalNeeds
         $validation = Test-VLiteS8ImageInputs $Inputs $LocalState
         if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
         $result.go = & $Go ([string]$Inputs.candidateSha) (& $Clock)
@@ -2917,7 +2926,8 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     if ($Mode -ceq 'Tool') { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot $ConfigProbe) }
     if ($Mode -ceq 'Image') {
         return (Invoke-VLiteS8ImageMode -Inputs $Inputs -LocalState $LocalState -Transport $Transport -LedgerPath $LedgerPath `
-            -BaselinePath $BaselinePath -ReceiptPath $ReceiptPath -HelpPath $HelpPath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup @ImageOptions)
+            -BaselinePath $BaselinePath -ReceiptPath $ReceiptPath -HelpPath $HelpPath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup `
+            -RehearsalSeams $RehearsalSeams @ImageOptions)
     }
     if ($Mode -ceq 'Rehearsal') {
         # s8-rehearsal.ps1: a refusal before phase 2 starts has made no Azure call; after that it returns its outcome.
@@ -2949,10 +2959,14 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
                 $plan = New-VLiteS8Plan $Inputs $InputRoot
                 $commands = Get-VLiteS8PhaseTwoCommands $plan
                 Assert-VLiteS8CommandScope $plan $commands
+                # R2c: what -Mode Rehearsal sends after phase 2's planned stop, under the rehearsal's scope.
+                $rehearsal = Get-VLiteS8RehearsalCommands $plan
+                Assert-VLiteS8CommandScope $plan $rehearsal -Rehearsal
                 $scenarios = Get-VLiteS8ScenarioTable $plan
                 $result.plan = $plan
                 $result.commands = $commands
                 $result.scenarios = $scenarios
+                $result.rehearsal = $rehearsal
                 $result.status = 'S8_PLAN'
             } catch { $result.reasons = @($_.Exception.Message) }
         } else { $result.status = 'S8_INPUTS_VALID' }
@@ -2970,6 +2984,7 @@ function Format-VLiteS8Result($Result) {
         ConvertTo-VLiteS8Canonical $Result.plan
         'commands=' + (ConvertTo-VLiteS8Canonical @($Result.commands))
         if ($Result.Contains('scenarios')) { 'scenarios=' + (ConvertTo-VLiteS8Canonical @($Result.scenarios)) }
+        if ($Result.Contains('rehearsal')) { 'rehearsal=' + (ConvertTo-VLiteS8Canonical @($Result.rehearsal)) }
     }
     if ($Result.status -ceq 'S8_POSTFLIGHT_CLEAN') { 'postflight=' + (ConvertTo-VLiteS8Canonical $Result.postflight) }
     if ($Result.status -ceq 'S8_TOOL_BUILT') { 'tools=' + (ConvertTo-VLiteS8Canonical $Result.tools) }

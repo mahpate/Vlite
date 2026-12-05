@@ -1115,6 +1115,13 @@ try {
     $live = Invoke-VLiteS8Qualification Rehearsal $manifest $scratch $local $deny -AttestExclusiveResourceGroup
     Assert ((@($live.reasons) -join '|') -ceq $unwiredRehearsal -and $live.status -ceq 'S8_REFUSED' -and $live.azureCalls -eq 0 -and
         $script:Calls.Count -eq 0 -and $live.exclusiveResourceGroup -eq $true) "Rehearsal ran unwired: $($live.reasons -join '; ')"
+    # Phase 1 runs only when the rehearsal after it can: Image refuses the same way, before its inputs (this manifest is
+    # phase 2's), its go and any Azure call. An unknown seam refuses as the rehearsal's own does.
+    $live = Invoke-VLiteS8Qualification Image $manifest $scratch $local $deny -AttestExclusiveResourceGroup
+    Assert ((@($live.reasons) -join '|') -ceq $unwiredRehearsal -and $live.status -ceq 'S8_REFUSED' -and $live.azureCalls -eq 0 -and
+        $script:Calls.Count -eq 0 -and $live.exclusiveResourceGroup -eq $true) "Image ran with the rehearsal unwired: $($live.reasons -join '; ')"
+    $live = Invoke-VLiteS8Qualification Image $manifest $scratch $local $deny -AttestExclusiveResourceGroup -RehearsalSeams @{ Bogus = { } }
+    Assert ((@($live.reasons) -join '|') -ceq 's8_rehearsal_refused: seam Bogus' -and $script:Calls.Count -eq 0) "Image took an unknown rehearsal seam: $($live.reasons -join '; ')"
     # Decision 36 item 6: only phase 2 asks who the run actor is, after its start check.
     Assert ($script:LiveActorProbeCalls -eq 0) 'ValidateInputs, Plan, Run, Image or Rehearsal called the run-actor probe'
     Assert ($script:VLiteS8LiveRefusal -cmatch '\Alive campaign not authorized: it waits for the coordinator go') 'Live refusal wording changed'
@@ -1142,9 +1149,11 @@ try {
             Assert (($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
                 '["exclusive resource group write-use attestation required"]' + "`nexclusiveResourceGroup=false")) "CLI $mode without the attestation: $($cliLines -join ' / ')"
         }
-        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Rehearsal -Manifest $manifestPath -AttestExclusiveResourceGroup)
-        Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
-            (ConvertTo-Json -InputObject @($unwiredRehearsal) -Compress) + "`nexclusiveResourceGroup=true")) "CLI Rehearsal ran unwired: $($cliLines -join ' / ')"
+        foreach ($mode in 'Image', 'Rehearsal') {
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode -Manifest $manifestPath -AttestExclusiveResourceGroup)
+            Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
+                (ConvertTo-Json -InputObject @($unwiredRehearsal) -Compress) + "`nexclusiveResourceGroup=true")) "CLI $mode ran unwired: $($cliLines -join ' / ')"
+        }
         $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Postflight -Manifest $manifestPath)
         Assert ($LASTEXITCODE -eq 1) 'CLI Postflight without a ledger did not refuse'
         Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI Postflight refusal format changed'
@@ -3119,8 +3128,20 @@ try {
     $script:E2Go = [ordered]@{ go = $sha; reviewed = ('6' * 40); modes = [string[]]@('Image'); committedAt = '2026-12-05T00:00:00Z'; expiresAt = '2026-12-08T00:00:00Z' }
     $script:E2GoHeads = [Collections.Generic.List[string]]::new()
     $e2PhaseOptions = @{ Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e2Runner }
+    # Until S3's cleanup is on the line, these stand in for the rehearsal's unwired parts; Image never calls them.
+    $e2Wired = @{ ExportRequired = { throw 'e2: Image called the rehearsal' }; Cleanup = { throw 'e2: Image called the rehearsal' } }
+    # Without them, Image refuses as the rehearsal does, before its go, any build, file or Azure call.
+    $script:E2ModeRequests = 0
     $script:E2Calls.Clear()
-    $e2Mode = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2ModePaths -AttestExclusiveResourceGroup `
+    $e2UnwiredPaths = @{ LedgerPath = (Join-Path $scratch 'e2-unwired-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-unwired-baseline.json')
+        ReceiptPath = (Join-Path $scratch 'e2-unwired-receipt.json'); HelpPath = (Join-Path $scratch 'e2-unwired-help.txt') }
+    $e2Unwired = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2UnwiredPaths -AttestExclusiveResourceGroup `
+        -ImageOptions @{ Go = { param($Head, $Now) $script:E2GoHeads.Add($Head); $script:E2Go }; PhaseOptions = $e2PhaseOptions }
+    Assert ($e2Unwired.status -ceq 'S8_REFUSED' -and (@($e2Unwired.reasons) -join '|') -ceq $unwiredRehearsal -and $e2Unwired.azureCalls -eq 0 -and
+        $script:E2ModeRequests -eq 0 -and $script:E2Calls.Count -eq 0 -and $script:E2GoHeads.Count -eq 0 -and -not $e2Unwired.Contains('go') -and
+        @($e2UnwiredPaths.Values | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) "Image ran with the rehearsal unwired: $($e2Unwired.reasons -join '; ')"
+    $script:E2Calls.Clear()
+    $e2Mode = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2ModePaths -AttestExclusiveResourceGroup -RehearsalSeams $e2Wired `
         -ImageOptions @{ Go = { param($Head, $Now) $script:E2GoHeads.Add($Head); $script:E2Go }; PhaseOptions = $e2PhaseOptions }
     Assert ($e2Mode.status -ceq 'S8_IMAGE_BUILT' -and @($e2Mode.reasons).Count -eq 0 -and $e2Mode.exclusiveResourceGroup -eq $true) "-Mode Image did not build: $($e2Mode.reasons -join '; ')"
     Assert (($script:E2GoHeads -join ',') -ceq $sha -and [object]::ReferenceEquals($e2Mode.go, $script:E2Go)) 'Image did not ask the go once, for its candidate, and return it'
@@ -3142,7 +3163,7 @@ try {
     $script:E2Calls.Clear()
     $e2NoGoPaths = @{ LedgerPath = (Join-Path $scratch 'e2-nogo-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-nogo-baseline.json')
         ReceiptPath = (Join-Path $scratch 'e2-nogo-receipt.json'); HelpPath = (Join-Path $scratch 'e2-nogo-help.txt') }
-    $e2NoGo = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2NoGoPaths -AttestExclusiveResourceGroup `
+    $e2NoGo = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2NoGoPaths -AttestExclusiveResourceGroup -RehearsalSeams $e2Wired `
         -ImageOptions @{ Go = { param($Head, $Now) throw 's8_go_refused: absent' }; PhaseOptions = $e2PhaseOptions }
     Assert ($e2NoGo.status -ceq 'S8_REFUSED' -and (@($e2NoGo.reasons) -join '|') -ceq 's8_go_refused: absent' -and $e2NoGo.azureCalls -eq 0 -and
         $script:E2ModeRequests -eq 0 -and $script:E2Calls.Count -eq 0 -and -not $e2NoGo.Contains('go') -and
@@ -3478,9 +3499,49 @@ try {
     Assert ($e3TwoPlan.status -ceq 'S8_PLAN' -and $e3TwoPlan.azureCalls -eq 0) "Plan refused the phase-2 manifest: $($e3TwoPlan.reasons -join '; ')"
     $e3TwoCommands = @($e3TwoPlan.commands)
     $e3Printed = @(Format-VLiteS8Result $e3TwoPlan)
-    Assert ($e3Printed.Count -eq 7 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
+    Assert ($e3Printed.Count -eq 8 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
         $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands)) -and
-        $e3Printed[6] -ceq ('scenarios=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.scenarios)))) 'Plan does not print the plan, its command list, then the scenario table'
+        $e3Printed[6] -ceq ('scenarios=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.scenarios))) -and
+        $e3Printed[7] -ceq ('rehearsal=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.rehearsal)))) 'Plan does not print the plan, its command list, the scenario table, then the rehearsal''s own requests'
+    # R2c: the rehearsal's own requests after phase 2's planned stop. Without the approval: C4's GET-only collection, the
+    # foundation's scans without its ledger and packet; then the probes, the export and cleanup over the whole run.
+    $e3Rehearsal = @($e3TwoPlan.rehearsal)
+    # Each generator returns its list as one object: assigned directly, not through @(), which would wrap it.
+    $e3Scans = Get-VLiteS8FoundationScanList $e3TwoPlan.plan
+    $e3Foundation = Get-VLiteS8FoundationCommands $e3TwoPlan.plan
+    $e3RunLedger = Get-VLiteS8RunLedgerOrder $e3TwoPlan.plan
+    $e3Shape = { param($Commands) @($Commands | ForEach-Object { "$($_.method) $($_.path)$($_.url)$($_.file) $($_.purpose)" }) -join "`n" }
+    Assert ((ConvertTo-VLiteS8Canonical $e3Rehearsal) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8RehearsalCommands $e3TwoPlan.plan)) -and
+        (@($e3Rehearsal | ForEach-Object { if ($_.phase -ceq 'cleanup') { 'cleanup' } else { "$($_.phase)/$($_.step)" } } | Select-Object -Unique) -join ',') -ceq 'rehearsal/c4,rehearsal/safety-probe,rehearsal/export,cleanup' -and
+        $e3Scans.Count -eq 225 -and $e3Foundation.Count -eq $e3Scans.Count + 4 -and
+        (& $e3Shape ($e3Rehearsal | Select-Object -First $e3Scans.Count)) -ceq (& $e3Shape ($e3Foundation | Select-Object -First $e3Scans.Count)) -and
+        @($e3Rehearsal | Select-Object -First $e3Scans.Count | Where-Object { $_.phase -cne 'rehearsal' -or $_.step -cne 'c4' }).Count -eq 0 -and
+        (& $e3Shape ($e3Rehearsal | Select-Object -Skip ($e3Scans.Count + 56))) -ceq (& $e3Shape (Get-VLiteS8CleanupCommands $e3TwoPlan.plan @($e3RunLedger | Where-Object { -not $_.step })))) 'R2c: the rehearsal list is not C4''s scans, then 50 probe and 6 export commands, then cleanup over the run'
+    $e3ProbeListed = @($e3Rehearsal | Where-Object { $_.step -ceq 'safety-probe' })
+    # With the approval the foundation ran C4's scans before the stop, so the rehearsal's list starts with the probes.
+    $e3HadApproval = $e3TwoPlan.plan.Contains('producerPolicyApproval')
+    $e3OldApproval = $e3TwoPlan.plan['producerPolicyApproval']
+    try {
+        $e3TwoPlan.plan['producerPolicyApproval'] = [ordered]@{ path = 'x'; sha256 = ('0' * 64); commit = ('0' * 40) }
+        $e3Approved = Get-VLiteS8RehearsalCommands $e3TwoPlan.plan
+    } finally { if ($e3HadApproval) { $e3TwoPlan.plan['producerPolicyApproval'] = $e3OldApproval } else { $e3TwoPlan.plan.Remove('producerPolicyApproval') } }
+    Assert ($e3Approved.Count -eq $e3Rehearsal.Count - $e3Scans.Count -and
+        (& $e3Shape $e3Approved) -ceq (& $e3Shape ($e3Rehearsal | Select-Object -Skip $e3Scans.Count))) 'R2c: with the approval, the rehearsal list still holds C4''s collection'
+    $e3Export = @($e3Rehearsal | Where-Object { $_.step -ceq 'export' })
+    $e3Listing = "https://$hwAccount.blob.core.windows.net/s8-evidence?restype=container&comp=list&maxresults=1000"
+    Assert ($e3ProbeListed.Count -eq 50 -and [array]::IndexOf($e3Rehearsal, $e3ProbeListed[0]) -eq $e3Scans.Count -and
+        @($e3ProbeListed | Where-Object { $_.method -ceq 'PUT' }).Count -eq 14 -and
+        @($e3ProbeListed | Where-Object { $_.method -ceq 'PUT' -and (Get-VLiteS8SortedKeys $_.body) -cne 'dropped,from' }).Count -eq 0 -and
+        (& $e3Shape $e3Export) -ceq (@("RUN az evidence-token", "GET $e3Listing list", "GET $e3Listing&marker=<marker> list",
+            "GET https://$hwAccount.blob.core.windows.net/s8-evidence/<blob-name> export", "GET $e3Listing relist", "GET $e3Listing&marker=<marker> relist") -join "`n") -and
+        (@($e3Export[0].arguments) -join ' ') -ceq ((Get-VLiteS8EvidenceTokenArguments) -join ' ')) "R2c: the probes' or the export's listed commands differ:`n$(& $e3Shape $e3Export)"
+    # The export's listing pages are the exporter's own: its first page, then a later page's marker, escaped.
+    $e3Pages = [Collections.Generic.List[string]]::new()
+    $e3ListSend = { param([string]$Method, [string]$Url, $Body, $Headers) $e3Pages.Add("$Method $Url")
+        $marker = if ($e3Pages.Count -eq 1) { 'm 1' } else { '' }
+        @{ StatusCode = 200; Headers = @{}; Body = $utf8.GetBytes("<?xml version=`"1.0`" encoding=`"utf-8`"?><EnumerationResults><Blobs /><NextMarker>$marker</NextMarker></EnumerationResults>") } }.GetNewClosure()
+    $null = Get-VLiteS8EvidenceExportListing (Get-VLiteS8EvidenceTarget $e3TwoPlan.plan) $e3ListSend
+    Assert (($e3Pages -join "`n") -ceq ("GET $($e3Export[1].url)`nGET " + $e3Export[2].url.Replace('<marker>', 'm%201'))) "R2c: the exporter lists other pages than the export's commands: $($e3Pages -join ' / ')"
     $e3LedgerTwo = Join-Path $scratch 'e3-ledger-phase2.jsonl'
     $script:D3Change = @{}
     $script:D3Calls.Clear()
@@ -4093,6 +4154,25 @@ try {
         [IO.File]::WriteAllText($hwTamperedPath, (($hwTampered -join "`n") + "`n"), $utf8)
         Refuses { Read-VLiteS8Ledger $hwTamperedPath $e3Two.plan } ('(?-i)\Aledger line ' + ($case[0] + 1) + ' ' + [regex]::Escape($case[2]) + '\z')
     }
+    # R2c: the safety probes, run as the rehearsal runs them (its seams over this run's transport, the ledger read back from
+    # its file) on the run's resources, choose Plan's targets and send exactly Plan's probe commands. The fake honours both
+    # headers, so each PUT answers 412 and changes nothing, and their requests are taken back out of the run's.
+    $r2cFrom = $e3Arm.Requests.Count
+    $r2cRecords = [Collections.Generic.List[object]]::new()
+    $r2cLedger = Read-VLiteS8Ledger $e3LedgerTwo $e3Two.plan
+    $r2cProbed = Invoke-VLiteS8SafetyProbes -Plan $e3Two.plan -Ledger $r2cLedger -Seams (New-VLiteS8SafetyProbeSeams -Transport $e3Transport -Persist { param($Record) $r2cRecords.Add($Record) }.GetNewClosure())
+    $r2cSent = @($e3Arm.Requests | Select-Object -Skip $r2cFrom)
+    $e3Arm.Requests.RemoveRange($r2cFrom, $e3Arm.Requests.Count - $r2cFrom)
+    $r2cLine = { param($Request) "$($Request.method) $($Request.path)" + $(if ($Request.method -ceq 'PUT') { ' ' + (ConvertTo-VLiteS8Canonical $Request.headers) } else { '' }) }
+    $r2cSentLines = @($r2cSent | ForEach-Object { & $r2cLine $_ })
+    $r2cListedLines = @($e3ProbeListed | ForEach-Object { & $r2cLine $_ })
+    $r2cTargets = Get-VLiteS8SafetyProbeTargets $e3Two.plan $r2cLedger
+    $r2cPlanned = Get-VLiteS8SafetyProbePlanTargets $e3Two.plan
+    Assert ($r2cTargets.Count -eq 7 -and (@($r2cTargets | ForEach-Object { $_.id }) -join ',') -ceq
+        (@($r2cPlanned | ForEach-Object { $_.id }) -join ',')) 'R2c: the run probes other targets than Plan lists'
+    Assert ($r2cProbed.Count -eq 14 -and $r2cRecords.Count -eq 14 -and (@($r2cProbed | ForEach-Object { "$($_.kind):$($_.outcome)" }) -join ',') -ceq
+        ((@('honoured') * 4 + @('answer') + @('honoured') * 2 | ForEach-Object { "IfNoneMatch:$_,IfMatch:$_" }) -join ',')) "R2c: the probes on the run's resources did not all answer as the fake does: $(@($r2cProbed | ForEach-Object { "$($_.type) $($_.kind):$($_.outcome)" }) -join ', ')"
+    Assert (($r2cSentLines -join "`n") -ceq ($r2cListedLines -join "`n")) "R2c: the probes sent other requests than Plan listed:`n$($r2cSentLines -join "`n")"
     $e3Cleanup = Copy-Doc $cleanup
     $e3Cleanup.planSha256 = $e3Two.plan.planSha256
     Remove-VLiteS8Run $e3Two.plan $e3Two.ledger $e3Two.baseline $e3Transport $e3Cleanup (New-VLiteS8LedgerWriter $e3LedgerTwo)
@@ -4276,6 +4356,33 @@ try {
     # only on the S8 subscription and run ACR, the pinned tool only for keygen.
     Assert-VLiteS8CommandScope $e3Two.plan $e3TwoCommands
     Assert-VLiteS8CommandScope $phase1Plan $e3ImageCommands
+    # R2c: the rehearsal's own requests pass only under its scope. Without -Rehearsal, the first C4 read (there is no
+    # approval here) already reaches beyond, and no probe PUT is admitted. Under it, a probe goes only to its type's planned
+    # target with one of the two headers and the readback's body, and the export only to the run's evidence container.
+    Assert-VLiteS8CommandScope $e3Two.plan $e3Rehearsal -Rehearsal
+    Refuses { Assert-VLiteS8CommandScope $e3Two.plan $e3Rehearsal } 'reads beyond'
+    Refuses { Assert-VLiteS8CommandScope $e3Two.plan $e3ProbeListed } 'probes beyond'
+    $r2cPut = @($e3ProbeListed | Where-Object { $_.method -ceq 'PUT' })[0]
+    $r2cChanged = { param([scriptblock]$Change) $c = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $r2cPut); $null = & $Change $c; $c }
+    $r2cList = "https://$hwAccount.blob.core.windows.net/s8-evidence?restype=container&comp=list&maxresults=1000"
+    foreach ($case in @(
+        @($e3Two.plan, 'a probe of another identity', (& $r2cChanged { param($c) $c.path = "$($identityId.gw)?api-version=2023-01-31" }), 'probes beyond'),
+        @($e3Two.plan, 'a probe of an original', (& $r2cChanged { param($c) $c.path = "$($originals[0].id)?api-version=2024-03-01" }), 'probes beyond'),
+        @($e3Two.plan, 'a probe of a step job', (& $r2cChanged { param($c) $c.path = "$e3SeedJob`?api-version=2024-03-01" }), 'probes beyond'),
+        @($e3Two.plan, 'a probe with If-Match *', (& $r2cChanged { param($c) $c.headers = @{ 'If-Match' = '*' } }), 'probes beyond'),
+        @($e3Two.plan, 'a probe with both headers', (& $r2cChanged { param($c) $c.headers = @{ 'If-None-Match' = '*'; 'If-Match' = '"vlite-s8-probe-mismatch"' } }), 'probes beyond'),
+        @($e3Two.plan, 'a probe without a header', (& $r2cChanged { param($c) $c.Remove('headers') }), 'probes beyond'),
+        @($e3Two.plan, 'a probe with a body of its own', (& $r2cChanged { param($c) $c.body = @{ location = 'westus2' } }), 'probes beyond'),
+        @($phase1Plan, 'a probe in phase 1', $r2cPut, 'probes beyond'),
+        @($e3Two.plan, 'the listing of another container', (New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' $r2cList.Replace('/s8-evidence?', '/s8-data?') 'list'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a page by a marker of its own', (New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' "$r2cList&marker=m1" 'list'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a named blob''s GET', (New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' "https://$hwAccount.blob.core.windows.net/s8-evidence/s8/objects/listing" 'export'), 'reaches beyond the run''s evidence container'),
+        @($e3Two.plan, 'a listed blob''s DELETE', (New-VLiteS8UrlCommand 'rehearsal' 'export' 'DELETE' "https://$hwAccount.blob.core.windows.net/s8-evidence/<blob-name>" 'export'), 'reaches beyond the run''s evidence container'),
+        @($phase1Plan, 'the listing in phase 1', (New-VLiteS8UrlCommand 'image' 'export' 'GET' $r2cList 'list'), 'reaches beyond the run''s evidence container')
+    )) {
+        $r2cBase = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $e3Rehearsal }
+        Refuses { Assert-VLiteS8CommandScope $case[0] (@($r2cBase) + @($case[2])) -Rehearsal } $case[3]
+    }
     foreach ($verb in @(@('acr', 'run'), @('acr', 'task', 'logs'))) {
         $argsForHash = @($verb) + @('--registry', $e2Acr, '--subscription', $subscription)
         $command = New-VLiteS8LocalCommand 'image' 'image-build' 'az' $argsForHash 'binary-hash'
@@ -4372,9 +4479,14 @@ try {
         foreach ($e3Probe in @($e3Manifest, $imageInputs)) {
             $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
             Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
-                -not $e3Refused.Contains('scenarios') -and
+                -not $e3Refused.Contains('scenarios') -and -not $e3Refused.Contains('rehearsal') -and
                 ($e3Refused.reasons -join ';') -cmatch '^scope probe: [1-9][0-9]* commands$') "Plan ($($e3Probe.schema)) listed commands that failed its scope check: $($e3Refused.reasons -join '; ')"
         }
+        # R2c: nor when only the rehearsal's own requests fail theirs.
+        ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands, [switch]$Rehearsal) if ($Rehearsal) { throw "rehearsal scope probe: $(@($Commands).Count) commands" } }
+        $e3Refused = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+        Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
+            -not $e3Refused.Contains('rehearsal') -and ($e3Refused.reasons -join ';') -ceq "rehearsal scope probe: $($e3Rehearsal.Count) commands") "Plan listed a rehearsal that failed its scope check: $($e3Refused.reasons -join '; ')"
     } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
     # Phase 2 refuses before any Azure call on bad inputs, an existing ledger, no baseline or a
     # failed keygen; without the run ACR it stops at the start check, having only read. None of
@@ -4699,6 +4811,12 @@ try {
         Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyCommands
         $hwPolicyPlan = Invoke-VLiteS8Qualification Plan $hwPolicyInputs $scratch $local { throw 'Plan must not call Azure' }
         Assert ($hwPolicyPlan.status -ceq 'S8_PLAN' -and (ConvertTo-VLiteS8Canonical @($hwPolicyPlan.commands)) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyCommands)) "Plan did not list the approved run's foundation: $($hwPolicyPlan.reasons -join '; ')"
+        # R2c: with the approval, the rehearsal's planned stop follows the foundation, whose collection C4's was: its own
+        # requests begin with the probes, and pass its scope.
+        $hwPolicyRehearsal = @($hwPolicyPlan.rehearsal)
+        Assert ($hwPolicyRehearsal.Count -eq 696 -and $hwPolicyRehearsal[0].step -ceq 'safety-probe' -and @($hwPolicyRehearsal | Where-Object { $_.step -ceq 'c4' }).Count -eq 0 -and
+            (ConvertTo-VLiteS8Canonical $hwPolicyRehearsal) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8RehearsalCommands $hwStop.Result.plan))) "R2c: with the approval, the rehearsal's own requests are not the probes, the export and cleanup ($($hwPolicyRehearsal.Count))"
+        Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyRehearsal -Rehearsal
         # A packet that is not CANDIDATE stops phase 2 with its result and codes: here a job that no plan admitted appears
         # in the group between the binding and the foundation. It is removed before cleanup. The hook runs inside the
         # fake, so it carries the helpers it calls.

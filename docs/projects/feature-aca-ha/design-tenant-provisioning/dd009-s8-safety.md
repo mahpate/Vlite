@@ -413,6 +413,10 @@ An effect stop follows its persisted record; a PUT refusal is recorded without i
 answer and then propagated. Any refusal or persistence failure stops the runner without a later
 probe. Pre-read/target refusals send no PUT and produce no probe record.
 
+`-Mode Plan` lists each probe's requests in its `rehearsal=` list (R2c, [`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)),
+on the same targets: `Get-VLiteS8SafetyProbePlanTargets` applies this choice at plan time. The qualify suite runs the
+probes on a phase-2 run's resources and checks that they send exactly the listed requests.
+
 Residuals. An effect that lands after the readback after (a 202 still running, say) goes unseen
 by the probe. A provider that applies the PUT and stamps a field of its own besides `systemData`
 and `etag` (a container's `lastModifiedTime`, a role assignment's `updatedOn`) reads as an effect

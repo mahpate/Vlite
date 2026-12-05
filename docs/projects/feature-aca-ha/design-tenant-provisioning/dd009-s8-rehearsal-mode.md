@@ -128,6 +128,12 @@ creates what it can't then probe, export or clean up. Until S3's cleanup is on t
 this way, naming `Test-VLiteS8EvidenceExportRequired` and `Invoke-VLiteS8Cleanup`. The suite replaces each of these
 with a seam, so it doesn't depend on them.
 
+`-Mode Image` runs the same two checks, the seam names and then the wiring, right after its attestation, and before
+its inputs, its go, any file and any Azure call. Phase 1 creates the run ACR, which only a wired rehearsal or cleanup
+then settles, so phase 1 runs only when the rehearsal after it can. No not-wired refusal ever comes after a create, in
+either phase. `Invoke-VLiteS8Qualification` passes its `-RehearsalSeams` to both modes; the suite's phase-1 cases
+stand in for S3's two functions there, and Image never calls them.
+
 QDW loads this module after the foundation, and `-Mode Rehearsal` runs `Invoke-VLiteS8Rehearsal` through
 `Invoke-VLiteS8Qualification`. The command line is:
 
@@ -139,6 +145,37 @@ QDW loads this module after the foundation, and `-Mode Rehearsal` runs `Invoke-V
 - A refusal before phase 2 prints `S8_REFUSED` with `azureCalls=0`, and exits 1.
 - Otherwise the CLI prints the outcome, then its `stop`, `probes`, `cleanup`, `phase2Result` and `rehearsal` lines.
   It exits 0 only for a planned stop whose probes and cleanup are both `done`.
+
+### What Plan lists for the rehearsal (R2c)
+
+With phase 2's manifest, `-Mode Plan` also prints `rehearsal=` after `scenarios=`: what `-Mode Rehearsal` sends after
+phase 2's planned stop, in order (`Get-VLiteS8RehearsalCommands`):
+
+- without `producerPolicyApproval`, C4's GET-only collection (ruling 10): the foundation's scans, each request and
+  response published around its GET, without the foundation's ledger and packet. That is 225 commands. With the
+  approval, the foundation ran them before the stop, so the list starts with the probes;
+- the safety probes, 50 commands. The targets come from `Get-VLiteS8SafetyProbePlanTargets`, the plan-time twin of
+  `Get-VLiteS8SafetyProbeTargets`. Each target gets `IfNoneMatch`, then `IfMatch`. Each probe is the readback before
+  (with an app's revisions or a job's executions), the PUT with the kind's one header, and the same reads after it.
+  The PUT's body exists only at run time, so it prints as its description: the readback before, less the members
+  `Get-VLiteS8SafetyProbeBody` drops;
+- the export, 6 commands: the storage token, the listing's first page and a later page by `<marker>`, each listed
+  blob's GET by `<blob-name>`, then the listing again;
+- cleanup over the whole run, as phase 2's list prints it.
+
+Up to the stop, the rehearsal sends phase 2's run commands through the checkpoint, or through the foundation with the
+approval. It never runs a request step, and postflight is its own mode.
+
+`Assert-VLiteS8CommandScope -Rehearsal` checks this list:
+- without the switch, no probe PUT passes, and neither do C4's reads without the approval;
+- with it, a probe PUT goes only to its type's planned target, the imported registry included, with one of the two
+  probe headers and that body;
+- the export goes only to the run's `s8-evidence` container.
+
+Plan prints nothing when either list fails its check. The qualify suite runs the probes as the rehearsal does (its
+seams over the run's transport, the ledger read back from its file) on phase 2's resources in the fake ARM. It checks
+that they choose Plan's targets and send exactly Plan's probe commands, and that the exporter lists exactly Plan's
+pages.
 
 ## Executed checks
 
@@ -176,8 +213,6 @@ wiring check's three parts (a replaced seam, phase 2's parameters, and the call 
 
 ## Not done
 
-- `-Mode Plan` prints phase 2's command list but not the rehearsal's own requests: the C4 collection, the safety
-  probes, the export and cleanup ([`dd009-s8-rehearsal.md`](dd009-s8-rehearsal.md), slice R2).
 - S3's cleanup and phase 1's postflight, with `-Mode Cleanup` (ruling 5), aren't on the line yet; see
   [Wiring](#wiring).
 

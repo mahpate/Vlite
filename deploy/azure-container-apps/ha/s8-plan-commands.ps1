@@ -48,11 +48,19 @@ until the coordinator's go. Get-VLiteS8DriverStepCommands lists one driver step 
 job's conditional create with its operation polls, one start, the execution and job checks, the
 wait, then the job's conditional exact-ID delete with its operation polls, as the main path's;
 phase 2 prints the seed's, the binding's and the control step's.
+R2c: Get-VLiteS8RehearsalCommands lists what -Mode Rehearsal sends after phase 2's planned stop:
+without the producer policy approval C4's GET-only collection (the foundation's scans, without its
+ledger and packet), then the safety probes on Get-VLiteS8SafetyProbePlanTargets (each PUT's body,
+the readback less the dropped members, by description), the export's listing (<marker> for a
+later page) and blob GETs (<blob-name>), and cleanup over the run.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
 subscription's group list, the reused environment's lists (its diagnostic settings included) and
 the originals' projections; with the producer policy approval, also the foundation's C4 reads
-(Get-VLiteS8FoundationReads). The one POST starts a driver step job, a request step's job or drv's
+(Get-VLiteS8FoundationReads). With -Rehearsal (the rehearsal's list only) it also admits those
+reads without the approval, a probe PUT to its type's planned target with one of the two probe
+headers and the described body, and the export's GETs on the run's evidence container; without
+it, no probe PUT passes. The one POST starts a driver step job, a request step's job or drv's
 own job for its capacity probe (section 8), with no body, and only those jobs' executions are read.
 The data-plane URLs are the preflight's pinned query, the probe's and the binding's query templates
 on the run's workspace, and the run's evidence container: GETs of
@@ -390,10 +398,9 @@ function Get-VLiteS8FoundationReads($Plan) {
     return ,$reads.ToArray()
 }
 
-function Get-VLiteS8FoundationCommands($Plan) {
-    # C3, with the producer policy approval only (s8-foundation.ps1): every C4 scan as Get-VLiteS8FoundationScanCommands
-    # lists it, then the ledger through the checkpoint and the packet published. The checkpoint retained the ledger's
-    # bytes, so its create answers 409 and the readback reuses them.
+function Get-VLiteS8FoundationScanList($Plan) {
+    # Every C4 scan as Get-VLiteS8FoundationScanCommands lists it, in Invoke-VLiteS8C4Collect's order: the foundation's,
+    # and without the approval the rehearsal's GET-only collection (rehearsal ruling 10).
     $commands = @()
     foreach ($read in (Get-VLiteS8FoundationReads $Plan)) {
         $scan = Get-VLiteS8FoundationScanCommands $Plan $read.kind $read.path -List:$read.list
@@ -403,6 +410,15 @@ function Get-VLiteS8FoundationCommands($Plan) {
         if ($read.kind -ceq 'role-definition') { $get.when = 'one per distinct role definition GUID the assignment scans name, in ordinal order' }
         $commands += $scan
     }
+    return ,$commands
+}
+
+function Get-VLiteS8FoundationCommands($Plan) {
+    # C3, with the producer policy approval only (s8-foundation.ps1): every C4 scan as Get-VLiteS8FoundationScanCommands
+    # lists it, then the ledger through the checkpoint and the packet published. The checkpoint retained the ledger's
+    # bytes, so its create answers 409 and the readback reuses them.
+    $commands = @()
+    $commands += Get-VLiteS8FoundationScanList $Plan
     $ledger = Get-VLiteS8PublishCommands $Plan 'foundation' 'the ledger through the checkpoint'
     $ledger[0].when = 'the checkpoint retained these bytes: 409 BlobAlreadyExists, and the readback reuses them'
     $commands += $ledger
@@ -550,6 +566,92 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     return ,$commands
 }
 
+$script:VLiteS8MarkerPlaceholder = '<marker>'
+$script:VLiteS8BlobPlaceholder = '<blob-name>'
+
+function Get-VLiteS8SafetyProbePlanTargets($Plan) {
+    # Get-VLiteS8SafetyProbeTargets' choice, at plan time (s8-safety-probes.ps1): per type, in the safety table's order, the
+    # first planned resource of the type (resources, then grants) that is not a driver step job. The run probes exactly
+    # these, each only once its ledger shows this run's confirmed create, or refuses; no other resource stands in.
+    $entries = @(@($Plan.resources) + @($Plan.grants))
+    return ,@(foreach ($type in $script:VLiteS8SafetyProbeTypes) {
+        $first = @($entries | Where-Object { $_ -is [Collections.IDictionary] -and [string]::Equals([string]$_.type, $type, [StringComparison]::Ordinal) -and $null -eq $_.step })
+        if ($first.Count -eq 0) { throw "the plan has no safety probe target of type $type" }
+        $first[0]
+    })
+}
+
+function Get-VLiteS8SafetyProbeCommands($Plan) {
+    # Invoke-VLiteS8SafetyProbes (rehearsal ruling 3): per target, IfNoneMatch then IfMatch, each the readback before (the
+    # exact GET, then an app's revisions or a job's executions through their nextLink pages), one PUT of the identical body
+    # with the kind's one header, then the same reads after it. The body is the readback before less the members
+    # Get-VLiteS8SafetyProbeBody drops, so it exists only at run time. A probe that changed its target stops the run.
+    $commands = @()
+    foreach ($entry in (Get-VLiteS8SafetyProbePlanTargets $Plan)) {
+        $type = [string]$entry.type
+        $path = Get-VLiteS8ArmExactPath $entry.id
+        $list = $null
+        if ([string]::Equals($type, 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) { $list = "$($entry.id)/revisions?api-version=$($script:VLiteS8ArmApi[$type])" }
+        if ([string]::Equals($type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) { $list = "$($entry.id)/executions?api-version=$($script:VLiteS8ArmApi[$type])" }
+        foreach ($kind in @($script:VLiteS8SafetyProbeHeaders.Keys)) {
+            $reads = @{}
+            foreach ($when in 'before', 'after') {
+                $reads[$when] = @(New-VLiteS8ArmCommand 'rehearsal' 'safety-probe' 'GET' $path "readback-$when")
+                if ($null -ne $list) {
+                    $read = New-VLiteS8ArmCommand 'rehearsal' 'safety-probe' 'GET' $list "list-$when"
+                    $read.when = 'each nextLink page, on the same endpoint and API version, is one more GET'
+                    $reads[$when] += $read
+                }
+            }
+            $put = New-VLiteS8ArmCommand 'rehearsal' 'safety-probe' 'PUT' $path 'probe' ([ordered]@{ from = 'readback-before'
+                dropped = [string[]]@($script:VLiteS8SafetyProbeDropped) })
+            $header = $script:VLiteS8SafetyProbeHeaders[$kind]
+            $put.headers = @{ $header[0] = $header[1] }
+            $put.when = 'only if the readback before carries the target''s markers and its ledgered createdAt; one exchange, never replayed'
+            foreach ($command in @($reads['before']) + @($put) + @($reads['after'])) { $command.kind = $kind; $commands += $command }
+        }
+    }
+    return ,$commands
+}
+
+function Get-VLiteS8EvidenceListCommands([string]$Listing, [string]$Purpose) {
+    $first = New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' $Listing $Purpose
+    $next = New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' "$Listing&marker=$script:VLiteS8MarkerPlaceholder" $Purpose
+    $next.when = 'while a page names a NextMarker: at most 100 pages, and no marker twice'
+    return ,@($first, $next)
+}
+
+function Get-VLiteS8EvidenceExportCommands($Plan) {
+    # Export-VLiteS8Evidence (s8-evidence-export.ps1, rehearsal ruling 4), once cleanup requires an export: the storage
+    # token, the container's listing page by page, each listed blob's GET in ordinal order of the names, then the listing
+    # again, which must not have changed. The blobs' names and the later pages' markers exist only at run time.
+    $target = Get-VLiteS8EvidenceTarget $Plan
+    $base = "https://$($target.account).blob.core.windows.net/$($target.container)"
+    $listing = "$base`?restype=container&comp=list&maxresults=1000"
+    $token = New-VLiteS8LocalCommand 'rehearsal' 'export' 'az' (Get-VLiteS8EvidenceTokenArguments) 'evidence-token'
+    $token.when = 'one per sender (the listing''s, and the blobs'' by content type) at its first request, then every four minutes'
+    $blob = New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' "$base/$script:VLiteS8BlobPlaceholder" 'export'
+    $blob.when = 'each listed blob once, in ordinal order of the names'
+    return ,(@($token) + (Get-VLiteS8EvidenceListCommands $listing 'list') + @($blob) + (Get-VLiteS8EvidenceListCommands $listing 'relist'))
+}
+
+function Get-VLiteS8RehearsalCommands($Plan) {
+    # -Mode Rehearsal after phase 2's planned stop (s8-rehearsal.ps1): without the producer policy approval, C4's GET-only
+    # collection, each scan's request and response published as the foundation's are (ruling 10); then the safety
+    # probes (ruling 3), the export (ruling 4) and cleanup over the run (ruling 5). Up to the stop the rehearsal sends
+    # phase 2's run commands through its checkpoint, or its foundation with the approval: it never runs a request step.
+    # Postflight is its own mode.
+    if ($Plan.phase -ceq 'image') { throw 'not a phase-2 plan' }
+    $commands = @()
+    if ($null -eq $Plan.producerPolicyApproval) {
+        $commands += @(foreach ($command in (Get-VLiteS8FoundationScanList $Plan)) { $command.phase = 'rehearsal'; $command.step = 'c4'; $command })
+    }
+    $commands += Get-VLiteS8SafetyProbeCommands $Plan
+    $commands += Get-VLiteS8EvidenceExportCommands $Plan
+    $entries = Get-VLiteS8RunLedgerOrder $Plan
+    $commands += Get-VLiteS8CleanupCommands $Plan @($entries | Where-Object { -not $_.step })
+    return ,$commands
+}
 function Get-VLiteS8ArgumentValue([string[]]$Arguments, [string]$Flag) {
     $values = @(for ($index = 0; $index -lt $Arguments.Count - 1; $index++) { if ($Arguments[$index] -ceq $Flag) { $Arguments[$index + 1] } })
     if ($values.Count -ne 1) { return $null }
@@ -572,9 +674,13 @@ function Test-VLiteS8GitCommand([string[]]$Arguments) {
         ($rest.Count -eq 4 -and ($rest[0..2] -join ' ') -ceq 'worktree remove --force'))
 }
 
-function Assert-VLiteS8CommandScope($Plan, $Commands) {
+function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
     # Decision 21: the list touches only the S8 group and the run's own resources. IDs compare
     # exactly (ordinal), as the transport sends them. Only phase 1 builds the image (decision 20(d)).
+    # R2c: -Rehearsal admits the rehearsal's own requests after phase 2's planned stop (Get-VLiteS8RehearsalCommands):
+    # C4's reads without the approval too, the safety probes and the export. A probe PUT goes only to a planned probe
+    # target, the imported registry included, with one of the two probe headers and the readback's body; without
+    # -Rehearsal, none is admitted.
     $owned = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($entry in @($Plan.resources) + @($Plan.grants)) { $owned[(Get-VLiteS8ArmExactPath $entry.id)] = $entry }
     $reads = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -595,6 +701,9 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
     $evidenceUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # Decision 41 (W6): each pre-created job's request, at its fixed locator: a create-only PUT and its readback GET.
     $requestUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    # R2c: the planned probe targets' exact paths, and the export's listing and blob GETs.
+    $probes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $exports = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $objectUrl = $null
     if (-not $imagePhase) {
         foreach ($path in Get-VLiteS8LogPreflightRequests) { $null = $reads.Add($path) }
@@ -613,9 +722,22 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
             if ($null -ne $entry.requestStep) { $null = $requestUrls.Add((Get-VLiteS8EvidenceUrl $Plan (Get-VLiteS8RequestName $entry.requestStep $entry.n))) }
         }
         # C3: with the producer policy approval, the foundation's C4 reads (Get-VLiteS8FoundationReads): the run's and
-        # the group's lists, the run's resources, the originals' app revisions and the role definitions' template.
-        if ($null -ne $Plan.producerPolicyApproval) {
+        # the group's lists, the run's resources, the originals' app revisions and the role definitions' template. The
+        # rehearsal's GET-only collection reads the same without the approval (ruling 10).
+        if ($null -ne $Plan.producerPolicyApproval -or $Rehearsal) {
             foreach ($read in (Get-VLiteS8FoundationReads $Plan)) { if ($null -eq $read.principalFrom -or $read.principalFrom -ceq 'runActor') { $null = $reads.Add($read.path) } }
+        }
+        if ($Rehearsal) {
+            foreach ($entry in (Get-VLiteS8SafetyProbePlanTargets $Plan)) {
+                $null = $probes.Add((Get-VLiteS8ArmExactPath $entry.id))
+                $api = $script:VLiteS8ArmApi[[string]$entry.type]
+                if ([string]::Equals([string]$entry.type, 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) { $null = $reads.Add("$($entry.id)/revisions?api-version=$api") }
+                if ([string]::Equals([string]$entry.type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) { $null = $reads.Add("$($entry.id)/executions?api-version=$api") }
+            }
+            $target = Get-VLiteS8EvidenceTarget $Plan
+            $base = "https://$($target.account).blob.core.windows.net/$($target.container)"
+            $listing = "$base`?restype=container&comp=list&maxresults=1000"
+            foreach ($url in @($listing, "$listing&marker=$script:VLiteS8MarkerPlaceholder", "$base/$script:VLiteS8BlobPlaceholder")) { $null = $exports.Add($url) }
         }
         # Section 8 (F2d ruling 3): drv's own job starts its one capacity probe with no body, its executions are read, and
         # its one line is queried by its template.
@@ -634,7 +756,8 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
         if ($command.Contains('url')) {
             $url = $command.url
             $exact = $url -is [string] -and -not $command.Contains('path') -and -not $command.Contains('body')
-            if ($exact -and $command.method -ceq 'GET' -and ($queries.Contains($url) -or $evidenceUrls.Contains($url) -or $requestUrls.Contains($url))) { continue }
+            if ($exact -and $command.method -ceq 'GET' -and ($queries.Contains($url) -or $evidenceUrls.Contains($url) -or $requestUrls.Contains($url) -or
+                $exports.Contains($url))) { continue }
             if ($exact -and $command.method -ceq 'PUT' -and ($url -ceq $objectUrl -or $requestUrls.Contains($url)) -and $command.headers -is [Collections.IDictionary] -and
                 (ConvertTo-VLiteS8Canonical $command.headers) -ceq '{"If-None-Match":"*"}') { continue }
             if ($url -is [string] -and $url.StartsWith("$script:VLiteS8LogHost/", [StringComparison]::Ordinal)) {
@@ -655,6 +778,19 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
                 }
             }
             'PUT' {
+                if ([string]::Equals([string]$command.purpose, 'probe', [StringComparison]::Ordinal)) {
+                    # Exactly the probe's: a planned target, one of the two headers, and the readback's body by description.
+                    $headers = $null
+                    if ($command.headers -is [Collections.IDictionary]) { $headers = ConvertTo-VLiteS8Canonical $command.headers }
+                    if ($command.path -isnot [string] -or -not $probes.Contains($command.path) -or
+                        -not ([string]::Equals($headers, '{"If-None-Match":"*"}', [StringComparison]::Ordinal) -or
+                            [string]::Equals($headers, '{"If-Match":"\"vlite-s8-probe-mismatch\""}', [StringComparison]::Ordinal)) -or
+                        $command.body -isnot [Collections.IDictionary] -or -not [string]::Equals((ConvertTo-VLiteS8Canonical $command.body),
+                            (ConvertTo-VLiteS8Canonical ([ordered]@{ dropped = [string[]]@($script:VLiteS8SafetyProbeDropped); from = 'readback-before' })), [StringComparison]::Ordinal)) {
+                        throw "the command list probes beyond the run's planned probe targets: $label"
+                    }
+                    continue
+                }
                 if ($command.path -isnot [string] -or -not $owned.ContainsKey($command.path) -or $command.path -cin $imported -or
                     $command.body -isnot [Collections.IDictionary]) {
                     throw "the command list writes beyond the run's own resources: $label"
