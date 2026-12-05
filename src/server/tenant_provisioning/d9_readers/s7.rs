@@ -313,7 +313,7 @@ pub(in crate::server) fn verify_s7_result(
         return Err(missing("raw log exceeds its bound"));
     }
     let log = std::str::from_utf8(&log).map_err(|_| missing("raw log is not UTF-8"))?;
-    verify_log(log, &result.cases, &targets)
+    verify_log(log, &result.cases, &targets, &result.tested_executables)
 }
 
 fn runner_line(line: &str) -> Option<&str> {
@@ -389,11 +389,17 @@ fn result_line(line: &str) -> Result<(u64, u64, u64), ApiError> {
     Ok((numbers[0], numbers[1], numbers[2]))
 }
 
-fn verify_log(log: &str, cases: &[Case], targets: &BTreeSet<&str>) -> Result<(), ApiError> {
+fn verify_log(
+    log: &str,
+    cases: &[Case],
+    targets: &BTreeSet<&str>,
+    executables: &[Executable],
+) -> Result<(), ApiError> {
     let mut seen = BTreeSet::new();
     let mut current = None;
     let mut observed = BTreeMap::new();
     let mut summary = None;
+    let mut executable_seen = false;
     for line in log.split('\n').filter_map(runner_line) {
         if let Some(group) = line.strip_prefix("##[group]") {
             if current.is_some() {
@@ -414,6 +420,9 @@ fn verify_log(log: &str, cases: &[Case], targets: &BTreeSet<&str>) -> Result<(),
             }
         } else if line == "##[endgroup]" {
             if let Some(target) = current.take() {
+                if !executable_seen {
+                    return Err(missing("section tested executable is missing"));
+                }
                 let expected_cases = cases.iter().filter(|case| case.target == target);
                 let expected_counts = counts(expected_cases.clone());
                 let expected_cases: BTreeMap<_, _> = expected_cases
@@ -433,9 +442,30 @@ fn verify_log(log: &str, cases: &[Case], targets: &BTreeSet<&str>) -> Result<(),
                 }
                 observed.clear();
                 summary = None;
+                executable_seen = false;
             }
-        } else if current.is_some() {
-            if let Some(case) = case_line(line) {
+        } else if let Some(target) = current {
+            if let Some(executable) = line.strip_prefix("tested-executable ") {
+                let (named_target, sha256) = executable
+                    .split_once(" sha256=")
+                    .ok_or_else(|| missing("section tested executable is malformed"))?;
+                if !hex(sha256, 64) {
+                    return Err(missing("section tested executable hash is malformed"));
+                }
+                if named_target != target {
+                    return Err(missing("section tested executable target differs"));
+                }
+                if executable_seen {
+                    return Err(missing("duplicate section tested executable"));
+                }
+                if !executables
+                    .iter()
+                    .any(|exe| exe.target == target && exe.sha256 == sha256)
+                {
+                    return Err(missing("section tested executable hash differs from W2"));
+                }
+                executable_seen = true;
+            } else if let Some(case) = case_line(line) {
                 *observed.entry(case).or_insert(0u64) += 1;
             } else if line.starts_with("test result:")
                 && summary.replace(result_line(line)?).is_some()

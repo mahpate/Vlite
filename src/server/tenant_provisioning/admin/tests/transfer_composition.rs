@@ -647,8 +647,8 @@ impl transfer::SuffixRunner for Composed<'_> {
     fn run(
         &self,
         ops: &Operations,
-        owned: &SuffixOwned,
-        landed: &TransferLanded,
+        owned: &Arc<SuffixOwned>,
+        landed: &Arc<TransferLanded>,
     ) -> Result<SuffixResult, ApiError> {
         self.runs.set(self.runs.get() + 1);
         let context = driver::IdentityContext {

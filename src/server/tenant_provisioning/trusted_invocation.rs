@@ -137,6 +137,46 @@ struct ConnectedStores {
 /// What connects one target's store with its explicit key.
 type Connector<'a> = &'a dyn Fn(&Target, Option<Vec<u8>>) -> Result<Arc<dyn ObjectStore>, ApiError>;
 
+/// The control target a staged run read once (the slices 3-4 review's
+/// finding 4, G's root of trust): its coordination store, connected from
+/// that read, and in it the control-state object and the operation
+/// records, named as `Deployments::connect` names them. `work`'s control
+/// state and operation records, the invocation's operations pair and the
+/// held control state all come from it, so no other read of the control
+/// target file is ever paired with the invocation.
+#[derive(Clone)]
+pub(in crate::server) struct Control {
+    store: Arc<dyn ObjectStore>,
+    object: String,
+    operations: String,
+}
+
+impl Control {
+    /// The control-state object `object` and the operation records under
+    /// the control target's `prefix`, in its coordination store `store`.
+    pub(in crate::server) fn new(store: Arc<dyn ObjectStore>, prefix: &str, object: &str) -> Self {
+        let (object, operations) = super::admin::Deployments::names(prefix, object);
+        Self {
+            store,
+            object,
+            operations,
+        }
+    }
+
+    pub(in crate::server) fn objects(&self) -> Objects {
+        Objects::new(self.store.clone(), self.object.clone())
+    }
+
+    pub(in crate::server) fn ops(&self) -> Operations {
+        Operations::new(self.store.clone(), &self.operations)
+    }
+
+    /// The control state and the operation records `work` runs over.
+    pub(in crate::server) fn deployments(&self) -> super::admin::Deployments {
+        super::admin::Deployments::new(self.store.clone(), &self.object, &self.operations)
+    }
+}
+
 /// One connected store and the scope the product resolved it to, through
 /// amendment 2's resolvers. Only [`TrustedInvocation::connect`] pairs a
 /// store with a scope. A clone shares the same connected store.
@@ -195,6 +235,12 @@ pub(in crate::server) struct InvocationFiles<'a> {
     /// `--target-file`: the control target, whose coordination store holds
     /// the control state and the operation records.
     pub control_target: &'a std::path::Path,
+    /// `--shared-key-file`: the control target's key. Only an explicit key
+    /// file connects it, never an ambient one.
+    pub control_key: Option<&'a std::path::Path>,
+    /// `--object`: the control-state object under the control target's
+    /// prefix.
+    pub object: &'a str,
     /// `--authority-target-file`: drv's one byte-exact archive target file.
     pub authority_target: &'a std::path::Path,
     /// `--authority-shared-key-file`.
@@ -227,8 +273,7 @@ pub(in crate::server) struct TrustedInvocation {
 }
 
 impl TrustedInvocation {
-    /// Item 8 (P0): the invocation of the verb given `files`, beside the
-    /// operation records `ops`, in this order:
+    /// Item 8 (P0): the invocation of the verb given `files`, in this order:
     /// 1. read every file once, exactly, before anything is connected: a
     ///    target file that cannot be read or is not a target is 400
     ///    `invalid_target`, and the binding or a C4 reference file 400
@@ -236,17 +281,19 @@ impl TrustedInvocation {
     /// 2. resolve the evidence store's scope, which must be one container
     ///    (P4);
     /// 3. connect, from those bytes and only the explicit key files: the
-    ///    authority target, its data container alone (the archive), and
-    ///    the evidence target. A refusal keeps its code, as 502;
+    ///    control target's coordination store ([`Control`]), the authority
+    ///    target, its data container alone (the archive), and the evidence
+    ///    target. A refusal keeps its code, as 502;
     /// 4. [`Self::assemble`] the invocation from what was read and
-    ///    connected.
+    ///    connected, over the operation records in that control store.
     ///
-    /// Nothing is written.
+    /// The control state and the operation records the run works on come
+    /// from the same read as the invocation's operations pair (the slices
+    /// 3-4 review's finding 4). Nothing is written.
     pub(in crate::server) fn connect(
-        ops: &Operations,
         files: &InvocationFiles<'_>,
-    ) -> Result<Self, ApiError> {
-        Self::connect_with(ops, files, &|target, key| {
+    ) -> Result<(Control, Self), ApiError> {
+        Self::connect_with(files, &|target, key| {
             Ok(azure::connect(target, key)
                 .map_err(unconnected)?
                 .coordination()
@@ -258,10 +305,9 @@ impl TrustedInvocation {
     /// with its explicit key: production's is `azure::connect`'s
     /// coordination store.
     fn connect_with(
-        ops: &Operations,
         files: &InvocationFiles<'_>,
         connector: Connector<'_>,
-    ) -> Result<Self, ApiError> {
+    ) -> Result<(Control, Self), ApiError> {
         let target = |path: &Path, which: &str| {
             read_file(path)
                 .ok_or_else(|| invalid_target(format!("the {which} target file could not be read")))
@@ -278,6 +324,7 @@ impl TrustedInvocation {
             c4_foundation: file(files.c4_foundation, "C4 foundation reference")?,
             c4_live: file(files.c4_live, "C4 live reference")?,
         };
+        let control = parse_target(&bytes.control_target, "control")?;
         let authority = parse_target(&bytes.authority_target, "authority")?;
         let evidence = parse_target(&bytes.evidence_target, "evidence")?;
         super::campaign_binding::evidence_scope(&evidence)?;
@@ -288,14 +335,24 @@ impl TrustedInvocation {
                     ApiError::new(StatusCode::BAD_GATEWAY, "invalid_shared_key", message)
                 })
         };
-        let (authority_key, evidence_key) = (key(files.authority_key)?, key(files.evidence_key)?);
+        let (control_key, authority_key, evidence_key) = (
+            key(files.control_key)?,
+            key(files.authority_key)?,
+            key(files.evidence_key)?,
+        );
+        let control = Control::new(
+            connector(&control, control_key)?,
+            &control.prefix,
+            files.object,
+        );
         let stores = ConnectedStores {
             authority: connector(&authority, authority_key.clone())?,
             archive: connector(&archive_target(&authority), authority_key)?,
             evidence: connector(&evidence, evidence_key)?,
         };
         let clock: Clock = Arc::new(|| Ok(crate::server::admin::now_ms() as u64));
-        Self::assemble(ops, clock, &bytes, stores)
+        let invocation = Self::assemble(&control.ops(), clock, &bytes, stores)?;
+        Ok((control, invocation))
     }
 
     /// `connect`'s core, over what it read and connected (P0, P1):
@@ -351,6 +408,9 @@ impl TrustedInvocation {
                 installation_id: &record.installation_id,
                 scope_id: &record.scope_id,
                 lineage: &record.lineage,
+                // No live source names the tenant here. The held transfer
+                // does: a staged run checks it before B's C4 for its stage
+                // (`suffix_context::staged_transfer`), and `claimed` again.
                 tenant_id: &binding.scope.tenant_id,
                 authority: &authority,
                 authority_bytes: &bytes.authority_target,
@@ -558,16 +618,36 @@ impl TrustedInvocation {
     }
 
     /// Binds this invocation to the transfer `intent` whose T `landed` and
-    /// whose suffix grant is `owned` (P0, P1). They must name this
-    /// binding's tenant. The Transfer's target must name the authority
-    /// pair's store and prefix, and the binding's installation, scope and
-    /// lineage.
+    /// whose suffix grant is `owned` (P0, P1): [`Self::claimed_shared`]
+    /// over values the caller owns.
     pub(in crate::server) fn claimed(
         self,
         objects: Objects,
         intent: Intent,
         landed: TransferLanded,
         owned: SuffixOwned,
+    ) -> Result<ClaimedInvocation, ApiError> {
+        Self::claimed_shared(
+            &Arc::new(self),
+            objects,
+            intent,
+            Arc::new(landed),
+            Arc::new(owned),
+        )
+    }
+
+    /// Binds `invocation` to the transfer `intent` whose T `landed` and
+    /// whose suffix grant is `owned` (P0, P1). They must name this
+    /// binding's tenant. The Transfer's target must name the authority
+    /// pair's store and prefix, and the binding's installation, scope and
+    /// lineage. T and the grant are shared, never copied: a runner binds
+    /// the ones `work` claimed for it (the slices 3-4 review's finding 1).
+    pub(in crate::server) fn claimed_shared(
+        invocation: &Arc<Self>,
+        objects: Objects,
+        intent: Intent,
+        landed: Arc<TransferLanded>,
+        owned: Arc<SuffixOwned>,
     ) -> Result<ClaimedInvocation, ApiError> {
         let Payload::Transfer {
             target, tenant_id, ..
@@ -580,10 +660,11 @@ impl TrustedInvocation {
         {
             return Err(invalid("the grant or T is not the held transfer's"));
         }
-        if *tenant_id != intent.tenant_id || intent.tenant_id != self.binding.scope.tenant_id {
+        if *tenant_id != intent.tenant_id || intent.tenant_id != invocation.binding.scope.tenant_id
+        {
             return Err(invalid("the held transfer is not the binding's tenant"));
         }
-        let authority = &self.authority.scope;
+        let authority = &invocation.authority.scope;
         if target.authority_store_id != format!("{}/{}", authority.endpoint, authority.container)
             || target.authority_prefix != authority.prefix
         {
@@ -591,7 +672,7 @@ impl TrustedInvocation {
                 "the held transfer's target is not the authority pair's store and prefix",
             ));
         }
-        let scope = &self.binding.scope;
+        let scope = &invocation.binding.scope;
         if target.installation_id != scope.installation_id
             || target.scope_id != scope.scope_id
             || target.lineage != scope.lineage
@@ -601,7 +682,7 @@ impl TrustedInvocation {
             ));
         }
         Ok(ClaimedInvocation {
-            invocation: Arc::new(self),
+            invocation: invocation.clone(),
             held: Arc::new(Held {
                 objects,
                 intent,
@@ -698,6 +779,9 @@ impl LiveBindings for TrustedInvocation {
         Ok(self.binding.clone())
     }
 
+    /// The operations pair: the operation records' store, which `connect`
+    /// connected from the same read of the control target as the binding's
+    /// operations scope (the slices 3-4 review's finding 4), and its root.
     fn operations_store(&self) -> Result<(&dyn ObjectStore, &str), ApiError> {
         Ok((
             self.operations.store.as_ref(),
@@ -755,12 +839,13 @@ impl LiveBindings for TrustedInvocation {
     }
 }
 
-/// The held Transfer and its suffix grant.
+/// The held Transfer and its suffix grant. T and the grant are the ones
+/// `work` read and claimed, shared.
 pub(in crate::server) struct Held {
     objects: Objects,
     intent: Intent,
-    landed: TransferLanded,
-    owned: SuffixOwned,
+    landed: Arc<TransferLanded>,
+    owned: Arc<SuffixOwned>,
 }
 
 impl Held {
