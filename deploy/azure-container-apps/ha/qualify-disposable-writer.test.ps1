@@ -1116,6 +1116,26 @@ try {
     $live = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
     Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) 'Run did not refuse the live campaign'
     Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') 'Run touched transport or did not refuse'
+    # W1b (coordinator ruling, 2026-12-05): Run's start check reads the capacity listing at the candidate (this checkout's
+    # HEAD, whose W1b is still the draft), and its refusal is a start reason. Only Run asks, only for valid inputs, with
+    # the candidate, the capacity record's SHA-256 and this checkout; a listing that passes adds nothing.
+    Assert ($live.reasons -ccontains 's8_capacity_refused: listing: W1b at candidateSha is not approved') "Run did not check the W1b listing: $($live.reasons -join '; ')"
+    $listings = [Collections.Generic.List[string]]::new()
+    & {
+        function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySha256, [string]$Repository) { $listings.Add("$CandidateSha $CapacitySha256 $Repository") }
+        foreach ($mode in 'ValidateInputs', 'Plan', 'Image', 'Rehearsal') { $null = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny -AttestExclusiveResourceGroup }
+        $null = Invoke-VLiteS8Qualification Run @{ schema = 'not a manifest' } $scratch $local $deny -AttestExclusiveResourceGroup
+        Assert ($listings.Count -eq 0) "A mode other than Run, or invalid inputs, checked the W1b listing: $($listings -join '; ')"
+        $listed = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
+        Assert ((@($listings) -join '|') -ceq "$sha $($manifest.configurations.capacity.sha256) $script:VLiteS8Repo" -and
+            @($listed.reasons | Where-Object { $_ -clike 's8_capacity_refused*' }).Count -eq 0 -and $listed.reasons -ccontains $script:VLiteS8LiveRefusal) "Run checked the W1b listing otherwise: $($listings -join '; ') / $($listed.reasons -join '; ')"
+    }
+    & {
+        function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySha256, [string]$Repository) { throw 's8_capacity_refused: listing: fixture' }
+        $listed = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
+        Assert ($listed.status -ceq 'S8_REFUSED' -and $listed.reasons -ccontains 's8_capacity_refused: listing: fixture' -and $listed.azureCalls -eq 0) "Run's start check lost the W1b listing's refusal: $($listed.reasons -join '; ')"
+    }
+    Assert ($script:Calls.Count -eq 0) 'The W1b listing cases touched transport'
     # Rehearsal rulings 1 and 6: Image and Rehearsal wait for their go, not the campaign's, and without the
     # attestation they refuse before anything else, Azure included.
     foreach ($mode in 'Image', 'Rehearsal') {
@@ -3234,6 +3254,7 @@ try {
         @('Image', ('C' * 40), $f1Clean, '(?-i)\As8_go_refused: live: no candidate\z', ''),
         @('Image', $sha, @{ head = $sha; dirty = $true }, $f1Dirty, 'state'),
         @('Image', $sha, @{ head = $sha; dirty = 'False' }, $f1Dirty, 'state'),
+        @('Image', $sha, @{ head = $sha; dirty = $null }, $f1Dirty, 'state'),
         @('Rehearsal', $sha, @{ head = ('0' * 40); dirty = $false }, '(?-i)\As8_go_refused: live: the executing checkout''s HEAD is not the candidate\z', 'state'),
         @('Rehearsal', $sha, @{ head = ($sha + ' '); dirty = $false }, '(?-i)\As8_go_refused: live: the executing checkout''s HEAD is not the candidate\z', 'state'))) {
         $script:F1Log.Clear()
@@ -3288,9 +3309,36 @@ try {
     & {
         function New-VLiteS8LogSender([string]$GoMode, [string]$CandidateSha) { "log $GoMode $CandidateSha" }
         function New-VLiteS8EvidenceSender([string]$GoMode, [string]$CandidateSha) { "evidence $GoMode $CandidateSha" }
-        $f1Built = @(& $defaultPhaseTwoSenders 'Rehearsal' ('c' * 40))
-        Assert ($f1Built.Count -eq 1 -and (Get-VLiteS8SortedKeys $f1Built[0]) -ceq 'Evidence,Log' -and $f1Built[0].Log -ceq "log Rehearsal $('c' * 40)" -and
-            $f1Built[0].Evidence -ceq "evidence Rehearsal $('c' * 40)") "Phase 2's default senders were not built for the mode and candidate given: $(@($f1Built | ForEach-Object { "$($_.Log) | $($_.Evidence)" }) -join '; ')"
+        foreach ($f1Case in @(@('Rehearsal', ('c' * 40)), @('Image', ('d' * 40)))) {
+            $f1Built = @(& $defaultPhaseTwoSenders $f1Case[0] $f1Case[1])
+            Assert ($f1Built.Count -eq 1 -and (Get-VLiteS8SortedKeys $f1Built[0]) -ceq 'Evidence,Log' -and $f1Built[0].Log -ceq "log $($f1Case -join ' ')" -and
+                $f1Built[0].Evidence -ceq "evidence $($f1Case -join ' ')") "Phase 2's default senders were not built for the mode and candidate given: $(@($f1Built | ForEach-Object { "$($_.Log) | $($_.Evidence)" }) -join '; ')"
+        }
+    }
+    # Phase 1 without a runner takes New-VLiteS8ImageRunner's, for the plan's candidate, never the plain runner, so its
+    # az commands run only after the go. The stand-in's runner fails its first command, and no build directory is left.
+    & {
+        function New-VLiteS8ImageRunner([string]$CandidateSha) {
+            $script:F1Log.Add("runner $CandidateSha")
+            return {
+                param([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string[]]$Unset)
+                $script:F1Log.Add("run $File $($Arguments -join ' ')")
+                if ($Arguments -ccontains 'prune') { return @{ ExitCode = 0; Stdout = ''; Stderr = '' } }
+                return @{ ExitCode = 1; Stdout = ''; Stderr = 'fixture: the image runner' }
+            }
+        }
+        $script:F1Log.Clear()
+        $f1Arm = New-VLiteS8FakeArm
+        $f1Default = @{ LedgerPath = (Join-Path $scratch 'f1-default-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'f1-default-baseline.json')
+            ReceiptPath = (Join-Path $scratch 'f1-default-receipt.json'); HelpPath = (Join-Path $scratch 'f1-default-help.txt') }
+        $f1Message = ''
+        try {
+            $null = Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local @f1Default -Repository $repoRoot -BuildRoot $toolBuildRoot `
+                -Transport (New-VLiteS8ArmTransport -Send $f1Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10)
+        } catch { $f1Message = $_.Exception.Message }
+        Assert ($f1Message.Contains('fixture: the image runner') -and $script:F1Log.Count -ge 2 -and $script:F1Log[0] -ceq "runner $sha" -and
+            @($script:F1Log | Select-Object -Skip 1 | Where-Object { $_ -cnotlike 'run git *' }).Count -eq 0 -and
+            @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) "Phase 1 without a runner did not take the go-checked image runner: $f1Message / $($script:F1Log -join ',')"
     }
     # The coordinator's case: dot-sourced, with a Go seam that admits and phase 1 on a live sender, Image sends nothing.
     # The sender's own check asks the go record (refusing here) before its token or any request, and phase 1 stops there.

@@ -3029,6 +3029,14 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     if ($Mode -ceq 'Run' -and ($Inputs -isnot [Collections.IDictionary] -or @($Inputs.Keys) -cnotcontains 'producerPolicyApproval')) {
         $reasons += $script:VLiteS8NoPolicyStart
     }
+    # W1b (coordinator ruling, 2026-12-05): Run starts only with a capacity record that the acceptor policy at the
+    # candidate lists (s8-capacity.ps1, git only). Image and Rehearsal are exempt; invalid inputs have their own reasons.
+    if ($Mode -ceq 'Run' -and @($validation.Reasons).Count -eq 0) {
+        try {
+            Assert-VLiteS8CapacityListed -CandidateSha $Inputs.candidateSha -CapacitySha256 $Inputs.configurations.capacity.sha256 `
+                -Repository $script:VLiteS8Repo
+        } catch { $reasons += $_.Exception.Message }
+    }
     if ($Mode -cnotin @('ValidateInputs', 'Plan', 'Run')) { $reasons += 'unknown mode' }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = $reasons }
     if ($Mode -ceq 'Run') { $result.exclusiveResourceGroup = [bool]$AttestExclusiveResourceGroup }
