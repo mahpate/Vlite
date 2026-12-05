@@ -1,0 +1,337 @@
+#Requires -Version 5.1
+<#
+DD-009 S8 campaign seams (batch 73; dd009-s8-campaign-seams.md): the live seams that S2's scenario driver (s8-campaign.ps1,
+dd009-s8-campaign.md section 1) calls in -Mode Run, over the run's ARM transport and log channel. Nothing here builds a
+sender: the CLI builds Run's go-gated transport, with -RunFaultIds naming the run's w0 and gw, and its log channel, and
+passes them in with the plan and the C4 retention.
+
+New-VLiteS8CampaignSeams -Transport -LogChannel -Plan -Retention -> exactly these six scriptblocks:
+  ArmGet @{ kind = 'revisions' | 'app'; role = 'w0' | 'gw' } -> @{ status; bytes; evidence }: the app's revisions list, or the app
+  ReadReplicas @{ role; revision }          -> @{ status; bytes; evidence }: that revision's replicas list
+  Fault @{ method = 'POST'; path }           -> @{ StatusCode; evidence }: one revision action
+  ReadConsole @{ app; query; notBeforeUtc }  -> @{ rows; evidence }: the rows of one of the campaign's console reads
+  Clock                                      -> the channel's UTC clock, as a DateTimeOffset
+  Sleep Seconds                              -> the channel's sleep, of 1 to 3600 seconds
+Get-VLiteS8CampaignConsoleQueryUrls Plan     -> the console reads' plan-form URLs, for -Mode Plan and the command scope
+
+- Fault sends only POST <this run's w0 or gw ID>/revisions/<revision>/(restart|activate|deactivate)?api-version=<the
+  Container Apps version>: one of Get-VLiteS8FaultActions' paths with its placeholder filled in, which must also pass
+  Assert-VLiteS8FaultActionScope (decision 21). The revision is one that the app's latest revisions list named.
+  Anything else refuses before any request. The seams refuse to be built unless the transport names exactly this run's
+  w0 and gw as its fault apps (-RunFaultIds), so a Rehearsal, Image or ReadDelete transport is never used.
+- Reads are GETs only: this run's two apps, their revisions lists, and the replicas of a revision a list named. A
+  console read is one of the fixed (app, markers) pairs below, sent as its plan-form URL with only the timespan filled
+  in. No answer, a 408, a 429 or a 5xx is tried again 15 seconds later, three GETs in all; anything else refuses.
+- Each ARM exchange's request ({method, path}, canonical) is retained before it is sent, and its response's exact bytes
+  after; a console read's query text before, and its deciding response's bytes after. All are create-only C4 objects
+  (New-VLiteS8C4Artifact), and each result's evidence lists their ArtifactRefs.
+- No answer is never an answer: an exception from the transport, or a list that names a further page, returns no status
+  (no StatusCode for Fault), with the request's evidence. Nothing fabricates one. S2 reads a missing status as
+  unreadable and a missing StatusCode as an unknown outcome.
+- Every refusal is a fixed `s8_campaign_seam_refused: <name>` and echoes no input.
+#>
+if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1') }
+if (-not (Test-Path Function:\Get-VLiteS8CampaignConsoleQuery)) { . (Join-Path $PSScriptRoot 's8-campaign.ps1') }
+
+# The campaign's console reads, each (role, marker names) of S2's markers: rows 1 and 2 (AD-C1, AD-C2) and each S8-01
+# repetition (AD-C4) read w0's refusal and witness lines; S8-03 (row 9) reads its receipt; S8-04 (row 10) S3's latch
+# events. A read outside this list refuses, so the command scope admits exactly what -Mode Plan lists.
+$script:VLiteS8CampaignConsoleReads = @(@('w0', @('refusal', 'witness')), @('w0', @('witness')), @('w0', @('admission')))
+$script:VLiteS8CampaignSeamMaxSleep = 3600
+
+function Test-VLiteS8CampaignSeamText($Value, [string]$Expected) {
+    # A string, equal ordinally: no collection, number or $null reads as text.
+    return ($Value -is [string] -and [string]::Equals($Value, $Expected, [StringComparison]::Ordinal))
+}
+
+function Assert-VLiteS8CampaignSeamRequest($Request, [string[]]$Fields) {
+    # Exactly these fields, by ordinal name, or the seam refuses before any request.
+    if ($Request -isnot [Collections.IDictionary]) { throw 's8_campaign_seam_refused: request' }
+    $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($field in $Fields) { $null = $allowed.Add($field) }
+    if ($Request.Count -ne $allowed.Count) { throw 's8_campaign_seam_refused: request' }
+    foreach ($key in @($Request.Keys)) {
+        if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_campaign_seam_refused: request' }
+    }
+}
+
+function Get-VLiteS8CampaignSeamRole($Role) {
+    foreach ($known in $script:VLiteS8FaultTargets) { if (Test-VLiteS8CampaignSeamText $Role $known) { return $known } }
+    throw 's8_campaign_seam_refused: role'
+}
+
+function Get-VLiteS8CampaignConsoleReads($Plan) {
+    # The campaign's console reads, each {app, query, url}: the app's name, S2's query text, and its plan-form URL, whose
+    # timespan is the placeholder, as Get-VLiteS8ProbeQueryUrl writes the probe's.
+    if ($Plan -isnot [Collections.IDictionary] -or $Plan['runId'] -isnot [string] -or $Plan['logWorkspaceCustomerId'] -isnot [string]) {
+        throw 's8_campaign_seam_refused: plan'
+    }
+    $reads = [Collections.Generic.List[object]]::new()
+    try {
+        $ids = Get-VLiteS8RunIds $Plan['runId']
+        foreach ($read in $script:VLiteS8CampaignConsoleReads) {
+            $id = $ids.apps[$read[0]]
+            $app = $id.Substring($id.LastIndexOf([char]'/') + 1)
+            $query = Get-VLiteS8CampaignConsoleQuery $app @(foreach ($name in $read[1]) { $script:VLiteS8CampaignMarkers[$name] })
+            $url = Get-VLiteS8LogUrl $Plan['logWorkspaceCustomerId'] $query 'T'
+            $url = $url.Substring(0, $url.LastIndexOf('&timespan=', [StringComparison]::Ordinal)) + "&timespan=$script:VLiteS8TimespanPlaceholder"
+            $reads.Add([ordered]@{ app = $app; query = $query; url = $url })
+        }
+    } catch { throw 's8_campaign_seam_refused: plan' }
+    return ,$reads.ToArray()
+}
+
+function Get-VLiteS8CampaignConsoleQueryUrls($Plan) {
+    # The plan-form URLs of the campaign's console reads, in order: one pure function of the plan, for -Mode Plan's
+    # listing and the command scope (Assert-VLiteS8CommandScope -Campaign).
+    return ,[string[]]@(foreach ($read in (Get-VLiteS8CampaignConsoleReads $Plan)) { $read.url })
+}
+
+function Save-VLiteS8CampaignSeamBytes($Seams, [byte[]]$Bytes, [string]$MediaType) {
+    # One create-only evidence object (the C4 retention); a retention that refuses stops the seam.
+    try { return (New-VLiteS8C4Artifact $Bytes $MediaType $Seams.Retention) } catch { throw 's8_campaign_seam_refused: retention' }
+}
+
+function Save-VLiteS8CampaignSeamRequest($Seams, [string]$Method, [string]$Path) {
+    # Retained before it is sent, as C4's scan records each page's request: an exchange whose answer is lost still has it.
+    return (Save-VLiteS8CampaignSeamBytes $Seams (Get-VLiteS8C4CanonicalBytes ([ordered]@{ method = $Method; path = $Path })) 'application/json')
+}
+
+function ConvertFrom-VLiteS8CampaignSeamDocument([byte[]]$Bytes) {
+    # Strict UTF-8 bytes of one JSON object, or $null, as S2's ConvertFrom-VLiteS8CampaignRead reads them.
+    $text = $null
+    try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes) } catch { return $null }
+    if (-not $text.StartsWith('{', [StringComparison]::Ordinal)) { return $null }
+    $parsed = $null
+    try { $parsed = @(ConvertFrom-VLiteS8Json $text) } catch { return $null }
+    if ($parsed.Count -ne 1 -or $parsed[0] -isnot [Collections.IDictionary]) { return $null }
+    return $parsed[0]
+}
+
+function Test-VLiteS8CampaignSeamReply($Reply) {
+    # A transport's answer: an int status and the exact bytes. Anything else is no answer.
+    return ($Reply -is [Collections.IDictionary] -and $Reply['status'] -is [int] -and $Reply['bytes'] -is [byte[]])
+}
+
+function Complete-VLiteS8CampaignSeamExchange($Seams, $Call, $RequestRef, [switch]$List) {
+    # One request through the transport, never repeated. An exception is no answer: the request's evidence and no
+    # status. A list that names a further page is answered with no status too, since no other page is read.
+    $reply = $null
+    try { $reply = & $Seams.Transport $Call } catch { $reply = $null }
+    if (-not (Test-VLiteS8CampaignSeamReply $reply)) {
+        return [ordered]@{ evidence = @($RequestRef) }
+    }
+    $responseRef = Save-VLiteS8CampaignSeamBytes $Seams $reply['bytes'] 'application/json'
+    if ($List) {
+        $document = ConvertFrom-VLiteS8CampaignSeamDocument $reply['bytes']
+        if ($null -ne $document -and $document.Contains('nextLink') -and $null -ne $document['nextLink']) {
+            return [ordered]@{ evidence = @($RequestRef, $responseRef) }
+        }
+    }
+    return [ordered]@{ status = $reply['status']; bytes = [byte[]]$reply['bytes'].Clone(); evidence = @($RequestRef, $responseRef) }
+}
+
+function Update-VLiteS8CampaignSeamRevisions($Seams, [string]$Role, $Read) {
+    # The revisions a Fault or ReadReplicas may name: those this role's latest revisions list named, by the app's
+    # revision grammar, in a 200 that S2 can read. Any other answer names none.
+    $observed = $Seams.Observed[$Role]
+    $observed.Clear()
+    if (-not $Read.Contains('status') -or $Read['status'] -ne 200) { return }
+    $document = ConvertFrom-VLiteS8CampaignSeamDocument $Read['bytes']
+    if ($null -eq $document -or -not $document.Contains('value')) { return }
+    $pattern = '\A' + [regex]::Escape($Seams.Names[$Role]) + '--[a-z0-9]+(?:-[a-z0-9]+)*\z'
+    foreach ($revision in @($document['value'] | Where-Object { $null -ne $_ })) {
+        if ($revision -is [Collections.IDictionary] -and $revision['name'] -is [string] -and $revision['name'].Length -le 128 -and
+            $revision['name'] -cmatch $pattern) { $null = $observed.Add($revision['name']) }
+    }
+}
+
+function Invoke-VLiteS8CampaignArmGet($Seams, $Request) {
+    # A GET of this run's w0 or gw: its revisions list, or the app itself (an exact GET, which the transport admits only
+    # as an explicit, pinned GET).
+    Assert-VLiteS8CampaignSeamRequest $Request @('kind', 'role')
+    $role = Get-VLiteS8CampaignSeamRole $Request['role']
+    $id = $Seams.Apps[$role]
+    if (Test-VLiteS8CampaignSeamText $Request['kind'] 'revisions') {
+        $path = "$id/revisions?api-version=$($Seams.Api)"
+        $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path
+        $read = Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadRaw'; path = $path }) $requestRef -List
+        Update-VLiteS8CampaignSeamRevisions $Seams $role $read
+        return $read
+    }
+    if (Test-VLiteS8CampaignSeamText $Request['kind'] 'app') {
+        $path = "$($id)?api-version=$($Seams.Api)"
+        $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path
+        return (Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadRaw'; method = 'GET'; path = $path
+            subscriptionId = $script:VLiteS8Subscription; resourceGroup = $script:VLiteS8Group }) $requestRef)
+    }
+    throw 's8_campaign_seam_refused: kind'
+}
+
+function Invoke-VLiteS8CampaignReadReplicas($Seams, $Request) {
+    # A GET of one revision's replicas: a revision that role's latest revisions list named.
+    Assert-VLiteS8CampaignSeamRequest $Request @('role', 'revision')
+    $role = Get-VLiteS8CampaignSeamRole $Request['role']
+    if ($Request['revision'] -isnot [string] -or -not $Seams.Observed[$role].Contains($Request['revision'])) { throw 's8_campaign_seam_refused: revision' }
+    $id = $Seams.Apps[$role]
+    $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' "$id/revisions/$($Request['revision'])/replicas?api-version=$($Seams.Api)"
+    return (Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadReplicas'; id = $id; revision = $Request['revision'] }) $requestRef -List)
+}
+
+function Invoke-VLiteS8CampaignFaultSeam($Seams, $Request) {
+    # One revision action (decision 21): a path of Get-VLiteS8FaultActions with its placeholder filled in by a revision
+    # the app's latest revisions list named. One POST, never repeated; no answer returns no StatusCode.
+    Assert-VLiteS8CampaignSeamRequest $Request @('method', 'path')
+    $path = $Request['path']
+    if (-not (Test-VLiteS8CampaignSeamText $Request['method'] 'POST') -or $path -isnot [string]) { throw 's8_campaign_seam_refused: fault' }
+    $role = $null
+    foreach ($candidate in $script:VLiteS8FaultTargets) {
+        if ($path.StartsWith("$($Seams.Apps[$candidate])/revisions/", [StringComparison]::Ordinal)) { $role = $candidate }
+    }
+    if ($null -eq $role) { throw 's8_campaign_seam_refused: fault' }
+    $prefix = "$($Seams.Apps[$role])/revisions/"
+    $rest = $path.Substring($prefix.Length)
+    $slash = $rest.IndexOf([char]'/')
+    if ($slash -lt 1) { throw 's8_campaign_seam_refused: fault' }
+    $revision = $rest.Substring(0, $slash)
+    if (-not $Seams.Observed[$role].Contains($revision)) { throw 's8_campaign_seam_refused: revision' }
+    $tail = $rest.Substring($slash)
+    $planned = $prefix + $script:VLiteS8RevisionPlaceholder + $tail
+    if (-not $Seams.FaultPaths.Contains($planned)) { throw 's8_campaign_seam_refused: fault' }
+    try { Assert-VLiteS8FaultActionScope $Seams.Plan @([ordered]@{ method = 'POST'; path = $planned }) } catch { throw 's8_campaign_seam_refused: fault' }
+    $verb = $tail.Substring(1, $tail.IndexOf([char]'?') - 1)
+    $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'POST' $path
+    $reply = $null
+    try { $reply = & $Seams.Transport ([ordered]@{ action = 'RevisionAction'; id = $Seams.Apps[$role]; revision = $revision; verb = $verb }) } catch { $reply = $null }
+    if (-not (Test-VLiteS8CampaignSeamReply $reply)) { return [ordered]@{ evidence = @($requestRef) } }
+    $responseRef = Save-VLiteS8CampaignSeamBytes $Seams ([byte[]]$reply['bytes']) 'application/json'
+    return [ordered]@{ StatusCode = $reply['status']; evidence = @($requestRef, $responseRef) }
+}
+
+function ConvertFrom-VLiteS8CampaignSeamRows([byte[]]$Body) {
+    # The campaign query's one table (Get-VLiteS8LogTable): exactly its projected columns, in order, TimeGenerated a
+    # datetime and the rest strings, and each row an array of their cells. Each row becomes a dictionary of column to
+    # cell, as the workspace sent it; S2's reader checks the cells.
+    $table = $null
+    try { $table = Get-VLiteS8LogTable $Body } catch { throw 's8_campaign_seam_refused: console response' }
+    $names = [string[]]@($script:VLiteS8CampaignConsoleColumns)
+    $columns = @($table['columns'])
+    if ($columns.Count -ne $names.Count) { throw 's8_campaign_seam_refused: console response' }
+    for ($i = 0; [int]$i -lt [int]$names.Count; $i++) {
+        $type = 'string'
+        if ([string]::Equals($names[$i], 'TimeGenerated', [StringComparison]::Ordinal)) { $type = 'datetime' }
+        if (-not (Test-VLiteS8CampaignSeamText $columns[$i]['name'] $names[$i]) -or -not (Test-VLiteS8CampaignSeamText $columns[$i]['type'] $type)) {
+            throw 's8_campaign_seam_refused: console response'
+        }
+    }
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($cells in @($table['rows'])) {
+        if ($cells -isnot [array] -or $cells.Count -ne $names.Count) { throw 's8_campaign_seam_refused: console response' }
+        $row = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+        for ($i = 0; [int]$i -lt [int]$names.Count; $i++) { $row[$names[$i]] = $cells[$i] }
+        $rows.Add($row)
+    }
+    return ,$rows.ToArray()
+}
+
+function Invoke-VLiteS8CampaignReadConsole($Seams, $Request) {
+    # One of the campaign's console reads (VLiteS8CampaignConsoleReads): its plan-form URL with only the timespan filled
+    # in, from NotBeforeUtc to the channel's clock (Get-VLiteS8LogTimespan). No answer, a 408, a 429 or a 5xx is tried
+    # again, the log channel's preflight bound: three GETs, 15 seconds apart. Anything else refuses at once, and three
+    # GETs without an answer refuse rather than invent rows.
+    Assert-VLiteS8CampaignSeamRequest $Request @('app', 'query', 'notBeforeUtc')
+    $app = $Request['app']
+    if ($app -isnot [string] -or -not $Seams.ConsoleApps.Contains($app)) { throw 's8_campaign_seam_refused: console app' }
+    $read = $null
+    if ($Request['query'] -is [string]) { $null = $Seams.Console.TryGetValue($Request['query'], [ref]$read) }
+    if ($null -eq $read -or -not [string]::Equals($read.app, $app, [StringComparison]::Ordinal)) { throw 's8_campaign_seam_refused: console query' }
+    $notBefore = $Request['notBeforeUtc']
+    if ($notBefore -is [DateTimeOffset] -and [long]$notBefore.Offset.Ticks -eq 0) { $notBefore = $notBefore.UtcDateTime }
+    if ($notBefore -isnot [DateTime] -or [int]$notBefore.Kind -ne [int][DateTimeKind]::Utc) { throw 's8_campaign_seam_refused: console not-before' }
+    $queryRef = Save-VLiteS8CampaignSeamBytes $Seams ([Text.Encoding]::UTF8.GetBytes($read.query)) 'text/plain'
+    $template = $read.url.Substring(0, $read.url.Length - $script:VLiteS8TimespanPlaceholder.Length)
+    for ($attempt = 1; [int]$attempt -le [int]$script:VLiteS8LogAccessAttempts; $attempt++) {
+        if ([int]$attempt -gt 1) { $null = & $Seams.Channel.Sleep $script:VLiteS8LogAccessIntervalSeconds }
+        $timespan = $null
+        try { $timespan = Get-VLiteS8LogTimespan $notBefore (& $Seams.Channel.Clock) } catch { throw 's8_campaign_seam_refused: console clock' }
+        $response = $null
+        $refused = $false
+        try { $response = & $Seams.Channel.Send ($template + (ConvertTo-VLiteS8PercentEncoded $timespan)) }
+        catch { $refused = ([string]$_.Exception.Message).StartsWith('s8_', [StringComparison]::Ordinal) }
+        # The sender's own refusals (its URL gate, its token, an oversized body, the go) are not transient; a transport
+        # failure, such as a timeout or a body past its deadline, is no answer.
+        if ($refused) { throw 's8_campaign_seam_refused: console sender' }
+        if ($null -eq $response) { continue }
+        if ($response -isnot [Collections.IDictionary] -or $response['StatusCode'] -isnot [int] -or $response['Body'] -isnot [byte[]]) {
+            throw 's8_campaign_seam_refused: console response'
+        }
+        $status = $response['StatusCode']
+        if ($status -eq 408 -or $status -eq 429 -or ($status -ge 500 -and $status -le 599)) { continue }
+        if ($status -ne 200) { throw 's8_campaign_seam_refused: console status' }
+        $rows = ConvertFrom-VLiteS8CampaignSeamRows $response['Body']
+        $responseRef = Save-VLiteS8CampaignSeamBytes $Seams $response['Body'] 'application/json'
+        return [ordered]@{ rows = $rows; evidence = @($queryRef, $responseRef) }
+    }
+    throw 's8_campaign_seam_refused: console unanswered'
+}
+
+function Get-VLiteS8CampaignSeamClock($Seams) {
+    $now = & $Seams.Channel.Clock
+    if ($now -isnot [DateTime] -or [int]$now.Kind -ne [int][DateTimeKind]::Utc) { throw 's8_campaign_seam_refused: clock' }
+    return [DateTimeOffset]::new($now)
+}
+
+function Invoke-VLiteS8CampaignSeamSleep($Seams, $Seconds) {
+    if (($Seconds -isnot [int] -and $Seconds -isnot [long]) -or $Seconds -lt 1 -or [long]$Seconds -gt [long]$script:VLiteS8CampaignSeamMaxSleep) {
+        throw 's8_campaign_seam_refused: sleep'
+    }
+    $null = & $Seams.Channel.Sleep ([int]$Seconds)
+}
+
+function New-VLiteS8CampaignSeams {
+    # The six seams over Run's transport and log channel, for this plan, retaining through this C4 retention. Every
+    # input is checked here, before any seam exists; building them sends and retains nothing.
+    param([scriptblock]$Transport, $LogChannel, $Plan, $Retention)
+    if ($null -eq $Transport) { throw 's8_campaign_seam_refused: transport' }
+    try { Assert-VLiteS8LogChannel $LogChannel } catch { throw 's8_campaign_seam_refused: channel' }
+    if ($Retention -isnot [Collections.IDictionary] -or $Retention['Publish'] -isnot [scriptblock]) { throw 's8_campaign_seam_refused: retention' }
+    $reads = Get-VLiteS8CampaignConsoleReads $Plan
+    if (-not [string]::Equals($LogChannel.WorkspaceCustomerId, $Plan['logWorkspaceCustomerId'], [StringComparison]::Ordinal)) {
+        throw 's8_campaign_seam_refused: channel'
+    }
+    $ids = Get-VLiteS8RunIds $Plan['runId']
+    $apps = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $names = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $observed = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $faultPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($role in $script:VLiteS8FaultTargets) {
+        $apps[$role] = $ids.apps[$role]
+        $names[$role] = $ids.apps[$role].Substring($ids.apps[$role].LastIndexOf([char]'/') + 1)
+        $observed[$role] = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($fault in @($script:VLiteS8PlatformFaults.Keys)) {
+            foreach ($action in @(Get-VLiteS8FaultActions $Plan ([ordered]@{ fault = $fault; target = $role }))) { $null = $faultPaths.Add($action.path) }
+        }
+    }
+    $console = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $consoleApps = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($read in $reads) { $console[$read.query] = $read; $null = $consoleApps.Add($read.app) }
+    # Run's transport, and no other: exactly this run's w0 and gw take a revision action (-RunFaultIds).
+    $targets = $null
+    try { $targets = [string[]]@(& $Transport ([ordered]@{ action = 'RunFaultTargets' })) } catch { throw 's8_campaign_seam_refused: transport' }
+    $expected = [string[]]@($apps.Values)
+    [Array]::Sort($expected, [StringComparer]::Ordinal)
+    if ($targets.Count -ne $expected.Count) { throw 's8_campaign_seam_refused: transport' }
+    for ($i = 0; [int]$i -lt [int]$expected.Count; $i++) {
+        if (-not (Test-VLiteS8CampaignSeamText $targets[$i] $expected[$i])) { throw 's8_campaign_seam_refused: transport' }
+    }
+    $seams = @{ Transport = $Transport; Channel = $LogChannel; Plan = $Plan; Retention = $Retention; Api = $script:VLiteS8ArmApi['Microsoft.App/containerApps']
+        Apps = $apps; Names = $names; Observed = $observed; FaultPaths = $faultPaths; Console = $console; ConsoleApps = $consoleApps }
+    return [ordered]@{
+        ArmGet = { param($Request) Invoke-VLiteS8CampaignArmGet $seams $Request }.GetNewClosure()
+        ReadReplicas = { param($Request) Invoke-VLiteS8CampaignReadReplicas $seams $Request }.GetNewClosure()
+        Fault = { param($Request) Invoke-VLiteS8CampaignFaultSeam $seams $Request }.GetNewClosure()
+        ReadConsole = { param($Request) Invoke-VLiteS8CampaignReadConsole $seams $Request }.GetNewClosure()
+        Clock = { Get-VLiteS8CampaignSeamClock $seams }.GetNewClosure()
+        Sleep = { param($Seconds) Invoke-VLiteS8CampaignSeamSleep $seams $Seconds }.GetNewClosure()
+    }
+}
