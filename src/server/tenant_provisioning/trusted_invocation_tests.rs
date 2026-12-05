@@ -30,8 +30,9 @@ use serde_json::{Value, json};
 const TENANT: &str = "0123456789abcdef0123456789abcdef";
 pub(super) const NOW: u64 = 1_700_000_000_123;
 const ARCHIVE_TARGET: &[u8] = br#"{"account":"target","container":"data","prefix":"authority/"}"#;
-/// The evidence pair's prefix in [`World`]'s invocations.
-const EVIDENCE_PREFIX: &str = "c4/";
+/// The evidence pair's prefix in [`World`]'s invocations. The owners' tests
+/// read it (P5).
+pub(super) const EVIDENCE_PREFIX: &str = "c4/";
 
 fn store_scope(container: &str, prefix: &str) -> Value {
     json!({
@@ -1530,8 +1531,13 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 /// invocation qualifies a suffix yet (G's finalized contract). Each row
 /// names its reader's own refusal (P5, section 17): an owner's stub has
 /// "no authentic" input, and a wired reader names what this fixture lacks.
-/// Lane I's `authorize` reads the candidate's retained policies first, and
-/// this fixture retained none.
+/// - Lane I's `authorize` reads the candidate's retained policies first,
+///   and this fixture retained none.
+/// - S3's provenance derives the acceptance key, and this binding is
+///   outside G's S8 domain. Its prerequisite reader is under the compiled
+///   W1b, a draft. Its WP-B1 reader finds no seed authorization.
+/// - S7's reader reads the candidate's retained W2 result, and this
+///   fixture retained none.
 #[test]
 fn item8_g_refuses_every_reader_without_an_authentic_input() {
     let live = Live::new();
@@ -1569,7 +1575,7 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         (
             "acceptance_provenance",
             invocation.acceptance_provenance(&binding, "acceptance", b"{}", "etag"),
-            STUB,
+            "D9 unsupported domain, resource group or incomplete campaign scope",
         ),
         (
             "authorize",
@@ -1579,7 +1585,7 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         (
             "verify_prerequisite",
             invocation.verify_prerequisite(&binding, &candidate.prerequisites[0]),
-            STUB,
+            "D9 prerequisite acceptor policy is not approved",
         ),
         (
             "verify_capacity",
@@ -1589,9 +1595,13 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
         (
             "verify_s7",
             invocation.verify_s7(&binding, &candidate.s7),
-            STUB,
+            "the retained artifact could not be read: NotFound",
         ),
-        ("verify_wp_b1", invocation.verify_wp_b1(&candidate), STUB),
+        (
+            "verify_wp_b1",
+            invocation.verify_wp_b1(&candidate),
+            "D9 WP-B1 seed-origin chain refused (Refused(MissingAuthorization))",
+        ),
     ];
     for (reader, result, expected) in rows {
         let error = refused(result);
@@ -1709,8 +1719,9 @@ fn s8_campaign(binding: &mut Value) {
 }
 
 /// [`s8_campaign`], with the stores in a Blob account, so G's binding
-/// checks pass and G reads its acceptance back.
-fn s8_domain(binding: &mut Value) {
+/// checks pass and G reads its acceptance back. The owners' tests use it
+/// too (P5).
+pub(super) fn s8_domain(binding: &mut Value) {
     s8_campaign(binding);
     let blob = |store: &mut Value| {
         store["account"] = "vlitetarget".into();

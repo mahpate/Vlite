@@ -860,7 +860,6 @@ const ACCEPTOR_POLICY: &[u8] = include_bytes!("d9_readers/s8-acceptor-policy.jso
 const PRODUCER_POLICY: &[u8] = include_bytes!("d9_readers/s8-producer-policy.json");
 
 /// The compiled acceptor policy, parsed (P1's `parse_acceptor_policy`).
-#[cfg_attr(not(test), allow(dead_code))] // P5's live readers read it.
 fn acceptor_policy() -> Result<AcceptorPolicy, ApiError> {
     parse_acceptor_policy(ACCEPTOR_POLICY)
 }

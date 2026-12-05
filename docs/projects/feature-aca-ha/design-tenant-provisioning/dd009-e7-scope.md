@@ -1879,3 +1879,12 @@ The policies test is `p5_authorize_checks_both_retained_policies_and_w5s_markers
 - `cargo test --locked --features server --lib --no-fail-fast`: 4304 passed, 0 failed, 17 ignored;
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+
+**Integration of S3's and S7's readers** (batch 67; one merge of `c078fbf1` and `8e1190c1` into lane I's line):
+- **S3's `live_s3`** (`c078fbf1`, on `c26efca9`): `acceptance_provenance`, `verify_prerequisite` and `verify_wp_b1` over P4's readers, with seven tests and twelve mutants, all killed. Lane I accepted it.
+- **S7's `live_s7`** (`8e1190c1`, the pool's plan `ade8d4a0` on lane I's brief, on `c28daf1d`): `verify_s7` over P3's `verify_s7_result`, its expectation from the compiled W1b, with seven tests and four mutants. S7a accepted it. The merge takes only its two product files: the scratch branch's `pool-briefs/` brief and the worker's `pool-results/` record stay out of the tree.
+- In the same commit, because each file alone turns the lib red:
+  - The item-8 table sets the four rows. S3's three rows refuse with P4's messages: the fixture binding is outside G's S8 domain, the compiled W1b is a draft, and there is no seed authorization. S7's row refuses with the evidence reader's, because the fixture retained no W2 result. Only S2's three rows still have the stub's "no authentic".
+  - Lane I's test helpers `s8_domain` and `EVIDENCE_PREFIX` become `pub(super)`. S3's tests drop their copy of `s8_domain`, and S7's tests use `EVIDENCE_PREFIX`, not a literal `c4/`.
+  - `acceptor_policy()` drops its `dead_code` allowance, because both readers call it.
+- The worker ran clippy on 1.99.1. This commit's validation runs it on 1.100.0.
