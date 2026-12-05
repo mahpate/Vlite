@@ -1966,8 +1966,8 @@ Validation of the arm, on S2's `e5afb5f9`:
 **W6a: `transfer`, `transfer-stage` and `work --request <n>`** (lane I; decision 41 W6, and sections A to E of the section 1.8 addendum). In a drv job, each of the three verbs reads its input through request `n` of its own step (`xfer`, `stage`, `work`), in place of `--request-file` or `--operation`:
 - **The flags.** `--request <n>` (one ASCII digit) needs `--tenant` (32 lowercase hex, the job's tenant), `--evidence-target-file` with an optional `--evidence-shared-key-file`, and the authority target. It excludes `--request-file`, `--operation` and every flag of a staged run. Without it, `work` and `transfer-stage` take no `--tenant`, and `transfer` and `transfer-stage` take no evidence target. Every refusal is 400 `invalid_arguments`, before any file, lock or store is touched, and none echoes a value.
 - **The evidence pair** (`trusted_invocation::evidence_pair`) comes from one read of the evidence target file, with its explicit key file only, under the target's scope prefix (`campaign_binding::evidence_scope`: one container, with no coordination container). The request and what it references are read through it, with P6's `drv_request::read` and `read_artifact`, which check every value's form.
-- **`xfer`.** `transfer --request <n>` reads the request, then the TransferRequest it references, within the verb's `MAX_BYTES`. It runs the transfer over those exact bytes, as `--request-file` does. The request's single-use marker is the verb's first write: after `transfer::check` (one read of the authority, for the marker and the exact target) and before `accept`. A later `n` for the same TransferRequest is the transfer's idempotent replay.
-- **`stage` and `work` (T, unstaged).** `requested_operation` reads the request and loads the operation it names. It refuses unless that operation is `--tenant`'s (section D: `drv_request_mismatch`, "the operation's tenant"). Only then is the marker written, before the verb's first write (section E). `transfer-stage` then reads that operation's stage, as `--operation` does. `work` runs that transfer's T, as `--operation` does, and the suffix keeps custody, because the command line never runs it unqualified.
+- **`xfer`.** `transfer --request <n>` reads the request, then the TransferRequest it references, within the verb's `MAX_BYTES`. It runs the transfer over those exact bytes, as `--request-file` does. The request's single-use marker is the verb's first persistent lifecycle or store mutation, after the command line's local lock and audit setup (`control-state.lock` and `audit.jsonl`, which `hold_admin_dir` and `audit::Log::open` create first; the W6 review's wording, item 4). It comes after `transfer::check` (one read of the authority, for the marker and the exact target) and before `accept`. A later `n` for the same TransferRequest is the transfer's idempotent replay.
+- **`stage` and `work` (T, unstaged).** `requested_operation` reads the request and loads the operation it names. It refuses unless that operation is `--tenant`'s (section D: `drv_request_mismatch`, "the operation's tenant"). Only then is the marker written: the verb's first persistent lifecycle or store mutation, after the same local lock and audit setup (section E). `transfer-stage` then reads that operation's stage, as `--operation` does. `work` runs that transfer's T, as `--operation` does, and the suffix keeps custody, because the command line never runs it unqualified.
 - **The marker** is P6's `consume`: `requests/v1/consumed/{step}/{n}.json` under the operation records' root (`{ops.prefix}/`), naming the request's raw SHA-256. The same `n` again is `drv_request_consumed` and writes nothing.
 - **No mixed sources.** `TransferWorkSource` is `Operation { operation, suffix }` or `Drv(DrvRequest)`, so a requested `work` cannot carry a staged run's flags. `OperationSource` (`Flag` or `Drv`) now serves only `transfer-stage`, and `RequestSource` (`File` or `Drv`) only `transfer`.
 - **Visibility.** `drv_request::mismatch` is `pub(in crate::server)`, so the verbs name the field that differs. `transfer.rs`'s `tests` module is `pub(super)`, and its loopback `not_found` server and `Stop` guard are visible in the tenant-provisioning module, for the command-line test.
@@ -2098,9 +2098,9 @@ The tests are named by their middle words. All but one are `admin::tests::transf
 
 The tests are named by their middle words. The qualify test is `w6::w6_a_suffix_request_qualifies_its_stage_and_writes_its_marker_before_b`, the refusal test `w6::w6_a_refused_suffix_request_spends_no_n_and_never_asks_b` and the connection test `w6::w6_drv_connected_assembles_a_requested_run_at_work`, all under `trusted_invocation::tests::`. The flags and command-line tests are W6a's, as extended above.
 
-**What survives, and why.**
-- **W6b-M19** passes the control target file as the staged run's authority target. No test reads a requested run's target files past its request: `DrvConnected` touches no store before the request read, and the parser and the run are one function with no seam (the qualify suite pins its lines). The mutant fails closed. `staged` would read the authority record through the control target's store and prefix, and check the binding's archive-target digest against the control target's bytes, so it refuses before the marker: the run spends no `n` and writes nothing. The rehearsal's first `suffix` step would show it.
-- **W6b-M21** drops the requested run's runner, so `work` runs with `Unqualified`. Only a qualified run reaches that arm, and G refuses every candidate under the draft W1b, so no test can reach it. It fails closed too: with no qualified runner, the suffix keeps custody.
+**What survives, and why** (at `0b598c2e`; the W6 follow-ups below kill both at `f723e5e3`).
+- **W6b-M19** passes the control target file as the staged run's authority target. No test reads a requested run's target files past its request: `DrvConnected` touches no store before the request read, and the parser and the run are one function with no seam (the qualify suite pins its lines). The mutant fails closed. `staged` would read the authority record through the control target's store and prefix, and check the binding's archive-target digest against the control target's bytes, so it refuses before the marker: the run spends no `n` and writes nothing. The rehearsal's first `suffix` step would show it. *Qualified by the W6 review (item 3):* that refusal holds only when the two targets' bytes or scopes differ.
+- **W6b-M21** drops the requested run's runner, so `work` runs with `Unqualified`. Only a qualified run reaches that arm, and G refuses every candidate under the draft W1b, so no test can reach it. It fails closed too: with no qualified runner, the suffix keeps custody. *Superseded (item 2):* the draft-based reachability argument no longer stands once W1b is approved. The handoff is now a seam a fixture-qualified runner reaches.
 
 **Clippy 1.100** (folded into W6b's commit). The parser's authority check for a request flag is one let-chain (`collapsible_if`), and the refusal test's rows have a `Row` alias (`type_complexity`).
 
@@ -2155,3 +2155,63 @@ The tests are named by their middle words. The qualify test is `w6::w6_a_suffix_
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
 - `qualify-disposable-writer.test.ps1`: 2789 checks passed. W6b's parser changes none of the `admin.rs` lines it pins.
+
+**W6 follow-ups** (the W6 review: plan `19dfef7c` at `c75756db`, lane A `5e8bbb0f` and lane B `0f782c37`, which found no security defect; the coordinator's items 1 to 5, 2026-12-05). Items 1 to 3 are code and tests in `f723e5e3`, with decision 41's amendment A (`dd009-d9-v1-values.md` section J). Items 4 and 5 are text.
+
+1. **`--object` is checked before any target file (LOW).** At `c75756db`, `tenant_deployment_command` built `Source` at `admin.rs:2809-2814`, but validated it only at `:2960-2962`. By then `drv_request_of` (`:2841`, `:2876`, `:2915`) and `connect(files)` (`:2929`) had read the target files. So `--object ../bad` with an unreadable evidence target refused `invalid_target`, not `invalid_arguments`. Now `parse_command` validates `source` as soon as the flags are read (`admin.rs:3145` at `f723e5e3`). That is before the verb reads or connects anything, and before `--admin-dir` is locked or its audit log opened.
+
+| Test | Pins |
+|---|---|
+| `admin::tests::transfer_verbs::requests::w6_transfer_request_refuses_a_malformed_object_before_any_target_file` | `transfer --request 7` with `--object ../state.json` and none of its three target files present refuses exactly `invalid_arguments: control_state.object must be a relative [a-z0-9._/-] name outside the set protocol`, and the admin directory stays empty: no lock and no audit log |
+| `…::requests::w6_transfer_stage_request_refuses_a_malformed_object_before_any_target_file` | The same, for `transfer-stage --request 7` |
+| `…::requests::w6_work_request_refuses_a_malformed_object_before_any_target_file` | The same, for `work --request 7` |
+| `…::requests::w6_work_suffix_request_refuses_a_malformed_object_before_any_target_file` | The same, for `work --suffix-request 7` |
+
+**Red:** W6-R1 moves the validation back after the verb's reads, its position at `c75756db`. It is killed: 117 passed and 5 failed, the four tests above and `dd009_a1_a_refusal_before_the_verb_runs_writes_its_code`, whose bad-object rows then refuse `invalid_target`.
+
+2. **M21's handoff, through a seam.** `transfer_work` now takes its staged runs from a `StagedRunners` (`admin.rs:2622`), which has two methods:
+   - `flagged`: the suffix flags' run of an operation;
+   - `requested`: a `--suffix-request` run, with its request's operation.
+
+   Production's is `QualifiedRunners` (`:2641`). Its runners exist only once their run has qualified (`StagedSuffix::runner` and `RequestedSuffix::runner`), so production's behaviour is unchanged.
+
+   A test reaches the handoff through a fixture runner, whatever the compiled W1b. Once W1b is approved, production reaches it too. It stays fail-closed: a dropped runner works with `Unqualified`, which keeps custody. But such a run may consume its request or B's C4, and run the recovery sweep, first (the pool's W1b approval analysis, `73c95241`).
+
+| Test | Pins |
+|---|---|
+| `admin::tests::transfer_verbs::dd009_w6_work_hands_a_requested_run_its_qualified_runner` | `transfer_work` with a `--suffix-request` source and a fixture `StagedRunners`. Its `requested` returns the transfer's operation, the lab's deployments, and a runner staged at `stage-1` and the next fence. The command's own deployments are another lab's, which has no such transfer. The runner's stage is claimed: the journal's attempt and fence are `stage-1`'s. Its `run` is called, leaving the suffix pending `evidence-2`, and custody stays. The drv line says T is landed, journaled and not ended, with that pending reason, at exit 0 |
+
+**Mutants:**
+- W6b-M21: the runner is dropped, so `work` runs `Unqualified`.
+- W6b-M21b: the requested run works on the command's deployments, not its invocation's.
+
+Both are killed by the handoff test alone (121 passed, 1 failed each), so the survivor recorded above is gone.
+
+3. **M19, qualified.** W6b-M19's refusal before the marker ("What survives", above) holds only when the authority and control targets differ in bytes or scope. If both files held the same bytes, assembly would pass, so only the routing keeps a requested run's authority its own. A test now pins that routing from the command line's own parse.
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::w6::w6_the_command_line_routes_a_requested_run_to_its_authority_target` | `admin::parse_command` of `work --suffix-request 7` gives a `RequestedSuffix` whose control, authority and evidence target files and object are the flags'. `DrvConnected` over those files assembles an invocation whose archive-target bytes are the authority target's, over the authority target's store. Given the control target as its authority target (a distinguishable file: another container, with no coordination container), assembly refuses before the marker, and no store is written: first `writer_authority_missing`, while the control target's root holds no authority record; then, once it holds one, `invocation_binding_mismatch`, since the product half's archive-target digest is over the authority target's bytes |
+
+**Mutants:**
+- W6b-M19: the requested run's authority target is the control target.
+- W6b-M19b: its control target is the authority target.
+
+Both are killed by the routing test alone (121 passed, 1 failed each), so the survivor recorded above is gone.
+
+4. **Wording.** W6a's `xfer` and `stage`/`work` bullets now say the marker is the first persistent lifecycle or store mutation, after the command line's local lock and audit setup. `control-state.lock` and `audit.jsonl` are created first: `admin.rs:2569-2588` and `:2963-2968` at `c75756db`.
+
+5. **R-W6-1, an accepted residual.** `xfer`, `stage` and `work` check the campaign run and binding by form only (frozen v1; `drv_request_tests.rs:780-789`, `optional_anchors_accept_well_formed_untrusted_values`). Cross-campaign placement relies on the per-run, actor-only evidence account. Hardening comes after S8.
+
+**s8-scenarios' S8-09-set-readers guard, re-derived.**
+- Amendment A moves the command line's verb arms into `run_to`; `run` is `run_to` writing to stdout. It also gives `work_with` a `Worked` sink, which `work` passes fresh.
+- The guard pinned `pub(super) fn run(` and `work`'s exact call. It now reads `run_to`'s arms, and `work`'s call ends `&mut Worked::default(), ) }`.
+- Its claim is unchanged: `work` without `--authority-target-file` hands `work_with` no transfer authority and the refusing production suffix runner. This re-derivation follows batch 34's (`58f63004`) and E4c's (`710f133f`).
+
+**Validation of `f723e5e3`** (amendment A and items 1 to 3, on HA `c75756db`), with this commit's s8-scenarios guard:
+- `cargo fmt --all -- --check`: clean.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- `cargo test --locked --features server --lib --no-fail-fast`: 4364 passed, 0 failed, 17 ignored. Twelve tests are new: the four precedence tests, amendment A's six, the handoff test and the routing test.
+- `s8-scenarios.test.ps1`: 649 checks passed on pwsh 7 and on Windows PowerShell 5.1. Without the re-derived guard it fails "The work verb no longer runs work: re-derive S8-09-set-readers".
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+- `qualify-disposable-writer.test.ps1` (pwsh): 3731 checks passed. Amendment A keeps every `admin.rs` line it pins.
