@@ -2987,3 +2987,73 @@ fn item8_b_refusals_are_pending_in_their_own_category() {
         assert_eq!(reason.category, category, "{case}");
     }
 }
+
+/// P5's mode plumbing (decision 41 section 1): an invocation is at
+/// `work`'s call point (mode (b) only), with no retained capacity file,
+/// until d9-accept's assembler sets publication with the candidate's
+/// retained file. The compiled W1b parses, and its locators name the
+/// evidence objects the live readers read.
+#[test]
+fn p5_an_invocation_is_at_works_call_point_until_publication() {
+    use super::super::d9_readers::capacity::CallPoint;
+    let invocation = World::new().invocation(binding(|_| {}), |_, _| {}).unwrap();
+    assert_eq!(invocation.call_point(), CallPoint::Work);
+    assert_eq!(invocation.retained_capacity(), None);
+    let invocation = invocation.at_publication(artifact());
+    assert_eq!(invocation.call_point(), CallPoint::Publication);
+    assert_eq!(invocation.retained_capacity(), Some(&artifact()));
+    let policy = super::acceptor_policy().unwrap();
+    assert_eq!(
+        (
+            policy.locators.request_prefix.as_str(),
+            policy.locators.image_receipt.as_str(),
+        ),
+        ("requests/v1/", "receipts/v1/image.json")
+    );
+}
+
+/// P5 (decision 41 W2): G's evidence reader has `artifact()`'s checks at
+/// the caller's bound. A raw job log of 1 MiB + 1, `text/plain`, reads at
+/// the log's 64 MiB, which G's `artifact()` and a 1 MiB read refuse before
+/// any read. No read is above the log's bound, and at G's 1 MiB the reader
+/// is `artifact()`.
+#[test]
+fn p5_g_reads_evidence_within_the_callers_bound() {
+    const MIB: u64 = 1024 * 1024;
+    let live = Live::new();
+    let invocation = live.assemble().unwrap();
+    let log = vec![b'x'; MIB as usize + 1];
+    let reference = ArtifactRef {
+        media_type: "text/plain".into(),
+        ..retain(&live, &log)
+    };
+    assert_eq!(invocation.read_evidence(&reference, 64 * MIB).unwrap(), log);
+    const ADDRESS: &str = "reference is not a bounded content address";
+    const ABOVE: &str = "is read above the raw job log's bound";
+    for (what, read, expected) in [
+        ("G's artifact()", invocation.artifact(&reference), ADDRESS),
+        (
+            "a 1 MiB read",
+            invocation.read_evidence(&reference, MIB),
+            ADDRESS,
+        ),
+        (
+            "a read above the log's bound",
+            invocation.read_evidence(&reference, 64 * MIB + 1),
+            ABOVE,
+        ),
+    ] {
+        let error = refused(read);
+        assert_eq!(error.code, "qualification_missing", "{what}");
+        assert!(
+            error.message.contains(expected),
+            "{what}: {}",
+            error.message
+        );
+    }
+    let json = retain(&live, br#"{"retained":true}"#);
+    assert_eq!(
+        invocation.read_evidence(&json, MIB).unwrap(),
+        invocation.artifact(&json).unwrap()
+    );
+}
