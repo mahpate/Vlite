@@ -162,6 +162,31 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
 | Phase 2's ledger path | Outside the checkout, and not existing yet: phase 2 never replaces a ledger. | The operator. |
 | The evidence directory | The run's private folder (section 7). | The operator. |
 
+**Approved inputs** (the coordinator, on the user's behalf, 2026-12-05):
+- **`configurations.capacity`** is exactly this record: 408 ASCII bytes, no BOM and no newline, SHA-256
+  `91b7fc83d5ad2aee9971c7afeb4b8d6fc2a49cdcb812276f01666942c94e3103`. It carries the qualify suite's 0.5 vCPU values
+  under a profile ID that no fixture or product test uses. The campaign uses the same bytes, and the approval batch adds
+  this hash to W1b's `approved_records`.
+
+  ```
+  {"schema":"vlite.s8-capacity-record/1","measurement_profile_id":"vlite-s8-aca-0p5cpu.1","budget_bytes":1073741824,"overhead_bytes":4194304,"free_reserve_bytes":134217728,"largest_spool_bytes":83886080,"restore_envelope":{"max_database_bytes":67108864,"max_bundle_bytes":16777216,"max_replay_segment_bytes":8388608,"max_restored_bytes":100663296,"additional_peak_bytes":268435456,"additional_peak_inodes":64}}
+  ```
+
+  Checked offline at batch 72's line (`35377df5`), on both shells: `Read-VLiteS8CapacityRecord` admits it,
+  `Get-VLiteS8ProductTestProfileIds` doesn't list its ID, and `Measure-VLiteS8CapacityBudget` over
+  `Get-VLiteS8CapacityRows` binds S8-01 at 791,478,272 bytes, within the 1,073,741,824-byte budget; the two S8-03
+  refusal rows need 457,179,136.
+- **w0's body is 0.5 vCPU** (`templates.ps1`: `WriterCpu` 0.5, `WriterMemory` 1Gi), as the profile ID says.
+  `Assert-VLiteS8CapacityVolume` checks the budget plus the free reserve (1,207,959,552 bytes) and the restore peak plus
+  the free reserve (402,653,184 bytes) against the CPU's allotment, 2 GiB at 0.5 vCPU. At 0.25 vCPU the allotment is
+  1 GiB, and phase 2 stops after drv's capacity probe with `s8_capacity_refused: budget volume fit`, before any writer.
+- **W1a.** Landing batch 72 on HA is the coordinator's W1a approval (decision 35(g), D4). The rehearsal then carries
+  `producerPolicyApproval`: `path` is the candidate's `$script:VLiteS8ProducerPolicyPath`, `commit` is batch 72's HA SHA
+  (an ancestor of the go commit, the candidate), and `sha256` is those bytes' SHA-256. With it, the rehearsal runs to
+  the foundation's planned stop rather than the checkpoint's, so C3 and C4 run before the campaign; a rehearsal is still
+  never evidence. The precondition is that W1a regenerates byte-exact at the candidate (`s8-producer-policy.test.ps1`).
+  The campaign gets a fresh pin at the approval batch's HA SHA if that batch changes any file of the closure.
+
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
 - **The constants** (`s8-scenarios.ps1`): the active window W = 28800 s (protocol section 9's 8 h cap), the shortest

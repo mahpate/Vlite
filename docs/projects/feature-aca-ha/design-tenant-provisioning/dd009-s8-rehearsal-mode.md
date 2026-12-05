@@ -281,12 +281,34 @@ The qualify suite covers the rest at the command line: `-Mode Cleanup` over phas
 clean, a refusing and a pending collection); the live go's unit cases, its check, both phase-1 runners, and the
 dot-sourced Image case.
 
+## Pre-go findings: fixes and pins (batch 72)
+
+The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09df820b; lane 3, 8a84470a) and R2b's
+(plan 2b84a589, report df86af61), the change that fixes each, and the checks that fail without it. "QDW" is
+`qualify-disposable-writer.test.ps1`; quoted text is the assertion's message. The mutants are listed under
+[Executed checks](#executed-checks).
+
+| Finding | Fix | Pinned by |
+| --- | --- | --- |
+| L1-F1 (High): a dot-sourced Go seam, or a direct phase call, reaches Azure without the go | Each live sender and runner checks the real go on its first request, through `New-VLiteS8LiveGoCheck`: `Assert-VLiteS8LiveGo` reads the executing checkout (clean, its HEAD the candidate), then `Test-VLiteS8Go` for the named mode, this checkout and the real UTC clock. Nothing in it is injectable, a refusal is never kept, and a pass is not repeated. The senders and runners: the ARM sender (`-GoMode`; `-ReadDelete`, GET and DELETE only, for Postflight and Cleanup); the log and evidence senders; phase 1's image runner (the plain runner refuses az); and phase 2's run-actor probe. Phase 2 calls its defaults bare, so only the rehearsal, which binds `Rehearsal` and the candidate, gets a token. | QDW: "The live go (…) read more than it needed before refusing" (eight states); "The live go did not ask the go record for the checkout's HEAD, the mode, this checkout and the real UTC clock"; "The live check kept a refusal, or checked again after a pass"; "The plain runner ran az"; "Phase 1's runner ran az before its go …"; "Phase 1 without a runner did not take the go-checked image runner"; "Phase 2's default senders were not built for the mode and candidate given"; the coordinator's dot-sourced case, "Image with an admitting Go seam reached its live sender's token or a request"; "The live probe asked az before its go …". `s8-arm-transport`: "F1 a read-and-delete sender checked a go, or sent a request"; "F1 a sender whose go refused took its token or sent, or did not check again"; "F1 a passed go was checked again, or the sender did not send after it". `s8-log-channel`: "a refused go reached the token, or was kept as passed"; "a passed go was checked again". `s8-evidence-store`: "sender: a refused go reached the token or the network, or was kept as passed"; "sender: a passed go was checked again, or not before the first request". `s8-rehearsal`: "the senders are built for Rehearsal at the candidate"; "the bound probe asks the go for Rehearsal at the candidate, and no token"; "a rehearsal whose live sender refuses its go returns" |
+| L1-F3: `-Mode Image` doesn't check the wiring | Image runs the rehearsal's wiring and seam checks before its inputs, its go and any Azure call | QDW: "Image ran with the rehearsal unwired"; "Image took an unknown rehearsal seam"; "Wired Image refused otherwise" |
+| L1-F4: the evidence folder and every output path | Open: the caller side waits for S5's `Assert-VLiteS8EvidenceFolderAdmitted` | Open |
+| L1-F5: a result-write refusal | The stop is unplanned: no C4 collection and no probes, but export and cleanup still run. The command line succeeds only with both persisted hashes | `s8-rehearsal`: "an unwritable result is recorded"; "an unpersisted result makes the checkpoint stop unplanned, with no C4 or probe"; "the reasons say the result is not persisted"; "an unpersisted result makes the foundation stop unplanned"; "a planned, probed, cleaned and persisted rehearsal succeeds", and each failing condition of that success |
+| L1-F6: gate granularity | Gates before the quota read (`capacity`), drv's probe start (`probe`), w0's and gw's creates (`w0`, `gw`), and the seed's start after drv's grants' wait (`seed-start`). One gate per probe target is open: it waits for S3's `TargetGate` | QDW: "Phase 2 ran its gates otherwise"; "The <step> gate is not right before its step's first request"; "The seed gates are not either side of drv's grants' wait" |
+| L2-M1: `-Mode Cleanup` is absent | `-Mode Cleanup` runs `Invoke-VLiteS8CleanupCommand`, and through it only S3's `Invoke-VLiteS8Cleanup`, over phase 1's or phase 2's files by the manifest's schema | QDW: "CLI Cleanup refused otherwise"; "CLI Cleanup without a ledger"; "-Mode Cleanup (…) did not refuse first"; "-Mode Cleanup did not settle phase 1's ACR"; "-Mode Cleanup prints otherwise"; "-Mode Cleanup did not settle the run from the export it made" |
+| L2-M2: the C4 envelope | Lane 3's F1, below | — |
+| L2-M3: `Remove-VLiteS8Run` takes export assertions as truth | Cleanup gets only the exporter's result from the same invocation, or the newest complete export, which S3's core reads in full; no caller or operator passes export flags | QDW: "-Mode Cleanup took …" for a missing export, a digest only, a digest and counts with no export, a partial export, a substituted digest, a substituted manifest, and a failed exporter over a substituted export, each refused before any Azure call with the ledger unchanged; "A refused -Mode Cleanup wrote a local export in place of the required one". `s8-rehearsal`: the real exporter's export, which S3's `Test-VLiteS8ExportResult` admits |
+| Lane 2, lower: the export has no aggregate cap | Listed sizes totalling over 1 GiB refuse `total` before any download or write | `s8-evidence-export`: "the whole export is capped at 1 GiB, before any download or write" |
+| S3's cleanup Medium (be3f48c2) | S3's core; Plan lists cleanup's re-read of every ledgered resource | S3's suite; QDW: "A planned delete is not readback, DELETE, operation polls, reads until gone, absence, then its re-read"; "R2c: the rehearsal list is not C4's scans, then 50 probe and 6 export commands, then cleanup over the run and its re-read of every ledgered resource" |
+| R2b F1-F5, and F4's caller | Open: S3's probe fix, then the rehearsal's eligibility at the planned stop | Open |
+| L3-F1 (High): the C4 envelope | The adapter keeps `Test-VLiteS8C4`'s evaluation and iterates its findings; the stop is planned only for `CANDIDATE` with no finding; `REFUSED` and `INCOMPLETE` are recorded with their codes | QDW, with the real collector and evaluator: "F1: the clean checkpoint stop's collection is not CANDIDATE without a finding"; "F1: a job no plan admitted is not REFUSED for it alone"; "F1: a refused scan is not INCOMPLETE for it alone". `s8-rehearsal`: "a C4 finding is unplanned"; "the result and the finding codes are the reason"; "the record keeps the result and the codes" |
+| L3-F2: literal credential env | S7a's allowlist (`809ef8b1`): a body's env is exactly `templates.ps1`'s for its role | S7a's QDW block |
+| The writer witness's capacity file | S2's `55aeefd2`, in HA batch 71 | S2's drift guard and product tests |
+| W1b listing (coordinator ruling, 2026-12-05) | Run's start check calls `Assert-VLiteS8CapacityListed` | QDW: "Run did not check the W1b listing"; "A mode other than Run, or invalid inputs, checked the W1b listing"; "Run checked the W1b listing otherwise"; "Run's start check lost the W1b listing's refusal" |
+
 ## Not done
 
-- S3's cleanup and phase 1's postflight, with `-Mode Cleanup` (ruling 5), aren't on the line yet; see
-  [Wiring](#wiring).
-- `-Mode Image` doesn't check the wiring yet, so phase 1 could create what cleanup can't yet remove. It can't run
-  without a go record, and none exists; the check comes with S3's cleanup.
+- L1-F4's caller and R2b's F4 caller with per-target gates wait for S5's admission predicate and S3's probe fix (above).
 
 ## Residual trust
 
