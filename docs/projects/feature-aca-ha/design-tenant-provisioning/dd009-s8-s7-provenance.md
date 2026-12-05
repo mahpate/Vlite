@@ -5,7 +5,7 @@ job that W1b names, it builds and retains the `vlite.s8-s7-result/1` record (W2)
 (P3, `src/server/tenant_provisioning/d9_readers/s7.rs`, with P3b's log grammar and P3c's media types and event). It
 returns the record's reference with the `S7Evidence` (kind `s7`) or `Prerequisite` (a capability kind) that points at
 it. It reaches GitHub only through T2's capture ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) and the
-store only through the publishers it is given. B-EVID wires both; nothing here dispatches CI or calls Azure.
+store only through the publishers it is given. B-D9 wires both; nothing here dispatches CI or calls Azure.
 
 ## Contract
 
@@ -77,6 +77,6 @@ Pwsh 7.6 and Windows PowerShell 5.1, on HA batch 57 with the colour fix and the 
 
 ## Not in it
 
-- **Wiring (B-EVID):** the run actor's GitHub sender and the store's publishers, route retention, and the candidate
-  record that carries the result.
+- **Wiring (B-D9):** the run actor's GitHub sender and the store's publishers, and the candidate record that carries
+  the result. The three prerequisites come from W3's producer ([`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md)).
 - **P5's 64 MiB log read** in the product, on S5's checklist.

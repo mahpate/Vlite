@@ -71,9 +71,9 @@ pub(in crate::server::tenant_provisioning) fn acceptance_provenance(
 /// W5's revocation marker for `binding`'s acceptance, in the evidence store
 /// rooted at `evidence_prefix`: `{evidence_prefix}control/v1/revoked/{h}.json`,
 /// where `{h}` is the 64-hex stem of G's acceptance key. The prefix is
-/// empty, the container's root as in the S8 harness's per-run evidence
-/// target (`dd009-d9-v1-values.md` F.5), or ends with `/`, as P1's
-/// `controls::check_prefix` requires.
+/// empty (the container's root) or ends with `/`, as P1's
+/// `controls::check_prefix` requires. The S8 harness's per-run evidence
+/// target uses `s8/` (`dd009-d9-v1-values.md` F.5, as its erratum amends it).
 pub(in crate::server::tenant_provisioning) fn revocation_marker(
     evidence_prefix: &str,
     binding: &CampaignBinding,
