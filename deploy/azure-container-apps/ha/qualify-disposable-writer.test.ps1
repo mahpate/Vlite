@@ -880,17 +880,17 @@ try {
     # also from runActor (decision 36 item 6).
     $plan = New-VLiteS8Plan $manifest $scratch
     Assert ((ConvertTo-VLiteS8Canonical $plan) -ceq (ConvertTo-VLiteS8Canonical (New-VLiteS8Plan $manifest $scratch))) 'Plan not deterministic'
-    # Twenty-six resources: decision 35(h)'s evidence container s8-evidence is the fourth container, the
-    # seed and binding driver steps (decision 35(h) ruling 3) each own a job after the driver job, and
+    # Twenty-nine resources: decision 35(h)'s evidence container s8-evidence is the fourth container, the
+    # seed, binding and control driver steps (decision 35(h) ruling 3; N5) each own a job after the driver job, and
     # decision 41's request steps own one pre-created job per (step, n) after those, in table order.
     $expectedResources = @($registryId) + @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) + @($accountId) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) +
         @(foreach ($role in 'w0', 'gw') { $appId[$role] }) + @($jobId) +
-        @(foreach ($step in 'seed', 'binding') { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$step" }) +
+        @(foreach ($step in 'seed', 'binding', 'control') { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$step" }) +
         @(foreach ($slot in 'd9-0', 'd9-1', 'xfer-0', 'xfer-1', 'xfer-2', 'work-0', 'work-1', 'work-2', 'stage-0', 'stage-1', 'stage-2', 'suffix-0', 'suffix-1', 'suffix-2') {
             "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$slot" })
     Assert ((@($plan.resources | ForEach-Object { $_.id }) -join "`n") -ceq ($expectedResources -join "`n")) 'Plan resources are not the fixed run set in creation order'
-    Assert ($plan.resources.Count -eq 28) 'The plan does not have its 28 resources'
+    Assert ($plan.resources.Count -eq 29) 'The plan does not have its 29 resources'
     $evidenceEntry = @($plan.resources | Where-Object { $_.id -ceq $containerIds['s8-evidence'] })
     Assert ($evidenceEntry.Count -eq 1 -and $evidenceEntry[0].type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers' -and
         $evidenceEntry[0].name -ceq "vhas8$runId/default/s8-evidence" -and $evidenceEntry[0].parentId -ceq "$accountId/blobServices/default" -and
@@ -3282,19 +3282,22 @@ try {
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
     $e3SeedJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-seed"
     $e3BindingJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-binding"
-    $e3Apps = @($appId.w0, $appId.gw, $jobId, $e3SeedJob, $e3BindingJob)
+    $e3ControlJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-control"
+    $e3StepJobs = @($e3SeedJob, $e3BindingJob, $e3ControlJob)
+    $e3Apps = @($appId.w0, $appId.gw, $jobId) + $e3StepJobs
     # Decision 41: then one pre-created job per planned (step, n) of the request steps, in the table's order.
     $hwSlots = @(foreach ($pair in @(@('d9', 2), @('xfer', 3), @('work', 3), @('stage', 3), @('suffix', 3))) { for ($n = 0; $n -lt $pair[1]; $n++) { "$($pair[0])-$n" } })
     $hwRequestJobs = @(foreach ($slot in $hwSlots) { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$slot" })
     $e3Planned = Get-VLiteS8RunLedgerOrder $e3Two.plan
     Assert ((@($e3Two.ledger | ForEach-Object { $_.resourceId }) -join "`n") -ceq (@($e3Planned | ForEach-Object { $_.id }) -join "`n") -and
-        (@($e3Two.ledger | Select-Object -Last 19 | ForEach-Object { $_.resourceId }) -join ',') -ceq (@($e3Apps) + @($hwRequestJobs) -join ',')) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, the seed and binding step jobs, then the 14 request steps'' jobs)'
-    Assert (@($e3Two.ledger | Where-Object { $_.resourceId -cnotin @($e3SeedJob, $e3BindingJob) -and $_.result -cne 'Confirmed' }).Count -eq 0 -and
-        @($e3Two.ledger | Where-Object { $_.resourceId -cin @($e3SeedJob, $e3BindingJob) -and ($_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' -or $_.executionStatus -cne 'Succeeded') }).Count -eq 0 -and
+        (@($e3Two.ledger | Select-Object -Last 20 | ForEach-Object { $_.resourceId }) -join ',') -ceq (@($e3Apps) + @($hwRequestJobs) -join ',') -and
+        $e3Two.ledger.Count -eq 41) 'Phase 2 ledgered another order than the planned one (import, D2 creates, w0, gw, drv, the seed, binding and control step jobs, then the 14 request steps'' jobs: 41 operations)'
+    Assert (@($e3Two.ledger | Where-Object { $_.resourceId -cnotin $e3StepJobs -and $_.result -cne 'Confirmed' }).Count -eq 0 -and
+        @($e3Two.ledger | Where-Object { $_.resourceId -cin $e3StepJobs -and ($_.result -cne 'Absent' -or $_.cleanupState -cne 'Confirmed' -or $_.executionStatus -cne 'Succeeded') }).Count -eq 0 -and
         (@($e3Two.secrets.apps.Keys) -join ',') -ceq 'w0,gw,drv') "Phase 2 left an operation unconfirmed, a step job not deleted after its Succeeded execution, or injected other roles' secrets: $(ConvertTo-VLiteS8Canonical $e3Two.secrets)"
     # Decision 41: phase 2 created every request step's job before the checkpoint, matched, and started none of them.
     Assert ((ConvertTo-VLiteS8Canonical @($e3Two.requestJobs | ForEach-Object { "$($_.step)-$($_.n) $($_.job)" })) -ceq
-        (ConvertTo-VLiteS8Canonical @(for ($i = 0; $i -lt 12; $i++) { "$($hwSlots[$i]) $($hwRequestJobs[$i])" })) -and
+        (ConvertTo-VLiteS8Canonical @(for ($i = 0; $i -lt 14; $i++) { "$($hwSlots[$i]) $($hwRequestJobs[$i])" })) -and
         @($e3Two.ledger | Where-Object { $_.resourceId -cin $hwRequestJobs -and ($_.result -cne 'Confirmed' -or $_.cleanupState -cne 'NotStarted' -or
             $_.jobCreate.outcome -cne 'Succeeded' -or $_.jobCreate.matched -ne $true -or $null -ne $_.executionStatus -or $_.Contains('request') -or
             $null -ne $_.stepValues -or $_.operationId -cne "create-job-drv-$($_.resourceId.Substring($_.resourceId.LastIndexOf('-drv-') + 5))") }).Count -eq 0) "Phase 2 did not create the request steps' jobs once each, matched and unstarted: $(ConvertTo-VLiteS8Canonical $e3Two.requestJobs)"
@@ -3381,6 +3384,20 @@ try {
     Assert ($e3Two.product.scope.tenant_id -ceq $hwTenant -and $e3Two.product.scope.scope_id -ceq $manifest.identity.scopeId -and $e3Two.product.archive.account -ceq $hwAccount -and
         $utf8.GetString($e3Two.product.seed_authorization.bytes) -ceq '{"fixture":"no-readers-authorization"}' -and
         $utf8.GetString($e3Two.product.seed_receipt.bytes) -ceq '{"fixture":"seed-receipt"}') "The binding's lines were not parsed as C4's product half: $(ConvertTo-VLiteS8Canonical $e3Two.product.scope)"
+    # N5 (rulings (a) to (c)): the control step ran control-state publish over the same control object, with drv's EmptyDir
+    # as its admin directory and no --directory-file, after the binding's read and before any request step's job. Its
+    # execution Succeeded, its job was deleted, and its output was never queried.
+    $hwControlPut = @($e3Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$e3ControlJob[?]*" })
+    $hwControlAt = @(for ($index = 0; $index -lt $e3Arm.Requests.Count; $index++) { if ($e3Arm.Requests[$index].path -clike "$e3ControlJob[?/]*") { $index } })
+    $hwControlDelete = @($hwControlAt | Where-Object { $e3Arm.Requests[$_].method -ceq 'DELETE' })
+    $hwRequestFirst = @(for ($index = 0; $index -lt $e3Arm.Requests.Count; $index++) { if ($e3Arm.Requests[$index].method -ceq 'PUT' -and $e3Arm.Requests[$index].path -clike "$($hwRequestJobs[0])[?]*") { $index } })
+    Assert ($e3Two.control.status -ceq 'Succeeded' -and $e3Two.control.job -ceq $e3ControlJob -and -not $e3Two.control.Contains('output') -and
+        (ConvertTo-VLiteS8Canonical $e3Two.control.values) -ceq (ConvertTo-VLiteS8Canonical ([ordered]@{ object = $hwControlObject })) -and $hwControlPut.Count -eq 1 -and
+        (@((ConvertFrom-VLiteS8Json $hwControlPut[0].body).properties.template.containers[0].args) -join ' ') -ceq
+            "control-state publish --target-file /run/vlite/control-target.json --object $hwControlObject --admin-dir /data" -and
+        $hwControlDelete.Count -eq 1 -and $hwControlAt[0] -gt $hwBindingDelete[0] -and $e3World.State.LogAt[1] -le $hwControlAt[0] -and
+        $hwRequestFirst.Count -eq 1 -and $hwRequestFirst[0] -gt $hwControlDelete[0] -and
+        @($e3World.State.LogUrls | Where-Object { $_.Contains("vha-s8-$runId-drv-control") }).Count -eq 0) "N5: the control step did not run control-state publish over the control object from /data, between the binding's read and the request steps' jobs, or its output was read: $(ConvertTo-VLiteS8Canonical $e3Two.control)"
     # h-wiring step 7, the checkpoint. D6: phase 2's last ARM requests are one fresh exact GET of each identity, whose
     # bytes name the principal and client IDs its create ledgered; each is retained create-only right after its GET, as
     # that identity's incarnation.
@@ -3515,9 +3532,14 @@ try {
     Assert ($hwXfer.n -eq 1 -and $hwXfer.status -ceq 'Succeeded' -and (Get-HwPosts 'xfer-0') -eq 1 -and (Get-HwPosts 'xfer-1') -eq 1 -and
         (Get-HwRecord 'xfer-0').executionStatus -ceq 'Dispatched' -and $null -ne $e3World.State.Blobs[$hwUrl + 'requests/v1/xfer/1.json'] -and
         ($hwReads -join ',') -ceq 'd9-0,xfer-1') 'HW4-03: the retry did not take the step''s next n, or replayed the Unknown start'
+    # The pools ruling: a step's pool is its planned uses plus one spare, so after the Unknown start took the spare,
+    # ruling 3's second transfer still runs, at the step's last n.
+    $hwXfer2 = Invoke-HwRequest 'xfer'
+    Assert ($hwXfer2.n -eq 2 -and $hwXfer2.status -ceq 'Succeeded' -and (Get-HwPosts 'xfer-2') -eq 1 -and (Get-HwRecord 'xfer-0').executionStatus -ceq 'Dispatched' -and
+        ($hwReads -join ',') -ceq 'd9-0,xfer-1,xfer-2') 'The pools ruling: ruling 3''s second transfer did not take the xfer step''s last n'
     $hwArmAt = $e3Arm.Requests.Count
     $hwEvidenceAt = $e3World.State.Evidence.Count
-    Refuses { Invoke-HwRequest 'xfer' } '(?-i)\Arequest step ''xfer'' has no unstarted job left in its pool of 2; the run stops\z'
+    Refuses { Invoke-HwRequest 'xfer' } '(?-i)\Arequest step ''xfer'' has no unstarted job left in its pool of 3; the run stops\z'
     Assert ($e3Arm.Requests.Count -eq $hwArmAt -and $e3World.State.Evidence.Count -eq $hwEvidenceAt) 'HW4-03: an exhausted pool sent a request'
     # HW4-04: after the start, the job's readback must still mount drv's four files at /run/vlite as admitted: a file
     # dropped from the secret volume, or the volume mounted elsewhere, stops the step before its output is read.
@@ -3538,15 +3560,17 @@ try {
         Refuses { Invoke-HwRequest 'work' } ('(?-i)\Adriver step job vha-s8-' + $runId + '-drv-' + $case[0] + ': its readback after its start differs from the admitted body at ' + $case[1] +
             '; the run stops before its output is read, and the job is left for cleanup\z')
         & $hwUndo.action
-        Assert ((Get-HwPosts $case[0]) -eq 1 -and (Get-HwRecord $case[0]).executionStatus -ceq 'Running' -and ($hwReads -join ',') -ceq 'd9-0,xfer-1') "HW4-04: $($case[0])'s changed mount did not stop the step before its output"
+        Assert ((Get-HwPosts $case[0]) -eq 1 -and (Get-HwRecord $case[0]).executionStatus -ceq 'Running' -and ($hwReads -join ',') -ceq 'd9-0,xfer-1,xfer-2') "HW4-04: $($case[0])'s changed mount did not stop the step before its output"
     }
-    Refuses { Invoke-HwRequest 'work' } '(?-i)\Arequest step ''work'' has no unstarted job left in its pool of 2; the run stops\z'
+    $hwWork = Invoke-HwRequest 'work'
+    Assert ($hwWork.n -eq 2 -and $hwWork.status -ceq 'Succeeded' -and (Get-HwPosts 'work-2') -eq 1 -and ($hwReads -join ',') -ceq 'd9-0,xfer-1,xfer-2,work-2') 'The work step did not run in its last pre-created job'
+    Refuses { Invoke-HwRequest 'work' } '(?-i)\Arequest step ''work'' has no unstarted job left in its pool of 3; the run stops\z'
     # A Failed execution is a result, not a stop: its output is read (a refusal row expects one).
     $e3Arm.Hooks.Add(@{ method = 'POST'; path = "$(Get-HwJob 'stage-0')/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } })
     $hwStage = Invoke-HwRequest 'stage'
     $e3Arm.ExecutionOutcome = 'Succeeded'
     Assert ($hwStage.n -eq 0 -and $hwStage.status -ceq 'Failed' -and $hwStage.output -ceq 'output' -and (Get-HwRecord 'stage-0').executionStatus -ceq 'Failed' -and
-        ($hwReads -join ',') -ceq 'd9-0,xfer-1,stage-0') 'A Failed request step was not a result whose output is read'
+        ($hwReads -join ',') -ceq 'd9-0,xfer-1,xfer-2,work-2,stage-0') 'A Failed request step was not a result whose output is read'
     # HW4-06: the transport starts a request step's job only once its request is ledgered at its own locator; a flushed
     # start without one, or naming another (step, n)'s locator, refuses before any request.
     $hwStage1 = Get-HwRecord 'stage-1'
@@ -3652,7 +3676,7 @@ try {
     $hwWorkloads = Get-VLiteS8C4ExpectedWorkloads $e3Two.plan
     Assert ((ConvertTo-VLiteS8Canonical @($hwWorkloads.jobs)) -ceq (ConvertTo-VLiteS8Canonical (@($jobId) + $hwRequestJobs)) -and
         (ConvertTo-VLiteS8Canonical $hwWorkloads.apps) -ceq (ConvertTo-VLiteS8Canonical ([ordered]@{ w0 = $appId.w0; gw = $appId.gw })) -and
-        (ConvertTo-VLiteS8Canonical @($hwWorkloads.templates.Keys)) -ceq (ConvertTo-VLiteS8Canonical (@($appId.w0, $appId.gw, $jobId) + $hwRequestJobs))) "HW4-10: the foundation's Expected workloads are not w0, gw, drv's job and the 12 pre-created jobs: $(ConvertTo-VLiteS8Canonical @($hwWorkloads.jobs))"
+        (ConvertTo-VLiteS8Canonical @($hwWorkloads.templates.Keys)) -ceq (ConvertTo-VLiteS8Canonical (@($appId.w0, $appId.gw, $jobId) + $hwRequestJobs))) "HW4-10: the foundation's Expected workloads are not w0, gw, drv's job and the 14 pre-created jobs: $(ConvertTo-VLiteS8Canonical @($hwWorkloads.jobs))"
     $hwObserved = @{ scans = @(); data = @{ account = @(); containers = @(); eligibility = @(); 'local-users' = @()
             apps = @(foreach ($id in @($appId.w0, $appId.gw)) { Get-VLiteS8FakeArmDocument $e3Arm.Items[$id] $null })
             jobs = @(foreach ($id in @($jobId) + $hwRequestJobs) { Get-VLiteS8FakeArmDocument $e3Arm.Items[$id] $null }) } }
@@ -3709,7 +3733,8 @@ try {
     $e3TwoRequests = @(for ($i = $e3OneRequests.Count; $i -lt $e3Arm.Requests.Count; $i++) { if ($i -lt $hwRequestFrom -or $i -ge $hwRequestTo) { $e3Arm.Requests[$i] } })
     # A step's execution exists only at run time: the command list's <execution> is that step's. The request steps'
     # commands run after the checkpoint, by their caller, never by phase 2.
-    $hwExecution = @{ "vha-s8-$runId-drv-seed" = $e3Two.seed.execution; "vha-s8-$runId-drv-binding" = $e3Two.binding.execution }
+    $hwExecution = @{ "vha-s8-$runId-drv-seed" = $e3Two.seed.execution; "vha-s8-$runId-drv-binding" = $e3Two.binding.execution
+        "vha-s8-$runId-drv-control" = $e3Two.control.execution }
     $hwFilled = @($e3TwoCommands | Where-Object { $_.phase -cne 'request' } | ForEach-Object {
         $filled = @{ method = $_.method; path = $_.path; purpose = $_.purpose; retry = $_.retry }
         if ($_.Contains('url')) { $filled.url = $_.url }
@@ -3753,26 +3778,31 @@ try {
         @($e3TwoCommands | Where-Object { $_.purpose -ceq 'evidence-token' }).Count -eq 1) 'The command list does not say when the readiness probe, the drv grants'' floor or the binding read ends'
     # And it lists them where they run: the storage token and the readiness GET right after the apps' creates, then the
     # five publishes, then the seed; the binding's query and its two publishes after the binding job's delete; then the
-    # 14 request steps' job creates (decision 41), the checkpoint's 21 commands (each identity's GET and its
-    # incarnation's publish, then the seed's three objects, the ledger and both plans), each request step's commands,
-    # then cleanup. A rehearsal has no foundation commands.
+    # control step's 37 commands (N5: its job's create with its two retries, the start and the reads of its execution, then
+    # its job's delete), the 14 request steps' job creates (decision 41), the checkpoint's 21 commands
+    # (each identity's GET and its incarnation's publish, then the seed's three objects, the ledger and both plans), each
+    # request step's 9 commands, then cleanup. A rehearsal has no foundation commands.
     $hwAt = { param($Command) [array]::IndexOf($e3TwoCommands, $Command) }
     $hwBindingQueryAt = & $hwAt $hwLogPlanned[1]
     $hwCheckpointPlanned = @($e3TwoCommands | Where-Object { $_.step -ceq 'checkpoint' })
+    $hwControlPlanned = Get-VLiteS8DriverStepCommands $e3Two.plan 'control'
     $hwRequestEntries = @(foreach ($id in $hwRequestJobs) { Get-VLiteS8OwnedEntry $e3Two.plan $id })
     $hwRequestCreates = @(foreach ($entry in $hwRequestEntries) { $created = Get-VLiteS8CreateCommands 'run' $e3Two.plan $entry; $created })
     $hwRequestPlanned = @(foreach ($entry in $hwRequestEntries) { $planned = Get-VLiteS8RequestStepCommands $e3Two.plan $entry; $planned })
-    $hwCheckpointAt = $hwBindingQueryAt + 5 + $hwRequestCreates.Count
+    $hwCreatesAt = $hwBindingQueryAt + 5 + $hwControlPlanned.Count
+    $hwCheckpointAt = $hwCreatesAt + $hwRequestCreates.Count
     $hwStepsAt = $hwCheckpointAt + 21
     Assert ((& $hwAt $hwSeedPlanned[0]) - (& $hwAt $hwReadyPlanned[0]) -eq 16 -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 1].purpose -ceq 'evidence-token' -and
         $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].path -clike "$jobId[?]*" -and $e3TwoCommands[(& $hwAt $hwReadyPlanned[0]) - 2].purpose -ceq 'readback' -and
         $e3TwoCommands[$hwBindingQueryAt - 1].path -clike "$e3BindingJob[?]*" -and $e3TwoCommands[$hwBindingQueryAt - 1].purpose -ceq 'absence' -and
-        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwCheckpointPlanned.Count -eq 21 -and $hwRequestPlanned.Count -eq 126 -and
+        $e3TwoCommands[$hwBindingQueryAt + 4].purpose -ceq 'readback' -and $hwControlPlanned.Count -eq 37 -and $hwCheckpointPlanned.Count -eq 21 -and $hwRequestPlanned.Count -eq 126 -and
         @($e3TwoCommands | Where-Object { $_.step -ceq 'foundation' }).Count -eq 0 -and
-        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[($hwBindingQueryAt + 5)..($hwCheckpointAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestCreates) -and
+        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[($hwBindingQueryAt + 5)..($hwCreatesAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwControlPlanned) -and
+        @($hwControlPlanned | Where-Object { $_.Contains('path') -and $_.path -cnotlike "$e3ControlJob[?/]*" -and $_.path -cnotlike '/subscriptions/*/<validated-operation-path-and-query>' }).Count -eq 0 -and
+        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[$hwCreatesAt..($hwCheckpointAt - 1)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestCreates) -and
         (& $hwAt $hwCheckpointPlanned[0]) -eq $hwCheckpointAt -and (& $hwAt $hwCheckpointPlanned[-1]) -eq $hwStepsAt - 1 -and
-        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[$hwStepsAt..($hwStepsAt + 107)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestPlanned) -and
-        @($e3TwoCommands | Where-Object { $_.phase -ceq 'request' }).Count -eq 108 -and $e3TwoCommands[$hwStepsAt + 108].phase -ceq 'cleanup') 'The command list does not place the evidence commands after the apps and before the seed, the binding''s read after its job, the request steps'' job creates before the checkpoint, or their requests and starts after it, before cleanup'
+        (ConvertTo-VLiteS8Canonical @($e3TwoCommands[$hwStepsAt..($hwStepsAt + 125)])) -ceq (ConvertTo-VLiteS8Canonical $hwRequestPlanned) -and
+        @($e3TwoCommands | Where-Object { $_.phase -ceq 'request' }).Count -eq 126 -and $e3TwoCommands[$hwStepsAt + 126].phase -ceq 'cleanup') 'The command list does not place the evidence commands after the apps and before the seed, the binding''s read after its job, the control step''s commands after that read, the request steps'' job creates before the checkpoint, or their requests and starts after it, before cleanup'
     # Each request step's commands: its request's create-only PUT at its fixed locator and its readback, then its job's
     # one start with no body and the reads that check its execution and its job.
     $hwD9Slot = Get-HwJob 'd9-0'
@@ -3791,14 +3821,15 @@ try {
     # The steps deleted their own jobs; then cleanup deletes dependents before parents and, within a rank, in ledger
     # order, on both editions: the request steps' jobs after drv's, before the apps.
     $e3Deletes = @($e3TwoRequests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) })
-    $e3DeleteOrder = @($e3SeedJob, $e3BindingJob) + @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId) + $hwRequestJobs + @($appId.w0, $appId.gw) +
+    $e3DeleteOrder = $e3StepJobs + @($e3Two.plan.grants | ForEach-Object { $_.id }) + @($jobId) + $hwRequestJobs + @($appId.w0, $appId.gw) +
         @(foreach ($role in 'w0', 'gw', 'drv') { $identityId[$role] }) +
         @(foreach ($container in 's8-data', 's8-authority', 's8-control', 's8-evidence') { $containerIds[$container] }) + @($registryId, $accountId)
     Assert (($e3Deletes -join "`n") -ceq ($e3DeleteOrder -join "`n")) "The steps did not delete their jobs, or cleanup deleted in another order than (rank, ledger sequence):`n$($e3Deletes -join "`n")"
     Assert ((@($e3TwoCommands | Where-Object { $_.method -cin @('PUT', 'POST') -and $_.path -clike "*/jobs/vha-s8-$runId-drv-*" -and -not $_.retry } |
                 ForEach-Object { "$($_.method) $($_.path.Substring(0, $_.path.IndexOf('?')))" }) -join "`n") -ceq
-        (@("PUT $e3SeedJob", "POST $e3SeedJob/start", "PUT $e3BindingJob", "POST $e3BindingJob/start") + @($hwRequestJobs | ForEach-Object { "PUT $_" }) +
-            @($hwRequestJobs | ForEach-Object { "POST $_/start" }) -join "`n")) 'Phase 2 creates or starts another step job than the seed''s and the binding''s, once each, or the request steps'' jobs are not each created before the checkpoint and started once after it'
+        (@("PUT $e3SeedJob", "POST $e3SeedJob/start", "PUT $e3BindingJob", "POST $e3BindingJob/start", "PUT $e3ControlJob", "POST $e3ControlJob/start") +
+            @($hwRequestJobs | ForEach-Object { "PUT $_" }) +
+            @($hwRequestJobs | ForEach-Object { "POST $_/start" }) -join "`n")) 'Phase 2 creates or starts another step job than the seed''s, the binding''s and the control step''s, once each, or the request steps'' jobs are not each created before the checkpoint and started once after it'
     $e3GrantPath = "$($e3Two.plan.grants[0].id)?api-version=2022-04-01"
     $e3GrantOp = Get-VLiteS8OperationId $e3Two.plan.grants[0]
     Assert ((@($e3TwoCommands | Where-Object { $_.phase -ceq 'cleanup' -and $_.step -ceq $e3GrantOp } | ForEach-Object { "$($_.method) $($_.path) $($_.purpose)" }) -join "`n") -ceq
@@ -3813,7 +3844,8 @@ try {
     # Each planned body is the ledger's: hash and operation, an identity grant's principal from its
     # identity's readback, the run actor's grant's principal and type as the plan's runActor names
     # them (decision 36 item 6), an app's secret names (the values exist only in its PUT). A step
-    # job's body has run-time values, so it is named by their names; the ledger holds the values.
+    # job's body has run-time values, so it is named by their names (the seed's, the binding's and, N5, the control
+    # step's object alone); the ledger holds the values.
     foreach ($command in @($e3TwoCommands | Where-Object { $_.method -ceq 'PUT' -and -not $_.retry -and -not $_.Contains('url') })) {
         $id = $command.path.Substring(0, $command.path.IndexOf('?'))
         $op = @($e3Two.ledger | Where-Object { $_.resourceId -ceq $id })[0]
@@ -3833,7 +3865,7 @@ try {
             $hwNames = [string[]]@($op.stepValues.Keys)
             [Array]::Sort($hwNames, [StringComparer]::Ordinal)
             Assert ($null -eq $command.body.sha256 -and (@($command.body.values) -join ',') -ceq ($hwNames -join ',') -and
-                ($hwNames -join ',') -cin @('installation,scope,seed,tenant', 'object,tenant') -and $op.desiredBodySha256 -cmatch '\A[0-9a-f]{64}\z') "The planned step job $id is not named by its run-time values' names"
+                ($hwNames -join ',') -cin @('installation,scope,seed,tenant', 'object,tenant', 'object') -and $op.desiredBodySha256 -cmatch '\A[0-9a-f]{64}\z') "The planned step job $id is not named by its run-time values' names"
         } else {
             Assert ($command.body.sha256 -ceq $op.desiredBodySha256) "The planned body hash of $id is not the ledger's"
         }
@@ -4081,10 +4113,22 @@ try {
     $hwStop = Invoke-HwStop 'a failed binding' { param($Arm, $World)
         $Arm.Hooks.Add(@{ method = 'POST'; path = "$e3BindingJob/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } }) } $script:VLiteS8BindingStop
     Assert ($hwStop.Result.seed.status -ceq 'Succeeded' -and $hwStop.Result.binding.status -ceq 'Failed' -and $null -eq $hwStop.Result.binding.output -and
-        $hwStop.World.State.LogUrls.Count -eq 1 -and -not $hwStop.Result.Contains('product')) 'A failed binding did not stop phase 2, or its output was read'
+        $hwStop.World.State.LogUrls.Count -eq 1 -and -not $hwStop.Result.Contains('product') -and -not $hwStop.Result.Contains('control') -and
+        @($hwStop.Stopped | Where-Object { $_.path -clike "$e3ControlJob[?/]*" }).Count -eq 0) 'A failed binding did not stop phase 2 before the control step, or its output was read'
     $hwStop = Invoke-HwStop 'a binding whose lines never appear' { param($Arm, $World) $World.State.BindingLines = @() } $script:VLiteS8BindingPending
     Assert ($hwStop.Result.binding.status -ceq 'Succeeded' -and $hwStop.Result.binding.output.status -ceq 'Pending' -and $hwStop.Result.binding.output.lines.Count -eq 0 -and
         $hwStop.World.State.LogUrls.Count -eq 61 -and -not $hwStop.Result.Contains('product')) 'Lines that never appear did not stop phase 2 as Pending after the read''s bound'
+    # N5: a control step whose execution does not end Succeeded (control-state publish created no generation 1) stops the
+    # run after the step deleted its job, before any request step's job; its output is never read.
+    $hwStop = Invoke-HwStop 'a failed control step' { param($Arm, $World)
+        $Arm.Hooks.Add(@{ method = 'POST'; path = "$e3ControlJob/start?*"; times = 1; action = { param($A) $A.ExecutionOutcome = 'Failed' } }) } $script:VLiteS8ControlStop
+    $hwControlRecord = @($hwStop.Result.ledger | Where-Object { $_.resourceId -ceq $e3ControlJob })
+    Assert ($hwStop.Result.binding.status -ceq 'Succeeded' -and $hwStop.Result.Contains('product') -and $hwStop.Result.control.status -ceq 'Failed' -and
+        -not $hwStop.Result.control.Contains('output') -and -not $hwStop.Result.Contains('requestJobs') -and
+        $hwControlRecord.Count -eq 1 -and $hwControlRecord[0].result -ceq 'Absent' -and $hwControlRecord[0].executionStatus -ceq 'Failed' -and
+        @($hwStop.Stopped | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-*-[0-9][?]*" }).Count -eq 0 -and
+        $hwStop.World.State.LogUrls.Count -eq 2) 'A failed control step did not stop phase 2 after its job''s delete and before the request steps'' jobs, or its output was read'
+    Assert ($script:VLiteS8ControlStop -ceq 'the control step''s execution did not end Succeeded: control-state publish did not create generation 1 of the run''s control state, and its output is never read (N5); phase 2 stops before the checkpoint') 'The control step''s stop changed'
     # h-wiring D6: an identity whose fresh readback names another principal or client ID, or that cannot be read, stops
     # phase 2 at the checkpoint with the pinned message, after the identities before it were retained; nothing after it
     # is retained. The fault is set when the binding job is deleted, so only the checkpoint's GET sees it, and the
@@ -4314,18 +4358,21 @@ try {
     })
     Assert (@($hwModules | Where-Object { $_.Name -ceq 'qualify-disposable-writer.ps1' }).Count -eq 1 -and $hwStaging.Count -eq 0) "D3: an HA module reads the seed's staging receipt: $($hwStaging -join ', ')"
 
-    # Decision 35(h) ruling 3 (coordinator, 2026-12-04): the production catalog binds the two drv steps that exist
-    # today, seed-publish and S5's campaign-binding (2e6cbfee, HA batch 46). Their run-time values are the run
-    # identity's installationId, scopeId and tenantId, the derived seed ID and the control object.
+    # Decision 35(h) ruling 3 (coordinator, 2026-12-04): the production catalog binds two drv steps that exist today,
+    # seed-publish and S5's campaign-binding (2e6cbfee, HA batch 46), and N5 (coordinator rulings (a) to (c), 2026-12-05)
+    # adds control-state publish after them. Their run-time values are the run identity's installationId, scopeId and
+    # tenantId, the derived seed ID and the control object.
     $productionSteps = @(
         ("seed|vha-s8-$runId-drv-seed|authority seed-publish --target-file /run/vlite/archive-target.json --installation-id <installation> " +
             '--scope-id <scope> --archive-policy-file /run/vlite/archive-policy.json --staging-dir /data --seed-id <seed> --dimensions 8 ' +
             '--tenant-id <tenant> --approve-no-readers absent-v1|{"installation":"installation","scope":"scope","seed":"seed","tenant":"tenant"}'),
         ("binding|vha-s8-$runId-drv-binding|tenant-deployment campaign-binding --tenant <tenant> --authority-target-file " +
-            '/run/vlite/archive-target.json --target-file /run/vlite/control-target.json --object <object> --admin-dir /admin|{"object":"object","tenant":"tenant"}'))
+            '/run/vlite/archive-target.json --target-file /run/vlite/control-target.json --object <object> --admin-dir /admin|{"object":"object","tenant":"tenant"}'),
+        ("control|vha-s8-$runId-drv-control|control-state publish --target-file /run/vlite/control-target.json --object <object> " +
+            '--admin-dir /data|{"object":"object"}'))
     $admittedSteps = @($d2Plan.driverSteps | ForEach-Object { "$($_.step)|$($_.job)|$(@($_.args) -join ' ')|$(ConvertTo-VLiteS8Canonical $_.values)" })
-    Assert (($admittedSteps -join "`n") -ceq ($productionSteps -join "`n")) "The production catalog is not the seed and binding steps:`n$($admittedSteps -join "`n")"
-    Assert ("vha-s8-$runId-drv-binding".Length -eq 31 -and $script:VLiteS8SeedDimensions -ceq '8') 'The binding job name is not 31 characters, or the seed does not pin 8 dimensions'
+    Assert (($admittedSteps -join "`n") -ceq ($productionSteps -join "`n")) "The production catalog is not the seed, binding and control steps:`n$($admittedSteps -join "`n")"
+    Assert ("vha-s8-$runId-drv-binding".Length -eq 31 -and "vha-s8-$runId-drv-control".Length -eq 31 -and $script:VLiteS8SeedDimensions -ceq '8') 'The binding and control job names are not 31 characters, or the seed does not pin 8 dimensions'
     # Decision 41 (W6): every drv step after the checkpoint runs in a job pre-created for one planned (step, n). The table
     # is ONE place, the frozen section 1.8 addendum's (dd009-d9-v1-values.md sections A and C, amendment 1 folded in): each
     # step's verb, request flag and values' types, and the harness's pools. The jobs are named for (step, n), suffix-9 at 32
@@ -4580,7 +4627,36 @@ try {
         $bindingArm -ccontains 'authority_files.ok_or_else(|| usage("--authority-target-file is required"))?;' -and
         $bindingArm -ccontains 'tenant: utf8("--tenant", required("--tenant")?)?,') 'campaign-binding no longer requires --target-file, --object, --admin-dir (an existing directory), --tenant and --authority-target-file'
     $bindingRequired = @('--target-file', '--object', '--admin-dir', '--tenant', '--authority-target-file')
-    foreach ($check in @(@('seed', $seedAllowed, (@($seedRequired) + @('--tenant-id', '--approve-no-readers'))), @('binding', $bindingAllowed, $bindingRequired))) {
+    # N5: control-state publish admits --target-file, --object, --shared-key-file, --admin-dir and --directory-file (update
+    # alone adds its mutations), and requires the target, the object and an existing admin directory, which the command
+    # can't make, having no shell. It creates generation 1 only when no object exists (control_state_exists), from the
+    # admin directory's credentials and tenants, a missing file being an empty store, and the directory file's routes or
+    # none. The step passes no --directory-file (ruling (c)) and no shared key, and its admin directory is /data (ruling (b)).
+    $controlLines = Get-RustTrimmed 'src/server/gateway_mode.rs'
+    $controlAllowed = @(Get-RustFlags (Get-RustBlock $controlLines 'let mut allowed = vec![' '];'))
+    $controlBody = Get-IdentityRustBody 'src/server/gateway_mode.rs' '\Apub fn control_state_command\(args: &\[OsString\]\) -> Result<Value, String> \{\z'
+    $controlCreate = Get-IdentityRustBody 'src/server/control_state.rs' '\A    pub\(super\) fn create\(&self, snapshot: Snapshot, now: u64\) -> Result<Snapshot, ApiError> \{\z'
+    $controlEmpty = @(foreach ($store in @(
+            @('src/server/credentials.rs', '\A    pub\(super\) fn load\(directory: &FilePath\) -> std::io::Result<Self> \{\z',
+                'let path = directory.join(FILE); let entries = match std::fs::symlink_metadata(&path) { Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),'),
+            @('src/server/tenants.rs', '\A    pub fn load\(directory: &std::path::Path\) -> std::io::Result<Self> \{\z',
+                'let path = directory.join("tenants.json"); let tenants: Vec<Tenant> = match std::fs::symlink_metadata(&path) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),'))) {
+        (Get-IdentityRustBody $store[0] $store[1]).StartsWith($store[2], [StringComparison]::Ordinal)
+    })
+    Assert (($controlAllowed -join ',') -ceq '--target-file,--object,--shared-key-file,--admin-dir,--directory-file' -and
+        $controlBody.Contains('Some("publish") => true,') -and $controlBody.Contains('if !publish { allowed.extend([') -and
+        $controlBody.Contains('target_file: PathBuf::from(required("--target-file")?),') -and $controlBody.Contains('object: utf8("--object", required("--object")?)?,') -and
+        $controlBody.Contains('let admin_dir = PathBuf::from(required("--admin-dir")?);') -and
+        $controlBody.Contains('.ok_or_else(|| usage("--admin-dir must be an existing admin directory"))?;') -and
+        $controlBody.Contains('let snapshot = if publish { let snapshot = Snapshot::import(&credentials, Some(&tenants)).map_err(api)?; let snapshot = snapshot.with_directory(directory.unwrap_or_default()); objects.create(snapshot, now).map_err(api)?') -and
+        $controlCreate.Contains('match self.write(&bytes, Cond::Create) {') -and $controlCreate.Contains('"control_state_exists",') -and
+        @($controlEmpty | Where-Object { $_ -ne $true }).Count -eq 0) "control-state publish admits other flags, no longer requires --target-file, --object and an existing --admin-dir, or no longer creates generation 1 only when none exists, from stores a missing file leaves empty: $($controlAllowed -join ', ')"
+    $controlRequired = @('--target-file', '--object', '--admin-dir')
+    $controlArguments = @((Get-VLiteS8PlanStep $d2Plan 'control').args)
+    Assert ((Get-VLiteS8ArgumentValue $controlArguments '--admin-dir') -ceq '/data' -and $controlArguments -cnotcontains '--directory-file' -and
+        $controlArguments -cnotcontains '--shared-key-file' -and ($controlArguments[0..1] -join ' ') -ceq 'control-state publish') 'N5: the control step is not control-state publish from /data with no directory file and no shared key'
+    foreach ($check in @(@('seed', $seedAllowed, (@($seedRequired) + @('--tenant-id', '--approve-no-readers'))), @('binding', $bindingAllowed, $bindingRequired),
+        @('control', $controlAllowed, $controlRequired))) {
         $arguments = @((Get-VLiteS8PlanStep $d2Plan $check[0]).args)
         $flags = @($arguments | Where-Object { $_.StartsWith('--') })
         $unknown = @($flags | Where-Object { $_ -cnotin $check[1] })
@@ -5118,8 +5194,8 @@ try {
     Refuses { Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger 'status' @{ operation = $f2gOperation } $f2g.Material $f2g.Transport $f2g.Persist } "driver step 'status' already ran: its job runs exactly once"
     Refuses { Invoke-VLiteS8DriverStep $f2gPlan (Read-VLiteS8Ledger $f2g.Path $f2gPlan) 'show' @{} $f2g.Material $f2g.Transport $f2g.Persist } "driver step 'show' already ran: its job runs exactly once"
     Assert ($f2g.Arm.Requests.Count -eq $before) 'A rerun step reached ARM'
-    # h-wiring: phase 2 runs the seed and binding steps, so a catalog without them has no phase-2 command list (its run
-    # refuses the same way at the seed); postflight still checks every planned step job absent.
+    # h-wiring: phase 2 runs the seed, binding and control steps (N5), so a catalog without them has no phase-2 command
+    # list (its run refuses the same way at the seed); postflight still checks every planned step job absent.
     Refuses { Get-VLiteS8PhaseTwoCommands $f2gPlan } "(?-i)\Adriver step 'seed' is not in the plan's catalog\z"
     $f2gPostCommands = Get-VLiteS8PostflightCommands $f2gPlan @()
     Assert-VLiteS8CommandScope $f2gPlan $f2gPostCommands

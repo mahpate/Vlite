@@ -24,7 +24,8 @@ exact URL), the environment's core quota, the registry import, every create, the
 to 6) the storage token and the evidence container's readiness GET, the preflight's five buffered
 objects each published create-only and read back twice (D1), the seed step's and the binding step's
 commands, the binding's query by its URL template (<execution> and <timespan> exist only at run
-time) and its two retained objects, then (decision 41) the create of each request step's job, one
+time) and its two retained objects, then (N5) the control step's commands, then (decision 41) the
+create of each request step's job, one
 per planned (step, n), then the checkpoint (step 7: each identity's fresh exact GET and its
 incarnation, the seed's three objects, the ledger, both plans' bytes (C3) and, when the inputs
 approve one, the producer policy document, each published), then, with that approval only, the
@@ -43,7 +44,7 @@ not listed: -Mode Plan prints them as the scenario table (s8-scenarios.ps1), and
 until the coordinator's go. Get-VLiteS8DriverStepCommands lists one driver step (item 5): its
 job's conditional create with its operation polls, one start, the execution and job checks, the
 wait, then the job's conditional exact-ID delete with its operation polls, as the main path's;
-phase 2 prints the seed's and the binding's.
+phase 2 prints the seed's, the binding's and the control step's.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
 subscription's group list, the reused environment's lists (its diagnostic settings included) and
@@ -491,6 +492,8 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands += $seed
     $commands += Get-VLiteS8DriverStepCommands $Plan 'binding'
     $commands += Get-VLiteS8BindingReadCommands $Plan
+    # N5: the control step, whose output is never read.
+    $commands += Get-VLiteS8DriverStepCommands $Plan 'control'
     foreach ($entry in $requestJobs) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
     $commands += Get-VLiteS8CheckpointCommands $Plan
     # C3: with the producer policy approval, the foundation follows the checkpoint and the platform check.
