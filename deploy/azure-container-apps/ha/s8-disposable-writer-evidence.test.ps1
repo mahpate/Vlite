@@ -58,6 +58,8 @@ try {
     $receipt = Test-VLiteS8Evidence $scratch $manifestPath $closure $envelopePath $expected $now
     Assert ($receipt.sha256 -ceq (Get-FileHash $envelopePath -Algorithm SHA256).Hash.ToLowerInvariant()) 'No computed envelope hash'
     foreach ($mutation in @(
+        { param($e) $e.schema += [char]0x200B },
+        { param($e) $e.schema += [char]0xFEFF },
         { param($e) $e.observation.s8Binding.attemptId = 'other' },
         { param($e) $e.observation.s8Binding.replicaId = 'other' },
         { param($e) $e.observation.s8Binding.E = 9 },
@@ -81,7 +83,7 @@ try {
         $copy = Copy-Doc $envelope
         & $mutation $copy
         $closure = Close-Evidence $copy
-        Refuses { Test-VLiteS8Evidence $scratch $manifestPath $closure $envelopePath $expected $now } 'binding|collector|gate|deployment|image|time|age|future|raw'
+        Refuses { Test-VLiteS8Evidence $scratch $manifestPath $closure $envelopePath $expected $now } 'schema|binding|collector|gate|deployment|image|time|age|future|raw'
     }
     foreach ($seconds in -3600, 300) {
         $copy = Copy-Doc $envelope

@@ -237,7 +237,7 @@ function Test-VLiteS8ScenarioNames($Values, [string[]]$Allowed) {
     # A list of distinct names, each from its closed set.
     if ($Values -isnot [array]) { return $false }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($value in $Values) { if ($value -isnot [string] -or $value -cnotin $Allowed -or -not $seen.Add($value)) { return $false } }
+    foreach ($value in $Values) { if ($value -isnot [string] -or ([Array]::IndexOf([string[]]$Allowed, [string]$value) -lt 0) -or -not $seen.Add($value)) { return $false } }
     return $true
 }
 
@@ -249,10 +249,12 @@ function Assert-VLiteS8Scenarios($Rows) {
     foreach ($row in $Rows) {
         if ($row -isnot [Collections.IDictionary]) { throw 'scenario rows must be maps' }
         $label = "scenario $($row.id)"
-        if ((@($row.Keys | ForEach-Object { [string]$_ } | Sort-Object) -join ',') -cne (@($script:VLiteS8ScenarioFields | Sort-Object) -join ',')) {
+        $fields = [string[]]@($script:VLiteS8ScenarioFields)
+        [Array]::Sort($fields, [StringComparer]::Ordinal)
+        if (-not [string]::Equals((Get-VLiteS8SortedKeys $row), ($fields -join ','), [StringComparison]::Ordinal)) {
             throw "$label must have exactly the fields $($script:VLiteS8ScenarioFields -join ', ')"
         }
-        if ($row.case -isnot [string] -or $row.case -cnotin $script:VLiteS8ScenarioCases) { throw "$label names an unknown case" }
+        if ($row.case -isnot [string] -or ([Array]::IndexOf([string[]]$script:VLiteS8ScenarioCases, [string]$row.case) -lt 0)) { throw "$label names an unknown case" }
         if ($row.id -isnot [string] -or $row.id -cnotmatch '\A(?:S8-\d\d|campaign)[A-Z]?(?:-[a-z0-9]+)*\z' -or
             -not $row.id.StartsWith($row.case, [StringComparison]::Ordinal) -or -not $ids.Add($row.id)) {
             throw "$label needs a unique id that starts with its case"
@@ -260,68 +262,68 @@ function Assert-VLiteS8Scenarios($Rows) {
         foreach ($field in 'title', 'note') {
             if ($row[$field] -isnot [string] -or [string]::IsNullOrWhiteSpace($row[$field])) { throw "$label needs a $field" }
         }
-        if ($row.disposition -isnot [string] -or $row.disposition -cnotin $script:VLiteS8ScenarioDispositions) { throw "$label has an unknown disposition" }
+        if ($row.disposition -isnot [string] -or ([Array]::IndexOf([string[]]$script:VLiteS8ScenarioDispositions, [string]$row.disposition) -lt 0)) { throw "$label has an unknown disposition" }
         if (-not (Test-VLiteS8ScenarioNames $row.uses $script:VLiteS8ScenarioRoles)) { throw "$label uses an unknown or repeated app" }
         # Decision 32, before any prerequisite, so no requirement can admit the absent reader.
-        if ($row.uses -ccontains 'rd') {
+        if (([Array]::IndexOf([string[]]$row.uses, [string]'rd') -ge 0)) {
             throw "$label uses the reader app, which is absent by decision 32: readers on seeded tenants (boundary CR-HA-R1)"
         }
         # Decision 35(h), likewise: the seeded bootstrap is the tenant's only transfer, so no row starts w1.
-        if ($row.uses -ccontains 'w1') {
+        if (([Array]::IndexOf([string[]]$row.uses, [string]'w1') -ge 0)) {
             throw "$label uses the second writer w1, which is deferred by decision 35(h): the seeded bootstrap is the tenant's only transfer (boundary CR-HA-R3)"
         }
         if (-not (Test-VLiteS8ScenarioNames $row.requires $script:VLiteS8ScenarioPrerequisites)) { throw "$label requires an unknown or repeated prerequisite" }
-        if ($row.transfer -isnot [string] -or $row.transfer -cnotin $script:VLiteS8ScenarioTransfers) { throw "$label has an unknown transfer" }
+        if ($row.transfer -isnot [string] -or ([Array]::IndexOf([string[]]$script:VLiteS8ScenarioTransfers, [string]$row.transfer) -lt 0)) { throw "$label has an unknown transfer" }
         if ($row.faults -isnot [array]) { throw "$label faults must be a list" }
         foreach ($fault in $row.faults) {
-            if ((@($fault.Keys | ForEach-Object { [string]$_ } | Sort-Object) -join ',') -cne 'fault,target' -or
-                $fault.fault -isnot [string] -or $fault.fault -cnotin @($script:VLiteS8PlatformFaults.Keys)) {
+            if ((-not [string]::Equals((Get-VLiteS8SortedKeys $fault), 'fault,target', [StringComparison]::Ordinal)) -or
+                $fault.fault -isnot [string] -or ([Array]::IndexOf([string[]]@($script:VLiteS8PlatformFaults.Keys), [string]$fault.fault) -lt 0)) {
                 throw "$label has an unknown platform fault"
             }
-            if ($fault.target -isnot [string] -or $fault.target -cnotin $script:VLiteS8FaultTargets -or $fault.target -cnotin $row.uses) {
+            if ($fault.target -isnot [string] -or ([Array]::IndexOf([string[]]$script:VLiteS8FaultTargets, [string]$fault.target) -lt 0) -or ([Array]::IndexOf([string[]]$row.uses, [string]$fault.target) -lt 0)) {
                 throw "$label faults an app it does not use, or the driver job (F6)"
             }
         }
-        if ($row.codes -isnot [array] -or @($row.codes | Where-Object { $_ -isnot [string] -or $_ -cnotmatch '\A[a-z][a-z0-9_]*\z' }).Count -ne 0 -or
-            @($row.codes | Sort-Object -Unique).Count -ne $row.codes.Count) {
+        $codeNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        if ($row.codes -isnot [array] -or @($row.codes | Where-Object {
+            $_ -isnot [string] -or $_ -cnotmatch '\A[a-z][a-z0-9_]*\z' -or -not $codeNames.Add($_)
+        }).Count -ne 0) {
             throw "$label codes must be distinct product codes"
         }
         # The rulings, from the row's own fields. Decision 33(d) first: a second transfer is blocked,
         # whatever else the row says, and only a second transfer is.
-        if ($row.transfer -ceq 'second' -and $row.disposition -cne 'blocked') {
+        if ([string]::Equals($row.transfer, 'second', [StringComparison]::Ordinal) -and (-not [string]::Equals($row.disposition, 'blocked', [StringComparison]::Ordinal))) {
             throw "$label transfers the tenant a second time, which decision 33(d) blocks: the seeded bootstrap stays Pending with custody held (33(b))"
         }
-        if ($row.disposition -ceq 'blocked' -and $row.transfer -cne 'second') { throw "$label is blocked, but decision 33(d) blocks only the second-transfer rows" }
-        if ($row.uses -ccontains 'drv' -and $row.requires -cnotcontains 'S5 slice E') { throw "$label uses the driver before S5 slice E (D3 rulings 3 and 4)" }
-        if ($row.transfer -cne 'none' -and $row.disposition -cne 'blocked' -and $row.uses -cnotcontains 'drv') { throw "$label transfers without the driver" }
-        $live = $row.disposition -cin @('live', 'refusal')
+        if ([string]::Equals($row.disposition, 'blocked', [StringComparison]::Ordinal) -and (-not [string]::Equals($row.transfer, 'second', [StringComparison]::Ordinal))) { throw "$label is blocked, but decision 33(d) blocks only the second-transfer rows" }
+        if (([Array]::IndexOf([string[]]$row.uses, [string]'drv') -ge 0) -and ([Array]::IndexOf([string[]]$row.requires, [string]'S5 slice E') -lt 0)) { throw "$label uses the driver before S5 slice E (D3 rulings 3 and 4)" }
+        if ((-not [string]::Equals($row.transfer, 'none', [StringComparison]::Ordinal)) -and (-not [string]::Equals($row.disposition, 'blocked', [StringComparison]::Ordinal)) -and ([Array]::IndexOf([string[]]$row.uses, [string]'drv') -lt 0)) { throw "$label transfers without the driver" }
+        $live = ([Array]::IndexOf([string[]]@('live', 'refusal'), [string]$row.disposition) -ge 0)
         if ($live) {
             if ($row.uses.Count -eq 0 -or $null -ne $row.coveredBy) { throw "$label runs live on its apps and names no covering suite" }
         } elseif ($row.uses.Count -or $row.requires.Count) {
             # A transfer needs the driver and a fault needs its app, so neither gets this far.
             throw "$label has no live step, so it uses no app or prerequisite"
         }
-        switch -CaseSensitive ($row.disposition) {
-            'live' { if ($row.codes.Count) { throw "$label is live, not a refusal" } }
-            'refusal' {
-                # E4 rulings 2 and 4: one exact code, derived from the product's order, never one the run records.
-                if ($row.codes.Count -ne 1 -or $row.faults.Count) {
-                    throw "$label passes only on its exact code: one code and no fault"
-                }
+        if ([string]::Equals($row.disposition, 'live', [StringComparison]::Ordinal)) { if ($row.codes.Count) { throw "$label is live, not a refusal" } }
+        elseif ([string]::Equals($row.disposition, 'refusal', [StringComparison]::Ordinal)) {
+            # E4 rulings 2 and 4: one exact code, derived from the product's order, never one the run records.
+            if ($row.codes.Count -ne 1 -or $row.faults.Count) {
+                throw "$label passes only on its exact code: one code and no fault"
             }
-            'offline' {
-                $suite = $row.coveredBy
-                if ((@($suite.Keys | ForEach-Object { [string]$_ } | Sort-Object) -join ',') -cne 'gap,scenarios,suite' -or
-                    $suite.suite -isnot [string] -or $suite.suite -cnotin @($script:VLiteS8ScenarioSuites.Keys) -or $suite.gap -isnot [string] -or
-                    -not (Test-VLiteS8ScenarioNames $suite.scenarios $script:VLiteS8ScenarioSuites[$suite.suite]) -or
-                    ($suite.scenarios.Count -eq 0 -and [string]::IsNullOrWhiteSpace($suite.gap))) {
-                    throw "$label needs the suite and scenarios that cover it, or its gap"
-                }
-            }
-            'incomplete' { if ($row.codes.Count -or $null -ne $row.coveredBy) { throw "$label is incomplete, with no code or covering suite" } }
-            'not-passed' { if ($row.codes.Count -eq 0 -or $null -ne $row.coveredBy) { throw "$label needs the gate's codes" } }
-            'blocked' { if ($row.codes.Count -or $null -ne $row.coveredBy) { throw "$label is blocked, with no code or covering suite" } }
         }
+        elseif ([string]::Equals($row.disposition, 'offline', [StringComparison]::Ordinal)) {
+            $suite = $row.coveredBy
+            if ((-not [string]::Equals((Get-VLiteS8SortedKeys $suite), 'gap,scenarios,suite', [StringComparison]::Ordinal)) -or
+                $suite.suite -isnot [string] -or ([Array]::IndexOf([string[]]@($script:VLiteS8ScenarioSuites.Keys), [string]$suite.suite) -lt 0) -or $suite.gap -isnot [string] -or
+                -not (Test-VLiteS8ScenarioNames $suite.scenarios $script:VLiteS8ScenarioSuites[$suite.suite]) -or
+                ($suite.scenarios.Count -eq 0 -and [string]::IsNullOrWhiteSpace($suite.gap))) {
+                throw "$label needs the suite and scenarios that cover it, or its gap"
+            }
+        }
+        elseif ([string]::Equals($row.disposition, 'incomplete', [StringComparison]::Ordinal)) { if ($row.codes.Count -or $null -ne $row.coveredBy) { throw "$label is incomplete, with no code or covering suite" } }
+        elseif ([string]::Equals($row.disposition, 'not-passed', [StringComparison]::Ordinal)) { if ($row.codes.Count -eq 0 -or $null -ne $row.coveredBy) { throw "$label needs the gate's codes" } }
+        elseif ([string]::Equals($row.disposition, 'blocked', [StringComparison]::Ordinal)) { if ($row.codes.Count -or $null -ne $row.coveredBy) { throw "$label is blocked, with no code or covering suite" } }
         $null = $cases.Add($row.case)
     }
     $missing = @($script:VLiteS8ScenarioCases | Where-Object { -not $cases.Contains($_) })
@@ -331,8 +333,8 @@ function Assert-VLiteS8Scenarios($Rows) {
 function Get-VLiteS8FaultActions($Plan, $Fault) {
     # The exact ARM revision actions of one platform fault on a run-owned app, one per pipeline
     # item. The run reads the app's active revision first; it is a placeholder here.
-    if ($Fault.target -isnot [string] -or $Fault.target -cnotin $script:VLiteS8FaultTargets) { throw 'a platform fault targets w0 or gw' }
-    if ($Fault.fault -isnot [string] -or $Fault.fault -cnotin @($script:VLiteS8PlatformFaults.Keys)) { throw "unknown platform fault '$($Fault.fault)'" }
+    if ($Fault.target -isnot [string] -or ([Array]::IndexOf([string[]]$script:VLiteS8FaultTargets, [string]$Fault.target) -lt 0)) { throw 'a platform fault targets w0 or gw' }
+    if ($Fault.fault -isnot [string] -or ([Array]::IndexOf([string[]]@($script:VLiteS8PlatformFaults.Keys), [string]$Fault.fault) -lt 0)) { throw "unknown platform fault '$($Fault.fault)'" }
     $id = (Get-VLiteS8RunIds $Plan.runId).apps[$Fault.target]
     $api = $script:VLiteS8ArmApi['Microsoft.App/containerApps']
     foreach ($action in $script:VLiteS8PlatformFaults[$Fault.fault]) {
@@ -348,7 +350,7 @@ function Assert-VLiteS8FaultActionScope($Plan, $Actions) {
     $apps = @(foreach ($role in $script:VLiteS8FaultTargets) { [regex]::Escape($ids.apps[$role]) })
     $pattern = "\A(?:$($apps -join '|'))/revisions/$([regex]::Escape($script:VLiteS8RevisionPlaceholder))/(?:restart|activate|deactivate)\?api-version=$api\z"
     foreach ($action in @($Actions)) {
-        if ($action -isnot [Collections.IDictionary] -or $action.method -cne 'POST' -or $action.path -isnot [string] -or $action.path -cnotmatch $pattern) {
+        if ($action -isnot [Collections.IDictionary] -or (-not [string]::Equals($action.method, 'POST', [StringComparison]::Ordinal)) -or $action.path -isnot [string] -or $action.path -cnotmatch $pattern) {
             throw "a platform fault reaches beyond w0 and gw of this run: $($action.method) $($action.path)"
         }
     }
@@ -363,7 +365,7 @@ function Get-VLiteS8ScenarioTable($Plan, [scriptblock]$Rows = { Get-VLiteS8Scena
         foreach ($field in $script:VLiteS8ScenarioFields) { $entry[$field] = $row[$field] }
         $entry.actions = @(foreach ($fault in $row.faults) { Get-VLiteS8FaultActions $Plan $fault })
         Assert-VLiteS8FaultActionScope $Plan $entry.actions
-        if ($row.disposition -cin @('live', 'refusal')) {
+        if (([Array]::IndexOf([string[]]@('live', 'refusal'), [string]$row.disposition) -ge 0)) {
             $entry.status = 'refused'
             $entry.waitsFor = @('go') + @($row.requires)
         } else {

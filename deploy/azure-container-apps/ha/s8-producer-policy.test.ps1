@@ -83,6 +83,13 @@ Test 'the closure is the entry''s literal dot-sources, transitively, in path ord
     } finally { Remove-Fixture $root }
 }
 
+Test 'grant assignees do not ignore zero-width code points' {
+    foreach ($codepoint in 0x200B, 0xFEFF) {
+        $grants = Get-VLiteS8ProducerGrants ('run' + [char]$codepoint)
+        Assert ($grants.Count -eq 0) 'A zero-width alias inherited run grants'
+    }
+}
+
 Test 'every other way to load code refuses, naming the script' {
     $beta = "$script:Ha/s8-beta.ps1"
     $cases = @(
@@ -381,11 +388,11 @@ if ($Mutants) {
         @('M03', 's8-producer-policy.ps1', '@($join.CommandElements).Count -ne 3 -or -not [string]::Equals($join.GetCommandName()', '-not [string]::Equals($join.GetCommandName()'),
         @('M04', 's8-producer-policy.ps1', 'if ($elements.Count -ne 1 -or $elements[0]', 'if ($elements[0]'),
         @('M05', 's8-producer-policy.ps1', ' -or @($pipeline.PipelineElements).Count -ne 1) { throw $Refusal }', ') { throw $Refusal }'),
-        @('M06', 's8-producer-policy.ps1', '$join.InvocationOperator -ne [Management.Automation.Language.TokenKind]::Unknown -or', '$false -or'),
-        @('M07', 's8-producer-policy.ps1', 'if ($null -ne $name -and $name -in @(''Import-Module'', ''ipmo'')) { throw $refusal }', '$null = $name'),
-        @('M08', 's8-producer-policy.ps1', '$name -in @(''Import-Module'', ''ipmo'')', '$name -cin @(''Import-Module'', ''ipmo'')'),
-        @('M09', 's8-producer-policy.ps1', 'if ($using.UsingStatementKind -ne [Management.Automation.Language.UsingStatementKind]::Namespace) { throw $refusal }', '$null = $using'),
-        @('M10', 's8-producer-policy.ps1', '-ne [Management.Automation.Language.UsingStatementKind]::Namespace', '-eq [Management.Automation.Language.UsingStatementKind]::Module'),
+        @('M06', 's8-producer-policy.ps1', '$join.InvocationOperator -ne ([int][Management.Automation.Language.TokenKind]::Unknown) -or', '$false -or'),
+        @('M07', 's8-producer-policy.ps1', 'if ($null -ne $name -and ([Array]::IndexOf([string[]]@(''import-module'', ''ipmo''), [string]($name).ToLowerInvariant()) -ge 0)) { throw $refusal }', '$null = $name'),
+        @('M08', 's8-producer-policy.ps1', '([Array]::IndexOf([string[]]@(''import-module'', ''ipmo''), [string]($name).ToLowerInvariant()) -ge 0)', '$name -cin @(''Import-Module'', ''ipmo'')'),
+        @('M09', 's8-producer-policy.ps1', 'if ($using.UsingStatementKind -ne ([int][Management.Automation.Language.UsingStatementKind]::Namespace)) { throw $refusal }', '$null = $using'),
+        @('M10', 's8-producer-policy.ps1', '-ne ([int][Management.Automation.Language.UsingStatementKind]::Namespace)', '-eq ([int][Management.Automation.Language.UsingStatementKind]::Module)'),
         @('M11', 's8-producer-policy.ps1', 'if (@($errors).Count -gt 0) { throw "s8_producer_policy_refused: closure: $path does not parse" }', '$null = $errors'),
         @('M12', 's8-producer-policy.ps1', '$pending.Enqueue("$directory/$($leaf.Value)")', 'if ($path -ceq $script:VLiteS8ProducerEntry) { $pending.Enqueue("$directory/$($leaf.Value)") }'),
         @('M13', 's8-producer-policy.ps1', 'if ($parent -is [Management.Automation.Language.CommandAst]) { throw $refusal }', '$null = $parent'),
@@ -402,24 +409,24 @@ if ($Mutants) {
         @('M55', 's8-producer-policy.ps1', '@(''-C'', $Root, ''hash-object'', ''--'')', '@(''hash-object'', ''--'')'),
         @('M56', 's8-producer-policy.ps1', '$blobs = @(Get-VLiteS8ProducerBlobIds $Root $paths)', '$blobs = @(Get-VLiteS8ProducerBlobIds $script:VLiteS8Repo $paths)'),
         # The residuals (Get-VLiteS8ProducerResiduals).
-        @('M21', 's8-producer-policy.ps1', '$item = $line.Substring(2) -replace ''[;.]\z'', ''''', '$item = $line.Substring(2)'),
+        @('M21', 's8-producer-policy.ps1', '$item = $line.Substring(2) -creplace ''[;.]\z'', ''''', '$item = $line.Substring(2)'),
         @('M22', 's8-producer-policy.ps1', 'if ($line.StartsWith('' '', [StringComparison]::Ordinal) -or $line.StartsWith("`t", [StringComparison]::Ordinal)) { throw $refusal }', '$null = $line'),
         @('M23', 's8-producer-policy.ps1', '$item -cmatch ''[^\x20-\x7e]'' -or ', ''),
         @('M24', 's8-producer-policy.ps1', '[string]::Equals($lines[$index], ''## Residuals'', [StringComparison]::Ordinal)', '[string]::Equals($lines[$index], ''## Residuals'', [StringComparison]::OrdinalIgnoreCase)'),
         @('M53', 's8-producer-policy.ps1', '[string]::Equals($lines[$index], ''## Residuals'', [StringComparison]::Ordinal)', '$lines[$index] -ceq ''## Residuals'''),
         @('M25', 's8-producer-policy.ps1', 'if ($starts.Count -ne 1) { throw $refusal }', 'if ($starts.Count -eq 0) { throw $refusal }'),
         @('M26', 's8-producer-policy.ps1', ' -and -not $lines[$index].StartsWith(''## '', [StringComparison]::Ordinal)', ''),
-        @('M27', 's8-producer-policy.ps1', 'if ($text.Length -gt 0 -and $text[0] -eq [char]0xfeff) { $text = $text.Substring(1) }', '$null = $text'),
+        @('M27', 's8-producer-policy.ps1', 'if ($text.Length -gt 0 -and [string]::Equals($text[0], [char]0xfeff, [StringComparison]::Ordinal)) { $text = $text.Substring(1) }', '$null = $text'),
         @('M52', 's8-producer-policy.ps1', 'if ($items.Count -eq 0) { throw $refusal }', '$null = $items'),
         # The trust boundary and the evidence store.
-        @('M28', 's8-producer-policy.ps1', 'if ($grant[2] -ceq $Assignee) {', 'if ($true) {'),
+        @('M28', 's8-producer-policy.ps1', 'if ([string]::Equals($grant[2], $Assignee, [StringComparison]::Ordinal)) {', 'if ($true) {'),
         @('M29', 's8-producer-policy.ps1', '[Array]::Sort($keys, [StringComparer]::Ordinal)', '$null = $keys'),
         @('M30', 's8-producer-policy.ps1', 'throw "s8_producer_policy_refused: trust-boundary: $($grant[2]) holds a grant but is not a protocol participant"', '$null = $grant'),
         @('M31', 's8-producer-policy.ps1', '$null = $participants.Add(''run'')', '$null = ''run'''),
-        @('M32', 's8-producer-policy.ps1', 'if ($name -ceq ''run'') { $kind = ''run-actor'' }', '$null = $name'),
+        @('M32', 's8-producer-policy.ps1', 'if ([string]::Equals($name, ''run'', [StringComparison]::Ordinal)) { $kind = ''run-actor'' }', '$null = $name'),
         @('M33', 's8-producer-policy.ps1', 'else { throw $refusal }', 'else { $null = $grant }'),
-        @('M34', 's8-producer-policy.ps1', 'if ((@($writers) -join '','') -cne ''run'') { throw $refusal }', '$null = $writers'),
-        @('M35', 's8-producer-policy.ps1', 'if ($grant[0] -ceq ''Storage Blob Data Contributor'') { $null = $writers.Add', 'if ($grant[0] -ceq ''Storage Blob Data Reader'') { $null = $writers.Add'),
+        @('M34', 's8-producer-policy.ps1', 'if ((-not [string]::Equals((@($writers) -join '',''), ''run'', [StringComparison]::Ordinal))) { throw $refusal }', '$null = $writers'),
+        @('M35', 's8-producer-policy.ps1', 'if ([string]::Equals($grant[0], ''Storage Blob Data Contributor'', [StringComparison]::Ordinal)) { $null = $writers.Add', 'if ([string]::Equals($grant[0], ''Storage Blob Data Reader'', [StringComparison]::Ordinal)) { $null = $writers.Add'),
         # drv (Get-VLiteS8ProducerDrv).
         @('M36', 's8-producer-policy.ps1', '$values[$name] = [string]$script:VLiteS8StepValueGrammars[$entry.values[$name]]', '$values[$name] = [string]$entry.values[$name]'),
         @('M37', 's8-producer-policy.ps1', '$admitted = Get-VLiteS8DriverSteps $run', '$admitted = @(foreach ($e in $script:VLiteS8DriverSteps) { [ordered]@{ step = $e.step; args = $e.args; values = $e.values } })'),
@@ -429,12 +436,12 @@ if ($Mutants) {
         # The bytes and the run-time check (Assert-VLiteS8ProducerPolicy).
         @('M39', 's8-producer-policy.ps1', '(ConvertTo-VLiteS8C4Canonical (New-VLiteS8ProducerPolicy -Root $Root -BlobIds $BlobIds))', '(ConvertTo-VLiteS8Canonical (New-VLiteS8ProducerPolicy -Root $Root -BlobIds $BlobIds))'),
         @('M40', 's8-producer-policy.ps1', '-not [string]::Equals((ConvertTo-VLiteS8C4Canonical $document), $text, [StringComparison]::Ordinal)) { throw ''canonical'' }', '$false) { throw ''canonical'' }'),
-        @('M41', 's8-producer-policy.ps1', ' -or $document.schema -cne $script:VLiteS8ProducerPolicySchema) {', ') {'),
-        @('M42', 's8-producer-policy.ps1', 'if ((Get-VLiteS8SortedKeys $document) -cne $script:VLiteS8ProducerPolicyFields -or ', 'if ('),
+        @('M41', 's8-producer-policy.ps1', ' -or (-not [string]::Equals($document.schema, $script:VLiteS8ProducerPolicySchema, [StringComparison]::Ordinal))) {', ') {'),
+        @('M42', 's8-producer-policy.ps1', 'if ((-not [string]::Equals((Get-VLiteS8SortedKeys $document), $script:VLiteS8ProducerPolicyFields, [StringComparison]::Ordinal)) -or ', 'if ('),
         @('M43', 's8-producer-policy.ps1', 'if ($changed.Count -gt 0) { throw', 'if ($false) { throw'),
         @('M44', 's8-producer-policy.ps1', 'if ($unnamed.Count -gt 0) {', 'if ($false) {'),
         @('M45', 's8-producer-policy.ps1', 'if ($unloaded.Count -gt 0) {', 'if ($false) {'),
-        @('M46', 's8-producer-policy.ps1', ' -or $producer.entry -cne $running.producer.entry) {', ') {'),
+        @('M46', 's8-producer-policy.ps1', ' -or (-not [string]::Equals($producer.entry, $running.producer.entry, [StringComparison]::Ordinal))) {', ') {'),
         @('M47', 's8-producer-policy.ps1', '''evidence_store'', ''residuals'', ''predicate''', '''evidence_store'', ''predicate'''),
         @('M48', 's8-producer-policy.ps1', 'if ([string]::Equals((ConvertTo-VLiteS8C4Canonical $running), $text, [StringComparison]::Ordinal)) { return }', '$null = $running'),
         @('M49', 's8-producer-policy.ps1', '$named = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)', '$named = @{}')
