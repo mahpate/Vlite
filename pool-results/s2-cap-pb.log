@@ -1,0 +1,623 @@
+===== summary.md
+2026-12-05T08:01:32 L3 03-q-MQ03.L3 6.7 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected (?-i)\Ano\ producer\ policy\ approval:\ the\ foundation\ is\ not\ produced\z, got 'ledger write records an execution without a driver step, a request step's request or drv's own capacity probe'
+2026-12-05T08:03:37 L2 05-q-MQ05.L2 8.7 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected (?-i)\Adrv's\ capacity\ probe\ did\ not\ end\ Succeeded\ within\ drv's\ replicaTimeout\ plus\ 300\ s\ \(section\ 8,\ F2d\ ruling\ 3\);\ its\ output\ is\ not\ read,\ and\ phase\ 2\ stops\ before\ any\ writer\ exists\z, got 'the seed step's execution did not end Succeeded: drv archive grants not yet effective, or another seed-publish failure, since its output is never read 
+2026-12-05T08:07:48 L3 07-q-MQ07.L3 6.3 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected (?-i)\As8_capacity_refused:\ budget\ volume\ fit\z, got ''
+2026-12-05T08:09:44 L2 09-q-MQ09.L2 6.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected (?-i)\Ano\ live\ or\ refusal\ row\ that\ runs\ w0\ is\ budgeted,\ so\ the\ capacity\ record\ bounds\ no\ writer\ \(section\ 8\);\ phase\ 2\ stops\ before\ any\ writer\ exists\z, got ''
+2026-12-05T08:10:53 L3 11-q-MQ10b.L3 3.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Validation admitted a w0 row without its terms: no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+2026-12-05T08:10:59 L3 15-q-MQ14.L3 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+2026-12-05T08:12:33 L2 13-q-MQ12.L2 2.8 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Manifest mutation admitted: w0 without its capacity file
+2026-12-05T08:14:04 L1 01-q-MQ01.L1 19.2 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected drv's own job starts its capacity probe only before any writer or gateway exists \(section 8, F2d ruling 3\), got 'the request reached the transport'
+2026-12-05T08:16:04 L2 19-q-MP02.L2 3.5 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Plan refused valid inputs: the command list starts beyond the run's driver step jobs: POST /subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.App/jobs/vha-s8-123456abcdef-drv/start?api-version=2024-03-01
+2026-12-05T08:16:10 L2 23-r-MR03.L2 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+2026-12-05T08:16:17 L2 25-r-MR05.L2 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : limits.activeSeconds must be at most 28800, the window the scenario table's capacity terms charge one writer attempt for (section 8)
+2026-12-05T08:17:04 L1 21-r-MR01.L1 3.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Manifest mutation admitted: a capacity record one byte short of the binding row
+2026-12-05T08:17:10 L3 17-q-MQ16.L3 6.2 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Section 8: capacity object 0 is not retained create-only as its exact bytes
+2026-12-05T08:17:29 L3 31-r-MR11.L3 0.3 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : archive policy without the fields the product defaults refused: archive policy needs interval_secs of at least 3600 and archive.interval_secs of at least 300, the intervals the scenario table's capacity terms are counted at (section 8)
+2026-12-05T08:19:24 L2 27-r-MR07.L2 3.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Manifest mutation admitted: checkpoints a second more often than every 5 min
+2026-12-05T08:20:15 L1 29-r-MR09.L1 3.2 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Manifest mutation admitted: a checkpoint interval beyond the product's
+2026-12-05T08:20:26 L1 37-z-MZ00.L1 0.2 min: MUTANTS=1 KILLED=0 NOT_KILLED=1 Killer  : 
+2026-12-05T08:20:28 L1 39-z-MZ02.L1 0.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : The capacity window or intervals changed: recompute the rows (readiness section 8) for the coordinator's ruling
+2026-12-05T08:20:31 L1 41-z-MZ04.L1 0.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : A row's capacity terms are not Measure-VLiteS8CapacityBudget's names, in order
+2026-12-05T08:20:33 L1 43-z-MZ06.L1 0.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : The rows' capacity terms are not the ruling's: S8-01={"checkpoints":95,"failedAppends":0,"retainedSpools":1,"snapshots":9} S8-02={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9} S8-03={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9} S8-03-authority-missing={"checkpoints":0,"failedAppends":0,"retainedSpools":0,"snapshots":0} 
+2026-12-05T08:20:40 L1 45-z-MZ08.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Scenario mutation 'a negative term': expected runs w0, so it declares its capacity terms, got ''
+2026-12-05T08:20:46 L1 47-z-MZ10.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Scenario mutation 'a w0 row with another term': expected runs w0, so it declares its capacity terms, got ''
+2026-12-05T08:21:01 L3 33-r-MR13.L3 3.5 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : backup_policy.rs's interval defaults or maxima are no longer the ones the capacity rows ruling reads
+2026-12-05T08:21:12 L1 49-k-MK00.L1 0.4 min: MUTANTS=1 KILLED=0 NOT_KILLED=1 Killer  : 
+2026-12-05T08:21:14 L3 51-l-ML00.L3 0.2 min: MUTANTS=1 KILLED=0 NOT_KILLED=1 Killer  : 
+2026-12-05T08:21:19 L1 53-l-ML40.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected line-count, got ''
+2026-12-05T08:21:21 L3 55-l-ML42.L3 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected line, got ''
+2026-12-05T08:21:26 L1 57-l-ML44.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : a late first body did not poll on to the probe line
+2026-12-05T08:21:28 L3 59-l-ML46.L3 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected foreign, got ''
+2026-12-05T08:21:32 L3 63-t-MT00.L3 0.1 min: MUTANTS=1 KILLED=0 NOT_KILLED=1 Killer  : 
+2026-12-05T08:21:32 L1 61-l-ML48.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : the probe's query text is pinned: the execution's rows with no marker filter
+L1 DONE 2026-12-05T08:21:32.2534595-08:00
+2026-12-05T08:21:34 L3 65-t-MT02.L3 0.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Expected refusal /16384-byte/; received:
+L3 DONE 2026-12-05T08:21:34.4021155-08:00
+2026-12-05T08:22:33 L2 35-r-MR15.L2 3.2 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : Manifest mutation admitted: a checkpoint interval beyond the product's
+L2 DONE 2026-12-05T08:22:33.7073597-08:00
+===== 01-q-MQ01.L1
+
+Id      : MQ01
+Result  : killed
+Exit    : 1
+Seconds : 1150.8
+Killer  : Expected drv's own job starts its capacity probe only before any writer or gateway exists \(section 8, F2d ruling 3\), got 'the request reached the transport'
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                   Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                   ------ --------- ------- ------
+MQ01 killed    1 1150.80      | ruling 3\), got 'the request reached the transport'      0                   Expected drv's own job starts its capacity probe only before any writer or gateway exists \(section 8, F2d ruling 3\), got 'the request reached the
+                                                                                                             transport'
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 03-q-MQ03.L3
+
+Id      : MQ03
+Result  : killed
+Exit    : 1
+Seconds : 398.7
+Killer  : Expected (?-i)\Ano\ producer\ policy\ approval:\ the\ foundation\ is\ not\ produced\z, got 'ledger write records an execution without a driver step, a request step's request or drv's own capacity probe'
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                                         Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                                         ------ --------- ------- ------
+MQ03 killed    1  398.70      | an execution without a driver step, a request step's request or drv's own capacity probe'      0                   Expected (?-i)\Ano\ producer\ policy\ approval:\ the\ foundation\ is\ not\ produced\z, got 'ledger write records
+                                                                                                                                                   an execution without a driver step, a request step's request or drv's own capacity probe'
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 05-q-MQ05.L2
+
+Id      : MQ05
+Result  : killed
+Exit    : 1
+Seconds : 523.1
+Killer  : Expected (?-i)\Adrv's\ capacity\ probe\ did\ not\ end\ Succeeded\ within\ drv's\ replicaTimeout\ plus\ 300\ s\ \(section\ 8,\ F2d\ ruling\ 3\);\ its\ output\ is\ not\ read,\ and\ phase\ 2\ stops\ before\ any\ writer\ exists\z, got 'the seed step's execution did not end Succeeded: drv archive grants not yet effective, or another seed-publish failure, since its output is never read 
+          (h-wiring D2 and D3); phase 2 stops, and cleanup removes the run so it reruns cleanly'
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                             Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                             ------ --------- ------- ------
+MQ05 killed    1  523.10      | the run so it reruns cleanly'      0                   Expected (?-i)\Adrv's\ capacity\ probe\ did\ not\ end\ Succeeded\ within\ drv's\ replicaTimeout\ plus\ 300\ s\ \(section\ 8,\ F2d\ ruling\ 3\);\ its\ output\ is\ not\
+                                                                                       read,\ and\ phase\ 2\ stops\ before\ any\ writer\ exists\z, got 'the seed step's execution did not end Succeeded: drv archive grants not yet effective, or another
+                                                                                       seed-publish failure, since its output is never read (h-wiring D2 and D3); phase 2 stops, and cleanup removes the run so it reruns cleanly'
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 07-q-MQ07.L3
+
+Id      : MQ07
+Result  : killed
+Exit    : 1
+Seconds : 374.6
+Killer  : Expected (?-i)\As8_capacity_refused:\ budget\ volume\ fit\z, got ''
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                   Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                   ------ --------- ------- ------
+MQ07 killed    1  374.60      | Expected (?-i)\As8_capacity_refused:\ budget\ volume\ fit\z, got ''      0                   Expected (?-i)\As8_capacity_refused:\ budget\ volume\ fit\z, got ''
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 09-q-MQ09.L2
+
+Id      : MQ09
+Result  : killed
+Exit    : 1
+Seconds : 366.8
+Killer  : Expected (?-i)\Ano\ live\ or\ refusal\ row\ that\ runs\ w0\ is\ budgeted,\ so\ the\ capacity\ record\ bounds\ no\ writer\ \(section\ 8\);\ phase\ 2\ stops\ before\ any\ writer\ exists\z, got ''
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                                   Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                                   ------ --------- ------- ------
+MQ09 killed    1  366.80      | no\ writer\ \(section\ 8\);\ phase\ 2\ stops\ before\ any\ writer\ exists\z, got ''      0                   Expected (?-i)\Ano\ live\ or\ refusal\ row\ that\ runs\ w0\ is\ budgeted,\ so\ the\ capacity\ record\ bounds\ no\
+                                                                                                                                             writer\ \(section\ 8\);\ phase\ 2\ stops\ before\ any\ writer\ exists\z, got ''
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 11-q-MQ10b.L3
+
+Id      : MQ10b
+Result  : killed
+Exit    : 1
+Seconds : 184.2
+Killer  : Validation admitted a w0 row without its terms: no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+Summary : 
+
+
+
+Id    Result Exit Seconds Evidence                                                                           Failed FirstFail Summary Killer
+--    ------ ---- ------- --------                                                                           ------ --------- ------- ------
+MQ10b killed    1  184.20      | record bounds no writer (section 8); phase 2 stops before any writer exists      0                   Validation admitted a w0 row without its terms: no live or refusal row that runs w0 is budgeted, so the capacity record
+                                                                                                                                      bounds no writer (section 8); phase 2 stops before any writer exists
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 13-q-MQ12.L2
+
+Id      : MQ12
+Result  : killed
+Exit    : 1
+Seconds : 167.8
+Killer  : Manifest mutation admitted: w0 without its capacity file
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                        Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                        ------ --------- ------- ------
+MQ12 killed    1  167.80      | Manifest mutation admitted: w0 without its capacity file      0                   Manifest mutation admitted: w0 without its capacity file
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 15-q-MQ14.L3
+
+Id      : MQ14
+Result  : killed
+Exit    : 1
+Seconds : 5.8
+Killer  : no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                              Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                              ------ --------- ------- ------
+MQ14 killed    1    5.80      | stops before any writer exists      0                   no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 17-q-MQ16.L3
+
+Id      : MQ16
+Result  : killed
+Exit    : 1
+Seconds : 370.4
+Killer  : Section 8: capacity object 0 is not retained create-only as its exact bytes
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                           Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                           ------ --------- ------- ------
+MQ16 killed    1  370.40      | Section 8: capacity object 0 is not retained create-only as its exact bytes      0                   Section 8: capacity object 0 is not retained create-only as its exact bytes
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 19-q-MP02.L2
+
+Id      : MP02
+Result  : killed
+Exit    : 1
+Seconds : 210.8
+Killer  : Plan refused valid inputs: the command list starts beyond the run's driver step jobs: POST /subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.App/jobs/vha-s8-123456abcdef-drv/start?api-version=2024-03-01
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                                                                                                                           Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                                                                                                                           ------ --------- ------- ------
+MP02 killed    1  210.80      | /subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.App/jobs/vha-s8-123456abcdef-drv/start?api-version=2024-03-01      0                   Plan refused valid inputs: the
+                                                                                                                                                                                                                                     command list starts beyond the
+                                                                                                                                                                                                                                     run's driver step jobs: POST /s
+                                                                                                                                                                                                                                     ubscriptions/82506e98-9fdb-41f5
+                                                                                                                                                                                                                                     -ab67-031005041a26/resourceGrou
+                                                                                                                                                                                                                                     ps/vlite-ha-test-20261126/provi
+                                                                                                                                                                                                                                     ders/Microsoft.App/jobs/vha-s8-
+                                                                                                                                                                                                                                     123456abcdef-drv/start?api-vers
+                                                                                                                                                                                                                                     ion=2024-03-01
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 21-r-MR01.L1
+
+Id      : MR01
+Result  : killed
+Exit    : 1
+Seconds : 179.1
+Killer  : Manifest mutation admitted: a capacity record one byte short of the binding row
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                               Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                               ------ --------- ------- ------
+MR01 killed    1  179.10      | Manifest mutation admitted: a capacity record one byte short of the binding row      0                   Manifest mutation admitted: a capacity record one byte short of the binding row
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 23-r-MR03.L2
+
+Id      : MR03
+Result  : killed
+Exit    : 1
+Seconds : 5.6
+Killer  : no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                              Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                              ------ --------- ------- ------
+MR03 killed    1    5.60      | stops before any writer exists      0                   no live or refusal row that runs w0 is budgeted, so the capacity record bounds no writer (section 8); phase 2 stops before any writer exists
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 25-r-MR05.L2
+
+Id      : MR05
+Result  : killed
+Exit    : 1
+Seconds : 6.2
+Killer  : limits.activeSeconds must be at most 28800, the window the scenario table's capacity terms charge one writer attempt for (section 8)
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                       Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                       ------ --------- ------- ------
+MR05 killed    1    6.20      | attempt for (section 8)      0                   limits.activeSeconds must be at most 28800, the window the scenario table's capacity terms charge one writer attempt for (section 8)
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 27-r-MR07.L2
+
+Id      : MR07
+Result  : killed
+Exit    : 1
+Seconds : 185.7
+Killer  : Manifest mutation admitted: checkpoints a second more often than every 5 min
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                            Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                            ------ --------- ------- ------
+MR07 killed    1  185.70      | Manifest mutation admitted: checkpoints a second more often than every 5 min      0                   Manifest mutation admitted: checkpoints a second more often than every 5 min
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 29-r-MR09.L1
+
+Id      : MR09
+Result  : killed
+Exit    : 1
+Seconds : 190.2
+Killer  : Manifest mutation admitted: a checkpoint interval beyond the product's
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                      Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                      ------ --------- ------- ------
+MR09 killed    1  190.20      | Manifest mutation admitted: a checkpoint interval beyond the product's      0                   Manifest mutation admitted: a checkpoint interval beyond the product's
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 31-r-MR11.L3
+
+Id      : MR11
+Result  : killed
+Exit    : 1
+Seconds : 18.6
+Killer  : archive policy without the fields the product defaults refused: archive policy needs interval_secs of at least 3600 and archive.interval_secs of at least 300, the intervals the scenario table's capacity terms are counted at (section 8)
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence           Failed FirstFail Summary Killer
+--   ------ ---- ------- --------           ------ --------- ------- ------
+MR11 killed    1   18.60      | (section 8)      0                   archive policy without the fields the product defaults refused: archive policy needs interval_secs of at least 3600 and archive.interval_secs of at least 300, the intervals the scenario
+                                                                     table's capacity terms are counted at (section 8)
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 33-r-MR13.L3
+
+Id      : MR13
+Result  : killed
+Exit    : 1
+Seconds : 210.8
+Killer  : backup_policy.rs's interval defaults or maxima are no longer the ones the capacity rows ruling reads
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                                                    Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                                                    ------ --------- ------- ------
+MR13 killed    1  210.80      | backup_policy.rs's interval defaults or maxima are no longer the ones the capacity rows ruling reads      0                   backup_policy.rs's interval defaults or maxima are no longer the ones the capacity rows ruling reads
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 35-r-MR15.L2
+
+Id      : MR15
+Result  : killed
+Exit    : 1
+Seconds : 188.7
+Killer  : Manifest mutation admitted: a checkpoint interval beyond the product's
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                      Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                      ------ --------- ------- ------
+MR15 killed    1  188.70      | Manifest mutation admitted: a checkpoint interval beyond the product's      0                   Manifest mutation admitted: a checkpoint interval beyond the product's
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 37-z-MZ00.L1
+
+Id      : MZ00
+Result  : SURVIVED
+Exit    : 0
+Seconds : 9.8
+Killer  : 
+Summary : s8-scenarios: 649 checks passed
+
+
+
+Id   Result   Exit Seconds Evidence                        Failed FirstFail Summary                         Killer
+--   ------   ---- ------- --------                        ------ --------- -------                         ------
+MZ00 SURVIVED    0    9.80 s8-scenarios: 649 checks passed      0           s8-scenarios: 649 checks passed 
+
+
+MUTANTS=1 KILLED=0 NOT_KILLED=1
+===== 39-z-MZ02.L1
+
+Id      : MZ02
+Result  : killed
+Exit    : 1
+Seconds : 1.7
+Killer  : The capacity window or intervals changed: recompute the rows (readiness section 8) for the coordinator's ruling
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                                                               Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                                                               ------ --------- ------- ------
+MZ02 killed    1    1.70      | The capacity window or intervals changed: recompute the rows (readiness section 8) for the coordinator's ruling      0                   The capacity window or intervals changed: recompute the rows (readiness section 8) for the
+                                                                                                                                                                         coordinator's ruling
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 41-z-MZ04.L1
+
+Id      : MZ04
+Result  : killed
+Exit    : 1
+Seconds : 1.8
+Killer  : A row's capacity terms are not Measure-VLiteS8CapacityBudget's names, in order
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                              Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                              ------ --------- ------- ------
+MZ04 killed    1    1.80      | A row's capacity terms are not Measure-VLiteS8CapacityBudget's names, in order      0                   A row's capacity terms are not Measure-VLiteS8CapacityBudget's names, in order
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 43-z-MZ06.L1
+
+Id      : MZ06
+Result  : killed
+Exit    : 1
+Seconds : 1.8
+Killer  : The rows' capacity terms are not the ruling's: S8-01={"checkpoints":95,"failedAppends":0,"retainedSpools":1,"snapshots":9} S8-02={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9} S8-03={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9} S8-03-authority-missing={"checkpoints":0,"failedAppends":0,"retainedSpools":0,"snapshots":0} 
+          S8-03-seed-claimed={"checkpoints":0,"failedAppends":0,"retainedSpools":0,"snapshots":0} S8-04={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9} S8-14={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9}
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                           Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                           ------ --------- ------- ------
+MZ06 killed    1    1.80      | S8-14={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9}      0                   The rows' capacity terms are not the ruling's: S8-01={"checkpoints":95,"failedAppends":0,"retainedSpools":1,"snapshots":9}
+                                                                                                                                     S8-02={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9}
+                                                                                                                                     S8-03={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9}
+                                                                                                                                     S8-03-authority-missing={"checkpoints":0,"failedAppends":0,"retainedSpools":0,"snapshots":0}
+                                                                                                                                     S8-03-seed-claimed={"checkpoints":0,"failedAppends":0,"retainedSpools":0,"snapshots":0}
+                                                                                                                                     S8-04={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9}
+                                                                                                                                     S8-14={"checkpoints":96,"failedAppends":0,"retainedSpools":1,"snapshots":9}
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 45-z-MZ08.L1
+
+Id      : MZ08
+Result  : killed
+Exit    : 1
+Seconds : 5.6
+Killer  : Scenario mutation 'a negative term': expected runs w0, so it declares its capacity terms, got ''
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                                                Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                                                ------ --------- ------- ------
+MZ08 killed    1    5.60      | Scenario mutation 'a negative term': expected runs w0, so it declares its capacity terms, got ''      0                   Scenario mutation 'a negative term': expected runs w0, so it declares its capacity terms, got ''
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 47-z-MZ10.L1
+
+Id      : MZ10
+Result  : killed
+Exit    : 1
+Seconds : 5.5
+Killer  : Scenario mutation 'a w0 row with another term': expected runs w0, so it declares its capacity terms, got ''
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                                                           Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                                                           ------ --------- ------- ------
+MZ10 killed    1    5.50      | Scenario mutation 'a w0 row with another term': expected runs w0, so it declares its capacity terms, got ''      0                   Scenario mutation 'a w0 row with another term': expected runs w0, so it declares its capacity
+                                                                                                                                                                     terms, got ''
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 49-k-MK00.L1
+
+Id      : MK00
+Result  : SURVIVED
+Exit    : 0
+Seconds : 25.1
+Killer  : 
+Summary : s8-capacity: 647 checks, 0 failed
+
+
+
+Id   Result   Exit Seconds Evidence                                                                 Failed FirstFail Summary                           Killer
+--   ------   ---- ------- --------                                                                 ------ --------- -------                           ------
+MK00 SURVIVED    0   25.10 PASS live encoder uses measured filesystem/binary, not platform argument      0           s8-capacity: 647 checks, 0 failed 
+
+
+MUTANTS=1 KILLED=0 NOT_KILLED=1
+===== 51-l-ML00.L3
+
+Id      : ML00
+Result  : SURVIVED
+Exit    : 0
+Seconds : 12.5
+Killer  : 
+Summary : s8-log-channel: 618 checks passed
+
+
+
+Id   Result   Exit Seconds Evidence                          Failed FirstFail Summary                           Killer
+--   ------   ---- ------- --------                          ------ --------- -------                           ------
+ML00 SURVIVED    0   12.50 s8-log-channel: 618 checks passed      0           s8-log-channel: 618 checks passed 
+
+
+MUTANTS=1 KILLED=0 NOT_KILLED=1
+===== 53-l-ML40.L1
+
+Id      : ML40
+Result  : killed
+Exit    : 1
+Seconds : 6.4
+Killer  : Expected line-count, got ''
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                           Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                           ------ --------- ------- ------
+ML40 killed    1    6.40      | Expected line-count, got ''      0                   Expected line-count, got ''
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 55-l-ML42.L3
+
+Id      : ML42
+Result  : killed
+Exit    : 1
+Seconds : 5.9
+Killer  : Expected line, got ''
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                     Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                     ------ --------- ------- ------
+ML42 killed    1    5.90      | Expected line, got ''      0                   Expected line, got ''
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 57-l-ML44.L1
+
+Id      : ML44
+Result  : killed
+Exit    : 1
+Seconds : 6.3
+Killer  : a late first body did not poll on to the probe line
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                   Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                   ------ --------- ------- ------
+ML44 killed    1    6.30      | a late first body did not poll on to the probe line      0                   a late first body did not poll on to the probe line
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 59-l-ML46.L3
+
+Id      : ML46
+Result  : killed
+Exit    : 1
+Seconds : 6.2
+Killer  : Expected foreign, got ''
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                        Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                        ------ --------- ------- ------
+ML46 killed    1    6.20      | Expected foreign, got ''      0                   Expected foreign, got ''
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 61-l-ML48.L1
+
+Id      : ML48
+Result  : killed
+Exit    : 1
+Seconds : 5.1
+Killer  : the probe's query text is pinned: the execution's rows with no marker filter
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                                                            Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                                                            ------ --------- ------- ------
+ML48 killed    1    5.10      | the probe's query text is pinned: the execution's rows with no marker filter      0                   the probe's query text is pinned: the execution's rows with no marker filter
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 63-t-MT00.L3
+
+Id      : MT00
+Result  : SURVIVED
+Exit    : 0
+Seconds : 3.1
+Killer  : 
+Summary : 
+
+
+
+Id   Result   Exit Seconds Evidence Failed FirstFail Summary Killer
+--   ------   ---- ------- -------- ------ --------- ------- ------
+MT00 SURVIVED    0    3.10               0                   
+
+
+MUTANTS=1 KILLED=0 NOT_KILLED=1
+===== 65-t-MT02.L3
+
+Id      : MT02
+Result  : killed
+Exit    : 1
+Seconds : 1.5
+Killer  : Expected refusal /16384-byte/; received:
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                         Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                         ------ --------- ------- ------
+MT02 killed    1    1.50      | Expected refusal /16384-byte/; received:       0                   Expected refusal /16384-byte/; received:
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
