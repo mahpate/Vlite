@@ -54,14 +54,23 @@ $config.ArchiveTarget = @{
 }
 function New-TestSecrets([hashtable]$Candidate) {
     $trust = $Candidate.Clone(); $trust.Audience = $Candidate.WriterAudience
-    @{
+    $secrets = @{
         'verify-g7' = '{"test_only":"public-bundle"}'
         'control-target-g7' = '{"test_only":"control"}'
         'backend-trust-g7' = (ConvertTo-TestJson (New-VLiteHaTrustConfig $trust))
         'archive-target-g7' = (ConvertTo-TestJson $Candidate.ArchiveTarget)
         'archive-policy-g7' = (ConvertTo-TestJson (New-VLiteHaWriterArchivePolicy $Candidate))
     }
+    # Section 8: a disposable-v1 writer also gets its measured capacity file, the generator's exact text.
+    if ($Candidate['WriterProfile'] -ceq 'disposable-v1') { $secrets['writer-image-capacity-g7'] = $script:capacityFile }
+    $secrets
 }
+# A capacity file in the generator's form (s8-capacity.ps1 ConvertTo-VLiteS8CapacityFile): compact JSON and a newline.
+$script:capacityFile = '{"schema":"vlite.writer-image-capacity/1","writer_profile":"disposable-v1","measurement_profile_id":"test-only-template",' +
+    '"measurement_sha256":"' + ('a' * 64) + '","platform":{"os":"linux","architecture":"x86_64","filesystem":"ext4","binary_sha256":"' + ('b' * 64) + '"},' +
+    '"budget_bytes":1073741824,"overhead_bytes":4194304,"free_reserve_bytes":134217728,"restore_envelope":{"max_database_bytes":67108864,' +
+    '"max_bundle_bytes":16777216,"max_replay_segment_bytes":8388608,"max_restored_bytes":100663296,"additional_peak_bytes":268435456,' +
+    '"additional_peak_inodes":64}}' + "`n"
 function New-TestWriter([hashtable]$Candidate) {
     New-VLiteHaWriterTemplate $Candidate $environmentId (New-TestSecrets $Candidate) 'rev7'
 }
@@ -99,13 +108,15 @@ $data = @($writer.properties.template.volumes | Where-Object name -eq 'vlite-dat
 Assert ($data.storageType -ceq 'EmptyDir' -and $data.Count -eq 2) 'Writer data must be private EmptyDir.'
 $dataMounts = @($container.volumeMounts | Where-Object volumeName -CEQ 'vlite-data')
 Assert ($dataMounts.Count -eq 1 -and $dataMounts[0].mountPath -ceq '/data') 'Disposable EmptyDir must mount at /data, not WriterImageRoot.'
-foreach ($pair in @(@('--writer-profile', 'disposable-v1'), @('--writer-image-root', $clean.WriterImageRoot))) {
+foreach ($pair in @(@('--writer-profile', 'disposable-v1'), @('--writer-image-root', $clean.WriterImageRoot),
+        @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json'))) {
     $indices = @(0..($container.args.Count - 1) | Where-Object { $container.args[$_] -ceq $pair[0] })
     Assert ($indices.Count -eq 1 -and $container.args[$indices[0] + 1] -ceq $pair[1]) "Frozen CLI mismatch: $($pair[0])"
 }
 Assert ($container.args[0].StartsWith('--') -and $container.args -notcontains '--create-if-missing') 'Disposable args contain legacy initialization or positional database.'
 Assert (($container.args -join '|') -ceq (
-    '--writer-profile|disposable-v1|--writer-image-root|/data/writer-images|--serve-mode|writer|' +
+    '--writer-profile|disposable-v1|--writer-image-root|/data/writer-images|' +
+    '--writer-image-capacity-file|/run/vlite/writer-image-capacity.json|--serve-mode|writer|' +
     '--bind|0.0.0.0:8080|--allow-remote|--gateway-trust-file|/run/vlite/trust.json|--durability|full|' +
     '--authority-target-file|/run/vlite/archive-target.json|--archive-policy-file|/run/vlite/archive-policy.json'
 )) 'Disposable argument contract differs.'
@@ -119,7 +130,33 @@ Assert (($container.probes.httpGet.path -join ',') -ceq '/ready,/ready,/health')
 Assert ($container.env.Count -eq 4 -and @($container.env | Where-Object { $_.name -match 'KEY|TOKEN|PASSWORD|CONNECTION' }).Count -eq 0) 'Key-bearing env emitted.'
 Assert ($writer.tags.vliteHaProduction -ceq 'false' -and $writer.tags.vliteHaStorage -ceq 'unqualified-disposable-local') 'Tags claim qualification or Files.'
 $projection = @($writer.properties.template.volumes | Where-Object storageType -eq 'Secret')[0]
-Assert (($projection.secrets.path | Sort-Object) -join ',' -ceq 'archive-policy.json,archive-target.json,control-target.json,public-keys.json,trust.json') 'Secret projection allowlist changed.'
+Assert (($projection.secrets.path | Sort-Object) -join ',' -ceq 'archive-policy.json,archive-target.json,control-target.json,public-keys.json,trust.json,writer-image-capacity.json') 'Secret projection allowlist changed.'
+# Section 8: the capacity file is projected byte for byte, and its secret is the disposable writer's alone.
+$capacitySecret = @($writer.properties.configuration.secrets | Where-Object name -CEQ 'writer-image-capacity-g7')
+Assert ($capacitySecret.Count -eq 1 -and $capacitySecret[0].value -ceq $script:capacityFile -and
+    @($projection.secrets | Where-Object { $_.secretRef -ceq 'writer-image-capacity-g7' -and $_.path -ceq 'writer-image-capacity.json' }).Count -eq 1) 'The capacity file is not projected as writer-image-capacity.json from its own secret.'
+Assert (@($legacy.properties.configuration.secrets | Where-Object { $_.name -like 'writer-image-capacity*' }).Count -eq 0 -and
+    $legacy.properties.template.containers[0].args -notcontains '--writer-image-capacity-file') 'A legacy writer gained the capacity file.'
+# D3 ruling 1: the S8 harness's w0 set is this set at generation 1, file for file (s8-secrets.ps1).
+. (Join-Path $PSScriptRoot 's8-secrets.ps1')
+$templateNames = [string[]]@($writer.properties.configuration.secrets | ForEach-Object { $_.name -replace '-g7\z', '-g1' })
+[Array]::Sort($templateNames, [StringComparer]::Ordinal)
+Assert (($templateNames -join ',') -ceq ($script:VLiteS8SecretNames.w0 -join ',')) "The S8 harness's w0 secret set is not the disposable writer's: $($script:VLiteS8SecretNames.w0 -join ',')"
+foreach ($entry in @($projection.secrets)) {
+    $name = $entry.secretRef -replace '-g7\z', '-g1'
+    Assert ($script:VLiteS8SecretFiles[$name] -ceq $entry.path) "The S8 harness projects $name to another file than $($entry.path)."
+}
+$missing = New-TestSecrets $clean; $missing.Remove('writer-image-capacity-g7')
+Assert-Throws { New-VLiteHaWriterTemplate $clean $environmentId $missing 'rev7' } 'writer-image-capacity-g7'
+$blank = New-TestSecrets $clean; $blank['writer-image-capacity-g7'] = ' '
+Assert-Throws { New-VLiteHaWriterTemplate $clean $environmentId $blank 'rev7' } 'writer-image-capacity-g7'
+$legacyExtra = New-TestSecrets $config; $legacyExtra['writer-image-capacity-g7'] = $script:capacityFile
+Assert-Throws { New-VLiteHaWriterTemplate $config $environmentId $legacyExtra 'rev7' } 'extra secrets'
+$largest = New-TestSecrets $clean; $largest['writer-image-capacity-g7'] = $script:capacityFile.Substring(0, $script:capacityFile.Length - 1).PadRight(16383) + "`n"
+Assert ([Text.Encoding]::UTF8.GetByteCount($largest['writer-image-capacity-g7']) -eq 16384 -and
+    (New-VLiteHaWriterTemplate $clean $environmentId $largest 'rev7').name -ceq 'test-writer') 'A 16384-byte capacity file was refused.'
+$oversize = New-TestSecrets $clean; $oversize['writer-image-capacity-g7'] = $largest['writer-image-capacity-g7'] + ' '
+Assert-Throws { New-VLiteHaWriterTemplate $clean $environmentId $oversize 'rev7' } '16384-byte'
 $policy = New-VLiteHaWriterArchivePolicy $clean
 Assert ($policy.disposable_writer.max_unarchived_commits -eq 10 -and $policy.disposable_writer.max_unarchived_bytes -eq 1048576 -and $policy.disposable_writer.Count -eq 2) 'S3 explicit caps missing.'
 Assert (-not $policy.retention_enabled -and $policy.drill_every -eq 0) 'Disposable defaults must disable retention and drills.'

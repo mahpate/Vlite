@@ -20,9 +20,12 @@ runActor), the secret values only an app PUT carries
 (their names are listed) and a driver step's execution, <execution>. An s8-image-inputs manifest lists phase 1: the baseline, the run ACR's
 create and the image build. An s8-inputs manifest lists phase 2: keygen, the start check, the LA
 preflight (h-wiring: its three exact GETs, the query API's token, then its one pinned query by its
-exact URL), the environment's core quota, the registry import, every create, then (h-wiring steps 4
+exact URL), the environment's core quota, the registry import, every create (section 8: drv's job
+first of the apps and the job, then its one capacity probe, its start, execution reads and its one
+line's query by its URL template, before w0's and gw's), then (h-wiring steps 4
 to 6) the storage token and the evidence container's readiness GET, the preflight's five buffered
-objects each published create-only and read back twice (D1), the seed step's and the binding step's
+objects each published create-only and read back twice (D1), the capacity record's three objects
+the same way (section 8), the seed step's and the binding step's
 commands, the binding's query by its URL template (<execution> and <timespan> exist only at run
 time) and its two retained objects, then (N5) the control step's commands, then (decision 41) the
 create of each request step's job, one
@@ -49,9 +52,10 @@ Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource gr
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
 subscription's group list, the reused environment's lists (its diagnostic settings included) and
 the originals' projections; with the producer policy approval, also the foundation's C4 reads
-(Get-VLiteS8FoundationReads). The one POST starts a driver step job or a request step's job, with no
-body, and only those jobs' executions are read. The data-plane URLs are the preflight's pinned query
-and the binding's query template on the run's workspace, and the run's evidence container: GETs of
+(Get-VLiteS8FoundationReads). The one POST starts a driver step job, a request step's job or drv's
+own job for its capacity probe (section 8), with no body, and only those jobs' executions are read.
+The data-plane URLs are the preflight's pinned query, the probe's and the binding's query templates
+on the run's workspace, and the run's evidence container: GETs of
 its reserved name and of <raw-sha256> objects, whose PUTs are create-only (If-None-Match), and each
 planned request's fixed locator, a create-only PUT and its GET (decision 41). az runs only for the S8
 token, phase 2's Log Analytics and storage tokens and, in phase 1, the run ACR's build; git only
@@ -221,8 +225,8 @@ function Get-VLiteS8DriverStepCommands($Plan, [string]$Step) {
 
 function Get-VLiteS8RunLedgerOrder($Plan) {
     # A complete phase-2 run's operations in ledger order: the registry import, the slice-D2
-    # creates in Invoke-VLiteS8Provision's order, the apps and the job, then the seed and binding
-    # step jobs (h-wiring), each deleted by its own step, then the request steps' pre-created
+    # creates in Invoke-VLiteS8Provision's order, drv's job then the apps (section 8: its probe runs before w0), then
+    # the seed and binding step jobs (h-wiring), each deleted by its own step, then the request steps' pre-created
     # jobs (decision 41), which cleanup deletes.
     $ids = Get-VLiteS8RunIds $Plan.runId
     $order = @(Get-VLiteS8OwnedEntry $Plan $Plan.image.registryId)
@@ -261,14 +265,48 @@ function Get-VLiteS8PublishCommands($Plan, [string]$Step, [string]$Object, [swit
 
 function Get-VLiteS8EvidenceCommands($Plan) {
     # h-wiring steps 4 and D1: the store's token, the readiness probe, then the preflight's five buffered objects,
-    # each published and read back as packet B reads it.
+    # each published and read back as packet B reads it. Section 8: then the capacity record's three objects, which phase
+    # 2 generated before w0, published the same way.
     $ready = New-VLiteS8UrlCommand 'run' 'evidence' 'GET' (Get-VLiteS8EvidenceUrl $Plan $script:VLiteS8EvidenceReadyName) 'ready'
     $ready.when = '404 BlobNotFound is ready; 403, no answer, 408, 429 or 5xx: again 15 seconds later (a 408, 429 or 5xx after its Retry-After when longer, at most 600), at most 40 GETs; a 200 refuses'
     $commands = @((New-VLiteS8LocalCommand 'run' 'evidence' 'az' (Get-VLiteS8EvidenceTokenArguments) 'evidence-token'), $ready)
     foreach ($object in 'the environment read', 'the diagnostic settings read', 'the workspace read', 'the query text', 'the query response') {
         $commands += Get-VLiteS8PublishCommands $Plan 'evidence' "preflight: $object" -Verify
     }
+    foreach ($object in 'the approved record', 'the probe''s measurement line', 'the capacity file') {
+        $commands += Get-VLiteS8PublishCommands $Plan 'evidence' "capacity: $object" -Verify
+    }
     return ,$commands
+}
+
+function Get-VLiteS8ProbeQueryUrl($Plan) {
+    # Section 8: the capacity probe's one-line query (Get-VLiteS8LogLineQuery) on the run's workspace, by its URL
+    # template, as the binding's: the execution's name and the timespan exist only at run time.
+    $job = (Get-VLiteS8RunIds $Plan.runId).job
+    $name = $job.Substring($job.LastIndexOf('/', [StringComparison]::Ordinal) + 1)
+    $url = Get-VLiteS8LogUrl $Plan.logWorkspaceCustomerId (Get-VLiteS8LogLineQuery $name "$name-0") 'T'
+    return $url.Substring(0, $url.LastIndexOf('&timespan=', [StringComparison]::Ordinal)).Replace("$name-0-", "$script:VLiteS8ExecutionPlaceholder-") +
+        "&timespan=$script:VLiteS8TimespanPlaceholder"
+}
+
+function Get-VLiteS8ProbeCommands($Plan) {
+    # Section 8 (F2d ruling 3), Invoke-VLiteS8WriterImageProbe: right after drv's job's create and before w0 and gw, its
+    # template runs once with no override: the one start with no body, the executions list until the execution shows,
+    # the execution and the job after the start, the reads until the execution ends, the job after it, the list again,
+    # then the query for its one line. The job is never deleted here (cleanup removes it) and never started again.
+    $entry = Get-VLiteS8OwnedEntry $Plan (Get-VLiteS8RunIds $Plan.runId).job
+    $path = Get-VLiteS8ArmExactPath $entry.id
+    $list = Get-VLiteS8ArmJobPath $entry.id 'executions'
+    $execution = Get-VLiteS8ArmJobPath $entry.id "executions/$script:VLiteS8ExecutionPlaceholder"
+    $start = New-VLiteS8ArmCommand 'run' 'probe' 'POST' (Get-VLiteS8ArmJobPath $entry.id 'start') 'start'
+    $start.condition = 'Once, before w0 and gw exist: its Dispatched start is flushed before the POST, and an Unknown start is never replayed (F2d ruling 3)'
+    $ended = New-VLiteS8ArmCommand 'run' 'probe' 'GET' $execution 'until-ended'
+    $ended.when = 'until the execution ends, within drv''s replicaTimeout plus 300 seconds; anything but Succeeded stops phase 2 unread'
+    $query = New-VLiteS8UrlCommand 'run' 'probe' 'GET' (Get-VLiteS8ProbeQueryUrl $Plan) 'log-query'
+    $query.when = 'from 300 seconds before the job''s start to each poll: until its one line is found, again 15 seconds later, at most 60 GETs'
+    return ,@($start, (New-VLiteS8ArmCommand 'run' 'probe' 'GET' $list 'until-listed'),
+        (New-VLiteS8ArmCommand 'run' 'probe' 'GET' $execution 'execution'), (New-VLiteS8ArmCommand 'run' 'probe' 'GET' $path 'job-after-start'), $ended,
+        (New-VLiteS8ArmCommand 'run' 'probe' 'GET' $path 'job-after-execution'), (New-VLiteS8ArmCommand 'run' 'probe' 'GET' $list 'executions'), $query)
 }
 
 function Get-VLiteS8BindingReadCommands($Plan) {
@@ -485,7 +523,12 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands += New-VLiteS8ArmCommand 'run' 'capacity' 'GET' (Get-VLiteS8ArmUsagesPath) 'list'
     $commands += @((Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'import'),
         (Get-VLiteS8GetCommand 'run' $Plan.imports[$registry.id].operationId $registry.id 'readback'))
-    foreach ($entry in @($main | Select-Object -Skip 1 | Where-Object { $null -eq $_.requestStep })) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
+    $probeJob = (Get-VLiteS8RunIds $Plan.runId).job
+    foreach ($entry in @($main | Select-Object -Skip 1 | Where-Object { $null -eq $_.requestStep })) {
+        $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry
+        # Section 8 (F2d ruling 3): drv's job, the first of the apps and the job, runs its one probe before w0 is created.
+        if ([string]::Equals($entry.id, $probeJob, [StringComparison]::Ordinal)) { $commands += Get-VLiteS8ProbeCommands $Plan }
+    }
     $commands += Get-VLiteS8EvidenceCommands $Plan
     $seed = Get-VLiteS8DriverStepCommands $Plan 'seed'
     $seed[0].when = "no earlier than $script:VLiteS8DrvGrantSeconds seconds after the last drv grant's confirmation (h-wiring D2)"
@@ -570,6 +613,16 @@ function Assert-VLiteS8CommandScope($Plan, $Commands) {
         # the group's lists, the run's resources, the originals' app revisions and the role definitions' template.
         if ($null -ne $Plan.producerPolicyApproval) {
             foreach ($read in (Get-VLiteS8FoundationReads $Plan)) { if ($null -eq $read.principalFrom -or $read.principalFrom -ceq 'runActor') { $null = $reads.Add($read.path) } }
+        }
+        # Section 8 (F2d ruling 3): drv's own job starts its one capacity probe with no body, its executions are read, and
+        # its one line is queried by its template.
+        $probeJobs = @(@($Plan.resources) | Where-Object { [string]::Equals([string]$_.type, 'Microsoft.App/jobs', [StringComparison]::Ordinal) -and
+            $null -eq $_.step -and $null -eq $_.requestStep -and [string]::Equals([string]$_.role, 'drv', [StringComparison]::Ordinal) })
+        if ($probeJobs.Count -eq 1) {
+            $null = $starts.Add((Get-VLiteS8ArmJobPath $probeJobs[0].id 'start'))
+            $null = $reads.Add((Get-VLiteS8ArmJobPath $probeJobs[0].id 'executions'))
+            $null = $reads.Add((Get-VLiteS8ArmJobPath $probeJobs[0].id "executions/$script:VLiteS8ExecutionPlaceholder"))
+            $null = $queries.Add((Get-VLiteS8ProbeQueryUrl $Plan))
         }
     }
     foreach ($command in @($Commands)) {

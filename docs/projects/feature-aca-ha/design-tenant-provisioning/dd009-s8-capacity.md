@@ -74,9 +74,9 @@ operation also propagates its helpers' refusals.
 | `Get-VLiteS8JournalLinesPerSegment` (379) | Optional `EntriesPerSegment`, `SegmentMaxBytes`, `MaxLineBytes`, defaulting to the pinned constants | k = min(entries, floor(segment / line)) as UInt64, 16 at the pinned constants; refuses invalid operands, a zero line size or k = 0. The arguments exist for the suite. |
 | `Get-VLiteS8JournalBytes` (397) | `Snapshots`, `Checkpoints`, `FailedAppends` as exact unsigned integer strings | Checked UInt64 J using the formula below, with k from `Get-VLiteS8JournalLinesPerSegment`; refuses missing/malformed counts or any intermediate overflow. |
 | `Measure-VLiteS8CapacityBudget` (410) | Record and scenario `Rows` | `{ Rows = [{id, required_bytes}, ...]; BindingRow = row-or-null }`. Only rows containing exact `w0` participate; a row containing exact `w1` refuses, because decision 35(h) defers w1. Refuses missing/invalid S or counts, overflow or C below requirement; equality passes. Maximum requirement binds; first row wins ties. Nonwriter/empty inputs give no binding row. Structurally permits fixtures for offline arithmetic; does not encode or approve records. |
-| `Assert-VLiteS8CapacityVolume` (438) | Record, measurement with hash, CPU string | Refuses bad CPU syntax/range, overflow or any of the three volume inequalities. CPU must be positive, at most 4, with at most two fractional digits, no exponent/sign/leading zero; decimal parsing is exact. Structurally permits fixture records for offline checks. |
-| `ConvertTo-VLiteS8CapacityFile` (462) | Validated record, checked measurement with hash, platform; test-only `AllowFixture` | `{ Bytes: byte[]; Sha256: string }`. Refuses record/measurement structural rules, missing or changed record approval provenance, fabricated/copied/modified measurement provenance, or output above 16 KiB. `AllowFixture` bypasses both provenance checks and fixture-prefix restrictions for the golden test only; never use it in live wiring. Does not itself run row-budget or volume checks. |
-| `Assert-VLiteS8ImageRoot` (507) | Root string | Admits only `/data/<name>` with ASCII `A-Za-z0-9._-`, excluding `.` and `..`; refuses `/data`, deeper paths, traversal, trailing separators or other characters. |
+| `Assert-VLiteS8CapacityVolume` (438) | Record, measurement with hash, CPU string | Refuses bad CPU syntax/range, overflow or any of the three volume inequalities. C + free reserve and the restore peak (`additional_peak_bytes` + free reserve) must each fit both the CPU tier's allotment and the probe's available bytes; the peak inodes fit the available inodes. CPU must be positive, at most 4, with at most two fractional digits, no exponent/sign/leading zero; decimal parsing is exact. Structurally permits fixture records for offline checks. |
+| `ConvertTo-VLiteS8CapacityFile` (466) | Validated record, checked measurement with hash, platform; test-only `AllowFixture` | `{ Bytes: byte[]; Sha256: string }`. Refuses record/measurement structural rules, missing or changed record approval provenance, fabricated/copied/modified measurement provenance, or output above 16 KiB. `AllowFixture` bypasses both provenance checks and fixture-prefix restrictions for the golden test only; never use it in live wiring. Does not itself run row-budget or volume checks. |
+| `Assert-VLiteS8ImageRoot` (511) | Root string | Admits only `/data/<name>` with ASCII `A-Za-z0-9._-`, excluding `.` and `..`; refuses `/data`, deeper paths, traversal, trailing separators or other characters. |
 
 Record fields are exactly `schema`, `measurement_profile_id`, `budget_bytes`
 (C), `overhead_bytes` (H), `free_reserve_bytes`, `largest_spool_bytes` (L),
@@ -450,15 +450,24 @@ Evidence, under the conditions above (pwsh 7.6 and Windows PowerShell 5.1,
   PowerShell suite passes on pwsh, and the eight suites CI runs on 5.1 pass
   there too (27 runs).
 
-## Wiring left to the S8 owner
+## Wiring by the S8 owner
+
+Done: the phase-1 step and image receipt v3 (decision 41 W7), then the rest on 2026-12-05 (readiness section 8, "Implemented"):
 
 - the phase-1 step, image receipt v3, `-Mode Plan`'s printing and `Assert-VLiteS8CommandScope`'s admission;
-- the phase-2 probe execution and its readout;
-- the inputs version bump, with the record pinned in approvals, replacing `configurations.capacity`;
+- the phase-2 probe execution and its readout (`Invoke-VLiteS8WriterImageProbe`, `Read-VLiteS8StepLine`), printed and admitted the same way;
+- `configurations.capacity` as the approved record, read against its `sha256` as the approved hash. The s8-inputs version is unchanged: the record replaces the hash-only file in place;
 - `templates.ps1`'s secret `writer-image-capacity-g1` and the allowlist;
 - body admission of the flag and path for w0 (w1 is deferred by decision 35(h)), and its refusal for gw and drv;
-- each scenario row's S and counts;
-- the evidence fields.
+- generation before w0 exists: `Read-VLiteS8Measurement`, `Assert-VLiteS8CapacityVolume` at w0's vCPUs, `Measure-VLiteS8CapacityBudget` over the w0 rows, then `ConvertTo-VLiteS8CapacityFile`;
+- the evidence fields: the record's, the line's and the file's exact bytes, published create-only after the evidence container's readiness, as phase 2's `writerImageCapacity` ArtifactRefs.
+
+`Assert-VLiteS8CapacityVolume` also bounds the restore peak (`additional_peak_bytes` + `free_reserve_bytes`) by the CPU tier's allotment, with the same `restore volume fit` refusal. S2 measured statvfs at ACA's `/data` as the node's disk, so that bound held only through the budget before. The inode fit stays node-level. The suite's red run and its 647 checks on both shells are recorded in readiness section 8's last bullet.
+
+Left:
+
+- each scenario row's S and counts. Until they are declared, phase 2 refuses after the probe, before any writer exists, with the pinned blocker;
+- the approvals record's listing of the capacity record, which nothing cross-checks yet.
 
 ## Live verification still required
 
