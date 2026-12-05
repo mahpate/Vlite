@@ -358,7 +358,8 @@ invocation's trusted context (`9c2acb98`):
   points are pinned too: `runtime()` hashes the running executable, and
   `verify_capacity()` refuses under the compiled W1b what a listing admits.
 
-**Agent decisions for confirmation.**
+**Agent decisions, confirmed as written** (coordinator, 2026-12-05, with batch 69,
+`23f58f40`).
 
 - **34.** The seams are S2's, in S2's file: lane I needs no `Process` seam.
 - **35.** The retained file at `work`'s call point refuses with P2's

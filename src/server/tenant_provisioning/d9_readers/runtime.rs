@@ -8,7 +8,6 @@
 //! `vlite.s8-image-receipt/3`), only when the receipt maps that digest to
 //! the running executable. Residual: v1 proves the executable, not the
 //! image's other layers.
-#![allow(dead_code)] // P5 delegates `TrustedInvocation::runtime` here.
 
 use std::collections::BTreeMap;
 
