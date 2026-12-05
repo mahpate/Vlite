@@ -1,8 +1,9 @@
 #Requires -Version 5.1
 # DD-009 S8 D9 prerequisites (decision 41 W3): the three prerequisites from one CI run attempt, against fake GitHub
-# and store APIs, a fixture W1b and the committed W1b, offline. -Mutation <name> runs the suite against one mutant;
-# -Mutants runs every mutant in its own process.
-param([string]$Mutation = '', [switch]$Mutants)
+# and store APIs, a fixture W1b and the committed W1b, offline. The product's verify_prerequisite reads this suite's
+# golden production from d9_readers/prerequisite_vectors.json; -WriteVectors regenerates that file. -Mutation <name>
+# runs the suite against one mutant; -Mutants runs every mutant in its own process.
+param([string]$Mutation = '', [switch]$Mutants, [switch]$WriteVectors)
 $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path $PSScriptRoot 's8-d9-prerequisites.ps1'
 # name -> exact text, found once in the module, and its replacement.
@@ -345,5 +346,44 @@ foreach ($kind in @($expectations.Keys)) {
     $w2 = ConvertFrom-VLiteS8Json $ascii.GetString($real.results[$kind].result)
     Same "$($w2.job.name) $($w2.counts.passed)" "$($jobNames[$kind]) $($expectations[$kind].required.Count)" "W1b: $kind's W2 has its job and every required case"
 }
+
+# --- The product's golden vectors: this production under an approved, complete W1b -------------------------------
+# S3's Rust test runs each record through verify_prerequisite (P1's parser, P3's W2 verifier), reading the objects by
+# name. The policy names each kind's accepted residuals by the names S3 compiles (prerequisite.rs).
+$residualNames = [ordered]@{ 's2-c' = @('Fresh capacity', 'Seed preflight', 'F11', 'F3', 'RS7-F01-partial'); 's3-b2' = @('RS7-B06-spool', 'D6')
+    'cr-s4-1' = @('ReaderEnrollment', "K3's production adapters", 'K4/K5/K6', 'K2-M9', 'Production reader evidence') }
+$approvedCapabilities = Get-Capabilities
+foreach ($capability in $approvedCapabilities) { $capability.residuals = @(foreach ($name in $residualNames[$capability.kind]) { "${name}: a fixture residual." }) }
+$approved = New-Policy $approvedCapabilities @{ status = 'approved'; domain = 's8-campaign'; resource_group_id = $script:VLiteS8Root.ToLowerInvariant()
+    run_actor = [ordered]@{ directory_id = '11111111-1111-1111-1111-111111111111'; object_id_sha256 = '6' * 64 }
+    acceptor = [ordered]@{ authentication_kind = 'entra-managed-identity'; verb = 'tenant-deployment d9-accept'; workload = 'drv' }
+    capacity = [ordered]@{ approved_records = @('5' * 64) }
+    controls = [ordered]@{ campaign_ended = 'control/v1/campaign-ended.json'; revoked_prefix = 'control/v1/revoked/' }
+    locators = [ordered]@{ image_receipt = 'receipts/v1/image.json'; request_prefix = 'requests/v1/' } }
+$members = [string[]]@((ConvertFrom-VLiteS8Json $ascii.GetString($approved)).Keys)
+[Array]::Sort($members, [StringComparer]::Ordinal)
+Same ($members -join ',') 'acceptor,capabilities,capacity,controls,domain,locators,repository,resource_group_id,run_actor,s7,schema,status' 'vectors: the policy has every W1b member'
+$production = Invoke-Prerequisites @{ Policy = $approved }
+Same (Canonical $production.prerequisites) (Canonical $result.prerequisites) 'vectors: the approved policy gives the golden records'
+$objects = [Collections.Generic.SortedDictionary[string, object]]::new([StringComparer]::Ordinal)
+foreach ($call in @($script:Seams.Json.Calls) + @($script:Seams.Log.Calls)) {
+    Assert (@($call.Bytes | Where-Object { $_ -gt 0x7e -or ($_ -lt 0x20 -and $_ -ne 0x0a) }).Count -eq 0) "vectors: $($call.Name) is printable ASCII and LF"
+    if ($objects.ContainsKey($call.Name)) {
+        Same $objects[$call.Name].bytes $ascii.GetString($call.Bytes) "vectors: $($call.Name), retained twice, is the same bytes"
+        continue
+    }
+    $objects[$call.Name] = [ordered]@{ bytes = $ascii.GetString($call.Bytes); media_type = $call.MediaType; name = $call.Name }
+}
+Assert ($objects.Count -eq 10) 'vectors: the one run, and each kind''s job, log and W2'
+$vector = [ordered]@{
+    acceptor_policy = $ascii.GetString($approved); candidate_commit = $head; objects = @($objects.Values); prerequisites = $production.prerequisites
+    provenance = 'deploy/azure-container-apps/ha/s8-d9-prerequisites.test.ps1 -WriteVectors: Invoke-VLiteS8D9Prerequisites over the suite''s fixture GitHub captures (P3c''s golden run, attempt 2 of run 123, one job per kind) under this approved fixture W1b. Each object is its retained bytes, as text.'
+    schema = 'vlite.s8-d9-prerequisite-vectors/1'
+}
+$vectorText = ConvertTo-VLiteS8Canonical $vector
+$vectorPath = Join-Path $root 'src\server\tenant_provisioning\d9_readers\prerequisite_vectors.json'
+if ($WriteVectors) { [IO.File]::WriteAllBytes($vectorPath, $ascii.GetBytes($vectorText + "`n")) }
+# Compared as text: a Windows checkout may end the file with CRLF.
+Same ([IO.File]::ReadAllText($vectorPath).TrimEnd("`r", "`n")) $vectorText 'vectors: the committed file is this production (regenerate with -WriteVectors)'
 
 Write-Output "s8-d9-prerequisites tests passed ($script:Checks checks)"

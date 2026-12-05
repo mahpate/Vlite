@@ -32,10 +32,26 @@ retained. They are content-addressed and create-only, nothing references them, a
 sources under the same names. Refusals throw `s8_prerequisites_refused: <rule>`. A kind's own refusal is carried as
 `s8_prerequisites_refused: <kind>: <its message>`.
 
+## Golden vectors for the product
+
+`src/server/tenant_provisioning/d9_readers/prerequisite_vectors.json` is this producer's golden production, for S3's
+Rust test, which runs each record through `verify_prerequisite`. One canonical line:
+- `acceptor_policy`: the exact bytes of a complete, approved fixture W1b, which P1's `parse_acceptor_policy` reads.
+  Its entries carry the suite's fixture jobs and cases, and residuals that lead with the names S3 compiles.
+- `candidate_commit`: the binding's candidate commit (forty `b`s), which each W2's `head_sha` must equal.
+- `prerequisites`: the three records, in G's order.
+- `objects`: the ten retained objects, sorted by name, each `{bytes, media_type, name}` with its exact bytes as text.
+  They are the one run, then each kind's job, log and W2 result.
+- `provenance` and `schema` (`vlite.s8-d9-prerequisite-vectors/1`).
+
+The suite regenerates the file and requires the committed text, ignoring a trailing CR or LF; `-WriteVectors`
+rewrites it. A change to this producer's output therefore changes the file, and the product's test, in the same
+commit.
+
 ## Executed offline evidence (2026-12-04)
 
 Pwsh 7.6 and Windows PowerShell 5.1, on the W2 producer's commit (`2ac157ed`):
-- **`s8-d9-prerequisites.test.ps1`: 124 checks on both shells.** It runs against fake GitHub and store APIs, a
+- **`s8-d9-prerequisites.test.ps1`: 142 checks on both shells.** It runs against fake GitHub and store APIs, a
   fixture W1b and the committed W1b.
   - The fakes: one run attempt whose job list holds each kind's job, each with its own log in P3b's grammar, and
     recording publishers. The run is P3c's golden run.
@@ -49,6 +65,9 @@ Pwsh 7.6 and Windows PowerShell 5.1, on the W2 producer's commit (`2ac157ed`):
     protocol, an extra or missing member, no record, evidence that is not exactly W2's reference.
   - The committed W1b: its three capabilities in G's order with the compiled protocols, and logs that run exactly its
     cases (s2-c's 131 included) give the three prerequisites.
+  - The golden vectors: a complete, approved fixture W1b gives the same records, every retained object is printable
+    ASCII with LF, the shared run object is the same bytes each time, and the committed vector file is this
+    production.
 - **Red:** against a stub module whose functions return nothing, both shells fail at
   `golden: exactly three prerequisites`.
 - **Mutants:** 14 and a comment-only control, each run in its own process by `-Mutants`. All are killed on both
