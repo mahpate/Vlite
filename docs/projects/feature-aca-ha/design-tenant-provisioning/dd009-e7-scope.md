@@ -1823,7 +1823,7 @@ The evidence test is `p5_g_reads_evidence_within_the_callers_bound`, and the cal
 - `super::acceptor_policy()`.
 
 **Lane I's remaining P5 parts.**
-- W6 request mode for `transfer`, `work`, `transfer-stage` and the staged `work` (`--suffix-request`). `drv_request::STEPS` already lists `suffix`.
+- W6 request mode: `transfer`, `transfer-stage` and `work --request` are W6a (below). The staged `work --suffix-request` remains; `drv_request::STEPS` already lists `suffix`.
 - `s2-c`'s live fact: S2's `s2c_live_fact`, composed into `verify_prerequisite`.
 - FU-D3-1's test: D3-M9 over S2's `World::rewritten()`, through K's `Replay::connect`.
 
@@ -1962,3 +1962,70 @@ Validation of the arm, on S2's `e5afb5f9`:
 - `cargo test --locked --features server --lib --no-fail-fast`: 4333 passed, 0 failed, 17 ignored. The first run exited 101 with no test summary, and its filtered log kept no error line. The re-run of the same tree passed, and `validate.ps1` now keeps `error` lines.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed. Before the two codes were listed, it failed on them.
+
+**W6a: `transfer`, `transfer-stage` and `work --request <n>`** (lane I; decision 41 W6, and sections A to E of the section 1.8 addendum). In a drv job, each of the three verbs reads its input through request `n` of its own step (`xfer`, `stage`, `work`), in place of `--request-file` or `--operation`:
+- **The flags.** `--request <n>` (one ASCII digit) needs `--tenant` (32 lowercase hex, the job's tenant), `--evidence-target-file` with an optional `--evidence-shared-key-file`, and the authority target. It excludes `--request-file`, `--operation` and every flag of a staged run. Without it, `work` and `transfer-stage` take no `--tenant`, and `transfer` and `transfer-stage` take no evidence target. Every refusal is 400 `invalid_arguments`, before any file, lock or store is touched, and none echoes a value.
+- **The evidence pair** (`trusted_invocation::evidence_pair`) comes from one read of the evidence target file, with its explicit key file only, under the target's scope prefix (`campaign_binding::evidence_scope`: one container, with no coordination container). The request and what it references are read through it, with P6's `drv_request::read` and `read_artifact`, which check every value's form.
+- **`xfer`.** `transfer --request <n>` reads the request, then the TransferRequest it references, within the verb's `MAX_BYTES`. It runs the transfer over those exact bytes, as `--request-file` does. The request's single-use marker is the verb's first write: after `transfer::check` (one read of the authority, for the marker and the exact target) and before `accept`. A later `n` for the same TransferRequest is the transfer's idempotent replay.
+- **`stage` and `work` (T, unstaged).** `requested_operation` reads the request and loads the operation it names. It refuses unless that operation is `--tenant`'s (section D: `drv_request_mismatch`, "the operation's tenant"). Only then is the marker written, before the verb's first write (section E). `transfer-stage` then reads that operation's stage, as `--operation` does. `work` runs that transfer's T, as `--operation` does, and the suffix keeps custody, because the command line never runs it unqualified.
+- **The marker** is P6's `consume`: `requests/v1/consumed/{step}/{n}.json` under the operation records' root (`{ops.prefix}/`), naming the request's raw SHA-256. The same `n` again is `drv_request_consumed` and writes nothing.
+- **No mixed sources.** `TransferWorkSource` is `Operation { operation, suffix }` or `Drv(DrvRequest)`, so a requested `work` cannot carry a staged run's flags. `OperationSource` (`Flag` or `Drv`) now serves only `transfer-stage`, and `RequestSource` (`File` or `Drv`) only `transfer`.
+- **Visibility.** `drv_request::mismatch` is `pub(in crate::server)`, so the verbs name the field that differs. `transfer.rs`'s `tests` module is `pub(super)`, and its loopback `not_found` server and `Stop` guard are visible in the tenant-provisioning module, for the command-line test.
+- **Drift (S7a's note).** Line 1125's sentence now ends at batch 67: since then `verify` reaches `authorize`, which refuses under the draft W1b.
+
+| Test | Pins |
+|---|---|
+| `admin::tests::transfer_verbs::requests::w6_request_flags_refuse_their_misuse` | Sixteen argument lists, each 400 `invalid_arguments` with its exact refusal and no echoed value: `--request` with `--request-file`, `--operation` or a staged run's flag; an `n` of 10 or a letter; no `--tenant`, an uppercase one, no evidence target, or no authority target; `--tenant` on `work` or `transfer-stage` without `--request`; an evidence flag on `transfer` or `transfer-stage` without it; and `status --request` |
+| `…::requests::w6_each_verb_reads_its_request_first_through_its_evidence_target` | From the command line, each verb's first request is one GET of `requests/v1/{step}/7.json` under the evidence target's prefix, to a loopback endpoint that answers 404, and the verb refuses `drv_request_missing`. An evidence key file that cannot be read refuses `invalid_shared_key`, and no request is sent |
+| `…::requests::w6_transfer_runs_over_the_bytes_its_xfer_request_references` | The transfer runs over the referenced TransferRequest's exact bytes, as `--request-file`'s. The marker names the request's raw SHA-256. The same `n` again is `drv_request_consumed` and writes nothing. The next `n`, for the same TransferRequest, is the idempotent replay |
+| `…::requests::w6_a_refused_xfer_request_writes_nothing` | Six rows, each refused with nothing written: another tenant's request, no request, an unretained TransferRequest, another tenant's TransferRequest or one naming another authority (each refused as `--request-file`'s bytes are), and a marker that cannot be written (`drv_request_unavailable`) |
+| `…::requests::w6_transfer_stage_reads_the_operation_its_stage_request_names` | `transfer-stage --request` reads the named operation's stage, and the marker is its only write. Another tenant's operation, or none, refuses before the marker |
+| `…::requests::w6_work_runs_t_for_the_transfer_its_work_request_names` | `work --request` runs T of the named transfer, as `--operation` does, and the suffix keeps custody. The marker precedes any sweep, claim or write: when it cannot be written, nothing is. Another tenant's operation refuses before the marker |
+| `trusted_invocation::tests::w6_evidence_pair_connects_the_evidence_target_it_read` | One read of the evidence target file, and only its explicit key file: the connector gets exactly the parsed target, and the pair's prefix is its scope prefix. An unreadable file, or a target with a coordination container, refuses before anything is connected |
+
+**Red.** The request mode is new code, so its red is the R-mutants, which restore the pre-change behaviour. W6-R1 to W6-R3 remove `--request` from each verb's flags, W6-R4 refuses an `xfer` request, and W6-R5 refuses a `work` or `stage` request. All five are killed (below).
+
+**Mutants** (`mutations-w6a.ps1` over `mutate2.ps1`, in the S5 session files; results in `w6a-mutants.txt` and `w6a-mutants-2.txt`). Each is one exact, unique replacement, restored and hash-checked after its run. The selectors are `server::tenant_provisioning::admin::tests::transfer_verbs`, `server::tenant_provisioning::trusted_invocation::tests::w6_` and `server::tenant_provisioning::drv_request`, with a baseline of 111 passed, 0 failed. All 26 are killed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| W6-R1 | `transfer` takes no `--request` (pre-change flags) (R) | the flags test and the command-line test |
+| W6-R2 | `transfer-stage` takes no `--request` or `--tenant` (pre-change flags) (R) | the flags test and the command-line test |
+| W6-R3 | `work` takes no `--request` or `--tenant` (pre-change flags) (R) | the flags test and the command-line test |
+| W6-R4 | `transfer` refuses an `xfer` request (R) | the `xfer` test, the refused-`xfer` test and the command-line test |
+| W6-R5 | A `work` or `stage` request is refused (R) | the `work` test, the `stage` test and the command-line test |
+| W6-M1 | No single-use marker is written | the `xfer` test, the refused-`xfer` test, the `work` test and the `stage` test |
+| W6-M2 | The marker is written outside the operation records' root | the `xfer` test, the `stage` test, the `work` test and the refused-`xfer` test |
+| W6-M3 | `xfer`: the marker is written after the transfer is accepted | the refused-`xfer` test |
+| W6-M4 | `xfer`: the marker is written before the authority check | the refused-`xfer` test |
+| W6-M5 | `work` and `stage`: the operation's tenant is not compared | the `work` test and the `stage` test |
+| W6-M6 | `work` and `stage`: the operation is neither loaded nor checked before the marker | the `work` test and the `stage` test |
+| W6-M7 | `work` and `stage`: the request's marker is not written | the `work` test and the `stage` test |
+| W6-M8 | The request is always read at `n` 0 | the `xfer` test, the `work` test, the `stage` test and the command-line test |
+| W6-M9 | `transfer-stage` reads the `work` step's request | the `stage` test and the command-line test |
+| W6-M10 | `work` reads the `stage` step's request | the `work` test and the command-line test |
+| W6-M11 | The parser's exclusions are dropped | the flags test |
+| W6-M12 | `--request`'s digit is read as 0 | the command-line test |
+| W6-M13 | `--request` takes several digits | the flags test |
+| W6-M14 | `--tenant` is not checked as 32 lowercase hex | the flags test |
+| W6-M15 | `--request` does not need the evidence target | the flags test |
+| W6-M16 | `--request` does not need the authority target | the flags test |
+| W6-M17 | `transfer` and `transfer-stage` take the evidence flags without `--request` | the flags test |
+| W6-M18 | `work` and `transfer-stage` take `--tenant` without `--request` | the flags test |
+| W6-M19 | The evidence key file is not passed to the evidence pair | the command-line test |
+| W6-M20 | The evidence pair reads no key file | the command-line test |
+| W6-M21 | The evidence pair's prefix is not the target's scope prefix | the command-line test and the evidence-pair test |
+
+The tests are named by their middle words. All but one are `admin::tests::transfer_verbs::requests::`: the flags test is `w6_request_flags_refuse_their_misuse`, the command-line test `w6_each_verb_reads_its_request_first_through_its_evidence_target`, the `xfer` test `w6_transfer_runs_over_the_bytes_its_xfer_request_references`, the refused-`xfer` test `w6_a_refused_xfer_request_writes_nothing`, the `stage` test `w6_transfer_stage_reads_the_operation_its_stage_request_names` and the `work` test `w6_work_runs_t_for_the_transfer_its_work_request_names`. The evidence-pair test is `trusted_invocation::tests::w6_evidence_pair_connects_the_evidence_target_it_read`.
+
+**The disk incident.** The first campaign ran out of disk at W6-M4. `mutate2.ps1` wrote the mutant before its `try`, so the failed write left `admin.rs` empty. Every later mutant then either could not find its text or did not compile (W6-M20's first run). The tree was restored from git, and stale target directories were deleted. `mutate2.ps1` now writes the mutant inside its `try`, so a failed write still restores the file. W6-M4 to W6-M21 ran again on `d5bf9a53` (`w6a-mutants-2.txt`). W6-R1 to W6-M3 ran on `2d92f38f`, whose Rust code is `d5bf9a53`'s: the rebase onto `c87a9731` changed only the qualify suite's pins.
+
+**The qualify suite.** `qualify-disposable-writer.test.ps1` pins `admin.rs` lines (`Test-RustLine`). On `d5bf9a53` it passed 2789 checks; W6a changes none of the lines it pins.
+
+**W6a validation**, of `f3d934ca`: `d5bf9a53` merged with HA `23f58f40` (`59f65f5c`), plus its validation fixes:
+- `cargo fmt --all -- --check`: clean.
+- `s8-scenarios.test.ps1`: 603 checks passed.
+- `cargo test --locked --features server --lib --no-fail-fast`: 4345 passed, 0 failed, 17 ignored. The first run, on `59f65f5c`, failed one test outside the campaign's selectors: `campaign_binding::tests::e7_the_cli_stage_verb_takes_the_operation_and_the_authority_target` pinned `transfer-stage --tenant` as an unknown option. W6a gives `transfer-stage` that flag, so the row now pins W6a's refusal by name, up to its `; usage`.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean. The first run flagged W6a's nested evidence-flag check (`collapsible_if`). It is one let-chain now. W6-M17 ran again on that form as W6-M17b (`w6a-mutants-3.txt`), and the flags test kills it; the script carries the new text.
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+- `qualify-disposable-writer.test.ps1`: 2789 checks passed.
