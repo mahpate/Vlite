@@ -1527,7 +1527,9 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 
 /// Item 8, the G view: every reader without an authentic accepted input
 /// refuses `qualification_missing`, naming the input it lacks, so no
-/// invocation qualifies a suffix yet (G's finalized contract).
+/// invocation qualifies a suffix yet (G's finalized contract). A reader
+/// still stubbed names it as having no authentic input; S2's wired readers
+/// (P5, `live_s2`) name the S2 evidence this world lacks, with P2's reason.
 #[test]
 fn item8_g_refuses_every_reader_without_an_authentic_input() {
     let live = Live::new();
@@ -1584,8 +1586,13 @@ fn item8_g_refuses_every_reader_without_an_authentic_input() {
             (StatusCode::CONFLICT, "qualification_missing"),
             "{reader}"
         );
+        let reason = if matches!(reader, "runtime" | "capacity_file" | "verify_capacity") {
+            "DD-009 decision 41 (S2): D9 "
+        } else {
+            "no authentic"
+        };
         assert!(
-            error.message.contains("no authentic"),
+            error.message.contains(reason),
             "{reader}: {}",
             error.message
         );
