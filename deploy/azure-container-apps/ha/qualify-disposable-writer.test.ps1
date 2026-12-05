@@ -3866,8 +3866,8 @@ try {
         $e3Scans.Count -eq 225 -and $e3Foundation.Count -eq $e3Scans.Count + 4 -and
         (& $e3Shape ($e3Rehearsal | Select-Object -First $e3Scans.Count)) -ceq (& $e3Shape ($e3Foundation | Select-Object -First $e3Scans.Count)) -and
         @($e3Rehearsal | Select-Object -First $e3Scans.Count | Where-Object { $_.phase -cne 'rehearsal' -or $_.step -cne 'c4' }).Count -eq 0 -and
-        (& $e3Shape ($e3Rehearsal | Select-Object -Skip ($e3Scans.Count + 56))) -ceq (& $e3Shape (@($e3RunCleanup) +
-            @($e3RunLedger | ForEach-Object { Get-VLiteS8GetCommand 'cleanup' (Get-VLiteS8OperationId $_) $_.id 'absence-reread' })))) 'R2c: the rehearsal list is not C4''s scans, then 50 probe and 6 export commands, then cleanup over the run and its re-read of every ledgered resource'
+        (& $e3Shape ($e3Rehearsal | Select-Object -Skip ($e3Scans.Count + 62))) -ceq (& $e3Shape (@($e3RunCleanup) +
+            @($e3RunLedger | ForEach-Object { Get-VLiteS8GetCommand 'cleanup' (Get-VLiteS8OperationId $_) $_.id 'absence-reread' })))) 'R2c: the rehearsal list is not C4''s scans, then 56 probe and 6 export commands, then cleanup over the run and its re-read of every ledgered resource'
     $e3ProbeListed = @($e3Rehearsal | Where-Object { $_.step -ceq 'safety-probe' })
     # With the approval the foundation ran C4's scans before the stop, so the rehearsal's list starts with the probes.
     $e3HadApproval = $e3TwoPlan.plan.Contains('producerPolicyApproval')
@@ -3880,9 +3880,16 @@ try {
         (& $e3Shape $e3Approved) -ceq (& $e3Shape ($e3Rehearsal | Select-Object -Skip $e3Scans.Count))) 'R2c: with the approval, the rehearsal list still holds C4''s collection'
     $e3Export = @($e3Rehearsal | Where-Object { $_.step -ceq 'export' })
     $e3Listing = "https://$hwAccount.blob.core.windows.net/s8-evidence?restype=container&comp=list&maxresults=1000"
-    Assert ($e3ProbeListed.Count -eq 50 -and [array]::IndexOf($e3Rehearsal, $e3ProbeListed[0]) -eq $e3Scans.Count -and
-        @($e3ProbeListed | Where-Object { $_.method -ceq 'PUT' }).Count -eq 14 -and
-        @($e3ProbeListed | Where-Object { $_.method -ceq 'PUT' -and (Get-VLiteS8SortedKeys $_.body) -cne 'dropped,from' }).Count -eq 0 -and
+    # R2b: the imported registry is never probed, so it has no probe command; each PUT names its target's creation by its
+    # create's operation, and is followed by the operation polls a 2xx would start.
+    $e3ProbePuts = @($e3ProbeListed | Where-Object { $_.method -ceq 'PUT' })
+    $e3ProbeAt = @(for ($i = 0; $i -lt $e3ProbeListed.Count; $i++) { if ($e3ProbeListed[$i].method -ceq 'PUT') { $i } })
+    Assert ($e3ProbeListed.Count -eq 56 -and [array]::IndexOf($e3Rehearsal, $e3ProbeListed[0]) -eq $e3Scans.Count -and
+        $e3ProbePuts.Count -eq 12 -and @($e3ProbeListed | Where-Object { $_.path -ceq (Get-VLiteS8ArmExactPath @($e3TwoPlan.plan.imports.Keys)[0]) }).Count -eq 0 -and
+        @($e3ProbePuts | Where-Object { (ConvertTo-VLiteS8Canonical $_.body) -cne (ConvertTo-VLiteS8Canonical ([ordered]@{ from = 'creation'
+            operationId = (Get-VLiteS8OperationId (Get-VLiteS8OwnedEntry $e3TwoPlan.plan ($_.path.Substring(0, $_.path.IndexOf('?'))))) })) }).Count -eq 0 -and
+        @($e3ProbeAt | Where-Object { $e3ProbeListed[$_ + 1].purpose -cne 'until-operation-terminal' -or $e3ProbeListed[$_ + 1].method -cne 'GET' }).Count -eq 0 -and
+        @($e3ProbeListed | Where-Object { $_.purpose -ceq 'until-operation-terminal' }).Count -eq 12 -and
         (& $e3Shape $e3Export) -ceq (@("RUN az evidence-token", "GET $e3Listing list", "GET $e3Listing&marker=<marker> list",
             "GET https://$hwAccount.blob.core.windows.net/s8-evidence/<blob-name> export", "GET $e3Listing relist", "GET $e3Listing&marker=<marker> relist") -join "`n") -and
         (@($e3Export[0].arguments) -join ' ') -ceq ((Get-VLiteS8EvidenceTokenArguments) -join ' ')) "R2c: the probes' or the export's listed commands differ:`n$(& $e3Shape $e3Export)"
@@ -4560,24 +4567,35 @@ try {
         Refuses { Read-VLiteS8Ledger $hwTamperedPath $e3Two.plan } ('(?-i)\Aledger line ' + ($case[0] + 1) + ' ' + [regex]::Escape($case[2]) + '\z')
     }
     # R2c: the safety probes, run as the rehearsal runs them (its seams over this run's transport, the ledger read back from
-    # its file) on the run's resources, choose Plan's targets and send exactly Plan's probe commands. The fake honours both
-    # headers, so each PUT answers 412 and changes nothing, and their requests are taken back out of the run's.
+    # its file, an eligibility for the checkpoint stop after a clean C4, and a gate per target) on the run's resources,
+    # choose Plan's targets and send exactly Plan's probe commands, less the operation polls a 2xx would start. The fake
+    # honours both headers, so each PUT answers 412 and changes nothing, and their requests are taken back out of the run's.
+    # The imported registry, which phase 1's process created, is recorded not sent, with no request (R2b).
     $r2cFrom = $e3Arm.Requests.Count
     $r2cRecords = [Collections.Generic.List[object]]::new()
+    $r2cGated = [Collections.Generic.List[string]]::new()
     $r2cLedger = Read-VLiteS8Ledger $e3LedgerTwo $e3Two.plan
-    $r2cProbed = Invoke-VLiteS8SafetyProbes -Plan $e3Two.plan -Ledger $r2cLedger -Seams (New-VLiteS8SafetyProbeSeams -Transport $e3Transport -Persist { param($Record) $r2cRecords.Add($Record) }.GetNewClosure())
+    $r2cEligibility = New-VLiteS8ProbeEligibility -Plan $e3Two.plan -StopMessage $script:VLiteS8NoPolicyCheckpoint `
+        -C4 ([ordered]@{ scans = 1; result = 'CANDIDATE'; codes = [string[]]@() })
+    $r2cSeams = New-VLiteS8SafetyProbeSeams -Transport $e3Transport -Persist { param($Record) $r2cRecords.Add($Record) }.GetNewClosure() `
+        -TargetGate { param($Target) $r2cGated.Add("$($Target.index) $($Target.type) $($Target.id)") }.GetNewClosure()
+    $r2cProbed = Invoke-VLiteS8SafetyProbes -Plan $e3Two.plan -Ledger $r2cLedger -Seams $r2cSeams -Eligibility $r2cEligibility
     $r2cSent = @($e3Arm.Requests | Select-Object -Skip $r2cFrom)
     $e3Arm.Requests.RemoveRange($r2cFrom, $e3Arm.Requests.Count - $r2cFrom)
     $r2cLine = { param($Request) "$($Request.method) $($Request.path)" + $(if ($Request.method -ceq 'PUT') { ' ' + (ConvertTo-VLiteS8Canonical $Request.headers) } else { '' }) }
     $r2cSentLines = @($r2cSent | ForEach-Object { & $r2cLine $_ })
-    $r2cListedLines = @($e3ProbeListed | ForEach-Object { & $r2cLine $_ })
+    $r2cListedLines = @($e3ProbeListed | Where-Object { $_.purpose -cne 'until-operation-terminal' } | ForEach-Object { & $r2cLine $_ })
     $r2cTargets = Get-VLiteS8SafetyProbeTargets $e3Two.plan $r2cLedger
     $r2cPlanned = Get-VLiteS8SafetyProbePlanTargets $e3Two.plan
     Assert ($r2cTargets.Count -eq 7 -and (@($r2cTargets | ForEach-Object { $_.id }) -join ',') -ceq
         (@($r2cPlanned | ForEach-Object { $_.id }) -join ',')) 'R2c: the run probes other targets than Plan lists'
+    Assert (($r2cGated -join '|') -ceq (@(for ($i = 0; $i -lt 7; $i++) { "$($i + 1) $($r2cTargets[$i].type) $($r2cTargets[$i].id)" }) -join '|')) "R2c: the runner did not gate each target once, in order: $($r2cGated -join ' | ')"
     Assert ($r2cProbed.Count -eq 14 -and $r2cRecords.Count -eq 14 -and (@($r2cProbed | ForEach-Object { "$($_.kind):$($_.outcome)" }) -join ',') -ceq
-        ((@('honoured') * 4 + @('answer') + @('honoured') * 2 | ForEach-Object { "IfNoneMatch:$_,IfMatch:$_" }) -join ',')) "R2c: the probes on the run's resources did not all answer as the fake does: $(@($r2cProbed | ForEach-Object { "$($_.type) $($_.kind):$($_.outcome)" }) -join ', ')"
+        ((@('inconclusive') + @('honoured') * 3 + @('answer') + @('honoured') * 2 | ForEach-Object { "IfNoneMatch:$_,IfMatch:$_" }) -join ',') -and
+        @($r2cProbed | Select-Object -First 2 | Where-Object { $_.skipped -cne $script:VLiteS8SafetyProbeNoCreation }).Count -eq 0 -and
+        @($r2cProbed | Select-Object -Skip 2 | Where-Object { $null -ne $_.skipped }).Count -eq 0) "R2c: the probes on the run's resources did not all answer as the fake does: $(@($r2cProbed | ForEach-Object { "$($_.type) $($_.kind):$($_.outcome)" }) -join ', ')"
     Assert (($r2cSentLines -join "`n") -ceq ($r2cListedLines -join "`n")) "R2c: the probes sent other requests than Plan listed:`n$($r2cSentLines -join "`n")"
+    Assert ($null -eq (Get-VLiteS8ProbeEligibilityState $r2cEligibility)) 'R2c: the runner left its eligibility unspent'
     # -Mode Cleanup over phase 2's files (ruling 5), as the operator runs it: S3's core through the command line's
     # wrapper, with this run's ledger, baseline and evidence folder. The run actor's evidence grant read back, so cleanup
     # requires the exporter's export, from this same invocation. Export-E3Evidence writes the world's evidence container
@@ -4866,6 +4884,10 @@ try {
         @($e3Two.plan, 'a probe with both headers', (& $r2cChanged { param($c) $c.headers = @{ 'If-None-Match' = '*'; 'If-Match' = '"vlite-s8-probe-mismatch"' } }), 'probes beyond'),
         @($e3Two.plan, 'a probe without a header', (& $r2cChanged { param($c) $c.Remove('headers') }), 'probes beyond'),
         @($e3Two.plan, 'a probe with a body of its own', (& $r2cChanged { param($c) $c.body = @{ location = 'westus2' } }), 'probes beyond'),
+        @($e3Two.plan, 'a probe of the imported registry', (& $r2cChanged { param($c) $c.path = Get-VLiteS8ArmExactPath @($e3Two.plan.imports.Keys)[0]
+                $c.body = [ordered]@{ from = 'creation'; operationId = 'create-registry' } }), 'probes beyond'),
+        @($e3Two.plan, 'a probe naming another target''s creation', (& $r2cChanged { param($c) $c.body.operationId = 'create-account' }), 'probes beyond'),
+        @($e3Two.plan, 'a probe of the readback''s body', (& $r2cChanged { param($c) $c.body = [ordered]@{ dropped = [string[]]@('id'); from = 'readback-before' } }), 'probes beyond'),
         @($phase1Plan, 'a probe in phase 1', $r2cPut, 'probes beyond'),
         @($e3Two.plan, 'the listing of another container', (New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' $r2cList.Replace('/s8-evidence?', '/s8-data?') 'list'), 'reaches beyond the run''s evidence container'),
         @($e3Two.plan, 'a page by a marker of its own', (New-VLiteS8UrlCommand 'rehearsal' 'export' 'GET' "$r2cList&marker=m1" 'list'), 'reaches beyond the run''s evidence container'),
@@ -5307,7 +5329,7 @@ try {
         # R2c: with the approval, the rehearsal's planned stop follows the foundation, whose collection C4's was: its own
         # requests begin with the probes, and pass its scope.
         $hwPolicyRehearsal = @($hwPolicyPlan.rehearsal)
-        Assert ($hwPolicyRehearsal.Count -eq 737 -and $hwPolicyRehearsal[0].step -ceq 'safety-probe' -and @($hwPolicyRehearsal | Where-Object { $_.step -ceq 'c4' }).Count -eq 0 -and
+        Assert ($hwPolicyRehearsal.Count -eq 743 -and $hwPolicyRehearsal[0].step -ceq 'safety-probe' -and @($hwPolicyRehearsal | Where-Object { $_.step -ceq 'c4' }).Count -eq 0 -and
             (ConvertTo-VLiteS8Canonical $hwPolicyRehearsal) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8RehearsalCommands $hwStop.Result.plan))) "R2c: with the approval, the rehearsal's own requests are not the probes, the export and cleanup ($($hwPolicyRehearsal.Count))"
         Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyRehearsal -Rehearsal
         # A packet that is not CANDIDATE stops phase 2 with its result and codes: here a job that no plan admitted appears
