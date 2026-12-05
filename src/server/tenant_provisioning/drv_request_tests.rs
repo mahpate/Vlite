@@ -969,7 +969,7 @@ fn negative_nonprofile_strings() {
     for value in ["x".repeat(4097), "\u{e9}".into(), "\u{1f}".into()] {
         let mut envelope = fixture_json("xfer");
         envelope["values"]["request"]["retention_revision"] = json!(value);
-        refused("xfer", &envelope, "");
+        refused("xfer", &envelope, "request has invalid form");
     }
 }
 
@@ -1013,7 +1013,7 @@ fn negative_suffix_fence_zero_and_out_of_range() {
     for fence in [0, MAX_SAFE_UINT + 1] {
         let mut envelope = fixture_json("suffix");
         envelope["values"]["suffix_fence"] = json!(fence);
-        refused("suffix", &envelope, "");
+        refused("suffix", &envelope, "suffix_fence");
     }
 }
 
@@ -1107,6 +1107,44 @@ fn additional_per_step_forms_and_boundaries() {
         "suffix",
     )
     .unwrap();
+}
+
+#[test]
+fn malformed_values_name_the_field_without_echoing_input() {
+    for (step, field) in [
+        ("d9", "candidate"),
+        ("d9", "c4_packet"),
+        ("d9", "expected_candidate_digest"),
+        ("d9", "idempotency_key"),
+        ("xfer", "request"),
+        ("work", "operation_id"),
+        ("stage", "operation_id"),
+        ("suffix", "operation_id"),
+        ("suffix", "suffix_attempt"),
+        ("suffix", "suffix_fence"),
+        ("suffix", "campaign_binding"),
+        ("suffix", "c4_foundation"),
+        ("suffix", "c4_live"),
+        ("suffix", "successor_route"),
+    ] {
+        for malformed in [json!({"secret": "must-not-echo"}), Value::Null] {
+            let mut envelope = fixture_json(step);
+            envelope["values"][field] = malformed;
+            let store = fixture_store(step, serde_json::to_vec(&envelope).unwrap());
+            let error = read_step(&store, step).unwrap_err();
+            assert_eq!(error.code, "drv_request_invalid");
+            assert!(
+                error.message.contains(&format!("{field} has invalid form")),
+                "{}",
+                error.message
+            );
+            assert!(!error.message.contains("must-not-echo"));
+            assert_eq!(store.0.lock().unwrap().puts, 0);
+        }
+        let mut envelope = fixture_json(step);
+        envelope["values"].as_object_mut().unwrap().remove(field);
+        refused(step, &envelope, field);
+    }
 }
 
 fn retained_artifact() -> (Memory, ArtifactRef, Vec<u8>) {

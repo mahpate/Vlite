@@ -26,6 +26,9 @@ pub(in crate::server) struct Expected<'a> {
 
 pub(in crate::server) trait StepValues: DeserializeOwned + Serialize {
     const STEPS: &'static [&'static str];
+    fn check_fields(_value: &serde_json::Value) -> Result<(), &'static str> {
+        Ok(())
+    }
     fn check(&self) -> Result<(), &'static str>;
 }
 
@@ -65,6 +68,13 @@ pub(in crate::server) struct SuffixValues {
 impl StepValues for D9Values {
     const STEPS: &'static [&'static str] = &["d9"];
 
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<ArtifactRef>(value, "c4_packet")?;
+        field::<ArtifactRef>(value, "candidate")?;
+        field::<TaggedDigest>(value, "expected_candidate_digest")?;
+        field::<String>(value, "idempotency_key")
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         form(
             artifact_form(&self.c4_packet, MAX_ARTIFACT_BYTES),
@@ -87,6 +97,10 @@ impl StepValues for D9Values {
 impl StepValues for XferValues {
     const STEPS: &'static [&'static str] = &["xfer"];
 
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<ArtifactRef>(value, "request")
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         form(artifact_form(&self.request, MAX_ARTIFACT_BYTES), "request")
     }
@@ -94,12 +108,26 @@ impl StepValues for XferValues {
 impl StepValues for OperationValues {
     const STEPS: &'static [&'static str] = &["work", "stage"];
 
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<String>(value, "operation_id")
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         form(super::is_hex(&self.operation_id, 32), "operation_id")
     }
 }
 impl StepValues for SuffixValues {
     const STEPS: &'static [&'static str] = &["suffix"];
+
+    fn check_fields(value: &serde_json::Value) -> Result<(), &'static str> {
+        field::<String>(value, "operation_id")?;
+        field::<String>(value, "suffix_attempt")?;
+        field::<u64>(value, "suffix_fence")?;
+        field::<ArtifactRef>(value, "campaign_binding")?;
+        field::<ArtifactRef>(value, "c4_foundation")?;
+        field::<ArtifactRef>(value, "c4_live")?;
+        field::<ArtifactRef>(value, "successor_route")
+    }
 
     fn check(&self) -> Result<(), &'static str> {
         form(super::is_hex(&self.operation_id, 32), "operation_id")?;
@@ -129,6 +157,14 @@ impl StepValues for SuffixValues {
 
 fn form(valid: bool, field: &'static str) -> Result<(), &'static str> {
     if valid { Ok(()) } else { Err(field) }
+}
+
+fn field<T: DeserializeOwned + Serialize>(
+    value: &serde_json::Value,
+    name: &'static str,
+) -> Result<(), &'static str> {
+    let decoded: T = serde_json::from_value(value[name].clone()).map_err(|_| name)?;
+    canonical(&decoded).map(|_| ()).map_err(|_| name)
 }
 
 fn tagged_form(digest: &TaggedDigest, domain: &str) -> bool {
@@ -297,6 +333,8 @@ pub(in crate::server) fn read<V: StepValues>(
             return Err(invalid(step, n, &format!("{field} has invalid form")));
         }
     }
+    V::check_fields(&fields["values"])
+        .map_err(|field| invalid(step, n, &format!("{field} has invalid form")))?;
     let envelope: Envelope<V> = serde_json::from_slice(&blob.bytes)
         .map_err(|_| invalid(step, n, "values or envelope fields are malformed"))?;
     let encoded = canonical(&envelope).map_err(|check| invalid(step, n, check))?;
@@ -423,7 +461,7 @@ fn check_prefix(prefix: &str, step: &str, n: u64) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, &'static str> {
+pub(super) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, &'static str> {
     // G's restricted profile makes sorted JSON maps canonical without JCS.
     fn string(s: &str) -> bool {
         s.len() <= 4096 && s.bytes().all(|b| (0x20..=0x7e).contains(&b))

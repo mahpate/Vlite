@@ -350,7 +350,7 @@ impl Connection {
     }
 
     fn save(&self, request: &Value) -> Vec<u8> {
-        let bytes = encode(request);
+        let bytes = drv_request::canonical(request).unwrap();
         self.evidence.memory.set_raw(
             &format!("{EVIDENCE}requests/v1/d9/{}.json", request["n"]),
             &bytes,
