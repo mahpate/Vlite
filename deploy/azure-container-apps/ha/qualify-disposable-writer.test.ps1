@@ -3394,7 +3394,7 @@ try {
         work = [ordered]@{ operation_id = $hwOperation }
         stage = [ordered]@{ operation_id = $hwOperation }
         suffix = [ordered]@{ operation_id = $hwOperation; suffix_attempt = 'worker-0123456789abcdef0123456789abcdef'; suffix_fence = 2
-            campaign_binding = (New-HwRef 'bd' 4096); c4_foundation = (New-HwRef 'f0' 8192); c4_live = (New-HwRef '1e' 2048) } }
+            campaign_binding = (New-HwRef 'bd' 4096); c4_foundation = (New-HwRef 'f0' 8192); c4_live = (New-HwRef '1e' 2048); successor_route = (New-HwRef '5e' 512) } }
     $hwReads = [Collections.Generic.List[string]]::new()
     $hwRead = { param($Result) $hwReads.Add("$($Result.step)-$($Result.n)"); 'output' }.GetNewClosure()
     function Get-HwJob([string]$Slot) { "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-$Slot" }
@@ -3512,8 +3512,13 @@ try {
     $hwArmAt = $e3Arm.Requests.Count
     $hwEvidenceAt = $e3World.State.Evidence.Count
     foreach ($case in @(
-        @({ param($v) $v.Remove('c4_live') }, 'the suffix request takes exactly the values \[c4_foundation, c4_live, campaign_binding, operation_id, suffix_attempt, suffix_fence\]'),
-        @({ param($v) $v.successor_route = (New-HwRef '5a' 512) }, 'the suffix request takes exactly the values'),
+        @({ param($v) $v.Remove('c4_live') }, 'the suffix request takes exactly the values \[c4_foundation, c4_live, campaign_binding, operation_id, successor_route, suffix_attempt, suffix_fence\]'),
+        @({ param($v) $v.Remove('successor_route') }, 'the suffix request takes exactly the values'),
+        @({ param($v) $v.successor_route_file = '/run/vlite/route.json' }, 'the suffix request takes exactly the values'),
+        @({ param($v) $v.successor_route.byte_length = 16385 }, 'the suffix request''s value successor_route is not a valid route-artifact'),
+        @({ param($v) $v.successor_route.byte_length = 0 }, 'the suffix request''s value successor_route is not a valid route-artifact'),
+        @({ param($v) $v.successor_route.name = 'objects/' + ('5f' * 32) }, 'the suffix request''s value successor_route is not a valid route-artifact'),
+        @({ param($v) $v.successor_route.media_type = 'text/plain' }, 'the suffix request''s value successor_route is not a valid route-artifact'),
         @({ param($v) $v.suffix_fence = 0 }, 'the suffix request''s value suffix_fence is not a valid fence'),
         @({ param($v) $v.suffix_fence = '2' }, 'the suffix request''s value suffix_fence is not a valid fence'),
         @({ param($v) $v.suffix_fence = 2.5 }, 'the suffix request''s value suffix_fence is not a valid fence'),
@@ -3541,7 +3546,7 @@ try {
     $hwSuffix = Invoke-HwRequest 'suffix'
     $hwSuffixBlob = $e3World.State.Blobs[$hwUrl + 'requests/v1/suffix/0.json']
     Assert ($hwSuffix.n -eq 0 -and $hwSuffix.status -ceq 'Succeeded' -and $null -ne $hwSuffixBlob -and [Convert]::ToBase64String($hwSuffixBlob.Bytes) -ceq
-        [Convert]::ToBase64String((ConvertTo-VLiteS8DrvRequest (Get-VLiteS8PlanRequestStep $e3Two.plan 'suffix') $runId $hwTenant $hwDigest 0 $hwValues.suffix))) 'W6: the suffix step did not publish its six values'
+        [Convert]::ToBase64String((ConvertTo-VLiteS8DrvRequest (Get-VLiteS8PlanRequestStep $e3Two.plan 'suffix') $runId $hwTenant $hwDigest 0 $hwValues.suffix))) 'W6: the suffix step did not publish its seven values'
     # A request step runs only in a job created before the checkpoint.
     $hwPartial = [Collections.Generic.List[object]]::new()
     foreach ($entry in $e3Two.ledger) { if ($entry.resourceId -cne (Get-HwJob 'suffix-1')) { $hwPartial.Add($entry) } }
@@ -4179,22 +4184,25 @@ try {
     Assert (($admittedSteps -join "`n") -ceq ($productionSteps -join "`n")) "The production catalog is not the seed and binding steps:`n$($admittedSteps -join "`n")"
     Assert ("vha-s8-$runId-drv-binding".Length -eq 31 -and $script:VLiteS8SeedDimensions -ceq '8') 'The binding job name is not 31 characters, or the seed does not pin 8 dimensions'
     # Decision 41 (W6): every drv step after the checkpoint runs in a job pre-created for one planned (step, n). The table
-    # is ONE place, provisional until the coordinator lands S5's section 1.8 addendum (its draft a6ecdad3): each step's
-    # verb, request flag, pool and values' types. The jobs are named for (step, n), suffix-9 at 32 characters the longest.
+    # is ONE place, the frozen section 1.8 addendum's (dd009-d9-v1-values.md sections A and C, amendment 1 folded in): each
+    # step's verb, request flag and values' types, and the harness's pools. The jobs are named for (step, n), suffix-9 at 32
+    # characters the longest.
     $hwTable = @(foreach ($step in (Get-VLiteS8RequestSteps $runId)) { "$($step.step)|$(@($step.verb) -join ' ')|$($step.flag)|$($step.pool)|$(ConvertTo-VLiteS8Canonical $step.values)|$(@($step.jobs) -join ',')" })
     Assert (($hwTable -join "`n") -ceq (@(
             "d9|tenant-deployment d9-accept|--request|2|{""c4_packet"":""artifact"",""candidate"":""artifact"",""expected_candidate_digest"":""candidate-digest"",""idempotency_key"":""hex64""}|vha-s8-$runId-drv-d9-0,vha-s8-$runId-drv-d9-1",
             "xfer|tenant-deployment transfer|--request|2|{""request"":""artifact""}|vha-s8-$runId-drv-xfer-0,vha-s8-$runId-drv-xfer-1",
             "work|tenant-deployment work|--request|2|{""operation_id"":""operation""}|vha-s8-$runId-drv-work-0,vha-s8-$runId-drv-work-1",
             "stage|tenant-deployment transfer-stage|--request|3|{""operation_id"":""operation""}|vha-s8-$runId-drv-stage-0,vha-s8-$runId-drv-stage-1,vha-s8-$runId-drv-stage-2",
-            ("suffix|tenant-deployment work|--suffix-request|3|{""c4_foundation"":""artifact"",""c4_live"":""artifact"",""campaign_binding"":""artifact"",""operation_id"":""operation"",""suffix_attempt"":""attempt"",""suffix_fence"":""fence""}|" +
-                "vha-s8-$runId-drv-suffix-0,vha-s8-$runId-drv-suffix-1,vha-s8-$runId-drv-suffix-2")) -join "`n")) "The request-step table is not the addendum draft's:`n$($hwTable -join "`n")"
-    # The envelope encoder reproduces S5's five golden envelopes (s5-d9-values-vectors-a6ecdad3.txt) byte for byte: their
-    # length and raw SHA-256, over the draft's fixture (run 0123456789ab, n 0, binding digest b1 x 32).
+            ("suffix|tenant-deployment work|--suffix-request|3|{""c4_foundation"":""artifact"",""c4_live"":""artifact"",""campaign_binding"":""artifact"",""operation_id"":""operation"",""successor_route"":""route-artifact"",""suffix_attempt"":""attempt"",""suffix_fence"":""fence""}|" +
+                "vha-s8-$runId-drv-suffix-0,vha-s8-$runId-drv-suffix-1,vha-s8-$runId-drv-suffix-2")) -join "`n")) "The request-step table is not the frozen addendum's:`n$($hwTable -join "`n")"
+    # The envelope encoder reproduces the frozen addendum's six golden envelopes byte for byte, read from the committed
+    # vectors file the product's tests read too (dd009-d9-v1-values-vectors.txt): each JSON line exactly, and its header's
+    # length and raw SHA-256, over the addendum's fixture (run 0123456789ab, n 0, binding digest b1 x 32). The sixth is
+    # xfer's with a real quoted ETag as its retention_revision, where two encoders' escaping diverges.
     $hwGoldenSteps = Get-VLiteS8RequestSteps '0123456789ab'
     $hwGoldenDigest = [ordered]@{ algorithm = 'sha256'; domain = 'vlite.s8-c4-binding/1'; value = ('b1' * 32) }
-    function New-HwGoldenRef([string]$Pair, [long]$Length) {
-        [ordered]@{ name = 'objects/' + ($Pair * 32); raw_sha256 = ($Pair * 32); byte_length = $Length; media_type = 'application/json'; retention_revision = '0x8DD0000000000001' }
+    function New-HwGoldenRef([string]$Pair, [long]$Length, [string]$Revision = '0x8DD0000000000001') {
+        [ordered]@{ name = 'objects/' + ($Pair * 32); raw_sha256 = ($Pair * 32); byte_length = $Length; media_type = 'application/json'; retention_revision = $Revision }
     }
     $hwGoldenValues = @{
         d9 = [ordered]@{ c4_packet = (New-HwGoldenRef 'c4' 2048); candidate = (New-HwGoldenRef 'ca' 16384)
@@ -4203,15 +4211,29 @@ try {
         work = [ordered]@{ operation_id = 'fedcba9876543210fedcba9876543210' }
         stage = [ordered]@{ operation_id = 'fedcba9876543210fedcba9876543210' }
         suffix = [ordered]@{ operation_id = 'fedcba9876543210fedcba9876543210'; suffix_attempt = 'worker-0123456789abcdef0123456789abcdef'; suffix_fence = 2
-            campaign_binding = (New-HwGoldenRef 'bd' 4096); c4_foundation = (New-HwGoldenRef 'f0' 8192); c4_live = (New-HwGoldenRef '1e' 2048) } }
-    foreach ($golden in @(@('d9', 1071, '42102318c87c45c2766d61f11f5b98b93a549b998b0e168014921c04e700d5b4'),
-        @('xfer', 552, 'cda66f93e9ab57b530f20aad64c3240380b85120950e782989848a739d816a98'),
-        @('work', 335, '2b10ee17a5b2201ba06dd118cbfb9c9664fa8194f272345f6815f147134e0358'),
-        @('stage', 336, 'd9e562d47b67e879a77f9d4df2fe645e8c81fb677afc5fdad9df53df028ee97f'),
-        @('suffix', 1229, 'f2c3829f86d47a274109d983ec7233621f74466d5d0677fa7a5a97791ec97697'))) {
-        $hwBytes = ConvertTo-VLiteS8DrvRequest @($hwGoldenSteps | Where-Object { $_.step -ceq $golden[0] })[0] '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwGoldenValues[$golden[0]]
-        Assert ($hwBytes.Length -eq $golden[1] -and (Get-VLiteS8Sha256 $hwBytes) -ceq $golden[2]) "The $($golden[0]) envelope is not S5's golden one: $($utf8.GetString($hwBytes))"
+            campaign_binding = (New-HwGoldenRef 'bd' 4096); c4_foundation = (New-HwGoldenRef 'f0' 8192); c4_live = (New-HwGoldenRef '1e' 2048)
+            successor_route = (New-HwGoldenRef '5e' 512) } }
+    $hwVectorLines = [IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values-vectors.txt'))
+    $hwVectorCases = @{ 'd9' = @('d9', $hwGoldenValues.d9); 'xfer' = @('xfer', $hwGoldenValues.xfer); 'work' = @('work', $hwGoldenValues.work)
+        'stage' = @('stage', $hwGoldenValues.stage); 'suffix' = @('suffix', $hwGoldenValues.suffix)
+        'xfer, quoted ETag (escaping)' = @('xfer', [ordered]@{ request = (New-HwGoldenRef '7e' 1024 '"0x8DD0000000000001"') }) }
+    $hwVectorSeen = [Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $hwVectorLines.Count; $i++) {
+        if ($hwVectorLines[$i] -cnotmatch '\A## (?<label>[^:]+): (?<length>[0-9]+) bytes, sha256 (?<sha>[0-9a-f]{64})\z') { continue }
+        $hwLabel = $Matches['label']; $hwLength = [int]$Matches['length']; $hwSha = $Matches['sha']
+        Assert ($hwVectorCases.ContainsKey($hwLabel) -and $i + 1 -lt $hwVectorLines.Count) "The vectors file names an envelope the suite doesn't know: $hwLabel"
+        $hwLine = $hwVectorLines[$i + 1]
+        $hwLineBytes = [Text.Encoding]::ASCII.GetBytes($hwLine)
+        Assert ($hwLineBytes.Length -eq $hwLength -and (Get-VLiteS8Sha256 $hwLineBytes) -ceq $hwSha) "The vectors file's $hwLabel line is not its own header's length and SHA-256"
+        $hwCase = $hwVectorCases[$hwLabel]
+        $hwBytes = ConvertTo-VLiteS8DrvRequest @($hwGoldenSteps | Where-Object { $_.step -ceq $hwCase[0] })[0] '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwCase[1]
+        Assert ([string]::Equals($utf8.GetString($hwBytes), $hwLine, [StringComparison]::Ordinal) -and $hwBytes.Length -eq $hwLength -and
+            (Get-VLiteS8Sha256 $hwBytes) -ceq $hwSha) "The $hwLabel envelope is not the frozen golden one: $($utf8.GetString($hwBytes))"
+        $hwVectorSeen.Add($hwLabel)
     }
+    Assert (($hwVectorSeen -join '|') -ceq 'd9|xfer|work|stage|suffix|xfer, quoted ETag (escaping)') "The vectors file is not the frozen six envelopes: $($hwVectorSeen -join '|')"
+    Assert ([IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-d9-v1-values.md')).Contains(
+        '| `suffix` | 1503 | `fafa5e559eed0b511c35e3d91b1380fb10122cfed0f6735a25521ca065e6e644` |')) 'The addendum''s table does not carry the amended suffix vector'
     # An envelope's own fields refuse before any write: n at or past its pool or not an integer, the binding digest of
     # another domain or form, a malformed run ID or tenant.
     $hwD9Definition = @($hwGoldenSteps | Where-Object { $_.step -ceq 'd9' })[0]
@@ -4225,6 +4247,76 @@ try {
     foreach ($pair in @(@('0123456789AB', '0123456789abcdef0123456789abcdef'), @('0123456789a', '0123456789abcdef0123456789abcdef'), @('0123456789ab', ('0' * 31)), @('0123456789ab', 'synthetic'))) {
         Refuses { ConvertTo-VLiteS8DrvRequest $hwD9Definition $pair[0] $pair[1] $hwGoldenDigest 0 $hwGoldenValues.d9 } '(?-i)\Athe d9 request needs the run''s ID and tenant\z'
     }
+    # The frozen addendum's negative vectors (section G) that a producer can make, each refused before any write: n past
+    # its pool (one ASCII digit: a pool of 10 admits 9, never 10); a boolean or null anywhere; each value missing, or one
+    # unknown, at its level; a 4097-character string, U+00E9 or a C0 control; uppercase hex; a tagged digest of another
+    # domain or algorithm; an ArtifactRef not its content address, of 0 bytes or past its bound (1 MiB, or CR-I8-2's 16 KiB
+    # for successor_route); an envelope over 16 KiB.
+    $hwTen = [ordered]@{}
+    foreach ($key in @($hwD9Definition.Keys)) { $hwTen[$key] = $hwD9Definition[$key] }
+    $hwTen.pool = 10
+    $null = ConvertTo-VLiteS8DrvRequest $hwTen '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 9 $hwGoldenValues.d9
+    Refuses { ConvertTo-VLiteS8DrvRequest $hwTen '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 10 $hwGoldenValues.d9 } '(?-i)\Athe d9 request''s n is not below its pool of 10\z'
+    $hwC0 = [string][char]0x1F
+    $hwE9 = [string][char]0xE9
+    foreach ($case in @(
+        @('suffix', { param($v) $v.suffix_fence = $true }, 'suffix_fence is not a valid fence'),
+        @('suffix', { param($v) $v.suffix_attempt = $null }, 'suffix_attempt is not a valid attempt'),
+        @('suffix', { param($v) $v.suffix_attempt = 'a' * 4097 }, 'suffix_attempt is not a valid attempt'),
+        @('suffix', { param($v) $v.suffix_attempt = "worker-$hwE9" }, 'suffix_attempt is not a valid attempt'),
+        @('suffix', { param($v) $v.suffix_attempt = "worker-$hwC0" }, 'suffix_attempt is not a valid attempt'),
+        @('suffix', { param($v) $v.successor_route.retention_revision = '0x8DD' + $hwE9 }, 'successor_route is not a valid route-artifact'),
+        @('suffix', { param($v) $v.successor_route.byte_length = 16385 }, 'successor_route is not a valid route-artifact'),
+        @('suffix', { param($v) $v.successor_route.byte_length = $true }, 'successor_route is not a valid route-artifact'),
+        @('d9', { param($v) $v.c4_packet = $null }, 'c4_packet is not a valid artifact'),
+        @('d9', { param($v) $v.candidate.byte_length = $true }, 'candidate is not a valid artifact'),
+        @('d9', { param($v) $v.candidate.retention_revision = 'r' * 4097 }, 'candidate is not a valid artifact'),
+        @('d9', { param($v) $v.candidate.retention_revision = '0x8DD' + $hwC0 + '1' }, 'candidate is not a valid artifact'),
+        @('d9', { param($v) $v.candidate.name = 'objects/' + ('cb' * 32) }, 'candidate is not a valid artifact'),
+        @('d9', { param($v) $v.candidate.raw_sha256 = ('CA' * 32); $v.candidate.name = 'objects/' + ('CA' * 32) }, 'candidate is not a valid artifact'),
+        @('d9', { param($v) $v.candidate.media_type = $null }, 'candidate is not a valid artifact'),
+        @('d9', { param($v) $v.expected_candidate_digest.value = $null }, 'expected_candidate_digest is not a valid candidate-digest'),
+        @('d9', { param($v) $v.expected_candidate_digest.value = ('CD' * 32) }, 'expected_candidate_digest is not a valid candidate-digest'),
+        @('d9', { param($v) $v.expected_candidate_digest.algorithm = 'sha512' }, 'expected_candidate_digest is not a valid candidate-digest'),
+        @('d9', { param($v) $v.expected_candidate_digest.extra = 'x' }, 'expected_candidate_digest is not a valid candidate-digest'),
+        @('d9', { param($v) $v.idempotency_key = ('1D' * 32) }, 'idempotency_key is not a valid hex64'),
+        @('d9', { param($v) $v.idempotency_key = $true }, 'idempotency_key is not a valid hex64'),
+        @('xfer', { param($v) $v.request.byte_length = 1048577 }, 'request is not a valid artifact'),
+        @('xfer', { param($v) $v.request.byte_length = 0 }, 'request is not a valid artifact'),
+        @('xfer', { param($v) $v.request.extra = 1 }, 'request is not a valid artifact'),
+        @('work', { param($v) $v.operation_id = ('FEDCBA9876543210' * 2) }, 'operation_id is not a valid operation'),
+        @('work', { param($v) $v.operation_id = $true }, 'operation_id is not a valid operation'),
+        @('stage', { param($v) $v.operation_id = $null }, 'operation_id is not a valid operation'))) {
+        $hwChanged = Copy-Doc $hwGoldenValues[$case[0]]
+        $null = & $case[1] $hwChanged
+        $hwDefinition = @($hwGoldenSteps | Where-Object { $_.step -ceq $case[0] })[0]
+        Refuses { ConvertTo-VLiteS8DrvRequest $hwDefinition '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwChanged } ("(?-i)\Athe $($case[0]) request's value " + [regex]::Escape($case[2]) + '\z')
+    }
+    foreach ($step in @('d9', 'xfer', 'work', 'stage', 'suffix')) {
+        $hwDefinition = @($hwGoldenSteps | Where-Object { $_.step -ceq $step })[0]
+        foreach ($name in @($hwGoldenValues[$step].Keys)) {
+            $hwChanged = Copy-Doc $hwGoldenValues[$step]
+            $hwChanged.Remove($name)
+            Refuses { ConvertTo-VLiteS8DrvRequest $hwDefinition '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwChanged } "(?-i)\Athe $step request takes exactly the values \["
+        }
+        $hwChanged = Copy-Doc $hwGoldenValues[$step]
+        $hwChanged.unknown = 'x'
+        Refuses { ConvertTo-VLiteS8DrvRequest $hwDefinition '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwChanged } "(?-i)\Athe $step request takes exactly the values \["
+    }
+    $hwChanged = Copy-Doc $hwGoldenValues.suffix
+    $hwChanged.successor_route.byte_length = 16384
+    $null = ConvertTo-VLiteS8DrvRequest @($hwGoldenSteps | Where-Object { $_.step -ceq 'suffix' })[0] '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwChanged
+    $hwChanged = Copy-Doc $hwGoldenValues.xfer
+    $hwChanged.request.byte_length = 1048576
+    $null = ConvertTo-VLiteS8DrvRequest @($hwGoldenSteps | Where-Object { $_.step -ceq 'xfer' })[0] '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwChanged
+    $hwMaxBytes = $script:VLiteS8RequestMaxBytes
+    try {
+        $script:VLiteS8RequestMaxBytes = 1070
+        Refuses { ConvertTo-VLiteS8DrvRequest $hwD9Definition '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwGoldenValues.d9 } '(?-i)\Athe d9 request is over 1070 bytes\z'
+        $script:VLiteS8RequestMaxBytes = 1071
+        $null = ConvertTo-VLiteS8DrvRequest $hwD9Definition '0123456789ab' '0123456789abcdef0123456789abcdef' $hwGoldenDigest 0 $hwGoldenValues.d9
+    } finally { $script:VLiteS8RequestMaxBytes = $hwMaxBytes }
+    Assert ($script:VLiteS8RequestMaxBytes -eq 16384 -and $script:VLiteS8RequestRouteMaxBytes -eq 16384 -and $script:VLiteS8RequestArtifactMaxBytes -eq 1048576) 'The request, route or artifact bound is not the addendum''s'
     # HW4-05 and HW4-01: the table refuses at plan time, in every mode: a step whose job name for its last n would not fit
     # the job grammar (never truncated), a pool past one digit or below one, a duplicate or unknown verb, flag or type, a
     # run-time value or a route file among the fixed args. A 10-job pool of a 6-character step still fits.

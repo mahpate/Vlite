@@ -92,10 +92,10 @@ $script:VLiteS8DriverVerbs = @('authority', 'tenant-deployment', 'control-state'
 # execution's end before it returns, so at most one step job runs at a time.
 $script:VLiteS8MaxConcurrentSteps = 1
 # Decision 41 (W6): the drv steps after the checkpoint, ONE table, provisional until the coordinator lands
-# S5's section 1.8 addendum (its draft a6ecdad3): each step's verb, request flag, pool bound and closed
-# values shape. S5 may still change any of them, and each change is an edit of this table alone. A value
-# names its type in VLiteS8RequestValueTypes. n is one ASCII digit, so a pool holds at most 10 and every
-# job name fits the job grammar unchanged (suffix-9 is the longest, at 8 characters).
+# Decision 41's section 1.8 addendum, frozen on 2026-12-04 with amendment 1 folded in (dd009-d9-v1-values.md, sections
+# A and C): each step's verb, request flag and closed values shape; the pools are the harness's. A value names its type
+# in VLiteS8RequestValueTypes. n is one ASCII digit, so a pool holds at most 10 and every job name fits the job grammar
+# unchanged (suffix-9 is the longest, at 8 characters).
 $script:VLiteS8RequestSteps = @(
     [ordered]@{ step = 'd9'; verb = @('tenant-deployment', 'd9-accept'); flag = '--request'; pool = 2
         values = [ordered]@{ c4_packet = 'artifact'; candidate = 'artifact'; expected_candidate_digest = 'candidate-digest'; idempotency_key = 'hex64' } },
@@ -107,7 +107,7 @@ $script:VLiteS8RequestSteps = @(
         values = [ordered]@{ operation_id = 'operation' } },
     [ordered]@{ step = 'suffix'; verb = @('tenant-deployment', 'work'); flag = '--suffix-request'; pool = 3
         values = [ordered]@{ operation_id = 'operation'; suffix_attempt = 'attempt'; suffix_fence = 'fence'; campaign_binding = 'artifact'
-            c4_foundation = 'artifact'; c4_live = 'artifact' } }
+            c4_foundation = 'artifact'; c4_live = 'artifact'; successor_route = 'route-artifact' } }
 )
 # The fixed args every request step's job takes after its verb (the addendum's section A): the run's tenant
 # and control object, which phase 2 knows before it starts, and drv's four projected files. The request flag
@@ -118,13 +118,16 @@ $script:VLiteS8RequestStepArgs = @('--tenant', '<tenant>', '--target-file', '/ru
 # The run's own values a pre-created job's args take, by name.
 $script:VLiteS8RequestPlanValues = @('object', 'tenant')
 # The values' types (the addendum's sections B and C): an ArtifactRef under G's artifact() rules, the D9 candidate's
-# tagged digest, 64 or 32 lowercase hex, the live packet's attempt grammar and a positive safe integer.
-$script:VLiteS8RequestValueTypes = @('artifact', 'attempt', 'candidate-digest', 'fence', 'hex64', 'operation')
+# tagged digest, 64 or 32 lowercase hex, the live packet's attempt grammar, a positive safe integer, and the successor
+# route's ArtifactRef, bounded by CR-I8-2's 16 KiB (amendment 1).
+$script:VLiteS8RequestValueTypes = @('artifact', 'attempt', 'candidate-digest', 'fence', 'hex64', 'operation', 'route-artifact')
 # The envelope (W6): its schema, its binding digest's domain (the C4 module's), and P6's bounded GET.
 $script:VLiteS8RequestSchema = 'vlite.s8-drv-request/1'
 $script:VLiteS8RequestBindingDomain = 'vlite.s8-c4-binding/1'
 $script:VLiteS8RequestMaxBytes = 16KB
 $script:VLiteS8RequestArtifactMaxBytes = 1MB
+# CR-I8-2's bound on the successor route's bytes (successor_route.rs, MAX_ROUTE_BYTES).
+$script:VLiteS8RequestRouteMaxBytes = 16KB
 # ACA documents no per-environment app or job count. Its per-environment quota is cores, "the sum of
 # cores requested by each active replica across all apps in the environment" (its quotas page).
 $script:VLiteS8CoreQuota = 'ManagedEnvironmentConsumptionCores'
@@ -288,14 +291,16 @@ function Set-VLiteS8RequestStepBody($Plan, $Entry, $Hashed) {
 function Test-VLiteS8RequestValue([string]$Type, $Value) {
     # The addendum's sections B and C, as G checks them: closed objects, no boolean, null, float or negative number.
     $integer = { param($Number, [long]$Minimum, [long]$Maximum) ($Number -is [int] -or $Number -is [long]) -and $Number -ge $Minimum -and $Number -le $Maximum }
+    $artifact = { param($Ref, [long]$Maximum)
+        if ($Ref -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $Ref) -cne 'byte_length,media_type,name,raw_sha256,retention_revision') { return $false }
+        return ($Ref.raw_sha256 -is [string] -and $Ref.raw_sha256 -cmatch '\A[0-9a-f]{64}\z' -and $Ref.name -is [string] -and
+            $Ref.name -ceq "objects/$($Ref.raw_sha256)" -and (& $integer $Ref.byte_length 1 $Maximum) -and
+            $Ref.media_type -is [string] -and $Ref.media_type -ceq 'application/json' -and $Ref.retention_revision -is [string] -and
+            $Ref.retention_revision -cmatch '\A[\x21-\x7e]{1,128}\z')
+    }
     switch -CaseSensitive ($Type) {
-        'artifact' {
-            if ($Value -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $Value) -cne 'byte_length,media_type,name,raw_sha256,retention_revision') { return $false }
-            return ($Value.raw_sha256 -is [string] -and $Value.raw_sha256 -cmatch '\A[0-9a-f]{64}\z' -and $Value.name -is [string] -and
-                $Value.name -ceq "objects/$($Value.raw_sha256)" -and (& $integer $Value.byte_length 1 $script:VLiteS8RequestArtifactMaxBytes) -and
-                $Value.media_type -is [string] -and $Value.media_type -ceq 'application/json' -and $Value.retention_revision -is [string] -and
-                $Value.retention_revision -cmatch '\A[\x21-\x7e]{1,128}\z')
-        }
+        'artifact' { return (& $artifact $Value $script:VLiteS8RequestArtifactMaxBytes) }
+        'route-artifact' { return (& $artifact $Value $script:VLiteS8RequestRouteMaxBytes) }
         'candidate-digest' {
             return ($Value -is [Collections.IDictionary] -and (Get-VLiteS8SortedKeys $Value) -ceq 'algorithm,domain,value' -and
                 $Value.algorithm -is [string] -and $Value.algorithm -ceq 'sha256' -and $Value.domain -is [string] -and

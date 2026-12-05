@@ -189,8 +189,9 @@ Test 'the policy derives every section from the checkout' {
         Assert (($drv.verbs -join ',') -ceq 'authority,control-state,tenant-deployment' -and ($drv.directories -join ',') -ceq '/admin,/data') 'drv verbs or directories'
         Assert ($drv.overrides -ceq 'none: every execution runs its job''s admitted template, and the job''s readback must equal its admitted body') 'drv overrides'
         $secrets = @(foreach ($secret in $drv.secrets) { "$($secret.name)=$($secret.file)|$(Get-VLiteS8SortedKeys $secret)" })
+        # Decision 41 ruling 1 adds drv's fourth file, its evidence target.
         Assert (($secrets -join ',') -ceq ('archive-policy-g1=/run/vlite/archive-policy.json|file,name,archive-target-g1=/run/vlite/archive-target.json|file,name,' +
-            'control-target-g1=/run/vlite/control-target.json|file,name')) "drv secrets: $($secrets -join ',')"
+            'control-target-g1=/run/vlite/control-target.json|file,name,evidence-target-g1=/run/vlite/evidence-target.json|file,name')) "drv secrets: $($secrets -join ',')"
         Assert ($drv.steps.Count -eq $script:VLiteS8DriverSteps.Count -and $drv.steps.Count -eq 2) 'drv steps'
         for ($i = 0; $i -lt $drv.steps.Count; $i++) {
             $step = $drv.steps[$i]
