@@ -64,6 +64,8 @@ $mutantTable = [ordered]@{
     logType = @("`$script:VLiteS8S7LogType = 'text/plain'", "`$script:VLiteS8S7LogType = 'application/json'")
     semanticDigest = @("evidence = [ordered]@{ artifact = `$resultRef } }", "evidence = [ordered]@{ artifact = `$resultRef; semantic_digest = [ordered]@{ protocol = `$expectation.protocol; value = `$digest } } }")
     workflowCommit = @("blob_oid = `$Facts.blob_oid; commit = `$Facts.head_sha;", "blob_oid = `$Facts.blob_oid; commit = `$Facts.blob_oid;")
+    # L1-F2: the resolver's git keeps every inherited GIT_* variable.
+    gitEnvironment = @("[Environment]::SetEnvironmentVariable(`$name, [NullString]::Value)", "`$null = 0")
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -469,5 +471,59 @@ foreach ($path in @('.github/workflows', '.github/workflows/absent.yml')) {
     Assert ((Get-Refusal { & $git $commit $path }).Length -gt 0) "resolver: '$path' is not a blob"
 }
 Assert ((Get-Refusal { & $git ('0' * 40) '.github/workflows/ci.yml' }).Length -gt 0) 'resolver: an unknown commit'
+
+# --- L1-F2: the resolver reads this checkout's objects, whatever GIT_* variable the harness inherited ---------------
+# A foreign repository's commit has its own workflow file. A variable that would lend git the foreign repository or
+# its objects must neither resolve the foreign commit nor lose this checkout's. Every case is recorded before the one
+# assertion, so a run against the pre-change module lists each one it fails.
+$l1Saved = @{}
+foreach ($entry in @([Environment]::GetEnvironmentVariables('Process').GetEnumerator())) {
+    $name = [string]$entry.Key
+    if ($name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $l1Saved[$name] = [string]$entry.Value }
+}
+foreach ($name in @($l1Saved.Keys)) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+$l1Foreign = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-s7-foreign-' + [guid]::NewGuid().ToString('N'))
+try {
+    $null = & git -c init.defaultBranch=foreign init -q $l1Foreign
+    $null = [IO.Directory]::CreateDirectory((Join-Path $l1Foreign '.github\workflows'))
+    [IO.File]::WriteAllText((Join-Path $l1Foreign '.github\workflows\ci.yml'), "name: foreign`n")
+    $null = & git -C $l1Foreign -c core.autocrlf=false add -A
+    $null = & git -C $l1Foreign -c user.name=s8 -c user.email=s8@example.invalid -c commit.gpgsign=false -c "core.hooksPath=$l1Foreign/no-hooks" commit -q --no-verify -m foreign
+    $l1Commit = ([string](& git -C $l1Foreign rev-parse HEAD)).Trim()
+    Assert ($l1Commit -cmatch '\A[0-9a-f]{40}\z' -and -not [string]::Equals($l1Commit, $commit, [StringComparison]::Ordinal)) 'L1-F2: the foreign fixture has a commit of its own'
+    $l1ForeignGit = Join-Path $l1Foreign '.git'
+    $l1Objects = Join-Path $l1ForeignGit 'objects'
+    $l1Cases = [ordered]@{
+        'GIT_DIR' = @{ GIT_DIR = $l1ForeignGit }
+        'GIT_DIR with GIT_WORK_TREE' = @{ GIT_DIR = $l1ForeignGit; GIT_WORK_TREE = $l1Foreign }
+        'GIT_OBJECT_DIRECTORY' = @{ GIT_OBJECT_DIRECTORY = $l1Objects }
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES' = @{ GIT_ALTERNATE_OBJECT_DIRECTORIES = $l1Objects }
+    }
+    if ([int][Environment]::OSVersion.Platform -eq [int][PlatformID]::Win32NT) { $l1Cases['git_dir, in lower case'] = @{ git_dir = $l1ForeignGit } }
+    $l1Failures = [Collections.Generic.List[string]]::new()
+    foreach ($case in $l1Cases.Keys) {
+        $set = $l1Cases[$case]
+        foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, $set[$name], 'Process') }
+        try {
+            $mine = Get-Refusal { $script:L1Mine = [string](& $git $commit '.github/workflows/ci.yml') }
+            $theirs = Get-Refusal { $script:L1Theirs = [string](& $git $l1Commit '.github/workflows/ci.yml') }
+        } finally { foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') } }
+        if ($mine.Length -gt 0 -or -not [string]::Equals($script:L1Mine, $blob, [StringComparison]::Ordinal)) {
+            $l1Failures.Add("${case}: this checkout's commit gives '$mine$($script:L1Mine)'")
+        }
+        if ($theirs.Length -eq 0) { $l1Failures.Add("${case}: the foreign commit resolves to $($script:L1Theirs)") }
+        $script:L1Mine = $null
+        $script:L1Theirs = $null
+    }
+    Assert ($l1Failures.Count -eq 0) "L1-F2: $($l1Failures -join '; ')"
+} finally {
+    foreach ($name in @($l1Saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $l1Saved[$name], 'Process') }
+    if ([IO.Directory]::Exists($l1Foreign)) {
+        foreach ($file in [IO.Directory]::EnumerateFiles($l1Foreign, '*', [IO.SearchOption]::AllDirectories)) {
+            [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
+        }
+        [IO.Directory]::Delete($l1Foreign, $true)
+    }
+}
 
 Write-Output "s8-s7-provenance: $script:Checks checks passed"

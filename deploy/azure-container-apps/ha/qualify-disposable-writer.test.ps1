@@ -234,6 +234,39 @@ function Test-GitEnvironmentBehaviour {
             if ([string]::Equals($name, 'GIT_PREFIX', [StringComparison]::Ordinal)) { continue }
             Expect-L1 ($message -ceq '' -and $script:L1Dump.Contains('S8_L1_PROBE=inherited') -and -not $script:L1Dump.Contains($marker)) "$name reaches git"
         }
+        # The build runner (s8-build.ps1) starts its steps with this process's environment: a git step's git gets no
+        # GIT_* variable either, and each is restored after the step. Its own redirect: GIT_DIR names the foreign
+        # repository.
+        $number = 0
+        foreach ($name in $names) {
+            $number++
+            if ([string]::Equals($name, 'GIT_PREFIX', [StringComparison]::Ordinal)) { continue }
+            $marker = 's8l1build' + $number + 'x' + [guid]::NewGuid().ToString('N')
+            Set-L1Variable $name (Join-Path $root $marker)
+            $script:L1Build = $null
+            try {
+                $message = Get-L1Message { $script:L1Build = & $script:VLiteS8BuildRunner 'git' @('-C', $repo, '-c', 'alias.s8env=!env', 's8env') $repo @() }
+                $after = [Environment]::GetEnvironmentVariable($name)
+            } finally { Clear-L1Variable $name }
+            $dump = if ($null -eq $script:L1Build) { '' } else { [string]$script:L1Build.Stdout }
+            Expect-L1 ($message -ceq '' -and $script:L1Build.ExitCode -eq 0 -and $dump.Contains('S8_L1_PROBE=inherited') -and -not $dump.Contains($marker)) "$name reaches the build runner's git"
+            Expect-L1 ([string]::Equals($after, (Join-Path $root $marker), [StringComparison]::Ordinal)) "$name is not restored after the build runner's git"
+        }
+        Set-L1Variable 'GIT_DIR' $foreignGit
+        $script:L1Build = $null
+        try { $message = Get-L1Message { $script:L1Build = & $script:VLiteS8BuildRunner 'git' @('-C', $repo, 'rev-parse', 'HEAD') $repo @() } }
+        finally { Clear-L1Variable 'GIT_DIR' }
+        $head = if ($null -eq $script:L1Build) { '' } else { ([string]$script:L1Build.Stdout).Trim() }
+        Expect-L1 ($message -ceq '' -and $head -ceq $own.head) "GIT_DIR redirects the build runner's git ($message$head)"
+        # Any step, not only git's: a tool a step runs may start git itself.
+        Set-L1Variable 'GIT_DIR' $foreignGit
+        $script:L1Build = $null
+        try {
+            $message = Get-L1Message { $script:L1Build = & $script:VLiteS8BuildRunner (Get-Process -Id $PID).Path @('-NoProfile', '-NonInteractive', '-Command',
+                "[Console]::Out.Write('git_dir=' + [Environment]::GetEnvironmentVariable('GIT_DIR'))") $repo @() }
+        } finally { Clear-L1Variable 'GIT_DIR' }
+        $dump = if ($null -eq $script:L1Build) { '' } else { ([string]$script:L1Build.Stdout).Trim() }
+        Expect-L1 ($message -ceq '' -and $script:L1Build.ExitCode -eq 0 -and $dump -ceq 'git_dir=') "GIT_DIR reaches a build step's tool ($message$dump)"
         Clear-L1Variable 'S8_L1_PROBE'
         # The checkout git reads from the harness's directory is that directory's own: not a checkout above it, nor a link's target.
         try {
@@ -274,7 +307,9 @@ if ($GitEnvMutants) {
     $changes = @(
         @('Q01', 'qualify-disposable-writer.ps1', '    Clear-VLiteS8GitEnvironment $info', ''),
         @('Q02', 'qualify-disposable-writer.ps1', "    if (-not (Test-VLiteS8GitTopLevel `$top `$script:VLiteS8Repo)) { throw `"git's checkout `$top is not the harness checkout `$script:VLiteS8Repo`" }", ''),
-        @('Q03', 'qualify-disposable-writer.ps1', 'Test-VLiteS8GitTopLevel $top $script:VLiteS8Repo', 'Test-VLiteS8GitTopLevel $top $top')
+        @('Q03', 'qualify-disposable-writer.ps1', 'Test-VLiteS8GitTopLevel $top $script:VLiteS8Repo', 'Test-VLiteS8GitTopLevel $top $top'),
+        # The build runner (s8-build.ps1) keeps every inherited GIT_* variable.
+        @('Q04', 's8-build.ps1', '{ $names.Add([string]$name) }', '{ }')
     )
     $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-gitenv-mutants-' + [guid]::NewGuid().ToString('N'))
     try {

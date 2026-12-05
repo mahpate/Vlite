@@ -310,16 +310,29 @@ function Assert-VLiteS8S7Job([byte[]]$Bytes, $Expectation, [string]$HeadSha, [lo
 
 function New-VLiteS8S7GitResolver([string]$Root = $script:VLiteS8Repo) {
     # The workflow file's blob at the head commit, from this checkout's object store. The path must name a blob.
+    # L1-F2: no inherited GIT_* variable (in any case) reaches either git, so none can lend it another repository or
+    # object store. A closure sees no script function (s8-go.ps1's Clear-VLiteS8GitEnvironment), so the scrub is
+    # inline: each one is cleared for the two reads and restored after them.
     return {
         param([string]$Commit, [string]$Path)
         # Windows PowerShell 5.1 turns a native command's stderr into an error under a caller's 'Stop'.
         $ErrorActionPreference = 'Continue'
         $object = "${Commit}:$Path"
-        $type = @(& git -C $Root cat-file -t $object 2>$null)
-        if ($LASTEXITCODE -ne 0 -or $type.Count -ne 1 -or -not [string]::Equals([string]$type[0], 'blob', [StringComparison]::Ordinal)) { throw 'not a blob' }
-        $oid = @(& git -C $Root rev-parse --verify --quiet $object 2>$null)
-        if ($LASTEXITCODE -ne 0) { throw 'not resolved' }
-        $oid
+        $saved = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        foreach ($entry in @([Environment]::GetEnvironmentVariables().GetEnumerator())) {
+            $name = [string]$entry.Key
+            if ($name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $saved[$name] = [string]$entry.Value }
+        }
+        try {
+            foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value) }
+            $type = @(& git -C $Root cat-file -t $object 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $type.Count -ne 1 -or -not [string]::Equals([string]$type[0], 'blob', [StringComparison]::Ordinal)) { throw 'not a blob' }
+            $oid = @(& git -C $Root rev-parse --verify --quiet $object 2>$null)
+            if ($LASTEXITCODE -ne 0) { throw 'not resolved' }
+            $oid
+        } finally {
+            foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        }
     }.GetNewClosure()
 }
 
