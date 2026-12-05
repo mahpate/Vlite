@@ -22,7 +22,8 @@
   - to batch 55 (`291888f4`), which carries W1b's draft;
   - to batch 56 (`df0061aa`), which carries lane I's item 8 §13, the composition slice;
   - to batch 57 (`20a7b268`), which carries S5's transfer-stage follow-up, successor-route checks (PA) and custody view (PC), S2's P2, S7a's P2a oracle delta and the CI child's prerequisite-kind jobs.
-- **Parent.** This commit stacks on the CI child's `2c9f7a16`, on batch 57: its `--color never` fix (`7009b00d`) and its s2-c slice. They change CI, its scripts and documents, and W1b's draft, and no Rust source. Of their files, this document cites only `readiness`: they edit two of its lines in place (316 and 623), and no cite here is on either.
+- **Commits.** Two, and neither changes a production source. The first carries everything here but BK-G1 and BK-G2. The second, stacked on it, adds those tests (§3.3) and records them, with their mutant campaign (§7.2).
+- **Parent.** The first commit stacks on the CI child's `2c9f7a16`, on batch 57: its `--color never` fix (`7009b00d`) and its s2-c slice. They change CI, its scripts and documents, and W1b's draft, and no Rust source. Of their files, this document cites only `readiness`: they edit two of its lines in place (316 and 623), and no cite here is on either.
 - Every line cite in this document is at batch 57, `20a7b268`.
 
 ## 1. Scope and changes
@@ -35,7 +36,8 @@
 | `src/server/tenant_provisioning/e6_azurite_tests.rs` | New. E6's three D2 tests (§2, rows 8 to 10). |
 | `src/server/failover_suffix/route_adapter_rb_tests.rs` | New. The R+B pair tests RB-G1 to RB-G3 (§3). |
 | `src/server/image_quarantine/production_kv_tests.rs` | New. The K+V pair test KV-G3 (§3). |
-| `src/server/reader_apply/closure/production_tests.rs`, `src/server/tenant_provisioning/landed_fixture.rs`, `src/server/failover_suffix/route_adapter_tests.rs`, `src/server/image_quarantine/production_tests.rs` | One `#[path]` mount each, appended after the last line. |
+| `src/server/tenant_provisioning/no_reader_sources_bk_tests.rs` | New, in the second commit. The B+K pair tests BK-G1 and BK-G2 (§3.3). |
+| `src/server/reader_apply/closure/production_tests.rs`, `src/server/tenant_provisioning/landed_fixture.rs`, `src/server/failover_suffix/route_adapter_tests.rs`, `src/server/image_quarantine/production_tests.rs`, and in the second commit `src/server/tenant_provisioning/no_reader_sources_tests.rs` | One `#[path]` mount each, appended after the last line. |
 | `.github/workflows/ci.yml` | In the ha-azurite job, four names appended to `HA_AZURITE_LIB_TESTS`, plus its comment. |
 | `tests/ci_workflows.py` | The same four names in its pinned list. |
 | `src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json` | W1b's draft, regenerated: `s7.required_cases` gains the four D2 tests (§7.6). Nothing else in it changes. |
@@ -43,10 +45,10 @@
 | `docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-acceptor-policy.md` | The `s7` row and the pin bullet, now 121. |
 | This document | New. |
 
-- **Placement.** Each new module is a child of its lane's own test module, so it reuses that lane's private fixtures without widening any visibility. No in-flight file was edited: `no_reader_sources_tests.rs` and `trusted_invocation*.rs` are untouched.
+- **Placement.** Each new module is a child of its lane's own test module, so it reuses that lane's private fixtures without widening any visibility. The first commit edits no in-flight file: `no_reader_sources_tests.rs` and `trusted_invocation*.rs` are untouched. The second appends BK's mount to `no_reader_sources_tests.rs`, by ruling 2 (§6), and changes nothing else there.
 - **D2 tests.** They are `#[ignore]` and run only in the ha-azurite job's lib row, against a fresh disposable container named by `VLITE_AZURITE_E7_CONTAINER`.
 - **Pair tests.** They are ordinary in-memory lib tests, so every existing `--lib` lane runs them.
-- **Decision 41.** The four D2 names join S7's required set. By the coordinator's ruling of 2026-12-04, this commit regenerates W1b's draft with them: `s7.required_cases` goes from 117 to 121 cases, SHA-256 `d54c85a308179466a2b638e0134db26c55647cd53b459bd2ff16793db33d3035`. The suite's pins and the policy's document move with it (§7.6). The regeneration runs once, on the CI child's s2-c slice, so the draft carries both S7's 121 cases and s2-c's 131.
+- **Decision 41.** The four D2 names join S7's required set. By the coordinator's ruling of 2026-12-04, the first commit regenerates W1b's draft with them: `s7.required_cases` goes from 117 to 121 cases, SHA-256 `d54c85a308179466a2b638e0134db26c55647cd53b459bd2ff16793db33d3035`. The suite's pins and the policy's document move with it (§7.6). The regeneration runs once, on the CI child's s2-c slice, so the draft carries both S7's 121 cases and s2-c's 131.
 
 ## 2. D2 at every resource boundary (design §7 step 2)
 
@@ -98,15 +100,15 @@ The design names five pairs: S+A, R+B provenance, B+K ABSENT, K+V dependency bin
 - lane I's context and the qualified runner's `run` refuse `qualification_missing` (`tenant_provisioning/suffix_context.rs:52-60`, `:72-81`, `:133-148`);
 - I's `absent_plan_inputs()` and `suffix_custody()` are `Unwired` (`tenant_provisioning/trusted_invocation.rs:893-903`). Batch 57's PC custody view maps K3's kind and `ResolvedClosure::digest()` to V's reader (`tenant_provisioning/suffix_custody.rs:178-183`, at `:216`), but nothing outside its tests calls it (`held_custody`, `tenant_provisioning/suffix_custody.rs:30-39`), and PB's K view is a stub (`tenant_provisioning/absent_inputs.rs:1`).
 
-So every pair below is composed in tests only. Each new test is in-memory; its mutants are in §7. Every mutant a pair test kills is also killed by its own lane's suite (§7.2): these tests add the kill at the composition, not a first kill.
+So every pair below is composed in tests only. Each new test is in-memory; its mutants are in §7. Every mutant a pair test kills is also killed by its own lane's suite (§7.2), except M-BK-ROSTER, which only BK-G1 and BK-G2 kill (§3.3). For the rest, these tests add the kill at the composition, not a first kill.
 
 | Pair | Composing tests before this phase | Added here | Mutants it kills (§7) | Not composable yet |
 |---|---|---|---|---|
 | S+A | 7, in `failover_suffix/admission_adapter_tests.rs` (`:558`, `:588`, `:615`, `:655`, `:677`, `:702`, `:750`). Five chain S's result into A, and two run real S and real A side by side. They cover all three composition cases of the design's §4.3. | None | None | SA-R2 (item 8's construction), SA-R3 (S2's claim publisher is `pub(super)`) |
 | R+B provenance | 4 over the unrouted reservation genesis (`no_reader_sources_tests.rs:95`, `:469`, `:2199`, `:2238`). Since batch 51, also lane B's round-4 `published_route_history_refuses_integrated_no_readers_authorization` (`:2110`) and `integrated_manifest_readback_tamper_refuses_no_readers_authorization` (`:2163`). | RB-G1, RB-G2, RB-G3 | B6 (all three), R6 (RB-G2), R7 (RB-G3) | None. My RB-G4 (an integrated B9 tamper) is now lane B's `:2163`. |
-| B+K ABSENT | 0 | None | None | BK-G1, BK-G2 (placement ruled, §6), BK-G3 (phase 2, §6) |
+| B+K ABSENT | 0 | BK-G1 (two tests) and BK-G2, in the second commit (§3.3) | M-BK-K10, M-BK-B10 and M-BK-CACHE, each shared with a lane; M-BK-ROSTER, which no lane kills | BK-G3 (phase 2, §6) |
 | K+V binding | 0 | KV-G3 | KV-V, KV-K | KV-G1 (item 8's wiring: I's mapping exists since batch 57, §3.2), KV-G2 (resolved: custody keeps it, §6), KV-G4 (item 8) |
-| I+E6 recovery | E6's own recovery tests, on E6's side only (design §4.7 cites `suffix_seal_tests.rs:486, 600, 720, 929, 1125, 1225, 1287`) | None | None | All of it: I's qualified runner exists since batch 56, but its `run` and I's context refuse until item 8 (§3.3) |
+| I+E6 recovery | E6's own recovery tests, on E6's side only (design §4.7 cites `suffix_seal_tests.rs:486, 600, 720, 929, 1125, 1225, 1287`) | None | None | All of it: I's qualified runner exists since batch 56, but its `run` and I's context refuse until item 8 (§3.4) |
 
 ### 3.1 Added: R+B (`failover_suffix/route_adapter_rb_tests.rs`)
 
@@ -152,7 +154,7 @@ It kills R7, the two-site "any retained link is history" mutant (`dd009-e7-r.md:
 
 *The mapping*
 - The kind and Closed digest map to `Lifecycle.reader`. Here that mapping is test glue.
-- Lane I's own mapping is batch 57's custody view (PC). Its `expected_lifecycle` builds `reader` from `readers.digest()` (`tenant_provisioning/suffix_custody.rs:216`, through `reader_requirement`, `:178-183`), as `SuffixCustody` specifies (`tenant_provisioning/trusted_invocation.rs:1025`). It is not wired yet (§3.3).
+- Lane I's own mapping is batch 57's custody view (PC). Its `expected_lifecycle` builds `reader` from `readers.digest()` (`tenant_provisioning/suffix_custody.rs:216`, through `reader_requirement`, `:178-183`), as `SuffixCustody` specifies (`tenant_provisioning/trusted_invocation.rs:1025`). It is not wired yet (§3.4).
 - This test is the oracle that mapping must meet (KV-G1).
 
 *V side*
@@ -167,14 +169,48 @@ That other closure differs from the first only in `reader`. `ResourceOwner` excl
 - KV-V: that comparison reduced to the round. V's own `exact_readback_requires_index_full_lifecycle_and_current_boundary` kills it too.
 - KV-K: `reresolve` reporting the Prepared checkpoint as its digest (`reader_apply/closure.rs:687-688`). Eight of K's own `closure` tests kill it too.
 
-### 3.3 Not written here
+### 3.3 Added: B+K (`tenant_provisioning/no_reader_sources_bk_tests.rs`)
+
+This is the second commit. It follows ruling 2 (§6): a test-only child module, with no fixture extraction.
+
+**Mount and selector.** The tests are mounted as `mod bk_composition` at the end of lane B's test module (`no_reader_sources_tests.rs:2315`). The selector is `server::tenant_provisioning::no_reader_sources::tests::bk_composition`. The mount is the commit's only edit to an existing file, and no product file changes.
+
+**Shared arrange**
+1. `Composition::new(false)` (`no_reader_sources_tests.rs:1402`, `:1411`) builds lane B's approved-empty campaign over `VectorWorld` (`:941`), with the correct seed authorization.
+2. K's production `Backend` binds B's verified enrollment and a startup taken from it. Its no-readers authorizer is B's real one (`tenant_provisioning/no_reader_sources.rs:1618`), and one owner takes it over.
+3. `Glue` stands in for lane I's `AbsentPlanInputs` (`tenant_provisioning/trusted_invocation.rs:966`), which production leaves `Unwired` until item 8 (`:895-896`).
+   - Its roster is B's real `no_reader_roster` (`tenant_provisioning/no_reader_sources.rs:1812`).
+   - Its target route is the successor's writer-only route, and its control generation is the live one.
+   - Its live route is that route, already published one generation later.
+4. Every test first asserts that B's side is real and live: custody resolves, B's roster resolves, the live C4 packet is retained, and B has neither consumed C4 nor persisted an inventory yet. So no mutant can hide behind a vacuous arrangement.
+
+**BK-G1, `bk_g1_real_b_authorizes_k_production_absent_from_prepared_to_closed`**
+- K's `begin` reaches Prepared through B's `authorize`.
+  - Exactly one C4 consumption record then exists, so B's suffix-live C4 ran.
+  - Exactly one inventory manifest exists, so B reloaded and persisted its inventory inside K's `begin`.
+- K's `finish` reaches Closed, with kind `NoReadersRequired`.
+
+**BK-G1, `bk_g1_lost_c4_after_prepared_is_b_changed_at_k_finish`**
+- On its own fresh fixture, the live C4 packet is removed after `begin`.
+- K's `finish` must return exactly B's `Changed("no-readers live evidence changed")`: B's C4 recheck, passed through K.
+- It is a separate test so that each kill is attributed to one assertion.
+
+**BK-G2, `bk_g2_b_roster_names_k_absent_plan_and_begin_accepts_it`**
+- K's ABSENT plan names WP-B1's approval digest (`configuration_sha256`) and B's roster revision.
+- `begin`'s Prepared receipt binds exactly that plan: its plan digest is the plan's.
+
+*Kills* (§7.2, BK's campaign)
+- **M-BK-K10**, K10's round-3 form (`dd009-e7-k.md:910`): K's `verify_no_readers_authorization` returns a fabricated projection in place of its freshness check and B's `authorize` (`reader_apply/closure/production.rs:478`). Both BK-G1 tests kill it: no C4 record exists, and K closes without B's live C4. Six of K's own `closure` tests kill it too.
+- **M-BK-B10**, lane B's B10 (`dd009-e7-b.md:503`): B's ABSENT authorizer calls K2b (`tenant_provisioning/no_reader_sources.rs:1527`). All three tests kill it at `begin`, with `Invalid("K2b on ABSENT")`. Five of B's own tests kill it too.
+- **M-BK-CACHE**, "Authorizer caches an earlier proof" (`dd009-e7-b.md:507`, `:565-570`). Only the lost-C4 test kills it: K closes on the cached proof. One of B's own tests kills it too.
+- **M-BK-ROSTER**: `no_reader_roster` names its revision as its configuration (`tenant_provisioning/no_reader_sources.rs:1851`).
+  - All three tests kill it: BK-G2 on the configuration digest, and both BK-G1 tests at `begin`, with `Invalid("seed authorization refused: Configuration")`.
+  - **No other lib test kills it.** Lane B's suite passes, and so does the whole library without BK's tests (§7.2).
+  - It is the only mutant in item 9 that no lane suite kills.
+
+### 3.4 Not written here
 
 - **SA-R1** (S over producer 1's central `MembershipClaimHistory`, composed with A under E5) can be written now, as a child of `admission_adapter_tests.rs`. It is not written: by the pair inventory's reading, its only mutant (`startup_adapter.rs:142`) is not pair-unique. That reading was not executed.
-- **BK-G1 and BK-G2** (B's real authorizer under K's production backend, positive and C4-lost, and B's roster naming K's ABSENT plan) were blocked by placement. The only C4-campaign fixtures, `Composition` (`no_reader_sources_tests.rs:1402`) and `VectorWorld` (`:941`), are private to that file. Ruling 2 (§6) places the tests in a test-only child module there, with no fixture extraction. They still need glue for I's `AbsentPlanInputs`, and they follow this commit. Their mutants:
-  - K10's round-3 form (`dd009-e7-k.md:910`);
-  - B10 at the pair;
-  - "Authorizer caches an earlier proof";
-  - `no_reader_roster` naming its revision as its configuration.
 - **BK-G3** (B+K under E5) needs `ClosureAdapter`, which is `pub(super)` in the private `suffix::closure_adapter`, and `Composition` in the same module tree. Ruling 3 (§6) reaches them through `#[cfg(test)]` code, so BK-G3 is written in phase 2, with ruling 1's hooks.
 - **KV-G1 and KV-G4** wait for item 8's wiring.
   - I's custody mapping exists since batch 57 (§3.2), and PC's own tests expect the exact Closed digest (`tenant_provisioning/suffix_custody_tests.rs:331`, `:611`).
@@ -895,7 +931,7 @@ Phase 2 runs these against the integrated sources once item 8 lands, with `--loc
    cargo test --locked --features "server ha-fault-barriers" --lib -- <the same seven selectors>
    ```
 
-   Their union lists 1735 tests under each feature set, 7 of them ignored. Each selector lists the same under both: the suffix 118 (1 ignored), `tenant_provisioning` 1131 (4), `reader_apply` 191 (1), `image_quarantine` 68 (1), `control_state` 55, `writer_authority::image` 150 and `writer_fence::admission_record` 22. Those 7 ignored tests are step 2's emulator D2 tests, which run only with `--ignored`. The suffix filter is the actual module path, never `server::failover_suffix`.
+   Their union lists 1738 tests under each feature set, 7 of them ignored. Each selector lists the same under both: the suffix 118 (1 ignored), `tenant_provisioning` 1134 (4), `reader_apply` 191 (1), `image_quarantine` 68 (1), `control_state` 55, `writer_authority::image` 150 and `writer_fence::admission_record` 22. Those 7 ignored tests are step 2's emulator D2 tests, which run only with `--ignored`. The suffix filter is the actual module path, never `server::failover_suffix`.
 
 2. **The emulator D2 row, as ha-azurite's lib row runs it.**
 
@@ -905,7 +941,7 @@ Phase 2 runs these against the integrated sources once item 8 lands, with `--loc
 
    Expect 7 passed, 0 failed, 0 ignored, everything else filtered. Lane V's test provisions its own container.
 
-3. **Library regressions, under each feature set:** `cargo test --locked --features server --lib` and `cargo test --locked --features "server ha-fault-barriers" --lib`. The library lists 4286 tests under `server` and 4290 under `server ha-fault-barriers`, 17 ignored in each.
+3. **Library regressions, under each feature set:** `cargo test --locked --features server --lib` and `cargo test --locked --features "server ha-fault-barriers" --lib`. The library lists 4289 tests under `server` and 4293 under `server ha-fault-barriers`, 17 ignored in each.
 
 4. **Transfer CLI, control-state, reader and writer guard regressions (design §7 step 4).**
 
@@ -924,10 +960,10 @@ Phase 2 runs these against the integrated sources once item 8 lands, with `--loc
    - `python tests/ci_workflows.py`.
 
 **Added in phase 2:**
-- after item 8's wiring, KV-G1, KV-G4, SA-R2 and I+E6 (§3.3);
+- after item 8's wiring, KV-G1, KV-G4, SA-R2 and I+E6 (§3.4);
 - ruling 1's three `#[cfg(test)]` hooks with their killing tests, and BK-G3 (§6).
 
-BK-G1 and BK-G2, placed by ruling 2, follow this commit (§3.3).
+BK-G1 and BK-G2 (§3.3) are in step 1's `server::tenant_provisioning` selector and in step 3's library.
 
 ## 6. Hooks and rulings
 
@@ -939,14 +975,14 @@ The coordinator ruled on these on 2026-12-04, after reading this section.
    - `move_to`, which calls `write` (`tenant_provisioning/guard.rs:444-491`).
 
    So a mutant that re-reads the version after the check survives every write-time pause (§2). The hook is a `#[cfg(test)]` step after each final check and before its write, like `control_state::on_prepared_for_test`. It adds no production surface, and no `ha-fault-barriers` variant unless a process test needs one. S7a writes the hooks and their killing tests in phase 2, and S5 reviews the three product-file hunks.
-2. **BK-G1 and BK-G2 placement. Ruled: a child test module of `no_reader_sources_tests.rs`**, test-only, with no shared fixture extraction. The file isn't frozen for test-only additions: batch 51's freeze covered B's production seam (`no_readers_seam.rs`), not its tests.
+2. **BK-G1 and BK-G2 placement. Ruled: a child test module of `no_reader_sources_tests.rs`**, test-only, with no shared fixture extraction. The file isn't frozen for test-only additions: batch 51's freeze covered B's production seam (`no_readers_seam.rs`), not its tests. BK-G1 and BK-G2 are written that way, in the second commit (§3.3): one mount, and no product file changes.
 3. **BK-G3 visibility. Ruled: no production visibility is widened for a test.** BK-G3 uses a `#[cfg(test)] pub(in crate::server) use …` re-export, or a `#[cfg(test)]` fixture shared with the `suffix` tree. Only if a private type in a signature makes that impossible may `ClosureAdapter` be widened to `pub(in crate::server)`, as a last resort recorded here. Either way BK-G3 needs `#[cfg(test)]` hunks in product files, so it is written in phase 2 with item 1's hooks, for S5's review.
 4. **KV-G2. Ruled: custody keeps the duty.** The comparison of `lifecycle.reader` with K3's readers lives in V's custody view, which batch 57's PC maps through `ResolvedClosure::digest()` (`tenant_provisioning/suffix_custody.rs:216`). `assess` (`image_quarantine/production.rs:271-281`) doesn't duplicate it, and KV-G2 is resolved that way.
 5. **KV-G1, item 8 (lane I). Stands as written.** Lane I's mapping from K3's kind and Closed digest to `ReaderRequirement` must use `ResolvedClosure::digest()`, not `prepared_checkpoint()` or `plan_digest()`.
    - Batch 57's PC custody view does (`tenant_provisioning/suffix_custody.rs:216`), and PC's tests expect it (`tenant_provisioning/suffix_custody_tests.rs:331`).
-   - Nothing is asked unless the wiring changes that. KV-G3 is the mapping's oracle, and KV-G1 runs it through PC once `suffix_custody()` is wired (§3.3).
+   - Nothing is asked unless the wiring changes that. KV-G3 is the mapping's oracle, and KV-G1 runs it through PC once `suffix_custody()` is wired (§3.4).
 6. **Defense in depth for B6-class histories. Ruled: deferred to post-S8 hardening, as a residual.** Only R's accessor compares `RouteHistory.current` and the last link's slot receipt with the live slot; B and WP-B3 don't. R's accessor and the RB-G1 to RB-G3 oracles already kill B6, and a change to B's product code now would add risk on the critical path.
-7. **W1b (decision 41; settled).** W1b's draft landed in batch 55 with S7's 117 cases. By the coordinator's ruling, this commit regenerates it to 121 (`d54c85a3…`), with the CI child's steps (§7.6). It stacks on the CI child's s2-c slice (`2c9f7a16`), so one regeneration carries both S7's 121 cases and s2-c's 131. Nothing is open.
+7. **W1b (decision 41; settled).** W1b's draft landed in batch 55 with S7's 117 cases. By the coordinator's ruling, the first commit regenerates it to 121 (`d54c85a3…`), with the CI child's steps (§7.6). It stacks on the CI child's s2-c slice (`2c9f7a16`), so one regeneration carries both S7's 121 cases and s2-c's 131. Nothing is open.
 
 ## 7. Evidence ledger
 
@@ -987,7 +1023,7 @@ Every row is **EXECUTED** unless it is labelled otherwise. Nothing here ran in C
 | P0M3 | none (pristine control, on batch 56 df0061aa) | 11/0/0; failed: none | `control_state` 55/0/0; `closure_adapter` 5/0/0; `route_adapter` 12/0/1; `image_quarantine` 66/0/1; `reader_apply::closure` 95/0/1; `tenant_provisioning` 1070/0/4; `guard` 25/0/1; `no_reader_sources` 38/0/0 | **PRISTINE OK** | 1010 |
 | P0M4 | none (pristine control, on batch 57 20a7b268) | 11/0/0; failed: none | `control_state` 55/0/0; `closure_adapter` 5/0/0; `route_adapter` 12/0/1; `image_quarantine` 66/0/1; `reader_apply::closure` 95/0/1; `tenant_provisioning` 1127/0/4; `guard` 25/0/1; `no_reader_sources` 38/0/0 | **PRISTINE OK** | 768 |
 
-- **Every mutant was killed** by its expected emulator or pair test, on its first run. No kill is unique to this phase's tests: each lane's own suite also kills its mutant (the lane column). What this phase adds is each kill at its resource boundary on the real emulator (§2), and at the composition (§3).
+- **Every mutant was killed** by its expected emulator or pair test, on its first run. In this campaign no kill is unique to this phase's tests: each lane's own suite also kills its mutant (the lane column). BK's campaign, below, has one. What this phase adds is each kill at its resource boundary on the real emulator (§2), and at the composition (§3).
 - **The pristine controls.** P0 is the control on the measured source. P0M, P0M2, P0M3 and P0M4 are the same control on HA `21e9a23b` and on batches 55 (`291888f4`), 56 (`df0061aa`) and 57 (`20a7b268`). Each passed every named test and every lane selector, with no failure.
   - **Snapshots.** Every mutant ran on P0's snapshot, `95b6e61ec66d262d9d71955c18f63a1606684d4e03dcc3ac0842729e34ada89c`. The controls' snapshots are:
     - P0M: `363c1c2eb36123c36ca70e8500a116d0232412314309645a689a7e6a6c23da73`;
@@ -998,11 +1034,31 @@ Every row is **EXECUTED** unless it is labelled otherwise. Nothing here ran in C
   - **Lane counts.** Batch 52 changed no lib test. Batches 55 to 57 add lib tests, so the `tenant_provisioning` lane runs 985, 1054, 1070 and 1127 under P0M, P0M2, P0M3 and P0M4 (§7.4).
 - **Edits.** The exact diffs are the runner's, one per id. Each edit is the one named in §2 or §3, and the pair mutants' anchors are lane R's R6 and R7, lane B's B6, `records.rs:154` (KV-V) and `reader_apply/closure.rs:688` (KV-K).
 
+**BK's campaign (the second commit).** The runner is §7.1's, adapted as `bk_mutants.py`, also session tooling:
+- **Snapshot.** The campaign measured the first commit as first built (`cdd01464`, on `7009b00d`) plus BK's two files: snapshot `6bc1fef6012d93d96bb83e5cab23cd4c399f328675a3371acf19417c003ae312`, which a `git archive` of that BK commit reproduces. Its Rust sources equal the second commit's, except W1b's draft, which no BK test or lane reads.
+- **Builds.** P0-BK's target is a copy of P0M4's, and each mutant's is a copy of P0-BK's. Every build showed `Compiling vlite … (<the id's copy>)`. Mutants built two at a time, partly alongside clippy, so their build times are inflated.
+- **Named run.** BK's three tests run by exact name, in memory: no container, and no `--include-ignored`.
+- **Lane run.** The mutant's lane selector runs with `--skip bk_composition`.
+
+| Id | Edit | Named run p/f/i (3 tests) | Lane selector without BK's tests, p/f/i | Verdict | Build s |
+|---|---|---|---|---|---|
+| P0-BK | none (pristine control) | 3/0/0; failed: none | `reader_apply::closure` 95/0/1; `no_reader_sources` 38/0/0 | **PRISTINE OK** | 515 |
+| M-BK-K10 | `reader_apply/closure/production.rs` `verify_no_readers_authorization`: K10's round-3 form, a fabricated `AuthorizedAbsent` in place of `self.fresh()?` and B's `authorize` | 1/2/0; failed: `bk_g1_real_b_authorizes_k_production_absent_from_prepared_to_closed` (0 C4 records, not 1), `bk_g1_lost_c4_after_prepared_is_b_changed_at_k_finish` (K closed without B's live C4) | `reader_apply::closure` 89/6/1: `reader_apply::closure::production::tests::no_readers_seam_absent_finishes_through_authorizer_without_reader_records`, `…::no_readers_seam_passes_each_authorizer_error_through_unchanged`, `…::one_grant_adopts_repeated_authorizations_and_restart_but_never_another_grant_or_stale_packet` and 3 more | **KILLED (lane also kills)** | 555 |
+| M-BK-B10 | `tenant_provisioning/no_reader_sources.rs` `authorize`: lane B's B10, the ABSENT authorizer calls K2b | 0/3/0; all at `begin`, `Invalid("K2b on ABSENT")` | `no_reader_sources` 33/5/0: `no_reader_sources::tests::approved_empty_authorizer_composition_reaches_verified_no_readers`, `…::approved_empty_composition_reaches_real_suffix_c4_and_r_history`, `…::integrated_manifest_readback_tamper_refuses_no_readers_authorization` and 2 more | **KILLED (lane also kills)** | 451 |
+| M-BK-CACHE | `tenant_provisioning/no_reader_sources.rs`: B's authorizer caches its first proof and returns a copy before any check (five edits, lane B's) | 2/1/0; failed: `bk_g1_lost_c4_after_prepared_is_b_changed_at_k_finish` (K closed without B's live C4) | `no_reader_sources` 37/1/0: `no_reader_sources::tests::approved_empty_composition_reaches_real_suffix_c4_and_r_history` | **KILLED (lane also kills)** | 566 |
+| M-BK-ROSTER | `tenant_provisioning/no_reader_sources.rs` `no_reader_roster`: the roster names its revision as its configuration | 0/3/0; `bk_g2_…` on the configuration digest; both BK-G1 tests at `begin`, `Invalid("seed authorization refused: Configuration")` | `no_reader_sources` 38/0/0 | **KILLED (no lane kills it)** | 458 |
+
+- **Every mutant was killed** by its expected BK test, and the pristine control passed.
+- **M-BK-ROSTER against the whole library.** It was rebuilt the same way on the second commit's own sources: its own copy, and a target copied from P0-BK's (749 s).
+  - BK's three tests fail (0/3/0).
+  - The whole library without them: 4273 passed, 0 failed, 17 ignored, with BK's 3 filtered out, in 330 s.
+  - The pristine library, under the same features: 4276 passed, 0 failed, 17 ignored, in 358 s (§7.3). So BK-G1 and BK-G2 are the only lib tests that kill it.
+
 ### 7.3 Builds, lints and repository checks
 
 Each ran with this branch's changes on batch 57 (`20a7b268`). The last column keeps the earlier bases' results.
 
-This commit lands on the CI child's `2c9f7a16`, which adds to batch 57 only CI, its scripts and documents, and W1b's draft. On it, after the one regeneration, these ran again:
+The first commit lands on the CI child's `2c9f7a16`, which adds to batch 57 only CI, its scripts and documents, and W1b's draft. On it, after the one regeneration, these ran again:
 - the `d9_readers` tests over the regenerated draft: 70 passed, 0 failed;
 - `python tests/ci_workflows.py`: 75 tests, OK;
 - CI's ha Python tests on Linux: 4 files, OK;
@@ -1010,6 +1066,17 @@ This commit lands on the CI child's `2c9f7a16`, which adds to batch 57 only CI, 
 - `git diff --check`: clean.
 
 Clippy, fmt, MSRV and the Windows check didn't run again: the parent changes no Rust source.
+
+The second commit (BK-G1 and BK-G2) was checked on its own tree:
+- `cargo +1.100.1 fmt --all -- --check`: clean;
+- `cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings`: exit 0, no warning, 734 s;
+- the MSRV check: exit 0, no warning, 202 s;
+- the Windows check: exit 0, no warning, 81 s;
+- BK's three tests and their two lanes under `server`: 136 passed (BK's 3, lane B's 38 and `reader_apply::closure`'s 95), 0 failed, 1 ignored;
+- the whole library under `server,ha-fault-barriers`: 4276 passed, 0 failed, 17 ignored, in 358 s, the pristine baseline for M-BK-ROSTER (§7.2);
+- W1b's draft is unchanged: the suite passes 76 checks on each shell, and the generator prints `121 d54c85a3…`;
+- `python tests/ci_workflows.py`: 75 tests, OK;
+- `git diff --check`: clean.
 
 | Check | Batch 57 | HA `21e9a23b`, batch 55 and batch 56 |
 |---|---|---|
@@ -1030,11 +1097,12 @@ Counted from each test binary's `--list` at batch 57.
 - **Batch 55** adds 78 lib tests and removes none. Most are the D9 readers' (`d9_readers`, 43) and `drv_request`'s (19).
 - **Batch 56** adds 16 and removes none: `d9_readers::s7` 9, `trusted_invocation` 5, and one each in `suffix_journal` and `transfer_verbs`.
 - **Batch 57** adds 94 and removes none. They are `writer_authority::image` 34 (29 of them the capacity generator's), lane I's `successor_route` 23 and `suffix_custody` 13, `d9_readers` 18, and `campaign_binding` and `writer_authority::disposable` 3 each.
+- **This branch's second commit** adds BK's 3 tests under both feature sets, and removes none (§3.3). Before it, the lists were 4286 and 4290, and the union 1735.
 
 | Build | Lib tests | Ignored | The E7 selectors' union (§5) | Ignored in the union |
 |---|---:|---:|---:|---:|
-| `--features server` | 4286 | 17 | 1735 | 7 |
-| `--features server,ha-fault-barriers` | 4290 | 17 | 1735 | 7 |
+| `--features server` | 4289 | 17 | 1738 | 7 |
+| `--features server,ha-fault-barriers` | 4293 | 17 | 1738 | 7 |
 
 - **The union's 7 ignored tests** are exactly the emulator D2 tests of §2, the 7 names in CI's lib row.
 - **Feature-specific tests.** Five tests exist only with `ha-fault-barriers` and one only without it. All six are in `writer_authority::barrier` and `writer_authority::disposable`, and none is in the E7 selectors.
@@ -1058,7 +1126,7 @@ Built from this branch's sources, as the JCS of the sorted `[{target, case}]` li
 - At HA `21e9a23b`, 117 cases: `ha_disposable_writer_azurite` 97 (its `EXPECTED_TESTS`), `ha_disposable_writer_admission` 15 (its `EXPECTED_TESTS`), `authority_bootstrap_azurite` 2 (its two `#[test]` functions, since it has no registry) and `lib` 3 (`HA_AZURITE_LIB_TESTS`). SHA-256 `b3bf02db7e5b20cfc7d172a67c56e9c5691c271966b5c30b89ed68b6c2907278`, 12,071 bytes. It equals Task B's list.
 - With this branch, 121 cases: `lib` gains the four D2 tests of §2. SHA-256 `d54c85a308179466a2b638e0134db26c55647cd53b459bd2ff16793db33d3035`.
 - Both were sent to the CI child, who drafts W1b, on 2026-12-04.
-- **W1b, regenerated in this commit,** with the CI child's steps:
+- **W1b, regenerated in the first commit,** with the CI child's steps:
   1. The suite's S7 pins (`s8-acceptor-policy.test.ps1`) moved to 121 cases and `d54c85a3…`. The suite asserts them before it writes anything.
   2. `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-acceptor-policy.test.ps1 -WritePolicy` rewrote the draft once, over the parent's (`2c9f7a16`), keeping its draft status and placeholders.
   3. The generator's own count and pin print `121 d54c85a3…` on pwsh and on Windows PowerShell 5.1: the same list as S7a's above.
