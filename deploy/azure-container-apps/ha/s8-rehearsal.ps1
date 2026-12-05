@@ -19,8 +19,11 @@ ruling 11): owner-only, named by the run ID. Everything the rehearsal writes goe
   one, it is the stop after a CANDIDATE foundation packet. Every other stop is unplanned, including a C4 refusal, a
   REFUSED or INCOMPLETE evaluation, or any finding.
 - Phase 2's result is written to phase2-result.json first after the stop, and its SHA-256 is printed (ruling 7).
-- The safety probes run only after a planned stop (ruling 3). Their records are written as safety-probe-<nn>.json. A
-  probe stop still goes on to the export and cleanup.
+- The safety probes run only after a planned stop (ruling 3), under the eligibility the rehearsal issues there and
+  nowhere else (R2b finding 4, New-VLiteS8ProbeEligibility): the checkpoint's with C4's clean GET-only verdict, the
+  foundation's with its CANDIDATE packet. The window's gate runs before them ('probes') and before each probe target
+  (lane 1, F6: 'probe-target-<n>'). Their records are written as safety-probe-<nn>.json. A probe stop, an eligibility
+  refusal included, still goes on to the export and cleanup.
 - The export (s8-evidence-export.ps1, ruling 4) goes into the run folder's next free export-<k> once cleanup requires
   one (Test-VLiteS8EvidenceExportRequired, s8-cleanup.ps1: the run actor's grant on s8-evidence read back proved).
   Cleanup (ruling 5, s8-cleanup.ps1) then takes the exporter's own result; before that grant, it exports the ledger,
@@ -61,7 +64,8 @@ $script:VLiteS8RehearsalLedgerRefusal = 'the ledger file already exists; phase 2
 # export or clean up.
 $script:VLiteS8RehearsalNeeds = [ordered]@{ Validate = @('Test-VLiteS8Inputs'); Plan = @('New-VLiteS8Plan'); Go = @('Test-VLiteS8Go')
     PhaseTwo = @('Invoke-VLiteS8PhaseTwo'); C4 = @('Invoke-VLiteS8C4Collect', 'Test-VLiteS8C4', 'New-VLiteS8FoundationExpected')
-    Probes = @('Invoke-VLiteS8SafetyProbes', 'New-VLiteS8SafetyProbeSeams'); ReadLedger = @('Read-VLiteS8Ledger')
+    Probes = @('Invoke-VLiteS8SafetyProbes', 'New-VLiteS8SafetyProbeSeams', 'New-VLiteS8ProbeEligibility', 'Revoke-VLiteS8ProbeEligibility')
+    ReadLedger = @('Read-VLiteS8Ledger')
     ExportRequired = @('Test-VLiteS8EvidenceExportRequired'); Exporter = @('Export-VLiteS8Evidence'); Cleanup = @('Invoke-VLiteS8Cleanup') }
 $script:VLiteS8RehearsalPhaseTwoParameters = @('StepGate', 'AttestExclusiveResourceGroup', 'AllowNoProducerPolicy', 'Result', 'ActorProbe')
 
@@ -92,8 +96,9 @@ function Get-VLiteS8RehearsalSeams([Collections.IDictionary]$Seams) {
         PhaseTwo = { param([hashtable]$Arguments) Invoke-VLiteS8PhaseTwo @Arguments }
         C4 = ${function:Invoke-VLiteS8RehearsalC4}
         Probes = {
-            param($Plan, $Ledger, [scriptblock]$Transport, [scriptblock]$Persist)
-            Invoke-VLiteS8SafetyProbes -Plan $Plan -Ledger $Ledger -Seams (New-VLiteS8SafetyProbeSeams -Transport $Transport -Persist $Persist)
+            param($Plan, $Ledger, [scriptblock]$Transport, [scriptblock]$Persist, [scriptblock]$TargetGate, $Eligibility)
+            Invoke-VLiteS8SafetyProbes -Plan $Plan -Ledger $Ledger -Eligibility $Eligibility `
+                -Seams (New-VLiteS8SafetyProbeSeams -Transport $Transport -Persist $Persist -TargetGate $TargetGate)
         }
         ReadLedger = { param([string]$Path, $Plan) Read-VLiteS8Ledger $Path $Plan }
         ExportRequired = {
@@ -500,17 +505,28 @@ function Invoke-VLiteS8Rehearsal {
         if ($runProbes) {
             $written = [Collections.Generic.List[object]]::new()
             $Record.probes = [ordered]@{ records = $written; stopped = $false }
+            $eligibility = $null
             try {
                 & $gate 'probes'
-                $null = & $seam['Probes'] $result['plan'] (& $seam['ReadLedger'] $LedgerPath $result['plan']) $Transport `
-                    (New-VLiteS8RehearsalProbePersist $folder $written)
+                $probeLedger = & $seam['ReadLedger'] $LedgerPath $result['plan']
+                # R2b finding 4: the probes' eligibility, issued here only, at the planned stop and for its exact message:
+                # the checkpoint's with C4's clean verdict, the foundation's with its CANDIDATE packet. It is this process's
+                # alone and single-use; the runner claims and spends it, and the finally withdraws one it didn't spend.
+                $verdict = $result['foundation']
+                if ([string]::Equals($stop.kind, 'checkpoint', [StringComparison]::Ordinal)) { $verdict = $c4 }
+                $eligibility = New-VLiteS8ProbeEligibility -Plan $result['plan'] -StopMessage $message -C4 $verdict
+                $Record.probes.eligibility = [string]$eligibility['stop']
+                # Lane 1, F6: the window's gate before each probe target too, as before each step of phase 2.
+                $targetGate = { param($Target) & $gate ('probe-target-' + [string]$Target['index']) }.GetNewClosure()
+                $null = & $seam['Probes'] $result['plan'] $probeLedger $Transport (New-VLiteS8RehearsalProbePersist $folder $written) `
+                    $targetGate $eligibility
                 $outcome.probes = 'done'
             } catch {
                 $Record.probes.stopped = $true
                 $Record.probes.message = $_.Exception.Message
                 $outcome.probes = 'stopped'
                 $outcome.reasons += $_.Exception.Message
-            }
+            } finally { Revoke-VLiteS8ProbeEligibility $eligibility }
         }
         # A stop that left no phase-2 ledger leaves only phase 1's ACR (section 6).
         if ([string]::IsNullOrEmpty($LedgerPath) -or -not [IO.File]::Exists($LedgerPath) -or $result['plan'] -isnot [Collections.IDictionary]) {
