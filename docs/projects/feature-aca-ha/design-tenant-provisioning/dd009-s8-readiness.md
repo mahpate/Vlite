@@ -1088,6 +1088,17 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - the volume checks: equality admitted and one byte more refused, against the probe's available bytes and inodes and against each size in the allotment table, so C + free_reserve is bound by the smaller of the two;
   - a writer body without the flag, with another path or without the secret refuses, and so does a gw or drv body with it;
   - a drift guard checks that the field list and rules equal C2's parser, the way E4b guards the product's source order.
+- **Evidence for the wiring** (pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, offline, 2026-12-05):
+  - green, on both shells:
+    - `qualify-disposable-writer.test.ps1` passes 3479 checks (3333 on the base), `s8-capacity.test.ps1` 647 (641), `s8-log-channel.test.ps1` 618 (547), `s8-ordinal.test.ps1` 51 and `s8-producer-policy.test.ps1` 151, with W1a's policy regenerated last;
+    - on pwsh, as CI runs them, `disposable-writer-template.test.ps1` passes with 175 refusals (171) and `test.ps1` passes;
+    - every other suite on CI's two lists passes as on the base. `s8-scenarios.test.ps1` fails on both shells with the base's exact output, because section 1's table lacks decision 41's twelve request-step jobs;
+    - 5.1's qualify run took 54 minutes. On the base it failed after an hour, when its manifest's `createdAt` left the one-hour window, so the suite now refreshes it before the cases that come late;
+  - red first, the new suites against the base's modules (`b22f9379`), the same on both shells:
+    - `qualify-disposable-writer.test.ps1` stops at its first new check: the image help lacks C2d's help line;
+    - `s8-capacity.test.ps1` evaluates 645 checks and fails the 4 new allotment cases: a restore peak plus reserve that fits the probe's available bytes but not the CPU tier's allotment is admitted. The 2 pair checks added later, a writer row over its budget while the volume fits and the reverse, pass on the base, which already refused each alone;
+    - `s8-log-channel.test.ps1` stops at the missing bare-line reader, `Get-VLiteS8LogLineQuery`;
+    - `disposable-writer-template.test.ps1` (pwsh) refuses the writer's capacity secret as an extra secret;
 
 ## Not done
 
