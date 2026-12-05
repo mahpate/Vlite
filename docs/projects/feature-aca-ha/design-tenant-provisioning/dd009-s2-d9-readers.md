@@ -1,0 +1,335 @@
+# DD-009 S2: D9's runtime and capacity readers (decision 41, packet P2)
+
+Owner: S2. Decision 41 (D9 v1, `dd009-d9-v1.md`) gives S2 packet P2: the
+evidence w0 publishes at its claim, and plain reader functions that S5's P5
+delegates `TrustedInvocation`'s `runtime()`, `capacity_file()`,
+`verify_capacity()` and the `s2-c` part of `verify_prerequisite()` to. S2
+does not edit `trusted_invocation.rs` or `qualification.rs`; every reader
+returns G's refusal, 409 `qualification_missing` naming the failed check, so
+each delegation is one line.
+
+| Part | What | Where |
+|---|---|---|
+| P2a | W4: w0's capacity record, `members/<nonce>.capacity.json` | `writer_authority/image/membership.rs`, `disposable.rs` (`claim_steps`) |
+| P2b | The unmemoized executable hash and `S2C_PROTOCOL` | `writer_authority/image/capacity.rs` |
+| P2c | The S8 capacity-file generator, ported | `writer_authority/image/capacity/generator.rs` |
+| P2d | The readers | `tenant_provisioning/d9_readers/{capacity,runtime}.rs` |
+
+## P2a: the capacity record (W4)
+
+Specified in `dd009-s2-membership.md` (W4, `vlite.writer-image-claim-capacity/1`).
+In `claim_steps`, after the restore's release and `check_write_enable`, and
+before the local and central claim requests, w0 samples its volume under the
+ledger lock (`Volume::sample`). A volume that can't be measured refuses 507
+`writer_image_space_insufficient`; a ledger fault refuses as C2's
+reservations do (`image::capacity_refusal`). It then publishes the record
+create-only with an exact readback. Other bytes at the name refuse 409
+`writer_image_attempt_exists`; a store error refuses 503
+`writer_authority_unavailable`. Either way, no claim is sent.
+
+## P2b: the fresh hash and the protocol
+
+- `capacity::fresh_binary_sha256()`: the running executable's SHA-256 on
+  every call, never memoized. It reads `/proc/self/exe` on Linux and
+  `current_exe()` elsewhere (agent decision 31). `running_binary_sha256()`
+  keeps its memo and shares the hashing helper.
+- `capacity::S2C_PROTOCOL = "vlite.s2-c/1"`. It is bumped on any change to a
+  C format or to C's admission.
+
+## P2c: the generator
+
+`generator::generate(record, measurement_line) -> Result<Vec<u8>, &str>`
+regenerates the capacity file byte for byte as the harness's
+`ConvertTo-VLiteS8CapacityFile` writes it (`dd009-s8-capacity.md:100-108`),
+with checked arithmetic. Its 29 tests port the vectors of
+`deploy/azure-container-apps/ha/s8-capacity.test.ps1`. P2d adds
+`generator::measured_volume(line)`: the line's available bytes and inodes,
+checked by the same parser.
+
+## P2d: the readers
+
+All take explicit inputs; nothing is cached between calls.
+
+### The successor (decision 41 section 1)
+
+`capacity::successor(authority, prefix, point, retained_file) -> Successor`
+reads the authority record afresh, then:
+
+- **Mode (a)** (`Successor::Seed { epoch, file }`): only at
+  `CallPoint::Publication`, and only while the record's `base` is None, E's
+  `writer-attempts/v1/e-<E>/claim.json` is NotFound and E's membership head is
+  NotFound. Only then is `retained_file()` called, and its bytes are the
+  capacity file.
+- **Mode (b)** (`Successor::Claimed`) otherwise, and always at
+  `CallPoint::Work`. Before w0's claim it refuses: "writer epoch E has no
+  claim yet (pending)". The claim receipt must name E twice and the record's
+  writer. The member is `Membership::lookup(receipt.attempt.nonce)`, never
+  the latest member; it must have its claim request, and its observation
+  (revision, etag, base) must be the receipt's. Its capacity record must
+  verify against it, and the record's file is the capacity file (agent
+  decision 33).
+
+Every unreadable read refuses, naming it.
+
+### `capacity_file()` and `verify_capacity()`
+
+- `capacity::capacity_bytes(authority, prefix, point, retained_file)`: the
+  successor's file, exactly.
+- `capacity::verify_capacity(successor, file, approval)`, where `Approval`
+  carries the retained measurement line and approved record (G's
+  `artifact()`), W1b's `capacity.approved_records` and the trusted clock:
+  1. the parsed file is the successor's bytes;
+  2. the approved record's SHA-256 is listed;
+  3. the generator regenerates exactly those bytes from the record and the
+     measurement;
+  4. C2's `admit` admits the restore envelope's additional peak on a fresh
+     volume of the measured size (agent decision 30). This is attributed, not
+     observed.
+  5. In mode (b) only: the capacity record is the file's (digest), E's and
+     the member's (nonce); its claim-time sample admits at a zero peak; and
+     it was sampled no later than the claim, which is no later than now.
+
+"Fresh" in v1 means the claim-time sample, taken under the ledger lock just
+before the claim, plus C2's re-sample and 507 on every reservation while
+serving. Residual: no headroom proof at D9 time.
+
+### `runtime()`
+
+- `runtime::read_image_receipt(evidence, name)`: W7's exact bytes, at most
+  16 KiB, read once.
+- `runtime::image_receipt(bytes, run_id, candidate_commit)`: W7,
+  `vlite.s8-image-receipt/3`, strictly. It must be closed, re-encode to its
+  exact bytes, and hold printable ASCII only. Its schema, a `sha256:` digest,
+  a 64-hex `binary_sha256`, an alphanumeric `binary_run_id` of 1-32 bytes, and
+  `platform` = `linux/amd64` are checked. `runId` and `candidateSha` must be
+  the binding's.
+- `runtime::runtime_observation(receipt, run_id, candidate_commit, process,
+  successor) -> Runtime`, where `Process::observe()` is `std::env::consts`
+  plus `fresh_binary_sha256()`:
+  - the fresh hash must be W7's `binary_sha256`, and in mode (b) the claimed
+    member's;
+  - the process must be `linux`/`x86_64`, W7's `linux/amd64`;
+  - `image_digest` is W7's digest, and `filesystem` is the admitted capacity
+    file's `platform.filesystem`. Both are attributed, not observed. w0's
+    `check_platform` proved that filesystem against `statfs` before it
+    registered.
+
+  Residual: v1 proves the executable, not the image's other layers.
+
+### `s2-c`
+
+`verify_prerequisite` for kind `s2-c` is three checks:
+
+- the compiled `S2C_PROTOCOL`;
+- the committed policy's entry for it (P5 and W1b);
+- in mode (b), `capacity::s2c_live_fact(successor, binary_sha256)`: the
+  claimed member is a `disposable-v1` writer, measured by the admitted file
+  (its `capacity_profile_digest` is the file's SHA-256), running the
+  binding's binary.
+
+There is no ancestry check.
+
+### P5's delegations
+
+- `runtime()` = `runtime_observation(&read_image_receipt(evidence, locator)?,
+  &binding.run_id, &binding.candidate_commit, &Process::observe(),
+  &successor(..)?)`
+- `capacity_file()` = `capacity_bytes(authority, prefix, point, &|| retained)`
+- `verify_capacity(candidate, file)` = `verify_capacity(&successor(..)?, file,
+  &Approval { measurement, approved_record, approved_records, now_unix_ms })`,
+  with the measurement and record read by `artifact(&candidate.capacity.*)`
+
+`point` is G's call point, which P5 knows; the authority prefix, the evidence
+locator and the `retained_file` closure come from P5's trusted context.
+
+## W7, agreed with the CI child
+
+`vlite.s8-image-receipt/3` is v2's 19 camelCase fields plus `binary_sha256`
+and `binary_run_id`. It is canonical C(x) in the restricted profile, with no
+BOM and no LF. It has no `runtime_platform` (agent decision 32). The golden
+vector is 1183 bytes, SHA-256
+`c334a61f7621d7fc5adfe685a678628de291f48ee89a1f15258762a26e1c050e`; the
+runtime tests pin it, and the CI child's W7 producer pins the same bytes.
+The entrypoint is `/usr/local/bin/vlite-server` (Dockerfile:80, :88), and the
+harness admits exactly that command (`Assert-VLiteS8Body`,
+qualify-disposable-writer.ps1:503), so `/proc/self/exe` is the file W7 hashes.
+
+## Agent decisions for confirmation
+
+- **30.** Mode (a)'s arithmetic is C2's own `admit` on a fresh volume of the
+  measured size (zero used, reserved and reserved inodes) at the restore
+  envelope's additional peak. An admitted positive peak implies a zero peak
+  admits. Mode (b) adds `admit` of the claim-time sample at a zero peak.
+- **31.** The fresh hash reads `/proc/self/exe` on Linux.
+- **32.** W7 has no `runtime_platform`. Decision 41's "plus platform" is v2's
+  `platform`, mapped explicitly. W7 is bounded at 16 KiB and must re-encode
+  exactly.
+- **33.** Successor resolution also requires the member's claim request and
+  its observation to equal the claim receipt's. A claimed member without a
+  capacity record refuses, with no fallback to the retained file.
+
+## Test-first evidence (Windows, stable 1.99.1)
+
+- P2a/P2b red, 6a27760f:
+  - `server`: `FAILED. 2 passed; 4 failed`
+  - `server,ha-fault-barriers`: `FAILED. 2 passed; 7 failed`
+- P2a/P2b green, 709c6841:
+  - `server`: `ok. 6 passed`
+  - `server,ha-fault-barriers`: `ok. 9 passed`
+  - `writer_authority::` + `image_quarantine::`: `ok. 308 passed; 0 failed; 1 ignored`
+- P2d red (each reader stubbed to refuse): `FAILED. 1 passed; 11 failed`
+- P2d green: `ok. 41 passed` (the 12 reader tests and the 29 generator tests)
+
+## Appendix: `s2-c`'s required cases (for W1b)
+
+S2's slice C, from a Linux `--list` at 349ec029: every test under
+`image::capacity` (C1, P2b and P2c), `image::probe` (C2a), `image::journal`
+(C2b) and `image::history` (C2c); the W4 capacity-record tests of
+`image::membership` (P2a); C2c's, C2d's and P2a's named start tests in
+`disposable::tests`; and the CLI's capacity-file precheck. Sorted by target,
+then case. The Azurite case
+`authority_bootstrap_azurite::two_starts_at_the_capacity_boundary_reserve_the_restore_once`
+is one of S7's required cases (the `ha-azurite` job), and D9 checks S7 at
+the same candidate commit, so `s2-c` doesn't repeat it.
+All 130 lib cases passed on Linux with `server,ha-fault-barriers`.
+
+`lib` (`cargo test --locked --features server,ha-fault-barriers --lib`), 130:
+
+```text
+server::writer_authority::disposable::tests::a_reservation_resamples_only_a_moved_ledger_and_at_most_four_times
+server::writer_authority::disposable::tests::flow::a_capacity_record_that_cannot_be_published_sends_no_claim
+server::writer_authority::disposable::tests::flow::a_claim_request_that_cannot_be_published_sends_no_claim
+server::writer_authority::disposable::tests::flow::a_claimed_attempt_accounts_its_work_on_its_volume_and_journal
+server::writer_authority::disposable::tests::flow::a_failed_allocations_release_is_never_retried
+server::writer_authority::disposable::tests::flow::a_failed_release_quarantines_the_restored_attempt
+server::writer_authority::disposable::tests::flow::a_planted_work_directory_quarantines_the_restored_attempt
+server::writer_authority::disposable::tests::flow::a_release_whose_answer_is_lost_is_never_retried
+server::writer_authority::disposable::tests::flow::a_restored_attempt_releases_its_charge_and_a_failed_one_keeps_it
+server::writer_authority::disposable::tests::flow::a_root_with_entries_but_no_ledger_is_refused_before_the_authority_read
+server::writer_authority::disposable::tests::flow::a_short_volume_at_the_download_quarantines_the_attempt_before_any_payload
+server::writer_authority::disposable::tests::flow::a_start_publishes_its_capacity_record_before_its_claim_request
+server::writer_authority::disposable::tests::flow::a_start_registers_its_history_after_its_reservation_and_before_its_intent
+server::writer_authority::disposable::tests::flow::a_volume_that_cannot_be_sampled_before_the_claim_sends_no_claim
+server::writer_authority::disposable::tests::flow::capacity_platform_drift_refuses_before_the_ledger_and_the_authority_read
+server::writer_authority::disposable::tests::flow::gate::a_volume_filled_at_the_continue_gate_refuses_the_reservation
+server::writer_authority::disposable::tests::flow::review_allocation_failure_does_not_leak_unused_restore_reservations
+server::writer_authority::disposable::tests::flow::the_claim_request_is_published_before_the_one_claim_cas
+server::writer_authority::disposable::tests::flow::the_restore_envelope_bounds_the_plan_before_any_reservation
+server::writer_authority::disposable::tests::flow::the_restore_reservation_precedes_the_attempt_and_admits_equality
+server::writer_authority::disposable::tests::the_capacity_file_is_required_and_loaded_at_the_precheck
+server::writer_authority::image::capacity::generator::tests::adding_the_margin_overflows
+server::writer_authority::image::capacity::generator::tests::an_envelope_term_at_u64_max_overflows_a_checked_addition
+server::writer_authority::image::capacity::generator::tests::case_aliases_and_loose_json_refuse_both_inputs
+server::writer_authority::image::capacity::generator::tests::doubling_overflows_before_the_margin
+server::writer_authority::image::capacity::generator::tests::each_record_bound_refuses_with_its_rule
+server::writer_authority::image::capacity::generator::tests::every_number_refuses_each_lexeme_that_is_not_an_exact_u64
+server::writer_authority::image::capacity::generator::tests::exact_large_u64_values_are_admitted
+server::writer_authority::image::capacity::generator::tests::filesystem_spellings
+server::writer_authority::image::capacity::generator::tests::invalid_utf8_refuses_either_input
+server::writer_authority::image::capacity::generator::tests::legitimate_profiles_are_admitted_and_carried
+server::writer_authority::image::capacity::generator::tests::malformed_record_json_refuses
+server::writer_authority::image::capacity::generator::tests::measured_directory_is_root_or_parent
+server::writer_authority::image::capacity::generator::tests::measurement_fields_missing_null_or_repeated_refuse
+server::writer_authority::image::capacity::generator::tests::measurement_malformed_or_not_one_line_refuses
+server::writer_authority::image::capacity::generator::tests::measurement_nonstring_or_nonobject_values_refuse
+server::writer_authority::image::capacity::generator::tests::measurement_schema_platform_and_binary_syntax_refuse
+server::writer_authority::image::capacity::generator::tests::measurement_unknown_keys_refuse
+server::writer_authority::image::capacity::generator::tests::output_at_the_size_limit_is_admitted_and_one_byte_more_refuses
+server::writer_authority::image::capacity::generator::tests::profile_grammar_and_fixture_prefixes_refuse
+server::writer_authority::image::capacity::generator::tests::record_bounds_admit_their_boundary_values
+server::writer_authority::image::capacity::generator::tests::record_fields_missing_null_or_repeated_refuse
+server::writer_authority::image::capacity::generator::tests::record_nonstring_or_nonobject_values_refuse
+server::writer_authority::image::capacity::generator::tests::record_unknown_keys_refuse
+server::writer_authority::image::capacity::generator::tests::record_whitespace_is_admitted
+server::writer_authority::image::capacity::generator::tests::the_encoder_carries_the_measured_filesystem_and_binary
+server::writer_authority::image::capacity::generator::tests::the_exact_overhead_and_peak_floors_are_admitted_as_a_product_capacity_file
+server::writer_authority::image::capacity::generator::tests::the_golden_output_is_the_harness_bytes_and_production_refuses_its_profile
+server::writer_authority::image::capacity::generator::tests::the_measurement_hash_covers_exactly_the_line
+server::writer_authority::image::capacity::generator::tests::volume_counts_refuse_zero_totals_and_availability_above_totals
+server::writer_authority::image::capacity::tests::a_new_volume_at_the_same_path_has_a_new_random_id
+server::writer_authority::image::capacity::tests::a_root_replaced_while_a_reserve_waits_for_the_lock_is_refused_after_locking
+server::writer_authority::image::capacity::tests::capacity_directory_with_public_permissions_refuses_without_writing
+server::writer_authority::image::capacity::tests::capacity_file_binding_refuses_live_charges_and_rebinds_only_when_drained
+server::writer_authority::image::capacity::tests::capacity_process_worker
+server::writer_authority::image::capacity::tests::corrupted_ledger_and_replaced_volume_identity_fail_closed
+server::writer_authority::image::capacity::tests::drained_ledger_rebind_invalidates_an_older_sample
+server::writer_authority::image::capacity::tests::each_capacity_inequality_allows_equality_and_refuses_one_over
+server::writer_authority::image::capacity::tests::empty_release_changes_nothing
+server::writer_authority::image::capacity::tests::fresh_volume_is_durable_and_incomplete_or_nonempty_roots_refuse
+server::writer_authority::image::capacity::tests::full_release_compacts_but_partial_release_keeps_the_charge
+server::writer_authority::image::capacity::tests::injected_filesystem_drift_refuses_platform
+server::writer_authority::image::capacity::tests::injected_filesystem_matches_platform_and_latest_value_wins_per_root
+server::writer_authority::image::capacity::tests::injected_unreadable_filesystem_refuses_platform
+server::writer_authority::image::capacity::tests::injections_use_canonical_roots_and_latest_values
+server::writer_authority::image::capacity::tests::ledger_and_volume_reads_are_bounded_at_the_exact_limit
+server::writer_authority::image::capacity::tests::ledger_sum_overflow_is_invalid_not_capacity
+server::writer_authority::image::capacity::tests::load_bounds_and_hashes_the_exact_regular_file
+server::writer_authority::image::capacity::tests::native_walk_errors_are_never_counted_as_zero
+server::writer_authority::image::capacity::tests::outstanding_bytes_and_inodes_participate_in_every_bound
+server::writer_authority::image::capacity::tests::oversized_ledger_write_is_refused_before_any_file_is_written
+server::writer_authority::image::capacity::tests::parser_accepts_exact_bytes
+server::writer_authority::image::capacity::tests::parser_refuses_invalid_inputs_without_echoing_content
+server::writer_authority::image::capacity::tests::parser_rejects_unknown_duplicate_and_oversized_documents
+server::writer_authority::image::capacity::tests::parser_requires_all_fields_and_integer_numbers_at_every_level
+server::writer_authority::image::capacity::tests::platform_checks_binary_filesystem_os_and_architecture
+server::writer_authority::image::capacity::tests::reincarnated_root_and_copied_identity_refuse
+server::writer_authority::image::capacity::tests::replaced_lock_file_refuses_after_locking
+server::writer_authority::image::capacity::tests::reservations_cas_and_partial_release_preserve_charge
+server::writer_authority::image::capacity::tests::restore_envelope_limits_and_checked_arithmetic
+server::writer_authority::image::capacity::tests::sample_file_and_ledger_fields_are_bound
+server::writer_authority::image::capacity::tests::the_fresh_binary_hash_reads_the_executable_on_every_call
+server::writer_authority::image::capacity::tests::two_real_processes_cannot_oversubscribe_and_exit_stays_charged
+server::writer_authority::image::capacity::tests::unknown_and_fresh_measurements_fail_without_writes
+server::writer_authority::image::capacity::tests::walk_accounting_is_platform_neutral_and_fail_closed
+server::writer_authority::image::capacity::tests::walk_cap_accepts_exactly_the_cap_including_root
+server::writer_authority::image::capacity::tests::walk_includes_subtrees_temporary_files_and_deduplicates_hardlinks
+server::writer_authority::image::capacity::tests::zero_peaks_invalid_owners_and_arithmetic_overflow_refuse
+server::writer_authority::image::history::tests::a_linked_history_epoch_or_fingerprint_directory_is_never_read
+server::writer_authority::image::history::tests::a_record_is_bounded_before_it_is_written
+server::writer_authority::image::history::tests::a_record_is_never_replaced_or_reopened
+server::writer_authority::image::history::tests::a_record_that_does_not_read_back_exactly_refuses
+server::writer_authority::image::history::tests::a_registration_and_its_claim_request_are_published_whole_and_read_back
+server::writer_authority::image::history::tests::a_registration_under_a_root_is_in_its_attempts_epoch
+server::writer_authority::image::history::tests::a_replica_name_is_recorded_verbatim_or_as_null
+server::writer_authority::image::history::tests::an_absent_or_unreadable_history_is_never_an_empty_roster
+server::writer_authority::image::history::tests::every_field_of_a_record_is_checked
+server::writer_authority::image::history::tests::the_history_is_owner_only
+server::writer_authority::image::history::tests::the_process_identity_names_this_process_of_this_boot
+server::writer_authority::image::history::tests::the_reader_is_closed
+server::writer_authority::image::journal::tests::a_created_journal_reads_back_every_acknowledged_entry
+server::writer_authority::image::journal::tests::a_failed_append_changes_nothing_and_the_next_append_rotates
+server::writer_authority::image::journal::tests::a_reclaimed_name_reclaims_again_only_after_its_re_registration
+server::writer_authority::image::journal::tests::a_rotation_cut_after_its_summary_reads_as_that_summary
+server::writer_authority::image::journal::tests::a_torn_final_line_is_not_written_and_anywhere_else_is_corrupt
+server::writer_authority::image::journal::tests::a_torn_summary_is_ignored_and_a_segment_above_the_newest_summary_is_corrupt
+server::writer_authority::image::journal::tests::create_refuses_an_existing_directory
+server::writer_authority::image::journal::tests::entries_and_summaries_round_trip_strictly
+server::writer_authority::image::journal::tests::nothing_is_replaced_renamed_or_deleted
+server::writer_authority::image::journal::tests::persisted_strings_are_json_inert_printable_ascii
+server::writer_authority::image::journal::tests::reclaim_cross_checks_name_path_materialized_state_and_bytes
+server::writer_authority::image::journal::tests::rotation_happens_after_exactly_b_e_entries
+server::writer_authority::image::journal::tests::rotation_happens_before_a_line_would_pass_the_segment_bytes
+server::writer_authority::image::journal::tests::the_journal_is_owner_only
+server::writer_authority::image::journal::tests::the_largest_open_state_fits_one_summary
+server::writer_authority::image::journal::tests::the_open_state_admits_b_s_items_and_refuses_the_next_opening_entry
+server::writer_authority::image::journal::tests::transitions_refuse_what_the_open_state_does_not_hold
+server::writer_authority::image::journal::tests::upload_debt_survives_settlement_and_rotation
+server::writer_authority::image::membership::tests::a_capacity_record_is_confirmed_by_its_readback
+server::writer_authority::image::membership::tests::a_capacity_record_is_published_once_and_read_back_against_its_member
+server::writer_authority::image::membership::tests::a_capacity_record_that_disagrees_with_its_member_is_refused
+server::writer_authority::image::membership::tests::the_capacity_record_is_frozen_beside_its_claim_request
+server::writer_authority::image::probe::tests::a_capacity_file_built_from_the_manifest_passes_check_platform
+server::writer_authority::image::probe::tests::a_file_symlink_or_missing_parent_root_is_refused
+server::writer_authority::image::probe::tests::an_absent_root_is_measured_through_its_parent_and_never_created
+server::writer_authority::image::probe::tests::an_unmeasurable_value_is_refused_never_zero
+server::writer_authority::image::probe::tests::the_manifest_has_exactly_the_schema_keys_and_types
+server::writer_authority::image::probe::tests::the_platform_is_the_running_binary_os_architecture_and_filesystem
+server::writer_authority::image::probe::tests::the_probe_writes_nothing
+server::writer_authority::image::probe::tests::the_volume_is_statvfs_of_the_measured_directory
+```
+
+`server_writer_authority_cli` (`cargo test --locked --features server --test server_writer_authority_cli`), 1:
+
+```text
+disposable_capacity_files_are_checked_before_the_authority_is_read
+```

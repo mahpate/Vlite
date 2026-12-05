@@ -12,6 +12,8 @@ pub(super) mod controls;
 pub(super) mod policy;
 
 // P2: runtime and capacity.
+pub(super) mod capacity;
+pub(super) mod runtime;
 
 // P3: the S7 result.
 pub(super) mod s7;

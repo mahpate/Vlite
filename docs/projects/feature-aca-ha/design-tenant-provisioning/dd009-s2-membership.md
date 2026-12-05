@@ -22,6 +22,7 @@ Lane S has the same need on ACA: the `work` CLI runs on the control side and can
 {prefix}writer-attempts/v1/e-<E:020>/members/head.json             the CAS head (by ETag)
 {prefix}writer-attempts/v1/e-<E:020>/members/<seq:020>.json        a member (create-only)
 {prefix}writer-attempts/v1/e-<E:020>/members/<nonce>.claim.json    its claim request (create-only)
+{prefix}writer-attempts/v1/e-<E:020>/members/<nonce>.capacity.json its capacity record (create-only; decision 41)
 ```
 
 - `{prefix}` is the authority store's prefix; `Membership::open` accepts it as `image::coordination_name` does (empty, or ending in `/`). The ledger sits beside S2's `claim.json` and S3's `first-head.json`, so the janitor's managed-history rule (`cloud_backup.rs`, `Sets::janitor`) already covers it.
@@ -46,6 +47,13 @@ Lane S has the same need on ACA: the `work` CLI runs on the control side and can
 **Seal** (`Seal`): `{operation_id, lifecycle_generation, fence, transfer_digest, successor_epoch, sealed_unix_ms}`. These are the retiring operation's `Lifecycle` facts, and `successor_epoch` is E+1.
 
 **Claim request**: C2c's `history::ClaimRequest` (schema `vlite.writer-image-claim-request/1`), re-exported. The central object holds exactly the bytes of the local `history/<nonce>.claim.json`.
+
+**Capacity record** (decision 41 W4, `ClaimCapacity`, schema `vlite.writer-image-claim-capacity/1`): `{schema, epoch, nonce, volume, capacity_file_sha256, capacity_file, sample, sampled_unix_ms}`.
+- `capacity_file` is the admitted capacity file's exact bytes in standard padded base64 (at most 16 KiB before encoding), and `capacity_file_sha256` their digest.
+- `sample` is one `CapacitySample` of the attempt's image volume, taken under the volume ledger's shared lock after the restore's release, so nothing of the attempt is reserved.
+- It must agree with its member: E, nonce and volume (the sample's too), the writer profile, the measurement (the sample's, and the digest of the file, which parses as a capacity file with that measurement), and the file's budget, overhead and free reserve as the sample's limits. `sampled_unix_ms` is positive.
+- A restored attempt publishes it after its restore's release and before its local and central claim requests (`Membership::publish_capacity`): create-only, confirmed by an exact-bytes readback whatever the write returned. Other bytes there are 409 `writer_image_attempt_exists`; a record that disagrees with its member, or a write or readback that cannot be confirmed, is 503; a volume that cannot be measured is 507. Each sends no claim request and no CAS, and the attempt is quarantined at `restored`.
+- D9's capacity readers read it back (`Membership::capacity`) for the member a claim receipt names, verified against that member; absent is `None`. The readers are in `dd009-s2-d9-readers.md`.
 
 Every object is at most `MAX_OBJECT_BYTES` (64 KiB), and every walk is bounded by `MAX_MEMBERS` (4096).
 

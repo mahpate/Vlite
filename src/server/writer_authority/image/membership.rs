@@ -6,6 +6,7 @@
 //! {prefix}writer-attempts/v1/e-<E:020>/members/head.json             the CAS head (by ETag)
 //! {prefix}writer-attempts/v1/e-<E:020>/members/<seq:020>.json        a member (create-only)
 //! {prefix}writer-attempts/v1/e-<E:020>/members/<nonce>.claim.json    its claim request (create-only)
+//! {prefix}writer-attempts/v1/e-<E:020>/members/<nonce>.capacity.json its capacity record (create-only)
 //! ```
 //!
 //! - A start registers its member after its nonce and before its
@@ -13,6 +14,10 @@
 //!   claim request immediately before its one claim CAS. C2c's local
 //!   `history/` records are their twins. A claim request is write-ahead: the
 //!   CAS may have been sent, and an absent receipt is unresolved.
+//! - Decision 41 (P2a): after its restore's release and before its claim
+//!   request, a restored attempt publishes its capacity record: its exact
+//!   admitted capacity file and one sample of its volume. D9's capacity
+//!   readers verify the claimed successor against it.
 //! - A member is named by its place in the chain and links its
 //!   predecessor's SHA-256. Every registration and the seal advance the same
 //!   head by its ETag, so the head's `count` and `tip` name the chain. A
@@ -33,14 +38,18 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+
 pub(in crate::server) use super::history::ClaimRequest;
 use super::{
-    BaseRef, coordination_name,
+    BaseRef,
+    capacity::CapacityFile,
+    coordination_name,
     history::{Process, Provenance},
 };
 use crate::server::{
     cloud_backup::{Cond, ObjectStore, StoreError, lower_hex, sha_hex},
-    image_quarantine::{Context, Evidence, Unknown},
+    image_quarantine::{CapacitySample, Context, Evidence, Unknown},
 };
 
 pub mod harness;
@@ -49,6 +58,8 @@ mod tests;
 
 pub(in crate::server) const MEMBER_SCHEMA: &str = "vlite.writer-attempt-member/1";
 pub(in crate::server) const HEAD_SCHEMA: &str = "vlite.writer-attempt-membership/1";
+/// Decision 41 (P2a): a restored attempt's capacity record.
+pub(in crate::server) const CLAIM_CAPACITY_SCHEMA: &str = "vlite.writer-image-claim-capacity/1";
 /// An epoch's membership directory, beside its `claim.json`.
 pub(in crate::server) const MEMBERS: &str = "members";
 /// The most members one epoch's chain holds; every walk is bounded by it.
@@ -110,6 +121,27 @@ pub(in crate::server) struct MemberDraft {
     pub provenance: Provenance,
     pub expected: Expected,
     pub registered_unix_ms: u64,
+}
+
+/// `members/<nonce>.capacity.json` (decision 41, P2a): a restored attempt's
+/// admitted capacity file and one sample of its image volume, taken under
+/// the volume's ledger lock after the restore's release, published
+/// create-only before its claim request. D9's capacity readers verify a
+/// successor against it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct ClaimCapacity {
+    pub schema: String,
+    pub epoch: u64,
+    pub nonce: String,
+    /// The image volume's lifetime ID (C1), as the member names it.
+    pub volume: String,
+    /// The SHA-256 (lowercase hex) of the admitted capacity file's bytes.
+    pub capacity_file_sha256: String,
+    /// Those exact bytes, in standard padded base64.
+    pub capacity_file: String,
+    pub sample: CapacitySample,
+    pub sampled_unix_ms: u64,
 }
 
 /// `members/head.json`. Absent, the membership is empty and open. `tip` is
@@ -240,6 +272,45 @@ fn requests(request: &ClaimRequest, member: &Member) -> bool {
         && request.etag == member.expected.etag
 }
 
+/// Decision 41 (P2a): what a capacity record must agree on with its member:
+/// its identity, volume and measurement, and the exact admitted file that
+/// measurement's digest names, which parses as a capacity file whose limits
+/// the sample carries. Returns that file.
+fn valid_capacity(record: &ClaimCapacity, member: &Member) -> Evidence<CapacityFile> {
+    let identity = Unknown::Invalid("membership capacity record identity");
+    let measurement = member
+        .context
+        .measurement
+        .as_ref()
+        .ok_or_else(|| identity.clone())?;
+    let bytes = BASE64_STANDARD
+        .decode(&record.capacity_file)
+        .map_err(|_| identity.clone())?;
+    if record.schema != CLAIM_CAPACITY_SCHEMA
+        || record.epoch != member.epoch
+        || record.nonce != member.nonce
+        || record.volume != member.volume
+        || record.sample.volume != record.volume
+        || record.sample.writer_profile != member.context.writer_profile
+        || record.sample.measurement.as_ref() != Some(measurement)
+        || record.capacity_file_sha256 != measurement.capacity_profile_digest
+        || sha_hex(&bytes) != record.capacity_file_sha256
+        || record.sampled_unix_ms == 0
+    {
+        return Err(identity);
+    }
+    // `parse` bounds the file (`MAX_CAPACITY_FILE_BYTES`).
+    let file = CapacityFile::parse(&bytes).map_err(|_| identity.clone())?;
+    if file.measurement() != *measurement
+        || file.budget_bytes != record.sample.budget
+        || file.overhead_bytes != record.sample.overhead
+        || file.free_reserve_bytes != record.sample.free_reserve
+    {
+        return Err(identity);
+    }
+    Ok(file)
+}
+
 impl<'a> Membership<'a> {
     /// The membership of `epoch` (at least 1) under the coordination
     /// `prefix` (empty, or ending in `/`, as `coordination_name` takes it).
@@ -275,6 +346,11 @@ impl<'a> Membership<'a> {
     /// `writer-attempts/v1/e-<E:020>/members/<nonce>.claim.json`.
     pub(in crate::server) fn claim_name(&self, nonce: &str) -> String {
         self.name(&format!("{nonce}.claim.json"))
+    }
+
+    /// `writer-attempts/v1/e-<E:020>/members/<nonce>.capacity.json`.
+    pub(in crate::server) fn capacity_name(&self, nonce: &str) -> String {
+        self.name(&format!("{nonce}.capacity.json"))
     }
 
     fn name(&self, leaf: &str) -> String {
@@ -412,6 +488,49 @@ impl<'a> Membership<'a> {
             }
             Err(error) => Err(unavailable(error)),
         }
+    }
+
+    /// Decision 41 (P2a), start side, after the restore's release and before
+    /// the claim request: publishes the capacity record of a member already
+    /// linked in the chain, create-only, and confirms it by an exact-bytes
+    /// readback whatever the write returned. A record that disagrees with
+    /// its member, or a write or readback that cannot be confirmed, is 503
+    /// `writer_authority_unavailable`; other bytes already there are 409
+    /// `writer_image_attempt_exists`. Each refuses before the claim request,
+    /// so no CAS is sent.
+    pub(in crate::server) fn publish_capacity(&self, record: &ClaimCapacity) -> Result<(), String> {
+        let member = self.linked(&record.nonce).map_err(unavailable)?;
+        valid_capacity(record, &member).map_err(unavailable)?;
+        let bytes = encode(record).map_err(unavailable)?;
+        let name = self.capacity_name(&record.nonce);
+        match self.store.put(&name, &bytes, Cond::Create) {
+            Ok(_) | Err(StoreError::Conflict | StoreError::Unknown(_)) => {}
+            Err(error) => return Err(unavailable(error)),
+        }
+        match self.store.get(&name, MAX_OBJECT_BYTES) {
+            Ok(blob) if blob.bytes == bytes => Ok(()),
+            Ok(_) | Err(StoreError::TooLarge) => Err(
+                "writer_image_attempt_exists: different membership capacity record bytes".into(),
+            ),
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
+    /// Decision 41 (P2a), D9 side: the capacity record `member` published,
+    /// decoded strictly and verified against that member, read afresh;
+    /// `None` while none was published.
+    pub(in crate::server) fn capacity(&self, member: &Member) -> Evidence<Option<ClaimCapacity>> {
+        let blob = match self
+            .store
+            .get(&self.capacity_name(&member.nonce), MAX_OBJECT_BYTES)
+        {
+            Ok(blob) => blob,
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(error) => return Err(read_error(error)),
+        };
+        let record: ClaimCapacity = decode(&blob.bytes)?;
+        valid_capacity(&record, member)?;
+        Ok(Some(record))
     }
 
     /// The retiring operation's seal on its retired epoch, after
