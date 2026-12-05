@@ -149,8 +149,8 @@ Results on 2026-12-05:
 
 | Shell | Base suite | Mutants | Comment-only control | Always-planned stub |
 | --- | --- | --- | --- | --- |
-| PowerShell 7.6.10 | 146 checks passed | R01-R36 killed | R00 survived, 146 checks passed | Failed the suite |
-| Windows PowerShell 5.1 | 146 checks passed | R01-R36 killed | R00 survived, 146 checks passed | Failed the suite |
+| PowerShell 7.6.10 | 153 checks passed | R01-R41 killed | R00 survived, 153 checks passed | Failed the suite |
+| Windows PowerShell 5.1 | 153 checks passed | R01-R41 killed | R00 survived, 153 checks passed | Failed the suite |
 
 Run the file normally for the base suite. Add `-Mutants` for the in-file find-and-replace mutants, and `-RedFirst` for
 the always-planned stub. Each changed module is parsed, then run in a fresh process of the same shell. A mutant must
@@ -180,6 +180,8 @@ wiring check's three parts (a replaced seam, phase 2's parameters, and the call 
   probes, the export and cleanup ([`dd009-s8-rehearsal.md`](dd009-s8-rehearsal.md), slice R2).
 - S3's cleanup and phase 1's postflight, with `-Mode Cleanup` (ruling 5), aren't on the line yet; see
   [Wiring](#wiring).
+- `-Mode Image` doesn't check the wiring yet, so phase 1 could create what cleanup can't yet remove. It can't run
+  without a go record, and none exists; the check comes with S3's cleanup.
 
 ## Residual trust
 
