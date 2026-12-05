@@ -23,6 +23,12 @@ and no role gets a bearer or admin token (README "Private material").
   and the policy is schema-checked (Assert-VLiteS8ArchivePolicy): backup_policy.rs Policy's
   fields only, so no credential field, on documents.archive-target's own target, enabled and
   archiving, as seed-publish admits it.
+- Decision 41 ruling 1: drv also projects evidence-target-g1 (/run/vlite/evidence-target.json), the
+  run's evidence container under the evidence prefix, which every drv step after the checkpoint
+  reads its request from (--evidence-target-file). The harness derives it, never from an input, in
+  the other targets' non-secret shape (Assert-VLiteS8Target): the run account, s8-evidence, managed
+  identity and the prefix, with drv's client_id added at injection. drv's grant on s8-evidence is a
+  reader's, so no new grant.
 #>
 
 $script:VLiteS8SecretGeneration = 1
@@ -31,15 +37,17 @@ $script:VLiteS8SecretGeneration = 1
 # Decision 35(h): so is the deferred second writer's; CR-HA-R3 adds w1 back.
 # Decision 35(h) ruling 3: drv's set is ruling 1's two targets plus archive-policy-g1, which its seed
 # step's seed-publish requires (--archive-policy-file); its value is w0's, the one configurations.budget.
+# Decision 41 ruling 1: drv's set grows by one to four, evidence-target-g1, which every drv step after the
+# checkpoint reads (--evidence-target-file) to read its request: the run's evidence container, by managed identity.
 $script:VLiteS8SecretNames = @{
     w0 = @('archive-policy-g1', 'archive-target-g1', 'backend-trust-g1', 'control-target-g1', 'verify-g1')
     gw = @('control-target-g1', 'gateway-config-g1', 'gw-seed-g1', 'verify-g1')
-    drv = @('archive-policy-g1', 'archive-target-g1', 'control-target-g1')
+    drv = @('archive-policy-g1', 'archive-target-g1', 'control-target-g1', 'evidence-target-g1')
 }
 # templates.ps1 projection file names, all under /run/vlite.
 $script:VLiteS8SecretFiles = @{ 'archive-policy-g1' = 'archive-policy.json'; 'archive-target-g1' = 'archive-target.json'
-    'backend-trust-g1' = 'trust.json'; 'control-target-g1' = 'control-target.json'; 'gateway-config-g1' = 'gateway.json'
-    'gw-seed-g1' = 'signing-key'; 'verify-g1' = 'public-keys.json' }
+    'backend-trust-g1' = 'trust.json'; 'control-target-g1' = 'control-target.json'; 'evidence-target-g1' = 'evidence-target.json'
+    'gateway-config-g1' = 'gateway.json'; 'gw-seed-g1' = 'signing-key'; 'verify-g1' = 'public-keys.json' }
 $script:VLiteS8SecretMount = '/run/vlite'
 $script:VLiteS8DocumentNames = @('archive-target', 'backend-trust', 'control-target', 'gateway-config')
 $script:VLiteS8SecretHarness = 'vlite-s8-secrets/1'
@@ -326,10 +334,21 @@ function Get-VLiteS8SecretValues($Plan, [string]$Role, $Material, [string]$Clien
             'archive-policy-g1' { $Plan.documents['archive-policy'].text }
             'control-target-g1' { Get-VLiteS8TargetValue $Plan.documents['control-target'].json $ClientId }
             'archive-target-g1' { Get-VLiteS8TargetValue $Plan.documents['archive-target'].json $ClientId }
+            'evidence-target-g1' { Get-VLiteS8TargetValue (Get-VLiteS8EvidenceTargetDocument $Plan) $ClientId }
             default { throw "no value source for secret $name" }
         }
     }
     return $values
+}
+
+function Get-VLiteS8EvidenceTargetDocument($Plan) {
+    # Decision 41 ruling 1: drv's fourth file has the other targets' non-secret shape, {account, auth, container,
+    # prefix}: the run account's evidence container under the evidence prefix, by managed identity, with no key, SAS
+    # or endpoint. The injection adds drv's client_id.
+    $target = Get-VLiteS8EvidenceTarget $Plan
+    $document = [ordered]@{ account = $target.account; auth = 'managed_identity'; container = $target.container; prefix = $target.prefix }
+    Assert-VLiteS8Target $document 'the evidence target' "vhas8$($Plan.runId)" 's8-evidence' ''
+    return $document
 }
 
 function Get-VLiteS8TargetValue($Target, [string]$ClientId) {

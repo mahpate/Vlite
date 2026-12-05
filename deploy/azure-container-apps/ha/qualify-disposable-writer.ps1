@@ -319,8 +319,9 @@ function Get-VLiteS8RunIds([string]$RunId) {
 
 function Get-VLiteS8PlanResources([string]$RunId) {
     # Creation order: the imported registry, identities, storage, then the apps and job, then one
-    # job per driver step, which only its step creates (item 5). A step whose job name can't fit
-    # the job grammar refuses here, so every plan refuses it.
+    # job per driver step, which only its step creates (item 5), then one job per request step's
+    # planned (step, n), which phase 2 creates before the checkpoint (decision 41). A step whose job
+    # name can't fit the job grammar refuses here, so every plan refuses it.
     $ids = Get-VLiteS8RunIds $RunId
     $root = $script:VLiteS8Root
     $entries = [Collections.Generic.List[object]]::new()
@@ -341,6 +342,12 @@ function Get-VLiteS8PlanResources([string]$RunId) {
     foreach ($step in (Get-VLiteS8DriverSteps $RunId)) {
         $entries.Add(@{ id = "$root/providers/Microsoft.App/jobs/$($step.job)"; type = 'Microsoft.App/jobs'; name = $step.job
             parentId = $root; role = 'drv'; step = $step.step })
+    }
+    foreach ($step in (Get-VLiteS8RequestSteps $RunId)) {
+        for ($n = 0; $n -lt $step.pool; $n++) {
+            $entries.Add(@{ id = "$root/providers/Microsoft.App/jobs/$($step.jobs[$n])"; type = 'Microsoft.App/jobs'; name = $step.jobs[$n]
+                parentId = $root; role = 'drv'; requestStep = $step.step; n = $n })
+        }
     }
     return ,$entries.ToArray()
 }
@@ -883,6 +890,7 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
     $planHash = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $Inputs)))
     # Item 5: the admitted driver steps and the consumption cores the run can hold (condition 6).
     # The catalog is harness code, bound by harnessSha like the grant matrix, so the hash is unchanged.
+    # Decision 41: so is the request-step table, whose jobs take the run's tenant.
     $steps = Get-VLiteS8DriverSteps $Inputs.runId
     return @{ runId = $Inputs.runId; planSha256 = $planHash; subscriptionId = $script:VLiteS8Subscription
         resourceGroup = $script:VLiteS8Group; location = $script:VLiteS8Location; originals = $Inputs.infrastructure.originals
@@ -891,6 +899,7 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
         # Decision 36 item 6: the run actor its grant binds and phase 2 checks the token against.
         runActor = @{ objectId = $Inputs.runActor.objectId; principalType = $Inputs.runActor.principalType }
         limits = $Inputs.limits; driverSteps = $steps; capacity = (Get-VLiteS8CapacityDemand $bodies $steps)
+        requestSteps = (Get-VLiteS8RequestSteps $Inputs.runId); tenantId = $Inputs.identity.tenantId
         # h-wiring D5: the workspace the LA preflight checks and the step output is read from.
         logWorkspaceCustomerId = $Inputs.logWorkspaceCustomerId
         # h-wiring D4: the producer policy approval, when the inputs carry one; the checkpoint retains its document.
@@ -958,10 +967,11 @@ function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collec
         throw 'usages are read only for the reused qual environment'
     }
     if ($Request.action -cin $executionActions) {
-        # Item 5: only a driver step job is started, and only its own executions are read.
+        # Item 5: only a driver step job is started, and only its own executions are read. Decision 41: so is a request
+        # step's pre-created job, and it starts only once its request is published and ledgered.
         if ($null -eq $Plan) { throw 'a job execution request needs the plan' }
         $entry = Get-VLiteS8OwnedEntry $Plan $Request.id
-        if ($entry.type -cne 'Microsoft.App/jobs' -or $null -eq $entry.step) { throw 'only a driver step job is started or read by execution' }
+        if ($entry.type -cne 'Microsoft.App/jobs' -or ($null -eq $entry.step -and $null -eq $entry.requestStep)) { throw 'only a driver step job is started or read by execution' }
         if ($Request.action -cin @('GetExecution', 'WaitExecution') -and
             ($Request.name -isnot [string] -or $Request.name -cnotmatch $script:VLiteS8ArmExecutionPattern)) {
             throw 'an execution request names one execution'
@@ -974,6 +984,10 @@ function Invoke-VLiteS8Transport([string]$Mode, [scriptblock]$Transport, [Collec
             $Request.ledger -isnot [Collections.Generic.List[object]] -or
             @($Request.ledger | Where-Object { $_.resourceId -ceq $Request.id } | Select-Object -Last 1)[0] -ne $Intent)) {
             throw 'a start needs its confirmed step job with a flushed Dispatched start and no execution yet'
+        }
+        if ($Request.action -ceq 'StartJob' -and $null -ne $entry.requestStep -and (-not $Intent.Contains('request') -or
+            $Intent.request -isnot [Collections.IDictionary] -or $Intent.request.name -cne (Get-VLiteS8RequestName $entry.requestStep $entry.n))) {
+            throw 'a request step''s job starts only once its request is published at its fixed locator and ledgered (W6)'
         }
     }
     if ($Request.action -ceq 'CreateExact') {
@@ -1126,12 +1140,14 @@ $script:VLiteS8LedgerIdentity = @('sequence', 'resourceId', 'resourceType', 'par
     'desiredBodySha256', 'stepValues')
 # Fields an operation records once (an identity's principal and client at its confirmation, the API
 # version at dispatch, the incarnation's createdAt, the run's attestation, a step job's one
-# execution) and never changes afterwards: later grants bind to the recorded principal.
-$script:VLiteS8LedgerSetOnce = @('principalId', 'clientId', 'apiVersion', 'createdAt', 'exclusiveResourceGroup', 'executionName')
+# execution, a request step's request) and never changes afterwards: later grants bind to the recorded principal.
+$script:VLiteS8LedgerSetOnce = @('principalId', 'clientId', 'apiVersion', 'createdAt', 'exclusiveResourceGroup', 'executionName', 'request')
+# Decision 41 (W6): a request step's job records its request, by its fixed name, raw SHA-256 and ETag, before its start.
+$script:VLiteS8LedgerRequestPattern = '\Arequests/v1/[a-z0-9]+(?:-[a-z0-9]+)*/[0-9]\.json\z'
 
 function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
     if ($Record -isnot [Collections.IDictionary]) { throw "$Label is not a ledger record object" }
-    foreach ($key in @($Record.Keys)) { if ($key -cnotin ($script:VLiteS8LedgerFields + @('jobCreate'))) { throw "$Label has unknown field $key" } }
+    foreach ($key in @($Record.Keys)) { if ($key -cnotin ($script:VLiteS8LedgerFields + @('jobCreate', 'request'))) { throw "$Label has unknown field $key" } }
     foreach ($field in $script:VLiteS8LedgerFields) { if (-not $Record.Contains($field)) { throw "$Label is missing $field" } }
     if ($Record.runId -isnot [string] -or $Record.runId -cnotmatch '\A[0-9a-f]{12}\z') { throw "$Label runId malformed" }
     Assert-VLiteS8Hash $Record.planSha256 "$Label planSha256"
@@ -1168,7 +1184,8 @@ function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
         }
     }
     # Item 5: a driver step job's run-time values (never secret: ARM returns its arguments) and its
-    # one execution: Dispatched before the start, then the execution's name and status.
+    # one execution: Dispatched before the start, then the execution's name and status. Decision 41:
+    # a request step's job has no values; its request, recorded before its start, carries them.
     if ($null -ne $Record.stepValues) {
         if ($Record.resourceType -cne 'Microsoft.App/jobs' -or $Record.stepValues -isnot [Collections.IDictionary]) {
             throw "$Label stepValues belong only to a driver step job"
@@ -1176,8 +1193,17 @@ function Assert-VLiteS8LedgerRecord($Record, [string]$Label) {
         foreach ($key in @($Record.stepValues.PSBase.Keys)) {
             if ($key -cnotmatch '\A[a-z][a-z0-9]*\z' -or $Record.stepValues[$key] -isnot [string]) { throw "$Label stepValues malformed" }
         }
-    } elseif ($null -ne $Record.executionName -or $null -ne $Record.executionStatus) {
-        throw "$Label records an execution without a driver step"
+    } elseif (($null -ne $Record.executionName -or $null -ne $Record.executionStatus) -and -not $Record.Contains('request')) {
+        throw "$Label records an execution without a driver step or a request step's request"
+    }
+    if ($Record.Contains('request')) {
+        $request = $Record.request
+        if ($Record.resourceType -cne 'Microsoft.App/jobs' -or $null -ne $Record.stepValues -or $request -isnot [Collections.IDictionary] -or
+            (Get-VLiteS8SortedKeys $request) -cne 'etag,name,rawSha256' -or $request.name -isnot [string] -or
+            $request.name -cnotmatch $script:VLiteS8LedgerRequestPattern -or $request.rawSha256 -isnot [string] -or
+            $request.rawSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $request.etag -isnot [string] -or $request.etag -cnotmatch '\A"[\x21-\x7e]{1,126}"\z') {
+            throw "$Label request malformed"
+        }
     }
     $status = $Record.executionStatus
     if ($null -ne $status -and ($status -isnot [string] -or $status -cnotin (@('Dispatched') + $script:VLiteS8ArmExecutionStatuses))) {
@@ -1267,6 +1293,11 @@ function Read-VLiteS8Ledger([string]$Path, $Plan) {
         if ($record.runId -cne $Plan.runId -or $record.planSha256 -cne $Plan.planSha256) { throw "$label is bound to another plan" }
         $entry = Get-VLiteS8OwnedEntry $Plan $record.resourceId
         if (($null -ne $entry.step) -ne ($null -ne $record.stepValues)) { throw "$label records run-time values only for a driver step job" }
+        # Decision 41 (W6): a request step's job records its request at its own locator (Assert-VLiteS8LedgerRecord refuses a
+        # start recorded without one).
+        if ($record.Contains('request') -and ($null -eq $entry.requestStep -or $record.request.name -cne (Get-VLiteS8RequestName $entry.requestStep $entry.n))) {
+            throw "$label records a request only for its request step's job, at its fixed locator"
+        }
         $operation = $record.operationId
         if (-not $first.ContainsKey($operation)) {
             if ($record.result -cne 'Planned' -or $record.cleanupState -cne 'NotStarted' -or
@@ -1449,11 +1480,16 @@ $script:VLiteS8BindingPending = 'the binding step''s four marker lines were not 
 $script:VLiteS8BindingMarkers = @('vlite.dd009-product-binding/1', 'vlite.dd009-seed-authorization/1', 'vlite.dd009-seed-intent/1', 'vlite.dd009-seed-receipt/1')
 # The driver steps phase 2 runs before the checkpoint, in order (decision 35(h) ruling 3).
 $script:VLiteS8PhaseTwoSteps = @('seed', 'binding')
+# Decision 41 ruling 1: drv's fourth projected file, evidence-target.json, names the evidence container under this prefix,
+# which every evidence object and request is kept under. cloud_backup.rs requires a target's prefix to be non-empty and
+# end in /; the harness chooses it. The container is the run's own (the account is vhas8<runId>), so a request of another
+# run is never at a step's locator.
+$script:VLiteS8EvidencePrefix = 's8/'
 
 function Get-VLiteS8EvidenceTarget($Plan) {
-    # The run's evidence container, s8-evidence in the archive's account (P4), with no prefix.
+    # The run's evidence container, s8-evidence in the archive's account (P4), under the evidence prefix.
     $account = (Get-VLiteS8RunIds $Plan.runId).account
-    return @{ account = $account.Substring($account.LastIndexOf('/') + 1); container = 's8-evidence'; prefix = '' }
+    return @{ account = $account.Substring($account.LastIndexOf('/') + 1); container = 's8-evidence'; prefix = $script:VLiteS8EvidencePrefix }
 }
 
 function Publish-VLiteS8PreflightEvidence($Preflight, $Record, $Retention, $Target, [scriptblock]$Send) {
@@ -1545,7 +1581,8 @@ function Invoke-VLiteS8PhaseTwo {
     # 6) the evidence container's readiness for the run actor (D2), the preflight's buffered evidence published there
     # (D1), drv's grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
     # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
-    # product half. Then (step 7) the checkpoint retains the foundation's inputs (D4, D6) and phase 2 stops there: a
+    # product half. Then (decision 41) every request step's job, one per planned (step, n), is created. Then (step 7)
+    # the checkpoint retains the foundation's inputs (D4, D6) and phase 2 stops there: a
     # rehearsal with D4's message, a run with the approval before the packet (s8-checkpoint.ps1). Result is filled as
     # phase 2 goes, so a caller that catches a stop still holds what it recorded.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
@@ -1610,6 +1647,9 @@ function Invoke-VLiteS8PhaseTwo {
     if ($Result.binding.status -cne 'Succeeded') { throw $script:VLiteS8BindingStop }
     if ($Result.binding.output.status -cne 'Found') { throw $script:VLiteS8BindingPending }
     $Result.product = ConvertFrom-VLiteS8C4ProductLines ([string[]]@($Result.binding.output.lines.Values))
+    # Decision 41 (W6): the jobs of every drv step after the checkpoint, one per planned (step, n), each created now
+    # through the ledgered create path, since the foundation fixes the admitted job set at the checkpoint.
+    $Result.requestJobs = Invoke-VLiteS8RequestJobs $plan $ledger $material $Transport $persist
     # Step 7, the checkpoint (s8-checkpoint.ps1): the foundation's inputs, each retained create-only (D4, D6). A
     # rehearsal stops there with D4's message; a run with the approval stops before the packet, whose Expected lacks
     # three image facts phase 2 has no source for (the h-wiring conflict).
@@ -1822,6 +1862,7 @@ function Get-VLiteS8OperationId($Entry) {
         'Microsoft.App/containerApps' { return "create-app-$($Entry.role)" }
         'Microsoft.App/jobs' {
             if ($null -ne $Entry.step) { return "create-job-drv-$($Entry.step)" }
+            if ($null -ne $Entry.requestStep) { return "create-job-drv-$($Entry.requestStep)-$($Entry.n)" }
             return 'create-job-drv'
         }
     }
@@ -1874,7 +1915,8 @@ function Get-VLiteS8DesiredBody($Plan, $Entry, $PrincipalId) {
 function Get-VLiteS8AppHashedBody($Plan, $Entry, $StepValues) {
     # The redacted body the ledger hashes: the admitted body (secret names only) plus the harness
     # bindings, the run tags and the run ACR pulled with the role's own identity. A driver step
-    # job's is drv's, with its own name and the step's command line with its admitted values.
+    # job's is drv's, with its own name and the step's command line with its admitted values; a
+    # request step's job's is drv's with its own name and its step's fixed args (decision 41).
     if ($Entry.type -cnotin @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) { throw 'not an app or the driver job' }
     $role = $Entry.role
     if ($role -ceq 'rd') { throw 'the reader app is absent by decision 32: readers on seeded tenants stay refused and uncreated (boundary CR-HA-R1)' }
@@ -1888,7 +1930,8 @@ function Get-VLiteS8AppHashedBody($Plan, $Entry, $StepValues) {
     $hashed.tags = $tags
     $hashed.properties.configuration.registries = @(@{ server = $Plan.image.loginServer; identity = (Get-VLiteS8RunIds $Plan.runId).identities[$role] })
     if ($null -ne $Entry.step) { Set-VLiteS8StepBody $Plan $Entry $hashed $StepValues }
-    elseif ($null -ne $StepValues) { throw 'only a driver step job takes run-time values' }
+    elseif ($null -ne $StepValues) { throw 'only a driver step job takes run-time values; a request step''s job takes none (decision 41)' }
+    elseif ($null -ne $Entry.requestStep) { Set-VLiteS8RequestStepBody $Plan $Entry $hashed }
     return $hashed
 }
 
