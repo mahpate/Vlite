@@ -12,10 +12,17 @@ Both scripts require PowerShell 5.1 or newer. The supported execution environmen
 Every function, including the two validation helpers, throws s8_evidence_dir_refused: os on another OS.
 String equality is ordinal. Grammar checks use explicit ASCII ranges and exact end-of-input anchors.
 
+New-VLiteS8EvidenceRoot -Parent <path> -Name <name> creates the private root once and returns its full path.
+Ruling 11 makes the root itself a private directory: only its owner can add entries to it.
+The name follows the file-name rules below. The parent passes the same path, link, and checkout checks as a root.
+The new root gets the same owner-only ACL as a run folder, created exclusively and verified the same way.
+
 New-VLiteS8EvidenceDirectory -Root <path> -RunId <run ID> returns the new folder's full path.
 The run ID is exactly 12 lowercase hexadecimal characters. Root must already exist.
 Root is a fully qualified local drive path, not a relative, drive-relative, UNC, device, or network-drive path.
 Root and every ancestor are checked for reparse points, then for a .git file or directory.
+Root must then pass the ACL predicate below, so no other principal can add an entry to the run folder
+before its own ACL is installed. Create the root with New-VLiteS8EvidenceRoot.
 The directory is created exclusively, so an existing run folder or file is never adopted.
 
 The new directory's owner is WindowsIdentity.GetCurrent().User.
@@ -31,6 +38,9 @@ Unlike creation, this predicate checks only the supplied directory, not its ance
 
 Write-VLiteS8EvidenceFile -Directory <path> -Name <name> -Bytes <byte array> returns a lowercase SHA-256 string.
 Names contain 1 to 128 ASCII letters, digits, dots, underscores, or hyphens and cannot start with a dot.
+They also cannot end with a dot, which Windows drops, or be a reserved device name with or without an extension:
+CON, PRN, AUX, NUL, COM0 to COM9, or LPT0 to LPT9, in any letter case. Windows would open the device,
+so a write would vanish while create-only appeared to succeed.
 The directory must pass the exact ACL predicate. FileMode.CreateNew prevents replacement of existing bytes.
 The stream is written, durably flushed with Flush(true), and disposed before the hash is returned.
 The caller should print the returned hash when recording the phase 2 result, for example with Write-Host.
@@ -38,7 +48,7 @@ The hash covers the supplied bytes, without text conversion or newline insertion
 
 Read-VLiteS8EvidenceFile -Directory <path> -Name <name> returns a byte array, including an empty byte array.
 It applies the same name and directory checks and refuses an absent file.
-The caller must select a trusted root and avoid concurrent changes to its ancestors or the evidence directory.
+The caller must select a trusted parent for the root and avoid concurrent changes to its ancestors.
 These primitives do not lock ancestry against other processes or treat the owner as an adversary.
 Unexpected operating-system I/O errors propagate rather than returning a success-shaped result.
 
@@ -46,7 +56,8 @@ Unexpected operating-system I/O errors propagate rather than returning a success
 
 Every rule refusal has exactly the message s8_evidence_dir_refused: <rule>, without echoing input.
 The OS check precedes all other checks.
-Creation checks run, root, link, checkout, and exists in that order. ACL failure uses acl.
+Creation checks run, root, link, checkout, private, and exists in that order. ACL failure uses acl.
+Root creation checks name, root, link, checkout, and exists, then acl.
 Writing checks name, directory, and exists. Reading checks name, directory, and absent.
 For writes, exists also covers a directory occupying the requested file name.
 
@@ -58,15 +69,20 @@ Scratch roots are unique folders beneath IO.Path.GetTempPath(), with its trailin
 The suite removes its scratch folders, including the junction, after execution.
 Counts refer to named checks; many checks contain several independent assertions.
 
-Results on Windows, recorded on December 5, 2026:
+Results on Windows, recorded on December 5, 2026, after the ordinal guard's fixes and the private root:
 
 | Shell | Normal suite | With -Mutants | Mutants killed | D00 | Red-first |
 | --- | --- | --- | --- | --- | --- |
-| pwsh 7.6.10 | 50 passed | 69 passed | 17 of 17 | Survived | Failed as required |
-| powershell.exe 5.1 | 50 passed | 69 passed | 17 of 17 | Survived | Failed as required |
+| pwsh 7.6.10 | 85 passed | 109 passed | 22 of 22 | Survived | Failed as required |
+| powershell.exe 5.1 | 85 passed | 109 passed | 22 of 22 | Survived | Failed as required |
 
-The final mutation runs printed s8-evidence-dir: 69 checks passed and exited zero on both shells.
+The final mutation runs printed s8-evidence-dir: 109 checks passed and exited zero on both shells.
+The pool's first version passed 50 and 69 checks with 17 mutants. The guard (s8-ordinal.test.ps1) then refused six
+enum comparisons, which now compare as integers, and the root's privacy, device names and trailing dots were added.
 The suite checks every refusal rule, rule precedence, exact ACL creation, and independent ACL inspection.
+It checks that an ordinary root and a root with an added Everyone rule are not private, and that the root's name,
+parent, existence and ACL failure refuse as the run folder's do.
+It checks fifteen reserved or dot-ending names against both file operations, and seven near misses that stay legal.
 It tests a junction both as Root and as an ancestor, plus .git directories and .git files in both positions.
 Real ACL tampering adds Everyone, re-enables inheritance, and adds a second principal, the LocalSystem SID.
 Each makes the predicate false and both file operations refuse directory.
@@ -78,6 +94,7 @@ The returned digest equals Get-FileHash's SHA-256, converted to lowercase.
 Durable flushing is checked against the source; the suite does not simulate power loss.
 
 The mutants are in-file text replacements applied to copies of the module, never to the original.
+Each anchor must occur exactly once in the module.
 Each mutant must exit nonzero and reach the suite's checks-failed result, not merely fail to parse.
 
 | ID | Changed behavior | pwsh 7 | Windows PowerShell 5.1 |
@@ -99,6 +116,11 @@ Each mutant must exit nonzero and reach the suite's checks-failed result, not me
 | M15 | Skip the Allow check | Killed | Killed |
 | M16 | Skip the owner check | Killed | Killed |
 | M17 | Replace durable flush with nondurable flush | Killed | Killed |
+| M18 | Skip the private-root check | Killed | Killed |
+| M19 | Never match a reserved device name | Killed | Killed |
+| M20 | Admit a trailing dot | Killed | Killed |
+| M21 | Match reserved device names with case | Killed | Killed |
+| M22 | Skip the root's name check | Killed | Killed |
 
 D00 adds only a comment; it runs the same normal suite and must exit zero.
 The red-first copy is a stub that skips installing the ACL. It must fail the normal suite on both shells.

@@ -80,7 +80,8 @@ It sets local user.name and user.email and fixed author and committer dates, res
 and removes its repositories, indexes, object files, and mutant copies after execution.
 It does not change the source checkout's branch or commits.
 
-Results on 2026-12-05:
+Results on 2026-12-05, after the ordinal guard's fixes (the comparisons are now `[string]::Equals` with
+`Ordinal` and integer casts; the behaviour and the anchors' meanings are unchanged):
 
 | Shell | Base suite | Mutants | Comment-only control | Always-pass stub |
 | --- | --- | --- | --- | --- |

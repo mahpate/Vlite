@@ -12,12 +12,13 @@ function Stop-VLiteS8Go([string]$Rule) {
 function New-VLiteS8GoRecord {
     param([string]$Reviewed, [string[]]$Modes)
     if (-not ($Reviewed -cmatch '\A[0-9a-f]{40}\z')) { Stop-VLiteS8Go 'record' }
-    if ($null -ceq $Modes -or $Modes.Count -ceq 0) { Stop-VLiteS8Go 'record' }
+    if ($null -eq $Modes -or $Modes.Count -eq 0) { Stop-VLiteS8Go 'record' }
     $sorted = [string[]]$Modes.Clone()
     [Array]::Sort($sorted, [StringComparer]::Ordinal)
     for ($i = 0; $i -lt $sorted.Length; $i++) {
-        if (($sorted[$i] -cne 'Image' -and $sorted[$i] -cne 'Rehearsal') -or
-            ($i -gt 0 -and $sorted[$i] -ceq $sorted[$i - 1])) { Stop-VLiteS8Go 'record' }
+        if ((-not [string]::Equals($sorted[$i], 'Image', [StringComparison]::Ordinal) -and
+                -not [string]::Equals($sorted[$i], 'Rehearsal', [StringComparison]::Ordinal)) -or
+            ($i -gt 0 -and [string]::Equals($sorted[$i], $sorted[$i - 1], [StringComparison]::Ordinal))) { Stop-VLiteS8Go 'record' }
     }
     $names = '"' + ($sorted -join '","') + '"'
     $text = '{"modes":[' + $names + '],"reviewed":"' + $Reviewed +
@@ -58,18 +59,18 @@ function Read-VLiteS8GoGit {
     param([scriptblock]$Git, [string]$Repository, [string[]]$Arguments, [string]$Rule)
     try {
         $result = & $Git -Repository $Repository -Arguments $Arguments
-        if ($null -ceq $result -or $result.ExitCode -isnot [int] -or
-            $result.ExitCode -cne 0 -or $result.Stdout -isnot [byte[]]) { Stop-VLiteS8Go $Rule }
+        if ($null -eq $result -or $result.ExitCode -isnot [int] -or
+            $result.ExitCode -ne 0 -or $result.Stdout -isnot [byte[]]) { Stop-VLiteS8Go $Rule }
         return ,$result.Stdout
     } catch { Stop-VLiteS8Go $Rule }
 }
 
 function Test-VLiteS8Go {
     param([string]$Repository, [string]$Head, [string]$Mode, $Now, [scriptblock]$Git)
-    if ($Mode -cne 'Image' -and $Mode -cne 'Rehearsal') { Stop-VLiteS8Go 'mode' }
+    if (-not [string]::Equals($Mode, 'Image', [StringComparison]::Ordinal) -and -not [string]::Equals($Mode, 'Rehearsal', [StringComparison]::Ordinal)) { Stop-VLiteS8Go 'mode' }
     if (-not ($Head -cmatch '\A[0-9a-f]{40}\z')) { Stop-VLiteS8Go 'head' }
-    if ($Now -isnot [DateTime] -or $Now.Kind -cne [DateTimeKind]::Utc) { Stop-VLiteS8Go 'now' }
-    if ($null -ceq $Git) { $Git = ${function:Invoke-VLiteS8GoGit} }
+    if ($Now -isnot [DateTime] -or [int]$Now.Kind -ne [int][DateTimeKind]::Utc) { Stop-VLiteS8Go 'now' }
+    if ($null -eq $Git) { $Git = ${function:Invoke-VLiteS8GoGit} }
     $object = "${Head}:$script:VLiteS8GoPath"
     $null = Read-VLiteS8GoGit $Git $Repository @('cat-file', '-e', $object) 'absent'
     $bytes = Read-VLiteS8GoGit $Git $Repository @('cat-file', 'blob', $object) 'record'
@@ -82,13 +83,13 @@ function Test-VLiteS8Go {
             if ($name -isnot [string]) { Stop-VLiteS8Go 'record' }
         }
         $canonical = New-VLiteS8GoRecord $record.reviewed $record.modes
-        if ($bytes.Length -cne $canonical.Length) { Stop-VLiteS8Go 'record' }
+        if ($bytes.Length -ne $canonical.Length) { Stop-VLiteS8Go 'record' }
         for ($i = 0; $i -lt $bytes.Length; $i++) {
-            if ($bytes[$i] -cne $canonical[$i]) { Stop-VLiteS8Go 'record' }
+            if ([int]$bytes[$i] -ne [int]$canonical[$i]) { Stop-VLiteS8Go 'record' }
         }
     } catch { Stop-VLiteS8Go 'record' }
     $named = $false
-    foreach ($name in $record.modes) { if ($name -ceq $Mode) { $named = $true } }
+    foreach ($name in $record.modes) { if ([string]::Equals($name, $Mode, [StringComparison]::Ordinal)) { $named = $true } }
     if (-not $named) { Stop-VLiteS8Go 'mode-not-named' }
     try {
         $parents = $utf8.GetString((Read-VLiteS8GoGit $Git $Repository @('rev-list', '--parents', '-n', '1', $Head) 'parents'))
@@ -109,11 +110,11 @@ function Test-VLiteS8Go {
         $epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
         $committedAt = $epoch.AddSeconds($seconds)
         $expiresAt = $committedAt.AddHours($script:VLiteS8GoHours)
-        if ($committedAt.Subtract($Now).Ticks -gt ([long]$script:VLiteS8GoSkewSeconds * [TimeSpan]::TicksPerSecond)) {
+        if ([long]$committedAt.Subtract($Now).Ticks -gt [long]([long]$script:VLiteS8GoSkewSeconds * [TimeSpan]::TicksPerSecond)) {
             Stop-VLiteS8Go 'future'
         }
     } catch { Stop-VLiteS8Go 'future' }
-    if ($Now -ge $expiresAt) { Stop-VLiteS8Go 'expired' }
+    if ([long]$Now.Ticks -ge [long]$expiresAt.Ticks) { Stop-VLiteS8Go 'expired' }
     return [ordered]@{
         go = $Head
         reviewed = $record.reviewed

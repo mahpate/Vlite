@@ -29,7 +29,7 @@ function Check([string]$Label, [scriptblock]$Action) {
 
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     foreach ($function in 'Assert-VLiteS8EvidenceWindows', 'Assert-VLiteS8EvidenceName',
-        'New-VLiteS8EvidenceDirectory', 'Test-VLiteS8EvidenceDirectory',
+        'New-VLiteS8EvidenceRoot', 'New-VLiteS8EvidenceDirectory', 'Test-VLiteS8EvidenceDirectory',
         'Write-VLiteS8EvidenceFile', 'Read-VLiteS8EvidenceFile') {
         Check "OS refusal $function" { Refuses { & $function } 'os' }
     }
@@ -41,10 +41,26 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
 $scratch = Join-Path $temp ('vlite-s8-evidence-' + [Guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($scratch)
+# The private root is created by the first checks; a run folder needs one.
+$script:Private = $null
 $script:RunNumber = 0
 function New-Private {
     $script:RunNumber++
-    New-VLiteS8EvidenceDirectory -Root $scratch -RunId $script:RunNumber.ToString('x12')
+    New-VLiteS8EvidenceDirectory -Root $script:Private -RunId $script:RunNumber.ToString('x12')
+}
+function Assert-OwnerOnly([string]$Directory) {
+    $acl = Get-Acl -LiteralPath $Directory
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    Equal ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) $sid.Value
+    Assert $acl.AreAccessRulesProtected
+    $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    Equal $rules.Count 1
+    Equal $rules[0].IdentityReference.Value $sid.Value
+    Equal ([int]$rules[0].FileSystemRights) ([int][Security.AccessControl.FileSystemRights]::FullControl)
+    Equal ([int]$rules[0].InheritanceFlags) 3
+    Equal ([int]$rules[0].PropagationFlags) 0
+    Equal ([int]$rules[0].AccessControlType) 0
+    Assert (-not $rules[0].IsInherited)
 }
 function Set-TestAcl([string]$Path, [Security.AccessControl.DirectorySecurity]$Acl) {
     # Persist only modified sections, not the SACL that Set-Acl also attempts on an existing ACL.
@@ -70,23 +86,46 @@ function Run-Copy([string]$Path) {
 
 try {
     Check 'dot sourcing is silent' { Equal @(. $ModulePath).Count 0 }
+    Check 'new private root and exact independent ACL' {
+        $script:Private = New-VLiteS8EvidenceRoot -Parent $scratch -Name 'private'
+        Equal $script:Private ([IO.Path]::Combine([IO.Path]::GetFullPath($scratch), 'private'))
+        Assert (Test-VLiteS8EvidenceDirectory $script:Private)
+        Assert-OwnerOnly $script:Private
+        Equal ([IO.Directory]::GetFileSystemEntries($script:Private).Length) 0
+    }
     Check 'new full path and exact independent ACL' {
         $directory = New-Private
-        Equal $directory ([IO.Path]::Combine([IO.Path]::GetFullPath($scratch), $script:RunNumber.ToString('x12')))
+        Equal $directory ([IO.Path]::Combine([IO.Path]::GetFullPath($script:Private), $script:RunNumber.ToString('x12')))
         Assert (Test-VLiteS8EvidenceDirectory $directory)
-        $acl = Get-Acl -LiteralPath $directory
-        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        Equal ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) $sid.Value
-        Assert $acl.AreAccessRulesProtected
-        $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-        Equal $rules.Count 1
-        Equal $rules[0].IdentityReference.Value $sid.Value
-        Equal ([int]$rules[0].FileSystemRights) ([int][Security.AccessControl.FileSystemRights]::FullControl)
-        Equal ([int]$rules[0].InheritanceFlags) 3
-        Equal ([int]$rules[0].PropagationFlags) 0
-        Equal ([int]$rules[0].AccessControlType) 0
-        Assert (-not $rules[0].IsInherited)
+        Assert-OwnerOnly $directory
         Equal ([IO.Directory]::GetFileSystemEntries($directory).Length) 0
+    }
+    Check 'root must be private; private precedes exists' {
+        Refuses { New-VLiteS8EvidenceDirectory $scratch '0123456789ab' } 'private'
+        Assert (-not [IO.Directory]::Exists((Join-Path $scratch '0123456789ab')))
+        [IO.File]::WriteAllText((Join-Path $scratch 'aaaaaaaaaaaa'), 'kept')
+        Refuses { New-VLiteS8EvidenceDirectory $scratch 'aaaaaaaaaaaa' } 'private'
+    }
+    Check 'a tampered root is not private' {
+        $root = New-VLiteS8EvidenceRoot $scratch 'tampered-root'
+        Add-Rule $root 'S-1-1-0'
+        Refuses { New-VLiteS8EvidenceDirectory $root '0123456789ab' } 'private'
+        Assert (-not [IO.Directory]::Exists((Join-Path $root '0123456789ab')))
+    }
+    foreach ($name in '', '.', '..', '.hidden', 'a b', 'a\b', 'NUL', 'com1.json', 'a.') {
+        Check "bad root name $name before parent" { Refuses { New-VLiteS8EvidenceRoot 'relative' $name } 'name' }
+    }
+    Check 'root name is checked with a valid parent' {
+        Refuses { New-VLiteS8EvidenceRoot $scratch '.hidden' } 'name'
+        Assert (-not [IO.Directory]::Exists((Join-Path $scratch '.hidden')))
+    }
+    foreach ($parent in '', 'relative', 'C:relative', '\\localhost\c$\temp', (Join-Path $scratch 'absent')) {
+        Check "bad root parent $parent" { Refuses { New-VLiteS8EvidenceRoot $parent 'evidence' } 'root' }
+    }
+    Check 'existing root' {
+        Refuses { New-VLiteS8EvidenceRoot $scratch 'private' } 'exists'
+        [IO.File]::WriteAllText((Join-Path $scratch 'root-file-name'), 'kept')
+        Refuses { New-VLiteS8EvidenceRoot $scratch 'root-file-name' } 'exists'
     }
     foreach ($run in '', 'abc', '0123456789ab0', '0123456789aB', "0123456789ab`n", ('0123456789ab' + [char]0x200b)) {
         Check "bad run $run" { Refuses { New-VLiteS8EvidenceDirectory -Root 'relative' -RunId $run } 'run' }
@@ -111,6 +150,8 @@ try {
             } else { $null = [IO.Directory]::CreateDirectory($git) }
             Refuses { New-VLiteS8EvidenceDirectory $root '0123456789ab' } 'checkout'
             Refuses { New-VLiteS8EvidenceDirectory $child '0123456789ab' } 'checkout'
+            Refuses { New-VLiteS8EvidenceRoot $root 'evidence' } 'checkout'
+            Refuses { New-VLiteS8EvidenceRoot $child 'evidence' } 'checkout'
         }
     }
     Check 'junction root and ancestor; link before checkout' {
@@ -123,22 +164,37 @@ try {
         try {
             Refuses { New-VLiteS8EvidenceDirectory $junction '0123456789ab' } 'link'
             Refuses { New-VLiteS8EvidenceDirectory (Join-Path $junction 'child') '0123456789ab' } 'link'
+            Refuses { New-VLiteS8EvidenceRoot $junction 'evidence' } 'link'
             Assert (-not (Test-VLiteS8EvidenceDirectory $junction))
         } finally { [IO.Directory]::Delete($junction) }
     }
     Check 'existing directory' {
         $directory = New-Private
-        Refuses { New-VLiteS8EvidenceDirectory $scratch ([IO.Path]::GetFileName($directory)) } 'exists'
+        Refuses { New-VLiteS8EvidenceDirectory $script:Private ([IO.Path]::GetFileName($directory)) } 'exists'
     }
     Check 'existing file at run path' {
-        [IO.File]::WriteAllText((Join-Path $scratch 'ffffffffffff'), 'kept')
-        Refuses { New-VLiteS8EvidenceDirectory $scratch 'ffffffffffff' } 'exists'
+        [IO.File]::WriteAllText((Join-Path $script:Private 'ffffffffffff'), 'kept')
+        Refuses { New-VLiteS8EvidenceDirectory $script:Private 'ffffffffffff' } 'exists'
     }
     foreach ($name in '', '.', '..', '.hidden', 'a\b', 'a/b', 'a:b', 'a b', ('a' * 129), "a`n",
         ('a' + [char]0x200b)) {
         Check "bad name $name before directory" {
             Refuses { Write-VLiteS8EvidenceFile 'absent' $name ([byte[]]@(1)) } 'name'
             Refuses { Read-VLiteS8EvidenceFile 'absent' $name } 'name'
+        }
+    }
+    foreach ($name in 'NUL', 'nul', 'Con', 'con.json', 'AUX', 'prn.txt', 'COM1', 'com9.log', 'COM0', 'LPT1',
+        'lpt0.json', 'Lpt9', 'a.', 'a..', 'result.json.') {
+        Check "reserved device or dot-ending name $name" {
+            Refuses { Write-VLiteS8EvidenceFile 'absent' $name ([byte[]]@(1)) } 'name'
+            Refuses { Read-VLiteS8EvidenceFile 'absent' $name } 'name'
+        }
+    }
+    Check 'names near reserved ones stay legal' {
+        $directory = New-Private
+        foreach ($name in 'NULL', 'console.json', 'COM10', 'LPT', 'nul_', 'auxiliary.json', 'a.b') {
+            $null = Write-VLiteS8EvidenceFile $directory $name ([byte[]]@(7))
+            Equal ([BitConverter]::ToString((Read-VLiteS8EvidenceFile $directory $name))) '07'
         }
     }
     Check 'missing and ordinary directories' {
@@ -246,8 +302,10 @@ try {
     Check 'ACL set failure deletes the new directory' {
         function Set-Acl { throw 'injected ACL failure' }
         try {
-            Refuses { New-VLiteS8EvidenceDirectory $scratch 'eeeeeeeeeeee' } 'acl'
-            Assert (-not [IO.Directory]::Exists((Join-Path $scratch 'eeeeeeeeeeee')))
+            Refuses { New-VLiteS8EvidenceDirectory $script:Private 'eeeeeeeeeeee' } 'acl'
+            Assert (-not [IO.Directory]::Exists((Join-Path $script:Private 'eeeeeeeeeeee')))
+            Refuses { New-VLiteS8EvidenceRoot $scratch 'acl-root' } 'acl'
+            Assert (-not [IO.Directory]::Exists((Join-Path $scratch 'acl-root')))
         } finally { Remove-Item Function:\Set-Acl }
     }
 
@@ -269,19 +327,27 @@ try {
             @('M09', '[IO.FileMode]::CreateNew', '[IO.FileMode]::Create'),
             @('M10', "throw 's8_evidence_dir_refused: absent'", "throw 's8_evidence_dir_refused: exists'"),
             @('M11', '.ToLowerInvariant()', '.ToUpperInvariant()'),
-            @('M12', '$rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl',
+            @('M12', '[int]$rule.FileSystemRights -eq [int][Security.AccessControl.FileSystemRights]::FullControl',
                 '$true'),
-            @('M13', '$rule.InheritanceFlags -eq $inherit', '$true'),
-            @('M14', '$rule.PropagationFlags -eq [Security.AccessControl.PropagationFlags]::None', '$true'),
-            @('M15', '$rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow', '$true'),
+            @('M13', '[int]$rule.InheritanceFlags -eq [int]$inherit', '$true'),
+            @('M14', '[int]$rule.PropagationFlags -eq [int][Security.AccessControl.PropagationFlags]::None', '$true'),
+            @('M15', '[int]$rule.AccessControlType -eq [int][Security.AccessControl.AccessControlType]::Allow', '$true'),
             @('M16', '$sid.Value, [StringComparison]::Ordinal)) { return $false }',
-                '$sid.Value, [StringComparison]::Ordinal) -and $false) { return $false }')
+                '$sid.Value, [StringComparison]::Ordinal) -and $false) { return $false }'),
+            @('M18', "if (-not (Test-VLiteS8EvidenceDirectory -Path `$fullRoot)) { throw 's8_evidence_dir_refused: private' }",
+                ''),
+            @('M19', "'\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|\z)'", "'\A(?!)'"),
+            @('M20', "`$Name.EndsWith('.', [StringComparison]::Ordinal) -or", '$false -or'),
+            @('M21', '[Text.RegularExpressions.RegexOptions]::IgnoreCase -bor', ''),
+            @('M22', 'Assert-VLiteS8EvidenceName $Name', '$null = $Name')
         )
         # A skipped durability call is observable without relying on timing or power loss.
         $mutations += ,@('M17', '$stream.Flush($true)', '$stream.Flush($false)')
         foreach ($mutation in $mutations) {
             Check "mutant $($mutation[0]) killed" {
                 Assert ($source.Contains($mutation[1])) "Missing mutation target $($mutation[0])"
+                Assert ($source.IndexOf($mutation[1], [StringComparison]::Ordinal) -eq
+                    $source.LastIndexOf($mutation[1], [StringComparison]::Ordinal)) "Repeated mutation target $($mutation[0])"
                 $copy = Join-Path $scratch ($mutation[0] + '.ps1')
                 [IO.File]::WriteAllText($copy, $source.Replace($mutation[1], $mutation[2]), $utf8)
                 $result = Run-Copy $copy
@@ -297,7 +363,7 @@ try {
         }
         Check 'red-first stub skips ACL and fails' {
             $copy = Join-Path $scratch 'red-first.ps1'
-            $stub = $source.Replace('Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop',
+            $stub = $source.Replace('Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop',
                 '# red-first: skip installing ACL')
             Assert (-not [string]::Equals($source, $stub, [StringComparison]::Ordinal))
             [IO.File]::WriteAllText($copy, $stub, $utf8)

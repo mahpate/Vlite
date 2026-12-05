@@ -22,21 +22,21 @@ function Refuses-Go([scriptblock]$Action, [string]$Rule, [string]$Label) {
 $mutations = [ordered]@{
     G00 = @('# S8 go: the candidate is the record-only child of the reviewed commit.',
         '# S8 go: comment-only control; the candidate is the record-only child of the reviewed commit.')
-    G01 = @("if (`$Mode -cne 'Image' -and `$Mode -cne 'Rehearsal') { Stop-VLiteS8Go 'mode' }", '')
+    G01 = @("if (-not [string]::Equals(`$Mode, 'Image', [StringComparison]::Ordinal) -and -not [string]::Equals(`$Mode, 'Rehearsal', [StringComparison]::Ordinal)) { Stop-VLiteS8Go 'mode' }", '')
     G02 = @("`$Head -cmatch '\A[0-9a-f]{40}\z'", "`$Head -match '\A[0-9a-f]{40}\z'")
-    G03 = @("if (`$Now -isnot [DateTime] -or `$Now.Kind -cne [DateTimeKind]::Utc) { Stop-VLiteS8Go 'now' }", '')
+    G03 = @("if (`$Now -isnot [DateTime] -or [int]`$Now.Kind -ne [int][DateTimeKind]::Utc) { Stop-VLiteS8Go 'now' }", '')
     G04 = @("`$null = Read-VLiteS8GoGit `$Git `$Repository @('cat-file', '-e', `$object) 'absent'", '')
-    G05 = @("if (`$bytes[`$i] -cne `$canonical[`$i]) { Stop-VLiteS8Go 'record' }", '')
+    G05 = @("if ([int]`$bytes[`$i] -ne [int]`$canonical[`$i]) { Stop-VLiteS8Go 'record' }", '')
     G06 = @("if (-not `$named) { Stop-VLiteS8Go 'mode-not-named' }", '')
     G07 = @("Stop-VLiteS8Go 'parents'`n    }", "`$null = 0`n    }")
     G08 = @("Stop-VLiteS8Go 'diff'`n    }", "`$null = 0`n    }")
-    G09 = @('$committedAt.Subtract($Now).Ticks -gt', '$committedAt.Subtract($Now).Ticks -ge')
-    G10 = @('if ($Now -ge $expiresAt)', 'if ($Now -gt $expiresAt)')
+    G09 = @('[long]$committedAt.Subtract($Now).Ticks -gt', '[long]$committedAt.Subtract($Now).Ticks -ge')
+    G10 = @('if ([long]$Now.Ticks -ge [long]$expiresAt.Ticks)', 'if ([long]$Now.Ticks -gt [long]$expiresAt.Ticks)')
     G11 = @('$script:VLiteS8GoHours = 72', '$script:VLiteS8GoHours = 73')
     G12 = @('$script:VLiteS8GoSkewSeconds = 300', '$script:VLiteS8GoSkewSeconds = 301')
     G13 = @("`$script:VLiteS8GoSchema = 'vlite.s8-go/1'", "`$script:VLiteS8GoSchema = 'vlite.s8-go/2'")
     G14 = @('[Array]::Sort($sorted, [StringComparer]::Ordinal)', '')
-    G15 = @('($i -gt 0 -and $sorted[$i] -ceq $sorted[$i - 1])', '$false')
+    G15 = @('($i -gt 0 -and [string]::Equals($sorted[$i], $sorted[$i - 1], [StringComparison]::Ordinal))', '$false')
     G16 = @('$process.StandardOutput.BaseStream.CopyTo($bytes)',
         '$decoded = $process.StandardOutput.ReadToEnd(); $encoded = [Text.Encoding]::UTF8.GetBytes($decoded); $bytes.Write($encoded, 0, $encoded.Length)')
 }

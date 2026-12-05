@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 
 function Assert-VLiteS8EvidenceWindows {
-    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    if ([int][Environment]::OSVersion.Platform -ne [int][PlatformID]::Win32NT) {
         throw 's8_evidence_dir_refused: os'
     }
 }
@@ -13,6 +13,20 @@ function Assert-VLiteS8EvidenceName {
             [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
         throw 's8_evidence_dir_refused: name'
     }
+    # Windows drops a trailing dot and opens a reserved device name, with any extension, as the device.
+    if ($Name.EndsWith('.', [StringComparison]::Ordinal) -or
+        [regex]::IsMatch($Name, '\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|\z)',
+            [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
+            [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
+        throw 's8_evidence_dir_refused: name'
+    }
+}
+
+function New-VLiteS8EvidenceRoot {
+    param([string]$Parent, [string]$Name)
+    Assert-VLiteS8EvidenceName $Name
+    $fullParent = Resolve-VLiteS8EvidenceParent $Parent
+    return (New-VLiteS8EvidencePrivate ([IO.Path]::Combine($fullParent, $Name)))
 }
 
 function New-VLiteS8EvidenceDirectory {
@@ -22,13 +36,21 @@ function New-VLiteS8EvidenceDirectory {
             [Text.RegularExpressions.RegexOptions]::CultureInvariant)) {
         throw 's8_evidence_dir_refused: run'
     }
+    $fullRoot = Resolve-VLiteS8EvidenceParent $Root
+    # Only the owner can add entries to a private root, so no one reaches the run folder before its ACL.
+    if (-not (Test-VLiteS8EvidenceDirectory -Path $fullRoot)) { throw 's8_evidence_dir_refused: private' }
+    return (New-VLiteS8EvidencePrivate ([IO.Path]::Combine($fullRoot, $RunId)))
+}
+
+function Resolve-VLiteS8EvidenceParent {
+    param([string]$Root)
     try {
         if (-not [regex]::IsMatch($Root, '\A[A-Za-z]:[\\/]',
                 [Text.RegularExpressions.RegexOptions]::CultureInvariant)) { throw 'root' }
         $fullRoot = [IO.Path]::GetFullPath($Root)
         if (-not [IO.Directory]::Exists($fullRoot)) { throw 'root' }
         $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($fullRoot))
-        if ($drive.DriveType -eq [IO.DriveType]::Network) { throw 'root' }
+        if ([int]$drive.DriveType -eq [int][IO.DriveType]::Network) { throw 'root' }
         $ancestors = [Collections.Generic.List[IO.DirectoryInfo]]::new()
         $ancestor = [IO.DirectoryInfo]::new($fullRoot)
         while ($null -ne $ancestor) {
@@ -47,8 +69,12 @@ function New-VLiteS8EvidenceDirectory {
             throw 's8_evidence_dir_refused: checkout'
         }
     }
-    $path = [IO.Path]::Combine($fullRoot, $RunId)
-    if ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) {
+    return $fullRoot
+}
+
+function New-VLiteS8EvidencePrivate {
+    param([string]$Path)
+    if ([IO.File]::Exists($Path) -or [IO.Directory]::Exists($Path)) {
         throw 's8_evidence_dir_refused: exists'
     }
     # The native create is exclusive, including competing runs and dangling reparse entries.
@@ -68,7 +94,7 @@ namespace VLiteS8Evidence {
 }
 '@ -ErrorAction Stop
     }
-    $errorCode = [VLiteS8Evidence.NativeDirectory]::CreateExclusive($path)
+    $errorCode = [VLiteS8Evidence.NativeDirectory]::CreateExclusive($Path)
     if ($errorCode -ne 0) {
         if ($errorCode -eq 183 -or $errorCode -eq 80) { throw 's8_evidence_dir_refused: exists' }
         throw 's8_evidence_dir_refused: root'
@@ -84,13 +110,13 @@ namespace VLiteS8Evidence {
             [Security.AccessControl.FileSystemRights]::FullControl, $inherit,
             [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)
         $acl.AddAccessRule($rule)
-        Set-Acl -LiteralPath $path -AclObject $acl -ErrorAction Stop
-        if (-not (Test-VLiteS8EvidenceDirectory -Path $path)) { throw 'acl' }
+        Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+        if (-not (Test-VLiteS8EvidenceDirectory -Path $Path)) { throw 'acl' }
     } catch {
-        try { [IO.Directory]::Delete($path, $false) }
+        try { [IO.Directory]::Delete($Path, $false) }
         finally { throw 's8_evidence_dir_refused: acl' }
     }
-    return $path
+    return $Path
 }
 
 function Test-VLiteS8EvidenceDirectory {
@@ -111,10 +137,10 @@ function Test-VLiteS8EvidenceDirectory {
             [Security.AccessControl.InheritanceFlags]::ObjectInherit
         return (-not $rule.IsInherited -and
             [string]::Equals($rule.IdentityReference.Value, $sid.Value, [StringComparison]::Ordinal) -and
-            $rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl -and
-            $rule.InheritanceFlags -eq $inherit -and
-            $rule.PropagationFlags -eq [Security.AccessControl.PropagationFlags]::None -and
-            $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow)
+            [int]$rule.FileSystemRights -eq [int][Security.AccessControl.FileSystemRights]::FullControl -and
+            [int]$rule.InheritanceFlags -eq [int]$inherit -and
+            [int]$rule.PropagationFlags -eq [int][Security.AccessControl.PropagationFlags]::None -and
+            [int]$rule.AccessControlType -eq [int][Security.AccessControl.AccessControlType]::Allow)
     } catch { return $false }
 }
 
