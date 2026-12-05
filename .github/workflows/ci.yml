@@ -543,12 +543,12 @@ jobs:
         run: helm template vectors deploy/helm/vlite --set auth.token=abcdefghijklmnopqrstuvwxyz012345 --set tls.existingSecret=vlite-tls
 
   # The offline suites of the HA deployment scripts: every deploy/azure-container-apps/ha/*.test.ps1 plus
-  # ha/test.ps1 under pwsh, and the eighteen S8 suites (the disposable-writer harness, its evidence module, its
+  # ha/test.ps1 under pwsh, and the nineteen S8 suites (the disposable-writer harness, its evidence module, its
   # ARM transport, its scenario table, its C4 evidence collector, its capacity-file core, its evidence store, its
   # log channel, its producer policy, its acceptor policy, its GitHub capture, its S7 provenance producer, its D9
-  # prerequisites producer, its D9 candidate assembler, its D9 request step, its successor route, its foundation and
-  # the ordinal guard over their modules) under Windows PowerShell 5.1 as well, which they also support. They mock
-  # Azure, ACR, Docker and GitHub and need only git, so nothing is built and neither Azure nor GitHub is ever reached.
+  # prerequisites producer, its D9 candidate assembler, its D9 request step, its successor route, its foundation, its
+  # cleanup and the ordinal guard over their modules) under Windows PowerShell 5.1 as well, which they also support. They
+  # mock Azure, ACR, Docker and GitHub and need only git, so nothing is built and neither Azure nor GitHub is ever reached.
   # Four legs run in parallel: the disposable-writer harness suite, the longest by far, alone on each shell, and every
   # other suite on each shell. Each leg selects by name from the same two lists, so together the legs run every suite
   # once on each of its shells and none is excluded; the harness legs fail if that suite is missing. Each suite runs in
@@ -594,7 +594,7 @@ jobs:
               's8-scenarios.test.ps1', 's8-c4-evidence.test.ps1', 's8-capacity.test.ps1', 's8-evidence-store.test.ps1',
               's8-log-channel.test.ps1', 's8-producer-policy.test.ps1', 's8-acceptor-policy.test.ps1', 's8-github-capture.test.ps1',
               's8-s7-provenance.test.ps1', 's8-d9-prerequisites.test.ps1', 's8-d9-candidate.test.ps1', 's8-successor-route.test.ps1',
-              's8-ordinal.test.ps1', 's8-foundation.test.ps1', 's8-d9-step.test.ps1')
+              's8-ordinal.test.ps1', 's8-foundation.test.ps1', 's8-d9-step.test.ps1', 's8-cleanup.test.ps1')
           } else { throw "Unknown shell: $env:HA_SHELL" }
           if ($names -cnotcontains $harness) { throw "$harness is not among the $env:HA_SHELL suites" }
           if ($env:HA_PART -ceq 'harness') { $names = @($harness) }
