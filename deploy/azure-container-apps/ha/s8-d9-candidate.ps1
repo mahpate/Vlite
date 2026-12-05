@@ -71,7 +71,7 @@ function Test-VLiteS8D9Text($Value, [string]$Pattern) {
 }
 
 function Test-VLiteS8D9Count($Value, [long]$Minimum) {
-    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge $Minimum -and $Value -le $script:VLiteS8D9MaxSafe)
+    return (($Value -is [int] -or $Value -is [long]) -and $Value -ge ([decimal]$Minimum) -and $Value -le ([decimal]$script:VLiteS8D9MaxSafe))
 }
 
 function Assert-VLiteS8D9Artifact($Ref, [string]$Rule) {
@@ -79,7 +79,7 @@ function Assert-VLiteS8D9Artifact($Ref, [string]$Rule) {
     if (-not (Test-VLiteS8D9Members $Ref @('name', 'raw_sha256', 'byte_length', 'media_type', 'retention_revision')) -or
         -not (Test-VLiteS8D9Text $Ref['raw_sha256'] '\A[0-9a-f]{64}\z') -or
         -not [string]::Equals([string]$Ref['name'], "objects/$($Ref['raw_sha256'])", [StringComparison]::Ordinal) -or
-        -not (Test-VLiteS8D9Count $Ref['byte_length'] 1) -or $Ref['byte_length'] -gt $script:VLiteS8D9MaxRecord -or
+        -not (Test-VLiteS8D9Count $Ref['byte_length'] 1) -or $Ref['byte_length'] -gt ([decimal]$script:VLiteS8D9MaxRecord) -or
         -not (Test-VLiteS8D9Text $Ref['media_type'] '\A[\x20-\x7e]{1,4096}\z') -or
         -not (Test-VLiteS8D9Text $Ref['retention_revision'] '\A[\x20-\x7e]{1,4096}\z')) { Stop-VLiteS8D9Candidate $Rule }
 }
@@ -152,7 +152,7 @@ function New-VLiteS8D9Candidate {
     if (-not [string]::Equals([string]$S7['repository'], [string]$policy.s7.repository, [StringComparison]::Ordinal) -or
         -not [string]::Equals([string]$S7['conclusion'], 'success', [StringComparison]::Ordinal) -or
         -not (Test-VLiteS8D9Count $counts['expected'] 1) -or -not (Test-VLiteS8D9Count $counts['passed'] 1) -or
-        $counts['passed'] -ne $counts['expected'] -or -not (Test-VLiteS8D9Count $counts['failed'] 0) -or $counts['failed'] -ne 0 -or
+        $counts['passed'] -ne ([decimal]$counts['expected']) -or -not (Test-VLiteS8D9Count $counts['failed'] 0) -or $counts['failed'] -ne 0 -or
         -not (Test-VLiteS8D9Count $counts['ignored'] 0) -or $counts['ignored'] -ne 0 -or
         -not (Test-VLiteS8D9Count $S7['ci_run_id'] 1) -or -not (Test-VLiteS8D9Count $S7['run_attempt'] 1) -or
         -not (Test-VLiteS8D9Count $S7['job_id'] 1)) { Stop-VLiteS8D9Candidate 's7' }
@@ -198,8 +198,8 @@ function New-VLiteS8D9Candidate {
     if ($null -eq $Clock) { $Clock = { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() } }
     try { $now = @(& $Clock) } catch { Stop-VLiteS8D9Candidate 'validity clock' }
     if ($now.Count -ne 1 -or -not (Test-VLiteS8D9Count $now[0] 1)) { Stop-VLiteS8D9Candidate 'validity clock' }
-    if (-not (Test-VLiteS8D9Count $ValidFrom 0) -or -not (Test-VLiteS8D9Count $Expires 1) -or $ValidFrom -ge $Expires -or
-        $ValidFrom -gt $now[0] -or $now[0] -ge $Expires) { Stop-VLiteS8D9Candidate 'validity window' }
+    if (-not (Test-VLiteS8D9Count $ValidFrom 0) -or -not (Test-VLiteS8D9Count $Expires 1) -or $ValidFrom -ge ([decimal]$Expires) -or
+        $ValidFrom -gt ([decimal]$now[0]) -or $now[0] -ge ([decimal]$Expires)) { Stop-VLiteS8D9Candidate 'validity window' }
     $candidate = [ordered]@{ schema = $script:VLiteS8D9CandidateSchema; binding = $Binding; writer_profile = 'disposable-v1'
         authority_branch = 'seeded-absent'; archive_target = $ArchiveTarget; archive_target_digest = $Binding.archive_target_digest
         capacity = $Capacity; s7 = $S7; prerequisites = [object[]]$records; wp_b1 = $WpB1; c4 = $C4; acceptor_policy = $AcceptorPolicy

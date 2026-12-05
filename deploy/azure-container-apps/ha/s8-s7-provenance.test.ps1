@@ -39,22 +39,22 @@ $mutantTable = [ordered]@{
     resultOk = @("if (-not `$Line.StartsWith(`$prefix, [StringComparison]::Ordinal)) { Stop-VLiteS8S7 'log result is not ok' }", '')
     sectionsEnd = @("if (`$null -ne `$current -or `$seen.Count -ne `$required.Count) { Stop-VLiteS8S7 'log section is missing or unterminated' }", '')
     requiredRan = @("if (-not `$ran.Contains(`$pair[0] + [char]10 + `$pair[1])) { Stop-VLiteS8S7 'a required case did not run' }", '')
-    runId = @("-ne `$RunId) { Stop-VLiteS8S7 'raw run id' }", "-eq 0) { Stop-VLiteS8S7 'raw run id' }")
-    runAttempt = @("-ne `$Attempt) { Stop-VLiteS8S7 'raw run attempt' }", "-eq 0) { Stop-VLiteS8S7 'raw run attempt' }")
+    runId = @("-ne ([decimal]`$RunId)) { Stop-VLiteS8S7 'raw run id' }", "-eq 0) { Stop-VLiteS8S7 'raw run id' }")
+    runAttempt = @("-ne ([decimal]`$Attempt)) { Stop-VLiteS8S7 'raw run attempt' }", "-eq 0) { Stop-VLiteS8S7 'raw run attempt' }")
     runHead = @("Assert-VLiteS8S7String `$run 'head_sha' `$HeadSha 'raw run head_sha'", '')
     runConclusion = @("Assert-VLiteS8S7String `$run 'conclusion' 'success' 'raw run conclusion'", '')
     runPath = @("Assert-VLiteS8S7String `$run 'path' `$Expectation.workflow_path 'raw run path'", '')
     runRepository = @("'full_name' `$Expectation.repository 'raw run repository'", "'full_name' ([string](Get-VLiteS8S7Member (Get-VLiteS8S7Member `$run 'repository' 'x') 'full_name' 'x')) 'raw run repository'")
-    runEvent = @("if (`$event -isnot [string] -or `$event -cnotin `$script:VLiteS8S7Events) { Stop-VLiteS8S7 'raw run event' }", '')
-    jobId = @("-ne `$JobId) { Stop-VLiteS8S7 'raw job id' }", "-eq 0) { Stop-VLiteS8S7 'raw job id' }")
-    jobRun = @("-ne `$RunId) { Stop-VLiteS8S7 'raw job run_id' }", "-eq 0) { Stop-VLiteS8S7 'raw job run_id' }")
-    jobAttempt = @("-ne `$Attempt) { Stop-VLiteS8S7 'raw job attempt' }", "-eq 0) { Stop-VLiteS8S7 'raw job attempt' }")
+    runEvent = @('if ($event -isnot [string] -or ([Array]::IndexOf([string[]]$script:VLiteS8S7Events, [string]$event) -lt 0)) { Stop-VLiteS8S7 ''raw run event'' }', '')
+    jobId = @("-ne ([decimal]`$JobId)) { Stop-VLiteS8S7 'raw job id' }", "-eq 0) { Stop-VLiteS8S7 'raw job id' }")
+    jobRun = @("-ne ([decimal]`$RunId)) { Stop-VLiteS8S7 'raw job run_id' }", "-eq 0) { Stop-VLiteS8S7 'raw job run_id' }")
+    jobAttempt = @("-ne ([decimal]`$Attempt)) { Stop-VLiteS8S7 'raw job attempt' }", "-eq 0) { Stop-VLiteS8S7 'raw job attempt' }")
     jobHead = @("Assert-VLiteS8S7String `$job 'head_sha' `$HeadSha 'raw job head_sha'", '')
     jobName = @("Assert-VLiteS8S7String `$job 'name' `$Expectation.job_name 'raw job name'", '')
     jobConclusion = @("Assert-VLiteS8S7String `$job 'conclusion' 'success' 'raw job conclusion'", '')
     blobFormat = @("if (`$output.Count -ne 1 -or -not (Test-VLiteS8S7Hex `$output[0] 40)) { Stop-VLiteS8S7 'workflow blob' }", '')
     blobType = @("-not [string]::Equals([string]`$type[0], 'blob', [StringComparison]::Ordinal)) { throw 'not a blob' }", "`$false) { throw 'not a blob' }")
-    clockBound = @(" -or `$now[0] -le 0 -or `$now[0] -gt `$script:VLiteS8S7MaxSafe) { Stop-VLiteS8S7 'capture time' }", ") { Stop-VLiteS8S7 'capture time' }")
+    clockBound = @(' -or $now[0] -le 0 -or $now[0] -gt ([decimal]$script:VLiteS8S7MaxSafe)) { Stop-VLiteS8S7 ''capture time'' }', ") { Stop-VLiteS8S7 'capture time' }")
     resultBoundFirst = @("`$null = ConvertTo-VLiteS8S7Result `$facts @{", "`$null = @{")
     profileString = @("if (`$Value.Length -gt 4096 -or `$Value -cmatch '[^\x20-\x7e]') { Stop-VLiteS8S7 'result profile' }", '')
     profileOther = @("} else { Stop-VLiteS8S7 'result profile' }", '} else { }')
@@ -403,6 +403,9 @@ foreach ($change in @(@('"id":123', '"id":124', 'raw run id'), @('"id":123', '"i
     Run-Refused ($run.Replace($change[0], $change[1])) $change[2] "$($change[0]) -> $($change[1])"
 }
 Run-Refused ([string][char]0xFEFF + $run) 'raw run JSON' 'a BOM'
+foreach ($codepoint in 0x200B, 0xFEFF) {
+    Run-Refused ($run.Replace('"workflow_dispatch"', ('"workflow_dispatch' + [char]$codepoint + '"'))) 'raw run event' 'zero-width event alias'
+}
 Run-Refused '[1]' 'raw run JSON' 'not an object'
 Refuses { Assert-VLiteS8S7Run ([byte[]]::new(0)) $expectation $head 123 2 } 'raw run size' 'run: empty'
 Refuses { Assert-VLiteS8S7Run ([byte[]]::new(1MB + 1)) $expectation $head 123 2 } 'raw run size' 'run: past 1 MiB'

@@ -55,21 +55,23 @@ $script:VLiteS8BuildCcNames = @('CRATE_CC_NO_DEFAULTS', 'CROSS_COMPILE', 'CL', '
 function Get-VLiteS8BuildClearedEnvironment {
     # Names only; values are never read into evidence. Windows names are case-insensitive;
     # elsewhere cargo, rustc and cc read only the exact names. The set is exactly what admission accepts.
-    $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+    $windows = [Environment]::OSVersion.Platform -eq ([int][PlatformID]::Win32NT)
     $names = @(foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) {
         $text = [string]$name
         if ($windows) { $text = $text.ToUpperInvariant() }
         if (Test-VLiteS8BuildClearedName $text) { $text }
     })
-    $sorted = [string[]]@($names | Sort-Object -Unique)
+    $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $names) { $null = $unique.Add($name) }
+    $sorted = [string[]]@($unique)
     [Array]::Sort($sorted, [StringComparer]::Ordinal)
     return ,$sorted
 }
 
 function Test-VLiteS8BuildCcName([string]$Name) {
-    if ($script:VLiteS8BuildCcNames -ccontains $Name) { return $true }
+    if (([Array]::IndexOf([string[]]$script:VLiteS8BuildCcNames, [string]$Name) -ge 0)) { return $true }
     foreach ($base in $script:VLiteS8BuildCcBases) {
-        if ($Name -ceq $base -or $Name -ceq "HOST_$base" -or $Name -ceq "TARGET_$base") { return $true }
+        if ([string]::Equals($Name, $base, [StringComparison]::Ordinal) -or [string]::Equals($Name, "HOST_$base", [StringComparison]::Ordinal) -or [string]::Equals($Name, "TARGET_$base", [StringComparison]::Ordinal)) { return $true }
         if ($Name.Length -gt $base.Length + 1 -and $Name.StartsWith("${base}_", [StringComparison]::Ordinal)) { return $true }
     }
     return $false
@@ -80,8 +82,8 @@ function Test-VLiteS8BuildClearedName([string]$Name) {
     if ($Name -cnotmatch '\A[A-Za-z0-9_.-]+\z') { return $false }
     if (Test-VLiteS8BuildCcName $Name) { return $true }
     if ($Name -cnotmatch '\A[A-Z0-9_]+\z') { return $false }
-    if ($script:VLiteS8BuildClearedNames -ccontains $Name) { return $true }
-    if (-not $Name.StartsWith('CARGO_', [StringComparison]::Ordinal) -or $script:VLiteS8BuildKeptCargoNames -ccontains $Name) { return $false }
+    if (([Array]::IndexOf([string[]]$script:VLiteS8BuildClearedNames, [string]$Name) -ge 0)) { return $true }
+    if (-not $Name.StartsWith('CARGO_', [StringComparison]::Ordinal) -or ([Array]::IndexOf([string[]]$script:VLiteS8BuildKeptCargoNames, [string]$Name) -ge 0)) { return $false }
     foreach ($prefix in $script:VLiteS8BuildKeptCargoPrefixes) { if ($Name.StartsWith($prefix, [StringComparison]::Ordinal)) { return $false } }
     return $true
 }
@@ -97,7 +99,7 @@ $script:VLiteS8CargoConfigProbe = { param([string]$Path) if ([IO.File]::Exists($
 
 function Get-VLiteS8EnvironmentValue([Collections.IDictionary]$Environment, [string]$Name) {
     $comparison = [StringComparison]::Ordinal
-    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $comparison = [StringComparison]::OrdinalIgnoreCase }
+    if ([Environment]::OSVersion.Platform -eq ([int][PlatformID]::Win32NT)) { $comparison = [StringComparison]::OrdinalIgnoreCase }
     foreach ($key in @($Environment.Keys)) { if ([string]::Equals([string]$key, $Name, $comparison)) { return [string]$Environment[$key] } }
     return ''
 }
@@ -108,7 +110,7 @@ function Get-VLiteS8CargoHome([Collections.IDictionary]$Environment, [string]$Wo
     $value = Get-VLiteS8EnvironmentValue $Environment 'CARGO_HOME'
     if ($value) { return [IO.Path]::GetFullPath([IO.Path]::Combine($WorkingDirectory, $value)) }
     $homeName = 'HOME'
-    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $homeName = 'USERPROFILE' }
+    if ([Environment]::OSVersion.Platform -eq ([int][PlatformID]::Win32NT)) { $homeName = 'USERPROFILE' }
     $userHome = Get-VLiteS8EnvironmentValue $Environment $homeName
     if (-not $userHome -or -not [IO.Path]::IsPathRooted($userHome)) { throw "there is no CARGO_HOME and no absolute $homeName; the build refuses" }
     return [IO.Path]::GetFullPath([IO.Path]::Combine($userHome, '.cargo'))
@@ -118,7 +120,7 @@ function Get-VLiteS8CargoConfigPaths([string]$WorkingDirectory, [string]$CargoHo
     # Cargo's discovery: the working directory and every ancestor to the root, then CARGO_HOME. A
     # file reached both ways is read once.
     $comparer = [StringComparer]::Ordinal
-    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $comparer = [StringComparer]::OrdinalIgnoreCase }
+    if ([Environment]::OSVersion.Platform -eq ([int][PlatformID]::Win32NT)) { $comparer = [StringComparer]::OrdinalIgnoreCase }
     $seen = [Collections.Generic.HashSet[string]]::new($comparer)
     $paths = [Collections.Generic.List[string]]::new()
     $directory = [IO.DirectoryInfo]::new([IO.Path]::GetFullPath($WorkingDirectory))
@@ -143,12 +145,12 @@ function Get-VLiteS8TomlCode([string]$Line, [int]$Number) {
     for ($index = 0; $index -lt $Line.Length; $index++) {
         $char = $Line[$index]
         if ($basic) {
-            if ($char -eq [char]'\') { $index++ } elseif ($char -eq [char]'"') { $basic = $false }
+            if ([string]::Equals($char, [char]'\', [StringComparison]::Ordinal)) { $index++ } elseif ([string]::Equals($char, [char]'"', [StringComparison]::Ordinal)) { $basic = $false }
         } elseif ($literal) {
-            if ($char -eq [char]"'") { $literal = $false }
-        } elseif ($char -eq [char]'"') { $basic = $true
-        } elseif ($char -eq [char]"'") { $literal = $true
-        } elseif ($char -eq [char]'#') { return $Line.Substring(0, $index) }
+            if ([string]::Equals($char, [char]"'", [StringComparison]::Ordinal)) { $literal = $false }
+        } elseif ([string]::Equals($char, [char]'"', [StringComparison]::Ordinal)) { $basic = $true
+        } elseif ([string]::Equals($char, [char]"'", [StringComparison]::Ordinal)) { $literal = $true
+        } elseif ([string]::Equals($char, [char]'#', [StringComparison]::Ordinal)) { return $Line.Substring(0, $index) }
     }
     if ($basic -or $literal) { throw "line $Number has an unterminated string" }
     return $Line
@@ -161,13 +163,13 @@ function Get-VLiteS8TomlDepth([string]$Code, [int]$Depth, [int]$Number) {
     for ($index = 0; $index -lt $Code.Length; $index++) {
         $char = $Code[$index]
         if ($basic) {
-            if ($char -eq [char]'\') { $index++ } elseif ($char -eq [char]'"') { $basic = $false }
+            if ([string]::Equals($char, [char]'\', [StringComparison]::Ordinal)) { $index++ } elseif ([string]::Equals($char, [char]'"', [StringComparison]::Ordinal)) { $basic = $false }
         } elseif ($literal) {
-            if ($char -eq [char]"'") { $literal = $false }
-        } elseif ($char -eq [char]'"') { $basic = $true
-        } elseif ($char -eq [char]"'") { $literal = $true
-        } elseif ($char -eq [char]'[' -or $char -eq [char]'{') { $Depth++
-        } elseif ($char -eq [char]']' -or $char -eq [char]'}') {
+            if ([string]::Equals($char, [char]"'", [StringComparison]::Ordinal)) { $literal = $false }
+        } elseif ([string]::Equals($char, [char]'"', [StringComparison]::Ordinal)) { $basic = $true
+        } elseif ([string]::Equals($char, [char]"'", [StringComparison]::Ordinal)) { $literal = $true
+        } elseif ([string]::Equals($char, [char]'[', [StringComparison]::Ordinal) -or [string]::Equals($char, [char]'{', [StringComparison]::Ordinal)) { $Depth++
+        } elseif ([string]::Equals($char, [char]']', [StringComparison]::Ordinal) -or [string]::Equals($char, [char]'}', [StringComparison]::Ordinal)) {
             $Depth--
             if ($Depth -lt 0) { throw "line $Number closes a bracket it did not open" }
         }
@@ -180,7 +182,7 @@ function Get-VLiteS8CargoConfigRoots([byte[]]$Bytes) {
     # root table, a root dotted key or an inline table's root), or a refusal for anything it
     # cannot classify. Values are never returned.
     try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes) } catch { throw 'is not UTF-8' }
-    if ($text.Length -and $text[0] -eq [char]0xfeff) { $text = $text.Substring(1) }
+    if ($text.Length -and [string]::Equals($text[0], [char]0xfeff, [StringComparison]::Ordinal)) { $text = $text.Substring(1) }
     $text = $text.Replace("`r`n", "`n")
     if ($text.Contains("`r")) { throw 'has a bare carriage return' }
     if ($text.Contains('"""') -or $text.Contains("'''")) { throw 'has a multi-line string' }
@@ -197,7 +199,7 @@ function Get-VLiteS8CargoConfigRoots([byte[]]$Bytes) {
             continue
         }
         if ($code.Length -eq 0) { continue }
-        if ($code -cmatch "\A\[\[?\s*($key)(?:\s*\.\s*$key)*\s*\]\]?\z" -and $code.StartsWith('[[') -eq $code.EndsWith(']]')) {
+        if ($code -cmatch "\A\[\[?\s*($key)(?:\s*\.\s*$key)*\s*\]\]?\z" -and [bool]$code.StartsWith('[[', [StringComparison]::Ordinal) -eq $code.EndsWith(']]', [StringComparison]::Ordinal)) {
             $root = $Matches[1]
             $table = $true
         } elseif ($code -cmatch "\A($key)(?:\s*\.\s*$key)*\s*=\s*(\S.*)\z") {
@@ -231,7 +233,7 @@ function Get-VLiteS8CargoConfigRecords([string[]]$Paths, [string]$Candidate, [sc
             if (-not $inCandidate) { throw "cargo config $path $($_.Exception.Message); the build refuses (decision 21 ruling b)" }
         }
         if (-not $inCandidate) {
-            $refused = @($roots | Where-Object { $script:VLiteS8CargoConfigAllowedRoots -cnotcontains $_ })
+            $refused = @($roots | Where-Object { ([Array]::IndexOf([string[]]$script:VLiteS8CargoConfigAllowedRoots, [string]$_) -lt 0) })
             if ($refused.Count) { throw "cargo config $path sets $($refused -join ', '); the build refuses (decision 21 ruling b)" }
         }
         $records.Add([ordered]@{ path = $path; bytes = $bytes.Length; sha256 = (Get-VLiteS8Sha256 $bytes); roots = $roots
@@ -247,15 +249,15 @@ function Assert-VLiteS8CargoConfigRecords($Records, [string]$Worktree, [string]$
     $paths = Get-VLiteS8CargoConfigPaths $Worktree $CargoHome
     $next = 0
     foreach ($record in $Records) {
-        if ($record -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $record) -cne 'bytes,inCandidate,path,roots,sha256') {
+        if ($record -isnot [Collections.IDictionary] -or (-not [string]::Equals((Get-VLiteS8SortedKeys $record), 'bytes,inCandidate,path,roots,sha256', [StringComparison]::Ordinal))) {
             throw 'tools.vliteServerBuild cargoConfig entries must hold exactly path, bytes, sha256, roots and inCandidate'
         }
         $index = if ($record.path -is [string]) { [Array]::IndexOf($paths, $record.path) } else { -1 }
-        if ($index -lt $next) { throw "tools.vliteServerBuild cargoConfig $($record.path) is not one of this build's cargo config paths, in order" }
+        if ($index -lt ([decimal]$next)) { throw "tools.vliteServerBuild cargoConfig $($record.path) is not one of this build's cargo config paths, in order" }
         $next = $index + 1
         if (-not (Test-VLiteS8Int $record.bytes 0 ([long]::MaxValue))) { throw 'tools.vliteServerBuild cargoConfig bytes must be a size' }
         Assert-VLiteS8Hash $record.sha256 'tools.vliteServerBuild cargoConfig sha256'
-        if ($record.inCandidate -isnot [bool] -or $record.inCandidate -ne (Test-VLiteS8PathWithin $record.path $Worktree)) {
+        if ($record.inCandidate -isnot [bool] -or [bool]$record.inCandidate -ne (Test-VLiteS8PathWithin $record.path $Worktree)) {
             throw 'tools.vliteServerBuild cargoConfig inCandidate must say whether the file is inside the candidate worktree'
         }
         if ($null -eq $record.roots -and $record.inCandidate) { continue }
@@ -263,10 +265,10 @@ function Assert-VLiteS8CargoConfigRecords($Records, [string]$Worktree, [string]$
         $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $sorted = [string[]]@($names | Where-Object { $_ -is [string] -and $_ -cmatch '\A[A-Za-z0-9_-]+\z' -and $unique.Add($_) })
         [Array]::Sort($sorted, [StringComparer]::Ordinal)
-        if ($record.roots -isnot [array] -or $sorted.Count -ne $names.Count -or ($sorted -join ',') -cne ($names -join ',')) {
+        if ($record.roots -isnot [array] -or $sorted.Count -ne $names.Count -or (-not [string]::Equals(($sorted -join ','), ($names -join ','), [StringComparison]::Ordinal))) {
             throw 'tools.vliteServerBuild cargoConfig roots must be sorted, distinct root names'
         }
-        if (-not $record.inCandidate -and @($names | Where-Object { $script:VLiteS8CargoConfigAllowedRoots -cnotcontains $_ }).Count) {
+        if (-not $record.inCandidate -and @($names | Where-Object { ([Array]::IndexOf([string[]]$script:VLiteS8CargoConfigAllowedRoots, [string]$_) -lt 0) }).Count) {
             throw "tools.vliteServerBuild cargoConfig $($record.path) sets a refused root"
         }
     }
@@ -310,7 +312,7 @@ function Invoke-VLiteS8BuildStep([scriptblock]$Runner, [string]$File, [string[]]
 
 function Assert-VLiteS8CandidateWorktree([string]$Path, [string]$CandidateSha, [scriptblock]$Runner) {
     $head = Invoke-VLiteS8BuildStep $Runner 'git' @('-C', $Path, 'rev-parse', 'HEAD') $Path @() 'git rev-parse'
-    if ($head -cne $CandidateSha) { throw "the candidate worktree is at $head, not candidateSha" }
+    if ((-not [string]::Equals($head, $CandidateSha, [StringComparison]::Ordinal))) { throw "the candidate worktree is at $head, not candidateSha" }
     $status = Invoke-VLiteS8BuildStep $Runner 'git' @('-C', $Path, 'status', '--porcelain', '--untracked-files=all') $Path @() 'git status'
     if ($status) { throw 'the candidate worktree is not clean' }
 }
@@ -393,7 +395,7 @@ function Get-VLiteS8PeToolchain([byte[]]$Bytes) {
             @(4, 8, 12 | Where-Object { ([BitConverter]::ToUInt32($Bytes, $start + $_) -bxor $key) -ne 0 }).Count) {
             throw 'the built binary''s Rich header is malformed'
         }
-        for ($at = $start + 16; $at -lt $rich; $at += 8) {
+        for ($at = $start + 16; $at -lt ([decimal]$rich); $at += 8) {
             $id = [long]([BitConverter]::ToUInt32($Bytes, $at) -bxor $key)
             $tools.Add([ordered]@{ product = [int]($id -shr 16); build = [int]($id -band 0xFFFF)
                 count = [long]([BitConverter]::ToUInt32($Bytes, $at + 4) -bxor $key) })
@@ -423,8 +425,8 @@ function Get-VLiteS8ElfToolchain([byte[]]$Bytes) {
     $namesIndex = Read-VLiteS8ElfNumber $Bytes 0x3E 2
     $comments = [Collections.Generic.List[string]]::new()
     if ($count -eq 0) { return [ordered]@{ format = 'elf'; comments = $comments.ToArray() } }
-    if ($entry -lt 0x40 -or $namesIndex -ge $count) { throw 'the built binary''s ELF headers are malformed' }
-    $sections = @(for ($index = 0; $index -lt $count; $index++) {
+    if ($entry -lt 0x40 -or $namesIndex -ge ([decimal]$count)) { throw 'the built binary''s ELF headers are malformed' }
+    $sections = @(for ($index = 0; $index -lt ([decimal]$count); $index++) {
         $at = $table + $index * $entry
         [pscustomobject]@{ name = (Read-VLiteS8ElfNumber $Bytes $at 4); offset = (Read-VLiteS8ElfNumber $Bytes ($at + 0x18) 8)
             size = (Read-VLiteS8ElfNumber $Bytes ($at + 0x20) 8) }
@@ -432,16 +434,16 @@ function Get-VLiteS8ElfToolchain([byte[]]$Bytes) {
     $names = $sections[$namesIndex]
     if ($names.offset + $names.size -gt $Bytes.Length) { throw 'the built binary''s ELF headers are malformed' }
     foreach ($section in $sections) {
-        if ($section.name -ge $names.size) { throw 'the built binary''s ELF headers are malformed' }
+        if ($section.name -ge ([decimal]$names.size)) { throw 'the built binary''s ELF headers are malformed' }
         $nameAt = $names.offset + $section.name
         $nameEnd = [Array]::IndexOf($Bytes, [byte]0, [int]$nameAt, [int]($names.offset + $names.size - $nameAt))
         if ($nameEnd -lt 0) { throw 'the built binary''s ELF headers are malformed' }
-        if ([Text.Encoding]::ASCII.GetString($Bytes, [int]$nameAt, [int]($nameEnd - $nameAt)) -cne '.comment') { continue }
+        if ((-not [string]::Equals([Text.Encoding]::ASCII.GetString($Bytes, [int]$nameAt, [int]($nameEnd - $nameAt)), '.comment', [StringComparison]::Ordinal))) { continue }
         if ($section.offset + $section.size -gt $Bytes.Length) { throw 'the built binary''s ELF headers are malformed' }
-        for ($at = $section.offset; $at -lt $section.offset + $section.size; $at++) {
+        for ($at = $section.offset; $at -lt ([decimal]($section.offset + $section.size)); $at++) {
             if ($Bytes[$at] -ne 0 -and ($Bytes[$at] -lt 0x20 -or $Bytes[$at] -gt 0x7E)) { throw 'the built binary''s .comment holds an unexpected string' }
         }
-        foreach ($text in ([Text.Encoding]::ASCII.GetString($Bytes, [int]$section.offset, [int]$section.size) -split "`0")) {
+        foreach ($text in ([Text.Encoding]::ASCII.GetString($Bytes, [int]$section.offset, [int]$section.size) -csplit "`0")) {
             if (-not $text) { continue }
             if ($text.Length -gt 256) { throw 'the built binary''s .comment holds an unexpected string' }
             if (-not $comments.Contains($text)) { $comments.Add($text) }
@@ -474,7 +476,7 @@ function Invoke-VLiteS8ToolBuild {
     $worktree = Join-Path $buildDir 'worktree'
     $targetDir = Join-Path $buildDir 'target'
     $binary = 'vlite-server'
-    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $binary = 'vlite-server.exe' }
+    if ([Environment]::OSVersion.Platform -eq ([int][PlatformID]::Win32NT)) { $binary = 'vlite-server.exe' }
     $unset = Get-VLiteS8BuildClearedEnvironment
     $null = [IO.Directory]::CreateDirectory($buildDir)
     $added = $false
@@ -513,7 +515,7 @@ function Invoke-VLiteS8ToolBuild {
         $ownsOutput = $true
         $binaryPath = Join-Path $outputDir $binary
         & $Write $binaryPath $bytes
-        if ((Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($binaryPath))) -cne $sha256) { throw 'the copied vlite-server differs from the build' }
+        if ((-not [string]::Equals((Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($binaryPath))), $sha256, [StringComparison]::Ordinal))) { throw 'the copied vlite-server differs from the build' }
         & $Write (Join-Path $outputDir 'build.json') $receiptBytes
     } catch {
         $refusal = $_.Exception.Message
@@ -546,21 +548,21 @@ function Assert-VLiteS8ToolBuild($Build, $Inputs, [byte[]]$Binary) {
     # ($Binary) show the C toolchain the receipt records.
     $fields = 'binary,binaryBytes,binarySha256,binaryToolchain,candidateSha,cargo,cargoConfig,cargoHome,command,endedAtUtc,' +
         'environmentCleared,runId,rustc,schema,startedAtUtc,targetDir,worktreeHead'
-    if ($Build -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $Build) -cne $fields) {
+    if ($Build -isnot [Collections.IDictionary] -or (-not [string]::Equals((Get-VLiteS8SortedKeys $Build), $fields, [StringComparison]::Ordinal))) {
         throw "tools.vliteServerBuild must hold exactly $fields"
     }
-    if ($Build.schema -cne $script:VLiteS8ToolBuildSchema) { throw 'unknown tool build receipt schema' }
-    if ($Build.runId -cne $Inputs.runId -or $Build.candidateSha -cne $Inputs.candidateSha -or $Build.worktreeHead -cne $Inputs.candidateSha) {
+    if ((-not [string]::Equals($Build.schema, $script:VLiteS8ToolBuildSchema, [StringComparison]::Ordinal))) { throw 'unknown tool build receipt schema' }
+    if ((-not [string]::Equals($Build.runId, $Inputs.runId, [StringComparison]::Ordinal)) -or (-not [string]::Equals($Build.candidateSha, $Inputs.candidateSha, [StringComparison]::Ordinal)) -or (-not [string]::Equals($Build.worktreeHead, $Inputs.candidateSha, [StringComparison]::Ordinal))) {
         throw "tools.vliteServerBuild is not this run's build of candidateSha"
     }
     $target = [string]$Build.targetDir
-    if ($Build.targetDir -isnot [string] -or -not [IO.Path]::IsPathRooted($target) -or (Split-Path -Leaf $target) -cne 'target' -or
+    if ($Build.targetDir -isnot [string] -or -not [IO.Path]::IsPathRooted($target) -or (-not [string]::Equals((Split-Path -Leaf $target), 'target', [StringComparison]::Ordinal)) -or
         (Split-Path -Leaf (Split-Path -Parent $target)) -cnotmatch "\Avlite-s8-build-$($Inputs.runId)-[0-9a-f]{32}\z") {
         throw 'tools.vliteServerBuild targetDir is not a fresh run-owned build directory'
     }
     $expected = @('cargo') + $script:VLiteS8ToolBuildArguments + @('--target-dir', $target)
     if ($Build.command -isnot [array] -or @($Build.command | Where-Object { $_ -isnot [string] }).Count -or
-        ($Build.command -join "`n") -cne ($expected -join "`n")) {
+        (-not [string]::Equals(($Build.command -join "`n"), ($expected -join "`n"), [StringComparison]::Ordinal))) {
         throw "tools.vliteServerBuild command is not the pinned build ($($expected -join ' '))"
     }
     if ($Build.rustc -isnot [string] -or $Build.rustc -cnotmatch '\Arustc \d+\.\d+\.\d+' -or
@@ -575,23 +577,23 @@ function Assert-VLiteS8ToolBuild($Build, $Inputs, [byte[]]$Binary) {
         throw 'tools.vliteServerBuild cargoHome must be the absolute effective CARGO_HOME'
     }
     Assert-VLiteS8CargoConfigRecords $Build.cargoConfig (Join-Path (Split-Path -Parent $target) 'worktree') $Build.cargoHome
-    if ($Build.binary -cnotin @('vlite-server', 'vlite-server.exe') -or -not (Test-VLiteS8Int $Build.binaryBytes 1 ([long]::MaxValue)) -or
-        $Build.binarySha256 -cne $Inputs.tools.vliteServer.sha256) {
+    if (([Array]::IndexOf([string[]]@('vlite-server', 'vlite-server.exe'), [string]$Build.binary) -lt 0) -or -not (Test-VLiteS8Int $Build.binaryBytes 1 ([long]::MaxValue)) -or
+        (-not [string]::Equals($Build.binarySha256, $Inputs.tools.vliteServer.sha256, [StringComparison]::Ordinal))) {
         throw 'tools.vliteServerBuild did not produce exactly the pinned tools.vliteServer'
     }
-    if ($null -eq $Binary -or (Get-VLiteS8Sha256 $Binary) -cne $Build.binarySha256) {
+    if ($null -eq $Binary -or (-not [string]::Equals((Get-VLiteS8Sha256 $Binary), $Build.binarySha256, [StringComparison]::Ordinal))) {
         throw 'tools.vliteServerBuild admission needs the pinned tools.vliteServer bytes'
     }
-    if ((ConvertTo-VLiteS8Canonical $Build.binaryToolchain) -cne (ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $Binary))) {
+    if ((-not [string]::Equals((ConvertTo-VLiteS8Canonical $Build.binaryToolchain), (ConvertTo-VLiteS8Canonical (Get-VLiteS8BinaryToolchain $Binary)), [StringComparison]::Ordinal))) {
         throw 'tools.vliteServerBuild binaryToolchain is not the toolchain the pinned binary carries'
     }
     $relative = "vlite-server-build-$($Inputs.candidateSha)"
-    if ($Inputs.tools.vliteServer.path -cne "$relative/$($Build.binary)" -or $Inputs.tools.vliteServerBuild.path -cne "$relative/build.json") {
+    if ((-not [string]::Equals($Inputs.tools.vliteServer.path, "$relative/$($Build.binary)", [StringComparison]::Ordinal)) -or (-not [string]::Equals($Inputs.tools.vliteServerBuild.path, "$relative/build.json", [StringComparison]::Ordinal))) {
         throw "tools.vliteServer and tools.vliteServerBuild must be the harness build outputs under $relative/"
     }
     try {
         $started = ConvertTo-VLiteS8InputTime $Build.startedAtUtc
         $ended = ConvertTo-VLiteS8InputTime $Build.endedAtUtc
     } catch { throw 'tools.vliteServerBuild startedAtUtc and endedAtUtc must be offset-bearing times' }
-    if ($ended -lt $started) { throw 'tools.vliteServerBuild ended before it started' }
+    if ($ended.UtcDateTime.Ticks -lt ([long]$started.UtcDateTime.Ticks)) { throw 'tools.vliteServerBuild ended before it started' }
 }
