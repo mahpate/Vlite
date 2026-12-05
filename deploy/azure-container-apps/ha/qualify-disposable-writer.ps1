@@ -241,6 +241,8 @@ function Invoke-VLiteS8Git([string[]]$Arguments, [switch]$Bytes) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    # L1-F2: no inherited GIT_* variable routes this git to another repository or injects configuration (s8-go.ps1).
+    Clear-VLiteS8GitEnvironment $info
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $info
     $buffer = [IO.MemoryStream]::new()
@@ -278,6 +280,10 @@ function Read-VLiteS8ProducerPolicy($Approval) {
 }
 
 function Get-VLiteS8LocalState {
+    # L1-F2: the checkout whose HEAD and status these are is the harness's own: git's top level from its directory is
+    # $script:VLiteS8Repo (Test-VLiteS8GitTopLevel, s8-go.ps1), not a checkout above it.
+    $top = Invoke-VLiteS8Git @('rev-parse', '--show-toplevel')
+    if (-not (Test-VLiteS8GitTopLevel $top $script:VLiteS8Repo)) { throw "git's checkout $top is not the harness checkout $script:VLiteS8Repo" }
     @{ head = (Invoke-VLiteS8Git @('rev-parse', '--verify', 'HEAD'))
         dirty = [bool](Invoke-VLiteS8Git @('status', '--porcelain', '--untracked-files=all')) }
 }

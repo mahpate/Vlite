@@ -1,4 +1,4 @@
-param([switch]$W7Only, [switch]$W7Mutants)
+param([switch]$W7Only, [switch]$W7Mutants, [switch]$GitEnvOnly, [switch]$GitEnvMutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
@@ -161,6 +161,170 @@ if ($W7Mutants) {
         }
     } finally { if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) } }
     Write-Output "qualify-disposable-writer W7 mutants: $script:Checks checks passed"
+    return
+}
+# L1-F2: no inherited GIT_* variable reaches the harness's git (Invoke-VLiteS8Git), and the checkout whose HEAD and status
+# Get-VLiteS8LocalState reads is the harness's own. Every case is recorded before the one assertion, so a run against the
+# pre-change harness lists each one it fails. -GitEnvOnly stops after these; -GitEnvMutants runs them against mutants.
+function Test-GitEnvironmentBehaviour {
+    $failures = [Collections.Generic.List[string]]::new()
+    function Expect-L1([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $failures.Add($Label) } }
+    function Get-L1Message([scriptblock]$Action) { try { $null = & $Action; return '' } catch { return $_.Exception.Message } }
+    function Set-L1Variable([string]$Name, [string]$Value) { [Environment]::SetEnvironmentVariable($Name, $Value, 'Process') }
+    function Clear-L1Variable([string]$Name) { [Environment]::SetEnvironmentVariable($Name, [NullString]::Value, 'Process') }
+    $windows = [int][Environment]::OSVersion.Platform -eq [int][PlatformID]::Win32NT
+    $saved = @{}
+    foreach ($entry in @([Environment]::GetEnvironmentVariables('Process').GetEnumerator())) {
+        $name = [string]$entry.Key
+        if ($name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $saved[$name] = [string]$entry.Value }
+    }
+    foreach ($name in @($saved.Keys)) { Clear-L1Variable $name }
+    $repo = $script:VLiteS8Repo
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-gitenv-' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($root)
+    $junction = Join-Path $root 'junction to the checkout'
+    try {
+        $own = Get-VLiteS8LocalState
+        $foreign = Join-Path $root 'foreign repository'
+        & git -c init.defaultBranch=foreign init -q $foreign
+        & git -C $foreign -c user.name=s8-foreign -c user.email=s8-foreign@invalid -c commit.gpgsign=false -c "core.hooksPath=$foreign/no-hooks" commit -q --allow-empty --no-verify -m foreign
+        $foreignHead = [string](& git -C $foreign rev-parse HEAD)
+        Expect-L1 ($foreignHead -cmatch '\A[0-9a-f]{40}\z' -and $foreignHead -cne $own.head) 'the foreign fixture has a HEAD of its own'
+        $foreignGit = Join-Path $foreign '.git'
+        # The reviewer's reproduction: an inherited GIT_DIR (and GIT_WORK_TREE) names another clean checkout.
+        $redirects = [ordered]@{
+            'GIT_DIR and GIT_WORK_TREE' = @{ GIT_DIR = $foreignGit; GIT_WORK_TREE = $foreign }
+            'GIT_DIR' = @{ GIT_DIR = $foreignGit }
+        }
+        if ($windows) { $redirects['git_dir, in lower case'] = @{ git_dir = $foreignGit } }
+        foreach ($case in $redirects.Keys) {
+            $set = $redirects[$case]
+            foreach ($name in $set.Keys) { Set-L1Variable $name $set[$name] }
+            $script:L1State = $null
+            try { $message = Get-L1Message { $script:L1State = Get-VLiteS8LocalState } }
+            finally { foreach ($name in $set.Keys) { Clear-L1Variable $name } }
+            Expect-L1 ($message -ceq '' -and $script:L1State.head -ceq $own.head -and $script:L1State.dirty -eq $own.dirty) `
+                "$case gives another checkout's state ($message$($script:L1State.head))"
+        }
+        Set-L1Variable 'GIT_ALTERNATE_OBJECT_DIRECTORIES' (Join-Path $foreignGit 'objects')
+        try { $message = Get-L1Message { Invoke-VLiteS8Git @('cat-file', '-e', $foreignHead) } }
+        finally { Clear-L1Variable 'GIT_ALTERNATE_OBJECT_DIRECTORIES' }
+        Expect-L1 ($message -cne '') 'GIT_ALTERNATE_OBJECT_DIRECTORIES lends the harness the foreign objects'
+        # Each variable alone, observed in the environment git passes on, as in s8-go.test.ps1: the coordinator's list, git's
+        # own (git rev-parse --local-env-vars) and two in other letter cases. A marker in its value must not reach git.
+        $gitOwn = @(& git -C $repo rev-parse --local-env-vars)
+        Expect-L1 ($LASTEXITCODE -eq 0 -and $gitOwn.Count -gt 0) 'git lists its local environment variables'
+        $names = [Collections.Generic.List[string]]::new()
+        foreach ($name in (@('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+                'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
+                'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0',
+                'GIT_EXEC_PATH', 'GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS') + $gitOwn + @('git_dir', 'Git_Config_Parameters'))) {
+            if (-not $names.Contains([string]$name)) { $names.Add([string]$name) }
+        }
+        Set-L1Variable 'S8_L1_PROBE' 'inherited'
+        $number = 0
+        foreach ($name in $names) {
+            $number++
+            $marker = 's8l1marker' + $number + 'x' + [guid]::NewGuid().ToString('N')
+            Set-L1Variable $name (Join-Path $root $marker)
+            $script:L1Dump = ''
+            try { $message = Get-L1Message { $script:L1Dump = Invoke-VLiteS8Git @('-c', 'alias.s8env=!env', 's8env') } }
+            finally { Clear-L1Variable $name }
+            # GIT_PREFIX: git sets it itself for an alias, so this cannot show it inherited (s8-go.test.ps1's unit case does).
+            if ([string]::Equals($name, 'GIT_PREFIX', [StringComparison]::Ordinal)) { continue }
+            Expect-L1 ($message -ceq '' -and $script:L1Dump.Contains('S8_L1_PROBE=inherited') -and -not $script:L1Dump.Contains($marker)) "$name reaches git"
+        }
+        Clear-L1Variable 'S8_L1_PROBE'
+        # The checkout git reads from the harness's directory is that directory's own: not a checkout above it, nor a link's target.
+        try {
+            $script:VLiteS8Repo = Join-Path $repo 'deploy'
+            $message = Get-L1Message { $null = Get-VLiteS8LocalState }
+            Expect-L1 ($message -clike "git's checkout * is not the harness checkout *") "a subdirectory of the checkout gives the checkout's state ($message)"
+            $script:VLiteS8Repo = $foreign
+            $message = Get-L1Message { $script:L1State = Get-VLiteS8LocalState }
+            Expect-L1 ($message -ceq '' -and $script:L1State.head -ceq $foreignHead) "a checkout named as the harness's own is refused ($message)"
+            if ($windows) {
+                foreach ($spelling in @(($repo + '\'), $repo.ToUpperInvariant())) {
+                    $script:VLiteS8Repo = $spelling
+                    $message = Get-L1Message { $script:L1State = Get-VLiteS8LocalState }
+                    Expect-L1 ($message -ceq '' -and $script:L1State.head -ceq $own.head) "the checkout spelled $spelling is refused ($message)"
+                }
+                $null = & $env:ComSpec /c "mklink /J `"$junction`" `"$repo`"" 2>&1
+                Expect-L1 ($LASTEXITCODE -eq 0) 'the junction fixture exists'
+                $script:VLiteS8Repo = $junction
+                $message = Get-L1Message { $null = Get-VLiteS8LocalState }
+                Expect-L1 ($message -clike "git's checkout * is not the harness checkout *") "a junction to the checkout gives the checkout's state ($message)"
+            }
+        } finally { $script:VLiteS8Repo = $repo }
+    } finally {
+        Clear-L1Variable 'S8_L1_PROBE'
+        foreach ($name in @($saved.Keys)) { Set-L1Variable $name $saved[$name] }
+        if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+        foreach ($file in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
+            [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
+        }
+        [IO.Directory]::Delete($root, $true)
+    }
+    Assert ($failures.Count -eq 0) "L1-F2: $($failures -join '; ')"
+}
+Test-GitEnvironmentBehaviour
+if ($GitEnvOnly) { Write-Output "qualify-disposable-writer git environment: $script:Checks checks passed"; return }
+if ($GitEnvMutants) {
+    # Each mutant runs -GitEnvOnly in a fresh process, in a scratch clone that holds this checkout's scripts.
+    $changes = @(
+        @('Q01', 'qualify-disposable-writer.ps1', '    Clear-VLiteS8GitEnvironment $info', ''),
+        @('Q02', 'qualify-disposable-writer.ps1', "    if (-not (Test-VLiteS8GitTopLevel `$top `$script:VLiteS8Repo)) { throw `"git's checkout `$top is not the harness checkout `$script:VLiteS8Repo`" }", ''),
+        @('Q03', 'qualify-disposable-writer.ps1', 'Test-VLiteS8GitTopLevel $top $script:VLiteS8Repo', 'Test-VLiteS8GitTopLevel $top $top')
+    )
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-gitenv-mutants-' + [guid]::NewGuid().ToString('N'))
+    try {
+        & git clone --quiet --local --no-hardlinks $script:VLiteS8Repo $root
+        if ($LASTEXITCODE -ne 0) { throw 'L1-F2 scratch clone failed' }
+        $ha = Join-Path $root 'deploy\azure-container-apps\ha'
+        Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $ha -Force
+        $shell = (Get-Process -Id $PID).Path
+        foreach ($change in ((,@('Q00', 'qualify-disposable-writer.ps1', '', '')) + $changes)) {
+            $path = Join-Path $ha $change[1]
+            $source = [IO.File]::ReadAllText($path)
+            try {
+                if ([string]::Equals($change[0], 'Q00', [StringComparison]::Ordinal)) { $mutated = $source + "`n# L1-F2 comment-only control.`n" }
+                else {
+                    if ([regex]::Matches($source, [regex]::Escape($change[2])).Count -ne 1) { throw "L1-F2 mutant $($change[0]) target is not unique" }
+                    $mutated = $source.Replace($change[2], $change[3])
+                }
+                [IO.File]::WriteAllText($path, $mutated, [Text.UTF8Encoding]::new($false))
+                # As W7's: a process object, so Windows PowerShell does not turn the child's stderr into a terminating error.
+                $process = [Diagnostics.Process]::new()
+                $process.StartInfo.FileName = $shell
+                $process.StartInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $ha 'qualify-disposable-writer.test.ps1') + '" -GitEnvOnly'
+                $process.StartInfo.UseShellExecute = $false
+                $process.StartInfo.RedirectStandardOutput = $true
+                $process.StartInfo.RedirectStandardError = $true
+                $null = $process.Start()
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                $output = $stdout.Result + $stderr.Result
+                $code = $process.ExitCode
+                $process.Dispose()
+                if ([string]::Equals($change[0], 'Q00', [StringComparison]::Ordinal)) {
+                    Assert ($code -eq 0) "Q00 control failed: $output"
+                    Write-Output 'Q00 SURVIVED'
+                } else {
+                    Assert ($code -ne 0 -and $output.Contains('L1-F2: ')) "$($change[0]) not behaviourally killed: $output"
+                    Write-Output "$($change[0]) KILLED: $(($output -split 'L1-F2: ')[-1].Trim())"
+                }
+            } finally { [IO.File]::WriteAllText($path, $source, [Text.UTF8Encoding]::new($false)) }
+        }
+    } finally {
+        if ([IO.Directory]::Exists($root)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
+                [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
+            }
+            [IO.Directory]::Delete($root, $true)
+        }
+    }
+    Write-Output "qualify-disposable-writer git environment mutants: $script:Checks checks passed"
     return
 }
 $scratch = Join-Path $env:TEMP ("vlite-s8-inputs-" + [guid]::NewGuid().ToString('N'))
