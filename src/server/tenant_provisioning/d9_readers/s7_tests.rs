@@ -21,7 +21,7 @@ fn artifact(bytes: &[u8]) -> ArtifactRef {
         name: format!("objects/{sha}"),
         raw_sha256: sha,
         byte_length: bytes.len() as u64,
-        media_type: "application/octet-stream".into(),
+        media_type: "application/json".into(),
         retention_revision: "etag-1".into(),
     }
 }
@@ -69,6 +69,7 @@ impl Fixture {
         .unwrap();
         let run = json!({
             "id": 123, "run_attempt": 2, "head_sha": head, "conclusion": "success",
+            "event": "workflow_dispatch",
             "path": ".github/workflows/ci.yml", "repository": {"full_name": "mahpate/Vlite"},
             "github_extra_field": true,
         });
@@ -127,7 +128,10 @@ impl Fixture {
             ("job", serde_json::to_vec(&self.job).unwrap()),
             ("log", self.log.as_bytes().to_vec()),
         ] {
-            let reference = artifact(&bytes);
+            let mut reference = artifact(&bytes);
+            if name == "log" {
+                reference.media_type = "text/plain".into();
+            }
             self.w2["sources"][name] = serde_json::to_value(&reference).unwrap();
             objects.insert(reference.name, bytes);
         }
@@ -332,6 +336,60 @@ fn raw_run_and_job_identity_matrix() {
         *object.pointer_mut(pointer).unwrap() = value;
         refused(f.check());
     }
+}
+
+#[test]
+fn raw_run_event_missing_refuses() {
+    let mut f = Fixture::new();
+    f.run.as_object_mut().unwrap().remove("event");
+    assert_raw_run_event_refused(&mut f);
+}
+
+fn assert_raw_run_event_refused(f: &mut Fixture) {
+    let error = f.check().expect_err("must refuse raw run event");
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(error.code, "qualification_missing");
+    assert_eq!(
+        error.message,
+        "DD-009 D9 v1 verify_s7: raw run event is not push or workflow_dispatch"
+    );
+}
+
+#[test]
+fn raw_run_event_pull_request_refuses() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("pull_request");
+    assert_raw_run_event_refused(&mut f);
+}
+
+#[test]
+fn raw_run_event_schedule_refuses() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("schedule");
+    assert_raw_run_event_refused(&mut f);
+}
+
+#[test]
+fn raw_run_event_non_string_refuses() {
+    for event in [json!(123), Value::Null, json!(true), json!([]), json!({})] {
+        let mut f = Fixture::new();
+        f.run["event"] = event;
+        assert_raw_run_event_refused(&mut f);
+    }
+}
+
+#[test]
+fn raw_run_event_pull_request_target_refuses() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("pull_request_target");
+    assert_raw_run_event_refused(&mut f);
+}
+
+#[test]
+fn raw_run_event_push_accepts() {
+    let mut f = Fixture::new();
+    f.run["event"] = json!("push");
+    f.check().unwrap();
 }
 
 #[test]
@@ -854,6 +912,9 @@ fn golden_vectors_hashes_and_complete_w2_acceptance() {
     assert_eq!(serde_json::to_vec(&w2).unwrap(), bytes);
     let s7: S7Evidence = serde_json::from_value(vector["s7_evidence"].clone()).unwrap();
     assert_eq!(s7.retained_result, artifact(bytes));
+    assert_eq!(s7.retained_result.media_type, "application/json");
+    let run: Value = serde_json::from_str(vector["run"].as_str().unwrap()).unwrap();
+    assert_eq!(run["event"], "workflow_dispatch");
     let mut objects = BTreeMap::new();
     objects.insert(s7.retained_result.name.clone(), bytes.to_vec());
     for name in ["run", "job", "log"] {
@@ -863,7 +924,14 @@ fn golden_vectors_hashes_and_complete_w2_acceptance() {
             vector[format!("{name}_sha256")].as_str().unwrap()
         );
         let reference: ArtifactRef = serde_json::from_value(w2["sources"][name].clone()).unwrap();
-        assert_eq!(reference, artifact(raw));
+        let mut expected = artifact(raw);
+        expected.media_type = if name == "log" {
+            "text/plain"
+        } else {
+            "application/json"
+        }
+        .into();
+        assert_eq!(reference, expected);
         objects.insert(reference.name, raw.to_vec());
     }
     verify_s7_result(&Fixture::new().binding, &s7, &expectation(), &|r, max| {
