@@ -1623,3 +1623,10 @@ The tests are named by their middle words: the claims test is `item8_a_qualified
 - V's lazy construction;
 - `no_readers_authorization`;
 - mutants I2 and I4-I7, A3, R-CR82-1, and the interleavings (section 1 rule 5).
+
+**Validation**, of `ec0e1872`: HA `85ac50c8` (batch 59) plus D1 and D2:
+- `cargo fmt --all -- --check`: clean;
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4268 passed, 0 failed, 17 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
