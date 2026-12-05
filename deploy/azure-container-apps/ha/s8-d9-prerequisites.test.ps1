@@ -23,6 +23,14 @@ $mutantTable = [ordered]@{
     recordEvidence = @("`$evidence -isnot [Collections.IDictionary] -or `$evidence.get_Count() -ne 1", "`$evidence -isnot [Collections.IDictionary]")
     recordArtifact = @("-not [string]::Equals((ConvertTo-VLiteS8C4Canonical `$evidence['artifact']), (ConvertTo-VLiteS8C4Canonical `$Output['result_ref']), [StringComparison]::Ordinal)", "`$false")
     recordsOrder = @("`$records.Add((Assert-VLiteS8D9Prerequisite `$output `$kind `$HeadSha))", "`$records.Insert(0, (Assert-VLiteS8D9Prerequisite `$output `$kind `$HeadSha))")
+    residualCall = @("Assert-VLiteS8D9Residuals `$Policy", "`$null = 0")
+    residualTable = @("'Fresh capacity', 'Seed preflight', 'F11', 'F3', 'RS7-F01-partial'", "'Fresh capacity', 'Seed preflight', 'F11', 'RS7-F01-partial'")
+    residualKind = @("foreach (`$name in `$script:VLiteS8D9Residuals[`$kind]) {", "foreach (`$name in `$script:VLiteS8D9Residuals['s2-c']) {")
+    residualAny = @("if (`$text -is [string] -and (Test-VLiteS8D9Names `$text `$name)) { `$named = `$true }", "`$named = `$true")
+    residualArray = @("if (`$residuals -isnot [array]) { Stop-VLiteS8D9Prerequisites `"`${kind}: policy residuals`" }", '')
+    residualBoundary = @("return -not [regex]::IsMatch(`$Text.Substring(`$Name.Length), '\A[A-Za-z0-9_/-]')", "return `$true")
+    residualSlash = @("'\A[A-Za-z0-9_/-]'", "'\A[A-Za-z0-9_-]'")
+    residualCase = @("if (-not `$Text.StartsWith(`$Name, [StringComparison]::Ordinal)) { return `$false }", "if (-not `$Text.StartsWith(`$Name, [StringComparison]::OrdinalIgnoreCase)) { return `$false }")
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -92,8 +100,12 @@ $fixtureCases = @{
     's3-b2' = @(,@('lib', 'backup::c_three'))
     'cr-s4-1' = @(@('lib', 'reader::d_four'), @('server_reader_apply_cli', 'e_five'))
 }
+# The names S3's verify_prerequisite compiles (prerequisite.rs); each fixture residual leads with one.
+$residualNames = [ordered]@{ 's2-c' = @('Fresh capacity', 'Seed preflight', 'F11', 'F3', 'RS7-F01-partial'); 's3-b2' = @('RS7-B06-spool', 'D6')
+    'cr-s4-1' = @('ReaderEnrollment', "K3's production adapters", 'K4/K5/K6', 'K2-M9', 'Production reader evidence') }
 function New-Capability([string]$Kind, [string]$Protocol, [string]$Job, [object[]]$Pairs) {
-    return [ordered]@{ job_name = $Job; kind = $Kind; protocol = $Protocol; residuals = @()
+    return [ordered]@{ job_name = $Job; kind = $Kind; protocol = $Protocol
+        residuals = @(foreach ($name in $residualNames[$Kind]) { "${name}: a fixture residual." })
         required_cases = @(foreach ($pair in $Pairs) { [ordered]@{ case = $pair[1]; target = $pair[0] } }) }
 }
 function Get-Capabilities { return @(foreach ($kind in $jobNames.Keys) { New-Capability $kind $protocols[$kind] $jobNames[$kind] $fixtureCases[$kind] }) }
@@ -263,6 +275,43 @@ $unsorted = Get-Capabilities
 $unsorted[1].required_cases = @([ordered]@{ case = 'z'; target = 'lib' }, [ordered]@{ case = 'a'; target = 'lib' })
 Refused @{ Policy = (New-Policy $unsorted) } $null 's3-b2: s8_s7_refused: policy cases order' 'W1b: s3-b2''s cases out of order'
 
+# --- W1b's residuals: each entry names its kind's accepted residuals as verify_prerequisite reads them --------------
+function Set-Residuals([string]$Kind, $Residuals) {
+    # W1b with one kind's residuals replaced; $null removes the member.
+    $changed = Get-Capabilities
+    foreach ($capability in $changed) {
+        if ([string]::Equals([string]$capability.kind, $Kind, [StringComparison]::Ordinal)) {
+            if ($null -eq $Residuals) { $capability.Remove('residuals') } else { $capability.residuals = $Residuals }
+        }
+    }
+    return ,(New-Policy $changed)
+}
+foreach ($kind in @($residualNames.Keys)) {
+    foreach ($name in $residualNames[$kind]) {
+        $kept = @(foreach ($other in $residualNames[$kind]) { if (-not [string]::Equals($other, $name, [StringComparison]::Ordinal)) { "${other}: a fixture residual." } })
+        Refused @{ Policy = (Set-Residuals $kind $kept) } $null "${kind}: policy residual '$name' is not named" "W1b: $kind without its residual '$name'"
+    }
+}
+# prerequisite.rs names(): the name, then nothing or a character no name goes on with. Compared byte for byte, so a
+# dropped hyphen or apostrophe (which a culture-aware compare can ignore) does not name it.
+$spool = 'RS7-B06-spool: a fixture residual.'
+foreach ($text in @('D60: x', 'D6-x', 'D6_x', 'D6/x', 'D6x', 'D6X', 'd6: x', ' D6: x', 'D', 'XD6: x')) {
+    Refused @{ Policy = (Set-Residuals 's3-b2' @($spool, $text)) } $null "s3-b2: policy residual 'D6' is not named" "W1b: '$text' does not name D6"
+}
+foreach ($text in @('D6', 'D6:', 'D6.', 'D6 x', 'D6(x)', 'D6:D60')) {
+    Same (Get-Refusal { Assert-VLiteS8D9Residuals (Set-Residuals 's3-b2' @($spool, $text)) }) '' "W1b: '$text' names D6"
+}
+$drifted = @(foreach ($name in $residualNames['s2-c']) { "$($name.Replace('RS7-F01', 'RS7F01')): a fixture residual." })
+Refused @{ Policy = (Set-Residuals 's2-c' $drifted) } $null "s2-c: policy residual 'RS7-F01-partial' is not named" 'W1b: s2-c''s residual without its hyphen'
+$drifted = @(foreach ($name in $residualNames['cr-s4-1']) { "$($name.Replace("K3's", 'K3s')): a fixture residual." })
+Refused @{ Policy = (Set-Residuals 'cr-s4-1' $drifted) } $null "cr-s4-1: policy residual 'K3's production adapters' is not named" 'W1b: cr-s4-1''s residual without its apostrophe'
+Refused @{ Policy = (Set-Residuals 'cr-s4-1' $null) } $null 'cr-s4-1: policy residuals' 'W1b: cr-s4-1 without residuals'
+Refused @{ Policy = (Set-Residuals 's3-b2' 'D6: RS7-B06-spool: one text') } $null 's3-b2: policy residuals' 'W1b: s3-b2''s residuals as one text'
+# Other residuals may stand beside the named ones, in any order.
+$extra = @('Another: a residual nothing compiles.') + @(foreach ($name in $residualNames['s3-b2']) { "${name}: a fixture residual." })
+[Array]::Reverse($extra)
+Same (Get-Refusal { Assert-VLiteS8D9Residuals (Set-Residuals 's3-b2' $extra) }) '' 'W1b: an extra residual, in any order'
+
 # --- The other inputs: each refuses at the first kind, before its capture ------------------------------------------
 foreach ($bad in @(('B' * 40), ('b' * 39), '')) { Refused @{ HeadSha = $bad } $null 's2-c: s8_s7_refused: head commit' "candidate commit '$bad'" }
 foreach ($bad in @(0, -1, 'x')) { Refused @{ RunId = $bad } $null 's2-c: s8_s7_refused: run id' "run id $bad" }
@@ -349,11 +398,8 @@ foreach ($kind in @($expectations.Keys)) {
 
 # --- The product's golden vectors: this production under an approved, complete W1b -------------------------------
 # S3's Rust test runs each record through verify_prerequisite (P1's parser, P3's W2 verifier), reading the objects by
-# name. The policy names each kind's accepted residuals by the names S3 compiles (prerequisite.rs).
-$residualNames = [ordered]@{ 's2-c' = @('Fresh capacity', 'Seed preflight', 'F11', 'F3', 'RS7-F01-partial'); 's3-b2' = @('RS7-B06-spool', 'D6')
-    'cr-s4-1' = @('ReaderEnrollment', "K3's production adapters", 'K4/K5/K6', 'K2-M9', 'Production reader evidence') }
+# name. The fixture capabilities already name each kind's accepted residuals by the names S3 compiles.
 $approvedCapabilities = Get-Capabilities
-foreach ($capability in $approvedCapabilities) { $capability.residuals = @(foreach ($name in $residualNames[$capability.kind]) { "${name}: a fixture residual." }) }
 $approved = New-Policy $approvedCapabilities @{ status = 'approved'; domain = 's8-campaign'; resource_group_id = $script:VLiteS8Root.ToLowerInvariant()
     run_actor = [ordered]@{ directory_id = '11111111-1111-1111-1111-111111111111'; object_id_sha256 = '6' * 64 }
     acceptor = [ordered]@{ authentication_kind = 'entra-managed-identity'; verb = 'tenant-deployment d9-accept'; workload = 'drv' }

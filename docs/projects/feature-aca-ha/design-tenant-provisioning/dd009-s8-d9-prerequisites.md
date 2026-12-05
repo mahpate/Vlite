@@ -16,9 +16,21 @@ GitHub sender and the store's publishers. Nothing here dispatches CI or calls Az
   - each protocol is its owner's compiled constant (`dd009-d9-v1.md` section 1.6): `vlite.s2-c/1`, `vlite.s3-b2/1`
     and `vlite.cr-s4-1/1`;
   - W1b lists exactly those three capabilities, in that order, as P1's parser requires ("capability kinds or order").
+- **`Assert-VLiteS8D9Residuals -Policy <W1b bytes>`** refuses unless each kind's W1b entry names each of the kind's
+  accepted residuals the way S3's `verify_prerequisite` reads them (`prerequisite.rs`, `compiled()` and `names()`):
+  - the names are S2's five for `s2-c` (`Fresh capacity`, `Seed preflight`, `F11`, `F3`, `RS7-F01-partial`),
+    `RS7-B06-spool` and `D6` for `s3-b2`, and S5's five for `cr-s4-1` (`ReaderEnrollment`,
+    `K3's production adapters`, `K4/K5/K6`, `K2-M9`, `Production reader evidence`);
+  - a residual names a name when its text starts with it, byte for byte, and the name ends there or before a
+    character no name goes on with (not an ASCII letter or digit, `-`, `_` or `/`). So `D6` names `D6: ...` but not
+    `D60: ...`;
+  - other residuals may stand beside them. A drifted W1b therefore refuses at production time, not at D9 after the
+    campaign has run (S3's review of `92be4e32`, ruled by the coordinator).
+- **W1b may be a draft.** Neither function checks `status`: the rehearsal runs under the draft W1b, and G refuses it
+  at D9 (`policy status`). The campaign's preflight, not this producer, refuses a draft outside the rehearsal.
 - **`Invoke-VLiteS8D9Prerequisites`** takes W1b, the candidate commit, one run ID and attempt, T2's sender, the two
   publishers, the resolver and a clock.
-  - It checks W1b first, so a bad entry for any kind refuses before GitHub is reached.
+  - It checks W1b first, its residual names included, so a bad entry for any kind refuses before GitHub is reached.
   - Then, for each kind in G's order, it runs `Invoke-VLiteS8S7Provenance` with those same inputs, so every W2 is
     its own job's in the one attempt.
   - It checks each record against G's rules: the kind in its place, `implementation_commit` equal to the candidate
@@ -50,8 +62,9 @@ commit.
 
 ## Executed offline evidence (2026-12-04)
 
-Pwsh 7.6 and Windows PowerShell 5.1, on the W2 producer's commit (`2ac157ed`):
-- **`s8-d9-prerequisites.test.ps1`: 142 checks on both shells.** It runs against fake GitHub and store APIs, a
+Pwsh 7.6 and Windows PowerShell 5.1, on the W2 producer's commit (`2ac157ed`), with the residual check on
+`9523333a`:
+- **`s8-d9-prerequisites.test.ps1`: 201 checks on both shells.** It runs against fake GitHub and store APIs, a
   fixture W1b and the committed W1b.
   - The fakes: one run attempt whose job list holds each kind's job, each with its own log in P3b's grammar, and
     recording publishers. The run is P3c's golden run.
@@ -59,6 +72,10 @@ Pwsh 7.6 and Windows PowerShell 5.1, on the W2 producer's commit (`2ac157ed`):
     and nothing reached or retained when W1b refuses.
   - W1b refusals: a missing, extra, repeated or reordered capability; a protocol that differs from the compiled one
     by version, case, a trailing space or a swap; a placeholder or unsorted cases in any kind.
+  - Residual names: each of the twelve names missing from its kind's entry; texts that don't name `D6` (`D60`,
+    `D6-x`, `D6_x`, `D6/x`, `D6x`, `D6X`, `d6`, a leading space, `D`, `XD6`) and texts that do (`D6`, `D6:`, `D6.`,
+    `D6 x`, `D6(x)`, `D6:D60`); a dropped hyphen (`RS7F01-partial`) or apostrophe (`K3s production adapters`);
+    residuals missing or given as one text; and other residuals beside the named ones, in any order.
   - Production refusals: a failed job, a job missing from the attempt, a required case not run, another kind's log,
     and a job at another commit. Each carries its kind, and the later kinds are never reached.
   - A shadowing producer whose s3-b2 record is wrong in one way: a `semantic_digest`, another kind, commit or
@@ -69,11 +86,17 @@ Pwsh 7.6 and Windows PowerShell 5.1, on the W2 producer's commit (`2ac157ed`):
     ASCII with LF, the shared run object is the same bytes each time, and the committed vector file is this
     production.
 - **Red:** against a stub module whose functions return nothing, both shells fail at
-  `golden: exactly three prerequisites`.
-- **Mutants:** 14 and a comment-only control, each run in its own process by `-Mutants`. All are killed on both
+  `golden: exactly three prerequisites`. The residual tests against `9523333a`'s module (no residual check) fail on
+  both shells at `W1b: s2-c without its residual 'Fresh capacity'`.
+- **Mutants:** 22 and a comment-only control, each run in its own process by `-Mutants`. All are killed on both
   shells, and the control survives. They drop the W1b pre-check, the protocol pin (or make it case-insensitive),
   the capability count or order, the kinds' order, the kind in a carried refusal, each record rule, or the records'
-  order.
+  order; and for the residuals, the check's call, a name from the table, the kind's own names, the name test, the
+  array check, the boundary, the boundary's `/`, or its case.
+  - A culture-aware `StartsWith` in the name test was tried too and is equivalent, so it is not in the table. W1b is
+    printable ASCII, where both shells' culture compare agrees with ordinal for these names. An ignorable character
+    would shift the name's end onto its last character, which is a letter or digit, so the boundary refuses it
+    either way.
 
 ## Not in it
 
