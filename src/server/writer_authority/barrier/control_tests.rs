@@ -441,6 +441,45 @@ fn transfer_timeout_disarms_owned_barriers_without_drop() {
     );
 }
 
+/// A CAS whose outcome is unknown (its answer lost and its own record not
+/// read back) is `transfer_unresolved`, never the definite `authority_cas`,
+/// and fails the run like the timeout path: its owned barriers are disarmed
+/// and the gate closes. One write, never retried.
+#[test]
+fn transfer_unknown_cas_is_unresolved_and_disarms_owned_barriers_without_drop() {
+    if assert_failure_path_journal(
+        "transfer_unknown_cas_is_unresolved_and_disarms_owned_barriers_without_drop",
+        "transfer",
+    ) {
+        return;
+    }
+    let (control, site) = short_timeout_fixture();
+    let memory = Arc::new(Memory::default());
+    let store = Arc::new(AuthorityStore::new(memory.clone(), "hook-unknown/".into()));
+    let observed = store
+        .create("installation", "scope", "0123456789abcdef")
+        .unwrap();
+    control.attach_authority(&site, store.clone()).unwrap();
+    // Sent and not applied, its answer lost: the record reads back unchanged.
+    memory.fault(Op::Put, "authority.json", Fault::Before, 0, 1);
+    assert_failure_path_disarms(
+        &control,
+        &site,
+        || {
+            let error = request(
+                &control,
+                json!({"op":"prepare-transfer","site":wire(&site),
+                    "expected_epoch":1,"expected_revision":observed.record.revision,
+                    "expected_etag":observed.etag}),
+            )
+            .unwrap_err();
+            assert!(error.starts_with("ERR transfer_unresolved "), "{error}");
+        },
+        || {},
+    );
+    assert_eq!(store.read().unwrap(), observed);
+}
+
 #[test]
 fn listener_error_disarms_owned_barriers_without_drop() {
     if assert_failure_path_journal(
