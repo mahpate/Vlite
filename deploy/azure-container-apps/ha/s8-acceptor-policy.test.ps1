@@ -204,6 +204,14 @@ Use-FixtureCapabilities {
             $root = New-Fixture @{ 'src/server/reader_apply.rs' = $gated }
             try { Refuses { New-VLiteS8AcceptorPolicy -Root $root } 's8_acceptor_policy_refused: cr-s4-1: no #[test] fn named_one in src/server/reader_apply' } finally { Remove-Fixture $root }
         }
+        # Called directly, a module tree skips a gated case unless -Cfgs lists its gate: omitted and an explicit null
+        # admit no gate (an explicit null once threw from [Array]::IndexOf instead).
+        $root = New-Fixture @{ 'src/server/reader_apply.rs' = "mod tests {`n    #[test]`n    #[cfg(unix)]`n    fn gated() {}`n`n    #[test]`n    fn plain() {}`n}`n" }
+        try {
+            Same ((Get-VLiteS8AcceptorTestFunctions $root 'src/server/reader_apply.rs' -Nested) -join ',') 'plain' 'omitted -Cfgs admitted a gate'
+            Same ((Get-VLiteS8AcceptorTestFunctions $root 'src/server/reader_apply.rs' -Nested -Cfgs $null) -join ',') 'plain' 'an explicit null -Cfgs admitted a gate or threw'
+            Same ((Get-VLiteS8AcceptorTestFunctions $root 'src/server/reader_apply.rs' -Nested -Cfgs @('#[cfg(unix)]')) -join ',') 'gated,plain' 'an allowed gate does not admit its case'
+        } finally { Remove-Fixture $root }
         # A target's file is scanned strictly: an allowed gate there still refuses.
         $script:FixtureCapabilities[0].cfgs = @('#[cfg(unix)]')
         $root = New-Fixture @{ 'tests/cli_target.rs' = "#[test]`n#[cfg(unix)]`nfn cli_case() {}`n" }
@@ -313,7 +321,7 @@ if ($Mutants) {
         @('W26', '$jobs = @(foreach ($job in [regex]::Matches($text.Substring($jobsAt[0].Index + $jobsAt[0].Length)', '$jobs = @(foreach ($job in [regex]::Matches($text'),
         # A gated named case: admit any gate, any allowlist line, an allowlist off a named capability, an allowed gate in a
         # target's file, an indented gate line, or cfg_attr.
-        @('W27', 'if (@($gates | Where-Object { ([Array]::IndexOf([string[]]$Cfgs, [string]$_) -lt 0) }).Count -gt 0) { continue }', '$null = $gates'),
+        @('W27', 'if (@($gates | Where-Object { ([Array]::IndexOf([string[]]@($Cfgs), [string]$_) -lt 0) }).Count -gt 0) { continue }', '$null = $gates'),
         @('W28', 'if ($cfg -cnotmatch ''\A#\[cfg\([a-z0-9_ ="(),-]+\)\]\z'') { throw "s8_acceptor_policy_refused: $($Capability.kind): cfg grammar: $cfg" }', '$null = $cfg'),
         @('W29', 'if ($capability.Contains(''cfgs'') -and -not [string]::Equals($capability.source, ''named'', [StringComparison]::Ordinal)) {', 'if ($false) {'),
         @('W30', '[Collections.Generic.HashSet[string]]::new([string[]](Get-VLiteS8AcceptorTestFunctions $Root $scope), [StringComparer]::Ordinal)',

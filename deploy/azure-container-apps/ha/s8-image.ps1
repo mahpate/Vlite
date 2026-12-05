@@ -139,7 +139,8 @@ function Invoke-VLiteS8ImageBuild {
         # azure-cli's todict): runId, status and outputImages[{registry, repository, tag, digest}].
         $images = @($run.outputImages)
         if ($run.outputImages -isnot [array] -or $images.Count -ne 1 -or $images[0] -isnot [Collections.IDictionary] -or
-            (-not [string]::Equals($images[0].registry, $Plan.image.loginServer, [StringComparison]::Ordinal)) -or
+            # The registry is a DNS host name, so only its case may differ; repository, tag and digest are exact.
+            (-not [string]::Equals($images[0].registry, $Plan.image.loginServer, [StringComparison]::OrdinalIgnoreCase)) -or
             (-not [string]::Equals($images[0].repository, $Plan.image.repository, [StringComparison]::Ordinal)) -or
             (-not [string]::Equals($images[0].tag, $Plan.image.tag, [StringComparison]::Ordinal)) -or (-not [string]::Equals($images[0].digest, $shown.digest, [StringComparison]::Ordinal))) {
             throw 'the build run did not push exactly the shown image; the run refuses'

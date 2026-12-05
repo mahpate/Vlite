@@ -2922,6 +2922,11 @@ try {
         Assert ($left -eq $case[5]) "Image build ($($case[0])) left $left build directories"
         if ($left) { Get-ChildItem -LiteralPath $toolBuildRoot -Force | Remove-Item -Recurse -Force }
     }
+    # The run's own login server in another case is the same registry host, so the build stands; another host
+    # refuses (above), and the repository, tag and digest stay exact.
+    $e2Upper = Invoke-E2Build @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'registry' $login.ToUpperInvariant()))) }
+    Assert ($e2Upper.digest -ceq $script:E2Digest -and $e2Upper.buildRunId -ceq 'ca7') 'A case variant of the run''s login server refused'
+    Assert (@(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'The case-variant image build left its build directory'
     # Phase 1 end to end over the fake ARM, then phase 2 from its receipt: the bound baseline, the
     # start check, the import, cleanup by exact ID and postflight to 7/0/1/0.
     $e2Arm = New-VLiteS8FakeArm
