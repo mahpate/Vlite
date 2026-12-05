@@ -59,8 +59,6 @@ struct Token {
     expires_at: u64,
 }
 
-// DD-009 decision 41: P5 wires the D9 acceptor
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::server) struct ManagedIdentityClaims {
     pub directory_id: String,
@@ -68,8 +66,6 @@ pub(in crate::server) struct ManagedIdentityClaims {
     pub client_id: String,
 }
 
-// DD-009 decision 41: P5 wires the D9 acceptor
-#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::server) fn managed_identity_claims(
     target: &Target,
     identity: IdentitySource,
@@ -89,8 +85,6 @@ pub(in crate::server) fn managed_identity_claims(
     claims_from_bearer(&authorization, target.client_id.as_deref())
 }
 
-// DD-009 decision 41: P5 wires the D9 acceptor
-#[cfg_attr(not(test), allow(dead_code))]
 fn claims_from_bearer(
     authorization: &str,
     expected_client_id: Option<&str>,
@@ -152,8 +146,6 @@ fn claims_from_bearer(
     })
 }
 
-// DD-009 decision 41: P5 wires the D9 acceptor
-#[cfg_attr(not(test), allow(dead_code))]
 fn claims_missing(check: &str) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
