@@ -19,5 +19,6 @@ pub(super) mod runtime;
 pub(super) mod s7;
 
 // P4: WP-B1, acceptance provenance and the prerequisites.
+pub(super) mod prerequisite;
 pub(super) mod provenance;
 pub(super) mod wp_b1;
