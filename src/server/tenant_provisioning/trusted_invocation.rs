@@ -39,7 +39,7 @@ use axum::http::StatusCode;
 
 use super::{
     ApiError, Intent, Operations, Payload, SuffixOwned, TransferLanded,
-    d9_accept::{D9Connection, D9Files, D9Invocation},
+    d9_accept::{D9Connection, D9Invocation},
     d9_readers::{
         authorize,
         capacity::CallPoint,
@@ -259,6 +259,21 @@ impl Control {
 
     pub(in crate::server) fn objects(&self) -> Objects {
         Objects::new(self.store.clone(), self.object.clone())
+    }
+
+    /// The control-state object `object` and the operation records under
+    /// `operations`, named directly, in `store` (a fixture's names).
+    #[cfg(test)]
+    pub(in crate::server) fn for_test(
+        store: Arc<dyn ObjectStore>,
+        object: &str,
+        operations: &str,
+    ) -> Self {
+        Self {
+            store,
+            object: object.into(),
+            operations: operations.into(),
+        }
     }
 
     pub(in crate::server) fn ops(&self) -> Operations {
@@ -952,16 +967,43 @@ fn acceptor_policy() -> Result<AcceptorPolicy, ApiError> {
     parse_acceptor_policy(ACCEPTOR_POLICY)
 }
 
-/// d9-accept's production connection (decision 41 P5; the section 1.8
-/// addendum, section A). It reads the control, authority and evidence
-/// target files once each, before anything is connected, and connects
-/// their stores from those reads with only the explicit key files
-/// ([`connect_stores`], as [`TrustedInvocation::connect`] does). It reads
-/// no campaign binding or C4 reference file: d9-accept takes its binding
-/// and C4 foundation from the request's candidate and its live packet from
-/// the request, and `assemble` checks that binding against the live
-/// product half.
-pub(in crate::server) struct D9Connected {
+/// The files a drv step's fixed args name (the section 1.8 addendum,
+/// section A): d9-accept's, and the requested staged run's (decision 41
+/// W6, step `suffix`).
+pub(in crate::server) struct DrvFiles {
+    /// `--target-file`: the control target, whose coordination store holds
+    /// the operation records.
+    pub control_target: std::path::PathBuf,
+    /// `--shared-key-file`: its explicit key (an emulator's only).
+    pub control_key: Option<std::path::PathBuf>,
+    /// `--object`: the run's control-state object, beside the operation
+    /// records.
+    pub object: String,
+    /// `--authority-target-file`: drv's archive target file.
+    pub authority_target: std::path::PathBuf,
+    /// `--authority-shared-key-file`.
+    pub authority_key: Option<std::path::PathBuf>,
+    /// `--evidence-target-file`: the run's evidence store, which holds the
+    /// request.
+    pub evidence_target: std::path::PathBuf,
+    /// `--evidence-shared-key-file`.
+    pub evidence_key: Option<std::path::PathBuf>,
+}
+
+/// A drv step's production connection (decision 41 P5 and W6; the section
+/// 1.8 addendum, section A): d9-accept's, and the requested staged run's.
+/// It reads the control, authority and evidence target files once each,
+/// before anything is connected, and connects their stores from those
+/// reads with only the explicit key files ([`connect_stores`], as
+/// [`TrustedInvocation::connect`] does). It reads no campaign binding or C4
+/// reference file: the step's request names them, and the invocation it
+/// assembles checks the binding against the live product half.
+/// - d9-accept takes its binding and C4 foundation from the request's
+///   candidate and its live packet from the request (`assemble`, at G's
+///   publication call point).
+/// - The requested staged run takes its binding and C4 pair from its
+///   request ([`Self::staged`], at `work`'s call point).
+pub(in crate::server) struct DrvConnected {
     control: Control,
     control_target: Target,
     authority_target: Target,
@@ -978,10 +1020,10 @@ pub(in crate::server) struct D9Connected {
 /// records (production: `azure::managed_identity_claims`).
 type Claims = Box<dyn Fn(&Target) -> Result<ManagedIdentityClaims, ApiError>>;
 
-impl D9Connected {
-    /// d9-accept's connection for `files`, over Azure, with the server's
+impl DrvConnected {
+    /// A drv step's connection for `files`, over Azure, with the server's
     /// clock.
-    pub(in crate::server) fn connect(files: &D9Files) -> Result<Self, ApiError> {
+    pub(in crate::server) fn connect(files: &DrvFiles) -> Result<Self, ApiError> {
         Self::connect_with(
             files,
             &|target, key| {
@@ -999,7 +1041,7 @@ impl D9Connected {
 
     /// [`Self::connect`], with `connector`, `claims` and `clock`.
     fn connect_with(
-        files: &D9Files,
+        files: &DrvFiles,
         connector: Connector<'_>,
         claims: Claims,
         clock: Clock,
@@ -1040,7 +1082,7 @@ impl D9Connected {
     }
 }
 
-impl D9Connection for D9Connected {
+impl D9Connection for DrvConnected {
     fn evidence(&self) -> (&dyn ObjectStore, &str) {
         (self.stores.evidence.as_ref(), &self.evidence.prefix)
     }
@@ -1066,7 +1108,7 @@ impl D9Connection for D9Connected {
     }
 }
 
-impl D9Connected {
+impl DrvConnected {
     /// [`D9Connection::assemble`]'s invocation.
     fn invocation(
         &self,
@@ -1076,8 +1118,30 @@ impl D9Connected {
         capacity: &ArtifactRef,
     ) -> Result<D9Assembled, ApiError> {
         let ops = self.control.ops();
-        let invocation = TrustedInvocation::assemble_parsed(
-            &ops,
+        let invocation = self
+            .assembled(
+                &ops,
+                (binding.clone(), "candidate binding"),
+                C4Refs {
+                    foundation: foundation.clone(),
+                    live: live.clone(),
+                },
+            )?
+            .at_publication(capacity.clone());
+        Ok(D9Assembled { ops, invocation })
+    }
+
+    /// [`TrustedInvocation::assemble_parsed`] over this connection's reads
+    /// and stores and the operation records `ops`, for the binding (named
+    /// in a refusal as its source) and the C4 pair.
+    fn assembled(
+        &self,
+        ops: &Operations,
+        binding: (CampaignBinding, &str),
+        c4: C4Refs,
+    ) -> Result<TrustedInvocation, ApiError> {
+        TrustedInvocation::assemble_parsed(
+            ops,
             self.clock.clone(),
             &Targets {
                 control: self.control_target.clone(),
@@ -1085,19 +1149,40 @@ impl D9Connected {
                 authority_bytes: &self.authority_bytes,
                 evidence: self.evidence_target.clone(),
             },
-            (binding.clone(), "candidate binding"),
+            binding,
+            c4,
+            self.stores.clone(),
+        )
+    }
+}
+
+impl super::suffix_context::SuffixConnection for DrvConnected {
+    fn evidence_pair(&self) -> (&dyn ObjectStore, &str) {
+        (self.stores.evidence.as_ref(), &self.evidence.prefix)
+    }
+
+    /// The invocation of the request's `binding` and C4 pair, assembled as
+    /// d9-accept's is but at `work`'s call point, and the control target
+    /// this connection read.
+    fn staged(
+        &self,
+        binding: CampaignBinding,
+        foundation: &ArtifactRef,
+        live: &ArtifactRef,
+    ) -> Result<(Control, TrustedInvocation), ApiError> {
+        let invocation = self.assembled(
+            &self.control.ops(),
+            (binding, "suffix request's campaign binding"),
             C4Refs {
                 foundation: foundation.clone(),
                 live: live.clone(),
             },
-            self.stores.clone(),
-        )?
-        .at_publication(capacity.clone());
-        Ok(D9Assembled { ops, invocation })
+        )?;
+        Ok((self.control.clone(), invocation))
     }
 }
 
-/// One d9-accept invocation over [`D9Connected`]: the trusted invocation,
+/// One d9-accept invocation over [`DrvConnected`]: the trusted invocation,
 /// at G's publication call point, and the operation records it was
 /// assembled over, whose B verifies its C4 pair.
 struct D9Assembled {

@@ -105,17 +105,63 @@ fn transfer(lab: &Lab, request: RequestSource) -> Result<Value, ApiError> {
 }
 
 /// W6's flags: `--request <n>` replaces `--request-file` or `--operation`,
-/// admits no staged run's flag, and needs `--tenant` (32 lowercase hex),
-/// the evidence target and the authority target. Without it, `work` and
-/// `transfer-stage` take no `--tenant`, `transfer` and `transfer-stage` take
-/// no evidence target, and no other verb takes `--request` at all. Each
-/// refusal is `invalid_arguments`, before any file, lock or store is
-/// touched, and never echoes a value.
+/// and `work`'s `--suffix-request <n>` replaces `--operation` and the staged
+/// run's flags. Either excludes the other, admits no staged run's flag, and
+/// needs `--tenant` (32 lowercase hex), the evidence target and the
+/// authority target. Without one, `work` and `transfer-stage` take no
+/// `--tenant`, `transfer` and `transfer-stage` take no evidence target, no
+/// other verb takes `--request`, and no verb but `work` takes
+/// `--suffix-request`. Each refusal is `invalid_arguments`, before any file,
+/// lock or store is touched, and never echoes a value.
 #[test]
 fn w6_request_flags_refuse_their_misuse() {
     const TENANT: &str = "0123456789abcdef0123456789abcdef";
     const UPPER: &str = "ABCDEF0123456789ABCDEF0123456789";
-    let rows: [(&[&str], &str); 16] = [
+    let rows: [(&[&str], &str); 25] = [
+        (
+            &["work", "--request", "0", "--suffix-request", "0"],
+            "--request excludes --suffix-request",
+        ),
+        (
+            &["work", "--suffix-request", "10"],
+            "--suffix-request must be one ASCII digit",
+        ),
+        (
+            &["work", "--suffix-request", "0"],
+            "--suffix-request needs --tenant",
+        ),
+        (
+            &["work", "--suffix-request", "0", "--tenant", UPPER],
+            "--tenant must be 32 lowercase hex",
+        ),
+        (
+            &["work", "--suffix-request", "0", "--tenant", TENANT],
+            "--suffix-request needs --evidence-target-file",
+        ),
+        (
+            &[
+                "work",
+                "--suffix-request",
+                "0",
+                "--tenant",
+                TENANT,
+                "--evidence-target-file",
+                "e",
+            ],
+            "--suffix-request needs --authority-target-file",
+        ),
+        (
+            &["transfer", "--suffix-request", "0"],
+            "argument 1 is not an option of this command",
+        ),
+        (
+            &["transfer-stage", "--suffix-request", "0"],
+            "argument 1 is not an option of this command",
+        ),
+        (
+            &["status", "--suffix-request", "0"],
+            "argument 1 is not an option of this command",
+        ),
         (
             &["transfer", "--request", "0", "--request-file", "x"],
             "--request excludes --request-file",
@@ -171,7 +217,7 @@ fn w6_request_flags_refuse_their_misuse() {
         ),
         (
             &["work", "--operation", "x", "--tenant", TENANT],
-            "--tenant applies to work only with --request",
+            "--tenant applies to work only with --request or --suffix-request",
         ),
         (
             &[
@@ -198,11 +244,30 @@ fn w6_request_flags_refuse_their_misuse() {
             "argument 1 is not an option of this command",
         ),
     ];
+    let excluded = [
+        "--operation",
+        "--suffix-attempt",
+        "--suffix-fence",
+        "--campaign-binding-file",
+        "--c4-foundation-file",
+        "--c4-live-file",
+        "--successor-route-file",
+    ]
+    .map(|flag| {
+        (
+            vec!["work", "--suffix-request", "0", flag, "x"],
+            format!("--suffix-request excludes {flag}"),
+        )
+    });
+    let rows = rows
+        .iter()
+        .map(|(args, expected)| (args.to_vec(), expected.to_string()))
+        .chain(excluded);
     for (args, expected) in rows {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let error = tenant_deployment_command(&args).unwrap_err();
         assert!(
-            error.starts_with(&format!("invalid_arguments: {expected}")),
+            error.starts_with(&format!("invalid_arguments: {expected};")),
             "{args:?}: {error}"
         );
         assert!(!error.contains(UPPER), "{error}");
@@ -210,11 +275,12 @@ fn w6_request_flags_refuse_their_misuse() {
 }
 
 /// W6, from the command line: each verb reads request `n` of its own step
-/// first. It reads it from the evidence store `--evidence-target-file`
-/// names, connected with `--evidence-shared-key-file`, under that target's
-/// prefix, before any other object. Here every target is one loopback
-/// endpoint that answers 404, so each verb stops at its missing request. An
-/// evidence key file that cannot be read refuses before anything is read.
+/// first (`work --suffix-request`'s step is `suffix`). It reads it from the
+/// evidence store `--evidence-target-file` names, connected with
+/// `--evidence-shared-key-file`, under that target's prefix, before any
+/// other object. Here every target is one loopback endpoint that answers
+/// 404, so each verb stops at its missing request. An evidence key file
+/// that cannot be read refuses before anything is read.
 #[test]
 fn w6_each_verb_reads_its_request_first_through_its_evidence_target() {
     use crate::server::tenant_provisioning::transfer::tests::{Stop, not_found};
@@ -254,15 +320,16 @@ fn w6_each_verb_reads_its_request_first_through_its_evidence_target() {
     std::thread::scope(|scope| {
         let _stop = Stop(&stop);
         scope.spawn(|| not_found(listener, &lines, &stop));
-        for (verb, step) in [
-            ("transfer", "xfer"),
-            ("transfer-stage", "stage"),
-            ("work", "work"),
+        for (verb, flag, step) in [
+            ("transfer", "--request", "xfer"),
+            ("transfer-stage", "--request", "stage"),
+            ("work", "--request", "work"),
+            ("work", "--suffix-request", "suffix"),
         ] {
             let run = |evidence_key: &str| {
                 let args = [
                     verb,
-                    "--request",
+                    flag,
                     "7",
                     "--tenant",
                     TENANT,

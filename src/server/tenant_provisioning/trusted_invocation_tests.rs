@@ -209,6 +209,17 @@ impl World {
         binding: CampaignBinding,
         edit: impl FnOnce(&Self, &mut Connected),
     ) -> Result<TrustedInvocation, ApiError> {
+        self.invocation_with(binding, c4(), edit)
+    }
+
+    /// [`Self::invocation`] with the C4 pair `c4`: W6's requested staged run
+    /// takes its own from its request.
+    fn invocation_with(
+        &self,
+        binding: CampaignBinding,
+        c4: C4Refs,
+        edit: impl FnOnce(&Self, &mut Connected),
+    ) -> Result<TrustedInvocation, ApiError> {
         let mut connected = self.connected(&binding);
         edit(self, &mut connected);
         let Connected {
@@ -228,7 +239,7 @@ impl World {
             operations,
             archive,
             evidence,
-            c4(),
+            c4,
         )
     }
 
@@ -3303,7 +3314,7 @@ fn p5_authorize_is_under_the_compiled_draft_policy() {
     );
 }
 
-/// P5: d9-accept's production connection (`D9Connected`).
+/// P5: d9-accept's production connection (`DrvConnected`).
 /// - It reads its three target files and connects each store from those
 ///   bytes: the control target's, which holds the operation records, then
 ///   the authority, its archive and the evidence store. It takes no binding
@@ -3325,7 +3336,7 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
         std::fs::write(&path, text).unwrap();
         path
     };
-    let files = D9Files {
+    let files = DrvFiles {
         control_target: file("control.json", CONTROL_TARGET),
         control_key: None,
         object: "state.json".into(),
@@ -3356,7 +3367,7 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
         object_id: "00000000-0000-0000-0000-0000000000d2".into(),
         client_id: "00000000-0000-0000-0000-0000000000c1".into(),
     };
-    let connected = D9Connected::connect_with(
+    let connected = DrvConnected::connect_with(
         &files,
         &connector,
         Box::new(move |target: &Target| {
@@ -3421,11 +3432,11 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
     );
 
     connected_to.borrow_mut().clear();
-    let unreadable = D9Files {
+    let unreadable = DrvFiles {
         evidence_target: dir.path().join("absent.json"),
         ..files
     };
-    let error = refused(D9Connected::connect_with(
+    let error = refused(DrvConnected::connect_with(
         &unreadable,
         &connector,
         Box::new(|_: &Target| -> Result<ManagedIdentityClaims, ApiError> { panic!("claims read") }),
@@ -3441,3 +3452,8 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
     );
     assert!(connected_to.borrow().is_empty());
 }
+
+/// DD-009 decision 41 W6, step `suffix`: `work --suffix-request <n>`'s
+/// staged run over this world.
+#[path = "trusted_invocation_w6_tests.rs"]
+mod w6;

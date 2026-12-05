@@ -21,11 +21,12 @@ use crate::server::{
         d9_readers::authorize::acceptor_from_claims,
         drv_request::{self, D9Values, Expected},
         no_reader_sources::VerifiedCampaignC4,
+        trusted_invocation::DrvFiles,
     },
 };
 
 /// What d9-accept needs from its connection, before the invocation is
-/// assembled. Production: `trusted_invocation::D9Connected`, the stores
+/// assembled. Production: `trusted_invocation::DrvConnected`, the stores
 /// `connect` connects from the projected target files, and the token the
 /// process acquired.
 pub(in crate::server) trait D9Connection {
@@ -144,27 +145,6 @@ fn mismatch(args: &D9Args<'_>, field: &str) -> ApiError {
     )
 }
 
-/// The files d9-accept's fixed args name (the addendum's section A).
-pub(in crate::server) struct D9Files {
-    /// `--target-file`: the control target, whose coordination store holds
-    /// the operation records.
-    pub control_target: PathBuf,
-    /// `--shared-key-file`: its explicit key (an emulator's only).
-    pub control_key: Option<PathBuf>,
-    /// `--object`: the run's control-state object, beside the operation
-    /// records.
-    pub object: String,
-    /// `--authority-target-file`: drv's archive target file.
-    pub authority_target: PathBuf,
-    /// `--authority-shared-key-file`.
-    pub authority_key: Option<PathBuf>,
-    /// `--evidence-target-file`: the run's evidence store, which holds the
-    /// request.
-    pub evidence_target: PathBuf,
-    /// `--evidence-shared-key-file`.
-    pub evidence_key: Option<PathBuf>,
-}
-
 /// d9-accept's flags: the addendum's common fixed args, `--tenant` and
 /// `--request`. It takes no other flag.
 const FLAGS: [&str; 10] = [
@@ -229,7 +209,7 @@ pub(in crate::server) fn cli<C: D9Connection>(
     args: &[OsString],
     usage: &str,
     out: &mut dyn std::io::Write,
-    connect: impl FnOnce(&D9Files) -> Result<C, ApiError>,
+    connect: impl FnOnce(&DrvFiles) -> Result<C, ApiError>,
 ) -> Result<Value, String> {
     let outcome = parse(args, usage).and_then(|(files, tenant, n, admin_dir)| {
         let _held = super::admin::hold_admin_dir(&admin_dir, usage)?;
@@ -270,7 +250,7 @@ pub(in crate::server) fn cli<C: D9Connection>(
 /// `n` (one ASCII digit) and `--admin-dir`, each required but the key
 /// files. Every refusal is 400 `invalid_arguments`, and none echoes a
 /// value.
-fn parse(args: &[OsString], usage: &str) -> Result<(D9Files, String, u64, PathBuf), ApiError> {
+fn parse(args: &[OsString], usage: &str) -> Result<(DrvFiles, String, u64, PathBuf), ApiError> {
     use crate::server::{
         control_state,
         gateway_mode::{flags, utf8},
@@ -312,7 +292,7 @@ fn parse(args: &[OsString], usage: &str) -> Result<(D9Files, String, u64, PathBu
     }
     .validate()
     .map_err(|error| invalid(error.to_owned()))?;
-    let files = D9Files {
+    let files = DrvFiles {
         control_target,
         control_key,
         object,

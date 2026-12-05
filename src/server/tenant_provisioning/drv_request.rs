@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))] // DD-009 decision 41 W6: P5 wires this into the post-checkpoint verbs.
-
 use crate::server::{
     ApiError,
     cloud_backup::{Cond, ObjectStore, StoreError},
@@ -483,7 +481,10 @@ pub(super) fn canonical<T: Serialize>(value: &T) -> Result<Vec<u8>, &'static str
     Ok(bytes)
 }
 
-fn invalid(step: &str, n: u64, check: &str) -> ApiError {
+/// A request, or a value it references, that is not what its step reads
+/// (the addendum's sections B and C): 409 `drv_request_invalid`, naming the
+/// check and never a value.
+pub(in crate::server) fn invalid(step: &str, n: u64, check: &str) -> ApiError {
     refusal(step, n, StatusCode::CONFLICT, "drv_request_invalid", check)
 }
 
