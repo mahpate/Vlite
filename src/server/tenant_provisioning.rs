@@ -708,6 +708,29 @@ fn step_conflict() -> ApiError {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The step [`on_journal_checked_for_test`] armed on this thread.
+    static JOURNAL_CHECKED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `step` once, on this thread, in the next
+/// [`Operations::update_journal_at`] attempt after its final checks (the
+/// fenced read and `change`) and before its write: a takeover landing
+/// between the two, deterministically (DD-009 E7 item 9, ruling 1).
+#[cfg(test)]
+fn on_journal_checked_for_test(step: Option<Box<dyn FnMut()>>) {
+    JOURNAL_CHECKED.set(step);
+}
+
+#[cfg(test)]
+fn journal_checked_for_test() {
+    if let Some(mut step) = JOURNAL_CHECKED.take() {
+        step();
+    }
+}
+
 /// Durable operation records under `{prefix}/`.
 #[derive(Clone)]
 pub(super) struct Operations {
@@ -1197,6 +1220,8 @@ impl Operations {
                 Some(etag) => Cond::Match(etag),
                 None => Cond::Create,
             };
+            #[cfg(test)]
+            journal_checked_for_test();
             match self.store.put(&name, &bytes, cond) {
                 Ok(_) => return Ok(result),
                 Err(StoreError::Conflict) => continue,
