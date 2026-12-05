@@ -1487,3 +1487,10 @@ This slice wires both into `ClaimedInvocation` and deletes the scaffold.
 | VW-R2 | `suffix_custody` returns a local custody whose three checks refuse `Missing`: the pre-change behaviour | `item8_v_suffix_custody_is_the_claimed_invocations`, and 11 of PC's 13 tests |
 | VW-M1 | K is handed the route at `epoch + 1` | `item8_k_absent_plan_inputs_are_the_claimed_invocations` |
 | VW-M2 | V is handed the observed startup without its first head | 10 of PC's tests, through `World::custody`. The item 8 V test alone cannot kill it: it never builds a lifecycle, the only use of `observed` |
+
+**Validation**, of `61413e01`: batch 57 (`20a7b268`), CR-I8-2 (`31397d24`, section 14), PB r1 (`583d3c76`) and this slice. It covers section 14's slice too:
+- `cargo fmt --all -- --check`: clean;
+- `pwsh -NoProfile -File deploy/azure-container-apps/ha/s8-scenarios.test.ps1`: 597 checks passed;
+- `cargo test --locked --features server --lib --no-fail-fast`: 4177 passed, 0 failed, 13 ignored;
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean;
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
