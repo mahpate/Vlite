@@ -275,23 +275,42 @@ fn the_volume_is_statvfs_of_the_measured_directory() {
     let before = stat(dir.path());
     let value = probe(dir.path()).unwrap();
     let after = stat(dir.path());
-    assert_eq!(
-        value["volume"]["total_bytes"],
-        before.f_blocks * before.f_frsize
-    );
+    // Totals don't move, so they compare exactly. Free counts move with
+    // every concurrent writer on the volume (tests share /tmp in parallel),
+    // and the probe hashes its binary after its own statvfs, so they only
+    // need to lie in the bracket of the two samples around the probe,
+    // widened by a churn allowance. The synthetic sample below pins which
+    // fields are read (`f_bavail`, not `f_bfree`; `f_favail`, not `f_ffree`).
+    const CHURN_BYTES: u64 = 1 << 30;
+    const CHURN_INODES: u64 = 1 << 16;
+    let total_bytes = before.f_blocks * before.f_frsize;
+    assert_eq!(value["volume"]["total_bytes"], total_bytes);
     assert_eq!(value["volume"]["total_inodes"], before.f_files);
-    for (field, low, high) in [
+    for (field, low, high, churn, total) in [
         (
             "available_bytes",
             before.f_bavail * before.f_frsize,
             after.f_bavail * after.f_frsize,
+            CHURN_BYTES,
+            total_bytes,
         ),
-        ("available_inodes", before.f_favail, after.f_favail),
+        (
+            "available_inodes",
+            before.f_favail,
+            after.f_favail,
+            CHURN_INODES,
+            before.f_files,
+        ),
     ] {
         let actual = value["volume"][field].as_u64().unwrap();
         assert!(
-            (low.min(high)..=low.max(high)).contains(&actual),
-            "{field}: {actual}, {low}..{high}"
+            actual <= total,
+            "{field}: {actual} exceeds the total {total}"
+        );
+        let bracket = low.min(high).saturating_sub(churn)..=low.max(high).saturating_add(churn);
+        assert!(
+            bracket.contains(&actual),
+            "{field}: {actual} outside {low}..{high} widened by {churn}"
         );
     }
     let mut sample = before;
