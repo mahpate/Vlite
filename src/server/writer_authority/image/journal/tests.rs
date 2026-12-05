@@ -950,3 +950,108 @@ fn the_journal_is_owner_only() {
         );
     }
 }
+
+/// `value` as a checksummed record of exactly `size` bytes: `encode`'s form,
+/// with insignificant whitespace after the opening brace. The writer never
+/// pads, and no compact line or summary reaches the byte bounds (J12, J14);
+/// padding is how J18-J20 put a valid record at a bound.
+fn padded(value: &impl Serialize, size: u64) -> Vec<u8> {
+    let compact = serde_json::to_vec(value).unwrap();
+    // The tab, the 64-hex checksum and the newline take 66 bytes.
+    let spaces = size as usize - 66 - compact.len();
+    let mut json = vec![b'{'];
+    json.resize(1 + spaces, b' ');
+    json.extend_from_slice(&compact[1..]);
+    let mut record = json.clone();
+    record.push(b'\t');
+    record.extend_from_slice(sha_hex(&json).as_bytes());
+    record.push(b'\n');
+    assert_eq!(record.len() as u64, size);
+    record
+}
+
+/// J18 (decision 31(b)'s ℓ): a line of up to `MAX_LINE_BYTES`, its newline
+/// included, is read, and a longer one is corrupt. So an unterminated tail is
+/// a torn append only below `MAX_LINE_BYTES`, and corrupt from there.
+#[test]
+fn a_line_is_read_up_to_its_byte_bound_and_refused_above_it() {
+    let (_temp, dir, j) = fixture();
+    j.append(&reserved(1)).unwrap();
+    let first = fs::read(segment(&dir, 1)).unwrap();
+    let torn = j.state();
+    j.append(&settled(1, false)).unwrap();
+    let second = Line {
+        seq: 2,
+        entry: settled(1, false),
+    };
+    for (size, kept, expected) in [
+        (MAX_LINE_BYTES, MAX_LINE_BYTES, Ok(j.state())),
+        (
+            MAX_LINE_BYTES + 1,
+            MAX_LINE_BYTES + 1,
+            Err(Unknown::Invalid("work journal corrupt")),
+        ),
+        (MAX_LINE_BYTES, MAX_LINE_BYTES - 1, Ok(torn)),
+        (
+            MAX_LINE_BYTES + 1,
+            MAX_LINE_BYTES,
+            Err(Unknown::Invalid("work journal corrupt")),
+        ),
+    ] {
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&padded(&second, size)[..kept as usize]);
+        fs::write(segment(&dir, 1), bytes).unwrap();
+        assert_eq!(read(&dir), expected, "{kept} bytes of a {size}-byte line");
+    }
+}
+
+/// J19 (decision 31(b)'s σ): a summary of up to `SUMMARY_MAX_BYTES` is read,
+/// and a longer one is corrupt. The rotation is cut after its summary (J15),
+/// so the summary alone holds the state.
+#[test]
+fn a_summary_is_read_up_to_its_byte_bound_and_refused_above_it() {
+    let (_temp, dir, j) = fixture();
+    j.append(&reserved(1)).unwrap();
+    let state = j.state();
+    let written = Summary {
+        schema: SUMMARY_SCHEMA.into(),
+        number: 2,
+        last_seq: state.last_seq,
+        state: state.clone(),
+    };
+    for (size, expected) in [
+        (SUMMARY_MAX_BYTES, Ok(state)),
+        (
+            SUMMARY_MAX_BYTES + 1,
+            Err(Unknown::Invalid("work journal corrupt")),
+        ),
+    ] {
+        fs::write(summary(&dir, 2), padded(&written, size)).unwrap();
+        assert_eq!(read(&dir), expected, "a {size}-byte summary");
+    }
+}
+
+/// J20 (decision 31(b)'s rotations): a segment of up to `SEGMENT_MAX_BYTES`
+/// is read, and a longer one is corrupt.
+#[test]
+fn a_segment_is_read_up_to_its_byte_bound_and_refused_above_it() {
+    let lines = SEGMENT_MAX_BYTES / MAX_LINE_BYTES;
+    assert_eq!(lines * MAX_LINE_BYTES, SEGMENT_MAX_BYTES);
+    let (_temp, dir, j) = fixture();
+    let mut bytes = Vec::new();
+    for seq in 1..=lines {
+        let entry = if seq % 2 == 1 {
+            reserved(1)
+        } else {
+            settled(1, false)
+        };
+        j.append(&entry).unwrap();
+        bytes.extend_from_slice(&padded(&Line { seq, entry }, MAX_LINE_BYTES));
+    }
+    fs::write(segment(&dir, 1), &bytes).unwrap();
+    assert_eq!(read(&dir), Ok(j.state()));
+    // One more byte, a torn tail of one byte, passes the segment bound.
+    bytes.push(b'{');
+    fs::write(segment(&dir, 1), &bytes).unwrap();
+    assert_eq!(read(&dir), Err(Unknown::Invalid("work journal corrupt")));
+}
