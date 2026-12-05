@@ -1,0 +1,88 @@
+[
+  {
+    "id": "PI00",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'",
+    "why": "Comment-only control (QDW, Image prefix)",
+    "edits": []
+  },
+  {
+    "id": "PI01",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'",
+    "why": "Image takes the manifest's directory unadmitted",
+    "edits": [
+      {
+        "find": "        $folder = Assert-VLiteS8RunFolder $InputRoot ([string]$Inputs.runId) $script:VLiteS8ImageFolderRefusal",
+        "replace": "        $folder = $InputRoot"
+      }
+    ]
+  },
+  {
+    "id": "PI02",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'",
+    "why": "Image admits a private folder of any run ID",
+    "edits": [
+      {
+        "find": "        $folder = Assert-VLiteS8RunFolder $InputRoot ([string]$Inputs.runId) $script:VLiteS8ImageFolderRefusal",
+        "replace": "        $folder = Assert-VLiteS8RunFolder $InputRoot ([IO.Path]::GetFileName($InputRoot)) $script:VLiteS8ImageFolderRefusal"
+      }
+    ]
+  },
+  {
+    "id": "PI03",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'",
+    "why": "Image's ledger not admitted",
+    "edits": [
+      {
+        "find": "        $LedgerPath = Assert-VLiteS8RunFile $folder $LedgerPath ($script:VLiteS8ImageOutputRefusal -f 'ledger')",
+        "replace": "        $null = 0"
+      }
+    ]
+  },
+  {
+    "id": "PI04",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'",
+    "why": "Image's baseline not admitted",
+    "edits": [
+      {
+        "find": "        $BaselinePath = Assert-VLiteS8RunFile $folder $BaselinePath ($script:VLiteS8ImageOutputRefusal -f 'baseline')",
+        "replace": "        $null = 0"
+      }
+    ]
+  },
+  {
+    "id": "PI05",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'",
+    "why": "Image's receipt not admitted",
+    "edits": [
+      {
+        "find": "        $ReceiptPath = Assert-VLiteS8RunFile $folder $ReceiptPath ($script:VLiteS8ImageOutputRefusal -f 'receipt')",
+        "replace": "        $null = 0"
+      }
+    ]
+  },
+  {
+    "id": "PI06",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'",
+    "why": "Image's help not admitted",
+    "edits": [
+      {
+        "find": "        $HelpPath = Assert-VLiteS8RunFile $folder $HelpPath ($script:VLiteS8ImageOutputRefusal -f 'help')",
+        "replace": "        $null = 0"
+      }
+    ]
+  }
+]

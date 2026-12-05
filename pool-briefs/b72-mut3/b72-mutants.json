@@ -1,0 +1,529 @@
+[
+  {
+    "id": "Q00",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $e3Transport -LedgerPath $e3LedgerTwo -BaselinePath $e3Paths.BaselinePath",
+    "why": "Comment-only control (QDW, prefix C4)",
+    "edits": []
+  },
+  {
+    "id": "A00",
+    "file": "deploy/azure-container-apps/ha/s8-arm-transport.ps1",
+    "suite": "deploy/azure-container-apps/ha/s8-arm-transport.test.ps1",
+    "cut": "",
+    "why": "Comment-only control (ARM sender)",
+    "edits": []
+  },
+  {
+    "id": "LG01",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The dirty-checkout refusal removed",
+    "edits": [
+      {
+        "find": "    if ($state.dirty -isnot [bool] -or $state.dirty) { throw",
+        "replace": "    if ($false) { throw"
+      }
+    ]
+  },
+  {
+    "id": "LG02",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "An unverified state (dirty not a boolean) admitted",
+    "edits": [
+      {
+        "find": "if ($state.dirty -isnot [bool] -or $state.dirty)",
+        "replace": "if ($state.dirty)"
+      }
+    ]
+  },
+  {
+    "id": "LG03",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The HEAD-is-the-candidate check removed",
+    "edits": [
+      {
+        "find": "    if (-not [string]::Equals([string]$state.head, $CandidateSha, [StringComparison]::Ordinal)) {",
+        "replace": "    if ($false) {"
+      }
+    ]
+  },
+  {
+    "id": "LG04",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The go read at local time instead of UTC",
+    "edits": [
+      {
+        "find": "-Head $state.head -Mode $Mode -Now ([DateTime]::UtcNow)",
+        "replace": "-Head $state.head -Mode $Mode -Now ([DateTime]::Now)"
+      }
+    ]
+  },
+  {
+    "id": "LG05",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The go read from another repository than the executing checkout",
+    "edits": [
+      {
+        "find": "Test-VLiteS8Go -Repository $script:VLiteS8Repo -Head $state.head",
+        "replace": "Test-VLiteS8Go -Repository $PSScriptRoot -Head $state.head"
+      }
+    ]
+  },
+  {
+    "id": "LG06",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The go read for a fixed mode, not the named one",
+    "edits": [
+      {
+        "find": "-Head $state.head -Mode $Mode -Now",
+        "replace": "-Head $state.head -Mode 'Image' -Now"
+      }
+    ]
+  },
+  {
+    "id": "LG07",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "A refused check kept as passed",
+    "edits": [
+      {
+        "find": "        if (-not $state.passed) {",
+        "replace": "        if (-not $state.passed) { $state.passed = $true"
+      }
+    ]
+  },
+  {
+    "id": "LG08",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "A passed check made again on every request",
+    "edits": [
+      {
+        "find": "            $state.passed = $true",
+        "replace": "            $state.passed = $false"
+      }
+    ]
+  },
+  {
+    "id": "LG09",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "Postflight admitted as a go mode",
+    "edits": [
+      {
+        "find": "$script:VLiteS8LiveGoModes = @('Image', 'Rehearsal')",
+        "replace": "$script:VLiteS8LiveGoModes = @('Image', 'Rehearsal', 'Postflight')"
+      }
+    ]
+  },
+  {
+    "id": "LG10",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The live go's mode compared in any case",
+    "edits": [
+      {
+        "find": "function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) {\r\n    if ([Array]::IndexOf([string[]]$script:VLiteS8LiveGoModes, $Mode) -lt 0)",
+        "replace": "function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) {\r\n    if ($script:VLiteS8LiveGoModes -notcontains $Mode)"
+      }
+    ]
+  },
+  {
+    "id": "LG11",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The kept check never asks the go",
+    "edits": [
+      {
+        "find": "            & $assert $Mode $CandidateSha",
+        "replace": "            $null = $assert"
+      }
+    ]
+  },
+  {
+    "id": "LG12",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The default evidence sender built for a fixed mode",
+    "edits": [
+      {
+        "find": "Evidence = (New-VLiteS8EvidenceSender -GoMode $GoMode -CandidateSha $CandidateSha) }",
+        "replace": "Evidence = (New-VLiteS8EvidenceSender -GoMode 'Rehearsal' -CandidateSha $CandidateSha) }"
+      }
+    ]
+  },
+  {
+    "id": "LG13",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "",
+    "why": "The live run-actor probe asks az without its go",
+    "edits": [
+      {
+        "find": "    & (New-VLiteS8LiveGoCheck $GoMode $CandidateSha)",
+        "replace": "    $null = $GoMode"
+      }
+    ]
+  },
+  {
+    "id": "LG14",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "A sender or runner built for a mode that has no go",
+    "edits": [
+      {
+        "find": "    # refuses at once, when the sender is built.\r\n    if ([Array]::IndexOf([string[]]$script:VLiteS8LiveGoModes, $Mode) -lt 0) { throw \"s8_go_refused: live: no go mode $Mode\" }\r\n",
+        "replace": "    # refuses at once, when the sender is built.\r\n"
+      }
+    ]
+  },
+  {
+    "id": "B01",
+    "file": "deploy/azure-container-apps/ha/s8-build.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The plain runner runs az",
+    "edits": [
+      {
+        "find": "    if (Test-VLiteS8AzFile $File) { throw 's8_go_refused: live: az runs only through phase 1''s go-checked runner (New-VLiteS8ImageRunner)' }\r\n ",
+        "replace": ""
+      }
+    ]
+  },
+  {
+    "id": "B02",
+    "file": "deploy/azure-container-apps/ha/s8-build.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "az recognized only in its exact case",
+    "edits": [
+      {
+        "find": "[IO.Path]::GetFileNameWithoutExtension([string]$File), 'az', [StringComparison]::OrdinalIgnoreCase)",
+        "replace": "[IO.Path]::GetFileNameWithoutExtension([string]$File), 'az', [StringComparison]::Ordinal)"
+      }
+    ]
+  },
+  {
+    "id": "I01",
+    "file": "deploy/azure-container-apps/ha/s8-build.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "The image runner runs az without its go",
+    "edits": [
+      {
+        "find": "        if (& $isAz $File) { & $check }",
+        "replace": "        $null = $isAz"
+      }
+    ]
+  },
+  {
+    "id": "I02",
+    "file": "deploy/azure-container-apps/ha/s8-image.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2Manifest = Copy-FreshManifest $manifest",
+    "why": "Phase 1 without a runner takes the plain runner",
+    "edits": [
+      {
+        "find": "    if ($null -eq $Runner) { $Runner = New-VLiteS8ImageRunner ([string]$plan.image.candidateSha) }",
+        "replace": "    if ($null -eq $Runner) { $Runner = $script:VLiteS8BuildRunner }"
+      }
+    ]
+  },
+  {
+    "id": "GT01",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3LedgerLines = @(foreach ($line in [IO.File]::ReadAllLines($e3LedgerTwo)) { ConvertFrom-VLiteS8Json $line })",
+    "why": "No gate before the quota read",
+    "edits": [
+      {
+        "find": "    Invoke-VLiteS8StepGate $StepGate 'capacity'",
+        "replace": "    $null = 'capacity'"
+      }
+    ]
+  },
+  {
+    "id": "GT02",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3LedgerLines = @(foreach ($line in [IO.File]::ReadAllLines($e3LedgerTwo)) { ConvertFrom-VLiteS8Json $line })",
+    "why": "No gate before drv's probe start",
+    "edits": [
+      {
+        "find": "    Invoke-VLiteS8StepGate $StepGate 'probe'",
+        "replace": "    $null = 'probe'"
+      }
+    ]
+  },
+  {
+    "id": "GT03",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3LedgerLines = @(foreach ($line in [IO.File]::ReadAllLines($e3LedgerTwo)) { ConvertFrom-VLiteS8Json $line })",
+    "why": "No gate before w0's and gw's creates",
+    "edits": [
+      {
+        "find": "        Invoke-VLiteS8StepGate $StepGate $role",
+        "replace": "        $null = $role"
+      }
+    ]
+  },
+  {
+    "id": "GT04",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3LedgerLines = @(foreach ($line in [IO.File]::ReadAllLines($e3LedgerTwo)) { ConvertFrom-VLiteS8Json $line })",
+    "why": "No gate at the seed's start",
+    "edits": [
+      {
+        "find": "    Invoke-VLiteS8StepGate $StepGate 'seed-start'",
+        "replace": "    $null = 'seed-start'"
+      }
+    ]
+  },
+  {
+    "id": "GT05",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3LedgerLines = @(foreach ($line in [IO.File]::ReadAllLines($e3LedgerTwo)) { ConvertFrom-VLiteS8Json $line })",
+    "why": "The seed-start gate before drv's grants' wait",
+    "edits": [
+      {
+        "find": "    Invoke-VLiteS8StepGate $StepGate 'seed'\r\n",
+        "replace": "    Invoke-VLiteS8StepGate $StepGate 'seed'\r\n    Invoke-VLiteS8StepGate $StepGate 'seed-start'\r\n"
+      },
+      {
+        "find": "    Invoke-VLiteS8StepGate $StepGate 'seed-start'\r\n    $Result.seed = ",
+        "replace": "    $Result.seed = "
+      }
+    ]
+  },
+  {
+    "id": "CW01",
+    "file": "deploy/azure-container-apps/ha/s8-rehearsal.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $bad = Copy-Doc $manifest; $bad.Remove('candidateSha')",
+    "why": "Any cleanup refusal, not only export-missing, leads to the export",
+    "edits": [
+      {
+        "find": "            if (-not ([string]$_.Exception.Message).StartsWith($script:VLiteS8CleanupExportMissing, [StringComparison]::Ordinal)) { throw }",
+        "replace": "            if ($false) { throw }"
+      }
+    ]
+  },
+  {
+    "id": "CW02",
+    "file": "deploy/azure-container-apps/ha/s8-rehearsal.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $bad = Copy-Doc $manifest; $bad.Remove('candidateSha')",
+    "why": "processesStopped passed as observed without the operator",
+    "edits": [
+      {
+        "find": "ProcessesStopped = $ProcessesStopped.IsPresent",
+        "replace": "ProcessesStopped = $true"
+      }
+    ]
+  },
+  {
+    "id": "CW03",
+    "file": "deploy/azure-container-apps/ha/s8-rehearsal.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $bad = Copy-Doc $manifest; $bad.Remove('candidateSha')",
+    "why": "handlesClosed passed as observed without the operator",
+    "edits": [
+      {
+        "find": "HandlesClosed = $HandlesClosed.IsPresent",
+        "replace": "HandlesClosed = $true"
+      }
+    ]
+  },
+  {
+    "id": "CW04",
+    "file": "deploy/azure-container-apps/ha/s8-rehearsal.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2FailLines = @(Format-VLiteS8Result $e2FailSettled)",
+    "why": "The operator's -AttestAbsent dropped",
+    "edits": [
+      {
+        "find": "AttestAbsent = $AttestAbsent; ",
+        "replace": "AttestAbsent = @(); "
+      }
+    ]
+  },
+  {
+    "id": "CW05",
+    "file": "deploy/azure-container-apps/ha/s8-rehearsal.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e2FailLines = @(Format-VLiteS8Result $e2FailSettled)",
+    "why": "Cleanup's requests not counted",
+    "edits": [
+      {
+        "find": "Transport = (New-VLiteS8CountingTransport $Transport $counter)",
+        "replace": "Transport = $Transport"
+      }
+    ]
+  },
+  {
+    "id": "CW06",
+    "file": "deploy/azure-container-apps/ha/s8-rehearsal.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $e3Transport -LedgerPath $e3LedgerTwo -BaselinePath $e3Paths.BaselinePath",
+    "why": "No fallback to the newest complete export when the exporter fails",
+    "edits": [
+      {
+        "find": "                $export = Get-VLiteS8RehearsalLatestExport $InputRoot",
+        "replace": "                $export = $null"
+      }
+    ]
+  },
+  {
+    "id": "CW07",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    $e3Post = Invoke-VLiteS8Qualification Postflight $e3Manifest $scratch $local $e3Transport -LedgerPath $e3LedgerTwo -BaselinePath $e3Paths.BaselinePath",
+    "why": "The caller's exporter not passed to cleanup",
+    "edits": [
+      {
+        "find": "-HandlesClosed:$HandlesClosed -Exporter $CleanupExporter)",
+        "replace": "-HandlesClosed:$HandlesClosed)"
+      }
+    ]
+  },
+  {
+    "id": "LW01",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ($script:Calls.Count -eq 0) 'The W1b listing cases touched transport'",
+    "why": "Run never checks the W1b listing",
+    "edits": [
+      {
+        "find": "    if ($Mode -ceq 'Run' -and @($validation.Reasons).Count -eq 0) {",
+        "replace": "    if ($false) {"
+      }
+    ]
+  },
+  {
+    "id": "LW02",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ($script:Calls.Count -eq 0) 'The W1b listing cases touched transport'",
+    "why": "Every mode checks the W1b listing",
+    "edits": [
+      {
+        "find": "    if ($Mode -ceq 'Run' -and @($validation.Reasons).Count -eq 0) {",
+        "replace": "    if (@($validation.Reasons).Count -eq 0) {"
+      }
+    ]
+  },
+  {
+    "id": "LW03",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ($script:Calls.Count -eq 0) 'The W1b listing cases touched transport'",
+    "why": "The listing read in the input folder, not the checkout",
+    "edits": [
+      {
+        "find": "\r\n                -Repository $script:VLiteS8Repo\r\n",
+        "replace": "\r\n                -Repository $InputRoot\r\n"
+      }
+    ]
+  },
+  {
+    "id": "LW04",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "suite": "deploy/azure-container-apps/ha/qualify-disposable-writer.test.ps1",
+    "cut": "    Assert ($script:Calls.Count -eq 0) 'The W1b listing cases touched transport'",
+    "why": "The listing's refusal dropped",
+    "edits": [
+      {
+        "find": "                -Repository $script:VLiteS8Repo\r\n        } catch { $reasons += $_.Exception.Message }",
+        "replace": "                -Repository $script:VLiteS8Repo\r\n        } catch { }"
+      }
+    ]
+  },
+  {
+    "id": "A01",
+    "file": "deploy/azure-container-apps/ha/s8-arm-transport.ps1",
+    "suite": "deploy/azure-container-apps/ha/s8-arm-transport.test.ps1",
+    "cut": "",
+    "why": "The sender sends without its gate",
+    "edits": [
+      {
+        "find": "        & $limits.Gate $Method",
+        "replace": "        $null = $Method"
+      }
+    ]
+  },
+  {
+    "id": "A02",
+    "file": "deploy/azure-container-apps/ha/s8-arm-transport.ps1",
+    "suite": "deploy/azure-container-apps/ha/s8-arm-transport.test.ps1",
+    "cut": "",
+    "why": "A read-and-delete sender sends any method",
+    "edits": [
+      {
+        "find": "            if (-not ([string]::Equals($Method, 'GET', [StringComparison]::Ordinal) -or [string]::Equals($Method, 'DELETE', [StringComparison]::Ordinal))) {",
+        "replace": "            if ($false) {"
+      }
+    ]
+  },
+  {
+    "id": "A03",
+    "file": "deploy/azure-container-apps/ha/s8-arm-transport.ps1",
+    "suite": "deploy/azure-container-apps/ha/s8-arm-transport.test.ps1",
+    "cut": "",
+    "why": "A sender built with both uses, or neither",
+    "edits": [
+      {
+        "find": "    if ([string]::IsNullOrEmpty($GoMode) -eq (-not $ReadDelete)) { throw",
+        "replace": "    if ($false) { throw"
+      }
+    ]
+  },
+  {
+    "id": "A04",
+    "file": "deploy/azure-container-apps/ha/s8-arm-transport.ps1",
+    "suite": "deploy/azure-container-apps/ha/s8-arm-transport.test.ps1",
+    "cut": "",
+    "why": "A go-mode sender's gate never checks the go",
+    "edits": [
+      {
+        "find": "        $gate = { param([string]$Method) & $check }.GetNewClosure()",
+        "replace": "        $gate = { param([string]$Method) }.GetNewClosure()"
+      }
+    ]
+  },
+  {
+    "id": "A05",
+    "file": "deploy/azure-container-apps/ha/s8-arm-transport.ps1",
+    "suite": "deploy/azure-container-apps/ha/s8-arm-transport.test.ps1",
+    "cut": "",
+    "why": "A read-and-delete sender admits GET in any case",
+    "edits": [
+      {
+        "find": "[string]::Equals($Method, 'GET', [StringComparison]::Ordinal) -or",
+        "replace": "[string]::Equals($Method, 'GET', [StringComparison]::OrdinalIgnoreCase) -or"
+      }
+    ]
+  }
+]
