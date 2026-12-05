@@ -528,3 +528,47 @@ S2 ported the wiring onto the CI line (`113451db`, on N5's `fa2dd8b9`) and, unde
 - the ACR run and its marker
 - the allotment table
 - `statvfs` on an `EmptyDir`
+
+## The writer's secret-projection witness (`55aeefd2`)
+
+**The defect.** S7a found it on 2026-12-05 and the coordinator verified it. `templates.ps1` projects `writer-image-capacity.json` for every disposable-v1 writer (readiness section 8), but `secret_projection.rs`'s `role_files("writer")` planned only five files. With the witness env set, every such writer's `/ready` answered 503 `secret_projection_incomplete`, "unplanned: [writer-image-capacity.json]". So no disposable-v1 writer from `templates.ps1` or `deploy.ps1`, and no S8 w0, could become ready.
+
+**The fix** (`55aeefd2`, on batch 70's `52b2e703`; batch 71):
+
+- `role_files(role, capacity)` adds the writer's capacity set: its five files and `writer-image-capacity.json`, in byte order.
+- `SecretProjection::plan_writer_image_capacity(capacity_file)` plans the file, and so requires it, exactly when the writer starts with `--writer-image-capacity-file` (disposable-v1). Without the flag the plan is unchanged, so a mounted capacity file stays unplanned. A gateway or reader binding refuses.
+- `vlite-server.rs` applies it right after the profile checks, so refusal precedence and the env contract are unchanged.
+- A drift guard in `disposable-writer-template.test.ps1` parses `role_files` as written. It renders the gateway, the legacy writer, the disposable-v1 writer and the reader through `templates.ps1`, and requires each projected set to equal its `role_files` set, in byte order. It also requires `secret-materialization.ps1`'s legacy sets to match.
+
+**Evidence** (toolchain 1.100.0; pwsh 7.6.10):
+
+- **Red,** against a no-op stub that keeps the old plan: the two new tests in `secret_projection.rs` fail with "unplanned: [writer-image-capacity.json]". One of them fails at `/ready`, which answers 503 where 200 is expected. The guard, against batch 70's `role_files`, fails with "templates.ps1 projects the writer+capacity files [...], but secret_projection.rs role_files plans []".
+- **Green:**
+  - fmt, and clippy with all targets and features and `-D warnings`;
+  - the lib with `server` (4340 passed, 17 ignored) and with `server,ha-fault-barriers` (4407, 17);
+  - `server_cli` (35) and `server_writer_authority_cli` (8);
+  - the template suite, with 175 refusals as at base. It runs on pwsh only (`#Requires -Version 7.2`);
+  - W1a is unchanged: `s8-producer-policy.test.ps1` passes 271 checks on both shells.
+  - On batch 71's merged tree (`c75756db`), the coordinator reran clippy with all features, the template suite and the secret-projection tests: all green.
+- **Mutants:** single edits in a detached worktree of `55aeefd2`. Each runs against the lib's `secret_projection` tests and the template suite; the call-site mutants also run against both CLI suites.
+
+| ID | Mutant | Result | Killed by |
+|---|---|---|---|
+| RW0 | Comment-only control in `secret_projection.rs` | Survives (control) | - |
+| RW1 | The conditional negated | Killed | Both new Rust tests |
+| RW2 | Always plans the file | Killed | Both new Rust tests |
+| RW3 | Never plans it (the defect) | Killed | Both new Rust tests |
+| RW4 | Plans it for any role | Killed | `only_a_writer_plans_its_capacity_profile_and_the_digest_binds_it` |
+| RW5 | The capacity set drops the file | Killed | Both new Rust tests; the guard |
+| RW6 | The capacity set out of byte order | Killed | `only_a_writer_…`; the guard's byte-order check |
+| RW7 | Every binding plans the capacity set | Killed | 6 of the 7 `secret_projection` tests |
+| GW2 | The gateway set drops `signing-key` | Killed | 3 existing Rust tests; the guard |
+| GW3 | The reader set renames `reader.json` | Killed | The guard only |
+| GW4 | `secret-materialization.ps1`'s writer set drifts | Killed | The guard only |
+| GW0 | Comment-only control in `templates.ps1` | Survives (control) | - |
+| BW1 | The call site never plans the file | Survives | - (residual below) |
+| BW2 | The call site always plans it | Survives | - (residual below) |
+
+All ten mutants of the conditional, the sets and the guard's sources are killed, and both controls survive.
+
+**Residual: the call site.** `vlite-server.rs`'s call, `plan_writer_image_capacity(writer_image_capacity_file.is_some())`, has no unit seam: the binary has no unit tests, and the witness mount is fixed at `/run/vlite`. So BW1 and BW2 survive every local suite. Their end-to-end check is S8 w0's `/ready` with the witness env set.
