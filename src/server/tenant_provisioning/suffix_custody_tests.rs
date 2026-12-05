@@ -680,3 +680,7 @@ fn store_faults_on_every_live_read_never_authorize() {
         "{failed_reads} authority reads"
     );
 }
+
+/// DD-009 E7 item 9 phase 2: the K+V pair through lane I's custody (KV-G1).
+#[path = "suffix_custody_kv_tests.rs"]
+mod kv_custody;
