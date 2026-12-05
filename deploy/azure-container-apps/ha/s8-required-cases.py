@@ -7,7 +7,8 @@ the job's raw log, inside the target's section: `::group::lib (<n> named tests)`
 otherwise, closed by `::endgroup::`. Three modes:
 
 - `--kind <prerequisite kind> --summary <file>` runs the kind's cases with libtest, never Nextest: one cargo
-  invocation per target (`--lib` for lib, `--test <target>` otherwise, each with `-- --exact`) inside its section.
+  invocation per target (`--lib` for lib, `--test <target>` otherwise, each with `--color never` and `-- --exact`)
+  inside its section.
   A target passes only if cargo exits 0, its `test result:` line counts exactly the required cases as passed with
   none failed or ignored, its `test ... ok` lines are exactly the required cases, and one executable ran. A path
   that matches nothing runs nothing, so a renamed or moved case fails here rather than passing unseen.
@@ -24,6 +25,11 @@ before it runs the case, and a test that writes to stderr meanwhile lands inside
 log has 5 of S7's 117 required cases corrupted so. So stdout is echoed as it arrives, inside the section, and
 stderr follows the section in a group of its own with workflow commands stopped, so it can neither split a line
 nor open, close or forge a section.
+
+Cargo's stderr must be uncoloured: the executable is read from cargo's plain `Running` line alone. The toolchain
+action exports CARGO_TERM_COLOR=always when it is unset, and batch 57's run (47454456182) found no executable in
+`<ESC>[1m<ESC>[92m     Running<ESC>[0m unittests src/lib.rs (...)`. So this runner passes `--color never` to cargo,
+as ci.yml's ha-azurite cargo runs do; a coloured line still names no executable, and the target fails.
 
 The run and S7 modes print each target's tested executable SHA-256 and write a machine-readable summary, which the
 workflow retains on success. Standard library only.
@@ -116,7 +122,7 @@ def s7_cases(policy_bytes):
 
 def command(target, cases):
     selector = ["--lib"] if target == "lib" else ["--test", target]
-    return ["cargo", "test", "--locked", "--features", "server", *selector, "--", "--exact", *cases]
+    return ["cargo", "test", "--locked", "--color", "never", "--features", "server", *selector, "--", "--exact", *cases]
 
 
 def label(target, cases):

@@ -22,6 +22,11 @@ LIB = ["server::m::tests::b_case", "server::m::tests::a_case"]
 CLI = ["cli_case"]
 LIB_EXE = "target/debug/deps/x-1"
 CLI_EXE = "target/debug/deps/cli_target-2"
+# Batch 57's ha-s3-b2 log (run 47454456182): cargo 1.100's build-dir layout, and its `Running` line, coloured
+# because the toolchain action exports CARGO_TERM_COLOR=always.
+BUILD_EXE = "target/debug/build/vlite/1557b68eb92f3716/out/vlite-1557b68eb92f3716"
+BUILD_RUNNING = f"     Running unittests src/lib.rs ({BUILD_EXE})\n"
+COLOURED = f"\x1b[1m\x1b[92m     Running\x1b[0m unittests src/lib.rs ({BUILD_EXE})\n"
 
 
 def policy(capabilities=None, **override):
@@ -135,10 +140,12 @@ class RequiredCases(unittest.TestCase):
     def test_runs_exactly_the_policy_cases_per_target_inside_the_w2_sections(self):
         code, printed, commands, summary, hashed = self.run_main(policy(), self.happy())
         self.assertEqual(code, 0, printed)
-        # Ordinal: cli_target before lib, and each target's cases sorted.
+        # Ordinal: cli_target before lib, and each target's cases sorted. Cargo's stderr uncoloured, whatever
+        # CARGO_TERM_COLOR says.
         self.assertEqual(commands, [
-            ["cargo", "test", "--locked", "--features", "server", "--test", "cli_target", "--", "--exact", "cli_case"],
-            ["cargo", "test", "--locked", "--features", "server", "--lib", "--", "--exact",
+            ["cargo", "test", "--locked", "--color", "never", "--features", "server", "--test", "cli_target", "--",
+             "--exact", "cli_case"],
+            ["cargo", "test", "--locked", "--color", "never", "--features", "server", "--lib", "--", "--exact",
              "server::m::tests::a_case", "server::m::tests::b_case"]])
         self.assertIn("::group::cli_target\n", printed)
         self.assertIn("::group::lib (2 named tests)\n", printed)
@@ -209,6 +216,44 @@ class RequiredCases(unittest.TestCase):
                       printed)
         self.assertEqual(summary["result"], "fail")
         self.assertEqual(summary["targets"][1]["tested_executables"], [])
+
+    def test_a_coloured_running_line_names_no_executable_in_any_mode(self):
+        # The runner and ha-azurite pass --color never; a coloured line, as batch 57's CI printed, never counts.
+        lines, errors = output(sorted(LIB))
+        answers = self.happy()
+        answers["lib"] = (0, lines, errors[:1] + [COLOURED])
+        code, printed, _, summary, hashed = self.run_main(policy(), answers)
+        self.assertEqual(code, 1, printed)
+        self.assertIn("::error title=Required cases failed::lib (2 named tests): 0 test executables ran, not one\n",
+                      printed)
+        self.assertEqual([t["result"] for t in summary["targets"]], ["pass", "fail"])
+        self.assertEqual(hashed, [os.path.normpath(CLI_EXE)])
+        args = ("--tested-executable", "lib", "--log", "{root}/logs/lib.stderr")
+        code, printed, _, _, hashed = self.run_main(policy(), {}, args=args, logs={"lib.stderr": [COLOURED]})
+        self.assertEqual((code, printed, hashed),
+                         (1, "::error title=Tested executable unknown::lib: 0 test executables ran, not one\n", []))
+        logs = s7_logs()
+        logs["lib.stderr"] = [COLOURED]
+        code, printed, _, summary, _ = self.run_main(with_s7(), {}, args=S7_ARGS, logs=logs)
+        self.assertEqual(code, 1, printed)
+        self.assertIn("::error title=Required cases failed::lib (1 named tests): 0 test executables ran, not one\n",
+                      printed)
+        self.assertEqual([t["result"] for t in summary["targets"]], ["pass", "fail"])
+
+    def test_a_build_dir_executable_is_hashed_under_the_root(self):
+        # Cargo names the executable relative to its working directory, the root, in its new build-dir layout too.
+        lines, errors = output(sorted(LIB))
+        answers = self.happy()
+        answers["lib"] = (0, lines, errors[:1] + [BUILD_RUNNING])
+        code, printed, _, summary, hashed = self.run_main(policy(), answers)
+        self.assertEqual(code, 0, printed)
+        self.assertEqual(hashed, [os.path.normpath(CLI_EXE), os.path.normpath(BUILD_EXE)])
+        self.assertIn(f"tested-executable lib sha256={name(BUILD_EXE)}\n", printed)
+        self.assertEqual(summary["targets"][1]["tested_executables"], [name(BUILD_EXE)])
+        args = ("--tested-executable", "lib", "--log", "{root}/logs/lib.stderr")
+        code, printed, _, _, hashed = self.run_main(policy(), {}, args=args, logs={"lib.stderr": [BUILD_RUNNING]})
+        self.assertEqual((code, printed, hashed),
+                         (0, f"tested-executable lib sha256={name(BUILD_EXE)}\n", [os.path.normpath(BUILD_EXE)]))
 
     def test_the_policy_must_name_real_cases_once(self):
         valid = encoded()
