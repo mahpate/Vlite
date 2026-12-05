@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ15",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "generation: Q1's binary taken from the line itself, not phase 1's receipt",
+    "edits": [
+      {
+        "find": "$measurement = Read-VLiteS8Measurement $Line $receipt.binary_sha256 $platform",
+        "replace": "$measurement = Read-VLiteS8Measurement $Line ([string](ConvertFrom-VLiteS8CapacityJson $Line).platform.binary_sha256) $platform"
+      }
+    ]
+  }
+]

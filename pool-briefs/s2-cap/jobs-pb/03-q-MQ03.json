@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ03",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "ledger: drv's own job may not record an execution",
+    "edits": [
+      {
+        "find": "[string]::Equals($Record.resourceId, (Get-VLiteS8RunIds $Record.runId).job, [StringComparison]::Ordinal))) {",
+        "replace": "$false)) {"
+      }
+    ]
+  }
+]

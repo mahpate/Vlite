@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ01",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "gate: drv's own job starts after an app exists (F2d ruling 3)",
+    "edits": [
+      {
+        "find": "if ([string]::Equals($Request.action, 'StartJob', [StringComparison]::Ordinal) -and $probeJob -and @($Request.ledger | Where-Object {",
+        "replace": "if ([string]::Equals($Request.action, 'StartJob', [StringComparison]::Ordinal) -and $false -and @($Request.ledger | Where-Object {"
+      }
+    ]
+  }
+]

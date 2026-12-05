@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR10",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: an absent snapshot interval not the product's default",
+    "edits": [
+      {
+        "find": "if ($policy.Contains('interval_secs')) { $snapshotInterval = $policy.interval_secs }",
+        "replace": "$snapshotInterval = $policy.interval_secs"
+      }
+    ]
+  }
+]

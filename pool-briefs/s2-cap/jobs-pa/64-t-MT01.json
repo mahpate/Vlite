@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MT01",
+    "file": "deploy/azure-container-apps/ha/templates.ps1",
+    "why": "the disposable writer without its capacity secret",
+    "edits": [
+      {
+        "find": "$files['writer-image-capacity'] = 'writer-image-capacity.json'",
+        "replace": "$null = $files.Count"
+      }
+    ]
+  }
+]

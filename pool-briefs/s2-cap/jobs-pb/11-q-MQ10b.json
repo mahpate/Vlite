@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ10b",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "rows: a w0 row without its capacity map skipped, not the pinned blocker",
+    "edits": [
+      {
+        "find": "if ($capacity -isnot [Collections.IDictionary]) { throw $script:VLiteS8CapacityRowsUndeclared }",
+        "replace": "if ($capacity -isnot [Collections.IDictionary]) { continue }"
+      }
+    ]
+  }
+]

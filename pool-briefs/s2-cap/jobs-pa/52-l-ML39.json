@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML39",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "an empty Log counted as the line",
+    "edits": [
+      {
+        "find": "if ($text.Length -eq 0) { continue }",
+        "replace": ""
+      }
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML41",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "an overlong line admitted",
+    "edits": [
+      {
+        "find": "$text.Length -gt $script:VLiteS8LogMaxLine -or ",
+        "replace": ""
+      }
+    ]
+  }
+]

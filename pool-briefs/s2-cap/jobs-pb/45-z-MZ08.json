@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ08",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "invariant: a negative term admitted",
+    "edits": [
+      {
+        "find": "$capacity[$_] -lt 0 })",
+        "replace": "$capacity[$_] -lt -1 })"
+      }
+    ]
+  }
+]

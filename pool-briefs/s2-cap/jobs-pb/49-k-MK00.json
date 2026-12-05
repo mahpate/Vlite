@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MK00",
+    "file": "deploy/azure-container-apps/ha/s8-capacity.ps1",
+    "why": "control: a comment line only",
+    "edits": [
+      {
+        "find": "if ($peak -gt ([decimal]$allotment) -or $peak -gt ([decimal]$Measurement.volume.available_bytes)) {",
+        "replace": "# A comment-only control: nothing reads this line.\r\n    if ($peak -gt ([decimal]$allotment) -or $peak -gt ([decimal]$Measurement.volume.available_bytes)) {"
+      }
+    ]
+  }
+]

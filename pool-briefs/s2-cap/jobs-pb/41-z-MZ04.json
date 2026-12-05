@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ04",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "terms: snapshots and checkpoints swapped",
+    "edits": [
+      {
+        "find": "$script:VLiteS8CapacityRowTerms = @('retainedSpools', 'snapshots', 'checkpoints', 'failedAppends')",
+        "replace": "$script:VLiteS8CapacityRowTerms = @('retainedSpools', 'checkpoints', 'snapshots', 'failedAppends')"
+      }
+    ]
+  }
+]

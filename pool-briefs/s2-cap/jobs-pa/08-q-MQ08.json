@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ08",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "generation: the writer rows' budget skipped",
+    "edits": [
+      {
+        "find": "$budget = Measure-VLiteS8CapacityBudget $record @($writerRows | Where-Object { $null -ne $_ })",
+        "replace": "$budget = @{ BindingRow = 'unmeasured' }"
+      }
+    ]
+  }
+]

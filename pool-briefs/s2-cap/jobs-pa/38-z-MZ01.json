@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ01",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "constants: a 7 h window",
+    "edits": [
+      {
+        "find": "$script:VLiteS8CapacityActiveSeconds = 28800",
+        "replace": "$script:VLiteS8CapacityActiveSeconds = 25200"
+      }
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR14",
+    "file": "deploy/azure-container-apps/ha/s8-secrets.ps1",
+    "why": "maxima: the snapshot maximum one beyond the product's",
+    "edits": [
+      {
+        "find": "$script:VLiteS8PolicySnapshotMaximum = 604800",
+        "replace": "$script:VLiteS8PolicySnapshotMaximum = 604801"
+      }
+    ]
+  }
+]

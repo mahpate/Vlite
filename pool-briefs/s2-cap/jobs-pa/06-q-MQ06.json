@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ06",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "probe: no Dispatched flush before the POST",
+    "edits": [
+      {
+        "find": "Update-VLiteS8LedgerOperation $intent @{ executionStatus = 'Dispatched' } $Persist",
+        "replace": "$null = $Persist"
+      }
+    ]
+  }
+]

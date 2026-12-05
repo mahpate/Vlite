@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML48",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "a marker-like filter on the query",
+    "edits": [
+      {
+        "find": "Get-VLiteS8LogExecutionQuery $JobName $ExecutionName '')",
+        "replace": "Get-VLiteS8LogExecutionQuery $JobName $ExecutionName \" | where Log startswith_cs '{'\")"
+      }
+    ]
+  }
+]

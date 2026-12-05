@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR05",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: the window's equality refused",
+    "edits": [
+      {
+        "find": "if ([double]$Inputs.limits.activeSeconds -gt $script:VLiteS8CapacityActiveSeconds) {",
+        "replace": "if ([double]$Inputs.limits.activeSeconds -ge $script:VLiteS8CapacityActiveSeconds) {"
+      }
+    ]
+  }
+]

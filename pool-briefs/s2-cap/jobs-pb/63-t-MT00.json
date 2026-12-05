@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MT00",
+    "file": "deploy/azure-container-apps/ha/templates.ps1",
+    "why": "control: a comment line only",
+    "edits": [
+      {
+        "find": "$files['writer-image-capacity'] = 'writer-image-capacity.json'",
+        "replace": "# A comment-only control: nothing reads this line.\r\n                $files['writer-image-capacity'] = 'writer-image-capacity.json'"
+      }
+    ]
+  }
+]

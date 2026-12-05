@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML40",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "a second non-empty line admitted",
+    "edits": [
+      {
+        "find": "if ($null -ne $one) { throw 's8_log_refused: line-count' }",
+        "replace": ""
+      }
+    ]
+  }
+]

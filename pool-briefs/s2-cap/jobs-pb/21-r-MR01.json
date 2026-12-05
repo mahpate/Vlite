@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MR01",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "validation: the record's budget over the w0 rows skipped",
+    "edits": [
+      {
+        "find": "try { $capacityBudget = Measure-VLiteS8CapacityBudget $capacityRecord @($writerRows | Where-Object { $null -ne $_ }) }",
+        "replace": "try { $capacityBudget = @{ BindingRow = 'unmeasured' } }"
+      }
+    ]
+  }
+]

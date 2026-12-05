@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MS01",
+    "file": "deploy/azure-container-apps/ha/s8-secrets.ps1",
+    "why": "secrets: w0 created without a generated capacity file",
+    "edits": [
+      {
+        "find": "if ($text -isnot [string] -or $text.Length -eq 0) { throw $script:VLiteS8CapacityFileMissing }",
+        "replace": "if ($false) { throw $script:VLiteS8CapacityFileMissing }"
+      }
+    ]
+  }
+]

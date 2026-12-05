@@ -1,0 +1,13 @@
+[
+  {
+    "id": "ML44",
+    "file": "deploy/azure-container-apps/ha/s8-log-channel.ps1",
+    "why": "a late body ending the read",
+    "edits": [
+      {
+        "find": "if ($noAnswer) { continue }",
+        "replace": "if ($noAnswer) { break }"
+      }
+    ]
+  }
+]

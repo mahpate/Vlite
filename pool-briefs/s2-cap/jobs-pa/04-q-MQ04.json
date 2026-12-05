@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ04",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "order: w0, gw, drv (F2d ruling 3)",
+    "edits": [
+      {
+        "find": "$script:VLiteS8AppOrder = @('drv', 'w0', 'gw')",
+        "replace": "$script:VLiteS8AppOrder = @('w0', 'gw', 'drv')"
+      }
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ12",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "admission: w0's capacity flag unchecked",
+    "edits": [
+      {
+        "find": "if ($capacityFlags -ne 1 -or -not (Test-VLiteS8ArgPair $arguments '--writer-image-capacity-file' $script:VLiteS8CapacityFilePath)) {",
+        "replace": "if ($false) {"
+      }
+    ]
+  }
+]

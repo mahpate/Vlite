@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ07",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "invariant: a row without w0 may declare terms",
+    "edits": [
+      {
+        "find": "throw \"$label runs no live w0 step, so it declares no capacity terms (section 8)\"",
+        "replace": "$null = $label"
+      }
+    ]
+  }
+]

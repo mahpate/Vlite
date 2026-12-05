@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MT02",
+    "file": "deploy/azure-container-apps/ha/templates.ps1",
+    "why": "the capacity file's 16384-byte bound loosened by one",
+    "edits": [
+      {
+        "find": "[Text.Encoding]::UTF8.GetByteCount($Secrets[\"writer-image-capacity-g$generation\"]) -gt 16384",
+        "replace": "[Text.Encoding]::UTF8.GetByteCount($Secrets[\"writer-image-capacity-g$generation\"]) -gt 16385"
+      }
+    ]
+  }
+]

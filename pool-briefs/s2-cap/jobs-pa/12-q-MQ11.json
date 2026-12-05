@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MQ11",
+    "file": "deploy/azure-container-apps/ha/qualify-disposable-writer.ps1",
+    "why": "admission: drv's resources unchecked (F2d ruling 1)",
+    "edits": [
+      {
+        "find": "if (-not [string]::Equals((ConvertTo-VLiteS8Canonical @($Body.properties.template.containers)[0].resources),",
+        "replace": "if ($false -and [string]::Equals((ConvertTo-VLiteS8Canonical @($Body.properties.template.containers)[0].resources),"
+      }
+    ]
+  }
+]

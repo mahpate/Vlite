@@ -1,0 +1,13 @@
+[
+  {
+    "id": "MZ06",
+    "file": "deploy/azure-container-apps/ha/s8-scenarios.ps1",
+    "why": "rows: S8-01 one checkpoint short",
+    "edits": [
+      {
+        "find": "-Faults $allFaults -Capacity (New-VLiteS8ScenarioCapacity 1 9 96 0)",
+        "replace": "-Faults $allFaults -Capacity (New-VLiteS8ScenarioCapacity 1 9 95 0)"
+      }
+    ]
+  }
+]
