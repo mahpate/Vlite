@@ -1122,7 +1122,7 @@ All 13 guard mutants and the 3 reds are killed in their final round.
 | `verify_s7` | immutable S7 CI provenance |
 | `verify_wp_b1` | WP-B1's verification of the candidate's seed-origin chain |
 
-So G's `verify` over an invocation never reaches `authorize`. It refuses at `acceptance_provenance` (`qualification.rs:680`), the first reader it calls that has no authentic input; it calls `authorize` only later, in `check_candidate`. A staged run with no published acceptance refuses earlier, at the acceptance read-back (section 13). Authorize-first is `publish_acceptance`'s order, not `verify`'s. (Corrected by the slices 3-4 review's finding 3: this sentence first said `verify` refused at its first `authorize` call.) No invocation qualifies a suffix, and a staged `work` run (section 11) still refuses before any claim.
+Until P5's readers landed (batch 67), G's `verify` over an invocation never reached `authorize`. It refused at `acceptance_provenance` (`qualification.rs:680`), the first reader it called that had no authentic input; it calls `authorize` only later, in `check_candidate`. Since batch 67, `acceptance_provenance` is P4's real check, so `verify` reaches `authorize`, which refuses every candidate while W1b is a draft (section 17). A staged run with no published acceptance refuses earlier, at the acceptance read-back (section 13). Authorize-first is `publish_acceptance`'s order, not `verify`'s. (Corrected by the slices 3-4 review's finding 3: this sentence first said `verify` refused at its first `authorize` call.) No invocation qualifies a suffix, and a staged `work` run (section 11) still refuses before any claim.
 
 **Tests** (in `server::tenant_provisioning::trusted_invocation::tests`; selector `cargo test --locked --features server --lib -- server::tenant_provisioning::trusted_invocation::tests`, 16 tests, 4 of them new). They run over the `Live` fixture's in-memory pairs, through the trait:
 - `item8_g_reads_the_invocations_clock_binding_and_operations_pair`: the clock is the invocation's (`NOW`), the binding is the live binding, and the operations reader is `ops`'s own store (pointer identity) with the binding's operations root, `{OPERATIONS}/`.
@@ -1740,7 +1740,7 @@ Lane I's unit tests for L1, L4 and L5:
 | D3-M6 | K's adapter is built without B's no-readers authorizer | the same nine but the rerun test |
 | D3-M7 | K's replay doesn't record the startup E5 bound, so V never builds | the end-to-end, takeover, unknown-publication, R-CR82-1 and L5 tests |
 | D3-M8 | V classifies the successor's own membership, not E's | the end-to-end, takeover, unknown-publication, R-CR82-1 and L5 tests |
-| D3-M9 | K's enrollment check is given no lifecycle record, not T's | survives (see below) |
+| D3-M9 | K's enrollment check is given no lifecycle record, not T's | survived D3; FU-D3-1's `d3_k_binds_only_a_successor_enrolled_at_ts_record` kills it (section 17) |
 | D3-M10 | The enrollment mapping keeps every refusal `Changed` | the enrollment mapping test |
 
 The tests are named by their middle words: the context test is `trusted_invocation::tests::item8_the_production_run_needs_the_startup_context_its_identity_binds`, the enrollment mapping test `suffix::production::tests::item8_enrollment_refusals_are_pending_in_their_own_category`, the B mapping test `trusted_invocation::tests::item8_b_refusals_are_pending_in_their_own_category`, and the rest are section 16's D3 tests above.
@@ -1748,7 +1748,7 @@ The tests are named by their middle words: the context test is `trusted_invocati
 **What survives, and why.**
 - **D3-L3, D3-L3b and D3-L3d** are unreachable. K binds before it resumes, and K's binding plans through B's roster, whose `live_transfer` refuses a cancelled grant at its claim-time check even without its live-slot check. So no run under a cancelled grant reaches `resume`. D3-L3e shows that the cancel tests catch the loss of all three.
 - **D3-M3** is masked. A plan whose route is not K3's planned route never reaches the plan digest: E5's `route_plan` compares the plan with the route it was given, and R's `validate` and `target` compare that route with the frozen one. The check stays, as defense in depth for a caller other than E5.
-- **D3-M9 is a coverage gap, not an equivalent.** K's own tests pin the check that `Expect.lifecycle` turns on: `enrollment.rs`, cases `lifecycle`, `lifecycle-epoch` and `lifecycle-base`. D3-M9 removes only lane I's passing of T's record. In S2's world, the successor's attempt is T's record's by construction, so no D3 test can tell. Killing it needs an enrolled successor whose attempt's revision, epoch or base differs from T's record. That is a follow-up for S2's world (**FU-D3-1**).
+- **D3-M9 is a coverage gap, not an equivalent.** K's own tests pin the check that `Expect.lifecycle` turns on: `enrollment.rs`, cases `lifecycle`, `lifecycle-epoch` and `lifecycle-base`. D3-M9 removes only lane I's passing of T's record. In S2's world, the successor's attempt is T's record's by construction, so no D3 test can tell. Killing it needs an enrolled successor whose attempt's revision, epoch or base differs from T's record. That is a follow-up for S2's world (**FU-D3-1**), and section 17's FU-D3-1 test now kills it over S2's `World::rewritten()`.
 
 **D3 validation**, of `b74e4a95` (HA `4e15010a` plus D3), with this record:
 - `cargo fmt --all -- --check`: clean;
@@ -1815,17 +1815,17 @@ The evidence test is `p5_g_reads_evidence_within_the_callers_bound`, and the cal
 
 `TrustedInvocation::for_test` is also test-visible crate-wide.
 
-**s2-c in mode (b).** P4's doc leaves `s2-c`'s live member fact to P5 (decision 41 section 1.6). It is S2's: `live_s2::s2c_live_fact(inv)`, P2's `s2c_live_fact(&successor, &binding.binary_sha256)`. Lane I composes it into `verify_prerequisite` for `PrerequisiteKind::S2C` when S2's and S3's readers land. That integration is red-first: an `s2-c` prerequisite whose W2 passes still refuses when S2's live fact refuses in mode (b).
+**s2-c in mode (b).** P4's doc leaves `s2-c`'s live member fact to P5 (decision 41 section 1.6). It is S2's: `live_s2::s2c_live_fact(inv)`, P2's `s2c_live_fact(&successor, &binding.binary_sha256)`. Lane I composes it into `verify_prerequisite` for `PrerequisiteKind::S2C`, before P4's check ("`s2-c`'s live member fact", below).
 
 **What each owner reads** (all `pub(in crate::server)`, or private to `trusted_invocation` and so visible to its children):
 - `invocation.binding()`, `sets()`, `archive_target_bytes()`, `authority()`, `evidence()` (each pair's `store` and `scope.prefix`), `now_unix_ms()`, `call_point()`, `retained_capacity()`;
 - `invocation.read_evidence(artifact, max)`, and `LiveBindings::artifact` (G's 1 MiB);
 - `super::acceptor_policy()`.
 
-**Lane I's remaining P5 parts.**
-- W6 request mode for `transfer`, `work`, `transfer-stage` and the staged `work` (`--suffix-request`). `drv_request::STEPS` already lists `suffix`.
-- `s2-c`'s live fact: S2's `s2c_live_fact`, composed into `verify_prerequisite`.
-- FU-D3-1's test: D3-M9 over S2's `World::rewritten()`, through K's `Replay::connect`.
+**Lane I's P5 parts after the readers**, each below:
+- W6's request mode for every drv step: `transfer`, `transfer-stage` and `work --request` (W6a), and `work --suffix-request` (W6b);
+- `s2-c`'s live fact, S2's `s2c_live_fact`, composed into `verify_prerequisite`;
+- FU-D3-1's test, which kills D3-M9 over S2's `World::rewritten()` through K's replay port.
 
 **P5 skeleton validation**, of `e17acbc9`: D3's `b74e4a95` plus the skeleton, the same code as this branch's `89654bd1`, which differs from it only in the record:
 - `cargo fmt --all -- --check`: clean;
@@ -1962,3 +1962,196 @@ Validation of the arm, on S2's `e5afb5f9`:
 - `cargo test --locked --features server --lib --no-fail-fast`: 4333 passed, 0 failed, 17 ignored. The first run exited 101 with no test summary, and its filtered log kept no error line. The re-run of the same tree passed, and `validate.ps1` now keeps `error` lines.
 - `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
 - `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed. Before the two codes were listed, it failed on them.
+
+**W6a: `transfer`, `transfer-stage` and `work --request <n>`** (lane I; decision 41 W6, and sections A to E of the section 1.8 addendum). In a drv job, each of the three verbs reads its input through request `n` of its own step (`xfer`, `stage`, `work`), in place of `--request-file` or `--operation`:
+- **The flags.** `--request <n>` (one ASCII digit) needs `--tenant` (32 lowercase hex, the job's tenant), `--evidence-target-file` with an optional `--evidence-shared-key-file`, and the authority target. It excludes `--request-file`, `--operation` and every flag of a staged run. Without it, `work` and `transfer-stage` take no `--tenant`, and `transfer` and `transfer-stage` take no evidence target. Every refusal is 400 `invalid_arguments`, before any file, lock or store is touched, and none echoes a value.
+- **The evidence pair** (`trusted_invocation::evidence_pair`) comes from one read of the evidence target file, with its explicit key file only, under the target's scope prefix (`campaign_binding::evidence_scope`: one container, with no coordination container). The request and what it references are read through it, with P6's `drv_request::read` and `read_artifact`, which check every value's form.
+- **`xfer`.** `transfer --request <n>` reads the request, then the TransferRequest it references, within the verb's `MAX_BYTES`. It runs the transfer over those exact bytes, as `--request-file` does. The request's single-use marker is the verb's first write: after `transfer::check` (one read of the authority, for the marker and the exact target) and before `accept`. A later `n` for the same TransferRequest is the transfer's idempotent replay.
+- **`stage` and `work` (T, unstaged).** `requested_operation` reads the request and loads the operation it names. It refuses unless that operation is `--tenant`'s (section D: `drv_request_mismatch`, "the operation's tenant"). Only then is the marker written, before the verb's first write (section E). `transfer-stage` then reads that operation's stage, as `--operation` does. `work` runs that transfer's T, as `--operation` does, and the suffix keeps custody, because the command line never runs it unqualified.
+- **The marker** is P6's `consume`: `requests/v1/consumed/{step}/{n}.json` under the operation records' root (`{ops.prefix}/`), naming the request's raw SHA-256. The same `n` again is `drv_request_consumed` and writes nothing.
+- **No mixed sources.** `TransferWorkSource` is `Operation { operation, suffix }` or `Drv(DrvRequest)`, so a requested `work` cannot carry a staged run's flags. `OperationSource` (`Flag` or `Drv`) now serves only `transfer-stage`, and `RequestSource` (`File` or `Drv`) only `transfer`.
+- **Visibility.** `drv_request::mismatch` is `pub(in crate::server)`, so the verbs name the field that differs. `transfer.rs`'s `tests` module is `pub(super)`, and its loopback `not_found` server and `Stop` guard are visible in the tenant-provisioning module, for the command-line test.
+- **Drift (S7a's note).** Line 1125's sentence now ends at batch 67: since then `verify` reaches `authorize`, which refuses under the draft W1b.
+
+| Test | Pins |
+|---|---|
+| `admin::tests::transfer_verbs::requests::w6_request_flags_refuse_their_misuse` | Sixteen argument lists, each 400 `invalid_arguments` with its exact refusal and no echoed value: `--request` with `--request-file`, `--operation` or a staged run's flag; an `n` of 10 or a letter; no `--tenant`, an uppercase one, no evidence target, or no authority target; `--tenant` on `work` or `transfer-stage` without `--request`; an evidence flag on `transfer` or `transfer-stage` without it; and `status --request` |
+| `…::requests::w6_each_verb_reads_its_request_first_through_its_evidence_target` | From the command line, each verb's first request is one GET of `requests/v1/{step}/7.json` under the evidence target's prefix, to a loopback endpoint that answers 404, and the verb refuses `drv_request_missing`. An evidence key file that cannot be read refuses `invalid_shared_key`, and no request is sent |
+| `…::requests::w6_transfer_runs_over_the_bytes_its_xfer_request_references` | The transfer runs over the referenced TransferRequest's exact bytes, as `--request-file`'s. The marker names the request's raw SHA-256. The same `n` again is `drv_request_consumed` and writes nothing. The next `n`, for the same TransferRequest, is the idempotent replay |
+| `…::requests::w6_a_refused_xfer_request_writes_nothing` | Six rows, each refused with nothing written: another tenant's request, no request, an unretained TransferRequest, another tenant's TransferRequest or one naming another authority (each refused as `--request-file`'s bytes are), and a marker that cannot be written (`drv_request_unavailable`) |
+| `…::requests::w6_transfer_stage_reads_the_operation_its_stage_request_names` | `transfer-stage --request` reads the named operation's stage, and the marker is its only write. Another tenant's operation, or none, refuses before the marker |
+| `…::requests::w6_work_runs_t_for_the_transfer_its_work_request_names` | `work --request` runs T of the named transfer, as `--operation` does, and the suffix keeps custody. The marker precedes any sweep, claim or write: when it cannot be written, nothing is. Another tenant's operation refuses before the marker |
+| `trusted_invocation::tests::w6_evidence_pair_connects_the_evidence_target_it_read` | One read of the evidence target file, and only its explicit key file: the connector gets exactly the parsed target, and the pair's prefix is its scope prefix. An unreadable file, or a target with a coordination container, refuses before anything is connected |
+
+**Red.** The request mode is new code, so its red is the R-mutants, which restore the pre-change behaviour. W6-R1 to W6-R3 remove `--request` from each verb's flags, W6-R4 refuses an `xfer` request, and W6-R5 refuses a `work` or `stage` request. All five are killed (below).
+
+**Mutants** (`mutations-w6a.ps1` over `mutate2.ps1`, in the S5 session files; results in `w6a-mutants.txt` and `w6a-mutants-2.txt`). Each is one exact, unique replacement, restored and hash-checked after its run. The selectors are `server::tenant_provisioning::admin::tests::transfer_verbs`, `server::tenant_provisioning::trusted_invocation::tests::w6_` and `server::tenant_provisioning::drv_request`, with a baseline of 111 passed, 0 failed. All 26 are killed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| W6-R1 | `transfer` takes no `--request` (pre-change flags) (R) | the flags test and the command-line test |
+| W6-R2 | `transfer-stage` takes no `--request` or `--tenant` (pre-change flags) (R) | the flags test and the command-line test |
+| W6-R3 | `work` takes no `--request` or `--tenant` (pre-change flags) (R) | the flags test and the command-line test |
+| W6-R4 | `transfer` refuses an `xfer` request (R) | the `xfer` test, the refused-`xfer` test and the command-line test |
+| W6-R5 | A `work` or `stage` request is refused (R) | the `work` test, the `stage` test and the command-line test |
+| W6-M1 | No single-use marker is written | the `xfer` test, the refused-`xfer` test, the `work` test and the `stage` test |
+| W6-M2 | The marker is written outside the operation records' root | the `xfer` test, the `stage` test, the `work` test and the refused-`xfer` test |
+| W6-M3 | `xfer`: the marker is written after the transfer is accepted | the refused-`xfer` test |
+| W6-M4 | `xfer`: the marker is written before the authority check | the refused-`xfer` test |
+| W6-M5 | `work` and `stage`: the operation's tenant is not compared | the `work` test and the `stage` test |
+| W6-M6 | `work` and `stage`: the operation is neither loaded nor checked before the marker | the `work` test and the `stage` test |
+| W6-M7 | `work` and `stage`: the request's marker is not written | the `work` test and the `stage` test |
+| W6-M8 | The request is always read at `n` 0 | the `xfer` test, the `work` test, the `stage` test and the command-line test |
+| W6-M9 | `transfer-stage` reads the `work` step's request | the `stage` test and the command-line test |
+| W6-M10 | `work` reads the `stage` step's request | the `work` test and the command-line test |
+| W6-M11 | The parser's exclusions are dropped | the flags test |
+| W6-M12 | `--request`'s digit is read as 0 | the command-line test |
+| W6-M13 | `--request` takes several digits | the flags test |
+| W6-M14 | `--tenant` is not checked as 32 lowercase hex | the flags test |
+| W6-M15 | `--request` does not need the evidence target | the flags test |
+| W6-M16 | `--request` does not need the authority target | the flags test |
+| W6-M17 | `transfer` and `transfer-stage` take the evidence flags without `--request` | the flags test |
+| W6-M18 | `work` and `transfer-stage` take `--tenant` without `--request` | the flags test |
+| W6-M19 | The evidence key file is not passed to the evidence pair | the command-line test |
+| W6-M20 | The evidence pair reads no key file | the command-line test |
+| W6-M21 | The evidence pair's prefix is not the target's scope prefix | the command-line test and the evidence-pair test |
+
+The tests are named by their middle words. All but one are `admin::tests::transfer_verbs::requests::`: the flags test is `w6_request_flags_refuse_their_misuse`, the command-line test `w6_each_verb_reads_its_request_first_through_its_evidence_target`, the `xfer` test `w6_transfer_runs_over_the_bytes_its_xfer_request_references`, the refused-`xfer` test `w6_a_refused_xfer_request_writes_nothing`, the `stage` test `w6_transfer_stage_reads_the_operation_its_stage_request_names` and the `work` test `w6_work_runs_t_for_the_transfer_its_work_request_names`. The evidence-pair test is `trusted_invocation::tests::w6_evidence_pair_connects_the_evidence_target_it_read`.
+
+**The disk incident.** The first campaign ran out of disk at W6-M4. `mutate2.ps1` wrote the mutant before its `try`, so the failed write left `admin.rs` empty. Every later mutant then either could not find its text or did not compile (W6-M20's first run). The tree was restored from git, and stale target directories were deleted. `mutate2.ps1` now writes the mutant inside its `try`, so a failed write still restores the file. W6-M4 to W6-M21 ran again on `d5bf9a53` (`w6a-mutants-2.txt`). W6-R1 to W6-M3 ran on `2d92f38f`, whose Rust code is `d5bf9a53`'s: the rebase onto `c87a9731` changed only the qualify suite's pins.
+
+**The qualify suite.** `qualify-disposable-writer.test.ps1` pins `admin.rs` lines (`Test-RustLine`). On `d5bf9a53` it passed 2789 checks; W6a changes none of the lines it pins.
+
+**W6a validation**, of `f3d934ca`: `d5bf9a53` merged with HA `23f58f40` (`59f65f5c`), plus its validation fixes:
+- `cargo fmt --all -- --check`: clean.
+- `s8-scenarios.test.ps1`: 603 checks passed.
+- `cargo test --locked --features server --lib --no-fail-fast`: 4345 passed, 0 failed, 17 ignored. The first run, on `59f65f5c`, failed one test outside the campaign's selectors: `campaign_binding::tests::e7_the_cli_stage_verb_takes_the_operation_and_the_authority_target` pinned `transfer-stage --tenant` as an unknown option. W6a gives `transfer-stage` that flag, so the row now pins W6a's refusal by name, up to its `; usage`.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean. The first run flagged W6a's nested evidence-flag check (`collapsible_if`). It is one let-chain now. W6-M17 ran again on that form as W6-M17b (`w6a-mutants-3.txt`), and the flags test kills it; the script carries the new text.
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+- `qualify-disposable-writer.test.ps1`: 2789 checks passed.
+
+**W6b: `work --suffix-request <n>`** (lane I; decision 41 W6, step `suffix`; sections A, D and E of the section 1.8 addendum). In a drv job, the staged work of a transfer reads its stage, campaign binding, C4 pair and successor route through request `n` of step `suffix`, in place of `--operation` and the suffix flags:
+- **The flags.** `work --suffix-request <n>` takes the fixed args `--request` takes: `--tenant`, the evidence target and the authority target, beside the control target, object and admin directory. It excludes `--request`, `--operation` and every flag of a staged run, and only `work` takes it. The parser builds `TransferWorkSource::Suffix(RequestedSuffix)` with the tenant, `n` and the target files (`DrvFiles`). The staged run connects its own stores from those files when it runs, as a flags-staged run does.
+- **The connection** is `DrvConnected`, which d9-accept and the suffix now share (renamed from `D9Connected`, and `DrvFiles` from `D9Files`). It reads the control, authority and evidence target files once each, and connects their stores with only the explicit key files. Its evidence pair holds the request and what it references. Its `staged` assembles the invocation of the request's binding and C4 pair as d9-accept's is (`assembled`), but at `work`'s call point, with no retained capacity file. A binding whose product half isn't the live one refuses, naming "the suffix request's campaign binding".
+- **`RequestedSuffix::runner_over`** follows the addendum's order (section E), then section 13's:
+  1. the request: `--tenant`'s, at step `suffix` and this `n` (P6's `read`, which checks every value's form, including its references' 1 MiB and 16 KiB bounds);
+  2. the successor route it references, read within `successor_route::MAX_ROUTE_BYTES` and strictly decoded (CR-I8-2 addition 1, which amendment 1 moves into the request);
+  3. the campaign binding it references, which must be `--tenant`'s and the request's run (section D);
+  4. the invocation of that binding and the request's C4 pair (`staged`);
+  5. `qualify_stage` for the request's stage (its attempt and fence), with the request's `SuffixGate`.
+- **`qualify_stage`** is now the one order for the flags' run (`StagedSuffix::qualify`, with no gate) and for a requested one:
+  1. the held transfer and its successor route (`staged_transfer`);
+  2. a requested run's single-use marker, under the invocation's operations root (P6's `consume`): written once those reads pass, and before B's C4, whose consumption record would otherwise be the run's first write (section E);
+  3. B's C4 for the stage;
+  4. a requested run's binding digest, which must be the one B verified (section D: `drv_request_mismatch`, "binding_digest");
+  5. the stage claim;
+  6. G.
+
+  A refusal before the marker writes nothing, so its `n` is not spent. A refusal after it (B's, the digest's or G's) keeps the marker, and a retry takes the step's next `n`.
+- **Section D's operation tenant** (the request's tenant is the operation's) is `staged_transfer`'s check: it refuses an invocation whose binding isn't the held transfer's (`invocation_binding_mismatch`).
+- **B's seam.** `RequestedC4` takes the operation records the run connected, because they come from the connection. In production it is `verify_stage`.
+- **Allowances.** `drv_request.rs` and `suffix_context.rs` lose their module `dead_code` allowances: production now reads every step's values. `drv_request::invalid` is `pub(in crate::server)`.
+- **The fixture.** `World::invocation` delegates to `invocation_with(binding, c4, edit)`, and `Control::for_test(store, object, operations)` names a test control target's operation records.
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::w6::w6_a_suffix_request_qualifies_its_stage_and_writes_its_marker_before_b` | The invocation holds the binding and the C4 pair the request references. B is asked once, over the run's operation records, for the request's operation, attempt and fence, after the marker, which names the request's raw SHA-256, is written. G then runs; here it refuses at its acceptance read-back. The same `n` again is `drv_request_consumed`, writes nothing and doesn't ask B. A binding digest B verified that isn't the request's is `drv_request_mismatch` after B, and its marker stays |
+| `…::w6::w6_a_refused_suffix_request_spends_no_n_and_never_asks_b` | Eleven refusals, each with nothing written and B never asked: no request, or another tenant's; an unretained successor route, or one that isn't a route; an unretained campaign binding, or one that isn't a binding; another tenant's binding, or another run's; and, once the invocation is assembled, an operation that isn't the landed transfer, a route CR-I8-2's checks refuse, and a marker that can't be written (`drv_request_unavailable`). The invocation is assembled only once the request's reads pass |
+| `…::w6::w6_drv_connected_assembles_a_requested_run_at_work` | `DrvConnected` from three target files: its evidence pair is the evidence store under the target's prefix. Its `staged` invocation holds the given binding and C4 pair, at `work`'s call point with no retained capacity file, on the connection's clock, over the control target's operation records, and reads no claims. A binding whose product half isn't the live one refuses, naming the suffix request's binding |
+| `admin::tests::transfer_verbs::requests::w6_request_flags_refuse_their_misuse` (extended) | Thirty-two argument lists now, each pinned up to its `; usage`. The new ones: `--request` with `--suffix-request`; `--suffix-request` with `--operation` or each of the six staged-run flags; `--suffix-request` with an `n` of 10, no `--tenant` or an uppercase one, no evidence target, or no authority target; `--suffix-request` on `transfer`, `transfer-stage` or `status`. `work`'s `--tenant` refusal now names both flags |
+| `…::requests::w6_each_verb_reads_its_request_first_through_its_evidence_target` (extended) | `work --suffix-request 7`'s first request is one GET of `requests/v1/suffix/7.json` under the evidence target's prefix, and an unreadable evidence key sends none |
+
+**Red.** W6b's request mode is new code, so its red is the R-mutants: W6b-R1 removes `--suffix-request` from `work`'s flags, and W6b-R2 makes `runner_over` refuse at once, as if no requested staged run existed. Both are killed (below).
+
+**Mutants** (`mutations-w6b.ps1` over `mutate2.ps1`, in the S5 session files; results in `w6b-mutants.txt`). Each is one exact, unique replacement, restored and hash-checked after its run. They ran on `0b598c2e`: W6b before its rebase onto `f3d934ca` and before its two clippy fixes, which touch no mutant's lines (below). The selectors are `server::tenant_provisioning::admin::tests::transfer_verbs`, `…::trusted_invocation`, `…::drv_request`, `…::d9_accept` and `…::suffix_context`, with a baseline of 217 passed, 0 failed. 26 of the 28 are killed. W6b-M19 and W6b-M21 survive, and both fail closed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| W6b-R1 | `work` takes no `--suffix-request` (pre-change flags) (R) | the flags test and the command-line test |
+| W6b-R2 | No requested staged run: `runner_over` refuses at once (R) | the command-line test, the refusal test and the qualify test |
+| W6b-M1 | The request's marker is not written | the qualify test and the refusal test |
+| W6b-M2 | The marker is written after B's C4 | the qualify test and the refusal test |
+| W6b-M3 | The marker is written before the held-transfer checks | the refusal test |
+| W6b-M4 | The binding digest B verified is not compared with the request's | the qualify test |
+| W6b-M5 | The marker is written outside the operations root | the qualify test and the refusal test |
+| W6b-M6 | The marker is written in the evidence store | the qualify test and the refusal test |
+| W6b-M7 | The request is read at `n` 0 | the command-line test and the qualify test |
+| W6b-M8 | The campaign binding's tenant is not checked | the refusal test |
+| W6b-M9 | The campaign binding's run is not checked | the refusal test |
+| W6b-M10 | The stage's fence is not the request's | the qualify test |
+| W6b-M11 | The stage's attempt is not the request's | the qualify test |
+| W6b-M12 | The route is read from the binding's reference | the qualify test and the refusal test |
+| W6b-M13 | The binding is read from the route's reference | the qualify test and the refusal test |
+| W6b-M14 | The C4 pair is swapped | the qualify test |
+| W6b-M15 | `--request` and `--suffix-request` together are admitted | the flags test |
+| W6b-M16 | `--suffix-request` admits `--operation` and the staged run's flags | the flags test |
+| W6b-M17 | `--suffix-request` runs W6a's `work` request | the command-line test |
+| W6b-M18 | The staged run connects its control target without its key | the command-line test |
+| W6b-M19 | The staged run's authority target is the control target | survives (see below) |
+| W6b-M20 | The staged run connects its evidence target without its key | the command-line test |
+| W6b-M21 | The requested run's runner is dropped, so `work` runs with `Unqualified` | survives (see below) |
+| W6b-M22 | The staged invocation is at publication, not `work` | the connection test |
+| W6b-M23 | The staged invocation names d9-accept's binding source | the connection test |
+| W6b-M24 | The evidence pair's prefix is empty | the command-line test and the connection test |
+| W6b-M25 | The evidence pair is the authority store | the command-line test and the connection test |
+| W6b-M26 | d9-accept's invocation, now through the shared assembly, is not at publication | d9's `p5_d9_connects_from_its_target_files_and_assembles_at_publication` |
+
+The tests are named by their middle words. The qualify test is `w6::w6_a_suffix_request_qualifies_its_stage_and_writes_its_marker_before_b`, the refusal test `w6::w6_a_refused_suffix_request_spends_no_n_and_never_asks_b` and the connection test `w6::w6_drv_connected_assembles_a_requested_run_at_work`, all under `trusted_invocation::tests::`. The flags and command-line tests are W6a's, as extended above.
+
+**What survives, and why.**
+- **W6b-M19** passes the control target file as the staged run's authority target. No test reads a requested run's target files past its request: `DrvConnected` touches no store before the request read, and the parser and the run are one function with no seam (the qualify suite pins its lines). The mutant fails closed. `staged` would read the authority record through the control target's store and prefix, and check the binding's archive-target digest against the control target's bytes, so it refuses before the marker: the run spends no `n` and writes nothing. The rehearsal's first `suffix` step would show it.
+- **W6b-M21** drops the requested run's runner, so `work` runs with `Unqualified`. Only a qualified run reaches that arm, and G refuses every candidate under the draft W1b, so no test can reach it. It fails closed too: with no qualified runner, the suffix keeps custody.
+
+**Clippy 1.100** (folded into W6b's commit). The parser's authority check for a request flag is one let-chain (`collapsible_if`), and the refusal test's rows have a `Row` alias (`type_complexity`).
+
+**Equivalents not run.** `runner_over` reads the route within `MAX_ROUTE_BYTES` and the binding within `MAX_BINDING_BYTES`. P6's form check already bounds both references at 16 KiB and 1 MiB, and `read_artifact` refuses an object whose length isn't its reference's. So raising either read bound changes nothing a test, or production, could see.
+
+**`s2-c`'s live member fact** (lane I; decision 41 section 1.6). G's `verify_prerequisite` of `s2-c` now reads S2's live member fact (`live_s2::s2c_live_fact`) first, then S3's P4 check of the retained evidence, which every kind still gets:
+- In mode (b), `s2-c` refuses unless the claimed successor is a disposable-v1 writer of the admitted file running the binding's executable. Mode (a) has no live fact, and neither have `s3-b2` and `cr-s4-1`. The match over `PrerequisiteKind` is exhaustive, so a new kind must decide.
+- **Why the fact comes first** (an agent decision; section 1.6 orders neither). Both are reads, and G refuses on either. With the fact first, the whole composition shows through the production trait even under the compiled draft W1b, which P4 refuses:
+  - the fact's refusal;
+  - the fact passing, then P4's refusal;
+  - the other kinds reaching P4 directly.
+
+  With P4 first, nothing past P4 could be observed until W1b is approved, so the composition would need a seam.
+- **The item-8 table.** Its `verify_prerequisite` row is `s2-c`'s, so it now refuses with S2's pending successor ("D9 successor: writer epoch 1 has no claim yet (pending)"), not P4's draft.
+- **S2's fixture.** S2's owner fixture (`live_s2::tests::S2`, with `bound`, `OTHER` and `CLAIMED`) is visible within `trusted_invocation`, test-only, so lane I's test reuses S2's claimed successor. `s2c_live_fact` loses its `dead_code` allowance.
+
+| Test | Pins |
+|---|---|
+| `trusted_invocation::tests::p5_s2c_reads_s2s_live_fact_then_p4s_check` | Over S2's fixture, through the trait. A claimed successor running another executable refuses `s2-c` with S2's fact ("s2-c: the claimed successor is not a disposable-v1 writer of the admitted file and the binding's binary"), and refuses `s3-b2` and `cr-s4-1` with P4's draft refusal. A claimed successor running the binding's executable, and mode (a) at publication, reach P4's draft refusal for `s2-c` |
+| `trusted_invocation::tests::item8_g_refuses_every_reader_without_an_authentic_input` (one row) | `verify_prerequisite`'s row (`s2-c`) refuses with S2's pending successor |
+
+**Red.** Before the composition, the new test failed on its first assertion (`s2c-red.txt`). `s2-c`, over the claimed successor running another executable, refused with P4's "D9 prerequisite acceptor policy is not approved", not S2's fact. S2C-R restores that behaviour.
+
+**Mutants** (`mutations-s2c.ps1`; results in `s2c-mutants.txt`, whose header line says "W6b mutants" because it was copied from W6b's script). They ran on `996b49d7`, which is W6b's `0b598c2e` plus this change, before the rebase. The selectors are `trusted_invocation`, `d9_readers` and `d9_accept`, with a baseline of 186 passed. All six are killed:
+
+| Id | Patch | Killed by |
+|---|---|---|
+| S2C-R | No composition: P4's check only (R) | the `s2-c` test and the item-8 table |
+| S2C-M1 | The live fact is read after P4's check | the `s2-c` test and the item-8 table |
+| S2C-M2 | Every kind reads the live fact | the `s2-c` test, and S3's `p5_s3_prerequisite_reads_the_compiled_acceptor_policy` |
+| S2C-M3 | The live fact's refusal is ignored | the `s2-c` test and the item-8 table |
+| S2C-M4 | `s2-c` skips P4's check once its live fact passes | the `s2-c` test |
+| S2C-M5 | `s3-b2` reads the live fact, not `s2-c` | the `s2-c` test, the item-8 table, and S3's test |
+
+**FU-D3-1: D3-M9 is killed** (lane I, over S2's `World::rewritten()` from `369579dd`). D3-M9 (section 16: K's enrollment check is given no lifecycle record) survived D3, because in S2's world the successor's attempt is T's record by construction.
+- **The world.** In `World::rewritten()`, the successor started over E+1's record as rewritten after T: T's epoch, writer state and base, but another revision. Its strict enrollment verifies unbound to a lifecycle, and refuses at T's record (S2's `the_rewritten_successor_enrolls_only_unbound_to_t`).
+- **K's port, asked directly.** A full run stops before K there, because A's admission checks the same record first (`writer_admission.rs:281`). So the test asks K's port directly, as E5's driver asks it at `ReaderPlanPrepared`. `production::k_binding` (test-only) builds a run's `ProductionPorts` and calls the closure port's `binding` with E5's identity and the successor's observed startup.
+- `suffix_context_tests`' `run_to` preamble is now `resolved`, which the new test shares.
+
+| Test | Pins |
+|---|---|
+| `suffix_context::tests::d3_k_binds_only_a_successor_enrolled_at_ts_record` | In the world as T left it, E5's run reaches `ReaderPlanPrepared`, and K's port then binds the observed startup again (its epoch and nonce). In the rewritten world, E5's run stops before K, and K's port refuses the startup its unbound enrollment names: Pending, `Invalid`, "K: the successor's enrollment (reader_enrollment_unproven: strict enrollment lifecycle or route differs)" |
+
+**Red.** The test passes on D3's code, so its evidence is D3-M9, run again as D3-M9-FU (`mutations\D3-M9-FU.log`). K's port binds the rewritten successor (`Ok((2, "5a5a…"))`), and the test fails. Section 16's D3-M9 row is now killed.
+
+**Drift** (S7a's note, 2026-12-05). In `cloud_backup/azure.rs`, `ManagedIdentityClaims`, `managed_identity_claims`, `claims_from_bearer` and `claims_missing` lose their "P5 wires the D9 acceptor" allowances. `DrvConnected::connect` has called `managed_identity_claims` in production since d9-accept's arm, and a non-test `cargo check` is clean without them.
+
+**Validation of `1dfd3d32`** (W6b, s2-c, FU-D3-1 and the drift, on `5a1366c9`):
+- `cargo fmt --all -- --check`: clean.
+- `s8-scenarios.test.ps1`: 603 checks passed.
+- `cargo test --locked --features server --lib --no-fail-fast`: 4350 passed, 0 failed, 17 ignored. That is W6a's 4345 plus five new tests: W6b's three, s2-c's and FU-D3-1's.
+- `cargo +1.100.0 clippy --locked --workspace --all-targets --all-features -- -D warnings`: clean.
+- `node --test tests/admin_tools.test.cjs`: 1 passed, 0 failed.
+- `qualify-disposable-writer.test.ps1`: 2789 checks passed. W6b's parser changes none of the `admin.rs` lines it pins.

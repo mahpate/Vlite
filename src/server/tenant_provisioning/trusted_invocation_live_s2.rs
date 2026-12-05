@@ -43,7 +43,7 @@ use crate::server::{
 
 #[cfg(test)]
 #[path = "trusted_invocation_live_s2_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// G's `runtime()`: P2's `runtime_observation` over W7's image receipt,
 /// this process, observed now, and the successor at G's call point.
@@ -132,7 +132,6 @@ fn verify_listed(
 /// over the successor at G's call point and the binding's executable. In
 /// mode (b) the claimed member is a disposable-v1 writer of the admitted
 /// file running that executable; mode (a) has no live fact.
-#[cfg_attr(not(test), allow(dead_code))] // Lane I composes it into `verify_prerequisite` for `s2-c`.
 pub(super) fn s2c_live_fact(invocation: &TrustedInvocation) -> Result<(), ApiError> {
     capacity::s2c_live_fact(&successor(invocation)?, &invocation.binding().binary_sha256)
 }

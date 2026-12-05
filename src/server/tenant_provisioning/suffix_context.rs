@@ -25,6 +25,10 @@
 //!   runner is decided before `work` sweeps, claims or writes anything
 //!   (ruling 5(c)), over the control state and operation records its
 //!   invocation connected from one read of the control target.
+//! - [`RequestedSuffix`] is `work --suffix-request <n>` (decision 41 W6):
+//!   the same run, whose stage, binding, C4 pair and successor route come
+//!   from its request in the run's evidence store, and whose single-use
+//!   marker is written before B's C4 ([`qualify_stage`]).
 //!
 //! Item 8 wires the context and `run` (`dd009-e7-scope.md`, section 16). A
 //! staged run connects its invocation, checks its transfer, verifies B's
@@ -33,12 +37,15 @@
 //! claims nothing until they land (P5, after `run` per the coordinator's
 //! ruling on CR-I8-3). Without the suffix flags `work` injects
 //! `transfer::Unqualified`.
-#![allow(dead_code)]
 
 use super::admin::Deployments;
+use super::drv_request::{self, SuffixValues};
 use super::no_reader_sources::{C4Expected, C4Stage, VerifiedCampaignC4};
-use super::trusted_invocation::{Control, InvocationFiles, TrustedInvocation};
+use super::trusted_invocation::{
+    Control, DrvConnected, DrvFiles, InvocationFiles, TrustedInvocation,
+};
 use super::*;
+use crate::server::cloud_backup::ObjectStore;
 use crate::server::failover::operations::phase_two::{
     lifecycle::suffix::{
         SuffixResult,
@@ -316,21 +323,8 @@ impl StagedSuffix {
         Ok((deployments, runner))
     }
 
-    /// The qualification of this stage over the connected `invocation`,
-    /// before any claim or fencing effect (CR-I8-1), in this order:
-    /// 1. the held transfer and its successor `route` ([`staged_transfer`]):
-    ///    checked first, so a refused run consumes no C4 invocation;
-    /// 2. B's C4 for this stage (`c4`, `C4Expected::StagedSuffix` in
-    ///    production). Its create-only consumption record is the only
-    ///    pre-claim write. It stays if a later check refuses, and the same
-    ///    stage adopts it on a retry;
-    /// 3. the stage B verified, which must be this transfer's at the flags'
-    ///    attempt and fence ([`stage_claim`]): the runner claims it;
-    /// 4. G: the acceptance read back from the invocation's operations
-    ///    pair, and `verify` of it, B's C4 and the live readers.
-    ///
-    /// The runner keeps `invocation`, `route` and `control`, the control
-    /// target it was connected with.
+    /// The qualification of this stage over the connected `invocation`
+    /// ([`qualify_stage`] for the flags' claim, with no request).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn qualify(
         &self,
@@ -342,32 +336,259 @@ impl StagedSuffix {
         control: Control,
         c4: StagedC4<'_>,
     ) -> Result<QualifiedSuffixRunner, ApiError> {
-        let intent = staged_transfer(ops, objects, operation, &invocation, &route)?;
-        let verified = c4(&invocation, &intent, &self.claim).map_err(c4_refused)?;
-        let claim = stage_claim(&verified, &intent, &self.claim)?;
-        let (store, root) = LiveBindings::operations_store(&invocation)?;
-        let acceptance = qualification::read_acceptance(store, root, invocation.binding())?;
-        let qualification = qualification::verify(
-            &acceptance,
-            &Invocation {
-                binding: invocation.binding(),
-            },
-            &verified,
-            &invocation,
-        )?;
-        Ok(QualifiedSuffixRunner::new(
-            qualification,
-            claim,
+        qualify_stage(
+            &self.claim,
+            None,
+            ops,
+            objects,
+            operation,
             invocation,
             route,
-            intent,
             control,
-        ))
+            c4,
+        )
     }
 }
 
-/// B's C4 for a stage, which [`StagedSuffix::qualify`] calls once, after
-/// the held-transfer checks and before G.
+/// The qualification of the stage `claim` over the connected `invocation`,
+/// before any claim or fencing effect (CR-I8-1), in this order:
+/// 1. the held transfer and its successor `route` ([`staged_transfer`]):
+///    checked first, so a refused run consumes no C4 invocation;
+/// 2. a requested run's single-use marker (`gate`, decision 41 W6): written
+///    once those reads pass and before B's C4, whose consumption record is
+///    otherwise the run's first write (the section 1.8 addendum, section
+///    E);
+/// 3. B's C4 for this stage (`c4`, `C4Expected::StagedSuffix` in
+///    production). Its create-only consumption record is the only other
+///    pre-claim write. It stays if a later check refuses, and the same
+///    stage adopts it on a retry;
+/// 4. a requested run's binding digest, which must be the one B verified
+///    (`gate`, section D);
+/// 5. the stage B verified, which must be this transfer's at `claim`'s
+///    attempt and fence ([`stage_claim`]): the runner claims it;
+/// 6. G: the acceptance read back from the invocation's operations pair,
+///    and `verify` of it, B's C4 and the live readers.
+///
+/// The runner keeps `invocation`, `route` and `control`, the control target
+/// it was connected with.
+#[allow(clippy::too_many_arguments)]
+fn qualify_stage(
+    claim: &transfer::StagedClaim,
+    gate: Option<&SuffixGate<'_>>,
+    ops: &Operations,
+    objects: &Objects,
+    operation: &str,
+    invocation: TrustedInvocation,
+    route: control_state::Route,
+    control: Control,
+    c4: StagedC4<'_>,
+) -> Result<QualifiedSuffixRunner, ApiError> {
+    let intent = staged_transfer(ops, objects, operation, &invocation, &route)?;
+    if let Some(gate) = gate {
+        gate.consume(&invocation)?;
+    }
+    let verified = c4(&invocation, &intent, claim).map_err(c4_refused)?;
+    if let Some(gate) = gate {
+        gate.verified(&verified)?;
+    }
+    let claim = stage_claim(&verified, &intent, claim)?;
+    let (store, root) = LiveBindings::operations_store(&invocation)?;
+    let acceptance = qualification::read_acceptance(store, root, invocation.binding())?;
+    let qualification = qualification::verify(
+        &acceptance,
+        &Invocation {
+            binding: invocation.binding(),
+        },
+        &verified,
+        &invocation,
+    )?;
+    Ok(QualifiedSuffixRunner::new(
+        qualification,
+        claim,
+        invocation,
+        route,
+        intent,
+        control,
+    ))
+}
+
+/// The bound of the campaign binding a staged run's request references:
+/// the addendum's `ArtifactRef` bound (1 MiB), as P6's form check applies
+/// it.
+const MAX_BINDING_BYTES: u64 = 1024 * 1024;
+
+/// What a requested staged run connects (decision 41 W6, step `suffix`):
+/// production's [`DrvConnected`], from the fixed args' target files.
+pub(super) trait SuffixConnection {
+    /// The evidence pair: the store and scope prefix that hold the request
+    /// and the artifacts it references.
+    fn evidence_pair(&self) -> (&dyn ObjectStore, &str);
+    /// The invocation of `binding` and the C4 pair `foundation` and `live`,
+    /// checked against the live product half, at `work`'s call point, and
+    /// the control target the connection read ([`Control`]). Reads only.
+    fn staged(
+        &self,
+        binding: qualification::CampaignBinding,
+        foundation: &qualification::ArtifactRef,
+        live: &qualification::ArtifactRef,
+    ) -> Result<(Control, TrustedInvocation), ApiError>;
+}
+
+/// B's C4 for a requested staged run's stage, over the operation records
+/// the run connected: [`verify_stage`] in production.
+pub(super) type RequestedC4<'a> = &'a dyn Fn(
+    &Operations,
+    &TrustedInvocation,
+    &Intent,
+    &transfer::StagedClaim,
+) -> no_readers::Result<VerifiedCampaignC4>;
+
+/// `work --suffix-request <n>` (decision 41 W6, step `suffix`; the section
+/// 1.8 addendum, `dd009-d9-v1-values.md`): the staged run its request
+/// names. The job's fixed args name `--tenant` and the target files. The
+/// request names the transfer, the stage `transfer-stage` printed, and the
+/// campaign binding, C4 pair and successor route, each retained in the
+/// run's evidence store. They replace `--operation` and the suffix flags.
+pub(super) struct RequestedSuffix {
+    /// `--tenant`, fixed in the job template.
+    pub tenant: String,
+    /// `--suffix-request`'s `n`.
+    pub n: u64,
+    /// The fixed args' target files.
+    pub files: DrvFiles,
+}
+
+impl RequestedSuffix {
+    /// The transfer this staged run names, its runner, and the control
+    /// state and operation records `work` runs it over, decided before
+    /// `work` sweeps, claims or writes anything (ruling 5(c)):
+    /// [`Self::runner_over`] the connection [`DrvConnected`] makes from the
+    /// fixed args' files, with B's [`verify_stage`].
+    pub(super) fn runner(&self) -> Result<(String, Deployments, QualifiedSuffixRunner), ApiError> {
+        self.runner_over(&DrvConnected::connect(&self.files)?, &verify_stage)
+    }
+
+    /// [`Self::runner`] over `connection`, with B's C4 `c4`, in the section
+    /// 1.8 addendum's order (section E), then section 13's:
+    /// 1. the request, `--tenant`'s at step `suffix` and this `n`, read
+    ///    through the connection's evidence pair (P6's `read`, which checks
+    ///    every value's form);
+    /// 2. the successor route it references, bounded and strictly decoded
+    ///    (CR-I8-2 addition 1, as amendment 1 moves it into the request);
+    /// 3. the campaign binding it references, which must be `--tenant`'s
+    ///    and the request's run (section D);
+    /// 4. the invocation of that binding and the request's C4 pair, which
+    ///    the connection checks against the live product half, at `work`'s
+    ///    call point;
+    /// 5. [`qualify_stage`] for the request's stage, with its
+    ///    [`SuffixGate`].
+    ///
+    /// Every refusal before the gate's marker writes nothing, so its `n` is
+    /// not spent.
+    pub(super) fn runner_over(
+        &self,
+        connection: &dyn SuffixConnection,
+        c4: RequestedC4<'_>,
+    ) -> Result<(String, Deployments, QualifiedSuffixRunner), ApiError> {
+        let (evidence, prefix) = connection.evidence_pair();
+        let request = drv_request::read::<SuffixValues>(
+            evidence,
+            prefix,
+            &drv_request::Expected {
+                run_id: None,
+                tenant_id: &self.tenant,
+                binding_digest: None,
+                step: "suffix",
+                n: self.n,
+            },
+        )?;
+        let values = &request.values;
+        let route = drv_request::read_artifact(
+            evidence,
+            prefix,
+            "successor_route",
+            &values.successor_route,
+            successor_route::MAX_ROUTE_BYTES as u64,
+        )
+        .and_then(|bytes| {
+            successor_route::decode(&bytes, "the suffix request's successor_route")
+        })?;
+        let binding = drv_request::read_artifact(
+            evidence,
+            prefix,
+            "campaign_binding",
+            &values.campaign_binding,
+            MAX_BINDING_BYTES,
+        )?;
+        let binding: qualification::CampaignBinding =
+            serde_json::from_slice(&binding).map_err(|_| {
+                drv_request::invalid(
+                    "suffix",
+                    self.n,
+                    "campaign_binding is not a campaign binding",
+                )
+            })?;
+        if binding.scope.tenant_id != self.tenant {
+            return Err(drv_request::mismatch(
+                "suffix",
+                self.n,
+                "the campaign binding's tenant",
+            ));
+        }
+        if binding.run_id != request.run_id {
+            return Err(drv_request::mismatch("suffix", self.n, "run_id"));
+        }
+        let (control, invocation) =
+            connection.staged(binding, &values.c4_foundation, &values.c4_live)?;
+        let deployments = control.deployments();
+        let claim = transfer::StagedClaim {
+            attempt: values.suffix_attempt.clone(),
+            fence: values.suffix_fence,
+        };
+        let runner = qualify_stage(
+            &claim,
+            Some(&SuffixGate { request: &request }),
+            deployments.ops(),
+            deployments.objects(),
+            &values.operation_id,
+            invocation,
+            route,
+            control,
+            &|invocation, intent, claim| c4(deployments.ops(), invocation, intent, claim),
+        )?;
+        Ok((values.operation_id.clone(), deployments, runner))
+    }
+}
+
+/// A requested staged run's request, in [`qualify_stage`]'s order (decision
+/// 41 W6, step `suffix`; the section 1.8 addendum, sections D and E).
+struct SuffixGate<'a> {
+    request: &'a drv_request::Request<SuffixValues>,
+}
+
+impl SuffixGate<'_> {
+    /// Writes the request's single-use marker under the invocation's
+    /// operations root, where every drv step's marker is (P6).
+    fn consume(&self, invocation: &TrustedInvocation) -> Result<(), ApiError> {
+        let (store, root) = LiveBindings::operations_store(invocation)?;
+        drv_request::consume(store, root, self.request).map(drop)
+    }
+
+    /// The binding digest B verified must be the request's.
+    fn verified(&self, verified: &VerifiedCampaignC4) -> Result<(), ApiError> {
+        if verified.binding_digest() != &self.request.binding_digest {
+            return Err(drv_request::mismatch(
+                "suffix",
+                self.request.n,
+                "binding_digest",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// B's C4 for a stage, which [`qualify_stage`] calls once, after the
+/// held-transfer checks (and a requested run's marker) and before G.
 pub(super) type StagedC4<'a> = &'a dyn Fn(
     &TrustedInvocation,
     &Intent,

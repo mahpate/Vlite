@@ -1069,7 +1069,7 @@ pub(super) fn cancel(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use cloud_backup::AuthMode::{EmulatorSharedKey, ManagedIdentity};
 
@@ -1203,8 +1203,9 @@ mod tests {
     }
 
     /// A loopback blob endpoint: answers every request `404` and keeps its
-    /// request line in `lines`, until `stop` is set.
-    fn not_found(
+    /// request line in `lines`, until `stop` is set. The W6 request tests
+    /// (`admin::tests`) use it too.
+    pub(in crate::server::tenant_provisioning) fn not_found(
         listener: std::net::TcpListener,
         lines: &std::sync::Mutex<Vec<String>>,
         stop: &std::sync::atomic::AtomicBool,
@@ -1240,7 +1241,9 @@ mod tests {
 
     /// Sets its flag when dropped, so a failed assertion still stops the
     /// endpoint thread a scope waits for.
-    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    pub(in crate::server::tenant_provisioning) struct Stop<'a>(
+        pub(in crate::server::tenant_provisioning) &'a std::sync::atomic::AtomicBool,
+    );
 
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
