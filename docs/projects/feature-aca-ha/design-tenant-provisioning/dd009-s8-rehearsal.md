@@ -300,9 +300,12 @@ retains.
    driver executions: foundation ruling (i), which takes the rehearsal to the checkpoint, and the record of the
    capacity probe's filesystem.
    - Each ARM type is probed on one run-owned target (`Get-VLiteS8SafetyProbeTargets`), with the kinds `IfNoneMatch`
-     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/1`).
+     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/2`).
+   - They run only under an eligibility issued at this stop after a clean C4 (`New-VLiteS8ProbeEligibility`), and
+     each target passes the run's step gate first (`TargetGate`; `dd009-s8-safety.md`, "R2b live-safety fixes").
    - A probe whose PUT changed its target (`not honoured with effect`) writes its record first, then stops with
-     `s8_probe_stop`. That stop still goes on to step 8.
+     `s8_probe_stop`. Any 2xx, an unknown outcome and a PUT exception also stop the probes after the record. Every
+     such stop still goes on to step 8.
 8. **Export, then clean up.** `Rehearsal` does both after its probes, or straight after an unplanned stop (rulings 2
    and 3). `-Mode Cleanup` does the same when `Rehearsal` can't finish, and after a phase-1-only stop. Both call S3's
    `Invoke-VLiteS8Cleanup` over the files, which settles from whichever ledger exists, phase 1's or phase 2's, and runs

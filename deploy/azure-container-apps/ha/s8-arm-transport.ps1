@@ -38,10 +38,15 @@ nextLink continuations, and the identities' exact GETs (Assert-VLiteS8ArmReadPat
 the same Send as every other request, so it keeps the sender's byte cap and body deadline (ruling 5):
 a single read, never repeated, that fails when its body passes the deadline.
 ProbePut accepts only the seven probe types on exact owned IDs (no originals or driver step jobs), mandatory
-subscription/group pins and one exact conditional header pair. Its strict UTF-8 JSON bytes use the same string
-sender, with one response and no replay or operation following. ProbeList admits only owned app revisions or job
-executions and same-endpoint, pinned-version continuations. ReadRaw with an explicit GET method uses the same
-probe target and pin checks; the four newly admitted exact paths also require that explicit probe request.
+subscription/group pins and one exact conditional header pair. It sends no caller bytes (R2b live-safety review,
+findings 1 and 2): only to an ID whose CreateExact this transport saw confirmed in this process, naming that
+creation's operation, and only that creation's own body, the same string again. The creation is held in this
+process's memory, never written or hashed (an app's or job's body carries secret values), and forgotten when a
+DeleteExact of the ID is attempted. One exchange, never replayed; a 2xx that names an operation is waited out
+with GETs only before ProbePut returns. ProbeCreation answers that creation's markers, never its body, or nothing.
+ProbeList admits only owned app revisions or job executions and same-endpoint, pinned-version continuations.
+ReadRaw with an explicit GET method uses the same probe target and pin checks; the four newly admitted exact paths
+also require that explicit probe request.
 Conditional requests and systemData detect collisions/replacements where the provider supports
 them; exclusive write use of the resource group is still required. Accepted async operations are
 journaled through onAccepted, URL and kind, before polling a validated ARM operation URL to
@@ -601,7 +606,11 @@ function Invoke-VLiteS8ArmCreate($State, [string]$Id, [string]$Body, $Request) {
         throw "CreateExact failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)"
     }
     $outcome = Complete-VLiteS8ArmResponse $State $response $Request
-    if ($type -cne 'Microsoft.App/jobs') { return (Wait-VLiteS8ArmState $State $Id 'Present') }
+    if ($type -cne 'Microsoft.App/jobs') {
+        $readback = Wait-VLiteS8ArmState $State $Id 'Present'
+        Register-VLiteS8ArmCreation $State $Id $type $Body
+        return $readback
+    }
     $readback = Wait-VLiteS8ArmSettled $State $Id -WithDocument -Label 'Present state'
     if (-not $outcome) {
         $outcome = $readback.provisioningState
@@ -618,11 +627,30 @@ function Invoke-VLiteS8ArmCreate($State, [string]$Id, [string]$Body, $Request) {
     }
     $State.Operations.Remove($Id)
     $readback.operationOutcome = $outcome
+    # A failed job is deleted and created again under a new operation: only a Succeeded create is a creation.
+    if ([string]::Equals($outcome, 'Succeeded', [StringComparison]::Ordinal)) { Register-VLiteS8ArmCreation $State $Id $type $Body }
     return $readback
+}
+
+function Register-VLiteS8ArmCreation($State, [string]$Id, [string]$Type, [string]$Body) {
+    # R2b fix (findings 1 and 2): a create this transport saw confirmed (present and settled; a job's outcome
+    # Succeeded), kept for ProbePut: its exact body, the same string, and the markers in it, which bind it to its
+    # ledger operation. Memory only: never written, logged or hashed, since an app's or job's body carries secret values.
+    $markers = @{ operationId = $null; planSha256 = $null; bodySha256 = $null }
+    try {
+        $document = @(ConvertFrom-VLiteS8Json $Body)
+        if ($document.Count -eq 1 -and $document[0] -is [Collections.IDictionary]) {
+            $markers = Get-VLiteS8ArmMarkers $Type $document[0] (ConvertTo-VLiteS8ArmTags $document[0].tags)
+        }
+    } catch { $markers = @{ operationId = $null; planSha256 = $null; bodySha256 = $null } }
+    $State.Created[$Id] = @{ body = $Body; operationId = $markers.operationId; planSha256 = $markers.planSha256
+        bodySha256 = $markers.bodySha256 }
 }
 
 function Invoke-VLiteS8ArmDelete($State, [string]$Id, $Request) {
     $type = Assert-VLiteS8ArmOwned $State $Id
+    # Once its delete is attempted, an ID is never probed again: If-None-Match: * would create it anew.
+    $null = $State.Created.Remove($Id)
     $headers = @{}
     if ($Request.etag) { $headers['If-Match'] = $Request.etag }
     $response = Invoke-VLiteS8Arm $State 'DELETE' (Get-VLiteS8ArmExactPath $Id) $null $headers
@@ -781,14 +809,15 @@ function Assert-VLiteS8ArmReadPath([string]$Path) {
 }
 
 function Assert-VLiteS8ArmProbeRequest($Request, [string]$Method, [string[]]$Fields) {
-    # These definitions are local: the transport is loaded before the safety module.
+    # These definitions are local: the transport is loaded before the safety module. An empty Method is a local
+    # request, with no method field.
     $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($field in $Fields) { $null = $allowed.Add($field) }
     if ($Request.Count -ne $allowed.Count) { throw 's8_probe_refused: request fields' }
     foreach ($key in $Request.Keys) {
         if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_probe_refused: request fields' }
     }
-    if (-not [string]::Equals($Request.method, $Method, [StringComparison]::Ordinal)) { throw 's8_probe_refused: method' }
+    if ($Method.Length -gt 0 -and -not [string]::Equals($Request.method, $Method, [StringComparison]::Ordinal)) { throw 's8_probe_refused: method' }
     if (-not [string]::Equals($Request.subscriptionId, $script:VLiteS8Subscription, [StringComparison]::Ordinal) -or
         -not [string]::Equals($Request.resourceGroup, $script:VLiteS8Group, [StringComparison]::Ordinal)) {
         throw 's8_probe_refused: pins'
@@ -863,25 +892,67 @@ function ConvertTo-VLiteS8ArmRawReply($Response) {
     return @{ status = $Response.StatusCode; bytes = $bytes; headers = $headers; errorCode = $errorCode }
 }
 
+function Get-VLiteS8ArmProbeCreation($State, [string]$Id) {
+    # The creation this transport saw confirmed for the exact ID, in this process, or nothing.
+    $creation = $null
+    if ($State.Created -isnot [Collections.Generic.Dictionary[string, object]] -or -not $State.Created.TryGetValue($Id, [ref]$creation)) { return $null }
+    return $creation
+}
+
+function Get-VLiteS8ArmProbeCreationMarkers($State, $Request) {
+    # ProbeCreation: a local answer, no request to ARM. The markers of the creation ProbePut would send again, for a
+    # probe to decide before anything is sent, never the body itself; nothing when this process has none.
+    Assert-VLiteS8ArmProbeRequest $Request '' @('action', 'id', 'subscriptionId', 'resourceGroup')
+    $null = Assert-VLiteS8ArmProbeTarget $State ([string]$Request.id)
+    $creation = Get-VLiteS8ArmProbeCreation $State $Request.id
+    if ($null -eq $creation) { return $null }
+    return @{ operationId = $creation.operationId; planSha256 = $creation.planSha256; bodySha256 = $creation.bodySha256 }
+}
+
+function Wait-VLiteS8ArmProbeOperation($State, $Response) {
+    # A 2xx answer is an update ARM took (the conditional ignored). One that names an operation is waited out with
+    # GETs only, by Wait-VLiteS8ArmOperation without AllowFailure, so nothing of it still runs when the probe reads the
+    # resource after or cleanup comes. A 202 naming none, or a wait that fails for any reason (a foreign or malformed
+    # URL is refused before any GET), leaves the outcome unknown, with the reason. Returns nothing for a 200, 201 or
+    # 204 that names no operation: it is done.
+    $url = $null
+    $kind = $null
+    if ($Response.Headers -is [Collections.IDictionary]) {
+        if ($Response.Headers['Azure-AsyncOperation']) { $url = [string]$Response.Headers['Azure-AsyncOperation']; $kind = 'AzureAsyncOperation' }
+        elseif ($Response.Headers['Location']) { $url = [string]$Response.Headers['Location']; $kind = 'Location' }
+    }
+    if (-not $url) {
+        if ($Response.StatusCode -eq 202) { return @{ kind = $null; outcome = 'unknown'; error = 'accepted with no operation header' } }
+        return $null
+    }
+    try { $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers }
+    catch { return @{ kind = $kind; outcome = 'unknown'; error = $_.Exception.Message } }
+    return @{ kind = $kind; outcome = $outcome; error = $null }
+}
+
 function Invoke-VLiteS8ArmProbePut($State, $Request) {
-    Assert-VLiteS8ArmProbeRequest $Request 'PUT' @('action', 'method', 'id', 'headerName', 'headerValue', 'bodyBytes', 'subscriptionId', 'resourceGroup')
+    Assert-VLiteS8ArmProbeRequest $Request 'PUT' @('action', 'method', 'id', 'operationId', 'headerName', 'headerValue', 'subscriptionId', 'resourceGroup')
     $null = Assert-VLiteS8ArmProbeTarget $State $Request.id
     $none = [string]::Equals($Request.headerName, 'If-None-Match', [StringComparison]::Ordinal) -and
         [string]::Equals($Request.headerValue, '*', [StringComparison]::Ordinal)
     $match = [string]::Equals($Request.headerName, 'If-Match', [StringComparison]::Ordinal) -and
         [string]::Equals($Request.headerValue, '"vlite-s8-probe-mismatch"', [StringComparison]::Ordinal)
     if (-not ($none -or $match)) { throw 's8_probe_refused: conditional header' }
-    if ($Request.bodyBytes -isnot [byte[]]) { throw 's8_probe_refused: body bytes' }
-    try {
-        $body = [Text.UTF8Encoding]::new($false, $true).GetString($Request.bodyBytes)
-        if (-not $body.TrimStart().StartsWith('{', [StringComparison]::Ordinal)) { throw 'object required' }
-        $document = @(ConvertFrom-VLiteS8Json $body)
-        if ($document.Count -ne 1 -or $document[0] -isnot [Collections.IDictionary]) { throw 'object required' }
-    } catch { throw 's8_probe_refused: strict UTF-8 JSON body' }
+    # R2b fix (findings 1 and 2): no bytes from the caller. Only an ID this transport created in this process, naming
+    # that creation's operation, and only that creation's own body.
+    $creation = Get-VLiteS8ArmProbeCreation $State $Request.id
+    if ($null -eq $creation) { throw 's8_probe_refused: no creation in this process' }
+    if ($Request.operationId -isnot [string] -or $creation.operationId -isnot [string] -or
+        -not [string]::Equals($creation.operationId, $Request.operationId, [StringComparison]::Ordinal)) {
+        throw 's8_probe_refused: creation operation'
+    }
     $headers = @{}; $headers[$Request.headerName] = $Request.headerValue
-    # One exchange only: even 202, 429, 5xx or operation headers do not trigger completion or replay.
-    $response = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $body $headers
-    return (ConvertTo-VLiteS8ArmRawReply $response)
+    # One exchange: never retried or replayed, whatever it answers.
+    $response = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body $headers
+    $reply = ConvertTo-VLiteS8ArmRawReply $response
+    $reply.operation = $null
+    if ($response.StatusCode -ge 200 -and $response.StatusCode -le 299) { $reply.operation = Wait-VLiteS8ArmProbeOperation $State $response }
+    return $reply
 }
 
 function Get-VLiteS8ArmProbeList($State, $Request) {
@@ -955,7 +1026,8 @@ function New-VLiteS8ArmTransport {
     }
     $state = @{ Send = $Send; Owned = $owned; Known = $known; KnownTypes = $knownTypes; RunTokens = @($RunTokens); Sleep = $Sleep
         PollSeconds = $PollSeconds; DeadlineSeconds = $DeadlineSeconds; Operations = @{}; TerminalBodies = @{}
-        Settled = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
+        Settled = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        Created = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) }
     return {
         param([Collections.IDictionary]$Request)
         if ($Request.action -ceq 'Inventory') { return (Get-VLiteS8ArmInventory $state $Request.environmentId) }
@@ -998,6 +1070,7 @@ function New-VLiteS8ArmTransport {
         if ($Request.action -ceq 'ListExecutions') { return (Get-VLiteS8ArmExecutionList $state $Request.id) }
         if ($Request.action -ceq 'EnvironmentUsages') { return (Get-VLiteS8ArmUsages $state $Request.environmentId) }
         if ([string]::Equals($Request.action, 'ProbePut', [StringComparison]::Ordinal)) { return (Invoke-VLiteS8ArmProbePut $state $Request) }
+        if ([string]::Equals($Request.action, 'ProbeCreation', [StringComparison]::Ordinal)) { return (Get-VLiteS8ArmProbeCreationMarkers $state $Request) }
         if ([string]::Equals($Request.action, 'ProbeList', [StringComparison]::Ordinal)) { return (Get-VLiteS8ArmProbeList $state $Request) }
         if ($Request.action -ceq 'ReadRaw') {
             $newExact = $Request.path -cmatch '/(?:Microsoft\.ContainerRegistry/registries/[^/?]+|Microsoft\.App/(?:containerApps|jobs)/[^/?]+|Microsoft\.Authorization/roleAssignments/[^/?]+)\?'

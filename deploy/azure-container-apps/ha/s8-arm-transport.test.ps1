@@ -21,27 +21,230 @@ function Get-Writes($Arm) { @($Arm.Requests | Where-Object { $_.method -cne 'GET
 $script:LiveGoChecks = [Collections.Generic.List[string]]::new()
 function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
 $liveCandidate = 'c' * 40
+function New-ProbeCreation([string]$Id, [string]$Operation, [string]$Secret = '') {
+    # A create body as Invoke-VLiteS8Transport sends one: canonical JSON with the type's markers (a grant's description,
+    # a container's metadata, or tags), and for an app or job a secret value that no readback returns.
+    $type = Get-VLiteS8ArmType $Id
+    $markers = @{ vliteMeasurementOperation = $Operation; vliteMeasurementPlan = ('b' * 64); vliteMeasurementBody = ('c' * 64) }
+    if ($type -ceq 'Microsoft.Authorization/roleAssignments') {
+        $body = @{ properties = @{ roleDefinitionId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/7f951dda-4ed3-4680-a7ca-43fe172d538d"
+            principalId = (New-VLiteS8Guid 'fixture-probe-principal'); principalType = 'ServicePrincipal'
+            description = "vlite-s8 operation=$Operation plan=$('b' * 64) body=$('c' * 64)" } }
+    } elseif ($type -ceq 'Microsoft.Storage/storageAccounts/blobServices/containers') {
+        $body = @{ properties = @{ publicAccess = 'None'; metadata = $markers } }
+    } else {
+        $markers.vliteMeasurement = $runId
+        $body = @{ location = 'westus2'; tags = $markers; properties = @{} }
+        if ($Secret) { $body.properties.configuration = @{ secrets = @(@{ name = 'archive-target-g1'; value = $Secret }) } }
+    }
+    return (ConvertTo-VLiteS8Canonical $body)
+}
+function New-ProbeSender($Arm) {
+    # Every request in order; a queued answer goes first, then the fake ARM answers.
+    $sender = @{ Sent = [Collections.Generic.List[object]]::new(); Queue = [Collections.Generic.Queue[object]]::new() }
+    $sender.Send = {
+        param($Method, $Path, $Body, $Headers)
+        $sender.Sent.Add(@{ method = $Method; path = $Path; body = $Body; headers = $Headers })
+        if ($sender.Queue.Count -gt 0) { return $sender.Queue.Dequeue() }
+        return (& $Arm.Send $Method $Path $Body $Headers)
+    }.GetNewClosure()
+    return $sender
+}
+function New-ProbePut([string]$Id, $Operation, [string]$Name = 'If-None-Match', [string]$Value = '*') {
+    @{ action = 'ProbePut'; method = 'PUT'; id = $Id; operationId = $Operation; headerName = $Name; headerValue = $Value
+        subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group }
+}
+function New-ProbeCreationRequest([string]$Id) {
+    @{ action = 'ProbeCreation'; id = $Id; subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group }
+}
+function Test-ProbeBinding {
+    # The R2b live-safety review's findings 1 and 2 and its residual, each case run even after another fails, so a red
+    # run names every failing one.
+    $failures = [Collections.Generic.List[string]]::new()
+    $cases = [ordered]@{}
+    $cases['F1: a raw ProbePut to a planned ID this process never created reaches no sender, in either request shape'] = {
+        $sender = New-ProbeSender (New-VLiteS8FakeArm)
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        foreach ($id in @($ids.apps.w0, @($grants)[0].id)) {
+            foreach ($pair in @(@('If-None-Match', '*'), @('If-Match', '"vlite-s8-probe-mismatch"'))) {
+                # The review's request: arbitrary bytes, as R2b admitted them.
+                Refuses { & $t @{ action = 'ProbePut'; method = 'PUT'; id = $id; headerName = $pair[0]; headerValue = $pair[1]
+                    bodyBytes = $utf8.GetBytes('{"tags":{"vliteMeasurementOwner":"changed"},"identity":{"type":"None"}}')
+                    subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group } } '\As8_probe_refused: request fields\z'
+                Refuses { & $t (New-ProbePut $id 'create-app-w0' $pair[0] $pair[1]) } '\As8_probe_refused: no creation in this process\z'
+            }
+        }
+        Assert ($sender.Sent.Count -eq 0) "a raw ProbePut reached the sender: $($sender.Sent.Count) requests"
+    }
+    $cases['F2: ProbePut sends the creation''s own bytes, its secret value included, and only those'] = {
+        $sender = New-ProbeSender (New-VLiteS8FakeArm)
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $body = New-ProbeCreation $ids.apps.w0 'create-app-w0' 'fixture-secret-value'
+        $null = & $t @{ action = 'CreateExact'; id = $ids.apps.w0; body = $body }
+        foreach ($pair in @(@('If-None-Match', '*'), @('If-Match', '"vlite-s8-probe-mismatch"'))) {
+            $before = $sender.Sent.Count
+            $reply = & $t (New-ProbePut $ids.apps.w0 'create-app-w0' $pair[0] $pair[1])
+            Assert ($reply.status -eq 412 -and $null -eq $reply.operation) "the fake answered $($reply.status) to $($pair[0])"
+            Assert ($sender.Sent.Count -eq $before + 1) "$($pair[0]): $($sender.Sent.Count - $before) exchanges, not one"
+            $put = $sender.Sent[$before]
+            Assert ($put.method -ceq 'PUT' -and $put.path -ceq (Get-VLiteS8ArmExactPath $ids.apps.w0) -and $put.headers.Count -eq 1 -and
+                $put.headers[$pair[0]] -ceq $pair[1]) "$($pair[0]): the probe request changed"
+            Assert ([string]::Equals($put.body, $body, [StringComparison]::Ordinal)) "$($pair[0]): the PUT did not carry the creation's bytes"
+            Assert ($put.body.Contains('fixture-secret-value')) "$($pair[0]): the creation's secret value was not sent"
+        }
+        $raw = & $t @{ action = 'ReadRaw'; method = 'GET'; path = (Get-VLiteS8ArmExactPath $ids.apps.w0)
+            subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group }
+        Assert ($raw.status -eq 200 -and -not $utf8.GetString($raw.bytes).Contains('fixture-secret-value')) 'a readback carried the secret value'
+    }
+    $cases['F1: only the creation''s own operation; another, none, a non-text one or caller bytes refuse, unsent'] = {
+        $sender = New-ProbeSender (New-VLiteS8FakeArm)
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $body = New-ProbeCreation $ids.apps.w0 'create-app-w0' 'fixture-secret-value'
+        $null = & $t @{ action = 'CreateExact'; id = $ids.apps.w0; body = $body }
+        # A create body with no markers names no operation: none can probe it.
+        $null = & $t @{ action = 'CreateExact'; id = $ids.apps.gw; body = '{"location":"westus2","properties":{}}' }
+        $before = $sender.Sent.Count
+        foreach ($value in @('create-app-w0-retry1', 'CREATE-APP-W0', 'create-app-w0 ', '', $null, 5)) {
+            Refuses { & $t (New-ProbePut $ids.apps.w0 $value) } '\As8_probe_refused: creation operation\z'
+        }
+        foreach ($value in @($null, '', 'create-app-gw')) { Refuses { & $t (New-ProbePut $ids.apps.gw $value) } '\As8_probe_refused: creation operation\z' }
+        $request = New-ProbePut $ids.apps.w0 'create-app-w0'; $request.Remove('operationId')
+        Refuses { & $t $request } '\As8_probe_refused: request fields\z'
+        foreach ($extra in @(@('bodyBytes', $utf8.GetBytes($body)), @('body', $body))) {
+            $request = New-ProbePut $ids.apps.w0 'create-app-w0'; $request[$extra[0]] = $extra[1]
+            Refuses { & $t $request } '\As8_probe_refused: request fields\z'
+        }
+        Assert ($sender.Sent.Count -eq $before) "a refused probe reached the sender: $($sender.Sent.Count - $before) requests"
+    }
+    $cases['F1: a failed job create is no creation, a Succeeded retry is, and any delete attempt forgets one'] = {
+        $arm = New-VLiteS8FakeArm
+        $arm.JobCreateFailures = 1
+        $sender = New-ProbeSender $arm
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $job = & $t @{ action = 'CreateExact'; id = $ids.job; body = (New-ProbeCreation $ids.job 'create-job-drv') }
+        Assert ($job.operationOutcome -ceq 'Failed') "the job create's outcome is $($job.operationOutcome)"
+        Assert ($null -eq (& $t (New-ProbeCreationRequest $ids.job))) 'a failed job create is a creation'
+        Refuses { & $t (New-ProbePut $ids.job 'create-job-drv') } '\As8_probe_refused: no creation in this process\z'
+        $null = & $t @{ action = 'DeleteExact'; id = $ids.job }
+        $null = & $t @{ action = 'CreateExact'; id = $ids.job; body = (New-ProbeCreation $ids.job 'create-job-drv-retry1') }
+        $markers = & $t (New-ProbeCreationRequest $ids.job)
+        Assert ($markers.operationId -ceq 'create-job-drv-retry1') "the retried job's creation names $($markers.operationId)"
+        $null = & $t @{ action = 'CreateExact'; id = $ids.apps.w0; body = (New-ProbeCreation $ids.apps.w0 'create-app-w0') }
+        $null = & $t @{ action = 'DeleteExact'; id = $ids.apps.w0 }
+        Assert ($null -eq (& $t (New-ProbeCreationRequest $ids.apps.w0))) 'a deleted resource is still a creation'
+        $null = & $t @{ action = 'CreateExact'; id = $ids.apps.gw; body = (New-ProbeCreation $ids.apps.gw 'create-app-gw') }
+        $arm.Faults.Add(@{ method = 'DELETE'; path = "$($ids.apps.gw)*"; status = 409; body = (ConvertTo-ErrorBody 'Conflict'); times = 1 })
+        Refuses { & $t @{ action = 'DeleteExact'; id = $ids.apps.gw } } 'DeleteExact failed: HTTP 409 Conflict'
+        Assert ($null -eq (& $t (New-ProbeCreationRequest $ids.apps.gw))) 'a failed delete attempt left the creation'
+        $before = $sender.Sent.Count
+        foreach ($pair in @(@($ids.apps.w0, 'create-app-w0'), @($ids.apps.gw, 'create-app-gw'))) {
+            Refuses { & $t (New-ProbePut $pair[0] $pair[1]) } '\As8_probe_refused: no creation in this process\z'
+        }
+        Assert ($sender.Sent.Count -eq $before) 'a probe of a forgotten creation reached the sender'
+    }
+    $cases['F2: ProbeCreation answers each creation''s markers, never its bytes, nothing for an ID never created, and sends nothing'] = {
+        $sender = New-ProbeSender (New-VLiteS8FakeArm)
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $created = [ordered]@{}
+        foreach ($type in @('Microsoft.ContainerRegistry/registries', 'Microsoft.ManagedIdentity/userAssignedIdentities',
+            'Microsoft.Storage/storageAccounts', 'Microsoft.Storage/storageAccounts/blobServices/containers',
+            'Microsoft.Authorization/roleAssignments', 'Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
+            $id = @($resources + $grants | Where-Object { $_.type -ceq $type })[0].id
+            $created[$id] = "create-$($created.Count)"
+            $null = & $t @{ action = 'CreateExact'; id = $id; body = (New-ProbeCreation $id $created[$id] 'fixture-secret-value') }
+        }
+        $before = $sender.Sent.Count
+        foreach ($id in @($created.Keys)) {
+            $markers = & $t (New-ProbeCreationRequest $id)
+            Assert ($markers -is [Collections.IDictionary] -and (Get-VLiteS8SortedKeys $markers) -ceq 'bodySha256,operationId,planSha256') "$id answered $(Get-VLiteS8SortedKeys $markers)"
+            Assert ($markers.operationId -ceq $created[$id] -and $markers.planSha256 -ceq ('b' * 64) -and $markers.bodySha256 -ceq ('c' * 64)) "$id answered other markers"
+        }
+        Assert ($null -eq (& $t (New-ProbeCreationRequest $ids.apps.gw))) 'an ID never created answered a creation'
+        $request = New-ProbeCreationRequest $ids.apps.w0; $request.method = 'GET'
+        Refuses { & $t $request } '\As8_probe_refused: request fields\z'
+        $request = New-ProbeCreationRequest $ids.apps.w0; $request.Remove('resourceGroup')
+        Refuses { & $t $request } '\As8_probe_refused: request fields\z'
+        $request = New-ProbeCreationRequest $ids.apps.w0; $request.subscriptionId = '00000000-0000-0000-0000-000000000000'
+        Refuses { & $t $request } '\As8_probe_refused: pins\z'
+        Refuses { & $t (New-ProbeCreationRequest $originalApp) } '\As8_probe_refused: original\z'
+        Refuses { & $t (New-ProbeCreationRequest "$root/providers/Microsoft.App/containerApps/other") } '\As8_probe_refused: not exact owned\z'
+        Assert ($sender.Sent.Count -eq $before) "ProbeCreation sent $($sender.Sent.Count - $before) requests"
+    }
+    $cases['Residual: a 2xx naming an operation is waited out with GETs only; one that can''t be, or a 202 naming none, is unknown'] = {
+        $sender = New-ProbeSender (New-VLiteS8FakeArm)
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $null = & $t @{ action = 'CreateExact'; id = $ids.apps.w0; body = (New-ProbeCreation $ids.apps.w0 'create-app-w0') }
+        $operations = "https://management.azure.com/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationStatuses"
+        $async = @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "$operations/a1?api-version=2024-03-01"; 'Retry-After' = '1' } }
+        $rows = @(
+            @('Azure-AsyncOperation on a 202', $async, @(@{ StatusCode = 200; Body = '{"status":"InProgress"}'; Headers = @{} },
+                @{ StatusCode = 200; Body = '{"status":"Succeeded"}'; Headers = @{} }), 'AzureAsyncOperation|Succeeded|'),
+            @('Location on a 201', @{ StatusCode = 201; Body = '{}'; Headers = @{ Location = "$operations/l1?api-version=2024-03-01" } },
+                @(@{ StatusCode = 202; Body = ''; Headers = @{} }, @{ StatusCode = 204; Body = ''; Headers = @{} }), 'Location|Succeeded|'),
+            @('a 202 naming no operation', @{ StatusCode = 202; Body = ''; Headers = @{} }, @(), '|unknown|accepted with no operation header'),
+            @('a foreign operation URL', @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = 'https://evil.example/subscriptions/x/op?api-version=1' } },
+                @(), 'AzureAsyncOperation|unknown|invalid ARM operation URL'),
+            @('an operation that failed', @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "$operations/a2?api-version=2024-03-01" } },
+                @(@{ StatusCode = 200; Body = '{"status":"Failed"}'; Headers = @{} }), 'AzureAsyncOperation|unknown|ARM operation Failed; refusing'),
+            @('an operation the provider no longer knows', @{ StatusCode = 202; Body = ''; Headers = @{ 'Azure-AsyncOperation' = "$operations/a3?api-version=2024-03-01" } },
+                @(@{ StatusCode = 404; Body = (ConvertTo-ErrorBody 'OperationNotFound'); Headers = @{} }), 'AzureAsyncOperation|unknown|ARM operation poll failed: HTTP 404 OperationNotFound'),
+            @('a 200 naming no operation', @{ StatusCode = 200; Body = '{}'; Headers = @{} }, @(), $null),
+            @('a 412 naming an operation', @{ StatusCode = 412; Body = (ConvertTo-ErrorBody 'PreconditionFailed')
+                Headers = @{ 'Azure-AsyncOperation' = "$operations/a4?api-version=2024-03-01" } }, @(), $null))
+        foreach ($row in $rows) {
+            $sender.Queue.Clear()
+            $sender.Queue.Enqueue($row[1])
+            foreach ($poll in $row[2]) { $sender.Queue.Enqueue($poll) }
+            $before = $sender.Sent.Count
+            $reply = & $t (New-ProbePut $ids.apps.w0 'create-app-w0')
+            $seen = $null
+            if ($null -ne $reply.operation) { $seen = "$($reply.operation.kind)|$($reply.operation.outcome)|$($reply.operation.error)" }
+            Assert ($reply.status -eq $row[1].StatusCode -and $seen -ceq $row[3]) "$($row[0]): the operation reads '$seen'"
+            $after = @(for ($i = $before + 1; $i -lt $sender.Sent.Count; $i++) { $sender.Sent[$i] })
+            Assert ($sender.Sent[$before].method -ceq 'PUT' -and $after.Count -eq @($row[2]).Count -and
+                @($after | Where-Object { $_.method -cne 'GET' -or -not $_.path.StartsWith("/subscriptions/$subscription/providers/Microsoft.App/locations/", [StringComparison]::Ordinal) }).Count -eq 0) "$($row[0]): the wait sent $($after.Count) requests, not only its GETs"
+            Assert ($sender.Queue.Count -eq 0) "$($row[0]): a scripted answer was left"
+        }
+    }
+    foreach ($name in @($cases.Keys)) {
+        try { $null = & $cases[$name] } catch { $failures.Add("$name : $($_.Exception.Message)") }
+    }
+    if ($failures.Count -gt 0) { throw "probe binding: $($failures.Count) of $($cases.Count) failed: $($failures -join ' || ')" }
+}
 function Test-ProbeTransport {
+    Test-ProbeBinding
     $arm = New-VLiteS8FakeArm
     $requests = [Collections.Generic.List[object]]::new()
     $answer = @{ StatusCode = 412; Body = " {`"error`":{`"code`":`"ConditionNotMet`"}} `n"
         Headers = @{ Location = 'https://management.azure.com/never-follow'; 'Azure-AsyncOperation' = 'https://management.azure.com/never-poll' } }
+    # Each target is created through the transport first, over the fake ARM; then every answer is the scripted one.
+    $mode = @{ create = $true }
     $send = {
         param($Method, $Path, $Body, $Headers)
+        if ($mode.create) { return (& $arm.Send $Method $Path $Body $Headers) }
         $requests.Add(@{ method = $Method; path = $Path; body = $Body; headers = $Headers })
         return $answer
     }.GetNewClosure()
     $driver = "$root/providers/Microsoft.App/jobs/vha-s8-$runId-drv-create-1"
     $unprobedEnvironment = "$root/providers/Microsoft.App/managedEnvironments/owned-but-not-probe"
     $transport = New-VLiteS8ArmTransport -Send $send -OwnedIds @($owned + $driver + $unprobedEnvironment) -Sleep $sleep
-    $bytes = [Text.UTF8Encoding]::new($false, $true).GetBytes(" {`"properties`":{`"note`":`"caf$([char]0xe9)`"}} `n")
-    function Probe-Request([string]$Id) {
-        @{ action = 'ProbePut'; method = 'PUT'; id = $Id; headerName = 'If-None-Match'; headerValue = '*'
-            bodyBytes = $bytes; subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group }
-    }
     $types = @('Microsoft.ContainerRegistry/registries', 'Microsoft.ManagedIdentity/userAssignedIdentities',
         'Microsoft.Storage/storageAccounts', 'Microsoft.Storage/storageAccounts/blobServices/containers',
         'Microsoft.Authorization/roleAssignments', 'Microsoft.App/containerApps', 'Microsoft.App/jobs')
+    $creations = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $operationOf = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($id in @(@(foreach ($type in $types) { @($resources + $grants | Where-Object { $_.type -ceq $type })[0].id }) + $ids.apps.w0)) {
+        if ($creations.ContainsKey($id)) { continue }
+        $operationOf[$id] = 'create-' + $id.Substring($id.LastIndexOf('/') + 1)
+        $creations[$id] = New-ProbeCreation $id $operationOf[$id] 'fixture-secret-value'
+        $null = & $transport @{ action = 'CreateExact'; id = $id; body = $creations[$id] }
+    }
+    $mode.create = $false
+    function Probe-Request([string]$Id) {
+        $operation = 'create-never'
+        if ($operationOf.ContainsKey($Id)) { $operation = $operationOf[$Id] }
+        New-ProbePut $Id $operation
+    }
     foreach ($type in $types) {
         $target = @($resources + $grants | Where-Object { $_.type -ceq $type })[0].id
         foreach ($pair in @(@('If-None-Match', '*'), @('If-Match', '"vlite-s8-probe-mismatch"'))) {
@@ -49,11 +252,11 @@ function Test-ProbeTransport {
             $request.headerName = $pair[0]; $request.headerValue = $pair[1]
             $before = $requests.Count
             $reply = & $transport $request
-            Assert ($reply.status -eq 412 -and $reply.errorCode -ceq 'ConditionNotMet' -and
+            Assert ($reply.status -eq 412 -and $reply.errorCode -ceq 'ConditionNotMet' -and $null -eq $reply.operation -and
                 [Linq.Enumerable]::SequenceEqual([byte[]]$reply.bytes, $utf8.GetBytes($answer.Body))) 'probe reply is not exact'
             Assert ($requests.Count -eq $before + 1 -and $requests[$before].method -ceq 'PUT' -and
                 $requests[$before].path -ceq (Get-VLiteS8ArmExactPath $target) -and
-                $requests[$before].body -ceq ([Text.UTF8Encoding]::new($false, $true).GetString($bytes)) -and
+                [string]::Equals($requests[$before].body, $creations[$target], [StringComparison]::Ordinal) -and
                 $requests[$before].headers.Count -eq 1 -and $requests[$before].headers[$pair[0]] -ceq $pair[1]) 'probe wire request changed'
         }
         $before = $requests.Count
@@ -66,9 +269,9 @@ function Test-ProbeTransport {
     $null = $hostileOwned.Add($originalApp)
     Refuses { Assert-VLiteS8ArmProbeTarget @{ Owned = $hostileOwned } $originalApp } 's8_probe_refused: original'
     $missingAction = Probe-Request $ids.apps.w0; $missingAction.Remove('action')
-    Refuses { Assert-VLiteS8ArmProbeRequest $missingAction 'PUT' @('action', 'method', 'id', 'headerName', 'headerValue', 'bodyBytes', 'subscriptionId', 'resourceGroup') } 's8_probe_refused'
+    Refuses { Assert-VLiteS8ArmProbeRequest $missingAction 'PUT' @('action', 'method', 'id', 'operationId', 'headerName', 'headerValue', 'subscriptionId', 'resourceGroup') } 's8_probe_refused'
     $refused = $requests.Count
-    foreach ($field in 'method', 'subscriptionId', 'resourceGroup', 'headerName', 'headerValue', 'bodyBytes') {
+    foreach ($field in 'method', 'subscriptionId', 'resourceGroup', 'headerName', 'headerValue', 'operationId') {
         foreach ($value in @($null, 'wrong', '')) {
             $request = Probe-Request $ids.apps.w0
             $request[$field] = $value
@@ -77,7 +280,7 @@ function Test-ProbeTransport {
         $request = Probe-Request $ids.apps.w0; $request.Remove($field)
         Refuses { & $transport $request } 's8_probe_refused'
     }
-    foreach ($extra in 'headers', 'body', 'apiVersion', 'onAccepted', 'unexpected') {
+    foreach ($extra in 'headers', 'body', 'bodyBytes', 'apiVersion', 'onAccepted', 'unexpected') {
         $request = Probe-Request $ids.apps.w0; $request[$extra] = @{'If-Match' = '*'}
         Refuses { & $transport $request } 's8_probe_refused'
     }
@@ -92,11 +295,6 @@ function Test-ProbeTransport {
         Refuses { & $transport @{ action = 'ReadRaw'; method = 'GET'; path = (Get-VLiteS8ArmExactPath $bad)
             subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group } } 's8_probe_refused|not an exact'
     }
-    foreach ($badBytes in @([byte[]]@(0xc3, 0x28), [byte[]](@(123,34,120,34,58,34,195,34,125)),
-        [int[]]$bytes, $utf8.GetBytes('not json'), $utf8.GetBytes('[]'), $utf8.GetBytes('[{}]'), $utf8.GetBytes('{"x":1,"x":2}'))) {
-        $request = Probe-Request $ids.apps.w0; $request.bodyBytes = $badBytes
-        Refuses { & $transport $request } 's8_probe_refused'
-    }
     $request = Probe-Request $ids.apps.w0; $request.headerName = 'if-none-match'
     Refuses { & $transport $request } 's8_probe_refused'
     $request = Probe-Request $ids.apps.w0; $request.headerName = 'If-Match'
@@ -106,16 +304,29 @@ function Test-ProbeTransport {
         $answer.StatusCode = $status; $answer.Body = ''
         $before = $requests.Count
         $reply = & $transport (Probe-Request $ids.apps.w0)
-        Assert ($reply.status -eq $status -and $reply.bytes.Length -eq 0 -and $reply.errorCode -ceq '' -and
-            $requests.Count -eq $before + 1) 'probe retried or followed operation header'
+        # A 2xx is waited out only on a valid ARM operation URL: this one is refused before any GET.
+        $expected = $null
+        if ($status -lt 300) { $expected = 'unknown|invalid ARM operation URL' }
+        $seen = $null
+        if ($null -ne $reply.operation) { $seen = "$($reply.operation.outcome)|$($reply.operation.error)" }
+        Assert ($reply.status -eq $status -and $reply.bytes.Length -eq 0 -and $reply.errorCode -ceq '' -and $seen -ceq $expected -and
+            $requests.Count -eq $before + 1) 'probe retried, or followed an operation header it may not'
     }
     $answer.Body = '{"error":{"code":"Provider_Code/Child"}}'
     $reply = & $transport (Probe-Request $ids.apps.w0)
     Assert ($reply.errorCode -ceq 'Provider_Code/Child') 'probe changed the provider error.code'
     $failCalls = @{ count = 0 }
     $deadlineMessage = $script:VLiteS8BodyDeadlineError
-    $fail = { param($m, $p, $b, $h) $failCalls.count++; throw $deadlineMessage }.GetNewClosure()
+    $failArm = New-VLiteS8FakeArm
+    $failMode = @{ create = $true }
+    $fail = {
+        param($m, $p, $b, $h)
+        if ($failMode.create) { return (& $failArm.Send $m $p $b $h) }
+        $failCalls.count++; throw $deadlineMessage
+    }.GetNewClosure()
     $failed = New-VLiteS8ArmTransport -Send $fail -OwnedIds $owned -Sleep $sleep
+    $null = & $failed @{ action = 'CreateExact'; id = $ids.apps.w0; body = $creations[$ids.apps.w0] }
+    $failMode.create = $false
     Refuses { & $failed (Probe-Request $ids.apps.w0) } 'response body not read before its deadline'
     Assert ($failCalls.count -eq 1) 'probe repeated a failed body read'
     $answer.StatusCode = 200
@@ -194,15 +405,17 @@ function Test-ProbeTransport {
         Refuses { & $transport @{ action = 'ReadRaw'; method = 'GET'; path = ((Get-VLiteS8ArmExactPath $ids.apps.w0) + $suffix)
             subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group } } 's8_probe_refused'
     }
-    $fakeTransport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $owned -Sleep $sleep
+    # The fake ARM's own conditionals: each probe target created through the transport, then probed, and nothing changes.
+    $fakeArm = New-VLiteS8FakeArm
+    $fakeTransport = New-VLiteS8ArmTransport -Send $fakeArm.Send -OwnedIds $owned -Sleep $sleep
     foreach ($type in $types) {
         $target = @($resources + $grants | Where-Object { $_.type -ceq $type })[0].id
-        Add-VLiteS8FakeArmItem $arm $target $type @{ name = $target.Split('/')[-1]; properties = @{} }
-        $before = $arm.Serial
+        $null = & $fakeTransport @{ action = 'CreateExact'; id = $target; body = $creations[$target] }
+        $before = $fakeArm.Serial
         foreach ($pair in @(@('If-None-Match', '*'), @('If-Match', '"vlite-s8-probe-mismatch"'))) {
             $r = Probe-Request $target; $r.headerName = $pair[0]; $r.headerValue = $pair[1]
             $reply = & $fakeTransport $r
-            Assert ($reply.status -eq 412 -and $reply.errorCode -ceq 'PreconditionFailed' -and $arm.Serial -eq $before) 'fake conditional probe changed resource'
+            Assert ($reply.status -eq 412 -and $reply.errorCode -ceq 'PreconditionFailed' -and $fakeArm.Serial -eq $before) 'fake conditional probe changed resource'
         }
     }
     Assert (@(& $fakeTransport @{ action = 'ProbeList'; method = 'GET'; path = "$($ids.apps.w0)/revisions?api-version=2024-03-01"
@@ -215,6 +428,11 @@ function Test-ProbeTransport {
     if ($limits.Handler -isnot [scriptblock]) { throw 'probe fixture: no offline handler seam' }
     $limits.Token = 'offline-fixture'; $limits.TokenAt = [DateTime]::UtcNow
     $live = New-VLiteS8ArmTransport -Send $sender -OwnedIds $owned -Sleep $sleep
+    # The live transport's own creation first: the create's 201, then the exact GET that confirms it.
+    $present = $utf8.GetBytes((ConvertTo-Json -Compress -Depth 10 @{ id = $ids.apps.w0; properties = @{ provisioningState = 'Succeeded' } }))
+    $handler.Enqueue((New-VLiteS8FakeResponse 201 @{} (New-VLiteS8FakeBody $present)))
+    $handler.Enqueue((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody $present)))
+    $null = & $live @{ action = 'CreateExact'; id = $ids.apps.w0; body = $creations[$ids.apps.w0] }
     $octets = [byte[]](@(0xef, 0xbb, 0xbf) + $utf8.GetBytes('{"error":{"code":"ProbeCode"}}'))
     $handler.Enqueue((New-VLiteS8FakeResponse 400 @{} (New-VLiteS8FakeBody $octets)))
     $reply = & $live (Probe-Request $ids.apps.w0)
@@ -233,7 +451,7 @@ function Test-ProbeTransport {
     $limits.MaxBytes = 16MB
     $handler.Enqueue((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody ([byte[]]@(0xc3, 0x28)))))
     Refuses { & $live (Probe-Request $ids.apps.w0) } 'ARM response is not valid UTF-8'
-    Assert ($handler.Requests.Count -eq 4) 'live probes replayed an exchange'
+    Assert ($handler.Requests.Count -eq 6) 'live probes replayed an exchange'
 }
 $utf8 = [Text.UTF8Encoding]::new($false)
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-arm-' + [guid]::NewGuid().ToString('N'))
@@ -275,7 +493,7 @@ try {
 P00 @@ transport @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only probe control
 P01 @@ transport @@ $Request.Count -ne $allowed.Count @@ $false
 P02 @@ transport @@ -not $allowed.Contains($key) @@ $false
-P03 @@ transport @@ if (-not [string]::Equals($Request.method, $Method, [StringComparison]::Ordinal)) @@ if ($false)
+P03 @@ transport @@ -not [string]::Equals($Request.method, $Method, [StringComparison]::Ordinal) @@ $false
 P04 @@ transport @@ [string]::Equals($Request.subscriptionId, $script:VLiteS8Subscription, [StringComparison]::Ordinal) @@ $true
 P05 @@ transport @@ [string]::Equals($Request.resourceGroup, $script:VLiteS8Group, [StringComparison]::Ordinal) @@ $true
 P06 @@ transport @@ [string]::Equals($Id, $original.id, [StringComparison]::OrdinalIgnoreCase) @@ $false
@@ -285,18 +503,33 @@ P09 @@ transport @@ $Id -cmatch '/vha-s8-[0-9a-f]{12}-drv-[a-z0-9-]+-[0-9]+\z' @
 P10 @@ transport @@ if (-not ($none -or $match)) @@ if ($false)
 P11 @@ transport @@ [string]::Equals($Request.headerName, 'If-None-Match', [StringComparison]::Ordinal) @@ [string]::Equals($Request.headerName, 'If-None-Match', [StringComparison]::OrdinalIgnoreCase)
 P12 @@ transport @@ [string]::Equals($Request.headerValue, '"vlite-s8-probe-mismatch"', [StringComparison]::Ordinal) @@ [string]::Equals($Request.headerValue, '*', [StringComparison]::Ordinal)
-P13 @@ transport @@ if ($Request.bodyBytes -isnot [byte[]]) { throw 's8_probe_refused: body bytes' } @@ <nothing>
-P14 @@ transport @@ [Text.UTF8Encoding]::new($false, $true).GetString($Request.bodyBytes) @@ [Text.UTF8Encoding]::new($false, $false).GetString($Request.bodyBytes)
-P15 @@ transport @@ if (-not $body.TrimStart().StartsWith('{', [StringComparison]::Ordinal)) @@ if ($false)
-P16 @@ transport @@ $document = @(ConvertFrom-VLiteS8Json $body) @@ $document = @(@{})
 P17 @@ transport @@ $headers = @{}; $headers[$Request.headerName] = $Request.headerValue @@ $headers = @{'If-Unmodified-Since' = 'now'}; $headers[$Request.headerName] = $Request.headerValue
-P18 @@ transport @@ 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $body $headers @@ 'PUT' "$($Request.id)?api-version=2025-01-01" $body $headers
-P19 @@ transport @@ 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $body $headers @@ 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $body.Trim() $headers
+P18 @@ transport @@ 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body $headers @@ 'PUT' "$($Request.id)?api-version=2025-01-01" $creation.body $headers
+P19 @@ transport @@ 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body $headers @@ 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body.Replace('fixture-secret-value', '') $headers
 P20 @@ transport @@ status = $Response.StatusCode; bytes = $bytes; headers = $headers; errorCode @@ status = 200; bytes = $bytes; headers = $headers; errorCode
 P21 @@ transport @@ bytes = $bytes; headers = $headers; errorCode @@ bytes = [Text.Encoding]::UTF8.GetBytes($body.Trim()); headers = $headers; errorCode
 P22 @@ transport @@ $errorCode = $document[0].error.code @@ $errorCode = ''
-P23 @@ transport @@ return (ConvertTo-VLiteS8ArmRawReply $response) @@ $null = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $body $headers; return (ConvertTo-VLiteS8ArmRawReply $response)
-P24 @@ transport @@ return (ConvertTo-VLiteS8ArmRawReply $response) @@ $null = Complete-VLiteS8ArmResponse $State $response $Request; return (ConvertTo-VLiteS8ArmRawReply $response)
+P23 @@ transport @@ $reply = ConvertTo-VLiteS8ArmRawReply $response @@ $null = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body $headers; $reply = ConvertTo-VLiteS8ArmRawReply $response
+P24 @@ transport @@ $reply = ConvertTo-VLiteS8ArmRawReply $response @@ $null = Complete-VLiteS8ArmResponse $State $response $Request; $reply = ConvertTo-VLiteS8ArmRawReply $response
+B01 @@ transport @@ $readback = Wait-VLiteS8ArmState $State $Id 'Present' @@ $readback = Wait-VLiteS8ArmState $State $Id 'Present'; return $readback
+B02 @@ transport @@ if ([string]::Equals($outcome, 'Succeeded', [StringComparison]::Ordinal)) { Register-VLiteS8ArmCreation @@ if ($true) { Register-VLiteS8ArmCreation
+B03 @@ transport @@ $null = $State.Created.Remove($Id) @@ $null = $Id
+B04 @@ transport @@ $markers = Get-VLiteS8ArmMarkers $Type $document[0] (ConvertTo-VLiteS8ArmTags $document[0].tags) @@ $null = $document
+B05 @@ transport @@ if ($null -eq $creation) { throw 's8_probe_refused: no creation in this process' } @@ if ($null -eq $creation) { $creation = @{ body = '{}'; operationId = $Request.operationId } }
+B06 @@ transport @@ -not [string]::Equals($creation.operationId, $Request.operationId, [StringComparison]::Ordinal) @@ $false
+B07 @@ transport @@ if ($Request.operationId -isnot [string] -or $creation.operationId -isnot [string] -or @@ if (
+B08 @@ transport @@ 'PUT' @('action', 'method', 'id', 'operationId', 'headerName' @@ 'PUT' @('action', 'method', 'id', 'bodyBytes', 'headerName'
+B09 @@ transport @@ if ($State.Created -isnot [Collections.Generic.Dictionary[string, object]] -or -not $State.Created.TryGetValue($Id, [ref]$creation)) { return $null } @@ if (-not $State.Created.TryGetValue($Id, [ref]$creation)) { $creation = @($State.Created.Values)[0] }
+C01 @@ transport @@ return @{ operationId = $creation.operationId; planSha256 = $creation.planSha256; bodySha256 = $creation.bodySha256 } @@ return $creation
+C02 @@ transport @@ Assert-VLiteS8ArmProbeRequest $Request '' @('action', 'id', 'subscriptionId', 'resourceGroup') @@ $null = $Request
+C03 @@ transport @@ $null = Assert-VLiteS8ArmProbeTarget $State ([string]$Request.id) @@ $null = $Request
+C04 @@ transport @@ $Method.Length -gt 0 -and -not @@ $Method.Length -eq 0 -or -not
+W01 @@ transport @@ if ($response.StatusCode -ge 200 -and $response.StatusCode -le 299) { $reply.operation = Wait-VLiteS8ArmProbeOperation $State $response } @@ <nothing>
+W02 @@ transport @@ $response.StatusCode -le 299) { $reply.operation @@ $response.StatusCode -le 201) { $reply.operation
+W03 @@ transport @@ if ($Response.StatusCode -eq 202) { return @{ kind = $null; outcome = 'unknown'; error = 'accepted with no operation header' } } @@ <nothing>
+W04 @@ transport @@ try { $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers } @@ try { $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers -AllowFailure }
+W05 @@ transport @@ catch { return @{ kind = $kind; outcome = 'unknown'; error = $_.Exception.Message } } @@ catch { throw }
+W06 @@ transport @@ elseif ($Response.Headers['Location']) { $url = [string]$Response.Headers['Location']; $kind = 'Location' } @@ <nothing>
 L01 @@ transport @@ $Path.Length -gt 4096 -or $Path -cmatch @@ $false -or $Path -cmatch
 L02 @@ transport @@ if ($List -and -not ( @@ if ($false -and -not (
 L03 @@ transport @@ \A(?:api-version|\$skiptoken|%24skiptoken)\z @@ \A(?:api-version|\$skiptoken|%24skiptoken|extra|\$filter|%24filter)\z
