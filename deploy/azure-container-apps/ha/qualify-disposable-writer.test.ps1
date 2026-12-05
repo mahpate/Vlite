@@ -1022,9 +1022,9 @@ try {
         Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED' -and
             $live.exclusiveResourceGroup -eq $false) "$mode touched transport or did not refuse"
     }
-    # With the attestation, Rehearsal refuses next unless every default seam finds its live functions. Until R2b's probes
-    # and S3's cleanup land, it refuses as not wired: a rehearsal never creates what it can't then probe or clean up.
-    $unwiredRehearsal = 's8_rehearsal_refused: not wired: Invoke-VLiteS8SafetyProbes, New-VLiteS8SafetyProbeSeams, Test-VLiteS8EvidenceExportRequired, Invoke-VLiteS8Cleanup'
+    # With the attestation, Rehearsal refuses next unless every default seam finds its live functions. Until S3's cleanup
+    # lands, it refuses as not wired: a rehearsal never creates what it can't then export or clean up.
+    $unwiredRehearsal = 's8_rehearsal_refused: not wired: Test-VLiteS8EvidenceExportRequired, Invoke-VLiteS8Cleanup'
     $live = Invoke-VLiteS8Qualification Rehearsal $manifest $scratch $local $deny -AttestExclusiveResourceGroup
     Assert ((@($live.reasons) -join '|') -ceq $unwiredRehearsal -and $live.status -ceq 'S8_REFUSED' -and $live.azureCalls -eq 0 -and
         $script:Calls.Count -eq 0 -and $live.exclusiveResourceGroup -eq $true) "Rehearsal ran unwired: $($live.reasons -join '; ')"

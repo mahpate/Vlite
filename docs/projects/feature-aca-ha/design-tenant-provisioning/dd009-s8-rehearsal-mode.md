@@ -113,7 +113,8 @@ None of these writes anything into the run folder or reaches phase 2.
 The module calls functions that other slices own:
 
 - QDW's `Invoke-VLiteS8PhaseTwo`, with its `-StepGate` and `-AttestExclusiveResourceGroup`;
-- R2b's `Invoke-VLiteS8SafetyProbes` and `New-VLiteS8SafetyProbeSeams`;
+- R2b's `Invoke-VLiteS8SafetyProbes` and `New-VLiteS8SafetyProbeSeams` (`s8-safety-probes.ps1`, which this module
+  loads);
 - S3's `Test-VLiteS8EvidenceExportRequired` and `Invoke-VLiteS8Cleanup` (`s8-cleanup.ps1`);
 - the exporter's `Export-VLiteS8Evidence` (`s8-evidence-export.ps1`).
 
@@ -123,8 +124,9 @@ Before anything else after the attestation, `Assert-VLiteS8RehearsalWired` check
 - phase 2 takes `-StepGate`, `-AttestExclusiveResourceGroup`, `-AllowNoProducerPolicy` and `-Result`.
 
 Otherwise it refuses `s8_rehearsal_refused: not wired: <names>`, naming each missing function. So a rehearsal never
-creates what it can't then probe, export or clean up. Until R2b's probes and S3's cleanup are on the line,
-`-Mode Rehearsal` refuses this way. The suite replaces each of these with a seam, so it doesn't depend on them.
+creates what it can't then probe, export or clean up. Until S3's cleanup is on the line, `-Mode Rehearsal` refuses
+this way, naming `Test-VLiteS8EvidenceExportRequired` and `Invoke-VLiteS8Cleanup`. The suite replaces each of these
+with a seam, so it doesn't depend on them.
 
 QDW loads this module after the foundation, and `-Mode Rehearsal` runs `Invoke-VLiteS8Rehearsal` through
 `Invoke-VLiteS8Qualification`. The command line is:
@@ -171,6 +173,15 @@ The mutants weaken each refusal, the window's boundary and checks, the stop clas
 the export decision and the run folder it is given, the controller observations, the phase-1-only test, the export
 folder and manifest checks, the limits' rounding, the result and probe files, the call counter, the plain form, and the
 wiring check's three parts (a replaced seam, phase 2's parameters, and the call itself).
+
+## Not done
+
+- `-Mode Plan` prints phase 2's command list but not the rehearsal's own requests: the C4 collection, the safety
+  probes, the export and cleanup ([`dd009-s8-rehearsal.md`](dd009-s8-rehearsal.md), slice R2).
+- S3's cleanup and phase 1's postflight, with `-Mode Cleanup` (ruling 5), aren't on the line yet; see
+  [Wiring](#wiring).
+- S2's capacity port must fill phase 2's `writerImageCapacity`. Without it, phase 2 stops at the platform check,
+  before the checkpoint's no-policy stop, so no rehearsal reaches its planned stop.
 
 ## Residual trust
 

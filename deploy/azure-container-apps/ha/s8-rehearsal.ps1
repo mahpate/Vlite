@@ -32,6 +32,7 @@ if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptR
 . (Join-Path $PSScriptRoot 's8-go.ps1')
 . (Join-Path $PSScriptRoot 's8-evidence-dir.ps1')
 . (Join-Path $PSScriptRoot 's8-evidence-export.ps1')
+. (Join-Path $PSScriptRoot 's8-safety-probes.ps1')
 
 $script:VLiteS8RehearsalSchema = 'vlite.s8-rehearsal/1'
 $script:VLiteS8RehearsalResultName = 'phase2-result.json'
