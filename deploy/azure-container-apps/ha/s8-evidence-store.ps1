@@ -9,9 +9,13 @@ writer (Storage Blob Data Contributor on the container) and drv only reads. Noth
 Key, SAS or account-key authorization; a target, URL or header that would refuses.
 
 Assert-VLiteS8EvidenceTarget Target                 -> refuses `target` unless exactly @{account; container; prefix}
-New-VLiteS8EvidenceSender [TimeoutSeconds]          -> the live Send(method, url, body, headers)
-New-VLiteS8EvidencePublisher Target [Send] [Sleep]  -> the C4 Publish(name, bytes, media_type)
-Read-VLiteS8EvidenceObject Target Ref [Send]        -> an ArtifactRef's exact bytes, checked as packet B checks them
+New-VLiteS8EvidenceSender [TimeoutSeconds] [-Log]   -> the live Send(method, url, body, headers)
+New-VLiteS8EvidencePublisher Target [Send] [Sleep] [-Log] -> the C4 Publish(name, bytes, media_type)
+Read-VLiteS8EvidenceObject Target Ref [Send] [-Log] -> an ArtifactRef's exact bytes, checked as packet B checks them
+
+-Log is the raw CI job log's path alone (decision 41 W2, the coordinator's ruling of 2026-12-04): its objects are
+text/plain only, of at most 64 MiB, the bound D9's S7 reader has for the log. Every other object keeps the 16 MiB
+bound and the three media types. A -Log publisher or reader given its own Send needs a -Log Send.
 
 A Send returns @{ StatusCode = <int>; Headers = <case-insensitive map>; Body = <byte[]> }. The live one
 sends only GET and PUT, only to https://<account>.blob.core.windows.net/, with an Azure CLI token for
@@ -52,6 +56,9 @@ $script:VLiteS8EvidenceBodySeconds = 60
 $script:VLiteS8EvidenceAttempts = 3
 $script:VLiteS8EvidenceBackoffSeconds = 2
 $script:VLiteS8EvidenceMediaTypes = @('application/json', 'application/x-ndjson', 'text/plain')
+# The log path (-Log): a raw CI job log, retained as text/plain within D9's 64 MiB log bound (decision 41 W2).
+$script:VLiteS8EvidenceLogMaxBytes = 64MB
+$script:VLiteS8EvidenceLogMediaTypes = @('text/plain')
 # A strong ETag exactly as the service returns it: quoted, at most 128 characters (C4's ETag grammar).
 $script:VLiteS8EvidenceEtagPattern = '\A"[\x21-\x7e]{1,126}"\z'
 # Container names: 3-63 lowercase letters, digits and single hyphens, alphanumeric at both ends.
@@ -59,6 +66,12 @@ $script:VLiteS8EvidenceContainerPattern = '[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,
 # A path segment never ends in '.': .NET Framework's Uri strips a segment's trailing dots, so 5.1 would
 # address another blob. That also refuses the '.' and '..' segments.
 $script:VLiteS8EvidenceSegmentPattern = '[a-z0-9._-]*[a-z0-9_-]'
+
+function Get-VLiteS8EvidenceLimits([switch]$Log) {
+    # The log path's bound and media type, or every other object's.
+    if ($Log) { return @{ MaxBytes = $script:VLiteS8EvidenceLogMaxBytes; MediaTypes = $script:VLiteS8EvidenceLogMediaTypes } }
+    return @{ MaxBytes = $script:VLiteS8EvidenceMaxBytes; MediaTypes = $script:VLiteS8EvidenceMediaTypes }
+}
 
 function Assert-VLiteS8EvidenceTarget($Target) {
     # get_Keys and get_Count: a key named Keys or Count would otherwise answer .Keys or .Count itself.
@@ -239,9 +252,10 @@ function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte
 function New-VLiteS8EvidenceSender {
     # The live Send. TokenRunner (Azure CLI), Exchange (the HttpClient request) and Clock are the suites'
     # seams; the defaults are the live ones. The token stays in this closure only. BodyDeadlineMilliseconds bounds
-    # each response body's read (coordinator ruling 5); the suites shorten it.
+    # each response body's read (coordinator ruling 5); the suites shorten it. -Log sends and reads the log path's
+    # bodies: text/plain only, within the 64 MiB log bound.
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner, [scriptblock]$Exchange, [scriptblock]$Clock,
-        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8EvidenceBodySeconds)
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8EvidenceBodySeconds, [switch]$Log)
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -251,10 +265,11 @@ function New-VLiteS8EvidenceSender {
         }
     }
     if ($null -eq $Clock) { $Clock = { [DateTime]::UtcNow } }
+    $limits = Get-VLiteS8EvidenceLimits -Log:$Log
     $state = @{ TokenArguments = (Get-VLiteS8EvidenceTokenArguments); TokenRunner = $TokenRunner; Exchange = $Exchange; Clock = $Clock
-        Timeout = $TimeoutSeconds; MaxBytes = $script:VLiteS8EvidenceMaxBytes; BodyDeadline = $BodyDeadlineMilliseconds
+        Timeout = $TimeoutSeconds; MaxBytes = $limits.MaxBytes; BodyDeadline = $BodyDeadlineMilliseconds
         Version = $script:VLiteS8EvidenceVersion
-        MediaTypes = $script:VLiteS8EvidenceMediaTypes; Token = $null; TokenAt = [DateTime]::MinValue
+        MediaTypes = $limits.MediaTypes; Token = $null; TokenAt = [DateTime]::MinValue
         Invoke = ${function:Invoke-VLiteS8EvidenceSend} }
     return {
         param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
@@ -262,16 +277,17 @@ function New-VLiteS8EvidenceSender {
     }.GetNewClosure()
 }
 
-function New-VLiteS8EvidenceState($Target, [scriptblock]$Send, [scriptblock]$Sleep) {
+function New-VLiteS8EvidenceState($Target, [scriptblock]$Send, [scriptblock]$Sleep, [switch]$Log) {
     # The closures carry their constants and functions: a closure sees neither this file's script scope nor,
     # outside -File, its functions.
     Assert-VLiteS8EvidenceTarget $Target
-    if ($null -eq $Send) { $Send = New-VLiteS8EvidenceSender }
+    if ($null -eq $Send) { $Send = New-VLiteS8EvidenceSender -Log:$Log }
     if ($null -eq $Sleep) { $Sleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds } }
+    $objectLimits = Get-VLiteS8EvidenceLimits -Log:$Log
     return @{ Base = "https://$($Target['account']).blob.core.windows.net/$($Target['container'])/$($Target['prefix'])"
-        Send = $Send; Sleep = $Sleep; Version = $script:VLiteS8EvidenceVersion; MaxBytes = $script:VLiteS8EvidenceMaxBytes
+        Send = $Send; Sleep = $Sleep; Version = $script:VLiteS8EvidenceVersion; MaxBytes = $objectLimits.MaxBytes
         Attempts = $script:VLiteS8EvidenceAttempts; BackoffSeconds = $script:VLiteS8EvidenceBackoffSeconds
-        MediaTypes = $script:VLiteS8EvidenceMediaTypes; EtagPattern = $script:VLiteS8EvidenceEtagPattern
+        MediaTypes = $objectLimits.MediaTypes; EtagPattern = $script:VLiteS8EvidenceEtagPattern
         Publish = ${function:Invoke-VLiteS8EvidencePublish} }
 }
 
@@ -341,19 +357,19 @@ function Invoke-VLiteS8EvidencePublish($State, [string]$Name, [byte[]]$Bytes, [s
     throw 's8_evidence_refused: unavailable'
 }
 
-function New-VLiteS8EvidencePublisher($Target, [scriptblock]$Send, [scriptblock]$Sleep) {
+function New-VLiteS8EvidencePublisher($Target, [scriptblock]$Send, [scriptblock]$Sleep, [switch]$Log) {
     # The C4 Publish (New-VLiteS8C4Retention): name, bytes, media type in; the ETag, exactly, out.
-    $state = New-VLiteS8EvidenceState $Target $Send $Sleep
+    $state = New-VLiteS8EvidenceState $Target $Send $Sleep -Log:$Log
     return {
         param([string]$Name, [byte[]]$Bytes, [string]$MediaType)
         & $state.Publish $state $Name $Bytes $MediaType
     }.GetNewClosure()
 }
 
-function Read-VLiteS8EvidenceObject($Target, $Ref, [scriptblock]$Send) {
+function Read-VLiteS8EvidenceObject($Target, $Ref, [scriptblock]$Send, [switch]$Log) {
     # Packet B's check of one ArtifactRef: a bounded GET of {prefix}{name} with no conditional header
     # (decision 36 amendment 2), then the name, length, raw SHA-256, ETag and Content-Type, exactly.
-    $state = New-VLiteS8EvidenceState $Target $Send $null
+    $state = New-VLiteS8EvidenceState $Target $Send $null -Log:$Log
     $fields = @('name', 'raw_sha256', 'byte_length', 'media_type', 'retention_revision')
     if ($Ref -isnot [Collections.IDictionary] -or $Ref.get_Count() -ne $fields.Count) { throw 's8_evidence_refused: readback' }
     foreach ($key in @($Ref.get_Keys())) {
