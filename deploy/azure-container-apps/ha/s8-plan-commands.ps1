@@ -607,7 +607,8 @@ function Get-VLiteS8SafetyProbeCommands($Plan) {
     # none here. A probe that changed its target, or any 2xx, stops the probing. The targets come in the runner's order:
     # the table's, with the grant ($script:VLiteS8SafetyProbeLast) last (the coordinator's ruling on call 4).
     $commands = @()
-    $targets = @(Get-VLiteS8SafetyProbePlanTargets $Plan)
+    # The list itself (the function returns it with a comma): @() around the call would nest it as one element.
+    $targets = Get-VLiteS8SafetyProbePlanTargets $Plan
     $ordered = @($targets | Where-Object { -not [string]::Equals([string]$_.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal) }) +
         @($targets | Where-Object { [string]::Equals([string]$_.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal) })
     foreach ($entry in $ordered) {
