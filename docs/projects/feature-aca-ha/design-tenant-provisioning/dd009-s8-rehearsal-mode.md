@@ -97,8 +97,12 @@ Cleanup is never gated. Its elapsed time is recorded, and `cleanupOverrun` is tr
 `Invoke-VLiteS8Rehearsal -Inputs -InputRoot -LocalState -Transport -LedgerPath -BaselinePath
 -AttestExclusiveResourceGroup [-Seams] [-Record]`
 
-- `InputRoot` is the manifest's directory. It must be the run's private folder (ruling 11): it passes
-  `Test-VLiteS8EvidenceDirectory` (`s8-evidence-dir.ps1`) and is named by the run ID.
+- `InputRoot` is the manifest's directory. It must be the run's private folder (ruling 11), admitted as its creation
+  admits it: it passes `Assert-VLiteS8EvidenceFolderAdmitted` (`s8-evidence-dir.ps1`: a canonical local path, no link
+  or `.git` on it or any ancestor, so outside every checkout, and the exact owner-only ACL) and is named by the run ID.
+- `LedgerPath`, the one path the operator names for the rehearsal to write, must be a file directly in that folder
+  (`Assert-VLiteS8EvidenceFileAdmitted`). The rehearsal then uses the admitted full path. The baseline is phase 1's,
+  only read here, and phase 1 admitted it into the same folder (below).
 - `Seams` replaces any of Validate, Plan, Go, Clock, Sleep, Senders, PhaseTwo, C4, Probes, ReadLedger, ExportRequired,
   Exporter and Cleanup with a script block. Each default calls the live function. Any other name refuses. `Senders`
   is called with `Rehearsal` and the candidate; its default builds the live log and evidence senders for them.
@@ -140,13 +144,22 @@ A result that can't be written is recorded as `phase2ResultError`, and the rehea
 4. The folder: the inputs aren't a map, or the manifest's directory isn't the run's private folder named by its run ID.
 5. The rerun: the folder already holds `phase2-result.json` or `rehearsal.json`. A rerun takes a new run ID (ruling 13).
 6. The ledger path is empty or already exists. Phase 2 never replaces a ledger, and cleanup never takes another run's.
-7. The validation's reasons, or a malformed validation result.
-8. The go's refusal, then the plan's.
-9. The baseline: missing or inside the checkout, not the file the plan binds, or without a round-trip `capturedAtUtc`.
-10. `limits.activeSeconds` or `limits.cleanupSeconds` isn't a number above 0.
-11. The senders lack a log or an evidence sender.
+7. The ledger isn't a file directly in the run folder: `s8_rehearsal_refused: the ledger is not a file directly in the
+   run's private folder (ruling 11)`.
+8. The validation's reasons, or a malformed validation result.
+9. The go's refusal, then the plan's.
+10. The baseline: missing or inside the checkout, not the file the plan binds, or without a round-trip `capturedAtUtc`.
+11. `limits.activeSeconds` or `limits.cleanupSeconds` isn't a number above 0.
+12. The senders lack a log or an evidence sender.
 
 None of these writes anything into the run folder or reaches phase 2.
+
+`-Mode Image` admits its folder the same way (`Assert-VLiteS8RunFolder`, shared with the rehearsal), after its go and
+before any build, file or Azure call. It then requires each path phase 1 writes, the ledger, baseline, receipt and help,
+to be a file directly in that folder (`Assert-VLiteS8RunFile`), and refuses `s8_image_refused: the manifest's directory
+is not the run's private folder (…)` or `s8_image_refused: the <output> is not a file directly in the run's private
+folder (ruling 11)`. The command line takes the manifest's directory from the manifest's own path, so the manifest is
+in the folder too, and one folder holds both phases' files (lane 1, F4).
 
 ## Wiring
 
@@ -160,13 +173,19 @@ The module calls functions that other slices own:
 
 Before anything else after the attestation, `Assert-VLiteS8RehearsalWired` checks two things:
 
-- every seam the caller doesn't replace finds its live functions;
-- phase 2 takes `-StepGate`, `-AttestExclusiveResourceGroup`, `-AllowNoProducerPolicy`, `-Result` and `-ActorProbe`.
+- every seam the caller doesn't replace finds its live functions, and so do the eligibility's two functions, which the
+  rehearsal calls itself whatever seams are replaced;
+- each of those functions takes the parameters the rehearsal passes it (`$script:VLiteS8RehearsalParameters`):
+  phase 2 `-StepGate`, `-AttestExclusiveResourceGroup`, `-AllowNoProducerPolicy`, `-Result` and `-ActorProbe`; the
+  probes' runner `-Plan`, `-Ledger`, `-Seams` and `-Eligibility`; their seams `-Transport`, `-Persist` and
+  `-TargetGate`; and the eligibility `-Plan`, `-StopMessage` and `-C4`.
 
-Otherwise it refuses `s8_rehearsal_refused: not wired: <names>`, naming each missing function. So a rehearsal never
-creates what it can't then probe, export or clean up. At the go candidate every part is on the line, so the check
-passes; it still guards a checkout that lacks one. The qualify suite removes S3's two functions to show both modes
-refusing this way, before any file or Azure call.
+Otherwise it refuses `s8_rehearsal_refused: not wired: <names>`, naming each missing function, or
+`<function> -<parameter>` for each missing parameter. So a rehearsal never creates what it can't then probe, export or
+clean up: probes built before R2b's fix, which would refuse every probe at the planned stop, refuse here instead
+(coordinator N3). At the go candidate every part is on the line, so the check passes; it still guards a checkout that
+lacks one. The qualify suite removes S3's two functions to show both modes refusing this way, before any file or Azure
+call.
 
 `-Mode Image` runs the same two checks, the seam names and then the wiring, right after its attestation, and before
 its inputs, its go, any file and any Azure call. Phase 1 creates the run ACR, which only a wired rehearsal or cleanup
@@ -177,8 +196,8 @@ stand in for S3's two functions there, and Image never calls them.
 QDW loads this module after the foundation, and `-Mode Rehearsal` runs `Invoke-VLiteS8Rehearsal` through
 `Invoke-VLiteS8Qualification`. The command line is:
 
-`qualify-disposable-writer.ps1 -Mode Rehearsal -Manifest <run folder>\<s8-inputs> -Ledger <path> -Baseline <path>
--AttestExclusiveResourceGroup`
+`qualify-disposable-writer.ps1 -Mode Rehearsal -Manifest <run folder>\<s8-inputs> -Ledger <run folder>\<ledger>
+-Baseline <path> -AttestExclusiveResourceGroup`
 
 - The CLI builds the live ARM transport over the run's exact IDs (`New-VLiteS8LiveTransport -GoMode Rehearsal
   -CandidateSha`). It checks the go, then takes the Azure CLI token, at its first request.
@@ -280,7 +299,10 @@ The suite covers:
   stop or a gate stop); its refusals at a planned stop (a foundation that is not CANDIDATE, a clean C4 that scanned
   nothing); none issued at any unplanned stop; a window gate per probe target, and a spent window stopping the probes
   at the next target; and the default Probes seam handing the runner the gate and the eligibility (R2b finding 4,
-  lane 1's F6);
+  lane 1's F6), shadowed and end to end through S3's real runner;
+- the wiring check's parameter map for phase 2, the probes and the eligibility (coordinator N3);
+- the run folder's admission: a private folder that a checkout holds, or spelled with a trailing separator, and a
+  ledger outside the folder or in a folder inside it, each refused before phase 2 with nothing written (lane 1, F4);
 - the plain form's conversions and bounds, and the stop classes and the gate directly.
 
 The mutants weaken each refusal, the window's boundary and checks, the stop classes, the C4 and probe ordering,
@@ -291,7 +313,10 @@ the `CANDIDATE` and no-finding conditions, their ordinal comparison, and the rea
 weaken lane 1's F5: the persisted condition at either stop, its reason, and the success check's hashes, files and
 ordinal comparison. R53-R55 unbind the senders and the run-actor probe from `Rehearsal` and the candidate. R56-R63
 weaken R2b finding 4's caller and lane 1's F6: the verdict chosen for the stop, the stop message, the per-target gate,
-the withdrawal, the default seam's gate and eligibility, the eligibility handed to the probes, and its record.
+the withdrawal, the default seam's gate and eligibility, the eligibility handed to the probes, and its record. R64-R67
+weaken the wiring check (coordinator N3): the eligibility's functions, the runner's `-Eligibility`, the seams'
+`-TargetGate`, and the parameter lookup itself. R68 and R69 weaken lane 1's F4: the folder admitted by its ACL alone,
+as before, and the ledger not admitted.
 
 The qualify suite covers the rest at the command line: `-Mode Cleanup` over phase 2's files in the fake ARM, and lane
 2's missing, digest-only, partial and substituted exports; the C4 adapter over the real collector and evaluator (a
@@ -309,7 +334,7 @@ The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09
 | --- | --- | --- |
 | L1-F1 (High): a dot-sourced Go seam, or a direct phase call, reaches Azure without the go | Each live sender and runner checks the real go on its first request, through `New-VLiteS8LiveGoCheck`: `Assert-VLiteS8LiveGo` reads the executing checkout (clean, its HEAD the candidate), then `Test-VLiteS8Go` for the named mode, this checkout and the real UTC clock. Nothing in it is injectable, a refusal is never kept, and a pass is not repeated. The senders and runners: the ARM sender (`-GoMode`; `-ReadDelete`, GET and DELETE only, for Postflight and Cleanup); the log and evidence senders; phase 1's image runner (the plain runner refuses az); and phase 2's run-actor probe. Phase 2 calls its defaults bare, so only the rehearsal, which binds `Rehearsal` and the candidate, gets a token. | QDW: "The live go (…) read more than it needed before refusing" (eight states); "The live go did not ask the go record for the checkout's HEAD, the mode, this checkout and the real UTC clock"; "The live check kept a refusal, or checked again after a pass"; "The plain runner ran az"; "Phase 1's runner ran az before its go …"; "Phase 1 without a runner did not take the go-checked image runner"; "Phase 2's default senders were not built for the mode and candidate given"; the coordinator's dot-sourced case, "Image with an admitting Go seam reached its live sender's token or a request"; "The live probe asked az before its go …". `s8-arm-transport`: "F1 a read-and-delete sender checked a go, or sent a request"; "F1 a sender whose go refused took its token or sent, or did not check again"; "F1 a passed go was checked again, or the sender did not send after it". `s8-log-channel`: "a refused go reached the token, or was kept as passed"; "a passed go was checked again". `s8-evidence-store`: "sender: a refused go reached the token or the network, or was kept as passed"; "sender: a passed go was checked again, or not before the first request". `s8-rehearsal`: "the senders are built for Rehearsal at the candidate"; "the bound probe asks the go for Rehearsal at the candidate, and no token"; "a rehearsal whose live sender refuses its go returns" |
 | L1-F3: `-Mode Image` doesn't check the wiring | Image runs the rehearsal's wiring and seam checks before its inputs, its go and any Azure call | QDW: "Image ran with the rehearsal unwired"; "Image took an unknown rehearsal seam"; "Wired Image refused otherwise" |
-| L1-F4: the evidence folder and every output path | Open: the caller side waits for S5's `Assert-VLiteS8EvidenceFolderAdmitted` | Open |
+| L1-F4: the evidence folder and every output path | Admission runs creation's checks again. Rehearsal and Image admit the manifest's directory through `Assert-VLiteS8RunFolder` (s8-rehearsal.ps1): S5's `Assert-VLiteS8EvidenceFolderAdmitted` (a canonical local path, no link or `.git` on it or any ancestor, the exact owner-only ACL), and named by the run ID. Each path the mode writes must be a file directly in that folder (`Assert-VLiteS8RunFile`, over S5's `Assert-VLiteS8EvidenceFileAdmitted`): the rehearsal's ledger, and Image's ledger, baseline, receipt and help. Each mode then uses the admitted full path. Image admits after its go, before any build, file or Azure call; the manifest is in the folder because the command line takes the folder from its path | `s8-rehearsal`: "refusal: private folder in a checkout" (red-first: the pre-change module admitted it); "refusal: private folder with a trailing separator"; "refusal: ledger outside the run folder"; "refusal: ledger in a folder inside the run folder"; each with "refusal before phase 2" and "nothing written"; "the run folder" (the ledger in it). QDW: "Image with an ordinary folder", "another run's private folder", "a ledger outside the folder", "a ledger in a folder inside it", "a baseline outside the folder", "a receipt outside the folder", "a help file outside the folder" and "no help file", each "did not refuse after its go and before any call or file"; "A refused Image wrote into a run folder"; "-Mode Image did not build" (in a private run folder) |
 | L1-F5: a result-write refusal | The stop is unplanned: no C4 collection and no probes, but export and cleanup still run. The command line succeeds only with both persisted hashes | `s8-rehearsal`: "an unwritable result is recorded"; "an unpersisted result makes the checkpoint stop unplanned, with no C4 or probe"; "the reasons say the result is not persisted"; "an unpersisted result makes the foundation stop unplanned"; "a planned, probed, cleaned and persisted rehearsal succeeds", and each failing condition of that success |
 | L1-F6: gate granularity | Gates before the quota read (`capacity`), drv's probe start (`probe`), w0's and gw's creates (`w0`, `gw`), and the seed's start after drv's grants' wait (`seed-start`); and one per probe target (`probe-target-<n>`), through S3's required `TargetGate` | QDW: "Phase 2 ran its gates otherwise"; "The <step> gate is not right before its step's first request"; "The seed gates are not either side of drv's grants' wait"; "R2c: the runner did not gate each target once, in order". `s8-rehearsal`: "each step and each probe target checked the window"; "a spent window stops the probes at the next target"; "each target checked the window"; "the first target's record stands, and nothing follows the gate"; "the default probes seam passes the gate and the eligibility on" |
 | L2-M1: `-Mode Cleanup` is absent | `-Mode Cleanup` runs `Invoke-VLiteS8CleanupCommand`, and through it only S3's `Invoke-VLiteS8Cleanup`, over phase 1's or phase 2's files by the manifest's schema | QDW: "CLI Cleanup refused otherwise"; "CLI Cleanup without a ledger"; "-Mode Cleanup (…) did not refuse first"; "-Mode Cleanup did not settle phase 1's ACR"; "-Mode Cleanup prints otherwise"; "-Mode Cleanup did not settle the run from the export it made" |
@@ -319,6 +344,7 @@ The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09
 | S3's cleanup Medium (be3f48c2) | S3's core; Plan lists cleanup's re-read of every ledgered resource | S3's suite; QDW: "A planned delete is not readback, DELETE, operation polls, reads until gone, absence, then its re-read"; "R2c: the rehearsal list is not C4's scans, then 56 probe and 6 export commands, then cleanup over the run and its re-read of every ledgered resource" |
 | R2b F1-F5 and the coordinator's 2xx residual (review df86af61) | S3's probe fix (`ca5e4277`, [`dd009-s8-safety.md`](dd009-s8-safety.md), "R2b live-safety fixes"): `ProbePut` takes no bytes and resends only the creation this process's transport confirmed, to its own ID; the readback before must pass cleanup's ownership predicates; any PUT exception is recorded with an unknown outcome and passed on; a role assignment's `answer` needs a real status; any 2xx ends the probing. Plan lists the probes as sent: no registry, the creation as each PUT's body, a 2xx's operation polls | S3's suites (`s8-safety-probes` and `s8-arm-transport`, with their mutant tables in that section). QDW: "R2c: the probes on the run's resources did not all answer as the fake does" (the registry's records `not sent`); "R2c: the probes sent other requests than Plan listed"; "R2c: the probes' or the export's listed commands differ"; and the scope cases for a probe of the imported registry, one naming another target's creation and one with the readback's body, each refused `probes beyond` |
 | R2b F4's caller: the eligibility | The rehearsal issues the eligibility only on the planned path, for phase 2's exact stop message and its verdict (C4's clean collection, or the CANDIDATE foundation), hands it to the probes, and withdraws whatever the runner didn't spend | `s8-rehearsal`: "the checkpoint stop's eligibility"; "the eligibility is live for the probes and withdrawn after"; "the record names the eligibility's stop"; "the foundation stop's eligibility"; "no eligibility: a foundation that is not CANDIDATE"; "no eligibility: a clean C4 that scanned nothing"; "an unplanned stop issues no eligibility"; "the planned stop issues one, for its own message"; "the eligibility is withdrawn after a probe stop"; "the eligibility is withdrawn after a gate stop". QDW: "R2c: the runner left its eligibility unspent" |
+| Coordinator N3: probes unwired at `ca5e4277` | The default Probes seam passes `-TargetGate` and `-Eligibility`; the wiring check requires the eligibility's functions whatever is replaced, and each function's parameters (`$script:VLiteS8RehearsalParameters`) | `s8-rehearsal`: "this module is wired"; "probes built before R2b refuse"; "a replaced Probes seam needs neither"; "the eligibility is the rehearsal's own call, checked whatever is replaced"; through the default seam and S3's real runner, "the default seam reaches the real runner, which takes the eligibility and sends nothing", "the real runner gates the target with the rehearsal's gate" and "no eligibility outlives a rehearsal" |
 | L3-F1 (High): the C4 envelope | The adapter keeps `Test-VLiteS8C4`'s evaluation and iterates its findings; the stop is planned only for `CANDIDATE` with no finding; `REFUSED` and `INCOMPLETE` are recorded with their codes | QDW, with the real collector and evaluator: "F1: the clean checkpoint stop's collection is not CANDIDATE without a finding"; "F1: a job no plan admitted is not REFUSED for it alone"; "F1: a refused scan is not INCOMPLETE for it alone". `s8-rehearsal`: "a C4 finding is unplanned"; "the result and the finding codes are the reason"; "the record keeps the result and the codes" |
 | L3-F2: literal credential env | S7a's allowlist (`809ef8b1`): a body's env is exactly `templates.ps1`'s for its role | S7a's QDW block |
 | The writer witness's capacity file | S2's `55aeefd2`, in HA batch 71 | S2's drift guard and product tests |
@@ -326,7 +352,10 @@ The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09
 
 ## Not done
 
-- L1-F4's caller waits for S5's admission predicate (above).
+- `-Mode Cleanup` doesn't admit its folder: S3's core checks its evidence directory (present, outside this checkout,
+  no link) but not the owner-only ACL or other checkouts, and the local export inherits the folder's ACL. The fix is
+  one `Assert-VLiteS8RunFolder` call in `Invoke-VLiteS8CleanupCommand`, plus moving the qualify suite's two cleanup
+  fixtures into private run folders. It is outside lane 1's F4, which named Rehearsal and Image.
 
 ## Residual trust
 

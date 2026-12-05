@@ -82,7 +82,10 @@ Git's parent and diff output must have the expected single LF-terminated line.
 `-Mode Rehearsal` (`Invoke-VLiteS8Rehearsal`, in s8-rehearsal.ps1) for the Rehearsal go. Each passes candidateSha as
 Head and the UTC clock as Now. Each first checks the attestation and the rehearsal's wiring, then validates its inputs,
 and that validation refuses a dirty checkout or a HEAD other than candidateSha. The go comes before any Azure call, and
-its refusal is the mode's refusal, with azureCalls=0. Run never asks: it keeps the live refusal until the campaign's go.
+its refusal is the mode's refusal, with azureCalls=0. Each also admits the run's private folder and the paths it writes
+there before any Azure call: the rehearsal before its validation, Image after its go (lane 1, F4;
+[`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)). Run never asks: it keeps the live refusal until the
+campaign's go.
 
 ## Git environment and checkout binding (L1-F2)
 

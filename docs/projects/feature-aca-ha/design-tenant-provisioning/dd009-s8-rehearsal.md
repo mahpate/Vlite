@@ -232,7 +232,9 @@ retains.
    and `commands=`. Check that every `az` command names the pinned subscription, and that the only resource is the run
    ACR, `vhas8<runId>acr`.
 4. **Phase 1.** `-Mode Image -Manifest <inputs>\s8-image-inputs.json -AttestExclusiveResourceGroup`, with its output
-   paths (R2). It refuses without the attestation, and until the go's commit unlocks it (rulings 1 and 6).
+   paths (R2), each a file directly in `<inputs>`, the run's private folder (lane 1, F4). It refuses without the
+   attestation, and until the go's commit unlocks it (rulings 1 and 6), then refuses a folder that isn't the run's
+   private folder, or an output outside it, before any build or Azure call.
    `Invoke-VLiteS8ImagePhase`, in order:
    - it validates and plans, then takes one inventory and writes the baseline;
    - it creates the ACR (`Invoke-VLiteS8Create`): an exact-absence GET, then `Planned` and `Dispatched` in the ledger,

@@ -3513,8 +3513,12 @@ try {
     $script:E2ModeTransport = New-VLiteS8ArmTransport -Send (New-VLiteS8FakeArm).Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
     $script:E2ModeRequests = 0
     $e2ModeCounted = { param([Collections.IDictionary]$Request) $script:E2ModeRequests++; & $script:E2ModeTransport $Request }
-    $e2ModePaths = @{ LedgerPath = (Join-Path $scratch 'e2-mode-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-mode-baseline.json')
-        ReceiptPath = (Join-Path $scratch 'e2-mode-receipt.json'); HelpPath = (Join-Path $scratch 'e2-mode-help.txt') }
+    # Pre-go lane 1, F4 (ruling 11): Image's manifest directory is the run's private folder, named by its run ID, and every
+    # path phase 1 writes is a file directly in it.
+    $imageRoot = New-VLiteS8EvidenceRoot -Parent $scratch -Name 'image-runs'
+    $imageRun = New-VLiteS8EvidenceDirectory -Root $imageRoot -RunId $imageInputs.runId
+    $e2ModePaths = @{ LedgerPath = (Join-Path $imageRun 'e2-mode-ledger.jsonl'); BaselinePath = (Join-Path $imageRun 'e2-mode-baseline.json')
+        ReceiptPath = (Join-Path $imageRun 'e2-mode-receipt.json'); HelpPath = (Join-Path $imageRun 'e2-mode-help.txt') }
     $script:E2Go = [ordered]@{ go = $sha; reviewed = ('6' * 40); modes = [string[]]@('Image'); committedAt = '2026-12-05T00:00:00Z'; expiresAt = '2026-12-08T00:00:00Z' }
     $script:E2GoHeads = [Collections.Generic.List[string]]::new()
     $e2PhaseOptions = @{ Repository = $repoRoot; BuildRoot = $toolBuildRoot; Runner = $e2Runner }
@@ -3531,7 +3535,7 @@ try {
         $script:E2ModeRequests -eq 0 -and $script:E2Calls.Count -eq 0 -and $script:E2GoHeads.Count -eq 0 -and -not $e2Unwired.Contains('go') -and
         @($e2UnwiredPaths.Values | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) "Image ran with the rehearsal unwired: $($e2Unwired.reasons -join '; ')"
     $script:E2Calls.Clear()
-    $e2Mode = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $e2ModeCounted @e2ModePaths -AttestExclusiveResourceGroup -RehearsalSeams $e2Wired `
+    $e2Mode = Invoke-VLiteS8Qualification Image $imageInputs $imageRun $local $e2ModeCounted @e2ModePaths -AttestExclusiveResourceGroup -RehearsalSeams $e2Wired `
         -ImageOptions @{ Go = { param($Head, $Now) $script:E2GoHeads.Add($Head); $script:E2Go }; PhaseOptions = $e2PhaseOptions }
     Assert ($e2Mode.status -ceq 'S8_IMAGE_BUILT' -and @($e2Mode.reasons).Count -eq 0 -and $e2Mode.exclusiveResourceGroup -eq $true) "-Mode Image did not build: $($e2Mode.reasons -join '; ')"
     Assert (($script:E2GoHeads -join ',') -ceq $sha -and [object]::ReferenceEquals($e2Mode.go, $script:E2Go)) 'Image did not ask the go once, for its candidate, and return it'
@@ -3558,6 +3562,34 @@ try {
     Assert ($e2NoGo.status -ceq 'S8_REFUSED' -and (@($e2NoGo.reasons) -join '|') -ceq 's8_go_refused: absent' -and $e2NoGo.azureCalls -eq 0 -and
         $script:E2ModeRequests -eq 0 -and $script:E2Calls.Count -eq 0 -and -not $e2NoGo.Contains('go') -and
         @($e2NoGoPaths.Values | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) "Image without its go did not refuse first: $($e2NoGo.reasons -join '; ')"
+    # Pre-go lane 1, F4 (ruling 11): after its go, Image admits the manifest's directory as the run's private folder, as the
+    # rehearsal admits its own, and each path phase 1 writes as a file directly in it, before any build, file or Azure call.
+    $e2OtherRun = New-VLiteS8EvidenceDirectory -Root $imageRoot -RunId 'abcdef123456'
+    $e2Outside = Join-Path $scratch 'e2-f4-outside.json'
+    foreach ($case in @(
+        @('an ordinary folder', $scratch, @{}, $script:VLiteS8ImageFolderRefusal),
+        @('another run''s private folder', $e2OtherRun, @{}, $script:VLiteS8ImageFolderRefusal),
+        @('a ledger outside the folder', $imageRun, @{ LedgerPath = $e2Outside }, ($script:VLiteS8ImageOutputRefusal -f 'ledger')),
+        @('a ledger in a folder inside it', $imageRun, @{ LedgerPath = (Join-Path (Join-Path $imageRun 'sub') 'e2-f4-ledger.jsonl') },
+            ($script:VLiteS8ImageOutputRefusal -f 'ledger')),
+        @('a baseline outside the folder', $imageRun, @{ BaselinePath = $e2Outside }, ($script:VLiteS8ImageOutputRefusal -f 'baseline')),
+        @('a receipt outside the folder', $imageRun, @{ ReceiptPath = $e2Outside }, ($script:VLiteS8ImageOutputRefusal -f 'receipt')),
+        @('a help file outside the folder', $imageRun, @{ HelpPath = $e2Outside }, ($script:VLiteS8ImageOutputRefusal -f 'help')),
+        @('no help file', $imageRun, @{ HelpPath = '' }, ($script:VLiteS8ImageOutputRefusal -f 'help'))
+    )) {
+        $script:E2ModeRequests = 0
+        $script:E2Calls.Clear()
+        $script:E2GoHeads.Clear()
+        $e2F4Paths = @{ LedgerPath = (Join-Path $imageRun 'e2-f4-ledger.jsonl'); BaselinePath = (Join-Path $imageRun 'e2-f4-baseline.json')
+            ReceiptPath = (Join-Path $imageRun 'e2-f4-receipt.json'); HelpPath = (Join-Path $imageRun 'e2-f4-help.txt') }
+        foreach ($key in @($case[2].Keys)) { $e2F4Paths[$key] = $case[2][$key] }
+        $e2F4 = Invoke-VLiteS8Qualification Image $imageInputs $case[1] $local $e2ModeCounted @e2F4Paths -AttestExclusiveResourceGroup -RehearsalSeams $e2Wired `
+            -ImageOptions @{ Go = { param($Head, $Now) $script:E2GoHeads.Add($Head); $script:E2Go }; PhaseOptions = $e2PhaseOptions }
+        Assert ($e2F4.status -ceq 'S8_REFUSED' -and (@($e2F4.reasons) -join '|') -ceq $case[3] -and $e2F4.azureCalls -eq 0 -and
+            $script:E2ModeRequests -eq 0 -and $script:E2Calls.Count -eq 0 -and ($script:E2GoHeads -join ',') -ceq $sha -and
+            @($e2F4Paths.Values | Where-Object { $_.Length -gt 0 -and (Test-Path -LiteralPath $_) }).Count -eq 0) "Image with $($case[0]) did not refuse after its go and before any call or file: $($e2F4.reasons -join '; ')"
+    }
+    Assert ((@([IO.Directory]::GetFileSystemEntries($e2OtherRun)).Count -eq 0) -and -not (Test-Path -LiteralPath (Join-Path $imageRun 'sub'))) 'A refused Image wrote into a run folder'
     # The default seam reads the go record at the candidate commit; a head no go commit carries has none.
     Refuses { & $script:VLiteS8ImageGo ('0' * 40) ([DateTime]::UtcNow) } '\As8_go_refused: absent\z'
     # Pre-go lane 1, F1: the Go seam is not the gate. Each live sender and runner of Image and Rehearsal checks the go
@@ -3682,9 +3714,9 @@ try {
             $script:F1Log.Clear()
             $f1Send = New-VLiteS8ArmSender -GoMode Image -CandidateSha $sha -Handler { $script:F1Log.Add('handler'); throw 'fixture: a request was sent' }
             $f1Transport = New-VLiteS8ArmTransport -Send $f1Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
-            $f1Paths = @{ LedgerPath = (Join-Path $scratch 'f1-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'f1-baseline.json')
-                ReceiptPath = (Join-Path $scratch 'f1-receipt.json'); HelpPath = (Join-Path $scratch 'f1-help.txt') }
-            $f1Image = Invoke-VLiteS8Qualification Image $imageInputs $scratch $local $f1Transport @f1Paths -AttestExclusiveResourceGroup -RehearsalSeams $e2Wired `
+            $f1Paths = @{ LedgerPath = (Join-Path $imageRun 'f1-ledger.jsonl'); BaselinePath = (Join-Path $imageRun 'f1-baseline.json')
+                ReceiptPath = (Join-Path $imageRun 'f1-receipt.json'); HelpPath = (Join-Path $imageRun 'f1-help.txt') }
+            $f1Image = Invoke-VLiteS8Qualification Image $imageInputs $imageRun $local $f1Transport @f1Paths -AttestExclusiveResourceGroup -RehearsalSeams $e2Wired `
                 -ImageOptions @{ Go = { param($Head, $Now) $script:F1Log.Add('seam'); $script:E2Go }; PhaseOptions = @{ Repository = $repoRoot; BuildRoot = $toolBuildRoot } }
             Assert ($f1Image.status -ceq 'S8_REFUSED' -and (@($f1Image.reasons) -join '|') -ceq 's8_go_refused: absent' -and ($script:F1Log -join ',') -ceq "seam,record Image $sha" -and
                 @($f1Paths.Values | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0) "Image with an admitting Go seam reached its live sender's token or a request: $($f1Image.reasons -join '; ') / $($script:F1Log -join ',')"
