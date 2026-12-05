@@ -227,7 +227,7 @@ function Read-VLiteS8AcceptorSource([string]$Root, [string]$Path) {
     $full = Join-Path $Root $Path.Replace('/', [IO.Path]::DirectorySeparatorChar)
     if (-not [IO.File]::Exists($full)) { throw "s8_acceptor_policy_refused: source: $Path is missing" }
     try { $text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($full)) } catch { throw "s8_acceptor_policy_refused: source: $Path is not UTF-8" }
-    if ($text.Length -gt 0 -and $text[0] -eq [char]0xfeff) { $text = $text.Substring(1) }
+    if ($text.Length -gt 0 -and [string]::Equals($text[0], [char]0xfeff, [StringComparison]::Ordinal)) { $text = $text.Substring(1) }
     return $text.Replace("`r`n", "`n")
 }
 
@@ -256,7 +256,7 @@ function Get-VLiteS8AcceptorTestFunctions([string]$Root, [string]$Path, [switch]
         if ([regex]::IsMatch($attributes, '#\[cfg')) {
             if (-not $Nested) { throw "s8_acceptor_policy_refused: source: $Path gates the test $($function.Groups['name'].Value) with cfg" }
             $gates = @(foreach ($line in $attributes.Split("`n")) { if ($line.Contains('#[cfg')) { $line.Trim() } })
-            if (@($gates | Where-Object { $Cfgs -cnotcontains $_ }).Count -gt 0) { continue }
+            if (@($gates | Where-Object { ([Array]::IndexOf([string[]]$Cfgs, [string]$_) -lt 0) }).Count -gt 0) { continue }
         }
         $names.Add($function.Groups['name'].Value)
     }
@@ -300,7 +300,7 @@ function Get-VLiteS8AcceptorS7Cases([string]$Root) {
     $workflow = Get-VLiteS8AcceptorWorkflow $Root
     $pairs = [Collections.Generic.List[object]]::new()
     foreach ($source in @($script:VLiteS8AcceptorS7Registries) + @($script:VLiteS8AcceptorS7Functions)) {
-        if ($workflow.targets -cnotcontains $source[0]) { throw "s8_acceptor_policy_refused: s7: $($source[0]) is not an HA_AZURITE_TARGETS target" }
+        if (([Array]::IndexOf([string[]]$workflow.targets, [string]$source[0]) -lt 0)) { throw "s8_acceptor_policy_refused: s7: $($source[0]) is not an HA_AZURITE_TARGETS target" }
     }
     foreach ($source in $script:VLiteS8AcceptorS7Registries) { foreach ($name in (Get-VLiteS8AcceptorRegistry $Root $source[1])) { $pairs.Add(@($source[0], $name)) } }
     foreach ($source in $script:VLiteS8AcceptorS7Functions) { foreach ($name in (Get-VLiteS8AcceptorTestFunctions $Root $source[1])) { $pairs.Add(@($source[0], $name)) } }
@@ -311,7 +311,7 @@ function Get-VLiteS8AcceptorS7Cases([string]$Root) {
 function Get-VLiteS8AcceptorModuleCases([string]$Root, $Capability) {
     # Every #[test] function of each test module the parent mounts as #[cfg(test)] #[path = "<file>"] mod <name>;.
     $parent = Read-VLiteS8AcceptorSource $Root $Capability.parent
-    $directory = $Capability.parent.Substring(0, $Capability.parent.LastIndexOf('/'))
+    $directory = $Capability.parent.Substring(0, $Capability.parent.LastIndexOf('/', [StringComparison]::Ordinal))
     $pairs = [Collections.Generic.List[object]]::new()
     foreach ($mount in $Capability.mounts) {
         $declaration = "#[cfg(test)]`n#[path = `"$($mount[1])`"]`nmod $($mount[0]);`n"
@@ -336,7 +336,7 @@ function Assert-VLiteS8AcceptorNamedCases([string]$Root, $Capability) {
     }
     $sources = @{}
     foreach ($case in $Capability.cases) {
-        $leaf = $case[1].Substring($case[1].LastIndexOf(':') + 1)
+        $leaf = $case[1].Substring($case[1].LastIndexOf(':', [StringComparison]::Ordinal) + 1)
         if ([string]::Equals($case[0], 'lib', [StringComparison]::Ordinal)) {
             $segments = $case[1].Split([string[]]@('::'), [StringSplitOptions]::None)
             if ($segments.Count -lt 3 -or -not [string]::Equals($segments[0], 'server', [StringComparison]::Ordinal)) {
@@ -398,7 +398,7 @@ function Get-VLiteS8AcceptorResourceGroupId {
 function New-VLiteS8AcceptorPolicy {
     # A draft carries P1's placeholders unless given approval inputs; an approved policy requires real ones.
     param([string]$Root = $script:VLiteS8Repo, [string]$Status = 'draft', $RunActor = $null, [string[]]$CapacityRecords = @())
-    if ($Status -cnotin @('draft', 'approved')) { throw 's8_acceptor_policy_refused: status' }
+    if (([Array]::IndexOf([string[]]@('draft', 'approved'), [string]$Status) -lt 0)) { throw 's8_acceptor_policy_refused: status' }
     if ($null -eq $RunActor) { $RunActor = [ordered]@{ directory_id = $script:VLiteS8AcceptorZeroGuid; object_id_sha256 = $script:VLiteS8AcceptorZeroHash } }
     if ($CapacityRecords.Count -eq 0) { $CapacityRecords = @($script:VLiteS8AcceptorZeroHash) }
     $records = [string[]]@($CapacityRecords)
@@ -432,7 +432,7 @@ function Assert-VLiteS8AcceptorPolicy($Policy, [string]$Root = $script:VLiteS8Re
         if ($records[$index] -cnotmatch '\A[0-9a-f]{64}\z' -or ($index -gt 0 -and [string]::CompareOrdinal($records[$index - 1], $records[$index]) -ge 0)) { throw "${refusal}: capacity" }
     }
     $lists = @(,@('s7', $Policy.s7.job_name, $Policy.s7.required_cases)) + @(foreach ($capability in $Policy.capabilities) { ,@($capability.kind, $capability.job_name, $capability.required_cases) })
-    if (@($Policy.capabilities).Count -ne 3 -or (@($Policy.capabilities | ForEach-Object { $_.kind }) -join ',') -cne 's2-c,s3-b2,cr-s4-1') { throw "${refusal}: capabilities" }
+    if (@($Policy.capabilities).Count -ne 3 -or (-not [string]::Equals((@($Policy.capabilities | ForEach-Object { $_.kind }) -join ','), 's2-c,s3-b2,cr-s4-1', [StringComparison]::Ordinal))) { throw "${refusal}: capabilities" }
     foreach ($list in $lists) {
         $cases = @($list[2])
         if ([string]::IsNullOrEmpty($list[1]) -or $cases.Count -eq 0) { throw "${refusal}: $($list[0]) needs a job and cases" }
@@ -451,14 +451,14 @@ function Assert-VLiteS8AcceptorPolicy($Policy, [string]$Root = $script:VLiteS8Re
             [string]::Equals($Policy.run_actor.object_id_sha256, (Get-VLiteS8Sha256 ([Text.Encoding]::ASCII.GetBytes($script:VLiteS8AcceptorZeroGuid))), [StringComparison]::Ordinal)) {
             throw "${refusal}: approval: the run actor is a placeholder"
         }
-        if ($records -ccontains $script:VLiteS8AcceptorZeroHash) { throw "${refusal}: approval: a capacity record is a placeholder" }
+        if (([Array]::IndexOf([string[]]$records, [string]$script:VLiteS8AcceptorZeroHash) -ge 0)) { throw "${refusal}: approval: a capacity record is a placeholder" }
         foreach ($list in $lists) {
             if (@($list[2] | Where-Object { [string]::Equals($_.case, $script:VLiteS8AcceptorPlaceholderCase, [StringComparison]::Ordinal) }).Count -gt 0) {
                 throw "${refusal}: approval: $($list[0]) still has the placeholder case"
             }
         }
         $jobs = (Get-VLiteS8AcceptorWorkflow $Root).jobs
-        foreach ($list in $lists) { if ($jobs -cnotcontains $list[1]) { throw "${refusal}: approval: $($list[0])'s job $($list[1]) is not in $script:VLiteS8AcceptorWorkflow" } }
+        foreach ($list in $lists) { if (([Array]::IndexOf([string[]]$jobs, [string]$list[1]) -lt 0)) { throw "${refusal}: approval: $($list[0])'s job $($list[1]) is not in $script:VLiteS8AcceptorWorkflow" } }
     }
 }
 

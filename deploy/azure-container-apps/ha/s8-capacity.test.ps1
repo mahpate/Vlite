@@ -77,6 +77,19 @@ function Record-Document {
     }
 }
 function Read-Record($Document = (Record-Document)) { Read-RecordText (Json $Document) }
+foreach ($codepoint in 0x200B, 0xFEFF) {
+    Check "ordinal platform $codepoint" {
+        Refuses { Get-VLiteS8CapacityPlatform ('linux/amd64' + [char]$codepoint) }
+    }
+    Check "ordinal record schema $codepoint" {
+        $document = Record-Document
+        $document.schema += [char]$codepoint
+        Refuses { Read-Record $document }
+    }
+    Check "ordinal binary run status $codepoint" {
+        Refuses { Read-VLiteS8BinaryHash ('Succeeded' + [char]$codepoint) "VLITE_S8_BINARY_SHA256=$script:Binary" }
+    }
+}
 function Measurement-Document {
     [ordered]@{
         schema = 'vlite.writer-image-measurement/1'

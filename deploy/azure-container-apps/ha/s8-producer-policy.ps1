@@ -66,7 +66,7 @@ function Get-VLiteS8ProducerDotSource($Command, [string]$Refusal) {
     if ($pipeline -isnot [Management.Automation.Language.PipelineAst] -or @($pipeline.PipelineElements).Count -ne 1) { throw $Refusal }
     $join = $pipeline.PipelineElements[0]
     if ($join -isnot [Management.Automation.Language.CommandAst] -or
-        $join.InvocationOperator -ne [Management.Automation.Language.TokenKind]::Unknown -or
+        $join.InvocationOperator -ne ([int][Management.Automation.Language.TokenKind]::Unknown) -or
         @($join.CommandElements).Count -ne 3 -or -not [string]::Equals($join.GetCommandName(), 'Join-Path', [StringComparison]::Ordinal)) { throw $Refusal }
     $base = $join.CommandElements[1]
     $leaf = $join.CommandElements[2]
@@ -92,27 +92,27 @@ function Get-VLiteS8ProducerClosure([string]$Root) {
         $ast = [Management.Automation.Language.Parser]::ParseFile($full, [ref]$tokens, [ref]$errors)
         # using module and using assembly load code at parse time, so they refuse before a parse error does.
         foreach ($using in @($ast.UsingStatements)) {
-            if ($using.UsingStatementKind -ne [Management.Automation.Language.UsingStatementKind]::Namespace) { throw $refusal }
+            if ($using.UsingStatementKind -ne ([int][Management.Automation.Language.UsingStatementKind]::Namespace)) { throw $refusal }
         }
         if (@($errors).Count -gt 0) { throw "s8_producer_policy_refused: closure: $path does not parse" }
-        $directory = $path.Substring(0, $path.LastIndexOf('/'))
+        $directory = $path.Substring(0, $path.LastIndexOf('/', [StringComparison]::Ordinal))
         $admitted = [Collections.Generic.HashSet[object]]::new()
         foreach ($command in @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true))) {
-            if ($command.InvocationOperator -eq [Management.Automation.Language.TokenKind]::Dot) {
+            if ($command.InvocationOperator -eq ([int][Management.Automation.Language.TokenKind]::Dot)) {
                 $leaf = Get-VLiteS8ProducerDotSource $command $refusal
                 $null = $admitted.Add($leaf)
                 $pending.Enqueue("$directory/$($leaf.Value)")
                 continue
             }
             $name = $command.GetCommandName()
-            if ($null -ne $name -and $name -in @('Import-Module', 'ipmo')) { throw $refusal }
+            if ($null -ne $name -and ([Array]::IndexOf([string[]]@('import-module', 'ipmo'), [string]($name).ToLowerInvariant()) -ge 0)) { throw $refusal }
         }
         # Any other script name passed to a command runs it another way: & (Join-Path ...), -File, Start-Process.
         # A script name that is only assigned or compared is not a load, and is admitted.
         $strings = $ast.FindAll({ param($node) $node -is [Management.Automation.Language.StringConstantExpressionAst] -or
             $node -is [Management.Automation.Language.ExpandableStringExpressionAst] }, $true)
         foreach ($string in @($strings)) {
-            if ($admitted.Contains($string) -or $string.Value -notmatch '\.ps[dm]?1\z') { continue }
+            if ($admitted.Contains($string) -or ($string.Value).ToLowerInvariant() -cnotmatch '\.ps[dm]?1\z') { continue }
             $parent = $string.Parent
             while ($parent -is [Management.Automation.Language.ArrayLiteralAst] -or $parent -is [Management.Automation.Language.ArrayExpressionAst] -or
                 $parent -is [Management.Automation.Language.ParenExpressionAst] -or $parent -is [Management.Automation.Language.SubExpressionAst] -or
@@ -127,7 +127,7 @@ function Get-VLiteS8ProducerClosure([string]$Root) {
 function Get-VLiteS8ProducerBlobIds([string]$Root, [string[]]$Paths) {
     # git hash-object applies each path's clean conversion (core.autocrlf and .gitattributes) in the checkout at
     # $Root, so a CRLF checkout of an LF blob gives the committed blob's ID. Without -w it writes nothing.
-    foreach ($line in ((Invoke-VLiteS8Git (@('-C', $Root, 'hash-object', '--') + $Paths)) -split "`r?`n")) { $line }
+    foreach ($line in ((Invoke-VLiteS8Git (@('-C', $Root, 'hash-object', '--') + $Paths)) -csplit "`r?`n")) { $line }
 }
 
 function Get-VLiteS8ProducerResiduals([string]$Root) {
@@ -135,8 +135,8 @@ function Get-VLiteS8ProducerResiduals([string]$Root) {
     $refusal = 's8_producer_policy_refused: residuals'
     $full = Join-Path $Root $script:VLiteS8ProducerResidualSource.Replace('/', [IO.Path]::DirectorySeparatorChar)
     try { $text = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($full)) } catch { throw $refusal }
-    if ($text.Length -gt 0 -and $text[0] -eq [char]0xfeff) { $text = $text.Substring(1) }
-    $lines = $text -split "`r?`n"
+    if ($text.Length -gt 0 -and [string]::Equals($text[0], [char]0xfeff, [StringComparison]::Ordinal)) { $text = $text.Substring(1) }
+    $lines = $text -csplit "`r?`n"
     # Ordinal: PowerShell's -ceq is culture-aware and ignores zero-width code points (U+FEFF on both shells, U+200B on pwsh).
     $starts = @(for ($index = 0; $index -lt $lines.Count; $index++) { if ([string]::Equals($lines[$index], '## Residuals', [StringComparison]::Ordinal)) { $index } })
     if ($starts.Count -ne 1) { throw $refusal }
@@ -146,8 +146,8 @@ function Get-VLiteS8ProducerResiduals([string]$Root) {
         # A wrapped bullet would be read short, so it refuses.
         if ($line.StartsWith(' ', [StringComparison]::Ordinal) -or $line.StartsWith("`t", [StringComparison]::Ordinal)) { throw $refusal }
         if (-not $line.StartsWith('- ', [StringComparison]::Ordinal)) { continue }
-        $item = $line.Substring(2) -replace '[;.]\z', ''
-        if ($item.Length -eq 0 -or $item -cmatch '[^\x20-\x7e]' -or $item -cne $item.Trim()) { throw $refusal }
+        $item = $line.Substring(2) -creplace '[;.]\z', ''
+        if ($item.Length -eq 0 -or $item -cmatch '[^\x20-\x7e]' -or (-not [string]::Equals($item, $item.Trim(), [StringComparison]::Ordinal))) { throw $refusal }
         $items.Add($item)
     }
     if ($items.Count -eq 0) { throw $refusal }
@@ -160,7 +160,7 @@ function Get-VLiteS8ProducerGrants([string]$Assignee) {
     $byKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     $index = 0
     foreach ($grant in @($script:VLiteS8GrantMatrix)) {
-        if ($grant[2] -ceq $Assignee) {
+        if ([string]::Equals($grant[2], $Assignee, [StringComparison]::Ordinal)) {
             $byKey.Add(("{0}`n{1}`n{2:d6}" -f $grant[1], $grant[0], $index), [ordered]@{ role = [string]$grant[0]; scope = [string]$grant[1] })
         }
         $index++
@@ -212,7 +212,7 @@ function Get-VLiteS8ProducerBoundary {
     return [ordered]@{
         participants = @(foreach ($name in $participants) {
             $kind = 'user-assigned-identity'
-            if ($name -ceq 'run') { $kind = 'run-actor' }
+            if ([string]::Equals($name, 'run', [StringComparison]::Ordinal)) { $kind = 'run-actor' }
             [ordered]@{ name = $name; kind = $kind; binding = "principals.$name"; grants = (Get-VLiteS8ProducerGrants $name) }
         })
         bypass = $script:VLiteS8ProducerRules.bypass
@@ -223,16 +223,16 @@ function Get-VLiteS8ProducerBoundary {
 function Get-VLiteS8ProducerEvidenceStore {
     # Decision 35(e): the run actor is the only participant that writes the evidence container; the others at most read it.
     $refusal = "s8_producer_policy_refused: evidence-store: only the run actor writes $script:VLiteS8ProducerEvidence, and others at most read it"
-    if ($script:VLiteS8Containers -cnotcontains $script:VLiteS8ProducerEvidence) { throw $refusal }
+    if (([Array]::IndexOf([string[]]$script:VLiteS8Containers, [string]$script:VLiteS8ProducerEvidence) -lt 0)) { throw $refusal }
     $writers = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     $readers = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
     foreach ($grant in @($script:VLiteS8GrantMatrix)) {
-        if ($grant[1] -cne $script:VLiteS8ProducerEvidence) { continue }
-        if ($grant[0] -ceq 'Storage Blob Data Contributor') { $null = $writers.Add([string]$grant[2]) }
-        elseif ($grant[0] -ceq 'Storage Blob Data Reader') { $null = $readers.Add([string]$grant[2]) }
+        if ((-not [string]::Equals($grant[1], $script:VLiteS8ProducerEvidence, [StringComparison]::Ordinal))) { continue }
+        if ([string]::Equals($grant[0], 'Storage Blob Data Contributor', [StringComparison]::Ordinal)) { $null = $writers.Add([string]$grant[2]) }
+        elseif ([string]::Equals($grant[0], 'Storage Blob Data Reader', [StringComparison]::Ordinal)) { $null = $readers.Add([string]$grant[2]) }
         else { throw $refusal }
     }
-    if ((@($writers) -join ',') -cne 'run') { throw $refusal }
+    if ((-not [string]::Equals((@($writers) -join ','), 'run', [StringComparison]::Ordinal))) { throw $refusal }
     return [ordered]@{
         container = $script:VLiteS8ProducerEvidence
         writers = [string[]]@($writers)
@@ -279,13 +279,13 @@ function Assert-VLiteS8ProducerPolicy([byte[]]$Approved, [string]$Root = $script
         $document = ConvertFrom-VLiteS8Json $text
         if ($document -isnot [Collections.IDictionary] -or -not [string]::Equals((ConvertTo-VLiteS8C4Canonical $document), $text, [StringComparison]::Ordinal)) { throw 'canonical' }
     } catch { throw 's8_producer_policy_refused: approved: not canonical JSON' }
-    if ((Get-VLiteS8SortedKeys $document) -cne $script:VLiteS8ProducerPolicyFields -or $document.schema -cne $script:VLiteS8ProducerPolicySchema) {
+    if ((-not [string]::Equals((Get-VLiteS8SortedKeys $document), $script:VLiteS8ProducerPolicyFields, [StringComparison]::Ordinal)) -or (-not [string]::Equals($document.schema, $script:VLiteS8ProducerPolicySchema, [StringComparison]::Ordinal))) {
         throw 's8_producer_policy_refused: approved: not vlite.s8-producer-policy/1'
     }
     $running = New-VLiteS8ProducerPolicy -Root $Root -BlobIds $BlobIds
     if ([string]::Equals((ConvertTo-VLiteS8C4Canonical $running), $text, [StringComparison]::Ordinal)) { return }
     $producer = $document.producer
-    if ($producer -isnot [Collections.IDictionary] -or $producer.entry -cne $running.producer.entry) {
+    if ($producer -isnot [Collections.IDictionary] -or (-not [string]::Equals($producer.entry, $running.producer.entry, [StringComparison]::Ordinal))) {
         throw 's8_producer_policy_refused: producer: the entry differs'
     }
     $named = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
@@ -297,12 +297,12 @@ function Assert-VLiteS8ProducerPolicy([byte[]]$Approved, [string]$Root = $script
     if ($unnamed.Count -gt 0) {
         throw "s8_producer_policy_refused: producer: the running producer loads $($unnamed -join ', '), which the approved policy does not name"
     }
-    $unloaded = [string[]]@($named.Keys | Where-Object { $loaded -cnotcontains $_ })
+    $unloaded = [string[]]@($named.Keys | Where-Object { ([Array]::IndexOf([string[]]$loaded, [string]$_) -lt 0) })
     [Array]::Sort($unloaded, [StringComparer]::Ordinal)
     if ($unloaded.Count -gt 0) {
         throw "s8_producer_policy_refused: producer: the approved policy names $($unloaded -join ', '), which the running producer does not load"
     }
-    $changed = @(foreach ($entry in $running.producer.scripts) { if ($named[$entry.path] -cne $entry.blob) { $entry.path } })
+    $changed = @(foreach ($entry in $running.producer.scripts) { if ((-not [string]::Equals($named[$entry.path], $entry.blob, [StringComparison]::Ordinal))) { $entry.path } })
     if ($changed.Count -gt 0) { throw "s8_producer_policy_refused: producer: not the approved blob: $($changed -join ', ')" }
     foreach ($section in @('producer', 'drv', 'trust_boundary', 'evidence_store', 'residuals', 'predicate')) {
         if (-not [string]::Equals((ConvertTo-VLiteS8Canonical $document[$section]), (ConvertTo-VLiteS8Canonical $running[$section]), [StringComparison]::Ordinal)) {
