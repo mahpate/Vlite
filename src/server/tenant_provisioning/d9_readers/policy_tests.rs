@@ -12,6 +12,13 @@ fn bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
+// An explicit fixture: the committed policy with the given status, whatever the committed status is.
+fn with_status(status: &str) -> Value {
+    let mut value = fixture();
+    value["status"] = json!(status);
+    value
+}
+
 fn refused(bytes: &[u8]) {
     let error = parse_acceptor_policy(bytes).unwrap_err();
     assert_eq!(error.status, StatusCode::CONFLICT);
@@ -21,40 +28,62 @@ fn refused(bytes: &[u8]) {
 
 #[test]
 fn draft_fixture_is_canonical_and_parseable() {
+    // The committed bytes are canonical and parse, whatever their status.
     let raw = include_bytes!("s8-acceptor-policy.json");
     assert_eq!(bytes(&fixture()), raw);
-    assert_eq!(
-        parse_acceptor_policy(raw).unwrap().status,
-        PolicyStatus::Draft
-    );
-    let mut approved = fixture();
-    approved["status"] = json!("approved");
-    assert_eq!(
-        parse_acceptor_policy(&bytes(&approved)).unwrap().status,
-        PolicyStatus::Approved
-    );
+    parse_acceptor_policy(raw).unwrap();
+    for (status, expected) in [
+        ("draft", PolicyStatus::Draft),
+        ("approved", PolicyStatus::Approved),
+    ] {
+        assert_eq!(
+            parse_acceptor_policy(&bytes(&with_status(status)))
+                .unwrap()
+                .status,
+            expected
+        );
+    }
 }
 
 #[test]
 fn noncanonical_encodings_refuse() {
-    let raw = bytes(&fixture());
-    refused(&[b" ".as_slice(), &raw].concat());
-    refused(&[raw.as_slice(), b"\n"].concat());
-    refused(&[b"\xef\xbb\xbf".as_slice(), &raw].concat());
-    let text = String::from_utf8(raw).unwrap();
-    refused(
+    // Each mutation must change the bytes it starts from, so none passes as a no-op. The framing and key-order
+    // mutations start from the committed bytes, whatever their status, and from an explicit draft; the status
+    // member's start from the explicit draft.
+    fn changed(original: &[u8], mutated: Vec<u8>) -> Vec<u8> {
+        assert_ne!(mutated, original, "the mutation left the bytes unchanged");
+        mutated
+    }
+    let draft = bytes(&with_status("draft"));
+    for raw in [
+        include_bytes!("s8-acceptor-policy.json").as_slice(),
+        draft.as_slice(),
+    ] {
+        parse_acceptor_policy(raw).unwrap();
+        refused(&changed(raw, [b" ".as_slice(), raw].concat()));
+        refused(&changed(raw, [raw, b"\n".as_slice()].concat()));
+        refused(&changed(raw, [b"\xef\xbb\xbf".as_slice(), raw].concat()));
+        let text = std::str::from_utf8(raw).unwrap();
+        refused(&changed(
+            raw,
+            text.replacen(
+                "\"authentication_kind\":\"entra-managed-identity\",\"verb\":\"tenant-deployment d9-accept\"",
+                "\"verb\":\"tenant-deployment d9-accept\",\"authentication_kind\":\"entra-managed-identity\"",
+                1,
+            )
+            .into_bytes(),
+        ));
+    }
+    let text = std::str::from_utf8(&draft).unwrap();
+    refused(&changed(
+        &draft,
         text.replacen("\"status\":\"draft\"", "\"status\" : \"draft\"", 1)
-            .as_bytes(),
-    );
-    refused(
-        text.replacen(
-            "\"authentication_kind\":\"entra-managed-identity\",\"verb\":\"tenant-deployment d9-accept\"",
-            "\"verb\":\"tenant-deployment d9-accept\",\"authentication_kind\":\"entra-managed-identity\"",
-            1,
-        )
-        .as_bytes(),
-    );
-    refused(text.replacen("draft", "\\u0064raft", 1).as_bytes());
+            .into_bytes(),
+    ));
+    refused(&changed(
+        &draft,
+        text.replacen("draft", "\\u0064raft", 1).into_bytes(),
+    ));
 }
 
 #[test]
