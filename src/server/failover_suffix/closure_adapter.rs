@@ -1,5 +1,4 @@
-//! E5 replay over the resource-fenced K3 ledger; no production enablement.
-#![allow(dead_code)]
+//! E5 replay over the resource-fenced K3 ledger: `production::run`'s K.
 
 use super::{
     contract,

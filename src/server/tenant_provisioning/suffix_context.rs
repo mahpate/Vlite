@@ -582,8 +582,9 @@ fn slot_ended() -> ApiError {
     )
 }
 
-/// B's refusal of the stage's C4, before any claim.
-fn c4_refused(outcome: no_readers::Outcome) -> ApiError {
+/// B's refusal of the stage's C4, before any claim: a staged run's, and
+/// d9-accept's seed-preflight C4 (`trusted_invocation::D9Assembled`).
+pub(super) fn c4_refused(outcome: no_readers::Outcome) -> ApiError {
     let (status, code, detail) = match outcome {
         no_readers::Outcome::Pending {
             category: no_readers::Category::Unreadable,

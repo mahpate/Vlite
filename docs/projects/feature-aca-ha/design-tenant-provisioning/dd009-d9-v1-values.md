@@ -4,6 +4,7 @@
 - both sides' golden vectors match byte for byte (section G);
 - the coordinator ruled on its open points (section F);
 - amendment 1 (`successor_route`, section H) was accepted on 2026-12-04 and is folded into sections A, C, E and G. It changes only the `suffix` vector.
+- amendment 2 (d9-accept's exit and stdout contract, section I) was sent to the CI child on 2026-12-04 and landed with P5's d9-accept. It changes no envelope, vector or step.
 
 It changes no W6 envelope field. It names the steps, the request flags, each step's closed `values`, and the trusted input each envelope field is checked against. The coordinator ruled on its open points on 2026-12-04 (section F). It becomes decision 41's section 1.8 addendum when it lands.
 
@@ -263,3 +264,54 @@ Addition 5 already has the harness retain the route's exact bytes create-only in
 - The run actor builds the route after T lands, from T's verified outcome (`epoch`), the binding's `scope.lineage`, the plan's audience for the successor writer, and `https://` plus that FQDN (`writer`). It applies check 2 itself before publishing.
 - It publishes the route create-only (`If-None-Match: *`, an exact readback, and the PUT's ETag as `retention_revision`) and ledgers it before the first `suffix` request. The encoding is sorted keys, no whitespace, no BOM and no LF.
 - Every `suffix` request, at any `n`, references the same ArtifactRef.
+
+## I. Amendment 2: d9-accept's exit and stdout contract (sent 2026-12-04)
+
+S5 sent it to the CI child on 2026-12-04, for `Read-VLiteS8StepOutput`. It landed with P5's d9-accept: `d9_accept::cli` implements it, and `d9_accept_tests.rs` pins both lines. It changes no envelope, vector or step.
+
+**Exit status:**
+- **0**: a confirmed acceptance, published now or adopted (section 1.8's "creation disposition unknown").
+- **1**: every refusal, including `internal_error`. There is no other status.
+- If the execution ends without the product exiting (killed, timeout), the outcome is unknown.
+
+**stdout** uses the ruled marker channel, with campaign-binding's grammar:
+- `<marker> <JSON>`, where the marker equals the JSON's `schema`;
+- JCS, printable ASCII, at most 16384 bytes;
+- the first stdout line, with nothing before it. The pretty report after it is outside the contract.
+
+On exit 0, the line is:
+
+```text
+vlite.dd009-d9-accepted/1 {"accepted_at_unix_ms":…,"byte_length":…,"candidate_digest":{"algorithm":"sha256","domain":"vlite.dd009-d9-candidate/1","value":"<64 hex>"},"etag":"…","name":"<ops root>dd009-d9/acceptances/<idempotency_key>.json","raw_sha256":"<64 hex>","schema":"vlite.dd009-d9-accepted/1","tenant_id":"<32 hex>"}
+```
+
+- `name`, `etag`, `raw_sha256` and `byte_length` describe the acceptance object in the operations store. G reads it back once more after publication. Its bytes must equal the verified acceptance's, and it must have a native revision. On adoption, they are the original object's values.
+- If writing the line fails, the verb exits 1 with `internal_error`. So exit 0 means the line was written.
+
+On exit 1, the line is:
+
+```text
+vlite.dd009-d9-refused/1 {"code":"<code>","schema":"vlite.dd009-d9-refused/1","status":<409|503|…>}
+```
+
+- It is printed for every refusal, including argument parsing: d9-accept parses its own flags.
+- It is not printed for a panic or a kill.
+
+**stderr** is unchanged and works as for every `vlite-server` tool verb. On exit 1, its last line is `{"error":"<code>: <message>"}`: one string member, not `{"error":{"code","message"}}`. The code is the text before the first `": "`. The message is diagnostic only.
+
+**Classification** (the harness's; S5 corrected three of its assumptions):
+1. **`qualification_missing` is not always terminal.** In v1, G's storage failures stay 409 `qualification_missing` (`qualification.rs`, `store_error` to `missing`), so a transient store failure during publication carries the same code.
+   - A retry is safe. Publication is create-only per acceptance key, and an existing acceptance for the same candidate and acceptor is adopted with its original bytes.
+   - Retry it within a small bound (for example, 3 attempts in total), then stop as G-refused.
+2. **`drv_request_unavailable` (503) is transient.** One of these was not confirmed: the request fetch, the candidate fetch, or the consumed-marker create or readback. Retry it.
+   - Stop on the other `drv_request_*` codes, which are harness defects: `missing`, `invalid`, `mismatch` and `consumed`.
+   - `consumed` can only mean a reused `n`, because the drv templates pin `replicaRetryLimit` to 0.
+   - The product's message for an unconfirmed marker says so: "never reuse this n: a retry takes the step's next n".
+3. **`invalid_arguments`** is a template defect, so stop. Retry, within a bound, on anything else: connect's or B's codes, `internal_error`, Failed with no marker line, or no exit.
+
+**Every retry, whatever the cause:**
+- **Use the next `n`.** The request is consumed after the read-only checks and before B (section E).
+- **Use a fresh seed-preflight C4 live packet.** B consumes it.
+- **Use the same candidate artifact, `expected_candidate_digest` and `idempotency_key`.** The acceptance key excludes the candidate. A regenerated candidate collides with any acceptance that an unknown-outcome attempt may have published, and is refused `qualification_missing` ("acceptance conflicts with the original candidate or acceptor").
+
+**Flags** (section A): the common fixed args, `--tenant` and `--request <n>`, and no other. `--tenant` is 32 lowercase hex, and `n` is one ASCII digit. A bad or missing flag is refused 400 `invalid_arguments`, naming the flag and never echoing a value. The verb holds `--admin-dir`'s control-state lock throughout, as `tenant-deployment`'s other verbs do; while another verb holds it, the verb refuses 409 `admin_dir_busy`.
