@@ -1,0 +1,462 @@
+#Requires -Version 5.1
+param([switch]$Mutants, [switch]$RedFirst, [string]$ModulePath = '')
+$ErrorActionPreference = 'Stop'
+if ($ModulePath.Length -eq 0) { $ModulePath = Join-Path $PSScriptRoot 's8-rehearsal.ps1' }
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+$script:Checks = 0
+
+function Assert-R($Value, [string]$Label) {
+    $script:Checks++
+    if (-not $Value) { throw "assertion: $Label" }
+}
+function Same-R($Actual, $Expected, [string]$Label) {
+    Assert-R ([string]::Equals([string]$Actual, [string]$Expected, [StringComparison]::Ordinal)) "$Label (got '$Actual', expected '$Expected')"
+}
+function Refuses-R([scriptblock]$Action, [string]$Message, [string]$Label) {
+    $got = ''
+    try { $null = & $Action } catch { $got = $_.Exception.Message }
+    Same-R $got $Message $Label
+}
+
+# Each anchor must occur once. Mutants run on disk copies, in fresh processes of the current shell.
+$mutations = [ordered]@{
+    R00 = @('# -Mode Rehearsal''s work, offline-testable: every live part is a seam.',
+        '# -Mode Rehearsal''s work, comment-only control: every live part is a seam.')
+    R01 = @('$admitted = [long]$elapsed -lt [long]$ActiveSeconds', '$admitted = [long]$elapsed -le [long]$ActiveSeconds')
+    R02 = @('if (-not $admitted) { throw $stop }', '')
+    R03 = @('if (-not $Approval -and [string]::Equals($Message, $script:VLiteS8NoPolicyCheckpoint',
+        'if ([string]::Equals($Message, $script:VLiteS8NoPolicyCheckpoint')
+    R04 = @('if ($Approval -and [string]::Equals($Message, $script:VLiteS8AfterFoundation',
+        'if ([string]::Equals($Message, $script:VLiteS8AfterFoundation')
+    R05 = @('if (@($c4[''codes'']).Count -eq 0) { $stop.planned = $true }', 'if ($true) { $stop.planned = $true }')
+    R06 = @('$runProbes = $stop.planned', '$runProbes = $true')
+    R07 = @('if (-not $AttestExclusiveResourceGroup) { throw $script:VLiteS8RehearsalAttestRefusal }', '')
+    R08 = @('if (-not [string]::Equals([IO.Path]::GetFileName($full), [string]$Inputs[''runId''], [StringComparison]::Ordinal)) {',
+        'if ($false) {')
+    R09 = @('-not (Test-VLiteS8EvidenceDirectory -Path $InputRoot)', '$false')
+    R10 = @('if ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) { throw $script:VLiteS8RehearsalRerunRefusal }', '')
+    R11 = @('(Test-Path -LiteralPath $LedgerPath)', '$false')
+    R12 = @('if (-not $validation[''Valid'']) { throw (@($validation[''Reasons'']) -join ''; '') }', '')
+    R13 = @('$go = & $seam[''Go''] ([string]$Inputs[''candidateSha'']) (& $seam[''Clock''])', '$go = $null')
+    R14 = @('-not [string]::Equals((Get-VLiteS8Sha256 $bytes), [string]$Plan[''baseline''][''sha256''], [StringComparison]::Ordinal)', '$false')
+    R15 = @('AllowNoProducerPolicy = (-not $approval)', 'AllowNoProducerPolicy = $true')
+    R16 = @('StepGate = $gate;', 'StepGate = { param($Step) };')
+    R17 = @('$Record.phase2ResultSha256 = Write-VLiteS8RehearsalJson $folder $script:VLiteS8RehearsalResultName $result',
+        '$Record.phase2ResultSha256 = $null')
+    R18 = @('& $gate ''c4''', '$null = 0')
+    R19 = @('& $gate ''probes''', '$null = 0')
+    R20 = @('if (& $seam[''ExportRequired''] $result[''plan''] $ledger) {', 'if ($true) {')
+    R21 = @('$ended = Test-VLiteS8RehearsalExecutionsEnded $ledger', '$ended = $true')
+    R22 = @('[Array]::IndexOf([string[]]$script:VLiteS8ArmExecutionEnded, [string]$status) -lt 0', '$false')
+    R23 = @('-not [IO.File]::Exists($LedgerPath)', '$false')
+    R24 = @('if (-not ([IO.Directory]::Exists($path) -or [IO.File]::Exists($path))) {', 'if ($true) {')
+    R25 = @('$export[''manifestSha256''] -cnotmatch ''\A[0-9a-f]{64}\z''', '$false')
+    R26 = @('return [long][Math]::Floor([double]$Value)', 'return [long][Math]::Ceiling([double]$Value)')
+    R27 = @('$message = $script:VLiteS8RehearsalNoReturn', '$message = $script:VLiteS8NoPolicyCheckpoint')
+    R28 = @('$Transport $export $folder $ended $ended', '$Transport $null $folder $ended $ended')
+    R29 = @('$name = ''safety-probe-'' +', '$name = ''probe-'' +')
+    R30 = @('[Array]::IndexOf([string[]]$script:VLiteS8RehearsalSeamNames, [string]$key) -lt 0 -or ', '')
+    R31 = @('if ($Value -is [Collections.IList]) {', 'if ($false) {')
+    R32 = @('if ($Value -is [DateTime] -or $Value -is [DateTimeOffset]) {', 'if ($Value -is [DateTimeOffset]) {')
+    R33 = @('if ([long]$Budget[0] -lt 0 -or [int]$Depth -gt 64) {', 'if ([long]$Budget[0] -lt 0 -or [int]$Depth -gt 65) {')
+    R34 = @('$map = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)', '$map = [ordered]@{}')
+    R35 = @('$counter.calls++; ', '')
+    R36 = @('if ($Value -is [byte[]]) {', 'if ($false) {')
+}
+
+$temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
+$scratch = Join-Path $temp ('vlite-s8-rehearsal-' + [Guid]::NewGuid().ToString('N'))
+$null = [IO.Directory]::CreateDirectory($scratch)
+try {
+    if ($Mutants -or $RedFirst) {
+        $source = [IO.File]::ReadAllText($ModulePath)
+        $shell = (Get-Process -Id $PID).Path
+        $names = @()
+        if ($RedFirst) { $names += 'red-first' }
+        if ($Mutants) { $names += @($mutations.Keys) }
+        foreach ($name in $names) {
+            if ([string]::Equals($name, 'red-first', [StringComparison]::Ordinal)) {
+                $changed = $source + @'
+
+function Invoke-VLiteS8Rehearsal {
+    param($Inputs, [string]$InputRoot, $LocalState, $Transport, [string]$LedgerPath, [string]$BaselinePath,
+        [switch]$AttestExclusiveResourceGroup, $Seams, $Record)
+    return [ordered]@{ status = 'S8_REHEARSAL_STOPPED'; stop = 'planned'; probes = 'done'; cleanup = 'done'; reasons = @() }
+}
+'@
+            } else {
+                $pair = $mutations[$name]
+                $at = $source.IndexOf($pair[0], [StringComparison]::Ordinal)
+                if ($at -lt 0 -or $source.IndexOf($pair[0], $at + 1, [StringComparison]::Ordinal) -ge 0) {
+                    throw "Mutant anchor must occur exactly once: $name"
+                }
+                $changed = $source.Replace($pair[0], $pair[1])
+            }
+            $copy = Join-Path $PSScriptRoot ("zz-mutant-$name-" + [Guid]::NewGuid().ToString('N') + '.ps1')
+            [IO.File]::WriteAllText($copy, $changed, $utf8)
+            try {
+                $tokens = $null
+                $parseErrors = $null
+                $null = [Management.Automation.Language.Parser]::ParseFile($copy, [ref]$tokens, [ref]$parseErrors)
+                if ($parseErrors.Count -gt 0) { throw "Mutant did not parse: $name" }
+                $ErrorActionPreference = 'Continue'
+                $output = @(& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath -ModulePath $copy 2>&1 |
+                    ForEach-Object { [string]$_ })
+                $code = $LASTEXITCODE
+                $ErrorActionPreference = 'Stop'
+            } finally { [IO.File]::Delete($copy) }
+            $text = $output -join "`n"
+            if ([string]::Equals($name, 'R00', [StringComparison]::Ordinal)) {
+                if ($code -ne 0 -or -not ($text -cmatch 's8-rehearsal: [0-9]+ checks passed')) { throw "R00 control failed: $text" }
+                Write-Output "R00 SURVIVED ($($output[-1]))"
+            } else {
+                if ($code -eq 0 -or -not $text.Contains('assertion:')) { throw "$name was not killed by a suite assertion: $text" }
+                Write-Output "$name KILLED"
+            }
+        }
+        if ($RedFirst) { Write-Output 's8-rehearsal red-first: the always-planned stub failed the suite' }
+        if ($Mutants) { Write-Output "s8-rehearsal mutants: $($mutations.Count - 1) killed, R00 survived" }
+        return
+    }
+
+    . $ModulePath
+    $privateRoot = New-VLiteS8EvidenceRoot -Parent $scratch -Name 'runs'
+    $script:RunCounter = 0
+    $checkpoint = $script:VLiteS8NoPolicyCheckpoint
+    $afterFoundation = $script:VLiteS8AfterFoundation
+    $windowStart = [DateTime]::new(2026, 12, 5, 10, 0, 0, [DateTimeKind]::Utc)
+
+    function New-Run([string]$Captured = '2026-12-05T10:00:00.0000000+00:00') {
+        # A fresh run folder named by a fresh run ID, its baseline, a ledger path that doesn't exist yet, and the inputs.
+        $script:RunCounter++
+        $runId = '0123456789' + $script:RunCounter.ToString('x2', [Globalization.CultureInfo]::InvariantCulture)
+        $folder = New-VLiteS8EvidenceDirectory -Root $privateRoot -RunId $runId
+        $baselinePath = Join-Path $scratch "baseline-$runId.json"
+        $bytes = $utf8.GetBytes('{"capturedAtUtc":"' + $Captured + '","inventory":{},"planSha256":"' + ('b' * 64) +
+            '","runId":"' + $runId + '","schema":"vlite.s8-baseline/1"}' + "`n")
+        [IO.File]::WriteAllBytes($baselinePath, $bytes)
+        $plan = @{ runId = $runId; baseline = @{ sha256 = (Get-VLiteS8Sha256 $bytes) } }
+        $inputs = [ordered]@{ runId = $runId; candidateSha = ('c' * 40); limits = [ordered]@{ activeSeconds = 28800; cleanupSeconds = 7200 } }
+        return @{ RunId = $runId; Folder = $folder; Baseline = $baselinePath; Ledger = (Join-Path $scratch "ledger-$runId.ndjson")
+            Plan = $plan; Inputs = $inputs }
+    }
+
+    function New-State($Run, [hashtable]$Options) {
+        $state = @{ Log = [Collections.Generic.List[string]]::new(); Now = $windowStart.AddSeconds(3600); Plan = $Run.Plan
+            Validation = @{ Valid = $true; Reasons = @() }; GoThrow = $null; Senders = @{ Log = { 'log' }; Evidence = { 'evidence' } }
+            PhaseSteps = @('start', 'provision', 'seed', 'binding', 'control', 'checkpoint'); WriteLedger = $true; ReachReady = $true
+            ArmCalls = 2; AdvanceAfter = 0; Return = $false; StopMessage = $checkpoint; ExtraResult = @{}
+            C4Result = [ordered]@{ scans = 5; codes = [string[]]@() }; C4Throw = $null
+            ProbeRecords = @([ordered]@{ type = 'Microsoft.App/jobs'; kind = 'IfNoneMatch'; outcome = 'honoured' },
+                [ordered]@{ type = 'Microsoft.App/jobs'; kind = 'IfMatch'; outcome = 'honoured' })
+            ProbeThrow = $null; Ledger = @([ordered]@{ executionStatus = 'Succeeded' }, [ordered]@{ executionStatus = $null })
+            ExportRequired = $true; ExportResult = $null; CleanupThrow = $null; CleanupAdvance = 60
+            PhaseArgs = $null; C4Args = $null; ProbeArgs = $null; ExporterArgs = $null; CleanupArgs = $null }
+        foreach ($key in $Options.Keys) { $state[$key] = $Options[$key] }
+        return $state
+    }
+
+    function New-Seams($State) {
+        $s = $State
+        return @{
+            Validate = { param($Inputs, $InputRoot, $LocalState) $s.Log.Add('validate'); $s.Validation }.GetNewClosure()
+            Plan = { param($Inputs, $InputRoot) $s.Log.Add('plan'); $s.Plan }.GetNewClosure()
+            Go = {
+                param([string]$Head, $Now)
+                $s.Log.Add('go')
+                if ($null -ne $s.GoThrow) { throw $s.GoThrow }
+                return [ordered]@{ go = $Head; at = $Now.ToString('o') }
+            }.GetNewClosure()
+            Clock = { $s.Now }.GetNewClosure()
+            Sleep = { param($Seconds) $s.Log.Add("sleep $Seconds") }.GetNewClosure()
+            Senders = { $s.Log.Add('senders'); $s.Senders }.GetNewClosure()
+            PhaseTwo = {
+                param([hashtable]$Arguments)
+                $s.Log.Add('phase2')
+                $s.PhaseArgs = $Arguments
+                $Arguments.Result.plan = $s.Plan
+                foreach ($key in $s.ExtraResult.Keys) { $Arguments.Result[$key] = $s.ExtraResult[$key] }
+                if ($s.WriteLedger) { [IO.File]::WriteAllText($Arguments.LedgerPath, "{}`n") }
+                for ($i = 0; $i -lt $s.ArmCalls; $i++) { $null = & $Arguments.Transport @{ action = 'GetExact' } }
+                foreach ($step in $s.PhaseSteps) { & $Arguments.StepGate $step }
+                if ($s.ReachReady) { $Arguments.Result.evidenceReady = @{ polls = 1 } }
+                $s.Now = $s.Now.AddSeconds($s.AdvanceAfter)
+                if ($s.Return) { return }
+                throw $s.StopMessage
+            }.GetNewClosure()
+            C4 = {
+                param($Inputs, $Result, [string]$LedgerPath, $Transport, $EvidenceSend, $Sleep)
+                $s.Log.Add('c4')
+                $s.C4Args = @{ Result = $Result; LedgerPath = $LedgerPath; EvidenceSend = $EvidenceSend; Sleep = $Sleep }
+                if ($null -ne $s.C4Throw) { throw $s.C4Throw }
+                return $s.C4Result
+            }.GetNewClosure()
+            Probes = {
+                param($Plan, $Ledger, $Transport, $Persist)
+                $s.Log.Add('probes')
+                $s.ProbeArgs = @{ Plan = $Plan; Ledger = $Ledger }
+                $null = & $Transport @{ action = 'GetExact' }
+                foreach ($record in $s.ProbeRecords) { $null = & $Persist $record }
+                if ($null -ne $s.ProbeThrow) { throw $s.ProbeThrow }
+            }.GetNewClosure()
+            ReadLedger = { param([string]$Path, $Plan) $s.Log.Add('ledger'); return ,@($s.Ledger) }.GetNewClosure()
+            ExportRequired = { param($Plan, $Ledger) $s.Log.Add('required'); $s.ExportRequired }.GetNewClosure()
+            Exporter = {
+                param($Target, [string]$OutputRoot)
+                $s.Log.Add('export')
+                $s.ExporterArgs = @{ Target = $Target; OutputRoot = $OutputRoot }
+                if ($null -ne $s.ExportResult) { return $s.ExportResult }
+                $directory = Join-Path $OutputRoot 's8-evidence-export'
+                $null = [IO.Directory]::CreateDirectory($directory)
+                $manifest = Join-Path $directory 'manifest.json'
+                [IO.File]::WriteAllText($manifest, '{"schema":"vlite.s8-evidence-export/1"}')
+                return [ordered]@{ manifestPath = $manifest; manifestSha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($manifest)))
+                    blobs = 2; bytes = 10 }
+            }.GetNewClosure()
+            Cleanup = {
+                param($Plan, [string]$LedgerPath, [string]$BaselinePath, $Transport, $Export, [string]$EvidenceDirectory,
+                    [bool]$ProcessesStopped, [bool]$HandlesClosed)
+                $s.Log.Add('cleanup')
+                $s.CleanupArgs = @{ Plan = $Plan; LedgerPath = $LedgerPath; BaselinePath = $BaselinePath; Export = $Export
+                    EvidenceDirectory = $EvidenceDirectory; ProcessesStopped = $ProcessesStopped; HandlesClosed = $HandlesClosed }
+                $s.Now = $s.Now.AddSeconds($s.CleanupAdvance)
+                if ($null -ne $s.CleanupThrow) { throw $s.CleanupThrow }
+                return [ordered]@{ removed = @('job', 'app'); elapsedSeconds = 3 }
+            }.GetNewClosure()
+        }
+    }
+
+    function Invoke-Case([hashtable]$Options = @{}, [scriptblock]$Prepare = $null, [switch]$NoAttest) {
+        $run = New-Run
+        $state = New-State $run $Options
+        if ($null -ne $Prepare) { & $Prepare $run $state }
+        $record = [ordered]@{}
+        $outcome = $null
+        $failure = ''
+        try {
+            $outcome = Invoke-VLiteS8Rehearsal -Inputs $run.Inputs -InputRoot $run.Folder -LocalState @{} -Transport { param($Request) $null } `
+                -LedgerPath $run.Ledger -BaselinePath $run.Baseline -AttestExclusiveResourceGroup:(-not $NoAttest) -Seams (New-Seams $state) -Record $record
+        } catch { $failure = $_.Exception.Message }
+        return @{ Run = $run; State = $state; Outcome = $outcome; Record = $record; Failure = $failure }
+    }
+
+    function Read-Json([string]$Path) { return (ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText($Path))) }
+    function Get-Names([string]$Folder) {
+        $names = @([IO.Directory]::GetFileSystemEntries($Folder) | ForEach-Object { [IO.Path]::GetFileName($_) })
+        [Array]::Sort([string[]]$names, [StringComparer]::Ordinal)
+        return ($names -join ',')
+    }
+
+    # Start with a refusal, so an always-planned stub fails for the intended reason.
+    $case = Invoke-Case -NoAttest
+    Same-R $case.Failure $script:VLiteS8RehearsalAttestRefusal 'the attestation is required first'
+    Same-R ($case.State.Log -join ',') '' 'nothing runs before the attestation'
+    Same-R (Get-Names $case.Run.Folder) '' 'a refusal writes nothing'
+
+    # Refusals before phase 2: none reaches phase 2 or writes into the run folder.
+    $refusals = @(
+        @('ordinary folder', $script:VLiteS8RehearsalFolderRefusal, { param($run, $state) $run.Folder = $scratch }),
+        @('ordinary folder named by the run', $script:VLiteS8RehearsalFolderRefusal, {
+                param($run, $state)
+                $run.Folder = [IO.Directory]::CreateDirectory((Join-Path $scratch $run.RunId)).FullName
+            }),
+        @('misnamed folder', $script:VLiteS8RehearsalFolderRefusal, { param($run, $state) $run.Inputs.runId = 'ffffffffffff' }),
+        @('rerun with a result', $script:VLiteS8RehearsalRerunRefusal, { param($run, $state) [IO.File]::WriteAllText((Join-Path $run.Folder 'phase2-result.json'), '{}') }),
+        @('rerun with a record', $script:VLiteS8RehearsalRerunRefusal, { param($run, $state) [IO.File]::WriteAllText((Join-Path $run.Folder 'rehearsal.json'), '{}') }),
+        @('existing ledger', $script:VLiteS8RehearsalLedgerRefusal, { param($run, $state) [IO.File]::WriteAllText($run.Ledger, "{}`n") }),
+        @('empty ledger path', $script:VLiteS8RehearsalLedgerRefusal, { param($run, $state) $run.Ledger = '' }),
+        @('invalid inputs', 'reason one; reason two', { param($run, $state) $state.Validation = @{ Valid = $false; Reasons = @('reason one', 'reason two') } }),
+        @('malformed validation', 's8_rehearsal_refused: validation', { param($run, $state) $state.Validation = 'yes' }),
+        @('go refusal', 's8_go_refused: expired', { param($run, $state) $state.GoThrow = 's8_go_refused: expired' }),
+        @('baseline mismatch', 'baseline file is not the phase-1 baseline the image receipt binds', { param($run, $state) $state.Plan = @{ runId = $run.RunId; baseline = @{ sha256 = ('0' * 64) } } }),
+        @('zero active seconds', 's8_rehearsal_refused: limits.activeSeconds', { param($run, $state) $run.Inputs.limits.activeSeconds = 0 }),
+        @('text active seconds', 's8_rehearsal_refused: limits.activeSeconds', { param($run, $state) $run.Inputs.limits.activeSeconds = '28800' }),
+        @('missing cleanup seconds', 's8_rehearsal_refused: limits.cleanupSeconds', { param($run, $state) $run.Inputs.limits.Remove('cleanupSeconds') }),
+        @('malformed senders', 'phase 2 needs its log and evidence senders', { param($run, $state) $state.Senders = @{ Log = { } } })
+    )
+    foreach ($item in $refusals) {
+        $case = Invoke-Case -Prepare $item[2]
+        Same-R $case.Failure $item[1] "refusal: $($item[0])"
+        Assert-R (-not $case.State.Log.Contains('phase2')) "refusal before phase 2: $($item[0])"
+        if (-not [string]::Equals($item[0], 'ordinary folder', [StringComparison]::Ordinal) -and $item[0] -cnotmatch '\Arerun') {
+            Same-R (Get-Names $case.Run.Folder) '' "nothing written: $($item[0])"
+        }
+    }
+    $case = Invoke-Case -Prepare { param($run, $state) $run.Inputs = 'not a map' }
+    Same-R $case.Failure $script:VLiteS8RehearsalFolderRefusal 'inputs must be a map'
+    $bad = New-Run '2026-12-05 10:00:00'
+    $badState = New-State $bad @{}
+    $failure = ''
+    try { $null = Invoke-VLiteS8Rehearsal -Inputs $bad.Inputs -InputRoot $bad.Folder -LocalState @{} -Transport { } -LedgerPath $bad.Ledger `
+            -BaselinePath $bad.Baseline -AttestExclusiveResourceGroup -Seams (New-Seams $badState) } catch { $failure = $_.Exception.Message }
+    Same-R $failure 's8_rehearsal_refused: the baseline''s capturedAtUtc is not a round-trip time' 'capturedAtUtc is a round-trip time'
+    Refuses-R { Get-VLiteS8RehearsalSeams @{ Bogus = { } } } 's8_rehearsal_refused: seam Bogus' 'unknown seam'
+    Refuses-R { Get-VLiteS8RehearsalSeams @{ Clock = 'now' } } 's8_rehearsal_refused: seam Clock' 'a seam must be a script block'
+    Same-R (@((Get-VLiteS8RehearsalSeams @{}).Keys) -join ',') 'Validate,Plan,Go,Clock,Sleep,Senders,PhaseTwo,C4,Probes,ReadLedger,ExportRequired,Exporter,Cleanup' 'the seams'
+
+    # The planned stop without an approval: D4's checkpoint stop, then a clean GET-only C4 collection (ruling 10).
+    $case = Invoke-Case
+    $o = $case.Outcome
+    Same-R $case.Failure '' 'the planned rehearsal returns'
+    Same-R "$($o.status) $($o.stop) $($o.probes) $($o.cleanup)" 'S8_REHEARSAL_STOPPED planned done done' 'planned, probed and cleaned up'
+    Same-R "$($o.azureCalls) $($o.qualification)" '3 INCOMPLETE' 'azureCalls counts the ARM transport''s requests'
+    Same-R (@($o.reasons) -join '|') $checkpoint 'the only reason is the stop'
+    Same-R ($case.State.Log -join ',') 'validate,go,plan,senders,phase2,c4,ledger,probes,ledger,required,export,cleanup' 'the order'
+    $p = $case.State.PhaseArgs
+    Assert-R ($p.AllowNoProducerPolicy -eq $true -and $p.AttestExclusiveResourceGroup -eq $true -and $p.StepGate -is [scriptblock]) 'phase 2 arguments'
+    Assert-R ([object]::ReferenceEquals((& $p.Senders), $case.State.Senders)) 'phase 2 gets the senders built once'
+    Same-R "$($p.LedgerPath)|$($p.BaselinePath)" "$($case.Run.Ledger)|$($case.Run.Baseline)" 'phase 2 paths'
+    Same-R (@($case.Record.steps | ForEach-Object { "$($_.step):$($_.elapsedSeconds):$($_.admitted)" }) -join ',') `
+        'start:3600:True,provision:3600:True,seed:3600:True,binding:3600:True,control:3600:True,checkpoint:3600:True,c4:3600:True,probes:3600:True' 'each step checked the window'
+    Same-R $case.Record.windowStartUtc '2026-12-05T10:00:00Z' 'the window opens at the baseline capture'
+    Assert-R ([object]::ReferenceEquals($case.State.C4Args.EvidenceSend, $case.State.Senders.Evidence)) 'C4 publishes through the evidence sender'
+    Same-R $case.State.C4Args.LedgerPath $case.Run.Ledger 'C4 reads the retained ledger'
+    Same-R (Get-Names $case.Run.Folder) 'export-1,phase2-result.json,rehearsal.json,safety-probe-01.json,safety-probe-02.json' 'the run folder'
+    $resultBytes = [IO.File]::ReadAllBytes((Join-Path $case.Run.Folder 'phase2-result.json'))
+    Same-R $o.phase2Result (Get-VLiteS8Sha256 $resultBytes) 'the printed hash is the result file''s'
+    Same-R $utf8.GetString($resultBytes) (ConvertTo-VLiteS8Canonical @{ plan = $case.Run.Plan; evidenceReady = @{ polls = 1 } }) 'the result is canonical'
+    Same-R $o.rehearsal (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes((Join-Path $case.Run.Folder 'rehearsal.json')))) 'the record hash'
+    $written = Read-Json (Join-Path $case.Run.Folder 'rehearsal.json')
+    Same-R "$($written.schema) $($written.runId) $($written.stop.kind) $($written.stop.planned) $($written.approval)" `
+        "vlite.s8-rehearsal/1 $($case.Run.RunId) checkpoint True False" 'the record''s stop'
+    Same-R "$($written.c4.scans) $(@($written.c4.codes).Count) $(@($written.probes.records).Count) $($written.probes.stopped)" '5 0 2 False' 'the record''s C4 and probes'
+    Same-R "$($written.export.folder) $($written.export.blobs) $($written.observations.processesStopped) $(@($written.cleanup.removed) -join '+')" `
+        'export-1 2 True job+app' 'the record''s export and cleanup'
+    Same-R (@($written.probes.records | ForEach-Object { "$($_.name):$($_.kind):$($_.outcome)" }) -join ',') `
+        'safety-probe-01.json:IfNoneMatch:honoured,safety-probe-02.json:IfMatch:honoured' 'the probe records'
+    $probe = Read-Json (Join-Path $case.Run.Folder 'safety-probe-02.json')
+    Same-R $probe.kind 'IfMatch' 'a probe record as written'
+    $c = $case.State.CleanupArgs
+    Same-R "$($c.LedgerPath)|$($c.BaselinePath)|$($c.EvidenceDirectory)" "$($case.Run.Ledger)|$($case.Run.Baseline)|$($case.Run.Folder)" 'cleanup paths'
+    Assert-R ($c.ProcessesStopped -and $c.HandlesClosed) 'cleanup gets the observations'
+    Same-R $c.Export.manifestPath (Join-Path $case.Run.Folder 'export-1\s8-evidence-export\manifest.json') 'cleanup gets the exporter''s own result'
+    Same-R $c.Export.folder 'export-1' 'the export folder'
+    Same-R "$($case.State.ExporterArgs.Target.account) $($case.State.ExporterArgs.Target.container)" `
+        "$((Get-VLiteS8EvidenceTarget $case.Run.Plan).account) s8-evidence" 'the export target is the run''s'
+    Assert-R ([object]::ReferenceEquals($c.Plan, $case.Run.Plan)) 'cleanup gets phase 2''s plan'
+    Same-R "$($case.Record.cleanupElapsedSeconds) $($case.Record.cleanupOverrun)" '60 False' 'cleanup''s time'
+
+    # The planned stop with an approval: the CANDIDATE foundation packet's stop, without a second collection.
+    $approved = { param($run, $state) $run.Inputs['producerPolicyApproval'] = @{ path = 'p'; sha256 = ('d' * 64); commit = ('e' * 40) } }
+    $case = Invoke-Case @{ StopMessage = $afterFoundation } $approved
+    Same-R "$($case.Outcome.stop) $($case.Outcome.probes)" 'planned done' 'the foundation stop is planned'
+    Assert-R (-not $case.State.Log.Contains('c4')) 'no second collection after the foundation'
+    Assert-R ($case.State.PhaseArgs.AllowNoProducerPolicy -eq $false) 'an approval is never bypassed'
+
+    # Every other stop is unplanned: no probes, and the export and cleanup still follow.
+    foreach ($item in @(@('checkpoint with an approval', $checkpoint, $approved), @('foundation without one', $afterFoundation, $null),
+        @('a refusal', 's8_evidence_refused: not-ready', $null))) {
+        $case = Invoke-Case @{ StopMessage = $item[1] } $item[2]
+        Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.Outcome.cleanup) $($case.Outcome.azureCalls)" 'unplanned not run done 2' "unplanned: $($item[0])"
+        Assert-R (-not ($case.State.Log.Contains('c4') -or $case.State.Log.Contains('probes'))) "no collection or probe: $($item[0])"
+        Same-R $case.Outcome.reasons[0] $item[1] "the stop is the reason: $($item[0])"
+    }
+    $case = Invoke-Case @{ Return = $true }
+    Same-R "$($case.Outcome.stop) $($case.Record.stop.message)" "unplanned $script:VLiteS8RehearsalNoReturn" 'phase 2 returning is unplanned'
+
+    # C4's findings and refusals make the stop unplanned (ruling 10).
+    $case = Invoke-Case @{ C4Result = [ordered]@{ scans = 4; codes = [string[]]@('c4_image_drift', 'c4_template_drift') } }
+    Same-R "$($case.Outcome.stop) $($case.Outcome.probes)" 'unplanned not run' 'a C4 finding is unplanned'
+    Same-R $case.Outcome.reasons[1] ($script:VLiteS8RehearsalC4Stop -f 'c4_image_drift, c4_template_drift') 'the finding codes are the reason'
+    $case = Invoke-Case @{ C4Throw = 's8_c4_refused: path-id' }
+    Same-R "$($case.Outcome.stop) $($case.Record.c4.refused) $($case.Outcome.cleanup)" 'unplanned s8_c4_refused: path-id done' 'a C4 refusal is unplanned'
+
+    # A probe stop is recorded and still goes on to the export and cleanup.
+    $case = Invoke-Case @{ ProbeRecords = @([ordered]@{ type = 'Microsoft.App/containerApps'; kind = 'IfMatch'; outcome = 'not honoured with effect' })
+        ProbeThrow = 's8_probe_stop: changed' }
+    Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.Outcome.cleanup)" 'planned stopped done' 'a probe stop'
+    Same-R "$($case.Record.probes.message) $(@($case.Record.probes.records).Count)" 's8_probe_stop: changed 1' 'the probe stop is recorded'
+    Assert-R ([IO.File]::Exists((Join-Path $case.Run.Folder 'safety-probe-01.json'))) 'the stopping probe''s record is written'
+
+    # Ruling 12: the window is checked before each step, phase 2's and the rehearsal's, never before cleanup.
+    $case = Invoke-Case @{ Now = $windowStart.AddSeconds(28800 - 1) }
+    Same-R "$($case.Outcome.stop) $(@($case.Record.steps | Where-Object { -not $_.admitted }).Count)" 'planned 0' 'one second short of the window passes'
+    $case = Invoke-Case @{ Now = $windowStart.AddSeconds(28800) }
+    Same-R "$($case.Outcome.stop) $($case.Outcome.reasons[0]) $($case.Outcome.cleanup)" "unplanned $script:VLiteS8RehearsalTimeStop done" 'a spent window stops phase 2, and cleanup follows'
+    Same-R (@($case.Record.steps | ForEach-Object { "$($_.step):$($_.admitted)" }) -join ',') 'start:False' 'no step starts after the window'
+    $case = Invoke-Case @{ AdvanceAfter = 28800 }
+    Same-R "$($case.Outcome.stop) $($case.Record.c4.refused)" "unplanned $script:VLiteS8RehearsalTimeStop" 'the window is checked before the collection'
+    Assert-R (-not $case.State.Log.Contains('c4')) 'no collection once the window is spent'
+    $case = Invoke-Case @{ StopMessage = $afterFoundation; AdvanceAfter = 28800 } $approved
+    Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.Record.probes.message)" "planned stopped $script:VLiteS8RehearsalTimeStop" 'the window is checked before the probes'
+    Assert-R (-not $case.State.Log.Contains('probes')) 'no probe once the window is spent'
+    $case = Invoke-Case @{ Now = $windowStart.AddSeconds(100) } { param($run, $state) $run.Inputs.limits.activeSeconds = [decimal]100.9 }
+    Same-R "$($case.Outcome.stop) $($case.Record.activeSeconds)" "unplanned 100" 'a fractional limit rounds down'
+    $case = Invoke-Case @{ CleanupAdvance = 7201 }
+    Same-R "$($case.Outcome.cleanup) $($case.Record.cleanupOverrun)" 'done True' 'cleanup''s overrun is recorded, never enforced'
+    $case = Invoke-Case @{ CleanupAdvance = 7200 }
+    Same-R $case.Record.cleanupOverrun 'False' 'exactly the allowance is no overrun'
+
+    # The export, cleanup's observations and the phase-1-only stop.
+    $case = Invoke-Case @{ ExportRequired = $false }
+    Assert-R (-not $case.State.Log.Contains('export')) 'no export before the run actor''s grant'
+    Assert-R ($null -eq $case.State.CleanupArgs.Export -and -not $case.Record.export.required) 'cleanup gets no export'
+    foreach ($status in @('Running', 'Dispatched', 'Degraded', 'succeeded', 5)) {
+        $case = Invoke-Case @{ Ledger = @([ordered]@{ executionStatus = 'Succeeded' }, [ordered]@{ executionStatus = $status }) }
+        Assert-R (-not $case.State.CleanupArgs.ProcessesStopped -and -not $case.State.CleanupArgs.HandlesClosed) "an execution $status has not ended"
+    }
+    foreach ($status in @('Succeeded', 'Failed', 'Stopped')) {
+        Assert-R (Test-VLiteS8RehearsalExecutionsEnded @([ordered]@{ executionStatus = $status })) "$status has ended"
+    }
+    Assert-R (-not (Test-VLiteS8RehearsalExecutionsEnded @('not a map'))) 'a malformed record is not an observation'
+    $case = Invoke-Case @{ WriteLedger = $false; StopMessage = 'the authenticated run actor is not the plan''s runActor' }
+    Same-R "$($case.Outcome.cleanup) $($case.Record.cleanup.status)" 'phase-1-only phase-1-only' 'no phase-2 ledger leaves phase 1''s ACR'
+    Assert-R (-not ($case.State.Log.Contains('export') -or $case.State.Log.Contains('cleanup'))) 'nothing is cleaned up in-process'
+    Same-R (Get-Names $case.Run.Folder) 'phase2-result.json,rehearsal.json' 'the result and the record are still written'
+    $case = Invoke-Case @{ CleanupThrow = 'pending/Unknown/unresolved or foreign ledger; refusing cleanup' }
+    Same-R "$($case.Outcome.cleanup) $($case.Record.cleanupError)" 'refused pending/Unknown/unresolved or foreign ledger; refusing cleanup' 'a cleanup refusal'
+    Assert-R ([IO.File]::Exists((Join-Path $case.Run.Folder 'rehearsal.json'))) 'the record survives a cleanup refusal'
+    $case = Invoke-Case @{ ExportResult = [ordered]@{ manifestPath = 'x'; manifestSha256 = ('A' * 64) } }
+    Same-R "$($case.Outcome.cleanup) $($case.Record.cleanupError)" 'refused s8_rehearsal_refused: the export returned no manifest' 'a malformed export refuses'
+    Assert-R (-not $case.State.Log.Contains('cleanup')) 'no cleanup without the export'
+    $case = Invoke-Case @{} { param($run, $state) $null = [IO.Directory]::CreateDirectory((Join-Path $run.Folder 'export-1')) }
+    Same-R "$($case.State.CleanupArgs.Export.folder) $([IO.Path]::GetFileName($case.State.ExporterArgs.OutputRoot))" 'export-2 export-2' 'the next free export folder'
+    $latest = Get-VLiteS8RehearsalLatestExport $case.Run.Folder
+    Same-R "$($latest.folder) $($latest.manifestSha256)" "export-2 $($case.State.CleanupArgs.Export.manifestSha256)" 'the newest complete export'
+    Assert-R ($null -eq (Get-VLiteS8RehearsalLatestExport $scratch)) 'no export, no result'
+    $case = Invoke-Case @{ ExtraResult = @{ unserializable = { 'a script block' } } }
+    Same-R $case.Record.phase2ResultError 's8_rehearsal_refused: unserializable System.Management.Automation.ScriptBlock' 'an unwritable result is recorded'
+    Assert-R (-not $case.Outcome.Contains('phase2Result')) 'and has no hash'
+    Same-R $case.Outcome.cleanup 'done' 'and cleanup still follows'
+
+    # The plain form: lists become arrays, objects maps, times round-trip text, map keys stay exact; anything else
+    # refuses at once.
+    function Plain-R($Value, [long]$Budget) {
+        try { return (ConvertTo-VLiteS8Canonical (ConvertTo-VLiteS8RehearsalPlain $Value 0 ([long[]]@($Budget)))) }
+        catch { return $_.Exception.Message }
+    }
+    $ordinal = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $ordinal['a'] = [Collections.Generic.List[object]]@(1, 'x', $null, [long]9007199254740993)
+    $ordinal['A'] = [pscustomobject]@{ when = [DateTime]::new(2026, 12, 5, 10, 0, 0, [DateTimeKind]::Utc); kind = [DateTimeKind]::Utc
+        at = [DateTimeOffset]::new(2026, 12, 5, 10, 0, 0, [TimeSpan]::Zero); ok = $true; c = [char]'q'; d = [decimal]1.5 }
+    Same-R (Plain-R $ordinal 100) ('{"A":{"at":"2026-12-05T10:00:00.0000000+00:00","c":"q","d":1.5,"kind":"Utc","ok":true,' +
+        '"when":"2026-12-05T10:00:00.0000000Z"},"a":[1,"x",null,9007199254740993]}') 'the plain form'
+    Same-R (Plain-R @{ x = @(1, { 'code' }) } 100) 's8_rehearsal_refused: unserializable System.Management.Automation.ScriptBlock' 'a script block refuses at once'
+    Same-R (Plain-R @{ 1 = 'x' } 100) 's8_rehearsal_refused: unserializable: a map key is not text' 'map keys are text'
+    Same-R (Plain-R @{ b = [byte[]](1, 2, 3) } 100) ('{"b":{"base64":"AQID","length":3,' +
+        '"sha256":"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"}}') 'raw bytes'
+    Same-R (Plain-R @(1, 2, 3) 3) 's8_rehearsal_refused: unserializable: too large or too deep' 'the value budget'
+    Same-R (Plain-R @(1, 2, 3) 4) '[1,2,3]' 'within the value budget'
+    $deep = 'leaf'
+    for ($i = 0; $i -lt 64; $i++) { $deep = @{ x = $deep } }
+    Assert-R ((Plain-R $deep 1000).EndsWith('"leaf"' + ('}' * 64), [StringComparison]::Ordinal)) '64 deep is admitted'
+    Same-R (Plain-R @{ x = $deep } 1000) 's8_rehearsal_refused: unserializable: too large or too deep' 'the depth bound'
+
+    # The stop classes, directly.
+    Same-R (Get-VLiteS8RehearsalStopKind $checkpoint $false) 'checkpoint' 'D4''s stop without an approval'
+    Same-R (Get-VLiteS8RehearsalStopKind $afterFoundation $true) 'foundation' 'the foundation''s stop with one'
+    Same-R (Get-VLiteS8RehearsalStopKind $checkpoint $true) 'unplanned' 'D4''s stop with an approval'
+    Same-R (Get-VLiteS8RehearsalStopKind $afterFoundation $false) 'unplanned' 'the foundation''s stop without one'
+    Same-R (Get-VLiteS8RehearsalStopKind ($checkpoint + ' ') $false) 'unplanned' 'the message is exact'
+    Refuses-R { New-VLiteS8RehearsalGate ([DateTime]::new(2026, 1, 1)) 10 { } ([Collections.Generic.List[object]]::new()) } 's8_rehearsal_refused: window' 'the window opens at a UTC time'
+    $steps = [Collections.Generic.List[object]]::new()
+    $gate = New-VLiteS8RehearsalGate $windowStart 10 { [DateTime]::new(2026, 12, 5, 10, 0, 1) } $steps
+    Refuses-R { & $gate 'x' } 's8_rehearsal_refused: clock' 'the clock is UTC'
+    Write-Output "s8-rehearsal: $script:Checks checks passed"
+} catch {
+    [Console]::Error.WriteLine("s8-rehearsal suite failed: $($_.Exception.Message)")
+    if (-not $_.Exception.Message.StartsWith('assertion:', [StringComparison]::Ordinal)) { [Console]::Error.WriteLine($_.ScriptStackTrace) }
+    exit 1
+} finally {
+    if ([IO.Directory]::Exists($scratch)) { [IO.Directory]::Delete($scratch, $true) }
+}
