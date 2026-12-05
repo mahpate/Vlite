@@ -304,8 +304,18 @@ function Invoke-VLiteS8BuildProcess([string]$File, [string[]]$Arguments, [string
     # One process: File with Arguments in WorkingDirectory, without the Unset variables. Returns its exit code and its
     # output and error streams as text. [NullString]::Value deletes a variable on both editions: PowerShell 7 passes
     # $null to a string parameter as "", which would leave the child an empty variable instead of none.
-    $saved = @{}
-    foreach ($name in $Unset) {
+    # L1-F2: no step inherits a GIT_* variable (in any case) either, so none can lend a git the step starts, itself or
+    # through a tool, another repository, object store or configuration (s8-go.ps1's Clear-VLiteS8GitEnvironment).
+    # Each is restored after the step, as $Unset's are. A name is saved once, compared as the platform compares names.
+    $names = [Collections.Generic.List[string]]::new()
+    foreach ($name in $Unset) { $names.Add($name) }
+    foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) {
+        if (([string]$name).ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $names.Add([string]$name) }
+    }
+    $comparer = if ([int][Environment]::OSVersion.Platform -eq [int][PlatformID]::Win32NT) { [StringComparer]::OrdinalIgnoreCase } else { [StringComparer]::Ordinal }
+    $saved = [Collections.Generic.Dictionary[string, object]]::new($comparer)
+    foreach ($name in $names) {
+        if ($saved.ContainsKey($name)) { continue }
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, [NullString]::Value)
     }

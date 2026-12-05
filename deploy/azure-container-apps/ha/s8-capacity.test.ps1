@@ -1063,6 +1063,46 @@ Check 'listing: a commit without W1b, an unknown commit or a malformed candidate
         RefusesWith { Test-Listed $root $sha } $script:ListedRefusals.Sha
     }
 }
+# L1-F2 (coordinator, batch 72): the listing's git reads the checkout it is given, whatever GIT_* variable the harness
+# inherited (Clear-VLiteS8GitEnvironment, s8-go.ps1). The foreign repository's commit has an approved W1b that lists
+# the record, and the checkout does not have that commit. A variable that would lend git the foreign repository or its
+# objects must leave the run refused, as it is without one. Every case is recorded before the one assertion.
+Check 'L1-F2: the listing reads the checkout it is given, whatever GIT_* variable is inherited' {
+    $own = New-ListedRepository 'l1-own'
+    $null = Commit-Listed $own (Listed-Policy -Status 'draft')
+    $foreign = New-ListedRepository 'l1-foreign'
+    $sha = Commit-Listed $foreign (Listed-Policy)
+    Equal @(Test-Listed $foreign $sha).Count 0
+    $foreignGit = Join-Path $foreign '.git'
+    $foreignObjects = Join-Path $foreignGit 'objects'
+    $cases = [ordered]@{
+        'GIT_DIR' = @{ GIT_DIR = $foreignGit }
+        'GIT_DIR with GIT_WORK_TREE' = @{ GIT_DIR = $foreignGit; GIT_WORK_TREE = $foreign }
+        'GIT_OBJECT_DIRECTORY' = @{ GIT_OBJECT_DIRECTORY = $foreignObjects }
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES' = @{ GIT_ALTERNATE_OBJECT_DIRECTORIES = $foreignObjects }
+    }
+    if ([int][Environment]::OSVersion.Platform -eq [int][PlatformID]::Win32NT) { $cases['git_dir, in lower case'] = @{ git_dir = $foreignGit } }
+    $saved = @{}
+    foreach ($entry in @([Environment]::GetEnvironmentVariables('Process').GetEnumerator())) {
+        $name = [string]$entry.Key
+        if ($name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $saved[$name] = [string]$entry.Value }
+    }
+    foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+    $failures = [Collections.Generic.List[string]]::new()
+    try {
+        foreach ($case in $cases.Keys) {
+            $set = $cases[$case]
+            foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, $set[$name], 'Process') }
+            $message = ''
+            try { $null = Test-Listed $own $sha } catch { $message = $_.Exception.Message }
+            finally { foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') } }
+            if (-not [string]::Equals($message, $script:ListedRefusals.Absent, [StringComparison]::Ordinal)) { $failures.Add("${case}: '$message'") }
+        }
+    } finally {
+        foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    }
+    Assert ($failures.Count -eq 0) "L1-F2: $($failures -join '; ')"
+}
 Check 'listing: a malformed or oversized W1b refuses' {
     $root = New-ListedRepository 'malformed'
     foreach ($text in @('', 'not json', '[]', '"approved"', (Listed-Policy).Substring(1), ((Listed-Policy) + '}'),

@@ -26,6 +26,32 @@ function New-VLiteS8GoRecord {
     return ,([Text.UTF8Encoding]::new($false, $true).GetBytes($text))
 }
 
+function Clear-VLiteS8GitEnvironment {
+    # L1-F2: a verification git process inherits no GIT_* variable. Git honours each as an override: the ones git
+    # rev-parse --local-env-vars names, and GIT_NAMESPACE, GIT_CEILING_DIRECTORIES and GIT_EXEC_PATH, route it to
+    # another repository, object store, index or namespace, and GIT_CONFIG* injects configuration. Names match without
+    # case: Windows names are case-insensitive, and Git for Windows reads them so.
+    param([Diagnostics.ProcessStartInfo]$Info)
+    $variables = $Info.EnvironmentVariables
+    foreach ($name in [string[]]@($variables.Keys)) {
+        if ($name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $variables.Remove($name) }
+    }
+}
+
+function Test-VLiteS8GitTopLevel {
+    # L1-F2: the checkout git read is the one named. Its top level, as git prints it, is Repository. GetFullPath gives
+    # both one spelling (separators, 8.3 names), and case is ignored on Windows. Git prints the real path of a junction,
+    # symbolic link or subst drive, so a checkout named through one is not bound.
+    param([string]$TopLevel, [string]$Repository)
+    try {
+        $resolved = [IO.Path]::GetFullPath($TopLevel).TrimEnd([char[]]@('\', '/'))
+        $named = [IO.Path]::GetFullPath($Repository).TrimEnd([char[]]@('\', '/'))
+    } catch { return $false }
+    $comparison = [StringComparison]::Ordinal
+    if ([int][Environment]::OSVersion.Platform -eq [int][PlatformID]::Win32NT) { $comparison = [StringComparison]::OrdinalIgnoreCase }
+    return [string]::Equals($resolved, $named, $comparison)
+}
+
 function Invoke-VLiteS8GoGit {
     param([string]$Repository, [string[]]$Arguments)
     # Windows argv quoting also handles a repository path ending in a backslash.
@@ -39,6 +65,7 @@ function Invoke-VLiteS8GoGit {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    Clear-VLiteS8GitEnvironment $info
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $info
     $bytes = [IO.MemoryStream]::new()
@@ -71,10 +98,17 @@ function Test-VLiteS8Go {
     if (-not ($Head -cmatch '\A[0-9a-f]{40}\z')) { Stop-VLiteS8Go 'head' }
     if ($Now -isnot [DateTime] -or [int]$Now.Kind -ne [int][DateTimeKind]::Utc) { Stop-VLiteS8Go 'now' }
     if ($null -eq $Git) { $Git = ${function:Invoke-VLiteS8GoGit} }
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    # L1-F2: the repository git reads is Repository itself, not a checkout above it or one an override names.
+    try {
+        $top = $utf8.GetString((Read-VLiteS8GoGit $Git $Repository @('rev-parse', '--show-toplevel') 'repository'))
+    } catch { Stop-VLiteS8Go 'repository' }
+    if (-not ($top -cmatch '\A[^\r\n]+\n\z') -or -not (Test-VLiteS8GitTopLevel $top.TrimEnd([char]10) $Repository)) {
+        Stop-VLiteS8Go 'repository'
+    }
     $object = "${Head}:$script:VLiteS8GoPath"
     $null = Read-VLiteS8GoGit $Git $Repository @('cat-file', '-e', $object) 'absent'
     $bytes = Read-VLiteS8GoGit $Git $Repository @('cat-file', 'blob', $object) 'record'
-    $utf8 = [Text.UTF8Encoding]::new($false, $true)
     try {
         $record = ConvertFrom-Json -InputObject $utf8.GetString($bytes) -ErrorAction Stop
         if ($record -isnot [Management.Automation.PSCustomObject] -or

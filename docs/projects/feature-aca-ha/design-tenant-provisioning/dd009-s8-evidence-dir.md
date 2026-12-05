@@ -36,6 +36,22 @@ It checks the owner, protection, rule count, SID, rights, inheritance, propagati
 A missing path, file, reparse directory, unreadable ACL, or different ACL returns false.
 Unlike creation, this predicate checks only the supplied directory, not its ancestry.
 
+Assert-VLiteS8EvidenceFolderAdmitted -Path <path> returns the folder's full path, or refuses. It is for a folder supplied
+at admission, which need not have been created here (pre-go lane 1, finding 4), so it checks again what creation checks:
+- Path is canonical: exactly GetFullPath's spelling of it, with no trailing separator, so the folder admitted is the
+  folder used. A relative or drive-relative path, a forward slash, a `.` or `..` segment, a trailing dot or space and an
+  8.3 short name refuse root. So do UNC, device and network-drive paths, and anything that is not an existing directory.
+- The folder and every ancestor have no reparse point (link) and no .git file or directory (checkout), so the folder
+  is outside every checkout.
+- The folder passes the exact ACL predicate above (private).
+
+Assert-VLiteS8EvidenceFileAdmitted -Folder <folder> -Path <path> returns the file's full path, or refuses. It admits the
+folder as above. Then Path must be exactly <folder>\<name>, directly in the folder; the folder's spelling may differ
+only in letter case. A subfolder, a forward slash or the folder itself refuses outside. The name follows the file-name
+rules below (name), which also refuse an alternate data stream such as x.json:s, and no reparse point may be at that
+name (link). The file need not exist: a reader and a create-only writer each check that themselves. The callers (the
+rehearsal's folder check, and Image's manifest and outputs) are wired separately.
+
 Write-VLiteS8EvidenceFile -Directory <path> -Name <name> -Bytes <byte array> returns a lowercase SHA-256 string.
 Names contain 1 to 128 ASCII letters, digits, dots, underscores, or hyphens and cannot start with a dot.
 They also cannot end with a dot, which Windows drops, or be a reserved device name with or without an extension:
@@ -60,6 +76,8 @@ Creation checks run, root, link, checkout, private, and exists in that order. AC
 Root creation checks name, root, link, checkout, and exists, then acl.
 Writing checks name, directory, and exists. Reading checks name, directory, and absent.
 For writes, exists also covers a directory occupying the requested file name.
+Folder admission checks root (its canonical spelling first), link, checkout, and private, in that order.
+File admission checks the folder's rules, then outside, name, and link.
 
 ## Verification
 
@@ -69,14 +87,16 @@ Scratch roots are unique folders beneath IO.Path.GetTempPath(), with its trailin
 The suite removes its scratch folders, including the junction, after execution.
 Counts refer to named checks; many checks contain several independent assertions.
 
-Results on Windows, recorded on December 5, 2026, after the ordinal guard's fixes and the private root:
+Results on Windows, recorded on December 5, 2026, after the ordinal guard's fixes and the private root, and then with
+admission (L1-F4, below):
 
 | Shell | Normal suite | With -Mutants | Mutants killed | D00 | Red-first |
 | --- | --- | --- | --- | --- | --- |
-| pwsh 7.6.10 | 85 passed | 109 passed | 22 of 22 | Survived | Failed as required |
-| powershell.exe 5.1 | 85 passed | 109 passed | 22 of 22 | Survived | Failed as required |
+| pwsh 7.6.10 | 95 passed | 130 passed | 32 of 32 | Survived | Both stubs failed as required |
+| powershell.exe 5.1 | 95 passed | 130 passed | 32 of 32 | Survived | Both stubs failed as required |
 
-The final mutation runs printed s8-evidence-dir: 109 checks passed and exited zero on both shells.
+Before admission, the normal suite passed 85 checks, and 109 with 22 mutants.
+The final mutation runs printed s8-evidence-dir: 130 checks passed and exited zero on both shells.
 The pool's first version passed 50 and 69 checks with 17 mutants. The guard (s8-ordinal.test.ps1) then refused six
 enum comparisons, which now compare as integers, and the root's privacy, device names and trailing dots were added.
 The suite checks every refusal rule, rule precedence, exact ACL creation, and independent ACL inspection.
@@ -121,8 +141,75 @@ Each mutant must exit nonzero and reach the suite's checks-failed result, not me
 | M20 | Admit a trailing dot | Killed | Killed |
 | M21 | Match reserved device names with case | Killed | Killed |
 | M22 | Skip the root's name check | Killed | Killed |
+| M23 | Admission skips the path, link and checkout checks | Killed | Killed |
+| M24 | Admission skips the canonical-spelling check | Killed | Killed |
+| M25 | Admission skips the ACL predicate | Killed | Killed |
+| M26 | File admission admits a path outside the folder | Killed | Killed |
+| M27 | File admission compares the folder with case | Killed | Killed |
+| M28 | File admission admits a path in a subfolder | Killed | Killed |
+| M29 | File admission skips the name rules | Killed | Killed |
+| M30 | File admission admits a reparse point at the name | Killed | Killed |
+| M31 | File admission skips the folder's admission | Killed | Killed |
+| M32 | Check only the folder itself, not its ancestors, for links and .git (creation and admission) | Killed | Killed |
 
 D00 adds only a comment; it runs the same normal suite and must exit zero.
 The red-first copy is a stub that skips installing the ACL. It must fail the normal suite on both shells.
 The positive directory checks independently inspect the actual ACL, rather than trusting only the predicate.
 No non-Windows runtime was available for an actual cross-OS execution; the OS refusal branch is included in the suite.
+
+## Admission (L1-F4)
+
+Pre-go lane 1, finding 4 (report `58f8d5a7`): the reviewer's private folder fixture had a `.git` marker on an ancestor,
+and the rehearsal admitted it (`Assert-VLiteS8RehearsalFolder`), while creation refuses the same path as `checkout`.
+Creation checks ancestry, but a folder supplied at admission need not have gone through creation, and the rehearsal's
+check is the ACL predicate of the folder alone. `Assert-VLiteS8EvidenceFolderAdmitted` and
+`Assert-VLiteS8EvidenceFileAdmitted` (API above) are the admission predicates. The CI child wires the callers. Their
+trust assumption is creation's: a trusted parent, and no concurrent change to the ancestry.
+
+**Tests.** Ten checks. Each fixture that the pre-change predicate admits (`Test-VLiteS8EvidenceDirectory`) is first shown
+admitted by it.
+- **Pass:** a created run folder, the private root, and files directly in a run folder, existing or not, named with
+  the folder in another letter case.
+- **root:**
+  - an empty, relative, drive-relative or rooted path;
+  - a UNC path, or one with a device prefix;
+  - a run folder spelled with a trailing separator, a forward slash, a `\.` or `..` segment, a trailing dot or a
+    trailing space;
+  - an absent path, a file, and a non-canonical folder given to file admission.
+- **link:** a private folder created through its real path and named through a junction to its root, the junction
+  itself, and a file in that folder.
+- **checkout:** a private folder that a later `.git` puts in a checkout, as a directory or a file on an ancestor, or
+  as a directory in the folder itself. Folder and file admission refuse it.
+- **private:** an ordinary folder, and a run folder with an added Everyone rule.
+- **outside:** an empty or relative path, the folder itself with or without a separator, a subfolder's file, a
+  forward slash, a sibling whose name extends the folder's, and files in the root or the scratch folder.
+- **name:** `.hidden`, `a b`, `NUL`, `com1.json`, a trailing dot, an alternate data stream `x.json:stream` and a
+  129-character name.
+- **link (at the name):** a junction at the file's name.
+
+**Red.** Admission is new, so its red is a stub. With `-Mutants`, the suite also runs a copy whose folder admission is
+the pre-change rehearsal check, the ACL predicate alone. It must fail the normal suite, and on both shells it fails:
+- the non-canonical spellings;
+- the junction;
+- the three later `.git` markers.
+
+Run against the pre-change module, the ten new checks fail for want of the functions, while each pre-change predicate
+assertion inside them passes.
+
+**Mutants M23-M32** (table above). The checks that kill each, on pwsh:
+
+| Id | Killed by |
+| --- | --- |
+| M23 | the non-canonical and non-local paths (a UNC path then refuses private), the junction, and the three later .git markers |
+| M24 | the non-canonical spellings |
+| M25 | the folders without the owner-only ACL |
+| M26 | the files not directly in the folder |
+| M27 | the file named with the folder in upper case |
+| M28 | the files not directly in the folder (a subfolder's file then refuses name) |
+| M29 | the names evidence files cannot have |
+| M30 | the junction at the file's name |
+| M31 | the non-canonical paths, the junction, the three later .git markers and the folders without the ACL, through file admission |
+| M32 | creation's ancestor .git and junction checks, and admission's junction and ancestor .git markers |
+
+M03's anchor is now Resolve-VLiteS8EvidenceParent's link refusal with its indentation, since file admission has a
+link refusal of its own and the bare text is no longer unique.
