@@ -475,13 +475,13 @@ class RequiredCases(unittest.TestCase):
 
     def test_the_repository_policy_parses_for_the_real_kinds(self):
         raw = (HERE.parents[2] / cases.POLICY).read_bytes()
-        for kind, count in (("s2-c", 131), ("s3-b2", 32), ("cr-s4-1", 21)):
+        for kind, count in (("s2-c", 134), ("s3-b2", 32), ("cr-s4-1", 21)):
             job, groups = cases.required_cases(raw, kind)
             self.assertEqual(job, f"ha-{kind}")
             self.assertEqual(sum(len(names) for names in groups.values()), count)
-        # S2's 131: the lib cases and the CLI's capacity precheck, both built with the fault barriers.
+        # S2's 134: the lib cases and the CLI's capacity precheck, both built with the fault barriers.
         self.assertEqual({target: len(names) for target, names in cases.required_cases(raw, "s2-c")[1].items()},
-                         {"lib": 130, "server_writer_authority_cli": 1})
+                         {"lib": 133, "server_writer_authority_cli": 1})
         job, groups = cases.s7_cases(raw)
         self.assertEqual(job, "ha-azurite")
         listed = json.loads(raw)["s7"]["required_cases"]

@@ -271,11 +271,12 @@ Assert (@($real.s7.required_cases).Count -eq 121) "S7 has $(@($real.s7.required_
 Same (Get-CaseSha256 $real.s7.required_cases) 'd54c85a308179466a2b638e0134db26c55647cd53b459bd2ff16793db33d3035' 'the S7 cases are not S7a''s list'
 Same "$($real.s7.workflow_path)/$($real.s7.job_name)" '.github/workflows/ci.yml/ha-azurite' 'the S7 job'
 Same (@($real.capabilities | ForEach-Object { "$($_.kind)/$($_.job_name)/$($_.protocol)/$(@($_.required_cases).Count)/$(@($_.residuals).Count)" }) -join ',') `
-    's2-c/ha-s2-c/vlite.s2-c/1/131/5,s3-b2/ha-s3-b2/vlite.s3-b2/1/32/2,cr-s4-1/ha-cr-s4-1/vlite.cr-s4-1/1/21/5' 'the capabilities are not the owners'''
+    's2-c/ha-s2-c/vlite.s2-c/1/134/5,s3-b2/ha-s3-b2/vlite.s3-b2/1/32/2,cr-s4-1/ha-cr-s4-1/vlite.cr-s4-1/1/21/5' 'the capabilities are not the owners'''
 Same (Get-CaseSha256 $real.capabilities[1].required_cases) '2a7d5d057dbb625c0bd45dd74ab0fe616919e9627a64363212805fbd4ebe8b7e' 'the s3-b2 cases are not S3''s 32'
 Same (Get-CaseSha256 $real.capabilities[2].required_cases) '138afb875070455c50cdabcf4f6d4907cda1d48e30d8d930f7cd6ee5a31105ca' 'the cr-s4-1 cases are not S5''s 21'
-# S2's 131 (dd009-s2-d9-readers.md, appendix): lib 130 and server_writer_authority_cli 1.
-Same (Get-CaseSha256 $real.capabilities[0].required_cases) '9da2b95b57d95d6b3885a85d887edd48d5ad25c0199911be16e3ee960798dcf1' 'the s2-c cases are not S2''s 131'
+# S2's 134 (dd009-s2-d9-readers.md, appendix, and J18-J20 of dd009-s2-c2-split.md since HA batch 59): lib 133 and
+# server_writer_authority_cli 1.
+Same (Get-CaseSha256 $real.capabilities[0].required_cases) 'a4ba1c59b1478f9b5961c60b5e50d3f9355381fffc8647b4bf3d8f3ca42d46f7' 'the s2-c cases are not S2''s 134'
 $path = Join-Path $script:RealRoot ($script:VLiteS8AcceptorPolicyPath.Replace('/', [IO.Path]::DirectorySeparatorChar))
 if ($WritePolicy) { [IO.File]::WriteAllBytes($path, (Get-VLiteS8AcceptorPolicyBytes -Root $script:RealRoot)) }
 Assert ([IO.File]::Exists($path)) 'the acceptor policy is missing: run s8-acceptor-policy.test.ps1 -WritePolicy'
