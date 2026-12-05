@@ -1,0 +1,580 @@
+===== summary.md
+2026-12-05T06:38:48 L3 02-q-MQ02.L3 8.3 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T06:39:43 L1 04-q-MQ04.L1 9.2 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T06:46:42 L3 06-q-MQ06.L3 7.9 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T06:48:28 L1 08-q-MQ08.L1 8.7 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T06:52:00 L1 12-q-MQ11.L1 3.5 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T06:55:30 L3 10-q-MQ10.L3 8.8 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:00:05 L1 14-q-MQ13.L1 8.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:04:34 L3 16-q-MQ15.L3 9.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:10:10 L3 20-q-MS01.L3 5.6 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:11:30 L2 00-q-MQ00.L2 41.0 min: MUTANTS=1 KILLED=0 NOT_KILLED=1 Killer  : 
+2026-12-05T07:11:54 L1 18-q-MP01.L1 11.8 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:13:53 L3 22-r-MR02.L3 3.7 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:15:15 L2 24-r-MR04.L2 3.8 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:15:34 L2 30-r-MR10.L2 0.3 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:15:39 L1 26-r-MR06.L1 3.8 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:17:25 L3 28-r-MR08.L3 3.5 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:15 L1 34-r-MR14.L1 3.6 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:18 L1 38-z-MZ01.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:21 L1 40-z-MZ03.L1 0.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:24 L1 42-z-MZ05.L1 0.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:32 L2 32-r-MR12.L2 4.0 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:34 L1 44-z-MZ07.L1 0.2 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:44 L2 46-z-MZ09.L2 0.2 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:44 L1 48-z-MZ11.L1 0.2 min: MUTANTS=1 KILLED=0 NOT_KILLED=1 Killer  : 
+2026-12-05T07:19:50 L1 52-l-ML39.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:19:56 L1 54-l-ML41.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:20:02 L1 56-l-ML43.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:20:07 L1 58-l-ML45.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:20:13 L1 60-l-ML47.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+2026-12-05T07:20:18 L2 50-k-MK01.L2 0.6 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+L2 DONE 2026-12-05T07:20:18.2386144-08:00
+2026-12-05T07:20:19 L1 62-l-ML49.L1 0.1 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+L1 DONE 2026-12-05T07:20:19.7040788-08:00
+2026-12-05T07:29:04 L3 36-r-MR16.L3 11.7 min: MUTANTS=1 KILLED=1 NOT_KILLED=0 Killer  : 
+L3 DONE 2026-12-05T07:29:05.0001426-08:00
+===== 00-q-MQ00.L2
+
+Id      : MQ00
+Result  : SURVIVED
+Exit    : 0
+Seconds : 2457.6
+Killer  : 
+Summary : qualify-disposable-writer: 3642 checks passed
+
+
+
+Id   Result   Exit Seconds Evidence                                      Failed FirstFail Summary                                       Killer
+--   ------   ---- ------- --------                                      ------ --------- -------                                       ------
+MQ00 SURVIVED    0 2457.60 qualify-disposable-writer: 3642 checks passed      0           qualify-disposable-writer: 3642 checks passed 
+
+
+MUTANTS=1 KILLED=0 NOT_KILLED=1
+===== 02-q-MQ02.L3
+
+Id      : MQ02
+Result  : killed
+Exit    : 1
+Seconds : 496.4
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ02 killed    1  496.40 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 04-q-MQ04.L1
+
+Id      : MQ04
+Result  : killed
+Exit    : 1
+Seconds : 551.1
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ04 killed    1  551.10 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 06-q-MQ06.L3
+
+Id      : MQ06
+Result  : killed
+Exit    : 1
+Seconds : 473.1
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ06 killed    1  473.10 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 08-q-MQ08.L1
+
+Id      : MQ08
+Result  : killed
+Exit    : 1
+Seconds : 524.1
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ08 killed    1  524.10 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 10-q-MQ10.L3
+
+Id      : MQ10
+Result  : killed
+Exit    : 1
+Seconds : 527.3
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ10 killed    1  527.30 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 12-q-MQ11.L1
+
+Id      : MQ11
+Result  : killed
+Exit    : 1
+Seconds : 211.4
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ11 killed    1  211.40 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 14-q-MQ13.L1
+
+Id      : MQ13
+Result  : killed
+Exit    : 1
+Seconds : 484.1
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ13 killed    1  484.10 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 16-q-MQ15.L3
+
+Id      : MQ15
+Result  : killed
+Exit    : 1
+Seconds : 543.1
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MQ15 killed    1  543.10 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 18-q-MP01.L1
+
+Id      : MP01
+Result  : killed
+Exit    : 1
+Seconds : 708.2
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MP01 killed    1  708.20 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 20-q-MS01.L3
+
+Id      : MS01
+Result  : killed
+Exit    : 1
+Seconds : 334.7
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MS01 killed    1  334.70 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 22-r-MR02.L3
+
+Id      : MR02
+Result  : killed
+Exit    : 1
+Seconds : 222.6
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR02 killed    1  222.60 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 24-r-MR04.L2
+
+Id      : MR04
+Result  : killed
+Exit    : 1
+Seconds : 225
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR04 killed    1  225.00 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 26-r-MR06.L1
+
+Id      : MR06
+Result  : killed
+Exit    : 1
+Seconds : 224.4
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR06 killed    1  224.40 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 28-r-MR08.L3
+
+Id      : MR08
+Result  : killed
+Exit    : 1
+Seconds : 211.4
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR08 killed    1  211.40 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 30-r-MR10.L2
+
+Id      : MR10
+Result  : killed
+Exit    : 1
+Seconds : 18
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR10 killed    1   18.00 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 32-r-MR12.L2
+
+Id      : MR12
+Result  : killed
+Exit    : 1
+Seconds : 237.4
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR12 killed    1  237.40 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 34-r-MR14.L1
+
+Id      : MR14
+Result  : killed
+Exit    : 1
+Seconds : 215.4
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR14 killed    1  215.40 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 36-r-MR16.L3
+
+Id      : MR16
+Result  : killed
+Exit    : 1
+Seconds : 698.5
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MR16 killed    1  698.50 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 38-z-MZ01.L1
+
+Id      : MZ01
+Result  : killed
+Exit    : 1
+Seconds : 2.5
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MZ01 killed    1    2.50 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 40-z-MZ03.L1
+
+Id      : MZ03
+Result  : killed
+Exit    : 1
+Seconds : 2
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MZ03 killed    1    2.00 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 42-z-MZ05.L1
+
+Id      : MZ05
+Result  : killed
+Exit    : 1
+Seconds : 2.2
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MZ05 killed    1    2.20 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 44-z-MZ07.L1
+
+Id      : MZ07
+Result  : killed
+Exit    : 1
+Seconds : 8.7
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MZ07 killed    1    8.70 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 46-z-MZ09.L2
+
+Id      : MZ09
+Result  : killed
+Exit    : 1
+Seconds : 10.6
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+MZ09 killed    1   10.60 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 48-z-MZ11.L1
+
+Id      : MZ11
+Result  : SURVIVED
+Exit    : 0
+Seconds : 9.6
+Killer  : 
+Summary : s8-scenarios: 649 checks passed
+
+
+
+Id   Result   Exit Seconds Evidence                        Failed FirstFail Summary                         Killer
+--   ------   ---- ------- --------                        ------ --------- -------                         ------
+MZ11 SURVIVED    0    9.60 s8-scenarios: 649 checks passed      0           s8-scenarios: 649 checks passed 
+
+
+MUTANTS=1 KILLED=0 NOT_KILLED=1
+===== 50-k-MK01.L2
+
+Id      : MK01
+Result  : killed
+Exit    : 1
+Seconds : 33.2
+Killer  : 
+Summary : s8-capacity: 647 checks, 4 failed
+
+
+
+Id   Result Exit Seconds Evidence                                                                 Failed FirstFail                                                                         Summary                           Killer
+--   ------ ---- ------- --------                                                                 ------ ---------                                                                         -------                           ------
+MK01 killed    1   33.20 PASS live encoder uses measured filesystem/binary, not platform argument      4 volume E plus reserve bounded by the CPU [0.25] allotment while the node has room s8-capacity: 647 checks, 4 failed 
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 52-l-ML39.L1
+
+Id      : ML39
+Result  : killed
+Exit    : 1
+Seconds : 5.3
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence Failed FirstFail Summary Killer
+--   ------ ---- ------- -------- ------ --------- ------- ------
+ML39 killed    1    5.30               0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 54-l-ML41.L1
+
+Id      : ML41
+Result  : killed
+Exit    : 1
+Seconds : 5.4
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+ML41 killed    1    5.40 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 56-l-ML43.L1
+
+Id      : ML43
+Result  : killed
+Exit    : 1
+Seconds : 5.2
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+ML43 killed    1    5.20 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 58-l-ML45.L1
+
+Id      : ML45
+Result  : killed
+Exit    : 1
+Seconds : 4.5
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+ML45 killed    1    4.50 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 60-l-ML47.L1
+
+Id      : ML47
+Result  : killed
+Exit    : 1
+Seconds : 5.2
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                  Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                  ------ --------- ------- ------
+ML47 killed    1    5.20 +     if (-not $Value) { throw $Message }      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
+===== 62-l-ML49.L1
+
+Id      : ML49
+Result  : killed
+Exit    : 1
+Seconds : 5.1
+Killer  : 
+Summary : 
+
+
+
+Id   Result Exit Seconds Evidence                                   Failed FirstFail Summary Killer
+--   ------ ---- ------- --------                                   ------ --------- ------- ------
+ML49 killed    1    5.10 response body not read before its deadline      0                   
+
+
+MUTANTS=1 KILLED=1 NOT_KILLED=0
