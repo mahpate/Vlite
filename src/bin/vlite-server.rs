@@ -613,6 +613,13 @@ fn config() -> Result<Config, Box<dyn Error>> {
             PathBuf::new()
         }
     };
+    // Section 8: the measured capacity profile a disposable-v1 writer reads
+    // is a planned, required file of its secret-projection witness.
+    let secret_projection = secret_projection
+        .map(|projection| {
+            projection.plan_writer_image_capacity(writer_image_capacity_file.is_some())
+        })
+        .transpose()?;
     if serve_mode == ServeMode::Reader {
         // A reader opens an existing file read-only; nothing it would write
         // or schedule is accepted.
