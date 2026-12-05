@@ -14,8 +14,11 @@ use crate::server::{
         fake::{Fault, Memory, Op},
         sha_hex,
     },
-    failover::operations::phase_two::lifecycle::suffix::{SuffixPending, contract},
+    failover::operations::phase_two::lifecycle::suffix::{
+        SuffixPending, contract, driver::PortError,
+    },
     image_quarantine::MeasurementProfile,
+    reader_apply::enrollment,
     tenant_provisioning::trusted_invocation::ClaimedInvocation,
     writer_authority::image::membership::Membership,
     writer_fence::admission_record::admission_name,
@@ -34,13 +37,12 @@ fn qualification(w: &World) -> VerifiedSuffixQualification {
     })
 }
 
-/// `production::run` of `claimed` toward `route`, with the identity context
-/// and the expected startup context the qualified runner resolves.
-fn run_to(
+/// The identity context and the expected startup context the qualified
+/// runner resolves for `claimed`.
+fn resolved(
     w: &World,
     claimed: &ClaimedInvocation,
-    route: &control_state::Route,
-) -> Result<SuffixResult, ApiError> {
+) -> Result<(IdentityContext, image_quarantine::Context), ApiError> {
     let ops = w.ops();
     let qualification = qualification(w);
     let held = claimed.held();
@@ -56,7 +58,25 @@ fn run_to(
     )?;
     let context = ops.suffix_context(intent, landed, &reservation, &qualification)?;
     let startup = startup_context(intent, landed, &qualification)?;
-    production::run(ops, claimed, &context, &startup, &qualification, route)
+    Ok((context, startup))
+}
+
+/// `production::run` of `claimed` toward `route`, with the identity context
+/// and the expected startup context the qualified runner resolves.
+fn run_to(
+    w: &World,
+    claimed: &ClaimedInvocation,
+    route: &control_state::Route,
+) -> Result<SuffixResult, ApiError> {
+    let (context, startup) = resolved(w, claimed)?;
+    production::run(
+        w.ops(),
+        claimed,
+        &context,
+        &startup,
+        &qualification(w),
+        route,
+    )
 }
 
 /// `production::run` of `claimed` toward the world's successor route.
@@ -687,6 +707,85 @@ fn d3_i2_an_unstarted_successor_waits_without_reentering_the_prefix() {
     assert_eq!(names(w.evidence()), before.3, "no evidence object");
     assert_eq!(published(&claimed), None, "nothing published");
     assert_custody(&w, &claimed, &owner(&claimed, "suffix"), "unstarted");
+}
+
+/// The startup a verified enrollment names: its claim and first head.
+fn observed(verified: &enrollment::VerifiedEnrollment) -> contract::StartupBinding {
+    let binding = verified.binding();
+    let receipt = |name: &str, sha256: &str, etag: &str| contract::ReceiptRef {
+        locator: name.into(),
+        digest: sha256.into(),
+        revision: etag.into(),
+    };
+    contract::StartupBinding {
+        claim: receipt(
+            &binding.claim.name,
+            &binding.claim.sha256,
+            &binding.claim.etag,
+        ),
+        epoch: binding.epoch,
+        writer: binding.writer_id.clone(),
+        nonce: verified.target().startup_attempt_nonce.clone(),
+        first_head: Some(receipt(
+            &binding.first_head.name,
+            &binding.first_head.sha256,
+            &binding.first_head.etag,
+        )),
+    }
+}
+
+/// FU-D3-1 (D3-M9): K's replay port verifies the successor's strict
+/// enrollment at T's record, never unbound. In S2's rewritten world, the
+/// successor started over E+1's record as rewritten after T, at another
+/// revision. Its enrollment verifies unbound to a lifecycle, so the startup
+/// it names is real, and K's port refuses it at T's record, keeping
+/// custody: Pending, `Invalid`. E5's run stops before K there, because A's
+/// admission checks the same record first, so the port is then asked
+/// directly, as E5's driver asks it, over a run's ports. In the world as T
+/// left it, the run binds K, and the same call binds that startup again.
+#[test]
+fn d3_k_binds_only_a_successor_enrolled_at_ts_record() {
+    for (w, binds) in [(World::new(), true), (World::rewritten(), false)] {
+        let claimed = w.claimed("suffix");
+        let _ = run(&w, &claimed);
+        assert_eq!(
+            events(&w, &claimed, "suffix").contains(&"ReaderPlanPrepared"),
+            binds,
+            "E5's run reaches K only in the world as T left it"
+        );
+        let (context, startup) = resolved(&w, &claimed).unwrap();
+        let route = w.route();
+        let invocation = claimed.invocation();
+        let (_, prefix) = invocation.sets().coordination();
+        let verified = enrollment::verify(
+            invocation.sets(),
+            &prefix,
+            invocation.archive_target_bytes(),
+            enrollment::Expect {
+                lifecycle: None,
+                route_binding_generation: route.binding_generation,
+            },
+        )
+        .unwrap();
+        let observed = observed(&verified);
+        let bound = production::k_binding(w.ops(), &claimed, &context, &startup, &route, &observed)
+            .map(|binding| (binding.epoch, binding.nonce))
+            .map_err(|error| match error {
+                PortError::Pending(reason) => {
+                    format!("Pending {}: {}", reason.category, reason.subject)
+                }
+                PortError::Refused(error) => format!("Refused {}: {}", error.code, error.message),
+                PortError::Unresolved(_) => "Unresolved".to_owned(),
+            });
+        if binds {
+            assert_eq!(bound, Ok((observed.epoch, observed.nonce)));
+        } else {
+            assert_eq!(
+                bound,
+                Err("Pending Invalid: K: the successor's enrollment (reader_enrollment_unproven: strict enrollment lifecycle or route differs)".to_owned())
+            );
+        }
+    }
 }
 
 /// Item 8 (D3; S3's review L5): a refusal of the seed's ABSENT
