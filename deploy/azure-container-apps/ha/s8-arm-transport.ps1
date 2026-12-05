@@ -1060,15 +1060,32 @@ function New-VLiteS8ArmSender {
     # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does. Its body is read
     # by Read-VLiteS8BoundedBody, within the byte cap and BodyDeadlineMilliseconds (coordinator ruling 5). Handler
     # returns the HttpMessageHandler for one request and exists for the suites; by default it is the live
-    # HttpClientHandler without redirects.
+    # HttpClientHandler without redirects. Pre-go lane 1, F1: it is built for exactly one of two uses. -GoMode Image or
+    # Rehearsal with the candidate: its first request, before its token, checks the go itself (New-VLiteS8LiveGoCheck,
+    # qualify-disposable-writer.ps1). -ReadDelete, for Postflight and Cleanup, which need no go: it sends only GET and
+    # DELETE, and refuses anything else before its token.
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$Handler = $null,
-        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8ArmBodySeconds)
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8ArmBodySeconds,
+        [string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete)
+    if ([string]::IsNullOrEmpty($GoMode) -eq (-not $ReadDelete)) { throw 's8_arm_refused: a live ARM sender is built either -GoMode or -ReadDelete' }
+    if ($ReadDelete) {
+        $gate = {
+            param([string]$Method)
+            if (-not ([string]::Equals($Method, 'GET', [StringComparison]::Ordinal) -or [string]::Equals($Method, 'DELETE', [StringComparison]::Ordinal))) {
+                throw "s8_arm_refused: a read-and-delete sender sends no $Method"
+            }
+        }
+    } else {
+        $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
+        $gate = { param([string]$Method) & $check }.GetNewClosure()
+    }
     $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
         MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
         Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}; ReadBody = ${function:Read-VLiteS8BoundedBody}
-        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler }
+        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Gate = $gate }
     return {
         param([string]$Method, [string]$Path, [string]$Body, $Headers = @{})
+        & $limits.Gate $Method
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
         if ($null -eq $limits.Token -or ([DateTime]::UtcNow - $limits.TokenAt).TotalMinutes -gt 4) {
             $output = & az @($limits.TokenArguments) 2>$null

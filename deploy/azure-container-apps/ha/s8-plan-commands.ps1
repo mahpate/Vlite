@@ -450,6 +450,19 @@ function Get-VLiteS8CleanupCommands($Plan, $Entries) {
     return ,$commands
 }
 
+function Get-VLiteS8CleanupRereadCommands($Entries) {
+    # After Remove-VLiteS8Run, S3's cleanup reads every record it leaves Absent again (Assert-VLiteS8CleanupAbsences,
+    # s8-cleanup.ps1): after a full cleanup that is every ledgered resource, the step jobs their own steps deleted
+    # included, by one exact GET each in ledger order. A run whose creates all resolved leaves none for cleanup to
+    # resolve first.
+    $commands = @(foreach ($entry in $Entries) {
+        $read = Get-VLiteS8GetCommand 'cleanup' (Get-VLiteS8OperationId $entry) $entry.id 'absence-reread'
+        $read.when = 'once per record cleanup leaves Absent; one that reads present refuses'
+        $read
+    })
+    return ,$commands
+}
+
 function Get-VLiteS8PostflightCommands($Plan, $Entries) {
     # Postflight mode: every ledgered resource, then every planned one, absent; then the inventory.
     $commands = @(Get-VLiteS8TokenCommand 'postflight')
@@ -527,9 +540,11 @@ function Get-VLiteS8RequestStepCommands($Plan, $Entry) {
 }
 
 function Get-VLiteS8PhaseTwoCommands($Plan) {
-    # Invoke-VLiteS8PhaseTwo, then Remove-VLiteS8Run and Postflight over the complete run. The step jobs are deleted by
-    # their own steps, so cleanup skips them and postflight checks them absent. The request steps' jobs are created
-    # before the checkpoint and started after it, by their steps' caller (decision 41), so cleanup deletes them.
+    # Invoke-VLiteS8PhaseTwo, then -Mode Cleanup and Postflight over the complete run. The step jobs are deleted by
+    # their own steps, so cleanup skips them, reads them absent again and postflight checks them absent. The request
+    # steps' jobs are created before the checkpoint and started after it, by their steps' caller (decision 41), so
+    # cleanup deletes them. Once the run actor's evidence grant read back, -Mode Cleanup first exports s8-evidence: the
+    # data-plane reads the rehearsal's list names (Get-VLiteS8EvidenceExportCommands).
     if ($Plan.phase -ceq 'image') { throw 'not a phase-2 plan' }
     $entries = Get-VLiteS8RunLedgerOrder $Plan
     $registry = $entries[0]
@@ -562,6 +577,7 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     if ($null -ne $Plan.producerPolicyApproval) { $commands += Get-VLiteS8FoundationCommands $Plan }
     foreach ($entry in $requestJobs) { $commands += Get-VLiteS8RequestStepCommands $Plan $entry }
     $commands += Get-VLiteS8CleanupCommands $Plan $main
+    $commands += Get-VLiteS8CleanupRereadCommands $entries
     $commands += Get-VLiteS8PostflightCommands $Plan $entries
     return ,$commands
 }
@@ -650,6 +666,7 @@ function Get-VLiteS8RehearsalCommands($Plan) {
     $commands += Get-VLiteS8EvidenceExportCommands $Plan
     $entries = Get-VLiteS8RunLedgerOrder $Plan
     $commands += Get-VLiteS8CleanupCommands $Plan @($entries | Where-Object { -not $_.step })
+    $commands += Get-VLiteS8CleanupRereadCommands $entries
     return ,$commands
 }
 function Get-VLiteS8ArgumentValue([string[]]$Arguments, [string]$Flag) {

@@ -74,6 +74,19 @@ $mutations = [ordered]@{
     R44 = @('''CANDIDATE'', [StringComparison]::Ordinal) -and', '''CANDIDATE'', [StringComparison]::OrdinalIgnoreCase) -and')
     R45 = @('-f [string]$c4[''result''], $listed)', '-f '''', $listed)')
     R46 = @('$listed = ''no finding''', '$listed = ''''')
+    # Pre-go lane 1's F5: an unpersisted result makes the stop unplanned, and the command line's success needs both hashes.
+    R47 = @('if ($persisted -and [string]::Equals($stop.kind, ''checkpoint''', 'if ([string]::Equals($stop.kind, ''checkpoint''')
+    R48 = @('} elseif ($persisted -and [string]::Equals($stop.kind, ''foundation''', '} elseif ([string]::Equals($stop.kind, ''foundation''')
+    R49 = @('$outcome.reasons += @($_.Exception.Message, $script:VLiteS8RehearsalResultStop)', '$outcome.reasons += @($_.Exception.Message)')
+    R50 = @('if ($Result[$name] -isnot [string] -or $Result[$name] -cnotmatch ''\A[0-9a-f]{64}\z'') { return $false }',
+        'if ($Result[$name] -isnot [string]) { return $false }')
+    R51 = @('foreach ($name in ''phase2Result'', ''rehearsal'') {', 'foreach ($name in ''phase2Result'') {')
+    R52 = @('-not [string]::Equals($Result[$name], $expected[$name], [StringComparison]::Ordinal)',
+        '-not [string]::Equals($Result[$name], $expected[$name], [StringComparison]::OrdinalIgnoreCase)')
+    # Pre-go lane 1's F1: the senders and phase 2's run-actor probe are bound to Rehearsal and the candidate.
+    R53 = @('$built = @(& $seam[''Senders''] ''Rehearsal'' $candidate)', '$built = @(& $seam[''Senders''])')
+    R54 = @('Senders = $senders; ActorProbe = $actorProbe; Clock', 'Senders = $senders; Clock')
+    R55 = @('$actorProbe = { & $liveProbe ''Rehearsal'' $candidate }.GetNewClosure()', '$actorProbe = { & $liveProbe ''Image'' $candidate }.GetNewClosure()')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -162,7 +175,7 @@ function Invoke-VLiteS8Rehearsal {
             ProbeRecords = @([ordered]@{ type = 'Microsoft.App/jobs'; kind = 'IfNoneMatch'; outcome = 'honoured' },
                 [ordered]@{ type = 'Microsoft.App/jobs'; kind = 'IfMatch'; outcome = 'honoured' })
             ProbeThrow = $null; Ledger = @([ordered]@{ executionStatus = 'Succeeded' }, [ordered]@{ executionStatus = $null })
-            ExportRequired = $true; ExportResult = $null; CleanupThrow = $null; CleanupAdvance = 60
+            ExportRequired = $true; ExportResult = $null; CleanupThrow = $null; CleanupAdvance = 60; SenderArgs = $null
             PhaseArgs = $null; C4Args = $null; ProbeArgs = $null; ExportRequiredArgs = $null; ExporterArgs = $null; CleanupArgs = $null }
         foreach ($key in $Options.Keys) { $state[$key] = $Options[$key] }
         return $state
@@ -181,7 +194,7 @@ function Invoke-VLiteS8Rehearsal {
             }.GetNewClosure()
             Clock = { $s.Now }.GetNewClosure()
             Sleep = { param($Seconds) $s.Log.Add("sleep $Seconds") }.GetNewClosure()
-            Senders = { $s.Log.Add('senders'); $s.Senders }.GetNewClosure()
+            Senders = { param([string]$GoMode, [string]$CandidateSha) $s.Log.Add('senders'); $s.SenderArgs = "$GoMode $CandidateSha"; $s.Senders }.GetNewClosure()
             PhaseTwo = {
                 param([hashtable]$Arguments)
                 $s.Log.Add('phase2')
@@ -243,7 +256,8 @@ function Invoke-VLiteS8Rehearsal {
         }
     }
 
-    function Invoke-Case([hashtable]$Options = @{}, [scriptblock]$Prepare = $null, [switch]$NoAttest, [string[]]$Drop = @()) {
+    function Invoke-Case([hashtable]$Options = @{}, [scriptblock]$Prepare = $null, [switch]$NoAttest, [string[]]$Drop = @(),
+        [scriptblock]$Transport = { param($Request) $null }) {
         $run = New-Run
         $state = New-State $run $Options
         if ($null -ne $Prepare) { & $Prepare $run $state }
@@ -253,7 +267,7 @@ function Invoke-VLiteS8Rehearsal {
         $seams = New-Seams $state
         foreach ($name in $Drop) { $seams.Remove($name) }
         try {
-            $outcome = Invoke-VLiteS8Rehearsal -Inputs $run.Inputs -InputRoot $run.Folder -LocalState @{} -Transport { param($Request) $null } `
+            $outcome = Invoke-VLiteS8Rehearsal -Inputs $run.Inputs -InputRoot $run.Folder -LocalState @{} -Transport $Transport `
                 -LedgerPath $run.Ledger -BaselinePath $run.Baseline -AttestExclusiveResourceGroup:(-not $NoAttest) -Seams $seams -Record $record
         } catch { $failure = $_.Exception.Message }
         return @{ Run = $run; State = $state; Outcome = $outcome; Record = $record; Failure = $failure }
@@ -373,6 +387,32 @@ function Invoke-VLiteS8Rehearsal {
     Assert-R ([object]::ReferenceEquals($c.Plan, $case.Run.Plan)) 'cleanup gets phase 2''s plan'
     Same-R "$($case.Record.cleanupElapsedSeconds) $($case.Record.cleanupOverrun)" '60 False' 'cleanup''s time'
 
+    # Pre-go lane 1, F1: the senders are built for Rehearsal at the candidate, and phase 2's run-actor probe is bound to
+    # the same, so each checks the go itself before its first request or token, whatever the Go seam answered.
+    Same-R $case.State.SenderArgs ('Rehearsal ' + ('c' * 40)) 'the senders are built for Rehearsal at the candidate'
+    Assert-R ($p.ActorProbe -is [scriptblock]) 'phase 2 gets the bound run-actor probe'
+    $f1Log = [Collections.Generic.List[string]]::new()
+    & {
+        function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $f1Log.Add("go $Mode $CandidateSha"); throw 's8_go_refused: fixture' }
+        function az { $f1Log.Add('az'); throw 'fixture: az ran' }
+        Refuses-R { & $p.ActorProbe } 's8_go_refused: fixture' 'the bound probe checks the go before its token'
+    }
+    Same-R ($f1Log -join ',') ('go Rehearsal ' + ('c' * 40)) 'the bound probe asks the go for Rehearsal at the candidate, and no token'
+    # The coordinator's case: every seam a stand-in (the Go seam admits) and phase 2 sending through a live ARM sender. The
+    # sender's own check asks the real go, which refuses before its token or any request: candidate c...c is never this
+    # checkout's HEAD, and a dirty checkout refuses first. The stop is unplanned, and phase 2 left no ledger to clean.
+    $f1Requests = [Collections.Generic.List[string]]::new()
+    $f1Send = New-VLiteS8ArmSender -GoMode Rehearsal -CandidateSha ('c' * 40) -Handler ({ $f1Requests.Add('handler'); throw 'fixture: a request was sent' }.GetNewClosure())
+    function global:az { throw 'fixture: the token was asked for' }
+    try {
+        $case = Invoke-Case @{ WriteLedger = $false; ArmCalls = 1 } -Transport ({ param($Request) & $f1Send 'GET' '/subscriptions/fixture/resources?api-version=2021-04-01' $null @{} }.GetNewClosure())
+    } finally { Remove-Item -LiteralPath 'Function:\az' }
+    Same-R $case.Failure '' 'a rehearsal whose live sender refuses its go returns'
+    Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.Outcome.cleanup) $($f1Requests.Count)" 'unplanned not run phase-1-only 0' 'the live sender sent nothing, and nothing followed'
+    Assert-R ([string]$case.Record.stop.message -cmatch '\As8_go_refused: live: the executing checkout(?: is dirty or unverified|''s HEAD is not the candidate)\z') `
+        "the stop is the real go's refusal (got '$($case.Record.stop.message)')"
+    Same-R ($case.State.Log -join ',') 'validate,go,plan,senders,phase2' 'the Go seam admitted, and phase 2 started'
+
     # The planned stop with an approval: the CANDIDATE foundation packet's stop, without a second collection.
     $approved = { param($run, $state) $run.Inputs['producerPolicyApproval'] = @{ path = 'p'; sha256 = ('d' * 64); commit = ('e' * 40) } }
     $case = Invoke-Case @{ StopMessage = $afterFoundation } $approved
@@ -468,11 +508,68 @@ function Invoke-VLiteS8Rehearsal {
     Same-R "$($case.State.CleanupArgs.Export.folder) $([IO.Path]::GetFileName($case.State.ExporterArgs.OutputRoot))" 'export-2 export-2' 'the next free export folder'
     $latest = Get-VLiteS8RehearsalLatestExport $case.Run.Folder
     Same-R "$($latest.folder) $($latest.manifestSha256)" "export-2 $($case.State.CleanupArgs.Export.manifestSha256)" 'the newest complete export'
+    # In the exporter's result shape, which cleanup admits only exactly: its counts are the manifest's, checked there.
+    Same-R (Get-VLiteS8SortedKeys $latest) 'blobs,bytes,classes,folder,manifestPath,manifestSha256' 'the newest export is in the exporter''s result shape'
     Assert-R ($null -eq (Get-VLiteS8RehearsalLatestExport $scratch)) 'no export, no result'
+    # S3's cross-check (dd009-s8-cleanup.md): the real exporter over a fake s8-evidence, through the rehearsal's export
+    # step, writes what cleanup's export check admits (Test-VLiteS8ExportResult, inside Invoke-VLiteS8Cleanup), and so
+    # is the newest complete export that -Mode Cleanup falls back to. One blob of each class, and a log.
+    $run = New-Run
+    $target = Get-VLiteS8EvidenceTarget $run.Plan
+    $base = "https://$($target.account).blob.core.windows.net/$($target.container)/"
+    $content = $utf8.GetBytes('{"evidence":1}')
+    $fake = [ordered]@{}
+    foreach ($item in @(@(('s8/objects/' + (Get-VLiteS8Sha256 $content)), $content, 'application/octet-stream'),
+            @('s8/requests/v1/d9/0.json', $utf8.GetBytes('{"n":0}'), 'application/json'),
+            @('s8/receipts/v1/receipt.json', $utf8.GetBytes('{"r":1}'), 'application/json'),
+            @('s8/logs/drv.txt', $utf8.GetBytes("line`n"), 'text/plain'))) {
+        $fake[[string]$item[0]] = @{ Bytes = [byte[]]$item[1]; Type = [string]$item[2]
+            Etag = '0x8D' + $fake.Count.ToString([Globalization.CultureInfo]::InvariantCulture) }
+    }
+    $page = '<EnumerationResults><Blobs>' + (@(foreach ($name in @($fake.Keys)) {
+        '<Blob><Name>' + $name + '</Name><Properties><Content-Length>' +
+            $fake[$name].Bytes.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + '</Content-Length><Content-Type>' +
+            $fake[$name].Type + '</Content-Type><Etag>' + $fake[$name].Etag + '</Etag><BlobType>BlockBlob</BlobType></Properties></Blob>'
+    }) -join '') + '</Blobs><NextMarker></NextMarker></EnumerationResults>'
+    $list = { param([string]$Method, [string]$Url, [byte[]]$Body, $Headers) @{ StatusCode = 200; Body = $utf8.GetBytes($page); Headers = @{} } }.GetNewClosure()
+    $get = {
+        param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
+        $blob = $fake[$Url.Substring($base.Length)]
+        @{ StatusCode = 200; Body = $blob.Bytes; Headers = @{ ETag = '"' + $blob.Etag + '"'; 'Content-Type' = $blob.Type
+            'Content-Length' = $blob.Bytes.Length.ToString([Globalization.CultureInfo]::InvariantCulture) } }
+    }.GetNewClosure()
+    $exporter = {
+        param($Target, [string]$OutputRoot)
+        Export-VLiteS8Evidence -Target $Target -OutputRoot $OutputRoot -Send $get -LogSend $get -ListSend $list
+    }.GetNewClosure()
+    $export = Invoke-VLiteS8RehearsalExport $run.Folder $run.Plan $exporter
+    $admitted = Test-VLiteS8ExportResult $run.Plan $export $run.Folder
+    Same-R "$($admitted.kind) $($admitted.manifestSha256) $($export.folder) $($export.blobs)" "exporter $($export.manifestSha256) export-1 4" 'cleanup admits the real exporter''s export'
+    $latest = Get-VLiteS8RehearsalLatestExport $run.Folder
+    $admitted = Test-VLiteS8ExportResult $run.Plan $latest $run.Folder
+    Same-R "$($admitted.manifestSha256) $($latest.folder) $($latest.blobs) $($latest.bytes)" "$($export.manifestSha256) export-1 4 $($export.bytes)" 'cleanup admits the newest complete export'
     $case = Invoke-Case @{ ExtraResult = @{ unserializable = { 'a script block' } } }
     Same-R $case.Record.phase2ResultError 's8_rehearsal_refused: unserializable System.Management.Automation.ScriptBlock' 'an unwritable result is recorded'
     Assert-R (-not $case.Outcome.Contains('phase2Result')) 'and has no hash'
     Same-R $case.Outcome.cleanup 'done' 'and cleanup still follows'
+    # Pre-go lane 1, F5: an unpersisted result makes either planned stop unplanned. No C4 collection or probe follows,
+    # though the export and cleanup still do, and the reasons say why.
+    Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.State.Log.Contains('c4')) $($case.State.Log.Contains('probes')) $($case.State.Log.Contains('export'))" `
+        'unplanned not run False False True' 'an unpersisted result makes the checkpoint stop unplanned, with no C4 or probe'
+    Assert-R (@($case.Outcome.reasons) -ccontains $script:VLiteS8RehearsalResultStop) 'the reasons say the result is not persisted'
+    $case = Invoke-Case @{ StopMessage = $afterFoundation; ExtraResult = @{ unserializable = { 'a script block' } } } $approved
+    Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.State.Log.Contains('probes')) $($case.Outcome.cleanup)" 'unplanned not run False done' 'an unpersisted result makes the foundation stop unplanned'
+    # The command line's exit code: success needs the planned stop, the probes and cleanup done, and both hashes persisted.
+    $good = [ordered]@{ status = 'S8_REHEARSAL_STOPPED'; stop = 'planned'; probes = 'done'; cleanup = 'done'; phase2Result = ('a' * 64); rehearsal = ('b' * 64) }
+    Assert-R (Test-VLiteS8RehearsalSucceeded $good) 'a planned, probed, cleaned and persisted rehearsal succeeds'
+    foreach ($change in @(@('phase2Result', $null), @('rehearsal', $null), @('phase2Result', ('A' * 64)), @('rehearsal', ('b' * 63)),
+            @('stop', 'unplanned'), @('stop', 'Planned'), @('probes', 'stopped'), @('cleanup', 'refused'), @('status', 'S8_REFUSED'))) {
+        $bad = [ordered]@{}
+        foreach ($key in @($good.Keys)) { $bad[$key] = $good[$key] }
+        if ($null -eq $change[1]) { $bad.Remove($change[0]) } else { $bad[$change[0]] = $change[1] }
+        Assert-R (-not (Test-VLiteS8RehearsalSucceeded $bad)) "a rehearsal with $($change[0]) '$($change[1])' does not succeed"
+    }
+    Assert-R (-not (Test-VLiteS8RehearsalSucceeded 'S8_REHEARSAL_STOPPED')) 'a result that is not a map does not succeed'
 
     # The plain form: lists become arrays, objects maps, times round-trip text, map keys stay exact; anything else
     # refuses at once.
