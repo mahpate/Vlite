@@ -182,7 +182,8 @@ Every step checks `step` and `n` against its own step and flag.
    - S8-14's verb is the CI child's to enumerate.
 
    P5 lands `xfer`. `rdrs` and S8-14's step land with their scenario rows, with no shape change.
-5. **Answered by the CI child: the evidence store is per run.** The harness's evidence target is `{account: "vhas8<runId>", container: "s8-evidence", prefix: ""}`: a plan-owned account named after the 12-hex run ID, with a dedicated container, so the prefix is empty. A request of another run cannot be at a step's locator, so the form-only `run_id` of the binding-less steps is bounded by location, as R-W6-1 assumes.
+5. **Answered by the CI child: the evidence store is per run.** The harness's evidence target is `{account: "vhas8<runId>", container: "s8-evidence", prefix: "s8/"}`: a plan-owned account named after the 12-hex run ID, with a dedicated container. A request of another run cannot be at a step's locator, so the form-only `run_id` of the binding-less steps is bounded by location, as R-W6-1 assumes. Every W6 and W1b locator (`requests/v1/…`, `receipts/v1/image.json`, `control/v1/…`) is relative to that prefix.
+   - **Erratum (coordinator, 2026-12-04).** This answer first gave the prefix as `""`. Every verb that reads `--evidence-target-file` parses it with `Target::validate` (`trusted_invocation.rs` `parse_target`), which refuses an empty prefix (`cloud_backup.rs`, `Target::validate`). So the fixed prefix is `s8/`. Readers that also accept `""` (P1's `controls::check_prefix`, P4's `revocation_marker`, PE's `read_artifact`) keep accepting it. R-W6-1's bound by location is unchanged, because the account and the container are still per run.
 6. **S8-14** runs no product verb of its own: what it refuses is w0's own scheduled collection. If its container inventories need a drv listing verb, the verb lands with the row, in the `{request}` shape.
 7. **Amendment 1, `successor_route`: ACCEPTED** (section H).
 
