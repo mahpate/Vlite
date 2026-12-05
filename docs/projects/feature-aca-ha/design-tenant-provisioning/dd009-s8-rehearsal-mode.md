@@ -23,8 +23,13 @@ In order:
 5. After D4's checkpoint stop, without an approval only: the gate for `c4`, then the GET-only C4 collection
    over the ledger the checkpoint retained, and its evaluation (ruling 10). The adapter returns the scan count, the
    evaluation's `result` and the codes of its `findings` (lane 3, F1).
-6. After a planned stop only: the gate for `probes`, then the safety probes (ruling 3).
-   Each probe record is written create-only as `safety-probe-<nn>.json` before the probe acts on it.
+6. After a planned stop only: the gate for `probes`, the ledger read, then the probes' eligibility (R2b finding 4,
+   `New-VLiteS8ProbeEligibility`), issued here only, for phase 2's exact stop message and its verdict: C4's clean
+   collection at the checkpoint (at least one scan, no finding), the CANDIDATE foundation at the foundation stop. Its
+   refusal is a probe stop. Then the safety probes (ruling 3), under that eligibility and with the window's gate
+   before each target (`probe-target-<n>`, lane 1, F6). The runner claims and spends the eligibility, and the module
+   withdraws one it didn't spend (`Revoke-VLiteS8ProbeEligibility`). Each probe record is written create-only as
+   `safety-probe-<nn>.json` before the probe acts on it.
 7. If phase 2 left no ledger, cleanup is `phase-1-only`: the operator settles phase 1's ACR with `-Mode Cleanup`,
    under phase 1's manifest, ledger and baseline.
 8. Otherwise the ledger is read. Cleanup's predicate (`Test-VLiteS8EvidenceExportRequired`), given that ledger and the
@@ -80,8 +85,9 @@ seconds since the window opened are below `limits.activeSeconds`. Otherwise the 
 Phase 2's gates (`$script:VLiteS8PhaseTwoGates`, lane 1, F6) come before each step that starts new Azure work:
 `start`, `preflight`, `capacity`, `provision`, `apps` (drv's job), `probe` (its capacity probe's start), `w0`, `gw`,
 `evidence`, `seed` (before drv's grants' floor), `seed-start` (after that wait, which can last 600 seconds),
-`binding`, `control`, `requestJobs`, `checkpoint` and, with the approval, `foundation`. This module adds `c4` and
-`probes`.
+`binding`, `control`, `requestJobs`, `checkpoint` and, with the approval, `foundation`. This module adds `c4`,
+`probes`, and `probe-target-<n>` before each probe target, through S3's `TargetGate` (the registry is gated too, though
+it is never sent a request).
 
 Cleanup is never gated. Its elapsed time is recorded, and `cleanupOverrun` is true when it exceeds
 `limits.cleanupSeconds`. Both limits must be numbers above 0; they are rounded down to whole seconds.
@@ -147,8 +153,8 @@ None of these writes anything into the run folder or reaches phase 2.
 The module calls functions that other slices own:
 
 - QDW's `Invoke-VLiteS8PhaseTwo`, with its `-StepGate`, `-AttestExclusiveResourceGroup` and `-ActorProbe`;
-- R2b's `Invoke-VLiteS8SafetyProbes` and `New-VLiteS8SafetyProbeSeams` (`s8-safety-probes.ps1`, which this module
-  loads);
+- R2b's `Invoke-VLiteS8SafetyProbes`, `New-VLiteS8SafetyProbeSeams` (with its required `-TargetGate`),
+  `New-VLiteS8ProbeEligibility` and `Revoke-VLiteS8ProbeEligibility` (`s8-safety-probes.ps1`, which this module loads);
 - S3's `Test-VLiteS8EvidenceExportRequired` and `Invoke-VLiteS8Cleanup` (`s8-cleanup.ps1`, which this module loads);
 - the exporter's `Export-VLiteS8Evidence` (`s8-evidence-export.ps1`).
 
@@ -211,11 +217,14 @@ phase 2's planned stop, in order (`Get-VLiteS8RehearsalCommands`):
 - without `producerPolicyApproval`, C4's GET-only collection (ruling 10): the foundation's scans, each request and
   response published around its GET, without the foundation's ledger and packet. That is 225 commands. With the
   approval, the foundation ran them before the stop, so the list starts with the probes;
-- the safety probes, 50 commands. The targets come from `Get-VLiteS8SafetyProbePlanTargets`, the plan-time twin of
-  `Get-VLiteS8SafetyProbeTargets`. Each target gets `IfNoneMatch`, then `IfMatch`. Each probe is the readback before
-  (with an app's revisions or a job's executions), the PUT with the kind's one header, and the same reads after it.
-  The PUT's body exists only at run time, so it prints as its description: the readback before, less the members
-  `Get-VLiteS8SafetyProbeBody` drops;
+- the safety probes, 56 commands. The targets come from `Get-VLiteS8SafetyProbePlanTargets`, the plan-time twin of
+  `Get-VLiteS8SafetyProbeTargets`, less the imported registry: the run never sends it a request, since phase 1's
+  process created it and the creation's bytes are not in phase 2's (R2b; its two records read `not sent`). Each other
+  target gets `IfNoneMatch`, then `IfMatch`. Each probe is the readback before (with an app's revisions or a job's
+  executions), the PUT with the kind's one header, the operation polls a 2xx would start (the conditional ignored,
+  after which the probing stops), and the same reads after it. The PUT sends the bytes of the target's own create,
+  which only the transport that confirmed it holds, so it prints as its description: the creation, named by its
+  create's operation (a job's may be a retry's, as the ledger shows);
 - the export, 6 commands: the storage token, the listing's first page and a later page by `<marker>`, each listed
   blob's GET by `<blob-name>`, then the listing again;
 - cleanup over the whole run, as phase 2's list prints it.
@@ -225,14 +234,15 @@ approval. It never runs a request step, and postflight is its own mode.
 
 `Assert-VLiteS8CommandScope -Rehearsal` checks this list:
 - without the switch, no probe PUT passes, and neither do C4's reads without the approval;
-- with it, a probe PUT goes only to its type's planned target, the imported registry included, with one of the two
-  probe headers and that body;
+- with it, a probe PUT goes only to its type's planned target, never the imported registry, with one of the two probe
+  headers and that target's creation as its body;
 - the export goes only to the run's `s8-evidence` container.
 
 Plan prints nothing when either list fails its check. The qualify suite runs the probes as the rehearsal does (its
-seams over the run's transport, the ledger read back from its file) on phase 2's resources in the fake ARM. It checks
-that they choose Plan's targets and send exactly Plan's probe commands, and that the exporter lists exactly Plan's
-pages.
+seams over the run's transport, the ledger read back from its file, an eligibility for the checkpoint stop and a gate
+per target) on phase 2's resources in the fake ARM. It checks that they choose Plan's targets, gate each once in
+order, record the registry not sent, spend the eligibility, and send exactly Plan's probe commands less the operation
+polls (its fake answers each PUT 412), and that the exporter lists exactly Plan's pages.
 
 ## Executed checks
 
@@ -266,6 +276,11 @@ The suite covers:
 - an unwritable result in both approval states (lane 1, F5), and each condition of the command line's success;
 - the senders and the run-actor probe bound to `Rehearsal` and the candidate, and a live sender whose real go check
   refuses before any request (lane 1, F1);
+- the probes' eligibility at both planned stops, live when the probes get it and withdrawn after (and after a probe
+  stop or a gate stop); its refusals at a planned stop (a foundation that is not CANDIDATE, a clean C4 that scanned
+  nothing); none issued at any unplanned stop; a window gate per probe target, and a spent window stopping the probes
+  at the next target; and the default Probes seam handing the runner the gate and the eligibility (R2b finding 4,
+  lane 1's F6);
 - the plain form's conversions and bounds, and the stop classes and the gate directly.
 
 The mutants weaken each refusal, the window's boundary and checks, the stop classes, the C4 and probe ordering,
@@ -274,7 +289,9 @@ folder and manifest checks, the limits' rounding, the result and probe files, th
 wiring check's three parts (a replaced seam, phase 2's parameters, and the call itself). R42-R46 weaken lane 3's F1:
 the `CANDIDATE` and no-finding conditions, their ordinal comparison, and the reason's result and finding list. R47-R52
 weaken lane 1's F5: the persisted condition at either stop, its reason, and the success check's hashes, files and
-ordinal comparison. R53-R55 unbind the senders and the run-actor probe from `Rehearsal` and the candidate.
+ordinal comparison. R53-R55 unbind the senders and the run-actor probe from `Rehearsal` and the candidate. R56-R63
+weaken R2b finding 4's caller and lane 1's F6: the verdict chosen for the stop, the stop message, the per-target gate,
+the withdrawal, the default seam's gate and eligibility, the eligibility handed to the probes, and its record.
 
 The qualify suite covers the rest at the command line: `-Mode Cleanup` over phase 2's files in the fake ARM, and lane
 2's missing, digest-only, partial and substituted exports; the C4 adapter over the real collector and evaluator (a
@@ -294,13 +311,14 @@ The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09
 | L1-F3: `-Mode Image` doesn't check the wiring | Image runs the rehearsal's wiring and seam checks before its inputs, its go and any Azure call | QDW: "Image ran with the rehearsal unwired"; "Image took an unknown rehearsal seam"; "Wired Image refused otherwise" |
 | L1-F4: the evidence folder and every output path | Open: the caller side waits for S5's `Assert-VLiteS8EvidenceFolderAdmitted` | Open |
 | L1-F5: a result-write refusal | The stop is unplanned: no C4 collection and no probes, but export and cleanup still run. The command line succeeds only with both persisted hashes | `s8-rehearsal`: "an unwritable result is recorded"; "an unpersisted result makes the checkpoint stop unplanned, with no C4 or probe"; "the reasons say the result is not persisted"; "an unpersisted result makes the foundation stop unplanned"; "a planned, probed, cleaned and persisted rehearsal succeeds", and each failing condition of that success |
-| L1-F6: gate granularity | Gates before the quota read (`capacity`), drv's probe start (`probe`), w0's and gw's creates (`w0`, `gw`), and the seed's start after drv's grants' wait (`seed-start`). One gate per probe target is open: it waits for S3's `TargetGate` | QDW: "Phase 2 ran its gates otherwise"; "The <step> gate is not right before its step's first request"; "The seed gates are not either side of drv's grants' wait" |
+| L1-F6: gate granularity | Gates before the quota read (`capacity`), drv's probe start (`probe`), w0's and gw's creates (`w0`, `gw`), and the seed's start after drv's grants' wait (`seed-start`); and one per probe target (`probe-target-<n>`), through S3's required `TargetGate` | QDW: "Phase 2 ran its gates otherwise"; "The <step> gate is not right before its step's first request"; "The seed gates are not either side of drv's grants' wait"; "R2c: the runner did not gate each target once, in order". `s8-rehearsal`: "each step and each probe target checked the window"; "a spent window stops the probes at the next target"; "each target checked the window"; "the first target's record stands, and nothing follows the gate"; "the default probes seam passes the gate and the eligibility on" |
 | L2-M1: `-Mode Cleanup` is absent | `-Mode Cleanup` runs `Invoke-VLiteS8CleanupCommand`, and through it only S3's `Invoke-VLiteS8Cleanup`, over phase 1's or phase 2's files by the manifest's schema | QDW: "CLI Cleanup refused otherwise"; "CLI Cleanup without a ledger"; "-Mode Cleanup (…) did not refuse first"; "-Mode Cleanup did not settle phase 1's ACR"; "-Mode Cleanup prints otherwise"; "-Mode Cleanup did not settle the run from the export it made" |
 | L2-M2: the C4 envelope | Lane 3's F1, below | — |
 | L2-M3: `Remove-VLiteS8Run` takes export assertions as truth | Cleanup gets only the exporter's result from the same invocation, or the newest complete export, which S3's core reads in full; no caller or operator passes export flags | QDW: "-Mode Cleanup took …" for a missing export, a digest only, a digest and counts with no export, a partial export, a substituted digest, a substituted manifest, and a failed exporter over a substituted export, each refused before any Azure call with the ledger unchanged; "A refused -Mode Cleanup wrote a local export in place of the required one". `s8-rehearsal`: the real exporter's export, which S3's `Test-VLiteS8ExportResult` admits |
 | Lane 2, lower: the export has no aggregate cap | Listed sizes totalling over 1 GiB refuse `total` before any download or write | `s8-evidence-export`: "the whole export is capped at 1 GiB, before any download or write" |
-| S3's cleanup Medium (be3f48c2) | S3's core; Plan lists cleanup's re-read of every ledgered resource | S3's suite; QDW: "A planned delete is not readback, DELETE, operation polls, reads until gone, absence, then its re-read"; "R2c: the rehearsal list is not C4's scans, then 50 probe and 6 export commands, then cleanup over the run and its re-read of every ledgered resource" |
-| R2b F1-F5, and F4's caller | Open: S3's probe fix, then the rehearsal's eligibility at the planned stop | Open |
+| S3's cleanup Medium (be3f48c2) | S3's core; Plan lists cleanup's re-read of every ledgered resource | S3's suite; QDW: "A planned delete is not readback, DELETE, operation polls, reads until gone, absence, then its re-read"; "R2c: the rehearsal list is not C4's scans, then 56 probe and 6 export commands, then cleanup over the run and its re-read of every ledgered resource" |
+| R2b F1-F5 and the coordinator's 2xx residual (review df86af61) | S3's probe fix (`ca5e4277`, [`dd009-s8-safety.md`](dd009-s8-safety.md), "R2b live-safety fixes"): `ProbePut` takes no bytes and resends only the creation this process's transport confirmed, to its own ID; the readback before must pass cleanup's ownership predicates; any PUT exception is recorded with an unknown outcome and passed on; a role assignment's `answer` needs a real status; any 2xx ends the probing. Plan lists the probes as sent: no registry, the creation as each PUT's body, a 2xx's operation polls | S3's suites (`s8-safety-probes` and `s8-arm-transport`, with their mutant tables in that section). QDW: "R2c: the probes on the run's resources did not all answer as the fake does" (the registry's records `not sent`); "R2c: the probes sent other requests than Plan listed"; "R2c: the probes' or the export's listed commands differ"; and the scope cases for a probe of the imported registry, one naming another target's creation and one with the readback's body, each refused `probes beyond` |
+| R2b F4's caller: the eligibility | The rehearsal issues the eligibility only on the planned path, for phase 2's exact stop message and its verdict (C4's clean collection, or the CANDIDATE foundation), hands it to the probes, and withdraws whatever the runner didn't spend | `s8-rehearsal`: "the checkpoint stop's eligibility"; "the eligibility is live for the probes and withdrawn after"; "the record names the eligibility's stop"; "the foundation stop's eligibility"; "no eligibility: a foundation that is not CANDIDATE"; "no eligibility: a clean C4 that scanned nothing"; "an unplanned stop issues no eligibility"; "the planned stop issues one, for its own message"; "the eligibility is withdrawn after a probe stop"; "the eligibility is withdrawn after a gate stop". QDW: "R2c: the runner left its eligibility unspent" |
 | L3-F1 (High): the C4 envelope | The adapter keeps `Test-VLiteS8C4`'s evaluation and iterates its findings; the stop is planned only for `CANDIDATE` with no finding; `REFUSED` and `INCOMPLETE` are recorded with their codes | QDW, with the real collector and evaluator: "F1: the clean checkpoint stop's collection is not CANDIDATE without a finding"; "F1: a job no plan admitted is not REFUSED for it alone"; "F1: a refused scan is not INCOMPLETE for it alone". `s8-rehearsal`: "a C4 finding is unplanned"; "the result and the finding codes are the reason"; "the record keeps the result and the codes" |
 | L3-F2: literal credential env | S7a's allowlist (`809ef8b1`): a body's env is exactly `templates.ps1`'s for its role | S7a's QDW block |
 | The writer witness's capacity file | S2's `55aeefd2`, in HA batch 71 | S2's drift guard and product tests |
@@ -308,7 +326,7 @@ The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09
 
 ## Not done
 
-- L1-F4's caller and R2b's F4 caller with per-target gates wait for S5's admission predicate and S3's probe fix (above).
+- L1-F4's caller waits for S5's admission predicate (above).
 
 ## Residual trust
 
