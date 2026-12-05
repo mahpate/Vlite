@@ -3578,6 +3578,40 @@ try {
         @($e3LedgerLines | Where-Object { $_.exclusiveResourceGroup -ne $true }).Count -eq 0 -and
         @($e3Two.ledger | Where-Object { $_.exclusiveResourceGroup -ne $true }).Count -eq 0) 'Phase 2 with the attestation left a ledger record without it'
     Assert ($script:D3Calls.Count -eq 1 -and $e3KeygenAt.requests -eq $e3OneRequests.Count) 'gateway-keygen did not run once, before phase 2''s first Azure request'
+    # Pre-go lane 3's F1: the rehearsal's C4 adapter (Invoke-VLiteS8RehearsalC4) on this run's own checkpoint stop, with
+    # the real collector and evaluator over the fake ARM. Clean, it is CANDIDATE with no finding; with a job no plan
+    # admitted in the group, REFUSED; with one scan refused (403 on the eligibility list), INCOMPLETE. Each run publishes
+    # into a fixture container of its own, and the fake gets its requests, serial, items and faults back afterwards.
+    $f1From = $e3Arm.Requests.Count
+    $f1Serial = $e3Arm.Serial
+    $f1Adapter = {
+        param([string]$Label)
+        $world = New-HwWorld $e3Arm
+        $c4 = Invoke-VLiteS8RehearsalC4 $e3Manifest $e3Two $e3LedgerTwo $e3Transport (& $world.Seams.Senders).Evidence $world.Seams.Sleep
+        Assert ($c4 -is [Collections.IDictionary] -and (@($c4.Keys) -join ',') -ceq 'scans,result,codes' -and $c4.scans -gt 40 -and $world.State.Blobs.Count -gt 0) `
+            "F1 ($Label): the adapter did not collect, publish and summarize as scans, result and codes: $(ConvertTo-VLiteS8Canonical $c4)"
+        return $c4
+    }
+    $f1Fault = @{ method = 'GET'; path = '*/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?*'; status = 403
+        body = '{"error":{"code":"AuthorizationFailed"}}'; times = 1 }
+    try {
+        $f1Clean = & $f1Adapter 'clean'
+        Assert ($f1Clean.result -ceq 'CANDIDATE' -and @($f1Clean.codes).Count -eq 0) "F1: the clean checkpoint stop's collection is not CANDIDATE without a finding: $(ConvertTo-VLiteS8Canonical $f1Clean)"
+        $f1Stray = "$provider/Microsoft.App/jobs/vha-s8-$runId-f1-stray"
+        $f1Doc = Copy-VLiteS8FakeArmValue $e3Arm.Items[$jobId].doc
+        $f1Doc.Remove('identity')
+        $f1Doc.name = "vha-s8-$runId-f1-stray"
+        Add-VLiteS8FakeArmItem $e3Arm $f1Stray 'Microsoft.App/jobs' $f1Doc
+        try { $f1Refused = & $f1Adapter 'refused' } finally { Remove-VLiteS8FakeArmTree $e3Arm $f1Stray }
+        Assert ($f1Refused.result -ceq 'REFUSED' -and (@($f1Refused.codes) -join ',') -ceq 'c4_unadmitted_workload') "F1: a job no plan admitted is not REFUSED for it alone: $(ConvertTo-VLiteS8Canonical $f1Refused)"
+        $e3Arm.Faults.Add($f1Fault)
+        $f1Pending = & $f1Adapter 'pending'
+        Assert ($f1Fault.times -eq 0 -and $f1Pending.result -ceq 'INCOMPLETE' -and (@($f1Pending.codes) -join ',') -ceq 'c4_scan_incomplete') "F1: a refused scan is not INCOMPLETE for it alone: $(ConvertTo-VLiteS8Canonical $f1Pending)"
+    } finally {
+        $null = $e3Arm.Faults.Remove($f1Fault)
+        $e3Arm.Requests.RemoveRange($f1From, $e3Arm.Requests.Count - $f1From)
+        $e3Arm.Serial = $f1Serial
+    }
     Assert ((ConvertTo-VLiteS8Canonical $e3TwoCommands) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8PhaseTwoCommands $e3Two.plan))) 'Plan listed another phase 2 than the one that ran'
     $e3SeedJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-seed"
     $e3BindingJob = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-binding"

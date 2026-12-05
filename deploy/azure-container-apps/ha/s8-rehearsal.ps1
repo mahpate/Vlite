@@ -11,8 +11,9 @@ ruling 11): owner-only, named by the run ID. Everything the rehearsal writes goe
   A spent window is an unplanned stop: no new step starts. The export and cleanup still follow, under cleanup's own
   allowance, which is recorded and never enforced by cutting cleanup short.
 - The planned stop is exactly one of two (section 1, "The go"). Without a producer policy approval, it is D4's checkpoint
-  stop followed by a clean GET-only C4 collection (ruling 10). With one, it is the stop after a CANDIDATE foundation
-  packet. Every other stop is unplanned, including a C4 refusal or finding.
+  stop followed by a clean GET-only C4 collection (ruling 10): its evaluation CANDIDATE, with no finding at all. With
+  one, it is the stop after a CANDIDATE foundation packet. Every other stop is unplanned, including a C4 refusal, a
+  REFUSED or INCOMPLETE evaluation, or any finding.
 - Phase 2's result is written to phase2-result.json first after the stop, and its SHA-256 is printed (ruling 7).
 - The safety probes run only after a planned stop (ruling 3). Their records are written as safety-probe-<nn>.json. A
   probe stop still goes on to the export and cleanup.
@@ -42,7 +43,8 @@ $script:VLiteS8RehearsalAttestRefusal = 'exclusive resource group write-use atte
 $script:VLiteS8RehearsalFolderRefusal = 's8_rehearsal_refused: the manifest''s directory is not the run''s private folder (owner-only and named by the run ID, ruling 11)'
 $script:VLiteS8RehearsalTimeStop = 's8_rehearsal_stop: the active window is spent (limits.activeSeconds since phase 1''s baseline capture, ruling 12); no new step starts'
 $script:VLiteS8RehearsalNoReturn = 's8_rehearsal_stop: phase 2 returned without a stop'
-$script:VLiteS8RehearsalC4Stop = 's8_rehearsal_stop: the GET-only C4 collection found {0}, so the stop is unplanned (ruling 10)'
+$script:VLiteS8RehearsalC4Stop = 's8_rehearsal_stop: the GET-only C4 collection is {0} ({1}), so the stop is unplanned (ruling 10)'
+$script:VLiteS8RehearsalC4Results = @('CANDIDATE', 'REFUSED', 'INCOMPLETE')
 $script:VLiteS8RehearsalSeamNames = @('Validate', 'Plan', 'Go', 'Clock', 'Sleep', 'Senders', 'PhaseTwo', 'C4', 'Probes',
     'ReadLedger', 'ExportRequired', 'Exporter', 'Cleanup')
 $script:VLiteS8RehearsalRerunRefusal = 's8_rehearsal_refused: this run folder already holds a rehearsal; a rerun takes a new run ID (ruling 13)'
@@ -186,7 +188,8 @@ function Invoke-VLiteS8RehearsalC4($Inputs, $Result, [string]$LedgerPath, [scrip
     [scriptblock]$Sleep) {
     # Ruling 10: without an approval, after D4's checkpoint stop, the GET-only collection over the ledger the checkpoint
     # retained, and its evaluation. Its objects are published create-only in s8-evidence, as the foundation's are.
-    # Returns the scan count and the finding codes; a collection refusal throws.
+    # Returns the scan count, the evaluation's result and its finding codes; a collection refusal throws, and so does an
+    # evaluation of another shape.
     $plan = $Result['plan']
     $bytes = [IO.File]::ReadAllBytes((Assert-VLiteS8ExternalPath $LedgerPath 'ledger' -MustExist))
     if (-not [string]::Equals((Get-VLiteS8Sha256 $bytes), [string]$Result['checkpoint']['ledger']['raw_sha256'], [StringComparison]::Ordinal)) {
@@ -197,11 +200,19 @@ function Invoke-VLiteS8RehearsalC4($Inputs, $Result, [string]$LedgerPath, [scrip
     $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher (Get-VLiteS8EvidenceTarget $plan) $EvidenceSend $Sleep)
     $state = @{ Send = (New-VLiteS8FoundationSend (New-VLiteS8RawReader $Transport)); Publish = $retention.Publish }
     $observations = Invoke-VLiteS8C4Collect $state $expected
+    # Test-VLiteS8C4 returns one evaluation, @{ result; findings; bypass }: the codes are its findings', never its own.
+    $evaluation = Test-VLiteS8C4 $observations $expected $records
+    if ($evaluation -isnot [Collections.IDictionary] -or $evaluation['result'] -isnot [string] -or
+        [Array]::IndexOf([string[]]$script:VLiteS8RehearsalC4Results, [string]$evaluation['result']) -lt 0 -or
+        $evaluation['findings'] -isnot [Collections.IList]) { throw 's8_rehearsal_refused: C4''s evaluation has another shape' }
     $codes = [Collections.Generic.List[string]]::new()
-    foreach ($finding in @(Test-VLiteS8C4 $observations $expected $records)) {
-        if (-not $codes.Contains([string]$finding.code)) { $codes.Add([string]$finding.code) }
+    foreach ($finding in $evaluation['findings']) {
+        if ($finding -isnot [Collections.IDictionary] -or $finding['code'] -isnot [string] -or [string]::IsNullOrEmpty($finding['code'])) {
+            throw 's8_rehearsal_refused: C4''s evaluation has another shape'
+        }
+        if (-not $codes.Contains([string]$finding['code'])) { $codes.Add([string]$finding['code']) }
     }
-    return [ordered]@{ scans = @($observations.scans).Count; codes = [string[]]$codes.ToArray() }
+    return [ordered]@{ scans = @($observations.scans).Count; result = [string]$evaluation['result']; codes = [string[]]$codes.ToArray() }
 }
 
 function ConvertTo-VLiteS8RehearsalPlain($Value, [int]$Depth, [long[]]$Budget) {
@@ -387,8 +398,14 @@ function Invoke-VLiteS8Rehearsal {
                 & $gate 'c4'
                 $c4 = & $seam['C4'] $Inputs $result $LedgerPath $Transport $built['Evidence'] $seam['Sleep']
                 $Record.c4 = $c4
-                if (@($c4['codes']).Count -eq 0) { $stop.planned = $true }
-                else { $outcome.reasons += ($script:VLiteS8RehearsalC4Stop -f (@($c4['codes']) -join ', ')) }
+                # Planned only for a CANDIDATE evaluation without a single finding; any other result or finding is recorded.
+                $c4Codes = @($c4['codes'])
+                if ([string]::Equals([string]$c4['result'], 'CANDIDATE', [StringComparison]::Ordinal) -and $c4Codes.Count -eq 0) { $stop.planned = $true }
+                else {
+                    $listed = 'no finding'
+                    if ($c4Codes.Count -gt 0) { $listed = $c4Codes -join ', ' }
+                    $outcome.reasons += ($script:VLiteS8RehearsalC4Stop -f [string]$c4['result'], $listed)
+                }
             } catch {
                 $Record.c4 = [ordered]@{ refused = $_.Exception.Message }
                 $outcome.reasons += $_.Exception.Message

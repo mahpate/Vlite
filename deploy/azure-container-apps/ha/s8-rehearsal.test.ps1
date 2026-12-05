@@ -28,7 +28,8 @@ $mutations = [ordered]@{
         'if ([string]::Equals($Message, $script:VLiteS8NoPolicyCheckpoint')
     R04 = @('if ($Approval -and [string]::Equals($Message, $script:VLiteS8AfterFoundation',
         'if ([string]::Equals($Message, $script:VLiteS8AfterFoundation')
-    R05 = @('if (@($c4[''codes'']).Count -eq 0) { $stop.planned = $true }', 'if ($true) { $stop.planned = $true }')
+    R05 = @('if ([string]::Equals([string]$c4[''result''], ''CANDIDATE'', [StringComparison]::Ordinal) -and $c4Codes.Count -eq 0) { $stop.planned = $true }',
+        'if ($true) { $stop.planned = $true }')
     R06 = @('$runProbes = $stop.planned', '$runProbes = $true')
     R07 = @('if (-not $AttestExclusiveResourceGroup) { throw $script:VLiteS8RehearsalAttestRefusal }', '')
     R08 = @('if (-not [string]::Equals([IO.Path]::GetFileName($full), [string]$Inputs[''runId''], [StringComparison]::Ordinal)) {',
@@ -67,6 +68,12 @@ $mutations = [ordered]@{
     R39 = @('Assert-VLiteS8RehearsalWired $Seams $script:VLiteS8RehearsalNeeds', '$null = 0')
     R40 = @('$Transport $export $folder $ended $ended', '$Transport $export $folder $true $true')
     R41 = @('$ledger $folder) {', '$ledger $null) {')
+    # Pre-go lane 3's F1: planned only for CANDIDATE with no finding, compared ordinally, and both named in the reason.
+    R42 = @('[string]::Equals([string]$c4[''result''], ''CANDIDATE'', [StringComparison]::Ordinal) -and $c4Codes', '$c4Codes')
+    R43 = @(' -and $c4Codes.Count -eq 0) { $stop.planned = $true }', ') { $stop.planned = $true }')
+    R44 = @('''CANDIDATE'', [StringComparison]::Ordinal) -and', '''CANDIDATE'', [StringComparison]::OrdinalIgnoreCase) -and')
+    R45 = @('-f [string]$c4[''result''], $listed)', '-f '''', $listed)')
+    R46 = @('$listed = ''no finding''', '$listed = ''''')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -151,7 +158,7 @@ function Invoke-VLiteS8Rehearsal {
             Validation = @{ Valid = $true; Reasons = @() }; GoThrow = $null; Senders = @{ Log = { 'log' }; Evidence = { 'evidence' } }
             PhaseSteps = @('start', 'provision', 'seed', 'binding', 'control', 'checkpoint'); WriteLedger = $true; ReachReady = $true
             ArmCalls = 2; AdvanceAfter = 0; Return = $false; StopMessage = $checkpoint; ExtraResult = @{}
-            C4Result = [ordered]@{ scans = 5; codes = [string[]]@() }; C4Throw = $null
+            C4Result = [ordered]@{ scans = 5; result = 'CANDIDATE'; codes = [string[]]@() }; C4Throw = $null
             ProbeRecords = @([ordered]@{ type = 'Microsoft.App/jobs'; kind = 'IfNoneMatch'; outcome = 'honoured' },
                 [ordered]@{ type = 'Microsoft.App/jobs'; kind = 'IfMatch'; outcome = 'honoured' })
             ProbeThrow = $null; Ledger = @([ordered]@{ executionStatus = 'Succeeded' }, [ordered]@{ executionStatus = $null })
@@ -348,7 +355,7 @@ function Invoke-VLiteS8Rehearsal {
     $written = Read-Json (Join-Path $case.Run.Folder 'rehearsal.json')
     Same-R "$($written.schema) $($written.runId) $($written.stop.kind) $($written.stop.planned) $($written.approval)" `
         "vlite.s8-rehearsal/1 $($case.Run.RunId) checkpoint True False" 'the record''s stop'
-    Same-R "$($written.c4.scans) $(@($written.c4.codes).Count) $(@($written.probes.records).Count) $($written.probes.stopped)" '5 0 2 False' 'the record''s C4 and probes'
+    Same-R "$($written.c4.scans) $($written.c4.result) $(@($written.c4.codes).Count) $(@($written.probes.records).Count) $($written.probes.stopped)" '5 CANDIDATE 0 2 False' 'the record''s C4 and probes'
     Same-R "$($written.export.folder) $($written.export.blobs) $($written.observations.processesStopped) $(@($written.cleanup.removed) -join '+')" `
         'export-1 2 True job+app' 'the record''s export and cleanup'
     Same-R (@($written.probes.records | ForEach-Object { "$($_.name):$($_.kind):$($_.outcome)" }) -join ',') `
@@ -384,10 +391,28 @@ function Invoke-VLiteS8Rehearsal {
     $case = Invoke-Case @{ Return = $true }
     Same-R "$($case.Outcome.stop) $($case.Record.stop.message)" "unplanned $script:VLiteS8RehearsalNoReturn" 'phase 2 returning is unplanned'
 
-    # C4's findings and refusals make the stop unplanned (ruling 10).
-    $case = Invoke-Case @{ C4Result = [ordered]@{ scans = 4; codes = [string[]]@('c4_image_drift', 'c4_template_drift') } }
+    # C4's findings and refusals make the stop unplanned (ruling 10): planned only for CANDIDATE with no finding at all.
+    # The adapter's own cases, with the real collector and evaluator, are qualify-disposable-writer.test.ps1's (E3).
+    $case = Invoke-Case @{ C4Result = [ordered]@{ scans = 4; result = 'REFUSED'; codes = [string[]]@('c4_image_drift', 'c4_template_drift') } }
     Same-R "$($case.Outcome.stop) $($case.Outcome.probes)" 'unplanned not run' 'a C4 finding is unplanned'
-    Same-R $case.Outcome.reasons[1] ($script:VLiteS8RehearsalC4Stop -f 'c4_image_drift, c4_template_drift') 'the finding codes are the reason'
+    Same-R $case.Outcome.reasons[1] ($script:VLiteS8RehearsalC4Stop -f 'REFUSED', 'c4_image_drift, c4_template_drift') 'the result and the finding codes are the reason'
+    $written = Read-Json (Join-Path $case.Run.Folder 'rehearsal.json')
+    Same-R "$($written.c4.result) $(@($written.c4.codes) -join '+')" 'REFUSED c4_image_drift+c4_template_drift' 'the record keeps the result and the codes'
+    foreach ($item in @(
+        @('INCOMPLETE', [string[]]@('c4_scan_incomplete'), 'c4_scan_incomplete', 'an INCOMPLETE collection'),
+        @('INCOMPLETE', [string[]]@(), 'no finding', 'INCOMPLETE without a finding'),
+        @('REFUSED', [string[]]@(), 'no finding', 'REFUSED without a finding'),
+        @('CANDIDATE', [string[]]@('c4_bypass_noted'), 'c4_bypass_noted', 'CANDIDATE with a finding'),
+        @('', [string[]]@(), 'no finding', 'no result'))) {
+        $result = [ordered]@{ scans = 3; codes = $item[1] }
+        if ($item[0].Length -gt 0) { $result.result = $item[0] }
+        $case = Invoke-Case @{ C4Result = $result }
+        Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.Outcome.cleanup)" 'unplanned not run done' "unplanned: $($item[3])"
+        Same-R $case.Outcome.reasons[1] ($script:VLiteS8RehearsalC4Stop -f $item[0], $item[2]) "the reason: $($item[3])"
+        Assert-R (-not $case.State.Log.Contains('probes')) "no probe: $($item[3])"
+    }
+    $case = Invoke-Case @{ C4Result = [ordered]@{ scans = 3; result = 'candidate'; codes = [string[]]@() } }
+    Same-R $case.Outcome.stop 'unplanned' 'the result compares ordinally'
     $case = Invoke-Case @{ C4Throw = 's8_c4_refused: path-id' }
     Same-R "$($case.Outcome.stop) $($case.Record.c4.refused) $($case.Outcome.cleanup)" 'unplanned s8_c4_refused: path-id done' 'a C4 refusal is unplanned'
 
