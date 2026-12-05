@@ -686,3 +686,7 @@ fn d3_i2_an_unstarted_successor_waits_without_reentering_the_prefix() {
     assert_eq!(published(&claimed), None, "nothing published");
     assert_custody(&w, &claimed, &owner(&claimed, "suffix"), "unstarted");
 }
+
+/// DD-009 E7 item 9 phase 2 part 2: KV-G4 and SA-R2 over D3's helpers.
+#[path = "suffix_context_item9_tests.rs"]
+mod item9;
