@@ -548,45 +548,68 @@ jobs:
   # log channel, its producer policy, its acceptor policy, its GitHub capture, its S7 provenance producer, its D9
   # prerequisites producer, its D9 candidate assembler, its successor route, its foundation and the ordinal guard over
   # their modules) under Windows PowerShell 5.1 as well, which they also support. They mock Azure, ACR,
-  # Docker and GitHub and need only git, so nothing is built and neither Azure nor GitHub is ever reached. Each suite
-  # runs in its own process even after another one fails; the step prints a per-suite table and fails at the end. No
-  # suite is excluded: all of them run offline.
+  # Docker and GitHub and need only git, so nothing is built and neither Azure nor GitHub is ever reached. Four legs
+  # run in parallel: the disposable-writer harness suite, the longest by far, alone on each shell, and every other
+  # suite on each shell. Each leg selects by name from the same two lists, so together the legs run every suite once
+  # on each of its shells and none is excluded; the harness legs fail if that suite is missing. Each suite runs in
+  # its own process even after another one fails; each leg prints a per-suite table and fails at the end.
   # archive-authority.test-helper.ps1, s8-arm-fake.test-helper.ps1 and s8-body-fake.test-helper.ps1 are helpers, not
   # suites, and the .py files there are not run here.
   ha-powershell:
+    name: ha-powershell (${{ matrix.part }}, ${{ matrix.shell }})
     needs: changes
     if: needs.changes.outputs.full == 'true'
     runs-on: windows-latest
-    # The suites run serially on both shells and took 16-20 minutes by batch 53 (it timed out at 20).
-    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # One serial job took 27.4 of its 40 minutes in batch 63: the harness suite took 4.1 minutes on pwsh and 12.6
+        # on 5.1. B-HW and C3 (decision 41) multiply that suite: measured against batch 63's under the same local
+        # load, it should take about 10 minutes on pwsh and 32 on 5.1 here.
+        include:
+          - { part: harness, shell: pwsh, timeout: 40 }
+          - { part: harness, shell: powershell.exe, timeout: 90 }
+          - { part: rest, shell: pwsh, timeout: 30 }
+          - { part: rest, shell: powershell.exe, timeout: 40 }
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@v5
-      - name: Run every HA PowerShell suite, then fail if any failed
+      - name: Run this leg's HA PowerShell suites, then fail if any failed
         shell: pwsh
+        env:
+          HA_PART: ${{ matrix.part }}
+          HA_SHELL: ${{ matrix.shell }}
         run: |
           # A failing suite must not stop the others: read each exit code instead of throwing on it.
           $PSNativeCommandUseErrorActionPreference = $false
           $ha = Join-Path $PWD 'deploy/azure-container-apps/ha'
-          $suites = @(Get-ChildItem -LiteralPath $ha -File | Where-Object Name -CLike '*.test.ps1' | Sort-Object Name | ForEach-Object FullName)
-          if (-not $suites) { throw "No *.test.ps1 suite found in $ha" }
-          $runs = @(foreach ($suite in $suites + (Join-Path $ha 'test.ps1')) { [pscustomobject]@{ Shell = 'pwsh'; Suite = $suite } })
-          $runs += foreach ($name in 'qualify-disposable-writer.test.ps1', 's8-disposable-writer-evidence.test.ps1', 's8-arm-transport.test.ps1',
-            's8-scenarios.test.ps1', 's8-c4-evidence.test.ps1', 's8-capacity.test.ps1', 's8-evidence-store.test.ps1',
-            's8-log-channel.test.ps1', 's8-producer-policy.test.ps1', 's8-acceptor-policy.test.ps1', 's8-github-capture.test.ps1',
-            's8-s7-provenance.test.ps1', 's8-d9-prerequisites.test.ps1', 's8-d9-candidate.test.ps1', 's8-successor-route.test.ps1',
-            's8-ordinal.test.ps1', 's8-foundation.test.ps1') {
-            [pscustomobject]@{ Shell = 'powershell.exe'; Suite = Join-Path $ha $name }
-          }
-          $results = foreach ($run in $runs) {
-            $label = "$(Split-Path -Leaf $run.Suite) [$($run.Shell)]"
+          $harness = 'qualify-disposable-writer.test.ps1'
+          if ($env:HA_SHELL -ceq 'pwsh') {
+            # Every suite, then test.ps1.
+            $names = @(Get-ChildItem -LiteralPath $ha -File | Where-Object Name -CLike '*.test.ps1' | Sort-Object Name | ForEach-Object Name)
+            if (-not $names) { throw "No *.test.ps1 suite found in $ha" }
+            $names += 'test.ps1'
+          } elseif ($env:HA_SHELL -ceq 'powershell.exe') {
+            $names = @('qualify-disposable-writer.test.ps1', 's8-disposable-writer-evidence.test.ps1', 's8-arm-transport.test.ps1',
+              's8-scenarios.test.ps1', 's8-c4-evidence.test.ps1', 's8-capacity.test.ps1', 's8-evidence-store.test.ps1',
+              's8-log-channel.test.ps1', 's8-producer-policy.test.ps1', 's8-acceptor-policy.test.ps1', 's8-github-capture.test.ps1',
+              's8-s7-provenance.test.ps1', 's8-d9-prerequisites.test.ps1', 's8-d9-candidate.test.ps1', 's8-successor-route.test.ps1',
+              's8-ordinal.test.ps1', 's8-foundation.test.ps1')
+          } else { throw "Unknown shell: $env:HA_SHELL" }
+          if ($names -cnotcontains $harness) { throw "$harness is not among the $env:HA_SHELL suites" }
+          if ($env:HA_PART -ceq 'harness') { $names = @($harness) }
+          elseif ($env:HA_PART -ceq 'rest') { $names = @($names | Where-Object { $_ -cne $harness }) }
+          else { throw "Unknown part: $env:HA_PART" }
+          $results = foreach ($name in $names) {
+            $label = "$name [$env:HA_SHELL]"
             Write-Host "::group::$label"
             $clock = [Diagnostics.Stopwatch]::StartNew()
-            & $run.Shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $run.Suite | Out-Host
+            & $env:HA_SHELL -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $ha $name) | Out-Host
             $code = $LASTEXITCODE
             Write-Host '::endgroup::'
             if ($code -ne 0) { Write-Host "::error title=HA PowerShell suite failed::$label exited with $code" }
             [pscustomobject]@{
-              Suite = Split-Path -Leaf $run.Suite; Shell = $run.Shell
+              Suite = $name; Shell = $env:HA_SHELL
               Result = if ($code -eq 0) { 'pass' } else { "FAIL (exit $code)" }
               Seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1)
             }

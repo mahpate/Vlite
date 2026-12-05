@@ -328,7 +328,7 @@ Findings after decision 20 are in sections 5-8: the tool-build inputs (5), the s
 
 ## 4. Offline suites
 
-The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the seventeen S8 suites on Windows PowerShell 5.1 as well. Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
+The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.test.ps1` suite and `test.ps1` on pwsh, and the seventeen S8 suites on Windows PowerShell 5.1 as well, in four parallel legs (the harness suite alone on each shell, and the rest on each shell). Each runs as `& <shell> -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <suite>`, and none contacts Azure. The counts are at this commit, with pwsh 7.6 and Windows PowerShell 5.1, and with CI's `CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` set.
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
