@@ -414,8 +414,8 @@ function Measure-VLiteS8CapacityBudget($Record, [object[]]$Rows) {
     foreach ($row in $Rows) {
         $apps = Get-VLiteS8CapacityField $row 'apps'
         # Decision 35(h): w1 is deferred, so a row that uses it can't be budgeted; w0 is the one writer.
-        if (([Array]::IndexOf([string[]]$apps, [string]'w1') -ge 0)) { throw 's8_capacity_refused: writer row w1 deferred' }
-        if (([Array]::IndexOf([string[]]$apps, [string]'w0') -lt 0)) { continue }
+        if (([Array]::IndexOf([string[]]@($apps), [string]'w1') -ge 0)) { throw 's8_capacity_refused: writer row w1 deferred' }
+        if (([Array]::IndexOf([string[]]@($apps), [string]'w0') -lt 0)) { continue }
         $spools = Add-VLiteS8CapacityU64 (Get-VLiteS8CapacityField $row 'retainedSpools') 1
         $spools = Multiply-VLiteS8CapacityU64 $spools $Record.largest_spool_bytes
         $counts = @{}

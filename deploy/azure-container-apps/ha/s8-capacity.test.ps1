@@ -728,6 +728,15 @@ Check 'nonwriter rows ignored even without counts; no binding row' {
     Equal @($result.Rows).Count 0
     Assert ($null -eq $result.BindingRow) 'Nonwriter row bound the file'
 }
+# Ruling 6 phase 1 review: a row without apps, or with a null apps, is skipped as before, not an error.
+foreach ($other in @(@{ id = 'no-apps' }, @{ id = 'null-apps'; apps = $null })) {
+    Check "a row without apps is skipped and a w0 row still budgets [$($other.id)]" {
+        $result = Measure-VLiteS8CapacityBudget -Record (Read-Record) -Rows @($other, (Writer-Row))
+        Equal @($result.Rows).Count 1
+        Equal $result.Rows[0].id 'writer-row'
+        Equal (Binding-Id $result.BindingRow) 'writer-row'
+    }
+}
 Check 'empty rows yield empty requirements and null binding' {
     $result = Measure-VLiteS8CapacityBudget -Record (Read-Record) -Rows @()
     Equal @($result.Rows).Count 0

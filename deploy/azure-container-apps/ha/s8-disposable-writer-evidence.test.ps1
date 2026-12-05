@@ -134,6 +134,52 @@ try {
     [IO.Directory]::Delete($link)
     # Later checks need a clean evidence tree.
     Remove-Item -LiteralPath $target -Recurse -Force
+    # Ruling 6 phase 1 review. Close-Raw closes the raw manifest over $Entries, binds a copy of $Document and
+    # $rawExpected to it, then closes the evidence over the same raw files.
+    function Close-Raw($Entries, $Document = $envelope) {
+        $names = [string[]]@($Entries | ForEach-Object { $_.relativePath })
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        Write-Json $rawManifest @(foreach ($name in $names) { $Entries | Where-Object { $_.relativePath -ceq $name } })
+        $script:rawHash = (Get-FileHash $rawManifest -Algorithm SHA256).Hash.ToLowerInvariant()
+        $script:rawExpected = Copy-Doc $expected
+        $script:rawExpected.s8Binding.rawManifestSha256 = $script:rawHash
+        $bound = Copy-Doc $Document
+        $bound.observation.s8Binding.rawManifestSha256 = $script:rawHash
+        return (Close-Evidence $bound $Entries)
+    }
+    $baseRawHash = $rawHash
+    # The hash-cycle refusal ignores case, as its -match did, and now in the gate name too: Windows paths
+    # ignore case, so Summary.json is summary.json.
+    foreach ($cyclePath in 'Summary.json', 'Envelopes/notes.txt', 'trials/Runtime_Capability.json') {
+        $cycleFile = Join-Path $scratch $cyclePath.Replace('/', [IO.Path]::DirectorySeparatorChar)
+        $null = New-Item -ItemType Directory -Force (Split-Path $cycleFile)
+        [IO.File]::WriteAllText($cycleFile, '{}')
+        $cycleEntry = @{ relativePath = $cyclePath; byteLength = (Get-Item $cycleFile).Length
+            sha256 = (Get-FileHash $cycleFile -Algorithm SHA256).Hash.ToLowerInvariant() }
+        $closure = Close-Raw @($entry, $cycleEntry)
+        Refuses { Test-VLiteS8Evidence $scratch $manifestPath $closure $envelopePath $rawExpected $now } 'hash cycle'
+        Remove-Item -LiteralPath (Join-Path $scratch $cyclePath.Split('/')[0]) -Recurse -Force
+    }
+    # A raw evidence reference's byteLength must be an integer: [decimal]$null and [decimal]'0' are both 0.
+    $empty = Join-Path $scratch 'empty.txt'
+    [IO.File]::WriteAllBytes($empty, [byte[]]@())
+    $emptyEntry = @{ relativePath = 'empty.txt'; byteLength = 0; sha256 = (Get-FileHash $empty -Algorithm SHA256).Hash.ToLowerInvariant() }
+    $emptyEnvelope = Copy-Doc $envelope
+    $emptyEnvelope.observation.rawEvidence = @($entry, $emptyEntry)
+    $closure = Close-Raw @($entry, $emptyEntry) $emptyEnvelope
+    Assert ([bool](Test-VLiteS8Evidence $scratch $manifestPath $closure $envelopePath $rawExpected $now)) 'A 0-byte raw evidence reference refused'
+    foreach ($length in @($null, '0')) {
+        $reference = Copy-Doc $emptyEntry; $reference.Remove('byteLength')
+        if ($null -ne $length) { $reference.byteLength = $length }
+        $emptyEnvelope.observation.rawEvidence = @($entry, $reference)
+        $closure = Close-Raw @($entry, $emptyEntry) $emptyEnvelope
+        Refuses { Test-VLiteS8Evidence $scratch $manifestPath $closure $envelopePath $rawExpected $now } 'raw evidence reference mismatch'
+    }
+    Remove-Item -LiteralPath $empty
+    Write-Json $rawManifest @($entry)
+    $rawHash = $baseRawHash
+    $closure = Close-Evidence $envelope
+    Assert ([bool](Test-VLiteS8Evidence $scratch $manifestPath $closure $envelopePath $expected $now)) 'Evidence not restored after the review cases'
     $samples = @(
         @{ Uc = 0; Rc = 8; Bc = 8; Ub = 0; Rb = 100; Bb = 100 },
         @{ Uc = 8; Rc = 0; Bc = 8; Ub = 100; Rb = 0; Bb = 100 }

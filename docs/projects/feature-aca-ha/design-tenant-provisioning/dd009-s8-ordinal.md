@@ -171,7 +171,9 @@ candidate assembler. The pick was clean. The follow-up commit does four things.
   type-checked first: by `-is [int]`, `-is [long]` or `-is [decimal]`, by `Test-VLiteS8Natural`,
   `Test-VLiteS8D9Count` or `Test-VLiteS8HeadRef`, or by an `-is [string]` refusal followed by
   `ConvertTo-VLiteS8CapacityU64`. Every other left operand is a length, a count, an index, a byte, an enum or
-  a method's numeric result. New code must keep that order: check the type, then compare.
+  a method's numeric result. New code must keep that order: check the type, then compare. A numeric cast on
+  the right operand must not turn an unchecked value into a number either (`[decimal]$null` is 0), so a right
+  operand read from JSON is type-checked first too, as the third review fix below does.
 - **Maps on Windows PowerShell 5.1.** `ConvertFrom-VLiteS8Json` (in `s8-disposable-writer-evidence.ps1`) is
   the JSON decoder of almost every S8 module. It built each object as a `@{}` literal. On 5.1 that literal
   compares keys by culture, so a key with a leading U+FEFF read as the key without it: for
@@ -191,3 +193,61 @@ candidate assembler. The pick was clean. The follow-up commit does four things.
 **Phase 2** owns the eight pending modules, and a rule R6 for maps. R6 refuses an empty `@{}` or
 `[ordered]@{}` literal in a scanned module. A map that takes keys at run time states its comparer, and the
 JSON decoders in the pending modules follow these two.
+
+## Review fixes (2026-12-04)
+
+A review of `dc7273ef` found four places where the conversion changed more than the two intended things
+(ignorable characters no longer compare equal; exact inputs are case-exact). Each refuses again as it did
+before the conversion, or more strictly, and stays ordinal.
+
+1. **Hash-cycle names lost their case-insensitivity** (`s8-disposable-writer-evidence.ps1`,
+   `Test-VLiteS8Evidence`, weakening). A raw manifest listing `Summary.json` or `Envelopes/notes.txt` was
+   refused by `-match`; `-cmatch` accepted it, although on Windows the path resolver finds the real file and
+   `$index` and `$rawIndex` ignore case. Both patterns now match `relativePath.ToLowerInvariant()`. The
+   gate-name clause now lowercases the name too, so `trials/Runtime_Capability.json` refuses; that clause was
+   case-sensitive (`-cin`) even before the conversion.
+2. **A missing Content-Type no longer refused** (`s8-github-capture.ps1`, `Read-VLiteS8GitHubJson`). With no
+   Content-Type, `@($null).Count` is 1: `$null -notmatch` refused, but `.ToLowerInvariant()` threw "You
+   cannot call a method on a null-valued expression", and under `Continue` with no enclosing `try` the `if`
+   was skipped and the JSON returned (seen on both shells). A value that is not a string now refuses before
+   the method call. No mutant anchor quotes that line.
+3. **A raw evidence reference without a byteLength matched a 0-byte file** (`s8-disposable-writer-evidence.ps1`,
+   the envelope's `rawEvidence`, weakening). `0 -ne $null` refused; `[decimal]$null` is 0, so the reference
+   passed, and a text or array length threw a cast error instead of the refusal. The length must now be an
+   `[int]` or `[long]` before the comparison. A text `'0'` passed even before the conversion (`0 -ne '0'` is
+   False) and now refuses too.
+4. **Capacity rows without apps threw** (`s8-capacity.ps1`, `Measure-VLiteS8CapacityBudget`, breaking).
+   `'w0' -cnotin $null` skipped a row with no or a null `apps`; `[Array]::IndexOf` throws on a null array.
+   Both lookups take `[string[]]@($apps)`, so the row is skipped again.
+
+Each fix has checks that were red against the unfixed modules first, with the same lines on pwsh 7.6.10 and
+Windows PowerShell 5.1.26100.9711, and green after:
+
+| Fix | New checks (suite) | Red on both shells | Green on both shells |
+| --- | --- | --- | --- |
+| 1 | `Summary.json`, `Envelopes/notes.txt`, `trials/Runtime_Capability.json` in the raw manifest (evidence) | `Expected hash cycle, got ''` three times: accepted | the hash-cycle refusal |
+| 2 | no Content-Type (GitHub capture) | `Expected refusal at run JSON content type` | `run JSON content type` |
+| 3 | no `byteLength`, and `'0'`, for a 0-byte raw file (evidence) | `Expected raw evidence reference mismatch, got ''` twice | `raw evidence reference mismatch` |
+| 4 | a row with no `apps`, and one with a null `apps`, then a w0 row (capacity) | `FAIL`, twice: `Exception calling "IndexOf" with "2" argument(s): "Value cannot be null.` | `PASS`: skipped, and the w0 row budgeted and bound |
+
+The evidence and GitHub suites stop at their first failure, and each stopped at its first new check. Their
+per-check lines above come from the same suites with `Assert` made non-fatal in memory: 5 and 1 red lines, and
+no other. The evidence suite also accepts the 0-byte reference with an integer length, and verifies the
+restored evidence after these cases. The GitHub case adds two checks, because the suite's token scan counts
+the refusal it captured.
+
+| Suite | Before | pwsh | Windows PowerShell |
+| --- | ---: | ---: | ---: |
+| s8-disposable-writer-evidence | 177 | 184 | 184 |
+| s8-github-capture | 282 | 284 | 284 |
+| s8-capacity | 639, 0 failed | 641, 0 failed | 641, 0 failed |
+| s8-producer-policy | 151 | 151 | 151 |
+| s8-ordinal (zero violations) | 47 | 47 | 47 |
+
+All 22 GitHub mutant anchors still match exactly once; all 21 mutants are killed on each shell by their
+earlier assertions, and the comment-only control survives with 284 checks. On pwsh, `s8-scenarios` (603),
+`s8-s7-provenance` (288), `s8-d9-prerequisites` (201), `s8-d9-candidate` (160) and
+`python tests/ci_workflows.py` pass. W1a's closure holds both edited modules, so it was regenerated with
+`-WritePolicy`; only their two blob IDs changed. It is 5514 bytes, SHA-256
+`dddc0ccd83556e7e940475e17a25a3c02c634ae5dcf731deadea3a29afd0f19e`, and passes 151 checks on both shells.
+W1b is unchanged.

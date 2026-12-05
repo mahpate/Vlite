@@ -308,13 +308,13 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 603 checks | 603 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1` | 571 checks | 571 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 538 checks | 538 checks |
-| `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 639 checks | 639 checks |
-| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 177 checks | 177 checks |
+| `s8-capacity.test.ps1` | `s8-capacity.ps1`, the capacity-file core (section 8; not yet wired), and its product drift guards (`dd009-s8-capacity.md`) | 641 checks | 641 checks |
+| `s8-disposable-writer-evidence.test.ps1` | `s8-disposable-writer-evidence.ps1` | 184 checks | 184 checks |
 | `s8-evidence-store.test.ps1` | `s8-evidence-store.ps1`, the create-only evidence publisher and reader (not yet wired), against a fake Blob service, with a 64 MiB `text/plain` log path | 358 checks | 358 checks |
 | `s8-log-channel.test.ps1` | `s8-log-channel.ps1`: a driver step's output lines, the app witness rows and the Log Analytics preflight (not yet wired), against fake query and ARM APIs | 517 checks | 517 checks |
 | `s8-producer-policy.test.ps1` | `s8-producer-policy.ps1`: W1a, the producer policy at the product's path, and its closure (decision 41 ruling 3) | 151 checks | 151 checks |
 | `s8-acceptor-policy.test.ps1` | `s8-acceptor-policy.ps1`: W1b's draft, its required cases resolved in the source, and its jobs in `ci.yml` ([`dd009-s8-acceptor-policy.md`](dd009-s8-acceptor-policy.md)) | 78 checks | 78 checks |
-| `s8-github-capture.test.ps1` | `s8-github-capture.ps1`: the raw run, job and log that W2 retains (not yet wired), against a fake GitHub API ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) | 282 checks | 282 checks |
+| `s8-github-capture.test.ps1` | `s8-github-capture.ps1`: the raw run, job and log that W2 retains (not yet wired), against a fake GitHub API ([`dd009-s8-github-capture.md`](dd009-s8-github-capture.md)) | 284 checks | 284 checks |
 | `s8-s7-provenance.test.ps1` | `s8-s7-provenance.ps1`: W2's producer (not yet wired), against P3c's golden vector, the committed W1b and fake GitHub and store APIs ([`dd009-s8-s7-provenance.md`](dd009-s8-s7-provenance.md)) | 288 checks | 288 checks |
 | `s8-d9-prerequisites.test.ps1` | `s8-d9-prerequisites.ps1`: W3's producer, the D9 candidate's three prerequisites from one CI run (not yet wired), against fake GitHub and store APIs and the committed W1b, its residual names, and the product's golden vectors (`d9_readers/prerequisite_vectors.json`) ([`dd009-s8-d9-prerequisites.md`](dd009-s8-d9-prerequisites.md)) | 201 checks | 201 checks |
 | `s8-d9-candidate.test.ps1` | `s8-d9-candidate.ps1`: B-D9's candidate assembler (not yet wired), against G's static rules and two vectors the product computed (`d9_readers/candidate_vectors.json`) ([`dd009-s8-d9-candidate.md`](dd009-s8-d9-candidate.md)) | 160 checks | 160 checks |

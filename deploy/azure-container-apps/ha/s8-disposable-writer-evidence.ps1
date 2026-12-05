@@ -168,9 +168,9 @@ function Test-VLiteS8Evidence {
     $gates = @('runtime_capability', 'route_inventory', 'effective_grants', 'quota_storage',
         'writer_only_routing', 'recovery_authority', 'secret_materialization')
     foreach ($entry in $raw) {
-        if ($entry.relativePath -cmatch '(^|/)(manifest\.sha256|raw-manifest\.sha256|summary\.json)$' -or
-            $entry.relativePath -cmatch '(^|/)envelopes/' -or
-            ([Array]::IndexOf([string[]]$gates, [string][IO.Path]::GetFileNameWithoutExtension($entry.relativePath)) -ge 0)) {
+        if ($entry.relativePath.ToLowerInvariant() -cmatch '(^|/)(manifest\.sha256|raw-manifest\.sha256|summary\.json)$' -or
+            $entry.relativePath.ToLowerInvariant() -cmatch '(^|/)envelopes/' -or
+            ([Array]::IndexOf([string[]]$gates, [string][IO.Path]::GetFileNameWithoutExtension($entry.relativePath).ToLowerInvariant()) -ge 0)) {
             throw 'raw manifest contains a closure/envelope (hash cycle)'
         }
         if (-not $index.ContainsKey($entry.relativePath) -or
@@ -251,6 +251,7 @@ function Test-VLiteS8Evidence {
         if ($entry -isnot [Collections.IDictionary] -or -not $entry.relativePath -or
             -not $seenRaw.Add($entry.relativePath) -or -not $rawIndex.ContainsKey($entry.relativePath) -or
             (-not [string]::Equals($rawIndex[$entry.relativePath].sha256, $entry.sha256, [StringComparison]::Ordinal)) -or
+            ($entry.byteLength -isnot [long] -and $entry.byteLength -isnot [int]) -or
             $rawIndex[$entry.relativePath].byteLength -ne ([decimal]$entry.byteLength)) { throw 'raw evidence reference mismatch' }
     }
     return @{ sha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($envelopeFull)))

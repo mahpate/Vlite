@@ -217,6 +217,10 @@ try {
         $handler.Enqueue((Response '{"id":7,"run_attempt":2}' 200 @{'Content-Type'=$type}))
         Refuses { Sources (Sender $handler) } 'run JSON'
     }
+    # Ruling 6 phase 1 review: no Content-Type at all refuses too, rather than throwing on the missing value.
+    $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+    $handler.Enqueue((Response '{"id":7,"run_attempt":2}' 200 @{}))
+    Refuses { Sources (Sender $handler) } 'run JSON content type'
     foreach ($step in @('run', 'job', 'log')) {
         $handler = [VLiteS8BodyFake.FixtureHandler]::new()
         if (-not [string]::Equals($step, 'run', [StringComparison]::Ordinal)) { $handler.Enqueue((Response '{"id":7,"run_attempt":2}')) }

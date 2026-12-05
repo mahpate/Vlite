@@ -145,7 +145,7 @@ function Invoke-VLiteS8GitHubCapture($Sender, [string]$Url, [long]$MaxBytes, [st
 
 function Read-VLiteS8GitHubJson($Response, [string]$Step) {
     $types = @($Response.Headers['Content-Type'])
-    if ($types.Count -ne 1 -or ($types[0]).ToLowerInvariant() -cnotmatch '\Aapplication/(?:json|vnd\.github\+json)(?:\s*;.*)?\z') {
+    if ($types.Count -ne 1 -or $types[0] -isnot [string] -or $types[0].ToLowerInvariant() -cnotmatch '\Aapplication/(?:json|vnd\.github\+json)(?:\s*;.*)?\z') {
         Stop-VLiteS8GitHubCapture "$Step JSON content type"
     }
     try {
