@@ -5,7 +5,7 @@
 # end to end through them; then the review of 429b05ff (F1 fail closed, F2, F3) and option A's step-refusal reads.
 # -Mutants runs every mutant in memory, against both sources: no mutant touches the checkout or needs a second process.
 # -MutantIds runs only the named ones. -Sections runs only the named section functions, each to its end, and names every
-# one that fails (a red run).
+# one that fails (a red run); with -Mutants, each mutant runs only those sections.
 param([switch]$Mutants, [string[]]$MutantIds = @(), [string[]]$Sections = @())
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
@@ -13,6 +13,14 @@ if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Ne
 . (Join-Path $PSScriptRoot 's8-campaign.ps1')
 . (Join-Path $PSScriptRoot 's8-campaign-seams.ps1')
 $script:Checks = 0
+# F1's tightening (the coordinator's ruling): a type derived from each load failure, which refuses as its base does.
+if ($null -eq ('VLiteS8SeamsFixtureFileNotFound' -as [type])) {
+    # No public members beyond the constructors, which Windows PowerShell 5.1 warns of: the warning is expected.
+    Add-Type -WarningAction SilentlyContinue -TypeDefinition @'
+public class VLiteS8SeamsFixtureFileNotFound : System.IO.FileNotFoundException { public VLiteS8SeamsFixtureFileNotFound(string message) : base(message) { } }
+public class VLiteS8SeamsFixtureFileLoad : System.IO.FileLoadException { public VLiteS8SeamsFixtureFileLoad(string message) : base(message) { } }
+'@
+}
 function Assert($Value, [string]$Message) {
     $script:Checks++
     if (-not $Value) { throw $Message }
@@ -883,7 +891,13 @@ function Test-SeamsCampaign {
         Same ($repetition.responses -join ',') (@($expected | ForEach-Object { '202' }) -join ',') "$fault records each status"
         Same "$($repetition.revision) $($repetition.refusal.code) $($repetition.refusal.replica)" "$w0Rev writer_authority_claimed $w0Rep2" "$fault's refusal"
         Same "$($repetition.gw.revision) $(@($repetition.gw.replicas | ForEach-Object { $_.name }) -join ',')" "$gwRev $gwRep1" "$fault records gw"
-        Same "$(@($repetition.evidence).Count) $($channel.Urls.Count) $($channel.Sleeps -join ',')" '4 2 10,10,10' "$fault keeps both console reads' queries and responses, 30 seconds apart"
+        # S8-01's console reads by their own references, not the row's total: S2's row also keeps its ARM exchanges'
+        # evidence (commit B) and may keep more on its stop paths. Two reads of the plan's first query, 30 seconds apart,
+        # each its query and then its deciding answer: none before the line arrived, then the refusal line.
+        $consoleQuery = Get-Ref ([Text.Encoding]::UTF8.GetBytes((Get-VLiteS8CampaignConsoleQuery $w0Name @($markers.refusal, $markers.witness)))) 'text/plain'
+        $consoleRefs = @($consoleQuery, (Get-Ref $noLine.Body 'application/json'), (Get-Ref $withLine.Body 'application/json'))
+        $kept = @(@($repetition.evidence) | ForEach-Object { "$($_.media_type) $($_.raw_sha256) $($_.byte_length)" } | Where-Object { [Array]::IndexOf([string[]]$consoleRefs, $_) -ge 0 })
+        Same "$($kept -join '|') $($channel.Urls.Count) $($channel.Sleeps -join ',')" "$($consoleRefs[0])|$($consoleRefs[1])|$($consoleRefs[0])|$($consoleRefs[2]) 2 10,10,10" "$fault keeps both console reads' queries and responses, 30 seconds apart"
         $reads = @($world.Requests | Where-Object { $_.method -ceq 'GET' } | ForEach-Object { $_.path })
         Same (@($reads | Where-Object { $_ -cnotmatch '/revisions(?:/[^/?]+/replicas)?\?api-version=' }).Count) 0 "$fault reads only revisions and replicas lists"
         $template = (Get-VLiteS8CampaignConsoleQueryUrls $plan)[0].Replace($script:VLiteS8TimespanPlaceholder, '')
@@ -895,7 +909,7 @@ function Test-SeamsCampaign {
 # The review of 429b05ff's F1: the failures below a seam, each a scriptblock that throws as that layer does, with the
 # live senders' own texts (New-VLiteS8ArmSender, New-VLiteS8LogSender, New-VLiteS8LiveGoCheck, Invoke-VLiteS8Arm). A
 # refusal kind is a layer that refuses, or fails, before anything is sent; a no-answer kind is an exchange whose answer
-# was lost or can't be read.
+# was lost or can't be read. F1's tightening adds the load failures: I/O types, but they fail before any send.
 $refusalKinds = @(
     @('the go', { throw 's8_go_refused: live: the executing checkout''s HEAD is not the candidate' }),
     @('a read-and-delete sender''s gate', { throw 's8_arm_refused: a read-and-delete sender sends no POST' }),
@@ -908,7 +922,15 @@ $refusalKinds = @(
     @('an HTTP failure inside an AggregateException, which is not unwrapped', { throw [AggregateException]::new([Net.Http.HttpRequestException]::new('fixture: no route')) }),
     @('a message that names a no-answer type', { throw 'System.IO.IOException: fixture' }),
     @('the deadline''s text in another case', { throw 'Response body not read before its deadline' }),
-    @('a malformed answer''s text in another case', { throw 'Malformed ARM response' }))
+    @('a malformed answer''s text in another case', { throw 'Malformed ARM response' }),
+    @('a file that is not found', { throw [IO.FileNotFoundException]::new('fixture: System.Net.Http') }),
+    @('an assembly that does not load', { throw [IO.FileLoadException]::new('fixture: System.Net.Http') }),
+    @('an absent assembly loaded by a .NET call', { $null = [Reflection.Assembly]::Load('VLite.S8.Fixture.Absent') }),
+    @('a type derived from FileNotFoundException', { throw (New-Object VLiteS8SeamsFixtureFileNotFound 'fixture: derived') }),
+    @('a type derived from FileLoadException', { throw (New-Object VLiteS8SeamsFixtureFileLoad 'fixture: derived') }),
+    @('a file that is not found, with a malformed answer''s text', { throw [IO.FileNotFoundException]::new('malformed ARM response') }),
+    @('an assembly that does not load, with the deadline''s text', { throw [IO.FileLoadException]::new('response body not read before its deadline') }),
+    @('Add-Type of an absent assembly', { Add-Type -AssemblyName 'VLite.S8.Fixture.Absent' }))
 $noAnswerKinds = @(
     @('a body past its deadline', { throw 'response body not read before its deadline' }),
     @('an HTTP failure', { throw [Net.Http.HttpRequestException]::new('fixture: no route') }),
@@ -1305,7 +1327,7 @@ function Invoke-SeamsSuite {
     Test-SeamsStepRefusal
 }
 
-if ($Sections.Count -gt 0) {
+if ($Sections.Count -gt 0 -and -not $Mutants) {
     # A red run: each named section to its end, every failure named. -File passes a list as one comma-joined string.
     $failed = 0
     foreach ($section in @(foreach ($item in $Sections) { $item.Split([char]',') })) {
@@ -1321,12 +1343,14 @@ if (-not $Mutants) {
     return
 }
 # In-memory source copies, at script scope so that each reload replaces the suite's functions: no mutant touches the
-# checkout or needs a second process. IDs ending 00 are comment-only controls, which must survive.
+# checkout or needs a second process. IDs ending 00 are comment-only controls, which must survive. With -Sections, each
+# mutant runs only the named sections, so that a later section is shown to kill it alone.
 $seamsPath = Join-Path $PSScriptRoot 's8-campaign-seams.ps1'
 $transportPath = Join-Path $PSScriptRoot 's8-arm-transport.ps1'
 $sources = @{ seams = [IO.File]::ReadAllText($seamsPath); transport = [IO.File]::ReadAllText($transportPath) }
 # -File passes a list as one comma-joined string.
 $MutantIds = [string[]]@(foreach ($id in $MutantIds) { $id.Split([char]',') })
+$mutantSections = [string[]]@(foreach ($item in $Sections) { $item.Split([char]',') })
 $hashes = @{}
 foreach ($file in @($seamsPath, $transportPath, $PSCommandPath)) { $hashes[$file] = (Get-FileHash $file).Hash }
 $table = @'
@@ -1436,6 +1460,15 @@ R09 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ 
 R10 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('System.IO.IOException', [StringComparison]::Ordinal)) { return $true }
 R11 @@ transport @@ return $ErrorRecord.Exception.Message -ceq $script:VLiteS8BodyDeadlineError @@ return $ErrorRecord.Exception.Message -eq $script:VLiteS8BodyDeadlineError
 R12 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('Malformed', [StringComparison]::Ordinal)) { return $true }
+L01 @@ seams @@ return ($inner -is [IO.FileNotFoundException] -or $inner -is [IO.FileLoadException]) @@ return ($inner -is [IO.FileLoadException])
+L02 @@ seams @@ return ($inner -is [IO.FileNotFoundException] -or $inner -is [IO.FileLoadException]) @@ return ($inner -is [IO.FileNotFoundException])
+L03 @@ seams @@ return ($inner -is [IO.FileNotFoundException] -or $inner -is [IO.FileLoadException]) @@ return ($inner.GetType() -eq [IO.FileNotFoundException] -or $inner.GetType() -eq [IO.FileLoadException])
+L04 @@ seams @@ while ($inner -is [Management.Automation.MethodInvocationException] -and $null -ne $inner.InnerException) { $inner = $inner.InnerException } @@ <nothing>
+L05 @@ seams @@ if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false } @@ if ((Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) -and -not (Test-VLiteS8ArmNoResponse $ErrorRecord)) { return $false }
+L06 @@ seams @@ if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false } @@ if ((Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) -and [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamMalformed, [string]$ErrorRecord.Exception.Message) -lt 0) { return $false }
+L07 @@ seams @@ if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false } @@ <nothing>
+K01 @@ seams @@ return [ordered]@{ rows = $rows; evidence = @($queryRef, $responseRef) } @@ return [ordered]@{ rows = $rows; evidence = @($responseRef) }
+K02 @@ seams @@ return [ordered]@{ rows = $rows; evidence = @($queryRef, $responseRef) } @@ return [ordered]@{ rows = $rows; evidence = @($queryRef) }
 C01 @@ seams @@ $reply = & $Seams.Transport $Call } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ $reply = & $Seams.Transport $Call } catch { }
 C02 @@ seams @@ verb = $verb }) } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ verb = $verb }) } catch { }
 C03 @@ seams @@ catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: console sender' } } @@ catch { }
@@ -1535,12 +1568,14 @@ try {
         # A fresh run: no refusing retention left over from a mutant that failed mid-case.
         $script:PublishThrows = $false
         $failure = ''
-        try { Invoke-SeamsSuite } catch { $failure = [string]$_.Exception.Message }
+        try {
+            if ($mutantSections.Count -gt 0) { foreach ($section in $mutantSections) { & $section } } else { Invoke-SeamsSuite }
+        } catch { $failure = [string]$_.Exception.Message }
         if ($parts[0].EndsWith('00', [StringComparison]::Ordinal)) {
             if ($failure.Length -eq 0) { $controls++ } else { $wrong.Add("$($parts[0]): $failure") }
         } elseif ($failure.Length -gt 0) {
             $killed++
-            Write-Output "$($parts[0]) killed: $($failure.Substring(0, [Math]::Min(160, $failure.Length)))"
+            Write-Output "$($parts[0]) killed: $($failure.Substring(0, [Math]::Min(240, $failure.Length)))"
         } else { $wrong.Add("$($parts[0]) survived") }
     }
 } finally {

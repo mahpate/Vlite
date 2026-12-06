@@ -29,10 +29,11 @@ Get-VLiteS8CampaignConsoleQueryUrls Plan     -> the console reads' plan-form URL
   create-only C4 objects (New-VLiteS8C4Artifact), and each result's evidence lists their ArtifactRefs. An intent never
   says the request was sent: a refusal below the seam may stop it first.
 - Fail closed (F1, the coordinator's ruling): only a genuine no-answer failure is no answer (Test-VLiteS8CampaignSeamNoAnswer:
-  a body past its deadline, an undecodable answer, or an HTTP, I/O or cancellation error). It returns no status (no
-  StatusCode for Fault) with the intent's evidence, as does a malformed answer or a list that names a further page;
-  nothing fabricates one. S2 reads a missing status as unreadable and a missing StatusCode as an unknown outcome. Any
-  other failure below a seam (the go, a sender's gate, its token, a transport's refusal, any other error) refuses.
+  a body past its deadline, an undecodable answer, or an HTTP, I/O or cancellation error, but never a file or an
+  assembly that didn't load). It returns no status (no StatusCode for Fault) with the intent's evidence, as does a
+  malformed answer or a list that names a further page; nothing fabricates one. S2 reads a missing status as
+  unreadable and a missing StatusCode as an unknown outcome. Any other failure below a seam (the go, a sender's gate,
+  its token, a transport's refusal, a load failure, any other error) refuses.
 - Every refusal is a fixed `s8_campaign_seam_refused: <name>` and echoes no input.
 #>
 if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1') }
@@ -47,7 +48,7 @@ $script:VLiteS8CampaignConsoleReads = @(@('w0', @('refusal', 'witness')), @('w0'
 $script:VLiteS8CampaignRefusalSteps = @('xfer', 'stage')
 # F1 (the coordinator's ruling): the only exceptions below a seam that are no answer, besides the transport's own
 # signals, by type or a type derived from one, thrown as themselves or as the inner error of a .NET call. A timeout is a
-# cancellation.
+# cancellation. A file or an assembly that didn't load is an I/O type too, but refuses (Test-VLiteS8CampaignSeamLoadFailure).
 $script:VLiteS8CampaignSeamNoAnswerTypes = @('System.Net.Http.HttpRequestException', 'System.IO.IOException', 'System.OperationCanceledException')
 # The transport's answers that came but can't be read: a malformed answer (Invoke-VLiteS8Arm) or an undecodable one
 # (Read-VLiteS8ArmRaw, ConvertTo-VLiteS8ArmRawReply, the live sender's decode). Each is thrown only after a send.
@@ -79,11 +80,22 @@ function Test-VLiteS8CampaignSeamField($Request, [string]$Name) {
     return $false
 }
 
+function Test-VLiteS8CampaignSeamLoadFailure($ErrorRecord) {
+    # F1's tightening (the coordinator's ruling): a file or an assembly that didn't load (FileNotFoundException,
+    # FileLoadException or a type derived from one, thrown as itself or as a .NET call's inner error) failed before
+    # anything was sent, whatever its text. Both derive from IOException, but neither is no answer: the seam refuses.
+    $inner = $ErrorRecord.Exception
+    while ($inner -is [Management.Automation.MethodInvocationException] -and $null -ne $inner.InnerException) { $inner = $inner.InnerException }
+    return ($inner -is [IO.FileNotFoundException] -or $inner -is [IO.FileLoadException])
+}
+
 function Test-VLiteS8CampaignSeamNoAnswer($ErrorRecord) {
     # F1 (the coordinator's ruling), fail closed: only a genuine no-answer failure is no answer. That is the transport's
     # own signal (a body past its deadline, Test-VLiteS8ArmNoResponse), a malformed or undecodable answer, or an exchange
     # that failed with an HTTP, I/O or cancellation error, thrown as itself or as a .NET call's inner error. Anything
-    # else (the go, a sender's gate, its token, a transport's refusal, any other error) is not: the seam refuses.
+    # else (the go, a sender's gate, its token, a transport's refusal, a file or an assembly that didn't load, any other
+    # error) is not: the seam refuses. A load failure is decided first, so no text makes it no answer.
+    if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false }
     if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }
     $exception = $ErrorRecord.Exception
     if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamMalformed, [string]$exception.Message) -ge 0) { return $true }
