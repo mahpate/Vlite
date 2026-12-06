@@ -185,6 +185,23 @@ function Test-ProbeBinding {
         Refuses { & $t (New-ProbeCreationRequest "$root/providers/Microsoft.App/containerApps/other") } '\As8_probe_refused: not exact owned\z'
         Assert ($sender.Sent.Count -eq $before) "ProbeCreation sent $($sender.Sent.Count - $before) requests"
     }
+    $cases['F3 (the review of 429b05ff): an entry named Count or Keys never stands in for a probe request''s own fields'] = {
+        $sender = New-ProbeSender (New-VLiteS8FakeArm)
+        $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
+        $null = & $t @{ action = 'CreateExact'; id = $ids.apps.w0; body = (New-ProbeCreation $ids.apps.w0 'create-app-w0') }
+        $before = $sender.Sent.Count
+        # A dictionary's Count and Keys read its own entries of those names, so each request lists its real fields there
+        # and carries one more.
+        $put = New-ProbePut $ids.apps.w0 'create-app-w0'
+        $fields = @($put.Keys)
+        $put['bodyBytes'] = $utf8.GetBytes('{}'); $put['Count'] = $fields.Count; $put['Keys'] = $fields
+        Refuses { & $t $put } '\As8_probe_refused: request fields\z'
+        $creation = New-ProbeCreationRequest $ids.apps.w0
+        $fields = @($creation.Keys)
+        $creation['method'] = 'GET'; $creation['Count'] = $fields.Count; $creation['Keys'] = $fields
+        Refuses { & $t $creation } '\As8_probe_refused: request fields\z'
+        Assert ($sender.Sent.Count -eq $before) "a request with Count and Keys entries reached the sender: $($sender.Sent.Count - $before) requests"
+    }
     $cases['Residual: a 2xx naming an operation is waited out with GETs only; one that can''t be, or a 202 naming none, is unknown'] = {
         $sender = New-ProbeSender (New-VLiteS8FakeArm)
         $t = New-VLiteS8ArmTransport -Send $sender.Send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
@@ -506,7 +523,7 @@ try {
         foreach ($file in @($transportPath, $fakePath, $PSCommandPath)) { $hashes[$file] = (Get-FileHash $file).Hash }
         $table = @'
 P00 @@ transport @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only probe control
-P01 @@ transport @@ $Request.Count -ne $allowed.Count @@ $false
+P01 @@ transport @@ $keys.Count -ne $allowed.Count @@ $false
 P02 @@ transport @@ -not $allowed.Contains($key) @@ $false
 P03 @@ transport @@ -not [string]::Equals($Request.method, $Method, [StringComparison]::Ordinal) @@ $false
 P04 @@ transport @@ [string]::Equals($Request.subscriptionId, $script:VLiteS8Subscription, [StringComparison]::Ordinal) @@ $true
@@ -526,6 +543,7 @@ P21 @@ transport @@ bytes = $bytes; headers = $headers; errorCode @@ bytes = [Te
 P22 @@ transport @@ $errorCode = $document[0].error.code @@ $errorCode = ''
 P23 @@ transport @@ $reply = ConvertTo-VLiteS8ArmRawReply $response @@ $null = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body $headers; $reply = ConvertTo-VLiteS8ArmRawReply $response
 P24 @@ transport @@ $reply = ConvertTo-VLiteS8ArmRawReply $response @@ $null = Complete-VLiteS8ArmResponse $State $response $Request; $reply = ConvertTo-VLiteS8ArmRawReply $response
+P25 @@ transport @@ $keys = @($Request.PSBase.Keys) @@ $keys = @($Request.Keys)
 B01 @@ transport @@ $readback = Wait-VLiteS8ArmState $State $Id 'Present' @@ $readback = Wait-VLiteS8ArmState $State $Id 'Present'; return $readback
 B02 @@ transport @@ if ([string]::Equals($outcome, 'Succeeded', [StringComparison]::Ordinal) -and @@ if ($true -and
 B03 @@ transport @@ $null = $State.Created.Remove($Id) @@ $null = $Id

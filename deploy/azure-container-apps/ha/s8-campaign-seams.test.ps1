@@ -2,10 +2,13 @@
 # DD-009 S8 campaign seams (s8-campaign-seams.ps1, dd009-s8-campaign-seams.md), offline. First the transport's batch-73
 # actions (-RunFaultIds, RevisionAction, ReadReplicas, RunFaultTargets and Invoke-VLiteS8Arm's revision POST), then the
 # six seams over a real Run transport on a fake ARM, a fake log channel and a fake retention, and S2's S8-01 repetition
-# end to end through them. -Mutants runs every mutant in memory, against both sources: no mutant touches the checkout
-# or needs a second process. -MutantIds runs only the named ones.
-param([switch]$Mutants, [string[]]$MutantIds = @())
+# end to end through them; then the review of 429b05ff (F1 fail closed, F2, F3) and option A's step-refusal reads.
+# -Mutants runs every mutant in memory, against both sources: no mutant touches the checkout or needs a second process.
+# -MutantIds runs only the named ones. -Sections runs only the named section functions, each to its end, and names every
+# one that fails (a red run).
+param([switch]$Mutants, [string[]]$MutantIds = @(), [string[]]$Sections = @())
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-campaign.ps1')
 . (Join-Path $PSScriptRoot 's8-campaign-seams.ps1')
@@ -46,7 +49,8 @@ $reader = "$($script:VLiteS8Root)/providers/Microsoft.App/containerApps/vha-s8-$
 $originalApp = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/containerApps' })[0].id
 $image = "$($ids.loginServer)/vlite-s8@sha256:$('ab' * 32)"
 $workspace = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
-$plan = [ordered]@{ runId = $runId; logWorkspaceCustomerId = $workspace; image = [ordered]@{ reference = $image } }
+$plan = [ordered]@{ runId = $runId; logWorkspaceCustomerId = $workspace; image = [ordered]@{ reference = $image }; resources = (Get-VLiteS8PlanResources $runId)
+    limits = [ordered]@{ activeSeconds = 28800 } }
 $identity = [ordered]@{ installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; lineage = '0123456789abcdef' }
 $markers = $script:VLiteS8CampaignMarkers
 $lineClaimed = '{"code":"writer_authority_claimed","error":"writer_authority_claimed: explicit failover is required before another writer starts","status":409}'
@@ -55,16 +59,27 @@ $consoleColumns = @(@('TimeGenerated', 'datetime'), @('ContainerAppName', 'strin
     @('Log', 'string'), @('_ResourceId', 'string'))
 $postRefusal = 'unsupported ARM method: a POST only starts a job or takes a Run fault app''s revision action'
 $notBefore = [DateTimeOffset]::new(2026, 12, 5, 10, 0, 0, [TimeSpan]::Zero)
+# Option A: the plan's six xfer and stage request jobs, in plan order, an execution of the first, S2's refusal query for
+# it, the log channel's execution projection and a refusal line (tenant-deployment's compact stderr line).
+$refusalJobs = @(foreach ($step in @('xfer', 'stage')) { foreach ($n in 0..2) { "vha-s8-$runId-drv-$step-$n" } })
+$xfer0 = $refusalJobs[0]
+$execution = "$xfer0-k3m9q"
+$refusalQuery = Get-VLiteS8CampaignStepRefusalQuery $xfer0 $execution
+$refusalColumns = @(@('TimeGenerated', 'datetime'), @('JobName', 'string'), @('ContainerGroupName', 'string'), @('Log', 'string'), @('_ResourceId', 'string'),
+    @('IngestedTime', 'datetime'))
+$lineRefused = '{"error":"transfer_request_stale: the request names another generation"}'
 
 # A fake ARM behind the real transport: each request is recorded, then answered by its "<method> <path>" (an answer, or
-# a scriptblock that returns one), else 404; Throw makes every request lose its answer.
+# a scriptblock that returns one), else 404. Refuse (a message, or a scriptblock that throws) fails every request before
+# it is recorded, as a layer that refuses before sending does; Throw fails it after, as a lost answer does.
 function New-World {
-    $world = @{ Requests = [Collections.Generic.List[object]]::new(); Throw = ''
+    $world = @{ Requests = [Collections.Generic.List[object]]::new(); Throw = ''; Refuse = ''
         Answers = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) }
     $world.Send = {
         param([string]$Method, [string]$Path, [string]$Body, $Headers)
+        if ($world.Refuse -is [scriptblock]) { $null = & $world.Refuse } elseif ([string]$world.Refuse -ne '') { throw $world.Refuse }
         $world.Requests.Add([ordered]@{ method = $Method; path = $Path; body = $Body; headers = $Headers })
-        if ($world.Throw.Length -gt 0) { throw $world.Throw }
+        if ($world.Throw -is [scriptblock]) { $null = & $world.Throw } elseif ([string]$world.Throw -ne '') { throw $world.Throw }
         $answer = $null
         if ($world.Answers.TryGetValue("$Method $Path", [ref]$answer)) {
             if ($answer -is [scriptblock]) { return (& $answer) }
@@ -81,7 +96,8 @@ function New-RunTransport($World, [string[]]$Faults = @($w0, $gw)) {
 }
 function New-PlainTransport($World) { return (New-VLiteS8ArmTransport -Send $World.Send -OwnedIds $owned -RunTokens @($runId)) }
 # A fake log channel: its Send records each URL and answers the next queued answer, else Default; a string answer
-# throws it. Its clock is Now, and its sleep moves Now on.
+# throws it, and a scriptblock answer is run (it throws, or returns the answer). Its clock is Now, and its sleep moves
+# Now on.
 function New-Channel {
     $state = @{ Now = [DateTime]::new(2026, 12, 5, 10, 0, 30, [DateTimeKind]::Utc); Urls = [Collections.Generic.List[string]]::new()
         Sleeps = [Collections.Generic.List[object]]::new(); Queue = [Collections.Generic.Queue[object]]::new(); Default = $null }
@@ -90,6 +106,7 @@ function New-Channel {
         $state.Urls.Add($Url)
         $answer = $state.Default
         if ($state.Queue.Count -gt 0) { $answer = $state.Queue.Dequeue() }
+        if ($answer -is [scriptblock]) { return (& $answer) }
         if ($answer -is [string]) { throw $answer }
         return $answer
     }.GetNewClosure()
@@ -105,6 +122,9 @@ function New-ConsoleAnswer([object[]]$Rows, [object[]]$Columns = $consoleColumns
 }
 function New-ConsoleRow([string]$Time, [string]$Log, [string]$Replica = $w0Rep2, [string]$Revision = $w0Rev, [string]$App = $w0Name) {
     return ,@($Time, $App, $Revision, $Replica, $Log, $script:VLiteS8EnvironmentId)
+}
+function New-RefusalRow([string]$Time, [string]$Log, [string]$Job = $xfer0, [string]$Replica = "$execution-x7z2p") {
+    return ,@($Time, $Job, $Replica, $Log, $script:VLiteS8EnvironmentId, $Time)
 }
 function New-RevisionsBody([object[]]$Revisions, [string]$Extra = '') {
     $items = @(foreach ($revision in $Revisions) {
@@ -135,7 +155,9 @@ function New-Seams($Transport, $Channel, $Retention) {
     return (New-VLiteS8CampaignSeams -Transport $Transport -LogChannel $Channel.Channel -Plan $plan -Retention $Retention)
 }
 function Get-Ref([byte[]]$Bytes, [string]$Media) { return "$Media $(Get-VLiteS8Sha256 $Bytes) $($Bytes.Length)" }
-function Get-RequestRef([string]$Method, [string]$Path) { return (Get-Ref (Get-VLiteS8C4CanonicalBytes ([ordered]@{ method = $Method; path = $Path })) 'application/json') }
+# F1: an ARM exchange's write-ahead record is its intent, {intent: {method, path}}, never a claim that it was sent.
+function Get-IntentBytes([string]$Method, [string]$Path) { return ,(Get-VLiteS8C4CanonicalBytes ([ordered]@{ intent = [ordered]@{ method = $Method; path = $Path } })) }
+function Get-RequestRef([string]$Method, [string]$Path) { return (Get-Ref (Get-IntentBytes $Method $Path) 'application/json') }
 function Get-Evidence($Result) { return (@($Result.evidence | ForEach-Object { "$($_.media_type) $($_.raw_sha256) $($_.byte_length)" }) -join '|') }
 function Get-Published([int]$Skip = 0) { return (@($script:Published | Select-Object -Skip $Skip | ForEach-Object { "$($_.name) $($_.media)" }) -join '|') }
 function Get-ObjectName([byte[]]$Bytes) { return "objects/$(Get-VLiteS8Sha256 $Bytes)" }
@@ -295,6 +317,15 @@ function Test-SeamsBuild {
     $otherWorkspace = New-Channel
     $otherWorkspace.Channel.WorkspaceCustomerId = '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0'
     $foreignRun = New-VLiteS8ArmTransport -Send $world.Send -OwnedIds $foreignOwned -RunTokens @('ffffffffffff') -RunFaultIds @($foreignIds.apps['w0'], $foreignIds.apps['gw'])
+    # A plan that differs from the valid one in one field only, so each refusal is that field's: its request jobs and
+    # its window stay readable.
+    $planWith = {
+        param([string]$Name, $Value, [switch]$Remove)
+        $copy = [ordered]@{}
+        foreach ($key in @($plan.Keys)) { $copy[$key] = $plan[$key] }
+        if ($Remove) { $copy.Remove($Name) } else { $copy[$Name] = $Value }
+        return $copy
+    }
     foreach ($case in @(
             @('transport', 'a transport not built for Run', { New-VLiteS8CampaignSeams -Transport (New-PlainTransport $world) -LogChannel $channel.Channel -Plan $plan -Retention $retention }),
             @('transport', 'a transport that faults w0 only', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world @($w0)) -LogChannel $channel.Channel -Plan $plan -Retention $retention }),
@@ -309,23 +340,32 @@ function Test-SeamsBuild {
             @('retention', 'no retention', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan $plan -Retention $null }),
             @('retention', 'a retention without a publisher', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan $plan -Retention @{ Publish = 'x' } }),
             @('plan', 'no plan', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan $null -Retention $retention }),
-            @('plan', 'a malformed run ID', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan @{ runId = 'not-a-run'; logWorkspaceCustomerId = $workspace } -Retention $retention }),
-            @('plan', 'a run ID array', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan @{ runId = @($runId); logWorkspaceCustomerId = $workspace } -Retention $retention }),
-            @('plan', 'no workspace', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan @{ runId = $runId } -Retention $retention }),
-            @('plan', 'a workspace in capitals', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan @{ runId = $runId; logWorkspaceCustomerId = $workspace.ToUpperInvariant() } -Retention $retention }))) {
+            @('plan', 'a malformed run ID', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan (& $planWith 'runId' 'not-a-run') -Retention $retention }),
+            @('plan', 'a run ID array', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan (& $planWith 'runId' @($runId)) -Retention $retention }),
+            @('plan', 'no workspace', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan (& $planWith 'logWorkspaceCustomerId' -Remove) -Retention $retention }),
+            @('plan', 'a workspace array', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan (& $planWith 'logWorkspaceCustomerId' @($workspace)) -Retention $retention }),
+            @('plan', 'a workspace in capitals', { New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel $channel.Channel -Plan (& $planWith 'logWorkspaceCustomerId' $workspace.ToUpperInvariant()) -Retention $retention }))) {
         Same (Get-Failure $case[2]) "s8_campaign_seam_refused: $($case[0])" "the seams with $($case[1])"
     }
     Same "$($world.Requests.Count) $($script:Published.Count)" '0 0' 'a refused construction sends and retains nothing'
 
-    # The console reads' plan-form URLs: one pure function of the plan, the fixed (app, markers) pairs in order, each
-    # Get-VLiteS8LogUrl's URL with its timespan the placeholder.
+    # The console reads' plan-form URLs: one pure function of the plan, w0's fixed (app, markers) pairs in order, then the
+    # step-refusal read of each of the plan's xfer and stage request jobs (option A), in plan order; each
+    # Get-VLiteS8LogUrl's URL with its timespan, and an execution's name, the placeholders. They are S2's listing's.
     $urls = Get-VLiteS8CampaignConsoleQueryUrls $plan
     Assert ($urls -is [string[]]) 'the console URLs are a string array'
     $expected = @(foreach ($pair in @(@($markers.refusal, $markers.witness), @(, $markers.witness), @(, $markers.admission))) {
         $full = Get-VLiteS8LogUrl $workspace (Get-VLiteS8CampaignConsoleQuery $w0Name $pair) 'T'
         $full.Substring(0, $full.LastIndexOf('&timespan=', [StringComparison]::Ordinal)) + '&timespan=<timespan>'
+    }) + @(foreach ($job in $refusalJobs) {
+        $full = Get-VLiteS8LogUrl $workspace (Get-VLiteS8CampaignStepRefusalQuery $job "$job-zzz") 'T'
+        $full.Substring(0, $full.LastIndexOf('&timespan=', [StringComparison]::Ordinal)).Replace("$job-zzz-", '<execution>-') + '&timespan=<timespan>'
     })
-    Same ($urls -join "`n") ($expected -join "`n") 'w0''s three console reads, in order'
+    Same ($urls -join "`n") ($expected -join "`n") 'w0''s three console reads, then the six step-refusal reads, in order'
+    $listing = Get-VLiteS8CampaignQueryUrls $plan
+    $s2 = @($listing['w0-console'], $listing['w0-witness'], $listing['w0-admission']) + @(foreach ($job in $refusalJobs) { $listing["$job-refusal"] })
+    Same ($urls -join "`n") ($s2 -join "`n") 'S2''s listing''s three w0 reads and six refusal reads'
+    Same (@(@($listing.Keys) | Where-Object { $_.EndsWith('-refusal', [StringComparison]::Ordinal) }) -join ',') (@($refusalJobs | ForEach-Object { "$_-refusal" }) -join ',') 'S2 lists exactly these six, in this order'
     Same ((Get-VLiteS8CampaignConsoleQueryUrls $plan) -join "`n") ($urls -join "`n") 'the same plan gives the same URLs'
     Same (Get-Failure { Get-VLiteS8CampaignConsoleQueryUrls @{ runId = 'x'; logWorkspaceCustomerId = $workspace } }) 's8_campaign_seam_refused: plan' 'a malformed plan'
 }
@@ -348,9 +388,9 @@ function Test-SeamsArm {
     Assert ($read.status -is [int] -and $read.bytes -is [byte[]]) 'its status is an int and its bytes a byte[]'
     Same "$($read.status) $(Get-Text $read.bytes)" "200 $w0List" 'w0''s revisions list, exactly'
     Same (Get-Sent $world) "GET $w0/revisions?api-version=$api" 'one GET of w0''s revisions list'
-    $request = Get-VLiteS8C4CanonicalBytes ([ordered]@{ method = 'GET'; path = "$w0/revisions?api-version=$api" })
-    Same (Get-Evidence $read) "$(Get-Ref $request 'application/json')|$(Get-Ref (Get-Utf8 $w0List) 'application/json')" 'its request, then its response''s exact bytes'
-    Same (Get-Published) "$(Get-ObjectName $request) application/json|$(Get-ObjectName (Get-Utf8 $w0List)) application/json" 'both retained, the request first'
+    $request = Get-IntentBytes 'GET' "$w0/revisions?api-version=$api"
+    Same (Get-Evidence $read) "$(Get-Ref $request 'application/json')|$(Get-Ref (Get-Utf8 $w0List) 'application/json')" 'its intent, then its response''s exact bytes'
+    Same (Get-Published) "$(Get-ObjectName $request) application/json|$(Get-ObjectName (Get-Utf8 $w0List)) application/json" 'both retained, the intent first'
     $revision = Get-VLiteS8CampaignRevision $read $w0Name $image
     Same "$($revision.name)|$($revision.violation)" "$w0Rev|" 'S2''s reader takes it'
     $read = & $seams.ArmGet @{ kind = 'app'; role = 'w0' }
@@ -362,7 +402,12 @@ function Test-SeamsArm {
     Same (@($world.Requests | Where-Object { $_.method -cne 'GET' }).Count) 0 'reads send GETs only'
     $sent = $world.Requests.Count
     $kept = $script:Published.Count
+    # A collection that is not a dictionary, whose own Keys are exactly the fields: only the dictionary check refuses it.
+    $notDictionary = [Collections.Specialized.NameValueCollection]::new()
+    $notDictionary.Add('kind', 'revisions')
+    $notDictionary.Add('role', 'w0')
     foreach ($case in @(
+            @('request', $notDictionary),
             @('kind', @{ kind = 'Revisions'; role = 'w0' }), @('kind', @{ kind = 'replicas'; role = 'w0' }), @('kind', @{ kind = @('revisions'); role = 'w0' }),
             @('kind', @{ kind = $null; role = 'w0' }), @('role', @{ kind = 'revisions'; role = 'W0' }), @('role', @{ kind = 'revisions'; role = 'drv' }),
             @('role', @{ kind = 'revisions'; role = @('w0') }), @('role', @{ kind = 'revisions'; role = $null }), @('role', @{ kind = 'revisions'; role = 'w0 ' }),
@@ -444,7 +489,7 @@ function Test-SeamsReplicas {
     Same (Get-Evidence $read) "$(Get-RequestRef 'GET' $path)|$(Get-Ref (Get-Utf8 $replicas) 'application/json')" 'its request, then its response'
     Same ($script:Published.Count - $kept) 2 'both retained'
     $parsed = Get-VLiteS8CampaignReplicas $read $w0Rev
-    Same (@($parsed | ForEach-Object { Get-VLiteS8CampaignReplicaKey $_ }) -join ';') "$w0Rep1|c1;$w0Rep2|c2" 'S2''s reader takes it'
+    Same (@($parsed | ForEach-Object { "$($_.name)|$(@($_.containers | ForEach-Object { "$($_.containerId):$($_.ready)" }) -join '+')" }) -join ';') "$w0Rep1|c1:False;$w0Rep2|c2:True" 'S2''s reader takes it'
     # Each role's own list: gw's revision is never w0's, and gw's needs gw's list.
     Same (Get-Failure { & $seams.ReadReplicas @{ role = 'gw'; revision = $gwRev } }) $revisionRefusal 'gw''s replicas before gw''s list'
     Same (Get-Failure { & $seams.ReadReplicas @{ role = 'w0'; revision = $gwRev } }) $revisionRefusal 'gw''s revision under w0'
@@ -481,10 +526,10 @@ function Test-SeamsReplicas {
     }
     Same $world.Requests.Count $sent 'no unnamed revision was read'
 
-    # Any other answer to the list names none: a lost answer, a 500 with a list body, a body that is not JSON, a body
-    # with no value, or a list that names a further page.
+    # Any other answer to the list names none: a lost answer (an allowlisted I/O failure, F1), a 500 with a list body, a
+    # body that is not JSON, a body with no value, or a list that names a further page.
     foreach ($case in @(
-            @('a lost list', { $world.Throw = 'the connection dropped' }),
+            @('a lost list', { $world.Throw = { throw [IO.IOException]::new('fixture: the connection dropped') } }),
             @('a 500 with a list body', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 500 $w0List) }),
             @('a body that is not JSON', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 'not json') }),
             @('a body with no value', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 '{"values":[]}') }),
@@ -775,9 +820,9 @@ function Test-SeamsConsole {
         Same $channel.Urls.Count 0 'it sent nothing'
         $channel.Queue.Enqueue((New-ConsoleAnswer @()))
         Same (@((& $seams.ReadConsole @{ app = $gwName; query = $gwQuery; notBeforeUtc = $notBefore }).rows).Count) 0 'gw''s read under gw'
-        Same ((Get-VLiteS8CampaignConsoleQueryUrls $plan).Count) 4 'four URLs'
+        Same ((Get-VLiteS8CampaignConsoleQueryUrls $plan).Count) 10 'four w0-side URLs, then the six step-refusal reads'
     } finally { $script:VLiteS8CampaignConsoleReads = $fixedReads }
-    Same ((Get-VLiteS8CampaignConsoleQueryUrls $plan).Count) 3 'the fixed list is restored'
+    Same ((Get-VLiteS8CampaignConsoleQueryUrls $plan).Count) 9 'the fixed list is restored'
 }
 
 function Test-SeamsClock {
@@ -824,22 +869,427 @@ function Test-SeamsCampaign {
         $expected = @(foreach ($verb in $script:VLiteS8PlatformFaults[$fault]) { "POST $w0/revisions/$w0Rev/$($verb)?api-version=$api" })
         foreach ($post in $expected) { $world.Answers[$post] = (New-Answer 202 '') }
         $channel = New-Channel
-        $channel.Default = New-ConsoleAnswer @(, (New-ConsoleRow '2026-12-05T10:00:20Z' $lineClaimed $w0Rep2))
+        # A line arrives at its TimeGenerated (S2's own fixture's rule): the restarted writer's refusal, 20 seconds after
+        # the fault, more than U after it, from a replica the read before the fault didn't list.
+        $lineAt = [DateTime]::new(2026, 12, 5, 10, 0, 50, [DateTimeKind]::Utc)
+        $withLine = New-ConsoleAnswer @(, (New-ConsoleRow '2026-12-05T10:00:50Z' $lineClaimed $w0Rep2))
+        $noLine = New-ConsoleAnswer @()
+        $channel.Default = { if ($channel.Now -ge $lineAt) { return $withLine }; return $noLine }.GetNewClosure()
         $seams = New-Seams (New-RunTransport $world) $channel (New-Retention)
-        $context = [ordered]@{ plan = $plan; identity = $identity; notBeforeUtc = '2026-12-05T09:00:00Z'; suffixState = 'suffix evidence pending' }
+        $context = [ordered]@{ plan = $plan; identity = $identity; notBeforeUtc = '2026-12-05T09:00:00Z'; suffixState = 'suffix evidence pending'; servingAttempt = $null }
         $repetition = Invoke-VLiteS8CampaignFault $context $seams $fault
         Same "$($repetition.status): $($repetition.reason)" 'PENDING: the restarted writer refused writer_authority_claimed; the bootstrap stays Pending (33(b), 33(d))' "$fault ends Pending through the seams"
         Same (@($world.Requests | Where-Object { $_.method -ceq 'POST' } | ForEach-Object { "$($_.method) $($_.path)" }) -join '|') ($expected -join '|') "$fault POSTs exactly its revision actions"
         Same ($repetition.responses -join ',') (@($expected | ForEach-Object { '202' }) -join ',') "$fault records each status"
         Same "$($repetition.revision) $($repetition.refusal.code) $($repetition.refusal.replica)" "$w0Rev writer_authority_claimed $w0Rep2" "$fault's refusal"
         Same "$($repetition.gw.revision) $(@($repetition.gw.replicas | ForEach-Object { $_.name }) -join ',')" "$gwRev $gwRep1" "$fault records gw"
-        Same (@($repetition.evidence).Count) 2 "$fault keeps the console read's query and response"
+        Same "$(@($repetition.evidence).Count) $($channel.Urls.Count) $($channel.Sleeps -join ',')" '4 2 10,10,10' "$fault keeps both console reads' queries and responses, 30 seconds apart"
         $reads = @($world.Requests | Where-Object { $_.method -ceq 'GET' } | ForEach-Object { $_.path })
         Same (@($reads | Where-Object { $_ -cnotmatch '/revisions(?:/[^/?]+/replicas)?\?api-version=' }).Count) 0 "$fault reads only revisions and replicas lists"
         $template = (Get-VLiteS8CampaignConsoleQueryUrls $plan)[0].Replace($script:VLiteS8TimespanPlaceholder, '')
         Same (@($channel.Urls | Where-Object { -not $_.StartsWith($template, [StringComparison]::Ordinal) }).Count) 0 "$fault's console reads are the plan's first URL"
         Assert ($channel.Urls.Count -ge 1) "$fault read the console"
     }
+}
+
+# The review of 429b05ff's F1: the failures below a seam, each a scriptblock that throws as that layer does, with the
+# live senders' own texts (New-VLiteS8ArmSender, New-VLiteS8LogSender, New-VLiteS8LiveGoCheck, Invoke-VLiteS8Arm). A
+# refusal kind is a layer that refuses, or fails, before anything is sent; a no-answer kind is an exchange whose answer
+# was lost or can't be read.
+$refusalKinds = @(
+    @('the go', { throw 's8_go_refused: live: the executing checkout''s HEAD is not the candidate' }),
+    @('a read-and-delete sender''s gate', { throw 's8_arm_refused: a read-and-delete sender sends no POST' }),
+    @('Invoke-VLiteS8Arm''s POST gate', { throw 'unsupported ARM method: a POST only starts a job or takes a Run fault app''s revision action' }),
+    @('the ARM token', { throw 'no ARM token for the S8 subscription' }),
+    @('the log channel''s URL gate', { throw 's8_log_refused: url' }),
+    @('an oversized answer', { throw 'oversized ARM response' }),
+    @('another error', { throw [InvalidOperationException]::new('fixture: an unexpected failure') }),
+    @('a .NET call that refuses its URI', { $null = [Uri]::new('http://') }),
+    @('an HTTP failure inside an AggregateException, which is not unwrapped', { throw [AggregateException]::new([Net.Http.HttpRequestException]::new('fixture: no route')) }),
+    @('a message that names a no-answer type', { throw 'System.IO.IOException: fixture' }),
+    @('the deadline''s text in another case', { throw 'Response body not read before its deadline' }),
+    @('a malformed answer''s text in another case', { throw 'Malformed ARM response' }))
+$noAnswerKinds = @(
+    @('a body past its deadline', { throw 'response body not read before its deadline' }),
+    @('an HTTP failure', { throw [Net.Http.HttpRequestException]::new('fixture: no route') }),
+    @('an HTTP failure from a .NET call', { $null = [Threading.Tasks.Task]::FromException([Net.Http.HttpRequestException]::new('fixture: no route')).GetAwaiter().GetResult() }),
+    @('an I/O failure from a .NET call', { $null = [Threading.Tasks.Task]::FromException([IO.IOException]::new('fixture: reset')).GetAwaiter().GetResult() }),
+    @('a stream that ended early, a kind of I/O failure', { throw [IO.EndOfStreamException]::new('fixture: ended') }),
+    @('a timeout', { $source = [Threading.CancellationTokenSource]::new(); $source.Cancel(); $null = [Threading.Tasks.Task]::Delay(60000, $source.Token).GetAwaiter().GetResult() }),
+    @('a cancellation', { throw [OperationCanceledException]::new('fixture: cancelled') }),
+    @('a malformed answer', { throw 'malformed ARM response' }),
+    @('an undecodable answer', { throw 'ARM response is not valid UTF-8' }))
+function New-RefusalRequest([string]$Job, [string]$Exec, $Query = $null, $When = $notBefore) {
+    # A step-refusal read as S2's driver sends it: S2's query for the job and execution, unless one is given.
+    if ($null -eq $Query) { $Query = Get-VLiteS8CampaignStepRefusalQuery $Job $Exec }
+    return @{ job = $Job; execution = $Exec; query = $Query; notBeforeUtc = $When }
+}
+
+function Test-SeamsReviewFixes {
+    # 15. The review of 429b05ff. F1 (MEDIUM, the coordinator's ruling): fail closed. A failure below a seam is no
+    # answer only when its answer was lost or can't be read (Test-VLiteS8CampaignSeamNoAnswer); any other refuses as
+    # one fixed refusal, and a refusal sends nothing and keeps only the intent retained before it. F2: a row must be an
+    # array, and every ARM seam retains its intent before it sends. F3: a request's fields are its dictionary's own keys.
+    # Each case runs even after another fails, so a red run names every failing one.
+    $failures = [Collections.Generic.List[string]]::new()
+    $cases = [ordered]@{}
+    $listPath = "$w0/revisions?api-version=$api"
+    $appPath = "$($w0)?api-version=$api"
+    $replicasPath = "$w0/revisions/$w0Rev/replicas?api-version=$api"
+    $restart = "$w0/revisions/$w0Rev/restart?api-version=$api"
+    $w0Pair = @($markers.refusal, $markers.witness)
+    # Each ARM seam's call: its method and path, and whether it needs w0's revisions list read first.
+    $calls = @(
+        @('ArmGet''s revisions read', 'GET', $listPath, { param($s) & $s.ArmGet @{ kind = 'revisions'; role = 'w0' } }, $false),
+        @('ArmGet''s app read', 'GET', $appPath, { param($s) & $s.ArmGet @{ kind = 'app'; role = 'w0' } }, $false),
+        @('ReadReplicas', 'GET', $replicasPath, { param($s) & $s.ReadReplicas @{ role = 'w0'; revision = $w0Rev } }, $true),
+        @('Fault', 'POST', $restart, { param($s) & $s.Fault @{ method = 'POST'; path = $restart } }, $true))
+    # A fake ARM that answers all four, fresh seams over it and a fresh retention, and what that retention kept.
+    $newArm = {
+        param([bool]$List)
+        $world = New-World
+        $world.Answers["GET $listPath"] = (New-Answer 200 (New-RevisionsBody @(, @($w0Rev, 'true', $image))))
+        $world.Answers["GET $appPath"] = (New-Answer 200 ('{"id":"' + $w0 + '","name":"' + $w0Name + '","properties":{}}'))
+        $world.Answers["GET $replicasPath"] = (New-Answer 200 '{"value":[]}')
+        $world.Answers["POST $restart"] = (New-Answer 202 '')
+        $channel = New-Channel
+        $seams = New-Seams (New-RunTransport $world) $channel (New-Retention)
+        if ($List) { $null = & $seams.ArmGet @{ kind = 'revisions'; role = 'w0' } }
+        return @{ World = $world; Channel = $channel; Seams = $seams; Kept = $script:Published.Count }
+    }
+    $cases['F1: a refusal below an ARM seam throws arm sender, sends nothing, and keeps its intent alone'] = {
+        foreach ($call in $calls) {
+            foreach ($kind in $refusalKinds) {
+                $arm = & $newArm $call[4]
+                $sent = $arm.World.Requests.Count
+                $arm.World.Refuse = $kind[1]
+                Same (Get-Failure { & $call[3] $arm.Seams }) 's8_campaign_seam_refused: arm sender' "$($call[0]) when $($kind[0])"
+                Same "$($arm.World.Requests.Count - $sent) $(Get-Published $arm.Kept)" "0 $(Get-ObjectName (Get-IntentBytes $call[1] $call[2])) application/json" "$($call[0]) when $($kind[0]): nothing sent, its intent alone kept"
+            }
+        }
+    }
+    $cases['F1: a lost or unreadable answer to an ARM seam is no status, after one request, with its intent''s evidence'] = {
+        foreach ($call in $calls) {
+            foreach ($kind in $noAnswerKinds) {
+                $arm = & $newArm $call[4]
+                $sent = $arm.World.Requests.Count
+                $arm.World.Throw = $kind[1]
+                $read = & $call[3] $arm.Seams
+                Same "$(Get-Keys $read) $(Get-Evidence $read) $($arm.World.Requests.Count - $sent)" "evidence $(Get-RequestRef $call[1] $call[2]) 1" "$($call[0]) when $($kind[0])"
+            }
+        }
+    }
+    $cases['F1: the real transport''s malformed and undecodable answers are no answer'] = {
+        foreach ($call in $calls) {
+            foreach ($answer in @(@('malformed', { 'not an answer' }), @('undecodable', (New-Answer 200 ('{"value":[]}' + [string][char]0xD800))))) {
+                $arm = & $newArm $call[4]
+                $arm.World.Answers["$($call[1]) $($call[2])"] = $answer[1]
+                $sent = $arm.World.Requests.Count
+                $read = & $call[3] $arm.Seams
+                Same "$(Get-Keys $read) $(Get-Evidence $read) $($arm.World.Requests.Count - $sent)" "evidence $(Get-RequestRef $call[1] $call[2]) 1" "$($call[0]) with a $($answer[0]) answer"
+            }
+        }
+    }
+    $cases['F1: a fault refused before sending keeps an intent that never says it was sent'] = {
+        $arm = & $newArm $true
+        $arm.World.Refuse = { throw 's8_go_refused: live: no candidate' }
+        Same (Get-Failure { & $arm.Seams.Fault @{ method = 'POST'; path = $restart } }) 's8_campaign_seam_refused: arm sender' 'a fault the go refuses'
+        Same (@($arm.World.Requests | Where-Object { $_.method -ceq 'POST' }).Count) 0 'no POST was sent'
+        Same "$($script:Published.Count - $arm.Kept) $(Get-Text $script:Published[$arm.Kept].bytes)" ('1 {"intent":{"method":"POST","path":' + (ConvertTo-JsonText $restart) + '}}') 'its one record is the intent alone'
+    }
+    $cases['F1: ReadConsole refuses each refusal kind at once and tries each no-answer kind again, in both forms'] = {
+        $forms = @(
+            @('a w0 read', @{ app = $w0Name; query = (Get-VLiteS8CampaignConsoleQuery $w0Name $w0Pair); notBeforeUtc = $notBefore }, (New-ConsoleAnswer @())),
+            @('a step-refusal read', (New-RefusalRequest $xfer0 $execution), (New-ConsoleAnswer @() $refusalColumns)))
+        foreach ($form in $forms) {
+            $channel = New-Channel
+            $seams = New-Seams (New-RunTransport (New-World)) $channel (New-Retention)
+            foreach ($kind in $refusalKinds) {
+                $channel.Urls.Clear(); $channel.Sleeps.Clear(); $channel.Queue.Clear()
+                $channel.Queue.Enqueue($kind[1]); $channel.Queue.Enqueue($form[2])
+                Same (Get-Failure { & $seams.ReadConsole $form[1] }) 's8_campaign_seam_refused: console sender' "$($form[0]) when $($kind[0])"
+                Same "$($channel.Urls.Count) $($channel.Sleeps.Count)" '1 0' "$($form[0]) when $($kind[0]) is not tried again"
+            }
+            foreach ($kind in $noAnswerKinds) {
+                $channel.Urls.Clear(); $channel.Sleeps.Clear(); $channel.Queue.Clear()
+                $channel.Queue.Enqueue($kind[1]); $channel.Queue.Enqueue($form[2])
+                $read = & $seams.ReadConsole $form[1]
+                Same "$(@($read.rows).Count) $($channel.Urls.Count) $($channel.Sleeps -join ',')" '0 2 15' "$($form[0]) when $($kind[0]) is tried again"
+            }
+        }
+    }
+    $cases['F2: a row that is an object of six members, not an array, refuses in both forms'] = {
+        $channel = New-Channel
+        $seams = New-Seams (New-RunTransport (New-World)) $channel (New-Retention)
+        foreach ($form in @(
+                @('a w0 read', @{ app = $w0Name; query = (Get-VLiteS8CampaignConsoleQuery $w0Name $w0Pair); notBeforeUtc = $notBefore }, $consoleColumns),
+                @('a step-refusal read', (New-RefusalRequest $xfer0 $execution), $refusalColumns))) {
+            $columns = $form[2]
+            $names = @(foreach ($column in $columns) { '{"name":' + (ConvertTo-JsonText $column[0]) + ',"type":' + (ConvertTo-JsonText $column[1]) + '}' }) -join ','
+            $row = '{' + (@(foreach ($column in $columns) { (ConvertTo-JsonText $column[0]) + ':"x"' }) -join ',') + '}'
+            $channel.Urls.Clear()
+            $channel.Queue.Enqueue(@{ StatusCode = 200; Body = (Get-Utf8 ('{"tables":[{"name":"PrimaryResult","columns":[' + $names + '],"rows":[' + $row + ']}]}')) })
+            Same (Get-Failure { & $seams.ReadConsole $form[1] }) 's8_campaign_seam_refused: console response' "$($form[0]): a row of six members"
+            Same $channel.Urls.Count 1 "$($form[0]): it is not tried again"
+        }
+    }
+    $cases['F2: ArmGet''s app read and ReadReplicas retain their intent before any GET'] = {
+        foreach ($call in @($calls[1], $calls[2])) {
+            $arm = & $newArm $call[4]
+            $sent = $arm.World.Requests.Count
+            $script:PublishThrows = $true
+            try { Same (Get-Failure { & $call[3] $arm.Seams }) 's8_campaign_seam_refused: retention' "$($call[0]) whose retention refuses" }
+            finally { $script:PublishThrows = $false }
+            Same ($arm.World.Requests.Count - $sent) 0 "$($call[0]) sent nothing"
+        }
+    }
+    $cases['F3: each seam refuses a request whose Count and Keys entries stand in for its fields'] = {
+        $arm = & $newArm $true
+        $sent = $arm.World.Requests.Count
+        foreach ($case in @(
+                @('Fault', @{ method = 'POST'; path = $restart; body = '{}'; Count = 2; Keys = @('method', 'path') }, 'Fault'),
+                @('ArmGet', @{ kind = 'revisions'; role = 'w0'; path = $appPath; Count = 2; Keys = @('kind', 'role') }, 'ArmGet'),
+                @('ReadReplicas', @{ role = 'w0'; revision = $w0Rev; kind = 'x'; Count = 2; Keys = @('role', 'revision') }, 'ReadReplicas'),
+                @('ReadConsole''s w0 form', @{ app = $w0Name; query = (Get-VLiteS8CampaignConsoleQuery $w0Name $w0Pair); notBeforeUtc = $notBefore; url = 'x'; Count = 3
+                    Keys = @('app', 'query', 'notBeforeUtc') }, 'ReadConsole'),
+                @('ReadConsole''s step-refusal form', @{ job = $xfer0; execution = $execution; query = $refusalQuery; notBeforeUtc = $notBefore; url = 'x'; Count = 4
+                    Keys = @('job', 'execution', 'query', 'notBeforeUtc') }, 'ReadConsole'))) {
+            $kept = $script:Published.Count
+            Same (Get-Failure { & $arm.Seams[$case[2]] $case[1] }) 's8_campaign_seam_refused: request' "$($case[0]) with Count and Keys entries"
+            Same ($script:Published.Count - $kept) 0 "$($case[0]) with Count and Keys entries retained nothing"
+        }
+        Same "$($arm.World.Requests.Count - $sent) $($arm.Channel.Urls.Count)" '0 0' 'none sent anything'
+    }
+    $cases['F3: RevisionAction, ReadReplicas and RunFaultTargets refuse Count and Keys entries that stand in for their fields'] = {
+        $world = New-World
+        $world.Answers["POST $restart"] = (New-Answer 202 '')
+        $world.Answers["GET $replicasPath"] = (New-Answer 200 '{"value":[]}')
+        $run = New-RunTransport $world
+        $fields = 's8_arm_refused: campaign request fields'
+        foreach ($case in @(
+                @('RevisionAction', @{ action = 'RevisionAction'; id = $w0; revision = $w0Rev; verb = 'restart'; body = '{}'; Count = 4; Keys = @('action', 'id', 'revision', 'verb') }),
+                @('ReadReplicas', @{ action = 'ReadReplicas'; id = $w0; revision = $w0Rev; verb = 'x'; Count = 3; Keys = @('action', 'id', 'revision') }),
+                @('RunFaultTargets', @{ action = 'RunFaultTargets'; id = $w0; Count = 1; Keys = @('action') }))) {
+            Same (Get-Failure { & $run $case[1] }) $fields "$($case[0]) with Count and Keys entries"
+        }
+        Same $world.Requests.Count 0 'none reached ARM'
+    }
+    foreach ($name in @($cases.Keys)) {
+        try { $null = & $cases[$name] } catch { $failures.Add("$name : $($_.Exception.Message)") }
+    }
+    if ($failures.Count -gt 0) { throw "review fixes: $($failures.Count) of $($cases.Count) failed: $($failures -join ' || ')" }
+}
+
+function Test-SeamsStepRefusal {
+    # 16. Option A (the coordinator's ruling): ReadConsole's step-refusal reads. A request names one of the plan's xfer
+    # or stage request jobs, an execution of it, S2's exact refusal query for them (Get-VLiteS8CampaignStepRefusalQuery)
+    # and a not-before within the run's window of the clock, never past it. The seam sends the job's plan-form URL with
+    # only the execution and the timespan filled in, and answers the rows of the log channel's execution projection.
+    # Each case runs even after another fails.
+    $failures = [Collections.Generic.List[string]]::new()
+    $cases = [ordered]@{}
+    $timespan = '2026-12-05T09:55:00Z/2026-12-05T10:00:30Z'
+    $filled = ConvertTo-VLiteS8PercentEncoded $timespan
+    $newSeams = {
+        param($Plan = $plan)
+        $channel = New-Channel
+        $seams = New-VLiteS8CampaignSeams -Transport (New-RunTransport (New-World)) -LogChannel $channel.Channel -Plan $Plan -Retention (New-Retention)
+        return @{ Channel = $channel; Seams = $seams }
+    }
+    $cases['A: S2''s reader reads a refusal line through the seam, by its plan-form URL'] = {
+        $box = & $newSeams
+        $answer = New-ConsoleAnswer @(, (New-RefusalRow '2026-12-05T10:00:20.1234567Z' $lineRefused)) $refusalColumns
+        $box.Channel.Queue.Enqueue($answer)
+        $step = [ordered]@{ job = "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/$xfer0"; execution = $execution }
+        $found = Read-VLiteS8CampaignStepRefusal $box.Seams $step $notBefore
+        Same "$($found.status) $($found.code)" 'Found transfer_request_stale' 'S2''s reader finds the refusal''s code'
+        Same ($box.Channel.Urls -join '|') (Get-VLiteS8LogUrl $workspace $refusalQuery $timespan) 'one GET: S2''s query over the skew-widened window to the clock'
+        $template = (Get-VLiteS8CampaignConsoleQueryUrls $plan)[3]
+        Same $box.Channel.Urls[0] ($template.Replace($script:VLiteS8ExecutionPlaceholder, $execution).Replace($script:VLiteS8TimespanPlaceholder, $filled)) 'the plan''s URL with only the execution and the timespan filled in'
+        Same (Get-Evidence $found) "$(Get-Ref (Get-Utf8 $refusalQuery) 'text/plain')|$(Get-Ref $answer.Body 'application/json')" 'its query, then its response''s exact bytes'
+        $box.Channel.Queue.Enqueue($answer)
+        $read = & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution)
+        Same (Get-Keys $read) 'evidence,rows' 'a step-refusal read'
+        Assert ($read.rows -is [array] -and @($read.rows).Count -eq 1 -and $read.rows[0] -is [Collections.IDictionary]) 'one row is an array of one dictionary'
+        Same (@($read.rows[0].Keys) -join ',') 'TimeGenerated,JobName,ContainerGroupName,Log,_ResourceId,IngestedTime' 'each row the execution projection, in order'
+        Same "$($read.rows[0]['TimeGenerated'])|$($read.rows[0]['JobName'])|$($read.rows[0]['ContainerGroupName'])|$($read.rows[0]['Log'])" "2026-12-05T10:00:20.1234567Z|$xfer0|$execution-x7z2p|$lineRefused" 'the cells as the workspace sent them'
+    }
+    $cases['A: each of the plan''s six xfer and stage jobs is read, by its own plan-form URL'] = {
+        $box = & $newSeams
+        $urls = Get-VLiteS8CampaignConsoleQueryUrls $plan
+        for ($i = 0; $i -lt 6; $i++) {
+            $job = $refusalJobs[$i]
+            $box.Channel.Urls.Clear()
+            $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
+            $read = & $box.Seams.ReadConsole (New-RefusalRequest $job "$job-a1b2")
+            Same "$(@($read.rows).Count) $($box.Channel.Urls -join '|')" "0 $($urls[3 + $i].Replace('<execution>', "$job-a1b2").Replace('<timespan>', $filled))" "$job's read is its plan URL"
+        }
+    }
+    $cases['A: any other job refuses console job, before any GET'] = {
+        $box = & $newSeams
+        foreach ($case in @(@('the driver job', "vha-s8-$runId-drv"), @('a work job', "vha-s8-$runId-drv-work-0"), @('a d9 job', "vha-s8-$runId-drv-d9-0"),
+                @('a suffix job', "vha-s8-$runId-drv-suffix-0"), @('a fourth xfer job', "vha-s8-$runId-drv-xfer-3"), @('another run''s xfer job', 'vha-s8-ffffffffffff-drv-xfer-0'),
+                @('w0', $w0Name), @('the job in capitals', $xfer0.ToUpperInvariant()), @('a padded job', "$xfer0 "),
+                @('the job''s ID', "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/$xfer0"))) {
+            Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $case[1]; execution = "$($case[1])-a1"; query = $refusalQuery; notBeforeUtc = $notBefore } }) 's8_campaign_seam_refused: console job' "a read of $($case[0])"
+        }
+        foreach ($case in @(@('no job', $null), @('a job array', @($xfer0)), @('a number', 5))) {
+            Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $case[1]; execution = $execution; query = $refusalQuery; notBeforeUtc = $notBefore } }) 's8_campaign_seam_refused: console job' "a read of $($case[0])"
+        }
+        Same "$($box.Channel.Urls.Count) $($script:Published.Count)" '0 0' 'a refused job sends and retains nothing'
+    }
+    $cases['A: the jobs are the plan''s, not a name pattern''s'] = {
+        $all = Get-VLiteS8PlanResources $runId
+        $without = @($all | Where-Object { -not [string]::Equals($_.name, $refusalJobs[5], [StringComparison]::Ordinal) })
+        $swapped = Get-VLiteS8PlanResources $runId
+        foreach ($entry in $swapped) { if ([string]::Equals($entry.name, $refusalJobs[1], [StringComparison]::Ordinal)) { $entry.requestStep = 'work' } }
+        foreach ($case in @(@('no stage-2 job', $without, 5, 4), @('xfer-1 as a work job', $swapped, 1, 2))) {
+            $other = [ordered]@{ runId = $runId; logWorkspaceCustomerId = $workspace; image = $plan.image; resources = $case[1]; limits = $plan.limits }
+            Same ((Get-VLiteS8CampaignConsoleQueryUrls $other).Count) 8 "a plan with $($case[0]) lists eight URLs"
+            $box = & $newSeams $other
+            $gone = $refusalJobs[$case[2]]
+            $kept = $refusalJobs[$case[3]]
+            Same (Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $gone "$gone-a1") }) 's8_campaign_seam_refused: console job' "a plan with $($case[0]) refuses that job"
+            Same $box.Channel.Urls.Count 0 "a plan with $($case[0]) sends nothing for it"
+            $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
+            Same (@((& $box.Seams.ReadConsole (New-RefusalRequest $kept "$kept-a1")).rows).Count) 0 "a plan with $($case[0]) still reads $kept"
+        }
+    }
+    $cases['A: a plan whose request jobs can''t be read refuses the seams and its URLs'] = {
+        $all = Get-VLiteS8PlanResources $runId
+        Assert ($all -is [array] -and @($all)[0] -is [Collections.IDictionary]) 'the plan''s resources are a list of entries'
+        $twice = @($all) + @($all | Where-Object { [string]::Equals($_.name, $xfer0, [StringComparison]::Ordinal) })
+        $badName = @($all) + @(@{ name = 'Bad_Job'; requestStep = 'xfer' })
+        $noName = @($all) + @(@{ name = 5; requestStep = 'stage' })
+        foreach ($case in @(@('a job named twice', $twice), @('a job outside the job grammar', $badName), @('a job with no name', $noName), @('no resources', $null),
+                @('resources that are not a list', [ordered]@{ a = 1 }), @('resources that are text', 'x'))) {
+            $other = [ordered]@{ runId = $runId; logWorkspaceCustomerId = $workspace; image = $plan.image; resources = $case[1]; limits = $plan.limits }
+            Same (Get-Failure { Get-VLiteS8CampaignConsoleQueryUrls $other }) 's8_campaign_seam_refused: plan' "the URLs of a plan with $($case[0])"
+            Same (Get-Failure { & $newSeams $other }) 's8_campaign_seam_refused: plan' "the seams of a plan with $($case[0])"
+        }
+    }
+    $cases['A: the execution must be the job''s, by the log channel''s grammar'] = {
+        $box = & $newSeams
+        foreach ($case in @(@('another job''s execution', "$($refusalJobs[3])-k3m9q"), @('an empty suffix', "$xfer0-"), @('the job itself', $xfer0),
+                @('a suffix in capitals', "$xfer0-K3M9Q"), @('a 17-character suffix', "$xfer0-$('a' * 17)"), @('a hyphen in the suffix', "$xfer0-k3-m9"),
+                @('a padded execution', "$execution "), @('a quote', "$execution'"), @('no execution', $null), @('an execution array', @($execution)))) {
+            Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $xfer0; execution = $case[1]; query = $refusalQuery; notBeforeUtc = $notBefore } }) 's8_campaign_seam_refused: console execution' "an execution of $($case[0])"
+        }
+        Same "$($box.Channel.Urls.Count) $($script:Published.Count)" '0 0' 'a refused execution sends and retains nothing'
+    }
+    $cases['A: the query must be S2''s for that job and execution, exactly'] = {
+        $box = & $newSeams
+        foreach ($case in @(@('another execution''s query', (Get-VLiteS8CampaignStepRefusalQuery $xfer0 "$xfer0-z9y8")),
+                @('another job''s query', (Get-VLiteS8CampaignStepRefusalQuery $refusalJobs[1] "$($refusalJobs[1])-k3m9q")),
+                @('the execution''s query without the refusal filter', (Get-VLiteS8LogExecutionQuery $xfer0 $execution '')),
+                @('an extended query', "$refusalQuery | take 1"), @('the query in capitals', $refusalQuery.ToUpperInvariant()), @('a padded query', "$refusalQuery "),
+                @('w0''s console query', (Get-VLiteS8CampaignConsoleQuery $w0Name @($markers.refusal, $markers.witness))), @('no query', $null), @('a query array', @($refusalQuery)))) {
+            Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $xfer0; execution = $execution; query = $case[1]; notBeforeUtc = $notBefore } }) 's8_campaign_seam_refused: console query' "a read with $($case[0])"
+        }
+        Same "$($box.Channel.Urls.Count) $($script:Published.Count)" '0 0' 'a refused query sends and retains nothing'
+    }
+    $cases['A: the not-before is a UTC instant within the run''s window of the clock, never past it'] = {
+        $box = & $newSeams
+        $now = [DateTimeOffset]::new($box.Channel.Now)
+        foreach ($edge in @(@('the clock itself', $now, $true), @('a tick past the clock', $now.AddTicks(1), $false), @('the window''s start, 8 hours back', $now.AddSeconds(-28800), $true),
+                @('a tick before the window', $now.AddSeconds(-28800).AddTicks(-1), $false), @('a UTC DateTime at the clock', $box.Channel.Now, $true))) {
+            $box.Channel.Urls.Clear(); $box.Channel.Queue.Clear()
+            $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
+            $kept = $script:Published.Count
+            $failure = Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution $null $edge[1]) }
+            if ($edge[2]) { Same "[$failure] $($box.Channel.Urls.Count)" '[] 1' "$($edge[0]) is read" }
+            else { Same "[$failure] $($box.Channel.Urls.Count) $($script:Published.Count - $kept)" '[s8_campaign_seam_refused: console not-before] 0 0' "$($edge[0]) refuses before anything is sent or retained" }
+        }
+        foreach ($case in @(@('a local time', [DateTime]::new(2026, 12, 5, 10, 0, 0, [DateTimeKind]::Local)), @('an unspecified time', [DateTime]::new(2026, 12, 5, 10, 0, 0)),
+                @('an offset time', [DateTimeOffset]::new(2026, 12, 5, 11, 0, 0, [TimeSpan]::FromHours(1))), @('a time string', '2026-12-05T10:00:00Z'), @('no time', $null))) {
+            Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $xfer0; execution = $execution; query = $refusalQuery; notBeforeUtc = $case[1] } }) 's8_campaign_seam_refused: console not-before' "a not-before of $($case[0])"
+        }
+    }
+    $cases['A: the window is the plan''s active seconds, rounded down; a plan without one refuses'] = {
+        $short = [ordered]@{ runId = $runId; logWorkspaceCustomerId = $workspace; image = $plan.image; resources = $plan.resources; limits = [ordered]@{ activeSeconds = [decimal]100.9 } }
+        $box = & $newSeams $short
+        $now = [DateTimeOffset]::new($box.Channel.Now)
+        $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
+        Same (Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution $null $now.AddSeconds(-100)) }) '' 'a not-before 100 seconds back, in a 100.9-second window'
+        Same (Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution $null $now.AddSeconds(-100).AddTicks(-1)) }) 's8_campaign_seam_refused: console not-before' 'a tick further back'
+        foreach ($value in @(1, 28800, [long]28800, [double]28800, [decimal]28800, [double]1.5)) {
+            $other = [ordered]@{ runId = $runId; logWorkspaceCustomerId = $workspace; image = $plan.image; resources = $plan.resources; limits = [ordered]@{ activeSeconds = $value } }
+            Same (Get-Failure { & $newSeams $other }) '' "an active window of $value ($($value.GetType().Name))"
+        }
+        foreach ($case in @(@('zero', [ordered]@{ activeSeconds = 0 }), @('half a second', [ordered]@{ activeSeconds = [double]0.5 }), @('a negative window', [ordered]@{ activeSeconds = -1 }),
+                @('a second beyond 8 hours', [ordered]@{ activeSeconds = 28801 }), @('half a second beyond 8 hours', [ordered]@{ activeSeconds = [double]28800.5 }),
+                @('text', [ordered]@{ activeSeconds = '28800' }), @('no value', [ordered]@{ activeSeconds = $null }), @('NaN', [ordered]@{ activeSeconds = [double]::NaN }),
+                @('infinity', [ordered]@{ activeSeconds = [double]::PositiveInfinity }), @('no active window', [ordered]@{ cleanupSeconds = 7200 }), @('limits that are text', 'x'), @('no limits', $null))) {
+            $other = [ordered]@{ runId = $runId; logWorkspaceCustomerId = $workspace; image = $plan.image; resources = $plan.resources; limits = $case[1] }
+            Same (Get-Failure { & $newSeams $other }) 's8_campaign_seam_refused: plan' "a plan with $($case[0])"
+        }
+    }
+    $cases['A: a clock that is not UTC refuses before anything is retained'] = {
+        $box = & $newSeams
+        $clock = $box.Channel.Channel.Clock
+        foreach ($case in @(@('a local clock', { [DateTime]::new(2026, 12, 5, 10, 0, 30, [DateTimeKind]::Local) }), @('an unspecified clock', { [DateTime]::new(2026, 12, 5, 10, 0, 30) }),
+                @('a DateTimeOffset clock', { [DateTimeOffset]::new(2026, 12, 5, 10, 0, 30, [TimeSpan]::Zero) }), @('no clock reading', { $null }))) {
+            $box.Channel.Channel.Clock = $case[1]
+            try { Same (Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution) }) 's8_campaign_seam_refused: console clock' $case[0] }
+            finally { $box.Channel.Channel.Clock = $clock }
+        }
+        Same "$($box.Channel.Urls.Count) $($script:Published.Count)" '0 0' 'a clock refusal sends and retains nothing'
+    }
+    $cases['A: the request is exactly job, execution, query and notBeforeUtc'] = {
+        $box = & $newSeams
+        foreach ($case in @(@('an extra field', @{ job = $xfer0; execution = $execution; query = $refusalQuery; notBeforeUtc = $notBefore; url = 'x' }),
+                @('no execution field', @{ job = $xfer0; query = $refusalQuery; notBeforeUtc = $notBefore }),
+                @('a field''s case', @{ job = $xfer0; Execution = $execution; query = $refusalQuery; notBeforeUtc = $notBefore }),
+                @('Job for job', @{ Job = $xfer0; execution = $execution; query = $refusalQuery; notBeforeUtc = $notBefore }),
+                @('an app as well as a job', @{ job = $xfer0; app = $w0Name; query = $refusalQuery; notBeforeUtc = $notBefore }))) {
+            Same (Get-Failure { & $box.Seams.ReadConsole $case[1] }) 's8_campaign_seam_refused: request' "a request with $($case[0])"
+        }
+        Same "$($box.Channel.Urls.Count) $($script:Published.Count)" '0 0' 'a refused request sends and retains nothing'
+    }
+    $cases['A: a query whose URL drifts from its plan form refuses before any GET'] = {
+        $real = ${function:Get-VLiteS8CampaignStepRefusalQuery}
+        try {
+            # S2's query naming the execution once more, outside its replicas' prefix: its plan form can't carry it.
+            Set-Item -Path 'function:script:Get-VLiteS8CampaignStepRefusalQuery' -Value ({ param($JobName, $ExecutionName) (& $real $JobName $ExecutionName) + " | where ContainerGroupName != '$ExecutionName'" }.GetNewClosure())
+            $box = & $newSeams
+            Same (Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution) }) 's8_campaign_seam_refused: console query' 'a query that names the execution outside its plan form'
+            Same "$($box.Channel.Urls.Count) $($script:Published.Count)" '0 0' 'it sent and retained nothing'
+        } finally { Set-Item -Path 'function:script:Get-VLiteS8CampaignStepRefusalQuery' -Value $real }
+        Same (Get-VLiteS8CampaignStepRefusalQuery $xfer0 $execution) $refusalQuery 'S2''s query is restored'
+    }
+    $cases['A: the rows are the execution projection''s; another table refuses, and is not tried again'] = {
+        $box = & $newSeams
+        foreach ($case in @(@('w0''s projection', (New-ConsoleAnswer @() $consoleColumns)), @('no ingestion time', (New-ConsoleAnswer @() @($refusalColumns | Select-Object -First 5))),
+                @('the ingestion time as text', (New-ConsoleAnswer @() (@($refusalColumns | Select-Object -First 5) + @(, @('IngestedTime', 'string'))))),
+                @('a five-cell row', (New-ConsoleAnswer @(, @('2026-12-05T10:00:20Z', $xfer0, "$execution-x7z2p", $lineRefused, $script:VLiteS8EnvironmentId)) $refusalColumns)))) {
+            $box.Channel.Urls.Clear()
+            $box.Channel.Queue.Enqueue($case[1])
+            Same (Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution) }) 's8_campaign_seam_refused: console response' "a response with $($case[0])"
+            Same $box.Channel.Urls.Count 1 "a response with $($case[0]) is not tried again"
+        }
+    }
+    $cases['A: a lost answer is tried again within the three GETs, each with the execution filled in'] = {
+        $box = & $newSeams
+        $box.Channel.Queue.Enqueue({ throw 'response body not read before its deadline' })
+        $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
+        $read = & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution)
+        $template = (Get-VLiteS8CampaignConsoleQueryUrls $plan)[3].Replace('<execution>', $execution)
+        $ends = @(foreach ($end in @('10:00:30', '10:00:45')) { ConvertTo-VLiteS8PercentEncoded "2026-12-05T09:55:00Z/2026-12-05T$($end)Z" })
+        Same ($box.Channel.Urls -join '|') (@($ends | ForEach-Object { $template.Replace('<timespan>', $_) }) -join '|') 'two GETs of the plan URL, each over a window to its own clock'
+        Same "$(@($read.rows).Count) $($box.Channel.Sleeps -join ',')" '0 15' 'then the rows, 15 seconds later'
+    }
+    $cases['A: the query is retained before the first GET'] = {
+        $box = & $newSeams
+        $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
+        $script:PublishThrows = $true
+        try { Same (Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution) }) 's8_campaign_seam_refused: retention' 'a read whose retention refuses' }
+        finally { $script:PublishThrows = $false }
+        Same $box.Channel.Urls.Count 0 'it sent nothing'
+    }
+    foreach ($name in @($cases.Keys)) {
+        try { $null = & $cases[$name] } catch { $failures.Add("$name : $($_.Exception.Message)") }
+    }
+    if ($failures.Count -gt 0) { throw "step-refusal reads: $($failures.Count) of $($cases.Count) failed: $($failures -join ' || ')" }
 }
 
 function Invoke-SeamsSuite {
@@ -851,8 +1301,20 @@ function Invoke-SeamsSuite {
     Test-SeamsConsole
     Test-SeamsClock
     Test-SeamsCampaign
+    Test-SeamsReviewFixes
+    Test-SeamsStepRefusal
 }
 
+if ($Sections.Count -gt 0) {
+    # A red run: each named section to its end, every failure named. -File passes a list as one comma-joined string.
+    $failed = 0
+    foreach ($section in @(foreach ($item in $Sections) { $item.Split([char]',') })) {
+        try { & $section; Write-Output "$($section): passed" } catch { $failed++; Write-Output "$($section): FAILED: $($_.Exception.Message)" }
+    }
+    Write-Output "s8-campaign-seams sections: $failed failed, $script:Checks checks passed"
+    if ($failed -gt 0) { exit 1 }
+    return
+}
 Invoke-SeamsSuite
 if (-not $Mutants) {
     Write-Output "s8-campaign-seams: $script:Checks checks passed"
@@ -870,14 +1332,14 @@ foreach ($file in @($seamsPath, $transportPath, $PSCommandPath)) { $hashes[$file
 $table = @'
 S00 @@ seams @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only seams control
 S01 @@ seams @@ return ($Value -is [string] -and [string]::Equals($Value, $Expected, [StringComparison]::Ordinal)) @@ return ([string]::Equals([string]$Value, $Expected, [StringComparison]::OrdinalIgnoreCase))
-S02 @@ seams @@ if ($Request.Count -ne $allowed.Count) { throw 's8_campaign_seam_refused: request' } @@ <nothing>
+S02 @@ seams @@ if ($keys.Count -ne $allowed.Count) { throw 's8_campaign_seam_refused: request' } @@ <nothing>
 S03 @@ seams @@ if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_campaign_seam_refused: request' } @@ <nothing>
 S04 @@ seams @@ if ($Request -isnot [Collections.IDictionary]) { throw 's8_campaign_seam_refused: request' } @@ <nothing>
 S05 @@ seams @@ foreach ($known in $script:VLiteS8FaultTargets) { if (Test-VLiteS8CampaignSeamText $Role $known) { return $known } } @@ if ($Role -is [string]) { return $Role }
 S06 @@ seams @@ if ($Plan -isnot [Collections.IDictionary] -or $Plan['runId'] -isnot [string] -or $Plan['logWorkspaceCustomerId'] -isnot [string]) { @@ if ($Plan -isnot [Collections.IDictionary]) {
 S07 @@ seams @@ } catch { throw 's8_campaign_seam_refused: plan' } @@ } catch { throw }
-S08 @@ seams @@ + "&timespan=$script:VLiteS8TimespanPlaceholder" @@ + '&timespan=%3Ctimespan%3E'
-S09 @@ seams @@ return ,[string[]]@(foreach ($read in (Get-VLiteS8CampaignConsoleReads $Plan)) { $read.url }) @@ return [string[]]@(foreach ($read in (Get-VLiteS8CampaignConsoleReads $Plan)) { $read.url })
+S08 @@ seams @@ [StringComparison]::Ordinal)) + "&timespan=$script:VLiteS8TimespanPlaceholder" @@ [StringComparison]::Ordinal)) + '&timespan=%3Ctimespan%3E'
+S09 @@ seams @@ return ,[string[]]$urls @@ return [string[]]$urls
 S10 @@ seams @@ try { return (New-VLiteS8C4Artifact $Bytes $MediaType $Seams.Retention) } catch { throw 's8_campaign_seam_refused: retention' } @@ return (New-VLiteS8C4Artifact $Bytes $MediaType $Seams.Retention)
 S11 @@ seams @@ [ordered]@{ method = $Method; path = $Path } @@ [ordered]@{ method = 'GET'; path = $Path }
 S12 @@ seams @@ return [ordered]@{ evidence = @($RequestRef) } @@ return [ordered]@{ evidence = @() }
@@ -907,28 +1369,26 @@ S38 @@ seams @@ if (-not $Seams.Observed[$role].Contains($revision)) { throw 's8
 S39 @@ seams @@ if (-not $Seams.FaultPaths.Contains($planned)) { throw 's8_campaign_seam_refused: fault' } @@ <nothing>
 S40 @@ seams @@ try { Assert-VLiteS8FaultActionScope $Seams.Plan @([ordered]@{ method = 'POST'; path = $planned }) } catch { throw 's8_campaign_seam_refused: fault' } @@ <nothing>
 S41 @@ seams @@ $verb = $tail.Substring(1, $tail.IndexOf([char]'?') - 1) @@ $verb = 'restart'
-S42 @@ seams @@ verb = $verb }) } catch { $reply = $null } @@ verb = $verb }) } catch { throw }
 S43 @@ seams @@ return [ordered]@{ StatusCode = $reply['status']; @@ return [ordered]@{ StatusCode = 202;
 S44 @@ seams @@ $responseRef = Save-VLiteS8CampaignSeamBytes $Seams ([byte[]]$reply['bytes']) 'application/json' @@ $responseRef = $requestRef
 S45 @@ seams @@ $responseRef = Save-VLiteS8CampaignSeamBytes $Seams $reply['bytes'] 'application/json' @@ $responseRef = $RequestRef
-S46 @@ seams @@ if ($columns.Count -ne $names.Count) { throw 's8_campaign_seam_refused: console response' } @@ <nothing>
-S47 @@ seams @@ if ([string]::Equals($names[$i], 'TimeGenerated', [StringComparison]::Ordinal)) { $type = 'datetime' } @@ <nothing>
-S48 @@ seams @@ -or -not (Test-VLiteS8CampaignSeamText $columns[$i]['type'] $type)) { @@ ) {
-S49 @@ seams @@ if (-not (Test-VLiteS8CampaignSeamText $columns[$i]['name'] $names[$i]) -or -not @@ if (-not
-S50 @@ seams @@ if ($cells -isnot [array] -or $cells.Count -ne $names.Count) { @@ if ($cells -isnot [array]) {
+S46 @@ seams @@ if ($columns.Count -ne $Spec.Count) { throw 's8_campaign_seam_refused: console response' } @@ <nothing>
+S47 @@ seams @@ if ([string]::Equals($name, 'TimeGenerated', [StringComparison]::Ordinal)) { $type = 'datetime' } @@ <nothing>
+S48 @@ seams @@ -or -not (Test-VLiteS8CampaignSeamText $columns[$i]['type'] $Spec[$i][1])) { @@ ) {
+S49 @@ seams @@ if (-not (Test-VLiteS8CampaignSeamText $columns[$i]['name'] $Spec[$i][0]) -or -not @@ if (-not
+S50 @@ seams @@ if ($cells -isnot [array] -or $cells.Count -ne $Spec.Count) { @@ if ($cells -isnot [array]) {
+S51 @@ seams @@ if ($cells -isnot [array] -or $cells.Count -ne $Spec.Count) { @@ if ($cells.Count -ne $Spec.Count) {
 S52 @@ seams @@ if ($app -isnot [string] -or -not $Seams.ConsoleApps.Contains($app)) { @@ if ($app -isnot [string]) {
 S53 @@ seams @@ if ($null -eq $read -or -not [string]::Equals($read.app, $app, [StringComparison]::Ordinal)) { @@ if ($null -eq $read) {
 S54 @@ seams @@ if ($Request['query'] -is [string]) { $null = $Seams.Console.TryGetValue($Request['query'], [ref]$read) } @@ $null = $Seams.Console.TryGetValue([string]$Request['query'], [ref]$read)
-S55 @@ seams @@ if ($notBefore -is [DateTimeOffset] -and [long]$notBefore.Offset.Ticks -eq 0) { @@ if ($notBefore -is [DateTimeOffset]) {
-S56 @@ seams @@ if ($notBefore -isnot [DateTime] -or [int]$notBefore.Kind -ne [int][DateTimeKind]::Utc) { @@ if ($notBefore -isnot [DateTime]) {
-S57 @@ seams @@ ([Text.Encoding]::UTF8.GetBytes($read.query)) 'text/plain' @@ ([Text.Encoding]::UTF8.GetBytes($read.query)) 'application/json'
-S58 @@ seams @@ $template = $read.url.Substring(0, $read.url.Length - $script:VLiteS8TimespanPlaceholder.Length) @@ $template = $read.url.Substring(0, $read.url.Length - 1)
+S55 @@ seams @@ if ($Value -is [DateTimeOffset] -and [long]$Value.Offset.Ticks -eq 0) { @@ if ($Value -is [DateTimeOffset]) {
+S56 @@ seams @@ if ($Value -isnot [DateTime] -or [int]$Value.Kind -ne [int][DateTimeKind]::Utc) { @@ if ($Value -isnot [DateTime]) {
+S57 @@ seams @@ ([Text.Encoding]::UTF8.GetBytes($Query)) 'text/plain' @@ ([Text.Encoding]::UTF8.GetBytes($Query)) 'application/json'
+S58 @@ seams @@ $prefix = $read.url.Substring(0, $read.url.Length - $script:VLiteS8TimespanPlaceholder.Length) @@ $prefix = $read.url.Substring(0, $read.url.Length - 1)
 S59 @@ seams @@ [int]$attempt -le [int]$script:VLiteS8LogAccessAttempts; @@ [int]$attempt -le 4;
 S60 @@ seams @@ if ([int]$attempt -gt 1) { $null = & $Seams.Channel.Sleep $script:VLiteS8LogAccessIntervalSeconds } @@ <nothing>
 S61 @@ seams @@ catch { throw 's8_campaign_seam_refused: console clock' } @@ catch { throw }
-S62 @@ seams @@ Get-VLiteS8LogTimespan $notBefore (& $Seams.Channel.Clock) @@ Get-VLiteS8LogTimespan $notBefore.AddMinutes(5) (& $Seams.Channel.Clock)
-S63 @@ seams @@ catch { $refused = ([string]$_.Exception.Message).StartsWith('s8_', [StringComparison]::Ordinal) } @@ catch { $refused = $false }
-S64 @@ seams @@ if ($refused) { throw 's8_campaign_seam_refused: console sender' } @@ <nothing>
+S62 @@ seams @@ Get-VLiteS8LogTimespan $NotBefore (& $Seams.Channel.Clock) @@ Get-VLiteS8LogTimespan $NotBefore.AddMinutes(5) (& $Seams.Channel.Clock)
 S65 @@ seams @@ if ($null -eq $response) { continue } @@ <nothing>
 S66 @@ seams @@ if ($response -isnot [Collections.IDictionary] -or $response['StatusCode'] -isnot [int] -or $response['Body'] -isnot [byte[]]) { @@ if ($response -isnot [Collections.IDictionary]) {
 S67 @@ seams @@ -or ($status -ge 500 -and $status -le 599)) { continue } @@ ) { continue }
@@ -952,6 +1412,78 @@ S84 @@ seams @@ if ($targets.Count -ne $expected.Count) { throw 's8_campaign_sea
 S85 @@ seams @@ if (-not (Test-VLiteS8CampaignSeamText $targets[$i] $expected[$i])) { throw 's8_campaign_seam_refused: transport' } @@ <nothing>
 S86 @@ seams @@ [Array]::Sort($expected, [StringComparer]::Ordinal) @@ <nothing>
 S87 @@ seams @@ })) } catch { throw 's8_campaign_seam_refused: transport' } @@ })) } catch { throw }
+N01 @@ seams @@ @('System.Net.Http.HttpRequestException', 'System.IO.IOException', @@ @('System.IO.IOException',
+N02 @@ seams @@ 'System.Net.Http.HttpRequestException', 'System.IO.IOException', 'System.OperationCanceledException') @@ 'System.Net.Http.HttpRequestException', 'System.OperationCanceledException')
+N03 @@ seams @@ 'System.IO.IOException', 'System.OperationCanceledException') @@ 'System.IO.IOException')
+N04 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8') @@ @('ARM response is not valid UTF-8')
+N05 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8') @@ @('malformed ARM response')
+N06 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ <nothing>
+N07 @@ seams @@ while ($exception -is [Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { $exception = $exception.InnerException } @@ <nothing>
+N08 @@ seams @@ $null -ne $type; $type = $type.BaseType) { @@ $null -ne $type; $type = $null) {
+N09 @@ seams @@ if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamMalformed, [string]$exception.Message) -ge 0) { return $true } @@ if (@($script:VLiteS8CampaignSeamMalformed -eq [string]$exception.Message).Count -gt 0) { return $true }
+N10 @@ seams @@ while ($exception -is [Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { @@ while ($null -ne $exception.InnerException) {
+N11 @@ seams @@ [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamNoAnswerTypes, $type.FullName) -ge 0 @@ [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamNoAnswerTypes, $type.Name) -ge 0
+N12 @@ seams @@ for ($type = $exception.GetType(); @@ for ($type = $exception.GetType().BaseType;
+R01 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_go_refused', [StringComparison]::Ordinal)) { return $true }
+R02 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_arm_refused', [StringComparison]::Ordinal)) { return $true }
+R03 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('unsupported ARM method', [StringComparison]::Ordinal)) { return $true }
+R04 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('no ARM token', [StringComparison]::Ordinal)) { return $true }
+R05 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_log_refused', [StringComparison]::Ordinal)) { return $true }
+R06 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('oversized ARM response', [StringComparison]::Ordinal)) { return $true }
+R07 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if ($ErrorRecord.Exception -is [InvalidOperationException]) { return $true }
+R08 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if ($ErrorRecord.Exception.InnerException -is [UriFormatException]) { return $true }
+R09 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if ($ErrorRecord.Exception -is [AggregateException]) { return $true }
+R10 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('System.IO.IOException', [StringComparison]::Ordinal)) { return $true }
+R11 @@ transport @@ return $ErrorRecord.Exception.Message -ceq $script:VLiteS8BodyDeadlineError @@ return $ErrorRecord.Exception.Message -eq $script:VLiteS8BodyDeadlineError
+R12 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('Malformed', [StringComparison]::Ordinal)) { return $true }
+C01 @@ seams @@ $reply = & $Seams.Transport $Call } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ $reply = & $Seams.Transport $Call } catch { }
+C02 @@ seams @@ verb = $verb }) } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ verb = $verb }) } catch { }
+C03 @@ seams @@ catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: console sender' } } @@ catch { }
+C04 @@ seams @@ catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: console sender' } } @@ catch { throw 's8_campaign_seam_refused: console sender' }
+C05 @@ seams @@ $reply = & $Seams.Transport $Call } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ $reply = & $Seams.Transport $Call } catch { throw 's8_campaign_seam_refused: arm sender' }
+C06 @@ seams @@ verb = $verb }) } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ verb = $verb }) } catch { throw 's8_campaign_seam_refused: arm sender' }
+C07 @@ seams @@ return [ordered]@{ evidence = @($requestRef) } @@ return [ordered]@{ evidence = @() }
+I01 @@ seams @@ ([ordered]@{ intent = [ordered]@{ method = $Method; path = $Path } }) @@ ([ordered]@{ method = $Method; path = $Path })
+W01 @@ seams @@ $appRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path @@ $appRef = $null; try { $appRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path } catch { }
+W02 @@ seams @@ $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' "$id/revisions/$($Request['revision'])/replicas?api-version=$($Seams.Api)" @@ $requestRef = $null; try { $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' "$id/revisions/$($Request['revision'])/replicas?api-version=$($Seams.Api)" } catch { }
+W03 @@ seams @@ $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path @@ $requestRef = $null; try { $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path } catch { }
+W04 @@ seams @@ $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'POST' $path @@ $requestRef = $null; try { $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'POST' $path } catch { }
+W05 @@ seams @@ $queryRef = Save-VLiteS8CampaignSeamBytes $Seams ([Text.Encoding]::UTF8.GetBytes($Query)) 'text/plain' @@ $queryRef = $null; try { $queryRef = Save-VLiteS8CampaignSeamBytes $Seams ([Text.Encoding]::UTF8.GetBytes($Query)) 'text/plain' } catch { }
+P01 @@ seams @@ $keys = @($Request.PSBase.Keys) @@ $keys = @($Request.Keys)
+P02 @@ transport @@ $names = @($Request.PSBase.Keys) @@ $names = @($Request.Keys)
+A01 @@ seams @@ [Array]::IndexOf([string[]]$script:VLiteS8CampaignRefusalSteps, $entry['requestStep']) -lt 0) { continue } @@ $entry['name'] -cnotmatch '-drv-(?:xfer|stage)-[0-9]+\z') { continue }
+A02 @@ seams @@ $script:VLiteS8CampaignRefusalSteps = @('xfer', 'stage') @@ $script:VLiteS8CampaignRefusalSteps = @('xfer', 'stage', 'work')
+A03 @@ seams @@ try { Assert-VLiteS8LogExecution $read.job $execution } catch { throw 's8_campaign_seam_refused: console execution' } @@ <nothing>
+A04 @@ seams @@ if (-not (Test-VLiteS8CampaignSeamText $Request['query'] $query)) { throw 's8_campaign_seam_refused: console query' } @@ <nothing>
+A05 @@ seams @@ if ([long]$notBefore.Ticks -gt [long]$now.Ticks) { throw 's8_campaign_seam_refused: console not-before' } @@ <nothing>
+A06 @@ seams @@ if ([long]$notBefore.Ticks -gt [long]$now.Ticks) { @@ if ([long]$notBefore.Ticks -ge [long]$now.Ticks) {
+A07 @@ seams @@ if ([long]$notBefore.Ticks -lt [long]$now.Ticks - [long]$Seams.WindowSeconds * [TimeSpan]::TicksPerSecond) { throw 's8_campaign_seam_refused: console not-before' } @@ <nothing>
+A08 @@ seams @@ if ([long]$notBefore.Ticks -lt [long]$now.Ticks - @@ if ([long]$notBefore.Ticks -le [long]$now.Ticks -
+A09 @@ seams @@ return [long][Math]::Floor([double]$value) @@ return [long][Math]::Ceiling([double]$value)
+A10 @@ seams @@ [double]$value -le [double]$script:VLiteS8CapacityActiveSeconds @@ [double]$value -le [double]$script:VLiteS8CapacityActiveSeconds + 1
+A11 @@ seams @@ [double]$value -ge 1 -and @@ [double]$value -gt 0 -and
+A12 @@ seams @@ if (($value -isnot [int] -and $value -isnot [long] -and $value -isnot [double] -and $value -isnot [decimal]) -or @@ if ($false -or
+A13 @@ seams @@ if (-not [string]::Equals($prefix + 'T', (Get-VLiteS8LogUrl $Seams.Plan['logWorkspaceCustomerId'] $query 'T'), [StringComparison]::Ordinal)) { @@ if ($false) {
+A14 @@ seams @@ $prefix = $template.Replace($script:VLiteS8ExecutionPlaceholder, $execution) @@ $prefix = $template
+A15 @@ seams @@ .Replace("$job-0-", "$script:VLiteS8ExecutionPlaceholder-") @@ <nothing>
+A16 @@ seams @@ url = $url + "&timespan=$script:VLiteS8TimespanPlaceholder" @@ url = $url + '&timespan=%3Ctimespan%3E'
+A17 @@ seams @@ if ($job -isnot [string] -or -not $seen.Add($job)) { throw 's8_campaign_seam_refused: plan' } @@ if ($job -isnot [string]) { throw 's8_campaign_seam_refused: plan' }
+A18 @@ seams @@ if ($Plan -isnot [Collections.IDictionary] -or $Plan['resources'] -isnot [array]) { throw 's8_campaign_seam_refused: plan' } @@ if ($Plan -isnot [Collections.IDictionary]) { throw 's8_campaign_seam_refused: plan' }
+A19 @@ seams @@ if (Test-VLiteS8CampaignSeamField $Request 'job') { return (Invoke-VLiteS8CampaignReadStepRefusal $Seams $Request) } @@ <nothing>
+A20 @@ seams @@ foreach ($read in (Get-VLiteS8CampaignRefusalReads $Plan)) { $refusals[$read.job] = $read } @@ <nothing>
+A21 @@ seams @@ $read.url }) + @(foreach ($read in (Get-VLiteS8CampaignRefusalReads $Plan)) { $read.url }) @@ $read.url })
+A22 @@ seams @@ [long]$Seams.WindowSeconds * [TimeSpan]::TicksPerSecond @@ [long]$Seams.WindowSeconds * [TimeSpan]::TicksPerMinute
+A23 @@ seams @@ $refusalColumns = @($script:VLiteS8LogSchema.Columns) + @(, $script:VLiteS8LogSchema.IngestionColumn) @@ $refusalColumns = @($script:VLiteS8LogSchema.Columns)
+A24 @@ seams @@ $prefix $notBefore $Seams.RefusalColumns) @@ $prefix $notBefore $Seams.ConsoleColumns)
+A25 @@ seams @@ if ($now -isnot [DateTime] -or [int]$now.Kind -ne [int][DateTimeKind]::Utc) { throw 's8_campaign_seam_refused: console clock' } @@ <nothing>
+A26 @@ seams @@ $refusals = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) @@ $refusals = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+A27 @@ seams @@ if ($Request['job'] -is [string]) { $null = $Seams.Refusals.TryGetValue($Request['job'], [ref]$read) } @@ $null = $Seams.Refusals.TryGetValue([string]$Request['job'], [ref]$read)
+A28 @@ seams @@ if ($null -eq $url) { throw 's8_campaign_seam_refused: plan' } @@ <nothing>
+A29 @@ seams @@ try { $url = Get-VLiteS8LogUrl $Plan['logWorkspaceCustomerId'] (Get-VLiteS8CampaignStepRefusalQuery $job "$job-0") 'T' } catch { $url = $null } @@ $url = Get-VLiteS8LogUrl $Plan['logWorkspaceCustomerId'] (Get-VLiteS8CampaignStepRefusalQuery $job "$job-0") 'T'
+A30 @@ seams @@ $template = $read.url.Substring(0, $read.url.Length - $script:VLiteS8TimespanPlaceholder.Length) @@ $template = $read.url.Substring(0, $read.url.Length - 1)
+A31 @@ seams @@ if ($null -eq $read) { throw 's8_campaign_seam_refused: console job' } @@ <nothing>
+A32 @@ seams @@ -not ([double]$value -ge 1 -and [double]$value -le [double]$script:VLiteS8CapacityActiveSeconds) @@ ([double]$value -lt 1 -or [double]$value -gt [double]$script:VLiteS8CapacityActiveSeconds)
+A33 @@ seams @@ if ($Plan['limits'] -is [Collections.IDictionary]) { $value = $Plan['limits']['activeSeconds'] } @@ $value = $Plan['limits']['activeSeconds']
 T00 @@ transport @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only transport control
 T01 @@ transport @@ -not (Test-VLiteS8ArmRevisionActionPath $State $Path)) { @@ $true) {
 T02 @@ transport @@ if ($Path.Length -gt 1024) { return $false } @@ <nothing>
@@ -960,8 +1492,8 @@ T04 @@ transport @@ [regex]::Escape("$id/revisions/$name--") @@ [regex]::Escape(
 T05 @@ transport @@ + '\z')) { return $true } @@ )) { return $true }
 T06 @@ transport @@ if ($Path -cmatch ($action + @@ if ($Path -match ($action +
 T07 @@ transport @@ ($action + [regex]::Escape($script:VLiteS8ArmApi['Microsoft.App/containerApps']) + '\z') @@ ($action + '\d{4}-\d{2}-\d{2}\z')
-T08 @@ transport @@ if ($Request.Count -ne $allowed.Count) { throw 's8_arm_refused: campaign request fields' } @@ <nothing>
-T09 @@ transport @@ if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_arm_refused: campaign request fields' } @@ <nothing>
+T08 @@ transport @@ if ($names.Count -ne $allowed.Count) { throw 's8_arm_refused: campaign request fields' } @@ <nothing>
+T09 @@ transport @@ if ($name -isnot [string] -or -not $allowed.Contains($name)) { throw 's8_arm_refused: campaign request fields' } @@ <nothing>
 T10 @@ transport @@ if ($State.RunFaults.Count -eq 0) { throw 's8_arm_refused: revision action: not a Run transport' } @@ <nothing>
 T11 @@ transport @@ -not $State.RunFaults.Contains($Request['id'])) { @@ $false) {
 T12 @@ transport @@ if ($Request['id'] -isnot [string] -or -not $State.RunFaults.Contains @@ if (-not $State.RunFaults.Contains
@@ -1000,6 +1532,8 @@ try {
         . ([scriptblock]::Create($sources['transport']))
         . ([scriptblock]::Create($sources['seams']))
         . ([scriptblock]::Create($text.Replace($find, $replace)))
+        # A fresh run: no refusing retention left over from a mutant that failed mid-case.
+        $script:PublishThrows = $false
         $failure = ''
         try { Invoke-SeamsSuite } catch { $failure = [string]$_.Exception.Message }
         if ($parts[0].EndsWith('00', [StringComparison]::Ordinal)) {
