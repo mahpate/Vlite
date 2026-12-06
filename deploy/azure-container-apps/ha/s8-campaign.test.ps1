@@ -1,9 +1,10 @@
 #Requires -Version 5.1
 # DD-009 S8 campaign (s8-campaign.ps1, dd009-s8-campaign.md), offline. The product lines the campaign reads, pinned
-# against their sources; the refusal, admission and console readers; S8-03's two refusal rows under AD-C1 and AD-C2;
-# S8-02's live rules; the revision and replica readers; S8-01's repetitions under AD-C4 through a fake world; the
-# campaign-driver row; and the table's rows the campaign never drives. -Mutation <name> runs the suite against one
-# mutant; -Mutants runs every mutant in its own process.
+# against their sources; the refusal, admission, witness and console readers; S8-03's two refusal rows under AD-C1, AD-C2
+# and AD-C8; S8-02's live rules; the revision and replica readers; S8-01's repetitions and its window under AD-C4 and the
+# review of 73b32006, through a fake world; the campaign-driver row; the table's rows the campaign never drives; the
+# transfer under S5's contract and amendment A; S8-03 and S8-04; the campaign end to end; and its -Mode Plan commands.
+# -Mutation <name> runs the suite against one mutant; -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
 $modulePath = Join-Path $PSScriptRoot 's8-campaign.ps1'
@@ -25,19 +26,23 @@ $mutantTable = [ordered]@{
     admissionPrefix = @('$value.attempt_prefix -cnotmatch ''\A[0-9a-f]{8}\z''', '$value.attempt_prefix -cnotmatch ''\A[0-9a-fA-F]{7,8}\z''')
     queryClosed = @('[Array]::IndexOf($known, [string]$marker) -lt 0 -or', '$false -or')
     queryOnce = @('-not $seen.Add($marker)) {', '-not ($seen.Add($marker) -or $true)) {')
-    consoleEnv = @('-not [string]::Equals($row[''_ResourceId''], $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or', '$false -or')
+    consoleEnv = @(('-not [string]::Equals($row[''_ResourceId''], $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or' + "`n" + '            -not [string]::Equals($row[''ContainerAppName''], $App, [StringComparison]::Ordinal)'), ('$false -or' + "`n" + '            -not [string]::Equals($row[''ContainerAppName''], $App, [StringComparison]::Ordinal)'))
     consoleApp = @('-not [string]::Equals($row[''ContainerAppName''], $App, [StringComparison]::Ordinal) -or', '$false -or')
     consoleRevision = @('$row[''RevisionName''] -cnotmatch $revisionPattern -or', '$false -or')
     consoleReplica = @('$row[''ContainerGroupName''] -cnotmatch (''\A'' + [regex]::Escape($row[''RevisionName'']) + ''-[a-z0-9]+-[a-z0-9]+\z'')) {', '$false) {')
     consoleSort = @('while ($at -gt 0 -and [long]$sorted[$at - 1].time.UtcTicks -gt [long]$time.UtcTicks) { $at-- }', '$null = $at')
     consoleStable = @('.time.UtcTicks -gt [long]$time.UtcTicks) { $at-- }', '.time.UtcTicks -ge [long]$time.UtcTicks) { $at-- }')
-    witnessUnreadable = @('if ($null -eq $events -or $events.Count -gt 1) { $entry.kind = ''unreadable'' }', 'if ($false) { $entry.kind = ''unreadable'' }')
+    witnessUnreadable = @(('$entry.kind = ''unreadable''' + "`n" + '            $events = $null'), ('$entry.kind = ''other''' + "`n" + '            $events = $null'))
+    witnessInterpreted = @('$events.Count -eq 1 -and $events[0].interpreted -eq $true) {', '$events.Count -eq 1) {')
+    witnessParse = @('try { $events = @(ConvertFrom-VLiteS8WitnessLog @($log) $row[''ContainerGroupName''] $Identity $row[''RevisionName'']) } catch { $events = $null }', '$events = @(ConvertFrom-VLiteS8WitnessLog @($log) $row[''ContainerGroupName''] $Identity $row[''RevisionName''])')
     markerTracked = @('if ($log.StartsWith($script:VLiteS8CampaignMarkers[$name], [StringComparison]::Ordinal)) { $entry.marker = $name }', 'if ($false) { $entry.marker = $name }')
-    consoleRead = @('if ($read -isnot [Collections.IDictionary] -or -not $read.Contains(''rows'') -or $read[''rows''] -isnot [array]) { throw ''s8_campaign_refused: console read'' }', 'if ($read -isnot [Collections.IDictionary]) { throw ''s8_campaign_refused: console read'' }')
+    consoleRead = @('if ($Read -isnot [Collections.IDictionary] -or -not $Read.Contains(''rows'') -or $Read[''rows''] -isnot [array]) { throw ''s8_campaign_refused: console read'' }', 'if ($Read -isnot [Collections.IDictionary]) { throw ''s8_campaign_refused: console read'' }')
     outcomeStatus = @('if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignStatuses, $Status) -lt 0) { throw ''s8_campaign_refused: status'' }', 'if ($false) { throw ''s8_campaign_refused: status'' }')
     # Claims (AD-C7).
     claimReceipt = @('if ([string]::Equals([string]$Line.event.event, ''writer_image_receipt'', [StringComparison]::Ordinal)) { return $true }', 'if ($false) { return $true }')
     claimQuarantine = @('[string]::Equals([string]$Line.event.stage, ''claimed'', [StringComparison]::Ordinal))', '$false)')
+    # AD-C8: a quarantine at stage restored may be a landed claim.
+    maybeStage = @('[string]::Equals([string]$Line.event.stage, ''restored'', [StringComparison]::Ordinal))', '$true)')
     # S8-03's two refusal rows (AD-C1, AD-C2).
     seedMargin = @('$script:VLiteS8CampaignMarginSeconds = 60', '$script:VLiteS8CampaignMarginSeconds = 0')
     seedBefore = @('if ([long]$ticks -lt [long]$before) { $first.Add($line) }', 'if ([long]$ticks -le [long]$before) { $first.Add($line) }')
@@ -47,6 +52,7 @@ $mutantTable = [ordered]@{
     seedHiddenSkip = @('if (Test-VLiteS8CampaignUnreadable $line ''witness'') { $hidden.Add($line); continue }', 'if ($false) { $hidden.Add($line); continue }')
     seedOther = @('-and -not (Test-VLiteS8CampaignRefusalIs $_ $expected) }).Count -gt 0) {', '-and $false }).Count -gt 0) {')
     seedHidden = @('} elseif ($hidden.Count -gt 0) { $outcome', '} elseif ($false) { $outcome')
+    seedMaybe = @('elseif ($maybe.Count -gt 0) { $outcome', 'elseif ($false) { $outcome')
     seedExpected = @('elseif (@($judged | Where-Object { Test-VLiteS8CampaignRefusalIs $_ $expected }).Count -eq 0) {', 'elseif ($false) {')
     seedUnreadable = @('} elseif (@($judged | Where-Object { Test-VLiteS8CampaignUnreadable $_ ''refusal'' }).Count -gt 0) {', '} elseif ($false) {')
     claimedWait = @('$script:VLiteS8CampaignClaimedWaitSeconds = 900', '$script:VLiteS8CampaignClaimedWaitSeconds = 0')
@@ -86,30 +92,68 @@ $mutantTable = [ordered]@{
     revisionImage = @('-not [string]::Equals([string]$containers[0][''image''], $Image, [StringComparison]::Ordinal)) {', '$false) {')
     replicaGrammar = @('$replica[''name''] -isnot [string] -or $replica[''name''] -cnotmatch $pattern -or', '$replica[''name''] -isnot [string] -or')
     replicaReady = @('$container[''ready''] -isnot [bool] -or', '$false -or')
-    replicaKey = @('return ($Replica.name + ''|'' + (@($Replica.containers | ForEach-Object { [string]$_.containerId }) -join '',''))', 'return $Replica.name')
+    revisionPaged = @(('[Collections.IDictionary]) -or' + "`n" + '        ($list.Contains(''nextLink'') -and $null -ne $list[''nextLink''])) { return $null }'), ('[Collections.IDictionary]) -or' + "`n" + '        $false) { return $null }'))
+    replicaPaged = @('-not $list.Contains(''value'') -or ($list.Contains(''nextLink'') -and $null -ne $list[''nextLink''])) { return $null }', '-not $list.Contains(''value'')) { return $null }')
+    replicaPagedNull = @('-not $list.Contains(''value'') -or ($list.Contains(''nextLink'') -and $null -ne $list[''nextLink''])) { return $null }', '-not $list.Contains(''value'') -or $list.Contains(''nextLink'')) { return $null }')
+    readyKey = @('$key = [string]$replica.name + ''|'' + [string]$container.name + ''|'' + [string]$container.containerId', '$key = [string]$replica.name + ''|'' + [string]$container.name')
+    readyOnly = @('if ($container.ready -ne $true) { continue }', '$null = $container')
+    readyKept = @('if ($null -ne $Before -and $Before.Contains($key)) { $kept++ } else { $new++ }', 'if ($null -ne $Before) { $kept++ } else { $new++ }')
     # S8-01 (AD-C4).
     faultUnknownName = @('catch { throw ''s8_campaign_refused: fault'' }', 'catch { throw }')
     faultScope = @('try { Assert-VLiteS8FaultActionScope $plan $actions } catch { throw ''s8_campaign_refused: fault action'' }', '$null = $actions')
     faultW0Violation = @('if ($null -ne $revision.violation) {', 'if ($false) {')
     faultSubstitution = @('$path = $action.path.Substring(0, $at) + "/revisions/$($revision.name)/" + $action.path.Substring($at + $marker.Length)', '$path = $action.path')
-    faultUnknown = @('if ($null -eq $code) { $repetition.reason = ''the fault''''s outcome is unknown''; return $repetition }', '$null = $code')
-    faultAccepted = @('if ([Array]::IndexOf([long[]]@(200, 202, 204), [long]$code) -lt 0) {', 'if ($false) {')
+    faultSink = @('if ($null -ne $Sink) { $Sink.Add($repetition) }', '$null = $Sink')
+    faultCatch = @('$response = & $Seams.Fault @{ method = ''POST''; path = $path }', 'try { $response = & $Seams.Fault @{ method = ''POST''; path = $path } } catch { $response = $null }')
+    armGetCatch = @('$revision = Get-VLiteS8CampaignRevision (& $Seams.ArmGet @{ kind = ''revisions''; role = ''w0'' }) $app $plan.image.reference', '$revision = Get-VLiteS8CampaignRevision $(try { & $Seams.ArmGet @{ kind = ''revisions''; role = ''w0'' } } catch { $null }) $app $plan.image.reference')
+    replicasCatch = @('$before = Get-VLiteS8CampaignReplicas (& $Seams.ReadReplicas @{ role = ''w0''; revision = $revision.name }) $revision.name', '$before = Get-VLiteS8CampaignReplicas $(try { & $Seams.ReadReplicas @{ role = ''w0''; revision = $revision.name } } catch { $null }) $revision.name')
+    faultRefused = @('if ($null -ne $code -and [long]$code -ge 400 -and [long]$code -le 499) {', 'if ($false) {')
+    faultRefusedRange = @('[long]$code -ge 400 -and [long]$code -le 499) {', '[long]$code -ge 400 -and [long]$code -le 599) {')
+    faultUnknown = @('if ($null -eq $code -or [Array]::IndexOf([long[]]@(200, 202, 204), [long]$code) -lt 0) {', 'if ($null -eq $code) {')
+    faultAccepted = @('[Array]::IndexOf([long[]]@(200, 202, 204), [long]$code) -lt 0) {', '[Array]::IndexOf([long[]]@(200, 201, 202, 204), [long]$code) -lt 0) {')
+    faultStop = @('throw "the $Fault fault''s outcome is unknown, so no further fault is sent"', 'return $repetition')
     faultDeactivateWait = @('if ($null -ne $now -and $now.Count -eq 0) { break }', 'break')
-    faultFresh = @('$fresh = @($now | Where-Object { -not $known.Contains((Get-VLiteS8CampaignReplicaKey $_)) })', '$fresh = @($now)')
-    faultReady = @('if (@($fresh | Where-Object { @($_.containers | Where-Object { $_.ready -eq $true }).Count -gt 0 }).Count -gt 0) {', 'if ($false) {')
+    faultNames = @('foreach ($replica in $before) { $null = $names.Add([string]$replica.name) }', '$null = $before')
+    faultReadyBefore = @('foreach ($key in (Get-VLiteS8CampaignReady $before $null).list) { $null = $readyBefore.Add($key) }', '$null = $before')
+    faultReadyNew = @('if ((Get-VLiteS8CampaignReady $now $readyBefore).new -gt 0) {', 'if ($false) {')
+    faultReadyLast = @('if ($ready.new -gt 0) {', 'if ($false) {')
+    faultKept = @('elseif ($ready.kept -gt 0) {', 'elseif ($false) {')
     faultReplicaWait = @('$script:VLiteS8CampaignReplicaWaitSeconds = 600', '$script:VLiteS8CampaignReplicaWaitSeconds = 300')
-    faultOwnName = @('[Array]::IndexOf($names, [string]$_.replica) -ge 0 -and', '$true -and')
-    faultSameName = @('([Array]::IndexOf($knownNames, [string]$_.replica) -lt 0 -or [long]$_.time.UtcTicks -gt $after) })', '($true) })')
+    faultFromU = @('$from = $start.AddSeconds(-$script:VLiteS8CampaignUncertaintySeconds)', '$from = $start')
+    faultAfterU = @('$after = [long]$faultAt.AddSeconds($script:VLiteS8CampaignUncertaintySeconds).UtcTicks', '$after = [long]$faultAt.UtcTicks')
+    faultConsolePoll = @('$next = [long]$clock.AddSeconds($script:VLiteS8CampaignConsolePollSeconds).UtcTicks', '$next = [long]$clock.UtcTicks')
+    faultServing = @('$verdict = Get-VLiteS8CampaignWindowVerdict $read.lines $from $Context.servingAttempt', '$verdict = Get-VLiteS8CampaignWindowVerdict $read.lines $from $null')
+    faultClaim = @('if (@($verdict.claims).Count -gt 0) { $repetition.status = ''FAIL''', 'if ($false) { $repetition.status = ''FAIL''')
+    faultRefusalNew = @('Where-Object { -not $names.Contains([string]$_.replica) -and [long]$_.time.UtcTicks -gt $after -and', 'Where-Object { [long]$_.time.UtcTicks -gt $after -and')
+    faultRefusalAfter = @('[long]$_.time.UtcTicks -gt $after -and', '[long]$_.time.UtcTicks -ge $after -and')
+    faultRefusalIs = @('(Test-VLiteS8CampaignRefusalIs $_ $script:VLiteS8CampaignClaimed) })', '$true })')
+    faultRefusalClose = @('if ($refusals.Count -gt 0) { $repetition.refusal = Get-VLiteS8CampaignObservation $refusals[0]; break }', '$null = $refusals')
     faultUncertainty = @('$script:VLiteS8CampaignUncertaintySeconds = 5', '$script:VLiteS8CampaignUncertaintySeconds = 0')
-    faultOwnClaim = @('if (@($own | Where-Object { Test-VLiteS8CampaignClaim $_ }).Count -gt 0) {', 'if ($false) {')
-    faultOwnUnreadable = @('if (@($own | Where-Object { Test-VLiteS8CampaignUnreadable $_ ''witness'' }).Count -gt 0) {', 'if ($false) {')
+    faultCapped = @('elseif (@($verdict.capped).Count -gt 0) { $repetition.reason', 'elseif ($false) { $repetition.reason')
+    # S8-01's window (the review of 73b32006).
+    windowFrom = @('if ([long]$line.time.UtcTicks -lt [long]$From.UtcTicks) { continue }', 'if ($false) { continue }')
+    windowFromEdge = @('-lt [long]$From.UtcTicks) { continue }', '-le [long]$From.UtcTicks) { continue }')
+    windowServing = @('[string]::Equals([string]$line.event.nonce, [string]$Serving, [StringComparison]::Ordinal)) { continue }', '$false) { continue }')
+    windowServingNonce = @('[string]::Equals([string]$line.event.nonce, [string]$Serving, [StringComparison]::Ordinal)) { continue }', '$true) { continue }')
+    windowClaim = @('if (Test-VLiteS8CampaignClaim $line) { $claims.Add($line) }', 'if ($false) { $claims.Add($line) }')
+    windowUnreadable = @('elseif ((Test-VLiteS8CampaignUnreadable $line ''witness'') -or (Test-VLiteS8CampaignMaybeClaim $line)) { $capped.Add($line) }', 'elseif (Test-VLiteS8CampaignMaybeClaim $line) { $capped.Add($line) }')
+    windowMaybe = @('elseif ((Test-VLiteS8CampaignUnreadable $line ''witness'') -or (Test-VLiteS8CampaignMaybeClaim $line)) { $capped.Add($line) }', 'elseif (Test-VLiteS8CampaignUnreadable $line ''witness'') { $capped.Add($line) }')
     faultGwViolation = @('if ($null -ne $gwRevision.violation) {', 'if ($false) {')
     # campaign-driver.
-    driverShape = @('if ($job -isnot [string] -or $list -isnot [array] -or @($list | Where-Object { $_ -isnot [string] }).Count -gt 0) { throw ''s8_campaign_refused: executions'' }', '$null = $list')
+    driverShape = @('if ($job -isnot [string] -or $list -isnot [array] -or @($list | Where-Object { $_ -isnot [string] }).Count -gt 0 -or $listed.ContainsKey($job)) {', 'if ($listed.ContainsKey($job)) {')
+    driverCaseDup = @('-gt 0 -or $listed.ContainsKey($job)) {', '-gt 0) {')
+    driverCaseMap = @('$listed = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)', '$listed = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)')
     driverLatest = @('$latest[$record[''operationId'']] = $record', 'if (-not $latest.ContainsKey($record[''operationId''])) { $latest[$record[''operationId'']] = $record }')
     driverTerminal = @('[Array]::IndexOf([string[]]@(''Succeeded'', ''Failed''), [string]$record[''executionStatus'']) -lt 0', '[Array]::IndexOf([string[]]@(''Succeeded'', ''Failed'', ''Stopped''), [string]$record[''executionStatus'']) -lt 0')
     driverOne = @('if ($names.Count -ne 1 -or', 'if ($false -or')
-    driverForeign = @('if (-not $startedJobs.Contains([string]$job) -and @($Executions[$job]).Count -gt 0) { $foreign.Add([string]$job) }', '$null = $job')
+    driverForeign = @('if (-not $startedJobs.Contains($job) -and @($listed[$job]).Count -gt 0) { $foreign.Add($job) }', '$null = $job')
+    driverStartedCase = @('$startedJobs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)', '$startedJobs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)')
+    driverNoStarts = @('if ($started.Count -eq 0) {', 'if ($false) {')
+    driverUnlisted = @('if ($unlisted.Count -gt 0) {', 'if ($false) {')
+    driverAbsent = @('-not ([string]::Equals([string]$record[''result''], ''Absent'', [StringComparison]::Ordinal) -and', '-not ($true -and')
+    driverAbsentCase = @('[string]::Equals([string]$record[''result''], ''Absent'', [StringComparison]::Ordinal) -and', '[string]::Equals([string]$record[''result''], ''Absent'', [StringComparison]::OrdinalIgnoreCase) -and')
+    driverCleanup = @('[string]::Equals([string]$record[''cleanupState''], ''Confirmed'', [StringComparison]::Ordinal))) { $unlisted.Add($job) }', '$true)) { $unlisted.Add($job) }')
+    driverCleanupCase = @('[string]::Equals([string]$record[''cleanupState''], ''Confirmed'', [StringComparison]::Ordinal))) { $unlisted.Add($job) }', '[string]::Equals([string]$record[''cleanupState''], ''Confirmed'', [StringComparison]::OrdinalIgnoreCase))) { $unlisted.Add($job) }')
     driverFailFirst = @('if ($foreign.Count -gt 0) {', 'if ($foreign.Count -gt 0 -and $unknown.Count -eq 0) {')
     # The table's rows.
     rowsLanded = @('-or [Array]::IndexOf([string[]]$script:VLiteS8ScenarioPrerequisites, $item) -lt 0) { throw ''s8_campaign_refused: landed'' }', ') { throw ''s8_campaign_refused: landed'' }')
@@ -117,6 +161,249 @@ $mutantTable = [ordered]@{
     rowsCarried = @('''not-passed'' = ''NOT PASSED''', '''not-passed'' = ''NOT-PASSED''')
     rowsResidual = @('} elseif ($script:VLiteS8CampaignResiduals.Contains([string]$scenario.id)) {', '} elseif ($false) {')
     rowsWaiting = @('if ($waiting.Count -gt 0) { $row.status = ''NOT EXECUTED''; $row.reason = ''waits for '' + ($waiting -join '', '') }', '$null = $waiting')
+    # Slice 2: the lines (amendment A) and their constants.
+    reportMarker = @('$script:VLiteS8CampaignReportMarker = ''vlite.dd009-transfer-report/1''', '$script:VLiteS8CampaignReportMarker = ''vlite.dd009-transfer-report/2''')
+    workMarker = @('$script:VLiteS8CampaignWorkMarker = ''vlite.dd009-drv-work/1''', '$script:VLiteS8CampaignWorkMarker = ''vlite.dd009-drv-work/2''')
+    workOutcomes = @('$script:VLiteS8CampaignWorkOutcomes = @(''blocked'', ''transferred'', ''unknown'')', '$script:VLiteS8CampaignWorkOutcomes = @(''blocked'', ''transferred'', ''unknown'', ''landed'')')
+    errorMarker = @('$script:VLiteS8CampaignErrorMarker = ''{"error":''', '$script:VLiteS8CampaignErrorMarker = ''{"error":"''')
+    lineLength = @('$Line.Length -gt $script:VLiteS8CampaignLineMax -or', '$false -or')
+    linePrintable = @('$Line -cmatch ''[^\x20-\x7e]'' -or', '$false -or')
+    lineMarker = @('-not $Line.StartsWith($Marker + '' '', [StringComparison]::Ordinal)) { return $null }', '$false) { return $null }')
+    lineCanonical = @('if (-not [string]::Equals($canonical, $json, [StringComparison]::Ordinal) -or', 'if ($false -or')
+    lineSchema = @('-not [string]::Equals([string]$value[''schema''], $Marker, [StringComparison]::Ordinal)) { return $null }', '$false) { return $null }')
+    # The run identity, the prefix, the operation ID and 23(d).
+    identityValue = @('if ($Value[$pair[0]] -isnot [string] -or -not [string]::Equals($Value[$pair[0]], [string]$Identity[$pair[1]], [StringComparison]::Ordinal)) { return $false }', 'if ($Value[$pair[0]] -isnot [string]) { return $false }')
+    prefixEmpty = @('if ($Prefix.Length -eq 0) { return $true }', 'if ($Prefix.Length -eq 0) { return $false }')
+    prefixGrammar = @('if ($Prefix -cnotmatch ''\A(?:[A-Za-z0-9._-]+/)+\z'') { return $false }', 'if ($Prefix -cnotmatch ''\A(?:[A-Za-z0-9._-]*/)+\z'') { return $false }')
+    prefixDot = @('if ([string]::Equals($component, ''.'', [StringComparison]::Ordinal) -or [string]::Equals($component, ''..'', [StringComparison]::Ordinal)) { return $false }', 'if ([string]::Equals($component, ''..'', [StringComparison]::Ordinal)) { return $false }')
+    prefixDotDot = @('if ([string]::Equals($component, ''.'', [StringComparison]::Ordinal) -or [string]::Equals($component, ''..'', [StringComparison]::Ordinal)) { return $false }', 'if ([string]::Equals($component, ''.'', [StringComparison]::Ordinal)) { return $false }')
+    opSchema = @('$script:VLiteS8CampaignOperationSchema = ''vlite.tenant-operation/1''', '$script:VLiteS8CampaignOperationSchema = ''vlite.tenant-operation/2''')
+    opActor = @('$script:VLiteS8CampaignCliActor = ''cli:tenant-deployment''', '$script:VLiteS8CampaignCliActor = ''cli:tenant-deployments''')
+    opKey = @('if ($Key -cnotmatch ''\A[A-Za-z0-9._-]{1,256}\z'') { throw ''s8_campaign_refused: idempotency key'' }', 'if ($false) { throw ''s8_campaign_refused: idempotency key'' }')
+    opNul = @('$script:VLiteS8CampaignCliActor + [char]0 + $Key', '$script:VLiteS8CampaignCliActor + [char]10 + $Key')
+    opLength = @('return (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($text))).Substring(0, 32)', 'return (Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($text))).Substring(32, 32)')
+    notActivated = @('$script:VLiteS8CampaignNotActivated = ''vlite.not-activated/1''', '$script:VLiteS8CampaignNotActivated = ''vlite.not-activated/2''')
+    routeForm = @('if ($SeedReceiptDigest -cnotmatch ''\A[0-9a-f]{64}\z'') { throw ''s8_campaign_refused: seed receipt digest'' }', 'if ($false) { throw ''s8_campaign_refused: seed receipt digest'' }')
+    routeLf = @('$script:VLiteS8CampaignNotActivated + "`n" + $SeedReceiptDigest', '$script:VLiteS8CampaignNotActivated + "`r`n" + $SeedReceiptDigest')
+    # The seed receipt.
+    seedSchemaValue = @('$script:VLiteS8CampaignSeedReceiptSchema = ''vlite.tenant-seed-publish-receipt/2''', '$script:VLiteS8CampaignSeedReceiptSchema = ''vlite.tenant-seed-publish-receipt/1''')
+    seedDecode = @('try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($Product[''seed_receipt''][''bytes'']) } catch { $text = $null }', '$text = [Text.Encoding]::UTF8.GetString($Product[''seed_receipt''][''bytes''])')
+    seedSchema = @('if ($null -eq $value -or -not [string]::Equals([string]$value[''schema''], $script:VLiteS8CampaignSeedReceiptSchema, [StringComparison]::Ordinal) -or', 'if ($null -eq $value -or')
+    seedTenant = @('-not [string]::Equals([string]$value[''tenant_id''], $TenantId, [StringComparison]::Ordinal) -or -not (Test-VLiteS8CampaignIdentity $value $Identity) -or', '-not (Test-VLiteS8CampaignIdentity $value $Identity) -or')
+    seedIdentity = @('-not (Test-VLiteS8CampaignIdentity $value $Identity) -or', '$false -or')
+    seedEpochType = @('($value[''epoch''] -isnot [int] -and $value[''epoch''] -isnot [long]) -or [long]$value[''epoch''] -ne 1 -or', '[long]$value[''epoch''] -ne 1 -or')
+    seedEpoch = @('[long]$value[''epoch''] -ne 1 -or', '[long]$value[''epoch''] -lt 1 -or')
+    seedDigest = @('$value[''seed_receipt_digest''] -isnot [string] -or $value[''seed_receipt_digest''] -cnotmatch ''\A[0-9a-f]{64}\z'') {', '$value[''seed_receipt_digest''] -isnot [string]) {')
+    # transfer-report's line.
+    reportCode = @('$null -ne $value[''code''] -or -not [string]::Equals([string]$value[''profile'']', '-not [string]::Equals([string]$value[''profile'']')
+    reportProfile = @('-not [string]::Equals([string]$value[''profile''], ''disposable-v1'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportTenantId = @(('-not [string]::Equals([string]$value[''tenant_id''], $TenantId, [StringComparison]::Ordinal) -or' + "`n" + '        $tenant -isnot [Collections.IDictionary]'), ('$false -or' + "`n" + '        $tenant -isnot [Collections.IDictionary]'))
+    reportTenantKeys = @('-not [string]::Equals((Get-VLiteS8SortedKeys $tenant), ''reserved,routed'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportReservedType = @('$tenant[''reserved''] -isnot [bool] -or $tenant[''reserved''] -or', '$tenant[''reserved''] -or')
+    reportReserved = @('$tenant[''reserved''] -isnot [bool] -or $tenant[''reserved''] -or', '$tenant[''reserved''] -isnot [bool] -or')
+    reportRoutedType = @('$tenant[''routed''] -isnot [bool] -or $tenant[''routed''] -or', '$tenant[''routed''] -or')
+    reportRouted = @('$tenant[''routed''] -isnot [bool] -or $tenant[''routed''] -or', '$tenant[''routed''] -isnot [bool] -or')
+    reportAckKeys = @('-not [string]::Equals((Get-VLiteS8SortedKeys $ack), ''expected_epoch,expected_revision,report_id'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportAckEpochType = @('$ack[''expected_epoch''] -isnot [string] -or -not', '-not')
+    reportAckEpoch = @('-not [string]::Equals($ack[''expected_epoch''], ''1'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportAckRevision = @('$ack[''expected_revision''] -isnot [string] -or $ack[''expected_revision''] -cnotmatch ''\A[0-9a-f]{32}\z'' -or', '$ack[''expected_revision''] -isnot [string] -or')
+    reportAckId = @('$ack[''report_id''] -isnot [string] -or $ack[''report_id''] -cnotmatch ''\A[0-9a-f]{64}\z'' -or', '$ack[''report_id''] -isnot [string] -or')
+    reportTargetKeys = @('-not [string]::Equals((Get-VLiteS8SortedKeys $target), ($script:VLiteS8CampaignReportTarget -join '',''), [StringComparison]::Ordinal) -or', '$false -or')
+    reportTargetIdentity = @('-not (Test-VLiteS8CampaignIdentity $target $Identity) -or', '$false -or')
+    reportStoreId = @('$target[''authority_store_id''] -isnot [string] -or $target[''authority_store_id''] -cnotmatch ''\A[\x21-\x7e]{1,512}\z'' -or', '$target[''authority_store_id''] -isnot [string] -or')
+    reportPrefix = @('-not (Test-VLiteS8CampaignPrefix $target[''authority_prefix'']) -or', '$false -or')
+    reportGeneration = @('-not [string]::Equals([string]$target[''lifecycle_generation''], ''1'', [StringComparison]::Ordinal) -or', '$false -or')
+    reportId = @('-not [string]::Equals([string]$report[''report_id''], [string]$ack[''report_id''], [StringComparison]::Ordinal) -or', '$false -or')
+    reportEpochType = @('($report[''epoch''] -isnot [int] -and $report[''epoch''] -isnot [long]) -or', '$false -or')
+    reportEpoch = @('[long]$report[''epoch''] -ne 1 -or', '[long]$report[''epoch''] -lt 1 -or')
+    reportRevision = @('-not [string]::Equals([string]$report[''revision''], [string]$ack[''expected_revision''], [StringComparison]::Ordinal) -or', '$false -or')
+    reportScope = @('-not [string]::Equals([string]$report[''scope_id''], [string]$target[''scope_id''], [StringComparison]::Ordinal) -or', '$false -or')
+    reportLineage = @('-not [string]::Equals([string]$report[''lineage''], [string]$target[''lineage''], [StringComparison]::Ordinal)) {', '$false) {')
+    # xfer's TransferRequest.
+    requestRunIds = @('try { $ids = Get-VLiteS8RunIds ([string]$Plan.runId) } catch { throw ''s8_campaign_refused: transfer request'' }', '$ids = Get-VLiteS8RunIds ([string]$Plan.runId)')
+    requestTenant = @('$Plan.tenantId -isnot [string] -or $Plan.tenantId -cnotmatch ''\A[0-9a-f]{32}\z'' -or', '$Plan.tenantId -isnot [string] -or')
+    requestEnvironment = @('-not [string]::Equals([string]$environment, $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or', '$false -or')
+    requestRoute = @('$RouteReceiptDigest -cnotmatch ''\A[0-9a-f]{64}\z'' -or $Key', '$Key')
+    requestKey = @('-or $Key -cnotmatch ''\A[A-Za-z0-9._-]{1,256}\z'') {', ') {')
+    requestEnvValue = @('environment_resource_id = [string]$environment;', 'environment_resource_id = $script:VLiteS8EnvironmentId;')
+    requestTargetId = @('target_id = "vha-s8-$($Plan.runId)-w0" }', 'target_id = "vha-s8-$($Plan.runId)-gw" }')
+    # work's drv line and its outcome.
+    workAttemptForm = @('($null -ne $attempt -and ($attempt -isnot [string] -or $attempt -cnotmatch ''\A[A-Za-z0-9._-]{1,128}\z'')) -or', '$false -or')
+    workCodeForm = @('($null -ne $code -and ($code -isnot [string] -or $code -cnotmatch ''\A[a-z0-9_]{1,64}\z'')) -or', '$false -or')
+    workOperationForm = @('($null -ne $operation -and ($operation -isnot [string] -or $operation -cnotmatch ''\A[0-9a-f]{32}\z'')) -or', '$false -or')
+    workOutcomeForm = @('($null -ne $outcome -and [Array]::IndexOf([string[]]$script:VLiteS8CampaignWorkOutcomes, [string]$outcome) -lt 0) -or', '$false -or')
+    workTenantForm = @('($null -ne $tenant -and ($tenant -isnot [string] -or $tenant -cnotmatch ''\A[0-9a-f]{32}\z'')) -or', '$false -or')
+    workAttemptXor = @('(($null -eq $attempt) -xor ($null -eq $operation)) -or', '$false -or')
+    workNullCode = @('($null -eq $code -and ($null -eq $operation -or $null -eq $outcome -or $null -eq $tenant)) -or', '$false -or')
+    workEarly = @('($null -eq $operation -and ($null -eq $code -or $null -ne $outcome -or $null -ne $tenant -or $null -ne $transfer))) {', '$false) {')
+    workTransferKeys = @('-not [string]::Equals((Get-VLiteS8SortedKeys $transfer), ($script:VLiteS8CampaignWorkTransfer -join '',''), [StringComparison]::Ordinal) -or', '$false -or')
+    workTransferOutcome = @('-not [string]::Equals([string]$outcome, ''transferred'', [StringComparison]::Ordinal) -or', '$false -or')
+    workEndedType = @('$transfer[''ended''] -isnot [bool] -or $transfer[''journal_recorded'']', '$transfer[''journal_recorded'']')
+    workJournalType = @(' -or $transfer[''journal_recorded''] -isnot [bool] -or', ' -or')
+    workEpochType = @('($transfer[''epoch''] -isnot [int] -and $transfer[''epoch''] -isnot [long]) -or', '$false -or')
+    workEpoch = @('[long]$transfer[''epoch''] -lt 1 -or', '[long]$transfer[''epoch''] -lt 0 -or')
+    workPhaseTwo = @('$transfer[''phase_two_operation_id''] -isnot [string] -or $transfer[''phase_two_operation_id''] -cnotmatch ''\A[0-9a-f]{64}\z'' -or', '$transfer[''phase_two_operation_id''] -isnot [string] -or')
+    workReceipt = @('$transfer[''receipt_digest''] -isnot [string] -or $transfer[''receipt_digest''] -cnotmatch ''\A[0-9a-f]{64}\z'' -or', '$transfer[''receipt_digest''] -isnot [string] -or')
+    workPending = @('($null -ne $transfer[''suffix_pending''] -and ($transfer[''suffix_pending''] -isnot [string] -or $transfer[''suffix_pending''] -cnotmatch ''\A[\x20-\x7e]{1,256}\z'')))) {', '$false)) {')
+    outcomeTerminal = @('if (-not $succeeded -and -not [string]::Equals($status, ''Failed'', [StringComparison]::Ordinal)) {', 'if ($false) {')
+    outcomeFound = @('if ($Read -isnot [Collections.IDictionary] -or -not [string]::Equals([string]$Read[''status''], ''Found'', [StringComparison]::Ordinal) -or', 'if ($Read -isnot [Collections.IDictionary] -or')
+    outcomeOneLine = @('if (@($Read[''lines''].PSBase.Keys).Count -eq 1) { $value = ConvertFrom-VLiteS8CampaignWork $Read[''lines''][$script:VLiteS8CampaignWorkMarker] }', '$value = ConvertFrom-VLiteS8CampaignWork $Read[''lines''][$script:VLiteS8CampaignWorkMarker]')
+    outcomeExit = @('if ($succeeded -xor ($null -eq $value[''code''])) {', 'if ($false) {')
+    outcomeOperation = @('if (($null -ne $value[''operation_id''] -and -not [string]::Equals([string]$value[''operation_id''], $OperationId, [StringComparison]::Ordinal)) -or', 'if ($false -or')
+    outcomeTenant = @('($null -ne $value[''tenant_id''] -and -not [string]::Equals([string]$value[''tenant_id''], $TenantId, [StringComparison]::Ordinal))) {', '$false) {')
+    outcomeRefused = @('if ($null -eq $value[''outcome'']) { $result.outcome = ''refused''', 'if ($false) { $result.outcome = ''refused''')
+    outcomeNoT = @('if ($null -eq $value[''transfer'']) { $result.reason = ''its drv-work line says transferred without T''; return $result }', 'if ($false) { $result.reason = ''its drv-work line says transferred without T''; return $result }')
+    outcomeJournal = @('if (-not $value[''transfer''][''journal_recorded'']) {', 'if ($false) {')
+    outcomeBlocked = @('if ([string]::Equals($result.outcome, ''blocked'', [StringComparison]::Ordinal)) { $result.reason = ''T was not dispatched and cannot be'' }', 'if ($false) { $result.reason = ''T was not dispatched and cannot be'' }')
+    # AD-C9: a refused xfer's or stage's line, and its verdict.
+    stepQueryGrammar = @('try { Assert-VLiteS8LogExecution $JobName $ExecutionName } catch { throw ''s8_campaign_refused: step query'' }', '$null = $JobName')
+    stepRowShape = @('if ($row -isnot [Collections.IDictionary]) { throw ''s8_campaign_refused: step row'' }', 'if ($false) { throw ''s8_campaign_refused: step row'' }')
+    stepRowColumns = @('if ($row[$column] -isnot [string]) { throw ''s8_campaign_refused: step row'' }', 'if ($false) { throw ''s8_campaign_refused: step row'' }')
+    stepRowEnv = @(('-not [string]::Equals($row[''_ResourceId''], $script:VLiteS8EnvironmentId, [StringComparison]::OrdinalIgnoreCase) -or' + "`n" + '            -not [string]::Equals($row[''JobName''], $JobName, [StringComparison]::Ordinal) -or'), ('$false -or' + "`n" + '            -not [string]::Equals($row[''JobName''], $JobName, [StringComparison]::Ordinal) -or'))
+    stepRowJob = @('-not [string]::Equals($row[''JobName''], $JobName, [StringComparison]::Ordinal) -or', '$false -or')
+    stepRowExecution = @('-not $row[''ContainerGroupName''].StartsWith($ExecutionName + ''-'', [StringComparison]::Ordinal) -or', '$false -or')
+    stepRowReplica = @('$row[''ContainerGroupName''].Length -le $ExecutionName.Length + 1) {', '$false) {')
+    stepErrorMarker = @('if (-not $log.StartsWith($script:VLiteS8CampaignErrorMarker, [StringComparison]::Ordinal)) { continue }', 'if ($false) { continue }')
+    stepErrorType = @('if ($null -ne $value -and $value[''error''] -is [string]) {', 'if ($null -ne $value) {')
+    stepErrorCode = @('$match = [regex]::Match($value[''error''], ''\A([a-z0-9_]{1,64}): '')', '$match = [regex]::Match($value[''error''], ''\A([A-Za-z0-9_]{1,64}): '')')
+    stepTwo = @('if ($unreadable -or $codes.Count -gt 1) {', 'if ($unreadable) {')
+    stepPollStop = @('if (-not [string]::Equals($found.status, ''None'', [StringComparison]::Ordinal) -or', 'if ($false -or')
+    stepLineWait = @('$script:VLiteS8CampaignStepLineWaitSeconds = 900', '$script:VLiteS8CampaignStepLineWaitSeconds = 600')
+    retryLater = @('$script:VLiteS8CampaignRetryLater = @(''admin_dir_busy'', ''drv_request_missing'', ''drv_request_unavailable'')', '$script:VLiteS8CampaignRetryLater = @(''drv_request_missing'', ''drv_request_unavailable'')')
+    indeterminateList = @('return ([Array]::IndexOf([string[]]$script:VLiteS8CampaignRetryLater, $Code) -ge 0 -or $Code -cmatch', 'return ($Code -cmatch')
+    indeterminateSuffix = @(' -or $Code -cmatch ''_(?:unavailable|indeterminate)\z'')', ')')
+    indeterminateAnchor = @('''_(?:unavailable|indeterminate)\z''', '''_(?:unavailable|indeterminate)''')
+    verdictNone = @('if ([string]::Equals([string]$Refusal.status, ''None'', [StringComparison]::Ordinal)) {', 'if ($false) {')
+    verdictFound = @('if (-not [string]::Equals([string]$Refusal.status, ''Found'', [StringComparison]::Ordinal)) {', 'if ($false) {')
+    verdictRetry = @('return [ordered]@{ retry = $true; status = ''INCOMPLETE''', 'return [ordered]@{ retry = $false; status = ''INCOMPLETE''')
+    # The request steps and w0's readiness (AD-C10, R-C3).
+    attempts = @('$script:VLiteS8CampaignAttempts = 2', '$script:VLiteS8CampaignAttempts = 1')
+    requestGate = @('$null = & $Seams.StepGate $Step', '$null = $Step')
+    requestRecorded = @('    $Steps.Add($record)', '    $null = $record')
+    requestResultStep = @('if ($result -isnot [Collections.IDictionary] -or -not [string]::Equals([string]$result[''step''], $Step, [StringComparison]::Ordinal) -or', 'if ($result -isnot [Collections.IDictionary] -or')
+    requestResultN = @('($result[''n''] -isnot [int] -and $result[''n''] -isnot [long]) -or $result[''n''] -lt 0 -or $result[''n''] -gt 9 -or', '$false -or')
+    requestResultFields = @('$result[''job''] -isnot [string] -or $result[''execution''] -isnot [string] -or $result[''status''] -isnot [string]) {', '$false) {')
+    readyRevision = @('if ($null -eq $revision -or $null -ne $revision.violation) {', 'if ($null -eq $revision) {')
+    readyAny = @('$ready = ($null -ne $replicas -and @($replicas | Where-Object { @($_.containers | Where-Object { $_.ready -eq $true }).Count -gt 0 }).Count -gt 0)', '$ready = ($null -ne $replicas -and @($replicas | Where-Object { @($_.containers | Where-Object { $null -ne $_.ready }).Count -gt 0 }).Count -gt 0)')
+    readyFirst = @('if ($ready -and $null -eq $firstReady) { $firstReady = $response }', 'if ($ready) { $firstReady = $response }')
+    readyStop = @('if ($ready -and [long]$request.UtcTicks -ge [long]$firstReady.AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds).UtcTicks) { break }', 'if ($ready) { break }')
+    readyDeadline = @('if ([long]$response.UtcTicks -ge $deadline) { break }', 'if ([long]$response.UtcTicks -gt $deadline) { break }')
+    readySeconds = @('$script:VLiteS8CampaignReadinessSeconds = 2', '$script:VLiteS8CampaignReadinessSeconds = 3')
+    readyWait = @('$script:VLiteS8CampaignReadyWaitSeconds = 900', '$script:VLiteS8CampaignReadyWaitSeconds = 600')
+    # The transfer: xfer, work, stage and the suffix.
+    xferAccepted = @('$attempt.record.outcome = ''accepted''; $accepted = $true; break', '$attempt.record.outcome = ''accepted''; $accepted = $false; break')
+    xferTerminal = @('$attempt.record.outcome = ''unknown''; $transfer.reason = ''xfer''''s execution has no terminal status''; return $transfer', '$attempt.record.outcome = ''unknown''')
+    xferRetry = @(('        if (-not $verdict.retry) { break }' + "`n" + '    }' + "`n" + '    if (-not $accepted)'), ('        break' + "`n" + '    }' + "`n" + '    if (-not $accepted)'))
+    xferVerdict = @('if (-not $accepted) { $transfer.status = $verdict.status;', 'if (-not $accepted) { $transfer.status = ''FAIL'';')
+    workReadiness = @('if ([Array]::IndexOf([string[]]@(''Succeeded'', ''Failed''), [string]$attempt.result[''status'']) -ge 0) { $transfer.readiness', '$null = $attempt; if ($true) { $transfer.readiness')
+    workRetryRefused = @('if (-not ([string]::Equals($work.outcome, ''refused'', [StringComparison]::Ordinal) -and', 'if (-not ($true -and')
+    workRetryCode = @('[Array]::IndexOf([string[]]$script:VLiteS8CampaignRetryLater, [string]$work.code) -ge 0)) { break }', '$true)) { break }')
+    workUnrecordedWhere = @('if ([Array]::IndexOf([string[]]@(''landed'', ''unrecorded''), [string]$work.outcome) -ge 0) {', 'if ([Array]::IndexOf([string[]]@(''landed''), [string]$work.outcome) -ge 0) {')
+    workVerdictBlocked = @('if ([string]::Equals($work.outcome, ''blocked'', [StringComparison]::Ordinal) -or', 'if ($false -or')
+    workVerdictRefused = @('([string]::Equals($work.outcome, ''refused'', [StringComparison]::Ordinal) -and -not (Test-VLiteS8CampaignIndeterminate $work.code))) { $transfer.status = ''FAIL'' }', '$false) { $transfer.status = ''FAIL'' }')
+    workEpochTwo = @('if ([long]$transfer.epoch -ne 2) {', 'if ($false) {')
+    stageCatch = @('try { $stage = ConvertFrom-VLiteS8C4StageLine ([string[]]@($read[''lines''][$script:VLiteS8CampaignStageMarker])) $State.binding $State.operationId } catch { $stage = $null }', '$stage = ConvertFrom-VLiteS8C4StageLine ([string[]]@($read[''lines''][$script:VLiteS8CampaignStageMarker])) $State.binding $State.operationId')
+    stageTerminal = @('if (-not [string]::Equals($status, ''Failed'', [StringComparison]::Ordinal)) { $attempt.record.outcome = ''unknown''; $transfer.suffixState = ''stage unknown''; break }', 'if ($false) { $attempt.record.outcome = ''unknown''; $transfer.suffixState = ''stage unknown''; break }')
+    stageRetry = @(('        $transfer.suffixState = $verdict.reason' + "`n" + '        if (-not $verdict.retry) { break }'), ('        $transfer.suffixState = $verdict.reason' + "`n" + '        break'))
+    suffixRouteEpoch = @('$State.lineage $transfer.epoch $State.appResourceId', '$State.lineage 3 $State.appResourceId')
+    suffixLive = @('if ($live -isnot [Collections.IDictionary] -or $live[''Ref''] -isnot [Collections.IDictionary]) {', 'if ($false) {')
+    suffixFence = @('suffix_fence = [long]$stage.fence;', 'suffix_fence = [long]$stage.fence + 1;')
+    suffixRefusedState = @('if ([string]::Equals($suffix.outcome, ''refused'', [StringComparison]::Ordinal)) { $transfer.suffixState = "suffix refused $($suffix.code)" }', 'if ($false) { $transfer.suffixState = "suffix refused $($suffix.code)" }')
+    suffixPending = @('if ($null -ne $line[''suffix_pending'']) { $transfer.suffixState = [string]$line[''suffix_pending''] }', 'if ($false) { $transfer.suffixState = [string]$line[''suffix_pending''] }')
+    suffixEnded = @('elseif ($line[''ended'']) { $transfer.suffixState = ''ended'' }', 'elseif ($false) { $transfer.suffixState = ''ended'' }')
+    # Rows 9 and 10: the serving read, S8-03 and S8-04.
+    receiptWait = @('$script:VLiteS8CampaignReceiptWaitSeconds = 1200', '$script:VLiteS8CampaignReceiptWaitSeconds = 600')
+    servingEpoch = @('[string]::Equals([string]$_.event.event, ''writer_image_receipt'', [StringComparison]::Ordinal) -and [long]$_.event.E -eq 2 }) | Select-Object -First 1', '[string]::Equals([string]$_.event.event, ''writer_image_receipt'', [StringComparison]::Ordinal) -and [long]$_.event.E -ge 2 }) | Select-Object -First 1')
+    servingConfirmed = @('[string]::Equals([string]$_.admission.event, ''writer_archive_baseline_confirmed'', [StringComparison]::Ordinal) -and', '[string]::Equals([string]$_.admission.event, ''writer_first_head_published'', [StringComparison]::Ordinal) -and')
+    servingAttempt = @('[string]::Equals([string]$_.admission.attemptPrefix, $prefix, [StringComparison]::Ordinal) }).Count -gt 0', '$true }).Count -gt 0')
+    servingDeadline = @('if ($done -or [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).UtcTicks -ge $deadline) {', 'if ($done -or [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).UtcTicks -gt $deadline) {')
+    s803Landed = @('if (-not $Transfer.landed) { return', 'if ($false) { return')
+    s803AtTwo = @('$atTwo = @($claims | Where-Object { [long]$_.event.E -eq 2 })', '$atTwo = @($claims | Where-Object { [long]$_.event.E -ge 2 })')
+    s803Nonce = @('$null = $attempts.Add([string]$claim.event.nonce)', '$null = $attempts.Add([string]$claim.event.E)')
+    s803OtherEpoch = @('if ($atTwo.Count -lt $claims.Count) {', 'if ($false) {')
+    s803Second = @('elseif ($attempts.Count -gt 1) {', 'elseif ($attempts.Count -gt 2) {')
+    s803NoReceipt = @('elseif ($atTwo.Count -gt 0 -and $null -eq $receipt) {', 'elseif ($false) {')
+    s803Hidden = @('elseif ($hidden.Count -gt 0) { $row = New-VLiteS8CampaignOutcome ''INCOMPLETE'' ''an unreadable witness line'' $observations }', 'elseif ($false) { $row = New-VLiteS8CampaignOutcome ''INCOMPLETE'' ''an unreadable witness line'' $observations }')
+    s803Maybe = @('elseif ($maybe.Count -gt 0) { $row', 'elseif ($false) { $row')
+    s803Receipt = @('if (-not [string]::Equals([string]$row.status, ''PASS'', [StringComparison]::Ordinal)) { $receipt = $null }', 'if ($false) { $receipt = $null }')
+    s804NoReceipt = @('if ($null -eq $Receipt) { return', 'if ($false) { return')
+    s804ElsewhereEpoch = @('[long]$_.admission.epoch -ne 2 -or -not', '-not')
+    s804ElsewhereAttempt = @('-or -not [string]::Equals([string]$_.admission.attemptPrefix, $prefix, [StringComparison]::Ordinal) })', '})')
+    s804Early = @('if (@($samples | Where-Object { $_.ready -eq $true -and [long]$_.responseUtc.UtcTicks -lt $early }).Count -gt 0) {', 'if ($false) {')
+    s804EarlyBound = @('[long]$_.responseUtc.UtcTicks -lt $early', '[long]$_.responseUtc.UtcTicks -le $early')
+    s804EarlyU = @('$early = [long]$confirmed.time.AddSeconds(-$u).UtcTicks', '$early = [long]$confirmed.time.UtcTicks')
+    s804Unreadable = @('if (@(@($Lines) | Where-Object { Test-VLiteS8CampaignUnreadable $_ ''admission'' }).Count -gt 0) {', 'if ($false) {')
+    s804Head = @('if ($null -eq $head -or $null -eq $confirmed) {', 'if ($null -eq $confirmed) {')
+    s804Order = @('if ([long]$confirmed.time.UtcTicks -lt [long]$head.time.UtcTicks) {', 'if ($false) {')
+    s804From = @('$from = [long]$Receipt.time.AddSeconds($u).UtcTicks', '$from = [long]$Receipt.time.UtcTicks')
+    s804Until = @('$until = [long]$confirmed.time.AddSeconds(-$u).UtcTicks', '$until = [long]$confirmed.time.UtcTicks')
+    s804After = @('$after = [long]$confirmed.time.AddSeconds($u).UtcTicks', '$after = [long]$confirmed.time.UtcTicks')
+    s804Readable = @('$_.readable -eq $true -and $_.ready -eq $false -and', '$_.ready -eq $false -and')
+    # S8-01's sequence, phase 2's report line, the inputs and the campaign.
+    faultOrder = @('$script:VLiteS8CampaignFaults = @(''revision-restart'', ''replica-deletion'', ''emptydir-loss'', ''scale-zero-one'')', '$script:VLiteS8CampaignFaults = @(''replica-deletion'', ''revision-restart'', ''emptydir-loss'', ''scale-zero-one'')')
+    s801Gate = @('$null = & $Seams.StepGate $fault', '$null = $fault')
+    s801Stop = @('if (-not [string]::Equals([string]$repetition.status, ''PENDING'', [StringComparison]::Ordinal)) {', 'if ($false) {')
+    s801Live = @('$list = $Repetitions', '$list = $null')
+    sweepAny = @('if ($faulted.Count -gt 0) {', 'if ($true) {')
+    sweepFaulted = @('Where-Object { @($_.actions).Count -gt 0 })', 'Where-Object { $true })')
+    sweepSleep = @(('& $Seams.Sleep $script:VLiteS8CampaignConsolePollSeconds' + "`n" + '        $from = (ConvertTo-VLiteS8CampaignTime $faulted[0]'), ('$null = $Seams' + "`n" + '        $from = (ConvertTo-VLiteS8CampaignTime $faulted[0]'))
+    sweepFrom = @('$from = (ConvertTo-VLiteS8CampaignTime $faulted[0].windowStart)', '$from = (ConvertTo-VLiteS8CampaignTime $faulted[$faulted.Count - 1].windowStart)')
+    sweepFromU = @('$faulted[0].windowStart).AddSeconds(-$script:VLiteS8CampaignUncertaintySeconds)', '$faulted[0].windowStart).AddSeconds(0)')
+    sweepServing = @('$verdict = Get-VLiteS8CampaignWindowVerdict $read.lines $from $State.servingAttempt', '$verdict = Get-VLiteS8CampaignWindowVerdict $read.lines $from $null')
+    sweepClaim = @(('if (@($verdict.claims).Count -gt 0) {' + "`n" + '            if (-not'), ('if ($false) {' + "`n" + '            if (-not'))
+    sweepFailKeep = @('if (-not [string]::Equals($status, ''FAIL'', [StringComparison]::Ordinal)) { $status = ''FAIL''', 'if ($true) { $status = ''FAIL''')
+    sweepCapped = @('} elseif (@($verdict.capped).Count -gt 0 -and [string]::Equals($status, ''PENDING'', [StringComparison]::Ordinal)) {', '} elseif ($false) {')
+    sweepCappedPending = @('-gt 0 -and [string]::Equals($status, ''PENDING'', [StringComparison]::Ordinal)) {', '-gt 0) {')
+    reportLineSha = @('if (-not [string]::Equals([string]$ref[''raw_sha256''], (Get-VLiteS8Sha256 $bytes), [StringComparison]::Ordinal) -or', 'if ($false -or')
+    reportLineLengthType = @('($ref[''byte_length''] -isnot [int] -and $ref[''byte_length''] -isnot [long]) -or', '$false -or')
+    reportLineLength = @('[long]$ref[''byte_length''] -ne $bytes.Length) {', '$false) {')
+    seamFault = @('''D9Step'', ''Fault'', ''ListExecutions''', '''D9Step'', ''ListExecutions''')
+    inputsSeams = @('foreach ($name in $script:VLiteS8CampaignSeams) { if ($Seams[$name] -isnot [scriptblock]) { throw "s8_campaign_refused: $name" } }', '$null = $Seams')
+    inputsRetention = @('if ($retention -isnot [Collections.IDictionary] -or $retention[''Publish''] -isnot [scriptblock] -or $retention[''refs''] -isnot [Collections.IDictionary] -or', 'if ($retention -isnot [Collections.IDictionary] -or')
+    inputsPlanRun = @('$plan[''runId''] -isnot [string] -or $plan[''runId''] -cnotmatch ''\A[0-9a-f]{12}\z'' -or', '$plan[''runId''] -isnot [string] -or')
+    inputsPlanTenant = @('$plan[''tenantId''] -isnot [string] -or $plan[''tenantId''] -cnotmatch ''\A[0-9a-f]{32}\z'' -or $plan[''image'']', '$plan[''tenantId''] -isnot [string] -or $plan[''image'']')
+    inputsPlanImage = @('$plan[''image''][''reference''] -isnot [string]) { throw ''s8_campaign_refused: plan'' }', '$false) { throw ''s8_campaign_refused: plan'' }')
+    inputsLedger = @('if ($Context[''ledger''] -isnot [Collections.Generic.List[object]]) { throw ''s8_campaign_refused: ledger'' }', 'if ($false) { throw ''s8_campaign_refused: ledger'' }')
+    inputsIdentity = @('try { Assert-VLiteS8RunIdentity $Context[''identity''] } catch { throw ''s8_campaign_refused: identity'' }', '$null = $Context[''identity'']')
+    inputsNotBefore = @('$null = ConvertTo-VLiteS8CampaignTime $Context[''notBeforeUtc'']', '$null = $Context[''notBeforeUtc'']')
+    inputsWindowOrder = @('-lt [long](ConvertTo-VLiteS8CampaignTime $window[''startUtc'']).UtcTicks) {', '-lt [long](ConvertTo-VLiteS8CampaignTime $window[''endUtc'']).UtcTicks) {')
+    inputsBinding = @('if ($Context[''bindingRef''] -isnot [Collections.IDictionary]) { throw ''s8_campaign_refused: bindingRef'' }', 'if ($false) { throw ''s8_campaign_refused: bindingRef'' }')
+    inputsFoundation = @('if ($foundation -isnot [Collections.IDictionary] -or -not [string]::Equals([string]$foundation[''result''], ''CANDIDATE'', [StringComparison]::Ordinal) -or', 'if ($foundation -isnot [Collections.IDictionary] -or')
+    inputsFoundationParts = @('$foundation[''packet''] -isnot [Collections.IDictionary] -or $foundation[''binding''] -isnot [Collections.IDictionary]) { throw ''s8_campaign_refused: phase2'' }', '$false) { throw ''s8_campaign_refused: phase2'' }')
+    inputsRoute = @('try { $null = ConvertTo-VLiteS8SuccessorRoute $plan[''tenantId''] (''https://'' + [string]$successor[''fqdn'']) $successor[''audience''] ([string]$identity[''lineage'']) 2 $app }', 'try { $null = $app }')
+    inputsKey = @('$key = "vlite-s8-$($plan[''runId''])-bootstrap"', '$key = "vlite-s8-$($plan[''runId''])-bootstrap2"')
+    campaignGateD9 = @('$null = & $Seams.StepGate ''d9''', '$null = ''d9''')
+    campaignAcceptance = @('if ($d9 -isnot [Collections.IDictionary] -or $d9[''acceptance''] -isnot [Collections.IDictionary]) { throw ''D9 returned no acceptance'' }', 'if ($false) { throw ''D9 returned no acceptance'' }')
+    campaignOpenTransfer = @('if ((& $open ''S8-03'') -or (& $open ''S8-04'') -or (& $open ''S8-01'')) {', 'if ($false) {')
+    campaignServingLanded = @('if ($transfer.landed) { $serving = Read-VLiteS8CampaignServing $Context $Seams; $servingLines = $serving.lines }', '$serving = Read-VLiteS8CampaignServing $Context $Seams; $servingLines = $serving.lines')
+    campaignS804Landed = @('if ($transfer.landed) { & $set ''S8-04''', 'if ($true) { & $set ''S8-04''')
+    campaignS801Receipt = @('                if ($null -ne $s803.receipt) {', '                if ($true) {')
+    campaignServing = @('$state.servingAttempt = [string]$s803.receipt.event.nonce', '$state.servingAttempt = $null')
+    campaignLive = @('$byId[''S8-01''].observations = [ordered]@{ repetitions = $live }', '$null = $live')
+    campaignDriverJobs = @('foreach ($job in @(@($state.plan[''resources'']) | Where-Object { $_ -is [Collections.IDictionary] -and $null -ne $_[''requestStep''] })) {', 'foreach ($job in @(@($state.plan[''resources'']) | Where-Object { $_ -is [Collections.IDictionary] -and $null -eq $_[''requestStep''] })) {')
+    campaignStopRows = @('foreach ($row in $rows) { if ($null -eq $row.status) { $row.status = ''NOT EXECUTED''; $row.reason = "stopped at $at" } }', '$null = $rows')
+    campaignStopAt = @('$at = ''transfer''', '$at = ''d9''')
+    # -Mode Plan's campaign commands.
+    queryTimespanCut = @('$url = $url.Substring(0, $url.LastIndexOf(''&timespan='', [StringComparison]::Ordinal))', '$url = $url.Substring(0, $url.LastIndexOf(''&timespan='', [StringComparison]::Ordinal) + 1)')
+    queryExecution = @('if ($Execution.Length -gt 0) { $url = $url.Replace("$Execution-", "$script:VLiteS8ExecutionPlaceholder-") }', '$null = $Execution')
+    queryWitness = @('$urls[''w0-witness''] = Get-VLiteS8CampaignQueryUrl $Plan (Get-VLiteS8CampaignConsoleQuery $w0 @($script:VLiteS8CampaignMarkers.witness)) ''''', '$urls[''w0-witness''] = Get-VLiteS8CampaignQueryUrl $Plan (Get-VLiteS8CampaignConsoleQuery $w0 @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness)) ''''')
+    queryAdmission = @('$urls[''w0-admission''] = Get-VLiteS8CampaignQueryUrl $Plan (Get-VLiteS8CampaignConsoleQuery $w0 @($script:VLiteS8CampaignMarkers.admission)) ''''', '$urls[''w0-admission''] = Get-VLiteS8CampaignQueryUrl $Plan (Get-VLiteS8CampaignConsoleQuery $w0 @($script:VLiteS8CampaignMarkers.witness, $script:VLiteS8CampaignMarkers.admission)) ''''')
+    servingReads = @('foreach ($name in @(''witness'', ''admission'')) {', 'foreach ($name in @(''admission'', ''witness'')) {')
+    servingOneRead = @('foreach ($name in @(''witness'', ''admission'')) {', 'foreach ($name in @(''witness'')) {')
+    servingFilter = @('foreach ($line in @($read.lines)) { if ([string]::Equals([string]$line.marker, $name, [StringComparison]::Ordinal)) { $lines.Add($line) } }', 'foreach ($line in @($read.lines)) { if ($true) { $lines.Add($line) } }')
+    servingFilterKind = @('foreach ($line in @($read.lines)) { if ([string]::Equals([string]$line.marker, $name, [StringComparison]::Ordinal)) { $lines.Add($line) } }', 'foreach ($line in @($read.lines)) { if ([string]::Equals([string]$line.kind, $name, [StringComparison]::Ordinal)) { $lines.Add($line) } }')
+    servingMarker = @('$read = Read-VLiteS8CampaignConsole $Seams $app @($script:VLiteS8CampaignMarkers[$name]) $Context.notBeforeUtc $Context.identity', '$read = Read-VLiteS8CampaignConsole $Seams $app @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers[$name]) $Context.notBeforeUtc $Context.identity')
+    commandWitnessRow = @('$serving = New-VLiteS8UrlCommand ''run'' ''S8-03'' ''GET'' $urls[''w0-witness''] ''console''', '$serving = New-VLiteS8UrlCommand ''run'' ''S8-04'' ''GET'' $urls[''w0-witness''] ''console''')
+    commandAdmissionRow = @('$serving = New-VLiteS8UrlCommand ''run'' ''S8-04'' ''GET'' $urls[''w0-admission''] ''console''', '$serving = New-VLiteS8UrlCommand ''run'' ''S8-03'' ''GET'' $urls[''w0-admission''] ''console''')
+    queryRefusalSteps = @('if ([Array]::IndexOf([string[]]@(''xfer'', ''stage''), $step) -ge 0) {', 'if ([Array]::IndexOf([string[]]@(''xfer'', ''stage'', ''work''), $step) -ge 0) {')
+    queryOutputs = @('$outputs = [ordered]@{ work = $script:VLiteS8CampaignWorkMarker; stage = $script:VLiteS8CampaignStageMarker; suffix = $script:VLiteS8CampaignWorkMarker }', '$outputs = [ordered]@{ work = $script:VLiteS8CampaignWorkMarker; stage = $script:VLiteS8CampaignStageMarker }')
+    commandsS802 = @('foreach ($role in @(''w0'', ''gw'')) { $commands.Add((New-VLiteS8ArmCommand ''run'' ''S8-02'' ''GET'' (Get-VLiteS8ArmExactPath $ids.apps[$role]) ''app'')) }', '$null = $ids')
+    commandsRefusal = @('if ($name.EndsWith(''-refusal'', [StringComparison]::Ordinal)) {', 'if ($false) {')
+    commandsPublish = @('foreach ($object in @(''the transfer request'', ''the successor route'')) {', 'foreach ($object in @(''the transfer request'')) {')
+    commandsFaultTarget = @('foreach ($action in @(Get-VLiteS8FaultActions $Plan ([ordered]@{ fault = $fault; target = ''w0'' }))) {', 'foreach ($action in @(Get-VLiteS8FaultActions $Plan ([ordered]@{ fault = $fault; target = ''gw'' }))) {')
+    commandsGw = @('foreach ($role in @(''w0'', ''gw'')) { $commands.Add((New-VLiteS8ArmCommand ''run'' ''S8-01'' ''GET'' $revisions[$role] ''revisions'')) }', '$commands.Add((New-VLiteS8ArmCommand ''run'' ''S8-01'' ''GET'' $revisions[''w0''] ''revisions''))')
+    commandsGwReplicas = @('$commands.Add((New-VLiteS8ArmCommand ''run'' ''S8-01'' ''GET'' $replicas[''gw''] ''replicas''))', '$null = $replicas')
+    commandsDriver = @('$commands.Add((New-VLiteS8ArmCommand ''run'' ''campaign-driver'' ''GET'' (Get-VLiteS8ArmJobPath ([string]$entry[''id'']) ''executions'') ''executions''))', '$null = $entry')
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -232,6 +519,8 @@ $lineReceipt = New-WitnessLine 'receipt'
 $lineQuarantine = New-WitnessLine 'quarantine'
 $lineForeignReceipt = New-WitnessLine 'receipt' 'ffffffffffffffff'
 $lineClaimedQuarantine = New-WitnessLine 'quarantine' -Stage 'claimed'
+$lineIntentQuarantine = New-WitnessLine 'quarantine' -Stage 'intent'
+$lineReceiptOther = $lineReceipt.Replace(('e' * 32), ('7' * 32))
 function New-Row([string]$Time, [string]$Log, [string]$Replica = $script:Fx.w0Rep1, [string]$Revision = $script:Fx.w0Rev, [string]$App = $script:Fx.w0App) {
     return @{ TimeGenerated = $Time; ContainerAppName = $App; RevisionName = $Revision; ContainerGroupName = $Replica; Log = $Log
         _ResourceId = $script:VLiteS8EnvironmentId }
@@ -274,6 +563,32 @@ Assert ((Get-RustBody (Read-Source 'src/server.rs') 'pub fn log_stderr(level: &'
 $logs = Read-Source 'src/server/logs.rs'
 Assert ((Get-RustBody $logs 'pub(super) fn stderr(level: &''static str, target: &str, message: impl Into<String>) {') -cmatch 'stderr_with_fields\(level, target, message\.into\(\), Value::Null\);') 'logs::stderr no longer prints through stderr_with_fields'
 Assert ((Get-RustBody $logs 'pub(super) fn stderr_with_fields(') -cmatch '\n    eprintln!\("\{message\}"\);\n') 'logs::stderr_with_fields no longer prints its message unchanged'
+# S2's witness lines (AD-C7, AD-C8, the review of 73b32006): event()'s keys and every key an event adds sort after "base",
+# so each line starts with the witness marker; receipt and quarantined are its only events, the ones the parser
+# interprets; claimed() moves to stage claimed before receipt.json; and a quarantine prints the stage it reached.
+$image = Read-Source 'src/server/writer_authority/image.rs'
+$witnessKeys = [Collections.Generic.List[string]]::new()
+foreach ($match in [regex]::Matches((Get-RustBody $image '    fn event(&self, event: &str) -> Value {'), '(?m)^            "([a-z_]+)":')) { $witnessKeys.Add($match.Groups[1].Value) }
+foreach ($match in [regex]::Matches($image, 'event\["([a-z_]+)"\] = ')) { $witnessKeys.Add($match.Groups[1].Value) }
+Assert ($witnessKeys.Contains('base') -and $witnessKeys.Contains('event') -and $witnessKeys.Contains('stage') -and $witnessKeys.Count -ge 16) 'event() and its additions were not read: re-derive the witness marker'
+foreach ($key in $witnessKeys) {
+    Assert ([string]::Equals($key, 'base', [StringComparison]::Ordinal) -or [string]::CompareOrdinal('base', $key) -lt 0) "the witness key $key sorts before base: re-derive the witness marker"
+}
+$witnessEvents = [string[]]@([regex]::Matches($image, 'self\.event\("([a-z_]+)"\)') | ForEach-Object { $_.Groups[1].Value })
+[Array]::Sort($witnessEvents, [StringComparer]::Ordinal)
+Same ($witnessEvents -join ',') 'writer_image_quarantined,writer_image_receipt' 'S2 prints another witness event: re-derive the claim rules (AD-C7, AD-C8)'
+$interpreted = [string[]]@($script:VLiteS8WitnessEventFields.Keys)
+[Array]::Sort($interpreted, [StringComparer]::Ordinal)
+Same ($interpreted -join ',') ($witnessEvents -join ',') 'the witness parser interprets exactly the events S2 prints'
+$claimedBody = Get-RustBody $image '    pub(in crate::server) fn claimed(&mut self, receipt: &ClaimReceipt) -> Result<(), String> {'
+$stageAt = $claimedBody.IndexOf('self.image.stage = Stage::Claimed;', [StringComparison]::Ordinal)
+Assert ($stageAt -gt 0 -and $claimedBody.IndexOf('write_new(&self.dir, RECEIPT_FILE, &receipt.bytes)', [StringComparison]::Ordinal) -gt $stageAt) 'claimed() no longer moves to stage claimed before receipt.json: re-derive AD-C7'
+Assert $claimedBody.Contains('crate::server::log_stderr("info", "writer_image", event.to_string());') 'the receipt no longer prints through log_stderr'
+$quarantineBody = Get-RustBody $image '    pub(in crate::server) fn quarantine(&mut self, error: String, now_ms: u64) -> String {'
+Assert ($quarantineBody.Contains("        let reached = self.image.stage;`n") -and $quarantineBody.Contains('event["stage"] = json!(reached);') -and
+    $quarantineBody.Contains('crate::server::logs::stderr_quiet("warn", "writer_image", event.to_string());')) 'a quarantine no longer prints the stage it reached: re-derive AD-C7 and AD-C8'
+Assert ((Get-RustBody $logs 'pub(super) fn stderr_quiet(level: &''static str, target: &str, message: String) {') -cmatch '\n    let _ = writeln!\(std::io::stderr\(\)\.lock\(\), "\{message\}"\);\n') 'logs::stderr_quiet no longer prints its message unchanged'
+Assert ((Read-Source 'src/server/writer_authority/image/witness.rs').Contains("#[serde(rename_all = ""snake_case"")]`npub(in crate::server) enum Stage {`n    Intent,`n    Restored,`n    Claimed,`n    Quarantined,`n}`n")) 'witness.rs Stage changed: re-derive the stage names'
 # R-C2 (AD-C6): a disposable writer skips its scheduled collection without a line, so S8-14 has nothing to observe.
 $runJob = Get-RustBody (Read-Source 'src/server/backup_policy.rs') '    fn run_job('
 Same ([regex]::Matches($runJob, [regex]::Escape('let collection = (policy.retention_enabled && !disposable)'))).Count 1 'run_job no longer skips a disposable writer''s collection: re-derive S8-14'
@@ -367,7 +682,7 @@ $lines = Get-Lines @((New-Row '2026-12-05T10:00:02Z' $lineClaimed), (New-Row '20
     (New-Row '2026-12-05T10:00:01Z' $lineBadRefusal), (New-Row '2026-12-05T10:00:03Z' $lineQuarantine),
     (New-Row '2026-12-05T10:00:03Z' $lineForeignReceipt), (New-Row '2026-12-05T10:00:03Z' '{"base":{},"note":"no event"}'),
     (New-Row '2026-12-05T10:00:04Z' 'plain text'))
-Same (@($lines | ForEach-Object { $_.kind }) -join ',') 'refusal,witness,admission,unreadable,refusal,witness,unreadable,other,other' 'kinds in log order, equal times in the workspace''s order'
+Same (@($lines | ForEach-Object { $_.kind }) -join ',') 'refusal,witness,admission,unreadable,refusal,witness,unreadable,unreadable,other' 'kinds in log order, equal times in the workspace''s order'
 Same (@($lines | ForEach-Object { Get-VLiteS8CampaignTimeText $_.time }) -join ',') ('2026-12-05T10:00:00.0000000Z,2026-12-05T10:00:01.0000000Z,2026-12-05T10:00:01.0000000Z,' +
     '2026-12-05T10:00:01.0000000Z,2026-12-05T10:00:02.0000000Z,2026-12-05T10:00:03.0000000Z,2026-12-05T10:00:03.0000000Z,2026-12-05T10:00:03.0000000Z,' +
     '2026-12-05T10:00:04.0000000Z') 'times sorted, stable'
@@ -380,6 +695,13 @@ Same (Get-Keys (Get-VLiteS8CampaignObservation $lines[5])) 'attemptId,event,kind
 Same (Get-Keys (Get-VLiteS8CampaignObservation $lines[1])) 'attemptId,event,kind,replica,revision,time' 'a receipt''s observation'
 Same "$(Test-VLiteS8CampaignClaim $lines[1]) $(Test-VLiteS8CampaignClaim $lines[5]) $(Test-VLiteS8CampaignClaim $lines[0])" 'True False False' 'a receipt is a claim; a restored quarantine and a refusal are not'
 Same (Test-VLiteS8CampaignClaim (Get-Lines @((New-Row '2026-12-05T10:00:00Z' $lineClaimedQuarantine)))[0]) 'True' 'a quarantine at stage claimed is a claim (AD-C7)'
+# AD-C8: a quarantine at stage restored may be a landed claim; at stage intent or claimed, or a receipt, it is not one that may.
+$stages = Get-Lines @((New-Row '2026-12-05T10:00:00Z' $lineQuarantine), (New-Row '2026-12-05T10:00:01Z' $lineIntentQuarantine), (New-Row '2026-12-05T10:00:02Z' $lineClaimedQuarantine),
+    (New-Row '2026-12-05T10:00:03Z' $lineReceipt), (New-Row '2026-12-05T10:00:04Z' $lineMissing), (New-Row '2026-12-05T10:00:05Z' $lineForeignReceipt))
+Same (@($stages | ForEach-Object { Test-VLiteS8CampaignMaybeClaim $_ }) -join ',') 'True,False,False,False,False,False' 'only a quarantine at stage restored may be a landed claim (AD-C8)'
+# A witness-marked line that is not exactly one event S2 prints may hide a claim (the review of 73b32006, drift-probe).
+$unknownEvent = $lineReceipt.Replace('writer_image_receipt', 'writer_image_claim_unconfirmed').Replace(',"writer_id_prefix":"abcdef01"', '')
+Same (@((Get-Lines @((New-Row '2026-12-05T10:00:00Z' $unknownEvent), (New-Row '2026-12-05T10:00:01Z' '{"base":{},"note":"no event"}'))) | ForEach-Object { "$($_.kind)/$($_.marker)" }) -join ',') 'unreadable/witness,unreadable/witness' 'a witness-marked line naming no event S2 prints is unreadable'
 Same "$(Test-VLiteS8CampaignUnreadable $lines[6] 'witness') $(Test-VLiteS8CampaignUnreadable $lines[3] 'witness') $(Test-VLiteS8CampaignUnreadable $lines[3] 'refusal')" 'True False True' 'unreadable lines by marker'
 Same "$($lines[2].admission.event)" 'writer_first_head_published' 'the admission line'
 Assert ((Get-Lines @()).Count -eq 0) 'no rows, no lines'
@@ -419,7 +741,7 @@ $passMissing = 'writer_authority_missing 503 before seed start - M'
 $passClaimed = 'writer_authority_claimed 409 after seed end + M'
 $rows = Get-Seed @((New-Row '2026-12-05T09:20:00Z' $lineMissing), (New-Row '2026-12-05T09:30:30Z' $lineBaseMissing),
     (New-Row '2026-12-05T09:40:00Z' $lineClaimed), (New-Row '2026-12-05T09:31:00Z' $lineMissing), (New-Row '2026-12-05T09:21:00Z' $lineAdmission),
-    (New-Row '2026-12-05T09:22:00Z' $lineQuarantine))
+    (New-Row '2026-12-05T09:22:00Z' $lineIntentQuarantine))
 Same (@($rows.Keys) -join ',') 'S8-03-authority-missing,S8-03-seed-claimed' 'the two rows, in table order'
 Same-Row $rows['S8-03-authority-missing'] 'PASS' $passMissing 'row 1'
 Same-Row $rows['S8-03-seed-claimed'] 'PASS' $passClaimed 'row 2'
@@ -470,11 +792,29 @@ foreach ($time in @('2026-12-05T09:10:00Z', '2026-12-05T09:31:00Z', '2026-12-05T
     Same-Row $rows['S8-03-seed-claimed'] 'FAIL' 'a claim before T' "row 2 with a receipt at $time"
     Same (@($rows['S8-03-seed-claimed'].observations.claims).Count) 1 "the receipt at $time is observed"
 }
-# A restored-stage quarantine, an admission or another line is never judged.
-$rows = Get-Seed @((New-Row '2026-12-05T09:05:00Z' $lineMissing), (New-Row '2026-12-05T09:06:00Z' $lineQuarantine), (New-Row '2026-12-05T09:08:00Z' $lineAdmission),
-    (New-Row '2026-12-05T09:45:00Z' $lineClaimed), (New-Row '2026-12-05T09:46:00Z' 'plain text'), (New-Row '2026-12-05T09:47:00Z' '{"base":{},"note":"no event"}'))
+# A quarantine at stage intent, an admission or a line with no marker is never judged.
+$rows = Get-Seed @((New-Row '2026-12-05T09:05:00Z' $lineMissing), (New-Row '2026-12-05T09:06:00Z' $lineIntentQuarantine), (New-Row '2026-12-05T09:08:00Z' $lineAdmission),
+    (New-Row '2026-12-05T09:45:00Z' $lineClaimed), (New-Row '2026-12-05T09:46:00Z' 'plain text'))
 Same-Row $rows['S8-03-authority-missing'] 'PASS' $passMissing 'non-refusal lines are not judged by row 1'
 Same-Row $rows['S8-03-seed-claimed'] 'PASS' $passClaimed 'non-refusal lines are not judged by row 2'
+# AD-C8: a quarantine at stage restored may be a landed claim, so anywhere before T it leaves both rows INCOMPLETE, below a
+# claim, a wrong code and an unreadable witness line (a witness-marked line with no event is one).
+$restoredReason = 'a quarantine at stage restored before T, which may be a landed claim (AD-C8)'
+foreach ($time in @('2026-12-05T09:06:00Z', '2026-12-05T09:31:00Z', '2026-12-05T09:50:00Z')) {
+    $rows = Get-Seed @((New-Row '2026-12-05T09:05:00Z' $lineMissing), (New-Row $time $lineQuarantine), (New-Row '2026-12-05T09:45:00Z' $lineClaimed))
+    Same-Row $rows['S8-03-authority-missing'] 'INCOMPLETE' $restoredReason "row 1 with a restored-stage quarantine at $time"
+    Same-Row $rows['S8-03-seed-claimed'] 'INCOMPLETE' $restoredReason "row 2 with a restored-stage quarantine at $time"
+    Same (@($rows['S8-03-seed-claimed'].observations.maybeClaims | ForEach-Object { "$($_.event) $($_.stage)" }) -join ',') 'writer_image_quarantined restored' "the quarantine at $time is observed"
+}
+$rows = Get-Seed @((New-Row '2026-12-05T09:05:00Z' $lineCapacity), (New-Row '2026-12-05T09:06:00Z' $lineQuarantine), (New-Row '2026-12-05T09:45:00Z' $lineClaimed))
+Same-Row $rows['S8-03-authority-missing'] 'FAIL' 'a refusal before seed start - M other than writer_authority_missing 503' 'a wrong code outranks a restored-stage quarantine'
+Same-Row $rows['S8-03-seed-claimed'] 'INCOMPLETE' $restoredReason 'row 2 is capped by it'
+$rows = Get-Seed @((New-Row '2026-12-05T09:05:00Z' $lineMissing), (New-Row '2026-12-05T09:06:00Z' $lineQuarantine), (New-Row '2026-12-05T09:07:00Z' $lineClaimedQuarantine),
+    (New-Row '2026-12-05T09:45:00Z' $lineClaimed))
+Same-Row $rows['S8-03-seed-claimed'] 'FAIL' 'a claim before T' 'a claim outranks a restored-stage quarantine'
+$rows = Get-Seed @((New-Row '2026-12-05T09:05:00Z' $lineMissing), (New-Row '2026-12-05T09:06:00Z' $lineQuarantine), (New-Row '2026-12-05T09:07:00Z' '{"base":{},"note":"no event"}'),
+    (New-Row '2026-12-05T09:45:00Z' $lineClaimed))
+Same-Row $rows['S8-03-seed-claimed'] 'INCOMPLETE' 'an unreadable witness line before T' 'a witness-marked line with no event is unreadable, above a restored-stage quarantine'
 # A quarantine at stage claimed is a claim (AD-C7); an unreadable witness line anywhere may hide one.
 $rows = Get-Seed @((New-Row '2026-12-05T09:05:00Z' $lineMissing), (New-Row '2026-12-05T09:31:00Z' $lineClaimedQuarantine), (New-Row '2026-12-05T09:45:00Z' $lineClaimed))
 Same-Row $rows['S8-03-authority-missing'] 'FAIL' 'a claim before T' 'row 1 with a claimed-stage quarantine'
@@ -702,27 +1042,52 @@ foreach ($bad in @((New-RevisionRead $script:Fx.w0App @(,@("$($script:Fx.gwApp)-
         (New-RevisionRead $script:Fx.w0App @(,@($script:Fx.w0Rev, 'true', $script:Fx.image))), (New-Read '{"values":[]}'), (New-Read '{"value":"x"}'), (New-Read '{"value":[]}' 500))) {
     Assert ($null -eq (Get-VLiteS8CampaignRevision $bad $script:Fx.w0App $script:Fx.image)) 'an unreadable revisions list was read'
 }
+# A list ARM pages (a nextLink) is unreadable: one page can't show "exactly one" (the review of 73b32006).
+$revisionList = [ordered]@{ nextLink = 'https://management.azure.com/next'; value = @([ordered]@{ name = $script:Fx.w0Rev; properties = [ordered]@{ active = $true
+            template = [ordered]@{ containers = @([ordered]@{ name = 'vlite'; image = $script:Fx.image }) } } }) }
+Assert ($null -eq (Get-VLiteS8CampaignRevision (New-Read $revisionList) $script:Fx.w0App $script:Fx.image)) 'a paged revisions list is unreadable'
+$revisionList.nextLink = $null
+Same (Get-VLiteS8CampaignRevision (New-Read $revisionList) $script:Fx.w0App $script:Fx.image).name $script:Fx.w0Rev 'a null nextLink is the last page'
 function New-ReplicaRead([object[]]$Replicas) {
     return (New-Read ([ordered]@{ value = @(foreach ($replica in $Replicas) { [ordered]@{ name = $replica[0]; properties = [ordered]@{ createdTime = '2026-12-05T10:00:00Z'
                     runningState = 'Running'; containers = @([ordered]@{ name = 'vlite'; containerId = $replica[1]; ready = $replica[2]; restartCount = 0; runningState = 'Running' }) } } }) }))
 }
 $replicas = Get-VLiteS8CampaignReplicas (New-ReplicaRead @(@($script:Fx.w0Rep1, 'c1', $false), @($script:Fx.w0Rep2, $null, $true))) $script:Fx.w0Rev
-Same (@($replicas | ForEach-Object { "$($_.name)=$(Get-VLiteS8CampaignReplicaKey $_)=$($_.containers[0].ready)" }) -join ';') "$($script:Fx.w0Rep1)=$($script:Fx.w0Rep1)|c1=False;$($script:Fx.w0Rep2)=$($script:Fx.w0Rep2)|=True" 'the replicas and their keys'
+Same (@($replicas | ForEach-Object { "$($_.name)=$($_.containers[0].containerId)=$($_.containers[0].ready)" }) -join ';') "$($script:Fx.w0Rep1)=c1=False;$($script:Fx.w0Rep2)==True" 'the replicas and their containers'
+# A ready container by replica, container and container ID: a restart in place keeps the name and changes the ID.
+$ready = Get-VLiteS8CampaignReady $replicas $null
+Same "$($ready.list -join ';') $($ready.kept) $($ready.new)" "$($script:Fx.w0Rep2)|vlite| 0 1" 'one ready container, new'
+$readyBefore = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$null = $readyBefore.Add("$($script:Fx.w0Rep2)|vlite|")
+$ready = Get-VLiteS8CampaignReady $replicas $readyBefore
+Same "$($ready.kept) $($ready.new)" '1 0' 'the same container, kept'
+$ready = Get-VLiteS8CampaignReady (Get-VLiteS8CampaignReplicas (New-ReplicaRead @(,@($script:Fx.w0Rep2, 'c3', $true))) $script:Fx.w0Rev) $readyBefore
+Same "$($ready.kept) $($ready.new)" '0 1' 'the same replica with a new container ID is new'
+$ready = Get-VLiteS8CampaignReady @() $readyBefore
+Same "$(@($ready.list).Count) $($ready.kept) $($ready.new)" '0 0 0' 'no replicas, nothing ready'
 $none = Get-VLiteS8CampaignReplicas (New-ReplicaRead @()) $script:Fx.w0Rev
 Assert ($null -ne $none -and $none.Count -eq 0) 'no replicas is an empty list, not unreadable'
 foreach ($bad in @((New-ReplicaRead @(,@("$($script:Fx.gwRev)-7c6b5a4d3-ab1cd", 'c1', $false))), (New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', 'false'))),
         (New-ReplicaRead @(,@($script:Fx.w0Rep1, 7, $false))), (New-Read '{"replicas":[]}'), (New-Read '{"value":[]}' 404))) {
     Assert ($null -eq (Get-VLiteS8CampaignReplicas $bad $script:Fx.w0Rev)) 'an unreadable replicas list was read'
 }
+$replicaList = [ordered]@{ nextLink = 'https://management.azure.com/next'; value = @() }
+Assert ($null -eq (Get-VLiteS8CampaignReplicas (New-Read $replicaList) $script:Fx.w0Rev)) 'a paged replicas list is unreadable'
+$replicaList.nextLink = $null
+$none = Get-VLiteS8CampaignReplicas (New-Read $replicaList) $script:Fx.w0Rev
+Assert ($null -ne $none -and $none.Count -eq 0) 'a null nextLink is the last page'
 
-# 10. S8-01's repetitions on w0 (AD-C4), through a fake world: the revision, its replicas, the fault's actions, a
-# post-fault replica and its refusal, then gw. PENDING is the end; a claim or a ready post-fault replica FAILs.
+# 10. S8-01's repetitions on w0 (AD-C4; the review of 73b32006), through a fake world whose console lines arrive at their
+# TimeGenerated: the revision, its replicas, the fault's actions, then w0's whole post-fault window from any replica, with
+# its replicas' readiness, until a refusal from a replica listed after the fault; then readiness once more, and gw.
+# PENDING is the end; a claim, or a container ready after the fault, FAILs; a fault whose outcome is unknown stops.
+$script:Fx.w0Rep3 = "$($script:Fx.w0Rev)-77aa66bb5-qz4wd"
 function New-FaultWorld([string]$Fault) {
-    $script:World = @{ clock = [DateTimeOffset]::new(2026, 12, 5, 10, 0, 0, [TimeSpan]::Zero); actions = 1
-        posts = [Collections.Generic.List[object]]::new(); statuses = @(202, 202); throwOnPost = $false; sleeps = 0
+    $script:World = @{ clock = [DateTimeOffset]::new(2026, 12, 5, 10, 0, 0, [TimeSpan]::Zero); actions = 1; postSeconds = 0
+        posts = [Collections.Generic.List[object]]::new(); statuses = @(202, 202); throwOnPost = $false; sleeps = 0; replicaReads = 0
         consoleCalls = [Collections.Generic.List[object]]::new(); armReads = [Collections.Generic.List[object]]::new()
         w0Revisions = @(,@($script:Fx.w0Rev, $true, $script:Fx.image)); gwRevisions = @(,@($script:Fx.gwRev, $true, $script:Fx.image))
-        before = @(,@($script:Fx.w0Rep1, 'c1', $false)); between = @(); after = @(,@($script:Fx.w0Rep2, 'c2', $false))
+        before = @(,@($script:Fx.w0Rep1, 'c1', $false)); between = @(); after = @(,@($script:Fx.w0Rep2, 'c2', $false)); at = @{}
         gwReplicas = @(,@($script:Fx.gwRep1, 'g1', $true)); unreadable = ''
         rows = @(New-Row '2026-12-05T10:00:20Z' $script:Fx.lineClaimed $script:Fx.w0Rep2) }
     if ($Fault -ceq 'scale-zero-one') { $script:World.actions = 2 }
@@ -742,21 +1107,32 @@ $faultSeams = @{
         if ($Request.role -ceq 'gw') { return (New-ReplicaRead $script:World.gwReplicas) }
         if ($script:World.posts.Count -eq 0) { return (New-ReplicaRead $script:World.before) }
         if ($script:World.posts.Count -lt $script:World.actions) { return (New-ReplicaRead $script:World.between) }
-        return (New-ReplicaRead $script:World.after)
+        # After the fault, the n-th read is at[n] when the world names it (a list, or a string for an unreadable read).
+        $script:World.replicaReads++
+        $listed = $script:World.after
+        if ($script:World.at.ContainsKey($script:World.replicaReads)) { $listed = $script:World.at[$script:World.replicaReads] }
+        if ($listed -is [string]) { return @{ status = 500; bytes = [byte[]]@() } }
+        return (New-ReplicaRead $listed)
     }
     Fault = { param($Request)
         $script:World.posts.Add($Request)
-        if ($script:World.throwOnPost) { throw 'the connection dropped' }
+        $script:World.clock = $script:World.clock.AddSeconds($script:World.postSeconds)
+        if ($script:World.throwOnPost) { throw 's8_campaign_seam_refused: fault' }
         return @{ StatusCode = $script:World.statuses[$script:World.posts.Count - 1]; Body = ''; Headers = @{} }
     }
     ReadConsole = { param($Request)
+        # A line arrives at its TimeGenerated.
         $script:World.consoleCalls.Add($Request)
-        return @{ rows = @($script:World.rows); evidence = @("console-$($script:World.consoleCalls.Count)") }
+        $now = $script:World.clock
+        return @{ rows = @(@($script:World.rows) | Where-Object { [long](ConvertTo-VLiteS8CampaignTime $_.TimeGenerated).UtcTicks -le [long]$now.UtcTicks })
+            evidence = @("console-$($script:World.consoleCalls.Count)") }
     }
 }
-$faultContext = [ordered]@{ plan = $plan; identity = $identity; notBeforeUtc = '2026-12-05T09:00:00Z'; seedWindow = $seed; suffixState = 'suffix evidence pending' }
+$faultContext = [ordered]@{ plan = $plan; identity = $identity; notBeforeUtc = '2026-12-05T09:00:00Z'; seedWindow = $seed; suffixState = 'suffix evidence pending'
+    servingAttempt = $null }
 $pending = 'PENDING: the restarted writer refused writer_authority_claimed; the bootstrap stays Pending (33(b), 33(d))'
-function Invoke-Fault([string]$Fault = 'revision-restart') { return (Invoke-VLiteS8CampaignFault $faultContext $faultSeams $Fault) }
+$script:Sink = [Collections.Generic.List[object]]::new()
+function Invoke-Fault([string]$Fault = 'revision-restart') { $script:Sink.Clear(); return (Invoke-VLiteS8CampaignFault $faultContext $faultSeams $Fault $script:Sink) }
 $api = $script:VLiteS8ArmApi['Microsoft.App/containerApps']
 foreach ($fault in @('revision-restart', 'replica-deletion', 'emptydir-loss', 'scale-zero-one')) {
     New-FaultWorld $fault
@@ -768,22 +1144,46 @@ foreach ($fault in @('revision-restart', 'replica-deletion', 'emptydir-loss', 's
     Same ($repetition.responses -join ',') (@($expected | ForEach-Object { '202' }) -join ',') "$fault records each response"
     Same "$($repetition.fault) $($repetition.revision) $($repetition.refusal.code) $($repetition.refusal.status) $($repetition.refusal.replica)" "$fault $($script:Fx.w0Rev) writer_authority_claimed 409 $($script:Fx.w0Rep2)" "$fault's refusal"
     Same "$($repetition.gw.revision) $(@($repetition.gw.replicas | ForEach-Object { $_.name }) -join ',')" "$($script:Fx.gwRev) $($script:Fx.gwRep1)" "$fault records gw's identity"
-    Same "$(@($repetition.before | ForEach-Object { $_.name }) -join ',') $(@($repetition.after | ForEach-Object { $_.name }) -join ',')" "$($script:Fx.w0Rep1) $($script:Fx.w0Rep2)" "$fault records w0's replicas"
-    Same "$($repetition.suffix) $($repetition.evidence -join ',')" 'suffix evidence pending console-1' "$fault records the suffix state and its evidence"
-    Same (Get-Keys $repetition) 'actions,after,before,evidence,fault,gw,lines,reason,refusal,responses,revision,status,suffix' "$fault's record"
-    Same (@($repetition.lines | ForEach-Object { $_.code }) -join ',') 'writer_authority_claimed' "$fault records its post-fault lines"
-    Same (Get-VLiteS8CampaignTimeText $script:World.consoleCalls[0].notBeforeUtc) '2026-12-05T10:00:00.0000000Z' "$fault reads the console from the fault on"
+    Same "$(@($repetition.before | ForEach-Object { $_.name }) -join ',') $(@($repetition.after | ForEach-Object { $_.name }) -join ',') $($repetition.newReplicas -join ',')" "$($script:Fx.w0Rep1) $($script:Fx.w0Rep2) $($script:Fx.w0Rep2)" "$fault records w0's replicas"
+    Same "$($repetition.suffix) $($repetition.evidence -join ',')" 'suffix evidence pending console-1,console-2' "$fault records the suffix state and its evidence"
+    Same (Get-Keys $repetition) 'actions,after,before,evidence,fault,gw,lineCount,lines,newReplicas,reason,refusal,responses,revision,status,suffix,windowStart' "$fault's record"
+    Same "$($repetition.windowStart) $($repetition.lineCount) $(@($repetition.lines).Count)" '2026-12-05T10:00:00.0000000Z 1 0' "$fault's window: its start, one line judged, none to record"
+    Same (Get-VLiteS8CampaignTimeText $script:World.consoleCalls[0].notBeforeUtc) '2026-12-05T09:59:55.0000000Z' "$fault reads the console from its start less U"
     Same $script:World.consoleCalls[0].query (Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App $refusalAndWitness) "$fault reads w0's refusal and witness lines"
     Same (@($script:World.armReads | ForEach-Object { "$($_.kind)/$($_.role)" }) -join ',') 'revisions/w0,revisions/gw' "$fault reads both apps' revisions"
+    Same "$($script:Sink.Count) $([object]::ReferenceEquals($script:Sink[0], $repetition)) $($script:World.replicaReads) $($script:World.sleeps)" '1 True 5 3' "$fault joins the sink; w0's replicas every 10 seconds, the console every 30, then the replicas once more"
 }
 Same $script:World.posts.Count 2 'scale 0 then 1 is two actions'
 foreach ($status in 200, 204) {
     New-FaultWorld 'revision-restart'; $script:World.statuses = @($status)
     Same "$((Invoke-Fault).status)" 'PENDING' "a fault answered $status"
 }
+# A 4xx refused the fault: INCOMPLETE. Any other answer, or none, leaves its outcome unknown: the campaign stops, and no
+# further fault is sent (section 3; the review of 73b32006).
+foreach ($status in 400, 409, 499) {
+    New-FaultWorld 'revision-restart'; $script:World.statuses = @($status)
+    $repetition = Invoke-Fault
+    Same "$($repetition.status): $($repetition.reason) $($script:World.consoleCalls.Count)" "INCOMPLETE: the fault was refused with $status 0" "a fault refused with $status"
+}
+$unknownFault = 'the revision-restart fault''s outcome is unknown, so no further fault is sent'
+foreach ($status in @(500, 503, 399, 302, 201, 100, 600, $null, 'x')) {
+    New-FaultWorld 'revision-restart'; $script:World.statuses = @($status)
+    Same (Get-Failure { Invoke-Fault }) $unknownFault "a fault answered '$status' stops"
+    $recorded = ''
+    if ($status -is [int]) { $recorded = [string]$status }
+    Same "$($script:Sink.Count) $($script:Sink[0].status): $($script:Sink[0].reason) [$($script:Sink[0].responses -join ',')] $(@($script:Sink[0].responses).Count) $($script:World.consoleCalls.Count)" "1 INCOMPLETE: the fault's outcome is unknown [$recorded] 1 0" "the answer '$status' is recorded"
+}
+# X1 (coordinator, 2026-12-06; S3's F1): a throw is the seam's refusal. Nothing catches it: it stops with its own message,
+# and nothing follows it. The repetition keeps the attempted action and no answer.
 New-FaultWorld 'revision-restart'; $script:World.throwOnPost = $true
-$repetition = Invoke-Fault
-Same "$($repetition.status): $($repetition.reason) [$(@($repetition.responses).Count)]" 'INCOMPLETE: the fault''s outcome is unknown [1]' 'a fault whose call threw'
+Same (Get-Failure { Invoke-Fault }) 's8_campaign_seam_refused: fault' 'a Fault seam''s throw stops with its own message'
+Same "$($script:Sink[0].status) [$($script:Sink[0].reason)] $(@($script:Sink[0].responses).Count) $(@($script:Sink[0].actions).Count) $($script:World.posts.Count) $($script:World.consoleCalls.Count) $($script:World.replicaReads)" 'INCOMPLETE [] 0 1 1 0 0' 'its repetition keeps the attempted action and no answer, and no read follows it'
+New-FaultWorld 'scale-zero-one'; $script:World.statuses = @(503)
+Same (Get-Failure { Invoke-Fault 'scale-zero-one' }) 'the scale-zero-one fault''s outcome is unknown, so no further fault is sent' 'a deactivate whose outcome is unknown stops'
+Same "$($script:Sink[0].responses -join ',') $($script:World.posts.Count)" '503 1' 'no activate after it'
+New-FaultWorld 'scale-zero-one'; $script:World.statuses = @(202, 500)
+Same (Get-Failure { Invoke-Fault 'scale-zero-one' }) 'the scale-zero-one fault''s outcome is unknown, so no further fault is sent' 'an activate whose outcome is unknown stops'
+Same "$($script:Sink[0].responses -join ',') $(@($script:Sink[0].actions).Count)" '202,500 2' 'both answers recorded'
 New-FaultWorld 'scale-zero-one'; $script:World.statuses = @(202, 409)
 $repetition = Invoke-Fault 'scale-zero-one'
 Same "$($repetition.status): $($repetition.reason) $($repetition.responses -join ',')" 'INCOMPLETE: the fault was refused with 409 202,409' 'a refused activate'
@@ -798,46 +1198,112 @@ foreach ($case in @(@({ $script:World.unreadable = 'revisions-w0' }, 'INCOMPLETE
     New-FaultWorld 'revision-restart'
     & $case[0]
     $repetition = Invoke-Fault
-    Same "$($repetition.status): $($repetition.reason) $($script:World.posts.Count)" "$($case[1]) 0" "$($case[1]), and nothing is sent"
+    Same "$($repetition.status): $($repetition.reason) $($script:World.posts.Count) $($script:Sink.Count)" "$($case[1]) 0 1" "$($case[1]), and nothing is sent"
 }
-# The post-fault replica: ready FAILs; none by the bound is INCOMPLETE.
-New-FaultWorld 'revision-restart'; $script:World.after = @(,@($script:Fx.w0Rep2, 'c2', $true))
-Same-Row (Invoke-Fault) 'FAIL' 'a post-fault replica answered ready' 'a ready post-fault replica'
-New-FaultWorld 'revision-restart'; $script:World.after = $script:World.before
-$repetition = Invoke-Fault
-Same "$($repetition.status): $($repetition.reason) $($script:World.sleeps) $($script:World.consoleCalls.Count)" 'INCOMPLETE: no post-fault replica by the bound 60 0' 'no post-fault replica in 600 seconds'
-New-FaultWorld 'revision-restart'; $script:World.after = @(@($script:Fx.w0Rep1, 'c1', $true), @($script:Fx.w0Rep2, 'c2', $false))
-Same "$((Invoke-Fault).status)" 'PENDING' 'a ready replica from before the fault is not post-fault'
-# In place: the same replica with a new container is post-fault, and only its lines after the fault + U count.
-foreach ($case in @(@('2026-12-05T10:00:03Z', 'INCOMPLETE'), @('2026-12-05T10:00:05Z', 'INCOMPLETE'), @('2026-12-05T10:00:05.0000001Z', 'PENDING'), @('2026-12-05T10:00:06Z', 'PENDING'))) {
-    New-FaultWorld 'revision-restart'; $script:World.after = @(,@($script:Fx.w0Rep1, 'c9', $false))
-    $script:World.rows = @(New-Row $case[0] $lineClaimed $script:Fx.w0Rep1)
-    $repetition = Invoke-Fault
-    Same "$($repetition.status)" $case[1] "an in-place restart's line at $($case[0])"
-}
-Same "$($repetition.refusal.replica) $($repetition.refusal.time)" "$($script:Fx.w0Rep1) 2026-12-05T10:00:06.0000000Z" 'the in-place refusal'
-New-FaultWorld 'revision-restart'; $script:World.after = @(@($script:Fx.w0Rep1, 'c1', $false), @($script:Fx.w0Rep2, 'c2', $false))
-$script:World.rows = @(New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep1)
-$repetition = Invoke-Fault
-Same "$($repetition.status): $($repetition.reason) $($script:World.consoleCalls.Count)" 'INCOMPLETE: no writer_authority_claimed line from a post-fault replica by the bound 21' 'a refusal from a replica that predates the fault does not count'
-# Its lines: a claim FAILs; an unreadable witness line may hide one; another refusal is not the expected one.
-foreach ($case in @(@($lineReceipt, 'FAIL: a post-fault replica claimed again'), @($lineClaimedQuarantine, 'FAIL: a post-fault replica claimed again'),
-        @($lineForeignReceipt, 'INCOMPLETE: an unreadable witness line from a post-fault replica'),
-        @($lineMissing, 'INCOMPLETE: no writer_authority_claimed line from a post-fault replica by the bound'),
-        @($lineQuarantine, 'INCOMPLETE: no writer_authority_claimed line from a post-fault replica by the bound'))) {
+# The window: every w0 line from the repetition's start less U, from any replica, is judged. A claim FAILs at once.
+$claimedAgain = 'FAIL: a w0 replica claimed after the fault'
+foreach ($case in @(@((New-Row '2026-12-05T10:00:15Z' $lineReceiptOther $script:Fx.w0Rep2), $claimedAgain, 'a receipt from the post-fault replica'),
+        @((New-Row '2026-12-05T10:00:15Z' $lineClaimedQuarantine $script:Fx.w0Rep1), $claimedAgain, 'a claimed-stage quarantine from the pre-fault replica'),
+        @((New-Row '2026-12-05T09:59:55Z' $lineReceiptOther $script:Fx.w0Rep1), $claimedAgain, 'a receipt at the window''s start less U'),
+        @((New-Row '2026-12-05T09:59:54.9999999Z' $lineReceiptOther $script:Fx.w0Rep1), $pending, 'a receipt before the window'))) {
     New-FaultWorld 'revision-restart'
-    $script:World.rows = @((New-Row '2026-12-05T10:00:10Z' $case[0] $script:Fx.w0Rep2), (New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2))
-    if ($case[1] -cmatch 'by the bound\z') { $script:World.rows = @(New-Row '2026-12-05T10:00:10Z' $case[0] $script:Fx.w0Rep2) }
+    $script:World.rows = @($case[0], (New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2))
     $repetition = Invoke-Fault
-    Same "$($repetition.status): $($repetition.reason)" $case[1] "a post-fault line: $($case[1])"
+    Same "$($repetition.status): $($repetition.reason)" $case[1] $case[2]
+}
+New-FaultWorld 'revision-restart'; $script:World.rows = @(New-Row '2026-12-05T10:00:15Z' $lineReceiptOther $script:Fx.w0Rep2)
+$repetition = Invoke-Fault
+Same "$(@($repetition.lines | ForEach-Object { "$($_.event)@$($_.replica)" }) -join ',') $($repetition.lineCount) $($script:World.consoleCalls.Count) $($script:World.replicaReads)" "writer_image_receipt@$($script:Fx.w0Rep2) 1 2 4" 'the claim is recorded, at the read it arrives by'
+# The review's case (fault-probe): from repetition 2 on, w0's pre-fault replica crash-loops, so its container churns in
+# place before the fault's new replica is listed. The new replica's claim is still read, and FAILs.
+New-FaultWorld 'replica-deletion'
+$script:World.before = @(,@($script:Fx.w0Rep2, 'c5', $false))
+$script:World.at = @{ 1 = @(,@($script:Fx.w0Rep2, 'c6', $false)) }
+$script:World.after = @(@($script:Fx.w0Rep2, 'c6', $false), @($script:Fx.w0Rep3, 'c7', $false))
+$script:World.rows = @((New-Row '2026-12-05T10:00:15Z' $lineReceiptOther $script:Fx.w0Rep3), (New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2))
+$repetition = Invoke-Fault 'replica-deletion'
+Same "$($repetition.status): $($repetition.reason) [$($repetition.newReplicas -join ',')]" "$($claimedAgain) [$($script:Fx.w0Rep3)]" 'a late-listed replica''s claim FAILs'
+# A restart in place keeps its replica's name, so its refusal never closes the window: PENDING needs a replica no read
+# before the fault listed.
+New-FaultWorld 'replica-deletion'
+$script:World.before = @(,@($script:Fx.w0Rep2, 'c5', $false)); $script:World.after = @(,@($script:Fx.w0Rep2, 'c6', $false))
+$script:World.rows = @((New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2), (New-Row '2026-12-05T10:01:20Z' $lineClaimed $script:Fx.w0Rep2))
+$repetition = Invoke-Fault 'replica-deletion'
+Same "$($repetition.status): $($repetition.reason) [$($repetition.newReplicas -join ',')] $($script:World.consoleCalls.Count) $($repetition.lineCount)" 'INCOMPLETE: no writer_authority_claimed line from a replica listed after the fault, by the bound [] 21 2' 'in-place refusals never close the window'
+New-FaultWorld 'replica-deletion'
+$script:World.before = @(,@($script:Fx.w0Rep2, 'c5', $false)); $script:World.after = @(@($script:Fx.w0Rep2, 'c6', $false), @($script:Fx.w0Rep3, 'c7', $false))
+$script:World.rows = @((New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2), (New-Row '2026-12-05T10:01:10Z' $lineClaimed $script:Fx.w0Rep3))
+$repetition = Invoke-Fault 'replica-deletion'
+Same "$($repetition.status) $($repetition.refusal.replica) $($repetition.refusal.time) $($script:World.consoleCalls.Count)" "PENDING $($script:Fx.w0Rep3) 2026-12-05T10:01:10.0000000Z 4" 'a new replica''s refusal does'
+# Only writer_authority_claimed closes it: another refusal from a new replica does not.
+New-FaultWorld 'replica-deletion'
+$script:World.rows = @(New-Row '2026-12-05T10:00:20Z' $lineMissing $script:Fx.w0Rep2)
+$repetition = Invoke-Fault 'replica-deletion'
+Same "$($repetition.status): $($repetition.reason) $($script:World.consoleCalls.Count)" 'INCOMPLETE: no writer_authority_claimed line from a replica listed after the fault, by the bound 21' 'another refusal from a new replica never closes the window'
+# Its refusal must follow the fault's last action by more than U.
+foreach ($case in @(@('2026-12-05T10:00:08Z', 'INCOMPLETE'), @('2026-12-05T10:00:08.0000001Z', 'PENDING'))) {
+    New-FaultWorld 'revision-restart'; $script:World.postSeconds = 3; $script:World.rows = @(New-Row $case[0] $lineClaimed $script:Fx.w0Rep2)
+    $repetition = Invoke-Fault
+    Same "$($repetition.status) $($repetition.windowStart)" "$($case[1]) 2026-12-05T10:00:00.0000000Z" "a new replica's refusal at $($case[0]), the fault's action answered at 10:00:03"
+}
+# Readiness: a container ready after the fault that was not ready, unchanged, before it FAILs at once; one ready before the
+# fault and still ready, unchanged, at the end was never taken down (AD-C11): INCOMPLETE.
+New-FaultWorld 'revision-restart'; $script:World.after = @(,@($script:Fx.w0Rep2, 'c2', $true))
+$repetition = Invoke-Fault
+Same "$($repetition.status): $($repetition.reason) $($script:World.replicaReads) $($script:World.consoleCalls.Count)" 'FAIL: a w0 container answered ready after the fault 1 0' 'a ready post-fault replica FAILs at its first read'
+New-FaultWorld 'revision-restart'; $script:World.after = @(,@($script:Fx.w0Rep1, 'c9', $true))
+Same-Row (Invoke-Fault) 'FAIL' 'a w0 container answered ready after the fault' 'a ready restart in place'
+New-FaultWorld 'revision-restart'; $script:World.before = @(,@($script:Fx.w0Rep1, 'c1', $true))
+Same "$((Invoke-Fault).status)" 'PENDING' 'the serving container, gone after the fault'
+New-FaultWorld 'revision-restart'; $script:World.before = @(,@($script:Fx.w0Rep1, 'c1', $true))
+$script:World.after = @(@($script:Fx.w0Rep1, 'c1', $true), @($script:Fx.w0Rep2, 'c2', $false)); $script:World.at = @{ 5 = @(,@($script:Fx.w0Rep2, 'c2', $false)) }
+Same "$((Invoke-Fault).status)" 'PENDING' 'the serving container, still ready while the new replica starts, then gone'
+New-FaultWorld 'revision-restart'; $script:World.before = @(,@($script:Fx.w0Rep1, 'c1', $true))
+$script:World.after = @(@($script:Fx.w0Rep1, 'c1', $true), @($script:Fx.w0Rep2, 'c2', $false))
+Same-Row (Invoke-Fault) 'INCOMPLETE' 'a container ready before the fault still is: the fault never took it down (AD-C11)' 'the serving container, still ready at the end'
+New-FaultWorld 'revision-restart'; $script:World.before = @(,@($script:Fx.w0Rep1, 'c1', $true))
+$script:World.after = @(@($script:Fx.w0Rep1, 'c1', $false), @($script:Fx.w0Rep2, 'c2', $false))
+Same "$((Invoke-Fault).status)" 'PENDING' 'the serving container, listed but not ready'
+New-FaultWorld 'revision-restart'; $script:World.at = @{ 5 = @(,@($script:Fx.w0Rep2, 'c2', $true)) }
+Same-Row (Invoke-Fault) 'FAIL' 'a w0 container answered ready after the fault' 'ready only at the window''s end'
+New-FaultWorld 'revision-restart'; $script:World.at = @{ 5 = 'unreadable' }
+Same-Row (Invoke-Fault) 'INCOMPLETE' 'w0''s replicas are unreadable at the end of the window' 'unreadable at the window''s end'
+New-FaultWorld 'revision-restart'; $script:World.at = @{ 1 = 'unreadable'; 2 = 'unreadable' }
+Same "$((Invoke-Fault).status)" 'PENDING' 'an unreadable read inside the window is passed over'
+# Lines that may hide a claim (AD-C7, AD-C8) cap the repetition at INCOMPLETE, from any replica; the window still runs to
+# its refusal, so a claim after them FAILs.
+$capReason = 'an unreadable witness line or a quarantine at stage restored in the window, which may hide a claim (AD-C7, AD-C8)'
+foreach ($case in @(@($lineQuarantine, 'witness', 'a restored-stage quarantine'), @($lineForeignReceipt, 'unreadable', 'an unreadable witness line'))) {
+    New-FaultWorld 'revision-restart'
+    $script:World.rows = @((New-Row '2026-12-05T10:00:10Z' $case[0] $script:Fx.w0Rep1), (New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2))
+    $repetition = Invoke-Fault
+    Same "$($repetition.status): $($repetition.reason) [$($repetition.refusal.replica)] $(@($repetition.lines | ForEach-Object { $_.kind }) -join ',')" "INCOMPLETE: $capReason [$($script:Fx.w0Rep2)] $($case[1])" $case[2]
 }
 New-FaultWorld 'revision-restart'
-$script:World.rows = @((New-Row '2026-12-05T09:59:00Z' $lineReceipt $script:Fx.w0Rep1), (New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2))
-Same "$((Invoke-Fault).status)" 'PENDING' 'a claim by a replica that predates the fault is not this repetition''s'
+$script:World.rows = @((New-Row '2026-12-05T10:00:10Z' $lineQuarantine $script:Fx.w0Rep1), (New-Row '2026-12-05T10:00:25Z' $lineClaimed $script:Fx.w0Rep2),
+    (New-Row '2026-12-05T10:00:25Z' $lineReceiptOther $script:Fx.w0Rep3))
+Same-Row (Invoke-Fault) 'FAIL' 'a w0 replica claimed after the fault' 'a claim outranks a line that may hide one'
+New-FaultWorld 'revision-restart'; $script:World.rows = @((New-Row '2026-12-05T10:00:10Z' $lineIntentQuarantine $script:Fx.w0Rep1), (New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2))
+Same "$((Invoke-Fault).status)" 'PENDING' 'a quarantine at stage intent hides no claim'
+# S8-03's serving attempt: its own lines are not a post-fault claim.
+$faultContext.servingAttempt = 'e' * 32
+foreach ($case in @(@($lineReceipt, 'PENDING'), @($lineClaimedQuarantine, 'PENDING'), @($lineReceiptOther, 'FAIL'))) {
+    New-FaultWorld 'revision-restart'
+    $script:World.rows = @((New-Row '2026-12-05T10:00:10Z' $case[0] $script:Fx.w0Rep1), (New-Row '2026-12-05T10:00:20Z' $lineClaimed $script:Fx.w0Rep2))
+    Same "$((Invoke-Fault).status)" $case[1] "a line of attempt $(([string]$case[0]).Substring(([string]$case[0]).IndexOf('"nonce":"') + 9, 4)) with the serving attempt set"
+}
+$faultContext.servingAttempt = $null
+# The window's verdict alone: a claim of the serving attempt is not one; From bounds it.
+$windowLines = Get-Lines @((New-Row '2026-12-05T10:00:00Z' $lineReceipt), (New-Row '2026-12-05T10:00:01Z' $lineQuarantine), (New-Row '2026-12-05T10:00:02Z' $lineForeignReceipt),
+    (New-Row '2026-12-05T10:00:03Z' $lineClaimed), (New-Row '2026-12-05T09:59:59Z' $lineReceiptOther))
+$verdict = Get-VLiteS8CampaignWindowVerdict $windowLines (ConvertTo-VLiteS8CampaignTime '2026-12-05T10:00:00Z') ('e' * 32)
+Same "$(@($verdict.claims).Count) $(@($verdict.capped).Count) $(@($verdict.lines).Count)" '0 1 4' 'from 10:00:00, the serving attempt''s lines aside'
+$verdict = Get-VLiteS8CampaignWindowVerdict $windowLines (ConvertTo-VLiteS8CampaignTime '2026-12-05T09:59:59Z') $null
+Same "$(@($verdict.claims | ForEach-Object { $_.event.nonce.Substring(0, 1) }) -join ',') $(@($verdict.capped).Count) $(@($verdict.lines).Count)" '7,e 2 5' 'from 09:59:59, with no serving attempt'
+# Every console read's evidence is kept.
 New-FaultWorld 'revision-restart'; $script:World.rows = @()
-$script:World.after = @(,@($script:Fx.w0Rep2, 'c2', $false))
 $repetition = Invoke-Fault
-Same "$($repetition.status) $($repetition.evidence -join ',')" 'INCOMPLETE console-1,console-2,console-3,console-4,console-5,console-6,console-7,console-8,console-9,console-10,console-11,console-12,console-13,console-14,console-15,console-16,console-17,console-18,console-19,console-20,console-21' 'every console read''s evidence is kept'
+Same "$($repetition.status) $($repetition.evidence -join ',')" ('INCOMPLETE ' + ((1..21 | ForEach-Object { "console-$_" }) -join ',')) 'every console read''s evidence is kept'
 # gw at the same repetition.
 foreach ($case in @(@({ $script:World.unreadable = 'revisions-gw' }, 'INCOMPLETE: gw''s revisions are unreadable'),
         @({ $script:World.gwRevisions = @(@($script:Fx.gwRev, $true, $script:Fx.image), @("$($script:Fx.gwApp)--x9y8z7", $false, $script:Fx.image)) }, 'FAIL: vha-s8-123456abcdef-gw has 2 revisions, not one'),
@@ -847,9 +1313,12 @@ foreach ($case in @(@({ $script:World.unreadable = 'revisions-gw' }, 'INCOMPLETE
     $repetition = Invoke-Fault
     Same "$($repetition.status): $($repetition.reason)" $case[1] $case[1]
 }
+New-FaultWorld 'revision-restart'; $script:World.unreadable = 'revisions-gw'; $script:World.rows = @()
+Same-Row (Invoke-Fault) 'INCOMPLETE' 'no writer_authority_claimed line from a replica listed after the fault, by the bound' 'w0''s own reason comes before gw''s'
 # Refusals before any call: an unknown fault, an action beyond w0 and gw, and a broken console read.
 New-FaultWorld 'revision-restart'
-Refuses { Invoke-Fault 'replica-kill' } 'fault' 'an unknown fault'
+$script:Sink.Clear()
+Refuses { Invoke-VLiteS8CampaignFault $faultContext $faultSeams 'replica-kill' $script:Sink } 'fault' 'an unknown fault'
 Refuses { Invoke-Fault 'Revision-Restart' } 'fault' 'a fault in another case'
 $realActions = ${function:Get-VLiteS8FaultActions}
 try {
@@ -860,7 +1329,7 @@ try {
         [ordered]@{ method = 'POST'; path = "$($script:Fx.ids.apps['w0'])/revisions/<revision>/restart?api-version=2023-05-01" } }
     Refuses { Invoke-Fault } 'fault action' 'an action at another API version'
 } finally { ${function:Get-VLiteS8FaultActions} = $realActions }
-Same "$($script:World.posts.Count) $($script:World.armReads.Count)" '0 0' 'a refused fault reads and sends nothing'
+Same "$($script:World.posts.Count) $($script:World.armReads.Count) $($script:Sink.Count)" '0 0 0' 'a refused fault reads and sends nothing, and joins no sink'
 New-FaultWorld 'revision-restart'
 $brokenSeams = @{ Clock = $faultSeams.Clock; Sleep = $faultSeams.Sleep; ArmGet = $faultSeams.ArmGet; ReadReplicas = $faultSeams.ReadReplicas; Fault = $faultSeams.Fault
     ReadConsole = { param($Request) return @{ rows = 'not rows' } } }
@@ -868,15 +1337,18 @@ Refuses { Invoke-VLiteS8CampaignFault $faultContext $brokenSeams 'revision-resta
 
 # 11. campaign-driver: every drv start has its one execution and a terminal status; the latest record decides.
 $jobs = "$($script:VLiteS8Root)/providers/Microsoft.App/jobs"
-function New-LedgerRecord([string]$Operation, [string]$Type, [string]$Id, $Name, $Status) {
-    return [ordered]@{ operationId = $Operation; resourceType = $Type; resourceId = $Id; executionName = $Name; executionStatus = $Status }
+function New-LedgerRecord([string]$Operation, [string]$Type, [string]$Id, $Name, $Status, [string]$Result = 'Confirmed', [string]$Cleanup = 'NotStarted') {
+    return [ordered]@{ operationId = $Operation; resourceType = $Type; resourceId = $Id; executionName = $Name; executionStatus = $Status; result = $Result
+        cleanupState = $Cleanup }
 }
+# A driver step's job is deleted by its own step once its execution ends (Absent, cleanup Confirmed); a request step's job
+# stays until cleanup (Confirmed, cleanup NotStarted).
 $seedJob = "$jobs/vha-s8-$runId-seed"; $bindingJob = "$jobs/vha-s8-$runId-binding"; $xferJob = "$jobs/vha-s8-$runId-xfer-0"
 $ledger = @((New-LedgerRecord 'create-w0' 'Microsoft.App/containerApps' $ids.apps['w0'] $null $null),
     (New-LedgerRecord 'step-seed' 'Microsoft.App/jobs' $seedJob $null $null), (New-LedgerRecord 'step-seed' 'Microsoft.App/jobs' $seedJob $null 'Dispatched'),
     (New-LedgerRecord 'step-seed' 'Microsoft.App/jobs' $seedJob 'vha-s8-123456abcdef-seed-a1b2c3' 'Running'),
-    (New-LedgerRecord 'step-seed' 'Microsoft.App/jobs' $seedJob 'vha-s8-123456abcdef-seed-a1b2c3' 'Succeeded'),
-    (New-LedgerRecord 'step-binding' 'Microsoft.App/jobs' $bindingJob 'vha-s8-123456abcdef-binding-d4e5f6' 'Failed'),
+    (New-LedgerRecord 'step-seed' 'Microsoft.App/jobs' $seedJob 'vha-s8-123456abcdef-seed-a1b2c3' 'Succeeded' 'Absent' 'Confirmed'),
+    (New-LedgerRecord 'step-binding' 'Microsoft.App/jobs' $bindingJob 'vha-s8-123456abcdef-binding-d4e5f6' 'Failed' 'Absent' 'Confirmed'),
     (New-LedgerRecord 'request-xfer-0' 'Microsoft.App/jobs' $xferJob $null $null))
 $driver = Get-VLiteS8CampaignDriverRow $ledger @{}
 Same-Row $driver 'PASS' 'every drv start has its one execution and a terminal status' 'campaign-driver'
@@ -890,7 +1362,36 @@ foreach ($status in 'Dispatched', 'Running', 'Processing', 'Unknown', 'Stopped',
     Same-Row (Get-VLiteS8CampaignDriverRow ($ledger + @(New-LedgerRecord 'step-binding' 'Microsoft.App/jobs' $bindingJob 'vha-s8-123456abcdef-binding-d4e5f6' $status)) @{}) 'INCOMPLETE' 'a drv start is Unknown or has no terminal status' "a start whose latest status is $status"
 }
 Same-Row (Get-VLiteS8CampaignDriverRow ($ledger + @(New-LedgerRecord 'step-binding' 'Microsoft.App/jobs' $bindingJob 'vha-s8-123456abcdef-binding-d4e5f6' 'Running')) @{ $xferJob = @('x') }) 'FAIL' 'a drv job shows an execution beside its one start, or without one' 'FAIL outranks INCOMPLETE'
-Same-Row (Get-VLiteS8CampaignDriverRow @() @{}) 'PASS' 'every drv start has its one execution and a terminal status' 'no drv start'
+Same-Row (Get-VLiteS8CampaignDriverRow @() @{}) 'INCOMPLETE' 'no drv start was recorded' 'no drv start (the review of 73b32006)'
+Same-Row (Get-VLiteS8CampaignDriverRow @($ledger[0]) @{}) 'INCOMPLETE' 'no drv start was recorded' 'no drv job started'
+# A started job that still exists needs its listing (the review of 73b32006, driver-probe); its own step listed a deleted one.
+$pass14 = 'every drv start has its one execution and a terminal status'
+$unlisted = 'a started drv job that still exists has no executions listing'
+$startedXfer = $ledger + @(New-LedgerRecord 'request-xfer-0' 'Microsoft.App/jobs' $xferJob 'vha-s8-123456abcdef-xfer-0-a1b2c3' 'Succeeded')
+Same-Row (Get-VLiteS8CampaignDriverRow $startedXfer @{}) 'INCOMPLETE' $unlisted 'a started request job, unlisted'
+Same-Row (Get-VLiteS8CampaignDriverRow $startedXfer @{ $xferJob = @('vha-s8-123456abcdef-xfer-0-a1b2c3') }) 'PASS' $pass14 'listed with its one execution'
+Same-Row (Get-VLiteS8CampaignDriverRow ($startedXfer + @(New-LedgerRecord 'request-xfer-0' 'Microsoft.App/jobs' $xferJob 'vha-s8-123456abcdef-xfer-0-a1b2c3' 'Succeeded' 'Absent' 'Confirmed')) @{}) 'PASS' $pass14 'deleted after its run'
+foreach ($state in @(@('Absent', 'NotStarted'), @('Confirmed', 'Confirmed'), @('Absent', 'Dispatched'), @('Unknown', 'Confirmed'), @('absent', 'Confirmed'),
+        @('Absent', 'confirmed'))) {
+    $record = New-LedgerRecord 'request-xfer-0' 'Microsoft.App/jobs' $xferJob 'vha-s8-123456abcdef-xfer-0-a1b2c3' 'Succeeded' $state[0] $state[1]
+    Same-Row (Get-VLiteS8CampaignDriverRow ($ledger + @($record)) @{}) 'INCOMPLETE' $unlisted "a job $($state -join '/') still needs its listing"
+}
+Same-Row (Get-VLiteS8CampaignDriverRow ($startedXfer + @(New-LedgerRecord 'step-binding' 'Microsoft.App/jobs' $bindingJob 'vha-s8-123456abcdef-binding-d4e5f6' 'Running')) @{}) 'INCOMPLETE' 'a drv start is Unknown or has no terminal status' 'an Unknown start comes before an unlisted job'
+# Any dictionary: one keyed by ordinal strings is read without regard to case, as ARM compares IDs (driver-probe).
+$ordinal = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+$ordinal[$xferJob.ToUpperInvariant()] = [object[]]@('vha-s8-123456abcdef-xfer-0-a1b2c3', 'vha-s8-123456abcdef-xfer-0-z9y8x7')
+Same-Row (Get-VLiteS8CampaignDriverRow $startedXfer $ordinal) 'FAIL' 'a drv job shows an execution beside its one start, or without one' 'two executions listed under the ID in another case'
+$ordinal = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+$ordinal[$xferJob.ToUpperInvariant()] = [object[]]@('vha-s8-123456abcdef-xfer-0-a1b2c3')
+Same-Row (Get-VLiteS8CampaignDriverRow $startedXfer $ordinal) 'PASS' $pass14 'its one execution listed under the ID in another case'
+$ordinal = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+$ordinal[$xferJob] = [object[]]@('vha-s8-123456abcdef-xfer-0-a1b2c3')
+Same-Row (Get-VLiteS8CampaignDriverRow $startedXfer $ordinal) 'PASS' $pass14 'an ordinal Dictionary'
+$ordinal[$xferJob.ToUpperInvariant()] = [object[]]@()
+Refuses { Get-VLiteS8CampaignDriverRow $startedXfer $ordinal } 'executions' 'one job listed twice, in two cases'
+$sorted = [Collections.Generic.SortedDictionary[string, object]]::new([StringComparer]::Ordinal)
+$sorted[$xferJob] = [object[]]@('vha-s8-123456abcdef-xfer-0-a1b2c3')
+Same-Row (Get-VLiteS8CampaignDriverRow $startedXfer $sorted) 'PASS' $pass14 'a SortedDictionary'
 foreach ($bad in @($null, 'executions', @{ $seedJob = 'vha-s8-123456abcdef-seed-a1b2c3' }, @{ $seedJob = @(5) })) {
     Refuses { Get-VLiteS8CampaignDriverRow $ledger $bad } 'executions' "the executions '$bad'"
 }
@@ -921,4 +1422,1039 @@ foreach ($bad in @(@('S5 slice F'), @('s5 slice e'), @(5), @($null))) {
     Refuses { New-VLiteS8CampaignRows $bad } 'landed' "the prerequisite '$bad'"
 }
 
-Write-Output "s8-campaign: $script:Checks checks passed"
+# 13. The transfer's product sources (S5's contract): the operation ID, xfer's success, and its refusal line.
+$tenantProvisioningSource = Read-Source 'src/server/tenant_provisioning.rs'
+$adminSource = Read-Source 'src/server/tenant_provisioning/admin.rs'
+$serverSource = Read-Source 'src/bin/vlite-server.rs'
+Assert $tenantProvisioningSource.Contains("pub(super) const SCHEMA: &str = ""vlite.tenant-operation/1"";`n") 'the operation schema is vlite.tenant-operation/1'
+Assert $tenantProvisioningSource.Contains(("    pub(super) fn operation_id(principal: &str, key: &str) -> String {`n" +
+    "        sha256_hex(format!(""{SCHEMA}\0{principal}\0{key}"").as_bytes())[..32].to_owned()`n    }`n")) 'an operation ID is the first 32 hex of SHA-256(schema NUL principal NUL key)'
+Assert $adminSource.Contains("const CLI_ACTOR: &str = ""cli:tenant-deployment"";`n") 'the command line''s principal'
+Assert $adminSource.Contains((@('            let intent = &accepted.intent;',
+        '            transfer::reserve(&deployments.ops, &deployments.objects, intent, &marked, now)',
+        '                .and_then(|()| {',
+        '                    transfer::bind(&deployments.ops, &deployments.objects, &authority, intent)',
+        '                })',
+        '                .map_err(|mut error| {',
+        '                    error.message = format!(',
+        '                        "{}; transfer operation {} was accepted: read its status",',
+        '                        error.message, intent.operation_id',
+        '                    );',
+        '                    error',
+        '                })?;',
+        '            Ok(json!({"duplicate": accepted.duplicate, "operation": view(deployments, intent)?}))') -join "`n")) 'xfer exits 0 only after its reserve and its bind'
+# Amendment A (S5's f723e5e3) runs the verb through run_to, with its line's writer; the refusal's form is the same.
+Assert ($adminSource -cmatch '\n    run(?:_to)?\(&deployments, &store, Some\(&log\), command, now\(\)(?:, out)?\)\n        \.map_err\(\|error\| format!\("\{\}: \{\}", error\.code, error\.message\)\)\n\}\n') 'a tenant-deployment refusal is "<code>: <message>"'
+Assert $serverSource.Contains('            eprintln!("{}", json!({"error":message}));') 'printed as one compact {"error"} line on stderr (AD-C8)'
+
+# 13b. The lines' grammar (campaign_binding.rs line(), since the stage line) and the loss report transfer-report's line
+# carries (failover.rs); then decision 41 amendment A (values doc section J, S5's f723e5e3): work's drv line and
+# transfer-report's line, their markers, member sets and forms, pinned once the checkout carries them (batch 73).
+$bindingSource = Read-Source 'src/server/tenant_provisioning/campaign_binding.rs'
+$failoverSource = Read-Source 'src/server/failover.rs'
+Assert ($bindingSource.Contains("pub(super) const MAX_LINE: usize = 16 * 1024;`n") -and $script:VLiteS8CampaignLineMax -eq 16384) 'a line is at most MAX_LINE, 16 KiB'
+Assert $bindingSource.Contains(("    let line = format!(""{marker} {json}"");`n" +
+    "    if line.len() > MAX_LINE || !line.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {`n")) 'a line is "<marker> <JSON>" in printable ASCII'
+function Get-RustMembers([string]$Text, [string]$Signature) {
+    # The field names of the struct whose line starts with $Signature, sorted as its serialized keys are.
+    $names = [string[]]@([regex]::Matches((Get-RustBody $Text $Signature), '(?m)^    (?:pub(?:\([^)]*\))? )?([a-z_]+): ') | ForEach-Object { $_.Groups[1].Value })
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    return ($names -join ',')
+}
+$lossReportMembers = 'archive_status,archived,archived_unix_ms,epoch,lineage,loss,observation,phase,report_id,revision,scope_id,writer_id_prefix'
+Same (Get-RustMembers $failoverSource 'pub(super) struct LossReport {') $lossReportMembers 'the loss report''s members'
+$lossReport = Get-RustBody $failoverSource 'pub(super) struct LossReport {'
+Assert ($lossReport.Contains("    pub epoch: u64,`n") -and $lossReport.Contains("    pub revision: String,`n")) 'its epoch is a number and its revision text'
+Assert (Read-Source 'src/server/authority.rs').Contains("            || !hex_id(&self.revision, 32)`n") 'a revision is 32 lowercase hex'
+Assert (Get-RustBody $failoverSource '    fn digest(&self) -> Result<String, FailoverError> {').Contains('Ok(format!("{:x}", Sha256::digest(bytes)))') 'a report ID is 64 lowercase hex'
+$script:AmendmentA = 'pending: the checkout predates S5''s f723e5e3'
+if ($adminSource.Contains('DRV_WORK_MARKER')) {
+    $transferSource = Read-Source 'src/server/tenant_provisioning/transfer.rs'
+    Assert $adminSource.Contains("pub(super) const DRV_WORK_MARKER: &str = ""$($script:VLiteS8CampaignWorkMarker)"";`n") 'work''s drv line marker'
+    Assert $transferSource.Contains("pub(super) const REPORT_MARKER: &str = ""$($script:VLiteS8CampaignReportMarker)"";`n") 'transfer-report''s line marker'
+    Same (Get-RustMembers $adminSource "struct WorkLine<'a> {") ($script:VLiteS8CampaignWorkMembers -join ',') 'WorkLine''s members'
+    Same (Get-RustMembers $adminSource "struct TransferLine<'a> {") ($script:VLiteS8CampaignWorkTransfer -join ',') 'TransferLine''s members'
+    $transferLine = Get-RustBody $adminSource "struct TransferLine<'a> {"
+    Assert ($transferLine.Contains("    ended: bool,`n    epoch: u64,`n    journal_recorded: bool,`n") -and $transferLine.Contains("    suffix_pending: Option<&'static str>,`n")) 'T''s flags, its epoch a number, and its suffix''s reason or null'
+    Same (Get-RustMembers $transferSource "struct ReportLine<'a> {") ($script:VLiteS8CampaignReportMembers -join ',') 'ReportLine''s members'
+    Same (Get-RustMembers $transferSource 'struct ReportedTarget {') ($script:VLiteS8CampaignReportTarget -join ',') 'ReportedTarget''s members'
+    Same (Get-RustMembers $transferSource 'struct ReportedTenant {') 'reserved,routed' 'ReportedTenant''s members'
+    Same (Get-RustMembers $transferSource "struct ReportAcknowledgement<'a> {") 'expected_epoch,expected_revision,report_id' 'ReportAcknowledgement''s members'
+    Assert ($transferSource.Contains("    expected_epoch: DecimalU64,`n") -and $transferSource.Contains("    lifecycle_generation: DecimalU64,`n")) 'the acknowledged epoch and the generation are decimal text'
+    Assert $transferSource.Contains("    report: Option<&'a failover::LossReport>,`n") 'the line''s report is the loss report'
+    # outcome_of's literals, each once (it returns unknown from two arms).
+    $outcomes = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($match in [regex]::Matches((Get-RustBody $adminSource 'fn outcome_of('), '"([a-z]+)"')) { $null = $outcomes.Add($match.Groups[1].Value) }
+    Same (@($outcomes) -join ',') ($script:VLiteS8CampaignWorkOutcomes -join ',') 'work''s outcomes'
+    Assert $adminSource.Contains("            attempt: worked.operation_id.as_ref().map(|_| attempt),`n") 'an attempt only with its operation'
+    Assert $adminSource.Contains("                &WorkLine::of(&Worked::default(), """", Some(code)),`n") 'an early refusal: its code alone'
+    Assert $adminSource.Contains(("                Some(t) if !t.journaled => {`n" +
+        "                    ""; T landed but is not recorded in this operation's journal, so the transfer stays reserved""`n")) 'T unrecorded in its journal leaves the transfer reserved'
+    $refused = Get-RustBody $transferSource "    fn refused(code: &'a str) -> Self {"
+    Assert ($refused.Contains('code: Some(code),') -and $refused.Contains('schema: REPORT_MARKER,') -and ([regex]::Matches($refused, ': None,')).Count -eq 6) 'a refused report: its code alone'
+    $script:AmendmentA = 'enforced'
+}
+
+# 14. The golden vectors (Python's hashlib): the bootstrap operation's ID and 23(d)'s route receipt digest.
+$tenant = '0f1e2d3c4b5a69788796a5b4c3d2e1f0'
+$operation = 'f46dbb99a933d2a976fa4df1cd30c849'
+$seedDigest = '843d40ffa03aec213229ac6e1cdedede0c09d247d28c569c2576eaa93e2054ca'
+$routeDigest = '3ceaf52e1a852a800a9c49552502bd32a3027481d3f9512e5a52057813be7b37'
+$reportId = '563f0cac5a0c492b4f316460650d3aec8c680fc930994d02f4fefb10f365a013'
+$reportRevision = '305ac8fc2595c216010adf08ae3585b9'
+$bootstrapKey = "vlite-s8-$runId-bootstrap"
+Same (Get-VLiteS8CampaignOperationId $bootstrapKey) $operation 'the bootstrap operation''s ID'
+foreach ($bad in @('', 'a b', "$bootstrapKey`n", 'a/b', ('k' * 257))) { Refuses { Get-VLiteS8CampaignOperationId $bad } 'idempotency key' "the key '$bad'" }
+Same (Get-VLiteS8CampaignOperationId ('k' * 256)).Length 32 'a key of 256 characters'
+Same (Get-VLiteS8CampaignRouteReceiptDigest $seedDigest) $routeDigest '23(d)''s route receipt digest'
+foreach ($bad in @($seedDigest.ToUpperInvariant(), $seedDigest.Substring(1), "$seedDigest`n", '')) {
+    Refuses { Get-VLiteS8CampaignRouteReceiptDigest $bad } 'seed receipt digest' 'a seed digest out of form'
+}
+
+# 15. The seed receipt, as campaign-binding's product half carries it: exactly its members, this tenant and run, E=1.
+function New-SeedProduct([scriptblock]$Edit = {}) {
+    $receipt = [ordered]@{ archive_target = "azure:vhas8$runId/s8-data/tenants/t/"; archive_target_sha256 = ('1' * 64); epoch = 1
+        head = [ordered]@{ epoch = 1; sequence = 3 }; installation_id = $identity.installationId; lineage = $identity.lineage; no_readers_approval = ('2' * 64)
+        schema = 'vlite.tenant-seed-publish-receipt/2'; scope_id = $identity.scopeId; seed_id = 'seed-1'; seed_intent = ('3' * 64)
+        seed_receipt_digest = $seedDigest; tenant_id = $tenant; writer_id = ('4' * 32) }
+    & $Edit $receipt
+    return @{ seed_receipt = @{ bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $receipt -Depth 5)); name = 'seed-receipt.json'; etag = '"0x1"' } }
+}
+Same (Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct) $tenant $identity) $seedDigest 'the seed receipt''s digest'
+foreach ($case in @(
+        @({ param($r) $r.schema = 'vlite.tenant-seed-publish-receipt/1' }, 'another schema'),
+        @({ param($r) $r.tenant_id = ('f' * 32) }, 'another tenant'),
+        @({ param($r) $r.installation_id = 'ffffffffffffffff' }, 'another installation'),
+        @({ param($r) $r.scope_id = 'scope-2' }, 'another scope'),
+        @({ param($r) $r.lineage = 'fedcba9876543210' }, 'another lineage'),
+        @({ param($r) $r.epoch = 2 }, 'a seed at E=2'),
+        @({ param($r) $r.epoch = '1' }, 'an epoch as text'),
+        @({ param($r) $r.seed_receipt_digest = $seedDigest.ToUpperInvariant() }, 'an uppercase digest'),
+        @({ param($r) $r.seed_receipt_digest = 7 }, 'a digest that is not text'),
+        @({ param($r) $r.extra = 1 }, 'an extra member'),
+        @({ param($r) $r.Remove('writer_id') }, 'a missing member'))) {
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct $case[0]) $tenant $identity } 'seed receipt' $case[1]
+}
+$seedBytes = [byte[]](New-SeedProduct).seed_receipt.bytes
+$seedBytes[[Text.Encoding]::ASCII.GetString($seedBytes).IndexOf('seed-1', [StringComparison]::Ordinal) + 5] = 0xFF
+Refuses { Get-VLiteS8CampaignSeedReceiptDigest @{ seed_receipt = @{ bytes = $seedBytes } } $tenant $identity } 'seed receipt' 'a receipt that is not UTF-8 inside a string'
+foreach ($bad in @($null, @{}, @{ seed_receipt = @{ bytes = 'text' } }, @{ seed_receipt = @{ bytes = [byte[]](0x7B, 0xFF, 0x7D) } })) {
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest $bad $tenant $identity } 'seed receipt' 'an unreadable product half'
+}
+
+# 16. transfer-report's line (amendment A): the bootstrap's acknowledgement and target, in campaign-binding's grammar.
+function New-ReportValue {
+    return [ordered]@{ acknowledgement = [ordered]@{ expected_epoch = '1'; expected_revision = $reportRevision; report_id = $reportId }; code = $null
+        profile = 'disposable-v1'
+        # The loss report as failover.rs serializes it (section 13b pins its members): the seed's record at E=1.
+        report = [ordered]@{ archive_status = $null
+            archived = [ordered]@{ chain_sha256 = ('5' * 64); epoch = 1; index_sha256 = $null; manifest_sha256 = ('6' * 64); sequence = 3; set_id = 'set-0001' }
+            archived_unix_ms = $null; epoch = 1; lineage = $identity.lineage; loss = [ordered]@{ kind = 'unknown' }; observation = $null; phase = 'serving'
+            report_id = $reportId; revision = $reportRevision; scope_id = $identity.scopeId; writer_id_prefix = 'a1b2c3d4' }
+        schema = 'vlite.dd009-transfer-report/1'
+        target = [ordered]@{ authority_prefix = 'authority/'; authority_store_id = "azure:vhas8$runId/s8-authority"; installation_id = $identity.installationId
+            lifecycle_generation = '1'; lineage = $identity.lineage; scope_id = $identity.scopeId }
+        tenant = [ordered]@{ reserved = $false; routed = $false }; tenant_id = $tenant }
+}
+function New-ReportLine([scriptblock]$Edit = {}) {
+    $value = New-ReportValue
+    & $Edit $value
+    return ('vlite.dd009-transfer-report/1 ' + (ConvertTo-VLiteS8Canonical $value))
+}
+$reportLine = New-ReportLine
+$report = ConvertFrom-VLiteS8CampaignReport $reportLine $tenant $identity
+Same (Get-Keys (New-ReportValue).report) $lossReportMembers 'the fixture''s report has the loss report''s members'
+Same (ConvertTo-VLiteS8Canonical $report) ('{"acknowledgement":{"expected_epoch":"1","expected_revision":"' + $reportRevision + '","report_id":"' + $reportId + '"},' +
+    '"target":{"authority_prefix":"authority/","authority_store_id":"azure:vhas8' + $runId + '/s8-authority","installation_id":"a1b2c3d4e5f60718",' +
+    '"lifecycle_generation":"1","lineage":"0123456789abcdef","scope_id":"scope-1"}}') 'the acknowledgement and the six target fields'
+foreach ($prefix in @('', 'a.b/c_d-e/')) {
+    Same (ConvertFrom-VLiteS8CampaignReport (New-ReportLine ([scriptblock]::Create("param(`$v) `$v.target.authority_prefix = '$prefix'"))) $tenant $identity).target.authority_prefix $prefix "valid_prefix admits '$prefix'"
+}
+foreach ($case in @(
+        @({ param($v) $v.code = 'lifecycle_target_mismatch' }, 'a refusal''s code'),
+        @({ param($v) $v.profile = 'legacy' }, 'a legacy profile'),
+        @({ param($v) $v.tenant_id = ('f' * 32) }, 'another tenant'),
+        @({ param($v) $v.tenant.routed = $true }, 'a routed tenant'),
+        @({ param($v) $v.tenant.reserved = $true }, 'a reserved tenant'),
+        @({ param($v) $v.tenant.routed = 0 }, 'routed as a number'),
+        @({ param($v) $v.tenant.reserved = 0 }, 'reserved as a number'),
+        @({ param($v) $v.tenant.extra = $false }, 'a tenant member beside reserved and routed'),
+        @({ param($v) $v.tenant = $null }, 'no tenant'),
+        @({ param($v) $v.acknowledgement.expected_epoch = '2' }, 'an acknowledgement at E=2'),
+        @({ param($v) $v.acknowledgement.expected_epoch = 1 }, 'an epoch that is not decimal text'),
+        @({ param($v) $v.acknowledgement.expected_revision = $reportRevision.ToUpperInvariant(); $v.report.revision = $reportRevision.ToUpperInvariant() }, 'an uppercase revision'),
+        @({ param($v) $v.acknowledgement.report_id = $reportId.Substring(1); $v.report.report_id = $reportId.Substring(1) }, 'a short report ID'),
+        @({ param($v) $v.acknowledgement.extra = 'x' }, 'an acknowledgement member beside its three'),
+        @({ param($v) $v.acknowledgement = $null }, 'no acknowledgement'),
+        @({ param($v) $v.target.extra = 'x' }, 'a target member beside its six'),
+        @({ param($v) $v.target.installation_id = 'ffffffffffffffff' }, 'another installation'),
+        @({ param($v) $v.target.scope_id = 'scope-2'; $v.report.scope_id = 'scope-2' }, 'another scope'),
+        @({ param($v) $v.target.lineage = 'fedcba9876543210'; $v.report.lineage = 'fedcba9876543210' }, 'another lineage'),
+        @({ param($v) $v.target.authority_store_id = 'azure:a b' }, 'a store ID with a space'),
+        @({ param($v) $v.target.authority_store_id = 7 }, 'a store ID that is not text'),
+        @({ param($v) $v.target.authority_prefix = '/authority/' }, 'a prefix with a leading slash'),
+        @({ param($v) $v.target.authority_prefix = 'authority' }, 'a prefix with no closing slash'),
+        @({ param($v) $v.target.authority_prefix = 'a/../' }, 'a prefix with a .. component'),
+        @({ param($v) $v.target.authority_prefix = './' }, 'a prefix with a . component'),
+        @({ param($v) $v.target.authority_prefix = 'a//' }, 'a prefix with an empty component'),
+        @({ param($v) $v.target.authority_prefix = 7 }, 'a prefix that is not text'),
+        @({ param($v) $v.target.lifecycle_generation = '2' }, 'lifecycle generation 2'),
+        @({ param($v) $v.target = $null }, 'no target'),
+        @({ param($v) $v.report.report_id = ('9' * 64) }, 'a report that is not the acknowledgement''s'),
+        @({ param($v) $v.report.epoch = 2 }, 'a report at E=2'),
+        @({ param($v) $v.report.epoch = '1' }, 'a report epoch as text'),
+        @({ param($v) $v.report.revision = ('9' * 32) }, 'a report revision that is not the acknowledgement''s'),
+        @({ param($v) $v.report.scope_id = 'scope-2' }, 'a report of another scope'),
+        @({ param($v) $v.report.lineage = 'fedcba9876543210' }, 'a report of another lineage'),
+        @({ param($v) $v.report = $null }, 'no report'),
+        @({ param($v) $v.schema = 'vlite.dd009-transfer-report/2' }, 'another schema under the marker'),
+        @({ param($v) $v.report.phase = ('servi' + [char]0xE9 + 'g') }, 'a character beyond printable ASCII, where no other rule reads it'),
+        @({ param($v) $v.extra = 1 }, 'a member beside the line''s eight'))) {
+    Refuses { ConvertFrom-VLiteS8CampaignReport (New-ReportLine $case[0]) $tenant $identity } 'transfer report' $case[1]
+}
+# S5's refused line (admin/tests/transfer_requests.rs): every member null but its code and schema.
+$refusedReport = 'vlite.dd009-transfer-report/1 {"acknowledgement":null,"code":"lifecycle_target_mismatch","profile":null,"report":null,"schema":"vlite.dd009-transfer-report/1","target":null,"tenant":null,"tenant_id":null}'
+$longReport = New-ReportLine ([scriptblock]::Create("param(`$v) `$v.target.authority_prefix = '$('a/' * 8000)'"))
+foreach ($bad in @($refusedReport, $reportLine.Replace('{"acknowledgement":', '{ "acknowledgement":'), ($reportLine + ' '), $reportLine.Replace('/1 {', '/1  {'),
+        $reportLine.Replace('vlite.dd009-transfer-report/1 ', 'vlite.dd009-transfer-report/2 '), $reportLine.Replace('authority/', ('authorit' + [char]0xE9 + '/')),
+        $longReport, $null, 7)) {
+    Refuses { ConvertFrom-VLiteS8CampaignReport $bad $tenant $identity } 'transfer report' 'a line out of the grammar'
+}
+Assert ($longReport.Length -gt 16384) 'the long line is over MAX_LINE'
+
+# 17. xfer's TransferRequest: the report's acknowledgement and target, and the plan's four fields, byte for byte as
+# Python's json.dumps(sort_keys, compact) writes the same values.
+$campaignPlan = [ordered]@{ runId = $runId; tenantId = $tenant; environmentId = $script:VLiteS8EnvironmentId; image = [ordered]@{ reference = $script:Fx.image }
+    resources = (Get-VLiteS8PlanResources $runId) }
+function Copy-Map($Map) { $copy = [ordered]@{}; foreach ($key in @($Map.Keys)) { $copy[$key] = $Map[$key] }; return $copy }
+$requestSha = '561c14eb4a47e8e2d4049f514a45fe5465ae2eaf97bd219c4ba71f18b42e5862'
+$requestBytes = New-VLiteS8CampaignTransferRequest $report $campaignPlan $routeDigest $bootstrapKey
+Same "$($requestBytes.Length) $(Get-VLiteS8Sha256 $requestBytes)" "1023 $requestSha" 'xfer''s TransferRequest, byte for byte'
+$upper = Copy-Map $campaignPlan; $upper.environmentId = $script:VLiteS8EnvironmentId.ToUpperInvariant()
+Assert ([Text.Encoding]::UTF8.GetString((New-VLiteS8CampaignTransferRequest $report $upper $routeDigest $bootstrapKey)).Contains($upper.environmentId)) 'the qual environment''s ID as the plan writes it'
+foreach ($case in @(
+        @({ param($p) $p.tenantId = $tenant.ToUpperInvariant() }, 'an uppercase tenant'),
+        @({ param($p) $p.environmentId = $script:VLiteS8EnvironmentId.Replace('qual-env', 'other-env') }, 'another environment'),
+        @({ param($p) $p.environmentId = $null }, 'no environment'),
+        @({ param($p) $p.runId = 'xyz' }, 'a run ID out of form'))) {
+    $edited = Copy-Map $campaignPlan
+    & $case[0] $edited
+    Refuses { New-VLiteS8CampaignTransferRequest $report $edited $routeDigest $bootstrapKey } 'transfer request' $case[1]
+}
+Refuses { New-VLiteS8CampaignTransferRequest $report $campaignPlan $routeDigest.ToUpperInvariant() $bootstrapKey } 'transfer request' 'an uppercase route digest'
+Refuses { New-VLiteS8CampaignTransferRequest $report $campaignPlan $routeDigest 'a b' } 'transfer request' 'a key out of form'
+Refuses { New-VLiteS8CampaignTransferRequest @{ target = $report.target } $campaignPlan $routeDigest $bootstrapKey } 'transfer request' 'a report without its acknowledgement'
+Refuses { New-VLiteS8CampaignTransferRequest @{ acknowledgement = $report.acknowledgement } $campaignPlan $routeDigest $bootstrapKey } 'transfer request' 'a report without its target'
+
+# 18. work's drv-form line (amendment A): its members, their forms, and WorkLine's consistency.
+$attemptId = 'worker-' + ('0123456789abcdef' * 2)
+function New-WorkValue([string]$Kind = 'routed') {
+    $transferValue = [ordered]@{ ended = $false; epoch = 2; journal_recorded = $true; phase_two_operation_id = ('9' * 64); receipt_digest = ('8' * 64); suffix_pending = $null }
+    $value = [ordered]@{ attempt = $attemptId; code = 'qualification_missing'; operation_id = $operation; outcome = 'transferred'; schema = 'vlite.dd009-drv-work/1'
+        tenant_id = $tenant; transfer = $transferValue }
+    if ($Kind -ceq 'ended') { $value.code = $null; $transferValue.ended = $true }
+    if ($Kind -ceq 'pending') { $value.code = $null; $transferValue.suffix_pending = 'suffix evidence pending' }
+    if ($Kind -ceq 'blocked') { $value.code = 'transfer_refused'; $value.outcome = 'blocked'; $value.transfer = $null }
+    if ($Kind -ceq 'unknown') { $value.code = 'transfer_indeterminate'; $value.outcome = 'unknown'; $value.transfer = $null }
+    if ($Kind -ceq 'refused') { $value.code = 'drv_request_consumed'; $value.outcome = $null; $value.transfer = $null }
+    if ($Kind -ceq 'early') { $value = [ordered]@{ attempt = $null; code = 'drv_request_missing'; operation_id = $null; outcome = $null; schema = 'vlite.dd009-drv-work/1'; tenant_id = $null; transfer = $null } }
+    return $value
+}
+function New-WorkLine([string]$Kind = 'routed', [scriptblock]$Edit = {}) {
+    $value = New-WorkValue $Kind
+    & $Edit $value
+    return ('vlite.dd009-drv-work/1 ' + (ConvertTo-VLiteS8Canonical $value))
+}
+# S5's line for a refusal before the operation is named (amendment A): its code, every other member null.
+$earlyLiteral = 'vlite.dd009-drv-work/1 {"attempt":null,"code":"drv_request_missing","operation_id":null,"outcome":null,"schema":"vlite.dd009-drv-work/1","tenant_id":null,"transfer":null}'
+Same (New-WorkLine 'early') $earlyLiteral 'the fixture writes S5''s line byte for byte'
+foreach ($kind in @('routed', 'ended', 'pending', 'blocked', 'unknown', 'refused', 'early')) {
+    Assert ($null -ne (ConvertFrom-VLiteS8CampaignWork (New-WorkLine $kind))) "a $kind drv-work line reads"
+}
+foreach ($case in @(
+        @('routed', { param($v) $v.operation_id = $null }, 'an attempt without its operation'),
+        @('routed', { param($v) $v.attempt = $null }, 'an operation without its attempt'),
+        @('refused', { param($v) $v.code = $null }, 'no code and no outcome'),
+        @('early', { param($v) $v.code = $null }, 'no code and no operation'),
+        @('early', { param($v) $v.outcome = 'blocked' }, 'an outcome before the operation'),
+        @('early', { param($v) $v.tenant_id = $tenant }, 'a tenant before the operation'),
+        @('ended', { param($v) $v.tenant_id = $null }, 'a success without its tenant'),
+        @('blocked', { param($v) $v.transfer = (New-WorkValue).transfer }, 'a transfer for a blocked T'),
+        @('routed', { param($v) $v.transfer.extra = 1 }, 'a transfer member beside its six'),
+        @('routed', { param($v) $v.transfer.Remove('journal_recorded') }, 'a transfer without journal_recorded'),
+        @('routed', { param($v) $v.transfer.ended = 'false' }, 'ended as text'),
+        @('routed', { param($v) $v.transfer.journal_recorded = 1 }, 'journal_recorded as a number'),
+        @('routed', { param($v) $v.transfer.epoch = 0 }, 'epoch 0'),
+        @('routed', { param($v) $v.transfer.epoch = '2' }, 'an epoch as text'),
+        @('routed', { param($v) $v.transfer.phase_two_operation_id = ('9' * 32) }, 'a 32-hex phase-two operation'),
+        @('routed', { param($v) $v.transfer.receipt_digest = ('A' * 64) }, 'an uppercase receipt digest'),
+        @('pending', { param($v) $v.transfer.suffix_pending = 5 }, 'suffix_pending as a number'),
+        @('pending', { param($v) $v.transfer.suffix_pending = '' }, 'an empty suffix_pending'),
+        @('routed', { param($v) $v.outcome = 'landed' }, 'an outcome outside the three'),
+        @('blocked', { param($v) $v.outcome = 'landed' }, 'an outcome outside the three, without T'),
+        @('routed', { param($v) $v.code = 'Qualification_missing' }, 'a code out of form'),
+        @('routed', { param($v) $v.operation_id = $operation.Substring(1) }, 'a 31-hex operation'),
+        @('routed', { param($v) $v.tenant_id = $tenant.Substring(1) }, 'a 31-hex tenant'),
+        @('routed', { param($v) $v.attempt = 'worker 1' }, 'an attempt out of form'),
+        @('routed', { param($v) $v.schema = 'vlite.dd009-drv-work/2' }, 'another schema under the marker'),
+        @('routed', { param($v) $v.extra = 1 }, 'a member beside the seven'))) {
+    Assert ($null -eq (ConvertFrom-VLiteS8CampaignWork (New-WorkLine $case[0] $case[1]))) "a drv-work line with $($case[2]) was read"
+}
+foreach ($bad in @((New-WorkLine).Replace('{"attempt":', '{ "attempt":'), (New-WorkLine).Replace('vlite.dd009-drv-work/1 ', 'vlite.dd009-drv-work/2 '), $null)) {
+    Assert ($null -eq (ConvertFrom-VLiteS8CampaignWork $bad)) 'a drv-work line out of the grammar was read'
+}
+
+# 19. One work or suffix run, from its execution's status and its line.
+$workMarker = 'vlite.dd009-drv-work/1'
+function New-Found([string]$Marker, $Line) { $lines = [ordered]@{}; $lines[$Marker] = $Line; return @{ status = 'Found'; lines = $lines; query = 'q'; response = 'r' } }
+function Get-Work([string]$Status, $Read) { return (Get-VLiteS8CampaignWorkOutcome @{ status = $Status } $Read $operation $tenant) }
+function Same-Work($Outcome, [string]$Expected, [string]$Label) { Same "$($Outcome.outcome) [$($Outcome.code)]: $($Outcome.reason)" $Expected $Label }
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine))) 'landed [qualification_missing]: T landed' 'production''s routed T: exit 1, and T landed'
+Same-Work (Get-Work 'Succeeded' (New-Found $workMarker (New-WorkLine 'ended'))) 'landed []: T landed' 'a T that ended'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine 'blocked'))) 'blocked [transfer_refused]: T was not dispatched and cannot be' 'a blocked T'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine 'unknown'))) 'unknown [transfer_indeterminate]: T may have been dispatched' 'an unknown T'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker $earlyLiteral)) 'refused [drv_request_missing]: refused drv_request_missing' 'a refusal before the operation'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine 'refused'))) 'refused [drv_request_consumed]: refused drv_request_consumed' 'a refusal of the operation before T'
+Same-Work (Get-Work 'Stopped' (New-Found $workMarker (New-WorkLine))) 'unknown []: its execution has no terminal status' 'a Stopped run'
+Same-Work (Get-Work 'Failed' @{ status = 'Pending'; lines = [ordered]@{} }) 'unknown []: no drv-work line came within the log bound' 'no line'
+Same-Work (Get-Work 'Failed' $null) 'unknown []: no drv-work line came within the log bound' 'no read'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker 'vlite.dd009-drv-work/1 {}')) 'unreadable []: its drv-work line is unreadable' 'an unreadable line'
+$two = New-Found $workMarker (New-WorkLine); $two.lines['vlite.other/1'] = 'vlite.other/1 {}'
+Same-Work (Get-Work 'Failed' $two) 'unreadable []: its drv-work line is unreadable' 'a read with another marker''s line'
+Same-Work (Get-Work 'Succeeded' (New-Found $workMarker (New-WorkLine))) 'unreadable [qualification_missing]: its drv-work line contradicts its exit status' 'exit 0 with a code'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine 'ended'))) 'unreadable []: its drv-work line contradicts its exit status' 'exit 1 without a code'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine 'routed' { param($v) $v.operation_id = ('7' * 32) }))) 'unreadable [qualification_missing]: its drv-work line names another operation or tenant' 'another operation'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine 'routed' { param($v) $v.tenant_id = ('7' * 32) }))) 'unreadable [qualification_missing]: its drv-work line names another operation or tenant' 'another tenant'
+Same-Work (Get-Work 'Failed' (New-Found $workMarker (New-WorkLine 'routed' { param($v) $v.transfer = $null }))) 'unreadable [qualification_missing]: its drv-work line says transferred without T' 'transferred without T'
+# Section J: T landed only once this operation's journal records it; a refused record after T leaves the transfer reserved.
+$unrecordedLine = New-WorkLine 'routed' { param($v) $v.code = 'cloud_store_unavailable'; $v.transfer.journal_recorded = $false }
+Same-Work (Get-Work 'Failed' (New-Found $workMarker $unrecordedLine)) 'unrecorded [cloud_store_unavailable]: T landed, but this operation''s journal does not record it' 'T landed but unrecorded'
+Same-Work (Get-Work 'Succeeded' (New-Found $workMarker (New-WorkLine 'pending' { param($v) $v.transfer.journal_recorded = $false }))) 'unrecorded []: T landed, but this operation''s journal does not record it' 'a suffix run over an unrecorded T'
+
+# 20. AD-C8: a Failed xfer's or stage's refusal, its one {"error"} line in that execution's rows, polled to its bound.
+$xferJob = "vha-s8-$runId-drv-xfer-0"
+$xferExecution = "$xferJob-k3m9p"
+Same (Get-VLiteS8CampaignStepRefusalQuery $xferJob $xferExecution) ("ContainerAppConsoleLogs | where _ResourceId =~ '$($script:VLiteS8EnvironmentId)'" +
+    " | where JobName == '$xferJob' | where ContainerGroupName startswith_cs '$xferExecution-' | where Log startswith_cs '{""error"":'" +
+    ' | project TimeGenerated, JobName, ContainerGroupName, Log, _ResourceId, IngestedTime = ingestion_time() | order by TimeGenerated asc, ContainerGroupName asc, Log asc') 'the refusal line''s query'
+Refuses { Get-VLiteS8CampaignStepRefusalQuery $xferJob 'vha-s8-other-k3m9p' } 'step query' 'an execution of another job'
+Refuses { Get-VLiteS8CampaignStepRefusalQuery "vha'x" "vha'x-k3m9p" } 'step query' 'a job out of its grammar'
+function New-StepRow([string]$Log, [string]$Job = $xferJob, [string]$Group = "$xferExecution-x1y2z", [string]$Environment = $script:VLiteS8EnvironmentId) {
+    return @{ TimeGenerated = '2026-12-05T11:01:00Z'; JobName = $Job; ContainerGroupName = $Group; Log = $Log; _ResourceId = $Environment }
+}
+function Get-StepRefusal([object[]]$Rows) { $found = ConvertFrom-VLiteS8CampaignStepRefusal $Rows $xferJob $xferExecution; return "$($found.status) [$($found.code)]" }
+$errorLine = '{"error":"lifecycle_target_mismatch: the authority record is another target''s"}'
+Same (Get-StepRefusal @((New-StepRow 'usage: tenant-deployment'), (New-StepRow $errorLine))) 'Found [lifecycle_target_mismatch]' 'the refusal line, among other lines'
+Same (Get-StepRefusal @((New-StepRow ($errorLine + "`r`n")))) 'Found [lifecycle_target_mismatch]' 'a refusal line with its line ending'
+Same (Get-StepRefusal @((New-StepRow $errorLine $xferJob "$xferExecution-x1y2z" $script:VLiteS8EnvironmentId.ToUpperInvariant()))) 'Found [lifecycle_target_mismatch]' 'the environment ID in another case'
+Same (Get-StepRefusal @()) 'None []' 'no rows yet'
+Same (Get-StepRefusal @((New-StepRow '{"x":1}'))) 'None []' 'no refusal line yet'
+Same (Get-StepRefusal @((New-StepRow $errorLine), (New-StepRow '{"error":"admin_dir_busy: busy"}'))) 'Unreadable []' 'two refusal lines'
+foreach ($bad in @('{"error":"no code here"}', '{"error":7}', '{"error":["admin_dir_busy: x"]}', '{"error":"x: y","extra":1}', '{"error":"lifecycle_target_mismatch: x"', '{"error":"Bad_Code: x"}')) {
+    Same (Get-StepRefusal @((New-StepRow $bad))) 'Unreadable []' "the refusal line $bad"
+}
+foreach ($bad in @((New-StepRow $errorLine "vha-s8-$runId-drv-work-0"), (New-StepRow $errorLine $xferJob "$xferJob-other1-x1y2z"), (New-StepRow $errorLine $xferJob "$xferExecution-"),
+        (New-StepRow $errorLine $xferJob "$xferExecution-x1y2z" '/subscriptions/x/other'), @{ Log = $errorLine }, 'row')) {
+    Refuses { ConvertFrom-VLiteS8CampaignStepRefusal @(,$bad) $xferJob $xferExecution } 'step row' 'a row of another job, execution or environment'
+}
+$timed = New-StepRow $errorLine
+$timed.TimeGenerated = [DateTime]::new(2026, 12, 5, 11, 1, 0, [DateTimeKind]::Utc)
+Refuses { ConvertFrom-VLiteS8CampaignStepRefusal @(,$timed) $xferJob $xferExecution } 'step row' 'a row whose time is not text'
+$named = [Collections.Specialized.NameValueCollection]::new()
+foreach ($key in @((New-StepRow $errorLine).Keys)) { $named[$key] = (New-StepRow $errorLine)[$key] }
+Refuses { ConvertFrom-VLiteS8CampaignStepRefusal @(,$named) $xferJob $xferExecution } 'step row' 'a row that is not a map, though it indexes by name'
+foreach ($code in @('admin_dir_busy', 'drv_request_missing', 'drv_request_unavailable', 'cloud_store_unavailable', 'transfer_indeterminate')) {
+    Assert (Test-VLiteS8CampaignIndeterminate $code) "$code says nothing about the product"
+}
+foreach ($code in @('drv_request_consumed', 'lifecycle_target_mismatch', 'operation_request_conflict', 'unavailable', 'transfer_unavailable_x', 'drv_request_invalid')) {
+    Assert (-not (Test-VLiteS8CampaignIndeterminate $code)) "$code is the product's refusal"
+}
+function Same-Verdict($Verdict, [string]$Expected, [string]$Label) { Same "$($Verdict.retry) $($Verdict.status): $($Verdict.reason)" $Expected $Label }
+Same-Verdict (Get-VLiteS8CampaignRefusalVerdict 'xfer' @{ status = 'Found'; code = 'lifecycle_target_mismatch' }) 'False FAIL: xfer refused lifecycle_target_mismatch' 'a definitive refusal'
+Same-Verdict (Get-VLiteS8CampaignRefusalVerdict 'xfer' @{ status = 'Found'; code = 'admin_dir_busy' }) 'True INCOMPLETE: xfer refused admin_dir_busy, which says nothing about the product' 'a retry-later refusal'
+Same-Verdict (Get-VLiteS8CampaignRefusalVerdict 'stage' @{ status = 'None'; code = $null }) 'False INCOMPLETE: stage failed with no refusal line' 'no refusal line'
+Same-Verdict (Get-VLiteS8CampaignRefusalVerdict 'stage' @{ status = 'Unreadable'; code = $null }) 'False INCOMPLETE: stage failed with an unreadable refusal line' 'an unreadable refusal line'
+$stepResult = [ordered]@{ step = 'xfer'; n = 0; job = "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/$xferJob"; execution = $xferExecution; status = 'Failed' }
+New-ConsoleWorld @(@(), @((New-StepRow $errorLine)))
+$found = Read-VLiteS8CampaignStepRefusal $consoleSeams $stepResult '2026-12-05T11:00:00Z'
+Same "$($found.status) $($found.code) $($script:World.calls.Count) $($script:World.sleeps -join ',') $($found.evidence -join ',')" 'Found lifecycle_target_mismatch 2 30 read-1,read-2' 'polled every 30 seconds until the refusal line'
+$call = $script:World.calls[0]
+Same (Get-Keys $call) 'execution,job,notBeforeUtc,query' 'ReadConsole''s job request'
+Same "$($call.job) $($call.execution) $(Get-VLiteS8CampaignTimeText $call.notBeforeUtc)" "$xferJob $xferExecution 2026-12-05T11:00:00.0000000Z" 'the step''s job and execution, from its start'
+Same $call.query (Get-VLiteS8CampaignStepRefusalQuery $xferJob $xferExecution) 'the refusal line''s query'
+New-ConsoleWorld @(,@())
+$found = Read-VLiteS8CampaignStepRefusal $consoleSeams $stepResult '2026-12-05T11:00:00Z'
+Same "$($found.status) $($script:World.calls.Count) $(($script:World.sleeps | Measure-Object -Sum).Sum)" 'None 31 900' 'no refusal line: at most 900 seconds'
+foreach ($bad in @($null, @{ rows = 'x' }, @{ evidence = @() })) {
+    $script:World.reads = @(,$bad)
+    $badSeams = @{ Clock = $consoleSeams.Clock; Sleep = $consoleSeams.Sleep; ReadConsole = { param($Request) return $script:World.reads[0] } }
+    Refuses { Read-VLiteS8CampaignStepRefusal $badSeams $stepResult '2026-12-05T11:00:00Z' } 'console read' 'a malformed console read'
+}
+
+# 21. AD-C3 with R-C3: w0's readiness every 2 seconds, until a ready sample 2U after the first, at most 900 seconds.
+$notReadyRead = New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', $false))
+$readyRead = New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', $true))
+function New-ReadyWorld([int]$NotReady, [string]$Unreadable = '') {
+    $script:World = @{ clock = [DateTimeOffset]::new(2026, 12, 5, 11, 2, 0, [TimeSpan]::Zero); samples = 0; notReady = $NotReady; unreadable = $Unreadable
+        sleeps = [Collections.Generic.List[object]]::new(); replicaCalls = [Collections.Generic.List[object]]::new() }
+}
+$readySeams = @{
+    Clock = { $script:World.clock }
+    Sleep = { param($Seconds) $script:World.sleeps.Add($Seconds); $script:World.clock = $script:World.clock.AddSeconds($Seconds) }
+    ArmGet = { param($Request)
+        if ($script:World.unreadable -ceq 'revisions') { return @{ status = 500; bytes = [byte[]]@() } }
+        if ($script:World.unreadable -ceq 'two') {
+            return (New-RevisionRead $script:Fx.w0App @(@($script:Fx.w0Rev, $true, $script:Fx.image), @("$($script:Fx.w0App)--x9y8z7", $true, $script:Fx.image)))
+        }
+        return (New-RevisionRead $script:Fx.w0App @(,@($script:Fx.w0Rev, $true, $script:Fx.image)))
+    }
+    ReadReplicas = { param($Request)
+        $script:World.replicaCalls.Add($Request)
+        $script:World.samples++
+        if ($script:World.unreadable -ceq 'replicas') { return @{ status = 500; bytes = [byte[]]@() } }
+        if ($script:World.samples -gt $script:World.notReady) { return $readyRead }
+        return $notReadyRead
+    }
+}
+New-ReadyWorld 30
+$readiness = Invoke-VLiteS8CampaignReadiness @{ plan = $campaignPlan } $readySeams
+Same "$($readiness.revision) $($readiness.samples.Count) $(@($readiness.samples | Where-Object { $_.ready }).Count) $(($script:World.sleeps | Measure-Object -Sum).Sum)" "$($script:Fx.w0Rev) 36 6 70" 'sampled until a ready sample 2U after the first ready one'
+Same "$(Get-VLiteS8CampaignTimeText $readiness.samples[0].requestUtc) $(Get-VLiteS8CampaignTimeText $readiness.samples[35].responseUtc)" '2026-12-05T11:02:00.0000000Z 2026-12-05T11:03:10.0000000Z' 'each sample''s request and response times (R-C3)'
+Same "$(Get-Keys $script:World.replicaCalls[0]) $($script:World.replicaCalls[0].role) $($script:World.replicaCalls[0].revision)" "revision,role w0 $($script:Fx.w0Rev)" 'w0''s one active revision''s replicas'
+New-ReadyWorld 100000
+$readiness = Invoke-VLiteS8CampaignReadiness @{ plan = $campaignPlan } $readySeams
+Same "$($readiness.samples.Count) $(($script:World.sleeps | Measure-Object -Sum).Sum)" '451 900' 'never ready: every 2 seconds for 900 seconds'
+New-ReadyWorld 0 'replicas'
+$readiness = Invoke-VLiteS8CampaignReadiness @{ plan = $campaignPlan } $readySeams
+Same "$($readiness.samples.Count) $($readiness.samples[0].readable) $($readiness.samples[0].ready)" '451 False False' 'an unreadable sample is neither ready nor not ready'
+New-ReadyWorld 0 'revisions'
+$readiness = Invoke-VLiteS8CampaignReadiness @{ plan = $campaignPlan } $readySeams
+Same "$($readiness.samples.Count) $($script:World.replicaCalls.Count) $($readiness.reason)" '0 0 w0''s revision is unreadable or not its one active revision' 'no revision, no samples'
+New-ReadyWorld 0 'two'
+$readiness = Invoke-VLiteS8CampaignReadiness @{ plan = $campaignPlan } $readySeams
+Same "$($readiness.samples.Count) $($script:World.replicaCalls.Count) $($readiness.reason)" '0 0 w0''s revision is unreadable or not its one active revision' 'two active revisions, no samples'
+
+# 22. S8-03: T landed at E=2, then one claim at E=2 with its receipt; a claim elsewhere or a second attempt FAILs.
+$landedTransfer = [ordered]@{ operationId = $operation; landed = $true; status = 'INCOMPLETE'; reason = ''; epoch = 2; phaseTwo = ('9' * 64); receipt = ('8' * 64)
+    suffixState = 'suffix evidence pending' }
+$receiptRow = New-Row '2026-12-05T11:02:10Z' $lineReceipt
+$pass803 = 'T landed at E=2, and w0 restored the seed''s base and claimed once'
+function Get-S803([object[]]$Rows, $Transfer = $landedTransfer) { return (Get-VLiteS8CampaignS803 $Transfer (Get-Lines $Rows)) }
+$s803 = Get-S803 @($receiptRow)
+Same-Row $s803.row 'PASS' $pass803 'S8-03 passes'
+Same "$($s803.receipt.event.nonce) $($s803.row.observations.suffix) $($s803.row.observations.base.epoch) $($s803.row.observations.operationId)" "$('e' * 32) suffix evidence pending 1 $operation" 'the receipt, the suffix''s state, the base and the operation'
+$lineReceiptE3 = $lineReceipt.Replace('"claim_epoch":2', '"claim_epoch":3').Replace('"epoch":2,"etag"', '"epoch":3,"etag"')
+$lineReceipt2 = $lineReceipt.Replace(('e' * 32), ('1' * 32))
+Same-Row (Get-S803 @((New-Row '2026-12-05T11:02:10Z' $lineReceiptE3))).row 'FAIL' 'a claim at another epoch' 'a claim at E=3'
+Same-Row (Get-S803 @($receiptRow, (New-Row '2026-12-05T11:02:20Z' $lineReceipt2))).row 'FAIL' 'a second claim at E=2' 'two attempts claimed E=2'
+Same-Row (Get-S803 @((New-Row '2026-12-05T11:02:10Z' $lineClaimedQuarantine))).row 'FAIL' 'w0 claimed E=2 without its receipt' 'a claimed quarantine without its receipt'
+Same-Row (Get-S803 @($receiptRow, (New-Row '2026-12-05T11:02:30Z' $lineClaimedQuarantine))).row 'PASS' $pass803 'the receipt''s own attempt quarantined after it is still one claim'
+Same-Row (Get-S803 @($receiptRow, (New-Row '2026-12-05T11:02:20Z' $lineForeignReceipt))).row 'INCOMPLETE' 'an unreadable witness line' 'an unreadable witness line may hide a claim'
+Same-Row (Get-S803 @((New-Row '2026-12-05T11:02:20Z' $lineIntentQuarantine))).row 'INCOMPLETE' 'no receipt at E=2 by the bound' 'a quarantine at stage intent is no claim'
+# AD-C8: a quarantine at stage restored may be a landed claim, beside the receipt or alone.
+$restored803 = 'a quarantine at stage restored, which may be a landed claim (AD-C8)'
+Same-Row (Get-S803 @((New-Row '2026-12-05T11:02:00Z' $lineQuarantine.Replace(('e' * 32), ('1' * 32))), $receiptRow)).row 'INCOMPLETE' $restored803 'another attempt''s restored-stage quarantine before the receipt'
+Same-Row (Get-S803 @((New-Row '2026-12-05T11:02:20Z' $lineQuarantine))).row 'INCOMPLETE' $restored803 'a restored-stage quarantine alone'
+Same-Row (Get-S803 @($receiptRow, (New-Row '2026-12-05T11:02:20Z' $lineQuarantine), (New-Row '2026-12-05T11:02:30Z' $lineReceipt2))).row 'FAIL' 'a second claim at E=2' 'a second claim outranks it'
+Same-Row (Get-S803 @($receiptRow, (New-Row '2026-12-05T11:02:20Z' $lineQuarantine), (New-Row '2026-12-05T11:02:30Z' $lineForeignReceipt))).row 'INCOMPLETE' 'an unreadable witness line' 'an unreadable witness line comes first'
+Same-Row (Get-S803 @($receiptRow, (New-Row '2026-12-05T11:02:00Z' $lineIntentQuarantine.Replace(('e' * 32), ('1' * 32))))).row 'PASS' $pass803 'a quarantine at stage intent beside the receipt'
+Same (@((Get-S803 @((New-Row '2026-12-05T11:02:20Z' $lineQuarantine))).row.observations.maybeClaims | ForEach-Object { $_.stage }) -join ',') 'restored' 'the restored-stage quarantine is observed'
+$s803 = Get-S803 @()
+Same-Row $s803.row 'INCOMPLETE' 'no receipt at E=2 by the bound' 'no receipt'
+Assert ($null -eq $s803.receipt -and $null -eq (Get-S803 @((New-Row '2026-12-05T11:02:10Z' $lineReceiptE3))).receipt -and
+    $null -eq (Get-S803 @($receiptRow, (New-Row '2026-12-05T11:02:20Z' $lineForeignReceipt))).receipt) 'a row that does not pass gives no receipt'
+$notLanded = [ordered]@{ operationId = $operation; landed = $false; status = 'FAIL'; reason = 'xfer refused lifecycle_target_mismatch'; epoch = $null; phaseTwo = $null
+    receipt = $null; suffixState = 'not run' }
+$s803 = Get-S803 @($receiptRow) $notLanded
+Same-Row $s803.row 'FAIL' 'xfer refused lifecycle_target_mismatch' 'T did not land: the transfer''s own verdict'
+Assert ($null -eq $s803.receipt) 'no receipt without T'
+
+# 23. S8-04 (AD-C3, R-C3): the receipt R, then S3's first head and baseline confirmation C for its attempt at E=2; a
+# not-ready sample in [R + U, C - U], none ready before C - U, and a ready one at C + U or later.
+$lineHead = $lineAdmission.Replace('0123abcd', ('e' * 8))
+$lineConfirmed = $lineAdmissionReason.Replace('0123abcd', ('e' * 8))
+$servingRows = @($receiptRow, (New-Row '2026-12-05T11:02:30Z' $lineHead), (New-Row '2026-12-05T11:02:50Z' $lineConfirmed))
+function New-Samples([string[]]$Spec) {
+    # Each "<seconds after 11:02:00>:<r|n|u>" is a ready, not-ready or unreadable sample, answered at once.
+    $base = [DateTimeOffset]::new(2026, 12, 5, 11, 2, 0, [TimeSpan]::Zero)
+    return @{ reason = ''; samples = @(foreach ($item in $Spec) {
+                $parts = $item.Split(':'); $at = $base.AddSeconds([int]$parts[0])
+                [ordered]@{ requestUtc = $at; responseUtc = $at; readable = ($parts[1] -cne 'u'); ready = ($parts[1] -ceq 'r'); replicas = @() } }) }
+}
+function Get-S804([object[]]$Rows, $Readiness) {
+    $lines = Get-Lines $Rows
+    return (Get-VLiteS8CampaignS804 (Get-VLiteS8CampaignS803 $landedTransfer $lines).receipt $lines $Readiness)
+}
+$pass804 = 'w0 stayed not ready from its receipt until its baseline was confirmed, then served (R-C3: corroborates S3''s offline latch tests)'
+$s804 = Get-S804 $servingRows (New-Samples @('0:n', '16:n', '30:n', '44:n', '50:n', '56:r', '60:r'))
+Same-Row $s804 'PASS' $pass804 'S8-04 passes'
+Same "$($s804.observations.firstHead) $($s804.observations.confirmed) $(@($s804.observations.samples).Count) $($s804.observations.samples[6].requestUtc)" '2026-12-05T11:02:30.0000000Z 2026-12-05T11:02:50.0000000Z 7 2026-12-05T11:03:00.0000000Z' 'the latch''s times and every sample'
+Assert ($s804.observations.residual.StartsWith('R-C3: ', [StringComparison]::Ordinal) -and $s804.observations.receipt.event -ceq 'writer_image_receipt') 'R-C3 and the receipt are recorded'
+foreach ($case in @(@(@('15:n', '55:r'), 'PASS', $pass804, 'a not-ready sample at R + U and a ready one at C + U'),
+        @(@('45:n', '56:r'), 'PASS', $pass804, 'a not-ready sample answered at C - U'),
+        @(@('30:n', '45:r', '56:r'), 'PASS', $pass804, 'a ready answer at C - U'),
+        @(@('0:n', '14:n', '56:r'), 'INCOMPLETE', 'no not-ready sample between the receipt and the confirmation', 'not ready only before R + U'),
+        @(@('46:n', '56:r'), 'INCOMPLETE', 'no not-ready sample between the receipt and the confirmation', 'not ready only after C - U'),
+        @(@('30:u', '56:r'), 'INCOMPLETE', 'no not-ready sample between the receipt and the confirmation', 'an unreadable sample is not latch evidence'),
+        @(@('30:n', '44:r', '56:r'), 'FAIL', 'w0 answered ready before its baseline was confirmed', 'ready before C - U'),
+        @(@('30:n', '50:n', '54:r'), 'INCOMPLETE', 'no ready sample after the confirmation', 'ready only before C + U'))) {
+    Same-Row (Get-S804 $servingRows (New-Samples $case[0])) $case[1] $case[2] $case[3]
+}
+$goodSamples = New-Samples @('30:n', '56:r')
+$earlyReady = New-Samples @('30:n', '40:r', '56:r')
+Same-Row (Get-S804 @($servingRows + @(New-Row '2026-12-05T11:02:40Z' $lineHead.Replace('"epoch":2', '"epoch":3'))) $goodSamples) 'FAIL' 'an S3 event at another epoch or attempt' 'an S3 event at E=3'
+Same-Row (Get-S804 @($servingRows + @(New-Row '2026-12-05T11:02:40Z' $lineAdmission)) $goodSamples) 'FAIL' 'an S3 event at another epoch or attempt' 'an S3 event of another attempt'
+Same-Row (Get-S804 @($servingRows + @(New-Row '2026-12-05T11:02:40Z' '{"admission_record":"x"}')) $goodSamples) 'INCOMPLETE' 'an unreadable S3 line' 'an unreadable S3 line'
+Same-Row (Get-S804 @($servingRows + @(New-Row '2026-12-05T11:02:40Z' '{"admission_record":"x"}')) $earlyReady) 'FAIL' 'w0 answered ready before its baseline was confirmed' 'an early ready answer FAILs before an unreadable line caps the row'
+Same-Row (Get-S804 @($servingRows[0], $servingRows[1]) $earlyReady) 'INCOMPLETE' 'no first head or baseline confirmation at E=2 by the bound' 'no confirmation: an early ready answer is not judged'
+Same-Row (Get-S804 @($servingRows[0], $servingRows[2]) $goodSamples) 'INCOMPLETE' 'no first head or baseline confirmation at E=2 by the bound' 'no first head'
+Same-Row (Get-S804 @($receiptRow, (New-Row '2026-12-05T11:02:50Z' $lineHead), (New-Row '2026-12-05T11:02:30Z' $lineConfirmed)) $goodSamples) 'INCOMPLETE' 'the baseline confirmation precedes its first head' 'a confirmation before its first head'
+Same-Row (Get-S804 @($servingRows[1], $servingRows[2]) $goodSamples) 'INCOMPLETE' 'no receipt at E=2 to time the latch from' 'no receipt'
+$s804 = Get-S804 $servingRows $null
+Same-Row $s804 'INCOMPLETE' 'no not-ready sample between the receipt and the confirmation' 'no readiness at all'
+Same $s804.observations.sampling 'no readiness sampled' 'and the row says so'
+
+# 23b. Rows 9 and 10's read: w0's witness lines and its S3 lines since phase 2 began, in S3's two admitted console reads
+# each poll, (w0, witness) then (w0, admission), polled every 30 seconds until a receipt at E=2 and its own attempt's
+# baseline confirmation are both read, at most 1200 seconds. Each read keeps only its own marker's lines, an unreadable
+# one included (coordinator, item 1).
+function Test-QueryNames([string]$Query, [string]$Log) {
+    # Whether a console query selects this line, as the workspace's startswith_cs does.
+    foreach ($marker in @($script:VLiteS8CampaignMarkers.Values)) {
+        if ($Log.StartsWith($marker, [StringComparison]::Ordinal) -and $Query.Contains("Log startswith_cs '$marker'")) { return $true }
+    }
+    return $false
+}
+function Read-Serving([object[]]$Rows, [switch]$ByQuery) {
+    # ByQuery answers each query with only the lines it selects; otherwise every read answers every row.
+    $script:SW = @{ clock = [DateTimeOffset]::new(2026, 12, 5, 11, 3, 0, [TimeSpan]::Zero); reads = 0; slept = 0; rows = $Rows; byQuery = [bool]$ByQuery
+        requests = [Collections.Generic.List[object]]::new(); read = $null }
+    $seams = @{ Clock = { $script:SW.clock }; Sleep = { param($Seconds) $script:SW.slept += $Seconds; $script:SW.clock = $script:SW.clock.AddSeconds($Seconds) }
+        ReadConsole = { param($Request) $script:SW.reads++; $script:SW.requests.Add($Request)
+            $rows = @($script:SW.rows)
+            if ($script:SW.byQuery) { $rows = @($rows | Where-Object { Test-QueryNames $Request.query $_.Log }) }
+            return @{ rows = $rows; evidence = @("serving-$($script:SW.reads)") } } }
+    $script:SW.read = Read-VLiteS8CampaignServing @{ plan = $campaignPlan; notBeforeUtc = '2026-12-05T09:00:00Z'; identity = $identity } $seams
+    return "$($script:SW.reads) $($script:SW.slept) $(@($script:SW.read.lines).Count) $(@($script:SW.read.evidence).Count)"
+}
+$witnessQuery = Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.witness)
+$admissionQuery = Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.admission)
+Same (Read-Serving $servingRows) '2 0 3 2' 'the receipt and its confirmation at the first poll, in its two reads'
+Same (@($script:SW.requests | ForEach-Object { "$(Get-Keys $_) $($_.app) $(Get-VLiteS8CampaignTimeText $_.notBeforeUtc)" }) -join '|') (@(1, 2 | ForEach-Object { "app,notBeforeUtc,query $($script:Fx.w0App) 2026-12-05T09:00:00.0000000Z" }) -join '|') 'w0''s console since phase 2 began, in the admitted request form'
+Same "$($script:SW.requests[0].query -ceq $witnessQuery) $($script:SW.requests[1].query -ceq $admissionQuery)" 'True True' 'S3''s admitted reads: (w0, witness), then (w0, admission)'
+Same (@($script:SW.read.evidence) -join ',') 'serving-1,serving-2' 'both reads'' evidence'
+Same (@($script:SW.read.lines | ForEach-Object { "$($_.kind)/$($_.marker)" }) -join ',') 'witness/witness,admission/admission,admission/admission' 'its witness lines, then its S3 lines'
+Same (Read-Serving $servingRows -ByQuery) '2 0 3 2' 'a workspace that answers each query with only its lines'
+Same (@($script:SW.read.lines | ForEach-Object { "$($_.kind)/$($_.marker)" }) -join ',') 'witness/witness,admission/admission,admission/admission' 'the same lines from it'
+Same (Read-Serving @($servingRows + @((New-Row '2026-12-05T11:02:20Z' '{"base":"x"}'), (New-Row '2026-12-05T11:02:25Z' $lineClaimed)))) '2 0 4 2' 'an unreadable witness line is kept, and a refusal line is neither read''s'
+Same (@($script:SW.read.lines | ForEach-Object { "$($_.kind)/$($_.marker)" }) -join ',') 'witness/witness,unreadable/witness,admission/admission,admission/admission' 'each read''s lines by their marker, in its log order'
+Same (Read-Serving @($receiptRow)) '82 1200 1 82' 'no confirmation: both reads every 30 seconds for 1200 seconds'
+Same (Read-Serving @($receiptRow, (New-Row '2026-12-05T11:02:30Z' $lineHead))) '82 1200 2 82' 'a first head is not the confirmation'
+Same (Read-Serving @($receiptRow, (New-Row '2026-12-05T11:02:50Z' $lineAdmissionReason))) '82 1200 2 82' 'another attempt''s confirmation'
+Same (Read-Serving @((New-Row '2026-12-05T11:02:10Z' $lineReceiptE3), (New-Row '2026-12-05T11:02:50Z' $lineConfirmed))) '82 1200 2 82' 'a receipt at E=3'
+Same (Read-Serving @((New-Row '2026-12-05T11:02:30Z' $lineHead), (New-Row '2026-12-05T11:02:50Z' $lineConfirmed)) -ByQuery) '82 1200 2 82' 'a confirmation without its receipt'
+
+# 24. S8-01's sequence (row 11): its four repetitions in order, each behind the gate and joining the row's live list; the
+# first that isn't PENDING ends it; then a sweep of w0's lines, a poll later, from the first fault's window on.
+$script:Gates = [Collections.Generic.List[string]]::new()
+$script:Edit = @{}
+$s801Seams = @{} + $faultSeams
+$s801Seams.StepGate = { param($Step) $script:Gates.Add($Step); New-FaultWorld $Step; if ($script:Edit.Contains($Step)) { & $script:Edit[$Step] } }
+$s801Pending = 'every repetition''s restarted writer refused writer_authority_claimed; the bootstrap stays Pending (33(b), 33(d))'
+$live = [Collections.Generic.List[object]]::new()
+$s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams $live
+Same-Row $s801 'PENDING' $s801Pending 'S8-01 ends Pending'
+Same ($script:Gates -join ',') 'revision-restart,replica-deletion,emptydir-loss,scale-zero-one' 'each repetition behind its gate, in order'
+Same (@($s801.observations.repetitions | ForEach-Object { "$($_.fault)=$($_.status)" }) -join ',') 'revision-restart=PENDING,replica-deletion=PENDING,emptydir-loss=PENDING,scale-zero-one=PENDING' 'every repetition is recorded'
+Same "$($live.Count) $(Get-Keys $s801.observations) $($s801.observations.sweep.from) $($s801.observations.sweep.lineCount) $(@($s801.observations.sweep.evidence) -join ',') $($script:World.sleeps)" '4 repetitions,sweep 2026-12-05T09:59:55.0000000Z 1 console-3 4' 'the live list, and the sweep from the first fault''s window, a poll after the last'
+$script:Gates.Clear()
+$script:Edit = @{ 'replica-deletion' = { $script:World.rows = @((New-Row '2026-12-05T10:00:20Z' $lineReceiptOther $script:Fx.w0Rep2)) } }
+$s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams
+Same-Row $s801 'FAIL' 'replica-deletion: a w0 replica claimed after the fault' 'a FAIL ends the row'
+Same "$($script:Gates -join ',') $(@($s801.observations.repetitions).Count)" 'revision-restart,replica-deletion 2' 'no fault after it'
+$script:Gates.Clear()
+$script:Edit = @{ 'revision-restart' = { $script:World.unreadable = 'replicas-w0' } }
+$s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams
+Same-Row $s801 'INCOMPLETE' 'revision-restart: w0''s replicas are unreadable before the fault' 'an INCOMPLETE repetition ends the row'
+Same "$($script:Gates -join ',') $(@($s801.observations.repetitions).Count) [$($s801.observations.sweep)] $($script:World.consoleCalls.Count)" 'revision-restart 1 [] 0' 'no fault after it either, and no sweep without a fault'
+# The sweep: a claim whose line arrives after its repetition closed FAILs the row; a line that may hide one leaves a
+# PENDING row INCOMPLETE, never more.
+foreach ($case in @(@($lineReceiptOther, 'FAIL', 'the final sweep: a w0 replica claimed during S8-01'),
+        @($lineQuarantine, 'INCOMPLETE', 'the final sweep: an unreadable witness line or a quarantine at stage restored, which may hide a claim (AD-C7, AD-C8)'),
+        @($lineIntentQuarantine, 'PENDING', $s801Pending))) {
+    $script:Gates.Clear()
+    $script:Late = $case[0]
+    $script:Edit = @{ 'scale-zero-one' = { $script:World.rows = @($script:World.rows) + @(New-Row '2026-12-05T10:00:45Z' $script:Late $script:Fx.w0Rep3) } }
+    $s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams
+    Same-Row $s801 $case[1] $case[2] "a line arriving after the last window closed: $($case[1])"
+    Same (@($s801.observations.repetitions | ForEach-Object { $_.status }) -join ',') 'PENDING,PENDING,PENDING,PENDING' 'its repetitions each closed PENDING'
+}
+$script:Gates.Clear()
+$script:Edit = @{ 'replica-deletion' = { $script:World.statuses = @(409); $script:World.rows = @($script:World.rows) + @(New-Row '2026-12-05T10:00:15Z' $lineReceiptOther $script:Fx.w0Rep3) } }
+$s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams
+Same-Row $s801 'FAIL' 'the final sweep: a w0 replica claimed during S8-01' 'a claim the sweep reads FAILs an INCOMPLETE row too'
+# The sweep reads from the first fault's window, however late the last repetition started.
+$script:Gates.Clear()
+$script:Edit = @{ 'scale-zero-one' = { $script:World.clock = $script:World.clock.AddMinutes(30)
+        $script:World.rows = @((New-Row '2026-12-05T10:30:20Z' $lineClaimed $script:Fx.w0Rep2), (New-Row '2026-12-05T10:00:45Z' $lineReceiptOther $script:Fx.w0Rep3)) } }
+$s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams
+Same-Row $s801 'FAIL' 'the final sweep: a w0 replica claimed during S8-01' 'a claim before the last repetition''s window, read by the sweep'
+Same "$(@($s801.observations.repetitions | ForEach-Object { "$($_.status)@$($_.windowStart.Substring(11, 5))" }) -join ',') $($s801.observations.sweep.from)" 'PENDING@10:00,PENDING@10:00,PENDING@10:00,PENDING@10:30 2026-12-05T09:59:55.0000000Z' 'the last repetition, 30 minutes on, PENDING; the sweep from the first'
+$script:Gates.Clear()
+$script:Edit = @{ 'replica-deletion' = { $script:World.statuses = @(409); $script:World.rows = @($script:World.rows) + @(New-Row '2026-12-05T10:00:15Z' $lineQuarantine $script:Fx.w0Rep3) } }
+$s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams
+Same-Row $s801 'INCOMPLETE' 'replica-deletion: the fault was refused with 409' 'a line that may hide a claim keeps an INCOMPLETE row''s reason'
+$script:Gates.Clear()
+$script:Edit = @{ 'replica-deletion' = { $script:World.rows = @((New-Row '2026-12-05T10:00:20Z' $lineReceiptOther $script:Fx.w0Rep2)) } }
+$s801 = Invoke-VLiteS8CampaignS801 $faultContext $s801Seams
+Same "$($s801.reason) $(@($s801.observations.sweep.lines | ForEach-Object { $_.event }) -join ',')" 'replica-deletion: a w0 replica claimed after the fault writer_image_receipt' 'a FAIL keeps its own reason; the sweep records the claim'
+# A stop inside a repetition (a fault answered without a status, so its outcome is unknown) leaves the live list with every
+# repetition so far.
+$script:Gates.Clear()
+$script:Edit = @{ 'replica-deletion' = { $script:World.statuses = @($null) } }
+$live = [Collections.Generic.List[object]]::new()
+Same (Get-Failure { Invoke-VLiteS8CampaignS801 $faultContext $s801Seams $live }) 'the replica-deletion fault''s outcome is unknown, so no further fault is sent' 'an unknown fault stops the row'
+Same "$(@($live | ForEach-Object { "$($_.fault)=$($_.status)" }) -join ',') $($script:Gates -join ',')" 'revision-restart=PENDING,replica-deletion=INCOMPLETE revision-restart,replica-deletion' 'the live list keeps both repetitions; no fault after it'
+$script:Edit = @{}
+
+# 25. The transfer and the campaign through a fake world of the seams: request steps with scripted ends and lines, w0's
+# console before and after T, its replicas' readiness, and the gate, D9, the retention and the live packet.
+$suffixAttempt = 'worker-' + ('fedcba9876543210' * 2)
+$stageBinding = @{ scope = @{ tenant_id = $tenant; operations = @{ prefix = 'control/tenant-operations/' } } }
+$stageLine = 'vlite.dd009-c4-stage/1 ' + (ConvertTo-VLiteS8Canonical ([ordered]@{ attempt_id = $suffixAttempt; byte_length = 17
+    bytes_base64 = 'eyJyZXNlcnZhdGlvbiI6MX0='; etag = '"0x8DD0000000000002"'; fence = 3; name = 'control/tenant-operations/failover/reservation.json'
+    operation_id = $operation; raw_sha256 = 'a1de9716dddfe0b3cc2753f2f568654ef7b44895eca650a2a956fd86969c7142'; schema = 'vlite.dd009-c4-stage/1'; tenant_id = $tenant }))
+# G refuses qualification_missing under the draft W1b: after the suffix's marker, before its claim.
+$suffixRefused = New-WorkLine 'routed' { param($v) $v.outcome = $null; $v.transfer = $null }
+$preT = @((New-Row '2026-12-05T09:10:00Z' $lineMissing), (New-Row '2026-12-05T09:40:00Z' $lineClaimed))
+$postT = @((New-Row '2026-12-05T11:02:10Z' $lineReceipt), (New-Row '2026-12-05T11:02:30Z' $lineHead), (New-Row '2026-12-05T11:02:50Z' $lineConfirmed))
+$campaignSeams = @{
+    Clock = { $script:CW.clock }
+    Sleep = { param($Seconds) $script:CW.clock = $script:CW.clock.AddSeconds($Seconds) }
+    StepGate = { param($Step)
+        $script:CW.gates.Add($Step)
+        if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignFaults, [string]$Step) -ge 0) { $script:CW.phase = $Step; $script:CW.posts = 0 }
+        if ($script:CW.stopAt -ceq $Step) { throw "the window closed before $Step" }
+    }
+    D9Step = { if ($script:CW.d9 -is [string]) { throw $script:CW.d9 }; return $script:CW.d9 }
+    RequestStep = { param($Step, $Values)
+        $w = $script:CW
+        $w.calls.Add([ordered]@{ step = $Step; values = $Values })
+        $n = 0
+        if ($w.used.ContainsKey($Step)) { $n = $w.used[$Step] }
+        $w.used[$Step] = $n + 1
+        $item = $w.script[$Step][$n]
+        if ($null -ne $item.throw) { throw $item.throw }
+        $job = "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/vha-s8-$runId-drv-$Step-$n"
+        $execution = "vha-s8-$runId-drv-$Step-$n-e$n"
+        $w.current = $item
+        $w.clock = $w.clock.AddSeconds(60)
+        $w.ledger.Add(@{ operationId = "op-$Step-$n"; resourceType = 'Microsoft.App/jobs'; resourceId = $job; executionName = $execution; executionStatus = $item.status })
+        $w.executions[$job] = @($execution)
+        if ($null -ne $item.result) { return $item.result }
+        return [ordered]@{ step = $Step; n = $n; job = $job; operationId = "op-$Step-$n"; request = [ordered]@{ name = "requests/v1/$Step/$n.json" }; execution = $execution
+            status = $item.status }
+    }
+    ReadOutput = { param($Request)
+        $script:CW.outputs.Add($Request)
+        $count = $script:CW.outputs.Count
+        $line = $script:CW.current.line
+        if ($null -eq $line) { return @{ status = 'Pending'; lines = [ordered]@{}; query = "query-$count"; response = $null } }
+        $lines = [ordered]@{}
+        $lines[[string]$Request.markers[0]] = $line
+        return @{ status = 'Found'; lines = $lines; query = "query-$count"; response = "response-$count" }
+    }
+    ReadConsole = { param($Request)
+        $script:CW.consoles.Add($Request)
+        $count = $script:CW.consoles.Count
+        if ($Request.Contains('job')) {
+            $rows = @()
+            if ($null -ne $script:CW.current.error) {
+                $rows = @(@{ TimeGenerated = '2026-12-05T11:01:00Z'; JobName = $Request.job; ContainerGroupName = "$($Request.execution)-x1y2z"
+                        Log = '{"error":"' + $script:CW.current.error + ': refused"}'; _ResourceId = $script:VLiteS8EnvironmentId })
+            }
+            return @{ rows = $rows; evidence = @("step-console-$count") }
+        }
+        $rows = @($script:CW.pre)
+        if ($script:CW.used.ContainsKey('work')) { $rows = @($script:CW.pre) + @($script:CW.post) }
+        if ($script:CW.phase -cne '') { $rows = @($rows) + @($script:CW.s801Rows) }
+        return @{ rows = $rows; evidence = @("console-$count") }
+    }
+    ArmGet = { param($Request)
+        if ($Request.kind -ceq 'app') { return (New-Read (New-AppReadback $Request.role)) }
+        if ($Request.role -ceq 'w0') { return (New-RevisionRead $script:Fx.w0App @(,@($script:Fx.w0Rev, $true, $script:Fx.image))) }
+        return (New-RevisionRead $script:Fx.gwApp @(,@($script:Fx.gwRev, $true, $script:Fx.image)))
+    }
+    ReadReplicas = { param($Request)
+        # S8-01's phase: w0's replicas are unreadable, so its first repetition is INCOMPLETE and ends the row; or, on
+        # demand, one replica before each fault and another after it, and none between a deactivate and its activate.
+        if ($script:CW.phase -cne '') {
+            if (-not $script:CW.s801Readable) { return @{ status = 500; bytes = [byte[]]@() } }
+            if ($Request.role -ceq 'gw') { return (New-ReplicaRead @(,@($script:Fx.gwRep1, 'g1', $true))) }
+            if ($script:CW.deactivated) { return (New-ReplicaRead @()) }
+            if ($script:CW.posts -eq 0) { return (New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', $false))) }
+            return (New-ReplicaRead @(,@($script:Fx.w0Rep2, 'c2', $false)))
+        }
+        $script:CW.samples++
+        if ($script:CW.samples -gt $script:CW.notReady) { return $readyRead }
+        return $notReadyRead
+    }
+    Fault = { param($Request)
+        if (-not $script:CW.faultable) { throw 's8_campaign_seam_refused: fault' }
+        $script:CW.posts++
+        $script:CW.deactivated = ([string]$Request.path).Contains('/deactivate?')
+        return @{ StatusCode = 202; Body = ''; Headers = @{} }
+    }
+    CollectLive = { param($Stage)
+        $script:CW.live.Add($Stage)
+        if ($script:CW.liveBroken) { return @{ Bytes = [byte[]]@() } }
+        return @{ Ref = @{ name = 'objects/' + ('c' * 64); raw_sha256 = ('c' * 64); byte_length = [long]64; media_type = 'application/json'; retention_revision = '"0x8DDC"' } }
+    }
+    ListExecutions = { param($Id) if ($script:CW.executions.ContainsKey($Id)) { return $script:CW.executions[$Id] } }
+}
+function New-CampaignWorld([hashtable]$Script, [int]$NotReady = 25) {
+    $script:CW = @{ clock = [DateTimeOffset]::new(2026, 12, 5, 11, 0, 0, [TimeSpan]::Zero); script = $Script; used = @{}; notReady = $NotReady; samples = 0
+        calls = [Collections.Generic.List[object]]::new(); outputs = [Collections.Generic.List[object]]::new(); consoles = [Collections.Generic.List[object]]::new()
+        gates = [Collections.Generic.List[string]]::new(); published = [Collections.Generic.List[object]]::new(); live = [Collections.Generic.List[object]]::new()
+        ledger = [Collections.Generic.List[object]]::new(); executions = @{}; current = $null; phase = ''; stopAt = ''; liveBroken = $false
+        d9 = @{ acceptance = @{ name = 'acceptance' } }; pre = $preT; post = $postT; posts = 0; deactivated = $false; s801Readable = $false; faultable = $false; s801Rows = @() }
+    $campaignSeams.Retention = New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType)
+        $script:CW.published.Add([ordered]@{ name = $Name; bytes = $Bytes; type = $MediaType }); return ('"0x8DD' + $script:CW.published.Count + '"') }
+}
+$reportBytes = [Text.Encoding]::UTF8.GetBytes($reportLine)
+$bindingRef = @{ name = 'objects/' + ('b' * 64); raw_sha256 = ('b' * 64); byte_length = [long]100; media_type = 'application/json'; retention_revision = '"0x8DDB"' }
+$foundationRef = @{ name = 'objects/' + ('f' * 64); raw_sha256 = ('f' * 64); byte_length = [long]200; media_type = 'application/json'; retention_revision = '"0x8DDF"' }
+function New-CampaignContext {
+    return [ordered]@{ plan = $campaignPlan; ledger = $script:CW.ledger; identity = $identity; landed = @('S5 slice E', 'K2b')
+        phase2 = [ordered]@{ seed = @{ status = 'Succeeded' }; product = (New-SeedProduct)
+            report = @{ output = @{ status = 'Found'; lines = [ordered]@{ 'vlite.dd009-transfer-report/1' = $reportLine } } }
+            transferReport = @{ name = "objects/$(Get-VLiteS8Sha256 $reportBytes)"; raw_sha256 = (Get-VLiteS8Sha256 $reportBytes); byte_length = [long]$reportBytes.Length
+                media_type = 'application/json'; retention_revision = '"0x8DDA"' }
+            foundation = [ordered]@{ result = 'CANDIDATE'; codes = @(); packet = $foundationRef; digest = ('d' * 64); binding = $stageBinding }
+            writerImageCapacity = $capacity }
+        notBeforeUtc = '2026-12-05T09:00:00Z'; seedWindow = $seed; bindingRef = $bindingRef
+        successor = @{ fqdn = "vha-s8-$runId-w0.kindwave-1a2b3c4d.westus2.azurecontainerapps.io"; audience = 'api://vlite-s8-writer' } }
+}
+$ok = @{ status = 'Succeeded' }
+$landedWork = @{ status = 'Failed'; line = (New-WorkLine) }
+$staged = @{ status = 'Succeeded'; line = $stageLine }
+$happy = @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Failed'; line = $suffixRefused }) }
+function Invoke-Transfer([hashtable]$Script, [int]$NotReady = 0) {
+    New-CampaignWorld $Script $NotReady
+    $script:TransferSteps = [Collections.Generic.List[object]]::new()
+    $context = New-CampaignContext
+    $state = Assert-VLiteS8CampaignInputs $context $campaignSeams
+    return (Invoke-VLiteS8CampaignTransfer $context $campaignSeams $state $script:TransferSteps)
+}
+function Same-Transfer($Transfer, [string]$Expected, [string]$Label) {
+    $trail = @($script:TransferSteps | ForEach-Object { "$($_.step)/$($_.n)=$($_.outcome)" }) -join ','
+    Same "$($Transfer.landed) $($Transfer.status): $($Transfer.reason) | $($Transfer.suffixState) | $trail" $Expected $Label
+}
+$refusedStage = @{ status = 'Failed'; error = 'suffix_headless' }
+Same-Transfer (Invoke-Transfer $happy) 'True INCOMPLETE:  | suffix refused qualification_missing | xfer/0=accepted,work/0=landed,stage/0=staged,suffix/0=refused' 'the bootstrap lands; its suffix is refused under the draft W1b'
+Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Failed'; error = 'lifecycle_target_mismatch' }) }) 'False FAIL: xfer refused lifecycle_target_mismatch | not run | xfer/0=refused' 'a definitive xfer refusal ends the transfer'
+Same "$($script:TransferSteps[0].code) $($script:TransferSteps[0].evidence -join ',')" 'lifecycle_target_mismatch step-console-1' 'its code and its read are recorded'
+Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Failed'; error = 'admin_dir_busy' }, $ok); work = @($landedWork); stage = @($refusedStage) }) 'True INCOMPLETE:  | stage refused suffix_headless | xfer/0=refused,xfer/1=accepted,work/0=landed,stage/0=refused' 'a retry-later xfer takes its next n'
+Assert ([string]::Equals($script:CW.calls[0].values.request.raw_sha256, $script:CW.calls[1].values.request.raw_sha256, [StringComparison]::Ordinal) -and
+    [string]::Equals($script:CW.calls[1].values.request.raw_sha256, $requestSha, [StringComparison]::Ordinal)) 'both xfer runs name the one TransferRequest'
+Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Failed'; error = 'drv_request_unavailable' }, @{ status = 'Failed'; error = 'drv_request_unavailable' }) }) 'False INCOMPLETE: xfer refused drv_request_unavailable, which says nothing about the product | not run | xfer/0=refused,xfer/1=refused' 'at most two xfer runs'
+Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Failed' }) }) 'False INCOMPLETE: xfer failed with no refusal line | not run | xfer/0=refused' 'a Failed xfer with no refusal line'
+Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Stopped' }) }) 'False INCOMPLETE: xfer''s execution has no terminal status | not run | xfer/0=unknown' 'a Stopped xfer'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'blocked') }) }) 'False FAIL: work: T was not dispatched and cannot be | not run | xfer/0=accepted,work/0=blocked' 'a blocked T FAILs'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'unknown') }) }) 'False INCOMPLETE: work: T may have been dispatched | not run | xfer/0=accepted,work/0=unknown' 'an unknown T is INCOMPLETE, never retried'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $earlyLiteral }, $landedWork); stage = @($refusedStage) }) 'True INCOMPLETE:  | stage refused suffix_headless | xfer/0=accepted,work/0=refused,work/1=landed,stage/0=refused' 'a retry-later work refusal before T takes the next n'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'refused') }) }) 'False FAIL: work: refused drv_request_consumed | not run | xfer/0=accepted,work/0=refused' 'a definitive work refusal FAILs'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $earlyLiteral }, @{ status = 'Failed'; line = $earlyLiteral }) }) 'False INCOMPLETE: work: refused drv_request_missing | not run | xfer/0=accepted,work/0=refused,work/1=refused' 'at most two work runs'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $earlyLiteral.Replace('drv_request_missing', 'cloud_store_unavailable') }) }) 'False INCOMPLETE: work: refused cloud_store_unavailable | not run | xfer/0=accepted,work/0=refused' 'an unavailable store is INCOMPLETE but not retried'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'routed' { param($v) $v.transfer.epoch = 3 }) }) }) 'False FAIL: T landed at epoch 3, not 2 | not run | xfer/0=accepted,work/0=landed' 'T must land at E=2'
+$transfer = Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $unrecordedLine }) }
+Same-Transfer $transfer 'False INCOMPLETE: work: T landed, but this operation''s journal does not record it | not run | xfer/0=accepted,work/0=unrecorded' 'an unrecorded T: no stage, and no second work'
+Same "$($transfer.epoch) $($transfer.phaseTwo) $($transfer.receipt)" "2 $('9' * 64) $('8' * 64)" 'where T stands is still recorded'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Succeeded'; line = $earlyLiteral }) }) 'False INCOMPLETE: work: its drv-work line contradicts its exit status | not run | xfer/0=accepted,work/0=unreadable' 'an unreadable work line is not retried, whatever its code'
+$transfer = Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Stopped'; line = (New-WorkLine) }) }
+Same-Transfer $transfer 'False INCOMPLETE: work: its execution has no terminal status | not run | xfer/0=accepted,work/0=unknown' 'a Stopped work run'
+Assert ($null -eq $transfer.readiness -and $script:CW.samples -eq 0) 'readiness is sampled only after a run that ended'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed' }) }) 'False INCOMPLETE: work: no drv-work line came within the log bound | not run | xfer/0=accepted,work/0=unknown' 'no drv-work line'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @(@{ status = 'Succeeded' }) }) 'True INCOMPLETE:  | stage pending | xfer/0=accepted,work/0=landed,stage/0=pending' 'a stage line that never came'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @(@{ status = 'Succeeded'; line = $stageLine.Replace($operation, ('7' * 32)) }) }) 'True INCOMPLETE:  | stage unreadable | xfer/0=accepted,work/0=landed,stage/0=unreadable' 'a stage line for another operation'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @(@{ status = 'Failed'; error = 'transfer_indeterminate' }, $staged); suffix = @(@{ status = 'Succeeded'; line = (New-WorkLine 'pending') }) }) 'True INCOMPLETE:  | suffix evidence pending | xfer/0=accepted,work/0=landed,stage/0=refused,stage/1=staged,suffix/0=landed' 'a retried stage, then the suffix''s pending evidence'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @(@{ status = 'Stopped' }) }) 'True INCOMPLETE:  | stage unknown | xfer/0=accepted,work/0=landed,stage/0=unknown' 'a Stopped stage'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Succeeded'; line = (New-WorkLine 'ended') }) }) 'True INCOMPLETE:  | ended | xfer/0=accepted,work/0=landed,stage/0=staged,suffix/0=landed' 'a suffix that ended'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Succeeded'; line = (New-WorkLine 'ended' { param($v) $v.transfer.ended = $false }) }) }) 'True INCOMPLETE:  | suffix landed, not ended | xfer/0=accepted,work/0=landed,stage/0=staged,suffix/0=landed' 'a suffix that neither ended nor waits'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Stopped' }) }) 'True INCOMPLETE:  | suffix unknown | xfer/0=accepted,work/0=landed,stage/0=staged,suffix/0=unknown' 'a Stopped suffix'
+Same (Get-Failure { Invoke-Transfer @{ xfer = @(@{ status = 'Succeeded'; result = @{ step = 'xfer' } }) } }) 'the xfer step''s result is malformed' 'a malformed step result stops'
+foreach ($bad in @([ordered]@{ step = 'work'; n = 0; job = 'j'; execution = 'e'; status = 'Succeeded' }, [ordered]@{ step = 'xfer'; n = 10; job = 'j'; execution = 'e'; status = 'Succeeded' },
+        [ordered]@{ step = 'xfer'; n = 0; execution = 'e'; status = 'Succeeded' })) {
+    Same (Get-Failure { Invoke-Transfer @{ xfer = @(@{ status = 'Succeeded'; result = $bad }) } }) 'the xfer step''s result is malformed' "the result $(Get-Keys $bad) of $($bad.step)/$($bad.n) stops"
+}
+Same (Get-Failure { Invoke-Transfer @{ xfer = @(@{ throw = 'request step job x''s start is Unknown (lost)' }) } }) 'request step job x''s start is Unknown (lost)' 'an Unknown start stops'
+Same "$($script:TransferSteps.Count) $($script:TransferSteps[0].outcome)" '1 started' 'and its step is recorded as started'
+Same (Get-Failure { New-CampaignWorld $happy; $script:CW.liveBroken = $true; $context = New-CampaignContext
+        $null = Invoke-VLiteS8CampaignTransfer $context $campaignSeams (Assert-VLiteS8CampaignInputs $context $campaignSeams) ([Collections.Generic.List[object]]::new()) }) 'the suffix''s live C4 packet is malformed' 'a malformed live packet stops'
+
+# The campaign end to end.
+function Get-CampaignRows($Campaign) { $byRow = @{}; foreach ($row in $Campaign.rows) { $byRow[[string]$row.id] = $row }; return $byRow }
+New-CampaignWorld $happy 25
+$campaignContext = New-CampaignContext
+$result = Invoke-VLiteS8Campaign -Context $campaignContext -Seams $campaignSeams
+$campaign = $result.campaign
+$byRow = Get-CampaignRows $campaign
+Same "$($campaign.schema) [$($campaign.stop)] $(@($campaign.rows).Count)" "vlite.s8-campaign/1 [] $((Get-VLiteS8Scenarios).Count)" 'the campaign''s result'
+Same-Row $byRow['S8-03-authority-missing'] 'PASS' $passMissing 'row 1'
+Same-Row $byRow['S8-03-seed-claimed'] 'PASS' $passClaimed 'row 2'
+Same-Row $byRow['S8-02'] 'PASS' 'private volume, no key, and a writer start past its capacity checks' 'S8-02'
+Same-Row $byRow['S8-03'] 'PASS' $pass803 'S8-03'
+Same-Row $byRow['S8-04'] 'PASS' $pass804 'S8-04'
+Same-Row $byRow['S8-01'] 'INCOMPLETE' 'revision-restart: w0''s replicas are unreadable before the fault' 'S8-01'
+Same-Row $byRow['campaign-driver'] 'PASS' 'every drv start has its one execution and a terminal status' 'campaign-driver'
+Same "$($byRow['S8-03'].observations.suffix) | $($byRow['S8-03'].evidence -join ',')" 'suffix refused qualification_missing | console-2,console-3' 'the suffix''s state and the serving reads'' evidence'
+Same (@($script:CW.consoles[1..2] | ForEach-Object { $_.query }) -join '|') ((Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.witness)) + '|' +
+    (Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.admission))) 'the serving reads are S3''s (w0, witness) and (w0, admission)'
+Same ($script:CW.gates -join ',') 'd9,xfer,work,stage,suffix,revision-restart' 'the gate before each step that starts Azure work'
+Same (@($campaign.steps | ForEach-Object { "$($_.step)=$($_.outcome)" }) -join ',') 'd9=accepted,xfer=accepted,work=landed,stage=staged,suffix=refused' 'each step''s outcome'
+$xferValues = $script:CW.calls[0].values
+Same "$(Get-Keys $xferValues) $(Get-Keys $xferValues.request) $($xferValues.request.name) $($xferValues.request.byte_length)" "request byte_length,media_type,name,raw_sha256,retention_revision objects/$requestSha 1023" 'xfer names the retained TransferRequest'
+Same (@($script:CW.calls | ForEach-Object { "$($_.step):$(Get-Keys $_.values)" }) -join ' ') ('xfer:request work:operation_id stage:operation_id ' +
+    'suffix:c4_foundation,c4_live,campaign_binding,operation_id,successor_route,suffix_attempt,suffix_fence') 'each step''s values'
+Same "$($script:CW.calls[1].values.operation_id) $($script:CW.calls[2].values.operation_id) $($script:CW.calls[3].values.operation_id)" "$operation $operation $operation" 'work, stage and suffix name the operation xfer accepted'
+$suffixValues = $script:CW.calls[3].values
+Same "$($suffixValues.suffix_attempt) $($suffixValues.suffix_fence) $($suffixValues.campaign_binding.raw_sha256) $($suffixValues.c4_foundation.raw_sha256) $($suffixValues.c4_live.raw_sha256)" "$suffixAttempt 3 $('b' * 64) $('f' * 64) $('c' * 64)" 'the stage''s attempt and fence, and the binding and both C4 packets'
+$routeBytes = ConvertTo-VLiteS8SuccessorRoute $tenant ('https://' + $campaignContext.successor.fqdn) $campaignContext.successor.audience $identity.lineage 2 $script:Fx.ids.apps['w0']
+Same "$($suffixValues.successor_route.raw_sha256) $(@($script:CW.published | ForEach-Object { $_.name }) -join ',')" "$(Get-VLiteS8Sha256 $routeBytes) objects/$requestSha,objects/$(Get-VLiteS8Sha256 $routeBytes),objects/a1de9716dddfe0b3cc2753f2f568654ef7b44895eca650a2a956fd86969c7142" 'the request, the route at T''s epoch and the reservation''s bytes are retained'
+Same "$(@($script:CW.live).Count) $($script:CW.live[0].kind) $($script:CW.live[0].operation_id) $($script:CW.live[0].attempt_id) $($script:CW.live[0].fence)" "1 suffix-live $operation $suffixAttempt 3" 'the live packet''s stage is this stage'
+$outputCall = $script:CW.outputs[0]
+Same "$(Get-Keys $outputCall) $($outputCall.job) $($outputCall.execution) $($outputCall.markers -join ',') $($outputCall.notBeforeUtc.ToString('o'))" "execution,job,markers,notBeforeUtc vha-s8-$runId-drv-work-0 vha-s8-$runId-drv-work-0-e0 vlite.dd009-drv-work/1 2026-12-05T11:01:00.0000000Z" 'work''s line, from its start'
+Assert ($outputCall.notBeforeUtc -is [DateTime] -and $outputCall.notBeforeUtc.Kind -eq [DateTimeKind]::Utc) 'as a UTC DateTime, as Read-VLiteS8StepOutput takes it'
+Same "$(@($campaign.transfer.readiness.samples).Count) $(Get-VLiteS8CampaignTimeText $campaign.transfer.readiness.samples[0].requestUtc)" '31 2026-12-05T11:02:00.0000000Z' 'readiness sampled from work''s end (AD-C9)'
+Same (@(@($campaign.steps | Where-Object { $_.step -ceq 'work' })[0].evidence) -join ',') 'query-1,response-1' 'work''s read is its evidence'
+# Stops: the rows already decided stand, every other is NOT EXECUTED, and the stop names its place.
+foreach ($case in @(@({ $script:CW.script = @{ xfer = @($ok); work = @(@{ throw = 'request step job w''s start is Unknown (lost)' }) } }, 'transfer', 'request step job w''s start is Unknown (lost)'),
+        @({ $script:CW.d9 = 's8_d9_step_stopped: exhausted (pending) after 2 d9 attempts, the pool''s bound; the run stops' }, 'd9', 's8_d9_step_stopped: exhausted (pending) after 2 d9 attempts, the pool''s bound; the run stops'),
+        @({ $script:CW.d9 = @{ acceptance = $null } }, 'd9', 'D9 returned no acceptance'),
+        @({ $script:CW.stopAt = 'xfer' }, 'transfer', 'the window closed before xfer'),
+        @({ $script:CW.stopAt = 'revision-restart' }, 'S8-01', 'the window closed before revision-restart'))) {
+    New-CampaignWorld $happy 25
+    & $case[0]
+    $partial = [ordered]@{}
+    $message = Get-Failure { Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams -Result $partial }
+    Same $message "s8_campaign_stopped: $($case[1]): $($case[2])" "the stop at $($case[1])"
+    $byRow = Get-CampaignRows $partial.campaign
+    Same "$($partial.campaign.stop) | $($byRow['S8-02'].status) $($byRow['campaign-driver'].status): $($byRow['campaign-driver'].reason)" "$message | PASS NOT EXECUTED: stopped at $($case[1])" 'decided rows stand; the others are NOT EXECUTED'
+}
+Same "$($byRow['S8-03'].status) $($byRow['S8-04'].status) $($byRow['S8-01'].status): $($byRow['S8-01'].reason)" 'PASS PASS NOT EXECUTED: stopped at S8-01' 'a stop at S8-01 keeps S8-03 and S8-04'
+# S8-01 in the campaign: S8-03's serving attempt's own lines are not a post-fault claim; and a Fault seam's throw stops the
+# campaign with its own message, its row keeping every repetition so far (the review of 73b32006; X1).
+New-CampaignWorld $happy 25
+$script:CW.s801Readable = $true; $script:CW.faultable = $true
+$script:CW.s801Rows = @((New-Row '2026-12-05T23:00:00Z' $lineClaimedQuarantine $script:Fx.w0Rep1), (New-Row '2026-12-05T23:00:00Z' $lineClaimed $script:Fx.w0Rep2))
+$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams).campaign
+Same-Row $byRow['S8-01'] 'PENDING' 'every repetition''s restarted writer refused writer_authority_claimed; the bootstrap stays Pending (33(b), 33(d))' 'the serving attempt''s own line is not S8-01''s'
+Same "$(@($byRow['S8-01'].observations.repetitions | ForEach-Object { $_.status }) -join ',') $($byRow['S8-01'].observations.sweep.lineCount) $($byRow['campaign-driver'].status)" 'PENDING,PENDING,PENDING,PENDING 2 PASS' 'four repetitions, the sweep, then campaign-driver'
+New-CampaignWorld $happy 25
+$script:CW.s801Readable = $true
+$partial = [ordered]@{}
+$message = Get-Failure { Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams -Result $partial }
+Same $message 's8_campaign_stopped: S8-01: s8_campaign_seam_refused: fault' 'a Fault seam''s throw stops the campaign with its own message (X1)'
+$byRow = Get-CampaignRows $partial.campaign
+Same "$($byRow['S8-01'].status): $($byRow['S8-01'].reason) | $(@($byRow['S8-01'].observations.repetitions | ForEach-Object { "$($_.fault) [$($_.reason)] [$($_.responses -join ',')] $(@($_.actions).Count)" }) -join ';') | $($byRow['campaign-driver'].status)" 'NOT EXECUTED: stopped at S8-01 | revision-restart [] [] 1 | NOT EXECUTED' 'the row keeps the repetition and its attempted action'
+Same ($script:CW.gates -join ',') 'd9,xfer,work,stage,suffix,revision-restart' 'no fault after it'
+# X1 (coordinator, 2026-12-06; S3's F1): the campaign catches no seam's throw. A throwing Fault, ArmGet or ReadReplicas seam
+# stops it with the seam's own message, and no seam is called after the throw.
+function New-WatchedSeams($Seams, [string]$Throwing) {
+    # The seams, each recording its name in $script:CW.seq before it runs; Throwing's refuses as S3's do once S8-01 began.
+    $seq = [Collections.Generic.List[string]]::new()
+    $script:CW.seq = $seq
+    $watched = @{}
+    foreach ($name in @($Seams.Keys)) {
+        $seam = $Seams[$name]
+        if ($seam -isnot [scriptblock]) { $watched[$name] = $seam; continue }
+        $watched[$name] = & { param([string]$Name, [scriptblock]$Seam, $Seq, $World, [bool]$Throws)
+            return { $Seq.Add($Name); if ($Throws -and ([string]$World.phase).Length -gt 0) { throw "s8_campaign_seam_refused: $Name" }; & $Seam @args }.GetNewClosure()
+        } $name $seam $seq $script:CW ([string]::Equals($name, $Throwing, [StringComparison]::Ordinal))
+    }
+    return $watched
+}
+foreach ($throwing in @('Fault', 'ArmGet', 'ReadReplicas')) {
+    New-CampaignWorld $happy 25
+    $script:CW.s801Readable = $true; $script:CW.faultable = $true
+    $partial = [ordered]@{}
+    $message = Get-Failure { Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams (New-WatchedSeams $campaignSeams $throwing) -Result $partial }
+    Same $message "s8_campaign_stopped: S8-01: s8_campaign_seam_refused: $throwing" "a throwing $throwing seam stops the campaign with its own message"
+    $byRow = Get-CampaignRows $partial.campaign
+    Same "$($script:CW.seq[$script:CW.seq.Count - 1]) $($byRow['S8-01'].status) $($byRow['campaign-driver'].status) $($script:CW.gates -join ',')" "$throwing NOT EXECUTED NOT EXECUTED d9,xfer,work,stage,suffix,revision-restart" "no seam is called after the $throwing throw"
+}
+# Every query the campaign sends is one of its Plan's templates (the CI child's admission), filled in.
+$cmdPlan = Copy-Map $campaignPlan
+$cmdPlan.logWorkspaceCustomerId = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
+$templates = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($url in @((Get-VLiteS8CampaignQueryUrls $cmdPlan).Values)) { $null = $templates.Add($url) }
+function Get-SentTemplate([string]$Query, [string]$Execution) {
+    $url = (Get-VLiteS8LogUrl $cmdPlan.logWorkspaceCustomerId $Query 'T').Replace('&timespan=T', "&timespan=$script:VLiteS8TimespanPlaceholder")
+    if ($Execution.Length -gt 0) { $url = $url.Replace("$Execution-", "$script:VLiteS8ExecutionPlaceholder-") }
+    return $url
+}
+$sentQueries = 0
+foreach ($world in @($happy, @{ xfer = @(@{ status = 'Failed'; error = 'admin_dir_busy' }, $ok); work = @($landedWork); stage = @($refusedStage) })) {
+    New-CampaignWorld $world 25
+    $null = Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams
+    foreach ($request in $script:CW.consoles) {
+        $sentQueries++
+        Assert $templates.Contains((Get-SentTemplate $request.query ([string]$request.execution))) "a console query the Plan does not list: $($request.query)"
+    }
+    foreach ($request in $script:CW.outputs) {
+        $sentQueries++
+        Assert $templates.Contains((Get-SentTemplate (Get-VLiteS8LogQuery $request.job $request.execution $request.markers) $request.execution)) "a step output the Plan does not list: $($request.job)"
+    }
+}
+Assert ($sentQueries -ge 8) 'the campaigns sent their queries'
+# T did not land: S8-03 carries the transfer's verdict, and the rows that need T wait.
+New-CampaignWorld @{ xfer = @(@{ status = 'Failed'; error = 'lifecycle_target_mismatch' }) } 25
+$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams).campaign
+Same ((@('S8-03', 'S8-04', 'S8-01', 'campaign-driver') | ForEach-Object { "$($byRow[$_].status): $($byRow[$_].reason)" }) -join ' | ') ('FAIL: xfer refused lifecycle_target_mismatch | ' +
+    'NOT EXECUTED: needs T landed | NOT EXECUTED: needs S8-03''s receipt: w0 must have served before it is faulted | PASS: every drv start has its one execution and a terminal status') 'a refused xfer'
+Same ($script:CW.gates -join ',') 'd9,xfer' 'nothing after a refused xfer'
+Assert (@($byRow['S8-03'].evidence).Count -eq 0) 'no serving read without T'
+# A spare request job the campaign never started shows an execution.
+New-CampaignWorld $happy 25
+$script:CW.executions["$($script:VLiteS8Root)/providers/Microsoft.App/jobs/vha-s8-$runId-drv-xfer-2"] = @("vha-s8-$runId-drv-xfer-2-zz9yx")
+$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams).campaign
+Same-Row $byRow['campaign-driver'] 'FAIL' 'a drv job shows an execution beside its one start, or without one' 'an execution on a spare request job'
+# Without slice E the transfer rows wait, and nothing past row 1's read is driven.
+New-CampaignWorld $happy 25
+$waiting = New-CampaignContext
+$waiting.landed = @()
+$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context $waiting -Seams $campaignSeams).campaign
+Same ((@('S8-03-authority-missing', 'S8-03-seed-claimed', 'S8-02', 'S8-03', 'campaign-driver') | ForEach-Object { "$($byRow[$_].status)" }) -join ',') 'PASS,NOT EXECUTED,PASS,NOT EXECUTED,NOT EXECUTED' 'rows that wait for slice E'
+Same "$($script:CW.gates.Count) $($script:CW.calls.Count)" '0 0' 'no step starts'
+
+# 26. The inputs, each checked before the campaign's first call.
+New-CampaignWorld $happy
+$goodContext = New-CampaignContext
+$state = Assert-VLiteS8CampaignInputs $goodContext $campaignSeams
+Same "$($state.operationId) $($state.routeReceiptDigest) $($state.key) $($state.lineage) $($state.appResourceId) $($state.suffixState)" "$operation $routeDigest $bootstrapKey $($identity.lineage) $($script:Fx.ids.apps['w0']) not run" 'what the transfer derives from its inputs'
+Refuses { Assert-VLiteS8CampaignInputs $goodContext 'seams' } 'seams' 'seams that are not a map'
+foreach ($name in @('ArmGet', 'Clock', 'CollectLive', 'D9Step', 'Fault', 'ListExecutions', 'ReadConsole', 'ReadOutput', 'ReadReplicas', 'RequestStep', 'Sleep', 'StepGate')) {
+    $seams = @{} + $campaignSeams; $seams.Remove($name)
+    Refuses { Assert-VLiteS8CampaignInputs $goodContext $seams } $name "a campaign without $name"
+}
+foreach ($retention in @($null, @{ Publish = {} }, @{ Publish = 'x'; refs = @{}; artifacts = @{} }, @{ Publish = {}; refs = @{} })) {
+    $seams = @{} + $campaignSeams; $seams.Retention = $retention
+    Refuses { Assert-VLiteS8CampaignInputs $goodContext $seams } 'Retention' 'a retention without its publisher and tables'
+}
+Refuses { Assert-VLiteS8CampaignInputs 'context' $campaignSeams } 'context' 'a context that is not a map'
+foreach ($case in @(
+        @({ param($c) $c.plan = $null }, 'plan'),
+        @({ param($c) $c.plan = Copy-Map $campaignPlan; $c.plan.runId = 'ABCDEF123456' }, 'plan'),
+        @({ param($c) $c.plan = Copy-Map $campaignPlan; $c.plan.tenantId = $tenant.Substring(1) }, 'plan'),
+        @({ param($c) $c.plan = Copy-Map $campaignPlan; $c.plan.image = $null }, 'plan'),
+        @({ param($c) $c.plan = Copy-Map $campaignPlan; $c.plan.image = @{ reference = 7 } }, 'plan'),
+        @({ param($c) $c.ledger = @() }, 'ledger'),
+        @({ param($c) $c.identity = @{ installationId = 'x' } }, 'identity'),
+        @({ param($c) $c.notBeforeUtc = '2026-12-05T09:00:00' }, 'time'),
+        @({ param($c) $c.seedWindow = $null }, 'seed window'),
+        @({ param($c) $c.seedWindow = @{ startUtc = '2026-12-05T09:32:00Z'; endUtc = '2026-12-05T09:30:00Z' } }, 'seed window'),
+        @({ param($c) $c.seedWindow = @{ startUtc = '2026-12-05T09:30:00Z' } }, 'time'),
+        @({ param($c) $c.bindingRef = $null }, 'bindingRef'),
+        @({ param($c) $c.phase2 = $null }, 'phase2'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.foundation = @{ result = 'NOT-CANDIDATE'; packet = $foundationRef; binding = $stageBinding } }, 'phase2'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.foundation = @{ result = 'CANDIDATE'; binding = $stageBinding } }, 'phase2'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.foundation = @{ result = 'CANDIDATE'; packet = $foundationRef } }, 'phase2'),
+        @({ param($c) $c.successor = $null }, 'successor'),
+        @({ param($c) $c.successor = @{ fqdn = "vha-s8-$runId-gw.kindwave-1a2b3c4d.westus2.azurecontainerapps.io"; audience = 'api://vlite-s8-writer' } }, 'successor'),
+        @({ param($c) $c.successor = @{ fqdn = "vha-s8-$runId-w0.kindwave-1a2b3c4d.westus2.azurecontainerapps.io"; audience = '' } }, 'successor'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.transferReport = $null }, 'transfer report'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.report = $null }, 'transfer report'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $ref = Copy-Map $c.phase2.transferReport; $ref.raw_sha256 = ('0' * 64); $c.phase2.transferReport = $ref }, 'transfer report'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $ref = Copy-Map $c.phase2.transferReport; $ref.byte_length = [long]1; $c.phase2.transferReport = $ref }, 'transfer report'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $ref = Copy-Map $c.phase2.transferReport; $ref.byte_length = [string]$reportBytes.Length; $c.phase2.transferReport = $ref }, 'transfer report'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.product = (New-SeedProduct { param($r) $r.epoch = 2 }) }, 'seed receipt'),
+        @({ param($c) $c.plan = Copy-Map $campaignPlan; $c.plan.environmentId = '/subscriptions/x' }, 'transfer request'))) {
+    $context = New-CampaignContext
+    & $case[0] $context
+    Refuses { Assert-VLiteS8CampaignInputs $context $campaignSeams } $case[1] "inputs: $($case[1])"
+}
+New-CampaignWorld $happy
+$bad = New-CampaignContext
+$bad.bindingRef = $null
+$partial = [ordered]@{}
+Refuses { Invoke-VLiteS8Campaign -Context $bad -Seams $campaignSeams -Result $partial } 'bindingRef' 'the campaign with a malformed input'
+Assert ($script:CW.consoles.Count -eq 0 -and $script:CW.calls.Count -eq 0 -and $script:CW.gates.Count -eq 0 -and -not $partial.Contains('campaign')) 'a refused input sends nothing and fills no result'
+
+# 27. -Mode Plan's campaign commands (the CI child's admission form, 2026-12-05): New-VLiteS8ArmCommand and
+# New-VLiteS8UrlCommand entries, phase run, step the row, no body; the fault paths exactly Get-VLiteS8FaultActions';
+# reads of w0 and gw only; each query by its URL template, a fixed set for the plan, which run time fills in.
+$cmdPlan = Copy-Map $campaignPlan
+$cmdPlan.logWorkspaceCustomerId = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
+$queryUrls = Get-VLiteS8CampaignQueryUrls $cmdPlan
+$requestJobs = @(@($cmdPlan.resources) | Where-Object { $null -ne $_['requestStep'] })
+$expectedNames = @('w0-console', 'w0-witness', 'w0-admission') + @(foreach ($entry in $requestJobs) {
+        if ([Array]::IndexOf([string[]]@('xfer', 'stage'), [string]$entry['requestStep']) -ge 0) { "$($entry['name'])-refusal" }
+        if ([Array]::IndexOf([string[]]@('work', 'stage', 'suffix'), [string]$entry['requestStep']) -ge 0) { "$($entry['name'])-output" } })
+Same (@($queryUrls.Keys) -join ',') ($expectedNames -join ',') 'every query the campaign sends, by name, in send order'
+Same (@($queryUrls.Keys) | Where-Object { $_ -cmatch '-(?:xfer|stage)-[0-9]+-refusal\z' }).Count 6 'xfer''s and stage''s three jobs each'
+Same (@($queryUrls.Keys) | Where-Object { $_ -cmatch '-(?:work|stage|suffix)-[0-9]+-output\z' }).Count 9 'work''s, stage''s and the suffix''s three jobs each'
+$timespan = '2026-12-05T10:00:00Z/2026-12-05T10:05:00Z'
+$encodedSpan = ConvertTo-VLiteS8PercentEncoded $timespan
+foreach ($pair in @(@('w0-console', @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness)),
+        @('w0-witness', @($script:VLiteS8CampaignMarkers.witness)), @('w0-admission', @($script:VLiteS8CampaignMarkers.admission)))) {
+    Same $queryUrls[$pair[0]].Replace($script:VLiteS8TimespanPlaceholder, $encodedSpan) (Get-VLiteS8LogUrl $cmdPlan.logWorkspaceCustomerId (Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App $pair[1]) $timespan) "$($pair[0]), filled in, is the URL the campaign sends"
+    Assert ($queryUrls[$pair[0]].EndsWith('&timespan=<timespan>', [StringComparison]::Ordinal) -and -not $queryUrls[$pair[0]].Contains('<execution>')) "$($pair[0]) leaves only its timespan to run time"
+}
+$xferJob0 = "vha-s8-$runId-drv-xfer-0"
+$stageJob2 = "vha-s8-$runId-drv-stage-2"
+$execution = "$xferJob0-q7r8s"
+Same $queryUrls["$xferJob0-refusal"].Replace('<execution>', $execution).Replace('<timespan>', $encodedSpan) (Get-VLiteS8LogUrl $cmdPlan.logWorkspaceCustomerId (Get-VLiteS8CampaignStepRefusalQuery $xferJob0 $execution) $timespan) 'an xfer refusal read, filled in, is the URL the campaign sends'
+$execution = "$stageJob2-k1l2m"
+Same $queryUrls["$stageJob2-output"].Replace('<execution>', $execution).Replace('<timespan>', $encodedSpan) (Get-VLiteS8LogUrl $cmdPlan.logWorkspaceCustomerId (Get-VLiteS8LogQuery $stageJob2 $execution @('vlite.dd009-c4-stage/1')) $timespan) 'a stage output read, filled in, is the URL Read-VLiteS8StepOutput sends'
+$workOutput = $queryUrls["vha-s8-$runId-drv-work-1-output"]
+Assert ($workOutput.Contains((ConvertTo-VLiteS8PercentEncoded "'vlite.dd009-drv-work/1 '")) -and $queryUrls["vha-s8-$runId-drv-suffix-0-output"].Contains((ConvertTo-VLiteS8PercentEncoded "'vlite.dd009-drv-work/1 '"))) 'work and the suffix read the drv-work line'
+foreach ($name in @($queryUrls.Keys)) {
+    $url = $queryUrls[$name]
+    Assert ($url.StartsWith("$script:VLiteS8LogHost/v1/workspaces/$($cmdPlan.logWorkspaceCustomerId)/query?query=", [StringComparison]::Ordinal) -and
+        ([regex]::Matches($url, '<timespan>')).Count -eq 1 -and ([regex]::Matches($url, '<execution>')).Count -eq [int]($name -cnotmatch '\Aw0-')) "$name is a query of the run's workspace, its run-time parts placeholders"
+}
+Same (@((Get-VLiteS8CampaignQueryUrls $cmdPlan).Values) -join '|') (@($queryUrls.Values) -join '|') 'a pure function of the plan'
+$otherPlan = Copy-Map $cmdPlan
+$otherPlan.logWorkspaceCustomerId = '0d1e2f3a-4b5c-4d6e-8f70-8192a3b4c5d6'
+Assert (@(@((Get-VLiteS8CampaignQueryUrls $otherPlan).Values) | Where-Object { $_.Contains('3c9f2a7e') }).Count -eq 0) 'the workspace is the plan''s'
+# The commands.
+$commands = Get-VLiteS8CampaignCommands $cmdPlan
+$rowIds = [string[]]@((Get-VLiteS8Scenarios) | ForEach-Object { $_.id })
+foreach ($command in $commands) {
+    Assert ($command -is [Collections.IDictionary] -and [string]::Equals([string]$command.phase, 'run', [StringComparison]::Ordinal) -and
+        [Array]::IndexOf($rowIds, [string]$command.step) -ge 0 -and -not $command.Contains('body') -and
+        ($command.Contains('path') -xor $command.Contains('url'))) "a campaign command in the admission's form: $($command.method) $($command.path)$($command.url)"
+}
+$byStep = [ordered]@{}
+foreach ($command in $commands) { if (-not $byStep.Contains($command.step)) { $byStep[$command.step] = 0 }; $byStep[$command.step]++ }
+Same (@($byStep.Keys) -join ',') 'S8-03-authority-missing,S8-02,S8-03,S8-04,S8-01,campaign-driver' 'its rows, in evaluation order'
+$servingUrls = [string[]]@($queryUrls['w0-witness'], $queryUrls['w0-admission'])
+$servingCommands = @($commands | Where-Object { $_.Contains('url') -and [Array]::IndexOf($servingUrls, [string]$_.url) -ge 0 })
+Same (@($servingCommands | ForEach-Object { "$($_.step) $($_.purpose) $([Array]::IndexOf($servingUrls, [string]$_.url))" }) -join '|') 'S8-03 console 0|S8-04 console 1' 'rows 9 and 10''s reads: the witness lines for S8-03, the S3 lines for S8-04'
+Assert (@($servingCommands | Where-Object { ([string]$_.when).Contains('every 30 seconds') -and ([string]$_.when).Contains('at most 20 minutes') }).Count -eq 2) 'each polled every 30 seconds after T, at most 20 minutes'
+$appApi = $script:VLiteS8ArmApi['Microsoft.App/containerApps']
+$expectedPosts = @(foreach ($fault in $script:VLiteS8CampaignFaults) { foreach ($action in @(Get-VLiteS8FaultActions $cmdPlan ([ordered]@{ fault = $fault; target = 'w0' }))) { "S8-01 $fault $($action.path)" } })
+Same (@($commands | Where-Object { $_.method -ceq 'POST' } | ForEach-Object { "$($_.step) $($_.purpose) $($_.path)" }) -join '|') ($expectedPosts -join '|') 'the fault POSTs: exactly Get-VLiteS8FaultActions'' paths, <revision> and all'
+Same (@($commands | Where-Object { $_.method -ceq 'POST' }).Count) 5 'three restarts, a deactivate and an activate'
+$armGets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($command in @($commands | Where-Object { $_.method -ceq 'GET' -and $_.Contains('path') })) { $null = $armGets.Add([string]$command.path) }
+$expectedGets = [Collections.Generic.List[string]]::new()
+foreach ($role in 'w0', 'gw') {
+    $expectedGets.Add((Get-VLiteS8ArmExactPath $script:Fx.ids.apps[$role]))
+    $expectedGets.Add("$($script:Fx.ids.apps[$role])/revisions?api-version=$appApi")
+    $expectedGets.Add("$($script:Fx.ids.apps[$role])/revisions/<revision>/replicas?api-version=$appApi")
+}
+foreach ($entry in $requestJobs) { $expectedGets.Add((Get-VLiteS8ArmJobPath $entry['id'] 'executions')) }
+$sortedGets = [string[]]@($armGets); [Array]::Sort($sortedGets, [StringComparer]::Ordinal)
+$sortedExpected = [string[]]$expectedGets.ToArray(); [Array]::Sort($sortedExpected, [StringComparer]::Ordinal)
+Same ($sortedGets -join '|') ($sortedExpected -join '|') 'the ARM reads: w0''s and gw''s app, revisions and replicas, and each request job''s executions, no other'
+$listedQueries = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($command in @($commands | Where-Object { $_.Contains('url') -and $_.method -ceq 'GET' -and $_.purpose -cne 'readback' })) { $null = $listedQueries.Add([string]$command.url) }
+$sortedQueries = [string[]]@($listedQueries); [Array]::Sort($sortedQueries, [StringComparer]::Ordinal)
+$sortedTemplates = [string[]]@($queryUrls.Values); [Array]::Sort($sortedTemplates, [StringComparer]::Ordinal)
+Same ($sortedQueries -join '|') ($sortedTemplates -join '|') 'every query template is listed, and no other query'
+$publishes = @($commands | Where-Object { $_.Contains('url') -and -not $_.url.StartsWith($script:VLiteS8LogHost, [StringComparison]::Ordinal) })
+Same (@($publishes | ForEach-Object { "$($_.method) $($_.purpose) $($_.object)" }) -join '|') 'PUT publish the transfer request|GET readback |PUT publish the successor route|GET readback ' 'the retention''s two publishes and their readbacks'
+Assert (@($publishes | Where-Object { $_.method -ceq 'PUT' -and (ConvertTo-VLiteS8Canonical $_.headers) -cne '{"If-None-Match":"*"}' }).Count -eq 0) 'each publish is create-only'
+
+Write-Output "s8-campaign: $script:Checks checks passed; amendment A pins $script:AmendmentA"
