@@ -50,17 +50,18 @@ wait, then the job's conditional exact-ID delete with its operation polls, as th
 phase 2 prints the seed's, the binding's and the control step's.
 R2c: Get-VLiteS8RehearsalCommands lists what -Mode Rehearsal sends after phase 2's planned stop:
 without the producer policy approval C4's GET-only collection (the foundation's scans, without its
-ledger and packet), then the safety probes on Get-VLiteS8SafetyProbePlanTargets (each PUT's body,
-the readback less the dropped members, by description), the export's listing (<marker> for a
-later page) and blob GETs (<blob-name>), and cleanup over the run.
+ledger and packet), then the safety probes on Get-VLiteS8SafetyProbePlanTargets less the imported
+registry, which the run never probes (each PUT's body is the target's creation, named by its create's
+operation, and each PUT is followed by the operation polls a 2xx would start), the export's listing
+(<marker> for a later page) and blob GETs (<blob-name>), and cleanup over the run.
 Assert-VLiteS8CommandScope refuses a list that reaches beyond the S8 resource group and the run:
 writes go only to exact run-owned IDs, and reads only to those, the group's lists, the
 subscription's group list, the reused environment's lists (its diagnostic settings included) and
 the originals' projections; with the producer policy approval, also the foundation's C4 reads
 (Get-VLiteS8FoundationReads). With -Rehearsal (the rehearsal's list only) it also admits those
-reads without the approval, a probe PUT to its type's planned target with one of the two probe
-headers and the described body, and the export's GETs on the run's evidence container; without
-it, no probe PUT passes. The one POST starts a driver step job, a request step's job or drv's
+reads without the approval, a probe PUT to its type's planned target (never the imported registry)
+with one of the two probe headers and that target's creation as its described body, and the export's
+GETs on the run's evidence container; without it, no probe PUT passes. The one POST starts a driver step job, a request step's job or drv's
 own job for its capacity probe (section 8), with no body, and only those jobs' executions are read.
 The data-plane URLs are the preflight's pinned query, the probe's and the binding's query templates
 on the run's workspace, and the run's evidence container: GETs of
@@ -616,12 +617,20 @@ function Get-VLiteS8SafetyProbePlanTargets($Plan) {
 }
 
 function Get-VLiteS8SafetyProbeCommands($Plan) {
-    # Invoke-VLiteS8SafetyProbes (rehearsal ruling 3): per target, IfNoneMatch then IfMatch, each the readback before (the
-    # exact GET, then an app's revisions or a job's executions through their nextLink pages), one PUT of the identical body
-    # with the kind's one header, then the same reads after it. The body is the readback before less the members
-    # Get-VLiteS8SafetyProbeBody drops, so it exists only at run time. A probe that changed its target stops the run.
+    # Invoke-VLiteS8SafetyProbes (rehearsal ruling 3, with R2b's live-safety fixes): per target, IfNoneMatch then IfMatch,
+    # each the readback before (the exact GET, then an app's revisions or a job's executions through their nextLink pages),
+    # one PUT of the target's creation with the kind's one header, the polls of an operation a 2xx names, then the same
+    # reads after it. The PUT sends the bytes the run's create sent, which only the transport that confirmed that create
+    # holds, in this process; so the imported registry, which phase 1's process created, is never sent a request and has
+    # none here. A probe that changed its target, or any 2xx, stops the probing. The targets come in the runner's order:
+    # the table's, with the grant ($script:VLiteS8SafetyProbeLast) last (the coordinator's ruling on call 4).
     $commands = @()
-    foreach ($entry in (Get-VLiteS8SafetyProbePlanTargets $Plan)) {
+    # The list itself (the function returns it with a comma): @() around the call would nest it as one element.
+    $targets = Get-VLiteS8SafetyProbePlanTargets $Plan
+    $ordered = @($targets | Where-Object { -not [string]::Equals([string]$_.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal) }) +
+        @($targets | Where-Object { [string]::Equals([string]$_.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal) })
+    foreach ($entry in $ordered) {
+        if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($entry.id)) { continue }
         $type = [string]$entry.type
         $path = Get-VLiteS8ArmExactPath $entry.id
         $list = $null
@@ -637,15 +646,21 @@ function Get-VLiteS8SafetyProbeCommands($Plan) {
                     $reads[$when] += $read
                 }
             }
-            $put = New-VLiteS8ArmCommand 'rehearsal' 'safety-probe' 'PUT' $path 'probe' ([ordered]@{ from = 'readback-before'
-                dropped = [string[]]@($script:VLiteS8SafetyProbeDropped) })
+            $put = New-VLiteS8ArmCommand 'rehearsal' 'safety-probe' 'PUT' $path 'probe' (Get-VLiteS8SafetyProbeBodyDescription $entry)
             $header = $script:VLiteS8SafetyProbeHeaders[$kind]
             $put.headers = @{ $header[0] = $header[1] }
-            $put.when = 'only if the readback before carries the target''s markers and its ledgered createdAt; one exchange, never replayed'
-            foreach ($command in @($reads['before']) + @($put) + @($reads['after'])) { $command.kind = $kind; $commands += $command }
+            $put.when = 'only under the planned stop''s eligibility, if this process''s transport confirmed the target''s create (a job''s may be a retry''s, as the ledger shows) and the readback before is still the target''s own as cleanup judges it; one exchange, never replayed'
+            $poll = Get-VLiteS8OperationCommand 'rehearsal' 'safety-probe'
+            $poll.when = 'only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only; then the reads after, and the probing stops'
+            foreach ($command in @($reads['before']) + @($put, $poll) + @($reads['after'])) { $command.kind = $kind; $commands += $command }
         }
     }
     return ,$commands
+}
+
+function Get-VLiteS8SafetyProbeBodyDescription($Entry) {
+    # A probe PUT's body, by description: the target's creation, named by its create's operation.
+    return [ordered]@{ from = 'creation'; operationId = (Get-VLiteS8OperationId $Entry) }
 }
 
 function Get-VLiteS8EvidenceListCommands([string]$Listing, [string]$Purpose) {
@@ -736,8 +751,9 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
     $evidenceUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # Decision 41 (W6): each pre-created job's request, at its fixed locator: a create-only PUT and its readback GET.
     $requestUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    # R2c: the planned probe targets' exact paths, and the export's listing and blob GETs.
-    $probes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    # R2c: the planned probe targets' exact paths, each with its PUT's body by description (never the imported registry,
+    # which the run never probes), and the export's listing and blob GETs.
+    $probes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $exports = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $objectUrl = $null
     if (-not $imagePhase) {
@@ -767,7 +783,8 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
         }
         if ($Rehearsal) {
             foreach ($entry in (Get-VLiteS8SafetyProbePlanTargets $Plan)) {
-                $null = $probes.Add((Get-VLiteS8ArmExactPath $entry.id))
+                if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($entry.id)) { continue }
+                $probes[(Get-VLiteS8ArmExactPath $entry.id)] = ConvertTo-VLiteS8Canonical (Get-VLiteS8SafetyProbeBodyDescription $entry)
                 $api = $script:VLiteS8ArmApi[[string]$entry.type]
                 if ([string]::Equals([string]$entry.type, 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) { $null = $reads.Add("$($entry.id)/revisions?api-version=$api") }
                 if ([string]::Equals([string]$entry.type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) { $null = $reads.Add("$($entry.id)/executions?api-version=$api") }
@@ -817,14 +834,14 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
             }
             'PUT' {
                 if ([string]::Equals([string]$command.purpose, 'probe', [StringComparison]::Ordinal)) {
-                    # Exactly the probe's: a planned target, one of the two headers, and the readback's body by description.
+                    # Exactly the probe's: a planned target, one of the two headers, and that target's creation by description.
                     $headers = $null
                     if ($command.headers -is [Collections.IDictionary]) { $headers = ConvertTo-VLiteS8Canonical $command.headers }
-                    if ($command.path -isnot [string] -or -not $probes.Contains($command.path) -or
+                    if ($command.path -isnot [string] -or -not $probes.ContainsKey($command.path) -or
                         -not ([string]::Equals($headers, '{"If-None-Match":"*"}', [StringComparison]::Ordinal) -or
                             [string]::Equals($headers, '{"If-Match":"\"vlite-s8-probe-mismatch\""}', [StringComparison]::Ordinal)) -or
-                        $command.body -isnot [Collections.IDictionary] -or -not [string]::Equals((ConvertTo-VLiteS8Canonical $command.body),
-                            (ConvertTo-VLiteS8Canonical ([ordered]@{ dropped = [string[]]@($script:VLiteS8SafetyProbeDropped); from = 'readback-before' })), [StringComparison]::Ordinal)) {
+                        $command.body -isnot [Collections.IDictionary] -or
+                        -not [string]::Equals((ConvertTo-VLiteS8Canonical $command.body), $probes[$command.path], [StringComparison]::Ordinal)) {
                         throw "the command list probes beyond the run's planned probe targets: $label"
                     }
                     continue

@@ -162,6 +162,31 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
 | Phase 2's ledger path | Outside the checkout, and not existing yet: phase 2 never replaces a ledger. | The operator. |
 | The evidence directory | The run's private folder (section 7). | The operator. |
 
+**Approved inputs** (the coordinator, on the user's behalf, 2026-12-05):
+- **`configurations.capacity`** is exactly this record: 408 ASCII bytes, no BOM and no newline, SHA-256
+  `91b7fc83d5ad2aee9971c7afeb4b8d6fc2a49cdcb812276f01666942c94e3103`. It carries the qualify suite's 0.5 vCPU values
+  under a profile ID that no fixture or product test uses. The campaign uses the same bytes, and the approval batch adds
+  this hash to W1b's `approved_records`.
+
+  ```
+  {"schema":"vlite.s8-capacity-record/1","measurement_profile_id":"vlite-s8-aca-0p5cpu.1","budget_bytes":1073741824,"overhead_bytes":4194304,"free_reserve_bytes":134217728,"largest_spool_bytes":83886080,"restore_envelope":{"max_database_bytes":67108864,"max_bundle_bytes":16777216,"max_replay_segment_bytes":8388608,"max_restored_bytes":100663296,"additional_peak_bytes":268435456,"additional_peak_inodes":64}}
+  ```
+
+  Checked offline at batch 72's line (`35377df5`), on both shells: `Read-VLiteS8CapacityRecord` admits it,
+  `Get-VLiteS8ProductTestProfileIds` doesn't list its ID, and `Measure-VLiteS8CapacityBudget` over
+  `Get-VLiteS8CapacityRows` binds S8-01 at 791,478,272 bytes, within the 1,073,741,824-byte budget; the two S8-03
+  refusal rows need 457,179,136.
+- **w0's body is 0.5 vCPU** (`templates.ps1`: `WriterCpu` 0.5, `WriterMemory` 1Gi), as the profile ID says.
+  `Assert-VLiteS8CapacityVolume` checks the budget plus the free reserve (1,207,959,552 bytes) and the restore peak plus
+  the free reserve (402,653,184 bytes) against the CPU's allotment, 2 GiB at 0.5 vCPU. At 0.25 vCPU the allotment is
+  1 GiB, and phase 2 stops after drv's capacity probe with `s8_capacity_refused: budget volume fit`, before any writer.
+- **W1a.** Landing batch 72 on HA is the coordinator's W1a approval (decision 35(g), D4). The rehearsal then carries
+  `producerPolicyApproval`: `path` is the candidate's `$script:VLiteS8ProducerPolicyPath`, `commit` is batch 72's HA SHA
+  (an ancestor of the go commit, the candidate), and `sha256` is those bytes' SHA-256. With it, the rehearsal runs to
+  the foundation's planned stop rather than the checkpoint's, so C3 and C4 run before the campaign; a rehearsal is still
+  never evidence. The precondition is that W1a regenerates byte-exact at the candidate (`s8-producer-policy.test.ps1`).
+  The campaign gets a fresh pin at the approval batch's HA SHA if that batch changes any file of the closure.
+
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
 - **The constants** (`s8-scenarios.ps1`): the active window W = 28800 s (protocol section 9's 8 h cap), the shortest
@@ -207,7 +232,9 @@ retains.
    and `commands=`. Check that every `az` command names the pinned subscription, and that the only resource is the run
    ACR, `vhas8<runId>acr`.
 4. **Phase 1.** `-Mode Image -Manifest <inputs>\s8-image-inputs.json -AttestExclusiveResourceGroup`, with its output
-   paths (R2). It refuses without the attestation, and until the go's commit unlocks it (rulings 1 and 6).
+   paths (R2), each a file directly in `<inputs>`, the run's private folder (lane 1, F4). It refuses without the
+   attestation, and until the go's commit unlocks it (rulings 1 and 6), then refuses a folder that isn't the run's
+   private folder, or an output outside it, before any build or Azure call.
    `Invoke-VLiteS8ImagePhase`, in order:
    - it validates and plans, then takes one inventory and writes the baseline;
    - it creates the ACR (`Invoke-VLiteS8Create`): an exact-absence GET, then `Planned` and `Dispatched` in the ledger,
@@ -275,9 +302,12 @@ retains.
    driver executions: foundation ruling (i), which takes the rehearsal to the checkpoint, and the record of the
    capacity probe's filesystem.
    - Each ARM type is probed on one run-owned target (`Get-VLiteS8SafetyProbeTargets`), with the kinds `IfNoneMatch`
-     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/1`).
+     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/2`).
+   - They run only under an eligibility issued at this stop after a clean C4 (`New-VLiteS8ProbeEligibility`), and
+     each target passes the run's step gate first (`TargetGate`; `dd009-s8-safety.md`, "R2b live-safety fixes").
    - A probe whose PUT changed its target (`not honoured with effect`) writes its record first, then stops with
-     `s8_probe_stop`. That stop still goes on to step 8.
+     `s8_probe_stop`. Any 2xx, an unknown outcome and a PUT exception also stop the probes after the record. Every
+     such stop still goes on to step 8.
 8. **Export, then clean up.** `Rehearsal` does both after its probes, or straight after an unplanned stop (rulings 2
    and 3). `-Mode Cleanup` does the same when `Rehearsal` can't finish, and after a phase-1-only stop. Both call S3's
    `Invoke-VLiteS8Cleanup` over the files, which settles from whichever ledger exists, phase 1's or phase 2's, and runs

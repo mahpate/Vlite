@@ -144,6 +144,46 @@ function Test-VLiteS8EvidenceDirectory {
     } catch { return $false }
 }
 
+function Assert-VLiteS8EvidenceFolderAdmitted {
+    # L1-F4 (ruling 11): a folder supplied at admission need not have been created here, so admission checks again what
+    # creation checks: a canonical local path, no reparse point and no .git on it or any ancestor (outside every
+    # checkout), and the exact owner-only ACL. Path must already be GetFullPath's own spelling, without a trailing
+    # separator, so the folder admitted is the one used.
+    param([string]$Path)
+    Assert-VLiteS8EvidenceWindows
+    try {
+        $canonical = -not [string]::IsNullOrEmpty($Path) -and -not $Path.EndsWith('\', [StringComparison]::Ordinal) -and
+            -not $Path.EndsWith('/', [StringComparison]::Ordinal) -and
+            [string]::Equals($Path, [IO.Path]::GetFullPath($Path), [StringComparison]::Ordinal)
+    } catch { $canonical = $false }
+    if (-not $canonical) { throw 's8_evidence_dir_refused: root' }
+    $full = Resolve-VLiteS8EvidenceParent $Path
+    if (-not (Test-VLiteS8EvidenceDirectory -Path $full)) { throw 's8_evidence_dir_refused: private' }
+    return $full
+}
+
+function Assert-VLiteS8EvidenceFileAdmitted {
+    # L1-F4: a file path supplied at admission (a manifest, or an output a mode writes) is an entry directly in an
+    # admitted run folder: exactly <folder>\<name>, the folder in any letter case, with an evidence file name, and no
+    # reparse point at that name.
+    param([string]$Folder, [string]$Path)
+    $full = Assert-VLiteS8EvidenceFolderAdmitted -Path $Folder
+    $prefix = $full + '\'
+    if ([string]::IsNullOrEmpty($Path) -or $Path.Length -le $prefix.Length -or
+        -not [string]::Equals($Path.Substring(0, $prefix.Length), $prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $Path.Substring($prefix.Length) -cmatch '[\\/]') {
+        throw 's8_evidence_dir_refused: outside'
+    }
+    $name = $Path.Substring($prefix.Length)
+    Assert-VLiteS8EvidenceName -Name $name
+    $file = [IO.Path]::Combine($full, $name)
+    try { $attributes = [IO.File]::GetAttributes($file) } catch { $attributes = $null }
+    if ($null -ne $attributes -and ([int]$attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 's8_evidence_dir_refused: link'
+    }
+    return $file
+}
+
 function Write-VLiteS8EvidenceFile {
     param([string]$Directory, [string]$Name, [byte[]]$Bytes)
     Assert-VLiteS8EvidenceWindows

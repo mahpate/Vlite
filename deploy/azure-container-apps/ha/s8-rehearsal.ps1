@@ -19,8 +19,11 @@ ruling 11): owner-only, named by the run ID. Everything the rehearsal writes goe
   one, it is the stop after a CANDIDATE foundation packet. Every other stop is unplanned, including a C4 refusal, a
   REFUSED or INCOMPLETE evaluation, or any finding.
 - Phase 2's result is written to phase2-result.json first after the stop, and its SHA-256 is printed (ruling 7).
-- The safety probes run only after a planned stop (ruling 3). Their records are written as safety-probe-<nn>.json. A
-  probe stop still goes on to the export and cleanup.
+- The safety probes run only after a planned stop (ruling 3), under the eligibility the rehearsal issues there and
+  nowhere else (R2b finding 4, New-VLiteS8ProbeEligibility): the checkpoint's with C4's clean GET-only verdict, the
+  foundation's with its CANDIDATE packet. The window's gate runs before them ('probes') and before each probe target
+  (lane 1, F6: 'probe-target-<n>'). Their records are written as safety-probe-<nn>.json. A probe stop, an eligibility
+  refusal included, still goes on to the export and cleanup.
 - The export (s8-evidence-export.ps1, ruling 4) goes into the run folder's next free export-<k> once cleanup requires
   one (Test-VLiteS8EvidenceExportRequired, s8-cleanup.ps1: the run actor's grant on s8-evidence read back proved).
   Cleanup (ruling 5, s8-cleanup.ps1) then takes the exporter's own result; before that grant, it exports the ledger,
@@ -46,7 +49,7 @@ $script:VLiteS8RehearsalResultName = 'phase2-result.json'
 $script:VLiteS8RehearsalRecordName = 'rehearsal.json'
 $script:VLiteS8RehearsalExportLimit = 99
 $script:VLiteS8RehearsalAttestRefusal = 'exclusive resource group write-use attestation required'
-$script:VLiteS8RehearsalFolderRefusal = 's8_rehearsal_refused: the manifest''s directory is not the run''s private folder (owner-only and named by the run ID, ruling 11)'
+$script:VLiteS8RehearsalFolderRefusal = 's8_rehearsal_refused: the manifest''s directory is not the run''s private folder (owner-only, outside every checkout and named by the run ID, ruling 11)'
 $script:VLiteS8RehearsalTimeStop = 's8_rehearsal_stop: the active window is spent (limits.activeSeconds since phase 1''s baseline capture, ruling 12); no new step starts'
 $script:VLiteS8RehearsalNoReturn = 's8_rehearsal_stop: phase 2 returned without a stop'
 $script:VLiteS8RehearsalC4Stop = 's8_rehearsal_stop: the GET-only C4 collection is {0} ({1}), so the stop is unplanned (ruling 10)'
@@ -56,24 +59,34 @@ $script:VLiteS8RehearsalSeamNames = @('Validate', 'Plan', 'Go', 'Clock', 'Sleep'
     'ReadLedger', 'ExportRequired', 'Exporter', 'Cleanup')
 $script:VLiteS8RehearsalRerunRefusal = 's8_rehearsal_refused: this run folder already holds a rehearsal; a rerun takes a new run ID (ruling 13)'
 $script:VLiteS8RehearsalLedgerRefusal = 'the ledger file already exists; phase 2 never replaces one'
-# The live functions each default seam calls. Before phase 2 starts, a seam the caller doesn't replace must find all of
-# them, and phase 2 its gate, attestation and run-actor probe, so a rehearsal never creates what it can't then probe,
-# export or clean up.
+$script:VLiteS8RehearsalLedgerFolderRefusal = 's8_rehearsal_refused: the ledger is not a file directly in the run''s private folder (ruling 11)'
+# The live functions each default seam calls, and under Rehearsal those the rehearsal calls itself: the probes'
+# eligibility, never a seam, so always checked. Before phase 2 starts, a seam the caller doesn't replace must find all of
+# them, each with the parameters the rehearsal passes it, so a rehearsal never creates what it can't then probe, export
+# or clean up.
 $script:VLiteS8RehearsalNeeds = [ordered]@{ Validate = @('Test-VLiteS8Inputs'); Plan = @('New-VLiteS8Plan'); Go = @('Test-VLiteS8Go')
     PhaseTwo = @('Invoke-VLiteS8PhaseTwo'); C4 = @('Invoke-VLiteS8C4Collect', 'Test-VLiteS8C4', 'New-VLiteS8FoundationExpected')
     Probes = @('Invoke-VLiteS8SafetyProbes', 'New-VLiteS8SafetyProbeSeams'); ReadLedger = @('Read-VLiteS8Ledger')
-    ExportRequired = @('Test-VLiteS8EvidenceExportRequired'); Exporter = @('Export-VLiteS8Evidence'); Cleanup = @('Invoke-VLiteS8Cleanup') }
-$script:VLiteS8RehearsalPhaseTwoParameters = @('StepGate', 'AttestExclusiveResourceGroup', 'AllowNoProducerPolicy', 'Result', 'ActorProbe')
+    ExportRequired = @('Test-VLiteS8EvidenceExportRequired'); Exporter = @('Export-VLiteS8Evidence'); Cleanup = @('Invoke-VLiteS8Cleanup')
+    Rehearsal = @('New-VLiteS8ProbeEligibility', 'Revoke-VLiteS8ProbeEligibility') }
+# The parameters the rehearsal passes each of those functions: one without them is not the function it was built for.
+$script:VLiteS8RehearsalParameters = [ordered]@{
+    'Invoke-VLiteS8PhaseTwo' = @('StepGate', 'AttestExclusiveResourceGroup', 'AllowNoProducerPolicy', 'Result', 'ActorProbe')
+    'Invoke-VLiteS8SafetyProbes' = @('Plan', 'Ledger', 'Seams', 'Eligibility')
+    'New-VLiteS8SafetyProbeSeams' = @('Transport', 'Persist', 'TargetGate')
+    'New-VLiteS8ProbeEligibility' = @('Plan', 'StopMessage', 'C4') }
 
 function Assert-VLiteS8RehearsalWired([Collections.IDictionary]$Seams, [Collections.IDictionary]$Needs) {
     $missing = [Collections.Generic.List[string]]::new()
     foreach ($seam in @($Needs.Keys)) {
         if ($null -ne $Seams -and $Seams.Contains($seam)) { continue }
-        foreach ($name in @($Needs[$seam])) { if (-not (Test-Path -LiteralPath "Function:\$name")) { $missing.Add([string]$name) } }
-        if ([string]::Equals([string]$seam, 'PhaseTwo', [StringComparison]::Ordinal) -and (Test-Path -LiteralPath 'Function:\Invoke-VLiteS8PhaseTwo')) {
-            $parameters = (Get-Command -Name 'Invoke-VLiteS8PhaseTwo' -CommandType Function).Parameters
-            foreach ($parameter in $script:VLiteS8RehearsalPhaseTwoParameters) {
-                if (-not $parameters.ContainsKey($parameter)) { $missing.Add("Invoke-VLiteS8PhaseTwo -$parameter") }
+        foreach ($name in @($Needs[$seam])) {
+            if (-not (Test-Path -LiteralPath "Function:\$name")) { $missing.Add([string]$name); continue }
+            $wanted = $script:VLiteS8RehearsalParameters[[string]$name]
+            if ($null -eq $wanted) { continue }
+            $parameters = (Get-Command -Name $name -CommandType Function).Parameters
+            foreach ($parameter in @($wanted)) {
+                if (-not $parameters.ContainsKey($parameter)) { $missing.Add("$name -$parameter") }
             }
         }
     }
@@ -92,8 +105,9 @@ function Get-VLiteS8RehearsalSeams([Collections.IDictionary]$Seams) {
         PhaseTwo = { param([hashtable]$Arguments) Invoke-VLiteS8PhaseTwo @Arguments }
         C4 = ${function:Invoke-VLiteS8RehearsalC4}
         Probes = {
-            param($Plan, $Ledger, [scriptblock]$Transport, [scriptblock]$Persist)
-            Invoke-VLiteS8SafetyProbes -Plan $Plan -Ledger $Ledger -Seams (New-VLiteS8SafetyProbeSeams -Transport $Transport -Persist $Persist)
+            param($Plan, $Ledger, [scriptblock]$Transport, [scriptblock]$Persist, [scriptblock]$TargetGate, $Eligibility)
+            Invoke-VLiteS8SafetyProbes -Plan $Plan -Ledger $Ledger -Eligibility $Eligibility `
+                -Seams (New-VLiteS8SafetyProbeSeams -Transport $Transport -Persist $Persist -TargetGate $TargetGate)
         }
         ReadLedger = { param([string]$Path, $Plan) Read-VLiteS8Ledger $Path $Plan }
         ExportRequired = {
@@ -119,17 +133,31 @@ function Get-VLiteS8RehearsalSeams([Collections.IDictionary]$Seams) {
     return $chosen
 }
 
+function Assert-VLiteS8RunFolder([string]$InputRoot, $RunId, [string]$Refusal) {
+    # Ruling 11, at admission (pre-go lane 1, F4): the manifest's directory is the run's private folder, admitted as its
+    # creation admits it (Assert-VLiteS8EvidenceFolderAdmitted, s8-evidence-dir.ps1: a canonical local path, no link or
+    # .git on it or any ancestor, so outside every checkout, and the exact owner-only ACL), and named by the run ID.
+    # Rehearsal and Image both admit their folder here. Returns its full path.
+    if ($RunId -isnot [string] -or [string]::IsNullOrEmpty($InputRoot)) { throw $Refusal }
+    try { $full = Assert-VLiteS8EvidenceFolderAdmitted -Path $InputRoot } catch { throw $Refusal }
+    if (-not [string]::Equals([IO.Path]::GetFileName($full), $RunId, [StringComparison]::Ordinal)) { throw $Refusal }
+    return $full
+}
+
+function Assert-VLiteS8RunFile([string]$Folder, [string]$Path, [string]$Refusal) {
+    # Pre-go lane 1, F4: a path the operator names for a mode to write is a file directly in the admitted run folder, with
+    # an evidence name and no link (Assert-VLiteS8EvidenceFileAdmitted). Returns its full path, the one the mode then uses.
+    try {
+        if ([string]::IsNullOrWhiteSpace($Path)) { throw 'missing' }
+        return (Assert-VLiteS8EvidenceFileAdmitted -Folder $Folder -Path ([IO.Path]::GetFullPath($Path)))
+    } catch { throw $Refusal }
+}
+
 function Assert-VLiteS8RehearsalFolder([string]$InputRoot, $Inputs) {
     # Ruling 11: the manifest's directory is the run's private folder, owner-only and named by its run ID.
-    if ($Inputs -isnot [Collections.IDictionary] -or $Inputs['runId'] -isnot [string] -or
-        [string]::IsNullOrEmpty($InputRoot) -or -not (Test-VLiteS8EvidenceDirectory -Path $InputRoot)) {
-        throw $script:VLiteS8RehearsalFolderRefusal
-    }
-    $full = [IO.Path]::GetFullPath($InputRoot).TrimEnd([char[]]@('\', '/'))
-    if (-not [string]::Equals([IO.Path]::GetFileName($full), [string]$Inputs['runId'], [StringComparison]::Ordinal)) {
-        throw $script:VLiteS8RehearsalFolderRefusal
-    }
-    return $full
+    $runId = $null
+    if ($Inputs -is [Collections.IDictionary]) { $runId = $Inputs['runId'] }
+    return (Assert-VLiteS8RunFolder $InputRoot $runId $script:VLiteS8RehearsalFolderRefusal)
 }
 
 function Test-VLiteS8RehearsalApproval($Inputs) {
@@ -418,6 +446,9 @@ function Invoke-VLiteS8Rehearsal {
     }
     # Phase 2 refuses an existing ledger too; refusing here keeps cleanup off another run's ledger.
     if ([string]::IsNullOrEmpty($LedgerPath) -or (Test-Path -LiteralPath $LedgerPath)) { throw $script:VLiteS8RehearsalLedgerRefusal }
+    # Pre-go lane 1, F4: phase 2's ledger, the one path the operator names for the rehearsal to write, sits in the run
+    # folder too (section 7).
+    $LedgerPath = Assert-VLiteS8RunFile $folder $LedgerPath $script:VLiteS8RehearsalLedgerFolderRefusal
     $validation = & $seam['Validate'] $Inputs $InputRoot $LocalState
     if ($validation -isnot [Collections.IDictionary] -or $validation['Valid'] -isnot [bool]) { throw 's8_rehearsal_refused: validation' }
     if (-not $validation['Valid']) { throw (@($validation['Reasons']) -join '; ') }
@@ -500,17 +531,28 @@ function Invoke-VLiteS8Rehearsal {
         if ($runProbes) {
             $written = [Collections.Generic.List[object]]::new()
             $Record.probes = [ordered]@{ records = $written; stopped = $false }
+            $eligibility = $null
             try {
                 & $gate 'probes'
-                $null = & $seam['Probes'] $result['plan'] (& $seam['ReadLedger'] $LedgerPath $result['plan']) $Transport `
-                    (New-VLiteS8RehearsalProbePersist $folder $written)
+                $probeLedger = & $seam['ReadLedger'] $LedgerPath $result['plan']
+                # R2b finding 4: the probes' eligibility, issued here only, at the planned stop and for its exact message:
+                # the checkpoint's with C4's clean verdict, the foundation's with its CANDIDATE packet. It is this process's
+                # alone and single-use; the runner claims and spends it, and the finally withdraws one it didn't spend.
+                $verdict = $result['foundation']
+                if ([string]::Equals($stop.kind, 'checkpoint', [StringComparison]::Ordinal)) { $verdict = $c4 }
+                $eligibility = New-VLiteS8ProbeEligibility -Plan $result['plan'] -StopMessage $message -C4 $verdict
+                $Record.probes.eligibility = [string]$eligibility['stop']
+                # Lane 1, F6: the window's gate before each probe target too, as before each step of phase 2.
+                $targetGate = { param($Target) & $gate ('probe-target-' + [string]$Target['index']) }.GetNewClosure()
+                $null = & $seam['Probes'] $result['plan'] $probeLedger $Transport (New-VLiteS8RehearsalProbePersist $folder $written) `
+                    $targetGate $eligibility
                 $outcome.probes = 'done'
             } catch {
                 $Record.probes.stopped = $true
                 $Record.probes.message = $_.Exception.Message
                 $outcome.probes = 'stopped'
                 $outcome.reasons += $_.Exception.Message
-            }
+            } finally { Revoke-VLiteS8ProbeEligibility $eligibility }
         }
         # A stop that left no phase-2 ledger leaves only phase 1's ACR (section 6).
         if ([string]::IsNullOrEmpty($LedgerPath) -or -not [IO.File]::Exists($LedgerPath) -or $result['plan'] -isnot [Collections.IDictionary]) {

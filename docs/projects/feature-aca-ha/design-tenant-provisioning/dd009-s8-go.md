@@ -39,16 +39,18 @@ The result is an ordered dictionary with go, reviewed, modes, committedAt, and e
 Go is Head. The two time strings are UTC, in yyyy-MM-ddTHH:mm:ssZ form.
 
 An injected Git runner takes Repository and Arguments and returns ExitCode as an integer and Stdout as raw bytes.
-The default runner uses System.Diagnostics.Process, with -C Repository and -c core.autocrlf=false.
+The default runner uses System.Diagnostics.Process, with -C Repository and -c core.autocrlf=false, and starts git with
+no inherited GIT_* variable (Clear-VLiteS8GitEnvironment; see the Git environment section below).
 It drains stderr, checks exit status, and reads stdout through BaseStream so a JSON byte-order mark survives.
 Runner errors and invalid results are refusals for the rule being checked; they never yield an approval.
 The commands, in order, are:
 
-1. cat-file -e, to require the record at Head.
-2. cat-file blob, to read that record's raw bytes.
-3. rev-list --parents -n 1, to require Head and exactly the reviewed parent.
-4. diff --no-renames --name-status, from reviewed to Head, to require the single addition.
-5. show -s --format=%ct, at Head, to read the committer time.
+1. rev-parse --show-toplevel, to require that git reads Repository itself, not a checkout above it.
+2. cat-file -e, to require the record at Head.
+3. cat-file blob, to read that record's raw bytes.
+4. rev-list --parents -n 1, to require Head and exactly the reviewed parent.
+5. diff --no-renames --name-status, from reviewed to Head, to require the single addition.
+6. show -s --format=%ct, at Head, to read the committer time.
 
 ## Refusals in order
 
@@ -58,13 +60,15 @@ All text comparisons are ordinal and case-sensitive. A failure stops further Git
 1. mode: the requested mode is neither Image nor Rehearsal.
 2. head: Head is not exactly 40 lowercase hexadecimal characters.
 3. now: Now is not a UTC DateTime.
-4. absent: the record does not exist at Head, or Git cannot establish its existence.
-5. record: the raw bytes are not exactly the constructor's output for the record's own fields.
-6. mode-not-named: the canonical record does not name the requested mode.
-7. parents: Head does not have exactly one parent equal to reviewed.
-8. diff: the diff is not exactly one addition line for deploy/azure-container-apps/ha/s8-go.json.
-9. future: the committer time is more than 300 seconds ahead of Now, or cannot be read as a timestamp.
-10. expired: Now is at or beyond the committer time plus 72 hours.
+4. repository: git's top level from Repository is not Repository (Test-VLiteS8GitTopLevel), or git cannot report it
+   as one LF-terminated line.
+5. absent: the record does not exist at Head, or Git cannot establish its existence.
+6. record: the raw bytes are not exactly the constructor's output for the record's own fields.
+7. mode-not-named: the canonical record does not name the requested mode.
+8. parents: Head does not have exactly one parent equal to reviewed.
+9. diff: the diff is not exactly one addition line for deploy/azure-container-apps/ha/s8-go.json.
+10. future: the committer time is more than 300 seconds ahead of Now, or cannot be read as a timestamp.
+11. expired: Now is at or beyond the committer time plus 72 hours.
 
 The record check rejects a byte-order mark, CRLF, whitespace, extra or reordered keys, changed schema,
 uppercase hashes, Run, wrong-case modes, duplicate modes, unsorted modes, and invalid JSON or UTF-8.
@@ -78,7 +82,175 @@ Git's parent and diff output must have the expected single LF-terminated line.
 `-Mode Rehearsal` (`Invoke-VLiteS8Rehearsal`, in s8-rehearsal.ps1) for the Rehearsal go. Each passes candidateSha as
 Head and the UTC clock as Now. Each first checks the attestation and the rehearsal's wiring, then validates its inputs,
 and that validation refuses a dirty checkout or a HEAD other than candidateSha. The go comes before any Azure call, and
-its refusal is the mode's refusal, with azureCalls=0. Run never asks: it keeps the live refusal until the campaign's go.
+its refusal is the mode's refusal, with azureCalls=0. Each also admits the run's private folder and the paths it writes
+there before any Azure call: the rehearsal before its validation, Image after its go (lane 1, F4;
+[`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)). Run never asks: it keeps the live refusal until the
+campaign's go.
+
+## Git environment and checkout binding (L1-F2)
+
+Pre-go lane 1, finding 2 (report `58f8d5a7`): an inherited GIT_DIR and GIT_WORK_TREE made the harness read another
+clean checkout, with nothing mocked. `Get-VLiteS8LocalState` reported that checkout's HEAD and `dirty=false`, and
+`Test-VLiteS8Go` accepted that checkout's go. Two rules close it. The first applies to every git process the harness
+starts (the table below). The second applies to this module's runner and to `Invoke-VLiteS8Git` in
+qualify-disposable-writer.ps1 (QDW), which every read of the harness's own checkout uses: its local state, source
+blobs, the producer policy and ancestry.
+
+**No inherited GIT_* variable.** `Clear-VLiteS8GitEnvironment` (this module) removes every variable whose name
+starts with GIT_, in any letter case, from a `ProcessStartInfo` before git starts. Both runners call it, and add no
+variable of their own. Git honours each GIT_* variable as an override, so none passes:
+- git's own list of repository-local variables (`git rev-parse --local-env-vars`; for git 2.56: GIT_DIR,
+  GIT_WORK_TREE, GIT_IMPLICIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES,
+  GIT_COMMON_DIR, GIT_GRAFT_FILE, GIT_SHALLOW_FILE, GIT_NO_REPLACE_OBJECTS, GIT_REPLACE_REF_BASE, GIT_PREFIX, GIT_CONFIG,
+  GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT);
+- the rest of the coordinator's list: GIT_NAMESPACE, GIT_CEILING_DIRECTORIES, GIT_EXEC_PATH, and every GIT_CONFIG*
+  name (GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>);
+- any name a later git adds, since this is a prefix, not a list.
+
+Letter case is ignored because Windows variable names are case-insensitive and Git for Windows reads them so: an
+inherited git_dir is GIT_DIR there. This is not hypothetical: the shells these suites ran from inherited
+GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>, GIT_CONFIG_VALUE_<n>, GIT_CONFIG_PARAMETERS and GIT_EXEC_PATH from their launcher.
+
+**Every git the harness starts** (coordinator, batch 72). The harness's modules are QDW and the closure it
+dot-sources, which W1a pins. They start git in five places, and each starts it with no GIT_* variable, by the same
+predicate:
+
+| Site | What it reads | How the variables are removed |
+| --- | --- | --- |
+| `Invoke-VLiteS8Git` (QDW) | the harness checkout: local state, source blobs, the producer policy, ancestry | `Clear-VLiteS8GitEnvironment` on its `ProcessStartInfo` |
+| `Invoke-VLiteS8GoGit` (this module) | the go gate's reads | the same |
+| `Read-VLiteS8CapacityGit` (s8-capacity.ps1, S2's) | Run's W1b listing check: the commit, then W1b's blob | the same. s8-capacity.ps1 dot-sources this module when the helper is not loaded yet, as in its own suite |
+| `$script:VLiteS8BuildRunner` (s8-build.ps1) | E1: `worktree add`, `remove` and `prune`, and the candidate worktree's `rev-parse` and `status` | every step's, not only git's, since a tool a step runs (cargo, az) may start git itself. The runner adds every inherited GIT_* name to the step's `Unset`, and saves and restores them as it does `Unset`'s. A name is saved once, compared as the platform compares names |
+| `New-VLiteS8S7GitResolver` (s8-s7-provenance.ps1) | the workflow file's blob at the head commit | inline: its closure sees no script function. It clears every GIT_* variable around its two reads, and restores them |
+
+These are not spawns: s8-plan-commands.ps1's `New-VLiteS8LocalCommand ... 'git'` entries are plan records of the
+build runner's steps. Outside the harness: measure.ps1's three `& git` reads belong to the MEAS-* measurement tool,
+which no S8 module dot-sources and W1a does not pin.
+
+**The checkout read is the one named.** `Test-VLiteS8GitTopLevel` compares git's `rev-parse --show-toplevel` with the
+named directory. Both go through GetFullPath, which gives one spelling of separators and 8.3 names, and letter case is
+ignored on Windows, where git prints the on-disk case.
+- `Test-VLiteS8Go` asks it first, through its runner, and refuses `repository`.
+- `Get-VLiteS8LocalState` asks it for `$script:VLiteS8Repo`, before HEAD and status. Otherwise it throws "git's
+  checkout <top> is not the harness checkout <repo>". Input validation reads the local state before any other read of
+  the checkout, so it refuses with that reason (Test-VLiteS8Inputs, Test-VLiteS8ImageInputs).
+
+So these refuse:
+- a harness directory below another checkout;
+- an empty Repository: git's `-C ""` is the caller's directory;
+- a checkout named through a junction, symbolic link or subst drive, since git prints a link's real path. Run the
+  harness from the checkout's real path.
+
+The two rules overlap only in part. Without the strip, the binding still refuses GIT_WORK_TREE's redirect, since git's
+top level moves. It does not refuse GIT_DIR alone or a borrowed object store (G17 and G19 below).
+
+**Residual trust.**
+- Only GIT_* variables are removed. PATH chooses the git binary, and HOME and the installation choose git's global
+  and system configuration. Those are the operator's own, as before, and ordinary configuration still applies (for
+  example core.autocrlf to `status`).
+- CR-L1-1 (s8-build.ps1's git steps passed GIT_* variables on) is fixed: the build runner is in the table above.
+
+**Tests.** s8-go.test.ps1's L1-F2 section records every case before one assertion, so a run against the pre-change
+module lists each failure. It builds the reviewer's fixture, a second clean repository whose HEAD is a valid go of its
+own, and saves and clears every inherited GIT_* variable around its cases. It checks:
+- six redirects: GIT_DIR with GIT_WORK_TREE, GIT_DIR, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES,
+  GIT_COMMON_DIR, and git_dir in lower case (Windows). The gate must refuse `absent`, since the foreign go is not in
+  Repository.
+- each variable alone: the 19 the coordinator listed, git's own list, git_dir and Git_Config_Parameters, 25 names. Each
+  carries a unique marker in its value. A `!env` alias run through the runner must exit 0, show an ordinary inherited
+  variable, and not show the marker. GIT_PREFIX passes this before and after the change, because git sets it itself
+  for an alias, so the unit case covers it.
+- the binding:
+  - a subdirectory of the checkout, an empty Repository, a directory outside every checkout and a junction to the
+    checkout refuse `repository`;
+  - the checkout spelled with forward slashes, a trailing separator, or in upper case passes;
+  - a top level that is not one LF-terminated line refuses `repository`.
+- the unit case: `Clear-VLiteS8GitEnvironment` removes every name above, GIT_PREFIX included, and GIT_* names in any
+  case from a `ProcessStartInfo`, and keeps GITX and MY_GIT_DIR. `Test-VLiteS8GitTopLevel` gives its basic answers.
+
+QDW's `Test-GitEnvironmentBehaviour`, in qualify-disposable-writer.test.ps1, checks the same through `Invoke-VLiteS8Git`
+and `Get-VLiteS8LocalState`:
+- three redirects of the local state (GIT_DIR with GIT_WORK_TREE, GIT_DIR, and git_dir);
+- an alternate object store lending a foreign commit;
+- the 24 observable variables;
+- the binding. A subdirectory and a junction refuse. The foreign checkout named as the harness's own, a trailing
+  separator, and upper case pass.
+
+It checks the build runner too, as E1 calls it:
+- the 24 observable variables, each with its marker: none may reach a git step's `!env` alias, and each must be
+  restored after the step;
+- GIT_DIR naming the foreign repository must not change a git step's `rev-parse HEAD`;
+- GIT_DIR must not reach a step that is not git's (the shell, printing it).
+
+It runs in the full suite, and alone with `-GitEnvOnly`: 114 checks on both shells (64 before the build runner's
+cases).
+
+The other two sites have cases of their own. Each saves and clears every inherited GIT_* variable, and records every
+case before one assertion:
+- s8-capacity.test.ps1, "L1-F2: the listing reads the checkout it is given, whatever GIT_* variable is inherited". A
+  scratch checkout lacks the candidate commit. A foreign repository has that commit, with an approved W1b that lists
+  the record. Under GIT_DIR, GIT_DIR with GIT_WORK_TREE, GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES and
+  git_dir (Windows), each naming the foreign repository or its objects, the listing must refuse "W1b is not a document
+  at candidateSha", as it does with none.
+- s8-s7-provenance.test.ps1, after the resolver's cases. A foreign repository has its own workflow file. Under the
+  same five, the resolver must resolve this checkout's commit to its blob and refuse the foreign commit.
+
+**Red.** Each was run against the pre-change modules at `7df29955`, on pwsh 7.6.10 and Windows PowerShell 5.1.
+- The go suite, with `-ModulePath` naming the pre-change s8-go.ps1: 38 cases fail on both shells.
+  - All six redirects accept the foreign go.
+  - 24 variables reach git, all but GIT_PREFIX.
+  - The subdirectory and the junction are read as the repository.
+  - An empty path and a directory outside every checkout refuse `absent`, not `repository`.
+  - The three malformed top levels pass.
+  - The helpers do not exist.
+- QDW, with `-GitEnvOnly` in a clone at `7df29955` that holds only the new suite: 30 cases fail on both shells.
+  - The three redirects give the foreign HEAD.
+  - The alternate store lends the foreign commit.
+  - 24 variables reach git.
+  - The subdirectory and the junction give the checkout's state.
+
+The other three sites' cases were run against their pre-change modules at `5031f284` (this branch with S2's
+`bf24e7e9` merged), on both shells:
+- the capacity suite: its L1-F2 check fails, since all five redirects admit the foreign listing (657 checks,
+  1 failed);
+- the s7 suite: nine failures across the five cases. Under GIT_DIR, GIT_DIR with GIT_WORK_TREE, GIT_OBJECT_DIRECTORY
+  and git_dir, this checkout's commit gives "not a blob" and the foreign commit resolves. Under
+  GIT_ALTERNATE_OBJECT_DIRECTORIES, the foreign commit resolves;
+- QDW `-GitEnvOnly`: 25 failures, and none in the earlier cases. The 24 variables reach the build runner's git, and
+  GIT_DIR gives its `rev-parse HEAD` the foreign HEAD. The non-git step's case came after this run; Q04, which is
+  the runner without its scrub, shows it red.
+
+**s8-ordinal.** S2's s8-capacity.ps1 at `bf24e7e9` failed the ordinal guard (R1): it had three `-ccontains` tests of
+W1b's key names. They are now `[Array]::IndexOf([string[]]@(...Keys), '<name>') -ge 0`, the same ordinal test. S2's
+spelling cases (`Status`, `Capacity` and `Approved_Records`) pin it, and O1 below shows it.
+
+**Mutants.** G17 to G24 are in s8-go.test.ps1's table, and run with `-Mutants`. Q01 to Q04 are in
+qualify-disposable-writer.test.ps1, and run with `-GitEnvMutants`: each runs `-GitEnvOnly` in a fresh process, in a
+scratch clone that holds this checkout's scripts, with Q00 as a comment-only control. All are killed on both shells,
+and Q00 survives (`-GitEnvMutants`: 119 checks passed). The cases that kill each are pwsh's. The 5.1 campaign kills the
+same mutants, by the same cases.
+- `gitEnvironment` is in s8-s7-provenance.test.ps1's table, and runs with `-Mutation gitEnvironment`. Its `control`
+  survives, and `blobType`, whose anchor the scrub moved into a `try`, is still killed by its own case.
+- C01 and O1 change s8-capacity.ps1 in place. A driver saves the file's bytes, runs the suite in a fresh shell, then
+  restores the bytes and checks their SHA-256.
+
+| Id | Patch | Killed by |
+| --- | --- | --- |
+| G17 | The go's runner does not clear the environment | all six redirects (GIT_DIR with GIT_WORK_TREE refuses `repository`, not `absent`) and the 24 observable variables |
+| G18 | Names match with their case | git_dir's redirect, and git_dir and Git_Config_Parameters |
+| G19 | Only GIT_DIR* names are removed | four redirects, 22 variables and the unit case |
+| G20 | No top-level comparison, only its line format | a subdirectory, an empty path and a junction |
+| G21 | The comparison keeps letter case | the checkout spelled in upper case |
+| G22 | Repository is compared as given | the checkout spelled with forward slashes |
+| G23 | Repository keeps its trailing separator | the checkout spelled with a trailing separator |
+| G24 | Any top-level output is taken as one line | the top level printed without its LF |
+| Q01 | QDW's runner does not clear the environment | 28 cases: the three local-state redirects (GIT_DIR with GIT_WORK_TREE throws at the binding; GIT_DIR and git_dir give the foreign HEAD), the alternate store, and the 24 observable variables |
+| Q02 | `Get-VLiteS8LocalState` does not bind the top level | a subdirectory and a junction |
+| Q03 | It binds the top level to itself | a subdirectory and a junction |
+| Q04 | The build runner keeps every inherited GIT_* variable | 26 cases: the 24 observable variables reach a git step, GIT_DIR redirects its `rev-parse HEAD`, and GIT_DIR reaches a step that is not git's |
+| gitEnvironment | The s7 resolver keeps every inherited GIT_* variable | the resolver's L1-F2 cases: all nine failures |
+| C01 | `Read-VLiteS8CapacityGit` does not clear the environment | the listing's L1-F2 check: all five redirects (657 checks, 1 failed) |
+| O1 | W1b's `status` key is found without its case (`-contains`) | S2's "the draft refuses, by G's criterion (status is not exactly approved)" |
 
 ## Executed checks
 
@@ -89,19 +261,20 @@ and removes its repositories, indexes, object files, and mutant copies after exe
 It does not change the source checkout's branch or commits.
 
 Results on 2026-12-05, after the ordinal guard's fixes (the comparisons are now `[string]::Equals` with
-`Ordinal` and integer casts; the behaviour and the anchors' meanings are unchanged):
+`Ordinal` and integer casts; the behaviour and the anchors' meanings are unchanged), and then with L1-F2 (above):
 
 | Shell | Base suite | Mutants | Comment-only control | Always-pass stub |
 | --- | --- | --- | --- | --- |
-| PowerShell 7.6.10 | 96 checks passed | G01-G16 killed | G00 survived, 96 checks passed | Failed the suite |
-| Windows PowerShell 5.1 | 96 checks passed | G01-G16 killed | G00 survived, 96 checks passed | Failed the suite |
+| PowerShell 7.6.10 | 144 checks passed | G01-G24 killed | G00 survived, 144 checks passed | Failed the suite |
+| Windows PowerShell 5.1 | 144 checks passed | G01-G24 killed | G00 survived, 144 checks passed | Failed the suite |
 
-Run the file normally for the base suite. Add -Mutants for the sixteen in-file find-and-replace mutants.
+Before L1-F2, the base suite was 96 checks and the mutants G01-G16.
+Run the file normally for the base suite. Add -Mutants for the twenty-four in-file find-and-replace mutants.
 Add -RedFirst to run the always-pass stub first. Both switches can be combined.
 Each changed module is copied to disk and parsed before its suite runs in a fresh process of the same shell.
 A mutant must fail a suite assertion; a broken anchor, syntax error, or setup failure is not counted as a kill.
 G00 changes only a comment and must pass. The red-first stub always approves and fails the first mode refusal.
-Successful base execution prints s8-go: 96 checks passed. Failures exit nonzero.
+Successful base execution prints s8-go: 144 checks passed. Failures exit nonzero.
 
 The suite covers both modes, both single-mode records, every refusal, raw CRLF and byte-order-mark records,
 Run, unsorted and duplicate modes, uppercase hashes, root and merge go commits, and another changed file.
@@ -109,7 +282,8 @@ It covers a record modified instead of added, exactly 72 hours versus one second
 301 seconds versus 300 seconds of clock skew, subsecond precision, and committer rather than author time.
 It also checks rule precedence, exact result order, exact Git arguments, runner failures, and malformed Git output.
 The mutants weaken the mode, head, clock, existence, canonical-byte, named-mode, parent, and diff checks;
-change the time boundaries, window, skew, schema, sorting, and uniqueness; or strip the raw stdout byte-order mark.
+change the time boundaries, window, skew, schema, sorting, and uniqueness; strip the raw stdout byte-order mark;
+or weaken the git environment's strip and the repository binding (G17-G24).
 
 ## Residual trust
 
@@ -117,4 +291,7 @@ The harness cannot verify that review occurred or that the reviewer was authoriz
 The reviewed field establishes ancestry only; it is not proof of review.
 The coordinator is responsible for review and for pushing the go commit.
 The caller is responsible for the clean candidate checkout and a trustworthy UTC clock and Git runner.
+The default runner removes inherited GIT_* variables, as does every other git the harness starts, and the gate binds
+Repository to git's top level (L1-F2). PATH, which chooses git, and git's global and system configuration remain the
+operator's.
 Nothing in this module grants Run, authenticates a coordinator, or replaces the other S8 safety gates.

@@ -251,3 +251,86 @@ earlier assertions, and the comment-only control survives with 284 checks. On pw
 `-WritePolicy`; only their two blob IDs changed. It is 5514 bytes, SHA-256
 `dddc0ccd83556e7e940475e17a25a3c02c634ae5dcf731deadea3a29afd0f19e`, and passes 151 checks on both shells.
 W1b is unchanged.
+
+## Phase 2, G1: names as PowerShell resolves them (2026-12-05)
+
+The pool's review of the merged phase 1 (report 927ac22a, finding G1) found that the guard knew PowerShell's names
+only in their canonical spelling: `.startswith('x')`, `.tolower()`, `sort-object` and `[STRING]::Compare('a', 'b')`
+parsed and produced no violation, on both shells. PowerShell resolves a name without case, and a command or parameter
+also by alias, module qualification or prefix, so the guard now reads each name the way PowerShell resolves it. Only
+`s8-ordinal.test.ps1` changes: no scanned module spelled a refused name another way.
+
+- **Comparer.** Variable, type, member, command and parameter names match with `OrdinalIgnoreCase`
+  (`Test-SyntaxName`), the comparer PowerShell resolves them with, rather than a lower-cased key. Measured on both
+  shells: it folds neither U+017F, the Kelvin sign U+212A nor U+0130 onto ASCII, and `Get-Command` finds no
+  `sort-object` spelled with U+017F; `ToLowerInvariant` folds the Kelvin sign onto `k` on pwsh, which PowerShell's own
+  resolution does not.
+- **Commands** (`Get-SyntaxCommand`). A command resolves through its built-in aliases, the same on both shells
+  (`Get-Alias -Definition`): `sort`, `group`, `compare` and `diff`, `gu`, `select`, `sls`, `where` and `?`. A
+  module-qualified name (`Microsoft.PowerShell.Utility\Sort-Object`) resolves by its last segment, and
+  `& 'sort-object'` by its name.
+- **Parameters** (`Test-SyntaxParameter`). A parameter binds by any prefix of its name or alias: `select -u` is
+  `-Unique`, and Where-Object's comparison parameters are its 28 names and their `I` aliases (`-IEQ`, `-IIn`, ...),
+  each by prefix (`-mat`, `-NotCont`, `-ie`). The exact `-Not`, a prefix of four of them, is not one: pwsh 7 binds it
+  to its own switch, and Windows PowerShell finds it ambiguous.
+- **Select-String.** `-SimpleMatch` compares by culture even with `-CaseSensitive`: on pwsh,
+  `'a' + [char]0x200B + 'b'` matched `ab`, and on both shells `[char]0xFEFF + 'x'` matched `x`. It now refuses, by any
+  prefix. Only a bare `-CaseSensitive` exempts the regex form, spelled at least `ca` (`-c` is ambiguous with
+  `-Context` and `-Culture`); `-CaseSensitive:$false` does not.
+- **Operands and arguments.** `$NULL`, `$True`, `$LastExitCode`, `.count`, `.LENGTH` and `.GET_COUNT()` are the same
+  non-text operands as their canonical spellings, and `[stringcomparison]::ordinal` and `[CHAR]'x'` the same ordinal
+  and char arguments, so those spellings no longer refuse.
+- **Discovery** (`Test-ScannedModule`). Module file names match without case (`S8-X.PS1`,
+  `Qualify-Disposable-Writer.ps1`), as Windows resolves them. The twenty scanned modules are the same.
+
+Red first: the guard's recognition at `41d89c72` with the final fixtures (`Test-ScannedModule` holding the old
+discovery condition), its `Assert` made non-fatal in a scratch copy so that every failing line shows. The output was
+identical on pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711: 50 red lines.
+- 32 spellings that must refuse did not, for example `spelling must refuse R4 once: $x.startswith('x') (got 0: )`,
+  `& 'sort-object' -InputObject $x`, `Select-String x $path -CaseSensitive -SimpleMatch` and
+  `$x | ? Name -Match 'x'`.
+- 15 that must be clean refused, for example `spelling must be clean: $x -eq $NULL (got 1: R2)`,
+  `$x.IndexOf([CHAR]'x') (got 1: R4)` and `Select-String x $path -casesens (got 1: R5)`.
+- 3 module names went unscanned: `Qualify-Disposable-Writer.ps1`, `S8-X.PS1` and `s8-x.Ps1`.
+- The guard itself stopped at the first: `spelling must refuse R4 once: $x.startswith('x') (got 0: )`, exit 1 on each
+  shell.
+- The other fixtures passed on the old recognition, so they are no failing-first evidence: `select-object -UNIQUE`
+  and `select-string`, which it already took without case; the `-ieq`, `-IIn` and `-CLike` its pattern already took;
+  `-c`; an `OrdinalIgnoreCase` comparison and a `[string]` argument; and the clean `CompareOrdinal`,
+  `select -First 1`, scriptblock `where`, `sls ... -CaseSensitive`, `-Not`, `& $command` and
+  `$x.indexof([char]'x')`.
+
+Green on both shells: `s8-ordinal: 204 checks passed` (67 before), with every scanned module at zero violations. The
+guard's file is not in W1a's closure, and W1a passes unchanged (271 checks).
+
+Mutants: 43 and a comment-only control, each run as the guard in a scratch copy of `ha/`, on both shells. All 43 were
+killed, each by the same fixture on both shells, and the control survived with 204 checks.
+
+| Mutant | Change | Killing fixture |
+|---|---|---|
+| M01, M32 | names compared with case; the search methods compared with case | refuse `$x.startswith('x')` |
+| M02, M03, M04 | a parameter prefix compared with case, only whole, or the wrong way round | refuse `$x \| Select-Object -u` |
+| M05, M41, M42 | no `sort`; an alias returned as spelled; only canonical names matched | refuse `$x \| sort Name` |
+| M06, M07, M08, M09, M10 | no `group`, `compare`, `diff`, `gu` or `select` | refuse `$x \| group Name`, `COMPARE $a $b`, `diff $a $b`, `$x \| gu`, `$x \| select -Unique` |
+| M11, M43 | no `sls`; the `-CaseSensitive` count inverted | refuse `sls x $path` |
+| M12, M19, M40 | no `where`; no `EQ`; no Where-Object clause | refuse `$x \| where Name -eq 'x'` |
+| M13, M20 | no `?`; no `Match` | refuse `$x \| ? Name -Match 'x'` |
+| M14 | a module-qualified name kept whole | refuse `Microsoft.PowerShell.Utility\Sort-Object -InputObject $x` |
+| M15 | a command with no name (`& $command`) left null | clean `& $command -InputObject $x`: `You cannot call a method on a null-valued expression.` |
+| M16 | the exact `-Not` read as a comparison | clean `$x \| Where-Object -Not Name` |
+| M17, M18, M21, M22 | no `I` spellings; no `C` spellings; no `NotContains`; no `In` | refuse `-ieq`, `-CLike`, `-NotCont`, `-IIn` |
+| M23, M24, M25 | `-SimpleMatch` taken; `-CaseSensitive:$false` exempts; `-c` exempts | refuse each |
+| M26 | `-CA` no longer exempts | clean `Select-String x $path -CA` |
+| M27 | module names compared with case | `Qualify-Disposable-Writer.ps1` must be scanned |
+| M28, M29 | variable names, then member names, compared with case | clean `$x -eq $NULL`, `$keys.count -eq $n` |
+| M30, M33 | `[string]`, then `Compare`, compared with case | refuse `[STRING]::Compare($a, $b)`, `[system.string]::COMPARE($a, $b)` |
+| M31, M38 | `ToLower` and `ToUpper` compared with case, on entry and in the verdict | refuse `$x.tolower()`, `$x.toupper([StringComparison]::Ordinal)` |
+| M34, M35 | `StringComparison`, then `Ordinal`, compared with case | clean `$x.StartsWith('x', [stringcomparison]::ordinal)` |
+| M36, M37 | the char-search methods, then `[char]`, compared with case | clean `$x.indexof([char]'x')`, `$x.IndexOf([CHAR]'x')` |
+| M39 | `Select-Object` refused without `-Unique` | clean `$x \| select -First 1` |
+
+Residuals. The guard reads names; it does not follow indirection: a splatted parameter (`Select-Object @parameters`),
+a dynamic member (`$x.$name()`), a command held in a variable (`& $command`), `Invoke-Expression`,
+`[scriptblock]::Create` and an alias a script defines itself. As before, `[string]::Equals` with a culture
+`StringComparison` and the static `[char]::ToLower` pass, and an enum argument given as text (`'Ordinal'`) refuses.
+The guard stays syntactic prevention, not semantic assurance.

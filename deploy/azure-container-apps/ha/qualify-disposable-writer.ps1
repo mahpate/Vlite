@@ -252,6 +252,8 @@ function Invoke-VLiteS8Git([string[]]$Arguments, [switch]$Bytes) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    # L1-F2: no inherited GIT_* variable routes this git to another repository or injects configuration (s8-go.ps1).
+    Clear-VLiteS8GitEnvironment $info
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $info
     $buffer = [IO.MemoryStream]::new()
@@ -289,6 +291,10 @@ function Read-VLiteS8ProducerPolicy($Approval) {
 }
 
 function Get-VLiteS8LocalState {
+    # L1-F2: the checkout whose HEAD and status these are is the harness's own: git's top level from its directory is
+    # $script:VLiteS8Repo (Test-VLiteS8GitTopLevel, s8-go.ps1), not a checkout above it.
+    $top = Invoke-VLiteS8Git @('rev-parse', '--show-toplevel')
+    if (-not (Test-VLiteS8GitTopLevel $top $script:VLiteS8Repo)) { throw "git's checkout $top is not the harness checkout $script:VLiteS8Repo" }
     @{ head = (Invoke-VLiteS8Git @('rev-parse', '--verify', 'HEAD'))
         dirty = [bool](Invoke-VLiteS8Git @('status', '--porcelain', '--untracked-files=all')) }
 }
@@ -2977,15 +2983,19 @@ function New-VLiteS8ImageLiveTransport($Plan, [string]$GoMode, [switch]$ReadDele
 
 # Rehearsal ruling 1: Image runs only under the go commit for Image at the candidate commit (s8-go.ps1).
 $script:VLiteS8ImageGo = { param([string]$Head, $Now) Test-VLiteS8Go -Repository $script:VLiteS8Repo -Head $Head -Mode 'Image' -Now $Now }
+# Pre-go lane 1, F4 (ruling 11): phase 1 writes only into the run's private folder.
+$script:VLiteS8ImageFolderRefusal = 's8_image_refused: the manifest''s directory is not the run''s private folder (owner-only, outside every checkout and named by the run ID, ruling 11)'
+$script:VLiteS8ImageOutputRefusal = 's8_image_refused: the {0} is not a file directly in the run''s private folder (ruling 11)'
 
 function Invoke-VLiteS8ImageMode {
     # -Mode Image (rehearsal rulings 1 and 6): phase 1 with -AttestExclusiveResourceGroup, then the rehearsal's wiring, the
     # inputs' validation and the go, all before any Azure call. azureCalls counts the ARM transport's requests; the image
     # build's az commands run through phase 1's runner. PhaseOptions passes Repository, BuildRoot, Runner and Remove to
-    # phase 1, and RehearsalSeams stands in for the rehearsal's parts, for the suites.
-    param($Inputs, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath, [string]$BaselinePath,
-        [string]$ReceiptPath, [string]$HelpPath, [switch]$AttestExclusiveResourceGroup, [scriptblock]$Go = $script:VLiteS8ImageGo,
-        [scriptblock]$Clock = { [DateTime]::UtcNow }, [Collections.IDictionary]$PhaseOptions = @{},
+    # phase 1, and RehearsalSeams stands in for the rehearsal's parts, for the suites. InputRoot is the manifest's
+    # directory, which must be the run's private folder, holding every path phase 1 writes (pre-go lane 1, F4).
+    param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath,
+        [string]$BaselinePath, [string]$ReceiptPath, [string]$HelpPath, [switch]$AttestExclusiveResourceGroup,
+        [scriptblock]$Go = $script:VLiteS8ImageGo, [scriptblock]$Clock = { [DateTime]::UtcNow }, [Collections.IDictionary]$PhaseOptions = @{},
         [Collections.IDictionary]$RehearsalSeams = @{})
     $counter = @{ calls = 0 }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @()
@@ -2999,6 +3009,13 @@ function Invoke-VLiteS8ImageMode {
         $validation = Test-VLiteS8ImageInputs $Inputs $LocalState
         if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
         $result.go = & $Go ([string]$Inputs.candidateSha) (& $Clock)
+        # Pre-go lane 1, F4: the run's private folder, admitted as the rehearsal admits its own (Assert-VLiteS8RunFolder,
+        # s8-rehearsal.ps1), and each path phase 1 writes a file directly in it: still before any build, file or Azure call.
+        $folder = Assert-VLiteS8RunFolder $InputRoot ([string]$Inputs.runId) $script:VLiteS8ImageFolderRefusal
+        $LedgerPath = Assert-VLiteS8RunFile $folder $LedgerPath ($script:VLiteS8ImageOutputRefusal -f 'ledger')
+        $BaselinePath = Assert-VLiteS8RunFile $folder $BaselinePath ($script:VLiteS8ImageOutputRefusal -f 'baseline')
+        $ReceiptPath = Assert-VLiteS8RunFile $folder $ReceiptPath ($script:VLiteS8ImageOutputRefusal -f 'receipt')
+        $HelpPath = Assert-VLiteS8RunFile $folder $HelpPath ($script:VLiteS8ImageOutputRefusal -f 'help')
         $inner = $Transport
         $counted = { param([Collections.IDictionary]$Request) $counter.calls++; & $inner $Request }.GetNewClosure()
         $phase = Invoke-VLiteS8ImagePhase -Inputs $Inputs -LocalState $LocalState -Transport $counted -LedgerPath $LedgerPath `
@@ -3081,7 +3098,7 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     }
     if ($Mode -ceq 'Tool') { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot $ConfigProbe) }
     if ($Mode -ceq 'Image') {
-        return (Invoke-VLiteS8ImageMode -Inputs $Inputs -LocalState $LocalState -Transport $Transport -LedgerPath $LedgerPath `
+        return (Invoke-VLiteS8ImageMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Transport $Transport -LedgerPath $LedgerPath `
             -BaselinePath $BaselinePath -ReceiptPath $ReceiptPath -HelpPath $HelpPath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup `
             -RehearsalSeams $RehearsalSeams @ImageOptions)
     }

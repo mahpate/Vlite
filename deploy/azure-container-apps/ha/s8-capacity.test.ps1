@@ -945,8 +945,20 @@ foreach ($root in @('', '/data', '/data/', '/data/.', '/data/..', '/data/a/b', '
 # The W1b listing (coordinator ruling, 2026-12-05): Run starts only with a capacity record that the acceptor policy
 # (W1b) at candidateSha approves. Each case commits W1b variants to a scratch repository and names a commit.
 $script:ListedPath = 'src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json'
-$script:ListedDraft = [IO.File]::ReadAllText((Join-Path $CheckoutRoot ($script:ListedPath -replace '/', '\')))
+# The checkout's own committed W1b, draft or approved: the cases rewrite its status and records, whatever they are, so
+# they hold before and after the approval lands.
+$script:ListedCommitted = [IO.File]::ReadAllText((Join-Path $CheckoutRoot ($script:ListedPath -replace '/', '\')))
 $script:ListedRecord = Hash ($script:Utf8.GetBytes('the approved capacity record'))
+function Set-ListedField([string]$Text, [string]$Pattern, [string]$Replacement) {
+    # Replaces the one match, so no case reads the committed bytes unchanged by accident (a rewrite of the committed
+    # status that matched nothing once left an approved W1b where a case meant a draft).
+    $found = [regex]::Matches($Text, $Pattern).Count
+    if ($found -ne 1) { throw "listing fixture: $Pattern matched $found times" }
+    return [regex]::Replace($Text, $Pattern, $Replacement)
+}
+# The checkout's W1b as the draft: status draft and P1's placeholder record.
+$script:ListedDraft = Set-ListedField (Set-ListedField $script:ListedCommitted '"status":"(?:draft|approved)"' '"status":"draft"') `
+    '"approved_records":\[[^\]]*\]' ('"approved_records":["' + ('0' * 64) + '"]')
 $script:ListedRefusals = @{
     Sha = 's8_capacity_refused: listing: candidateSha'
     Absent = 's8_capacity_refused: listing: W1b is not a document at candidateSha'
@@ -957,9 +969,14 @@ $script:ListedRefusals = @{
 }
 function Listed-Policy([string]$Status = 'approved', [string[]]$Records = @($script:ListedRecord)) {
     # The checkout's own W1b with its status and its capacity records replaced, so every case reads the real shape.
-    $text = $script:ListedDraft.Replace('"status":"draft"', ('"status":"' + $Status + '"'))
+    $text = Set-ListedField $script:ListedCommitted '"status":"(?:draft|approved)"' ('"status":"' + $Status + '"')
     $list = @($Records | ForEach-Object { '"' + $_ + '"' }) -join ','
-    return [regex]::Replace($text, '"approved_records":\[[^\]]*\]', ('"approved_records":[' + $list + ']'))
+    return (Set-ListedField $text '"approved_records":\[[^\]]*\]' ('"approved_records":[' + $list + ']'))
+}
+function Get-ListedCommittedRecords {
+    # The records the committed W1b lists.
+    $list = [regex]::Match($script:ListedCommitted, '"approved_records":\[([^\]]*)\]').Groups[1].Value
+    return [string[]]@($list.Split(',') | ForEach-Object { $_.Trim('"') } | Where-Object { $_ })
 }
 function Invoke-ListedGit([string]$Root, [string[]]$Arguments) {
     # Native stderr must not stop the suite on Windows PowerShell 5.1.
@@ -1004,8 +1021,17 @@ Check 'listing: an approved W1b at candidateSha that lists the record once admit
 Check 'listing: the draft refuses, by G''s criterion (status is not exactly "approved")' {
     $root = New-ListedRepository 'draft'
     RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'draft')) } $script:ListedRefusals.Draft
-    # The checkout's own committed W1b: the draft with its placeholder record.
+    # The draft with its placeholder record.
     RefusesWith { Test-Listed $root (Commit-Listed $root $script:ListedDraft) ('0' * 64) } $script:ListedRefusals.Draft
+    # The checkout's own committed W1b, by its status: a draft refuses; an approved one admits exactly what it lists.
+    $committed = Commit-Listed $root $script:ListedCommitted
+    if ($script:ListedCommitted.Contains('"status":"draft"')) {
+        RefusesWith { Test-Listed $root $committed ('0' * 64) } $script:ListedRefusals.Draft
+    } else {
+        Equal $script:ListedCommitted.Contains('"status":"approved"') $true
+        foreach ($record in (Get-ListedCommittedRecords)) { Equal @(Test-Listed $root $committed $record).Count 0 }
+        RefusesWith { Test-Listed $root $committed $script:ListedRecord } $script:ListedRefusals.Unlisted
+    }
     # serde's rename_all = "lowercase": no other spelling of the value, and no other spelling of the key.
     RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'Approved')) } $script:ListedRefusals.Draft
     RefusesWith { Test-Listed $root (Commit-Listed $root (Listed-Policy -Status 'approved ')) } $script:ListedRefusals.Draft
@@ -1062,6 +1088,46 @@ Check 'listing: a commit without W1b, an unknown commit or a malformed candidate
     foreach ($sha in @('HEAD', $empty.ToUpperInvariant(), $empty.Substring(0, 12), "$empty ", ('g' * 40), '')) {
         RefusesWith { Test-Listed $root $sha } $script:ListedRefusals.Sha
     }
+}
+# L1-F2 (coordinator, batch 72): the listing's git reads the checkout it is given, whatever GIT_* variable the harness
+# inherited (Clear-VLiteS8GitEnvironment, s8-go.ps1). The foreign repository's commit has an approved W1b that lists
+# the record, and the checkout does not have that commit. A variable that would lend git the foreign repository or its
+# objects must leave the run refused, as it is without one. Every case is recorded before the one assertion.
+Check 'L1-F2: the listing reads the checkout it is given, whatever GIT_* variable is inherited' {
+    $own = New-ListedRepository 'l1-own'
+    $null = Commit-Listed $own (Listed-Policy -Status 'draft')
+    $foreign = New-ListedRepository 'l1-foreign'
+    $sha = Commit-Listed $foreign (Listed-Policy)
+    Equal @(Test-Listed $foreign $sha).Count 0
+    $foreignGit = Join-Path $foreign '.git'
+    $foreignObjects = Join-Path $foreignGit 'objects'
+    $cases = [ordered]@{
+        'GIT_DIR' = @{ GIT_DIR = $foreignGit }
+        'GIT_DIR with GIT_WORK_TREE' = @{ GIT_DIR = $foreignGit; GIT_WORK_TREE = $foreign }
+        'GIT_OBJECT_DIRECTORY' = @{ GIT_OBJECT_DIRECTORY = $foreignObjects }
+        'GIT_ALTERNATE_OBJECT_DIRECTORIES' = @{ GIT_ALTERNATE_OBJECT_DIRECTORIES = $foreignObjects }
+    }
+    if ([int][Environment]::OSVersion.Platform -eq [int][PlatformID]::Win32NT) { $cases['git_dir, in lower case'] = @{ git_dir = $foreignGit } }
+    $saved = @{}
+    foreach ($entry in @([Environment]::GetEnvironmentVariables('Process').GetEnumerator())) {
+        $name = [string]$entry.Key
+        if ($name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $saved[$name] = [string]$entry.Value }
+    }
+    foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+    $failures = [Collections.Generic.List[string]]::new()
+    try {
+        foreach ($case in $cases.Keys) {
+            $set = $cases[$case]
+            foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, $set[$name], 'Process') }
+            $message = ''
+            try { $null = Test-Listed $own $sha } catch { $message = $_.Exception.Message }
+            finally { foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') } }
+            if (-not [string]::Equals($message, $script:ListedRefusals.Absent, [StringComparison]::Ordinal)) { $failures.Add("${case}: '$message'") }
+        }
+    } finally {
+        foreach ($name in @($saved.Keys)) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+    }
+    Assert ($failures.Count -eq 0) "L1-F2: $($failures -join '; ')"
 }
 Check 'listing: a malformed or oversized W1b refuses' {
     $root = New-ListedRepository 'malformed'

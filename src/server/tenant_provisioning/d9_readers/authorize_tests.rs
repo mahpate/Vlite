@@ -44,6 +44,14 @@ fn refused(result: Result<AcceptorPolicy, ApiError>, check: &str) {
     assert!(error.message.contains(check), "{}", error.message);
 }
 
+// An explicit canonical fixture: the committed policy with the given status, whatever the committed status is.
+fn policy_with_status(status: &str) -> Vec<u8> {
+    let mut policy: serde_json::Value =
+        serde_json::from_slice(include_bytes!("s8-acceptor-policy.json")).unwrap();
+    policy["status"] = json!(status);
+    serde_json::to_vec(&policy).unwrap()
+}
+
 #[test]
 fn approved_exact_policies_authorize() {
     let (policy, candidate, acceptor) = fixture();
@@ -63,19 +71,64 @@ fn approved_exact_policies_authorize() {
 #[test]
 fn committed_draft_refuses_before_other_checks() {
     let (_, candidate, acceptor) = fixture();
-    let policy = include_bytes!("s8-acceptor-policy.json");
-    assert!(parse_acceptor_policy(policy).is_ok());
+    let draft = policy_with_status("draft");
+    assert_eq!(
+        parse_acceptor_policy(&draft).unwrap().status,
+        PolicyStatus::Draft
+    );
+    // Every later check would refuse too: neither retained policy is the compiled one, and the compiled producer
+    // policy is empty.
     refused(
         authorize(
-            policy,
-            b"producer",
-            policy,
-            b"producer",
+            &draft,
+            b"",
+            b"different",
+            b"different",
             &candidate,
             &acceptor,
         ),
         "acceptor policy is a draft",
     );
+    // Approved, the same bytes refuse at the next check, so the draft refusal came first.
+    refused(
+        authorize(
+            &policy_with_status("approved"),
+            b"",
+            b"different",
+            b"different",
+            &candidate,
+            &acceptor,
+        ),
+        "retained acceptor policy differs from compiled bytes",
+    );
+}
+
+/// The committed bytes parse, and G holds them to their own status: a draft
+/// refuses at the draft check, and an approved policy passes it and refuses
+/// the fixture candidate at a later check.
+#[test]
+fn committed_policy_is_held_to_its_status() {
+    let (_, candidate, acceptor) = fixture();
+    let policy = include_bytes!("s8-acceptor-policy.json");
+    let status = parse_acceptor_policy(policy).unwrap().status;
+    let result = authorize(
+        policy,
+        b"producer",
+        policy,
+        b"producer",
+        &candidate,
+        &acceptor,
+    );
+    if status == PolicyStatus::Approved {
+        let error = result.unwrap_err();
+        assert!(
+            !error.message.contains("acceptor policy is a draft"),
+            "{}",
+            error.message
+        );
+    } else {
+        refused(result, "acceptor policy is a draft");
+    }
 }
 
 #[test]

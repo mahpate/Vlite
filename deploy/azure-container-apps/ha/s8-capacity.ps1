@@ -2,6 +2,8 @@
 # The W1b listing check reads the acceptor policy with the harness's JSON reader, which refuses repeated and
 # case-alias keys; the harness itself loads it first.
 if (-not (Test-Path Function:\ConvertFrom-VLiteS8Json)) { . (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1') }
+# L1-F2: its git reads only the checkout it is given, scrubbed as the harness's own git is (s8-go.ps1).
+if (-not (Test-Path Function:\Clear-VLiteS8GitEnvironment)) { . (Join-Path $PSScriptRoot 's8-go.ps1') }
 
 function Get-VLiteS8CapacityConstants {
     [pscustomobject]@{
@@ -532,6 +534,9 @@ function Read-VLiteS8CapacityGit([string]$Repository, [string[]]$Arguments) {
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    # L1-F2: no inherited GIT_* variable (in any case) reaches git, so none can lend it another repository, object
+    # store or configuration.
+    Clear-VLiteS8GitEnvironment $info
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $info
     $buffer = [IO.MemoryStream]::new()
@@ -576,14 +581,14 @@ function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySh
     if ($policy -isnot [Collections.Hashtable]) { throw $malformed }
     # The reader's maps ignore case and refuse case aliases, so the one spelling present must be serde's own.
     $status = $null
-    if (@($policy.Keys) -ccontains 'status') { $status = $policy['status'] }
+    if ([Array]::IndexOf([string[]]@($policy.Keys), 'status') -ge 0) { $status = $policy['status'] }
     if ($status -isnot [string] -or -not [string]::Equals($status, 'approved', [StringComparison]::Ordinal)) {
         throw 's8_capacity_refused: listing: W1b at candidateSha is not approved'
     }
     $records = $null
-    if (@($policy.Keys) -ccontains 'capacity') {
+    if ([Array]::IndexOf([string[]]@($policy.Keys), 'capacity') -ge 0) {
         $capacity = $policy['capacity']
-        if ($capacity -is [Collections.Hashtable] -and @($capacity.Keys) -ccontains 'approved_records') {
+        if ($capacity -is [Collections.Hashtable] -and [Array]::IndexOf([string[]]@($capacity.Keys), 'approved_records') -ge 0) {
             $records = $capacity['approved_records']
         }
     }
