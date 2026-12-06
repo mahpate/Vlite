@@ -217,11 +217,18 @@ It settles a stopped run from its files, phase 1's (given `s8-image-inputs`) or 
 the export cleanup checks itself, never from the operator:
 
 - Cleanup first runs with no export, so each of its checks before the export refuses before any export or Azure call.
+  Before all of them, the command admits the manifest's directory as the run's private folder, as Image and the
+  rehearsal admit theirs (`Assert-VLiteS8RunFolder`: owner-only, outside every checkout and named by the run ID; T2-1,
+  batch 73). Any other folder refuses `folder`, before anything else.
 - Exactly when it then refuses `export-missing`, the command exports `s8-evidence` into the run folder's next free
   `export-<k>`, and runs cleanup again with the exporter's result.
-- If that export fails, as it will once the run actor's grant is gone, it takes the newest complete export in the run
-  folder instead (`Get-VLiteS8RehearsalLatestExport`), which cleanup checks in full. With none, it refuses `export`
-  with the exporter's reason, such as the 1 GiB total cap's.
+- If that export fails because the run actor's grant is gone (the container list's `s8_evidence_export_refused: http
+  403`, matched exactly), it takes the newest complete export in the run folder instead
+  (`Get-VLiteS8RehearsalLatestExport`), which cleanup checks in full. With none, it refuses `export` with that reason.
+- Any other export failure refuses `export (<the exporter's reason>; cleanup did not start, and the run stays up)`.
+  That includes the 1 GiB total cap, a listing that changed, any other status, and a near miss of the 403's text. It
+  refuses even when the run folder holds a complete export, so over-cap evidence is never deleted unreviewed, and an
+  export planted in the folder is never taken for one the exporter could not make (lane 2's T2-1, batch 73).
 - A missing, digest-only, partial or substituted export refuses before any DELETE, and leaves the ledger as it was.
 
 Its ARM transport is built `-ReadDelete`, so it needs no go. It prints `S8_CLEANUP_DONE` with a `cleanup=` line, or

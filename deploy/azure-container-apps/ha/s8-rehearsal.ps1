@@ -355,18 +355,24 @@ function Invoke-VLiteS8RehearsalExport([string]$Directory, $Plan, [scriptblock]$
 $script:VLiteS8CleanupExporter = { param($Target, [string]$OutputRoot) Export-VLiteS8Evidence -Target $Target -OutputRoot $OutputRoot }
 # Invoke-VLiteS8Cleanup's refusal when it requires the exporter's export and has none (Stop-VLiteS8Cleanup 'export-missing').
 $script:VLiteS8CleanupExportMissing = 's8_cleanup_refused: export-missing ('
+# T2-1 (coordinator, batch 73): the one exporter failure the newest complete export stands in for. Once cleanup has
+# removed the run actor's grant on s8-evidence, the exporter's first request, the container list, answers 403.
+$script:VLiteS8CleanupGrantGone = 's8_evidence_export_refused: http 403'
+$script:VLiteS8CleanupFolderRefusal = 's8_cleanup_refused: folder (the manifest''s directory is not the run''s private folder: owner-only, outside every checkout and named by the run ID, ruling 11)'
 
 function Invoke-VLiteS8CleanupCommand {
     # -Mode Cleanup (ruling 5): S3's Invoke-VLiteS8Cleanup over the run's files, phase 1's or phase 2's by the manifest's
     # schema, from a new process. It is the only cleanup the command line runs: the export assertions come from the export
     # cleanup checks itself, never from the operator. The manifest's directory is the run's private folder (ruling 11), the
-    # folder the export goes into or is read from. Cleanup first runs with no export, so each of its checks before the
+    # folder the export goes into or is read from: it is admitted first, as Image and the rehearsal admit theirs
+    # (Assert-VLiteS8RunFolder; T2-1, batch 73). Cleanup first runs with no export, so each of its checks before the
     # export (the operator's observations and attestations, the ledger, baseline and receipt) refuses before any export
     # or Azure call. Exactly when it then refuses export-missing (Test-VLiteS8EvidenceExportRequired holds there, and it
     # has written and called nothing), this exports s8-evidence into the next free export-<k> and runs it again with the
-    # exporter's result; should the export fail, as once the run actor's grant is gone, it takes the newest complete
-    # export there instead, which cleanup then checks in full. The operator's observations and attestations pass through
-    # unchanged; R2a's in-process call never attests an absence.
+    # exporter's result. Only when that export fails because the run actor's grant is gone (the list's 403, matched
+    # exactly) does it take the newest complete export there instead, which cleanup then checks in full; any other export
+    # failure refuses, so cleanup does not start and the run stays up for review (T2-1). The operator's observations and
+    # attestations pass through unchanged; R2a's in-process call never attests an absence.
     param($Inputs, [string]$InputRoot, [scriptblock]$Transport, [string]$LedgerPath, [string]$BaselinePath, [string]$ReceiptPath,
         [string[]]$AttestAbsent, [switch]$ProcessesStopped, [switch]$HandlesClosed, [scriptblock]$Exporter = $script:VLiteS8CleanupExporter,
         [scriptblock]$Clock = { [DateTimeOffset]::UtcNow })
@@ -375,18 +381,22 @@ function Invoke-VLiteS8CleanupCommand {
     try {
         $plan = Get-VLiteS8CleanupPlan $Inputs $InputRoot
         $result.cleanup = [ordered]@{ phase = (Get-VLiteS8CleanupPhase $plan); runId = $plan.runId; planSha256 = $plan.planSha256 }
+        $folder = Assert-VLiteS8RunFolder $InputRoot $plan.runId $script:VLiteS8CleanupFolderRefusal
         if ($null -eq $Transport) { Stop-VLiteS8Cleanup 'transport' 'no Azure transport' }
         $arguments = @{ Plan = $plan; LedgerPath = $LedgerPath; BaselinePath = $BaselinePath; Transport = (New-VLiteS8CountingTransport $Transport $counter)
-            EvidenceDirectory = $InputRoot; ReceiptPath = $ReceiptPath; AttestAbsent = $AttestAbsent; ProcessesStopped = $ProcessesStopped.IsPresent
+            EvidenceDirectory = $folder; ReceiptPath = $ReceiptPath; AttestAbsent = $AttestAbsent; ProcessesStopped = $ProcessesStopped.IsPresent
             HandlesClosed = $HandlesClosed.IsPresent; Clock = $Clock }
         try { $result.cleanup = Invoke-VLiteS8Cleanup @arguments -Export $null }
         catch {
             if (-not ([string]$_.Exception.Message).StartsWith($script:VLiteS8CleanupExportMissing, [StringComparison]::Ordinal)) { throw }
             $export = $null
-            try { $export = Invoke-VLiteS8RehearsalExport $InputRoot $plan $Exporter }
+            try { $export = Invoke-VLiteS8RehearsalExport $folder $plan $Exporter }
             catch {
                 $failed = $_.Exception.Message
-                $export = Get-VLiteS8RehearsalLatestExport $InputRoot
+                if (-not [string]::Equals($failed, $script:VLiteS8CleanupGrantGone, [StringComparison]::Ordinal)) {
+                    Stop-VLiteS8Cleanup 'export' "$failed; cleanup did not start, and the run stays up"
+                }
+                $export = Get-VLiteS8RehearsalLatestExport $folder
                 if ($null -eq $export) { Stop-VLiteS8Cleanup 'export' "$failed; and the run folder holds no complete export" }
             }
             $result.cleanup = Invoke-VLiteS8Cleanup @arguments -Export $export

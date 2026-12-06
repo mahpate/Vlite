@@ -27,6 +27,29 @@ function Copy-Doc($Value) { ConvertFrom-VLiteS8Json ($Value | ConvertTo-Json -De
 # than that. A section that runs a freshness-checked mode (ValidateInputs, Plan, Run or phase 2) well after the suite's
 # start takes a copy with a fresh createdAt, before anything derives a plan or its hash from it.
 function Copy-FreshManifest($Value) { $copy = Copy-Doc $Value; $copy.createdAt = [DateTimeOffset]::UtcNow.ToString('o'); $copy }
+# T2-1 (batch 73): -Mode Cleanup admits the manifest's directory as the run's private folder (owner-only and named by the
+# run ID, Assert-VLiteS8RunFolder). A case that runs it over a manifest staged in another folder makes such a folder under
+# a new private root and copies in every file the manifest names that From holds (each {path, sha256} record, at its
+# relative path; a slice artifact's path is the repository's, read from git). Returns the folder.
+function Copy-RunFolderInputs($Manifest, [string]$From, [string]$Name) {
+    $runRoot = New-VLiteS8EvidenceRoot -Parent $scratch -Name $Name
+    $runFolder = New-VLiteS8EvidenceDirectory -Root $runRoot -RunId $Manifest.runId
+    $pending = [Collections.Generic.Stack[object]]::new()
+    $pending.Push($Manifest)
+    while ($pending.Count -gt 0) {
+        $value = $pending.Pop()
+        if ($value -is [Collections.IDictionary]) {
+            if ($value.Contains('path') -and $value.Contains('sha256') -and $value['path'] -is [string] -and
+                [IO.File]::Exists([IO.Path]::Combine($From, $value['path']))) {
+                $target = [IO.Path]::Combine($runFolder, $value['path'])
+                $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+                [IO.File]::WriteAllBytes($target, [IO.File]::ReadAllBytes([IO.Path]::Combine($From, $value['path'])))
+            }
+            foreach ($item in @($value.Values)) { $pending.Push($item) }
+        } elseif ($value -is [Collections.IList]) { foreach ($item in $value) { $pending.Push($item) } }
+    }
+    return $runFolder
+}
 # The rehearsal as it was before S3's cleanup core landed: Action runs with the two functions its export check and cleanup
 # seams call removed, and they are restored afterwards, where the dot-sources put them. Returns Action's output.
 function Invoke-WithoutCleanupCore([scriptblock]$Action) {
@@ -1555,15 +1578,26 @@ try {
         Assert ($LASTEXITCODE -eq 1) 'CLI Postflight without a ledger did not refuse'
         Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI Postflight refusal format changed'
         Assert (($cliLines -join "`n").Contains('missing required input: ledger')) 'CLI Postflight hid the missing ledger'
-        # -Mode Cleanup reaches S3's core, which refuses first on the operator's observations, before any Azure call, and
-        # prints how far it got: the plan's phase, run and hash.
+        # -Mode Cleanup admits the manifest's directory first (T2-1, batch 73), before any other check: this one is not the
+        # run's private folder. It prints how far it got: the plan's phase, run and hash.
         $cliPlan = New-VLiteS8Plan $manifest $scratch
-        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Cleanup -Manifest $manifestPath)
+        $cliCleanup = "`ncleanup=" + (ConvertTo-VLiteS8Canonical ([ordered]@{ phase = 'run'; runId = $cliPlan.runId; planSha256 = $cliPlan.planSha256 }))
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Cleanup -Manifest $manifestPath -ProcessesStopped -HandlesClosed)
+        Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
+            (ConvertTo-Json -InputObject @($script:VLiteS8CleanupFolderRefusal) -Compress) + $cliCleanup)) "CLI Cleanup took a folder that is not the run's private folder: $($cliLines -join ' / ')"
+        # From the run's private folder it reaches S3's core, which refuses first on the operator's observations, before any
+        # Azure call.
+        $cliRun = Copy-RunFolderInputs $manifest $scratch 'cli-runs'
+        $cliRunManifest = Join-Path $cliRun 'cli-manifest.json'
+        [IO.File]::WriteAllText($cliRunManifest, (ConvertTo-Json -InputObject $manifest -Depth 50), $utf8)
+        $cliRunPlan = New-VLiteS8Plan $manifest $cliRun
+        $cliCleanup = "`ncleanup=" + (ConvertTo-VLiteS8Canonical ([ordered]@{ phase = 'run'; runId = $cliRunPlan.runId; planSha256 = $cliRunPlan.planSha256 }))
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Cleanup -Manifest $cliRunManifest)
         Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
             (ConvertTo-Json -InputObject @('s8_cleanup_refused: attestation (processesStopped, handlesClosed: each is given only once it is checked)') -Compress) +
-            "`ncleanup=" + (ConvertTo-VLiteS8Canonical ([ordered]@{ phase = 'run'; runId = $cliPlan.runId; planSha256 = $cliPlan.planSha256 })))) "CLI Cleanup refused otherwise: $($cliLines -join ' / ')"
+            $cliCleanup)) "CLI Cleanup refused otherwise: $($cliLines -join ' / ')"
         # With both observations, it refuses next on the missing ledger, still before any Azure call.
-        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Cleanup -Manifest $manifestPath -ProcessesStopped -HandlesClosed)
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Cleanup -Manifest $cliRunManifest -ProcessesStopped -HandlesClosed)
         Assert ($LASTEXITCODE -eq 1 -and ($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0" -and
             ($cliLines -join "`n").Contains('missing required input: ledger')) "CLI Cleanup without a ledger: $($cliLines -join ' / ')"
     } finally { $env:AZURE_CONFIG_DIR = $savedAzureConfig }
@@ -3853,12 +3887,26 @@ try {
     $e2FailBaseline = Read-VLiteS8BaselineFile $e2FailPaths.BaselinePath $phase1Plan
     # -Mode Cleanup settles a phase-1-only stop from its files under phase 1's manifest (ruling 5): S3's core only, in a
     # private folder of its own, where it writes phase 1's local export. Each of the operator's missing observations, or
-    # an attestation that names no open create, refuses before any Azure call, export or file.
-    $e2FailRun = Join-Path $scratch 'e2-fail-run'
-    $null = New-Item -ItemType Directory $e2FailRun
+    # an attestation that names no open create, refuses before any Azure call, export or file. T2-1 (batch 73): it admits
+    # that folder first, as Image and the rehearsal admit theirs, so a folder that is not the run's private folder refuses
+    # before anything else: a plain one (which S3's own directory check admits), one named by the run ID that is not
+    # owner-only, and an owner-only one named by another run.
+    $e2FailRoot = New-VLiteS8EvidenceRoot -Parent $scratch -Name 'e2-fail-runs'
+    $e2FailRun = New-VLiteS8EvidenceDirectory -Root $e2FailRoot -RunId $imageInputs.runId
     $e2FailFrom = $e2FailArm.Requests.Count
     $e2FailLedgerBytes = [IO.File]::ReadAllBytes($e2FailPaths.LedgerPath)
     $e2FailFiles = @{ LedgerPath = $e2FailPaths.LedgerPath; BaselinePath = $e2FailPaths.BaselinePath }
+    $e2PlainRun = Join-Path $scratch 'e2-fail-run'
+    $e2NamedRun = Join-Path (Join-Path $scratch 'e2-fail-named') $imageInputs.runId
+    foreach ($e2Folder in @($e2PlainRun, $e2NamedRun)) { $null = New-Item -ItemType Directory -Force $e2Folder }
+    $e2OtherFolder = New-VLiteS8EvidenceDirectory -Root $e2FailRoot -RunId 'fedcba987654'
+    foreach ($e2Folder in @($e2PlainRun, $e2NamedRun, $e2OtherFolder)) {
+        $refused = Invoke-VLiteS8Qualification Cleanup $imageInputs $e2Folder $local $e2FailTransport @e2FailFiles -ProcessesStopped -HandlesClosed
+        Assert ($refused.status -ceq 'S8_REFUSED' -and (@($refused.reasons) -join '|') -ceq $script:VLiteS8CleanupFolderRefusal -and $refused.azureCalls -eq 0 -and
+            $e2FailArm.Requests.Count -eq $e2FailFrom -and @(Get-ChildItem -LiteralPath $e2Folder -Force).Count -eq 0 -and
+            (ConvertTo-VLiteS8Canonical $refused.cleanup) -ceq (ConvertTo-VLiteS8Canonical ([ordered]@{ phase = 'image'; runId = $runId; planSha256 = $phase1Plan.planSha256 })) -and
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($e2FailPaths.LedgerPath)) -ceq [Convert]::ToBase64String($e2FailLedgerBytes)) "-Mode Cleanup took a folder that is not the run's private folder ($e2Folder): $($refused.reasons -join '; ')"
+    }
     foreach ($case in @(
         @('no observations', @{}, 's8_cleanup_refused: attestation (processesStopped, handlesClosed: each is given only once it is checked)'),
         @('one observation', @{ ProcessesStopped = $true }, 's8_cleanup_refused: attestation (handlesClosed: each is given only once it is checked)'),
@@ -5095,14 +5143,27 @@ try {
     }
     # Pre-go lane 2 (M3): an export that is missing, forged (a digest only), partial or substituted refuses before any
     # Azure call, so before any DELETE, and leaves the ledger as it was; so does the newest complete export the command
-    # line falls back to when the exporter fails, once it is a substituted one.
+    # line falls back to when the exporter fails because the run actor's grant is gone, once it is a substituted one.
+    # T2-1 (batch 73): the command line runs over the run's private folder only, and it falls back on that one exporter
+    # failure alone (the list's 403, matched exactly): any other, the export cap's and a changed listing's included, or a
+    # near miss, refuses with the run left up, even over a complete export the exporter wrote before it failed.
     $e3CleanupFiles = @{ LedgerPath = $e3LedgerTwo; BaselinePath = $e3Paths.BaselinePath }
     $e3CleanupFrom = $e3Arm.Requests.Count
     $e3LedgerBytes = [IO.File]::ReadAllBytes($e3LedgerTwo)
     $e3CleanupRun = (ConvertTo-VLiteS8Canonical ([ordered]@{ phase = 'run'; runId = $runId; planSha256 = $e3Two.plan.planSha256 }))
+    $e3ScratchExports = @(Get-ChildItem -LiteralPath $scratch -Filter 'export-*' -Force).Count
+    $refused = Invoke-VLiteS8Qualification Cleanup $e3Manifest $scratch $local $e3Transport @e3CleanupFiles -ProcessesStopped -HandlesClosed `
+        -CleanupExporter { param($Target, [string]$OutputRoot) throw 'e3: the exporter ran outside the run folder' }
+    Assert ($refused.status -ceq 'S8_REFUSED' -and (@($refused.reasons) -join '|') -ceq $script:VLiteS8CleanupFolderRefusal -and $refused.azureCalls -eq 0 -and
+        $e3Arm.Requests.Count -eq $e3CleanupFrom -and (ConvertTo-VLiteS8Canonical $refused.cleanup) -ceq $e3CleanupRun -and
+        @(Get-ChildItem -LiteralPath $scratch -Filter 'export-*' -Force).Count -eq $e3ScratchExports) "-Mode Cleanup took phase 2's manifest outside the run's private folder: $($refused.reasons -join '; ')"
+    $e3CleanupFolder = Copy-RunFolderInputs $e3Manifest $scratch 'e3-cleanup-runs'
+    $e3Unadmitted = '\A' + [regex]::Escape('s8_cleanup_refused: export (') + '(.+)' + [regex]::Escape('; cleanup did not start, and the run stays up)') + '\z'
     foreach ($case in @(
+        @('the grant gone, with no complete export yet', { param($Target, [string]$OutputRoot) throw $script:VLiteS8CleanupGrantGone },
+            ('\A' + [regex]::Escape("s8_cleanup_refused: export ($script:VLiteS8CleanupGrantGone; and the run folder holds no complete export)") + '\z')),
         @('a missing export', { param($Target, [string]$OutputRoot) $null },
-            ('\A' + [regex]::Escape('s8_cleanup_refused: export (s8_rehearsal_refused: the export returned no manifest; and the run folder holds no complete export)') + '\z')),
+            ('\A' + [regex]::Escape('s8_cleanup_refused: export (s8_rehearsal_refused: the export returned no manifest; cleanup did not start, and the run stays up)') + '\z')),
         @('a digest only', { param($Target, [string]$OutputRoot)
                 [ordered]@{ manifestPath = [IO.Path]::Combine([IO.Path]::Combine($OutputRoot, 's8-evidence-export'), 'manifest.json'); manifestSha256 = ('a' * 64) } },
             ('\A' + [regex]::Escape('s8_cleanup_refused: export-result (not the exporter''s result: exactly manifestPath, manifestSha256, blobs, bytes and classes, and optionally folder)') + '\z')),
@@ -5130,16 +5191,26 @@ try {
                 $export.manifestSha256 = Get-VLiteS8Sha256 $bytes
                 $export },
             ('\A' + [regex]::Escape('s8_cleanup_refused: export-manifest (another evidence target''s container)') + '\z')),
-        @('a failed exporter over a substituted export', { param($Target, [string]$OutputRoot) throw 's8_evidence_export_refused: list' },
-            ('\A' + [regex]::Escape('s8_cleanup_refused: export-manifest (another evidence target''s container)') + '\z')))) {
-        $refused = Invoke-VLiteS8Qualification Cleanup $e3Manifest $scratch $local $e3Transport @e3CleanupFiles -ProcessesStopped -HandlesClosed -CleanupExporter $case[1]
+        @('a failed exporter over a substituted export', { param($Target, [string]$OutputRoot) throw $script:VLiteS8CleanupGrantGone },
+            ('\A' + [regex]::Escape('s8_cleanup_refused: export-manifest (another evidence target''s container)') + '\z')),
+        @('the export cap''s refusal over a complete export it wrote', { param($Target, [string]$OutputRoot)
+                $null = Export-E3Evidence $Target $OutputRoot
+                throw $script:VLiteS8EvidenceExportTotalRefusal },
+            ('\A' + [regex]::Escape("s8_cleanup_refused: export ($script:VLiteS8EvidenceExportTotalRefusal; cleanup did not start, and the run stays up)") + '\z')),
+        @('a changed listing', { param($Target, [string]$OutputRoot) throw 's8_evidence_export_refused: listing changed' },
+            ('\A' + [regex]::Escape('s8_cleanup_refused: export (s8_evidence_export_refused: listing changed; cleanup did not start, and the run stays up)') + '\z')),
+        @('another status', { param($Target, [string]$OutputRoot) throw 's8_evidence_export_refused: http 404' }, $e3Unadmitted),
+        @('the 403 with more after it', { param($Target, [string]$OutputRoot) throw ($script:VLiteS8CleanupGrantGone + ' ') }, $e3Unadmitted),
+        @('the 403 in another case', { param($Target, [string]$OutputRoot) throw $script:VLiteS8CleanupGrantGone.ToUpperInvariant() }, $e3Unadmitted),
+        @('another component''s 403', { param($Target, [string]$OutputRoot) throw 's8_evidence_refused: http 403' }, $e3Unadmitted))) {
+        $refused = Invoke-VLiteS8Qualification Cleanup $e3Manifest $e3CleanupFolder $local $e3Transport @e3CleanupFiles -ProcessesStopped -HandlesClosed -CleanupExporter $case[1]
         Assert ($refused.status -ceq 'S8_REFUSED' -and (@($refused.reasons) -join '|') -cmatch $case[2] -and $refused.azureCalls -eq 0 -and
             $e3Arm.Requests.Count -eq $e3CleanupFrom -and (ConvertTo-VLiteS8Canonical $refused.cleanup) -ceq $e3CleanupRun -and
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($e3LedgerTwo)) -ceq [Convert]::ToBase64String($e3LedgerBytes)) "-Mode Cleanup took $($case[0]): $($refused.reasons -join '; ')"
     }
-    Assert (-not (Test-Path -LiteralPath (Join-Path $scratch (Get-VLiteS8LocalExportName 'run')))) 'A refused -Mode Cleanup wrote a local export in place of the required one'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $e3CleanupFolder (Get-VLiteS8LocalExportName 'run')))) 'A refused -Mode Cleanup wrote a local export in place of the required one'
     $e3Exported = [Collections.Generic.List[object]]::new()
-    $e3Settled = Invoke-VLiteS8Qualification Cleanup $e3Manifest $scratch $local $e3Transport @e3CleanupFiles -ProcessesStopped -HandlesClosed `
+    $e3Settled = Invoke-VLiteS8Qualification Cleanup $e3Manifest $e3CleanupFolder $local $e3Transport @e3CleanupFiles -ProcessesStopped -HandlesClosed `
         -CleanupExporter { param($Target, [string]$OutputRoot) $export = Export-E3Evidence $Target $OutputRoot; $e3Exported.Add($export); $export }
     $e3Main = @($e3RunLedger | Where-Object { -not $_.step })
     Assert ($e3Settled.status -ceq 'S8_CLEANUP_DONE' -and @($e3Settled.reasons).Count -eq 0 -and $e3Exported.Count -eq 1 -and
