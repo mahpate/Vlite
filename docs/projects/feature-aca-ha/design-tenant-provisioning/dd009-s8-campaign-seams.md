@@ -12,12 +12,15 @@ Implements the coordinator's batch-73 assignment: the live seams that S2's scena
 Nothing here builds a sender. The CLI builds Run's go-gated transport and log channel, and passes them in with the
 plan and the C4 retention.
 
-**This delivery** fast-forwards `429b05ff`, the first delivery. It:
+**The second delivery** (`3d2231a7`) fast-forwards `429b05ff`, the first delivery. It:
 - merges HA `7acc113c` (batch 72) as `309b58cc`. Only W1a conflicted, and it was regenerated with `-WritePolicy`;
 - merges S2's campaign slice 2 `d511bed0` as `38666618`, for option A's step-refusal query;
 - fixes the review of `429b05ff` (F1, F2, F3; [below](#the-review-of-429b05ff));
 - adds option A's step-refusal reads to `ReadConsole` (the coordinator's ruling;
   [below](#readconsoles-step-refusal-reads-option-a)).
+
+**This delivery** fast-forwards `3d2231a7` with the coordinator's D3 ruling: QDW's D3 guard keeps its pattern and admits
+exactly one pinned exception, S2's schema string in `s8-campaign.ps1` ([below](#the-d3-fix-third-delivery-2026-12-06)).
 
 **Base (first delivery).** `mahpate-ha-s3-campaign-seams` started at `9a463bca`:
 - the CI child's batch-72 line `ea1f5d02`;
@@ -328,9 +331,88 @@ form choice reads them too (`Test-VLiteS8CampaignSeamField`).
     filled in. A drift in S2's query text that its plan form can't carry refuses `console query` rather than sending a
     URL the plan didn't list.
 
-## Executed offline evidence, this delivery (2026-12-06)
+## The D3 fix, third delivery (2026-12-06)
 
-Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, in `Q:\…\s3-seams` on `38666618` plus this commit. The final blobs:
+The coordinator's ruling on D3, a fast-forward on `3d2231a7`, before T2-3. `3d2231a7`'s full QDW stopped at D3 on S2's
+line (`s8-campaign.ps1:761`; [above](#executed-offline-evidence-second-delivery-3d2231a7-2026-12-06)).
+
+**The ruling.**
+- **The pattern stays:** any token that isn't a comment and matches `seed-publish-receipt|seed_publish_receipt`, in every
+  HA module that isn't a test or a test helper, fails D3.
+- **One pinned exception:** `s8-campaign.ps1` may hold the string token `vlite.tenant-seed-publish-receipt/2`, exactly once.
+  That is S2's `$script:VLiteS8CampaignSeedReceiptSchema` (`d511bed0`:761), the schema of `seed-receipt.json`. Campaign-binding's
+  product half carries that receipt and the campaign reads it: the binding step's own check, which is D3's designed path
+  ("the binding step is its check"). Nothing reads the staging file `<seed-id>.seed-publish-receipt.json`.
+- **Everything else still fails D3:** any other module (a module whose name differs only by case included), any other
+  token (another string, a bare word, a variable, the schema in other case), and a second occurrence.
+
+**"Exactly once"** is read as a bound on admission. No occurrence passes, since D3 never required S2's read. Two or more
+fail, and then every occurrence is listed, so neither one counts as the admitted one.
+
+**How** (`qualify-disposable-writer.test.ps1` only; no module changes):
+- `Get-StagingReceiptHits` takes `(name, text)` modules and returns each `module:line` that fails D3. It tokenizes with
+  `PSParser`, skips comments, and admits a matching token only when the module name is ordinally `s8-campaign.ps1`, the
+  token is a `String`, and its content is ordinally the schema.
+- `Test-StagingReceiptBehaviour` runs it over the real tree (still asserting that `qualify-disposable-writer.ps1` is
+  scanned), then over eleven fixtures, each with its exact expected hits.
+- D3 moved from the h-wiring body (old :5682-5691, now a one-line pointer) to just after W7, so that `-D3Only` runs it
+  alone and `-D3Mutants` runs its mutants. In a full run it now fails early, before the long body. W7's behaviour test
+  runs first, as it does for every switch.
+- The new switches `-D3Only` and `-D3Mutants` go on line 1. With the D3 section and the pointer, those are the only hunks,
+  for the CI child's composition.
+
+| Fixture | Hits |
+|---|---|
+| the schema once in `s8-campaign.ps1` | none |
+| a comment naming the staging file | none |
+| another module naming the staging file | `s8-cleanup.ps1:2` |
+| the schema in another module | `s8-campaign-seams.ps1:1` |
+| the schema twice in `s8-campaign.ps1` | both lines |
+| the staging file beside the schema in `s8-campaign.ps1` | the staging file's line only |
+| another receipt string (`…/3`) in `s8-campaign.ps1` | its line |
+| the schema in capitals | its line |
+| the schema as a bare word (a `CommandArgument`) | its line |
+| a snake-case variable | its line |
+| the schema in a module named `S8-Campaign.ps1` | its line |
+
+**Red first.** Both shells, the tip's modules (HA `7acc113c` plus `d511bed0`):
+
+| Run | pwsh | 5.1 |
+|---|---|---|
+| `3d2231a7`'s full QDW | stops: `D3: an HA module reads the seed's staging receipt: s8-campaign.ps1:761`, 1659 s | the same, 3128 s |
+| `3d2231a7`'s D3 block alone (:5682-5691, verbatim, `$PSScriptRoot` → the tip's `ha`) | exit 1, the same message | exit 1, the same message |
+| Green: `-D3Only` | 40 checks, 11 s | 40 checks, 10 s |
+
+The 40 are W7's 27 and D3's 13: the two real-tree checks and the eleven fixtures.
+
+**Mutants** (`-D3Mutants`): each one runs `-D3Only` in a fresh process, in a scratch clone holding this checkout's
+scripts. Killed means a nonzero exit, a `D3: ` message and no parse error. The deciding check was identical on both
+shells (pwsh 106 s, 5.1 107 s; 51 checks each):
+
+| Mutant | Change | Deciding check |
+|---|---|---|
+| D00 (control) | a comment naming the staging file, appended to `s8-campaign-seams.ps1` | survived |
+| D01 | `s8-campaign-seams.ps1` names `'<seed-id>.seed-publish-receipt.json'` | real scan: `s8-campaign-seams.ps1:462` |
+| D02 | the schema moved: `s8-campaign.ps1`'s string split into two tokens with the same value, the token assigned in `s8-campaign-seams.ps1` | real scan: `s8-campaign-seams.ps1:462` |
+| D03 | a second occurrence in `s8-campaign.ps1` | real scan: `s8-campaign.ps1:761, s8-campaign.ps1:1613` |
+| D04 | the exception widened to the whole module | the staging file beside the schema gives both lines |
+| D05 | the exception removed (D3 before the ruling) | real scan: `s8-campaign.ps1:761` |
+| D06 | the exactly-once rule removed | the schema twice gives no hits |
+| D07 | the token compared `OrdinalIgnoreCase` | the schema in capitals gives no hits |
+| D08 | the `String` type check removed | the schema as a bare word gives no hits |
+| D09 | the module name compared `OrdinalIgnoreCase` | `S8-Campaign.ps1` gives no hits |
+| D10 | the pattern narrowed to `seed-publish-receipt` | the snake-case variable gives no hits |
+
+The module mutants stay inert when loaded: no edit reads a variable, and D02 keeps `s8-campaign.ps1`'s value. So they
+still die only by D3 once the CI child's composition makes QDW load both campaign modules. The test-file mutants are
+written with `{D}` for a dollar sign, so that no anchor matches its own table entry.
+
+**The full QDW**, with the committed guard, runs on both shells after the push. Its counts follow in the next
+fast-forward.
+
+## Executed offline evidence, second delivery (3d2231a7, 2026-12-06)
+
+Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, in `Q:\…\s3-seams` on `38666618` plus `3d2231a7`. The final blobs:
 - module `e98531e4`;
 - suite `342bf9b0`;
 - transport `992e27a9`;
@@ -410,7 +492,7 @@ Two new sections:
 | Red, seams | the new suite against `38666618`'s module and transport, which are `429b05ff`'s blobs (`0a6146c8`, `1fffc95e`), all 10 sections named (`-Sections`) | 7 of 10 sections failed, 282 checks passed |
 | Red, transport | the new transport suite against `429b05ff`'s transport, `-ProbeOnly` | 1 of 8 binding cases failed: F3 |
 | F2 at `429b05ff` | `429b05ff`'s own suite against three `429b05ff` module mutants: the row guard deleted (E5), and the app read's and replicas' write-ahead each made tolerant | all three survive, 414 checks passed each |
-| Green | this commit | 776 (seams) and 1016 (transport) |
+| Green | `3d2231a7` | 776 (seams) and 1016 (transport) |
 
 The first red failure of each finding, as printed:
 - **F1, ARM:** `ArmGet's revisions read when the go (got '', wanted 's8_campaign_seam_refused: arm sender')`; `a fault
@@ -434,7 +516,7 @@ The first red failure of each finding, as printed:
 - F2's write-ahead case for the app read and replicas: `429b05ff` already retained first.
 - Option A's exact-fields case: `429b05ff` refused every job-form request as `request`.
 
-Only this delivery's suite kills their mutants (W01, W02).
+Only the second delivery's suite kills their mutants (W01, W02).
 
 ### Mutants
 
@@ -503,25 +585,25 @@ The option-A mutants, by what each changes:
 | `s8-rehearsal.test.ps1` | 232 | 232 |
 | `qualify-disposable-writer.test.ps1` | stops at D3 (below), 1659 s | stops at D3, 3128 s |
 
-**QDW stops at its D3 guard, on S2's line, not this delivery's.** `D3: an HA module reads the seed's staging receipt:
+**QDW stops at its D3 guard, on S2's line, not the second delivery's.** `D3: an HA module reads the seed's staging receipt:
 s8-campaign.ps1:761`. D3 refuses any non-comment token in an HA module that matches `seed-publish-receipt`, to keep
 the seed's staging receipt file (`<seed-id>.seed-publish-receipt.json`) unread. S2's `d511bed0` added
 `$script:VLiteS8CampaignSeedReceiptSchema = 'vlite.tenant-seed-publish-receipt/2'`, the schema of the
 `seed-receipt.json` that campaign-binding's product half carries. Any tree with both HA `7acc113c`'s D3 and
-`d511bed0` stops there: this delivery changes neither file. Whether D3's pattern should name the file only, or S2's
-read needs a ruling, is the coordinator's call. R2c, earlier in the same straight-line body (line 4838, D3 at 5691),
-now passes: the batch-72 merge closed `429b05ff`'s base gap.
+`d511bed0` stops there: the second delivery changes neither file. The coordinator ruled on it the same day:
+[the D3 fix](#the-d3-fix-third-delivery-2026-12-06) admits exactly that one string. R2c, earlier in the same
+straight-line body (line 4838, D3 at 5691), now passes: the batch-72 merge closed `429b05ff`'s base gap.
 
 **W1a** was regenerated twice:
 - at the batch-72 merge (`309b58cc`), whose one conflict it was;
-- in this commit. The one change is the transport's blob, `1fffc95e` → `992e27a9` (W1a `8c44b93d` → `4c6df3b4`).
+- in `3d2231a7`. The one change is the transport's blob, `1fffc95e` → `992e27a9` (W1a `8c44b93d` → `4c6df3b4`).
 
 The seams module isn't in W1a's closure until QDW loads it.
 
 ## Executed offline evidence, first delivery (429b05ff, 2026-12-05)
 
-This records `429b05ff` as delivered; [this delivery's evidence](#executed-offline-evidence-this-delivery-2026-12-06)
-follows it. Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, in `Q:\…\s3-seams` on `9a463bca`. The final blobs:
+This records `429b05ff` as delivered; [the second delivery's evidence](#executed-offline-evidence-second-delivery-3d2231a7-2026-12-06)
+is above it. Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, in `Q:\…\s3-seams` on `9a463bca`. The final blobs:
 - module `0a6146c8`;
 - suite `57ceeff8`;
 - transport `1fffc95e`;
@@ -679,12 +761,22 @@ Whoever merges regenerates it again; it is never edited by hand.
   answers before it.
 - **R3, broad ReadRaw admission.** `ReadRaw` admits the revisions list of any container app in the group (its existing
   admission). The seams build only w0's and gw's paths, and the command scope narrows the live set.
-- **R4, ordering pins.** Closed in this delivery: every seam's write-ahead has a refusing-retention case and a mutant
+- **R4, ordering pins.** Closed in the second delivery (`3d2231a7`): every seam's write-ahead has a refusing-retention case and a mutant
   that makes it tolerant (W01-W05).
 - **R5, an allowlisted type thrown before sending (F1).** A layer below a seam that threw `HttpRequestException`,
-  `IOException` or `OperationCanceledException` before sending would read as no answer. None does today: the go, the
-  gates and the token throw strings, and git and az run as processes. A read then gives no status and a fault no
-  `StatusCode`, so S2 stops the campaign, and the next request rechecks each layer.
+  `IOException` or `OperationCanceledException` before sending would read as no answer. The CI child confirmed
+  (2026-12-06) that none does in practice: the go, the gates, the live switch and the token throw plain
+  RuntimeExceptions, and git and az run as processes. They named two exact caveats:
+  - **Windows PowerShell 5.1's assembly load.** Each sender request first runs `Add-Type -AssemblyName System.Net.Http`.
+    If that GAC assembly ever failed to load, its `FileNotFoundException` or `FileLoadException` derives from
+    `IOException`, so an unsent request would read as no answer. It has never been seen.
+  - **Inside `SendAsync`.** An `HttpRequestException` for a connection that never opened (DNS, refused, TLS), and the
+    client timeout's `TaskCanceledException`, can both come before ARM sees anything. That is inherent to HTTP, and it
+    is the conservative reading for the never-replayed revision POST.
+
+  In each case a read gives no status and a fault no `StatusCode`, so S2 stops the campaign, and the next request
+  rechecks each layer. Excluding `FileNotFoundException` and `FileLoadException` from the `IOException` family would
+  close the first caveat. That is offered to the coordinator, not done.
 - **R6, the step-refusal window.** A step-refusal read's not-before may be up to the plan's whole active window (8 h)
   before the clock, not just since the step started. The seam has no step start to check; S2 derives the not-before
   from its own step.
