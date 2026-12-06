@@ -409,7 +409,7 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
 
 | Suite | Under test | pwsh | Windows PowerShell 5.1 |
 |---|---|---|---|
-| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the twenty-one modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-image-help.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1`, `s8-rehearsal.ps1`, `s8-safety-probes.ps1`, `s8-cleanup.ps1` and the rest), with phase 1 under `-Mode Image` and phase 2 through the capacity file and the foundation over the fake ARM, its step gates, `-Mode Rehearsal`'s wiring, `-Mode Cleanup`, the live go at each sender and runner, the run folder's admission, the command line's refusals for each mode, and that no case runs the Azure CLI | 4025 checks | 4025 checks |
+| `qualify-disposable-writer.test.ps1` | `qualify-disposable-writer.ps1` and the twenty-one modules it loads (W1a's `producer.scripts`: `s8-build.ps1`, `s8-image.ps1`, `s8-image-help.ps1`, `s8-secrets.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-capacity.ps1`, `s8-checkpoint.ps1`, `s8-foundation.ps1`, `s8-rehearsal.ps1`, `s8-safety-probes.ps1`, `s8-cleanup.ps1` and the rest), with phase 1 under `-Mode Image` and phase 2 through the capacity file and the foundation over the fake ARM, its step gates, `-Mode Rehearsal`'s wiring, `-Mode Cleanup`, the live go at each sender and runner, the run folder's admission, the command line's refusals for each mode, each body's shape against `templates.ps1`'s (L3-N1; on pwsh, `templates.ps1`'s own three bodies too), and that no case runs the Azure CLI | 4330 checks | 4326 checks |
 | `s8-scenarios.test.ps1` | `s8-scenarios.ps1`, and sections 1 and 6 of this report | 649 checks | 649 checks |
 | `s8-arm-transport.test.ps1` | `s8-arm-transport.ps1`, including R2b's exact probe PUT/GET admission and pinned owned revisions/executions lists, and the ARM sender's live go (pre-go lane 1, F1) | 1013 checks | 1013 checks |
 | `s8-c4-evidence.test.ps1` | `s8-c4-evidence.ps1`, and its worked vectors (`dd009-s8-c4-evidence.md`) | 553 checks | 553 checks |
@@ -844,6 +844,26 @@ The HA PowerShell suites run as the `ha-powershell` CI job runs them: every `*.t
   - a fresh detached worktree of `41d89c72`, in the four legs of this section: every HA PowerShell suite passes on pwsh (35 runs) and the twenty-four CI suites pass on 5.1, with the counts in the table;
   - `s8-rehearsal.test.ps1`: 153 checks on both shells; its mutants R01-R41 are killed on both, the comment-only control R00 survives, and the always-planned stub fails the suite on both;
   - before the HA merge, the wiring tree's `qualify-disposable-writer.test.ps1` passed 3567 checks on pwsh.
+- **Evidence for L3-N1** (batch 72 lane 3's finding, rated High; the coordinator's ruling, batch 72b; section 1, Bodies), under the same conditions:
+  - red first: HA `7acc113c`'s gate with this commit's suite, cut after the L3-N1 block and counting, evaluated 1045 checks with 109 failed and 2 thrown on pwsh, and 1041, 109 and 2 on Windows PowerShell 5.1:
+    - both throws are the gate's missing field tables, in the drift guard and the walker test;
+    - 103 of the 107 refusal cases fail. The old gate admitted 97 outright: an init container with a literal credential, a probe header, a field at any level, a credential as a tag, a memory size or the writer root, and the rest. It refused the other 6 with another check's message, and one of those echoed the credential, which was the field's name ("bodies.gw unsupported field: vlite-synthetic-…");
+    - the 4 cases that pass refuse with an older check's message by design: a secret's value, a projection's field, a second secrets mount and a literal after the probe's flags;
+    - ValidateInputs and Plan admitted the init container, Plan's output carried its synthetic credential, and phase 2 passed admission.
+  - green, in fresh detached worktrees of `9e7b3a03` with an empty `AZURE_CONFIG_DIR`:
+    - `qualify-disposable-writer.test.ps1` passes 4330 checks on pwsh and 4326 on Windows PowerShell 5.1. pwsh's four more run `templates.ps1`, which needs 7.2: its three bodies against the fixture's, and their admission;
+    - every other HA suite passes on pwsh, and the twenty-four other CI suites pass on 5.1;
+    - `s8-producer-policy.test.ps1` passes 271 checks on both shells with W1a regenerated. Before, it refused the stale policy: "producer: not the approved blob: deploy/azure-container-apps/ha/qualify-disposable-writer.ps1".
+  - mutants, on pwsh: 89 on a focused harness of the suite's own lines (its head through the fixture's admission and round trip, then the whole L3-N1 block: 423 checks), each mutant's files restored and re-hashed after it. 87 are killed, each by its own case or by the walker test at its path:
+    - the walker (W01-W09): off; list items or nested objects skipped; `.Keys` read for `PSBase`, in the walker and at the top level; case ignored, in both; a scalar taken for an object, or an object for a list;
+    - each path's field list dropped: the apps' 22 (LA01-LA22) and the job's 13 (LJ01-LJ13);
+    - `initContainers` and `serviceBinds` (I01, I02, S01, S02): the explicit refusal dropped, or the field admitted;
+    - the probes (P01-P10): the check dropped; headers admitted; or one of the path, the startup bound, the count, the period, the port, the type, the timeout and the success threshold freed;
+    - the values (T01, T02, D01, R01-R12, V01, V02, M01, C01-C03, A01-A03): the tags, the deployment tag, the identity entry, the replica timeout, the revision mode, the ingress values, the traffic, the suffix (any text, or any generation), the grace period, the minimum, the writer's rules, the gateway's rule, the concurrency's grammar and bound, the volumes, gw's data volume, the mounts, the resources (any, off the quarter grid, or any memory), w0's args, gw's args and the writer root;
+    - the order (O01): the shape gate run before the existing checks;
+    - the drift guard (G01-G04): `templates.ps1`'s app container or job configuration gains a field, or the gate's ingress drops `stickySessions`, or its app template admits `initContainers`.
+  - two survive: C00, a comment only, and M02, which is equivalent. M02 drops the check that every volume is mounted. The existing checks already mount each of the role's volumes once: `Assert-VLiteS8SecretProjection` the Secret volume at `/run/vlite`, and `Get-VLiteS8DataVolume` `vlite-data` at `/data` (for w0, and through `Assert-VLiteS8ProbeBody` for drv; gw has none). So the check is defense in depth only.
+  - residual: an app's `revisionSuffix` keeps 12 hex digits the operator chooses (48 bits), and the numbers in their bounds (the grace period, the replicas, the replica timeout, the startup budget, the concurrency and the Consumption pair) are the only other values an operator chooses.
 
 ## 5. Tool-build inputs outside the command (ruling (b))
 
