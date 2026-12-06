@@ -3878,13 +3878,15 @@ try {
     }
     # The coordinator's case: dot-sourced, with a Go seam that admits and phase 1 on a live sender, Image sends nothing.
     # The sender's own check asks the go record (refusing here) before its token or any request, and phase 1 stops there.
+    # T2-2: the sender has both seams (its handler and token runner record any use), so it is no live default.
     & {
         function Get-VLiteS8LocalState { @{ head = $sha; dirty = $false } }
         function Test-VLiteS8Go([string]$Repository, [string]$Head, [string]$Mode, $Now) { $script:F1Log.Add("record $Mode $Head"); throw 's8_go_refused: absent' }
         function global:az { $script:F1Log.Add('az'); throw 'fixture: the token was asked for' }
         try {
             $script:F1Log.Clear()
-            $f1Send = New-VLiteS8ArmSender -GoMode Image -CandidateSha $sha -Handler { $script:F1Log.Add('handler'); throw 'fixture: a request was sent' }
+            $f1Send = New-VLiteS8ArmSender -GoMode Image -CandidateSha $sha -Handler { $script:F1Log.Add('handler'); throw 'fixture: a request was sent' } `
+                -TokenRunner { param([string[]]$Arguments) $script:F1Log.Add('token'); throw 'fixture: the token was asked for' }
             $f1Transport = New-VLiteS8ArmTransport -Send $f1Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
             $f1Paths = @{ LedgerPath = (Join-Path $imageRun 'f1-ledger.jsonl'); BaselinePath = (Join-Path $imageRun 'f1-baseline.json')
                 ReceiptPath = (Join-Path $imageRun 'f1-receipt.json'); HelpPath = (Join-Path $imageRun 'f1-help.txt') }
@@ -4256,7 +4258,9 @@ try {
         'accessToken', '--output', 'tsv', '--only-show-errors')
     Assert ($e3ImageCommands[0].method -ceq 'RUN' -and $e3ImageCommands[0].file -ceq 'az' -and $e3ImageCommands[0].purpose -ceq 'arm-token' -and
         (@($e3ImageCommands[0].arguments) -join ' ') -ceq ($e3Token -join ' ')) 'Phase 1 does not begin with the S8 subscription''s ARM token'
-    $e3Limits = (New-VLiteS8ArmSender -ReadDelete).Module.SessionState.PSVariable.GetValue('limits')
+    # T2-2: a sender with both seams (neither runs here) is no live default; its limits are the live sender's.
+    $e3Limits = (New-VLiteS8ArmSender -ReadDelete -Handler { throw 'fixture: a request was sent' } `
+        -TokenRunner { param([string[]]$Arguments) throw 'fixture: the token was asked for' }).Module.SessionState.PSVariable.GetValue('limits')
     Assert ((@($e3Limits.TokenArguments) -join ' ') -ceq ($e3Token -join ' ')) 'The live sender asks for another token than the planned one'
     Assert (((ConvertTo-E3Lines $e3OneRequests) -join "`n") -ceq ((ConvertTo-E3Lines $e3ImageCommands) -join "`n")) "Phase 1's ARM requests differ from its command list:`n$((ConvertTo-E3Lines $e3OneRequests) -join "`n")"
     $e3Worktree = $e3OneCalls[0].arguments[-2]
