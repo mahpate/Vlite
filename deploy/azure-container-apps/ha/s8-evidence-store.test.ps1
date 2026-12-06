@@ -661,7 +661,7 @@ Assert (${function:New-VLiteS8EvidenceSender}.ToString().Contains('& az @Argumen
 # Pre-go lane 1, F1: the sender is built for one go mode and candidate, and its first request checks that go before the
 # method, the URL and the token: a refusal reaches neither the token runner nor the network and is checked again next
 # time; a passed check is not repeated.
-foreach ($case in @(@{}, @{ GoMode = 'Run'; CandidateSha = $liveCandidate }, @{ GoMode = 'Rehearsal'; CandidateSha = ('C' * 40) })) {
+foreach ($case in @(@{}, @{ GoMode = 'Postflight'; CandidateSha = $liveCandidate }, @{ GoMode = 'Rehearsal'; CandidateSha = ('C' * 40) })) {
     $message = ''
     try { $null = New-VLiteS8EvidenceSender 60 $runner $offline $clockBlock @case } catch { $message = $_.Exception.Message }
     Assert ($message -cmatch '\As8_go_refused: live: no (go mode|candidate)') "sender: built without a go mode and candidate: '$message'"
