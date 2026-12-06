@@ -241,6 +241,25 @@ Use-FixtureCapabilities {
         Same $approved.run_actor.object_id_sha256 (Get-VLiteS8Sha256 ([Text.Encoding]::ASCII.GetBytes('22222222-2222-4222-8222-222222222222'))) 'the object hash'
         $approvedBytes = Get-VLiteS8AcceptorPolicyBytes -Root $root -Status approved -RunActor $script:FixtureActor -CapacityRecords @($script:FixtureRecord)
         Assert-VLiteS8AcceptorPolicyFile $approvedBytes $root
+        # -WritePolicy's bytes keep the committed file's own status and approval inputs: a regeneration never turns the
+        # approved policy back into a draft, and a draft stays the draft.
+        Same ([Convert]::ToBase64String((Get-VLiteS8AcceptorPolicyRewrite $approvedBytes $root))) ([Convert]::ToBase64String($approvedBytes)) 'a regeneration reverted the approved policy'
+        $draftBytes = Get-VLiteS8AcceptorPolicyBytes -Root $root
+        Same ([Convert]::ToBase64String((Get-VLiteS8AcceptorPolicyRewrite $draftBytes $root))) ([Convert]::ToBase64String($draftBytes)) 'a regeneration changed the draft'
+        Same ([Convert]::ToBase64String((Get-VLiteS8AcceptorPolicyRewrite $null $root))) ([Convert]::ToBase64String($draftBytes)) 'a first regeneration is not the draft'
+        # The derived sections still follow the checkout: a new required case is regenerated into the approved policy.
+        $moreCases = New-Fixture @{ 'tests/authority_bootstrap_azurite.rs' = $script:FixtureFiles['tests/authority_bootstrap_azurite.rs'] + "`n#[test]`n#[ignore = `"needs Azurite`"]`nfn boot_three() {`n}`n" }
+        try {
+            $rewritten = Get-VLiteS8AcceptorPolicyRewrite $approvedBytes $moreCases
+            Assert (-not [string]::Equals([Convert]::ToBase64String($rewritten), [Convert]::ToBase64String($approvedBytes), [StringComparison]::Ordinal)) 'a regeneration kept stale derived sections'
+            Assert-VLiteS8AcceptorPolicyFile $rewritten $moreCases
+            $document = ConvertFrom-VLiteS8Json ([Text.Encoding]::ASCII.GetString($rewritten))
+            Same "$($document.status)/$($document.run_actor.object_id_sha256)/$($document.capacity.approved_records -join ',')" `
+                "approved/$($script:FixtureActor.object_id_sha256)/$script:FixtureRecord" 'a regeneration dropped the approval inputs'
+        } finally { Remove-Fixture $moreCases }
+        foreach ($unreadable in @('{"status":', '{}', '[]', ([string][char]0xFEFF + '{}'))) {
+            Refuses { Get-VLiteS8AcceptorPolicyRewrite ([Text.Encoding]::UTF8.GetBytes($unreadable)) $root } 's8_acceptor_policy_refused: the committed policy is unreadable; restore it from git before regenerating'
+        }
         Refuses { New-VLiteS8AcceptorPolicy -Root $root -Status approved -CapacityRecords @($script:FixtureRecord) } 's8_acceptor_policy_refused: approval: the run actor is a placeholder'
         Refuses { New-VLiteS8AcceptorPolicy -Root $root -Status approved -RunActor (ConvertTo-VLiteS8AcceptorRunActor '11111111-1111-4111-8111-111111111111' $script:VLiteS8AcceptorZeroGuid) -CapacityRecords @($script:FixtureRecord) } `
             's8_acceptor_policy_refused: approval: the run actor is a placeholder'
@@ -286,7 +305,11 @@ Same (Get-CaseSha256 $real.capabilities[2].required_cases) '138afb875070455c50cd
 # server_writer_authority_cli 1.
 Same (Get-CaseSha256 $real.capabilities[0].required_cases) 'a4ba1c59b1478f9b5961c60b5e50d3f9355381fffc8647b4bf3d8f3ca42d46f7' 'the s2-c cases are not S2''s 134'
 $path = Join-Path $script:RealRoot ($script:VLiteS8AcceptorPolicyPath.Replace('/', [IO.Path]::DirectorySeparatorChar))
-if ($WritePolicy) { [IO.File]::WriteAllBytes($path, (Get-VLiteS8AcceptorPolicyBytes -Root $script:RealRoot)) }
+if ($WritePolicy) {
+    $committed = $null
+    if ([IO.File]::Exists($path)) { $committed = [IO.File]::ReadAllBytes($path) }
+    [IO.File]::WriteAllBytes($path, (Get-VLiteS8AcceptorPolicyRewrite $committed $script:RealRoot))
+}
 Assert ([IO.File]::Exists($path)) 'the acceptor policy is missing: run s8-acceptor-policy.test.ps1 -WritePolicy'
 $message = Get-Message { Assert-VLiteS8AcceptorPolicyFile ([IO.File]::ReadAllBytes($path)) $script:RealRoot }
 Assert ([string]::Equals($message, '', [StringComparison]::Ordinal)) "the committed acceptor policy is stale ($message): run s8-acceptor-policy.test.ps1 -WritePolicy, and land it for approval"
@@ -327,7 +350,10 @@ if ($Mutants) {
         @('W30', '[Collections.Generic.HashSet[string]]::new([string[]](Get-VLiteS8AcceptorTestFunctions $Root $scope), [StringComparer]::Ordinal)',
             '[Collections.Generic.HashSet[string]]::new([string[]](Get-VLiteS8AcceptorTestFunctions $Root $scope -Nested -Cfgs $cfgs), [StringComparer]::Ordinal)'),
         @('W31', 'if ($line.Contains(''#[cfg'')) { $line.Trim() }', 'if ($line.Contains(''#[cfg'')) { $line }'),
-        @('W32', 'if ($line.Contains(''#[cfg'')) { $line.Trim() }', 'if ($line.Contains(''#[cfg('')) { $line.Trim() }')
+        @('W32', 'if ($line.Contains(''#[cfg'')) { $line.Trim() }', 'if ($line.Contains(''#[cfg('')) { $line.Trim() }'),
+        # -WritePolicy's rewrite: today's draft-only regeneration, and an unreadable committed file admitted as an object.
+        @('W33', '$bytes = Get-VLiteS8AcceptorPolicyBytes -Root $Root -Status ([string]$policy.status) -RunActor $policy.run_actor -CapacityRecords ([string[]]@($policy.capacity.approved_records))', '$bytes = Get-VLiteS8AcceptorPolicyBytes -Root $Root'),
+        @('W34', 'if ($policy -isnot [Collections.IDictionary] -or $policy.run_actor -isnot [Collections.IDictionary] -or $policy.capacity -isnot [Collections.IDictionary]) { throw $refusal }', 'if ($policy -isnot [Collections.IDictionary]) { throw $refusal }')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-acceptor-mutants-' + [guid]::NewGuid().ToString('N'))
     $MutantIds = @($MutantIds | ForEach-Object { $_ -split ',' } | Where-Object { $_ })

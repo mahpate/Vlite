@@ -465,7 +465,8 @@ and from its PUT on any exception spends the eligibility before it propagates, s
 stop even in a caller of its own that catches it (N1).
 
 `-Mode Plan` lists each probe's requests in its `rehearsal=` list (R2c, [`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)),
-on the same targets: `Get-VLiteS8SafetyProbePlanTargets` applies this choice at plan time. The imported registry has no
+on the same targets, in the run order (the grant last): `Get-VLiteS8SafetyProbePlanTargets` applies this choice at plan
+time. The imported registry has no
 requests there, since the run never sends it any. Each PUT names its body as the target's creation and that creation's
 operation (a job's may be a retry's, as the ledger shows), and each is followed by the operation polls a 2xx would
 start. The qualify suite runs the probes on a phase-2 run's resources and checks that they send exactly the listed

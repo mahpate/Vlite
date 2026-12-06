@@ -604,9 +604,14 @@ function Get-VLiteS8SafetyProbeCommands($Plan) {
     # one PUT of the target's creation with the kind's one header, the polls of an operation a 2xx names, then the same
     # reads after it. The PUT sends the bytes the run's create sent, which only the transport that confirmed that create
     # holds, in this process; so the imported registry, which phase 1's process created, is never sent a request and has
-    # none here. A probe that changed its target, or any 2xx, stops the probing.
+    # none here. A probe that changed its target, or any 2xx, stops the probing. The targets come in the runner's order:
+    # the table's, with the grant ($script:VLiteS8SafetyProbeLast) last (the coordinator's ruling on call 4).
     $commands = @()
-    foreach ($entry in (Get-VLiteS8SafetyProbePlanTargets $Plan)) {
+    # The list itself (the function returns it with a comma): @() around the call would nest it as one element.
+    $targets = Get-VLiteS8SafetyProbePlanTargets $Plan
+    $ordered = @($targets | Where-Object { -not [string]::Equals([string]$_.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal) }) +
+        @($targets | Where-Object { [string]::Equals([string]$_.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal) })
+    foreach ($entry in $ordered) {
         if ($Plan.imports -is [Collections.IDictionary] -and $Plan.imports.Contains($entry.id)) { continue }
         $type = [string]$entry.type
         $path = Get-VLiteS8ArmExactPath $entry.id

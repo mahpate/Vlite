@@ -209,9 +209,9 @@ The module and the suite were built independently and disagreed. The CI child re
 
 | Check | pwsh 7.6 | Windows PowerShell 5.1 |
 | --- | --- | --- |
-| `s8-evidence-export.test.ps1` | 31119 checks passed | 31119 checks passed |
+| `s8-evidence-export.test.ps1` | 31127 checks passed | 31127 checks passed |
 | `-RedFirst`, against the API stub | 10 checks; the stub fails the happy path's counts | the same |
-| `-Mutants` | EX01-EX14 killed, the control EX00 survives (2879 s) | EX01-EX14 killed, the control EX00 survives (4298 s) |
+| `-Mutants` | EX01-EX14 killed, the control EX00 survives (2879 s); with the 1 GiB total cap, EX15 and EX16 killed and EX00 surviving (457 s) | EX01-EX14 killed, the control EX00 survives (4298 s); with the cap, EX15 and EX16 killed and EX00 surviving (803 s) |
 | `s8-ordinal.test.ps1` | 57 checks; `s8-evidence-export.ps1` has violations=0 | the same |
 
 Each mutant runs the whole suite on a changed copy of the module, and counts as killed only when an assertion
