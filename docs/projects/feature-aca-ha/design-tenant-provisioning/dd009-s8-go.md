@@ -2,7 +2,8 @@
 
 ## Mechanism
 
-Coordinator rulings 1 and 2 allow Image and Rehearsal only after review. They never authorize Run.
+Coordinator rulings 1 and 2 allow Image and Rehearsal only after review. The batch-73 ruling adds Run to the same go,
+one mechanism with no second: a record names the modes it unlocks, so go-2 is one record naming Image and Run.
 The candidate is the go commit itself, not a separate later commit. Its sole parent is the reviewed commit.
 Its only change from that parent adds deploy/azure-container-apps/ha/s8-go.json.
 The record therefore names the reviewed parent without trying to embed its own commit hash.
@@ -22,7 +23,9 @@ There is no grace period at expiry.
 Dot-source deploy/azure-container-apps/ha/s8-go.ps1 to load the two public functions.
 New-VLiteS8GoRecord takes Reviewed and Modes and returns a byte array.
 Reviewed must be 40 lowercase hexadecimal characters.
-Modes must be a nonempty, unique subset of Image and Rehearsal. The constructor sorts them ordinally.
+Modes must be a nonempty, unique subset of Image, Rehearsal and Run. The constructor sorts them ordinally.
+One list holds the three (`$script:VLiteS8GoModes`), and `Test-VLiteS8GoMode` compares a name with it ordinally, for
+the constructor and the gate alike.
 The constructor throws on invalid input and does not modify the supplied modes array.
 
 For a parent whose hash is forty lowercase a characters, the two-mode record is:
@@ -57,7 +60,7 @@ The commands, in order, are:
 Every refusal throws exactly s8_go_refused: followed by a space and the rule name.
 All text comparisons are ordinal and case-sensitive. A failure stops further Git commands.
 
-1. mode: the requested mode is neither Image nor Rehearsal.
+1. mode: the requested mode is not Image, Rehearsal or Run.
 2. head: Head is not exactly 40 lowercase hexadecimal characters.
 3. now: Now is not a UTC DateTime.
 4. repository: git's top level from Repository is not Repository (Test-VLiteS8GitTopLevel), or git cannot report it
@@ -71,7 +74,8 @@ All text comparisons are ordinal and case-sensitive. A failure stops further Git
 11. expired: Now is at or beyond the committer time plus 72 hours.
 
 The record check rejects a byte-order mark, CRLF, whitespace, extra or reordered keys, changed schema,
-uppercase hashes, Run, wrong-case modes, duplicate modes, unsorted modes, and invalid JSON or UTF-8.
+uppercase hashes, a mode outside the three (Postflight), wrong-case modes (run), duplicate modes, unsorted modes, and
+invalid JSON or UTF-8.
 The diff check rejects modifications, renames, and changes to any other file.
 The parents check rejects root commits, merge commits, and a record naming a different parent.
 Git's parent and diff output must have the expected single LF-terminated line.
@@ -84,8 +88,9 @@ Head and the UTC clock as Now. Each first checks the attestation and the rehears
 and that validation refuses a dirty checkout or a HEAD other than candidateSha. The go comes before any Azure call, and
 its refusal is the mode's refusal, with azureCalls=0. Each also admits the run's private folder and the paths it writes
 there before any Azure call: the rehearsal before its validation, Image after its go (lane 1, F4;
-[`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)). Run never asks: it keeps the live refusal until the
-campaign's go.
+[`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)). `-Mode Run`'s transport is built for the Run go
+(`New-VLiteS8LiveTransport -GoMode Run`), so its sender asks for that go before its first request. Until the commit that
+composes the campaign's call, Run still refuses at its start check with the live refusal, before any request.
 
 ## Git environment and checkout binding (L1-F2)
 
@@ -268,22 +273,32 @@ Results on 2026-12-05, after the ordinal guard's fixes (the comparisons are now 
 | PowerShell 7.6.10 | 144 checks passed | G01-G24 killed | G00 survived, 144 checks passed | Failed the suite |
 | Windows PowerShell 5.1 | 144 checks passed | G01-G24 killed | G00 survived, 144 checks passed | Failed the suite |
 
-Before L1-F2, the base suite was 96 checks and the mutants G01-G16.
-Run the file normally for the base suite. Add -Mutants for the twenty-four in-file find-and-replace mutants.
+Batch 73 (Run joins), each run with an empty Azure CLI profile that stayed empty:
+
+| Shell | Base suite | Mutants | Comment-only control | Always-pass stub |
+| --- | --- | --- | --- | --- |
+| PowerShell 7.6.10 | 171 checks passed | G01-G29 killed | G00 survived, 171 checks passed | Failed the suite |
+| Windows PowerShell 5.1 | 171 checks passed | G01-G29 killed | G00 survived, 171 checks passed | Failed the suite |
+
+Before L1-F2, the base suite was 96 checks and the mutants G01-G16. Red first for batch 73: the new suite against the
+module before Run joined failed on both shells with `assertion: expected a go record for Run: s8_go_refused: record`.
+Run the file normally for the base suite. Add -Mutants for the twenty-nine in-file find-and-replace mutants.
 Add -RedFirst to run the always-pass stub first. Both switches can be combined.
 Each changed module is copied to disk and parsed before its suite runs in a fresh process of the same shell.
 A mutant must fail a suite assertion; a broken anchor, syntax error, or setup failure is not counted as a kill.
 G00 changes only a comment and must pass. The red-first stub always approves and fails the first mode refusal.
-Successful base execution prints s8-go: 144 checks passed. Failures exit nonzero.
+Successful base execution prints s8-go: 171 checks passed. Failures exit nonzero.
 
-The suite covers both modes, both single-mode records, every refusal, raw CRLF and byte-order-mark records,
-Run, unsorted and duplicate modes, uppercase hashes, root and merge go commits, and another changed file.
+The suite covers all three modes, each single-mode record, go-2's Image and Run record, every refusal, raw CRLF and
+byte-order-mark records, a mode outside the three, run and RUN, unsorted and duplicate modes, uppercase hashes, root
+and merge go commits, and another changed file.
 It covers a record modified instead of added, exactly 72 hours versus one second before expiry,
 301 seconds versus 300 seconds of clock skew, subsecond precision, and committer rather than author time.
 It also checks rule precedence, exact result order, exact Git arguments, runner failures, and malformed Git output.
 The mutants weaken the mode, head, clock, existence, canonical-byte, named-mode, parent, and diff checks;
 change the time boundaries, window, skew, schema, sorting, and uniqueness; strip the raw stdout byte-order mark;
-or weaken the git environment's strip and the repository binding (G17-G24).
+or weaken the git environment's strip and the repository binding (G17-G24); or drop Run, compare a mode in any case,
+admit a fourth mode, drop the constructor's mode check, or sort the caller's array in place (G25-G29).
 
 ## Residual trust
 
@@ -294,4 +309,5 @@ The caller is responsible for the clean candidate checkout and a trustworthy UTC
 The default runner removes inherited GIT_* variables, as does every other git the harness starts, and the gate binds
 Repository to git's top level (L1-F2). PATH, which chooses git, and git's global and system configuration remain the
 operator's.
-Nothing in this module grants Run, authenticates a coordinator, or replaces the other S8 safety gates.
+A record naming Run unlocks only Run's live go check. Nothing in this module starts a mode, authenticates a
+coordinator, or replaces the other S8 safety gates.

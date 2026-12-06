@@ -22,7 +22,7 @@ function Refuses-Go([scriptblock]$Action, [string]$Rule, [string]$Label) {
 $mutations = [ordered]@{
     G00 = @('# S8 go: the candidate is the record-only child of the reviewed commit.',
         '# S8 go: comment-only control; the candidate is the record-only child of the reviewed commit.')
-    G01 = @("if (-not [string]::Equals(`$Mode, 'Image', [StringComparison]::Ordinal) -and -not [string]::Equals(`$Mode, 'Rehearsal', [StringComparison]::Ordinal)) { Stop-VLiteS8Go 'mode' }", '')
+    G01 = @("if (-not (Test-VLiteS8GoMode `$Mode)) { Stop-VLiteS8Go 'mode' }", '')
     G02 = @("`$Head -cmatch '\A[0-9a-f]{40}\z'", "`$Head -match '\A[0-9a-f]{40}\z'")
     G03 = @("if (`$Now -isnot [DateTime] -or [int]`$Now.Kind -ne [int][DateTimeKind]::Utc) { Stop-VLiteS8Go 'now' }", '')
     G04 = @("`$null = Read-VLiteS8GoGit `$Git `$Repository @('cat-file', '-e', `$object) 'absent'", '')
@@ -48,6 +48,12 @@ $mutations = [ordered]@{
     G22 = @('$named = [IO.Path]::GetFullPath($Repository).TrimEnd(', '$named = $Repository.TrimEnd(')
     G23 = @("`$named = [IO.Path]::GetFullPath(`$Repository).TrimEnd([char[]]@('\', '/'))", '$named = [IO.Path]::GetFullPath($Repository)')
     G24 = @("`$top -cmatch '\A[^\r\n]+\n\z'", '$true')
+    # Batch 73: Run joins the go's modes, compared ordinally by one list for the record and the gate.
+    G25 = @("`$script:VLiteS8GoModes = [string[]]@('Image', 'Rehearsal', 'Run')", "`$script:VLiteS8GoModes = [string[]]@('Image', 'Rehearsal')")
+    G26 = @('[StringComparison]::Ordinal)) { return $true }', '[StringComparison]::OrdinalIgnoreCase)) { return $true }')
+    G27 = @("@('Image', 'Rehearsal', 'Run')", "@('Image', 'Rehearsal', 'Run', 'Postflight')")
+    G28 = @('if (-not (Test-VLiteS8GoMode $sorted[$i]) -or', 'if ($false -or')
+    G29 = @('$sorted = [string[]]$Modes.Clone()', '$sorted = $Modes')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -174,10 +180,14 @@ function Test-VLiteS8Go {
         try { return (Gate-Go -Sha $Sha -Mode $Mode -Now $Now -Git $Git) }
         catch { throw "assertion: expected gate success: $($_.Exception.Message)" }
     }
+    function Record-Go([string]$Reviewed, [string[]]$Modes) {
+        try { return ,(New-VLiteS8GoRecord $Reviewed $Modes) }
+        catch { throw "assertion: expected a go record for $($Modes -join ','): $($_.Exception.Message)" }
+    }
 
     # Start with a refusal so an always-pass stub fails for the intended reason.
-    Refuses-Go { Gate-Go -Mode 'Run' -Sha 'bad' -Now 'bad' } 'mode' 'mode precedes head and now'
-    foreach ($mode in @('image', 'rehearsal', '', 'IMAGE')) {
+    Refuses-Go { Gate-Go -Mode 'Postflight' -Sha 'bad' -Now 'bad' } 'mode' 'mode precedes head and now'
+    foreach ($mode in @('image', 'rehearsal', 'run', 'RUN', 'Run ', '', 'IMAGE', 'Postflight', 'Cleanup', 'Plan')) {
         Refuses-Go { Gate-Go -Mode $mode } 'mode' "mode is ordinal: $mode"
     }
     foreach ($sha in @('bad', $head.ToUpperInvariant(), ($head + "`n"))) {
@@ -343,8 +353,34 @@ function Test-VLiteS8Go {
         Same-Go $result.committedAt '2026-12-01T00:00:00Z' 'committer UTC time'
         Same-Go $result.expiresAt '2026-12-04T00:00:00Z' '72-hour expiry'
     }
-    foreach ($modes in @(@(), @('Run'), @('image'), @('Image', 'Image'), @('Image', 'Run'), @(''))) {
-        Refuses-Go { New-VLiteS8GoRecord $reviewed $modes } 'record' 'constructor rejects invalid modes'
+    # Run joins the go (coordinator ruling, batch 73): a record names it like the others, sorted with them, and the gate
+    # passes Run only for a record that names it. go-2 is one record naming Image and Run.
+    Same-Go $utf8.GetString((Record-Go $reviewed @('Run'))) `
+        ('{"modes":["Run"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/1"}' + "`n") 'single Run bytes'
+    Same-Go $utf8.GetString((Record-Go $reviewed @('Run', 'Rehearsal', 'Image'))) `
+        ('{"modes":["Image","Rehearsal","Run"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/1"}' + "`n") 'three modes sort ordinally'
+    [string[]]$goTwoModes = @('Run', 'Image')
+    $goTwo = Commit-Go (Record-Go $reviewed $goTwoModes)
+    Same-Go ($goTwoModes -join ',') 'Run,Image' 'the constructor does not sort the supplied modes array'
+    foreach ($mode in @('Image', 'Run')) {
+        $result = Accept-Go -Sha $goTwo -Mode $mode
+        Same-Go $result.go $goTwo "go-2's record passes $mode"
+        Same-Go ($result.modes -join ',') 'Image,Run' "go-2's record names Image and Run, sorted ($mode)"
+    }
+    Refuses-Go { Gate-Go -Sha $goTwo -Mode Rehearsal } 'mode-not-named' 'go-2 does not name Rehearsal'
+    $runOnly = Commit-Go (Record-Go $reviewed @('Run'))
+    Same-Go (Accept-Go -Sha $runOnly -Mode Run).go $runOnly 'single Run mode passes'
+    foreach ($mode in @('Image', 'Rehearsal')) {
+        Refuses-Go { Gate-Go -Sha $runOnly -Mode $mode } 'mode-not-named' "a Run-only record does not name $mode"
+    }
+    Refuses-Go { Gate-Go -Mode Run } 'mode-not-named' 'the Image and Rehearsal record does not name Run'
+    $allModes = Commit-Go (Record-Go $reviewed @('Image', 'Rehearsal', 'Run'))
+    foreach ($mode in @('Image', 'Rehearsal', 'Run')) {
+        Same-Go (Accept-Go -Sha $allModes -Mode $mode).go $allModes "the three-mode record passes $mode"
+    }
+    foreach ($modes in @(@(), @('Postflight'), @('image'), @('run'), @('Image', 'Image'), @('Run', 'Run'), @('Image', 'Postflight'),
+        @('Image', 'RUN'), @('Cleanup', 'Run'), @(''))) {
+        Refuses-Go { New-VLiteS8GoRecord $reviewed $modes } 'record' "constructor rejects invalid modes: $($modes -join ',')"
     }
     Refuses-Go { New-VLiteS8GoRecord $reviewed.ToUpperInvariant() @('Image') } 'record' 'constructor rejects uppercase SHA'
     Refuses-Go { New-VLiteS8GoRecord ('a' * 39) @('Image') } 'record' 'constructor rejects short SHA'
@@ -354,7 +390,9 @@ function Test-VLiteS8Go {
         whitespace = $goodText.Replace('{"modes"', '{ "modes"')
         noLF = $goodText.TrimEnd([char]10)
         extraLF = $goodText + "`n"
-        run = $goodText.Replace('"Image"', '"Run"')
+        postflight = $goodText.Replace('"Image"', '"Postflight"')
+        runCase = $goodText.Replace('"Rehearsal"', '"run"')
+        runUnsorted = $goodText.Replace('["Image","Rehearsal"]', '["Run","Image"]')
         unsorted = $goodText.Replace('["Image","Rehearsal"]', '["Rehearsal","Image"]')
         duplicate = $goodText.Replace('["Image","Rehearsal"]', '["Image","Image"]')
         uppercaseSha = $goodText.Replace($reviewed, $reviewed.ToUpperInvariant())
