@@ -189,6 +189,62 @@ $script:VLiteS8Flags = @('--serve-mode', '--gateway-trust-file', '--authority-ta
     '--reader-apply-file', '--writer-profile', '--writer-image-root', '--writer-image-capacity-file')
 # Section 8: the path w0's --writer-image-capacity-file names, its projected capacity secret's file.
 $script:VLiteS8CapacityFilePath = "$script:VLiteS8SecretMount/$($script:VLiteS8SecretFiles['writer-image-capacity-g1'])"
+# Batch 72 lane 3, L3-N1 (coordinator ruling): at every object level a body holds only the fields templates.ps1
+# generates for its role: New-VLiteHaAppTemplate's for w0 (its Writer) and gw (its Gateway), and
+# New-VLiteHaWorkerJobTemplate's for drv. A path names an object ('' is the body, [] a list's items), and its list is
+# the fields that object may hold; a path not listed is a value, pinned in Assert-VLiteS8BodyShape. S8 keeps three
+# of the generator's fields out: a secret's value (a body names its secrets, and the harness injects the values at
+# dispatch) and a volume's storageName and mountOptions (the legacy Azure Files writer's). The qualify suite binds
+# these lists to templates.ps1's own body literals.
+$script:VLiteS8BodyFields = @{
+    app = [ordered]@{
+        '' = @('name', 'location', 'tags', 'identity', 'properties')
+        'tags' = @('vliteHaDeployment', 'vliteHaRole', 'vliteHaProduction', 'vliteHaStorage')
+        'identity' = @('type', 'userAssignedIdentities')
+        'properties' = @('managedEnvironmentId', 'workloadProfileName', 'configuration', 'template')
+        'properties.configuration' = @('activeRevisionsMode', 'secrets', 'ingress')
+        'properties.configuration.secrets[]' = @('name')
+        'properties.configuration.ingress' = @('external', 'targetPort', 'transport', 'allowInsecure', 'additionalPortMappings',
+            'stickySessions', 'traffic')
+        'properties.configuration.ingress.stickySessions' = @('affinity')
+        'properties.configuration.ingress.traffic[]' = @('latestRevision', 'weight')
+        'properties.template' = @('revisionSuffix', 'terminationGracePeriodSeconds', 'scale', 'volumes', 'containers')
+        'properties.template.scale' = @('minReplicas', 'maxReplicas', 'rules')
+        'properties.template.scale.rules[]' = @('name', 'http')
+        'properties.template.scale.rules[].http' = @('metadata')
+        'properties.template.scale.rules[].http.metadata' = @('concurrentRequests')
+        'properties.template.volumes[]' = @('name', 'storageType', 'secrets')
+        'properties.template.volumes[].secrets[]' = @('secretRef', 'path')
+        'properties.template.containers[]' = @('name', 'image', 'command', 'args', 'env', 'resources', 'volumeMounts', 'probes')
+        'properties.template.containers[].env[]' = @('name', 'value')
+        'properties.template.containers[].resources' = @('cpu', 'memory')
+        'properties.template.containers[].volumeMounts[]' = @('volumeName', 'mountPath')
+        'properties.template.containers[].probes[]' = @('type', 'httpGet', 'periodSeconds', 'timeoutSeconds', 'successThreshold',
+            'failureThreshold')
+        'properties.template.containers[].probes[].httpGet' = @('path', 'port')
+    }
+    job = [ordered]@{
+        '' = @('name', 'location', 'tags', 'identity', 'properties')
+        'tags' = @('vliteHaDeployment', 'vliteHaRole', 'vliteHaProduction', 'vliteHaStorage')
+        'identity' = @('type', 'userAssignedIdentities')
+        'properties' = @('environmentId', 'workloadProfileName', 'configuration', 'template')
+        'properties.configuration' = @('triggerType', 'replicaTimeout', 'replicaRetryLimit', 'manualTriggerConfig', 'secrets')
+        'properties.configuration.manualTriggerConfig' = @('parallelism', 'replicaCompletionCount')
+        'properties.configuration.secrets[]' = @('name')
+        'properties.template' = @('volumes', 'containers')
+        'properties.template.volumes[]' = @('name', 'storageType', 'secrets')
+        'properties.template.volumes[].secrets[]' = @('secretRef', 'path')
+        'properties.template.containers[]' = @('name', 'image', 'command', 'args', 'env', 'resources', 'volumeMounts')
+        'properties.template.containers[].resources' = @('cpu', 'memory')
+        'properties.template.containers[].volumeMounts[]' = @('volumeName', 'mountPath')
+    }
+}
+# L3-N1: the writer image root is the template's, /data/writer-images on the vlite-data EmptyDir (dd009-s2-interface.md
+# section 5). Any other direct child of /data would carry its name into w0's and drv's command lines.
+$script:VLiteS8WriterImageRoot = '/data/writer-images'
+# L3-N1: an app's revision suffix, if it has one, is deploy.ps1's for templates.ps1: g<secret generation>-<12 lowercase
+# hex digits>.
+$script:VLiteS8RevisionSuffix = "\Ag$([int]$script:VLiteS8SecretGeneration)-[0-9a-f]{12}\z"
 $script:VLiteS8ImageRepository = 'vlite-s8'
 $script:VLiteS8DockerTarget = 'api'
 $script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'runActor', 'candidateSha', 'harnessSha', 'image', 'collector',
@@ -584,8 +640,11 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     $label = "bodies.$Role"
     $ids = $Context.ids
     if ($Body -isnot [Collections.IDictionary]) { throw "$label must be a JSON object" }
-    foreach ($key in @($Body.Keys)) {
-        if ($key -cnotin @('name', 'location', 'tags', 'identity', 'properties')) { throw "$label unsupported field: $key" }
+    # PSBase: a body field named keys would otherwise stand in for the body's own keys. L3-N1: the refusal names no field.
+    foreach ($key in @($Body.PSBase.Keys)) {
+        if ([string]$key -cnotin @('name', 'location', 'tags', 'identity', 'properties')) {
+            throw "$label unsupported field: templates.ps1 generates only name, location, tags, identity and properties at a body's top level, and no other field is admitted (L3-N1)"
+        }
     }
     $job = $Role -ceq 'drv'
     $resourceId = if ($job) { $ids.job } else { $ids.apps[$Role] }
@@ -752,6 +811,205 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
         }
         # F2d ruling 1: drv's own template is the capacity probe on the writers' volume spec.
         { [string]::Equals($_, 'drv', [StringComparison]::Ordinal) } { Assert-VLiteS8ProbeBody $Body $arguments $Context $label }
+    }
+    Assert-VLiteS8BodyShape $Role $Body $Context $label
+}
+
+function Test-VLiteS8Text($Value, [string]$Expected) {
+    return ($Value -is [string] -and [string]::Equals($Value, $Expected, [StringComparison]::Ordinal))
+}
+
+function Assert-VLiteS8BodyFields($Value, [string]$Path, [string]$Where, [Collections.IDictionary]$Fields, [string]$Label) {
+    # L3-N1: one object of a body holds only its path's fields, and each field that is an object, or a list of them, in
+    # templates.ps1's shape is walked in turn. $Where is the place a refusal names: never a field's name or a value.
+    $at = $Label
+    if ($Where) { $at = "$Label $Where" }
+    if ($Value -isnot [Collections.IDictionary]) { throw "$at must be an object, as templates.ps1 generates it (L3-N1)" }
+    $allowed = [string[]]@($Fields[$Path])
+    # PSBase: a field named keys would otherwise stand in for the object's own keys.
+    foreach ($key in @($Value.PSBase.Keys)) {
+        $name = [string]$key
+        if ($allowed -cnotcontains $name) {
+            throw "$at has an unsupported field: templates.ps1 generates only $($allowed -join ', ') there for this role, and no other field is admitted, so no literal reaches the plan, its output or evidence (L3-N1)"
+        }
+        $child = $name
+        if ($Path) { $child = "$Path.$name" }
+        $place = $name
+        if ($Where) { $place = "$Where.$name" }
+        if ($Fields.Contains("$child[]")) {
+            $items = $Value[$key]
+            if ($items -isnot [array]) { throw "$Label $place must be a list, as templates.ps1 generates it (L3-N1)" }
+            for ($i = 0; $i -lt $items.Count; $i++) { Assert-VLiteS8BodyFields $items[$i] "$child[]" "$place[$i]" $Fields $Label }
+        } elseif ($Fields.Contains($child)) {
+            Assert-VLiteS8BodyFields $Value[$key] $child $place $Fields $Label
+        }
+    }
+}
+
+function Test-VLiteS8TemplateProbe($Probe, [string]$Type, [string]$Path, [long]$Period, [long]$Failures, [long]$MostFailures) {
+    # One of templates.ps1's app probes, field for field: an httpGet on port 8080 with its fixed timings.
+    if ($Probe -isnot [Collections.IDictionary] -or
+        (Get-VLiteS8SortedKeys $Probe) -cne 'failureThreshold,httpGet,periodSeconds,successThreshold,timeoutSeconds,type') { return $false }
+    $get = $Probe.httpGet
+    return ((Test-VLiteS8Text $Probe.type $Type) -and $get -is [Collections.IDictionary] -and (Get-VLiteS8SortedKeys $get) -ceq 'path,port' -and
+        (Test-VLiteS8Text $get.path $Path) -and (Test-VLiteS8Int $get.port 8080 8080) -and (Test-VLiteS8Int $Probe.periodSeconds $Period $Period) -and
+        (Test-VLiteS8Int $Probe.timeoutSeconds 3 3) -and (Test-VLiteS8Int $Probe.successThreshold 1 1) -and
+        (Test-VLiteS8Int $Probe.failureThreshold $Failures $MostFailures))
+}
+
+function Assert-VLiteS8BodyShape([string]$Role, $Body, [Collections.IDictionary]$Context, [string]$Label) {
+    # Batch 72 lane 3, L3-N1 (coordinator ruling): a body is the shape templates.ps1 generates for its role at every
+    # object level, so no literal (a credential above all) reaches the plan, Plan's output, the ledger hash, the ARM PUT,
+    # a step or request job, or evidence. Each value is the template's, the run's, or a number in the template's bounds.
+    # A refusal names the field's place, never a field the template lacks or a value.
+    $job = [string]::Equals($Role, 'drv', [StringComparison]::Ordinal)
+    $kind = 'app'
+    if ($job) { $kind = 'job' }
+    $properties = $Body.properties
+    $configuration = $properties.configuration
+    $template = $properties.template
+    $container = $template.containers[0]
+    # An init container would run outside the vlite container's image, command, env and args checks, and a service
+    # binding would add env the env check never sees. templates.ps1 generates neither.
+    if ($template.Contains('initContainers')) {
+        throw "$Label properties.template.initContainers is refused: templates.ps1 generates no init container, and one would run outside the vlite container's image, command, env and args checks (L3-N1)"
+    }
+    if ($template.Contains('serviceBinds')) {
+        throw "$Label properties.template.serviceBinds is refused: templates.ps1 binds no service, and a binding would add env the env check never sees (L3-N1)"
+    }
+    # An app's probes, if it has them, are templates.ps1's three: Startup's failureThreshold is its startup budget over
+    # the 10-second period, which templates.ps1 bounds to 10..100 s. The job has none.
+    if (-not $job -and $container.Contains('probes')) {
+        $probes = $container.probes
+        if ($probes -isnot [array] -or $probes.Count -ne 3 -or
+            -not (Test-VLiteS8TemplateProbe $probes[0] 'Startup' '/ready' 10 1 10) -or
+            -not (Test-VLiteS8TemplateProbe $probes[1] 'Readiness' '/ready' 5 3 3) -or
+            -not (Test-VLiteS8TemplateProbe $probes[2] 'Liveness' '/health' 30 3 3)) {
+            throw "$Label properties.template.containers[0].probes must be exactly templates.ps1's: Startup and Readiness on httpGet /ready and Liveness on /health, port 8080, with its timings (periods 10, 5 and 30 s; timeout 3 s; success 1; failures 1-10, 3 and 3), and no httpHeaders or other field (L3-N1)"
+        }
+    }
+    Assert-VLiteS8BodyFields $Body '' '' $script:VLiteS8BodyFields[$kind] $Label
+    # Values: each is templates.ps1's derivation for this role and run.
+    if ($Body.Contains('tags')) {
+        $templateRole = 'writer'
+        $storage = 'unqualified-disposable-local'
+        if ($job) { $templateRole = 'worker'; $storage = 'unqualified-azure-files' }
+        elseif ([string]::Equals($Role, 'gw', [StringComparison]::Ordinal)) { $templateRole = 'gateway' }
+        $derived = @{ vliteHaDeployment = @($Context.deploymentId, 'identity.deploymentId'); vliteHaRole = @($templateRole, $templateRole)
+            vliteHaProduction = @('false', 'false'); vliteHaStorage = @($storage, $storage) }
+        foreach ($key in @($Body.tags.PSBase.Keys)) {
+            $pair = $derived[[string]$key]
+            if (-not (Test-VLiteS8Text $Body.tags[$key] ([string]$pair[0])) -or $pair[0] -isnot [string]) {
+                throw "$Label tags.$key must be $($pair[1]), as templates.ps1 derives it for this role (L3-N1)"
+            }
+        }
+    }
+    $assigned = @($Body.identity.userAssignedIdentities.PSBase.Values)
+    if ($assigned.Count -ne 1 -or $assigned[0] -isnot [Collections.IDictionary] -or @($assigned[0].PSBase.Keys).Count -ne 0) {
+        throw "$Label identity.userAssignedIdentities must map its run identity to an empty object, as templates.ps1 does (L3-N1)"
+    }
+    if ($job) {
+        if ($configuration.Contains('replicaTimeout') -and -not (Test-VLiteS8Int $configuration.replicaTimeout 300 14400)) {
+            throw "$Label properties.configuration.replicaTimeout must be whole seconds from 300 to 14400, as templates.ps1 bounds it (L3-N1)"
+        }
+    } else {
+        if ($configuration.Contains('activeRevisionsMode') -and -not (Test-VLiteS8Text $configuration.activeRevisionsMode 'Single')) {
+            throw "$Label properties.configuration.activeRevisionsMode must be Single, as templates.ps1 generates it (L3-N1)"
+        }
+        if ($configuration.Contains('ingress')) {
+            $ingress = $configuration.ingress
+            $traffic = $ingress.traffic
+            if (($ingress.Contains('targetPort') -and -not (Test-VLiteS8Int $ingress.targetPort 8080 8080)) -or
+                ($ingress.Contains('transport') -and -not (Test-VLiteS8Text $ingress.transport 'http')) -or
+                ($ingress.Contains('allowInsecure') -and ($ingress.allowInsecure -isnot [bool] -or $ingress.allowInsecure)) -or
+                ($ingress.Contains('additionalPortMappings') -and ($ingress.additionalPortMappings -isnot [array] -or $ingress.additionalPortMappings.Count -ne 0)) -or
+                ($ingress.Contains('stickySessions') -and -not (Test-VLiteS8Text $ingress.stickySessions.affinity 'none')) -or
+                ($ingress.Contains('traffic') -and ($traffic.Count -ne 1 -or (Get-VLiteS8SortedKeys $traffic[0]) -cne 'latestRevision,weight' -or
+                    $traffic[0].latestRevision -isnot [bool] -or -not $traffic[0].latestRevision -or -not (Test-VLiteS8Int $traffic[0].weight 100 100)))) {
+                throw "$Label properties.configuration.ingress must hold templates.ps1's values: targetPort 8080, transport http, allowInsecure false, no additionalPortMappings, stickySessions affinity none, and all traffic to the latest revision (L3-N1)"
+            }
+        }
+        if ($template.Contains('revisionSuffix') -and ($template.revisionSuffix -isnot [string] -or $template.revisionSuffix -cnotmatch $script:VLiteS8RevisionSuffix)) {
+            throw "$Label properties.template.revisionSuffix must be deploy.ps1's g$([int]$script:VLiteS8SecretGeneration)-<12 lowercase hex digits>, so it carries no other text (L3-N1)"
+        }
+        if ($template.Contains('terminationGracePeriodSeconds') -and -not (Test-VLiteS8Int $template.terminationGracePeriodSeconds 1 3600)) {
+            throw "$Label properties.template.terminationGracePeriodSeconds must be whole seconds from 1 to 3600, as templates.ps1 bounds it (L3-N1)"
+        }
+        $scale = $template.scale
+        if ($scale.Contains('minReplicas') -and -not (Test-VLiteS8Int $scale.minReplicas 1 ([long]$scale.maxReplicas))) {
+            throw "$Label properties.template.scale.minReplicas must be a whole number from 1 to its maxReplicas, as templates.ps1 generates it (L3-N1)"
+        }
+        if ($scale.Contains('rules')) {
+            $rules = $scale.rules
+            if ([string]::Equals($Role, 'w0', [StringComparison]::Ordinal)) {
+                if ($rules.Count -ne 0) { throw "$Label properties.template.scale.rules must be empty, as templates.ps1's writer's are (L3-N1)" }
+            } else {
+                $metadata = $null
+                if ($rules.Count -eq 1 -and $rules[0].http -is [Collections.IDictionary] -and $rules[0].http.metadata -is [Collections.IDictionary]) {
+                    $metadata = $rules[0].http.metadata
+                }
+                if ($null -eq $metadata -or (Get-VLiteS8SortedKeys $rules[0]) -cne 'http,name' -or -not (Test-VLiteS8Text $rules[0].name 'gateway-http') -or
+                    (Get-VLiteS8SortedKeys $rules[0].http) -cne 'metadata' -or (Get-VLiteS8SortedKeys $metadata) -cne 'concurrentRequests' -or
+                    $metadata.concurrentRequests -isnot [string] -or $metadata.concurrentRequests -cnotmatch '\A[1-9][0-9]{0,9}\z' -or
+                    [long]$metadata.concurrentRequests -gt 2147483647) {
+                    throw "$Label properties.template.scale.rules must be templates.ps1's one gateway-http rule, its http.metadata.concurrentRequests a count from 1 to 2147483647 in decimal (L3-N1)"
+                }
+            }
+        }
+    }
+    # The volumes are templates.ps1's for the role: the vlite-config Secret volume, and for w0 and drv the vlite-data
+    # EmptyDir, each once and mounted once at its path.
+    $named = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($volume in @($template.volumes)) {
+        $expected = @('vlite-data', 'name,storageType')
+        if (Test-VLiteS8Text $volume.storageType 'Secret') { $expected = @('vlite-config', 'name,secrets,storageType') }
+        if (-not (Test-VLiteS8Text $volume.name $expected[0]) -or (Get-VLiteS8SortedKeys $volume) -cne $expected[1] -or -not $named.Add($expected[0]) -or
+            ([string]::Equals($Role, 'gw', [StringComparison]::Ordinal) -and [string]::Equals($expected[0], 'vlite-data', [StringComparison]::Ordinal))) {
+            throw "$Label properties.template.volumes must be templates.ps1's for this role: the vlite-config Secret volume (name, storageType and secrets) and, for w0 and drv only, the vlite-data EmptyDir (name and storageType), each once (L3-N1)"
+        }
+    }
+    $paths = @{ 'vlite-config' = $script:VLiteS8SecretMount; 'vlite-data' = '/data' }
+    $mounted = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($mount in @($container.volumeMounts)) {
+        if ((Get-VLiteS8SortedKeys $mount) -cne 'mountPath,volumeName' -or $mount.volumeName -isnot [string] -or -not $named.Contains($mount.volumeName) -or
+            -not (Test-VLiteS8Text $mount.mountPath $paths[$mount.volumeName]) -or -not $mounted.Add($mount.volumeName)) {
+            throw "$Label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at $script:VLiteS8SecretMount and, with its volume, vlite-data at /data, each once (L3-N1)"
+        }
+    }
+    if ($mounted.Count -ne $named.Count) {
+        throw "$Label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at $script:VLiteS8SecretMount and, with its volume, vlite-data at /data, each once (L3-N1)"
+    }
+    if ($container.Contains('resources')) {
+        $resources = $container.resources
+        $cpu = $resources.cpu
+        $valid = (Get-VLiteS8SortedKeys $resources) -ceq 'cpu,memory' -and ($cpu -is [int] -or $cpu -is [long] -or $cpu -is [double] -or $cpu -is [decimal])
+        if ($valid) {
+            # templates.ps1's Consumption pairs: 0.25 to 2 vCPUs in steps of 0.25, and twice that in Gi, written either way.
+            $cores = [decimal]$cpu
+            $quarters = $cores * 4
+            $memory = $cores * 2
+            $valid = $quarters -eq [decimal]::Truncate($quarters) -and $quarters -ge 1 -and $quarters -le 8 -and $resources.memory -is [string] -and
+                ([string]::Equals($resources.memory, $memory.ToString('0.0#', [Globalization.CultureInfo]::InvariantCulture) + 'Gi', [StringComparison]::Ordinal) -or
+                [string]::Equals($resources.memory, $memory.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture) + 'Gi', [StringComparison]::Ordinal))
+        }
+        if (-not $valid) {
+            throw "$Label properties.template.containers[0].resources must be one of templates.ps1's Consumption pairs: cpu 0.25 to 2 in steps of 0.25, and memory twice that in Gi (L3-N1)"
+        }
+    }
+    # The command line: w0's and gw's are templates.ps1's, word for word (drv's is the capacity probe, F2d ruling 1).
+    if (-not $job) {
+        $expectedArgs = @('gateway', '--config', "$script:VLiteS8SecretMount/gateway.json")
+        $line = 'gateway command line, gateway --config /run/vlite/gateway.json'
+        if ([string]::Equals($Role, 'w0', [StringComparison]::Ordinal)) {
+            $expectedArgs = @('--writer-profile', $script:VLiteS8WriterProfile, '--writer-image-root', $script:VLiteS8WriterImageRoot,
+                '--writer-image-capacity-file', $script:VLiteS8CapacityFilePath, '--serve-mode', 'writer', '--bind', '0.0.0.0:8080', '--allow-remote',
+                '--gateway-trust-file', "$script:VLiteS8SecretMount/trust.json", '--durability', 'full',
+                '--authority-target-file', "$script:VLiteS8SecretMount/archive-target.json", '--archive-policy-file', "$script:VLiteS8SecretMount/archive-policy.json")
+            $line = "disposable-v1 writer command line, with --writer-image-root $script:VLiteS8WriterImageRoot"
+        }
+        if (-not [string]::Equals((ConvertTo-VLiteS8Canonical @($container.args)), (ConvertTo-VLiteS8Canonical $expectedArgs), [StringComparison]::Ordinal)) {
+            throw "$Label args must be exactly templates.ps1's $($line): no other flag or value is admitted, so no literal reaches the plan, its output or evidence (L3-N1)"
+        }
     }
 }
 
