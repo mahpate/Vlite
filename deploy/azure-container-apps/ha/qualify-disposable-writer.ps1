@@ -299,13 +299,14 @@ function Get-VLiteS8LocalState {
         dirty = [bool](Invoke-VLiteS8Git @('status', '--porcelain', '--untracked-files=all')) }
 }
 
-# Pre-go lane 1, F1: each live sender and runner of Image and Rehearsal checks the go itself, on its first request and
-# before its token, so no seam or direct phase call can send without it. Nothing in the check is injectable: the real
-# state of the executing checkout (clean, its HEAD the candidate), the go at that HEAD for the named mode (Test-VLiteS8Go,
-# s8-go.ps1, with its own git), and the real UTC clock. Fixtures keep fake senders; a suite that builds a live sender
-# shadows Assert-VLiteS8LiveGo, as it shadows az. Postflight and Cleanup need no go, since cleanup must work after one
-# expires: their ARM sender only reads and deletes (New-VLiteS8ArmSender -ReadDelete).
-$script:VLiteS8LiveGoModes = @('Image', 'Rehearsal')
+# Pre-go lane 1, F1: each live sender and runner of Image, Rehearsal and Run checks the go itself, on its first request
+# and before its token, so no seam or direct phase call can send without it. Nothing in the check is injectable: the
+# real state of the executing checkout (clean, its HEAD the candidate), the go at that HEAD for the named mode
+# (Test-VLiteS8Go, s8-go.ps1, with its own git), and the real UTC clock. Fixtures keep fake senders; a suite that builds
+# a live sender shadows Assert-VLiteS8LiveGo, as it shadows az. Postflight and Cleanup need no go, since cleanup must
+# work after one expires: their ARM sender only reads and deletes (New-VLiteS8ArmSender -ReadDelete). Run joins the live
+# go (coordinator ruling, batch 73): one mechanism, the same go record (s8-go.ps1 admits Run).
+$script:VLiteS8LiveGoModes = @('Image', 'Rehearsal', 'Run')
 
 function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) {
     if ([Array]::IndexOf([string[]]$script:VLiteS8LiveGoModes, $Mode) -lt 0) { throw "s8_go_refused: live: no go mode $Mode" }
@@ -2964,13 +2965,19 @@ function New-VLiteS8ReadOnlyTransport([scriptblock]$Transport, [hashtable]$Count
 
 function New-VLiteS8LiveTransport([string]$RunId, $RunActor, [string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete) {
     # The live ARM transport over the run's exact IDs, with an Azure CLI token for the S8 subscription. The CLI builds it
-    # for Rehearsal, whose sender checks the go (-GoMode Rehearsal with the candidate), and for Postflight and Cleanup,
-    # which need no go: their sender only reads and deletes (-ReadDelete; pre-go lane 1, F1).
+    # for Rehearsal and Run, whose senders check the go (-GoMode with the candidate), and for Postflight and Cleanup,
+    # which need no go: their sender only reads and deletes (-ReadDelete; pre-go lane 1, F1). Only Run's transport names
+    # the run's own w0 and gw as its fault apps (-RunFaultIds, batch 73), so no other takes a revision action.
     $resources = Get-VLiteS8PlanResources $RunId
     $grants = Get-VLiteS8PlanGrants $RunId $RunActor
     $owned = @(foreach ($entry in @($resources) + @($grants)) { $entry.id })
     $sender = New-VLiteS8ArmSender -GoMode $GoMode -CandidateSha $CandidateSha -ReadDelete:$ReadDelete
-    return (New-VLiteS8ArmTransport -Send $sender -OwnedIds $owned -RunTokens @($RunId))
+    $faults = [string[]]@()
+    if ([string]::Equals($GoMode, 'Run', [StringComparison]::Ordinal) -and -not $ReadDelete) {
+        $ids = Get-VLiteS8RunIds $RunId
+        $faults = [string[]]@($ids.apps['w0'], $ids.apps['gw'])
+    }
+    return (New-VLiteS8ArmTransport -Send $sender -OwnedIds $owned -RunTokens @($RunId) -RunFaultIds $faults)
 }
 
 function New-VLiteS8ImageLiveTransport($Plan, [string]$GoMode, [switch]$ReadDelete) {
@@ -3200,16 +3207,17 @@ if ($MyInvocation.InvocationName -ne '.') {
         $inputs = Read-VLiteS8Json $path
         # Each live transport is built offline; its first request takes the Azure CLI token. Inputs a mode can't plan
         # leave it unbuilt: the mode's own checks refuse them first, in its order, and a request would get this reason.
-        # Pre-go lane 1, F1: Image's and Rehearsal's senders check their go before their first request; Postflight's and
-        # Cleanup's only read and delete.
+        # Pre-go lane 1, F1: Image's, Rehearsal's and Run's senders check their go before their first request; Postflight's
+        # and Cleanup's only read and delete. Run's transport is built like Rehearsal's, for the Run go; Run still refuses
+        # at its start check until the campaign's call is composed (VLiteS8LiveRefusal), before any request.
         $transport = { throw 'offline Azure transport forbidden' }
         try {
             # Phase 1's own transport for phase 1's files (its plan owns exactly the run ACR), as Image built it.
             $phaseOne = $inputs -is [Collections.IDictionary] -and $inputs.schema -ceq 's8-image-inputs'
             if ($Mode -cin @('Postflight', 'Cleanup') -and $phaseOne) { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -ReadDelete }
             elseif ($Mode -cin @('Postflight', 'Cleanup')) { $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -ReadDelete }
-            elseif ($Mode -ceq 'Rehearsal') {
-                $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -GoMode 'Rehearsal' -CandidateSha ([string]$inputs.candidateSha)
+            elseif ($Mode -cin @('Rehearsal', 'Run')) {
+                $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -GoMode $Mode -CandidateSha ([string]$inputs.candidateSha)
             }
             if ($Mode -ceq 'Image') { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -GoMode 'Image' }
         } catch {

@@ -1456,9 +1456,20 @@ try {
     Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) 'Run did not refuse the live campaign'
     Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') 'Run touched transport or did not refuse'
     # W1b (coordinator ruling, 2026-12-05): Run's start check reads the capacity listing at the candidate (this checkout's
-    # HEAD, whose W1b is still the draft), and its refusal is a start reason. Only Run asks, only for valid inputs, with
-    # the candidate, the capacity record's SHA-256 and this checkout; a listing that passes adds nothing.
-    Assert ($live.reasons -ccontains 's8_capacity_refused: listing: W1b at candidateSha is not approved') "Run did not check the W1b listing: $($live.reasons -join '; ')"
+    # HEAD), and its refusal is a start reason: exactly one listing reason, the one HEAD's W1b decides, read here from git
+    # as the listing reads it (ordinal key and value). The draft is not approved; the approved W1b (batch 73) is, but
+    # does not list this fixture's capacity record. Only Run asks, only for valid inputs, with the candidate, the
+    # capacity record's SHA-256 and this checkout; a listing that passes adds nothing.
+    $w1bDocument = ConvertFrom-VLiteS8Json ([Text.UTF8Encoding]::new($false, $true).GetString(
+            (Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json") -Bytes)))
+    $w1bStatus = $null
+    foreach ($w1bKey in @($w1bDocument.Keys)) { if ([string]::Equals([string]$w1bKey, 'status', [StringComparison]::Ordinal)) { $w1bStatus = $w1bDocument[$w1bKey] } }
+    if ([string]::Equals([string]$w1bStatus, 'draft', [StringComparison]::Ordinal)) { $w1bListing = 's8_capacity_refused: listing: W1b at candidateSha is not approved' }
+    elseif ([string]::Equals([string]$w1bStatus, 'approved', [StringComparison]::Ordinal)) {
+        $w1bListing = 's8_capacity_refused: listing: W1b at candidateSha does not list the capacity record once'
+    } else { throw "W1b at this checkout's HEAD is neither the draft nor approved: $w1bStatus" }
+    $w1bReasons = @($live.reasons | Where-Object { ([string]$_).StartsWith('s8_capacity_refused: listing:', [StringComparison]::Ordinal) })
+    Assert ($w1bReasons.Count -eq 1 -and [string]::Equals([string]$w1bReasons[0], $w1bListing, [StringComparison]::Ordinal)) "Run did not check the W1b listing (W1b is $w1bStatus at HEAD): $($live.reasons -join '; ')"
     $listings = [Collections.Generic.List[string]]::new()
     & {
         function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySha256, [string]$Repository) { $listings.Add("$CandidateSha $CapacitySha256 $Repository") }
@@ -3622,8 +3633,11 @@ try {
     foreach ($case in @(
         @('Postflight', $sha, $f1Clean, '(?-i)\As8_go_refused: live: no go mode Postflight\z', ''),
         @('image', $sha, $f1Clean, '(?-i)\As8_go_refused: live: no go mode image\z', ''),
+        @('run', $sha, $f1Clean, '(?-i)\As8_go_refused: live: no go mode run\z', ''),
         @('Image', ('C' * 40), $f1Clean, '(?-i)\As8_go_refused: live: no candidate\z', ''),
+        @('Run', ('C' * 40), $f1Clean, '(?-i)\As8_go_refused: live: no candidate\z', ''),
         @('Image', $sha, @{ head = $sha; dirty = $true }, $f1Dirty, 'state'),
+        @('Run', $sha, @{ head = $sha; dirty = $true }, $f1Dirty, 'state'),
         @('Image', $sha, @{ head = $sha; dirty = 'False' }, $f1Dirty, 'state'),
         @('Image', $sha, @{ head = $sha; dirty = $null }, $f1Dirty, 'state'),
         @('Rehearsal', $sha, @{ head = ('0' * 40); dirty = $false }, '(?-i)\As8_go_refused: live: the executing checkout''s HEAD is not the candidate\z', 'state'),
@@ -3637,13 +3651,26 @@ try {
     $f1Before = [DateTime]::UtcNow
     Refuses { Invoke-F1LiveGo 'Image' $sha $f1Clean 's8_go_refused: expired' } '(?-i)\As8_go_refused: expired\z'
     $null = Invoke-F1LiveGo 'Rehearsal' $sha $f1Clean ''
+    $null = Invoke-F1LiveGo 'Run' $sha $f1Clean ''
     $f1After = [DateTime]::UtcNow
-    Assert (($script:F1Log -join ',') -ceq "state,go Image $sha True,state,go Rehearsal $sha True" -and $script:F1Now.Count -eq 2 -and
+    Assert (($script:F1Log -join ',') -ceq "state,go Image $sha True,state,go Rehearsal $sha True,state,go Run $sha True" -and $script:F1Now.Count -eq 3 -and
         @($script:F1Now | Where-Object { $_ -isnot [DateTime] -or $_.Kind -ne [DateTimeKind]::Utc -or $_ -lt $f1Before -or $_ -gt $f1After }).Count -eq 0) 'The live go did not ask the go record for the checkout''s HEAD, the mode, this checkout and the real UTC clock'
-    # The check a live sender or runner keeps: built only for a go mode and a candidate; a refusal is never kept, a pass
-    # is not repeated.
-    foreach ($case in @(@('', $sha), @('Run', $sha), @('Postflight', $sha), @('Cleanup', $sha), @('Image', ''), @('Image', ($sha + 'a')))) {
+    # The check a live sender or runner keeps: built only for a go mode, exactly Image, Rehearsal and Run by ordinal name
+    # (Run joined in batch 73), and a candidate, asking nothing when built; a refusal is never kept, a pass is not repeated.
+    Assert ((@($script:VLiteS8LiveGoModes) -join ',') -ceq 'Image,Rehearsal,Run') "The live go's modes are not exactly Image, Rehearsal and Run: $(@($script:VLiteS8LiveGoModes) -join ',')"
+    foreach ($case in @(@('', $sha), @('run', $sha), @('RUN', $sha), @('Postflight', $sha), @('Cleanup', $sha), @('Plan', $sha), @('Image', ''), @('Image', ($sha + 'a')))) {
         Refuses { New-VLiteS8LiveGoCheck $case[0] $case[1] } '(?-i)\As8_go_refused: live: no (go mode|candidate)'
+    }
+    & {
+        function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:F1Log.Add("check $Mode $CandidateSha") }
+        $script:F1Log.Clear()
+        foreach ($f1Mode in 'Image', 'Rehearsal', 'Run') {
+            $f1Built = New-VLiteS8LiveGoCheck $f1Mode $sha
+            Assert ($f1Built -is [scriptblock] -and $script:F1Log.Count -eq 0) "The live check for $f1Mode was not built, or asked its go when built"
+            & $f1Built
+            Assert (($script:F1Log -join ',') -ceq "check $f1Mode $sha") "The live check for $f1Mode asked another go: $($script:F1Log -join ',')"
+            $script:F1Log.Clear()
+        }
     }
     & {
         function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:F1Log.Add("check $Mode $CandidateSha"); if ($script:F1Refuse) { throw 's8_go_refused: fixture' } }
@@ -3680,11 +3707,39 @@ try {
     & {
         function New-VLiteS8LogSender([string]$GoMode, [string]$CandidateSha) { "log $GoMode $CandidateSha" }
         function New-VLiteS8EvidenceSender([string]$GoMode, [string]$CandidateSha) { "evidence $GoMode $CandidateSha" }
-        foreach ($f1Case in @(@('Rehearsal', ('c' * 40)), @('Image', ('d' * 40)))) {
+        foreach ($f1Case in @(@('Rehearsal', ('c' * 40)), @('Image', ('d' * 40)), @('Run', ('e' * 40)))) {
             $f1Built = @(& $defaultPhaseTwoSenders $f1Case[0] $f1Case[1])
             Assert ($f1Built.Count -eq 1 -and (Get-VLiteS8SortedKeys $f1Built[0]) -ceq 'Evidence,Log' -and $f1Built[0].Log -ceq "log $($f1Case -join ' ')" -and
                 $f1Built[0].Evidence -ceq "evidence $($f1Case -join ' ')") "Phase 2's default senders were not built for the mode and candidate given: $(@($f1Built | ForEach-Object { "$($_.Log) | $($_.Evidence)" }) -join '; ')"
         }
+    }
+    # Batch 73 (coordinator ruling 4): the command line's live transport takes a revision action only when it is built for
+    # Run. Its fault apps are then exactly the run's own w0 and gw, and a revision action on w0 reaches its sender, which is
+    # built for the Run go at the candidate. Rehearsal's and the read-and-delete transport name none and refuse one before
+    # their sender. Building asks nothing and sends nothing.
+    & {
+        function New-VLiteS8ArmSender([string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete) {
+            $script:F1Log.Add("sender $GoMode $CandidateSha $([bool]$ReadDelete)")
+            return { param($Method, $Path) $script:F1Log.Add("send $Method $Path"); throw 'fixture: the stand-in sender' }
+        }
+        $script:F1Log.Clear()
+        $f1Ids = Get-VLiteS8RunIds $runId
+        $f1Revision = "vha-s8-$runId-w0--r1"
+        $f1Action = [ordered]@{ action = 'RevisionAction'; id = $f1Ids.apps['w0']; revision = $f1Revision; verb = 'restart' }
+        $f1Run = New-VLiteS8LiveTransport $runId $runActor -GoMode Run -CandidateSha $sha
+        $f1Rehearsal = New-VLiteS8LiveTransport $runId $runActor -GoMode Rehearsal -CandidateSha $sha
+        $f1Reader = New-VLiteS8LiveTransport $runId $runActor -ReadDelete
+        Assert (($script:F1Log -join ',') -ceq "sender Run $sha False,sender Rehearsal $sha False,sender   True") "The live transports' senders were built otherwise: $($script:F1Log -join ',')"
+        $script:F1Log.Clear()
+        $f1Targets = @(& $f1Run ([ordered]@{ action = 'RunFaultTargets' })) -join '|'
+        Assert ($f1Targets -ceq "$($f1Ids.apps['gw'])|$($f1Ids.apps['w0'])") "Run's transport names other fault apps than the run's own w0 and gw: $f1Targets"
+        foreach ($f1Other in @($f1Rehearsal, $f1Reader)) {
+            Assert (@(& $f1Other ([ordered]@{ action = 'RunFaultTargets' })).Count -eq 0) 'A live transport not built for Run names fault apps'
+            Refuses { & $f1Other $f1Action } '(?-i)\As8_arm_refused: revision action: not a Run transport\z'
+        }
+        Assert ($script:F1Log.Count -eq 0) "A live transport not built for Run sent a revision action: $($script:F1Log -join ',')"
+        Refuses { & $f1Run $f1Action } '(?-i)\Afixture: the stand-in sender\z'
+        Assert (($script:F1Log -join ',') -ceq "send POST $($f1Ids.apps['w0'])/revisions/$f1Revision/restart?api-version=2024-03-01") "Run's transport did not send its revision action to its sender: $($script:F1Log -join ',')"
     }
     # Phase 1 without a runner takes New-VLiteS8ImageRunner's, for the plan's candidate, never the plain runner, so its
     # az commands run only after the go. The stand-in's runner fails its first command, and no build directory is left.
@@ -7304,7 +7359,7 @@ try {
     try {
         $env:AZURE_CONFIG_DIR = $h1AzConfig
         Assert (@(Get-Command -Name az)[0].CommandType -eq [Management.Automation.CommandTypes]::Function) 'The az stand-in does not take precedence over the Azure CLI'
-        foreach ($case in @(@(), @('Run', $sha), @('Rehearsal', ('C' * 40)))) {
+        foreach ($case in @(@(), @('Postflight', $sha), @('run', $sha), @('Rehearsal', ('C' * 40)))) {
             Refuses { & $liveActorProbe @case } '(?-i)\As8_go_refused: live: no (go mode|candidate)'
         }
         & {

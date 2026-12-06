@@ -2227,7 +2227,7 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
         foreach ($case in @(@{}, @{ GoMode = 'Image'; CandidateSha = $liveCandidate; ReadDelete = $true })) {
             Refuses { New-VLiteS8ArmSender @case } '\As8_arm_refused: a live ARM sender is built either -GoMode or -ReadDelete\z'
         }
-        Refuses { New-VLiteS8ArmSender -GoMode Run -CandidateSha $liveCandidate } '\As8_go_refused: live: no go mode Run\z'
+        Refuses { New-VLiteS8ArmSender -GoMode Postflight -CandidateSha $liveCandidate } '\As8_go_refused: live: no go mode Postflight\z'
         Refuses { New-VLiteS8ArmSender -GoMode Image -CandidateSha ('C' * 40) } '\As8_go_refused: live: no candidate\z'
         $handler = [VLiteS8BodyFake.FixtureHandler]::new()
         $goSeen = $script:LiveGoChecks.Count
@@ -2253,6 +2253,30 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
         $answer = & $gated 'PUT' $path '{}' @{}
         Assert ($answer.StatusCode -eq 201 -and $handler.Requests.Count -eq 1 -and
             (@($script:LiveGoChecks | Select-Object -Skip ($goSeen + 2)) -join '|') -ceq "Rehearsal $liveCandidate") 'F1 a passed go was checked again, or the sender did not send after it'
+        # Batch 73 (coordinator ruling 4): a revision action goes only through the Run go's sender. Image's and Rehearsal's
+        # refuse a POST that names a revision, whatever the case of the method or the path, before their go and token;
+        # their other requests (a job start, a replicas read) still reach the go. Run's takes the revision action to its go.
+        $revisionApp = "$script:VLiteS8Root/providers/Microsoft.App/containerApps/vha-s8-$runId-w0"
+        $revisionAction = "$revisionApp/revisions/vha-s8-$runId-w0--r1/restart?api-version=2024-03-01"
+        $revisionRefusal = '\As8_arm_refused: a revision action goes only through the Run go''s sender\z'
+        & {
+            function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha"); throw 's8_go_refused: fixture' }
+            $goSeen = $script:LiveGoChecks.Count
+            foreach ($mode in 'Image', 'Rehearsal') {
+                $other = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -GoMode $mode -CandidateSha $liveCandidate
+                foreach ($path in @($revisionAction, $revisionAction.Replace('/revisions/', '/Revisions/'))) {
+                    foreach ($method in 'POST', 'post') { Refuses { & $other $method $path $null @{} } $revisionRefusal }
+                }
+                Assert ($script:LiveGoChecks.Count -eq $goSeen) "F1 the $mode sender checked its go before refusing a revision action"
+                Refuses { & $other 'POST' "$script:VLiteS8Root/providers/Microsoft.App/jobs/vha-s8-$runId-drv/start?api-version=2024-03-01" $null @{} } '\As8_go_refused: fixture\z'
+                Refuses { & $other 'GET' "$revisionApp/revisions/vha-s8-$runId-w0--r1/replicas?api-version=2024-03-01" $null @{} } '\As8_go_refused: fixture\z'
+                $goSeen += 2
+            }
+            $runSender = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -GoMode Run -CandidateSha $liveCandidate
+            Refuses { & $runSender 'POST' $revisionAction $null @{} } '\As8_go_refused: fixture\z'
+            Assert ($handler.Requests.Count -eq 1 -and $script:LiveGoChecks.Count -eq $goSeen + 1 -and
+                $script:LiveGoChecks[$goSeen] -ceq "Run $liveCandidate") 'F1 the Run sender did not take its revision action to its own go, or a sender sent'
+        }
     } finally { Remove-Item -LiteralPath 'Function:\az' }
     Write-Output "s8-arm-transport: $script:Checks checks passed"
 } finally {
