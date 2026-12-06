@@ -107,6 +107,15 @@ $mutations = [ordered]@{
     R68 = @('try { $full = Assert-VLiteS8EvidenceFolderAdmitted -Path $InputRoot } catch { throw $Refusal }',
         'if (-not (Test-VLiteS8EvidenceDirectory -Path $InputRoot)) { throw $Refusal }; $full = [IO.Path]::GetFullPath($InputRoot).TrimEnd([char[]]@(''\'', ''/''))')
     R69 = @('$LedgerPath = Assert-VLiteS8RunFile $folder $LedgerPath $script:VLiteS8RehearsalLedgerFolderRefusal', '$null = 0')
+    # Lane 3 (batch 73): the C4 adapter's shape checks.
+    R70 = @('if ($evaluation -isnot [Collections.IDictionary] -or $evaluation[''result''] -isnot [string] -or', 'if ($evaluation[''result''] -isnot [string] -or')
+    R71 = @('[Array]::IndexOf([string[]]$script:VLiteS8RehearsalC4Results, [string]$evaluation[''result'']) -lt 0 -or', '$false -or')
+    R72 = @('[Array]::IndexOf([string[]]$script:VLiteS8RehearsalC4Results, [string]$evaluation[''result'']) -lt 0 -or',
+        '$script:VLiteS8RehearsalC4Results -notcontains [string]$evaluation[''result''] -or')
+    R73 = @('$evaluation[''findings''] -isnot [Collections.IList]) {', '$false) {')
+    R74 = @('if ($finding -isnot [Collections.IDictionary] -or $finding[''code''] -isnot [string]', 'if ($finding[''code''] -isnot [string]')
+    R75 = @(' -or [string]::IsNullOrEmpty($finding[''code''])) {', ') {')
+    R76 = @('if (-not $codes.Contains([string]$finding[''code''])) { $codes.Add([string]$finding[''code'']) }', '$codes.Add([string]$finding[''code''])')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -752,6 +761,57 @@ function Invoke-VLiteS8Rehearsal {
     for ($i = 0; $i -lt 64; $i++) { $deep = @{ x = $deep } }
     Assert-R ((Plain-R $deep 1000).EndsWith('"leaf"' + ('}' * 64), [StringComparison]::Ordinal)) '64 deep is admitted'
     Same-R (Plain-R @{ x = $deep } 1000) 's8_rehearsal_refused: unserializable: too large or too deep' 'the depth bound'
+
+    # Lane 3 (batch 72's verification; added in batch 73): the C4 adapter refuses any evaluation of another shape.
+    # Test-VLiteS8C4 returns exactly one map: its result is CANDIDATE, REFUSED or INCOMPLETE in that case, and its findings
+    # are a list of maps, each with a non-empty text code. The adapter keeps each code once, in order. Everything it calls
+    # before the evaluation stands in here, since only the evaluation's shape is under test.
+    $c4Ledger = Join-Path $scratch 'c4-shape-ledger.jsonl'
+    [IO.File]::WriteAllText($c4Ledger, 'ledger')
+    $c4Result = @{ plan = @{}; checkpoint = @{ ledger = @{ raw_sha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($c4Ledger))) } } }
+    $c4Run = {
+        param([scriptblock]$Evaluation)
+        & {
+            function New-VLiteS8FoundationExpected { @{} }
+            function Read-VLiteS8Ledger { @() }
+            function Get-VLiteS8LatestByResource { @{} }
+            function Get-VLiteS8EvidenceTarget { @{} }
+            function New-VLiteS8EvidencePublisher { @{} }
+            function New-VLiteS8C4Retention { @{ Publish = { } } }
+            function New-VLiteS8RawReader { { } }
+            function New-VLiteS8FoundationSend { { } }
+            function Invoke-VLiteS8C4Collect { @{ scans = @(1, 2) } }
+            function Test-VLiteS8C4 { & $Evaluation }
+            Invoke-VLiteS8RehearsalC4 @{} $c4Result $c4Ledger { } { } { }
+        }
+    }
+    foreach ($case in @(
+        @('no evaluation', { $null }),
+        @('a text evaluation', { 'CANDIDATE' }),
+        @('two evaluations', { @{ result = 'CANDIDATE'; findings = @() }; @{ result = 'CANDIDATE'; findings = @() } }),
+        @('a result that is not text', { @{ result = 1; findings = @() } }),
+        @('a result in another case', { @{ result = 'candidate'; findings = @() } }),
+        @('another result', { @{ result = 'CLEAN'; findings = @() } }),
+        @('no findings', { @{ result = 'CANDIDATE'; findings = $null } }),
+        @('a single finding map', { @{ result = 'REFUSED'; findings = @{ code = 'c4_x' } } }),
+        @('findings as text', { @{ result = 'REFUSED'; findings = 'c4_x' } }),
+        @('a nested list', { @{ result = 'REFUSED'; findings = @(, @(@{ code = 'c4_x' })) } }),
+        @('a finding as text', { @{ result = 'REFUSED'; findings = @('c4_x') } }),
+        @('a finding that answers its code but is not a map', {
+                $finding = [Collections.Specialized.NameValueCollection]::new()
+                $finding['code'] = 'c4_x'
+                @{ result = 'REFUSED'; findings = @(, $finding) } }),
+        @('a finding without a code', { @{ result = 'REFUSED'; findings = @(@{ detail = 'c4_x' }) } }),
+        @('an empty code', { @{ result = 'REFUSED'; findings = @(@{ code = '' }) } }),
+        @('a code that is not text', { @{ result = 'REFUSED'; findings = @(@{ code = 5 }) } }))) {
+        Refuses-R { & $c4Run $case[1] } 's8_rehearsal_refused: C4''s evaluation has another shape' "the C4 adapter refuses $($case[0])"
+    }
+    $c4Kept = & $c4Run { @{ result = 'REFUSED'; findings = @(@{ code = 'c4_b' }, [ordered]@{ code = 'c4_a' }, @{ code = 'c4_b' }) } }
+    Assert-R ($c4Kept.scans -eq 2 -and $c4Kept.result -ceq 'REFUSED' -and (@($c4Kept.codes) -join ',') -ceq 'c4_b,c4_a') 'the C4 adapter keeps each code once, in order'
+    $c4Clean = & $c4Run { @{ result = 'CANDIDATE'; findings = [Collections.Generic.List[object]]::new() } }
+    Assert-R ($c4Clean.result -ceq 'CANDIDATE' -and @($c4Clean.codes).Count -eq 0) 'the C4 adapter takes a clean evaluation whose findings are any list'
+    $c4Pending = & $c4Run { @{ result = 'INCOMPLETE'; findings = @(@{ code = 'c4_scan_incomplete' }) } }
+    Assert-R ($c4Pending.result -ceq 'INCOMPLETE' -and (@($c4Pending.codes) -join ',') -ceq 'c4_scan_incomplete') 'the C4 adapter takes an incomplete evaluation'
 
     # The stop classes, directly.
     Same-R (Get-VLiteS8RehearsalStopKind $checkpoint $false) 'checkpoint' 'D4''s stop without an approval'

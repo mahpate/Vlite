@@ -294,12 +294,14 @@ polls (its fake answers each PUT 412), and that the exporter lists exactly Plan'
 The suite is `deploy/azure-container-apps/ha/s8-rehearsal.test.ps1`. It builds a private root and one run folder per
 case under the system temporary directory, and removes them. Its stubs record each seam's call order and arguments.
 
-Results on 2026-12-05, at batch 72 (`18efc304`):
+Results on 2026-12-06, at batch 73 (the suite at `d93c6200` plus lane 3's C4 adapter cases):
 
 | Shell | Base suite | Mutants | Comment-only control | Always-planned stub |
 | --- | --- | --- | --- | --- |
-| PowerShell 7.6.10 | 232 checks passed | R01-R69 killed | R00 survived, 232 checks passed | Failed the suite |
-| Windows PowerShell 5.1 | 232 checks passed | R01-R69 killed | R00 survived, 232 checks passed | Failed the suite |
+| PowerShell 7.6.10 | 254 checks passed | R01-R76 killed | R00 survived, 254 checks passed | Failed the suite |
+| Windows PowerShell 5.1 | 254 checks passed | R01-R76 killed | R00 survived, 254 checks passed | Failed the suite |
+
+Each run had an empty Azure CLI profile, and it was still empty after the run.
 
 Red-first for lane 1's F4: against the module before it, the suite fails at "refusal: private folder in a checkout",
 which the old admission let through.
@@ -332,6 +334,11 @@ The suite covers:
 - the wiring check's parameter map for phase 2, the probes and the eligibility (coordinator N3);
 - the run folder's admission: a private folder that a checkout holds, or spelled with a trailing separator, and a
   ledger outside the folder or in a folder inside it, each refused before phase 2 with nothing written (lane 1, F4);
+- the C4 adapter's shape refusals, driven directly with everything before the evaluation stood in: no evaluation, a
+  text one or two; a result that isn't text, is in another case or isn't one of the three; findings that are null, a
+  single map, text or a nested list; and a finding that is text, isn't a map but answers its code, has no code, an
+  empty one or one that isn't text. The adapter keeps each code once, in order, and takes any list of findings (lane
+  3's note on batch 72);
 - the plain form's conversions and bounds, and the stop classes and the gate directly.
 
 The mutants weaken each refusal, the window's boundary and checks, the stop classes, the C4 and probe ordering,
@@ -345,7 +352,9 @@ weaken R2b finding 4's caller and lane 1's F6: the verdict chosen for the stop, 
 the withdrawal, the default seam's gate and eligibility, the eligibility handed to the probes, and its record. R64-R67
 weaken the wiring check (coordinator N3): the eligibility's functions, the runner's `-Eligibility`, the seams'
 `-TargetGate`, and the parameter lookup itself. R68 and R69 weaken lane 1's F4: the folder admitted by its ACL alone,
-as before, and the ledger not admitted.
+as before, and the ledger not admitted. R70-R76 weaken the C4 adapter's shape checks: the evaluation's map check, the
+result's ordinal membership (dropped, and made case-insensitive), the findings' list check, each finding's map check
+and its empty-code check, and the codes' deduplication.
 
 The qualify suite covers the rest at the command line: `-Mode Cleanup` over phase 2's files in the fake ARM, and lane
 2's missing, digest-only, partial and substituted exports; the C4 adapter over the real collector and evaluator (a
@@ -393,6 +402,12 @@ S8 suite its own empty profile, and pass the go only in the cases that need it.
 | T2-2(a): defaults that reach `az` or the network, reached in process by a suite or a dropped seam (lane 2's table: the cleanup exporter, the export's, evidence, log and ARM senders) | The live switch (above, "The live go"), and the same check in the GitHub sender | QDW: "T2-2 the command line's first statement does not set the live switch"; "T2-2 the live switch is named or set elsewhere"; "T2-2 a live default asked its go or ran az in process, or phase 1's runner refused a local tool"; "T2-2 a live default refused with the switch on"; "T2-2 with the switch on, phase 1's runner or the probe did not reach its go and then the Azure CLI"; the probe's and phase 1's runner's order (H1 and F1 blocks). The sender suites: each default refuses for each missing seam and builds with both. `s8-evidence-export`: "T2-2 a reader missing a seam refuses in process, and the export passes that on". `s8-rehearsal`: "the default senders refuse in process". `s8-github-capture`: "T2-2 a GitHub sender missing a seam was built without the live switch" |
 | T2-2(b): suites without their own empty profile | Every S8 suite enters `Enter-VLiteS8AzGuard` (`s8-az-guard.test-helper.ps1`) right after `$ErrorActionPreference` and calls `Exit-VLiteS8AzGuard` before it reports success. Guards nest: a suite started under another suite's guard shares its empty profile, so the CLI in a mutant's child process fails the parent as well | `s8-az-guard`: the guard's own cases (a new profile, telemetry off, the caller's settings restored, a refusal that names what the CLI wrote and keeps it, sharing only a guard's empty profile, a child process's CLI run failing its parent) and "<suite> does not run under the Azure CLI profile guard" for every S8 suite |
 | T2-2(c): suite-wide go passes (`s8-evidence-store`, `s8-log-channel`, `s8-arm-transport`) | The go passes only inside the cases that send through a go-mode sender | The three suites' last check: the real go refuses a mode that isn't live |
+
+Lane 3 of the same verification noted that no test covered the C4 adapter's shape refusals (`s8-rehearsal.ps1:241-250`).
+`s8-rehearsal` now drives the adapter directly: "the C4 adapter refuses <shape>" for each shape listed under
+[Executed checks](#executed-checks), "the C4 adapter keeps each code once, in order", "the C4 adapter takes a clean
+evaluation whose findings are any list" and "the C4 adapter takes an incomplete evaluation", with mutants R70-R76. The
+module is unchanged.
 
 ## Not done
 
