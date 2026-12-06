@@ -253,6 +253,12 @@ function Write-VLiteS8EvidenceExportFile([string]$Path, [byte[]]$Bytes) {
     } catch { throw 's8_evidence_export_refused: write' }
 }
 
+# Pre-go lane 2: the whole export is capped too, fail-closed, before any download or write. 10,000 blobs of up to 64 MiB
+# would be 625 GiB; a rehearsal's evidence is a few MiB. A capped export leaves cleanup refused at export-missing, with no
+# override, so the message says what the operator does.
+$script:VLiteS8EvidenceExportMaxTotalBytes = [long]1GB
+$script:VLiteS8EvidenceExportTotalRefusal = 's8_evidence_export_refused: total (s8-evidence lists over the 1 GiB export cap; nothing was downloaded, so cleanup cannot start and the run stays up and billed: review the listing for objects the run did not write, then rerun -Mode Cleanup once a reviewed change admits the export)'
+
 function Export-VLiteS8Evidence {
     param($Target, [string]$OutputRoot, [scriptblock]$Send, [scriptblock]$LogSend, [scriptblock]$ListSend)
     try {
@@ -269,11 +275,14 @@ function Export-VLiteS8Evidence {
     if ($null -eq $ListSend) { $ListSend = New-VLiteS8EvidenceListSender -Target $targetCopy }
     $first = Get-VLiteS8EvidenceExportListing $targetCopy $ListSend
     Assert-VLiteS8EvidenceExportNames $first $blobRoot
-    # Every listed size is checked before any download or write, as every name is.
+    # Every listed size is checked before any download or write, as every name is, and so is their total.
+    $listedTotal = [long]0
     foreach ($listed in $first.Values) {
         $limits = Get-VLiteS8EvidenceLimits -Log:([string]::Equals($listed.content_type, 'text/plain', [StringComparison]::Ordinal))
         if ([long]$listed.byte_length -gt [long]$limits.MaxBytes) { throw 's8_evidence_export_refused: size' }
+        $listedTotal += [long]$listed.byte_length
     }
+    if ([long]$listedTotal -gt [long]$script:VLiteS8EvidenceExportMaxTotalBytes) { throw $script:VLiteS8EvidenceExportTotalRefusal }
     $names = [string[]]@($first.Keys)
     [Array]::Sort($names, [StringComparer]::Ordinal)
     $states = @{}
@@ -338,7 +347,8 @@ function Export-VLiteS8Evidence {
     return [ordered]@{ manifestPath = $manifestPath; manifestSha256 = $manifestSha256
         blobs = $entries.Count; bytes = $total; classes = $classes }
     } catch {
-        if ($_.Exception.Message -cmatch '\As8_evidence_export_refused: (target|output|method|url|body|header|token|send|receive|deadline|response-size|xml|blob-prefix|blob-type|length|etag|content-type|listing changed|pages|blobs|name|write|size|download|hash|manifest|http [1-5][0-9]{2})\z') {
+        if ([string]::Equals($_.Exception.Message, $script:VLiteS8EvidenceExportTotalRefusal, [StringComparison]::Ordinal) -or
+            $_.Exception.Message -cmatch '\As8_evidence_export_refused: (target|output|method|url|body|header|token|send|receive|deadline|response-size|xml|blob-prefix|blob-type|length|etag|content-type|listing changed|pages|blobs|name|write|size|download|hash|manifest|http [1-5][0-9]{2})\z') {
             throw $_.Exception.Message
         }
         throw 's8_evidence_export_refused: export'

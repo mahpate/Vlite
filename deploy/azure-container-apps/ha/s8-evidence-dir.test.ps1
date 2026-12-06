@@ -30,6 +30,7 @@ function Check([string]$Label, [scriptblock]$Action) {
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     foreach ($function in 'Assert-VLiteS8EvidenceWindows', 'Assert-VLiteS8EvidenceName',
         'New-VLiteS8EvidenceRoot', 'New-VLiteS8EvidenceDirectory', 'Test-VLiteS8EvidenceDirectory',
+        'Assert-VLiteS8EvidenceFolderAdmitted', 'Assert-VLiteS8EvidenceFileAdmitted',
         'Write-VLiteS8EvidenceFile', 'Read-VLiteS8EvidenceFile') {
         Check "OS refusal $function" { Refuses { & $function } 'os' }
     }
@@ -309,6 +310,97 @@ try {
         } finally { Remove-Item Function:\Set-Acl }
     }
 
+    # L1-F4: a folder or file supplied at admission passes again what creation checks. Each fixture the pre-change
+    # predicate (Test-VLiteS8EvidenceDirectory, the rehearsal's folder check) admits is shown admitted by it first.
+    $scratchFull = [IO.Path]::GetFullPath($scratch)
+    Check 'admission of a created run folder and of files directly in it' {
+        $directory = New-Private
+        Equal (Assert-VLiteS8EvidenceFolderAdmitted $directory) $directory
+        Equal (Assert-VLiteS8EvidenceFolderAdmitted $script:Private) $script:Private
+        $file = Join-Path $directory 'phase2-result.json'
+        Equal (Assert-VLiteS8EvidenceFileAdmitted $directory $file) $file
+        $null = Write-VLiteS8EvidenceFile $directory 'phase2-result.json' ([byte[]]@(1))
+        Equal (Assert-VLiteS8EvidenceFileAdmitted $directory $file) $file
+        Equal (Assert-VLiteS8EvidenceFileAdmitted $directory ($directory.ToUpperInvariant() + '\s8-inputs.json')) `
+            (Join-Path $directory 's8-inputs.json')
+    }
+    Check 'admission refuses a path that is not canonical, local and an existing directory' {
+        $directory = New-Private
+        $leaf = [IO.Path]::GetFileName($directory)
+        Assert (Test-VLiteS8EvidenceDirectory ($directory + '\'))
+        foreach ($path in @('', 'relative', 'C:relative', '\rooted', '\\localhost\c$\temp', ('\\?\' + $directory),
+                ($directory + '\'), ($directory + '/'), $directory.Replace('\', '/'), ($directory + '\.'), ($directory + '.'),
+                ($directory + ' '), [IO.Path]::Combine($script:Private, '..', [IO.Path]::GetFileName($script:Private), $leaf),
+                (Join-Path $scratchFull 'absent'))) {
+            Refuses { Assert-VLiteS8EvidenceFolderAdmitted $path } 'root'
+        }
+        $file = Join-Path $directory 'file'
+        [IO.File]::WriteAllText($file, '')
+        Refuses { Assert-VLiteS8EvidenceFolderAdmitted $file } 'root'
+        Refuses { Assert-VLiteS8EvidenceFileAdmitted ($directory + '\') (Join-Path $directory 'result.json') } 'root'
+    }
+    Check 'admission refuses a private folder reached through a junction' {
+        $real = New-VLiteS8EvidenceRoot $scratch 'junction-real-root'
+        $null = New-VLiteS8EvidenceDirectory $real '00000000a001'
+        $junction = Join-Path $scratchFull 'junction-to-root'
+        $null = & $env:ComSpec /c "mklink /J `"$junction`" `"$real`"" 2>&1
+        Equal $LASTEXITCODE 0
+        try {
+            $run = Join-Path $junction '00000000a001'
+            Assert (Test-VLiteS8EvidenceDirectory $run)
+            Refuses { Assert-VLiteS8EvidenceFolderAdmitted $run } 'link'
+            Refuses { Assert-VLiteS8EvidenceFolderAdmitted $junction } 'link'
+            Refuses { Assert-VLiteS8EvidenceFileAdmitted $run (Join-Path $run 'result.json') } 'link'
+        } finally { [IO.Directory]::Delete($junction) }
+    }
+    foreach ($place in 'ancestor directory', 'ancestor file', 'folder directory') {
+        Check "admission refuses a private folder that a later .git marker puts in a checkout ($place)" {
+            $parent = Join-Path $scratchFull ('later-checkout-' + $place.Replace(' ', '-'))
+            $null = [IO.Directory]::CreateDirectory($parent)
+            $root = New-VLiteS8EvidenceRoot $parent 'evidence'
+            $run = New-VLiteS8EvidenceDirectory $root '00000000c001'
+            Equal (Assert-VLiteS8EvidenceFolderAdmitted $run) $run
+            if ($place.StartsWith('folder', [StringComparison]::Ordinal)) { $null = [IO.Directory]::CreateDirectory((Join-Path $run '.git')) }
+            elseif ($place.EndsWith('file', [StringComparison]::Ordinal)) { [IO.File]::WriteAllText((Join-Path $parent '.git'), 'gitdir: elsewhere') }
+            else { $null = [IO.Directory]::CreateDirectory((Join-Path $parent '.git')) }
+            Assert (Test-VLiteS8EvidenceDirectory $run)
+            Refuses { Assert-VLiteS8EvidenceFolderAdmitted $run } 'checkout'
+            Refuses { Assert-VLiteS8EvidenceFileAdmitted $run (Join-Path $run 'result.json') } 'checkout'
+        }
+    }
+    Check 'admission refuses a folder without the exact owner-only ACL' {
+        Refuses { Assert-VLiteS8EvidenceFolderAdmitted $scratchFull } 'private'
+        $directory = New-Private
+        Add-Rule $directory 'S-1-1-0'
+        Refuses { Assert-VLiteS8EvidenceFolderAdmitted $directory } 'private'
+        Refuses { Assert-VLiteS8EvidenceFileAdmitted $directory (Join-Path $directory 'result.json') } 'private'
+    }
+    Check 'admission of a file refuses one not directly in the folder' {
+        $directory = New-Private
+        $null = [IO.Directory]::CreateDirectory((Join-Path $directory 'sub'))
+        foreach ($path in @('', 'result.json', $directory, ($directory + '\'), (Join-Path $directory 'sub\result.json'),
+                ($directory + '/result.json'), ($directory + 'x\result.json'), (Join-Path $script:Private 'result.json'),
+                (Join-Path $scratchFull 'result.json'))) {
+            Refuses { Assert-VLiteS8EvidenceFileAdmitted $directory $path } 'outside'
+        }
+    }
+    Check 'admission of a file refuses a name evidence files cannot have' {
+        $directory = New-Private
+        foreach ($name in '.hidden', 'a b', 'NUL', 'com1.json', 'result.json.', 'x.json:stream', ('a' * 129)) {
+            Refuses { Assert-VLiteS8EvidenceFileAdmitted $directory (Join-Path $directory $name) } 'name'
+        }
+    }
+    Check 'admission of a file refuses a reparse point at its name' {
+        $directory = New-Private
+        $target = Join-Path $scratchFull 'file-junction-target'
+        $null = [IO.Directory]::CreateDirectory($target)
+        $link = Join-Path $directory 'linked.json'
+        $null = & $env:ComSpec /c "mklink /J `"$link`" `"$target`"" 2>&1
+        Equal $LASTEXITCODE 0
+        try { Refuses { Assert-VLiteS8EvidenceFileAdmitted $directory $link } 'link' }
+        finally { [IO.Directory]::Delete($link) }
+    }
+
     Check 'durable flush is present' {
         Assert ([IO.File]::ReadAllText($ModulePath).Contains('$stream.Flush($true)'))
     }
@@ -318,7 +410,8 @@ try {
         $mutations = @(
             @('M01', '\A[0-9a-f]{12}\z', '\A[0-9A-Fa-f]{12}\z'),
             @('M02', '\A[A-Za-z]:[\\/]', '\A'),
-            @('M03', "throw 's8_evidence_dir_refused: link'", "throw 's8_evidence_dir_refused: checkout'"),
+            # Resolve-VLiteS8EvidenceParent's link refusal, by its indentation: admission's file check has its own.
+            @('M03', "            throw 's8_evidence_dir_refused: link'", "            throw 's8_evidence_dir_refused: checkout'"),
             @('M04', "throw 's8_evidence_dir_refused: checkout'", "throw 's8_evidence_dir_refused: root'"),
             @('M05', '$acl.SetAccessRuleProtection($true, $false)', '$acl.SetAccessRuleProtection($false, $false)'),
             @('M06', 'if ($rules.Count -ne 1)', 'if ($rules.Count -lt 1)'),
@@ -339,7 +432,19 @@ try {
             @('M19', "'\A(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\.|\z)'", "'\A(?!)'"),
             @('M20', "`$Name.EndsWith('.', [StringComparison]::Ordinal) -or", '$false -or'),
             @('M21', '[Text.RegularExpressions.RegexOptions]::IgnoreCase -bor', ''),
-            @('M22', 'Assert-VLiteS8EvidenceName $Name', '$null = $Name')
+            @('M22', 'Assert-VLiteS8EvidenceName $Name', '$null = $Name'),
+            # L1-F4: admission.
+            @('M23', '    $full = Resolve-VLiteS8EvidenceParent $Path', '    $full = $Path'),
+            @('M24', "    if (-not `$canonical) { throw 's8_evidence_dir_refused: root' }", ''),
+            @('M25', "    if (-not (Test-VLiteS8EvidenceDirectory -Path `$full)) { throw 's8_evidence_dir_refused: private' }", ''),
+            @('M26', "        throw 's8_evidence_dir_refused: outside'", '        $null = 0'),
+            @('M27', '[string]::Equals($Path.Substring(0, $prefix.Length), $prefix, [StringComparison]::OrdinalIgnoreCase)',
+                '[string]::Equals($Path.Substring(0, $prefix.Length), $prefix, [StringComparison]::Ordinal)'),
+            @('M28', "`$Path.Substring(`$prefix.Length) -cmatch '[\\/]'", '$false'),
+            @('M29', '    Assert-VLiteS8EvidenceName -Name $name', ''),
+            @('M30', 'if ($null -ne $attributes -and ([int]$attributes -band [int][IO.FileAttributes]::ReparsePoint) -ne 0) {', 'if ($false) {'),
+            @('M31', '    $full = Assert-VLiteS8EvidenceFolderAdmitted -Path $Folder', '    $full = $Folder'),
+            @('M32', '            $ancestor = $ancestor.Parent', '            $ancestor = $null')
         )
         # A skipped durability call is observable without relying on timing or power loss.
         $mutations += ,@('M17', '$stream.Flush($true)', '$stream.Flush($false)')
@@ -369,6 +474,16 @@ try {
             [IO.File]::WriteAllText($copy, $stub, $utf8)
             $result = Run-Copy $copy
             Assert ($result.Code -ne 0) 'Red-first stub survived'
+        }
+        Check 'L1-F4 red-first: admission that is only the pre-change predicate fails' {
+            $copy = Join-Path $scratch 'red-first-admission.ps1'
+            # The rehearsal's pre-change folder check: the ACL predicate of the folder alone.
+            $stub = $source + "`nfunction Assert-VLiteS8EvidenceFolderAdmitted { param([string]`$Path)`n" +
+                "    if (-not (Test-VLiteS8EvidenceDirectory -Path `$Path)) { throw 's8_evidence_dir_refused: private' }`n    return `$Path`n}`n"
+            [IO.File]::WriteAllText($copy, $stub, $utf8)
+            $result = Run-Copy $copy
+            Assert ($result.Code -ne 0) 'Admission red-first stub survived'
+            Assert ($result.Output.Contains('checks failed')) "Admission red-first stub did not reach suite: $($result.Output)"
         }
     }
 } finally {

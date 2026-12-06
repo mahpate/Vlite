@@ -9,7 +9,7 @@ writer (Storage Blob Data Contributor on the container) and drv only reads. Noth
 Key, SAS or account-key authorization; a target, URL or header that would refuses.
 
 Assert-VLiteS8EvidenceTarget Target                 -> refuses `target` unless exactly @{account; container; prefix}
-New-VLiteS8EvidenceSender [TimeoutSeconds] [-Log]   -> the live Send(method, url, body, headers)
+New-VLiteS8EvidenceSender [TimeoutSeconds] [-Log] -GoMode -CandidateSha -> the live Send(method, url, body, headers), go-gated
 New-VLiteS8EvidencePublisher Target [Send] [Sleep] [-Log] -> the C4 Publish(name, bytes, media_type)
 New-VLiteS8EvidenceFixedPublisher Target Steps [Send] [Sleep] -> the fixed-name Publish(name, bytes, media_type) (decision 41)
 Read-VLiteS8EvidenceObject Target Ref [Send] [-Log] -> an ArtifactRef's exact bytes, checked as packet B checks them
@@ -283,9 +283,13 @@ function New-VLiteS8EvidenceSender {
     # The live Send. TokenRunner (Azure CLI), Exchange (the HttpClient request) and Clock are the suites'
     # seams; the defaults are the live ones. The token stays in this closure only. BodyDeadlineMilliseconds bounds
     # each response body's read (coordinator ruling 5); the suites shorten it. -Log sends and reads the log path's
-    # bodies: text/plain only, within the 64 MiB log bound.
+    # bodies: text/plain only, within the 64 MiB log bound. Pre-go lane 1, F1: only phase 2 sends through it, so it is
+    # always built for a go mode and candidate, and its first request checks the go before anything else
+    # (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1).
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner, [scriptblock]$Exchange, [scriptblock]$Clock,
-        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8EvidenceBodySeconds, [switch]$Log)
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8EvidenceBodySeconds, [switch]$Log,
+        [string]$GoMode, [string]$CandidateSha)
+    $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -300,9 +304,10 @@ function New-VLiteS8EvidenceSender {
         Timeout = $TimeoutSeconds; MaxBytes = $limits.MaxBytes; BodyDeadline = $BodyDeadlineMilliseconds
         Version = $script:VLiteS8EvidenceVersion
         MediaTypes = $limits.MediaTypes; Token = $null; TokenAt = [DateTime]::MinValue
-        Invoke = ${function:Invoke-VLiteS8EvidenceSend} }
+        Invoke = ${function:Invoke-VLiteS8EvidenceSend}; Check = $check }
     return {
         param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
+        & $state.Check
         & $state.Invoke $state $Method $Url $Body $Headers
     }.GetNewClosure()
 }

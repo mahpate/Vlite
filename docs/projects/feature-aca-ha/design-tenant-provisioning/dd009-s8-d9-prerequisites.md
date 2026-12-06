@@ -26,8 +26,9 @@ GitHub sender and the store's publishers. Nothing here dispatches CI or calls Az
     `D60: ...`;
   - other residuals may stand beside them. A drifted W1b therefore refuses at production time, not at D9 after the
     campaign has run (S3's review of `92be4e32`, ruled by the coordinator).
-- **W1b may be a draft.** Neither function checks `status`: the rehearsal runs under the draft W1b, and G refuses it
-  at D9 (`policy status`). The campaign's preflight, not this producer, refuses a draft outside the rehearsal.
+- **W1b may be a draft.** Neither function checks `status`. Under a draft W1b, as in the rehearsal, G refuses at D9
+  (`policy status`). Outside the rehearsal, Run's start check (`Assert-VLiteS8CapacityListed`) refuses a draft W1b
+  before any Azure call. That check, not this producer, holds the campaign to an approved W1b.
 - **`Invoke-VLiteS8D9Prerequisites`** takes W1b, the candidate commit, one run ID and attempt, T2's sender, the two
   publishers, the resolver and a clock.
   - It checks W1b first, its residual names included, so a bad entry for any kind refuses before GitHub is reached.

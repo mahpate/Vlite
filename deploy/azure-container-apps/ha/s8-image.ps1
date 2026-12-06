@@ -224,14 +224,16 @@ function Invoke-VLiteS8ImagePhase {
     # Phase 1, offline-testable: the transport and runner are injected. Returns the plan, ledger,
     # baseline hash, receipt and the help's hash and run ID. -Mode Image (Invoke-VLiteS8ImageMode) calls it under the
     # go for Image, with -AttestExclusiveResourceGroup, which the plan and so the ACR's ledger records then carry
-    # (rehearsal ruling 6).
+    # (rehearsal ruling 6). Pre-go lane 1, F1: without a runner, its az commands run through New-VLiteS8ImageRunner,
+    # which checks the go for Image at the candidate itself; the plain runner runs no az.
     param($Inputs, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath,
         [string]$BaselinePath, [string]$ReceiptPath, [string]$HelpPath, [string]$Repository = $script:VLiteS8Repo,
-        [string]$BuildRoot = [IO.Path]::GetTempPath(), [scriptblock]$Runner = $script:VLiteS8BuildRunner,
+        [string]$BuildRoot = [IO.Path]::GetTempPath(), [scriptblock]$Runner = $null,
         [scriptblock]$Remove = { param($Path) [IO.Directory]::Delete($Path, $true) }, [switch]$AttestExclusiveResourceGroup)
     $validation = Test-VLiteS8ImageInputs $Inputs $LocalState
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
     $plan = New-VLiteS8ImagePlan $Inputs
+    if ($null -eq $Runner) { $Runner = New-VLiteS8ImageRunner ([string]$plan.image.candidateSha) }
     if ($AttestExclusiveResourceGroup) { $plan.exclusiveResourceGroup = $true }
     $outputs = @{}
     foreach ($pair in @(@('ledger', $LedgerPath), @('baseline', $BaselinePath), @('image receipt', $ReceiptPath), @('image help', $HelpPath))) {

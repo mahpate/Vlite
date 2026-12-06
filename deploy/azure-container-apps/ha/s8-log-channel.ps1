@@ -238,9 +238,12 @@ function New-VLiteS8LogSender {
     # request without redirects, its body read by Read-VLiteS8BoundedBody up to VLiteS8LogMaxBytes and within
     # BodyDeadlineMilliseconds (coordinator ruling 5). A body past its deadline throws VLiteS8BodyDeadlineError,
     # which is no response, not one of the sender's refusals. TokenRunner(arguments) and Handler (the
-    # HttpMessageHandler for one request; by default the live HttpClientHandler) exist for the suites.
+    # HttpMessageHandler for one request; by default the live HttpClientHandler) exist for the suites. Pre-go lane 1, F1:
+    # only phase 2 sends through it, so it is always built for a go mode and candidate, and its first request checks the
+    # go before anything else (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1).
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner = $null, [scriptblock]$Handler = $null,
-        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8LogBodySeconds)
+        [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8LogBodySeconds, [string]$GoMode, [string]$CandidateSha)
+    $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -251,9 +254,10 @@ function New-VLiteS8LogSender {
     }
     $limits = @{ AssertUrl = ${function:Assert-VLiteS8LogUrl}; TokenRunner = $TokenRunner; TokenArguments = (Get-VLiteS8LogTokenArguments)
         MaxBytes = $script:VLiteS8LogMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
-        ReadBody = ${function:Read-VLiteS8BoundedBody}; BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler }
+        ReadBody = ${function:Read-VLiteS8BoundedBody}; BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Check = $check }
     return {
         param([string]$Url)
+        & $limits.Check
         $uri = & $limits.AssertUrl $Url
         if ($null -eq $limits.Token -or ([DateTime]::UtcNow - $limits.TokenAt).TotalMinutes -gt 4) {
             $limits.Token = $null

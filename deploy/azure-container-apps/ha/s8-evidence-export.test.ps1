@@ -518,7 +518,28 @@ function New-VLiteS8EvidenceListSender {
             NoFiles $service 'all size metadata'
         }
     }
-    Case 'create-only blob race' {
+    Case 'the whole export is capped at 1 GiB, before any download or write' {
+        # Pre-go lane 2: sixteen 64 MiB logs are exactly the cap, so the cap admits them and the first download runs (and
+        # refuses: its fixture bytes are shorter than listed). One byte more refuses the whole export first.
+        $rule = 'total (s8-evidence lists over the 1 GiB export cap; nothing was downloaded, so cleanup cannot start and the run stays up and billed: review the listing for objects the run did not write, then rerun -Mode Cleanup once a reviewed change admits the export)'
+        foreach ($extra in 0, 1) {
+            $blobs = @(for ($i = 0; $i -lt 16; $i++) {
+                $log = New-Blob ('s8/logs/' + $i.ToString('D2', [Globalization.CultureInfo]::InvariantCulture) + '.log') ([byte[]]::new(0)) 'text/plain'
+                $log.Length = [long]64MB
+                $log
+            })
+            $tail = New-Blob 's8/raw/tail.json' ([byte[]]::new(0))
+            $tail.Length = [long]$extra
+            $service = New-Service (@($blobs) + @($tail))
+            if ($extra -eq 0) {
+                Refuses { Export $service } 'exactly the cap' 'length'
+                Assert ($service.Gets.Count -eq 1) 'the cap admitted exactly 1 GiB, so the first download ran'
+            } else {
+                Refuses { Export $service } 'one byte over the cap' $rule
+                NoFiles $service 'the total cap'
+            }
+        }
+    }    Case 'create-only blob race' {
         $service = New-Service (New-Blob 's8/raw/file.json' (Bytes '{}'))
         $service.DuringGet = {
             param($Service)
@@ -769,7 +790,10 @@ function New-VLiteS8EvidenceListSender {
             @{ Id = 'EX13'; Kind = 'text'; Title = 'check each listed size only at its download'; Pairs = @(
                 ,@('if ([long]$listed.byte_length -gt [long]$limits.MaxBytes) { throw ''s8_evidence_export_refused: size'' }', '$null = $limits')) },
             @{ Id = 'EX14'; Kind = 'text'; Title = 'drop the file/directory prefix collision'; Pairs = @(
-                ,@('if ($files.Contains($parent)) { throw ''s8_evidence_export_refused: name'' }', '$null = $files.Contains($parent)')) }
+                ,@('if ($files.Contains($parent)) { throw ''s8_evidence_export_refused: name'' }', '$null = $files.Contains($parent)')) },
+            @{ Id = 'EX15'; Kind = 'literal'; Value = [long]1GB; Replacement = '1073741825'; Title = 'allow 1 GiB and one byte' },
+            @{ Id = 'EX16'; Kind = 'text'; Title = 'drop the total cap'; Pairs = @(
+                ,@('if ([long]$listedTotal -gt [long]$script:VLiteS8EvidenceExportMaxTotalBytes) { throw $script:VLiteS8EvidenceExportTotalRefusal }', '$null = $listedTotal')) }
         )
         $MutantIds = @($MutantIds | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
         $allowed = @('EX00') + @($changes | ForEach-Object { $_.Id })

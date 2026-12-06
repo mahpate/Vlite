@@ -1,4 +1,9 @@
 #Requires -Version 5.1
+# The W1b listing check reads the acceptor policy with the harness's JSON reader, which refuses repeated and
+# case-alias keys; the harness itself loads it first.
+if (-not (Test-Path Function:\ConvertFrom-VLiteS8Json)) { . (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1') }
+# L1-F2: its git reads only the checkout it is given, scrubbed as the harness's own git is (s8-go.ps1).
+if (-not (Test-Path Function:\Clear-VLiteS8GitEnvironment)) { . (Join-Path $PSScriptRoot 's8-go.ps1') }
 
 function Get-VLiteS8CapacityConstants {
     [pscustomobject]@{
@@ -12,6 +17,10 @@ function Get-VLiteS8CapacityConstants {
         SEGMENT_MAX_BYTES = [uint64]1048576
         MAX_LINE_BYTES = [uint64]65536
         SUMMARY_MAX_BYTES = [uint64]16777216
+        # W1b, decision 41's acceptor policy, which vlite-server compiles in (trusted_invocation.rs) and parses with
+        # this bound (d9_readers/policy.rs).
+        ACCEPTOR_POLICY_PATH = 'src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json'
+        ACCEPTOR_POLICY_MAX_BYTES = 65536
         S7_FIXTURE_PROFILE_ID = 's7-harness-fixture-v1'
         # S6's writer_profile fixture in the image-quarantine tests, refused as a measurement profile as well
         # (owner review). The product's own measurement profiles come from Get-VLiteS8ProductTestProfileIds.
@@ -512,4 +521,82 @@ function Assert-VLiteS8ImageRoot([string]$Root) {
     if ($Root -cnotmatch '\A/data/[A-Za-z0-9._-]+\z' -or [string]::Equals($Root, '/data/.', [StringComparison]::Ordinal) -or [string]::Equals($Root, '/data/..', [StringComparison]::Ordinal)) {
         throw 's8_capacity_refused: image root direct child'
     }
+}
+
+function Read-VLiteS8CapacityGit([string]$Repository, [string[]]$Arguments) {
+    # One git command's exact stdout bytes, or $null if it fails. Its stderr is never surfaced. The callers pass
+    # only a validated SHA and the pinned path.
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = 'git'
+    $info.WorkingDirectory = $Repository
+    $info.Arguments = (($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' ')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    # L1-F2: no inherited GIT_* variable (in any case) reaches git, so none can lend it another repository, object
+    # store or configuration.
+    Clear-VLiteS8GitEnvironment $info
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $info
+    $buffer = [IO.MemoryStream]::new()
+    try {
+        $null = $process.Start()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $process.StandardOutput.BaseStream.CopyTo($buffer)
+        $process.WaitForExit()
+        $null = $errors.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0) { return $null }
+        return ,$buffer.ToArray()
+    } catch { return $null }
+    finally { $buffer.Dispose(); $process.Dispose() }
+}
+
+function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySha256, [string]$Repository) {
+    # The W1b listing (coordinator ruling, 2026-12-05): Run starts only with a capacity record that the acceptor
+    # policy at candidateSha approves.
+    # - W1b is read from git at that commit, never from the working tree. git cat-file blob is the byte-exact form
+    #   of git show <sha>:<path>.
+    # - W1b must be approved by G's own criterion: d9_readers/authorize.rs refuses "acceptor policy is a draft"
+    #   unless its status is PolicyStatus::Approved, which policy.rs spells "approved".
+    # - Its capacity.approved_records must list the record's SHA-256 exactly once, compared ordinally.
+    # Offline and read-only: git only, before any Azure call. Errors never echo input. Repository exists for the
+    # suite; it defaults to the checkout this module sits in.
+    $constants = Get-VLiteS8CapacityConstants
+    if ($CandidateSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 's8_capacity_refused: listing: candidateSha' }
+    Assert-VLiteS8CapacityHash $CapacitySha256
+    if (-not $Repository) { $Repository = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent }
+    $absent = 's8_capacity_refused: listing: W1b is not a document at candidateSha'
+    if ($null -eq (Read-VLiteS8CapacityGit $Repository @('cat-file', '-e', "$CandidateSha^{commit}"))) { throw $absent }
+    $bytes = Read-VLiteS8CapacityGit $Repository @('cat-file', 'blob', "${CandidateSha}:$($constants.ACCEPTOR_POLICY_PATH)")
+    if ($null -eq $bytes) { throw $absent }
+    if ($bytes.Length -gt $constants.ACCEPTOR_POLICY_MAX_BYTES) {
+        throw "s8_capacity_refused: listing: W1b exceeds $($constants.ACCEPTOR_POLICY_MAX_BYTES) bytes"
+    }
+    $malformed = 's8_capacity_refused: listing: W1b is malformed'
+    try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) } catch { throw $malformed }
+    # The shared reader unwraps a top-level array, so only an object is read at all.
+    if ($text -cnotmatch '\A[ \t\r\n]*\{') { throw $malformed }
+    try { $policy = ConvertFrom-VLiteS8Json $text } catch { throw $malformed }
+    if ($policy -isnot [Collections.Hashtable]) { throw $malformed }
+    # The reader's maps ignore case and refuse case aliases, so the one spelling present must be serde's own.
+    $status = $null
+    if ([Array]::IndexOf([string[]]@($policy.Keys), 'status') -ge 0) { $status = $policy['status'] }
+    if ($status -isnot [string] -or -not [string]::Equals($status, 'approved', [StringComparison]::Ordinal)) {
+        throw 's8_capacity_refused: listing: W1b at candidateSha is not approved'
+    }
+    $records = $null
+    if ([Array]::IndexOf([string[]]@($policy.Keys), 'capacity') -ge 0) {
+        $capacity = $policy['capacity']
+        if ($capacity -is [Collections.Hashtable] -and [Array]::IndexOf([string[]]@($capacity.Keys), 'approved_records') -ge 0) {
+            $records = $capacity['approved_records']
+        }
+    }
+    $listed = 0
+    if ($records -is [array]) {
+        foreach ($record in $records) {
+            if ($record -is [string] -and [string]::Equals($record, $CapacitySha256, [StringComparison]::Ordinal)) { $listed++ }
+        }
+    }
+    if ($listed -ne 1) { throw 's8_capacity_refused: listing: W1b at candidateSha does not list the capacity record once' }
 }

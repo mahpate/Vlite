@@ -39,6 +39,15 @@ $mutations = [ordered]@{
     G15 = @('($i -gt 0 -and [string]::Equals($sorted[$i], $sorted[$i - 1], [StringComparison]::Ordinal))', '$false')
     G16 = @('$process.StandardOutput.BaseStream.CopyTo($bytes)',
         '$decoded = $process.StandardOutput.ReadToEnd(); $encoded = [Text.Encoding]::UTF8.GetBytes($decoded); $bytes.Write($encoded, 0, $encoded.Length)')
+    # L1-F2: the git environment and the repository binding.
+    G17 = @('    Clear-VLiteS8GitEnvironment $info', '')
+    G18 = @("`$name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)", "`$name.StartsWith('GIT_', [StringComparison]::Ordinal)")
+    G19 = @(".StartsWith('GIT_', [StringComparison]::Ordinal)", ".StartsWith('GIT_DIR', [StringComparison]::Ordinal)")
+    G20 = @(' -or -not (Test-VLiteS8GitTopLevel $top.TrimEnd([char]10) $Repository)', '')
+    G21 = @('$comparison = [StringComparison]::OrdinalIgnoreCase', '$comparison = [StringComparison]::Ordinal')
+    G22 = @('$named = [IO.Path]::GetFullPath($Repository).TrimEnd(', '$named = $Repository.TrimEnd(')
+    G23 = @("`$named = [IO.Path]::GetFullPath(`$Repository).TrimEnd([char[]]@('\', '/'))", '$named = [IO.Path]::GetFullPath($Repository)')
+    G24 = @("`$top -cmatch '\A[^\r\n]+\n\z'", '$true')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -184,6 +193,141 @@ function Test-VLiteS8Go {
     Refuses-Go { Test-VLiteS8Go -Repository $empty -Head $absent -Mode Image -Now $clock } 'absent' 'record absent'
     Refuses-Go { Gate-Go -Sha ('f' * 40) } 'absent' 'unresolvable head'
 
+    # L1-F2: no inherited GIT_* variable reaches the gate's git, and the repository it reads is Repository itself.
+    # Every case is recorded before the one assertion, so a run against the pre-change module lists each it fails.
+    $l1 = [Collections.Generic.List[string]]::new()
+    function Expect-L1([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $l1.Add($Label) } }
+    function Get-L1Message([scriptblock]$Action) { try { $null = & $Action; return '' } catch { return $_.Exception.Message } }
+    $windows = [int][Environment]::OSVersion.Platform -eq [int][PlatformID]::Win32NT
+    $savedGit = @{}
+    foreach ($entry in @([Environment]::GetEnvironmentVariables('Process').GetEnumerator())) {
+        $name = [string]$entry.Key
+        if ($name.ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $savedGit[$name] = [string]$entry.Value }
+    }
+    foreach ($name in @($savedGit.Keys)) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+    try {
+        $env:GIT_AUTHOR_DATE = '2026-12-01T00:00:00Z'
+        $env:GIT_COMMITTER_DATE = '2026-12-01T00:00:00Z'
+        # The reviewer's fixture: another clean repository whose HEAD is a valid go of its own.
+        $foreign = Init-Go 'foreign repository'
+        [IO.File]::WriteAllText((Join-Path $foreign 'baseline.txt'), "foreign`n", $utf8)
+        $null = Git-Go $foreign @('add', '--all')
+        $null = Git-Go $foreign @('commit', '--quiet', '-m', 'foreign reviewed')
+        $foreignReviewed = Git-Go $foreign @('rev-parse', 'HEAD')
+        $foreignRecord = Join-Path $foreign 'deploy\azure-container-apps\ha\s8-go.json'
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($foreignRecord))
+        [IO.File]::WriteAllBytes($foreignRecord, (New-VLiteS8GoRecord $foreignReviewed @('Image', 'Rehearsal')))
+        $null = Git-Go $foreign @('add', '--all')
+        $null = Git-Go $foreign @('commit', '--quiet', '-m', 'foreign go')
+        $foreignHead = Git-Go $foreign @('rev-parse', 'HEAD')
+        foreach ($name in @('GIT_AUTHOR_DATE', 'GIT_COMMITTER_DATE')) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+        $foreignGit = Join-Path $foreign '.git'
+        $foreignObjects = Join-Path $foreignGit 'objects'
+        Expect-L1 ((Get-L1Message { Test-VLiteS8Go -Repository $foreign -Head $foreignHead -Mode Image -Now $clock }) -ceq '') `
+            'control: the foreign go passes in its own repository'
+        Expect-L1 ((Get-L1Message { Gate-Go -Sha $foreignHead }) -ceq 's8_go_refused: absent') 'control: the foreign go is not in Repository'
+        $redirects = [ordered]@{
+            'GIT_DIR and GIT_WORK_TREE' = @{ GIT_DIR = $foreignGit; GIT_WORK_TREE = $foreign }
+            'GIT_DIR' = @{ GIT_DIR = $foreignGit }
+            'GIT_OBJECT_DIRECTORY' = @{ GIT_OBJECT_DIRECTORY = $foreignObjects }
+            'GIT_ALTERNATE_OBJECT_DIRECTORIES' = @{ GIT_ALTERNATE_OBJECT_DIRECTORIES = $foreignObjects }
+            'GIT_COMMON_DIR' = @{ GIT_COMMON_DIR = $foreignGit }
+        }
+        if ($windows) { $redirects['git_dir, in lower case'] = @{ git_dir = $foreignGit } }
+        foreach ($case in $redirects.Keys) {
+            $set = $redirects[$case]
+            foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, $set[$name], 'Process') }
+            try { $message = Get-L1Message { Gate-Go -Sha $foreignHead } }
+            finally { foreach ($name in $set.Keys) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') } }
+            Expect-L1 ($message -ceq 's8_go_refused: absent') "$case redirects the gate to the foreign go ($message)"
+        }
+
+        # Each variable alone, observed in the environment git passes on: every name the coordinator listed, git's own
+        # list (git rev-parse --local-env-vars) and two in other letter cases. A marker in its value must not reach git.
+        $gitOwn = @(& git -C $repo rev-parse --local-env-vars)
+        Expect-L1 ($LASTEXITCODE -eq 0 -and $gitOwn.Count -gt 0) 'git lists its local environment variables'
+        $names = [Collections.Generic.List[string]]::new()
+        foreach ($name in (@('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+                'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_CEILING_DIRECTORIES', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
+                'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0',
+                'GIT_EXEC_PATH', 'GIT_REPLACE_REF_BASE', 'GIT_NO_REPLACE_OBJECTS') + $gitOwn + @('git_dir', 'Git_Config_Parameters'))) {
+            if (-not $names.Contains([string]$name)) { $names.Add([string]$name) }
+        }
+        $env:S8_L1_PROBE = 'inherited'
+        $number = 0
+        foreach ($name in $names) {
+            $number++
+            $marker = 's8l1marker' + $number + 'x' + [Guid]::NewGuid().ToString('N')
+            [Environment]::SetEnvironmentVariable($name, (Join-Path $root $marker), 'Process')
+            $result = $null
+            try { $result = Invoke-VLiteS8GoGit -Repository $repo -Arguments @('-c', 'alias.s8env=!env', 's8env') } catch { }
+            finally { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+            $text = ''
+            if ($null -ne $result -and $result.Stdout -is [byte[]]) { $text = [Text.Encoding]::UTF8.GetString($result.Stdout) }
+            Expect-L1 ($null -ne $result -and $result.ExitCode -eq 0 -and $text.Contains('S8_L1_PROBE=inherited') -and
+                -not $text.Contains($marker)) "$name reaches git"
+        }
+        [Environment]::SetEnvironmentVariable('S8_L1_PROBE', [NullString]::Value, 'Process')
+
+        # The repository git reads is Repository itself: not a checkout above it, the caller's directory, or a link's target.
+        foreach ($case in @(@((Join-Path $repo 'deploy'), 'a subdirectory of a checkout'), @('', 'an empty path, which is the caller''s directory'))) {
+            $message = Get-L1Message { Test-VLiteS8Go -Repository $case[0] -Head $head -Mode Image -Now $clock }
+            Expect-L1 ($message -ceq 's8_go_refused: repository') "$($case[1]) is read as the repository ($message)"
+        }
+        $plain = Join-Path $root 'not a repository'
+        $null = [IO.Directory]::CreateDirectory($plain)
+        $message = Get-L1Message { Test-VLiteS8Go -Repository $plain -Head $head -Mode Image -Now $clock }
+        Expect-L1 ($message -ceq 's8_go_refused: repository') "a directory outside every checkout is not refused as the repository ($message)"
+        $spellings = @($repo.Replace('\', '/'))
+        if ($windows) { $spellings += @(($repo + '\'), $repo.ToUpperInvariant()) }
+        foreach ($spelling in $spellings) {
+            $message = Get-L1Message { Test-VLiteS8Go -Repository $spelling -Head $head -Mode Image -Now $clock }
+            Expect-L1 ($message -ceq '') "the repository spelled $spelling is not bound ($message)"
+        }
+        if ($windows) {
+            $junction = Join-Path $root 'junction to the repository'
+            $null = & $env:ComSpec /c "mklink /J `"$junction`" `"$repo`"" 2>&1
+            try {
+                Expect-L1 ($LASTEXITCODE -eq 0) 'the junction fixture exists'
+                $message = Get-L1Message { Test-VLiteS8Go -Repository $junction -Head $head -Mode Image -Now $clock }
+                Expect-L1 ($message -ceq 's8_go_refused: repository') "a junction to the checkout is bound ($message)"
+            } finally { if ([IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) } }
+        }
+        foreach ($answer in @($repo, "$repo`n$repo`n", "`n")) {
+            $top = {
+                param([string]$Repository, [string[]]$Arguments)
+                if ($Arguments[0] -ceq 'rev-parse') { return @{ ExitCode = 0; Stdout = [Text.Encoding]::UTF8.GetBytes($answer) } }
+                Invoke-VLiteS8GoGit -Repository $Repository -Arguments $Arguments
+            }.GetNewClosure()
+            $message = Get-L1Message { Gate-Go -Git $top }
+            Expect-L1 ($message -ceq 's8_go_refused: repository') "the top level must be one LF-terminated line ($message)"
+        }
+
+        # The shared helpers: Clear-VLiteS8GitEnvironment strips every name above, GIT_PREFIX too (git sets that one itself for an alias,
+        # so the observation cannot show it inherited), and GIT_* names in any case, and only those.
+        $unit = Get-L1Message {
+            $info = [Diagnostics.ProcessStartInfo]::new()
+            foreach ($name in (@($names) + @('git_index_file', 'Git_Config_Count', 'GITX', 'MY_GIT_DIR', 'S8_L1_KEPT'))) {
+                $info.EnvironmentVariables[$name] = 'set'
+            }
+            Clear-VLiteS8GitEnvironment $info
+            $left = @(foreach ($key in @($info.EnvironmentVariables.Keys)) {
+                if (([string]$key).ToUpperInvariant().StartsWith('GIT_', [StringComparison]::Ordinal)) { $key }
+            })
+            if ($left.Count -ne 0) { throw "left $($left -join ',')" }
+            foreach ($name in @('GITX', 'MY_GIT_DIR', 'S8_L1_KEPT')) {
+                if (-not $info.EnvironmentVariables.ContainsKey($name)) { throw "removed $name" }
+            }
+            if (-not (Test-VLiteS8GitTopLevel ($repo.Replace('\', '/')) $repo) -or (Test-VLiteS8GitTopLevel '' $repo) -or
+                (Test-VLiteS8GitTopLevel $repo '') -or (Test-VLiteS8GitTopLevel $repo (Join-Path $repo 'deploy'))) { throw 'top level' }
+        }
+        Expect-L1 ($unit -ceq '') "the shared helpers ($unit)"
+    } finally {
+        foreach ($name in @('GIT_AUTHOR_DATE', 'GIT_COMMITTER_DATE', 'S8_L1_PROBE')) { [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process') }
+        foreach ($name in @($savedGit.Keys)) { [Environment]::SetEnvironmentVariable($name, $savedGit[$name], 'Process') }
+    }
+    Assert-Go ($l1.Count -eq 0) "L1-F2: $($l1 -join '; ')"
+
     $newBytes = New-VLiteS8GoRecord $reviewed @('Rehearsal', 'Image')
     Assert-Go ($newBytes -is [byte[]]) 'constructor returns a byte array'
     Same-Go $utf8.GetString($newBytes) $goodText 'constructor sorts ordinally and emits exact LF bytes'
@@ -273,11 +417,11 @@ function Test-VLiteS8Go {
     }
     Same-Go (Accept-Go -Git $runner).go $head 'injected runner passes'
     Same-Go ($script:Commands -join ';') `
-        ("cat-file|-e|${head}:deploy/azure-container-apps/ha/s8-go.json;" +
+        ("rev-parse|--show-toplevel;cat-file|-e|${head}:deploy/azure-container-apps/ha/s8-go.json;" +
         "cat-file|blob|${head}:deploy/azure-container-apps/ha/s8-go.json;" +
         "rev-list|--parents|-n|1|$head;diff|--no-renames|--name-status|$reviewed|$head;show|-s|--format=%ct|$head") `
         'exact command order and arguments'
-    foreach ($item in @(@('cat-file|-e', 'absent'), @('cat-file|blob', 'record'),
+    foreach ($item in @(@('rev-parse', 'repository'), @('cat-file|-e', 'absent'), @('cat-file|blob', 'record'),
         @('rev-list', 'parents'), @('diff', 'diff'), @('show', 'future'))) {
         $prefix = $item[0]
         $failing = {
@@ -289,7 +433,7 @@ function Test-VLiteS8Go {
         }.GetNewClosure()
         Refuses-Go { Gate-Go -Git $failing } $item[1] 'nonzero git exit maps to the current rule'
     }
-    Refuses-Go { Gate-Go -Git { throw 'runner failed' } } 'absent' 'runner exception is a refusal'
+    Refuses-Go { Gate-Go -Git { throw 'runner failed' } } 'repository' 'runner exception is a refusal'
     $badTime = {
         param([string]$Repository, [string[]]$Arguments)
         if ($Arguments[0] -ceq 'show') { return @{ ExitCode = 0; Stdout = [Text.Encoding]::UTF8.GetBytes("bad`n") } }
@@ -316,7 +460,7 @@ function Test-VLiteS8Go {
         }.GetNewClosure()
         Refuses-Go { Gate-Go -Git $invalidDiff } 'diff' 'diff is exactly one ordinal addition line'
     }
-    Refuses-Go { Gate-Go -Git { return @{ ExitCode = 0; Stdout = 'not bytes' } } } 'absent' 'runner must return bytes'
+    Refuses-Go { Gate-Go -Git { return @{ ExitCode = 0; Stdout = 'not bytes' } } } 'repository' 'runner must return bytes'
     Write-Output "s8-go: $script:Checks checks passed"
 } catch {
     [Console]::Error.WriteLine("s8-go suite failed: $($_.Exception.Message)")

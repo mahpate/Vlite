@@ -12,12 +12,13 @@ The worker pool built the module (`ef8156673c7de1caeb82e5d0dea4b1cab6af3edd`), t
 integrated them, reconciled the module with the suite (section "Reconciliation", below), and measured the
 results here.
 
-The exporter is not wired yet. R2, the rehearsal's driver, calls it before `Remove-VLiteS8Run` with the run's
-evidence target and the run's private evidence directory (ruling 11: one folder per run ID on Q:, outside every
-checkout). Its `manifestSha256` becomes cleanup's `evidenceManifestSha256`, and only a successful export
-supplies `evidenceExported = true`. A refusal or a partial directory is never export evidence, and never
-authorizes cleanup. The harness doesn't load the module yet, so it is not in W1a's closure: wiring it adds the
-module, and W1a is then regenerated.
+The exporter is wired. The rehearsal (`s8-rehearsal.ps1`) and `-Mode Cleanup` call it once cleanup requires an
+export (`Test-VLiteS8EvidenceExportRequired`, `s8-cleanup.ps1`: the run actor's grant on s8-evidence read back), with
+the run's evidence target and the next free `export-<k>` in the run's private evidence directory (ruling 11: one folder
+per run ID, outside every checkout). Cleanup (S3's `Invoke-VLiteS8Cleanup`) takes the exporter's own result, never an
+operator's or a caller's assertions, and checks it in full: the canonical manifest and its target, every listed blob's
+length and hash, and no unlisted file. A refusal or a partial directory is never export evidence, and never authorizes
+cleanup. The harness loads the module, so it is in W1a's closure.
 
 ## API and sender seams
 
@@ -128,6 +129,13 @@ bounded response reader. Default download timeout/body deadline are 60 seconds.
 The byte cap is 16 MiB, or 64 MiB for exact `text/plain` through the log path.
 Every listed size is checked, for the whole listing, before any download or
 write, as every name is; each download's actual bytes are checked again.
+The whole export is capped too (pre-go lane 2): listed sizes totalling over
+1 GiB refuse `total` before any download or write. Without the cap, 10000
+blobs of 64 MiB would be 625 GiB; a rehearsal's evidence is a few MiB. A capped
+export leaves cleanup refused at `export-missing`, which has no override, so
+the run stays up: the refusal's message tells the operator to review the
+listing for objects the run did not write, then rerun `-Mode Cleanup` once a
+reviewed change admits the export.
 Every GET must resolve to a 200/present blob with the listed byte length,
 Content-Type and strong ETag. Listing ETags are unquoted; the parser adds
 quotes and validates the store pattern `\A"[\x21-\x7e]{1,126}"\z`, rejecting
@@ -163,7 +171,8 @@ The ordered result is
 An empty container still gets two listings and a manifest with zero counts.
 
 Public errors are sanitized `s8_evidence_export_refused: <rule>`. The module
-preserves only its closed rule set and numeric list HTTP statuses, maps blob
+preserves only its closed rule set (of which `total` alone carries a fixed
+sentence: the operator's next step) and numeric list HTTP statuses, maps blob
 read failures to `download`, filesystem failures to `output`/`write`, and
 unexpected failures to `export`. It never copies arbitrary exception text,
 tokens, response bodies or response-header values into public errors.
@@ -200,9 +209,9 @@ The module and the suite were built independently and disagreed. The CI child re
 
 | Check | pwsh 7.6 | Windows PowerShell 5.1 |
 | --- | --- | --- |
-| `s8-evidence-export.test.ps1` | 31119 checks passed | 31119 checks passed |
+| `s8-evidence-export.test.ps1` | 31127 checks passed | 31127 checks passed |
 | `-RedFirst`, against the API stub | 10 checks; the stub fails the happy path's counts | the same |
-| `-Mutants` | EX01-EX14 killed, the control EX00 survives (2879 s) | EX01-EX14 killed, the control EX00 survives (4298 s) |
+| `-Mutants` | EX01-EX14 killed, the control EX00 survives (2879 s); with the 1 GiB total cap, EX15 and EX16 killed and EX00 surviving (457 s) | EX01-EX14 killed, the control EX00 survives (4298 s); with the cap, EX15 and EX16 killed and EX00 surviving (803 s) |
 | `s8-ordinal.test.ps1` | 57 checks; `s8-evidence-export.ps1` has violations=0 | the same |
 
 Each mutant runs the whole suite on a changed copy of the module, and counts as killed only when an assertion
@@ -225,6 +234,8 @@ fails, never on a parse or infrastructure error. The comment-only control must s
 | EX12 | Compare local paths by the current culture, ignoring case |
 | EX13 | Check each listed size only at its download |
 | EX14 | Drop the file/directory collision |
+| EX15 | Allow 1 GiB and one byte |
+| EX16 | Drop the total cap |
 
 There is no device-name mutant: without that refusal the export could open `CON`, the console, and its readback
 could wait for console input. CI runs the suite on both shells (`ci.yml`, `ha-powershell`).
