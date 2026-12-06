@@ -601,7 +601,8 @@ jobs:
               's8-s7-provenance.test.ps1', 's8-d9-prerequisites.test.ps1', 's8-d9-candidate.test.ps1', 's8-successor-route.test.ps1',
               's8-ordinal.test.ps1', 's8-foundation.test.ps1', 's8-d9-step.test.ps1', 's8-evidence-export.test.ps1',
               's8-image-help.test.ps1', 's8-go.test.ps1', 's8-evidence-dir.test.ps1', 's8-rehearsal.test.ps1',
-              's8-safety-probes.test.ps1', 's8-cleanup.test.ps1')
+              's8-safety-probes.test.ps1', 's8-cleanup.test.ps1', 's8-campaign.test.ps1', 's8-campaign-seams.test.ps1',
+              's8-az-guard.test.ps1')
           } else { throw "Unknown shell: $env:HA_SHELL" }
           if ($names -cnotcontains $harness) { throw "$harness is not among the $env:HA_SHELL suites" }
           if ($env:HA_PART -ceq 'harness') { $names = @($harness) }

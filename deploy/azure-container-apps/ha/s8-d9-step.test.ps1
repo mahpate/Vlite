@@ -6,6 +6,8 @@
 # one mutant; -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-d9-step.ps1'
 # name -> exact text, found once in the module, and its replacement.
 $mutantTable = [ordered]@{
@@ -138,6 +140,7 @@ if ($Mutants) {
         else { Write-Output "$name KILLED ($($output | Select-Object -Last 1))" }
     }
     if ($failures.Count -gt 0) { throw ("s8-d9-step mutants: " + ($failures -join '; ')) }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-d9-step mutants: $($mutantTable.Count - 1) killed, the control survives"
     return
 }
@@ -817,4 +820,5 @@ Assert ($queries.Count -eq 2 -and $queries[0].Contains("JobName == '$job-0'") -a
 Assert ($script:Urls[0].Contains('timespan=2026-12-04T10%3A55%3A00Z%2F') -and $script:Urls[1].Contains('timespan=2026-12-04T10%3A55%3A30Z%2F')) 'the log channel''s reader: each window starts at that attempt''s NotBeforeUtc less the skew'
 Assert (@($script:Published | Where-Object { $_ -cne $candidateName }).Count -ge 4) 'the log channel''s reader: its query and response are retained too'
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-d9-step: $script:Checks checks passed"

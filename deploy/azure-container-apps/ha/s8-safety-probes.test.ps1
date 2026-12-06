@@ -7,6 +7,8 @@ the shell that runs this suite; -MutantIds runs a subset.
 #>
 param([switch]$Mutants, [string[]]$MutantIds = @(), [string]$Scratch = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-safety-probes.ps1')
 
 $script:Checks = 0
@@ -1717,6 +1719,7 @@ if ($script:Failed.Count) {
     Write-Output "s8-safety-probes: $($script:Failed.Count) of $script:Cases cases failed ($script:Checks checks passed)"
     exit 1
 }
+if (-not $Mutants) { Exit-VLiteS8AzGuard $azGuard }
 Write-Output "s8-safety-probes: $script:Checks checks passed ($script:Cases cases)"
 
 if ($Mutants) {
@@ -1982,5 +1985,6 @@ N12 @@ s8-safety-probes.ps1 @@ $state.systemData = $document[$key] @@ $null = $d
         if ((Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($source))) -cne $hashes[$source]) { $wrong.Add("changed $source") }
     }
     if ($wrong.Count) { Write-Output "s8-safety-probes mutants: wrong: $($wrong -join ', ')"; exit 1 }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output 's8-safety-probes mutants: every mutant killed, the control survived, the checkout unchanged'
 }

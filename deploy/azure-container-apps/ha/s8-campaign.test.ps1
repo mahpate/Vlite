@@ -6,6 +6,8 @@
 # mutant; -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-campaign.ps1'
 # name -> exact text, found once in the module, and its replacement.
 $mutantTable = [ordered]@{
@@ -136,6 +138,7 @@ if ($Mutants) {
         else { Write-Output "$name KILLED ($($output | Select-Object -Last 1))" }
     }
     if ($failures.Count -gt 0) { throw ("s8-campaign mutants: " + ($failures -join '; ')) }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-campaign mutants: $($mutantTable.Count - 1) killed, the control survives"
     return
 }
@@ -921,4 +924,5 @@ foreach ($bad in @(@('S5 slice F'), @('s5 slice e'), @(5), @($null))) {
     Refuses { New-VLiteS8CampaignRows $bad } 'landed' "the prerequisite '$bad'"
 }
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-campaign: $script:Checks checks passed"

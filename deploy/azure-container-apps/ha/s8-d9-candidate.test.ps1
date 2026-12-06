@@ -6,6 +6,8 @@
 # product hashed (raw_sha256, byte_length); the product's digests and keys are never written here.
 param([string]$Mutation = '', [switch]$Mutants, [switch]$WriteVectors)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-d9-candidate.ps1'
 # name -> exact text, found once in the module, and its replacement.
 $mutantTable = [ordered]@{
@@ -60,6 +62,7 @@ if ($Mutants) {
         else { Write-Output "$name KILLED" }
     }
     if ($failures.Count -gt 0) { throw ("s8-d9-candidate mutants: " + ($failures -join '; ')) }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-d9-candidate mutants: $($mutantTable.Count - 1) killed, the control survives"
     return
 }
@@ -383,4 +386,5 @@ $real = Invoke-Candidate { param($p) $p.AcceptorPolicyBytes = $committed; $p.Acc
 Same $real.candidate.acceptor_policy.raw_sha256 (Get-VLiteS8Sha256 $committed) 'W1b: the committed policy is the acceptor policy'
 Same $real.idempotency_key $result.idempotency_key 'W1b: the policy is not in the key'
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-d9-candidate tests passed ($script:Checks checks)"

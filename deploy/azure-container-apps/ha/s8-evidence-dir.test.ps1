@@ -2,6 +2,8 @@
 param([switch]$Mutants, [string]$ModulePath = (Join-Path $PSScriptRoot 's8-evidence-dir.ps1'))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 Set-StrictMode -Version Latest
 $script:Checks = 0
 $script:Failures = 0
@@ -34,6 +36,7 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         'Write-VLiteS8EvidenceFile', 'Read-VLiteS8EvidenceFile') {
         Check "OS refusal $function" { Refuses { & $function } 'os' }
     }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Host "s8-evidence-dir: $script:Checks checks passed"
     if ($script:Failures -ne 0) { exit 1 }
     exit 0
@@ -493,5 +496,6 @@ if ($script:Failures -ne 0) {
     Write-Host "s8-evidence-dir: $script:Failures of $script:Checks checks failed"
     exit 1
 }
+Exit-VLiteS8AzGuard $azGuard
 Write-Host "s8-evidence-dir: $script:Checks checks passed"
 exit 0

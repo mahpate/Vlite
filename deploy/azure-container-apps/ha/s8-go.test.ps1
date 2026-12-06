@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [switch]$RedFirst, [string]$ModulePath = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 if ($ModulePath.Length -ceq 0) { $ModulePath = Join-Path $PSScriptRoot 's8-go.ps1' }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $script:Checks = 0
@@ -107,6 +109,7 @@ function Test-VLiteS8Go {
                 Write-Output "$name KILLED"
             }
         }
+        Exit-VLiteS8AzGuard $azGuard
         if ($RedFirst) { Write-Output 's8-go red-first: always-pass stub failed the suite' }
         if ($Mutants) { Write-Output "s8-go mutants: $($mutations.Count - 1) killed, G00 survived" }
         return
@@ -499,6 +502,7 @@ function Test-VLiteS8Go {
         Refuses-Go { Gate-Go -Git $invalidDiff } 'diff' 'diff is exactly one ordinal addition line'
     }
     Refuses-Go { Gate-Go -Git { return @{ ExitCode = 0; Stdout = 'not bytes' } } } 'repository' 'runner must return bytes'
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-go: $script:Checks checks passed"
 } catch {
     [Console]::Error.WriteLine("s8-go suite failed: $($_.Exception.Message)")

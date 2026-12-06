@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [string[]]$MutantIds = @(), [switch]$WritePolicy, [switch]$NoCommittedPolicy)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-producer-policy.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -768,4 +770,5 @@ if ($Mutants) {
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
 }
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-producer-policy: $script:Checks checks passed"

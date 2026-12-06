@@ -4,6 +4,8 @@
 # the suite against one mutant; -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-successor-route.ps1'
 # name -> exact text, found once in the module, and its replacement.
 $mutantTable = [ordered]@{
@@ -54,6 +56,7 @@ if ($Mutants) {
         else { Write-Output "$name KILLED ($(@($output | Where-Object { $_ -match '\S' }) | Select-Object -Last 1))" }
     }
     if ($failures.Count -gt 0) { throw ("s8-successor-route mutants: " + ($failures -join '; ')) }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-successor-route mutants: $($mutantTable.Count - 1) killed, the control survives"
     return
 }
@@ -160,4 +163,5 @@ try {
     Assert ((New-Route).Length -eq 300) 'A route at its bound was refused'
 } finally { $script:VLiteS8SuccessorRouteMaxBytes = $bound }
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-successor-route: $script:Checks checks passed"

@@ -2,6 +2,8 @@
 param([string]$CheckoutRoot = (Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent))
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 Set-StrictMode -Version Latest
 . (Join-Path $CheckoutRoot 'deploy\azure-container-apps\ha\s8-capacity.ps1')
 $script:Checks = 0
@@ -1217,6 +1219,7 @@ Check 'errors never echo image root input' {
 }
 
 if (Test-Path -LiteralPath $script:ProfileScratch) { Remove-Item -LiteralPath $script:ProfileScratch -Recurse -Force }
+Exit-VLiteS8AzGuard $azGuard
 Write-Host "s8-capacity: $script:Checks checks, $script:Failures failed"
 if ($script:Failures -gt 0) { exit 1 }
 exit 0

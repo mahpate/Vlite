@@ -1,5 +1,7 @@
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $pending = @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-c4-evidence.ps1', 's8-checkpoint.ps1',
     's8-evidence-store.ps1', 's8-log-channel.ps1', 's8-plan-commands.ps1',
     's8-driver-steps.ps1', 's8-secrets.ps1')
@@ -230,4 +232,5 @@ foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -File) {
     $total += $violations.Count
 }
 Assert ($total -eq 0) "ordinal guard refused $total violations"
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-ordinal: $script:Checks checks passed"

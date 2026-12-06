@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -551,6 +553,7 @@ try {
     ${function:Get-VLiteS8FaultActions} = { param($Plan, $Fault) [ordered]@{ method = 'POST'; path = "$jobId/revisions/<revision>/restart?api-version=2024-03-01" } }
     Refuses { Get-VLiteS8ScenarioTable $plan } 'reaches beyond w0 and gw of this run'
     ${function:Get-VLiteS8FaultActions} = $faultActions
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-scenarios: $script:Checks checks passed"
 } finally {
     ${function:Get-VLiteS8FaultActions} = $faultActions

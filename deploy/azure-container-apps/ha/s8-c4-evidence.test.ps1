@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [switch]$WriteVectors, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-c4-evidence.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -917,6 +919,7 @@ try {
 } finally {
     if ([IO.Directory]::Exists($directory)) { Remove-Item -LiteralPath $directory -Recurse -Force }
 }
+if (-not $Mutants) { Exit-VLiteS8AzGuard $azGuard }
 Write-Output "s8-c4-evidence: $script:Checks checks passed ($itemZero; $amendment3)"
 
 if ($Mutants) {
@@ -1066,4 +1069,5 @@ if ($Mutants) {
             }
         }
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    Exit-VLiteS8AzGuard $azGuard
 }

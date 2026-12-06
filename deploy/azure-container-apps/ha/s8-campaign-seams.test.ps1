@@ -6,6 +6,8 @@
 # or needs a second process. -MutantIds runs only the named ones.
 param([switch]$Mutants, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-campaign.ps1')
 . (Join-Path $PSScriptRoot 's8-campaign-seams.ps1')
@@ -855,6 +857,7 @@ function Invoke-SeamsSuite {
 
 Invoke-SeamsSuite
 if (-not $Mutants) {
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-campaign-seams: $script:Checks checks passed"
     return
 }
@@ -1015,4 +1018,5 @@ try {
 }
 foreach ($file in @($hashes.Keys)) { Assert ((Get-FileHash $file).Hash -ceq $hashes[$file]) "mutants changed $file" }
 if ($wrong.Count -gt 0) { throw "s8-campaign-seams mutants wrong: $($wrong -join '; ')" }
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-campaign-seams mutants: $killed killed, $controls controls survived; checkout unchanged"

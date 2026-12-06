@@ -5,6 +5,8 @@
 # runs the suite against one mutant; -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants, [switch]$WriteVectors)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-d9-prerequisites.ps1'
 # name -> exact text, found once in the module, and its replacement.
 $mutantTable = [ordered]@{
@@ -50,6 +52,7 @@ if ($Mutants) {
         else { Write-Output "$name KILLED" }
     }
     if ($failures.Count -gt 0) { throw ("s8-d9-prerequisites mutants: " + ($failures -join '; ')) }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-d9-prerequisites mutants: $($mutantTable.Count - 1) killed, the control survives"
     return
 }
@@ -432,4 +435,5 @@ if ($WriteVectors) { [IO.File]::WriteAllBytes($vectorPath, $ascii.GetBytes($vect
 # Compared as text: a Windows checkout may end the file with CRLF.
 Same ([IO.File]::ReadAllText($vectorPath).TrimEnd("`r", "`n")) $vectorText 'vectors: the committed file is this production (regenerate with -WriteVectors)'
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-d9-prerequisites tests passed ($script:Checks checks)"
