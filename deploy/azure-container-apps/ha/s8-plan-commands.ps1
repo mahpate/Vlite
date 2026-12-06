@@ -235,8 +235,8 @@ function Get-VLiteS8DriverStepCommands($Plan, [string]$Step) {
 function Get-VLiteS8RunLedgerOrder($Plan) {
     # A complete phase-2 run's operations in ledger order: the registry import, the slice-D2
     # creates in Invoke-VLiteS8Provision's order, drv's job then the apps (section 8: its probe runs before w0), then
-    # the seed and binding step jobs (h-wiring), each deleted by its own step, then the request steps' pre-created
-    # jobs (decision 41), which cleanup deletes.
+    # the seed, binding, control and report step jobs (h-wiring, N5, batch 73), each deleted by its own step, then the
+    # request steps' pre-created jobs (decision 41), which cleanup deletes.
     $ids = Get-VLiteS8RunIds $Plan.runId
     $order = @(Get-VLiteS8OwnedEntry $Plan $Plan.image.registryId)
     $order += @($Plan.resources | Where-Object {
@@ -329,6 +329,21 @@ function Get-VLiteS8BindingReadCommands($Plan) {
     $query = New-VLiteS8UrlCommand 'run' $operation 'GET' $url 'log-query'
     $query.when = 'from 300 seconds before the job''s start to each poll: until its four lines are found, again 15 seconds later, at most 60 GETs'
     return ,(@($query) + (Get-VLiteS8PublishCommands $Plan $operation 'the binding query text') + (Get-VLiteS8PublishCommands $Plan $operation 'the binding response'))
+}
+
+function Get-VLiteS8ReportReadCommands($Plan) {
+    # The report step's ReadOutput (Read-VLiteS8StepOutput; batch 73): its query until its one marker line is found, then
+    # its text and the deciding response, published, then the line itself as transferReport. The execution's name and the
+    # timespan exist only at run time.
+    $job = Get-VLiteS8StepJobName $Plan.runId 'report'
+    $operation = Get-VLiteS8OperationId (Get-VLiteS8OwnedEntry $Plan "$script:VLiteS8Root/providers/Microsoft.App/jobs/$job")
+    $url = Get-VLiteS8LogUrl $Plan.logWorkspaceCustomerId (Get-VLiteS8LogQuery $job "$job-0" @($script:VLiteS8ReportMarker)) 'T'
+    $url = $url.Substring(0, $url.LastIndexOf('&timespan=', [StringComparison]::Ordinal)).Replace("$job-0-", "$script:VLiteS8ExecutionPlaceholder-") +
+        "&timespan=$script:VLiteS8TimespanPlaceholder"
+    $query = New-VLiteS8UrlCommand 'run' $operation 'GET' $url 'log-query'
+    $query.when = 'from 300 seconds before the job''s start to each poll: until its one line is found, again 15 seconds later, at most 60 GETs'
+    return ,(@($query) + (Get-VLiteS8PublishCommands $Plan $operation 'the report query text') + (Get-VLiteS8PublishCommands $Plan $operation 'the report response') +
+        (Get-VLiteS8PublishCommands $Plan $operation 'the transfer report line'))
 }
 
 function Get-VLiteS8CheckpointCommands($Plan) {
@@ -572,6 +587,9 @@ function Get-VLiteS8PhaseTwoCommands($Plan) {
     $commands += Get-VLiteS8BindingReadCommands $Plan
     # N5: the control step, whose output is never read.
     $commands += Get-VLiteS8DriverStepCommands $Plan 'control'
+    # Batch 73: the report step, then its line's query and its three publishes.
+    $commands += Get-VLiteS8DriverStepCommands $Plan 'report'
+    $commands += Get-VLiteS8ReportReadCommands $Plan
     foreach ($entry in $requestJobs) { $commands += Get-VLiteS8CreateCommands 'run' $Plan $entry }
     $commands += Get-VLiteS8CheckpointCommands $Plan
     # C3: with the producer policy approval, the foundation follows the checkpoint and the platform check.
@@ -727,8 +745,8 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
     # body and has its executions read; so is each request step's job (decision 41).
     $starts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # h-wiring: phase 2's LA preflight reads its three exact paths and queries the run's workspace once, pinned, and the
-    # binding step's read queries it by its template. The evidence container takes the readiness GET of its reserved
-    # name, and create-only PUTs and GETs of objects named by their bytes' SHA-256.
+    # binding's and the report step's reads query it by their templates (batch 73). The evidence container takes the
+    # readiness GET of its reserved name, and create-only PUTs and GETs of objects named by their bytes' SHA-256.
     $queries = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $evidenceUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # Decision 41 (W6): each pre-created job's request, at its fixed locator: a create-only PUT and its readback GET.
@@ -743,6 +761,9 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
         $null = $queries.Add((Get-VLiteS8LogUrl $Plan.logWorkspaceCustomerId $script:VLiteS8LogAccessQuery $script:VLiteS8LogAccessTimespan))
         if (@(@($Plan.driverSteps) | Where-Object { $null -ne $_ -and $_.step -ceq 'binding' }).Count -eq 1) {
             $null = $queries.Add((Get-VLiteS8BindingReadCommands $Plan)[0].url)
+        }
+        if (@(@($Plan.driverSteps) | Where-Object { $null -ne $_ -and $_.step -ceq 'report' }).Count -eq 1) {
+            $null = $queries.Add((Get-VLiteS8ReportReadCommands $Plan)[0].url)
         }
         $objectUrl = Get-VLiteS8EvidenceUrl $Plan "objects/$script:VLiteS8ObjectPlaceholder"
         $null = $evidenceUrls.Add($objectUrl)

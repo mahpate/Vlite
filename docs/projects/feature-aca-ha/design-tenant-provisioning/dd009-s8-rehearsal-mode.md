@@ -85,9 +85,9 @@ seconds since the window opened are below `limits.activeSeconds`. Otherwise the 
 Phase 2's gates (`$script:VLiteS8PhaseTwoGates`, lane 1, F6) come before each step that starts new Azure work:
 `start`, `preflight`, `capacity`, `provision`, `apps` (drv's job), `probe` (its capacity probe's start), `w0`, `gw`,
 `evidence`, `seed` (before drv's grants' floor), `seed-start` (after that wait, which can last 600 seconds),
-`binding`, `control`, `requestJobs`, `checkpoint` and, with the approval, `foundation`. This module adds `c4`,
-`probes`, and `probe-target-<n>` before each probe target, through S3's `TargetGate` (the registry is gated too, though
-it is never sent a request).
+`binding`, `control`, `report` (batch 73), `requestJobs`, `checkpoint` and, with the approval, `foundation`. This module
+adds `c4`, `probes`, and `probe-target-<n>` before each probe target, through S3's `TargetGate` (the registry is gated too,
+though it is never sent a request).
 
 Cleanup is never gated. Its elapsed time is recorded, and `cleanupOverrun` is true when it exceeds
 `limits.cleanupSeconds`. Both limits must be numbers above 0; they are rounded down to whole seconds.

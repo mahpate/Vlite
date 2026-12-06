@@ -33,8 +33,11 @@ group, on seven conditions:
 Decision 35(h) ruling 3 (coordinator, 2026-12-04) binds two drv steps the product has today: seed
 (`authority seed-publish`) and binding (S5's `tenant-deployment campaign-binding`). N5 (coordinator
 rulings (a) to (c), 2026-12-05) adds a third after the binding, control (`control-state publish`),
-which publishes the run's control state before any request step reads it. All three run before the
-checkpoint, so they stay just in time with their values baked into their args.
+which publishes the run's control state before any request step reads it. Batch 73 (coordinator,
+2026-12-05) adds a fourth after the control step, report (S5's `tenant-deployment transfer-report`):
+its one marker line is the source of xfer's transfer request, since transfer-report has no request
+form and no job is added after the checkpoint. All four run before the checkpoint, so they stay just
+in time with their values baked into their args.
 
 Decision 41 (W6, the CI child's design, accepted) binds every drv step after the checkpoint: D9's
 acceptance, the transfers, the unstaged T run, the stage and the staged suffix run. There is no
@@ -69,7 +72,11 @@ never replayed: a retry takes the step's next n, and a step with none left stops
 #   Its admin directory is /data, drv's EmptyDir: empty and private to the step's own execution, so
 #   generation 1 has no credential and no tenant (ruling (b)). It passes no --directory-file (ruling (c))
 #   and no shared key, which the account doesn't allow.
-# The qualify suite drift-guards all three against the product's flags, values, paths and dimensions.
+# - report (batch 73; S5's amendment A): the read-only transfer-report over the same control object, after the
+#   control step. It reads the target's authority record and the control state the control step published, writes
+#   neither, and prints one marker line, vlite.dd009-transfer-report/1, the source of xfer's transfer request. Its
+#   flags are the binding's; /admin is the admin directory it locks and audits in.
+# The qualify suite drift-guards all four against the product's flags, values, paths and dimensions.
 $script:VLiteS8DriverSteps = @(
     @{ step = 'seed'
         args = @('authority', 'seed-publish', '--target-file', '/run/vlite/archive-target.json', '--installation-id', '<installation>',
@@ -82,7 +89,11 @@ $script:VLiteS8DriverSteps = @(
         values = @{ object = 'object'; tenant = 'tenant' } },
     @{ step = 'control'
         args = @('control-state', 'publish', '--target-file', '/run/vlite/control-target.json', '--object', '<object>', '--admin-dir', '/data')
-        values = @{ object = 'object' } }
+        values = @{ object = 'object' } },
+    @{ step = 'report'
+        args = @('tenant-deployment', 'transfer-report', '--tenant', '<tenant>', '--authority-target-file', '/run/vlite/archive-target.json',
+            '--target-file', '/run/vlite/control-target.json', '--object', '<object>', '--admin-dir', '/admin')
+        values = @{ object = 'object'; tenant = 'tenant' } }
 )
 # The only --dimensions a step passes: the seed's (decision 35(h) ruling 3).
 $script:VLiteS8SeedDimensions = '8'
@@ -596,7 +607,9 @@ function Invoke-VLiteS8DriverStep {
     # One driver step, end to end: admit its values, create its job just in time, start it once,
     # check the execution and the job, wait for the execution's end, delete the job by exact ID,
     # then read the output through ReadOutput. A Failed execution is a result, not a stop: refusal
-    # rows expect one. Anything the conditions don't admit stops the run.
+    # rows expect one. Anything the conditions don't admit stops the run. The result keeps the
+    # execution's startTime and endTime as its readback at its end shows them (the campaign's seed
+    # window, S8-03).
     param($Plan, [Collections.Generic.List[object]]$Ledger, [string]$Step, $Values, $Material, [scriptblock]$Transport,
         [scriptblock]$Persist = { param($entry) throw 'durable ledger persist callback required' }, [scriptblock]$ReadOutput)
     $definition = Get-VLiteS8PlanStep $Plan $Step
@@ -681,7 +694,7 @@ function Invoke-VLiteS8DriverStep {
     # Condition 2: deleted by exact ID at once; cleanup and postflight are only backstops.
     Remove-VLiteS8LedgeredResource $Plan $intent $Transport $Persist
     $result = [ordered]@{ step = $Step; job = $entry.id; operationId = $intent.operationId; values = $admitted
-        execution = $execution; status = $final.status }
+        execution = $execution; status = $final.status; startTime = $final.startTime; endTime = $final.endTime }
     if ($null -ne $ReadOutput) { $result.output = & $ReadOutput $result }
     return $result
 }
