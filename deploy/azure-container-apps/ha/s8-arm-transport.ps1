@@ -1216,15 +1216,17 @@ function New-VLiteS8ArmSender {
     # The live Send: an Azure CLI token for the S8 subscription (refreshed every four minutes) and
     # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does. Its body is read
     # by Read-VLiteS8BoundedBody, within the byte cap and BodyDeadlineMilliseconds (coordinator ruling 5). Handler
-    # returns the HttpMessageHandler for one request and exists for the suites; by default it is the live
-    # HttpClientHandler without redirects. Pre-go lane 1, F1: it is built for exactly one of two uses. -GoMode Image,
+    # returns the HttpMessageHandler for one request, and TokenRunner(arguments) returns the token; both exist for the
+    # suites, and by default they are the live HttpClientHandler without redirects and the Azure CLI. T2-2 (coordinator,
+    # batch 73): a sender missing either seam is a live default, built only under the command line's live switch
+    # (Assert-VLiteS8Live, qualify-disposable-writer.ps1). Pre-go lane 1, F1: it is built for exactly one of two uses. -GoMode Image,
     # Rehearsal or Run with the candidate: its first request, before its token, checks the go itself (New-VLiteS8LiveGoCheck,
     # qualify-disposable-writer.ps1). -ReadDelete, for Postflight and Cleanup, which need no go: it sends only GET and
     # DELETE, and refuses anything else before its token. Batch 73 (coordinator ruling 4): only a sender built for the Run
     # go takes a revision action; any other refuses a POST that names a revision, in any case, before its go and token.
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$Handler = $null,
         [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8ArmBodySeconds,
-        [string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete)
+        [string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete, [scriptblock]$TokenRunner = $null)
     if ([string]::IsNullOrEmpty($GoMode) -eq (-not $ReadDelete)) { throw 's8_arm_refused: a live ARM sender is built either -GoMode or -ReadDelete' }
     if ($ReadDelete) {
         $gate = {
@@ -1245,18 +1247,27 @@ function New-VLiteS8ArmSender {
             & $check
         }.GetNewClosure()
     }
+    if ($null -eq $TokenRunner -or $null -eq $Handler) { Assert-VLiteS8Live 'the ARM sender' }
+    if ($null -eq $TokenRunner) {
+        $TokenRunner = {
+            param([string[]]$Arguments)
+            $output = & az @Arguments 2>$null
+            if ($LASTEXITCODE -ne 0) { return '' }
+            return ($output -join '')
+        }
+    }
     $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
         MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
         Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}; ReadBody = ${function:Read-VLiteS8BoundedBody}
-        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Gate = $gate }
+        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Gate = $gate; TokenRunner = $TokenRunner }
     return {
         param([string]$Method, [string]$Path, [string]$Body, $Headers = @{})
         & $limits.Gate $Method $Path
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
         if ($null -eq $limits.Token -or ([DateTime]::UtcNow - $limits.TokenAt).TotalMinutes -gt 4) {
-            $output = & az @($limits.TokenArguments) 2>$null
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($output -join ''))) { throw 'no ARM token for the S8 subscription' }
-            $limits.Token = ($output -join '').Trim()
+            $token = [string](& $limits.TokenRunner $limits.TokenArguments)
+            if ([string]::IsNullOrWhiteSpace($token)) { throw 'no ARM token for the S8 subscription' }
+            $limits.Token = $token.Trim()
             $limits.TokenAt = [DateTime]::UtcNow
         }
         if ($null -ne $limits.Handler) { $handler = & $limits.Handler }

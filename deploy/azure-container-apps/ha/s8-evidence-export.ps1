@@ -89,6 +89,9 @@ function Invoke-VLiteS8EvidenceExportGet($State, [string]$Method, [string]$Url, 
 function New-VLiteS8EvidenceExportGetState($Target, [int]$TimeoutSeconds, [scriptblock]$TokenRunner,
     [scriptblock]$Exchange, [scriptblock]$Clock, [int]$BodyDeadlineMilliseconds, [switch]$List, [switch]$Log) {
     try { Assert-VLiteS8EvidenceTarget $Target } catch { throw 's8_evidence_export_refused: target' }
+    # T2-2 (coordinator, batch 73): a reader missing its token runner (the Azure CLI) or its exchange (an HttpClient) is a
+    # live default, built only under the command line's live switch (Assert-VLiteS8Live, qualify-disposable-writer.ps1).
+    if ($null -eq $TokenRunner -or $null -eq $Exchange) { Assert-VLiteS8Live 'the evidence export''s reader' }
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -258,6 +261,9 @@ function Write-VLiteS8EvidenceExportFile([string]$Path, [byte[]]$Bytes) {
 # override, so the message says what the operator does.
 $script:VLiteS8EvidenceExportMaxTotalBytes = [long]1GB
 $script:VLiteS8EvidenceExportTotalRefusal = 's8_evidence_export_refused: total (s8-evidence lists over the 1 GiB export cap; nothing was downloaded, so cleanup cannot start and the run stays up and billed: review the listing for objects the run did not write, then rerun -Mode Cleanup once a reviewed change admits the export)'
+# T2-2 (coordinator, batch 73): the one refusal from outside this module that the export passes on unchanged, its reader's
+# live switch (Assert-VLiteS8Live, qualify-disposable-writer.ps1), so a suite sees why a default export refused.
+$script:VLiteS8EvidenceExportLiveRefusal = 's8_live_refused: the evidence export''s reader (only the command line runs a live default)'
 
 function Export-VLiteS8Evidence {
     param($Target, [string]$OutputRoot, [scriptblock]$Send, [scriptblock]$LogSend, [scriptblock]$ListSend)
@@ -348,6 +354,7 @@ function Export-VLiteS8Evidence {
         blobs = $entries.Count; bytes = $total; classes = $classes }
     } catch {
         if ([string]::Equals($_.Exception.Message, $script:VLiteS8EvidenceExportTotalRefusal, [StringComparison]::Ordinal) -or
+            [string]::Equals($_.Exception.Message, $script:VLiteS8EvidenceExportLiveRefusal, [StringComparison]::Ordinal) -or
             $_.Exception.Message -cmatch '\As8_evidence_export_refused: (target|output|method|url|body|header|token|send|receive|deadline|response-size|xml|blob-prefix|blob-type|length|etag|content-type|listing changed|pages|blobs|name|write|size|download|hash|manifest|http [1-5][0-9]{2})\z') {
             throw $_.Exception.Message
         }

@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [switch]$RedFirst, [string]$ModulePath = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 if ($ModulePath.Length -eq 0) { $ModulePath = Join-Path $PSScriptRoot 's8-rehearsal.ps1' }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $script:Checks = 0
@@ -158,6 +160,7 @@ function Invoke-VLiteS8Rehearsal {
             }
         }
         if ($RedFirst) { Write-Output 's8-rehearsal red-first: the always-planned stub failed the suite' }
+        Exit-VLiteS8AzGuard $azGuard
         if ($Mutants) { Write-Output "s8-rehearsal mutants: $($mutations.Count - 1) killed, R00 survived" }
         return
     }
@@ -377,6 +380,14 @@ function Invoke-VLiteS8Rehearsal {
     Refuses-R { Get-VLiteS8RehearsalSeams @{ Bogus = { } } } 's8_rehearsal_refused: seam Bogus' 'unknown seam'
     Refuses-R { Get-VLiteS8RehearsalSeams @{ Clock = 'now' } } 's8_rehearsal_refused: seam Clock' 'a seam must be a script block'
     Same-R (@((Get-VLiteS8RehearsalSeams @{}).Keys) -join ',') 'Validate,Plan,Go,Clock,Sleep,Senders,PhaseTwo,C4,Probes,ReadLedger,ExportRequired,Exporter,Cleanup' 'the seams'
+    # T2-2 (coordinator, batch 73): the rehearsal's own live defaults refuse in process, where only the command line sets
+    # the live switch, before any request: phase 2's senders, and the exporter through the export's reader.
+    $t2Seams = Get-VLiteS8RehearsalSeams @{}
+    Refuses-R { & $t2Seams['Senders'] 'Rehearsal' ('c' * 40) } 's8_live_refused: the log sender (only the command line runs a live default)' 'the default senders refuse in process'
+    $t2Out = Join-Path $scratch 't2-export'
+    $null = [IO.Directory]::CreateDirectory($t2Out)
+    Refuses-R { & $t2Seams['Exporter'] @{ account = 'vhas8123456abcdef'; container = 's8-evidence'; prefix = 's8/' } $t2Out } `
+        's8_live_refused: the evidence export''s reader (only the command line runs a live default)' 'the default exporter refuses in process'
 
     # Before phase 2, each live function a default seam calls must exist, and phase 2 must take the gate and attestation.
     $needs = [ordered]@{ Cleanup = @('Invoke-VLiteS8NoSuchCleanup'); Probes = @('Invoke-VLiteS8NoSuchProbe', 'Test-VLiteS8Inputs') }
@@ -470,21 +481,29 @@ function Invoke-VLiteS8Rehearsal {
     Same-R $case.State.SenderArgs ('Rehearsal ' + ('c' * 40)) 'the senders are built for Rehearsal at the candidate'
     Assert-R ($p.ActorProbe -is [scriptblock]) 'phase 2 gets the bound run-actor probe'
     $f1Log = [Collections.Generic.List[string]]::new()
+    # T2-2 (coordinator, batch 73): in process the bound probe refuses at the live switch, before its go and its token; a
+    # stand-in for the switch then shows it asks the go next.
     & {
+        function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $f1Log.Add("go $Mode $CandidateSha"); throw 's8_go_refused: fixture' }
+        function az { $f1Log.Add('az'); throw 'fixture: az ran' }
+        Refuses-R { & $p.ActorProbe } 's8_live_refused: the run-actor probe (only the command line runs a live default)' 'the bound probe refuses at the live switch in process'
+    }
+    Same-R ($f1Log -join ',') '' 'in process, the bound probe asks no go and no token'
+    & {
+        function Assert-VLiteS8Live([string]$Default) { $f1Log.Add("live $Default") }
         function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $f1Log.Add("go $Mode $CandidateSha"); throw 's8_go_refused: fixture' }
         function az { $f1Log.Add('az'); throw 'fixture: az ran' }
         Refuses-R { & $p.ActorProbe } 's8_go_refused: fixture' 'the bound probe checks the go before its token'
     }
-    Same-R ($f1Log -join ',') ('go Rehearsal ' + ('c' * 40)) 'the bound probe asks the go for Rehearsal at the candidate, and no token'
+    Same-R ($f1Log -join ',') ('live the run-actor probe,go Rehearsal ' + ('c' * 40)) 'the bound probe asks the live switch, then the go for Rehearsal at the candidate, and no token'
     # The coordinator's case: every seam a stand-in (the Go seam admits) and phase 2 sending through a live ARM sender. The
     # sender's own check asks the real go, which refuses before its token or any request: candidate c...c is never this
     # checkout's HEAD, and a dirty checkout refuses first. The stop is unplanned, and phase 2 left no ledger to clean.
+    # T2-2: the sender has both seams (its handler and token runner record any use), so it is no live default.
     $f1Requests = [Collections.Generic.List[string]]::new()
-    $f1Send = New-VLiteS8ArmSender -GoMode Rehearsal -CandidateSha ('c' * 40) -Handler ({ $f1Requests.Add('handler'); throw 'fixture: a request was sent' }.GetNewClosure())
-    function global:az { throw 'fixture: the token was asked for' }
-    try {
-        $case = Invoke-Case @{ WriteLedger = $false; ArmCalls = 1 } -Transport ({ param($Request) & $f1Send 'GET' '/subscriptions/fixture/resources?api-version=2021-04-01' $null @{} }.GetNewClosure())
-    } finally { Remove-Item -LiteralPath 'Function:\az' }
+    $f1Send = New-VLiteS8ArmSender -GoMode Rehearsal -CandidateSha ('c' * 40) -Handler ({ $f1Requests.Add('handler'); throw 'fixture: a request was sent' }.GetNewClosure()) `
+        -TokenRunner ({ param([string[]]$Arguments) $f1Requests.Add('token'); throw 'fixture: the token was asked for' }.GetNewClosure())
+    $case = Invoke-Case @{ WriteLedger = $false; ArmCalls = 1 } -Transport ({ param($Request) & $f1Send 'GET' '/subscriptions/fixture/resources?api-version=2021-04-01' $null @{} }.GetNewClosure())
     Same-R $case.Failure '' 'a rehearsal whose live sender refuses its go returns'
     Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.Outcome.cleanup) $($f1Requests.Count)" 'unplanned not run phase-1-only 0' 'the live sender sent nothing, and nothing followed'
     Assert-R ([string]$case.Record.stop.message -cmatch '\As8_go_refused: live: the executing checkout(?: is dirty or unverified|''s HEAD is not the candidate)\z') `
@@ -744,6 +763,7 @@ function Invoke-VLiteS8Rehearsal {
     $steps = [Collections.Generic.List[object]]::new()
     $gate = New-VLiteS8RehearsalGate $windowStart 10 { [DateTime]::new(2026, 12, 5, 10, 0, 1) } $steps
     Refuses-R { & $gate 'x' } 's8_rehearsal_refused: clock' 'the clock is UTC'
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-rehearsal: $script:Checks checks passed"
 } catch {
     [Console]::Error.WriteLine("s8-rehearsal suite failed: $($_.Exception.Message)")

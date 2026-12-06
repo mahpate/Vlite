@@ -1,14 +1,19 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
 . (Join-Path $PSScriptRoot 's8-c4-evidence.ps1')
 . (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
 # Pre-go lane 1, F1: a live sender is built for a go mode and candidate, and its first request checks that go itself
 # (Assert-VLiteS8LiveGo, qualify-disposable-writer.ps1, whose own cases are in its suite). This suite's senders run
-# offline against fixture exchanges, so the check is replaced here, and each call is recorded.
+# offline against fixture exchanges. T2-2(c) (coordinator, batch 73): the check passes, each call recorded, only around
+# the cases that send through a go-mode sender ($script:PassedGo, then $script:RealLiveGo again); everywhere else the
+# real check stands.
 $script:LiveGoChecks = [Collections.Generic.List[string]]::new()
-function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
+$script:RealLiveGo = ${function:Assert-VLiteS8LiveGo}
+$script:PassedGo = { param([string]$Mode, [string]$CandidateSha) $script:LiveGoChecks.Add("$Mode $CandidateSha") }
 $liveCandidate = 'c' * 40
 if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
 $script:Checks = 0
@@ -540,6 +545,7 @@ $fixedPuts = @($script:Services | ForEach-Object { $_.Requests } | Where-Object 
 Assert ($fixedPuts.Count -gt 0 -and @($fixedPuts | Where-Object { $_.Headers['If-None-Match'] -cne '*' }).Count -eq 0) 'fixed: a PUT without If-None-Match: *'
 
 # --- The live sender, offline: refusals before the token, then the HttpClient seam ----------------------------
+${function:Assert-VLiteS8LiveGo} = $script:PassedGo
 Assert (((Get-VLiteS8EvidenceTokenArguments) -join ' ') -ceq ("account get-access-token --subscription $script:VLiteS8Subscription " +
     '--resource https://storage.azure.com/ --query accessToken --output tsv --only-show-errors')) 'sender: the token request pins the S8 subscription and the storage resource'
 $network = @{ n = 0 }
@@ -666,6 +672,20 @@ foreach ($case in @(@{}, @{ GoMode = 'Postflight'; CandidateSha = $liveCandidate
     try { $null = New-VLiteS8EvidenceSender 60 $runner $offline $clockBlock @case } catch { $message = $_.Exception.Message }
     Assert ($message -cmatch '\As8_go_refused: live: no (go mode|candidate)') "sender: built without a go mode and candidate: '$message'"
 }
+# T2-2 (coordinator, batch 73): the sender's own token runner (the Azure CLI) and exchange (an HttpClient) are live
+# defaults. In process, where only the command line sets the live switch (VLiteS8Live, qualify-disposable-writer.ps1), a
+# sender missing either seam refuses once its go mode and candidate are admitted, before anything runs; with both it is
+# built, for either body path.
+$tokensBefore = $tokenCalls.Count
+foreach ($seams in @(@{}, @{ TokenRunner = $runner }, @{ Exchange = $offline })) {
+    $message = ''
+    try { $null = New-VLiteS8EvidenceSender -GoMode Rehearsal -CandidateSha $liveCandidate -Clock $clockBlock @seams } catch { $message = $_.Exception.Message }
+    Assert ($message -ceq 's8_live_refused: the evidence sender (only the command line runs a live default)') "T2-2 an evidence sender missing a seam was built in process: '$message'"
+}
+foreach ($log in $false, $true) {
+    Assert ((New-VLiteS8EvidenceSender -GoMode Run -CandidateSha $liveCandidate -TokenRunner $runner -Exchange $offline -Clock $clockBlock -Log:$log) -is [scriptblock]) 'T2-2 an evidence sender with both seams was refused'
+}
+Assert ($tokenCalls.Count -eq $tokensBefore -and $network.n -eq 0) 'T2-2 building an evidence sender asked for a token or reached the network'
 $goSeen = $script:LiveGoChecks.Count
 $tokensBefore = $tokenCalls.Count
 $network.n = 0
@@ -1033,6 +1053,7 @@ $outcome = Measure-VLiteS8Read { Wait-VLiteS8EvidenceReady $case.Target (New-VLi
 $script:Messages.Add($outcome.Message)
 Assert ($outcome.Message -ceq 's8_evidence_refused: not-ready' -and $case.Service.Requests.Count -eq 40 -and $case.Sleeps.Count -eq 39 -and
     @($bridge.Bodies | Where-Object { -not $_.Disposed -or $_.OuterBoundReached }).Count -eq 0) "ready: 40 stalled bodies are not the bound: '$($outcome.Message)'"
+${function:Assert-VLiteS8LiveGo} = $script:RealLiveGo
 
 # --- Invariants over every request the suite made -----------------------------------------------------------------
 $all = @(foreach ($service in $script:Services) { $service.Requests })
@@ -1042,6 +1063,11 @@ Assert (@($all | Where-Object { $_.Method -ceq 'GET' -and (Get-HeaderList $_.Hea
 Assert (Test-Clean $all) 'invariant: no service record holds the token'
 Assert (@($script:Exchanges | Where-Object { -not (Test-Clean @($_.Log)) }).Count -eq 0) 'invariant: no exchange record holds the token'
 Assert (@($script:Messages | Where-Object { $_.Contains($script:FakeToken) -or $_.Contains('Bearer') }).Count -eq 0) 'invariant: no message holds the token or an Authorization value'
+# T2-2(c): outside the region that passes it, the go check is the real one, which refuses a mode that is not live.
+$goRefusal = ''
+try { Assert-VLiteS8LiveGo 'Postflight' ('0' * 40) } catch { $goRefusal = $_.Exception.Message }
+Assert ($goRefusal -ceq 's8_go_refused: live: no go mode Postflight') "T2-2 the go passes outside the region that needs it: '$goRefusal'"
+if (-not $Mutants) { Exit-VLiteS8AzGuard $azGuard }
 Write-Output "s8-evidence-store: $script:Checks checks passed"
 
 if ($Mutants) {
@@ -1156,4 +1182,5 @@ if ($Mutants) {
             }
         }
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    Exit-VLiteS8AzGuard $azGuard
 }

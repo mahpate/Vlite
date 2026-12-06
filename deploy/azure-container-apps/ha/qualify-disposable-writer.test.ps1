@@ -426,6 +426,80 @@ try {
     [Environment]::CurrentDirectory = $foreign
     $sha = (& git -C $PSScriptRoot rev-parse HEAD).Trim()
     Assert ($sha -ceq (Invoke-VLiteS8Git @('rev-parse', '--verify', 'HEAD'))) "The suite's commit $sha is not its checkout's HEAD"
+    # T2-2 (coordinator, batch 73): the live switch. Only the command line's first statement sets it. No module the harness
+    # loads names it anywhere else but here: its definition (off), its check (Assert-VLiteS8Live) and that statement.
+    $t2Tokens = $null
+    $t2Errors = $null
+    $t2Ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'), [ref]$t2Tokens, [ref]$t2Errors)
+    $t2Cli = @($t2Ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and
+            $_.Clauses[0].Item1.Extent.Text -ceq "`$MyInvocation.InvocationName -ne '.'" })
+    Assert ($t2Errors.Count -eq 0 -and $t2Cli.Count -eq 1 -and $t2Cli[0].Clauses[0].Item2.Statements[0].Extent.Text -ceq '$script:VLiteS8Live = $true') 'T2-2 the command line''s first statement does not set the live switch'
+    $t2Name = '(?i)(?<![\w-])VLiteS8Live(?![\w-])'
+    $t2Assignments = @($t2Ast.FindAll({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -match $t2Name }.GetNewClosure(), $true))
+    $t2Named = [Collections.Generic.List[string]]::new()
+    foreach ($t2File in @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' | Where-Object { -not $_.Name.EndsWith('.test.ps1', [StringComparison]::OrdinalIgnoreCase) -and
+                -not $_.Name.EndsWith('.test-helper.ps1', [StringComparison]::OrdinalIgnoreCase) } | Sort-Object Name)) {
+        $t2FileTokens = $null
+        $t2FileErrors = $null
+        $null = [Management.Automation.Language.Parser]::ParseFile($t2File.FullName, [ref]$t2FileTokens, [ref]$t2FileErrors)
+        foreach ($t2Token in $t2FileTokens) {
+            if ($t2Token.Kind -ne [Management.Automation.Language.TokenKind]::Comment -and $t2Token.Text -match $t2Name) { $t2Named.Add("$($t2File.Name) $($t2Token.Text)") }
+        }
+    }
+    Assert ($t2Named.Count -eq 4 -and @($t2Named | Where-Object { $_ -cne 'qualify-disposable-writer.ps1 $script:VLiteS8Live' }).Count -eq 0 -and $t2Assignments.Count -eq 2 -and
+        $t2Assignments[0].Extent.Text -ceq '$script:VLiteS8Live = $false' -and [object]::ReferenceEquals($t2Assignments[0].Parent, $t2Ast.EndBlock) -and
+        [object]::ReferenceEquals($t2Assignments[1], $t2Cli[0].Clauses[0].Item2.Statements[0])) "T2-2 the live switch is named or set elsewhere: $($t2Named -join '; ')"
+    # In process, every live default refuses once its arguments are admitted, before its go and before az or the network:
+    # - the ARM sender, and so the command line's live transport;
+    # - the log and evidence senders, and so phase 2's default senders;
+    # - the export's reader, which the exporter passes on, and so the command line's cleanup exporter and the rehearsal's;
+    # - phase 1's az runner, which still runs the local tools;
+    # - the run-actor probe.
+    $t2Refusal = { param([string]$Default) '(?-i)\As8_live_refused: ' + [regex]::Escape($Default) + ' \(only the command line runs a live default\)\z' }
+    $t2Target = @{ account = 'vhas8123456abcdef'; container = 's8-evidence'; prefix = 's8/' }
+    $t2Actor = @{ objectId = (New-VLiteS8Guid 't2-run-actor'); principalType = 'User' }
+    $script:T2Log = [Collections.Generic.List[string]]::new()
+    & {
+        function az { $script:T2Log.Add('az ' + (@($args | ForEach-Object { $_ }) -join ' ')); $global:LASTEXITCODE = 1 }
+        function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:T2Log.Add("go $Mode $CandidateSha") }
+        foreach ($t2Use in @(@{ ReadDelete = $true }, @{ GoMode = 'Image'; CandidateSha = $sha }, @{ GoMode = 'Run'; CandidateSha = $sha })) {
+            Refuses { New-VLiteS8ArmSender @t2Use } (& $t2Refusal 'the ARM sender')
+        }
+        Refuses { New-VLiteS8LiveTransport '123456abcdef' $t2Actor -ReadDelete } (& $t2Refusal 'the ARM sender')
+        Refuses { New-VLiteS8LiveTransport '123456abcdef' $t2Actor -GoMode Run -CandidateSha $sha } (& $t2Refusal 'the ARM sender')
+        Refuses { New-VLiteS8LogSender -GoMode Rehearsal -CandidateSha $sha } (& $t2Refusal 'the log sender')
+        Refuses { New-VLiteS8EvidenceSender -GoMode Rehearsal -CandidateSha $sha } (& $t2Refusal 'the evidence sender')
+        Refuses { & $defaultPhaseTwoSenders 'Rehearsal' $sha } (& $t2Refusal 'the log sender')
+        Refuses { New-VLiteS8EvidenceListSender -Target $t2Target } (& $t2Refusal 'the evidence export''s reader')
+        foreach ($t2Exporter in @($script:VLiteS8CleanupExporter, (Get-VLiteS8RehearsalSeams $null)['Exporter'])) {
+            $t2Out = Join-Path $scratch ('t2-export-' + [guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory $t2Out
+            Refuses { & $t2Exporter $t2Target $t2Out } (& $t2Refusal 'the evidence export''s reader')
+        }
+        Refuses { & $liveActorProbe 'Rehearsal' $sha } (& $t2Refusal 'the run-actor probe')
+        $t2Runner = New-VLiteS8ImageRunner $sha
+        Refuses { & $t2Runner 'az' @('version') $scratch @() } (& $t2Refusal 'phase 1''s az runner')
+        $t2Git = & $t2Runner 'git' @('--version') $scratch @()
+        Assert ($t2Git.ExitCode -eq 0 -and $script:T2Log.Count -eq 0) "T2-2 a live default asked its go or ran az in process, or phase 1's runner refused a local tool: $($script:T2Log -join ',')"
+    }
+    # With the switch on, as the command line sets it, each default passes its check. The senders and the reader are
+    # built, and phase 1's runner and the probe reach their go and then the Azure CLI; stand-ins answer for both. So a
+    # switch that never lets a default run fails here, not first in a live run. Only this case sets the switch, and it
+    # sets it back.
+    & {
+        function az { $script:T2Log.Add('az ' + (@($args | ForEach-Object { $_ }) -join ' ')); $global:LASTEXITCODE = 1 }
+        function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:T2Log.Add("go $Mode $CandidateSha") }
+        $script:VLiteS8Live = $true
+        try {
+            Assert ((New-VLiteS8ArmSender -ReadDelete) -is [scriptblock] -and (New-VLiteS8ArmSender -GoMode Run -CandidateSha $sha) -is [scriptblock] -and
+                (New-VLiteS8LogSender -GoMode Rehearsal -CandidateSha $sha) -is [scriptblock] -and (New-VLiteS8EvidenceSender -GoMode Rehearsal -CandidateSha $sha) -is [scriptblock] -and
+                (New-VLiteS8EvidenceListSender -Target $t2Target) -is [scriptblock]) 'T2-2 a live default refused with the switch on'
+            $t2Runner = New-VLiteS8ImageRunner $sha
+            $t2Az = & $t2Runner 'az' @('version') $scratch @()
+            Refuses { & $liveActorProbe 'Image' $sha } '(?-i)\Ano ARM token for the S8 subscription\z'
+            Assert ($t2Az.ExitCode -eq 1 -and ($script:T2Log -join ',') -ceq "go Image $sha,az version,go Image $sha,az $((Get-VLiteS8ArmTokenArguments) -join ' ')") "T2-2 with the switch on, phase 1's runner or the probe did not reach its go and then the Azure CLI: $($script:T2Log -join ',')"
+        } finally { $script:VLiteS8Live = $false }
+    }
     $artifactPath = 'deploy/azure-container-apps/ha/measure-gateway.ps1'
     $utf8 = [Text.UTF8Encoding]::new($false)
     function Write-Record([string]$Name, [string]$Text) {
@@ -3717,10 +3791,12 @@ try {
         Assert (($script:F1Log -join ',') -ceq ((@("check Image $sha") * 3) -join ',')) 'The live check kept a refusal, or checked again after a pass'
     }
     # Phase 1's runners: the plain one never runs az, however it is named; New-VLiteS8ImageRunner runs az only after its
-    # go (refused, then passed once), and the local tools without one.
+    # go (refused, then passed once), and the local tools without one. T2-2: a stand-in for the live switch records that
+    # each az command checks it first.
     & {
         function az { $script:F1Log.Add('az ' + ($args -join ' ')); $global:LASTEXITCODE = 0; 'ran' }
         function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:F1Log.Add("check $Mode $CandidateSha"); if ($script:F1Refuse) { throw 's8_go_refused: fixture' } }
+        function Assert-VLiteS8Live([string]$Default) { $script:F1Log.Add("live $Default") }
         $script:F1Log.Clear()
         foreach ($file in 'az', 'AZ', 'az.cmd', (Join-Path $scratch 'bin\az.exe')) {
             Refuses { & $script:VLiteS8BuildRunner $file @('version') $scratch @() } '(?-i)\As8_go_refused: live: az runs only through phase 1''s go-checked runner \(New-VLiteS8ImageRunner\)\z'
@@ -3734,7 +3810,7 @@ try {
         $f1Show = & $f1Runner 'az' @('acr', 'show') $scratch @()
         $f1Run = & $f1Runner 'az' @('acr', 'run') $scratch @()
         Assert ($f1Git.ExitCode -eq 0 -and $f1Git.Stdout.Trim() -ceq $sha -and $f1Show.ExitCode -eq 0 -and $f1Show.Stdout -ceq 'ran' -and $f1Run.Stdout -ceq 'ran' -and
-            ($script:F1Log -join ',') -ceq "check Image $sha,check Image $sha,az acr show,az acr run") "Phase 1's runner ran az before its go, kept a refusal, checked again after a pass, or checked git: $($script:F1Log -join ',')"
+            ($script:F1Log -join ',') -ceq "live phase 1's az runner,check Image $sha,live phase 1's az runner,check Image $sha,az acr show,live phase 1's az runner,az acr run") "Phase 1's runner ran az before its live switch and go, kept a refusal, checked again after a pass, or checked git: $($script:F1Log -join ',')"
     }
     # Phase 2's default senders are built for exactly the mode and candidate they are given; the rehearsal gives
     # Rehearsal and its candidate. Each builder takes its own check (New-VLiteS8LiveGoCheck).
@@ -7433,30 +7509,40 @@ try {
         foreach ($case in @(@(), @('Postflight', $sha), @('run', $sha), @('Rehearsal', ('C' * 40)))) {
             Refuses { & $liveActorProbe @case } '(?-i)\As8_go_refused: live: no (go mode|candidate)'
         }
-        & {
-            function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:H1Az.Calls.Add("go $Mode $CandidateSha"); throw 's8_go_refused: fixture' }
-            Refuses { & $liveActorProbe 'Rehearsal' $sha } '(?-i)\As8_go_refused: fixture\z'
-        }
-        Assert (($script:H1Az.Calls -join "`n") -ceq "go Rehearsal $sha") 'The live probe asked az before its go, or did not ask the go for its mode and candidate'
-        $script:H1Az.Calls.Clear()
+        # T2-2 (coordinator, batch 73): in process, once its mode and candidate are admitted, the probe refuses before its go
+        # and before az; a stand-in for the live switch lets the cases below reach them, and records that it came first.
         & {
             function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:H1Az.Calls.Add("go $Mode $CandidateSha") }
-            $h1Live = & $liveActorProbe 'Rehearsal' $sha
-            Assert ($h1Live.objectId -ceq $jwtOid -and $h1Live.directoryId -ceq $jwtTid -and
-                ($script:H1Az.Calls -join "`n") -ceq ("go Rehearsal $sha`n" + ((Get-VLiteS8ArmTokenArguments) -join ' '))) 'The live probe asked az for another token than the sender''s, or before its go, or read another oid or tid'
-            $script:H1Az.Output = @('', "$jwtHeader.$jwtPayload.c2lnbmF0dXJl  ")
-            $h1Live = & $liveActorProbe 'Rehearsal' $sha
-            Assert ($h1Live.objectId -ceq $jwtOid -and $h1Live.directoryId -ceq $jwtTid) 'The live probe did not read the token as the sender does (joined and trimmed)'
-            foreach ($case in @(
-                @(1, @("$jwtHeader.$jwtPayload.c2lnbmF0dXJl"), 'no ARM token for the S8 subscription'),
-                @(0, @(), 'no ARM token for the S8 subscription'),
-                @(0, @('   '), 'no ARM token for the S8 subscription'),
-                @(0, @("$jwtHeader.$(ConvertTo-H1Segment '{"sub":"x"}').c2lnbmF0dXJl"), 'the run actor''s token has no oid claim'),
-                @(0, @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '"}')).c2lnbmF0dXJl"), "the run actor's token $jwtNoTid")
-            )) {
-                $script:H1Az.Exit = $case[0]
-                $script:H1Az.Output = $case[1]
-                Refuses { & $liveActorProbe 'Rehearsal' $sha } ('(?-i)\A' + $case[2] + '\z')
+            Refuses { & $liveActorProbe 'Rehearsal' $sha } '(?-i)\As8_live_refused: the run-actor probe \(only the command line runs a live default\)\z'
+        }
+        Assert ($script:H1Az.Calls.Count -eq 0) 'T2-2 the live probe asked its go or az in process'
+        & {
+            function Assert-VLiteS8Live([string]$Default) { $script:H1Az.Calls.Add("live $Default") }
+            & {
+                function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:H1Az.Calls.Add("go $Mode $CandidateSha"); throw 's8_go_refused: fixture' }
+                Refuses { & $liveActorProbe 'Rehearsal' $sha } '(?-i)\As8_go_refused: fixture\z'
+            }
+            Assert (($script:H1Az.Calls -join "`n") -ceq "live the run-actor probe`ngo Rehearsal $sha") 'The live probe asked az before its live switch and go, or did not ask the go for its mode and candidate'
+            $script:H1Az.Calls.Clear()
+            & {
+                function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:H1Az.Calls.Add("go $Mode $CandidateSha") }
+                $h1Live = & $liveActorProbe 'Rehearsal' $sha
+                Assert ($h1Live.objectId -ceq $jwtOid -and $h1Live.directoryId -ceq $jwtTid -and
+                    ($script:H1Az.Calls -join "`n") -ceq ("live the run-actor probe`ngo Rehearsal $sha`n" + ((Get-VLiteS8ArmTokenArguments) -join ' '))) 'The live probe asked az for another token than the sender''s, or before its live switch and go, or read another oid or tid'
+                $script:H1Az.Output = @('', "$jwtHeader.$jwtPayload.c2lnbmF0dXJl  ")
+                $h1Live = & $liveActorProbe 'Rehearsal' $sha
+                Assert ($h1Live.objectId -ceq $jwtOid -and $h1Live.directoryId -ceq $jwtTid) 'The live probe did not read the token as the sender does (joined and trimmed)'
+                foreach ($case in @(
+                    @(1, @("$jwtHeader.$jwtPayload.c2lnbmF0dXJl"), 'no ARM token for the S8 subscription'),
+                    @(0, @(), 'no ARM token for the S8 subscription'),
+                    @(0, @('   '), 'no ARM token for the S8 subscription'),
+                    @(0, @("$jwtHeader.$(ConvertTo-H1Segment '{"sub":"x"}').c2lnbmF0dXJl"), 'the run actor''s token has no oid claim'),
+                    @(0, @("$jwtHeader.$(ConvertTo-H1Segment ('{"oid":"' + $jwtOid + '"}')).c2lnbmF0dXJl"), "the run actor's token $jwtNoTid")
+                )) {
+                    $script:H1Az.Exit = $case[0]
+                    $script:H1Az.Output = $case[1]
+                    Refuses { & $liveActorProbe 'Rehearsal' $sha } ('(?-i)\A' + $case[2] + '\z')
+                }
             }
         }
     } finally {

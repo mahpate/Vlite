@@ -308,6 +308,19 @@ function Get-VLiteS8LocalState {
 # go (coordinator ruling, batch 73): one mechanism, the same go record (s8-go.ps1 admits Run).
 $script:VLiteS8LiveGoModes = @('Image', 'Rehearsal', 'Run')
 
+# T2-2 (coordinator ruling, batch 73): the live switch. Every default that reaches the Azure CLI or the network refuses
+# unless the command line has set this switch; setting it is the command line's first statement, and nothing else sets
+# it. Those defaults are: the ARM, log and evidence senders' token runners and HTTP handlers, the exporter's reader,
+# phase 1's az runner and the run-actor probe. A sender given both of its seams is not a live default. So neither a
+# suite nor a regression that drops one of its seams reaches a live default in process. A suite that starts the command
+# line, as a child process or with &, is live there; its empty Azure CLI profile (s8-az-guard.test-helper.ps1) keeps
+# that offline.
+$script:VLiteS8Live = $false
+
+function Assert-VLiteS8Live([string]$Default) {
+    if (-not ($script:VLiteS8Live -is [bool] -and $script:VLiteS8Live)) { throw "s8_live_refused: $Default (only the command line runs a live default)" }
+}
+
 function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) {
     if ([Array]::IndexOf([string[]]$script:VLiteS8LiveGoModes, $Mode) -lt 0) { throw "s8_go_refused: live: no go mode $Mode" }
     if ($CandidateSha -cnotmatch '\A[0-9a-f]{40}\z') { throw 's8_go_refused: live: no candidate' }
@@ -1694,9 +1707,13 @@ function ConvertFrom-VLiteS8JwtActor([string]$Token) {
 # own token command (Get-VLiteS8ArmTokenArguments). The token stays in this scriptblock: it is never printed, logged or
 # kept. Pre-go lane 1, F1: as the live senders do, it checks the go for its mode and candidate before it asks for the
 # token, so phase 2 refuses here unless its caller binds them (the rehearsal does). The suites inject a probe instead.
+# T2-2 (coordinator, batch 73): once its mode and candidate are admitted, it runs only under the command line's live
+# switch (Assert-VLiteS8Live), before its go.
 $script:VLiteS8ActorProbe = {
     param([string]$GoMode, [string]$CandidateSha)
-    & (New-VLiteS8LiveGoCheck $GoMode $CandidateSha)
+    $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
+    Assert-VLiteS8Live 'the run-actor probe'
+    & $check
     $output = & az @(Get-VLiteS8ArmTokenArguments) 2>$null
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($output -join ''))) { throw 'no ARM token for the S8 subscription' }
     return (ConvertFrom-VLiteS8JwtActor -Token (($output -join '').Trim()))
@@ -3198,6 +3215,7 @@ function Format-VLiteS8Result($Result) {
 . (Join-Path $PSScriptRoot 's8-rehearsal.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
+    $script:VLiteS8Live = $true
     $ErrorActionPreference = 'Stop'
     try {
         if ([string]::IsNullOrWhiteSpace($InputManifest)) { throw 'missing required input: Manifest' }

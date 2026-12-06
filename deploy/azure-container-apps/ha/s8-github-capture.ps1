@@ -44,6 +44,13 @@ function New-VLiteS8GitHubSender {
     param([Net.Http.HttpMessageHandler]$Handler = $null, [scriptblock]$TokenSource = $null,
         [int]$TimeoutMilliseconds = 60000)
     if ($TimeoutMilliseconds -lt 1) { Stop-VLiteS8GitHubCapture 'sender timeout' }
+    # T2-2 (coordinator, batch 73): a sender missing its handler or its token source is a live default (the network, and gh's
+    # GitHub token). It is built only under the command line's live switch (Assert-VLiteS8Live,
+    # qualify-disposable-writer.ps1); where that is not loaded, as in this module's own suite, it refuses.
+    if ($null -eq $Handler -or $null -eq $TokenSource) {
+        if ($null -eq ${function:Assert-VLiteS8Live}) { throw 's8_live_refused: the GitHub sender (only the command line runs a live default)' }
+        Assert-VLiteS8Live 'the GitHub sender'
+    }
     if ($null -eq $TokenSource) {
         $TokenSource = {
             $value = & gh auth token --hostname github.com 2>$null

@@ -290,12 +290,19 @@ $script:VLiteS8BuildRunner = {
 function New-VLiteS8ImageRunner([string]$CandidateSha) {
     # Phase 1's runner: the plain runner's processes, each az command after the go for Image at the candidate
     # (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1), checked before the first and kept once it has passed.
+    # T2-2 (coordinator, batch 73): each az command runs only under the command line's live switch (Assert-VLiteS8Live),
+    # checked before the go; the local tools need no switch.
     $check = New-VLiteS8LiveGoCheck 'Image' $CandidateSha
+    $live = ${function:Assert-VLiteS8Live}
+    if ($null -eq $live) { throw 's8_live_refused: the live switch is not loaded' }
     $isAz = ${function:Test-VLiteS8AzFile}
     $process = ${function:Invoke-VLiteS8BuildProcess}
     return {
         param([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string[]]$Unset)
-        if (& $isAz $File) { & $check }
+        if (& $isAz $File) {
+            & $live 'phase 1''s az runner'
+            & $check
+        }
         & $process $File $Arguments $WorkingDirectory $Unset
     }.GetNewClosure()
 }

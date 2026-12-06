@@ -240,10 +240,12 @@ function New-VLiteS8LogSender {
     # which is no response, not one of the sender's refusals. TokenRunner(arguments) and Handler (the
     # HttpMessageHandler for one request; by default the live HttpClientHandler) exist for the suites. Pre-go lane 1, F1:
     # only phase 2 sends through it, so it is always built for a go mode and candidate, and its first request checks the
-    # go before anything else (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1).
+    # go before anything else (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1). T2-2 (coordinator, batch 73): a
+    # sender missing either seam is a live default, built only under the command line's live switch (Assert-VLiteS8Live).
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner = $null, [scriptblock]$Handler = $null,
         [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8LogBodySeconds, [string]$GoMode, [string]$CandidateSha)
     $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
+    if ($null -eq $TokenRunner -or $null -eq $Handler) { Assert-VLiteS8Live 'the log sender' }
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)

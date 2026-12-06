@@ -6,6 +6,8 @@ param(
     [string]$ScratchParent = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $script:Checks = 0
 $script:Failures = [Collections.Generic.List[string]]::new()
 $script:CaseSerial = 0
@@ -239,6 +241,7 @@ function New-VLiteS8EvidenceListSender {
         $red = Run-Copy $directory
         Assert ($red.ExitCode -ne 0 -and $red.Output.Contains('FAIL happy : ASSERT happy: complete counts')) 'red-first must fail behaviorally against the explicit API stub'
         Assert ($red.Output -cnotmatch 'ParserError|Unexpected token|Missing closing') 'red-first cannot be a parser failure'
+        Exit-VLiteS8AzGuard $azGuard
         Write-Output "s8-evidence-export red-first: $script:Checks checks passed; stub failed happy-path counts"
         return
     }
@@ -677,6 +680,28 @@ function New-VLiteS8EvidenceListSender {
         Refuses { & $sender 'GET' $script:ListUrl $null $headers } 'token acquisition exception'
         Assert ($network.calls -eq 0) 'token acquisition failure precedes any HTTP exchange'
     }
+    Case 'T2-2 a reader missing a seam refuses in process, and the export passes that on' {
+        # T2-2 (coordinator, batch 73): the reader's own token runner (the Azure CLI) and exchange (an HttpClient) are live
+        # defaults. In process, where only the command line sets the live switch (VLiteS8Live, qualify-disposable-writer.ps1),
+        # a reader missing either seam refuses once its target is admitted, before anything runs. The export passes that
+        # refusal on unchanged: with no readers it refuses before any request, and with only a list it lists once and
+        # downloads nothing. Neither writes a file.
+        $runner = { param([string[]]$Arguments) throw 'fixture: the token was asked for' }
+        $exchange = { param($Request, $Timeout) throw 'fixture: the network was reached' }
+        $rule = 'the evidence export''s reader (only the command line runs a live default)'
+        foreach ($seams in @(@{}, @{ TokenRunner = $runner }, @{ Exchange = $exchange })) {
+            Refuses { New-VLiteS8EvidenceListSender -Target $script:Target @seams } 'T2-2 a list reader missing a seam' $rule 's8_live_refused'
+        }
+        Assert ((New-VLiteS8EvidenceListSender -Target $script:Target -TokenRunner $runner -Exchange $exchange) -is [scriptblock]) 'T2-2 a list reader with both seams was refused'
+        $service = New-Service (New-Blob 's8/x' (Bytes '{}'))
+        Refuses { Export-VLiteS8Evidence -Target $script:Target -OutputRoot $service.Root } 'T2-2 the export with no readers' $rule 's8_live_refused'
+        NoFiles $service 'T2-2 the export with no readers'
+        Assert ($service.Lists.Count -eq 0) 'T2-2 the export with no readers listed'
+        $service = New-Service (New-Blob 's8/x' (Bytes '{}'))
+        Refuses { Export-VLiteS8Evidence -Target $script:Target -OutputRoot $service.Root -ListSend $service.ListSend } 'T2-2 the export with only a list' $rule 's8_live_refused'
+        NoFiles $service 'T2-2 the export with only a list'
+        Assert ($service.Lists.Count -eq 1) 'T2-2 the export with only a list did not list exactly once before its download reader refused'
+    }
     Case 'export sanitizes live list refusal responses' {
         $token = $script:Token
         foreach ($status in @(403, 500)) {
@@ -754,6 +779,7 @@ function New-VLiteS8EvidenceListSender {
         foreach ($failure in $script:Failures) { Write-Output $failure }
         throw "s8-evidence-export: $($script:Failures.Count) failing cases; $script:Checks checks executed"
     }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-evidence-export: $script:Checks checks passed"
 
     if ($Mutants) {
