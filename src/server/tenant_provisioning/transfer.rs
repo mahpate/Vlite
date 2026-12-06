@@ -185,6 +185,141 @@ pub(super) fn report(
     authority: &Authority,
     tenant: &str,
 ) -> Result<Value, ApiError> {
+    reported(objects, authority, tenant).map(|reported| reported.value())
+}
+
+/// DD-009 decision 41 amendment A: `transfer-report`'s first stdout line's
+/// marker, which is also its JSON's `schema`.
+pub(super) const REPORT_MARKER: &str = "vlite.dd009-transfer-report/1";
+
+/// [`report`] as the command line runs it: its line ([`ReportLine`]) goes
+/// to `out` first, on every outcome, in campaign-binding's grammar. A line
+/// that cannot be written fails a report `internal_error`, so exit 0 means
+/// it was written; a refusal keeps its own error. Writes nothing else.
+pub(super) fn report_to(
+    objects: &Objects,
+    authority: &Authority,
+    tenant: &str,
+    out: &mut dyn std::io::Write,
+) -> Result<Value, ApiError> {
+    let reported = reported(objects, authority, tenant);
+    let line = match &reported {
+        Ok(reported) => ReportLine::of(tenant, reported),
+        Err(error) => ReportLine::refused(error.code),
+    };
+    let written = super::campaign_binding::write_line(out, REPORT_MARKER, &line);
+    match (reported, written) {
+        (Ok(_), Err(error)) => Err(error),
+        (reported, _) => reported.map(|reported| reported.value()),
+    }
+}
+
+/// Writes the line of a `transfer-report` refusal before the verb ran:
+/// `code` alone.
+pub(super) fn write_refused(out: &mut dyn std::io::Write, code: &str) -> Result<(), ApiError> {
+    super::campaign_binding::write_line(out, REPORT_MARKER, &ReportLine::refused(code))
+}
+
+/// One `transfer-report` read ([`report`]).
+struct Reported {
+    report: failover::LossReport,
+    text: String,
+    profile: &'static str,
+    next_step: &'static str,
+    target: ReportedTarget,
+    tenant: ReportedTenant,
+}
+
+/// The target fields a transfer request copies from a report.
+#[derive(Serialize)]
+struct ReportedTarget {
+    authority_prefix: String,
+    authority_store_id: String,
+    installation_id: String,
+    lifecycle_generation: DecimalU64,
+    lineage: String,
+    scope_id: String,
+}
+
+/// The tenant as the published control state shows it.
+#[derive(Serialize)]
+struct ReportedTenant {
+    reserved: bool,
+    routed: bool,
+}
+
+impl Reported {
+    /// The verb's report: what the command line prints after the line.
+    fn value(&self) -> Value {
+        json!({
+            "text": self.text,
+            "report": self.report,
+            "profile": self.profile,
+            "target": self.target,
+            "tenant": self.tenant,
+            "next_step": self.next_step,
+        })
+    }
+}
+
+/// [`REPORT_MARKER`]'s JSON: one member set on every outcome. A report's
+/// `code` is null and its `acknowledgement` is the report's own ID, epoch
+/// and revision in a transfer request's form; a refusal's members are null
+/// but its `code`.
+#[derive(Serialize)]
+struct ReportLine<'a> {
+    acknowledgement: Option<ReportAcknowledgement<'a>>,
+    code: Option<&'a str>,
+    profile: Option<&'static str>,
+    report: Option<&'a failover::LossReport>,
+    schema: &'static str,
+    target: Option<&'a ReportedTarget>,
+    tenant: Option<&'a ReportedTenant>,
+    tenant_id: Option<&'a str>,
+}
+
+/// A transfer request's acknowledgement of the report
+/// ([`super::TransferAcknowledgement`]).
+#[derive(Serialize)]
+struct ReportAcknowledgement<'a> {
+    expected_epoch: DecimalU64,
+    expected_revision: &'a str,
+    report_id: &'a str,
+}
+
+impl<'a> ReportLine<'a> {
+    fn of(tenant: &'a str, reported: &'a Reported) -> Self {
+        Self {
+            acknowledgement: Some(ReportAcknowledgement {
+                expected_epoch: DecimalU64::from(reported.report.epoch),
+                expected_revision: &reported.report.revision,
+                report_id: &reported.report.report_id,
+            }),
+            code: None,
+            profile: Some(reported.profile),
+            report: Some(&reported.report),
+            schema: REPORT_MARKER,
+            target: Some(&reported.target),
+            tenant: Some(&reported.tenant),
+            tenant_id: Some(tenant),
+        }
+    }
+
+    fn refused(code: &'a str) -> Self {
+        Self {
+            acknowledgement: None,
+            code: Some(code),
+            profile: None,
+            report: None,
+            schema: REPORT_MARKER,
+            target: None,
+            tenant: None,
+            tenant_id: None,
+        }
+    }
+}
+
+fn reported(objects: &Objects, authority: &Authority, tenant: &str) -> Result<Reported, ApiError> {
     if !is_hex(tenant, 32) {
         return Err(invalid("--tenant must be a 32-hex tenant ID"));
     }
@@ -204,7 +339,7 @@ pub(super) fn report(
     let routed = snapshot
         .as_ref()
         .is_some_and(|snapshot| snapshot.record_for(tenant).is_some());
-    let (profile, next_step) = match profile {
+    let (name, next_step) = match profile {
         Profile::Managed => (
             "disposable-v1",
             "submit tenant-deployment transfer with this report's report_id, epoch and revision as its acknowledgement and this target, then run tenant-deployment work on it",
@@ -214,21 +349,21 @@ pub(super) fn report(
             "this is not a managed DD-009 target: tenant-deployment transfer refuses it (transfer_target_not_managed); a legacy target moves with vlite-server failover report and execute",
         ),
     };
-    Ok(json!({
-        "text": report.render_for(Profile::of(&observed.record)),
-        "report": report,
-        "profile": profile,
-        "target": {
-            "installation_id": observed.record.installation_id,
-            "scope_id": observed.record.scope_id,
-            "lineage": observed.record.lineage,
-            "authority_store_id": authority.store_id,
-            "authority_prefix": authority.prefix,
-            "lifecycle_generation": DecimalU64::from(generation),
+    Ok(Reported {
+        text: report.render_for(profile),
+        target: ReportedTarget {
+            authority_prefix: authority.prefix.clone(),
+            authority_store_id: authority.store_id.clone(),
+            installation_id: observed.record.installation_id,
+            lifecycle_generation: DecimalU64::from(generation),
+            lineage: observed.record.lineage,
+            scope_id: observed.record.scope_id,
         },
-        "tenant": {"routed": routed, "reserved": reserved},
-        "next_step": next_step,
-    }))
+        report,
+        profile: name,
+        next_step,
+        tenant: ReportedTenant { reserved, routed },
+    })
 }
 
 /// DD-009 decision 23 addendum: one transfer invocation's single read of
