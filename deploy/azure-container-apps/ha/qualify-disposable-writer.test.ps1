@@ -4354,16 +4354,16 @@ try {
         -not $e2FailArm.Items.ContainsKey($registryId) -and @($e2FailArm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq $e2FailWrites) "A failed phase 1 did not clean up to 7/0/1/0: $($e2FailPost.reasons -join '; ')"
     Assert ((@($e2FailArm.Requests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) }) -join ',') -ceq $registryId) 'Phase-1 cleanup deleted anything but its ACR by exact ID'
     foreach ($case in @(
-        @('failed hash status', 'az acr run *', '{"runId":"cb2","status":"Failed"}', 0, 'binary hash run status'),
+        @('failed hash status', 'az acr run *binary-hash.yaml /dev/null', '{"runId":"cb2","status":"Failed"}', 0, 'binary hash run status'),
         @('no marker', 'az acr task logs *', 'no hash', 0, 'binary hash marker'),
         @('two markers', 'az acr task logs *', (('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + "`n") * 2), 0, 'binary hash marker'),
         @('prefixed marker', 'az acr task logs *', ('prefix VLITE_S8_BINARY_SHA256=' + ('b7' * 32)), 0, 'binary hash marker'),
         @('space-prefixed marker', 'az acr task logs *', (' VLITE_S8_BINARY_SHA256=' + ('b7' * 32)), 0, 'binary hash marker'),
         @('space-suffixed marker', 'az acr task logs *', ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + ' '), 0, 'binary hash marker'),
         @('uppercase marker', 'az acr task logs *', ('VLITE_S8_BINARY_SHA256=' + ('B7' * 32)), 0, 'binary hash marker'),
-        @('bad run ID', 'az acr run *', '{"runId":"cb-2","status":"Succeeded"}', 0, 'binary hash run ID'),
-        @('same run ID', 'az acr run *', '{"runId":"ca7","status":"Succeeded"}', 0, 'binary hash run ID'),
-        @('hash command failure', 'az acr run *', '', 3, 'az acr run failed'),
+        @('bad run ID', 'az acr run *binary-hash.yaml /dev/null', '{"runId":"cb-2","status":"Succeeded"}', 0, 'binary hash run ID'),
+        @('same run ID', 'az acr run *binary-hash.yaml /dev/null', '{"runId":"ca7","status":"Succeeded"}', 0, 'binary hash run ID'),
+        @('hash command failure', 'az acr run *binary-hash.yaml /dev/null', '', 3, 'az acr run failed'),
         @('logs command failure', 'az acr task logs *', '', 3, 'az acr task logs failed')
     )) {
         $arm = New-VLiteS8FakeArm
