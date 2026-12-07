@@ -392,7 +392,7 @@ locator; and the candidate's capacity evidence through `World::retain`.
 | `runtime_observes_the_running_executable` | `runtime()` hashes this process: on Linux x86_64 it is W7's runtime; elsewhere it refuses the platform; W7 naming another executable refuses |
 | `runtime_reads_w7_at_its_locator_for_the_binding` | W7 at W1b's locator under the evidence prefix, for the binding's run and candidate; absent, outside the prefix, or another run's or candidate's refuses; at `work` before the claim, pending |
 | `runtime_in_mode_b_is_the_claimed_members_executable` | In mode (b) the executable must also be the member's; the filesystem is its record's file's |
-| `verify_capacity_reads_the_retained_evidence_under_the_compiled_w1b` | Listed, mode (a) verifies; the compiled draft W1b refuses it; a measurement off its revision, or another approved record, refuses; at `work`, pending |
+| `verify_capacity_reads_the_retained_evidence_under_the_compiled_w1b` | Listed, mode (a) verifies. The production reader follows the compiled W1b's membership: it refuses an unlisted record and verifies a listed one, whether or not W1b is a draft (the draft lists only a placeholder). A measurement off its revision, or another approved record, refuses; at `work`, pending |
 | `verify_capacity_in_mode_b_checks_the_claim_against_the_trusted_clock` | Mode (b) verifies; a claim after the trusted clock refuses |
 | `s2c_live_fact_is_the_claimed_member_running_the_bindings_executable` | The member running the binding's executable passes; another refuses; mode (a) has no live fact; at `work` before the claim, pending |
 
