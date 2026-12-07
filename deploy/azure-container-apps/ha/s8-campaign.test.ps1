@@ -54,7 +54,7 @@ $mutantTable = [ordered]@{
     seedOther = @('-and -not (Test-VLiteS8CampaignRefusalIs $_ $expected) }).Count -gt 0) {', '-and $false }).Count -gt 0) {')
     seedHidden = @('} elseif ($hidden.Count -gt 0) { $outcome', '} elseif ($false) { $outcome')
     seedMaybe = @('elseif ($maybe.Count -gt 0) { $outcome', 'elseif ($false) { $outcome')
-    seedExpected = @('elseif (@($judged | Where-Object { Test-VLiteS8CampaignRefusalIs $_ $expected }).Count -eq 0) {', 'elseif ($false) {')
+    seedExpected = @('elseif (-not $Lowering -and @($judged | Where-Object { Test-VLiteS8CampaignRefusalIs $_ $expected }).Count -eq 0) {', 'elseif ($false) {')
     seedUnreadable = @('} elseif (@($judged | Where-Object { Test-VLiteS8CampaignUnreadable $_ ''refusal'' }).Count -gt 0) {', '} elseif ($false) {')
     claimedWait = @('$script:VLiteS8CampaignClaimedWaitSeconds = 900', '$script:VLiteS8CampaignClaimedWaitSeconds = 0')
     pollInterval = @('$script:VLiteS8CampaignConsolePollSeconds = 30', '$script:VLiteS8CampaignConsolePollSeconds = 31')
@@ -83,6 +83,27 @@ $mutantTable = [ordered]@{
     s802BaseMissing = @('$reaching = @($script:VLiteS8CampaignMissing, $script:VLiteS8CampaignClaimed, $script:VLiteS8CampaignBaseMissing)', '$reaching = @($script:VLiteS8CampaignMissing, $script:VLiteS8CampaignClaimed)')
     s802Claim = @('$line = $_; (Test-VLiteS8CampaignClaim $line) -or', '$line = $_; $false -or')
     s802Reached = @('if ($reached -eq 0) {', 'if ($false) {')
+    # Ruling 2 (the review of 75c4e78b): every readback read is judged before an unread or unreadable one answers
+    # INCOMPLETE, and the row records which roles went unread and which were unreadable.
+    s802ReadFirst = @('$unread.Add($role); if ($null -eq $missing) { $missing = "no readback of $role" }; continue', 'return (New-VLiteS8CampaignOutcome ''INCOMPLETE'' "no readback of $role" $null)')
+    s802UnreadFirst = @('if ($null -eq $missing) { $missing = "no readback of $role" }', '$missing = "no readback of $role"')
+    s802UnreadAnswer = @('if ($null -ne $missing) { return (New-VLiteS8CampaignOutcome ''INCOMPLETE'' $missing $observations) }', 'if ($false) { return (New-VLiteS8CampaignOutcome ''INCOMPLETE'' $missing $observations) }')
+    s802UnreadOrder = @(("    if (`$violations.Count -gt 0) { return (New-VLiteS8CampaignOutcome 'FAIL' 'a private-volume, no-key or capacity rule is broken' `$observations) }" + "`n" +
+            "    if (`$null -ne `$missing) { return (New-VLiteS8CampaignOutcome 'INCOMPLETE' `$missing `$observations) }"),
+        ("    if (`$null -ne `$missing) { return (New-VLiteS8CampaignOutcome 'INCOMPLETE' `$missing `$observations) }" + "`n" +
+            "    if (`$violations.Count -gt 0) { return (New-VLiteS8CampaignOutcome 'FAIL' 'a private-volume, no-key or capacity rule is broken' `$observations) }"))
+    s802UnreadRecord = @('$unread.Add($role); if', '$null = $role; if')
+    s802UnreadableRecord = @('$unreadable.Add($role); if', '$null = $role; if')
+    s802UnreadableFirst = @('if ($null -eq $missing) { $missing = "an unreadable readback of $role" }', '$missing = "an unreadable readback of $role"')
+    s802UnreadableFail = @('if ($null -eq $found) { $unreadable.Add($role);', 'if ($null -eq $found) { $violations.Add("$role is unreadable");')
+    # The coordinator's ruling (the review of 75c4e78b): a 200 readback without its template or configuration is unreadable
+    # for its role, never a broken rule.
+    appUnreadableFail = @(('        return $null' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'), ('        return ,@("$label readback has no template or configuration")' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'))
+    appReadable = @(('        return $null' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'), ('        $null = $App' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'))
+    appReadableObject = @('if ($App -isnot [Collections.IDictionary] -or $App[''properties''] -isnot [Collections.IDictionary] -or', 'if ($App[''properties''] -isnot [Collections.IDictionary] -or')
+    appReadableProperties = @('if ($App -isnot [Collections.IDictionary] -or $App[''properties''] -isnot [Collections.IDictionary] -or', 'if ($App -isnot [Collections.IDictionary] -or')
+    appReadableTemplate = @('$App[''properties''][''template''] -isnot [Collections.IDictionary] -or $App[''properties''][''configuration'']', '$App[''properties''][''configuration'']')
+    appReadableConfiguration = @(' -or $App[''properties''][''configuration''] -isnot [Collections.IDictionary]) {', ') {')
     # The ARM readers.
     readStatus = @('$Read[''status''] -ne 200 -or', '$false -or')
     readStrict = @('[Text.UTF8Encoding]::new($false, $true).GetString($Read[''bytes''])', '[Text.UTF8Encoding]::new($false, $false).GetString($Read[''bytes''])')
@@ -142,7 +163,7 @@ $mutantTable = [ordered]@{
     s801StopFail = @('if ($failed.Count -gt 0) { $byId[''S8-01''].status = ''FAIL''', 'if ($false) { $byId[''S8-01''].status = ''FAIL''')
     s801StopFailOnly = @('$failed = @(@($live801) | Where-Object { [string]::Equals([string]$_.status, ''FAIL'', [StringComparison]::Ordinal) })', '$failed = @(@($live801) | Where-Object { $true })')
     # N2: S8-03 through the final sweep, which reads from phase 2's start.
-    servingThrough = @('through = (Get-VLiteS8CampaignTimeText $polled) }', 'through = (Get-VLiteS8CampaignTimeText (ConvertTo-VLiteS8CampaignTime $Context.notBeforeUtc)) }')
+    servingThrough = @('s803 = $lines.ToArray(); evidence = @($Holder.evidence); through = (Get-VLiteS8CampaignTimeText $polled) }', 's803 = $lines.ToArray(); evidence = @($Holder.evidence); through = (Get-VLiteS8CampaignTimeText (ConvertTo-VLiteS8CampaignTime $Context.notBeforeUtc)) }')
     s803Judged = @('$s803.row.observations.judged = [ordered]@{ by = ''the serving reads''', '$null = [ordered]@{ by = ''the serving reads''')
     s803SweepApplied = @('if ($null -ne $s801.observations.sweep) { Update-VLiteS8CampaignS803', 'if ($false) { Update-VLiteS8CampaignS803')
     s803SweepClaim = @('if (@($judged.claims).Count -gt 0) {', 'if ($false) {')
@@ -416,6 +437,20 @@ $mutantTable = [ordered]@{
     # S8-01's sequence, phase 2's report line, the inputs and the campaign.
     faultOrder = @('$script:VLiteS8CampaignFaults = @(''revision-restart'', ''replica-deletion'', ''emptydir-loss'', ''scale-zero-one'')', '$script:VLiteS8CampaignFaults = @(''replica-deletion'', ''revision-restart'', ''emptydir-loss'', ''scale-zero-one'')')
     s801Gate = @('$null = & $Seams.StepGate $fault', '$null = $fault')
+    # C2's edge (the review of 75c4e78b: ruling 3, with D-N1's bound): the first repetition waits, after its gate, until
+    # strictly after the last serving read plus 2U.
+    attributionWait = @('if ($null -ne $attributed) { Wait-VLiteS8CampaignUntil $Seams $attributed; $attributed = $null }', 'if ($false) { Wait-VLiteS8CampaignUntil $Seams $attributed; $attributed = $null }')
+    attributionOnce = @('Wait-VLiteS8CampaignUntil $Seams $attributed; $attributed = $null }', 'Wait-VLiteS8CampaignUntil $Seams $attributed }')
+    attributionBeforeGate = @(('$null = & $Seams.StepGate $fault' + "`n" + '        if ($null -ne $attributed) { Wait-VLiteS8CampaignUntil $Seams $attributed; $attributed = $null }'),
+        ('if ($null -ne $attributed) { Wait-VLiteS8CampaignUntil $Seams $attributed; $attributed = $null }' + "`n" + '        $null = & $Seams.StepGate $fault'))
+    attributionOneU = @('(ConvertTo-VLiteS8CampaignTime $State.servingThrough).AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds)', '(ConvertTo-VLiteS8CampaignTime $State.servingThrough).AddSeconds($script:VLiteS8CampaignUncertaintySeconds)')
+    attributionNoU = @('(ConvertTo-VLiteS8CampaignTime $State.servingThrough).AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds)', '(ConvertTo-VLiteS8CampaignTime $State.servingThrough).AddSeconds(0)')
+    attributionSource = @('(ConvertTo-VLiteS8CampaignTime $State.servingThrough).AddSeconds(', '(ConvertTo-VLiteS8CampaignTime $State.notBeforeUtc).AddSeconds(')
+    attributionThrough = @('$state.servingThrough = $serving.through', '$state.servingThrough = $null')
+    attributionSleep = @('{ & $Seams.Sleep ([int][Math]::Floor(($Until - $now).TotalSeconds) + 1) }', '{ $null = $now }')
+    attributionStep = @('[Math]::Floor(($Until - $now).TotalSeconds) + 1)', '[Math]::Ceiling(($Until - $now).TotalSeconds))')
+    attributionPlusOne = @('[Math]::Floor(($Until - $now).TotalSeconds) + 1)', '[Math]::Floor(($Until - $now).TotalSeconds))')
+    attributionStrict = @('if ([long]$now.UtcTicks -le [long]$Until.UtcTicks) {', 'if ([long]$now.UtcTicks -lt [long]$Until.UtcTicks) {')
     s801Stop = @('if (-not [string]::Equals([string]$repetition.status, ''PENDING'', [StringComparison]::Ordinal)) {', 'if ($false) {')
     s801Live = @('$list = $Repetitions', '$list = $null')
     sweepAny = @('if ($faulted.Count -gt 0) {', 'if ($true) {')
@@ -449,7 +484,7 @@ $mutantTable = [ordered]@{
     campaignGateD9 = @('$null = & $Seams.StepGate ''d9''', '$null = ''d9''')
     campaignAcceptance = @('if ($d9 -isnot [Collections.IDictionary] -or $d9[''acceptance''] -isnot [Collections.IDictionary]) { throw ''D9 returned no acceptance'' }', 'if ($false) { throw ''D9 returned no acceptance'' }')
     campaignOpenTransfer = @('if ((& $open ''S8-03'') -or (& $open ''S8-04'') -or (& $open ''S8-01'')) {', 'if ($false) {')
-    campaignServingLanded = @('if ($transfer.landed) { $serving = Read-VLiteS8CampaignServing $Context $Seams $servingHold -Transfer $transfer; $servingLines = $serving.lines }', '$serving = Read-VLiteS8CampaignServing $Context $Seams $servingHold -Transfer $transfer; $servingLines = $serving.lines')
+    campaignServingLanded = @('if ($transfer.landed) { $serving = Read-VLiteS8CampaignServing $Context $Seams $servingHold -Transfer $transfer -Seed $state.seed; $servingLines = $serving.lines; $servingOwn = $serving.s803 }', '$serving = Read-VLiteS8CampaignServing $Context $Seams $servingHold -Transfer $transfer -Seed $state.seed; $servingLines = $serving.lines; $servingOwn = $serving.s803')
     campaignS804Landed = @('if ($transfer.landed) { & $set ''S8-04''', 'if ($true) { & $set ''S8-04''')
     campaignS801Receipt = @('                if ($null -ne $s803.receipt) {', '                if ($true) {')
     campaignServing = @('$state.servingAttempt = [string]$s803.receipt.event.nonce', '$state.servingAttempt = $null')
@@ -518,6 +553,8 @@ $mutantTable = [ordered]@{
     # matched without regard to case.
     listingKeys = @('foreach ($key in @($list.PSBase.Keys)) {', 'foreach ($key in @()) {')
     listingKeyCase = @('[string]::Equals([string]$key, ''value'', [StringComparison]::Ordinal)', '[string]::Equals([string]$key, ''value'', [StringComparison]::OrdinalIgnoreCase)')
+    # D-N2 (the review of 75c4e78b): nextLink by its ordinal name too, so a NextLink member is unreadable.
+    listingNextLinkCase = @('[string]::Equals([string]$key, ''nextLink'', [StringComparison]::Ordinal)', '[string]::Equals([string]$key, ''nextLink'', [StringComparison]::OrdinalIgnoreCase)')
     listingEvidence = @('Invoke-VLiteS8CampaignSeam $driverHold $Seams.ArmGet @{ kind = ''executions''', 'Invoke-VLiteS8CampaignSeam ([ordered]@{ evidence = @() }) $Seams.ArmGet @{ kind = ''executions''')
     listingAbsent = @('        $result.state = ''absent''', '        $result.state = ''unreadable''')
     listingAbsentListed = @('        $result.state = ''absent''', '        $result.state = ''listed''')
@@ -555,8 +592,8 @@ $mutantTable = [ordered]@{
     # Ruling 6: a stop keeps a FAIL its row's reads already decided, which no later read could undo.
     seedHoldRows = @("        `$Holder['rows'] = `$rows", "        `$null = `$rows")
     servingJudged = @("if (`$null -ne `$Transfer) { `$Holder['judged'] = Get-VLiteS8CampaignS803 `$Transfer (@(`$latest.witness) + @(`$latest.admission)) }", "`$null = `$Transfer")
-    servingLatest = @('$latest[$name] = $own', '$latest[$name] = @()')
-    servingJudgedPass = @('$servingHold -Transfer $transfer;', '$servingHold;')
+    servingLatest = @('$latest[$name] = $mine', '$latest[$name] = @()')
+    servingJudgedPass = @('$servingHold -Transfer $transfer -Seed $state.seed;', '$servingHold -Seed $state.seed;')
     driverJudged = @("`$driverHold['judged'] = Get-VLiteS8CampaignDriverRow `$Context.ledger `$executions `$unreadable.ToArray()", "`$null = `$executions")
     s803StandsEpoch = @('''a claim at another epoch'' $observations; $stands = $true }', '''a claim at another epoch'' $observations }')
     s803StandsSecond = @('''a second claim at E=2'' $observations; $stands = $true }', '''a second claim at E=2'' $observations }')
@@ -565,9 +602,53 @@ $mutantTable = [ordered]@{
     standServing = @("if (`$null -ne `$servingHold['judged'] -and `$servingHold['judged'].stands -eq `$true) {", 'if ($false) {')
     standServingAny = @("-and `$servingHold['judged'].stands -eq `$true) {", ') {')
     standDriver = @("if (`$null -ne `$driverHold['judged']) {", 'if ($false) {')
+    # Ruling 2 (the review of 75c4e78b): S8-02's judgment over the readbacks so far is held, and its FAIL stands.
+    s802Held = @('$read802[''judged''] = Get-VLiteS8CampaignS802 $apps $state.plan $lines $Context.phase2[''writerImageCapacity'']', '$null = $apps')
+    standS802 = @("if (`$null -ne `$read802['judged']) {", 'if ($false) {')
+    # Ruling 1 (the review of 75c4e78b): a non-monotonic criterion made to stand. The serving reads' lines are held, and the
+    # catch keeps S8-04's judgment over them, whose FAIL a later serving line could withdraw.
+    standS804 = @('if ($null -ne $Transfer) { $Holder[''judged''] = Get-VLiteS8CampaignS803 $Transfer (@($latest.witness) + @($latest.admission)) }',
+        'if ($null -ne $Transfer) { $Holder[''judged''] = Get-VLiteS8CampaignS803 $Transfer (@($latest.witness) + @($latest.admission)); $Holder[''lines''] = @(@($latest.witness) + @($latest.admission)) }',
+        'if ($null -ne $driverHold[''judged'']) { $standing[''campaign-driver''] = $driverHold[''judged''] }',
+        'if ($null -ne $driverHold[''judged'']) { $standing[''campaign-driver''] = $driverHold[''judged''] }; if ($null -ne $servingHold[''judged''] -and $null -ne $servingHold[''judged''].receipt) { $standing[''S8-04''] = Get-VLiteS8CampaignS804 $servingHold[''judged''].receipt $servingHold[''lines''] $null }')
     standFailOnly = @('if ($null -ne $fail -and [string]::Equals([string]$fail.status, ''FAIL'', [StringComparison]::Ordinal)) {', 'if ($null -ne $fail) {')
     standReason = @('$row.reason = "$($fail.reason); then $message"', '$row.reason = $message')
     standObservations = @('; $row.observations = $fail.observations', '')
+    # D-N4 (coordinator, the review of 75c4e78b, placed by D-N1's rule): D9 begins strictly after rows 1 and 2's last read
+    # plus 2U, and b, d9At less U, divides their lines from S8-03's.
+    seedThrough = @('lines = $read.lines; evidence = @($Holder.evidence); through = (Get-VLiteS8CampaignTimeText $polled) }', 'lines = $read.lines; evidence = @($Holder.evidence); through = $Context.notBeforeUtc }')
+    seedWaitOneU = @('Wait-VLiteS8CampaignUntil $Seams (ConvertTo-VLiteS8CampaignTime $seedRead.through).AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds)', 'Wait-VLiteS8CampaignUntil $Seams (ConvertTo-VLiteS8CampaignTime $seedRead.through).AddSeconds($script:VLiteS8CampaignUncertaintySeconds)')
+    seedWaitNone = @('Wait-VLiteS8CampaignUntil $Seams (ConvertTo-VLiteS8CampaignTime $seedRead.through).AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds)', '$null = $seedRead')
+    d9AtBeforeWait = @('Wait-VLiteS8CampaignUntil $Seams (ConvertTo-VLiteS8CampaignTime $seedRead.through).AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds)', '$null = $seedRead',
+        '$d9At = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)', '$d9At = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock); Wait-VLiteS8CampaignUntil $Seams (ConvertTo-VLiteS8CampaignTime $seedRead.through).AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds)')
+    seedBeforeC = @('before = $d9At.AddSeconds(-$script:VLiteS8CampaignUncertaintySeconds)', 'before = (ConvertTo-VLiteS8CampaignTime $seedRead.through)')
+    seedAlways = @('if ($seedPolled.Count -gt 0) {', 'if ($true) {')
+    seedPolledOnly = @('$seedPolled[$id] = $byId[$id]', '$null = $byId[$id]')
+    seedJudgedBefore = @('before = (Get-VLiteS8CampaignTimeText $state.seed.before) }', 'through = $seedRead.through }')
+    d9AtRecorded = @('$campaign.d9At = Get-VLiteS8CampaignTimeText $d9At', '$null = $d9At')
+    s803FromB = @('if ($null -ne $state.seed) { $from803 = Get-VLiteS8CampaignTimeText $state.seed.before }', '$null = $state.seed')
+    servingSeed = @('$servingHold -Transfer $transfer -Seed $state.seed;', '$servingHold -Transfer $transfer;')
+    s803OwnLines = @('$s803 = Get-VLiteS8CampaignS803 $transfer $servingOwn', '$s803 = Get-VLiteS8CampaignS803 $transfer $servingLines')
+    s804AllLines = @('Get-VLiteS8CampaignS804 $s803.receipt $servingLines $transfer.readiness', 'Get-VLiteS8CampaignS804 $s803.receipt $servingOwn $transfer.readiness')
+    servingFromStart = @('if ($null -ne $Seed) { $since = $Seed.before }', '$null = $Seed')
+    servingCutExclusive = @('$null -eq $since -or [long]$_.time.UtcTicks -ge [long]$since.UtcTicks', '$null -eq $since -or [long]$_.time.UtcTicks -gt [long]$since.UtcTicks')
+    seedCutInclusive = @('@($own | Where-Object { [long]$_.time.UtcTicks -lt [long]$Seed.before.UtcTicks })', '@($own | Where-Object { [long]$_.time.UtcTicks -le [long]$Seed.before.UtcTicks })')
+    servingNoLower = @('Update-VLiteS8CampaignSeedRows $Seed @($own | Where-Object { [long]$_.time.UtcTicks -lt [long]$Seed.before.UtcTicks }) $read ''the serving reads''', '$null = $read')
+    servingStopAll = @('$receipt = @($lines | Where-Object {', '$receipt = @($all | Where-Object {', '$done = @($lines | Where-Object {', '$done = @($all | Where-Object {')
+    sweepSeedCutInclusive = @('$seed = @(@($Lines) | Where-Object { [long]$_.time.UtcTicks -lt [long]$Before.UtcTicks })', '$seed = @(@($Lines) | Where-Object { [long]$_.time.UtcTicks -le [long]$Before.UtcTicks })')
+    sweepFromStart = @('if ($null -ne $State.seed) { $from803 = $State.seed.before; $before = $State.seed.before }', 'if ($null -ne $State.seed) { $before = $State.seed.before }')
+    sweepNoLower = @('Update-VLiteS8CampaignSeedRows $State.seed $split.seed $read ''the final sweep''', '$null = $split')
+    # Later reads only lower rows 1 and 2: every lowering criterion of the poll, no presence criterion, and no PASS.
+    seedLoweringPresence = @('elseif (-not $Lowering -and @($judged | Where-Object { Test-VLiteS8CampaignRefusalIs $_ $expected }).Count -eq 0) {', 'elseif (@($judged | Where-Object { Test-VLiteS8CampaignRefusalIs $_ $expected }).Count -eq 0) {')
+    seedLoweringPass = @('} elseif (-not $Lowering) { $outcome = New-VLiteS8CampaignOutcome ''PASS''', '} else { $outcome = New-VLiteS8CampaignOutcome ''PASS''')
+    seedRaise = @('$lowered = Get-VLiteS8CampaignSeedRows $Lines $Seed.window -Lowering', '$lowered = Get-VLiteS8CampaignSeedRows $Lines $Seed.window',
+        '} elseif ([string]::Equals([string]$row.status, ''PASS'', [StringComparison]::Ordinal)) {', '} elseif ($true) {')
+    seedCapPassOnly = @('} elseif ([string]::Equals([string]$row.status, ''PASS'', [StringComparison]::Ordinal)) {', '} elseif ($true) {')
+    seedFailKeep = @('if (-not [string]::Equals([string]$row.status, ''FAIL'', [StringComparison]::Ordinal)) { $row.status = ''FAIL''', 'if ($true) { $row.status = ''FAIL''')
+    seedLaterEvidence = @('Add-VLiteS8CampaignEvidence $row $Read', '$null = $Read')
+    seedLaterObservations = @('$row.status = ''FAIL''; $row.reason = "${By}: $($low.reason)"; $row.observations[''later''] = $low.observations', '$row.status = ''FAIL''; $row.reason = "${By}: $($low.reason)"')
+    seedByReason = @('$row.status = $low.status; $row.reason = "${By}: $($low.reason)"', '$row.status = $low.status; $row.reason = $low.reason')
+    seedNullSeed = @('if ($null -eq $Seed) { return }', '$null = $Seed')
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -694,6 +775,15 @@ function New-Row([string]$Time, [string]$Log, [string]$Replica = $script:Fx.w0Re
         _ResourceId = $script:VLiteS8EnvironmentId }
 }
 function Get-Lines([object[]]$Rows) { return ,(ConvertFrom-VLiteS8CampaignConsole $Rows $script:Fx.w0App $script:Fx.identity) }
+function Move-Rows([object[]]$Rows, [int]$Seconds) {
+    # Copies of Rows, each logged Seconds later: a world whose rows 1 and 2 poll longer reaches T later, so its post-T lines
+    # are logged later too.
+    return ,@(foreach ($row in $Rows) {
+            $copy = @{} + $row
+            $copy.TimeGenerated = Get-VLiteS8CampaignTimeText (ConvertTo-VLiteS8CampaignTime $row.TimeGenerated).AddSeconds($Seconds)
+            $copy
+        })
+}
 
 # 1. Drift guards: the lines the campaign reads are the product's, as its sources print them.
 $authority = Read-Source 'src/server/writer_authority.rs'
@@ -914,9 +1004,11 @@ Same (@($rows.Keys) -join ',') 'S8-03-authority-missing,S8-03-seed-claimed' 'the
 Same-Row $rows['S8-03-authority-missing'] 'PASS' $passMissing 'row 1'
 Same-Row $rows['S8-03-seed-claimed'] 'PASS' $passClaimed 'row 2'
 $missingSeen = $rows['S8-03-authority-missing'].observations
-Same "$(@($missingSeen.judged).Count) $(@($missingSeen.recorded).Count) $(@($missingSeen.claims).Count)" '1 2 0' 'row 1 judges one line and records the window''s two'
-Same (Get-Keys $missingSeen.judged[0]) 'code,kind,replica,revision,status,time' 'an observation never holds the line'
-Same "$($missingSeen.judged[0].time) $($missingSeen.judged[0].code)" '2026-12-05T09:20:00.0000000Z writer_authority_missing' 'the judged line'
+# The lines it judged are its refusals (D-N4 renames them, so its judged span can be recorded).
+Same "$(Get-Keys $missingSeen) | $(@($missingSeen.refusals).Count) $(@($missingSeen.recorded).Count) $(@($missingSeen.claims).Count)" 'claims,maybeClaims,recorded,refusals,unreadable | 1 2 0' 'row 1 judges one line and records the window''s two'
+$firstRefusal = @($missingSeen.refusals)[0]
+Same (Get-Keys $firstRefusal) 'code,kind,replica,revision,status,time' 'an observation never holds the line'
+Same "$($firstRefusal.time) $($firstRefusal.code)" '2026-12-05T09:20:00.0000000Z writer_authority_missing' 'the judged line'
 Same (@($missingSeen.recorded | ForEach-Object { $_.code }) -join ',') 'writer_image_base_missing,writer_authority_missing' 'the recorded lines, in log order'
 # The margins: exactly at seed start - M or seed end + M is inside the window, a tick beyond is outside.
 $rows = Get-Seed @((New-Row '2026-12-05T09:29:00Z' $lineClaimed), (New-Row '2026-12-05T09:33:00Z' $lineMissing))
@@ -1032,6 +1124,7 @@ $seen = Invoke-VLiteS8CampaignSeedRefusals $context $consoleSeams
 Same-Row $seen.rows['S8-03-authority-missing'] 'PASS' $passMissing 'polled row 1'
 Same-Row $seen.rows['S8-03-seed-claimed'] 'PASS' $passClaimed 'polled row 2'
 Same "$($script:World.calls.Count) $($script:World.sleeps -join ',')" '2 30' 'one more read, 30 seconds later, decides row 2'
+Same $seen.through '2026-12-05T09:35:30.0000000Z' 'the poll''s span runs through the clock after its last read, c (D-N4)'
 Same ($seen.evidence -join ',') 'read-1,read-2' 'every read''s evidence is kept, without nulls'
 Same "$(@($seen.lines).Count)" '2' 'the last read''s lines'
 $call = $script:World.calls[0]
@@ -1044,6 +1137,7 @@ $seen = Invoke-VLiteS8CampaignSeedRefusals $context $consoleSeams
 Same-Row $seen.rows['S8-03-seed-claimed'] 'INCOMPLETE' 'no writer_authority_claimed 409 line after seed end + M' 'no claimed line by 15 minutes'
 Same-Row $seen.rows['S8-03-authority-missing'] 'PASS' $passMissing 'row 1 is still decided'
 Same "$($script:World.calls.Count) $($script:World.sleeps.Count) $(($script:World.sleeps | Measure-Object -Sum).Sum)" '31 30 900' 'reads every 30 seconds for 900 seconds'
+Same $seen.through '2026-12-05T09:50:00.0000000Z' 'c is the clock after the bound''s last read'
 New-ConsoleWorld @(,@((New-Row '2026-12-05T09:10:00Z' $lineMissing), (New-Row '2026-12-05T09:40:00Z' $lineMissing)))
 $seen = Invoke-VLiteS8CampaignSeedRefusals $context $consoleSeams
 Same "$($seen.rows['S8-03-seed-claimed'].status) $($script:World.calls.Count)" 'FAIL 1' 'a decided FAIL ends the wait at once'
@@ -1069,6 +1163,66 @@ New-ConsoleWorld @(,@((New-Row '2026-12-05T09:10:00Z' $lineClaimed)))
 $hold = [ordered]@{ evidence = @() }
 $seen = Invoke-VLiteS8CampaignSeedRefusals $context $consoleSeams $hold
 Same "$($hold.rows.'S8-03-authority-missing'.status) $($hold.rows.'S8-03-seed-claimed'.status) $([object]::ReferenceEquals($hold.rows, $seen.rows)) $($script:World.calls.Count)" 'FAIL INCOMPLETE True 31' 'the holder keeps the rows its last read judged'
+# D-N4 (coordinator, the review of 75c4e78b): rows 1 and 2 own every line before b, D9's first clock read less U, in each
+# later read too, and a later read only lowers them. Lowering applies the poll's lowering criteria to each row's span: a
+# claim, or a refusal in a row's span with another code or status, FAILs; an unreadable witness line, a quarantine at stage
+# restored or an unreadable refusal line in its span caps. A missing expected line is no criterion there, no row passes,
+# and a row nothing lowers is $null.
+function Get-Lowered([object[]]$Rows) { return (Get-VLiteS8CampaignSeedRows (Get-Lines $Rows) $seed -Lowering) }
+function Format-Lowered($Rows) {
+    return (@(foreach ($id in @('S8-03-authority-missing', 'S8-03-seed-claimed')) { if ($null -eq $Rows[$id]) { '-' } else { "$($Rows[$id].status): $($Rows[$id].reason)" } }) -join ' | ')
+}
+Same (Format-Lowered (Get-VLiteS8CampaignSeedRows (Get-Lines @()) $seed -Lowering)) '- | -' 'lowering: no lines lower neither row'
+foreach ($case in @(
+        @(@((New-Row '2026-12-05T09:10:00Z' $lineMissing), (New-Row '2026-12-05T09:40:00Z' $lineClaimed), (New-Row '2026-12-05T09:31:00Z' $lineBaseMissing), (New-Row '2026-12-05T10:00:00Z' $lineIntentQuarantine)),
+            '- | -', 'the expected refusals, a recorded one and an intent quarantine'),
+        @(@((New-Row '2026-12-05T09:10:00Z' $lineMissing), (New-Row '2026-12-05T09:11:00Z' $lineAdmission)), '- | -', 'no claimed line: a missing expected line is no criterion'),
+        @(@((New-Row '2026-12-05T10:00:00Z' $lineReceipt), (New-Row '2026-12-05T10:00:01Z' $lineMissing)), 'FAIL: a claim before T | FAIL: a claim before T', 'a claim'),
+        @(@((New-Row '2026-12-05T09:10:00Z' $lineCapacity), (New-Row '2026-12-05T09:11:00Z' $lineMissing)), 'FAIL: a refusal before seed start - M other than writer_authority_missing 503 | -', 'a wrong refusal in row 1''s span'),
+        @(@((New-Row '2026-12-05T10:00:00Z' $lineBaseMissing), (New-Row '2026-12-05T10:01:00Z' $lineClaimed)), '- | FAIL: a refusal after seed end + M other than writer_authority_claimed 409', 'a wrong refusal in row 2''s span'),
+        @(@((New-Row '2026-12-05T10:00:00Z' $lineForeignReceipt), (New-Row '2026-12-05T10:01:00Z' $lineClaimed)), 'INCOMPLETE: an unreadable witness line before T | INCOMPLETE: an unreadable witness line before T', 'an unreadable witness line'),
+        @(@((New-Row '2026-12-05T10:00:00Z' $lineQuarantine), (New-Row '2026-12-05T10:01:00Z' $lineClaimed)), "INCOMPLETE: $restoredReason | INCOMPLETE: $restoredReason", 'a quarantine at stage restored'),
+        @(@((New-Row '2026-12-05T09:10:00Z' $lineBadRefusal), (New-Row '2026-12-05T10:01:00Z' $lineClaimed)), 'INCOMPLETE: an unreadable refusal line before seed start - M | -', 'an unreadable refusal line in row 1''s span'),
+        @(@((New-Row '2026-12-05T10:00:00Z' $lineBadRefusal), (New-Row '2026-12-05T09:10:00Z' $lineMissing)), '- | INCOMPLETE: an unreadable refusal line after seed end + M', 'an unreadable refusal line in row 2''s span'))) {
+    Same (Format-Lowered (Get-Lowered $case[0])) $case[1] "lowering: $($case[2])"
+}
+# Update-VLiteS8CampaignSeedRows lowers the rows this run's poll decided as each later read arrives, naming the read, and
+# each lists the read. A FAIL keeps its reason, a cap lowers only a PASS, and nothing raises a row.
+function New-SeedState([string[]]$Statuses) {
+    # Rows 1 and 2 as this run's poll decided them, a status each ('' for a row decided before the run), and b at 10:59:55.
+    $rows = [ordered]@{}
+    $seedIds = @('S8-03-authority-missing', 'S8-03-seed-claimed')
+    for ($i = 0; $i -lt 2; $i++) {
+        if ($Statuses[$i].Length -eq 0) { continue }
+        $rows[$seedIds[$i]] = [ordered]@{ id = $seedIds[$i]; status = $Statuses[$i]; reason = "the poll's $($Statuses[$i])"; observations = @{ refusals = @() }; evidence = @('console-1') }
+    }
+    return [ordered]@{ before = (ConvertTo-VLiteS8CampaignTime '2026-12-05T10:59:55Z'); window = $seed; rows = $rows }
+}
+function Format-SeedState($State) {
+    return (@(foreach ($id in @($State.rows.Keys)) { $row = $State.rows[$id]; "$($row.status): $($row.reason) [$($row.evidence -join ',')] $($row.observations.Contains('later'))" }) -join ' | ')
+}
+$laterRead = [ordered]@{ evidence = @('console-2') }
+Same (Get-Failure { Update-VLiteS8CampaignSeedRows $null (Get-Lines @((New-Row '2026-12-05T10:00:00Z' $lineReceipt))) $laterRead 'the serving reads' }) '' 'without a poll in this run there is no b, and a later read lowers nothing'
+$seedState = New-SeedState @('PASS', 'PASS')
+Update-VLiteS8CampaignSeedRows $seedState (Get-Lines @()) $laterRead 'the serving reads'
+Same (Format-SeedState $seedState) "PASS: the poll's PASS [console-1,console-2] False | PASS: the poll's PASS [console-1,console-2] False" 'a read with no line before b lowers neither row, and both list it'
+$seedState = New-SeedState @('PASS', 'INCOMPLETE')
+Update-VLiteS8CampaignSeedRows $seedState (Get-Lines @((New-Row '2026-12-05T10:00:00Z' $lineForeignReceipt))) $laterRead 'the serving reads'
+Same (Format-SeedState $seedState) "INCOMPLETE: the serving reads: an unreadable witness line before T [console-1,console-2] True | INCOMPLETE: the poll's INCOMPLETE [console-1,console-2] False" 'a cap lowers a PASS, naming the read; an INCOMPLETE keeps its reason'
+Same (@($seedState.rows['S8-03-authority-missing'].observations.later.unreadable | ForEach-Object { $_.time }) -join ',') '2026-12-05T10:00:00.0000000Z' 'the row records what lowered it (later)'
+$seedState = New-SeedState @('FAIL', 'PASS')
+Update-VLiteS8CampaignSeedRows $seedState (Get-Lines @((New-Row '2026-12-05T10:00:00Z' $lineReceipt))) $laterRead 'the final sweep'
+Same (Format-SeedState $seedState) "FAIL: the poll's FAIL [console-1,console-2] False | FAIL: the final sweep: a claim before T [console-1,console-2] True" 'a claim FAILs a PASS; a FAIL keeps its reason'
+Same (@($seedState.rows['S8-03-seed-claimed'].observations.later.claims | ForEach-Object { "$($_.event)@$($_.time)" }) -join ',') 'writer_image_receipt@2026-12-05T10:00:00.0000000Z' 'the claim is recorded'
+$seedState = New-SeedState @('INCOMPLETE', 'PASS')
+Update-VLiteS8CampaignSeedRows $seedState (Get-Lines @((New-Row '2026-12-05T09:10:00Z' $lineCapacity))) $laterRead 'the final sweep'
+Same (Format-SeedState $seedState) "FAIL: the final sweep: a refusal before seed start - M other than writer_authority_missing 503 [console-1,console-2] True | PASS: the poll's PASS [console-1,console-2] False" 'a wrong refusal in row 1''s span FAILs it, though it was INCOMPLETE; row 2 is not lowered'
+$seedState = New-SeedState @('PASS', 'INCOMPLETE')
+Update-VLiteS8CampaignSeedRows $seedState (Get-Lines @((New-Row '2026-12-05T09:10:00Z' $lineMissing), (New-Row '2026-12-05T10:00:00Z' $lineClaimed))) $laterRead 'the final sweep'
+Same (Format-SeedState $seedState) "PASS: the poll's PASS [console-1,console-2] False | INCOMPLETE: the poll's INCOMPLETE [console-1,console-2] False" 'no later read raises a row: row 2''s late claimed line leaves it INCOMPLETE'
+$seedState = New-SeedState @('PASS', '')
+Update-VLiteS8CampaignSeedRows $seedState (Get-Lines @((New-Row '2026-12-05T10:00:00Z' $lineReceipt))) $laterRead 'the serving reads'
+Same "$(@($seedState.rows.Keys) -join ',') | $(Format-SeedState $seedState)" 'S8-03-authority-missing | FAIL: the serving reads: a claim before T [console-1,console-2] True' 'only the rows this run''s poll decided are lowered'
 
 # 8. S8-02 on each app's live readback: only its run identity; Secret and EmptyDir volumes, unbound; secrets as
 # files, never env, names only; w0's vlite-data EmptyDir and its capacity flag once; gw without it.
@@ -1122,8 +1276,6 @@ $appCases = [ordered]@{
     'a Key Vault secret' = @({ param($a) $a.properties.configuration.secrets[0].keyVaultUrl = 'https://v.vault.azure.net/secrets/s' }, 'the live w0 secrets must be names only')
     'a secret twice' = @({ param($a) $a.properties.configuration.secrets += @{ name = $a.properties.configuration.secrets[0].name } }, 'the live w0 secrets must be names only')
     'two containers' = @({ param($a) $a.properties.template.containers += $a.properties.template.containers[0] }, 'the live w0 must have a single container')
-    'no template' = @({ param($a) $a.properties.Remove('template') }, 'the live w0 readback has no template or configuration')
-    'no configuration' = @({ param($a) $a.properties.Remove('configuration') }, 'the live w0 readback has no template or configuration')
     'the capacity flag twice' = @({ param($a) $a.properties.template.containers[0].args += @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json') },
         'the live w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity.json once')
     'the capacity flag elsewhere' = @({ param($a) $a.properties.template.containers[0].args[5] = '/data/writer-image-capacity.json' },
@@ -1165,6 +1317,21 @@ $app.properties.template.volumes += @(@{ name = 'a'; storageType = 'AzureFile' }
 Same (Get-AppViolations $app) 'the live w0 has a volume that is neither Secret nor EmptyDir' 'a rule broken twice is reported once'
 Refuses { Test-VLiteS8CampaignApp (New-AppReadback 'w0') 'drv' $plan } 'role' 'a drv readback'
 Refuses { Test-VLiteS8CampaignApp (New-AppReadback 'w0') 'W0' $plan } 'role' 'a role in another case'
+# The coordinator's ruling (the review of 75c4e78b): a readback without its template or configuration is unreadable, so it
+# breaks no rule. A throw is no reading.
+$unreadableApps = [ordered]@{
+    'no template' = { param($a) $a.properties.Remove('template') }
+    'no configuration' = { param($a) $a.properties.Remove('configuration') }
+    'a template that is no object' = { param($a) $a.properties.template = 'template' }
+    'no properties' = { param($a) $a.Remove('properties') }
+}
+$foundText = { param($App, [string]$Role) try { $found = Test-VLiteS8CampaignApp $App $Role $plan; if ($null -eq $found) { 'unreadable' } else { "violations [$(@($found) -join '|')]" } } catch { "threw: $($_.Exception.Message)" } }
+foreach ($name in @($unreadableApps.Keys)) {
+    $app = New-AppReadback 'w0'
+    & $unreadableApps[$name] $app
+    Same (& $foundText $app 'w0') 'unreadable' "a readback with $name is unreadable, never a broken rule"
+}
+Same "$(& $foundText 'readback' 'gw') $(& $foundText $null 'gw')" 'unreadable unreadable' 'a readback that is no object, or none, is unreadable'
 # The row: both readbacks, a writer start past its capacity checks, and phase 2's capacity file retained.
 $fileBytes = [Text.Encoding]::ASCII.GetBytes('{"schema":"vlite.writer-image-capacity/1"}')
 $capacity = @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes) }; fileBytes = $fileBytes }
@@ -1182,7 +1349,7 @@ foreach ($line in @($lineBadRefusal, $lineQuarantine, $lineAdmission, $lineForei
 # Another code is recorded, never judged: it can't be placed against the authority read by its code alone.
 $s802 = Get-VLiteS8CampaignS802 $apps $plan (Get-Lines @((New-Row '2026-12-05T09:10:00Z' $lineMissing), (New-Row '2026-12-05T09:11:00Z' $lineCapacity))) $capacity
 Same "$($s802.status) $(@($s802.observations.otherRefusals | ForEach-Object { $_.code }) -join ',')" 'PASS writer_image_capacity_invalid' 'another refusal code is recorded'
-Same (Get-Keys $s802.observations) 'capacityFile,otherRefusals,violations' 'S8-02''s observations'
+Same (Get-Keys $s802.observations) 'capacityFile,otherRefusals,unread,unreadable,violations' 'S8-02''s observations'
 Same-Row (Get-VLiteS8CampaignS802 $apps $plan (Get-Lines @((New-Row '2026-12-05T09:11:00Z' $lineCapacity))) $capacity) 'INCOMPLETE' 'no writer start reached its authority read' 'only another code'
 $badApps = @{ w0 = (New-AppReadback 'w0'); gw = (New-AppReadback 'gw') }
 $badApps.gw.identity.type = 'SystemAssigned'
@@ -1191,9 +1358,42 @@ Same "$($s802.status) $($s802.observations.violations -join '|')" 'FAIL the live
 foreach ($role in 'w0', 'gw') {
     $partial = @{ w0 = $apps.w0; gw = $apps.gw }
     $partial.Remove($role)
-    Same-Row (Get-VLiteS8CampaignS802 $partial $plan $started $capacity) 'INCOMPLETE' "no readback of $role" "S8-02 without $role's readback"
+    $s802 = Get-VLiteS8CampaignS802 $partial $plan $started $capacity
+    Same-Row $s802 'INCOMPLETE' "no readback of $role" "S8-02 without $role's readback"
+    Same "[$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] [$(@($s802.observations.violations) -join ',')]" "[$role] [] []" "S8-02 records $role as unread (ruling 2)"
 }
-Same-Row (Get-VLiteS8CampaignS802 $null $plan $started $capacity) 'INCOMPLETE' 'no readback of w0' 'S8-02 without readbacks'
+$s802 = Get-VLiteS8CampaignS802 $null $plan $started $capacity
+Same-Row $s802 'INCOMPLETE' 'no readback of w0' 'S8-02 without readbacks'
+Same "[$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')]" '[w0,gw] []' 'S8-02 records both roles as unread, in order'
+# Ruling 2 (coordinator, the review of 75c4e78b): a rule broken in a readback that was read FAILs the row though the other
+# role's readback is missing, since it is an observed violation no later read can undo. With every readback that was read
+# clean, the missing one leaves the row INCOMPLETE (above). The row records which role went unread.
+foreach ($case in @(@('w0', 'gw'), @('gw', 'w0'))) {
+    $broken = @{}
+    $broken[$case[0]] = New-AppReadback $case[0]
+    $broken[$case[0]].identity.type = 'SystemAssigned'
+    $s802 = Get-VLiteS8CampaignS802 $broken $plan $started $capacity
+    Same "$($s802.status): $($s802.reason) | $($s802.observations.violations -join '|') | [$(@($s802.observations.unread) -join ',')]" (
+        "FAIL: a private-volume, no-key or capacity rule is broken | the live $($case[0]) must use only its run identity | [$($case[1])]") "$($case[0]) breaks a rule and $($case[1]) is unread: FAIL (ruling 2)"
+}
+# The coordinator's ruling on an unreadable readback (the review of 75c4e78b): a 200 without its template or configuration
+# contributes INCOMPLETE for its role, never a FAIL. It answers for the first such role in order, unread or unreadable, and
+# a rule broken in the other role's readback still FAILs the row.
+$noTemplate = New-AppReadback 'w0'
+$noTemplate.properties.Remove('template')
+$noConfiguration = New-AppReadback 'gw'
+$noConfiguration.properties.Remove('configuration')
+$brokenGw = New-AppReadback 'gw'
+$brokenGw.identity.type = 'SystemAssigned'
+foreach ($case in @(@(@{ w0 = $noTemplate; gw = $apps.gw }, 'INCOMPLETE: an unreadable readback of w0 | [] [w0] []'),
+        @(@{ w0 = $apps.w0; gw = $noConfiguration }, 'INCOMPLETE: an unreadable readback of gw | [] [gw] []'),
+        @(@{ w0 = $noTemplate; gw = $noConfiguration }, 'INCOMPLETE: an unreadable readback of w0 | [] [w0,gw] []'),
+        @(@{ gw = $noConfiguration }, 'INCOMPLETE: no readback of w0 | [w0] [gw] []'),
+        @(@{ w0 = $noTemplate }, 'INCOMPLETE: an unreadable readback of w0 | [gw] [w0] []'),
+        @(@{ w0 = $noTemplate; gw = $brokenGw }, 'FAIL: a private-volume, no-key or capacity rule is broken | [] [w0] [the live gw must use only its run identity]'))) {
+    $s802 = Get-VLiteS8CampaignS802 $case[0] $plan $started $capacity
+    Same "$($s802.status): $($s802.reason) | [$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] [$(@($s802.observations.violations) -join '|')]" $case[1] "S8-02 over $(@($case[0].Keys | Sort-Object) -join ' and '): $($case[1])"
+}
 foreach ($bad in @($null, @{}, @{ file = @{ raw_sha256 = ('0' * 64) }; fileBytes = $fileBytes }, @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes).ToUpperInvariant() }; fileBytes = $fileBytes },
         @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes) } }, @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes) }; fileBytes = 'bytes' })) {
     Same-Row (Get-VLiteS8CampaignS802 $apps $plan $started $bad) 'INCOMPLETE' 'phase 2''s capacity file is not retained' 'S8-02 without its capacity file'
@@ -1639,7 +1839,7 @@ foreach ($bad in @((New-Read '{"nextLink":"https://management.azure.com/next","v
         (New-Read '{"value":null}'), (New-Read '{"value":{"name":"a"}}'), (New-Read '{"value":["a"]}'), (New-Read '{"value":[{}]}'), (New-Read '{"value":[{"name":1}]}'),
         (New-Read '{"value":[{"name":""}]}'), (New-Read '{"value":[{"name":null}]}'), (New-Read '{"value":[null]}'), (New-Read '[{"name":"a"}]'), (New-Read '{"value":[{"name":"a"}]'),
         (New-Read '{"@odata.nextLink":"https://management.azure.com/next","value":[{"name":"a"}]}'), (New-Read '{"value":[{"name":"a"}],"skipToken":"x"}'),
-        (New-Read '{"Value":[{"name":"a"}]}'), (New-Read '{"nextLink":null,"value":[{"name":"a"}],"count":1}'))) {
+        (New-Read '{"Value":[{"name":"a"}]}'), (New-Read '{"nextLink":null,"value":[{"name":"a"}],"count":1}'), (New-Read '{"NextLink":null,"value":[{"name":"a"}]}'))) {
     $shown = $bad
     if ($bad -is [Collections.IDictionary] -and $bad['bytes'] -is [byte[]]) { $shown = "$($bad['status']) $([Text.Encoding]::UTF8.GetString($bad['bytes']))" }
     # A throw is no reading: the parser answers unreadable for any body, a null execution included.
@@ -2420,9 +2620,9 @@ $campaignSeams = @{
     Sleep = { param($Seconds) $script:CW.clock = $script:CW.clock.AddSeconds($Seconds) }
     StepGate = { param($Step)
         $script:CW.gates.Add($Step)
-        # A fault's gate is human-paced: gateSeconds pass behind it.
+        # A fault's gate is human-paced: gateSeconds, then gateTicks, pass behind it.
         if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignFaults, [string]$Step) -ge 0) {
-            $script:CW.phase = $Step; $script:CW.posts = 0; $script:CW.clock = $script:CW.clock.AddSeconds($script:CW.gateSeconds)
+            $script:CW.phase = $Step; $script:CW.posts = 0; $script:CW.clock = $script:CW.clock.AddSeconds($script:CW.gateSeconds).AddTicks($script:CW.gateTicks)
         }
         if ($script:CW.stopAt -ceq $Step) { throw "the window closed before $Step" }
     }
@@ -2478,14 +2678,20 @@ $campaignSeams = @{
             if ($script:CW.s801Hold -gt 0) { $script:CW.s801Hold-- } else { $rows = @($rows) + @($script:CW.s801Rows) }
         }
         # The workspace answers the lines since the read's notBeforeUtc. The world's consoleRows knob may answer its Nth read
-        # otherwise.
+        # otherwise; it is handed the read's request too.
         $since = [long](ConvertTo-VLiteS8CampaignTime $Request.notBeforeUtc).UtcTicks
-        if ($script:CW.consoleRows -is [scriptblock]) { $rows = & $script:CW.consoleRows $count $rows }
+        if ($script:CW.consoleRows -is [scriptblock]) { $rows = & $script:CW.consoleRows $count $rows $Request }
         $script:CW.refs.Add("console-$count")
         return @{ rows = @(@($rows) | Where-Object { [long](ConvertTo-VLiteS8CampaignTime $_.TimeGenerated).UtcTicks -ge $since }); evidence = @("console-$count") }
     }
     ArmGet = { param($Request)
-        if ($Request.kind -ceq 'app') { return (New-Read (New-AppReadback $Request.role)) }
+        if ($Request.kind -ceq 'app') {
+            # The world's appEdit knob may change a readback, so it breaks a rule; appTicks pass on the clock per read.
+            $script:CW.clock = $script:CW.clock.AddTicks($script:CW.appTicks)
+            $app = New-AppReadback $Request.role
+            if ($script:CW.appEdit -is [scriptblock]) { & $script:CW.appEdit $Request.role $app }
+            return (New-Read $app)
+        }
         if ($Request.kind -ceq 'executions') {
             # Row 14's listing of the request job named, as S3's seam reads it: the GET of its executions, by its ID, with
             # every execution the world started there. The world's listing knob may answer otherwise.
@@ -2533,13 +2739,15 @@ $campaignSeams = @{
     }
 }
 function New-CampaignWorld([hashtable]$Script, [int]$NotReady = 25) {
-    $script:CW = @{ clock = [DateTimeOffset]::new(2026, 12, 5, 11, 0, 0, [TimeSpan]::Zero); script = $Script; used = @{}; notReady = $NotReady; samples = 0
+    # The clock starts 11 s before 11:00:00. Rows 1 and 2's poll ends at once there (c), and D9 begins strictly after c
+    # plus 2U (D-N4), at 11:00:00: d9At, so b is 10:59:55, and every later time is as before the wait.
+    $script:CW = @{ clock = [DateTimeOffset]::new(2026, 12, 5, 10, 59, 49, [TimeSpan]::Zero); script = $Script; used = @{}; notReady = $NotReady; samples = 0
         calls = [Collections.Generic.List[object]]::new(); outputs = [Collections.Generic.List[object]]::new(); consoles = [Collections.Generic.List[object]]::new()
         gates = [Collections.Generic.List[string]]::new(); published = [Collections.Generic.List[object]]::new(); live = [Collections.Generic.List[object]]::new()
         ledger = [Collections.Generic.List[object]]::new(); executions = @{}; current = $null; phase = ''; stopAt = ''; liveBroken = $false
         d9 = @{ acceptance = @{ name = 'acceptance' } }; pre = $preT; post = $postT; posts = 0; deactivated = $false; s801Readable = $false; faultable = $false; s801Rows = @()
-        faultNoStatus = $false; gateSeconds = 0; s801Hold = 0; drain = 0; refs = [Collections.Generic.List[string]]::new(); stepForeign = $false
-        listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null }
+        faultNoStatus = $false; gateSeconds = 0; gateTicks = 0; s801Hold = 0; drain = 0; refs = [Collections.Generic.List[string]]::new(); stepForeign = $false
+        listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null; appEdit = $null; appTicks = 0 }
     $campaignSeams.Retention = New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType)
         $script:CW.published.Add([ordered]@{ name = $Name; bytes = $Bytes; type = $MediaType }); return ('"0x8DD' + $script:CW.published.Count + '"') }
 }
@@ -2564,6 +2772,8 @@ $staged = @{ status = 'Succeeded'; line = $stageLine }
 $happy = @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Failed'; line = $suffixRefused }) }
 function Invoke-Transfer([hashtable]$Script, [int]$NotReady = 0) {
     New-CampaignWorld $Script $NotReady
+    # The transfer alone has no D9 wait before it: it starts at 11:00:00, where the campaign's D9 begins.
+    $script:CW.clock = [DateTimeOffset]::new(2026, 12, 5, 11, 0, 0, [TimeSpan]::Zero)
     $script:TransferSteps = [Collections.Generic.List[object]]::new()
     $context = New-CampaignContext
     $state = Assert-VLiteS8CampaignInputs $context $campaignSeams
@@ -2644,6 +2854,14 @@ Same-Row $byRow['S8-04'] 'PASS' $pass804 'S8-04'
 Same-Row $byRow['S8-01'] 'INCOMPLETE' 'revision-restart: w0''s replicas are unreadable before the fault' 'S8-01'
 Same-Row $byRow['campaign-driver'] 'PASS' 'every drv start has its one execution and a terminal status' 'campaign-driver'
 Same "$($byRow['S8-03'].observations.suffix) | $($byRow['S8-03'].evidence -join ',')" 'suffix refused qualification_missing | query-1,response-1,query-2,response-2,query-3,response-3,console-2,console-3' 'the suffix''s state, and S8-03''s evidence: its steps'' reads, then the serving reads'''
+# D-N4 (coordinator, the review of 75c4e78b): D9 begins at d9At, strictly after the poll's last read (c, 10:59:49) plus 2U.
+# Rows 1 and 2 judge every line before b, d9At less U, in their poll and in the serving reads' witness read, which they
+# list; S8-03 judges from b.
+$judgedSeed = $byRow['S8-03-seed-claimed'].observations.judged
+Same ("$($campaign.d9At) | $($judgedSeed.by) $($judgedSeed.from) $($judgedSeed.before) | $($byRow['S8-03-authority-missing'].evidence -join ',') $($byRow['S8-03-seed-claimed'].evidence -join ',') | " +
+    "$($byRow['S8-03'].observations.judged.from)") ('2026-12-05T11:00:00.0000000Z | the poll and later reads 2026-12-05T09:00:00.0000000Z 2026-12-05T10:59:55.0000000Z | console-1,console-2 console-1,console-2 | ' +
+    '2026-12-05T10:59:55.0000000Z') 'd9At, rows 1 and 2''s span before b and their reads, and S8-03''s span from b (D-N4)'
+Same "$((Get-Keys $byRow['S8-03-authority-missing'].observations.judged)) $((Get-Keys $byRow['S8-03-authority-missing'].observations))" 'before,by,from claims,judged,maybeClaims,recorded,refusals,unreadable' 'rows 1 and 2 record the span they judged'
 Same (@($script:CW.consoles[1..2] | ForEach-Object { $_.query }) -join '|') ((Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.witness)) + '|' +
     (Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.admission))) 'the serving reads are S3''s (w0, witness) and (w0, admission)'
 Same ($script:CW.gates -join ',') 'd9,xfer,work,stage,suffix,revision-restart' 'the gate before each step that starts Azure work'
@@ -2692,7 +2910,10 @@ $byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext)
 Same-Row $byRow['S8-01'] 'PENDING' 'every repetition''s restarted writer refused writer_authority_claimed; the bootstrap stays Pending (33(b), 33(d))' 'the serving attempt''s own line is not S8-01''s'
 Same "$(@($byRow['S8-01'].observations.repetitions | ForEach-Object { $_.status }) -join ',') $($byRow['S8-01'].observations.sweep.lineCount) $($byRow['campaign-driver'].status)" 'PENDING,PENDING,PENDING,PENDING 2 PASS' 'four repetitions, the sweep, then campaign-driver'
 $judged = $byRow['S8-03'].observations.judged
-Same "$($byRow['S8-03'].status) | $($judged.by) $($judged.from) $($judged.before) | $($byRow['S8-03'].observations.sweep.lineCount)" 'PASS | the final sweep 2026-12-05T09:00:00.0000000Z 2026-12-05T11:04:55.0000000Z | 5' 'S8-03 is judged through the sweep, from phase 2''s start up to S8-01''s first window less U: the serving attempt''s own lines are not another claim, and S8-01''s two are its own (N2, C2)'
+Same "$($byRow['S8-03'].status) | $($judged.by) $($judged.from) $($judged.before) | $($byRow['S8-03'].observations.sweep.lineCount)" 'PASS | the final sweep 2026-12-05T10:59:55.0000000Z 2026-12-05T11:05:06.0000000Z | 3' 'S8-03 is judged through the sweep, from b up to S8-01''s first window less U: the serving attempt''s own lines are not another claim, S8-01''s two are its own, and the two before b are rows 1 and 2''s (N2, C2, D-N4)'
+$sweepRead = @($byRow['S8-01'].evidence)[-1]
+Same "$($byRow['S8-03-authority-missing'].status) $($byRow['S8-03-seed-claimed'].status) | $($byRow['S8-03-authority-missing'].evidence -join ',') | $($byRow['S8-03-seed-claimed'].evidence -join ',') | $($byRow['S8-03-seed-claimed'].observations.Contains('later'))" (
+    "PASS PASS | console-1,console-2,$sweepRead | console-1,console-2,$sweepRead | False") 'rows 1 and 2 judge their lines before b in the serving reads'' witness read and the sweep too, which lower neither, and list both reads (D-N4)'
 # C2 and C5 (the review of 2fe27f76): the cut to the tick. Behind a human-paced gate, S8-01's first window opens at
 # 11:10:00, so the sweep's cut is 11:09:55. Another attempt's E=2 receipt one tick before the cut is S8-03's alone (S8-03
 # FAIL, S8-01 PENDING), and one exactly at the cut is S8-01's alone (S8-01 FAIL, S8-03 PASS).
@@ -2713,7 +2934,7 @@ $byRow = Get-CampaignRows $partial.campaign
 Same "$($byRow['S8-01'].status): $($byRow['S8-01'].reason) | $(@($byRow['S8-01'].observations.repetitions | ForEach-Object { "$($_.fault) [$($_.reason)] [$($_.responses -join ',')] $(@($_.actions).Count)" }) -join ';') | $($byRow['campaign-driver'].status)" "INCOMPLETE: $message | revision-restart [] [] 1 | NOT EXECUTED" 'S8-01 ran: INCOMPLETE with the stop, keeping the repetition and its attempted action'
 Same ($script:CW.gates -join ',') 'd9,xfer,work,stage,suffix,revision-restart' 'no fault after it'
 $judged = $byRow['S8-03'].observations.judged
-Same "$($byRow['S8-03'].status) | $($judged.by) $($judged.from) $($judged.through) | [$($byRow['S8-03'].observations.sweep)]" 'PASS | the serving reads 2026-12-05T09:00:00.0000000Z 2026-12-05T11:05:00.0000000Z | []' 'a stop before the sweep: S8-03 records the span its serving reads judged (N2)'
+Same "$($byRow['S8-03'].status) | $($judged.by) $($judged.from) $($judged.through) | [$($byRow['S8-03'].observations.sweep)]" 'PASS | the serving reads 2026-12-05T10:59:55.0000000Z 2026-12-05T11:05:00.0000000Z | []' 'a stop before the sweep: S8-03 records the span its serving reads judged, from b (N2, D-N4)'
 # X1 (coordinator, 2026-12-06; S3's F1): the campaign catches no seam's throw. A throwing Fault, ArmGet or ReadReplicas seam
 # stops it with the seam's own message, and no seam is called after the throw.
 function New-WatchedSeams($Seams, [string]$Throwing = '', [int]$Nth = 1, [switch]$Anywhere) {
@@ -2739,6 +2960,37 @@ function New-WatchedSeams($Seams, [string]$Throwing = '', [int]$Nth = 1, [switch
     }
     return $watched
 }
+# C2's edge (coordinator, the review of 75c4e78b: ruling 3, with D-N1's bound): S8-01's first repetition starts strictly
+# after S8-03's last serving read plus 2U, waiting on the injected clock after its gate, since a line that read returned can
+# carry a time up to U past it and the first window opens at the start less U. The serving poll ends at 11:05:00, so the
+# bound is 11:05:10. A gate that leaves the clock at or before it leaves a sleep of the whole seconds to go plus one:
+# exactly at 2U, one second. A gate past it, by one tick or more, leaves none. Only the first repetition waits: after each
+# later gate, the repetition's start is the first call.
+foreach ($case in @(@(0, 0, 'Clock,Sleep:11,Clock', '2026-12-05T11:05:11.0000000Z'), @(2.5, 0, 'Clock,Sleep:8,Clock', '2026-12-05T11:05:10.5000000Z'),
+        @(10, 0, 'Clock,Sleep:1,Clock', '2026-12-05T11:05:11.0000000Z'), @(10, 1, 'Clock,Clock', '2026-12-05T11:05:10.0000001Z'),
+        @(300, 0, 'Clock,Clock', '2026-12-05T11:10:00.0000000Z'))) {
+    New-CampaignWorld $happy 25
+    $script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows; $script:CW.gateSeconds = $case[0]; $script:CW.gateTicks = $case[1]
+    $byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams (New-WatchedSeams $campaignSeams)).campaign
+    $trace = @($script:CW.trace)
+    $between = @(for ($g = 0; $g -lt $trace.Count; $g++) {
+            if ($trace[$g].name -cne 'StepGate' -or [Array]::IndexOf([string[]]$script:VLiteS8CampaignFaults, [string]$trace[$g].request) -lt 0) { continue }
+            "$($trace[$g].request)=" + (@(for ($i = $g + 1; $i -lt $trace.Count -and $trace[$i].name -cne 'ArmGet'; $i++) {
+                        if ($trace[$i].name -ceq 'Sleep') { "Sleep:$($trace[$i].request)" } else { $trace[$i].name } }) -join ',')
+        }) -join ';'
+    Same "$between $($byRow['S8-01'].observations.repetitions[0].windowStart) $($byRow['S8-01'].status) $($byRow['S8-03'].status)" (
+        "revision-restart=$($case[2]);replica-deletion=Clock;emptydir-loss=Clock;scale-zero-one=Clock $($case[3]) PENDING PASS") "a gate of $($case[0]) s and $($case[1]) ticks: the first repetition starts at $($case[3]), strictly after the last serving read plus 2U, and only it waits (C2's edge, D-N1)"
+}
+# The wait comes before the first repetition joins, so a throw there leaves S8-01 NOT EXECUTED, as one at its gate does
+# (X1's detail), and no seam is called after it.
+New-CampaignWorld $happy 25
+$script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows
+$partial = [ordered]@{}
+$message = Get-Failure { Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams (New-WatchedSeams $campaignSeams 'Sleep') -Result $partial }
+$byRow = Get-CampaignRows $partial.campaign
+Same ("$message | $($byRow['S8-01'].status): $($byRow['S8-01'].reason) [$(@($byRow['S8-01'].evidence) -join ',')] | $($byRow['S8-03'].status) $($byRow['S8-04'].status) $($byRow['campaign-driver'].status) | " +
+    "$($script:CW.trace[$script:CW.trace.Count - 1].name)/$($script:CW.trace[$script:CW.trace.Count - 1].request) $($script:CW.trace[$script:CW.trace.Count - 2].name)") (
+    's8_campaign_stopped: S8-01: s8_campaign_seam_refused: Sleep | NOT EXECUTED: stopped at S8-01 [] | PASS PASS NOT EXECUTED | Sleep/11 Clock') 'a throw at the wait''s sleep, before the first repetition joins: S8-01 NOT EXECUTED, and no seam is called after it'
 foreach ($throwing in @('Fault', 'ArmGet', 'ReadReplicas')) {
     New-CampaignWorld $happy 25
     $script:CW.s801Readable = $true; $script:CW.faultable = $true
@@ -2784,6 +3036,8 @@ function New-S801Run {
     $script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows; $script:CW.s801Hold = 1; $script:CW.drain = 1
     $state = Assert-VLiteS8CampaignInputs (New-CampaignContext) $campaignSeams
     $state.servingAttempt = 'e' * 32
+    # The serving reads ended as S8-01 begins, so its first repetition waits U on the clock after its gate (C2's edge).
+    $state.servingThrough = '2026-12-05T11:00:00.0000000Z'
     return $state
 }
 $runState = New-S801Run
@@ -2801,9 +3055,13 @@ $window1 = Find-Call { param($c) $c.name -ceq 'ReadReplicas' } $fault1
 $gw1 = Find-Call { param($c) $c.name -ceq 'ArmGet' -and $c.request.role -ceq 'gw' }
 $deactivate = Find-Call { param($c) $c.name -ceq 'Fault' -and ([string]$c.request.path).Contains('/deactivate?') }
 $drain = Find-Call { param($c) $c.name -ceq 'ReadReplicas' } $deactivate
+$waitSleep = Find-Call { param($c) $c.phased -and $c.name -ceq 'Sleep' }
+$start1 = Find-Call { param($c) $c.name -ceq 'Clock' } $waitSleep
 $sites = [ordered]@{
     'the second fault''s gate' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'StepGate' })
-    'repetition 1''s start' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'Clock' })
+    'the attribution wait''s clock' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'Clock' })
+    'the attribution wait''s sleep' = $waitSleep
+    'repetition 1''s start' = $start1
     'w0''s revisions' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'ArmGet' })
     'w0''s replicas before the fault' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'ReadReplicas' })
     'the fault' = $fault1
@@ -2811,7 +3069,7 @@ $sites = [ordered]@{
     'the window''s replicas' = $window1
     'the window''s clock' = (Find-Call { param($c) $c.name -ceq 'Clock' } $window1)
     'the window''s console read' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'ReadConsole' })
-    'the window''s sleep' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'Sleep' })
+    'the window''s sleep' = (Find-Call { param($c) $c.name -ceq 'Sleep' } $start1)
     'w0''s replicas after the window' = ($gw1 - 1)
     'gw''s revisions' = $gw1
     'gw''s replicas' = (Find-Call { param($c) $c.name -ceq 'ReadReplicas' -and $c.request.role -ceq 'gw' })
@@ -2825,7 +3083,7 @@ $sites = [ordered]@{
     'the sweep''s console read' = (Find-Call { param($c) $c.name -ceq 'ReadConsole' } -Last)
 }
 $after = $dryTrace[$sites['w0''s replicas after the window']]
-Same "$($sites.Count) $($after.name)/$($after.request.role) $($dryTrace[$sites['the sweep''s console read'] - 1].name) $($dryTrace.Count - 1 - $sites['the sweep''s console read'])" '21 ReadReplicas/w0 Sleep 0' 'the dry run''s order: w0''s last read before gw''s; the sweep''s sleep, then its read, S8-01''s last call (C2)'
+Same "$($sites.Count) $($after.name)/$($after.request.role) $($dryTrace[$sites['the sweep''s console read'] - 1].name) $($dryTrace.Count - 1 - $sites['the sweep''s console read'])" '23 ReadReplicas/w0 Sleep 0' 'the dry run''s order: w0''s last read before gw''s; the sweep''s sleep, then its read, S8-01''s last call (C2)'
 foreach ($label in @($sites.Keys)) {
     $index = [int]$sites[$label]
     $name = [string]$dryTrace[$index].name
@@ -2836,8 +3094,8 @@ foreach ($label in @($sites.Keys)) {
 }
 # N2 (the review of d511bed0): S8-03's one claim holds through the campaign's last console read. The fault gate is
 # human-paced, so a line logged after S8-03's last read and before the first window is read only by the final sweep,
-# from phase 2's start: another attempt's E=2 receipt there FAILs S8-03, and an unreadable witness line leaves it
-# INCOMPLETE. S8-01 never judged it, and stays PENDING.
+# from phase 2's start, and S8-03 judges it from b (D-N4): another attempt's E=2 receipt there FAILs S8-03, and an
+# unreadable witness line leaves it INCOMPLETE. S8-01 never judged it, and stays PENDING.
 foreach ($case in @(@($lineReceipt2, 'FAIL', 'the final sweep: another attempt claimed, so w0 did not claim once', '[witness/writer_image_receipt@2026-12-05T11:07:00.0000000Z] []'),
         @($lineForeignReceipt, 'INCOMPLETE', 'the final sweep: an unreadable witness line or a quarantine at stage restored, which may hide another claim (AD-C7, AD-C8)', '[] [unreadable/@2026-12-05T11:07:00.0000000Z]'))) {
     New-CampaignWorld $happy 25
@@ -2849,7 +3107,7 @@ foreach ($case in @(@($lineReceipt2, 'FAIL', 'the final sweep: another attempt c
     $swept = $byRow['S8-03'].observations.sweep
     Same ("$($byRow['S8-01'].status) $($byRow['S8-01'].observations.repetitions[0].windowStart) | $($judged.by) $($judged.from) $($judged.before) | " +
         "[$(@($swept.claims | ForEach-Object { "$($_.kind)/$($_.event)@$($_.time)" }) -join ',')] [$(@($swept.capped | ForEach-Object { "$($_.kind)/$($_.event)@$($_.time)" }) -join ',')] | $(@($byRow['S8-03'].evidence)[-1])") (
-        "PENDING 2026-12-05T11:10:00.0000000Z | the final sweep 2026-12-05T09:00:00.0000000Z 2026-12-05T11:09:55.0000000Z | $($case[3]) | console-8") 'S8-01 never judged it; S8-03 records the sweep''s span up to the first window less U (C2), its lines and its read'
+        "PENDING 2026-12-05T11:10:00.0000000Z | the final sweep 2026-12-05T10:59:55.0000000Z 2026-12-05T11:09:55.0000000Z | $($case[3]) | console-8") 'S8-01 never judged it; S8-03 records the sweep''s span from b up to the first window less U (C2, D-N4), its lines and its read'
 }
 # X1's detail (coordinator, 2026-12-06): a fault answered without a StatusCode still stops the campaign. S8-01 ran, so it is
 # INCOMPLETE with the stop as its reason, its repetition and evidence kept; the rows after it are NOT EXECUTED.
@@ -2894,7 +3152,8 @@ function Invoke-KeptCampaign([hashtable]$World, [scriptblock]$Setup = {}, [strin
     $kept = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($row in $partial.campaign.rows) { foreach ($ref in @($row.evidence)) { $null = $kept.Add([string]$ref) } }
     $handed = @($script:CW.refs)
-    return [ordered]@{ message = $message; byRow = (Get-CampaignRows $partial.campaign); handed = $handed; lost = @($handed | Where-Object { -not $kept.Contains([string]$_) }) }
+    return [ordered]@{ message = $message; byRow = (Get-CampaignRows $partial.campaign); handed = $handed; lost = @($handed | Where-Object { -not $kept.Contains([string]$_) })
+        campaign = $partial.campaign }
 }
 $retriedWork = @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $earlyLiteral }, $landedWork); stage = @($staged); suffix = @(@{ status = 'Failed'; line = $suffixRefused }) }
 # C3 (the review of 2fe27f76): worlds where a work run ended, so readiness was sampled, but T did not land. S8-04 stays NOT
@@ -2967,7 +3226,7 @@ $stop = 's8_campaign_stopped: S8-03-authority-missing: s8_campaign_seam_refused:
 $run = Invoke-KeptCampaign $happy { $script:CW.pre = @((New-Row '2026-12-05T09:10:00Z' $lineClaimed)) } 'ReadConsole' 2
 Same "$($run.message) | $(@('S8-03-authority-missing', 'S8-03-seed-claimed', 'S8-02') | ForEach-Object { Format-Stopped $run $_ }) | [$($run.lost -join ',')]" ("$stop | " +
     "FAIL (a refusal before seed start - M other than writer_authority_missing 503; then $stop) [console-1] INCOMPLETE (the stop) [console-1] NOT EXECUTED (stopped at S8-03-authority-missing) [] | []") 'row 1''s wrong code stands when the poll''s second read throws; row 2 ran, INCOMPLETE'
-Same (@($run.byRow['S8-03-authority-missing'].observations.judged | ForEach-Object { "$($_.code)@$($_.time)" }) -join ',') 'writer_authority_claimed@2026-12-05T09:10:00.0000000Z' 'row 1''s observations are its judgment''s'
+Same (@($run.byRow['S8-03-authority-missing'].observations.refusals | ForEach-Object { "$($_.code)@$($_.time)" }) -join ',') 'writer_authority_claimed@2026-12-05T09:10:00.0000000Z' 'row 1''s observations are its judgment''s'
 $stop = 's8_campaign_stopped: S8-03: s8_campaign_seam_refused: ReadConsole'
 $run = Invoke-KeptCampaign $happy { $script:CW.post = @((New-Row '2026-12-05T11:02:10Z' $lineReceiptE3)) } 'ReadConsole' 3
 Same "$($run.message) | $(Format-Stopped $run 'S8-03') | $($run.byRow['S8-04'].status) $([string]::Equals([string]$run.byRow['S8-04'].reason, $stop, [StringComparison]::Ordinal)) | [$($run.lost -join ',')]" ("$stop | " +
@@ -2975,6 +3234,23 @@ Same "$($run.message) | $(Format-Stopped $run 'S8-03') | $($run.byRow['S8-04'].s
 Same (@($run.byRow['S8-03'].observations.claims | ForEach-Object { "$($_.event)@$($_.time)" }) -join ',') 'writer_image_receipt@2026-12-05T11:02:10.0000000Z' 'S8-03''s observations are its judgment''s'
 $run = Invoke-KeptCampaign $happy { $script:CW.post = @((New-Row '2026-12-05T11:02:10Z' $lineClaimedQuarantine)) } 'ReadConsole' 3
 Same "$(Format-Stopped $run 'S8-03') | [$($run.lost -join ',')]" 'INCOMPLETE (the stop) [query-1,response-1,query-2,response-2,query-3,response-3,console-2] | []' 'a claim without its receipt, which its receipt line may still follow, does not stand: S8-03 ran, INCOMPLETE'
+# Ruling 1 (coordinator, the review of 75c4e78b): only a monotonic FAIL criterion stands on a stop. S8-04's are not
+# monotonic: they are judged against S8-03's receipt, which a later serving line (a second claim, an unreadable witness
+# line) withdraws. Here the serving poll's first reads already show another attempt's S3 event after w0's receipt, and no
+# confirmation, so the poll goes on: run to its end, S8-04 FAILs on that event; stopped at the next read, it is INCOMPLETE.
+$elsewhereRows = @((New-Row '2026-12-05T11:02:10Z' $lineReceipt), (New-Row '2026-12-05T11:02:30Z' $lineAdmission))
+$run = Invoke-KeptCampaign $happy { $script:CW.post = $elsewhereRows }
+Same "[$($run.message)] $($run.byRow['S8-04'].status): $($run.byRow['S8-04'].reason)" '[] FAIL: an S3 event at another epoch or attempt' 'run to its end, S8-04 FAILs on another attempt''s S3 event'
+$stop = 's8_campaign_stopped: S8-03: s8_campaign_seam_refused: ReadConsole'
+$run = Invoke-KeptCampaign $happy { $script:CW.post = $elsewhereRows } 'ReadConsole' 4
+Same "$($run.message) | $($run.byRow['S8-04'].status) $([string]::Equals([string]$run.byRow['S8-04'].reason, $stop, [StringComparison]::Ordinal)) | $(Format-Stopped $run 'S8-03') | [$($run.lost -join ',')]" (
+    "$stop | INCOMPLETE True | INCOMPLETE (the stop) [query-1,response-1,query-2,response-2,query-3,response-3,console-2,console-3] | []") 'S8-04''s FAIL criterion, met when the serving poll''s next read throws, does not stand: INCOMPLETE (ruling 1)'
+# Ruling 2 (coordinator, the review of 75c4e78b): a rule broken in a readback that was read is monotonic. w0's readback breaks
+# a rule, then gw's read throws: S8-02 FAILs, the stop added to its reason. A clean w0 leaves it INCOMPLETE (above).
+$stop = 's8_campaign_stopped: S8-02: s8_campaign_seam_refused: ArmGet'
+$run = Invoke-KeptCampaign $happy { $script:CW.appEdit = { param($Role, $App) if ($Role -ceq 'w0') { $App.identity.type = 'SystemAssigned' } } } 'ArmGet' 2
+Same "$($run.message) | $(Format-Stopped $run 'S8-02') | $(@($run.byRow['S8-02'].observations.violations) -join '|') | [$($run.lost -join ',')]" (
+    "$stop | FAIL (a private-volume, no-key or capacity rule is broken; then $stop) [console-1,arm-1] | the live w0 must use only its run identity | []") 'S8-02''s broken w0 rule stands when gw''s read throws (ruling 2)'
 # C5 (the review of 2fe27f76): a stop inside a retried work run's second readiness keeps both runs' reads in S8-04.
 $run = Invoke-KeptCampaign $retriedWork {} 'ReadReplicas' 33
 Same "$($run.message) | $(Format-Stopped $run 'S8-04') | $(Format-Stopped $run 'S8-03') | [$($run.lost -join ',')]" ('s8_campaign_stopped: transfer: s8_campaign_seam_refused: ReadReplicas | ' +
@@ -3012,14 +3288,155 @@ $run = Invoke-KeptCampaign $happy { $script:CW.listing = { param($Id, $Default) 
 $stop = 's8_campaign_stopped: campaign-driver: s8_campaign_seam_refused: ArmGet'
 Same "$($run.message) | $(Format-Stopped $run 'campaign-driver') | [$($run.lost -join ',')]" "$stop | FAIL (a drv job shows an execution beside its one start, or without one; then $stop) [arm-$($firstListing + 1)] | []" 'row 14''s foreign execution stands when its next listing throws'
 # S7a (batch 73): rows 1 and 2 place w0's lines against phase 2's seed step's startTime and endTime; a seedWindow field is not
-# read. A window over both pre-T lines leaves neither judged.
+# read. A window over both pre-T lines leaves neither judged. Row 2 then polls its 15 minutes, so D9 begins at 11:15:00 and
+# the world's post-T lines are logged 15 minutes later too (D-N4).
 New-CampaignWorld $happy 25
+$script:CW.post = Move-Rows $postT 900
 $wide = New-CampaignContext
 $wide.phase2 = Copy-Map $wide.phase2
 $wide.phase2.seed = [ordered]@{ step = 'seed'; status = 'Succeeded'; startTime = '2026-12-05T09:05:00+00:00'; endTime = '2026-12-05T09:45:00+00:00' }
 $wide.seedWindow = $seed
-$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context $wide -Seams $campaignSeams).campaign
+$wideRun = (Invoke-VLiteS8Campaign -Context $wide -Seams $campaignSeams).campaign
+$byRow = Get-CampaignRows $wideRun
 Same "$($byRow['S8-03-authority-missing'].status): $($byRow['S8-03-authority-missing'].reason) | $($byRow['S8-03-seed-claimed'].status): $($byRow['S8-03-seed-claimed'].reason)" 'INCOMPLETE: no writer_authority_missing 503 line before seed start - M | INCOMPLETE: no writer_authority_claimed 409 line after seed end + M' 'the seed window is phase 2''s seed step''s'
+Same "$($wideRun.d9At) $($byRow['S8-03'].status)" '2026-12-05T11:15:00.0000000Z PASS' 'after the 15 minutes, D9 begins at 11:15:00, and S8-03 judges its own lines'
+# D-N4 (coordinator, the review of 75c4e78b, with D-N1's rule at this boundary): D9 begins strictly after rows 1 and 2's
+# last read (c) plus 2U, and b, d9At less U, divides w0's lines. A line before b is rows 1 and 2's in every read, and a
+# later read only lowers them; a line from b up to S8-01's first window less U is S8-03's; a later one S8-01's. In the
+# world, c is 10:59:49, d9At 11:00:00 and b 10:59:55.
+function Format-Status($Run, [string]$Id) { return "$($Run.byRow[$Id].status): $($Run.byRow[$Id].reason)" }
+function Format-Attribution($Run) {
+    return "[$($Run.message)] $(Format-Status $Run 'S8-03-authority-missing') | $(Format-Status $Run 'S8-03-seed-claimed') | $(Format-Status $Run 'S8-03') | $($Run.byRow['S8-01'].status) | [$($Run.lost -join ',')]"
+}
+function Get-D9Trace {
+    # The seams called between S8-02's last app read and d9's gate: the D9 wait's.
+    $trace = @($script:CW.trace)
+    $last = -1
+    $gate = -1
+    for ($i = 0; $i -lt $trace.Count; $i++) {
+        if ($trace[$i].name -ceq 'ArmGet' -and $trace[$i].request.kind -ceq 'app') { $last = $i }
+        if ($gate -lt 0 -and $trace[$i].name -ceq 'StepGate' -and $trace[$i].request -ceq 'd9') { $gate = $i }
+    }
+    return (@(for ($i = $last + 1; $i -lt $gate; $i++) { if ($trace[$i].name -ceq 'Sleep') { "Sleep:$($trace[$i].request)" } else { [string]$trace[$i].name } }) -join ',')
+}
+$atSweep = { param([string]$Time, [string]$Line)
+    # The row joins the final sweep's read alone: S8-01 has begun, and the read is from phase 2's start.
+    $script:LateRow = New-Row $Time $Line
+    $script:CW.consoleRows = { param($Count, $Rows, $Request)
+        if ($script:CW.phase -cne '' -and [long](ConvertTo-VLiteS8CampaignTime $Request.notBeforeUtc).UtcTicks -eq [long](ConvertTo-VLiteS8CampaignTime '2026-12-05T09:00:00Z').UtcTicks) {
+            return @(@($Rows) + @($script:LateRow))
+        }
+        return $Rows
+    }
+}
+$seedPass = "PASS: $passMissing | PASS: $passClaimed"
+$pass803Row = "PASS: $pass803"
+$lateClaim = 'FAIL: the serving reads: a claim before T | FAIL: the serving reads: a claim before T'
+# Case 1: another attempt's receipt before b, which only the serving reads return, FAILs rows 1 and 2, not S8-03 or S8-01.
+# The rows record it, and list their poll's read, the serving witness read that lowered them and the sweep's.
+$run = Invoke-KeptCampaign $happy { $script:CW.post = @($postT) + @(New-Row '2026-12-05T10:00:00Z' $lineReceipt2) }
+Same (Format-Attribution $run) "[] $lateClaim | $pass803Row | PENDING | []" 'case 1: a claim before b that only the serving reads return FAILs rows 1 and 2 alone (D-N4)'
+$sweepRead = @($run.byRow['S8-01'].evidence)[-1]
+Same "$(@($run.byRow['S8-03-seed-claimed'].observations.later.claims | ForEach-Object { "$($_.event)@$($_.time)" }) -join ',') | $(@($run.byRow['S8-03-seed-claimed'].evidence) -join ',')" (
+    "writer_image_receipt@2026-12-05T10:00:00.0000000Z | console-1,console-2,$sweepRead") 'the rows record what lowered them, and list each read that judged their lines'
+# Case 2: the same claim seen first in the final sweep FAILs rows 1 and 2, not S8-03 or S8-01.
+$run = Invoke-KeptCampaign $happy { & $atSweep '2026-12-05T10:00:00Z' $lineReceipt2 }
+Same (Format-Attribution $run) "[] $($lateClaim.Replace('the serving reads', 'the final sweep')) | $pass803Row | PENDING | []" 'case 2: a claim before b first read by the sweep FAILs rows 1 and 2 alone (D-N4)'
+# Case 3: a pre-T E=3 receipt in the poll FAILs rows 1 and 2 only; S8-03 passes on its own receipt.
+$run = Invoke-KeptCampaign $happy { $script:CW.pre = @($preT) + @(New-Row '2026-12-05T09:20:00Z' $lineReceiptE3) }
+Same (Format-Attribution $run) "[] FAIL: a claim before T | FAIL: a claim before T | $pass803Row | PENDING | []" 'case 3: a pre-T E=3 receipt FAILs rows 1 and 2 alone, and keeps the poll''s reason (D-N4)'
+# Case 4: an unreadable witness line before b caps rows 1 and 2 only, and S8-03 passes. In the poll it keeps row 2 polling
+# its 15 minutes, so T and its lines come 15 minutes later.
+$run = Invoke-KeptCampaign $happy { $script:CW.pre = @($preT) + @(New-Row '2026-12-05T09:20:00Z' $lineForeignReceipt); $script:CW.post = Move-Rows $postT 900 }
+$capped = 'INCOMPLETE: an unreadable witness line before T'
+Same (Format-Attribution $run) "[] $capped | $capped | $pass803Row | PENDING | []" 'case 4: an unreadable witness line before b in the poll caps rows 1 and 2 alone (D-N4)'
+$run = Invoke-KeptCampaign $happy { $script:CW.post = @($postT) + @(New-Row '2026-12-05T10:00:00Z' $lineForeignReceipt) }
+Same (Format-Attribution $run) "[] INCOMPLETE: the serving reads: an unreadable witness line before T | INCOMPLETE: the serving reads: an unreadable witness line before T | $pass803Row | PENDING | []" 'an unreadable witness line before b that only the serving reads return caps rows 1 and 2 alone'
+$run = Invoke-KeptCampaign $happy { & $atSweep '2026-12-05T10:00:00Z' $lineBaseMissing }
+Same (Format-Attribution $run) "[] PASS: $passMissing | FAIL: the final sweep: a refusal after seed end + M other than writer_authority_claimed 409 | $pass803Row | PENDING | []" 'a refusal in row 2''s span with another code, first read by the sweep, FAILs row 2 alone'
+# Case 5: to the tick. Another attempt's receipt exactly at b is S8-03's; a tick before b is rows 1 and 2's; in the serving
+# reads and in the sweep alike. S8-01 needs S8-03's receipt, so it is not executed when the serving reads FAIL S8-03.
+foreach ($case in @(@('2026-12-05T10:59:55Z', $seedPass, 'FAIL: a second claim at E=2', 'NOT EXECUTED', $seedPass, 'FAIL: the final sweep: another attempt claimed, so w0 did not claim once'),
+        @('2026-12-05T10:59:54.9999999Z', $lateClaim, $pass803Row, 'PENDING', $lateClaim.Replace('the serving reads', 'the final sweep'), $pass803Row))) {
+    $run = Invoke-KeptCampaign $happy { $script:CW.post = @($postT) + @(New-Row $case[0] $lineReceipt2) }
+    Same (Format-Attribution $run) "[] $($case[1]) | $($case[2]) | $($case[3]) | []" "case 5: another attempt's receipt at $($case[0]) in the serving reads (D-N4)"
+    $run = Invoke-KeptCampaign $happy { & $atSweep $case[0] $lineReceipt2 }
+    Same (Format-Attribution $run) "[] $($case[4]) | $($case[5]) | PENDING | []" "case 5: another attempt's receipt at $($case[0]), first read by the sweep (D-N4)"
+}
+# Case 6: the workspace's clock U ahead. A line rows 1 and 2's last read returned with a time of c + U stays theirs.
+$run = Invoke-KeptCampaign $happy { $script:CW.pre = @($preT) + @(New-Row '2026-12-05T10:59:54Z' $lineReceipt2) }
+Same (Format-Attribution $run) "[] FAIL: a claim before T | FAIL: a claim before T | $pass803Row | PENDING | []" 'case 6: a line at c + U in rows 1 and 2''s last read stays theirs (D-N4)'
+# Case 7: the workspace's clock U behind. The serving attempt's receipt logged as D9 begins, at b, is S8-03's.
+$run = Invoke-KeptCampaign $happy { $script:CW.post = @((New-Row '2026-12-05T10:59:55Z' $lineReceipt), $postT[1], $postT[2]) }
+Same (Format-Attribution $run) "[] $seedPass | $pass803Row | PENDING | []" 'case 7: the receipt at b is S8-03''s (D-N4)'
+# Case 8: the wait is on the injected clock, until strictly after c + 2U. S8-02's two app reads may take the clock there:
+# exactly at c + 2U it still sleeps a second; a tick past it, D9 begins at once.
+foreach ($case in @(@(0, 'Clock,Sleep:11,Clock', '2026-12-05T11:00:00.0000000Z', '2026-12-05T10:59:55.0000000Z'),
+        @(50000000, 'Clock,Sleep:1,Clock', '2026-12-05T11:00:00.0000000Z', '2026-12-05T10:59:55.0000000Z'),
+        @(50000001, 'Clock,Clock', '2026-12-05T10:59:59.0000002Z', '2026-12-05T10:59:54.0000002Z'))) {
+    $run = Invoke-KeptCampaign $happy { $script:CW.appTicks = $case[0] }
+    Same "$(Get-D9Trace) | $($run.campaign.d9At) $($run.byRow['S8-03-seed-claimed'].observations.judged.before) $($run.byRow['S8-03'].observations.judged.from) | [$($run.message)]" (
+        "$($case[1]) | $($case[2]) $($case[3]) $($case[3]) | []") "case 8: S8-02's reads take $($case[0]) ticks each: the D9 wait (D-N4)"
+}
+# Case 9: rows 1 and 2 decided before the run: no poll in this run, so no wait and no b, and S8-03 judges from phase 2's
+# start. The real table never leaves S8-03 open with both rows decided (row 1 needs nothing, and row 2 needs what S8-03
+# needs), so a table with both waiting for K2b reaches it. A pre-T claim then FAILs S8-03; without one, S8-03 passes and its
+# sweep judges from phase 2's start too, and the rows list no read.
+$realScenarios = ${function:Get-VLiteS8Scenarios}
+$upFrontRuns = @()
+try {
+    ${function:Get-VLiteS8Scenarios} = {
+        $table = & $realScenarios
+        foreach ($row in $table) {
+            if ($row.id -ceq 'S8-03-authority-missing') { $row.requires = @('K2b') }
+            elseif ($row.id -ceq 'S8-03-seed-claimed') { $row.requires = @('S5 slice E', 'K2b') }
+        }
+        return ,$table
+    }
+    foreach ($pre in @(,@(@($preT) + @(New-Row '2026-12-05T09:20:00Z' $lineReceiptE3))) + @(,@($preT))) {
+        New-CampaignWorld $happy 25
+        $script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows
+        $script:CW.pre = $pre
+        $upFront = New-CampaignContext
+        $upFront.landed = @('S5 slice E')
+        $upFrontSeams = New-WatchedSeams $campaignSeams '' 1 -Anywhere
+        $partial = [ordered]@{}
+        $upFrontStop = Get-Failure { $null = Invoke-VLiteS8Campaign -Context $upFront -Seams $upFrontSeams -Result $partial }
+        $upFrontRuns += ,@($upFrontStop, (Get-CampaignRows $partial.campaign), $partial.campaign.d9At, (Get-D9Trace))
+    }
+} finally { ${function:Get-VLiteS8Scenarios} = $realScenarios }
+$waiting = 'NOT EXECUTED: waits for K2b'
+$upFrontRow = $upFrontRuns[0][1]
+Same ("[$($upFrontRuns[0][0])] [$($upFrontRuns[0][2])] [$($upFrontRuns[0][3])] | $($upFrontRow['S8-03-authority-missing'].status): $($upFrontRow['S8-03-authority-missing'].reason) | " +
+    "$($upFrontRow['S8-03'].status): $($upFrontRow['S8-03'].reason) $($upFrontRow['S8-03'].observations.judged.by) $($upFrontRow['S8-03'].observations.judged.from)") (
+    "[] [] [] | $waiting | FAIL: a claim at another epoch the serving reads 2026-12-05T09:00:00.0000000Z") 'case 9: with rows 1 and 2 decided before the run, there is no wait and no b, and a pre-T claim FAILs S8-03 (D-N4)'
+$upFrontRow = $upFrontRuns[1][1]
+Same ("[$($upFrontRuns[1][0])] [$($upFrontRuns[1][2])] | $($upFrontRow['S8-03-seed-claimed'].status): $($upFrontRow['S8-03-seed-claimed'].reason) [$(@($upFrontRow['S8-03-seed-claimed'].evidence) -join ',')] | " +
+    "$($upFrontRow['S8-03'].status) $($upFrontRow['S8-03'].observations.judged.by) $($upFrontRow['S8-03'].observations.judged.from) $($upFrontRow['S8-03'].observations.sweep.lineCount) | $($upFrontRow['S8-01'].status)") (
+    "[] [] | $waiting [] | PASS the final sweep 2026-12-05T09:00:00.0000000Z 5 | PENDING") 'without a pre-T claim, S8-03''s sweep judges from phase 2''s start too, and the rows decided before the run list no read'
+# Case 10: a stop in the serving reads after case 1's claim lowered rows 1 and 2: their FAIL stands.
+$stop = 's8_campaign_stopped: S8-03: s8_campaign_seam_refused: ReadConsole'
+$run = Invoke-KeptCampaign $happy { $script:CW.post = @($postT) + @(New-Row '2026-12-05T10:00:00Z' $lineReceipt2) } 'ReadConsole' 3
+Same "$($run.message) | $(Format-Stopped $run 'S8-03-authority-missing') | $(Format-Stopped $run 'S8-03-seed-claimed') | $(Format-Stopped $run 'S8-03') | [$($run.lost -join ',')]" (
+    "$stop | FAIL (the serving reads: a claim before T) [console-1,console-2] | FAIL (the serving reads: a claim before T) [console-1,console-2] | " +
+    'INCOMPLETE (the stop) [query-1,response-1,query-2,response-2,query-3,response-3,console-2] | []') 'case 10: a stop after the serving reads lowered rows 1 and 2 keeps their FAIL (D-N4)'
+# Case 11: row 2 INCOMPLETE with no claimed line stays INCOMPLETE when the sweep reads a late claimed line before b: no
+# later read raises a row. Its 15 minutes put T's lines 15 minutes later.
+$run = Invoke-KeptCampaign $happy { $script:CW.pre = @($preT[0]); $script:CW.post = Move-Rows $postT 900; & $atSweep '2026-12-05T10:00:00Z' $lineClaimed }
+Same "$(Format-Attribution $run) | $($run.campaign.d9At) $($run.byRow['S8-03-seed-claimed'].observations.judged.before)" (
+    "[] PASS: $passMissing | INCOMPLETE: no writer_authority_claimed 409 line after seed end + M | $pass803Row | PENDING | [] | 2026-12-05T11:15:00.0000000Z 2026-12-05T11:14:55.0000000Z") 'case 11: no later read raises row 2 (D-N4)'
+# The serving poll ends only on S8-03's own lines. Its first pair of reads returns another attempt's receipt and baseline
+# confirmation, both before b, but not T's lines, which its second pair returns: S8-03 waits for them, and passes.
+$lineConfirmed2 = $lineAdmissionReason.Replace('0123abcd', ('1' * 8))
+$run = Invoke-KeptCampaign $happy {
+    $script:CW.post = @($postT) + @((New-Row '2026-12-05T10:00:00Z' $lineReceipt2), (New-Row '2026-12-05T10:00:30Z' $lineConfirmed2))
+    $script:CW.consoleRows = { param($Count, $Rows) if ($Count -eq 2 -or $Count -eq 3) { return @(@($Rows) | Where-Object { -not ([string]$_.TimeGenerated).StartsWith('2026-12-05T11:02', [StringComparison]::Ordinal) }) }; return $Rows }
+}
+Same "$(Format-Attribution $run) | $(@($run.byRow['S8-03'].evidence | Where-Object { ([string]$_).StartsWith('console-', [StringComparison]::Ordinal) }) -join ',')" "[] $lateClaim | $pass803Row | PENDING | [] | console-2,console-3,console-4,console-5,$(@($run.byRow['S8-01'].evidence)[-1])" 'the serving poll''s stop condition reads only S8-03''s lines: two pairs of serving reads, then the sweep''s (D-N4)'
+# S8-04, outside D-N4's split, judges every S3 line the serving reads return, as before: no other row reads them, so an S3
+# event before b, which only a claim before T could print, FAILs it.
+$run = Invoke-KeptCampaign $happy { $script:CW.post = @($postT) + @(New-Row '2026-12-05T10:00:30Z' $lineConfirmed2) }
+Same "$(Format-Attribution $run) | $(Format-Status $run 'S8-04')" "[] $seedPass | $pass803Row | PENDING | [] | FAIL: an S3 event at another epoch or attempt" 'S8-04 judges an S3 event before b'
 # Every query the campaign sends is one of its Plan's templates (the CI child's admission), filled in.
 $cmdPlan = Copy-Map $campaignPlan
 $cmdPlan.logWorkspaceCustomerId = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
