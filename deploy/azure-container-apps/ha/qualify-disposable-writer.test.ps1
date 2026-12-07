@@ -5856,7 +5856,11 @@ try {
     $e3Scope = ${function:Assert-VLiteS8CommandScope}
     try {
         ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands) throw "scope probe: $(@($Commands).Count) commands" }
-        foreach ($e3Probe in @($e3Manifest, $imageInputs)) {
+        # Test timing only: Plan re-checks that s8-image-inputs' createdAt is at most an hour old (s8-image.ps1), and under
+        # load Windows PowerShell 5.1 reaches this probe more than an hour after the suite built $imageInputs. So the probe
+        # takes a fresh copy, built here. The sections before it keep the manifest itself, since phase 1's plan, receipts
+        # and baselines are bound to its hash. No check changes.
+        foreach ($e3Probe in @($e3Manifest, (Copy-FreshManifest $imageInputs))) {
             $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
             Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
                 -not $e3Refused.Contains('scenarios') -and -not $e3Refused.Contains('rehearsal') -and
