@@ -514,6 +514,10 @@ $mutantTable = [ordered]@{
     # Reading 6: row 14 reads each request job's executions listing through ArmGet's 'executions' kind, judged from its
     # bytes; ListExecutions leaves the seam set.
     listingNextLink = @('if ($null -eq $list -or $list[''value''] -isnot [array] -or ($list.Contains(''nextLink'') -and $null -ne $list[''nextLink''])) { return $result }', 'if ($null -eq $list -or $list[''value''] -isnot [array]) { return $result }')
+    # Paging (coordinator, from the review of S3's 98100077): a member beyond one complete page's admitted, or one
+    # matched without regard to case.
+    listingKeys = @('foreach ($key in @($list.PSBase.Keys)) {', 'foreach ($key in @()) {')
+    listingKeyCase = @('[string]::Equals([string]$key, ''value'', [StringComparison]::Ordinal)', '[string]::Equals([string]$key, ''value'', [StringComparison]::OrdinalIgnoreCase)')
     listingEvidence = @('Invoke-VLiteS8CampaignSeam $driverHold $Seams.ArmGet @{ kind = ''executions''', 'Invoke-VLiteS8CampaignSeam ([ordered]@{ evidence = @() }) $Seams.ArmGet @{ kind = ''executions''')
     listingAbsent = @('        $result.state = ''absent''', '        $result.state = ''unreadable''')
     listingAbsentListed = @('        $result.state = ''absent''', '        $result.state = ''listed''')
@@ -1620,7 +1624,9 @@ Refuses { Get-VLiteS8CampaignDriverRow @([ordered]@{ operationId = 5 }) @{} } 'l
 # Row 14's listing (coordinator, the readings of 2fe27f76): a request job's executions, read through ArmGet's 'executions'
 # kind and judged from its bytes. A 404 is a job that is absent. Status 200 and one JSON object whose value lists each
 # execution by its string name, on one page, is its listing. A nextLink, a malformed body, another status or no answer
-# is unreadable.
+# is unreadable. Paging (coordinator, from the review of S3's 98100077): S3's seam returns a further page as it came, so
+# this reader is what keeps a partial list from passing. One complete page has exactly ARM's members, value and at most
+# a null nextLink; any other member, another paging token or a member in another case, is unreadable.
 function Get-ListingText($Read) { $listing = ConvertFrom-VLiteS8CampaignExecutions $Read; return "$($listing.state) [$(@($listing.names) -join ',')]" }
 Same (Get-ListingText (New-Read '{"value":[{"name":"vha-s8-123456abcdef-xfer-0-a1b2c3","properties":{"status":"Succeeded"}}]}')) 'listed [vha-s8-123456abcdef-xfer-0-a1b2c3]' 'a listing''s execution names'
 Same (Get-ListingText (New-Read '{"value":[{"name":"a"},{"name":"b"}]}')) 'listed [a,b]' 'every execution listed, in its order'
@@ -1631,7 +1637,9 @@ Same (Get-ListingText @{ status = [long]404 }) 'absent []' 'a 404 without a body
 foreach ($bad in @((New-Read '{"nextLink":"https://management.azure.com/next","value":[{"name":"a"}]}'), (New-Read '{"value":[{"name":"a"}]}' 500),
         (New-Read '{"value":[{"name":"a"}]}' 403), @{ evidence = @('arm-1') }, @{ status = '404' }, @{ status = 200 }, $null, 'read', (New-Read '{}'),
         (New-Read '{"value":null}'), (New-Read '{"value":{"name":"a"}}'), (New-Read '{"value":["a"]}'), (New-Read '{"value":[{}]}'), (New-Read '{"value":[{"name":1}]}'),
-        (New-Read '{"value":[{"name":""}]}'), (New-Read '{"value":[{"name":null}]}'), (New-Read '{"value":[null]}'), (New-Read '[{"name":"a"}]'), (New-Read '{"value":[{"name":"a"}]'))) {
+        (New-Read '{"value":[{"name":""}]}'), (New-Read '{"value":[{"name":null}]}'), (New-Read '{"value":[null]}'), (New-Read '[{"name":"a"}]'), (New-Read '{"value":[{"name":"a"}]'),
+        (New-Read '{"@odata.nextLink":"https://management.azure.com/next","value":[{"name":"a"}]}'), (New-Read '{"value":[{"name":"a"}],"skipToken":"x"}'),
+        (New-Read '{"Value":[{"name":"a"}]}'), (New-Read '{"nextLink":null,"value":[{"name":"a"}],"count":1}'))) {
     $shown = $bad
     if ($bad -is [Collections.IDictionary] -and $bad['bytes'] -is [byte[]]) { $shown = "$($bad['status']) $([Text.Encoding]::UTF8.GetString($bad['bytes']))" }
     # A throw is no reading: the parser answers unreadable for any body, a null execution included.

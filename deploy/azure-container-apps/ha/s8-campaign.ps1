@@ -688,7 +688,10 @@ function ConvertFrom-VLiteS8CampaignExecutions($Read) {
     # Row 14's read of one request job's executions (coordinator, the readings of 2fe27f76): ArmGet's 'executions' answer,
     # judged from its bytes. A 404 is a job that is absent. Status 200 and one JSON object whose value lists every
     # execution by its string name, on one page (a nextLink is a list ARM pages), is the job's listing. Anything else is
-    # unreadable. Returns {state = listed, absent or unreadable; names}.
+    # unreadable. Returns {state = listed, absent or unreadable; names}. Paging (coordinator, from the review of S3's
+    # 98100077): S3's seam returns a further page as it came, so this reader keeps a partial list from passing. One
+    # complete page has exactly ARM's members, value and at most a null nextLink, by ordinal name; any other member, such
+    # as another paging token or a member in another case, is unreadable.
     $result = [ordered]@{ state = 'unreadable'; names = [string[]]@() }
     if ($Read -is [Collections.IDictionary] -and ($Read['status'] -is [int] -or $Read['status'] -is [long]) -and $Read['status'] -eq 404) {
         $result.state = 'absent'
@@ -696,6 +699,9 @@ function ConvertFrom-VLiteS8CampaignExecutions($Read) {
     }
     $list = ConvertFrom-VLiteS8CampaignRead $Read
     if ($null -eq $list -or $list['value'] -isnot [array] -or ($list.Contains('nextLink') -and $null -ne $list['nextLink'])) { return $result }
+    foreach ($key in @($list.PSBase.Keys)) {
+        if (-not ([string]::Equals([string]$key, 'value', [StringComparison]::Ordinal) -or [string]::Equals([string]$key, 'nextLink', [StringComparison]::Ordinal))) { return $result }
+    }
     $names = [Collections.Generic.List[string]]::new()
     foreach ($execution in $list['value']) {
         if ($execution -isnot [Collections.IDictionary] -or $execution['name'] -isnot [string] -or $execution['name'].Length -eq 0) { return $result }
