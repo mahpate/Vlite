@@ -13,7 +13,8 @@ DD-009 S8 exact command lists (coordinator decision 21 slice E3).
   run never made, and its grant is read exact-absent with the others);
 - each local command with its exact arguments: the ARM token request (phase 2's run-actor check
   reads the oid of one more, decision 36 item 6), the image build's git and az acr commands, and
-  gateway-keygen.
+  gateway-keygen. Batch 72c: each az acr task logs read is listed once, its bounded repetition until
+  the run's log is complete as its `when`.
 Values that exist only at run time are placeholders: <repository>, <worktree> and <keygen-dir>, an
 identity grant's principal (read back from its identity; the run actor's grant names the plan's
 runActor), the secret values only an app PUT carries
@@ -67,7 +68,8 @@ The data-plane URLs are the preflight's pinned query, the probe's and the bindin
 on the run's workspace, and the run's evidence container: GETs of
 its reserved name and of <raw-sha256> objects, whose PUTs are create-only (If-None-Match), and each
 planned request's fixed locator, a create-only PUT and its GET (decision 41). az runs only for the S8
-token, phase 2's Log Analytics and storage tokens and, in phase 1, the run ACR's build; git only
+token, phase 2's Log Analytics and storage tokens and, in phase 1, the run ACR's build, whose log reads
+must be listed as the bounded read until complete; git only
 for phase 1's checkout; the pinned tool only for gateway-keygen.
 The suites compare each list with the requests the fake ARM and the fake runners record.
 #>
@@ -490,9 +492,14 @@ function Get-VLiteS8ImageCommands($Plan) {
     # Invoke-VLiteS8ImagePhase: the baseline, the run ACR's create, then the image build from a
     # byte-exact worktree of candidateSha, removed afterwards; once the receipt is written, the
     # image's help from its digest (s8-image-help.ps1, rehearsal ruling 9), with the hash's arguments.
+    # Batch 72c: each log read is repeated, bounded, until the run's log is complete (Read-VLiteS8CompleteTaskLog).
     if ($Plan.phase -cne 'image') { throw 'not a phase-1 plan' }
     $repository = $script:VLiteS8RepositoryPlaceholder
     $worktree = $script:VLiteS8WorktreePlaceholder
+    $hashLogs = New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageHashLogArguments $Plan '<binary-run-id>') 'binary-hash-logs'
+    $hashLogs.when = $script:VLiteS8TaskLogWhen
+    $helpLogs = New-VLiteS8LocalCommand 'image' 'image-help' 'az' (Get-VLiteS8ImageHashLogArguments $Plan '<image-help-run-id>') 'image-help-logs'
+    $helpLogs.when = $script:VLiteS8TaskLogWhen
     $commands = @(Get-VLiteS8TokenCommand 'image')
     $commands += Get-VLiteS8InventoryCommands 'image' 'baseline'
     $commands += Get-VLiteS8CreateCommands 'image' $Plan $Plan.resources[0]
@@ -504,11 +511,11 @@ function Get-VLiteS8ImageCommands($Plan) {
         (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageBuildArguments $Plan $worktree) 'acr-build'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageShowArguments $Plan) 'acr-show'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageHashArguments $Plan '<binary-hash-task>') 'binary-hash'),
-        (New-VLiteS8LocalCommand 'image' 'image-build' 'az' (Get-VLiteS8ImageHashLogArguments $Plan '<binary-run-id>') 'binary-hash-logs'),
+        $hashLogs,
         (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $repository, 'worktree', 'remove', '--force', $worktree) 'cleanup'),
         (New-VLiteS8LocalCommand 'image' 'image-build' 'git' @('-C', $repository, 'worktree', 'prune') 'cleanup'),
         (New-VLiteS8LocalCommand 'image' 'image-help' 'az' (Get-VLiteS8ImageHashArguments $Plan '<image-help-task>') 'image-help'),
-        (New-VLiteS8LocalCommand 'image' 'image-help' 'az' (Get-VLiteS8ImageHashLogArguments $Plan '<image-help-run-id>') 'image-help-logs'))
+        $helpLogs)
     return ,$commands
 }
 
@@ -857,6 +864,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
                         [string]::Equals((Get-VLiteS8ArgumentValue $arguments '--registry'), $registryName, [StringComparison]::Ordinal)
                     if (-not [string]::Equals($subscription, $script:VLiteS8Subscription, [StringComparison]::Ordinal) -or -not ($token -or $show -or $hash)) {
                         throw "the command list runs az beyond the S8 subscription and the run ACR: $label"
+                    }
+                    # Batch 72c: a log read is listed as what it is, the bounded repeated read (Read-VLiteS8CompleteTaskLog).
+                    if ($arguments.Count -ge 3 -and [string]::Equals(($arguments[0..2] -join ' '), 'acr task logs', [StringComparison]::Ordinal) -and
+                        -not ($command.when -is [string] -and [string]::Equals($command.when, $script:VLiteS8TaskLogWhen, [StringComparison]::Ordinal))) {
+                        throw "the command list reads a run's log other than until it is complete: $label"
                     }
                 } elseif ($command.file -ceq 'git') {
                     if ($arguments.Count -lt 3 -or $arguments[0] -cne '-C') { throw "the command list runs git outside a checkout: $label" }

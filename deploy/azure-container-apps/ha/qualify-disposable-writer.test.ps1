@@ -13,6 +13,10 @@ $script:VLiteS8ActorProbe = { $script:LiveActorProbeCalls++; throw 'offline: the
 $defaultPhaseTwoSenders = $script:VLiteS8PhaseTwoSenders
 $script:LivePhaseTwoSenders = 0
 $script:VLiteS8PhaseTwoSenders = { $script:LivePhaseTwoSenders++; throw 'offline: the live log and evidence senders are never built' }
+# Batch 72c: a run's log is read again 10 seconds later until it is complete (Read-VLiteS8CompleteTaskLog); offline each
+# wait is recorded, never slept.
+$script:TaskLogSleeps = [Collections.Generic.List[object]]::new()
+$script:VLiteS8TaskLogSleep = { param($Seconds) $script:TaskLogSleeps.Add($Seconds) }
 function Assert($Value, [string]$Message) {
     $script:Checks++
     if (-not $Value) { throw $Message }
@@ -65,6 +69,15 @@ foreach ($bad in @([char]0xfeff, [char]0x200b, [char]0x1f, [char]0x7f, ('x' * 40
 $badKey = Copy-Doc $golden
 $badKey.registryTags[('x' + [char]0xfeff)] = 'value'
 Refuses { ConvertTo-VLiteS8ImageReceiptBytes $badKey } 'restricted profile'
+# A real phase-1 plan, from fresh s8-image-inputs over the pinned infrastructure.
+function New-W7ImagePlan {
+    $imageInputs = @{ schema = 's8-image-inputs'; version = 1; createdAt = [DateTimeOffset]::UtcNow.ToString('o'); runId = $golden.runId
+        candidateSha = $golden.candidateSha; harnessSha = $golden.candidateSha
+        infrastructure = @{ subscriptionId = $script:VLiteS8Subscription; resourceGroup = $script:VLiteS8Group; managedGroupId = $script:VLiteS8ManagedGroupId
+            environmentId = $script:VLiteS8EnvironmentId
+            originals = @(foreach ($original in $script:VLiteS8Originals) { @{ id = $original.id; type = $original.type; name = $original.name; tags = @{} } }) } }
+    return (New-VLiteS8ImagePlan $imageInputs)
+}
 function Test-W7ReceiptBehaviour {
     $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-w7-' + [guid]::NewGuid().ToString('N'))
     $null = [IO.Directory]::CreateDirectory($root)
@@ -106,7 +119,13 @@ function Test-W7ReceiptBehaviour {
             Refuses { Read-VLiteS8RecordJson $root @{ path = 'receipt.json'; sha256 = (Get-VLiteS8Sha256 $bytes) } 'image.receipt' } 'canonical|valid JSON'
         }
         $script:W7Status = 'Succeeded'
-        $script:W7Log = 'VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256
+        # As ACR ends a run's log: a blank line, then the run's whole completion line (trial cc5's 'after 6s').
+        $w7Complete = "`r`n`r`nRun ID: cb2 was successful after 6s`r`n"
+        $w7Marker = 'VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256
+        $script:W7Log = $w7Marker + $w7Complete
+        # Batch 72c: -Logs gives one log per read, in order, the last repeated; a read past twice the bound throws.
+        $script:W7Logs = $null
+        $script:W7LogReads = 0
         $committedTask = [IO.File]::ReadAllBytes([IO.Path]::Combine($script:VLiteS8Repo, $script:VLiteS8ImageBuildTaskPath))
         $script:W7Task = $committedTask
         $script:W7Lines = [Collections.Generic.List[string]]::new()
@@ -127,7 +146,11 @@ function Test-W7ReceiptBehaviour {
                 $taskPath = Get-VLiteS8ArgumentValue $Arguments '--file'
                 Assert ([string]::Equals([IO.File]::ReadAllText($taskPath), (Get-VLiteS8BinaryHashTask $plan.image.registryName $golden.repository $golden.digest), [StringComparison]::Ordinal)) 'W7 task must hash the DIGEST'
                 $output = ConvertTo-Json @{ runId = 'cb2'; status = $script:W7Status }
-            } elseif ($line -clike 'az acr task logs *') { $output = $script:W7Log }
+            } elseif ($line -clike 'az acr task logs *') {
+                $script:W7LogReads++
+                if ($script:W7LogReads -gt 12) { throw 'W7: the log was read past twice its bound' }
+                $output = if ($null -ne $script:W7Logs) { $script:W7Logs[[Math]::Min($script:W7LogReads, $script:W7Logs.Count) - 1] } else { $script:W7Log }
+            }
             else { throw "unexpected W7 command $line" }
             return @{ ExitCode = 0; Stdout = $output; Stderr = '' }
         }
@@ -149,17 +172,88 @@ function Test-W7ReceiptBehaviour {
             Assert (@($script:W7Lines | Where-Object { $_ -clike 'az *' }).Count -eq 0 -and $script:W7Lines[-1] -clike 'git -C * worktree prune') "W7: with $($case[0]) the image build ran az or kept its worktree: $($script:W7Lines -join ' | ')"
         }
         $script:W7Task = $committedTask
-        $script:W7Status = 'Failed'
-        Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } 'binary hash run status'
-        $script:W7Status = 'Succeeded' + [char]0xfeff
-        Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } 'binary hash run status'
+        # Batch 72c, the coordinator's ruling 2 (ACR trial cc5: the first az acr task logs printed nothing, exit 0): a binary
+        # hash run that did not succeed refuses before its log is read; otherwise the log is read again, 10 seconds later and
+        # at most 6 times, until it holds the run's whole line 'Run ID: cb2 was successful after <duration>', and only that
+        # complete log is parsed. Phase 1 lists each log read once, as that bounded read, and the scope admits no other. Every
+        # case is recorded before the one assertion, so a run against the pre-change harness lists each one it fails.
+        $w7Failed = [Collections.Generic.List[string]]::new()
+        $w7Incomplete = 'az acr task logs did not return the run''s complete log in 6 reads, 10 seconds apart; the run refuses'
+        function Invoke-W7Reads([object[]]$Logs) {
+            $script:W7Logs = $Logs
+            $script:W7LogReads = 0
+            $script:TaskLogSleeps.Clear()
+            $script:W7Lines.Clear()
+            $outcome = @{ build = $null; refusal = '' }
+            try { $outcome.build = Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } catch { $outcome.refusal = $_.Exception.Message }
+            finally { $script:W7Logs = $null }
+            $outcome.reads = $script:W7LogReads
+            $outcome.sleeps = @($script:TaskLogSleeps) -join ','
+            $outcome.cleaned = $script:W7Lines.Count -gt 0 -and $script:W7Lines[-1] -clike 'git -C * worktree prune'
+            return $outcome
+        }
+        foreach ($case in @(
+                @('an empty first read, then the complete log', @('', $script:W7Log)),
+                @('a marker without the completion line, then the complete log', @(('VLITE_S8_BINARY_SHA256=' + ('0' * 64)), $script:W7Log)))) {
+            $got = Invoke-W7Reads $case[1]
+            $hash = if ($null -ne $got.build) { [string]$got.build.binary_sha256 } else { '' }
+            if ($got.refusal -cne '' -or $hash -cne $golden.binary_sha256 -or $got.reads -ne 2 -or $got.sleeps -cne '10' -or -not $got.cleaned) {
+                $w7Failed.Add("$($case[0]): hash '$hash', $($got.reads) reads, sleeps [$($got.sleeps)], refusal '$($got.refusal)'")
+            }
+        }
+        # None of these holds this run's whole completion line, so the log never completes and its marker is never parsed.
+        foreach ($case in @(
+                @('nothing', ''),
+                @('the marker alone', $w7Marker),
+                @('the build run''s line', ($w7Marker + "`r`nRun ID: cb1 was successful after 6s")),
+                @('a longer run ID', ($w7Marker + "`r`nRun ID: cb22 was successful after 6s")),
+                @('a prefixed line', ($w7Marker + "`r`n2026/12/07 19:25:18 Run ID: cb2 was successful after 6s")),
+                @('a space-prefixed line', ($w7Marker + "`r`n Run ID: cb2 was successful after 6s")),
+                @('trailing text', ($w7Marker + "`r`nRun ID: cb2 was successful after 6s.")),
+                @('another case', ($w7Marker + "`r`nRun ID: CB2 was successful after 6s")),
+                @('no unit', ($w7Marker + "`r`nRun ID: cb2 was successful after 6")),
+                @('a soft hyphen', ($w7Marker + "`r`nRun ID: cb2 was success" + [char]0x00ad + 'ful after 6s')),
+                @('a failed run''s line', ($w7Marker + "`r`nRun ID: cb2 failed after 6s. Error: failed during run, err: exit status 1")))) {
+            $got = Invoke-W7Reads @(, $case[1])
+            if ($got.refusal -cne $w7Incomplete -or $got.reads -ne 6 -or $got.sleeps -cne '10,10,10,10,10' -or -not $got.cleaned) {
+                $w7Failed.Add("a log with $($case[0]): $($got.reads) reads, sleeps [$($got.sleeps)], refusal '$($got.refusal)'")
+            }
+        }
+        foreach ($status in @('Failed', ('Succeeded' + [char]0xfeff))) {
+            $script:W7Status = $status
+            $got = Invoke-W7Reads @(, $script:W7Log)
+            if ($got.refusal -cne 's8_capacity_refused: binary hash run status' -or $got.reads -ne 0 -or -not $got.cleaned) {
+                $w7Failed.Add("a hash run with status '$status': $($got.reads) reads, refusal '$($got.refusal)'")
+            }
+        }
         $script:W7Status = 'Succeeded'
-        foreach ($log in @((' ' + 'VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256), ('VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256 + ' '))) {
+        $w7When = 'until the log holds the run''s whole line "Run ID: <run ID> was successful after <duration>": again 10 seconds later, at most 6 reads; a log that never completes refuses'
+        $w7Commands = Get-VLiteS8ImageCommands (New-W7ImagePlan)
+        $w7Reads = @($w7Commands | Where-Object { $_.method -ceq 'RUN' -and @($_.arguments).Count -ge 3 -and (@($_.arguments)[0..2] -join ' ') -ceq 'acr task logs' })
+        $w7Whens = @($w7Commands | Where-Object { $_.method -ceq 'RUN' -and $_.Contains('when') } | ForEach-Object { "$($_.purpose)=$($_.when)" })
+        if ((@($w7Reads | ForEach-Object { $_.purpose }) -join ',') -cne 'binary-hash-logs,image-help-logs' -or
+            ($w7Whens -join ' | ') -cne "binary-hash-logs=$w7When | image-help-logs=$w7When") {
+            $w7Failed.Add("phase 1 does not list its two log reads as the bounded read: $($w7Whens -join ' | ')")
+        }
+        foreach ($when in @($null, 'once', ($w7When + ' '), $w7When.Replace('at most 6 reads', 'at most 7 reads'))) {
+            $other = New-VLiteS8LocalCommand 'image' 'image-build' 'az' @('acr', 'task', 'logs', '--registry', $plan.image.registryName, '--subscription', $script:VLiteS8Subscription) 'binary-hash-logs'
+            if ($null -ne $when) { $other.when = $when }
+            $refusal = ''
+            try { Assert-VLiteS8CommandScope $plan @($other) } catch { $refusal = $_.Exception.Message }
+            if (-not $refusal.StartsWith('the command list reads a run''s log other than until it is complete: ', [StringComparison]::Ordinal)) {
+                $w7Failed.Add("the scope with the log read's when '$when': refusal '$refusal'")
+            }
+        }
+        Assert ($w7Failed.Count -eq 0) "W7: batch 72c's log reads: $($w7Failed -join ' || ')"
+        # The log is read raw: whitespace around the marker at the log's very start or very end refuses.
+        foreach ($log in @((' ' + $w7Marker + $w7Complete), ("Run ID: cb2 was successful after 6s`r`n" + $w7Marker + ' '))) {
             $script:W7Log = $log
             Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } 'binary hash marker'
         }
+        $script:W7Log = $w7Marker + $w7Complete
         foreach ($verb in @(@('acr', 'run'), @('acr', 'task', 'logs'))) {
             $command = New-VLiteS8LocalCommand 'image' 'image-build' 'az' (@($verb) + @('--registry', $plan.image.registryName, '--subscription', $script:VLiteS8Subscription)) 'binary-hash'
+            if (@($verb).Count -eq 3) { $command.when = $w7When }
             Assert-VLiteS8CommandScope $plan @($command)
             # A phase-2 plan names its run's Log Analytics workspace (h-wiring HW1), which the scope check queries.
             $plan.logWorkspaceCustomerId = '3c9f2a7e-5b1d-4e8a-9f06-2d7b4c1e8a53'
@@ -212,12 +306,7 @@ function Test-W7BuildKitTask {
     Assert ($stageText -cmatch '(?m)^ARG VLITE_IMAGE_TESTS=' -and $stageText -cmatch '(?m)^ARG VLITE_IMAGE_BINS=' -and
         $stageText.Contains('elif [ "$VLITE_IMAGE_TESTS" != "0" ]') -and $stageText.Contains('shipped) shipped="')) 'W7: the Dockerfile''s build stage no longer takes VLITE_IMAGE_TESTS=0 and VLITE_IMAGE_BINS=shipped; revisit decision 20(b)''s build arguments'
     # The phase-1 plan itself carries them, so the task it generates is the committed one.
-    $imageInputs = @{ schema = 's8-image-inputs'; version = 1; createdAt = [DateTimeOffset]::UtcNow.ToString('o'); runId = $golden.runId
-        candidateSha = $golden.candidateSha; harnessSha = $golden.candidateSha
-        infrastructure = @{ subscriptionId = $script:VLiteS8Subscription; resourceGroup = $script:VLiteS8Group; managedGroupId = $script:VLiteS8ManagedGroupId
-            environmentId = $script:VLiteS8EnvironmentId
-            originals = @(foreach ($original in $script:VLiteS8Originals) { @{ id = $original.id; type = $original.type; name = $original.name; tags = @{} } }) } }
-    $phase1 = New-VLiteS8ImagePlan $imageInputs
+    $phase1 = New-W7ImagePlan
     Assert ([string]::Equals((@($phase1.image.buildArgs) -join ' '), 'VLITE_IMAGE_TESTS=0 VLITE_IMAGE_BINS=shipped', [StringComparison]::Ordinal)) "W7: the phase-1 plan does not carry decision 20(b)'s release arguments: $(@($phase1.image.buildArgs) -join ' ')"
     $plan = Copy-Doc $goldenPlan
     $plan.phase = 'image'
@@ -276,7 +365,23 @@ if ($W7Mutants) {
         @('M26', 'qualify-disposable-writer.ps1', '$buildArgs = $Receipt.buildArgs[$i] -is [string] -and [string]::Equals($Receipt.buildArgs[$i], $script:VLiteS8ImageBuildArgs[$i], [StringComparison]::Ordinal)', '$buildArgs = $true'),
         @('M27', 'qualify-disposable-writer.ps1', ' -and $Receipt.buildArgs.Count -eq $script:VLiteS8ImageBuildArgs.Count', ''),
         @('M28', 's8-image.ps1', 'buildArgs = @($Plan.image.buildArgs);', 'buildArgs = @();'),
-        @('M29', 's8-image.ps1', "; buildArgs = @(`$script:VLiteS8ImageBuildArgs) }", ' }')
+        @('M29', 's8-image.ps1', "; buildArgs = @(`$script:VLiteS8ImageBuildArgs) }", ' }'),
+        # Ruling 2 (2026-12-07): the log read loses its retry, its completion check or its bound (the three the coordinator
+        # named), its wait, either anchor, its run ID or its case; a failed run's log is read; a log that never completes
+        # is parsed; the plan lists a log read without its bound, or the scope admits one.
+        @('M31', 's8-image.ps1', '$script:VLiteS8TaskLogReads = 6', '$script:VLiteS8TaskLogReads = 1'),
+        @('M32', 's8-image.ps1', 'if (Test-VLiteS8TaskLogComplete $log $RunId) { return $log }', 'if ($log.Length -gt 0) { return $log }'),
+        @('M33', 's8-image.ps1', '$read -le [int]$script:VLiteS8TaskLogReads; $read++', '$true; $read++'),
+        @('M34', 's8-image.ps1', 'if ($read -gt 1) { & $script:VLiteS8TaskLogSleep', 'if ($false) { & $script:VLiteS8TaskLogSleep'),
+        @('M35', 's8-image.ps1', "'\ARun ID: '", "'Run ID: '"),
+        @('M36', 's8-image.ps1', "[0-9]+s\z'", "[0-9]+s'"),
+        @('M37', 's8-image.ps1', '[regex]::Escape($RunId)', "'[A-Za-z0-9]+'"),
+        @('M38', 's8-image.ps1', 'if ($line -cmatch $complete)', 'if ($line -match $complete)'),
+        @('M39', 's8-image.ps1', "if (-not [string]::Equals(`$hashRun.status, 'Succeeded', [StringComparison]::Ordinal)) {", 'if ($false) {'),
+        @('M40', 's8-image.ps1', 'throw $script:VLiteS8TaskLogIncomplete', 'return $log'),
+        @('M41', 's8-plan-commands.ps1', '$hashLogs.when = $script:VLiteS8TaskLogWhen', '$null = $hashLogs'),
+        @('M42', 's8-plan-commands.ps1', '$helpLogs.when = $script:VLiteS8TaskLogWhen', '$null = $helpLogs'),
+        @('M43', 's8-plan-commands.ps1', '-not ($command.when -is [string] -and [string]::Equals($command.when, $script:VLiteS8TaskLogWhen, [StringComparison]::Ordinal))', '$false')
     )
     $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-w7-mutants-' + [guid]::NewGuid().ToString('N'))
     try {
@@ -3977,7 +4082,7 @@ try {
         }
         if ($line -clike 'az acr task logs *') {
             if ((Get-VLiteS8ArgumentValue $Arguments '--run-id') -ceq 'cb3') { return @{ ExitCode = 0; Stdout = $script:E2HelpLog; Stderr = '' } }
-            return @{ ExitCode = 0; Stdout = ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32)); Stderr = '' }
+            return @{ ExitCode = 0; Stdout = ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + "`r`n`r`nRun ID: cb2 was successful after 6s`r`n"); Stderr = '' }
         }
         throw "unexpected command: $line"
     }
@@ -4418,14 +4523,16 @@ try {
     Assert ($e2FailPost.status -ceq 'S8_POSTFLIGHT_CLEAN' -and (ConvertTo-VLiteS8Canonical $e2FailPost.postflight) -ceq '{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}' -and
         -not $e2FailArm.Items.ContainsKey($registryId) -and @($e2FailArm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq $e2FailWrites) "A failed phase 1 did not clean up to 7/0/1/0: $($e2FailPost.reasons -join '; ')"
     Assert ((@($e2FailArm.Requests | Where-Object { $_.method -ceq 'DELETE' } | ForEach-Object { $_.path.Substring(0, $_.path.IndexOf('?')) }) -join ',') -ceq $registryId) 'Phase-1 cleanup deleted anything but its ACR by exact ID'
+    # Each log below is complete (batch 72c), so its marker is what decides; the space-suffixed marker ends its log.
+    $e2Done = "`r`nRun ID: cb2 was successful after 6s"
     foreach ($case in @(
         @('failed hash status', 'az acr run *binary-hash.yaml /dev/null', '{"runId":"cb2","status":"Failed"}', 0, 'binary hash run status'),
-        @('no marker', 'az acr task logs *', 'no hash', 0, 'binary hash marker'),
-        @('two markers', 'az acr task logs *', (('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + "`n") * 2), 0, 'binary hash marker'),
-        @('prefixed marker', 'az acr task logs *', ('prefix VLITE_S8_BINARY_SHA256=' + ('b7' * 32)), 0, 'binary hash marker'),
-        @('space-prefixed marker', 'az acr task logs *', (' VLITE_S8_BINARY_SHA256=' + ('b7' * 32)), 0, 'binary hash marker'),
-        @('space-suffixed marker', 'az acr task logs *', ('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + ' '), 0, 'binary hash marker'),
-        @('uppercase marker', 'az acr task logs *', ('VLITE_S8_BINARY_SHA256=' + ('B7' * 32)), 0, 'binary hash marker'),
+        @('no marker', 'az acr task logs *', ('no hash' + $e2Done), 0, 'binary hash marker'),
+        @('two markers', 'az acr task logs *', ((('VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + "`n") * 2) + $e2Done), 0, 'binary hash marker'),
+        @('prefixed marker', 'az acr task logs *', ('prefix VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + $e2Done), 0, 'binary hash marker'),
+        @('space-prefixed marker', 'az acr task logs *', (' VLITE_S8_BINARY_SHA256=' + ('b7' * 32) + $e2Done), 0, 'binary hash marker'),
+        @('space-suffixed marker', 'az acr task logs *', ($e2Done.Substring(2) + "`r`nVLITE_S8_BINARY_SHA256=" + ('b7' * 32) + ' '), 0, 'binary hash marker'),
+        @('uppercase marker', 'az acr task logs *', ('VLITE_S8_BINARY_SHA256=' + ('B7' * 32) + $e2Done), 0, 'binary hash marker'),
         @('bad run ID', 'az acr run *binary-hash.yaml /dev/null', '{"runId":"cb-2","status":"Succeeded"}', 0, 'binary hash run ID'),
         @('same run ID', 'az acr run *binary-hash.yaml /dev/null', '{"runId":"ca7","status":"Succeeded"}', 0, 'binary hash run ID'),
         @('hash command failure', 'az acr run *binary-hash.yaml /dev/null', '', 3, 'az acr run failed'),
@@ -4443,8 +4550,9 @@ try {
     }
     # Rehearsal ruling 9: the help runs after the receipt, so a help refusal keeps the receipt for the phase-1
     # postflight, writes no help file and leaves no directory; only the help's commands follow the build's cleanup.
+    # Batch 72c: a help run that did not succeed refuses before its log is read.
     foreach ($case in @(
-        @('a failed help run', @{ 'az acr run *image-help.yaml /dev/null' = @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Failed"}'; Stderr = '' } }, 's8_image_help_refused: help run status', 2),
+        @('a failed help run', @{ 'az acr run *image-help.yaml /dev/null' = @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Failed"}'; Stderr = '' } }, 's8_image_help_refused: help run status', 1),
         @('a help log without the help', @{ 'az acr task logs * --run-id cb3 *' = @{ ExitCode = 0; Stdout = 'Run ID: cb3 was successful after 10s'; Stderr = '' } }, 's8_image_help_refused: help markers', 2),
         @('a help run reusing the hash''s ID', @{ 'az acr run *image-help.yaml /dev/null' = @{ ExitCode = 0; Stdout = '{"runId":"cb2","status":"Succeeded"}'; Stderr = '' } },
             's8_image_help_refused: help run ID malformed or equals another phase-1 run', 1)
@@ -5735,6 +5843,8 @@ try {
     foreach ($verb in @(@('acr', 'run'), @('acr', 'task', 'logs'))) {
         $argsForHash = @($verb) + @('--registry', $e2Acr, '--subscription', $subscription)
         $command = New-VLiteS8LocalCommand 'image' 'image-build' 'az' $argsForHash 'binary-hash'
+        # Batch 72c: a log read is admitted only as the bounded read until complete (the W7 lane's cases).
+        if (@($verb).Count -eq 3) { $command.when = $script:VLiteS8TaskLogWhen }
         Assert-VLiteS8CommandScope $phase1Plan @($command)
         Refuses { Assert-VLiteS8CommandScope $e3Two.plan @($command) } 'runs az beyond'
         foreach ($badArgs in @(

@@ -4,7 +4,7 @@ s8-image-help.ps1 (rehearsal ruling 9), offline: the help task, the raw log's re
 and phase 1's printed help commands with their scope. Phase 1's end-to-end wiring (the help file written create-only
 after the receipt) runs in qualify-disposable-writer.test.ps1, over the fake ARM.
 -ModuleOverride loads another copy of the module over the real one (the mutants and -RedFirst); -Mutants runs the
-in-file mutants HM01-HM23 and the comment-only control HM00, each in its own process.
+in-file mutants HM01-HM24 and the comment-only control HM00, each in its own process.
 #>
 param(
     [switch]$Mutants,
@@ -15,6 +15,9 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 if ($ModuleOverride) { . $ModuleOverride }
+# Batch 72c: a run's log is read again 10 seconds later until it is complete; offline each wait is recorded, never slept.
+$script:TaskLogSleeps = [Collections.Generic.List[object]]::new()
+$script:VLiteS8TaskLogSleep = { param($Seconds) $script:TaskLogSleeps.Add($Seconds) }
 $script:Checks = 0
 $script:Scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8ih-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $null = [IO.Directory]::CreateDirectory($script:Scratch)
@@ -56,7 +59,8 @@ $helpLines = @("usage: vlite-server <database-path> [--serve-mode writer|gateway
     'vlite-server --help (only as the sole argument): print this text and exit without reading the environment or opening, creating or locking anything',
     ('server flags: ' + ($script:VLiteS8Flags -join ' ')))
 $expectedHelp = ($helpLines -join "`n") + "`n"
-function New-Log([string[]]$Help = $helpLines, [string]$NewLine = "`n", [string]$Begin = 'VLITE_S8_HELP_BEGIN', [string]$End = 'VLITE_S8_HELP_END') {
+function New-Log([string[]]$Help = $helpLines, [string]$NewLine = "`n", [string]$Begin = 'VLITE_S8_HELP_BEGIN', [string]$End = 'VLITE_S8_HELP_END',
+    [string[]]$Completion = @('Run ID: cb3 was successful after 10s')) {
     $lines = @('2026/12/05 10:00:00 Alias support enabled for version >= 1.1.0, please see https://aka.ms/acr/tasks/task-aliases for more information.',
         "2026/12/05 10:00:01 Logging in to registry: $registry.azurecr.io",
         "2026/12/05 10:00:02 Executing step ID: acb_step_0. Timeout(sec): 600, Working directory: '', Network: 'acb_default_network'",
@@ -65,14 +69,16 @@ function New-Log([string[]]$Help = $helpLines, [string]$NewLine = "`n", [string]
         "Status: Downloaded newer image for $registry.azurecr.io/vlite-s8@$digest",
         $Begin) + $Help + @($End,
         '2026/12/05 10:00:10 Successfully executed container: acb_step_0',
-        '2026/12/05 10:00:10 Step ID: acb_step_0 marked as successful (elapsed time in seconds: 8.000000)',
-        'Run ID: cb3 was successful after 10s')
+        '2026/12/05 10:00:10 Step ID: acb_step_0 marked as successful (elapsed time in seconds: 8.000000)') + $Completion
     return (($lines -join $NewLine) + $NewLine)
 }
 
 $script:Calls = [Collections.Generic.List[object]]::new()
 $script:Change = @{}
 $script:HelpLog = New-Log
+# Batch 72c: -Logs gives one log per read, in order, the last repeated; a read past twice the bound throws.
+$script:HelpLogs = $null
+$script:HelpLogReads = 0
 $runner = {
     param([string]$File, [string[]]$Arguments, [string]$WorkingDirectory, [string[]]$Unset)
     $line = "$File $($Arguments -join ' ')"
@@ -90,14 +96,22 @@ $runner = {
         }
     }
     if ($line -clike 'az acr run *') { return @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Succeeded"}'; Stderr = 'WARNING: Queued a run with ID: cb3' } }
-    if ($line -clike 'az acr task logs *') { return @{ ExitCode = 0; Stdout = $script:HelpLog; Stderr = '' } }
+    if ($line -clike 'az acr task logs *') {
+        $script:HelpLogReads++
+        if ($script:HelpLogReads -gt 12) { throw 'the help log was read past twice its bound' }
+        $log = if ($null -ne $script:HelpLogs) { $script:HelpLogs[[Math]::Min($script:HelpLogReads, $script:HelpLogs.Count) - 1] } else { $script:HelpLog }
+        return @{ ExitCode = 0; Stdout = $log; Stderr = '' }
+    }
     throw "unexpected command: $line"
 }
 $buildRoot = Join-Path $script:Scratch 'build'
 $null = [IO.Directory]::CreateDirectory($buildRoot)
-function Invoke-Help([hashtable]$Change = @{}, [hashtable]$Parameters = @{}) {
+function Invoke-Help([hashtable]$Change = @{}, [hashtable]$Parameters = @{}, [object[]]$Logs = $null) {
     $script:Change = $Change
     $script:Calls.Clear()
+    $script:HelpLogs = $Logs
+    $script:HelpLogReads = 0
+    $script:TaskLogSleeps.Clear()
     $arguments = @{ Plan = $plan; Digest = $digest; OtherRunIds = @('ca7', 'cb2'); Repository = $script:VLiteS8Repo; BuildRoot = $buildRoot; Runner = $runner }
     foreach ($key in @($Parameters.Keys)) { $arguments[$key] = $Parameters[$key] }
     Invoke-VLiteS8ImageHelp @arguments
@@ -179,8 +193,33 @@ try {
     Same $result.sha256 (Hash $expectedBytes) 'The help SHA-256'
     $again = Succeeds { Invoke-Help } 'a second help capture'
     Assert (-not [string]::Equals($script:Calls[0].task.path, $taskPath, [StringComparison]::Ordinal) -and (SameBytes $again.bytes $expectedBytes)) 'A second capture reused the directory'
-    # The log is read raw: whitespace around a marker at the log's very start or end refuses.
-    foreach ($log in @((' VLITE_S8_HELP_BEGIN' + "`n" + ($helpLines -join "`n") + "`nVLITE_S8_HELP_END"), ("VLITE_S8_HELP_BEGIN`n" + ($helpLines -join "`n") + "`nVLITE_S8_HELP_END "))) {
+    # Batch 72c, the coordinator's ruling 2 (ACR trial cc5: the first az acr task logs printed nothing, exit 0): the help's
+    # log is read again, 10 seconds later and at most 6 times, until it holds the run's whole completion line, and only
+    # that complete log is parsed. Every case is recorded before the one assertion, so a run against the pre-change module
+    # lists each one it fails.
+    $logRead = "az acr task logs --registry $registry --run-id cb3 --subscription $sub"
+    $notRead = [Collections.Generic.List[string]]::new()
+    foreach ($case in @(
+            @('an empty first read, then the complete log', @('', (New-Log)), '', 2),
+            @('a help without the completion line, then the complete log', @((New-Log -Help @('stale help') -Completion @()), (New-Log)), '', 2),
+            @('a help that never completes', @(, (New-Log -Completion @())), 'az acr task logs did not return the run''s complete log in 6 reads, 10 seconds apart; the run refuses', 6))) {
+        $outcome = $null
+        $refusal = Get-Failure { $script:Outcome = Invoke-Help -Logs $case[1] }
+        if ($refusal -ceq '') { $outcome = $script:Outcome }
+        $sleeps = @($script:TaskLogSleeps) -join ','
+        $wanted = @(for ($i = 1; $i -lt $case[3]; $i++) { '10' }) -join ','
+        $reads = @($script:Calls | Select-Object -Skip 1 | Where-Object { [string]::Equals($_.line, $logRead, [StringComparison]::Ordinal) }).Count
+        if (-not [string]::Equals($refusal, $case[2], [StringComparison]::Ordinal) -or $script:HelpLogReads -ne $case[3] -or $reads -ne $case[3] -or
+            $script:Calls.Count -ne $case[3] + 1 -or -not [string]::Equals($sleeps, $wanted, [StringComparison]::Ordinal) -or (Get-Left).Count -gt 0 -or
+            ($case[2] -ceq '' -and -not ($null -ne $outcome -and (SameBytes $outcome.bytes $expectedBytes)))) {
+            $notRead.Add("$($case[0]): $($script:HelpLogReads) reads, sleeps [$sleeps], refusal '$refusal'")
+        }
+        Clear-Left
+    }
+    Assert ($notRead.Count -eq 0) "The help's log is not read until it is complete: $($notRead -join ' || ')"
+    # The log is read raw: whitespace around a marker at the log's very start or very end refuses.
+    foreach ($log in @((' VLITE_S8_HELP_BEGIN' + "`n" + ($helpLines -join "`n") + "`nVLITE_S8_HELP_END`nRun ID: cb3 was successful after 10s"),
+            ("Run ID: cb3 was successful after 10s`nVLITE_S8_HELP_BEGIN`n" + ($helpLines -join "`n") + "`nVLITE_S8_HELP_END "))) {
         $script:HelpLog = $log
         Refuses { Invoke-Help } $markers 'A whitespace-wrapped marker at the edge of the raw log'
     }
@@ -196,7 +235,8 @@ try {
         Refuses { Invoke-Help @{} $case[1] } $case[2] "The help capture with $($case[0])"
         Assert ($script:Calls.Count -eq 0 -and (Get-Left).Count -eq 0) "The help capture with $($case[0]) ran a command or made a directory"
     }
-    # Refusals after the task is written: each removes the directory; the logs are read before the status decides.
+    # Refusals after the task is written: each removes the directory. Batch 72c: a run that did not succeed refuses before
+    # its log is read.
     $idRefusal = 's8_image_help_refused: help run ID malformed or equals another phase-1 run'
     foreach ($case in @(
         @('a failed run command', @{ 'az acr run *' = @{ ExitCode = 3; Stdout = ''; Stderr = "line one`nERROR: fixture failure" } }, 'az acr run failed (exit 3); the run refuses: line one | ERROR: fixture failure', 1),
@@ -209,8 +249,8 @@ try {
         @('the build''s run ID', @{ 'az acr run *' = @{ ExitCode = 0; Stdout = '{"runId":"ca7","status":"Succeeded"}'; Stderr = '' } }, $idRefusal, 1),
         @('the hash''s run ID', @{ 'az acr run *' = @{ ExitCode = 0; Stdout = '{"runId":"cb2","status":"Succeeded"}'; Stderr = '' } }, $idRefusal, 1),
         @('a failed logs command', @{ 'az acr task logs *' = @{ ExitCode = 3; Stdout = ''; Stderr = 'ERROR: run not found' } }, 'az acr task logs failed (exit 3); the run refuses: ERROR: run not found', 2),
-        @('a failed run', @{ 'az acr run *' = @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Failed"}'; Stderr = '' } }, 's8_image_help_refused: help run status', 2),
-        @('a run without a status', @{ 'az acr run *' = @{ ExitCode = 0; Stdout = '{"runId":"cb3"}'; Stderr = '' } }, 's8_image_help_refused: help run status', 2),
+        @('a failed run', @{ 'az acr run *' = @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Failed"}'; Stderr = '' } }, 's8_image_help_refused: help run status', 1),
+        @('a run without a status', @{ 'az acr run *' = @{ ExitCode = 0; Stdout = '{"runId":"cb3"}'; Stderr = '' } }, 's8_image_help_refused: help run status', 1),
         @('a log without the help', @{ 'az acr task logs *' = @{ ExitCode = 0; Stdout = 'Run ID: cb3 was successful after 10s'; Stderr = '' } }, $markers, 2))) {
         Refuses { Invoke-Help $case[1] } $case[2] "The help capture with $($case[0])"
         Assert ($script:Calls.Count -eq $case[3] -and (Get-Left).Count -eq 0) "The help capture with $($case[0]) ran $($script:Calls.Count) commands or left its directory"
@@ -299,11 +339,13 @@ try {
             @('HM16', 'keep the task directory', 'try { $null = & $Remove $directory } catch', 'try { $null = $Remove } catch'),
             @('HM17', 'allow the task directory in the checkout', 'if (Test-VLiteS8PathWithin $directory $Repository) {', 'if ($false) {'),
             @('HM18', 'accept another phase''s plan', '-not [string]::Equals([string]$Plan.phase, ''image'', [StringComparison]::Ordinal)', '$false'),
-            @('HM19', 'trim the raw log', '$captured.log = $output.Stdout', '$captured.log = ([string]$output.Stdout).Trim()'),
+            @('HM19', 'trim the raw log', 'Read-VLiteS8ImageHelp ([string]$run.status) $log', 'Read-VLiteS8ImageHelp ([string]$run.status) $log.Trim()'),
             @('HM20', 'run another argument than --help', "' --help; printf", "' --version; printf"),
             @('HM21', 'drop the earlier refusal from a cleanup refusal', 'if ($refusal) { $problem = "$refusal; $problem" }', 'if ($false) { $problem = "$refusal; $problem" }'),
-            @('HM22', 'ignore the run''s own status', 'Read-VLiteS8ImageHelp ([string]$run.status)', 'Read-VLiteS8ImageHelp ''Succeeded'''),
-            @('HM23', 'write the task as UTF-16', '[Text.UTF8Encoding]::new($false).GetBytes($task)', '[Text.Encoding]::Unicode.GetBytes($task)'))
+            @('HM22', 'read the log of a run that did not succeed', "if (-not [string]::Equals([string]`$run.status, 'Succeeded', [StringComparison]::Ordinal)) {", 'if ($false) {'),
+            @('HM23', 'write the task as UTF-16', '[Text.UTF8Encoding]::new($false).GetBytes($task)', '[Text.Encoding]::Unicode.GetBytes($task)'),
+            @('HM24', 'read the log once, complete or not', '$log = Read-VLiteS8CompleteTaskLog $Runner $Plan $run.runId $Repository',
+                '$log = [string](& $Runner ''az'' (Get-VLiteS8ImageHashLogArguments $Plan $run.runId) $Repository @()).Stdout'))
         $MutantIds = @($MutantIds | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
         $known = [string[]]@(@('HM00') + @($changes | ForEach-Object { $_[0] }))
         foreach ($id in $MutantIds) { if ([Array]::IndexOf($known, $id) -lt 0) { throw "Unknown mutant ID: $id" } }
