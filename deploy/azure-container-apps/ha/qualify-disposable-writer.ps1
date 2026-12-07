@@ -43,10 +43,13 @@ ruling's phase-1 manifest:
   requires the environment's diagnostic setting to name the original workspace, whose ARM
   properties.customerId must be this GUID, and reads step output from it.
 - (h-wiring D4, decision 35(g), version 7) producerPolicyApproval is optional: exactly {path, sha256,
-  commit}, the producer policy document at its pinned repository path, read from git at commit (a
-  landed HA commit, an ancestor of candidateSha) and bound by its SHA-256. Invoke-VLiteS8PhaseTwo
-  refuses before any Azure call without it, unless -AllowNoProducerPolicy (a rehearsal before the
-  document lands), which stops at the checkpoint instead; -Mode Run always refuses without it.
+  commit}, the producer policy document at W1a's one path (s8-producer-policy.ps1), read from git at
+  commit (a landed HA commit, an ancestor of candidateSha) and bound by its SHA-256. B-POLICY (batch 73):
+  right after that hash, the document must be the running producer's policy, regenerated from this
+  checkout (Assert-VLiteS8ProducerPolicy), so every mode refuses a stale approval before anything else
+  runs. Invoke-VLiteS8PhaseTwo refuses before any Azure call without it, unless -AllowNoProducerPolicy
+  (a rehearsal before the document lands), which stops at the checkpoint instead; -Mode Run always
+  refuses without it.
 - (e, i) The seven originals, the baseline ME_ group and the reused qual environment
   are constants below, and the manifest must repeat them exactly. The plan derives
   every run resource and grant from runId, and the run actor's grant also from runActor; a
@@ -257,8 +260,6 @@ $script:VLiteS8ImageBuildArgs = @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipp
 $script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'runActor', 'candidateSha', 'harnessSha', 'image', 'collector',
     'protocolVersion', 'flags', 'slices', 'configurations', 'identity', 'infrastructure', 'bodies', 'documents', 'tools',
     'limits', 'retention', 'approvals', 'logWorkspaceCustomerId')
-# h-wiring D4 (decision 35(g)): the producer policy document, which the owner lands on HA; its landing is the approval.
-$script:VLiteS8ProducerPolicyPath = 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy.json'
 $script:VLiteS8NoPolicyStart = 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead'
 $script:VLiteS8RequiredArtifacts = @{
     S1 = @('property', 'interleavings')
@@ -1159,7 +1160,10 @@ function Test-VLiteS8Inputs {
             try { Check-Ancestor $Inputs.producerPolicyApproval.commit } catch {
                 throw 'producerPolicyApproval.commit must be a landed HA commit, an ancestor of candidateSha'
             }
-            $null = Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval
+            # B-POLICY (batch 73): right after its hash, the approved document must be the running producer's policy,
+            # regenerated from this clean checkout, so ValidateInputs, Plan, Run and phase 2 all refuse a stale approval
+            # before anything else runs; the refusal names what differs, the producer's scripts first.
+            Assert-VLiteS8ProducerPolicy (Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval)
         }
         # Decisions 20(b) and (d): the phase-1 receipt digest of the production build. Foundation ruling (ii): phase 1's
         # own manifest, bound by the receipt's phase1PlanSha256.
@@ -3493,6 +3497,9 @@ function Format-VLiteS8Result($Result) {
 # -Campaign).
 . (Join-Path $PSScriptRoot 's8-campaign.ps1')
 . (Join-Path $PSScriptRoot 's8-campaign-seams.ps1')
+# B-POLICY (batch 73): the producer policy (s8-producer-policy.ps1): its one path, W1a's in the product's tree, and the
+# run-time check that an approved document is the running producer's policy (Assert-VLiteS8ProducerPolicy).
+. (Join-Path $PSScriptRoot 's8-producer-policy.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
     $script:VLiteS8Live = $true

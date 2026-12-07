@@ -2352,28 +2352,35 @@ try {
     foreach ($flag in $script:VLiteS8Flags) {
         Assert ($serverFlags.Groups[1].Value.Contains('"' + $flag + '"')) "vlite-server.rs's SERVER_FLAGS lacks the frozen flag $flag"
     }
-    # h-wiring D4: an approval binds the producer policy document's exact bytes at its landed commit. The owner lands
-    # the document later, so the suite points the pinned path at a committed fixture for the positive cases.
-    Assert ($script:VLiteS8ProducerPolicyPath -ceq 'docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy.json') 'the producer policy path is not the ruling''s'
-    $policyPinned = $script:VLiteS8ProducerPolicyPath
-    $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
-    try {
-        $policyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
-        $copy = Copy-Doc $manifest
-        $copy.producerPolicyApproval = Copy-Doc $policyApproval
-        $result = Test-VLiteS8Inputs $copy $scratch $local
-        Assert ($result.Valid) "A landed producer policy approval was refused: $($result.Reasons -join '; ')"
-        $policyBytes = Read-VLiteS8ProducerPolicy $policyApproval
-        Assert ($policyBytes -is [byte[]] -and (Get-VLiteS8Sha256 $policyBytes) -ceq $policyApproval.sha256 -and
-            [Linq.Enumerable]::SequenceEqual($policyBytes, (Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($policyApproval.path)") -Bytes))) 'The approval is not the document''s bytes at its commit'
-        $copy.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes('another document'))
-        $result = Test-VLiteS8Inputs $copy $scratch $local
-        Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "A changed policy pin was admitted: $($result.Reasons -join '; ')"
-        $copy.producerPolicyApproval = Copy-Doc $policyApproval
-        $copy.producerPolicyApproval.commit = $policyRootCommit
-        $result = Test-VLiteS8Inputs $copy $scratch $local
-        Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.path is not a document at producerPolicyApproval.commit') "The pin was read at another commit: $($result.Reasons -join '; ')"
-    } finally { $script:VLiteS8ProducerPolicyPath = $policyPinned }
+    # h-wiring D4 and B-POLICY (batch 73): an approval binds the producer policy document's exact bytes at its landed
+    # commit, at W1a's one path (s8-producer-policy.ps1), and right after that hash the document must be the running
+    # producer's policy (Assert-VLiteS8ProducerPolicy regenerates it from this checkout). So the positive cases approve W1a
+    # as this commit holds it, which holds while W1a is regenerated with every change to its closure.
+    Assert ($script:VLiteS8ProducerPolicyPath -ceq 'src/server/tenant_provisioning/d9_readers/s8-producer-policy.json') 'the producer policy path is not W1a''s (B-POLICY)'
+    $policyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+    $copy = Copy-Doc $manifest
+    $copy.producerPolicyApproval = Copy-Doc $policyApproval
+    $result = Test-VLiteS8Inputs $copy $scratch $local
+    Assert ($result.Valid) "A landed producer policy approval was refused: $($result.Reasons -join '; ')"
+    $policyBytes = Read-VLiteS8ProducerPolicy $policyApproval
+    Assert ($policyBytes -is [byte[]] -and (Get-VLiteS8Sha256 $policyBytes) -ceq $policyApproval.sha256 -and
+        [Linq.Enumerable]::SequenceEqual($policyBytes, (Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($policyApproval.path)") -Bytes))) 'The approval is not the document''s bytes at its commit'
+    $copy.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes('another document'))
+    $result = Test-VLiteS8Inputs $copy $scratch $local
+    Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "A changed policy pin was admitted: $($result.Reasons -join '; ')"
+    $copy.producerPolicyApproval = Copy-Doc $policyApproval
+    $copy.producerPolicyApproval.commit = $policyRootCommit
+    $result = Test-VLiteS8Inputs $copy $scratch $local
+    Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.path is not a document at producerPolicyApproval.commit') "The pin was read at another commit: $($result.Reasons -join '; ')"
+    # B-POLICY: a stale approval, W1a's previous version at the commit that landed it, refuses as the policy check's own;
+    # with another hash as well, its hash refuses first.
+    $policyPrevious = @((Invoke-VLiteS8Git @('log', '-2', '--format=%H', 'HEAD', '--', $script:VLiteS8ProducerPolicyPath)) -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })[1]
+    $copy.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $policyPrevious $script:VLiteS8ProducerPolicyPath); commit = $policyPrevious }
+    $result = Test-VLiteS8Inputs $copy $scratch $local
+    Assert (-not $result.Valid -and @($result.Reasons).Count -eq 1 -and $result.Reasons[0] -cmatch '\As8_producer_policy_refused: ') "B-POLICY: a stale policy approval ($policyPrevious) was not refused as stale: $($result.Reasons -join '; ')"
+    $copy.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes('another document'))
+    $result = Test-VLiteS8Inputs $copy $scratch $local
+    Assert (-not $result.Valid -and ($result.Reasons -join '; ') -ceq 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "B-POLICY: a stale approval with another hash was not refused on its hash first: $($result.Reasons -join '; ')"
     # cloud_backup.rs prefix rules, for both projected targets.
     foreach ($prefix in @('tenants/a', '/tenants/a/', 'tenants//a/', 'tenants/./a/', 'tenants/../', './', 'Tenants/a/', 'tenants/a b/',
         (('t' * 200) + '/'), 7)) {
@@ -6972,108 +6979,104 @@ try {
     # h-wiring D4: a live run with the approval also reaches the checkpoint; the producer policy document's bytes, as the
     # start check read them from git at the approval's commit, are retained create-only last. C3: then the platform and
     # the foundation packet, read through ReadRaw over what the checkpoint retained; it is CANDIDATE and retained, and
-    # phase 2 stops before any request step, whose campaign is B-POLICY's wiring (decision 41). The suite points the
-    # pinned path at a committed fixture, since the owner lands the document later.
-    $hwPinnedPolicy = $script:VLiteS8ProducerPolicyPath
-    $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
-    try {
-        $hwPolicyInputs = Copy-Doc $e3Manifest
-        $hwPolicyInputs.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
-        $hwPolicyBytes = Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($script:VLiteS8ProducerPolicyPath)") -Bytes
-        $hwGates = [Collections.Generic.List[string]]::new()
-        $hwGate = { param([string]$Step) $hwGates.Add($Step) }.GetNewClosure()
-        $hwStop = Invoke-HwStop 'a live run with the approval' { param($Arm, $World) } $script:VLiteS8AfterFoundation -Inputs $hwPolicyInputs -Live -Gate $hwGate
-        # Rehearsal ruling 12: with the approval, the foundation's gate is the last before the stop.
-        Assert (($hwGates -join ',') -ceq 'start,preflight,capacity,provision,apps,probe,w0,gw,evidence,seed,seed-start,binding,control,report,requestJobs,checkpoint,foundation') "The approved run ran its gates otherwise: $($hwGates -join ',')"
-        $hwPolicyRef = $hwStop.Result.checkpoint.policyApproval
-        $hwBlobs = $hwStop.World.State.Blobs
-        $hwPolicyBlob = $hwBlobs["$hwUrl$($hwPolicyRef.name)"]
-        Assert ($null -ne $hwPolicyBlob -and [Convert]::ToBase64String($hwPolicyBlob.Bytes) -ceq [Convert]::ToBase64String($hwPolicyBytes) -and
-            $hwPolicyRef.raw_sha256 -ceq $hwPolicyInputs.producerPolicyApproval.sha256 -and $hwPolicyRef.media_type -ceq 'application/json' -and
-            $hwPolicyRef.retention_revision -ceq $hwPolicyBlob.ETag -and
-            (@($hwStop.World.State.Evidence[53..54]) -join "`n") -ceq "PUT $hwUrl$($hwPolicyRef.name)`nGET $hwUrl$($hwPolicyRef.name)") 'D4: the approved run did not retain the policy document''s bytes last at the checkpoint, create-only'
-        $hwPolicyCommands = Get-VLiteS8PhaseTwoCommands $hwStop.Result.plan
-        $hwPolicyPlanned = @($hwPolicyCommands | Where-Object { $_.step -ceq 'checkpoint' })
-        Assert ($hwPolicyPlanned.Count -eq 23 -and $hwPolicyPlanned[21].object -ceq 'the producer policy document' -and
-            (ConvertTo-VLiteS8Canonical $hwStop.Result.plan.producerPolicyApproval) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyInputs.producerPolicyApproval)) 'D4: the approved run''s command list does not publish the policy document at the checkpoint'
-        # C3: the foundation is CANDIDATE under a binding whose image facts each have their source: the receipt's binary,
-        # the capacity file's platform, both plans' retained bytes, and the run actor's token's directory, which every
-        # identity's readback names.
-        $hwFoundation = $hwStop.Result.foundation
-        $hwBound = $hwFoundation.binding
-        Assert ($hwFoundation.result -ceq 'CANDIDATE' -and @($hwFoundation.codes).Count -eq 0) "C3: the approved run's foundation is $($hwFoundation.result): $(@($hwFoundation.codes) -join ', ')"
-        Assert ($hwBound.directory_id -ceq $script:VLiteS8FakeArmTenant -and $hwBound.principals.run.directory_id -ceq $script:VLiteS8FakeArmTenant -and
-            $hwBound.principals.run.object_id -ceq $runActor.objectId -and $hwStop.Result.runActor.directoryId -ceq $script:VLiteS8FakeArmTenant -and
-            $hwBound.binary_sha256 -ceq $hwBinary -and (ConvertTo-VLiteS8Canonical $hwBound.platform) -ceq '{"architecture":"x86_64","filesystem":"ext4","os":"linux"}' -and
-            (ConvertTo-VLiteS8Canonical $hwBound.phase1_plan) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.phase1Plan) -and
-            (ConvertTo-VLiteS8Canonical $hwBound.phase2_plan) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.phase2Plan) -and
-            $hwBound.phase1_plan.raw_sha256 -ceq $phase1Plan.planSha256 -and $hwBound.phase1_plan.byte_length -eq $hwPhaseOneBytes.Length -and
-            $hwBound.phase2_plan.raw_sha256 -ceq $hwStop.Result.plan.planSha256 -and $hwBound.image_digest -ceq $hwStop.Result.plan.image.digest -and
-            $hwBound.candidate_commit -ceq $sha -and $hwBound.harness_commit -ceq $sha -and
-            $hwBound.tool_sha256 -ceq $hwStop.Result.plan.tools.vliteServer.sha256) "C3: the foundation's binding is not the run's: $(ConvertTo-VLiteS8Canonical $hwBound)"
-        # The packet is retained create-only, and every artifact it names is in the evidence container with its exact bytes
-        # at its retention revision. The ledger and the policy document the checkpoint retained are the same objects:
-        # their creates answer 409 and the readback reuses them, never replaces them.
-        $hwPacketRef = $hwFoundation.packet
-        $hwPacketBlob = $hwBlobs["$hwUrl$($hwPacketRef.name)"]
-        Assert ($null -ne $hwPacketBlob -and (Get-VLiteS8Sha256 $hwPacketBlob.Bytes) -ceq $hwPacketRef.raw_sha256 -and $hwPacketRef.media_type -ceq 'application/json' -and
-            $hwPacketRef.retention_revision -ceq $hwPacketBlob.ETag -and
-            (ConvertTo-VLiteS8Canonical $hwFoundation.digest) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $hwPacketBlob.Bytes))) 'C3: the foundation packet is not retained create-only with its digest'
-        $hwPacket = ConvertFrom-VLiteS8C4Packet $hwPacketBlob.Bytes $hwBound
-        Assert ($hwPacket.result -ceq 'CANDIDATE' -and $hwPacket.schema -ceq 'vlite.s8-c4-foundation/1' -and
-            (ConvertTo-VLiteS8Canonical $hwPacket.ledger) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.ledger) -and
-            (ConvertTo-VLiteS8Canonical $hwPacket.producer_policy_approval) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyRef) -and
-            (ConvertTo-VLiteS8Canonical $hwPacket.seed_authorization) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.seedAuthorization)) 'C3: the packet does not name the checkpoint''s ledger, policy document and seed authorization'
-        $hwRefs = [Collections.Generic.List[object]]::new()
-        $hwWalk = { param($Value)
-            if ($Value -is [Collections.IDictionary]) {
-                if ((Get-VLiteS8SortedKeys $Value) -ceq 'byte_length,media_type,name,raw_sha256,retention_revision') { $hwRefs.Add($Value) }
-                foreach ($key in @($Value.Keys)) { & $hwWalk $Value[$key] }
-            } elseif ($Value -is [array]) { foreach ($item in $Value) { & $hwWalk $item } }
-        }
-        & $hwWalk $hwPacket
-        $hwUnretained = @($hwRefs | Where-Object { $hwBlob = $hwBlobs["$hwUrl$($_.name)"]
-            $null -eq $hwBlob -or (Get-VLiteS8Sha256 $hwBlob.Bytes) -cne $_.raw_sha256 -or $hwBlob.Bytes.Length -ne $_.byte_length -or
-                $hwBlob.ContentType -cne $_.media_type -or $hwBlob.ETag -cne $_.retention_revision })
-        Assert ($hwRefs.Count -ge 2 * @($hwPacket.scans).Count -and $hwUnretained.Count -eq 0) "C3: the packet names artifacts the evidence container does not hold as named: $(@($hwUnretained | Select-Object -First 3 | ForEach-Object { $_.name }) -join ', ')"
-        # Its ARM requests are the planned foundation commands' GETs in order, through ReadRaw, after the checkpoint's.
-        $hwFoundationPlanned = @($hwPolicyCommands | Where-Object { $_.step -ceq 'foundation' })
-        $hwFoundationFrom = [array]::LastIndexOf([string[]]@($hwStop.Stopped | ForEach-Object { $_.path }), (Get-VLiteS8C4Path 'resources' $script:VLiteS8Root))
-        $hwFoundationSent = @($hwStop.Stopped | Select-Object -Skip $hwFoundationFrom)
-        $hwSentLines = ConvertTo-E3Lines $hwFoundationSent
-        $hwPlannedLines = ConvertTo-E3Lines $hwFoundationPlanned
-        $hwFirstDiff = 0
-        while ($hwFirstDiff -lt [Math]::Min($hwSentLines.Count, $hwPlannedLines.Count) -and $hwSentLines[$hwFirstDiff] -ceq $hwPlannedLines[$hwFirstDiff]) { $hwFirstDiff++ }
-        Assert ($hwFoundationFrom -gt 0 -and @($hwFoundationSent | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
-            $hwStop.Stopped[$hwFoundationFrom - 1].path -ceq "$($identityId.drv)?api-version=2023-01-31" -and
-            ($hwSentLines -join "`n") -ceq ($hwPlannedLines -join "`n")) ("C3: the foundation's ARM reads are not its planned commands after the checkpoint's " +
-            "(they start at request $hwFoundationFrom, after $($hwStop.Stopped[$hwFoundationFrom - 1].method) $($hwStop.Stopped[$hwFoundationFrom - 1].path)); " +
-            "the first difference is line $hwFirstDiff of $($hwSentLines.Count) sent and $($hwPlannedLines.Count) planned: sent '$(@($hwSentLines)[$hwFirstDiff])', planned '$(@($hwPlannedLines)[$hwFirstDiff])'")
-        Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyCommands
-        $hwPolicyPlan = Invoke-VLiteS8Qualification Plan $hwPolicyInputs $scratch $local { throw 'Plan must not call Azure' }
-        Assert ($hwPolicyPlan.status -ceq 'S8_PLAN' -and (ConvertTo-VLiteS8Canonical @($hwPolicyPlan.commands)) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyCommands)) "Plan did not list the approved run's foundation: $($hwPolicyPlan.reasons -join '; ')"
-        # R2c: with the approval, the rehearsal's planned stop follows the foundation, whose collection C4's was: its own
-        # requests begin with the probes, and pass its scope. Batch 73's report step job adds six: its absence re-read, and
-        # its absence before each identity's, the registry's and the account's delete (Get-VLiteS8CleanupDependents).
-        $hwPolicyRehearsal = @($hwPolicyPlan.rehearsal)
-        Assert ($hwPolicyRehearsal.Count -eq 749 -and $hwPolicyRehearsal[0].step -ceq 'safety-probe' -and @($hwPolicyRehearsal | Where-Object { $_.step -ceq 'c4' }).Count -eq 0 -and
-            (ConvertTo-VLiteS8Canonical $hwPolicyRehearsal) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8RehearsalCommands $hwStop.Result.plan))) "R2c: with the approval, the rehearsal's own requests are not the probes, the export and cleanup ($($hwPolicyRehearsal.Count))"
-        Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyRehearsal -Rehearsal
-        # A packet that is not CANDIDATE stops phase 2 with its result and codes: here a job that no plan admitted appears
-        # in the group between the binding and the foundation. It is removed before cleanup. The hook runs inside the
-        # fake, so it carries the helpers it calls.
-        $hwStray = "$provider/Microsoft.App/jobs/vha-s8-$runId-stray"
-        $hwStrayName = "vha-s8-$runId-stray"
-        $hwCopyValue = ${function:Copy-VLiteS8FakeArmValue}
-        $hwAddItem = ${function:Add-VLiteS8FakeArmItem}
-        $hwStrayAdd = { param($A) $doc = & $hwCopyValue $A.Items[$jobId].doc; $doc.Remove('identity'); $doc.name = $hwStrayName
-            & $hwAddItem $A $hwStray 'Microsoft.App/jobs' $doc }.GetNewClosure()
-        $hwStop = Invoke-HwStop 'C3: an unadmitted job before the foundation' { param($Arm, $World)
-            $Arm.Hooks.Add(@{ method = 'DELETE'; path = "$e3BindingJob`?*"; times = 1; after = $true; action = $hwStrayAdd }) } `
-            ($script:VLiteS8FoundationNotCandidate -f 'REFUSED', 'c4_unadmitted_workload') -Inputs $hwPolicyInputs -Live -Restore { param($Arm, $World) Remove-VLiteS8FakeArmTree $Arm $hwStray }
-        Assert ($hwStop.Result.foundation.result -ceq 'REFUSED' -and
-            $null -ne $hwStop.World.State.Blobs["$hwUrl$($hwStop.Result.foundation.packet.name)"]) 'C3: a REFUSED foundation was not retained before phase 2 stopped'
-    } finally { $script:VLiteS8ProducerPolicyPath = $hwPinnedPolicy }
+    # phase 2 stops before any request step, whose campaign is B-POLICY's wiring (decision 41). The approval is W1a's at
+    # the suite's commit (B-POLICY).
+    $hwPolicyInputs = Copy-Doc $e3Manifest
+    $hwPolicyInputs.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+    $hwPolicyBytes = Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:$($script:VLiteS8ProducerPolicyPath)") -Bytes
+    $hwGates = [Collections.Generic.List[string]]::new()
+    $hwGate = { param([string]$Step) $hwGates.Add($Step) }.GetNewClosure()
+    $hwStop = Invoke-HwStop 'a live run with the approval' { param($Arm, $World) } $script:VLiteS8AfterFoundation -Inputs $hwPolicyInputs -Live -Gate $hwGate
+    # Rehearsal ruling 12: with the approval, the foundation's gate is the last before the stop.
+    Assert (($hwGates -join ',') -ceq 'start,preflight,capacity,provision,apps,probe,w0,gw,evidence,seed,seed-start,binding,control,report,requestJobs,checkpoint,foundation') "The approved run ran its gates otherwise: $($hwGates -join ',')"
+    $hwPolicyRef = $hwStop.Result.checkpoint.policyApproval
+    $hwBlobs = $hwStop.World.State.Blobs
+    $hwPolicyBlob = $hwBlobs["$hwUrl$($hwPolicyRef.name)"]
+    Assert ($null -ne $hwPolicyBlob -and [Convert]::ToBase64String($hwPolicyBlob.Bytes) -ceq [Convert]::ToBase64String($hwPolicyBytes) -and
+        $hwPolicyRef.raw_sha256 -ceq $hwPolicyInputs.producerPolicyApproval.sha256 -and $hwPolicyRef.media_type -ceq 'application/json' -and
+        $hwPolicyRef.retention_revision -ceq $hwPolicyBlob.ETag -and
+        (@($hwStop.World.State.Evidence[53..54]) -join "`n") -ceq "PUT $hwUrl$($hwPolicyRef.name)`nGET $hwUrl$($hwPolicyRef.name)") 'D4: the approved run did not retain the policy document''s bytes last at the checkpoint, create-only'
+    $hwPolicyCommands = Get-VLiteS8PhaseTwoCommands $hwStop.Result.plan
+    $hwPolicyPlanned = @($hwPolicyCommands | Where-Object { $_.step -ceq 'checkpoint' })
+    Assert ($hwPolicyPlanned.Count -eq 23 -and $hwPolicyPlanned[21].object -ceq 'the producer policy document' -and
+        (ConvertTo-VLiteS8Canonical $hwStop.Result.plan.producerPolicyApproval) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyInputs.producerPolicyApproval)) 'D4: the approved run''s command list does not publish the policy document at the checkpoint'
+    # C3: the foundation is CANDIDATE under a binding whose image facts each have their source: the receipt's binary,
+    # the capacity file's platform, both plans' retained bytes, and the run actor's token's directory, which every
+    # identity's readback names.
+    $hwFoundation = $hwStop.Result.foundation
+    $hwBound = $hwFoundation.binding
+    Assert ($hwFoundation.result -ceq 'CANDIDATE' -and @($hwFoundation.codes).Count -eq 0) "C3: the approved run's foundation is $($hwFoundation.result): $(@($hwFoundation.codes) -join ', ')"
+    Assert ($hwBound.directory_id -ceq $script:VLiteS8FakeArmTenant -and $hwBound.principals.run.directory_id -ceq $script:VLiteS8FakeArmTenant -and
+        $hwBound.principals.run.object_id -ceq $runActor.objectId -and $hwStop.Result.runActor.directoryId -ceq $script:VLiteS8FakeArmTenant -and
+        $hwBound.binary_sha256 -ceq $hwBinary -and (ConvertTo-VLiteS8Canonical $hwBound.platform) -ceq '{"architecture":"x86_64","filesystem":"ext4","os":"linux"}' -and
+        (ConvertTo-VLiteS8Canonical $hwBound.phase1_plan) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.phase1Plan) -and
+        (ConvertTo-VLiteS8Canonical $hwBound.phase2_plan) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.phase2Plan) -and
+        $hwBound.phase1_plan.raw_sha256 -ceq $phase1Plan.planSha256 -and $hwBound.phase1_plan.byte_length -eq $hwPhaseOneBytes.Length -and
+        $hwBound.phase2_plan.raw_sha256 -ceq $hwStop.Result.plan.planSha256 -and $hwBound.image_digest -ceq $hwStop.Result.plan.image.digest -and
+        $hwBound.candidate_commit -ceq $sha -and $hwBound.harness_commit -ceq $sha -and
+        $hwBound.tool_sha256 -ceq $hwStop.Result.plan.tools.vliteServer.sha256) "C3: the foundation's binding is not the run's: $(ConvertTo-VLiteS8Canonical $hwBound)"
+    # The packet is retained create-only, and every artifact it names is in the evidence container with its exact bytes
+    # at its retention revision. The ledger and the policy document the checkpoint retained are the same objects:
+    # their creates answer 409 and the readback reuses them, never replaces them.
+    $hwPacketRef = $hwFoundation.packet
+    $hwPacketBlob = $hwBlobs["$hwUrl$($hwPacketRef.name)"]
+    Assert ($null -ne $hwPacketBlob -and (Get-VLiteS8Sha256 $hwPacketBlob.Bytes) -ceq $hwPacketRef.raw_sha256 -and $hwPacketRef.media_type -ceq 'application/json' -and
+        $hwPacketRef.retention_revision -ceq $hwPacketBlob.ETag -and
+        (ConvertTo-VLiteS8Canonical $hwFoundation.digest) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $hwPacketBlob.Bytes))) 'C3: the foundation packet is not retained create-only with its digest'
+    $hwPacket = ConvertFrom-VLiteS8C4Packet $hwPacketBlob.Bytes $hwBound
+    Assert ($hwPacket.result -ceq 'CANDIDATE' -and $hwPacket.schema -ceq 'vlite.s8-c4-foundation/1' -and
+        (ConvertTo-VLiteS8Canonical $hwPacket.ledger) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.ledger) -and
+        (ConvertTo-VLiteS8Canonical $hwPacket.producer_policy_approval) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyRef) -and
+        (ConvertTo-VLiteS8Canonical $hwPacket.seed_authorization) -ceq (ConvertTo-VLiteS8Canonical $hwStop.Result.checkpoint.seedAuthorization)) 'C3: the packet does not name the checkpoint''s ledger, policy document and seed authorization'
+    $hwRefs = [Collections.Generic.List[object]]::new()
+    $hwWalk = { param($Value)
+        if ($Value -is [Collections.IDictionary]) {
+            if ((Get-VLiteS8SortedKeys $Value) -ceq 'byte_length,media_type,name,raw_sha256,retention_revision') { $hwRefs.Add($Value) }
+            foreach ($key in @($Value.Keys)) { & $hwWalk $Value[$key] }
+        } elseif ($Value -is [array]) { foreach ($item in $Value) { & $hwWalk $item } }
+    }
+    & $hwWalk $hwPacket
+    $hwUnretained = @($hwRefs | Where-Object { $hwBlob = $hwBlobs["$hwUrl$($_.name)"]
+        $null -eq $hwBlob -or (Get-VLiteS8Sha256 $hwBlob.Bytes) -cne $_.raw_sha256 -or $hwBlob.Bytes.Length -ne $_.byte_length -or
+            $hwBlob.ContentType -cne $_.media_type -or $hwBlob.ETag -cne $_.retention_revision })
+    Assert ($hwRefs.Count -ge 2 * @($hwPacket.scans).Count -and $hwUnretained.Count -eq 0) "C3: the packet names artifacts the evidence container does not hold as named: $(@($hwUnretained | Select-Object -First 3 | ForEach-Object { $_.name }) -join ', ')"
+    # Its ARM requests are the planned foundation commands' GETs in order, through ReadRaw, after the checkpoint's.
+    $hwFoundationPlanned = @($hwPolicyCommands | Where-Object { $_.step -ceq 'foundation' })
+    $hwFoundationFrom = [array]::LastIndexOf([string[]]@($hwStop.Stopped | ForEach-Object { $_.path }), (Get-VLiteS8C4Path 'resources' $script:VLiteS8Root))
+    $hwFoundationSent = @($hwStop.Stopped | Select-Object -Skip $hwFoundationFrom)
+    $hwSentLines = ConvertTo-E3Lines $hwFoundationSent
+    $hwPlannedLines = ConvertTo-E3Lines $hwFoundationPlanned
+    $hwFirstDiff = 0
+    while ($hwFirstDiff -lt [Math]::Min($hwSentLines.Count, $hwPlannedLines.Count) -and $hwSentLines[$hwFirstDiff] -ceq $hwPlannedLines[$hwFirstDiff]) { $hwFirstDiff++ }
+    Assert ($hwFoundationFrom -gt 0 -and @($hwFoundationSent | Where-Object { $_.method -cne 'GET' }).Count -eq 0 -and
+        $hwStop.Stopped[$hwFoundationFrom - 1].path -ceq "$($identityId.drv)?api-version=2023-01-31" -and
+        ($hwSentLines -join "`n") -ceq ($hwPlannedLines -join "`n")) ("C3: the foundation's ARM reads are not its planned commands after the checkpoint's " +
+        "(they start at request $hwFoundationFrom, after $($hwStop.Stopped[$hwFoundationFrom - 1].method) $($hwStop.Stopped[$hwFoundationFrom - 1].path)); " +
+        "the first difference is line $hwFirstDiff of $($hwSentLines.Count) sent and $($hwPlannedLines.Count) planned: sent '$(@($hwSentLines)[$hwFirstDiff])', planned '$(@($hwPlannedLines)[$hwFirstDiff])'")
+    Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyCommands
+    $hwPolicyPlan = Invoke-VLiteS8Qualification Plan $hwPolicyInputs $scratch $local { throw 'Plan must not call Azure' }
+    Assert ($hwPolicyPlan.status -ceq 'S8_PLAN' -and (ConvertTo-VLiteS8Canonical @($hwPolicyPlan.commands)) -ceq (ConvertTo-VLiteS8Canonical $hwPolicyCommands)) "Plan did not list the approved run's foundation: $($hwPolicyPlan.reasons -join '; ')"
+    # R2c: with the approval, the rehearsal's planned stop follows the foundation, whose collection C4's was: its own
+    # requests begin with the probes, and pass its scope. Batch 73's report step job adds six: its absence re-read, and
+    # its absence before each identity's, the registry's and the account's delete (Get-VLiteS8CleanupDependents).
+    $hwPolicyRehearsal = @($hwPolicyPlan.rehearsal)
+    Assert ($hwPolicyRehearsal.Count -eq 749 -and $hwPolicyRehearsal[0].step -ceq 'safety-probe' -and @($hwPolicyRehearsal | Where-Object { $_.step -ceq 'c4' }).Count -eq 0 -and
+        (ConvertTo-VLiteS8Canonical $hwPolicyRehearsal) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8RehearsalCommands $hwStop.Result.plan))) "R2c: with the approval, the rehearsal's own requests are not the probes, the export and cleanup ($($hwPolicyRehearsal.Count))"
+    Assert-VLiteS8CommandScope $hwStop.Result.plan $hwPolicyRehearsal -Rehearsal
+    # A packet that is not CANDIDATE stops phase 2 with its result and codes: here a job that no plan admitted appears
+    # in the group between the binding and the foundation. It is removed before cleanup. The hook runs inside the
+    # fake, so it carries the helpers it calls.
+    $hwStray = "$provider/Microsoft.App/jobs/vha-s8-$runId-stray"
+    $hwStrayName = "vha-s8-$runId-stray"
+    $hwCopyValue = ${function:Copy-VLiteS8FakeArmValue}
+    $hwAddItem = ${function:Add-VLiteS8FakeArmItem}
+    $hwStrayAdd = { param($A) $doc = & $hwCopyValue $A.Items[$jobId].doc; $doc.Remove('identity'); $doc.name = $hwStrayName
+        & $hwAddItem $A $hwStray 'Microsoft.App/jobs' $doc }.GetNewClosure()
+    $hwStop = Invoke-HwStop 'C3: an unadmitted job before the foundation' { param($Arm, $World)
+        $Arm.Hooks.Add(@{ method = 'DELETE'; path = "$e3BindingJob`?*"; times = 1; after = $true; action = $hwStrayAdd }) } `
+        ($script:VLiteS8FoundationNotCandidate -f 'REFUSED', 'c4_unadmitted_workload') -Inputs $hwPolicyInputs -Live -Restore { param($Arm, $World) Remove-VLiteS8FakeArmTree $Arm $hwStray }
+    Assert ($hwStop.Result.foundation.result -ceq 'REFUSED' -and
+        $null -ne $hwStop.World.State.Blobs["$hwUrl$($hwStop.Result.foundation.packet.name)"]) 'C3: a REFUSED foundation was not retained before phase 2 stopped'
     Assert ($script:VLiteS8NoPolicyCheckpoint -ceq 'no producer policy approval: the foundation is not produced') 'The checkpoint''s stop changed'
     # Foundation ruling (i): an overlay at the writer image root means /data is not the EmptyDir volume. Generation admits
     # it (section 8), so w0 gets a capacity file that says overlay, and every run then stops after the checkpoint, a
@@ -8477,36 +8480,32 @@ try {
     }
     # h-wiring D4: with the producer policy approval the live run, without the rehearsal switch, passes its start check
     # (here on to a short quota); if the document's bytes at that commit do not hash to the pin, it refuses before
-    # keygen and any Azure call. Run mode names a missing approval. The suite points the pinned path at a committed
-    # fixture, since the owner lands the document later.
-    $hwPinned = $script:VLiteS8ProducerPolicyPath
-    $script:VLiteS8ProducerPolicyPath = 'tests/fixtures/ha/secret-projection-vector.json'
-    try {
-        $hwApproved = Copy-Doc $e3Manifest
-        $hwApproved.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
-        $hwArm = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
-        Add-VLiteS8FakeArmItem $hwArm.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
-            tags = $f2gTags; properties = @{ loginServer = $login } }
-        $hwWorld = New-HwWorld $hwArm.Arm
-        $hwSeams = $hwWorld.Seams
-        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-approved.jsonl') `
-            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } 'the run needs 2\.5 .*; phase 2 does not start'
-        Assert ($hwWorld.State.LogUrls.Count -eq 1 -and $hwArm.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01") 'An approved live run did not pass its start check on to the preflight and the quota read'
-        $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
-        Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.reasons -ccontains $script:VLiteS8LiveRefusal -and $hwRun.reasons -cnotcontains $script:VLiteS8NoPolicyStart) "Run with the approval still names it missing: $($hwRun.reasons -join '; ')"
-        $hwApproved.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 $utf8.GetBytes('another policy document')
-        $hwArm = New-F2gCapacity
-        $hwWorld = New-HwWorld $hwArm.Arm
-        $hwSeams = $hwWorld.Seams
-        $script:D3Calls.Clear()
-        Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-repinned.jsonl') `
-            -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } '(?-i)\AproducerPolicyApproval\.sha256 is not the SHA-256 of the document at producerPolicyApproval\.commit\z'
-        Assert ($hwArm.Arm.Requests.Count -eq 0 -and $script:D3Calls.Count -eq 0 -and $hwWorld.State.LogUrls.Count -eq 0 -and
-            -not (Test-Path -LiteralPath (Join-Path $scratch 'hw-repinned.jsonl'))) 'A changed policy pin reached keygen, ARM or the workspace'
-        $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
-        Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and
-            $hwRun.reasons -ccontains 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "Run admitted a changed policy pin: $($hwRun.reasons -join '; ')"
-    } finally { $script:VLiteS8ProducerPolicyPath = $hwPinned }
+    # keygen and any Azure call. Run mode names a missing approval. The approval is W1a's at the suite's commit
+    # (B-POLICY).
+    $hwApproved = Copy-Doc $e3Manifest
+    $hwApproved.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+    $hwArm = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
+    Add-VLiteS8FakeArmItem $hwArm.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
+        tags = $f2gTags; properties = @{ loginServer = $login } }
+    $hwWorld = New-HwWorld $hwArm.Arm
+    $hwSeams = $hwWorld.Seams
+    Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-approved.jsonl') `
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } 'the run needs 2\.5 .*; phase 2 does not start'
+    Assert ($hwWorld.State.LogUrls.Count -eq 1 -and $hwArm.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01") 'An approved live run did not pass its start check on to the preflight and the quota read'
+    $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
+    Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.reasons -ccontains $script:VLiteS8LiveRefusal -and $hwRun.reasons -cnotcontains $script:VLiteS8NoPolicyStart) "Run with the approval still names it missing: $($hwRun.reasons -join '; ')"
+    $hwApproved.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 $utf8.GetBytes('another policy document')
+    $hwArm = New-F2gCapacity
+    $hwWorld = New-HwWorld $hwArm.Arm
+    $hwSeams = $hwWorld.Seams
+    $script:D3Calls.Clear()
+    Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-repinned.jsonl') `
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } '(?-i)\AproducerPolicyApproval\.sha256 is not the SHA-256 of the document at producerPolicyApproval\.commit\z'
+    Assert ($hwArm.Arm.Requests.Count -eq 0 -and $script:D3Calls.Count -eq 0 -and $hwWorld.State.LogUrls.Count -eq 0 -and
+        -not (Test-Path -LiteralPath (Join-Path $scratch 'hw-repinned.jsonl'))) 'A changed policy pin reached keygen, ARM or the workspace'
+    $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
+    Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and
+        $hwRun.reasons -ccontains 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "Run admitted a changed policy pin: $($hwRun.reasons -join '; ')"
     $hwRun = Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local
     Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and $hwRun.reasons -ccontains $script:VLiteS8NoPolicyStart) "Run without the approval does not name it: $($hwRun.reasons -join '; ')"
     Assert ($script:VLiteS8NoPolicyStart -ceq 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead') 'The live run''s no-policy refusal changed'

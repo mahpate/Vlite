@@ -60,7 +60,7 @@ below), and only the suites call `Invoke-VLiteS8ImagePhase`, `Invoke-VLiteS8Phas
 | The capacity pipeline | Phase 2 starts drv once as the capacity probe (`writer-image-probe`, on the writers' EmptyDir at `/data`), admits the capacity file through `s8-capacity.ps1`, and w0 carries `--writer-image-capacity-file` (readiness section 8, F2d rulings). Since C3 the planned stop needs it too: C3's platform check (`Get-VLiteS8FoundationPlatform`) reads the admitted file's platform in a rehearsal as well. | **Not wired at this base, and since C3 it blocks the planned stop.** `s8-capacity.ps1` is dot-sourced, but nothing in phase 2 calls it. The transport starts only a driver step's job, never drv. Nothing fills the result's `writerImageCapacity`; only the suite injects it, as C3's interim. So at this base a rehearsal's phase 2 stops right after the checkpoint with `$script:VLiteS8CapacityMissing`. That is an unplanned stop, before D4's planned one, so no safety probe runs. S2's `mahpate-ha-s2-capacity` (`6895ba6e`, over this base) ports the CI child's `600d8e6d` as `113451db`: phase 2's probe fills `writerImageCapacity`, which retires C3's interim. The rehearsal waits for it in the CI line. |
 | R2 | R1's safety probes (`s8-safety-probes.ps1`, on `mahpate-ha-ci-wip-rehearsal-r1` at `bbcd424c`), rebased onto B-HW and wired to the transport, `-Mode Rehearsal` and `-Mode Plan`, plus the ruled command-line work listed below this table. | Not at this base; the CI child's. R2a, `-Mode Rehearsal` (`s8-rehearsal.ps1`), is in progress. R2b, the safety probes' wiring, is pool plan `c24550c4`. Cleanup and phase 1's postflight are S3's `s8-cleanup.ps1` (section 8). |
 | The evidence exporter | It exports `s8-evidence` (its objects, and a manifest with its SHA-256) to the evidence directory. Cleanup requires that export (`evidenceExported`, `evidenceManifestSha256`) and then deletes the container and the account. It is a new file with its own suite, and R2 calls it before cleanup (ruling 4). | `Export-VLiteS8Evidence` (`d59fedab`), not at this base; the CI child is integrating it. |
-| B-POLICY | For the foundation only: an approved W1a and its `producerPolicyApproval`. Without them the rehearsal stops at the checkpoint. | W1a's `drv` conformed (`eabbccf2`); no approval. |
+| B-POLICY | For the foundation only: an approved W1a and its `producerPolicyApproval`. Without them the rehearsal stops at the checkpoint. | W1a's `drv` conformed (`eabbccf2`). Batch 73 integrates it: the harness loads `s8-producer-policy.ps1`, whose W1a path is the approval's one pin, and `Test-VLiteS8Inputs` requires the approved document to be the running producer's policy, right after its hash. go-1 ran without an approval (the coordinator's option 1, 2026-12-06); go-2 carries one. |
 | The step pools | The coordinator's ruling: each post-checkpoint step's pool is its planned uses plus one spare, at most 10. A spare is pre-created, is never started unless a request is refused or lost, and stays in C4's census. This plan reads the pools from HW4's table (`$script:VLiteS8RequestSteps`) and never restates them. | HW4's table at this base: `d9` 2, `xfer` 3, `work` 3, `stage` 3 and `suffix` 3. |
 
 **At the go candidate (batch 72).** The table records the base, `fa2dd8b9`. Batch 70 put B-HW, C3, N5, S2's capacity
@@ -158,7 +158,7 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
 | `configurations` | `lifecycleFault` and `capacity` (hash-only), `budget` (the archive policy, `Assert-VLiteS8ArchivePolicy`) and `localImageHelp`, the image's own help output, which must hold `$script:VLiteS8HelpLine`. `localImageHelp` is captured from the built image by its digest (section 3, step 5; ruling 9). | The operator, after phase 1. |
 | `limits` | `commitBudget` and `byteBudget` (the archive policy's), and `reserveBytes`, `maxReplicas`, `costUsd`, `activeSeconds` and `cleanupSeconds`, which must be positive. The rehearsal's caps are protocol section 9's: `costUsd` 50, `activeSeconds` 28800 (8 hours) and `cleanupSeconds` 7200 (2 hours) (ruling 12). | The operator, with the coordinator's caps. |
 | `retention`, `approvals` | `retention`: `location` is the run's private folder (section 7), `durationDays` 30, `acl` owner-only with no inheritance, and `reviewer` mahpate (ruling 11). `approvals`: one record, checked by hash. | The operator. |
-| `producerPolicyApproval` | Optional: exactly `path`, `sha256` and `commit`, an ancestor of `candidateSha`. Its presence decides the planned stop. | B-POLICY. |
+| `producerPolicyApproval` | Optional: exactly `path`, `sha256` and `commit`, an ancestor of `candidateSha`. Its presence decides the planned stop. Since batch 73 the document must also be the running producer's policy (B-POLICY). | B-POLICY. |
 | `slices`, `collector`, `flags`, `protocolVersion` | The campaign's records, as at the candidate commit (ruling 8): S1-S7's SHAs, artifacts, tests and failing-first records; the C4 collector by hash; and the flags, each of which must appear in the image's help. | The operator. |
 | Phase 2's ledger path | Outside the checkout, and not existing yet: phase 2 never replaces a ledger. | The operator. |
 | The evidence directory | The run's private folder (section 7). | The operator. |
@@ -181,12 +181,17 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   `Assert-VLiteS8CapacityVolume` checks the budget plus the free reserve (1,207,959,552 bytes) and the restore peak plus
   the free reserve (402,653,184 bytes) against the CPU's allotment, 2 GiB at 0.5 vCPU. At 0.25 vCPU the allotment is
   1 GiB, and phase 2 stops after drv's capacity probe with `s8_capacity_refused: budget volume fit`, before any writer.
-- **W1a.** Landing batch 72 on HA is the coordinator's W1a approval (decision 35(g), D4). The rehearsal then carries
-  `producerPolicyApproval`: `path` is the candidate's `$script:VLiteS8ProducerPolicyPath`, `commit` is batch 72's HA SHA
-  (an ancestor of the go commit, the candidate), and `sha256` is those bytes' SHA-256. With it, the rehearsal runs to
-  the foundation's planned stop rather than the checkpoint's, so C3 and C4 run before the campaign; a rehearsal is still
-  never evidence. The precondition is that W1a regenerates byte-exact at the candidate (`s8-producer-policy.test.ps1`).
-  The campaign gets a fresh pin at the approval batch's HA SHA if that batch changes any file of the closure.
+- **W1a.** Landing batch 72 on HA is the coordinator's W1a approval (decision 35(g), D4). Under the coordinator's
+  option 1 (2026-12-06), go-1 carried no `producerPolicyApproval`, so its planned stop was the checkpoint's ("no
+  producer policy approval: the foundation is not produced"), and it exercised neither the foundation packet nor the
+  checkpoint's retention of the policy, nor the regeneration check. Batch 73 integrates B-POLICY, and go-2 carries
+  `producerPolicyApproval`: `path` is W1a's, `src/server/tenant_provisioning/d9_readers/s8-producer-policy.json`
+  (`s8-producer-policy.ps1`'s one pin), `commit` is batch 73's landed HA SHA (an ancestor of the go commit, the
+  candidate), and `sha256` is those bytes' SHA-256. `Test-VLiteS8Inputs` then requires that document to be the
+  running producer's policy, regenerated from the candidate's checkout, right after its hash. With it, the rehearsal
+  runs to the foundation's planned stop rather than the checkpoint's, so C3 and C4 run before the campaign; a rehearsal
+  is still never evidence. The campaign gets a fresh pin at the approval batch's HA SHA if that batch changes any file
+  of the closure.
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
