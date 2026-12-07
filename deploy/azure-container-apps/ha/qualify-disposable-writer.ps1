@@ -779,7 +779,10 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     if ($template.Contains('volumes')) { $volumes = $template.volumes }
     if ($volumes -isnot [array]) { throw "$label volumes must be an array" }
     foreach ($volume in $volumes) {
-        if ($volume -isnot [Collections.IDictionary] -or $volume.storageType -cnotin @('Secret', 'EmptyDir')) {
+        # The review of 4b4b8443, N1: the storage type is one string, compared ordinally. -cnotin compared a one-element
+        # list as its text, so ["EmptyDir"] passed here, and the shape check and Get-VLiteS8DataVolume took it as EmptyDir.
+        if ($volume -isnot [Collections.IDictionary] -or
+            -not ((Test-VLiteS8Text $volume.storageType 'Secret') -or (Test-VLiteS8Text $volume.storageType 'EmptyDir'))) {
             throw "$label volume storage must be Secret or EmptyDir (no file shares)"
         }
         if ($volume.storageType -ceq 'Secret') {
@@ -988,7 +991,8 @@ function Assert-VLiteS8BodyShape([string]$Role, $Body, [Collections.IDictionary]
         }
     }
     # The volumes are templates.ps1's for the role: the vlite-config Secret volume, and for w0 and drv the vlite-data
-    # EmptyDir, each once and mounted once at its path.
+    # EmptyDir, each once and mounted once at its path. Assert-VLiteS8Body admitted only the strings Secret and EmptyDir as
+    # a storage type, so a volume that is not the Secret one here is the EmptyDir.
     $named = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($volume in @($template.volumes)) {
         $expected = @('vlite-data', 'name,storageType')
