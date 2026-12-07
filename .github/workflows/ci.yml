@@ -543,12 +543,13 @@ jobs:
         run: helm template vectors deploy/helm/vlite --set auth.token=abcdefghijklmnopqrstuvwxyz012345 --set tls.existingSecret=vlite-tls
 
   # The offline suites of the HA deployment scripts: every deploy/azure-container-apps/ha/*.test.ps1 plus ha/test.ps1
-  # under pwsh, and the twenty-five S8 suites (the disposable-writer harness, its evidence module, its ARM transport, its
+  # under pwsh, and the twenty-eight S8 suites (the disposable-writer harness, its evidence module, its ARM transport, its
   # scenario table, its C4 evidence collector, its capacity-file core, its evidence store, its evidence exporter, its
   # log channel, its producer policy, its acceptor policy, its GitHub capture, its S7 provenance producer, its D9
   # prerequisites producer, its D9 candidate assembler, its D9 request step, its successor route, its foundation, its
-  # image help capture, its go gate, its private evidence directory, its rehearsal mode, its safety probes, its cleanup
-  # and the ordinal guard over their modules) under Windows PowerShell 5.1 as well, which they also support. They mock
+  # image help capture, its go gate, its private evidence directory, its rehearsal mode, its safety probes, its cleanup,
+  # its campaign and the campaign's seams, the empty Azure CLI profile every suite runs under, and the ordinal guard over
+  # their modules) under Windows PowerShell 5.1 as well, which they also support. They mock
   # Azure, ACR, Docker and GitHub and need only git, so nothing is built and neither Azure nor GitHub is ever reached.
   # Four legs run in parallel: the disposable-writer harness suite, the longest by far, alone on each shell, and every
   # other suite on each shell. Each leg selects by name from the same two lists, so together the legs run every suite
