@@ -25,7 +25,7 @@ Invoke-VLiteS8PhaseTwo is phase 2 up to the
 scenario steps (slice E3): keygen, then Start-VLiteS8PhaseTwo as its first Azure step, then the
 run-actor check, the LA preflight and the creates (section 8: drv's job first, then its one
 capacity probe execution and w0's capacity file, and only then w0 and gw), then (h-wiring) the
-evidence container's readiness, the seed, binding and control steps (N5) and the checkpoint, then
+evidence container's readiness, the seed, binding, control and report steps (N5; batch 73) and the checkpoint, then
 (C3) the platform check and, with the producer policy approval, the foundation packet
 (s8-foundation.ps1), where it stops. A caller's -StepGate runs before each of its steps (ruling 12).
 
@@ -362,13 +362,27 @@ function Get-VLiteS8LocalState {
         dirty = [bool](Invoke-VLiteS8Git @('status', '--porcelain', '--untracked-files=all')) }
 }
 
-# Pre-go lane 1, F1: each live sender and runner of Image and Rehearsal checks the go itself, on its first request and
-# before its token, so no seam or direct phase call can send without it. Nothing in the check is injectable: the real
-# state of the executing checkout (clean, its HEAD the candidate), the go at that HEAD for the named mode (Test-VLiteS8Go,
-# s8-go.ps1, with its own git), and the real UTC clock. Fixtures keep fake senders; a suite that builds a live sender
-# shadows Assert-VLiteS8LiveGo, as it shadows az. Postflight and Cleanup need no go, since cleanup must work after one
-# expires: their ARM sender only reads and deletes (New-VLiteS8ArmSender -ReadDelete).
-$script:VLiteS8LiveGoModes = @('Image', 'Rehearsal')
+# Pre-go lane 1, F1: each live sender and runner of Image, Rehearsal and Run checks the go itself, on its first request
+# and before its token, so no seam or direct phase call can send without it. Nothing in the check is injectable: the
+# real state of the executing checkout (clean, its HEAD the candidate), the go at that HEAD for the named mode
+# (Test-VLiteS8Go, s8-go.ps1, with its own git), and the real UTC clock. Fixtures keep fake senders; a suite that builds
+# a live sender shadows Assert-VLiteS8LiveGo, as it shadows az. Postflight and Cleanup need no go, since cleanup must
+# work after one expires: their ARM sender only reads and deletes (New-VLiteS8ArmSender -ReadDelete). Run joins the live
+# go (coordinator ruling, batch 73): one mechanism, the same go record (s8-go.ps1 admits Run).
+$script:VLiteS8LiveGoModes = @('Image', 'Rehearsal', 'Run')
+
+# T2-2 (coordinator ruling, batch 73): the live switch. Every default that reaches the Azure CLI or the network refuses
+# unless the command line has set this switch; setting it is the command line's first statement, and nothing else sets
+# it. Those defaults are: the ARM, log and evidence senders' token runners and HTTP handlers, the exporter's reader,
+# phase 1's az runner and the run-actor probe. A sender given both of its seams is not a live default. So neither a
+# suite nor a regression that drops one of its seams reaches a live default in process. A suite that starts the command
+# line, as a child process or with &, is live there; its empty Azure CLI profile (s8-az-guard.test-helper.ps1) keeps
+# that offline.
+$script:VLiteS8Live = $false
+
+function Assert-VLiteS8Live([string]$Default) {
+    if (-not ($script:VLiteS8Live -is [bool] -and $script:VLiteS8Live)) { throw "s8_live_refused: $Default (only the command line runs a live default)" }
+}
 
 function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) {
     if ([Array]::IndexOf([string[]]$script:VLiteS8LiveGoModes, $Mode) -lt 0) { throw "s8_go_refused: live: no go mode $Mode" }
@@ -1963,9 +1977,13 @@ function ConvertFrom-VLiteS8JwtActor([string]$Token) {
 # own token command (Get-VLiteS8ArmTokenArguments). The token stays in this scriptblock: it is never printed, logged or
 # kept. Pre-go lane 1, F1: as the live senders do, it checks the go for its mode and candidate before it asks for the
 # token, so phase 2 refuses here unless its caller binds them (the rehearsal does). The suites inject a probe instead.
+# T2-2 (coordinator, batch 73): once its mode and candidate are admitted, it runs only under the command line's live
+# switch (Assert-VLiteS8Live), before its go.
 $script:VLiteS8ActorProbe = {
     param([string]$GoMode, [string]$CandidateSha)
-    & (New-VLiteS8LiveGoCheck $GoMode $CandidateSha)
+    $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
+    Assert-VLiteS8Live 'the run-actor probe'
+    & $check
     $output = & az @(Get-VLiteS8ArmTokenArguments) 2>$null
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($output -join ''))) { throw 'no ARM token for the S8 subscription' }
     return (ConvertFrom-VLiteS8JwtActor -Token (($output -join '').Trim()))
@@ -2012,17 +2030,26 @@ $script:VLiteS8BindingPending = 'the binding step''s four marker lines were not 
 # generation 1 succeeded (control_state::Objects::create), and its one JSON line carries no marker, so, as for the seed,
 # its Succeeded execution is the result and its output is never read.
 $script:VLiteS8ControlStop = 'the control step''s execution did not end Succeeded: control-state publish did not create generation 1 of the run''s control state, and its output is never read (N5); phase 2 stops before the checkpoint'
+# Batch 73 (S5's amendment A, 2026-12-05): transfer-report's first stdout line, "<marker> <JCS>" in d9-accept's grammar,
+# is the source of xfer's transfer request. The verb exits 0 exactly when the line's code is null, and a refusal (exit 1)
+# is never read. The line is read through the marker channel and checked against the run before it is kept, by
+# ConvertFrom-VLiteS8TransferReport in s8-checkpoint.ps1: the check reads the binding scope's lineage, so it belongs to
+# a module that runs after the seed step (decision 35(h) ruling 3).
+$script:VLiteS8ReportMarker = 'vlite.dd009-transfer-report/1'
+$script:VLiteS8ReportStop = 'the report step''s execution did not end Succeeded: transfer-report refused or failed, and its output is never read (S5 amendment A); phase 2 stops before the checkpoint'
+$script:VLiteS8ReportPending = 'the report step''s marker line was not in the workspace within the read''s bound; phase 2 stops before the checkpoint'
 # campaign-binding's four marker lines, in order (item 0 amendments 2 and 3).
 $script:VLiteS8BindingMarkers = @('vlite.dd009-product-binding/1', 'vlite.dd009-seed-authorization/1', 'vlite.dd009-seed-intent/1', 'vlite.dd009-seed-receipt/1')
 # The driver steps phase 2 runs before the checkpoint, in order (decision 35(h) ruling 3; N5 ruling (a): the control
-# step after the binding, before the request steps' jobs).
-$script:VLiteS8PhaseTwoSteps = @('seed', 'binding', 'control')
+# step after the binding, before the request steps' jobs; batch 73: the report step after the control step).
+$script:VLiteS8PhaseTwoSteps = @('seed', 'binding', 'control', 'report')
 # Rehearsal ruling 12: the steps before which phase 2 runs a caller's -StepGate, in order. Each starts new Azure work:
 # the start check, the preflight, the quota read, the creates, drv's job, its capacity probe's start, w0 and gw, the
-# evidence readiness, the seed (before drv's grants' floor, and again at its start, after that wait), the binding and
-# control steps, the request jobs, the checkpoint and, with the approval, the foundation packet (pre-go lane 1, F6).
+# evidence readiness, the seed (before drv's grants' floor, and again at its start, after that wait), the binding,
+# control and report steps, the request jobs, the checkpoint and, with the approval, the foundation packet (pre-go lane
+# 1, F6).
 $script:VLiteS8PhaseTwoGates = @('start', 'preflight', 'capacity', 'provision', 'apps', 'probe', 'w0', 'gw', 'evidence', 'seed', 'seed-start',
-    'binding', 'control', 'requestJobs', 'checkpoint', 'foundation')
+    'binding', 'control', 'report', 'requestJobs', 'checkpoint', 'foundation')
 
 function Invoke-VLiteS8StepGate([scriptblock]$Gate, [string]$Step) {
     # A gate's throw stops phase 2 before the step; its output is ignored.
@@ -2280,6 +2307,19 @@ function New-VLiteS8BindingReader($Channel, [string]$JobName, [DateTime]$NotBefo
     }.GetNewClosure()
 }
 
+function New-VLiteS8ReportReader($Channel, [string]$JobName, [DateTime]$NotBeforeUtc, $Retention) {
+    # The report step's ReadOutput (batch 73): after its execution Succeeded, its one marker line through the log channel,
+    # with the query and its deciding response retained. An execution that did not succeed has nothing to read.
+    # The closure carries the function it calls, since it may run where this file's functions are out of scope.
+    $read = ${function:Read-VLiteS8StepOutput}
+    $markers = @($script:VLiteS8ReportMarker)
+    return {
+        param($Result)
+        if ($Result.status -cne 'Succeeded') { return $null }
+        & $read $Channel $JobName $Result.execution $markers $NotBeforeUtc $Retention
+    }.GetNewClosure()
+}
+
 function Invoke-VLiteS8PhaseTwo {
     # Phase 2 up to the checkpoint, offline-testable: the transport, the keygen runner, the run-actor probe, the log and
     # evidence senders and the clock are injected, and the CLI refuses Run until the coordinator's go. It validates
@@ -2295,8 +2335,9 @@ function Invoke-VLiteS8PhaseTwo {
     # grants' 600 s floor (D2), the seed step, which must end Succeeded and whose output is never read
     # (D3), and the binding step, whose four marker lines are read through the log channel and parsed as C4's
     # product half. Then (N5) the control step publishes generation 1 of the run's control state; it must end
-    # Succeeded, and its output is never read. Then (decision 41) every request step's job, one per planned (step, n),
-    # is created. Then (step 7)
+    # Succeeded, and its output is never read. Then (batch 73) the report step's transfer-report line is read through
+    # the log channel, checked as the run's bootstrap report and retained as transferReport. Then (decision 41) every
+    # request step's job, one per planned (step, n), is created. Then (step 7)
     # the checkpoint retains the foundation's inputs (D4, D6) and both plans' bytes (C3, foundation ruling (ii)). Then
     # the platform (ruling (i)): the admitted capacity file's, never an overlay, which a rehearsal checks too before it
     # stops with D4's message. A run with the approval then takes the foundation packet over ReadRaw (s8-foundation.ps1)
@@ -2412,6 +2453,19 @@ function Invoke-VLiteS8PhaseTwo {
     Invoke-VLiteS8StepGate $StepGate 'control'
     $Result.control = Invoke-VLiteS8DriverStep $plan $ledger 'control' ([ordered]@{ object = $bindingValues.object }) $material $Transport $persist
     if ($Result.control.status -cne 'Succeeded') { throw $script:VLiteS8ControlStop }
+    # Batch 73 (S5's amendment A): transfer-report over the same control object, after the control step's generation 1
+    # and before any request step's job. It reads the target's authority record and that control state and writes
+    # neither, so its report stays exact through d9-accept, the only step before xfer, which writes neither either. Its
+    # one marker line is read from just before its start, checked as this run's bootstrap report, then retained
+    # create-only as transferReport, xfer's transfer-request source.
+    Invoke-VLiteS8StepGate $StepGate 'report'
+    $reportReader = New-VLiteS8ReportReader $channel (Get-VLiteS8StepJobName $plan.runId 'report') (& $Clock) $retention
+    $Result.report = Invoke-VLiteS8DriverStep $plan $ledger 'report' $bindingValues $material $Transport $persist -ReadOutput $reportReader
+    if ($Result.report.status -cne 'Succeeded') { throw $script:VLiteS8ReportStop }
+    if ($Result.report.output.status -cne 'Found') { throw $script:VLiteS8ReportPending }
+    $reportLine = [string]$Result.report.output.lines[$script:VLiteS8ReportMarker]
+    $null = ConvertFrom-VLiteS8TransferReport $reportLine $Result.product $plan $Inputs.identity
+    $Result.transferReport = New-VLiteS8C4Artifact ([Text.UTF8Encoding]::new($false, $true).GetBytes($reportLine)) 'text/plain' $retention
     # Decision 41 (W6): the jobs of every drv step after the checkpoint, one per planned (step, n), each created now
     # through the ledgered create path, since the foundation fixes the admitted job set at the checkpoint.
     Invoke-VLiteS8StepGate $StepGate 'requestJobs'
@@ -3198,13 +3252,19 @@ function New-VLiteS8ReadOnlyTransport([scriptblock]$Transport, [hashtable]$Count
 
 function New-VLiteS8LiveTransport([string]$RunId, $RunActor, [string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete) {
     # The live ARM transport over the run's exact IDs, with an Azure CLI token for the S8 subscription. The CLI builds it
-    # for Rehearsal, whose sender checks the go (-GoMode Rehearsal with the candidate), and for Postflight and Cleanup,
-    # which need no go: their sender only reads and deletes (-ReadDelete; pre-go lane 1, F1).
+    # for Rehearsal and Run, whose senders check the go (-GoMode with the candidate), and for Postflight and Cleanup,
+    # which need no go: their sender only reads and deletes (-ReadDelete; pre-go lane 1, F1). Only Run's transport names
+    # the run's own w0 and gw as its fault apps (-RunFaultIds, batch 73), so no other takes a revision action.
     $resources = Get-VLiteS8PlanResources $RunId
     $grants = Get-VLiteS8PlanGrants $RunId $RunActor
     $owned = @(foreach ($entry in @($resources) + @($grants)) { $entry.id })
     $sender = New-VLiteS8ArmSender -GoMode $GoMode -CandidateSha $CandidateSha -ReadDelete:$ReadDelete
-    return (New-VLiteS8ArmTransport -Send $sender -OwnedIds $owned -RunTokens @($RunId))
+    $faults = [string[]]@()
+    if ([string]::Equals($GoMode, 'Run', [StringComparison]::Ordinal) -and -not $ReadDelete) {
+        $ids = Get-VLiteS8RunIds $RunId
+        $faults = [string[]]@($ids.apps['w0'], $ids.apps['gw'])
+    }
+    return (New-VLiteS8ArmTransport -Send $sender -OwnedIds $owned -RunTokens @($RunId) -RunFaultIds $faults)
 }
 
 function New-VLiteS8ImageLiveTransport($Plan, [string]$GoMode, [switch]$ReadDelete) {
@@ -3425,6 +3485,7 @@ function Format-VLiteS8Result($Result) {
 . (Join-Path $PSScriptRoot 's8-rehearsal.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
+    $script:VLiteS8Live = $true
     $ErrorActionPreference = 'Stop'
     try {
         if ([string]::IsNullOrWhiteSpace($InputManifest)) { throw 'missing required input: Manifest' }
@@ -3434,16 +3495,17 @@ if ($MyInvocation.InvocationName -ne '.') {
         $inputs = Read-VLiteS8Json $path
         # Each live transport is built offline; its first request takes the Azure CLI token. Inputs a mode can't plan
         # leave it unbuilt: the mode's own checks refuse them first, in its order, and a request would get this reason.
-        # Pre-go lane 1, F1: Image's and Rehearsal's senders check their go before their first request; Postflight's and
-        # Cleanup's only read and delete.
+        # Pre-go lane 1, F1: Image's, Rehearsal's and Run's senders check their go before their first request; Postflight's
+        # and Cleanup's only read and delete. Run's transport is built like Rehearsal's, for the Run go; Run still refuses
+        # at its start check until the campaign's call is composed (VLiteS8LiveRefusal), before any request.
         $transport = { throw 'offline Azure transport forbidden' }
         try {
             # Phase 1's own transport for phase 1's files (its plan owns exactly the run ACR), as Image built it.
             $phaseOne = $inputs -is [Collections.IDictionary] -and $inputs.schema -ceq 's8-image-inputs'
             if ($Mode -cin @('Postflight', 'Cleanup') -and $phaseOne) { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -ReadDelete }
             elseif ($Mode -cin @('Postflight', 'Cleanup')) { $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -ReadDelete }
-            elseif ($Mode -ceq 'Rehearsal') {
-                $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -GoMode 'Rehearsal' -CandidateSha ([string]$inputs.candidateSha)
+            elseif ($Mode -cin @('Rehearsal', 'Run')) {
+                $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -GoMode $Mode -CandidateSha ([string]$inputs.candidateSha)
             }
             if ($Mode -ceq 'Image') { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -GoMode 'Image' }
         } catch {

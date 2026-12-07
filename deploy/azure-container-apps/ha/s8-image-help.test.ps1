@@ -13,6 +13,8 @@ param(
     [string]$ModuleOverride = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 if ($ModuleOverride) { . $ModuleOverride }
 # Batch 72c: a run's log is read again 10 seconds later until it is complete; offline each wait is recorded, never slept.
@@ -295,6 +297,7 @@ try {
             Assert ((Get-Failure { Assert-VLiteS8CommandScope $phase1 @($other) }) -cmatch '\Athe command list runs az beyond the S8 subscription and the run ACR: ') "The scope admits the help command $($command.purpose) with another $($swap[0])"
         }
     }
+    if (-not ($Mutants -or $RedFirst)) { Exit-VLiteS8AzGuard $azGuard }
     Write-Output "s8-image-help: $script:Checks checks passed"
 } catch {
     $message = $_.Exception.Message
@@ -372,6 +375,7 @@ try {
             }
         }
     }
+    if ($Mutants -or $RedFirst) { Exit-VLiteS8AzGuard $azGuard }
 } finally {
     if ([IO.Directory]::Exists($script:Scratch)) { [IO.Directory]::Delete($script:Scratch, $true) }
 }

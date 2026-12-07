@@ -13,6 +13,8 @@
 # mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-cleanup.ps1'
 # name -> exact text, found once in the module, and its replacement.
 $mutantTable = [ordered]@{
@@ -128,6 +130,7 @@ if ($Mutants) {
         else { Write-Output "$name KILLED ($(@($output | Where-Object { $_ -match '\AFAIL ' }) | Select-Object -First 1))" }
     }
     if ($failures.Count -gt 0) { throw ("s8-cleanup mutants: " + ($failures -join '; ')) }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-cleanup mutants: $($mutantTable.Count - 1) killed, the control survives"
     return
 }
@@ -1067,4 +1070,5 @@ try {
     if ([IO.Directory]::Exists($scratch)) { [IO.Directory]::Delete($scratch, $true) }
 }
 if ($script:Failed.Count -gt 0) { throw "s8-cleanup: $($script:Failed.Count) of $script:Cases cases failed: $($script:Failed -join '; ')" }
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-cleanup: $script:Cases cases, $script:Checks checks passed"

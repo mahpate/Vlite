@@ -316,3 +316,111 @@ vlite.dd009-d9-refused/1 {"code":"<code>","schema":"vlite.dd009-d9-refused/1","s
 - **Use the same candidate artifact, `expected_candidate_digest` and `idempotency_key`.** The acceptance key excludes the candidate. A regenerated candidate collides with any acceptance that an unknown-outcome attempt may have published, and is refused `qualification_missing` ("acceptance conflicts with the original candidate or acceptor").
 
 **Flags** (section A): the common fixed args, `--tenant` and `--request <n>`, and no other. `--tenant` is 32 lowercase hex, and `n` is one ASCII digit. A bad or missing flag is refused 400 `invalid_arguments`, naming the flag and never echoing a value. The verb holds `--admin-dir`'s control-state lock throughout, as `tenant-deployment`'s other verbs do; while another verb holds it, the verb refuses 409 `admin_dir_busy`.
+
+## J. Amendment A: the `work` drv line and the `transfer-report` line (2026-12-05)
+
+The coordinator assigned it for batch 73. S5's `f723e5e3` implements it; it changes no envelope, vector or step.
+
+**Why.**
+- `tenant-deployment` prints its report as pretty multi-line JSON. The console channel cannot reassemble that, because rows with an equal `TimeGenerated` have no defined order.
+- `work --suffix-request` exits 0 both when the transfer ended and when its suffix is pending, so the campaign could not read the suffix's state.
+- The campaign's `xfer` builds its TransferRequest from `transfer-report`'s output (the coordinator's phase-2 `report` step, owned by S7a), and the driver could not read that either.
+
+**Grammar** (section I's, campaign-binding's):
+- `<marker> <JSON>`, where the marker equals the JSON's `schema`;
+- JCS, printable ASCII, at most 16384 bytes;
+- the first stdout line, with nothing before it. The pretty report after it is outside the contract.
+
+**Which invocations write it:**
+- `work` with `--request` or `--suffix-request` (the drv forms) writes `vlite.dd009-drv-work/1`.
+- `transfer-report` writes `vlite.dd009-transfer-report/1`.
+- No other verb, and not `work --operation`. Their first stdout line is the pretty report.
+
+**When:**
+- On every outcome of the verb, and for a refusal before the verb runs: an argument, a target file, the admin directory's lock, or a store connection. That early refusal's line carries only its `code`, the text before the first `": "` of stderr's error. Every other member is null.
+- Not for a panic or a kill.
+- **Exit 0 if and only if `code` is null.** If the line cannot be written, a success fails `internal_error` (exit 1), so exit 0 means it was written. A refusal keeps its own code.
+
+**`vlite.dd009-drv-work/1`**, with the closed member set `{attempt, code, operation_id, outcome, schema, tenant_id, transfer}`:
+
+```text
+vlite.dd009-drv-work/1 {"attempt":"<attempt>","code":null|"<code>","operation_id":"<32 hex>","outcome":"transferred"|"blocked"|"unknown","schema":"vlite.dd009-drv-work/1","tenant_id":"<32 hex>","transfer":null|{"ended":<bool>,"epoch":<E+1>,"journal_recorded":<bool>,"phase_two_operation_id":"<id>","receipt_digest":"<64 hex>","suffix_pending":null|"<reason>"}}
+```
+
+| Member | Meaning |
+|---|---|
+| `operation_id` | The operation the run named: the `work` request's `operation_id`, or the staged run's. Null when the run refused before naming it: the request read, `drv_request_*`, the staged run's own refusals, or an early refusal. |
+| `attempt` | This invocation's actuator attempt, which is fresh per run (`worker::attempt_id`). Present exactly when `operation_id` is. |
+| `tenant_id`, `outcome` | Once the work read the operation: its tenant, and where T stands after the attempt, as audited. `transferred` means T landed and is sealed. `blocked` means T was not dispatched and none can follow. `unknown` means dispatched and unsettled, unreadable, or not dispatched while another attempt may still dispatch it. |
+| `transfer` | Null until T landed. Then: `epoch` (T's landed epoch, E+1, a JSON number), `phase_two_operation_id`, `receipt_digest`, `journal_recorded` (the operation journal records T), `ended` (the transfer ended: sealed and released), and `suffix_pending` (null, or why this run's suffix is pending: `suffix evidence pending` or `suffix effect unresolved`). |
+
+Reading it:
+- **`work --request` (T).** T landed when `outcome` is `transferred` and `transfer.journal_recorded` is true.
+  - A headless transfer of a never-routed tenant ends: `code` is null and `transfer.ended` is true.
+  - A transfer with a head, such as S8's seeded bootstrap (decision 33(d)), keeps custody: `code` is `qualification_missing` (exit 1) and `transfer.ended` is false. The command line's T runs no suffix (`Unqualified`, ruling D9), so this exit 1 is T's success.
+- **`work --suffix-request`.** Exit 0 either has `transfer.ended` true (the suffix completed and the transfer ended) or a non-null `transfer.suffix_pending` (custody stays, and a later staged run continues it).
+- `drv_request_*` keep section I's classification. Every other `code` is the verb's own (S2's contract table).
+
+**`vlite.dd009-transfer-report/1`**, with the closed member set `{acknowledgement, code, profile, report, schema, target, tenant, tenant_id}`:
+
+```text
+vlite.dd009-transfer-report/1 {"acknowledgement":{"expected_epoch":"<E>","expected_revision":"…","report_id":"…"},"code":null,"profile":"disposable-v1"|"legacy","report":{…},"schema":"vlite.dd009-transfer-report/1","target":{"authority_prefix":"…","authority_store_id":"…","installation_id":"…","lifecycle_generation":"<G>","lineage":"<16 hex>","scope_id":"…"},"tenant":{"reserved":<bool>,"routed":<bool>},"tenant_id":"<32 hex>"}
+```
+
+- **`acknowledgement`** is the report's own `report_id`, `epoch` and `revision`, in a TransferRequest's acknowledgement form (`TransferAcknowledgement`, canonical decimal strings). `xfer` copies it verbatim.
+- **`target`** holds the six target fields the report fixes, from the same read and the published control state. `lifecycle_generation` is a canonical decimal string: the tenant's lifecycle entry's generation plus 1, or `"1"` without one.
+- **The request's other four target fields** are campaign inputs: `target_id`, `app_resource_id`, `environment_resource_id` and `route_receipt_digest`. None is checked beyond its form before the suffix. CR-I8-2's check 2 binds `app_resource_id`'s leaf to the successor route's writer host. The coordinator ruled their S8 values.
+- **`report`** is the loss report object, exactly as the pretty output's (`failover.rs` `LossReport`, whose `epoch` is a JSON number). Its member set belongs to `failover.rs`, not this contract.
+- **A refusal** is `code` with every other member null.
+- **S8's bootstrap:**
+  - `profile` is `disposable-v1`;
+  - `acknowledgement.expected_epoch` is `"1"` (the seed's E=1);
+  - `target.lifecycle_generation` is `"1"`;
+  - `tenant` is `{"reserved":false,"routed":false}`, since control's generation 1 has no tenant (`s8-driver-steps.ps1`, the `control` step).
+
+**`transfer-report`'s flags** are campaign-binding's:
+- `--tenant`, `--authority-target-file` [`--authority-shared-key-file`], `--target-file`, `--object` and `--admin-dir` [`--shared-key-file`].
+- `--admin-dir` is required and must be an existing, writable directory: the verb takes `control-state.lock`, opens `audit.jsonl` and loads the tenants store. It writes nothing to any store.
+- Phase 2's command: `tenant-deployment transfer-report --tenant <tenant> --authority-target-file /run/vlite/archive-target.json --target-file /run/vlite/control-target.json --object <object> --admin-dir /admin`.
+
+**Drift pins at `f723e5e3`:**
+- The markers: `transfer.rs:193` (`pub(super) const REPORT_MARKER: &str = "vlite.dd009-transfer-report/1";`) and `admin.rs:2116` (`pub(super) const DRV_WORK_MARKER: &str = "vlite.dd009-drv-work/1";`).
+- The member names: `transfer.rs`'s `ReportLine` (:270), `ReportAcknowledgement` (:284), `ReportedTarget` (:235) and `ReportedTenant` (:246), and `admin.rs`'s `WorkLine` (:2135) and `TransferLine` (:2147).
+- The early refusal: `Lined` (`admin.rs:2815`) and `Lined::refused` (:2841).
+
+**Tests** (`cargo test --locked --features server --lib -- server::tenant_provisioning::admin::tests::transfer_verbs`):
+
+| Test | Pins |
+|---|---|
+| `requests::dd009_a1_work_request_lines_every_outcome` | A request for another tenant's operation gets the code alone. The routed T's `qualification_missing` carries `outcome` `transferred` and `transfer` as audited, at E+1 = 2. |
+| `requests::dd009_a1_work_request_line_of_a_transfer_that_ends` | A headless transfer ends: `code` null, `transfer.ended` true, equal to the returned report. |
+| `dd009_w6_work_hands_a_requested_run_its_qualified_runner` | `--suffix-request`'s line through the M21 handoff: pending `evidence-2`, not ended, exit 0. |
+| `requests::dd009_a1_transfer_report_prints_its_line_first` | The line equals the returned report, member by member. A request built from the report acknowledges and binds exactly what the line says. The bootstrap values hold; once reserved, generation `"2"`, reserved, epoch still `"1"`. A legacy target's line says `legacy`. |
+| `requests::dd009_a1_a_refused_transfer_report_writes_its_code` | A refused report: its code, every other member null. |
+| `requests::dd009_a1_a_line_that_cannot_be_written_fails_a_success` | A failing writer turns a report and an ended transfer into `internal_error`; the transfer still ended. A refusal keeps its code. |
+| `requests::dd009_a1_a_refusal_before_the_verb_runs_writes_its_code` | From the command line: `invalid_arguments`, `invalid_target` and `admin_dir_busy` before the verb runs, for both forms of `work` and for `transfer-report`. `transfer --request`, `work --operation` and `work --aca-job --request` (a value, not a flag) write nothing. |
+
+**Red.** The tests ran against the seam alone, as mutant A1-SEAM: `out` threaded through and the line types defined, but no line written, by `transfer_work`, by `transfer::report_to` or for an early refusal. All seven tests that read a line fail (115 passed, 7 failed): the six above and the M21 handoff test.
+
+**Mutants** (`mutate-multi.ps1` with `a1-mutants-spec.ps1`, in the S5 session files; results in `a1-mutants.txt`, `a1-mutants-w6.txt` and `a1-mutants-rest.txt`). Each mutant is one or more exact, unique replacements, restored and hash-checked after its run. They ran on `f723e5e3`. The selectors are `server::tenant_provisioning::admin::tests::transfer_verbs`, `…::trusted_invocation::tests::w6`, `…::d9_accept` and `…::campaign_binding`, with a baseline of 122 passed, 0 failed.
+
+| Id | Patch | Killed by |
+|---|---|---|
+| A1-SEAM | The seam alone: no line written (R) | all seven tests that read a line |
+| A1-M1 | `transfer_work` writes no drv line | the two `work --request` tests, the unwritable-line test and the M21 handoff test |
+| A1-M2 | The drv line drops where T stands (`transfer` is null) | the two `work --request` tests and the M21 handoff test |
+| A1-M3 | The drv line names the attempt before the operation is named | `lines_every_outcome` and `a_refusal_before_the_verb_runs_writes_its_code` |
+| A1-M4 | `work_transfer` does not record its outcome | *running at this commit* |
+| A1-M5 | The drv line is written only on success | *running at this commit* |
+| A1-M6 | A drv line that cannot be written leaves a success | *running at this commit* |
+| A1-M7 | A report line that cannot be written leaves a success | *running at this commit* |
+| A1-M8 | `transfer-report` writes no line | *running at this commit* |
+| A1-M9 | The acknowledgement's epoch follows the slot (the epoch plus 1 once reserved) | *running at this commit* |
+| A1-M10 | A refusal before the verb runs writes no line | *running at this commit* |
+| A1-M11 | `work --suffix-request` is not lined before it runs | *running at this commit* |
+| A1-M12 | Every argument is read as a flag, so a value `--request` lines `work` | *running at this commit* |
+| A1-M13 | A refusal before the verb runs is always `invalid_arguments` | *running at this commit* |
+| A1-M14 | The drv line drops the suffix's pending reason | *running at this commit* |
+| A1-M15 | The drv line says T never ended | *running at this commit* |
+
+A1-M4 to A1-M15 were still running when this was committed (`a1-mutants-rest.txt`); the next commit records them. The W6 follow-ups' own mutants (W6-R1, W6b-M21, W6b-M21b, W6b-M19 and W6b-M19b) are in `dd009-e7-scope.md` section 17.

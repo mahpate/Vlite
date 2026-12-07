@@ -5,6 +5,8 @@
 # fake ARM. -Mutation <name> runs the suite against one mutant; -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-foundation.ps1'
 # name -> exact text, found once in the module, and its replacement.
 $mutantTable = [ordered]@{
@@ -53,6 +55,7 @@ if ($Mutants) {
         else { Write-Output "$name KILLED ($(@($output | Where-Object { $_ -match '\S' }) | Select-Object -Last 1))" }
     }
     if ($failures.Count -gt 0) { throw ("s8-foundation mutants: " + ($failures -join '; ')) }
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-foundation mutants: $($mutantTable.Count - 1) killed, the control survives"
     return
 }
@@ -241,4 +244,5 @@ Assert ($roleRead.Count -eq 1 -and $roleRead[0].when -ceq 'one per distinct role
     $runRead.Count -eq 1 -and $runRead[0].when.StartsWith('with the identities'' three, one per bound object ID in ordinal order of the IDs; each nextLink page', [StringComparison]::Ordinal) -and
     @($commands | Where-Object { $_.method -ceq 'GET' -and $_.Contains('path') -and @($reads | ForEach-Object { $_.path }) -cnotcontains $_.path }).Count -eq 0) 'The foundation''s run-time reads do not say how many there are'
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-foundation: $script:Checks checks passed"

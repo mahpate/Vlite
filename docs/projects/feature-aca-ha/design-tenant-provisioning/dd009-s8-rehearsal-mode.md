@@ -55,24 +55,42 @@ A probe stop is recorded, and the export and cleanup follow it too.
 
 ## The live go
 
-The Go seam is not the only check (lane 1, F1). No Image or Rehearsal request reaches Azure unless the real go has
+The Go seam is not the only check (lane 1, F1). No Image, Rehearsal or Run request reaches Azure unless the real go has
 passed in the same process, against the executing checkout:
 
 - `Assert-VLiteS8LiveGo` (`qualify-disposable-writer.ps1`) refuses a dirty or unverified checkout, then a HEAD that is
   not the candidate. It then calls `Test-VLiteS8Go` with the mode, that HEAD and `[DateTime]::UtcNow`. Nothing in it
   can be injected.
-- `New-VLiteS8LiveGoCheck` wraps it for one sender. It is built only for `Image` or `Rehearsal` and a 40-hex candidate.
-  It never keeps a refusal, and once it has passed it doesn't check again.
+- `New-VLiteS8LiveGoCheck` wraps it for one sender. It is built only for `Image`, `Rehearsal` or `Run` and a 40-hex
+  candidate. Run joined in batch 73 (coordinator ruling): one mechanism, the same go record, which admits Run
+  ([`dd009-s8-go.md`](dd009-s8-go.md)). It never keeps a refusal, and once it has passed it doesn't check again.
 - Each live sender runs its check before its first token or request: the ARM sender (`New-VLiteS8ArmSender -GoMode
   -CandidateSha`), the log sender and the evidence sender. Phase 2's run-actor probe runs it before `az`, and phase 1's
   runner (`New-VLiteS8ImageRunner`) before its first `az` command. The plain build runner refuses `az` outright.
+- Only Run's sender and transport take a revision action (batch 73). `New-VLiteS8LiveTransport -GoMode Run` passes S3's
+  `-RunFaultIds` the run's own w0 and gw apps ([`dd009-s8-campaign-seams.md`](dd009-s8-campaign-seams.md)); any other
+  ARM sender refuses a revision POST (`s8_arm_refused: a revision action goes only through the Run go's sender`). Run
+  itself still refuses at `$script:VLiteS8LiveRefusal`, before any request, until the campaign's composition commit.
 - Postflight and Cleanup need no go, because cleanup must work after the go expires. Their ARM sender is built
   `-ReadDelete` and sends only GET and DELETE. The exporter's GETs are ungated for the same reason.
 
 So a dot-sourced caller that replaces the Go seam, or calls the phase functions with a live sender, still sends nothing
-unless the real go passes. The sender suites put a recording stand-in for `Assert-VLiteS8LiveGo` and prove it runs
-before the first token or request. The qualify suite's dot-sourced Image case and this suite's live-sender case run
-the real check, which refuses before any request.
+unless the real go passes. The sender suites put a recording stand-in for `Assert-VLiteS8LiveGo` in the scope of each
+case that sends through a go-mode sender, and prove it runs before the first token or request. Everywhere else the
+real check stands, and each of those suites checks that last (T2-2(c), batch 73). The qualify suite's dot-sourced
+Image case and this suite's live-sender case run the real check, which refuses before any request.
+
+**The live switch** (T2-2(a), coordinator ruling, batch 73). In process, every default that reaches the Azure CLI or the
+network refuses unless the command line has set `$script:VLiteS8Live`. Setting it is the command line's first
+statement, and nothing else sets it. The defaults are the ARM, log and evidence senders, the export's reader (and so the
+command line's cleanup exporter and the rehearsal's), phase 1's `az` runner, the run-actor probe and the GitHub sender
+(`s8-github-capture.ps1`, which refuses outright where the switch isn't loaded). A sender given both of its seams is not
+a live default. The refusal is `s8_live_refused: <default> (only the command line runs a live default)`, and the export
+passes it on unchanged. The senders check when they are built, after their arguments; the probe and phase 1's runner
+check when they run, after their arguments and before their go. So neither a suite nor a regression that drops a seam
+reaches a live default in process. A suite that starts the command line, as a child process or with `&`, is live there.
+Every S8 suite's own empty Azure CLI profile keeps that offline (T2-2(b), [`dd009-s8-readiness.md`](dd009-s8-readiness.md),
+section 4).
 
 ## The active window
 
@@ -85,9 +103,9 @@ seconds since the window opened are below `limits.activeSeconds`. Otherwise the 
 Phase 2's gates (`$script:VLiteS8PhaseTwoGates`, lane 1, F6) come before each step that starts new Azure work:
 `start`, `preflight`, `capacity`, `provision`, `apps` (drv's job), `probe` (its capacity probe's start), `w0`, `gw`,
 `evidence`, `seed` (before drv's grants' floor), `seed-start` (after that wait, which can last 600 seconds),
-`binding`, `control`, `requestJobs`, `checkpoint` and, with the approval, `foundation`. This module adds `c4`,
-`probes`, and `probe-target-<n>` before each probe target, through S3's `TargetGate` (the registry is gated too, though
-it is never sent a request).
+`binding`, `control`, `report` (batch 73), `requestJobs`, `checkpoint` and, with the approval, `foundation`. This module
+adds `c4`, `probes`, and `probe-target-<n>` before each probe target, through S3's `TargetGate` (the registry is gated too,
+though it is never sent a request).
 
 Cleanup is never gated. Its elapsed time is recorded, and `cleanupOverrun` is true when it exceeds
 `limits.cleanupSeconds`. Both limits must be numbers above 0; they are rounded down to whole seconds.
@@ -217,11 +235,18 @@ It settles a stopped run from its files, phase 1's (given `s8-image-inputs`) or 
 the export cleanup checks itself, never from the operator:
 
 - Cleanup first runs with no export, so each of its checks before the export refuses before any export or Azure call.
+  Before all of them, the command admits the manifest's directory as the run's private folder, as Image and the
+  rehearsal admit theirs (`Assert-VLiteS8RunFolder`: owner-only, outside every checkout and named by the run ID; T2-1,
+  batch 73). Any other folder refuses `folder`, before anything else.
 - Exactly when it then refuses `export-missing`, the command exports `s8-evidence` into the run folder's next free
   `export-<k>`, and runs cleanup again with the exporter's result.
-- If that export fails, as it will once the run actor's grant is gone, it takes the newest complete export in the run
-  folder instead (`Get-VLiteS8RehearsalLatestExport`), which cleanup checks in full. With none, it refuses `export`
-  with the exporter's reason, such as the 1 GiB total cap's.
+- If that export fails because the run actor's grant is gone (the container list's `s8_evidence_export_refused: http
+  403`, matched exactly), it takes the newest complete export in the run folder instead
+  (`Get-VLiteS8RehearsalLatestExport`), which cleanup checks in full. With none, it refuses `export` with that reason.
+- Any other export failure refuses `export (<the exporter's reason>; cleanup did not start, and the run stays up)`.
+  That includes the 1 GiB total cap, a listing that changed, any other status, and a near miss of the 403's text. It
+  refuses even when the run folder holds a complete export, so over-cap evidence is never deleted unreviewed, and an
+  export planted in the folder is never taken for one the exporter could not make (lane 2's T2-1, batch 73).
 - A missing, digest-only, partial or substituted export refuses before any DELETE, and leaves the ledger as it was.
 
 Its ARM transport is built `-ReadDelete`, so it needs no go. It prints `S8_CLEANUP_DONE` with a `cleanup=` line, or
@@ -269,12 +294,14 @@ polls (its fake answers each PUT 412), and that the exporter lists exactly Plan'
 The suite is `deploy/azure-container-apps/ha/s8-rehearsal.test.ps1`. It builds a private root and one run folder per
 case under the system temporary directory, and removes them. Its stubs record each seam's call order and arguments.
 
-Results on 2026-12-05, at batch 72 (`18efc304`):
+Results on 2026-12-06, at batch 73 (the suite at `d93c6200` plus lane 3's C4 adapter cases):
 
 | Shell | Base suite | Mutants | Comment-only control | Always-planned stub |
 | --- | --- | --- | --- | --- |
-| PowerShell 7.6.10 | 232 checks passed | R01-R69 killed | R00 survived, 232 checks passed | Failed the suite |
-| Windows PowerShell 5.1 | 232 checks passed | R01-R69 killed | R00 survived, 232 checks passed | Failed the suite |
+| PowerShell 7.6.10 | 254 checks passed | R01-R76 killed | R00 survived, 254 checks passed | Failed the suite |
+| Windows PowerShell 5.1 | 254 checks passed | R01-R76 killed | R00 survived, 254 checks passed | Failed the suite |
+
+Each run had an empty Azure CLI profile, and it was still empty after the run.
 
 Red-first for lane 1's F4: against the module before it, the suite fails at "refusal: private folder in a checkout",
 which the old admission let through.
@@ -307,6 +334,11 @@ The suite covers:
 - the wiring check's parameter map for phase 2, the probes and the eligibility (coordinator N3);
 - the run folder's admission: a private folder that a checkout holds, or spelled with a trailing separator, and a
   ledger outside the folder or in a folder inside it, each refused before phase 2 with nothing written (lane 1, F4);
+- the C4 adapter's shape refusals, driven directly with everything before the evaluation stood in: no evaluation, a
+  text one or two; a result that isn't text, is in another case or isn't one of the three; findings that are null, a
+  single map, text or a nested list; and a finding that is text, isn't a map but answers its code, has no code, an
+  empty one or one that isn't text. The adapter keeps each code once, in order, and takes any list of findings (lane
+  3's note on batch 72);
 - the plain form's conversions and bounds, and the stop classes and the gate directly.
 
 The mutants weaken each refusal, the window's boundary and checks, the stop classes, the C4 and probe ordering,
@@ -320,7 +352,9 @@ weaken R2b finding 4's caller and lane 1's F6: the verdict chosen for the stop, 
 the withdrawal, the default seam's gate and eligibility, the eligibility handed to the probes, and its record. R64-R67
 weaken the wiring check (coordinator N3): the eligibility's functions, the runner's `-Eligibility`, the seams'
 `-TargetGate`, and the parameter lookup itself. R68 and R69 weaken lane 1's F4: the folder admitted by its ACL alone,
-as before, and the ledger not admitted.
+as before, and the ledger not admitted. R70-R76 weaken the C4 adapter's shape checks: the evaluation's map check, the
+result's ordinal membership (dropped, and made case-insensitive), the findings' list check, each finding's map check
+and its empty-code check, and the codes' deduplication.
 
 The qualify suite covers the rest at the command line: `-Mode Cleanup` over phase 2's files in the fake ARM, and lane
 2's missing, digest-only, partial and substituted exports; the C4 adapter over the real collector and evaluator (a
@@ -357,12 +391,31 @@ The pre-go review's findings (plan 9970fbe1: lane 1, report 58f8d5a7; lane 2, 09
 | Batch 72's merge of S3's run order: Plan's probe listing | `cc223e4f` wrapped `Get-VLiteS8SafetyProbePlanTargets`, which returns its list with a comma, in `@()`. One element then held all seven targets, so `-Mode Plan` and the rehearsal's command list refused valid inputs. `85261e84` takes the list as returned and orders it as the runner does | QDW: "Plan refused valid inputs" (red at `cc223e4f` on both shells, with "not an exact S8 resource ID"); "R2c: the probes sent other requests than Plan listed" (a Plan in the table's order) |
 | A suite case running the real Azure CLI (found by a batch-72 mutant) | With the cleanup exporter dropped, the e3 `-Mode Cleanup` case ran the live exporter, whose `az` asked the signed-in profile for a storage token. `ad31a960` runs the whole qualify suite with an empty Azure CLI profile and no CLI telemetry | QDW: "A case ran the Azure CLI" (its last check: its own empty profile and the command line cases' are still empty, since `az` writes its profile files on any run) |
 
+## Lane 2's T2 items: fixes and pins (batch 73)
+
+Batch 72's verification lane 2 (T2-1 and T2-2) and the coordinator's rulings on them (2026-12-06): fall back only on the
+one failure the fallback exists for, admit the folder first, make every live default fail closed in process, give every
+S8 suite its own empty profile, and pass the go only in the cases that need it.
+
+| Finding | Fix | Pinned by |
+|---|---|---|
+| T2-1: `-Mode Cleanup` took the newest complete export after any exporter failure, including the 1 GiB cap and a changed listing, and admitted its folder only through S3's evidence-directory check | `Invoke-VLiteS8CleanupCommand` admits the manifest's directory with `Assert-VLiteS8RunFolder` before anything else, and takes the newest complete export only when the exporter fails with exactly `s8_evidence_export_refused: http 403`, the container list's answer once cleanup removed the run actor's grant. Any other failure refuses, cleanup doesn't start, and the run stays up | QDW: "-Mode Cleanup took phase 2's manifest outside the run's private folder"; "-Mode Cleanup took …" for the grant gone with no complete export yet, a missing export, the cap's refusal over a complete export it wrote, a changed listing, another status, the 403 with more after it, the 403 in another case and another component's 403 |
+| T2-2(a): defaults that reach `az` or the network, reached in process by a suite or a dropped seam (lane 2's table: the cleanup exporter, the export's, evidence, log and ARM senders) | The live switch (above, "The live go"), and the same check in the GitHub sender | QDW: "T2-2 the command line's first statement does not set the live switch"; "T2-2 the live switch is named or set elsewhere"; "T2-2 a live default asked its go or ran az in process, or phase 1's runner refused a local tool"; "T2-2 a live default refused with the switch on"; "T2-2 with the switch on, phase 1's runner or the probe did not reach its go and then the Azure CLI"; the probe's and phase 1's runner's order (H1 and F1 blocks). The sender suites: each default refuses for each missing seam and builds with both. `s8-evidence-export`: "T2-2 a reader missing a seam refuses in process, and the export passes that on". `s8-rehearsal`: "the default senders refuse in process". `s8-github-capture`: "T2-2 a GitHub sender missing a seam was built without the live switch" |
+| T2-2(b): suites without their own empty profile | Every S8 suite enters `Enter-VLiteS8AzGuard` (`s8-az-guard.test-helper.ps1`) right after `$ErrorActionPreference` and calls `Exit-VLiteS8AzGuard` before it reports success. Guards nest: a suite started under another suite's guard shares its empty profile, so the CLI in a mutant's child process fails the parent as well | `s8-az-guard`: the guard's own cases (a new profile, telemetry off, the caller's settings restored, a refusal that names what the CLI wrote and keeps it, sharing only a guard's empty profile, a child process's CLI run failing its parent) and "<suite> does not run under the Azure CLI profile guard" for every S8 suite |
+| T2-2(c): suite-wide go passes (`s8-evidence-store`, `s8-log-channel`, `s8-arm-transport`) | The go passes only inside the cases that send through a go-mode sender | The three suites' last check: the real go refuses a mode that isn't live |
+
+Lane 3 of the same verification noted that no test covered the C4 adapter's shape refusals (`s8-rehearsal.ps1:241-250`).
+`s8-rehearsal` now drives the adapter directly: "the C4 adapter refuses <shape>" for each shape listed under
+[Executed checks](#executed-checks), "the C4 adapter keeps each code once, in order", "the C4 adapter takes a clean
+evaluation whose findings are any list" and "the C4 adapter takes an incomplete evaluation", with mutants R70-R76. The
+module is unchanged.
+
 ## Not done
 
-- `-Mode Cleanup` doesn't admit its folder: S3's core checks its evidence directory (present, outside this checkout,
-  no link) but not the owner-only ACL or other checkouts, and the local export inherits the folder's ACL. The fix is
-  one `Assert-VLiteS8RunFolder` call in `Invoke-VLiteS8CleanupCommand`, plus moving the qualify suite's two cleanup
-  fixtures into private run folders. It is outside lane 1's F4, which named Rehearsal and Image.
+- The HA suites outside S8 (`test.ps1`, `measure*`, `secret-*`) don't guard their own Azure CLI profile, and their
+  modules' `az` defaults (`deploy.ps1`, `measure.ps1`, `secret-observation.ps1`, `secret-projection-collection.ps1`)
+  are not behind the live switch. Their suites stand in for `az`; the coordinator's empty-profile rule covers them in
+  local and pool runs.
 
 ## Residual trust
 

@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [string[]]$MutantIds = @(), [switch]$WritePolicy)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-acceptor-policy.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -405,4 +407,5 @@ if ($Mutants) {
     }
 }
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-acceptor-policy: $script:Checks checks passed"

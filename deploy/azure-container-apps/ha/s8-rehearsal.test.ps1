@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [switch]$RedFirst, [string]$ModulePath = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 if ($ModulePath.Length -eq 0) { $ModulePath = Join-Path $PSScriptRoot 's8-rehearsal.ps1' }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $script:Checks = 0
@@ -105,6 +107,15 @@ $mutations = [ordered]@{
     R68 = @('try { $full = Assert-VLiteS8EvidenceFolderAdmitted -Path $InputRoot } catch { throw $Refusal }',
         'if (-not (Test-VLiteS8EvidenceDirectory -Path $InputRoot)) { throw $Refusal }; $full = [IO.Path]::GetFullPath($InputRoot).TrimEnd([char[]]@(''\'', ''/''))')
     R69 = @('$LedgerPath = Assert-VLiteS8RunFile $folder $LedgerPath $script:VLiteS8RehearsalLedgerFolderRefusal', '$null = 0')
+    # Lane 3 (batch 73): the C4 adapter's shape checks.
+    R70 = @('if ($evaluation -isnot [Collections.IDictionary] -or $evaluation[''result''] -isnot [string] -or', 'if ($evaluation[''result''] -isnot [string] -or')
+    R71 = @('[Array]::IndexOf([string[]]$script:VLiteS8RehearsalC4Results, [string]$evaluation[''result'']) -lt 0 -or', '$false -or')
+    R72 = @('[Array]::IndexOf([string[]]$script:VLiteS8RehearsalC4Results, [string]$evaluation[''result'']) -lt 0 -or',
+        '$script:VLiteS8RehearsalC4Results -notcontains [string]$evaluation[''result''] -or')
+    R73 = @('$evaluation[''findings''] -isnot [Collections.IList]) {', '$false) {')
+    R74 = @('if ($finding -isnot [Collections.IDictionary] -or $finding[''code''] -isnot [string]', 'if ($finding[''code''] -isnot [string]')
+    R75 = @(' -or [string]::IsNullOrEmpty($finding[''code''])) {', ') {')
+    R76 = @('if (-not $codes.Contains([string]$finding[''code''])) { $codes.Add([string]$finding[''code'']) }', '$codes.Add([string]$finding[''code''])')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -158,6 +169,7 @@ function Invoke-VLiteS8Rehearsal {
             }
         }
         if ($RedFirst) { Write-Output 's8-rehearsal red-first: the always-planned stub failed the suite' }
+        Exit-VLiteS8AzGuard $azGuard
         if ($Mutants) { Write-Output "s8-rehearsal mutants: $($mutations.Count - 1) killed, R00 survived" }
         return
     }
@@ -377,6 +389,14 @@ function Invoke-VLiteS8Rehearsal {
     Refuses-R { Get-VLiteS8RehearsalSeams @{ Bogus = { } } } 's8_rehearsal_refused: seam Bogus' 'unknown seam'
     Refuses-R { Get-VLiteS8RehearsalSeams @{ Clock = 'now' } } 's8_rehearsal_refused: seam Clock' 'a seam must be a script block'
     Same-R (@((Get-VLiteS8RehearsalSeams @{}).Keys) -join ',') 'Validate,Plan,Go,Clock,Sleep,Senders,PhaseTwo,C4,Probes,ReadLedger,ExportRequired,Exporter,Cleanup' 'the seams'
+    # T2-2 (coordinator, batch 73): the rehearsal's own live defaults refuse in process, where only the command line sets
+    # the live switch, before any request: phase 2's senders, and the exporter through the export's reader.
+    $t2Seams = Get-VLiteS8RehearsalSeams @{}
+    Refuses-R { & $t2Seams['Senders'] 'Rehearsal' ('c' * 40) } 's8_live_refused: the log sender (only the command line runs a live default)' 'the default senders refuse in process'
+    $t2Out = Join-Path $scratch 't2-export'
+    $null = [IO.Directory]::CreateDirectory($t2Out)
+    Refuses-R { & $t2Seams['Exporter'] @{ account = 'vhas8123456abcdef'; container = 's8-evidence'; prefix = 's8/' } $t2Out } `
+        's8_live_refused: the evidence export''s reader (only the command line runs a live default)' 'the default exporter refuses in process'
 
     # Before phase 2, each live function a default seam calls must exist, and phase 2 must take the gate and attestation.
     $needs = [ordered]@{ Cleanup = @('Invoke-VLiteS8NoSuchCleanup'); Probes = @('Invoke-VLiteS8NoSuchProbe', 'Test-VLiteS8Inputs') }
@@ -470,21 +490,29 @@ function Invoke-VLiteS8Rehearsal {
     Same-R $case.State.SenderArgs ('Rehearsal ' + ('c' * 40)) 'the senders are built for Rehearsal at the candidate'
     Assert-R ($p.ActorProbe -is [scriptblock]) 'phase 2 gets the bound run-actor probe'
     $f1Log = [Collections.Generic.List[string]]::new()
+    # T2-2 (coordinator, batch 73): in process the bound probe refuses at the live switch, before its go and its token; a
+    # stand-in for the switch then shows it asks the go next.
     & {
+        function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $f1Log.Add("go $Mode $CandidateSha"); throw 's8_go_refused: fixture' }
+        function az { $f1Log.Add('az'); throw 'fixture: az ran' }
+        Refuses-R { & $p.ActorProbe } 's8_live_refused: the run-actor probe (only the command line runs a live default)' 'the bound probe refuses at the live switch in process'
+    }
+    Same-R ($f1Log -join ',') '' 'in process, the bound probe asks no go and no token'
+    & {
+        function Assert-VLiteS8Live([string]$Default) { $f1Log.Add("live $Default") }
         function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $f1Log.Add("go $Mode $CandidateSha"); throw 's8_go_refused: fixture' }
         function az { $f1Log.Add('az'); throw 'fixture: az ran' }
         Refuses-R { & $p.ActorProbe } 's8_go_refused: fixture' 'the bound probe checks the go before its token'
     }
-    Same-R ($f1Log -join ',') ('go Rehearsal ' + ('c' * 40)) 'the bound probe asks the go for Rehearsal at the candidate, and no token'
+    Same-R ($f1Log -join ',') ('live the run-actor probe,go Rehearsal ' + ('c' * 40)) 'the bound probe asks the live switch, then the go for Rehearsal at the candidate, and no token'
     # The coordinator's case: every seam a stand-in (the Go seam admits) and phase 2 sending through a live ARM sender. The
     # sender's own check asks the real go, which refuses before its token or any request: candidate c...c is never this
     # checkout's HEAD, and a dirty checkout refuses first. The stop is unplanned, and phase 2 left no ledger to clean.
+    # T2-2: the sender has both seams (its handler and token runner record any use), so it is no live default.
     $f1Requests = [Collections.Generic.List[string]]::new()
-    $f1Send = New-VLiteS8ArmSender -GoMode Rehearsal -CandidateSha ('c' * 40) -Handler ({ $f1Requests.Add('handler'); throw 'fixture: a request was sent' }.GetNewClosure())
-    function global:az { throw 'fixture: the token was asked for' }
-    try {
-        $case = Invoke-Case @{ WriteLedger = $false; ArmCalls = 1 } -Transport ({ param($Request) & $f1Send 'GET' '/subscriptions/fixture/resources?api-version=2021-04-01' $null @{} }.GetNewClosure())
-    } finally { Remove-Item -LiteralPath 'Function:\az' }
+    $f1Send = New-VLiteS8ArmSender -GoMode Rehearsal -CandidateSha ('c' * 40) -Handler ({ $f1Requests.Add('handler'); throw 'fixture: a request was sent' }.GetNewClosure()) `
+        -TokenRunner ({ param([string[]]$Arguments) $f1Requests.Add('token'); throw 'fixture: the token was asked for' }.GetNewClosure())
+    $case = Invoke-Case @{ WriteLedger = $false; ArmCalls = 1 } -Transport ({ param($Request) & $f1Send 'GET' '/subscriptions/fixture/resources?api-version=2021-04-01' $null @{} }.GetNewClosure())
     Same-R $case.Failure '' 'a rehearsal whose live sender refuses its go returns'
     Same-R "$($case.Outcome.stop) $($case.Outcome.probes) $($case.Outcome.cleanup) $($f1Requests.Count)" 'unplanned not run phase-1-only 0' 'the live sender sent nothing, and nothing followed'
     Assert-R ([string]$case.Record.stop.message -cmatch '\As8_go_refused: live: the executing checkout(?: is dirty or unverified|''s HEAD is not the candidate)\z') `
@@ -734,6 +762,57 @@ function Invoke-VLiteS8Rehearsal {
     Assert-R ((Plain-R $deep 1000).EndsWith('"leaf"' + ('}' * 64), [StringComparison]::Ordinal)) '64 deep is admitted'
     Same-R (Plain-R @{ x = $deep } 1000) 's8_rehearsal_refused: unserializable: too large or too deep' 'the depth bound'
 
+    # Lane 3 (batch 72's verification; added in batch 73): the C4 adapter refuses any evaluation of another shape.
+    # Test-VLiteS8C4 returns exactly one map: its result is CANDIDATE, REFUSED or INCOMPLETE in that case, and its findings
+    # are a list of maps, each with a non-empty text code. The adapter keeps each code once, in order. Everything it calls
+    # before the evaluation stands in here, since only the evaluation's shape is under test.
+    $c4Ledger = Join-Path $scratch 'c4-shape-ledger.jsonl'
+    [IO.File]::WriteAllText($c4Ledger, 'ledger')
+    $c4Result = @{ plan = @{}; checkpoint = @{ ledger = @{ raw_sha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($c4Ledger))) } } }
+    $c4Run = {
+        param([scriptblock]$Evaluation)
+        & {
+            function New-VLiteS8FoundationExpected { @{} }
+            function Read-VLiteS8Ledger { @() }
+            function Get-VLiteS8LatestByResource { @{} }
+            function Get-VLiteS8EvidenceTarget { @{} }
+            function New-VLiteS8EvidencePublisher { @{} }
+            function New-VLiteS8C4Retention { @{ Publish = { } } }
+            function New-VLiteS8RawReader { { } }
+            function New-VLiteS8FoundationSend { { } }
+            function Invoke-VLiteS8C4Collect { @{ scans = @(1, 2) } }
+            function Test-VLiteS8C4 { & $Evaluation }
+            Invoke-VLiteS8RehearsalC4 @{} $c4Result $c4Ledger { } { } { }
+        }
+    }
+    foreach ($case in @(
+        @('no evaluation', { $null }),
+        @('a text evaluation', { 'CANDIDATE' }),
+        @('two evaluations', { @{ result = 'CANDIDATE'; findings = @() }; @{ result = 'CANDIDATE'; findings = @() } }),
+        @('a result that is not text', { @{ result = 1; findings = @() } }),
+        @('a result in another case', { @{ result = 'candidate'; findings = @() } }),
+        @('another result', { @{ result = 'CLEAN'; findings = @() } }),
+        @('no findings', { @{ result = 'CANDIDATE'; findings = $null } }),
+        @('a single finding map', { @{ result = 'REFUSED'; findings = @{ code = 'c4_x' } } }),
+        @('findings as text', { @{ result = 'REFUSED'; findings = 'c4_x' } }),
+        @('a nested list', { @{ result = 'REFUSED'; findings = @(, @(@{ code = 'c4_x' })) } }),
+        @('a finding as text', { @{ result = 'REFUSED'; findings = @('c4_x') } }),
+        @('a finding that answers its code but is not a map', {
+                $finding = [Collections.Specialized.NameValueCollection]::new()
+                $finding['code'] = 'c4_x'
+                @{ result = 'REFUSED'; findings = @(, $finding) } }),
+        @('a finding without a code', { @{ result = 'REFUSED'; findings = @(@{ detail = 'c4_x' }) } }),
+        @('an empty code', { @{ result = 'REFUSED'; findings = @(@{ code = '' }) } }),
+        @('a code that is not text', { @{ result = 'REFUSED'; findings = @(@{ code = 5 }) } }))) {
+        Refuses-R { & $c4Run $case[1] } 's8_rehearsal_refused: C4''s evaluation has another shape' "the C4 adapter refuses $($case[0])"
+    }
+    $c4Kept = & $c4Run { @{ result = 'REFUSED'; findings = @(@{ code = 'c4_b' }, [ordered]@{ code = 'c4_a' }, @{ code = 'c4_b' }) } }
+    Assert-R ($c4Kept.scans -eq 2 -and $c4Kept.result -ceq 'REFUSED' -and (@($c4Kept.codes) -join ',') -ceq 'c4_b,c4_a') 'the C4 adapter keeps each code once, in order'
+    $c4Clean = & $c4Run { @{ result = 'CANDIDATE'; findings = [Collections.Generic.List[object]]::new() } }
+    Assert-R ($c4Clean.result -ceq 'CANDIDATE' -and @($c4Clean.codes).Count -eq 0) 'the C4 adapter takes a clean evaluation whose findings are any list'
+    $c4Pending = & $c4Run { @{ result = 'INCOMPLETE'; findings = @(@{ code = 'c4_scan_incomplete' }) } }
+    Assert-R ($c4Pending.result -ceq 'INCOMPLETE' -and (@($c4Pending.codes) -join ',') -ceq 'c4_scan_incomplete') 'the C4 adapter takes an incomplete evaluation'
+
     # The stop classes, directly.
     Same-R (Get-VLiteS8RehearsalStopKind $checkpoint $false) 'checkpoint' 'D4''s stop without an approval'
     Same-R (Get-VLiteS8RehearsalStopKind $afterFoundation $true) 'foundation' 'the foundation''s stop with one'
@@ -744,6 +823,7 @@ function Invoke-VLiteS8Rehearsal {
     $steps = [Collections.Generic.List[object]]::new()
     $gate = New-VLiteS8RehearsalGate $windowStart 10 { [DateTime]::new(2026, 12, 5, 10, 0, 1) } $steps
     Refuses-R { & $gate 'x' } 's8_rehearsal_refused: clock' 'the clock is UTC'
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-rehearsal: $script:Checks checks passed"
 } catch {
     [Console]::Error.WriteLine("s8-rehearsal suite failed: $($_.Exception.Message)")

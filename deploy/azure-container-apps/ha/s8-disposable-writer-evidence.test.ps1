@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -429,6 +431,7 @@ try {
     Assert ($unknown.Count -eq 1 -and $unknown[0].event -ceq 'writer_image_restore_started' -and $unknown[0].interpreted -eq $false) 'Unknown writer_image event dropped silently or interpreted'
     Refuses { ConvertFrom-VLiteS8WitnessLog @('{"event":"writer_image_restore_started","shared_key":"x"}') 'replica-a' $identity } 'key or secret field: shared_key'
     Assert (@(ConvertFrom-VLiteS8WitnessLog @('{"event":"writer_authority_claimed","epoch":2}') 'replica-a' $identity).Count -eq 0) 'Non-witness event treated as a witness'
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-disposable-writer-evidence: $script:Checks checks passed"
 } finally {
     if (Test-Path -LiteralPath (Join-Path $scratch 'linked')) { [IO.Directory]::Delete((Join-Path $scratch 'linked')) }

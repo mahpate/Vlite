@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([string]$Mutation = '')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-github-capture.ps1'
 if ($Mutation) {
     $mutants = @{
@@ -25,6 +27,9 @@ if ($Mutation) {
         deadline = @('if (-not $done)', 'if ($false)')
         auth = @('if ($api) {', 'if ($true) {')
         token = @('if ($tokenOutput.Count -ne 1 -or', 'if ($false -and')
+        live = @('    if ($null -eq $Handler -or $null -eq $TokenSource) {', '    if ($false) {')
+        liveBoth = @('if ($null -eq $Handler -or $null -eq $TokenSource) {', 'if ($null -eq $Handler -and $null -eq $TokenSource) {')
+        liveLoaded = @("if (`$null -eq `${function:Assert-VLiteS8Live}) { throw 's8_live_refused: the GitHub sender (only the command line runs a live default)' }", '$null = 0')
         control = @('# GitHub raw capture.', '# GitHub raw capture. Comment-only control.')
     }
     if (-not $mutants.ContainsKey($Mutation)) { throw "Unknown mutant $Mutation" }
@@ -289,6 +294,23 @@ try {
             Same $native.AutomaticDecompression ([Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate) "Injected native handler decodes gzip and deflate ($round)"
         }
     } finally { $native.Dispose() }
+    # T2-2 (coordinator, batch 73): a sender missing its handler or its token source is a live default. This suite does not
+    # load the command line, so such a sender refuses; under a stand-in for the command line's live switch it is built,
+    # and it asks the switch.
+    $liveRefusal = 's8_live_refused: the GitHub sender (only the command line runs a live default)'
+    foreach ($seams in @(@{}, @{ Handler = [VLiteS8BodyFake.FixtureHandler]::new() }, @{ TokenSource = { $script:Secret } })) {
+        $message = ''
+        try { $null = New-VLiteS8GitHubSender @seams } catch { $message = $_.Exception.Message }
+        Same $message $liveRefusal "T2-2 a GitHub sender missing a seam was built without the live switch: $($seams.Keys -join ',')"
+    }
+    $liveAsked = [Collections.Generic.List[string]]::new()
+    & {
+        function Assert-VLiteS8Live([string]$Default) { $liveAsked.Add($Default) }
+        Assert ((New-VLiteS8GitHubSender) -is [scriptblock]) 'T2-2 the live switch did not let the default GitHub sender be built'
+    }
+    Same ($liveAsked -join ',') 'the GitHub sender' 'T2-2 the default GitHub sender did not ask the live switch'
+    Assert ((New-VLiteS8GitHubSender -Handler ([VLiteS8BodyFake.FixtureHandler]::new()) -TokenSource { $script:Secret }) -is [scriptblock]) 'T2-2 a GitHub sender with both seams was refused'
+    Assert (${function:New-VLiteS8GitHubSender}.ToString().Contains('$value = & gh auth token --hostname github.com 2>$null')) 'T2-2 the default token source is not gh''s'
     foreach ($repo in @('', '../repo', 'owner/.', 'owner/repo/extra', 'owner/repo?x=y')) {
         Refuses { Sources {} $repo } 'repository'
     }
@@ -303,6 +325,7 @@ try {
     foreach ($item in $script:Captured) {
         Assert (-not ($item | Out-String).Contains($script:Secret)) 'Secret leaked in captured stream or exception'
     }
+    Exit-VLiteS8AzGuard $azGuard
     "s8-github-capture.test.ps1: $script:Checks checks passed"
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)

@@ -4,9 +4,19 @@ $script:VLiteS8GoPath = 'deploy/azure-container-apps/ha/s8-go.json'
 $script:VLiteS8GoSchema = 'vlite.s8-go/1'
 $script:VLiteS8GoHours = 72
 $script:VLiteS8GoSkewSeconds = 300
+# The go's modes (coordinator rulings 1 and 2, and batch 73's Run ruling). A record names a nonempty, sorted, unique
+# subset, and the gate asks for one; both compare names ordinally, through this one list.
+$script:VLiteS8GoModes = [string[]]@('Image', 'Rehearsal', 'Run')
 
 function Stop-VLiteS8Go([string]$Rule) {
     throw "s8_go_refused: $Rule"
+}
+
+function Test-VLiteS8GoMode([string]$Name) {
+    foreach ($mode in $script:VLiteS8GoModes) {
+        if ([string]::Equals($Name, $mode, [StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
 }
 
 function New-VLiteS8GoRecord {
@@ -16,8 +26,7 @@ function New-VLiteS8GoRecord {
     $sorted = [string[]]$Modes.Clone()
     [Array]::Sort($sorted, [StringComparer]::Ordinal)
     for ($i = 0; $i -lt $sorted.Length; $i++) {
-        if ((-not [string]::Equals($sorted[$i], 'Image', [StringComparison]::Ordinal) -and
-                -not [string]::Equals($sorted[$i], 'Rehearsal', [StringComparison]::Ordinal)) -or
+        if (-not (Test-VLiteS8GoMode $sorted[$i]) -or
             ($i -gt 0 -and [string]::Equals($sorted[$i], $sorted[$i - 1], [StringComparison]::Ordinal))) { Stop-VLiteS8Go 'record' }
     }
     $names = '"' + ($sorted -join '","') + '"'
@@ -94,7 +103,7 @@ function Read-VLiteS8GoGit {
 
 function Test-VLiteS8Go {
     param([string]$Repository, [string]$Head, [string]$Mode, $Now, [scriptblock]$Git)
-    if (-not [string]::Equals($Mode, 'Image', [StringComparison]::Ordinal) -and -not [string]::Equals($Mode, 'Rehearsal', [StringComparison]::Ordinal)) { Stop-VLiteS8Go 'mode' }
+    if (-not (Test-VLiteS8GoMode $Mode)) { Stop-VLiteS8Go 'mode' }
     if (-not ($Head -cmatch '\A[0-9a-f]{40}\z')) { Stop-VLiteS8Go 'head' }
     if ($Now -isnot [DateTime] -or [int]$Now.Kind -ne [int][DateTimeKind]::Utc) { Stop-VLiteS8Go 'now' }
     if ($null -eq $Git) { $Git = ${function:Invoke-VLiteS8GoGit} }

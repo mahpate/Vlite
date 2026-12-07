@@ -1,15 +1,20 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-log-channel.ps1')
 . (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
 $script:Checks = 0
 # Pre-go lane 1, F1: a live log sender is built for a go mode and candidate, and its first request checks that go itself
 # (Assert-VLiteS8LiveGo, qualify-disposable-writer.ps1, whose own cases are in its suite). This suite's senders run
-# offline, so the check is replaced here, and each call is recorded.
+# offline. T2-2(c) (coordinator, batch 73): the check passes, each call recorded, only around the cases that send through
+# a go-mode sender ($script:PassedGo, then $script:RealLiveGo again); everywhere else the real check stands.
 $script:LiveGoChecks = [Collections.Generic.List[string]]::new()
-function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
+$script:RealLiveGo = ${function:Assert-VLiteS8LiveGo}
+$script:PassedGo = { param([string]$Mode, [string]$CandidateSha) $script:LiveGoChecks.Add("$Mode $CandidateSha") }
 $liveCandidate = 'c' * 40
+$noHandler = { throw 'fixture: the log handler was reached' }
 function Assert($Value, [string]$Message) {
     $script:Checks++
     if (-not $Value) { throw $Message }
@@ -464,8 +469,9 @@ Assert ($f.Send.State.Urls.Count -eq 0) 'a probe input refusal sent a request'
 
 # The live sender is GET-only and refuses every other URL before any token use.
 Assert (((Get-VLiteS8LogTokenArguments) -join ' ') -ceq "account get-access-token --subscription $script:VLiteS8Subscription --resource https://api.loganalytics.io --query accessToken --output tsv --only-show-errors") 'the token is for the query API on the S8 subscription'
+${function:Assert-VLiteS8LiveGo} = $script:PassedGo
 $runner = @{ Calls = [Collections.Generic.List[string]]::new() }
-$sender = New-VLiteS8LogSender -GoMode Rehearsal -CandidateSha $liveCandidate -TokenRunner ({ param([string[]]$Arguments) $runner.Calls.Add($Arguments -join ' '); throw 'fixture: token runner reached' }.GetNewClosure())
+$sender = New-VLiteS8LogSender -GoMode Rehearsal -CandidateSha $liveCandidate -Handler $noHandler -TokenRunner ({ param([string[]]$Arguments) $runner.Calls.Add($Arguments -join ' '); throw 'fixture: token runner reached' }.GetNewClosure())
 Assert ($sender.Ast.ParamBlock.Parameters.Count -eq 1 -and $sender.Ast.ParamBlock.Parameters[0].Name.VariablePath.UserPath -ceq 'Url') 'the sender takes a URL and nothing else: no method'
 $base = "https://api.loganalytics.io/v1/workspaces/$script:Workspace/query"
 foreach ($url in @('https://management.azure.com/subscriptions/x/query?query=a&timespan=PT1H',
@@ -492,7 +498,7 @@ foreach ($url in @($script:BindingUrl, $longest, $script:AccessUrl)) {
 }
 Assert ($runner.Calls.Count -eq 3 -and $runner.Calls[0] -ceq ((Get-VLiteS8LogTokenArguments) -join ' ')) 'the token runner gets the pinned arguments'
 foreach ($token in @('', 'two words', $null)) {
-    $bad = New-VLiteS8LogSender -GoMode Rehearsal -CandidateSha $liveCandidate -TokenRunner ({ param([string[]]$Arguments) $token }.GetNewClosure())
+    $bad = New-VLiteS8LogSender -GoMode Rehearsal -CandidateSha $liveCandidate -Handler $noHandler -TokenRunner ({ param([string[]]$Arguments) $token }.GetNewClosure())
     Refuses { & $bad $script:BindingUrl } 'token'
 }
 # Pre-go lane 1, F1: the default channel has no sender without a go mode and candidate, so it refuses when built. A
@@ -501,11 +507,18 @@ foreach ($case in @(@{}, @{ GoMode = 'Cleanup'; CandidateSha = $liveCandidate },
     Assert ((Get-Message { New-VLiteS8LogSender @case }) -cmatch '\As8_go_refused: live: no (go mode|candidate)') 'a log sender was built without a go mode and candidate'
 }
 Assert ((Get-Message { New-VLiteS8LogChannel $script:Workspace }) -ceq 's8_go_refused: live: no go mode ') 'the default channel built a sender without a go'
+# T2-2 (coordinator, batch 73): the sender's own token runner (the Azure CLI) and handler are live defaults. In process,
+# where only the command line sets the live switch (VLiteS8Live, qualify-disposable-writer.ps1), a sender missing either
+# seam refuses once its go mode and candidate are admitted, before anything runs; with both it is built.
+foreach ($seams in @(@{}, @{ TokenRunner = { param([string[]]$Arguments) 'fixture-log-token' } }, @{ Handler = $noHandler })) {
+    Assert ((Get-Message { New-VLiteS8LogSender -GoMode Rehearsal -CandidateSha $liveCandidate @seams }) -ceq 's8_live_refused: the log sender (only the command line runs a live default)') "T2-2 a log sender missing a seam was built in process: $((@($seams.Keys)) -join ',')"
+}
+Assert ((New-VLiteS8LogSender -GoMode Run -CandidateSha $liveCandidate -Handler $noHandler -TokenRunner { param([string[]]$Arguments) 'fixture-log-token' }) -is [scriptblock]) 'T2-2 a log sender with both seams was refused'
 $runner.Calls.Clear()
 $goSeen = $script:LiveGoChecks.Count
 & {
     function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha"); throw 's8_go_refused: fixture' }
-    $gated = New-VLiteS8LogSender -GoMode Image -CandidateSha $liveCandidate -TokenRunner ({ param([string[]]$Arguments) $runner.Calls.Add('token'); 'fixture-log-token' }.GetNewClosure())
+    $gated = New-VLiteS8LogSender -GoMode Image -CandidateSha $liveCandidate -Handler $noHandler -TokenRunner ({ param([string[]]$Arguments) $runner.Calls.Add('token'); 'fixture-log-token' }.GetNewClosure())
     foreach ($url in @('https://management.azure.com/subscriptions/x', $script:BindingUrl)) {
         Assert ((Get-Message { & $gated $url }) -ceq 's8_go_refused: fixture') 'a refused go did not stop the log sender first'
     }
@@ -516,6 +529,7 @@ foreach ($url in @($script:BindingUrl, $script:AccessUrl)) {
     Assert ((Get-Message { & $sender $url }) -ceq 'fixture: token runner reached') 'a passed go stopped the log sender'
 }
 Assert ($script:LiveGoChecks.Count -eq $goSeen) 'a passed go was checked again'
+${function:Assert-VLiteS8LiveGo} = $script:RealLiveGo
 # By construction: outside comments the module never names another method, ARM, the log stream or az monitor.
 $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 's8-log-channel.ps1'))
 $tokens = $null
@@ -834,6 +848,7 @@ $deadlineFailures = [Collections.Generic.List[string]]::new()
 function Deadline([string]$Name, [scriptblock]$Test) {
     try { & $Test } catch { $deadlineFailures.Add("$Name : $($_.Exception.Message)") }
 }
+${function:Assert-VLiteS8LiveGo} = $script:PassedGo
 function New-FakeSender([object[]]$Responses, [int]$Deadline = 250) {
     # The live sender, its token a fixture's and its handler a FixtureHandler that answers $Responses in order.
     $handler = [VLiteS8BodyFake.FixtureHandler]::new()
@@ -946,7 +961,13 @@ Deadline 'the whole preflight: an ARM read past its body deadline refuses at onc
         $f.Send.State.Urls.Count -eq 2 -and $f.Publisher.Store.Count -eq 0) 'the buffered preflight did not pass after one late query body, keeping the deciding bytes'
 }
 if ($deadlineFailures.Count) { throw "ruling 5: $($deadlineFailures.Count) failing cases: $($deadlineFailures -join '; ')" }
+${function:Assert-VLiteS8LiveGo} = $script:RealLiveGo
+# T2-2(c): outside the regions that pass it, the go check is the real one, which refuses a mode that is not live.
+$goRefusal = ''
+try { Assert-VLiteS8LiveGo 'Postflight' ('0' * 40) } catch { $goRefusal = $_.Exception.Message }
+Assert ($goRefusal -ceq 's8_go_refused: live: no go mode Postflight') "T2-2 the go passes outside the regions that need it: '$goRefusal'"
 
+if (-not $Mutants) { Exit-VLiteS8AzGuard $azGuard }
 Write-Output "s8-log-channel: $script:Checks checks passed"
 
 if ($Mutants) {
@@ -1084,4 +1105,5 @@ if ($Mutants) {
             }
         }
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    Exit-VLiteS8AzGuard $azGuard
 }

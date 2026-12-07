@@ -17,7 +17,7 @@ with no answer, within the poll's own bound, and any other read fails. A poll wi
 nothing: it is never a job create's terminal body (ruling 2), and never an absence.
 
 Every path is under the S8 subscription; PUT and DELETE only reach the exact plan-owned IDs the
-transport was built with, never an original or the reused environment. The one POST is Jobs_Start
+transport was built with, never an original or the reused environment. One POST is Jobs_Start
 on an owned job, with no body, so the job runs its own admitted template; its executions are read
 only on owned jobs. EnvironmentUsages reads only the reused environment's usages list. Inventory follows
 decision 20(e):
@@ -47,6 +47,11 @@ with GETs only before ProbePut returns. ProbeCreation answers that creation's ma
 ProbeList admits only owned app revisions or job executions and same-endpoint, pinned-version continuations.
 ReadRaw with an explicit GET method uses the same probe target and pin checks; the four newly admitted exact paths
 also require that explicit probe request.
+The campaign's requests (batch 73, dd009-s8-campaign-seams.md): the only other POST is RevisionAction, on a transport
+built with -RunFaultIds, the run's own w0 and gw (owned, named for a run token, once each). It restarts, deactivates
+or activates one revision of one of them, by the app's revision grammar, with no body: one exchange, never replayed.
+No other transport admits one, and Invoke-VLiteS8Arm refuses any other revision POST. ReadReplicas is one GET of one
+revision's replicas list on an owned container app. RunFaultTargets names the fault apps locally, with no request.
 Conditional requests and systemData detect collisions/replacements where the provider supports
 them; exclusive write use of the resource group is still required. Accepted async operations are
 journaled through onAccepted, URL and kind, before polling a validated ARM operation URL to
@@ -178,8 +183,9 @@ function Get-VLiteS8ArmErrorCode([string]$Body) {
 
 function Invoke-VLiteS8Arm($State, [string]$Method, [string]$Path, [string]$Body, $Headers = @{}) {
     if ($Method -cnotin @('GET', 'PUT', 'DELETE', 'POST')) { throw 'unsupported ARM method' }
-    if ($Method -ceq 'POST' -and $Path -cnotmatch '/providers/Microsoft\.App/jobs/[a-z0-9-]{2,32}/start\?api-version=\d{4}-\d{2}-\d{2}\z') {
-        throw 'unsupported ARM method: a POST only starts a job'
+    if ($Method -ceq 'POST' -and $Path -cnotmatch '/providers/Microsoft\.App/jobs/[a-z0-9-]{2,32}/start\?api-version=\d{4}-\d{2}-\d{2}\z' -and
+        -not (Test-VLiteS8ArmRevisionActionPath $State $Path)) {
+        throw 'unsupported ARM method: a POST only starts a job or takes a Run fault app''s revision action'
     }
     if (-not $Path.StartsWith("/subscriptions/$script:VLiteS8Subscription/", [StringComparison]::Ordinal) -or
         $Path -match '[\s#\\]') { throw 'ARM path outside the S8 subscription' }
@@ -998,16 +1004,83 @@ function Read-VLiteS8ArmRaw($State, [string]$Path) {
     return @{ status = $response.StatusCode; bytes = $bytes; headers = $headers }
 }
 
+function Test-VLiteS8ArmRevisionActionPath($State, [string]$Path) {
+    # Invoke-VLiteS8Arm's own gate for the one other POST: a revision action on a Run fault app's own revision
+    # (-RunFaultIds), exactly as Get-VLiteS8ArmRevisionPath writes it. A state with no fault app admits none.
+    if ($Path.Length -gt 1024) { return $false }
+    foreach ($id in $State['RunFaults']) {
+        $name = $id.Substring($id.LastIndexOf([char]'/') + 1)
+        $action = '\A' + [regex]::Escape("$id/revisions/$name--") + '[a-z0-9]+(?:-[a-z0-9]+)*/(?:restart|activate|deactivate)\?api-version='
+        if ($Path -cmatch ($action + [regex]::Escape($script:VLiteS8ArmApi['Microsoft.App/containerApps']) + '\z')) { return $true }
+    }
+    return $false
+}
+
+function Assert-VLiteS8ArmCampaignRequest($Request, [string[]]$Fields) {
+    # The campaign's requests carry exactly these fields, by ordinal name.
+    $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($field in $Fields) { $null = $allowed.Add($field) }
+    if ($Request.Count -ne $allowed.Count) { throw 's8_arm_refused: campaign request fields' }
+    foreach ($key in @($Request.Keys)) {
+        if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_arm_refused: campaign request fields' }
+    }
+}
+
+function Get-VLiteS8ArmRevisionPath([string]$Id, $Revision, [string]$Suffix) {
+    # One revision's action or replicas path on an app: <app ID>/revisions/<revision>/<suffix>, the revision being the
+    # app's name, two hyphens and a lower-case suffix, at most 128 characters.
+    $name = $Id.Substring($Id.LastIndexOf([char]'/') + 1)
+    $grammar = '\A' + [regex]::Escape($name) + '--[a-z0-9]+(?:-[a-z0-9]+)*\z'
+    if ($Revision -isnot [string] -or $Revision.Length -gt 128 -or $Revision -cnotmatch $grammar) { throw 's8_arm_refused: revision' }
+    return "$Id/revisions/$Revision/$($Suffix)?api-version=$($script:VLiteS8ArmApi['Microsoft.App/containerApps'])"
+}
+
+function Invoke-VLiteS8ArmRevisionAction($State, $Request) {
+    # RevisionAction: restart, deactivate or activate one revision of a Run fault app. One POST with no body, never
+    # replayed; only a transport built with -RunFaultIds takes one.
+    Assert-VLiteS8ArmCampaignRequest $Request @('action', 'id', 'revision', 'verb')
+    if ($State.RunFaults.Count -eq 0) { throw 's8_arm_refused: revision action: not a Run transport' }
+    if ($Request['id'] -isnot [string] -or -not $State.RunFaults.Contains($Request['id'])) { throw 's8_arm_refused: revision action: target' }
+    if ($Request['verb'] -isnot [string] -or [Array]::IndexOf([string[]]@('restart', 'activate', 'deactivate'), $Request['verb']) -lt 0) {
+        throw 's8_arm_refused: revision action: verb'
+    }
+    $path = Get-VLiteS8ArmRevisionPath $Request['id'] $Request['revision'] $Request['verb']
+    return (ConvertTo-VLiteS8ArmRawReply (Invoke-VLiteS8Arm $State 'POST' $path $null))
+}
+
+function Read-VLiteS8ArmReplicas($State, $Request) {
+    # ReadReplicas: one GET of one revision's replicas list on an owned container app.
+    Assert-VLiteS8ArmCampaignRequest $Request @('action', 'id', 'revision')
+    $id = $Request['id']
+    if ($id -isnot [string] -or -not $State.Owned.Contains($id) -or
+        -not [string]::Equals((Get-VLiteS8ArmType $id), 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) {
+        throw 's8_arm_refused: replicas: target'
+    }
+    $path = Get-VLiteS8ArmRevisionPath $id $Request['revision'] 'replicas'
+    return (ConvertTo-VLiteS8ArmRawReply (Invoke-VLiteS8Arm $State 'GET' $path $null))
+}
+
+function Get-VLiteS8ArmRunFaultTargets($State, $Request) {
+    # RunFaultTargets: the Run fault apps, ordinally sorted, item by item (callers use @()); a local answer.
+    Assert-VLiteS8ArmCampaignRequest $Request @('action')
+    $targets = [string[]]@($State.RunFaults)
+    [Array]::Sort($targets, [StringComparer]::Ordinal)
+    return $targets
+}
+
 function New-VLiteS8ArmTransport {
     # OwnedIds are the plan's exact resource and grant IDs: the only IDs PUT or DELETE may reach,
     # and, with the originals and both groups, the spellings readback IDs are mapped back to.
+    # RunFaultIds (batch 73) are given to Run's transport only: the run's own w0 and gw, the only apps a
+    # RevisionAction reaches. Without them, no revision action is admitted.
     param(
         [Parameter(Mandatory)][scriptblock]$Send,
         [Parameter(Mandatory)][string[]]$OwnedIds,
         [string[]]$RunTokens = @(),
         [scriptblock]$Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
         [ValidateRange(1, 300)][int]$PollSeconds = 10,
-        [ValidateRange(1, 7200)][int]$DeadlineSeconds = 1800
+        [ValidateRange(1, 7200)][int]$DeadlineSeconds = 1800,
+        [string[]]$RunFaultIds = @()
     )
     $originalIds = @($script:VLiteS8Originals | ForEach-Object { $_.id })
     $owned = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -1025,10 +1098,17 @@ function New-VLiteS8ArmTransport {
     foreach ($token in $RunTokens) {
         if ([string]::IsNullOrWhiteSpace($token) -or $token.Length -lt 8) { throw 'run reference tokens must be specific' }
     }
+    $runFaults = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $faultApp = '\A' + [regex]::Escape("$script:VLiteS8Root/providers/Microsoft.App/containerApps/vha-s8-") + '([0-9a-f]{12})-(?:w0|gw)\z'
+    foreach ($id in $RunFaultIds) {
+        $match = [regex]::Match([string]$id, $faultApp)
+        if (-not $match.Success -or -not $owned.Contains($id) -or [Array]::IndexOf([string[]]@($RunTokens), $match.Groups[1].Value) -lt 0 -or
+            -not $runFaults.Add($id)) { throw 'run fault IDs must be the run''s own w0 and gw apps' }
+    }
     $state = @{ Send = $Send; Owned = $owned; Known = $known; KnownTypes = $knownTypes; RunTokens = @($RunTokens); Sleep = $Sleep
         PollSeconds = $PollSeconds; DeadlineSeconds = $DeadlineSeconds; Operations = @{}; TerminalBodies = @{}
         Settled = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        Created = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) }
+        Created = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal); RunFaults = $runFaults }
     return {
         param([Collections.IDictionary]$Request)
         if ($Request.action -ceq 'Inventory') { return (Get-VLiteS8ArmInventory $state $Request.environmentId) }
@@ -1073,6 +1153,9 @@ function New-VLiteS8ArmTransport {
         if ([string]::Equals($Request.action, 'ProbePut', [StringComparison]::Ordinal)) { return (Invoke-VLiteS8ArmProbePut $state $Request) }
         if ([string]::Equals($Request.action, 'ProbeCreation', [StringComparison]::Ordinal)) { return (Get-VLiteS8ArmProbeCreationMarkers $state $Request) }
         if ([string]::Equals($Request.action, 'ProbeList', [StringComparison]::Ordinal)) { return (Get-VLiteS8ArmProbeList $state $Request) }
+        if ([string]::Equals($Request.action, 'RevisionAction', [StringComparison]::Ordinal)) { return (Invoke-VLiteS8ArmRevisionAction $state $Request) }
+        if ([string]::Equals($Request.action, 'ReadReplicas', [StringComparison]::Ordinal)) { return (Read-VLiteS8ArmReplicas $state $Request) }
+        if ([string]::Equals($Request.action, 'RunFaultTargets', [StringComparison]::Ordinal)) { return (Get-VLiteS8ArmRunFaultTargets $state $Request) }
         if ($Request.action -ceq 'ReadRaw') {
             $newExact = $Request.path -cmatch '/(?:Microsoft\.ContainerRegistry/registries/[^/?]+|Microsoft\.App/(?:containerApps|jobs)/[^/?]+|Microsoft\.Authorization/roleAssignments/[^/?]+)\?'
             if ($Request.Contains('method') -or $newExact) {
@@ -1133,38 +1216,58 @@ function New-VLiteS8ArmSender {
     # The live Send: an Azure CLI token for the S8 subscription (refreshed every four minutes) and
     # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does. Its body is read
     # by Read-VLiteS8BoundedBody, within the byte cap and BodyDeadlineMilliseconds (coordinator ruling 5). Handler
-    # returns the HttpMessageHandler for one request and exists for the suites; by default it is the live
-    # HttpClientHandler without redirects. Pre-go lane 1, F1: it is built for exactly one of two uses. -GoMode Image or
-    # Rehearsal with the candidate: its first request, before its token, checks the go itself (New-VLiteS8LiveGoCheck,
+    # returns the HttpMessageHandler for one request, and TokenRunner(arguments) returns the token; both exist for the
+    # suites, and by default they are the live HttpClientHandler without redirects and the Azure CLI. T2-2 (coordinator,
+    # batch 73): a sender missing either seam is a live default, built only under the command line's live switch
+    # (Assert-VLiteS8Live, qualify-disposable-writer.ps1). Pre-go lane 1, F1: it is built for exactly one of two uses. -GoMode Image,
+    # Rehearsal or Run with the candidate: its first request, before its token, checks the go itself (New-VLiteS8LiveGoCheck,
     # qualify-disposable-writer.ps1). -ReadDelete, for Postflight and Cleanup, which need no go: it sends only GET and
-    # DELETE, and refuses anything else before its token.
+    # DELETE, and refuses anything else before its token. Batch 73 (coordinator ruling 4): only a sender built for the Run
+    # go takes a revision action; any other refuses a POST that names a revision, in any case, before its go and token.
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$Handler = $null,
         [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8ArmBodySeconds,
-        [string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete)
+        [string]$GoMode, [string]$CandidateSha, [switch]$ReadDelete, [scriptblock]$TokenRunner = $null)
     if ([string]::IsNullOrEmpty($GoMode) -eq (-not $ReadDelete)) { throw 's8_arm_refused: a live ARM sender is built either -GoMode or -ReadDelete' }
     if ($ReadDelete) {
         $gate = {
-            param([string]$Method)
+            param([string]$Method, [string]$Path)
             if (-not ([string]::Equals($Method, 'GET', [StringComparison]::Ordinal) -or [string]::Equals($Method, 'DELETE', [StringComparison]::Ordinal))) {
                 throw "s8_arm_refused: a read-and-delete sender sends no $Method"
             }
         }
     } else {
         $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
-        $gate = { param([string]$Method) & $check }.GetNewClosure()
+        $revisions = [string]::Equals($GoMode, 'Run', [StringComparison]::Ordinal)
+        $gate = {
+            param([string]$Method, [string]$Path)
+            if (-not $revisions -and [string]::Equals($Method, 'POST', [StringComparison]::OrdinalIgnoreCase) -and
+                ([string]$Path).IndexOf('/revisions/', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw 's8_arm_refused: a revision action goes only through the Run go''s sender'
+            }
+            & $check
+        }.GetNewClosure()
+    }
+    if ($null -eq $TokenRunner -or $null -eq $Handler) { Assert-VLiteS8Live 'the ARM sender' }
+    if ($null -eq $TokenRunner) {
+        $TokenRunner = {
+            param([string[]]$Arguments)
+            $output = & az @Arguments 2>$null
+            if ($LASTEXITCODE -ne 0) { return '' }
+            return ($output -join '')
+        }
     }
     $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
         MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
         Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}; ReadBody = ${function:Read-VLiteS8BoundedBody}
-        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Gate = $gate }
+        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Gate = $gate; TokenRunner = $TokenRunner }
     return {
         param([string]$Method, [string]$Path, [string]$Body, $Headers = @{})
-        & $limits.Gate $Method
+        & $limits.Gate $Method $Path
         if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
         if ($null -eq $limits.Token -or ([DateTime]::UtcNow - $limits.TokenAt).TotalMinutes -gt 4) {
-            $output = & az @($limits.TokenArguments) 2>$null
-            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($output -join ''))) { throw 'no ARM token for the S8 subscription' }
-            $limits.Token = ($output -join '').Trim()
+            $token = [string](& $limits.TokenRunner $limits.TokenArguments)
+            if ([string]::IsNullOrWhiteSpace($token)) { throw 'no ARM token for the S8 subscription' }
+            $limits.Token = $token.Trim()
             $limits.TokenAt = [DateTime]::UtcNow
         }
         if ($null -ne $limits.Handler) { $handler = & $limits.Handler }

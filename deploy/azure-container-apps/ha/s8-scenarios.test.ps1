@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -252,6 +254,8 @@ try {
     # Ruling B: set_readers' first gate for the seeded tenant, from the code order.
     # (1) The work verb without --authority-target-file is Command::Work, which runs work: a thin
     # wrapper that hands work_with no transfer authority (S5's transfer verbs, decision 23(a)).
+    # The command line's verbs are run_to's arms (run is run_to writing to stdout; decision 41
+    # amendment A), and work also hands work_with a fresh sink that only a transfer's work fills.
     # work_with sweeps cancelled releases, reading the published control state, then routes only
     # a Transfer away (work_transfer, or transfer_cli_only without an authority), then selects. Its
     # only other exit before worker::work is a malformed ID's refusal, before the sweep (E4c).
@@ -259,13 +263,13 @@ try {
     # the row names --operation, and it runs a selected reader change through readers::run, with
     # no exit in between.
     $admin = 'src/server/tenant_provisioning/admin.rs'
-    $verbs = Get-RustFunction $admin 'pub(super) fn run('
+    $verbs = Get-RustFunction $admin 'pub(super) fn run_to('
     $workArm = (Get-SourceLines $verbs @('Command::Work {'))[0]
     Assert ($workArm -ge 0 -and (@($verbs[$workArm..($workArm + 4)]) -join ' ') -ceq 'Command::Work { operation, attempt, client_id, } => work(') 'The work verb no longer runs work: re-derive S8-09-set-readers'
     $wrapper = Get-RustFunction $admin 'pub(super) fn work('
     $delegation = (Get-SourceLines $wrapper @(') -> Result<Value, ApiError> {'))[0]
     Assert ($delegation -ge 0 -and (@($wrapper | Select-Object -Skip ($delegation + 1)) -join ' ') -ceq
-        'work_with( deployments, log, proofs, adapter, operation, None, attempt, &transfer::Unqualified, now, ) }') 'work no longer only hands work_with no transfer authority and the refusing production suffix runner: re-derive S8-09-set-readers'
+        'work_with( deployments, log, proofs, adapter, operation, None, attempt, &transfer::Unqualified, now, &mut Worked::default(), ) }') 'work no longer only hands work_with no transfer authority and the refusing production suffix runner: re-derive S8-09-set-readers'
     $workWith = Get-RustFunction $admin 'fn work_with('
     $withAnchors = @('super::worker::release_cancelled(', 'match (intent.kind() == Kind::Transfer, authority) {', '(false, None) => {}', 'let Some(done) = super::worker::work(')
     Assert (Test-SourceOrder $workWith $withAnchors) 'work_with no longer sweeps, then routes only a Transfer away, then selects: re-derive S8-09-set-readers'
@@ -549,6 +553,7 @@ try {
     ${function:Get-VLiteS8FaultActions} = { param($Plan, $Fault) [ordered]@{ method = 'POST'; path = "$jobId/revisions/<revision>/restart?api-version=2024-03-01" } }
     Refuses { Get-VLiteS8ScenarioTable $plan } 'reaches beyond w0 and gw of this run'
     ${function:Get-VLiteS8FaultActions} = $faultActions
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-scenarios: $script:Checks checks passed"
 } finally {
     ${function:Get-VLiteS8FaultActions} = $faultActions

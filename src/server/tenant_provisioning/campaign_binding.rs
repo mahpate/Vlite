@@ -425,6 +425,19 @@ pub(super) fn line<T: Serialize>(marker: &str, value: &T) -> Result<String, ApiE
     Ok(line)
 }
 
+/// Writes `value`'s [`line`] under `marker` to `out`, with its newline,
+/// and flushes it (decision 41 amendment A's lines).
+pub(super) fn write_line<T: Serialize>(
+    out: &mut dyn std::io::Write,
+    marker: &str,
+    value: &T,
+) -> Result<(), ApiError> {
+    let text = line(marker, value)?;
+    out.write_all(format!("{text}\n").as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(crate::server::internal)
+}
+
 /// The verb (frozen by item 0 amendment 2; amendment 3 adds the third and
 /// fourth lines). The control target and the authority target are the
 /// files the CLI was given. `operations` holds the operation records beside

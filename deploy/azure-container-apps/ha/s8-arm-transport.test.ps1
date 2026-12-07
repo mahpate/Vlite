@@ -1,5 +1,7 @@
 param([switch]$Mutants, [switch]$ProbeOnly)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
 . (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
@@ -17,10 +19,13 @@ function ConvertTo-ErrorBody([string]$Code) { ConvertTo-Json -InputObject @{ err
 function Get-Writes($Arm) { @($Arm.Requests | Where-Object { $_.method -cne 'GET' }) }
 # Pre-go lane 1, F1: a live sender built for a go mode checks the go itself before its first request
 # (Assert-VLiteS8LiveGo, qualify-disposable-writer.ps1, whose own cases are in its suite). This suite's live senders run
-# offline against fixture handlers, so the check is shadowed here, and counted.
+# offline against fixture handlers and token runners. T2-2(c) (coordinator, batch 73): the go passes, each check counted,
+# only inside the cases that send through a go-mode sender, each of which shadows the check in its own scope; everywhere
+# else the real check stands.
 $script:LiveGoChecks = [Collections.Generic.List[string]]::new()
-function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
 $liveCandidate = 'c' * 40
+$fixtureToken = { param([string[]]$Arguments) 'fixture-arm-token' }
+$fixtureHandler = { [VLiteS8BodyFake.FixtureHandler]::new() }
 function New-ProbeCreation([string]$Id, [string]$Operation, [string]$Secret = '') {
     # A create body as Invoke-VLiteS8Transport sends one: canonical JSON with the type's markers (a grant's description,
     # a container's metadata, or tags), and for an app or job a secret value that no readback returns.
@@ -437,11 +442,11 @@ function Test-ProbeTransport {
         subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group }).Count -eq 1) 'fake app revisions unavailable'
     Assert (@(& $fakeTransport @{ action = 'ProbeList'; method = 'GET'; path = "$($ids.job)/executions?api-version=2024-03-01"
         subscriptionId = $subscription; resourceGroup = $script:VLiteS8Group }).Count -eq 0) 'fake empty executions unavailable'
+    # T2-2(c): the live probes send through a Rehearsal sender, so its go passes here, and only here in this function.
+    function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
     $handler = [VLiteS8BodyFake.FixtureHandler]::new()
-    $sender = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds 75 -GoMode Rehearsal -CandidateSha $liveCandidate
+    $sender = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $fixtureToken -BodyDeadlineMilliseconds 75 -GoMode Rehearsal -CandidateSha $liveCandidate
     $limits = $sender.Module.SessionState.PSVariable.GetValue('limits')
-    if ($limits.Handler -isnot [scriptblock]) { throw 'probe fixture: no offline handler seam' }
-    $limits.Token = 'offline-fixture'; $limits.TokenAt = [DateTime]::UtcNow
     $live = New-VLiteS8ArmTransport -Send $sender -OwnedIds $owned -Sleep $sleep
     # The live transport's own creation first: the create's 201, then the exact GET that confirms it.
     $present = $utf8.GetBytes((ConvertTo-Json -Compress -Depth 10 @{ id = $ids.apps.w0; properties = @{ provisioningState = 'Succeeded' } }))
@@ -594,10 +599,11 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
         }
         foreach ($file in $hashes.Keys) { Assert ((Get-FileHash $file).Hash -ceq $hashes[$file]) "mutants changed $file" }
         if ($wrong.Count -gt 0) { throw "probe mutants wrong: $($wrong -join '; ')" }
+        Exit-VLiteS8AzGuard $azGuard
         Write-Output "s8-arm-transport probe mutants: $killed killed, $survived control survived; checkout unchanged"
         return
     }
-    if ($ProbeOnly) { Write-Output "s8-arm-transport probes: $script:Checks checks passed"; return }
+    if ($ProbeOnly) { Exit-VLiteS8AzGuard $azGuard; Write-Output "s8-arm-transport probes: $script:Checks checks passed"; return }
 
     # Exact IDs: every plan entry maps to its ARM type; nothing broader or differently spelled does.
     foreach ($entry in @($resources) + @($grants)) {
@@ -1805,21 +1811,14 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
         Assert ($exact.Message -ceq '' -and $exact.Result.Length -eq 64) "R5 a body of exactly the cap was refused: '$($exact.Message)'"
     }
     Safety 'R5 the live ARM sender reads its body through the bounded read' {
-        # The token is seeded where the sender keeps it, so Azure CLI never runs; az is shadowed in case it would.
-        function global:az { throw 'fixture: az must not run' }
-        try {
+        # The token comes from the token runner's seam, so the Azure CLI never runs (T2-2, batch 73).
+        & {
+            function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
             $handler = [VLiteS8BodyFake.FixtureHandler]::new()
             # Two senders on one handler: a body that must arrive whole is read with a deadline no machine load reaches
             # (a stall still ends at the fake's outer bound), and the stalls with a short one.
-            $patient = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds 30000 -GoMode Rehearsal -CandidateSha $liveCandidate
-            $sender = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds 250 -GoMode Rehearsal -CandidateSha $liveCandidate
-            foreach ($live in @($patient, $sender)) {
-                $limits = $live.Module.SessionState.PSVariable.GetValue('limits')
-                # A sender without the handler seam would reach management.azure.com: stop before any request.
-                if ($limits -isnot [Collections.IDictionary] -or $limits['Handler'] -isnot [scriptblock]) { throw 'R5 the live sender took no handler seam; nothing was sent' }
-                $limits.Token = 'fixture-arm-token'
-                $limits.TokenAt = [DateTime]::UtcNow
-            }
+            $patient = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $fixtureToken -BodyDeadlineMilliseconds 30000 -GoMode Rehearsal -CandidateSha $liveCandidate
+            $sender = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $fixtureToken -BodyDeadlineMilliseconds 250 -GoMode Rehearsal -CandidateSha $liveCandidate
             $path = "$root/resources?api-version=2021-04-01"
             $text = '{"name":"caf' + [char]0xE9 + '","value":[]}'
             $handler.Enqueue((New-VLiteS8FakeResponse 200 @{ 'x-ms-request-id' = 'r5' } (New-VLiteS8FakeBody ($utf8.GetBytes($text)) -Chunk 5 -DelayMilliseconds 5)))
@@ -1844,7 +1843,7 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
             $handler.Enqueue((New-VLiteS8FakeResponse 200 @{} (New-VLiteS8FakeBody ([byte[]]::new(16MB + 1)))))
             Refuses { & $sender 'GET' $path $null @{} } '\Aoversized ARM response\z'
             Assert ($handler.Requests.Count -eq 7 -and @($handler.Authorizations | Where-Object { $_ -cne 'Bearer fixture-arm-token' }).Count -eq 0) 'R5 the live sender sent another request or another token'
-        } finally { Remove-Item -LiteralPath 'Function:\az' }
+        }
     }
     Safety 'R5 a write whose body passes its deadline is Unknown and never replayed' {
         # Each write took effect at ARM, then its response body stalled: the transport throws the pinned error.
@@ -2193,18 +2192,10 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
     $transport = New-VLiteS8ArmTransport -Send $lateSend -OwnedIds $owned -RunTokens @($runId) -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
     Refuses { & $transport @{ action = 'ReadRaw'; path = "$($environment)?api-version=2024-03-01" } } ('\A' + [regex]::Escape($late) + '\z')
     Assert ($arm.Requests.Count -eq 1 -and $script:Sleeps.Count -eq 0) 'ReadRaw repeated, or waited on, a read whose body passed its deadline'
-    function global:az { throw 'fixture: az must not run' }
-    try {
+    & {
         $handler = [VLiteS8BodyFake.FixtureHandler]::new()
-        $patient = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds 30000 -ReadDelete
-        $hasty = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -BodyDeadlineMilliseconds 250 -ReadDelete
-        foreach ($live in @($patient, $hasty)) {
-            $limits = $live.Module.SessionState.PSVariable.GetValue('limits')
-            # A sender without the handler seam would reach management.azure.com: stop before any request.
-            if ($limits -isnot [Collections.IDictionary] -or $limits['Handler'] -isnot [scriptblock]) { throw 'ReadRaw: the live sender took no handler seam; nothing was sent' }
-            $limits.Token = 'fixture-arm-token'
-            $limits.TokenAt = [DateTime]::UtcNow
-        }
+        $patient = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $fixtureToken -BodyDeadlineMilliseconds 30000 -ReadDelete
+        $hasty = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $fixtureToken -BodyDeadlineMilliseconds 250 -ReadDelete
         $path = "$($environment)?api-version=2024-03-01"
         $octets = [byte[]](@(0xEF, 0xBB, 0xBF) + $utf8.GetBytes('{"id":"' + $environment + '","note":"caf' + [char]0xE9 + ' ' + [char]0x2603 + '"}'))
         $handler.Enqueue((New-VLiteS8FakeResponse 200 @{ 'x-ms-request-id' = 'raw' } (New-VLiteS8FakeBody $octets -Chunk 7 -DelayMilliseconds 2)))
@@ -2218,42 +2209,86 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
         $outcome = Measure-VLiteS8Read { & $transport @{ action = 'ReadRaw'; path = $path } }
         Assert ($outcome.Message -ceq $late -and $outcome.Milliseconds -lt $outer -and $response.Content.Disposed -and -not $stalled.OuterBoundReached) "ReadRaw through the live sender did not fail at its body deadline: '$($outcome.Message)'"
         Assert ($handler.Requests.Count -eq 2 -and $handler.Requests[1] -ceq "GET https://management.azure.com$path" -and $script:Sleeps.Count -eq 0) 'ReadRaw through the live sender repeated the late read, or sent another request'
-    } finally { Remove-Item -LiteralPath 'Function:\az' }
+    }
     # Pre-go lane 1, F1: a live ARM sender is built for exactly one use. For a go mode, its first request checks the go,
     # before its token, and a refusal sends nothing; once passed, the check is not repeated. Read-and-delete, for
     # Postflight and Cleanup, needs no go and sends only GET and DELETE, refusing any other method before its token.
-    function global:az { throw 'fixture: the token was asked for' }
-    try {
+    # The token runner's seam records each request for a token, with its arguments, and refuses it (T2-2: never az).
+    $tokenAsks = [Collections.Generic.List[string]]::new()
+    $askToken = { param([string[]]$Arguments) $tokenAsks.Add($Arguments -join ' '); throw 'fixture: the token was asked for' }.GetNewClosure()
+    & {
+        # T2-2(c): the go passes in this block, where the Rehearsal sender sends; the go-refusal cases shadow it in turn.
+        function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
         foreach ($case in @(@{}, @{ GoMode = 'Image'; CandidateSha = $liveCandidate; ReadDelete = $true })) {
             Refuses { New-VLiteS8ArmSender @case } '\As8_arm_refused: a live ARM sender is built either -GoMode or -ReadDelete\z'
         }
-        Refuses { New-VLiteS8ArmSender -GoMode Run -CandidateSha $liveCandidate } '\As8_go_refused: live: no go mode Run\z'
+        Refuses { New-VLiteS8ArmSender -GoMode Postflight -CandidateSha $liveCandidate } '\As8_go_refused: live: no go mode Postflight\z'
         Refuses { New-VLiteS8ArmSender -GoMode Image -CandidateSha ('C' * 40) } '\As8_go_refused: live: no candidate\z'
         $handler = [VLiteS8BodyFake.FixtureHandler]::new()
         $goSeen = $script:LiveGoChecks.Count
-        $reader = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -ReadDelete
+        $reader = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $askToken -ReadDelete
         $path = "$($environment)?api-version=2024-03-01"
         foreach ($method in 'PUT', 'POST', 'PATCH', 'get') {
             Refuses { & $reader $method $path '{}' @{} } ('\As8_arm_refused: a read-and-delete sender sends no ' + $method + '\z')
         }
         foreach ($method in 'GET', 'DELETE') { Refuses { & $reader $method $path $null @{} } '\Afixture: the token was asked for\z' }
-        Assert ($handler.Requests.Count -eq 0 -and $script:LiveGoChecks.Count -eq $goSeen) 'F1 a read-and-delete sender checked a go, or sent a request'
+        $armTokenArguments = (Get-VLiteS8ArmTokenArguments) -join ' '
+        Assert ($handler.Requests.Count -eq 0 -and $script:LiveGoChecks.Count -eq $goSeen -and ($tokenAsks -join '|') -ceq "$armTokenArguments|$armTokenArguments") 'F1 a read-and-delete sender checked a go, sent a request, or asked for another token'
         & {
             function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha"); throw 's8_go_refused: fixture' }
-            $gated = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -GoMode Image -CandidateSha $liveCandidate
+            $gated = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $askToken -GoMode Image -CandidateSha $liveCandidate
             foreach ($method in 'GET', 'PUT') { Refuses { & $gated $method $path '{}' @{} } '\As8_go_refused: fixture\z' }
         }
-        Assert ($handler.Requests.Count -eq 0 -and (@($script:LiveGoChecks | Select-Object -Skip $goSeen) -join '|') -ceq "Image $liveCandidate|Image $liveCandidate") 'F1 a sender whose go refused took its token or sent, or did not check again'
-        $gated = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -GoMode Rehearsal -CandidateSha $liveCandidate
+        Assert ($handler.Requests.Count -eq 0 -and $tokenAsks.Count -eq 2 -and (@($script:LiveGoChecks | Select-Object -Skip $goSeen) -join '|') -ceq "Image $liveCandidate|Image $liveCandidate") 'F1 a sender whose go refused took its token or sent, or did not check again'
+        $tokenState = @{ asks = 0 }
+        $secondToken = { param([string[]]$Arguments) $tokenState.asks++; if ($tokenState.asks -eq 1) { throw 'fixture: the token was asked for' }; 'fixture-arm-token' }.GetNewClosure()
+        $gated = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $secondToken -GoMode Rehearsal -CandidateSha $liveCandidate
         Refuses { & $gated 'PUT' $path '{}' @{} } '\Afixture: the token was asked for\z'
-        $limits = $gated.Module.SessionState.PSVariable.GetValue('limits')
-        $limits.Token = 'fixture-arm-token'
-        $limits.TokenAt = [DateTime]::UtcNow
         $handler.Enqueue((New-VLiteS8FakeResponse 201 @{} (New-VLiteS8FakeBody ($utf8.GetBytes('{}')))))
         $answer = & $gated 'PUT' $path '{}' @{}
-        Assert ($answer.StatusCode -eq 201 -and $handler.Requests.Count -eq 1 -and
-            (@($script:LiveGoChecks | Select-Object -Skip ($goSeen + 2)) -join '|') -ceq "Rehearsal $liveCandidate") 'F1 a passed go was checked again, or the sender did not send after it'
-    } finally { Remove-Item -LiteralPath 'Function:\az' }
+        Assert ($answer.StatusCode -eq 201 -and $handler.Requests.Count -eq 1 -and $handler.Authorizations[0] -ceq 'Bearer fixture-arm-token' -and $tokenState.asks -eq 2 -and
+            (@($script:LiveGoChecks | Select-Object -Skip ($goSeen + 2)) -join '|') -ceq "Rehearsal $liveCandidate") 'F1 a passed go was checked again, or the sender did not send after it with its token'
+        # Batch 73 (coordinator ruling 4): a revision action goes only through the Run go's sender. Image's and Rehearsal's
+        # refuse a POST that names a revision, whatever the case of the method or the path, before their go and token;
+        # their other requests (a job start, a replicas read) still reach the go. Run's takes the revision action to its go.
+        $revisionApp = "$script:VLiteS8Root/providers/Microsoft.App/containerApps/vha-s8-$runId-w0"
+        $revisionAction = "$revisionApp/revisions/vha-s8-$runId-w0--r1/restart?api-version=2024-03-01"
+        $revisionRefusal = '\As8_arm_refused: a revision action goes only through the Run go''s sender\z'
+        & {
+            function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha"); throw 's8_go_refused: fixture' }
+            $goSeen = $script:LiveGoChecks.Count
+            foreach ($mode in 'Image', 'Rehearsal') {
+                $other = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $askToken -GoMode $mode -CandidateSha $liveCandidate
+                foreach ($path in @($revisionAction, $revisionAction.Replace('/revisions/', '/Revisions/'))) {
+                    foreach ($method in 'POST', 'post') { Refuses { & $other $method $path $null @{} } $revisionRefusal }
+                }
+                Assert ($script:LiveGoChecks.Count -eq $goSeen) "F1 the $mode sender checked its go before refusing a revision action"
+                Refuses { & $other 'POST' "$script:VLiteS8Root/providers/Microsoft.App/jobs/vha-s8-$runId-drv/start?api-version=2024-03-01" $null @{} } '\As8_go_refused: fixture\z'
+                Refuses { & $other 'GET' "$revisionApp/revisions/vha-s8-$runId-w0--r1/replicas?api-version=2024-03-01" $null @{} } '\As8_go_refused: fixture\z'
+                $goSeen += 2
+            }
+            $runSender = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $askToken -GoMode Run -CandidateSha $liveCandidate
+            Refuses { & $runSender 'POST' $revisionAction $null @{} } '\As8_go_refused: fixture\z'
+            Assert ($handler.Requests.Count -eq 1 -and $script:LiveGoChecks.Count -eq $goSeen + 1 -and $tokenAsks.Count -eq 2 -and
+                $script:LiveGoChecks[$goSeen] -ceq "Run $liveCandidate") 'F1 the Run sender did not take its revision action to its own go, or a sender sent or asked for its token'
+        }
+    }
+    # T2-2 (coordinator, batch 73): the sender's own token runner (the Azure CLI) and handler are live defaults. In process,
+    # where only the command line sets the live switch (VLiteS8Live, qualify-disposable-writer.ps1), a sender missing
+    # either seam refuses for each use, once its arguments are admitted and before anything runs; with both it is built.
+    $liveRefusal = '\As8_live_refused: the ARM sender \(only the command line runs a live default\)\z'
+    foreach ($use in @(@{ ReadDelete = $true }, @{ GoMode = 'Image'; CandidateSha = $liveCandidate }, @{ GoMode = 'Rehearsal'; CandidateSha = $liveCandidate },
+            @{ GoMode = 'Run'; CandidateSha = $liveCandidate })) {
+        foreach ($seams in @(@{}, @{ Handler = $fixtureHandler }, @{ TokenRunner = $fixtureToken })) {
+            Refuses { New-VLiteS8ArmSender @use @seams } $liveRefusal
+        }
+        Assert ((New-VLiteS8ArmSender @use -Handler $fixtureHandler -TokenRunner $fixtureToken) -is [scriptblock]) "T2-2 a sender with both seams was refused: $((@($use.Keys) | Sort-Object) -join ',')"
+    }
+    $armSource = ${function:New-VLiteS8ArmSender}.ToString()
+    Assert ($armSource.Contains('$output = & az @Arguments 2>$null') -and $armSource.Contains('TokenArguments = (Get-VLiteS8ArmTokenArguments)')) 'T2-2 the default token runner is not the Azure CLI over the pinned arguments'
+    # T2-2(c): outside the cases that stand in for it, the go check is the real one, which refuses a mode that is not live.
+    Refuses { Assert-VLiteS8LiveGo 'Postflight' ('0' * 40) } '(?-i)\As8_go_refused: live: no go mode Postflight\z'
+    Exit-VLiteS8AzGuard $azGuard
     Write-Output "s8-arm-transport: $script:Checks checks passed"
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

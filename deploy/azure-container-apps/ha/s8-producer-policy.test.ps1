@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [string[]]$MutantIds = @(), [switch]$WritePolicy, [switch]$NoCommittedPolicy)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-producer-policy.ps1')
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -206,7 +208,7 @@ Test 'the policy derives every section from the checkout' {
         # Decision 41 ruling 1 adds drv's fourth file, its evidence target.
         Assert (($secrets -join ',') -ceq ('archive-policy-g1=/run/vlite/archive-policy.json|file,name,archive-target-g1=/run/vlite/archive-target.json|file,name,' +
             'control-target-g1=/run/vlite/control-target.json|file,name,evidence-target-g1=/run/vlite/evidence-target.json|file,name')) "drv secrets: $($secrets -join ',')"
-        Assert ($drv.steps.Count -eq $script:VLiteS8DriverSteps.Count -and $drv.steps.Count -eq 3) 'drv steps'
+        Assert ($drv.steps.Count -eq $script:VLiteS8DriverSteps.Count -and $drv.steps.Count -eq 4) 'drv steps'
         for ($i = 0; $i -lt $drv.steps.Count; $i++) {
             $step = $drv.steps[$i]
             $catalog = $script:VLiteS8DriverSteps[$i]
@@ -217,12 +219,16 @@ Test 'the policy derives every section from the checkout' {
                 Assert ($step.values[$name] -ceq $script:VLiteS8StepValueGrammars[$catalog.values[$name]]) "step $($catalog.step) value $name is not its grammar's pattern"
             }
         }
-        # N5 (rulings (a) to (c)): the control step publishes generation 1 after the binding.
+        # N5 (rulings (a) to (c)): the control step publishes generation 1 after the binding; batch 73: the report step
+        # (transfer-report, with the binding's values) after the control step.
         Assert ($drv.steps[0].step -ceq 'seed' -and $drv.steps[0].args[1] -ceq 'seed-publish' -and $drv.steps[1].step -ceq 'binding' -and
             $drv.steps[1].args[1] -ceq 'campaign-binding' -and $drv.steps[2].step -ceq 'control' -and
-            ($drv.steps[2].args[0..1] -join ' ') -ceq 'control-state publish') 'the steps are not the seed, binding and control, in catalog order'
+            ($drv.steps[2].args[0..1] -join ' ') -ceq 'control-state publish' -and $drv.steps[3].step -ceq 'report' -and
+            ($drv.steps[3].args[0..1] -join ' ') -ceq 'tenant-deployment transfer-report') 'the steps are not the seed, binding, control and report, in catalog order'
         Assert ($drv.steps[0].values.seed -ceq '\A[0-9a-f]{32}\z' -and $drv.steps[1].values.object -ceq $script:VLiteS8ObjectGrammar -and
-            (Get-VLiteS8SortedKeys $drv.steps[2].values) -ceq 'object' -and $drv.steps[2].values.object -ceq $script:VLiteS8ObjectGrammar) 'value patterns'
+            (Get-VLiteS8SortedKeys $drv.steps[2].values) -ceq 'object' -and $drv.steps[2].values.object -ceq $script:VLiteS8ObjectGrammar -and
+            (Get-VLiteS8SortedKeys $drv.steps[3].values) -ceq 'object,tenant' -and $drv.steps[3].values.object -ceq $script:VLiteS8ObjectGrammar -and
+            $drv.steps[3].values.tenant -ceq $drv.steps[1].values.tenant) 'value patterns'
         # The trust boundary (decision 35(b)): the four participants and each one's grants, by scope then role.
         $boundary = $policy.trust_boundary
         Assert ((Get-VLiteS8SortedKeys $boundary) -ceq 'bypass,participants,unledgered') "boundary fields: $(Get-VLiteS8SortedKeys $boundary)"
@@ -764,4 +770,5 @@ if ($Mutants) {
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
 }
 
+Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-producer-policy: $script:Checks checks passed"

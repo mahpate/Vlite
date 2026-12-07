@@ -285,11 +285,13 @@ function New-VLiteS8EvidenceSender {
     # each response body's read (coordinator ruling 5); the suites shorten it. -Log sends and reads the log path's
     # bodies: text/plain only, within the 64 MiB log bound. Pre-go lane 1, F1: only phase 2 sends through it, so it is
     # always built for a go mode and candidate, and its first request checks the go before anything else
-    # (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1).
+    # (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1). T2-2 (coordinator, batch 73): a sender missing its token
+    # runner or its exchange is a live default, built only under the command line's live switch (Assert-VLiteS8Live).
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner, [scriptblock]$Exchange, [scriptblock]$Clock,
         [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8EvidenceBodySeconds, [switch]$Log,
         [string]$GoMode, [string]$CandidateSha)
     $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
+    if ($null -eq $TokenRunner -or $null -eq $Exchange) { Assert-VLiteS8Live 'the evidence sender' }
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)

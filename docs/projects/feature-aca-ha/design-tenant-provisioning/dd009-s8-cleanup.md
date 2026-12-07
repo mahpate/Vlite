@@ -115,9 +115,11 @@ Each line is a new process over files. The CI child owns the command line:
 - the live transport, over the plan's owned IDs;
 - the export, made exactly when `Test-VLiteS8EvidenceExportRequired` holds over the run folder: a fresh
   `Export-VLiteS8Evidence` into the next free `<run folder>\export-<k>`, or the newest complete export there once the
-  container can't be read.
+  run actor's grant is gone (the container list's 403, matched exactly; any other export failure refuses, with the run
+  left up: T2-1, batch 73).
 
-`<run folder>` is ruling 11's: a private directory on Q:, outside every checkout, one per run ID.
+`<run folder>` is ruling 11's: a private directory on Q:, outside every checkout, one per run ID. `-Mode Cleanup` admits
+it first (`Assert-VLiteS8RunFolder`), as Image and the rehearsal admit theirs.
 
 | Stop | Cleanup | Postflight |
 |---|---|---|
