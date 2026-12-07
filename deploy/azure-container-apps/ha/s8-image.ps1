@@ -139,6 +139,44 @@ function Get-VLiteS8ImageHashLogArguments($Plan, [string]$RunId) {
         '--subscription', $script:VLiteS8Subscription)
 }
 
+# Batch 72c, the coordinator's ruling 2 (2026-12-07, ACR trial cc5): az acr task logs can exit 0 before the run's log is
+# whole. cc5's first read printed nothing, and a read seconds later held the marker. ACR ends a run's log with its whole
+# line 'Run ID: <run ID> was successful after <duration>' (the trial's 3s, 5s and 6s; cc1's failure ended 'failed after
+# 41m54s'), so each log read is repeated, bounded, until that line is there, and only a complete log is parsed. A logs
+# command that fails refuses at once, and a run that did not succeed refuses before its log is read. The suites replace
+# the sleep.
+$script:VLiteS8TaskLogReads = 6
+$script:VLiteS8TaskLogDelaySeconds = 10
+$script:VLiteS8TaskLogSleep = { param($Seconds) Start-Sleep -Seconds $Seconds }
+$script:VLiteS8TaskLogIncomplete = 'az acr task logs did not return the run''s complete log in 6 reads, 10 seconds apart; the run refuses'
+$script:VLiteS8TaskLogWhen = 'until the log holds the run''s whole line "Run ID: <run ID> was successful after <duration>": again 10 seconds later, at most 6 reads; a log that never completes refuses'
+
+function Test-VLiteS8TaskLogComplete([string]$Log, [string]$RunId) {
+    # The whole line, ordinal and anchored, naming this run; the duration as ACR prints it (6s, 41m54s, 1h2m3s).
+    $complete = '\ARun ID: ' + [regex]::Escape($RunId) + ' was successful after (?:[0-9]+h)?(?:[0-9]+m)?[0-9]+s\z'
+    foreach ($line in ($Log -csplit '\r\n|\n|\r')) { if ($line -cmatch $complete) { return $true } }
+    return $false
+}
+
+function Read-VLiteS8CompleteTaskLog([scriptblock]$Runner, $Plan, [string]$RunId, [string]$Repository) {
+    # The run's raw log (BuildStep trims stdout, so a whitespace-wrapped marker still refuses), from the first read that
+    # holds the completion line: at most VLiteS8TaskLogReads reads, VLiteS8TaskLogDelaySeconds apart.
+    for ($read = 1; $read -le [int]$script:VLiteS8TaskLogReads; $read++) {
+        if ($read -gt 1) { & $script:VLiteS8TaskLogSleep $script:VLiteS8TaskLogDelaySeconds }
+        $captured = @{}
+        $logRunner = {
+            param($File, $Arguments, $WorkingDirectory, $Unset)
+            $output = & $Runner $File $Arguments $WorkingDirectory $Unset
+            $captured.log = $output.Stdout
+            return $output
+        }.GetNewClosure()
+        $null = Invoke-VLiteS8BuildStep $logRunner 'az' (Get-VLiteS8ImageHashLogArguments $Plan $RunId) $Repository @() 'az acr task logs'
+        $log = [string]$captured.log
+        if (Test-VLiteS8TaskLogComplete $log $RunId) { return $log }
+    }
+    throw $script:VLiteS8TaskLogIncomplete
+}
+
 function ConvertFrom-VLiteS8AzOutput([string]$Text, [string]$Label) {
     try { $value = ConvertFrom-VLiteS8Json $Text } catch { throw "$Label returned no JSON object" }
     if ($value -isnot [Collections.IDictionary]) { throw "$Label returned no JSON object" }
@@ -192,20 +230,11 @@ function Invoke-VLiteS8ImageBuild {
             [string]::Equals($hashRun.runId, $run.runId, [StringComparison]::Ordinal)) {
             throw 'binary hash run ID malformed or equals buildRunId'
         }
-        # BuildStep trims stdout; retain the raw log so a whitespace-prefixed marker still refuses.
-        $captured = @{}
-        $logRunner = {
-            param($File, $Arguments, $WorkingDirectory, $Unset)
-            $output = & $Runner $File $Arguments $WorkingDirectory $Unset
-            $captured.log = $output.Stdout
-            return $output
-        }.GetNewClosure()
-        $null = Invoke-VLiteS8BuildStep $logRunner 'az' (Get-VLiteS8ImageHashLogArguments $Plan $hashRun.runId) `
-            $Repository @() 'az acr task logs'
-        $log = [string]$captured.log
+        # Only a run that succeeded has a complete log to wait for; then only that complete log is parsed.
         if (-not [string]::Equals($hashRun.status, 'Succeeded', [StringComparison]::Ordinal)) {
             throw 's8_capacity_refused: binary hash run status'
         }
+        $log = Read-VLiteS8CompleteTaskLog $Runner $Plan $hashRun.runId $Repository
         $binaryHash = Read-VLiteS8BinaryHash -Status $hashRun.status -Log $log
         $result = [ordered]@{ buildRunId = $run.runId; digest = $shown.digest; builtAt = $builtAt
             binary_sha256 = $binaryHash; binary_run_id = $hashRun.runId }
