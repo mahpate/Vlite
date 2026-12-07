@@ -847,16 +847,15 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
                     $token = ($arguments -join "`n") -ceq ((Get-VLiteS8ArmTokenArguments) -join "`n") -or
                         (-not $imagePhase -and ($arguments -join "`n") -ceq ((Get-VLiteS8LogTokenArguments) -join "`n")) -or
                         (-not $imagePhase -and ($arguments -join "`n") -ceq ((Get-VLiteS8EvidenceTokenArguments) -join "`n"))
-                    $build = $imagePhase -and $arguments.Count -ge 2 -and $arguments[0] -ceq 'acr' -and $arguments[1] -ceq 'build' -and
-                        (Get-VLiteS8ArgumentValue $arguments '--registry') -ceq $registryName -and
-                        (Get-VLiteS8ArgumentValue $arguments '--resource-group') -ceq $script:VLiteS8Group
+                    # Batch 72c: the image build is an az acr run of the BuildKit task, admitted with the binary-hash and help
+                    # runs below; az acr build's classic quick build is no longer in scope.
                     $show = $imagePhase -and $arguments.Count -ge 3 -and ($arguments[0..2] -join ' ') -ceq 'acr repository show' -and
                         (Get-VLiteS8ArgumentValue $arguments '--name') -ceq $registryName
                     $hash = [string]::Equals($Plan.phase, 'image', [StringComparison]::Ordinal) -and (
                         ($arguments.Count -ge 2 -and [string]::Equals(($arguments[0..1] -join ' '), 'acr run', [StringComparison]::Ordinal)) -or
                         ($arguments.Count -ge 3 -and [string]::Equals(($arguments[0..2] -join ' '), 'acr task logs', [StringComparison]::Ordinal))) -and
                         [string]::Equals((Get-VLiteS8ArgumentValue $arguments '--registry'), $registryName, [StringComparison]::Ordinal)
-                    if (-not [string]::Equals($subscription, $script:VLiteS8Subscription, [StringComparison]::Ordinal) -or -not ($token -or $build -or $show -or $hash)) {
+                    if (-not [string]::Equals($subscription, $script:VLiteS8Subscription, [StringComparison]::Ordinal) -or -not ($token -or $show -or $hash)) {
                         throw "the command list runs az beyond the S8 subscription and the run ACR: $label"
                     }
                 } elseif ($command.file -ceq 'git') {

@@ -27,6 +27,15 @@ function Copy-Doc($Value) { ConvertFrom-VLiteS8Json ($Value | ConvertTo-Json -De
 # than that. A section that runs a freshness-checked mode (ValidateInputs, Plan, Run or phase 2) well after the suite's
 # start takes a copy with a fresh createdAt, before anything derives a plan or its hash from it.
 function Copy-FreshManifest($Value) { $copy = Copy-Doc $Value; $copy.createdAt = [DateTimeOffset]::UtcNow.ToString('o'); $copy }
+# Batch 72c: a fake candidate worktree holds the committed image build task, as git's byte-exact worktree does, and the
+# image build is the az acr run of that task (Get-VLiteS8ImageBuildArguments).
+function Add-TestImageBuildTask([string]$Worktree, [byte[]]$Bytes = $null) {
+    $target = [IO.Path]::Combine($Worktree, $script:VLiteS8ImageBuildTaskPath)
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+    if ($null -eq $Bytes) { $Bytes = [IO.File]::ReadAllBytes([IO.Path]::Combine($script:VLiteS8Repo, $script:VLiteS8ImageBuildTaskPath)) }
+    [IO.File]::WriteAllBytes($target, $Bytes)
+}
+$script:TestImageBuildLine = "az acr run * --file $($script:VLiteS8ImageBuildTaskPath) *"
 # The rehearsal as it was before S3's cleanup core landed: Action runs with the two functions its export check and cleanup
 # seams call removed, and they are restored afterwards, where the dot-sources put them. Returns Action's output.
 function Invoke-WithoutCleanupCore([scriptblock]$Action) {
@@ -75,15 +84,19 @@ function Test-W7ReceiptBehaviour {
         }
         $script:W7Status = 'Succeeded'
         $script:W7Log = 'VLITE_S8_BINARY_SHA256=' + $golden.binary_sha256
+        $committedTask = [IO.File]::ReadAllBytes([IO.Path]::Combine($script:VLiteS8Repo, $script:VLiteS8ImageBuildTaskPath))
+        $script:W7Task = $committedTask
+        $script:W7Lines = [Collections.Generic.List[string]]::new()
         $runner = {
             param($File, $Arguments, $WorkingDirectory, $Unset)
             $line = "$File $($Arguments -join ' ')"
+            $script:W7Lines.Add($line)
             $output = ''
-            if ($line -clike 'git -C * worktree add *') { $null = [IO.Directory]::CreateDirectory($Arguments[-2]) }
+            if ($line -clike 'git -C * worktree add *') { $null = [IO.Directory]::CreateDirectory($Arguments[-2]); if ($null -ne $script:W7Task) { Add-TestImageBuildTask $Arguments[-2] $script:W7Task } }
             elseif ($line -clike 'git -C * rev-parse HEAD') { $output = $golden.candidateSha }
             elseif ($line -clike 'git -C * worktree remove *') { [IO.Directory]::Delete($Arguments[-1], $true) }
             elseif ($line -clike 'git -C * status *' -or $line -clike 'git -C * worktree prune') { }
-            elseif ($line -clike 'az acr build *') {
+            elseif ($line -clike $script:TestImageBuildLine) {
                 $output = ConvertTo-Json -Depth 5 @{ runId = 'cb1'; status = 'Succeeded'; outputImages = @(@{
                     registry = $golden.loginServer; repository = $golden.repository; tag = $golden.tag; digest = $golden.digest }) }
             } elseif ($line -clike 'az acr repository show *') { $output = ConvertTo-Json @{ digest = $golden.digest } }
@@ -97,6 +110,20 @@ function Test-W7ReceiptBehaviour {
         }
         $build = Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner
         Assert ([string]::Equals($build.binary_sha256, $golden.binary_sha256, [StringComparison]::Ordinal)) 'W7 build lost binary hash'
+        Assert (@($script:W7Lines | Where-Object { $_ -clike $script:TestImageBuildLine }).Count -eq 1) 'W7: the image build did not run the BuildKit task exactly once'
+        # Batch 72c: az runs the worktree's own task, so the build runs only when that file is the BuildKit task, byte for byte.
+        $taskText = [Text.UTF8Encoding]::new($false).GetString($committedTask)
+        foreach ($case in @(
+                @('no task', $null),
+                @('a task without BuildKit', [Text.UTF8Encoding]::new($false).GetBytes($taskText.Replace("    env:`n      - DOCKER_BUILDKIT=1`n", ''))),
+                @('a task with CRLF line ends', [Text.UTF8Encoding]::new($false).GetBytes($taskText.Replace("`n", "`r`n"))),
+                @('a task with a BOM', [byte[]](@(0xef, 0xbb, 0xbf) + @($committedTask))))) {
+            $script:W7Task = $case[1]
+            $script:W7Lines.Clear()
+            Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } '\Athe candidate''s image build task \(deploy/azure-container-apps/ha/s8-image-build\.yaml\) is not the BuildKit task; the run refuses\z'
+            Assert (@($script:W7Lines | Where-Object { $_ -clike 'az *' }).Count -eq 0 -and $script:W7Lines[-1] -clike 'git -C * worktree prune') "W7: with $($case[0]) the image build ran az or kept its worktree: $($script:W7Lines -join ' | ')"
+        }
+        $script:W7Task = $committedTask
         $script:W7Status = 'Failed'
         Refuses { Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner } 'binary hash run status'
         $script:W7Status = 'Succeeded' + [char]0xfeff
@@ -117,6 +144,53 @@ function Test-W7ReceiptBehaviour {
         }
     } finally { [IO.Directory]::Delete($root, $true) }
 }
+# Batch 72c (go-1's Image, ACR run cc1, 2026-12-07: "the --mount option requires BuildKit"): the production Dockerfile is
+# BuildKit-only, and az acr build's quick task builds it with the classic builder, which none of its options changes. The
+# image build is therefore an az acr run of the BuildKit task, measure-gateway's gateway-build.yaml mechanism: az packs the
+# worktree as acr build does and reads --file inside that context (azure-cli 2.94.0 run.py:73-88), so the task is a file
+# of the candidate, which the harness pins to the bytes it generates. Each step is checked by what it does, in the
+# generated task and in the committed file alike, then both are pinned byte for byte.
+function Test-W7BuildKitStep([string]$Text, [string]$Label, $Plan) {
+    $lines = $Text.Split("`n")
+    $image = "{{.Run.Registry}}/$($Plan.image.repository):{{.Values.tag}}"
+    $steps = @(for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i].StartsWith('  - ', [StringComparison]::Ordinal)) { $i } })
+    Assert ($lines.Count -ge 2 -and $lines[0] -ceq 'version: v1.1.0' -and $lines[1] -ceq 'steps:' -and $steps.Count -eq 2) "W7: the $Label is not a two-step v1.1.0 task"
+    $build = $lines[$steps[0]..($steps[1] - 1)]
+    $push = $lines[$steps[1]..($lines.Count - 1)]
+    $words = $build[0].Split(' ')
+    function Get-W7Flag([string]$Name) { $at = [Array]::IndexOf($words, $Name); if ($at -ge 0 -and $at + 1 -lt $words.Count) { $words[$at + 1] } else { $null } }
+    Assert ($build[0].StartsWith('  - build: ', [StringComparison]::Ordinal) -and (Get-W7Flag '-t') -ceq $image -and $words[-1] -ceq '.') "W7: the $Label's first step does not build the run's image from the context: $($build[0])"
+    Assert ((Get-W7Flag '--target') -ceq $Plan.image.target) "W7: the $Label's build step does not build the plan's target ($($Plan.image.target)): $($build[0])"
+    Assert ((Get-W7Flag '--platform') -ceq $Plan.image.platform -and (Get-W7Flag '--file') -ceq $Plan.image.dockerfile) "W7: the $Label's build step does not build the plan's platform and Dockerfile: $($build[0])"
+    $env = [Array]::IndexOf([string[]]$build, '    env:')
+    Assert ($env -ge 1 -and $env + 1 -lt $build.Count -and $build[$env + 1] -ceq '      - DOCKER_BUILDKIT=1') "W7: the $Label's build step does not enable BuildKit (env DOCKER_BUILDKIT=1)"
+    Assert ([Array]::IndexOf([string[]]$build, "    timeout: $script:VLiteS8ImageBuildTimeout") -ge 1) "W7: the $Label's build step is not bounded by the build timeout"
+    Assert ($push.Count -ge 2 -and $push[0] -ceq '  - push:' -and $push[1] -ceq ('      - "' + $image + '"')) "W7: the $Label does not push exactly the image it builds"
+}
+function Test-W7BuildKitTask {
+    $dockerfile = [IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'Dockerfile'))
+    $needs = @()
+    if ($dockerfile.StartsWith('# syntax=', [StringComparison]::Ordinal)) { $needs += '# syntax=' }
+    if ($dockerfile -cmatch '(?m)^RUN --mount=') { $needs += 'RUN --mount' }
+    Assert ($needs.Count -gt 0) 'W7: the Dockerfile no longer needs BuildKit; revisit the image build task'
+    $plan = Copy-Doc $goldenPlan
+    $plan.phase = 'image'
+    $plan.image.registryName = 'vhas8' + $golden.runId + 'acr'
+    $context = Join-Path ([IO.Path]::GetTempPath()) 'w7-context'
+    $arguments = [string[]]@(Get-VLiteS8ImageBuildArguments $plan $context)
+    Assert (($arguments[0..1] -join ' ') -ceq 'acr run') "W7: the Dockerfile needs BuildKit ($($needs -join ', ')), which az acr build's quick task never enables; the image build must run the BuildKit task, not az $($arguments[0..1] -join ' ')"
+    $taskPath = 'deploy/azure-container-apps/ha/s8-image-build.yaml'
+    Assert (($arguments -join ' ') -ceq ("acr run --registry $($plan.image.registryName) --resource-group vlite-ha-test-20261126 --subscription $script:VLiteS8Subscription " +
+        "--platform linux/amd64 --timeout 14400 --no-logs --output json --file $taskPath --set tag=$($plan.image.tag) $context")) "W7: the image build's arguments differ: $($arguments -join ' ')"
+    $generated = Get-VLiteS8ImageBuildTask $plan
+    Test-W7BuildKitStep $generated 'generated task' $plan
+    $committed = [IO.File]::ReadAllBytes((Join-Path $script:VLiteS8Repo $taskPath))
+    Test-W7BuildKitStep ([Text.UTF8Encoding]::new($false).GetString($committed)) 'committed task' $plan
+    Assert ([Convert]::ToBase64String($committed) -ceq [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($generated))) "W7: the committed task ($taskPath) is not the generated task, byte for byte"
+    Assert ($generated -ceq ("version: v1.1.0`nsteps:`n  - build: -t {{.Run.Registry}}/vlite-s8:{{.Values.tag}} --platform linux/amd64 --target api --file Dockerfile .`n" +
+        "    env:`n      - DOCKER_BUILDKIT=1`n    timeout: 14400`n  - push:`n      - `"{{.Run.Registry}}/vlite-s8:{{.Values.tag}}`"`n")) "W7: the generated task differs: $generated"
+}
+Test-W7BuildKitTask
 Test-W7ReceiptBehaviour
 if ($W7Only) { Write-Output "qualify-disposable-writer W7: $script:Checks checks passed"; return }
 if ($W7Mutants) {
@@ -130,7 +204,16 @@ if ($W7Mutants) {
         @('M07', 's8-image.ps1', '-Digest $shown.digest', '-Digest $Plan.image.tag'),
         @('M08', 's8-plan-commands.ps1', "`$hash = [string]::Equals(`$Plan.phase, 'image', [StringComparison]::Ordinal)", '$hash = $true'),
         @('M09', 's8-image.ps1', 'Read-VLiteS8BinaryHash -Status $hashRun.status -Log $log', "Read-VLiteS8BinaryHash -Status 'Succeeded' -Log `$log"),
-        @('M10', 's8-image.ps1', '$captured.log = $output.Stdout', '$captured.log = $output.Stdout.Trim()')
+        @('M10', 's8-image.ps1', '$captured.log = $output.Stdout', '$captured.log = $output.Stdout.Trim()'),
+        # Batch 72c: the BuildKit task loses BuildKit, its target or its push, in the generator or in the committed file,
+        # or the build stops pinning the worktree's task.
+        @('M11', 's8-image.ps1', '$buildKit = "    env:`n      - DOCKER_BUILDKIT=1`n"', '$buildKit = ""'),
+        @('M12', 's8-image.ps1', ' --target $($Plan.image.target)', ''),
+        @('M13', 's8-image.ps1', '+ "    timeout: $script:VLiteS8ImageBuildTimeout`n" + $push)', '+ "    timeout: $script:VLiteS8ImageBuildTimeout`n")'),
+        @('M14', 's8-image-build.yaml', "    env:`n      - DOCKER_BUILDKIT=1`n", ''),
+        @('M15', 's8-image-build.yaml', ' --target api', ''),
+        @('M16', 's8-image-build.yaml', "  - push:`n      - `"{{.Run.Registry}}/vlite-s8:{{.Values.tag}}`"`n", ''),
+        @('M17', 's8-image.ps1', 'Assert-VLiteS8ImageBuildTask $Plan $worktree', '$null = $worktree')
     )
     $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-w7-mutants-' + [guid]::NewGuid().ToString('N'))
     try {
@@ -3732,7 +3815,7 @@ try {
 
     # Slice E2 (decision 20(d), D3 rulings): image phase 1 under its own manifest and plan. It takes
     # the run's one baseline, creates the ACR through the ledgered path, builds the production target
-    # with az acr build from a byte-exact worktree, and writes the receipt that phase 2 binds.
+    # with an az acr run of its BuildKit task from a byte-exact worktree (batch 72c), and writes the receipt that phase 2 binds.
     $e2Valid = Test-VLiteS8ImageInputs $imageInputs $local
     Assert $e2Valid.Valid "Phase-1 inputs refused: $($e2Valid.Reasons -join '; ')"
     foreach ($case in @(
@@ -3807,12 +3890,12 @@ try {
             }
         }
         $ok = @{ ExitCode = 0; Stdout = ''; Stderr = '' }
-        if ($line -clike 'git -C * worktree add --detach *') { $null = [IO.Directory]::CreateDirectory($Arguments[-2]); return $ok }
+        if ($line -clike 'git -C * worktree add --detach *') { $null = [IO.Directory]::CreateDirectory($Arguments[-2]); Add-TestImageBuildTask $Arguments[-2]; return $ok }
         if ($line -clike 'git -C * rev-parse HEAD') { return @{ ExitCode = 0; Stdout = "$sha`n"; Stderr = '' } }
         if ($line -clike 'git -C * status --porcelain --untracked-files=all') { return $ok }
         if ($line -clike 'git -C * worktree remove --force *') { [IO.Directory]::Delete($Arguments[-1], $true); return $ok }
         if ($line -clike 'git -C * worktree prune') { return $ok }
-        if ($line -clike 'az acr build *') { return @{ ExitCode = 0; Stdout = (ConvertTo-Json -InputObject (& $script:E2Run) -Depth 5); Stderr = 'WARNING: Queued a build with ID: ca7' } }
+        if ($line -clike $script:TestImageBuildLine) { return @{ ExitCode = 0; Stdout = (ConvertTo-Json -InputObject (& $script:E2Run) -Depth 5); Stderr = 'WARNING: Queued a run with ID: ca7' } }
         if ($line -clike 'az acr repository show *') { return @{ ExitCode = 0; Stdout = (ConvertTo-Json -InputObject @{ name = $sha; digest = $script:E2Digest }); Stderr = '' } }
         if ($line -clike 'az acr run *') {
             $taskPath = Get-VLiteS8ArgumentValue $Arguments '--file'
@@ -3845,7 +3928,7 @@ try {
     $e2Acr = "vhas8${runId}acr"
     $e2Expected = @("git -C $repoRoot -c core.autocrlf=false -c core.eol=lf worktree add --detach $e2Worktree $sha",
         "git -C $e2Worktree rev-parse HEAD", "git -C $e2Worktree status --porcelain --untracked-files=all",
-        "az acr build --registry $e2Acr --resource-group vlite-ha-test-20261126 --subscription $subscription --image vlite-s8:$sha --file Dockerfile --target api --platform linux/amd64 --timeout 14400 --no-logs --output json $e2Worktree",
+        "az acr run --registry $e2Acr --resource-group vlite-ha-test-20261126 --subscription $subscription --platform linux/amd64 --timeout 14400 --no-logs --output json --file deploy/azure-container-apps/ha/s8-image-build.yaml --set tag=$sha $e2Worktree",
         "az acr repository show --name $e2Acr --image vlite-s8:$sha --subscription $subscription --output json",
         "az acr run --registry $e2Acr --subscription $subscription --platform linux/amd64 --timeout 600 --no-logs --output json --file $(Join-Path ([IO.Path]::GetDirectoryName($e2Worktree)) 'binary-hash.yaml') /dev/null",
         "az acr task logs --registry $e2Acr --run-id cb2 --subscription $subscription",
@@ -3871,27 +3954,29 @@ try {
         @('worktree add failure', @{ 'git -C * worktree add *' = @{ ExitCode = 128; Stdout = ''; Stderr = 'fatal: invalid reference' } }, @{}, '\Agit worktree add failed \(exit 128\)', 'unadded', 0),
         @('worktree at another commit', @{ 'git -C * rev-parse HEAD' = (& $e2Output ('e' * 40)) }, @{}, 'is at e{40}, not candidateSha', 'added', 0),
         @('dirty worktree', @{ 'git -C * status *' = (& $e2Output '?? stray.txt') }, @{}, 'candidate worktree is not clean', 'added', 0),
-        @('failed build', @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = "ERROR: The run with ID 'ca7' finished with unsuccessful status 'Failed'" } }, @{}, "\Aaz acr build failed \(exit 1\); the run refuses: ERROR: The run with ID 'ca7' finished", 'added', 0),
-        @('failed run status', @{ 'az acr build *' = (& $e2Output ((& $e2Images @($e2Image)).Replace('"Succeeded"', '"Failed"'))) }, @{}, 'did not succeed \(run ca7, status Failed\)', 'added', 0),
-        @('run without an ID', @{ 'az acr build *' = (& $e2Output ((& $e2Images @($e2Image)).Replace('"ca7"', '"c a7"'))) }, @{}, 'az acr build did not succeed', 'added', 0),
-        @('build output that is not JSON', @{ 'az acr build *' = (& $e2Output 'Queued a build with ID: ca7') }, @{}, 'az acr build returned no JSON object', 'added', 0),
-        @('build output that is a list', @{ 'az acr build *' = (& $e2Output '[]') }, @{}, 'az acr build returned no JSON object', 'added', 0),
+        @('a candidate without the BuildKit task', @{ 'git -C * worktree add --detach *' = { param($Arguments) $null = [IO.Directory]::CreateDirectory($Arguments[-2]); @{ ExitCode = 0; Stdout = ''; Stderr = '' } } },
+            @{}, '\Athe candidate''s image build task \(deploy/azure-container-apps/ha/s8-image-build\.yaml\) is not the BuildKit task; the run refuses\z', 'added', 0),
+        @('failed build', @{ $script:TestImageBuildLine = @{ ExitCode = 1; Stdout = ''; Stderr = "ERROR: The run with ID 'ca7' finished with unsuccessful status 'Failed'" } }, @{}, "\Athe image build \(az acr run\) failed \(exit 1\); the run refuses: ERROR: The run with ID 'ca7' finished", 'added', 0),
+        @('failed run status', @{ $script:TestImageBuildLine = (& $e2Output ((& $e2Images @($e2Image)).Replace('"Succeeded"', '"Failed"'))) }, @{}, 'did not succeed \(run ca7, status Failed\)', 'added', 0),
+        @('run without an ID', @{ $script:TestImageBuildLine = (& $e2Output ((& $e2Images @($e2Image)).Replace('"ca7"', '"c a7"'))) }, @{}, 'the image build \(az acr run\) did not succeed', 'added', 0),
+        @('build output that is not JSON', @{ $script:TestImageBuildLine = (& $e2Output 'Queued a build with ID: ca7') }, @{}, 'the image build \(az acr run\) returned no JSON object', 'added', 0),
+        @('build output that is a list', @{ $script:TestImageBuildLine = (& $e2Output '[]') }, @{}, 'the image build \(az acr run\) returned no JSON object', 'added', 0),
         @('failed show', @{ 'az acr repository show *' = @{ ExitCode = 3; Stdout = ''; Stderr = 'ERROR: manifest unknown' } }, @{}, 'az acr repository show failed \(exit 3\)', 'added', 0),
         @('no digest', @{ 'az acr repository show *' = (& $e2Output '{"name":"x"}') }, @{}, 'returned no image digest', 'added', 0),
         @('an upper-case digest', @{ 'az acr repository show *' = (& $e2Output ('{"digest":"sha256:' + ('A' * 64) + '"}')) }, @{}, 'returned no image digest', 'added', 0),
-        @('no output images', @{ 'az acr build *' = (& $e2Output '{"runId":"ca7","status":"Succeeded"}') }, @{}, 'did not push exactly the shown image', 'added', 0),
-        @('one output image as an object', @{ 'az acr build *' = (& $e2Output (& $e2Images $e2Image)) }, @{}, 'did not push exactly the shown image', 'added', 0),
-        @('two output images', @{ 'az acr build *' = (& $e2Output (& $e2Images @($e2Image, $e2Image))) }, @{}, 'did not push exactly the shown image', 'added', 0),
-        @('an output entry that is not an image', @{ 'az acr build *' = (& $e2Output (& $e2Images @('junk', $e2Image))) }, @{}, 'did not push exactly the shown image', 'added', 0),
-        @('another output digest', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'digest' "sha256:$('b' * 64)"))) }, @{}, 'did not push exactly the shown image', 'added', 0),
-        @('another output tag', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'tag' 'latest'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
-        @('another output repository', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'repository' 'gateway-measure'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
-        @('another output registry', @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'registry' 'vlitemeast26.azurecr.io'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('no output images', @{ $script:TestImageBuildLine = (& $e2Output '{"runId":"ca7","status":"Succeeded"}') }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('one output image as an object', @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images $e2Image)) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('two output images', @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images @($e2Image, $e2Image))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('an output entry that is not an image', @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images @('junk', $e2Image))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output digest', @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images (& $e2With 'digest' "sha256:$('b' * 64)"))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output tag', @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images (& $e2With 'tag' 'latest'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output repository', @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images (& $e2With 'repository' 'gateway-measure'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
+        @('another output registry', @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images (& $e2With 'registry' 'vlitemeast26.azurecr.io'))) }, @{}, 'did not push exactly the shown image', 'added', 0),
         @('worktree not removed', @{ 'git -C * worktree remove *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: cannot remove' } }, @{}, "\A$e2NotRemoved`: git worktree remove failed \(exit 1\)", 'added', 0),
         @('build directory not removed', @{}, @{ Remove = $e2RemoveFails }, "\A$e2NotRemoved`: access denied\z", 'added', 1),
         @('build directory silently kept', @{}, @{ Remove = $e2RemoveSilent }, "\A$e2NotRemoved`: it still exists\z", 'added', 1),
-        @('failed build, then the prune', @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: quota' }; 'git -C * worktree prune' = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: prune' } }, @{},
-            "\Aaz acr build failed \(exit 1\); the run refuses: ERROR: quota; $e2NotRemoved`: git worktree prune failed", 'added', 0)
+        @('failed build, then the prune', @{ $script:TestImageBuildLine = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: quota' }; 'git -C * worktree prune' = @{ ExitCode = 1; Stdout = ''; Stderr = 'fatal: prune' } }, @{},
+            "\Athe image build \(az acr run\) failed \(exit 1\); the run refuses: ERROR: quota; $e2NotRemoved`: git worktree prune failed", 'added', 0)
     )) {
         Refuses { Invoke-E2Build $case[1] $case[2] } $case[3]
         $lines = @($script:E2Calls | ForEach-Object { $_.line })
@@ -3908,7 +3993,7 @@ try {
     }
     # The run's own login server in another case is the same registry host, so the build stands; another host
     # refuses (above), and the repository, tag and digest stay exact.
-    $e2Upper = Invoke-E2Build @{ 'az acr build *' = (& $e2Output (& $e2Images (& $e2With 'registry' $login.ToUpperInvariant()))) }
+    $e2Upper = Invoke-E2Build @{ $script:TestImageBuildLine = (& $e2Output (& $e2Images (& $e2With 'registry' $login.ToUpperInvariant()))) }
     Assert ($e2Upper.digest -ceq $script:E2Digest -and $e2Upper.buildRunId -ceq 'ca7') 'A case variant of the run''s login server refused'
     Assert (@(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'The case-variant image build left its build directory'
     # Phase 1 end to end over the fake ARM, then phase 2 from its receipt: the bound baseline, the
@@ -4227,8 +4312,8 @@ try {
     $e2FailTransport = New-VLiteS8ArmTransport -Send $e2FailArm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
     $e2FailPaths = @{ LedgerPath = (Join-Path $scratch 'e2-fail-ledger.jsonl'); BaselinePath = (Join-Path $scratch 'e2-fail-baseline.json')
         ReceiptPath = (Join-Path $scratch 'e2-fail-receipt.json'); HelpPath = (Join-Path $scratch 'e2-fail-help.txt') }
-    $script:E2Change = @{ 'az acr build *' = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: build failed' } }
-    Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2FailTransport @e2FailPaths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } 'az acr build failed \(exit 1\)'
+    $script:E2Change = @{ $script:TestImageBuildLine = @{ ExitCode = 1; Stdout = ''; Stderr = 'ERROR: build failed' } }
+    Refuses { Invoke-VLiteS8ImagePhase -Inputs $imageInputs -LocalState $local -Transport $e2FailTransport @e2FailPaths -Repository $repoRoot -BuildRoot $toolBuildRoot -Runner $e2Runner } 'the image build \(az acr run\) failed \(exit 1\)'
     $script:E2Change = @{}
     Assert (-not (Test-Path -LiteralPath $e2FailPaths.ReceiptPath) -and -not (Test-Path -LiteralPath $e2FailPaths.HelpPath) -and @(Get-ChildItem -LiteralPath $toolBuildRoot -Force).Count -eq 0) 'A failed phase 1 left a receipt, a help file or its build directory'
     $e2FailLedger = Read-VLiteS8Ledger $e2FailPaths.LedgerPath $phase1Plan
@@ -5626,9 +5711,10 @@ try {
         @($phase1Plan, 'the diagnostic settings in phase 1', (New-VLiteS8ArmCommand 'image' 'x' 'GET' $hwPreflightPaths[1] 'preflight'), 'reads beyond'),
         @($e3Two.plan, 'a query token on the CLI default subscription', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('account', 'get-access-token', '--resource', 'https://api.loganalytics.io', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'log-token'), 'runs az beyond'),
         @($phase1Plan, 'a query token in phase 1', (New-VLiteS8LocalCommand 'image' 'x' 'az' (Get-VLiteS8LogTokenArguments) 'log-token'), 'runs az beyond'),
-        @($phase1Plan, 'az without a subscription', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'vlite-ha-test-20261126', '.') 'acr-build'), 'runs az beyond'),
-        @($phase1Plan, 'az on another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', 'vlitemeast26', '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
-        @($phase1Plan, 'az in another group', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'rg-unrelated', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az without a subscription', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'run', '--registry', $e2Acr, '--resource-group', 'vlite-ha-test-20261126', '--file', $script:VLiteS8ImageBuildTaskPath, '.') 'acr-build'), 'runs az beyond'),
+        @($phase1Plan, 'az on another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'run', '--registry', 'vlitemeast26', '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '--file', $script:VLiteS8ImageBuildTaskPath, '.') 'acr-build'), 'runs az beyond'),
+        # Batch 72c: the classic quick build is out of scope even on the run ACR, in the S8 group and subscription.
+        @($phase1Plan, 'the classic quick build', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'build', '--registry', $e2Acr, '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
         @($phase1Plan, 'az showing another registry', (New-VLiteS8LocalCommand 'image' 'x' 'az' @('acr', 'repository', 'show', '--name', 'vlitemeast26', '--subscription', $subscription) 'acr-show'), 'runs az beyond'),
         @($e3Two.plan, 'az deleting the group', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('group', 'delete', '--name', 'vlite-ha-test-20261126', '--subscription', $subscription) 'x'), 'runs az beyond'),
         @($e3Two.plan, 'a token for another subscription', (New-VLiteS8LocalCommand 'run' 'token' 'az' @('account', 'get-access-token', '--subscription', '00000000-0000-0000-0000-000000000000', '--resource', 'https://management.azure.com/', '--query', 'accessToken', '--output', 'tsv', '--only-show-errors') 'arm-token'), 'runs az beyond'),
@@ -5638,7 +5724,7 @@ try {
         @($e3Two.plan, 'a checkout in phase 2', (New-VLiteS8LocalCommand 'run' 'x' 'git' @('-C', '<worktree>', 'rev-parse', 'HEAD') 'checkout'), 'runs git beyond the image checkout'),
         @($phase1Plan, 'a checkout with other settings', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', '-c', 'core.fsmonitor=calc', '-c', 'core.eol=lf', 'worktree', 'add', '--detach', '<worktree>', $phase1Plan.image.candidateSha) 'checkout'), 'runs git beyond the image checkout'),
         @($phase1Plan, 'a worktree move', (New-VLiteS8LocalCommand 'image' 'x' 'git' @('-C', '<repository>', 'worktree', 'move', '<worktree>', '<repository>') 'cleanup'), 'runs git beyond the image checkout'),
-        @($e3Two.plan, 'an image build in phase 2', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('acr', 'build', '--registry', $e3Two.plan.image.registryId.Substring($e3Two.plan.image.registryId.LastIndexOf('/') + 1), '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '.') 'acr-build'), 'runs az beyond'),
+        @($e3Two.plan, 'an image build in phase 2', (New-VLiteS8LocalCommand 'run' 'x' 'az' @('acr', 'run', '--registry', $e3Two.plan.image.registryId.Substring($e3Two.plan.image.registryId.LastIndexOf('/') + 1), '--resource-group', 'vlite-ha-test-20261126', '--subscription', $subscription, '--file', $script:VLiteS8ImageBuildTaskPath, '.') 'acr-build'), 'runs az beyond'),
         @($e3Two.plan, 'a PUT to a case variant of an owned ID', (New-VLiteS8ArmCommand 'run' 'x' 'PUT' ($e3IdPath.Substring(0, $e3IdPath.IndexOf('?')).ToUpperInvariant() + $e3IdPath.Substring($e3IdPath.IndexOf('?'))) 'create' $e3Body), 'writes beyond'),
         @($e3Two.plan, 'another program', (New-VLiteS8LocalCommand 'run' 'x' 'curl' @('https://management.azure.com/') 'x'), 'unknown program'),
         @($phase1Plan, 'the tool in phase 1', (New-VLiteS8LocalCommand 'image' 'x' $e3Two.plan.tools.vliteServer.path @('gateway-keygen') 'keygen'), 'unknown program'),
