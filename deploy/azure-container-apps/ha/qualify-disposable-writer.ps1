@@ -3437,11 +3437,15 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
                 # R2c: what -Mode Rehearsal sends after phase 2's planned stop, under the rehearsal's scope.
                 $rehearsal = Get-VLiteS8RehearsalCommands $plan
                 Assert-VLiteS8CommandScope $plan $rehearsal -Rehearsal
+                # Batch 73: what -Mode Run's campaign sends after phase 2 through its own seams, under the campaign's scope.
+                $campaign = Get-VLiteS8CampaignCommands $plan
+                Assert-VLiteS8CommandScope $plan $campaign -Campaign
                 $scenarios = Get-VLiteS8ScenarioTable $plan
                 $result.plan = $plan
                 $result.commands = $commands
                 $result.scenarios = $scenarios
                 $result.rehearsal = $rehearsal
+                $result.campaign = $campaign
                 $result.status = 'S8_PLAN'
             } catch { $result.reasons = @($_.Exception.Message) }
         } else { $result.status = 'S8_INPUTS_VALID' }
@@ -3460,6 +3464,7 @@ function Format-VLiteS8Result($Result) {
         'commands=' + (ConvertTo-VLiteS8Canonical @($Result.commands))
         if ($Result.Contains('scenarios')) { 'scenarios=' + (ConvertTo-VLiteS8Canonical @($Result.scenarios)) }
         if ($Result.Contains('rehearsal')) { 'rehearsal=' + (ConvertTo-VLiteS8Canonical @($Result.rehearsal)) }
+        if ($Result.Contains('campaign')) { 'campaign=' + (ConvertTo-VLiteS8Canonical @($Result.campaign)) }
     }
     if ($Result.status -ceq 'S8_POSTFLIGHT_CLEAN') { 'postflight=' + (ConvertTo-VLiteS8Canonical $Result.postflight) }
     # -Mode Cleanup: what it did, or as far as it got before its refusal (the plan's phase, run and hash).
@@ -3483,6 +3488,11 @@ function Format-VLiteS8Result($Result) {
 . (Join-Path $PSScriptRoot 's8-foundation.ps1')
 # R2: -Mode Rehearsal (s8-rehearsal.ps1, which loads the go, the private evidence directory and the exporter).
 . (Join-Path $PSScriptRoot 's8-rehearsal.ps1')
+# Batch 73: -Mode Run's campaign (S2's s8-campaign.ps1, which loads the successor route) and its live seams (S3's
+# s8-campaign-seams.ps1). -Mode Plan lists the campaign's own requests under their scope (Assert-VLiteS8CommandScope
+# -Campaign).
+. (Join-Path $PSScriptRoot 's8-campaign.ps1')
+. (Join-Path $PSScriptRoot 's8-campaign-seams.ps1')
 
 if ($MyInvocation.InvocationName -ne '.') {
     $script:VLiteS8Live = $true

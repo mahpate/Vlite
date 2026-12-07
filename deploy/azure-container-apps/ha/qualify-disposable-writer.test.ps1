@@ -1,4 +1,5 @@
-param([switch]$W7Only, [switch]$W7Mutants, [switch]$GitEnvOnly, [switch]$GitEnvMutants, [switch]$D3Only, [switch]$D3Mutants)
+param([switch]$W7Only, [switch]$W7Mutants, [switch]$GitEnvOnly, [switch]$GitEnvMutants, [switch]$D3Only, [switch]$D3Mutants, [switch]$CampaignScopeOnly,
+    [switch]$CampaignScopeMutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
@@ -789,6 +790,217 @@ if ($GitEnvMutants) {
         }
     }
     Write-Output "qualify-disposable-writer git environment mutants: $script:Checks checks passed"
+    return
+}
+# Batch 73 (the coordinator's rulings, option A): -Mode Plan lists the campaign's own requests (S2's
+# Get-VLiteS8CampaignCommands) under their own scope (Assert-VLiteS8CommandScope -Campaign). It admits exactly the
+# campaign's 18 query templates: w0's three console reads and the six xfer and stage refusal lines, which are exactly what
+# S3's ReadConsole sends, then the nine work, stage and suffix output reads. It also admits w0's and gw's revision reads,
+# and the revision actions of the campaign's faults on w0 only. A template fills in only its timespan and, for a job's
+# read, its execution's name, so no run-time value can widen a query; and the scope never takes S2's own templates. These
+# cases run over a phase-2 plan built from the run's own tables, as New-VLiteS8Plan builds them; the main suite checks
+# that the real Plan output's campaign passes. Every case is recorded before the one assertion, so a run against the
+# pre-change harness lists each one it fails. -CampaignScopeOnly stops after these; -CampaignScopeMutants runs them
+# against mutants.
+function Test-CampaignScopeBehaviour {
+    $failures = [Collections.Generic.List[string]]::new()
+    function Expect-C73([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $failures.Add($Label) } }
+    function Refuses-C73([scriptblock]$Action, [string]$Pattern, [string]$Label) {
+        $message = $null
+        try { & $Action | Out-Null } catch { $message = $_.Exception.Message }
+        Expect-C73 ($null -ne $message -and $message -cmatch $Pattern) "$Label (wanted /$Pattern/, got '$message')"
+    }
+    $widen = '\Athe campaign''s query templates could widen a query\z'
+    $runId = $golden.runId
+    $ids = Get-VLiteS8RunIds $runId
+    $actor = @{ objectId = (New-VLiteS8Guid 'c73-run-actor'); principalType = 'User' }
+    $plan = @{ runId = $runId; subscriptionId = $script:VLiteS8Subscription; resourceGroup = $script:VLiteS8Group
+        environmentId = $script:VLiteS8EnvironmentId; logWorkspaceCustomerId = (New-VLiteS8Guid 'c73-workspace')
+        resources = (Get-VLiteS8PlanResources $runId); grants = (Get-VLiteS8PlanGrants $runId $actor); runActor = $actor
+        imports = @{ $ids.registry = @{ planSha256 = ('ab' * 32) } }; driverSteps = (Get-VLiteS8DriverSteps $runId)
+        requestSteps = (Get-VLiteS8RequestSteps $runId); image = @{ reference = "$($ids.loginServer)/vlite-s8@sha256:$('cd' * 32)"
+            digest = "sha256:$('cd' * 32)"; loginServer = $ids.loginServer; registryId = $ids.registry } }
+    $phaseOne = New-W7ImagePlan
+    $campaign = Get-VLiteS8CampaignCommands $plan
+    $named = Get-VLiteS8CampaignQueryUrls $plan
+    $urls = @()
+    try { $urls = Get-VLiteS8CampaignScopeQueryUrls $plan } catch { $failures.Add("C73 the plan's templates refuse: $($_.Exception.Message)") }
+    # The templates: the campaign's 18 (S2's set), ReadConsole's nine first, and the only Log Analytics reads it lists.
+    $listed = @($campaign | Where-Object { $_.Contains('url') -and $_.url.StartsWith("$script:VLiteS8LogHost/", [StringComparison]::Ordinal) } | ForEach-Object { $_.url } | Select-Object -Unique)
+    Expect-C73 ($urls.Count -eq 18 -and (@($urls | Sort-Object) -join "`n") -ceq (@($named.Values | Sort-Object) -join "`n") -and
+        (@($listed | Sort-Object) -join "`n") -ceq (@($urls | Sort-Object) -join "`n")) "C73 the templates are not the campaign's 18 query reads ($($urls.Count))"
+    Expect-C73 (((Get-VLiteS8CampaignConsoleQueryUrls $plan) -join "`n") -ceq (@($urls | Select-Object -First 9) -join "`n")) 'C73 ReadConsole''s nine reads are not the first templates'
+    for ($index = 0; $index -lt $urls.Count; $index++) {
+        $url = [string]$urls[$index]
+        $executions = ([regex]::Matches($url, [regex]::Escape($script:VLiteS8ExecutionPlaceholder))).Count
+        $rest = $url.Replace($script:VLiteS8ExecutionPlaceholder, '').Replace($script:VLiteS8TimespanPlaceholder, '')
+        Expect-C73 ($url.EndsWith("&timespan=$script:VLiteS8TimespanPlaceholder", [StringComparison]::Ordinal) -and
+            ([regex]::Matches($url, [regex]::Escape($script:VLiteS8TimespanPlaceholder))).Count -eq 1 -and $executions -eq [int]($index -ge 3) -and
+            $rest.IndexOfAny([char[]]@('<', '>')) -lt 0) "C73 template $index has another placeholder than its timespan and, for a job's read, its execution"
+    }
+    # The scope: the campaign passes only under -Campaign, and a list is the rehearsal's or the campaign's.
+    $outcome = 'passed'
+    try { Assert-VLiteS8CommandScope $plan $campaign -Campaign } catch { $outcome = $_.Exception.Message }
+    Expect-C73 ($outcome -ceq 'passed') "C73 the campaign's $($campaign.Count) commands refuse under -Campaign: $outcome"
+    Refuses-C73 { Assert-VLiteS8CommandScope $plan $campaign } 'queries beyond' 'C73 the campaign without -Campaign'
+    Refuses-C73 { Assert-VLiteS8CommandScope $plan $campaign -Rehearsal } 'queries beyond' 'C73 the campaign under -Rehearsal'
+    Refuses-C73 { Assert-VLiteS8CommandScope $plan $campaign -Rehearsal -Campaign } '\Aa command list is the rehearsal''s or the campaign''s, not both\z' 'C73 both scopes at once'
+    $provider = "/subscriptions/$script:VLiteS8Subscription/resourceGroups/$script:VLiteS8Group/providers"
+    $w0 = $ids.apps['w0']
+    $gw = $ids.apps['gw']
+    $xfer = "vha-s8-$runId-drv-xfer-0"
+    $work = "vha-s8-$runId-drv-work-0"
+    $restart = New-VLiteS8ArmCommand 'run' 'S8-01' 'POST' "$w0/revisions/$script:VLiteS8RevisionPlaceholder/restart?api-version=2024-03-01" 'revision-restart'
+    $changed = {
+        param([string]$Name, [string]$Old, [string]$New)
+        $url = $named[$Name]
+        if ($url.IndexOf($Old, [StringComparison]::Ordinal) -lt 0) { throw "fixture: $Name has no '$Old'" }
+        New-VLiteS8UrlCommand 'run' 'S8-03' 'GET' $url.Replace($Old, $New) 'console'
+    }
+    $original = @($script:VLiteS8Originals | Where-Object { $_.type -ceq 'Microsoft.App/containerApps' })[0].id
+    foreach ($case in @(
+        @($plan, 'w0''s console with markers no read takes', (New-VLiteS8UrlCommand 'run' 'S8-02' 'GET' (Get-VLiteS8CampaignQueryUrl $plan (Get-VLiteS8CampaignConsoleQuery "vha-s8-$runId-w0" @($script:VLiteS8CampaignMarkers.admission, $script:VLiteS8CampaignMarkers.witness)) '') 'console'), 'queries beyond'),
+        @($plan, 'gw''s console', (& $changed 'w0-console' "vha-s8-$runId-w0" "vha-s8-$runId-gw"), 'queries beyond'),
+        @($plan, 'w0''s console on another workspace', (& $changed 'w0-console' $plan.logWorkspaceCustomerId '00000000-0000-4000-8000-000000000000'), 'queries beyond'),
+        @($plan, 'w0''s console with its timespan fixed', (& $changed 'w0-console' $script:VLiteS8TimespanPlaceholder 'P30D'), 'queries beyond'),
+        @($plan, 'w0''s console with its app a placeholder', (& $changed 'w0-console' "vha-s8-$runId-w0" $script:VLiteS8ExecutionPlaceholder), 'queries beyond'),
+        @($plan, 'xfer''s refusal line on work''s job', (& $changed "$xfer-refusal" $xfer $work), 'queries beyond'),
+        @($plan, 'a refusal line of another run''s job', (& $changed "$xfer-refusal" $runId 'ffffffffffff'), 'queries beyond'),
+        @($plan, 'a refusal line whose job is a placeholder too', (& $changed "$xfer-refusal" "%27$xfer%27" "%27$($script:VLiteS8ExecutionPlaceholder)%27"), 'queries beyond'),
+        @($plan, 'every line of a refusal''s execution', (New-VLiteS8UrlCommand 'run' 'S8-03' 'GET' (Get-VLiteS8CampaignQueryUrl $plan (Get-VLiteS8LogLineQuery $xfer "$xfer-0") "$xfer-0") 'refusal-line'), 'queries beyond'),
+        @($plan, 'work''s output read for stage''s line', (New-VLiteS8UrlCommand 'run' 'S8-03' 'GET' (Get-VLiteS8CampaignQueryUrl $plan (Get-VLiteS8LogQuery $work "$work-0" @($script:VLiteS8CampaignStageMarker)) "$work-0") 'output'), 'queries beyond'),
+        @($plan, 'work''s output read for two lines', (New-VLiteS8UrlCommand 'run' 'S8-03' 'GET' (Get-VLiteS8CampaignQueryUrl $plan (Get-VLiteS8LogQuery $work "$work-0" @($script:VLiteS8CampaignWorkMarker, $script:VLiteS8CampaignStageMarker)) "$work-0") 'output'), 'queries beyond'),
+        @($plan, 'an output read of xfer''s job', (New-VLiteS8UrlCommand 'run' 'S8-03' 'GET' (Get-VLiteS8CampaignQueryUrl $plan (Get-VLiteS8LogQuery $xfer "$xfer-0" @($script:VLiteS8CampaignWorkMarker)) "$xfer-0") 'output'), 'queries beyond'),
+        @($plan, 'the revisions of an original app', (New-VLiteS8ArmCommand 'run' 'S8-01' 'GET' "$original/revisions?api-version=2024-03-01" 'revisions'), 'reads beyond'),
+        @($plan, 'the reader''s replicas', (New-VLiteS8ArmCommand 'run' 'S8-01' 'GET' "$provider/Microsoft.App/containerApps/vha-s8-$runId-rd/revisions/$script:VLiteS8RevisionPlaceholder/replicas?api-version=2024-03-01" 'replicas'), 'reads beyond'),
+        @($plan, 'a named revision''s replicas', (New-VLiteS8ArmCommand 'run' 'S8-01' 'GET' "$w0/revisions/vha-s8-$runId-w0--r1a2b3c/replicas?api-version=2024-03-01" 'replicas'), 'reads beyond'),
+        @($plan, 'a revision action on gw', (New-VLiteS8ArmCommand 'run' 'S8-01' 'POST' "$gw/revisions/$script:VLiteS8RevisionPlaceholder/restart?api-version=2024-03-01" 'revision-restart'), 'revision action beyond'),
+        @($plan, 'a revision action on a named revision', (New-VLiteS8ArmCommand 'run' 'S8-01' 'POST' "$w0/revisions/vha-s8-$runId-w0--r1a2b3c/restart?api-version=2024-03-01" 'revision-restart'), 'revision action beyond'),
+        @($plan, 'a revision action in another case', (New-VLiteS8ArmCommand 'run' 'S8-01' 'POST' "$w0/revisions/$script:VLiteS8RevisionPlaceholder/Restart?api-version=2024-03-01" 'revision-restart'), 'revision action beyond'),
+        @($plan, 'a revision action under /Revisions/', (New-VLiteS8ArmCommand 'run' 'S8-01' 'POST' "$w0/Revisions/$script:VLiteS8RevisionPlaceholder/restart?api-version=2024-03-01" 'revision-restart'), 'revision action beyond'),
+        @($plan, 'a revision action at another API version', (New-VLiteS8ArmCommand 'run' 'S8-01' 'POST' "$w0/revisions/$script:VLiteS8RevisionPlaceholder/restart?api-version=2023-05-01" 'revision-restart'), 'revision action beyond'),
+        @($plan, 'a revision action with a body', (& { $c = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $restart); $c.body = @{ properties = @{} }; $c }), 'revision action beyond'),
+        @($phaseOne, 'a revision action in phase 1', $restart, 'revision action beyond')
+    )) {
+        $base = if ($case[0].phase -ceq 'image') { @() } else { $campaign }
+        Refuses-C73 { Assert-VLiteS8CommandScope $case[0] (@($base) + @($case[2])) -Campaign } $case[3] "C73 $($case[1])"
+    }
+    Refuses-C73 { Assert-VLiteS8CommandScope $plan @($restart) } 'revision action beyond' 'C73 a fault''s action without -Campaign'
+    Refuses-C73 { Assert-VLiteS8CommandScope $plan @($restart) -Rehearsal } 'revision action beyond' 'C73 a fault''s action under -Rehearsal'
+    # The templates themselves: a builder that would put a run-time value anywhere else refuses the plan.
+    & {
+        function Get-VLiteS8CampaignStepRefusalQuery($JobName, $ExecutionName) { "x | where a == '$ExecutionName-' or b == '$ExecutionName-'" }
+        Refuses-C73 { Get-VLiteS8CampaignScopeQueryUrls $plan } $widen 'C73 a refusal query that names its execution twice'
+    }
+    & {
+        function Get-VLiteS8LogQuery($JobName, $ExecutionName, $Markers) { "x | where a == '$JobName'" }
+        Refuses-C73 { Get-VLiteS8CampaignScopeQueryUrls $plan } $widen 'C73 an output query without its execution'
+    }
+    & {
+        function Get-VLiteS8LogUrl($WorkspaceCustomerId, [string]$Query, [string]$Timespan) { "https://api.loganalytics.io/v1/workspaces/$WorkspaceCustomerId/query?query=<$Query>&timespan=$Timespan" }
+        Refuses-C73 { Get-VLiteS8CampaignScopeQueryUrls $plan } $widen 'C73 a URL with a placeholder of its own'
+    }
+    & {
+        $real = Get-VLiteS8CampaignConsoleQueryUrls $plan
+        function Get-VLiteS8CampaignConsoleQueryUrls($Plan) { return ,[string[]]@($real | Select-Object -First 8) }
+        Refuses-C73 { Get-VLiteS8CampaignScopeQueryUrls $plan } '\Athe campaign''s query templates could widen a query: ReadConsole''s reads are not these\z' 'C73 ReadConsole one read short'
+    }
+    # A console read of another app's: its template refuses before ReadConsole's own URLs are compared.
+    $reads = $script:VLiteS8CampaignConsoleReads
+    try {
+        $script:VLiteS8CampaignConsoleReads = @(,@('gw', @('refusal', 'witness'))) + @($reads[1..($reads.Count - 1)])
+        Refuses-C73 { Get-VLiteS8CampaignScopeQueryUrls $plan } $widen 'C73 a console read of gw''s'
+    } finally { $script:VLiteS8CampaignConsoleReads = $reads }
+    # The scope never takes S2's own templates: a listing whose queries S2's builder widened still refuses.
+    & {
+        function Get-VLiteS8CampaignQueryUrl($Plan, [string]$Query, [string]$Execution) {
+            $url = Get-VLiteS8LogUrl $Plan.logWorkspaceCustomerId $Query 'P30D'
+            if ($Execution.Length -gt 0) { $url = $url.Replace("$Execution-", "$script:VLiteS8ExecutionPlaceholder-") }
+            return $url
+        }
+        $widened = Get-VLiteS8CampaignCommands $plan
+        Refuses-C73 { Assert-VLiteS8CommandScope $plan $widened -Campaign } 'queries beyond' 'C73 a listing whose queries S2''s builder widened'
+    }
+    Assert ($failures.Count -eq 0) "C73: $($failures -join '; ')"
+}
+Test-CampaignScopeBehaviour
+if ($CampaignScopeOnly) { Write-Output "qualify-disposable-writer campaign scope: $script:Checks checks passed"; return }
+if ($CampaignScopeMutants) {
+    # Each mutant runs -CampaignScopeOnly in a fresh process, in a scratch clone that holds this checkout's scripts; CS00
+    # is a comment-only control, which must survive. Plan's own call of the scope is the main suite's (its campaign probe).
+    $changes = @(
+        @('CS01', "if (`$Rehearsal -and `$Campaign) { throw 'a command list", "if (`$false) { throw 'a command list"),
+        @('CS02', '$revisionActions.Contains($command.path) -and -not $command.Contains(''body'')) { continue }',
+            '$command.path.IndexOf(''/revisions/'', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and -not $command.Contains(''body'')) { continue }'),
+        @('CS03', '$revisionActions.Contains($command.path) -and -not $command.Contains(''body'')) { continue }', '$revisionActions.Contains($command.path)) { continue }'),
+        @('CS04', 'if ($command.path -is [string] -and $command.path.IndexOf(''/revisions/'', [StringComparison]::OrdinalIgnoreCase) -ge 0) {', 'if ($false) {'),
+        @('CS05', 'if ($Campaign) {', 'if ($true) {'),
+        @('CS06', 'target = ''w0'' }))) { $null = $revisionActions.Add([string]$action.path) }',
+            'target = ''w0'' }))) { $null = $revisionActions.Add([string]$action.path); $null = $revisionActions.Add(([string]$action.path).Replace(''-w0/'', ''-gw/'')) }'),
+        @('CS07', '$null = $reads.Add("$($ids.apps[$role])/revisions?api-version=$api")', 'if ($role -ceq ''w0'') { $null = $reads.Add("$($ids.apps[$role])/revisions?api-version=$api") }'),
+        @('CS08', 'if ($url.IndexOfAny([char[]]@(''<'', ''>'')) -ge 0) { throw $refusal }', ''),
+        @('CS09', 'if ($at -lt 0 -or $url.IndexOf("$Execution-", $at + 1, [StringComparison]::Ordinal) -ge 0) { throw $refusal }', 'if ($at -lt 0) { throw $refusal }'),
+        @('CS10', 'if ($at -lt 0 -or $url.IndexOf("$Execution-", $at + 1, [StringComparison]::Ordinal) -ge 0) { throw $refusal }',
+            'if ($url.IndexOf("$Execution-", $at + 1, [StringComparison]::Ordinal) -ge 0) { throw $refusal }'),
+        @('CS11', 'if (((Get-VLiteS8CampaignConsoleQueryUrls $Plan) -join "`n") -cne ($console -join "`n")) { throw "$refusal`: ReadConsole''s reads are not these" }', ''),
+        @('CS12', 'if (-not [string]::Equals([string]$read[0], ''w0'', [StringComparison]::Ordinal)) { throw $refusal }', ''),
+        @('CS13', 'return "$url&timespan=$script:VLiteS8TimespanPlaceholder"', 'return "$url&timespan=P1D"'),
+        @('CS14', 'foreach ($url in (Get-VLiteS8CampaignScopeQueryUrls $Plan)) { $null = $queries.Add($url) }',
+            'foreach ($url in @((Get-VLiteS8CampaignQueryUrls $Plan).Values)) { $null = $queries.Add($url) }'),
+        @('CS15', '$revisionActions = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)',
+            '$revisionActions = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)'),
+        @('CS16', 'if ($command.path -is [string] -and $command.path.IndexOf(''/revisions/'', [StringComparison]::OrdinalIgnoreCase) -ge 0) {',
+            'if ($command.path -is [string] -and $command.path.IndexOf(''/revisions/'', [StringComparison]::Ordinal) -ge 0) {')
+    )
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-c73-mutants-' + [guid]::NewGuid().ToString('N'))
+    try {
+        & git clone --quiet --local --no-hardlinks $script:VLiteS8Repo $root
+        if ($LASTEXITCODE -ne 0) { throw 'C73 scratch clone failed' }
+        $ha = Join-Path $root 'deploy\azure-container-apps\ha'
+        Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $ha -Force
+        $shell = (Get-Process -Id $PID).Path
+        $path = Join-Path $ha 's8-plan-commands.ps1'
+        $source = [IO.File]::ReadAllText($path)
+        foreach ($change in ((,@('CS00', '', '')) + $changes)) {
+            try {
+                if ([string]::Equals($change[0], 'CS00', [StringComparison]::Ordinal)) { $mutated = $source + "`n# C73 comment-only control.`n" }
+                else {
+                    if ([regex]::Matches($source, [regex]::Escape($change[1])).Count -ne 1) { throw "C73 mutant $($change[0]) target is not unique" }
+                    $mutated = $source.Replace($change[1], $change[2])
+                }
+                [IO.File]::WriteAllText($path, $mutated, [Text.UTF8Encoding]::new($false))
+                # As W7's: a process object, so Windows PowerShell does not turn the child's stderr into a terminating error.
+                $process = [Diagnostics.Process]::new()
+                $process.StartInfo.FileName = $shell
+                $process.StartInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $ha 'qualify-disposable-writer.test.ps1') + '" -CampaignScopeOnly'
+                $process.StartInfo.UseShellExecute = $false
+                $process.StartInfo.RedirectStandardOutput = $true
+                $process.StartInfo.RedirectStandardError = $true
+                $null = $process.Start()
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                $output = $stdout.Result + $stderr.Result
+                $code = $process.ExitCode
+                $process.Dispose()
+                if ([string]::Equals($change[0], 'CS00', [StringComparison]::Ordinal)) {
+                    Assert ($code -eq 0) "CS00 control failed: $output"
+                    Write-Output 'CS00 SURVIVED'
+                } else {
+                    Assert ($code -ne 0 -and $output.Contains('C73: ') -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) not behaviourally killed: $output"
+                    Write-Output "$($change[0]) KILLED: $(($output -split 'C73: ')[-1].Trim())"
+                }
+            } finally { [IO.File]::WriteAllText($path, $source, [Text.UTF8Encoding]::new($false)) }
+        }
+    } finally {
+        if ([IO.Directory]::Exists($root)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
+                [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
+            }
+            [IO.Directory]::Delete($root, $true)
+        }
+    }
+    Write-Output "qualify-disposable-writer campaign scope mutants: $script:Checks checks passed"
     return
 }
 $scratch = Join-Path $env:TEMP ("vlite-s8-inputs-" + [guid]::NewGuid().ToString('N'))
@@ -5136,10 +5348,11 @@ try {
     Assert ($e3TwoPlan.status -ceq 'S8_PLAN' -and $e3TwoPlan.azureCalls -eq 0) "Plan refused the phase-2 manifest: $($e3TwoPlan.reasons -join '; ')"
     $e3TwoCommands = @($e3TwoPlan.commands)
     $e3Printed = @(Format-VLiteS8Result $e3TwoPlan)
-    Assert ($e3Printed.Count -eq 8 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
+    Assert ($e3Printed.Count -eq 9 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
         $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands)) -and
         $e3Printed[6] -ceq ('scenarios=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.scenarios))) -and
-        $e3Printed[7] -ceq ('rehearsal=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.rehearsal)))) 'Plan does not print the plan, its command list, the scenario table, then the rehearsal''s own requests'
+        $e3Printed[7] -ceq ('rehearsal=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.rehearsal))) -and
+        $e3Printed[8] -ceq ('campaign=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.campaign)))) 'Plan does not print the plan, its command list, the scenario table, the rehearsal''s own requests, then the campaign''s'
     # R2c: the rehearsal's own requests after phase 2's planned stop. Without the approval: C4's GET-only collection, the
     # foundation's scans without its ledger and packet; then the probes, the export and cleanup over the whole run.
     $e3Rehearsal = @($e3TwoPlan.rehearsal)
@@ -6363,6 +6576,18 @@ try {
         $r2cBase = if ($case[0].phase -ceq 'image') { $e3ImageCommands } else { $e3Rehearsal }
         Refuses { Assert-VLiteS8CommandScope $case[0] (@($r2cBase) + @($case[2])) -Rehearsal } $case[3]
     }
+    # Batch 73: Plan's campaign (S2's Get-VLiteS8CampaignCommands, 68 at S2's commit E: 60 GETs, the five fault actions
+    # and the retention's three publishes), over the real plan: exactly the listing, its Log Analytics reads exactly the
+    # scope's 18 templates, and it passes only under -Campaign. The scope's own cases are the campaign-scope lane's
+    # (Test-CampaignScopeBehaviour), over a plan built from the same tables.
+    $e3Campaign = @($e3TwoPlan.campaign)
+    $c73Plan = $e3TwoPlan.plan
+    $c73Urls = Get-VLiteS8CampaignScopeQueryUrls $c73Plan
+    $c73Listed = @($e3Campaign | Where-Object { $_.Contains('url') -and $_.url.StartsWith("$script:VLiteS8LogHost/", [StringComparison]::Ordinal) } | ForEach-Object { $_.url } | Select-Object -Unique)
+    Assert ((ConvertTo-VLiteS8Canonical $e3Campaign) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8CampaignCommands $c73Plan)) -and $e3Campaign.Count -eq 68 -and
+        $c73Urls.Count -eq 18 -and (@($c73Listed | Sort-Object) -join "`n") -ceq (@($c73Urls | Sort-Object) -join "`n")) 'Batch 73: Plan''s campaign is not the campaign''s 68 commands, or its queries are not the scope''s 18 templates'
+    Assert-VLiteS8CommandScope $c73Plan $e3Campaign -Campaign
+    Refuses { Assert-VLiteS8CommandScope $c73Plan $e3Campaign } 'queries beyond'
     foreach ($verb in @(@('acr', 'run'), @('acr', 'task', 'logs'))) {
         $argsForHash = @($verb) + @('--registry', $e2Acr, '--subscription', $subscription)
         $command = New-VLiteS8LocalCommand 'image' 'image-build' 'az' $argsForHash 'binary-hash'
@@ -6464,14 +6689,21 @@ try {
         foreach ($e3Probe in @((Copy-FreshManifest $e3Manifest), (Copy-FreshManifest $imageInputs))) {
             $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
             Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
-                -not $e3Refused.Contains('scenarios') -and -not $e3Refused.Contains('rehearsal') -and
+                -not $e3Refused.Contains('scenarios') -and -not $e3Refused.Contains('rehearsal') -and -not $e3Refused.Contains('campaign') -and
                 ($e3Refused.reasons -join ';') -cmatch '^scope probe: [1-9][0-9]* commands$') "Plan ($($e3Probe.schema)) listed commands that failed its scope check: $($e3Refused.reasons -join '; ')"
         }
         # R2c: nor when only the rehearsal's own requests fail theirs.
         ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands, [switch]$Rehearsal) if ($Rehearsal) { throw "rehearsal scope probe: $(@($Commands).Count) commands" } }
         $e3Refused = Invoke-VLiteS8Qualification Plan (Copy-FreshManifest $e3Manifest) $scratch $local { throw 'Plan must not call Azure' }
         Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
-            -not $e3Refused.Contains('rehearsal') -and ($e3Refused.reasons -join ';') -ceq "rehearsal scope probe: $($e3Rehearsal.Count) commands") "Plan listed a rehearsal that failed its scope check: $($e3Refused.reasons -join '; ')"
+            -not $e3Refused.Contains('rehearsal') -and -not $e3Refused.Contains('campaign') -and
+            ($e3Refused.reasons -join ';') -ceq "rehearsal scope probe: $($e3Rehearsal.Count) commands") "Plan listed a rehearsal that failed its scope check: $($e3Refused.reasons -join '; ')"
+        # Batch 73: nor when only the campaign's own requests fail theirs.
+        ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands, [switch]$Rehearsal, [switch]$Campaign) if ($Campaign) { throw "campaign scope probe: $(@($Commands).Count) commands" } }
+        $e3Refused = Invoke-VLiteS8Qualification Plan (Copy-FreshManifest $e3Manifest) $scratch $local { throw 'Plan must not call Azure' }
+        Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
+            -not $e3Refused.Contains('scenarios') -and -not $e3Refused.Contains('rehearsal') -and -not $e3Refused.Contains('campaign') -and
+            ($e3Refused.reasons -join ';') -ceq "campaign scope probe: $($e3Campaign.Count) commands") "Plan listed a campaign that failed its scope check: $($e3Refused.reasons -join '; ')"
     } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
     # Phase 2 refuses before any Azure call on bad inputs, an existing ledger, no baseline or a
     # failed keygen; without the run ACR it stops at the start check, having only read. None of

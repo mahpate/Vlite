@@ -731,13 +731,68 @@ function Test-VLiteS8GitCommand([string[]]$Arguments) {
         ($rest.Count -eq 4 -and ($rest[0..2] -join ' ') -ceq 'worktree remove --force'))
 }
 
-function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
+function Get-VLiteS8CampaignScopeQueryUrls($Plan) {
+    # Batch 73 (the coordinator's rulings, option A): the campaign's Log Analytics reads, each by its URL template, built
+    # here from the plan alone. ReadConsole's: w0's three console reads (S3's VLiteS8CampaignConsoleReads, S2's console
+    # query), then each xfer and stage request job's refusal line (S2's Get-VLiteS8CampaignStepRefusalQuery); they must be
+    # exactly the URLs S3's seams send (Get-VLiteS8CampaignConsoleQueryUrls). Then ReadOutput's: each work, stage and suffix
+    # request job's marker lines, as Read-VLiteS8StepOutput queries them (work's and the suffix's drv-work line, stage's
+    # C4 stage line; Read-VLiteS8CampaignOutput). A template leaves only its timespan, once, at its end, and a job's also
+    # its execution's name, where that name occurs once in the execution's query (inside the KQL literal the log channel
+    # quotes it in, which Assert-VLiteS8LogExecution's grammar cannot leave). Anything else refuses the plan: a run-time
+    # value anywhere else could widen the query.
+    $refusal = 'the campaign''s query templates could widen a query'
+    $workspace = $Plan.logWorkspaceCustomerId
+    $template = {
+        param([string]$Query, [string]$Execution)
+        $url = Get-VLiteS8LogUrl $workspace $Query 'T'
+        $url = $url.Substring(0, $url.LastIndexOf('&timespan=', [StringComparison]::Ordinal))
+        if ($url.IndexOfAny([char[]]@('<', '>')) -ge 0) { throw $refusal }
+        if ($Execution.Length -gt 0) {
+            $at = $url.IndexOf("$Execution-", [StringComparison]::Ordinal)
+            if ($at -lt 0 -or $url.IndexOf("$Execution-", $at + 1, [StringComparison]::Ordinal) -ge 0) { throw $refusal }
+            $url = $url.Substring(0, $at) + "$script:VLiteS8ExecutionPlaceholder-" + $url.Substring($at + $Execution.Length + 1)
+        }
+        return "$url&timespan=$script:VLiteS8TimespanPlaceholder"
+    }
+    $id = (Get-VLiteS8RunIds $Plan.runId).apps['w0']
+    $w0 = $id.Substring($id.LastIndexOf('/') + 1)
+    $console = [Collections.Generic.List[string]]::new()
+    foreach ($read in $script:VLiteS8CampaignConsoleReads) {
+        if (-not [string]::Equals([string]$read[0], 'w0', [StringComparison]::Ordinal)) { throw $refusal }
+        $console.Add((& $template (Get-VLiteS8CampaignConsoleQuery $w0 @(foreach ($name in $read[1]) { $script:VLiteS8CampaignMarkers[$name] })) ''))
+    }
+    $outputs = [Collections.Generic.List[string]]::new()
+    foreach ($entry in @(@($Plan.resources) | Where-Object { $_ -is [Collections.IDictionary] -and $_['requestStep'] -is [string] })) {
+        $job = [string]$entry['name']
+        $step = [string]$entry['requestStep']
+        if ([string]::Equals($step, 'xfer', [StringComparison]::Ordinal) -or [string]::Equals($step, 'stage', [StringComparison]::Ordinal)) {
+            $console.Add((& $template (Get-VLiteS8CampaignStepRefusalQuery $job "$job-0") "$job-0"))
+        }
+        $marker = $null
+        if ([string]::Equals($step, 'stage', [StringComparison]::Ordinal)) { $marker = $script:VLiteS8CampaignStageMarker }
+        if ([string]::Equals($step, 'work', [StringComparison]::Ordinal) -or [string]::Equals($step, 'suffix', [StringComparison]::Ordinal)) {
+            $marker = $script:VLiteS8CampaignWorkMarker
+        }
+        if ($null -ne $marker) { $outputs.Add((& $template (Get-VLiteS8LogQuery $job "$job-0" @($marker)) "$job-0")) }
+    }
+    if (((Get-VLiteS8CampaignConsoleQueryUrls $Plan) -join "`n") -cne ($console -join "`n")) { throw "$refusal`: ReadConsole's reads are not these" }
+    return ,[string[]](@($console) + @($outputs))
+}
+
+function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal, [switch]$Campaign) {
     # Decision 21: the list touches only the S8 group and the run's own resources. IDs compare
     # exactly (ordinal), as the transport sends them. Only phase 1 builds the image (decision 20(d)).
     # R2c: -Rehearsal admits the rehearsal's own requests after phase 2's planned stop (Get-VLiteS8RehearsalCommands):
     # C4's reads without the approval too, the safety probes and the export. A probe PUT goes only to a planned probe
     # target, the imported registry included, with one of the two probe headers and the readback's body; without
     # -Rehearsal, none is admitted.
+    # Batch 73: -Campaign admits the campaign's own requests after phase 2 (Get-VLiteS8CampaignCommands, s8-campaign.ps1):
+    # w0's and gw's revisions lists, and a revision's replicas by its template; the revision actions of the campaign's
+    # faults on w0 only, by their template and with no body; and its Log Analytics reads, each exactly one of
+    # Get-VLiteS8CampaignScopeQueryUrls' templates. Without -Campaign, none of them is admitted. A list is the rehearsal's
+    # or the campaign's, never both.
+    if ($Rehearsal -and $Campaign) { throw 'a command list is the rehearsal''s or the campaign''s, not both' }
     $owned = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($entry in @($Plan.resources) + @($Plan.grants)) { $owned[(Get-VLiteS8ArmExactPath $entry.id)] = $entry }
     $reads = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -762,6 +817,8 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
     # which the run never probes), and the export's listing and blob GETs.
     $probes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $exports = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    # Batch 73: the campaign's revision actions, by their template.
+    $revisionActions = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $objectUrl = $null
     if (-not $imagePhase) {
         foreach ($path in Get-VLiteS8LogPreflightRequests) { $null = $reads.Add($path) }
@@ -800,6 +857,18 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
             $base = "https://$($target.account).blob.core.windows.net/$($target.container)"
             $listing = "$base`?restype=container&comp=list&maxresults=1000"
             foreach ($url in @($listing, "$listing&marker=$script:VLiteS8MarkerPlaceholder", "$base/$script:VLiteS8BlobPlaceholder")) { $null = $exports.Add($url) }
+        }
+        if ($Campaign) {
+            $ids = Get-VLiteS8RunIds $Plan.runId
+            $api = $script:VLiteS8ArmApi['Microsoft.App/containerApps']
+            foreach ($role in @('w0', 'gw')) {
+                $null = $reads.Add("$($ids.apps[$role])/revisions?api-version=$api")
+                $null = $reads.Add("$($ids.apps[$role])/revisions/$script:VLiteS8RevisionPlaceholder/replicas?api-version=$api")
+            }
+            foreach ($fault in $script:VLiteS8CampaignFaults) {
+                foreach ($action in @(Get-VLiteS8FaultActions $Plan ([ordered]@{ fault = $fault; target = 'w0' }))) { $null = $revisionActions.Add([string]$action.path) }
+            }
+            foreach ($url in (Get-VLiteS8CampaignScopeQueryUrls $Plan)) { $null = $queries.Add($url) }
         }
         # Section 8 (F2d ruling 3): drv's own job starts its one capacity probe with no body, its executions are read, and
         # its one line is queried by its template.
@@ -864,6 +933,10 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal) {
                 }
             }
             'POST' {
+                if ($Campaign -and $command.path -is [string] -and $revisionActions.Contains($command.path) -and -not $command.Contains('body')) { continue }
+                if ($command.path -is [string] -and $command.path.IndexOf('/revisions/', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    throw "the command list takes a revision action beyond the campaign's faults on w0: $label"
+                }
                 if ($command.path -isnot [string] -or -not $starts.Contains($command.path) -or $command.Contains('body')) {
                     throw "the command list starts beyond the run's driver step jobs: $label"
                 }
