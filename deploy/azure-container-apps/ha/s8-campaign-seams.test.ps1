@@ -1188,7 +1188,10 @@ function Test-SeamsStepRefusal {
                 @('the job''s ID', "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/$xfer0"))) {
             Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $case[1]; execution = "$($case[1])-a1"; query = $refusalQuery; notBeforeUtc = $notBefore } }) 's8_campaign_seam_refused: console job' "a read of $($case[0])"
         }
-        foreach ($case in @(@('no job', $null), @('a job array', @($xfer0)), @('a number', 5))) {
+        # D2 (the review of 98100077): the lookup is ordinal, so a job with a character a culture comparison ignores is
+        # another job, with xfer0's own execution: U+00AD and U+FEFF on both shells, U+200B on pwsh (ICU).
+        foreach ($case in @(@('no job', $null), @('a job array', @($xfer0)), @('a number', 5), @('the job with a soft hyphen', ($xfer0 + [char]0x00AD)),
+                @('the job with a zero-width space', ($xfer0 + [char]0x200B)), @('the job with a byte-order mark', ($xfer0 + [char]0xFEFF)))) {
             Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $case[1]; execution = $execution; query = $refusalQuery; notBeforeUtc = $notBefore } }) 's8_campaign_seam_refused: console job' "a read of $($case[0])"
         }
         Same "$($box.Channel.Urls.Count) $($script:Published.Count)" '0 0' 'a refused job sends and retains nothing'
@@ -1426,6 +1429,9 @@ function Test-SeamsExecutions {
                 @('job', 'w0', @{ kind = 'executions'; job = $w0Name }),
                 @('job', 'the job in capitals', @{ kind = 'executions'; job = $work0.ToUpperInvariant() }),
                 @('job', 'a padded job', @{ kind = 'executions'; job = "$work0 " }),
+                @('job', 'the job with a soft hyphen', @{ kind = 'executions'; job = ($work0 + [char]0x00AD) }),
+                @('job', 'the job with a zero-width space', @{ kind = 'executions'; job = ($work0 + [char]0x200B) }),
+                @('job', 'the job with a byte-order mark', @{ kind = 'executions'; job = ($work0 + [char]0xFEFF) }),
                 @('job', 'the job''s ID', @{ kind = 'executions'; job = (& $jobId $work0) }),
                 @('job', 'an empty job', @{ kind = 'executions'; job = '' }),
                 @('job', 'no job', @{ kind = 'executions'; job = $null }),
@@ -1710,6 +1716,11 @@ X14 @@ seams @@ $executionsRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $p
 X15 @@ seams @@ path = $path }) $executionsRef) @@ path = $path }) $executionsRef -List)
 X16 @@ seams @@ $jobs = Get-VLiteS8CampaignRequestJobs $Plan @@ $jobs = [Collections.Generic.Dictionary[string, string]]::new()
 X17 @@ seams @@ 'executions' } catch { $path = $null } @@ 'start' } catch { $path = $null }
+J01 @@ seams @@ if ($Job -is [string]) { $null = $Seams.Jobs.TryGetValue($Job, [ref]$path) } @@ if ($Job -is [string]) { foreach ($key in $Seams.Jobs.Keys) { if ($key -ceq $Job) { $path = $Seams.Jobs[$key] } } }
+J02 @@ seams @@ if ($Job -is [string]) { $null = $Seams.Jobs.TryGetValue($Job, [ref]$path) } @@ if ($Job -is [string] -and @($Seams.Jobs.Keys) -ccontains $Job) { $path = Get-VLiteS8ArmJobPath "$script:VLiteS8Root/providers/Microsoft.App/jobs/$Job" 'executions' }
+J03 @@ seams @@ $jobs = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal) @@ $jobs = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::InvariantCulture)
+J04 @@ seams @@ if ($Request['job'] -is [string]) { $null = $Seams.Refusals.TryGetValue($Request['job'], [ref]$read) } @@ if ($Request['job'] -is [string]) { foreach ($key in $Seams.Refusals.Keys) { if ($key -ceq $Request['job']) { $read = $Seams.Refusals[$key] } } }
+J05 @@ seams @@ $refusals = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) @@ $refusals = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::InvariantCulture)
 T00 @@ transport @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only transport control
 T01 @@ transport @@ -not (Test-VLiteS8ArmRevisionActionPath $State $Path)) { @@ $true) {
 T02 @@ transport @@ if ($Path.Length -gt 1024) { return $false } @@ <nothing>

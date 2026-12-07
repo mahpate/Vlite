@@ -23,7 +23,7 @@ plan and the C4 retention.
 pattern and admits exactly one pinned exception, S2's schema string in `s8-campaign.ps1`
 ([below](#the-d3-fix-third-delivery-2026-12-06)).
 
-**This delivery** fast-forwards `88cefd4e` ([below](#the-fourth-delivery-2026-12-06)):
+**The fourth delivery** (`98100077`) fast-forwards `88cefd4e` ([below](#the-fourth-delivery-2026-12-06)):
 - `318ea85b`: F1's tightening (a file or an assembly that didn't load refuses), and S8-01's console references selected
   by content (the CI child's `:888` gap);
 - `808263e4`: S2's campaign commit B (`bdd5bdae`), merged so that the CI child takes S2 and S3 in one step;
@@ -34,7 +34,15 @@ pattern and admits exactly one pinned exception, S2's schema string in `s8-campa
   regenerated with `-WritePolicy`;
 - `ArmGet`'s executions kind (the coordinator's ruling): row 14 judges each request job's executions list, so the seam
   reads it and keeps the bytes;
-- this note, with the full QDW at `88cefd4e` on pwsh.
+- doc D, with the full QDW at `88cefd4e` on pwsh.
+
+**This delivery** fast-forwards `98100077` ([below](#the-fifth-delivery-2026-12-07)):
+- `6a89ecf9`: T2-3, `s8-ordinal.test.ps1` pins its scanned and pending modules (`dd009-s8-ordinal.md`);
+- the review of `98100077` and `6a89ecf9`:
+  - D1: R5's consequence corrected for console reads;
+  - D2: the ordinal job lookups pinned, by cases and the mutants J01-J05;
+  - D3: "`$pending` only shrinks", enforced (`dd009-s8-ordinal.md`), whose pending count now says nine;
+- the full QDW at `98d9494f`, on both shells.
 
 **Base (first delivery).** `mahpate-ha-s3-campaign-seams` started at `9a463bca`:
 - the CI child's batch-72 line `ea1f5d02`;
@@ -724,8 +732,72 @@ refuses (got 's8_campaign_seam_stopped: the POST was sent and answered 404, ...'
     (`Update-HwCreatedAt`), but by then more than an hour of wall-clock time had passed, so phase 2 refused the
     manifest before reaching the overlay check. The suspension caused it, not the code.
   - The rerun was killed by the app restart at 08:53 on 2026-12-07.
-- **At this delivery's tip, both shells.** HA `45bec5b3` changed QDW and its suite, which merged with the D3 guard
-  without conflict. The full QDW runs at the tip on both shells, and its counts follow in a doc-only commit.
+- **At `98d9494f`, both shells: pwsh 4342 checks passed (3621 s), 5.1 4338 (4887 s).** The two ran at once, under
+  load, in a detached worktree of `98d9494f`.
+  - pwsh runs 4 checks more. QDW's own pwsh-only block (`qualify-disposable-writer.test.ps1:1485`, pwsh 7.2 or later)
+    runs `templates.ps1` itself: one comparison per body (w0, gw, drv) and one admission. Windows PowerShell 5.1 can't
+    run `templates.ps1`, so there the fixture stands for it.
+  - The 305 checks more than `88cefd4e`'s 4037 are HA `45bec5b3`'s (batch 72b). Its merge, `57471974`, is the only
+    first-parent commit between them that touches QDW or its suite. QDW's module at `98d9494f` is byte-identical to
+    HA's, and its suite is HA's plus the D3 guard.
+  - The counts hold at `98100077` and at the fifth delivery's tip. Neither changes QDW, and the two suites the fifth
+    delivery changes are `*.test.ps1` files, which QDW's scan skips (`:211`) and nothing else in QDW reads.
+
+## The fifth delivery (2026-12-07)
+
+A fast-forward on `98100077`: T2-3 (`6a89ecf9`, recorded in `dd009-s8-ordinal.md`), then the review of `98100077` and
+`6a89ecf9`'s three Lows (D1-D3) and the full QDW at `98d9494f` ([above](#the-full-qdw)). Pwsh 7.6.10 and Windows
+PowerShell 5.1.26100.9711.
+
+The review verified the four rulings, the executions kind, every count and W1a's regeneration (byte-identical, blob
+`47dab393`). An AST inventory found no culture-aware site in the seams module. Its findings:
+- **D1 (docs).** R5 said only a `Fault` stops the campaign. A console read that gets no answer on all three GETs refuses
+  `console unanswered`, which S2 never catches, so it stops the campaign too. [R5](#residuals) is corrected.
+- **D2 (test).** The job lookups were ordinal but unpinned ([below](#d2-the-ordinal-job-lookups-pinned)).
+- **D3 (test).** `$pending` could grow. It is fixed in `dd009-s8-ordinal.md`, whose pending count now says nine.
+
+### D2: the ordinal job lookups pinned
+
+`Invoke-VLiteS8CampaignListExecutions` (`:305`) and option A's `Invoke-VLiteS8CampaignReadStepRefusal` (`:422`) look a
+job up in an ordinal map. No case sent a job that a culture comparison takes for a plan job. So the reviewer's D01 (the
+executions job found by `-ceq`), D02 (`-ccontains`), D03 (an `InvariantCulture` map) and D09 (option A's job found by
+`-ceq`) survived the whole suite on both shells. With any of them, a plan job with a soft hyphen appended reads as that
+job; the GET still goes to the plan job's own path.
+
+**The cases.** Section 17's refused requests, and option A's `console job` cases, each gain a plan job with U+00AD,
+U+200B or U+FEFF appended. The coordinator asked for the first two; U+FEFF is ignorable on both shells too. Option A's
+carry xfer0's own execution, so a lookup that took the job would read on. Each must refuse (`job`; `console job`) and
+send and retain nothing. The module is unchanged, and already ordinal, so the cases pass on it: they aren't red against
+the code. Their red is the mutants'.
+
+Five mutants join the table:
+
+| Mutant | Change | The reviewer's |
+|---|---|---|
+| J01 | the executions job found by `-ceq` over the plan's jobs | D01 |
+| J02 | the same, by `-ccontains`, with its path built from the name | D02 |
+| J03 | the request jobs' map with `InvariantCulture` | D03 |
+| J04 | option A's job found by `-ceq` | D09 |
+| J05 | option A's map with `InvariantCulture` | (new) |
+
+J02 builds its path from the name, because a `-ccontains` check followed by the map's own index would be equivalent:
+on both shells a missing key indexes to `$null`, which refuses.
+
+**Red first, identical on both shells.** J01-J05, added to `6a89ecf9`'s table without the cases, all survived:
+`s8-campaign-seams mutants wrong: J01 survived; J02 survived; J03 survived; J04 survived; J05 survived`.
+
+**Green, both shells: 1116 checks**: the 1110, plus 3 in section 17 and 3 in option A's. J01-J05 were killed on both
+shells, each by the soft-hyphen case, by the same deciding check on both:
+
+| Mutant | Killed by |
+|---|---|
+| J01, J03 | `an executions read with the job with a soft hyphen (got '', wanted 's8_campaign_seam_refused: job')`: the read went out |
+| J02 | the same case, `got 'not an exact S8 resource ID'`: the name-built path refuses, but not as `job` |
+| J04, J05 | `a read of the job with a soft hyphen (got 's8_campaign_seam_refused: console unanswered', wanted '...: console job')`: the GETs went out |
+
+**The whole table again, on the final suite:** 225 entries, 223 mutants and the controls S00 and T00, in 4 shards per
+shell (13 minutes). **223 killed and both controls survived, on pwsh and on 5.1, each mutant by the same deciding check
+on both shells.** The 218 mutants before J01-J05 die by the same checks as in the fourth delivery's run.
 
 ## Executed offline evidence, second delivery (3d2231a7, 2026-12-06)
 
@@ -1090,9 +1162,12 @@ Whoever merges regenerates it again; it is never edited by hand.
   - DNS and a proxy tunnel's failures.
 
   The reviewer reproduced each on loopback, on both shells.
-  - **The consequence.** A `Fault` whose POST never left reports no `StatusCode`, which S2 reads as an unknown outcome
-    and stops the campaign. A read gives no status: S2 marks that row unreadable (INCOMPLETE), and the campaign
-    continues. Only a `Fault` stops it.
+  - **The consequence** (corrected after the review of `98100077`, D1). A `Fault` whose POST never left reports no
+    `StatusCode`, which S2 reads as an unknown outcome and stops the campaign. An ARM read (`ArmGet`, `ReadReplicas`)
+    gives no status: S2 marks that row unreadable (INCOMPLETE), and the campaign continues. A console read
+    (`ReadConsole`) makes three GETs, 15 seconds apart, then refuses `console unanswered`
+    ([above](#the-seams)). That is a seam's throw, which S2 never catches, so it stops the campaign, as a `Fault`'s
+    unknown outcome does. The reviewer reproduced it on both shells, with a failure before sending on all three GETs.
   - **Why it stays.** This errs on the safe side: an unknown outcome is never a claim that nothing happened. The
     classification is unchanged.
 
@@ -1116,4 +1191,5 @@ Whoever merges regenerates it again; it is never edited by hand.
 - **S2's commit D:** row 14 reads each request job's executions list through `ArmGet`'s executions kind, and its
   `ListExecutions` seam goes. Until it lands, S2's campaign still names `ListExecutions`, which these seams never
   provided.
-- **Ruling 6 phase 2:** its R6 conversions, T2-3's pinned module list, and the pending modules.
+- **Ruling 6 phase 2:** its R6 conversions of the pending modules, after the campaign. T2-3's pinned module list and
+  D3's frozen pending list are in this delivery.
