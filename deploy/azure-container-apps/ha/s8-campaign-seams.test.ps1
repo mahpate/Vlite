@@ -916,7 +916,6 @@ $refusalKinds = @(
     @('Invoke-VLiteS8Arm''s POST gate', { throw 'unsupported ARM method: a POST only starts a job or takes a Run fault app''s revision action' }),
     @('the ARM token', { throw 'no ARM token for the S8 subscription' }),
     @('the log channel''s URL gate', { throw 's8_log_refused: url' }),
-    @('an oversized answer', { throw 'oversized ARM response' }),
     @('another error', { throw [InvalidOperationException]::new('fixture: an unexpected failure') }),
     @('a .NET call that refuses its URI', { $null = [Uri]::new('http://') }),
     @('an HTTP failure inside an AggregateException, which is not unwrapped', { throw [AggregateException]::new([Net.Http.HttpRequestException]::new('fixture: no route')) }),
@@ -930,7 +929,17 @@ $refusalKinds = @(
     @('a type derived from FileLoadException', { throw (New-Object VLiteS8SeamsFixtureFileLoad 'fixture: derived') }),
     @('a file that is not found, with a malformed answer''s text', { throw [IO.FileNotFoundException]::new('malformed ARM response') }),
     @('an assembly that does not load, with the deadline''s text', { throw [IO.FileLoadException]::new('response body not read before its deadline') }),
-    @('Add-Type of an absent assembly', { Add-Type -AssemblyName 'VLite.S8.Fixture.Absent' }))
+    @('Add-Type of an absent assembly', { Add-Type -AssemblyName 'VLite.S8.Fixture.Absent' }),
+    # S1 and S3 (the review of 3d2231a7): the unusable answers' and the deadline's texts match ordinally, so another case or
+    # an ignorable character (a soft hyphen, a zero-width no-break space, a NUL, a zero-width space) is not one of them.
+    @('an oversized answer''s text in another case', { throw 'Oversized ARM response' }),
+    @('the deadline''s text with a soft hyphen', { throw ('response body not read before its deadline' + [char]0x00AD) }),
+    @('the deadline''s text with a zero-width no-break space', { throw ('response body not read before its deadline' + [char]0xFEFF) }),
+    @('the deadline''s text with a NUL', { throw ('response body not read before its deadline' + [char]0x0000) }),
+    @('the deadline''s text with a zero-width space', { throw ('response body not read before its deadline' + [char]0x200B) }),
+    @('a malformed answer''s text with a soft hyphen', { throw ('malformed ARM response' + [char]0x00AD) }),
+    @('an oversized ARM answer''s text with a soft hyphen', { throw ('oversized ARM response' + [char]0x00AD) }),
+    @('an oversized log answer''s text with a soft hyphen', { throw ('s8_log_refused: oversized' + [char]0x00AD) }))
 $noAnswerKinds = @(
     @('a body past its deadline', { throw 'response body not read before its deadline' }),
     @('an HTTP failure', { throw [Net.Http.HttpRequestException]::new('fixture: no route') }),
@@ -940,7 +949,10 @@ $noAnswerKinds = @(
     @('a timeout', { $source = [Threading.CancellationTokenSource]::new(); $source.Cancel(); $null = [Threading.Tasks.Task]::Delay(60000, $source.Token).GetAwaiter().GetResult() }),
     @('a cancellation', { throw [OperationCanceledException]::new('fixture: cancelled') }),
     @('a malformed answer', { throw 'malformed ARM response' }),
-    @('an undecodable answer', { throw 'ARM response is not valid UTF-8' }))
+    @('an undecodable answer', { throw 'ARM response is not valid UTF-8' }),
+    # S1: an answer past its size cap was sent and answered, but can't be used: no answer, never a refusal.
+    @('an oversized ARM answer', { throw 'oversized ARM response' }),
+    @('an oversized log answer', { throw 's8_log_refused: oversized' }))
 function New-RefusalRequest([string]$Job, [string]$Exec, $Query = $null, $When = $notBefore) {
     # A step-refusal read as S2's driver sends it: S2's query for the job and execution, unless one is given.
     if ($null -eq $Query) { $Query = Get-VLiteS8CampaignStepRefusalQuery $Job $Exec }
@@ -1018,6 +1030,17 @@ function Test-SeamsReviewFixes {
         Same (Get-Failure { & $arm.Seams.Fault @{ method = 'POST'; path = $restart } }) 's8_campaign_seam_refused: arm sender' 'a fault the go refuses'
         Same (@($arm.World.Requests | Where-Object { $_.method -ceq 'POST' }).Count) 0 'no POST was sent'
         Same "$($script:Published.Count - $arm.Kept) $(Get-Text $script:Published[$arm.Kept].bytes)" ('1 {"intent":{"method":"POST","path":' + (ConvertTo-JsonText $restart) + '}}') 'its one record is the intent alone'
+    }
+    $cases['S1: a fault whose answered POST''s response is not retained stops saying it was sent, with its status'] = {
+        $arm = & $newArm $true
+        # The retention refuses from the POST's answer on: the intent before it is kept, the response after it is not.
+        $arm.World.Answers["POST $restart"] = { $script:PublishThrows = $true; return (New-Answer 202 '') }
+        $failure = ''
+        try { $failure = Get-Failure { & $arm.Seams.Fault @{ method = 'POST'; path = $restart } } }
+        finally { $script:PublishThrows = $false }
+        Same $failure 's8_campaign_seam_stopped: the POST was sent and answered 202, but its response was not retained' 'the stop names the sent POST and its status'
+        Same (@($arm.World.Requests | Where-Object { $_.method -ceq 'POST' }).Count) 1 'the POST was sent'
+        Same "$($script:Published.Count - $arm.Kept) $(Get-Text $script:Published[$arm.Kept].bytes)" ('1 {"intent":{"method":"POST","path":' + (ConvertTo-JsonText $restart) + '}}') 'only its intent was retained'
     }
     $cases['F1: ReadConsole refuses each refusal kind at once and tries each no-answer kind again, in both forms'] = {
         $forms = @(
@@ -1212,16 +1235,24 @@ function Test-SeamsStepRefusal {
     }
     $cases['A: the not-before is a UTC instant within the run''s window of the clock, never past it'] = {
         $box = & $newSeams
-        $now = [DateTimeOffset]::new($box.Channel.Now)
-        foreach ($edge in @(@('the clock itself', $now, $true), @('a tick past the clock', $now.AddTicks(1), $false), @('the window''s start, 8 hours back', $now.AddSeconds(-28800), $true),
-                @('a tick before the window', $now.AddSeconds(-28800).AddTicks(-1), $false), @('a UTC DateTime at the clock', $box.Channel.Now, $true))) {
-            $box.Channel.Urls.Clear(); $box.Channel.Queue.Clear()
-            $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
-            $kept = $script:Published.Count
-            $failure = Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution $null $edge[1]) }
-            if ($edge[2]) { Same "[$failure] $($box.Channel.Urls.Count)" '[] 1' "$($edge[0]) is read" }
-            else { Same "[$failure] $($box.Channel.Urls.Count) $($script:Published.Count - $kept)" '[s8_campaign_seam_refused: console not-before] 0 0' "$($edge[0]) refuses before anything is sent or retained" }
+        $second = $box.Channel.Now
+        # S4 (the review of 3d2231a7): each edge at a clock on a whole second and at one between seconds, 10:00:30.5, so
+        # that a bound rounded to the clock's second is caught.
+        foreach ($clock in @($second, $second.AddMilliseconds(500))) {
+            $box.Channel.Now = $clock
+            $now = [DateTimeOffset]::new($clock)
+            $at = $clock.ToString('HH:mm:ss.fffffff', [Globalization.CultureInfo]::InvariantCulture)
+            foreach ($edge in @(@('the clock itself', $now, $true), @('a tick past the clock', $now.AddTicks(1), $false), @('the window''s start, 8 hours back', $now.AddSeconds(-28800), $true),
+                    @('a tick before the window', $now.AddSeconds(-28800).AddTicks(-1), $false), @('a UTC DateTime at the clock', $clock, $true))) {
+                $box.Channel.Urls.Clear(); $box.Channel.Queue.Clear()
+                $box.Channel.Queue.Enqueue((New-ConsoleAnswer @() $refusalColumns))
+                $kept = $script:Published.Count
+                $failure = Get-Failure { & $box.Seams.ReadConsole (New-RefusalRequest $xfer0 $execution $null $edge[1]) }
+                if ($edge[2]) { Same "[$failure] $($box.Channel.Urls.Count)" '[] 1' "$($edge[0]) is read, at $at" }
+                else { Same "[$failure] $($box.Channel.Urls.Count) $($script:Published.Count - $kept)" '[s8_campaign_seam_refused: console not-before] 0 0' "$($edge[0]) refuses before anything is sent or retained, at $at" }
+            }
         }
+        $box.Channel.Now = $second
         foreach ($case in @(@('a local time', [DateTime]::new(2026, 12, 5, 10, 0, 0, [DateTimeKind]::Local)), @('an unspecified time', [DateTime]::new(2026, 12, 5, 10, 0, 0)),
                 @('an offset time', [DateTimeOffset]::new(2026, 12, 5, 11, 0, 0, [TimeSpan]::FromHours(1))), @('a time string', '2026-12-05T10:00:00Z'), @('no time', $null))) {
             Same (Get-Failure { & $box.Seams.ReadConsole @{ job = $xfer0; execution = $execution; query = $refusalQuery; notBeforeUtc = $case[1] } }) 's8_campaign_seam_refused: console not-before' "a not-before of $($case[0])"
@@ -1439,36 +1470,44 @@ S87 @@ seams @@ })) } catch { throw 's8_campaign_seam_refused: transport' } @@ }
 N01 @@ seams @@ @('System.Net.Http.HttpRequestException', 'System.IO.IOException', @@ @('System.IO.IOException',
 N02 @@ seams @@ 'System.Net.Http.HttpRequestException', 'System.IO.IOException', 'System.OperationCanceledException') @@ 'System.Net.Http.HttpRequestException', 'System.OperationCanceledException')
 N03 @@ seams @@ 'System.IO.IOException', 'System.OperationCanceledException') @@ 'System.IO.IOException')
-N04 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8') @@ @('ARM response is not valid UTF-8')
-N05 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8') @@ @('malformed ARM response')
-N06 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ <nothing>
+N04 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8', 'oversized ARM response', 's8_log_refused: oversized') @@ @('ARM response is not valid UTF-8', 'oversized ARM response', 's8_log_refused: oversized')
+N05 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8', 'oversized ARM response', 's8_log_refused: oversized') @@ @('malformed ARM response', 'oversized ARM response', 's8_log_refused: oversized')
+N06 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ <nothing>
 N07 @@ seams @@ while ($exception -is [Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { $exception = $exception.InnerException } @@ <nothing>
 N08 @@ seams @@ $null -ne $type; $type = $type.BaseType) { @@ $null -ne $type; $type = $null) {
-N09 @@ seams @@ if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamMalformed, [string]$exception.Message) -ge 0) { return $true } @@ if (@($script:VLiteS8CampaignSeamMalformed -eq [string]$exception.Message).Count -gt 0) { return $true }
+N09 @@ seams @@ if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamUnusable, [string]$exception.Message) -ge 0) { return $true } @@ if (@($script:VLiteS8CampaignSeamUnusable -eq [string]$exception.Message).Count -gt 0) { return $true }
 N10 @@ seams @@ while ($exception -is [Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { @@ while ($null -ne $exception.InnerException) {
 N11 @@ seams @@ [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamNoAnswerTypes, $type.FullName) -ge 0 @@ [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamNoAnswerTypes, $type.Name) -ge 0
 N12 @@ seams @@ for ($type = $exception.GetType(); @@ for ($type = $exception.GetType().BaseType;
-R01 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_go_refused', [StringComparison]::Ordinal)) { return $true }
-R02 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_arm_refused', [StringComparison]::Ordinal)) { return $true }
-R03 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('unsupported ARM method', [StringComparison]::Ordinal)) { return $true }
-R04 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('no ARM token', [StringComparison]::Ordinal)) { return $true }
-R05 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_log_refused', [StringComparison]::Ordinal)) { return $true }
-R06 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('oversized ARM response', [StringComparison]::Ordinal)) { return $true }
-R07 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if ($ErrorRecord.Exception -is [InvalidOperationException]) { return $true }
-R08 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if ($ErrorRecord.Exception.InnerException -is [UriFormatException]) { return $true }
-R09 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if ($ErrorRecord.Exception -is [AggregateException]) { return $true }
-R10 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('System.IO.IOException', [StringComparison]::Ordinal)) { return $true }
-R11 @@ transport @@ return $ErrorRecord.Exception.Message -ceq $script:VLiteS8BodyDeadlineError @@ return $ErrorRecord.Exception.Message -eq $script:VLiteS8BodyDeadlineError
-R12 @@ seams @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true } @@ if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('Malformed', [StringComparison]::Ordinal)) { return $true }
+N13 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8', 'oversized ARM response', 's8_log_refused: oversized') @@ @('malformed ARM response', 'ARM response is not valid UTF-8', 's8_log_refused: oversized')
+N14 @@ seams @@ @('malformed ARM response', 'ARM response is not valid UTF-8', 'oversized ARM response', 's8_log_refused: oversized') @@ @('malformed ARM response', 'ARM response is not valid UTF-8', 'oversized ARM response')
+N15 @@ seams @@ [string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal) @@ ([string]$ErrorRecord.Exception.Message -ceq $script:VLiteS8BodyDeadlineError)
+N16 @@ seams @@ [string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal) @@ [string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::OrdinalIgnoreCase)
+N17 @@ seams @@ [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamUnusable, [string]$exception.Message) -ge 0 @@ @($script:VLiteS8CampaignSeamUnusable -ceq [string]$exception.Message).Count -gt 0
+R01 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_go_refused', [StringComparison]::Ordinal)) { return $true }
+R02 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_arm_refused', [StringComparison]::Ordinal)) { return $true }
+R03 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('unsupported ARM method', [StringComparison]::Ordinal)) { return $true }
+R04 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('no ARM token', [StringComparison]::Ordinal)) { return $true }
+R05 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('s8_log_refused', [StringComparison]::Ordinal)) { return $true }
+R06 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('oversized ARM response', [StringComparison]::Ordinal)) { return $true }
+R07 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if ($ErrorRecord.Exception -is [InvalidOperationException]) { return $true }
+R08 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if ($ErrorRecord.Exception.InnerException -is [UriFormatException]) { return $true }
+R09 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if ($ErrorRecord.Exception -is [AggregateException]) { return $true }
+R10 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('System.IO.IOException', [StringComparison]::Ordinal)) { return $true }
+R12 @@ seams @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }<n>    if (([string]$ErrorRecord.Exception.Message).StartsWith('Malformed', [StringComparison]::Ordinal)) { return $true }
 L01 @@ seams @@ return ($inner -is [IO.FileNotFoundException] -or $inner -is [IO.FileLoadException]) @@ return ($inner -is [IO.FileLoadException])
 L02 @@ seams @@ return ($inner -is [IO.FileNotFoundException] -or $inner -is [IO.FileLoadException]) @@ return ($inner -is [IO.FileNotFoundException])
 L03 @@ seams @@ return ($inner -is [IO.FileNotFoundException] -or $inner -is [IO.FileLoadException]) @@ return ($inner.GetType() -eq [IO.FileNotFoundException] -or $inner.GetType() -eq [IO.FileLoadException])
 L04 @@ seams @@ while ($inner -is [Management.Automation.MethodInvocationException] -and $null -ne $inner.InnerException) { $inner = $inner.InnerException } @@ <nothing>
 L05 @@ seams @@ if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false } @@ if ((Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) -and -not (Test-VLiteS8ArmNoResponse $ErrorRecord)) { return $false }
-L06 @@ seams @@ if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false } @@ if ((Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) -and [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamMalformed, [string]$ErrorRecord.Exception.Message) -lt 0) { return $false }
+L06 @@ seams @@ if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false } @@ if ((Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) -and [Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamUnusable, [string]$ErrorRecord.Exception.Message) -lt 0) { return $false }
 L07 @@ seams @@ if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false } @@ <nothing>
 K01 @@ seams @@ return [ordered]@{ rows = $rows; evidence = @($queryRef, $responseRef) } @@ return [ordered]@{ rows = $rows; evidence = @($responseRef) }
 K02 @@ seams @@ return [ordered]@{ rows = $rows; evidence = @($queryRef, $responseRef) } @@ return [ordered]@{ rows = $rows; evidence = @($queryRef) }
+Z01 @@ seams @@ throw "s8_campaign_seam_stopped: the POST was sent and answered $([int]$reply['status']), but its response was not retained" @@ throw 's8_campaign_seam_refused: retention'
+Z02 @@ seams @@ answered $([int]$reply['status']), but @@ answered, but
+B01 @@ seams @@ if ([long]$notBefore.Ticks -gt [long]$now.Ticks) { @@ if ([long]$notBefore.Ticks -gt [long]$now.AddTicks([TimeSpan]::TicksPerSecond - 1).Ticks - [long]$now.AddTicks([TimeSpan]::TicksPerSecond - 1).Ticks % [TimeSpan]::TicksPerSecond) {
+B02 @@ seams @@ if ([long]$notBefore.Ticks -lt [long]$now.Ticks - [long]$Seams.WindowSeconds @@ if ([long]$notBefore.Ticks -lt [long]$now.Ticks - [long]$now.Ticks % [TimeSpan]::TicksPerSecond - [long]$Seams.WindowSeconds
 C01 @@ seams @@ $reply = & $Seams.Transport $Call } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ $reply = & $Seams.Transport $Call } catch { }
 C02 @@ seams @@ verb = $verb }) } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } } @@ verb = $verb }) } catch { }
 C03 @@ seams @@ catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: console sender' } } @@ catch { }

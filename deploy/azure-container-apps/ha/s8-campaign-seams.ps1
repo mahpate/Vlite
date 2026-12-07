@@ -29,12 +29,14 @@ Get-VLiteS8CampaignConsoleQueryUrls Plan     -> the console reads' plan-form URL
   create-only C4 objects (New-VLiteS8C4Artifact), and each result's evidence lists their ArtifactRefs. An intent never
   says the request was sent: a refusal below the seam may stop it first.
 - Fail closed (F1, the coordinator's ruling): only a genuine no-answer failure is no answer (Test-VLiteS8CampaignSeamNoAnswer:
-  a body past its deadline, an undecodable answer, or an HTTP, I/O or cancellation error, but never a file or an
-  assembly that didn't load). It returns no status (no StatusCode for Fault) with the intent's evidence, as does a
-  malformed answer or a list that names a further page; nothing fabricates one. S2 reads a missing status as
-  unreadable and a missing StatusCode as an unknown outcome. Any other failure below a seam (the go, a sender's gate,
-  its token, a transport's refusal, a load failure, any other error) refuses.
-- Every refusal is a fixed `s8_campaign_seam_refused: <name>` and echoes no input.
+  a body past its deadline, an answer that came but can't be used (malformed, undecodable or oversized), or an HTTP, I/O
+  or cancellation error, but never a file or an assembly that didn't load). It returns no status (no StatusCode for
+  Fault) with the intent's evidence, as does a malformed answer or a list that names a further page; nothing fabricates
+  one. S2 reads a missing status as unreadable and a missing StatusCode as an unknown outcome. Any other failure below a
+  seam (the go, a sender's gate, its token, a transport's refusal, a load failure, any other error) refuses.
+- Every refusal is a fixed `s8_campaign_seam_refused: <name>` and echoes no input. The one stop after a sent request is
+  Fault's, when its answered POST's response can't be retained: `s8_campaign_seam_stopped: the POST was sent and
+  answered <status>, but its response was not retained`.
 #>
 if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1') }
 if (-not (Test-Path Function:\Get-VLiteS8CampaignConsoleQuery)) { . (Join-Path $PSScriptRoot 's8-campaign.ps1') }
@@ -50,9 +52,11 @@ $script:VLiteS8CampaignRefusalSteps = @('xfer', 'stage')
 # signals, by type or a type derived from one, thrown as themselves or as the inner error of a .NET call. A timeout is a
 # cancellation. A file or an assembly that didn't load is an I/O type too, but refuses (Test-VLiteS8CampaignSeamLoadFailure).
 $script:VLiteS8CampaignSeamNoAnswerTypes = @('System.Net.Http.HttpRequestException', 'System.IO.IOException', 'System.OperationCanceledException')
-# The transport's answers that came but can't be read: a malformed answer (Invoke-VLiteS8Arm) or an undecodable one
-# (Read-VLiteS8ArmRaw, ConvertTo-VLiteS8ArmRawReply, the live sender's decode). Each is thrown only after a send.
-$script:VLiteS8CampaignSeamMalformed = @('malformed ARM response', 'ARM response is not valid UTF-8')
+# The transport's answers that came but can't be used: a malformed answer (Invoke-VLiteS8Arm), an undecodable one
+# (Read-VLiteS8ArmRaw, ConvertTo-VLiteS8ArmRawReply, the live sender's decode) or one past its size cap (the live ARM and
+# log senders' body reads). Each is thrown only after the request was sent, so it may have taken effect: no answer, never
+# a refusal (S1, the coordinator's ruling on the review of 3d2231a7). Compared ordinally, as is the deadline's text.
+$script:VLiteS8CampaignSeamUnusable = @('malformed ARM response', 'ARM response is not valid UTF-8', 'oversized ARM response', 's8_log_refused: oversized')
 $script:VLiteS8CampaignSeamMaxSleep = 3600
 
 function Test-VLiteS8CampaignSeamText($Value, [string]$Expected) {
@@ -91,14 +95,15 @@ function Test-VLiteS8CampaignSeamLoadFailure($ErrorRecord) {
 
 function Test-VLiteS8CampaignSeamNoAnswer($ErrorRecord) {
     # F1 (the coordinator's ruling), fail closed: only a genuine no-answer failure is no answer. That is the transport's
-    # own signal (a body past its deadline, Test-VLiteS8ArmNoResponse), a malformed or undecodable answer, or an exchange
-    # that failed with an HTTP, I/O or cancellation error, thrown as itself or as a .NET call's inner error. Anything
-    # else (the go, a sender's gate, its token, a transport's refusal, a file or an assembly that didn't load, any other
-    # error) is not: the seam refuses. A load failure is decided first, so no text makes it no answer.
+    # own signal (a body past its deadline), an answer that came but can't be used (malformed, undecodable or oversized),
+    # or an exchange that failed with an HTTP, I/O or cancellation error, thrown as itself or as a .NET call's inner
+    # error. Anything else (the go, a sender's gate, its token, a transport's refusal, a file or an assembly that didn't
+    # load, any other error) is not: the seam refuses. A load failure is decided first, so no text makes it no answer.
     if (Test-VLiteS8CampaignSeamLoadFailure $ErrorRecord) { return $false }
-    if (Test-VLiteS8ArmNoResponse $ErrorRecord) { return $true }
+    # The deadline's text (Test-VLiteS8ArmNoResponse's), compared ordinally here (S3): no ignorable character matches it.
+    if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return $true }
     $exception = $ErrorRecord.Exception
-    if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamMalformed, [string]$exception.Message) -ge 0) { return $true }
+    if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamUnusable, [string]$exception.Message) -ge 0) { return $true }
     while ($exception -is [Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { $exception = $exception.InnerException }
     for ($type = $exception.GetType(); $null -ne $type; $type = $type.BaseType) {
         if ([Array]::IndexOf([string[]]$script:VLiteS8CampaignSeamNoAnswerTypes, $type.FullName) -ge 0) { return $true }
@@ -293,7 +298,11 @@ function Invoke-VLiteS8CampaignFaultSeam($Seams, $Request) {
     $reply = $null
     try { $reply = & $Seams.Transport ([ordered]@{ action = 'RevisionAction'; id = $Seams.Apps[$role]; revision = $revision; verb = $verb }) } catch { if (-not (Test-VLiteS8CampaignSeamNoAnswer $_)) { throw 's8_campaign_seam_refused: arm sender' } }
     if (-not (Test-VLiteS8CampaignSeamReply $reply)) { return [ordered]@{ evidence = @($requestRef) } }
-    $responseRef = Save-VLiteS8CampaignSeamBytes $Seams ([byte[]]$reply['bytes']) 'application/json'
+    # The POST was sent and answered, so a retention that then refuses must not read as a refusal before sending (S1):
+    # the stop says the POST was sent and names its status, so the restart is known to have been accepted or not.
+    $responseRef = $null
+    try { $responseRef = Save-VLiteS8CampaignSeamBytes $Seams ([byte[]]$reply['bytes']) 'application/json' }
+    catch { throw "s8_campaign_seam_stopped: the POST was sent and answered $([int]$reply['status']), but its response was not retained" }
     return [ordered]@{ StatusCode = $reply['status']; evidence = @($requestRef, $responseRef) }
 }
 
