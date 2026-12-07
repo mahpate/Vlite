@@ -3,7 +3,10 @@
 ## Mechanism
 
 Coordinator rulings 1 and 2 allow Image and Rehearsal only after review. The batch-73 ruling adds Run to the same go,
-one mechanism with no second: a record names the modes it unlocks, so go-2 is one record naming Image and Run.
+one mechanism with no second: a record names the modes it unlocks. Run's composition, the campaign's call, is not yet
+wired; it is batch 74's (the coordinator's ruling (b), 2026-12-07). So go-2 names Image and Rehearsal only: Rehearsal
+with the producer policy approval, to the CANDIDATE foundation stop, then cleanup and postflight, and no Run. A record
+that names Run unlocks nothing yet: Run refuses at its start check with the live refusal.
 The candidate is the go commit itself, not a separate later commit. Its sole parent is the reviewed commit.
 Its only change from that parent adds deploy/azure-container-apps/ha/s8-go.json.
 The record therefore names the reviewed parent without trying to embed its own commit hash.
@@ -89,7 +92,7 @@ and that validation refuses a dirty checkout or a HEAD other than candidateSha. 
 its refusal is the mode's refusal, with azureCalls=0. Each also admits the run's private folder and the paths it writes
 there before any Azure call: the rehearsal before its validation, Image after its go (lane 1, F4;
 [`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)). `-Mode Run`'s transport is built for the Run go
-(`New-VLiteS8LiveTransport -GoMode Run`), so its sender asks for that go before its first request. Until the commit that
+(`New-VLiteS8LiveTransport -GoMode Run`), so its sender asks for that go before its first request. Until batch 74
 composes the campaign's call, Run still refuses at its start check with the live refusal, before any request.
 
 ## Git environment and checkout binding (L1-F2)
@@ -289,7 +292,7 @@ A mutant must fail a suite assertion; a broken anchor, syntax error, or setup fa
 G00 changes only a comment and must pass. The red-first stub always approves and fails the first mode refusal.
 Successful base execution prints s8-go: 171 checks passed. Failures exit nonzero.
 
-The suite covers all three modes, each single-mode record, go-2's Image and Run record, every refusal, raw CRLF and
+The suite covers all three modes, each single-mode record, an Image and Run record, every refusal, raw CRLF and
 byte-order-mark records, a mode outside the three, run and RUN, unsorted and duplicate modes, uppercase hashes, root
 and merge go commits, and another changed file.
 It covers a record modified instead of added, exactly 72 hours versus one second before expiry,

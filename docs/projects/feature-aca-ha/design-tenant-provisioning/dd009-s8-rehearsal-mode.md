@@ -70,7 +70,8 @@ passed in the same process, against the executing checkout:
 - Only Run's sender and transport take a revision action (batch 73). `New-VLiteS8LiveTransport -GoMode Run` passes S3's
   `-RunFaultIds` the run's own w0 and gw apps ([`dd009-s8-campaign-seams.md`](dd009-s8-campaign-seams.md)); any other
   ARM sender refuses a revision POST (`s8_arm_refused: a revision action goes only through the Run go's sender`). Run
-  itself still refuses at `$script:VLiteS8LiveRefusal`, before any request, until the campaign's composition commit.
+  itself still refuses at `$script:VLiteS8LiveRefusal`, before any request: its composition, the campaign's call, is not
+  yet wired (batch 74; the coordinator's ruling (b), 2026-12-07).
 - Postflight and Cleanup need no go, because cleanup must work after the go expires. Their ARM sender is built
   `-ReadDelete` and sends only GET and DELETE. The exporter's GETs are ungated for the same reason.
 
@@ -421,4 +422,5 @@ module is unchanged.
 
 The suite proves the orchestration, not Azure's behaviour: phase 2, C4, the probes, the exporter and cleanup are
 proven by their own suites. The operator provides the private folder, the attestation, and a trustworthy clock and
-transport. Nothing in this module grants `Run`, which keeps `$script:VLiteS8LiveRefusal` until the campaign's go.
+transport. Nothing in this module grants `Run`, which keeps `$script:VLiteS8LiveRefusal` until batch 74 composes the
+campaign's call.
