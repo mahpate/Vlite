@@ -25,8 +25,9 @@ Older [gateway boundary tables](projects/feature-aca-ha/gateway.md) and
 [local test evidence](projects/feature-aca-ha/gateway-test-plan.md) are not
 proof of current writer HA or ACA qualification.
 
-The [draft delivery record at HA d38a57d3](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#delivery-record-draft-as-of-ha-d38a57d3)
-indexes the checked CI results, remaining gates and S8 evidence placeholders.
+The [draft delivery record at HA 45bec5b3](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#delivery-record-draft-as-of-ha-45bec5b3)
+indexes the checked CI results, remaining gates, recorded residuals and S8
+evidence placeholders.
 It is not a delivery declaration or production qualification. The
 [old-volume closure limitation](#aca-old-volume-closure-limitation-decision-33)
 still holds: seeded bootstrap custody remains Pending and blocks another
