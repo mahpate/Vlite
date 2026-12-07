@@ -569,9 +569,10 @@ fn runtime_in_mode_b_is_the_claimed_members_executable() {
 
 /// G's `verify_capacity()` in mode (a): the candidate's retained
 /// measurement and approved record, read through G's `artifact()`, must
-/// regenerate the admitted file, and the approved record must be listed. It
-/// is listed under the compiled W1b only: the draft W1b lists no record, so
-/// the production reader refuses what a listing admits.
+/// regenerate the admitted file, and the approved record must be listed.
+/// The production reader follows the compiled W1b's membership: it admits
+/// the record if W1b lists it, and refuses it if not. Whether W1b is a
+/// draft doesn't decide it; the draft lists only a placeholder record.
 #[test]
 fn verify_capacity_reads_the_retained_evidence_under_the_compiled_w1b() {
     let s2 = S2::new().seeded();
@@ -579,18 +580,20 @@ fn verify_capacity_reads_the_retained_evidence_under_the_compiled_w1b() {
     let file = CapacityFile::parse(&s2.file).unwrap();
     let listed = [sha_hex(&s2.record)];
     verify_listed(&invocation, &s2.candidate, &file, &listed).unwrap();
-    assert!(
-        !acceptor_policy()
-            .unwrap()
-            .capacity
-            .approved_records
-            .contains(&listed[0]),
-        "the draft W1b lists no real record"
-    );
-    refused(
-        verify_capacity(&invocation, &s2.candidate, &file),
-        "the approved record is not listed in the committed acceptor policy",
-    );
+    let compiled = acceptor_policy()
+        .unwrap()
+        .capacity
+        .approved_records
+        .contains(&listed[0]);
+    let verified = verify_capacity(&invocation, &s2.candidate, &file);
+    if compiled {
+        verified.unwrap();
+    } else {
+        refused(
+            verified,
+            "the approved record is not listed in the committed acceptor policy",
+        );
+    }
 
     let mut moved = s2.candidate.clone();
     moved.capacity.measurement.retention_revision = "\"0x8DD0000000000009\"".into();
