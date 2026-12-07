@@ -334,3 +334,65 @@ a dynamic member (`$x.$name()`), a command held in a variable (`& $command`), `I
 `[scriptblock]::Create` and an alias a script defines itself. As before, `[string]::Equals` with a culture
 `StringComparison` and the static `[char]::ToLower` pass, and an enum argument given as text (`'Ordinal'`) refuses.
 The guard stays syntactic prevention, not semantic assurance.
+
+## Phase 2, T2-3: the scanned modules pinned (2026-12-07)
+
+Batch 72's lane-2 review (T2-3, LOW) found the guard's module set unpinned. The guard found modules by name
+(`Test-ScannedModule`) and asserted only that their violations totalled zero. So the set grew from 20 to 21 modules
+when `s8-cleanup.ps1` joined, with no test change. A module renamed out of `s8-*.ps1`, deleted or moved would have left
+the scan the same way.
+
+The coordinator's scope for batch 73 is test-only. No pending module is converted: S7a is editing QDW and
+`s8-secrets.ps1`, and the CI child QDW and `s8-go.ps1`. R6's conversions follow the campaign.
+
+Only `s8-ordinal.test.ps1` changes:
+- **`$scanned`** lists the 23 modules the guard checks, next to `$pending`'s 9, which it only parses. Together they
+  are every module on this line, and on the CI child's `a9efa38b`.
+- **`Get-ModuleDrift`** compares a set of module names with a pinned list, ordinally. It reports a name listed twice,
+  a name listed but not found, and one found but not listed. A pinned name is its file's own name, so renaming a file,
+  even its case, edits its list too.
+- **Two pins.**
+  - The files found (`Test-ScannedModule`) must be exactly `$scanned` and `$pending`, each listed once. This catches a
+    module added, removed, renamed or moved.
+  - The modules the loop checked must be exactly `$scanned`. This catches a scan that skips one.
+- **Six fixtures** pin the drift function. The guard also prints what it checked:
+  `s8-ordinal: 23 modules checked and 9 pending, as pinned`.
+
+Adding or removing a module now edits a list in the same commit, and R6 moves a module from `$pending` to `$scanned`
+when it converts it.
+
+**Red first, identical on both shells.** `98100077`'s guard passes four trees in which the scanned set changed. Each
+tree is a scratch copy of `ha/`'s top-level `.ps1` files:
+
+| Tree | `98100077`'s guard | The new guard |
+|---|---|---|
+| unchanged | 210 checks passed | 218 checks passed |
+| T1: `s8-go.ps1` renamed `x-s8-go.ps1` | 208 checks passed | `the modules found are not s8-ordinal.test.ps1's pinned lists: missing: s8-go.ps1` |
+| T2: `s8-image-help.ps1` deleted | 208 checks passed | `...: missing: s8-image-help.ps1` |
+| T3: a clean `s8-new.ps1` added | 212 checks passed | `...: unlisted: s8-new.ps1` |
+| T4: `s8-go.ps1` moved into `sub\` | 208 checks passed | `...: missing: s8-go.ps1` |
+
+The old guard's count moves by 2 per module: each module's parse check and its exemption-count check.
+
+**Green, both shells:** 218 checks: the 210, plus the six fixtures and the two pins.
+
+**Mutants.** Each mutant runs as the guard in a scratch copy, on both shells. G01-G11 were killed, each by the same
+check on both shells, and the comment-only control G00 survived with 218 checks.
+
+| Mutant | Change | Killed by |
+|---|---|---|
+| G01 | the scan skips `s8-go.ps1`: the review's "drops one module from the scan" | `the modules checked are not the pinned scanned list: missing: s8-go.ps1` |
+| G02 | discovery skips `s8-go.ps1` | `the modules found are not ...: missing: s8-go.ps1` |
+| G03, G04, G05 | the drift function's check deleted: missing, then unlisted, then listed twice | the fixtures `a listed module not found`, `a module found but not listed`, `a module listed twice` |
+| G06, G07 | the listed set, then the found set, compared with `OrdinalIgnoreCase` | `a module found in another case` (got `missing: a.ps1`, then `unlisted: A.ps1`) |
+| G08 | the found pin without `$pending` | `the modules found are not ...: unlisted: qualify-disposable-writer.ps1; ...`, all 9 pending |
+| G09 | the checked pin with `$pending` too | `the modules checked ...: missing: qualify-disposable-writer.ps1; ...` |
+| G10 | each pending module counted as checked | `the modules checked ...: unlisted: qualify-disposable-writer.ps1; ...` |
+| G11 | `s8-go.ps1` dropped from `$scanned`, with no file change | `the modules found are not ...: unlisted: s8-go.ps1` |
+
+Deleting either pin's assertion is not in the table: on a tree that matches the lists, such a guard still passes. T1-T4
+are trees that don't match, and the new guard refuses each of them.
+
+**Residual.** The pending modules stay unscanned until R6 converts them, after the campaign. They are the class that
+batch 72b's review found in QDW's body allowlist (culture-aware `-ccontains` and `-cne`), which S7a is fixing in QDW
+itself.
