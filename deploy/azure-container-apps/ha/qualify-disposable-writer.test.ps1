@@ -639,21 +639,43 @@ try {
                 secrets = @(foreach ($name in $names) { @{ secretRef = $name; path = $script:VLiteS8SecretFiles[$name] } }) },
             @{ name = 'vlite-data'; storageType = 'EmptyDir' }) }
         $configuration = @{ secrets = @(foreach ($name in $names) { @{ name = $name } }) }
+        # L3-N1: each body is what templates.ps1 generates for its role, with S8's substitutions, field for field: the four
+        # tags with this run's derivation, and for an app its full internal ingress, a deploy.ps1 revision suffix, its grace
+        # period, scale rules and three probes. The gateway, as templates.ps1's, has no data volume. On pwsh the suite
+        # generates each body with templates.ps1 and compares.
+        $tags = @{ vliteHaDeployment = 'deployment-1'; vliteHaRole = 'writer'; vliteHaProduction = 'false'; vliteHaStorage = 'unqualified-disposable-local' }
         if ($Role -ceq 'drv') {
+            $tags.vliteHaRole = 'worker'; $tags.vliteHaStorage = 'unqualified-azure-files'
             $configuration.triggerType = 'Manual'; $configuration.replicaTimeout = 1800; $configuration.replicaRetryLimit = 0
             $configuration.manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
             $properties = @{ environmentId = $environmentId; workloadProfileName = 'Consumption'
                 configuration = $configuration; template = $template }
             $name = "vha-s8-$runId-drv"
         } else {
+            $replicas = 1
+            $rules = @()
+            if ($Role -ceq 'gw') {
+                $tags.vliteHaRole = 'gateway'
+                $replicas = 2
+                $rules = @(@{ name = 'gateway-http'; http = @{ metadata = @{ concurrentRequests = '100' } } })
+                $template.volumes = @($template.volumes[0])
+                $container.volumeMounts = @($container.volumeMounts[0])
+            }
             $configuration.activeRevisionsMode = 'Single'
-            $configuration.ingress = @{ external = $false; targetPort = 8080; transport = 'http' }
-            $template.scale = @{ minReplicas = 1; maxReplicas = $(if ($Role -ceq 'gw') { 2 } else { 1 }) }
+            $configuration.ingress = @{ external = $false; targetPort = 8080; transport = 'http'; allowInsecure = $false
+                additionalPortMappings = @(); stickySessions = @{ affinity = 'none' }; traffic = @(@{ latestRevision = $true; weight = 100 }) }
+            $template.revisionSuffix = 'g1-5a3c9e1f7b20'
+            $template.terminationGracePeriodSeconds = 30
+            $template.scale = @{ minReplicas = $replicas; maxReplicas = $replicas; rules = $rules }
+            $container.probes = @(
+                @{ type = 'Startup'; httpGet = @{ path = '/ready'; port = 8080 }; periodSeconds = 10; timeoutSeconds = 3; successThreshold = 1; failureThreshold = 6 },
+                @{ type = 'Readiness'; httpGet = @{ path = '/ready'; port = 8080 }; periodSeconds = 5; timeoutSeconds = 3; successThreshold = 1; failureThreshold = 3 },
+                @{ type = 'Liveness'; httpGet = @{ path = '/health'; port = 8080 }; periodSeconds = 30; timeoutSeconds = 3; successThreshold = 1; failureThreshold = 3 })
             $properties = @{ managedEnvironmentId = $environmentId; workloadProfileName = 'Consumption'
                 configuration = $configuration; template = $template }
             $name = "vha-s8-$runId-$Role"
         }
-        @{ name = $name; location = 'westus2'; tags = @{ vliteHaRole = $Role }
+        @{ name = $name; location = 'westus2'; tags = $tags
             identity = @{ type = 'UserAssigned'; userAssignedIdentities = $assigned }; properties = $properties }
     }
     $helpText = "usage: vlite-server [<db>] [--serve-mode writer|reader] [--gateway-trust-file <json>] [--reader-apply-file <json>]`n" +
@@ -830,7 +852,7 @@ try {
         }),
         @('gateway at one replica', {
             param($m)
-            Set-Body $m 'gw' { param($b) $b.properties.template.scale.maxReplicas = 1 }
+            Set-Body $m 'gw' { param($b) $b.properties.template.scale.maxReplicas = 1; $b.properties.template.scale.minReplicas = 1 }
             Set-Document $m 'gateway-config' { param($d) $d.max_replicas = 1 }
         }),
         @('gateway kid of 64 characters', { param($m) Set-Document $m 'gateway-config' { param($d) $d.active_kid = 'k_-0' * 16 } }),
@@ -1282,8 +1304,14 @@ try {
     foreach ($case in @(
         @('each role''s env rebuilt from templates.ps1''s derivation', { param($m) foreach ($role in 'w0', 'gw', 'drv') { Set-BodyEnv $m $role (Get-TemplateEnv $role 'deployment-1') } }),
         @('drv without an env field', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].Remove('env') } }),
-        @('a 63-character deployment ID that both apps carry', { param($m) $m.identity.deploymentId = $longDeployment
-            foreach ($role in 'w0', 'gw') { Set-BodyEnv $m $role (Get-TemplateEnv $role $longDeployment) } })
+        # L3-N1: templates.ps1 derives each body's vliteHaDeployment tag from the same ID.
+        @('a 63-character deployment ID that every body carries', { param($m) $m.identity.deploymentId = $longDeployment
+            foreach ($role in 'w0', 'gw', 'drv') {
+                Set-Body $m $role { param($b)
+                    $b.tags.vliteHaDeployment = $longDeployment
+                    $b.properties.template.containers[0].env = Get-TemplateEnv $role $longDeployment
+                }
+            } })
     )) {
         $copy = Copy-Doc $manifest
         & $case[1] $copy | Out-Null
@@ -1347,6 +1375,413 @@ try {
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $leaky -InputRoot $scratch -LocalState $local -Transport $envDeny -LedgerPath '' -BaselinePath '' `
         -AllowNoProducerPolicy -Result $phaseTwoResult } ('(?-i)\A' + [regex]::Escape((Get-EnvRefusal 'other' 'w0')) + '\z')
     Assert (-not $phaseTwoResult.Contains('plan') -and -not (ConvertTo-VLiteS8Canonical $phaseTwoResult).Contains($envSecret)) 'Phase 2''s result carries the refused body'
+    # Batch 72 lane 3, L3-N1 (coordinator ruling): every object level of a body holds only the fields templates.ps1
+    # generates for its role, and each value is templates.ps1's derivation for the role and run, or a number in its
+    # bounds. So no literal rides in a field the gate never read (an init container, a probe header, any other field), in
+    # a free value (a tag, a revision suffix, a writer root) or in args, and no refusal names a field or a value.
+    # The drift guard: templates.ps1's two body literals, which the parser reads on both shells (templates.ps1 needs 7.2
+    # to run), hold exactly the gate's fields ($script:VLiteS8BodyFields) plus the three S8 keeps out. Each variable a
+    # literal uses resolves through its assignments in the same function: = sets it, += adds a list item, and an index
+    # assignment adds a map entry (*).
+    $templatesPath = Join-Path $script:VLiteS8Repo 'deploy/azure-container-apps/ha/templates.ps1'
+    function Get-TemplateExpression($Node) {
+        while ($true) {
+            if ($Node -is [Management.Automation.Language.PipelineAst] -and $Node.PipelineElements.Count -eq 1) { $Node = $Node.PipelineElements[0] }
+            elseif ($Node -is [Management.Automation.Language.CommandExpressionAst]) { $Node = $Node.Expression }
+            elseif ($Node -is [Management.Automation.Language.ParenExpressionAst]) { $Node = $Node.Pipeline }
+            elseif ($Node -is [Management.Automation.Language.ConvertExpressionAst] -and $Node.Child -is [Management.Automation.Language.HashtableAst]) { $Node = $Node.Child }
+            else { return $Node }
+        }
+    }
+    function Add-TemplateFields($Node, [string]$Path, $Read) {
+        $node = Get-TemplateExpression $Node
+        if ($node -is [Management.Automation.Language.HashtableAst]) {
+            if (-not $Read.fields.Contains($Path)) { $Read.fields[$Path] = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal) }
+            foreach ($pair in $node.KeyValuePairs) {
+                $key = Get-TemplateExpression $pair.Item1
+                if ($key -isnot [Management.Automation.Language.StringConstantExpressionAst]) { throw "templates.ps1 computes a field name under '$Path'" }
+                $null = $Read.fields[$Path].Add($key.Value)
+                $child = $key.Value
+                if ($Path) { $child = "$Path.$($key.Value)" }
+                Add-TemplateFields $pair.Item2 $child $Read
+            }
+        } elseif ($node -is [Management.Automation.Language.ArrayExpressionAst] -or $node -is [Management.Automation.Language.ArrayLiteralAst]) {
+            Add-TemplateItems $node "$Path[]" $Read
+        } elseif ($node -is [Management.Automation.Language.VariableExpressionAst] -and $Read.assigned.ContainsKey($node.VariablePath.UserPath)) {
+            foreach ($assignment in $Read.assigned[$node.VariablePath.UserPath]) {
+                if ($assignment.kind -ceq 'set') { Add-TemplateFields $assignment.value $Path $Read }
+                elseif ($assignment.kind -ceq 'append') { Add-TemplateItems $assignment.value "$Path[]" $Read }
+                else {
+                    if (-not $Read.fields.Contains($Path)) { $Read.fields[$Path] = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal) }
+                    $null = $Read.fields[$Path].Add('*')
+                    Add-TemplateFields $assignment.value "$Path.*" $Read
+                }
+            }
+        } elseif (@($node.FindAll({ param($n) $n -is [Management.Automation.Language.HashtableAst] }, $true)).Count) {
+            throw "templates.ps1 builds an object under '$Path' that the drift guard cannot place"
+        }
+    }
+    function Add-TemplateItems($Node, [string]$ItemPath, $Read) {
+        $node = Get-TemplateExpression $Node
+        if ($node -is [Management.Automation.Language.ArrayExpressionAst]) {
+            foreach ($statement in $node.SubExpression.Statements) { Add-TemplateItems $statement $ItemPath $Read }
+        } elseif ($node -is [Management.Automation.Language.ArrayLiteralAst]) {
+            foreach ($element in $node.Elements) { Add-TemplateFields $element $ItemPath $Read }
+        } else { Add-TemplateFields $node $ItemPath $Read }
+    }
+    function Read-TemplateFields([string]$FunctionName) {
+        $tokens = $null
+        $errors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile($templatesPath, [ref]$tokens, [ref]$errors)
+        if (@($errors).Count) { throw "templates.ps1 does not parse: $(@($errors)[0].Message)" }
+        $definitions = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $FunctionName }, $true))
+        if ($definitions.Count -ne 1) { throw "templates.ps1 does not define $FunctionName once" }
+        $read = @{ assigned = @{}; fields = @{} }
+        foreach ($assignment in @($definitions[0].Body.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] }, $true))) {
+            $left = $assignment.Left
+            $kind = 'set'
+            if ($assignment.Operator -eq [Management.Automation.Language.TokenKind]::PlusEquals) { $kind = 'append' }
+            if ($left -is [Management.Automation.Language.IndexExpressionAst]) { $kind = 'index'; $left = $left.Target }
+            if ($left -isnot [Management.Automation.Language.VariableExpressionAst]) { continue }
+            $name = $left.VariablePath.UserPath
+            if (-not $read.assigned.ContainsKey($name)) { $read.assigned[$name] = [Collections.Generic.List[object]]::new() }
+            $read.assigned[$name].Add(@{ kind = $kind; value = $assignment.Right })
+        }
+        # The body is the function's last statement.
+        $statements = $definitions[0].Body.EndBlock.Statements
+        Add-TemplateFields $statements[$statements.Count - 1] '' $read
+        return $read.fields
+    }
+    function Format-TemplateFields($Fields, $Extra) {
+        $paths = [string[]]@($Fields.Keys)
+        [Array]::Sort($paths, [StringComparer]::Ordinal)
+        return (@(foreach ($path in $paths) {
+            $names = [string[]]@(@($Fields[$path]) + @($Extra[$path]) | Where-Object { $null -ne $_ })
+            [Array]::Sort($names, [StringComparer]::Ordinal)
+            "$path=$($names -join ',')"
+        }) -join "`n")
+    }
+    # What S8 keeps out of templates.ps1's fields: a secret's value, and the legacy Azure Files writer's volume fields.
+    $keptOut = @{
+        app = @{ 'properties.configuration.secrets[]' = @('value'); 'properties.template.volumes[]' = @('storageName', 'mountOptions') }
+        job = @{ 'properties.configuration.secrets[]' = @('value') }
+    }
+    foreach ($pair in @(@('app', 'New-VLiteHaAppTemplate'), @('job', 'New-VLiteHaWorkerJobTemplate'))) {
+        $read = Read-TemplateFields $pair[1]
+        # The identity map: one entry for the role's identity, an empty object, which the gate checks by value.
+        Assert ((@($read['identity.userAssignedIdentities']) -join ',') -ceq '*' -and $read.Contains('identity.userAssignedIdentities.*') -and
+            @($read['identity.userAssignedIdentities.*']).Count -eq 0) "templates.ps1's $($pair[1]) no longer maps the role's identity to an empty object"
+        $read.Remove('identity.userAssignedIdentities')
+        $read.Remove('identity.userAssignedIdentities.*')
+        $readText = Format-TemplateFields $read @{}
+        $gateText = Format-TemplateFields $script:VLiteS8BodyFields[$pair[0]] $keptOut[$pair[0]]
+        Assert ($readText -ceq $gateText) "templates.ps1's $($pair[1]) generates other fields than the gate admits for its $($pair[0]) bodies (L3-N1):`n$readText`n--- the gate, with what S8 keeps out:`n$gateText"
+    }
+    # On pwsh, the suite runs templates.ps1 itself (in a child scope): its w0, gw and drv bodies for this run, with S8's
+    # substitutions, are the fixture's field for field, and admission takes them. The substitutions: secrets by name only;
+    # the gateway's ingress internal (no public endpoint for run apps); and drv's secret set, its projections and its
+    # args, the capacity probe (decisions 25, 35(h) and 41; F2d ruling 1). Windows PowerShell 5.1 cannot run
+    # templates.ps1, so there the fixture stands for it.
+    if ($PSVersionTable.PSVersion -ge [version]'7.2') {
+        $generated = & {
+            . $templatesPath
+            $archive = @{ account = "vhas8$runId"; container = 's8-data'; coordination_container = 's8-authority'; prefix = 'tenants/synthetic-1/'
+                auth = 'managed_identity'; client_id = (New-VLiteS8Guid 'l3n1-writer-client') }
+            $control = @{ account = "vhas8$runId"; container = 's8-control'; coordination_container = 's8-control'; prefix = 's8/'
+                auth = 'managed_identity'; client_id = (New-VLiteS8Guid 'l3n1-control-client') }
+            $config = @{
+                EnableHa = $true; WriterProfile = 'disposable-v1'; WriterImageRoot = '/data/writer-images'
+                SubscriptionId = $script:VLiteS8Subscription; ResourceGroup = $script:VLiteS8Group; Location = 'westus2'
+                DeploymentId = 'deployment-1'; Environment = 'vlite-ha-qual-env-20261128'
+                GatewayName = "vha-s8-$runId-gw"; WriterName = "vha-s8-$runId-w0"; WorkerJobName = "vha-s8-$runId-drv"
+                Image = $imageReference; WorkloadProfileName = 'Consumption'
+                GatewayMinReplicas = 2; GatewayMaxReplicas = 2; GatewayHttpConcurrency = 100
+                SCtlMs = 5000; PollIntervalMs = 100; EnvelopeLifetimeMs = 1000; MaxLifetimeMs = 1000
+                SkewMs = 100; ReadinessPropagationMs = 1000; DrainTimeoutMs = 1000; SafetyMarginMs = 1000
+                GatewayTerminationGracePeriodSeconds = 30; WriterTerminationGracePeriodSeconds = 30
+                GatewayStartupBudgetSeconds = 60; WriterStartupBudgetSeconds = 60; WriterStopBudgetMs = 1000
+                MaxRequestBytes = 1024; MaxInFlight = 10; UpstreamTimeoutMs = 1000; MaxBuckets = 10
+                SecretGeneration = 1; ActiveKid = 's8-kid'; WriterAudience = 'vlite-s8-writer'
+                ControlTargetFile = '/run/vlite/control-target.json'; ControlObject = 'control.json'
+                SigningKeyFile = '/run/vlite/signing-key'; PublicKeyBundleFile = '/run/vlite/public-keys.json'
+                GatewayIdentityId = $identityId.gw; WriterIdentityId = $identityId.w0; WorkerIdentityId = $identityId.drv
+                GatewayCpu = 0.5; GatewayMemory = '1Gi'; WriterCpu = 0.5; WriterMemory = '1Gi'; WorkerCpu = 0.5; WorkerMemory = '1Gi'
+                WriterMaxUnarchivedCommits = 8; WriterMaxUnarchivedBytes = 1024
+                ArchiveTarget = $archive; AuthorityTarget = $archive.Clone(); ControlTarget = $control
+            }
+            $trust = $config.Clone()
+            $trust.Audience = $config.WriterAudience
+            $workerTarget = $control.Clone()
+            $workerTarget.client_id = New-VLiteS8Guid 'l3n1-worker-client'
+            $writerSecrets = @{ 'verify-g1' = '{"test_only":"public-bundle"}'; 'control-target-g1' = '{"test_only":"control"}'
+                'backend-trust-g1' = (ConvertTo-Json -InputObject (New-VLiteHaTrustConfig $trust) -Depth 20 -Compress)
+                'archive-target-g1' = (ConvertTo-Json -InputObject $archive -Depth 20 -Compress)
+                'archive-policy-g1' = (ConvertTo-Json -InputObject (New-VLiteHaWriterArchivePolicy $config) -Depth 20 -Compress)
+                'writer-image-capacity-g1' = '{"test_only":"capacity"}' }
+            $gatewaySecrets = @{ 'verify-g1' = '{"test_only":"public-bundle"}'; 'control-target-g1' = '{"test_only":"control"}'
+                'gw-seed-g1' = 'TEST-ONLY-SEED'; 'gateway-config-g1' = (ConvertTo-Json -InputObject (New-VLiteHaGatewayConfig $config) -Depth 20 -Compress) }
+            $jobSecrets = @{ 'control-target-g1' = (ConvertTo-Json -InputObject $workerTarget -Depth 20 -Compress) }
+            @{ w0 = (New-VLiteHaWriterTemplate -Config $config -EnvironmentId $script:VLiteS8EnvironmentId -Secrets $writerSecrets -Revision 'g1-5a3c9e1f7b20')
+                gw = (New-VLiteHaGatewayTemplate -Config $config -EnvironmentId $script:VLiteS8EnvironmentId -Secrets $gatewaySecrets -Revision 'g1-5a3c9e1f7b20')
+                drv = (New-VLiteHaWorkerJobTemplate -Config $config -EnvironmentId $script:VLiteS8EnvironmentId -Secrets $jobSecrets) }
+        }
+        $generatedCopy = Copy-Doc $manifest
+        foreach ($role in 'w0', 'gw', 'drv') {
+            $body = Copy-Doc $generated[$role]
+            $body.properties.configuration.secrets = @(foreach ($secret in $body.properties.configuration.secrets) { @{ name = $secret.name } })
+            if ($role -ceq 'gw') { $body.properties.configuration.ingress.external = $false }
+            if ($role -ceq 'drv') {
+                $names = @($script:VLiteS8SecretNames.drv)
+                $body.properties.configuration.secrets = @(foreach ($name in $names) { @{ name = $name } })
+                $body.properties.template.volumes[0].secrets = @(foreach ($name in $names) { @{ secretRef = $name; path = $script:VLiteS8SecretFiles[$name] } })
+                $body.properties.template.containers[0].args = @('writer-image-probe', '--writer-image-root', '/data/writer-images')
+            }
+            $generatedText = ConvertTo-VLiteS8Canonical $body
+            $fixtureText = ConvertTo-VLiteS8Canonical (Copy-Doc (New-TestBody $role))
+            $at = 0
+            while ($at -lt [Math]::Min($generatedText.Length, $fixtureText.Length) -and $generatedText[$at] -ceq $fixtureText[$at]) { $at++ }
+            Assert ($generatedText -ceq $fixtureText) "templates.ps1's $role body, with S8's substitutions, is not the fixture's from character $($at): '$($generatedText.Substring($at, [Math]::Min(120, $generatedText.Length - $at)))' against '$($fixtureText.Substring($at, [Math]::Min(120, $fixtureText.Length - $at)))'"
+            $generatedCopy.bodies[$role] = Write-JsonRecord (New-Name "generated-body-$role") $body
+        }
+        $generatedResult = Test-VLiteS8Inputs $generatedCopy $scratch $local
+        Assert $generatedResult.Valid "Admission refused templates.ps1's own bodies, with S8's substitutions: $($generatedResult.Reasons -join '; ')"
+    }
+    # The gate takes every field templates.ps1 generates and leaves each optional one optional, at its bounds.
+    foreach ($case in @(
+        @('each body without the fields the gate does not require', { param($m)
+            foreach ($role in 'w0', 'gw', 'drv') {
+                Set-Body $m $role { param($b)
+                    $b.Remove('tags')
+                    if ($b.properties.Contains('managedEnvironmentId')) {
+                        foreach ($field in 'allowInsecure', 'additionalPortMappings', 'stickySessions', 'traffic') { $b.properties.configuration.ingress.Remove($field) }
+                        foreach ($field in 'revisionSuffix', 'terminationGracePeriodSeconds') { $b.properties.template.Remove($field) }
+                        foreach ($field in 'minReplicas', 'rules') { $b.properties.template.scale.Remove($field) }
+                        $b.properties.template.containers[0].Remove('probes')
+                    }
+                }
+            } }),
+        @('startup budgets of 10 s and 100 s', { param($m)
+            Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[0].failureThreshold = 1 }
+            Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[0].failureThreshold = 10 } }),
+        @('memory written with a decimal', { param($m) foreach ($role in 'w0', 'drv') { Set-Body $m $role { param($b) $b.properties.template.containers[0].resources.memory = '1.0Gi' } } }),
+        @('the gateway''s widest concurrency', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].http.metadata.concurrentRequests = '2147483647' } }),
+        @('the grace period''s and replica timeout''s bounds', { param($m)
+            Set-Body $m 'w0' { param($b) $b.properties.template.terminationGracePeriodSeconds = 3600 }
+            Set-Body $m 'gw' { param($b) $b.properties.template.terminationGracePeriodSeconds = 1 }
+            Set-Body $m 'drv' { param($b) $b.properties.configuration.replicaTimeout = 300 } })
+    )) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert $result.Valid "Shape acceptance '$($case[0])' refused: $($result.Reasons -join '; ')"
+    }
+    function Get-ShapeRefusal([string]$Kind, [string]$Role, [string]$Where = '', [string]$Detail = '') {
+        $label = "bodies.$Role"
+        $at = $label
+        if ($Where) { $at = "$label $Where" }
+        switch -CaseSensitive ($Kind) {
+            'field' { return "$at has an unsupported field: templates.ps1 generates only $Detail there for this role, and no other field is admitted, so no literal reaches the plan, its output or evidence (L3-N1)" }
+            'top' { return "$label unsupported field: templates.ps1 generates only name, location, tags, identity and properties at a body's top level, and no other field is admitted (L3-N1)" }
+            'object' { return "$at must be an object, as templates.ps1 generates it (L3-N1)" }
+            'list' { return "$at must be a list, as templates.ps1 generates it (L3-N1)" }
+            'init' { return "$label properties.template.initContainers is refused: templates.ps1 generates no init container, and one would run outside the vlite container's image, command, env and args checks (L3-N1)" }
+            'binds' { return "$label properties.template.serviceBinds is refused: templates.ps1 binds no service, and a binding would add env the env check never sees (L3-N1)" }
+            'probes' { return "$label properties.template.containers[0].probes must be exactly templates.ps1's: Startup and Readiness on httpGet /ready and Liveness on /health, port 8080, with its timings (periods 10, 5 and 30 s; timeout 3 s; success 1; failures 1-10, 3 and 3), and no httpHeaders or other field (L3-N1)" }
+            'tag' { return "$label tags.$Where must be $Detail, as templates.ps1 derives it for this role (L3-N1)" }
+            'identity' { return "$label identity.userAssignedIdentities must map its run identity to an empty object, as templates.ps1 does (L3-N1)" }
+            'timeout' { return "$label properties.configuration.replicaTimeout must be whole seconds from 300 to 14400, as templates.ps1 bounds it (L3-N1)" }
+            'revisions' { return "$label properties.configuration.activeRevisionsMode must be Single, as templates.ps1 generates it (L3-N1)" }
+            'ingress' { return "$label properties.configuration.ingress must hold templates.ps1's values: targetPort 8080, transport http, allowInsecure false, no additionalPortMappings, stickySessions affinity none, and all traffic to the latest revision (L3-N1)" }
+            'suffix' { return "$label properties.template.revisionSuffix must be deploy.ps1's g1-<12 lowercase hex digits>, so it carries no other text (L3-N1)" }
+            'grace' { return "$label properties.template.terminationGracePeriodSeconds must be whole seconds from 1 to 3600, as templates.ps1 bounds it (L3-N1)" }
+            'minimum' { return "$label properties.template.scale.minReplicas must be a whole number from 1 to its maxReplicas, as templates.ps1 generates it (L3-N1)" }
+            'writerRules' { return "$label properties.template.scale.rules must be empty, as templates.ps1's writer's are (L3-N1)" }
+            'gatewayRules' { return "$label properties.template.scale.rules must be templates.ps1's one gateway-http rule, its http.metadata.concurrentRequests a count from 1 to 2147483647 in decimal (L3-N1)" }
+            'volumes' { return "$label properties.template.volumes must be templates.ps1's for this role: the vlite-config Secret volume (name, storageType and secrets) and, for w0 and drv only, the vlite-data EmptyDir (name and storageType), each once (L3-N1)" }
+            'mounts' { return "$label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at /run/vlite and, with its volume, vlite-data at /data, each once (L3-N1)" }
+            'resources' { return "$label properties.template.containers[0].resources must be one of templates.ps1's Consumption pairs: cpu 0.25 to 2 in steps of 0.25, and memory twice that in Gi (L3-N1)" }
+            'writerArgs' { return "$label args must be exactly templates.ps1's disposable-v1 writer command line, with --writer-image-root /data/writer-images: no other flag or value is admitted, so no literal reaches the plan, its output or evidence (L3-N1)" }
+            'gatewayArgs' { return "$label args must be exactly templates.ps1's gateway command line, gateway --config /run/vlite/gateway.json: no other flag or value is admitted, so no literal reaches the plan, its output or evidence (L3-N1)" }
+        }
+        throw "unknown shape refusal kind $Kind"
+    }
+    # A synthetic credential: never a real one, and no refusal may carry its 32 hex digits. The suffix token passes
+    # templates.ps1's own suffix grammar, and the root token S8's old direct-child-of-/data grammar.
+    $shapeSecret = 'vlite-synthetic-' + [guid]::NewGuid().ToString('N')
+    $shapeHex = $shapeSecret.Substring(16)
+    $suffixToken = 'k' + $shapeHex
+    $rootToken = 'ghp_' + $shapeHex + 'ABCD'
+    $tagFields = 'vliteHaDeployment, vliteHaRole, vliteHaProduction, vliteHaStorage'
+    $appProperties = 'managedEnvironmentId, workloadProfileName, configuration, template'
+    $jobProperties = 'environmentId, workloadProfileName, configuration, template'
+    $appContainer = 'name, image, command, args, env, resources, volumeMounts, probes'
+    $jobContainer = 'name, image, command, args, env, resources, volumeMounts'
+    $liveness = @{ type = 'Liveness'; httpGet = @{ path = '/health'; port = 8080 }; periodSeconds = 30; timeoutSeconds = 3; successThreshold = 1; failureThreshold = 3 }
+    # The walker itself, whatever the checks before it would say: the fixture's gw and drv bodies hold every path of the
+    # gate's two tables and pass, and a field the template lacks, added to a path's first object, refuses at its place
+    # with the template's fields there and without its own name.
+    foreach ($pair in @(@('app', 'gw'), @('job', 'drv'))) {
+        $fields = $script:VLiteS8BodyFields[$pair[0]]
+        $label = "bodies.$($pair[1])"
+        $walked = ''
+        try { Assert-VLiteS8BodyFields (Copy-Doc (New-TestBody $pair[1])) '' '' $fields $label } catch { $walked = $_.Exception.Message }
+        Assert ($walked -ceq '') "The walker refused the fixture's $($pair[1]) body: $walked"
+        foreach ($path in @($fields.Keys)) {
+            $body = Copy-Doc (New-TestBody $pair[1])
+            $node = $body
+            $place = ''
+            if ($path) {
+                foreach ($step in $path.Split('.')) {
+                    $part = $step
+                    if ($step.EndsWith('[]')) {
+                        $part = $step.Substring(0, $step.Length - 2)
+                        $node = @($node[$part])[0]
+                        $part = "$part[0]"
+                    } else { $node = $node[$step] }
+                    if ($place) { $place = "$place.$part" } else { $place = $part }
+                }
+            }
+            Assert ($node -is [Collections.IDictionary]) "The fixture's $($pair[1]) body has no object at $path"
+            $node[$shapeSecret] = $shapeSecret
+            Refuses { Assert-VLiteS8BodyFields $body '' '' $fields $label } ('(?-i)\A' + [regex]::Escape((Get-ShapeRefusal 'field' $pair[1] $place ($fields[$path] -join ', '))) + '\z')
+        }
+    }
+    foreach ($case in @(
+        # What templates.ps1 never generates: an init container, a service binding, another probe.
+        @('an init container with a literal env', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.initContainers = @(@{ name = 'init'; image = $imageReference; command = @('/usr/local/bin/vlite-server'); args = @('--version'); env = @(@{ name = 'VLITE_AUTH_TOKEN'; value = $shapeSecret }) }) } }, (Get-ShapeRefusal 'init' 'w0')),
+        @('an init container on any image', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.initContainers = @(@{ name = 'init'; image = 'docker.io/library/busybox:latest'; command = @('/bin/true'); args = @($shapeSecret) }) } }, (Get-ShapeRefusal 'init' 'gw')),
+        @('an init container running a shell', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.initContainers = @(@{ name = 'init'; image = $imageReference; command = @('/bin/sh', '-c', "echo $shapeSecret > /run/vlite/token") }) } }, (Get-ShapeRefusal 'init' 'drv')),
+        @('an empty init container list', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.initContainers = @() } }, (Get-ShapeRefusal 'init' 'w0')),
+        @('a service binding', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.serviceBinds = @(@{ name = 'cache'; serviceId = "$provider/Microsoft.App/containerApps/$shapeSecret" }) } }, (Get-ShapeRefusal 'binds' 'gw')),
+        @('a probe header with a literal', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[2].httpGet.httpHeaders = @(@{ name = 'Authorization'; value = "Bearer $shapeSecret" }) } }, (Get-ShapeRefusal 'probes' 'w0')),
+        @('a startup probe header', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[0].httpGet.httpHeaders = @(@{ name = 'X-Token'; value = $shapeSecret }) } }, (Get-ShapeRefusal 'probes' 'gw')),
+        @('a probe on another path', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[1].httpGet.path = "/ready?token=$shapeSecret" } }, (Get-ShapeRefusal 'probes' 'w0')),
+        @('a probe to another host', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[1].httpGet.host = $shapeSecret } }, (Get-ShapeRefusal 'probes' 'gw')),
+        @('a probe by exec', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[0].Remove('httpGet'); $b.properties.template.containers[0].probes[0].exec = @{ command = @('/bin/sh', '-c', $shapeSecret) } } }, (Get-ShapeRefusal 'probes' 'w0')),
+        @('a fourth probe', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes += $liveness } }, (Get-ShapeRefusal 'probes' 'gw')),
+        @('the probes in another order', { param($m) Set-Body $m 'w0' { param($b) $p = $b.properties.template.containers[0].probes; $b.properties.template.containers[0].probes = @($p[1], $p[0], $p[2]) } }, (Get-ShapeRefusal 'probes' 'w0')),
+        @('a probe period as text', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[1].periodSeconds = '5' } }, (Get-ShapeRefusal 'probes' 'gw')),
+        @('a startup budget beyond 100 s', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[0].failureThreshold = 11 } }, (Get-ShapeRefusal 'probes' 'w0')),
+        @('a probe on another port', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[2].httpGet.port = 9090 } }, (Get-ShapeRefusal 'probes' 'gw')),
+        @('two readiness probes', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[0].type = 'Readiness' } }, (Get-ShapeRefusal 'probes' 'w0')),
+        @('a probe polled every second', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[1].periodSeconds = 1 } }, (Get-ShapeRefusal 'probes' 'gw')),
+        @('a probe timeout of 1 s', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[2].timeoutSeconds = 1 } }, (Get-ShapeRefusal 'probes' 'w0')),
+        @('a success threshold of 2', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[1].successThreshold = 2 } }, (Get-ShapeRefusal 'probes' 'gw')),
+        @('a probe on the job', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].probes = @($liveness) } }, (Get-ShapeRefusal 'field' 'drv' 'properties.template.containers[0]' $jobContainer)),
+        # A field templates.ps1 does not generate, at each object level.
+        @('an unknown top-level field', { param($m) Set-Body $m 'w0' { param($b) $b.extendedLocation = @{ name = $shapeSecret } } }, (Get-ShapeRefusal 'top' 'w0')),
+        @('a top-level field named by a credential', { param($m) Set-Body $m 'gw' { param($b) $b[$shapeSecret] = 'x' } }, (Get-ShapeRefusal 'top' 'gw')),
+        @('a top-level field named keys', { param($m) Set-Body $m 'drv' { param($b) $b['keys'] = @('name', 'location', 'identity', 'properties') } }, (Get-ShapeRefusal 'top' 'drv')),
+        @('an unknown tag', { param($m) Set-Body $m 'w0' { param($b) $b.tags.owner = $shapeSecret } }, (Get-ShapeRefusal 'field' 'w0' 'tags' $tagFields)),
+        @('a tag named by a credential', { param($m) Set-Body $m 'gw' { param($b) $b.tags[$shapeSecret] = 'x' } }, (Get-ShapeRefusal 'field' 'gw' 'tags' $tagFields)),
+        @('a tag named keys', { param($m) Set-Body $m 'drv' { param($b) $b.tags['keys'] = $shapeSecret } }, (Get-ShapeRefusal 'field' 'drv' 'tags' $tagFields)),
+        @('an unknown identity field', { param($m) Set-Body $m 'gw' { param($b) $b.identity.principalId = $shapeSecret } }, (Get-ShapeRefusal 'field' 'gw' 'identity' 'type, userAssignedIdentities')),
+        @('an identity entry with a field', { param($m) Set-Body $m 'w0' { param($b) $b.identity.userAssignedIdentities[$identityId.w0] = @{ clientSecret = $shapeSecret } } }, (Get-ShapeRefusal 'identity' 'w0')),
+        @('an identity entry as text', { param($m) Set-Body $m 'drv' { param($b) $b.identity.userAssignedIdentities[$identityId.drv] = $shapeSecret } }, (Get-ShapeRefusal 'identity' 'drv')),
+        @('an unknown app property', { param($m) Set-Body $m 'w0' { param($b) $b.properties.customDomainVerificationId = $shapeSecret } }, (Get-ShapeRefusal 'field' 'w0' 'properties' $appProperties)),
+        @('an unknown job property', { param($m) Set-Body $m 'drv' { param($b) $b.properties.eventStreamEndpoint = $shapeSecret } }, (Get-ShapeRefusal 'field' 'drv' 'properties' $jobProperties)),
+        @('an app on the job''s environment field', { param($m) Set-Body $m 'gw' { param($b) $b.properties.Remove('managedEnvironmentId'); $b.properties.environmentId = $environmentId } }, (Get-ShapeRefusal 'field' 'gw' 'properties' $appProperties)),
+        @('the job on an app''s environment field', { param($m) Set-Body $m 'drv' { param($b) $b.properties.Remove('environmentId'); $b.properties.managedEnvironmentId = $environmentId } }, (Get-ShapeRefusal 'field' 'drv' 'properties' $jobProperties)),
+        @('an unknown app configuration field', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.dapr = @{ enabled = $true; appId = $shapeSecret } } }, (Get-ShapeRefusal 'field' 'w0' 'properties.configuration' 'activeRevisionsMode, secrets, ingress')),
+        @('an unknown job configuration field', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.eventTriggerConfig = @{ scale = @{ rules = @(@{ name = $shapeSecret }) } } } }, (Get-ShapeRefusal 'field' 'drv' 'properties.configuration' 'triggerType, replicaTimeout, replicaRetryLimit, manualTriggerConfig, secrets')),
+        @('a secret with its value', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.secrets[0].value = $shapeSecret } }, 'bodies.gw secrets must be names only (values are injected at dispatch)'),
+        @('an unknown ingress field', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress.ipSecurityRestrictions = @(@{ name = $shapeSecret; ipAddressRange = '0.0.0.0/0'; action = 'Allow' }) } }, (Get-ShapeRefusal 'field' 'w0' 'properties.configuration.ingress' 'external, targetPort, transport, allowInsecure, additionalPortMappings, stickySessions, traffic')),
+        @('an unknown sticky-session field', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.ingress.stickySessions.cookie = $shapeSecret } }, (Get-ShapeRefusal 'field' 'gw' 'properties.configuration.ingress.stickySessions' 'affinity')),
+        @('sticky sessions as text', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress.stickySessions = $shapeSecret } }, (Get-ShapeRefusal 'object' 'w0' 'properties.configuration.ingress.stickySessions')),
+        @('an unknown traffic field', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress.traffic[0].label = $shapeSecret } }, (Get-ShapeRefusal 'field' 'w0' 'properties.configuration.ingress.traffic[0]' 'latestRevision, weight')),
+        @('traffic as one object', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.ingress.traffic = @{ latestRevision = $true; weight = 100 } } }, (Get-ShapeRefusal 'list' 'gw' 'properties.configuration.ingress.traffic')),
+        @('an unknown manual trigger field', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.manualTriggerConfig.note = $shapeSecret } }, (Get-ShapeRefusal 'field' 'drv' 'properties.configuration.manualTriggerConfig' 'parallelism, replicaCompletionCount')),
+        @('an unknown app template field', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.dapr = $shapeSecret } }, (Get-ShapeRefusal 'field' 'w0' 'properties.template' 'revisionSuffix, terminationGracePeriodSeconds, scale, volumes, containers')),
+        @('an app template field on the job', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.revisionSuffix = 'g1-5a3c9e1f7b20' } }, (Get-ShapeRefusal 'field' 'drv' 'properties.template' 'volumes, containers')),
+        @('an unknown scale field', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.cooldownPeriod = $shapeSecret } }, (Get-ShapeRefusal 'field' 'gw' 'properties.template.scale' 'minReplicas, maxReplicas, rules')),
+        @('an unknown scale rule field', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].custom = @{ metadata = @{ token = $shapeSecret } } } }, (Get-ShapeRefusal 'field' 'gw' 'properties.template.scale.rules[0]' 'name, http')),
+        @('authentication on the scale rule', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].http.auth = @(@{ secretRef = 'gw-seed-g1'; triggerParameter = $shapeSecret }) } }, (Get-ShapeRefusal 'field' 'gw' 'properties.template.scale.rules[0].http' 'metadata')),
+        @('an unknown scale rule metadata field', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].http.metadata.token = $shapeSecret } }, (Get-ShapeRefusal 'field' 'gw' 'properties.template.scale.rules[0].http.metadata' 'concurrentRequests')),
+        @('mount options on the Secret volume', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].mountOptions = "password=$shapeSecret" } }, (Get-ShapeRefusal 'field' 'w0' 'properties.template.volumes[0]' 'name, storageType, secrets')),
+        @('a projection with a field', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets[0].mode = $shapeSecret } }, 'bodies.w0 projects each secret once, to its templates.ps1 file name'),
+        @('an unknown app container field', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].workingDir = $shapeSecret } }, (Get-ShapeRefusal 'field' 'gw' 'properties.template.containers[0]' $appContainer)),
+        @('an unknown job container field', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].stdin = $shapeSecret } }, (Get-ShapeRefusal 'field' 'drv' 'properties.template.containers[0]' $jobContainer)),
+        @('an unknown resource field', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].resources.ephemeralStorage = $shapeSecret } }, (Get-ShapeRefusal 'field' 'w0' 'properties.template.containers[0].resources' 'cpu, memory')),
+        @('a mount with a sub-path', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts[0].subPath = $shapeSecret } }, (Get-ShapeRefusal 'field' 'w0' 'properties.template.containers[0].volumeMounts[0]' 'volumeName, mountPath')),
+        @('an unknown identity field on the job', { param($m) Set-Body $m 'drv' { param($b) $b.identity.principalId = $shapeSecret } }, (Get-ShapeRefusal 'field' 'drv' 'identity' 'type, userAssignedIdentities')),
+        @('mount options on the job''s Secret volume', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.volumes[0].mountOptions = "password=$shapeSecret" } }, (Get-ShapeRefusal 'field' 'drv' 'properties.template.volumes[0]' 'name, storageType, secrets')),
+        @('a sub-path on the job''s secrets mount', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].volumeMounts[0].subPath = $shapeSecret } }, (Get-ShapeRefusal 'field' 'drv' 'properties.template.containers[0].volumeMounts[0]' 'volumeName, mountPath')),
+        # A field named keys whose value lists only admitted names would stand in for the object's own keys, and a field
+        # differing only in case is not templates.ps1's (ARM may read it as its own).
+        @('a field named keys that lists admitted fields', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration['keys'] = @('triggerType', 'secrets') } }, (Get-ShapeRefusal 'field' 'drv' 'properties.configuration' 'triggerType, replicaTimeout, replicaRetryLimit, manualTriggerConfig, secrets')),
+        @('a container field differing only in case', { param($m) Set-Body $m 'gw' { param($b) $c = $b.properties.template.containers[0]; $p = $c.probes; $c.Remove('probes'); $c['Probes'] = $p } }, (Get-ShapeRefusal 'field' 'gw' 'properties.template.containers[0]' $appContainer)),
+        @('a top-level field differing only in case', { param($m) Set-Body $m 'w0' { param($b) $t = $b.tags; $b.Remove('tags'); $b['Tags'] = $t } }, (Get-ShapeRefusal 'top' 'w0')),
+        # A value other than templates.ps1's derivation for the role and run, or outside its bounds.
+        @('a credential as the role tag', { param($m) Set-Body $m 'w0' { param($b) $b.tags.vliteHaRole = $shapeSecret } }, (Get-ShapeRefusal 'tag' 'w0' 'vliteHaRole' 'writer')),
+        @('S8''s own role name as the role tag', { param($m) Set-Body $m 'w0' { param($b) $b.tags.vliteHaRole = 'w0' } }, (Get-ShapeRefusal 'tag' 'w0' 'vliteHaRole' 'writer')),
+        @('the writer''s role tag on the gateway', { param($m) Set-Body $m 'gw' { param($b) $b.tags.vliteHaRole = 'writer' } }, (Get-ShapeRefusal 'tag' 'gw' 'vliteHaRole' 'gateway')),
+        @('a credential as the deployment tag', { param($m) Set-Body $m 'drv' { param($b) $b.tags.vliteHaDeployment = $shapeSecret } }, (Get-ShapeRefusal 'tag' 'drv' 'vliteHaDeployment' 'identity.deploymentId')),
+        @('a production claim', { param($m) Set-Body $m 'gw' { param($b) $b.tags.vliteHaProduction = 'true' } }, (Get-ShapeRefusal 'tag' 'gw' 'vliteHaProduction' 'false')),
+        @('a production tag as a Boolean', { param($m) Set-Body $m 'w0' { param($b) $b.tags.vliteHaProduction = $false } }, (Get-ShapeRefusal 'tag' 'w0' 'vliteHaProduction' 'false')),
+        @('the apps'' storage tag on the job', { param($m) Set-Body $m 'drv' { param($b) $b.tags.vliteHaStorage = 'unqualified-disposable-local' } }, (Get-ShapeRefusal 'tag' 'drv' 'vliteHaStorage' 'unqualified-azure-files')),
+        @('multiple active revisions', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.activeRevisionsMode = 'Multiple' } }, (Get-ShapeRefusal 'revisions' 'gw')),
+        @('a credential as the transport', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress.transport = $shapeSecret } }, (Get-ShapeRefusal 'ingress' 'w0')),
+        @('another target port', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.ingress.targetPort = 9090 } }, (Get-ShapeRefusal 'ingress' 'gw')),
+        @('insecure ingress', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress.allowInsecure = $true } }, (Get-ShapeRefusal 'ingress' 'w0')),
+        @('an additional port', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.ingress.additionalPortMappings = @(@{ external = $false; targetPort = 9000; exposedPort = 9000 }) } }, (Get-ShapeRefusal 'ingress' 'gw')),
+        @('sticky sessions', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress.stickySessions.affinity = 'sticky' } }, (Get-ShapeRefusal 'ingress' 'w0')),
+        @('a traffic split', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.ingress.traffic[0].weight = 50 } }, (Get-ShapeRefusal 'ingress' 'gw')),
+        @('traffic to a pinned revision', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress.traffic[0].latestRevision = $false } }, (Get-ShapeRefusal 'ingress' 'w0')),
+        @('a token as the revision suffix', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.revisionSuffix = $suffixToken } }, (Get-ShapeRefusal 'suffix' 'w0')),
+        @('another generation''s suffix', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.revisionSuffix = 'g2-5a3c9e1f7b20' } }, (Get-ShapeRefusal 'suffix' 'gw')),
+        @('a grace period as text', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.terminationGracePeriodSeconds = '30' } }, (Get-ShapeRefusal 'grace' 'w0')),
+        @('no grace period', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.terminationGracePeriodSeconds = 0 } }, (Get-ShapeRefusal 'grace' 'gw')),
+        @('a replica timeout under 300 s', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.replicaTimeout = 299 } }, (Get-ShapeRefusal 'timeout' 'drv')),
+        @('a replica timeout as text', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.replicaTimeout = '1800' } }, (Get-ShapeRefusal 'timeout' 'drv')),
+        @('a writer scaled to zero', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.scale.minReplicas = 0 } }, (Get-ShapeRefusal 'minimum' 'w0')),
+        @('a gateway minimum above its maximum', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.minReplicas = 3 } }, (Get-ShapeRefusal 'minimum' 'gw')),
+        @('a scale rule on the writer', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.scale.rules = @(@{ name = 'writer-http'; http = @{ metadata = @{ concurrentRequests = '10' } } }) } }, (Get-ShapeRefusal 'writerRules' 'w0')),
+        @('a credential as the concurrency', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].http.metadata.concurrentRequests = $shapeSecret } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
+        @('a concurrency as a number', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].http.metadata.concurrentRequests = 100 } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
+        @('a concurrency with a leading zero', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].http.metadata.concurrentRequests = '0100' } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
+        @('a concurrency beyond 2147483647', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].http.metadata.concurrentRequests = '2147483648' } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
+        @('a scale rule under another name', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules[0].name = 'http-rule' } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
+        @('no gateway scale rule', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules = @() } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
+        @('two gateway scale rules', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules += @{ name = 'gateway-http'; http = @{ metadata = @{ concurrentRequests = '10' } } } } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
+        @('a data volume on the gateway', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-data'; mountPath = '/data' } } }, (Get-ShapeRefusal 'volumes' 'gw')),
+        @('a Secret volume named by a credential', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].name = $shapeSecret; $b.properties.template.containers[0].volumeMounts[0].volumeName = $shapeSecret } }, (Get-ShapeRefusal 'volumes' 'w0')),
+        @('an EmptyDir with secrets', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].secrets = @() } }, (Get-ShapeRefusal 'volumes' 'w0')),
+        @('a mount of an undeclared volume', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'scratch'; mountPath = '/tmp' } } }, (Get-ShapeRefusal 'mounts' 'gw')),
+        @('the gateway mounting a data volume it lacks', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-data'; mountPath = '/data' } } }, (Get-ShapeRefusal 'mounts' 'gw')),
+        @('a credential as a second secrets mount path', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = "/$shapeSecret" } } }, 'bodies.gw must mount its secrets at /run/vlite'),
+        # w0's resources and root with drv's the same, so drv's own check (F2d ruling 1: w0's) admits drv and only the shape pin refuses.
+        @('a credential in the memory size', { param($m) foreach ($role in 'w0', 'drv') { Set-Body $m $role { param($b) $b.properties.template.containers[0].resources.memory = "1Gi $shapeSecret" } } }, (Get-ShapeRefusal 'resources' 'w0')),
+        @('a vCPU count off the quarter grid', { param($m) foreach ($role in 'w0', 'drv') { Set-Body $m $role { param($b) $b.properties.template.containers[0].resources = @{ cpu = 0.3; memory = '0.6Gi' } } } }, (Get-ShapeRefusal 'resources' 'w0')),
+        @('a vCPU count as text', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].resources.cpu = '0.5' } }, (Get-ShapeRefusal 'resources' 'w0')),
+        @('memory other than twice the vCPUs', { param($m) foreach ($role in 'w0', 'drv') { Set-Body $m $role { param($b) $b.properties.template.containers[0].resources.memory = '2Gi' } } }, (Get-ShapeRefusal 'resources' 'w0')),
+        # args: w0's and gw's are templates.ps1's word for word, and drv's the capacity probe.
+        @('a literal after the writer''s flags', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--log-filter', $shapeSecret) } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
+        @('a token as the writer root', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[3] = "/data/$rootToken" }; Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args[2] = "/data/$rootToken" } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
+        @('the writer''s flags in another order', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @($a[6..($a.Count - 1)]) + @($a[0..5]) } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
+        @('a literal after the gateway''s flags', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args += @('--token', $shapeSecret) } }, (Get-ShapeRefusal 'gatewayArgs' 'gw')),
+        @('the gateway on another config file', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args[2] = '/run/vlite/trust.json' } }, (Get-ShapeRefusal 'gatewayArgs' 'gw')),
+        @('a literal after the probe''s flags', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args += @($shapeSecret) } }, 'bodies.drv args must be exactly the capacity probe, writer-image-probe --writer-image-root with w0''s root (F2d ruling 1)')
+    )) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        $reasons = @($result.Reasons) -join '; '
+        Assert (-not $result.Valid -and $reasons -ceq $case[2]) "Shape case '$($case[0])' refused for the wrong reason: $($reasons.Replace($shapeHex, '<synthetic>'))"
+        Assert (-not $reasons.Contains($shapeHex)) "Shape case '$($case[0])' echoed the synthetic value"
+    }
+    # A refused body reaches no output: an init container with a literal credential refuses ValidateInputs and Plan
+    # without a plan, and phase 2 before the plan its result would carry.
+    $shapeLeaky = Copy-FreshManifest $manifest
+    Set-Body $shapeLeaky 'w0' { param($b) $b.properties.template.initContainers = @(@{ name = 'init'; image = $imageReference; command = @('/usr/local/bin/vlite-server'); env = @(@{ name = 'VLITE_AUTH_TOKEN'; value = $shapeSecret }) }) }
+    foreach ($mode in 'ValidateInputs', 'Plan') {
+        $result = Invoke-VLiteS8Qualification $mode $shapeLeaky $scratch $local $envDeny
+        Assert ($result.status -ceq 'S8_REFUSED' -and -not $result.Contains('plan') -and (@($result.reasons) -join '; ') -ceq (Get-ShapeRefusal 'init' 'w0')) "$mode admitted a body with an init container"
+        Assert (-not (@(Format-VLiteS8Result $result) -join "`n").Contains($shapeHex) -and -not (ConvertTo-VLiteS8Canonical $result).Contains($shapeHex)) "$mode output carries the init container's synthetic credential"
+    }
+    $shapePhaseTwo = @{}
+    Refuses { Invoke-VLiteS8PhaseTwo -Inputs $shapeLeaky -InputRoot $scratch -LocalState $local -Transport $envDeny -LedgerPath '' -BaselinePath '' `
+        -AllowNoProducerPolicy -Result $shapePhaseTwo } ('(?-i)\A' + [regex]::Escape((Get-ShapeRefusal 'init' 'w0')) + '\z')
+    Assert (-not $shapePhaseTwo.Contains('plan') -and -not (ConvertTo-VLiteS8Canonical $shapePhaseTwo).Contains($shapeHex)) 'Phase 2''s result carries the refused init container'
     # Section 8 (C2d): the frozen help line and the required flags are the candidate's own, so they can't drift from what
     # the image prints: vlite-server.rs's USAGE carries the line, and its SERVER_FLAGS lists each flag.
     $serverSource = [IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'src/bin/vlite-server.rs'))
@@ -2768,10 +3203,13 @@ try {
         Assert ($request.path -ceq "$($id)?api-version=$($op.apiVersion)" -and $op.operationId -ceq $(if ($role -ceq 'drv') { 'create-job-drv' } else { "create-app-$role" })) "App operation differs: $role"
         Assert ((ConvertTo-VLiteS8Canonical $body.properties.configuration.registries) -ceq
             (ConvertTo-VLiteS8Canonical @([ordered]@{ identity = $identityId[$role]; server = $login }))) "$role does not pull from the run ACR with its own identity"
-        Assert ($body.tags.vliteHaRole -ceq $role -and $body.tags.vliteMeasurement -ceq $runId -and $body.tags.vliteMeasurementOwner -ceq 'ha-harness' -and
+        # L3-N1: the body's own tags are templates.ps1's four, beside the three run tags and three markers.
+        $templateRoles = @{ w0 = 'writer'; gw = 'gateway'; drv = 'worker' }
+        Assert ($body.tags.vliteHaRole -ceq $templateRoles[$role] -and $body.tags.vliteHaDeployment -ceq 'deployment-1' -and
+            $body.tags.vliteMeasurement -ceq $runId -and $body.tags.vliteMeasurementOwner -ceq 'ha-harness' -and
             $body.tags.vliteMeasurementExpires -ceq $d2Plan.expires -and $body.tags.vliteMeasurementOperation -ceq $op.operationId -and
             $body.tags.vliteMeasurementPlan -ceq $d2Plan.planSha256 -and $body.tags.vliteMeasurementBody -ceq $op.desiredBodySha256 -and
-            @($body.tags.Keys).Count -eq 7) "$role tags differ"
+            @($body.tags.Keys).Count -eq 10) "$role tags differ"
         $sent = [ordered]@{}
         foreach ($secret in $body.properties.configuration.secrets) {
             Assert ((Get-VLiteS8SortedKeys $secret) -ceq 'name,value' -and $secret.value -is [string]) "$role secret $($secret.name) has no value"
