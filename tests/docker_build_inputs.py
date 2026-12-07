@@ -84,7 +84,8 @@ class DockerInputs(unittest.TestCase):
     def test_test_stage_copies_every_embedded_file(self):
         # include_bytes! and include_str! read their files at compile time, so every stage that compiles the tests must
         # copy every one: the test stage, and the build stage that the default api/runtime targets reach, whose
-        # VLITE_IMAGE_TESTS=1 default runs cargo test (the DD-009 S8 image build uses that default).
+        # VLITE_IMAGE_TESTS=1 default runs cargo test (the DD-009 S8 image build sets VLITE_IMAGE_TESTS=0 since decision
+        # 20(b)'s amendment; other builds keep the default).
         text = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\r\n", "\n")
         source, rest = text.split("FROM source AS test\n")
         test, rest = rest.split("FROM source AS build\n")

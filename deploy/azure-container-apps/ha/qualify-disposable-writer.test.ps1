@@ -72,9 +72,32 @@ function Test-W7ReceiptBehaviour {
         $plan = Copy-Doc $goldenPlan
         $plan.phase = 'image'; $plan.resources = @(); $plan.grants = @(); $plan.imports = @{}
         $plan.image.registryName = 'vhas8' + $golden.runId + 'acr'
+        $plan.image.buildArgs = $script:VLiteS8ImageBuildArgs
         $inputs = @{ runId = $golden.runId; candidateSha = $golden.candidateSha
             image = @{ reference = "$($golden.loginServer)/$($golden.repository)@$($golden.digest)" } }
-        Test-VLiteS8ImageReceipt $golden $inputs
+        # Decision 20(b) as amended: phase 2 admits exactly the release arguments, in order. The v3 vector's [] predates the
+        # amendment: it still encodes canonically above, but phase 2 now refuses it.
+        $admitted = Copy-Doc $golden
+        $admitted.buildArgs = @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped')
+        Test-VLiteS8ImageReceipt $admitted $inputs
+        foreach ($case in @(
+                @('the v3 vector''s empty list, the default before the amendment', @(), 'production api build'),
+                @('VLITE_IMAGE_TESTS dropped', @('VLITE_IMAGE_BINS=shipped'), 'production api build'),
+                @('VLITE_IMAGE_BINS dropped', @('VLITE_IMAGE_TESTS=0'), 'production api build'),
+                @('the in-image tests on', @('VLITE_IMAGE_TESTS=1', 'VLITE_IMAGE_BINS=shipped'), 'production api build'),
+                @('every binary', @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=all'), 'production api build'),
+                @('the two swapped', @('VLITE_IMAGE_BINS=shipped', 'VLITE_IMAGE_TESTS=0'), 'production api build'),
+                @('a third argument', @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped', 'CARGO_PROFILE=dev'), 'production api build'),
+                @('another case', @('vlite_image_tests=0', 'VLITE_IMAGE_BINS=shipped'), 'production api build'),
+                @('one string', 'VLITE_IMAGE_TESTS=0 VLITE_IMAGE_BINS=shipped', 'production api build'),
+                @('a number', @('VLITE_IMAGE_TESTS=0', 0), 'restricted profile'),
+                @('null', $null, 'restricted profile'),
+                @('a zero-width joiner', @('VLITE_IMAGE_TESTS=0', ('VLITE_IMAGE_BINS=shipped' + [char]0x200d)), 'restricted profile'),
+                @('a soft hyphen', @('VLITE_IMAGE_TESTS=0', ('VLITE_IMAGE_' + [char]0x00ad + 'BINS=shipped')), 'restricted profile'))) {
+            $bad = Copy-Doc $golden
+            $bad.buildArgs = $case[1]
+            Refuses { Test-VLiteS8ImageReceipt $bad $inputs } $case[2]
+        }
         $bad = Copy-Doc $golden; $bad.binary_run_id = $bad.buildRunId
         Refuses { Test-VLiteS8ImageReceipt $bad $inputs } 'binary_run_id'
         foreach ($text in @(([Text.Encoding]::ASCII.GetString($goldenBytes) + "`n"), ([string][char]0xfeff + [Text.Encoding]::ASCII.GetString($goldenBytes)))) {
@@ -111,6 +134,8 @@ function Test-W7ReceiptBehaviour {
         $build = Invoke-VLiteS8ImageBuild -Plan $plan -BuildRoot $root -Runner $runner
         Assert ([string]::Equals($build.binary_sha256, $golden.binary_sha256, [StringComparison]::Ordinal)) 'W7 build lost binary hash'
         Assert (@($script:W7Lines | Where-Object { $_ -clike $script:TestImageBuildLine }).Count -eq 1) 'W7: the image build did not run the BuildKit task exactly once'
+        $written = New-VLiteS8ImageReceipt $plan $goldenIntent $build $golden.baselineSha256
+        Assert ([string]::Equals((@($written.buildArgs) -join ' '), 'VLITE_IMAGE_TESTS=0 VLITE_IMAGE_BINS=shipped', [StringComparison]::Ordinal)) "W7: the receipt does not record the build's arguments: $(@($written.buildArgs) -join ' ')"
         # Batch 72c: az runs the worktree's own task, so the build runs only when that file is the BuildKit task, byte for byte.
         $taskText = [Text.UTF8Encoding]::new($false).GetString($committedTask)
         foreach ($case in @(
@@ -162,6 +187,12 @@ function Test-W7BuildKitStep([string]$Text, [string]$Label, $Plan) {
     Assert ($build[0].StartsWith('  - build: ', [StringComparison]::Ordinal) -and (Get-W7Flag '-t') -ceq $image -and $words[-1] -ceq '.') "W7: the $Label's first step does not build the run's image from the context: $($build[0])"
     Assert ((Get-W7Flag '--target') -ceq $Plan.image.target) "W7: the $Label's build step does not build the plan's target ($($Plan.image.target)): $($build[0])"
     Assert ((Get-W7Flag '--platform') -ceq $Plan.image.platform -and (Get-W7Flag '--file') -ceq $Plan.image.dockerfile) "W7: the $Label's build step does not build the plan's platform and Dockerfile: $($build[0])"
+    # Decision 20(b) as amended (the coordinator, 2026-12-07): exactly the Dockerfile's release-publishing arguments, in order.
+    $buildArgs = [Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $words.Count; $i++) {
+        if ([string]::Equals($words[$i], '--build-arg', [StringComparison]::Ordinal)) { $buildArgs.Add($(if ($i + 1 -lt $words.Count) { $words[$i + 1] } else { '' })) }
+    }
+    Assert ([string]::Equals(($buildArgs -join ' '), 'VLITE_IMAGE_TESTS=0 VLITE_IMAGE_BINS=shipped', [StringComparison]::Ordinal)) "W7: the $Label's build step does not build with decision 20(b)'s release arguments (--build-arg VLITE_IMAGE_TESTS=0 --build-arg VLITE_IMAGE_BINS=shipped, and no other): $($build[0])"
     $env = [Array]::IndexOf([string[]]$build, '    env:')
     Assert ($env -ge 1 -and $env + 1 -lt $build.Count -and $build[$env + 1] -ceq '      - DOCKER_BUILDKIT=1') "W7: the $Label's build step does not enable BuildKit (env DOCKER_BUILDKIT=1)"
     Assert ([Array]::IndexOf([string[]]$build, "    timeout: $script:VLiteS8ImageBuildTimeout") -ge 1) "W7: the $Label's build step is not bounded by the build timeout"
@@ -173,9 +204,25 @@ function Test-W7BuildKitTask {
     if ($dockerfile.StartsWith('# syntax=', [StringComparison]::Ordinal)) { $needs += '# syntax=' }
     if ($dockerfile -cmatch '(?m)^RUN --mount=') { $needs += 'RUN --mount' }
     Assert ($needs.Count -gt 0) 'W7: the Dockerfile no longer needs BuildKit; revisit the image build task'
+    # Decision 20(b) as amended (the coordinator, 2026-12-07): ACR run cc1 of the BuildKit task was OOM-killed compiling the
+    # build stage's in-image tests on the default agent, so S8 builds with the Dockerfile's release-publishing arguments. The
+    # build stage must still take both, with those values.
+    $stage = [regex]::Match($dockerfile, '(?ms)^FROM source AS build\r?$(.*?)^FROM ')
+    $stageText = if ($stage.Success) { $stage.Groups[1].Value } else { '' }
+    Assert ($stageText -cmatch '(?m)^ARG VLITE_IMAGE_TESTS=' -and $stageText -cmatch '(?m)^ARG VLITE_IMAGE_BINS=' -and
+        $stageText.Contains('elif [ "$VLITE_IMAGE_TESTS" != "0" ]') -and $stageText.Contains('shipped) shipped="')) 'W7: the Dockerfile''s build stage no longer takes VLITE_IMAGE_TESTS=0 and VLITE_IMAGE_BINS=shipped; revisit decision 20(b)''s build arguments'
+    # The phase-1 plan itself carries them, so the task it generates is the committed one.
+    $imageInputs = @{ schema = 's8-image-inputs'; version = 1; createdAt = [DateTimeOffset]::UtcNow.ToString('o'); runId = $golden.runId
+        candidateSha = $golden.candidateSha; harnessSha = $golden.candidateSha
+        infrastructure = @{ subscriptionId = $script:VLiteS8Subscription; resourceGroup = $script:VLiteS8Group; managedGroupId = $script:VLiteS8ManagedGroupId
+            environmentId = $script:VLiteS8EnvironmentId
+            originals = @(foreach ($original in $script:VLiteS8Originals) { @{ id = $original.id; type = $original.type; name = $original.name; tags = @{} } }) } }
+    $phase1 = New-VLiteS8ImagePlan $imageInputs
+    Assert ([string]::Equals((@($phase1.image.buildArgs) -join ' '), 'VLITE_IMAGE_TESTS=0 VLITE_IMAGE_BINS=shipped', [StringComparison]::Ordinal)) "W7: the phase-1 plan does not carry decision 20(b)'s release arguments: $(@($phase1.image.buildArgs) -join ' ')"
     $plan = Copy-Doc $goldenPlan
     $plan.phase = 'image'
     $plan.image.registryName = 'vhas8' + $golden.runId + 'acr'
+    $plan.image.buildArgs = $script:VLiteS8ImageBuildArgs
     $context = Join-Path ([IO.Path]::GetTempPath()) 'w7-context'
     $arguments = [string[]]@(Get-VLiteS8ImageBuildArguments $plan $context)
     Assert (($arguments[0..1] -join ' ') -ceq 'acr run') "W7: the Dockerfile needs BuildKit ($($needs -join ', ')), which az acr build's quick task never enables; the image build must run the BuildKit task, not az $($arguments[0..1] -join ' ')"
@@ -187,7 +234,8 @@ function Test-W7BuildKitTask {
     $committed = [IO.File]::ReadAllBytes((Join-Path $script:VLiteS8Repo $taskPath))
     Test-W7BuildKitStep ([Text.UTF8Encoding]::new($false).GetString($committed)) 'committed task' $plan
     Assert ([Convert]::ToBase64String($committed) -ceq [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($generated))) "W7: the committed task ($taskPath) is not the generated task, byte for byte"
-    Assert ($generated -ceq ("version: v1.1.0`nsteps:`n  - build: -t {{.Run.Registry}}/vlite-s8:{{.Values.tag}} --platform linux/amd64 --target api --file Dockerfile .`n" +
+    Assert ($generated -ceq ("version: v1.1.0`nsteps:`n  - build: -t {{.Run.Registry}}/vlite-s8:{{.Values.tag}} --platform linux/amd64 --target api " +
+        "--build-arg VLITE_IMAGE_TESTS=0 --build-arg VLITE_IMAGE_BINS=shipped --file Dockerfile .`n" +
         "    env:`n      - DOCKER_BUILDKIT=1`n    timeout: 14400`n  - push:`n      - `"{{.Run.Registry}}/vlite-s8:{{.Values.tag}}`"`n")) "W7: the generated task differs: $generated"
 }
 Test-W7BuildKitTask
@@ -213,7 +261,22 @@ if ($W7Mutants) {
         @('M14', 's8-image-build.yaml', "    env:`n      - DOCKER_BUILDKIT=1`n", ''),
         @('M15', 's8-image-build.yaml', ' --target api', ''),
         @('M16', 's8-image-build.yaml', "  - push:`n      - `"{{.Run.Registry}}/vlite-s8:{{.Values.tag}}`"`n", ''),
-        @('M17', 's8-image.ps1', 'Assert-VLiteS8ImageBuildTask $Plan $worktree', '$null = $worktree')
+        @('M17', 's8-image.ps1', 'Assert-VLiteS8ImageBuildTask $Plan $worktree', '$null = $worktree'),
+        # Decision 20(b) as amended (2026-12-07): each release argument dropped, altered or reordered, in the constant, the
+        # generator or the committed file; the plan, the receipt or phase 2's admission losing them.
+        @('M18', 'qualify-disposable-writer.ps1', "@('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped')", "@('VLITE_IMAGE_BINS=shipped')"),
+        @('M19', 'qualify-disposable-writer.ps1', "@('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped')", "@('VLITE_IMAGE_TESTS=0')"),
+        @('M20', 'qualify-disposable-writer.ps1', "@('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped')", "@('VLITE_IMAGE_TESTS=1', 'VLITE_IMAGE_BINS=shipped')"),
+        @('M21', 'qualify-disposable-writer.ps1', "@('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped')", "@('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=all')"),
+        @('M30', 'qualify-disposable-writer.ps1', "@('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped')", "@('VLITE_IMAGE_BINS=shipped', 'VLITE_IMAGE_TESTS=0')"),
+        @('M22', 's8-image.ps1', '$($Plan.image.target)$buildArgs --file', '$($Plan.image.target) --file'),
+        @('M23', 's8-image.ps1', '" --build-arg $argument"', '" --build-arg=$argument"'),
+        @('M24', 's8-image-build.yaml', ' --build-arg VLITE_IMAGE_TESTS=0', ''),
+        @('M25', 's8-image-build.yaml', 'VLITE_IMAGE_BINS=shipped', 'VLITE_IMAGE_BINS=all'),
+        @('M26', 'qualify-disposable-writer.ps1', '$buildArgs = $Receipt.buildArgs[$i] -is [string] -and [string]::Equals($Receipt.buildArgs[$i], $script:VLiteS8ImageBuildArgs[$i], [StringComparison]::Ordinal)', '$buildArgs = $true'),
+        @('M27', 'qualify-disposable-writer.ps1', ' -and $Receipt.buildArgs.Count -eq $script:VLiteS8ImageBuildArgs.Count', ''),
+        @('M28', 's8-image.ps1', 'buildArgs = @($Plan.image.buildArgs);', 'buildArgs = @();'),
+        @('M29', 's8-image.ps1', "; buildArgs = @(`$script:VLiteS8ImageBuildArgs) }", ' }')
     )
     $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-w7-mutants-' + [guid]::NewGuid().ToString('N'))
     try {
@@ -645,7 +708,7 @@ try {
     $phase1Plan = New-VLiteS8ImagePlan $imageInputs
     $receipt = @{ schema = 'vlite.s8-image-receipt/3'; runId = $runId; candidateSha = $sha; registryId = $registryId
         loginServer = $login; repository = 'vlite-s8'; tag = $sha; digest = $digest; platform = 'linux/amd64'
-        dockerfile = 'Dockerfile'; target = 'api'; buildArgs = @(); buildRunId = 'ca1'
+        dockerfile = 'Dockerfile'; target = 'api'; buildArgs = @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped'); buildRunId = 'ca1'
         builtAt = [DateTimeOffset]::UtcNow.AddMinutes(-30).ToString('o'); phase1PlanSha256 = $phase1Plan.planSha256
         registryOperationId = 'create-registry'
         registryBodySha256 = (Get-VLiteS8BodySha256 (Get-VLiteS8DesiredBody $phase1Plan $phase1Plan.resources[0] $null))
@@ -945,6 +1008,8 @@ try {
         @('image outside the run ACR', { param($m) $m.image.reference = "example.invalid/vlite@sha256:$('b' * 64)" }, 'receipt digest'),
         @('barrier build target', { param($m) Set-Receipt $m { param($r) $r.target = 'gateway-measure' } }, 'production api build'),
         @('build arguments', { param($m) Set-Receipt $m { param($r) $r.buildArgs = @('VLITE_IMAGE_BINS=all') } }, 'production api build'),
+        # Decision 20(b) as amended (2026-12-07): the default build arguments, which the receipt recorded as [], now refuse.
+        @('no build arguments', { param($m) Set-Receipt $m { param($r) $r.buildArgs = @() } }, 'production api build'),
         @('another Dockerfile', { param($m) Set-Receipt $m { param($r) $r.dockerfile = 'bindings/manylinux.Dockerfile' } }, 'production api build'),
         @('receipt for another run', { param($m) Set-Receipt $m { param($r) $r.runId = 'aaaaaaaaaaaa' } }, 'not for this run'),
         @('receipt for another candidate', { param($m) Set-Receipt $m { param($r) $r.candidateSha = 'e' * 40 } }, 'not for this run'),
@@ -4019,7 +4084,7 @@ try {
     $e2Receipt = ConvertFrom-VLiteS8Json ($utf8.GetString($e2ReceiptBytes))
     $e2Expect = [ordered]@{ schema = 'vlite.s8-image-receipt/3'; runId = $runId; candidateSha = $sha; registryId = $registryId; loginServer = $login
         repository = 'vlite-s8'; tag = $sha; digest = $script:E2Digest; platform = 'linux/amd64'; dockerfile = 'Dockerfile'; target = 'api'
-        buildArgs = @(); buildRunId = 'ca7'; builtAt = $e2Receipt.builtAt; phase1PlanSha256 = $phase1Plan.planSha256
+        buildArgs = @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped'); buildRunId = 'ca7'; builtAt = $e2Receipt.builtAt; phase1PlanSha256 = $phase1Plan.planSha256
         registryOperationId = 'create-registry'; registryBodySha256 = $e2BodySha
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
         baselineSha256 = (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($e2Paths.BaselinePath))); binary_sha256 = ('b7' * 32); binary_run_id = 'cb2' }

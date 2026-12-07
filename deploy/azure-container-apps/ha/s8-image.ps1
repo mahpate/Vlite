@@ -7,8 +7,9 @@ Phase 1 runs from its own external s8-image-inputs manifest, before the deployme
   run-owned ACR, and never replaces it;
 - it creates that ACR by exact ID through the ledgered create path (Basic SKU, no admin user;
   pulls use each role's own AcrPull identity in phase 2);
-- it runs the image build of the production Dockerfile target (api, default build arguments,
-  linux/amd64) from a byte-exact worktree of candidateSha: an `az acr run` of the candidate's own
+- it runs the image build of the production Dockerfile target (api, linux/amd64, with decision
+  20(b)'s amended build arguments VLITE_IMAGE_TESTS=0 and VLITE_IMAGE_BINS=shipped) from a
+  byte-exact worktree of candidateSha: an `az acr run` of the candidate's own
   BuildKit task, s8-image-build.yaml (batch 72c), and reads the digest back;
 - it writes the image receipt (vlite.s8-image-receipt/3). Phase 2 pins the digest and binds the
   phase-1 plan, registry markers and baseline by hash: it never takes its own baseline (the run
@@ -24,7 +25,8 @@ it to exact-ID cleanup under the phase-1 plan, ledger and baseline.
 
 $script:VLiteS8ImageInputFields = @('schema', 'version', 'createdAt', 'runId', 'candidateSha', 'harnessSha', 'infrastructure')
 $script:VLiteS8ImageReceiptSchema = 'vlite.s8-image-receipt/3'
-# The production build stage runs the full test suite by default (VLITE_IMAGE_TESTS=1).
+# The build's bound. Decision 20(b)'s amended arguments skip the build stage's in-image tests, so the release build alone
+# runs under it now.
 $script:VLiteS8ImageBuildTimeout = '14400'
 # Batch 72c (go-1's Image, ACR run cc1: "the --mount option requires BuildKit"): the Dockerfile is BuildKit-only (its
 # # syntax= directive, RUN --mount cache mounts and ARG TARGETARCH), and az acr build's quick task builds with the classic
@@ -88,22 +90,25 @@ function New-VLiteS8ImagePlan($Inputs) {
         resources = $registry; grants = @(); imports = @{}
         image = @{ registryId = $ids.registry; loginServer = $ids.loginServer; registryName = $registry[0].name
             repository = $script:VLiteS8ImageRepository; tag = $Inputs.candidateSha; candidateSha = $Inputs.candidateSha
-            dockerfile = 'Dockerfile'; target = $script:VLiteS8DockerTarget; platform = 'linux/amd64' }
+            dockerfile = 'Dockerfile'; target = $script:VLiteS8DockerTarget; platform = 'linux/amd64'; buildArgs = @($script:VLiteS8ImageBuildArgs) }
         expires = (ConvertTo-VLiteS8InputTime $Inputs.createdAt).ToUniversalTime().AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ') }
 }
 
 function Get-VLiteS8ImageBuildTask($Plan) {
     # The BuildKit build of the plan's image, then its push: {{.Run.Registry}} is the run ACR's login server, and the tag,
-    # which a committed file cannot name, comes from --set tag=<candidateSha>.
+    # which a committed file cannot name, comes from --set tag=<candidateSha>. The plan's build arguments (decision 20(b)
+    # as amended) go between the target and the Dockerfile, in order, as ACR trial cc4 ran them.
     $image = "{{.Run.Registry}}/$($Plan.image.repository):{{.Values.tag}}"
-    $build = "  - build: -t $image --platform $($Plan.image.platform) --target $($Plan.image.target) --file $($Plan.image.dockerfile) .`n"
+    $buildArgs = -join @(foreach ($argument in $Plan.image.buildArgs) { " --build-arg $argument" })
+    $build = "  - build: -t $image --platform $($Plan.image.platform) --target $($Plan.image.target)$buildArgs --file $($Plan.image.dockerfile) .`n"
     $buildKit = "    env:`n      - DOCKER_BUILDKIT=1`n"
     $push = "  - push:`n      - `"$image`"`n"
     return ("version: v1.1.0`nsteps:`n" + $build + $buildKit + "    timeout: $script:VLiteS8ImageBuildTimeout`n" + $push)
 }
 
 function Get-VLiteS8ImageBuildArguments($Plan, [string]$Context) {
-    # Decision 20(b): the production Dockerfile target, default build arguments, linux/amd64, under BuildKit (batch 72c).
+    # Decision 20(b) as amended: the production Dockerfile target, linux/amd64, under BuildKit (batch 72c), with the plan's
+    # release-publishing build arguments, which the task carries.
     return @('acr', 'run', '--registry', $Plan.image.registryName, '--resource-group', $script:VLiteS8Group,
         '--subscription', $script:VLiteS8Subscription, '--platform', $Plan.image.platform, '--timeout', $script:VLiteS8ImageBuildTimeout,
         '--no-logs', '--output', 'json', '--file', $script:VLiteS8ImageBuildTaskPath, '--set', "tag=$($Plan.image.tag)", $Context)
@@ -221,7 +226,7 @@ function New-VLiteS8ImageReceipt($Plan, $Intent, $Build, [string]$BaselineSha256
     $receipt = [ordered]@{ schema = $script:VLiteS8ImageReceiptSchema; runId = $Plan.runId; candidateSha = $Plan.image.candidateSha
         registryId = $Plan.image.registryId; loginServer = $Plan.image.loginServer; repository = $Plan.image.repository
         tag = $Plan.image.tag; digest = $Build.digest; platform = $Plan.image.platform; dockerfile = $Plan.image.dockerfile
-        target = $Plan.image.target; buildArgs = @(); buildRunId = $Build.buildRunId; builtAt = $Build.builtAt
+        target = $Plan.image.target; buildArgs = @($Plan.image.buildArgs); buildRunId = $Build.buildRunId; builtAt = $Build.builtAt
         phase1PlanSha256 = $Plan.planSha256; registryOperationId = $Intent.operationId
         registryBodySha256 = $Intent.desiredBodySha256; registryTags = $Intent.tagsExpected; baselineSha256 = $BaselineSha256
         binary_sha256 = $Build.binary_sha256; binary_run_id = $Build.binary_run_id }
