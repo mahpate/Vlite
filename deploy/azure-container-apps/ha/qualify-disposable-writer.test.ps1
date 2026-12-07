@@ -1,4 +1,4 @@
-param([switch]$W7Only, [switch]$W7Mutants, [switch]$GitEnvOnly, [switch]$GitEnvMutants)
+param([switch]$W7Only, [switch]$W7Mutants, [switch]$GitEnvOnly, [switch]$GitEnvMutants, [switch]$D3Only, [switch]$D3Mutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
@@ -450,6 +450,146 @@ if ($W7Mutants) {
         }
     } finally { if ([IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root, $true) } }
     Write-Output "qualify-disposable-writer W7 mutants: $script:Checks checks passed"
+    return
+}
+# h-wiring D3 (decision 35(h)): the seed's stdout is never parsed and nothing reads its staging receipt
+# (<seed-id>.seed-publish-receipt.json): the binding step is its check. So no HA module's code names that file: any token
+# that is not a comment and matches seed-publish-receipt or seed_publish_receipt fails D3. One pinned exception (the
+# coordinator's ruling, 2026-12-06): s8-campaign.ps1 may hold the string token 'vlite.tenant-seed-publish-receipt/2',
+# exactly once. That string is the schema of seed-receipt.json, the seed receipt that campaign-binding's product half
+# carries and the campaign reads (S2's d511bed0): the binding step's own check, D3's designed path, not the staging file.
+# Any other module, any other token, or a second occurrence still fails D3. D3 runs here, early, so -D3Only stops after
+# it; -D3Mutants runs it against mutants.
+$script:D3ExceptionModule = 's8-campaign.ps1'
+$script:D3ExceptionToken = 'vlite.tenant-seed-publish-receipt/2'
+function Get-StagingReceiptHits([object[]]$Modules) {
+    # Each module is @{ Name; Text }. Returns each module:line that fails D3, in module and token order.
+    $hits = [Collections.Generic.List[string]]::new()
+    foreach ($module in $Modules) {
+        $admitted = [Collections.Generic.List[string]]::new()
+        $errors = $null
+        foreach ($token in [Management.Automation.PSParser]::Tokenize([string]$module.Text, [ref]$errors)) {
+            if ($token.Type -eq [Management.Automation.PSTokenType]::Comment -or $token.Content -notmatch 'seed-publish-receipt|seed_publish_receipt') { continue }
+            $at = "$($module.Name):$($token.StartLine)"
+            $exception = [string]::Equals($module.Name, $script:D3ExceptionModule, [StringComparison]::Ordinal)
+            $exception = $exception -and $token.Type -eq [Management.Automation.PSTokenType]::String
+            $exception = $exception -and [string]::Equals($token.Content, $script:D3ExceptionToken, [StringComparison]::Ordinal)
+            if ($exception) { $admitted.Add($at) } else { $hits.Add($at) }
+        }
+        # Exactly once: a second occurrence fails, and so does the first.
+        if ($admitted.Count -gt 1) { $hits.AddRange($admitted) }
+    }
+    return ,$hits.ToArray()
+}
+function Test-StagingReceiptBehaviour {
+    $modules = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' | Where-Object { $_.Name -notlike '*.test.ps1' -and $_.Name -notlike '*.test-helper.ps1' })
+    Assert (@($modules | Where-Object { $_.Name -ceq 'qualify-disposable-writer.ps1' }).Count -eq 1) 'D3: the scan does not see qualify-disposable-writer.ps1'
+    $hits = Get-StagingReceiptHits @(foreach ($module in $modules) { @{ Name = $module.Name; Text = [IO.File]::ReadAllText($module.FullName) } })
+    Assert ($hits.Count -eq 0) "D3: an HA module reads the seed's staging receipt: $($hits -join ', ')"
+    # The exception's bounds, on fixture modules: each case gives exactly these hits.
+    $schema = "`$script:Schema = '$script:D3ExceptionToken'"
+    $staging = '$path = "$seed.seed-publish-receipt.json"'
+    foreach ($case in @(
+        @('the schema in s8-campaign.ps1, once', @(, @('s8-campaign.ps1', $schema)), ''),
+        @('a comment naming the staging file', @(, @('s8-cleanup.ps1', '# Nothing reads <seed-id>.seed-publish-receipt.json.')), ''),
+        @('another module naming the staging file', @(@('s8-campaign.ps1', $schema), @('s8-cleanup.ps1', "`n$staging")), 's8-cleanup.ps1:2'),
+        @('the schema in another module', @(, @('s8-campaign-seams.ps1', $schema)), 's8-campaign-seams.ps1:1'),
+        @('the schema twice in s8-campaign.ps1', @(, @('s8-campaign.ps1', "$schema`n$schema")), 's8-campaign.ps1:1,s8-campaign.ps1:2'),
+        @('the staging file beside the schema in s8-campaign.ps1', @(, @('s8-campaign.ps1', "$schema`n$staging")), 's8-campaign.ps1:2'),
+        @('another receipt string in s8-campaign.ps1', @(, @('s8-campaign.ps1', "`$x = 'vlite.tenant-seed-publish-receipt/3'")), 's8-campaign.ps1:1'),
+        @('the schema in capitals', @(, @('s8-campaign.ps1', "`$x = '$($script:D3ExceptionToken.ToUpperInvariant())'")), 's8-campaign.ps1:1'),
+        @('the schema as a bare word', @(, @('s8-campaign.ps1', "Write-Output $script:D3ExceptionToken")), 's8-campaign.ps1:1'),
+        @('a snake-case name', @(, @('s8-campaign.ps1', '$seed_publish_receipt = 1')), 's8-campaign.ps1:1'),
+        @('the schema in a module named S8-Campaign.ps1', @(, @('S8-Campaign.ps1', $schema)), 'S8-Campaign.ps1:1')
+    )) {
+        $hits = Get-StagingReceiptHits @(foreach ($module in $case[1]) { @{ Name = $module[0]; Text = $module[1] } })
+        Assert ([string]::Equals(($hits -join ','), $case[2], [StringComparison]::Ordinal)) "D3: $($case[0]) gives '$($hits -join ',')', not '$($case[2])'"
+    }
+}
+Test-StagingReceiptBehaviour
+if ($D3Only) { Write-Output "qualify-disposable-writer D3: $script:Checks checks passed"; return }
+if ($D3Mutants) {
+    # Each mutant runs -D3Only in a fresh process, in a scratch clone that holds this checkout's scripts. D01-D03 change HA
+    # modules, so the real scan must fail; D04-D10 change D3 itself, so a fixture case or the real scan must fail; D00 is a
+    # comment-only control, which must survive. Each edit is (file, the text it replaces or <append>, its replacement),
+    # written with {D} for a dollar sign, so that no anchor here matches D3's own lines. The module edits stay inert when
+    # loaded: D02 splits s8-campaign.ps1's string into two tokens with the same value, and no edit reads a variable.
+    $changes = @(
+        @('D00', @(, @('s8-campaign-seams.ps1', '<append>', '# D3 control: nothing here reads <seed-id>.seed-publish-receipt.json.'))),
+        @('D01', @(, @('s8-campaign-seams.ps1', '<append>', "{D}script:VLiteS8D3Probe = '<seed-id>.seed-publish-receipt.json'"))),
+        @('D02', @(@('s8-campaign.ps1', "'vlite.tenant-seed-publish-receipt/2'", "('vlite.tenant-seed' + '-publish-receipt/2')"),
+            @('s8-campaign-seams.ps1', '<append>', "{D}script:VLiteS8D3Moved = 'vlite.tenant-seed-publish-receipt/2'"))),
+        @('D03', @(, @('s8-campaign.ps1', '<append>', "{D}script:VLiteS8D3Second = 'vlite.tenant-seed-publish-receipt/2'"))),
+        # The exception widened to the whole module.
+        @('D04', @(, @('qualify-disposable-writer.test.ps1', 'if ({D}exception) { {D}admitted.Add({D}at) }',
+            'if ([string]::Equals({D}module.Name, {D}script:D3ExceptionModule, [StringComparison]::Ordinal)) { {D}admitted.Add({D}at) }'))),
+        # The exception removed: D3 as it was before the ruling.
+        @('D05', @(, @('qualify-disposable-writer.test.ps1', 'if ({D}exception) { {D}admitted.Add({D}at) }', 'if ({D}false) { {D}admitted.Add({D}at) }'))),
+        @('D06', @(, @('qualify-disposable-writer.test.ps1', 'if ({D}admitted.Count -gt 1) { {D}hits.AddRange({D}admitted) }', ''))),
+        @('D07', @(, @('qualify-disposable-writer.test.ps1', '[string]::Equals({D}token.Content, {D}script:D3ExceptionToken, [StringComparison]::Ordinal)',
+            '[string]::Equals({D}token.Content, {D}script:D3ExceptionToken, [StringComparison]::OrdinalIgnoreCase)'))),
+        @('D08', @(, @('qualify-disposable-writer.test.ps1', '{D}exception -and {D}token.Type -eq [Management.Automation.PSTokenType]::String', '{D}exception -and {D}true'))),
+        @('D09', @(, @('qualify-disposable-writer.test.ps1', '[string]::Equals({D}module.Name, {D}script:D3ExceptionModule, [StringComparison]::Ordinal)',
+            '[string]::Equals({D}module.Name, {D}script:D3ExceptionModule, [StringComparison]::OrdinalIgnoreCase)'))),
+        # The pattern narrowed, which the ruling forbids.
+        @('D10', @(, @('qualify-disposable-writer.test.ps1', "{D}token.Content -notmatch 'seed-publish-receipt|seed_publish_receipt'",
+            "{D}token.Content -notmatch 'seed-publish-receipt'")))
+    )
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-d3-mutants-' + [guid]::NewGuid().ToString('N'))
+    try {
+        & git clone --quiet --local --no-hardlinks $script:VLiteS8Repo $root
+        if ($LASTEXITCODE -ne 0) { throw 'D3 scratch clone failed' }
+        $ha = Join-Path $root 'deploy\azure-container-apps\ha'
+        Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $ha -Force
+        $shell = (Get-Process -Id $PID).Path
+        foreach ($change in $changes) {
+            $originals = @{}
+            try {
+                foreach ($edit in $change[1]) {
+                    $path = Join-Path $ha $edit[0]
+                    $source = [IO.File]::ReadAllText($path)
+                    if (-not $originals.ContainsKey($path)) { $originals[$path] = $source }
+                    $find = $edit[1].Replace('{D}', '$')
+                    $replace = $edit[2].Replace('{D}', '$')
+                    if ([string]::Equals($find, '<append>', [StringComparison]::Ordinal)) { $mutated = $source + "`n" + $replace + "`n" }
+                    else {
+                        if ([regex]::Matches($source, [regex]::Escape($find)).Count -ne 1) { throw "D3 mutant $($change[0]) target is not unique in $($edit[0])" }
+                        $mutated = $source.Replace($find, $replace)
+                    }
+                    [IO.File]::WriteAllText($path, $mutated, [Text.UTF8Encoding]::new($false))
+                }
+                # As W7's: a process object, so Windows PowerShell does not turn the child's stderr into a terminating error.
+                $process = [Diagnostics.Process]::new()
+                $process.StartInfo.FileName = $shell
+                $process.StartInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $ha 'qualify-disposable-writer.test.ps1') + '" -D3Only'
+                $process.StartInfo.UseShellExecute = $false
+                $process.StartInfo.RedirectStandardOutput = $true
+                $process.StartInfo.RedirectStandardError = $true
+                $null = $process.Start()
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                $output = $stdout.Result + $stderr.Result
+                $code = $process.ExitCode
+                $process.Dispose()
+                if ([string]::Equals($change[0], 'D00', [StringComparison]::Ordinal)) {
+                    Assert ($code -eq 0) "D00 control failed: $output"
+                    Write-Output 'D00 SURVIVED'
+                } else {
+                    Assert ($code -ne 0 -and $output.Contains('D3: ') -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) not behaviourally killed: $output"
+                    Write-Output "$($change[0]) KILLED: $(($output -split 'D3: ')[-1].Trim())"
+                }
+            } finally { foreach ($path in @($originals.Keys)) { [IO.File]::WriteAllText($path, $originals[$path], [Text.UTF8Encoding]::new($false)) } }
+        }
+    } finally {
+        if ([IO.Directory]::Exists($root)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
+                [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
+            }
+            [IO.Directory]::Delete($root, $true)
+        }
+    }
+    Write-Output "qualify-disposable-writer D3 mutants: $script:Checks checks passed"
     return
 }
 # L1-F2: no inherited GIT_* variable reaches the harness's git (Invoke-VLiteS8Git), and the checkout whose HEAD and status
@@ -6788,16 +6928,7 @@ try {
         Refuses { Publish-VLiteS8PreflightEvidence $hwBuffered.Preflight $hwBuffered.Record $hwBuffered.Retention $hwTarget $hwBuffered.Send } ('(?-i)\A' + [regex]::Escape($script:VLiteS8PreflightEvidenceRefusal) + '\z')
         Assert ($hwBuffered.World.State.Blobs.Count -eq $case[2]) "D1: $($case[0]) differing was published, or stopped another object"
     }
-    # h-wiring D3: the seed's stdout is never parsed and nothing reads its staging receipt
-    # (<seed-id>.seed-publish-receipt.json): the binding step is its check. No HA module's code names that file.
-    $hwModules = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' | Where-Object { $_.Name -notlike '*.test.ps1' -and $_.Name -notlike '*.test-helper.ps1' })
-    $hwStaging = @(foreach ($module in $hwModules) {
-        $errors = $null
-        foreach ($token in [Management.Automation.PSParser]::Tokenize([IO.File]::ReadAllText($module.FullName), [ref]$errors)) {
-            if ($token.Type -ne [Management.Automation.PSTokenType]::Comment -and $token.Content -match 'seed-publish-receipt|seed_publish_receipt') { "$($module.Name):$($token.StartLine)" }
-        }
-    })
-    Assert (@($hwModules | Where-Object { $_.Name -ceq 'qualify-disposable-writer.ps1' }).Count -eq 1 -and $hwStaging.Count -eq 0) "D3: an HA module reads the seed's staging receipt: $($hwStaging -join ', ')"
+    # h-wiring D3 runs early, after W7 (Test-StagingReceiptBehaviour), so that -D3Only can run it alone.
 
     # Decision 35(h) ruling 3 (coordinator, 2026-12-04): the production catalog binds two drv steps that exist today,
     # seed-publish and S5's campaign-binding (2e6cbfee, HA batch 46), and N5 (coordinator rulings (a) to (c), 2026-12-05)

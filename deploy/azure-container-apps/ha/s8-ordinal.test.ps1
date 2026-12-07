@@ -5,6 +5,21 @@ $azGuard = Enter-VLiteS8AzGuard
 $pending = @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-c4-evidence.ps1', 's8-checkpoint.ps1',
     's8-evidence-store.ps1', 's8-log-channel.ps1', 's8-plan-commands.ps1',
     's8-driver-steps.ps1', 's8-secrets.ps1')
+# The coordinator's ruling (batch 73): `$pending` only shrinks. These are its nine at batch 73, and this list is never
+# extended: a new module goes into `$scanned` and passes the scan. When R6 converts a module, it moves it from
+# `$pending` to `$scanned` and takes its name out of this list too, so a converted module can't move back. Every
+# pending name must be one of these.
+$pendingFrozen = @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-c4-evidence.ps1',
+    's8-checkpoint.ps1', 's8-evidence-store.ps1', 's8-log-channel.ps1', 's8-plan-commands.ps1', 's8-driver-steps.ps1',
+    's8-secrets.ps1')
+# T2-3 (batch 72's lane-2 review): the exact modules the guard checks; the pending ones above are only parsed. The files
+# it finds must be exactly these and the pending ones, so a module added, removed, renamed or moved changes a list in
+# the same commit, and R6 moves a pending module here when it converts it.
+$scanned = @('s8-acceptor-policy.ps1', 's8-build.ps1', 's8-campaign-seams.ps1', 's8-campaign.ps1', 's8-capacity.ps1',
+    's8-cleanup.ps1', 's8-d9-candidate.ps1', 's8-d9-prerequisites.ps1', 's8-d9-step.ps1', 's8-disposable-writer-evidence.ps1',
+    's8-evidence-dir.ps1', 's8-evidence-export.ps1', 's8-foundation.ps1', 's8-github-capture.ps1', 's8-go.ps1',
+    's8-image-help.ps1', 's8-image.ps1', 's8-producer-policy.ps1', 's8-rehearsal.ps1', 's8-s7-provenance.ps1',
+    's8-safety-probes.ps1', 's8-scenarios.ps1', 's8-successor-route.ps1')
 $exemptionPins = @{}
 $script:Checks = 0
 function Assert($Value, [string]$Message) {
@@ -68,6 +83,23 @@ function Test-ScannedModule([string]$Name) {
     $key = $Name.ToLowerInvariant()
     return ([string]::Equals($key, 'qualify-disposable-writer.ps1', [StringComparison]::Ordinal) -or
         ($key -cmatch '\As8-.*\.ps1\z' -and $key -cnotmatch '(?:\.test\.ps1\z|test-helper)'))
+}
+function Get-ModuleDrift([string[]]$Found, [string[]]$Listed) {
+    # T2-3: how the modules found differ from their pinned list, by ordinal name: a name listed twice, listed but not
+    # found, or found but not listed. A pinned name is its file's own name, so renaming a file edits its list too.
+    $listedSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $Listed) { if (-not $listedSet.Add($name)) { "listed twice: $name" } }
+    $foundSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $Found) { $null = $foundSet.Add($name) }
+    foreach ($name in $Listed) { if (-not $foundSet.Contains($name)) { "missing: $name" } }
+    foreach ($name in $Found) { if (-not $listedSet.Contains($name)) { "unlisted: $name" } }
+}
+function Get-PendingGrowth([string[]]$Pending, [string[]]$Frozen) {
+    # The coordinator's ruling: each pending name is one of the frozen names, by ordinal name. A module R6 has moved to
+    # `$scanned` is simply no longer pending.
+    $frozenSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $Frozen) { $null = $frozenSet.Add($name) }
+    foreach ($name in $Pending) { if (-not $frozenSet.Contains($name)) { "not frozen: $name" } }
 }
 function Get-OrdinalViolations($Ast, [string]$Text) {
     $fixtureTokens = $null; $fixtureErrors = $null
@@ -213,6 +245,37 @@ foreach ($name in @('s8-x.test.ps1', 'S8-X.TEST.PS1', 's8-test-helper.ps1', 'S8-
 foreach ($name in $pending) {
     Assert (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf) "pending module missing: $name"
 }
+# T2-3: the drift between the modules found and their pinned list.
+foreach ($case in @(
+        @('the same names', @('a.ps1', 'b.ps1'), @('b.ps1', 'a.ps1'), ''),
+        @('a listed module not found', @('a.ps1'), @('a.ps1', 'b.ps1'), 'missing: b.ps1'),
+        @('a module found but not listed', @('a.ps1', 'c.ps1'), @('a.ps1'), 'unlisted: c.ps1'),
+        @('a module listed twice', @('a.ps1'), @('a.ps1', 'a.ps1'), 'listed twice: a.ps1'),
+        @('a module found in another case', @('A.ps1'), @('a.ps1'), 'missing: a.ps1|unlisted: A.ps1'),
+        @('nothing found', @(), @('a.ps1'), 'missing: a.ps1'))) {
+    $drift = @(Get-ModuleDrift $case[1] $case[2]) -join '|'
+    Assert ([string]::Equals($drift, $case[3], [StringComparison]::Ordinal)) "module drift for $($case[0]): got '$drift', wanted '$($case[3])'"
+}
+# The ruling: `$pending` only shrinks. Its names are the frozen nine's, by ordinal name, and an R6 move leaves fewer.
+$withoutSecrets = @($pendingFrozen | Where-Object { -not [string]::Equals($_, 's8-secrets.ps1', [StringComparison]::Ordinal) })
+foreach ($case in @(
+        @('the frozen nine', $pendingFrozen, ''),
+        @('an R6 move: s8-secrets.ps1 converted and scanned', $withoutSecrets, ''),
+        @('a new module listed pending', (@($pendingFrozen) + 's8-new.ps1'), 'not frozen: s8-new.ps1'),
+        @('a scanned module moved to pending', (@($pendingFrozen) + 's8-go.ps1'), 'not frozen: s8-go.ps1'),
+        @('a frozen name in another case', @('S8-secrets.ps1'), 'not frozen: S8-secrets.ps1'),
+        @('a frozen name with a soft hyphen', @('s8-secrets.ps1' + [char]0x00AD), "not frozen: s8-secrets.ps1$([char]0x00AD)"),
+        @('a frozen name with a zero-width space', @('s8-secrets.ps1' + [char]0x200B), "not frozen: s8-secrets.ps1$([char]0x200B)"))) {
+    $growth = @(Get-PendingGrowth $case[1] $pendingFrozen) -join '|'
+    Assert ([string]::Equals($growth, $case[2], [StringComparison]::Ordinal)) "pending growth for $($case[0]): got '$growth', wanted '$($case[2])'"
+}
+$growth = @(Get-PendingGrowth $pending $pendingFrozen)
+Assert ($growth.Count -eq 0) "`$pending only shrinks (the coordinator's ruling): a new module goes into `$scanned`: $($growth -join '; ')"
+# The modules found are exactly the pinned ones, checked and pending, each listed once.
+$discovered = @(foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -File) { if (Test-ScannedModule $file.Name) { $file.Name } })
+$drift = @(Get-ModuleDrift $discovered (@($scanned) + @($pending)))
+Assert ($drift.Count -eq 0) "the modules found are not s8-ordinal.test.ps1's pinned lists: $($drift -join '; ')"
+$checked = [Collections.Generic.List[string]]::new()
 $total = 0
 foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -File) {
     if (-not (Test-ScannedModule $file.Name)) { continue }
@@ -229,8 +292,13 @@ foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -File) {
     $violations = @(Get-OrdinalViolations $ast $text)
     foreach ($v in $violations) { Write-Output "$($file.Name):$($v.Line): $($v.Rule): $($v.Text)" }
     Write-Output "$($file.Name): violations=$($violations.Count)"
+    $checked.Add($file.Name)
     $total += $violations.Count
 }
+# Every pinned module was checked, and no other: a scan that skips one fails here.
+$drift = @(Get-ModuleDrift $checked.ToArray() $scanned)
+Assert ($drift.Count -eq 0) "the modules checked are not the pinned scanned list: $($drift -join '; ')"
 Assert ($total -eq 0) "ordinal guard refused $total violations"
+Write-Output "s8-ordinal: $($checked.Count) modules checked and $($pending.Count) pending, as pinned"
 Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-ordinal: $script:Checks checks passed"

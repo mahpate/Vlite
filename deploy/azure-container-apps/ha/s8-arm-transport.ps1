@@ -817,11 +817,12 @@ function Assert-VLiteS8ArmReadPath([string]$Path) {
 
 function Assert-VLiteS8ArmProbeRequest($Request, [string]$Method, [string[]]$Fields) {
     # These definitions are local: the transport is loaded before the safety module. An empty Method is a local
-    # request, with no method field.
+    # request, with no method field. The dictionary's own keys (F3): an entry named Count or Keys never stands in.
     $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($field in $Fields) { $null = $allowed.Add($field) }
-    if ($Request.Count -ne $allowed.Count) { throw 's8_probe_refused: request fields' }
-    foreach ($key in $Request.Keys) {
+    $keys = @($Request.PSBase.Keys)
+    if ($keys.Count -ne $allowed.Count) { throw 's8_probe_refused: request fields' }
+    foreach ($key in $keys) {
         if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_probe_refused: request fields' }
     }
     if ($Method.Length -gt 0 -and -not [string]::Equals($Request.method, $Method, [StringComparison]::Ordinal)) { throw 's8_probe_refused: method' }
@@ -1017,12 +1018,14 @@ function Test-VLiteS8ArmRevisionActionPath($State, [string]$Path) {
 }
 
 function Assert-VLiteS8ArmCampaignRequest($Request, [string[]]$Fields) {
-    # The campaign's requests carry exactly these fields, by ordinal name.
+    # The campaign's requests carry exactly these fields, by ordinal name: the dictionary's own keys (F3), so an entry
+    # named Count or Keys never stands in for them.
     $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($field in $Fields) { $null = $allowed.Add($field) }
-    if ($Request.Count -ne $allowed.Count) { throw 's8_arm_refused: campaign request fields' }
-    foreach ($key in @($Request.Keys)) {
-        if ($key -isnot [string] -or -not $allowed.Contains($key)) { throw 's8_arm_refused: campaign request fields' }
+    $names = @($Request.PSBase.Keys)
+    if ($names.Count -ne $allowed.Count) { throw 's8_arm_refused: campaign request fields' }
+    foreach ($name in $names) {
+        if ($name -isnot [string] -or -not $allowed.Contains($name)) { throw 's8_arm_refused: campaign request fields' }
     }
 }
 
