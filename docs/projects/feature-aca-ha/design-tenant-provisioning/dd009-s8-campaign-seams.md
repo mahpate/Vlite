@@ -19,8 +19,22 @@ plan and the C4 retention.
 - adds option A's step-refusal reads to `ReadConsole` (the coordinator's ruling;
   [below](#readconsoles-step-refusal-reads-option-a)).
 
-**This delivery** fast-forwards `3d2231a7` with the coordinator's D3 ruling: QDW's D3 guard keeps its pattern and admits
-exactly one pinned exception, S2's schema string in `s8-campaign.ps1` ([below](#the-d3-fix-third-delivery-2026-12-06)).
+**The third delivery** (`88cefd4e`) fast-forwards `3d2231a7` with the coordinator's D3 ruling: QDW's D3 guard keeps its
+pattern and admits exactly one pinned exception, S2's schema string in `s8-campaign.ps1`
+([below](#the-d3-fix-third-delivery-2026-12-06)).
+
+**This delivery** fast-forwards `88cefd4e` ([below](#the-fourth-delivery-2026-12-06)):
+- `318ea85b`: F1's tightening (a file or an assembly that didn't load refuses), and S8-01's console references selected
+  by content (the CI child's `:888` gap);
+- `808263e4`: S2's campaign commit B (`bdd5bdae`), merged so that the CI child takes S2 and S3 in one step;
+- `733ddab6`: the review of `3d2231a7` (S1-S4). An oversized answer is no answer. A fault whose answered POST's
+  response isn't retained stops, saying the POST was sent. The deadline's text is compared ordinally, and the
+  step-refusal window's edges are pinned with a clock between seconds;
+- `57471974`: HA `45bec5b3` (batch 72b), merged first as the coordinator asked. Only W1a conflicted, and it was
+  regenerated with `-WritePolicy`;
+- `ArmGet`'s executions kind (the coordinator's ruling): row 14 judges each request job's executions list, so the seam
+  reads it and keeps the bytes;
+- this note, with the full QDW at `88cefd4e` on pwsh.
 
 **Base (first delivery).** `mahpate-ha-s3-campaign-seams` started at `9a463bca`:
 - the CI child's batch-72 line `ea1f5d02`;
@@ -36,6 +50,8 @@ HA was `c75756db` (batch 71), already in that base. Batch 72 came in by merge, n
 - **`New-VLiteS8ArmSender`** refuses a revision-action POST unless it was built for Run. The refusal comes before the go
   check and the token, so it is a second layer under this transport's.
 - **`Assert-VLiteS8CommandScope -Campaign`** and `-Mode Plan`'s `campaign = Get-VLiteS8CampaignCommands $plan`.
+- **No `ListExecutions` seam.** S2's commit D drops it, and row 14 reads through `ArmGet`'s executions kind; the CI
+  child's Run wiring binds none.
 - **`s8-campaign-seams.test.ps1` and `s8-campaign.test.ps1`** join ci.yml's 5.1 list.
 - **W1a** is regenerated last. The seams module joins W1a's closure only when QDW loads it.
 
@@ -52,6 +68,7 @@ builds it (`New-VLiteS8C4Retention` over `New-VLiteS8EvidencePublisher`, QDW :21
 |---|---|---|---|
 | `ArmGet` | `@{ kind = 'revisions'; role = 'w0' \| 'gw' }` | `@{ status; bytes; evidence }` | GET `<app ID>/revisions?api-version=2024-03-01` (transport `ReadRaw`) |
 | `ArmGet` | `@{ kind = 'app'; role }` | `@{ status; bytes; evidence }` | GET `<app ID>?api-version=2024-03-01` (`ReadRaw`, the explicit pinned GET) |
+| `ArmGet` | `@{ kind = 'executions'; job }` | `@{ status; bytes; evidence }` | GET `<job ID>/executions?api-version=2024-03-01` (`ReadRaw`), one of the plan's request jobs |
 | `ReadReplicas` | `@{ role; revision }` | `@{ status; bytes; evidence }` | GET `<app ID>/revisions/<revision>/replicas?api-version=2024-03-01` (transport `ReadReplicas`) |
 | `Fault` | `@{ method = 'POST'; path }` | `@{ StatusCode; evidence }` | POST `<app ID>/revisions/<revision>/{restart\|deactivate\|activate}?api-version=2024-03-01` (transport `RevisionAction`) |
 | `ReadConsole` | `@{ app; query; notBeforeUtc }` | `@{ rows; evidence }` | GET of the read's plan-form URL, only its timespan filled in, through the channel's Send |
@@ -73,9 +90,12 @@ entries, in order.
    `Get-VLiteS8LogUrl` takes;
 5. the plan gives the step-refusal reads: `resources` is a list, and each xfer or stage request job in it has a
    string name, named once, that S2's refusal query takes;
-6. the plan gives the run's window: `limits.activeSeconds`, a number from 1 to 28800 (below);
-7. the channel's workspace is the plan's;
-8. the transport's `RunFaultTargets` names exactly this run's w0 and gw, ordinally sorted.
+6. the plan gives the request jobs, for `ArmGet`'s executions kind: each entry of `resources` with a request step
+   has one of the request steps' names (`$script:VLiteS8RequestSteps`), a string name, named once, and an ID that is
+   exactly the run's job of that name, which `Get-VLiteS8ArmJobPath` takes;
+7. the plan gives the run's window: `limits.activeSeconds`, a number from 1 to 28800 (below);
+8. the channel's workspace is the plan's;
+9. the transport's `RunFaultTargets` names exactly this run's w0 and gw, ordinally sorted.
 
 So a Rehearsal, Image or ReadDelete transport is never used. Neither is one built for another run, or one that answers
 anything else. Each refusal is `s8_campaign_seam_refused: transport|channel|retention|plan`.
@@ -83,6 +103,21 @@ anything else. Each refusal is `s8_campaign_seam_refused: transport|channel|rete
 **`ArmGet`** reads one of this run's two apps. `kind = 'revisions'` is the app's revisions list, which S2's
 `Get-VLiteS8CampaignRevision` reads. `kind = 'app'` is the app itself, for S8-02's app projections (its table's row
 3). S2's slice 1 doesn't call it yet; it is within the coordinator's invariant 3 ("the run's own app IDs").
+
+**`ArmGet`'s executions kind** (the coordinator's ruling, fourth delivery) reads one request job's executions list.
+Row 14 (campaign-driver) judges its names, so the bytes it judges are kept.
+- **The request** is exactly `@{ kind = 'executions'; job }`. A request that names a `job` field is this kind's; one
+  that names a `role` is the app's. Any other kind refuses `kind`, and other fields refuse `request`.
+- **The job** is the name of one of the plan's request jobs (construction step 6): 14 for a full plan, d9's 2, then
+  three each of xfer, work, stage and suffix, in plan order. They come from the plan's resources, never a name
+  pattern. Any other job refuses `job`, before anything is sent or retained: the driver job, a driver step's job,
+  another run's, a fourth work job, w0, capitals, a padded name, the job's ID, empty, none, an array or a number.
+- **The GET** is `Get-VLiteS8ArmJobPath(<that entry's ID>, 'executions')`, through the transport's `ReadRaw`. That
+  is S2's `Get-VLiteS8CampaignCommands` entry for row 14, byte for byte.
+- **The answer** is retained and classified as the revisions list is: the intent before the transport is called, then
+  the response's exact bytes, F1's allowlist and load check, and every refusal kind. Any status is an answer, a 404
+  too. Unlike the revisions list, a list that names a further page comes back as it came, with its status and bytes:
+  no other page is read, and S2 reads it as unreadable (row 14 INCOMPLETE).
 
 **Observed revisions.** The seams keep, per role, the revisions that role's latest revisions list named:
 - names from a 200 that parses to one JSON object with `value`;
@@ -216,6 +251,9 @@ row), no body:
   - `<app id>/revisions/<revision>/replicas?api-version=2024-03-01`;
   - `<app id>?api-version=2024-03-01`. This is the third form, `kind = 'app'`, which the earlier reply didn't
     list; it needs listing.
+- **Executions**, GET, for each of the plan's request jobs: `Get-VLiteS8ArmJobPath(<job id>, 'executions')`, which
+  S2's `Get-VLiteS8CampaignCommands` already lists for row 14 (`campaign-driver`, purpose `executions`). Section 17
+  checks that the seam sends exactly those 14, in plan order.
 - **Faults**, POST: exactly `Get-VLiteS8FaultActions`' paths for every platform fault on w0 and gw, with
   `$script:VLiteS8RevisionPlaceholder`. The seam admits gw's too, because decision 21 does; S2's S8-01 drives w0.
 - **Console**, GET: `Get-VLiteS8CampaignConsoleQueryUrls $Plan`, nine URLs for a full plan. w0's three have only
@@ -234,7 +272,7 @@ Every exchange's bytes are retained create-only through the C4 retention (`New-V
   - then the response's exact bytes (`application/json`).
 
   A retention that refuses stops the seam before the request goes out (`s8_campaign_seam_refused: retention`), for
-  every seam: both `ArmGet` kinds, `ReadReplicas`, `Fault` and both `ReadConsole` forms. A lost answer keeps the
+  every seam: all three `ArmGet` kinds, `ReadReplicas`, `Fault` and both `ReadConsole` forms. A lost answer keeps the
   intent's ref alone.
 - **A console read:** the query text (`text/plain`) before the first GET, then the deciding 200's exact bytes.
 
@@ -244,8 +282,9 @@ Identical bytes reuse their first reference, as C4 does.
 - **No-answer failures.** A genuine no-answer failure (F1's allowlist, below), or an answer without an int status and
   `byte[]` bytes, returns the intent's evidence and no `status`. `Fault` returns no `StatusCode` either. Nothing
   fabricates a code. Any other failure below the seam refuses (`arm sender`).
-- **Further pages.** A list whose JSON names a non-null `nextLink` also returns no `status` (both refs kept). The seams
-  read one page, and S2 reads a missing status as unreadable.
+- **Further pages.** A revisions or replicas list whose JSON names a non-null `nextLink` also returns no `status`
+  (both refs kept). The seams read one page, and S2 reads a missing status as unreadable. An executions list comes back
+  as it came, with its status: S2's row-14 reader judges its `nextLink` as unreadable itself.
 - **How S2 reads it** (`d511bed0`, X1). A missing `status` is an unreadable read. A missing `StatusCode` is an unknown
   fault outcome, which stops the campaign. A seam's throw is never caught: it stops the campaign with the seam's
   message.
@@ -255,11 +294,15 @@ Identical bytes reuse their first reference, as C4 does.
 Every refusal is a fixed `s8_campaign_seam_refused: <name>` and echoes no input:
 - `transport`, `channel`, `retention`, `plan` (construction);
 - `request` (fields: exactly the seam's, by ordinal name, in an `IDictionary`, by its own keys);
-- `role`, `kind`, `revision`, `fault`;
+- `role`, `kind`, `job`, `revision`, `fault`;
 - `arm sender` (F1: a failure below an ARM seam that is not a lost answer);
 - `console app`, `console job`, `console execution`, `console query`, `console not-before`, `console clock`,
   `console sender`, `console response`, `console status`, `console unanswered`;
 - `clock`, `sleep`.
+
+The one stop after a sent request is `Fault`'s, when its POST was answered but the answer can't be retained:
+`s8_campaign_seam_stopped: the POST was sent and answered <status>, but its response was not retained` (S1). It names
+only the transport's int status, so the restart is known to have been accepted or not.
 
 The transport's are listed above.
 
@@ -274,15 +317,19 @@ no POST sent, and S2 carried on. Now `Test-VLiteS8CampaignSeamNoAnswer` decides,
 `Complete-VLiteS8CampaignSeamExchange` for `ArmGet` and `ReadReplicas`, and `Fault`'s own call) and both `ReadConsole`
 forms:
 
+The table is the model as of the fourth delivery: S1, S3 and F1's tightening (the reviews of `88cefd4e` and `3d2231a7`)
+moved an oversized answer to no answer and a load failure to refusal, and made every text match ordinal.
+
 | Failure below the seam | Class | ARM seam | ReadConsole |
 |---|---|---|---|
-| a body past its deadline (`Test-VLiteS8ArmNoResponse`: exactly `response body not read before its deadline`) | no answer | no status (no `StatusCode`), the intent's ref | tried again |
-| exactly `malformed ARM response` (`Invoke-VLiteS8Arm`, after its send) or `ARM response is not valid UTF-8` (the raw readers and the live sender's decode) | no answer | the same | tried again |
-| `HttpRequestException`, `IOException` or `OperationCanceledException`, or a type derived from one (`TaskCanceledException` for a timeout, `EndOfStreamException`), thrown as itself or as a .NET call's inner error (`MethodInvocationException` only) | no answer | the same | tried again |
-| anything else: the go (`s8_go_refused: ...`), a sender's gate (`s8_arm_refused: ...`, `s8_log_refused: ...`), `Invoke-VLiteS8Arm`'s POST gate (`unsupported ARM method: ...`), the token (`no ARM token ...`), an oversized answer, any other error or .NET error, an `AggregateException` (never unwrapped), a message that names a no-answer type, either text above in another case | refusal | `s8_campaign_seam_refused: arm sender`; nothing sent, the intent alone kept | `console sender` at once, not tried again |
+| a body past its deadline: exactly `response body not read before its deadline`, compared ordinally by the seams (S3) | no answer | no status (no `StatusCode`), the intent's ref | tried again |
+| sent and answered, but the answer is unusable: exactly `malformed ARM response` (`Invoke-VLiteS8Arm`, after its send), `ARM response is not valid UTF-8` (the raw readers and the live sender's decode), `oversized ARM response` or `s8_log_refused: oversized` (the live ARM and log senders' body reads, past their caps; S1) | no answer | the same | tried again |
+| `HttpRequestException`, `IOException` or `OperationCanceledException`, or a type derived from one (`TaskCanceledException` for a timeout, `EndOfStreamException`), thrown as itself or as a .NET call's inner error (`MethodInvocationException` only), but not a load failure | no answer | the same | tried again |
+| anything else: the go (`s8_go_refused: ...`), a sender's gate (`s8_arm_refused: ...`, `s8_log_refused: ...`), `Invoke-VLiteS8Arm`'s POST gate (`unsupported ARM method: ...`), the token (`no ARM token ...`), a file or an assembly that didn't load (`FileNotFoundException`, `FileLoadException` or a derived type, whatever its text), any other error or .NET error, an `AggregateException` (never unwrapped), a message that names a no-answer type, any text above in another case or with an ignorable character appended | refusal | `s8_campaign_seam_refused: arm sender`; the intent alone kept | `console sender` at once, not tried again |
+| `Fault` only: its POST was sent and answered, but the answer's bytes can't be retained (S1) | stop | `s8_campaign_seam_stopped: the POST was sent and answered <status>, but its response was not retained` | (reads refuse `retention`) |
 
-Types are matched by full name along the base-type chain, and texts ordinally. A `Fault` that a layer refuses keeps
-only its intent, which never says the POST was sent.
+Types are matched by full name along the base-type chain (a load failure by `-is`, so a derived type too), and texts
+ordinally. A `Fault` that a layer refuses keeps only its intent, which never says the POST was sent.
 
 **F2.** A console row that is a JSON object, not an array, refuses `console response` in both forms. At `429b05ff`,
 deleting the `-isnot [array]` guard survived the suite: a six-member object parses to a dictionary whose Count is 6,
@@ -316,9 +363,10 @@ form choice reads them too (`Test-VLiteS8CampaignSeamField`).
 9. **ReadConsole joins F1's allowlist.** At `429b05ff` it refused only a message starting `s8_` and tried any other
    failure again. Now any failure that isn't a lost answer refuses `console sender` at once, as the ruling requires of
    the ARM seams. A generic error is no longer retried.
-10. **A malformed or undecodable answer is no answer.** Each is thrown only after its request was sent, so the request
-    may have taken effect: `Fault` gives no `StatusCode` (S2: unknown outcome, the campaign stops) and a read gives no
-    status (unreadable). Neither may claim a refusal before sending.
+10. **A malformed, undecodable or oversized answer is no answer.** Each is thrown only after its request was sent, so
+    the request may have taken effect: `Fault` gives no `StatusCode` (S2: unknown outcome, the campaign stops) and a
+    read gives no status (unreadable). Neither may claim a refusal before sending. An oversized answer joined in the
+    fourth delivery (S1); at `3d2231a7` it refused.
 11. **Only `MethodInvocationException` is unwrapped.** It is how PowerShell wraps a .NET call's own error. An
     `AggregateException` is not unwrapped: it can carry several errors, and a refusal among them must not read as a lost
     answer.
@@ -330,6 +378,22 @@ form choice reads them too (`Test-VLiteS8CampaignSeamField`).
 14. **The step-refusal URL is cross-checked** against `Get-VLiteS8LogUrl` of the exact query, after the execution is
     filled in. A drift in S2's query text that its plan form can't carry refuses `console query` rather than sending a
     URL the plan didn't list.
+15. **A load failure is decided first, by type, whatever its text** (F1's tightening). A `FileNotFoundException` that
+    carries a malformed answer's text, or a `FileLoadException` that carries the deadline's, still refuses (L05, L06).
+16. **S8-01's console references are selected by content, not counted.** Other evidence in S2's row (commit B's ARM
+    exchanges, commit C's stop paths) can't break the case, and a dropped or reordered console reference still does.
+17. **`-Mutants` takes `-Sections`**, so a later section can be shown to kill a mutant alone (K01, K02). The full
+    table still runs every section.
+18. **`Fault`'s stop names only the transport's int status.** It is ARM's answer, not the caller's input, so F1's
+    "echo no input" holds. Reads keep `retention`: a GET has no effect to misstate.
+19. **The deadline's ordinal comparison lives in the seams**, not in the transport's `Test-VLiteS8ArmNoResponse`, which
+    the transport's own polls use. Those are outside this slice (R7).
+20. **A request job's step must be one of the request steps (`$script:VLiteS8RequestSteps`), or the plan refuses.** S2's
+    row 14 asks for every resource with a non-null `requestStep`. A step outside that table is no plan that phase 2
+    builds, so the seams refuse to be built rather than skip a job that S2 would then ask for. For a phase-2 plan the
+    two sets are the same 14 jobs.
+21. **The executions kind is keyed by the job's name**, as S2 proposed and as option A's job is. The seam maps the name
+    to that entry's ID through the plan, so a caller never names a path or an ID.
 
 ## The D3 fix, third delivery (2026-12-06)
 
@@ -407,8 +471,261 @@ The module mutants stay inert when loaded: no edit reads a variable, and D02 kee
 still die only by D3 once the CI child's composition makes QDW load both campaign modules. The test-file mutants are
 written with `{D}` for a dollar sign, so that no anchor matches its own table entry.
 
-**The full QDW**, with the committed guard, runs on both shells after the push. Its counts follow in the next
-fast-forward.
+**The full QDW**, with the committed guard, ran on both shells after the push:
+[its counts](#the-full-qdw) are in the fourth delivery.
+
+## The fourth delivery (2026-12-06)
+
+A fast-forward on `88cefd4e`: `318ea85b`, `808263e4` (the merge of S2's `bdd5bdae`), `733ddab6` (S1-S4), `57471974`
+(the merge of HA `45bec5b3`), then `ArmGet`'s executions kind and this note. Pwsh 7.6.10 and Windows PowerShell
+5.1.26100.9711.
+
+### F1's tightening (the coordinator's approval)
+
+A file or an assembly that didn't load (`FileNotFoundException`, `FileLoadException` or a type derived from one, thrown
+as itself or as a .NET call's inner error) refuses as the seam's fixed refusal (`arm sender`, `console sender`),
+whatever its text. Both derive from `IOException`, but neither can be a lost answer: a load fails before anything is
+sent. `Test-VLiteS8CampaignSeamLoadFailure` unwraps a `MethodInvocationException` and tests `-is`, so a derived type is
+caught too. It runs first in the classifier, so no deadline or malformed text makes a load failure no answer.
+
+The live case is a .NET call that loads an absent assembly. `[Reflection.Assembly]::Load` surfaces
+`FileNotFoundException` inside a `MethodInvocationException`; the classifier unwrapped it to an `IOException`, so it
+read as no answer. `Add-Type -AssemblyName` of an absent assembly already refused on both shells (5.1 throws
+`System.Exception`, pwsh `ItemNotFoundException`). It is pinned as a refusal kind.
+
+The classifier, before (`88cefd4e`'s module) and after, identical on both shells:
+
+| Failure | Before | After |
+|---|---|---|
+| `FileNotFoundException`; `FileLoadException`; `Assembly.Load` of an absent assembly (a .NET call); a type derived from each; `FileNotFoundException` with a malformed answer's text; `FileLoadException` with the deadline's text | no answer | refuses |
+| `Add-Type -AssemblyName` of an absent assembly | refuses | refuses |
+| controls: `IOException`, `EndOfStreamException` | no answer | no answer |
+
+**Cases:** the eight kinds above join the refusal kinds, each run against the four ARM seams and both `ReadConsole`
+forms. **Red, both shells:** the new suite's review section on `88cefd4e`'s module fails `ArmGet's revisions read
+when a file that is not found (got '', wanted 's8_campaign_seam_refused: arm sender')`, and the same for
+`ReadConsole`'s w0 form with `console sender`. **Mutants** L01-L07 ([below](#the-mutant-table-at-the-final-code)).
+
+### S8-01's console references (the CI child's `:888` gap; the coordinator's ruling)
+
+`s8-campaign-seams.test.ps1:888` pinned the S8-01 row's total evidence, 4. S2's commit B adds the ARM exchanges'
+references to the row, so the total is 24, and commit C adds more on its stop paths. The case now selects the console
+reads' references by content: each read's `text/plain` query, then its deciding answer's bytes (empty, then the refusal
+line), in order, from the row's evidence. Together with the two URLs and the 10,10,10 sleeps, that keeps the exact
+console expectation without pinning the row's total.
+
+- **Red, both shells.** `88cefd4e`'s suite on `88cefd4e` plus `bdd5bdae` (a scratch merge) fails `revision-restart
+  keeps both console reads' queries and responses, 30 seconds apart (got '24 2 10,10,10', wanted '4 2 10,10,10')`.
+- **Green, both shells.** 872 at `318ea85b`, with and without `bdd5bdae`.
+- **Mutants.** K01 drops a read's query reference and K02 its response reference. Both are killed on both shells by the
+  full suite, whose first failure is `Test-SeamsConsole`'s "its query, then its response's exact bytes". `-Mutants`
+  now takes `-Sections`, and `-Mutants -MutantIds K01,K02 -Sections Test-SeamsCampaign` shows the campaign case kills
+  each alone: `revision-restart keeps both console reads' queries and responses, 30 seconds apart (got ...)`.
+
+### S2's commit B (`808263e4`)
+
+`bdd5bdae` (commit B `6559039a`, with HA `7acc113c` merged) merges cleanly and touches only S2's files:
+`s8-campaign.ps1`, its suite and `dd009-s8-campaign.md`. In a fresh worktree of `808263e4`, on both shells:
+
+| Suite | pwsh | 5.1 |
+|---|---|---|
+| `s8-campaign-seams.test.ps1` | 872 | 872 |
+| `s8-arm-transport.test.ps1` | 1016 | 1016 |
+| `s8-campaign.test.ps1` (commit B) | 1130 | 1130 |
+| `s8-producer-policy.test.ps1` | 271 | 271 |
+| `s8-ordinal.test.ps1` | 210; 23 modules, `violations=0` | 210; the same |
+| `qualify-disposable-writer.test.ps1 -D3Only` | 40 | 40 |
+
+D3's 40 show commit B keeps S2's schema string once. The full mutant table at `808263e4`, 195 entries, ran in 4 shards
+per shell: 193 killed and both controls (S00, T00) survived on each shell, with an identical deciding check per mutant
+(10 minutes).
+
+### The review of `3d2231a7` (S1-S4; the coordinator's rulings)
+
+The independent review found every ruling implemented, and W1a byte-exact (`4c6df3b4`). It asked for these four:
+
+- **S1: an unusable answer to a sent request is no answer, never a refusal.**
+  - `oversized ARM response` and `s8_log_refused: oversized` join the texts of answers that came but can't be used.
+    Both are thrown only after `SendAsync` returned headers, so the request reached Azure.
+  - The suite injects them as no-answer kinds, after the request is recorded (`World.Throw`), and asserts it was
+    recorded. A case variant (`Oversized ARM response`) and the oversized ARM text with a soft hyphen are refusal kinds.
+    The second keeps R06 (any message starting with the oversized text is no answer) killed.
+  - A `Fault` whose POST was sent and answered, but whose response the retention then refuses, stops with
+    `s8_campaign_seam_stopped: the POST was sent and answered 202, but its response was not retained`, never a bare
+    refusal. The case's fake ARM makes the retention refuse from the POST's answer on. It asserts one POST was sent and
+    only its intent was kept.
+  - The reviewer's X4 (both oversized texts made no answer) is now the model. N13 and N14, which each drop one of them,
+    pin it.
+- **S2: R5 reworded** ([below](#residuals)). The classification is unchanged.
+- **S3: the deadline's text is compared ordinally in the seams' classifier.** `Test-VLiteS8ArmNoResponse` used `-ceq`.
+  The new refusal kinds append U+00AD, U+FEFF, U+0000 or U+200B to the deadline's text, and U+00AD to the malformed and
+  both oversized texts. N15 (`-ceq`) and N16 (`OrdinalIgnoreCase`) pin the deadline's comparison, and N17 (`-ceq`) the
+  texts' comparison. The transport's own polls keep their check (R7).
+- **S4: the step-refusal window's edges at a clock between seconds.** Each edge now runs at 10:00:30 and at 10:00:30.5:
+  the clock itself and the window's start are read, and a tick past the clock or before the window's start refuses. The
+  reviewer's X6 and X7 are B01 (the upper bound rounded up to the clock's second) and B02 (the lower bound measured from
+  the clock rounded down).
+
+The classifier, before (`808263e4`'s module) and after, on each shell:
+
+| Message | Before, pwsh | Before, 5.1 | After, both |
+|---|---|---|---|
+| `oversized ARM response`; `s8_log_refused: oversized` | refuses | refuses | no answer |
+| the deadline's text + U+00AD, + U+FEFF or + U+0000 | no answer | no answer | refuses |
+| the deadline's text + U+200B | no answer | refuses | refuses |
+| controls: the deadline's text; `malformed ARM response` + U+00AD; `Oversized ARM response` | no answer; refuses; refuses | the same | the same |
+
+**Red first, both shells, identical:**
+- **S1 and S3.** The new suite's sections 15-16 on `808263e4`'s module fail 4 of 10 review cases:
+  - `ArmGet's revisions read when the deadline's text with a soft hyphen (got '', wanted '...: arm sender')`;
+  - the lost-answer case throws `s8_campaign_seam_refused: arm sender` at the first oversized kind;
+  - S1's case, `got 's8_campaign_seam_refused: retention'`;
+  - `a w0 read when the deadline's text with a soft hyphen (got '', wanted '...: console sender')`.
+
+  `Test-SeamsStepRefusal` passes: the window was right, but unpinned.
+- **S4.** `808263e4`'s own suite with B01 and B02 added to its table: `s8-campaign-seams mutants wrong: B01 survived;
+  B02 survived`.
+
+**Green.** `s8-campaign-seams.test.ps1` 976 on both shells (872, plus 7 net new refusal kinds and 2 no-answer kinds
+across the seams, S1's case, and S4's five edges). `s8-arm-transport.test.ps1` 1016 on both shells (unchanged
+transport).
+
+### HA `45bec5b3` (`57471974`)
+
+The coordinator's instruction: merge HA `45bec5b3` (batch 72b: S7a's body allowlist and the W1b membership test) first,
+so that the CI child's assembly stays clean. It touches QDW, its suite, W1a, docs and a Rust test; none of the seams'
+files. Only W1a conflicted, because both lines had regenerated it (this line `4c6df3b4`, HA `0ba340b8`). It is
+regenerated on the merged sources with `s8-producer-policy.test.ps1 -WritePolicy`: blob `47dab393`, 271 checks
+without the switch on both shells. The seams module and `s8-campaign.ps1` are not in its closure; the transport is.
+
+### `ArmGet`'s executions kind (the coordinator's ruling)
+
+Row 14 (campaign-driver) judges each request job's executions list, so the seam reads it and keeps the bytes it judges.
+S2 drops its `ListExecutions` seam in its commit D. S2 proposed this exact shape, and it is what is built
+([above](#the-seams)): `ArmGet @{ kind = 'executions'; job = <name> }` → `{ status; bytes; evidence }`.
+
+- **The module.**
+  - `Get-VLiteS8CampaignRequestJobs` derives the plan's request jobs at construction, from its resources, after option
+    A's reads: name → `Get-VLiteS8ArmJobPath(id, 'executions')`.
+  - `ArmGet` dispatches on the `job` field. Its three kinds share one `kind` refusal, so S30 keeps its one anchor.
+  - `Invoke-VLiteS8CampaignListExecutions` retains the intent, then sends one `ReadRaw` through the shared exchange,
+    without `-List`.
+- **The suite.**
+  - Section 15 runs the executions read as a fifth ARM call: every refusal and no-answer kind, the real transport's
+    malformed and undecodable answers, F2's write-ahead and F3's `Count` and `Keys` fields.
+  - A new section 17 (`Test-SeamsExecutions`, 6 cases):
+    - the read itself;
+    - all 14 jobs against S2's listing, each answered 404;
+    - a further page returned as it came;
+    - 23 refused requests;
+    - a lost answer;
+    - the plan's own jobs: a plan without suffix-2, a further work job read by the plan rather than a name pattern,
+      and 10 malformed plans that refuse `plan`.
+
+**Red first, both shells, identical.** The new suite on `733ddab6`'s module (S1-S4, no executions kind), all 11
+sections named:
+- Sections 1-14 and 16 pass. In all, 2 sections failed and 983 checks passed.
+- **Section 15** fails 4 of 10 cases. Each executions call refuses `request`, since that module's `ArmGet` takes only
+  `kind` and `role`:
+  - `ArmGet's executions read when the go (got 's8_campaign_seam_refused: request', wanted '...: arm sender')`;
+  - the lost-answer case and the real transport's answers, at `s8_campaign_seam_refused: request`;
+  - `ArmGet's executions read whose retention refuses (got '...: request', wanted '...: retention')`.
+- **Section 17** fails 6 of 6. For example, `an executions read with the driver job (got '...: request', wanted
+  '...: job')` and `a plan without suffix-2: its read refuses (got '...: request', wanted '...: job')`.
+
+**Already passing at red, so not failing-first:**
+- the six `request` refusals in section 17's refused-requests case: a role as well, no kind field, a field's case, the
+  job field's case, a path, and a collection that is not a dictionary;
+- `a role, not a job`, which refused `kind` already;
+- section 15's F3 executions form, which refused `request` already.
+
+A probe of each request against `733ddab6`'s module printed these verdicts, the same on both shells.
+
+**Green, both shells, at the merged tree:**
+
+| Suite | pwsh | 5.1 |
+|---|---|---|
+| `s8-campaign-seams.test.ps1` | 1110 | 1110 |
+| `s8-ordinal.test.ps1` | 210; `s8-campaign-seams.ps1: violations=0` | 210; the same |
+| `s8-arm-transport.test.ps1` | 1016 | 1016 |
+| `s8-campaign.test.ps1` (S2's commit B, with HA `45bec5b3`) | 1130 | 1130 |
+| `s8-producer-policy.test.ps1` (W1a `47dab393`) | 271 | 271 |
+
+The seams suite grows from 976 by 134:
+- section 15, 71: 27 refusal kinds × 2, 11 no-answer kinds, 2 real-transport answers, F2 and F3, 2 each;
+- section 17, 63.
+
+### The mutant table at the final code
+
+`s8-campaign-seams.test.ps1 -Mutants`: 218 mutants and the 2 comment-only controls (S00, T00), in 4 round-robin shards
+per shell. pwsh took 11 minutes. On 5.1, shards 1-3 took 13 minutes; shard 0 was killed at 43 of 55 by the app
+restart at 08:53 on 2026-12-07, and was run again whole, in 10 minutes. **Final: 218 killed and both controls
+survived, on pwsh and on 5.1, each mutant by the same deciding check on both shells.**
+
+The table, from `808263e4`'s 195 entries, for S1-S4 (`733ddab6`, 203 entries):
+- **Added (9):** N13-N17, Z01, Z02, B01 and B02.
+- **Re-anchored, the same mutation:**
+  - N04 and N05, on the unusable texts' list;
+  - N06, N09, and R01-R10 and R12, on the deadline's ordinal line;
+  - L06, on the list's new name.
+- **Retired (1): R11.**
+  - It made the transport's `Test-VLiteS8ArmNoResponse` case-insensitive.
+  - The seams no longer call it (S3), so it can't change their verdicts. In the 204-entry run it was the only survivor,
+    on both shells (201 killed; both controls survived).
+  - N16 now pins the same property in the seams' own comparison. The transport's check is R7.
+- **At `733ddab6`:** 201 killed and both controls survived, on each shell, by identical deciding checks (11 minutes).
+
+Then the executions kind added X01-X17 (220 entries). Its first full run killed all 218 on both shells. But X15 died
+through a .NET null-argument error, whose text differs between .NET (`Value cannot be null. (Parameter 'bytes')`)
+and .NET Framework (`Array cannot be null.`). The paged case now asserts the answer's keys first, so X15's deciding
+check is the suite's own on both shells, and the whole table ran again on the final suite.
+
+| Mutants | What | Killed by, on both shells |
+|---|---|---|
+| L01, L02 | `FileNotFoundException`; `FileLoadException`, dropped from the load check | `ArmGet's revisions read when a file that is not found`; `... an assembly that does not load` |
+| L03 | the exact types only (`GetType() -eq`) | `... a type derived from FileNotFoundException` |
+| L04 | no unwrap of a `MethodInvocationException` | `... an absent assembly loaded by a .NET call` |
+| L05, L06 | a load failure with the deadline's text; with an unusable text, made no answer | `... an assembly that does not load, with the deadline's text`; `... a file that is not found, with a malformed answer's text` |
+| L07 | the load check deleted | `... a file that is not found` |
+| K01, K02 | `ReadConsole` drops its query ref; its response ref | `Test-SeamsConsole`'s `its query, then its response's exact bytes` ([above](#s8-01s-console-references-the-ci-childs-888-gap-the-coordinators-ruling)) |
+| N13, N14 | `oversized ARM response`; `s8_log_refused: oversized`, dropped from the unusable texts | F1's lost-answer case: that kind refuses `arm sender` |
+| N15, N16 | the deadline compared with `-ceq`; with `OrdinalIgnoreCase` | `... the deadline's text with a soft hyphen`; `... the deadline's text in another case` |
+| N17 | the unusable texts compared with `-ceq` | `... a malformed answer's text with a soft hyphen` |
+| R06 | any message starting with the oversized text is no answer | `... an oversized ARM answer's text with a soft hyphen` |
+| Z01 | the sent fault's stop made the bare `retention` refusal | S1's `the stop names the sent POST and its status (got 's8_campaign_seam_refused: retention', ...)` |
+| Z02 | the stop without its status | the same check (`got '...: the POST was sent and answered, but ...'`) |
+| B01 | the upper bound rounded up to the clock's next second | `a tick past the clock refuses before anything is sent or retained, at 10:00:30.5000000` |
+| B02 | the lower bound measured from the clock rounded down to its second | `a tick before the window refuses ..., at 10:00:30.5000000` |
+| X01 | a step that is no request step's admitted | `a plan with a step that is no request step's (got '', wanted '...: plan')` |
+| X02 | the step compared with `-eq` | `a plan with a step in capitals` |
+| X03 | a name that is not text admitted | `a plan with a job named as an array` |
+| X04 | the exact-ID check deleted | `a plan with a job whose ID is another job's` |
+| X05 | the duplicate check deleted | `a plan with a work job named twice` |
+| X06, X07 | the path built without `Get-VLiteS8ArmJobPath`; a job with no path admitted | `a plan with a job outside the job grammar` |
+| X08 | every resource taken as a request job | the first construction refuses `plan` |
+| X09 | the job map compared with `OrdinalIgnoreCase` | `an executions read with the job in capitals (got '', wanted '...: job')` |
+| X10, X11 | the kind unchecked for a job; compared with `OrdinalIgnoreCase` | `... with the revisions kind`; `... with Executions` (`got '', wanted '...: kind'`) |
+| X12 | the job taken as `[string]` | `... with a job array` |
+| X13 | an unknown job not refused | `... with the driver job (got '...: arm sender', wanted '...: job')` |
+| X14 | the executions read's write-ahead made tolerant | F2's `ArmGet's executions read sent nothing (got '1', wanted '0')` |
+| X15 | `-List`: a further page made no status | `a paged list keeps its status and bytes (got 'evidence', wanted 'bytes,evidence,status')` |
+| X16 | no request jobs at construction | F1's `ArmGet's executions read when the go (got '...: job', wanted '...: arm sender')` |
+| X17 | the job's start path, not its executions list | F1's `... when the go: nothing sent, its intent alone kept`: another intent was kept |
+
+W04 (the POST's write-ahead made tolerant) is unchanged; its deciding check now names the stop: `a fault whose retention
+refuses (got 's8_campaign_seam_stopped: the POST was sent and answered 404, ...', wanted '...: retention')`.
+
+### The full QDW
+
+- **At `88cefd4e`, pwsh: 4037 checks passed** (2664 s, under load), with the committed D3 guard.
+- **At `88cefd4e`, 5.1: no count.**
+  - The first run took 56943 s, because the machine was suspended overnight. It stopped at C3's overlay case with
+    `s8-inputs createdAt stale/future (one hour age, five minute skew)`. The case's manifest is refreshed at `:5901`
+    (`Update-HwCreatedAt`), but by then more than an hour of wall-clock time had passed, so phase 2 refused the
+    manifest before reaching the overlay check. The suspension caused it, not the code.
+  - The rerun was killed by the app restart at 08:53 on 2026-12-07.
+- **At this delivery's tip, both shells.** HA `45bec5b3` changed QDW and its suite, which merged with the D3 guard
+  without conflict. The full QDW runs at the tip on both shells, and its counts follow in a doc-only commit.
 
 ## Executed offline evidence, second delivery (3d2231a7, 2026-12-06)
 
@@ -759,32 +1076,44 @@ Whoever merges regenerates it again; it is never edited by hand.
   Since `d511bed0` (X1), S2 stops the whole campaign on an unknown outcome, so no later repetition acts on the app.
 - **R2, partial console retention.** ReadConsole retains the query and the deciding response only, not the transient
   answers before it.
-- **R3, broad ReadRaw admission.** `ReadRaw` admits the revisions list of any container app in the group (its existing
-  admission). The seams build only w0's and gw's paths, and the command scope narrows the live set.
+- **R3, broad ReadRaw admission.** `ReadRaw` admits the revisions list of any container app in the group, and the
+  executions list of any job in it (its existing admission). The seams build only w0's and gw's revisions paths and
+  the plan's request jobs' executions paths, and the command scope narrows the live set.
 - **R4, ordering pins.** Closed in the second delivery (`3d2231a7`): every seam's write-ahead has a refusing-retention case and a mutant
   that makes it tolerant (W01-W05).
-- **R5, an allowlisted type thrown before sending (F1).** A layer below a seam that threw `HttpRequestException`,
-  `IOException` or `OperationCanceledException` before sending would read as no answer. The CI child confirmed
-  (2026-12-06) that none does in practice: the go, the gates, the live switch and the token throw plain
-  RuntimeExceptions, and git and az run as processes. They named two exact caveats:
-  - **Windows PowerShell 5.1's assembly load.** Each sender request first runs `Add-Type -AssemblyName System.Net.Http`.
-    If that GAC assembly ever failed to load, its `FileNotFoundException` or `FileLoadException` derives from
-    `IOException`, so an unsent request would read as no answer. It has never been seen.
-  - **Inside `SendAsync`.** An `HttpRequestException` for a connection that never opened (DNS, refused, TLS), and the
-    client timeout's `TaskCanceledException`, can both come before ARM sees anything. That is inherent to HTTP, and it
-    is the conservative reading for the never-replayed revision POST.
+- **R5, an allowlisted type thrown before sending (F1; reworded for S2, the review of `3d2231a7`).** Only the go, the
+  gates and the tokens are guaranteed to throw strings, which refuse. HttpClient's own failures before anything left
+  the client are inside the allowlist and read as no answer:
+  - a refused connection (`MethodInvocationException` over `HttpRequestException`);
+  - a cut TLS handshake (`HttpRequestException` on pwsh, `TaskCanceledException` on 5.1);
+  - a connect timeout or an unanswered handshake (`TaskCanceledException`);
+  - DNS and a proxy tunnel's failures.
 
-  In each case a read gives no status and a fault no `StatusCode`, so S2 stops the campaign, and the next request
-  rechecks each layer. Excluding `FileNotFoundException` and `FileLoadException` from the `IOException` family would
-  close the first caveat. That is offered to the coordinator, not done.
+  The reviewer reproduced each on loopback, on both shells.
+  - **The consequence.** A `Fault` whose POST never left reports no `StatusCode`, which S2 reads as an unknown outcome
+    and stops the campaign. A read gives no status: S2 marks that row unreadable (INCOMPLETE), and the campaign
+    continues. Only a `Fault` stops it.
+  - **Why it stays.** This errs on the safe side: an unknown outcome is never a claim that nothing happened. The
+    classification is unchanged.
+
+  The CI child's 5.1 caveat is closed. Windows PowerShell 5.1's `Add-Type -AssemblyName System.Net.Http` throws
+  `System.Exception` for an absent assembly (pwsh throws `ItemNotFoundException`), which refuses. A .NET call's own
+  load failure (`FileNotFoundException`, `FileLoadException`) refuses since F1's tightening.
 - **R6, the step-refusal window.** A step-refusal read's not-before may be up to the plan's whole active window (8 h)
   before the clock, not just since the step started. The seam has no step start to check; S2 derives the not-before
   from its own step.
+- **R7, the transport's own deadline check (S3).** `Test-VLiteS8ArmNoResponse` (`s8-arm-transport.ps1`) still compares
+  with `-ceq`, so the deadline's text with an ignorable character appended reads as its no-answer signal in its own
+  polls (U+200B on pwsh only). The seams no longer call it: they compare the text ordinally themselves. Nothing throws
+  such a text today, and the transport's polls are outside this slice.
 
 ## Not in it
 
 - **The CI child's batch-73 work:** the sender, QDW's wiring, `-Mode Run`, the Plan listing and the command scope
   (`Assert-VLiteS8CommandScope -Campaign`, deriving its admitted set from `Get-VLiteS8CampaignConsoleQueryUrls`).
-- **S2's next commit:** it changes only S8-01's `ArmGet` and `ReadReplicas` call sites, to keep their evidence; no seam
-  contract changes.
+- **S2's commit C:** a fast-forward on `bdd5bdae` (more evidence on S8-01's stop paths, B1 and B2). It merges on top of
+  this branch; the S8-01 case selects its console references by content, so the row's other evidence doesn't break it.
+- **S2's commit D:** row 14 reads each request job's executions list through `ArmGet`'s executions kind, and its
+  `ListExecutions` seam goes. Until it lands, S2's campaign still names `ListExecutions`, which these seams never
+  provided.
 - **Ruling 6 phase 2:** its R6 conversions, T2-3's pinned module list, and the pending modules.
