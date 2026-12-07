@@ -7,7 +7,8 @@ order, what to record, when to stop and what to keep. The coordinator ruled on i
 official commits will move lines.
 
 The rehearsal is the first live run of the S8 harness, before the campaign:
-- phase 1 (`-Mode Image`): the run ACR, the `az acr build` and the receipt;
+- phase 1 (`-Mode Image`): the run ACR, the image build (an `az acr run` of the BuildKit task since batch 72c) and the
+  receipt;
 - `-Mode Rehearsal`: phase 2 up to its planned stop (the checkpoint and C3's platform check, then the foundation packet
   if a producer-policy approval has landed), then the safety probes, the evidence export and cleanup;
 - `-Mode Postflight`, which must print `S8_POSTFLIGHT_CLEAN`.
@@ -55,7 +56,7 @@ below), and only the suites call `Invoke-VLiteS8ImagePhase`, `Invoke-VLiteS8Phas
 | C3 | The foundation (`s8-foundation.ps1`): the platform check and the foundation packet, with `s8-inputs` version 8, whose `image.phase1Inputs` carries phase 1's inputs into phase 2, the packet's source for `phase1_plan`. | In: `03e2e788`. Phase 2 reads version 8. C3 runs the platform check in a rehearsal too, after the checkpoint and before D4's stop; see the capacity pipeline's row. |
 | N2, N3 and the spelling fix (C3) | C4's collection and evaluation (`Invoke-VLiteS8C4Collect`, `Test-VLiteS8C4`), which ruling 10 has the rehearsal observe. N2: the originals are bound to the phase-1 baseline, so the original app isn't judged against the run's image. N3: the stage's census of jobs that must be present comes from the retained ledger, so deleted just-in-time jobs aren't required. The spelling fix: ARM's other spellings of a listed ID are respelled before the scans check it. | Met by C3 (`03e2e788`), with a C4 suite case for each (ruling 15): `ConvertTo-VLiteS8C4Spelling` (`s8-c4-evidence.ps1`); the originals' `Expected.originalTemplates` from `Get-VLiteS8FoundationOriginalTemplates`, through `New-VLiteS8FoundationExpected` (`s8-foundation.ps1`); and the stage's census from the retained ledger (`s8-c4-evidence.ps1`). |
 | N5 | The `control` step (section 5). | In: `5afd4622`. Its stop is `$script:VLiteS8ControlStop`. |
-| N1 | The `source` stage copies C4's vectors and the D9 addendum's request vectors (`dd009-s8-c4-vectors`, `dd009-d9-v1-values-vectors.txt`). Phase 1 builds the `api` target with no build argument (`Invoke-VLiteS8ImageBuild`), so the build stage's default tests run (`VLITE_IMAGE_TESTS=1`); without the copies they can't compile (the pool's gap audit `347bd129`, N1). | Met by batch 64 (`6c8ca85a`): `0adffc12`, with `03ac3d60` for the measurement image, merged into the CI line in `845d4a4d`. |
+| N1 | The `source` stage copies C4's vectors and the D9 addendum's request vectors (`dd009-s8-c4-vectors`, `dd009-d9-v1-values-vectors.txt`). Phase 1 builds the `api` target with no build argument (`Invoke-VLiteS8ImageBuild`), so the build stage's default tests run (`VLITE_IMAGE_TESTS=1`); without the copies they can't compile (the pool's gap audit `347bd129`, N1). Batch 72c: phase 1 now builds with decision 20(b)'s amended arguments (`VLITE_IMAGE_TESTS=0`, section 3), so its build stage runs no tests; the copies still serve the docker job's `test` stage. | Met by batch 64 (`6c8ca85a`): `0adffc12`, with `03ac3d60` for the measurement image, merged into the CI line in `845d4a4d`. |
 | The capacity pipeline | Phase 2 starts drv once as the capacity probe (`writer-image-probe`, on the writers' EmptyDir at `/data`), admits the capacity file through `s8-capacity.ps1`, and w0 carries `--writer-image-capacity-file` (readiness section 8, F2d rulings). Since C3 the planned stop needs it too: C3's platform check (`Get-VLiteS8FoundationPlatform`) reads the admitted file's platform in a rehearsal as well. | **Not wired at this base, and since C3 it blocks the planned stop.** `s8-capacity.ps1` is dot-sourced, but nothing in phase 2 calls it. The transport starts only a driver step's job, never drv. Nothing fills the result's `writerImageCapacity`; only the suite injects it, as C3's interim. So at this base a rehearsal's phase 2 stops right after the checkpoint with `$script:VLiteS8CapacityMissing`. That is an unplanned stop, before D4's planned one, so no safety probe runs. S2's `mahpate-ha-s2-capacity` (`6895ba6e`, over this base) ports the CI child's `600d8e6d` as `113451db`: phase 2's probe fills `writerImageCapacity`, which retires C3's interim. The rehearsal waits for it in the CI line. |
 | R2 | R1's safety probes (`s8-safety-probes.ps1`, on `mahpate-ha-ci-wip-rehearsal-r1` at `bbcd424c`), rebased onto B-HW and wired to the transport, `-Mode Rehearsal` and `-Mode Plan`, plus the ruled command-line work listed below this table. | Not at this base; the CI child's. R2a, `-Mode Rehearsal` (`s8-rehearsal.ps1`), is in progress. R2b, the safety probes' wiring, is pool plan `c24550c4`. Cleanup and phase 1's postflight are S3's `s8-cleanup.ps1` (section 8). |
 | The evidence exporter | It exports `s8-evidence` (its objects, and a manifest with its SHA-256) to the evidence directory. Cleanup requires that export (`evidenceExported`, `evidenceManifestSha256`) and then deletes the container and the account. It is a new file with its own suite, and R2 calls it before cleanup (ruling 4). | `Export-VLiteS8Evidence` (`d59fedab`), not at this base; the CI child is integrating it. |
@@ -239,10 +240,15 @@ retains.
    - it validates and plans, then takes one inventory and writes the baseline;
    - it creates the ACR (`Invoke-VLiteS8Create`): an exact-absence GET, then `Planned` and `Dispatched` in the ledger,
      a PUT with `If-None-Match: *`, the readback, and `Confirmed`;
-   - it builds (`Invoke-VLiteS8ImageBuild`): `az acr build` of a detached worktree of `candidateSha`, as
-     `vlite-s8:<candidateSha>`, `Dockerfile` target `api`, `linux/amd64`, with `--no-logs`. It must report `Succeeded`;
-   - it reads the digest (`az acr repository show`) and the binary's hash (`az acr run`, then `az acr task logs`, which
-     must hold exactly one `VLITE_S8_BINARY_SHA256=` line);
+   - it builds (`Invoke-VLiteS8ImageBuild`): an `az acr run` of the candidate's BuildKit task
+     `deploy/azure-container-apps/ha/s8-image-build.yaml` over a detached worktree of `candidateSha`, with
+     `--set tag=<candidateSha>` and `--no-logs`. The task builds `vlite-s8:<candidateSha>` from `Dockerfile`, target
+     `api`, `linux/amd64`, with `DOCKER_BUILDKIT=1` and decision 20(b)'s two build arguments (`VLITE_IMAGE_TESTS=0`,
+     then `VLITE_IMAGE_BINS=shipped`), then pushes it. The build refuses unless the worktree's task is the one
+     `Get-VLiteS8ImageBuildTask` generates, byte for byte. The run must report `Succeeded` and exactly the pushed image
+     (batch 72c, below);
+   - it reads the digest (`az acr repository show`) and the binary's hash (`az acr run`, then `az acr task logs`, read
+     again until the run's log is complete, which must hold exactly one `VLITE_S8_BINARY_SHA256=` line);
    - it writes the receipt (`vlite.s8-image-receipt/3`), canonical and create-new.
 
    It retains phase 1's ledger, the baseline and the receipt. It leaves the ACR, holding one image, in Azure; phase 2's
@@ -251,7 +257,8 @@ retains.
 5. **Capture the help, then finish `s8-inputs`.**
    - Capture `configurations.localImageHelp` from the built image: `az acr run --subscription <pinned>` against the
      receipt's digest, never the tag, running `--help` on the image's entrypoint. Read its output with
-     `az acr task logs`. No local Docker is used (ruling 9). The CI child's `Invoke-VLiteS8ImageHelp`
+     `az acr task logs`, again until the run's log is complete (batch 72c). No local Docker is used (ruling 9). The CI
+     child's `Invoke-VLiteS8ImageHelp`
      (`s8-image-help.ps1`, not at this base) does it inside `Invoke-VLiteS8ImagePhase`, after the receipt, and
      `-Mode Image` writes it to its `-HelpOut` path beside the `-Receipt` path.
    - Fill `image` from phase 1: `reference` and `receipt` from the receipt, and, in version 8, `phase1Inputs`. Then
@@ -336,6 +343,83 @@ retains.
       reads `rehearsal: <value>` or stays `unverified (offline)`. Cleanup's DELETEs fill the last two columns.
     - Send the coordinator section 4's record.
 
+### The image build under BuildKit (batch 72c)
+
+go-1's first Image (run `3f39fdd895da`, 2026-12-07) stopped when ACR run `cc1` failed at Dockerfile step 28 of 47 with
+"the --mount option requires BuildKit". The Dockerfile has been BuildKit-only since `dbc52167`: its
+`# syntax=docker/dockerfile:1` directive, its `RUN --mount=type=cache` mounts, and `ARG TARGETARCH`, whose `*)` branch
+exits on the empty value the classic builder leaves. `az acr build` is a quick task and builds with the classic builder,
+and none of its options changes that. So phase 1 builds the way `measure-gateway.ps1` builds `gateway-measure`
+(`gateway-build.yaml`, whose live build `cc1` succeeded from `1fa98c5c` on 2026-11-21,
+`deploy/azure-container-apps/ha/measure.md:375-380`): an `az acr run` of a task whose build step sets
+`DOCKER_BUILDKIT=1`. That is how the ACR Tasks YAML reference's `build` section enables BuildKit ("Add environment
+variable `DOCKER_BUILDKIT=1` in yaml file to enable `buildkit`").
+- **The task is a file of the candidate.** It lives at `deploy/azure-container-apps/ha/s8-image-build.yaml`, and
+  `.gitattributes` keeps it LF in every checkout. `Get-VLiteS8ImageBuildTask` generates the same bytes from the plan:
+  - the build of `{{.Run.Registry}}/vlite-s8:{{.Values.tag}}` with `--platform linux/amd64 --target api --build-arg
+    VLITE_IMAGE_TESTS=0 --build-arg VLITE_IMAGE_BINS=shipped --file Dockerfile .`, with `env: [DOCKER_BUILDKIT=1]` and
+    `timeout: 14400`;
+  - then the push of that image.
+  
+  The tag is the candidate's SHA, which a committed file can't name, so it passes as `--set tag=<candidateSha>`.
+  `Assert-VLiteS8ImageBuildTask` refuses the build unless the worktree's file is the generated task, byte for byte.
+- **Why a committed file, not a generated one like the help's.** In azure-cli 2.94.0
+  (`src/azure-cli/azure/cli/command_modules/acr`), `acr_run` sends `FileTaskRunRequest(task_file_path=file)` whenever
+  there's a source context, and the service reads that path inside the uploaded context (`run.py:73-88`). Only the
+  context-free branch reads a local task file (`run.py:89-105`, through `get_yaml_template` at `_utils.py:248-281`).
+  That branch is the one the help and binary-hash runs take, with `/dev/null`.
+- **The context is packed as `acr build` packs it.** Both commands go through the same packing code:
+  - `acr_run` calls `prepare_source_location` (`run.py:55-56`). For a local directory, that defaults the Dockerfile to
+    `<context>/Dockerfile` (`_utils.py:467-472`) and calls `upload_source_code` (`_utils.py:485-487`).
+  - `acr build` calls the same function (`build.py:72-75`).
+  - `upload_source_code` (`_archive_utils.py:20-30`) calls `_pack_source_code` (`:63-119`), which loads
+    `<context>/.dockerignore` (`:66`, `:157-190`) and applies it to every entry (`:72-101`). It also always drops VCS
+    names (`:67`, `:74-76`) and `.venv` (`:70`, `:79-81`).
+  - The one difference is how the Dockerfile is added again: `acr build` adds it as `<uuid>_Dockerfile`
+    (`build.py:69-70`, `:76-78`), while `acr run` adds it under its own name (`_archive_utils.py:113-119` with
+    `_utils.py:478-481`).
+  
+  The repository's `.dockerignore` excludes everything (`:1`) and admits `deploy/` and `deploy/**` again (`:18-19`), and
+  no later line names anything under `deploy/`. az applies the file's later lines first (`_archive_utils.py:187-188`,
+  `IgnoreRule` at `:122-154`), so the task is uploaded with the context.
+- **What `--target api` builds under BuildKit** (accepted by the coordinator, 2026-12-07). BuildKit builds only the
+  target's chain: `source`, `build`, `runtime`, `api`.
+  - The `build` stage runs no tests (`VLITE_IMAGE_TESTS=0`) and release-builds only the five binaries the image copies
+    (`VLITE_IMAGE_BINS=shipped`), with the same features (decision 20(b) as amended, below).
+  - The separate nextest `test` stage isn't built. The classic builder would have built it, since it builds every stage
+    before the target. CI's BuildKit builds of `--target api` skip it the same way.
+- **Decision 20(b) as amended** (the coordinator, 2026-12-07). The coordinator's ACR trial (record
+  `Q:\vlite-s8-runs\trial-acr-45bec5b3\trial.txt`) ran this task on a byte-exact LF worktree of `45bec5b3`:
+  - the trial's `cc1`, with the Dockerfile's defaults, was OOM-killed after 41m54s: rustc compiling `vlite (lib test)`
+    for the build stage's in-image `cargo test` got SIGKILL on ACR's default agent (`agentConfiguration.cpu = 2`).
+    `az acr run` offers no larger agent short of a Premium registry's agent pool.
+  - the trial's `cc4`, with `--build-arg VLITE_IMAGE_TESTS=0 --build-arg VLITE_IMAGE_BINS=shipped`, succeeded in
+    13m22s. Its printed `outputImages` held exactly one entry, equal to `az acr repository show`'s digest, so the
+    build's push check holds for `az acr run` as written.
+
+  So the S8 image builds with exactly those two arguments, in that order. They are CI's docker-job settings
+  (`.github/workflows/ci.yml:409-410`) and the release-publishing settings (`Dockerfile:50-53`). The suite runs
+  natively and in the docker job's `test` target at the exact candidate SHA, and green CI on that SHA precedes every
+  go. The plan carries them (`$script:VLiteS8ImageBuildArgs`), the generated task and the committed file pass them, the
+  receipt records them as `buildArgs`, and phase 2 admits exactly that ordered pair. Each argument dropped, altered or
+  reordered is a mutant the W7 lane kills.
+- **A log is read until it is complete** (the coordinator's ruling 2, 2026-12-07). In the trial, `cc5`'s binary-hash
+  run succeeded, but the immediate `az acr task logs` printed nothing with exit 0, which `Read-VLiteS8BinaryHash`
+  refuses; a read seconds later held the marker. ACR ends a run's log with its whole line `Run ID: <run ID> was
+  successful after <duration>` (the trial's `3s`, `5s` and `6s`; the trial's `cc1` failure ended `failed after
+  41m54s`). So:
+  - `Read-VLiteS8CompleteTaskLog` reads the log raw, at most 6 times, 10 seconds apart, until it holds that whole line,
+    ordinal, anchored and naming the run. Only that complete log is parsed, by the binary hash's reader and by the
+    help's. A logs command that fails still refuses at once. A log that never completes refuses with `az acr task logs
+    did not return the run's complete log in 6 reads, 10 seconds apart; the run refuses`.
+  - A binary-hash or help run that did not succeed refuses before its log is read, so it never waits out the bound.
+  - Phase 1's command list prints each log read once, with that bounded read as its `when`, and
+    `Assert-VLiteS8CommandScope` refuses an `acr task logs` command listed any other way.
+- **The receipt keeps its schema** (`vlite.s8-image-receipt/3`). Its `buildRunId` is the `az acr run`'s run ID, and the
+  run's printed `outputImages` must hold exactly the pushed image that `az acr repository show` reads back. Its
+  `buildArgs` is now the ordered pair above. The v3 golden vector keeps its empty list as a format vector, which phase 2
+  now refuses.
+
 ## 4. What to record
 
 Each item is recorded whether or not it matches. "Flag" means a message to the coordinator before anything else is
@@ -353,7 +437,7 @@ changed.
 | (h) The foundation | C3's packet: its `result` (`CANDIDATE`, `REFUSED` or `INCOMPLETE`), its finding codes, and the number of rows in the protected `bypass.json`. | `CANDIDATE`, with no finding. | `REFUSED` or `INCOMPLETE`: stop, and record the codes. The bypass rows' principals stay in `bypass.json`, outside the repo; only the count is reported. `Format-VLiteS8C4Summary` prints `bypass_nonempty`, not a count. |
 | (i) The log channel's assumed facts | `s8-log-channel.ps1`'s ASSUMED constants, which readiness section 4 lists for the first rehearsal to confirm: the execution suffix's grammar, the replica names, the GET URL's bound, `take 0` listing the columns, ingestion within the read's bound, a whole line of at most 16384 printable ASCII characters, and 300 s of clock skew. | Each holds. | Record which doesn't, and flag. |
 | (j) The safety table | The probe records and the ledgers, through `ConvertTo-VLiteS8SafetyTableRows`. | Each probe ends `honoured`, `not honoured` or `inconclusive`. | `not honoured with effect`: `s8_probe_stop`, then cleanup and postflight. Flag. |
-| (k) The image | The receipt: `digest`, `binary_sha256`, `buildRunId` and `builtAt`. | The build reports `Succeeded`, and its logs hold one `VLITE_S8_BINARY_SHA256=` line. | Phase 1 stops. `-Mode Cleanup` settles from phase 1's ledger, then the phase-1-only postflight runs (ruling 5). Flag. |
+| (k) The image | The receipt: `digest`, `binary_sha256`, `buildRunId` and `builtAt`. | The build reports `Succeeded`, and the hash run's complete log (batch 72c: read again until it holds the run's whole completion line, at most 6 reads) holds one `VLITE_S8_BINARY_SHA256=` line. | Phase 1 stops. `-Mode Cleanup` settles from phase 1's ledger, then the phase-1-only postflight runs (ruling 5). Flag. |
 | (l) The writers | w0's and gw's revision and replica state, read only through the pinned subscription. | Running. | Record and flag. The harness doesn't stop on it. |
 | (m) Postflight | `postflight=`. | `{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}`. | Nothing is deleted by hand outside the ledger. Flag. |
 
