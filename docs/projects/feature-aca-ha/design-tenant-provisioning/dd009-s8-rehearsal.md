@@ -237,10 +237,10 @@ retains.
 3. **Plan phase 1.** `-Mode Plan -Manifest <inputs>\s8-image-inputs.json`. It prints `S8_PLAN`, the canonical image plan
    and `commands=`. Check that every `az` command names the pinned subscription, and that the only resource is the run
    ACR, `vhas8<runId>acr`.
-4. **Phase 1.** `-Mode Image -Manifest <inputs>\s8-image-inputs.json -AttestExclusiveResourceGroup`, with its output
-   paths (R2), each a file directly in `<inputs>`, the run's private folder (lane 1, F4). It refuses without the
-   attestation, and until the go's commit unlocks it (rulings 1 and 6), then refuses a folder that isn't the run's
-   private folder, or an output outside it, before any build or Azure call.
+4. **Phase 1.** First the environment preflight (below). Then `-Mode Image -Manifest <inputs>\s8-image-inputs.json
+   -AttestExclusiveResourceGroup`, with its output paths (R2), each a file directly in `<inputs>`, the run's private
+   folder (lane 1, F4). It refuses without the attestation, and until the go's commit unlocks it (rulings 1 and 6), then
+   refuses a folder that isn't the run's private folder, or an output outside it, before any build or Azure call.
    `Invoke-VLiteS8ImagePhase`, in order:
    - it validates and plans, then takes one inventory and writes the baseline;
    - it creates the ACR (`Invoke-VLiteS8Create`): an exact-absence GET, then `Planned` and `Dispatched` in the ledger,
@@ -273,11 +273,11 @@ retains.
      (`Get-VLiteS8PhaseTwoCommands`, admitted by `Assert-VLiteS8CommandScope`): phase 2's, the request steps' (which
      the rehearsal never runs), then cleanup's and postflight's. The plan holds `runActor` and
      `logWorkspaceCustomerId`, so its output goes to the evidence directory only.
-6. **Phase 2, to its planned stop.** `-Mode Rehearsal -Manifest <inputs>\s8-inputs.json -AttestExclusiveResourceGroup`.
-   It refuses without the attestation, and until the go's commit unlocks it (rulings 1, 2 and 6). At each step boundary
-   R2's `-StepGate` hook checks the time since phase 1's baseline capture (`capturedAtUtc`) against
-   `limits.activeSeconds` (ruling 12). `Invoke-VLiteS8PhaseTwo` prints nothing; it fills its result as it goes. In
-   order, with each pending slice named at the step it adds:
+6. **Phase 2, to its planned stop.** The environment preflight again (below), then `-Mode Rehearsal -Manifest
+   <inputs>\s8-inputs.json -AttestExclusiveResourceGroup`. It refuses without the attestation, and until the go's
+   commit unlocks it (rulings 1, 2 and 6). At each step boundary R2's `-StepGate` hook checks the time since phase 1's
+   baseline capture (`capturedAtUtc`) against `limits.activeSeconds` (ruling 12). `Invoke-VLiteS8PhaseTwo` prints
+   nothing; it fills its result as it goes. In order, with each pending slice named at the step it adds:
    1. the inputs and the policy gate, the plan, the ledger path (it must not exist), and `gateway-keygen`, locally
       (`Invoke-VLiteS8GatewayKeygen`);
    2. the start check (`Start-VLiteS8PhaseTwo`): one inventory equals the baseline plus exactly the tagged run ACR;
@@ -424,6 +424,56 @@ variable `DOCKER_BUILDKIT=1` in yaml file to enable `buildkit`").
   run's printed `outputImages` must hold exactly the pushed image that `az acr repository show` reads back. Its
   `buildArgs` is now the ordered pair above. The v3 golden vector keeps its empty list as a format vector, which phase 2
   now refuses.
+
+### The environment preflight (batch 73)
+
+go-1's first Image (run `3f39fdd895da`, 2026-12-07) refused before any write with `ARM list failed: HTTP 409
+ContainerAppEnvironmentNeedsReactivation`. The qual environment had gone inactive, and its `httpRouteConfigs` list, one
+of the inventory's reads (`s8-arm-transport.ps1:158`, refused at `:237`), answered 409. That fail-closed refusal is
+right, and the harness keeps it. Phase 1's baseline also refuses any route on the environment
+(`qualify-disposable-writer.ps1:1614`, "baseline environment HTTP routes present"). So the operator checks the
+environment before step 4, and again before step 6 (the coordinator's rulings, 2026-12-07):
+
+1. **Read the list.** `az rest` GET of `<environmentId>/httpRouteConfigs?api-version=2026-07-01`, the harness's own
+   path, whose URL names the pinned subscription. A 200 whose body is exactly an empty `value` array passes. Any route
+   stops the run for the coordinator, and so does any other answer except the 409 below.
+2. **On `409 ContainerAppEnvironmentNeedsReactivation`, reactivate with a throwaway app.** This is an operational step
+   the coordinator approved, outside the ledger and never evidence. Every command and its raw output goes in
+   `checks/reactivation*.txt` in the run folder, with its SHA-256 in the run's notes.
+   - **Before anything is created**, save the inventory: every resource ID and type in the group, the role assignments
+     at and below it, the `ME_` managed group, and the environment's GET.
+   - **Create** `vha-react-<8 hex>`:
+     - with `az containerapp create`, in the pinned subscription and group, on the environment's full resource ID;
+     - from `mcr.microsoft.com/k8se/quickstart:latest`, a public pull with no registry credentials;
+     - 0.25 vCPU, 0.5Gi, `--min-replicas 1 --max-replicas 1`;
+     - with no ingress, identity or secret, and tagged `vliteMeasurement=reactivation-<runId>`.
+
+     Nothing else: no `az containerapp up`, and no workspace or environment option beyond the ID.
+   - **Judge the app by its ARM state, not az's exit code**, within a bound: `provisioningState` `Succeeded`, a non-null
+     `latestReadyRevisionName`, and `runningStatus` `Running`. With one minimum replica, a revision is ready only once a
+     replica has started. Record the revision's `runningState` and replicas from its ARM GET.
+   - **Confirm** that the list answers 200 with an empty `value` array, polling for at most 15 minutes.
+   - **Remove** the app by its exact ID, and read its GET until 404.
+   - **Take the inventory again.** It must equal the before-state ID for ID: the originals, nothing tagged, no role
+     assignment at or below the group, one `ME_` group, and no new workspace or other resource. The list must still be
+     exactly `{"value": []}`.
+   - **Stop and report to the coordinator, running no phase,** if:
+     - the create or the delete fails;
+     - the app never meets that judge;
+     - the list never answers an empty 200;
+     - or anything else appears or changes.
+
+     If the app's revision fails, the report carries its activity-log entry, the environment's system logs if any, and
+     what the app pulled. The environment is VNet-integrated, so the report must tell an egress or pull failure apart
+     from an environment fault.
+3. **Before step 6, the same check again.** The environment can go inactive again while phase 1 builds, as go-1's did. A
+   409 there runs the same procedure, recorded in `checks/reactivation-2.txt`, and a route stops the run.
+
+go-1's first reactivation (`checks/reactivation.txt`) judged the create by az's exit code. Its app's revision ended
+`Failed` (`ContainerAppOperationError`, 17:45:08Z), though the list then answered `{"value": []}`. The coordinator let it
+stand as a recorded operational step with that gap, and ruled the judge above for every later one. A later probe app on
+the same environment reached `Succeeded`, `Running` and healthy in 63 s, so the coordinator judged go-1's failure a race
+with the environment's wake, not egress.
 
 ## 4. What to record
 
