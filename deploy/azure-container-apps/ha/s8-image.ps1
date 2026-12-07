@@ -7,8 +7,9 @@ Phase 1 runs from its own external s8-image-inputs manifest, before the deployme
   run-owned ACR, and never replaces it;
 - it creates that ACR by exact ID through the ledgered create path (Basic SKU, no admin user;
   pulls use each role's own AcrPull identity in phase 2);
-- it runs `az acr build` of the production Dockerfile target (api, default build arguments,
-  linux/amd64) from a byte-exact worktree of candidateSha, and reads the digest back;
+- it runs the image build of the production Dockerfile target (api, default build arguments,
+  linux/amd64) from a byte-exact worktree of candidateSha: an `az acr run` of the candidate's own
+  BuildKit task, s8-image-build.yaml (batch 72c), and reads the digest back;
 - it writes the image receipt (vlite.s8-image-receipt/3). Phase 2 pins the digest and binds the
   phase-1 plan, registry markers and baseline by hash: it never takes its own baseline (the run
   ACR is tagged by then), it admits this one only by the receipt's hash;
@@ -25,6 +26,13 @@ $script:VLiteS8ImageInputFields = @('schema', 'version', 'createdAt', 'runId', '
 $script:VLiteS8ImageReceiptSchema = 'vlite.s8-image-receipt/3'
 # The production build stage runs the full test suite by default (VLITE_IMAGE_TESTS=1).
 $script:VLiteS8ImageBuildTimeout = '14400'
+# Batch 72c (go-1's Image, ACR run cc1: "the --mount option requires BuildKit"): the Dockerfile is BuildKit-only (its
+# # syntax= directive, RUN --mount cache mounts and ARG TARGETARCH), and az acr build's quick task builds with the classic
+# builder. The build is an az acr run of this task, whose build step sets DOCKER_BUILDKIT=1, as measure-gateway's
+# gateway-build.yaml does. With a local context az reads --file inside the uploaded context (azure-cli 2.94.0 run.py:73-88),
+# so the task is a file of the candidate, packed with its .dockerignore as acr build packs it (_utils.py:447-501 and
+# _archive_utils.py:63-119; build.py:72-75); the image build refuses unless its bytes are Get-VLiteS8ImageBuildTask's.
+$script:VLiteS8ImageBuildTaskPath = 'deploy/azure-container-apps/ha/s8-image-build.yaml'
 
 function Test-VLiteS8ImageInputs($Inputs, [Collections.IDictionary]$LocalState) {
     $reasons = [Collections.Generic.List[string]]::new()
@@ -84,12 +92,31 @@ function New-VLiteS8ImagePlan($Inputs) {
         expires = (ConvertTo-VLiteS8InputTime $Inputs.createdAt).ToUniversalTime().AddDays(1).ToString('yyyy-MM-ddTHH:mm:ssZ') }
 }
 
+function Get-VLiteS8ImageBuildTask($Plan) {
+    # The BuildKit build of the plan's image, then its push: {{.Run.Registry}} is the run ACR's login server, and the tag,
+    # which a committed file cannot name, comes from --set tag=<candidateSha>.
+    $image = "{{.Run.Registry}}/$($Plan.image.repository):{{.Values.tag}}"
+    $build = "  - build: -t $image --platform $($Plan.image.platform) --target $($Plan.image.target) --file $($Plan.image.dockerfile) .`n"
+    $buildKit = "    env:`n      - DOCKER_BUILDKIT=1`n"
+    $push = "  - push:`n      - `"$image`"`n"
+    return ("version: v1.1.0`nsteps:`n" + $build + $buildKit + "    timeout: $script:VLiteS8ImageBuildTimeout`n" + $push)
+}
+
 function Get-VLiteS8ImageBuildArguments($Plan, [string]$Context) {
-    # Decision 20(b): the production Dockerfile target, default build arguments, linux/amd64.
-    return @('acr', 'build', '--registry', $Plan.image.registryName, '--resource-group', $script:VLiteS8Group,
-        '--subscription', $script:VLiteS8Subscription, '--image', "$($Plan.image.repository):$($Plan.image.tag)",
-        '--file', $Plan.image.dockerfile, '--target', $Plan.image.target, '--platform', $Plan.image.platform,
-        '--timeout', $script:VLiteS8ImageBuildTimeout, '--no-logs', '--output', 'json', $Context)
+    # Decision 20(b): the production Dockerfile target, default build arguments, linux/amd64, under BuildKit (batch 72c).
+    return @('acr', 'run', '--registry', $Plan.image.registryName, '--resource-group', $script:VLiteS8Group,
+        '--subscription', $script:VLiteS8Subscription, '--platform', $Plan.image.platform, '--timeout', $script:VLiteS8ImageBuildTimeout,
+        '--no-logs', '--output', 'json', '--file', $script:VLiteS8ImageBuildTaskPath, '--set', "tag=$($Plan.image.tag)", $Context)
+}
+
+function Assert-VLiteS8ImageBuildTask($Plan, [string]$Worktree) {
+    # The task az runs is the worktree's own file: it must be the generated task, byte for byte (UTF-8, LF, no BOM).
+    $path = [IO.Path]::Combine($Worktree, $script:VLiteS8ImageBuildTaskPath)
+    $expected = [Text.UTF8Encoding]::new($false).GetBytes((Get-VLiteS8ImageBuildTask $Plan))
+    $actual = if ([IO.File]::Exists($path)) { [IO.File]::ReadAllBytes($path) } else { $null }
+    if ($null -eq $actual -or -not [string]::Equals([Convert]::ToBase64String($actual), [Convert]::ToBase64String($expected), [StringComparison]::Ordinal)) {
+        throw "the candidate's image build task ($script:VLiteS8ImageBuildTaskPath) is not the BuildKit task; the run refuses"
+    }
 }
 
 function Get-VLiteS8ImageShowArguments($Plan) {
@@ -128,10 +155,11 @@ function Invoke-VLiteS8ImageBuild {
         Add-VLiteS8CandidateWorktree $Repository $worktree $candidate $Runner
         $added = $true
         Assert-VLiteS8CandidateWorktree $worktree $candidate $Runner
+        Assert-VLiteS8ImageBuildTask $Plan $worktree
         $run = ConvertFrom-VLiteS8AzOutput (Invoke-VLiteS8BuildStep $Runner 'az' (Get-VLiteS8ImageBuildArguments $Plan $worktree) `
-            $worktree @() 'az acr build') 'az acr build'
+            $worktree @() 'the image build (az acr run)') 'the image build (az acr run)'
         if ($run.runId -isnot [string] -or $run.runId -cnotmatch '\A[A-Za-z0-9]{1,32}\z' -or (-not [string]::Equals($run.status, 'Succeeded', [StringComparison]::Ordinal))) {
-            throw "az acr build did not succeed (run $($run.runId), status $($run.status)); the run refuses"
+            throw "the image build (az acr run) did not succeed (run $($run.runId), status $($run.status)); the run refuses"
         }
         $shown = ConvertFrom-VLiteS8AzOutput (Invoke-VLiteS8BuildStep $Runner 'az' (Get-VLiteS8ImageShowArguments $Plan) `
             $Repository @() 'az acr repository show') 'az acr repository show'
