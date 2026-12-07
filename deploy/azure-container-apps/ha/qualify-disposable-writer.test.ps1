@@ -1730,6 +1730,20 @@ try {
         try { Assert-VLiteS8Body 'w0' $body $reviewContext } catch { $message = $_.Exception.Message }
         Assert-ReviewRefusal "a vCPU count of $cpu" $message (Get-ShapeRefusal 'resources' 'w0')
     }
+    # The review of 4b4b8443, N1: a volume's storage type is one string, compared ordinally. -cnotin compared a
+    # one-element list as its text, so w0's and drv's vlite-data volume with storageType ["EmptyDir"] were admitted, drv's
+    # against a w0 with the same list, and the ledger-hashed PUT body carried the list.
+    $listedWriter = Copy-Doc (New-TestBody 'w0')
+    $listedWriter.properties.template.volumes[1].storageType = @('EmptyDir')
+    $listedContext = @{ ids = $reviewContext.ids; imageReference = $reviewContext.imageReference; maxReplicas = $reviewContext.maxReplicas
+        admitted = @{ w0 = $listedWriter }; deploymentId = $reviewContext.deploymentId }
+    foreach ($role in 'w0', 'drv') {
+        $body = Copy-Doc (New-TestBody $role)
+        $body.properties.template.volumes[1].storageType = @('EmptyDir')
+        $message = ''
+        try { Assert-VLiteS8Body $role $body $listedContext } catch { $message = $_.Exception.Message }
+        Assert-ReviewRefusal "the $role data volume's storage type in a list" $message "bodies.$role volume storage must be Secret or EmptyDir (no file shares)"
+    }
     foreach ($case in @(
         # F2: each exact value is one string, compared ordinally, so it refuses in a list or with the synthetic credential
         # appended as invisible characters. The name, location and identity refuse at their own checks, which come before
@@ -1770,6 +1784,20 @@ try {
         @('a tab in a probe path', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[2].httpGet.path = "/health`t" } }, (Get-AsciiRefusal 'w0')),
         @('a letter outside ASCII in the memory size', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].resources.memory = '1G' + [char]0x0131 } }, (Get-AsciiRefusal 'gw')),
         @('a line feed in a field name', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress["x`n"] = 'x' } }, (Get-AsciiRefusal 'w0')),
+        # The review of 4b4b8443, X03: a character that case-folds into ASCII refuses too, in a field name or a value, since
+        # the rule's range is code points and ignores no case. U+212A (KELVIN SIGN) folds to k and U+017F (LONG S) to s,
+        # and U+0130 (capital I with a dot) lowers to i under en-US.
+        @('a field named with a KELVIN SIGN for its k', { param($m) Set-Body $m 'w0' { param($b) $p = $b.properties; $p.Remove('workloadProfileName'); $p['wor' + [char]0x212A + 'loadProfileName'] = 'Consumption' } }, (Get-AsciiRefusal 'w0')),
+        @('a value with a KELVIN SIGN for its k', { param($m) Set-Body $m 'gw' { param($b) foreach ($p in $b.properties.template.volumes[0].secrets) { if ($p.secretRef -ceq 'verify-g1') { $p.path = 'public-' + [char]0x212A + 'eys.json' } } } }, (Get-AsciiRefusal 'gw')),
+        @('a field named with a LONG S for its s', { param($m) Set-Body $m 'drv' { param($b) $c = $b.properties.configuration; $s = $c.secrets; $c.Remove('secrets'); $c[[string][char]0x017F + 'ecrets'] = $s } }, (Get-AsciiRefusal 'drv')),
+        @('a value with a LONG S for its s', { param($m) Set-Body $m 'gw' { param($b) $b.properties.workloadProfileName = 'Con' + [char]0x017F + 'umption' } }, (Get-AsciiRefusal 'gw')),
+        @('a field named with a capital I with a dot for its I', { param($m) Set-Body $m 'gw' { param($b) $p = $b.properties; $e = $p.managedEnvironmentId; $p.Remove('managedEnvironmentId'); $p['managedEnvironment' + [char]0x0130 + 'd'] = $e } }, (Get-AsciiRefusal 'gw')),
+        @('a value with a capital I with a dot for its I', { param($m) Set-Body $m 'w0' { param($b) $e = $b.properties.template.containers[0].env[0]; $e.name = 'VL' + [char]0x0130 + 'TE_HA_PROJECTION_DEPLOYMENT_ID' } }, (Get-AsciiRefusal 'w0')),
+        # The review of 4b4b8443, N1: a storage type in a list refuses at the storage check, the writer's and the job's
+        # vlite-data list (admitted before, the PUT body carrying it), the job's alone, and the gateway's Secret one.
+        @('the data volumes'' storage type in a list', { param($m) foreach ($role in 'w0', 'drv') { Set-Body $m $role { param($b) $b.properties.template.volumes[1].storageType = @('EmptyDir') } } }, 'bodies.w0 volume storage must be Secret or EmptyDir (no file shares)'),
+        @('the job''s data volume storage type in a list', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.volumes[1].storageType = @('EmptyDir') } }, 'bodies.drv volume storage must be Secret or EmptyDir (no file shares)'),
+        @('the gateway''s Secret volume storage type in a list', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.volumes[0].storageType = @('Secret') } }, 'bodies.gw volume storage must be Secret or EmptyDir (no file shares)'),
         # F3: a resource size beyond decimal, and a body or phase-1 manifest that is not JSON, refuse without the value.
         @('a vCPU count beyond decimal', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].resources.cpu = 9.87654321012345e40 } }, (Get-ShapeRefusal 'resources' 'w0')),
         @('a body with a duplicate field named by a credential', { param($m) $m.bodies.gw = Write-Record (New-Name 'body-duplicate') ('{"' + $shapeSecret + '":1,"' + $shapeSecret.ToUpperInvariant() + '":2}') }, 'bodies.gw is not valid JSON'),
@@ -6005,7 +6033,11 @@ try {
     $e3Scope = ${function:Assert-VLiteS8CommandScope}
     try {
         ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands) throw "scope probe: $(@($Commands).Count) commands" }
-        foreach ($e3Probe in @($e3Manifest, $imageInputs)) {
+        # Test timing only: Plan re-checks that s8-image-inputs' createdAt is at most an hour old (s8-image.ps1), and under
+        # load Windows PowerShell 5.1 reaches this probe more than an hour after the suite built $imageInputs. So the probe
+        # takes a fresh copy, built here. The sections before it keep the manifest itself, since phase 1's plan, receipts
+        # and baselines are bound to its hash. No check changes.
+        foreach ($e3Probe in @($e3Manifest, (Copy-FreshManifest $imageInputs))) {
             $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
             Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
                 -not $e3Refused.Contains('scenarios') -and -not $e3Refused.Contains('rehearsal') -and
