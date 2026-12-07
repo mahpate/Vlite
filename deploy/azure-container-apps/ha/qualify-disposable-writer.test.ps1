@@ -6315,11 +6315,13 @@ try {
         Refuses { Assert-VLiteS8CommandScope $case[0] (@($e3Base) + @($case[2])) } $case[3]
     }
     Refuses { Assert-VLiteS8CommandScope $e3Two.plan (@($e3TwoCommands) + @('GET /')) } 'must be commands'
-    # Plan lists nothing when its list fails the scope check, for both manifest kinds.
+    # Plan lists nothing when its list fails the scope check, for both manifest kinds. Plan checks createdAt first, and this
+    # block runs long after both manifests were stamped (batch 73: a 5.1 run refused $imageInputs here as stale after
+    # 3,787 s), so each probe takes a fresh copy.
     $e3Scope = ${function:Assert-VLiteS8CommandScope}
     try {
         ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands) throw "scope probe: $(@($Commands).Count) commands" }
-        foreach ($e3Probe in @($e3Manifest, $imageInputs)) {
+        foreach ($e3Probe in @((Copy-FreshManifest $e3Manifest), (Copy-FreshManifest $imageInputs))) {
             $e3Refused = Invoke-VLiteS8Qualification Plan $e3Probe $scratch $local { throw 'Plan must not call Azure' }
             Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
                 -not $e3Refused.Contains('scenarios') -and -not $e3Refused.Contains('rehearsal') -and
@@ -6327,7 +6329,7 @@ try {
         }
         # R2c: nor when only the rehearsal's own requests fail theirs.
         ${function:Assert-VLiteS8CommandScope} = { param($Plan, $Commands, [switch]$Rehearsal) if ($Rehearsal) { throw "rehearsal scope probe: $(@($Commands).Count) commands" } }
-        $e3Refused = Invoke-VLiteS8Qualification Plan $e3Manifest $scratch $local { throw 'Plan must not call Azure' }
+        $e3Refused = Invoke-VLiteS8Qualification Plan (Copy-FreshManifest $e3Manifest) $scratch $local { throw 'Plan must not call Azure' }
         Assert ($e3Refused.status -ceq 'S8_REFUSED' -and -not $e3Refused.Contains('commands') -and -not $e3Refused.Contains('plan') -and
             -not $e3Refused.Contains('rehearsal') -and ($e3Refused.reasons -join ';') -ceq "rehearsal scope probe: $($e3Rehearsal.Count) commands") "Plan listed a rehearsal that failed its scope check: $($e3Refused.reasons -join '; ')"
     } finally { ${function:Assert-VLiteS8CommandScope} = $e3Scope }
