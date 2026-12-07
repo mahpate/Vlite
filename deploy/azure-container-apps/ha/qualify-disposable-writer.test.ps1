@@ -1629,6 +1629,159 @@ try {
         Assert (-not $result.Valid -and $reasons -ceq $case[2]) "Shape case '$($case[0])' refused for the wrong reason: $($reasons.Replace($shapeHex, '<synthetic>'))"
         Assert (-not $reasons.Contains($shapeHex)) "Shape case '$($case[0])' echoed the synthetic value"
     }
+    # Batch 72b review (F1-F3, the coordinator's ruling of 2026-12-07). PowerShell's -ceq, -cne, -cin, -cnotin,
+    # -ccontains and -cnotcontains compare text by culture, which ignores U+00AD, U+200D, U+2060, U+FEFF and U+0000 on
+    # both shells and U+200B on pwsh, and -cne against a one-element list filters the list. So a field named like one of
+    # the template's with such a character, or a value carrying an invisible payload or wrapped in a list, passed checks
+    # that read as exact. The gate compares names and values ordinally, as strings, and every field name and text value
+    # of a body must be printable ASCII (0x20-0x7E). No refusal carries a field's name or a value.
+    $ignorable = [char[]]@(0x00AD, 0x200B, 0x200D, 0x2060, 0xFEFF, 0x0000)
+    # The synthetic credential as invisible bits, U+200D for 0 and U+2060 for 1: to the invariant culture, no text at all.
+    $invisible = -join @(foreach ($byte in [Text.Encoding]::ASCII.GetBytes($shapeSecret)) {
+        for ($bit = 7; $bit -ge 0; $bit--) { if ((($byte -shr $bit) -band 1) -eq 1) { [char]0x2060 } else { [char]0x200D } }
+    })
+    function Get-AsciiRefusal([string]$Role) {
+        "bodies.$Role must hold only printable ASCII (0x20-0x7E) in every field name and text value, as templates.ps1 generates it: an invisible or other character could carry a literal past the exact checks (batch 72b review)"
+    }
+    function Assert-ReviewRefusal([string]$Name, [string]$Got, [string]$Expected) {
+        # Ordinal: the suite's own -ceq would take a message with an invisible character for the expected one.
+        $shown = [regex]::Replace($Got.Replace($shapeHex, '<synthetic>'), '[^\x20-\x7E]', '?')
+        Assert ([string]::Equals($Got, $Expected, [StringComparison]::Ordinal)) "Review case '$Name' refused for the wrong reason: '$shown'"
+        Assert ($Got -cmatch '\A[\x20-\x7E]*\z' -and $Got.IndexOf($shapeHex, [StringComparison]::OrdinalIgnoreCase) -lt 0) "Review case '$Name' echoed the synthetic value"
+    }
+    function Get-ReviewNode($Body, [string]$Path) {
+        # A table path's first object in a body, and the place a refusal names for it.
+        $node = $Body
+        $place = ''
+        if ($Path) {
+            foreach ($step in $Path.Split('.')) {
+                $part = $step
+                if ($step.EndsWith('[]')) {
+                    $part = $step.Substring(0, $step.Length - 2)
+                    $node = @($node[$part])[0]
+                    $part = "$part[0]"
+                } else { $node = $node[$step] }
+                if ($place) { $place = "$place.$part" } else { $place = $part }
+            }
+        }
+        return @{ node = $node; place = $place }
+    }
+    # The bodies are decoded copies, whose fields compare OrdinalIgnoreCase: Windows PowerShell 5.1's @{} compares by
+    # culture, so there a field named location with U+00AD would replace location instead of joining it.
+    # F1 through admission: a top-level field named location with each character, holding the synthetic credential.
+    for ($i = 0; $i -lt $ignorable.Count; $i++) {
+        $role = @('w0', 'gw', 'drv')[$i % 3]
+        $code = ([int]$ignorable[$i]).ToString('X4')
+        $body = Copy-Doc (New-TestBody $role)
+        $body['loca' + $ignorable[$i] + 'tion'] = $shapeSecret
+        $copy = Copy-Doc $manifest
+        $copy.bodies[$role] = Write-JsonRecord (New-Name "body-$role") $body
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert (-not $result.Valid) "Review: bodies.$role admitted a top-level field named location with U+$code"
+        Assert-ReviewRefusal "a top-level field named location with U+$code" (@($result.Reasons) -join '; ') (Get-ShapeRefusal 'top' $role)
+    }
+    # F1 in the walker, at every path of both tables with each character: the path's first field, named with the
+    # character after its first letter, refuses there as a field the template lacks, whatever its name resembles.
+    foreach ($pair in @(@('app', 'gw'), @('job', 'drv'))) {
+        $fields = $script:VLiteS8BodyFields[$pair[0]]
+        foreach ($path in @($fields.Keys)) {
+            $first = [string]@($fields[$path])[0]
+            foreach ($character in $ignorable) {
+                $body = Copy-Doc (New-TestBody $pair[1])
+                $at = Get-ReviewNode $body $path
+                $at.node[$first.Substring(0, 1) + $character + $first.Substring(1)] = $shapeSecret
+                $message = ''
+                try { Assert-VLiteS8BodyFields $body '' '' $fields "bodies.$($pair[1])" } catch { $message = $_.Exception.Message }
+                Assert-ReviewRefusal "the walker at '$path' with U+$(([int]$character).ToString('X4'))" $message (Get-ShapeRefusal 'field' $pair[1] $at.place ($fields[$path] -join ', '))
+            }
+        }
+    }
+    # The gate itself, at every path with each character: the top level refuses the field there, and below it the
+    # printable-ASCII rule refuses before any later check reads the body.
+    $reviewContext = @{ ids = (Get-VLiteS8RunIds $manifest.runId); imageReference = $manifest.image.reference
+        maxReplicas = $manifest.limits.maxReplicas; admitted = @{ w0 = (Copy-Doc (New-TestBody 'w0')) }; deploymentId = $manifest.identity.deploymentId }
+    foreach ($role in 'w0', 'gw', 'drv') {
+        $message = ''
+        try { Assert-VLiteS8Body $role (Copy-Doc (New-TestBody $role)) $reviewContext } catch { $message = $_.Exception.Message }
+        Assert ($message -ceq '') "The gate refused the fixture's $role body when called directly: $message"
+    }
+    foreach ($pair in @(@('app', 'gw'), @('job', 'drv'))) {
+        $fields = $script:VLiteS8BodyFields[$pair[0]]
+        foreach ($path in @($fields.Keys)) {
+            $first = [string]@($fields[$path])[0]
+            $expected = Get-AsciiRefusal $pair[1]
+            if (-not $path) { $expected = Get-ShapeRefusal 'top' $pair[1] }
+            foreach ($character in $ignorable) {
+                $body = Copy-Doc (New-TestBody $pair[1])
+                $at = Get-ReviewNode $body $path
+                $at.node[$first.Substring(0, 1) + $character + $first.Substring(1)] = $shapeSecret
+                $message = ''
+                try { Assert-VLiteS8Body $pair[1] $body $reviewContext } catch { $message = $_.Exception.Message }
+                Assert-ReviewRefusal "the gate at '$path' with U+$(([int]$character).ToString('X4'))" $message $expected
+            }
+        }
+    }
+    # F3: a vCPU count that is not a finite number in decimal's range refuses as the template's pairs do, never with the
+    # cast's error, which repeats the value.
+    foreach ($cpu in @([double]::NaN, [double]::PositiveInfinity, [double]::NegativeInfinity, -9.87654321012345e40)) {
+        $body = Copy-Doc (New-TestBody 'w0')
+        $body.properties.template.containers[0].resources.cpu = $cpu
+        $message = ''
+        try { Assert-VLiteS8Body 'w0' $body $reviewContext } catch { $message = $_.Exception.Message }
+        Assert-ReviewRefusal "a vCPU count of $cpu" $message (Get-ShapeRefusal 'resources' 'w0')
+    }
+    foreach ($case in @(
+        # F2: each exact value is one string, compared ordinally, so it refuses in a list or with the synthetic credential
+        # appended as invisible characters. The name, location and identity refuse at their own checks, which come before
+        # the printable-ASCII rule; after it, the rule refuses an invisible payload first, and a list still refuses at its check.
+        @('a name in a list', { param($m) Set-Body $m 'w0' { param($b) $b.name = @($b.name) } }, 'bodies.w0 name is not the planned resource'),
+        @('an empty name in a list', { param($m) Set-Body $m 'gw' { param($b) $b.name = @('') } }, 'bodies.gw name is not the planned resource'),
+        @('a name with an invisible payload', { param($m) Set-Body $m 'drv' { param($b) $b.name = $b.name + $invisible } }, 'bodies.drv name is not the planned resource'),
+        @('a location in a list', { param($m) Set-Body $m 'w0' { param($b) $b.location = @('westus2') } }, 'bodies.w0 location must be westus2'),
+        @('no location in a list', { param($m) Set-Body $m 'gw' { param($b) $b.location = @($null) } }, 'bodies.gw location must be westus2'),
+        @('a location with an invisible payload', { param($m) Set-Body $m 'drv' { param($b) $b.location = 'westus2' + $invisible } }, 'bodies.drv location must be westus2'),
+        @('an identity type in a list', { param($m) Set-Body $m 'w0' { param($b) $b.identity.type = @('UserAssigned') } }, 'bodies.w0 must use only its run identity'),
+        @('an identity type with an invisible payload', { param($m) Set-Body $m 'gw' { param($b) $b.identity.type = 'UserAssigned' + $invisible } }, 'bodies.gw must use only its run identity'),
+        @('the run identity with an invisible payload', { param($m) Set-Body $m 'drv' { param($b) $b.identity.userAssignedIdentities = @{ ($identityId.drv + $invisible) = @{} } } }, 'bodies.drv must use only its run identity'),
+        @('the run identity under a field named keys', { param($m) Set-Body $m 'w0' { param($b) $b.identity.userAssignedIdentities = @{ keys = @($identityId.w0) } } }, 'bodies.w0 must use only its run identity'),
+        @('an environment in a list', { param($m) Set-Body $m 'gw' { param($b) $b.properties.managedEnvironmentId = @($environmentId) } }, 'bodies.gw must target the reused qual environment (decision 20i)'),
+        @('the job''s environment in a list', { param($m) Set-Body $m 'drv' { param($b) $b.properties.environmentId = @($environmentId) } }, 'bodies.drv must target the reused qual environment (decision 20i)'),
+        @('a workload profile in a list', { param($m) Set-Body $m 'w0' { param($b) $b.properties.workloadProfileName = @('Consumption') } }, 'bodies.w0 must use the environment''s Consumption workload profile'),
+        @('a trigger type in a list', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.triggerType = @('Manual') } }, 'bodies.drv must be one manual execution: parallelism 1, completions 1, retries 0, no ingress'),
+        @('a container name in a list', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].name = @('vlite') } }, 'bodies.gw must have a single vlite container'),
+        @('a container name as false in a list', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].name = @($false) } }, 'bodies.w0 must have a single vlite container'),
+        @('an image in a list', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].image = @($imageReference) } }, 'bodies.drv image must be the phase-1 digest'),
+        @('the command in a nested list', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].command = ,@('/usr/local/bin/vlite-server') } }, 'bodies.w0 command must be exactly ["/usr/local/bin/vlite-server"]: no shell and no flags outside args'),
+        @('a projection path in a list', { param($m) Set-Body $m 'gw' { param($b) $p = $b.properties.template.volumes[0].secrets[0]; $p.path = @($p.path) } }, 'bodies.gw projects each secret once, to its templates.ps1 file name'),
+        # The printable-ASCII rule: an invisible payload anywhere below the body's top-level checks, and any other
+        # character outside 0x20-0x7E, in a value or a field name.
+        @('an image with an invisible payload', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].image = $imageReference + $invisible } }, (Get-AsciiRefusal 'w0')),
+        @('the command with an invisible payload', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].command = @('/usr/local/bin/vlite-server' + $invisible) } }, (Get-AsciiRefusal 'gw')),
+        @('the job''s environment with an invisible payload', { param($m) Set-Body $m 'drv' { param($b) $b.properties.environmentId = $environmentId + $invisible } }, (Get-AsciiRefusal 'drv')),
+        @('a tag with an invisible payload', { param($m) Set-Body $m 'w0' { param($b) $b.tags.vliteHaProduction = 'false' + $invisible } }, (Get-AsciiRefusal 'w0')),
+        @('a probe path with an invisible payload', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].probes[1].httpGet.path = '/ready' + $invisible } }, (Get-AsciiRefusal 'gw')),
+        @('a projection path with an invisible payload', { param($m) Set-Body $m 'drv' { param($b) $p = $b.properties.template.volumes[0].secrets[0]; $p.path = $p.path + $invisible } }, (Get-AsciiRefusal 'drv')),
+        @('an argument with an invisible payload', { param($m) Set-Body $m 'w0' { param($b) $c = $b.properties.template.containers[0]; $c.args[1] = $c.args[1] + $invisible } }, (Get-AsciiRefusal 'w0')),
+        @('an env value with an invisible payload', { param($m) Set-Body $m 'gw' { param($b) $e = $b.properties.template.containers[0].env[2]; $e.value = $e.value + $invisible } }, (Get-AsciiRefusal 'gw')),
+        @('a revision suffix with an invisible payload', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.revisionSuffix = $b.properties.template.revisionSuffix + $invisible } }, (Get-AsciiRefusal 'w0')),
+        @('a secret name with an invisible payload', { param($m) Set-Body $m 'drv' { param($b) $s = $b.properties.configuration.secrets[0]; $s.name = $s.name + $invisible } }, (Get-AsciiRefusal 'drv')),
+        @('a field named with an invisible payload', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale['x' + $invisible] = 1 } }, (Get-AsciiRefusal 'gw')),
+        @('a DEL in a tag', { param($m) Set-Body $m 'drv' { param($b) $b.tags.vliteHaRole = 'worker' + [char]0x7F } }, (Get-AsciiRefusal 'drv')),
+        @('a tab in a probe path', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].probes[2].httpGet.path = "/health`t" } }, (Get-AsciiRefusal 'w0')),
+        @('a letter outside ASCII in the memory size', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].resources.memory = '1G' + [char]0x0131 } }, (Get-AsciiRefusal 'gw')),
+        @('a line feed in a field name', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.ingress["x`n"] = 'x' } }, (Get-AsciiRefusal 'w0')),
+        # F3: a resource size beyond decimal, and a body or phase-1 manifest that is not JSON, refuse without the value.
+        @('a vCPU count beyond decimal', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].resources.cpu = 9.87654321012345e40 } }, (Get-ShapeRefusal 'resources' 'w0')),
+        @('a body with a duplicate field named by a credential', { param($m) $m.bodies.gw = Write-Record (New-Name 'body-duplicate') ('{"' + $shapeSecret + '":1,"' + $shapeSecret.ToUpperInvariant() + '":2}') }, 'bodies.gw is not valid JSON'),
+        @('a body with a bare credential', { param($m) $m.bodies.drv = Write-Record (New-Name 'body-bare') ('{"name":' + $shapeSecret + '}') }, 'bodies.drv is not valid JSON'),
+        @('a phase-1 manifest with a bare credential', { param($m) $m.image.phase1Inputs = Write-Record (New-Name 'phase1-bare') ('{"schema":' + $shapeSecret + '}') }, 'image.phase1Inputs is not valid JSON')
+    )) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Assert (-not $result.Valid) "Review case '$($case[0])' was admitted"
+        Assert-ReviewRefusal $case[0] (@($result.Reasons) -join '; ') $case[2]
+    }
     # A refused body reaches no output: an init container with a literal credential refuses ValidateInputs and Plan
     # without a plan, and phase 2 before the plan its result would carry.
     $shapeLeaky = Copy-FreshManifest $manifest

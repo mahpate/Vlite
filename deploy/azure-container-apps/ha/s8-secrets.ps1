@@ -206,8 +206,13 @@ function Assert-VLiteS8SecretProjection([string]$Role, $SecretNames, $Volumes, $
     if ($secretVolumes.Count -ne 1) { throw "$Label needs exactly one Secret volume" }
     $projected = @{}
     foreach ($projection in @($secretVolumes[0].secrets)) {
+        # Batch 72b review F2: the file name is one string, compared ordinally (-cne compares by culture, and against a
+        # one-element list filters it).
+        $file = $null
+        if ($projection -is [Collections.IDictionary]) { $file = $script:VLiteS8SecretFiles[[string]$projection.secretRef] }
         if ($projection -isnot [Collections.IDictionary] -or (Get-VLiteS8SortedKeys $projection) -cne 'path,secretRef' -or
-            $projection.secretRef -isnot [string] -or $script:VLiteS8SecretFiles[$projection.secretRef] -cne $projection.path -or
+            $projection.secretRef -isnot [string] -or $file -isnot [string] -or $projection.path -isnot [string] -or
+            -not [string]::Equals($projection.path, $file, [StringComparison]::Ordinal) -or
             $projected.ContainsKey($projection.secretRef)) {
             throw "$Label projects each secret once, to its templates.ps1 file name"
         }
