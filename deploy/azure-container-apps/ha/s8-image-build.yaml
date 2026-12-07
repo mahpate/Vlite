@@ -1,6 +1,6 @@
 version: v1.1.0
 steps:
-  - build: -t {{.Run.Registry}}/vlite-s8:{{.Values.tag}} --platform linux/amd64 --target api --file Dockerfile .
+  - build: -t {{.Run.Registry}}/vlite-s8:{{.Values.tag}} --platform linux/amd64 --target api --build-arg VLITE_IMAGE_TESTS=0 --build-arg VLITE_IMAGE_BINS=shipped --file Dockerfile .
     env:
       - DOCKER_BUILDKIT=1
     timeout: 14400

@@ -62,8 +62,9 @@ ruling's phase-1 manifest:
   or secret set, and no reader control container (F2e ruling 1); CR-HA-R1 adds back what it
   needs. There is no pins container and no reader input (decision 26).
 - (b, d) The image is the digest in the run-owned ACR recorded by the phase-1 receipt
-  (vlite.s8-image-receipt/3, s8-image.ps1) of the production Dockerfile target, built without
-  build arguments from a byte-exact worktree of candidateSha. The plan imports that ACR with
+  (vlite.s8-image-receipt/3, s8-image.ps1) of the production Dockerfile target, built with exactly
+  decision 20(b)'s amended build arguments (VLITE_IMAGE_TESTS=0, VLITE_IMAGE_BINS=shipped) from a
+  byte-exact worktree of candidateSha. The plan imports that ACR with
   its phase-1 creation identity and binds the phase-1 baseline by the receipt's hashes: phase 2
   never takes its own baseline, and starts only from that one plus exactly the run ACR.
 - (a, decision 23, ruling A) w0 is the disposable-v1 writer on the one seeded tenant:
@@ -247,6 +248,12 @@ $script:VLiteS8WriterImageRoot = '/data/writer-images'
 $script:VLiteS8RevisionSuffix = "\Ag$([int]$script:VLiteS8SecretGeneration)-[0-9a-f]{12}\z"
 $script:VLiteS8ImageRepository = 'vlite-s8'
 $script:VLiteS8DockerTarget = 'api'
+# Decision 20(b) as amended by the coordinator (2026-12-07): ACR run cc1 of the BuildKit task was OOM-killed (rustc SIGKILL)
+# compiling the build stage's in-image tests on the default 2-vCPU agent, so S8 builds with exactly these arguments, in this
+# order: CI's docker-job settings (ci.yml's docker env) and the Dockerfile's release-publishing ones. The suite runs natively
+# and in the docker job's test target at the exact candidate SHA, whose green CI precedes every go; only the five binaries
+# the image copies are built, with the same features.
+$script:VLiteS8ImageBuildArgs = @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped')
 $script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'runActor', 'candidateSha', 'harnessSha', 'image', 'collector',
     'protocolVersion', 'flags', 'slices', 'configurations', 'identity', 'infrastructure', 'bodies', 'documents', 'tools',
     'limits', 'retention', 'approvals', 'logWorkspaceCustomerId')
@@ -591,9 +598,14 @@ function Test-VLiteS8ImageReceipt($Receipt, $Inputs) {
     $ids = Get-VLiteS8RunIds $Inputs.runId
     if ($Receipt.registryId -cne $ids.registry -or $Receipt.loginServer -cne $ids.loginServer -or
         $Receipt.repository -cne $script:VLiteS8ImageRepository) { throw 'image receipt registry is not the run-owned ACR' }
-    # Decision 20(b): the production Dockerfile target with default build arguments only.
+    # Decision 20(b), as amended (2026-12-07): the production Dockerfile target with exactly the release-publishing build
+    # arguments, in order, each compared ordinally.
+    $buildArgs = $Receipt.buildArgs -is [array] -and $Receipt.buildArgs.Count -eq $script:VLiteS8ImageBuildArgs.Count
+    for ($i = 0; $buildArgs -and $i -lt $script:VLiteS8ImageBuildArgs.Count; $i++) {
+        $buildArgs = $Receipt.buildArgs[$i] -is [string] -and [string]::Equals($Receipt.buildArgs[$i], $script:VLiteS8ImageBuildArgs[$i], [StringComparison]::Ordinal)
+    }
     if ($Receipt.dockerfile -cne 'Dockerfile' -or $Receipt.target -cne $script:VLiteS8DockerTarget -or
-        $Receipt.buildArgs -isnot [array] -or $Receipt.buildArgs.Count -ne 0 -or $Receipt.platform -cne 'linux/amd64') {
+        -not $buildArgs -or $Receipt.platform -cne 'linux/amd64') {
         throw 'image receipt is not the production api build (decision 20b)'
     }
     if ($Receipt.digest -isnot [string] -or $Receipt.digest -cnotmatch '\Asha256:[0-9a-f]{64}\z' -or
