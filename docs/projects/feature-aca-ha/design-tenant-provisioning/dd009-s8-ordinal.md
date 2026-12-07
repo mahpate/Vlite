@@ -34,11 +34,14 @@ is clean. Same-line exemptions must be actual comment tokens and their per-file
 counts are pinned. There are **zero exemptions**, pinned to zero for every
 scanned non-pending module; no exception comments were added.
 
-Pending phase 2, and only these eight:
+Pending phase 2, and only these nine:
 `qualify-disposable-writer.ps1`, `s8-arm-transport.ps1`,
-`s8-c4-evidence.ps1`, `s8-evidence-store.ps1`, `s8-log-channel.ps1`,
-`s8-plan-commands.ps1`, `s8-driver-steps.ps1`, `s8-secrets.ps1`.
-All were left unchanged. D9 prerequisites is scanned, not pending, and neither
+`s8-c4-evidence.ps1`, `s8-checkpoint.ps1`, `s8-evidence-store.ps1`,
+`s8-log-channel.ps1`, `s8-plan-commands.ps1`, `s8-driver-steps.ps1`,
+`s8-secrets.ps1`.
+Phase 1 listed the other eight. `s8-checkpoint.ps1` (HW3's checkpoint) joined
+the list in `f19740b7`, the B-HW integration, after phase 1.
+Phase 1 edited none of them. D9 prerequisites is scanned, not pending, and neither
 its module nor suite was edited.
 
 ## Red and green
@@ -143,7 +146,7 @@ suffix/import-command recognition, HTTP media type and evidence-root containment
 Build environment lookup and Windows path deduplication retain their existing
 OrdinalIgnoreCase comparers because Windows names and paths are case-insensitive.
 Existing null/type/nonempty checks were retained; arrays are not joined to
-implement membership. The eight pending modules remain the phase-2 residual.
+implement membership. The nine pending modules remain the phase-2 residual.
 
 No commits, pushes or branch switches were made: the peer collection instruction
 overrides the brief's commit request. Scratch clones and mutants stayed under
@@ -190,7 +193,7 @@ candidate assembler. The pick was clean. The follow-up commit does four things.
   `3fec247b456ab4cb21a94c6675417fe16146cfbcb68c291f37de933b49ce10f4`, and 151 checks on both shells. W1b is
   unchanged. `ci.yml` runs this guard on Windows PowerShell 5.1 as well, so there are fifteen S8 suites.
 
-**Phase 2** owns the eight pending modules, and a rule R6 for maps. R6 refuses an empty `@{}` or
+**Phase 2** owns the nine pending modules, and a rule R6 for maps. R6 refuses an empty `@{}` or
 `[ordered]@{}` literal in a scanned module. A map that takes keys at run time states its comparer, and the
 JSON decoders in the pending modules follow these two.
 
@@ -361,6 +364,11 @@ Only `s8-ordinal.test.ps1` changes:
 Adding or removing a module now edits a list in the same commit, and R6 moves a module from `$pending` to `$scanned`
 when it converts it.
 
+**`$pending` only shrinks** (the coordinator's rule, after `6a89ecf9`). A new `s8-*.ps1` module goes into `$scanned`
+and passes the ordinal scan in the commit that adds it. It is never added to `$pending`. A pending module leaves the
+list only when R6 converts it. The pins alone don't enforce the direction, since a name added to `$pending` still
+matches them, so the guard checks it against a frozen list ([below](#phase-2-d3-pending-only-shrinks-2026-12-07)).
+
 **Red first, identical on both shells.** `98100077`'s guard passes four trees in which the scanned set changed. Each
 tree is a scratch copy of `ha/`'s top-level `.ps1` files:
 
@@ -396,3 +404,64 @@ are trees that don't match, and the new guard refuses each of them.
 **Residual.** The pending modules stay unscanned until R6 converts them, after the campaign. They are the class that
 batch 72b's review found in QDW's body allowlist (culture-aware `-ccontains` and `-cne`), which S7a is fixing in QDW
 itself.
+
+## Phase 2, D3: `$pending` only shrinks (2026-12-07)
+
+The review of `98100077` and `6a89ecf9` (D3, Low) found the coordinator's rule unenforced: a module listed in
+`$pending` is never scanned, and the guard passed one that broke the rules. The coordinator ruled: freeze the current
+nine names in a list that is never extended, and assert, ordinally and with fixtures, that every pending name is in it.
+R6's moves into `$scanned` must still pass.
+
+Only `s8-ordinal.test.ps1` changes:
+- **`$pendingFrozen`** holds the nine pending names at batch 73. Its comment says it is never extended.
+- **`Get-PendingGrowth`** names each pending name that isn't frozen (`not frozen: <name>`), comparing names ordinally.
+  A frozen name that is no longer pending passes: that is an R6 move.
+- **Seven fixtures** pin the function against the frozen list:
+  - the frozen nine;
+  - an R6 move (`s8-secrets.ps1` scanned);
+  - a new module listed pending (`s8-new.ps1`);
+  - a scanned module moved to pending (`s8-go.ps1`);
+  - a frozen name in another case, with a soft hyphen, and with a zero-width space.
+- **One assertion:** no pending name is outside the frozen list.
+
+**Judgment call: R6 takes a converted module's name out of `$pendingFrozen` too.** That shrinks the list, and never
+extends it. Otherwise a converted module could move back to `$pending`, unscanned, since its name would still be
+frozen, and that is the likeliest way for the rule to break: a converted module gains a violation and is parked
+instead of fixed. The ruling's moves still pass with or without the name taken out (P3, P3b below).
+
+**Red first, identical on both shells.** `6a89ecf9`'s guard passes both of the reviewer's trees. The new guard refuses
+them and passes the R6 moves. Each tree is a scratch copy of `ha/`'s top-level `.ps1` files, with the guard's own lists
+edited:
+
+| Tree | `6a89ecf9`'s guard | The new guard |
+|---|---|---|
+| unchanged | 218 checks passed | 226 checks passed |
+| P1: `s8-new.ps1`, with `$a -ceq 'x'`, listed in `$pending` | 220 checks passed, `10 pending` | `$pending only shrinks (the coordinator's ruling): a new module goes into $scanned: not frozen: s8-new.ps1` |
+| P2: `s8-go.ps1` moved from `$scanned` to `$pending` | 218 checks passed, `22 modules checked` | `...: not frozen: s8-go.ps1` |
+| P3: an R6 move: `s8-checkpoint.ps1` converted (here, replaced by a clean module) and moved to `$scanned` | 218 checks passed, `24 modules checked and 8 pending` | 226 checks passed, the same |
+| P3b: P3, its name also taken out of `$pendingFrozen` | (no frozen list) | 226 checks passed |
+| P4: after P3b, the converted module moved back to `$pending` | (no frozen list) | `...: not frozen: s8-checkpoint.ps1` |
+
+T1-T4 (T2-3's trees) still fail on the new guard, with T2-3's messages.
+
+**Green, both shells:** 226 checks: the 218, plus the seven fixtures and the assertion.
+
+**Mutants.** As in T2-3, each mutant runs as the guard in a scratch copy, on both shells. G01-G18 were killed, each by
+the same check on both shells, and the comment-only control G00 survived with 226 checks. 5.1 wraps a long message at
+its console width, so its deciding text is compared on the part before the wrap. G01-G11 are T2-3's, with unchanged
+deciding checks.
+
+| Mutant | Change | Killed by |
+|---|---|---|
+| G12, G13 | the frozen set compared with `OrdinalIgnoreCase`; with `InvariantCulture` | `pending growth for a frozen name in another case`; `... with a soft hyphen` (got `''`) |
+| G14 | the function's check deleted | `pending growth for a new module listed pending` |
+| G15 | the assertion reads `$scanned`, not `$pending` | `$pending only shrinks ...: not frozen: s8-acceptor-policy.ps1; ...`, all 23 |
+| G16 | `s8-go.ps1` added to the frozen list | `pending growth for a scanned module moved to pending` |
+| G17 | `s8-new.ps1` added to the frozen list | `pending growth for a new module listed pending` |
+| G18 | the pending list must be the whole frozen list | `pending growth for an R6 move ...: got 'not pending: s8-secrets.ps1', wanted ''` |
+
+Deleting the assertion is not in the table: on a tree whose pending names are all frozen, such a guard still passes.
+P1, P2 and P4 are trees whose aren't, and the new guard refuses each of them.
+
+**Residual.** A commit can extend the frozen list along with `$pending`, and the guard can't tell. The fixtures catch
+it only for the two names they use (G16, G17). The list's comment and review hold that edit.

@@ -3,6 +3,13 @@ $ErrorActionPreference = 'Stop'
 $pending = @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-c4-evidence.ps1', 's8-checkpoint.ps1',
     's8-evidence-store.ps1', 's8-log-channel.ps1', 's8-plan-commands.ps1',
     's8-driver-steps.ps1', 's8-secrets.ps1')
+# The coordinator's ruling (batch 73): `$pending` only shrinks. These are its nine at batch 73, and this list is never
+# extended: a new module goes into `$scanned` and passes the scan. When R6 converts a module, it moves it from
+# `$pending` to `$scanned` and takes its name out of this list too, so a converted module can't move back. Every
+# pending name must be one of these.
+$pendingFrozen = @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-c4-evidence.ps1',
+    's8-checkpoint.ps1', 's8-evidence-store.ps1', 's8-log-channel.ps1', 's8-plan-commands.ps1', 's8-driver-steps.ps1',
+    's8-secrets.ps1')
 # T2-3 (batch 72's lane-2 review): the exact modules the guard checks; the pending ones above are only parsed. The files
 # it finds must be exactly these and the pending ones, so a module added, removed, renamed or moved changes a list in
 # the same commit, and R6 moves a pending module here when it converts it.
@@ -84,6 +91,13 @@ function Get-ModuleDrift([string[]]$Found, [string[]]$Listed) {
     foreach ($name in $Found) { $null = $foundSet.Add($name) }
     foreach ($name in $Listed) { if (-not $foundSet.Contains($name)) { "missing: $name" } }
     foreach ($name in $Found) { if (-not $listedSet.Contains($name)) { "unlisted: $name" } }
+}
+function Get-PendingGrowth([string[]]$Pending, [string[]]$Frozen) {
+    # The coordinator's ruling: each pending name is one of the frozen names, by ordinal name. A module R6 has moved to
+    # `$scanned` is simply no longer pending.
+    $frozenSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $Frozen) { $null = $frozenSet.Add($name) }
+    foreach ($name in $Pending) { if (-not $frozenSet.Contains($name)) { "not frozen: $name" } }
 }
 function Get-OrdinalViolations($Ast, [string]$Text) {
     $fixtureTokens = $null; $fixtureErrors = $null
@@ -240,6 +254,21 @@ foreach ($case in @(
     $drift = @(Get-ModuleDrift $case[1] $case[2]) -join '|'
     Assert ([string]::Equals($drift, $case[3], [StringComparison]::Ordinal)) "module drift for $($case[0]): got '$drift', wanted '$($case[3])'"
 }
+# The ruling: `$pending` only shrinks. Its names are the frozen nine's, by ordinal name, and an R6 move leaves fewer.
+$withoutSecrets = @($pendingFrozen | Where-Object { -not [string]::Equals($_, 's8-secrets.ps1', [StringComparison]::Ordinal) })
+foreach ($case in @(
+        @('the frozen nine', $pendingFrozen, ''),
+        @('an R6 move: s8-secrets.ps1 converted and scanned', $withoutSecrets, ''),
+        @('a new module listed pending', (@($pendingFrozen) + 's8-new.ps1'), 'not frozen: s8-new.ps1'),
+        @('a scanned module moved to pending', (@($pendingFrozen) + 's8-go.ps1'), 'not frozen: s8-go.ps1'),
+        @('a frozen name in another case', @('S8-secrets.ps1'), 'not frozen: S8-secrets.ps1'),
+        @('a frozen name with a soft hyphen', @('s8-secrets.ps1' + [char]0x00AD), "not frozen: s8-secrets.ps1$([char]0x00AD)"),
+        @('a frozen name with a zero-width space', @('s8-secrets.ps1' + [char]0x200B), "not frozen: s8-secrets.ps1$([char]0x200B)"))) {
+    $growth = @(Get-PendingGrowth $case[1] $pendingFrozen) -join '|'
+    Assert ([string]::Equals($growth, $case[2], [StringComparison]::Ordinal)) "pending growth for $($case[0]): got '$growth', wanted '$($case[2])'"
+}
+$growth = @(Get-PendingGrowth $pending $pendingFrozen)
+Assert ($growth.Count -eq 0) "`$pending only shrinks (the coordinator's ruling): a new module goes into `$scanned`: $($growth -join '; ')"
 # The modules found are exactly the pinned ones, checked and pending, each listed once.
 $discovered = @(foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -File) { if (Test-ScannedModule $file.Name) { $file.Name } })
 $drift = @(Get-ModuleDrift $discovered (@($scanned) + @($pending)))
