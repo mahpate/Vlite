@@ -7,6 +7,7 @@ passes them in with the plan and the C4 retention.
 
 New-VLiteS8CampaignSeams -Transport -LogChannel -Plan -Retention -> exactly these six scriptblocks:
   ArmGet @{ kind = 'revisions' | 'app'; role = 'w0' | 'gw' } -> @{ status; bytes; evidence }: the app's revisions list, or the app
+  ArmGet @{ kind = 'executions'; job }      -> @{ status; bytes; evidence }: one of the plan's request jobs' executions list
   ReadReplicas @{ role; revision }          -> @{ status; bytes; evidence }: that revision's replicas list
   Fault @{ method = 'POST'; path }           -> @{ StatusCode; evidence }: one revision action
   ReadConsole @{ app; query; notBeforeUtc }  -> @{ rows; evidence }: the rows of one of w0's console reads
@@ -20,10 +21,11 @@ Get-VLiteS8CampaignConsoleQueryUrls Plan     -> the console reads' plan-form URL
   Assert-VLiteS8FaultActionScope (decision 21). The revision is one that the app's latest revisions list named.
   Anything else refuses before any request. The seams refuse to be built unless the transport names exactly this run's
   w0 and gw as its fault apps (-RunFaultIds), so a Rehearsal, Image or ReadDelete transport is never used.
-- Reads are GETs only: this run's two apps, their revisions lists, and the replicas of a revision a list named. A
-  console read is one of w0's fixed (app, markers) pairs below, or the refusal line of an execution of one of the
-  plan's xfer or stage request jobs (option A), sent as its plan-form URL with only its execution and timespan filled
-  in. No answer, a 408, a 429 or a 5xx is tried again 15 seconds later, three GETs in all; anything else refuses.
+- Reads are GETs only: this run's two apps, their revisions lists, the replicas of a revision a list named, and the
+  executions list of each of the plan's request jobs, whose bytes row 14 judges. A console read is one of w0's fixed
+  (app, markers) pairs below, or the refusal line of an execution of one of the plan's xfer or stage request jobs
+  (option A), sent as its plan-form URL with only its execution and timespan filled in. No answer, a 408, a 429 or a
+  5xx is tried again 15 seconds later, three GETs in all; anything else refuses.
 - Each ARM exchange's intent ({intent: {method, path}}, canonical) is retained before the transport is called, and its
   response's exact bytes after; a console read's query text before, and its deciding response's bytes after. All are
   create-only C4 objects (New-VLiteS8C4Artifact), and each result's evidence lists their ArtifactRefs. An intent never
@@ -31,9 +33,11 @@ Get-VLiteS8CampaignConsoleQueryUrls Plan     -> the console reads' plan-form URL
 - Fail closed (F1, the coordinator's ruling): only a genuine no-answer failure is no answer (Test-VLiteS8CampaignSeamNoAnswer:
   a body past its deadline, an answer that came but can't be used (malformed, undecodable or oversized), or an HTTP, I/O
   or cancellation error, but never a file or an assembly that didn't load). It returns no status (no StatusCode for
-  Fault) with the intent's evidence, as does a malformed answer or a list that names a further page; nothing fabricates
-  one. S2 reads a missing status as unreadable and a missing StatusCode as an unknown outcome. Any other failure below a
-  seam (the go, a sender's gate, its token, a transport's refusal, a load failure, any other error) refuses.
+  Fault) with the intent's evidence, as does a malformed answer or a revisions or replicas list that names a further
+  page; nothing fabricates one. An executions list comes back as it came, a further page too: S2 reads that as
+  unreadable. S2 reads a missing status as unreadable and a missing StatusCode as an unknown outcome. Any other
+  failure below a seam (the go, a sender's gate, its token, a transport's refusal, a load failure, any other error)
+  refuses.
 - Every refusal is a fixed `s8_campaign_seam_refused: <name>` and echoes no input. The one stop after a sent request is
   Fault's, when its answered POST's response can't be retained: `s8_campaign_seam_stopped: the POST was sent and
   answered <status>, but its response was not retained`.
@@ -159,6 +163,29 @@ function Get-VLiteS8CampaignRefusalReads($Plan) {
     return ,$reads.ToArray()
 }
 
+function Get-VLiteS8CampaignRequestJobs($Plan) {
+    # ArmGet's executions reads (the coordinator's ruling, batch 73): the plan's request jobs, each entry of its resources
+    # with a request step, by the plan's own resources and in its order, never by a name pattern, as option A's reads
+    # are. Returns each job's name -> its executions list's path, Get-VLiteS8ArmJobPath's, as -Mode Plan lists it
+    # (Get-VLiteS8CampaignCommands, campaign-driver). An entry whose step is not a request step's (VLiteS8RequestSteps),
+    # whose name is not text, whose ID is not exactly the run's job of that name, or a job named twice, refuses the plan.
+    # The resources are a list: Get-VLiteS8CampaignRefusalReads admitted them first.
+    $steps = [string[]]@(foreach ($step in $script:VLiteS8RequestSteps) { $step.step })
+    $jobs = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in @($Plan['resources'])) {
+        if ($entry -isnot [Collections.IDictionary] -or $null -eq $entry['requestStep']) { continue }
+        $job = $entry['name']
+        if ([Array]::IndexOf($steps, $entry['requestStep']) -lt 0) { throw 's8_campaign_seam_refused: plan' }
+        if ($job -isnot [string] -or $jobs.ContainsKey($job)) { throw 's8_campaign_seam_refused: plan' }
+        if (-not (Test-VLiteS8CampaignSeamText $entry['id'] "$script:VLiteS8Root/providers/Microsoft.App/jobs/$job")) { throw 's8_campaign_seam_refused: plan' }
+        $path = $null
+        try { $path = Get-VLiteS8ArmJobPath $entry['id'] 'executions' } catch { $path = $null }
+        if ($null -eq $path) { throw 's8_campaign_seam_refused: plan' }
+        $jobs[$job] = $path
+    }
+    return ,$jobs
+}
+
 function Get-VLiteS8CampaignSeamWindow($Plan) {
     # The run's own window, in whole seconds: the plan's active window, limits.activeSeconds, which phase 2 admits only
     # above zero and at most VLiteS8CapacityActiveSeconds (8 h), rounded down as the rehearsal's gate takes it. A window
@@ -241,25 +268,44 @@ function Update-VLiteS8CampaignSeamRevisions($Seams, [string]$Role, $Read) {
 }
 
 function Invoke-VLiteS8CampaignArmGet($Seams, $Request) {
-    # A GET of this run's w0 or gw: its revisions list, or the app itself (an exact GET, which the transport admits only
-    # as an explicit, pinned GET).
-    Assert-VLiteS8CampaignSeamRequest $Request @('kind', 'role')
-    $role = Get-VLiteS8CampaignSeamRole $Request['role']
-    $id = $Seams.Apps[$role]
-    if (Test-VLiteS8CampaignSeamText $Request['kind'] 'revisions') {
-        $path = "$id/revisions?api-version=$($Seams.Api)"
-        $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path
-        $read = Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadRaw'; path = $path }) $requestRef -List
-        Update-VLiteS8CampaignSeamRevisions $Seams $role $read
-        return $read
-    }
-    if (Test-VLiteS8CampaignSeamText $Request['kind'] 'app') {
-        $path = "$($id)?api-version=$($Seams.Api)"
-        $appRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path
-        return (Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadRaw'; method = 'GET'; path = $path
-            subscriptionId = $script:VLiteS8Subscription; resourceGroup = $script:VLiteS8Group }) $appRef)
+    # ArmGet's kinds: by role, a GET of this run's w0 or gw, its revisions list or the app itself (an exact GET, which the
+    # transport admits only as an explicit, pinned GET); by job, a request job's executions list. Any other kind refuses.
+    if (Test-VLiteS8CampaignSeamField $Request 'job') {
+        Assert-VLiteS8CampaignSeamRequest $Request @('kind', 'job')
+        if (Test-VLiteS8CampaignSeamText $Request['kind'] 'executions') { return (Invoke-VLiteS8CampaignListExecutions $Seams $Request['job']) }
+    } else {
+        Assert-VLiteS8CampaignSeamRequest $Request @('kind', 'role')
+        $role = Get-VLiteS8CampaignSeamRole $Request['role']
+        $id = $Seams.Apps[$role]
+        if (Test-VLiteS8CampaignSeamText $Request['kind'] 'revisions') {
+            $path = "$id/revisions?api-version=$($Seams.Api)"
+            $requestRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path
+            $read = Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadRaw'; path = $path }) $requestRef -List
+            Update-VLiteS8CampaignSeamRevisions $Seams $role $read
+            return $read
+        }
+        if (Test-VLiteS8CampaignSeamText $Request['kind'] 'app') {
+            $path = "$($id)?api-version=$($Seams.Api)"
+            $appRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path
+            return (Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadRaw'; method = 'GET'; path = $path
+                subscriptionId = $script:VLiteS8Subscription; resourceGroup = $script:VLiteS8Group }) $appRef)
+        }
     }
     throw 's8_campaign_seam_refused: kind'
+}
+
+function Invoke-VLiteS8CampaignListExecutions($Seams, $Job) {
+    # ArmGet's executions kind (the coordinator's ruling, batch 73): one GET of a request job's executions list, so that
+    # row 14 (campaign-driver) keeps the bytes whose names it judges. The job is one of the plan's request jobs, by its
+    # name (Get-VLiteS8CampaignRequestJobs). Retained and classified as the revisions list is: its intent before the
+    # transport is called, then its response's exact bytes, and no answer (F1) is no status. Any status, a 404 too, is
+    # an answer, and a list that names a further page comes back as it came: no other page is read, and S2 reads it as
+    # unreadable.
+    $path = $null
+    if ($Job -is [string]) { $null = $Seams.Jobs.TryGetValue($Job, [ref]$path) }
+    if ($null -eq $path) { throw 's8_campaign_seam_refused: job' }
+    $executionsRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path
+    return (Complete-VLiteS8CampaignSeamExchange $Seams ([ordered]@{ action = 'ReadRaw'; path = $path }) $executionsRef)
 }
 
 function Invoke-VLiteS8CampaignReadReplicas($Seams, $Request) {
@@ -430,6 +476,7 @@ function New-VLiteS8CampaignSeams {
     $reads = Get-VLiteS8CampaignConsoleReads $Plan
     $refusals = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($read in (Get-VLiteS8CampaignRefusalReads $Plan)) { $refusals[$read.job] = $read }
+    $jobs = Get-VLiteS8CampaignRequestJobs $Plan
     $window = Get-VLiteS8CampaignSeamWindow $Plan
     if (-not [string]::Equals($LogChannel.WorkspaceCustomerId, $Plan['logWorkspaceCustomerId'], [StringComparison]::Ordinal)) {
         throw 's8_campaign_seam_refused: channel'
@@ -469,7 +516,7 @@ function New-VLiteS8CampaignSeams {
     }
     $seams = @{ Transport = $Transport; Channel = $LogChannel; Plan = $Plan; Retention = $Retention; Api = $script:VLiteS8ArmApi['Microsoft.App/containerApps']
         Apps = $apps; Names = $names; Observed = $observed; FaultPaths = $faultPaths; Console = $console; ConsoleApps = $consoleApps
-        Refusals = $refusals; WindowSeconds = $window; ConsoleColumns = $consoleColumns; RefusalColumns = $refusalColumns }
+        Refusals = $refusals; Jobs = $jobs; WindowSeconds = $window; ConsoleColumns = $consoleColumns; RefusalColumns = $refusalColumns }
     return [ordered]@{
         ArmGet = { param($Request) Invoke-VLiteS8CampaignArmGet $seams $Request }.GetNewClosure()
         ReadReplicas = { param($Request) Invoke-VLiteS8CampaignReadReplicas $seams $Request }.GetNewClosure()

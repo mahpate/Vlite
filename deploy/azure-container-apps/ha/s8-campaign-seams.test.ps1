@@ -2,7 +2,8 @@
 # DD-009 S8 campaign seams (s8-campaign-seams.ps1, dd009-s8-campaign-seams.md), offline. First the transport's batch-73
 # actions (-RunFaultIds, RevisionAction, ReadReplicas, RunFaultTargets and Invoke-VLiteS8Arm's revision POST), then the
 # six seams over a real Run transport on a fake ARM, a fake log channel and a fake retention, and S2's S8-01 repetition
-# end to end through them; then the review of 429b05ff (F1 fail closed, F2, F3) and option A's step-refusal reads.
+# end to end through them; then the review of 429b05ff (F1 fail closed, F2, F3), option A's step-refusal reads and
+# ArmGet's executions reads.
 # -Mutants runs every mutant in memory, against both sources: no mutant touches the checkout or needs a second process.
 # -MutantIds runs only the named ones. -Sections runs only the named section functions, each to its end, and names every
 # one that fails (a red run); with -Mutants, each mutant runs only those sections.
@@ -76,6 +77,12 @@ $refusalQuery = Get-VLiteS8CampaignStepRefusalQuery $xfer0 $execution
 $refusalColumns = @(@('TimeGenerated', 'datetime'), @('JobName', 'string'), @('ContainerGroupName', 'string'), @('Log', 'string'), @('_ResourceId', 'string'),
     @('IngestedTime', 'datetime'))
 $lineRefused = '{"error":"transfer_request_stale: the request names another generation"}'
+# ArmGet's executions kind (the coordinator's ruling, batch 73): the plan's 14 request jobs, in plan order, and a work
+# job's executions list, by the path S2's -Mode Plan lists for row 14.
+$requestJobs = @(foreach ($entry in $plan.resources) { if ($null -ne $entry['requestStep']) { $entry['name'] } })
+$work0 = "vha-s8-$runId-drv-work-0"
+$jobsApi = $script:VLiteS8ArmApi['Microsoft.App/jobs']
+$work0Executions = "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/$work0/executions?api-version=$jobsApi"
 
 # A fake ARM behind the real transport: each request is recorded, then answered by its "<method> <path>" (an answer, or
 # a scriptblock that returns one), else 404. Refuse (a message, or a scriptblock that throws) fails every request before
@@ -977,8 +984,9 @@ function Test-SeamsReviewFixes {
         @('ArmGet''s revisions read', 'GET', $listPath, { param($s) & $s.ArmGet @{ kind = 'revisions'; role = 'w0' } }, $false),
         @('ArmGet''s app read', 'GET', $appPath, { param($s) & $s.ArmGet @{ kind = 'app'; role = 'w0' } }, $false),
         @('ReadReplicas', 'GET', $replicasPath, { param($s) & $s.ReadReplicas @{ role = 'w0'; revision = $w0Rev } }, $true),
-        @('Fault', 'POST', $restart, { param($s) & $s.Fault @{ method = 'POST'; path = $restart } }, $true))
-    # A fake ARM that answers all four, fresh seams over it and a fresh retention, and what that retention kept.
+        @('Fault', 'POST', $restart, { param($s) & $s.Fault @{ method = 'POST'; path = $restart } }, $true),
+        @('ArmGet''s executions read', 'GET', $work0Executions, { param($s) & $s.ArmGet @{ kind = 'executions'; job = $work0 } }, $false))
+    # A fake ARM that answers all five, fresh seams over it and a fresh retention, and what that retention kept.
     $newArm = {
         param([bool]$List)
         $world = New-World
@@ -986,6 +994,7 @@ function Test-SeamsReviewFixes {
         $world.Answers["GET $appPath"] = (New-Answer 200 ('{"id":"' + $w0 + '","name":"' + $w0Name + '","properties":{}}'))
         $world.Answers["GET $replicasPath"] = (New-Answer 200 '{"value":[]}')
         $world.Answers["POST $restart"] = (New-Answer 202 '')
+        $world.Answers["GET $work0Executions"] = (New-Answer 200 '{"value":[]}')
         $channel = New-Channel
         $seams = New-Seams (New-RunTransport $world) $channel (New-Retention)
         if ($List) { $null = & $seams.ArmGet @{ kind = 'revisions'; role = 'w0' } }
@@ -1078,8 +1087,8 @@ function Test-SeamsReviewFixes {
             Same $channel.Urls.Count 1 "$($form[0]): it is not tried again"
         }
     }
-    $cases['F2: ArmGet''s app read and ReadReplicas retain their intent before any GET'] = {
-        foreach ($call in @($calls[1], $calls[2])) {
+    $cases['F2: ArmGet''s app and executions reads and ReadReplicas retain their intent before any GET'] = {
+        foreach ($call in @($calls[1], $calls[2], $calls[4])) {
             $arm = & $newArm $call[4]
             $sent = $arm.World.Requests.Count
             $script:PublishThrows = $true
@@ -1094,6 +1103,7 @@ function Test-SeamsReviewFixes {
         foreach ($case in @(
                 @('Fault', @{ method = 'POST'; path = $restart; body = '{}'; Count = 2; Keys = @('method', 'path') }, 'Fault'),
                 @('ArmGet', @{ kind = 'revisions'; role = 'w0'; path = $appPath; Count = 2; Keys = @('kind', 'role') }, 'ArmGet'),
+                @('ArmGet''s executions form', @{ kind = 'executions'; job = $work0; role = 'w0'; Count = 2; Keys = @('kind', 'job') }, 'ArmGet'),
                 @('ReadReplicas', @{ role = 'w0'; revision = $w0Rev; kind = 'x'; Count = 2; Keys = @('role', 'revision') }, 'ReadReplicas'),
                 @('ReadConsole''s w0 form', @{ app = $w0Name; query = (Get-VLiteS8CampaignConsoleQuery $w0Name $w0Pair); notBeforeUtc = $notBefore; url = 'x'; Count = 3
                     Keys = @('app', 'query', 'notBeforeUtc') }, 'ReadConsole'),
@@ -1345,6 +1355,132 @@ function Test-SeamsStepRefusal {
     if ($failures.Count -gt 0) { throw "step-refusal reads: $($failures.Count) of $($cases.Count) failed: $($failures -join ' || ')" }
 }
 
+function Test-SeamsExecutions {
+    # 17. ArmGet's executions kind (the coordinator's ruling, batch 73): row 14 (campaign-driver) judges each request
+    # job's executions list, so the seam reads it and keeps the bytes. A request names one of the plan's request jobs by
+    # its name; the seam sends one GET of that job's executions path (Get-VLiteS8ArmJobPath), the one S2's -Mode Plan
+    # lists, and answers as the revisions read does, except that a list naming a further page comes back as it came.
+    # Section 15 runs every refusal and no-answer kind below it, its write-ahead and its Count and Keys fields. Each case
+    # runs even after another fails.
+    $failures = [Collections.Generic.List[string]]::new()
+    $cases = [ordered]@{}
+    $body = '{"value":[{"name":"' + $work0 + '-a1b2c","properties":{"status":"Succeeded"}}]}'
+    $newSeams = {
+        param($Plan = $plan)
+        $world = New-World
+        $seams = New-VLiteS8CampaignSeams -Transport (New-RunTransport $world) -LogChannel (New-Channel).Channel -Plan $Plan -Retention (New-Retention)
+        return @{ World = $world; Seams = $seams }
+    }
+    # A copy of the plan whose resources Change rewrites: it gets a fresh copy of each entry, and returns the list.
+    $withResources = {
+        param([scriptblock]$Change)
+        $copy = [ordered]@{}
+        foreach ($key in @($plan.Keys)) { $copy[$key] = $plan[$key] }
+        $entries = @(foreach ($entry in $plan.resources) { $clone = @{}; foreach ($key in @($entry.Keys)) { $clone[$key] = $entry[$key] }; $clone })
+        $copy['resources'] = @(& $Change $entries)
+        return $copy
+    }
+    $jobId = { param([string]$Name) return "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/$Name" }
+    $cases['E: a request job''s executions list, by its path, retained as the revisions list is'] = {
+        $box = & $newSeams
+        $box.World.Answers["GET $work0Executions"] = (New-Answer 200 $body)
+        $read = & $box.Seams.ArmGet @{ kind = 'executions'; job = $work0 }
+        Same (Get-Keys $read) 'bytes,evidence,status' 'an executions read'
+        Assert ($read.status -is [int] -and $read.bytes -is [byte[]]) 'its status is an int and its bytes a byte[]'
+        Same "$($read.status) $(Get-Text $read.bytes)" "200 $body" 'the job''s executions list, exactly'
+        Same (Get-Sent $box.World) "GET $work0Executions" 'one GET of its executions list'
+        Same (Get-Evidence $read) "$(Get-RequestRef 'GET' $work0Executions)|$(Get-Ref (Get-Utf8 $body) 'application/json')" 'its intent, then its response''s exact bytes'
+        Same (Get-Published) "$(Get-ObjectName (Get-IntentBytes 'GET' $work0Executions)) application/json|$(Get-ObjectName (Get-Utf8 $body)) application/json" 'both retained, the intent first'
+    }
+    $cases['E: each of the plan''s 14 request jobs is read by the path S2 lists for row 14, and a 404 is an answer'] = {
+        $box = & $newSeams
+        $listed = @(foreach ($command in (Get-VLiteS8CampaignCommands $plan)) {
+            if ([string]::Equals([string]$command.step, 'campaign-driver', [StringComparison]::Ordinal)) { "$($command.method) $($command.path)" }
+        })
+        Same "$($requestJobs.Count) $($listed.Count)" '14 14' 'the plan''s 14 request jobs, and S2''s 14 listed reads'
+        foreach ($job in $requestJobs) {
+            $read = & $box.Seams.ArmGet @{ kind = 'executions'; job = $job }
+            Same "$($read.status) $(Get-Text $read.bytes) $(@($read.evidence).Count)" '404 {"error":{"code":"ResourceNotFound","message":"fixture"}} 2' "$job's list, answered 404"
+        }
+        Same (Get-Sent $box.World) ($listed -join '|') 'one GET each, S2''s listed command, in plan order'
+    }
+    $cases['E: a list that names a further page comes back as it came, and no other page is read'] = {
+        $box = & $newSeams
+        $paged = '{"value":[{"name":"' + $work0 + '-a1b2c"}],"nextLink":"https://management.azure.com/x?api-version=2024-03-01&$skiptoken=a"}'
+        $box.World.Answers["GET $work0Executions"] = (New-Answer 200 $paged)
+        $read = & $box.Seams.ArmGet @{ kind = 'executions'; job = $work0 }
+        Same (Get-Keys $read) 'bytes,evidence,status' 'a paged list keeps its status and bytes'
+        Same "$($read.status) $(Get-Text $read.bytes) $(Get-Evidence $read)" "200 $paged $(Get-RequestRef 'GET' $work0Executions)|$(Get-Ref (Get-Utf8 $paged) 'application/json')" 'its status and exact bytes, both retained'
+        Same $box.World.Requests.Count 1 'one GET'
+    }
+    $cases['E: any other job refuses job, and a wrong kind or field refuses, sending and retaining nothing'] = {
+        $box = & $newSeams
+        $notDictionary = [Collections.Specialized.NameValueCollection]::new()
+        $notDictionary.Add('kind', 'executions')
+        $notDictionary.Add('job', $work0)
+        foreach ($case in @(
+                @('job', 'the driver job', @{ kind = 'executions'; job = "vha-s8-$runId-drv" }),
+                @('job', 'a driver step''s job', @{ kind = 'executions'; job = "vha-s8-$runId-drv-seed" }),
+                @('job', 'a fourth work job', @{ kind = 'executions'; job = "vha-s8-$runId-drv-work-3" }),
+                @('job', 'another run''s work job', @{ kind = 'executions'; job = 'vha-s8-ffffffffffff-drv-work-0' }),
+                @('job', 'w0', @{ kind = 'executions'; job = $w0Name }),
+                @('job', 'the job in capitals', @{ kind = 'executions'; job = $work0.ToUpperInvariant() }),
+                @('job', 'a padded job', @{ kind = 'executions'; job = "$work0 " }),
+                @('job', 'the job''s ID', @{ kind = 'executions'; job = (& $jobId $work0) }),
+                @('job', 'an empty job', @{ kind = 'executions'; job = '' }),
+                @('job', 'no job', @{ kind = 'executions'; job = $null }),
+                @('job', 'a job array', @{ kind = 'executions'; job = @($work0) }),
+                @('job', 'a number', @{ kind = 'executions'; job = 5 }),
+                @('kind', 'the revisions kind', @{ kind = 'revisions'; job = $work0 }),
+                @('kind', 'Executions', @{ kind = 'Executions'; job = $work0 }),
+                @('kind', 'no kind', @{ kind = $null; job = $work0 }),
+                @('kind', 'a kind array', @{ kind = @('executions'); job = $work0 }),
+                @('kind', 'a role, not a job', @{ kind = 'executions'; role = 'w0' }),
+                @('request', 'a role as well', @{ kind = 'executions'; job = $work0; role = 'w0' }),
+                @('request', 'no kind field', @{ job = $work0 }),
+                @('request', 'a field''s case', @{ Kind = 'executions'; job = $work0 }),
+                @('request', 'the job field''s case', @{ kind = 'executions'; Job = $work0 }),
+                @('request', 'a path', @{ kind = 'executions'; job = $work0; path = $work0Executions }),
+                @('request', 'a collection that is not a dictionary', $notDictionary))) {
+            Same (Get-Failure { & $box.Seams.ArmGet $case[2] }) "s8_campaign_seam_refused: $($case[0])" "an executions read with $($case[1])"
+        }
+        Same "$($box.World.Requests.Count) $($script:Published.Count)" '0 0' 'no refused read sent or retained anything'
+    }
+    $cases['E: a lost answer is no status, with its intent''s evidence, after one GET'] = {
+        $box = & $newSeams
+        $box.World.Throw = { throw [IO.IOException]::new('fixture: the connection dropped') }
+        $read = & $box.Seams.ArmGet @{ kind = 'executions'; job = $work0 }
+        Same "$(Get-Keys $read) $(Get-Evidence $read) $($box.World.Requests.Count)" "evidence $(Get-RequestRef 'GET' $work0Executions) 1" 'a lost answer'
+    }
+    $cases['E: the request jobs are the plan''s own; a malformed one refuses the plan'] = {
+        $without = & $withResources { param($e) $e | Where-Object { -not [string]::Equals([string]$_['name'], "vha-s8-$runId-drv-suffix-2", [StringComparison]::Ordinal) } }
+        $box = & $newSeams $without
+        Same (Get-Failure { & $box.Seams.ArmGet @{ kind = 'executions'; job = "vha-s8-$runId-drv-suffix-2" } }) 's8_campaign_seam_refused: job' 'a plan without suffix-2: its read refuses'
+        Same (& $box.Seams.ArmGet @{ kind = 'executions'; job = "vha-s8-$runId-drv-suffix-1" }).status 404 'suffix-1 is still read'
+        $extra = & $withResources { param($e) $e; @{ id = (& $jobId "vha-s8-$runId-drv-x"); type = 'Microsoft.App/jobs'; name = "vha-s8-$runId-drv-x"; parentId = $script:VLiteS8Root; role = 'drv'; requestStep = 'work'; n = 3 } }
+        $box = & $newSeams $extra
+        Same (& $box.Seams.ArmGet @{ kind = 'executions'; job = "vha-s8-$runId-drv-x" }).status 404 'a plan''s further work job is read, by the plan, not a name pattern'
+        $work = "vha-s8-$runId-drv-work-1"
+        foreach ($case in @(
+                @('a work job named twice', { param($e) $e; @{ id = (& $jobId $work0); type = 'Microsoft.App/jobs'; name = $work0; parentId = $script:VLiteS8Root; role = 'drv'; requestStep = 'work'; n = 0 } }),
+                @('a step that is no request step''s', { param($e) foreach ($x in $e) { if ([string]::Equals([string]$x['name'], $work, [StringComparison]::Ordinal)) { $x['requestStep'] = 'image' }; $x } }),
+                @('a step in capitals', { param($e) foreach ($x in $e) { if ([string]::Equals([string]$x['name'], $work, [StringComparison]::Ordinal)) { $x['requestStep'] = 'Work' }; $x } }),
+                @('a step array', { param($e) foreach ($x in $e) { if ([string]::Equals([string]$x['name'], $work, [StringComparison]::Ordinal)) { $x['requestStep'] = @('work') }; $x } }),
+                @('a job whose ID is another job''s', { param($e) foreach ($x in $e) { if ([string]::Equals([string]$x['name'], $work, [StringComparison]::Ordinal)) { $x['id'] = (& $jobId $work0) }; $x } }),
+                @('a job whose ID is in another group', { param($e) foreach ($x in $e) { if ([string]::Equals([string]$x['name'], $work, [StringComparison]::Ordinal)) { $x['id'] = "/subscriptions/x/resourceGroups/other/providers/Microsoft.App/jobs/$work" }; $x } }),
+                @('a job with no ID', { param($e) foreach ($x in $e) { if ([string]::Equals([string]$x['name'], $work, [StringComparison]::Ordinal)) { $x.Remove('id') }; $x } }),
+                @('a job named as an array', { param($e) foreach ($x in $e) { if ([string]::Equals([string]$x['name'], $work, [StringComparison]::Ordinal)) { $x['name'] = @($work) }; $x } }),
+                @('a job outside the job grammar', { param($e) $e; @{ id = (& $jobId 'Bad_Job'); type = 'Microsoft.App/jobs'; name = 'Bad_Job'; parentId = $script:VLiteS8Root; role = 'drv'; requestStep = 'work'; n = 3 } }),
+                @('a job name too long', { param($e) $e; @{ id = (& $jobId ('j' * 33)); type = 'Microsoft.App/jobs'; name = ('j' * 33); parentId = $script:VLiteS8Root; role = 'drv'; requestStep = 'suffix'; n = 3 } }))) {
+            Same (Get-Failure { & $newSeams (& $withResources $case[1]) }) 's8_campaign_seam_refused: plan' "a plan with $($case[0])"
+        }
+    }
+    foreach ($name in @($cases.Keys)) {
+        try { $null = & $cases[$name] } catch { $failures.Add("$name : $($_.Exception.Message)") }
+    }
+    if ($failures.Count -gt 0) { throw "executions reads: $($failures.Count) of $($cases.Count) failed: $($failures -join ' || ')" }
+}
+
 function Invoke-SeamsSuite {
     Test-CampaignTransport
     Test-SeamsBuild
@@ -1356,6 +1492,7 @@ function Invoke-SeamsSuite {
     Test-SeamsCampaign
     Test-SeamsReviewFixes
     Test-SeamsStepRefusal
+    Test-SeamsExecutions
 }
 
 if ($Sections.Count -gt 0 -and -not $Mutants) {
@@ -1556,6 +1693,23 @@ A30 @@ seams @@ $template = $read.url.Substring(0, $read.url.Length - $script:VL
 A31 @@ seams @@ if ($null -eq $read) { throw 's8_campaign_seam_refused: console job' } @@ <nothing>
 A32 @@ seams @@ -not ([double]$value -ge 1 -and [double]$value -le [double]$script:VLiteS8CapacityActiveSeconds) @@ ([double]$value -lt 1 -or [double]$value -gt [double]$script:VLiteS8CapacityActiveSeconds)
 A33 @@ seams @@ if ($Plan['limits'] -is [Collections.IDictionary]) { $value = $Plan['limits']['activeSeconds'] } @@ $value = $Plan['limits']['activeSeconds']
+X01 @@ seams @@ if ([Array]::IndexOf($steps, $entry['requestStep']) -lt 0) { throw 's8_campaign_seam_refused: plan' } @@ <nothing>
+X02 @@ seams @@ [Array]::IndexOf($steps, $entry['requestStep']) -lt 0 @@ @($steps -eq $entry['requestStep']).Count -eq 0
+X03 @@ seams @@ if ($job -isnot [string] -or $jobs.ContainsKey($job)) { @@ if ($jobs.ContainsKey($job)) {
+X04 @@ seams @@ if (-not (Test-VLiteS8CampaignSeamText $entry['id'] "$script:VLiteS8Root/providers/Microsoft.App/jobs/$job")) { throw 's8_campaign_seam_refused: plan' } @@ <nothing>
+X05 @@ seams @@ -or $jobs.ContainsKey($job)) { @@ ) {
+X06 @@ seams @@ try { $path = Get-VLiteS8ArmJobPath $entry['id'] 'executions' } catch { $path = $null } @@ $path = "$($entry['id'])/executions?api-version=$($script:VLiteS8ArmApi['Microsoft.App/jobs'])"
+X07 @@ seams @@ if ($null -eq $path) { throw 's8_campaign_seam_refused: plan' } @@ <nothing>
+X08 @@ seams @@ if ($entry -isnot [Collections.IDictionary] -or $null -eq $entry['requestStep']) { continue } @@ if ($entry -isnot [Collections.IDictionary]) { continue }
+X09 @@ seams @@ $jobs = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal) @@ $jobs = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+X10 @@ seams @@ if (Test-VLiteS8CampaignSeamText $Request['kind'] 'executions') { return @@ if ($true) { return
+X11 @@ seams @@ Test-VLiteS8CampaignSeamText $Request['kind'] 'executions' @@ [string]::Equals([string]$Request['kind'], 'executions', [StringComparison]::OrdinalIgnoreCase)
+X12 @@ seams @@ if ($Job -is [string]) { $null = $Seams.Jobs.TryGetValue($Job, [ref]$path) } @@ $null = $Seams.Jobs.TryGetValue([string]$Job, [ref]$path)
+X13 @@ seams @@ if ($null -eq $path) { throw 's8_campaign_seam_refused: job' } @@ <nothing>
+X14 @@ seams @@ $executionsRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path @@ $executionsRef = $null; try { $executionsRef = Save-VLiteS8CampaignSeamRequest $Seams 'GET' $path } catch { }
+X15 @@ seams @@ path = $path }) $executionsRef) @@ path = $path }) $executionsRef -List)
+X16 @@ seams @@ $jobs = Get-VLiteS8CampaignRequestJobs $Plan @@ $jobs = [Collections.Generic.Dictionary[string, string]]::new()
+X17 @@ seams @@ 'executions' } catch { $path = $null } @@ 'start' } catch { $path = $null }
 T00 @@ transport @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only transport control
 T01 @@ transport @@ -not (Test-VLiteS8ArmRevisionActionPath $State $Path)) { @@ $true) {
 T02 @@ transport @@ if ($Path.Length -gt 1024) { return $false } @@ <nothing>
