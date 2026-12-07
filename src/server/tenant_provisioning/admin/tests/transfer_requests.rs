@@ -265,7 +265,7 @@ fn w6_request_flags_refuse_their_misuse() {
         .chain(excluded);
     for (args, expected) in rows {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let error = tenant_deployment_command(&args).unwrap_err();
+        let error = command_line(&args).unwrap_err();
         assert!(
             error.starts_with(&format!("invalid_arguments: {expected};")),
             "{args:?}: {error}"
@@ -351,7 +351,7 @@ fn w6_each_verb_reads_its_request_first_through_its_evidence_target() {
                     &key,
                 ];
                 let before = lines.lock().unwrap().len();
-                let error = tenant_deployment_command(&args.map(OsString::from)).unwrap_err();
+                let error = command_line(&args.map(OsString::from)).unwrap_err();
                 (error, lines.lock().unwrap()[before..].to_vec())
             };
             let (error, sent) = run(&key);
@@ -412,7 +412,7 @@ fn a_malformed_object_refuses_before_any_target_file(verb: &str, flag: &str) {
         "--admin-dir",
         admin.to_str().unwrap(),
     ];
-    let error = tenant_deployment_command(&args.map(OsString::from)).unwrap_err();
+    let error = command_line(&args.map(OsString::from)).unwrap_err();
     assert_eq!(
         error,
         "invalid_arguments: control_state.object must be a relative [a-z0-9._/-] name outside the set protocol",

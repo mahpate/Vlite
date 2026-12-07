@@ -410,17 +410,23 @@ vlite.dd009-transfer-report/1 {"acknowledgement":{"expected_epoch":"<E>","expect
 | A1-M1 | `transfer_work` writes no drv line | the two `work --request` tests, the unwritable-line test and the M21 handoff test |
 | A1-M2 | The drv line drops where T stands (`transfer` is null) | the two `work --request` tests and the M21 handoff test |
 | A1-M3 | The drv line names the attempt before the operation is named | `lines_every_outcome` and `a_refusal_before_the_verb_runs_writes_its_code` |
-| A1-M4 | `work_transfer` does not record its outcome | *running at this commit* |
-| A1-M5 | The drv line is written only on success | *running at this commit* |
-| A1-M6 | A drv line that cannot be written leaves a success | *running at this commit* |
-| A1-M7 | A report line that cannot be written leaves a success | *running at this commit* |
-| A1-M8 | `transfer-report` writes no line | *running at this commit* |
-| A1-M9 | The acknowledgement's epoch follows the slot (the epoch plus 1 once reserved) | *running at this commit* |
-| A1-M10 | A refusal before the verb runs writes no line | *running at this commit* |
-| A1-M11 | `work --suffix-request` is not lined before it runs | *running at this commit* |
-| A1-M12 | Every argument is read as a flag, so a value `--request` lines `work` | *running at this commit* |
-| A1-M13 | A refusal before the verb runs is always `invalid_arguments` | *running at this commit* |
-| A1-M14 | The drv line drops the suffix's pending reason | *running at this commit* |
-| A1-M15 | The drv line says T never ended | *running at this commit* |
+| A1-M4 | `work_transfer` does not record its outcome | the two `work --request` tests and the M21 handoff test |
+| A1-M5 | The drv line is written only on success | `lines_every_outcome` |
+| A1-M6 | A drv line that cannot be written leaves a success | the unwritable-line test (see below) |
+| A1-M7 | A report line that cannot be written leaves a success | the unwritable-line test |
+| A1-M8 | `transfer-report` writes no line | the unwritable-line test, the refused-report test and `prints_its_line_first` |
+| A1-M9 | The acknowledgement's epoch follows the slot (the epoch plus 1 once reserved) | `prints_its_line_first` |
+| A1-M10 | A refusal before the verb runs writes no line | `a_refusal_before_the_verb_runs_writes_its_code` |
+| A1-M11 | `work --suffix-request` is not lined before it runs | `a_refusal_before_the_verb_runs_writes_its_code` |
+| A1-M12 | Every argument is read as a flag, so a value `--request` lines `work` | `a_refusal_before_the_verb_runs_writes_its_code` |
+| A1-M13 | A refusal before the verb runs is always `invalid_arguments` | `a_refusal_before_the_verb_runs_writes_its_code` |
+| A1-M14 | The drv line drops the suffix's pending reason | the M21 handoff test |
+| A1-M15 | The drv line says T never ended | `line_of_a_transfer_that_ends` |
 
-A1-M4 to A1-M15 were still running when this was committed (`a1-mutants-rest.txt`); the next commit records them. The W6 follow-ups' own mutants (W6-R1, W6b-M21, W6b-M21b, W6b-M19 and W6b-M19b) are in `dd009-e7-scope.md` section 17.
+The tests are named by their middle words, all but one under `admin::tests::transfer_verbs::requests::` with a `dd009_a1_` prefix:
+- the two `work --request` tests are `work_request_lines_every_outcome` and `work_request_line_of_a_transfer_that_ends`;
+- the unwritable-line test is `a_line_that_cannot_be_written_fails_a_success`;
+- the refused-report test is `a_refused_transfer_report_writes_its_code`;
+- the M21 handoff test is `admin::tests::transfer_verbs::dd009_w6_work_hands_a_requested_run_its_qualified_runner`.
+
+All sixteen are killed. A1-M6's first verdict read "survived", though its run's result line said 1 failed. Another test's report line, printed to the real stdout, had split the failing test's status line, so the runner found no name. Its log names the unwritable-line test. The runner now also reads libtest's closing failures list and counts any failure as a kill. The test-output fix (`dd009-e7-scope.md` section 17) removes the cause. The W6 follow-ups' own mutants (W6-R1, W6b-M21, W6b-M21b, W6b-M19 and W6b-M19b) are in `dd009-e7-scope.md` section 17.

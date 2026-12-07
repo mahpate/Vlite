@@ -362,19 +362,21 @@ fn authority(target: &Arc<Memory>, prefix: &str) -> transfer::Authority {
     transfer::Authority::new(target.clone(), prefix, STORE)
 }
 
-/// Runs `command` through the CLI core over the control store `control`.
+/// Runs `command` through the CLI core over the control store `control`,
+/// discarding its stdout lines ([`run_lined`] reads them).
 fn run_on(
     control: &Arc<Memory>,
     log: Option<&audit::Log>,
     command: Command,
 ) -> Result<Value, ApiError> {
     let deployments = Deployments::new(control.clone(), CONTROL, PREFIX);
-    run(
+    run_to(
         &deployments,
         &tenants::Store::for_test(Vec::new()),
         log,
         command,
         NOW,
+        &mut std::io::sink(),
     )
 }
 
@@ -2570,12 +2572,13 @@ async fn dd009_a_transfer_acts_only_from_the_command_line_over_its_store() {
     let target = Arc::new(Memory::default());
     served(&target, AUTHORITY, Some(WriterProfile::DisposableV1));
     let run_f = |command: Command| {
-        run(
+        run_to(
             &f.deployments(),
             &tenants::Store::for_test(Vec::new()),
             None,
             command,
             NOW,
+            &mut std::io::sink(),
         )
     };
     let report = run_f(Command::TransferReport {
@@ -2830,13 +2833,13 @@ fn cli_transfer_verbs_take_the_targets_store_only_where_they_act_on_it() {
         ),
     ];
     for (refused, detail) in rows {
-        let error = tenant_deployment_command(&args(refused)).unwrap_err();
+        let error = command_line(&args(refused)).unwrap_err();
         assert!(
             error.starts_with("invalid_arguments") && error.contains(detail),
             "{refused:?}: {error}"
         );
     }
-    let error = tenant_deployment_command(&args(&[
+    let error = command_line(&args(&[
         "cancel",
         "--operation",
         "0",
@@ -2899,7 +2902,7 @@ fn cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer() {
             .collect()
     }
     let refused = |values: &[&str], detail: &str| {
-        let error = tenant_deployment_command(&args(values)).unwrap_err();
+        let error = command_line(&args(values)).unwrap_err();
         assert!(
             error.starts_with("invalid_arguments") && error.contains(detail),
             "{values:?}: {error}"
@@ -2958,7 +2961,7 @@ fn cli_work_takes_a_staged_suffix_runs_flags_together_for_one_transfer() {
     }
     let keyed = [&suffix[..], &[["--evidence-shared-key-file", "key"]]].concat();
     for flags in [&suffix[..], &keyed[..]] {
-        let error = tenant_deployment_command(&args(&with(&one, flags))).unwrap_err();
+        let error = command_line(&args(&with(&one, flags))).unwrap_err();
         assert!(
             error.starts_with("invalid_target: the authority target file"),
             "accepted, so the authority target file is read: {error}"
@@ -3034,8 +3037,7 @@ fn cli_a_staged_work_decides_its_runner_first_from_its_own_files() {
         key,
     ];
     let run = |values: &[&str]| {
-        tenant_deployment_command(&values.iter().map(OsString::from).collect::<Vec<_>>())
-            .unwrap_err()
+        command_line(&values.iter().map(OsString::from).collect::<Vec<_>>()).unwrap_err()
     };
     let error = run(&work);
     assert!(error.starts_with("operation_not_found"), "{error}");
