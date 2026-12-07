@@ -29,9 +29,10 @@ Get-VLiteS8CampaignWorkOutcome Step Read Op Tenant -> one work or suffix run: la
 Get-VLiteS8CampaignStepRefusalQuery Job Exec   -> AD-C9: a Failed xfer's or stage's {"error"} line query
 Invoke-VLiteS8CampaignTransfer Context Seams State Steps -> rows 5-8: xfer, work (T) with w0's readiness, stage, suffix
 Get-VLiteS8CampaignS803 Transfer Lines         -> S8-03, and its receipt line when it passes
+Update-VLiteS8CampaignS803 Row Sweep           -> S8-03 judged again through S8-01's final sweep (N2)
 Get-VLiteS8CampaignUncovered Samples From Through -> AD-C10's coverage rule: $null, or where the window's coverage ends
 Get-VLiteS8CampaignS804 Receipt Lines Readiness -> S8-04 (AD-C3, R-C3, AD-C10)
-Invoke-VLiteS8CampaignS801 State Seams [Repetitions] -> S8-01: its four repetitions in order, behind the gate, then a sweep
+Invoke-VLiteS8CampaignS801 State Seams [Repetitions] [SweepHolder] -> S8-01: its four repetitions in order, behind the gate, then a sweep
 Assert-VLiteS8CampaignInputs Context Seams     -> every input checked before the first call, and what the transfer derives
 Invoke-VLiteS8Campaign -Context -Seams [-Result] -> the campaign: every row, its steps and any stop
 Get-VLiteS8CampaignQueryUrls Plan              -> its Log Analytics queries' URL templates, a fixed set for the plan
@@ -202,10 +203,13 @@ function Assert-VLiteS8CampaignConsoleRead($Read) {
     if ($Read -isnot [Collections.IDictionary] -or -not $Read.Contains('rows') -or $Read['rows'] -isnot [array]) { throw 's8_campaign_refused: console read' }
 }
 
-function Read-VLiteS8CampaignConsole($Seams, [string]$App, $Markers, $NotBeforeUtc, $Identity) {
-    # One console read through ReadConsole: its rows (an array, possibly empty) and the evidence the seam retained.
+function Read-VLiteS8CampaignConsole($Seams, $Holder, [string]$App, $Markers, $NotBeforeUtc, $Identity) {
+    # One console read through ReadConsole: its rows (an array, possibly empty) and the evidence the seam retained. The
+    # evidence joins Holder's as it arrives, before the read is checked or its rows read, so a read the campaign refuses,
+    # or a stop after it, keeps its reference (B2, the review of 6559039a).
     $query = Get-VLiteS8CampaignConsoleQuery $App $Markers
     $read = & $Seams.ReadConsole @{ app = $App; query = $query; notBeforeUtc = (ConvertTo-VLiteS8CampaignTime $NotBeforeUtc) }
+    Add-VLiteS8CampaignEvidence $Holder $read
     Assert-VLiteS8CampaignConsoleRead $read
     return [ordered]@{ lines = (ConvertFrom-VLiteS8CampaignConsole $read['rows'] $App $Identity); evidence = @(@($read['evidence']) | Where-Object { $null -ne $_ }) }
 }
@@ -322,21 +326,21 @@ function Get-VLiteS8CampaignSeedRows($Lines, $SeedWindow) {
     return $rows
 }
 
-function Invoke-VLiteS8CampaignSeedRefusals($Context, $Seams) {
+function Invoke-VLiteS8CampaignSeedRefusals($Context, $Seams, $Holder = $null) {
     # Rows 1 and 2 (AD-C1, AD-C2): w0's refusal and witness lines since phase 2 began, read before D9, so every line is
     # before T. Row 2 waits at most 15 minutes for a claimed line, polling; without one it stays INCOMPLETE, and the
-    # campaign goes on. The last read decides both rows.
+    # campaign goes on. The last read decides both rows. Every read's evidence joins Holder's as it arrives (B2), and the
+    # result's evidence is all of it.
+    if ($null -eq $Holder) { $Holder = [ordered]@{ evidence = @() } }
     $app = "vha-s8-$($Context.plan.runId)-w0"
     $markers = @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness)
     $deadline = [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).AddSeconds($script:VLiteS8CampaignClaimedWaitSeconds).UtcTicks
-    $evidence = [Collections.Generic.List[object]]::new()
     while ($true) {
-        $read = Read-VLiteS8CampaignConsole $Seams $app $markers $Context.notBeforeUtc $Context.identity
-        foreach ($item in $read.evidence) { $evidence.Add($item) }
+        $read = Read-VLiteS8CampaignConsole $Seams $Holder $app $markers $Context.notBeforeUtc $Context.identity
         $rows = Get-VLiteS8CampaignSeedRows $read.lines $Context.seedWindow
         if (-not [string]::Equals([string]$rows['S8-03-seed-claimed'].status, 'INCOMPLETE', [StringComparison]::Ordinal) -or
             [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).UtcTicks -ge $deadline) {
-            return [ordered]@{ rows = $rows; lines = $read.lines; evidence = $evidence.ToArray() }
+            return [ordered]@{ rows = $rows; lines = $read.lines; evidence = @($Holder.evidence) }
         }
         & $Seams.Sleep $script:VLiteS8CampaignConsolePollSeconds
     }
@@ -633,8 +637,7 @@ function Invoke-VLiteS8CampaignFault($Context, $Seams, [string]$Fault, $Sink = $
         }
         $clock = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)
         if ([long]$clock.UtcTicks -ge $next) {
-            $read = Read-VLiteS8CampaignConsole $Seams $app @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness) $from $Context.identity
-            Add-VLiteS8CampaignEvidence $repetition $read
+            $read = Read-VLiteS8CampaignConsole $Seams $repetition $app @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness) $from $Context.identity
             $verdict = Get-VLiteS8CampaignWindowVerdict $read.lines $from $Context.servingAttempt
             $repetition.lineCount = @($verdict.lines).Count
             $repetition.lines = @(@($verdict.claims) + @($verdict.capped) | ForEach-Object { Get-VLiteS8CampaignObservation $_ })
@@ -1038,22 +1041,23 @@ function ConvertFrom-VLiteS8CampaignStepRefusal($Rows, [string]$JobName, [string
     return [ordered]@{ status = 'Found'; code = $codes[0] }
 }
 
-function Read-VLiteS8CampaignStepRefusal($Seams, $Step, $NotBeforeUtc) {
+function Read-VLiteS8CampaignStepRefusal($Seams, $Step, $NotBeforeUtc, $Holder = $null) {
     # A Failed xfer's or stage's refusal line through ReadConsole's job query, polled every ConsolePollSeconds until it
-    # reads or the bound. Returns its status, its code and every read's evidence.
+    # reads or the bound. Returns its status, its code and every read's evidence. Each read's evidence joins Holder's (the
+    # step's record) as it arrives, before its rows are read, so a stop keeps it (B2).
+    if ($null -eq $Holder) { $Holder = [ordered]@{ evidence = @() } }
     $job = [string]$Step['job']
     $name = $job.Substring($job.LastIndexOf([char]'/') + 1)
     $query = Get-VLiteS8CampaignStepRefusalQuery $name $Step['execution']
     $deadline = [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).AddSeconds($script:VLiteS8CampaignStepLineWaitSeconds).UtcTicks
-    $evidence = [Collections.Generic.List[object]]::new()
     while ($true) {
         $read = & $Seams.ReadConsole @{ job = $name; execution = $Step['execution']; query = $query; notBeforeUtc = (ConvertTo-VLiteS8CampaignTime $NotBeforeUtc) }
+        Add-VLiteS8CampaignEvidence $Holder $read
         Assert-VLiteS8CampaignConsoleRead $read
-        foreach ($item in @(@($read['evidence']) | Where-Object { $null -ne $_ })) { $evidence.Add($item) }
         $found = ConvertFrom-VLiteS8CampaignStepRefusal $read['rows'] $name $Step['execution']
         if (-not [string]::Equals($found.status, 'None', [StringComparison]::Ordinal) -or
             [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).UtcTicks -ge $deadline) {
-            $found['evidence'] = $evidence.ToArray()
+            $found['evidence'] = @($Holder.evidence)
             return $found
         }
         & $Seams.Sleep $script:VLiteS8CampaignConsolePollSeconds
@@ -1110,24 +1114,28 @@ function Read-VLiteS8CampaignOutput($Seams, $Attempt, [string]$Marker) {
     return $read
 }
 
-function Invoke-VLiteS8CampaignReadiness($Context, $Seams) {
+function Invoke-VLiteS8CampaignReadiness($Context, $Seams, $Result = $null) {
     # AD-C3 with R-C3: w0's replicas every ReadinessSeconds from work's end, until a ready sample taken at least 2U after
     # the first ready answer, so one falls after the confirmation plus U; at most ReadyWaitSeconds. Each sample keeps its
     # request and response times, since the platform's ready can lag w0's /ready by seconds (R-C3). Every read's evidence
-    # is the result's, in call order.
+    # joins Result's as it arrives, in call order, so a stop keeps it (B2); Result is the work run's own, on its step record
+    # (B1). workEnded is the clock as sampling begins, when work's RequestStep returned: its execution's end as the campaign
+    # saw it, since RequestStep's result carries no end time (R-C6).
     $plan = $Context.plan
-    $result = [ordered]@{ revision = $null; samples = @(); reason = ''; evidence = @() }
-    $revision = Get-VLiteS8CampaignRevision (Invoke-VLiteS8CampaignSeam $result $Seams.ArmGet @{ kind = 'revisions'; role = 'w0' }) "vha-s8-$($plan.runId)-w0" $plan.image.reference
+    if ($null -eq $Result) { $Result = [ordered]@{ workEnded = $null; revision = $null; samples = @(); reason = ''; evidence = @() } }
+    $started = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)
+    $Result.workEnded = Get-VLiteS8CampaignTimeText $started
+    $revision = Get-VLiteS8CampaignRevision (Invoke-VLiteS8CampaignSeam $Result $Seams.ArmGet @{ kind = 'revisions'; role = 'w0' }) "vha-s8-$($plan.runId)-w0" $plan.image.reference
     if ($null -eq $revision -or $null -ne $revision.violation) {
-        $result.reason = 'w0''s revision is unreadable or not its one active revision'
-        return $result
+        $Result.reason = 'w0''s revision is unreadable or not its one active revision'
+        return $Result
     }
     $samples = [Collections.Generic.List[object]]::new()
-    $deadline = [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).AddSeconds($script:VLiteS8CampaignReadyWaitSeconds).UtcTicks
+    $deadline = [long]$started.AddSeconds($script:VLiteS8CampaignReadyWaitSeconds).UtcTicks
     $firstReady = $null
     while ($true) {
         $request = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)
-        $replicas = Get-VLiteS8CampaignReplicas (Invoke-VLiteS8CampaignSeam $result $Seams.ReadReplicas @{ role = 'w0'; revision = $revision.name }) $revision.name
+        $replicas = Get-VLiteS8CampaignReplicas (Invoke-VLiteS8CampaignSeam $Result $Seams.ReadReplicas @{ role = 'w0'; revision = $revision.name }) $revision.name
         $response = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)
         $ready = ($null -ne $replicas -and @($replicas | Where-Object { @($_.containers | Where-Object { $_.ready -eq $true }).Count -gt 0 }).Count -gt 0)
         $samples.Add([ordered]@{ requestUtc = $request; responseUtc = $response; readable = ($null -ne $replicas); ready = $ready; replicas = $replicas })
@@ -1136,16 +1144,16 @@ function Invoke-VLiteS8CampaignReadiness($Context, $Seams) {
         if ([long]$response.UtcTicks -ge $deadline) { break }
         & $Seams.Sleep $script:VLiteS8CampaignReadinessSeconds
     }
-    $result.revision = $revision.name
-    $result.samples = $samples.ToArray()
-    return $result
+    $Result.revision = $revision.name
+    $Result.samples = $samples.ToArray()
+    return $Result
 }
 
 function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
     # Rows 5 to 8 (AD-C5; S5's contract): xfer, work (T) with w0's readiness, stage, then the suffix. Every xfer names the
     # one retained TransferRequest, so a retry accepts the same operation; work is one-shot once it reaches its transfer;
     # the suffix runs once, and its state is recorded, never judged (33(b)). Returns where the transfer got: landed or not,
-    # its verdict when T did not land, T's epoch, the readiness samples and the suffix's state.
+    # its verdict when T did not land, T's epoch, the last work run's readiness and the suffix's state.
     $plan = $Context.plan
     $transfer = [ordered]@{ key = $State.key; operationId = $State.operationId; request = $null; landed = $false; status = 'INCOMPLETE'; reason = ''
         epoch = $null; phaseTwo = $null; receipt = $null; readiness = $null; suffixState = 'not run' }
@@ -1163,9 +1171,9 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
         if (-not [string]::Equals($status, 'Failed', [StringComparison]::Ordinal)) {
             $attempt.record.outcome = 'unknown'; $transfer.reason = 'xfer''s execution has no terminal status'; return $transfer
         }
-        $refusal = Read-VLiteS8CampaignStepRefusal $Seams $attempt.result $attempt.start
+        $refusal = Read-VLiteS8CampaignStepRefusal $Seams $attempt.result $attempt.start $attempt.record
         $verdict = Get-VLiteS8CampaignRefusalVerdict 'xfer' $refusal
-        $attempt.record.outcome = 'refused'; $attempt.record.code = $refusal.code; $attempt.record.reason = $verdict.reason; $attempt.record.evidence = $refusal.evidence
+        $attempt.record.outcome = 'refused'; $attempt.record.code = $refusal.code; $attempt.record.reason = $verdict.reason
         if (-not $verdict.retry) { break }
     }
     if (-not $accepted) { $transfer.status = $verdict.status; $transfer.reason = $verdict.reason; return $transfer }
@@ -1176,7 +1184,14 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
         # receipt-to-confirmation window, so w0's readiness is sampled from the run's end, before its line is read. The
         # run's poll is RequestStep's, so the samples can't interleave with it; S8-04's coverage rule decides whether they
         # cover the window.
-        if ([Array]::IndexOf([string[]]@('Succeeded', 'Failed'), [string]$attempt.result['status']) -ge 0) { $transfer.readiness = Invoke-VLiteS8CampaignReadiness $Context $Seams }
+        # B1 (the review of 6559039a): each run's readiness is its own, on its step record before its first read, so a
+        # retry keeps the first run's samples and reads, and a stop keeps the reads so far. The transfer's is the last
+        # run's, the one S8-04 judges.
+        $transfer.readiness = $null
+        if ([Array]::IndexOf([string[]]@('Succeeded', 'Failed'), [string]$attempt.result['status']) -ge 0) {
+            $attempt.record['readiness'] = [ordered]@{ workEnded = $null; revision = $null; samples = @(); reason = ''; evidence = @() }
+            $transfer.readiness = Invoke-VLiteS8CampaignReadiness $Context $Seams $attempt.record['readiness']
+        }
         $work = Get-VLiteS8CampaignWorkOutcome $attempt.result (Read-VLiteS8CampaignOutput $Seams $attempt $script:VLiteS8CampaignWorkMarker) $State.operationId $plan.tenantId
         $attempt.record.outcome = $work.outcome; $attempt.record.code = $work.code; $attempt.record.reason = $work.reason
         # work is one-shot once it reaches its transfer; a refusal before that, with a retry-later code, takes the next n.
@@ -1186,6 +1201,8 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
     if ([Array]::IndexOf([string[]]@('landed', 'unrecorded'), [string]$work.outcome) -ge 0) {
         $line = $work.line['transfer']
         $transfer.epoch = [long]$line['epoch']; $transfer.phaseTwo = $line['phase_two_operation_id']; $transfer.receipt = $line['receipt_digest']
+        # T at an epoch other than 2 FAILs row 6, whatever journal_recorded says (N7, the review of d511bed0).
+        if ([long]$transfer.epoch -ne 2) { $transfer.status = 'FAIL'; $transfer.reason = "T landed at epoch $($transfer.epoch), not 2"; return $transfer }
     }
     if (-not [string]::Equals($work.outcome, 'landed', [StringComparison]::Ordinal)) {
         $transfer.status = 'INCOMPLETE'
@@ -1194,7 +1211,6 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
         $transfer.reason = "work: $($work.reason)"
         return $transfer
     }
-    if ([long]$transfer.epoch -ne 2) { $transfer.status = 'FAIL'; $transfer.reason = "T landed at epoch $($transfer.epoch), not 2"; return $transfer }
     $transfer.landed = $true
     $stage = $null
     for ($i = 1; [int]$i -le [int]$script:VLiteS8CampaignAttempts; $i++) {
@@ -1213,9 +1229,9 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
             break
         }
         if (-not [string]::Equals($status, 'Failed', [StringComparison]::Ordinal)) { $attempt.record.outcome = 'unknown'; $transfer.suffixState = 'stage unknown'; break }
-        $refusal = Read-VLiteS8CampaignStepRefusal $Seams $attempt.result $attempt.start
+        $refusal = Read-VLiteS8CampaignStepRefusal $Seams $attempt.result $attempt.start $attempt.record
         $verdict = Get-VLiteS8CampaignRefusalVerdict 'stage' $refusal
-        $attempt.record.outcome = 'refused'; $attempt.record.code = $refusal.code; $attempt.record.reason = $verdict.reason; $attempt.record.evidence = $refusal.evidence
+        $attempt.record.outcome = 'refused'; $attempt.record.code = $refusal.code; $attempt.record.reason = $verdict.reason
         $transfer.suffixState = $verdict.reason
         if (-not $verdict.retry) { break }
     }
@@ -1241,20 +1257,20 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
     return $transfer
 }
 
-function Read-VLiteS8CampaignServing($Context, $Seams) {
+function Read-VLiteS8CampaignServing($Context, $Seams, $Holder = $null) {
     # Rows 9 and 10: w0's witness lines and its S3 lines since phase 2 began, in two of S3's admitted console reads each
     # poll, (w0, witness) then (w0, admission) (coordinator, item 1), polled until a receipt at E=2 and the baseline
     # confirmation of its attempt are both read, or the bound. Each read keeps only its own marker's lines, an unreadable
     # one included, so no line is read twice. The last poll decides both rows: its witness lines, then its S3 lines, each
-    # in log order.
+    # in log order. Its span ends at through, the clock after that poll (N2). Every read's evidence joins Holder's as it
+    # arrives (B2), and the result's evidence is all of it.
+    if ($null -eq $Holder) { $Holder = [ordered]@{ evidence = @() } }
     $app = "vha-s8-$($Context.plan.runId)-w0"
     $deadline = [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).AddSeconds($script:VLiteS8CampaignReceiptWaitSeconds).UtcTicks
-    $evidence = [Collections.Generic.List[object]]::new()
     while ($true) {
         $lines = [Collections.Generic.List[object]]::new()
         foreach ($name in @('witness', 'admission')) {
-            $read = Read-VLiteS8CampaignConsole $Seams $app @($script:VLiteS8CampaignMarkers[$name]) $Context.notBeforeUtc $Context.identity
-            foreach ($item in $read.evidence) { $evidence.Add($item) }
+            $read = Read-VLiteS8CampaignConsole $Seams $Holder $app @($script:VLiteS8CampaignMarkers[$name]) $Context.notBeforeUtc $Context.identity
             foreach ($line in @($read.lines)) { if ([string]::Equals([string]$line.marker, $name, [StringComparison]::Ordinal)) { $lines.Add($line) } }
         }
         $receipt = @($lines | Where-Object { [string]::Equals([string]$_.kind, 'witness', [StringComparison]::Ordinal) -and
@@ -1266,7 +1282,10 @@ function Read-VLiteS8CampaignServing($Context, $Seams) {
                 [string]::Equals([string]$_.admission.event, 'writer_archive_baseline_confirmed', [StringComparison]::Ordinal) -and
                 [string]::Equals([string]$_.admission.attemptPrefix, $prefix, [StringComparison]::Ordinal) }).Count -gt 0
         }
-        if ($done -or [long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).UtcTicks -ge $deadline) { return [ordered]@{ lines = $lines.ToArray(); evidence = $evidence.ToArray() } }
+        $polled = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)
+        if ($done -or [long]$polled.UtcTicks -ge $deadline) {
+            return [ordered]@{ lines = $lines.ToArray(); evidence = @($Holder.evidence); through = (Get-VLiteS8CampaignTimeText $polled) }
+        }
         & $Seams.Sleep $script:VLiteS8CampaignConsolePollSeconds
     }
 }
@@ -1276,14 +1295,15 @@ function Get-VLiteS8CampaignS803($Transfer, $Lines) {
     # witness parser holds the base below the claim's epoch, so at E=1). A claim at another epoch, a second attempt's, or
     # a claim without its receipt FAILs. The suffix's state is recorded, never judged (33(b)). Returns the row, and the
     # receipt line when the row passes. A quarantine at stage restored may be a landed claim (AD-C8), so it leaves the row
-    # INCOMPLETE, as an unreadable witness line does.
+    # INCOMPLETE, as an unreadable witness line does. The campaign records the span its reads judged (judged), and S8-01's
+    # final sweep may lower the row (Update-VLiteS8CampaignS803, N2).
     $claims = @(@($Lines) | Where-Object { Test-VLiteS8CampaignClaim $_ })
     $hidden = @(@($Lines) | Where-Object { Test-VLiteS8CampaignUnreadable $_ 'witness' })
     $maybe = @(@($Lines) | Where-Object { Test-VLiteS8CampaignMaybeClaim $_ })
     $observations = @{ operationId = $Transfer.operationId; epoch = $Transfer.epoch; phaseTwoOperationId = $Transfer.phaseTwo; transferReceipt = $Transfer.receipt
         suffix = $Transfer.suffixState; claims = @($claims | ForEach-Object { Get-VLiteS8CampaignObservation $_ })
         unreadable = @($hidden | ForEach-Object { Get-VLiteS8CampaignObservation $_ }); maybeClaims = @($maybe | ForEach-Object { Get-VLiteS8CampaignObservation $_ })
-        receipt = $null; base = $null }
+        receipt = $null; base = $null; judged = $null; sweep = $null }
     if (-not $Transfer.landed) { return [ordered]@{ row = (New-VLiteS8CampaignOutcome $Transfer.status $Transfer.reason $observations); receipt = $null } }
     $atTwo = @($claims | Where-Object { [long]$_.event.E -eq 2 })
     $attempts = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -1300,6 +1320,24 @@ function Get-VLiteS8CampaignS803($Transfer, $Lines) {
     else { $row = New-VLiteS8CampaignOutcome 'PASS' 'T landed at E=2, and w0 restored the seed''s base and claimed once' $observations }
     if (-not [string]::Equals([string]$row.status, 'PASS', [StringComparison]::Ordinal)) { $receipt = $null }
     return [ordered]@{ row = $row; receipt = $receipt }
+}
+
+function Update-VLiteS8CampaignS803($Row, $Sweep) {
+    # N2 (the review of d511bed0): S8-03's "its only claim" holds through the campaign's last console read, S8-01's final
+    # sweep, which reads w0's lines from phase 2's start, the serving attempt's own excluded. Another attempt's claim there
+    # FAILs the row, and a line that may hide one (AD-C7, AD-C8) leaves a PASS INCOMPLETE; a FAIL keeps its reason. The row
+    # records the span it was judged over, the sweep's lines, and the sweep's evidence after its own.
+    $judged = $Sweep.s803
+    $Row.observations.judged = [ordered]@{ by = 'the final sweep'; from = $judged.from; through = $judged.through }
+    $Row.observations.sweep = [ordered]@{ lineCount = $judged.lineCount; claims = $judged.claims; capped = $judged.capped }
+    Add-VLiteS8CampaignEvidence $Row $Sweep
+    if (@($judged.claims).Count -gt 0) {
+        if (-not [string]::Equals([string]$Row.status, 'FAIL', [StringComparison]::Ordinal)) {
+            $Row.status = 'FAIL'; $Row.reason = 'the final sweep: another attempt claimed, so w0 did not claim once'
+        }
+    } elseif (@($judged.capped).Count -gt 0 -and [string]::Equals([string]$Row.status, 'PASS', [StringComparison]::Ordinal)) {
+        $Row.status = 'INCOMPLETE'; $Row.reason = 'the final sweep: an unreadable witness line or a quarantine at stage restored, which may hide another claim (AD-C7, AD-C8)'
+    }
 }
 
 function Get-VLiteS8CampaignUncovered($Samples, [DateTimeOffset]$From, [DateTimeOffset]$Through) {
@@ -1331,13 +1369,15 @@ function Get-VLiteS8CampaignS804($Receipt, $Lines, $Readiness) {
     # one at or after confirmation + U. The platform's ready can lag w0's /ready, so the row corroborates S3's offline latch
     # tests and does not replace them (R-C3). It passes only on what was sampled: readable samples no more than U apart
     # from receipt + U through confirmation + U (AD-C10's coverage rule); otherwise it is INCOMPLETE from where that ends,
-    # every sample still recorded.
+    # every sample still recorded. It records work's end (the judged run's workEnded), the receipt and the confirmation
+    # beside the samples, so a window that closed before sampling began shows as such (R-C6).
     $u = $script:VLiteS8CampaignUncertaintySeconds
     $samples = @()
     $sampling = 'no readiness sampled'
-    if ($null -ne $Readiness) { $samples = @($Readiness.samples); $sampling = [string]$Readiness.reason }
+    $workEnded = $null
+    if ($null -ne $Readiness) { $samples = @($Readiness.samples); $sampling = [string]$Readiness.reason; $workEnded = $Readiness.workEnded }
     $observations = @{ residual = 'R-C3: the platform''s ready can lag w0''s /ready, so this row corroborates S3''s offline latch tests and does not replace them'
-        sampling = $sampling; receipt = $null; firstHead = $null; confirmed = $null
+        sampling = $sampling; workEnded = $workEnded; receipt = $null; firstHead = $null; confirmed = $null
         samples = @($samples | ForEach-Object { [ordered]@{ requestUtc = (Get-VLiteS8CampaignTimeText $_.requestUtc); responseUtc = (Get-VLiteS8CampaignTimeText $_.responseUtc)
                     readable = $_.readable; ready = $_.ready } }) }
     if ($null -eq $Receipt) { return (New-VLiteS8CampaignOutcome 'INCOMPLETE' 'no receipt at E=2 to time the latch from' $observations) }
@@ -1375,12 +1415,14 @@ function Get-VLiteS8CampaignS804($Receipt, $Lines, $Readiness) {
     return (New-VLiteS8CampaignOutcome 'PASS' 'w0 stayed not ready from its receipt until its baseline was confirmed, then served (R-C3: corroborates S3''s offline latch tests)' $observations)
 }
 
-function Invoke-VLiteS8CampaignS801($State, $Seams, $Repetitions = $null) {
+function Invoke-VLiteS8CampaignS801($State, $Seams, $Repetitions = $null, $SweepHolder = $null) {
     # Row 11: S8-01's repetitions on w0 in their order, each behind the caller's gate and PENDING at best (AD-C4). The
     # first that isn't PENDING ends the row, since w0 is then no longer in the state the next fault starts from. Each
     # repetition joins Repetitions, the row's live observations, before its first call. Then a sweep reads w0's lines once
-    # more, a poll later, from the first fault's window on: a claim whose line arrived after its own repetition closed
-    # FAILs the row, and a line that may hide one leaves a PENDING row INCOMPLETE (the review of 73b32006).
+    # more, a poll later, from phase 2's start (N2, the review of d511bed0). S8-01 judges them from the first fault's window
+    # on: a claim whose line arrived after its own repetition closed FAILs the row, and a line that may hide one leaves a
+    # PENDING row INCOMPLETE (the review of 73b32006). S8-03 judges them all (s803; Update-VLiteS8CampaignS803). The
+    # sweep's read joins SweepHolder, the caller's, as it arrives, so a stop keeps it (B2).
     $list = $Repetitions
     if ($null -eq $list) { $list = [Collections.Generic.List[object]]::new() }
     $status = 'PENDING'
@@ -1395,12 +1437,20 @@ function Invoke-VLiteS8CampaignS801($State, $Seams, $Repetitions = $null) {
     $sweep = $null
     $faulted = @(@($list) | Where-Object { @($_.actions).Count -gt 0 })
     if ($faulted.Count -gt 0) {
+        $hold = $SweepHolder
+        if ($null -eq $hold) { $hold = [ordered]@{ evidence = @() } }
         & $Seams.Sleep $script:VLiteS8CampaignConsolePollSeconds
         $from = (ConvertTo-VLiteS8CampaignTime $faulted[0].windowStart).AddSeconds(-$script:VLiteS8CampaignUncertaintySeconds)
-        $read = Read-VLiteS8CampaignConsole $Seams "vha-s8-$($State.plan.runId)-w0" @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness) $from $State.identity
+        # The campaign's last console read: lines logged between S8-03's last read and the first window are read here.
+        $since = ConvertTo-VLiteS8CampaignTime $State.notBeforeUtc
+        $read = Read-VLiteS8CampaignConsole $Seams $hold "vha-s8-$($State.plan.runId)-w0" @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness) $since $State.identity
+        $through = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)
         $verdict = Get-VLiteS8CampaignWindowVerdict $read.lines $from $State.servingAttempt
+        $verdict803 = Get-VLiteS8CampaignWindowVerdict $read.lines $since $State.servingAttempt
         $sweep = [ordered]@{ from = (Get-VLiteS8CampaignTimeText $from); lineCount = @($verdict.lines).Count
-            lines = @(@($verdict.claims) + @($verdict.capped) | ForEach-Object { Get-VLiteS8CampaignObservation $_ }); evidence = $read.evidence }
+            lines = @(@($verdict.claims) + @($verdict.capped) | ForEach-Object { Get-VLiteS8CampaignObservation $_ }); evidence = @($hold.evidence)
+            s803 = [ordered]@{ from = (Get-VLiteS8CampaignTimeText $since); through = (Get-VLiteS8CampaignTimeText $through); lineCount = @($verdict803.lines).Count
+                claims = @(@($verdict803.claims) | ForEach-Object { Get-VLiteS8CampaignObservation $_ }); capped = @(@($verdict803.capped) | ForEach-Object { Get-VLiteS8CampaignObservation $_ }) } }
         if (@($verdict.claims).Count -gt 0) {
             if (-not [string]::Equals($status, 'FAIL', [StringComparison]::Ordinal)) { $status = 'FAIL'; $reason = 'the final sweep: a w0 replica claimed during S8-01' }
         } elseif (@($verdict.capped).Count -gt 0 -and [string]::Equals($status, 'PENDING', [StringComparison]::Ordinal)) {
@@ -1479,8 +1529,9 @@ function Invoke-VLiteS8Campaign {
     # The campaign (dd009-s8-campaign.md): its inputs checked before any call, then rows 1-2, S8-02, D9's acceptance, the
     # transfer, S8-03, S8-04 and S8-01, then campaign-driver closed, each driven only while its row is undecided. Result is
     # filled as it goes. A stop (a seam's throw, D9's stop, a request step's Unknown start, a contract defect) leaves every
-    # undecided row NOT EXECUTED, except S8-01 once a repetition began (INCOMPLETE), and throws s8_campaign_stopped:
-    # <where>: <message>. The result records the shell whose JSON reader parsed the product's lines (R-C4).
+    # undecided row NOT EXECUTED, except S8-01 once a repetition began (FAIL when a repetition FAILed, else INCOMPLETE), and
+    # throws s8_campaign_stopped: <where>: <message>; each undecided row keeps the evidence read for it before the stop
+    # (B2). The result records the shell whose JSON reader parsed the product's lines (R-C4).
     param($Context, $Seams, [Collections.IDictionary]$Result = [ordered]@{})
     $state = Assert-VLiteS8CampaignInputs $Context $Seams
     $rows = New-VLiteS8CampaignRows $Context['landed']
@@ -1496,25 +1547,29 @@ function Invoke-VLiteS8Campaign {
         $target.status = $Outcome.status; $target.reason = $Outcome.reason; $target.observations = $Outcome.observations
         if ($null -ne $Evidence) { $target.evidence = @($Evidence) }
     }
+    # B2 (the review of 6559039a): each read's evidence joins its holder as it arrives, and a stop attaches every open holder
+    # to the undecided rows it serves (the catch). The steps' records, each work run's readiness on its record among them,
+    # are holders too, in the result from before their first call.
+    $seedHold = [ordered]@{ evidence = @() }
+    $read802 = [ordered]@{ evidence = @() }
+    $servingHold = [ordered]@{ evidence = @() }
+    $sweepHold = [ordered]@{ evidence = @() }
     $at = 'S8-03-authority-missing'
     try {
         $lines = $null
         $seedRead = $null
         if ((& $open 'S8-03-authority-missing') -or (& $open 'S8-03-seed-claimed')) {
-            $seedRead = Invoke-VLiteS8CampaignSeedRefusals $state $Seams
+            $seedRead = Invoke-VLiteS8CampaignSeedRefusals $state $Seams $seedHold
             $lines = $seedRead.lines
             foreach ($id in @('S8-03-authority-missing', 'S8-03-seed-claimed')) { if (& $open $id) { & $set $id $seedRead.rows[$id] $seedRead.evidence } }
         }
         if (& $open 'S8-02') {
             $at = 'S8-02'
+            # S8-02's evidence: every read of rows 1 and 2's poll (it judges the last one's lines), or its own read when an
+            # earlier run decided those rows, then its two app readbacks.
             if ($null -eq $lines) {
-                # Rows 1 and 2 were decided by an earlier run, so S8-02 reads w0's lines itself.
-                $seedRead = Read-VLiteS8CampaignConsole $Seams "vha-s8-$($state.plan.runId)-w0" @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness) $state.notBeforeUtc $state.identity
-                $lines = $seedRead.lines
-            }
-            # S8-02's evidence: the console read whose lines it judges, then its two app readbacks.
-            $read802 = [ordered]@{ evidence = @() }
-            Add-VLiteS8CampaignEvidence $read802 $seedRead
+                $lines = (Read-VLiteS8CampaignConsole $Seams $read802 "vha-s8-$($state.plan.runId)-w0" @($script:VLiteS8CampaignMarkers.refusal, $script:VLiteS8CampaignMarkers.witness) $state.notBeforeUtc $state.identity).lines
+            } else { Add-VLiteS8CampaignEvidence $read802 $seedRead }
             $apps = @{}
             foreach ($role in @('w0', 'gw')) { $apps[$role] = ConvertFrom-VLiteS8CampaignRead (Invoke-VLiteS8CampaignSeam $read802 $Seams.ArmGet @{ kind = 'app'; role = $role }) }
             & $set 'S8-02' (Get-VLiteS8CampaignS802 $apps $state.plan $lines $Context.phase2['writerImageCapacity']) $read802.evidence
@@ -1534,17 +1589,22 @@ function Invoke-VLiteS8Campaign {
             $at = 'S8-03'
             $serving = $null
             $servingLines = @()
-            if ($transfer.landed) { $serving = Read-VLiteS8CampaignServing $Context $Seams; $servingLines = $serving.lines }
+            if ($transfer.landed) { $serving = Read-VLiteS8CampaignServing $Context $Seams $servingHold; $servingLines = $serving.lines }
             $s803 = Get-VLiteS8CampaignS803 $transfer $servingLines
-            # S8-03's evidence: its request steps' reads, then w0's serving reads. S8-04's: w0's readiness reads, then the
-            # same serving reads.
+            # S8-03's evidence: its request steps' reads, then w0's serving reads. S8-04's: every work run's readiness reads,
+            # in run order (B1), then the same serving reads; it judges the last run's samples.
             $evidence803 = [ordered]@{ evidence = @() }
             foreach ($record in $steps) { Add-VLiteS8CampaignEvidence $evidence803 $record }
             Add-VLiteS8CampaignEvidence $evidence803 $serving
+            # The span S8-03's reads judged (N2): from phase 2's start through the serving poll's last read, until the final
+            # sweep judges it again.
+            if ($null -ne $serving) {
+                $s803.row.observations.judged = [ordered]@{ by = 'the serving reads'; from = (Get-VLiteS8CampaignTimeText (ConvertTo-VLiteS8CampaignTime $state.notBeforeUtc)); through = $serving.through }
+            }
             if (& $open 'S8-03') { & $set 'S8-03' $s803.row $evidence803.evidence }
             if (& $open 'S8-04') {
                 $evidence804 = [ordered]@{ evidence = @() }
-                Add-VLiteS8CampaignEvidence $evidence804 $transfer.readiness
+                foreach ($record in $steps) { if ($record.Contains('readiness')) { Add-VLiteS8CampaignEvidence $evidence804 $record['readiness'] } }
                 Add-VLiteS8CampaignEvidence $evidence804 $serving
                 if ($transfer.landed) { & $set 'S8-04' (Get-VLiteS8CampaignS804 $s803.receipt $servingLines $transfer.readiness) $evidence804.evidence }
                 else { & $set 'S8-04' (New-VLiteS8CampaignOutcome 'NOT EXECUTED' 'needs T landed') }
@@ -1556,12 +1616,14 @@ function Invoke-VLiteS8Campaign {
                     $state.servingAttempt = [string]$s803.receipt.event.nonce
                     $live = [Collections.Generic.List[object]]::new()
                     $byId['S8-01'].observations = [ordered]@{ repetitions = $live }
-                    $s801 = Invoke-VLiteS8CampaignS801 $state $Seams $live
+                    $s801 = Invoke-VLiteS8CampaignS801 $state $Seams $live $sweepHold
                     # S8-01's evidence: each repetition's reads in their order, then the sweep's.
                     $evidence801 = [ordered]@{ evidence = @() }
                     foreach ($repetition in $live) { Add-VLiteS8CampaignEvidence $evidence801 $repetition }
                     Add-VLiteS8CampaignEvidence $evidence801 $s801.observations.sweep
                     & $set 'S8-01' $s801 $evidence801.evidence
+                    # S8-03's one claim holds through the sweep, the campaign's last console read (N2).
+                    if ($null -ne $s801.observations.sweep) { Update-VLiteS8CampaignS803 $byId['S8-03'] $s801.observations.sweep }
                 }
                 else { & $set 'S8-01' (New-VLiteS8CampaignOutcome 'NOT EXECUTED' 'needs S8-03''s receipt: w0 must have served before it is faulted') }
             }
@@ -1570,22 +1632,39 @@ function Invoke-VLiteS8Campaign {
             $at = 'campaign-driver'
             $executions = [ordered]@{}
             foreach ($job in @(@($state.plan['resources']) | Where-Object { $_ -is [Collections.IDictionary] -and $null -ne $_['requestStep'] })) {
-                $executions[[string]$job['id']] = [string[]]@(& $Seams.ListExecutions ([string]$job['id']))
+                # The answer as sent (N6, the review of d511bed0), so row 14's own check applies: $null is no listing,
+                # INCOMPLETE once the job was started and still exists, and a list of anything but strings refuses.
+                $listing = @(& $Seams.ListExecutions ([string]$job['id']))
+                if ($listing.Count -eq 1 -and $null -eq $listing[0]) { continue }
+                $executions[[string]$job['id']] = $listing
             }
             & $set 'campaign-driver' (Get-VLiteS8CampaignDriverRow $Context.ledger $executions)
         }
     } catch {
         $message = "s8_campaign_stopped: ${at}: $($_.Exception.Message)"
-        # X1's detail (coordinator, 2026-12-06): a stop inside S8-01 once a repetition began leaves the row INCOMPLETE, the
-        # stop its reason, with its repetitions and their evidence: it ran, so it is not NOT EXECUTED.
+        # X1's detail (coordinator, 2026-12-06): a stop inside S8-01 once a repetition began is no NOT EXECUTED, since it ran.
+        # N1 (the review of d511bed0) derives the row from its repetitions so far: a FAIL stands, the stop added to its
+        # reason; otherwise INCOMPLETE, the stop its reason. Its repetitions and their evidence are kept.
         $live801 = $null
         if ($byId['S8-01'].observations -is [Collections.IDictionary]) { $live801 = $byId['S8-01'].observations['repetitions'] }
         if ([string]::Equals($at, 'S8-01', [StringComparison]::Ordinal) -and $null -eq $byId['S8-01'].status -and
             $live801 -is [Collections.Generic.List[object]] -and $live801.Count -gt 0) {
+            $failed = @(@($live801) | Where-Object { [string]::Equals([string]$_.status, 'FAIL', [StringComparison]::Ordinal) })
             $byId['S8-01'].status = 'INCOMPLETE'; $byId['S8-01'].reason = $message
+            if ($failed.Count -gt 0) { $byId['S8-01'].status = 'FAIL'; $byId['S8-01'].reason = "$($failed[0].fault): $($failed[0].reason); then $message" }
             $byId['S8-01'].observations = [ordered]@{ repetitions = $live801.ToArray(); sweep = $null }
             foreach ($repetition in $live801) { Add-VLiteS8CampaignEvidence $byId['S8-01'] $repetition }
+            Add-VLiteS8CampaignEvidence $byId['S8-01'] $sweepHold
         }
+        # B2 (the review of 6559039a): what was read before the stop joins every undecided row it serves, in the order the
+        # rows list it when the campaign goes on: rows 1 and 2 their poll's reads; S8-02 its own; S8-03 its steps' reads,
+        # then the serving reads; S8-04 every work run's readiness reads, then the serving reads.
+        $keep = { param([string]$Id, $Holder) if ($null -eq $byId[$Id].status) { Add-VLiteS8CampaignEvidence $byId[$Id] $Holder } }
+        foreach ($id in @('S8-03-authority-missing', 'S8-03-seed-claimed')) { & $keep $id $seedHold }
+        & $keep 'S8-02' $read802
+        foreach ($record in $steps) { & $keep 'S8-03' $record }
+        foreach ($record in $steps) { if ($record.Contains('readiness')) { & $keep 'S8-04' $record['readiness'] } }
+        foreach ($id in @('S8-03', 'S8-04')) { & $keep $id $servingHold }
         foreach ($row in $rows) { if ($null -eq $row.status) { $row.status = 'NOT EXECUTED'; $row.reason = "stopped at $at" } }
         $campaign.stop = $message
         throw $message
@@ -1662,7 +1741,9 @@ function Get-VLiteS8CampaignCommands($Plan) {
             $commands.Add($read)
         }
     }
-    foreach ($object in @('the transfer request', 'the successor route')) { foreach ($command in (Get-VLiteS8PublishCommands $Plan 'S8-03' $object)) { $commands.Add($command) } }
+    # The retention's three publishes: xfer's request, the suffix's route, and the reservation claim its live stage
+    # republishes (New-VLiteS8C4SuffixLiveStage; N8, the review of d511bed0).
+    foreach ($object in @('the transfer request', 'the successor route', 'the reservation claim')) { foreach ($command in (Get-VLiteS8PublishCommands $Plan 'S8-03' $object)) { $commands.Add($command) } }
     $serving = New-VLiteS8UrlCommand 'run' 'S8-03' 'GET' $urls['w0-witness'] 'console'
     $serving.when = 'after T: every 30 seconds, then the S3 read, until a receipt at E=2 and its baseline confirmation read, at most 20 minutes'
     $commands.Add($serving)
