@@ -1658,7 +1658,7 @@ try {
         @('policy approval with a short commit', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $sha.Substring(0, 12) } }, '\AproducerPolicyApproval\.commit must be a full lowercase Git SHA\z'),
         @('policy approval at an uppercase commit', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $sha.ToUpperInvariant() } }, '\AproducerPolicyApproval\.commit must be a full lowercase Git SHA\z'),
         @('policy approval at a commit that is not an ancestor', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = ('0' * 40) } }, '\AproducerPolicyApproval\.commit must be a landed HA commit, an ancestor of candidateSha\z'),
-        @('policy approval at another path', { param($m) $m.producerPolicyApproval = @{ path = $artifactPath; sha256 = $artifactHash; commit = $sha } }, '\AproducerPolicyApproval\.path must be docs/projects/feature-aca-ha/design-tenant-provisioning/dd009-s8-producer-policy\.json\z'),
+        @('policy approval at another path', { param($m) $m.producerPolicyApproval = @{ path = $artifactPath; sha256 = $artifactHash; commit = $sha } }, '\AproducerPolicyApproval\.path must be src/server/tenant_provisioning/d9_readers/s8-producer-policy\.json\z'),
         @('policy approval before the document lands', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $policyRootCommit } }, '\AproducerPolicyApproval\.path is not a document at producerPolicyApproval\.commit\z'),
         @('policy approval with an uppercase hash', { param($m) $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('A' * 64); commit = $sha } }, '\AproducerPolicyApproval must name a commit \(40 lowercase hex\) and a sha256 \(64 lowercase hex\)\z'),
         @('missing run actor', { param($m) $m.Remove('runActor') }, 'missing required input: s8-inputs\.runActor'),
@@ -6730,7 +6730,7 @@ try {
         @('no run ACR', @{}, @{}, 'phase 2 needs the run ACR from phase 1', 1),
         @('no producer policy approval', @{ AllowNoProducerPolicy = $false }, @{}, ('(?-i)\A' + [regex]::Escape($script:VLiteS8NoPolicyStart) + '\z'), 0),
         @('a policy approval before the document lands', @{ AllowNoProducerPolicy = $false
-            Inputs = (& { $m = Copy-Doc $e3Manifest; $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $sha }; $m }) }, @{},
+            Inputs = (& { $m = Copy-Doc $e3Manifest; $m.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('a' * 64); commit = $policyRootCommit }; $m }) }, @{},
             '(?-i)\AproducerPolicyApproval\.path is not a document at producerPolicyApproval\.commit\z', 0)
     )) {
         $arm = New-VLiteS8FakeArm
