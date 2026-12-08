@@ -4,6 +4,8 @@ DD-009 S8 disposable-writer campaign harness (coordinator decisions 20 and 21).
 CLI: -Mode ValidateInputs|Plan|Run|Image|Rehearsal|Postflight|Cleanup|Tool|Capture -Manifest <external s8-inputs.json>,
 plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight, Rehearsal, Run and Cleanup, and
 -Ledger, -Baseline, -Receipt and -ImageHelp, phase 1's four new files, for Image.
+The mode is admitted by its exact name, ordinally, before any input is read (the batch-74 review's M1): any other
+spelling, even one -Mode's [ValidateSet] takes, refuses with "mode not admitted" and exits 1.
 Capture (batch 74; the coordinator's rulings Q2 and Q3) takes an s8-capture-inputs version 1 manifest in the run's
 private folder: once the go SHA's CI run has finished, and under the go for Run at the candidate, it captures that run's
 GitHub bytes there, create-only, for s8-inputs version 9's ciEvidence (Invoke-VLiteS8CaptureMode, over S3's
@@ -174,6 +176,13 @@ param(
     [switch]$HandlesClosed,
     [switch]$AttestExclusiveResourceGroup
 )
+
+# The batch-74 review's M1: [ValidateSet] admits -Mode by culture, which ignores a soft hyphen (U+00AD) or a zero-width
+# joiner (U+200D), and in any case, so "Ru<U+00AD>n" passed it, went to Run's sequence and exited by another mode's rule.
+# Each entry, the command line and Invoke-VLiteS8Qualification, first admits the mode ordinally against these nine names,
+# which are the ValidateSet's (the suite pins them equal), and compares it ordinally after that.
+$script:VLiteS8Modes = [string[]]@('ValidateInputs', 'Plan', 'Run', 'Image', 'Rehearsal', 'Postflight', 'Cleanup', 'Tool', 'Capture')
+$script:VLiteS8ModeRefusal = 'mode not admitted'
 
 . (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-transport.ps1')
@@ -3561,7 +3570,10 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     [string[]]$AttestAbsent, [switch]$ProcessesStopped, [switch]$HandlesClosed, [scriptblock]$CleanupExporter = $script:VLiteS8CleanupExporter,
     [scriptblock]$GitHubSend = { throw 'offline GitHub sender forbidden' }, [Collections.IDictionary]$CaptureOptions = @{},
     [Collections.IDictionary]$RunSeams = @{}) {
-    if ($Mode -ceq 'Postflight') {
+    if ([Array]::IndexOf([string[]]$script:VLiteS8Modes, $Mode) -lt 0) {
+        return @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @($script:VLiteS8ModeRefusal) }
+    }
+    if ([string]::Equals($Mode, 'Postflight', [StringComparison]::Ordinal)) {
         # Phase 1's postflight after a phase-1-only stop (s8-cleanup.ps1), by the manifest's schema; phase 2's otherwise.
         if ($Inputs -is [Collections.IDictionary] -and $Inputs.schema -ceq 's8-image-inputs') {
             return (Invoke-VLiteS8ImagePostflightMode -Inputs $Inputs -InputRoot $InputRoot -Transport $Transport -LedgerPath $LedgerPath `
@@ -3569,23 +3581,23 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
         }
         return (Invoke-VLiteS8PostflightMode $Inputs $InputRoot $Transport $LedgerPath $BaselinePath)
     }
-    if ($Mode -ceq 'Cleanup') {
+    if ([string]::Equals($Mode, 'Cleanup', [StringComparison]::Ordinal)) {
         # Ruling 5, either phase (s8-rehearsal.ps1, over S3's s8-cleanup.ps1).
         return (Invoke-VLiteS8CleanupCommand -Inputs $Inputs -InputRoot $InputRoot -Transport $Transport -LedgerPath $LedgerPath `
             -BaselinePath $BaselinePath -ReceiptPath $ReceiptPath -AttestAbsent $AttestAbsent -ProcessesStopped:$ProcessesStopped `
             -HandlesClosed:$HandlesClosed -Exporter $CleanupExporter)
     }
-    if ($Mode -ceq 'Tool') { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot $ConfigProbe) }
-    if ($Mode -ceq 'Capture') {
+    if ([string]::Equals($Mode, 'Tool', [StringComparison]::Ordinal)) { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot $ConfigProbe) }
+    if ([string]::Equals($Mode, 'Capture', [StringComparison]::Ordinal)) {
         # Batch 74 (Q2): no Azure call; its one network path is the GitHub sender, which only the command line builds live.
         return (Invoke-VLiteS8CaptureMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Send $GitHubSend @CaptureOptions)
     }
-    if ($Mode -ceq 'Image') {
+    if ([string]::Equals($Mode, 'Image', [StringComparison]::Ordinal)) {
         return (Invoke-VLiteS8ImageMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Transport $Transport -LedgerPath $LedgerPath `
             -BaselinePath $BaselinePath -ReceiptPath $ReceiptPath -HelpPath $HelpPath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup `
             -RehearsalSeams $RehearsalSeams @ImageOptions)
     }
-    if ($Mode -ceq 'Rehearsal') {
+    if ([string]::Equals($Mode, 'Rehearsal', [StringComparison]::Ordinal)) {
         # s8-rehearsal.ps1: a refusal before phase 2 starts has made no Azure call; after that it returns its outcome.
         try {
             return (Invoke-VLiteS8Rehearsal -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Transport $Transport `
@@ -3595,7 +3607,7 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
                 exclusiveResourceGroup = [bool]$AttestExclusiveResourceGroup }
         }
     }
-    if ($Mode -ceq 'Run') {
+    if ([string]::Equals($Mode, 'Run', [StringComparison]::Ordinal)) {
         # Batch 74 (S3's s8-run-mode.ps1; dd009-s8-run-composition.md sections 4.2, 4.3 and 9.1): Run's own sequence. It
         # refuses before any Azure call at its first failing check, from the attestation and its wiring, through the run's
         # folder, the inputs, the producer policy, W1b's listing and the go for Run at the candidate, to the capture and
@@ -3604,15 +3616,15 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
         return (Invoke-VLiteS8RunMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Transport $Transport `
             -LedgerPath $LedgerPath -BaselinePath $BaselinePath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup -Seams $RunSeams)
     }
-    if ($Mode -ceq 'Plan' -and $Inputs -is [Collections.IDictionary] -and $Inputs.schema -ceq 's8-image-inputs') {
+    if ([string]::Equals($Mode, 'Plan', [StringComparison]::Ordinal) -and $Inputs -is [Collections.IDictionary] -and $Inputs.schema -ceq 's8-image-inputs') {
         return (Invoke-VLiteS8ImagePlanMode $Inputs $LocalState)
     }
     $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState
     $reasons = @($validation.Reasons)
-    if ($Mode -cnotin @('ValidateInputs', 'Plan')) { $reasons += 'unknown mode' }
+    if ([Array]::IndexOf([string[]]@('ValidateInputs', 'Plan'), $Mode) -lt 0) { $reasons += 'unknown mode' }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = $reasons }
     if ($reasons.Count -eq 0) {
-        if ($Mode -ceq 'Plan') {
+        if ([string]::Equals($Mode, 'Plan', [StringComparison]::Ordinal)) {
             try {
                 $plan = New-VLiteS8Plan $Inputs $InputRoot
                 $commands = Get-VLiteS8PhaseTwoCommands $plan
@@ -3694,10 +3706,13 @@ function Format-VLiteS8Result($Result) {
 
 function Get-VLiteS8ExitCode([string]$Mode, $Result) {
     # The command line's exit code. Run's is S3's mapping of its outcome (Get-VLiteS8RunModeExitCode; the coordinator's
-    # ruling Q9): 0 when it completed with no FAIL row, 2 when it completed with one or more, and 1 otherwise. Every other
-    # mode exits 1 when it refused, as does a rehearsal unless it stopped as planned with its probes and cleanup done
-    # and both its files persisted; 0 otherwise.
-    if ([string]::Equals($Mode, 'Run', [StringComparison]::Ordinal)) { return [int](Get-VLiteS8RunModeExitCode $Result) }
+    # ruling Q9): 0 when it completed with no FAIL row, 2 when it completed with one or more, and 1 otherwise. So is any
+    # outcome whose status is Run's (S8_RUN_), whatever the mode's spelling (the batch-74 review's M1). Every other mode
+    # exits 1 when it refused, as does a rehearsal unless it stopped as planned with its probes and cleanup done and both
+    # its files persisted; 0 otherwise.
+    if ([string]::Equals($Mode, 'Run', [StringComparison]::Ordinal) -or ([string]$Result.status).StartsWith('S8_RUN_', [StringComparison]::Ordinal)) {
+        return [int](Get-VLiteS8RunModeExitCode $Result)
+    }
     if ([string]::Equals([string]$Result.status, 'S8_REFUSED', [StringComparison]::Ordinal)) { return 1 }
     if ([string]::Equals([string]$Result.status, 'S8_REHEARSAL_STOPPED', [StringComparison]::Ordinal) -and -not (Test-VLiteS8RehearsalSucceeded $Result)) {
         return 1
@@ -3733,6 +3748,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     $script:VLiteS8Live = $true
     $ErrorActionPreference = 'Stop'
     try {
+        # The batch-74 review's M1: the mode first, by its exact name, before any input is read.
+        if ([Array]::IndexOf([string[]]$script:VLiteS8Modes, $Mode) -lt 0) { throw $script:VLiteS8ModeRefusal }
         if ([string]::IsNullOrWhiteSpace($InputManifest)) { throw 'missing required input: Manifest' }
         $path = Assert-VLiteS8NoLink $InputManifest
         $root = $script:VLiteS8Repo.TrimEnd('\') + '\'
@@ -3747,19 +3764,20 @@ if ($MyInvocation.InvocationName -ne '.') {
         try {
             # Phase 1's own transport for phase 1's files (its plan owns exactly the run ACR), as Image built it.
             $phaseOne = $inputs -is [Collections.IDictionary] -and $inputs.schema -ceq 's8-image-inputs'
-            if ($Mode -cin @('Postflight', 'Cleanup') -and $phaseOne) { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -ReadDelete }
-            elseif ($Mode -cin @('Postflight', 'Cleanup')) { $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -ReadDelete }
-            elseif ($Mode -cin @('Rehearsal', 'Run')) {
+            $readDelete = [Array]::IndexOf([string[]]@('Postflight', 'Cleanup'), $Mode) -ge 0
+            if ($readDelete -and $phaseOne) { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -ReadDelete }
+            elseif ($readDelete) { $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -ReadDelete }
+            elseif ([Array]::IndexOf([string[]]@('Rehearsal', 'Run'), $Mode) -ge 0) {
                 $transport = New-VLiteS8LiveTransport $inputs.runId $inputs.runActor -GoMode $Mode -CandidateSha ([string]$inputs.candidateSha)
             }
-            if ($Mode -ceq 'Image') { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -GoMode 'Image' }
+            if ([string]::Equals($Mode, 'Image', [StringComparison]::Ordinal)) { $transport = New-VLiteS8ImageLiveTransport (New-VLiteS8ImagePlan $inputs) -GoMode 'Image' }
         } catch {
             $unbuilt = "live transport not built: $($_.Exception.Message)"
             $transport = { throw $unbuilt }.GetNewClosure()
         }
         # Batch 74: Capture's one network path, built only here (the live switch above); every other mode has none.
         $gitHubSend = { throw 'offline GitHub sender forbidden' }
-        if ($Mode -ceq 'Capture') { $gitHubSend = New-VLiteS8GitHubSender }
+        if ([string]::Equals($Mode, 'Capture', [StringComparison]::Ordinal)) { $gitHubSend = New-VLiteS8GitHubSender }
         $result = Invoke-VLiteS8Qualification $Mode $inputs ([IO.Path]::GetDirectoryName($path)) $null $transport `
             -LedgerPath $LedgerFile -BaselinePath $BaselineFile -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup `
             -ReceiptPath $ReceiptFile -HelpPath $ImageHelpFile -AttestAbsent $AttestAbsent -ProcessesStopped:$ProcessesStopped `
