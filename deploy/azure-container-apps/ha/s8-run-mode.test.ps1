@@ -768,6 +768,7 @@ try {
             Same ($landed -join '|') $pin[1] "${label}: the names, in the record's order"
             Assert ([object]::ReferenceEquals($landed, $case.Record.go['landed'])) "${label}: the composition's list is the go map's own"
             Assert ([object]::ReferenceEquals($case.Record.landed, $case.Record.go['landed'])) "${label}: run.json's landed is the go map's own"
+            Assert ([IO.File]::Exists((Join-Path $case.Run.Folder 'run.json'))) "${label}: run.json is written"
             $runFile = Read-Json (Join-Path $case.Run.Folder 'run.json')
             Assert ($runFile.landed -is [array] -and $runFile.landed.Count -eq $count -and (@($runFile.landed) -join '|') -ceq $pin[1]) "${label}: run.json records the names"
         }
