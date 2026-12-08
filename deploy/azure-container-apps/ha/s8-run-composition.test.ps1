@@ -39,7 +39,7 @@ $mutantTable = [ordered]@{
     replicaTerm = @('$expires = $end + [long]$ReplicaTimeout * 1000 + $script:VLiteS8RunCompositionSkewMs', '$expires = $end + $script:VLiteS8RunCompositionSkewMs')
     approval = @('''{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"}''', '''{"mode":"absent","schema":"vlite.seed-no-readers-approval/1"}''')
     foundationDigest = @("if (-not [string]::Equals((ConvertTo-VLiteS8C4Canonical `$digest), (ConvertTo-VLiteS8C4Canonical `$Foundation['digest']), [StringComparison]::Ordinal)) {", 'if ($false) {')
-    foundationResult = @("-not [string]::Equals([string]`$packet.result, 'CANDIDATE', [StringComparison]::Ordinal)) { throw 'packet' }", "`$false) { throw 'packet' }")
+    foundationResult = @("-not [string]::Equals([string]`$packet.result, 'CANDIDATE', [StringComparison]::Ordinal)) { throw 'the packet is not a CANDIDATE foundation' }", "`$false) { throw 'the packet is not a CANDIDATE foundation' }")
     successor408 = @('[int]$status -eq 408 -or', '$false -or')
     successorReads = @('$script:VLiteS8RunCompositionSuccessorReads = 3', '$script:VLiteS8RunCompositionSuccessorReads = 2')
     successorSleep = @('$script:VLiteS8RunCompositionSuccessorSeconds = 15', '$script:VLiteS8RunCompositionSuccessorSeconds = 1')
@@ -51,6 +51,16 @@ $mutantTable = [ordered]@{
     campaignResult = @('-Context $context -Seams $seams -Result $Record)', '-Context $context -Seams $seams -Result ([ordered]@{}))')
     stopKept = @('if ($null -eq $composition.stop) { $composition.stop = [string]$_.Exception.Message }', '$null = 0')
     wiredParameter = @('if (-not $parameters.ContainsKey($parameter)) { $missing.Add("$name -$parameter") }', '$null = 0')
+    # Batch 74 review fixes: S2's cross-review F1 to F3, and the code review's two Low gaps.
+    lineageFromInputs = @('lineage = $binding.scope.lineage }', 'lineage = $Inputs.identity.lineage }')
+    notBeforeWrong = @('notBeforeUtc = $NotBeforeUtc; bindingRef = $retained.binding', 'notBeforeUtc = $WindowStartUtc; bindingRef = $retained.binding')
+    otherAudience = @('try { $audience = $Plan[''documents''][''backend-trust''].json.audience } catch { $audience = $null }', 'try { $audience = ''api://'' + $fqdn } catch { $audience = $null }')
+    landedAtC0 = @('$null = New-VLiteS8CampaignRows $Landed', 'if ($false) { $null = New-VLiteS8CampaignRows $Landed }')
+    notBeforeAtC0 = @('$null = ConvertTo-VLiteS8CampaignTime $NotBeforeUtc', 'if ($false) { $null = ConvertTo-VLiteS8CampaignTime $NotBeforeUtc }')
+    readbackInner = @('Stop-VLiteS8RunComposition "foundation readback: $inner"', 'Stop-VLiteS8RunComposition ''foundation readback''')
+    readbackOwn = @('if ($inner.StartsWith(''s8_run_composition_refused: '', [StringComparison]::Ordinal)) { throw }', '$null = 0')
+    q6AfterRetain = @('$targetBytes = Get-VLiteS8RunCompositionArchiveTarget $plan $binding', '$composition.retained = [ordered]@{ acceptorPolicy = (New-VLiteS8C4Artifact $AcceptorPolicy ''application/json'' $retention) }; $targetBytes = Get-VLiteS8RunCompositionArchiveTarget $plan $binding')
+    logPublisher = @('$retention.Publish $publishLog $Resolver', '$retention.Publish $retention.Publish $Resolver')
 }
 if ($Mutants) {
     $ErrorActionPreference = 'Continue'
@@ -115,14 +125,6 @@ function Get-Refusal([scriptblock]$Action) {
 function Canonical($Value) { return (ConvertTo-VLiteS8C4Canonical $Value) }
 
 # --- 1. Wiring (R1): every function both modules call, with its named parameters; the table is the modules' own ---
-# The CI child's Get-VLiteS8D9QueryUrls (s8-plan-commands.ps1, batch 74) may not be loaded yet: a labelled stand-in.
-$standIn = -not (Test-Path Function:\Get-VLiteS8D9QueryUrls)
-if ($standIn) {
-    function Get-VLiteS8D9QueryUrls($Plan) {
-        # STAND-IN until the CI child's lands: four templates, two markers on each of d9-0 and d9-1.
-        return ,[string[]]@(foreach ($job in @('d9-0', 'd9-1')) { foreach ($marker in @('accepted', 'refused')) { "https://api.loganalytics.io/v1/workspaces/w/query?job=$job&marker=$marker" } })
-    }
-}
 Assert-VLiteS8RunCompositionWired
 Assert $true 'every function the composition and the replay call is loaded, with its parameters'
 $saved = ${function:Get-VLiteS8TargetValue}
@@ -230,8 +232,30 @@ $windowStart = [DateTime]::new(2026, 12, 7, 10, 0, 0, [DateTimeKind]::Utc)
 $now = [DateTime]::new(2026, 12, 7, 11, 0, 0, [DateTimeKind]::Utc)
 $nowMs = [long][DateTimeOffset]::new($now).ToUnixTimeMilliseconds()
 $startMs = [long][DateTimeOffset]::new($windowStart).ToUnixTimeMilliseconds()
+# Phase 2's halves the campaign's own input check reads (S2's cross-review F1; s8-campaign.test.ps1's New-SeedProduct and
+# New-ReportValue): the seed receipt at E=1, transfer-report's line for the bootstrap and its retained reference, and the
+# seed step's window, each for this tenant and the binding's scope and lineage.
+$tenant = '1' * 32
+$lineage = '0123456789abcdef'
+$seedDigest = '7' * 64
+$receiptBytes = $utf8.GetBytes((ConvertTo-VLiteS8Canonical ([ordered]@{ archive_target = "azure:vhas8$runId/s8-data/tenants/t/"; archive_target_sha256 = ('1' * 64)
+    epoch = 1; head = [ordered]@{ epoch = 1; sequence = 3 }; installation_id = 'a1b2c3d4e5f60718'; lineage = $lineage; no_readers_approval = ('2' * 64)
+    schema = 'vlite.tenant-seed-publish-receipt/2'; scope_id = 'scope-1'; seed_id = 'seed-1'; seed_intent = ('3' * 64); seed_receipt_digest = $seedDigest
+    tenant_id = $tenant; writer_id = ('4' * 32) })))
+$reportId = '5' * 64
+$reportRevision = '6' * 32
+$reportLine = 'vlite.dd009-transfer-report/1 ' + (ConvertTo-VLiteS8Canonical ([ordered]@{
+    acknowledgement = [ordered]@{ expected_epoch = '1'; expected_revision = $reportRevision; report_id = $reportId }; code = $null; profile = 'disposable-v1'
+    report = [ordered]@{ archive_status = $null
+        archived = [ordered]@{ chain_sha256 = ('5' * 64); epoch = 1; index_sha256 = $null; manifest_sha256 = ('6' * 64); sequence = 3; set_id = 'set-0001' }
+        archived_unix_ms = $null; epoch = 1; lineage = $lineage; loss = [ordered]@{ kind = 'unknown' }; observation = $null; phase = 'serving'
+        report_id = $reportId; revision = $reportRevision; scope_id = 'scope-1'; writer_id_prefix = 'a1b2c3d4' }
+    schema = 'vlite.dd009-transfer-report/1'
+    target = [ordered]@{ authority_prefix = 'authority/'; authority_store_id = "azure:vhas8$runId/s8-authority"; installation_id = 'a1b2c3d4e5f60718'
+        lifecycle_generation = '1'; lineage = $lineage; scope_id = 'scope-1' }
+    tenant = [ordered]@{ reserved = $false; routed = $false }; tenant_id = $tenant }))
 function New-Phase2([hashtable]$Changes = @{}) {
-    $plan = [ordered]@{ runId = $runId; tenantId = '1' * 32; logWorkspaceCustomerId = '11111111-2222-3333-4444-555555555555'
+    $plan = [ordered]@{ runId = $runId; tenantId = $tenant; environmentId = $script:VLiteS8EnvironmentId; logWorkspaceCustomerId = '11111111-2222-3333-4444-555555555555'
         requestSteps = @([ordered]@{ step = 'd9'; pool = 2 }); image = [ordered]@{ reference = 'fixture' }
         bodies = @{ drv = @{ properties = @{ configuration = @{ replicaTimeout = 1800 } } } }
         documents = @{ 'archive-target' = @{ json = $targetDocument }; 'backend-trust' = @{ json = @{ audience = 'api://vlite-s8-writer' } } } }
@@ -239,20 +263,27 @@ function New-Phase2([hashtable]$Changes = @{}) {
         foundation = [ordered]@{ result = 'CANDIDATE'; codes = @(); packet = (New-RefBytes $packetBytes); digest = (Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $packetBytes); binding = (New-Binding) }
         checkpoint = [ordered]@{ seedAuthorization = $seedAuthorization; policyApproval = (New-RefBytes $w1a) }
         writerImageCapacity = [ordered]@{ approved_record = (New-Ref '{"capacity":"record"}'); file = (New-Ref '{"capacity":"file"}'); measurement = (New-Ref '{"capacity":"measurement"}') }
-        product = [ordered]@{ seed_intent = @{ bytes = [byte[]](1) }; seed_receipt = @{ bytes = [byte[]](2) } } }
+        product = [ordered]@{ seed_intent = @{ bytes = [byte[]](1) }; seed_receipt = @{ bytes = $receiptBytes } }
+        seed = [ordered]@{ step = 'seed'; status = 'Succeeded'; startTime = '2026-12-07T09:30:00+00:00'; endTime = '2026-12-07T09:32:00+00:00' }
+        report = [ordered]@{ output = [ordered]@{ lines = [ordered]@{ 'vlite.dd009-transfer-report/1' = $reportLine } } }
+        transferReport = (New-RefBytes $utf8.GetBytes($reportLine) 'text/plain') }
     foreach ($key in $Changes.Keys) { if ($null -eq $Changes[$key]) { $phase2.Remove($key) } else { $phase2[$key] = $Changes[$key] } }
     return $phase2
 }
 $inputs = [ordered]@{ candidateSha = $commit; identity = [ordered]@{ installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; tenantId = '1' * 32 }; limits = [ordered]@{ activeSeconds = 28800 } }
 
-# The world: every stub appends to one log; the scripted answers are its fields.
+# The world: every stub appends to one log; the scripted answers are its fields. Two real functions are kept before their
+# stubs replace them: the store's reader (F3's token case) and D9's step (F4's gate stop).
+$realReadEvidence = ${function:Read-VLiteS8EvidenceObject}
+$realD9Step = ${function:Invoke-VLiteS8D9Step}
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('s8-runcomp-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $temp
 $ledgerPath = Join-Path $temp 'ledger.jsonl'
 function New-World {
     [IO.File]::WriteAllBytes($ledgerPath, $ledgerBytes)
     $script:W = @{ log = [Collections.Generic.List[string]]::new(); stopAt = ''; apps = [Collections.Generic.List[object]]::new(); producersThrow = $false
-        packetResult = 'CANDIDATE'; store = @{}; expected = (New-Binding); campaignThrow = $false; args = @{}; d9Attempts = 2; lives = 0; refusals = @() }
+        packetResult = 'CANDIDATE'; store = @{}; expected = (New-Binding); campaignThrow = $false; args = @{}; d9Attempts = 2; lives = 0; refusals = @()
+        readThrow = $null; packetLedger = $null }
     $script:W.store[(New-RefBytes $packetBytes).name] = $packetBytes
     $script:W.store[$ledgerRef.name] = $ledgerBytes
     $body = '{"properties":{"configuration":{"ingress":{"fqdn":"vha-s8-' + $runId + '-w0.kindwave-1a2b3c4d.westus2.azurecontainerapps.io"}}}}'
@@ -265,7 +296,9 @@ function New-VLiteS8EvidencePublisher($Target, [scriptblock]$Send, [scriptblock]
     if ($Log) { $label = 'log' }
     $script:W.args[$label] = $Send
     $world = $script:W
-    return { param([string]$Name, [byte[]]$Bytes, [string]$MediaType) $world.log.Add("publish $label $Name $MediaType"); return '"0x8DD1"' }.GetNewClosure()
+    $publisher = { param([string]$Name, [byte[]]$Bytes, [string]$MediaType) $world.log.Add("publish $label $Name $MediaType"); return '"0x8DD1"' }.GetNewClosure()
+    $script:W.args["${label}Publisher"] = $publisher
+    return $publisher
 }
 function New-VLiteS8EvidenceFixedPublisher($Target, $Steps, [scriptblock]$Send, [scriptblock]$Sleep) {
     $script:W.fixed = { param([string]$Name, [byte[]]$Bytes, [string]$MediaType) '"0x8DDF"' }
@@ -298,11 +331,14 @@ function Invoke-VLiteS8GitHubReplayProducers($Capture, $Replay, [byte[]]$Policy,
 }
 function Read-VLiteS8EvidenceObject($Target, $Ref, [scriptblock]$Send, [switch]$Log) {
     Log "read $($Ref.name)"
+    if ($null -ne $script:W.readThrow) { throw $script:W.readThrow }
     if (-not $script:W.store.ContainsKey($Ref.name)) { throw 's8_evidence_refused: readback' }
     return ,([byte[]]$script:W.store[$Ref.name])
 }
 function ConvertFrom-VLiteS8C4Packet([byte[]]$Bytes, $Binding = $null) {
-    return @{ schema = 'vlite.s8-c4-foundation/1'; result = $script:W.packetResult; ledger = $script:ledgerRef }
+    $ledger = $script:ledgerRef
+    if ($null -ne $script:W.packetLedger) { $ledger = $script:W.packetLedger }
+    return @{ schema = 'vlite.s8-c4-foundation/1'; result = $script:W.packetResult; ledger = $ledger }
 }
 function New-VLiteS8RawReader([scriptblock]$Transport) { return { 'raw' } }
 function New-VLiteS8FoundationSend([scriptblock]$ArmGet) { return { 'send' } }
@@ -346,6 +382,10 @@ function Invoke-VLiteS8Campaign {
     param($Context, $Seams, [Collections.IDictionary]$Result = [ordered]@{})
     $script:W.args.context = $Context
     $script:W.args.seams = $Seams
+    # The campaign's first two calls, the real ones (s8-campaign.ps1): its input check over the composed Context and seams
+    # (S2's cross-review F1), then its rows over the landed list. Either refusal passes through, as the campaign's would.
+    $script:W.args.state = Assert-VLiteS8CampaignInputs $Context $Seams
+    $script:W.args.rows = New-VLiteS8CampaignRows $Context['landed']
     $Result['campaign'] = [ordered]@{ fixture = 'campaign' }
     Log 'campaign'
     $null = & $Seams.StepGate 'd9'
@@ -373,18 +413,23 @@ function Invoke-Composition([hashtable]$Changes = @{}, [Collections.IDictionary]
     foreach ($key in $Changes.Keys) { $parameters[$key] = $Changes[$key] }
     return (Invoke-VLiteS8RunComposition @parameters)
 }
-function Refused([hashtable]$Changes, [string]$Rule, [string]$Label, [string]$Reached = 'C0') {
+function Refused-At([hashtable]$Changes, [string]$Message, [string]$Label, [string]$Reached = 'C0') {
     New-World
-    $message = Get-Refusal { Invoke-Composition $Changes }
-    Same $message "s8_run_composition_refused: $Rule" "$Label refuses"
+    $got = Get-Refusal { Invoke-Composition $Changes }
+    Same $got $Message "$Label refuses"
     Same ($script:Record.composition.reached -join ',') $Reached "${Label}: reached"
-    Same $script:Record.composition.stop $message "${Label}: the record keeps the refusal"
+    Same $script:Record.composition.stop $got "${Label}: the record keeps the refusal"
     Assert ($script:Record.composition.reached.Count -gt 1 -or -not (@($script:W.log) -join '|').Contains('gate ')) "${Label}: no gate and no send"
+}
+function Refused([hashtable]$Changes, [string]$Rule, [string]$Label, [string]$Reached = 'C0') {
+    Refused-At $Changes "s8_run_composition_refused: $Rule" $Label $Reached
 }
 try {
 # --- 2. The happy path: C0 to C6, in order, and what each hands the campaign -------------------------------------
 New-World
-$returned = Invoke-Composition
+$script:Returned = $null
+Same (Get-Refusal { $script:Returned = Invoke-Composition }) '' 'the composed Context passes the campaign''s real input check (Assert-VLiteS8CampaignInputs) and its rows'
+$returned = $script:Returned
 $sha = @{ w1b = (Get-VLiteS8Sha256 $w1b); target = (Get-VLiteS8Sha256 $targetBytes); binding = (Get-VLiteS8Sha256 (Get-VLiteS8C4CanonicalBytes (New-Binding))) }
 $expectedLog = @('expected', 'seams 11111111-2222-3333-4444-555555555555', 'gate producers', "replay $commit", "producers $($sha.w1b)",
     "publish evidence objects/$($sha.w1b) application/json", "publish evidence objects/$($sha.target) application/json", "publish evidence objects/$($sha.binding) application/json",
@@ -402,6 +447,15 @@ Same "$($context.notBeforeUtc) $(@($context.landed) -join ',')" '2026-12-07T09:0
 Same (Canonical $context.bindingRef) (Canonical $script:Record.composition.retained.binding) 'bindingRef is the retained binding'
 Same "$($context.bindingRef.name) $($context.bindingRef.media_type)" "objects/$($sha.binding) application/json" 'the binding is retained as its canonical bytes'
 Same (Canonical $context.successor) "{`"audience`":`"api://vlite-s8-writer`",`"fqdn`":`"vha-s8-$runId-w0.kindwave-1a2b3c4d.westus2.azurecontainerapps.io`"}" 'the successor: w0''s FQDN and backend-trust''s audience'
+# The campaign's own input check passed over this Context and these seams (S2's cross-review F1), and what it derived.
+$checked = $script:W.args.state
+Same "$($checked.lineage) $($checked.appResourceId) $($checked.key)" "$lineage $((Get-VLiteS8RunIds $runId).apps['w0']) vlite-s8-$runId-bootstrap" 'the real check: the binding''s lineage, w0''s app and the bootstrap''s key'
+Same $checked.notBeforeUtc '2026-12-07T09:00:00Z' 'the real check takes the caller''s notBeforeUtc'
+Same (Canonical $checked.seedWindow) '{"endUtc":"2026-12-07T09:32:00+00:00","startUtc":"2026-12-07T09:30:00+00:00"}' 'the real check''s seed window is phase 2''s seed step'
+Same $checked.routeReceiptDigest (Get-VLiteS8CampaignRouteReceiptDigest $seedDigest) 'the real check binds the route receipt to phase 2''s seed receipt'
+Same "$($checked.report.target.lineage) $($checked.report.acknowledgement.report_id)" "$lineage $reportId" 'the real check read transfer-report''s line under the binding''s lineage'
+$scenarioTable = Get-VLiteS8Scenarios
+Same (@($script:W.args.rows).Count) $scenarioTable.Count 'the campaign''s rows over the composed landed list, one per scenario'
 $seams = $script:W.args.seams
 Same (@($seams.Keys) -join ',') 'ArmGet,ReadReplicas,Fault,ReadConsole,Clock,Sleep,RequestStep,ReadOutput,CollectLive,D9Step,StepGate,Retention' 'the eleven seams and Retention'
 Assert ([object]::ReferenceEquals($seams.StepGate, $gate) -and [object]::ReferenceEquals($seams.Retention, $script:W.args.retention)) 'StepGate is Run''s gate and Retention the seams'' retention'
@@ -417,6 +471,8 @@ Same (Get-VLiteS8Sha256 ([byte[]]$live.Foundation.Bytes)) (Get-VLiteS8Sha256 $pa
 Same (Get-VLiteS8Sha256 ([byte[]]$live.Foundation.Artifacts[$ledgerRef.raw_sha256])) $ledgerRef.raw_sha256 'and its ledger, by its SHA-256'
 Same (Canonical $live.Expected.binding) (Canonical (New-Binding)) 'the collector''s expectation is phase 2''s'
 Assert ([object]::ReferenceEquals($script:W.args.producers.Publish, $script:W.args.retention.Publish)) 'the producers retain through the run''s evidence publisher'
+Assert ([object]::ReferenceEquals($script:W.args.producers.PublishLog, $script:W.args.logPublisher)) 'the producers'' raw logs go through the -Log publisher (the review''s Low 2)'
+Assert (-not [object]::ReferenceEquals($script:W.args.producers.PublishLog, $script:W.args.producers.Publish)) 'and never through the JSON publisher'
 Assert ([object]::ReferenceEquals($script:W.args.evidence, $evidenceSend) -and [object]::ReferenceEquals($script:W.args.log, $evidenceLogSend)) 'the -Log publisher is built on the third sender'
 Same (Canonical $script:Record.composition.replay) '{"exchanges":14,"refusals":[],"served":1}' 'the replay''s record'
 
@@ -440,6 +496,18 @@ Same (Canonical $script:Record.composition.candidate.digest) (Canonical $d9Candi
 foreach ($name in @('Transport', 'LogSend', 'EvidenceSend', 'EvidenceLogSend', 'Gate', 'Clock', 'Sleep')) { Refused @{ $name = $null } 'seams' "no $name" }
 Refused @{ AcceptorPolicy = [byte[]]@() } 'policy' 'an empty W1b'
 Refused @{ ProducerPolicy = $null } 'policy' 'no W1a'
+# S2's cross-review F2: -Landed and -NotBeforeUtc by the campaign's own checks at C0, their refusals the campaign's.
+Refused-At @{ Landed = $null } 's8_campaign_refused: landed' 'no landed list'
+Refused-At @{ Landed = [string[]]@('S5 slice F') } 's8_campaign_refused: landed' 'an unknown landed name'
+Refused-At @{ Landed = [string[]]@('K2' + [char]0x00AD + 'b') } 's8_campaign_refused: landed' 'a landed name with U+00AD'
+Refused-At @{ Landed = [string[]]@('K2b' + [char]0x200B) } 's8_campaign_refused: landed' 'a landed name with U+200B'
+Refused-At @{ NotBeforeUtc = $null } 's8_campaign_refused: time' 'no notBeforeUtc'
+Refused-At @{ NotBeforeUtc = '2026-12-07T09:00:00' } 's8_campaign_refused: time' 'a notBeforeUtc without an offset'
+Refused-At @{ NotBeforeUtc = [DateTime]::new(2026, 12, 7, 9, 0, 0, [DateTimeKind]::Local) } 's8_campaign_refused: time' 'a local notBeforeUtc'
+New-World
+Same (Get-Refusal { Invoke-Composition @{ Landed = [string[]]@(); NotBeforeUtc = [DateTime]::new(2026, 12, 7, 9, 0, 0, [DateTimeKind]::Utc) } }) '' 'an empty landed list and R8''s UTC DateTime are admitted'
+Assert ($script:W.args.context.landed -is [string[]] -and $script:W.args.context.landed.Length -eq 0) 'an empty landed list reaches the campaign as one, never null'
+Same "$($script:W.args.context.notBeforeUtc.Kind) $($script:W.args.state.notBeforeUtc.Ticks)" "Utc $([DateTime]::new(2026, 12, 7, 9, 0, 0, [DateTimeKind]::Utc).Ticks)" 'R8''s UTC DateTime reaches the campaign as it is'
 Refused @{ Phase2 = (New-Phase2 @{ plan = $null }) } 'phase2' 'no plan'
 Refused @{ Phase2 = (New-Phase2 @{ ledger = @() }) } 'phase2' 'a ledger that is not phase 2''s list'
 Refused @{ Phase2 = (New-Phase2 @{ checkpoint = $null }) } 'phase2' 'no checkpoint'
@@ -477,18 +545,42 @@ Same (Canonical $script:Record.composition.replay) '{"exchanges":14,"refusals":[
 $w0Target = New-Phase2; $w0Target.foundation.binding = New-Binding ($utf8.GetBytes((Get-VLiteS8TargetValue $targetDocument '00000000-0000-0000-0000-000000000015')))
 New-World; $script:W.expected = $w0Target.foundation.binding
 Same (Get-Refusal { Invoke-Composition @{ Phase2 = $w0Target } }) 's8_run_composition_refused: archive target' 'Q6: a binding that names w0''s projection'
+Assert ($null -eq $script:Record.composition.retained -and -not (@($script:W.log) -join '|').Contains('publish ')) 'Q6, w0''s projection: refused before anything is retained or published (the review''s Low 1)'
 $lfTarget = New-Phase2; $lfTarget.foundation.binding = New-Binding ([byte[]]($targetBytes + [byte]10))
 New-World; $script:W.expected = $lfTarget.foundation.binding
 Same (Get-Refusal { Invoke-Composition @{ Phase2 = $lfTarget } }) 's8_run_composition_refused: archive target' 'Q6: a binding that names the bytes with a trailing LF'
+Assert ($null -eq $script:Record.composition.retained -and -not (@($script:W.log) -join '|').Contains('publish ')) 'Q6, a trailing LF: refused before anything is retained or published'
 Same ($script:Record.composition.reached -join ',') 'C0,C1,C2' 'the archive target refuses at C2'
 $badDigest = New-Phase2; $badDigest.foundation.digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $ledgerBytes
 New-World
-Same (Get-Refusal { Invoke-Composition @{ Phase2 = $badDigest } }) 's8_run_composition_refused: foundation readback' 'Q12: a packet whose digest is not phase 2''s'
+Same (Get-Refusal { Invoke-Composition @{ Phase2 = $badDigest } }) 's8_run_composition_refused: foundation readback: the packet''s digest is not phase 2''s' 'Q12: a packet whose digest is not phase 2''s'
 New-World; $script:W.packetResult = 'BLOCKED'
-Same (Get-Refusal { Invoke-Composition }) 's8_run_composition_refused: foundation readback' 'Q12: a packet read back that is not CANDIDATE'
+Same (Get-Refusal { Invoke-Composition }) 's8_run_composition_refused: foundation readback: the packet is not a CANDIDATE foundation' 'Q12: a packet read back that is not CANDIDATE'
 New-World; $script:W.store.Remove($ledgerRef.name)
-Same (Get-Refusal { Invoke-Composition }) 's8_run_composition_refused: foundation readback' 'Q12: a ledger that cannot be read back'
+Same (Get-Refusal { Invoke-Composition }) 's8_run_composition_refused: foundation readback: s8_evidence_refused: readback' 'Q12: a ledger that cannot be read back keeps the store''s refusal'
 Same ($script:Record.composition.reached -join ',') 'C0,C1,C2,C3' 'the readback refuses at C3'
+# S2's cross-review F3: the store's own refusal is kept, never relabeled, and the composition's own pass as they are.
+New-World; $script:W.readThrow = 's8_evidence_refused: target'
+Same (Get-Refusal { Invoke-Composition }) 's8_run_composition_refused: foundation readback: s8_evidence_refused: target' 'Q12: the store''s own refusal is kept'
+New-World; $script:W.packetLedger = [ordered]@{ name = 'objects/x' }
+Same (Get-Refusal { Invoke-Composition }) 's8_run_composition_refused: foundation readback: the packet''s ledger reference' 'Q12: a packet whose ledger reference is malformed'
+$noPacket = New-Phase2; $noPacket.foundation.packet = $null
+New-World
+Same (Get-Refusal { Invoke-Composition @{ Phase2 = $noPacket } }) 's8_run_composition_refused: foundation readback: phase 2''s packet reference' 'Q12: phase 2 without its packet''s reference'
+# The store's real reader over a sender whose refusal carries a token: the store drops that refusal unread
+# (Invoke-VLiteS8EvidenceRequest), so the composition keeps the store's own and never the token.
+$tokenText = 'eyJ0eXAiOiJKV1QifQ.s8-fixture-token'
+$tokenCalls = @{ n = 0 }
+$tokenSend = { param([string]$Method, [string]$Url, [byte[]]$Body, $Headers) $tokenCalls.n++; throw "s8_evidence_refused: token $tokenText" }.GetNewClosure()
+$stubRead = ${function:Read-VLiteS8EvidenceObject}
+try {
+    ${function:Read-VLiteS8EvidenceObject} = $realReadEvidence
+    New-World
+    $message = Get-Refusal { Invoke-Composition @{ EvidenceSend = $tokenSend } }
+} finally { ${function:Read-VLiteS8EvidenceObject} = $stubRead }
+Same $message 's8_run_composition_refused: foundation readback: s8_evidence_refused: readback' 'the real reader: its sender''s refusal is dropped, its own kept'
+Assert ($tokenCalls.n -ge 1) 'the real reader sent through the evidence sender'
+Assert (-not $message.Contains('eyJ') -and -not ([string]$script:Record.composition.stop).Contains('eyJ')) 'no token reaches the composition''s refusal or its record'
 
 # --- 6. C3's window (Q7), at its bounds ------------------------------------------------------------------------------
 function Invoke-Window([DateTime]$Start, [long]$Active, [long]$Timeout) {
@@ -511,7 +603,7 @@ function Invoke-Successor([object[]]$Answers) {
     $message = Get-Refusal { Invoke-Composition }
     return "$message | $((@($script:W.log) | Where-Object { $_ -cmatch '\A(armget|sleep)' }) -join ',')"
 }
-$fqdnBody = '{"properties":{"configuration":{"ingress":{"fqdn":"w0.example.io"}}}}'
+$fqdnBody = '{"properties":{"configuration":{"ingress":{"fqdn":"vha-s8-' + $runId + '-w0.example.io"}}}}'
 $ok = @{ status = 200; bytes = $utf8.GetBytes($fqdnBody); evidence = @('r') }
 Same (Invoke-Successor @(@{ evidence = @('r') }, @{ status = 408; bytes = [byte[]]@(); evidence = @('r') }, $ok)) ' | armget app w0,sleep 15,armget app w0,sleep 15,armget app w0' 'no answer, then a 408, then the app: three GETs, 15 s apart'
 Same (Invoke-Successor @(@{ status = 429; bytes = [byte[]]@(); evidence = @('r') }, @{ status = 503; bytes = [byte[]]@(); evidence = @('r') }, $ok)) ' | armget app w0,sleep 15,armget app w0,sleep 15,armget app w0' 'a 429 and a 503 are read again'
@@ -535,22 +627,36 @@ Same "$($script:Record.composition.stop) $($script:Record.campaign.fixture)" 's8
 New-World; $script:W.d9Attempts = 1
 $null = Invoke-Composition
 Same (@($script:W.log) | Where-Object { $_ -ceq 'gate d9-attempt' }).Count 1 'one D9 attempt takes the gate once'
+# S2's cross-review F4: a stop at gate d9-attempt, through D9's real step (s8-d9-step.ps1). D9 records each attempt as
+# started before its request step runs, so the stop leaves that attempt started with no n or job; nothing was published.
+$stubD9 = ${function:Invoke-VLiteS8D9Step}
+try {
+    ${function:Invoke-VLiteS8D9Step} = $realD9Step
+    New-World; $script:W.stopAt = 'd9-attempt'
+    $message = Get-Refusal { Invoke-Composition }
+} finally { ${function:Invoke-VLiteS8D9Step} = $stubD9 }
+Same $message 's8_rehearsal_refused: the window is spent at d9-attempt' 'D9''s real step: a spent window at its first attempt stops there, as the gate''s own'
+$attempts = @($script:Record.composition.d9.attempts)
+Same "$($attempts.Count) $($attempts[0].attempt) $($attempts[0].outcome) $($null -eq $attempts[0].n) $($null -eq $attempts[0].job)" '1 1 started True True' 'D9''s attempt stays started, with no n or job'
+Same $script:Record.composition.stop $message 'composition.stop names the gate'
+Assert ($script:Record.composition.d9.candidate -is [Collections.IDictionary]) 'D9 retained its candidate before the attempt'
+Assert (-not (@($script:W.log) -join '|').Contains('request d9')) 'no request step ran'
 
 # --- 9. Plan: the composition's commands --------------------------------------------------------------------------
 $saved = ${function:Get-VLiteS8FoundationScanList}
 function Get-VLiteS8FoundationScanList($Plan) { return ,@([ordered]@{ phase = 'run'; step = 'foundation'; method = 'GET'; path = '/scan-a'; purpose = 'c4-scan' }, [ordered]@{ phase = 'run'; step = 'foundation'; method = 'GET'; path = '/scan-b'; purpose = 'c4-scan' }) }
-$commands = Get-VLiteS8RunCompositionCommands ([ordered]@{ runId = $runId })
+$commandPlan = [ordered]@{ runId = $runId; logWorkspaceCustomerId = '11111111-2222-3333-4444-555555555555'; resources = (Get-VLiteS8PlanResources $runId) }
+$commands = Get-VLiteS8RunCompositionCommands $commandPlan
 $steps = [ordered]@{}
 foreach ($command in $commands) { $steps[$command.step] = 1 + [int]$steps[$command.step] }
 Same (@($steps.Keys | ForEach-Object { "$_=$($steps[$_])" }) -join ',') 'producers=32,composition=9,d9=16,suffix-live=6' 'the commands per step: the producers'' 16 publishes, the composition''s three, two readbacks and successor read, D9''s and the suffix''s'
 $scans = @($commands | Where-Object { $_.purpose -ceq 'c4-scan' })
 Same (@($scans | ForEach-Object { "$($_.step)$($_.path)" }) -join ',') 'd9/scan-a,d9/scan-b,suffix-live/scan-a,suffix-live/scan-b' 'the C4 scans once per caller, each under its own step'
-Same (@($commands | Where-Object { $_.purpose -ceq 'output' } | ForEach-Object { $_.url }) -join ',') ((Get-VLiteS8D9QueryUrls ([ordered]@{ runId = $runId })) -join ',') 'd9''s output reads are Get-VLiteS8D9QueryUrls''s, one builder for the list and the scope'
+Same (@($commands | Where-Object { $_.purpose -ceq 'output' } | ForEach-Object { $_.url }) -join ',') ((Get-VLiteS8D9QueryUrls $commandPlan) -join ',') 'd9''s output reads are Get-VLiteS8D9QueryUrls''s, one builder for the list and the scope'
 Same (@($commands | Where-Object { $_.purpose -ceq 'successor' } | ForEach-Object { "$($_.method) $($_.path)" }) -join ',') "GET $(Get-VLiteS8ArmExactPath (Get-VLiteS8RunIds $runId).apps['w0'])" 'the successor read is w0''s exact GET'
 ${function:Get-VLiteS8FoundationScanList} = $saved
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }
-if ($standIn) { Write-Output 'NOTE: Get-VLiteS8D9QueryUrls is the suite''s stand-in until the CI child''s lands (s8-plan-commands.ps1)' }
 Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-run-composition: $script:Checks checks passed"

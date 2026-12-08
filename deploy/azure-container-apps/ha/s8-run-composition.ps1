@@ -11,23 +11,33 @@ Assert-VLiteS8RunCompositionWired       -> every function the composition and th
 Get-VLiteS8RunCompositionCommands Plan  -> the requests the composition adds to the campaign's, for Plan and the scope
 
 The steps, each recorded in Record.composition as it is reached:
-- C0, before anything is sent: every input. No sender, gate, clock or sleep is defaulted (a missing sender would be
-  a live one). Phase 2's result must hold a CANDIDATE foundation, and New-VLiteS8FoundationExpected must rebuild its
-  binding exactly. The six campaign seams are built (New-VLiteS8CampaignSeams, which refuses any transport but Run's).
+- C0, before anything is sent, exactly these checks: no sender, gate, clock or sleep is defaulted (a missing sender
+  would be a live one); W1b's and W1a's bytes are given; -Landed and -NotBeforeUtc pass the campaign's own checks
+  (New-VLiteS8CampaignRows and ConvertTo-VLiteS8CampaignTime, whose refusals pass through as theirs); phase 2's result
+  holds its plan, ledger, checkpoint, capacity references and product half, and a CANDIDATE foundation whose binding
+  New-VLiteS8FoundationExpected rebuilds exactly; the inputs' installation and scope are the binding's; the capture, the
+  inputs' candidate and the binding name one commit; the active window (1 to 28800 s), drv's replicaTimeout (1 to
+  6900 s) and the window's UTC start are in form; and the ledger file exists. Then the six campaign seams are built
+  (New-VLiteS8CampaignSeams, which refuses any transport but Run's). The campaign's own input check
+  (Assert-VLiteS8CampaignInputs: phase 2's seed window, transfer report and seed receipt, and CR-I8-2's route) runs at
+  C6, before its first call.
 - C1, gate `producers`: W3's three prerequisites and W2's S7Evidence over a fresh replay of the verified capture
   (s8-github-replay.ps1), retained through the run's evidence publishers, the raw log through the -Log one.
 - C2: W1b's bytes, the archive target and the campaign binding, retained. The archive target is drv's projected
   archive-target-g1 (Get-VLiteS8TargetValue with drv's client ID), whose SHA-256 must be the binding's
   archive_target_digest (Q6): w0's projection, or the bytes with a trailing LF, refuse.
 - C3: the foundation read back from s8-evidence, two exact GETs (Q12): the packet, whose tagged digest must be phase
-  2's, then its ledger. WP-B1 (the checkpoint's seed authorization and the approval's typed digest, section 2.6), C4
-  (the packet, its digests and W1a's approval) and the capacity references, then the D9 candidate. Its window (Q7):
+  2's, then its ledger. A refusal there is `foundation readback: <what refused>`, the store's own message kept (it drops
+  its sender's unread, so no token or URL reaches it). WP-B1 (the checkpoint's seed authorization and the approval's
+  typed digest, section 2.6), C4 (the packet, its digests and W1a's approval) and the capacity references, then the D9
+  candidate. Its window (Q7):
   valid from now - 300 s, expiring at the window's end + drv's replicaTimeout + 300 s, and never longer than
   (28800 + 6900 + 600) s.
 - C4, gate `successor`: w0's FQDN from its app (ArmGet, retained; no answer, 408, 429 or 5xx is read again 15 s later,
   three GETs in all), and the audience from documents['backend-trust'] (Q5). The campaign checks the route (CR-I8-2).
 - C5: the request step, its output reader, the live C4 collector in its two shapes, and the D9 step, whose request step
-  takes gate `d9-attempt` before each attempt (Q8); and the Context.
+  takes gate `d9-attempt` before each attempt (Q8); and the Context. D9 records an attempt as `started` before its
+  request step runs, so a stop at that gate leaves the attempt `started` with no n or job: nothing was published.
 - C6, gate `campaign`: the campaign, with Record as its Result.
 
 A refusal before the campaign is `s8_run_composition_refused: <rule>`; a gate's stop, the producers', the replay's, the
@@ -58,6 +68,7 @@ $script:VLiteS8RunCompositionNeeds = [ordered]@{
     'ConvertFrom-VLiteS8CampaignSeamDocument' = @()
     'ConvertFrom-VLiteS8Json' = @()
     'ConvertTo-VLiteS8C4Canonical' = @()
+    'ConvertTo-VLiteS8CampaignTime' = @()
     'ConvertTo-VLiteS8Canonical' = @()
     'Get-VLiteS8ArmExactPath' = @()
     'Get-VLiteS8C4CanonicalBytes' = @()
@@ -83,6 +94,7 @@ $script:VLiteS8RunCompositionNeeds = [ordered]@{
     'New-VLiteS8C4Live' = @()
     'New-VLiteS8C4Retention' = @()
     'New-VLiteS8C4SeedPreflightStage' = @()
+    'New-VLiteS8CampaignRows' = @()
     'New-VLiteS8CampaignSeams' = @('Transport', 'LogChannel', 'Plan', 'Retention')
     'New-VLiteS8D9Candidate' = @('Binding', 'ArchiveTarget', 'Capacity', 'S7', 'Prerequisites', 'WpB1', 'C4', 'AcceptorPolicy',
         'AcceptorPolicyBytes', 'ProducerPolicyBytes', 'ValidFrom', 'Expires', 'Clock')
@@ -181,21 +193,27 @@ function Get-VLiteS8RunCompositionWpB1($SeedAuthorization) {
 function Read-VLiteS8RunCompositionFoundation($Target, $Foundation, $Binding, [scriptblock]$Send) {
     # Q12: the packet and its ledger, read back as packet B reads an ArtifactRef (Read-VLiteS8EvidenceObject: its exact
     # name, length, SHA-256, ETag and media type). The packet's tagged digest must be the one phase 2 recorded, under this
-    # binding, and CANDIDATE. Returns New-VLiteS8C4Live's Foundation and the two references.
-    $packetRef = Copy-VLiteS8RunCompositionRef $Foundation['packet'] 'foundation readback'
+    # binding, and CANDIDATE. Returns New-VLiteS8C4Live's Foundation and the two references. A refusal is `foundation
+    # readback: <what refused>`, fail-closed, keeping the store's or the packet's own message. The store drops its sender's
+    # refusal (token, URL gate, go) unread (Invoke-VLiteS8EvidenceRequest), so neither a token nor a URL reaches it.
+    $packetRef = Copy-VLiteS8RunCompositionRef $Foundation['packet'] 'foundation readback: phase 2''s packet reference'
     $bytes = $null; $packet = $null; $ledgerRef = $null; $ledger = $null
     try {
         $bytes = Read-VLiteS8EvidenceObject $Target $packetRef $Send
         $digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $bytes
         if (-not [string]::Equals((ConvertTo-VLiteS8C4Canonical $digest), (ConvertTo-VLiteS8C4Canonical $Foundation['digest']), [StringComparison]::Ordinal)) {
-            throw 'digest'
+            throw 'the packet''s digest is not phase 2''s'
         }
         $packet = ConvertFrom-VLiteS8C4Packet $bytes $Binding
         if (-not [string]::Equals([string]$packet.schema, 'vlite.s8-c4-foundation/1', [StringComparison]::Ordinal) -or
-            -not [string]::Equals([string]$packet.result, 'CANDIDATE', [StringComparison]::Ordinal)) { throw 'packet' }
-        $ledgerRef = Copy-VLiteS8RunCompositionRef $packet.ledger 'foundation readback'
+            -not [string]::Equals([string]$packet.result, 'CANDIDATE', [StringComparison]::Ordinal)) { throw 'the packet is not a CANDIDATE foundation' }
+        $ledgerRef = Copy-VLiteS8RunCompositionRef $packet.ledger 'foundation readback: the packet''s ledger reference'
         $ledger = Read-VLiteS8EvidenceObject $Target $ledgerRef $Send
-    } catch { Stop-VLiteS8RunComposition 'foundation readback' }
+    } catch {
+        $inner = [string]$_.Exception.Message
+        if ($inner.StartsWith('s8_run_composition_refused: ', [StringComparison]::Ordinal)) { throw }
+        Stop-VLiteS8RunComposition "foundation readback: $inner"
+    }
     $artifacts = @{}
     $artifacts[[string]$ledgerRef['raw_sha256']] = [byte[]]$ledger
     return [ordered]@{ live = @{ Bytes = [byte[]]$bytes; Artifacts = $artifacts }; packet = $packetRef; ledger = $ledgerRef
@@ -249,6 +267,11 @@ function Invoke-VLiteS8RunComposition {
         if ($null -eq $AcceptorPolicy -or $AcceptorPolicy.Length -eq 0 -or $null -eq $ProducerPolicy -or $ProducerPolicy.Length -eq 0) {
             Stop-VLiteS8RunComposition 'policy'
         }
+        # The two inputs the campaign takes as they are, by its own checks (S2's cross-review F2), before anything is sent:
+        # no landed list or an unknown name in it, and a time without an offset or not in UTC, refuse here, not after C1
+        # to C4. (A scalar binds as a one-element list; Run's R5 refuses one before it gets here.)
+        $null = New-VLiteS8CampaignRows $Landed
+        $null = ConvertTo-VLiteS8CampaignTime $NotBeforeUtc
         if ($Phase2 -isnot [Collections.IDictionary] -or $Inputs -isnot [Collections.IDictionary]) { Stop-VLiteS8RunComposition 'phase2' }
         $plan = $Phase2['plan']; $foundation = $Phase2['foundation']; $checkpoint = $Phase2['checkpoint']; $capacity = $Phase2['writerImageCapacity']
         $ledger = $Phase2['ledger']

@@ -71,6 +71,9 @@ planned request's fixed locator, a create-only PUT and its GET (decision 41). az
 token, phase 2's Log Analytics and storage tokens and, in phase 1, the run ACR's build, whose log reads
 must be listed as the bounded read until complete; git only
 for phase 1's checkout; the pinned tool only for gateway-keygen.
+With -Campaign (batch 73) it admits the campaign's own list (Get-VLiteS8CampaignCommands) and, batch 74, -Mode Run's
+composition's (Get-VLiteS8RunCompositionCommands): their Log Analytics reads only by the URL templates that
+Get-VLiteS8CampaignScopeQueryUrls and Get-VLiteS8D9QueryUrls build, each through Get-VLiteS8ScopeQueryTemplate.
 The suites compare each list with the requests the fake ARM and the fake runners record.
 #>
 
@@ -731,53 +734,90 @@ function Test-VLiteS8GitCommand([string[]]$Arguments) {
         ($rest.Count -eq 4 -and ($rest[0..2] -join ' ') -ceq 'worktree remove --force'))
 }
 
-function Get-VLiteS8CampaignScopeQueryUrls($Plan) {
-    # Batch 73 (the coordinator's rulings, option A): the campaign's Log Analytics reads, each by its URL template, built
-    # here from the plan alone. ReadConsole's: w0's three console reads (S3's VLiteS8CampaignConsoleReads, S2's console
-    # query), then each xfer and stage request job's refusal line (S2's Get-VLiteS8CampaignStepRefusalQuery); they must be
-    # exactly the URLs S3's seams send (Get-VLiteS8CampaignConsoleQueryUrls). Then ReadOutput's: each work, stage and suffix
-    # request job's marker lines, as Read-VLiteS8StepOutput queries them (work's and the suffix's drv-work line, stage's
-    # C4 stage line; Read-VLiteS8CampaignOutput). A template leaves only its timespan, once, at its end, and a job's also
-    # its execution's name, where that name occurs once in the execution's query (inside the KQL literal the log channel
-    # quotes it in, which Assert-VLiteS8LogExecution's grammar cannot leave). Anything else refuses the plan: a run-time
-    # value anywhere else could widen the query.
-    $refusal = 'the campaign''s query templates could widen a query'
-    $workspace = $Plan.logWorkspaceCustomerId
-    $template = {
-        param([string]$Query, [string]$Execution)
-        $url = Get-VLiteS8LogUrl $workspace $Query 'T'
-        $url = $url.Substring(0, $url.LastIndexOf('&timespan=', [StringComparison]::Ordinal))
-        if ($url.IndexOfAny([char[]]@('<', '>')) -ge 0) { throw $refusal }
-        if ($Execution.Length -gt 0) {
-            $at = $url.IndexOf("$Execution-", [StringComparison]::Ordinal)
-            if ($at -lt 0 -or $url.IndexOf("$Execution-", $at + 1, [StringComparison]::Ordinal) -ge 0) { throw $refusal }
-            $url = $url.Substring(0, $at) + "$script:VLiteS8ExecutionPlaceholder-" + $url.Substring($at + $Execution.Length + 1)
-        }
-        return "$url&timespan=$script:VLiteS8TimespanPlaceholder"
+$script:VLiteS8ScopeQueryRefusal = 'the campaign''s query templates could widen a query'
+
+function Get-VLiteS8ScopeQueryTemplate($Plan, [string]$Query, [string]$Execution) {
+    # One Log Analytics read on the run's workspace by its URL template (batch 73, option A; batch 74 adds d9's). The
+    # template leaves only its timespan, once, at its end, and a job's read also its execution's name, where that name
+    # occurs once in the execution's query (inside the KQL literal the log channel quotes it in, which
+    # Assert-VLiteS8LogExecution's grammar cannot leave). Anything else refuses the plan: a run-time value anywhere else
+    # could widen the query.
+    $refusal = $script:VLiteS8ScopeQueryRefusal
+    $url = Get-VLiteS8LogUrl $Plan.logWorkspaceCustomerId $Query 'T'
+    $url = $url.Substring(0, $url.LastIndexOf('&timespan=', [StringComparison]::Ordinal))
+    if ($url.IndexOfAny([char[]]@('<', '>')) -ge 0) { throw $refusal }
+    if ($Execution.Length -gt 0) {
+        $at = $url.IndexOf("$Execution-", [StringComparison]::Ordinal)
+        if ($at -lt 0 -or $url.IndexOf("$Execution-", $at + 1, [StringComparison]::Ordinal) -ge 0) { throw $refusal }
+        $url = $url.Substring(0, $at) + "$script:VLiteS8ExecutionPlaceholder-" + $url.Substring($at + $Execution.Length + 1)
     }
+    return "$url&timespan=$script:VLiteS8TimespanPlaceholder"
+}
+
+function Get-VLiteS8CampaignScopeQueryUrls($Plan) {
+    # Batch 73 (the coordinator's rulings, option A): the campaign's Log Analytics reads, each by its URL template
+    # (Get-VLiteS8ScopeQueryTemplate), built here from the plan alone. ReadConsole's: w0's three console reads (S3's
+    # VLiteS8CampaignConsoleReads, S2's console query), then each xfer and stage request job's refusal line (S2's
+    # Get-VLiteS8CampaignStepRefusalQuery); they must be exactly the URLs S3's seams send
+    # (Get-VLiteS8CampaignConsoleQueryUrls). Then ReadOutput's: each work, stage and suffix request job's marker lines, as
+    # Read-VLiteS8StepOutput queries them (work's and the suffix's drv-work line, stage's C4 stage line;
+    # Read-VLiteS8CampaignOutput). d9's reads are the composition's (Get-VLiteS8D9QueryUrls), not the campaign's.
+    $refusal = $script:VLiteS8ScopeQueryRefusal
     $id = (Get-VLiteS8RunIds $Plan.runId).apps['w0']
     $w0 = $id.Substring($id.LastIndexOf('/') + 1)
     $console = [Collections.Generic.List[string]]::new()
     foreach ($read in $script:VLiteS8CampaignConsoleReads) {
         if (-not [string]::Equals([string]$read[0], 'w0', [StringComparison]::Ordinal)) { throw $refusal }
-        $console.Add((& $template (Get-VLiteS8CampaignConsoleQuery $w0 @(foreach ($name in $read[1]) { $script:VLiteS8CampaignMarkers[$name] })) ''))
+        $console.Add((Get-VLiteS8ScopeQueryTemplate $Plan (Get-VLiteS8CampaignConsoleQuery $w0 @(foreach ($name in $read[1]) { $script:VLiteS8CampaignMarkers[$name] })) ''))
     }
     $outputs = [Collections.Generic.List[string]]::new()
     foreach ($entry in @(@($Plan.resources) | Where-Object { $_ -is [Collections.IDictionary] -and $_['requestStep'] -is [string] })) {
         $job = [string]$entry['name']
         $step = [string]$entry['requestStep']
         if ([string]::Equals($step, 'xfer', [StringComparison]::Ordinal) -or [string]::Equals($step, 'stage', [StringComparison]::Ordinal)) {
-            $console.Add((& $template (Get-VLiteS8CampaignStepRefusalQuery $job "$job-0") "$job-0"))
+            $console.Add((Get-VLiteS8ScopeQueryTemplate $Plan (Get-VLiteS8CampaignStepRefusalQuery $job "$job-0") "$job-0"))
         }
         $marker = $null
         if ([string]::Equals($step, 'stage', [StringComparison]::Ordinal)) { $marker = $script:VLiteS8CampaignStageMarker }
         if ([string]::Equals($step, 'work', [StringComparison]::Ordinal) -or [string]::Equals($step, 'suffix', [StringComparison]::Ordinal)) {
             $marker = $script:VLiteS8CampaignWorkMarker
         }
-        if ($null -ne $marker) { $outputs.Add((& $template (Get-VLiteS8LogQuery $job "$job-0" @($marker)) "$job-0")) }
+        if ($null -ne $marker) { $outputs.Add((Get-VLiteS8ScopeQueryTemplate $Plan (Get-VLiteS8LogQuery $job "$job-0" @($marker)) "$job-0")) }
     }
     if (((Get-VLiteS8CampaignConsoleQueryUrls $Plan) -join "`n") -cne ($console -join "`n")) { throw "$refusal`: ReadConsole's reads are not these" }
     return ,[string[]](@($console) + @($outputs))
+}
+
+# Batch 74 (dd009-s8-run-composition.md section 5.4): d9's two marker lines, the accepted one first, as S5's d9-accept
+# contract names them ($script:VLiteS8D9StepContract, s8-d9-step.ps1, which the plan's lanes don't load; the suites pin
+# the two to it).
+$script:VLiteS8D9QueryMarkers = @('vlite.dd009-d9-accepted/1', 'vlite.dd009-d9-refused/1')
+$script:VLiteS8D9QueryRefusal = 'd9''s reads: the plan''s d9 jobs are not exactly its pool, numbered from 0 in plan order'
+
+function Get-VLiteS8D9QueryUrls($Plan) {
+    # Batch 74: d9's output reads, each by its URL template (Get-VLiteS8ScopeQueryTemplate), built as work's are. For each
+    # job of d9's pool in plan order (d9-0, then d9-1): the accepted marker's read, then the refused marker's, each one
+    # marker alone, as New-VLiteS8D9StepReader asks Read-VLiteS8StepOutput for the one its execution's final status calls
+    # for (s8-d9-step.ps1). The plan's d9 jobs, by their exact requestStep, must be exactly the pool VLiteS8RequestSteps
+    # gives d9, numbered from 0. -Mode Run's composition lists these (Get-VLiteS8RunCompositionCommands), and the scope
+    # admits exactly these under -Campaign: one builder for both.
+    $pools = @(@($script:VLiteS8RequestSteps) | Where-Object { $_ -is [Collections.IDictionary] -and [string]::Equals([string]$_['step'], 'd9', [StringComparison]::Ordinal) })
+    $jobs = [Collections.Generic.List[string]]::new()
+    foreach ($entry in @($Plan.resources)) {
+        if ($entry -isnot [Collections.IDictionary] -or $entry['requestStep'] -isnot [string] -or
+            -not [string]::Equals([string]$entry['requestStep'], 'd9', [StringComparison]::Ordinal)) { continue }
+        $n = $entry['n']
+        if (($n -isnot [int] -and $n -isnot [long]) -or [long]$n -ne [long]$jobs.Count -or $entry['name'] -isnot [string]) { throw $script:VLiteS8D9QueryRefusal }
+        $jobs.Add([string]$entry['name'])
+    }
+    if ($pools.Count -ne 1 -or [long]$jobs.Count -ne [long]$pools[0]['pool']) { throw $script:VLiteS8D9QueryRefusal }
+    $urls = [Collections.Generic.List[string]]::new()
+    foreach ($job in $jobs) {
+        foreach ($marker in $script:VLiteS8D9QueryMarkers) {
+            $urls.Add((Get-VLiteS8ScopeQueryTemplate $Plan (Get-VLiteS8LogQuery $job "$job-0" @($marker)) "$job-0"))
+        }
+    }
+    return ,[string[]]$urls.ToArray()
 }
 
 function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal, [switch]$Campaign) {
@@ -790,8 +830,11 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal, [switc
     # Batch 73: -Campaign admits the campaign's own requests after phase 2 (Get-VLiteS8CampaignCommands, s8-campaign.ps1):
     # w0's and gw's revisions lists, and a revision's replicas by its template; the revision actions of the campaign's
     # faults on w0 only, by their template and with no body; and its Log Analytics reads, each exactly one of
-    # Get-VLiteS8CampaignScopeQueryUrls' templates. Without -Campaign, none of them is admitted. A list is the rehearsal's
-    # or the campaign's, never both.
+    # Get-VLiteS8CampaignScopeQueryUrls' templates. Batch 74: it also admits -Mode Run's composition's
+    # (Get-VLiteS8RunCompositionCommands, s8-run-composition.ps1): d9's output reads, each exactly one of
+    # Get-VLiteS8D9QueryUrls' templates; its publishes, readbacks, C4 scans and successor read are the run's own objects,
+    # foundation reads and resource. Without -Campaign, none of them is admitted. A list is the rehearsal's or the
+    # campaign's, never both.
     if ($Rehearsal -and $Campaign) { throw 'a command list is the rehearsal''s or the campaign''s, not both' }
     $owned = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($entry in @($Plan.resources) + @($Plan.grants)) { $owned[(Get-VLiteS8ArmExactPath $entry.id)] = $entry }
@@ -869,6 +912,7 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal, [switc
                 foreach ($action in @(Get-VLiteS8FaultActions $Plan ([ordered]@{ fault = $fault; target = 'w0' }))) { $null = $revisionActions.Add([string]$action.path) }
             }
             foreach ($url in (Get-VLiteS8CampaignScopeQueryUrls $Plan)) { $null = $queries.Add($url) }
+            foreach ($url in (Get-VLiteS8D9QueryUrls $Plan)) { $null = $queries.Add($url) }
         }
         # Section 8 (F2d ruling 3): drv's own job starts its one capacity probe with no body, its executions are read, and
         # its one line is queried by its template.
