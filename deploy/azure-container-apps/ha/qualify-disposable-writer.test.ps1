@@ -3898,6 +3898,17 @@ try {
     Expect-Run ((Get-VLiteS8ExitCode 'Plan' @{ status = 'S8_PLAN' }) -eq 0 -and (Get-VLiteS8ExitCode 'Capture' @{ status = 'S8_REFUSED' }) -eq 1 -and
         (Get-VLiteS8ExitCode 'Capture' @{ status = 'S8_CAPTURED' }) -eq 0 -and (Get-VLiteS8ExitCode 'Rehearsal' @{ status = 'S8_REHEARSAL_STOPPED'; stop = 'unplanned' }) -eq 1) `
         'Another mode''s exit code changed'
+    # The command line exits by it, for every mode: the harness's one exit statement, in the main block, is this one. Offline,
+    # no command-line Run gets past its refusals, so only this pin holds Run's 0 and 2 there.
+    $rmExits = @($cpAst.FindAll({ param($node) $node -is [Management.Automation.Language.ExitStatementAst] }, $true))
+    $rmGuards = @()
+    if ($rmExits.Count -eq 1) {
+        for ($node = $rmExits[0]; $null -ne $node; $node = $node.Parent) {
+            if ($node -is [Management.Automation.Language.IfStatementAst]) { $rmGuards += $node.Clauses[0].Item1.Extent.Text }
+        }
+    }
+    Expect-Run ($rmExits.Count -eq 1 -and $rmExits[0].Extent.Text -ceq 'exit (Get-VLiteS8ExitCode $Mode $result)' -and
+        ($rmGuards -join ' | ') -ceq "`$MyInvocation.InvocationName -ne '.'") "The command line exits otherwise: $(@($rmExits | ForEach-Object { $_.Extent.Text }) -join ' | ')"
     Assert ($rm.Count -eq 0) "run: $($rm -join '; ')"
 
     # Slice D2 (G10, decisions 23 and 25(b)): the create dispatcher over the fake ARM. Phase 1 took
