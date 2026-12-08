@@ -8306,14 +8306,16 @@ try {
         'Confirmed|NotStarted|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True|Location|True',
         'Absent|Confirmed|Succeeded|True|Location|True') -join "`n")) "The step job's ledger history differs:`n$($f2gHistory -join "`n")"
     # The safety rules on the step path (F2g on the safety result), as on the main path: the create
-    # is conditional (F1), the delete is conditional on the last ownership readback's ETag (F2), and
-    # the delete's accepted operation is journaled with its kind before its first poll, then polled
-    # at that URL to its end before the absence reads (F6). The command list says each.
+    # is conditional (F1), the delete is conditional on the last ownership readback's ETag when it
+    # has one (F2; live, a job carries none, the shape probe's M7, so its delete goes without
+    # If-Match, and the F2 case below gives its jobs one), and the delete's accepted operation is
+    # journaled with its kind before its first poll, then polled at that URL to its end before the
+    # absence reads (F6). The command list says each.
     $f2gPlannedPut = @($f2gCommands | Where-Object { $_.method -ceq 'PUT' })[0]
     $f2gPlannedDelete = @($f2gCommands | Where-Object { $_.method -ceq 'DELETE' -and -not $_.retry })[0]
     Assert ($f2gPut[0].headers['If-None-Match'] -ceq '*' -and (ConvertTo-VLiteS8Canonical $f2gPlannedPut.headers) -ceq '{"If-None-Match":"*"}') 'The step job''s create is not conditional (If-None-Match), or its command list does not say so'
-    Assert (-not [string]::IsNullOrEmpty([string]$f2gOp.etag) -and $f2gRequests[$f2gDelete[0]].headers['If-Match'] -ceq $f2gOp.etag -and
-        (ConvertTo-VLiteS8Canonical $f2gPlannedDelete.headers) -ceq '{"If-Match":"<last-ownership-readback-etag-if-returned>"}') 'The step job''s delete is not conditional on its last ownership readback''s ETag, or its command list does not say so'
+    Assert ([string]::IsNullOrEmpty([string]$f2gOp.etag) -and -not $f2gRequests[$f2gDelete[0]].headers.Contains('If-Match') -and
+        (ConvertTo-VLiteS8Canonical $f2gPlannedDelete.headers) -ceq '{"If-Match":"<last-ownership-readback-etag-if-returned>"}') 'The step job''s delete, whose last ownership readback carried no ETag, sent an If-Match, or its command list does not say it is conditional on one if returned'
     $f2gPolls = @(for ($index = 0; $index -lt $f2gRequests.Count; $index++) { if ($f2gRequests[$index].path -clike '*/providers/Microsoft.Test/operations/*') { $index } })
     $f2gPollUrl = "https://management.azure.com$($f2gRequests[$f2gDelete[0] + 1].path)"
     Assert ((@($f2gPolls) -join ',') -ceq (@(1, 2, 3 | ForEach-Object { $f2gDelete[0] + $_ }) -join ',') -and
@@ -8567,11 +8569,15 @@ try {
     }
     # F2: a job that replaces the step job between its last readback and its DELETE (here with a new
     # ETag) gets 412 from the conditional delete. The record turns foreign, the replacement stays,
-    # and the backstop cleanup refuses rather than delete it. A replacement that keeps the markers
-    # and the body but is a new incarnation (systemData.createdAt) is refused before any DELETE.
+    # and the backstop cleanup refuses rather than delete it. Live, a job carries no ETag (M7), so
+    # this run gives its jobs one: the DELETE's If-Match is exactly the last readback's ETag. A
+    # replacement that keeps the markers and the body but is a new incarnation
+    # (systemData.createdAt) is refused before any DELETE, with or without an ETag.
     $f2gStatusPath = "$($f2gJob.status)[?]*"
-    $run = New-F2gRun 'f2g-f2-412'
+    $run = New-F2gRun 'f2g-f2-412' -JobEtag
+    $f2gReplaced = @{ etag = $null }
     $run.Arm.Hooks.Add(@{ method = 'DELETE'; path = $f2gStatusPath; times = 1; action = { param($Arm)
+        $f2gReplaced.etag = $Arm.Items[$f2gStatusId].doc.etag
         Add-VLiteS8FakeArmItem $Arm $f2gStatusId 'Microsoft.App/jobs' @{ name = "vha-s8-$runId-drv-status"; location = 'westus2'; tags = @{ owner = 'foreign' }
             properties = @{} } }.GetNewClosure() })
     $reads = [Collections.Generic.List[object]]::new()
@@ -8583,6 +8589,9 @@ try {
     Assert ($message -match 'HTTP 412' -and $reads.Count -eq 0 -and $op.result -ceq 'Confirmed' -and $op.cleanupState -ceq 'Unknown' -and $op.ownershipProof -ceq 'foreign' -and
         $op.executionStatus -ceq 'Succeeded' -and @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1 -and
         $run.Arm.Items[$f2gJob.status].doc.tags.owner -ceq 'foreign') "A replacement before the step job's DELETE was not kept and marked foreign by the conditional delete: $message"
+    $f2gConditional = @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' })
+    Assert (-not [string]::IsNullOrEmpty([string]$f2gReplaced.etag) -and $f2gConditional.Count -eq 1 -and
+        $f2gConditional[0].headers['If-Match'] -ceq $f2gReplaced.etag) 'The step job''s delete is not conditional on its last ownership readback''s ETag'
     Refuses { Remove-VLiteS8Run $f2gPlan $run.Ledger $run.Baseline $run.Transport $f2gCleanup $run.Persist } 'pending/Unknown/unresolved or foreign ledger; refusing cleanup'
     Assert ($run.Arm.Items.ContainsKey($f2gJob.status) -and @(Get-F2gWrites $run | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'Cleanup deleted the replacement of the step job'
     $run = New-F2gRun 'f2g-f2-incarnation'
