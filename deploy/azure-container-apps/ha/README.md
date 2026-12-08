@@ -172,7 +172,18 @@ Explicit `storageType: Secret` `secretRef`/`path` entries project only the
 role's files under `/run/vlite`; never mount all secrets. Gateway receives seed,
 public bundle, gateway config and control target only, **never an admin token**.
 Backends receive trust/control/public bundle; reader additionally receives
-archive target and reader config. Writer additionally receives
+archive target and reader config. Each backend, writer and reader, also
+receives its inert startup token, `backend-token-gN`: 32 random bytes as 64
+lowercase hexadecimal characters, drawn once per generation and kept in
+`generation-gN.json` beside the seed. A second Secret volume, `vlite-token`,
+projects it alone as `/run/vlite-token/backend.token`, outside `/run/vlite`
+(whose `/ready` witness refuses unplanned files), and the backend reads it with
+`--token-file`. The server starts only with exactly one admin token source,
+and `--gateway-trust-file` refuses `--insecure-local`. Under gateway trust only
+the gateway's envelope authenticates a request, so this token grants nothing.
+It is never an environment variable and never reaches the gateway. A rerun
+reuses it byte for byte, and refuses generation material that lacks it or
+holds a malformed one. Writer additionally receives
 `archive-target-gN` and `archive-policy-gN`, mounted as
 `/run/vlite/archive-target.json` and `/run/vlite/archive-policy.json`.
 Its arguments include `--authority-target-file` and `--archive-policy-file`;

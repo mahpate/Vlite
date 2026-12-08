@@ -744,6 +744,8 @@ try {
             { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.value = 'A' * 64 }
             { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.value = 'a' * 63 }
             { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.value = ('a' * 64) + "`n" }
+            # The token secret under another name, while vlite-token still projects backend-token-g7.
+            { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.name = 'backend-token-g8' }
             { param($b) $b.properties.configuration.secrets = @($b.properties.configuration.secrets | Where-Object { $_.name -cne 'backend-token-g7' }) }
             { param($b) $s = @($b.properties.configuration.secrets); $b.properties.configuration.secrets = @($s[-1]) + @($s | Select-Object -SkipLast 1) }
             { param($b) $b.properties.template.volumes = @($b.properties.template.volumes | Where-Object { $_.name -cne 'vlite-token' }); $v = $b.properties.template.volumes[0]; $v.secrets += @{ secretRef = 'backend-token-g7'; path = 'backend.token' }; $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-token' }) }

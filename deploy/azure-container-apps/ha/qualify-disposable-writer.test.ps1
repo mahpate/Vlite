@@ -2683,6 +2683,16 @@ try {
         try { Assert-VLiteS8Body $role (Copy-Doc (New-TestBody $role)) $reviewContext } catch { $message = $_.Exception.Message }
         Assert ($message -ceq '') "The gate refused the fixture's $role body when called directly: $message"
     }
+    # W-AUTH: the shape gate itself admits the vlite-token Secret volume for w0 alone, whatever Assert-VLiteS8SecretProjection,
+    # which runs first, would say: a gw or drv body carrying w0's token volume and its mount refuses at the gate's volumes.
+    foreach ($role in 'gw', 'drv') {
+        $body = Copy-Doc (New-TestBody $role)
+        $body.properties.template.volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'backend-token-g1'; path = 'backend.token' }) }
+        $body.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' }
+        $message = ''
+        try { Assert-VLiteS8BodyShape $role $body $reviewContext "bodies.$role" } catch { $message = $_.Exception.Message }
+        Assert-ReviewRefusal "$role with w0's token volume, at the shape gate" $message (Get-ShapeRefusal 'volumes' $role)
+    }
     foreach ($pair in @(@('app', 'gw'), @('job', 'drv'))) {
         $fields = $script:VLiteS8BodyFields[$pair[0]]
         foreach ($path in @($fields.Keys)) {
@@ -2712,12 +2722,17 @@ try {
     # one-element list as its text, so w0's and drv's vlite-data volume with storageType ["EmptyDir"] were admitted, drv's
     # against a w0 with the same list, and the ledger-hashed PUT body carried the list.
     $listedWriter = Copy-Doc (New-TestBody 'w0')
-    $listedWriter.properties.template.volumes[1].storageType = @('EmptyDir')
+    # W-AUTH moved w0's vlite-data to the third volume, after vlite-token: the case finds the data volume by its name.
+    $listedData = @($listedWriter.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-data' })
+    Assert ($listedData.Count -eq 1) 'The fixture''s w0 body does not have exactly one vlite-data volume'
+    $listedData[0].storageType = @('EmptyDir')
     $listedContext = @{ ids = $reviewContext.ids; imageReference = $reviewContext.imageReference; maxReplicas = $reviewContext.maxReplicas
         admitted = @{ w0 = $listedWriter }; deploymentId = $reviewContext.deploymentId }
     foreach ($role in 'w0', 'drv') {
         $body = Copy-Doc (New-TestBody $role)
-        $body.properties.template.volumes[1].storageType = @('EmptyDir')
+        $data = @($body.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-data' })
+        Assert ($data.Count -eq 1) "The fixture's $role body does not have exactly one vlite-data volume"
+        $data[0].storageType = @('EmptyDir')
         $message = ''
         try { Assert-VLiteS8Body $role $body $listedContext } catch { $message = $_.Exception.Message }
         Assert-ReviewRefusal "the $role data volume's storage type in a list" $message "bodies.$role volume storage must be Secret or EmptyDir (no file shares)"
