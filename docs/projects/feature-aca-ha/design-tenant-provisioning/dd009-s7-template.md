@@ -192,6 +192,13 @@ on PowerShell 7.6.10, offline with the suites' recording/fixture transports.
 service was contacted. Measurement warnings about retained resources, unavailable
 console evidence and AcrPull retries are simulated fixture output, not live operations.
 
+**2026-12-07:** the 171 refusals above are this slice's result, kept as recorded. At HA
+`45bec5b3`, `disposable-writer-template.test.ps1` exits 0 with 175 refusals, as
+[`dd009-s8-readiness.md`](dd009-s8-readiness.md) section 4 records (line 437 at that
+commit). `113451db` alone added the 4: the suite gives 171 at its parent `fa2dd8b9` and
+175 at `113451db`, at `55aeefd2`'s parent and at `55aeefd2`, which adds none (attribution
+corrected after the review of `4b4b8443`).
+
 ### Follow-up mutation checks
 
 Four independent mutations ran under `pwsh -NoProfile -File` against copies of
