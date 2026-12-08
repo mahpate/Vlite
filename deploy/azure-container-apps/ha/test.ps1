@@ -131,6 +131,8 @@ function New-TestSecrets([string]$Role, [hashtable]$Candidate = $config, [switch
         $trust = $Candidate.Clone()
         $trust.Audience = $Candidate["${Role}Audience"]
         $secrets["backend-trust-$g"] = New-VLiteHaTrustConfig $trust | ConvertTo-Json -Depth 30 -Compress
+        # W-AUTH: every gateway-trusted backend gets its inert startup token (a fixed test value).
+        $secrets["backend-token-$g"] = '0123456789abcdef' * 4
         if ($Role -eq 'Writer') {
             $secrets["archive-target-$g"] = $Candidate.ArchiveTarget | ConvertTo-Json -Depth 30 -Compress
             $secrets["archive-policy-$g"] = New-VLiteHaWriterArchivePolicy $Candidate | ConvertTo-Json -Depth 30 -Compress
@@ -589,7 +591,7 @@ foreach ($role in @('Gateway', 'Writer', 'Reader')) {
         "VLITE_HA_PROJECTION_ROLE=$($role.ToLowerInvariant());VLITE_HA_PROJECTION_GENERATION=7"
     Assert ($envPairs -ceq $expectedEnv) "$role env must be exactly the non-secret projection-witness binding; got $envPairs."
     Assert (($template | ConvertTo-Json -Depth 30) -notmatch 'admin-token|VLITE_ADMIN_DIR|VLITE_AUTH_TOKEN') "$role contains admin credentials."
-    $projection = @($props.template.volumes | Where-Object { $_.storageType -ceq 'Secret' })[0]
+    $projection = @($props.template.volumes | Where-Object { $_.name -ceq 'vlite-config' })[0]
     $expectedPaths = @{
         'verify-g7' = 'public-keys.json'; 'control-target-g7' = 'control-target.json'
     }
@@ -606,8 +608,12 @@ foreach ($role in @('Gateway', 'Writer', 'Reader')) {
             $expectedPaths['reader-config-g7'] = 'reader.json'
         }
     }
-    Assert-Keys (@{} + $expectedPaths) @($props.configuration.secrets.name) "$role role-specific secret allowlist"
-    Assert ($projection.secrets.Count -eq $props.configuration.secrets.Count) "$role projects all/unmatched secrets."
+    # W-AUTH: a backend's startup token is an app secret its own vlite-token volume projects, never vlite-config.
+    $allowedSecrets = @{} + $expectedPaths
+    $tokenSecrets = 0
+    if ($role -ne 'Gateway') { $allowedSecrets['backend-token-g7'] = 'backend.token'; $tokenSecrets = 1 }
+    Assert-Keys $allowedSecrets @($props.configuration.secrets.name) "$role role-specific secret allowlist"
+    Assert ($projection.secrets.Count -eq $props.configuration.secrets.Count - $tokenSecrets) "$role projects all/unmatched secrets."
     foreach ($item in $projection.secrets) {
         Assert-Keys $item @('secretRef', 'path') "$role secret projection"
         Assert (@($props.configuration.secrets | Where-Object { $_.name -ceq $item.secretRef }).Count -eq 1) 'Unknown secretRef.'
@@ -1168,7 +1174,7 @@ try {
     }
 
     Reset-Mock -FreshWriter
-    Invoke-VLiteHaDeployment $initial -WarningAction SilentlyContinue
+    $initialOutput = Invoke-VLiteHaDeployment $initial -WarningAction SilentlyContinue *>&1 | Out-String
     Assert (($script:captured.tags.vliteHaRole -join ',') -ceq 'writer,writer,reader,gateway') 'Apply order is not init writer/flagless writer/readers/gateway.'
     $initArgs = @($script:captured[0].properties.template.containers[0].args)
     Assert ($initArgs -contains '--create-if-missing' -and $initArgs -contains '--create-format') 'Initial deployment did not initialize explicitly.'
@@ -1201,6 +1207,20 @@ try {
     $private = Join-Path (Get-VLiteHaStateRoot) 'azure-ha' 'test-sub' 'test-rg' 'test-ha'
     $generationPath = Join-Path $private 'generation-g7.json'
     $statePath = Join-Path $private 'deployment.json'
+    # W-AUTH (ruling B): the first deploy draws the backends' startup token once, 64 lowercase hex characters, into the
+    # private generation file beside the seed. The writer (both its revisions) and the reader carry it; the gateway, the
+    # deployment state and the deploy's own output do not.
+    $firstToken = (Read-VLiteHaPrivateJson $generationPath)['backend-token-g7']
+    Assert ($firstToken -is [string] -and $firstToken -cmatch '\A[0-9a-f]{64}\z') 'The first deploy did not write a 64-hex backend token.'
+    foreach ($manifest in $script:captured) {
+        $tokens = @($manifest.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })
+        if ($manifest.tags.vliteHaRole -ceq 'gateway') {
+            Assert ($tokens.Count -eq 0 -and -not ($manifest | ConvertTo-Json -Depth 30 -Compress).Contains($firstToken)) 'The gateway received the backend token.'
+        } else {
+            Assert ($tokens.Count -eq 1 -and $tokens[0].value -ceq $firstToken) "The $($manifest.tags.vliteHaRole) does not carry the generation's backend token."
+        }
+    }
+    Assert (-not [IO.File]::ReadAllText($statePath).Contains($firstToken) -and -not $initialOutput.Contains($firstToken)) 'The backend token reached the deployment state or the deploy output.'
     # The writer archive-target secret is derived from the store binding and the private state
     # records the binding it was derived from (the restart drift check below re-reads the store).
     $writerArchive = $script:captured[0].properties.configuration.secrets |
@@ -1267,6 +1287,9 @@ try {
         Assert ($readerPins.isolated_pins -is [bool] -and $readerPins.isolated_pins) 'Deploy dropped the reader pin opt-in.'
         Assert (($script:captured.tags.vliteHaRole -join ',') -ceq 'writer,writer,reader,gateway') 'Isolated pins changed app rollout order.'
         Assert (-not @($script:calls | Where-Object { $_ -match '^role (assignment|definition) (create|update)' }).Count) 'Deployment attempted to grant permissions.'
+        # W-AUTH: another deployment's first deploy draws its own token, never derived from shared material.
+        $isolatedToken = (Read-VLiteHaPrivateJson (Join-Path (Get-VLiteHaStateRoot) 'azure-ha' 'test-sub' 'test-rg' 'test-ha' 'generation-g7.json'))['backend-token-g7']
+        Assert ($isolatedToken -is [string] -and $isolatedToken -cmatch '\A[0-9a-f]{64}\z' -and $isolatedToken -cne $firstToken) 'Another deployment''s first deploy did not draw its own backend token.'
     } finally { $script:testRoot = $legacyRoot }
 
     Reset-Mock; $script:apps = $ownedApps.Clone()
@@ -1275,6 +1298,12 @@ try {
     Assert (@($script:calls | Where-Object { $_ -match '^containerapp update ' }).Count -eq 3) 'Existing apps did not use update.'
     Assert ($script:captured[0].properties.template.containers[0].args -notcontains '--create-if-missing') 'Restart retained initialization.'
     Assert ([IO.File]::ReadAllText($generationPath) -ceq $originalMaterial) 'Rerun rotated immutable material.'
+    # W-AUTH (ruling B): the rerun reuses the generation's token byte for byte and draws none.
+    foreach ($manifest in $script:captured) {
+        $tokens = @($manifest.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })
+        Assert (($manifest.tags.vliteHaRole -ceq 'gateway' -and $tokens.Count -eq 0) -or
+            ($manifest.tags.vliteHaRole -cne 'gateway' -and $tokens.Count -eq 1 -and $tokens[0].value -ceq $firstToken)) "The rerun's $($manifest.tags.vliteHaRole) does not reuse the generation's backend token."
+    }
     $updateIndex = $script:calls.FindIndex([Predicate[string]]{ param($s) $s -match '^containerapp update ' })
     foreach ($revision in @('old-a', 'old-b')) {
         $index = $script:calls.FindIndex([Predicate[string]]{ param($s) $s -match "revision deactivate .*--revision $revision$" })
@@ -1291,7 +1320,8 @@ try {
     Assert-NoManifests
     foreach ($case in @('busy', 'apply-failure', 'unready', 'post-stop', 'missing-state', 'missing-generation', 'changed-generation', 'reinitialize',
         'archive-rebound', 'archive-replaced-tenant', 'archive-regenerated', 'archive-retargeted', 'archive-provenance-missing', 'archive-provenance-tampered',
-        'reader-archive-tampered', 'projection-moved', 'projection-unbound', 'reader-control-tampered')) {
+        'reader-archive-tampered', 'projection-moved', 'projection-unbound', 'reader-control-tampered',
+        'token-missing', 'token-uppercase', 'token-short', 'token-long', 'token-newline', 'token-nonhex', 'token-empty', 'token-number')) {
         Reset-Mock; $script:apps = $ownedApps.Clone()
         $candidate = $config.Clone()
         $pattern = ''
@@ -1350,6 +1380,26 @@ try {
                 Remove-Item -LiteralPath $generationPath; Write-VLiteHaPrivateJson $generationPath $material
                 $pattern = 'immutable'
             }
+            # W-AUTH (ruling B): a rerun never draws a token. Material without the generation's token, or with one
+            # changed to any other shape, refuses before an app is touched.
+            { $_ -clike 'token-*' } {
+                $material = Read-VLiteHaPrivateJson $generationPath
+                $pattern = 'Original generation material has a malformed backend token \(not 64 lowercase hexadecimal characters\); use the reviewed manual rotation procedure'
+                switch ($case) {
+                    'token-missing' {
+                        $material.Remove('backend-token-g7')
+                        $pattern = 'Original generation material lacks the backend token; use the reviewed manual rotation procedure'
+                    }
+                    'token-uppercase' { $material['backend-token-g7'] = 'ABCDEF0123456789' * 4 }
+                    'token-short' { $material['backend-token-g7'] = $firstToken.Substring(1) }
+                    'token-long' { $material['backend-token-g7'] = $firstToken + 'a' }
+                    'token-newline' { $material['backend-token-g7'] = "$firstToken`n" }
+                    'token-nonhex' { $material['backend-token-g7'] = $firstToken.Substring(1) + 'g' }
+                    'token-empty' { $material['backend-token-g7'] = ''; $pattern = 'Invalid original immutable generation material' }
+                    'token-number' { $material['backend-token-g7'] = 7; $pattern = 'Invalid original immutable generation material' }
+                }
+                Remove-Item -LiteralPath $generationPath; Write-VLiteHaPrivateJson $generationPath $material
+            }
         }
         try {
             Assert-Throws { Invoke-VLiteHaDeployment $candidate } $pattern
@@ -1369,7 +1419,7 @@ try {
             Assert (-not @($script:calls | Where-Object { $_ -match 'revision activate|rollback' }).Count) 'Failure reactivated old writer.'
         } finally {
             if ($case -like 'archive-provenance-*') { Remove-Item -LiteralPath $statePath }
-            if ($case -cin @('reader-archive-tampered', 'reader-control-tampered')) { Remove-Item -LiteralPath $generationPath }
+            if ($case -cin @('reader-archive-tampered', 'reader-control-tampered') -or $case -clike 'token-*') { Remove-Item -LiteralPath $generationPath }
             if (-not (Test-Path -LiteralPath $statePath)) { [IO.File]::WriteAllText($statePath, $originalState) }
             if (-not (Test-Path -LiteralPath $generationPath)) { [IO.File]::WriteAllText($generationPath, $originalMaterial) }
         }

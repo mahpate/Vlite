@@ -1258,21 +1258,30 @@ function New-AppReadback([string]$Role) {
     if ($Role -ceq 'w0') {
         $arguments = @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images', '--writer-image-capacity-file',
             '/run/vlite/writer-image-capacity.json', '--serve-mode', 'writer', '--bind', '0.0.0.0:8080', '--allow-remote', '--gateway-trust-file',
-            '/run/vlite/trust.json', '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
-            '--archive-policy-file', '/run/vlite/archive-policy.json')
+            '/run/vlite/trust.json', '--token-file', '/run/vlite-token/backend.token', '--durability', 'full', '--authority-target-file',
+            '/run/vlite/archive-target.json', '--archive-policy-file', '/run/vlite/archive-policy.json')
     }
     $names = @($script:VLiteS8SecretNames[$Role])
+    # W-AUTH: w0's startup token has its own Secret volume and mount, between the config and data ones, as templates.ps1
+    # orders them; the config volume projects every other secret.
+    $projected = @($names | Where-Object { $_ -cne 'backend-token-g1' })
+    $volumes = @(@{ name = 'vlite-config'; storageType = 'Secret'; secrets = @(foreach ($name in $projected) { @{ secretRef = $name; path = $script:VLiteS8SecretFiles[$name] } }) })
+    $mounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' })
+    if ($Role -ceq 'w0') {
+        $volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'backend-token-g1'; path = 'backend.token' }) }
+        $mounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' }
+    }
+    $volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }
+    $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
     $container = @{ name = 'vlite'; image = $script:Fx.image; command = @('/usr/local/bin/vlite-server'); args = $arguments
         env = @(@{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $Role }); resources = @{ cpu = 0.5; memory = '1Gi'; ephemeralStorage = '2Gi' }
-        volumeMounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' }, @{ volumeName = 'vlite-data'; mountPath = '/data' }) }
+        volumeMounts = $mounts }
     $body = @{ id = $script:Fx.ids.apps[$Role]; name = "vha-s8-$($script:Fx.runId)-$Role"; type = 'Microsoft.App/containerApps'; location = 'West US 2'
         identity = @{ type = 'UserAssigned'; userAssignedIdentities = $assigned }
         properties = @{ provisioningState = 'Succeeded'; managedEnvironmentId = $script:VLiteS8EnvironmentId; latestRevisionName = "vha-s8-$($script:Fx.runId)-$Role--r1"
             configuration = @{ activeRevisionsMode = 'Single'; secrets = @(foreach ($name in $names) { @{ name = $name } })
                 ingress = @{ external = $false; targetPort = 8080; transport = 'Http' } }
-            template = @{ containers = @($container); scale = @{ minReplicas = 1; maxReplicas = 1 }
-                volumes = @(@{ name = 'vlite-config'; storageType = 'Secret'; secrets = @(foreach ($name in $names) { @{ secretRef = $name; path = $script:VLiteS8SecretFiles[$name] } }) },
-                    @{ name = 'vlite-data'; storageType = 'EmptyDir' }) } } }
+            template = @{ containers = @($container); scale = @{ minReplicas = 1; maxReplicas = 1 }; volumes = $volumes } } }
     return (ConvertFrom-VLiteS8Json (ConvertTo-Json -InputObject $body -Depth 30 -Compress))
 }
 function Get-AppViolations($App, [string]$Role = 'w0') { $violations = Test-VLiteS8CampaignApp $App $Role $plan; return ($violations -join '|') }
@@ -1295,7 +1304,7 @@ $appCases = [ordered]@{
     'another identity' = @({ param($a) $a.identity.userAssignedIdentities = @{}; $a.identity.userAssignedIdentities[$script:Fx.ids.identities['drv']] = @{} }, $identityRule)
     'an Azure Files volume' = @({ param($a) $a.properties.template.volumes += @{ name = 'share'; storageType = 'AzureFile'; storageName = 'share' } }, 'the live w0 has a volume that is neither Secret nor EmptyDir')
     'a volume without a type' = @({ param($a) $a.properties.template.volumes += @{ name = 'share' } }, 'the live w0 has a volume that is neither Secret nor EmptyDir')
-    'a bound EmptyDir' = @({ param($a) $a.properties.template.volumes[1].storageName = 'share' }, 'the live w0 has a volume bound to an environment storage')
+    'a bound EmptyDir' = @({ param($a) $v = @($a.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-data' })[0]; $v.storageName = 'share' }, 'the live w0 has a volume bound to an environment storage')
     'a secret in env' = @({ param($a) $a.properties.template.containers[0].env += @{ name = 'VLITE_KEY'; secretRef = 'verify-g1' } }, 'the live w0 reads a secret from env')
     'a secret with its value' = @({ param($a) $a.properties.configuration.secrets[0].value = 'x' }, 'the live w0 secrets must be names only')
     'a Key Vault secret' = @({ param($a) $a.properties.configuration.secrets[0].keyVaultUrl = 'https://v.vault.azure.net/secrets/s' }, 'the live w0 secrets must be names only')
@@ -1307,6 +1316,13 @@ $appCases = [ordered]@{
         'the live w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity.json once')
     'no capacity flag' = @({ param($a) $a.properties.template.containers[0].args = @($a.properties.template.containers[0].args | Select-Object -Skip 6) },
         'the live w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity.json once')
+    # W-AUTH: w0's startup token is projected alone by vlite-token at /run/vlite-token, never under /run/vlite.
+    'no token volume' = @({ param($a) $a.properties.template.volumes = @($a.properties.template.volumes | Where-Object { $_.name -cne 'vlite-token' }); $a.properties.template.containers[0].volumeMounts = @($a.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-token' }) },
+        'the live w0 needs exactly two Secret volumes: one for its secrets at /run/vlite, and vlite-token for its startup token alone (W-AUTH)')
+    'the token under /run/vlite' = @({ param($a) $v = $a.properties.template.volumes[0]; $v.secrets += @{ secretRef = 'backend-token-g1'; path = 'backend.token' } },
+        'the live w0 projects its startup token only by vlite-token at /run/vlite-token, never under /run/vlite, whose /ready witness refuses an unplanned file (W-AUTH)')
+    'the token volume under /run/vlite' = @({ param($a) $m = @($a.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -ceq 'vlite-token' })[0]; $m.mountPath = '/run/vlite/token' },
+        'the live w0 must mount vlite-token once at /run/vlite-token, outside /run/vlite (W-AUTH)')
 }
 foreach ($name in @($appCases.Keys)) {
     $app = New-AppReadback 'w0'
@@ -1317,11 +1333,17 @@ $app = New-AppReadback 'w0'
 $app.properties.configuration.secrets = @($app.properties.configuration.secrets | Select-Object -Skip 1)
 Assert ((Get-AppViolations $app) -cmatch '\Athe live w0 secrets must be exactly the w0 set') 'S8-02 with a secret missing'
 $app = New-AppReadback 'w0'
-$app.properties.template.volumes = @($app.properties.template.volumes[0])
+$app.properties.template.volumes = @($app.properties.template.volumes | Where-Object { $_.name -cne 'vlite-data' })
 Assert ((Get-AppViolations $app) -cmatch '\Athe live w0 must mount one vlite-data EmptyDir at /data') 'S8-02 without w0''s data volume'
 $app = New-AppReadback 'w0'
-$app.properties.template.containers[0].volumeMounts[1].mountPath = '/data2'
+$dataMount = @($app.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -ceq 'vlite-data' })[0]
+$dataMount.mountPath = '/data2'
 Assert ((Get-AppViolations $app) -cmatch '\Athe live w0 must mount one vlite-data EmptyDir at /data') 'S8-02 with w0''s data elsewhere'
+$app = New-AppReadback 'gw'
+$app.properties.configuration.secrets += @{ name = 'backend-token-g1' }
+$app.properties.template.volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'backend-token-g1'; path = 'backend.token' }) }
+$app.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' }
+Assert ((Get-AppViolations $app 'gw') -cmatch '\Athe live gw secrets must be exactly the gw set') 'S8-02 with a token on gw (W-AUTH)'
 $app = New-AppReadback 'gw'
 $app.properties.template.containers[0].args += @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json')
 Same (Get-AppViolations $app 'gw') 'the live gw must not pass --writer-image-capacity-file' 'S8-02 with gw''s capacity flag'

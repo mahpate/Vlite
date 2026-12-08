@@ -15,9 +15,17 @@
 # on every consumer. deploy.ps1 resolves the same binding (Get-VLiteHaStoreArchiveBinding) to derive
 # the writer and reader archive-target secrets and checks each (Assert-VLiteHaWriterArchiveSecret,
 # Assert-VLiteHaReaderArchiveSecret). The reader's control target is the same record's projection.
+# W-AUTH (coordinator ruling): each backend plan also binds the backend's inert startup token by name and projection
+# only, as plan.token = {secretName, path, volume, mountPath}: backend-token-g<N>, projected alone as backend.token by
+# the vlite-token Secret volume at /run/vlite-token, outside the /ready witness's closed /run/vlite set. It is not an
+# entry and has no digest: deploy.ps1 draws it once per generation (New-VLiteHaBackendToken) into the private
+# generation state, which the plan's generationSha256 binds, and the applier checks its shape only.
 
 $script:VLiteHaMaterializationSchema = 'vlite.ha-secret-materialization/1'
 $script:VLiteHaSecretNameMax = 20  # ACA secret-name bound (aca::SECRET_NAME_MAX).
+$script:VLiteHaBackendTokenPath = 'backend.token'
+$script:VLiteHaBackendTokenVolume = 'vlite-token'
+$script:VLiteHaBackendTokenMount = '/run/vlite-token'
 
 # role -> (ACA secret prefix, private generation-state prefix, file under /run/vlite, UTF-8 byte bound).
 # Mirrors deploy.ps1 role assembly and templates.ps1 New-VLiteHaAppTemplate projections.
@@ -46,6 +54,23 @@ $script:VLiteHaRoleProjections = @{
 
 function Get-VLiteHaSha256Hex([byte[]]$Bytes) {
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+}
+
+function New-VLiteHaBackendToken {
+    # W-AUTH: a backend's inert startup token, 32 bytes from the platform CSPRNG as 64 lowercase hexadecimal characters,
+    # with no newline. Never derived from other material, and never logged or printed.
+    [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+}
+
+function Test-VLiteHaBackendToken($Value) {
+    $Value -is [string] -and [regex]::IsMatch($Value, '\A[0-9a-f]{64}\z')
+}
+
+function Get-VLiteHaPlannedSecretNames($Plan) {
+    # Every ACA secret name a plan creates, one per pipeline item: its entries and, for a backend, its startup
+    # token (W-AUTH). Callers collect them with @().
+    foreach ($entry in @($Plan.entries)) { [string]$entry.secretName }
+    if ($Plan.Contains('token')) { [string]$Plan.token.secretName }
 }
 
 function Read-VLiteHaMaterializationBytes([string]$Path) {
@@ -135,6 +160,8 @@ function ConvertTo-VLiteHaSecretMaterializationJson($Plan) {
 
 function Get-VLiteHaSecretMaterializationPlanDigest($Plan) {
     $body = [ordered]@{ schema = $Plan.schema; binding = $Plan.binding; entries = @($Plan.entries) }
+    # W-AUTH: a backend plan's token binding is part of what the digest covers.
+    if ($Plan.Contains('token')) { $body.token = $Plan.token }
     Get-VLiteHaSha256Hex ([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteHaSecretMaterializationJson $body)))
 }
 
@@ -368,6 +395,11 @@ function New-VLiteHaSecretMaterializationPlan {
     if ($role -cne 'gateway') {
         $locator = ConvertTo-VLiteHaArchiveAuthority $ArchiveAuthority $State.deploymentId
         $archive = Get-VLiteHaBackendArchiveRecord $State $role $locator
+        # W-AUTH: the backend's startup token must be in the private generation state, by shape only.
+        $tokenName = "backend-token-g$generation"
+        if (-not (Test-VLiteHaBackendToken $State.material[$tokenName])) {
+            throw "secret_materialization_source_missing: private generation state lacks $tokenName, the backend's startup token (W-AUTH)."
+        }
     }
     $plan = [ordered]@{
         schema = $script:VLiteHaMaterializationSchema
@@ -381,8 +413,12 @@ function New-VLiteHaSecretMaterializationPlan {
             deploymentSha256 = $State.deploymentSha256
         }
         entries = @($entries | Sort-Object -Property { $_.secretName } -CaseSensitive)
-        planSha256 = $null
     }
+    if ($role -cne 'gateway') {
+        $plan.token = [ordered]@{ secretName = $tokenName; path = $script:VLiteHaBackendTokenPath
+            volume = $script:VLiteHaBackendTokenVolume; mountPath = $script:VLiteHaBackendTokenMount }
+    }
+    $plan.planSha256 = $null
     if ($role -cne 'gateway') {
         $plan.binding.archiveAuthority = $locator
         $plan.binding.archive = $archive
@@ -415,6 +451,21 @@ function Assert-VLiteHaSecretMaterializationPlan($Plan) {
     if (($role -cne 'gateway') -ne $hasArchive -or
         ($hasArchive -and ($null -eq $Plan.binding.archiveAuthority -or $null -eq $Plan.binding.archive))) {
         throw 'secret_materialization_plan_invalid: every backend plan, and no gateway plan, must bind the archive authority.'
+    }
+    # W-AUTH: every backend plan, and no gateway plan, binds its startup token, exactly by name and projection.
+    $token = $null
+    if ($Plan.Contains('token')) { $token = $Plan.token }
+    $tokenValid = $false
+    if ($token -is [Collections.IDictionary]) {
+        $tokenKeys = @($token.Keys | ForEach-Object { "$_" } | Sort-Object -CaseSensitive) -join ','
+        $tokenValid = [string]::Equals($tokenKeys, 'mountPath,path,secretName,volume', [StringComparison]::Ordinal) -and
+            $token.secretName -is [string] -and [string]::Equals($token.secretName, "backend-token-g$generation", [StringComparison]::Ordinal) -and
+            $token.path -is [string] -and [string]::Equals($token.path, $script:VLiteHaBackendTokenPath, [StringComparison]::Ordinal) -and
+            $token.volume -is [string] -and [string]::Equals($token.volume, $script:VLiteHaBackendTokenVolume, [StringComparison]::Ordinal) -and
+            $token.mountPath -is [string] -and [string]::Equals($token.mountPath, $script:VLiteHaBackendTokenMount, [StringComparison]::Ordinal)
+    }
+    if (($role -cne 'gateway') -ne $Plan.Contains('token') -or ($role -cne 'gateway' -and -not $tokenValid)) {
+        throw 'secret_materialization_plan_invalid: every backend plan, and no gateway plan, binds its startup token as backend-token-g<N>, projected alone as backend.token by vlite-token at /run/vlite-token (W-AUTH).'
     }
     $role
 }
@@ -538,12 +589,11 @@ function Resolve-VLiteHaSecretMaterialization {
             return $outcome
         }
         $outcome.result = 'Absent'; $outcome.reason = 'app_absent'; $outcome.action = 'CreateSamePlan'
-        $outcome.missingSecretNames = @($Plan.entries | ForEach-Object { $_.secretName } | Sort-Object -CaseSensitive)
+        $outcome.missingSecretNames = @(Get-VLiteHaPlannedSecretNames $Plan | Sort-Object -CaseSensitive)
         return $outcome
     }
     $generation = [int]$Plan.binding.generation
-    $planNames = [Collections.Generic.HashSet[string]]::new([string[]]@($Plan.entries | ForEach-Object { $_.secretName }),
-        [StringComparer]::Ordinal)
+    $planNames = [Collections.Generic.HashSet[string]]::new([string[]]@(Get-VLiteHaPlannedSecretNames $Plan), [StringComparer]::Ordinal)
     $present = [Collections.Generic.List[string]]::new()
     $retained = [Collections.Generic.List[string]]::new()
     $unplanned = $false
@@ -586,8 +636,8 @@ function Test-VLiteHaGenerationSuccession {
     if ([int]$Next.binding.generation -le [int]$Previous.binding.generation) {
         throw 'generation_not_increasing: an explicit, strictly greater operator-chosen generation is required.'
     }
-    $old = @($Previous.entries | ForEach-Object { $_.secretName })
-    $new = @($Next.entries | ForEach-Object { $_.secretName })
+    $old = @(Get-VLiteHaPlannedSecretNames $Previous)
+    $new = @(Get-VLiteHaPlannedSecretNames $Next)
     if (@($new | Where-Object { $old -ccontains $_ }).Count) {
         throw 'succession_name_overlap: immutable secret names cannot be reused across generations.'
     }

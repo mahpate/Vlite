@@ -642,6 +642,9 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
             $secrets = @{
                 "gw-seed-g$($Config.SecretGeneration)" = [IO.File]::ReadAllText($Config.SigningKeySourceFile)
                 "verify-g$($Config.SecretGeneration)" = [IO.File]::ReadAllText($Config.PublicKeyBundleSourceFile)
+                # W-AUTH (ruling B): the backends' inert startup token, drawn once per generation from the CSPRNG and
+                # kept only with this generation's private material, beside the seed. Never derived or printed.
+                "backend-token-g$($Config.SecretGeneration)" = New-VLiteHaBackendToken
             }
         }
         $g = "g$($Config.SecretGeneration)"
@@ -685,6 +688,14 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
         if (-not $secrets["gw-seed-$g"] -or -not $secrets["verify-$g"]) {
             throw 'Original signing seed/public bundle is missing; refusing regeneration.'
         }
+        # W-AUTH (ruling B): a rerun reuses the generation's startup token byte for byte and never draws another; material
+        # without one, or with one of another shape, refuses, as missing originals do.
+        if (-not $secrets.ContainsKey("backend-token-$g")) {
+            throw 'Original generation material lacks the backend token; use the reviewed manual rotation procedure.'
+        }
+        if (-not (Test-VLiteHaBackendToken $secrets["backend-token-$g"])) {
+            throw 'Original generation material has a malformed backend token (not 64 lowercase hexadecimal characters); use the reviewed manual rotation procedure.'
+        }
         Assert-VLiteHaWriterArchiveSecret $archiveBinding.binding $secrets["writer-archive-target-$g"]
         if ($Config.EnableReaders) {
             Assert-VLiteHaReaderArchiveSecret $archiveBinding.binding $secrets["reader-archive-target-$g"] $identities.reader.clientId
@@ -719,6 +730,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
                     $roleSecrets["backend-trust-$g"] = $secrets["writer-trust-$g"]
                     $roleSecrets["archive-target-$g"] = $secrets["writer-archive-target-$g"]
                     $roleSecrets["archive-policy-$g"] = $secrets["writer-archive-policy-$g"]
+                    $roleSecrets["backend-token-$g"] = $secrets["backend-token-$g"]
                     $template = New-VLiteHaWriterTemplate -Config $roleConfig -EnvironmentId $environmentId -Secrets $roleSecrets -Revision $revision
                     $minimum = 1
                 }
@@ -727,6 +739,7 @@ function Invoke-VLiteHaDeployment([hashtable]$Config) {
                     $roleSecrets["backend-trust-$g"] = $secrets["reader-trust-$g"]
                     $roleSecrets["archive-target-$g"] = $secrets["reader-archive-target-$g"]
                     $roleSecrets["reader-config-$g"] = $secrets["reader-config-$g"]
+                    $roleSecrets["backend-token-$g"] = $secrets["backend-token-$g"]
                     $template = New-VLiteHaReaderTemplate -Config $roleConfig -EnvironmentId $environmentId `
                         -Secrets $roleSecrets -Revision $revision -IsolatedReaderPins:($Config.IsolatedReaderPins -eq $true)
                     $minimum = $Config.ReaderMinReplicas

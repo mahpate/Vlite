@@ -82,6 +82,8 @@ function New-FixtureGenerationSecrets([hashtable]$Config, [int]$Generation, [str
     $secrets = @{
         "gw-seed-$g" = $Seed
         "verify-$g" = '{"keys":[{"kid":"test-key","public_key":"' + ('b' * 43) + '"}]}'
+        # W-AUTH (ruling B): deploy.ps1 draws the backends' startup token once per generation.
+        "backend-token-$g" = New-VLiteHaBackendToken
     }
     $files = @{
         "gateway-config-$g" = New-VLiteHaGatewayConfig -Config $cfg
@@ -168,6 +170,16 @@ try {
             Assert ($entry.sha256 -ceq (Get-Sha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($fixture.Secrets[$entry.source])))) "$role $($entry.secretName) digest differs."
             $roleSecrets[$entry.secretName] = $fixture.Secrets[$entry.source]
         }
+        # W-AUTH: a backend plan binds its startup token by name and projection only, outside entries and with no digest;
+        # the gateway's binds none.
+        if ($role -eq 'Gateway') {
+            Assert (-not $plan.Contains('token')) 'The gateway plan binds a backend token.'
+        } else {
+            Assert ((@($plan.token.Keys) -join ',') -ceq 'secretName,path,volume,mountPath' -and $plan.token.secretName -ceq 'backend-token-g7' -and
+                $plan.token.path -ceq 'backend.token' -and $plan.token.volume -ceq 'vlite-token' -and $plan.token.mountPath -ceq '/run/vlite-token' -and
+                @($plan.entries | Where-Object { $_.secretName -clike 'backend-token*' }).Count -eq 0) "$role plan does not bind exactly its startup token."
+            $roleSecrets[$plan.token.secretName] = $fixture.Secrets[$plan.token.secretName]
+        }
         $roleConfig = $config.Clone()
         if ($role -eq 'Writer') { $roleConfig.ArchiveTarget = ($fixture.Secrets['writer-archive-target-g7'] | ConvertFrom-Json -AsHashtable) }
         $template = New-VLiteHaAppTemplate -Config $roleConfig -EnvironmentId $environmentId -Secrets $roleSecrets -Revision 'g7-test' -Role $role
@@ -175,6 +187,12 @@ try {
         $templatePairs = @($volume.secrets | ForEach-Object { "$($_.secretRef)=$($_.path)" } | Sort-Object -CaseSensitive) -join ','
         $planPairs = @($plan.entries | ForEach-Object { "$($_.secretName)=$($_.path)" } | Sort-Object -CaseSensitive) -join ','
         Assert ($templatePairs -ceq $planPairs) "$role plan projections differ from template: $planPairs vs $templatePairs"
+        if ($role -ne 'Gateway') {
+            $tokenVolume = @($template.properties.template.volumes | Where-Object { $_.name -ceq $plan.token.volume })
+            $tokenMount = @($template.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -ceq $plan.token.volume })
+            Assert ($tokenVolume.Count -eq 1 -and @($tokenVolume[0].secrets).Count -eq 1 -and $tokenVolume[0].secrets[0].secretRef -ceq $plan.token.secretName -and
+                $tokenVolume[0].secrets[0].path -ceq $plan.token.path -and $tokenMount.Count -eq 1 -and $tokenMount[0].mountPath -ceq $plan.token.mountPath) "$role plan's token binding differs from the template's."
+        }
         Assert ($plan.planSha256 -match '^[0-9a-f]{64}$') "$role plan digest missing."
         Assert ((Get-VLiteHaSecretMaterializationPlanDigest $plan) -ceq $plan.planSha256) "$role plan digest is not reproducible."
         $json = ConvertTo-VLiteHaSecretMaterializationJson $plan
@@ -182,6 +200,7 @@ try {
             Assert (-not $json.Contains($fixture.Secrets[$entry.source])) "$role plan leaks the value of $($entry.secretName)."
         }
         Assert (-not $json.Contains($seed)) "$role plan leaks the gateway seed."
+        Assert (-not $json.Contains($fixture.Secrets['backend-token-g7'])) "$role plan leaks the backend token."
     }
     Assert (-not (@($plans.Writer.entries + $plans.Reader.entries) | Where-Object { $_.source -like 'gw-seed-*' })) 'Backends must never receive the gateway seed.'
     Assert ((@($plans.Writer.entries | Where-Object secretName -eq 'control-target-g7')[0].source) -ceq 'writer-control-target-g7') 'Writer control target must use the writer identity projection.'
@@ -349,6 +368,31 @@ try {
     $smuggled.binding.archive = $boundPlan.binding.archive
     $smuggled.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $smuggled
     Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $smuggled } 'secret_materialization_plan_invalid'
+    # W-AUTH: every backend plan, and no gateway plan, binds exactly its startup token; any other binding refuses, and
+    # the digest covers the binding.
+    foreach ($edit in @(
+        { param($p) $p.Remove('token') },
+        { param($p) $p.token.mountPath = '/run/vlite' },
+        { param($p) $p.token.mountPath = '/run/vlite/token' },
+        { param($p) $p.token.volume = 'vlite-config' },
+        { param($p) $p.token.path = 'trust.json' },
+        { param($p) $p.token.secretName = 'backend-token-g6' },
+        { param($p) $p.token.sha256 = 'f' * 64 },
+        { param($p) $p.token.Remove('volume') },
+        { param($p) $p.token = 'backend-token-g7' }
+    )) {
+        $tamperedToken = New-VLiteHaSecretMaterializationPlan -State $archiveRead -Role 'Writer' @writerArgs
+        & $edit $tamperedToken
+        $tamperedToken.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $tamperedToken
+        Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $archiveState.Directory -Plan $tamperedToken } 'secret_materialization_plan_invalid: every backend plan, and no gateway plan, binds its startup token'
+    }
+    $tokenGateway = New-VLiteHaSecretMaterializationPlan -State $state -Role 'Gateway'
+    $tokenGateway.token = $boundPlan.token
+    $tokenGateway.planSha256 = Get-VLiteHaSecretMaterializationPlanDigest $tokenGateway
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $tokenGateway } 'secret_materialization_plan_invalid: every backend plan, and no gateway plan, binds its startup token'
+    $alteredToken = New-VLiteHaSecretMaterializationPlan -State $archiveRead -Role 'Writer' @writerArgs
+    $alteredToken.token.mountPath = '/run/vlite'
+    Assert-Throws { Write-VLiteHaSecretMaterializationIntent -StateDirectory $archiveState.Directory -Plan $alteredToken } 'secret_materialization_plan_digest_mismatch'
 
     # --- Missing/invalid source material fails closed.
     $broken = @{} + $state; $broken.material = @{} + $state.material; $broken.material.Remove('reader-config-g7')
@@ -363,6 +407,25 @@ try {
     Assert-Throws { Read-VLiteHaGenerationState -StateDirectory $bad.Directory -DeploymentId 'test-ha' -Generation 7 } 'secret_materialization_state_invalid'
     $oversized = @{} + $state; $oversized.material = @{} + $state.material; $oversized.material['gw-seed-g7'] = 'x' * 1025
     Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $oversized -Role 'Gateway' } 'secret_materialization_value_bound'
+    # W-AUTH: a backend plan needs the generation's startup token in private state, by shape only; the gateway's needs none.
+    foreach ($badToken in @($null, ('A' * 64), ('a' * 63), ('a' * 65), (('a' * 64) + "`n"), ('g' * 64), 7)) {
+        foreach ($role in @('Writer', 'Reader')) {
+            $broken = @{} + $state; $broken.material = @{} + $state.material
+            if ($null -eq $badToken) { $broken.material.Remove('backend-token-g7') } else { $broken.material['backend-token-g7'] = $badToken }
+            Assert-Throws { New-VLiteHaSecretMaterializationPlan -State $broken -Role $role @writerArgs } 'secret_materialization_source_missing: private generation state lacks backend-token-g7'
+        }
+    }
+    $broken = @{} + $state; $broken.material = @{} + $state.material; $broken.material.Remove('backend-token-g7')
+    Assert (-not (New-VLiteHaSecretMaterializationPlan -State $broken -Role 'Gateway').Contains('token')) 'The gateway plan depends on the backend token.'
+    # The generator: 32 CSPRNG bytes as 64 lowercase hex, a fresh value each draw.
+    $draws = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($draw in 1..4) {
+        $drawn = New-VLiteHaBackendToken
+        Assert ($drawn -is [string] -and $drawn -cmatch '\A[0-9a-f]{64}\z' -and $draws.Add($drawn)) 'New-VLiteHaBackendToken did not draw a fresh 64-hex value.'
+    }
+    $generatorText = (Get-Command New-VLiteHaBackendToken).Definition
+    Assert ($generatorText.Contains('[Security.Cryptography.RandomNumberGenerator]::GetBytes(32)') -and
+        $generatorText -cnotmatch '(?i)Get-Random|System\.Random|\[Random\]|NewGuid|Get-Date|Ticks') 'New-VLiteHaBackendToken is not the platform CSPRNG over 32 bytes.'
 
     # --- Create-only intent journal: replay identical, refuse conflicts, never overwrite.
     $gw = $plans.Gateway
@@ -406,7 +469,9 @@ try {
     $writer = $plans.Writer
     Assert-Throws { Resolve-VLiteHaSecretMaterialization -StateDirectory $dir -Plan $writer -LiveSecretObservation (New-TestSecretNameObservation $writer @()) } 'intent_unrecorded'
     Write-VLiteHaSecretMaterializationIntent -StateDirectory $dir -Plan $writer | Out-Null
-    $writerNames = @($writer.entries | ForEach-Object { $_.secretName })
+    $writerNames = @(Get-VLiteHaPlannedSecretNames $writer)
+    $entryNames = @($writer.entries | ForEach-Object { $_.secretName })
+    Assert ($writerNames -ccontains 'backend-token-g7' -and $entryNames -cnotcontains 'backend-token-g7') 'The writer''s planned names do not include its startup token outside the entries.'
     $cases = @(
         @{ Names = $null; Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
         @{ Names = @('verify-g7', $null); Result = 'Unknown'; Reason = 'materialization_observation_unavailable' }
@@ -417,6 +482,9 @@ try {
         @{ Names = @(); Result = 'NotApplied'; Action = 'ApplySamePlan' }
         @{ Names = @('verify-g6', 'backend-trust-g6'); Result = 'NotApplied'; Action = 'ApplySamePlan'; Retained = 'backend-trust-g6,verify-g6' }
         @{ Names = @('verify-g7'); Result = 'Indeterminate'; Reason = 'partial_generation_requires_new_generation' }
+        # W-AUTH: the startup token is a planned name: without it the generation is partial, and it alone is too.
+        @{ Names = $entryNames; Result = 'Indeterminate'; Reason = 'partial_generation_requires_new_generation' }
+        @{ Names = @('backend-token-g7'); Result = 'Indeterminate'; Reason = 'partial_generation_requires_new_generation' }
         @{ Names = $writerNames; Result = 'NamesPresent'; Reason = 'runtime_projection_collection_unproven' }
         @{ Names = $writerNames + @('gw-seed-g7'); Result = 'Conflict'; Reason = 'unplanned_secret_in_generation' }
         @{ Names = $writerNames + @('admin-token'); Result = 'Conflict'; Reason = 'unplanned_secret_in_generation' }
@@ -445,6 +513,9 @@ try {
         if ($outcome.result -notin @('NotApplied', 'Absent')) { Assert ($outcome.action -ceq 'Stop') "$label must stop." }
     }
     Assert-Throws { Resolve-VLiteHaSecretMaterialization -StateDirectory $dir -Plan $other -LiveSecretObservation (New-TestSecretNameObservation $other @()) } 'secret_materialization_binding_mismatch'
+    $absentWriter = New-TestSecretNameObservation $writer @(); $absentWriter.statusCode = 404
+    $absentOutcome = Resolve-VLiteHaSecretMaterialization -StateDirectory $dir -Plan $writer -LiveSecretObservation $absentWriter
+    Assert ((@($absentOutcome.missingSecretNames) -join ',') -ceq 'archive-policy-g7,archive-target-g7,backend-token-g7,backend-trust-g7,control-target-g7,verify-g7') "An absent writer's missing names are not its plan's, startup token included: $(@($absentOutcome.missingSecretNames) -join ',')"
 
     # --- Rotation: explicit immutable successor generations only; old names retained.
     $next = New-FixtureState (Join-Path $tempRoot 'next') $config 8 ('seed-' + [Guid]::NewGuid().ToString('N') + [Guid]::NewGuid().ToString('N'))
@@ -460,6 +531,9 @@ try {
     $tamperedNext = New-VLiteHaSecretMaterializationPlan -State $state8 -Role 'Gateway'
     $tamperedNext.binding.generation = 9
     Assert-Throws { Test-VLiteHaGenerationSuccession -Previous $gw -Next $tamperedNext } 'secret_materialization_plan_digest_mismatch'
+    # W-AUTH: a backend succession retains and introduces the startup token by name, like every other secret.
+    $writerSuccession = Test-VLiteHaGenerationSuccession -Previous $boundPlan -Next (New-VLiteHaSecretMaterializationPlan -State $state8 -Role 'Writer' @writerArgs)
+    Assert (@($writerSuccession.retainedSecretNames) -ccontains 'backend-token-g7' -and @($writerSuccession.introducedSecretNames) -ccontains 'backend-token-g8') 'A backend succession does not retain and introduce the startup tokens by name.'
 
     # --- Generation-bound application: lazy body for an observed-absent app, then refused; fail closed otherwise.
     $apply = New-FixtureState (Join-Path $tempRoot 'apply') $config 7 $seed
@@ -551,6 +625,8 @@ try {
         @{ Label = 'revision suffix'; Edit = { param($b) $b.properties.template.revisionSuffix = 'Bad--Suffix' } }
         @{ Label = 'grace period'; Edit = { param($b) $b.properties.template.terminationGracePeriodSeconds = 'x' } }
         @{ Label = 'init container'; Edit = { param($b) $b.properties.template.initContainers = @(@{ name = 'i'; image = 'x' }) } }
+        # W-AUTH: the gateway gets no startup token.
+        @{ Label = 'gateway token'; Edit = { param($b) $b.properties.configuration.secrets += @{ name = 'backend-token-g7'; value = ('a' * 64) }; $b.properties.template.volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'backend-token-g7'; path = 'backend.token' }) }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' } } }
     )
     foreach ($case in $bodyCases) {
         $body = New-ApplyBody
@@ -642,6 +718,7 @@ try {
         Write-VLiteHaSecretMaterializationIntent -StateDirectory $apply.Directory -Plan $rolePlan | Out-Null
         $roleSecrets = @{}
         foreach ($entry in $rolePlan.entries) { $roleSecrets[$entry.secretName] = $apply.Secrets[$entry.source] }
+        $roleSecrets[$rolePlan.token.secretName] = $apply.Secrets[$rolePlan.token.secretName]
         $roleRevision = "g7-$($role.ToLower())-apply"
         $roleFactory = { New-VLiteHaAppTemplate -Config $config -EnvironmentId $environmentId -Secrets $roleSecrets -Revision $roleRevision -Role $role }.GetNewClosure()
         $roleObservation = New-TestSecretNameObservation $rolePlan @(); $roleObservation.statusCode = 404
@@ -651,10 +728,33 @@ try {
         }
         $roleOutcome = Invoke-VLiteHaSecretApplication @roleArgs -BodyFactory $roleFactory
         Assert ($roleOutcome.result -ceq 'Refused' -and $roleOutcome.reason -ceq 'secret_write_primitive_unproven') "$role template must pass validation and fail closed at the write gate."
+        # W-AUTH: the gate checks the startup token by its shape only, never a digest: another 64-hex value passes it.
+        $otherTokenBody = & $roleFactory
+        $tokenSecret = @($otherTokenBody.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]
+        $tokenSecret.value = 'f' * 64
+        $otherTokenFactory = { $otherTokenBody }.GetNewClosure()
+        $otherTokenOutcome = Invoke-VLiteHaSecretApplication @roleArgs -BodyFactory $otherTokenFactory
+        Assert ($otherTokenOutcome.result -ceq 'Refused' -and $otherTokenOutcome.reason -ceq 'secret_write_primitive_unproven') "$role body gate checks the startup token by more than its shape."
         $roleCases = @(
             { param($b) $b.properties.template.scale.rules = @(@{ name = 'q'; custom = @{ type = 'azure-queue'; auth = @(@{ secretRef = 'verify-g7'; triggerParameter = 'connection' }) } }) }
             { param($b) $b.properties.configuration.ingress.external = $true }
             { param($b) $b.properties.template.containers[0].args[0] = '/data/other.vlite' }
+            # W-AUTH: the startup token is the last secret, 64 lowercase hex, projected alone by vlite-token at
+            # /run/vlite-token and read only by --token-file.
+            { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.value = 'A' * 64 }
+            { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.value = 'a' * 63 }
+            { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.value = ('a' * 64) + "`n" }
+            # The token secret under another name, while vlite-token still projects backend-token-g7.
+            { param($b) $t = @($b.properties.configuration.secrets | Where-Object { $_.name -ceq 'backend-token-g7' })[0]; $t.name = 'backend-token-g8' }
+            { param($b) $b.properties.configuration.secrets = @($b.properties.configuration.secrets | Where-Object { $_.name -cne 'backend-token-g7' }) }
+            { param($b) $s = @($b.properties.configuration.secrets); $b.properties.configuration.secrets = @($s[-1]) + @($s | Select-Object -SkipLast 1) }
+            { param($b) $b.properties.template.volumes = @($b.properties.template.volumes | Where-Object { $_.name -cne 'vlite-token' }); $v = $b.properties.template.volumes[0]; $v.secrets += @{ secretRef = 'backend-token-g7'; path = 'backend.token' }; $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-token' }) }
+            { param($b) $v = @($b.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-config' })[0]; $v.secrets += @{ secretRef = 'backend-token-g7'; path = 'backend.token' } }
+            { param($b) $m = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -ceq 'vlite-token' })[0]; $m.mountPath = '/run/vlite/token' }
+            { param($b) $v = @($b.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-token' })[0]; $v.secrets += @{ secretRef = 'verify-g7'; path = 'public-keys.json' } }
+            { param($b) $v = @($b.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-token' })[0]; $v.secrets[0].path = 'trust.json' }
+            { param($b) $a = [Collections.Generic.List[object]]::new(@($b.properties.template.containers[0].args)); $a.RemoveRange($a.IndexOf('--token-file'), 2); $b.properties.template.containers[0].args = @($a) }
+            { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; secretRef = 'backend-token-g7' } }
         )
         if ($role -ceq 'Writer') {
             $roleCases += { param($b) $b.properties.template.scale.maxReplicas = 2 }
