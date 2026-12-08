@@ -2678,10 +2678,21 @@ function Resolve-VLiteS8Operation($Plan, $Intent, [scriptblock]$Transport,
 }
 
 function ConvertTo-VLiteS8OwnershipTime($Value) {
+    # ARM documents systemData times as UTC. ACR writes them with Z or an offset, read as before. Microsoft.App writes no
+    # offset (the live shape probe, M3, coordinator ruling 2026-12-08), so that form reads as UTC, parsed exactly: the
+    # ISO 8601 round trip with 0 to 7 fractional digits, in the invariant culture, and no other format. The format list
+    # is typed: untyped, it would bind the one-format overload, joined into one format, and refuse every such time.
     $time = [DateTimeOffset]::MinValue
-    if ($Value -isnot [string] -or $Value -cnotmatch '(?:Z|[+-][0-9]{2}:[0-9]{2})\z' -or
-        -not [DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture,
-            [Globalization.DateTimeStyles]::None, [ref]$time)) { throw 'invalid systemData ownership timestamp' }
+    if ($Value -isnot [string]) { throw 'invalid systemData ownership timestamp' }
+    if ($Value -cmatch '(?:Z|[+-][0-9]{2}:[0-9]{2})\z') {
+        $parsed = [DateTimeOffset]::TryParse($Value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::None, [ref]$time)
+    } else {
+        [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss") + @(1..7 | ForEach-Object { "yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'" + ('f' * $_) })
+        $parsed = [DateTimeOffset]::TryParseExact($Value, $formats, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$time)
+    }
+    if (-not $parsed) { throw 'invalid systemData ownership timestamp' }
     return $time.ToUniversalTime().ToString('o')
 }
 

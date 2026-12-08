@@ -1,4 +1,4 @@
-param([switch]$Mutants, [switch]$ProbeOnly)
+param([switch]$Mutants, [switch]$ProbeOnly, [switch]$ShapeMutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
 $azGuard = Enter-VLiteS8AzGuard
@@ -693,6 +693,228 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
         @(500, ''), @(429, (ConvertTo-ErrorBody 'TooManyRequests')))) {
         Add-Fault $arm GET "$($ids.apps.gw)?*" $fault[0] $fault[1]
         Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.gw } } 'is not an absence|GetExact failed'
+    }
+    # Batch 73, the live shape probe (coordinator rulings M2 and M4, 2026-12-08; Q:\Temp\shape-probe-report.md, samples
+    # read live before go-2). Every case is recorded before the one assertion, so a run against the pre-change transport
+    # lists each one it fails.
+    function Test-ShapeProbeTransport {
+        $failures = [Collections.Generic.List[string]]::new()
+        function Check($Value, [string]$Message) { $script:Checks++; if (-not $Value) { $failures.Add($Message) } }
+        function Get-Refusal([scriptblock]$Action) { try { $null = & $Action } catch { return [string]$_.Exception.Message }; return '' }
+        # M4: the first GET after a job's DELETE answers 404 ContainerAppsJobNotFound (samples\job-after-delete.json, this
+        # body as read), and ResourceNotFound only 10 to 30 seconds later. Absence codes are per type: every type keeps the
+        # four generic codes, a job also takes ContainerAppsJobNotFound and an app ContainerAppNotFound, each only its own,
+        # and each code is compared ordinally.
+        $liveJobNotFound = '{"error":{"code":"ContainerAppsJobNotFound","message":"Container apps job ''shapeprobe-ce6ae0df-job'' was not found."}}'
+        $m4 = New-VLiteS8FakeArm
+        $t = New-TestTransport $m4
+        foreach ($case in @(@($ids.job, $liveJobNotFound, 'a job''s live ContainerAppsJobNotFound'),
+                @($ids.apps.gw, (ConvertTo-ErrorBody 'ContainerAppNotFound'), 'an app''s ContainerAppNotFound'))) {
+            Add-Fault $m4 GET "$($case[0])?*" 404 $case[1]
+            $refusal = Get-Refusal { $script:ShapeRead = & $t @{ action = 'GetExact'; id = $case[0] } }
+            Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Absent' -and $script:ShapeRead.settled -eq $true) "M4: $($case[2]) is not a settled absence (refusal '$refusal')"
+        }
+        foreach ($case in @(@($ids.apps.gw, 'ContainerAppsJobNotFound'), @($ids.job, 'ContainerAppNotFound'), @($ids.identities.w0, 'ContainerAppsJobNotFound'),
+                @($ids.account, 'ContainerAppNotFound'), @($ids.job, 'containerAppsJobNotFound'), @($ids.job, ('ContainerAppsJob' + [char]0x00AD + 'NotFound')),
+                @($ids.apps.gw, ('Resource' + [char]0x00AD + 'NotFound')))) {
+            Add-Fault $m4 GET "$($case[0])?*" 404 (ConvertTo-ErrorBody $case[1])
+            $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $case[0] } }
+            Check ($refusal.StartsWith('GetExact 404 is not an absence', [StringComparison]::Ordinal)) "M4: a 404 $($case[1]) for $($case[0].Substring($case[0].LastIndexOf('/') + 1)) was not refused as not an absence (refusal '$refusal')"
+        }
+        # A job's DeleteExact settles on it: the fake's Location delete (202, then 204), then the live first GET.
+        $null = & $t @{ action = 'CreateExact'; id = $ids.job; body = '{"location":"westus2","properties":{"template":{"containers":[]}}}' }
+        Add-Fault $m4 GET "$($ids.job)?*" 404 $liveJobNotFound
+        $refusal = Get-Refusal { $script:ShapeRead = & $t @{ action = 'DeleteExact'; id = $ids.job } }
+        Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Absent') "M4: a job's DeleteExact did not settle on the live ContainerAppsJobNotFound (refusal '$refusal')"
+        # A DELETE that itself answers it is an absence too.
+        $sent = [Collections.Generic.List[string]]::new()
+        $send = { param($m, $p, $b, $h) $sent.Add("$m $p"); @{ StatusCode = 404; Body = $liveJobNotFound; Headers = @{} } }.GetNewClosure()
+        $direct = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -RunTokens @($runId) -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
+        $refusal = Get-Refusal { $script:ShapeRead = & $direct @{ action = 'DeleteExact'; id = $ids.job } }
+        Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Absent' -and ($sent -join ', ') -ceq "DELETE $($ids.job)?api-version=2024-03-01, GET $($ids.job)?api-version=2024-03-01") "M4: a job DELETE answered ContainerAppsJobNotFound did not read absent once (refusal '$refusal'; sent $($sent -join ', '))"
+
+        # M2: a 200 or 201 polls only its Azure-AsyncOperation, validated as before, and never its Location: such a create
+        # settles by its exact readback. Live, an identity's create answers 201 with a Location naming the identity itself,
+        # relative and spelled resourcegroups, no Azure-AsyncOperation, and its final body (samples\identity-put.json, its
+        # name the run's here). A 202, and a DeleteExact 201, still need a valid operation URL, and a Location is still one.
+        $identity = $ids.identities.w0
+        $selfLocation = $identity -replace '/resourceGroups/', '/resourcegroups/'
+        $identityName = $identity.Substring($identity.LastIndexOf('/') + 1)
+        $liveIdentityBody = '{"location":"westus2","tags":{},"id":"' + $selfLocation + '","name":"' + $identityName +
+            '","type":"Microsoft.ManagedIdentity/userAssignedIdentities","properties":{"tenantId":"72f988bf-86f1-41af-91ab-2d7cd011db47","principalId":"9f821b14-fb27-47a2-8e8c-8aaf805549a3","clientId":"87c8c14a-64ec-4391-a223-91f55ba2e8f8"}}'
+        $operations = "/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationStatuses"
+        foreach ($case in @(@(201, 'the live relative self Location', $selfLocation),
+                @(201, 'an absolute operation Location', "https://management.azure.com$operations/m2-201?api-version=2024-03-01"),
+                @(200, 'the live relative self Location', $selfLocation),
+                @(200, 'an absolute operation Location', "https://management.azure.com$operations/m2-200?api-version=2024-03-01"))) {
+            $m2 = New-VLiteS8FakeArm
+            $m2.Faults.Add(@{ method = 'PUT'; path = "$($identity)?*"; times = 1; apply = $true; status = $case[0]; body = $liveIdentityBody; headers = @{ Location = $case[2] } })
+            $accepted = [Collections.Generic.List[string]]::new()
+            $onAccepted = { param($Url, $Kind) $accepted.Add("$Kind $Url") }.GetNewClosure()
+            $refusal = Get-Refusal { $script:ShapeRead = & (New-TestTransport $m2) @{ action = 'CreateExact'; id = $identity; body = '{"location":"westus2","tags":{}}'; onAccepted = $onAccepted } }
+            $after = @($m2.Requests | Select-Object -Skip 1 | ForEach-Object { "$($_.method) $($_.path)" })
+            $polled = @($after | Where-Object { -not $_.StartsWith("GET $($identity)?api-version=", [StringComparison]::Ordinal) })
+            Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Present' -and $script:ShapeRead.settled -and $after.Count -ge 1 -and $polled.Count -eq 0 -and $accepted.Count -eq 0) "M2: an identity create answered $($case[0]) with $($case[1]) did not settle by its readback alone (refusal '$refusal'; after the PUT: $($after -join ', '); journaled: $($accepted -join ', '))"
+        }
+        foreach ($status in 200, 201) {
+            $m2 = New-VLiteS8FakeArm
+            $op = "$operations/m2-$($status)?api-version=2024-03-01&azureAsyncOperation=true"
+            $m2.Faults.Add(@{ method = 'PUT'; path = "$($ids.apps.gw)?*"; times = 1; apply = $true; status = $status; body = '{}'; headers = @{ 'Azure-AsyncOperation' = "https://management.azure.com$op" } })
+            $m2.Faults.Add(@{ method = 'GET'; path = $op; times = 1; status = 200; body = '{"status":"Succeeded"}' })
+            $accepted = [Collections.Generic.List[string]]::new()
+            $onAccepted = { param($Url, $Kind) $accepted.Add("$Kind $Url") }.GetNewClosure()
+            $refusal = Get-Refusal { $script:ShapeRead = & (New-TestTransport $m2) @{ action = 'CreateExact'; id = $ids.apps.gw; body = '{"location":"westus2","tags":{}}'; onAccepted = $onAccepted } }
+            $polls = @($m2.Requests | Where-Object { $_.method -ceq 'GET' -and $_.path -ceq $op }).Count
+            Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Present' -and $polls -eq 1 -and ($accepted -join ', ') -ceq "AzureAsyncOperation https://management.azure.com$op") "M2: a $status naming an Azure-AsyncOperation was not polled once, journaled first (refusal '$refusal'; polls $polls; journaled: $($accepted -join ', '))"
+        }
+        foreach ($case in @(@(200, 'CreateExact', 'Azure-AsyncOperation'), @(201, 'CreateExact', 'Azure-AsyncOperation'), @(202, 'CreateExact', 'Location'),
+                @(202, 'CreateExact', 'Azure-AsyncOperation'), @(201, 'DeleteExact', 'Location'), @(202, 'DeleteExact', 'Location'))) {
+            $m2 = New-VLiteS8FakeArm
+            $method = if ($case[1] -ceq 'CreateExact') { 'PUT' } else { 'DELETE' }
+            $m2.Faults.Add(@{ method = $method; path = "$($identity)?*"; times = 1; status = $case[0]; body = ''; headers = @{ $case[2] = $selfLocation } })
+            $request = @{ action = $case[1]; id = $identity }
+            if ($case[1] -ceq 'CreateExact') { $request.body = '{"location":"westus2","tags":{}}' }
+            $refusal = Get-Refusal { & (New-TestTransport $m2 3) $request }
+            Check ($refusal -ceq 'invalid ARM operation URL') "M2: a $($case[1]) $($case[0]) naming the relative $($case[2]) $selfLocation was not refused as an invalid operation URL (refusal '$refusal')"
+        }
+
+        # M3: Microsoft.App writes systemData times with no offset: samples\job-get-1.json's job created and last modified at
+        # 2026-12-08T01:36:08.2306127, env-qual.json's environment at 2026-11-29T05:33:05.359022, go-1b's reactivation app at
+        # 2026-12-08T01:14:46.4601747. ACR writes Z or +00:00. ARM documents these times as UTC, so the offset-less ISO 8601
+        # round-trip form, with 0 to 7 fractional digits, reads as UTC, and one instant reads the same however it is spelled;
+        # nothing else new is admitted, and a time with Z or an offset reads as before.
+        foreach ($case in @(@('2026-12-08T01:36:08.2306127', '2026-12-08T01:36:08.2306127+00:00'),
+                @('2026-11-29T05:33:05.359022', '2026-11-29T05:33:05.3590220+00:00'), @('2026-12-08T01:14:46.4601747', '2026-12-08T01:14:46.4601747+00:00'),
+                @('2026-12-08T01:36:08', '2026-12-08T01:36:08.0000000+00:00'), @('2026-12-08T01:36:08.2', '2026-12-08T01:36:08.2000000+00:00'),
+                @('2026-12-08T01:36:08.2306127Z', '2026-12-08T01:36:08.2306127+00:00'), @('2026-12-08T01:36:08.2306127+00:00', '2026-12-08T01:36:08.2306127+00:00'),
+                @('2026-12-07T17:36:08.2306127-08:00', '2026-12-08T01:36:08.2306127+00:00'))) {
+            $script:ShapeTime = $null
+            $refusal = Get-Refusal { $script:ShapeTime = ConvertTo-VLiteS8OwnershipTime $case[0] }
+            Check ($refusal -ceq '' -and $script:ShapeTime -ceq $case[1]) "M3: '$($case[0])' did not read as $($case[1]) (refusal '$refusal', read '$script:ShapeTime')"
+        }
+        foreach ($value in @('2026-12-08T01:36:08.23061270', '2026-12-08T01:36:08.', '2026-12-08 01:36:08.2306127', '2026-12-08t01:36:08.2306127',
+                '2026-12-08T01:36', '2026-12-08', '2026-12-08T1:36:08', '2026-02-30T01:36:08', '2026-12-08T24:00:00', ' 2026-12-08T01:36:08',
+                "2026-12-08T01:36:08`n", '2026-12-08T01:36:08,2306127', '12/08/2026 01:36:08', ('2026-12-08T01:36:0' + [char]0x0668), '', 'yesterday')) {
+            $refusal = Get-Refusal { ConvertTo-VLiteS8OwnershipTime $value }
+            Check ($refusal -ceq 'invalid systemData ownership timestamp') "M3: '$($value.Replace("`n", '\n'))' was not refused as an invalid ownership timestamp (refusal '$refusal')"
+        }
+        foreach ($value in @($null, [DateTime]::new(2026, 12, 8, 1, 36, 8, [DateTimeKind]::Utc), 20261208)) {
+            $refusal = Get-Refusal { ConvertTo-VLiteS8OwnershipTime $value }
+            Check ($refusal -ceq 'invalid systemData ownership timestamp') "M3: a $(if ($null -eq $value) { 'null' } else { $value.GetType().Name }) time was not refused (refusal '$refusal')"
+        }
+        # Through Resolve-VLiteS8Operation and the ledger: the drv job, created through the real transport on the fake ARM,
+        # reads back with the live job's systemData (its creator neutral here). The genuine-create rule, createdAt equal to
+        # lastModifiedAt and by and type equal too, holds on it; the ledger records createdAt in its one spelling, and
+        # Read-VLiteS8Ledger reads that ledger back.
+        $liveData = @{ createdBy = 'runner@example.invalid'; createdByType = 'User'; createdAt = '2026-12-08T01:36:08.2306127'
+            lastModifiedBy = 'runner@example.invalid'; lastModifiedByType = 'User'; lastModifiedAt = '2026-12-08T01:36:08.2306127' }
+        function New-ShapeJob([hashtable]$SystemData) {
+            $job = @{ arm = New-VLiteS8FakeArm; path = (Join-Path $scratch ('m3-ledger-' + [guid]::NewGuid().ToString('N') + '.jsonl')) }
+            $job.transport = New-TestTransport $job.arm
+            $job.persist = New-VLiteS8LedgerWriter $job.path
+            $operation = New-VLiteS8Guid "operation|m3|$($ids.job)"
+            $bodySha = Get-VLiteS8Sha256 ($utf8.GetBytes("desired|m3|$($ids.job)"))
+            $job.intent = Add-VLiteS8LedgerIntent $plan ([Collections.Generic.List[object]]::new()) $ids.job $operation $bodySha $job.transport $job.persist
+            $tags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $plan.expires
+                vliteMeasurementOperation = $operation; vliteMeasurementPlan = $plan.planSha256; vliteMeasurementBody = $bodySha }
+            $null = & $job.transport @{ action = 'CreateExact'; id = $ids.job; body = (ConvertTo-Json -InputObject @{ location = 'westus2'; tags = $tags; properties = @{} } -Depth 10 -Compress) }
+            $job.arm.Items[$ids.job].doc.systemData = $SystemData
+            return $job
+        }
+        $job = New-ShapeJob $liveData.Clone()
+        $refusal = Get-Refusal { $null = Resolve-VLiteS8Operation $plan $job.intent $job.transport $job.persist }
+        Check ($refusal -ceq '' -and $job.intent.result -ceq 'Confirmed' -and $job.intent.ownershipProof -ceq 'systemData' -and
+            $job.intent.createdAt -ceq '2026-12-08T01:36:08.2306127+00:00') "M3: the drv job with the live job's systemData was not confirmed as a genuine create (refusal '$refusal'; result $($job.intent.result), proof $($job.intent.ownershipProof), createdAt $($job.intent.createdAt))"
+        $refusal = Get-Refusal { $null = Read-VLiteS8Ledger $job.path $plan }
+        $lines = @([IO.File]::ReadAllLines($job.path))
+        Check ($refusal -ceq '' -and $lines.Count -ge 2 -and (ConvertFrom-VLiteS8Json $lines[-1]).createdAt -ceq '2026-12-08T01:36:08.2306127+00:00') "M3: the ledger of that confirmation was not read back with its createdAt (refusal '$refusal'; last line $(if ($lines.Count) { $lines[-1] }))"
+        $refusal = Get-Refusal { $null = Resolve-VLiteS8Operation $plan $job.intent $job.transport $job.persist }
+        Check ($refusal -ceq '' -and $job.intent.result -ceq 'Confirmed') "M3: the same incarnation read again was not confirmed (refusal '$refusal')"
+        $job.arm.Items[$ids.job].doc.systemData.createdAt = '2026-12-08T01:40:00.1000000'
+        $job.arm.Items[$ids.job].doc.systemData.lastModifiedAt = '2026-12-08T01:40:00.1000000'
+        $refusal = Get-Refusal { $null = Resolve-VLiteS8Operation $plan $job.intent $job.transport $job.persist }
+        Check ($refusal -ceq 'foreign replacement: systemData.createdAt changed') "M3: another incarnation was not refused as a replacement (refusal '$refusal')"
+        foreach ($case in @(@('the live times, the last modification spelled with Z', '2026-12-08T01:36:08.2306127Z', ''),
+                @('a modification a second after the create', '2026-12-08T01:36:09.2306127', 'foreign update: systemData does not prove a genuine create'),
+                @('a last modification time spelled with a space', '2026-12-08 01:36:08.2306127', 'invalid systemData ownership timestamp'))) {
+            $data = $liveData.Clone()
+            $data.lastModifiedAt = $case[1]
+            $job = New-ShapeJob $data
+            $refusal = Get-Refusal { $null = Resolve-VLiteS8Operation $plan $job.intent $job.transport $job.persist }
+            Check ($refusal -ceq $case[2] -and ($case[2] -cne '' -or $job.intent.ownershipProof -ceq 'systemData')) "M3: $($case[0]) gave refusal '$refusal', not '$($case[2])'"
+        }
+        if ($failures.Count -gt 0) { throw "SHAPE: $($failures -join ' || ')" }
+    }
+    Test-ShapeProbeTransport
+    if ($ShapeMutants) {
+        # Batch 73, the live shape probe (M2-M4): each mutant re-defines in memory the transport, or one function of
+        # qualify-disposable-writer.ps1, then runs Test-ShapeProbeTransport, which must fail on its own assertions (SHAPE:);
+        # S00, a comment-only control, must pass. Every original is re-defined after each mutant; no mutant touches the
+        # checkout. S12 needs a host whose local time is not UTC: on a UTC host, AssumeLocal reads as AssumeUniversal.
+        $transportPath = Join-Path $PSScriptRoot 's8-arm-transport.ps1'
+        $writerPath = Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'
+        $source = [IO.File]::ReadAllText($transportPath)
+        $writerSource = [IO.File]::ReadAllText($writerPath)
+        $hashes = @{}
+        foreach ($file in @($transportPath, $writerPath, $PSCommandPath)) { $hashes[$file] = (Get-FileHash $file).Hash }
+        function Get-ShapeFunction([string]$Name) {
+            $start = $writerSource.IndexOf("function $Name(", [StringComparison]::Ordinal)
+            if ($start -lt 0) { throw "no function $Name" }
+            $end = $writerSource.IndexOf("`nfunction ", $start, [StringComparison]::Ordinal)
+            return $writerSource.Substring($start, $end - $start)
+        }
+        $writerFunctions = @('ConvertTo-VLiteS8OwnershipTime', 'Resolve-VLiteS8Operation')
+        $table = @'
+S00 @@ transport @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only shape control
+S01 @@ transport @@ $location = $status -eq 202 -or ($status -eq 201 -and $Request.action -ceq 'DeleteExact') @@ $location = $status -eq 202 -or $status -eq 201
+S02 @@ transport @@ $location = $status -eq 202 -or ($status -eq 201 -and $Request.action -ceq 'DeleteExact') @@ $location = $status -eq 202 -or $status -eq 200 -or ($status -eq 201 -and $Request.action -ceq 'DeleteExact')
+S03 @@ transport @@ if ($status -in @(200, 201, 202) -and $Response.Headers -is [Collections.IDictionary]) { @@ if ($status -in @(201, 202) -and $Response.Headers -is [Collections.IDictionary]) {
+S04 @@ transport @@ $location = $status -eq 202 -or ($status -eq 201 -and $Request.action -ceq 'DeleteExact') @@ $location = $status -eq 202
+S05 @@ transport @@ if ([string]::Equals([string]$key, $Type, [StringComparison]::Ordinal) -and @@ if ($true -and
+S06 @@ transport @@ 'Microsoft.App/jobs' = 'ContainerAppsJobNotFound'; @@ <nothing>
+S07 @@ transport @@ ; 'Microsoft.App/containerApps' = 'ContainerAppNotFound' @@ <nothing>
+S08 @@ transport @@ [string]::Equals($Code, [string]$script:VLiteS8ArmTypeAbsentCodes[$key], [StringComparison]::Ordinal) @@ [string]::Equals($Code, [string]$script:VLiteS8ArmTypeAbsentCodes[$key], [StringComparison]::OrdinalIgnoreCase)
+S09 @@ transport @@ $absent = $response.StatusCode -eq 404 -and (Test-VLiteS8ArmAbsentCode $type (Get-VLiteS8ArmErrorCode $response.Body)) @@ $absent = $response.StatusCode -eq 404 -and (Test-VLiteS8ArmAbsentCode '' (Get-VLiteS8ArmErrorCode $response.Body))
+S10 @@ transport @@ if (Test-VLiteS8ArmAbsentCode $type $code) { return @@ if (Test-VLiteS8ArmAbsentCode '' $code) { return
+S11 @@ ConvertTo-VLiteS8OwnershipTime @@ $parsed = [DateTimeOffset]::TryParseExact( @@ $parsed = $false -and [DateTimeOffset]::TryParseExact(
+S12 @@ ConvertTo-VLiteS8OwnershipTime @@ [Globalization.DateTimeStyles]::AssumeUniversal @@ [Globalization.DateTimeStyles]::AssumeLocal
+S13 @@ ConvertTo-VLiteS8OwnershipTime @@ [DateTimeOffset]::TryParseExact($Value, $formats, @@ [DateTimeOffset]::TryParse($Value,
+S14 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss") @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss", "yyyy'-'MM'-'dd'T'HH':'mm")
+S15 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss") @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss", "yyyy'-'MM'-'dd' 'HH':'mm':'ss'.'fffffff")
+S16 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @( @@ $formats = @(
+S17 @@ Resolve-VLiteS8Operation @@ $createdAt -cne (ConvertTo-VLiteS8OwnershipTime $data.lastModifiedAt) @@ $createdAt -cne $data.lastModifiedAt
+'@
+        $killed = 0; $survived = 0; $wrong = [Collections.Generic.List[string]]::new()
+        try {
+            foreach ($line in ($table -split '\r?\n')) {
+                $parts = $line -split ' @@ '
+                if ($parts.Count -ne 4) { throw "malformed shape mutant: $line" }
+                $text = if ($parts[1] -ceq 'transport') { $source } else { Get-ShapeFunction $parts[1] }
+                $find = $parts[2]
+                if ([regex]::Matches($text, [regex]::Escape($find)).Count -ne 1) { throw "shape mutant $($parts[0]) has no unique anchor" }
+                $replace = $parts[3].Replace('<nothing>', '').Replace('<n>', [Environment]::NewLine)
+                . ([scriptblock]::Create($source))
+                foreach ($name in $writerFunctions) { . ([scriptblock]::Create((Get-ShapeFunction $name))) }
+                . ([scriptblock]::Create($text.Replace($find, $replace)))
+                $failure = ''
+                try { Test-ShapeProbeTransport } catch { $failure = $_.Exception.Message }
+                if ($parts[0] -ceq 'S00') {
+                    if ($failure.Length -eq 0) { $survived++; Write-Output 'S00 SURVIVED' } else { $wrong.Add("S00: $failure") }
+                } elseif ($failure.StartsWith('SHAPE: ', [StringComparison]::Ordinal)) {
+                    $killed++
+                    Write-Output "$($parts[0]) KILLED: $($failure.Substring(0, [Math]::Min(400, $failure.Length)))"
+                } elseif ($failure.Length -gt 0) { $wrong.Add("$($parts[0]) died outside the shape assertions: $failure") }
+                else { $wrong.Add("$($parts[0]) survived") }
+            }
+        } finally {
+            . ([scriptblock]::Create($source))
+            foreach ($name in $writerFunctions) { . ([scriptblock]::Create((Get-ShapeFunction $name))) }
+        }
+        foreach ($file in $hashes.Keys) { Assert ((Get-FileHash $file).Hash -ceq $hashes[$file]) "shape mutants changed $file" }
+        if ($wrong.Count -gt 0) { throw "shape mutants wrong: $($wrong -join '; ')" }
+        Exit-VLiteS8AzGuard $azGuard
+        Write-Output "s8-arm-transport shape mutants: $killed killed, $survived control survived; checkout unchanged"
+        return
     }
     function New-Doc([string]$Id, [hashtable]$Properties, [hashtable]$Tags = @{}) {
         ConvertTo-Json -InputObject @{ id = $Id; name = 'fixture'; tags = $Tags; properties = $Properties } -Depth 10 -Compress

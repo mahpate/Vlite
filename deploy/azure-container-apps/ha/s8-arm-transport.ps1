@@ -77,8 +77,12 @@ $script:VLiteS8ArmApi = @{
 $script:VLiteS8ArmListApi = '2021-04-01'
 # route-inventory-collection.ps1 reads httpRouteConfigs with this version.
 $script:VLiteS8ArmRouteApi = '2026-07-01'
-# A 404 with one of these codes is an absence; ResourceGroupNotFound and any other code refuse.
+# A 404 with one of these codes is an absence; ResourceGroupNotFound and any other code refuse. Every type takes these
+# four; a Microsoft.App type also takes its resource provider's own code for itself (the live shape probe, M4, coordinator
+# ruling 2026-12-08: the first GET after a job's DELETE answers ContainerAppsJobNotFound, and ResourceNotFound only 10 to
+# 30 seconds later; apps follow the same convention). Each code is compared ordinally (Test-VLiteS8ArmAbsentCode).
 $script:VLiteS8ArmAbsentCodes = @('ResourceNotFound', 'ParentResourceNotFound', 'ContainerNotFound', 'RoleAssignmentNotFound')
+$script:VLiteS8ArmTypeAbsentCodes = [ordered]@{ 'Microsoft.App/jobs' = 'ContainerAppsJobNotFound'; 'Microsoft.App/containerApps' = 'ContainerAppNotFound' }
 $script:VLiteS8ArmMaxPages = 50
 $script:VLiteS8ArmMaxBytes = 16MB
 # Coordinator ruling 5 (2026-12-04): a live sender reads its body through Read-VLiteS8BoundedBody, within its byte cap
@@ -437,12 +441,23 @@ function Get-VLiteS8ArmMarkers([string]$Type, $Document, $Tags) {
     return $markers
 }
 
+function Test-VLiteS8ArmAbsentCode([string]$Type, $Code) {
+    # Whether a 404's error code is an absence of a resource of Type: one of the four codes every type takes, or Type's own.
+    if ($Code -isnot [string]) { return $false }
+    foreach ($known in $script:VLiteS8ArmAbsentCodes) { if ([string]::Equals($Code, $known, [StringComparison]::Ordinal)) { return $true } }
+    foreach ($key in @($script:VLiteS8ArmTypeAbsentCodes.Keys)) {
+        if ([string]::Equals([string]$key, $Type, [StringComparison]::Ordinal) -and
+            [string]::Equals($Code, [string]$script:VLiteS8ArmTypeAbsentCodes[$key], [StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
 function Get-VLiteS8ArmExact($State, [string]$Id, [switch]$WithDocument) {
     $type = Get-VLiteS8ArmType $Id
     $response = Invoke-VLiteS8Arm $State 'GET' (Get-VLiteS8ArmExactPath $Id) $null
     if ($response.StatusCode -eq 404) {
         $code = Get-VLiteS8ArmErrorCode $response.Body
-        if ($code -cin $script:VLiteS8ArmAbsentCodes) { return [ordered]@{ id = $Id; status = 'Absent'; settled = $true } }
+        if (Test-VLiteS8ArmAbsentCode $type $code) { return [ordered]@{ id = $Id; status = 'Absent'; settled = $true } }
         throw "GetExact 404 is not an absence ($code)"
     }
     if ($response.StatusCode -ne 200) { throw "GetExact failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)" }
@@ -577,12 +592,18 @@ function Wait-VLiteS8ArmOperation($State, [string]$Url, [string]$Kind, $Headers 
 }
 
 function Complete-VLiteS8ArmResponse($State, $Response, $Request) {
-    # The URL is journaled with its kind (onAccepted) before the first poll (S1).
+    # The URL is journaled with its kind (onAccepted) before the first poll (S1). The live shape probe (M2, coordinator
+    # ruling 2026-12-08): a 200 or 201 polls only its Azure-AsyncOperation, validated as before, and never its Location, so
+    # such a create settles by its exact readback. Live, an identity's create answers 201 with a Location that is its own
+    # path, relative, no Azure-AsyncOperation and its final body. A 202, and a DeleteExact 201, still need an
+    # Azure-AsyncOperation or a Location, either one an absolute operation URL Get-VLiteS8ArmOperationPath admits.
     $url = $null
     $kind = $null
-    if ($Response.StatusCode -in @(201, 202) -and $Response.Headers -is [Collections.IDictionary]) {
+    $status = $Response.StatusCode
+    if ($status -in @(200, 201, 202) -and $Response.Headers -is [Collections.IDictionary]) {
+        $location = $status -eq 202 -or ($status -eq 201 -and $Request.action -ceq 'DeleteExact')
         if ($Response.Headers['Azure-AsyncOperation']) { $url = $Response.Headers['Azure-AsyncOperation']; $kind = 'AzureAsyncOperation' }
-        elseif ($Response.Headers['Location']) { $url = $Response.Headers['Location']; $kind = 'Location' }
+        elseif ($location -and $Response.Headers['Location']) { $url = $Response.Headers['Location']; $kind = 'Location' }
         if ($url) { $null = Get-VLiteS8ArmOperationPath $url }
     }
     if (-not $url -and ($Response.StatusCode -eq 202 -or
@@ -661,7 +682,7 @@ function Invoke-VLiteS8ArmDelete($State, [string]$Id, $Request) {
     $headers = @{}
     if ($Request.etag) { $headers['If-Match'] = $Request.etag }
     $response = Invoke-VLiteS8Arm $State 'DELETE' (Get-VLiteS8ArmExactPath $Id) $null $headers
-    $absent = $response.StatusCode -eq 404 -and (Get-VLiteS8ArmErrorCode $response.Body) -cin $script:VLiteS8ArmAbsentCodes
+    $absent = $response.StatusCode -eq 404 -and (Test-VLiteS8ArmAbsentCode $type (Get-VLiteS8ArmErrorCode $response.Body))
     if ($response.StatusCode -notin @(200, 201, 202, 204) -and -not $absent) {
         throw "DeleteExact failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)"
     }

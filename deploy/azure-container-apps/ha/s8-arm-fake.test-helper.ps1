@@ -356,6 +356,8 @@ function Invoke-VLiteS8FakeArm($Arm, [string]$Method, [string]$Path, [string]$Bo
             # An applied fault answers after the request took effect, like a lost response.
             if ($fault.apply) { $null = Invoke-VLiteS8FakeArmRequest $Arm $Method $Path $Body $Headers }
             $response = @{ StatusCode = $fault.status; Body = $fault.body }
+            # A fault may name its answer's headers (an operation URL, say), as a live answer carries them.
+            if ($fault.headers -is [Collections.IDictionary]) { $response.Headers = $fault.headers }
             break
         }
     }

@@ -350,6 +350,30 @@ Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'apps' $f.Expected.resourceGro
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'rg-assignments' $f.Expected.resourceGroupId; $f.Lists[$p][0].properties.principalId = $f.Documents[$f.Expected.identities.gw].properties.principalId; $f.Lists[$p][0].properties.scope = $f.Archive } 'c4_gw_archive_grant'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'revisions' $f.Expected.apps.w0; $f.Lists[$p][0].properties.template.containers[0].command = @('old-revision-drift') } 'c4_template_drift'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'executions' $f.Expected.jobs[0]; $f.Lists[$p][0].properties.template.containers[0].args = @('execution-override') } 'c4_template_drift'
+# Batch 73, the live shape probe (M5, coordinator ruling 2026-12-08): a job PUT with "env": [] reads back with no env key
+# (samples\job-get-1.json; its container below, as read). The projection drops nulls before it projects env names, so a
+# missing env projects as [] and equals the admitted env: [], while an env with names is still compared.
+$liveContainer = ConvertFrom-VLiteS8Json '{"image":"mcr.microsoft.com/k8se/quickstart-jobs:latest","name":"probe","imageType":"ContainerImage","resources":{"cpu":0.25,"memory":"0.5Gi","ephemeralStorage":""},"volumeMounts":[{"volumeName":"vlite-data","mountPath":"/data"}]}'
+$admittedContainer = Copy-Value $liveContainer
+$admittedContainer.env = @()
+$liveProjection = Get-VLiteS8C4Projection @{ containers = @($liveContainer) }
+Assert ((ConvertTo-VLiteS8C4Canonical @($liveProjection.containers[0].env)) -ceq '[]') "M5: a live container without env projects env $(ConvertTo-VLiteS8C4Canonical @($liveProjection.containers[0].env)), not []"
+Assert (Test-VLiteS8C4Projection $liveProjection (Get-VLiteS8C4Projection @{ containers = @($admittedContainer) })) 'M5: the live readback without env is not the admitted env: []'
+$namedContainer = Copy-Value $admittedContainer
+$namedContainer.env = @(@{ name = 'CONFIG' })
+Assert (-not (Test-VLiteS8C4Projection $liveProjection (Get-VLiteS8C4Projection @{ containers = @($namedContainer) }))) 'M5: a readback without env equals an admitted env with a name'
+Assert (-not (Test-VLiteS8C4Projection (Get-VLiteS8C4Projection @{ containers = @($namedContainer) }) (Get-VLiteS8C4Projection @{ containers = @($admittedContainer) }))) 'M5: a readback env with a name equals the admitted env: []'
+# Through the scan: a job admitted with env: [] that reads back, with its executions, without an env key is a candidate.
+$f = New-Fixture
+$job = $f.Expected.jobs[0]
+$workload = @($f.Lists[(Get-VLiteS8C4Path 'jobs' $f.Expected.resourceGroupId)] | Where-Object { $_.id -ceq $job })[0]
+$admitted = Copy-Value $workload.properties.template
+$admitted.containers[0].env = @()
+$f.Expected.templates[$job] = Get-VLiteS8C4Projection $admitted
+$workload.properties.template.containers[0].Remove('env')
+foreach ($execution in @($f.Lists[(Get-VLiteS8C4Path 'executions' $job)])) { $execution.properties.template.containers[0].Remove('env') }
+$m5 = Evaluate $f
+Assert ($m5.result -ceq 'CANDIDATE') "M5: a job admitted with env: [] and read back without env is not a candidate: $(ConvertTo-VLiteS8C4Canonical $m5.findings)"
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'revisions' $f.Expected.apps.w0; $f.Lists[$p][0].properties.template.containers[0].image = 'foreign/repository@sha256:wrong' } 'c4_image_drift'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'apps' $f.Expected.resourceGroupId; $w = Copy-Value $f.Lists[$p][0]; $w.id += '-foreign'; $f.Lists[$p] += $w } 'c4_unadmitted_workload'
 Check-Mutation { param($f) $p = Get-VLiteS8C4Path 'resources' $f.Expected.resourceGroupId; $f.Lists[$p] += @{ id = "$($f.Expected.jobs[0])-foreign" } } 'c4_unadmitted_workload'
@@ -1022,7 +1046,10 @@ if ($Mutants) {
         @('D64', 's8-c4-evidence.ps1', 'if (@($Expected.originalTemplates.Keys).Count -ne $originalWorkloads.Count) { throw ''s8_c4_refused: expected'' }', ''),
         @('D65', 's8-c4-evidence.ps1', ' -or $recorded[0] -cnotmatch ''\A[0-9a-f]{64}\z''', ''),
         @('D66', 's8-c4-evidence.ps1', '@($workloads | ForEach-Object { ConvertTo-VLiteS8C4Spelling $_.id })', '@($workloads | ForEach-Object { $_.id })'),
-        @('D67', 's8-c4-evidence.ps1', 'if ($id -inotIn $present -and', 'if ($id -inotIn $admitted -and')
+        @('D67', 's8-c4-evidence.ps1', 'if ($id -inotIn $present -and', 'if ($id -inotIn $admitted -and'),
+        # Batch 73, the live shape probe (M5): a missing env projects as [], and named envs are still compared.
+        @('D68', 's8-c4-evidence.ps1', '@($container.env | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })', '@($container.env | ForEach-Object { $_.name })'),
+        @('D69', 's8-c4-evidence.ps1', '@($container.env | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })', '@()')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-c4-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "C01,C02" arrives as one string.

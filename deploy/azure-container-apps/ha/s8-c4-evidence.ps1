@@ -422,7 +422,9 @@ function Get-VLiteS8C4Projection($Template, [switch]$Execution) {
                 if ($property -ceq 'image') { $entry[$property] = $container[$property] } else { $entry[$property] = @($container[$property] | Where-Object { $null -ne $_ }) }
             }
             if (-not $Execution -or $container.Contains('env')) {
-                $entry.env = Get-VLiteS8C4SortedStrings @($container.env | ForEach-Object { $_.name })
+                # The live shape probe (M5, coordinator ruling 2026-12-08): a job PUT with "env": [] reads back with no env
+                # key. Nulls are dropped first, so a missing env projects as [], the admitted env: []'s projection.
+                $entry.env = Get-VLiteS8C4SortedStrings @($container.env | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })
                 if (@($entry.env | Select-Object -Unique).Count -ne $entry.env.Count) { throw 's8_c4_refused: template' }
             }
             if (-not $Execution -or $container.Contains('volumeMounts')) {
