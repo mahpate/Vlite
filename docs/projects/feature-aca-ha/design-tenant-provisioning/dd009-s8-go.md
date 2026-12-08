@@ -7,6 +7,9 @@ one mechanism with no second: a record names the modes it unlocks. Run's composi
 wired; it is batch 74's (the coordinator's ruling (b), 2026-12-07). So go-2 names Image and Rehearsal only: Rehearsal
 with the producer policy approval, to the CANDIDATE foundation stop, then cleanup and postflight, and no Run. A record
 that names Run unlocks nothing yet: Run refuses at its start check with the live refusal.
+Batch 74 (the coordinator's ruling Q4) moves the record to version 2, which adds `landed`: a record that names Run
+also attests which of the scenario table's prerequisites have landed, and the coordinator, who reviews the go, attests
+it (the Landed paragraph below). Version 1 records, go-1b's and go-2's, stay admitted for Image and Rehearsal.
 The candidate is the go commit itself, not a separate later commit. Its sole parent is the reviewed commit.
 Its only change from that parent adds deploy/azure-container-apps/ha/s8-go.json.
 The record therefore names the reviewed parent without trying to embed its own commit hash.
@@ -23,26 +26,53 @@ There is no grace period at expiry.
 
 ## Record and interface
 
-Dot-source deploy/azure-container-apps/ha/s8-go.ps1 to load the two public functions.
-New-VLiteS8GoRecord takes Reviewed and Modes and returns a byte array.
+Dot-source deploy/azure-container-apps/ha/s8-go.ps1 to load the two public functions. It also loads s8-scenarios.ps1,
+the scenario table, from its own folder, unless a caller has loaded it already (QDW loads both).
+New-VLiteS8GoRecord takes Reviewed, Modes and, for a record that names Run, Landed. It returns a version 2 record's
+bytes.
 Reviewed must be 40 lowercase hexadecimal characters.
 Modes must be a nonempty, unique subset of Image, Rehearsal and Run. The constructor sorts them ordinally.
 One list holds the three (`$script:VLiteS8GoModes`), and `Test-VLiteS8GoMode` compares a name with it ordinally, for
 the constructor and the gate alike.
-The constructor throws on invalid input and does not modify the supplied modes array.
+Landed is given exactly when Modes names Run; otherwise the constructor refuses. An empty list is an attestation:
+nothing has landed. The coordinator's call for go-2, `New-VLiteS8GoRecord <sha> @('Image','Rehearsal')`, passes no
+Landed and is unchanged.
+The constructor throws on invalid input and does not modify the supplied modes or landed arrays.
 
 For a parent whose hash is forty lowercase a characters, the two-mode record is:
 
-{"modes":["Image","Rehearsal"],"reviewed":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":"vlite.s8-go/1"}
+{"modes":["Image","Rehearsal"],"reviewed":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":"vlite.s8-go/2"}
+
+A record for Run with nothing landed, and one for every mode with both prerequisites landed, are:
+
+{"landed":[],"modes":["Run"],"reviewed":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":"vlite.s8-go/2"}
+
+{"landed":["K2b","S5 slice E"],"modes":["Image","Rehearsal","Run"],"reviewed":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":"vlite.s8-go/2"}
 
 The bytes are UTF-8 without a byte-order mark, with exactly one LF after the closing brace.
 Single-mode records contain just that mode. There is no candidate field, timestamp, signature, or review assertion.
-The schema is vlite.s8-go/1 and the path is fixed; field spelling, order, and formatting are part of the contract.
+The schema is vlite.s8-go/2 and the path is fixed; field spelling, order, and formatting are part of the contract.
+
+**Version 1** is the same record without `landed`, with schema vlite.s8-go/1: go-1b's and go-2's records. The gate
+still admits it for Image and Rehearsal, since it rebuilds each record in that record's own version. A version 1
+record that names Run, or holds `landed`, refuses `record`: version 1 cannot attest what has landed. The constructor
+writes only version 2.
+
+**Landed** (the coordinator's ruling Q4; dd009-s8-run-composition.md section 1.3). A version 2 record holds `landed`
+exactly when it names Run. It is a sorted, unique list of names from the scenario table's prerequisites,
+`$script:VLiteS8ScenarioPrerequisites` (s8-scenarios.ps1: `S5 slice E` and `K2b`).
+- That list is the one source. The module keeps no copy, and `Test-VLiteS8GoLanded` compares a name with it
+  ordinally. So a name in another case, a near name, or a listed name with an ignorable character (U+00AD, U+200B,
+  U+200D, U+FEFF) is not a prerequisite.
+- The constructor sorts the names ordinally, and refuses a null list, an unknown name and a duplicate.
+- The gate's canonical-byte check refuses the rest: landed without Run, Run without landed, a landed that is not a
+  list of strings, unsorted or repeated names, `Landed` in another case, and any other spelling or order.
 
 Test-VLiteS8Go takes Repository, Head, Mode, Now, and an optional Git script block.
 Now must already be an actual UTC DateTime; text, local time, and unspecified time are not converted.
-The result is an ordered dictionary with go, reviewed, modes, committedAt, and expiresAt in that order.
-Go is Head. The two time strings are UTC, in yyyy-MM-ddTHH:mm:ssZ form.
+The result is an ordered dictionary with go, reviewed, modes, landed, committedAt, and expiresAt in that order.
+Go is Head. landed is a string array: the record's own, sorted, and empty for a record that does not name Run
+(version 1's included). The two time strings are UTC, in yyyy-MM-ddTHH:mm:ssZ form.
 
 An injected Git runner takes Repository and Arguments and returns ExitCode as an integer and Stdout as raw bytes.
 The default runner uses System.Diagnostics.Process, with -C Repository and -c core.autocrlf=false, and starts git with
@@ -69,7 +99,7 @@ All text comparisons are ordinal and case-sensitive. A failure stops further Git
 4. repository: git's top level from Repository is not Repository (Test-VLiteS8GitTopLevel), or git cannot report it
    as one LF-terminated line.
 5. absent: the record does not exist at Head, or Git cannot establish its existence.
-6. record: the raw bytes are not exactly the constructor's output for the record's own fields.
+6. record: the raw bytes are not exactly the constructor's output for the record's own version and fields.
 7. mode-not-named: the canonical record does not name the requested mode.
 8. parents: Head does not have exactly one parent equal to reviewed.
 9. diff: the diff is not exactly one addition line for deploy/azure-container-apps/ha/s8-go.json.
@@ -79,6 +109,11 @@ All text comparisons are ordinal and case-sensitive. A failure stops further Git
 The record check rejects a byte-order mark, CRLF, whitespace, extra or reordered keys, changed schema,
 uppercase hashes, a mode outside the three (Postflight), wrong-case modes (run), duplicate modes, unsorted modes, and
 invalid JSON or UTF-8.
+Since batch 74 it also rejects version 1 naming Run or holding `landed`, version 2 naming Run without `landed` or
+holding it without Run, a `landed` that is null, a string, an object or holds a number, a name the scenario table does
+not list (`k2b`, `K1b`, `K2b` with U+00AD or U+200B, raw or escaped), unsorted or repeated names, `Landed`, `landed`
+after `modes`, the key twice, and version 3.
+Each such record refuses `record` whichever mode is asked for, since the record check comes before the named mode's.
 The diff check rejects modifications, renames, and changes to any other file.
 The parents check rejects root commits, merge commits, and a record naming a different parent.
 Git's parent and diff output must have the expected single LF-terminated line.
@@ -94,6 +129,11 @@ there before any Azure call: the rehearsal before its validation, Image after it
 [`dd009-s8-rehearsal-mode.md`](dd009-s8-rehearsal-mode.md)). `-Mode Run`'s transport is built for the Run go
 (`New-VLiteS8LiveTransport -GoMode Run`), so its sender asks for that go before its first request. Until batch 74
 composes the campaign's call, Run still refuses at its start check with the live refusal, before any request.
+
+Batch 74: the result now carries `landed`. Image prints the go's result as canonical JSON on its `go=` line, and the
+rehearsal records it in rehearsal.json (`$Record.go`), so both gain `"landed":[]` for a record without Run. Run's
+composition, which the CI child wires, takes `landed` from the Run go's result and passes it to the campaign, where
+it decides which scenario rows can run (dd009-s8-run-composition.md section 1.3).
 
 ## Git environment and checkout binding (L1-F2)
 
@@ -283,14 +323,25 @@ Batch 73 (Run joins), each run with an empty Azure CLI profile that stayed empty
 | PowerShell 7.6.10 | 171 checks passed | G01-G29 killed | G00 survived, 171 checks passed | Failed the suite |
 | Windows PowerShell 5.1 | 171 checks passed | G01-G29 killed | G00 survived, 171 checks passed | Failed the suite |
 
+Batch 74 (go version 2 and landed), each run with an empty Azure CLI profile that stayed empty:
+
+| Shell | Base suite | Mutants | Comment-only control | Always-pass stub |
+| --- | --- | --- | --- | --- |
+| PowerShell 7.6.10 | 338 checks passed | G01-G48 killed | G00 survived, 338 checks passed | Failed the suite |
+| Windows PowerShell 5.1 | 338 checks passed | G01-G48 killed | G00 survived, 338 checks passed | Failed the suite |
+
 Before L1-F2, the base suite was 96 checks and the mutants G01-G16. Red first for batch 73: the new suite against the
 module before Run joined failed on both shells with `assertion: expected a go record for Run: s8_go_refused: record`.
-Run the file normally for the base suite. Add -Mutants for the twenty-nine in-file find-and-replace mutants.
+Red first for batch 74: the new suite against the module before version 2 (`fb77f974`'s s8-go.ps1, through
+`-ModulePath`) failed its `go v2` assertion with the same 65 cases on both shells: the module does not load the
+scenario list, the constructor writes version 1 and has no `-Landed`, and the gate refuses every version 2 record and
+returns no `landed`.
+Run the file normally for the base suite. Add -Mutants for the forty-eight in-file find-and-replace mutants.
 Add -RedFirst to run the always-pass stub first. Both switches can be combined.
 Each changed module is copied to disk and parsed before its suite runs in a fresh process of the same shell.
 A mutant must fail a suite assertion; a broken anchor, syntax error, or setup failure is not counted as a kill.
 G00 changes only a comment and must pass. The red-first stub always approves and fails the first mode refusal.
-Successful base execution prints s8-go: 171 checks passed. Failures exit nonzero.
+Successful base execution prints s8-go: 338 checks passed. Failures exit nonzero.
 
 The suite covers all three modes, each single-mode record, an Image and Run record, every refusal, raw CRLF and
 byte-order-mark records, a mode outside the three, run and RUN, unsorted and duplicate modes, uppercase hashes, root
@@ -303,6 +354,29 @@ change the time boundaries, window, skew, schema, sorting, and uniqueness; strip
 or weaken the git environment's strip and the repository binding (G17-G24); or drop Run, compare a mode in any case,
 admit a fourth mode, drop the constructor's mode check, or sort the caller's array in place (G25-G29).
 
+Batch 74's section, "go v2", records every case before one assertion. It covers:
+- the constructor's version 2 bytes: without Run and without landed (the coordinator's call), and for Run with nothing,
+  either or both prerequisites landed, sorted ordinally, with Image, and with every mode; each listed prerequisite
+  alone; and the caller's landed array left unsorted;
+- its refusals: Run without `-Landed`, `-Landed` without Run, a null list, duplicates, and 18 names that are not
+  prerequisites (case variants, near names, a mode's name, empty, and `K2b` or `S5 slice E` with U+00AD, U+200B,
+  U+200D or U+FEFF);
+- the one source: the go reads the list it is given, and loading the go again keeps a list a caller loaded;
+- the gate: version 1 records (go-1b's, Image only, Rehearsal only) and version 2 records with and without Run, each
+  for every mode it names (the result's keys and its `landed`) and not for the others (`mode-not-named`);
+- 26 records the gate refuses as `record` for all three modes: version 1 naming Run or holding landed, version 2
+  naming Run without landed or holding it without Run, a landed that is null, a string, an object or holds a number,
+  unknown, lower-case or invisible-character names (raw and escaped), unsorted or repeated names, `Landed`, landed
+  after modes, whitespace, the key twice, version 3, and CRLF.
+
+G30-G48 weaken it: the scenario list not loaded (G30) or always reloaded (G44); Run without landed (G31) or landed
+without Run (G32) admitted in version 2; no check that a name is listed (G33); landed unsorted (G34) or repeated
+(G35); version 1 naming Run (G36) or holding landed (G37); only a nonempty landed attests (G38); names compared without
+case (G39) or by culture (G40); the caller's landed sorted in place (G41); version 1 no longer admitted (G42); the
+result's landed always empty (G43); the reader never finding landed (G45) or rebuilding every record as version 2
+(G46); the constructor writing version 1 (G47); and a null landed failing on its own error instead of `record`
+(G48).
+
 ## Residual trust
 
 The harness cannot verify that review occurred or that the reviewer was authorized.
@@ -314,3 +388,6 @@ Repository to git's top level (L1-F2). PATH, which chooses git, and git's global
 operator's.
 A record naming Run unlocks only Run's live go check. Nothing in this module starts a mode, authenticates a
 coordinator, or replaces the other S8 safety gates.
+`landed` is the coordinator's attestation (ruling Q4). The gate checks its form only: names the scenario table lists,
+sorted and unique, in a record that names Run. It cannot verify that what the list names has landed, any more than
+it can verify the review.

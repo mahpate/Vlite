@@ -29,10 +29,18 @@ evidence container's readiness, the seed, binding, control and report steps (N5;
 (C3) the platform check and, with the producer policy approval, the foundation packet
 (s8-foundation.ps1), where it stops. A caller's -StepGate runs before each of its steps (ruling 12).
 
-Schema s8-inputs version 8 follows decision 20, with decision 25's documents and tools, the
+Schema s8-inputs version 9 follows decision 20, with decision 25's documents and tools, the
 harness's own tool build (D3 ruling 1), slice F's retired configuration records, decision 36
-item 6's run actor, the h-wiring rulings' workspace and producer policy, and the foundation
-ruling's phase-1 manifest:
+item 6's run actor, the h-wiring rulings' workspace and producer policy, the foundation
+ruling's phase-1 manifest and batch 74's CI evidence:
+- (batch 74, the coordinator's ruling Q1, version 9) ciEvidence is optional: exactly {repository,
+  runId, attempt, capture}, each name matched ordinally. repository is GitHub's owner/name
+  (two segments of A-Za-z0-9_.-, neither . nor ..), runId and attempt are JSON integers from 1
+  to 2^53-1, and capture is exactly {path, sha256}: the go SHA's CI run's capture document in
+  the run folder, bound by the SHA-256 of its exact bytes (its content is the replay's to judge,
+  dd009-s8-run-composition.md). Every plan derivation checks it again, and planSha256 binds it.
+  -Mode Run refuses without it ("s8_run_refused: ciEvidence is required for Run"). The top
+  level's names are matched ordinally too.
 - (foundation ruling (ii), version 8) image.phase1Inputs is phase 1's own s8-image-inputs
   manifest, a record ({path, sha256}). Its canonical bytes must hash to the receipt's
   phase1PlanSha256, phase 1's plan hash (New-VLiteS8ImagePlan); the checkpoint retains exactly
@@ -261,6 +269,8 @@ $script:VLiteS8InputFields = @('schema', 'version', 'createdAt', 'runId', 'runAc
     'protocolVersion', 'flags', 'slices', 'configurations', 'identity', 'infrastructure', 'bodies', 'documents', 'tools',
     'limits', 'retention', 'approvals', 'logWorkspaceCustomerId')
 $script:VLiteS8NoPolicyStart = 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead'
+# Batch 74 (s8-inputs version 9; the coordinator's ruling Q1): Run replays the go SHA's CI run from its capture.
+$script:VLiteS8NoCiEvidence = 's8_run_refused: ciEvidence is required for Run'
 $script:VLiteS8RequiredArtifacts = @{
     S1 = @('property', 'interleavings')
     S2 = @('preparedImage', 'privateRoot', 'bootstrapReceipt', 'cli', 'witnessLog')
@@ -435,6 +445,46 @@ function Read-VLiteS8RecordBytes([string]$Root, $Record, [string]$Label) {
     $bytes = [IO.File]::ReadAllBytes((Resolve-VLiteS8EvidencePath $Root $Record.path))
     if ((Get-VLiteS8Sha256 $bytes) -cne $Record.sha256) { throw "$Label hash mismatch" }
     return ,$bytes
+}
+
+function Test-VLiteS8InputKey($Inputs, [string]$Name) {
+    # An s8-inputs member by its exact name (batch 74): neither case nor an ignorable character (U+00AD, U+200B, ...)
+    # makes another name this one. QDW is in s8-ordinal's pending list, so the new code compares ordinally itself.
+    if ($Inputs -isnot [Collections.IDictionary]) { return $false }
+    foreach ($key in @($Inputs.Keys)) {
+        if ([string]::Equals([string]$key, $Name, [StringComparison]::Ordinal)) { return $true }
+    }
+    return $false
+}
+
+function Assert-VLiteS8InputMembers($Object, [string[]]$Members, [string]$Label) {
+    # Exactly these members, each by its exact name (batch 74).
+    if ($Object -isnot [Collections.IDictionary]) { throw "missing object: $Label" }
+    foreach ($member in $Members) {
+        if (-not (Test-VLiteS8InputKey $Object $member)) { throw "missing required input: $Label.$member" }
+    }
+    foreach ($key in @($Object.Keys)) {
+        if ([Array]::IndexOf($Members, [string]$key) -lt 0) { throw "unknown input field: $Label.$key" }
+    }
+}
+
+function Assert-VLiteS8CiEvidence($Value, [string]$InputRoot) {
+    # Batch 74 (s8-inputs version 9; the coordinator's ruling Q1): the go SHA's CI run, which Run replays from its capture
+    # (dd009-s8-run-composition.md sections 2.3 and 3). The repository and the run's numbers are what
+    # Get-VLiteS8GitHubRoot admits (s8-github-capture.ps1); the capture is a record in the run folder, checked by its exact
+    # bytes' SHA-256 alone, since its content is the replay's to judge.
+    Assert-VLiteS8InputMembers $Value @('repository', 'runId', 'attempt', 'capture') 'ciEvidence'
+    $repository = $Value['repository']
+    if ($repository -isnot [string] -or -not ($repository -cmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') -or
+        $repository -cmatch '(?:\A|/)\.{1,2}(?:/|\z)') {
+        throw 'ciEvidence.repository must be owner/name: two segments of A-Za-z0-9_.- characters, neither . nor ..'
+    }
+    # JSON integers only: a string, a fraction or a boolean is refused, never converted.
+    foreach ($member in 'runId', 'attempt') {
+        if (-not (Test-VLiteS8Int $Value[$member] 1 9007199254740991)) { throw "ciEvidence.$member must be a JSON integer from 1 to 2^53-1" }
+    }
+    Assert-VLiteS8InputMembers $Value['capture'] @('path', 'sha256') 'ciEvidence.capture'
+    $null = Read-VLiteS8RecordBytes $InputRoot $Value['capture'] 'ciEvidence.capture'
 }
 
 function Read-VLiteS8RecordText([string]$Root, $Record, [string]$Label) {
@@ -1168,9 +1218,16 @@ function Test-VLiteS8Inputs {
     try {
         $fields = @($script:VLiteS8InputFields)
         if ($Inputs -is [Collections.IDictionary] -and @($Inputs.Keys) -ccontains 'producerPolicyApproval') { $fields += 'producerPolicyApproval' }
+        # Batch 74 (version 9): the optional ciEvidence joins them, by its exact name.
+        if (Test-VLiteS8InputKey $Inputs 'ciEvidence') { $fields += 'ciEvidence' }
         Check-Exact $Inputs $fields 's8-inputs'
-        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 8) {
-            throw 'unknown s8-inputs schema/version (version 8 required)'
+        # Batch 74: and every top-level name is one of them exactly (Array.IndexOf is ordinal), so a field's twin with an
+        # ignorable character, which -cnotin takes for the field, is an unknown field.
+        foreach ($key in @($Inputs.Keys)) {
+            if ([Array]::IndexOf([string[]]$fields, [string]$key) -lt 0) { throw "unknown input field: s8-inputs.$key" }
+        }
+        if ($Inputs.schema -cne 's8-inputs' -or ($Inputs.version -isnot [int] -and $Inputs.version -isnot [long]) -or $Inputs.version -ne 9) {
+            throw 'unknown s8-inputs schema/version (version 9 required)'
         }
         Check-Placeholders $Inputs 's8-inputs'
         $created = ConvertTo-VLiteS8InputTime $Inputs.createdAt
@@ -1202,6 +1259,8 @@ function Test-VLiteS8Inputs {
             # before anything else runs; the refusal names what differs, the producer's scripts first.
             Assert-VLiteS8ProducerPolicy (Read-VLiteS8ProducerPolicy $Inputs.producerPolicyApproval)
         }
+        # Batch 74 (version 9): the go SHA's CI run and its capture, when present; Run requires it (Invoke-VLiteS8Qualification).
+        if (Test-VLiteS8InputKey $Inputs 'ciEvidence') { Assert-VLiteS8CiEvidence $Inputs['ciEvidence'] $InputRoot }
         # Decisions 20(b) and (d): the phase-1 receipt digest of the production build. Foundation ruling (ii): phase 1's
         # own manifest, bound by the receipt's phase1PlanSha256.
         Check-Exact $Inputs.image @('reference', 'platform', 'receipt', 'phase1Inputs') 'image'
@@ -1440,6 +1499,10 @@ function New-VLiteS8Plan($Inputs, [string]$InputRoot) {
     # Decision 25: the projected documents and the pinned keygen tool (re-hashed at use).
     $documents = Read-VLiteS8Documents $InputRoot $Inputs
     $null = Read-VLiteS8RecordBytes $InputRoot $Inputs.tools.vliteServer 'tools.vliteServer'
+    # Batch 74 (s8-inputs version 9): ciEvidence, when present, checked again with its capture's bytes, so every plan
+    # derivation (Plan, the rehearsal's, Postflight's and Cleanup's) refuses a capture that changed. planSha256 hashes
+    # the canonical inputs, so it binds ciEvidence and the capture's hash.
+    if (Test-VLiteS8InputKey $Inputs 'ciEvidence') { Assert-VLiteS8CiEvidence $Inputs['ciEvidence'] $InputRoot }
     $tools = @{ vliteServer = @{ path = (Resolve-VLiteS8EvidencePath $InputRoot $Inputs.tools.vliteServer.path)
         sha256 = $Inputs.tools.vliteServer.sha256 } }
     $planHash = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes((ConvertTo-VLiteS8Canonical $Inputs)))
@@ -3458,6 +3521,9 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     if ($Mode -ceq 'Run' -and ($Inputs -isnot [Collections.IDictionary] -or @($Inputs.Keys) -cnotcontains 'producerPolicyApproval')) {
         $reasons += $script:VLiteS8NoPolicyStart
     }
+    # Batch 74 (s8-inputs version 9; the coordinator's ruling Q1): Run replays the go SHA's CI run from its capture, so it
+    # names a manifest without ciEvidence (by its exact name), as it names a missing approval.
+    if ($Mode -ceq 'Run' -and -not (Test-VLiteS8InputKey $Inputs 'ciEvidence')) { $reasons += $script:VLiteS8NoCiEvidence }
     # W1b (coordinator ruling, 2026-12-05): Run starts only with a capacity record that the acceptor policy at the
     # candidate lists (s8-capacity.ps1, git only). Image and Rehearsal are exempt; invalid inputs have their own reasons.
     if ($Mode -ceq 'Run' -and @($validation.Reasons).Count -eq 0) {

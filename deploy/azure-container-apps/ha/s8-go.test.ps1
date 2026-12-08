@@ -36,7 +36,7 @@ $mutations = [ordered]@{
     G10 = @('if ([long]$Now.Ticks -ge [long]$expiresAt.Ticks)', 'if ([long]$Now.Ticks -gt [long]$expiresAt.Ticks)')
     G11 = @('$script:VLiteS8GoHours = 72', '$script:VLiteS8GoHours = 73')
     G12 = @('$script:VLiteS8GoSkewSeconds = 300', '$script:VLiteS8GoSkewSeconds = 301')
-    G13 = @("`$script:VLiteS8GoSchema = 'vlite.s8-go/1'", "`$script:VLiteS8GoSchema = 'vlite.s8-go/2'")
+    G13 = @("`$script:VLiteS8GoSchema = 'vlite.s8-go/2'", "`$script:VLiteS8GoSchema = 'vlite.s8-go/3'")
     G14 = @('[Array]::Sort($sorted, [StringComparer]::Ordinal)', '')
     G15 = @('($i -gt 0 -and [string]::Equals($sorted[$i], $sorted[$i - 1], [StringComparison]::Ordinal))', '$false')
     G16 = @('$process.StandardOutput.BaseStream.CopyTo($bytes)',
@@ -56,6 +56,29 @@ $mutations = [ordered]@{
     G27 = @("@('Image', 'Rehearsal', 'Run')", "@('Image', 'Rehearsal', 'Run', 'Postflight')")
     G28 = @('if (-not (Test-VLiteS8GoMode $sorted[$i]) -or', 'if ($false -or')
     G29 = @('$sorted = [string[]]$Modes.Clone()', '$sorted = $Modes')
+    # Batch 74: go version 2 and landed (the coordinator's ruling Q4).
+    G30 = @("if (`$null -eq `$script:VLiteS8ScenarioPrerequisites) { . (Join-Path `$PSScriptRoot 's8-scenarios.ps1') }", '')
+    G31 = @("if (`$run -and -not `$Attests) { Stop-VLiteS8Go 'record' }", '')
+    G32 = @("if (`$Attests -and -not `$run) { Stop-VLiteS8Go 'record' }", '')
+    G33 = @("if (-not (Test-VLiteS8GoLanded `$attested[`$j])) { Stop-VLiteS8Go 'record' }", '')
+    G34 = @('[Array]::Sort($attested, [StringComparer]::Ordinal)', '')
+    G35 = @("if (`$j -gt 0 -and [string]::Equals(`$attested[`$j], `$attested[`$j - 1], [StringComparison]::Ordinal)) { Stop-VLiteS8Go 'record' }", '')
+    G36 = @("if (`$run -or `$Attests) { Stop-VLiteS8Go 'record' }", "if (`$Attests) { Stop-VLiteS8Go 'record' }")
+    G37 = @("if (`$run -or `$Attests) { Stop-VLiteS8Go 'record' }", "if (`$run) { Stop-VLiteS8Go 'record' }")
+    G38 = @("-Attests (`$PSBoundParameters.ContainsKey('Landed'))", '-Attests ($null -ne $Landed -and $Landed.Count -gt 0)')
+    G39 = @('[string]::Equals([string]$prerequisite, $Name, [StringComparison]::Ordinal)',
+        '[string]::Equals([string]$prerequisite, $Name, [StringComparison]::OrdinalIgnoreCase)')
+    G40 = @('[string]::Equals([string]$prerequisite, $Name, [StringComparison]::Ordinal)', '([string]$prerequisite -ceq $Name)')
+    G41 = @('$attested = [string[]]$Landed.Clone()', '$attested = $Landed')
+    G42 = @("`$script:VLiteS8GoSchemaOne = 'vlite.s8-go/1'", "`$script:VLiteS8GoSchemaOne = 'vlite.s8-go/0'")
+    G43 = @('if ($attests) { $attestation = [string[]]$landed }', '')
+    G44 = @("if (`$null -eq `$script:VLiteS8ScenarioPrerequisites) { . (Join-Path `$PSScriptRoot 's8-scenarios.ps1') }",
+        ". (Join-Path `$PSScriptRoot 's8-scenarios.ps1')")
+    G45 = @("if ([string]::Equals(`$member.Name, 'landed', [StringComparison]::Ordinal)) {", 'if ($false) {')
+    G46 = @('-Schema $record.schema', '-Schema $script:VLiteS8GoSchema')
+    G47 = @('ConvertTo-VLiteS8GoRecord -Schema $script:VLiteS8GoSchema -Reviewed $Reviewed',
+        'ConvertTo-VLiteS8GoRecord -Schema $script:VLiteS8GoSchemaOne -Reviewed $Reviewed')
+    G48 = @("if (`$null -eq `$Landed) { Stop-VLiteS8Go 'record' }", '')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -65,6 +88,8 @@ try {
     if ($Mutants -or $RedFirst) {
         $source = [IO.File]::ReadAllText($ModulePath).Replace("`r`n", "`n")
         $shell = (Get-Process -Id $PID).Path
+        # Batch 74: the module loads s8-scenarios.ps1 from its own folder, so each copy finds it beside it.
+        [IO.File]::Copy((Join-Path ([IO.Path]::GetDirectoryName($ModulePath)) 's8-scenarios.ps1'), (Join-Path $root 's8-scenarios.ps1'))
         $names = @()
         if ($RedFirst) { $names += 'red-first' }
         if ($Mutants) { $names += @($mutations.Keys) }
@@ -74,7 +99,7 @@ try {
 
 function Test-VLiteS8Go {
     param([string]$Repository, [string]$Head, [string]$Mode, $Now, [scriptblock]$Git)
-    return [ordered]@{ go = $Head; reviewed = $Head; modes = @($Mode); committedAt = ''; expiresAt = '' }
+    return [ordered]@{ go = $Head; reviewed = $Head; modes = @($Mode); landed = [string[]]@(); committedAt = ''; expiresAt = '' }
 }
 '@
             } else {
@@ -183,8 +208,10 @@ function Test-VLiteS8Go {
         try { return (Gate-Go -Sha $Sha -Mode $Mode -Now $Now -Git $Git) }
         catch { throw "assertion: expected gate success: $($_.Exception.Message)" }
     }
-    function Record-Go([string]$Reviewed, [string[]]$Modes) {
-        try { return ,(New-VLiteS8GoRecord $Reviewed $Modes) }
+    function Record-Go([string]$Reviewed, [string[]]$Modes, [string[]]$Landed) {
+        $attestation = @{}
+        if ($PSBoundParameters.ContainsKey('Landed')) { $attestation['Landed'] = $Landed }
+        try { return ,(New-VLiteS8GoRecord $Reviewed $Modes @attestation) }
         catch { throw "assertion: expected a go record for $($Modes -join ','): $($_.Exception.Message)" }
     }
 
@@ -341,43 +368,187 @@ function Test-VLiteS8Go {
     }
     Assert-Go ($l1.Count -eq 0) "L1-F2: $($l1 -join '; ')"
 
+    # Batch 74 (the coordinator's ruling Q4): go version 2 and landed. A record naming Run attests what has landed: a
+    # sorted, unique subset of the scenario table's prerequisites, $script:VLiteS8ScenarioPrerequisites, which
+    # s8-scenarios.ps1 holds and the module loads (this suite never loads it). Only a record naming Run holds landed,
+    # and an empty list is an attestation. Version 1, go-1b's and go-2's records, stays admitted for Image and
+    # Rehearsal; one naming Run refuses, since it can't attest landed. Every case is recorded before the one assertion,
+    # so a run against the pre-change module lists each it fails.
+    $v2 = [Collections.Generic.List[string]]::new()
+    function Expect-V2([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $v2.Add($Label) } }
+    function Test-V2Same($Actual, $Expected) { [string]::Equals([string]$Actual, [string]$Expected, [StringComparison]::Ordinal) }
+    function Get-V2Message([scriptblock]$Action) { try { $null = & $Action; return '' } catch { return $_.Exception.Message } }
+    function Get-V2Text([scriptblock]$Action) {
+        try { $made = & $Action } catch { return "refused: $($_.Exception.Message)" }
+        if ($made -isnot [byte[]]) { return 'not bytes' }
+        return $utf8.GetString($made)
+    }
+    function Get-V2Gate([string]$Sha, [string]$Mode) {
+        try { return @{ Result = (Gate-Go -Sha $Sha -Mode $Mode); Message = '' } }
+        catch { return @{ Result = $null; Message = $_.Exception.Message } }
+    }
+    function Format-V2Name([string]$Text) {
+        -join @(foreach ($c in $Text.ToCharArray()) { if ([int]$c -lt 0x20 -or [int]$c -gt 0x7E) { 'U+{0:X4}' -f [int]$c } else { [string]$c } })
+    }
+    Expect-V2 ((Test-Path -LiteralPath 'Function:\Get-VLiteS8Scenarios') -and $null -ne $script:VLiteS8ScenarioPrerequisites -and
+        @($script:VLiteS8ScenarioPrerequisites).Count -gt 0) 'the go loads s8-scenarios.ps1, the one list of prerequisites'
+    $v1Tail = '"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/1"}' + "`n"
+    $v2Tail = '"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/2"}' + "`n"
+    # The constructor writes version 2. The coordinator's call is unchanged: Image and Rehearsal, without landed.
+    Expect-V2 (Test-V2Same (Get-V2Text { New-VLiteS8GoRecord $reviewed @('Image', 'Rehearsal') }) ('{"modes":["Image","Rehearsal"],' + $v2Tail)) `
+        'the constructor writes version 2, and a record without Run holds no landed'
+    foreach ($case in @(
+        @(@('Run'), @(), '{"landed":[],"modes":["Run"],', 'Run with nothing landed'),
+        @(@('Run'), @('K2b'), '{"landed":["K2b"],"modes":["Run"],', 'Run with K2b landed'),
+        @(@('Run'), @('S5 slice E'), '{"landed":["S5 slice E"],"modes":["Run"],', 'Run with S5 slice E landed'),
+        @(@('Run'), @('S5 slice E', 'K2b'), '{"landed":["K2b","S5 slice E"],"modes":["Run"],', 'landed sorted ordinally'),
+        @(@('Run', 'Image'), @('K2b', 'S5 slice E'), '{"landed":["K2b","S5 slice E"],"modes":["Image","Run"],', 'Image and Run'),
+        @(@('Run', 'Rehearsal', 'Image'), @(), '{"landed":[],"modes":["Image","Rehearsal","Run"],', 'every mode')
+    )) {
+        $modes = $case[0]
+        $landed = $case[1]
+        Expect-V2 (Test-V2Same (Get-V2Text { New-VLiteS8GoRecord $reviewed $modes -Landed $landed }) ($case[2] + $v2Tail)) "the constructor's bytes: $($case[3])"
+    }
+    # Each name the scenario table lists is a prerequisite on its own.
+    foreach ($name in $script:VLiteS8ScenarioPrerequisites) {
+        Expect-V2 (Test-V2Same (Get-V2Text { New-VLiteS8GoRecord $reviewed @('Run') -Landed @($name) }) ('{"landed":["' + $name + '"],"modes":["Run"],' + $v2Tail)) `
+            "the listed prerequisite '$name' is admitted"
+    }
+    [string[]]$callerLanded = @('S5 slice E', 'K2b')
+    $null = Get-V2Text { New-VLiteS8GoRecord $reviewed @('Run') -Landed $callerLanded }
+    Expect-V2 (Test-V2Same ($callerLanded -join '|') 'S5 slice E|K2b') 'the constructor does not sort the supplied landed array'
+    foreach ($case in @(
+        @('Run without -Landed', { New-VLiteS8GoRecord $reviewed @('Run') }),
+        @('Image and Run without -Landed', { New-VLiteS8GoRecord $reviewed @('Image', 'Run') }),
+        @('landed for Image', { New-VLiteS8GoRecord $reviewed @('Image') -Landed @() }),
+        @('landed for Image and Rehearsal', { New-VLiteS8GoRecord $reviewed @('Image', 'Rehearsal') -Landed @('K2b') }),
+        @('a null landed', { New-VLiteS8GoRecord $reviewed @('Run') -Landed $null }),
+        @('a duplicate', { New-VLiteS8GoRecord $reviewed @('Run') -Landed @('K2b', 'K2b') }),
+        @('a duplicate among others', { New-VLiteS8GoRecord $reviewed @('Run') -Landed @('K2b', 'S5 slice E', 'K2b') })
+    )) {
+        Expect-V2 (Test-V2Same (Get-V2Message $case[1]) 's8_go_refused: record') "the constructor refuses $($case[0])"
+    }
+    # Ordinal: a case variant, a near name, or a listed name with an invisible character is not a prerequisite.
+    foreach ($name in @('k2b', 'K2B', 'K2', 'K1b', ' K2b', 'K2b ', 'S5 slice e', 'S5 Slice E', 'S5  slice E', 'S5', '', 'Run', 'Image',
+        ('K2b' + [char]0x00AD), ('K2b' + [char]0x200B), ('K2b' + [char]0x200D), ([string][char]0x00AD + 'K2b'), ('S5 slice E' + [char]0xFEFF))) {
+        Expect-V2 (Test-V2Same (Get-V2Message { New-VLiteS8GoRecord $reviewed @('Run') -Landed @($name) }) 's8_go_refused: record') `
+            "the constructor refuses landed '$(Format-V2Name $name)'"
+    }
+    # One source: the go reads the scenario table's list when it checks a name, not a copy of its own, and loading the go
+    # again keeps a list a caller has already loaded.
+    $savedPrerequisites = $script:VLiteS8ScenarioPrerequisites
+    try {
+        $script:VLiteS8ScenarioPrerequisites = @('K2b', 'X9 swapped')
+        Expect-V2 (Test-V2Same (Get-V2Text { New-VLiteS8GoRecord $reviewed @('Run') -Landed @('X9 swapped') }) ('{"landed":["X9 swapped"],"modes":["Run"],' + $v2Tail)) `
+            'the go reads the scenario list it is given'
+        Expect-V2 (Test-V2Same (Get-V2Message { New-VLiteS8GoRecord $reviewed @('Run') -Landed @('S5 slice E') }) 's8_go_refused: record') `
+            'a name the scenario list no longer holds is not a prerequisite'
+        $script:VLiteS8ScenarioPrerequisites = @('sentinel')
+        . $ModulePath
+        Expect-V2 (Test-V2Same (@($script:VLiteS8ScenarioPrerequisites) -join '|') 'sentinel') 'loading the go again keeps a scenario list already loaded'
+    } finally { $script:VLiteS8ScenarioPrerequisites = $savedPrerequisites }
+    # The gate admits each record for the modes it names, and returns landed: the record's, or empty without Run.
+    foreach ($case in @(
+        @(('{"modes":["Image","Rehearsal"],' + $v1Tail), @('Image', 'Rehearsal'), @('Run'), '', 'go-1b''s version 1 record'),
+        @(('{"modes":["Image"],' + $v1Tail), @('Image'), @('Rehearsal', 'Run'), '', 'a version 1 Image record'),
+        @(('{"modes":["Rehearsal"],' + $v1Tail), @('Rehearsal'), @('Image', 'Run'), '', 'a version 1 Rehearsal record'),
+        @(('{"modes":["Image","Rehearsal"],' + $v2Tail), @('Image', 'Rehearsal'), @('Run'), '', 'a version 2 record without Run'),
+        @(('{"landed":[],"modes":["Run"],' + $v2Tail), @('Run'), @('Image', 'Rehearsal'), '', 'Run with nothing landed'),
+        @(('{"landed":["K2b"],"modes":["Image","Run"],' + $v2Tail), @('Image', 'Run'), @('Rehearsal'), 'K2b', 'Image and Run with K2b landed'),
+        @(('{"landed":["K2b","S5 slice E"],"modes":["Image","Rehearsal","Run"],' + $v2Tail), @('Image', 'Rehearsal', 'Run'), @(),
+            'K2b|S5 slice E', 'every mode, with both landed')
+    )) {
+        $sha = Commit-Go $utf8.GetBytes($case[0])
+        foreach ($mode in @($case[1])) {
+            $gate = Get-V2Gate $sha $mode
+            $result = $gate.Result
+            Expect-V2 ($result -is [Collections.Specialized.OrderedDictionary]) "$($case[4]) passes $mode ($($gate.Message))"
+            if ($result -isnot [Collections.Specialized.OrderedDictionary]) { continue }
+            Expect-V2 (Test-V2Same (@($result.Keys) -join ',') 'go,reviewed,modes,landed,committedAt,expiresAt') "$($case[4]): the result's keys ($mode)"
+            Expect-V2 ($result['landed'] -is [string[]] -and (Test-V2Same (@($result['landed']) -join '|') $case[3])) "$($case[4]): the result's landed ($mode)"
+        }
+        foreach ($mode in @($case[2])) {
+            Expect-V2 (Test-V2Same (Get-V2Gate $sha $mode).Message 's8_go_refused: mode-not-named') "$($case[4]) does not name $mode"
+        }
+    }
+    # Each refuses as its record, whichever mode is asked for: version 1 naming Run or holding landed, version 2 with
+    # landed not exactly when it names Run, and every landed that is not a sorted, unique list of listed names.
+    $refusedRecords = [ordered]@{
+        'version 1 naming Run' = '{"modes":["Run"],' + $v1Tail
+        'version 1 naming Image and Run' = '{"modes":["Image","Run"],' + $v1Tail
+        'version 1 naming every mode' = '{"modes":["Image","Rehearsal","Run"],' + $v1Tail
+        'version 1 with landed' = '{"landed":[],"modes":["Image"],' + $v1Tail
+        'version 1 with landed, naming Run' = '{"landed":[],"modes":["Run"],' + $v1Tail
+        'version 2 naming Run without landed' = '{"modes":["Run"],' + $v2Tail
+        'version 2 naming Image and Run without landed' = '{"modes":["Image","Run"],' + $v2Tail
+        'landed without Run' = '{"landed":[],"modes":["Image","Rehearsal"],' + $v2Tail
+        'K2b landed without Run' = '{"landed":["K2b"],"modes":["Image"],' + $v2Tail
+        'landed null' = '{"landed":null,"modes":["Run"],' + $v2Tail
+        'landed a string' = '{"landed":"K2b","modes":["Run"],' + $v2Tail
+        'landed an object' = '{"landed":{},"modes":["Run"],' + $v2Tail
+        'landed a number' = '{"landed":[1],"modes":["Run"],' + $v2Tail
+        'landed in lower case' = '{"landed":["k2b"],"modes":["Run"],' + $v2Tail
+        'landed unknown' = '{"landed":["K1b"],"modes":["Run"],' + $v2Tail
+        'landed with an escaped U+00AD' = '{"landed":["K2b\u00ad"],"modes":["Run"],' + $v2Tail
+        'landed with U+00AD' = '{"landed":["K2b' + [char]0x00AD + '"],"modes":["Run"],' + $v2Tail
+        'landed with U+200B' = '{"landed":["K2b' + [char]0x200B + '"],"modes":["Run"],' + $v2Tail
+        'landed unsorted' = '{"landed":["S5 slice E","K2b"],"modes":["Run"],' + $v2Tail
+        'landed twice over' = '{"landed":["K2b","K2b"],"modes":["Run"],' + $v2Tail
+        'Landed in another case' = '{"Landed":[],"modes":["Run"],' + $v2Tail
+        'landed after modes' = '{"modes":["Run"],"landed":[],' + $v2Tail
+        'landed with whitespace' = '{"landed": [],"modes":["Run"],' + $v2Tail
+        'the landed key twice' = '{"landed":[],"landed":[],"modes":["Run"],' + $v2Tail
+        'version 3' = '{"modes":["Image","Rehearsal"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/3"}' + "`n"
+        'version 2 in CRLF' = ('{"landed":[],"modes":["Run"],' + $v2Tail).Replace("`n", "`r`n")
+    }
+    foreach ($name in $refusedRecords.Keys) {
+        $sha = Commit-Go $utf8.GetBytes($refusedRecords[$name])
+        foreach ($mode in @('Image', 'Rehearsal', 'Run')) {
+            Expect-V2 (Test-V2Same (Get-V2Gate $sha $mode).Message 's8_go_refused: record') "the gate refuses $name ($mode)"
+        }
+    }
+    Assert-Go ($v2.Count -eq 0) "go v2: $($v2 -join '; ')"
+
     $newBytes = New-VLiteS8GoRecord $reviewed @('Rehearsal', 'Image')
     Assert-Go ($newBytes -is [byte[]]) 'constructor returns a byte array'
-    Same-Go $utf8.GetString($newBytes) $goodText 'constructor sorts ordinally and emits exact LF bytes'
+    # The constructor writes version 2; $goodText, committed at $head, is go-1b's version 1 record of the same modes.
+    Same-Go $utf8.GetString($newBytes) $goodText.Replace('vlite.s8-go/1', 'vlite.s8-go/2') 'constructor sorts ordinally and emits exact LF bytes'
     foreach ($mode in @('Image', 'Rehearsal')) {
         Same-Go $utf8.GetString((New-VLiteS8GoRecord $reviewed @($mode))) `
-            ('{"modes":["' + $mode + '"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/1"}' + "`n") 'single-mode bytes'
+            ('{"modes":["' + $mode + '"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/2"}' + "`n") 'single-mode bytes'
         $result = Accept-Go -Mode $mode
         Assert-Go ($result -is [Collections.Specialized.OrderedDictionary]) 'result is ordered'
-        Same-Go ($result.Keys -join ',') 'go,reviewed,modes,committedAt,expiresAt' 'exact result keys and order'
+        Same-Go ($result.Keys -join ',') 'go,reviewed,modes,landed,committedAt,expiresAt' 'exact result keys and order'
         Same-Go $result.go $head 'go is the candidate'
         Same-Go $result.reviewed $reviewed 'reviewed is the sole parent'
         Same-Go ($result.modes -join ',') 'Image,Rehearsal' 'result names both modes'
+        Assert-Go ($result.landed -is [string[]] -and $result.landed.Length -eq 0) 'a version 1 record attests nothing landed'
         Same-Go $result.committedAt '2026-12-01T00:00:00Z' 'committer UTC time'
         Same-Go $result.expiresAt '2026-12-04T00:00:00Z' '72-hour expiry'
     }
     # Run joins the go (coordinator ruling, batch 73): a record names it like the others, sorted with them, and the gate
-    # passes Run only for a record that names it. go-2 is one record naming Image and Run.
-    Same-Go $utf8.GetString((Record-Go $reviewed @('Run'))) `
-        ('{"modes":["Run"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/1"}' + "`n") 'single Run bytes'
-    Same-Go $utf8.GetString((Record-Go $reviewed @('Run', 'Rehearsal', 'Image'))) `
-        ('{"modes":["Image","Rehearsal","Run"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/1"}' + "`n") 'three modes sort ordinally'
-    [string[]]$goTwoModes = @('Run', 'Image')
-    $goTwo = Commit-Go (Record-Go $reviewed $goTwoModes)
-    Same-Go ($goTwoModes -join ',') 'Run,Image' 'the constructor does not sort the supplied modes array'
+    # passes Run only for a record that names it. Since batch 74 such a record also attests landed (version 2).
+    Same-Go $utf8.GetString((Record-Go $reviewed @('Run') -Landed @())) `
+        ('{"landed":[],"modes":["Run"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/2"}' + "`n") 'single Run bytes'
+    Same-Go $utf8.GetString((Record-Go $reviewed @('Run', 'Rehearsal', 'Image') -Landed @())) `
+        ('{"landed":[],"modes":["Image","Rehearsal","Run"],"reviewed":"' + $reviewed + '","schema":"vlite.s8-go/2"}' + "`n") 'three modes sort ordinally'
+    [string[]]$imageRunModes = @('Run', 'Image')
+    $imageRun = Commit-Go (Record-Go $reviewed $imageRunModes -Landed @('K2b'))
+    Same-Go ($imageRunModes -join ',') 'Run,Image' 'the constructor does not sort the supplied modes array'
     foreach ($mode in @('Image', 'Run')) {
-        $result = Accept-Go -Sha $goTwo -Mode $mode
-        Same-Go $result.go $goTwo "go-2's record passes $mode"
-        Same-Go ($result.modes -join ',') 'Image,Run' "go-2's record names Image and Run, sorted ($mode)"
+        $result = Accept-Go -Sha $imageRun -Mode $mode
+        Same-Go $result.go $imageRun "the Image and Run record passes $mode"
+        Same-Go ($result.modes -join ',') 'Image,Run' "the Image and Run record names both, sorted ($mode)"
+        Same-Go ($result.landed -join ',') 'K2b' "the Image and Run record returns its landed ($mode)"
     }
-    Refuses-Go { Gate-Go -Sha $goTwo -Mode Rehearsal } 'mode-not-named' 'go-2 does not name Rehearsal'
-    $runOnly = Commit-Go (Record-Go $reviewed @('Run'))
+    Refuses-Go { Gate-Go -Sha $imageRun -Mode Rehearsal } 'mode-not-named' 'the Image and Run record does not name Rehearsal'
+    $runOnly = Commit-Go (Record-Go $reviewed @('Run') -Landed @())
     Same-Go (Accept-Go -Sha $runOnly -Mode Run).go $runOnly 'single Run mode passes'
     foreach ($mode in @('Image', 'Rehearsal')) {
         Refuses-Go { Gate-Go -Sha $runOnly -Mode $mode } 'mode-not-named' "a Run-only record does not name $mode"
     }
     Refuses-Go { Gate-Go -Mode Run } 'mode-not-named' 'the Image and Rehearsal record does not name Run'
-    $allModes = Commit-Go (Record-Go $reviewed @('Image', 'Rehearsal', 'Run'))
+    $allModes = Commit-Go (Record-Go $reviewed @('Image', 'Rehearsal', 'Run') -Landed @('K2b', 'S5 slice E'))
     foreach ($mode in @('Image', 'Rehearsal', 'Run')) {
         Same-Go (Accept-Go -Sha $allModes -Mode $mode).go $allModes "the three-mode record passes $mode"
     }
@@ -401,7 +572,7 @@ function Test-VLiteS8Go {
         uppercaseSha = $goodText.Replace($reviewed, $reviewed.ToUpperInvariant())
         keyCase = $goodText.Replace('"reviewed"', '"Reviewed"')
         modeCase = $goodText.Replace('"Image"', '"image"')
-        schema = $goodText.Replace('vlite.s8-go/1', 'vlite.s8-go/2')
+        schema = $goodText.Replace('vlite.s8-go/1', 'vlite.s8-go/0')
         keyOrder = '{"reviewed":"' + $reviewed + '","modes":["Image","Rehearsal"],"schema":"vlite.s8-go/1"}' + "`n"
         extraKey = $goodText.Replace('"}', '","extra":true}')
         duplicateKey = $goodText.Replace('{"modes":', '{"schema":"vlite.s8-go/1","modes":')

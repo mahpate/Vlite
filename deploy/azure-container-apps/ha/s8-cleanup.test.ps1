@@ -258,7 +258,7 @@ function New-ReceiptBytes($World, $Intent, [string]$BaselineSha256) {
 function New-StandIn($World, $CleanupSeconds = 5400) {
     # New-VLiteS8Plan's shape for phase 2 of this world's run: its imports bind phase 1's registry create and its baseline,
     # as the receipt does, and its limits carry cleanup's allowance, as its inputs give it.
-    $inputs = [ordered]@{ schema = 's8-inputs'; version = 8; runId = $runId; limits = [ordered]@{ cleanupSeconds = $CleanupSeconds }
+    $inputs = [ordered]@{ schema = 's8-inputs'; version = 9; runId = $runId; limits = [ordered]@{ cleanupSeconds = $CleanupSeconds }
         standIn = [ordered]@{ world = $World.Name; baselineSha256 = $World.BaselineSha256 } }
     $imports = @{}
     $imports[$registryId] = @{ planSha256 = $phase1Plan.planSha256; operationId = $World.Intent.operationId
@@ -627,7 +627,7 @@ try {
         $version.version = 2
         $schema = ConvertFrom-VLiteS8Json (ConvertTo-Json $imageInputs -Depth 50)
         $schema.schema = 's8-other'
-        $unknownRun = @{ schema = 's8-inputs'; version = 8; runId = $runId }
+        $unknownRun = @{ schema = 's8-inputs'; version = 9; runId = $runId }
         foreach ($case in @(
             @(@{ Inputs = 'inputs' }, (Refusal 'inputs' 'not a JSON object')),
             @(@{ Inputs = $schema }, (Refusal 'inputs' 'neither s8-image-inputs nor s8-inputs')),
