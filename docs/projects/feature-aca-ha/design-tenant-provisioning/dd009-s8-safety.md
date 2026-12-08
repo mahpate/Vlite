@@ -172,7 +172,7 @@ coordinator ruled on all five on 2026-12-03, and the owner commit fixes them tes
 |---|---|---|
 | S1 (High): Location operations were polled by the Azure-AsyncOperation contract. A storage create (202 with Location) and a Container Apps app or job DELETE (202 with Location and Retry-After) refused with "malformed ARM operation body". | The accepted callback journals the header kind with the URL (`operationKind`, `deleteOperationKind`); a ledger record refuses a URL without a kind, a kind without a URL, and any other kind. A Location URL answers 202 while running, with any or no body (Retry-After is honoured within the bounds), then 200 or 204 when done, and the exact GET decides; any other answer refuses. An Azure-AsyncOperation status of Succeeded, Failed or Canceled (or Cancelled), compared without case, is terminal; every other status means running until the deadline. | S1 Location create polls 202 then 200 and confirms; S1 Location delete polls 202 then 204 and confirms absence; S1 Location error status refuses and stays pending; S1 any other AsyncOperation status runs until a terminal one; S1 ledger operation kinds pair with their URLs; F6 successful operation is polled before exact absence and honors Retry-After (now also asserts the kind) |
 | S2: a confirmed create's operation URL was polled again by every later readback, so an expired URL (404) blocked cleanup for good. | The transport remembers, in process, each operation it saw succeed and does not poll it again. Resolve clears `operationUrl` and `operationKind` when it confirms the create, so a later process never polls it either; the append-only ledger keeps the URL in the earlier records. | S2 a confirmed create does not re-poll its operation |
-| S3: a delete operation that ended Failed, with the resource still present, never re-dispatched, so the reconciler was stuck. | In delete reconciliation only, a terminal failure status, or a 4xx other than 408 and 429 (the operation's own failure, or an operation the provider no longer knows), returns Failed instead of refusing, and the exact GET decides. Present and owned (Resolve) re-dispatches the conditional DELETE; absent after a failure is ambiguous and refuses. 408, 429 and 5xx stay transient: they refuse without any write, and a later run retries. A 409 or 412 on the DELETE itself is still marked foreign. | S3 a failed delete operation re-dispatches a present owned resource; S3 a failed delete operation with the resource absent refuses; S3 reconciliation refuses transient poll errors and lets an unknown operation reach the exact GET |
+| S3: a delete operation that ended Failed, with the resource still present, never re-dispatched, so the reconciler was stuck. | In delete reconciliation only, a terminal failure status, or a 4xx other than 408 and 429 (the operation's own failure, or an operation the provider no longer knows), returns Failed instead of refusing, and the exact GET decides. Present and owned (Resolve) re-dispatches the conditional DELETE; absent after a failure is ambiguous and refuses. 408, 429 and 5xx stay transient: they refuse without any write, and a later run retries. A 409 or 412 on the DELETE itself is still marked foreign. Batch 74 (M9): a transient answer, or no answer, is now first read again within the poll's own deadline, then refuses as not settled, still without any write ("ARM transient answers and codeless 404s"). | S3 a failed delete operation re-dispatches a present owned resource; S3 a failed delete operation with the resource absent refuses; S3 reconciliation refuses transient poll errors and lets an unknown operation reach the exact GET |
 | S4: the VNET projection hashed whole subnet objects, so derived back-references, the run's own environment scale-out among them, caused false drift. | The per-subnet field list under "Exact baseline guarantee" above. | S4 subnet back-references are not drift; twelve "S4 subnet ... drift refuses" checks (name, addressPrefix, addressPrefixes, delegation serviceName, NSG, route table, NAT gateway, serviceEndpoints, both network policies, defaultOutboundAccess, VNET addressSpace) |
 | S5: the surviving extra mutants X02, X03, X05, X07 and X08 were coverage gaps. | A killing check for each (the mutant table below). | The S4 drift checks (X02); S5 workspace retentionInDays and sku drift refuses (X03); S5 cleanup refuses ordinary tag drift before any delete (X05); the S1 Location checks, which assert the journal before the first poll (X07); S5 create 202 without an operation header refuses (X08) |
 
@@ -777,7 +777,7 @@ rehearsal cells: the table in "Live verification still required" stays the rehea
 | Role assignment | 201, no `Location` | 201 / 201; `properties.updatedOn` changes (the 201 answer also shows a new `createdOn` and a null `createdBy`, but the readback after keeps both) | none | 200 with a body |
 | Job | 201, `Azure-AsyncOperation` (polled to `Succeeded` within about 6 s) | 201 / 201, each naming an `Azure-AsyncOperation`; a container's `resources.ephemeralStorage`, `""` when created, is gone from the readback after (the report's "null" was PowerShell reading a missing member) | no offset; a genuine create's `createdAt == lastModifiedAt` | 202, `Location` (polled 202, then 204), then 404 `ContainerAppsJobNotFound` |
 | Container app | not created (an existing app's `systemData` has no offset) | not probed | no offset | not sampled |
-| Registry | not created by the probe (go-1b's Image created it; its times carry `Z` or `+00:00`) | not probed | `Z` or `+00:00` | not sampled |
+| Registry | not created by the probe (go-1b's Image created it; its times carry `Z` or `+00:00`) | not probed | `Z` or `+00:00` | not sampled by the probe. go-2's first cleanup (run `924665f42d3a`): 202 with a `Location`, polled to 200, then a 404 with no `error.code`, then `ResourceNotFound` (M8, batch 74) |
 
 #### The probes after M6
 
@@ -927,7 +927,186 @@ Residuals:
   didn't edit that file (S3 owns it). Batch 74 (S3's B2, `991640cf`) restates it, and the poll's
   `when` that Plan prints in its `rehearsal=` line is now:
   `"when":"only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider's stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run"`
-- An app's `ContainerAppNotFound` was not sampled live.
-- R1, the seed's wait for w0, is measured in go-2: w0's first `writer_authority_missing` line
-  (`TimeGenerated` and `IngestedTime`) against the seed execution's `startTime`. The coordinator
-  rules on it before go-3.
+  - An app's `ContainerAppNotFound` was not sampled live.
+  - R1, the seed's wait for w0, is measured in go-2: w0's first `writer_authority_missing` line
+    (`TimeGenerated` and `IngestedTime`) against the seed execution's `startTime`. The coordinator
+    rules on it before go-3.
+
+### ARM transient answers and codeless 404s (batch 74)
+
+go-2's first two runs were each stopped by a different transient platform answer, and its first cleanup by a 404 with
+no error code. The coordinator ruled on each (R-429, M8 and M9, with CR-R429-1 and CR-R429-2):
+- Run `924665f42d3a` stopped at phase 2's third write. The `create-id-gw` PUT (`If-None-Match: *`) was answered 429
+  (`{"error":{"code":"429","message":"Request is temporarily throttled because tenant … has issued too many
+  requests. Retry after 3 seconds."}}`). The Activity Log shows Started, then Failed 429, with no Succeeded or Accepted
+  write, and a later GET answered 404, so ARM never applied it. `Invoke-VLiteS8ArmCreate` refused any non-2xx, so the
+  create went Unknown and the run stopped.
+- That run's first cleanup: the registry's delete was accepted (202 with a `Location`). The `Location` answered 200, and
+  the exact GET right after it answered 404 with no parseable `error.code` (18:44:00.6Z), so the cleanup refused
+  `GetExact 404 is not an absence ()`. The Activity Log records the delete Succeeded at 18:44:01.4Z, and a later GET
+  answered 404 `ResourceNotFound`: the registry's counterpart of M4's job window.
+- Run `3811aab4ccce`: the `s8-data` container's PUT was Created (19:25:34.3Z, Activity Log), its `GetExact` then
+  answered 503, and the run stopped: `create of …/containers/s8-data is Unknown; no retry: GetExact failed: HTTP 503`.
+
+What `s8-arm-transport.ps1` does now:
+- **Transient answers (R-429 and M9).** `Invoke-VLiteS8Arm`, the one sender every request goes through, sends the
+  identical request again: the same method, path, headers (`If-None-Match` and `If-Match` included) and body. It does
+  so when:
+  - any request is answered 429;
+  - a GET is answered 408, 429, 500, 502, 503 or 504;
+  - a GET has no answer (M9 (B)). Its body passed its deadline, or it failed with an `HttpRequestException`, an
+    `IOException`, an `OperationCanceledException`, or a type derived from one of them, thrown as itself or as a .NET
+    call's inner error. These are F1's types (`Test-VLiteS8CampaignSeamNoAnswer`), decided as F1 decides them: a file
+    or an assembly that didn't load (`FileNotFoundException`, `FileLoadException`, or a type derived from one) is
+    decided first, whatever its text, and is never no answer; the deadline's text is compared ordinally.
+  - Nothing else is sent again. A write (a PUT, POST or DELETE; the transport sends no PATCH) answered 5xx or with no
+    answer stays Unknown, for its readback or cleanup to resolve. An answer that came but can't be used (malformed,
+    undecodable or oversized) is never sent again.
+- **One budget per request**, shared by every cause: at most 6 re-sends and 300 s.
+  - Each wait is the answer's `Retry-After` (delta-seconds or an HTTP-date, by the operation poll's own parser), or
+    10 s when it is absent or invalid. Each wait is clamped to 1..60 s, so 0 or a past date waits 1 s.
+  - No re-send is made that would take the budget past 300 s. An answered transient spends only its waits. A GET with
+    no answer also spends its exchanges' own elapsed time, by a monotonic clock seam (`-Clock`; a Stopwatch of the
+    transport's own by default).
+  - After the bound, the caller gets the last answer, or the last failure, exactly as before (CreateExact: Unknown,
+    then the stop).
+- **A 412 after a re-sent conditional create** is not assumed to be ours: it fails as it would without a re-send.
+- **Operation polls** (`Wait-VLiteS8ArmOperation`). A poll whose GET still ends, after the sender's re-sends, on a
+  transient answer or no answer is read again at the poll interval, within the poll's own deadline. It is never the
+  operation's outcome. A settle wait, an execution wait and a single read take that last answer as before.
+- **M8, a codeless 404 inside a settle wait.** The settle waits are Present after a create, Absent after a delete, a
+  settle readback, and the exact read after a journaled operation (`Read-VLiteS8ArmAfterOperation`, a cleanup
+  reconciliation's read after its `Location` poll). Inside one, a 404 whose body has no parseable `error.code` means
+  not settled yet: it is read again at the poll interval, within the wait's existing bound.
+  - It is never an absence. Absence still needs a coded 404: `ResourceNotFound`, or the type's M4 code.
+  - A bound that ends on codeless 404s refuses as before (`GetExact 404 is not an absence ()`).
+  - A single `GetExact` outside a settle wait keeps today's rule. This applies to every type.
+- **The transport's record.** Every re-send, and every codeless 404 a settle wait reads again, is an entry. Its fields
+  are `kind` (`resent`, `no-answer` or `codeless-404`), `method`, `path`, `status` (the HTTP status, the no-answer
+  class, or 404), `attempt`, `retryAfter` (as sent) and `wait`. The local action `TransportRecord` answers the record
+  entry by entry, each a copy, and sends nothing. `azureCalls` keeps its meaning (ruling 1): the transport's
+  requests, not HTTP sends.
+- **CR-R429-1: Run's run.json.** `Invoke-VLiteS8RunMode` keeps that record as `transportRecord`. It reads it once at
+  R14, from the ARM transport itself, past Run's counter, so the read is no request. A record that can't be read, or
+  that holds anything but dictionaries of strings, whole numbers and nulls, is named in `transportRecordError`
+  instead. That is never a stop and never a reason, and run.json is still written.
+- **CR-R429-2: C4.** Every C4 read is the transport's `ReadRaw`: `New-VLiteS8FoundationSend` over
+  `New-VLiteS8RawReader` over QDW's gate (`Invoke-VLiteS8Transport`, which admits `ReadRaw` by
+  `Assert-VLiteS8ArmReadPath`), then `Read-VLiteS8ArmRaw`, then `Invoke-VLiteS8Arm`. So C4's inner source sends again
+  inside the transport, recorded there, and C4's own states never do, with no C4 change. A page answered 503, then
+  200, is recorded once, as the 200; a 429 past the bound is sent 7 times, not 49.
+- **The capture's loads.** `s8-github-capture.ps1` dot-sources the transport and the evidence reader only when the
+  function it calls from each is missing (`Read-VLiteS8BoundedBody`, `ConvertFrom-VLiteS8Json`), as `s8-capacity.ps1`
+  tests `ConvertFrom-VLiteS8Json`. QDW reaches the capture through `s8-run-composition`, `s8-d9-step`,
+  `s8-d9-candidate`, `s8-d9-prerequisites` and `s8-s7-provenance`, and its load now runs each module once, so a
+  module's `$script:` state is never reset.
+
+Judgment calls:
+- The transport and F1 share one decision. The transport first decided the deadline's text before a load failure, so a
+  `FileLoadException` carrying that text would have been sent again. F1 decides the load failure first, and so does
+  the transport now (mutant T32). Every F1 refusal kind is tried once by the real transport, and never sent again.
+- A GET with no answer has no `Retry-After` to read, so it waits the default 10 s.
+- These pins changed with the rulings: each was a stop, and is now a re-send, or a read again within the same bound.
+  - The probe list: a 429 or a 503 page is sent again; a 409 still refuses.
+  - `GetExact`: a 429, 500 or 503 refuses after exactly 7 GETs, each fault consumed; a 501 is the non-transient
+    5xx pin.
+  - A job execution's 500 and the inventory's 500 are sent 7 times.
+  - S1: a poll's 500 ends at the poll's deadline; a 409 still refuses at once.
+  - S3: the reconciliation's transient poll answers end at the poll's deadline. The first cleanup's 500 does too,
+    leaving the accepted delete Unknown and not foreign (a 409 would have marked it foreign).
+  - R5: a wait whose every GET stalls reads each GET 7 times, 10 s apart, and still ends at its own bound.
+  - ReadRaw: a late read is sent again 6 times, 10 s apart.
+- The campaign-seams world's transports take a fake `Sleep` (the coordinator's impact 1). A lost list, a list answered
+  500, and a lost replicas or executions read are each sent 7 times and recorded, and the last answer still reaches
+  the seam: the 500 as its status, so the list names no revision.
+- The seams table's T25 (RunFaultTargets takes no other field) was anchored on its field check's text, which
+  `TransportRecord`'s own check now repeats, so the anchor was no longer unique. T25 now shadows that check inside
+  `Get-VLiteS8ArmRunFaultTargets` alone: the same mutant, killed by the same case.
+
+#### Red first
+
+Each suite's final version ran against HA's modules (`f1ffed9c`). Every failure was the same on both shells.
+- Transport: through a statement-by-statement driver (so one failure doesn't hide the next), 15 failing statements,
+  with 1003 checks counted. Six fail on their own: the probe list; `GetExact`'s 7 sends; every R-429, M8, M9 and
+  C4 case (`Test-ThrottleTransport`); S1, S3 and the five R5 cases; and ReadRaw's two. The other nine fail only
+  because HA consumes one of the 7 faults the `GetExact` pin queues, and later reads meet the rest.
+- Seams (`-Sections`, each section to its end): Test-SeamsArm, Test-SeamsReplicas, Test-SeamsReviewFixes (2 of 10
+  cases) and Test-SeamsExecutions failed, with 764 checks passing. The F1 refusal case's `1 try` already holds at HA;
+  it fails there only because HA keeps no record.
+- Run mode (`-ModulePath` HA's `s8-run-mode.ps1`, through the driver): 4 failing statements, 691 checks: the record
+  read once (`got '0 6 6'`), run.json's record (`got 'null []'`), a record that throws (no error named), and an
+  empty record. The `6 6` half already holds at HA. A suite run stops at the first: `got '0 6 6', wanted '1 6 6'`.
+- Capture: `LOAD: loading the capture again ran the transport, the evidence reader (runs 1,1, not 0,0) || QDW's load
+  did not run the transport and the evidence reader once each, then none again for the capture (load-pin 2,2;3,3 /
+  exit=0)`.
+
+#### Green
+
+On both shells: transport 1202 checks (HA's suite: 1115); campaign-seams 1317; run mode 699; capture 295.
+
+#### Mutants
+
+On both shells, each killed on an assertion, and each control survives:
+- `-ThrottleMutants` (in memory): T01-T33 killed, T00 survives. T01-T19 are R-429's, M8's and C4's (T04 now sends a
+  write again on a 5xx). The rest are M9's:
+  - T20-T22: 503, 500 or 504 out of the set.
+  - T23: a budget per cause.
+  - T24: no record for a 5xx.
+  - T25: a poll that doesn't read again.
+  - T26 and T27: a GET with no answer not sent again; a write with no answer sent again.
+  - T28: the no-answer exchanges' time out of the budget. It sends 7 times where the budget stops at 3.
+  - T29, T31 and T32: a load failure counted as no answer; no unwrapping of a .NET call's error; the deadline's text
+    decided before a load failure.
+  - T30: the poll's catch narrowed to the deadline's text.
+  - T33: the deadline's text compared without case.
+- Run mode (`-Mutants`, each in its own process): its whole table, 105 mutants, each killed on an assertion, and
+  `control` survives. The new four: `transportRecordRead`, `transportRecordError`, `transportRecordEntry` and
+  `transportRecordField`, killed by the record read once, a record that throws, an entry that is no dictionary, and
+  run.json still written.
+- Capture (`-Mutation`, each in its own process): all 26 are killed, `guardTransport` and `guardEvidence` by the load
+  pin (`runs 1,0` and `runs 0,1`), and `control` survives.
+- Campaign-seams (`-Mutants`, in memory): its whole table, 223 mutants killed, the same line on both shells; S00 and
+  T00 survive.
+- The transport's other tables: `-Mutants` (the probe mutants) 62 killed and `-ShapeMutants` 22 killed, each control
+  surviving. The safety probes' L01 and L02, which change the transport, are killed by the R2b case over the real
+  transport, with S00 surviving.
+- Every mutant anchor a suite holds in the three changed modules is still found exactly once, checked by counting
+  every string of every suite in each module at `f1ffed9c` and now: T25's was the only one that wasn't.
+
+#### Residuals
+
+- **R-ARM-429, transient ARM answers** (R-429 and M9):
+  - It relies on ARM rejecting a throttled request before applying it, as the Activity Log showed for `create-id-gw`.
+    A 412 after a re-sent conditional create stops the run: it is never assumed to be ours. A write answered 5xx, or
+    with no answer, is never sent again; it stays Unknown, for its readback or cleanup.
+  - What F1 doesn't class as no answer is never sent again: an `AggregateException` around an
+    `HttpRequestException`, for one. So R-ARM-READ-NOANSWER is not needed.
+  - The worst case per request. E is one live exchange: the live sender's 60 s timeout to the headers, then 60 s
+    for the body, so 120 s. Before batch 74, one request took at most E. Now:
+    - A request answered transiently can wait up to 300 s more. Its re-sent exchanges don't count against the
+      budget, so in theory each of its 6 re-sends can take up to E: W ≤ 300 + 7E = 1140 s. A throttle's or a 5xx's
+      answer is normally immediate, and then W is about 300 s.
+    - A GET with no answer spends its exchanges' time from the same 300 s, so W ≤ 300 + E = 420 s.
+  - Callers that retry above the sender keep their retries in batch 74 (the coordinator's impact 2). Each one's worst
+    case, with W per GET:
+
+    | Caller | Its own bound | Before (each GET ≤ E) | Now (each GET ≤ W) |
+    |---|---|---|---|
+    | The successor route (`Read-VLiteS8RunCompositionSuccessor`) | 3 GETs, 15 s apart | 3E + 30 = 390 s | 3W + 30: 930 s answered at once, 1290 s with no answer, 3450 s in theory |
+    | S2's replica polls (`s8-campaign.ps1`): w0 settling and its deactivate (10 s apart, 600 s), the window after the fault (10 s, 600 s), readiness sampling (2 s, 900 s) | checked by the clock after each read | the bound + E | the bound + W: only the last read can overrun it |
+    | The transport's settle waits (Present, Absent, a settle readback, the read after an operation) and the executions list after a start | ⌈D/P⌉ + 1 reads, P apart; D = 1800 s, P = 10 s live, so 181 | 181E + 1800 = 23,520 s | 181W + 1800: 56,100 s answered at once, 77,820 s with no answer, 208,140 s in theory |
+    | A job execution's wait (`Wait-VLiteS8ArmExecution`) | ⌈D'/P⌉ + 1 reads for its own deadline D' (≤ 7200 s) | (⌈D'/P⌉ + 1)E + D' | (⌈D'/P⌉ + 1)W + D' |
+    | An operation poll (`Wait-VLiteS8ArmOperation`), the probes' waits included | n polls, their intervals summed to D: 180 at P = 10 s, up to 1800 if the operation's own answers name a 1 s `Retry-After` (a transient read waits P) | nE + 1800: 23,400 s at 180 | nW + 1800: at 180 polls, 55,800 s answered at once, 77,400 s with no answer, 207,000 s in theory |
+    | C4's scans, the probes' reads and every single read | one GET a page or read | E | W |
+    | The log channel's polls (60 × 15 s; its access preflight 3 × 15 s) and the evidence store's readiness | not ARM | unchanged | unchanged |
+
+    A settle wait or an operation poll counts its intervals, not its reads' own time, so a read's worst case
+    multiplies there. A settle read whose answers stay transient past the sender's bound still ends its wait at once,
+    as before; an operation poll reads again. The gate still bounds Run's window (Q13) at its steps: it admits no new
+    step once the window is spent, so an overrun is at most the step in progress, by the figures above.
+  - Proposed, not implemented (CR-M9-1, for the coordinator): measure each transport wait's deadline in elapsed time by
+    the same `-Clock` seam, so a settle wait, an execution wait or an operation poll ends within D plus one read's W.
+- **R-ARM-429-RECORD.** Run's run.json keeps the transport's record (CR-R429-1). Rehearsal, cleanup and QDW's printout
+  don't yet. After the campaign.
+- **M8.** A codeless 404 only delays the decision, within the wait's bound. If ARM answers only codeless 404s to the
+  bound, the outcome is Unknown and the cleanup refuses as before, for a later cleanup to settle.

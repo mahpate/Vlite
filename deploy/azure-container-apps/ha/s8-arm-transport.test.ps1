@@ -1,4 +1,4 @@
-param([switch]$Mutants, [switch]$ProbeOnly, [switch]$ShapeMutants)
+param([switch]$Mutants, [switch]$ProbeOnly, [switch]$ShapeMutants, [switch]$ThrottleMutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
 $azGuard = Enter-VLiteS8AzGuard
@@ -341,13 +341,17 @@ function Test-ProbeTransport {
         $answer.StatusCode = $status; $answer.Body = ''
         $before = $requests.Count
         $reply = & $transport (Probe-Request $ids.apps.w0)
-        # A 2xx is waited out only on a valid ARM operation URL: this one is refused before any GET.
+        # A 2xx is waited out only on a valid ARM operation URL: this one is refused before any GET. R-429 (batch 74): a 429,
+        # which ARM did not apply, is sent again identically, 7 sends in all, and the reply is the last one.
         $expected = $null
         if ($status -lt 300) { $expected = 'unknown|invalid ARM operation URL' }
+        $sends = 1
+        if ($status -eq 429) { $sends = 7 }
         $seen = $null
         if ($null -ne $reply.operation) { $seen = "$($reply.operation.outcome)|$($reply.operation.error)" }
+        $sent = @($requests | Select-Object -Skip $before | ForEach-Object { "$($_.method) $($_.path) $($_.headers['If-None-Match']) $($_.body)" } | Select-Object -Unique)
         Assert ($reply.status -eq $status -and $reply.bytes.Length -eq 0 -and $reply.errorCode -ceq '' -and $seen -ceq $expected -and
-            $requests.Count -eq $before + 1) 'probe retried, or followed an operation header it may not'
+            $requests.Count -eq $before + $sends -and $sent.Count -eq 1) 'probe retried, or followed an operation header it may not'
     }
     $answer.Body = '{"error":{"code":"Provider_Code/Child"}}'
     $reply = & $transport (Probe-Request $ids.apps.w0)
@@ -414,10 +418,19 @@ function Test-ProbeTransport {
             Refuses { & $listedTransport $listRequest } 's8_probe_refused'
             Assert ($requests.Count -eq $before + 1) 'bad continuation reached sender'
         }
-        $pages.count = 0; $answer.Body = '{"value":[],"nextLink":null}'; $answer.StatusCode = 429
+        $pages.count = 0; $answer.Body = '{"value":[],"nextLink":null}'; $answer.StatusCode = 409
         $before = $requests.Count
-        Refuses { & $listedTransport $listRequest } 's8_probe_refused: list HTTP'
-        Assert ($requests.Count -eq $before + 1) 'probe list retried non-200'
+        Refuses { & $listedTransport $listRequest } 's8_probe_refused: list HTTP 409'
+        Assert ($requests.Count -eq $before + 1) 'probe list retried a non-200 that is not transient'
+        # R-429 and M9 (batch 74): a page answered 429, or a GET's transient 503, is sent again, identically, and the answer to
+        # that is the page.
+        foreach ($transient in 429, 503) {
+            $pages.count = 0; $answer.StatusCode = $transient
+            $before = $requests.Count
+            $items = @(& $listedTransport $listRequest)
+            Assert ($items.Count -eq 1 -and $items[0].name -ceq 'two' -and $requests.Count -eq $before + 2 -and $requests[$before].path -ceq $path -and
+                $requests[$before + 1].path -ceq $path) "probe list did not send a $transient page again, identically"
+        }
         $answer.StatusCode = 200
         foreach ($badBody in @('{"value":{}}', '{"value":[3]}', '[]')) {
             $pages.count = 0; $answer.Body = $badBody
@@ -514,8 +527,8 @@ try {
     function New-TestTransport($Arm, [int]$Deadline = 20) {
         New-VLiteS8ArmTransport -Send $Arm.Send -OwnedIds $owned -RunTokens @($runId) -Sleep $sleep -PollSeconds 1 -DeadlineSeconds $Deadline
     }
-    function Add-Fault($Arm, [string]$Method, [string]$Path, [int]$Status, [string]$Body) {
-        $Arm.Faults.Add(@{ method = $Method; path = $Path; status = $Status; body = $Body; times = 1 })
+    function Add-Fault($Arm, [string]$Method, [string]$Path, [int]$Status, [string]$Body, [int]$Times = 1) {
+        $Arm.Faults.Add(@{ method = $Method; path = $Path; status = $Status; body = $Body; times = $Times })
     }
     Test-ProbeTransport
     if ($Mutants) {
@@ -690,9 +703,19 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
     }
     foreach ($fault in @(@(404, (ConvertTo-ErrorBody 'ResourceGroupNotFound')), @(404, (ConvertTo-ErrorBody 'AuthorizationFailed')),
         @(404, ''), @(404, 'not json'), @(404, '{"error":{"code":"Resource Not Found"}}'), @(403, (ConvertTo-ErrorBody 'AuthorizationFailed')),
-        @(500, ''), @(429, (ConvertTo-ErrorBody 'TooManyRequests')))) {
+        @(501, ''))) {
         Add-Fault $arm GET "$($ids.apps.gw)?*" $fault[0] $fault[1]
         Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.gw } } 'is not an absence|GetExact failed'
+    }
+    # R-429 and M9 (batch 74): a GET answered 429, 500 or 503 is sent again, so only an answer that lasts past its 6
+    # re-sends refuses, as before: 7 GETs, then the last answer.
+    foreach ($fault in @(@(429, 'TooManyRequests'), @(500, 'InternalServerError'), @(503, 'ServiceUnavailable'))) {
+        $lasting = @{ method = 'GET'; path = "$($ids.apps.gw)?*"; status = $fault[0]; body = (ConvertTo-ErrorBody $fault[1]); times = 7 }
+        $arm.Faults.Add($lasting)
+        $before = @($arm.Requests | Where-Object { $_.method -ceq 'GET' -and $_.path -clike "$($ids.apps.gw)?*" }).Count
+        Refuses { & $transport @{ action = 'GetExact'; id = $ids.apps.gw } } "\AGetExact failed: HTTP $($fault[0]) $($fault[1])\z"
+        $sent = @($arm.Requests | Where-Object { $_.method -ceq 'GET' -and $_.path -clike "$($ids.apps.gw)?*" }).Count - $before
+        Assert ($sent -eq 7 -and $lasting.times -eq 0) "a GetExact answered $($fault[0]) throughout was not sent 7 times before it refused (sent $sent)"
     }
     # Batch 73, the live shape probe (coordinator rulings M2 and M4, 2026-12-08; Q:\Temp\shape-probe-report.md, samples
     # read live before go-2). Every case is recorded before the one assertion, so a run against the pre-change transport
@@ -948,6 +971,522 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         Write-Output "s8-arm-transport shape mutants: $killed killed, $survived control survived; checkout unchanged"
         return
     }
+    function Test-ThrottleTransport {
+        # Batch 74, rulings R-429, M8 and M9 (dd009-s8-safety.md, "ARM transient answers and codeless 404s"). Every case runs
+        # even after another fails, and the failures are thrown together (THROTTLE:), so a red run names each one. A case
+        # scripts ARM's exact exchanges: a request out of turn, or one more than scripted, refuses inside that case.
+        $failures = [Collections.Generic.List[string]]::new()
+        function Check($Value, [string]$Message) { $script:Checks++; if (-not $Value) { $failures.Add($Message) } }
+        function Get-Refusal([scriptblock]$Action) { try { $null = & $Action } catch { return [string]$_.Exception.Message }; return '' }
+        function New-Step([string]$Method, [string]$Path, [int]$Status, [string]$Body = '', $Headers = $null, [scriptblock]$Before = $null, $Fail = $null) {
+            @{ method = $Method; path = $Path; status = $Status; body = $Body; headers = $Headers; before = $Before; fail = $Fail }
+        }
+        function New-Scripted([object[]]$Steps) {
+            $scripted = @{ Sent = [Collections.Generic.List[object]]::new(); Steps = [Collections.Generic.Queue[object]]::new() }
+            foreach ($step in $Steps) { $scripted.Steps.Enqueue($step) }
+            $scripted.Send = {
+                param($Method, $Path, $Body, $Headers)
+                $scripted.Sent.Add(@{ method = $Method; path = $Path; body = $Body; headers = $Headers })
+                if ($scripted.Steps.Count -eq 0) { throw "scripted ARM: no answer for $Method $Path" }
+                $step = $scripted.Steps.Dequeue()
+                if (-not [string]::Equals($step.method, $Method, [StringComparison]::Ordinal) -or
+                    -not [string]::Equals($step.path, $Path, [StringComparison]::Ordinal)) { throw "scripted ARM: $Method $Path, not $($step.method) $($step.path)" }
+                if ($null -ne $step.before) { $null = & $step.before }
+                # M9 (B): an exchange with no answer fails as the live sender's does, with the step's own exception.
+                if ($null -ne $step.fail) { throw $step.fail }
+                $answer = @{}
+                if ($step.headers -is [Collections.IDictionary]) { $answer = $step.headers }
+                return @{ StatusCode = $step.status; Body = $step.body; Headers = $answer }
+            }.GetNewClosure()
+            return $scripted
+        }
+        # M9 (B): the transport's monotonic clock, in seconds, which a step's Before moves to stand for an exchange's time. A
+        # transport without the seam (a red run against the module before M9) is built without it, so its cases fail on
+        # their own assertions.
+        $script:FakeNow = 0.0
+        $clockSeam = @{}
+        if ((Get-Command New-VLiteS8ArmTransport).Parameters.ContainsKey('Clock')) { $clockSeam.Clock = { $script:FakeNow } }
+        function New-ThrottleTransport($Scripted, [string[]]$RunFaultIds = @()) {
+            $script:FakeNow = 0.0
+            New-VLiteS8ArmTransport -Send $Scripted.Send -OwnedIds $owned -RunTokens @($runId) -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3 -RunFaultIds $RunFaultIds @clockSeam
+        }
+        function Get-Record($Transport) { try { return @(& $Transport @{ action = 'TransportRecord' }) } catch { return @() } }
+        function Format-Record($Transport) {
+            return (@(Get-Record $Transport | ForEach-Object { "$($_.kind) $($_.method) $($_.path) status=$($_.status) attempt=$($_.attempt) retryAfter=$($_.retryAfter) wait=$($_.wait)" }) -join ' | ')
+        }
+        function Format-Headers($Headers) {
+            if ($Headers -isnot [Collections.IDictionary]) { return '<none>' }
+            $pairs = [string[]]@(foreach ($key in @($Headers.Keys)) { "$key=$($Headers[$key])" })
+            [Array]::Sort($pairs, [StringComparer]::Ordinal)
+            return ($pairs -join ';')
+        }
+        function Format-Request($Request) { return "$($Request.method) $($Request.path) [$(Format-Headers $Request.headers)] $([string]$Request.body)" }
+        function Format-Sent($Scripted) { return (@($Scripted.Sent | ForEach-Object { "$($_.method) $($_.path)" }) -join ', ') }
+        function Get-Slept { return (@($script:Sleeps) -join ',') }
+        $identity = $ids.identities.w0
+        $identityPath = Get-VLiteS8ArmExactPath $identity
+        $identityName = $identity.Substring($identity.LastIndexOf('/') + 1)
+        $identityDoc = '{"id":"' + $identity + '","name":"' + $identityName + '","properties":{"principalId":"' + (New-VLiteS8Guid 'throttle-principal') +
+            '","clientId":"' + (New-VLiteS8Guid 'throttle-client') + '"}}'
+        $createBody = '{"location":"westus2","tags":{}}'
+        # go-2's create-id-gw answer (run 924665f42d3a): its code, "429", is no ARM error code, so a refusal names none.
+        $throttleBody = '{"error":{"code":"429","message":"Request is temporarily throttled because tenant 72f988bf-86f1-41af-91ab-2d7cd011db47 has issued too many requests. Retry after 3 seconds."}}'
+        $absentBody = ConvertTo-ErrorBody 'ResourceNotFound'
+        $unavailableBody = ConvertTo-ErrorBody 'ServiceUnavailable'
+        $tooManyBody = ConvertTo-ErrorBody 'TooManyRequests'
+        $registry = $ids.registry
+        $registryPath = Get-VLiteS8ArmExactPath $registry
+        $operation = "https://management.azure.com/subscriptions/$subscription/providers/Microsoft.ContainerRegistry/locations/westus2/operationResults/m8?api-version=2023-07-01"
+        $operationPath = $operation.Substring($script:VLiteS8ArmHost.Length)
+
+        # TransportRecord: the transport's own record, entry by entry, answered locally: no request, and only the action field.
+        $s = New-Scripted @()
+        $t = New-ThrottleTransport $s
+        $refusal = Get-Refusal { $script:ThrottleRead = @(& $t @{ action = 'TransportRecord' }) }
+        Check ($refusal -ceq '' -and @($script:ThrottleRead).Count -eq 0 -and $s.Sent.Count -eq 0) "TransportRecord: a fresh transport's record is not empty, or reading it sent a request (refusal '$refusal'; sent $($s.Sent.Count))"
+        $refusal = Get-Refusal { & $t @{ action = 'TransportRecord'; extra = 1 } }
+        Check ($refusal -ceq 's8_arm_refused: campaign request fields') "TransportRecord: a request with another field was not refused (refusal '$refusal')"
+
+        # R-429 1: a create answered 429 (Retry-After 3) once, then 201. It waits the 3 seconds, records the attempt first,
+        # then sends the identical PUT (method, path, If-None-Match: * and the body), and settles by its readback.
+        $script:ThrottleAtResend = 'never'
+        $s = New-Scripted @(
+            (New-Step 'PUT' $identityPath 429 $throttleBody @{ 'Retry-After' = '3' }),
+            (New-Step 'PUT' $identityPath 201 $identityDoc $null { $script:ThrottleAtResend = "record $(@(& $script:ThrottleT @{ action = 'TransportRecord' }).Count), slept '$(@($script:Sleeps) -join ',')'" }),
+            (New-Step 'GET' $identityPath 200 $identityDoc))
+        $t = New-ThrottleTransport $s
+        $script:ThrottleT = $t
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Present' -and $script:ThrottleRead.settled -eq $true) "R-429 1: a create answered 429, then 201, did not settle Present (refusal '$refusal'; sent $(Format-Sent $s))"
+        Check ($s.Sent.Count -eq 3 -and (Format-Request $s.Sent[0]) -ceq "PUT $identityPath [If-None-Match=*] $createBody" -and
+            (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0])) "R-429 1: the re-send was not the identical PUT (If-None-Match: *, the same body): $(@($s.Sent | ForEach-Object { Format-Request $_ }) -join ' || ')"
+        Check ((Get-Slept) -ceq '3') "R-429 1: the re-send did not wait the 3 seconds its Retry-After names (slept '$(Get-Slept)')"
+        Check ((Format-Record $t) -ceq "resent PUT $identityPath status=429 attempt=1 retryAfter=3 wait=3") "R-429 1: the transport record is '$(Format-Record $t)'"
+        Check ($script:ThrottleAtResend -ceq "record 1, slept '3'") "R-429 1: when the re-send left: $script:ThrottleAtResend"
+        $entries = @(Get-Record $t)
+        Check ($entries.Count -eq 1 -and (Get-VLiteS8SortedKeys $entries[0]) -ceq 'attempt,kind,method,path,retryAfter,status,wait') "R-429 1: a record entry's fields are '$(if ($entries.Count) { Get-VLiteS8SortedKeys $entries[0] })'"
+        if ($entries.Count) { $entries[0].wait = 999 }
+        Check ((Format-Record $t) -ceq "resent PUT $identityPath status=429 attempt=1 retryAfter=3 wait=3") "R-429 1: an answered record entry is the record itself: '$(Format-Record $t)'"
+
+        # R-429 2: answered 429 every time, a create is sent 7 times (6 re-sends), then refuses exactly as before; the waits
+        # stay within 300 seconds. At 60 seconds a wait, the 300-second budget stops it after 5 re-sends.
+        foreach ($case in @(@('3', 7, '3,3,3,3,3,3', '1,2,3,4,5,6'), @('60', 6, '60,60,60,60,60', '1,2,3,4,5'))) {
+            $s = New-Scripted @(for ($i = 0; $i -lt 7; $i++) { New-Step 'PUT' $identityPath 429 $throttleBody @{ 'Retry-After' = $case[0] } })
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+            $total = 0
+            foreach ($slept in $script:Sleeps) { $total += $slept }
+            $identical = @($s.Sent | ForEach-Object { Format-Request $_ } | Select-Object -Unique).Count -eq 1
+            Check ($refusal.StartsWith('CreateExact failed: HTTP 429', [StringComparison]::Ordinal) -and $s.Sent.Count -eq $case[1] -and $identical) "R-429 2: a create answered 429 throughout, Retry-After $($case[0]), was not sent $($case[1]) times, identically, then refused as before (refusal '$refusal'; sent $($s.Sent.Count))"
+            Check ((Get-Slept) -ceq $case[2] -and $total -le 300) "R-429 2: Retry-After $($case[0]) throughout waited '$(Get-Slept)', not '$($case[2])' (at most 300 s)"
+            Check ((@(Get-Record $t | ForEach-Object { $_.attempt }) -join ',') -ceq $case[3]) "R-429 2: Retry-After $($case[0]) throughout recorded '$(Format-Record $t)'"
+        }
+
+        # R-429 3: the wait is the Retry-After, as an operation poll reads it: 10 seconds when absent or invalid, at most 60,
+        # at least 1, and an HTTP-date's seconds from now.
+        $date = [DateTimeOffset]::UtcNow.AddSeconds(40).ToString('r', [Globalization.CultureInfo]::InvariantCulture)
+        foreach ($case in @(@($null, '10', 'absent'), @('120', '60', '120'), @('soon', '10', 'invalid'), @('0', '1', '0'), @($date, 'date', 'an HTTP-date 40 s ahead'))) {
+            $headers = @{}
+            if ($null -ne $case[0]) { $headers['Retry-After'] = $case[0] }
+            $s = New-Scripted @((New-Step 'PUT' $identityPath 429 $throttleBody $headers), (New-Step 'PUT' $identityPath 201 $identityDoc), (New-Step 'GET' $identityPath 200 $identityDoc))
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+            $slept = Get-Slept
+            if ($case[1] -ceq 'date') { $waited = $slept -cmatch '\A(?:3[5-9]|40)\z'; $want = '35 to 40' } else { $waited = $slept -ceq $case[1]; $want = $case[1] }
+            $entries = @(Get-Record $t)
+            Check ($refusal -ceq '' -and $waited -and $s.Sent.Count -eq 3 -and $entries.Count -eq 1 -and [string]$entries[0].wait -ceq $slept -and
+                [string]::Equals([string]$entries[0].retryAfter, [string]$case[0], [StringComparison]::Ordinal)) "R-429 3: Retry-After $($case[2]) waited '$slept', not $want, or was not recorded (refusal '$refusal'; record $(Format-Record $t))"
+        }
+
+        # R-429 4: a GET, a DELETE (its If-Match kept), a job's start POST, a revision action's POST, a probe's PUT (its
+        # If-Match and the creation's bytes kept) and an operation poll, each answered 429 then its answer, are sent again.
+        $s = New-Scripted @((New-Step 'GET' $identityPath 429 $throttleBody @{ 'Retry-After' = '2' }), (New-Step 'GET' $identityPath 200 $identityDoc))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'GetExact'; id = $identity } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Present' -and $s.Sent.Count -eq 2 -and (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0]) -and
+            (Get-Slept) -ceq '2' -and (Format-Record $t) -ceq "resent GET $identityPath status=429 attempt=1 retryAfter=2 wait=2") "R-429 4: a GET answered 429, then 200, was not sent again after 2 s and recorded (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        $s = New-Scripted @((New-Step 'DELETE' $identityPath 429 $throttleBody @{ 'Retry-After' = '2' }), (New-Step 'DELETE' $identityPath 200), (New-Step 'GET' $identityPath 404 $absentBody))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'DeleteExact'; id = $identity; etag = '"fixture-etag"' } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $s.Sent.Count -eq 3 -and (Format-Request $s.Sent[0]) -ceq "DELETE $identityPath [If-Match=`"fixture-etag`"] " -and
+            (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0]) -and (Get-Slept) -ceq '2' -and
+            (Format-Record $t) -ceq "resent DELETE $identityPath status=429 attempt=1 retryAfter=2 wait=2") "R-429 4: a DELETE answered 429, then 200, was not sent again identically (If-Match) after 2 s and recorded (refusal '$refusal'; $(@($s.Sent | ForEach-Object { Format-Request $_ }) -join ' || '); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        $startPath = Get-VLiteS8ArmJobPath $ids.job 'start'
+        $s = New-Scripted @((New-Step 'POST' $startPath 429 $throttleBody @{ 'Retry-After' = '2' }), (New-Step 'POST' $startPath 202),
+            (New-Step 'GET' (Get-VLiteS8ArmJobPath $ids.job 'executions') 200 ('{"value":[{"name":"vha-s8-' + $runId + '-job-abc1234","properties":{"status":"Running"}}]}')))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'StartJob'; id = $ids.job } }
+        Check ($refusal -ceq '' -and @($script:ThrottleRead.executions).Count -eq 1 -and $s.Sent.Count -eq 3 -and (Format-Request $s.Sent[0]) -ceq "POST $startPath [] " -and
+            (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0]) -and (Get-Slept) -ceq '2' -and
+            (Format-Record $t) -ceq "resent POST $startPath status=429 attempt=1 retryAfter=2 wait=2") "R-429 4: a job start answered 429, then 202, was not sent again after 2 s and recorded (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        $w0 = $ids.apps.w0
+        $revision = $w0.Substring($w0.LastIndexOf('/') + 1) + '--abc1'
+        $revisionPath = Get-VLiteS8ArmRevisionPath $w0 $revision 'restart'
+        $s = New-Scripted @((New-Step 'POST' $revisionPath 429 $throttleBody @{ 'Retry-After' = '2' }), (New-Step 'POST' $revisionPath 200))
+        $t = New-ThrottleTransport $s @($w0)
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'RevisionAction'; id = $w0; revision = $revision; verb = 'restart' } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -eq 200 -and $s.Sent.Count -eq 2 -and (Format-Request $s.Sent[0]) -ceq "POST $revisionPath [] " -and
+            (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0]) -and (Get-Slept) -ceq '2') "R-429 4: a revision action answered 429, then 200, was not sent again after 2 s (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)')"
+        $probeBody = New-ProbeCreation $identity 'create-id-w0'
+        $mismatch = '"vlite-s8-probe-mismatch"'
+        $s = New-Scripted @((New-Step 'PUT' $identityPath 201 $identityDoc), (New-Step 'GET' $identityPath 200 $identityDoc),
+            (New-Step 'PUT' $identityPath 429 $throttleBody @{ 'Retry-After' = '2' }), (New-Step 'PUT' $identityPath 412 (ConvertTo-ErrorBody 'PreconditionFailed')))
+        $t = New-ThrottleTransport $s
+        $refusal = Get-Refusal { $null = & $t @{ action = 'CreateExact'; id = $identity; body = $probeBody } }
+        $script:Sleeps.Clear()
+        if ($refusal -ceq '') { $refusal = Get-Refusal { $script:ThrottleRead = & $t (New-ProbePut $identity 'create-id-w0' 'If-Match' $mismatch) } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -eq 412 -and $s.Sent.Count -eq 4 -and (Format-Request $s.Sent[2]) -ceq "PUT $identityPath [If-Match=$mismatch] $probeBody" -and
+            (Format-Request $s.Sent[3]) -ceq (Format-Request $s.Sent[2]) -and (Get-Slept) -ceq '2') "R-429 4: a probe PUT answered 429, then 412, was not sent again identically (If-Match, the creation's bytes) after 2 s (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)')"
+        $s = New-Scripted @((New-Step 'DELETE' $registryPath 202 '' @{ Location = $operation; 'Retry-After' = '1' }), (New-Step 'GET' $operationPath 429 $throttleBody @{ 'Retry-After' = '2' }),
+            (New-Step 'GET' $operationPath 200), (New-Step 'GET' $registryPath 404 $absentBody))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'DeleteExact'; id = $registry } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $s.Sent.Count -eq 4 -and (Format-Request $s.Sent[2]) -ceq (Format-Request $s.Sent[1]) -and
+            (Get-Slept) -ceq '1,2' -and (Format-Record $t) -ceq "resent GET $operationPath status=429 attempt=1 retryAfter=2 wait=2") "R-429 4: an operation poll answered 429, then 200, was not polled again after 2 s and recorded (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        # Past the bound, a poll's last 429 is read again at the poll interval (M9), within the poll's own deadline, and is
+        # never the operation's failure (even reconciling): 7 sends, then the next poll's 200 settles it.
+        $s = New-Scripted (@(for ($i = 0; $i -lt 7; $i++) { New-Step 'GET' $operationPath 429 $throttleBody @{ 'Retry-After' = '1' } }) +
+            @((New-Step 'GET' $operationPath 200), (New-Step 'GET' $registryPath 404 $absentBody)))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'GetExact'; id = $registry; operationUrl = $operation; operationKind = 'Location'; reconcile = $true } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $script:ThrottleRead.operationOutcome -ceq 'Succeeded' -and $s.Sent.Count -eq 9 -and
+            (Get-Slept) -ceq '1,1,1,1,1,1,1,1') "R-429 4: a reconciling poll answered 429 past the bound did not poll again at the interval and settle (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)')"
+
+        # R-429 5 (M9): a write is sent again on a 429 only: never on a 408 or a 5xx, whatever their Retry-After. It refuses
+        # as before, for its readback or cleanup to resolve. A GET's answers are M9's (M9 2 and M9 7).
+        foreach ($status in 408, 500, 503) {
+            $s = New-Scripted @((New-Step 'PUT' $identityPath $status $throttleBody @{ 'Retry-After' = '3' }))
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+            Check ($refusal.StartsWith("CreateExact failed: HTTP $status", [StringComparison]::Ordinal) -and $s.Sent.Count -eq 1 -and (Get-Slept) -ceq '' -and (Format-Record $t) -ceq '') "R-429 5: a create answered $status was sent again or waited (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        }
+
+        # R-429 6: a conditional create answered 412 after a re-send is a failure, as without one: the first send is not
+        # assumed to have been applied.
+        $s = New-Scripted @((New-Step 'PUT' $identityPath 429 $throttleBody @{ 'Retry-After' = '3' }), (New-Step 'PUT' $identityPath 412 (ConvertTo-ErrorBody 'PreconditionFailed')))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+        Check ($refusal -ceq 'CreateExact failed: HTTP 412 PreconditionFailed' -and $s.Sent.Count -eq 2 -and (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0]) -and
+            (Get-Slept) -ceq '3' -and (Format-Record $t) -ceq "resent PUT $identityPath status=429 attempt=1 retryAfter=3 wait=3") "R-429 6: a create answered 412 after a re-send did not refuse as before (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+
+        # M9 1: go-2's s8-data container (run 3811aab4ccce): a create answered 201, then its readback 503, then 200. The read
+        # is sent again after the default 10 seconds (no Retry-After), recorded with its status, and the create settles.
+        $s = New-Scripted @((New-Step 'PUT' $identityPath 201 $identityDoc), (New-Step 'GET' $identityPath 503 $unavailableBody), (New-Step 'GET' $identityPath 200 $identityDoc))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Present' -and $script:ThrottleRead.settled -eq $true -and $s.Sent.Count -eq 3 -and
+            (Format-Request $s.Sent[2]) -ceq (Format-Request $s.Sent[1]) -and (Get-Slept) -ceq '10' -and
+            (Format-Record $t) -ceq "resent GET $identityPath status=503 attempt=1 retryAfter= wait=10") "M9 1: a create answered 201, then a readback 503, then 200, was not confirmed by its readback sent again (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+
+        # M9 2: a GET answered 503 every time is sent 7 times (6 re-sends), identically, and the caller reads that 503 as before.
+        $s = New-Scripted @(for ($i = 0; $i -lt 7; $i++) { New-Step 'GET' $identityPath 503 $unavailableBody @{ 'Retry-After' = '2' } })
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $identity } }
+        $identical = @($s.Sent | ForEach-Object { Format-Request $_ } | Select-Object -Unique).Count -eq 1
+        Check ($refusal -ceq 'GetExact failed: HTTP 503 ServiceUnavailable' -and $s.Sent.Count -eq 7 -and $identical -and (Get-Slept) -ceq '2,2,2,2,2,2' -and
+            (@(Get-Record $t | ForEach-Object { "$($_.status)/$($_.attempt)" }) -join ',') -ceq '503/1,503/2,503/3,503/4,503/5,503/6') "M9 2: a GET answered 503 throughout was not sent 7 times, identically, then refused with that 503 (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+
+        # M9 3: a write answered 5xx is never sent again (R-429 5 for a create): a DELETE answered 503 and a job start answered
+        # 502 are each sent once and refuse as before, Unknown for their readback or cleanup to resolve.
+        $s = New-Scripted @((New-Step 'DELETE' $identityPath 503 $unavailableBody @{ 'Retry-After' = '2' }))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'DeleteExact'; id = $identity } }
+        Check ($refusal -ceq 'DeleteExact failed: HTTP 503 ServiceUnavailable' -and $s.Sent.Count -eq 1 -and (Get-Slept) -ceq '' -and (Format-Record $t) -ceq '') "M9 3: a DELETE answered 503 was sent again or waited (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        $s = New-Scripted @((New-Step 'POST' $startPath 502 (ConvertTo-ErrorBody 'BadGateway')))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'StartJob'; id = $ids.job } }
+        Check ($refusal -ceq 'StartJob failed: HTTP 502 BadGateway' -and $s.Sent.Count -eq 1 -and (Get-Slept) -ceq '' -and (Format-Record $t) -ceq '') "M9 3: a job start answered 502 was sent again or waited (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+
+        # M9 4: an operation poll answered 502, then Succeeded: the poll's GET is sent again inside that poll, and the delete
+        # settles Absent.
+        $s = New-Scripted @((New-Step 'DELETE' $registryPath 202 '' @{ Location = $operation; 'Retry-After' = '1' }), (New-Step 'GET' $operationPath 502 (ConvertTo-ErrorBody 'BadGateway')),
+            (New-Step 'GET' $operationPath 200), (New-Step 'GET' $registryPath 404 $absentBody))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'DeleteExact'; id = $registry } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $s.Sent.Count -eq 4 -and (Format-Request $s.Sent[2]) -ceq (Format-Request $s.Sent[1]) -and
+            (Get-Slept) -ceq '1,10' -and (Format-Record $t) -ceq "resent GET $operationPath status=502 attempt=1 retryAfter= wait=10") "M9 4: an operation poll answered 502, then Succeeded, did not poll again and settle (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+
+        # M9 5: one budget per request, whatever the cause: 429s and 503s on one GET are 6 re-sends in all, and their waits
+        # one 300-second budget (at 60 seconds a wait, 5 re-sends). The answers past the bound are never read.
+        $alternate = @(for ($i = 0; $i -lt 64; $i++) { if ($i % 2 -eq 0) { , @(429, $tooManyBody) } else { , @(503, $unavailableBody) } })
+        foreach ($case in @(@('2', 7, 'GetExact failed: HTTP 429 TooManyRequests', '2,2,2,2,2,2', '429/1,503/2,429/3,503/4,429/5,503/6'),
+                @('60', 6, 'GetExact failed: HTTP 503 ServiceUnavailable', '60,60,60,60,60', '429/1,503/2,429/3,503/4,429/5'))) {
+            $after = $case[0]
+            $s = New-Scripted @(foreach ($answer in $alternate) { New-Step 'GET' $identityPath $answer[0] $answer[1] @{ 'Retry-After' = $after } })
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $identity } }
+            Check ($refusal -ceq $case[2] -and $s.Sent.Count -eq $case[1] -and (Get-Slept) -ceq $case[3] -and
+                (@(Get-Record $t | ForEach-Object { "$($_.status)/$($_.attempt)" }) -join ',') -ceq $case[4]) "M9 5: 429 and 503 alternating, Retry-After $after, did not share one budget of 6 re-sends and 300 seconds (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        }
+
+        # M9 6: each of M9's answers on a GET is sent again: a 408, 500, 502 and 504, then 200, read Present after one re-send.
+        foreach ($status in 408, 500, 502, 504) {
+            $s = New-Scripted @((New-Step 'GET' $identityPath $status '' @{ 'Retry-After' = '3' }), (New-Step 'GET' $identityPath 200 $identityDoc))
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'GetExact'; id = $identity } }
+            Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Present' -and $s.Sent.Count -eq 2 -and (Get-Slept) -ceq '3' -and
+                (Format-Record $t) -ceq "resent GET $identityPath status=$status attempt=1 retryAfter=3 wait=3") "M9 6: a GET answered $status, then 200, was not sent again and read (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        }
+
+        # M9 7: any other answer to a GET is read at once as before: a 400, 409, 501 and 505 are sent once.
+        foreach ($status in 400, 409, 501, 505) {
+            $s = New-Scripted @((New-Step 'GET' $identityPath $status '' @{ 'Retry-After' = '3' }))
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $identity } }
+            Check ($refusal -ceq "GetExact failed: HTTP $status " -and $s.Sent.Count -eq 1 -and (Get-Slept) -ceq '' -and (Format-Record $t) -ceq '') "M9 7: a GET answered $status was sent again or waited (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        }
+
+        # M9 8: a poll whose transient answers outlast its own deadline (3 seconds, polled each second) refuses as a poll past
+        # its deadline does: three polls of 7 sends each, and never a poll failure.
+        $s = New-Scripted @(for ($i = 0; $i -lt 64; $i++) { New-Step 'GET' $operationPath 503 $unavailableBody @{ 'Retry-After' = '1' } })
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $registry; operationUrl = $operation; operationKind = 'Location' } }
+        Check ($refusal -ceq 'ARM operation not settled before the deadline' -and $s.Sent.Count -eq 21 -and @($script:Sleeps).Count -eq 21) "M9 8: a poll answered 503 throughout did not end at its own deadline after three polls of 7 sends (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)')"
+
+        # M9 9 (B): a GET with no answer is sent again as a 503 is, after the default 10 seconds, recorded with its class:
+        # the body past its deadline, an HttpRequestException (also as a .NET call's inner error), an IOException and an
+        # OperationCanceledException (a timeout's TaskCanceledException derives from it).
+        $wrapped = [Management.Automation.MethodInvocationException]::new('Exception calling "GetResult" with "0" argument(s): "fixture"', [Net.Http.HttpRequestException]::new('fixture: the connection was reset'))
+        foreach ($case in @(@('the body deadline', $script:VLiteS8BodyDeadlineError, 'body deadline'), @('an HttpRequestException', [Net.Http.HttpRequestException]::new('fixture: no route'), 'HttpRequestException'),
+                @('a .NET call''s inner HttpRequestException', $wrapped, 'HttpRequestException'), @('an IOException', [IO.IOException]::new('fixture: the connection dropped'), 'IOException'),
+                @('a TaskCanceledException', [Threading.Tasks.TaskCanceledException]::new('fixture: the request timed out'), 'OperationCanceledException'))) {
+            $s = New-Scripted @((New-Step 'GET' $identityPath 0 '' $null $null $case[1]), (New-Step 'GET' $identityPath 200 $identityDoc))
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'GetExact'; id = $identity } }
+            Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Present' -and $s.Sent.Count -eq 2 -and (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0]) -and
+                (Get-Slept) -ceq '10' -and (Format-Record $t) -ceq "no-answer GET $identityPath status=$($case[2]) attempt=1 retryAfter= wait=10") "M9 9: a GET with no answer ($($case[0])), then 200, was not sent again and recorded with its class (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        }
+        # Any other failure is no answer of these classes, and is never sent again: a file that didn't load (an I/O type),
+        # also with the deadline's text (F1: a load failure is decided first, whatever its text), the deadline's text in
+        # another case (it is compared ordinally), the go's or a gate's refusal, and an unclassified error. A write with no
+        # answer stays Unknown, sent once.
+        foreach ($case in @(@('a file that didn''t load', [IO.FileNotFoundException]::new('fixture: no such assembly')),
+                @('an assembly that didn''t load, with the deadline''s text', [IO.FileLoadException]::new($script:VLiteS8BodyDeadlineError)),
+                @('the deadline''s text in another case', 'Response body not read before its deadline'), @('a gate''s refusal', 's8_arm_refused: fixture gate'),
+                @('an unclassified error', [InvalidOperationException]::new('fixture: unclassified')))) {
+            $s = New-Scripted @((New-Step 'GET' $identityPath 0 '' $null $null $case[1]), (New-Step 'GET' $identityPath 200 $identityDoc))
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $identity } }
+            $message = if ($case[1] -is [Exception]) { $case[1].Message } else { $case[1] }
+            Check ($refusal -ceq $message -and $s.Sent.Count -eq 1 -and (Get-Slept) -ceq '' -and (Format-Record $t) -ceq '') "M9 9: a GET that failed with $($case[0]) was sent again (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        }
+        $s = New-Scripted @((New-Step 'PUT' $identityPath 0 '' $null $null ([Net.Http.HttpRequestException]::new('fixture: the connection was reset'))), (New-Step 'PUT' $identityPath 201 $identityDoc))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+        Check ($refusal -ceq 'fixture: the connection was reset' -and $s.Sent.Count -eq 1 -and (Get-Slept) -ceq '' -and (Format-Record $t) -ceq '') "M9 9: a PUT with no answer was sent again (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        # The budget (the coordinator's (B)): a GET that never answers, each exchange taking 100 seconds by the transport's
+        # clock, spends 100 + 10 + 100 + 10 + 100 seconds: the third exchange takes it past 300, so it stops there, after 3
+        # sends and 2 waits, and the caller reads the last failure. Without the exchanges' time it would send 7 times.
+        $s = New-Scripted @(for ($i = 0; $i -lt 7; $i++) { New-Step 'GET' $identityPath 0 '' $null { $script:FakeNow += 100 } ([IO.IOException]::new('fixture: no answer')) })
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $identity } }
+        Check ($refusal -ceq 'fixture: no answer' -and $s.Sent.Count -eq 3 -and (Get-Slept) -ceq '10,10' -and
+            (@(Get-Record $t | ForEach-Object { "$($_.kind)/$($_.status)/$($_.attempt)" }) -join ',') -ceq 'no-answer/IOException/1,no-answer/IOException/2') "M9 9: a GET that never answers, 100 seconds an exchange, did not stop when its budget was spent, after 3 sends (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        # An operation poll whose GETs have no answer past the sender's bound reads again at the poll interval, as ruling 5
+        # made a body past its deadline: 7 failed sends, then the next poll's 200 settles the delete.
+        $s = New-Scripted (@((New-Step 'DELETE' $registryPath 202 '' @{ Location = $operation; 'Retry-After' = '1' })) +
+            @(for ($i = 0; $i -lt 7; $i++) { New-Step 'GET' $operationPath 0 '' $null $null ([Net.Http.HttpRequestException]::new('fixture: no route')) }) +
+            @((New-Step 'GET' $operationPath 200), (New-Step 'GET' $registryPath 404 $absentBody)))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'DeleteExact'; id = $registry } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $s.Sent.Count -eq 10 -and (Get-Slept) -ceq '1,10,10,10,10,10,10,1') "M9 9: an operation poll whose GETs had no answer past the bound did not poll again and settle (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)')"
+
+        # M8 1: go-2's first cleanup: a registry delete accepted with 202 and a Location, the Location answering 200, then a
+        # 404 with no error code, then ResourceNotFound. Inside the settle wait the codeless 404 is read again, recorded, and
+        # the coded one settles Absent. So do a cleanup reconciliation's GET after its Location poll and a settle readback.
+        $s = New-Scripted @((New-Step 'DELETE' $registryPath 202 '' @{ Location = $operation; 'Retry-After' = '1' }), (New-Step 'GET' $operationPath 200),
+            (New-Step 'GET' $registryPath 404 ''), (New-Step 'GET' $registryPath 404 $absentBody))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'DeleteExact'; id = $registry } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $script:ThrottleRead.settled -eq $true -and $s.Sent.Count -eq 4 -and (Get-Slept) -ceq '1,1') "M8 1: a delete whose Location answered 200, then a 404 with no code, then ResourceNotFound, did not settle Absent on the coded one (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)')"
+        Check ((Format-Record $t) -ceq "codeless-404 GET $registryPath status=404 attempt=1 retryAfter= wait=") "M8 1: the delete's transport record is '$(Format-Record $t)'"
+        $s = New-Scripted @((New-Step 'GET' $operationPath 200), (New-Step 'GET' $registryPath 404 ''), (New-Step 'GET' $registryPath 404 $absentBody))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'GetExact'; id = $registry; operationUrl = $operation; operationKind = 'Location'; reconcile = $true } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $script:ThrottleRead.settled -eq $true -and $script:ThrottleRead.operationOutcome -ceq 'Succeeded' -and
+            $s.Sent.Count -eq 3 -and (Get-Slept) -ceq '1,1' -and (Format-Record $t) -ceq "codeless-404 GET $registryPath status=404 attempt=1 retryAfter= wait=") "M8 1: a reconciliation's GET after its Location answered 200 did not read a codeless 404 again and settle Absent (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        $s = New-Scripted @((New-Step 'GET' $registryPath 404 ''), (New-Step 'GET' $registryPath 404 $absentBody))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'GetExact'; id = $registry; settle = $true } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Absent' -and $s.Sent.Count -eq 2 -and (Get-Slept) -ceq '1') "M8 1: a settle readback did not read a codeless 404 again and settle Absent (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)')"
+
+        # M8 2: codeless 404s to the end of the wait's own bound (4 reads at a 1-second poll and a 3-second deadline) refuse
+        # as before; the coded answer after the bound is never read.
+        $codeless = @(for ($i = 0; $i -lt 4; $i++) { New-Step 'GET' $registryPath 404 '' }) + @((New-Step 'GET' $registryPath 404 $absentBody))
+        foreach ($case in @(@('a delete''s Absent wait', @((New-Step 'DELETE' $registryPath 200)), @{ action = 'DeleteExact'; id = $registry }, '1,1,1'),
+                @('a reconciliation''s GET', @((New-Step 'GET' $operationPath 200)), @{ action = 'GetExact'; id = $registry; operationUrl = $operation; operationKind = 'Location'; reconcile = $true }, '1,1,1,1'))) {
+            $s = New-Scripted (@($case[1]) + $codeless)
+            $t = New-ThrottleTransport $s
+            $script:Sleeps.Clear()
+            $request = $case[2]
+            $refusal = Get-Refusal { & $t $request }
+            $reads = @($s.Sent | Where-Object { $_.path -ceq $registryPath -and $_.method -ceq 'GET' }).Count
+            Check ($refusal -ceq 'GetExact 404 is not an absence ()' -and $reads -eq 4 -and (Get-Slept) -ceq $case[3] -and
+                (@(Get-Record $t | ForEach-Object { "$($_.kind) $($_.attempt)" }) -join ',') -ceq 'codeless-404 1,codeless-404 2,codeless-404 3,codeless-404 4') "M8 2: $($case[0]) answered only codeless 404s did not read 4 times, then refuse as before (refusal '$refusal'; reads $reads; slept '$(Get-Slept)'; record $(Format-Record $t))"
+        }
+
+        # M8 3: outside a settle wait the rule is unchanged: a single GetExact's codeless 404 refuses at once, and in a settle
+        # wait a 404 with any other code than an absence's refuses at once too.
+        $s = New-Scripted @((New-Step 'GET' $registryPath 404 ''))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'GetExact'; id = $registry } }
+        Check ($refusal -ceq 'GetExact 404 is not an absence ()' -and $s.Sent.Count -eq 1 -and (Get-Slept) -ceq '' -and (Format-Record $t) -ceq '') "M8 3: a single GetExact's codeless 404 did not refuse at once (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        $s = New-Scripted @((New-Step 'DELETE' $registryPath 200), (New-Step 'GET' $registryPath 404 (ConvertTo-ErrorBody 'ResourceGroupNotFound')))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { & $t @{ action = 'DeleteExact'; id = $registry } }
+        Check ($refusal -ceq 'GetExact 404 is not an absence (ResourceGroupNotFound)' -and $s.Sent.Count -eq 2 -and (Get-Slept) -ceq '') "M8 3: a delete's Absent wait answered 404 ResourceGroupNotFound did not refuse at once (refusal '$refusal'; sent $($s.Sent.Count); slept '$(Get-Slept)')"
+
+        # M8 4: a create's Present wait that reads a codeless 404 reads again, and settles on the readback after.
+        $s = New-Scripted @((New-Step 'PUT' $identityPath 201 $identityDoc), (New-Step 'GET' $identityPath 404 ''), (New-Step 'GET' $identityPath 200 $identityDoc))
+        $t = New-ThrottleTransport $s
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $script:ThrottleRead = & $t @{ action = 'CreateExact'; id = $identity; body = $createBody } }
+        Check ($refusal -ceq '' -and $script:ThrottleRead.status -ceq 'Present' -and $script:ThrottleRead.settled -eq $true -and $s.Sent.Count -eq 3 -and (Get-Slept) -ceq '1' -and
+            (Format-Record $t) -ceq "codeless-404 GET $identityPath status=404 attempt=1 retryAfter= wait=") "M8 4: a create's Present wait did not read a codeless 404 again (refusal '$refusal'; sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+
+        # CR-R429-2 and M9: C4 reads through the transport's ReadRaw (New-VLiteS8FoundationSend over New-VLiteS8RawReader, as
+        # the foundation, the rehearsal and Run's live packets wire it), so its inner source re-sends inside the transport,
+        # recorded there, and C4's own states never do. A page answered 503, then 200, is recorded once, as the 200; a 429
+        # past the bound is sent 7 times, not 49, and recorded once as the page the scan refuses.
+        function New-C4Context($Transport) {
+            @{ State = (New-VLiteS8C4State (New-VLiteS8FoundationSend (New-VLiteS8RawReader $Transport))); Publish = { param($Name, $Bytes, $MediaType) 'fixture-revision' }
+                artifacts = @{}; refs = @{}; scans = [Collections.Generic.List[object]]::new(); data = @{} }
+        }
+        $resourcesPath = Get-VLiteS8C4Path 'resources' $script:VLiteS8Root
+        $s = New-Scripted @((New-Step 'GET' $resourcesPath 503 $unavailableBody), (New-Step 'GET' $resourcesPath 200 '{"value":[]}'))
+        $t = New-ThrottleTransport $s
+        $context = New-C4Context $t
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $null = Read-VLiteS8C4Scan $context 'resources' $resourcesPath -List }
+        $scans = @($context.scans)
+        $pages = @(); if ($scans.Count -eq 1) { $pages = @($scans[0].pages) }
+        $bytes = $null; if ($pages.Count -eq 1) { $bytes = $context.artifacts[$pages[0].response.raw_sha256] }
+        Check ($refusal -ceq '' -and $scans.Count -eq 1 -and $scans[0].status -ceq 'complete' -and $pages.Count -eq 1 -and $pages[0].status_code -eq 200 -and
+            $bytes -is [byte[]] -and [Text.Encoding]::UTF8.GetString($bytes) -ceq '{"value":[]}' -and $s.Sent.Count -eq 2 -and (Format-Request $s.Sent[1]) -ceq (Format-Request $s.Sent[0]) -and
+            (Get-Slept) -ceq '10' -and (Format-Record $t) -ceq "resent GET $resourcesPath status=503 attempt=1 retryAfter= wait=10") "CR-R429-2: a C4 page answered 503, then 200, was not recorded once as the 200, with the re-send in the transport's record (refusal '$refusal'; scans $($scans.Count); pages $($pages.Count); sent $(Format-Sent $s); slept '$(Get-Slept)'; record $(Format-Record $t))"
+        $s = New-Scripted @(for ($i = 0; $i -lt 64; $i++) { New-Step 'GET' $resourcesPath 429 $throttleBody @{ 'Retry-After' = '2' } })
+        $t = New-ThrottleTransport $s
+        $context = New-C4Context $t
+        $script:Sleeps.Clear()
+        $refusal = Get-Refusal { $null = Read-VLiteS8C4Scan $context 'resources' $resourcesPath -List }
+        $scans = @($context.scans)
+        $pages = @(); if ($scans.Count -eq 1) { $pages = @($scans[0].pages) }
+        # ARM's throttle body names the code "429", which is not an ARM error code (Get-VLiteS8ArmErrorCode: a letter first),
+        # so the refused list names none.
+        Check ($refusal -ceq '' -and $scans.Count -eq 1 -and $scans[0].status -ceq 'incomplete' -and [string]$scans[0].error -ceq 'ARM list failed: HTTP 429 ' -and
+            $pages.Count -eq 1 -and $pages[0].status_code -eq 429 -and $s.Sent.Count -eq 7 -and (Get-Slept) -ceq '2,2,2,2,2,2') "CR-R429-2: a C4 page answered 429 past the bound was not sent 7 times and recorded once as the refused page (refusal '$refusal'; scans $($scans.Count); error '$(if ($scans.Count) { $scans[0].error })'; pages $($pages.Count); sent $($s.Sent.Count); slept '$(Get-Slept)')"
+        if ($failures.Count -gt 0) { throw "THROTTLE: $($failures -join ' || ')" }
+    }
+    Test-ThrottleTransport
+    if ($ThrottleMutants) {
+        # Batch 74, R-429, M8 and M9: each mutant re-defines the transport, or C4's module (CR-R429-2), in memory from a changed
+        # copy of its source, then runs Test-ThrottleTransport, which must fail on its own assertions (THROTTLE:); T00, a
+        # comment-only control, must pass. Both originals are re-defined after each mutant, and no mutant touches the checkout.
+        $transportPath = Join-Path $PSScriptRoot 's8-arm-transport.ps1'
+        $c4Path = Join-Path $PSScriptRoot 's8-c4-evidence.ps1'
+        $source = [IO.File]::ReadAllText($transportPath)
+        $c4Source = [IO.File]::ReadAllText($c4Path)
+        $hashes = @{}
+        foreach ($file in @($transportPath, $c4Path, $PSCommandPath)) { $hashes[$file] = (Get-FileHash $file).Hash }
+        $table = @'
+T00 @@ transport @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only throttle control
+T01 @@ transport @@ & $State.Sleep $resend.wait @@ $null = $resend.wait
+T02 @@ transport @@ -or $resends -ge $script:VLiteS8ArmResends -or @@ -or
+T03 @@ transport @@ $response = & $State.Send $Method $Path $Body $Headers @@ $response = & $State.Send $Method $Path $Body $(if ($resends -gt 0) { @{} } else { $Headers })
+T04 @@ transport @@ if (-not [string]::Equals($Method, 'GET', [StringComparison]::Ordinal)) { return $false } @@ <nothing>
+T05 @@ transport @@ Add-VLiteS8ArmRecord $State 'resent' $Method $Path $response.StatusCode $resends $resend.retryAfter $resend.wait @@ <nothing>
+T06 @@ transport @@ [Math]::Min($script:VLiteS8ArmResendWaitMax, $seconds) @@ $seconds
+T07 @@ transport @@ if ($spent + $resend.wait -gt $script:VLiteS8ArmResendBudget) { return $response } @@ <nothing>
+T08 @@ transport @@ return [ordered]@{ id = $Id; status = 'Codeless404'; settled = $false } @@ return [ordered]@{ id = $Id; status = 'Absent'; settled = $true }
+T09 @@ transport @@ if ($SettleRead -gt 0 -and $code.Length -eq 0) { @@ if ($false) {
+T10 @@ transport @@ for ($read = 1; $read -le $reads; $read++) { @@ for ($read = 1; $true; $read++) {
+T11 @@ transport @@ if ($null -ne $text) { try { $seconds = ConvertFrom-VLiteS8ArmRetryAfter $text } catch { $seconds = $null } } @@ <nothing>
+T12 @@ transport @@ [Math]::Max(1, [Math]::Min($script:VLiteS8ArmResendWaitMax, $seconds)) @@ [Math]::Min($script:VLiteS8ArmResendWaitMax, $seconds)
+T13 @@ transport @@ if ($response.StatusCode -notin @(200, 201, 202)) { @@ if ($response.StatusCode -notin @(200, 201, 202, 412)) {
+T14 @@ transport @@ Add-VLiteS8ArmRecord $State 'codeless-404' 'GET' (Get-VLiteS8ArmExactPath $Id) 404 $SettleRead $null $null @@ <nothing>
+T15 @@ transport @@ if ($null -ne $Readback -and [string]::Equals([string]$Readback.status, 'Codeless404', [StringComparison]::Ordinal)) { @@ if ($false) {
+T16 @@ transport @@ foreach ($key in @($entry.Keys)) { $copy[$key] = $entry[$key] } @@ $copy = $entry
+T17 @@ transport @@ $resendable = $State['Record'] -is [Collections.Generic.List[object]] -and $State['Sleep'] -is [scriptblock] @@ $resendable = $false
+T18 @@ c4 @@ return @{ Send = { @@ return @{ Record = [Collections.Generic.List[object]]::new(); Sleep = { param($Seconds) $script:Sleeps.Add($Seconds) }; Send = {
+T19 @@ transport @@ $response = Invoke-VLiteS8Arm $State 'GET' $Path $null @@ $once = @{}; foreach ($key in @($State.Keys)) { if ($key -cne 'Record') { $once[$key] = $State[$key] } }; $response = Invoke-VLiteS8Arm $once 'GET' $Path $null
+T20 @@ transport @@ @(408, 429, 500, 502, 503, 504) @@ @(408, 429, 500, 502, 504)
+T21 @@ transport @@ @(408, 429, 500, 502, 503, 504) @@ @(408, 429, 502, 503, 504)
+T22 @@ transport @@ @(408, 429, 500, 502, 503, 504) @@ @(408, 429, 500, 502, 503)
+T23 @@ transport @@ $resend = Get-VLiteS8ArmResendWait $response.Headers @@ if ($response.StatusCode -ne $lastCause) { $resends = 0; $spent = 0.0 }; $lastCause = $response.StatusCode; $resend = Get-VLiteS8ArmResendWait $response.Headers
+T24 @@ transport @@ Add-VLiteS8ArmRecord $State 'resent' $Method $Path $response.StatusCode $resends $resend.retryAfter $resend.wait @@ if ($response.StatusCode -eq 429) { Add-VLiteS8ArmRecord $State 'resent' $Method $Path $response.StatusCode $resends $resend.retryAfter $resend.wait }
+T25 @@ transport @@ if (Test-VLiteS8ArmTransient 'GET' $code) { $Headers = @{}; continue } @@ <nothing>
+T26 @@ transport @@ if ($resendable -and $read -and $resends -lt $script:VLiteS8ArmResends) { $class = Get-VLiteS8ArmNoAnswerClass $_ } @@ <nothing>
+T27 @@ transport @@ if ($resendable -and $read -and $resends -lt @@ if ($resendable -and $resends -lt
+T28 @@ transport @@ if ($null -ne $started) { $spent += [Math]::Max(0.0, [double](& $State.Clock) - $started) } @@ <nothing>
+T29 @@ transport @@ if ($exception -is [IO.FileNotFoundException] -or $exception -is [IO.FileLoadException]) { return $null } @@ <nothing>
+T30 @@ transport @@ catch { if ($null -eq (Get-VLiteS8ArmNoAnswerClass $_)) { throw } } @@ catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+T31 @@ transport @@ while ($exception -is [Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { $exception = $exception.InnerException } @@ <nothing>
+T32 @@ transport @@ if ($exception -is [IO.FileNotFoundException] -or $exception -is [IO.FileLoadException]) { return $null } @@ if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return 'body deadline' }; if ($exception -is [IO.FileNotFoundException] -or $exception -is [IO.FileLoadException]) { return $null }
+T33 @@ transport @@ [StringComparison]::Ordinal)) { return 'body deadline' } @@ [StringComparison]::OrdinalIgnoreCase)) { return 'body deadline' }
+'@
+        $killed = 0; $survived = 0; $wrong = [Collections.Generic.List[string]]::new()
+        try {
+            foreach ($line in ($table -split '\r?\n')) {
+                $parts = $line -split ' @@ '
+                if ($parts.Count -ne 4) { throw "malformed throttle mutant: $line" }
+                $text = $source
+                if ($parts[1] -ceq 'c4') { $text = $c4Source }
+                $find = $parts[2]
+                if ([regex]::Matches($text, [regex]::Escape($find)).Count -ne 1) { throw "throttle mutant $($parts[0]) has no unique anchor" }
+                $replace = $parts[3].Replace('<nothing>', '').Replace('<n>', [Environment]::NewLine)
+                . ([scriptblock]::Create($source))
+                . ([scriptblock]::Create($c4Source))
+                . ([scriptblock]::Create($text.Replace($find, $replace)))
+                $failure = ''
+                try { Test-ThrottleTransport } catch { $failure = $_.Exception.Message }
+                if ($parts[0] -ceq 'T00') {
+                    if ($failure.Length -eq 0) { $survived++; Write-Output 'T00 SURVIVED' } else { $wrong.Add("T00: $failure") }
+                } elseif ($failure.StartsWith('THROTTLE: ', [StringComparison]::Ordinal)) {
+                    $killed++
+                    Write-Output "$($parts[0]) KILLED: $($failure.Substring(0, [Math]::Min(400, $failure.Length)))"
+                } elseif ($failure.Length -gt 0) { $wrong.Add("$($parts[0]) died outside the throttle assertions: $failure") }
+                else { $wrong.Add("$($parts[0]) survived") }
+            }
+        } finally {
+            . ([scriptblock]::Create($source))
+            . ([scriptblock]::Create($c4Source))
+        }
+        foreach ($file in $hashes.Keys) { Assert ((Get-FileHash $file).Hash -ceq $hashes[$file]) "throttle mutants changed $file" }
+        if ($wrong.Count -gt 0) { throw "throttle mutants wrong: $($wrong -join '; ')" }
+        Exit-VLiteS8AzGuard $azGuard
+        Write-Output "s8-arm-transport throttle mutants: $killed killed, $survived control survived; checkout unchanged"
+        return
+    }
     function New-Doc([string]$Id, [hashtable]$Properties, [hashtable]$Tags = @{}) {
         ConvertTo-Json -InputObject @{ id = $Id; name = 'fixture'; tags = $Tags; properties = $Properties } -Depth 10 -Compress
     }
@@ -1102,8 +1641,10 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         @(200, (ConvertTo-Json -Compress -Depth 5 -InputObject @{ name = $name; id = "$($ids.job)/executions/$name" }), 'foreign or malformed execution readback'),
         @(200, '[1]', 'malformed ARM execution body'),
         @(404, (ConvertTo-ErrorBody 'ResourceNotFound'), 'GetExecution failed: HTTP 404 ResourceNotFound'),
-        @(500, '', 'GetExecution failed: HTTP 500'))) {
-        Add-Fault $arm GET $executionPath $fault[0] $fault[1]
+        @(500, '', 'GetExecution failed: HTTP 500', 7))) {
+        # M9 (batch 74): a GET's 500 is sent again, so only one that lasts past its 6 re-sends refuses, as before.
+        $times = 1; if ($fault.Count -gt 3) { $times = $fault[3] }
+        Add-Fault $arm GET $executionPath $fault[0] $fault[1] $times
         Refuses { & $transport @{ action = 'GetExecution'; id = $ids.job; name = $name } } $fault[2]
     }
     foreach ($bad in @('bad name', '', ('x' * 129), "$name/../x")) {
@@ -1226,15 +1767,17 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
     Refuses { & $transport @{ action = 'Inventory'; environmentId = $environment } } 'nextLink outside the S8 subscription'
     $arm.ForeignNextLink = $false
     $arm.PageSize = 100
-    foreach ($fault in @(@("$root/resources?*", 500, '', 'ARM list failed'), @("$root/resources?*", 200, '{"items":[]}', 'malformed ARM list page'),
+    foreach ($fault in @(@("$root/resources?*", 500, '', 'ARM list failed', 7), @("$root/resources?*", 200, '{"items":[]}', 'malformed ARM list page'),
         @("$root/resources?*", 200, '{"value":[{"name":"x"}]}', 'malformed ARM list item'),
         @("$root/resources?*", 200, '{"value":{"id":"x"}}', 'malformed ARM list page'),
         @("$root/resources?*", 200, (ConvertTo-Json -InputObject @{ value = @(@{ id = "/subscriptions/$subscription/resourceGroups/other/providers/Microsoft.App/jobs/x"; name = 'x'; type = 'Microsoft.App/jobs' }) } -Depth 5 -Compress), 'outside the group'),
         @("$root/providers/Microsoft.Authorization/roleAssignments?*", 200, '{"value":[{"id":"x","properties":{}}]}', 'malformed role assignment'),
         @("$environment/httpRouteConfigs?*", 403, (ConvertTo-ErrorBody 'AuthorizationFailed'), 'ARM list failed'),
-        @("$($environment)?api-version=*", 500, '', 'environment projection failed'),
+        @("$($environment)?api-version=*", 500, '', 'environment projection failed', 7),
         @("$($originalApp)?api-version=*", 404, (ConvertTo-ErrorBody 'ResourceNotFound'), 'original app projection failed'))) {
-        Add-Fault $arm GET $fault[0] $fault[1] $fault[2]
+        # M9 (batch 74): a GET's 500 is sent again, so only one that lasts past its 6 re-sends fails the inventory.
+        $times = 1; if ($fault.Count -gt 4) { $times = $fault[4] }
+        Add-Fault $arm GET $fault[0] $fault[1] $fault[2] $times
         Refuses { & $transport @{ action = 'Inventory'; environmentId = $environment } } $fault[3]
         $arm.Faults.Clear()
     }
@@ -1769,19 +2312,24 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         Assert $state.journaledFirst 'S5 delete receipt not durable before the first operation poll'
     }
     Safety 'S1 Location error status refuses and stays pending' {
-        $f = New-SafetyFixture
-        $r = Add-SafetyIdentity $f
-        $a = $f.arm
-        $loc = "/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationResults/s1c?api-version=2024-03-01"
-        $send = {
-            param($m, $p, $b, $h)
-            if ($p -ceq $loc) { return @{ StatusCode = 500; Body = '{"error":{"code":"InternalServerError"}}'; Headers = @{} } }
-            if ($m -ceq 'DELETE') { return @{ StatusCode = 202; Body = ''; Headers = @{ Location = "$armHost$loc" } } }
-            Invoke-VLiteS8FakeArm $a $m $p $b $h
-        }.GetNewClosure()
-        $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
-        Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'operation poll failed: HTTP 500'
-        Assert ($r.cleanupState -ceq 'Unknown' -and $r.deleteOperationKind -ceq 'Location') 'S1 Location failure not kept pending with its kind'
+        # M9 (batch 74): an error status refuses at once; a transient one (a 500) is read again until the poll's own
+        # deadline, then refuses. Either way the delete stays pending with its kind.
+        foreach ($case in @(@(409, 'Conflict', 'operation poll failed: HTTP 409 Conflict'), @(500, 'InternalServerError', 'ARM operation not settled before the deadline'))) {
+            $f = New-SafetyFixture
+            $r = Add-SafetyIdentity $f
+            $a = $f.arm
+            $loc = "/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappOperationResults/s1c?api-version=2024-03-01"
+            $answer = @{ StatusCode = $case[0]; Body = "{`"error`":{`"code`":`"$($case[1])`"}}"; Headers = @{} }
+            $send = {
+                param($m, $p, $b, $h)
+                if ($p -ceq $loc) { return $answer }
+                if ($m -ceq 'DELETE') { return @{ StatusCode = 202; Body = ''; Headers = @{ Location = "$armHost$loc" } } }
+                Invoke-VLiteS8FakeArm $a $m $p $b $h
+            }.GetNewClosure()
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } $case[2]
+            Assert ($r.cleanupState -ceq 'Unknown' -and $r.deleteOperationKind -ceq 'Location') "S1 Location failure ($($case[0])) not kept pending with its kind"
+        }
     }
     Safety 'S1 any other AsyncOperation status runs until a terminal one' {
         foreach ($case in @(@{ statuses = @('Provisioning', 'waiting', 'Succeeded'); want = 'ok' }, @{ statuses = @('Waiting'); want = 'deadline' })) {
@@ -1965,11 +2513,14 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
                 }
                 Invoke-VLiteS8FakeArm $a $m $p $b $h
             }.GetNewClosure()
-            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 60
-            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'poll failed: HTTP 500'
+            $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
+            # The first cleanup leaves the accepted delete Unknown and not foreign: under M9 its 500s end the poll at its deadline.
+            Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'ARM operation not settled before the deadline'
+            Assert ($r.cleanupState -ceq 'Unknown' -and $r.deleteAccepted -eq $true -and $r.ownershipProof -cne 'foreign') "S3 the first cleanup did not leave the accepted delete Unknown (HTTP $code case)"
             $state.reconciling = $true
             if ($case.want -ceq 'refuse') {
-                Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } "poll failed: HTTP $code"
+                # M9 (batch 74): a transient answer is read again until the poll's own deadline, never the operation's failure.
+                Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } 'ARM operation not settled before the deadline'
                 Assert ($r.cleanupState -ceq 'Unknown' -and $state.deletes -eq 1) "S3 a transient HTTP $code in reconciliation re-dispatched or settled"
             } else {
                 Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) }
@@ -2224,6 +2775,8 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         Assert ($ended.status -ceq 'Succeeded' -and $stall.execution -eq 0) 'R5 the execution wait did not read again past a GET with no answer'
     }
     Safety 'R5 a poll whose every GET passes its body deadline ends at its own bound' {
+        # M9 (B): each of the wait's reads is first sent again 6 times, 10 seconds apart; the wait's own bound (3 polls of a
+        # second) is unchanged.
         $a = New-VLiteS8FakeArm
         $send = { param($m, $p, $b, $h)
             if ($m -ceq 'GET' -and $p -clike "$($ids.account)[?]*") { throw $late }
@@ -2231,7 +2784,7 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         $script:Sleeps.Clear()
         $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
         Refuses { & $t @{ action = 'CreateExact'; id = $ids.account; body = $accountBody } } '\APresent state not settled before the deadline\z'
-        Assert ($script:Sleeps.Count -eq 3) "R5 a wait whose every GET stalls did not end at its bound ($($script:Sleeps.Count) sleeps)"
+        Assert (@($script:Sleeps | Where-Object { $_ -eq 1 }).Count -eq 3 -and @($script:Sleeps | Where-Object { $_ -eq 10 }).Count -eq 24 -and $script:Sleeps.Count -eq 27) "R5 a wait whose every GET stalls did not end at its bound, each of its 4 reads sent 7 times ($($script:Sleeps.Count) sleeps)"
         $a = New-VLiteS8FakeArm
         $null = & (New-TestTransport $a) @{ action = 'CreateExact'; id = $ids.account; body = $accountBody }
         $send = { param($m, $p, $b, $h)
@@ -2240,17 +2793,19 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         $script:Sleeps.Clear()
         $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
         Refuses { & $t @{ action = 'DeleteExact'; id = $ids.account } } '\AARM operation not settled before the deadline\z'
-        Assert ($script:Sleeps.Count -eq 3) "R5 an operation poll whose every GET stalls did not end at its bound ($($script:Sleeps.Count) sleeps)"
+        Assert (@($script:Sleeps | Where-Object { $_ -eq 1 }).Count -eq 3 -and @($script:Sleeps | Where-Object { $_ -eq 10 }).Count -eq 18 -and $script:Sleeps.Count -eq 21) "R5 an operation poll whose every GET stalls did not end at its bound, each of its 3 polls sent 7 times ($($script:Sleeps.Count) sleeps)"
     }
     Safety 'R5 outside a poll a GET past its body deadline fails the read, and only that error is no answer' {
+        # M9 (B): it fails once the sender has sent it again 6 times, 10 seconds apart.
         $a = New-VLiteS8FakeArm
         $send = { param($m, $p, $b, $h) $null = Invoke-VLiteS8FakeArm $a $m $p $b $h; throw $late }.GetNewClosure()
         $script:Sleeps.Clear()
         $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
         Refuses { & $t @{ action = 'GetExact'; id = $ids.apps.w0 } } "\A$([regex]::Escape($late))\z"
         Refuses { & $t @{ action = 'Inventory'; environmentId = $environment } } "\A$([regex]::Escape($late))\z"
-        Assert ($a.Requests.Count -eq 2 -and $script:Sleeps.Count -eq 0) 'R5 a single GET past its body deadline was retried'
-        # In a poll, an HTTP failure or any other thrown failure still ends the wait at once, as before.
+        Assert ($a.Requests.Count -eq 14 -and $script:Sleeps.Count -eq 12 -and @($script:Sleeps | Where-Object { $_ -ne 10 }).Count -eq 0) "R5 a single GET past its body deadline was not sent 7 times before it failed ($($a.Requests.Count) requests, $($script:Sleeps.Count) sleeps)"
+        # In a wait, a 500 (M9) is sent again 6 times by the sender, then ends the wait at once; any other thrown failure
+        # ends it at once, as before.
         foreach ($failure in @('http', 'throw')) {
             $a = New-VLiteS8FakeArm
             $send = { param($m, $p, $b, $h)
@@ -2262,7 +2817,8 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
             $script:Sleeps.Clear()
             $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
             Refuses { & $t @{ action = 'CreateExact'; id = $ids.account; body = $accountBody } } $(if ($failure -ceq 'http') { 'GetExact failed: HTTP 500' } else { 'connection was reset' })
-            Assert ($script:Sleeps.Count -eq 0) "R5 a wait retried a GET that failed ($failure)"
+            $want = if ($failure -ceq 'http') { '10,10,10,10,10,10' } else { '' }
+            Assert ((@($script:Sleeps) -join ',') -ceq $want) "R5 a wait retried a GET that failed ($failure), or the sender did not send a 500 again 6 times (slept '$(@($script:Sleeps) -join ',')')"
         }
     }
     # Ruling 2 on ruling 5: a job create's poll with no answer never becomes its terminal body, and a delete's never
@@ -2301,7 +2857,9 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
             $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
             Refuses { & $t @{ action = 'CreateExact'; id = $ids.job; body = $jobBody; onTerminal = $capture } } '\AARM operation not settled before the deadline\z'
             $state = $t.Module.SessionState.PSVariable.GetValue('state')
-            Assert ($terminal.Count -eq 0 -and $state.TerminalBodies.Count -eq 0 -and $script:Sleeps.Count -eq 3) "R5 a $kind job create whose every poll stalls retained an answer, or passed its bound"
+            # M9 (B): each of the poll's 3 GETs is first sent again 6 times, 10 seconds apart.
+            Assert ($terminal.Count -eq 0 -and $state.TerminalBodies.Count -eq 0 -and @($script:Sleeps | Where-Object { $_ -eq 1 }).Count -eq 3 -and
+                @($script:Sleeps | Where-Object { $_ -eq 10 }).Count -eq 18) "R5 a $kind job create whose every poll stalls retained an answer, or passed its bound"
         }
     }
     Safety 'R5 a job create''s Present-state readback counts a GET with no answer as one poll' {
@@ -2322,12 +2880,13 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
             $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
             if ($stalls -eq 1) {
                 $result = & $t @{ action = 'CreateExact'; id = $ids.job; body = $jobBody; onTerminal = $capture }
+                # M9 (B): the stalled read is sent again by the sender, after its 10 seconds, and answers the wait's first poll.
                 Assert ($result.operationOutcome -ceq 'Failed' -and $terminal.Count -eq 1 -and $terminal[0].outcome -ceq 'Failed' -and
                     $result.rawBody.Length -gt 0 -and $terminal[0].body -ceq $result.rawBody -and $stall.count -eq 0 -and
-                    $script:Sleeps.Count -eq 1) 'R5 a job''s Present-state readback did not read again past a GET with no answer'
+                    (@($script:Sleeps) -join ',') -ceq '10') 'R5 a job''s Present-state readback did not read again past a GET with no answer'
             } else {
                 Refuses { & $t @{ action = 'CreateExact'; id = $ids.job; body = $jobBody; onTerminal = $capture } } '\APresent state not settled before the deadline\z'
-                Assert ($terminal.Count -eq 0 -and $script:Sleeps.Count -eq 3) 'R5 a job''s Present-state readback whose every GET stalls recorded an outcome, or passed its bound'
+                Assert ($terminal.Count -eq 0 -and @($script:Sleeps | Where-Object { $_ -eq 1 }).Count -eq 3 -and @($script:Sleeps | Where-Object { $_ -eq 10 }).Count -eq 24) 'R5 a job''s Present-state readback whose every GET stalls recorded an outcome, or passed its bound'
             }
             Assert (@($a.Requests | Where-Object { $_.method -ceq 'PUT' }).Count -eq 1) 'R5 a job create past a stalled readback was replayed'
         }
@@ -2344,8 +2903,9 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 3
         Refuses { & $t @{ action = 'DeleteExact'; id = $ids.account } } '\AAbsent state not settled before the deadline\z'
         Assert (@($a.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'R5 a delete whose wait for Absent stalls was replayed'
-        # The harness's exact check after the wait is a single GET: past its deadline it fails and the record stays
-        # Confirmed, its cleanup Unknown. Only a GET that answers confirms the absence, on the next cleanup.
+        # The harness's exact check after the wait is a single GET: past its deadline, and sent again 6 times (M9 (B)), it
+        # fails and the record stays Confirmed, its cleanup Unknown. Only a GET that answers confirms the absence, on the
+        # next cleanup.
         $f = New-SafetyFixture
         $r = Add-SafetyIdentity $f
         $a = $f.arm
@@ -2360,7 +2920,7 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
             $response }.GetNewClosure()
         $t = New-VLiteS8ArmTransport -Send $send -OwnedIds $owned -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 5
         Refuses { Remove-VLiteS8Run $plan $f.ledger $f.baseline $t $cleanup { param($x) } } "\A$([regex]::Escape($late))\z"
-        Assert ($r.result -ceq 'Confirmed' -and $r.cleanupState -ceq 'Unknown' -and $seen.stalled -eq 1) 'R5 an exact check past its body deadline confirmed the absence'
+        Assert ($r.result -ceq 'Confirmed' -and $r.cleanupState -ceq 'Unknown' -and $seen.stalled -eq 7) "R5 an exact check past its body deadline confirmed the absence, or was not sent 7 times ($($seen.stalled))"
         $null = Remove-VLiteS8Run $plan $f.ledger $f.baseline (New-TestTransport $a) $cleanup { param($x) }
         Assert ($r.result -ceq 'Absent' -and $r.cleanupState -ceq 'Confirmed' -and
             @($a.Requests | Where-Object { $_.method -ceq 'DELETE' }).Count -eq 1) 'R5 an answered GET did not confirm the absence, or the delete was replayed'
@@ -2478,8 +3038,9 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
     Refuses { Invoke-VLiteS8Transport 'Transport' $stub @{ action = 'ReadRaw'; path = "$($ids.apps.w0)?api-version=2025-03-01" } } 'ReadRaw path not admitted'
     Refuses { Invoke-VLiteS8Transport 'Plan' $stub @{ action = 'ReadRaw'; path = "$($environment)?api-version=2024-03-01" } } 'offline Plan prohibits Azure transport'
     Assert ($script:RawCalls -eq 1) 'the harness passed a refused ReadRaw to the transport'
-    # ReadRaw goes through the transport's one Send, so it keeps the live sender's cap and body deadline (ruling 5): a
-    # single read, never repeated, that fails at the deadline; an answer is its exact octets, a leading BOM included.
+    # ReadRaw goes through the transport's one Send, so it keeps the live sender's cap and body deadline (ruling 5): a read
+    # that fails at the deadline, sent again by M9 (B) as a GET with no answer is, 6 times, then failing; an answer is its
+    # exact octets, a leading BOM included.
     $arm = New-VLiteS8FakeArm
     $lateSend = { param($m, $p, $b, $h)
         $null = Invoke-VLiteS8FakeArm $arm $m $p $b $h
@@ -2487,7 +3048,7 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
     $script:Sleeps.Clear()
     $transport = New-VLiteS8ArmTransport -Send $lateSend -OwnedIds $owned -RunTokens @($runId) -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
     Refuses { & $transport @{ action = 'ReadRaw'; path = "$($environment)?api-version=2024-03-01" } } ('\A' + [regex]::Escape($late) + '\z')
-    Assert ($arm.Requests.Count -eq 1 -and $script:Sleeps.Count -eq 0) 'ReadRaw repeated, or waited on, a read whose body passed its deadline'
+    Assert ($arm.Requests.Count -eq 7 -and (@($script:Sleeps) -join ',') -ceq '10,10,10,10,10,10') "ReadRaw did not send a read whose body passed its deadline again 6 times, then fail ($($arm.Requests.Count) requests, slept '$(@($script:Sleeps) -join ',')')"
     & {
         $handler = [VLiteS8BodyFake.FixtureHandler]::new()
         $patient = New-VLiteS8ArmSender -Handler ({ $handler }.GetNewClosure()) -TokenRunner $fixtureToken -BodyDeadlineMilliseconds 30000 -ReadDelete
@@ -2498,13 +3059,21 @@ S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if
         $transport = New-VLiteS8ArmTransport -Send $patient -OwnedIds $owned -RunTokens @($runId) -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
         $raw = & $transport @{ action = 'ReadRaw'; path = $path }
         Assert ($raw.status -eq 200 -and [Linq.Enumerable]::SequenceEqual($raw.bytes, $octets) -and $raw.headers['x-ms-request-id'] -ceq 'raw') 'ReadRaw through the live sender did not answer the exact octets'
+        # M9 (B): a body that stalls past the deadline ends that exchange (its response disposed, within the fake's outer
+        # bound); the identical GET goes again after the default wait, recorded with its class, and its answer is the read.
         $stalled = New-VLiteS8FakeBody ($utf8.GetBytes('{"id":"')) -Stall
         $response = New-VLiteS8FakeResponse 200 @{} $stalled
         $handler.Enqueue($response)
+        $handler.Enqueue((New-VLiteS8FakeResponse 200 @{ 'x-ms-request-id' = 'again' } (New-VLiteS8FakeBody $octets)))
+        $script:Sleeps.Clear()
         $transport = New-VLiteS8ArmTransport -Send $hasty -OwnedIds $owned -RunTokens @($runId) -Sleep $sleep -PollSeconds 1 -DeadlineSeconds 20
         $outcome = Measure-VLiteS8Read { & $transport @{ action = 'ReadRaw'; path = $path } }
-        Assert ($outcome.Message -ceq $late -and $outcome.Milliseconds -lt $outer -and $response.Content.Disposed -and -not $stalled.OuterBoundReached) "ReadRaw through the live sender did not fail at its body deadline: '$($outcome.Message)'"
-        Assert ($handler.Requests.Count -eq 2 -and $handler.Requests[1] -ceq "GET https://management.azure.com$path" -and $script:Sleeps.Count -eq 0) 'ReadRaw through the live sender repeated the late read, or sent another request'
+        $record = @(& $transport @{ action = 'TransportRecord' })
+        Assert ($outcome.Message -ceq '' -and $outcome.Result.status -eq 200 -and [Linq.Enumerable]::SequenceEqual($outcome.Result.bytes, $octets) -and
+            $outcome.Result.headers['x-ms-request-id'] -ceq 'again' -and $outcome.Milliseconds -lt $outer -and $response.Content.Disposed -and
+            -not $stalled.OuterBoundReached) "ReadRaw through the live sender did not end the late exchange at its body deadline, then read again: '$($outcome.Message)'"
+        Assert ($handler.Requests.Count -eq 3 -and $handler.Requests[1] -ceq "GET https://management.azure.com$path" -and $handler.Requests[2] -ceq $handler.Requests[1] -and
+            (@($script:Sleeps) -join ',') -ceq '10' -and $record.Count -eq 1 -and $record[0].kind -ceq 'no-answer' -and $record[0].status -ceq 'body deadline') 'ReadRaw through the live sender did not send the late read again once, identically, recorded with its class'
     }
     # Pre-go lane 1, F1: a live ARM sender is built for exactly one use. For a go mode, its first request checks the go,
     # before its token, and a refusal sends nothing; once passed, the check is not repeated. Read-and-delete, for

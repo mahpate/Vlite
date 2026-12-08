@@ -13,8 +13,33 @@ S8 subscription, then bounded HttpClient requests to management.azure.com. Reque
 any secret values in them, stay in memory: they never reach a command line or a file. Each response
 body is read within a byte cap and a deadline (Read-VLiteS8BoundedBody, coordinator ruling 5). A body
 past its deadline is an unknown outcome: a write is never replayed, a poll counts its GET as one poll
-with no answer, within the poll's own bound, and any other read fails. A poll with no answer decides
-nothing: it is never a job create's terminal body (ruling 2), and never an absence.
+with no answer, within the poll's own bound, and any other read fails once the sender's re-sends of it
+are spent (M9 (B), below). A poll with no answer decides nothing: it is never a job create's terminal
+body (ruling 2), and never an absence.
+Transient answers (rulings R-429 and M9, batch 74): ARM answers a request it throttled with 429 and does not apply
+it, and a read it could not finish with 408, 500, 502, 503 or 504. Invoke-VLiteS8Arm, the one sender every request
+goes through, then waits and sends the identical request again: the same method, path, headers and body. A 429 is
+sent again on any request; the others only on a GET (Test-VLiteS8ArmTransient), so a write answered 5xx stays
+Unknown, for its readback or cleanup to resolve. The wait is the answer's Retry-After, read by the operation poll's
+own parser (delta-seconds or an HTTP-date, ConvertFrom-VLiteS8ArmRetryAfter), or 10 seconds when it is absent or
+invalid, and at least 1 and at most 60 seconds. One budget per request, shared by every cause: it is sent again at
+most 6 times, and never when the wait would take its waits past 300 seconds; the caller then reads the last answer
+as before. A GET with no answer (M9 (B), Get-VLiteS8ArmNoAnswerClass: a body past its deadline, or an HTTP, I/O or
+cancellation failure, never a file or an assembly that didn't load) is sent again the same way after the default
+wait, and the exchange's own time, by the transport's monotonic clock (-Clock, a Stopwatch by default), is spent
+from the same 300 seconds; a write with no answer is never sent again. Each re-send is recorded first in the
+transport's own record, with the answer's status or the failure's class. A conditional create answered 412 after a
+re-send fails as it would without one: nothing assumes an earlier send was applied. An operation poll's transient
+answer, or no answer, is first sent again the same way, inside that poll; the last one is read again at the poll
+interval within the poll's own deadline, and is never the operation's outcome. A settle wait, an execution wait and
+a single read take the last one as before. A state with no record and sleep of its own (a suite's bare state, C4's
+recording state) sends once.
+Settling (ruling M8, batch 74): inside a settle wait (Absent after a delete, Present after a create, a settle
+readback, and the exact read after a journaled operation, as a cleanup reconciliation's after its Location
+poll), a 404 with no error code is the provider not settled yet. It is recorded and read again within that
+wait's own bound, and it is never an absence; a wait whose bound ends on one refuses as a single read does.
+A single GetExact keeps the rule: only a coded absence is one. TransportRecord answers the transport's own
+record locally, each re-send and each such 404 in order, and sends nothing.
 
 Every path is under the S8 subscription; PUT and DELETE only reach the exact plan-owned IDs the
 transport was built with, never an original or the reused environment. One POST is Jobs_Start
@@ -36,20 +61,21 @@ ReadRaw(path) (h-wiring) is one GET answered as @{ status; bytes; headers }, the
 strict-UTF-8 evidence, and admits only the LA preflight's reads, the C4 request matrix with its
 nextLink continuations, and the identities' exact GETs (Assert-VLiteS8ArmReadPath). It goes through
 the same Send as every other request, so it keeps the sender's byte cap and body deadline (ruling 5):
-a single read, never repeated, that fails when its body passes the deadline.
+a read that fails when its body passes the deadline, sent again only by R-429's and M9's rule.
 ProbePut accepts only the seven probe types on exact owned IDs (no originals or driver step jobs), mandatory
 subscription/group pins and one exact conditional header pair. It sends no caller bytes (R2b live-safety review,
 findings 1 and 2): only to an ID whose CreateExact this transport saw confirmed in this process, naming that
 creation's operation, and only that creation's own body, the same string again. The creation is held in this
 process's memory, never written or hashed (an app's or job's body carries secret values), and forgotten when a
-DeleteExact of the ID is attempted. One exchange, never replayed; a 2xx that names an operation is waited out
-with GETs only before ProbePut returns. ProbeCreation answers that creation's markers, never its body, or nothing.
+DeleteExact of the ID is attempted. One exchange, never replayed (a 429, which ARM did not apply, aside: R-429
+sends it again identically); a 2xx that names an operation is waited out with GETs only before ProbePut returns. ProbeCreation answers that creation's markers, never its body, or nothing.
 ProbeList admits only owned app revisions or job executions and same-endpoint, pinned-version continuations.
 ReadRaw with an explicit GET method uses the same probe target and pin checks; the four newly admitted exact paths
 also require that explicit probe request.
 The campaign's requests (batch 73, dd009-s8-campaign-seams.md): the only other POST is RevisionAction, on a transport
 built with -RunFaultIds, the run's own w0 and gw (owned, named for a run token, once each). It restarts, deactivates
-or activates one revision of one of them, by the app's revision grammar, with no body: one exchange, never replayed.
+or activates one revision of one of them, by the app's revision grammar, with no body: one exchange, never replayed
+(a 429 aside, R-429).
 No other transport admits one, and Invoke-VLiteS8Arm refuses any other revision POST. ReadReplicas is one GET of one
 revision's replicas list on an owned container app. RunFaultTargets names the fault apps locally, with no request.
 Conditional requests and systemData detect collisions/replacements where the provider supports
@@ -92,6 +118,19 @@ $script:VLiteS8ArmMaxBytes = 16MB
 # outcome: a write is never replayed, and a poll counts the GET as one poll with no answer, within its own bound.
 $script:VLiteS8ArmBodySeconds = 60
 $script:VLiteS8BodyDeadlineError = 'response body not read before its deadline'
+# Rulings R-429 and M9 (batch 74): a transient answer is sent again identically at most this many times, each after its
+# Retry-After (or the default) clamped to 1..60 seconds, within this many seconds of waits per request. A GET's re-sends
+# after no answer (M9 (B)) spend the same budget, and so does each such exchange's own time.
+$script:VLiteS8ArmResends = 6
+$script:VLiteS8ArmResendWaitDefault = 10
+$script:VLiteS8ArmResendWaitMax = 60
+$script:VLiteS8ArmResendBudget = 300
+# M9: the answers a GET is sent again on. Any request, a write too, is sent again on a 429 (R-429), and on nothing else.
+$script:VLiteS8ArmTransientReads = @(408, 429, 500, 502, 503, 504)
+# M9 (B): a GET with no answer, by the class of its failure: the body past its deadline (ruling 5), or an exchange that
+# failed with an HTTP, I/O or cancellation error, thrown as itself or as a .NET call's inner error (F1's classes,
+# Test-VLiteS8CampaignSeamNoAnswer). A file or an assembly that didn't load failed before anything was sent: no class.
+$script:VLiteS8ArmNoAnswerTypes = @('System.Net.Http.HttpRequestException', 'System.IO.IOException', 'System.OperationCanceledException')
 # Job executions (Jobs API 2024-03-01): ACA names one <job>-<suffix>; JobExecution's status enum.
 $script:VLiteS8ArmExecutionPattern = '\A[A-Za-z0-9_.()-]{1,128}\z'
 $script:VLiteS8ArmExecutionStatuses = @('Running', 'Processing', 'Stopped', 'Degraded', 'Failed', 'Unknown', 'Succeeded')
@@ -216,10 +255,99 @@ function Invoke-VLiteS8Arm($State, [string]$Method, [string]$Path, [string]$Body
         }
     }
     if (($Method -ceq 'PUT') -ne ($null -ne $Body -and $Body.Length -gt 0)) { throw 'only a PUT carries a body' }
-    $response = & $State.Send $Method $Path $Body $Headers
-    if ($response -isnot [Collections.IDictionary] -or $response.StatusCode -isnot [int] -or
-        ($null -ne $response.Body -and $response.Body -isnot [string])) { throw 'malformed ARM response' }
-    return $response
+    # Rulings R-429 and M9: a transient answer is one ARM did not apply, or did not finish. A 429 on any request, and a
+    # 408, 500, 502, 503 or 504 on a GET (Test-VLiteS8ArmTransient), is sent again: the identical request (method, path,
+    # headers and body), after its wait, each re-send recorded first with its status, at most 6 times and within 300
+    # seconds of waits. A GET with no answer (M9 (B), Get-VLiteS8ArmNoAnswerClass) is sent again the same way, recorded
+    # with its class, after the default wait; its exchange's own time, by the state's clock, is spent from the same budget.
+    # A write is sent again on a 429 only: with no answer, or a 5xx, it stays Unknown, for its readback or cleanup to
+    # resolve. The caller reads any other answer, the last transient one, or the last failure, as before. A state without
+    # a record and a sleep of its own sends once.
+    $resendable = $State['Record'] -is [Collections.Generic.List[object]] -and $State['Sleep'] -is [scriptblock]
+    $read = [string]::Equals($Method, 'GET', [StringComparison]::Ordinal)
+    $resends = 0
+    $spent = 0.0
+    while ($true) {
+        $started = $null
+        if ($resendable -and $read -and $State['Clock'] -is [scriptblock]) { $started = [double](& $State.Clock) }
+        $response = $null
+        try { $response = & $State.Send $Method $Path $Body $Headers } catch {
+            $class = $null
+            if ($resendable -and $read -and $resends -lt $script:VLiteS8ArmResends) { $class = Get-VLiteS8ArmNoAnswerClass $_ }
+            if ($null -eq $class) { throw }
+            if ($null -ne $started) { $spent += [Math]::Max(0.0, [double](& $State.Clock) - $started) }
+            if ($spent + $script:VLiteS8ArmResendWaitDefault -gt $script:VLiteS8ArmResendBudget) { throw }
+            $resends++
+            Add-VLiteS8ArmRecord $State 'no-answer' $Method $Path $class $resends $null $script:VLiteS8ArmResendWaitDefault
+            & $State.Sleep $script:VLiteS8ArmResendWaitDefault
+            $spent += $script:VLiteS8ArmResendWaitDefault
+            continue
+        }
+        if ($response -isnot [Collections.IDictionary] -or $response.StatusCode -isnot [int] -or
+            ($null -ne $response.Body -and $response.Body -isnot [string])) { throw 'malformed ARM response' }
+        if (-not $resendable -or $resends -ge $script:VLiteS8ArmResends -or -not (Test-VLiteS8ArmTransient $Method $response.StatusCode)) { return $response }
+        $resend = Get-VLiteS8ArmResendWait $response.Headers
+        if ($spent + $resend.wait -gt $script:VLiteS8ArmResendBudget) { return $response }
+        $resends++
+        Add-VLiteS8ArmRecord $State 'resent' $Method $Path $response.StatusCode $resends $resend.retryAfter $resend.wait
+        & $State.Sleep $resend.wait
+        $spent += $resend.wait
+    }
+}
+
+function Test-VLiteS8ArmTransient([string]$Method, [int]$Status) {
+    # Rulings R-429 and M9: whether an answer is sent again. A 429 on any request; a 408, 500, 502, 503 or 504 on a GET only.
+    if ($Status -eq 429) { return $true }
+    if (-not [string]::Equals($Method, 'GET', [StringComparison]::Ordinal)) { return $false }
+    return ([Array]::IndexOf([int[]]$script:VLiteS8ArmTransientReads, $Status) -ge 0)
+}
+
+function Get-VLiteS8ArmNoAnswerClass($ErrorRecord) {
+    # M9 (B): the class of an exchange that failed with no answer, for the record, or $null for any other failure: the body
+    # past its deadline (ruling 5's text, compared ordinally), or the first of F1's types the exception is or derives from,
+    # thrown as itself or as a .NET call's inner error. As F1 decides it (Test-VLiteS8CampaignSeamNoAnswer), a file or an
+    # assembly that didn't load (an I/O type too) is decided first, whatever its text, and is no class: it failed before
+    # anything was sent.
+    $exception = $ErrorRecord.Exception
+    while ($exception -is [Management.Automation.MethodInvocationException] -and $null -ne $exception.InnerException) { $exception = $exception.InnerException }
+    if ($exception -is [IO.FileNotFoundException] -or $exception -is [IO.FileLoadException]) { return $null }
+    if ([string]::Equals([string]$ErrorRecord.Exception.Message, $script:VLiteS8BodyDeadlineError, [StringComparison]::Ordinal)) { return 'body deadline' }
+    for ($type = $exception.GetType(); $null -ne $type; $type = $type.BaseType) {
+        $name = [string]$type.FullName
+        if ([Array]::IndexOf([string[]]$script:VLiteS8ArmNoAnswerTypes, $name) -ge 0) { return $name.Substring($name.LastIndexOf('.') + 1) }
+    }
+    return $null
+}
+
+function ConvertFrom-VLiteS8ArmRetryAfter([string]$Value) {
+    # A Retry-After's whole seconds from now: delta-seconds, or an HTTP-date rounded up; $null when it is neither. The one
+    # parser of an operation poll's Retry-After and a transient answer's (R-429, M9).
+    $seconds = 0
+    $at = [DateTimeOffset]::MinValue
+    if ([int]::TryParse($Value, [ref]$seconds)) { return $seconds }
+    if ([DateTimeOffset]::TryParse($Value, [ref]$at)) { return [int][Math]::Ceiling(($at - [DateTimeOffset]::UtcNow).TotalSeconds) }
+    return $null
+}
+
+function Get-VLiteS8ArmResendWait($Headers) {
+    # R-429 and M9: a transient answer's wait and its Retry-After as sent (for the record). The operation poll's parser reads
+    # it; absent or invalid (a date too far to count in seconds included) waits 10 seconds, and any wait is at least 1 and
+    # at most 60, so a 0 or a past date waits a second.
+    $text = $null
+    if ($Headers -is [Collections.IDictionary] -and $Headers['Retry-After']) { $text = [string]$Headers['Retry-After'] }
+    $seconds = $null
+    if ($null -ne $text) { try { $seconds = ConvertFrom-VLiteS8ArmRetryAfter $text } catch { $seconds = $null } }
+    if ($null -eq $seconds) { $seconds = $script:VLiteS8ArmResendWaitDefault }
+    return @{ retryAfter = $text; wait = [int][Math]::Max(1, [Math]::Min($script:VLiteS8ArmResendWaitMax, $seconds)) }
+}
+
+function Add-VLiteS8ArmRecord($State, [string]$Kind, [string]$Method, [string]$Path, $Status, [int]$Attempt, $RetryAfter, $Wait) {
+    # The transport's own record (R-429, M8, M9), in order: each re-send before it leaves, with the answer's status or, for
+    # a GET with no answer, its class; and each codeless 404 read in a settle wait. A state without one records nothing.
+    $record = $State['Record']
+    if ($record -is [Collections.Generic.List[object]]) {
+        $record.Add([ordered]@{ kind = $Kind; method = $Method; path = $Path; status = $Status; attempt = $Attempt; retryAfter = $RetryAfter; wait = $Wait })
+    }
 }
 
 function Read-VLiteS8ArmDocument($Response, [string]$Label) {
@@ -452,12 +580,18 @@ function Test-VLiteS8ArmAbsentCode([string]$Type, $Code) {
     return $false
 }
 
-function Get-VLiteS8ArmExact($State, [string]$Id, [switch]$WithDocument) {
+function Get-VLiteS8ArmExact($State, [string]$Id, [switch]$WithDocument, [int]$SettleRead = 0) {
     $type = Get-VLiteS8ArmType $Id
     $response = Invoke-VLiteS8Arm $State 'GET' (Get-VLiteS8ArmExactPath $Id) $null
     if ($response.StatusCode -eq 404) {
         $code = Get-VLiteS8ArmErrorCode $response.Body
         if (Test-VLiteS8ArmAbsentCode $type $code) { return [ordered]@{ id = $Id; status = 'Absent'; settled = $true } }
+        # Ruling M8: inside a settle wait (SettleRead is the read's number in it), a 404 with no error code is the provider
+        # not settled yet, never an absence: it is recorded, and the wait reads again within its own bound.
+        if ($SettleRead -gt 0 -and $code.Length -eq 0) {
+            Add-VLiteS8ArmRecord $State 'codeless-404' 'GET' (Get-VLiteS8ArmExactPath $Id) 404 $SettleRead $null $null
+            return [ordered]@{ id = $Id; status = 'Codeless404'; settled = $false }
+        }
         throw "GetExact 404 is not an absence ($code)"
     }
     if ($response.StatusCode -ne 200) { throw "GetExact failed: HTTP $($response.StatusCode) $(Get-VLiteS8ArmErrorCode $response.Body)" }
@@ -494,14 +628,16 @@ function Test-VLiteS8ArmNoResponse($ErrorRecord) {
 }
 
 function Wait-VLiteS8ArmSettled($State, [string]$Id, [switch]$WithDocument, [string]$Label = 'readback') {
-    # An exact readback that waits out a create or delete still in progress: absent, or present and settled.
+    # An exact readback that waits out a create or delete still in progress: absent, or present and settled. A codeless
+    # 404 (M8) is read again within the bound, and a bound that ends on one refuses as a single read does.
     $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
     for ($attempt = 0; $attempt -le $polls; $attempt++) {
         $readback = $null
-        try { $readback = Get-VLiteS8ArmExact $State $Id -WithDocument:$WithDocument } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+        try { $readback = Get-VLiteS8ArmExact $State $Id -WithDocument:$WithDocument -SettleRead ($attempt + 1) } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
         if ($null -ne $readback -and $readback.settled -eq $true) { return $readback }
         if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
     }
+    Assert-VLiteS8ArmNotCodeless $readback
     throw "$Label not settled before the deadline"
 }
 
@@ -509,11 +645,32 @@ function Wait-VLiteS8ArmState($State, [string]$Id, [string]$Want) {
     $polls = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds))
     for ($attempt = 0; $attempt -le $polls; $attempt++) {
         $readback = $null
-        try { $readback = Get-VLiteS8ArmExact $State $Id } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+        try { $readback = Get-VLiteS8ArmExact $State $Id -SettleRead ($attempt + 1) } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
         if ($null -ne $readback -and $readback.status -ceq $Want -and $readback.settled -eq $true) { return $readback }
         if ($attempt -lt $polls) { & $State.Sleep $State.PollSeconds }
     }
+    Assert-VLiteS8ArmNotCodeless $readback
     throw "$Want state not settled before the deadline"
+}
+
+function Assert-VLiteS8ArmNotCodeless($Readback) {
+    # M8: a settle wait whose last read was a codeless 404 refuses as a single read of it does.
+    if ($null -ne $Readback -and [string]::Equals([string]$Readback.status, 'Codeless404', [StringComparison]::Ordinal)) {
+        throw 'GetExact 404 is not an absence ()'
+    }
+}
+
+function Read-VLiteS8ArmAfterOperation($State, [string]$Id, [switch]$WithDocument) {
+    # Ruling M8: the exact read after a journaled operation's end (a cleanup reconciliation's GET after its Location poll)
+    # is a settle read. A codeless 404 is read again at the poll interval within the settle bound; any other answer is
+    # returned as a single read returns it, and a bound that ends on a codeless 404 refuses as a single read does.
+    $reads = [Math]::Max(1, [int][Math]::Ceiling($State.DeadlineSeconds / $State.PollSeconds)) + 1
+    for ($read = 1; $read -le $reads; $read++) {
+        $readback = Get-VLiteS8ArmExact $State $Id -WithDocument:$WithDocument -SettleRead $read
+        if (-not [string]::Equals([string]$readback.status, 'Codeless404', [StringComparison]::Ordinal)) { return $readback }
+        if ($read -lt $reads) { & $State.Sleep $State.PollSeconds }
+    }
+    throw 'GetExact 404 is not an absence ()'
 }
 
 function Assert-VLiteS8ArmOwned($State, [string]$Id) {
@@ -551,22 +708,23 @@ function Wait-VLiteS8ArmOperation($State, [string]$Url, [string]$Kind, $Headers 
     while ($true) {
         $delay = $State.PollSeconds
         if ($null -ne $Headers -and $Headers['Retry-After']) {
-            $seconds = 0
-            $at = [DateTimeOffset]::MinValue
-            if ([int]::TryParse([string]$Headers['Retry-After'], [ref]$seconds)) { $delay = $seconds }
-            elseif ([DateTimeOffset]::TryParse([string]$Headers['Retry-After'], [ref]$at)) {
-                $delay = [int][Math]::Ceiling(($at - [DateTimeOffset]::UtcNow).TotalSeconds)
-            } else { throw 'invalid ARM operation Retry-After' }
+            $delay = ConvertFrom-VLiteS8ArmRetryAfter ([string]$Headers['Retry-After'])
+            if ($null -eq $delay) { throw 'invalid ARM operation Retry-After' }
         }
         $delay = [Math]::Max(1, [Math]::Min(300, $delay))
         if ($elapsed + $delay -gt $State.DeadlineSeconds) { throw 'ARM operation not settled before the deadline' }
         & $State.Sleep $delay
         $elapsed += $delay
         $response = $null
-        try { $response = Invoke-VLiteS8Arm $State 'GET' $path $null } catch { if (-not (Test-VLiteS8ArmNoResponse $_)) { throw } }
+        # M9: a GET with no answer of any class (Get-VLiteS8ArmNoAnswerClass) is one poll with no answer, as ruling 5 made a
+        # body past its deadline: the sender's own re-sends of it are spent first.
+        try { $response = Invoke-VLiteS8Arm $State 'GET' $path $null } catch { if ($null -eq (Get-VLiteS8ArmNoAnswerClass $_)) { throw } }
         # No answer: no Retry-After, so the next poll waits the poll interval, and no terminal body is retained.
         if ($null -eq $response) { $Headers = @{}; continue }
         $code = $response.StatusCode
+        # M9: so is a transient answer the sender's re-sends ended on: it is read again at the poll interval, within this
+        # poll's own deadline, and it is never the operation's outcome.
+        if (Test-VLiteS8ArmTransient 'GET' $code) { $Headers = @{}; continue }
         $Headers = $response.Headers
         if ($Kind -ceq 'Location') {
             if ($code -eq 202) { continue }
@@ -980,7 +1138,7 @@ function Invoke-VLiteS8ArmProbePut($State, $Request) {
         throw 's8_probe_refused: creation operation'
     }
     $headers = @{}; $headers[$Request.headerName] = $Request.headerValue
-    # One exchange: never retried or replayed, whatever it answers.
+    # One exchange, never replayed, whatever it answers: only a 429, which ARM did not apply, is sent again identically (R-429).
     $response = Invoke-VLiteS8Arm $State 'PUT' (Get-VLiteS8ArmExactPath $Request.id) $creation.body $headers
     $reply = ConvertTo-VLiteS8ArmRawReply $response
     $reply.operation = $null
@@ -1065,7 +1223,7 @@ function Get-VLiteS8ArmRevisionPath([string]$Id, $Revision, [string]$Suffix) {
 
 function Invoke-VLiteS8ArmRevisionAction($State, $Request) {
     # RevisionAction: restart, deactivate or activate one revision of a Run fault app. One POST with no body, never
-    # replayed; only a transport built with -RunFaultIds takes one.
+    # replayed (a 429 aside, R-429); only a transport built with -RunFaultIds takes one.
     Assert-VLiteS8ArmCampaignRequest $Request @('action', 'id', 'revision', 'verb')
     if ($State.RunFaults.Count -eq 0) { throw 's8_arm_refused: revision action: not a Run transport' }
     if ($Request['id'] -isnot [string] -or -not $State.RunFaults.Contains($Request['id'])) { throw 's8_arm_refused: revision action: target' }
@@ -1108,8 +1266,15 @@ function New-VLiteS8ArmTransport {
         [scriptblock]$Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds },
         [ValidateRange(1, 300)][int]$PollSeconds = 10,
         [ValidateRange(1, 7200)][int]$DeadlineSeconds = 1800,
-        [string[]]$RunFaultIds = @()
+        [string[]]$RunFaultIds = @(),
+        # M9 (B): the monotonic seconds a GET's no-answer exchanges are timed by; a Stopwatch of this transport's own by
+        # default, a suite's fake otherwise.
+        [scriptblock]$Clock = $null
     )
+    if ($null -eq $Clock) {
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $Clock = { $watch.Elapsed.TotalSeconds }.GetNewClosure()
+    }
     $originalIds = @($script:VLiteS8Originals | ForEach-Object { $_.id })
     $owned = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($id in $OwnedIds) {
@@ -1136,7 +1301,8 @@ function New-VLiteS8ArmTransport {
     $state = @{ Send = $Send; Owned = $owned; Known = $known; KnownTypes = $knownTypes; RunTokens = @($RunTokens); Sleep = $Sleep
         PollSeconds = $PollSeconds; DeadlineSeconds = $DeadlineSeconds; Operations = @{}; TerminalBodies = @{}
         Settled = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        Created = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal); RunFaults = $runFaults }
+        Created = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal); RunFaults = $runFaults
+        Record = [Collections.Generic.List[object]]::new(); Clock = $Clock }
     return {
         param([Collections.IDictionary]$Request)
         if ($Request.action -ceq 'Inventory') { return (Get-VLiteS8ArmInventory $state $Request.environmentId) }
@@ -1160,6 +1326,7 @@ function New-VLiteS8ArmTransport {
                 $state.Operations.Remove($Request.id)
             }
             if ($Request.settle -eq $true) { $readback = Wait-VLiteS8ArmSettled $state $Request.id -WithDocument:($Request.document -eq $true) }
+            elseif ($url) { $readback = Read-VLiteS8ArmAfterOperation $state $Request.id -WithDocument:($Request.document -eq $true) }
             else { $readback = Get-VLiteS8ArmExact $state $Request.id -WithDocument:($Request.document -eq $true) }
             if ($jobCreate -and $url -and $kind -ceq 'Location') {
                 $outcome = $readback.provisioningState
@@ -1184,6 +1351,17 @@ function New-VLiteS8ArmTransport {
         if ([string]::Equals($Request.action, 'RevisionAction', [StringComparison]::Ordinal)) { return (Invoke-VLiteS8ArmRevisionAction $state $Request) }
         if ([string]::Equals($Request.action, 'ReadReplicas', [StringComparison]::Ordinal)) { return (Read-VLiteS8ArmReplicas $state $Request) }
         if ([string]::Equals($Request.action, 'RunFaultTargets', [StringComparison]::Ordinal)) { return (Get-VLiteS8ArmRunFaultTargets $state $Request) }
+        if ([string]::Equals($Request.action, 'TransportRecord', [StringComparison]::Ordinal)) {
+            # R-429, M8 and M9: the transport's own record, entry by entry (callers use @()), each a copy; a local answer, no
+            # request. Run keeps it in run.json (CR-R429-1).
+            Assert-VLiteS8ArmCampaignRequest $Request @('action')
+            foreach ($entry in @($state.Record)) {
+                $copy = [ordered]@{}
+                foreach ($key in @($entry.Keys)) { $copy[$key] = $entry[$key] }
+                $copy
+            }
+            return
+        }
         if ($Request.action -ceq 'ReadRaw') {
             $newExact = $Request.path -cmatch '/(?:Microsoft\.ContainerRegistry/registries/[^/?]+|Microsoft\.App/(?:containerApps|jobs)/[^/?]+|Microsoft\.Authorization/roleAssignments/[^/?]+)\?'
             if ($Request.Contains('method') -or $newExact) {

@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
 $azGuard = Enter-VLiteS8AzGuard
 $modulePath = Join-Path $PSScriptRoot 's8-github-capture.ps1'
+$moduleReload = $null
 if ($Mutation) {
     $mutants = @{
         status = @('if ($response.StatusCode -ne ([decimal]$Status))', 'if ($false)')
@@ -30,6 +31,8 @@ if ($Mutation) {
         live = @('    if ($null -eq $Handler -or $null -eq $TokenSource) {', '    if ($false) {')
         liveBoth = @('if ($null -eq $Handler -or $null -eq $TokenSource) {', 'if ($null -eq $Handler -and $null -eq $TokenSource) {')
         liveLoaded = @("if (`$null -eq `${function:Assert-VLiteS8Live}) { throw 's8_live_refused: the GitHub sender (only the command line runs a live default)' }", '$null = 0')
+        guardTransport = @("if (-not (Test-Path Function:\Read-VLiteS8BoundedBody)) { . (Join-Path `$PSScriptRoot 's8-arm-transport.ps1') }", ". (Join-Path `$PSScriptRoot 's8-arm-transport.ps1')")
+        guardEvidence = @("if (-not (Test-Path Function:\ConvertFrom-VLiteS8Json)) { . (Join-Path `$PSScriptRoot 's8-disposable-writer-evidence.ps1') }", ". (Join-Path `$PSScriptRoot 's8-disposable-writer-evidence.ps1')")
         control = @('# GitHub raw capture.', '# GitHub raw capture. Comment-only control.')
     }
     if (-not $mutants.ContainsKey($Mutation)) { throw "Unknown mutant $Mutation" }
@@ -48,7 +51,9 @@ if ($Mutation) {
         $source = $source.Replace($pair[0], $pair[1])
         # A dynamically compiled block has no script filename, hence no automatic PSScriptRoot.
         $source = $source.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'"))
-        . ([scriptblock]::Create($source))
+        # The load pin below loads the module again exactly as it was loaded here.
+        $moduleReload = [scriptblock]::Create($source)
+        . $moduleReload
     }
 } else { . $modulePath }
 . (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
@@ -325,6 +330,65 @@ try {
     foreach ($item in $script:Captured) {
         Assert (-not ($item | Out-String).Contains($script:Secret)) 'Secret leaked in captured stream or exception'
     }
+    # Batch 74 (dd009-s8-safety.md, "ARM transient answers and codeless 404s"): the capture loads the transport and the
+    # evidence reader only where the function it calls from each is missing, so a harness runs each module once and never
+    # resets its script state. A breakpoint on each module's first statement only counts its runs. Both observations are
+    # taken before either is judged, so a red run names both.
+    $loadFailures = [Collections.Generic.List[string]]::new()
+    $loadMarkers = [ordered]@{
+        's8-arm-transport.ps1' = "`$script:VLiteS8ArmHost = 'https://management.azure.com'"
+        's8-disposable-writer-evidence.ps1' = "`$script:VLiteS8WitnessAttemptFields = @('installation_id', 'scope_id', 'lineage', 'epoch', 'nonce', 'revision', 'etag', 'base')"
+    }
+    $loadLines = [ordered]@{}
+    foreach ($name in $loadMarkers.Keys) {
+        $lines = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot $name))
+        $at = @(for ($i = 0; $i -lt $lines.Length; $i++) { if ([string]::Equals($lines[$i], $loadMarkers[$name], [StringComparison]::Ordinal)) { $i + 1 } })
+        Same $at.Count 1 "the load pin's marker is not exactly one line of $name"
+        $loadLines[$name] = $at[0]
+    }
+    # In this process: loading the capture again, exactly as this suite loaded it (mutated, under -Mutation), runs neither.
+    $loadBreaks = @(foreach ($name in $loadLines.Keys) { Set-PSBreakpoint -Script (Join-Path $PSScriptRoot $name) -Line $loadLines[$name] -Action { } })
+    try {
+        if ($null -ne $moduleReload) { . $moduleReload } else { . $modulePath }
+        $reloaded = '{0},{1}' -f $loadBreaks[0].HitCount, $loadBreaks[1].HitCount
+    } finally { $loadBreaks | Remove-PSBreakpoint }
+    $script:Checks++
+    if (-not [string]::Equals($reloaded, '0,0', [StringComparison]::Ordinal)) {
+        $loadFailures.Add("loading the capture again ran the transport, the evidence reader (runs $reloaded, not 0,0)")
+    }
+    # In a fresh process of this shell: QDW loads both modules itself and reaches the capture through s8-run-composition,
+    # so its load runs each exactly once; loading the capture after it runs neither.
+    $probe = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$ha = '{HA}'
+. (Join-Path $ha 's8-az-guard.test-helper.ps1')
+$azGuard = Enter-VLiteS8AzGuard
+$breaks = @((Set-PSBreakpoint -Script (Join-Path $ha 's8-arm-transport.ps1') -Line {TRANSPORT} -Action { }),
+    (Set-PSBreakpoint -Script (Join-Path $ha 's8-disposable-writer-evidence.ps1') -Line {EVIDENCE} -Action { }))
+. (Join-Path $ha 'qualify-disposable-writer.ps1')
+$qdw = '{0},{1}' -f $breaks[0].HitCount, $breaks[1].HitCount
+. (Join-Path $ha 's8-github-capture.ps1')
+$again = '{0},{1}' -f $breaks[0].HitCount, $breaks[1].HitCount
+Exit-VLiteS8AzGuard $azGuard
+'load-pin ' + $qdw + ';' + $again
+'@
+    $probe = $probe.Replace('{HA}', $PSScriptRoot.Replace("'", "''")).Replace('{TRANSPORT}', [string]$loadLines['s8-arm-transport.ps1']).Replace(
+        '{EVIDENCE}', [string]$loadLines['s8-disposable-writer-evidence.ps1'])
+    $shell = (Get-Process -Id $PID).Path
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+    $answer = @(& {
+        $ErrorActionPreference = 'Continue'
+        @(& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded 2>&1 | ForEach-Object { [string]$_ })
+        "exit=$LASTEXITCODE"
+    })
+    $pin = @($answer | Where-Object { $_.StartsWith('load-pin ', [StringComparison]::Ordinal) })
+    $script:Checks++
+    if (-not [string]::Equals(($pin -join '|'), 'load-pin 1,1;1,1', [StringComparison]::Ordinal) -or
+        -not [string]::Equals([string]$answer[-1], 'exit=0', [StringComparison]::Ordinal)) {
+        $loadFailures.Add("QDW's load did not run the transport and the evidence reader once each, then none again for the capture ($($answer -join ' / '))")
+    }
+    if ($loadFailures.Count -gt 0) { throw "LOAD: $($loadFailures -join ' || ')" }
     Exit-VLiteS8AzGuard $azGuard
     "s8-github-capture.test.ps1: $script:Checks checks passed"
 } catch {

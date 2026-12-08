@@ -48,7 +48,9 @@ From here run.json is written whatever happens (R14), and nothing throws to the 
 - R13: a stop that left no phase-2 ledger leaves only phase 1's ACR (-Mode Cleanup with phase 1's files). Otherwise the
   export when cleanup requires it, the executions-ended observation, then cleanup over the run, ungated and under
   cleanup's own allowance, which is recorded and never enforced by cutting cleanup short.
-- R14: run.json.
+- R14: run.json, with the ARM transport's own record of its re-sends (transportRecord; CR-R429-1, batch 74): read once from
+  the transport itself, so it is no request and azureCalls never counts it. A record that can't be read or kept is named
+  (transportRecordError), never a stop.
 No safety probes run (Q11): the same go's rehearsal probed the same grants first. Postflight stays its own mode.
 
 The result: status, qualification (always INCOMPLETE), azureCalls (the ARM transport's requests), reasons,
@@ -283,6 +285,26 @@ function Get-VLiteS8RunModeRows($CampaignRecord) {
     return $counts
 }
 
+function ConvertTo-VLiteS8RunTransportRecord($Entries) {
+    # CR-R429-1 (batch 74): the ARM transport's record of its re-sends (R-429, M8 and M9; its TransportRecord action), as
+    # run.json keeps it: each entry a dictionary whose keys are strings and whose values are each a string, a whole number
+    # or null. Anything else refuses, so the record never stops run.json being written.
+    $kept = [Collections.Generic.List[object]]::new()
+    foreach ($entry in @($Entries)) {
+        if ($entry -isnot [Collections.IDictionary]) { throw 's8_run_refused: transport record: entry' }
+        $copy = [ordered]@{}
+        foreach ($key in @($entry.Keys)) {
+            $value = $entry[$key]
+            if ($key -isnot [string] -or ($null -ne $value -and $value -isnot [string] -and $value -isnot [int] -and $value -isnot [long])) {
+                throw 's8_run_refused: transport record: field'
+            }
+            $copy[$key] = $value
+        }
+        $kept.Add($copy)
+    }
+    return ,$kept.ToArray()
+}
+
 function Get-VLiteS8RunModeExitCode($Result) {
     # Q9: 0 when the campaign returned with no FAIL row; 2 when it returned with one or more. Each needs cleanup done, the
     # stop planned, phase2-result.json, campaign.json and run.json persisted (their SHA-256s in the result) and every row's
@@ -500,6 +522,9 @@ function Invoke-VLiteS8RunMode {
         return $outcome
     } finally {
         $outcome.azureCalls = [int]$counter.calls
+        # CR-R429-1: the transport's record of its re-sends, read once from the ARM transport itself, past the counter.
+        try { $Record.transportRecord = ConvertTo-VLiteS8RunTransportRecord @(& $inner @{ action = 'TransportRecord' }) }
+        catch { $Record.transportRecord = $null; $Record.transportRecordError = [string]$_.Exception.Message }
         $Record.outcome = $outcome
         try { $outcome.run = Write-VLiteS8RehearsalJson $folder $script:VLiteS8RunRecordName $Record }
         catch { $outcome.reasons += [string]$_.Exception.Message }

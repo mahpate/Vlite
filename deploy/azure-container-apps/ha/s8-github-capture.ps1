@@ -1,7 +1,10 @@
 #Requires -Version 5.1
 # GitHub raw capture. Identity parsing never replaces the retained response bytes.
-. (Join-Path $PSScriptRoot 's8-arm-transport.ps1')
-. (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1')
+# Batch 74 (dd009-s8-safety.md, "ARM transient answers and codeless 404s"): each module loads only where the function the
+# capture calls from it is missing, as s8-capacity.ps1 loads the JSON reader, so a harness that already holds them
+# (QDW reaches this file through s8-run-composition) never runs either again or resets its script state.
+if (-not (Test-Path Function:\Read-VLiteS8BoundedBody)) { . (Join-Path $PSScriptRoot 's8-arm-transport.ps1') }
+if (-not (Test-Path Function:\ConvertFrom-VLiteS8Json)) { . (Join-Path $PSScriptRoot 's8-disposable-writer-evidence.ps1') }
 if ([string]::Equals($PSVersionTable.PSEdition, 'Desktop', [StringComparison]::Ordinal)) {
     Add-Type -AssemblyName System.Net.Http
 }

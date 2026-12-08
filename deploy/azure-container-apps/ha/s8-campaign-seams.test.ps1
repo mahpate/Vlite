@@ -88,12 +88,16 @@ $work0Executions = "$($script:VLiteS8Root)/providers/Microsoft.App/jobs/$work0/e
 
 # A fake ARM behind the real transport: each request is recorded, then answered by its "<method> <path>" (an answer, or
 # a scriptblock that returns one), else 404. Refuse (a message, or a scriptblock that throws) fails every request before
-# it is recorded, as a layer that refuses before sending does; Throw fails it after, as a lost answer does.
+# it is recorded, as a layer that refuses before sending does; Throw fails it after, as a lost answer does. Calls counts
+# every send, refused or not. M9 (batch 74): the transport sends a transient or unanswered GET again after a wait, so
+# the world's transports wait in Sleeps, never for real, and the last one built is Transport, whose record
+# (TransportRecord) shows each re-send.
 function New-World {
-    $world = @{ Requests = [Collections.Generic.List[object]]::new(); Throw = ''; Refuse = ''
-        Answers = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) }
+    $world = @{ Requests = [Collections.Generic.List[object]]::new(); Throw = ''; Refuse = ''; Calls = 0; Sleeps = [Collections.Generic.List[object]]::new()
+        Transport = $null; Answers = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) }
     $world.Send = {
         param([string]$Method, [string]$Path, [string]$Body, $Headers)
+        $world.Calls++
         if ($world.Refuse -is [scriptblock]) { $null = & $world.Refuse } elseif ([string]$world.Refuse -ne '') { throw $world.Refuse }
         $world.Requests.Add([ordered]@{ method = $Method; path = $Path; body = $Body; headers = $Headers })
         if ($world.Throw -is [scriptblock]) { $null = & $world.Throw } elseif ([string]$world.Throw -ne '') { throw $world.Throw }
@@ -109,9 +113,25 @@ function New-World {
 function New-Answer([int]$Status, [string]$Body) { return @{ StatusCode = $Status; Body = $Body; Headers = @{} } }
 function Get-Sent($World, [int]$Skip = 0) { return (@($World.Requests | Select-Object -Skip $Skip | ForEach-Object { "$($_.method) $($_.path)" }) -join '|') }
 function New-RunTransport($World, [string[]]$Faults = @($w0, $gw)) {
-    return (New-VLiteS8ArmTransport -Send $World.Send -OwnedIds $owned -RunTokens @($runId) -RunFaultIds $Faults)
+    $sleeps = $World.Sleeps
+    $World.Transport = New-VLiteS8ArmTransport -Send $World.Send -OwnedIds $owned -RunTokens @($runId) -RunFaultIds $Faults -Sleep ({ param($Seconds) $sleeps.Add($Seconds) }.GetNewClosure())
+    return $World.Transport
 }
-function New-PlainTransport($World) { return (New-VLiteS8ArmTransport -Send $World.Send -OwnedIds $owned -RunTokens @($runId)) }
+function New-PlainTransport($World) {
+    $sleeps = $World.Sleeps
+    $World.Transport = New-VLiteS8ArmTransport -Send $World.Send -OwnedIds $owned -RunTokens @($runId) -Sleep ({ param($Seconds) $sleeps.Add($Seconds) }.GetNewClosure())
+    return $World.Transport
+}
+# The transport's record of its re-sends, one "kind method path status=... attempt=... wait=..." per entry, after the
+# first Skip (HA's transport keeps none, so a red run fails on the assertion that reads it).
+function Get-Resent($World, [int]$Skip = 0) {
+    try { return (@(& $World.Transport @{ action = 'TransportRecord' } | Select-Object -Skip $Skip | ForEach-Object { "$($_.kind) $($_.method) $($_.path) status=$($_.status) attempt=$($_.attempt) wait=$($_.wait)" }) -join '|') }
+    catch { return "no record: $($_.Exception.Message)" }
+}
+function Get-RecordCount($World) { try { return @(& $World.Transport @{ action = 'TransportRecord' }).Count } catch { return 0 } }
+function Get-ResentWant([string]$Kind, [string]$Path, [string]$Status, [int]$Count = 6, [int]$Wait = 10) {
+    return (@(for ($i = 1; $i -le $Count; $i++) { "$Kind GET $Path status=$Status attempt=$i wait=$Wait" }) -join '|')
+}
 # A fake log channel: its Send records each URL and answers the next queued answer, else Default; a string answer
 # throws it, and a scriptblock answer is run (it throws, or returns the answer). Its clock is Now, and its sleep moves
 # Now on.
@@ -434,10 +454,12 @@ function Test-SeamsArm {
         Same (Get-Failure { & $seams.ArmGet $case[1] }) "s8_campaign_seam_refused: $($case[0])" "ArmGet refuses its $($case[0])"
     }
     Same "$($world.Requests.Count) $($script:Published.Count)" "$sent $kept" 'a refused read sends and retains nothing'
-    # No answer is no status: a transport exception keeps the request's evidence, and nothing is fabricated.
+    # No answer is no status: a transport exception keeps the request's evidence, and nothing is fabricated. M9 (B), batch
+    # 74: the transport first sends the GET again 6 times, 10 seconds apart, each recorded with its class.
     $world.Throw = 'response body not read before its deadline'
     $read = & $seams.ArmGet @{ kind = 'revisions'; role = 'w0' }
-    Same "$(Get-Keys $read) $(@($read.evidence).Count) $($world.Requests.Count - $sent)" 'evidence 1 1' 'a lost answer: no status, its request kept, one GET'
+    Same "$(Get-Keys $read) $(@($read.evidence).Count) $($world.Requests.Count - $sent)" 'evidence 1 7' 'a lost answer: no status, its request kept, after 7 GETs'
+    Same "[$(Get-Resent $world)] $($world.Sleeps -join ',')" "[$(Get-ResentWant 'no-answer' "$w0/revisions?api-version=$api" 'body deadline')] 10,10,10,10,10,10" 'a lost answer: the transport''s 6 re-sends, recorded, 10 seconds apart'
     Assert ($null -eq (Get-VLiteS8CampaignRevision $read $w0Name $image)) 'S2 reads a lost answer as unreadable'
     $world.Throw = ''
     $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 404 '{"error":{"code":"ResourceNotFound","message":"fixture"}}')
@@ -544,21 +566,29 @@ function Test-SeamsReplicas {
     Same $world.Requests.Count $sent 'no unnamed revision was read'
 
     # Any other answer to the list names none: a lost answer (an allowlisted I/O failure, F1), a 500 with a list body, a
-    # body that is not JSON, a body with no value, or a list that names a further page.
+    # body that is not JSON, a body with no value, or a list that names a further page. M9 (batch 74): the transport sends
+    # the lost list and the 500 again 6 times, 10 seconds apart, recorded, and their last answer still reaches the seam
+    # (the 500 as its status); it sends no other answer again.
+    $list = "$w0/revisions?api-version=$api"
     foreach ($case in @(
-            @('a lost list', { $world.Throw = { throw [IO.IOException]::new('fixture: the connection dropped') } }),
-            @('a 500 with a list body', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 500 $w0List) }),
-            @('a body that is not JSON', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 'not json') }),
-            @('a body with no value', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 '{"values":[]}') }),
-            @('a list in an array', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 ('[' + $w0List + ']')) }),
-            @('a paged list', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 (New-RevisionsBody @(, @($w0Rev, 'true', $image)) ',"nextLink":"https://management.azure.com/x"')) }))) {
+            @('a lost list', { $world.Throw = { throw [IO.IOException]::new('fixture: the connection dropped') } }, "7 [$(Get-ResentWant 'no-answer' $list 'IOException')] "),
+            @('a 500 with a list body', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 500 $w0List) }, "7 [$(Get-ResentWant 'resent' $list '500')] 500"),
+            @('a body that is not JSON', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 'not json') }, '1 [] 200'),
+            @('a body with no value', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 '{"values":[]}') }, '1 [] 200'),
+            @('a list in an array', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 ('[' + $w0List + ']')) }, '1 [] 200'),
+            @('a paged list', { $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 (New-RevisionsBody @(, @($w0Rev, 'true', $image)) ',"nextLink":"https://management.azure.com/x"')) }, '1 [] '))) {
         $world.Throw = ''
         $world.Answers["GET $w0/revisions?api-version=$api"] = (New-Answer 200 $w0List)
         $null = & $seams.ArmGet @{ kind = 'revisions'; role = 'w0' }
         Same (& $seams.ReadReplicas @{ role = 'w0'; revision = $w0Rev }).status 200 "w0's revision is named before $($case[0])"
         & $case[1]
-        $null = & $seams.ArmGet @{ kind = 'revisions'; role = 'w0' }
+        $sent = $world.Requests.Count
+        $recorded = Get-RecordCount $world
+        $world.Sleeps.Clear()
+        $listRead = & $seams.ArmGet @{ kind = 'revisions'; role = 'w0' }
         $world.Throw = ''
+        Same "$($world.Requests.Count - $sent) [$(Get-Resent $world $recorded)] $($listRead['status'])" $case[2] "$($case[0]): its GETs, the transport's re-sends and the status that reached the seam"
+        if ($case[2].StartsWith('7 ', [StringComparison]::Ordinal)) { Same ($world.Sleeps -join ',') '10,10,10,10,10,10' "$($case[0]): the re-sends were 10 seconds apart" }
         Same (Get-Failure { & $seams.ReadReplicas @{ role = 'w0'; revision = $w0Rev } }) $revisionRefusal "$($case[0]) names no revision"
     }
 
@@ -571,8 +601,11 @@ function Test-SeamsReplicas {
     Assert ($null -eq (Get-VLiteS8CampaignReplicas $read $w0Rev)) 'S2 reads a paged replicas list as unreadable'
     $world.Throw = 'response body not read before its deadline'
     $sent = $world.Requests.Count
+    $recorded = Get-RecordCount $world
     $read = & $seams.ReadReplicas @{ role = 'w0'; revision = $w0Rev }
-    Same "$(Get-Keys $read) $(Get-Evidence $read) $($world.Requests.Count - $sent)" "evidence $(Get-RequestRef 'GET' $path) 1" 'a lost replicas answer: no status, its request kept, one GET'
+    # M9 (B), batch 74: after the transport's 6 re-sends of it, recorded.
+    Same "$(Get-Keys $read) $(Get-Evidence $read) $($world.Requests.Count - $sent)" "evidence $(Get-RequestRef 'GET' $path) 7" 'a lost replicas answer: no status, its request kept, after 7 GETs'
+    Same "[$(Get-Resent $world $recorded)]" "[$(Get-ResentWant 'no-answer' $path 'body deadline')]" 'a lost replicas answer: the transport''s 6 re-sends, recorded'
     $world.Throw = ''
 }
 
@@ -950,18 +983,20 @@ $refusalKinds = @(
     @('an oversized ARM answer''s text with a soft hyphen', { throw ('oversized ARM response' + [char]0x00AD) }),
     @('an oversized log answer''s text with a soft hyphen', { throw ('s8_log_refused: oversized' + [char]0x00AD) }))
 $noAnswerKinds = @(
-    @('a body past its deadline', { throw 'response body not read before its deadline' }),
-    @('an HTTP failure', { throw [Net.Http.HttpRequestException]::new('fixture: no route') }),
-    @('an HTTP failure from a .NET call', { $null = [Threading.Tasks.Task]::FromException([Net.Http.HttpRequestException]::new('fixture: no route')).GetAwaiter().GetResult() }),
-    @('an I/O failure from a .NET call', { $null = [Threading.Tasks.Task]::FromException([IO.IOException]::new('fixture: reset')).GetAwaiter().GetResult() }),
-    @('a stream that ended early, a kind of I/O failure', { throw [IO.EndOfStreamException]::new('fixture: ended') }),
-    @('a timeout', { $source = [Threading.CancellationTokenSource]::new(); $source.Cancel(); $null = [Threading.Tasks.Task]::Delay(60000, $source.Token).GetAwaiter().GetResult() }),
-    @('a cancellation', { throw [OperationCanceledException]::new('fixture: cancelled') }),
-    @('a malformed answer', { throw 'malformed ARM response' }),
-    @('an undecodable answer', { throw 'ARM response is not valid UTF-8' }),
+    # The third field: the class the transport records when it sends such a GET again (M9 (B), batch 74), or $null for an
+    # answer that came but can't be used, which it never sends again.
+    @('a body past its deadline', { throw 'response body not read before its deadline' }, 'body deadline'),
+    @('an HTTP failure', { throw [Net.Http.HttpRequestException]::new('fixture: no route') }, 'HttpRequestException'),
+    @('an HTTP failure from a .NET call', { $null = [Threading.Tasks.Task]::FromException([Net.Http.HttpRequestException]::new('fixture: no route')).GetAwaiter().GetResult() }, 'HttpRequestException'),
+    @('an I/O failure from a .NET call', { $null = [Threading.Tasks.Task]::FromException([IO.IOException]::new('fixture: reset')).GetAwaiter().GetResult() }, 'IOException'),
+    @('a stream that ended early, a kind of I/O failure', { throw [IO.EndOfStreamException]::new('fixture: ended') }, 'IOException'),
+    @('a timeout', { $source = [Threading.CancellationTokenSource]::new(); $source.Cancel(); $null = [Threading.Tasks.Task]::Delay(60000, $source.Token).GetAwaiter().GetResult() }, 'OperationCanceledException'),
+    @('a cancellation', { throw [OperationCanceledException]::new('fixture: cancelled') }, 'OperationCanceledException'),
+    @('a malformed answer', { throw 'malformed ARM response' }, $null),
+    @('an undecodable answer', { throw 'ARM response is not valid UTF-8' }, $null),
     # S1: an answer past its size cap was sent and answered, but can't be used: no answer, never a refusal.
-    @('an oversized ARM answer', { throw 'oversized ARM response' }),
-    @('an oversized log answer', { throw 's8_log_refused: oversized' }))
+    @('an oversized ARM answer', { throw 'oversized ARM response' }, $null),
+    @('an oversized log answer', { throw 's8_log_refused: oversized' }, $null))
 function New-RefusalRequest([string]$Job, [string]$Exec, $Query = $null, $When = $notBefore) {
     # A step-refusal read as S2's driver sends it: S2's query for the job and execution, unless one is given.
     if ($null -eq $Query) { $Query = Get-VLiteS8CampaignStepRefusalQuery $Job $Exec }
@@ -1007,20 +1042,27 @@ function Test-SeamsReviewFixes {
             foreach ($kind in $refusalKinds) {
                 $arm = & $newArm $call[4]
                 $sent = $arm.World.Requests.Count
+                $tries = $arm.World.Calls
                 $arm.World.Refuse = $kind[1]
                 Same (Get-Failure { & $call[3] $arm.Seams }) 's8_campaign_seam_refused: arm sender' "$($call[0]) when $($kind[0])"
                 Same "$($arm.World.Requests.Count - $sent) $(Get-Published $arm.Kept)" "0 $(Get-ObjectName (Get-IntentBytes $call[1] $call[2])) application/json" "$($call[0]) when $($kind[0]): nothing sent, its intent alone kept"
+                # M9 (B), batch 74: no refusal is a GET with no answer, so the transport tries it once and never sends it again.
+                Same "$($arm.World.Calls - $tries) [$(Get-Resent $arm.World)]" '1 []' "$($call[0]) when $($kind[0]): tried once, and not in the transport's record"
             }
         }
     }
-    $cases['F1: a lost or unreadable answer to an ARM seam is no status, after one request, with its intent''s evidence'] = {
+    $cases['F1: a lost or unreadable answer to an ARM seam is no status, with its intent''s evidence, after one request, or 7 for a GET the transport sends again'] = {
         foreach ($call in $calls) {
             foreach ($kind in $noAnswerKinds) {
                 $arm = & $newArm $call[4]
                 $sent = $arm.World.Requests.Count
                 $arm.World.Throw = $kind[1]
                 $read = & $call[3] $arm.Seams
-                Same "$(Get-Keys $read) $(Get-Evidence $read) $($arm.World.Requests.Count - $sent)" "evidence $(Get-RequestRef $call[1] $call[2]) 1" "$($call[0]) when $($kind[0])"
+                Same "$(Get-Keys $read) $(Get-Evidence $read)" "evidence $(Get-RequestRef $call[1] $call[2])" "$($call[0]) when $($kind[0])"
+                # M9 (B), batch 74: the transport sends a GET with no answer again 6 times, 10 seconds apart, recorded with its
+                # class; a POST, and an answer that came but can't be used, are sent once.
+                $want = if ($call[1] -ceq 'GET' -and $null -ne $kind[2]) { "7 [$(Get-ResentWant 'no-answer' $call[2] $kind[2])] 10,10,10,10,10,10" } else { '1 [] ' }
+                Same "$($arm.World.Requests.Count - $sent) [$(Get-Resent $arm.World)] $($arm.World.Sleeps -join ',')" $want "$($call[0]) when $($kind[0]): its sends, the transport's re-sends and their waits"
             }
         }
     }
@@ -1454,11 +1496,12 @@ function Test-SeamsExecutions {
         }
         Same "$($box.World.Requests.Count) $($script:Published.Count)" '0 0' 'no refused read sent or retained anything'
     }
-    $cases['E: a lost answer is no status, with its intent''s evidence, after one GET'] = {
+    $cases['E: a lost answer is no status, with its intent''s evidence, after 7 GETs (M9 (B): the transport''s 6 re-sends, recorded)'] = {
         $box = & $newSeams
         $box.World.Throw = { throw [IO.IOException]::new('fixture: the connection dropped') }
         $read = & $box.Seams.ArmGet @{ kind = 'executions'; job = $work0 }
-        Same "$(Get-Keys $read) $(Get-Evidence $read) $($box.World.Requests.Count)" "evidence $(Get-RequestRef 'GET' $work0Executions) 1" 'a lost answer'
+        Same "$(Get-Keys $read) $(Get-Evidence $read) $($box.World.Requests.Count)" "evidence $(Get-RequestRef 'GET' $work0Executions) 7" 'a lost answer'
+        Same "[$(Get-Resent $box.World)] $($box.World.Sleeps -join ',')" "[$(Get-ResentWant 'no-answer' $work0Executions 'IOException')] 10,10,10,10,10,10" 'a lost answer: the transport''s 6 re-sends, recorded, 10 seconds apart'
     }
     $cases['E: the request jobs are the plan''s own; a malformed one refuses the plan'] = {
         $without = & $withResources { param($e) $e | Where-Object { -not [string]::Equals([string]$_['name'], "vha-s8-$runId-drv-suffix-2", [StringComparison]::Ordinal) } }
@@ -1748,7 +1791,7 @@ T21 @@ transport @@ -not $State.Owned.Contains($id) -or @@ $false -or
 T22 @@ transport @@ -not [string]::Equals((Get-VLiteS8ArmType $id), 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) { @@ $false) {
 T23 @@ transport @@ (ConvertTo-VLiteS8ArmRawReply (Invoke-VLiteS8Arm $State 'GET' $path $null)) @@ (ConvertTo-VLiteS8ArmRawReply (Invoke-VLiteS8Arm $State 'POST' $path $null))
 T24 @@ transport @@ $Request['revision'] 'replicas' @@ $Request['revision'] 'replica'
-T25 @@ transport @@ Assert-VLiteS8ArmCampaignRequest $Request @('action') @@ <nothing>
+T25 @@ transport @@ function Get-VLiteS8ArmRunFaultTargets($State, $Request) { @@ function Get-VLiteS8ArmRunFaultTargets($State, $Request) {<n>    function Assert-VLiteS8ArmCampaignRequest { }
 T26 @@ transport @@ [Array]::Sort($targets, [StringComparer]::Ordinal) @@ <nothing>
 T27 @@ transport @@ ([0-9a-f]{12})-(?:w0|gw)\z' @@ ([0-9a-f]{12})-[a-z0-9]+\z'
 T28 @@ transport @@ -not $owned.Contains($id) -or @@ $false -or

@@ -142,6 +142,11 @@ $mutantTable = [ordered]@{
     rowsNone = @('$status = ''(none)''', '$status = ''NOT EXECUTED''')
     rowsOrder = @('foreach ($status in @($script:VLiteS8CampaignStatuses) + @($order)) {', 'foreach ($status in @($order)) {')
     rowsCase = @('$seen = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)', '$seen = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)')
+    # CR-R429-1 (batch 74): the transport's record in run.json.
+    transportRecordRead = @('try { $Record.transportRecord = ConvertTo-VLiteS8RunTransportRecord @(& $inner @{ action = ''TransportRecord'' }) }', 'try { $Record.transportRecord = @() }')
+    transportRecordError = @('catch { $Record.transportRecord = $null; $Record.transportRecordError = [string]$_.Exception.Message }', 'catch { }')
+    transportRecordEntry = @('if ($entry -isnot [Collections.IDictionary]) { throw ''s8_run_refused: transport record: entry'' }', '$null = 0')
+    transportRecordField = @('if ($key -isnot [string] -or ($null -ne $value -and $value -isnot [string] -and $value -isnot [int] -and $value -isnot [long])) {', 'if ($false) {')
 }
 if ($Mutants) {
     $ErrorActionPreference = 'Continue'
@@ -843,8 +848,15 @@ try {
     $savedProbe = $script:VLiteS8ActorProbe
     try {
         $script:VLiteS8ActorProbe = { param([string]$GoMode, [string]$CandidateSha) $probeBox.seen = "$GoMode $CandidateSha"; @{ objectId = 'x' } }.GetNewClosure()
-        $calls = @{ n = 0 }
-        $case = Invoke-Case -Options @{ CallProbe = $true } -Transport ({ param($Request) $calls.n++ }.GetNewClosure())
+        $calls = @{ n = 0; record = 0 }
+        # CR-R429-1: the transport's record, which Run reads once at R14 from the transport itself; the stub counts that read
+        # apart from its requests.
+        $transportRecord = @([ordered]@{ kind = 'resent'; method = 'GET'; path = '/fixture/a?api-version=1'; status = 503; attempt = 1; retryAfter = $null; wait = 10 },
+            [ordered]@{ kind = 'no-answer'; method = 'GET'; path = '/fixture/a?api-version=1'; status = 'body deadline'; attempt = 2; retryAfter = '3'; wait = [long]10 })
+        $case = Invoke-Case -Options @{ CallProbe = $true } -Transport ({
+                param($Request)
+                if ([string]::Equals([string]$Request['action'], 'TransportRecord', [StringComparison]::Ordinal)) { $calls.record++; return $transportRecord }
+                $calls.n++ }.GetNewClosure())
     } finally { $script:VLiteS8ActorProbe = $savedProbe }
     $o = $case.Outcome
     $s = $case.State
@@ -903,6 +915,10 @@ try {
     Same "$($runFile.phase2ResultSha256) $($runFile.campaign.sha256) $($runFile.campaign.outcome)" "$($o.phase2Result) $($o.campaignRecord) done" 'R14: run.json names phase 2''s result and campaign.json'
     Same "$($runFile.export.folder) $($runFile.observations.processesStopped) $($runFile.cleanupElapsedSeconds) $($runFile.cleanupOverrun)" 'export-1 True 60 False' 'R14: run.json''s export, observations and cleanup time'
     Same "$($runFile.outcome.status) $($runFile.outcome.azureCalls)" 'S8_RUN_DONE 6' 'R14: run.json keeps the outcome'
+    # CR-R429-1 (batch 74): run.json keeps the ARM transport's record of its re-sends, read once from the transport itself
+    # and never counted as a request.
+    Same "$($calls.record) $($o.azureCalls) $($calls.n)" '1 6 6' 'R14: the transport''s record is read once, and is no request'
+    Same "$(ConvertTo-VLiteS8Canonical $runFile['transportRecord']) [$($runFile['transportRecordError'])]" "$(ConvertTo-VLiteS8Canonical $transportRecord) []" 'R14: run.json keeps the transport''s record of its re-sends'
     Same ([string]$case.Record.schema) 'vlite.s8-run/1' 'Record holds run.json''s content for the caller'
     # Export and cleanup: the exporter's export, the run folder, and the executions observed ended.
     Same "$($s.Args.Exporter.OutputRoot)" (Join-Path $case.Run.Folder 'export-1') 'R13: the export goes into the run folder''s next export folder'
@@ -988,6 +1004,27 @@ try {
     Same "$($case.Outcome.cleanup) $((Read-Json (Join-Path $case.Run.Folder 'run.json')).cleanupOverrun)" 'done True' 'a cleanup past its allowance is recorded'
     $case = Invoke-Case -Options @{ CleanupAdvance = 7200 }
     Same "$((Read-Json (Join-Path $case.Run.Folder 'run.json')).cleanupElapsedSeconds) $((Read-Json (Join-Path $case.Run.Folder 'run.json')).cleanupOverrun)" '7200 False' 'a cleanup of exactly its allowance is no overrun'
+    # CR-R429-1 (batch 74): a transport record that can't be read or kept is named in run.json, never a stop: run.json is
+    # still written, and the outcome is the run's own.
+    foreach ($item in @(
+        @('a record that throws', { throw 'fixture: no record' }, 'fixture: no record'),
+        @('a record entry that is not a dictionary', { 'not an entry' }, 's8_run_refused: transport record: entry'),
+        @('a transport that answers the record with null', { $null }, 's8_run_refused: transport record: entry'),
+        @('a record value that is a script block', { [ordered]@{ kind = 'resent'; wait = { 'a script block' } } }, 's8_run_refused: transport record: field'),
+        @('a record value that is a list', { [ordered]@{ kind = 'resent'; status = @(503) } }, 's8_run_refused: transport record: field')
+    )) {
+        $answer = $item[1]
+        $case = Invoke-Case -Transport ({
+                param($Request)
+                if ([string]::Equals([string]$Request['action'], 'TransportRecord', [StringComparison]::Ordinal)) { return (& $answer) } }.GetNewClosure())
+        $runPath = Join-Path $case.Run.Folder 'run.json'
+        Assert ([IO.File]::Exists($runPath) -and $case.Outcome.run -is [string] -and [string]::Equals($case.Outcome.run, (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($runPath))), [StringComparison]::Ordinal)) "R14: $($item[0]): run.json is still written"
+        $runFile = Read-Json $runPath
+        Same "$($case.Failure)|$($case.Outcome.status)|$(Get-VLiteS8RunModeExitCode $case.Outcome)|$($null -eq $runFile['transportRecord'])|$($runFile['transportRecordError'])" "|S8_RUN_DONE|0|True|$($item[2])" "R14: $($item[0]) is named in run.json, never a stop"
+    }
+    $case = Invoke-Case -Transport ({ param($Request) if ([string]::Equals([string]$Request['action'], 'TransportRecord', [StringComparison]::Ordinal)) { return @() } })
+    $runFile = Read-Json (Join-Path $case.Run.Folder 'run.json')
+    Same "$(ConvertTo-VLiteS8Canonical $runFile['transportRecord']) [$($runFile['transportRecordError'])]" '[] []' 'R14: a transport that re-sent nothing: an empty record'
 
     # --- 13. The exit code (Q9) and the rows ---------------------------------------------------------------------------
     $base = Invoke-Case
