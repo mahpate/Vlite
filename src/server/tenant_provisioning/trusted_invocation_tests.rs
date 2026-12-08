@@ -18,6 +18,7 @@ use crate::server::{
     reader_apply::no_readers::{Category, Code, Outcome},
     tenant_provisioning::{
         DataDisposition,
+        d9_readers::policy::PolicyStatus,
         landed_fixture::Landed,
         no_reader_sources::{C4Stage, SuffixLiveStage, VerifiedCampaignC4},
         suffix_context::{self, QualifiedSuffixRunner, StagedC4, StagedSuffix, verify_stage},
@@ -1592,9 +1593,9 @@ fn item8_g_verifies_the_target_against_the_bytes_connect_read() {
 ///   and this fixture retained none.
 /// - S3's provenance derives the acceptance key, and this binding is
 ///   outside G's S8 domain. Its WP-B1 reader finds no seed authorization.
-///   Its prerequisite reader is under the compiled W1b, a draft, but for
-///   `s2-c`, this row's, S2's live member fact is read first, and it finds
-///   the successor pending.
+///   Its prerequisite reader is under the compiled W1b, but for `s2-c`,
+///   this row's, S2's live member fact is read first, and it finds the
+///   successor pending.
 /// - S7's reader reads the candidate's retained W2 result, and this
 ///   fixture retained none.
 /// - S2's `runtime` reads W7, and this fixture retained none. Its capacity
@@ -3298,16 +3299,45 @@ fn p5_authorize_checks_both_retained_policies_and_w5s_markers() {
     }
 }
 
-/// P5: G's `authorize` is under this binary's compiled W1a and W1b. The
-/// compiled W1b is a draft, so it refuses before any other check, even for
-/// a candidate that retained an approved copy. Approving W1b (the
-/// coordinator lands `approved` bytes) updates this pin, as it does P1's
-/// `committed_draft_refuses_before_other_checks`.
+/// Whether this binary's compiled W1b is approved: the tests that read it
+/// through the production trait expect what each status refuses, as
+/// `live_s3`'s `p5_s3_prerequisite_reads_the_compiled_acceptor_policy` does.
+fn compiled_w1b_approved() -> bool {
+    super::acceptor_policy().unwrap().status == PolicyStatus::Approved
+}
+
+/// P5: G's `authorize`, through the production trait, is under this
+/// binary's compiled W1a and W1b, never a candidate's own copy. The
+/// fixture's candidate passes under the approved copy it retained, which is
+/// rewritten for its actor. The trait still refuses it: at the draft check,
+/// before any other, while the compiled W1b is a draft; and once it is
+/// approved, because that copy is not the compiled bytes. So a trait that
+/// authorized under the retained copy fails here under either status. An
+/// explicit draft refuses before any other check, whatever the compiled
+/// status.
 #[test]
 fn p5_authorize_is_under_the_compiled_draft_policy() {
     let world = World::new();
-    let (invocation, _, candidate, acceptor) = authorized(&world);
+    let (invocation, approved, candidate, acceptor) = authorized(&world);
+    invocation
+        .authorize_under(&approved, super::PRODUCER_POLICY, &candidate, &acceptor)
+        .expect("the candidate passes under the approved copy it retained");
     let error = refused(LiveBindings::authorize(&invocation, &candidate, &acceptor));
+    assert_eq!(error.code, "qualification_missing");
+    let expected = if compiled_w1b_approved() {
+        "retained acceptor policy differs from compiled bytes"
+    } else {
+        "acceptor policy is a draft"
+    };
+    assert!(error.message.contains(expected), "{}", error.message);
+
+    let mut policy: Value = serde_json::from_slice(&approved).unwrap();
+    policy["status"] = json!("draft");
+    let draft = serde_json::to_vec(&policy).unwrap();
+    let mut drafted = candidate;
+    drafted.acceptor_policy = world.retain(&draft, "application/json");
+    let error =
+        refused(invocation.authorize_under(&draft, super::PRODUCER_POLICY, &drafted, &acceptor));
     assert_eq!(error.code, "qualification_missing");
     assert!(
         error.message.contains("acceptor policy is a draft"),
@@ -3460,15 +3490,35 @@ fn p5_d9_connects_from_its_target_files_and_assembles_at_publication() {
 /// of the retained evidence, which every kind gets. In mode (b), `s2-c`
 /// refuses unless the claimed successor is a disposable-v1 writer of the
 /// admitted file running the binding's executable. A successor that is,
-/// and mode (a), which has no live fact, reach P4's check, which the
-/// compiled draft W1b refuses. `s3-b2` and `cr-s4-1` read no live fact.
-/// The world is S2's owner fixture (`live_s2::tests::S2`).
+/// and mode (a), which has no live fact, reach P4's check. `s3-b2` and
+/// `cr-s4-1` read no live fact. The world is S2's owner fixture
+/// (`live_s2::tests::S2`).
+///
+/// P4's refusal is the compiled W1b's. A draft refuses at its status. An
+/// approved one refuses evidence that names a semantic digest, before it
+/// reads anything, so each prerequisite here names one, and every path that
+/// reaches P4 refuses in P4's own words under either status.
+///
+/// The order shows in which refusal wins, under either status. P4 refuses
+/// each prerequisite here by itself, so `s2-c` refusing with S2's fact means
+/// the fact was read first. The successor that passes the fact then
+/// reaches P4's refusal.
 #[test]
 fn p5_s2c_reads_s2s_live_fact_then_p4s_check() {
     use super::live_s2::tests::{CLAIMED, OTHER, S2, bound};
     const FACT: &str = "s2-c: the claimed successor is not a disposable-v1 writer of the admitted file and the binding's binary";
-    const P4: &str = "D9 prerequisite acceptor policy is not approved";
-    let candidate = candidate();
+    let p4 = if compiled_w1b_approved() {
+        "D9 prerequisite evidence carries a semantic digest nothing verifies"
+    } else {
+        "D9 prerequisite acceptor policy is not approved"
+    };
+    let mut candidate = candidate();
+    for prerequisite in &mut candidate.prerequisites {
+        prerequisite.evidence.semantic_digest = Some(qualification::SemanticDigest {
+            protocol: prerequisite.protocol.clone(),
+            value: "5".repeat(64),
+        });
+    }
     let [s2c, s3b2, crs41] = &candidate.prerequisites;
     assert_eq!(
         [s2c.kind, s3b2.kind, crs41.kind],
@@ -3490,12 +3540,12 @@ fn p5_s2c_reads_s2s_live_fact_then_p4s_check() {
     };
     let other = S2::new().claimed(OTHER, CLAIMED);
     refuses(&other.work(), s2c, FACT);
-    refuses(&other.work(), s3b2, P4);
-    refuses(&other.work(), crs41, P4);
+    refuses(&other.work(), s3b2, p4);
+    refuses(&other.work(), crs41, p4);
     let running = S2::new().claimed(&bound(), CLAIMED);
-    refuses(&running.work(), s2c, P4);
+    refuses(&running.work(), s2c, p4);
     let seeded = S2::new().seeded();
-    refuses(&seeded.publication(&seeded.retained()), s2c, P4);
+    refuses(&seeded.publication(&seeded.retained()), s2c, p4);
 }
 
 /// DD-009 decision 41 W6, step `suffix`: `work --suffix-request <n>`'s

@@ -450,7 +450,8 @@ function Read-VLiteS8RecordJson([string]$Root, $Record, [string]$Label) {
         $bytes = Read-VLiteS8RecordBytes $Root $Record $Label
         try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) } catch { throw "$Label is not UTF-8 text" }
     } else { $text = Read-VLiteS8RecordText $Root $Record $Label }
-    try { $value = ConvertFrom-VLiteS8Json $text } catch { throw "$Label is not valid JSON: $($_.Exception.Message)" }
+    # Batch 72b review F3: a fixed refusal, since the parser's error repeats the text it stopped at (a key or a value).
+    try { $value = ConvertFrom-VLiteS8Json $text } catch { throw "$Label is not valid JSON" }
     if ($imageReceipt) {
         $canonical = [Text.Encoding]::UTF8.GetString((ConvertTo-VLiteS8ImageReceiptBytes $value))
         if (-not [string]::Equals($text, $canonical, [StringComparison]::Ordinal)) {
@@ -644,7 +645,7 @@ function Get-VLiteS8PhaseOnePlanBytes([string]$Root, $Record, [string]$PlanSha25
     # Foundation ruling (ii): phase 1's plan hash is its s8-image-inputs manifest's canonical bytes (New-VLiteS8ImagePlan),
     # so image.phase1Inputs must be that manifest. Its canonical bytes are what the checkpoint retains as phase1_plan.
     $text = Read-VLiteS8RecordText $Root $Record 'image.phase1Inputs'
-    try { $value = ConvertFrom-VLiteS8Json $text } catch { throw "image.phase1Inputs is not valid JSON: $($_.Exception.Message)" }
+    try { $value = ConvertFrom-VLiteS8Json $text } catch { throw 'image.phase1Inputs is not valid JSON' }
     # ConvertFrom-VLiteS8Json yields a top-level array's items, so only the text tells an object from an array of one.
     if (-not $text.TrimStart().StartsWith('{', [StringComparison]::Ordinal) -or $value -isnot [Collections.IDictionary]) {
         throw 'image.phase1Inputs must be a JSON object'
@@ -668,17 +669,21 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     $ids = $Context.ids
     if ($Body -isnot [Collections.IDictionary]) { throw "$label must be a JSON object" }
     # PSBase: a body field named keys would otherwise stand in for the body's own keys. L3-N1: the refusal names no field.
+    # Batch 72b review F1: membership and every exact value below compare ordinally, as strings. PowerShell's -ceq, -cne,
+    # -cin and -cnotin compare text by culture, which ignores characters such as U+00AD, U+200D, U+2060, U+FEFF and
+    # U+0000, and -cne against a one-element list filters the list.
+    $top = [string[]]@('name', 'location', 'tags', 'identity', 'properties')
     foreach ($key in @($Body.PSBase.Keys)) {
-        if ([string]$key -cnotin @('name', 'location', 'tags', 'identity', 'properties')) {
+        if ([Array]::IndexOf($top, [string]$key) -lt 0) {
             throw "$label unsupported field: templates.ps1 generates only name, location, tags, identity and properties at a body's top level, and no other field is admitted (L3-N1)"
         }
     }
     $job = $Role -ceq 'drv'
     $resourceId = if ($job) { $ids.job } else { $ids.apps[$Role] }
-    if ($Body.Contains('name') -and $Body.name -cne $resourceId.Substring($resourceId.LastIndexOf('/') + 1)) {
+    if ($Body.Contains('name') -and -not (Test-VLiteS8Text $Body.name $resourceId.Substring($resourceId.LastIndexOf('/') + 1))) {
         throw "$label name is not the planned resource"
     }
-    if ($Body.location -cne $script:VLiteS8Location) { throw "$label location must be $script:VLiteS8Location" }
+    if (-not (Test-VLiteS8Text $Body.location $script:VLiteS8Location)) { throw "$label location must be $script:VLiteS8Location" }
     if ($Body.Contains('tags')) {
         if ($Body.tags -isnot [Collections.IDictionary]) { throw "$label tags must be an object" }
         if (@($Body.tags.Keys | Where-Object { $_ -like 'vliteMeasurement*' }).Count) {
@@ -686,18 +691,24 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
         }
     }
     $identity = $Body.identity
-    if ($identity -isnot [Collections.IDictionary] -or $identity.type -cne 'UserAssigned' -or
+    if ($identity -isnot [Collections.IDictionary] -or -not (Test-VLiteS8Text $identity.type 'UserAssigned') -or
         $identity.userAssignedIdentities -isnot [Collections.IDictionary] -or
-        @($identity.userAssignedIdentities.Keys).Count -ne 1 -or
-        @($identity.userAssignedIdentities.Keys)[0] -cne $ids.identities[$Role]) { throw "$label must use only its run identity" }
+        @($identity.userAssignedIdentities.PSBase.Keys).Count -ne 1 -or
+        -not (Test-VLiteS8Text ([string]@($identity.userAssignedIdentities.PSBase.Keys)[0]) $ids.identities[$Role])) { throw "$label must use only its run identity" }
+    # Batch 72b review (coordinator ruling): every field name and text value of the body is printable ASCII, as
+    # templates.ps1 generates it, so no invisible or other character can carry a literal past an exact check. It follows
+    # the top-level checks above, and the refusal names no field and no value.
+    if (-not (Test-VLiteS8PrintableAscii $Body)) {
+        throw "$label must hold only printable ASCII (0x20-0x7E) in every field name and text value, as templates.ps1 generates it: an invisible or other character could carry a literal past the exact checks (batch 72b review)"
+    }
     $properties = $Body.properties
     if ($properties -isnot [Collections.IDictionary] -or $properties.configuration -isnot [Collections.IDictionary] -or
         $properties.template -isnot [Collections.IDictionary]) { throw "$label needs properties.configuration and properties.template" }
     $environmentKeys = @(@('managedEnvironmentId', 'environmentId') | Where-Object { $properties.Contains($_) })
-    if ($environmentKeys.Count -ne 1 -or $properties[$environmentKeys[0]] -cne $script:VLiteS8EnvironmentId) {
+    if ($environmentKeys.Count -ne 1 -or -not (Test-VLiteS8Text $properties[$environmentKeys[0]] $script:VLiteS8EnvironmentId)) {
         throw "$label must target the reused qual environment (decision 20i)"
     }
-    if ($properties.Contains('workloadProfileName') -and $properties.workloadProfileName -cne 'Consumption') {
+    if ($properties.Contains('workloadProfileName') -and -not (Test-VLiteS8Text $properties.workloadProfileName 'Consumption')) {
         throw "$label must use the environment's Consumption workload profile"
     }
     $configuration = $properties.configuration
@@ -716,7 +727,7 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     }
     if ($job) {
         $manual = $configuration.manualTriggerConfig
-        if ($configuration.triggerType -cne 'Manual' -or $configuration.Contains('ingress') -or
+        if (-not (Test-VLiteS8Text $configuration.triggerType 'Manual') -or $configuration.Contains('ingress') -or
             -not (Test-VLiteS8Int $configuration.replicaRetryLimit 0 0) -or $manual -isnot [Collections.IDictionary] -or
             -not (Test-VLiteS8Int $manual.parallelism 1 1) -or -not (Test-VLiteS8Int $manual.replicaCompletionCount 1 1)) {
             throw "$label must be one manual execution: parallelism 1, completions 1, retries 0, no ingress"
@@ -734,12 +745,12 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     }
     $containers = $template.containers
     if ($containers -isnot [array] -or $containers.Count -ne 1 -or $containers[0] -isnot [Collections.IDictionary] -or
-        $containers[0].name -cne 'vlite') { throw "$label must have a single vlite container" }
+        -not (Test-VLiteS8Text $containers[0].name 'vlite')) { throw "$label must have a single vlite container" }
     $container = $containers[0]
-    if ($container.image -cne $Context.imageReference) { throw "$label image must be the phase-1 digest" }
+    if (-not (Test-VLiteS8Text $container.image $Context.imageReference)) { throw "$label image must be the phase-1 digest" }
     # The role checks below read args, so they see the whole command line only when command is the server alone.
     $command = $container.command
-    if ($command -isnot [array] -or $command.Count -ne 1 -or $command[0] -cne $script:VLiteS8ServerCommand) {
+    if ($command -isnot [array] -or $command.Count -ne 1 -or -not (Test-VLiteS8Text $command[0] $script:VLiteS8ServerCommand)) {
         throw "$label command must be exactly [`"$script:VLiteS8ServerCommand`"]: no shell and no flags outside args"
     }
     $environment = @()
@@ -795,7 +806,10 @@ function Assert-VLiteS8Body([string]$Role, $Body, [Collections.IDictionary]$Cont
     if ($template.Contains('volumes')) { $volumes = $template.volumes }
     if ($volumes -isnot [array]) { throw "$label volumes must be an array" }
     foreach ($volume in $volumes) {
-        if ($volume -isnot [Collections.IDictionary] -or $volume.storageType -cnotin @('Secret', 'EmptyDir')) {
+        # The review of 4b4b8443, N1: the storage type is one string, compared ordinally. -cnotin compared a one-element
+        # list as its text, so ["EmptyDir"] passed here, and the shape check and Get-VLiteS8DataVolume took it as EmptyDir.
+        if ($volume -isnot [Collections.IDictionary] -or
+            -not ((Test-VLiteS8Text $volume.storageType 'Secret') -or (Test-VLiteS8Text $volume.storageType 'EmptyDir'))) {
             throw "$label volume storage must be Secret or EmptyDir (no file shares)"
         }
         if ($volume.storageType -ceq 'Secret') {
@@ -846,6 +860,24 @@ function Test-VLiteS8Text($Value, [string]$Expected) {
     return ($Value -is [string] -and [string]::Equals($Value, $Expected, [StringComparison]::Ordinal))
 }
 
+function Test-VLiteS8PrintableAscii($Value, [int]$Depth = 0) {
+    # Batch 72b review: every field name and text value, at every level and in every list, is 0x20-0x7E. A code-point
+    # range, so no culture's rules apply. Nesting deeper than any template body refuses.
+    if ($Depth -gt 32) { return $false }
+    if ($Value -is [string]) { return [regex]::IsMatch($Value, '\A[\x20-\x7E]*\z') }
+    if ($Value -is [Collections.IDictionary]) {
+        foreach ($key in @($Value.PSBase.Keys)) {
+            if (-not (Test-VLiteS8PrintableAscii ([string]$key) ($Depth + 1)) -or
+                -not (Test-VLiteS8PrintableAscii $Value[$key] ($Depth + 1))) { return $false }
+        }
+        return $true
+    }
+    if ($Value -is [array]) {
+        foreach ($item in $Value) { if (-not (Test-VLiteS8PrintableAscii $item ($Depth + 1))) { return $false } }
+    }
+    return $true
+}
+
 function Assert-VLiteS8BodyFields($Value, [string]$Path, [string]$Where, [Collections.IDictionary]$Fields, [string]$Label) {
     # L3-N1: one object of a body holds only its path's fields, and each field that is an object, or a list of them, in
     # templates.ps1's shape is walked in turn. $Where is the place a refusal names: never a field's name or a value.
@@ -853,10 +885,11 @@ function Assert-VLiteS8BodyFields($Value, [string]$Path, [string]$Where, [Collec
     if ($Where) { $at = "$Label $Where" }
     if ($Value -isnot [Collections.IDictionary]) { throw "$at must be an object, as templates.ps1 generates it (L3-N1)" }
     $allowed = [string[]]@($Fields[$Path])
-    # PSBase: a field named keys would otherwise stand in for the object's own keys.
+    # PSBase: a field named keys would otherwise stand in for the object's own keys. Batch 72b review F1: ordinal
+    # membership, since -cnotcontains compares by culture and so ignores characters such as U+00AD and U+200D.
     foreach ($key in @($Value.PSBase.Keys)) {
         $name = [string]$key
-        if ($allowed -cnotcontains $name) {
+        if ([Array]::IndexOf($allowed, $name) -lt 0) {
             throw "$at has an unsupported field: templates.ps1 generates only $($allowed -join ', ') there for this role, and no other field is admitted, so no literal reaches the plan, its output or evidence (L3-N1)"
         }
         $child = $name
@@ -985,7 +1018,8 @@ function Assert-VLiteS8BodyShape([string]$Role, $Body, [Collections.IDictionary]
         }
     }
     # The volumes are templates.ps1's for the role: the vlite-config Secret volume, and for w0 and drv the vlite-data
-    # EmptyDir, each once and mounted once at its path.
+    # EmptyDir, each once and mounted once at its path. Assert-VLiteS8Body admitted only the strings Secret and EmptyDir as
+    # a storage type, so a volume that is not the Secret one here is the EmptyDir.
     $named = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($volume in @($template.volumes)) {
         $expected = @('vlite-data', 'name,storageType')
@@ -1010,6 +1044,9 @@ function Assert-VLiteS8BodyShape([string]$Role, $Body, [Collections.IDictionary]
         $resources = $container.resources
         $cpu = $resources.cpu
         $valid = (Get-VLiteS8SortedKeys $resources) -ceq 'cpu,memory' -and ($cpu -is [int] -or $cpu -is [long] -or $cpu -is [double] -or $cpu -is [decimal])
+        # Batch 72b review F3: within the pairs' range as a double first, so a NaN, infinite or huge count is never cast
+        # to decimal, whose error repeats the value.
+        if ($valid) { $valid = [double]$cpu -ge 0.25 -and [double]$cpu -le 2 }
         if ($valid) {
             # templates.ps1's Consumption pairs: 0.25 to 2 vCPUs in steps of 0.25, and twice that in Gi, written either way.
             $cores = [decimal]$cpu
