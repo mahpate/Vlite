@@ -1862,17 +1862,34 @@ Case 'R2b runner: a target whose readback cleanup would not own is refused befor
 function Test-TransportRunner([switch]$Live) {
     # The runner through the real bounded transport over the fake ARM. Live: the fake answers as the live providers did
     # (Add-LiveProviders, shape probe M6), and each probe is recorded and none stops; otherwise each PUT is honoured.
+    # L3 (batch 74): live, a job's probe re-PUT answers 201 with an Azure-AsyncOperation and Retry-After 15, and that
+    # operation's first poll answers Succeeded (samples\job-probe-inm.json and job-probe-im.json, each with its
+    # op-poll1; the URL's signature query, redacted there, is a fixture's). Each is waited out: 15 seconds, then one GET.
     $fake = New-Fake $script:Ledger
     if ($Live) { $null = Add-LiveProviders $fake }
     $creations = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $sent = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $puts = [Collections.Generic.List[object]]::new()
+    $jobId = $script:Ids.job
+    $operationRoot = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.App/locations/westus2/containerappsjobOperationStatuses"
+    $operationQuery = '?api-version=2024-03-01&azureAsyncOperation=true&t=fixture&c=fixture&s=fixture&h=fixture'
+    $jobOperations = @{ 'If-None-Match' = '44cce480-3fb2-46ca-8949-7fbb4fa66de2'; 'If-Match' = '8885607c-5d9b-494b-9213-60bc84547da7' }
+    $jobStarts = @{ '44cce480-3fb2-46ca-8949-7fbb4fa66de2' = '2026-12-08T01:40:08.4915654'; '8885607c-5d9b-494b-9213-60bc84547da7' = '2026-12-08T01:40:16.7788565' }
+    $operationGets = [Collections.Generic.List[string]]::new()
+    $sleeps = [Collections.Generic.List[int]]::new()
     $send = {
         param($Method, $Path, $Body, $Headers)
         $id = $Path.Split('?')[0]
         if ($Method -ceq 'GET' -and $Path -cmatch '/(revisions|executions)\?') {
             $items = @(& $fake.Seams.ArmList $Path)
             return @{ StatusCode = 200; Body = (ConvertTo-ArmJson @{ value = $items }); Headers = @{} }
+        }
+        if ($Method -ceq 'GET' -and $Path.StartsWith("$operationRoot/", [StringComparison]::Ordinal)) {
+            $operationGets.Add($Path)
+            $operationName = $id.Substring($id.LastIndexOf('/') + 1)
+            Assert ($Live -and $jobStarts.ContainsKey($operationName)) "an operation GET no live job probe named: $Path"
+            return @{ StatusCode = 200; Headers = @{}
+                Body = ('{"id":"' + $id + '","name":"' + $operationName + '","status":"Succeeded","startTime":"' + $jobStarts[$operationName] + '"}') }
         }
         if ($Method -ceq 'GET') {
             $answer = & $fake.Seams.ArmGet $Path
@@ -1889,9 +1906,14 @@ function Test-TransportRunner([switch]$Live) {
         }
         $puts.Add(@{ id = $id; identical = [string]::Equals($Body, $sent[$id], [StringComparison]::Ordinal) })
         $answer = & $fake.Seams.ArmProbePut $id $fake.Creation[$id].operationId $name $Headers[$name]
-        return @{ StatusCode = [int]$answer.status; Body = (Get-Text $answer.bytes); Headers = @{} }
+        $answerHeaders = @{}
+        if ($Live -and $id -ceq $jobId) {
+            $answerHeaders = @{ 'Azure-AsyncOperation' = "https://management.azure.com$operationRoot/$($jobOperations[$name])$operationQuery"; 'Retry-After' = '15' }
+        }
+        return @{ StatusCode = [int]$answer.status; Body = (Get-Text $answer.bytes); Headers = $answerHeaders }
     }.GetNewClosure()
-    $transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $script:TargetIds -Sleep { throw 'probe must never poll' }
+    $sleep = $(if ($Live) { { param($Seconds) $sleeps.Add($Seconds) }.GetNewClosure() } else { { throw 'probe must never poll' } })
+    $transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $script:TargetIds -Sleep $sleep
     # Phase 2's creates through this same transport; the registry is phase 1's, created in another process.
     foreach ($id in @($script:TargetIds | Select-Object -Skip 1)) {
         $creations[$id] = ConvertTo-VLiteS8Canonical (New-Document (Get-Record $id))
@@ -1912,12 +1934,21 @@ function Test-TransportRunner([switch]$Live) {
             Assert ($records[$i].status -eq $status -and $records[$i].errorCode -ceq '' -and $records[$i].unknownOutcome -eq $false -and
                 @($records[$i].changes).Count -eq 0) "transport lost the live answer of $($records[$i].type) $($records[$i].kind): $(ConvertTo-VLiteS8Canonical $records[$i])"
             Assert ($records[$i].outcome -ceq $(if ($role) { 'answer' } else { 'ignored' })) 'transport changed the live probe outcome'
+            # L3: only the job's probe names an operation, waited out to Succeeded; no other type's names one.
+            $waited = $(if ($records[$i].type -ceq $script:Job) { $records[$i].operationKind -ceq 'AzureAsyncOperation' -and $records[$i].operationOutcome -ceq 'Succeeded' }
+                else { $null -eq $records[$i].operationKind -and $null -eq $records[$i].operationOutcome })
+            Assert ($waited -and $null -eq $records[$i].operationError) "transport lost the live operation of $($records[$i].type) $($records[$i].kind): $(ConvertTo-VLiteS8Canonical $records[$i])"
         } else {
             Assert ($records[$i].status -eq 412 -and $records[$i].errorCode -ceq 'PreconditionFailed' -and $records[$i].unknownOutcome -eq $false) 'transport lost ARM answer'
             Assert ($records[$i].outcome -ceq $(if ($role) { 'answer' } else { 'honoured' })) 'transport changed probe outcome'
         }
     }
     Assert ($sent.Count -eq 6 -and @($sent.Keys | Where-Object { $sent[$_] -cne $creations[$_] }).Count -eq 0) 'the creates were not sent as given'
+    if ($Live) {
+        $polled = "$operationRoot/$($jobOperations['If-None-Match'])$operationQuery $operationRoot/$($jobOperations['If-Match'])$operationQuery"
+        Assert (($operationGets -join ' ') -ceq $polled) "the live job probes' operations were not each polled once, in probe order (polled: $($operationGets -join ' '))"
+        Assert ((@($sleeps) -join ',') -ceq '15,15') "the live job probes did not each wait the 15 seconds their Retry-After names, once (slept '$(@($sleeps) -join ',')')"
+    }
 }
 Case 'R2b seams and runner use the real bounded transport over fake ARM, PUTting each creation''s own bytes (F1, F2)' { Test-TransportRunner }
 Case 'R2b seams and runner over the real bounded transport, as the live providers answered: each probe recorded, none stopping (shape probe M6)' { Test-TransportRunner -Live }
@@ -2154,6 +2185,8 @@ M13 @@ qualify-disposable-writer.ps1 @@ $parsed = [DateTimeOffset]::TryParseExac
 M14 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn' } @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn'; $created = Get-VLiteS8SafetyProbeKey $properties 'createdOn'; if ($null -ne $created) { $properties.Remove($created) } }
 M15 @@ s8-safety-probes.ps1 @@ ($null -eq $resources[$key] -or  @@ (
 M16 @@ s8-safety-probes.ps1 @@  -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0)) @@ )
+L01 @@ s8-arm-transport.ps1 @@ if ($Response.Headers['Azure-AsyncOperation']) { $url = [string]$Response.Headers['Azure-AsyncOperation']; $kind = 'AzureAsyncOperation' } @@ if ($false) { $url = [string]$Response.Headers['Azure-AsyncOperation']; $kind = 'AzureAsyncOperation' }
+L02 @@ s8-arm-transport.ps1 @@ try { $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers } @@ try { $outcome = Wait-VLiteS8ArmOperation $State $url $kind @{} }
 '@
     $changes = @(foreach ($line in ($table -split "`r?`n")) { if ($line.Trim()) { ,($line -split ' @@ ') } })
     foreach ($change in $changes) { if ($change.Count -ne 4) { throw "Malformed mutant line: $($change -join ' @@ ')" } }
