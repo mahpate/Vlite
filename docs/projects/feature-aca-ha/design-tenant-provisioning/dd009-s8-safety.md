@@ -923,8 +923,10 @@ Mutants:
 Residuals:
 - The probe path's `Wait-VLiteS8ArmProbeOperation` still waits out a 2xx's `Location`. M2 changed
   the create path's rule, not the probe's, and no live re-PUT named a `Location`.
-- `s8-plan-commands.ps1`'s probe comment still says any 2xx stops the probing. Batch 73's
-  remainder doesn't edit that file (S3 owns it), so batch 74 updates it.
+- `s8-plan-commands.ps1`'s probe comment said any 2xx stops the probing; batch 73's remainder
+  didn't edit that file (S3 owns it). Batch 74 (S3's B2, `991640cf`) restates it, and the poll's
+  `when` that Plan prints in its `rehearsal=` line is now:
+  `"when":"only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider's stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run"`
 - An app's `ContainerAppNotFound` was not sampled live.
 - R1, the seed's wait for w0, is measured in go-2: w0's first `writer_authority_missing` line
   (`TimeGenerated` and `IngestedTime`) against the seed execution's `startTime`. The coordinator

@@ -114,6 +114,9 @@ Today:
 - `Run` without `producerPolicyApproval` refuses with `$script:VLiteS8NoPolicyStart`. The command line has no rehearsal
   switch: only `Invoke-VLiteS8PhaseTwo -AllowNoProducerPolicy` stops at the checkpoint instead.
 
+That was before R2. Since batch 74, `Run` is S3's `Invoke-VLiteS8RunMode` in place of the live refusal, refusing before
+any Azure call until the go for Run ([`dd009-s8-readiness.md`](dd009-s8-readiness.md), section 2).
+
 So the rehearsal's go needs a code change, and R2 is where it lands. The coordinator ruled (rulings 1 and 2):
 - **The go is a commit.** A coordinator-reviewed commit unlocks `-Mode Rehearsal` and `-Mode Image`. It names one
   candidate commit and expires 72 hours after its own commit time. `Run` keeps `$script:VLiteS8LiveRefusal` until the
