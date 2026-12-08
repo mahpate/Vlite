@@ -1269,7 +1269,7 @@ try {
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
         baselineSha256 = ('d' * 64); binary_sha256 = ('b7' * 32); binary_run_id = 'cb2' }
     $manifest = @{
-        schema = 's8-inputs'; version = 8; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 9; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
         runActor = @{ objectId = $runActor.objectId; principalType = $runActor.principalType }
         # h-wiring D5: a synthetic workspace customer ID; the repository never names the real one.
@@ -1622,20 +1622,22 @@ try {
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
-        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 8 required'),
-        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 8 required'),
-        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 8 required'),
+        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 9 required'),
+        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 9 required'),
+        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 9 required'),
         # Decision 36 item 6 (version 6): runActor is the run actor, exactly its object ID and type.
-        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 8 required'),
+        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 9 required'),
         # h-wiring D5 (version 7): logWorkspaceCustomerId, and D4's optional producerPolicyApproval.
-        @('version 6 manifest', { param($m) $m.version = 6 }, '\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
+        @('version 6 manifest', { param($m) $m.version = 6 }, '\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
         @('version 6 manifest without the workspace', { param($m) $m.version = 6; $m.Remove('logWorkspaceCustomerId') }, '\Amissing required input: s8-inputs\.logWorkspaceCustomerId\z'),
         # Foundation ruling (ii) (version 8): image.phase1Inputs, phase 1's own manifest.
-        @('version 7 manifest', { param($m) $m.version = 7 }, '(?-i)\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
-        @('version 7 manifest without the phase-1 manifest', { param($m) $m.version = 7; $m.image.Remove('phase1Inputs') }, '(?-i)\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
-        @('version 9 manifest', { param($m) $m.version = 9 }, 'version 8 required'),
-        @('version 8 as a string', { param($m) $m.version = '8' }, 'version 8 required'),
-        @('version 8 as a fraction', { param($m) $m.version = 8.0 }, 'version 8 required'),
+        @('version 7 manifest', { param($m) $m.version = 7 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 7 manifest without the phase-1 manifest', { param($m) $m.version = 7; $m.image.Remove('phase1Inputs') }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        # Batch 74 (version 9): the optional ciEvidence, which Run requires (the coordinator's ruling Q1).
+        @('version 8 manifest', { param($m) $m.version = 8 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 10 manifest', { param($m) $m.version = 10 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 9 as a string', { param($m) $m.version = '9' }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 9 as a fraction', { param($m) $m.version = 9.0 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
         @('missing phase-1 manifest', { param($m) $m.image.Remove('phase1Inputs') }, '(?-i)\Amissing required input: image\.phase1Inputs\z'),
         @('phase-1 manifest by path alone', { param($m) $m.image.phase1Inputs = 'phase1-inputs.json' }, '(?-i)\Amissing object: image\.phase1Inputs\z'),
         @('phase-1 manifest changed after hashing', { param($m) $m.image.phase1Inputs = @{ path = $m.image.phase1Inputs.path; sha256 = ('e' * 64) } }, '(?-i)\Aimage\.phase1Inputs hash mismatch\z'),
@@ -1800,6 +1802,115 @@ try {
         Assert (-not $result.Valid) "Manifest mutation admitted: $($mutation[0])"
         Assert (($result.Reasons -join '; ') -match $mutation[2]) "$($mutation[0]) refused for the wrong reason: $($result.Reasons -join '; ')"
     }
+    # Batch 74 (s8-inputs version 9; the coordinator's ruling Q1): the optional ciEvidence names the go SHA's CI run (its
+    # repository, run ID and attempt) and the capture of that run's bytes, which Run replays (dd009-s8-run-composition.md
+    # sections 2.3 and 3). Its members are compared ordinally, and the capture is a record in the run folder, checked by
+    # its bytes' SHA-256 alone: its content is the replay's to judge. Every case is recorded before one assertion, so a run
+    # against the pre-change module lists each it fails.
+    $v9 = [Collections.Generic.List[string]]::new()
+    function Expect-V9([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $v9.Add($Label) } }
+    $captureRecord = Write-Record 'github-capture.json' '{"schema":"vlite.s8-github-capture/1","note":"bytes only: the replay judges them"}'
+    function New-CiEvidence {
+        # Ordinal-keyed, as ConvertFrom-VLiteS8Json's maps are, so a key and its U+00AD twin are two keys on both shells.
+        $value = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        $value['repository'] = 'mahpate/Vlite'
+        $value['runId'] = 13579246801
+        $value['attempt'] = 1
+        $capture = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        $capture['path'] = $captureRecord.path
+        $capture['sha256'] = $captureRecord.sha256
+        $value['capture'] = $capture
+        return $value
+    }
+    $soft = [string][char]0x00AD
+    foreach ($case in @(
+        @('ciEvidence', { param($m) $m['ciEvidence'] = New-CiEvidence }),
+        @('ciEvidence at its bounds', { param($m) $e = New-CiEvidence; $e['runId'] = 9007199254740991; $e['attempt'] = 9007199254740991; $m['ciEvidence'] = $e }),
+        @('ciEvidence at run 1, attempt 1', { param($m) $e = New-CiEvidence; $e['runId'] = 1; $m['ciEvidence'] = $e }),
+        @('ciEvidence for a dotted repository named .github', { param($m) $e = New-CiEvidence; $e['repository'] = 'a.b_c-d/.github'; $m['ciEvidence'] = $e }),
+        @('ciEvidence for a repository named ..x', { param($m) $e = New-CiEvidence; $e['repository'] = '..x/x..'; $m['ciEvidence'] = $e })
+    )) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Expect-V9 $result.Valid "v9 admits $($case[0]) ($($result.Reasons -join '; '))"
+        $trip = Test-VLiteS8Inputs (Copy-Doc $copy) $scratch $local
+        Expect-V9 $trip.Valid "v9 admits $($case[0]) after a JSON round trip ($($trip.Reasons -join '; '))"
+    }
+    $ciRepository = '(?-i)\A' + [regex]::Escape('ciEvidence.repository must be owner/name: two segments of A-Za-z0-9_.- characters, neither . nor ..') + '\z'
+    $ciNumber = { param([string]$Member) '(?-i)\A' + [regex]::Escape("ciEvidence.$Member must be a JSON integer from 1 to 2^53-1") + '\z' }
+    function Set-Ci($Manifest, [scriptblock]$Change) { $e = New-CiEvidence; & $Change $e; $Manifest['ciEvidence'] = $e }
+    function Format-V9Value($Value) {
+        if ($null -eq $Value) { return 'null' }
+        if ($Value -isnot [string]) { return "[$($Value.GetType().Name)] $Value" }
+        return (-join @(foreach ($c in $Value.ToCharArray()) { if ([int]$c -lt 0x20 -or [int]$c -gt 0x7E) { 'U+{0:X4}' -f [int]$c } else { [string]$c } }))
+    }
+    $ciRefusals = [Collections.Generic.List[object]]::new()
+    foreach ($case in @(
+        @('ciEvidence as a string', { param($m) $m['ciEvidence'] = 'mahpate/Vlite' }, '(?-i)\Amissing object: ciEvidence\z'),
+        @('ciEvidence as a list', { param($m) $m['ciEvidence'] = @(New-CiEvidence) }, '(?-i)\Amissing object: ciEvidence\z'),
+        @('ciEvidence as null', { param($m) $m['ciEvidence'] = $null }, '(?-i)\Amissing required input: s8-inputs\.ciEvidence\z'),
+        @('ciEvidence named in another case', { param($m) $m['CIEvidence'] = New-CiEvidence }, '(?-i)\Aunknown input field: s8-inputs\.CIEvidence\z'),
+        @('ciEvidence named with U+00AD', { param($m) $m["ciEvidence$soft"] = New-CiEvidence }, ('(?-i)\Aunknown input field: s8-inputs\.' + [regex]::Escape("ciEvidence$soft") + '\z')),
+        @('ciEvidence and its U+00AD twin', { param($m) $m['ciEvidence'] = New-CiEvidence; $m["ciEvidence$soft"] = New-CiEvidence },
+            ('(?-i)\Aunknown input field: s8-inputs\.' + [regex]::Escape("ciEvidence$soft") + '\z')),
+        # The top level's fields are now matched ordinally too: a field's U+00AD twin is not that field.
+        @('runId and its U+00AD twin', { param($m) $m["runId$soft"] = $m['runId'] }, ('(?-i)\Aunknown input field: s8-inputs\.' + [regex]::Escape("runId$soft") + '\z')),
+        @('ciEvidence without its repository', { param($m) Set-Ci $m { param($e) $e.Remove('repository') } }, '(?-i)\Amissing required input: ciEvidence\.repository\z'),
+        @('ciEvidence without its run ID', { param($m) Set-Ci $m { param($e) $e.Remove('runId') } }, '(?-i)\Amissing required input: ciEvidence\.runId\z'),
+        @('ciEvidence without its attempt', { param($m) Set-Ci $m { param($e) $e.Remove('attempt') } }, '(?-i)\Amissing required input: ciEvidence\.attempt\z'),
+        @('ciEvidence without its capture', { param($m) Set-Ci $m { param($e) $e.Remove('capture') } }, '(?-i)\Amissing required input: ciEvidence\.capture\z'),
+        @('ciEvidence with another member', { param($m) Set-Ci $m { param($e) $e['workflow'] = 'ci.yml' } }, '(?-i)\Aunknown input field: ciEvidence\.workflow\z'),
+        @('ciEvidence with runId in another case', { param($m) Set-Ci $m { param($e) $e.Remove('runId'); $e['RunId'] = 1 } }, '(?-i)\Amissing required input: ciEvidence\.runId\z'),
+        @('ciEvidence with runId named with U+00AD', { param($m) Set-Ci $m { param($e) $e.Remove('runId'); $e["runId$soft"] = 1 } }, '(?-i)\Amissing required input: ciEvidence\.runId\z'),
+        @('ciEvidence with runId and its U+00AD twin', { param($m) Set-Ci $m { param($e) $e["runId$soft"] = 2 } },
+            ('(?-i)\Aunknown input field: ciEvidence\.' + [regex]::Escape("runId$soft") + '\z')),
+        @('ciEvidence with capture and its U+00AD twin', { param($m) Set-Ci $m { param($e) $e["capture$soft"] = $e['capture'] } },
+            ('(?-i)\Aunknown input field: ciEvidence\.' + [regex]::Escape("capture$soft") + '\z')),
+        @('an empty repository', { param($m) Set-Ci $m { param($e) $e['repository'] = '' } }, '(?-i)\Aunresolved placeholder/empty input: s8-inputs\.ciEvidence\.repository\z'),
+        @('the capture as a string', { param($m) Set-Ci $m { param($e) $e['capture'] = $captureRecord.path } }, '(?-i)\Amissing object: ciEvidence\.capture\z'),
+        @('the capture without its path', { param($m) Set-Ci $m { param($e) $e['capture'].Remove('path') } }, '(?-i)\Amissing required input: ciEvidence\.capture\.path\z'),
+        @('the capture without its hash', { param($m) Set-Ci $m { param($e) $e['capture'].Remove('sha256') } }, '(?-i)\Amissing required input: ciEvidence\.capture\.sha256\z'),
+        @('the capture with its length', { param($m) Set-Ci $m { param($e) $e['capture']['length'] = 10 } }, '(?-i)\Aunknown input field: ciEvidence\.capture\.length\z'),
+        @('the capture with path and its U+00AD twin', { param($m) Set-Ci $m { param($e) $e['capture']["path$soft"] = 'github-capture.json' } },
+            ('(?-i)\Aunknown input field: ciEvidence\.capture\.' + [regex]::Escape("path$soft") + '\z')),
+        @('the capture with an uppercase hash', { param($m) Set-Ci $m { param($e) $e['capture']['sha256'] = $captureRecord.sha256.ToUpperInvariant() } },
+            '(?-i)\AciEvidence\.capture\.sha256 must be lowercase SHA-256\z'),
+        @('the capture with the hash of other bytes', { param($m) Set-Ci $m { param($e) $e['capture']['sha256'] = ('e' * 64) } }, '(?-i)\AciEvidence\.capture hash mismatch\z'),
+        @('the capture rewritten after its record', {
+            param($m)
+            $changed = Write-Record (New-Name 'capture-rewritten') '{"capture":"as recorded"}'
+            [IO.File]::WriteAllText((Join-Path $scratch $changed.path), '{"capture":"rewritten"}', $utf8)
+            Set-Ci $m { param($e) $e['capture']['path'] = $changed.path; $e['capture']['sha256'] = $changed.sha256 }
+        }, '(?-i)\AciEvidence\.capture hash mismatch\z'),
+        @('the capture outside the run folder', { param($m) Set-Ci $m { param($e) $e['capture']['path'] = '../github-capture.json' } }, '(?-i)\Aunsafe evidence path: \.\./github-capture\.json\z'),
+        @('the capture at an absolute path', { param($m) Set-Ci $m { param($e) $e['capture']['path'] = (Join-Path $scratch $captureRecord.path) } }, '(?-i)\Aunsafe evidence path: '),
+        @('an absent capture', { param($m) Set-Ci $m { param($e) $e['capture']['path'] = 'absent-capture.json' } }, '(?-i)\Amissing evidence file: absent-capture\.json\z'),
+        # ciEvidence is checked with the top-level inputs, right after the producer policy approval: before the image
+        # and the records, so its own reason is the one reported.
+        @('ciEvidence and the image both refused', { param($m) Set-Ci $m { param($e) $e['runId'] = 0 }; $m.image.reference = 'registry.invalid/vlite:latest' },
+            (& $ciNumber 'runId'))
+    )) { $ciRefusals.Add($case) }
+    # The repository is GitHub's owner/name, as Get-VLiteS8GitHubRoot admits it; run and attempt are JSON integers from 1
+    # to 2^53-1, never a string, a fraction or a boolean, which PowerShell would otherwise convert.
+    foreach ($value in @('Vlite', 'mahpate/Vlite/extra', '/Vlite', 'mahpate/', './Vlite', 'mahpate/.', '../Vlite', 'mahpate/..', 'mah pate/Vlite',
+        'mahpate/Vl:ite', "mahpate/Vl${soft}ite", ('mahpat' + [char]0x00E9 + '/Vlite'), ('mahpate/' + [char]0x212A + 'lite'), "mahpate/Vlite`n", 'mahpate\Vlite', 7,
+        @('mahpate/Vlite'), $null)) {
+        $ciRefusals.Add(@("the repository $(Format-V9Value $value)", { param($m) Set-Ci $m { param($e) $e['repository'] = $value } }.GetNewClosure(), $ciRepository))
+    }
+    foreach ($member in 'runId', 'attempt') {
+        foreach ($value in @('13579246801', 1.0, 1.5, $true, 0, -1, 9007199254740992, [long]::MaxValue, [decimal]5, @(5), $null)) {
+            $ciRefusals.Add(@("the $member $(Format-V9Value $value)", { param($m) Set-Ci $m { param($e) $e[$member] = $value } }.GetNewClosure(), (& $ciNumber $member)))
+        }
+    }
+    foreach ($case in $ciRefusals) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        $got = $result.Reasons -join '; '
+        Expect-V9 (-not $result.Valid -and $got -cmatch $case[2]) "v9 refuses $($case[0]) (wanted /$($case[2])/, got '$(Format-V9Value $got)')"
+    }
+    Assert ($v9.Count -eq 0) "v9 admission: $($v9 -join '; ')"
     # The ruling's caps are the fixture's own values, so the admitted fixture is the equality case of each.
     Assert ($manifest.limits.activeSeconds -eq 28800 -and $policy.interval_secs -eq 3600 -and $policy.archive.interval_secs -eq 300) 'The fixture no longer sits at the capacity rows ruling''s caps'
     # Validation budgets the rows it is given: none is no budget, and a row without its terms is the pinned blocker.
@@ -3173,6 +3284,83 @@ try {
     $leftover = Invoke-VLiteS8Qualification Postflight $bound $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
     Assert ($leftover.status -ceq 'S8_REFUSED' -and ($leftover.reasons -join '; ') -match 'not absent' -and $leftover.azureCalls -gt 0) 'A leftover run app passed postflight'
     Assert (@($fakeArm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'Postflight wrote to ARM'
+
+    # Batch 74 (s8-inputs version 9): Run requires ciEvidence and names its absence, as it names a missing approval; the
+    # other modes admit a manifest with or without it. planSha256 hashes the canonical inputs, so it binds ciEvidence
+    # and the capture's hash, and every plan derivation (Plan, the rehearsal's, Postflight's and Cleanup's) re-hashes the
+    # capture.
+    $v9.Clear()
+    $withoutCi = Copy-FreshManifest $manifest
+    $withCi = Copy-Doc $withoutCi
+    $withCi['ciEvidence'] = New-CiEvidence
+    $script:Calls.Clear()
+    Expect-V9 ([string]::Equals([string]$script:VLiteS8NoCiEvidence, 's8_run_refused: ciEvidence is required for Run', [StringComparison]::Ordinal)) `
+        'Run''s ciEvidence reason is not "s8_run_refused: ciEvidence is required for Run"'
+    $runWithout = Invoke-VLiteS8Qualification Run $withoutCi $scratch $local $deny
+    Expect-V9 ($runWithout.status -ceq 'S8_REFUSED' -and $runWithout.azureCalls -eq 0 -and @($runWithout.reasons) -ccontains $script:VLiteS8NoCiEvidence -and
+        @($runWithout.reasons) -ccontains $script:VLiteS8LiveRefusal) "Run without ciEvidence does not name it: $($runWithout.reasons -join '; ')"
+    $runWith = Invoke-VLiteS8Qualification Run $withCi $scratch $local $deny
+    Expect-V9 ($runWith.status -ceq 'S8_REFUSED' -and $runWith.azureCalls -eq 0 -and @($runWith.reasons) -cnotcontains $script:VLiteS8NoCiEvidence -and
+        @($runWith.reasons) -ccontains $script:VLiteS8LiveRefusal) "Run with ciEvidence names it missing, or no longer waits for its go: $($runWith.reasons -join '; ')"
+    # Present is by its exact name: a member in another case, or named with U+00AD, is not ciEvidence, and is refused too.
+    foreach ($name in 'CIEvidence', "ciEvidence$soft") {
+        $named = Copy-Doc $withoutCi
+        $named[$name] = New-CiEvidence
+        $runNamed = Invoke-VLiteS8Qualification Run $named $scratch $local $deny
+        Expect-V9 (@($runNamed.reasons) -ccontains $script:VLiteS8NoCiEvidence -and @($runNamed.reasons) -ccontains "unknown input field: s8-inputs.$name") `
+            "Run took $(Format-V9Value $name) for ciEvidence: $(Format-V9Value ($runNamed.reasons -join '; '))"
+    }
+    # A ciEvidence that is present but refused is refused for its own reason, not named missing.
+    $badCi = Copy-Doc $withCi
+    $badCi['ciEvidence']['capture']['sha256'] = ('e' * 64)
+    $runBad = Invoke-VLiteS8Qualification Run $badCi $scratch $local $deny
+    Expect-V9 (@($runBad.reasons) -ccontains 'ciEvidence.capture hash mismatch' -and @($runBad.reasons) -cnotcontains $script:VLiteS8NoCiEvidence) `
+        "Run with a refused ciEvidence: $($runBad.reasons -join '; ')"
+    foreach ($mode in 'ValidateInputs', 'Plan') {
+        foreach ($pair in @(@('with', $withCi), @('without', $withoutCi))) {
+            $r = Invoke-VLiteS8Qualification $mode $pair[1] $scratch $local $deny
+            Expect-V9 ($r.status -ceq $(if ($mode -ceq 'Plan') { 'S8_PLAN' } else { 'S8_INPUTS_VALID' }) -and $r.azureCalls -eq 0) `
+                "$mode refused a manifest $($pair[0]) ciEvidence: $($r.reasons -join '; ')"
+        }
+    }
+    Expect-V9 ($script:Calls.Count -eq 0) 'The ciEvidence cases called transport'
+    $planWith = New-VLiteS8Plan $withCi $scratch
+    $planWithout = New-VLiteS8Plan $withoutCi $scratch
+    $otherCapture = Write-Record (New-Name 'capture-other') '{"capture":"another attempt"}'
+    $otherCi = Copy-Doc $withCi
+    $otherCi['ciEvidence']['capture'] = $otherCapture
+    $otherAttempt = Copy-Doc $withCi
+    $otherAttempt['ciEvidence']['attempt'] = 2
+    Expect-V9 ($planWith.planSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes((ConvertTo-VLiteS8Canonical $withCi))) -and
+        $planWith.planSha256 -cne $planWithout.planSha256 -and $planWith.planSha256 -cne (New-VLiteS8Plan $otherCi $scratch).planSha256 -and
+        $planWith.planSha256 -cne (New-VLiteS8Plan $otherAttempt $scratch).planSha256) 'planSha256 does not bind ciEvidence and its capture''s hash'
+    # The rehearsal validates and plans through its default seams.
+    $rehearsalSeams = Get-VLiteS8RehearsalSeams @{}
+    $rehearsalValid = & $rehearsalSeams['Validate'] $withCi $scratch $local
+    Expect-V9 ($rehearsalValid.Valid -and (& $rehearsalSeams['Plan'] $withCi $scratch).planSha256 -ceq $planWith.planSha256) `
+        "The rehearsal's seams did not admit ciEvidence: $($rehearsalValid.Reasons -join '; ')"
+    # Postflight and Cleanup plan the bound manifest with or without ciEvidence, and re-hash the capture before any Azure call.
+    $v9Arm = New-VLiteS8FakeArm
+    $v9Transport = New-VLiteS8ArmTransport -Send $v9Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 5
+    $boundWith = Copy-Doc $bound
+    $boundWith['ciEvidence'] = New-CiEvidence
+    foreach ($pair in @(@('without', $bound), @('with', $boundWith))) {
+        $post = Invoke-VLiteS8Qualification Postflight $pair[1] $scratch $local $v9Transport -LedgerPath $postLedger -BaselinePath $postBaseline
+        Expect-V9 ($post.status -ceq 'S8_POSTFLIGHT_CLEAN') "Postflight $($pair[0]) ciEvidence: $($post.reasons -join '; ')"
+        Expect-V9 ((Get-VLiteS8CleanupPlan $pair[1] $scratch).planSha256 -ceq (New-VLiteS8Plan $pair[1] $scratch).planSha256) "Cleanup did not plan the manifest $($pair[0]) ciEvidence"
+    }
+    $laterCapture = Write-Record (New-Name 'capture-later') '{"capture":"as planned"}'
+    $boundLater = Copy-Doc $boundWith
+    $boundLater['ciEvidence']['capture'] = $laterCapture
+    $v9Arm.Requests.Clear()
+    [IO.File]::WriteAllText((Join-Path $scratch $laterCapture.path), '{"capture":"after the plan"}', $utf8)
+    $postLater = Invoke-VLiteS8Qualification Postflight $boundLater $scratch $local $v9Transport -LedgerPath $postLedger -BaselinePath $postBaseline
+    Expect-V9 ($postLater.status -ceq 'S8_REFUSED' -and ($postLater.reasons -join '; ') -ceq 'ciEvidence.capture hash mismatch' -and $postLater.azureCalls -eq 0 -and
+        $v9Arm.Requests.Count -eq 0) "Postflight did not re-hash the capture before any Azure call: $($postLater.reasons -join '; ')"
+    $cleanupLater = ''
+    try { $null = Get-VLiteS8CleanupPlan $boundLater $scratch } catch { $cleanupLater = $_.Exception.Message }
+    Expect-V9 ($cleanupLater -ceq 'ciEvidence.capture hash mismatch') "Cleanup did not re-hash the capture: $cleanupLater"
+    Assert ($v9.Count -eq 0) "v9 modes: $($v9 -join '; ')"
 
     # Slice D2 (G10, decisions 23 and 25(b)): the create dispatcher over the fake ARM. Phase 1 took
     # the run's one baseline before creating its ACR; phase 2 imports that ACR and creates the
@@ -8675,6 +8863,13 @@ try {
     Assert ($hwWorld.State.LogUrls.Count -eq 1 -and $hwArm.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01") 'An approved live run did not pass its start check on to the preflight and the quota read'
     $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
     Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.reasons -ccontains $script:VLiteS8LiveRefusal -and $hwRun.reasons -cnotcontains $script:VLiteS8NoPolicyStart) "Run with the approval still names it missing: $($hwRun.reasons -join '; ')"
+    # Batch 74: with both optional inputs Run names neither missing; ciEvidence takes away exactly its own reason.
+    $hwBoth = Copy-Doc $hwApproved
+    $hwBoth['ciEvidence'] = New-CiEvidence
+    $hwBothRun = Invoke-VLiteS8Qualification Run $hwBoth $scratch $local
+    Assert ($hwRun.reasons -ccontains $script:VLiteS8NoCiEvidence -and $hwBothRun.status -ceq 'S8_REFUSED' -and $hwBothRun.azureCalls -eq 0 -and
+        (@($hwBothRun.reasons) -join '|') -ceq (@($hwRun.reasons | Where-Object { -not [string]::Equals([string]$_, $script:VLiteS8NoCiEvidence, [StringComparison]::Ordinal) }) -join '|')) `
+        "Run with the approval and ciEvidence: $($hwBothRun.reasons -join '; ') (approval alone: $($hwRun.reasons -join '; '))"
     $hwApproved.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 $utf8.GetBytes('another policy document')
     $hwArm = New-F2gCapacity
     $hwWorld = New-HwWorld $hwArm.Arm
