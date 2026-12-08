@@ -20,8 +20,9 @@ Get-VLiteS8CampaignS802 Apps Plan Lines Capacity -> S8-02: the ARM projections a
 Get-VLiteS8CampaignRevision Read App Image     -> an app's one active revision from its revisions list, and its image
 Get-VLiteS8CampaignReplicas Read Revision      -> a revision's replicas and their containers
 Get-VLiteS8CampaignReady Replicas Before       -> the ready containers, those ready before the fault and the others
+Test-VLiteS8CampaignSettled Replicas           -> G: w0 settled: a replica listed, each with a container, every one ready
 Get-VLiteS8CampaignWindowVerdict Lines From Serving -> S8-01's window: its claims, and lines that may hide one
-Invoke-VLiteS8CampaignFault Context Seams Fault [Sink] -> one S8-01 repetition on w0 (AD-C4, the review of 73b32006)
+Invoke-VLiteS8CampaignFault Context Seams Fault [Sink] [-Settle] -> one S8-01 repetition on w0 (AD-C4, the review of 73b32006; G)
 ConvertFrom-VLiteS8CampaignExecutions Read     -> a request job's executions listing: listed (its names), absent (404) or unreadable
 Get-VLiteS8CampaignDriverRow Ledger Executions [Unreadable] -> campaign-driver: every drv execution the run started
 New-VLiteS8CampaignRows Landed                 -> the table's rows, with each row the campaign never drives already decided
@@ -468,7 +469,11 @@ function Get-VLiteS8CampaignS802($Apps, $Plan, $Lines, $Capacity) {
         # unreadable one makes the row INCOMPLETE. A rule broken in a readback that was read is an observed violation, and
         # no later read can undo it. A readback without its template or configuration is unreadable, never a FAIL (the
         # coordinator's ruling, the same review). The row records the roles of each, and answers for the first in order.
-        if ($Apps -isnot [Collections.IDictionary] -or $null -eq $Apps[$role]) {
+        # E-N1 (coordinator, the review of 750c2554): Apps has an entry for each role the campaign read, with no readback
+        # ($null) when the answer isn't one JSON object (ConvertFrom-VLiteS8CampaignRead). That role is unreadable, as one
+        # whose readback lacks its template or configuration is: Test-VLiteS8CampaignApp gives neither a verdict. Only a
+        # role with no entry, never read, is unread.
+        if ($Apps -isnot [Collections.IDictionary] -or -not $Apps.Contains($role)) {
             $unread.Add($role); if ($null -eq $missing) { $missing = "no readback of $role" }; continue
         }
         $found = Test-VLiteS8CampaignApp $Apps[$role] $role $Plan
@@ -576,12 +581,27 @@ function Get-VLiteS8CampaignReady($Replicas, $Before) {
 }
 
 function Update-VLiteS8CampaignReplicas($Repetition, $Replicas, $Names, $Fresh) {
-    # A post-fault read of w0's replicas, recorded; each replica the read before the fault didn't list joins newReplicas.
+    # A post-fault read of w0's replicas, recorded; each replica no read before the fault listed joins newReplicas.
     $Repetition.after = $Replicas
     foreach ($replica in @($Replicas)) {
         if (-not $Names.Contains([string]$replica.name) -and -not $Fresh.Contains([string]$replica.name)) { $Fresh.Add([string]$replica.name) }
     }
     $Repetition.newReplicas = $Fresh.ToArray()
+}
+
+function Test-VLiteS8CampaignSettled($Replicas) {
+    # G (coordinator, the live shape probe's R2): w0 has settled when a read lists at least one replica, each with at least
+    # one container, and every container ready. A container listed but not ready, or a replica without one, may be S8-03's
+    # serving writer still starting: go-1b's live replica was NotRunning, its container Waiting on its image pull with no
+    # container ID, 6 s after ARM reported the app Succeeded.
+    $listed = @($Replicas)
+    if ($listed.Count -eq 0) { return $false }
+    foreach ($replica in $listed) {
+        $containers = @($replica.containers)
+        if ($containers.Count -eq 0) { return $false }
+        foreach ($container in $containers) { if ($container.ready -ne $true) { return $false } }
+    }
+    return $true
 }
 
 function Get-VLiteS8CampaignWindowVerdict($Lines, $From, $Serving) {
@@ -603,10 +623,15 @@ function Get-VLiteS8CampaignWindowVerdict($Lines, $From, $Serving) {
     return [ordered]@{ claims = $claims.ToArray(); capped = $capped.ToArray(); lines = $judged.ToArray() }
 }
 
-function Invoke-VLiteS8CampaignFault($Context, $Seams, [string]$Fault, $Sink = $null) {
+function Invoke-VLiteS8CampaignFault($Context, $Seams, [string]$Fault, $Sink = $null, [switch]$Settle) {
     # One S8-01 repetition on w0 (AD-C4; the review of 73b32006). PENDING is the expected end (33(d)): the bootstrap's
     # custody stays held, so nothing is inferred as disposal (33(a)). The repetition joins Sink before its first call, so a
     # stop keeps it.
+    # - Settle (G, the live shape probe's R2): the repetition faults S8-03's serving writer, so w0 must have settled first
+    #   (Test-VLiteS8CampaignSettled): its replicas are read again every ReplicaPollSeconds, at most ReplicaWaitSeconds from
+    #   the repetition's start, and it is INCOMPLETE, with no fault sent, if they never settle. Otherwise a container still
+    #   starting at the read before the fault would answer ready after it and FAIL the row, though no post-fault writer.
+    #   Every read before the fault lists the replicas that were there before it, and the last is the baseline.
     # - The fault: its revision actions on exactly w0's one active revision. 200, 202 or 204 sent it, and a 4xx refused it
     #   (INCOMPLETE). Any other answer, or one without a StatusCode (no answer), leaves its outcome unknown: it may have
     #   applied, so the campaign stops and no further fault is sent (section 3). A seam's throw is its refusal, and nothing
@@ -635,11 +660,20 @@ function Invoke-VLiteS8CampaignFault($Context, $Seams, [string]$Fault, $Sink = $
     if ($null -eq $revision) { $repetition.reason = 'w0''s revisions are unreadable'; return $repetition }
     if ($null -ne $revision.violation) { $repetition.status = 'FAIL'; $repetition.reason = $revision.violation; return $repetition }
     $repetition.revision = $revision.name
-    $before = Get-VLiteS8CampaignReplicas (Invoke-VLiteS8CampaignSeam $repetition $Seams.ReadReplicas @{ role = 'w0'; revision = $revision.name }) $revision.name
-    if ($null -eq $before) { $repetition.reason = 'w0''s replicas are unreadable before the fault'; return $repetition }
-    $repetition.before = $before
     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($replica in $before) { $null = $names.Add([string]$replica.name) }
+    $settleBy = [long]$start.AddSeconds($script:VLiteS8CampaignReplicaWaitSeconds).UtcTicks
+    while ($true) {
+        $before = Get-VLiteS8CampaignReplicas (Invoke-VLiteS8CampaignSeam $repetition $Seams.ReadReplicas @{ role = 'w0'; revision = $revision.name }) $revision.name
+        if ($null -eq $before) { $repetition.reason = 'w0''s replicas are unreadable before the fault'; return $repetition }
+        $repetition.before = $before
+        foreach ($replica in $before) { $null = $names.Add([string]$replica.name) }
+        if (-not $Settle -or (Test-VLiteS8CampaignSettled $before)) { break }
+        if ([long](ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)).UtcTicks -ge $settleBy) {
+            $repetition.reason = 'w0 had not settled before the fault by the bound: its last read listed a container not ready, or no replica or container'
+            return $repetition
+        }
+        & $Seams.Sleep $script:VLiteS8CampaignReplicaPollSeconds
+    }
     $readyBefore = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($key in (Get-VLiteS8CampaignReady $before $null).list) { $null = $readyBefore.Add($key) }
     $sent = [Collections.Generic.List[object]]::new()
@@ -1566,10 +1600,15 @@ function Invoke-VLiteS8CampaignS801($State, $Seams, $Repetitions = $null, $Sweep
     # injected clock, and only when the caller names that read's time (servingThrough; the campaign always does).
     $attributed = $null
     if ($null -ne $State.servingThrough) { $attributed = (ConvertTo-VLiteS8CampaignTime $State.servingThrough).AddSeconds(2 * $script:VLiteS8CampaignUncertaintySeconds) }
+    # G (the live shape probe's R2): only the first repetition faults S8-03's serving writer, so only it waits for w0 to
+    # settle. Each later one starts where the PENDING one before left w0: its restarted writer refused, so not ready, and
+    # no writer is left that may answer ready after the next fault but one that served after that refusal, which FAILs.
+    $settle = $true
     foreach ($fault in $script:VLiteS8CampaignFaults) {
         $null = & $Seams.StepGate $fault
         if ($null -ne $attributed) { Wait-VLiteS8CampaignUntil $Seams $attributed; $attributed = $null }
-        $repetition = Invoke-VLiteS8CampaignFault $State $Seams $fault $list
+        $repetition = Invoke-VLiteS8CampaignFault $State $Seams $fault $list -Settle:$settle
+        $settle = $false
         if (-not [string]::Equals([string]$repetition.status, 'PENDING', [StringComparison]::Ordinal)) {
             $status = [string]$repetition.status; $reason = "${fault}: $($repetition.reason)"; break
         }
@@ -1732,6 +1771,8 @@ function Invoke-VLiteS8Campaign {
             } else { Add-VLiteS8CampaignEvidence $read802 $seedRead }
             $apps = @{}
             foreach ($role in @('w0', 'gw')) {
+                # Each role read keeps its entry, $null when its answer isn't one JSON object, so S8-02 records it as
+                # unreadable; a role never read has none, and is unread (E-N1, the review of 750c2554).
                 $apps[$role] = ConvertFrom-VLiteS8CampaignRead (Invoke-VLiteS8CampaignSeam $read802 $Seams.ArmGet @{ kind = 'app'; role = $role })
                 # Ruling 2 (coordinator, the review of 75c4e78b): S8-02's judgment over the readbacks so far, which a stop
                 # consults: a rule broken in a readback that was read stands.

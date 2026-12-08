@@ -79,7 +79,7 @@ $mutantTable = [ordered]@{
     appFlagPair = @('-not (Test-VLiteS8ArgPair $arguments ''--writer-image-capacity-file'' $script:VLiteS8CapacityFilePath)) {', '$false) {')
     appGwFlag = @('} elseif ($flags -ne 0) {', '} elseif ($false) {')
     appOnce = @('if (-not $violations.Contains($Rule)) { $violations.Add($Rule) }', '$violations.Add($Rule)')
-    s802Readback = @('if ($Apps -isnot [Collections.IDictionary] -or $null -eq $Apps[$role]) {', 'if ($Apps -isnot [Collections.IDictionary]) {')
+    s802Readback = @('if ($Apps -isnot [Collections.IDictionary] -or -not $Apps.Contains($role)) {', 'if ($Apps -isnot [Collections.IDictionary]) {')
     s802Violations = @('if ($violations.Count -gt 0) { return (New-VLiteS8CampaignOutcome ''FAIL''', 'if ($false) { return (New-VLiteS8CampaignOutcome ''FAIL''')
     s802Retained = @('-not [string]::Equals((Get-VLiteS8Sha256 $Capacity[''fileBytes'']), $file[''raw_sha256''], [StringComparison]::Ordinal)) {', '$false) {')
     s802BaseMissing = @('$reaching = @($script:VLiteS8CampaignMissing, $script:VLiteS8CampaignClaimed, $script:VLiteS8CampaignBaseMissing)', '$reaching = @($script:VLiteS8CampaignMissing, $script:VLiteS8CampaignClaimed)')
@@ -98,6 +98,12 @@ $mutantTable = [ordered]@{
     s802UnreadableRecord = @('$unreadable.Add($role); if', '$null = $role; if')
     s802UnreadableFirst = @('if ($null -eq $missing) { $missing = "an unreadable readback of $role" }', '$missing = "an unreadable readback of $role"')
     s802UnreadableFail = @('if ($null -eq $found) { $unreadable.Add($role);', 'if ($null -eq $found) { $violations.Add("$role is unreadable");')
+    # E-N1 (the review of 750c2554): a role the campaign read whose answer isn't one JSON object is unreadable, not unread:
+    # S8-02 mapping it back to unread, the campaign dropping its entry, and the message swapped.
+    s802AnswerUnread = @('-or -not $Apps.Contains($role)) {', '-or $null -eq $Apps[$role]) {')
+    campaignAppAnswer = @('$apps[$role] = ConvertFrom-VLiteS8CampaignRead (Invoke-VLiteS8CampaignSeam $read802 $Seams.ArmGet @{ kind = ''app''; role = $role })',
+        '$readback = ConvertFrom-VLiteS8CampaignRead (Invoke-VLiteS8CampaignSeam $read802 $Seams.ArmGet @{ kind = ''app''; role = $role }); if ($null -ne $readback) { $apps[$role] = $readback }')
+    s802UnreadableMessage = @('if ($null -eq $missing) { $missing = "an unreadable readback of $role" }', 'if ($null -eq $missing) { $missing = "no readback of $role" }')
     # The coordinator's ruling (the review of 75c4e78b): a 200 readback without its template or configuration is unreadable
     # for its role, never a broken rule.
     appUnreadableFail = @(('        return $null' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'), ('        return ,@("$label readback has no template or configuration")' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'))
@@ -651,6 +657,22 @@ $mutantTable = [ordered]@{
     seedLaterObservations = @('$row.status = ''FAIL''; $row.reason = "${By}: $($low.reason)"; $row.observations[''later''] = $low.observations', '$row.status = ''FAIL''; $row.reason = "${By}: $($low.reason)"')
     seedByReason = @('$row.status = $low.status; $row.reason = "${By}: $($low.reason)"', '$row.status = $low.status; $row.reason = $low.reason')
     seedNullSeed = @('if ($null -eq $Seed) { return }', '$null = $Seed')
+    # G (the live shape probe's R2): S8-01's first fault waits for w0 to settle.
+    settledEmpty = @('if ($listed.Count -eq 0) { return $false }', 'if ($false) { return $false }')
+    settledNoContainer = @('if ($containers.Count -eq 0) { return $false }', 'if ($false) { return $false }')
+    settledReady = @('foreach ($container in $containers) { if ($container.ready -ne $true) { return $false } }', '$null = $containers')
+    settledAny = @('foreach ($container in $containers) { if ($container.ready -ne $true) { return $false } }', 'if (@($containers | Where-Object { $_.ready -eq $true }).Count -gt 0) { return $true }')
+    settledFirstReplica = @('foreach ($replica in $listed) {', 'foreach ($replica in @($listed[0])) {')
+    settleNone = @('if (-not $Settle -or (Test-VLiteS8CampaignSettled $before)) { break }', 'if ($true) { break }')
+    settleAlways = @('if (-not $Settle -or (Test-VLiteS8CampaignSettled $before)) { break }', 'if (Test-VLiteS8CampaignSettled $before) { break }')
+    settleBound = @('$settleBy = [long]$start.AddSeconds($script:VLiteS8CampaignReplicaWaitSeconds).UtcTicks', '$settleBy = [long]$start.AddSeconds($script:VLiteS8CampaignReplicaPollSeconds).UtcTicks')
+    settleBoundStrict = @('(& $Seams.Clock)).UtcTicks -ge $settleBy) {', '(& $Seams.Clock)).UtcTicks -gt $settleBy) {')
+    settleCadence = @(('            return $repetition' + "`n" + '        }' + "`n" + '        & $Seams.Sleep $script:VLiteS8CampaignReplicaPollSeconds'),
+        ('            return $repetition' + "`n" + '        }' + "`n" + '        & $Seams.Sleep $script:VLiteS8CampaignConsolePollSeconds'))
+    settleNamesLast = @('foreach ($replica in $before) { $null = $names.Add([string]$replica.name) }', '$names.Clear(); foreach ($replica in $before) { $null = $names.Add([string]$replica.name) }')
+    settleRecordFirst = @('$repetition.before = $before', 'if (@($repetition.before).Count -eq 0) { $repetition.before = $before }')
+    s801SettleFirst = @('$settle = $true', '$settle = $false')
+    s801SettleOnce = @('$settle = $false', '$null = $settle')
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -1397,6 +1419,18 @@ foreach ($case in @(@(@{ w0 = $noTemplate; gw = $apps.gw }, 'INCOMPLETE: an unre
     $s802 = Get-VLiteS8CampaignS802 $case[0] $plan $started $capacity
     Same "$($s802.status): $($s802.reason) | [$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] [$(@($s802.observations.violations) -join '|')]" $case[1] "S8-02 over $(@($case[0].Keys | Sort-Object) -join ' and '): $($case[1])"
 }
+# E-N1 (coordinator, the review of 750c2554): a role the campaign read has an entry, with no readback ($null) when its
+# answer isn't one JSON object, and it is unreadable; only a role with no entry, never read, is unread.
+foreach ($case in @(@(@{ w0 = $null; gw = $apps.gw }, 'INCOMPLETE: an unreadable readback of w0 | [] [w0] []'),
+        @(@{ w0 = $apps.w0; gw = $null }, 'INCOMPLETE: an unreadable readback of gw | [] [gw] []'),
+        @(@{ w0 = $null; gw = $null }, 'INCOMPLETE: an unreadable readback of w0 | [] [w0,gw] []'),
+        @(@{ gw = $null }, 'INCOMPLETE: no readback of w0 | [w0] [gw] []'),
+        @(@{ w0 = $null }, 'INCOMPLETE: an unreadable readback of w0 | [gw] [w0] []'),
+        @(@{ w0 = $null; gw = $brokenGw }, 'FAIL: a private-volume, no-key or capacity rule is broken | [] [w0] [the live gw must use only its run identity]'))) {
+    $s802 = Get-VLiteS8CampaignS802 $case[0] $plan $started $capacity
+    $readRoles = @(foreach ($role in @($case[0].Keys | Sort-Object)) { if ($null -eq $case[0][$role]) { "$role (read, no readback)" } else { $role } }) -join ' and '
+    Same "$($s802.status): $($s802.reason) | [$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] [$(@($s802.observations.violations) -join '|')]" $case[1] "S8-02 over $readRoles (E-N1): $($case[1])"
+}
 foreach ($bad in @($null, @{}, @{ file = @{ raw_sha256 = ('0' * 64) }; fileBytes = $fileBytes }, @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes).ToUpperInvariant() }; fileBytes = $fileBytes },
         @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes) } }, @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes) }; fileBytes = 'bytes' })) {
     Same-Row (Get-VLiteS8CampaignS802 $apps $plan $started $bad) 'INCOMPLETE' 'phase 2''s capacity file is not retained' 'S8-02 without its capacity file'
@@ -1440,6 +1474,26 @@ function New-ReplicaRead([object[]]$Replicas) {
     return (New-Read ([ordered]@{ value = @(foreach ($replica in $Replicas) { [ordered]@{ name = $replica[0]; properties = [ordered]@{ createdTime = '2026-12-05T10:00:00Z'
                     runningState = 'Running'; containers = @([ordered]@{ name = 'vlite'; containerId = $replica[1]; ready = $replica[2]; restartCount = 0; runningState = 'Running' }) } } }) }))
 }
+function New-LiveReplica([string]$Replica, [string]$ContainerId = '', [bool]$Ready = $false) {
+    # go-1b's live replica bodies (G; Q:\vlite-s8-runs\56b72561f7e0\checks\reactivation-2.txt, command 13, and the shape
+    # probe's Running keys). Without a container ID, the replica is NotRunning and its container Waiting on its image pull,
+    # unstarted and without a containerId, as 6 s after ARM's Succeeded; with one, Running and started, ready or not.
+    $base = "westus2.azurecontainerapps.dev/subscriptions/$('0' * 8)/resourceGroups/rg/containerApps/$($script:Fx.w0App)/revisions/$($script:Fx.w0Rev)/replicas/$Replica"
+    if ($ContainerId.Length -eq 0) {
+        $container = [ordered]@{ debugEndpoint = "wss://$base/debug?targetContainer=vlite"; execEndpoint = "wss://$base/containers/vlite/exec"
+            logStreamEndpoint = "https://$base/containers/vlite/logstream"; name = 'vlite'; ready = $false; restartCount = 0; runningState = 'Waiting'
+            runningStateDetails = 'Container is waiting with reason: PullingImage on legion.'; started = $false }
+        $state = 'NotRunning'
+    } else {
+        $container = [ordered]@{ name = 'vlite'; containerId = $ContainerId; ready = $Ready; started = $true; restartCount = 0; runningState = 'Running'
+            runningStateDetails = ''; logStreamEndpoint = "https://$base/containers/vlite/logstream"; execEndpoint = "wss://$base/containers/vlite/exec" }
+        $state = 'Running'
+    }
+    return [ordered]@{ id = "/subscriptions/$('0' * 8)/resourceGroups/rg/providers/Microsoft.App/containerApps/$($script:Fx.w0App)/revisions/$($script:Fx.w0Rev)/replicas/$Replica"
+        name = $Replica; properties = [ordered]@{ containers = @($container); createdTime = '2026-12-05T09:59:50Z'; initContainers = @(); runningState = $state
+            runningStateDetails = '' }; type = 'Microsoft.App/containerapps/revisions/replicas' }
+}
+function New-LiveReplicaRead([object[]]$Replicas) { return (New-Read ([ordered]@{ value = @($Replicas) })) }
 $replicas = Get-VLiteS8CampaignReplicas (New-ReplicaRead @(@($script:Fx.w0Rep1, 'c1', $false), @($script:Fx.w0Rep2, $null, $true))) $script:Fx.w0Rev
 Same (@($replicas | ForEach-Object { "$($_.name)=$($_.containers[0].containerId)=$($_.containers[0].ready)" }) -join ';') "$($script:Fx.w0Rep1)=c1=False;$($script:Fx.w0Rep2)==True" 'the replicas and their containers'
 # A ready container by replica, container and container ID: a restart in place keeps the name and changes the ID.
@@ -1464,6 +1518,11 @@ Assert ($null -eq (Get-VLiteS8CampaignReplicas (New-Read $replicaList) $script:F
 $replicaList.nextLink = $null
 $none = Get-VLiteS8CampaignReplicas (New-Read $replicaList) $script:Fx.w0Rev
 Assert ($null -ne $none -and $none.Count -eq 0) 'a null nextLink is the last page'
+# G: go-1b's live bodies read as they are: a NotRunning replica whose container waits, unstarted and without a container
+# ID, is listed and not ready; a Running one with every key the shape probe saw is listed with its ID.
+$liveBodies = Get-VLiteS8CampaignReplicas (New-LiveReplicaRead @((New-LiveReplica $script:Fx.w0Rep1), (New-LiveReplica $script:Fx.w0Rep2 'c2' $true))) $script:Fx.w0Rev
+Same (@($liveBodies | ForEach-Object { "$($_.name)/$($_.runningState)/$($_.containers[0].name)=$($_.containers[0].containerId)=$($_.containers[0].ready)=$($_.containers[0].runningState)" }) -join ';') (
+    "$($script:Fx.w0Rep1)/NotRunning/vlite==False=Waiting;$($script:Fx.w0Rep2)/Running/vlite=c2=True=Running") 'go-1b''s live replica bodies (G)'
 
 # 10. S8-01's repetitions on w0 (AD-C4; the review of 73b32006), through a fake world whose console lines arrive at their
 # TimeGenerated: the revision, its replicas, the fault's actions, then w0's whole post-fault window from any replica, with
@@ -1475,7 +1534,7 @@ function New-FaultWorld([string]$Fault) {
         posts = [Collections.Generic.List[object]]::new(); statuses = @(202, 202); throwOnPost = $false; sleeps = 0; replicaReads = 0
         consoleCalls = [Collections.Generic.List[object]]::new(); armReads = [Collections.Generic.List[object]]::new()
         w0Revisions = @(,@($script:Fx.w0Rev, $true, $script:Fx.image)); gwRevisions = @(,@($script:Fx.gwRev, $true, $script:Fx.image))
-        before = @(,@($script:Fx.w0Rep1, 'c1', $false)); between = @(); after = @(,@($script:Fx.w0Rep2, 'c2', $false)); at = @{}
+        before = @(,@($script:Fx.w0Rep1, 'c1', $false)); between = @(); after = @(,@($script:Fx.w0Rep2, 'c2', $false)); at = @{}; beforeReads = 0; beforeAt = @{}
         gwReplicas = @(,@($script:Fx.gwRep1, 'g1', $true)); unreadable = ''
         rows = @(New-Row '2026-12-05T10:00:20Z' $script:Fx.lineClaimed $script:Fx.w0Rep2) }
     if ($Fault -ceq 'scale-zero-one') { $script:World.actions = 2 }
@@ -1493,7 +1552,16 @@ $faultSeams = @{
     ReadReplicas = { param($Request)
         if ($script:World.unreadable -ceq "replicas-$($Request.role)") { return @{ status = 500; bytes = [byte[]]@() } }
         if ($Request.role -ceq 'gw') { return (New-ReplicaRead $script:World.gwReplicas) }
-        if ($script:World.posts.Count -eq 0) { return (New-ReplicaRead $script:World.before) }
+        if ($script:World.posts.Count -eq 0) {
+            # Before the fault, the n-th read is beforeAt[n] when the world names it, else before: a list, an ARM read as
+            # it is (go-1b's live bodies), or a string for an unreadable read (G).
+            $script:World.beforeReads++
+            $listed = $script:World.before
+            if ($script:World.beforeAt.ContainsKey($script:World.beforeReads)) { $listed = $script:World.beforeAt[$script:World.beforeReads] }
+            if ($listed -is [Collections.IDictionary]) { return $listed }
+            if ($listed -is [string]) { return @{ status = 500; bytes = [byte[]]@() } }
+            return (New-ReplicaRead $listed)
+        }
         if ($script:World.posts.Count -lt $script:World.actions) { return (New-ReplicaRead $script:World.between) }
         # After the fault, the n-th read is at[n] when the world names it (a list, or a string for an unreadable read).
         $script:World.replicaReads++
@@ -2544,7 +2612,11 @@ Same (Read-Serving @((New-Row '2026-12-05T11:02:30Z' $lineHead), (New-Row '2026-
 $script:Gates = [Collections.Generic.List[string]]::new()
 $script:Edit = @{}
 $s801Seams = @{} + $faultSeams
-$s801Seams.StepGate = { param($Step) $script:Gates.Add($Step); New-FaultWorld $Step; if ($script:Edit.Contains($Step)) { & $script:Edit[$Step] } }
+# G: the first repetition faults S8-03's serving writer, so the gate's world for it lists that writer's container ready
+# before the fault; from repetition 2 on, the default world's pre-fault container is the refused writer's, not ready.
+$s801Seams.StepGate = { param($Step) $script:Gates.Add($Step); New-FaultWorld $Step
+    if ($Step -ceq 'revision-restart') { $script:World.before = @(,@($script:Fx.w0Rep1, 'c1', $true)) }
+    if ($script:Edit.Contains($Step)) { & $script:Edit[$Step] } }
 $s801Pending = 'every repetition''s restarted writer refused writer_authority_claimed; the bootstrap stays Pending (33(b), 33(d))'
 $live = [Collections.Generic.List[object]]::new()
 # The gate builds each repetition's world; one is built first too, so a sequence that skipped the gate would run on, in
@@ -2605,6 +2677,85 @@ $script:Edit = @{ 'replica-deletion' = { $script:World.statuses = @($null) } }
 $live = [Collections.Generic.List[object]]::new()
 Same (Get-Failure { Invoke-VLiteS8CampaignS801 $faultContext $s801Seams $live }) 'the replica-deletion fault''s outcome is unknown, so no further fault is sent' 'an unknown fault stops the row'
 Same "$(@($live | ForEach-Object { "$($_.fault)=$($_.status)" }) -join ',') $($script:Gates -join ',')" 'revision-restart=PENDING,replica-deletion=INCOMPLETE revision-restart,replica-deletion' 'the live list keeps both repetitions; no fault after it'
+$script:Edit = @{}
+# G (the live shape probe's R2): the first repetition faults S8-03's serving writer, so w0 must have settled first: a read
+# listing at least one replica, each with a container, every one ready. Until then w0's replicas are read again every
+# 10 s, at most 600 s from the repetition's start, and the fault waits: a container listed but not ready, or not listed
+# yet, may be the serving writer's own, still starting, and would answer ready after the fault though no post-fault writer.
+# The later repetitions start where the PENDING one before left w0: its restarted writer refused, so not ready, and no
+# writer is left that may answer ready but one that served after that refusal, which still FAILs.
+$notSettled = 'w0 had not settled before the fault by the bound: its last read listed a container not ready, or no replica or container'
+function Get-PreFaultReads($Repetitions) {
+    # Each repetition's reads of w0's replicas before its first fault action, from its evidence, in call order (section 3).
+    return (@(foreach ($repetition in @($Repetitions)) {
+                $count = 0
+                foreach ($ref in @($repetition.evidence)) { if ([string]$ref -like 'fault-*') { break }; if ([string]$ref -like 'replicas-*') { $count++ } }
+                $count
+            }) -join ',')
+}
+function Invoke-S801Settle([hashtable]$Edit) {
+    # S8-01's sequence over the gate's worlds with Edit's changes, each seam answer carrying its evidence.
+    $script:Gates.Clear()
+    $script:Edit = $Edit
+    $script:SettleLive = [Collections.Generic.List[object]]::new()
+    return (Invoke-VLiteS8CampaignS801 $faultContext (Add-SeamEvidence $s801Seams) $script:SettleLive)
+}
+function Format-Before($Repetition) { return (@($Repetition.before | ForEach-Object { "$($_.name)/$($_.runningState)=$($_.containers[0].containerId)=$($_.containers[0].ready)" }) -join ';') }
+$s801 = Invoke-S801Settle @{}
+Same "$($s801.status) $(Get-PreFaultReads $script:SettleLive)" 'PENDING 1,1,1,1' 'G: w0 settled at its first read; each later repetition reads its replicas once before its fault, without waiting'
+# The coordinator's case: go-1b's live NotRunning replica, its container waiting on its image pull, then the serving
+# container started and not ready, then ready. At commit F that first read was the baseline, and the container ready
+# after the fault FAILed the row.
+$s801 = Invoke-S801Settle @{ 'revision-restart' = {
+        $script:World.before = New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1))
+        $script:World.beforeAt = @{ 2 = (New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1 'c1' $false))); 3 = (New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1 'c1' $true))) }
+        $script:World.after = @(@($script:Fx.w0Rep1, 'c1', $true), @($script:Fx.w0Rep2, 'c2', $false)); $script:World.at = @{ 5 = @(,@($script:Fx.w0Rep2, 'c2', $false)) }
+        $script:World.rows = @(New-Row '2026-12-05T10:00:40Z' $lineClaimed $script:Fx.w0Rep2) } }
+Same-Row $s801 'PENDING' $s801Pending 'G: w0 settles on its third read before the first fault; its serving container, ready beside the new replica, is no post-fault writer'
+$first = $script:SettleLive[0]
+Same "$(Get-PreFaultReads $script:SettleLive) | $($first.windowStart) $(@($first.evidence)[0..5] -join ',') | $(Format-Before $first) | $($first.refusal.replica)" (
+    "3,1,1,1 | 2026-12-05T10:00:00.0000000Z arm-1,replicas-1,replicas-2,replicas-3,fault-1,replicas-4 | $($script:Fx.w0Rep1)/Running=c1=True | $($script:Fx.w0Rep2)") 'G: each read before the first fault joins its evidence; the window still opens at the repetition''s start; the settled read is its before'
+$s801 = Invoke-S801Settle @{ 'revision-restart' = { $script:World.before = New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1)) } }
+Same-Row $s801 'INCOMPLETE' "revision-restart: $notSettled" 'G: w0 never settles before the first fault: INCOMPLETE, never a FAIL'
+$first = $script:SettleLive[0]
+Same ("$($script:Gates -join ',') $(Get-PreFaultReads $script:SettleLive) $($script:World.posts.Count) $($script:World.sleeps) $($script:World.clock.ToString('HH:mm:ss')) [$($s801.observations.sweep)] | " +
+    "$($first.status) $(@($first.actions).Count) $(@($first.evidence).Count) $(@($first.evidence)[-1]) | $(Format-Before $first)") (
+    "revision-restart 61 0 60 10:10:00 [] | INCOMPLETE 0 62 replicas-61 | $($script:Fx.w0Rep1)/NotRunning==False") 'G: w0''s replicas read every 10 s through 600 s from the repetition''s start; no fault sent, no sweep, and the last read is its before'
+# The bound: a read at the repetition's start plus 600 s still counts; there is none after it.
+foreach ($case in @(@(61, 'PENDING', '61,1,1,1', 'POST'), @(62, 'INCOMPLETE', '61', ''))) {
+    $script:SettleAt = $case[0]
+    $s801 = Invoke-S801Settle @{ 'revision-restart' = {
+            $script:World.before = New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1))
+            $script:World.beforeAt = @{ $script:SettleAt = @(,@($script:Fx.w0Rep1, 'c1', $true)) }
+            $script:World.rows = @(New-Row '2026-12-05T10:10:20Z' $lineClaimed $script:Fx.w0Rep2) } }
+    $first = $script:SettleLive[0]
+    Same "$($s801.status) $(Get-PreFaultReads $script:SettleLive) [$(@($first.actions | ForEach-Object { $_.method }) -join ',')] $($first.windowStart)" (
+        "$($case[1]) $($case[2]) [$($case[3])] 2026-12-05T10:00:00.0000000Z") "G: w0 ready first at read $($case[0]), the repetition's start plus $(($case[0] - 1) * 10) s"
+}
+foreach ($case in @(@('no replica', @()),
+        @('a replica without a container', (New-Read ([ordered]@{ value = @([ordered]@{ name = $script:Fx.w0Rep1; properties = [ordered]@{ containers = @()
+                            createdTime = '2026-12-05T09:59:50Z'; initContainers = @(); runningState = 'NotRunning'; runningStateDetails = '' } }) }))),
+        @('a ready replica beside a NotRunning one', (New-LiveReplicaRead @((New-LiveReplica $script:Fx.w0Rep1 'c1' $true), (New-LiveReplica $script:Fx.w0Rep3)))),
+        @('a started container not ready', (New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1 'c1' $false)))))) {
+    $script:Unsettled = $case[1]
+    $s801 = Invoke-S801Settle @{ 'revision-restart' = { $script:World.before = $script:Unsettled } }
+    Same "$($s801.status): $($s801.reason) $(Get-PreFaultReads $script:SettleLive) $($script:World.posts.Count)" "INCOMPLETE: revision-restart: $notSettled 61 0" "G: $($case[0]) before the first fault is not settled"
+}
+$s801 = Invoke-S801Settle @{ 'revision-restart' = { $script:World.before = New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1)); $script:World.beforeAt = @{ 2 = 'unreadable' } } }
+Same "$($s801.status): $($s801.reason) $(Get-PreFaultReads $script:SettleLive) $($script:World.posts.Count)" 'INCOMPLETE: revision-restart: w0''s replicas are unreadable before the fault 2 0' 'G: an unreadable read while w0 settles'
+# Every read before the fault lists the replicas that were there before it: one only an earlier read listed is not the
+# fault's new replica, so its refusal never closes the window.
+$s801 = Invoke-S801Settle @{ 'revision-restart' = {
+        $script:World.before = New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1))
+        $script:World.beforeAt = @{ 2 = (New-LiveReplicaRead @((New-LiveReplica $script:Fx.w0Rep1 'c1' $false), (New-LiveReplica $script:Fx.w0Rep3))); 3 = @(,@($script:Fx.w0Rep1, 'c1', $true)) }
+        $script:World.rows = @((New-Row '2026-12-05T10:00:40Z' $lineClaimed $script:Fx.w0Rep3), (New-Row '2026-12-05T10:01:10Z' $lineClaimed $script:Fx.w0Rep2)) } }
+$first = $script:SettleLive[0]
+Same "$($s801.status) $($first.status) $($first.refusal.replica) $($first.refusal.time) [$($first.newReplicas -join ',')] $(@($first.before | ForEach-Object { $_.name }) -join ',')" (
+    "PENDING PENDING $($script:Fx.w0Rep2) 2026-12-05T10:01:10.0000000Z [$($script:Fx.w0Rep2)] $($script:Fx.w0Rep1)") 'G: a replica only an earlier read before the fault listed is no new replica; its refusal never closes the window'
+# From repetition 2 on, a container ready after the fault that wasn't ready before it still FAILs: no writer is left that
+# may answer ready but one that served after the refusal before.
+$s801 = Invoke-S801Settle @{ 'replica-deletion' = { $script:World.before = @(,@($script:Fx.w0Rep2, 'c5', $false)); $script:World.after = @(,@($script:Fx.w0Rep2, 'c5', $true)) } }
+Same "$($s801.status): $($s801.reason) $(Get-PreFaultReads $script:SettleLive)" 'FAIL: replica-deletion: a w0 container answered ready after the fault 1,1' 'G: from repetition 2 on, the refused writer''s container answering ready after the fault FAILs, as before'
 $script:Edit = @{}
 
 # 25. The transfer and the campaign through a fake world of the seams: request steps with scripted ends and lines, w0's
@@ -2689,8 +2840,11 @@ $campaignSeams = @{
     }
     ArmGet = { param($Request)
         if ($Request.kind -ceq 'app') {
-            # The world's appEdit knob may change a readback, so it breaks a rule; appTicks pass on the clock per read.
+            # The world's appEdit knob may change a readback, so it breaks a rule; appTicks pass on the clock per read. Its
+            # appAnswers knob may answer a role's read otherwise: a 200 whose body is no JSON object, another status, or no
+            # answer (E-N1).
             $script:CW.clock = $script:CW.clock.AddTicks($script:CW.appTicks)
+            if ($script:CW.appAnswers -is [Collections.IDictionary] -and $script:CW.appAnswers.Contains($Request.role)) { return $script:CW.appAnswers[$Request.role] }
             $app = New-AppReadback $Request.role
             if ($script:CW.appEdit -is [scriptblock]) { & $script:CW.appEdit $Request.role $app }
             return (New-Read $app)
@@ -2721,7 +2875,17 @@ $campaignSeams = @{
                 if ($script:CW.drain -gt 0) { $script:CW.drain--; return (New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', $false))) }
                 return (New-ReplicaRead @())
             }
-            if ($script:CW.posts -eq 0) { return (New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', $false))) }
+            if ($script:CW.posts -eq 0) {
+                # G: before the first fault, S8-03's serving writer's container, ready, unless the world holds w0
+                # unsettled for its next unsettled reads with go-1b's live NotRunning replica; before a later fault, the
+                # refused writer's, not ready.
+                if ($script:CW.faults -gt 0) { return (New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', $false))) }
+                $script:CW.beforeReads++
+                if ($script:CW.unsettled -gt 0) { $script:CW.unsettled--; return (New-LiveReplicaRead @(,(New-LiveReplica $script:Fx.w0Rep1))) }
+                return (New-ReplicaRead @(,@($script:Fx.w0Rep1, 'c1', $true)))
+            }
+            # G: that container, still listed ready beside the fault's new replica for the next servingAfter reads.
+            if ($script:CW.servingAfter -gt 0) { $script:CW.servingAfter--; return (New-ReplicaRead @(@($script:Fx.w0Rep1, 'c1', $true), @($script:Fx.w0Rep2, 'c2', $false))) }
             return (New-ReplicaRead @(,@($script:Fx.w0Rep2, 'c2', $false)))
         }
         $script:CW.samples++
@@ -2730,6 +2894,7 @@ $campaignSeams = @{
     }
     Fault = { param($Request)
         if (-not $script:CW.faultable) { throw 's8_campaign_seam_refused: fault' }
+        $script:CW.faults++
         if ($script:CW.faultNoStatus) { $script:CW.posts++; return @{ Body = '' } }
         $script:CW.posts++
         $script:CW.deactivated = ([string]$Request.path).Contains('/deactivate?')
@@ -2750,7 +2915,8 @@ function New-CampaignWorld([hashtable]$Script, [int]$NotReady = 25) {
         ledger = [Collections.Generic.List[object]]::new(); executions = @{}; current = $null; phase = ''; stopAt = ''; liveBroken = $false
         d9 = @{ acceptance = @{ name = 'acceptance' } }; pre = $preT; post = $postT; posts = 0; deactivated = $false; s801Readable = $false; faultable = $false; s801Rows = @()
         faultNoStatus = $false; gateSeconds = 0; gateTicks = 0; s801Hold = 0; drain = 0; refs = [Collections.Generic.List[string]]::new(); stepForeign = $false
-        listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null; appEdit = $null; appTicks = 0 }
+        listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null; appEdit = $null; appTicks = 0; appAnswers = $null
+        unsettled = 0; servingAfter = 0; beforeReads = 0; faults = 0 }
     $campaignSeams.Retention = New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType)
         $script:CW.published.Add([ordered]@{ name = $Name; bytes = $Bytes; type = $MediaType }); return ('"0x8DD' + $script:CW.published.Count + '"') }
 }
@@ -2917,6 +3083,21 @@ Same "$($byRow['S8-03'].status) | $($judged.by) $($judged.from) $($judged.before
 $sweepRead = @($byRow['S8-01'].evidence)[-1]
 Same "$($byRow['S8-03-authority-missing'].status) $($byRow['S8-03-seed-claimed'].status) | $($byRow['S8-03-authority-missing'].evidence -join ',') | $($byRow['S8-03-seed-claimed'].evidence -join ',') | $($byRow['S8-03-seed-claimed'].observations.Contains('later'))" (
     "PASS PASS | console-1,console-2,$sweepRead | console-1,console-2,$sweepRead | False") 'rows 1 and 2 judge their lines before b in the serving reads'' witness read and the sweep too, which lower neither, and list both reads (D-N4)'
+# G, through the campaign: before S8-01's first fault, w0 reads as go-1b's live NotRunning replica, then settles; its
+# serving container, still listed ready beside the fault's new replica, is no post-fault writer. At commit F that first
+# read was the baseline, and the container FAILed the row. A w0 that never settles leaves S8-01 INCOMPLETE, with no fault
+# sent, and the campaign goes on.
+New-CampaignWorld $happy 25
+$script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows; $script:CW.unsettled = 1; $script:CW.servingAfter = 1
+$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams).campaign
+$first = $byRow['S8-01'].observations.repetitions[0]
+Same "$($byRow['S8-01'].status) $($script:CW.beforeReads) $(Format-Before $first) $($first.windowStart) $($byRow['campaign-driver'].status)" (
+    "PENDING 2 $($script:Fx.w0Rep1)/Running=c1=True 2026-12-05T11:05:11.0000000Z PASS") 'G: w0 settles on its second read before the first fault, and S8-01 stays PENDING'
+New-CampaignWorld $happy 25
+$script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows; $script:CW.unsettled = 1000
+$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams).campaign
+Same ("$($byRow['S8-01'].status): $($byRow['S8-01'].reason) | $($script:CW.beforeReads) $($script:CW.posts) $(@($byRow['S8-01'].observations.repetitions).Count) " +
+    "[$($byRow['S8-01'].observations.sweep)] | $($byRow['S8-03'].status) $($byRow['campaign-driver'].status)") "INCOMPLETE: revision-restart: $notSettled | 61 0 1 [] | PASS PASS" 'G: w0 never settles before the first fault: S8-01 INCOMPLETE, no fault sent, and the campaign goes on'
 # C2 and C5 (the review of 2fe27f76): the cut to the tick. Behind a human-paced gate, S8-01's first window opens at
 # 11:10:00, so the sweep's cut is 11:09:55. Another attempt's E=2 receipt one tick before the cut is S8-03's alone (S8-03
 # FAIL, S8-01 PENDING), and one exactly at the cut is S8-01's alone (S8-01 FAIL, S8-03 PASS).
@@ -3032,11 +3213,12 @@ Same ("$message | $(@($byRow['S8-01'].observations.repetitions | ForEach-Object 
     "$($byRow['S8-03'].status) $($byRow['S8-03'].observations.judged.by) | $($byRow['campaign-driver'].status)") 's8_campaign_stopped: S8-01: s8_campaign_seam_refused: ReadConsole | revision-restart=FAIL Sleep | PASS the serving reads | NOT EXECUTED' 'the sweep''s read threw; S8-03 keeps the span its serving reads judged'
 # N5: every S8-01 call site, through Invoke-VLiteS8CampaignS801 over the campaign world's seams. A dry run traces each call;
 # then each site's seam refuses at that call, as S3's do: S8-01 stops with the seam's own message, and no seam is called
-# after it. The world holds w0's lines back from the first window read and lists a replica once after the deactivate, so
-# the window's sleep and the drain's poll are reached too.
+# after it. The world holds w0's lines back from the first window read, lists a replica once after the deactivate, and
+# holds w0 unsettled for one read before the first fault (G), so the window's sleep, the drain's poll and the settling's
+# re-read are reached too.
 function New-S801Run {
     New-CampaignWorld $happy 25
-    $script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows; $script:CW.s801Hold = 1; $script:CW.drain = 1
+    $script:CW.s801Readable = $true; $script:CW.faultable = $true; $script:CW.s801Rows = $pendingRows; $script:CW.s801Hold = 1; $script:CW.drain = 1; $script:CW.unsettled = 1
     $state = Assert-VLiteS8CampaignInputs (New-CampaignContext) $campaignSeams
     $state.servingAttempt = 'e' * 32
     # The serving reads ended as S8-01 begins, so its first repetition waits U on the clock after its gate (C2's edge).
@@ -3060,19 +3242,23 @@ $deactivate = Find-Call { param($c) $c.name -ceq 'Fault' -and ([string]$c.reques
 $drain = Find-Call { param($c) $c.name -ceq 'ReadReplicas' } $deactivate
 $waitSleep = Find-Call { param($c) $c.phased -and $c.name -ceq 'Sleep' }
 $start1 = Find-Call { param($c) $c.name -ceq 'Clock' } $waitSleep
+$before1 = Find-Call { param($c) $c.phased -and $c.name -ceq 'ReadReplicas' }
 $sites = [ordered]@{
     'the second fault''s gate' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'StepGate' })
     'the attribution wait''s clock' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'Clock' })
     'the attribution wait''s sleep' = $waitSleep
     'repetition 1''s start' = $start1
     'w0''s revisions' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'ArmGet' })
-    'w0''s replicas before the fault' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'ReadReplicas' })
+    'w0''s replicas before the fault' = $before1
+    'the settling''s clock' = (Find-Call { param($c) $c.name -ceq 'Clock' } $before1)
+    'the settling''s sleep' = (Find-Call { param($c) $c.name -ceq 'Sleep' } $before1)
+    'w0''s replicas read again before the fault' = (Find-Call { param($c) $c.name -ceq 'ReadReplicas' } $before1)
     'the fault' = $fault1
     'the fault''s time' = (Find-Call { param($c) $c.name -ceq 'Clock' } $fault1)
     'the window''s replicas' = $window1
     'the window''s clock' = (Find-Call { param($c) $c.name -ceq 'Clock' } $window1)
     'the window''s console read' = (Find-Call { param($c) $c.phased -and $c.name -ceq 'ReadConsole' })
-    'the window''s sleep' = (Find-Call { param($c) $c.name -ceq 'Sleep' } $start1)
+    'the window''s sleep' = (Find-Call { param($c) $c.name -ceq 'Sleep' } $window1)
     'w0''s replicas after the window' = ($gw1 - 1)
     'gw''s revisions' = $gw1
     'gw''s replicas' = (Find-Call { param($c) $c.name -ceq 'ReadReplicas' -and $c.request.role -ceq 'gw' })
@@ -3086,7 +3272,8 @@ $sites = [ordered]@{
     'the sweep''s console read' = (Find-Call { param($c) $c.name -ceq 'ReadConsole' } -Last)
 }
 $after = $dryTrace[$sites['w0''s replicas after the window']]
-Same "$($sites.Count) $($after.name)/$($after.request.role) $($dryTrace[$sites['the sweep''s console read'] - 1].name) $($dryTrace.Count - 1 - $sites['the sweep''s console read'])" '23 ReadReplicas/w0 Sleep 0' 'the dry run''s order: w0''s last read before gw''s; the sweep''s sleep, then its read, S8-01''s last call (C2)'
+Same "$($sites.Count) $($after.name)/$($after.request.role) $($dryTrace[$sites['the sweep''s console read'] - 1].name) $($dryTrace.Count - 1 - $sites['the sweep''s console read'])" '26 ReadReplicas/w0 Sleep 0' 'the dry run''s order: w0''s last read before gw''s; the sweep''s sleep, then its read, S8-01''s last call (C2)'
+Same (@(foreach ($label in @('the settling''s clock', 'the settling''s sleep', 'w0''s replicas read again before the fault')) { "$($dryTrace[$sites[$label]].name)<$($sites[$label] -lt $fault1)" }) -join ',') 'Clock<True,Sleep<True,ReadReplicas<True' 'G: the dry run settles w0 before the first fault: the clock, the sleep and the read again'
 foreach ($label in @($sites.Keys)) {
     $index = [int]$sites[$label]
     $name = [string]$dryTrace[$index].name
@@ -3254,6 +3441,18 @@ $stop = 's8_campaign_stopped: S8-02: s8_campaign_seam_refused: ArmGet'
 $run = Invoke-KeptCampaign $happy { $script:CW.appEdit = { param($Role, $App) if ($Role -ceq 'w0') { $App.identity.type = 'SystemAssigned' } } } 'ArmGet' 2
 Same "$($run.message) | $(Format-Stopped $run 'S8-02') | $(@($run.byRow['S8-02'].observations.violations) -join '|') | [$($run.lost -join ',')]" (
     "$stop | FAIL (a private-volume, no-key or capacity rule is broken; then $stop) [console-1,arm-1] | the live w0 must use only its run identity | []") 'S8-02''s broken w0 rule stands when gw''s read throws (ruling 2)'
+# E-N1 (coordinator, the review of 750c2554): a role the campaign read whose answer isn't one JSON object is unreadable, not
+# unread: a 200 with [1] or x, on gw and on w0. S8-02 is INCOMPLETE, it lists that read, and the campaign goes on. Only a
+# role never read, as gw when its read throws (above), is unread. S2's reading: another status and no answer are
+# unreadable too, as row 14's reader takes them.
+foreach ($case in @(@('gw', (New-Read '[1]'), '[1]'), @('gw', (New-Read 'x'), 'x'), @('w0', (New-Read '[1]'), '[1]'), @('w0', (New-Read 'x'), 'x'),
+        @('gw', (New-Read '{"error":{"code":"ContainerAppNotFound"}}' 404), 'a 404'), @('w0', @{}, 'no answer'))) {
+    $run = Invoke-KeptCampaign $happy { $script:CW.appAnswers = @{}; $script:CW.appAnswers[$case[0]] = $case[1] }
+    $s802 = $run.byRow['S8-02']
+    Same ("[$($run.message)] $($s802.status): $($s802.reason) | [$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] " +
+        "[$(@($s802.observations.violations) -join '|')] | [$(@($s802.evidence) -join ',')] | $($run.byRow['S8-03'].status) | [$($run.lost -join ',')]") (
+        "[] INCOMPLETE: an unreadable readback of $($case[0]) | [] [$($case[0])] [] | [console-1,arm-1,arm-2] | PASS | []") "the campaign reads $($case[0])'s app and gets $($case[2]): unreadable, not unread (E-N1)"
+}
 # C5 (the review of 2fe27f76): a stop inside a retried work run's second readiness keeps both runs' reads in S8-04.
 $run = Invoke-KeptCampaign $retriedWork {} 'ReadReplicas' 33
 Same "$($run.message) | $(Format-Stopped $run 'S8-04') | $(Format-Stopped $run 'S8-03') | [$($run.lost -join ',')]" ('s8_campaign_stopped: transfer: s8_campaign_seam_refused: ReadReplicas | ' +
