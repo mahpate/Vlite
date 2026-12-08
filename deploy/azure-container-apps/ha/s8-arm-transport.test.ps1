@@ -778,15 +778,21 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
         $m2.Faults.Add(@{ method = 'PUT'; path = "$($ids.job)?*"; times = 1; apply = $true; status = 201; body = '{"properties":{"provisioningState":"InProgress"}}'
             headers = @{ 'Azure-AsyncOperation' = "https://management.azure.com$jobOp"; 'Retry-After' = '15' } })
         $m2.Faults.Add(@{ method = 'GET'; path = $jobOp; times = 1; status = 200; body = $jobOpBody })
+        # L2 (batch 74): live, the job read back Succeeded once its operation had (samples\job-get-1.json), so the operation's
+        # poll settles it here, and the only wait is the one the 201's Retry-After names: 15 seconds, once, before that poll.
+        $jobId = $ids.job
+        $m2.Hooks.Add(@{ method = 'GET'; path = $jobOp; times = 1; after = $true; action = { param($Arm) $Arm.Items[$jobId].pending = 0 }.GetNewClosure() })
         $journal = [Collections.Generic.List[string]]::new()
         $requests = $m2.Requests
         $onAccepted = { param($Url, $Kind) $journal.Add("accepted $Kind $Url after $($requests.Count) requests") }.GetNewClosure()
         $onTerminal = { param($Outcome, $Body) $journal.Add("terminal $Outcome $Body") }.GetNewClosure()
+        $script:Sleeps.Clear()
         $refusal = Get-Refusal { $script:ShapeRead = & (New-TestTransport $m2 60) @{ action = 'CreateExact'; id = $ids.job; body = '{"location":"westus2","properties":{"template":{"containers":[]}}}'
                 onAccepted = $onAccepted; onTerminal = $onTerminal } }
         $polls = @($m2.Requests | Where-Object { $_.method -ceq 'GET' -and $_.path -ceq $jobOp }).Count
         Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Present' -and $script:ShapeRead.operationOutcome -ceq 'Succeeded' -and $polls -eq 1 -and
             ($journal -join ' | ') -ceq "accepted AzureAsyncOperation https://management.azure.com$jobOp after 1 requests | terminal Succeeded $jobOpBody") "M2: a job create answered 201 with an Azure-AsyncOperation was not polled once, journaled first, with onTerminal handed its body (refusal '$refusal'; polls $polls; $($journal -join ' | '))"
+        Check ((@($script:Sleeps) -join ',') -ceq '15') "M2: a job create answered Retry-After 15 did not wait exactly those 15 seconds, once, before its one poll (slept '$(@($script:Sleeps) -join ',')')"
         foreach ($case in @(@(200, 'CreateExact', 'Azure-AsyncOperation'), @(201, 'CreateExact', 'Azure-AsyncOperation'), @(202, 'CreateExact', 'Location'),
                 @(202, 'CreateExact', 'Azure-AsyncOperation'), @(201, 'DeleteExact', 'Location'), @(202, 'DeleteExact', 'Location'))) {
             $m2 = New-VLiteS8FakeArm
@@ -908,6 +914,7 @@ S18 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'
 S19 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss") @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss", "yyyy'-'MM'-'dd' 'HH':'mm':'ss")
 S20 @@ transport @@ if ($kind -ceq 'AzureAsyncOperation' -and $Request.onTerminal -is [scriptblock]) { @@ if ($false) {
 S21 @@ transport @@ $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers -JobCreate:$job @@ $outcome = if ($job) { $null } else { Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers -JobCreate:$job }
+S22 @@ transport @@ if ($null -ne $Headers -and $Headers['Retry-After']) { @@ if ($null -ne $Headers -and $Headers['Retry-After'] -and -not $JobCreate) {
 '@
         $killed = 0; $survived = 0; $wrong = [Collections.Generic.List[string]]::new()
         try {
