@@ -1,5 +1,5 @@
 param([switch]$W7Only, [switch]$W7Mutants, [switch]$GitEnvOnly, [switch]$GitEnvMutants, [switch]$D3Only, [switch]$D3Mutants, [switch]$CampaignScopeOnly,
-    [switch]$CampaignScopeMutants)
+    [switch]$CampaignScopeMutants, [switch]$CapacityOnly, [switch]$CapacityMutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 . (Join-Path $PSScriptRoot 's8-arm-fake.test-helper.ps1')
@@ -14,7 +14,7 @@ $script:VLiteS8ActorProbe = { $script:LiveActorProbeCalls++; throw 'offline: the
 $defaultPhaseTwoSenders = $script:VLiteS8PhaseTwoSenders
 $script:LivePhaseTwoSenders = 0
 $script:VLiteS8PhaseTwoSenders = { $script:LivePhaseTwoSenders++; throw 'offline: the live log and evidence senders are never built' }
-# Batch 72c: a run's log is read again 10 seconds later until it is complete (Read-VLiteS8CompleteTaskLog); offline each
+# Batch 72c: a run's log is read again 15 seconds later until it is complete (Read-VLiteS8CompleteTaskLog); offline each
 # wait is recorded, never slept.
 $script:TaskLogSleeps = [Collections.Generic.List[object]]::new()
 $script:VLiteS8TaskLogSleep = { param($Seconds) $script:TaskLogSleeps.Add($Seconds) }
@@ -172,7 +172,7 @@ function Test-W7ReceiptBehaviour {
                 $output = ConvertTo-Json @{ runId = 'cb2'; status = $script:W7Status }
             } elseif ($line -clike 'az acr task logs *') {
                 $script:W7LogReads++
-                if ($script:W7LogReads -gt 12) { throw 'W7: the log was read past twice its bound' }
+                if ($script:W7LogReads -gt 24) { throw 'W7: the log was read past twice its bound' }
                 $output = if ($null -ne $script:W7Logs) { $script:W7Logs[[Math]::Min($script:W7LogReads, $script:W7Logs.Count) - 1] } else { $script:W7Log }
             }
             else { throw "unexpected W7 command $line" }
@@ -197,12 +197,14 @@ function Test-W7ReceiptBehaviour {
         }
         $script:W7Task = $committedTask
         # Batch 72c, the coordinator's ruling 2 (ACR trial cc5: the first az acr task logs printed nothing, exit 0): a binary
-        # hash run that did not succeed refuses before its log is read; otherwise the log is read again, 10 seconds later and
-        # at most 6 times, until it holds the run's whole line 'Run ID: cb2 was successful after <duration>', and only that
-        # complete log is parsed. Phase 1 lists each log read once, as that bounded read, and the scope admits no other. Every
-        # case is recorded before the one assertion, so a run against the pre-change harness lists each one it fails.
+        # hash run that did not succeed refuses before its log is read; otherwise the log is read again, 15 seconds later and
+        # at most 12 times (batch 73: the bound widened from 6 reads 10 seconds apart, after go-1b), until it holds the run's
+        # whole line 'Run ID: cb2 was successful after <duration>', and only that complete log is parsed. Phase 1 lists each
+        # log read once, as that bounded read, and the scope admits no other. Every case is recorded before the one
+        # assertion, so a run against the pre-change harness lists each one it fails.
         $w7Failed = [Collections.Generic.List[string]]::new()
-        $w7Incomplete = 'az acr task logs did not return the run''s complete log in 6 reads, 10 seconds apart; the run refuses'
+        $w7Incomplete = 'az acr task logs did not return the run''s complete log in 12 reads, 15 seconds apart; the run refuses'
+        $w7Waits = @(for ($i = 1; $i -lt 12; $i++) { '15' }) -join ','
         function Invoke-W7Reads([object[]]$Logs) {
             $script:W7Logs = $Logs
             $script:W7LogReads = 0
@@ -221,9 +223,15 @@ function Test-W7ReceiptBehaviour {
                 @('a marker without the completion line, then the complete log', @(('VLITE_S8_BINARY_SHA256=' + ('0' * 64)), $script:W7Log)))) {
             $got = Invoke-W7Reads $case[1]
             $hash = if ($null -ne $got.build) { [string]$got.build.binary_sha256 } else { '' }
-            if ($got.refusal -cne '' -or $hash -cne $golden.binary_sha256 -or $got.reads -ne 2 -or $got.sleeps -cne '10' -or -not $got.cleaned) {
+            if ($got.refusal -cne '' -or $hash -cne $golden.binary_sha256 -or $got.reads -ne 2 -or $got.sleeps -cne '15' -or -not $got.cleaned) {
                 $w7Failed.Add("$($case[0]): hash '$hash', $($got.reads) reads, sleeps [$($got.sleeps)], refusal '$($got.refusal)'")
             }
+        }
+        # The bound's last read: eleven incomplete reads, then the complete log on read 12, is admitted.
+        $got = Invoke-W7Reads (@(for ($i = 1; $i -lt 12; $i++) { $w7Marker }) + @($script:W7Log))
+        $hash = if ($null -ne $got.build) { [string]$got.build.binary_sha256 } else { '' }
+        if ($got.refusal -cne '' -or $hash -cne $golden.binary_sha256 -or $got.reads -ne 12 -or $got.sleeps -cne $w7Waits -or -not $got.cleaned) {
+            $w7Failed.Add("the complete log on read 12: hash '$hash', $($got.reads) reads, sleeps [$($got.sleeps)], refusal '$($got.refusal)'")
         }
         # None of these holds this run's whole completion line, so the log never completes and its marker is never parsed.
         foreach ($case in @(
@@ -239,7 +247,7 @@ function Test-W7ReceiptBehaviour {
                 @('a soft hyphen', ($w7Marker + "`r`nRun ID: cb2 was success" + [char]0x00ad + 'ful after 6s')),
                 @('a failed run''s line', ($w7Marker + "`r`nRun ID: cb2 failed after 6s. Error: failed during run, err: exit status 1")))) {
             $got = Invoke-W7Reads @(, $case[1])
-            if ($got.refusal -cne $w7Incomplete -or $got.reads -ne 6 -or $got.sleeps -cne '10,10,10,10,10' -or -not $got.cleaned) {
+            if ($got.refusal -cne $w7Incomplete -or $got.reads -ne 12 -or $got.sleeps -cne $w7Waits -or -not $got.cleaned) {
                 $w7Failed.Add("a log with $($case[0]): $($got.reads) reads, sleeps [$($got.sleeps)], refusal '$($got.refusal)'")
             }
         }
@@ -251,7 +259,7 @@ function Test-W7ReceiptBehaviour {
             }
         }
         $script:W7Status = 'Succeeded'
-        $w7When = 'until the log holds the run''s whole line "Run ID: <run ID> was successful after <duration>": again 10 seconds later, at most 6 reads; a log that never completes refuses'
+        $w7When = 'until the log holds the run''s whole line "Run ID: <run ID> was successful after <duration>": again 15 seconds later, at most 12 reads; a log that never completes refuses'
         $w7Commands = Get-VLiteS8ImageCommands (New-W7ImagePlan)
         $w7Reads = @($w7Commands | Where-Object { $_.method -ceq 'RUN' -and @($_.arguments).Count -ge 3 -and (@($_.arguments)[0..2] -join ' ') -ceq 'acr task logs' })
         $w7Whens = @($w7Commands | Where-Object { $_.method -ceq 'RUN' -and $_.Contains('when') } | ForEach-Object { "$($_.purpose)=$($_.when)" })
@@ -259,7 +267,7 @@ function Test-W7ReceiptBehaviour {
             ($w7Whens -join ' | ') -cne "binary-hash-logs=$w7When | image-help-logs=$w7When") {
             $w7Failed.Add("phase 1 does not list its two log reads as the bounded read: $($w7Whens -join ' | ')")
         }
-        foreach ($when in @($null, 'once', ($w7When + ' '), $w7When.Replace('at most 6 reads', 'at most 7 reads'))) {
+        foreach ($when in @($null, 'once', ($w7When + ' '), $w7When.Replace('at most 12 reads', 'at most 13 reads'))) {
             $other = New-VLiteS8LocalCommand 'image' 'image-build' 'az' @('acr', 'task', 'logs', '--registry', $plan.image.registryName, '--subscription', $script:VLiteS8Subscription) 'binary-hash-logs'
             if ($null -ne $when) { $other.when = $when }
             $refusal = ''
@@ -393,7 +401,7 @@ if ($W7Mutants) {
         # Ruling 2 (2026-12-07): the log read loses its retry, its completion check or its bound (the three the coordinator
         # named), its wait, either anchor, its run ID or its case; a failed run's log is read; a log that never completes
         # is parsed; the plan lists a log read without its bound, or the scope admits one.
-        @('M31', 's8-image.ps1', '$script:VLiteS8TaskLogReads = 6', '$script:VLiteS8TaskLogReads = 1'),
+        @('M31', 's8-image.ps1', '$script:VLiteS8TaskLogReads = 12', '$script:VLiteS8TaskLogReads = 1'),
         @('M32', 's8-image.ps1', 'if (Test-VLiteS8TaskLogComplete $log $RunId) { return $log }', 'if ($log.Length -gt 0) { return $log }'),
         @('M33', 's8-image.ps1', '$read -le [int]$script:VLiteS8TaskLogReads; $read++', '$true; $read++'),
         @('M34', 's8-image.ps1', 'if ($read -gt 1) { & $script:VLiteS8TaskLogSleep', 'if ($false) { & $script:VLiteS8TaskLogSleep'),
@@ -405,7 +413,11 @@ if ($W7Mutants) {
         @('M40', 's8-image.ps1', 'throw $script:VLiteS8TaskLogIncomplete', 'return $log'),
         @('M41', 's8-plan-commands.ps1', '$hashLogs.when = $script:VLiteS8TaskLogWhen', '$null = $hashLogs'),
         @('M42', 's8-plan-commands.ps1', '$helpLogs.when = $script:VLiteS8TaskLogWhen', '$null = $helpLogs'),
-        @('M43', 's8-plan-commands.ps1', '-not ($command.when -is [string] -and [string]::Equals($command.when, $script:VLiteS8TaskLogWhen, [StringComparison]::Ordinal))', '$false')
+        @('M43', 's8-plan-commands.ps1', '-not ($command.when -is [string] -and [string]::Equals($command.when, $script:VLiteS8TaskLogWhen, [StringComparison]::Ordinal))', '$false'),
+        # Batch 73 (the coordinator's ruling after go-1b): the bound one read short or long, or the old 10-second wait.
+        @('M44', 's8-image.ps1', '$script:VLiteS8TaskLogReads = 12', '$script:VLiteS8TaskLogReads = 11'),
+        @('M45', 's8-image.ps1', '$script:VLiteS8TaskLogReads = 12', '$script:VLiteS8TaskLogReads = 13'),
+        @('M46', 's8-image.ps1', '$script:VLiteS8TaskLogDelaySeconds = 15', '$script:VLiteS8TaskLogDelaySeconds = 10')
     )
     $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-w7-mutants-' + [guid]::NewGuid().ToString('N'))
     try {
@@ -1001,6 +1013,127 @@ if ($CampaignScopeMutants) {
         }
     }
     Write-Output "qualify-disposable-writer campaign scope mutants: $script:Checks checks passed"
+    return
+}
+# Batch 73 (the coordinator's ruling after go-1b, run 56b72561f7e0, 2026-12-08): go-1b's Rehearsal stopped at its capacity
+# check because the live ManagedEnvironmentUsages_List carries no unit. Its body (checks\usages-diagnosis.txt, api-version
+# 2024-03-01; no api-version from 2024-03-01 to 2026-07-01 returns one) holds four items, each only name {value,
+# localizedValue}, currentValue, limit and usage, where the REST spec's Usage.unit is the constant "Count". The transport
+# projects unit only when an item carries it, as given; the capacity check takes an absent unit as that constant and
+# refuses a present one that is not exactly 'Count', JSON null included. These cases run the real check over the real ARM
+# transport and the fake ARM. Every case is recorded before the one assertion, so a run against the pre-change harness
+# lists each one it fails. -CapacityOnly stops after these; -CapacityMutants runs them, and the transport suite's
+# projection pin, against mutants.
+function Test-CapacityBehaviour {
+    $failures = [Collections.Generic.List[string]]::new()
+    $plan = @{ environmentId = $script:VLiteS8EnvironmentId; capacity = @{ quota = 'ManagedEnvironmentConsumptionCores'; cores = 2.5; stepJobs = 1 } }
+    $notCores = 'the environment''s ManagedEnvironmentConsumptionCores is not counted in cores; phase 2 does not start'
+    $live = '{"value":[{"currentValue":0,"limit":500,"name":{"localizedValue":"Managed Environment General Purpose Cores","value":"ManagedEnvironmentGeneralPurposeCores"},"usage":0},' +
+        '{"currentValue":0,"limit":500,"name":{"localizedValue":"Managed Environment Memory Optimized Cores","value":"ManagedEnvironmentMemoryOptimizedCores"},"usage":0},' +
+        '{"currentValue":0,"limit":500,"name":{"localizedValue":"Managed Environment Consumption Cores","value":"ManagedEnvironmentConsumptionCores"},"usage":0},' +
+        '{"currentValue":0,"limit":5,"name":{"localizedValue":"Managed Environment Consumption T 4 Gpus","value":"ManagedEnvironmentConsumptionT4Gpus"},"usage":0}]}'
+    function Get-CapacityOutcome([scriptblock]$Change) {
+        # The fake ARM's usages, changed, then read through the real transport by the real check.
+        $arm = New-VLiteS8FakeArm
+        & $Change $arm.Usages | Out-Null
+        $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds @((Get-VLiteS8RunIds $golden.runId).registry) -RunTokens @($golden.runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 10
+        $outcome = @{ evidence = $null; refusal = '' }
+        try { $outcome.evidence = Test-VLiteS8EnvironmentCapacity $plan $transport } catch { $outcome.refusal = $_.Exception.Message }
+        return $outcome
+    }
+    $setLive = { param($Usages) $Usages.Clear(); foreach ($item in (ConvertFrom-VLiteS8Json $live).value) { $Usages.Add($item) } }
+    $consumption = { param($Usages) @($Usages | Where-Object { $_.name.value -ceq 'ManagedEnvironmentConsumptionCores' })[0] }
+    foreach ($case in @(
+            @('go-1b''s live body, which carries no unit', $setLive, 500, 0),
+            @('the live body with its consumption cores'' unit ''Count''', { param($Usages) & $setLive $Usages; (& $consumption $Usages).unit = 'Count' }, 500, 0),
+            @('the spec''s example, unit ''Count''', { param($Usages) }, 10, 0.5))) {
+        $got = Get-CapacityOutcome $case[1]
+        $evidence = $got.evidence
+        $script:Checks++
+        if ($got.refusal -cne '' -or $null -eq $evidence -or (Get-VLiteS8SortedKeys $evidence) -cne 'currentValue,demand,limit,quota' -or
+            $evidence.quota -cne 'ManagedEnvironmentConsumptionCores' -or $evidence.limit -ne $case[2] -or $evidence.currentValue -ne $case[3] -or $evidence.demand -ne 2.5) {
+            $failures.Add("$($case[0]) was not admitted with its limit and use: refusal '$($got.refusal)', evidence $(if ($null -ne $evidence) { ConvertTo-VLiteS8Canonical $evidence })")
+        }
+    }
+    foreach ($case in @(
+            @('JSON null', $null), @('''Percent''', 'Percent'), @('a one-item array of ''Count''', @('Count')),
+            @('''Count'' with a soft hyphen', ('Cou' + [char]0x00ad + 'nt')), @('''count''', 'count'))) {
+        $unit = $case[1]
+        $got = Get-CapacityOutcome { param($Usages) & $setLive $Usages; (& $consumption $Usages).unit = $unit }.GetNewClosure()
+        $script:Checks++
+        if ($got.refusal -cne $notCores) { $failures.Add("a unit of $($case[0]) was not refused as not cores: refusal '$($got.refusal)'") }
+    }
+    if ($failures.Count -gt 0) { throw "CAP: $($failures -join ' || ')" }
+}
+Test-CapacityBehaviour
+if ($CapacityOnly) { Write-Output "qualify-disposable-writer capacity: $script:Checks checks passed"; return }
+if ($CapacityMutants) {
+    # Each mutant runs, in a fresh process in a scratch clone that holds this checkout's scripts, -CapacityOnly or (CA04)
+    # the transport suite; CA00 is a comment-only control, which must survive. The coordinator's four: the check dropped,
+    # an absent unit refused, null admitted, the projection always adding unit; then the exactness of 'Count': its type,
+    # its ordinal comparison and its case.
+    $check = 'if ($usage.Contains(''unit'') -and ($usage[''unit''] -isnot [string] -or -not [string]::Equals($usage[''unit''], ''Count'', [StringComparison]::Ordinal))) {'
+    $lane = @('qualify-disposable-writer.test.ps1', '-CapacityOnly', 'CAP: ')
+    $pin = @('s8-arm-transport.test.ps1', '', 'The usages projection')
+    $changes = @(
+        @('CA01', 's8-driver-steps.ps1', $check, 'if ($false) {', $lane),
+        @('CA02', 's8-driver-steps.ps1', 'if ($usage.Contains(''unit'') -and (', 'if ($true -and (', $lane),
+        @('CA03', 's8-driver-steps.ps1', 'if ($usage.Contains(''unit'') -and (', 'if ($null -ne $usage[''unit''] -and (', $lane),
+        @('CA04', 's8-arm-transport.ps1', 'if ($item.Contains(''unit'')) { $usage.unit = $item[''unit''] }', '$usage.unit = $item[''unit'']', $pin),
+        @('CA05', 's8-driver-steps.ps1', '$usage[''unit''] -isnot [string] -or ', '', $lane),
+        @('CA06', 's8-driver-steps.ps1', '-not [string]::Equals($usage[''unit''], ''Count'', [StringComparison]::Ordinal)', '$usage[''unit''] -cne ''Count''', $lane),
+        @('CA07', 's8-driver-steps.ps1', '[string]::Equals($usage[''unit''], ''Count'', [StringComparison]::Ordinal)', '[string]::Equals($usage[''unit''], ''Count'', [StringComparison]::OrdinalIgnoreCase)', $lane)
+    )
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-cap-mutants-' + [guid]::NewGuid().ToString('N'))
+    try {
+        & git clone --quiet --local --no-hardlinks $script:VLiteS8Repo $root
+        if ($LASTEXITCODE -ne 0) { throw 'CAP scratch clone failed' }
+        $ha = Join-Path $root 'deploy\azure-container-apps\ha'
+        Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $ha -Force
+        $shell = (Get-Process -Id $PID).Path
+        foreach ($change in ((,@('CA00', 's8-driver-steps.ps1', '', '', $lane)) + $changes)) {
+            $path = Join-Path $ha $change[1]
+            $source = [IO.File]::ReadAllText($path)
+            $suite = $change[4]
+            try {
+                if ([string]::Equals($change[0], 'CA00', [StringComparison]::Ordinal)) { $mutated = $source + "`n# CAP comment-only control.`n" }
+                else {
+                    if ([regex]::Matches($source, [regex]::Escape($change[2])).Count -ne 1) { throw "CAP mutant $($change[0]) target is not unique" }
+                    $mutated = $source.Replace($change[2], $change[3])
+                }
+                [IO.File]::WriteAllText($path, $mutated, [Text.UTF8Encoding]::new($false))
+                # As W7's: a process object, so Windows PowerShell does not turn the child's stderr into a terminating error.
+                $process = [Diagnostics.Process]::new()
+                $process.StartInfo.FileName = $shell
+                $process.StartInfo.Arguments = ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $ha $suite[0]) + '" ' + $suite[1]).TrimEnd()
+                $process.StartInfo.UseShellExecute = $false
+                $process.StartInfo.RedirectStandardOutput = $true
+                $process.StartInfo.RedirectStandardError = $true
+                $null = $process.Start()
+                $stdout = $process.StandardOutput.ReadToEndAsync()
+                $stderr = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                $output = $stdout.Result + $stderr.Result
+                $code = $process.ExitCode
+                $process.Dispose()
+                if ([string]::Equals($change[0], 'CA00', [StringComparison]::Ordinal)) {
+                    Assert ($code -eq 0) "CA00 control failed: $output"
+                    Write-Output 'CA00 SURVIVED'
+                } else {
+                    Assert ($code -ne 0 -and $output.Contains($suite[2]) -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) not behaviourally killed: $output"
+                    Write-Output "$($change[0]) KILLED: $(($output -split [regex]::Escape($suite[2]))[-1].Trim())"
+                }
+            } finally { [IO.File]::WriteAllText($path, $source, [Text.UTF8Encoding]::new($false)) }
+        }
+    } finally {
+        if ([IO.Directory]::Exists($root)) {
+            foreach ($file in [IO.Directory]::EnumerateFiles($root, '*', [IO.SearchOption]::AllDirectories)) {
+                [IO.File]::SetAttributes($file, [IO.FileAttributes]::Normal)
+            }
+            [IO.Directory]::Delete($root, $true)
+        }
+    }
+    Write-Output "qualify-disposable-writer capacity mutants: $script:Checks checks passed"
     return
 }
 $scratch = Join-Path $env:TEMP ("vlite-s8-inputs-" + [guid]::NewGuid().ToString('N'))
