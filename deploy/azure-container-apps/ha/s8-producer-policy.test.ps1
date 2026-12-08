@@ -597,13 +597,16 @@ Test 'the real harness: its closure, its policy and decision 36(g)''s residuals'
     # R2 adds -Mode Rehearsal, with the go, the private evidence directory, the exporter and the safety probes it loads,
     # and S3's cleanup core, which the rehearsal and -Mode Cleanup call. Batch 73 adds the campaign, which -Mode Plan
     # lists: S2's s8-campaign.ps1, which loads the successor route, and S3's seams; and B-POLICY this module, whose
-    # Assert-VLiteS8ProducerPolicy checks an approval.
+    # Assert-VLiteS8ProducerPolicy checks an approval. Batch 74 adds -Mode Run's and -Mode Capture's: S3's composition,
+    # GitHub replay and Run mode, and the producers and the D9 step they load (W2's S7 provenance, W3's prerequisites,
+    # the D9 candidate and request step, and the GitHub capture).
     $closure = Get-VLiteS8ProducerClosure $script:VLiteS8Repo
     $expected = Get-Paths @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-build.ps1', 's8-c4-evidence.ps1', 's8-campaign-seams.ps1',
-        's8-campaign.ps1', 's8-capacity.ps1', 's8-checkpoint.ps1', 's8-cleanup.ps1', 's8-disposable-writer-evidence.ps1', 's8-driver-steps.ps1',
-        's8-evidence-dir.ps1', 's8-evidence-export.ps1', 's8-evidence-store.ps1', 's8-foundation.ps1', 's8-go.ps1', 's8-image-help.ps1', 's8-image.ps1',
-        's8-log-channel.ps1', 's8-plan-commands.ps1', 's8-producer-policy.ps1', 's8-rehearsal.ps1', 's8-safety-probes.ps1', 's8-scenarios.ps1',
-        's8-secrets.ps1', 's8-successor-route.ps1')
+        's8-campaign.ps1', 's8-capacity.ps1', 's8-checkpoint.ps1', 's8-cleanup.ps1', 's8-d9-candidate.ps1', 's8-d9-prerequisites.ps1', 's8-d9-step.ps1',
+        's8-disposable-writer-evidence.ps1', 's8-driver-steps.ps1', 's8-evidence-dir.ps1', 's8-evidence-export.ps1', 's8-evidence-store.ps1',
+        's8-foundation.ps1', 's8-github-capture.ps1', 's8-github-replay.ps1', 's8-go.ps1', 's8-image-help.ps1', 's8-image.ps1', 's8-log-channel.ps1',
+        's8-plan-commands.ps1', 's8-producer-policy.ps1', 's8-rehearsal.ps1', 's8-run-composition.ps1', 's8-run-mode.ps1', 's8-s7-provenance.ps1',
+        's8-safety-probes.ps1', 's8-scenarios.ps1', 's8-secrets.ps1', 's8-successor-route.ps1')
     Assert (($closure -join ',') -ceq ($expected -join ',')) "the harness closure changed: $($closure -join ', ')"
     $policy = New-VLiteS8ProducerPolicy -BlobIds $script:FakeBlobs
     Assert ((@($policy.producer.scripts | ForEach-Object { $_.path }) -join ',') -ceq ($expected -join ',')) 'the policy does not name the closure'

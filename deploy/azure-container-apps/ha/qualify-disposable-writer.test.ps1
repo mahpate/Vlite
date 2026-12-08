@@ -1402,7 +1402,7 @@ try {
         registryTags = @{ vliteMeasurement = $runId; vliteMeasurementOwner = 'ha-harness'; vliteMeasurementExpires = $phase1Plan.expires }
         baselineSha256 = ('d' * 64); binary_sha256 = ('b7' * 32); binary_run_id = 'cb2' }
     $manifest = @{
-        schema = 's8-inputs'; version = 8; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
+        schema = 's8-inputs'; version = 9; runId = $runId; createdAt = [DateTimeOffset]::UtcNow.ToString('o')
         candidateSha = $sha; harnessSha = $sha
         runActor = @{ objectId = $runActor.objectId; principalType = $runActor.principalType }
         # h-wiring D5: a synthetic workspace customer ID; the repository never names the real one.
@@ -1755,20 +1755,22 @@ try {
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
-        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 8 required'),
-        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 8 required'),
-        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 8 required'),
+        @('version 2 manifest', { param($m) $m.version = 2 }, 'version 9 required'),
+        @('version 3 manifest', { param($m) $m.version = 3 }, 'version 9 required'),
+        @('version 4 manifest', { param($m) $m.version = 4 }, 'version 9 required'),
         # Decision 36 item 6 (version 6): runActor is the run actor, exactly its object ID and type.
-        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 8 required'),
+        @('version 5 manifest', { param($m) $m.version = 5 }, 'version 9 required'),
         # h-wiring D5 (version 7): logWorkspaceCustomerId, and D4's optional producerPolicyApproval.
-        @('version 6 manifest', { param($m) $m.version = 6 }, '\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
+        @('version 6 manifest', { param($m) $m.version = 6 }, '\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
         @('version 6 manifest without the workspace', { param($m) $m.version = 6; $m.Remove('logWorkspaceCustomerId') }, '\Amissing required input: s8-inputs\.logWorkspaceCustomerId\z'),
         # Foundation ruling (ii) (version 8): image.phase1Inputs, phase 1's own manifest.
-        @('version 7 manifest', { param($m) $m.version = 7 }, '(?-i)\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
-        @('version 7 manifest without the phase-1 manifest', { param($m) $m.version = 7; $m.image.Remove('phase1Inputs') }, '(?-i)\Aunknown s8-inputs schema/version \(version 8 required\)\z'),
-        @('version 9 manifest', { param($m) $m.version = 9 }, 'version 8 required'),
-        @('version 8 as a string', { param($m) $m.version = '8' }, 'version 8 required'),
-        @('version 8 as a fraction', { param($m) $m.version = 8.0 }, 'version 8 required'),
+        @('version 7 manifest', { param($m) $m.version = 7 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 7 manifest without the phase-1 manifest', { param($m) $m.version = 7; $m.image.Remove('phase1Inputs') }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        # Batch 74 (version 9): the optional ciEvidence, which Run requires (the coordinator's ruling Q1).
+        @('version 8 manifest', { param($m) $m.version = 8 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 10 manifest', { param($m) $m.version = 10 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 9 as a string', { param($m) $m.version = '9' }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
+        @('version 9 as a fraction', { param($m) $m.version = 9.0 }, '(?-i)\Aunknown s8-inputs schema/version \(version 9 required\)\z'),
         @('missing phase-1 manifest', { param($m) $m.image.Remove('phase1Inputs') }, '(?-i)\Amissing required input: image\.phase1Inputs\z'),
         @('phase-1 manifest by path alone', { param($m) $m.image.phase1Inputs = 'phase1-inputs.json' }, '(?-i)\Amissing object: image\.phase1Inputs\z'),
         @('phase-1 manifest changed after hashing', { param($m) $m.image.phase1Inputs = @{ path = $m.image.phase1Inputs.path; sha256 = ('e' * 64) } }, '(?-i)\Aimage\.phase1Inputs hash mismatch\z'),
@@ -1933,6 +1935,115 @@ try {
         Assert (-not $result.Valid) "Manifest mutation admitted: $($mutation[0])"
         Assert (($result.Reasons -join '; ') -match $mutation[2]) "$($mutation[0]) refused for the wrong reason: $($result.Reasons -join '; ')"
     }
+    # Batch 74 (s8-inputs version 9; the coordinator's ruling Q1): the optional ciEvidence names the go SHA's CI run (its
+    # repository, run ID and attempt) and the capture of that run's bytes, which Run replays (dd009-s8-run-composition.md
+    # sections 2.3 and 3). Its members are compared ordinally, and the capture is a record in the run folder, checked by
+    # its bytes' SHA-256 alone: its content is the replay's to judge. Every case is recorded before one assertion, so a run
+    # against the pre-change module lists each it fails.
+    $v9 = [Collections.Generic.List[string]]::new()
+    function Expect-V9([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $v9.Add($Label) } }
+    $captureRecord = Write-Record 'github-capture.json' '{"schema":"vlite.s8-github-capture/1","note":"bytes only: the replay judges them"}'
+    function New-CiEvidence {
+        # Ordinal-keyed, as ConvertFrom-VLiteS8Json's maps are, so a key and its U+00AD twin are two keys on both shells.
+        $value = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        $value['repository'] = 'mahpate/Vlite'
+        $value['runId'] = 13579246801
+        $value['attempt'] = 1
+        $capture = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+        $capture['path'] = $captureRecord.path
+        $capture['sha256'] = $captureRecord.sha256
+        $value['capture'] = $capture
+        return $value
+    }
+    $soft = [string][char]0x00AD
+    foreach ($case in @(
+        @('ciEvidence', { param($m) $m['ciEvidence'] = New-CiEvidence }),
+        @('ciEvidence at its bounds', { param($m) $e = New-CiEvidence; $e['runId'] = 9007199254740991; $e['attempt'] = 9007199254740991; $m['ciEvidence'] = $e }),
+        @('ciEvidence at run 1, attempt 1', { param($m) $e = New-CiEvidence; $e['runId'] = 1; $m['ciEvidence'] = $e }),
+        @('ciEvidence for a dotted repository named .github', { param($m) $e = New-CiEvidence; $e['repository'] = 'a.b_c-d/.github'; $m['ciEvidence'] = $e }),
+        @('ciEvidence for a repository named ..x', { param($m) $e = New-CiEvidence; $e['repository'] = '..x/x..'; $m['ciEvidence'] = $e })
+    )) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        Expect-V9 $result.Valid "v9 admits $($case[0]) ($($result.Reasons -join '; '))"
+        $trip = Test-VLiteS8Inputs (Copy-Doc $copy) $scratch $local
+        Expect-V9 $trip.Valid "v9 admits $($case[0]) after a JSON round trip ($($trip.Reasons -join '; '))"
+    }
+    $ciRepository = '(?-i)\A' + [regex]::Escape('ciEvidence.repository must be owner/name: two segments of A-Za-z0-9_.- characters, neither . nor ..') + '\z'
+    $ciNumber = { param([string]$Member) '(?-i)\A' + [regex]::Escape("ciEvidence.$Member must be a JSON integer from 1 to 2^53-1") + '\z' }
+    function Set-Ci($Manifest, [scriptblock]$Change) { $e = New-CiEvidence; & $Change $e; $Manifest['ciEvidence'] = $e }
+    function Format-V9Value($Value) {
+        if ($null -eq $Value) { return 'null' }
+        if ($Value -isnot [string]) { return "[$($Value.GetType().Name)] $Value" }
+        return (-join @(foreach ($c in $Value.ToCharArray()) { if ([int]$c -lt 0x20 -or [int]$c -gt 0x7E) { 'U+{0:X4}' -f [int]$c } else { [string]$c } }))
+    }
+    $ciRefusals = [Collections.Generic.List[object]]::new()
+    foreach ($case in @(
+        @('ciEvidence as a string', { param($m) $m['ciEvidence'] = 'mahpate/Vlite' }, '(?-i)\Amissing object: ciEvidence\z'),
+        @('ciEvidence as a list', { param($m) $m['ciEvidence'] = @(New-CiEvidence) }, '(?-i)\Amissing object: ciEvidence\z'),
+        @('ciEvidence as null', { param($m) $m['ciEvidence'] = $null }, '(?-i)\Amissing required input: s8-inputs\.ciEvidence\z'),
+        @('ciEvidence named in another case', { param($m) $m['CIEvidence'] = New-CiEvidence }, '(?-i)\Aunknown input field: s8-inputs\.CIEvidence\z'),
+        @('ciEvidence named with U+00AD', { param($m) $m["ciEvidence$soft"] = New-CiEvidence }, ('(?-i)\Aunknown input field: s8-inputs\.' + [regex]::Escape("ciEvidence$soft") + '\z')),
+        @('ciEvidence and its U+00AD twin', { param($m) $m['ciEvidence'] = New-CiEvidence; $m["ciEvidence$soft"] = New-CiEvidence },
+            ('(?-i)\Aunknown input field: s8-inputs\.' + [regex]::Escape("ciEvidence$soft") + '\z')),
+        # The top level's fields are now matched ordinally too: a field's U+00AD twin is not that field.
+        @('runId and its U+00AD twin', { param($m) $m["runId$soft"] = $m['runId'] }, ('(?-i)\Aunknown input field: s8-inputs\.' + [regex]::Escape("runId$soft") + '\z')),
+        @('ciEvidence without its repository', { param($m) Set-Ci $m { param($e) $e.Remove('repository') } }, '(?-i)\Amissing required input: ciEvidence\.repository\z'),
+        @('ciEvidence without its run ID', { param($m) Set-Ci $m { param($e) $e.Remove('runId') } }, '(?-i)\Amissing required input: ciEvidence\.runId\z'),
+        @('ciEvidence without its attempt', { param($m) Set-Ci $m { param($e) $e.Remove('attempt') } }, '(?-i)\Amissing required input: ciEvidence\.attempt\z'),
+        @('ciEvidence without its capture', { param($m) Set-Ci $m { param($e) $e.Remove('capture') } }, '(?-i)\Amissing required input: ciEvidence\.capture\z'),
+        @('ciEvidence with another member', { param($m) Set-Ci $m { param($e) $e['workflow'] = 'ci.yml' } }, '(?-i)\Aunknown input field: ciEvidence\.workflow\z'),
+        @('ciEvidence with runId in another case', { param($m) Set-Ci $m { param($e) $e.Remove('runId'); $e['RunId'] = 1 } }, '(?-i)\Amissing required input: ciEvidence\.runId\z'),
+        @('ciEvidence with runId named with U+00AD', { param($m) Set-Ci $m { param($e) $e.Remove('runId'); $e["runId$soft"] = 1 } }, '(?-i)\Amissing required input: ciEvidence\.runId\z'),
+        @('ciEvidence with runId and its U+00AD twin', { param($m) Set-Ci $m { param($e) $e["runId$soft"] = 2 } },
+            ('(?-i)\Aunknown input field: ciEvidence\.' + [regex]::Escape("runId$soft") + '\z')),
+        @('ciEvidence with capture and its U+00AD twin', { param($m) Set-Ci $m { param($e) $e["capture$soft"] = $e['capture'] } },
+            ('(?-i)\Aunknown input field: ciEvidence\.' + [regex]::Escape("capture$soft") + '\z')),
+        @('an empty repository', { param($m) Set-Ci $m { param($e) $e['repository'] = '' } }, '(?-i)\Aunresolved placeholder/empty input: s8-inputs\.ciEvidence\.repository\z'),
+        @('the capture as a string', { param($m) Set-Ci $m { param($e) $e['capture'] = $captureRecord.path } }, '(?-i)\Amissing object: ciEvidence\.capture\z'),
+        @('the capture without its path', { param($m) Set-Ci $m { param($e) $e['capture'].Remove('path') } }, '(?-i)\Amissing required input: ciEvidence\.capture\.path\z'),
+        @('the capture without its hash', { param($m) Set-Ci $m { param($e) $e['capture'].Remove('sha256') } }, '(?-i)\Amissing required input: ciEvidence\.capture\.sha256\z'),
+        @('the capture with its length', { param($m) Set-Ci $m { param($e) $e['capture']['length'] = 10 } }, '(?-i)\Aunknown input field: ciEvidence\.capture\.length\z'),
+        @('the capture with path and its U+00AD twin', { param($m) Set-Ci $m { param($e) $e['capture']["path$soft"] = 'github-capture.json' } },
+            ('(?-i)\Aunknown input field: ciEvidence\.capture\.' + [regex]::Escape("path$soft") + '\z')),
+        @('the capture with an uppercase hash', { param($m) Set-Ci $m { param($e) $e['capture']['sha256'] = $captureRecord.sha256.ToUpperInvariant() } },
+            '(?-i)\AciEvidence\.capture\.sha256 must be lowercase SHA-256\z'),
+        @('the capture with the hash of other bytes', { param($m) Set-Ci $m { param($e) $e['capture']['sha256'] = ('e' * 64) } }, '(?-i)\AciEvidence\.capture hash mismatch\z'),
+        @('the capture rewritten after its record', {
+            param($m)
+            $changed = Write-Record (New-Name 'capture-rewritten') '{"capture":"as recorded"}'
+            [IO.File]::WriteAllText((Join-Path $scratch $changed.path), '{"capture":"rewritten"}', $utf8)
+            Set-Ci $m { param($e) $e['capture']['path'] = $changed.path; $e['capture']['sha256'] = $changed.sha256 }
+        }, '(?-i)\AciEvidence\.capture hash mismatch\z'),
+        @('the capture outside the run folder', { param($m) Set-Ci $m { param($e) $e['capture']['path'] = '../github-capture.json' } }, '(?-i)\Aunsafe evidence path: \.\./github-capture\.json\z'),
+        @('the capture at an absolute path', { param($m) Set-Ci $m { param($e) $e['capture']['path'] = (Join-Path $scratch $captureRecord.path) } }, '(?-i)\Aunsafe evidence path: '),
+        @('an absent capture', { param($m) Set-Ci $m { param($e) $e['capture']['path'] = 'absent-capture.json' } }, '(?-i)\Amissing evidence file: absent-capture\.json\z'),
+        # ciEvidence is checked with the top-level inputs, right after the producer policy approval: before the image
+        # and the records, so its own reason is the one reported.
+        @('ciEvidence and the image both refused', { param($m) Set-Ci $m { param($e) $e['runId'] = 0 }; $m.image.reference = 'registry.invalid/vlite:latest' },
+            (& $ciNumber 'runId'))
+    )) { $ciRefusals.Add($case) }
+    # The repository is GitHub's owner/name, as Get-VLiteS8GitHubRoot admits it; run and attempt are JSON integers from 1
+    # to 2^53-1, never a string, a fraction or a boolean, which PowerShell would otherwise convert.
+    foreach ($value in @('Vlite', 'mahpate/Vlite/extra', '/Vlite', 'mahpate/', './Vlite', 'mahpate/.', '../Vlite', 'mahpate/..', 'mah pate/Vlite',
+        'mahpate/Vl:ite', "mahpate/Vl${soft}ite", ('mahpat' + [char]0x00E9 + '/Vlite'), ('mahpate/' + [char]0x212A + 'lite'), "mahpate/Vlite`n", 'mahpate\Vlite', 7,
+        @('mahpate/Vlite'), $null)) {
+        $ciRefusals.Add(@("the repository $(Format-V9Value $value)", { param($m) Set-Ci $m { param($e) $e['repository'] = $value } }.GetNewClosure(), $ciRepository))
+    }
+    foreach ($member in 'runId', 'attempt') {
+        foreach ($value in @('13579246801', 1.0, 1.5, $true, 0, -1, 9007199254740992, [long]::MaxValue, [decimal]5, @(5), $null)) {
+            $ciRefusals.Add(@("the $member $(Format-V9Value $value)", { param($m) Set-Ci $m { param($e) $e[$member] = $value } }.GetNewClosure(), (& $ciNumber $member)))
+        }
+    }
+    foreach ($case in $ciRefusals) {
+        $copy = Copy-Doc $manifest
+        & $case[1] $copy | Out-Null
+        $result = Test-VLiteS8Inputs $copy $scratch $local
+        $got = $result.Reasons -join '; '
+        Expect-V9 (-not $result.Valid -and $got -cmatch $case[2]) "v9 refuses $($case[0]) (wanted /$($case[2])/, got '$(Format-V9Value $got)')"
+    }
+    Assert ($v9.Count -eq 0) "v9 admission: $($v9 -join '; ')"
     # The ruling's caps are the fixture's own values, so the admitted fixture is the equality case of each.
     Assert ($manifest.limits.activeSeconds -eq 28800 -and $policy.interval_secs -eq 3600 -and $policy.archive.interval_secs -eq 300) 'The fixture no longer sits at the capacity rows ruling''s caps'
     # Validation budgets the rows it is given: none is no budget, and a row without its terms is the pinned blocker.
@@ -2061,10 +2172,10 @@ try {
     $envDeny = { param($request) throw 'offline: the env cases never reach a transport' }
     $leaky = Copy-FreshManifest $manifest
     Set-Body $leaky 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; value = $envSecret } }
-    foreach ($mode in 'ValidateInputs', 'Plan') {
-        $result = Invoke-VLiteS8Qualification $mode $leaky $scratch $local $envDeny
-        Assert ($result.status -ceq 'S8_REFUSED' -and -not $result.Contains('plan') -and (@($result.reasons) -join '; ') -ceq (Get-EnvRefusal 'other' 'w0')) "$mode admitted a body with a literal credential"
-        Assert (-not (@(Format-VLiteS8Result $result) -join "`n").Contains($envSecret) -and -not (ConvertTo-VLiteS8Canonical $result).Contains($envSecret)) "$mode output carries the synthetic credential"
+    foreach ($caseMode in 'ValidateInputs', 'Plan') {
+        $result = Invoke-VLiteS8Qualification $caseMode $leaky $scratch $local $envDeny
+        Assert ($result.status -ceq 'S8_REFUSED' -and -not $result.Contains('plan') -and (@($result.reasons) -join '; ') -ceq (Get-EnvRefusal 'other' 'w0')) "$caseMode admitted a body with a literal credential"
+        Assert (-not (@(Format-VLiteS8Result $result) -join "`n").Contains($envSecret) -and -not (ConvertTo-VLiteS8Canonical $result).Contains($envSecret)) "$caseMode output carries the synthetic credential"
     }
     $phaseTwoResult = @{}
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $leaky -InputRoot $scratch -LocalState $local -Transport $envDeny -LedgerPath '' -BaselinePath '' `
@@ -2649,10 +2760,10 @@ try {
     # without a plan, and phase 2 before the plan its result would carry.
     $shapeLeaky = Copy-FreshManifest $manifest
     Set-Body $shapeLeaky 'w0' { param($b) $b.properties.template.initContainers = @(@{ name = 'init'; image = $imageReference; command = @('/usr/local/bin/vlite-server'); env = @(@{ name = 'VLITE_AUTH_TOKEN'; value = $shapeSecret }) }) }
-    foreach ($mode in 'ValidateInputs', 'Plan') {
-        $result = Invoke-VLiteS8Qualification $mode $shapeLeaky $scratch $local $envDeny
-        Assert ($result.status -ceq 'S8_REFUSED' -and -not $result.Contains('plan') -and (@($result.reasons) -join '; ') -ceq (Get-ShapeRefusal 'init' 'w0')) "$mode admitted a body with an init container"
-        Assert (-not (@(Format-VLiteS8Result $result) -join "`n").Contains($shapeHex) -and -not (ConvertTo-VLiteS8Canonical $result).Contains($shapeHex)) "$mode output carries the init container's synthetic credential"
+    foreach ($caseMode in 'ValidateInputs', 'Plan') {
+        $result = Invoke-VLiteS8Qualification $caseMode $shapeLeaky $scratch $local $envDeny
+        Assert ($result.status -ceq 'S8_REFUSED' -and -not $result.Contains('plan') -and (@($result.reasons) -join '; ') -ceq (Get-ShapeRefusal 'init' 'w0')) "$caseMode admitted a body with an init container"
+        Assert (-not (@(Format-VLiteS8Result $result) -join "`n").Contains($shapeHex) -and -not (ConvertTo-VLiteS8Canonical $result).Contains($shapeHex)) "$caseMode output carries the init container's synthetic credential"
     }
     $shapePhaseTwo = @{}
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $shapeLeaky -InputRoot $scratch -LocalState $local -Transport $envDeny -LedgerPath '' -BaselinePath '' `
@@ -2768,11 +2879,26 @@ try {
     # 73 its one reader is the report step's check (ConvertFrom-VLiteS8TransferReport), whose target lineage is the
     # binding scope's. The twelve modules above stay the pre-seed list. C3's foundation (s8-foundation.ps1) is the
     # second post-seed module: it binds the run's directory, principals, binary, platform and plans, and needs none.
-    foreach ($postSeed in @(@('s8-checkpoint.ps1', 'ConvertFrom-VLiteS8TransferReport'), @('s8-foundation.ps1', ''))) {
+    # Batch 74: Run's composition (s8-run-composition.ps1) is the third. Its one reader builds the run identity after the
+    # binding step, and the lineage it takes is that step's scope.lineage alone, never the manifest's identity.lineage,
+    # which stays refused as retired (above).
+    foreach ($postSeed in @(@('s8-checkpoint.ps1', 'ConvertFrom-VLiteS8TransferReport'), @('s8-foundation.ps1', ''),
+        @('s8-run-composition.ps1', 'Invoke-VLiteS8RunComposition'))) {
         $postSeedAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $postSeed[0]), [ref]$null, [ref]$null)
         $postSeedFunctions = @($postSeedAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
         $postSeedReaders = @($postSeedFunctions | Where-Object { $_.Body.Extent.Text -match 'lineage' } | ForEach-Object { $_.Name } | Sort-Object -Unique)
         Assert ($postSeedFunctions.Count -gt 0 -and ($postSeedReaders -join ',') -ceq $postSeed[1]) "$($postSeed[0]) reads a lineage it does not need: $($postSeedReaders -join ', ')"
+    }
+    $compositionAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 's8-run-composition.ps1'), [ref]$null, [ref]$null)
+    $compositionReads = @($compositionAst.FindAll({ param($node) ($node -is [Management.Automation.Language.MemberExpressionAst] -and
+        $node.Member.Extent.Text -match 'lineage') -or ($node -is [Management.Automation.Language.IndexExpressionAst] -and $node.Index.Extent.Text -match 'lineage') }, $true) |
+        ForEach-Object { $_.Extent.Text })
+    Assert (($compositionReads -join ',') -ceq '$binding.scope.lineage' -and ((Get-LineageTokens 's8-run-composition.ps1') -join ',') -ceq 'lineage,lineage') `
+        "Run's lineage is not the binding step's scope.lineage alone: $($compositionReads -join ', ')"
+    # The modules Run's mode runs before the composition, the capture's replay and the mode itself, name none.
+    foreach ($module in 's8-github-replay.ps1', 's8-run-mode.ps1') {
+        $named = @(Get-LineageTokens $module)
+        Assert ($named.Count -eq 0) "$module names a lineage (decision 35(h) ruling 3): $(@($named | Select-Object -First 3) -join '; ')"
     }
 
     # The plan is derived from runId alone (decisions 20(e), (f) and (i)), and the run actor's grant
@@ -2901,23 +3027,48 @@ try {
 
     $script:Calls = [Collections.Generic.List[object]]::new()
     $deny = { param($request) $script:Calls.Add($request); throw 'transport forbidden' }
-    foreach ($mode in 'ValidateInputs', 'Plan') {
-        $result = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny
-        Assert ($result.azureCalls -eq 0 -and $result.qualification -ceq 'INCOMPLETE') "$mode claimed qualification"
-        Assert ($result.status -ceq $(if ($mode -ceq 'Plan') { 'S8_PLAN' } else { 'S8_INPUTS_VALID' })) "$mode refused valid inputs: $($result.reasons -join '; ')"
+    foreach ($caseMode in 'ValidateInputs', 'Plan') {
+        $result = Invoke-VLiteS8Qualification $caseMode $manifest $scratch $local $deny
+        Assert ($result.azureCalls -eq 0 -and $result.qualification -ceq 'INCOMPLETE') "$caseMode claimed qualification"
+        Assert ($result.status -ceq $(if ($caseMode -ceq 'Plan') { 'S8_PLAN' } else { 'S8_INPUTS_VALID' })) "$caseMode refused valid inputs: $($result.reasons -join '; ')"
     }
     Assert ($script:Calls.Count -eq 0) 'Offline mode called transport'
     Refuses { Invoke-VLiteS8Transport ValidateInputs $deny @{ action = 'Inventory' } } 'offline'
     Refuses { Invoke-VLiteS8Transport Plan $deny @{ action = 'Inventory' } } 'offline'
     Assert ($script:Calls.Count -eq 0) 'Offline dispatcher reached injected transport'
+    # Batch 74: -Mode Run is S3's Invoke-VLiteS8RunMode (s8-run-mode.ps1; dd009-s8-run-composition.md section 4.2), which
+    # refuses at its first failing check, each before any Azure call. Without the attestation it refuses first (R0), as
+    # Image and Rehearsal do below; with it, outside the run's private folder (R2).
     $live = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
-    Assert ($live.reasons -contains $script:VLiteS8LiveRefusal) 'Run did not refuse the live campaign'
-    Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED') 'Run touched transport or did not refuse'
-    # W1b (coordinator ruling, 2026-12-05): Run's start check reads the capacity listing at the candidate (this checkout's
-    # HEAD), and its refusal is a start reason: exactly one listing reason, the one HEAD's W1b decides, read here from git
-    # as the listing reads it (ordinal key and value). The draft is not approved; the approved W1b (batch 73) is, but
-    # does not list this fixture's capacity record. Only Run asks, only for valid inputs, with the candidate, the
-    # capacity record's SHA-256 and this checkout; a listing that passes adds nothing.
+    Assert ((@($live.reasons) -join '|') -ceq 'exclusive resource group write-use attestation required' -and $live.status -ceq 'S8_REFUSED' -and
+        $live.azureCalls -eq 0 -and $live.exclusiveResourceGroup -eq $false -and $script:Calls.Count -eq 0) "Run did not refuse first for the attestation: $($live.reasons -join '; ')"
+    $live = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny -AttestExclusiveResourceGroup -LedgerPath (Join-Path $scratch 'run-ledger.jsonl')
+    Assert ((@($live.reasons) -join '|') -ceq $script:VLiteS8RunFolderRefusal -and $live.status -ceq 'S8_REFUSED' -and $live.azureCalls -eq 0 -and
+        $live.exclusiveResourceGroup -eq $true -and $script:Calls.Count -eq 0) "Run took a folder that is not the run's private folder: $($live.reasons -join '; ')"
+    # Every in-process Run case past R2 refuses. Each runs from the run's private folder, made afresh from the manifest's
+    # records (Copy-RunFolderInputs; a short name keeps it well inside the export's bound, R2), with a fresh createdAt, the
+    # attestation, a new ledger in the folder and a transport that fails the case if called. Returns the result.
+    $script:TestRunFolders = 0
+    function Invoke-TestRun($Manifest, [Collections.IDictionary]$Seams = @{}) {
+        $Manifest = Copy-FreshManifest $Manifest
+        $script:TestRunFolders++
+        $folder = Copy-RunFolderInputs $Manifest $scratch ('run' + $script:TestRunFolders)
+        $ledger = [IO.Path]::Combine($folder, 'ledger.jsonl')
+        $calls = [Collections.Generic.List[object]]::new()
+        $transport = { param($Request) $calls.Add($Request); throw 'Run called Azure' }.GetNewClosure()
+        $result = Invoke-VLiteS8Qualification Run $Manifest $folder $local $transport -LedgerPath $ledger -AttestExclusiveResourceGroup -RunSeams $Seams
+        Assert ($calls.Count -eq 0 -and $result.status -ceq 'S8_REFUSED' -and $result.azureCalls -eq 0 -and $result.exclusiveResourceGroup -eq $true -and
+            -not [IO.File]::Exists($ledger)) "Run went past a refusal, or called Azure: $($result.reasons -join '; ')"
+        return $result
+    }
+    # W1b (coordinator ruling, 2026-12-05; Q10): Run reads the capacity listing at the candidate (this checkout's HEAD) at
+    # R4, once R3 has admitted its inputs, the producer policy approval and ciEvidence, and refuses with the one listing
+    # reason HEAD's W1b decides, read here from git as the listing reads it (ordinal key and value). The draft is not
+    # approved; the approved W1b (batch 73) is, but does not list this fixture's capacity record. Only Run asks, only past
+    # R3, with the candidate, the capacity record's SHA-256 and this checkout; a listing that passes adds nothing.
+    $runReady = Copy-Doc $manifest
+    $runReady.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+    $runReady['ciEvidence'] = New-CiEvidence
     $w1bDocument = ConvertFrom-VLiteS8Json ([Text.UTF8Encoding]::new($false, $true).GetString(
             (Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json") -Bytes)))
     $w1bStatus = $null
@@ -2926,31 +3077,36 @@ try {
     elseif ([string]::Equals([string]$w1bStatus, 'approved', [StringComparison]::Ordinal)) {
         $w1bListing = 's8_capacity_refused: listing: W1b at candidateSha does not list the capacity record once'
     } else { throw "W1b at this checkout's HEAD is neither the draft nor approved: $w1bStatus" }
-    $w1bReasons = @($live.reasons | Where-Object { ([string]$_).StartsWith('s8_capacity_refused: listing:', [StringComparison]::Ordinal) })
-    Assert ($w1bReasons.Count -eq 1 -and [string]::Equals([string]$w1bReasons[0], $w1bListing, [StringComparison]::Ordinal)) "Run did not check the W1b listing (W1b is $w1bStatus at HEAD): $($live.reasons -join '; ')"
+    $live = Invoke-TestRun $runReady
+    Assert ((@($live.reasons) -join '|') -ceq $w1bListing) "Run did not check the W1b listing (W1b is $w1bStatus at HEAD): $($live.reasons -join '; ')"
     $listings = [Collections.Generic.List[string]]::new()
     & {
         function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySha256, [string]$Repository) { $listings.Add("$CandidateSha $CapacitySha256 $Repository") }
-        foreach ($mode in 'ValidateInputs', 'Plan', 'Image', 'Rehearsal') { $null = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny -AttestExclusiveResourceGroup }
-        $null = Invoke-VLiteS8Qualification Run @{ schema = 'not a manifest' } $scratch $local $deny -AttestExclusiveResourceGroup
-        Assert ($listings.Count -eq 0) "A mode other than Run, or invalid inputs, checked the W1b listing: $($listings -join '; ')"
-        $listed = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
-        Assert ((@($listings) -join '|') -ceq "$sha $($manifest.configurations.capacity.sha256) $script:VLiteS8Repo" -and
-            @($listed.reasons | Where-Object { $_ -clike 's8_capacity_refused*' }).Count -eq 0 -and $listed.reasons -ccontains $script:VLiteS8LiveRefusal) "Run checked the W1b listing otherwise: $($listings -join '; ') / $($listed.reasons -join '; ')"
+        foreach ($caseMode in 'ValidateInputs', 'Plan', 'Image', 'Rehearsal') { $null = Invoke-VLiteS8Qualification $caseMode $runReady $scratch $local $deny -AttestExclusiveResourceGroup }
+        $runInvalid = Copy-Doc $runReady; $runInvalid.version = 8
+        $runNoApproval = Copy-Doc $runReady; $runNoApproval.Remove('producerPolicyApproval')
+        $runNoCi = Copy-Doc $runReady; $runNoCi.Remove('ciEvidence')
+        foreach ($early in @($runInvalid, $runNoApproval, $runNoCi)) { $null = Invoke-TestRun $early }
+        Assert ($listings.Count -eq 0) "A mode other than Run, or Run before R3 admitted its inputs, checked the W1b listing: $($listings -join '; ')"
+        # Passed, the listing hands on to W1b's bytes and then the go for Run at the candidate (R5), which this checkout
+        # does not hold.
+        $listed = Invoke-TestRun $runReady
+        Assert ((@($listings) -join '|') -ceq "$sha $($manifest.configurations.capacity.sha256) $script:VLiteS8Repo" -and @($listed.reasons).Count -eq 1 -and
+            ([string]@($listed.reasons)[0]).StartsWith('s8_go_refused: ', [StringComparison]::Ordinal)) "Run checked the W1b listing otherwise: $($listings -join '; ') / $($listed.reasons -join '; ')"
     }
     & {
         function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySha256, [string]$Repository) { throw 's8_capacity_refused: listing: fixture' }
-        $listed = Invoke-VLiteS8Qualification Run $manifest $scratch $local $deny
-        Assert ($listed.status -ceq 'S8_REFUSED' -and $listed.reasons -ccontains 's8_capacity_refused: listing: fixture' -and $listed.azureCalls -eq 0) "Run's start check lost the W1b listing's refusal: $($listed.reasons -join '; ')"
+        $listed = Invoke-TestRun $runReady
+        Assert ((@($listed.reasons) -join '|') -ceq 's8_capacity_refused: listing: fixture') "Run's start check lost the W1b listing's refusal: $($listed.reasons -join '; ')"
     }
     Assert ($script:Calls.Count -eq 0) 'The W1b listing cases touched transport'
     # Rehearsal rulings 1 and 6: Image and Rehearsal wait for their go, not the campaign's, and without the
     # attestation they refuse before anything else, Azure included.
-    foreach ($mode in 'Image', 'Rehearsal') {
-        $live = Invoke-VLiteS8Qualification $mode $manifest $scratch $local $deny
-        Assert ((@($live.reasons) -join '|') -ceq 'exclusive resource group write-use attestation required') "$mode did not refuse first for the attestation: $($live.reasons -join '; ')"
+    foreach ($caseMode in 'Image', 'Rehearsal') {
+        $live = Invoke-VLiteS8Qualification $caseMode $manifest $scratch $local $deny
+        Assert ((@($live.reasons) -join '|') -ceq 'exclusive resource group write-use attestation required') "$caseMode did not refuse first for the attestation: $($live.reasons -join '; ')"
         Assert ($script:Calls.Count -eq 0 -and $live.azureCalls -eq 0 -and $live.status -ceq 'S8_REFUSED' -and
-            $live.exclusiveResourceGroup -eq $false) "$mode touched transport or did not refuse"
+            $live.exclusiveResourceGroup -eq $false) "$caseMode touched transport or did not refuse"
     }
     # With the attestation, Rehearsal refuses next unless every default seam finds its live functions: a rehearsal never
     # creates what it can't then export or clean up. Unwired here as it was before S3's cleanup core landed.
@@ -2977,7 +3133,6 @@ try {
         $script:Calls.Count -eq 0 -and $live.exclusiveResourceGroup -eq $true) "Wired Image refused otherwise: $($live.reasons -join '; ')"
     # Decision 36 item 6: only phase 2 asks who the run actor is, after its start check.
     Assert ($script:LiveActorProbeCalls -eq 0) 'ValidateInputs, Plan, Run, Image or Rehearsal called the run-actor probe'
-    Assert ($script:VLiteS8LiveRefusal -cmatch '\Alive campaign not authorized: it waits for the coordinator go') 'Live refusal wording changed'
     $hostExecutable = (Get-Process -Id $PID).Path
     $entryPoint = Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'
     # No CLI child can reach Azure: an empty Azure CLI profile has no token to give.
@@ -2985,30 +3140,37 @@ try {
     $env:AZURE_CONFIG_DIR = Join-Path $scratch 'no-azure-profile'
     $null = New-Item -ItemType Directory $env:AZURE_CONFIG_DIR
     try {
-        foreach ($mode in 'Run', 'Image', 'Rehearsal', 'Cleanup') {
-            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode)
-            Assert ($LASTEXITCODE -eq 1) "CLI $mode refusal did not exit nonzero"
-            Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") "CLI $mode refusal format changed"
-            Assert (($cliLines -join "`n").Contains('missing required input: Manifest')) "CLI $mode hid the missing manifest"
-            # Only Run still waits for the campaign's go.
-            Assert (($cliLines -join "`n").Contains('live campaign not authorized') -eq ($mode -ceq 'Run')) "CLI $mode names the campaign's go wrongly"
+        # Not $mode: dot-sourced, the harness's own -Mode is that variable, with its ValidateSet, so an assignment it does
+        # not admit would throw here instead of failing the command line's case.
+        foreach ($cliMode in 'Run', 'Image', 'Rehearsal', 'Cleanup', 'Capture') {
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $cliMode)
+            Assert ($LASTEXITCODE -eq 1) "CLI $cliMode refusal did not exit nonzero"
+            Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") "CLI $cliMode refusal format changed"
+            Assert (($cliLines -join "`n").Contains('missing required input: Manifest')) "CLI $cliMode hid the missing manifest"
+            # Batch 74: Run waits for nothing else first; the missing manifest is its one reason, as every mode's.
+            Assert ($cliLines.Count -eq 4 -and $cliLines[3] -ceq 'reasons=["missing required input: Manifest"]') "CLI $cliMode named more than the missing manifest: $($cliLines -join ' / ')"
         }
         $manifestPath = Join-Path $scratch 'cli-manifest.json'
         [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject $manifest -Depth 50), $utf8)
         # With a manifest, still in the mode's own order: the attestation first, even for a manifest phase 1 can't plan.
-        foreach ($mode in 'Image', 'Rehearsal') {
-            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode -Manifest $manifestPath)
-            Assert ($LASTEXITCODE -eq 1) "CLI $mode without the attestation did not exit nonzero"
+        foreach ($cliMode in 'Image', 'Rehearsal', 'Run') {
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $cliMode -Manifest $manifestPath)
+            Assert ($LASTEXITCODE -eq 1) "CLI $cliMode without the attestation did not exit nonzero"
             Assert (($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
-                '["exclusive resource group write-use attestation required"]' + "`nexclusiveResourceGroup=false")) "CLI $mode without the attestation: $($cliLines -join ' / ')"
+                '["exclusive resource group write-use attestation required"]' + "`nexclusiveResourceGroup=false")) "CLI $cliMode without the attestation: $($cliLines -join ' / ')"
         }
-        # Wired, each refuses at its own next check, as in process: Image on its inputs, the rehearsal on its folder.
-        foreach ($mode in 'Image', 'Rehearsal') {
-            $next = if ($mode -ceq 'Image') { $phaseTwoAsImage } else { $script:VLiteS8RehearsalFolderRefusal }
-            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode -Manifest $manifestPath -AttestExclusiveResourceGroup)
+        # Wired, each refuses at its own next check, as in process: Image on its inputs, the rehearsal and Run on their folder.
+        foreach ($cliMode in 'Image', 'Rehearsal', 'Run') {
+            $next = if ($cliMode -ceq 'Image') { $phaseTwoAsImage } elseif ($cliMode -ceq 'Rehearsal') { $script:VLiteS8RehearsalFolderRefusal } else { $script:VLiteS8RunFolderRefusal }
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $cliMode -Manifest $manifestPath -AttestExclusiveResourceGroup)
             Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
-                (ConvertTo-Json -InputObject @($next) -Compress) + "`nexclusiveResourceGroup=true")) "CLI $mode refused otherwise: $($cliLines -join ' / ')"
+                (ConvertTo-Json -InputObject @($next) -Compress) + "`nexclusiveResourceGroup=true")) "CLI $cliMode refused otherwise: $($cliLines -join ' / ')"
         }
+        # Batch 74: Capture builds its live GitHub sender, and admits only s8-capture-inputs: phase 2's manifest refuses at its
+        # first missing member, before the go or any request. It prints no attestation: Capture makes no Azure call.
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Capture -Manifest $manifestPath)
+        Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
+            '["missing required input: s8-capture-inputs.ciEvidence"]')) "CLI Capture took phase 2's manifest: $($cliLines -join ' / ')"
         $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Postflight -Manifest $manifestPath)
         Assert ($LASTEXITCODE -eq 1) 'CLI Postflight without a ledger did not refuse'
         Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") 'CLI Postflight refusal format changed'
@@ -3035,6 +3197,29 @@ try {
         $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Cleanup -Manifest $cliRunManifest -ProcessesStopped -HandlesClosed)
         Assert ($LASTEXITCODE -eq 1 -and ($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0" -and
             ($cliLines -join "`n").Contains('missing required input: ledger')) "CLI Cleanup without a ledger: $($cliLines -join ' / ')"
+        # Batch 74: from the run's private folder, with the attestation, CLI Run goes through its folder checks to the ledger
+        # (R2), which must be a new file directly in that folder; one outside it refuses before the inputs, which read the
+        # real checkout, and exits 1.
+        $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Run -Manifest $cliRunManifest -AttestExclusiveResourceGroup `
+                -Ledger (Join-Path $scratch 'cli-run-ledger.jsonl'))
+        Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
+            (ConvertTo-Json -InputObject @($script:VLiteS8RunLedgerFolderRefusal) -Compress) + "`nexclusiveResourceGroup=true") -and
+            -not (Test-Path -LiteralPath (Join-Path $scratch 'cli-run-ledger.jsonl'))) "CLI Run from the run's folder refused otherwise: $($cliLines -join ' / ')"
+        # The batch-74 review's M1 on the command line: a mode its [ValidateSet] takes by culture refuses first, before any
+        # input is read, with that one reason; it writes nothing and exits 1. From the run's folder, with a new ledger there
+        # and the attestation, Run's soft-hyphen spelling went to Run's sequence. Without a manifest, each names only the mode.
+        $m1Files = (@(Get-ChildItem -LiteralPath $cliRun -Recurse -Force -Name) | Sort-Object) -join '|'
+        foreach ($cliMode in ('Ru' + [char]0xAD + 'n'), ('Capt' + [char]0x200D + 'ure')) {
+            $m1Label = -join @($cliMode.ToCharArray() | ForEach-Object { if ([int]$_ -gt 126) { 'U+{0:X4}' -f [int]$_ } else { [string]$_ } })
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $cliMode -Manifest $cliRunManifest -AttestExclusiveResourceGroup `
+                    -Ledger (Join-Path $cliRun 'run-ledger.jsonl') -Baseline (Join-Path $cliRun 'run-baseline.json'))
+            Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=[`"mode not admitted`"]" -and
+                ((@(Get-ChildItem -LiteralPath $cliRun -Recurse -Force -Name) | Sort-Object) -join '|') -ceq $m1Files) `
+                "CLI $m1Label from the run's folder was not refused first, or wrote there: $($cliLines -join ' / ')"
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $cliMode)
+            Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=[`"mode not admitted`"]") `
+                "CLI $m1Label without a manifest named more than the mode: $($cliLines -join ' / ')"
+        }
     } finally { $env:AZURE_CONFIG_DIR = $savedAzureConfig }
     $bad = Copy-Doc $manifest; $bad.Remove('candidateSha')
     $refusal = Invoke-VLiteS8Qualification ValidateInputs $bad $scratch $local $deny
@@ -3306,6 +3491,487 @@ try {
     $leftover = Invoke-VLiteS8Qualification Postflight $bound $scratch $local $armTransport -LedgerPath $postLedger -BaselinePath $postBaseline
     Assert ($leftover.status -ceq 'S8_REFUSED' -and ($leftover.reasons -join '; ') -match 'not absent' -and $leftover.azureCalls -gt 0) 'A leftover run app passed postflight'
     Assert (@($fakeArm.Requests | Where-Object { $_.method -cne 'GET' }).Count -eq 0) 'Postflight wrote to ARM'
+
+    # Batch 74 (s8-inputs version 9): Run requires ciEvidence, by its exact name, right after the producer policy approval
+    # (R3, RunMode's $script:VLiteS8RunCiEvidenceRefusal, which QDW's name for it equals), and names its absence as it
+    # names a missing approval; the other modes admit a manifest with or without it. planSha256 hashes the canonical
+    # inputs, so it binds ciEvidence and the capture's hash, and every plan derivation (Plan, the rehearsal's,
+    # Postflight's and Cleanup's) re-hashes the capture.
+    $v9.Clear()
+    $withoutCi = Copy-FreshManifest $manifest
+    $withCi = Copy-Doc $withoutCi
+    $withCi['ciEvidence'] = New-CiEvidence
+    $script:Calls.Clear()
+    Expect-V9 ([string]::Equals([string]$script:VLiteS8NoCiEvidence, 's8_run_refused: ciEvidence is required for Run', [StringComparison]::Ordinal) -and
+        [string]::Equals([string]$script:VLiteS8NoCiEvidence, [string]$script:VLiteS8RunCiEvidenceRefusal, [StringComparison]::Ordinal)) `
+        'Run''s ciEvidence reason is not "s8_run_refused: ciEvidence is required for Run", as RunMode names it'
+    $runWithout = Copy-Doc $runReady
+    $runWithout.Remove('ciEvidence')
+    $runWithout = Invoke-TestRun $runWithout
+    Expect-V9 ((@($runWithout.reasons) -join '|') -ceq $script:VLiteS8NoCiEvidence) "Run without ciEvidence does not name it: $($runWithout.reasons -join '; ')"
+    $runWith = Invoke-TestRun $runReady
+    Expect-V9 ((@($runWith.reasons) -join '|') -ceq $w1bListing) "Run with ciEvidence did not go on to W1b's listing (R4): $($runWith.reasons -join '; ')"
+    # Present is by its exact name: a member in another case, or named with U+00AD, is not ciEvidence. The inputs refuse it
+    # first, as an unknown member (R3), so Run never names ciEvidence missing for it.
+    foreach ($name in 'CIEvidence', "ciEvidence$soft") {
+        $named = Copy-Doc $runReady
+        $named.Remove('ciEvidence')
+        $named[$name] = New-CiEvidence
+        $runNamed = Invoke-TestRun $named
+        Expect-V9 ((@($runNamed.reasons) -join '|') -ceq "unknown input field: s8-inputs.$name") `
+            "Run took $(Format-V9Value $name) for ciEvidence: $(Format-V9Value ($runNamed.reasons -join '; '))"
+    }
+    # A ciEvidence that is present but refused is refused for its own reason, not named missing.
+    $badCi = Copy-Doc $runReady
+    $badCi['ciEvidence']['capture']['sha256'] = ('e' * 64)
+    $runBad = Invoke-TestRun $badCi
+    Expect-V9 ((@($runBad.reasons) -join '|') -ceq 'ciEvidence.capture hash mismatch') "Run with a refused ciEvidence: $($runBad.reasons -join '; ')"
+    foreach ($caseMode in 'ValidateInputs', 'Plan') {
+        foreach ($pair in @(@('with', $withCi), @('without', $withoutCi))) {
+            $r = Invoke-VLiteS8Qualification $caseMode $pair[1] $scratch $local $deny
+            Expect-V9 ($r.status -ceq $(if ($caseMode -ceq 'Plan') { 'S8_PLAN' } else { 'S8_INPUTS_VALID' }) -and $r.azureCalls -eq 0) `
+                "$caseMode refused a manifest $($pair[0]) ciEvidence: $($r.reasons -join '; ')"
+        }
+    }
+    Expect-V9 ($script:Calls.Count -eq 0) 'The ciEvidence cases called transport'
+    $planWith = New-VLiteS8Plan $withCi $scratch
+    $planWithout = New-VLiteS8Plan $withoutCi $scratch
+    $otherCapture = Write-Record (New-Name 'capture-other') '{"capture":"another attempt"}'
+    $otherCi = Copy-Doc $withCi
+    $otherCi['ciEvidence']['capture'] = $otherCapture
+    $otherAttempt = Copy-Doc $withCi
+    $otherAttempt['ciEvidence']['attempt'] = 2
+    Expect-V9 ($planWith.planSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes((ConvertTo-VLiteS8Canonical $withCi))) -and
+        $planWith.planSha256 -cne $planWithout.planSha256 -and $planWith.planSha256 -cne (New-VLiteS8Plan $otherCi $scratch).planSha256 -and
+        $planWith.planSha256 -cne (New-VLiteS8Plan $otherAttempt $scratch).planSha256) 'planSha256 does not bind ciEvidence and its capture''s hash'
+    # The rehearsal validates and plans through its default seams.
+    $rehearsalSeams = Get-VLiteS8RehearsalSeams @{}
+    $rehearsalValid = & $rehearsalSeams['Validate'] $withCi $scratch $local
+    Expect-V9 ($rehearsalValid.Valid -and (& $rehearsalSeams['Plan'] $withCi $scratch).planSha256 -ceq $planWith.planSha256) `
+        "The rehearsal's seams did not admit ciEvidence: $($rehearsalValid.Reasons -join '; ')"
+    # Postflight and Cleanup plan the bound manifest with or without ciEvidence, and re-hash the capture before any Azure call.
+    $v9Arm = New-VLiteS8FakeArm
+    $v9Transport = New-VLiteS8ArmTransport -Send $v9Arm.Send -OwnedIds $postOwned -RunTokens @($runId) -Sleep { param($Seconds) } -PollSeconds 1 -DeadlineSeconds 5
+    $boundWith = Copy-Doc $bound
+    $boundWith['ciEvidence'] = New-CiEvidence
+    foreach ($pair in @(@('without', $bound), @('with', $boundWith))) {
+        $post = Invoke-VLiteS8Qualification Postflight $pair[1] $scratch $local $v9Transport -LedgerPath $postLedger -BaselinePath $postBaseline
+        Expect-V9 ($post.status -ceq 'S8_POSTFLIGHT_CLEAN') "Postflight $($pair[0]) ciEvidence: $($post.reasons -join '; ')"
+        Expect-V9 ((Get-VLiteS8CleanupPlan $pair[1] $scratch).planSha256 -ceq (New-VLiteS8Plan $pair[1] $scratch).planSha256) "Cleanup did not plan the manifest $($pair[0]) ciEvidence"
+    }
+    $laterCapture = Write-Record (New-Name 'capture-later') '{"capture":"as planned"}'
+    $boundLater = Copy-Doc $boundWith
+    $boundLater['ciEvidence']['capture'] = $laterCapture
+    $v9Arm.Requests.Clear()
+    [IO.File]::WriteAllText((Join-Path $scratch $laterCapture.path), '{"capture":"after the plan"}', $utf8)
+    $postLater = Invoke-VLiteS8Qualification Postflight $boundLater $scratch $local $v9Transport -LedgerPath $postLedger -BaselinePath $postBaseline
+    Expect-V9 ($postLater.status -ceq 'S8_REFUSED' -and ($postLater.reasons -join '; ') -ceq 'ciEvidence.capture hash mismatch' -and $postLater.azureCalls -eq 0 -and
+        $v9Arm.Requests.Count -eq 0) "Postflight did not re-hash the capture before any Azure call: $($postLater.reasons -join '; ')"
+    $cleanupLater = ''
+    try { $null = Get-VLiteS8CleanupPlan $boundLater $scratch } catch { $cleanupLater = $_.Exception.Message }
+    Expect-V9 ($cleanupLater -ceq 'ciEvidence.capture hash mismatch') "Cleanup did not re-hash the capture: $cleanupLater"
+    Assert ($v9.Count -eq 0) "v9 modes: $($v9 -join '; ')"
+
+    # Batch 74: Plan's composition (S3's Get-VLiteS8RunCompositionCommands), over the real plan: what Run's composition
+    # sends after phase 2 that no list above holds, under the campaign's scope (-Campaign admits d9's four reads). Its live
+    # collections read the foundation's C4 scans, which that scope admits only with the producer policy approval, the one
+    # Run requires (R3): a plan with it lists the composition, one without it none, as before. A composition that reaches
+    # beyond the scope makes Plan refuse.
+    $c74Ready = Copy-FreshManifest $runReady
+    $c74Plan = Invoke-VLiteS8Qualification Plan $c74Ready $scratch $local $deny
+    $c74Composition = @($c74Plan.composition)
+    # The generator returns its list as one object: taken directly, not through @(), which would wrap it.
+    Assert ($c74Plan.status -ceq 'S8_PLAN' -and $c74Composition.Count -gt 0 -and
+        (ConvertTo-VLiteS8Canonical $c74Composition) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8RunCompositionCommands $c74Plan.plan))) `
+        "Batch 74: Plan's composition is not Run's composition commands: $($c74Plan.reasons -join '; ')"
+    Assert-VLiteS8CommandScope $c74Plan.plan $c74Composition -Campaign
+    $c74Printed = @(Format-VLiteS8Result $c74Plan)
+    Assert ($c74Printed.Count -eq 10 -and $c74Printed[9] -ceq ('composition=' + (ConvertTo-VLiteS8Canonical $c74Composition))) "Batch 74: Plan prints its composition otherwise: $($c74Printed.Count) lines"
+    $c74Without = Invoke-VLiteS8Qualification Plan $withCi $scratch $local $deny
+    Assert ($c74Without.status -ceq 'S8_PLAN' -and -not $c74Without.Contains('composition') -and @(Format-VLiteS8Result $c74Without).Count -eq 9 -and
+        @(@(Format-VLiteS8Result $c74Without) | Where-Object { $_.StartsWith('composition=', [StringComparison]::Ordinal) }).Count -eq 0) `
+        "Batch 74: Plan without the approval lists a composition, or refused: $($c74Without.reasons -join '; ')"
+    & {
+        $real = ${function:Get-VLiteS8RunCompositionCommands}
+        $beyond = Copy-Doc ($c74Composition | Where-Object { $_.Contains('url') -and $_.url.StartsWith("$script:VLiteS8LogHost/", [StringComparison]::Ordinal) } | Select-Object -First 1)
+        $beyond.url = $beyond.url.Replace('query=', 'query=widened%20')
+        function Get-VLiteS8RunCompositionCommands($Plan) { $list = & $real $Plan; return ,([object[]]@($list) + @($beyond)) }
+        $widened = Invoke-VLiteS8Qualification Plan $c74Ready $scratch $local $deny
+        Assert ($beyond.url.Contains('query=widened%20') -and $widened.status -ceq 'S8_REFUSED' -and $widened.azureCalls -eq 0 -and
+            ($widened.reasons -join '; ') -cmatch 'queries beyond') "Batch 74: Plan took a composition beyond the campaign's scope: $($widened.reasons -join '; ')"
+    }
+
+    # Batch 74 (the coordinator's rulings Q2 and Q3; dd009-s8-run-composition.md section 2.3): -Mode Capture. It admits
+    # s8-capture-inputs version 1 and the clean checkout at its candidate, the run's private folder, then the go for Run at
+    # the candidate and W1b there, all before any GitHub request; then S3's core (Invoke-VLiteS8GitHubCaptureRun) runs W3
+    # and W2 over a recorder of the sender with dry publishers, and writes create-only: a refusal writes nothing. It never
+    # calls Azure. The GitHub fixture is S3's replay suite's (from s8-d9-prerequisites.test.ps1): P3c's golden run and job
+    # (d9_readers/s7_vectors.json) as attempt 2 of run 123 with the four W1b jobs, a draft W1b of fixture jobs, and a
+    # resolver.
+    $cap = [Collections.Generic.List[string]]::new()
+    function Expect-Capture([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $cap.Add($Label) } }
+    $cpGolden = (ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText((Join-Path $script:VLiteS8Repo 'src/server/tenant_provisioning/d9_readers/s7_vectors.json')))).w2
+    $cpHead = 'b' * 40
+    $cpPrefix = '2026-12-04T12:34:56.1234567Z '
+    $cpJobNames = [ordered]@{ 's2-c' = 'ha-s2-c'; 's3-b2' = 'ha-s3-b2'; 'cr-s4-1' = 'ha-cr-s4-1'; 's7' = 'ha-azurite' }
+    $cpJobIds = @{ 'ha-s2-c' = 461; 'ha-s3-b2' = 462; 'ha-cr-s4-1' = 463; 'ha-azurite' = 456 }
+    $cpProtocols = [ordered]@{ 's2-c' = 'vlite.s2-c/1'; 's3-b2' = 'vlite.s3-b2/1'; 'cr-s4-1' = 'vlite.cr-s4-1/1' }
+    $cpCases = @{ 's2-c' = @(@('lib', 'capacity::a_one'), @('server_writer_authority_cli', 'b_cli')); 's3-b2' = @(, @('lib', 'backup::c_three'))
+        'cr-s4-1' = @(, @('lib', 'reader::d_four')); 's7' = @(, @('ha_target', 'alpha::one')) }
+    $cpResiduals = [ordered]@{ 's2-c' = @('Fresh capacity', 'Seed preflight', 'F11', 'F3', 'RS7-F01-partial'); 's3-b2' = @('RS7-B06-spool', 'D6')
+        'cr-s4-1' = @('ReaderEnrollment', "K3's production adapters", 'K4/K5/K6', 'K2-M9', 'Production reader evidence') }
+    $cpPolicy = [Text.Encoding]::ASCII.GetBytes((ConvertTo-VLiteS8C4Canonical ([ordered]@{
+        capabilities = @(foreach ($kind in $cpProtocols.Keys) {
+            [ordered]@{ job_name = $cpJobNames[$kind]; kind = $kind; protocol = $cpProtocols[$kind]
+                residuals = @(foreach ($name in $cpResiduals[$kind]) { "${name}: a fixture residual." })
+                required_cases = @(foreach ($pair in $cpCases[$kind]) { [ordered]@{ case = $pair[1]; target = $pair[0] } }) } })
+        repository = 'mahpate/Vlite'
+        s7 = [ordered]@{ job_name = 'ha-azurite'; required_cases = @([ordered]@{ case = 'alpha::one'; target = 'ha_target' }); workflow_path = '.github/workflows/ci.yml' }
+        schema = 'vlite.s8-acceptor-policy/1'; status = 'draft' })))
+    function New-CpLog([object[]]$Pairs, [string]$Digit) {
+        $targets = [Collections.Generic.List[string]]::new()
+        foreach ($pair in $Pairs) { if (-not $targets.Contains($pair[0])) { $targets.Add($pair[0]) } }
+        $text = [Text.StringBuilder]::new()
+        foreach ($target in $targets) {
+            $cases = @(foreach ($pair in $Pairs) { if ([string]::Equals($pair[0], $target, [StringComparison]::Ordinal)) { $pair[1] } })
+            $group = $target
+            if ([string]::Equals($target, 'lib', [StringComparison]::Ordinal)) { $group = "lib ($($cases.Count) named tests)" }
+            $null = $text.Append("${cpPrefix}##[group]$group`n")
+            foreach ($case in $cases) { $null = $text.Append("${cpPrefix}test $case ... ok`n") }
+            $null = $text.Append("${cpPrefix}test result: ok. $($cases.Count) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s`n")
+            $null = $text.Append("${cpPrefix}tested-executable $target sha256=$($Digit * 64)`n${cpPrefix}##[endgroup]`n")
+        }
+        return $text.ToString()
+    }
+    $cpOrder = [Collections.Generic.List[string]]::new()
+    function New-CpGitHub([switch]$NoRun) {
+        # Attempt 2 of run 123: its job list holds the four W1b jobs, each with its object, log redirect and log. NoRun
+        # answers the run's own read 404, which W3 refuses. Each request joins the cases' one order of events.
+        $state = @{ Run = $utf8.GetBytes($cpGolden.run); Calls = [Collections.Generic.List[string]]::new(); Jobs = @{}; Logs = @{}
+            NoRun = [bool]$NoRun; Order = $cpOrder }
+        $digit = 1
+        foreach ($kind in $cpJobNames.Keys) {
+            $name = $cpJobNames[$kind]
+            $id = [string]$cpJobIds[$name]
+            $state.Jobs[$id] = $utf8.GetBytes($cpGolden.job.Replace('"id":456', "`"id`":$id").Replace('"ha-azurite"', "`"$name`""))
+            $state.Logs[$id] = $utf8.GetBytes((New-CpLog $cpCases[$kind] ([string]$digit)))
+            $digit++
+        }
+        $state.Send = {
+            param([string]$Url, [long]$MaxBytes, [string]$Step, [bool]$Anonymous = $false)
+            $state.Calls.Add("$Step $Url $Anonymous")
+            $state.Order.Add("send $Step")
+            $runRoot = 'https://api.github.com/repos/mahpate/Vlite/actions/runs/123/attempts/2'
+            $json = @{ 'Content-Type' = [string[]]@('application/json; charset=utf-8') }
+            $jobUrl = [regex]::Match($Url, '\Ahttps://api\.github\.com/repos/mahpate/Vlite/actions/jobs/([0-9]+)(/logs)?\z')
+            if ([string]::Equals($Step, 'jobs', [StringComparison]::Ordinal) -and [string]::Equals($Url, "$runRoot/jobs?per_page=100&page=1", [StringComparison]::Ordinal)) {
+                $body = '{"total_count":5,"jobs":[{"id":455,"name":"lint"},{"id":456,"name":"ha-azurite"},{"id":461,"name":"ha-s2-c"},{"id":462,"name":"ha-s3-b2"},{"id":463,"name":"ha-cr-s4-1"}]}'
+                return @{ StatusCode = 200; Body = $utf8.GetBytes($body); Headers = $json }
+            }
+            if ([string]::Equals($Step, 'run', [StringComparison]::Ordinal) -and [string]::Equals($Url, $runRoot, [StringComparison]::Ordinal) -and -not $state.NoRun) {
+                return @{ StatusCode = 200; Body = [byte[]]$state.Run.Clone(); Headers = $json }
+            }
+            if ([string]::Equals($Step, 'job', [StringComparison]::Ordinal) -and $jobUrl.Success -and -not $jobUrl.Groups[2].Success) {
+                return @{ StatusCode = 200; Body = [byte[]]$state.Jobs[$jobUrl.Groups[1].Value].Clone(); Headers = $json }
+            }
+            if ([string]::Equals($Step, 'log redirect', [StringComparison]::Ordinal) -and $jobUrl.Success -and $jobUrl.Groups[2].Success) {
+                return @{ StatusCode = 302; Body = [byte[]]::new(0)
+                    Headers = @{ Location = [string[]]@("https://results-receiver.actions.githubusercontent.com/logs/job-$($jobUrl.Groups[1].Value).txt?sig=fixture") } }
+            }
+            $logUrl = [regex]::Match($Url, '\Ahttps://results-receiver\.actions\.githubusercontent\.com/logs/job-([0-9]+)\.txt\?sig=fixture\z')
+            if ([string]::Equals($Step, 'log', [StringComparison]::Ordinal) -and $logUrl.Success -and $Anonymous) {
+                return @{ StatusCode = 200; Body = [byte[]]$state.Logs[$logUrl.Groups[1].Value].Clone(); Headers = @{ 'Content-Type' = [string[]]@('text/plain') } }
+            }
+            return @{ StatusCode = 404; Body = [byte[]]::new(0); Headers = $json }
+        }.GetNewClosure()
+        return $state
+    }
+    $cpRoot = New-VLiteS8EvidenceRoot -Parent $scratch -Name 'capture-runs'
+    $cpNext = @{ n = 0 }
+    function New-CpRun {
+        # A fresh run: its ID and its own private folder.
+        $cpNext.n++
+        $id = 'c0ffee{0:x6}' -f $cpNext.n
+        return @{ Id = $id; Folder = (New-VLiteS8EvidenceDirectory -Root $cpRoot -RunId $id) }
+    }
+    function New-CaptureInputs([string]$RunId) {
+        return (ConvertFrom-VLiteS8Json ('{"schema":"s8-capture-inputs","version":1,"runId":"' + $RunId + '","candidateSha":"' + $cpHead +
+            '","ciEvidence":{"repository":"mahpate/Vlite","runId":123,"attempt":2}}'))
+    }
+    $cpLocal = @{ head = $cpHead; dirty = $false }
+    $cpAt = [DateTime]::new(2026, 12, 7, 12, 0, 0, [DateTimeKind]::Utc)
+    $cpGoRecord = [ordered]@{ landed = @(); modes = @('Image', 'Rehearsal', 'Run'); reviewed = $cpHead }
+    function New-CpOptions([scriptblock]$Go, [scriptblock]$Policy) {
+        # The go, W1b and the clock are the cases' own; each records itself in the one order of events.
+        $order = $cpOrder
+        $record = $cpGoRecord
+        $bytes = $cpPolicy
+        if ($null -eq $Go) { $Go = { param([string]$Head, $Now) $order.Add("go $Head $($Now.ToString('o'))"); return $record }.GetNewClosure() }
+        if ($null -eq $Policy) { $Policy = { param([string]$CandidateSha) $order.Add("policy $CandidateSha"); return ,$bytes }.GetNewClosure() }
+        $at = $cpAt
+        return @{ Go = $Go; Policy = $Policy; Clock = { $at }.GetNewClosure(); Resolver = { param($Commit, $Path) 'c' * 40 } }
+    }
+    function Get-CpFiles([string]$Folder) { @(Get-ChildItem -LiteralPath $Folder -Force | ForEach-Object { $_.Name } | Sort-Object) }
+    $script:Calls.Clear()
+    # The capture: the go and W1b first, then the producers' own requests; the document is the one Run's reader admits
+    # with s8-inputs version 9's ciEvidence, and the record printed is its path and the SHA-256 of its bytes.
+    $cpOrder.Clear()
+    $cpRun = New-CpRun
+    $cpGit = New-CpGitHub
+    $cpOk = Invoke-VLiteS8Qualification Capture (New-CaptureInputs $cpRun.Id) $cpRun.Folder $cpLocal $deny -GitHubSend $cpGit.Send -CaptureOptions (New-CpOptions)
+    $cpDoc = Join-Path $cpRun.Folder 'github-capture.json'
+    $cpBytes = [byte[]]::new(0)
+    if (Test-Path -LiteralPath $cpDoc) { $cpBytes = [IO.File]::ReadAllBytes($cpDoc) }
+    Expect-Capture ($cpOk.status -ceq 'S8_CAPTURED' -and $cpOk.azureCalls -eq 0 -and @($cpOk.reasons).Count -eq 0) "Capture refused: $($cpOk.reasons -join '; ')"
+    Expect-Capture ($cpOk['capture'] -is [Collections.IDictionary] -and (ConvertTo-VLiteS8Canonical $cpOk['capture']) -ceq
+        (ConvertTo-VLiteS8Canonical ([ordered]@{ path = 'github-capture.json'; sha256 = (Get-VLiteS8Sha256 $cpBytes) }))) 'Capture''s record is not its document''s path and the SHA-256 of its bytes'
+    Expect-Capture ($cpOrder.Count -gt 2 -and $cpOrder[0] -ceq "go $cpHead $($cpAt.ToString('o'))" -and $cpOrder[1] -ceq "policy $cpHead" -and
+        @($cpOrder | Select-Object -Skip 2 | Where-Object { -not $_.StartsWith('send ', [StringComparison]::Ordinal) }).Count -eq 0) `
+        "Capture did not check the go for Run at the candidate, at its clock, and then read W1b there, before its first GitHub request: $($cpOrder -join ', ')"
+    $cpPinned = [ordered]@{ repository = 'mahpate/Vlite'; runId = 123; attempt = 2; capture = $cpOk['capture'] }
+    $cpRead = $null
+    try { $cpRead = Read-VLiteS8GitHubCapture -InputRoot $cpRun.Folder -Record $cpOk['capture'] -CiEvidence $cpPinned -CandidateSha $cpHead } catch { $cpRead = $_.Exception.Message }
+    Expect-Capture ($cpRead -is [Collections.IDictionary]) "Run's reader refuses the capture: $cpRead"
+    $cpBodies = @(Get-CpFiles $cpRun.Folder | Where-Object { $_ -cne 'github-capture.json' })
+    Expect-Capture ($cpBodies.Count -gt 0 -and @($cpBodies | Where-Object { $_ -cnotmatch '\Agithub-capture-[0-9a-f]{64}\.bin\z' }).Count -eq 0) "Capture wrote other files: $($cpBodies -join ', ')"
+    $cpPrinted = @(Format-VLiteS8Result $cpOk)
+    Expect-Capture (($cpPrinted -join "`n") -ceq ("S8_CAPTURED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=[]`ngo=" + (ConvertTo-VLiteS8Canonical $cpGoRecord) +
+        "`ncapture=" + (ConvertTo-VLiteS8Canonical $cpOk['capture']))) "Capture prints otherwise: $($cpPrinted -join ' / ')"
+    # Create-only: a second capture into the folder refuses, and the first stays as it was.
+    $cpFiles = Get-CpFiles $cpRun.Folder
+    $cpAgain = Invoke-VLiteS8Qualification Capture (New-CaptureInputs $cpRun.Id) $cpRun.Folder $cpLocal $deny -GitHubSend (New-CpGitHub).Send -CaptureOptions (New-CpOptions)
+    Expect-Capture ($cpAgain.status -ceq 'S8_REFUSED' -and $cpAgain.azureCalls -eq 0 -and (Test-Path -LiteralPath $cpDoc) -and
+        (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($cpDoc))) -ceq (Get-VLiteS8Sha256 $cpBytes) -and
+        ((Get-CpFiles $cpRun.Folder) -join ',') -ceq ($cpFiles -join ',')) "A second capture was not refused, or changed the first: $($cpAgain.reasons -join '; ')"
+    # A producer's refusal writes nothing.
+    $cpRun = New-CpRun
+    $cpGit = New-CpGitHub -NoRun
+    $cpNoRun = Invoke-VLiteS8Qualification Capture (New-CaptureInputs $cpRun.Id) $cpRun.Folder $cpLocal $deny -GitHubSend $cpGit.Send -CaptureOptions (New-CpOptions)
+    Expect-Capture ($cpNoRun.status -ceq 'S8_REFUSED' -and ($cpNoRun.reasons -join '; ') -cmatch '\As8_[a-z0-9_]+_refused: ' -and $cpGit.Calls.Count -gt 0 -and
+        (Get-CpFiles $cpRun.Folder).Count -eq 0) "A producer's refusal wrote a file, or was not refused: $($cpNoRun.reasons -join '; ') / $((Get-CpFiles $cpRun.Folder) -join ', ')"
+    # In process, without the command line's sender, the producers' first request refuses: no live GitHub sender here.
+    $cpRun = New-CpRun
+    $cpOffline = Invoke-VLiteS8Qualification Capture (New-CaptureInputs $cpRun.Id) $cpRun.Folder $cpLocal $deny -CaptureOptions (New-CpOptions)
+    Expect-Capture ($cpOffline.status -ceq 'S8_REFUSED' -and ($cpOffline.reasons -join '; ') -cmatch '\As8_[a-z0-9_]+_refused: .*sender' -and
+        (Get-CpFiles $cpRun.Folder).Count -eq 0) "Capture in process without a sender: $($cpOffline.reasons -join '; ')"
+    # Before any GitHub request: the go's refusal, then W1b's.
+    foreach ($case in @(
+        @('the go refuses', { param([string]$Head, $Now) $cpOrder.Add('go'); throw 's8_go_refused: record' }, $null, 's8_go_refused: record', 'go'),
+        @('W1b is not at the candidate', $null, { param([string]$CandidateSha) $cpOrder.Add('policy'); throw 's8_capture_refused: W1b is not a document at candidateSha' },
+            's8_capture_refused: W1b is not a document at candidateSha', "go $cpHead $($cpAt.ToString('o')),policy")
+    )) {
+        $cpOrder.Clear()
+        $cpRun = New-CpRun
+        $cpGit = New-CpGitHub
+        $r = Invoke-VLiteS8Qualification Capture (New-CaptureInputs $cpRun.Id) $cpRun.Folder $cpLocal $deny -GitHubSend $cpGit.Send -CaptureOptions (New-CpOptions $case[1] $case[2])
+        Expect-Capture ($r.status -ceq 'S8_REFUSED' -and ($r.reasons -join '; ') -ceq $case[3] -and $cpGit.Calls.Count -eq 0 -and ($cpOrder -join ',') -ceq $case[4] -and
+            (Get-CpFiles $cpRun.Folder).Count -eq 0) "Capture when $($case[0]): $($r.reasons -join '; ') / $($cpOrder -join ',')"
+    }
+    # The manifest, the checkout and the folder, in that order, before the go: each refusal is the check's own text.
+    $cpSoft = [string][char]0x00AD
+    function Set-CpMember($Inputs, [string]$Name, $Value) { $Inputs[$Name] = $Value }
+    foreach ($case in @(
+        @('a list', { param($i) , @($i) }, '(?-i)\As8-capture-inputs must be a JSON object\z'),
+        @('no schema', { param($i) $i.Remove('schema'); $i }, '(?-i)\Amissing required input: s8-capture-inputs\.schema\z'),
+        @('no version', { param($i) $i.Remove('version'); $i }, '(?-i)\Amissing required input: s8-capture-inputs\.version\z'),
+        @('no runId', { param($i) $i.Remove('runId'); $i }, '(?-i)\Amissing required input: s8-capture-inputs\.runId\z'),
+        @('no candidateSha', { param($i) $i.Remove('candidateSha'); $i }, '(?-i)\Amissing required input: s8-capture-inputs\.candidateSha\z'),
+        @('no ciEvidence', { param($i) $i.Remove('ciEvidence'); $i }, '(?-i)\Amissing required input: s8-capture-inputs\.ciEvidence\z'),
+        @('another member', { param($i) $i['createdAt'] = '2026-12-07T12:00:00Z'; $i }, '(?-i)\Aunknown input field: s8-capture-inputs\.createdAt\z'),
+        @('runId named with U+00AD only', { param($i) $v = $i['runId']; $i.Remove('runId'); $i["runId$cpSoft"] = $v; $i }, '(?-i)\Amissing required input: s8-capture-inputs\.runId\z'),
+        @('runId and its U+00AD twin', { param($i) $i["runId$cpSoft"] = $i['runId']; $i }, "(?-i)\Aunknown input field: s8-capture-inputs\.runId$cpSoft\z"),
+        @('RunId for runId', { param($i) $v = $i['runId']; $i.Remove('runId'); $i['RunId'] = $v; $i }, '(?-i)\Amissing required input: s8-capture-inputs\.runId\z'),
+        @('schema s8-inputs', { param($i) $i['schema'] = 's8-inputs'; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('schema in capitals', { param($i) $i['schema'] = 'S8-CAPTURE-INPUTS'; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('schema with U+00AD', { param($i) $i['schema'] = "s8-capture-inputs$cpSoft"; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('version 2', { param($i) $i['version'] = 2; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('version 0', { param($i) $i['version'] = 0; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('version "1"', { param($i) $i['version'] = '1'; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('version 1.0', { param($i) $i['version'] = 1.0; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('version true', { param($i) $i['version'] = $true; $i }, '(?-i)\Aunknown s8-capture-inputs schema/version \(version 1 required\)\z'),
+        @('runId in capitals', { param($i) $i['runId'] = $i['runId'].ToUpperInvariant(); $i }, '(?-i)\ArunId must be 12 lowercase hex characters\z'),
+        @('runId of 11', { param($i) $i['runId'] = $i['runId'].Substring(1); $i }, '(?-i)\ArunId must be 12 lowercase hex characters\z'),
+        @('runId with U+00AD', { param($i) $i['runId'] = $i['runId'] + $cpSoft; $i }, '(?-i)\ArunId must be 12 lowercase hex characters\z'),
+        @('runId a number', { param($i) $i['runId'] = 123456789012; $i }, '(?-i)\ArunId must be 12 lowercase hex characters\z'),
+        @('candidateSha in capitals', { param($i) $i['candidateSha'] = 'B' * 40; $i }, '(?-i)\AcandidateSha must be a full lowercase Git SHA\z'),
+        @('candidateSha of 39', { param($i) $i['candidateSha'] = 'b' * 39; $i }, '(?-i)\AcandidateSha must be a full lowercase Git SHA\z'),
+        @('ciEvidence a string', { param($i) $i['ciEvidence'] = 'mahpate/Vlite'; $i }, '(?-i)\Amissing object: ciEvidence\z'),
+        @('ciEvidence pinned', { param($i) $i['ciEvidence']['capture'] = [ordered]@{ path = 'github-capture.json'; sha256 = 'a' * 64 }; $i }, '(?-i)\Aunknown input field: ciEvidence\.capture\z'),
+        @('ciEvidence without its attempt', { param($i) $i['ciEvidence'].Remove('attempt'); $i }, '(?-i)\Amissing required input: ciEvidence\.attempt\z'),
+        @('ciEvidence repository without an owner', { param($i) $i['ciEvidence']['repository'] = 'Vlite'; $i }, '(?-i)\AciEvidence\.repository must be owner/name: two segments of A-Za-z0-9_\.- characters, neither \. nor \.\.\z'),
+        @('ciEvidence run 0', { param($i) $i['ciEvidence']['runId'] = 0; $i }, '(?-i)\AciEvidence\.runId must be a JSON integer from 1 to 2\^53-1\z'),
+        @('ciEvidence attempt "2"', { param($i) $i['ciEvidence']['attempt'] = '2'; $i }, '(?-i)\AciEvidence\.attempt must be a JSON integer from 1 to 2\^53-1\z')
+    )) {
+        $cpOrder.Clear()
+        $cpRun = New-CpRun
+        $cpGit = New-CpGitHub
+        $inputs = & $case[1] (New-CaptureInputs $cpRun.Id)
+        $r = Invoke-VLiteS8Qualification Capture $inputs $cpRun.Folder $cpLocal $deny -GitHubSend $cpGit.Send -CaptureOptions (New-CpOptions)
+        Expect-Capture ($r.status -ceq 'S8_REFUSED' -and $r.azureCalls -eq 0 -and @($r.reasons).Count -eq 1 -and $r.reasons[0] -cmatch $case[2] -and
+            $cpOrder.Count -eq 0 -and $cpGit.Calls.Count -eq 0 -and (Get-CpFiles $cpRun.Folder).Count -eq 0) `
+            "Capture took the manifest with $($case[0]), or refused otherwise: $(Format-V9Value ($r.reasons -join '; '))"
+    }
+    foreach ($case in @(
+        @('a dirty checkout', @{ head = $cpHead; dirty = $true }, $null, '(?-i)\Adirty/unverified campaign checkout\z'),
+        @('another HEAD', @{ head = 'c' * 40; dirty = $false }, $null, '(?-i)\AcandidateSha does not match local HEAD\z'),
+        @('a folder that is not the run''s', $cpLocal, $scratch, ('(?-i)\A' + [regex]::Escape($script:VLiteS8CaptureFolderRefusal) + '\z')),
+        @('another run''s folder', $cpLocal, 'other', ('(?-i)\A' + [regex]::Escape($script:VLiteS8CaptureFolderRefusal) + '\z'))
+    )) {
+        $cpOrder.Clear()
+        $cpRun = New-CpRun
+        $cpGit = New-CpGitHub
+        $folder = $cpRun.Folder
+        if ($case[2] -ceq 'other') { $folder = (New-CpRun).Folder } elseif ($null -ne $case[2]) { $folder = $case[2] }
+        $r = Invoke-VLiteS8Qualification Capture (New-CaptureInputs $cpRun.Id) $folder $case[1] $deny -GitHubSend $cpGit.Send -CaptureOptions (New-CpOptions)
+        Expect-Capture ($r.status -ceq 'S8_REFUSED' -and @($r.reasons).Count -eq 1 -and $r.reasons[0] -cmatch $case[3] -and $cpOrder.Count -eq 0 -and
+            $cpGit.Calls.Count -eq 0 -and (Get-CpFiles $cpRun.Folder).Count -eq 0) "Capture from $($case[0]): $($r.reasons -join '; ')"
+    }
+    # The defaults: the go for Run at the candidate (Q3), and W1b read from git at the candidate, never the working tree.
+    Expect-Capture ($script:VLiteS8CaptureGo.ToString().Trim() -ceq "param([string]`$Head, `$Now) Test-VLiteS8Go -Repository `$script:VLiteS8Repo -Head `$Head -Mode 'Run' -Now `$Now") `
+        'Capture''s go is not the go for Run at the candidate'
+    $cpW1b = Invoke-VLiteS8Git @('cat-file', 'blob', "${sha}:src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json") -Bytes
+    $cpDefault = [byte[]](& $script:VLiteS8CapturePolicy $sha)
+    Expect-Capture ($cpW1b.Length -gt 0 -and (Get-VLiteS8Sha256 $cpDefault) -ceq (Get-VLiteS8Sha256 $cpW1b)) 'Capture''s W1b is not the document at the candidate'
+    $cpAbsent = ''
+    try { $null = & $script:VLiteS8CapturePolicy ('0' * 40) } catch { $cpAbsent = $_.Exception.Message }
+    Expect-Capture ($cpAbsent -ceq 's8_capture_refused: W1b is not a document at candidateSha') "Capture read W1b at a commit that is not there: $cpAbsent"
+    # A commit's tree resolves the same path, but it is not a commit.
+    $cpTree = Invoke-VLiteS8Git @('rev-parse', "${sha}^{tree}")
+    $cpTreeRead = ''
+    try { $null = & $script:VLiteS8CapturePolicy $cpTree } catch { $cpTreeRead = $_.Exception.Message }
+    Expect-Capture ($cpTree -cmatch '\A[0-9a-f]{40}\z' -and $cpTreeRead -ceq 's8_capture_refused: W1b is not a document at candidateSha') `
+        "Capture read W1b at a tree: $cpTreeRead"
+    # Only the command line builds the live GitHub sender (under its live switch, T2-2), and only for Capture: the
+    # harness's one call of New-VLiteS8GitHubSender is the statement the main block's Capture check guards.
+    $cpAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1'), [ref]$null, [ref]$null)
+    $cpBuilds = @($cpAst.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'New-VLiteS8GitHubSender' }, $true))
+    $cpGuards = @()
+    if ($cpBuilds.Count -eq 1) {
+        for ($node = $cpBuilds[0]; $null -ne $node; $node = $node.Parent) {
+            if ($node -is [Management.Automation.Language.IfStatementAst]) { $cpGuards += $node.Clauses[0].Item1.Extent.Text }
+        }
+    }
+    Expect-Capture ($cpBuilds.Count -eq 1 -and ($cpGuards -join ' | ') -ceq
+        "[string]::Equals(`$Mode, 'Capture', [StringComparison]::Ordinal) | `$MyInvocation.InvocationName -ne '.'") `
+        "The live GitHub sender is built otherwise: $($cpBuilds.Count) builds, under $($cpGuards -join ' | ')"
+    Expect-Capture ($script:Calls.Count -eq 0) 'A capture case called the Azure transport'
+    Assert ($cap.Count -eq 0) "capture: $($cap -join '; ')"
+
+    # Batch 74 (S3's s8-run-mode.ps1; dd009-s8-run-composition.md sections 4.2, 4.3 and 9.1): -Mode Run is Run's own
+    # sequence, Invoke-VLiteS8RunMode. The harness hands it the inputs, the folder, the checkout's state, the transport,
+    # the ledger and baseline paths, the attestation and the seams, and returns its outcome as it is: Run's own checks,
+    # from its wiring to its go, are S3's suite's (s8-run-mode.test.ps1). The command line prints the outcome, and its
+    # exit code is S3's mapping for Run (the coordinator's ruling Q9) and the old rule for every other mode.
+    $rm = [Collections.Generic.List[string]]::new()
+    function Expect-Run([bool]$Value, [string]$Label) { $script:Checks++; if (-not $Value) { $rm.Add($Label) } }
+    & {
+        $seen = [ordered]@{}
+        $outcome = [ordered]@{ status = 'S8_RUN_DONE'; qualification = 'INCOMPLETE'; azureCalls = 7; reasons = @(); marker = 'as returned' }
+        function Invoke-VLiteS8RunMode {
+            param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport, [string]$LedgerPath,
+                [string]$BaselinePath, [switch]$AttestExclusiveResourceGroup, [Collections.IDictionary]$Seams, [Collections.IDictionary]$Record)
+            $seen.Clear()
+            foreach ($key in @($PSBoundParameters.Keys)) { $seen[$key] = $PSBoundParameters[$key] }
+            return $outcome
+        }
+        $seams = @{ Go = { 'a seam' } }
+        $returned = Invoke-VLiteS8Qualification Run $withCi $scratch $local $deny -LedgerPath 'run-ledger.jsonl' -BaselinePath 'run-baseline.json' `
+            -AttestExclusiveResourceGroup -RunSeams $seams
+        Expect-Run ([object]::ReferenceEquals($returned, $outcome)) 'Run does not return its outcome as it is'
+        $bound = [string[]]@($seen.Keys)
+        [Array]::Sort($bound, [StringComparer]::Ordinal)
+        Expect-Run (($bound -join ',') -ceq 'AttestExclusiveResourceGroup,BaselinePath,InputRoot,Inputs,LedgerPath,LocalState,Seams,Transport' -and
+            [object]::ReferenceEquals($seen.Inputs, $withCi) -and $seen.InputRoot -ceq $scratch -and [object]::ReferenceEquals($seen.LocalState, $local) -and
+            [object]::ReferenceEquals($seen.Transport, $deny) -and $seen.LedgerPath -ceq 'run-ledger.jsonl' -and $seen.BaselinePath -ceq 'run-baseline.json' -and
+            $seen.AttestExclusiveResourceGroup.IsPresent -and [object]::ReferenceEquals($seen.Seams, $seams)) "Run is not handed what it needs: $($bound -join ',')"
+        $null = Invoke-VLiteS8Qualification Run $withCi $scratch $local $deny
+        Expect-Run (-not $seen.AttestExclusiveResourceGroup.IsPresent -and $seen.Seams -is [Collections.IDictionary] -and $seen.Seams.Count -eq 0) `
+            'Run without the attestation or seams is handed them otherwise'
+    }
+    # Run's outcome, printed: how it stopped, how far the campaign and cleanup got, the rows each status reached in the
+    # campaign's status order, and the three files' SHA-256s. Without rows, rows=null.
+    $runDone = [ordered]@{ status = 'S8_RUN_DONE'; qualification = 'INCOMPLETE'; azureCalls = 412; reasons = @(); exclusiveResourceGroup = $true
+        stop = 'planned'; campaign = 'done'; rows = [ordered]@{ PASS = 30; FAIL = 2; 'NOT EXECUTED' = 3 }; cleanup = 'done'
+        phase2Result = ('a' * 64); campaignRecord = ('b' * 64); run = ('c' * 64) }
+    Expect-Run (((Format-VLiteS8Result $runDone) -join "`n") -ceq ("S8_RUN_DONE`nqualification=INCOMPLETE`nazureCalls=412`nreasons=[]`nexclusiveResourceGroup=true" +
+        "`nstop=planned`ncampaign=done`ncleanup=done`nrows=" + '[{"count":30,"status":"PASS"},{"count":2,"status":"FAIL"},{"count":3,"status":"NOT EXECUTED"}]' +
+        "`nphase2Result=$('a' * 64)`ncampaignRecord=$('b' * 64)`nrun=$('c' * 64)")) "Run's completed outcome prints otherwise: $((Format-VLiteS8Result $runDone) -join ' / ')"
+    $runStopped = [ordered]@{ status = 'S8_RUN_STOPPED'; qualification = 'INCOMPLETE'; azureCalls = 9; reasons = @('s8_run_refused: an unplanned stop')
+        exclusiveResourceGroup = $true; stop = 'unplanned'; campaign = 'not run'; rows = $null; cleanup = 'phase-1-only'; phase2Result = ''; campaignRecord = ''; run = ('d' * 64) }
+    Expect-Run (((Format-VLiteS8Result $runStopped) -join "`n") -ceq ("S8_RUN_STOPPED`nqualification=INCOMPLETE`nazureCalls=9`nreasons=" +
+        '["s8_run_refused: an unplanned stop"]' + "`nexclusiveResourceGroup=true`nstop=unplanned`ncampaign=not run`ncleanup=phase-1-only`nrows=null" +
+        "`nphase2Result=`ncampaignRecord=`nrun=$('d' * 64)")) "Run's stopped outcome prints otherwise: $((Format-VLiteS8Result $runStopped) -join ' / ')"
+    # The exit code: Run's is Get-VLiteS8RunModeExitCode's, whatever the status; the other modes keep theirs.
+    & {
+        function Get-VLiteS8RunModeExitCode($Outcome) { if ([object]::ReferenceEquals($Outcome, $runDone)) { return 2 } return 7 }
+        Expect-Run ((Get-VLiteS8ExitCode 'Run' $runDone) -eq 2 -and (Get-VLiteS8ExitCode 'Run' @{ status = 'S8_REFUSED' }) -eq 7) 'Run''s exit code is not its mapping''s'
+    }
+    # Through S3's mapping itself (Q9): a campaign with one status prints one row, and completed with no FAIL row exits 0;
+    # with FAIL rows, 2; stopped or refused, 1.
+    $runPass = [ordered]@{}
+    foreach ($key in @($runDone.Keys)) { $runPass[$key] = $runDone[$key] }
+    $runPass.rows = [ordered]@{ PASS = 35 }
+    Expect-Run (@(Format-VLiteS8Result $runPass)[8] -ceq 'rows=[{"count":35,"status":"PASS"}]') "Run's one row prints otherwise: $(@(Format-VLiteS8Result $runPass)[8])"
+    Expect-Run ((Get-VLiteS8ExitCode 'Run' $runPass) -eq 0 -and (Get-VLiteS8ExitCode 'Run' $runDone) -eq 2 -and (Get-VLiteS8ExitCode 'Run' $runStopped) -eq 1 -and
+        (Get-VLiteS8ExitCode 'Run' ([ordered]@{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @('refused') })) -eq 1) `
+        "Run's exit codes are not 0, 2 and 1: $(Get-VLiteS8ExitCode 'Run' $runPass) $(Get-VLiteS8ExitCode 'Run' $runDone) $(Get-VLiteS8ExitCode 'Run' $runStopped)"
+    Expect-Run ((Get-VLiteS8ExitCode 'Plan' @{ status = 'S8_PLAN' }) -eq 0 -and (Get-VLiteS8ExitCode 'Capture' @{ status = 'S8_REFUSED' }) -eq 1 -and
+        (Get-VLiteS8ExitCode 'Capture' @{ status = 'S8_CAPTURED' }) -eq 0 -and (Get-VLiteS8ExitCode 'Rehearsal' @{ status = 'S8_REHEARSAL_STOPPED'; stop = 'unplanned' }) -eq 1) `
+        'Another mode''s exit code changed'
+    # The command line exits by it, for every mode: the harness's one exit statement, in the main block, is this one. Offline,
+    # no command-line Run gets past its refusals, so only this pin holds Run's 0 and 2 there.
+    $rmExits = @($cpAst.FindAll({ param($node) $node -is [Management.Automation.Language.ExitStatementAst] }, $true))
+    $rmGuards = @()
+    if ($rmExits.Count -eq 1) {
+        for ($node = $rmExits[0]; $null -ne $node; $node = $node.Parent) {
+            if ($node -is [Management.Automation.Language.IfStatementAst]) { $rmGuards += $node.Clauses[0].Item1.Extent.Text }
+        }
+    }
+    Expect-Run ($rmExits.Count -eq 1 -and $rmExits[0].Extent.Text -ceq 'exit (Get-VLiteS8ExitCode $Mode $result)' -and
+        ($rmGuards -join ' | ') -ceq "`$MyInvocation.InvocationName -ne '.'") "The command line exits otherwise: $(@($rmExits | ForEach-Object { $_.Extent.Text }) -join ' | ')"
+    # The batch-74 review's M1: [ValidateSet] takes -Mode by culture, which ignores a soft hyphen (U+00AD) or a zero-width
+    # joiner (U+200D), and in any case. Such a Run went to Run's sequence while the exit code's ordinal check did not see
+    # Run, so an unplanned stop exited 0. The harness admits the mode by its exact name first: in process, each such
+    # spelling of the nine refuses with that one reason before any mode's own entry, the inputs' check or a call, and exits
+    # 1. Its nine names are the ValidateSet's, in order, as the suite lists them itself.
+    $m1Names = [string[]]@('ValidateInputs', 'Plan', 'Run', 'Image', 'Rehearsal', 'Postflight', 'Cleanup', 'Tool', 'Capture')
+    $m1Set = @($cpAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'Mode' } | ForEach-Object { $_.Attributes } |
+        Where-Object { $_ -is [Management.Automation.Language.AttributeAst] -and $_.TypeName.Name -ceq 'ValidateSet' } |
+        ForEach-Object { $_.PositionalArguments } | ForEach-Object { [string]$_.Value })
+    Expect-Run ([string]::Equals(($m1Set -join ','), ($m1Names -join ','), [StringComparison]::Ordinal) -and
+        [string]::Equals((@($script:VLiteS8Modes) -join ','), ($m1Names -join ','), [StringComparison]::Ordinal)) `
+        "The harness's modes are not its ValidateSet's: $($m1Set -join ',') / $(@($script:VLiteS8Modes) -join ',')"
+    & {
+        $m1Calls = [Collections.Generic.List[string]]::new()
+        $m1Stop = [ordered]@{ status = 'S8_RUN_STOPPED'; qualification = 'INCOMPLETE'; azureCalls = 1; reasons = @('s8_run_refused: an unplanned stop'); stop = 'unplanned' }
+        function Invoke-VLiteS8RunMode { $m1Calls.Add('Run'); return $m1Stop }
+        function Invoke-VLiteS8Rehearsal { $m1Calls.Add('Rehearsal'); return $m1Stop }
+        function Invoke-VLiteS8ImageMode { $m1Calls.Add('Image'); return $m1Stop }
+        function Invoke-VLiteS8ImagePlanMode { $m1Calls.Add('ImagePlan'); return $m1Stop }
+        function Invoke-VLiteS8ImagePostflightMode { $m1Calls.Add('ImagePostflight'); return $m1Stop }
+        function Invoke-VLiteS8PostflightMode { $m1Calls.Add('Postflight'); return $m1Stop }
+        function Invoke-VLiteS8CleanupCommand { $m1Calls.Add('Cleanup'); return $m1Stop }
+        function Invoke-VLiteS8ToolMode { $m1Calls.Add('Tool'); return $m1Stop }
+        function Invoke-VLiteS8CaptureMode { $m1Calls.Add('Capture'); return $m1Stop }
+        function Test-VLiteS8Inputs { $m1Calls.Add('inputs'); return @{ Reasons = @('fixture') } }
+        foreach ($m1Name in $m1Names) {
+            foreach ($m1Mode in ($m1Name.Substring(0, 2) + [char]0xAD + $m1Name.Substring(2)), ($m1Name.Substring(0, 2) + [char]0x200D + $m1Name.Substring(2)),
+                $m1Name.ToLowerInvariant()) {
+                $m1Calls.Clear()
+                $m1Out = Invoke-VLiteS8Qualification $m1Mode $withCi $scratch $local $deny -AttestExclusiveResourceGroup
+                $m1Label = -join @($m1Mode.ToCharArray() | ForEach-Object { if ([int]$_ -gt 126) { 'U+{0:X4}' -f [int]$_ } else { [string]$_ } })
+                Expect-Run ($m1Out.status -ceq 'S8_REFUSED' -and $m1Out.azureCalls -eq 0 -and (@($m1Out.reasons) -join '|') -ceq 'mode not admitted' -and
+                    $m1Calls.Count -eq 0 -and (Get-VLiteS8ExitCode $m1Mode $m1Out) -eq 1) `
+                    "$m1Label was not refused first: $($m1Out.status) $(@($m1Out.reasons) -join '; '), entered $($m1Calls -join ','), exit $(Get-VLiteS8ExitCode $m1Mode $m1Out)"
+            }
+        }
+    }
+    # An outcome of Run's exits by S3's mapping whatever spells the mode: stopped, 1; completed with FAIL rows, 2.
+    $m1SoftRun = 'Ru' + [char]0xAD + 'n'
+    Expect-Run ((Get-VLiteS8ExitCode $m1SoftRun $runStopped) -eq 1 -and (Get-VLiteS8ExitCode 'Capture' $runStopped) -eq 1 -and
+        (Get-VLiteS8ExitCode 'Plan' $runDone) -eq 2) `
+        "An outcome of Run's exits otherwise: $(Get-VLiteS8ExitCode $m1SoftRun $runStopped) $(Get-VLiteS8ExitCode 'Capture' $runStopped) $(Get-VLiteS8ExitCode 'Plan' $runDone)"
+    Assert ($rm.Count -eq 0) "run: $($rm -join '; ')"
 
     # Slice D2 (G10, decisions 23 and 25(b)): the create dispatcher over the fake ARM. Phase 1 took
     # the run's one baseline before creating its ACR; phase 2 imports that ACR and creates the
@@ -5680,7 +6346,8 @@ try {
         $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands)) -and
         $e3Printed[6] -ceq ('scenarios=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.scenarios))) -and
         $e3Printed[7] -ceq ('rehearsal=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.rehearsal))) -and
-        $e3Printed[8] -ceq ('campaign=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.campaign)))) 'Plan does not print the plan, its command list, the scenario table, the rehearsal''s own requests, then the campaign''s'
+        $e3Printed[8] -ceq ('campaign=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.campaign))) -and -not $e3TwoPlan.Contains('composition')) `
+        'Plan does not print the plan, its command list, the scenario table, the rehearsal''s own requests, then the campaign''s (and, without the approval, no composition)'
     # R2c: the rehearsal's own requests after phase 2's planned stop. Without the approval: C4's GET-only collection, the
     # foundation's scans without its ledger and packet; then the probes, the export and cleanup over the whole run.
     $e3Rehearsal = @($e3TwoPlan.rehearsal)
@@ -7098,7 +7765,6 @@ try {
         ${function:Get-VLiteS8Scenarios} = $e4Scenarios
         ${function:Get-VLiteS8FaultActions} = $e4Actions
     }
-    Assert ((Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local).reasons -ccontains $script:VLiteS8LiveRefusal) 'Run no longer refuses until the coordinator''s go'
     # h-wiring steps 4 to 6 stop phase 2 with their pinned messages. A stop leaves only Confirmed or Absent operations,
     # so the run's normal cleanup removes it and postflight finds the group as phase 1 left it: the run reruns cleanly.
     # Test-VLiteS8Inputs admits inputs up to one hour old. Under load this suite outlasts that on Windows PowerShell 5.1
@@ -8142,10 +8808,10 @@ try {
     # phase 1's too; nothing is truncated or hashed. A malformed catalog entry refuses the same way.
     $f2gLong = "driver step 'publish89' makes the job name 'vha-s8-$runId-drv-publish89' \(33 characters\), which doesn't fit the Container Apps job grammar \(2-32 characters, starting with a letter and ending alphanumeric\); a name is never truncated or hashed"
     $script:VLiteS8DriverSteps = @(@{ step = 'publish89'; args = @('control-state', 'publish'); values = @{} })
-    foreach ($mode in 'ValidateInputs', 'Plan') {
-        $refused = Invoke-VLiteS8Qualification $mode (Copy-FreshManifest $manifest) $scratch $local { throw 'offline modes never call Azure' }
+    foreach ($caseMode in 'ValidateInputs', 'Plan') {
+        $refused = Invoke-VLiteS8Qualification $caseMode (Copy-FreshManifest $manifest) $scratch $local { throw 'offline modes never call Azure' }
         Assert ($refused.status -ceq 'S8_REFUSED' -and ($refused.reasons -join '; ') -match $f2gLong -and -not $refused.Contains('plan') -and
-            -not $refused.Contains('commands')) "$mode admitted a step whose job name doesn't fit: $($refused.reasons -join '; ')"
+            -not $refused.Contains('commands')) "$caseMode admitted a step whose job name doesn't fit: $($refused.reasons -join '; ')"
     }
     Refuses { New-VLiteS8Plan $manifest $scratch } $f2gLong
     Refuses { New-VLiteS8ImagePlan $imageInputs } $f2gLong
@@ -8861,8 +9527,14 @@ try {
     Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-approved.jsonl') `
         -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } 'the run needs 2\.5 .*; phase 2 does not start'
     Assert ($hwWorld.State.LogUrls.Count -eq 1 -and $hwArm.Arm.Requests[-1].path -ceq "$environmentId/usages?api-version=2024-03-01") 'An approved live run did not pass its start check on to the preflight and the quota read'
-    $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
-    Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.reasons -ccontains $script:VLiteS8LiveRefusal -and $hwRun.reasons -cnotcontains $script:VLiteS8NoPolicyStart) "Run with the approval still names it missing: $($hwRun.reasons -join '; ')"
+    # Batch 74: Run (s8-run-mode.ps1) requires the approval first at R3, then ciEvidence: with the approval it names
+    # ciEvidence next, and with both it names neither and goes on to W1b's listing (R4).
+    $hwRun = Invoke-TestRun $hwApproved
+    Assert ((@($hwRun.reasons) -join '|') -ceq $script:VLiteS8NoCiEvidence) "Run with the approval still names it missing, or not ciEvidence next: $($hwRun.reasons -join '; ')"
+    $hwBoth = Copy-Doc $hwApproved
+    $hwBoth['ciEvidence'] = New-CiEvidence
+    $hwBothRun = Invoke-TestRun $hwBoth
+    Assert ((@($hwBothRun.reasons) -join '|') -ceq $w1bListing) "Run with the approval and ciEvidence: $($hwBothRun.reasons -join '; ')"
     $hwApproved.producerPolicyApproval.sha256 = Get-VLiteS8Sha256 $utf8.GetBytes('another policy document')
     $hwArm = New-F2gCapacity
     $hwWorld = New-HwWorld $hwArm.Arm
@@ -8872,11 +9544,10 @@ try {
         -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } '(?-i)\AproducerPolicyApproval\.sha256 is not the SHA-256 of the document at producerPolicyApproval\.commit\z'
     Assert ($hwArm.Arm.Requests.Count -eq 0 -and $script:D3Calls.Count -eq 0 -and $hwWorld.State.LogUrls.Count -eq 0 -and
         -not (Test-Path -LiteralPath (Join-Path $scratch 'hw-repinned.jsonl'))) 'A changed policy pin reached keygen, ARM or the workspace'
-    $hwRun = Invoke-VLiteS8Qualification Run $hwApproved $scratch $local
-    Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and
-        $hwRun.reasons -ccontains 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "Run admitted a changed policy pin: $($hwRun.reasons -join '; ')"
-    $hwRun = Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local
-    Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and $hwRun.reasons -ccontains $script:VLiteS8NoPolicyStart) "Run without the approval does not name it: $($hwRun.reasons -join '; ')"
+    $hwRun = Invoke-TestRun $hwApproved
+    Assert ((@($hwRun.reasons) -join '|') -ceq 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "Run admitted a changed policy pin: $($hwRun.reasons -join '; ')"
+    $hwRun = Invoke-TestRun $e3Manifest
+    Assert ((@($hwRun.reasons) -join '|') -ceq $script:VLiteS8NoPolicyStart) "Run without the approval does not name it: $($hwRun.reasons -join '; ')"
     $script:VLiteS8DriverSteps = $f2gCatalog
     Assert ($script:VLiteS8NoPolicyStart -ceq 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead') 'The live run''s no-policy refusal changed'
     Assert ($script:LivePhaseTwoSenders -eq 0) 'A phase-2 case built the live log or evidence sender'
