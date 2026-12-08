@@ -3563,8 +3563,9 @@ try {
     $c74Ready = Copy-FreshManifest $runReady
     $c74Plan = Invoke-VLiteS8Qualification Plan $c74Ready $scratch $local $deny
     $c74Composition = @($c74Plan.composition)
+    # The generator returns its list as one object: taken directly, not through @(), which would wrap it.
     Assert ($c74Plan.status -ceq 'S8_PLAN' -and $c74Composition.Count -gt 0 -and
-        (ConvertTo-VLiteS8Canonical $c74Composition) -ceq (ConvertTo-VLiteS8Canonical @(Get-VLiteS8RunCompositionCommands $c74Plan.plan))) `
+        (ConvertTo-VLiteS8Canonical $c74Composition) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8RunCompositionCommands $c74Plan.plan))) `
         "Batch 74: Plan's composition is not Run's composition commands: $($c74Plan.reasons -join '; ')"
     Assert-VLiteS8CommandScope $c74Plan.plan $c74Composition -Campaign
     $c74Printed = @(Format-VLiteS8Result $c74Plan)
@@ -3577,7 +3578,7 @@ try {
         $real = ${function:Get-VLiteS8RunCompositionCommands}
         $beyond = Copy-Doc ($c74Composition | Where-Object { $_.Contains('url') -and $_.url.StartsWith("$script:VLiteS8LogHost/", [StringComparison]::Ordinal) } | Select-Object -First 1)
         $beyond.url = $beyond.url.Replace('query=', 'query=widened%20')
-        function Get-VLiteS8RunCompositionCommands($Plan) { @(& $real $Plan) + @($beyond) }
+        function Get-VLiteS8RunCompositionCommands($Plan) { $list = & $real $Plan; return ,([object[]]@($list) + @($beyond)) }
         $widened = Invoke-VLiteS8Qualification Plan $c74Ready $scratch $local $deny
         Assert ($beyond.url.Contains('query=widened%20') -and $widened.status -ceq 'S8_REFUSED' -and $widened.azureCalls -eq 0 -and
             ($widened.reasons -join '; ') -cmatch 'queries beyond') "Batch 74: Plan took a composition beyond the campaign's scope: $($widened.reasons -join '; ')"
