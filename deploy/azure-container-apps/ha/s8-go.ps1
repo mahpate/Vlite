@@ -11,8 +11,9 @@ $script:VLiteS8GoSkewSeconds = 300
 $script:VLiteS8GoModes = [string[]]@('Image', 'Rehearsal', 'Run')
 # Batch 74 (the coordinator's ruling Q4): a record naming Run attests what has landed, a sorted, unique subset of the
 # scenario table's prerequisites. s8-scenarios.ps1 holds that list, the one source; it is loaded here unless a caller
-# has loaded it already.
-if ($null -eq $script:VLiteS8ScenarioPrerequisites) { . (Join-Path $PSScriptRoot 's8-scenarios.ps1') }
+# has loaded it already. Get-Variable reads the unset list as null, so a caller under Set-StrictMode -Version Latest
+# (s8-capacity.ps1's suite) loads the go alone.
+if ($null -eq (Get-Variable -Name VLiteS8ScenarioPrerequisites -Scope Script -ValueOnly -ErrorAction Ignore)) { . (Join-Path $PSScriptRoot 's8-scenarios.ps1') }
 
 function Stop-VLiteS8Go([string]$Rule) {
     throw "s8_go_refused: $Rule"

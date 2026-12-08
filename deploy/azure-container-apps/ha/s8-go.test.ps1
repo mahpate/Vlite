@@ -57,7 +57,7 @@ $mutations = [ordered]@{
     G28 = @('if (-not (Test-VLiteS8GoMode $sorted[$i]) -or', 'if ($false -or')
     G29 = @('$sorted = [string[]]$Modes.Clone()', '$sorted = $Modes')
     # Batch 74: go version 2 and landed (the coordinator's ruling Q4).
-    G30 = @("if (`$null -eq `$script:VLiteS8ScenarioPrerequisites) { . (Join-Path `$PSScriptRoot 's8-scenarios.ps1') }", '')
+    G30 = @("if (`$null -eq (Get-Variable -Name VLiteS8ScenarioPrerequisites -Scope Script -ValueOnly -ErrorAction Ignore)) { . (Join-Path `$PSScriptRoot 's8-scenarios.ps1') }", '')
     G31 = @("if (`$run -and -not `$Attests) { Stop-VLiteS8Go 'record' }", '')
     G32 = @("if (`$Attests -and -not `$run) { Stop-VLiteS8Go 'record' }", '')
     G33 = @("if (-not (Test-VLiteS8GoLanded `$attested[`$j])) { Stop-VLiteS8Go 'record' }", '')
@@ -72,13 +72,15 @@ $mutations = [ordered]@{
     G41 = @('$attested = [string[]]$Landed.Clone()', '$attested = $Landed')
     G42 = @("`$script:VLiteS8GoSchemaOne = 'vlite.s8-go/1'", "`$script:VLiteS8GoSchemaOne = 'vlite.s8-go/0'")
     G43 = @('if ($attests) { $attestation = [string[]]$landed }', '')
-    G44 = @("if (`$null -eq `$script:VLiteS8ScenarioPrerequisites) { . (Join-Path `$PSScriptRoot 's8-scenarios.ps1') }",
+    G44 = @("if (`$null -eq (Get-Variable -Name VLiteS8ScenarioPrerequisites -Scope Script -ValueOnly -ErrorAction Ignore)) { . (Join-Path `$PSScriptRoot 's8-scenarios.ps1') }",
         ". (Join-Path `$PSScriptRoot 's8-scenarios.ps1')")
     G45 = @("if ([string]::Equals(`$member.Name, 'landed', [StringComparison]::Ordinal)) {", 'if ($false) {')
     G46 = @('-Schema $record.schema', '-Schema $script:VLiteS8GoSchema')
     G47 = @('ConvertTo-VLiteS8GoRecord -Schema $script:VLiteS8GoSchema -Reviewed $Reviewed',
         'ConvertTo-VLiteS8GoRecord -Schema $script:VLiteS8GoSchemaOne -Reviewed $Reviewed')
     G48 = @("if (`$null -eq `$Landed) { Stop-VLiteS8Go 'record' }", '')
+    # The load reads the list through Get-Variable, so a caller under strict mode loads the go alone (S3, at 7f0eb0f5).
+    G49 = @('(Get-Variable -Name VLiteS8ScenarioPrerequisites -Scope Script -ValueOnly -ErrorAction Ignore)', '$script:VLiteS8ScenarioPrerequisites')
 }
 
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
@@ -447,6 +449,19 @@ function Test-VLiteS8Go {
         . $ModulePath
         Expect-V2 (Test-V2Same (@($script:VLiteS8ScenarioPrerequisites) -join '|') 'sentinel') 'loading the go again keeps a scenario list already loaded'
     } finally { $script:VLiteS8ScenarioPrerequisites = $savedPrerequisites }
+    # A caller under Set-StrictMode -Version Latest (s8-capacity.ps1's suite) loads the go alone, in a fresh process of
+    # this shell: its load reads no variable before it is set, and finds the one list beside it.
+    $strictProbe = Join-Path $root 'strict-load.ps1'
+    [IO.File]::WriteAllText($strictProbe, ("param([string]`$Path)`nSet-StrictMode -Version Latest`n`$ErrorActionPreference = 'Stop'`n" +
+        "try { . `$Path; [Console]::Out.Write('loaded ' + (@(`$script:VLiteS8ScenarioPrerequisites) -join '|')) }`n" +
+        "catch { [Console]::Out.Write('refused ' + `$_.Exception.Message); exit 3 }`n"), $utf8)
+    $ErrorActionPreference = 'Continue'
+    $strictOut = @(& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $strictProbe -Path $ModulePath 2>&1 |
+        ForEach-Object { [string]$_ })
+    $strictCode = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Expect-V2 ($strictCode -eq 0 -and (Test-V2Same ($strictOut -join "`n") ('loaded ' + (@($script:VLiteS8ScenarioPrerequisites) -join '|')))) `
+        "the go does not load alone under strict mode: $($strictOut -join ' / ')"
     # The gate admits each record for the modes it names, and returns landed: the record's, or empty without Run.
     foreach ($case in @(
         @(('{"modes":["Image","Rehearsal"],' + $v1Tail), @('Image', 'Rehearsal'), @('Run'), '', 'go-1b''s version 1 record'),
