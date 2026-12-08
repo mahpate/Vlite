@@ -27,7 +27,8 @@ There is no grace period at expiry.
 ## Record and interface
 
 Dot-source deploy/azure-container-apps/ha/s8-go.ps1 to load the two public functions. It also loads s8-scenarios.ps1,
-the scenario table, from its own folder, unless a caller has loaded it already (QDW loads both).
+the scenario table, from its own folder, unless a caller has loaded it already (QDW loads both). It reads that list
+through `Get-Variable`, so a caller under `Set-StrictMode -Version Latest` can load the go alone.
 New-VLiteS8GoRecord takes Reviewed, Modes and, for a record that names Run, Landed. It returns a version 2 record's
 bytes.
 Reviewed must be 40 lowercase hexadecimal characters.
@@ -330,18 +331,30 @@ Batch 74 (go version 2 and landed), each run with an empty Azure CLI profile tha
 | PowerShell 7.6.10 | 338 checks passed | G01-G48 killed | G00 survived, 338 checks passed | Failed the suite |
 | Windows PowerShell 5.1 | 338 checks passed | G01-G48 killed | G00 survived, 338 checks passed | Failed the suite |
 
+Batch 74 follow-up, 2026-12-07 (S3's report at `7f0eb0f5`): the load read the scenario list directly, so a caller under
+`Set-StrictMode -Version Latest` that loads the go alone failed at load. s8-capacity.test.ps1 at `7f0eb0f5` failed before
+its first check on both shells (`VariableIsUndefined` at s8-go.ps1:15). The load now reads the list through
+`Get-Variable`. Red first: the suite against `7f0eb0f5`'s module failed its `go v2` assertion on that one case on both
+shells. Rerun: the mutants whose anchor changed (G30, G44) and the new G49. The others were not rerun: the module changed
+only that line, and the suite only added the case.
+
+| Shell | Base suite | Mutants rerun | Comment-only control | s8-capacity.test.ps1 |
+| --- | --- | --- | --- | --- |
+| PowerShell 7.6.10 | 339 checks passed | G30, G44 and G49 killed | G00 survived, 339 checks passed | 657 checks, 0 failed |
+| Windows PowerShell 5.1 | 339 checks passed | G30, G44 and G49 killed | G00 survived, 339 checks passed | 657 checks, 0 failed |
+
 Before L1-F2, the base suite was 96 checks and the mutants G01-G16. Red first for batch 73: the new suite against the
 module before Run joined failed on both shells with `assertion: expected a go record for Run: s8_go_refused: record`.
 Red first for batch 74: the new suite against the module before version 2 (`fb77f974`'s s8-go.ps1, through
 `-ModulePath`) failed its `go v2` assertion with the same 65 cases on both shells: the module does not load the
 scenario list, the constructor writes version 1 and has no `-Landed`, and the gate refuses every version 2 record and
 returns no `landed`.
-Run the file normally for the base suite. Add -Mutants for the forty-eight in-file find-and-replace mutants.
+Run the file normally for the base suite. Add -Mutants for the forty-nine in-file find-and-replace mutants.
 Add -RedFirst to run the always-pass stub first. Both switches can be combined.
 Each changed module is copied to disk and parsed before its suite runs in a fresh process of the same shell.
 A mutant must fail a suite assertion; a broken anchor, syntax error, or setup failure is not counted as a kill.
 G00 changes only a comment and must pass. The red-first stub always approves and fails the first mode refusal.
-Successful base execution prints s8-go: 338 checks passed. Failures exit nonzero.
+Successful base execution prints s8-go: 339 checks passed. Failures exit nonzero.
 
 The suite covers all three modes, each single-mode record, an Image and Run record, every refusal, raw CRLF and
 byte-order-mark records, a mode outside the three, run and RUN, unsorted and duplicate modes, uppercase hashes, root
@@ -362,6 +375,8 @@ Batch 74's section, "go v2", records every case before one assertion. It covers:
   prerequisites (case variants, near names, a mode's name, empty, and `K2b` or `S5 slice E` with U+00AD, U+200B,
   U+200D or U+FEFF);
 - the one source: the go reads the list it is given, and loading the go again keeps a list a caller loaded;
+- a caller under `Set-StrictMode -Version Latest` loads the go alone, in a fresh process of the same shell, and it
+  finds the scenario table's list;
 - the gate: version 1 records (go-1b's, Image only, Rehearsal only) and version 2 records with and without Run, each
   for every mode it names (the result's keys and its `landed`) and not for the others (`mode-not-named`);
 - 26 records the gate refuses as `record` for all three modes: version 1 naming Run or holding landed, version 2
@@ -375,7 +390,7 @@ without Run (G32) admitted in version 2; no check that a name is listed (G33); l
 case (G39) or by culture (G40); the caller's landed sorted in place (G41); version 1 no longer admitted (G42); the
 result's landed always empty (G43); the reader never finding landed (G45) or rebuilding every record as version 2
 (G46); the constructor writing version 1 (G47); and a null landed failing on its own error instead of `record`
-(G48).
+(G48). G49 restores the load's direct read of the unset list, which strict mode refuses.
 
 ## Residual trust
 
