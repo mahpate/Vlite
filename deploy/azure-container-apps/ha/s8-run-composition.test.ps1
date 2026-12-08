@@ -61,6 +61,13 @@ $mutantTable = [ordered]@{
     readbackOwn = @('if ($inner.StartsWith(''s8_run_composition_refused: '', [StringComparison]::Ordinal)) { throw }', '$null = 0')
     q6AfterRetain = @('$targetBytes = Get-VLiteS8RunCompositionArchiveTarget $plan $binding', '$composition.retained = [ordered]@{ acceptorPolicy = (New-VLiteS8C4Artifact $AcceptorPolicy ''application/json'' $retention) }; $targetBytes = Get-VLiteS8RunCompositionArchiveTarget $plan $binding')
     logPublisher = @('$retention.Publish $publishLog $Resolver', '$retention.Publish $retention.Publish $Resolver')
+    # Batch 74 B2 (the review of 20c4020c): the window is Run's floor, taken only as an integer; the record serializes.
+    activeFromInputs = @('([long]$ActiveSeconds) ([long]$timeout)', '([long]$Inputs[''limits''][''activeSeconds'']) ([long]$timeout)')
+    activeType = @('if (($ActiveSeconds -isnot [int] -and $ActiveSeconds -isnot [long]) -or', 'if (($ActiveSeconds -isnot [int] -and $ActiveSeconds -isnot [long] -and $ActiveSeconds -isnot [double]) -or')
+    activeLow = @('-or [long]$ActiveSeconds -lt 1 -or', '-or')
+    activeEdge = @('[long]$ActiveSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax -or', '[long]$ActiveSeconds -ge [long]$script:VLiteS8RunCompositionActiveMax -or')
+    activeMax = @('$script:VLiteS8RunCompositionActiveMax = [long]28800', '$script:VLiteS8RunCompositionActiveMax = [long]28801')
+    recordSerializable = @('$Record[''composition''] = $composition', '$composition.gate = $Gate; $Record[''composition''] = $composition')
 }
 if ($Mutants) {
     $ErrorActionPreference = 'Continue'
@@ -106,6 +113,9 @@ if ($Mutation) {
     $source = $source.Replace('$PSScriptRoot', ("'" + $PSScriptRoot.Replace("'", "''") + "'"))
     . ([scriptblock]::Create($source))
 } else { . $modulePath }
+# Run's module (batch 74 B2): section 10 runs Run's own Composition seam over this world. The composition, or its
+# mutant, is already loaded, so Run's module loads only itself.
+. (Join-Path $PSScriptRoot 's8-run-mode.ps1')
 
 $script:Checks = 0
 $ascii = [Text.Encoding]::ASCII
@@ -272,10 +282,11 @@ function New-Phase2([hashtable]$Changes = @{}) {
 }
 $inputs = [ordered]@{ candidateSha = $commit; identity = [ordered]@{ installationId = 'a1b2c3d4e5f60718'; scopeId = 'scope-1'; tenantId = '1' * 32 }; limits = [ordered]@{ activeSeconds = 28800 } }
 
-# The world: every stub appends to one log; the scripted answers are its fields. Two real functions are kept before their
-# stubs replace them: the store's reader (F3's token case) and D9's step (F4's gate stop).
+# The world: every stub appends to one log; the scripted answers are its fields. Three real functions are kept before
+# their stubs replace them: the store's reader (F3's token case), D9's step (F4's gate stop) and the campaign (section 10).
 $realReadEvidence = ${function:Read-VLiteS8EvidenceObject}
 $realD9Step = ${function:Invoke-VLiteS8D9Step}
+$script:RealCampaign = ${function:Invoke-VLiteS8Campaign}
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('s8-runcomp-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $temp
 $ledgerPath = Join-Path $temp 'ledger.jsonl'
@@ -409,7 +420,7 @@ function Invoke-Composition([hashtable]$Changes = @{}, [Collections.IDictionary]
     $script:Record = $Record
     $parameters = @{ Inputs = $inputs; Phase2 = (New-Phase2); LedgerPath = $ledgerPath; Transport = $transport; LogSend = $logSend; EvidenceSend = $evidenceSend
         EvidenceLogSend = $evidenceLogSend; Capture = $capture; AcceptorPolicy = $w1b; ProducerPolicy = $w1a; Landed = [string[]]@('S5 slice E'); NotBeforeUtc = '2026-12-07T09:00:00Z'
-        WindowStartUtc = $windowStart; Gate = $gate; Clock = $clock; Sleep = $sleep; Record = $Record; Resolver = { 'resolver' } }
+        WindowStartUtc = $windowStart; ActiveSeconds = [long]28800; Gate = $gate; Clock = $clock; Sleep = $sleep; Record = $Record; Resolver = { 'resolver' } }
     foreach ($key in $Changes.Keys) { $parameters[$key] = $Changes[$key] }
     return (Invoke-VLiteS8RunComposition @parameters)
 }
@@ -522,8 +533,19 @@ $inputsOther = [ordered]@{ candidateSha = $commit; identity = [ordered]@{ instal
 Refused @{ Inputs = $inputsOther } 'identity' 'an inputs scope with U+200B'
 Refused @{ Capture = [ordered]@{ headSha = 'c' * 40 } } 'capture' 'a capture of another commit'
 Refused @{ Capture = [ordered]@{ headSha = $commit + [char]0x00AD } } 'capture' 'a capture whose commit carries U+00AD'
-Refused @{ Inputs = [ordered]@{ candidateSha = $commit; identity = $inputs.identity; limits = [ordered]@{ activeSeconds = 28801 } } } 'window' 'an active window over 28800 s'
-Refused @{ Inputs = [ordered]@{ candidateSha = $commit; identity = $inputs.identity; limits = [ordered]@{ activeSeconds = '600' } } } 'window' 'an active window as text'
+# Batch 74 B2 (the review of 20c4020c, Medium): the active window is Run's floor, -ActiveSeconds, an integer from 1 to
+# 28800 s. Anything else refuses here and is never rounded: [long]1800.5 would round half to even.
+Refused @{ ActiveSeconds = [long]28801 } 'window' 'an active window over 28800 s'
+Refused @{ ActiveSeconds = [long]0 } 'window' 'an active window of 0 s'
+Refused @{ ActiveSeconds = $null } 'window' 'no active window'
+Refused @{ ActiveSeconds = '600' } 'window' 'an active window as text'
+Refused @{ ActiveSeconds = [double]1800.5 } 'window' 'an active window that is not a whole-second floor, never rounded here'
+Refused @{ ActiveSeconds = [decimal]28800 } 'window' 'an active window as a decimal, even a whole one: only Run''s integer floor'
+# C0 takes the floor Run passes, never the inputs' own limits.activeSeconds (here a [double], as JSON's 1801.5 is).
+New-World
+$rawInputs = [ordered]@{ candidateSha = $commit; identity = $inputs.identity; limits = [ordered]@{ activeSeconds = [double]1801.5 } }
+Same (Get-Refusal { Invoke-Composition @{ Inputs = $rawInputs; ActiveSeconds = [long]1801 } }) '' 'C0 takes Run''s floor, 1801, and not the inputs'' [double] 1801.5'
+Same $script:Record.composition.candidate.expiresUnixMs ($startMs + 1801000 + 1800000 + 300000) 'the candidate expires at the window''s start + Run''s floor + replicaTimeout + 300 s'
 $longJob = New-Phase2; $longJob.plan.bodies.drv.properties.configuration.replicaTimeout = 6901
 Refused @{ Phase2 = $longJob } 'window' 'a replicaTimeout over 6900 s'
 Refused @{ WindowStartUtc = [DateTime]::new(2026, 12, 7, 10, 0, 0, [DateTimeKind]::Local) } 'window' 'a local window start'
@@ -586,8 +608,7 @@ Assert (-not $message.Contains('eyJ') -and -not ([string]$script:Record.composit
 function Invoke-Window([DateTime]$Start, [long]$Active, [long]$Timeout) {
     New-World
     $phase2 = New-Phase2; $phase2.plan.bodies.drv.properties.configuration.replicaTimeout = $Timeout
-    $limits = [ordered]@{ candidateSha = $commit; identity = $inputs.identity; limits = [ordered]@{ activeSeconds = $Active } }
-    return (Get-Refusal { Invoke-Composition @{ Phase2 = $phase2; Inputs = $limits; WindowStartUtc = $Start } })
+    return (Get-Refusal { Invoke-Composition @{ Phase2 = $phase2; ActiveSeconds = $Active; WindowStartUtc = $Start } })
 }
 Same (Invoke-Window $now 28800 6900) '' 'a span of exactly 28800 + 6900 + 600 s is admitted'
 Same "$($script:W.args.d9.Candidate.candidate.expires_unix_ms - $script:W.args.d9.Candidate.candidate.valid_from_unix_ms)" '36300000' 'its span is 36300 s'
@@ -655,6 +676,104 @@ Same (@($scans | ForEach-Object { "$($_.step)$($_.path)" }) -join ',') 'd9/scan-
 Same (@($commands | Where-Object { $_.purpose -ceq 'output' } | ForEach-Object { $_.url }) -join ',') ((Get-VLiteS8D9QueryUrls $commandPlan) -join ',') 'd9''s output reads are Get-VLiteS8D9QueryUrls''s, one builder for the list and the scope'
 Same (@($commands | Where-Object { $_.purpose -ceq 'successor' } | ForEach-Object { "$($_.method) $($_.path)" }) -join ',') "GET $(Get-VLiteS8ArmExactPath (Get-VLiteS8RunIds $runId).apps['w0'])" 'the successor read is w0''s exact GET'
 ${function:Get-VLiteS8FoundationScanList} = $saved
+
+# --- 10. Run, the composition and the real campaign in one piece (batch 74 B2, the review of 20c4020c) -------------
+# Run over this world with its own default Composition seam, so the real composition takes Run's own arguments, and the
+# real campaign (kept before its stub) over the composed Context. Every campaign seam throws at its first call, so the
+# campaign stops there having sent nothing, and its record, the real rows from the real New-VLiteS8CampaignRows, goes
+# with the composition's through Run's own R12 writer (Write-VLiteS8RehearsalJson). The inputs' window is a [decimal]
+# (JSON's 28800.0 on 5.1) or a [double] (on pwsh), which Run floors once at R7. S2's landed-chain probe
+# (Q:\Temp\s2-landed-probe) showed the shape; R5's own go hop is pinned in s8-run-mode.test.ps1.
+$scenarioCount = (Get-VLiteS8Scenarios).Count
+$joinScratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-s8-rj-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
+$stubCampaign = ${function:Invoke-VLiteS8Campaign}
+$script:JoinNow = $windowStart.AddMinutes(20)
+$script:JoinCapture = [ordered]@{ headSha = $commit; repository = 'mahpate/Vlite'; runId = [long]4242; attempt = [long]1; sha256 = ('9' * 64) }
+$baselineBytes = $utf8.GetBytes('{"capturedAtUtc":"2026-12-07T10:00:00.0000000+00:00","inventory":{},"planSha256":"' + ('b' * 64) + '","runId":"' + $runId +
+    '","schema":"vlite.s8-baseline/1"}' + "`n")
+$script:JoinPlan = @{ runId = $runId; planSha256 = ('b' * 64); baseline = @{ sha256 = (Get-VLiteS8Sha256 $baselineBytes) } }
+$joinSeams = @{
+    Validate = { param($Inputs, $InputRoot, $LocalState) @{ Valid = $true; Reasons = @() } }
+    ProducerPolicy = { param($Approval) return ,$w1a }
+    Listing = { param([string]$CandidateSha, [string]$CapacitySha256) return ,$w1b }
+    Go = { param([string]$Head, $Now) return $script:JoinGo }
+    Capture = { param([string]$InputRoot, $CiEvidence, [string]$CandidateSha) return $script:JoinCapture }
+    CiCheck = { param($Capture, [byte[]]$Policy, [string]$CandidateSha) }
+    Plan = { param($Inputs, $InputRoot) return $script:JoinPlan }
+    Clock = { $script:JoinNow }
+    Sleep = { param($Seconds) }
+    Senders = { param([string]$GoMode, [string]$CandidateSha) return @{ Log = $logSend; Evidence = $evidenceSend } }
+    EvidenceLogSender = { param([string]$GoMode, [string]$CandidateSha) return $evidenceLogSend }
+    PhaseTwo = {
+        param([hashtable]$Arguments)
+        [IO.File]::WriteAllBytes($Arguments.LedgerPath, $ledgerBytes)
+        $phase2 = New-Phase2
+        foreach ($key in @($phase2.Keys)) { $Arguments.Result[$key] = $phase2[$key] }
+        throw $script:VLiteS8AfterFoundation
+    }
+    ReadLedger = { param([string]$Path, $Plan) return ,@() }
+    ExportRequired = { param($Plan, $Ledger, [string]$EvidenceDirectory) return $false }
+    Cleanup = {
+        param($Plan, [string]$LedgerPath, [string]$BaselinePath, $Transport, $Export, [string]$EvidenceDirectory, [bool]$ProcessesStopped, [bool]$HandlesClosed)
+        return [ordered]@{ removed = @() }
+    }
+}
+try {
+    function Invoke-VLiteS8Campaign {
+        param($Context, $Seams, [Collections.IDictionary]$Result = [ordered]@{})
+        $script:JoinContext = $Context
+        $stopping = [ordered]@{}
+        foreach ($key in @($Seams.Keys)) {
+            $name = [string]$key
+            if ($Seams[$key] -is [scriptblock]) { $stopping[$name] = { throw "S3-JOINED-STOP $name" }.GetNewClosure() } else { $stopping[$name] = $Seams[$key] }
+        }
+        $kept = $Seams['Retention']
+        $stopping['Retention'] = [ordered]@{ Publish = { throw 'S3-JOINED-STOP Retention.Publish' }; refs = $kept['refs']; artifacts = $kept['artifacts'] }
+        return (& $script:RealCampaign -Context $Context -Seams $stopping -Result $Result)
+    }
+    foreach ($variant in @(@('a', '[decimal] 28800', [decimal]28800, [long]28800), @('b', '[double] 1800.5', [double]1800.5, [long]1800))) {
+        $label = "Run, the composition and the real campaign, activeSeconds $($variant[1])"
+        New-World
+        $script:JoinContext = $null
+        $script:JoinGo = [ordered]@{ go = $commit; reviewed = ('1' * 40); modes = [string[]]@('Run'); landed = [string[]]@('K2b', 'S5 slice E') }
+        $parent = Join-Path $joinScratch $variant[0]
+        $null = [IO.Directory]::CreateDirectory($parent)
+        $folder = New-VLiteS8EvidenceDirectory -Root (New-VLiteS8EvidenceRoot -Parent $parent -Name 'runs') -RunId $runId
+        $baseline = Join-Path $parent "baseline-$runId.json"
+        [IO.File]::WriteAllBytes($baseline, $baselineBytes)
+        $joinInputs = [ordered]@{ schema = 's8-inputs'; version = 9; runId = $runId; candidateSha = $commit; identity = $inputs.identity
+            limits = [ordered]@{ activeSeconds = $variant[2]; cleanupSeconds = 7200 }
+            configurations = [ordered]@{ capacity = [ordered]@{ path = 'capacity.json'; sha256 = ('a' * 64) } }
+            producerPolicyApproval = [ordered]@{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('d' * 64); commit = ('e' * 40) }
+            ciEvidence = [ordered]@{ repository = 'mahpate/Vlite'; runId = [long]4242; attempt = [long]1; capture = [ordered]@{ path = 'ci-capture.json'; sha256 = ('f' * 64) } } }
+        $runRecord = [ordered]@{}
+        $o = Invoke-VLiteS8RunMode -Inputs $joinInputs -InputRoot $folder -LocalState @{} -Transport $transport -LedgerPath (Join-Path $folder 'phase2-ledger.ndjson') `
+            -BaselinePath $baseline -AttestExclusiveResourceGroup -Seams $joinSeams -Record $runRecord
+        Same "$($o.status) stop=$($o.stop) campaign=$($o.campaign) cleanup=$($o.cleanup)" 'S8_RUN_STOPPED stop=planned campaign=stopped cleanup=done' "${label}: phase 2's planned stop, then the real campaign, stopped at its first seam (reasons: $(@($o.reasons) -join ' || '))"
+        $stop = [string]@($o.reasons)[-1]
+        Assert ($stop.StartsWith('s8_campaign_stopped: ', [StringComparison]::Ordinal) -and $stop.Contains(': S3-JOINED-STOP ')) "${label}: the campaign's own stop at a seam's first call (got '$stop')"
+        # The landed chain in one piece: the go map's list is the composed Context's, and run.json's.
+        Assert ([object]::ReferenceEquals($script:JoinContext['landed'], $script:JoinGo['landed'])) "${label}: the campaign's Context holds the go map's own landed list"
+        # campaign.json: the real composition's record and the real campaign's, through Run's R12 writer.
+        $campaignPath = Join-Path $folder 'campaign.json'
+        Assert ([IO.File]::Exists($campaignPath)) "${label}: Run writes campaign.json from the real records"
+        Same $o.campaignRecord (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($campaignPath))) "${label}: Run's result names campaign.json by its SHA-256"
+        $campaignFile = ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText($campaignPath))
+        Same ($campaignFile.composition.reached -join ',') 'C0,C1,C2,C3,C4,C5,C6' "${label}: campaign.json holds the composition's record"
+        Same (@($campaignFile.campaign.rows).Count) $scenarioCount "${label}: and the real campaign's rows, one per scenario"
+        Assert ($o.rows -is [Collections.IDictionary]) "${label}: Run counts the campaign's rows"
+        $counted = 0
+        foreach ($status in @($o.rows.Keys)) { $counted += [int]$o.rows[$status] }
+        Same $counted $scenarioCount "${label}: Run counts every row"
+        # One floor: the gate's (run.json's activeSeconds), the composition's window and the candidate's expiry.
+        $runFile = ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText((Join-Path $folder 'run.json')))
+        Same "$($runFile.activeSeconds) $(@($runFile.landed) -join '|')" "$($variant[3]) K2b|S5 slice E" "${label}: run.json's window is Run's floor, and its landed names"
+        Same $campaignFile.composition.candidate.expiresUnixMs ($startMs + $variant[3] * 1000 + 1800000 + 300000) "${label}: the candidate expires at the window's start + that floor + replicaTimeout + 300 s"
+    }
+} finally {
+    ${function:Invoke-VLiteS8Campaign} = $stubCampaign
+    Remove-Item -LiteralPath $joinScratch -Recurse -Force -ErrorAction SilentlyContinue
+}
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }

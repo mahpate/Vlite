@@ -311,8 +311,10 @@ the real go v2, for which this branch merges S7a's `7f0eb0f5` (a true merge, at 
   write scope as the coordinator moved it, the cites in sections 9 and 9.1 (QDW's after S7a's merge), and section 10's
   budget with S2's commit G.
 
-Nothing calls `Invoke-VLiteS8RunMode` yet. QDW's Run still refuses at `VLiteS8LiveRefusal` until S7a wires it (the
-handoffs below; the coordinator's re-split 3 moved the CI child's batch-74 QDW hooks to S7a).
+At this delivery's head, nothing called `Invoke-VLiteS8RunMode` yet, and QDW's Run still refused at `VLiteS8LiveRefusal`
+until S7a wired it (the handoffs below; the coordinator's re-split 3 moved the CI child's batch-74 QDW hooks to S7a). As
+of batch 74's hooks (S7a's `f3a0e8df`, on `mahpate-ha-s7a-b74-hooks`), QDW loads `s8-run-mode.ps1` and its Run
+dispatches to `Invoke-VLiteS8RunMode` (`qualify-disposable-writer.ps1:3727` and `:3604` there).
 
 ### The review fixes
 
@@ -810,7 +812,8 @@ W1a is stale for `s8-plan-commands.ps1`, and QDW's, which stops at its W1a check
   - `Format-VLiteS8Result` prints its result: status, qualification, stop, campaign, rows, cleanup, `azureCalls`,
     reasons, and the SHA-256s of `phase2-result.json`, `campaign.json` and `run.json`.
   - The process exits with `Get-VLiteS8RunModeExitCode`.
-  - Plan's `composition=` lists `Get-VLiteS8RunCompositionCommands`, checked with `Assert-VLiteS8CommandScope -Campaign`.
+  - Plan's `composition=` lists `Get-VLiteS8RunCompositionCommands`, checked with `Assert-VLiteS8CommandScope -Campaign`,
+    only when the plan carries `producerPolicyApproval` (S7a's hook as built, recorded in B2).
   - `ci.yml`'s pwsh legs already run every `*.test.ps1` (`ci.yml:595`). Its 5.1 list (`ci.yml:599-606`) gains
     `s8-github-replay.test.ps1`, `s8-run-composition.test.ps1`, `s8-run-mode.test.ps1` and `s8-plan-commands.test.ps1`.
   - R2 has one new refusal, before any Azure call: `s8_run_refused: the run folder is too long for the evidence export:
@@ -834,3 +837,200 @@ W1a is stale for `s8-plan-commands.ps1`, and QDW's, which stops at its W1a check
 - **Superseded from delivery A's handoffs.** `Get-VLiteS8D9QueryUrls` and Run's sequence are now S3's, built here.
   v9's `ciEvidence` admission is S7a's, merged here and pinned in R3. Delivery A asked for its two suites in `ci.yml` "on
   both shells"; only the 5.1 list needs them, as above.
+
+## Delivery B2: the review of `20c4020c`
+
+S3, 2026-12-08. The coordinator's review of `20c4020c` was NOT CLEAR, with one Medium finding, and S2's review of R5's
+landed chain HOLDS, with no findings. The coordinator routed three items, test-first, and added a fourth from batch 73's
+final review (its Low 1): pin the `when` that Plan prints. B2 is on `mahpate-ha-s3-run-composition` after `20c4020c`,
+and merges nothing. Batch 73's final head, `08fce338`, stays unmerged here, at the coordinator's ruling. Its
+`dd009-s8-safety.md:924`, which calls the probe text only a comment, is corrected at S7a's assembly, which names the
+emitted `when` given below.
+
+**Line numbers.** This section's cites are at B2's head, and so are the note's, which B2 moves with its code: B2 shifts
+lines in `s8-run-mode.ps1`, `s8-run-composition.ps1` and `s8-plan-commands.ps1`. The earlier deliveries' sections keep
+their own heads' numbers. The note also had six cites that were already off at `20c4020c`, now corrected:
+- section 9.1's four, to `Assert-VLiteS8RunModeWired`, `Get-VLiteS8RunModeSeams`, `Get-VLiteS8RunExportPathLength` and
+  `Get-VLiteS8RunEvidenceNames`;
+- section 5.4's `Get-VLiteS8FoundationScanList`;
+- section 10's successor constants.
+
+Section 5.3 cites Plan's lists as the note found them, before batch 74, and is unchanged.
+
+### The fixes (B2)
+
+1. **Medium: a non-integer `limits.activeSeconds` was refused only after phase 2.**
+   - Before: R3 (`QDW:1399`) admits a `[double]` or a `[decimal]`, and R7 (`ConvertTo-VLiteS8RehearsalSeconds`) floors
+     it. But C0 read the inputs' raw value again and refused it as `window`, at R11, after phase 2 had run live. JSON's
+     `28800.0` is a `[double]` on pwsh and a `[decimal]` on 5.1.
+   - Now, the coordinator's preferred fix: R7's floor is the one value.
+     - Run passes it to the composition as a new parameter, `-ActiveSeconds`, listed in R1's table
+       (`s8-run-mode.ps1:105`, `:439`).
+     - C0 refuses `window` unless it is an `[int]` or `[long]` from 1 to 28800 (`s8-run-composition.ps1:307-310`, with
+       `$script:VLiteS8RunCompositionActiveMax` at `:58`).
+     - The window uses it (`:349`).
+     - C0 never reads the inputs' value and never casts, since a `[long]` cast rounds half to even: 1800.5 becomes 1800,
+       but 1801.5 becomes 1802.
+   - R7 also refuses a floor outside 1 to 28800 with `s8_run_refused: limits.activeSeconds`, before any Azure call
+     (`s8-run-mode.ps1:362-365`), so Run's own range is C0's whatever its Validate seam admits. Real R3 refuses 0 and
+     anything over 28800 already (`QDW:1399-1403`, `:1422`). A positive value under 1, such as 0.5, floors to 0, which the
+     gate refused before as `s8_rehearsal_refused: window`.
+2. **Low: a real Record through Run's writer.** The composition suite's new section 10 (`s8-run-composition.test.ps1:680`)
+   is S2's landed-chain probe made into a case.
+   - It runs `Invoke-VLiteS8RunMode` over the suite's world with Run's own Composition seam, so the real composition takes
+     Run's own arguments.
+   - The real campaign, kept before the suite's stub, runs over the composed Context, with every one of its seams
+     throwing at its first call. The campaign stops there, having sent nothing.
+   - Its record, with the real rows from the real `New-VLiteS8CampaignRows`, then goes with the composition's through Run's
+     R12 writer, `Write-VLiteS8RehearsalJson`.
+   - There are two variants, the inputs' window as `[decimal]28800` and as `[double]1800.5`. Each pins:
+     - Run's planned stop, the campaign `stopped` at a seam's first call (`s8_campaign_stopped: ...`), and cleanup done;
+     - the Context's `landed`, which is the go map's own list;
+     - `campaign.json`: it exists, its SHA-256 is Run's `campaignRecord`, and it holds `composition.reached` C0 to C6
+       and one campaign row per scenario (30), every one of which Run counts;
+     - `run.json`'s `activeSeconds`, which is the floor (28800 or 1800);
+     - the candidate's `expiresUnixMs`: the window's start + the floor + `replicaTimeout` + 300 s.
+3. **The probe text in `s8-plan-commands.ps1`, restated per the shape probe's M6, as amended in batch 73:** the comment
+   (`:630-638`) and the poll's `when` (`:666`).
+   - A 2xx whose reads after differ from those before only in the provider's stamps is recorded `ignored`, and the
+     probing goes on.
+   - A change beyond the stamps, or an unknown outcome, stops the run.
+   - The grant is probed last.
+   - The probe path still waits out a 2xx's `Location` (residual R-PROBE-LOCATION).
+   - The `when` keeps its prefix "(the conditional ignored)", as `dd009-s8-rehearsal-mode.md:271` has it at `08fce338`.
+
+   The suite's new section 7 pins it exactly:
+   - the 12 polls' `when` from `Get-VLiteS8SafetyProbeCommands`;
+   - the grant's two probes last (`puts[10]` and `puts[11]`), and nowhere before;
+   - the comment, once, in the module's text;
+   - neither "any 2xx, stops the probing" nor "and the probing stops" anywhere.
+4. **The emitted text (batch 73's final review, Low 1).** Plan prints the rehearsal's list through QDW's own
+   `Format-VLiteS8Result` as its `rehearsal=` line (`QDW:3573`), the list the coordinator approves. Section 7 builds that
+   line through the real printer and pins the `when` there, once per poll (12 times). This is the exact emitted string,
+   for S7a's `dd009-s8-safety.md:924`:
+
+   ```
+   "when":"only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider's stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run"
+   ```
+
+   `ConvertTo-VLiteS8JsonString` escapes only `\`, `"` and control characters, so the apostrophe prints as itself on both
+   shells. S7a checked that no QDW suite pins the safety probes' `when`: QDW's `when` pins are phase 2's
+   (`qualify-disposable-writer.test.ps1:7325-7343`), and its rehearsal list is compared with the function's own output
+   (`:6292`). So the text needs no QDW change.
+
+### The suites (B2)
+
+- **`s8-run-mode.test.ps1`: 686 checks** (667 at B).
+  - Delivery B's own suite passes against B2's module with 668: R1's table gains `ActiveSeconds`, and the suite checks
+    each parameter (`:518`).
+  - Section 10 gains two R7 refusals in its table: `[double]0.5`, which floors to 0, and 28801.
+  - It also gains the two floors passed on, `[decimal]28800` and `[double]1800.5`. Each run completes, the composition
+    takes a `System.Int64` equal to the floor, and `run.json` takes the same.
+- **`s8-run-composition.test.ps1`: 354 checks** (310 at B).
+  - Section 4's two window cases, which went through the inputs, become six `-ActiveSeconds` refusals: 28801, 0, `$null`,
+    text, `[double]1800.5` and `[decimal]28800`.
+  - Section 4 also gains one admission: inputs carrying `[double]1801.5` with `-ActiveSeconds 1801` give an expiry from
+    1801 s, where a cast would give 1802.
+  - Section 6's window cases pass `-ActiveSeconds`.
+  - Section 10 is new (above). The suite now also loads `s8-run-mode.ps1`, after the composition or its mutant.
+- **`s8-plan-commands.test.ps1`: 103 checks** (82 at B). Section 7 is new (above).
+
+### Red first (B2)
+
+Each run is the new suite against the modules at `20c4020c`, in a detached worktree. Each suite stops at its first
+failure; the mutants are the per-check evidence.
+
+| Run | Against | Result, on pwsh and 5.1 alike |
+|---|---|---|
+| Run mode | the new suite | exit 1 at section 10's first new case: `R7 half a second, floored to 0: its reason (got 's8_rehearsal_refused: window', wanted 's8_run_refused: limits.activeSeconds')` |
+| Run mode, the floor passed on | a probe copy without the two new refusals | exit 1: `R7 activeSeconds [decimal] 28800: the composition takes R7's floor, a [long] (got '<none> ', wanted 'System.Int64 28800')` |
+| composition | the new suite | exit 1 at section 4's first new case: `an active window over 28800 s refuses (got '', wanted 's8_run_composition_refused: window')`. The old composition is a simple function, so `-ActiveSeconds` went to `$args`, and its window still came from the inputs |
+| composition, end to end | a probe copy of section 10 alone (sections 2 to 9 removed) | exit 1, the review's Medium in one piece: `Run, the composition and the real campaign, activeSeconds [decimal] 28800: phase 2's planned stop, then the real campaign, stopped at its first seam (reasons: the foundation packet is CANDIDATE and retained; ... &#124;&#124; s8_run_composition_refused: window) (got 'S8_RUN_STOPPED stop=planned campaign=refused cleanup=done', wanted 'S8_RUN_STOPPED stop=planned campaign=stopped cleanup=done')` |
+| plan-commands | the new suite | exit 1 at section 7: `the IfNoneMatch poll says an ignored 2xx stops nothing, and what still stops the run (got 'only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only; then the reads after, and the probing stops', wanted ...)` |
+
+Item 4's pin comes after the per-poll pins, so it has no red of its own. Its mutant `rehearsalProbes`, which drops the
+probes from the rehearsal's list, dies only on it.
+
+### Mutants (B2)
+
+Run with `-Mutants`, as before, over the code and suites this delivery pushes.
+
+Two launch problems came first, both fixed before the runs below:
+- The first 5.1 launch went through `Start-Process` from pwsh, which hands Windows PowerShell pwsh 7's `PSModulePath`.
+  `Set-Acl` then failed in `New-VLiteS8EvidencePrivate`, and every Run-mode mutant, the control included, died on
+  `s8_evidence_dir_refused: acl`. The runner refused that run, since the control did not survive. It was repeated
+  through `&`, as the suites' other runs and `ci.yml` launch it, and so was the 5.1 composition run that started the same
+  way.
+- `compositionRecord`'s anchor named the composition splat's old last line. B2 wraps that line, so its anchor is now
+  `Record = $campaignRecord }`, still exactly once.
+
+The tables are generated from both shells' outputs, which name the same deciding check for every mutant. Every
+mutant delivery B ran still dies on the same check as at B, on both shells, so only B2's own are listed. B2's
+`activeEdge` mutants die where 28800 itself must pass: Run mode's on the suite's first whole run, and the composition's
+on its happy path.
+
+**Run mode** (101 mutants; pwsh: `s8-run-mode mutants: 101 killed, the control survives`; 5.1: `s8-run-mode mutants: 101 killed, the control survives`)
+
+| Mutant | What changes | Killed by, on both shells |
+|---|---|---|
+| `activeRange` | R7's range check removed (kept in a dead branch) | `R7 half a second, floored to 0: its reason` |
+| `activeLow` | a floor of 0 admitted | `R7 half a second, floored to 0: its reason` |
+| `activeHigh` | a floor over 28800 admitted | `R7 28801 active seconds: refused` |
+| `activeEdge` | 28800 itself refused (`-ge`) | `the whole run with every seam replaced ends done` |
+| `activePassed` | the composition takes the inputs' raw value, not R7's floor | `R7 activeSeconds [decimal] 28800: the composition takes R7's floor, a [long]` |
+
+**plan-commands** (19 mutants; pwsh: `s8-plan-commands mutants: 19 killed, the control survives`; 5.1: `s8-plan-commands mutants: 19 killed, the control survives`)
+
+| Mutant | What changes | Killed by, on both shells |
+|---|---|---|
+| `probeWhen` | the poll's text before M6, exactly 20c4020c's | `the IfNoneMatch poll says an ignored 2xx stops nothing, and what still stops the run` |
+| `rehearsalProbes` | the rehearsal's list without the probes | `the rehearsal= line carries each poll's when exactly` |
+| `grantLast` | the probes in the table's order, the grant not moved last | `the grant is probed last, both kinds` |
+
+**composition** (42 mutants; pwsh: `s8-run-composition mutants: 42 killed, the control survives`; 5.1: `s8-run-composition mutants: 42 killed, the control survives`)
+
+| Mutant | What changes | Killed by, on both shells |
+|---|---|---|
+| `activeFromInputs` | the window from the inputs' limits.activeSeconds, cast to `[long]` | `the candidate expires at the window's start + Run's floor + replicaTimeout + 300 s` |
+| `activeType` | a `[double]` admitted | `an active window that is not a whole-second floor, never rounded here refuses` |
+| `activeLow` | an active window of 0 admitted | `an active window of 0 s refuses` |
+| `activeEdge` | 28800 itself refused (`-ge`) | `the composed Context passes the campaign's real input check (Assert-VLiteS8CampaignInputs) and its rows` |
+| `activeMax` | the bound 28801 | `an active window over 28800 s refuses` |
+| `recordSerializable` | a script block in the record | `Run, the composition and the real campaign, activeSeconds [decimal] 28800: the campaign's own stop at a seam's first call` |
+
+### The other suites, both shells (B2)
+
+The whole HA PowerShell set again, as at B: every suite in its own process, as `ci.yml`'s ha-powershell legs run it,
+pwsh's every `*.test.ps1` and `test.ps1`, and 5.1's list plus S3's four suites. The tree is `20c4020c` plus B2's code
+and suites (`775dd9a7`), with W1a regenerated locally (`4b2cee02`; neither is pushed). The regeneration changes only
+`s8-plan-commands.ps1`'s blob, to B2's `c89c5810`, and keeps 26 scripts.
+
+- **pwsh: all 43 suites pass.** Each count equals delivery B's table (above), except S3's three: `s8-run-mode` 686,
+  `s8-run-composition` 354 and `s8-plan-commands` 103. QDW's suite passes its 5762 checks.
+- **5.1: all 31 suites before QDW's pass**, with the same counts as B's, except the same three. QDW's own suite on 5.1,
+  the list's last and longest, was still running when B2 was pushed; its result is in B2's report to the coordinator.
+
+### Static checks (B2)
+
+- The changed modules, suites and both docs are ASCII with no tabs, and `git diff --check` is clean over `20c4020c..`
+  this head.
+- `s8-ordinal` (232 checks) finds 0 violations in `s8-run-mode.ps1` and `s8-run-composition.ps1`. Every new numeric
+  comparison casts its variables to `[long]`.
+- QDW's D3 guard (`qualify-disposable-writer.test.ps1 -D3Only`) passes, 99 checks on both shells, and
+  `s8-github-replay` 156.
+
+## Handoffs (B2)
+
+- **S7a (assembly).** S7a merges B2's head, this branch's final head, at assembly.
+  - B2 must be in the assembly before go-3's Run. With S7a's hooks (`f3a0e8df`), QDW's Run reaches R7 and C0, so the
+    review's Medium, a non-integer `limits.activeSeconds` refused only at C0 after phase 2, is reachable from the
+    command line until B2 lands.
+  - W1a is regenerated last, as before. B2 changes `s8-plan-commands.ps1`'s blob again (to `c89c5810` here). Once QDW
+    loads them, `s8-run-mode.ps1` and `s8-run-composition.ps1` join W1a's closure at their B2 blobs.
+  - `Invoke-VLiteS8RunComposition` gains `-ActiveSeconds`, which Run passes itself. QDW calls only Run, so it needs no
+    change.
+  - R7's new refusal, `s8_run_refused: limits.activeSeconds`, reaches `Format-VLiteS8Result` as a reason, like R7's
+    others.
+  - Plan's `composition=` prints only with `producerPolicyApproval`, as S7a built it. The note's section 5.4 and Handoffs
+    (B) now say so.
+  - `dd009-s8-safety.md:924` (at `08fce338`): name the emitted `when` above as well as the probe comment.

@@ -2,7 +2,9 @@
 # DD-009 S8 batch 74: -Mode Run's d9 reads in Plan and scope (dd009-s8-run-composition.md sections 5.3 and 5.4), offline.
 # d9's output reads by their URL templates (Get-VLiteS8D9QueryUrls, s8-plan-commands.ps1), each checked against the URL
 # the D9 step's reader sends (New-VLiteS8D9StepReader, s8-d9-step.ps1); the composition's commands
-# (Get-VLiteS8RunCompositionCommands) under Assert-VLiteS8CommandScope -Campaign; and the refusals around both.
+# (Get-VLiteS8RunCompositionCommands) under Assert-VLiteS8CommandScope -Campaign; and the refusals around both. Batch 74
+# B2: the safety probes' poll and comment say what the shape probe's M6, as amended in batch 73, does, and Plan's
+# rehearsal= line (QDW's own Format-VLiteS8Result) prints the poll's text exactly.
 # -Mutation <name> runs the suite against one mutant of s8-plan-commands.ps1; -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
@@ -42,6 +44,11 @@ $mutantTable = [ordered]@{
     templateOnce = @('if ($at -lt 0 -or $url.IndexOf("$Execution-", $at + 1, [StringComparison]::Ordinal) -ge 0) { throw $refusal }', 'if ($at -lt 0) { throw $refusal }')
     templateTimespan = @('return "$url&timespan=$script:VLiteS8TimespanPlaceholder"', 'return "$url&timespan=P1D"')
     refusalText = @('$script:VLiteS8D9QueryRefusal = ''d9''''s reads: the plan''''s d9 jobs are not exactly its pool, numbered from 0 in plan order''', '$script:VLiteS8D9QueryRefusal = ''d9''''s reads''')
+    # Batch 74 B2: the poll's text before the shape probe's M6; the rehearsal's list without the probes; the grant not
+    # moved last.
+    probeWhen = @('waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider''''s stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run''', 'waited out with GETs only; then the reads after, and the probing stops''')
+    rehearsalProbes = @('$commands += Get-VLiteS8SafetyProbeCommands $Plan', '$null = Get-VLiteS8SafetyProbeCommands $Plan')
+    grantLast = @('foreach ($entry in $ordered) {', 'foreach ($entry in $targets) {')
 }
 if ($Mutants) {
     $ErrorActionPreference = 'Continue'
@@ -266,6 +273,33 @@ foreach ($case in @(
     $label = "the command list queries beyond the run's Log Analytics workspace: GET $($case[1])"
     Same (Get-Refusal { Assert-VLiteS8CommandScope $plan (@($commands) + @(D9-Read $case[1])) -Campaign }) $label "refused under -Campaign: a d9 read with $($case[0])"
 }
+
+# --- 7. The safety probes, as the shape probe's M6 (amended in batch 73) left them: an ignored 2xx stops nothing ----
+# The probe's poll still waits out the operation a 2xx names (residual R-PROBE-LOCATION), and the grant is probed last.
+$probeWhen = 'only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider''s stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run'
+$probes = Get-VLiteS8SafetyProbeCommands $plan
+$puts = @($probes | Where-Object { [string]::Equals([string]$_.purpose, 'probe', [StringComparison]::Ordinal) })
+$polls = @($probes | Where-Object { [string]::Equals([string]$_.purpose, 'until-operation-terminal', [StringComparison]::Ordinal) })
+Same "$($puts.Count) $($polls.Count)" '12 12' 'six targets (the imported registry has none), two kinds each: a PUT and its poll'
+foreach ($poll in $polls) { Same $poll.when $probeWhen "the $($poll.kind) poll says an ignored 2xx stops nothing, and what still stops the run" }
+$targets = Get-VLiteS8SafetyProbePlanTargets $plan
+$grantTarget = @($targets | Where-Object { [string]::Equals([string]$_.type, $script:VLiteS8SafetyProbeLast, [StringComparison]::Ordinal) })
+Same $grantTarget.Count 1 'fixture: one grant among the probe targets'
+$grant = [string](Get-VLiteS8ArmExactPath ([string]$grantTarget[0].id))
+Same "$($puts[10].path) $($puts[11].path)" "$grant $grant" 'the grant is probed last, both kinds'
+Assert (@($puts[0..9] | Where-Object { [string]::Equals([string]$_.path, $grant, [StringComparison]::Ordinal) }).Count -eq 0) 'and only last'
+# The function's comment says the same: the module's own text, its comment lines joined.
+$flat = ([IO.File]::ReadAllText($modulePath).Replace("`r", '') -replace "\n[ ]*# ", ' ')
+Same (Count-Of $flat 'A 2xx whose reads after differ from those before only in the provider''s stamps is recorded ignored, and the probing goes on (the shape probe''s M6, as amended); a change beyond the stamps, or an unknown outcome, stops the run. The targets come in the runner''s order: the table''s, with the grant ($script:VLiteS8SafetyProbeLast) last') 1 'Get-VLiteS8SafetyProbeCommands'' comment says what M6 as amended does'
+Same "$(Count-Of $flat 'any 2xx, stops the probing') $(Count-Of $flat 'and the probing stops')" '0 0' 'no text says any 2xx stops the probing'
+# The emitted text (batch 73's final review, Low 1): Plan prints the rehearsal's list through QDW's own
+# Format-VLiteS8Result as its rehearsal= line, the list the coordinator approves. Each poll's when is there exactly.
+$printed = @(Format-VLiteS8Result ([ordered]@{ status = 'S8_PLAN'; azureCalls = 0; reasons = @(); plan = @{}; commands = @()
+            rehearsal = (Get-VLiteS8RehearsalCommands $plan) }) | Where-Object { ([string]$_).StartsWith('rehearsal=', [StringComparison]::Ordinal) })
+Same $printed.Count 1 'Plan prints one rehearsal= line'
+$emittedWhen = '"when":"only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider''s stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run"'
+Same (Count-Of ([string]$printed[0]) $emittedWhen) 12 'the rehearsal= line carries each poll''s when exactly'
+Same (Count-Of ([string]$printed[0]) 'and the probing stops') 0 'and never the old text'
 
 Exit-VLiteS8AzGuard $azGuard
 Write-Output "s8-plan-commands: $script:Checks checks passed"
