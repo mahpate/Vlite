@@ -893,7 +893,30 @@ Mutants:
     wait a job create's operation.
 - C4: D68 (the null drop reverted) and D69 (env always `[]`) were killed on both shells, each by
   the same case, and C00 survived ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md)).
-- The probe suite: {PROBE_MUTANTS}
+- The probe suite's table, 203 mutants and the comment-only control, each in its own copy outside
+  the checkout (`-Mutants -Scratch`), at `6bbdd5ea` (the amendment), through the evidence brief
+  `89976180`. Batch 73 retired G01 (no stop after a 2xx, now the rule), moved S01 to the schema
+  before `/3`, and added M01-M16:
+  - M01-M05, M07 and M14 widen a stamp: a container's `lastModifiedTime` or a grant's `updatedOn`
+    on every type, any `ephemeralStorage` value, the job's rule on every type, init containers
+    too, a stamp matched without case, and a grant's `createdOn` (the review's P6). M06 keeps the
+    key, as null (the shipped bug); M15 and M16 keep a null or a `""` one. M08 stops again on an
+    ignored outcome, M09 records it `inconclusive`, M10 lets an unsettled operation's 2xx through,
+    M11 compares blind to the type, M12 drops the `ignored` label from the cell, and M13 removes
+    M3's offset-less parse.
+  - pwsh: all 203 killed, each on an assertion, in three lanes on three pool machines, and S00
+    survived on each, with the checkout unchanged and an empty `AZURE_CONFIG_DIR`. M01-M05, M07
+    and M14 die on "only each type's own stamps"; M06, M11, M15 and M16 on "as the live providers
+    answered"; M08 and M09 on "a 2xx that changed nothing beyond its provider's stamps is
+    ignored"; M10 on the unknown stop of a 2xx whose operation was not known to have succeeded;
+    M12 on the table's columns; and M13 on Microsoft.App's offset-less times.
+  - Windows PowerShell 5.1: batch 73's own and every older mutant whose killing case batch 73
+    changed. M01-M16 were all killed, by the same cases as on pwsh, and S00 survived. The 17
+    older ones (P11, P15-P17, P32, P40, F04-F06, G02-G07, G09 and N02) were all killed, each by
+    the same case as on pwsh, in two lanes on a pool machine, and S00 survived in each.
+  - After this document's last edit, the suite (4501 checks, 56 cases), D01, D02 and the control
+    ran again against it on both shells: D01 and D02 were killed by the safety table's case, and
+    the control survived.
 
 Residuals:
 - The probe path's `Wait-VLiteS8ArmProbeOperation` still waits out a 2xx's `Location`. M2 changed
