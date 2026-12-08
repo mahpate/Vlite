@@ -1,6 +1,6 @@
 # DD-009 S8 campaign: the scenario driver (design note)
 
-**Status:** design accepted by the coordinator on 2026-12-05, with rulings on AD-C1 to AD-C8 and on the transfer; on 2026-12-06 on AD-C9 to AD-C11, AD-C8's two extensions, R-C4 and X1's detail; and in the review of `d511bed0` on N1 and N2, and of `6559039a` on S8-04's sampling start (R-C6), the shell and D3; and on 2026-12-07 on S2's six readings of commit C and, in the review of `2fe27f76`, on C1 to C5 and a stopped row's FAIL, and in the review of `75c4e78b` on which FAILs a stop keeps, S8-02's read and unreadable readbacks, the serving reads' edge, and D-N1 to D-N4, D-N4 placed by D-N1's rule; and in the review of `750c2554` on E-N1, S8-02's unread and unreadable roles (section 5). S2 wrote it on HA `c75756db`. The code follows it.
+**Status:** design accepted by the coordinator on 2026-12-05, with rulings on AD-C1 to AD-C8 and on the transfer; on 2026-12-06 on AD-C9 to AD-C11, AD-C8's two extensions, R-C4 and X1's detail; and in the review of `d511bed0` on N1 and N2, and of `6559039a` on S8-04's sampling start (R-C6), the shell and D3; and on 2026-12-07 on S2's six readings of commit C and, in the review of `2fe27f76`, on C1 to C5 and a stopped row's FAIL, and in the review of `75c4e78b` on which FAILs a stop keeps, S8-02's read and unreadable readbacks, the serving reads' edge, and D-N1 to D-N4, D-N4 placed by D-N1's rule; and in the review of `750c2554` on E-N1, S8-02's unread and unreadable roles, and in accepting commit F on S2's reading of them (section 5). S2 wrote it on HA `c75756db`. The code follows it.
 - Slice 1 (section 6) and slice 2 (section 7) are implemented: the readers, every driven row, the transfer, `Invoke-VLiteS8Campaign` and its `-Mode Plan` commands.
 - The coordinator's review of slice 1 (`73b32006`) is applied, test-first, and so are the later rulings: the serving read split into S3's admitted reads, and X1, no seam throw caught (section 7).
 - Commit B (`6559039a`, section 8) applies the 2026-12-06 rulings and S7a's batch-73 fields: every row's evidence, the seed window from phase 2's seed step, AD-C10's coverage rule, S8-01 `INCOMPLETE` on a stop, and the recorded shell. `bdd5bdae` merges HA `7acc113c` (batch 72) into it.
@@ -34,6 +34,7 @@
   - single attribution covers the span before T too. D9 begins strictly after rows 1 and 2's last read plus 2U, and b, D9's first clock read less U, divides w0's lines: rows 1 and 2 own those before b in every read, and later reads only lower them; S8-03 judges from b (D-N4).
 - Commit E is `750c2554`. A doc-only commit on it records the full mutant table over its bytes: all 574 mutants killed on each shell (section 11).
 - Commit F (section 12) applies the review of `750c2554`, test-first: a role the campaign read whose answer isn't one JSON object is `unreadable`, not `unread`, as section 5 says (E-N1).
+- Commit F is `7ffa99ca`, which the coordinator accepted for batch 74. `8671a078` merges HA `d35f0b83` (batch 72c) into it, which touches none of its files. A doc-only commit on it records the acceptance and aligns section 1's Context table with batch 74's `-Mode Run` composition.
 
 The new module is `deploy/azure-container-apps/ha/s8-campaign.ps1`. It drives the live and refusal rows of the scenario table ([`dd009-s8-readiness.md`](dd009-s8-readiness.md) section 6) after `-Mode Run`'s phase 2 ends with a CANDIDATE foundation packet.
 - Every Azure effect goes through an injected seam, so `s8-campaign.test.ps1` runs offline on pwsh 7 and Windows PowerShell 5.1.
@@ -49,19 +50,20 @@ It checks every Context field and every seam before its first call. A missing or
 | Context field | Source |
 |---|---|
 | `plan` | phase 2's plan: `runId`, `tenantId`, the run IDs and `requestSteps`; w0's app ARM ID and the qual environment's ARM ID (xfer's target) |
-| `ledger`, `persist` | phase 2's `List[object]` and its durable writer |
-| `identity` | `inputs.identity`, the run identity that the witness parser checks (`installationId`, `scopeId`, `lineage`) |
-| `landed` | the prerequisites the go names as landed (`S5 slice E`, `K2b`) |
+| `ledger` | phase 2's `List[object]`, the same list: each request step appends to it |
+| `identity` | the run identity that the witness parser checks: `installationId` and `scopeId` from `inputs.identity`, and `lineage` from the binding step's `scope.lineage`, in phase 2's `product` (`identity.lineage` is retired: decision 35(h) ruling 3) |
+| `landed` | the prerequisites that go v2's `landed` names (`S5 slice E`, `K2b`), which the coordinator attests in reviewing the go (Q4) |
 | `phase2` | `Invoke-VLiteS8PhaseTwo`'s `Result`: `seed`, the seed step's result, whose `startTime` and `endTime` (its execution's, from its final readback, as ARM's ISO 8601 text with `Z` or an `±hh:mm` offset; S7a, batch 73) are rows 1 and 2's seed window; `product`, whose retained `seed_receipt` gives its `seed_receipt_digest`; `writerImageCapacity`; `report` and `transferReport` (the `report` step's line and its ArtifactRef; S7a, batch 73); and `foundation`, which must be `result = CANDIDATE` with its `packet`, `digest` and `binding` |
 | `notBeforeUtc` | phase 2's start, as UTC on the channel's clock: the lower bound of w0's console reads |
-| `candidate` | `New-VLiteS8D9Candidate`'s result, which the caller assembles |
 | `bindingRef` | the campaign binding's retained ArtifactRef |
-| `successor` | `{fqdn, audience}`: w0's ingress FQDN from its ledgered readback, and the plan's writer audience (CR-I8-2) |
+| `successor` | `{fqdn, audience}`, CR-I8-2's route at epoch 2. `fqdn` is w0's `properties.configuration.ingress.fqdn` from one `ArmGet @{kind = 'app'; role = 'w0'}` that the caller makes and retains before the campaign: the ledger keeps no app readback, and ACA assigns the FQDN after the admitted body. `audience` is `plan.documents['backend-trust'].json.audience` (Q5). The campaign applies CR-I8-2's two checks to the route itself, before its first call |
+
+The campaign reads exactly these eight fields. The D9 candidate and the ledger's durable writer aren't Context fields: the caller holds them in the seams' closures, the candidate in D9Step's and the writer in RequestStep's. The sources are batch 74's `-Mode Run` composition as the coordinator ruled it on 2026-12-07, in S3's `dd009-s8-run-composition.md` (`mahpate-ha-s3-run-composition` at `312b7f14`, sections 1.1 to 1.3); Q4 to Q6 are that note's questions.
 
 | Seam | Wired by | Request → answer |
 |---|---|---|
-| `RequestStep` | the caller, over `Invoke-VLiteS8RequestStep` | `(step, values)` → `{step, n, job, execution, status, request}`, for xfer, work, stage and suffix; also `rdrs` and S8-14's step once the table names them |
-| `D9Step` | the caller, over `Invoke-VLiteS8D9Step` | D9 accept → `{acceptance}` |
+| `RequestStep` | the caller, over `Invoke-VLiteS8RequestStep` with phase 2's ledger and its durable writer (`-Persist`, `New-VLiteS8LedgerWriter`) | `(step, values)` → `{step, n, job, execution, status, request}`, for xfer, work, stage and suffix; also `rdrs` and S8-14's step once the table names them |
+| `D9Step` | the caller, a closure over `Invoke-VLiteS8D9Step` and its candidate, `New-VLiteS8D9Candidate`'s result, whose archive target is the retained copy of drv's projected `archive-target-g1` bytes (Q6) | D9 accept → `{acceptance}` |
 | `CollectLive` | the caller, over `New-VLiteS8C4Live` and ReadRaw | the suffix's live stage → `{Ref}`, its packet |
 | `ReadOutput` | `Read-VLiteS8StepOutput` over the run's channel | `{job, execution, markers, notBeforeUtc}` → `{status, lines, query, response}`: a step's marker line |
 | `ReadConsole` | S3's `New-VLiteS8CampaignSeams` over the log channel's Send; the query text is the campaign's own | `{app, query, notBeforeUtc}` for S3's three admitted w0 reads, (w0, refusal and witness), (w0, witness) and (w0, admission), or a refused step's `{job, execution, query, notBeforeUtc}` (AD-C9) → `{rows, evidence}`, each row with `TimeGenerated`, `RevisionName` and `ContainerGroupName` |
@@ -278,7 +280,7 @@ Only w0 and gw are read. The scope compares exact strings, so `Get-VLiteS8Campai
 - **S8-02 checks every readback it read (coordinator, 2026-12-07: ruling 2 of the review of `75c4e78b`).** A rule broken in a role's readback that was read is an observed violation, and it is monotonic. `Get-VLiteS8CampaignS802` checks the rules on every role it read before it answers `INCOMPLETE` for the first role, in role order, that it did not read (`no readback of <role>`) or whose readback was unreadable (`an unreadable readback of <role>`). It records the violations and both lists of roles (`unread`, `unreadable`). The campaign keeps the judgment after each readback, so a stop between w0's and gw's keeps a broken w0 rule as `FAIL`. Cases: w0 breaks a rule and gw is unread, `FAIL`; gw breaks one and w0 is unread, `FAIL`; w0 is clean and gw unread, `INCOMPLETE`, and so with no readbacks, `no readback of w0`; and at a stop, w0 broken and gw's read throwing, `FAIL`.
   - **An unreadable readback (the coordinator's ruling in the review of `75c4e78b`, on commit D's `s8-campaign.ps1:366`).** A 200 whose body has no `properties`, `template` or `configuration` object, or isn't an object at all, is an unreadable readback for its role: it contributes `INCOMPLETE`, never a FAIL. Commit D's `readback has no template or configuration` violation is gone: `Test-VLiteS8CampaignApp` returns no verdict (`$null`) for such a body, and S8-02 records the role as `unreadable`. A rule broken in the other role's readback still FAILs the row. Cases: each missing object, a template that is no object, a body that is no object and none; both readbacks unreadable, `an unreadable readback of w0`; one unread and one unreadable, the first in role order; and an unreadable w0 beside a broken gw, `FAIL`.
     - **Through the campaign too (E-N1, the review of `750c2554`).** Commit E's campaign kept a role it read with no readback, its answer not one JSON object, exactly as one it never read, so S8-02 recorded it as `unread`, `no readback of <role>`, though its evidence listed that read. The row's status was right, `INCOMPLETE` either way, but its record misstated the evidence. Commit F keeps each role the campaign read as an entry, `$null` when its answer doesn't convert (`ConvertFrom-VLiteS8CampaignRead`), so S8-02 records it as `unreadable`, `an unreadable readback of <role>`. Only a role with no entry, one the campaign never read because a stop came first, is `unread`.
-    - **S2's reading, for the coordinator to confirm.** The coordinator ruled on a 200 whose body doesn't convert. The rule S2 applies is wider: any answer to a role the campaign read that isn't one JSON object is `unreadable`, another status (a 404 among them) and no answer included, as row 14's reader takes them. The role was read either way, and `unread` is reserved for a role never read.
+    - **S2's reading, confirmed by the coordinator (2026-12-07, in accepting commit F).** The coordinator ruled on a 200 whose body doesn't convert. The rule S2 applies, and the coordinator confirmed, is wider: any answer to a role the campaign read that isn't one JSON object is `unreadable`, another status (a 404 among them) and no answer included, as row 14's reader takes them. The role was read either way, and `unread` is reserved for a role never read.
 - **Row 14 lists the bytes it judges (coordinator, 2026-12-07: reading 6, required).** S2 had offered `{names, evidence}` from ListExecutions, whose list retained no bytes. Instead S3's ArmGet gains kind `executions`, with `job` naming one of the plan's request jobs; it answers `{status, bytes, evidence}`, retained like `revisions`. Row 14 reads each request job's listing through it (`ConvertFrom-VLiteS8CampaignExecutions`) and judges the names from the bytes:
   - a `nextLink` or a malformed body is unreadable, so the row is `INCOMPLETE`;
   - a 404 is an absent job;
@@ -313,7 +315,7 @@ Only w0 and gw are read. The scope compares exact strings, so `Get-VLiteS8Campai
     A missing expected line is no criterion in a later read. The row is lowered as each read arrives: its reason names the read (`the serving reads: <reason>` or `the final sweep: <reason>`), its observations add that judgment as `later`, and the read joins its evidence. A FAIL keeps its reason. A FAIL found this way is monotonic, so it stands on a stop.
   - **No poll in this run** (rows 1 and 2 decided before it, `NOT EXECUTED` or carried): there is no wait and no b, and S8-03 judges from phase 2's start, in its serving reads and in the sweep. The real table never leaves S8-03 open with both rows decided, since row 1 needs nothing and row 2 needs what S8-03 needs, so a test table reaches the branch.
   - **The record.** Rows 1 and 2's `judged` is `{by, from: phase 2's start, before: b}`, S8-03's `judged.from` is b, and the result records `d9At` (section 4). The sweep's split is three-way: rows 1 and 2, S8-03 and S8-01.
-  - **S8-04, outside the split (S2's reading, for the coordinator to confirm).** S8-04 still judges every S3 line the serving reads return, from phase 2's start, as at commit D. No other row reads S3 lines, so an S3 event before b, which only a claim before T could print, would otherwise be judged by no row; it FAILs S8-04 (an S3 event at another epoch or attempt). S8-04's witness input is S8-03's receipt, which is from b.
+  - **S8-04, outside the split (S2's reading, confirmed by the coordinator, 2026-12-07, after the review of `750c2554`; section 11).** S8-04 still judges every S3 line the serving reads return, from phase 2's start, as at commit D. No other row reads S3 lines, so an S3 event before b, which only a claim before T could print, would otherwise be judged by no row; it FAILs S8-04 (an S3 event at another epoch or attempt). S8-04's witness input is S8-03's receipt, which is from b.
   - Cases (section 11): the coordinator's eleven, the poll's stop condition reading only S8-03's lines, and S8-04's S3 event before b.
 - **C3 (the review of `2fe27f76`).** When a work run ended but T didn't land, S8-04 stays `NOT EXECUTED`, `needs T landed` (section 2), and lists every run's readiness reads. B3's every-reference check runs over the five such worlds: T blocked, T unrecorded, work refused with a product code, a retried work run that never ended, and T at epoch 3.
 - **C4 (the review of `2fe27f76`).** The evidence text (section 3) now says which holders are in the result and which are the campaign's locals that the catch attaches. Commit C's "every reference" claims (the status and section 9) name C3's exception.
@@ -626,7 +628,7 @@ Commit E changes the same two files and this note, as a fast-forward on `75c4e78
 
 ## 12. Commit F: the review of `750c2554`
 
-Commit F changes the same two files and this note, as a fast-forward on `3923a0f6`, the doc-only commit on commit E. HA is still `45bec5b3`, so there is nothing to merge.
+Commit F changes the same two files and this note, as a fast-forward on `3923a0f6`, the doc-only commit on commit E. HA had already moved to `d35f0b83` (batch 72c), which touches none of these files; `8671a078` merges it into commit F (below). The coordinator accepted commit F for batch 74 on 2026-12-07.
 
 **The review** (`Q:\Temp\s2-campaign-e-review-750c2554.md`) verified commit E on both shells but for one Low finding, which the coordinator ruled into this commit, test-first (section 5):
 - **E-N1 (Low): a role read with an unreadable answer was recorded as unread.**
@@ -634,7 +636,7 @@ Commit F changes the same two files and this note, as a fast-forward on `3923a0f
   - S8-02 took a `$null` readback for a role never read. So it recorded such a role as `unread`, `no readback of <role>`, though the row's evidence listed that read.
   - The status was right, `INCOMPLETE` either way. The coordinator ruled the code wrong and this note right.
   - S8-02 now tells the two apart by whether the role has an entry. The campaign gives each role it read an entry, `$null` when the answer doesn't convert. `Test-VLiteS8CampaignApp` gives such an entry no verdict, so S8-02 records the role as `unreadable`, `an unreadable readback of <role>`. A role with no entry, never read because a stop came first, stays `unread`.
-  - S2's reading, for the coordinator to confirm: another status and no answer are `unreadable` too (section 5).
+  - S2's reading, confirmed by the coordinator (2026-12-07): another status and no answer are `unreadable` too (section 5).
 - **Section 11's wording:** the named mutants die on an assertion, some on a broader one first.
 
 **The suite.**
@@ -661,3 +663,11 @@ Commit F changes the same two files and this note, as a fast-forward on `3923a0f
     - Every kill is an assertion's. The only last lines that aren't a `(got …, wanted …)` are the suite's `Assert` labels (`appProjection`, `appDataVolume`, `readStatus`, `readStrict` and `readObject`), the same as in commit E's runs.
   - No new full table (coordinator): the change is confined to S8-02's classification, and commit E's 574 of 574 stand for the rest.
 - **s8-ordinal:** no violations in `s8-campaign.ps1` (208 checks), on each shell.
+- **HA's batch 72c.** `8671a078` merges HA `d35f0b83` into commit F. Its tree is HA's, with these three files at commit F's bytes. There, on each shell, this suite passes 1385 checks, s8-ordinal 208 and `s8-producer-policy.test.ps1` 271. QDW at `d35f0b83` has no `-D3Only` yet, and its D3 guard flags this module's seed-receipt schema line until S3's pin lands with batch 73 (section 5's D3).
+- **Batch 73's merge.** Batch 73 (`mahpate-ha-ci-b73-72c` = `fb77f974`) merges cleanly with `8671a078`, in a scratch commit: the suite takes both commit F's cases and batch 73's Azure CLI guard. There, on each shell:
+  - this suite: 1419 checks, with amendment A's pins enforced;
+  - s8-ordinal: 226 checks;
+  - S3's `s8-campaign-seams.test.ps1`: 1116 checks;
+  - QDW `-D3Only`: 98 checks, and `-CampaignScopeOnly`: 240.
+
+  `s8-producer-policy.test.ps1` refuses there, as expected: batch 73's W1a names commit E's module blob, so batch 74 regenerates W1a after commit F (coordinator).
