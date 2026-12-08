@@ -117,7 +117,9 @@ ruling's phase-1 manifest and batch 74's CI evidence:
   the qual environment, on the receipt digest and its own run identity, with no file
   share, public ingress or VLITE_HA_CONTROL (barriers are S7-only, decision 20b). Its
   secrets are exactly its role's templates.ps1 generation-1 set (s8-secrets.ps1), projected
-  as files under /run/vlite, never read from env.
+  as files under /run/vlite, never read from env. W-AUTH: w0's startup token, backend-token-g1,
+  is the one file outside /run/vlite, projected alone by the vlite-token Secret volume at
+  /run/vlite-token, which w0's --token-file reads; gw and drv get none.
 - (decision 25) documents.{gateway-config,backend-trust,control-target,archive-target} are
   the configuration records projected as secrets, and tools.vliteServer is the vlite-server
   that runs gateway-keygen: the harness's build of candidateSha (Tool mode), pinned by its
@@ -1093,28 +1095,34 @@ function Assert-VLiteS8BodyShape([string]$Role, $Body, [Collections.IDictionary]
             }
         }
     }
-    # The volumes are templates.ps1's for the role: the vlite-config Secret volume, and for w0 and drv the vlite-data
-    # EmptyDir, each once and mounted once at its path. Assert-VLiteS8Body admitted only the strings Secret and EmptyDir as
-    # a storage type, so a volume that is not the Secret one here is the EmptyDir.
+    # The volumes are templates.ps1's for the role: the vlite-config Secret volume, for w0 the vlite-token Secret volume
+    # (W-AUTH), and for w0 and drv the vlite-data EmptyDir, each once and mounted once at its path. Assert-VLiteS8Body
+    # admitted only the strings Secret and EmptyDir as a storage type, so a volume that is not a Secret one here is the
+    # EmptyDir, and Assert-VLiteS8SecretProjection admitted vlite-token for w0 alone.
     $named = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($volume in @($template.volumes)) {
         $expected = @('vlite-data', 'name,storageType')
-        if (Test-VLiteS8Text $volume.storageType 'Secret') { $expected = @('vlite-config', 'name,secrets,storageType') }
+        if (Test-VLiteS8Text $volume.storageType 'Secret') {
+            $expected = @('vlite-config', 'name,secrets,storageType')
+            if ([string]::Equals($Role, 'w0', [StringComparison]::Ordinal) -and (Test-VLiteS8Text $volume.name $script:VLiteS8TokenVolume)) {
+                $expected = @($script:VLiteS8TokenVolume, 'name,secrets,storageType')
+            }
+        }
         if (-not (Test-VLiteS8Text $volume.name $expected[0]) -or (Get-VLiteS8SortedKeys $volume) -cne $expected[1] -or -not $named.Add($expected[0]) -or
             ([string]::Equals($Role, 'gw', [StringComparison]::Ordinal) -and [string]::Equals($expected[0], 'vlite-data', [StringComparison]::Ordinal))) {
-            throw "$Label properties.template.volumes must be templates.ps1's for this role: the vlite-config Secret volume (name, storageType and secrets) and, for w0 and drv only, the vlite-data EmptyDir (name and storageType), each once (L3-N1)"
+            throw "$Label properties.template.volumes must be templates.ps1's for this role: the vlite-config Secret volume (name, storageType and secrets), for w0 only the vlite-token Secret volume (the same fields), and, for w0 and drv only, the vlite-data EmptyDir (name and storageType), each once (L3-N1, W-AUTH)"
         }
     }
-    $paths = @{ 'vlite-config' = $script:VLiteS8SecretMount; 'vlite-data' = '/data' }
+    $paths = @{ 'vlite-config' = $script:VLiteS8SecretMount; 'vlite-data' = '/data'; 'vlite-token' = $script:VLiteS8TokenMount }
     $mounted = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($mount in @($container.volumeMounts)) {
         if ((Get-VLiteS8SortedKeys $mount) -cne 'mountPath,volumeName' -or $mount.volumeName -isnot [string] -or -not $named.Contains($mount.volumeName) -or
             -not (Test-VLiteS8Text $mount.mountPath $paths[$mount.volumeName]) -or -not $mounted.Add($mount.volumeName)) {
-            throw "$Label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at $script:VLiteS8SecretMount and, with its volume, vlite-data at /data, each once (L3-N1)"
+            throw "$Label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at $script:VLiteS8SecretMount and, with its volume, vlite-token at $script:VLiteS8TokenMount and vlite-data at /data, each once (L3-N1, W-AUTH)"
         }
     }
     if ($mounted.Count -ne $named.Count) {
-        throw "$Label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at $script:VLiteS8SecretMount and, with its volume, vlite-data at /data, each once (L3-N1)"
+        throw "$Label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at $script:VLiteS8SecretMount and, with its volume, vlite-token at $script:VLiteS8TokenMount and vlite-data at /data, each once (L3-N1, W-AUTH)"
     }
     if ($container.Contains('resources')) {
         $resources = $container.resources
@@ -1143,9 +1151,9 @@ function Assert-VLiteS8BodyShape([string]$Role, $Body, [Collections.IDictionary]
         if ([string]::Equals($Role, 'w0', [StringComparison]::Ordinal)) {
             $expectedArgs = @('--writer-profile', $script:VLiteS8WriterProfile, '--writer-image-root', $script:VLiteS8WriterImageRoot,
                 '--writer-image-capacity-file', $script:VLiteS8CapacityFilePath, '--serve-mode', 'writer', '--bind', '0.0.0.0:8080', '--allow-remote',
-                '--gateway-trust-file', "$script:VLiteS8SecretMount/trust.json", '--durability', 'full',
+                '--gateway-trust-file', "$script:VLiteS8SecretMount/trust.json", '--token-file', $script:VLiteS8TokenFilePath, '--durability', 'full',
                 '--authority-target-file', "$script:VLiteS8SecretMount/archive-target.json", '--archive-policy-file', "$script:VLiteS8SecretMount/archive-policy.json")
-            $line = "disposable-v1 writer command line, with --writer-image-root $script:VLiteS8WriterImageRoot"
+            $line = "disposable-v1 writer command line, with --writer-image-root $script:VLiteS8WriterImageRoot and --token-file $script:VLiteS8TokenFilePath"
         }
         if (-not [string]::Equals((ConvertTo-VLiteS8Canonical @($container.args)), (ConvertTo-VLiteS8Canonical $expectedArgs), [StringComparison]::Ordinal)) {
             throw "$Label args must be exactly templates.ps1's $($line): no other flag or value is admitted, so no literal reaches the plan, its output or evidence (L3-N1)"

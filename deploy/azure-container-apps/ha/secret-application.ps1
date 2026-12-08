@@ -82,18 +82,19 @@ function Test-VLiteHaSecretApplicationCount($Value, [int]$Minimum) {
 }
 
 function Test-VLiteHaSecretApplicationArgs([string]$Role, $Arguments) {
-    # Exactly the role argument vectors New-VLiteHaAppTemplate (templates.ps1) emits.
+    # Exactly the role argument vectors New-VLiteHaAppTemplate (templates.ps1) emits. W-AUTH: each backend's one admin
+    # token source is --token-file at its startup token, right after its trust file.
     switch ($Role) {
         'gateway' { return Test-VLiteHaSecretApplicationStrings $Arguments @('gateway', '--config', '/run/vlite/gateway.json') }
         'reader' {
             return Test-VLiteHaSecretApplicationStrings $Arguments @('/data/reader-a/database.vlite', '--serve-mode', 'reader',
                 '--bind', '0.0.0.0:8080', '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json',
-                '--reader-apply-file', '/run/vlite/reader.json')
+                '--token-file', '/run/vlite-token/backend.token', '--reader-apply-file', '/run/vlite/reader.json')
         }
     }
     $base = @('/data/vectors.vlite', '--serve-mode', 'writer', '--bind', '0.0.0.0:8080',
-        '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json', '--durability', 'full',
-        '--authority-target-file', '/run/vlite/archive-target.json',
+        '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json', '--token-file', '/run/vlite-token/backend.token',
+        '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
         '--archive-policy-file', '/run/vlite/archive-policy.json')
     $actual = @($Arguments)
     if ($Arguments -isnot [Collections.IList] -or ($actual.Count -ne $base.Count -and $actual.Count -ne $base.Count + 4)) { return $false }
@@ -203,15 +204,34 @@ function Assert-VLiteHaSecretApplicationBody {
             throw $refuse
         }
     }
-    # Secrets and projections in the plan's (and template's) sorted order, values bound by digest.
+    # Secrets and projections in the plan's (and template's) sorted order, values bound by digest. W-AUTH: a backend's
+    # startup token follows them, outside the witnessed set: checked by its shape only, 64 lowercase hexadecimal
+    # characters, and projected only by vlite-token. The gateway gets none.
     $entries = @($Plan.entries)
+    $token = $null
+    if ($role -cne 'gateway') {
+        if (-not $Plan.Contains('token') -or $Plan.token -isnot [Collections.IDictionary]) { throw $refuse }
+        $token = $Plan.token
+    } elseif ($Plan.Contains('token')) {
+        throw $refuse
+    }
     $secrets = @($Body.properties.configuration.secrets)
-    if ($Body.properties.configuration.secrets -isnot [Collections.IList] -or $secrets.Count -ne $entries.Count) { throw $refuse }
+    $expectedSecrets = $entries.Count
+    if ($null -ne $token) { $expectedSecrets++ }
+    if ($Body.properties.configuration.secrets -isnot [Collections.IList] -or $secrets.Count -ne $expectedSecrets) { throw $refuse }
     for ($i = 0; $i -lt $entries.Count; $i++) {
         if (-not (Test-VLiteHaSecretApplicationKeys $secrets[$i] @('name', 'value')) -or
             $secrets[$i].name -isnot [string] -or $secrets[$i].value -isnot [string] -or
             $secrets[$i].name -cne $entries[$i].secretName -or
             (Get-VLiteHaSha256Hex ([Text.UTF8Encoding]::new($false).GetBytes($secrets[$i].value))) -cne $entries[$i].sha256) {
+            throw $refuse
+        }
+    }
+    if ($null -ne $token) {
+        $last = $secrets[$entries.Count]
+        if (-not (Test-VLiteHaSecretApplicationKeys $last @('name', 'value')) -or $last.name -isnot [string] -or $last.value -isnot [string] -or
+            -not [string]::Equals($last.name, [string]$token.secretName, [StringComparison]::Ordinal) -or
+            $last.value -cnotmatch '\A[0-9a-f]{64}\z') {
             throw $refuse
         }
     }
@@ -239,21 +259,36 @@ function Assert-VLiteHaSecretApplicationBody {
         -not (Test-VLiteHaSecretProjectionEnv $Plan $container.env)) {
         throw $refuse
     }
-    $expectedVolumeCount = if ($null -eq $expectedDataType) { 1 } else { 2 }
+    $expectedVolumeCount = if ($null -eq $expectedDataType) { 1 } else { 3 }
     if ($template.volumes -isnot [Collections.IList] -or @($template.volumes).Count -ne $expectedVolumeCount) { throw $refuse }
     $secretVolumes = @($template.volumes | Where-Object {
         $_ -is [Collections.IDictionary] -and ($_.storageType -ieq 'Secret' -or $_.Contains('secrets'))
     })
-    if ($secretVolumes.Count -ne 1 -or $secretVolumes[0].storageType -cne 'Secret' -or
-        $secretVolumes[0].name -cne 'vlite-config' -or
-        -not (Test-VLiteHaSecretApplicationKeys $secretVolumes[0] @('name', 'secrets', 'storageType'))) {
+    $configVolumes = @($secretVolumes | Where-Object { $_.name -is [string] -and [string]::Equals($_.name, 'vlite-config', [StringComparison]::Ordinal) })
+    $tokenVolumes = @($secretVolumes | Where-Object { $_.name -is [string] -and [string]::Equals($_.name, 'vlite-token', [StringComparison]::Ordinal) })
+    $expectedTokenVolumes = if ($null -ne $token) { 1 } else { 0 }
+    if ($secretVolumes.Count -ne 1 + $expectedTokenVolumes -or $configVolumes.Count -ne 1 -or $tokenVolumes.Count -ne $expectedTokenVolumes -or
+        $configVolumes[0].storageType -cne 'Secret' -or
+        -not (Test-VLiteHaSecretApplicationKeys $configVolumes[0] @('name', 'secrets', 'storageType'))) {
         throw $refuse
     }
-    $projections = @($secretVolumes[0].secrets)
-    if ($secretVolumes[0].secrets -isnot [Collections.IList] -or $projections.Count -ne $entries.Count) { throw $refuse }
+    $projections = @($configVolumes[0].secrets)
+    if ($configVolumes[0].secrets -isnot [Collections.IList] -or $projections.Count -ne $entries.Count) { throw $refuse }
     for ($i = 0; $i -lt $entries.Count; $i++) {
         if (-not (Test-VLiteHaSecretApplicationKeys $projections[$i] @('path', 'secretRef')) -or
             $projections[$i].secretRef -cne $entries[$i].secretName -or $projections[$i].path -cne $entries[$i].path) {
+            throw $refuse
+        }
+    }
+    if ($null -ne $token) {
+        $tokenProjection = @($tokenVolumes[0].secrets)
+        if ($tokenVolumes[0].storageType -cne 'Secret' -or
+            -not (Test-VLiteHaSecretApplicationKeys $tokenVolumes[0] @('name', 'secrets', 'storageType')) -or
+            $tokenVolumes[0].secrets -isnot [Collections.IList] -or $tokenProjection.Count -ne 1 -or
+            -not (Test-VLiteHaSecretApplicationKeys $tokenProjection[0] @('path', 'secretRef')) -or
+            $tokenProjection[0].secretRef -isnot [string] -or $tokenProjection[0].path -isnot [string] -or
+            -not [string]::Equals($tokenProjection[0].secretRef, [string]$token.secretName, [StringComparison]::Ordinal) -or
+            -not [string]::Equals($tokenProjection[0].path, 'backend.token', [StringComparison]::Ordinal)) {
             throw $refuse
         }
     }
@@ -272,6 +307,7 @@ function Assert-VLiteHaSecretApplicationBody {
         throw $refuse
     }
     $expectedMounts = @('vlite-config=/run/vlite')
+    if ($null -ne $token) { $expectedMounts += 'vlite-token=/run/vlite-token' }
     if ($null -ne $expectedDataType) { $expectedMounts += 'vlite-data=/data' }
     if ($container.volumeMounts -isnot [Collections.IList]) { throw $refuse }
     $actualMounts = @($container.volumeMounts | ForEach-Object {

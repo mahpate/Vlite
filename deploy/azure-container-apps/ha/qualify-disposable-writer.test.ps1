@@ -1305,8 +1305,8 @@ try {
         $assigned = @{}
         $assigned[$identityId[$Role]] = @{}
         $writer = @('--serve-mode', 'writer', '--bind', '0.0.0.0:8080', '--allow-remote', '--gateway-trust-file',
-            '/run/vlite/trust.json', '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
-            '--archive-policy-file', '/run/vlite/archive-policy.json')
+            '/run/vlite/trust.json', '--token-file', '/run/vlite-token/backend.token', '--durability', 'full', '--authority-target-file',
+            '/run/vlite/archive-target.json', '--archive-policy-file', '/run/vlite/archive-policy.json')
         $arguments = switch ($Role) {
             'w0' { @('--writer-profile', 'disposable-v1', '--writer-image-root', '/data/writer-images', '--writer-image-capacity-file',
                 '/run/vlite/writer-image-capacity.json') + $writer }
@@ -1323,14 +1323,22 @@ try {
                 @{ name = 'VLITE_HA_PROJECTION_ROLE'; value = $(if ($Role -ceq 'gw') { 'gateway' } else { 'writer' }) },
                 @{ name = 'VLITE_HA_PROJECTION_GENERATION'; value = '1' })
         }
+        # W-AUTH: w0's startup token has its own Secret volume and mount, between the config and data ones, and its secret
+        # comes last, as templates.ps1 orders them; the config volume projects every other secret.
+        $mounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' })
+        if ($Role -ceq 'w0') { $mounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' } }
+        $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
         $container = @{ name = 'vlite'; image = $imageReference; command = @('/usr/local/bin/vlite-server'); args = $arguments
-            env = $environment; resources = @{ cpu = 0.5; memory = '1Gi' }
-            volumeMounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' }, @{ volumeName = 'vlite-data'; mountPath = '/data' }) }
-        $names = @($script:VLiteS8SecretNames[$Role])
-        $template = @{ containers = @($container); volumes = @(
-            @{ name = 'vlite-config'; storageType = 'Secret'
-                secrets = @(foreach ($name in $names) { @{ secretRef = $name; path = $script:VLiteS8SecretFiles[$name] } }) },
-            @{ name = 'vlite-data'; storageType = 'EmptyDir' }) }
+            env = $environment; resources = @{ cpu = 0.5; memory = '1Gi' }; volumeMounts = $mounts }
+        $names = @($script:VLiteS8SecretNames[$Role] | Where-Object { $_ -cne 'backend-token-g1' })
+        $volumes = @(@{ name = 'vlite-config'; storageType = 'Secret'
+                secrets = @(foreach ($name in $names) { @{ secretRef = $name; path = $script:VLiteS8SecretFiles[$name] } }) })
+        if ($Role -ceq 'w0') {
+            $names += 'backend-token-g1'
+            $volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'backend-token-g1'; path = 'backend.token' }) }
+        }
+        $volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }
+        $template = @{ containers = @($container); volumes = $volumes }
         $configuration = @{ secrets = @(foreach ($name in $names) { @{ name = $name } }) }
         # L3-N1: each body is what templates.ps1 generates for its role, with S8's substitutions, field for field: the four
         # tags with this run's derivation, and for an app its full internal ingress, a deploy.ps1 revision suffix, its grace
@@ -1728,7 +1736,7 @@ try {
         @('body naming both environment fields', { param($m) Set-Body $m 'w0' { param($b) $b.properties.environmentId = $environmentId } }, 'qual environment'),
         @('body with a tag image', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].image = "$login/vlite-s8:latest" } }, 'phase-1 digest'),
         @('body with the S7 hook capability', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_HA_CONTROL'; value = '/run/vlite/control' } } }, 'VLITE_HA_CONTROL'),
-        @('body with a file share', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1] = @{ name = 'vlite-data'; storageType = 'AzureFile'; storageName = 'share' } } }, 'no file shares'),
+        @('body with a file share', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[2] = @{ name = 'vlite-data'; storageType = 'AzureFile'; storageName = 'share' } } }, 'no file shares'),
         @('body with a secret value', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.secrets[0].value = 'x' } }, 'names only'),
         @('body with a Key Vault secret', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.secrets[0].keyVaultUrl = 'https://vault.invalid/secrets/x' } }, 'names only'),
         @('volume with an undeclared secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets[0].secretRef = 'other-g1' } }, 'undeclared secret'),
@@ -1754,6 +1762,25 @@ try {
         @('secrets mounted outside /run/vlite', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].volumeMounts[0].mountPath = '/etc/vlite' } }, 'must mount its secrets at /run/vlite'),
         @('secrets mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = '/data/config' } } }, 'must mount its secrets at /run/vlite'),
         @('secrets not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-config' }) } }, 'must mount its secrets at /run/vlite'),
+        # W-AUTH: w0's one token source is --token-file at backend-token-g1, which the vlite-token Secret volume projects
+        # alone at /run/vlite-token, outside the /ready witness's closed /run/vlite set. The token is never in env, never
+        # under /run/vlite, and gw and drv get none.
+        @('w0 without its startup token', { param($m) Set-Body $m 'w0' { param($b) $b.properties.configuration.secrets = @($b.properties.configuration.secrets | Where-Object { $_.name -cne 'backend-token-g1' }); $b.properties.template.volumes = @($b.properties.template.volumes | Where-Object { $_.name -cne 'vlite-token' }); $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-token' }) } }, '(?-i)\Abodies\.w0 secrets must be exactly the w0 set \(archive-policy-g1, archive-target-g1, backend-token-g1, backend-trust-g1, control-target-g1, verify-g1, writer-image-capacity-g1\): any other name refuses, and only w0 gets a token, its inert startup token \(W-AUTH\)\z'),
+        @('w0''s token projected under /run/vlite', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes = @($b.properties.template.volumes | Where-Object { $_.name -cne 'vlite-token' }); $b.properties.template.volumes[0].secrets += @{ secretRef = 'backend-token-g1'; path = 'backend.token' }; $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-token' }) } }, '(?-i)\Abodies\.w0 needs exactly two Secret volumes: one for its secrets at /run/vlite, and vlite-token for its startup token alone \(W-AUTH\)\z'),
+        @('w0''s token in both volumes', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].secrets += @{ secretRef = 'backend-token-g1'; path = 'backend.token' } } }, '(?-i)\Abodies\.w0 projects its startup token only by vlite-token at /run/vlite-token, never under /run/vlite, whose /ready witness refuses an unplanned file \(W-AUTH\)\z'),
+        @('w0''s token volume mounted under /run/vlite', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts[1].mountPath = '/run/vlite/token' } }, '(?-i)\Abodies\.w0 must mount vlite-token once at /run/vlite-token, outside /run/vlite \(W-AUTH\)\z'),
+        @('w0''s token volume mounted twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' } } }, '(?-i)\Abodies\.w0 must mount vlite-token once at /run/vlite-token, outside /run/vlite \(W-AUTH\)\z'),
+        @('w0''s token volume not mounted', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts = @($b.properties.template.containers[0].volumeMounts | Where-Object { $_.volumeName -cne 'vlite-token' }) } }, '(?-i)\Abodies\.w0 must mount vlite-token once at /run/vlite-token, outside /run/vlite \(W-AUTH\)\z'),
+        @('w0''s token volume with another secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].secrets += @{ secretRef = 'verify-g1'; path = 'public-keys.json' } } }, '(?-i)\Abodies\.w0''s vlite-token volume must project only its startup token, backend-token-g1, as backend\.token \(W-AUTH\)\z'),
+        @('w0''s token at another file', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].secrets[0].path = 'trust.json' } }, '(?-i)\Abodies\.w0''s vlite-token volume must project only its startup token, backend-token-g1, as backend\.token \(W-AUTH\)\z'),
+        @('w0''s token volume projecting another secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].secrets[0].secretRef = 'verify-g1' } }, '(?-i)\Abodies\.w0''s vlite-token volume must project only its startup token, backend-token-g1, as backend\.token \(W-AUTH\)\z'),
+        @('w0''s token projection with a file mode', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].secrets[0].mode = 256 } }, '(?-i)\Abodies\.w0''s vlite-token volume must project only its startup token, backend-token-g1, as backend\.token \(W-AUTH\)\z'),
+        @('w0''s token as an env secret', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; secretRef = 'backend-token-g1' } } }, '(?-i)\Abodies\.w0 must not read a secret from env \(secrets are files under /run/vlite\)\z'),
+        @('w0''s token file named by env', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN_FILE'; value = '/run/vlite-token/backend.token' } } }, 'bodies\.w0 env may set only the four VLITE_HA_PROJECTION_\* variables'),
+        @('w0''s token by env instead of its file', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $at = [Array]::IndexOf([string[]]$a, '--token-file'); $b.properties.template.containers[0].args = @($a[0..($at - 1)] + $a[($at + 2)..($a.Count - 1)]); $b.properties.template.containers[0].env += @{ name = 'VLITE_AUTH_TOKEN'; secretRef = 'backend-token-g1' } } }, 'bodies\.w0 must not read a secret from env'),
+        @('the gateway with the token', { param($m) Set-Body $m 'gw' { param($b) $b.properties.configuration.secrets += @{ name = 'backend-token-g1' }; $b.properties.template.volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'backend-token-g1'; path = 'backend.token' }) }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' } } }, '(?-i)\Abodies\.gw secrets must be exactly the gw set'),
+        @('the driver with the token', { param($m) Set-Body $m 'drv' { param($b) $b.properties.configuration.secrets += @{ name = 'backend-token-g1' }; $b.properties.template.volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'backend-token-g1'; path = 'backend.token' }) }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' } } }, '(?-i)\Abodies\.drv secrets must be exactly the drv set'),
+        @('the gateway with a token volume alone', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = 'verify-g1'; path = 'public-keys.json' }) }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' } } }, '(?-i)\Abodies\.gw needs exactly one Secret volume\z'),
         # Decision 25 rulings 2 and 3: hashed documents and the pinned keygen tool.
         @('version 2 manifest', { param($m) $m.version = 2 }, 'version 9 required'),
         @('version 3 manifest', { param($m) $m.version = 3 }, 'version 9 required'),
@@ -1892,8 +1919,8 @@ try {
         @('w0 without its capacity file', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @($a[0..3]) + @($a[6..($a.Count - 1)]) } }, '\Abodies\.w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity\.json once: the measured capacity file phase 2 generates \(section 8\)\z'),
         @('w0 capacity file elsewhere', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[5] = '/data/writer-image-capacity.json' } }, 'bodies\.w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity\.json once'),
         @('w0 capacity file given twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json') } }, 'bodies\.w0 must pass --writer-image-capacity-file /run/vlite/writer-image-capacity\.json once'),
-        @('w0 data volume mounted elsewhere', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts[1].mountPath = '/var/lib/vlite' } }, '\Abodies\.w0 must mount one vlite-data EmptyDir at /data and nothing else at or under it: the writers'' volume spec, which drv''s probe measures \(section 8\)\z'),
-        @('w0 data volume under another name', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].name = 'vlite-scratch'; $b.properties.template.containers[0].volumeMounts[1].volumeName = 'vlite-scratch' } }, 'bodies\.w0 must mount one vlite-data EmptyDir at /data'),
+        @('w0 data volume mounted elsewhere', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].volumeMounts[2].mountPath = '/var/lib/vlite' } }, '\Abodies\.w0 must mount one vlite-data EmptyDir at /data and nothing else at or under it: the writers'' volume spec, which drv''s probe measures \(section 8\)\z'),
+        @('w0 data volume under another name', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[2].name = 'vlite-scratch'; $b.properties.template.containers[0].volumeMounts[2].volumeName = 'vlite-scratch' } }, 'bodies\.w0 must mount one vlite-data EmptyDir at /data'),
         @('w0 with a second volume under /data', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes += @{ name = 'vlite-cache'; storageType = 'EmptyDir' }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-cache'; mountPath = '/data/cache' } } }, 'bodies\.w0 must mount one vlite-data EmptyDir at /data and nothing else at or under it'),
         @('gateway with the capacity file', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args += @('--writer-image-capacity-file', '/run/vlite/writer-image-capacity.json') } }, '\Abodies\.gw must not pass --writer-image-capacity-file: only w0 reads the capacity file \(section 8\)\z'),
         # F2d ruling 1: drv's own template is exactly the capacity probe on w0's root, with w0's data volume, mount and resources.
@@ -2323,7 +2350,7 @@ try {
                 'backend-trust-g1' = (ConvertTo-Json -InputObject (New-VLiteHaTrustConfig $trust) -Depth 20 -Compress)
                 'archive-target-g1' = (ConvertTo-Json -InputObject $archive -Depth 20 -Compress)
                 'archive-policy-g1' = (ConvertTo-Json -InputObject (New-VLiteHaWriterArchivePolicy $config) -Depth 20 -Compress)
-                'writer-image-capacity-g1' = '{"test_only":"capacity"}' }
+                'writer-image-capacity-g1' = '{"test_only":"capacity"}'; 'backend-token-g1' = ('0123456789abcdef' * 4) }
             $gatewaySecrets = @{ 'verify-g1' = '{"test_only":"public-bundle"}'; 'control-target-g1' = '{"test_only":"control"}'
                 'gw-seed-g1' = 'TEST-ONLY-SEED'; 'gateway-config-g1' = (ConvertTo-Json -InputObject (New-VLiteHaGatewayConfig $config) -Depth 20 -Compress) }
             $jobSecrets = @{ 'control-target-g1' = (ConvertTo-Json -InputObject $workerTarget -Depth 20 -Compress) }
@@ -2403,10 +2430,10 @@ try {
             'minimum' { return "$label properties.template.scale.minReplicas must be a whole number from 1 to its maxReplicas, as templates.ps1 generates it (L3-N1)" }
             'writerRules' { return "$label properties.template.scale.rules must be empty, as templates.ps1's writer's are (L3-N1)" }
             'gatewayRules' { return "$label properties.template.scale.rules must be templates.ps1's one gateway-http rule, its http.metadata.concurrentRequests a count from 1 to 2147483647 in decimal (L3-N1)" }
-            'volumes' { return "$label properties.template.volumes must be templates.ps1's for this role: the vlite-config Secret volume (name, storageType and secrets) and, for w0 and drv only, the vlite-data EmptyDir (name and storageType), each once (L3-N1)" }
-            'mounts' { return "$label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at /run/vlite and, with its volume, vlite-data at /data, each once (L3-N1)" }
+            'volumes' { return "$label properties.template.volumes must be templates.ps1's for this role: the vlite-config Secret volume (name, storageType and secrets), for w0 only the vlite-token Secret volume (the same fields), and, for w0 and drv only, the vlite-data EmptyDir (name and storageType), each once (L3-N1, W-AUTH)" }
+            'mounts' { return "$label properties.template.containers[0].volumeMounts must be templates.ps1's: vlite-config at /run/vlite and, with its volume, vlite-token at /run/vlite-token and vlite-data at /data, each once (L3-N1, W-AUTH)" }
             'resources' { return "$label properties.template.containers[0].resources must be one of templates.ps1's Consumption pairs: cpu 0.25 to 2 in steps of 0.25, and memory twice that in Gi (L3-N1)" }
-            'writerArgs' { return "$label args must be exactly templates.ps1's disposable-v1 writer command line, with --writer-image-root /data/writer-images: no other flag or value is admitted, so no literal reaches the plan, its output or evidence (L3-N1)" }
+            'writerArgs' { return "$label args must be exactly templates.ps1's disposable-v1 writer command line, with --writer-image-root /data/writer-images and --token-file /run/vlite-token/backend.token: no other flag or value is admitted, so no literal reaches the plan, its output or evidence (L3-N1)" }
             'gatewayArgs' { return "$label args must be exactly templates.ps1's gateway command line, gateway --config /run/vlite/gateway.json: no other flag or value is admitted, so no literal reaches the plan, its output or evidence (L3-N1)" }
         }
         throw "unknown shape refusal kind $Kind"
@@ -2551,7 +2578,7 @@ try {
         @('two gateway scale rules', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.scale.rules += @{ name = 'gateway-http'; http = @{ metadata = @{ concurrentRequests = '10' } } } } }, (Get-ShapeRefusal 'gatewayRules' 'gw')),
         @('a data volume on the gateway', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }; $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-data'; mountPath = '/data' } } }, (Get-ShapeRefusal 'volumes' 'gw')),
         @('a Secret volume named by a credential', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[0].name = $shapeSecret; $b.properties.template.containers[0].volumeMounts[0].volumeName = $shapeSecret } }, (Get-ShapeRefusal 'volumes' 'w0')),
-        @('an EmptyDir with secrets', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[1].secrets = @() } }, (Get-ShapeRefusal 'volumes' 'w0')),
+        @('an EmptyDir with secrets', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.volumes[2].secrets = @() } }, (Get-ShapeRefusal 'volumes' 'w0')),
         @('a mount of an undeclared volume', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'scratch'; mountPath = '/tmp' } } }, (Get-ShapeRefusal 'mounts' 'gw')),
         @('the gateway mounting a data volume it lacks', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-data'; mountPath = '/data' } } }, (Get-ShapeRefusal 'mounts' 'gw')),
         @('a credential as a second secrets mount path', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].volumeMounts += @{ volumeName = 'vlite-config'; mountPath = "/$shapeSecret" } } }, 'bodies.gw must mount its secrets at /run/vlite'),
@@ -2564,6 +2591,11 @@ try {
         @('a literal after the writer''s flags', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--log-filter', $shapeSecret) } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
         @('a token as the writer root', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args[3] = "/data/$rootToken" }; Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args[2] = "/data/$rootToken" } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
         @('the writer''s flags in another order', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $b.properties.template.containers[0].args = @($a[6..($a.Count - 1)]) + @($a[0..5]) } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
+        # W-AUTH: w0's one token source is --token-file /run/vlite-token/backend.token, once, right after its trust file.
+        @('the writer without its token file', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $at = [Array]::IndexOf([string[]]$a, '--token-file'); $b.properties.template.containers[0].args = @($a[0..($at - 1)]) + @($a[($at + 2)..($a.Count - 1)]) } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
+        @('the writer''s token file under /run/vlite', { param($m) Set-Body $m 'w0' { param($b) $a = $b.properties.template.containers[0].args; $a[[Array]::IndexOf([string[]]$a, '--token-file') + 1] = '/run/vlite/backend.token' } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
+        @('the writer''s token file twice', { param($m) Set-Body $m 'w0' { param($b) $b.properties.template.containers[0].args += @('--token-file', '/run/vlite-token/backend.token') } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
+        @('the writer insecure-local instead of its token file', { param($m) Set-Body $m 'w0' { param($b) $a = @($b.properties.template.containers[0].args); $at = [Array]::IndexOf([string[]]$a, '--token-file'); $b.properties.template.containers[0].args = @($a[0..($at - 1)]) + @('--insecure-local') + @($a[($at + 2)..($a.Count - 1)]) } }, (Get-ShapeRefusal 'writerArgs' 'w0')),
         @('a literal after the gateway''s flags', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args += @('--token', $shapeSecret) } }, (Get-ShapeRefusal 'gatewayArgs' 'gw')),
         @('the gateway on another config file', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.containers[0].args[2] = '/run/vlite/trust.json' } }, (Get-ShapeRefusal 'gatewayArgs' 'gw')),
         @('a literal after the probe''s flags', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.containers[0].args += @($shapeSecret) } }, 'bodies.drv args must be exactly the capacity probe, writer-image-probe --writer-image-root with w0''s root (F2d ruling 1)')
@@ -2741,7 +2773,7 @@ try {
         @('a value with a capital I with a dot for its I', { param($m) Set-Body $m 'w0' { param($b) $e = $b.properties.template.containers[0].env[0]; $e.name = 'VL' + [char]0x0130 + 'TE_HA_PROJECTION_DEPLOYMENT_ID' } }, (Get-AsciiRefusal 'w0')),
         # The review of 4b4b8443, N1: a storage type in a list refuses at the storage check, the writer's and the job's
         # vlite-data list (admitted before, the PUT body carrying it), the job's alone, and the gateway's Secret one.
-        @('the data volumes'' storage type in a list', { param($m) foreach ($role in 'w0', 'drv') { Set-Body $m $role { param($b) $b.properties.template.volumes[1].storageType = @('EmptyDir') } } }, 'bodies.w0 volume storage must be Secret or EmptyDir (no file shares)'),
+        @('the data volumes'' storage type in a list', { param($m) foreach ($role in 'w0', 'drv') { Set-Body $m $role { param($b) @($b.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-data' })[0].storageType = @('EmptyDir') } } }, 'bodies.w0 volume storage must be Secret or EmptyDir (no file shares)'),
         @('the job''s data volume storage type in a list', { param($m) Set-Body $m 'drv' { param($b) $b.properties.template.volumes[1].storageType = @('EmptyDir') } }, 'bodies.drv volume storage must be Secret or EmptyDir (no file shares)'),
         @('the gateway''s Secret volume storage type in a list', { param($m) Set-Body $m 'gw' { param($b) $b.properties.template.volumes[0].storageType = @('Secret') } }, 'bodies.gw volume storage must be Secret or EmptyDir (no file shares)'),
         # F3: a resource size beyond decimal, and a body or phase-1 manifest that is not JSON, refuse without the value.
@@ -4464,11 +4496,26 @@ try {
         (Split-Path -Leaf $call.directory) -cmatch '\Avlite-s8-keygen-[0-9a-f]{32}\z') 'gateway-keygen did not get a fresh, empty directory in the private root'
     Assert ($call.access -ceq $d3ExpectedAccess) "gateway-keygen directory is not private to the current user: $($call.access)"
     Assert (-not [IO.Directory]::Exists($call.directory) -and @(Get-ChildItem -LiteralPath $d3Private -Force).Count -eq 0) 'gateway-keygen files or directory left behind'
-    Assert ((Get-VLiteS8SortedKeys $material) -ceq 'bundle,bundleSha256,generation,kid,runId,seed,toolSha256,used') "Keygen material fields differ: $(Get-VLiteS8SortedKeys $material)"
+    Assert ((Get-VLiteS8SortedKeys $material) -ceq 'backendToken,bundle,bundleSha256,generation,kid,runId,seed,toolSha256,used') "Keygen material fields differ: $(Get-VLiteS8SortedKeys $material)"
     Assert ($material.seed -ceq "$($script:D3Seed)`n" -and $material.bundle -ceq $script:D3Bundle -and $material.kid -ceq 's8-kid' -and
         $material.generation -eq 1 -and $material.runId -ceq $runId -and $material.toolSha256 -ceq $manifest.tools.vliteServer.sha256 -and
         $material.bundleSha256 -ceq (Get-VLiteS8Sha256 $utf8.GetBytes($script:D3Bundle)) -and
         $material.used -is [Collections.Generic.List[string]] -and $material.used.Count -eq 0) 'Keygen material differs from the keygen outputs'
+    # W-AUTH: w0's startup token is drawn once per run into the material, 32 CSPRNG bytes as 64 lowercase hexadecimal
+    # characters with no newline, and never from the keygen's outputs or arguments.
+    Assert ($material.backendToken -is [string] -and $material.backendToken -cmatch '\A[0-9a-f]{64}\z') 'The keygen material''s startup token is not 64 lowercase hexadecimal characters'
+    Assert (-not ($call.arguments -join ' ').Contains($material.backendToken) -and -not $material.seed.Contains($material.backendToken) -and
+        -not $material.bundle.Contains($material.backendToken)) 'The startup token is derived from or passed to gateway-keygen'
+    $tokenDraws = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $null = $tokenDraws.Add($material.backendToken)
+    foreach ($draw in 1..3) {
+        $drawn = New-VLiteS8BackendToken
+        Assert ($drawn -is [string] -and $drawn -cmatch '\A[0-9a-f]{64}\z' -and $tokenDraws.Add($drawn)) 'The startup token generator does not draw a fresh 64-hex value each time'
+    }
+    # The generator's source: one 32-byte buffer filled by the platform CSPRNG, nothing else random or fixed.
+    $tokenText = (Get-Command New-VLiteS8BackendToken).Definition
+    Assert ($tokenText.Contains('$bytes = [byte[]]::new(32)') -and $tokenText.Contains('[Security.Cryptography.RandomNumberGenerator]::Create()') -and
+        $tokenText.Contains('$generator.GetBytes($bytes)') -and $tokenText -cnotmatch '(?i)Get-Random|System\.Random|\[Random\]|NewGuid|Get-Date|Ticks') 'The startup token generator is not the platform CSPRNG over 32 bytes'
     # Keygen stderr is secret-bearing and must never cross the error/output boundary.
     $safetyRed = [Collections.Generic.List[string]]::new()
     foreach ($liveMode in @('Image', 'Run', 'Rehearsal')) {
@@ -4575,8 +4622,19 @@ try {
         Refuses { Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0 } ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityFileMissing) + '\z')
     }
     $material.writerImageCapacity = $d3CapacityText
+    # W-AUTH: w0's startup token comes only from this run's material, exactly 64 lowercase hexadecimal characters.
+    $drawnToken = $material.backendToken
+    foreach ($bad in @($null, '', 7, ('A' * 64), ('a' * 63), ('a' * 65), (('a' * 64) + "`n"), ('g' * 64), @(('a' * 64)))) {
+        $material.backendToken = $bad
+        Refuses { Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0 } ('(?-i)\A' + [regex]::Escape($script:VLiteS8TokenMissing) + '\z')
+    }
+    $material.backendToken = $drawnToken
+    $tokenless = [ordered]@{}
+    foreach ($key in @($material.Keys)) { if ($key -cne 'backendToken') { $tokenless[$key] = $material[$key] } }
+    Refuses { Get-VLiteS8SecretValues $d2Plan 'w0' $tokenless $clientW0 } ('(?-i)\A' + [regex]::Escape($script:VLiteS8TokenMissing) + '\z')
     $values = Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0
     Assert ((@($values.Keys) -join ',') -ceq ($script:VLiteS8SecretNames.w0 -join ',')) 'w0 values are not its secret set'
+    Assert ($values['backend-token-g1'] -ceq $material.backendToken) 'w0''s startup token value is not the material''s'
     Assert ($values['writer-image-capacity-g1'] -ceq $d3CapacityText) 'w0''s capacity value is not the generated file''s exact text'
     Assert ($values['verify-g1'] -ceq $material.bundle -and $values['archive-policy-g1'] -ceq $d2Plan.documents['archive-policy'].text -and
         $values['backend-trust-g1'] -ceq $d2Plan.documents['backend-trust'].text) 'w0 values are not the bundle and the hashed documents'
@@ -4595,14 +4653,17 @@ try {
     # configurations.budget record, which carries no credential field (Assert-VLiteS8ArchivePolicy). Decision 41 ruling 1:
     # drv's grows by evidence-target-g1, which every drv step after the checkpoint reads its request with. Section 8: w0's
     # grows by writer-image-capacity-g1, its measured capacity file, as templates.ps1's generation-1 writer projects it.
+    # W-AUTH: w0's grows by backend-token-g1, its inert startup token, projected as backend.token by its own volume.
     Assert (($script:VLiteS8SecretNames.drv -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1,evidence-target-g1' -and
-        ($script:VLiteS8SecretNames.w0 -join ',') -ceq 'archive-policy-g1,archive-target-g1,backend-trust-g1,control-target-g1,verify-g1,writer-image-capacity-g1' -and
+        ($script:VLiteS8SecretNames.w0 -join ',') -ceq 'archive-policy-g1,archive-target-g1,backend-token-g1,backend-trust-g1,control-target-g1,verify-g1,writer-image-capacity-g1' -and
         ($script:VLiteS8SecretNames.gw -join ',') -ceq 'control-target-g1,gateway-config-g1,gw-seed-g1,verify-g1' -and
         $script:VLiteS8SecretFiles['evidence-target-g1'] -ceq 'evidence-target.json' -and
-        $script:VLiteS8SecretFiles['writer-image-capacity-g1'] -ceq 'writer-image-capacity.json') ('The closed secret sets are not decision 25 ' +
+        $script:VLiteS8SecretFiles['writer-image-capacity-g1'] -ceq 'writer-image-capacity.json' -and
+        $script:VLiteS8SecretFiles['backend-token-g1'] -ceq 'backend.token' -and $script:VLiteS8TokenVolume -ceq 'vlite-token' -and
+        $script:VLiteS8TokenMount -ceq '/run/vlite-token' -and $script:VLiteS8TokenFilePath -ceq '/run/vlite-token/backend.token') ('The closed secret sets are not decision 25 ' +
         'ruling 1''s with exactly archive-policy-g1 (decision 35(h) ruling 3: seed-publish requires --archive-policy-file) and ' +
         'evidence-target-g1, projected as evidence-target.json (decision 41 ruling 1), added to drv''s, and writer-image-capacity-g1, ' +
-        'projected as writer-image-capacity.json (section 8), added to w0''s')
+        'projected as writer-image-capacity.json (section 8), and backend-token-g1, projected as backend.token by vlite-token at /run/vlite-token (W-AUTH), added to w0''s')
     $drvValues = Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0
     Assert ((@($drvValues.Keys) -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1,evidence-target-g1') 'drv values differ'
     Assert ($drvValues['archive-policy-g1'] -ceq $values['archive-policy-g1'] -and
@@ -4639,6 +4700,10 @@ try {
     foreach ($role in 'w0', 'drv') {
         Assert (-not ((Get-VLiteS8SecretValues $d2Plan $role $material $clientW0).Values -ccontains $material.seed)) "$role received the gateway seed"
     }
+    foreach ($role in 'gw', 'drv') {
+        $roleValues = @((Get-VLiteS8SecretValues $d2Plan $role $material $clientW0).Values)
+        Assert (@($roleValues | Where-Object { ([string]$_).Contains($material.backendToken) }).Count -eq 0) "$role received w0's startup token"
+    }
     $otherMaterial = [ordered]@{}
     foreach ($key in @($material.Keys)) { $otherMaterial[$key] = $material[$key] }
     $otherMaterial.runId = 'aaaaaaaaaaaa'
@@ -4661,8 +4726,14 @@ try {
     $appEntry = Get-VLiteS8OwnedEntry $d2Plan $appId.w0
     $appBodies = Get-VLiteS8AppBodies $d2Plan $appEntry $gateLedger $material
     Assert (@($appBodies.hashed.properties.configuration.secrets | Where-Object { (Get-VLiteS8SortedKeys $_) -cne 'name' }).Count -eq 0) 'The hashed app body carries secret values'
-    Assert ((@($appBodies.full.properties.configuration.secrets | ForEach-Object { $_.value }) -join "`n") -ceq
-        (@($script:VLiteS8SecretNames.w0 | ForEach-Object { (Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0)[$_] }) -join "`n")) 'The full app body does not carry exactly its values'
+    # The body's own order, templates.ps1's: the config volume's secrets, then w0's startup token (W-AUTH).
+    $w0Values = Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0
+    $fullNames = [string[]]@($appBodies.full.properties.configuration.secrets | ForEach-Object { $_.name })
+    $sortedFull = [string[]]@($fullNames)
+    [Array]::Sort($sortedFull, [StringComparer]::Ordinal)
+    Assert (($sortedFull -join ',') -ceq ($script:VLiteS8SecretNames.w0 -join ',') -and $fullNames[$fullNames.Count - 1] -ceq 'backend-token-g1' -and
+        (@($appBodies.full.properties.configuration.secrets | ForEach-Object { $_.value }) -join "`n") -ceq
+        (@($fullNames | ForEach-Object { $w0Values[$_] }) -join "`n")) 'The full app body does not carry exactly its values'
     $appIntent = @{ runId = $runId; planSha256 = $d2Plan.planSha256; resourceId = $appId.w0; operationId = 'gate-app'; baseline = $false
         result = 'Dispatched'; cleanupState = 'NotStarted'; principalId = $null; desiredBodySha256 = (Get-VLiteS8BodySha256 $appBodies.hashed) }
     $gateLedger.Add($appIntent)
@@ -4793,7 +4864,9 @@ try {
             Assert ((Get-VLiteS8SortedKeys $secret) -ceq 'name,value' -and $secret.value -is [string]) "$role secret $($secret.name) has no value"
             $sent[$secret.name] = $secret.value
         }
-        Assert ((@($sent.Keys) -join ',') -ceq ($script:VLiteS8SecretNames[$role] -join ',')) "$role secrets are not its set"
+        $sentNames = [string[]]@($sent.Keys)
+        [Array]::Sort($sentNames, [StringComparer]::Ordinal)
+        Assert (($sentNames -join ',') -ceq ($script:VLiteS8SecretNames[$role] -join ',')) "$role secrets are not its set"
         Assert ((ConvertTo-VLiteS8Canonical $sent) -ceq (ConvertTo-VLiteS8Canonical (Get-VLiteS8SecretValues $d2Plan $role $d3Material $client))) "$role values are not its own (client ID $client)"
         if ($sent.Contains('verify-g1')) {
             Assert ((Get-VLiteS8Sha256 $utf8.GetBytes($sent['verify-g1'])) -ceq $evidence.verifyBundleSha256) "$role did not get the recorded bundle"
@@ -4814,7 +4887,7 @@ try {
     $expectedEvidence = [ordered]@{ schema = 'vlite.s8-secret-injection/1'; runId = $runId
         generator = [ordered]@{ harness = 'vlite-s8-secrets/1'; tool = 'vlite-server gateway-keygen'; toolSha256 = $manifest.tools.vliteServer.sha256 }
         kid = 's8-kid'; generation = 1; verifyBundleSha256 = (Get-VLiteS8Sha256 $utf8.GetBytes($script:D3Bundle))
-        apps = [ordered]@{ w0 = [ordered]@{ count = 6; names = $script:VLiteS8SecretNames.w0 }
+        apps = [ordered]@{ w0 = [ordered]@{ count = 7; names = $script:VLiteS8SecretNames.w0 }
             drv = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.drv }; gw = [ordered]@{ count = 4; names = $script:VLiteS8SecretNames.gw } } }
     Assert ((ConvertTo-VLiteS8Canonical $evidence) -ceq (ConvertTo-VLiteS8Canonical $expectedEvidence)) "Injection evidence differs: $(ConvertTo-VLiteS8Canonical $evidence)"
     # The seed exists only in memory and the gw PUT: not in the ledger, its file, the evidence,
@@ -4823,6 +4896,13 @@ try {
         @('evidence', (ConvertTo-VLiteS8Canonical $evidence)), @('output', ($d3Output | Out-String)),
         @('ARM responses', ((& $d3.Arm.Send 'GET' "$($appId.gw)?api-version=2024-03-01" $null).Body)))) {
         Assert (-not $pair[1].Contains($d3Seed) -and -not $pair[1].Contains($d3Seed.Substring(0, 16))) "The seed reached the $($pair[0])"
+    }
+    # W-AUTH: so does w0's startup token: in memory and the w0 PUT only.
+    Assert (@($d3.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $null -ne $_.body -and ([string]$_.body).Contains($d3Material.backendToken) }).Count -eq 1) 'w0''s startup token was not sent once, in w0''s PUT'
+    foreach ($pair in @(@('ledger file', [IO.File]::ReadAllText($d3.Path)), @('ledger', (ConvertTo-VLiteS8Canonical @($d3.Ledger))),
+        @('evidence', (ConvertTo-VLiteS8Canonical $evidence)), @('output', ($d3Output | Out-String)),
+        @('ARM responses', ((& $d3.Arm.Send 'GET' "$($appId.w0)?api-version=2024-03-01" $null).Body)))) {
+        Assert (-not $pair[1].Contains($d3Material.backendToken) -and -not $pair[1].Contains($d3Material.backendToken.Substring(0, 16))) "w0's startup token reached the $($pair[0])"
     }
     # Within this process the same material skips what exists; another process's material refuses
     # (app creation never resumes), from memory or from the ledger file.

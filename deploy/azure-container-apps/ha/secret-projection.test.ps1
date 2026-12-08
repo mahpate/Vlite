@@ -105,6 +105,8 @@ $writerState = $state.Clone(); $writerState.material = @{
     'verify-g7' = 'x'; 'writer-control-target-g7' = 'x'; 'writer-trust-g7' = 'x'
     'writer-archive-target-g7' = '{"account":"teststorage","auth":"managed_identity","client_id":"test-writer-client","container":"test-data","coordination_container":"test-coordination","prefix":"test/tenant/"}'
     'writer-archive-policy-g7' = 'x'
+    # W-AUTH: a backend plan binds its startup token, which stays outside the witnessed /run/vlite set.
+    'backend-token-g7' = ('0123456789abcdef' * 4)
 }
 $archiveRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-secret-proj-' + [Guid]::NewGuid().ToString('N'))
 try {

@@ -19,6 +19,13 @@
 # the reader-apply inputs. Trust builders take a role-specific Config.Audience.
 # SecretGeneration is a positive integer; Secrets contains exactly the role's
 # <prefix>-g<SecretGeneration> string values (see the explicit file map below).
+# W-AUTH: vlite-server starts only with exactly one admin token source, and
+# --gateway-trust-file refuses --insecure-local, so each gateway-trusted backend
+# (Writer in both profiles, and Reader) also takes backend-token-g<SecretGeneration>:
+# an inert startup token of 64 lowercase hexadecimal characters, read only through
+# --token-file from its own Secret volume at /run/vlite-token, outside the /ready
+# witness's closed /run/vlite set. Under --gateway-trust-file a bearer token grants
+# nothing. The Gateway gets no token.
 # The offline control-worker Job (New-VLiteHaWorkerJobTemplate, never applied by
 # deploy.ps1) also requires WorkerJobName/IdentityId/Cpu/Memory and ControlTarget,
 # accepts an optional WorkerReplicaTimeoutSeconds, and its Secrets hold only
@@ -29,6 +36,9 @@
 $script:VLiteHaBlobTargetFields = @('account', 'container', 'coordination_container', 'prefix', 'auth', 'client_id')
 # Mirrors resource_id.rs SINGLETON; the harness checks parity.
 $script:VLiteHaSingletonNames = @('vlite-app', 'vlite-env', 'vlite-data')
+# W-AUTH: a backend's startup token is 32 CSPRNG bytes as lowercase hex, with no newline: BearerToken::new
+# (src/server.rs) takes 32..256 of [A-Za-z0-9_-], and read_token_file strips at most one newline.
+$script:VLiteHaBackendTokenPattern = '\A[0-9a-f]{64}\z'
 
 function Get-VLiteHaDeterministicGuid {
     param([Parameter(Mandatory)][string]$Text)
@@ -512,8 +522,8 @@ function New-VLiteHaAppTemplate {
             $files['archive-target'] = 'archive-target.json'
             $files['archive-policy'] = 'archive-policy.json'
             $arguments = @('/data/vectors.vlite', '--serve-mode', 'writer', '--bind', '0.0.0.0:8080',
-                '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json', '--durability', 'full',
-                '--authority-target-file', '/run/vlite/archive-target.json',
+                '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json', '--token-file', '/run/vlite-token/backend.token',
+                '--durability', 'full', '--authority-target-file', '/run/vlite/archive-target.json',
                 '--archive-policy-file', '/run/vlite/archive-policy.json')
             if ($disposable) {
                 # Section 8: the disposable-v1 writer starts only with its measured capacity file, projected
@@ -532,7 +542,7 @@ function New-VLiteHaAppTemplate {
             $files['archive-target'] = 'archive-target.json'
             $files['reader-config'] = 'reader.json'
             $arguments = @('/data/reader-a/database.vlite', '--serve-mode', 'reader', '--bind', '0.0.0.0:8080',
-                '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json',
+                '--allow-remote', '--gateway-trust-file', '/run/vlite/trust.json', '--token-file', '/run/vlite-token/backend.token',
                 '--reader-apply-file', '/run/vlite/reader.json')
             $minimum = [int]$Config.ReaderMinReplicas
             $maximum = [int]$Config.ReaderMaxReplicas
@@ -549,7 +559,17 @@ function New-VLiteHaAppTemplate {
         $projections += @{ secretRef = $name; path = $files[$prefix] }
         $appSecrets += @{ name = $name; value = $Secrets[$name] }
     }
-    if ($Secrets.Count -ne $files.Count) {
+    # W-AUTH: a backend's one token source is --token-file at its own Secret volume, outside /run/vlite.
+    $tokenName = $null
+    if ($Role -ne 'Gateway') {
+        $tokenName = "backend-token-g$([int]$Config.SecretGeneration)"
+        if (-not $Secrets.ContainsKey($tokenName) -or $Secrets[$tokenName] -isnot [string] -or
+            $Secrets[$tokenName] -cnotmatch $script:VLiteHaBackendTokenPattern) {
+            throw "Secrets must provide $tokenName, the backend's inert startup token: exactly 64 lowercase hexadecimal characters (32 random bytes), with no newline (W-AUTH)."
+        }
+        $appSecrets += @{ name = $tokenName; value = $Secrets[$tokenName] }
+    }
+    if ($Secrets.Count -ne $files.Count + $(if ($tokenName) { 1 } else { 0 })) {
         throw "$Role Secrets must contain only that role's explicit generation-suffixed projections; extra secrets (including admin credentials) are prohibited."
     }
     $generation = [int]$Config.SecretGeneration
@@ -590,6 +610,10 @@ function New-VLiteHaAppTemplate {
     }
     $volumes = @(@{ name = 'vlite-config'; storageType = 'Secret'; secrets = $projections })
     $mounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' })
+    if ($tokenName) {
+        $volumes += @{ name = 'vlite-token'; storageType = 'Secret'; secrets = @(@{ secretRef = $tokenName; path = 'backend.token' }) }
+        $mounts += @{ volumeName = 'vlite-token'; mountPath = '/run/vlite-token' }
+    }
     if ($Role -eq 'Writer') {
         if ($disposable) {
             $volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }

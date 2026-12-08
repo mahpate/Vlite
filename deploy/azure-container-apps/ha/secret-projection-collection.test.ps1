@@ -42,6 +42,8 @@ $material = @{
     'gw-seed-g7' = 'test-only-seed-' + [Guid]::NewGuid().ToString('N')
     'control-target-g7' = 'test-only-gcontrol-' + [Guid]::NewGuid().ToString('N')
     'gateway-config-g7' = 'test-only-gconfig-' + [Guid]::NewGuid().ToString('N')
+    # W-AUTH: the backends' startup token, drawn as deploy.ps1 draws it; the collector must never print it either.
+    'backend-token-g7' = (New-VLiteHaBackendToken)
 }
 
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('vlite-projection-collect-' + [Guid]::NewGuid().ToString('N'))
