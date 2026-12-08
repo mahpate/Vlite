@@ -168,7 +168,7 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   `91b7fc83d5ad2aee9971c7afeb4b8d6fc2a49cdcb812276f01666942c94e3103`. It carries the qualify suite's 0.5 vCPU values
   under a profile ID that no fixture or product test uses. The campaign uses the same bytes. W1b
   (`s8-acceptor-policy.json`) is approved in batch 73 and lists this hash as its one `approved_records` entry (the
-  coordinator's ruling of 2026-12-08). Only `Run`'s start check reads it; `Image` and `Rehearsal` are exempt.
+  coordinator's ruling of 2026-12-07). Only `Run`'s start check reads it; `Image` and `Rehearsal` are exempt.
 
   ```
   {"schema":"vlite.s8-capacity-record/1","measurement_profile_id":"vlite-s8-aca-0p5cpu.1","budget_bytes":1073741824,"overhead_bytes":4194304,"free_reserve_bytes":134217728,"largest_spool_bytes":83886080,"restore_envelope":{"max_database_bytes":67108864,"max_bundle_bytes":16777216,"max_replay_segment_bytes":8388608,"max_restored_bytes":100663296,"additional_peak_bytes":268435456,"additional_peak_inodes":64}}
