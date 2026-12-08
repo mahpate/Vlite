@@ -3195,13 +3195,14 @@ try {
         $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Cleanup -Manifest $cliRunManifest -ProcessesStopped -HandlesClosed)
         Assert ($LASTEXITCODE -eq 1 -and ($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0" -and
             ($cliLines -join "`n").Contains('missing required input: ledger')) "CLI Cleanup without a ledger: $($cliLines -join ' / ')"
-        # Batch 74: from the run's private folder, with the attestation and a new ledger there, CLI Run goes through its
-        # folder checks to its inputs (R3), which validate and lack the producer policy approval, and exits 1.
+        # Batch 74: from the run's private folder, with the attestation, CLI Run goes through its folder checks to the ledger
+        # (R2), which must be a new file directly in that folder; one outside it refuses before the inputs, which read the
+        # real checkout, and exits 1.
         $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode Run -Manifest $cliRunManifest -AttestExclusiveResourceGroup `
-                -Ledger (Join-Path $cliRun 'run-ledger.jsonl'))
+                -Ledger (Join-Path $scratch 'cli-run-ledger.jsonl'))
         Assert ($LASTEXITCODE -eq 1 -and ($cliLines -join "`n") -ceq ("S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0`nreasons=" +
-            (ConvertTo-Json -InputObject @($script:VLiteS8NoPolicyStart) -Compress) + "`nexclusiveResourceGroup=true") -and
-            -not (Test-Path -LiteralPath (Join-Path $cliRun 'run-ledger.jsonl'))) "CLI Run from the run's folder refused otherwise: $($cliLines -join ' / ')"
+            (ConvertTo-Json -InputObject @($script:VLiteS8RunLedgerFolderRefusal) -Compress) + "`nexclusiveResourceGroup=true") -and
+            -not (Test-Path -LiteralPath (Join-Path $scratch 'cli-run-ledger.jsonl'))) "CLI Run from the run's folder refused otherwise: $($cliLines -join ' / ')"
     } finally { $env:AZURE_CONFIG_DIR = $savedAzureConfig }
     $bad = Copy-Doc $manifest; $bad.Remove('candidateSha')
     $refusal = Invoke-VLiteS8Qualification ValidateInputs $bad $scratch $local $deny
@@ -3555,20 +3556,29 @@ try {
     Assert ($v9.Count -eq 0) "v9 modes: $($v9 -join '; ')"
 
     # Batch 74: Plan's composition (S3's Get-VLiteS8RunCompositionCommands), over the real plan: what Run's composition
-    # sends after phase 2 that no list above holds, under the campaign's scope (-Campaign admits d9's four reads). A
-    # composition that reaches beyond the scope makes Plan refuse.
-    $c74Plan = Invoke-VLiteS8Qualification Plan $withCi $scratch $local $deny
+    # sends after phase 2 that no list above holds, under the campaign's scope (-Campaign admits d9's four reads). Its live
+    # collections read the foundation's C4 scans, which that scope admits only with the producer policy approval, the one
+    # Run requires (R3): a plan with it lists the composition, one without it none, as before. A composition that reaches
+    # beyond the scope makes Plan refuse.
+    $c74Ready = Copy-FreshManifest $runReady
+    $c74Plan = Invoke-VLiteS8Qualification Plan $c74Ready $scratch $local $deny
     $c74Composition = @($c74Plan.composition)
     Assert ($c74Plan.status -ceq 'S8_PLAN' -and $c74Composition.Count -gt 0 -and
         (ConvertTo-VLiteS8Canonical $c74Composition) -ceq (ConvertTo-VLiteS8Canonical @(Get-VLiteS8RunCompositionCommands $c74Plan.plan))) `
         "Batch 74: Plan's composition is not Run's composition commands: $($c74Plan.reasons -join '; ')"
     Assert-VLiteS8CommandScope $c74Plan.plan $c74Composition -Campaign
+    $c74Printed = @(Format-VLiteS8Result $c74Plan)
+    Assert ($c74Printed.Count -eq 10 -and $c74Printed[9] -ceq ('composition=' + (ConvertTo-VLiteS8Canonical $c74Composition))) "Batch 74: Plan prints its composition otherwise: $($c74Printed.Count) lines"
+    $c74Without = Invoke-VLiteS8Qualification Plan $withCi $scratch $local $deny
+    Assert ($c74Without.status -ceq 'S8_PLAN' -and -not $c74Without.Contains('composition') -and @(Format-VLiteS8Result $c74Without).Count -eq 9 -and
+        @(@(Format-VLiteS8Result $c74Without) | Where-Object { $_.StartsWith('composition=', [StringComparison]::Ordinal) }).Count -eq 0) `
+        "Batch 74: Plan without the approval lists a composition, or refused: $($c74Without.reasons -join '; ')"
     & {
         $real = ${function:Get-VLiteS8RunCompositionCommands}
         $beyond = Copy-Doc ($c74Composition | Where-Object { $_.Contains('url') -and $_.url.StartsWith("$script:VLiteS8LogHost/", [StringComparison]::Ordinal) } | Select-Object -First 1)
         $beyond.url = $beyond.url.Replace('query=', 'query=widened%20')
         function Get-VLiteS8RunCompositionCommands($Plan) { @(& $real $Plan) + @($beyond) }
-        $widened = Invoke-VLiteS8Qualification Plan $withCi $scratch $local $deny
+        $widened = Invoke-VLiteS8Qualification Plan $c74Ready $scratch $local $deny
         Assert ($beyond.url.Contains('query=widened%20') -and $widened.status -ceq 'S8_REFUSED' -and $widened.azureCalls -eq 0 -and
             ($widened.reasons -join '; ') -cmatch 'queries beyond') "Batch 74: Plan took a composition beyond the campaign's scope: $($widened.reasons -join '; ')"
     }
@@ -6252,13 +6262,12 @@ try {
     Assert ($e3TwoPlan.status -ceq 'S8_PLAN' -and $e3TwoPlan.azureCalls -eq 0) "Plan refused the phase-2 manifest: $($e3TwoPlan.reasons -join '; ')"
     $e3TwoCommands = @($e3TwoPlan.commands)
     $e3Printed = @(Format-VLiteS8Result $e3TwoPlan)
-    Assert ($e3Printed.Count -eq 10 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
+    Assert ($e3Printed.Count -eq 9 -and $e3Printed[0] -ceq 'S8_PLAN' -and $e3Printed[4] -ceq (ConvertTo-VLiteS8Canonical $e3TwoPlan.plan) -and
         $e3Printed[5] -ceq ('commands=' + (ConvertTo-VLiteS8Canonical $e3TwoCommands)) -and
         $e3Printed[6] -ceq ('scenarios=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.scenarios))) -and
         $e3Printed[7] -ceq ('rehearsal=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.rehearsal))) -and
-        $e3Printed[8] -ceq ('campaign=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.campaign))) -and
-        $e3Printed[9] -ceq ('composition=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.composition)))) `
-        'Plan does not print the plan, its command list, the scenario table, the rehearsal''s own requests, the campaign''s, then the composition''s'
+        $e3Printed[8] -ceq ('campaign=' + (ConvertTo-VLiteS8Canonical @($e3TwoPlan.campaign))) -and -not $e3TwoPlan.Contains('composition')) `
+        'Plan does not print the plan, its command list, the scenario table, the rehearsal''s own requests, then the campaign''s (and, without the approval, no composition)'
     # R2c: the rehearsal's own requests after phase 2's planned stop. Without the approval: C4's GET-only collection, the
     # foundation's scans without its ledger and packet; then the probes, the export and cleanup over the whole run.
     $e3Rehearsal = @($e3TwoPlan.rehearsal)

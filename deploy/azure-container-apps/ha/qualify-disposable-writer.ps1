@@ -2,7 +2,7 @@
 <#
 DD-009 S8 disposable-writer campaign harness (coordinator decisions 20 and 21).
 CLI: -Mode ValidateInputs|Plan|Run|Image|Rehearsal|Postflight|Cleanup|Tool|Capture -Manifest <external s8-inputs.json>,
-plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight, Rehearsal and Cleanup, and
+plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight, Rehearsal, Run and Cleanup, and
 -Ledger, -Baseline, -Receipt and -ImageHelp, phase 1's four new files, for Image.
 Capture (batch 74; the coordinator's rulings Q2 and Q3) takes an s8-capture-inputs version 1 manifest in the run's
 private folder: once the go SHA's CI run has finished, and under the go for Run at the candidate, it captures that run's
@@ -17,14 +17,17 @@ where it exports s8-evidence first whenever cleanup requires it. Postflight give
 ValidateInputs and Plan make no Azure call. Plan prints the plan and its exact command list
 (slice E3, s8-plan-commands.ps1), then the scenario table (slice E4, s8-scenarios.ps1), then (R2c)
 the rehearsal's own requests after phase 2's planned stop, then (batch 73) the campaign's own and (batch 74) the rest
-of what Run's composition sends, both under the campaign's scope; given
+of what Run's composition sends, both under the campaign's scope, the composition's only with the producer policy
+approval Run requires; given
 phase 1's s8-image-inputs manifest, it prints phase 1's plan and list.
 Postflight only reads (one inventory and exact
 GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds vlite-server
 from candidateSha (s8-build.ps1) into the manifest directory and prints the tools block.
-Run (batch 74) is Run's own sequence, S3's Invoke-VLiteS8RunMode (s8-run-mode.ps1): its wiring check, then before any
-Azure call the go for Run at the candidate (its landed prerequisites), the inputs, the producer policy, W1b's listing,
-the capture and the CI check, then phase 2, the campaign's composition (s8-run-composition.ps1), the export and cleanup.
+Run (batch 74) is Run's own sequence, S3's Invoke-VLiteS8RunMode (s8-run-mode.ps1). Before any Azure call it checks, in
+order, the attestation, its wiring, the run's private folder with a new ledger directly in it, the inputs with the
+producer policy approval and ciEvidence, W1a's bytes, W1b's listing at the candidate, the go for Run there (with the
+landed prerequisites it attests), the capture and the CI check; then it runs phase 2, the campaign's composition
+(s8-run-composition.ps1), the export and cleanup, with no safety probes (Q11).
 It prints its outcome, and exits 0 when it completed with no FAIL row, 2 with one or more, and 1 otherwise (the
 coordinator's ruling Q9). Image (phase 1, Invoke-VLiteS8ImageMode) and Rehearsal (phase 2 to its planned
 stop, then the probes, the export and cleanup: s8-rehearsal.ps1) run only with -AttestExclusiveResourceGroup, which
@@ -3593,10 +3596,11 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
         }
     }
     if ($Mode -ceq 'Run') {
-        # Batch 74 (S3's s8-run-mode.ps1; dd009-s8-run-composition.md sections 4.2, 4.3 and 9.1): Run's own sequence. Its
-        # wiring check comes first, and it refuses before any Azure call until the go for Run at the candidate, the
-        # inputs, the producer policy, W1b's listing, the capture and the CI check admit it. It never throws: it returns
-        # its outcome, which the command line prints and maps to its exit code (the coordinator's ruling Q9).
+        # Batch 74 (S3's s8-run-mode.ps1; dd009-s8-run-composition.md sections 4.2, 4.3 and 9.1): Run's own sequence. It
+        # refuses before any Azure call at its first failing check, from the attestation and its wiring, through the run's
+        # folder, the inputs, the producer policy, W1b's listing and the go for Run at the candidate, to the capture and
+        # the CI check. It never throws: it returns its outcome, which the command line prints and maps to its exit code
+        # (the coordinator's ruling Q9).
         return (Invoke-VLiteS8RunMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Transport $Transport `
             -LedgerPath $LedgerPath -BaselinePath $BaselinePath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup -Seams $RunSeams)
     }
@@ -3621,16 +3625,21 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
                 Assert-VLiteS8CommandScope $plan $campaign -Campaign
                 # Batch 74: what -Mode Run's composition sends after phase 2 that no list above holds (S3's
                 # Get-VLiteS8RunCompositionCommands: its producers' and its own publishes and readbacks, the D9 step's live
-                # collections and marker reads, and the suffix's live collections), under the campaign's scope.
-                $composition = Get-VLiteS8RunCompositionCommands $plan
-                Assert-VLiteS8CommandScope $plan $composition -Campaign
+                # collections and marker reads, and the suffix's live collections), under the campaign's scope. Its live
+                # collections read the foundation's C4 scans, which that scope admits only with the producer policy
+                # approval, and without it Run refuses before its composition (R3): so only a plan with it lists one.
+                $withComposition = $null -ne $plan.producerPolicyApproval
+                if ($withComposition) {
+                    $composition = Get-VLiteS8RunCompositionCommands $plan
+                    Assert-VLiteS8CommandScope $plan $composition -Campaign
+                }
                 $scenarios = Get-VLiteS8ScenarioTable $plan
                 $result.plan = $plan
                 $result.commands = $commands
                 $result.scenarios = $scenarios
                 $result.rehearsal = $rehearsal
                 $result.campaign = $campaign
-                $result.composition = $composition
+                if ($withComposition) { $result.composition = $composition }
                 $result.status = 'S8_PLAN'
             } catch { $result.reasons = @($_.Exception.Message) }
         } else { $result.status = 'S8_INPUTS_VALID' }
