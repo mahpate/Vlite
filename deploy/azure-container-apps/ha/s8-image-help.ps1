@@ -17,6 +17,9 @@ postflight:
 - `az acr task logs` of that run is read raw (Read-VLiteS8ImageHelp): exactly one begin line, then
   exactly one end line, each the whole line; the lines between them are the help. Each is printable
   ASCII, at least one is nonempty, and they are joined with LF and end with one LF, at most 64 KiB.
+  Batch 72c: a help run that did not succeed refuses before its log is read, and the log is read again,
+  bounded, until it holds the run's completion line (Read-VLiteS8CompleteTaskLog, s8-image.ps1); only
+  that complete log is parsed.
 The task file lives in a private directory outside the checkout, removed whatever happens. No local
 Docker is used, and nothing is built or pushed. The frozen help line itself is ValidateInputs' check.
 #>
@@ -84,17 +87,10 @@ function Invoke-VLiteS8ImageHelp {
             [Array]::IndexOf([string[]]@($OtherRunIds), [string]$run.runId) -ge 0) {
             throw 's8_image_help_refused: help run ID malformed or equals another phase-1 run'
         }
-        # BuildStep trims stdout; the log is read raw, so a whitespace-wrapped marker still refuses.
-        $captured = @{}
-        $logRunner = {
-            param($File, $Arguments, $WorkingDirectory, $Unset)
-            $output = & $Runner $File $Arguments $WorkingDirectory $Unset
-            $captured.log = $output.Stdout
-            return $output
-        }.GetNewClosure()
-        $null = Invoke-VLiteS8BuildStep $logRunner 'az' (Get-VLiteS8ImageHashLogArguments $Plan $run.runId) `
-            $Repository @() 'az acr task logs'
-        $text = Read-VLiteS8ImageHelp ([string]$run.status) ([string]$captured.log)
+        # Batch 72c: a run that did not succeed refuses before its log is read; only its complete log is parsed.
+        if (-not [string]::Equals([string]$run.status, 'Succeeded', [StringComparison]::Ordinal)) { throw 's8_image_help_refused: help run status' }
+        $log = Read-VLiteS8CompleteTaskLog $Runner $Plan $run.runId $Repository
+        $text = Read-VLiteS8ImageHelp ([string]$run.status) $log
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
         $result = [ordered]@{ help_run_id = $run.runId; sha256 = (Get-VLiteS8Sha256 $bytes); bytes = $bytes }
     } catch {
