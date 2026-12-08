@@ -179,7 +179,9 @@ lowercase hexadecimal characters, drawn once per generation and kept in
 projects it alone as `/run/vlite-token/backend.token`, outside `/run/vlite`
 (whose `/ready` witness refuses unplanned files), and the backend reads it with
 `--token-file`. The server starts only with exactly one admin token source,
-and `--gateway-trust-file` refuses `--insecure-local`. Under gateway trust only
+and `--gateway-trust-file` refuses `--insecure-local`. The token satisfies only
+that argument check: a gateway-trusted backend still makes one confirmed
+control-state read before it opens its database. Under gateway trust only
 the gateway's envelope authenticates a request, so this token grants nothing.
 It is never an environment variable and never reaches the gateway. A rerun
 reuses it byte for byte, and refuses generation material that lacks it or
