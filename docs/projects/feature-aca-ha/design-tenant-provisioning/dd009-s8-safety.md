@@ -403,23 +403,33 @@ live-safety fixes" below records it.
   (kind `IfNoneMatch`) or `If-Match: "vlite-s8-probe-mismatch"` (kind `IfMatch`), then the same
   reads after it. The two readbacks compare in canonical JSON without their provider's stamps
   (`systemData` and `etag`, and since batch 73 the few each provider writes on any accepted PUT:
-  "Live shape probe fixes", M6), and by `systemData.createdAt`; an app's also by
-  `latestRevisionName` and its revision count, a job's by its execution count, since a job has no
-  revisions (its record says so).
+  "Live shape probe fixes", M6; M10 extends M6's job rule for a container's `ephemeralStorage`,
+  `""`, null and no key being one value, to an app's containers), and by `systemData.createdAt`;
+  an app's also by `latestRevisionName` and its revision count, a job's by its execution count,
+  since a job has no revisions (its record says so).
 - Outcomes: `honoured` (412), `ignored` (2xx, nothing changed beyond the stamps; `not honoured`
   until batch 73) and `inconclusive` (any other answer, no answer, or not sent); for a role
   assignment, `answer`: the provider's real HTTP answer, as it is. A change beyond the stamps, or
   a readback after that can't be read, is `not honoured with effect`, a role assignment's included.
-- The record (`vlite.s8-safety-probe/3`) holds the kind and header, the creation's operation and
+- The record (`vlite.s8-safety-probe/4`) holds the kind and header, the creation's operation and
   body hash, why it was not sent, the answer's status, error code and hash, a 2xx's operation
   (kind, outcome and error), whether the outcome is unknown and the PUT's exception message, the
-  hashes of both readbacks, the counts, the changes and the outcome. It is written before
-  anything else happens. Then the first of these that applies stops the probes, and no PUT
-  follows: an effect (the pinned effect stop, and the run stops); the PUT's own exception,
-  whatever it says, passed on as it was; and an unknown outcome, meaning no status, a 5xx, or a
-  2xx whose operation is not known to have succeeded (the pinned unknown stop). An `ignored`
-  probe stops nothing: the probing goes on (batch 73, M6). Each pinned stop's message starts
-  `s8_probe_stop:`.
+  hashes of both readbacks, the counts, the changes, the changed paths and the outcome. The record
+  is written before anything else happens. Then the first of these that applies stops the probes,
+  and no PUT follows: an effect (the pinned effect stop, and the run stops); the PUT's own
+  exception, whatever it says, passed on as it was; and an unknown outcome, meaning no status, a
+  5xx, or a 2xx whose operation is not known to have succeeded (the pinned unknown stop). An
+  `ignored` probe stops nothing: the probing goes on (batch 73, M6). Each pinned stop's message
+  starts `s8_probe_stop:`.
+- The changed paths (`changedPaths`, M10) say where the two readbacks' comparables differ, and
+  never a value. Each is a JSONPath from `$` (`.name`, or `["name"]` for a name that is no
+  identifier, and `[i]` for an index) with its kind, `added`, `removed` or `changed`; they are
+  sorted by ordinal path, each once. Arrays compare by index, so a length change lists the extra
+  indices. The list is `[]` when the comparables are equal, and null, as is
+  `changedPathsTruncated`, when no readback after was read (one that can't be read, or a probe not
+  sent). At most 1024 are listed; past that, `changedPathsTruncated` is true. The bound is above
+  the w0 app's 341 `outboundIpAddresses`, whose index paths sort before `runningStatus` and
+  `template`.
 - Rows (`ConvertTo-VLiteS8SafetyTableRows`): the ledgers give the first column (the create PUT
   with `If-None-Match: *` was confirmed, or answered with an operation header), `systemData`
   (each resolved readback's ownership proof), `createdAt == lastModifiedAt` (a create proved by
@@ -800,7 +810,9 @@ unprobed:
   `job-probe-inm.json`, `job-probe-im.json` and `job-predelete.json` read
   `{"cpu":0.25,"memory":"0.5Gi"}`. No sample holds null. Nothing else widened: an app's
   container (live, an app reads back a derived, non-empty value, `1Gi` or `4Gi`), a job's init
-  containers and a grant's `createdOn` stay exact.
+  containers and a grant's `createdOn` stay exact. M10 (coordinator ruling, 2026-12-08) later
+  extended the job rule to an app's containers, by the same code path, since app readbacks show
+  `"ephemeralStorage":""` too; init containers and non-empty values stay exact.
 - The grant stays last. `probes = 'done'` keeps its meaning: every target probed, none with an
   effect. The safety table then records each type's live outcome.
 

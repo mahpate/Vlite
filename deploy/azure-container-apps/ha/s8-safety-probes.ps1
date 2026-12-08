@@ -13,6 +13,7 @@ any PUT exception is recorded with an unknown outcome and propagated; and a role
 The live shape probe (M6, coordinator ruling 2026-12-08) replaced the residual "any 2xx ends the probing": no provider
 honoured either header, so a 2xx whose readback differs from the one before only in its provider's stamps is recorded
 ignored and the probing goes on; a change beyond them still stops the run, and an unknown outcome still stops the probing.
+Each record names where its two readbacks differ, paths only (changedPaths, M10), so a stop names its cause.
 
 Seams only: ArmGet(path) -> @{ status; bytes }, ArmList(path) -> items, ArmCreation(id) -> the creation's markers
 @{ operationId; planSha256; bodySha256 } or nothing, ArmProbePut(id, operationId, headerName, headerValue) ->
@@ -38,12 +39,19 @@ $script:VLiteS8SafetyTableColumns = @('accepts the conditional headers without a
 # What ARM stamps on any accepted write, at the top of any readback; each provider's own stamps besides are in
 # Get-VLiteS8SafetyProbeComparable. A change to anything else is an effect.
 $script:VLiteS8SafetyProbeStamps = @('systemData', 'etag')
+# The types whose containers' ephemeralStorage "", null and no key are one value (Get-VLiteS8SafetyProbeComparable): jobs
+# (the coordinator's amendment of M6) and apps (M10).
+$script:VLiteS8SafetyProbeStorageTypes = @('Microsoft.App/containerApps', 'Microsoft.App/jobs')
 # Each kind's one header: If-None-Match * on an existing resource, If-Match with an ETag no resource has.
 $script:VLiteS8SafetyProbeHeaders = [ordered]@{ IfNoneMatch = @('If-None-Match', '*'); IfMatch = @('If-Match', '"vlite-s8-probe-mismatch"') }
 # Each outcome and its label in the table. ignored (M6): a 2xx whose readback changed only in its provider's stamps.
 $script:VLiteS8SafetyProbeLabels = [ordered]@{ 'honoured' = 'yes'; 'ignored' = 'no, ignored'; 'not honoured with effect' = 'no, with effect'
     'inconclusive' = 'inconclusive'; 'answer' = 'answer' }
-$script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/3'
+$script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/4'
+# changedPaths (M10, coordinator ruling 2026-12-08): at most this many entries, the rest cut and the record says so. The
+# live w0 app reads back 341 outboundIpAddresses (go-2 run 3), each index its own path, and status members such as
+# runningStatus and template paths sort after them: a bound below a whole readback's paths would cut exactly those.
+$script:VLiteS8SafetyProbePathLimit = 1024
 $script:VLiteS8SafetyProbeJobNote = 'Microsoft.App/jobs has no revisions: its execution count is recorded instead'
 $script:VLiteS8SafetyProbeStop = 's8_probe_stop: a safety probe changed a run-owned resource beyond its provider''s stamps; the run stops, with its record written'
 $script:VLiteS8SafetyProbeUnknown = 's8_probe_stop: a safety probe''s PUT has an unknown outcome (no answer, a 5xx, or a 2xx whose operation is not known to have succeeded); probing stops, with its record written'
@@ -391,9 +399,10 @@ function Get-VLiteS8SafetyProbeComparable([string]$Type, $Document) {
     # A readback less its provider's stamps, canonical: what two readbacks compare. Every type's top-level systemData and
     # etag; and only these besides (the live shape probe, M6, coordinator ruling 2026-12-08), each member spelled exactly
     # so: a blob container's properties.lastModifiedTime and a role assignment's properties.updatedOn, whatever their
-    # value; and a job container's properties.template.containers[].resources.ephemeralStorage, removed when it is "" or
-    # null, since "", null and no key are one value, the provider's default (the coordinator's amendment of M6: live, a
-    # re-PUT removed the "" a create read back), and compared as it is otherwise. A deep copy is changed, never the readback.
+    # value; and a job's or an app's container's properties.template.containers[].resources.ephemeralStorage, removed
+    # when it is "" or null, since "", null and no key are one value, the provider's default (the coordinator's amendment
+    # of M6 for jobs: live, a re-PUT removed the "" a create read back; M10 for apps, whose readbacks show "" too), and
+    # compared as it is otherwise. A deep copy is changed, never the readback.
     $copy = [Collections.Hashtable]::new([StringComparer]::Ordinal)
     foreach ($key in @($Document.PSBase.Keys)) { if ([Array]::IndexOf($script:VLiteS8SafetyProbeStamps, [string]$key) -lt 0) { $copy[[string]$key] = $Document[$key] } }
     $copy = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $copy)
@@ -407,7 +416,7 @@ function Get-VLiteS8SafetyProbeComparable([string]$Type, $Document) {
             $key = Get-VLiteS8SafetyProbeKey $properties $stamp
             if ($null -ne $key) { $properties.Remove($key) }
         }
-        if ([string]::Equals($Type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) {
+        if ([Array]::IndexOf($script:VLiteS8SafetyProbeStorageTypes, $Type) -ge 0) {
             $containers = @()
             $key = Get-VLiteS8SafetyProbeKey $properties 'template'
             if ($null -ne $key -and $properties[$key] -is [Collections.IDictionary]) {
@@ -428,6 +437,63 @@ function Get-VLiteS8SafetyProbeComparable([string]$Type, $Document) {
     return (ConvertTo-VLiteS8Canonical $copy)
 }
 
+function Get-VLiteS8SafetyProbePathStep([string]$Name) {
+    # A member's step in a changed path: .name for an ASCII identifier, otherwise ["name"], the name as a JSON string.
+    if ($Name -cmatch '\A[A-Za-z_][A-Za-z0-9_]*\z') { return '.' + $Name }
+    return '[' + (ConvertTo-VLiteS8JsonString $Name) + ']'
+}
+
+function Add-VLiteS8SafetyProbeDifferences($Before, $After, [string]$Path, $Paths) {
+    # Where two parsed comparables differ, each place once and never its value: a member or an index only one side has
+    # is removed or added; one both have is compared within when both are objects (members by their exact spelling) or
+    # both arrays (index by index), and is otherwise changed when its canonical form differs.
+    if ($Before -is [Collections.IDictionary] -and $After -is [Collections.IDictionary]) {
+        $beforeKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($key in @($Before.PSBase.Keys)) { $null = $beforeKeys.Add([string]$key) }
+        $afterKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($key in @($After.PSBase.Keys)) { $null = $afterKeys.Add([string]$key) }
+        foreach ($key in $beforeKeys) {
+            $step = $Path + (Get-VLiteS8SafetyProbePathStep $key)
+            if ($afterKeys.Contains($key)) { Add-VLiteS8SafetyProbeDifferences $Before[$key] $After[$key] $step $Paths }
+            else { $Paths.Add([ordered]@{ path = $step; kind = 'removed' }) }
+        }
+        foreach ($key in $afterKeys) {
+            if (-not $beforeKeys.Contains($key)) { $Paths.Add([ordered]@{ path = $Path + (Get-VLiteS8SafetyProbePathStep $key); kind = 'added' }) }
+        }
+        return
+    }
+    if ($Before -is [array] -and $After -is [array]) {
+        $shared = [Math]::Min($Before.Count, $After.Count)
+        for ($i = 0; $i -lt [int]$shared; $i++) {
+            Add-VLiteS8SafetyProbeDifferences $Before[$i] $After[$i] ($Path + '[' + $i.ToString([Globalization.CultureInfo]::InvariantCulture) + ']') $Paths
+        }
+        for ($i = [int]$shared; $i -lt $Before.Count; $i++) { $Paths.Add([ordered]@{ path = $Path + '[' + $i.ToString([Globalization.CultureInfo]::InvariantCulture) + ']'; kind = 'removed' }) }
+        for ($i = [int]$shared; $i -lt $After.Count; $i++) { $Paths.Add([ordered]@{ path = $Path + '[' + $i.ToString([Globalization.CultureInfo]::InvariantCulture) + ']'; kind = 'added' }) }
+        return
+    }
+    if (-not [string]::Equals((ConvertTo-VLiteS8Canonical $Before), (ConvertTo-VLiteS8Canonical $After), [StringComparison]::Ordinal)) {
+        $Paths.Add([ordered]@{ path = $Path; kind = 'changed' })
+    }
+}
+
+function Get-VLiteS8SafetyProbeChangedPaths([string]$Before, [string]$After) {
+    # changedPaths (M10, coordinator ruling 2026-12-08): where two comparables (Get-VLiteS8SafetyProbeComparable) differ,
+    # as JSONPath from the document's root $, each with its kind (added, removed or changed) and never a value: [] when
+    # they are equal; sorted by ordinal path; at most the bound, the rest cut, and truncated then says so.
+    $found = [Collections.Generic.List[object]]::new()
+    Add-VLiteS8SafetyProbeDifferences (ConvertFrom-VLiteS8Json $Before) (ConvertFrom-VLiteS8Json $After) '$' $found
+    # By path, so each is listed once. (PowerShell's [Array]::Sort(keys, items, comparer) leaves the items unsorted: the
+    # paths alone are sorted, and their entries read back in that order.)
+    $byPath = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $found) { $byPath[[string]$entry['path']] = $entry }
+    $keys = [string[]]@($byPath.Keys)
+    [Array]::Sort($keys, [StringComparer]::Ordinal)
+    $entries = [object[]]@(foreach ($key in $keys) { $byPath[$key] })
+    $truncated = $entries.Count -gt $script:VLiteS8SafetyProbePathLimit
+    if ($truncated) { $entries = $entries[0..($script:VLiteS8SafetyProbePathLimit - 1)] }
+    return @{ paths = [object[]]$entries; truncated = $truncated }
+}
+
 function Test-VLiteS8SafetyProbeSame($Value, $Expected) {
     return ($Value -is [string] -and $Expected -is [string] -and [string]::Equals($Value, $Expected, [StringComparison]::Ordinal))
 }
@@ -439,7 +505,8 @@ function Invoke-VLiteS8SafetyProbe($Target, [string]$Kind, $Seams, $Eligibility)
     # with no PUT, and the run goes on; one naming another operation, plan or body refuses. Then the readback before,
     # which must still be the target's own as cleanup would judge it, or nothing is sent; one PUT of the creation's own
     # bytes, which only the transport holds, with the kind's one header; the readback after; then the record, written
-    # before anything else happens. A change beyond its provider's stamps (Get-VLiteS8SafetyProbeComparable), or a
+    # before anything else happens, naming where the two readbacks' comparables differ (changedPaths, M10: null when no
+    # readback after was read). A change beyond its provider's stamps (Get-VLiteS8SafetyProbeComparable), or a
     # readback after that can't be read, is "not honoured with effect": the record, then the pinned stop. Otherwise 412 is
     # honoured, 2xx ignored, anything else inconclusive, and a role assignment's real answer is recorded as it is (answer).
     # A PUT with no answer (any exception, or no status) is inconclusive with an unknown outcome: the record, then that
@@ -460,7 +527,8 @@ function Invoke-VLiteS8SafetyProbe($Target, [string]$Kind, $Seams, $Eligibility)
         skipped = $null; status = $null; errorCode = $null; answerSha256 = $null; operationKind = $null; operationOutcome = $null
         operationError = $null; unknownOutcome = $false; error = $null; beforeSha256 = $null; afterStatus = $null; afterSha256 = $null
         latestRevisionNameBefore = $null; latestRevisionNameAfter = $null; revisionCountBefore = $null; revisionCountAfter = $null
-        executionCountBefore = $null; executionCountAfter = $null; countNote = $null; changes = [string[]]@(); outcome = 'inconclusive' }
+        executionCountBefore = $null; executionCountAfter = $null; countNote = $null; changes = [string[]]@(); changedPaths = $null
+        changedPathsTruncated = $null; outcome = 'inconclusive' }
     $creation = & $Seams.ArmCreation $Target.id
     if ($null -eq $creation) {
         $record['skipped'] = $script:VLiteS8SafetyProbeNoCreation
@@ -510,7 +578,12 @@ function Invoke-VLiteS8SafetyProbe($Target, [string]$Kind, $Seams, $Eligibility)
         if (-not $after.readable) {
             $changes.Add('readback')
         } else {
-            if (-not [string]::Equals((Get-VLiteS8SafetyProbeComparable $Target.type $after.document), (Get-VLiteS8SafetyProbeComparable $Target.type $before.document), [StringComparison]::Ordinal)) { $changes.Add('document') }
+            $comparables = @((Get-VLiteS8SafetyProbeComparable $Target.type $before.document), (Get-VLiteS8SafetyProbeComparable $Target.type $after.document))
+            if (-not [string]::Equals($comparables[1], $comparables[0], [StringComparison]::Ordinal)) { $changes.Add('document') }
+            # M10: where the comparables differ, paths only, so a stop names its cause; nothing read after, nothing named.
+            $paths = Get-VLiteS8SafetyProbeChangedPaths $comparables[0] $comparables[1]
+            $record['changedPaths'] = $paths.paths
+            $record['changedPathsTruncated'] = $paths.truncated
             if ($null -ne $before.createdAt -and -not [string]::Equals($after.createdAt, $before.createdAt, [StringComparison]::Ordinal)) { $changes.Add('createdAt') }
             if ([string]::Equals($Target.type, 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) {
                 if (-not [string]::Equals($after.latestRevisionName, $before.latestRevisionName, [StringComparison]::Ordinal)) { $changes.Add('latestRevisionName') }

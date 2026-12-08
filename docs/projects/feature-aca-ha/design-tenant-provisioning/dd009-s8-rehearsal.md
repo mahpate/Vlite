@@ -321,7 +321,8 @@ retains.
    driver executions: foundation ruling (i), which takes the rehearsal to the checkpoint, and the record of the
    capacity probe's filesystem.
    - Each ARM type is probed on one run-owned target (`Get-VLiteS8SafetyProbeTargets`), with the kinds `IfNoneMatch`
-     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/3`).
+     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/4`), which names
+     where its two readbacks differ, paths only (`changedPaths`, M10; `dd009-s8-safety.md`).
    - They run only under an eligibility issued at this stop after a clean C4 (`New-VLiteS8ProbeEligibility`), and
      each target passes the run's step gate first (`TargetGate`; `dd009-s8-safety.md`, "R2b live-safety fixes").
    - A probe whose PUT changed its target beyond its provider's stamps (`not honoured with effect`) writes its record

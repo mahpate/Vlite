@@ -525,19 +525,30 @@ function Assert-NothingSent($Probe, [string]$Label) {
 $script:RecordKeys = [string[]]@('schema', 'type', 'id', 'kind', 'headerName', 'headerValue', 'operationId', 'creationBodySha256', 'skipped', 'status',
     'errorCode', 'answerSha256', 'operationKind', 'operationOutcome', 'operationError', 'unknownOutcome', 'error', 'beforeSha256', 'afterStatus',
     'afterSha256', 'latestRevisionNameBefore', 'latestRevisionNameAfter', 'revisionCountBefore', 'revisionCountAfter', 'executionCountBefore',
-    'executionCountAfter', 'countNote', 'changes', 'outcome')
+    'executionCountAfter', 'countNote', 'changes', 'changedPaths', 'changedPathsTruncated', 'outcome')
 function Assert-RecordShape($Record, $Target, [string]$Kind, [string]$Label) {
-    # Every record: exactly its fields, schema 3 (the ignored outcome, M6), naming its probe, its target's creation
-    # operation and body hash.
+    # Every record: exactly its fields, schema 4 (changedPaths, M10; the ignored outcome came with 3, M6), naming its
+    # probe, its target's creation operation and body hash.
     $keys = [string[]]$script:RecordKeys.Clone()
     [Array]::Sort($keys, [StringComparer]::Ordinal)
     Assert ((Get-VLiteS8SortedKeys $Record) -ceq ($keys -join ',')) ($Label + ': the record''s fields are ' + (Get-VLiteS8SortedKeys $Record))
-    Assert ($Record['schema'] -ceq 'vlite.s8-safety-probe/3' -and $Record['type'] -ceq $Target.type -and $Record['id'] -ceq $Target.id -and
+    Assert ($Record['schema'] -ceq 'vlite.s8-safety-probe/4' -and $Record['type'] -ceq $Target.type -and $Record['id'] -ceq $Target.id -and
         $Record['kind'] -ceq $Kind -and ($Record['headerName'] + ': ' + $Record['headerValue']) -ceq $script:Headers[$Kind]) ($Label + ': the record names another probe')
     Assert ($Record['operationId'] -ceq $Target.operationId -and $Record['creationBodySha256'] -ceq $Target.bodySha256) ($Label + ': the record names another creation')
 }
+function ConvertTo-PathEntries([string[]]$Paths) {
+    # Each 'kind path' as a record holds it, in the order given: {kind, path} and nothing else.
+    return ,@(foreach ($text in $Paths) { $space = $text.IndexOf(' '); [ordered]@{ kind = $text.Substring(0, $space); path = $text.Substring($space + 1) } })
+}
+function Assert-Paths($Record, [string[]]$Paths, [bool]$Truncated, [string]$Label) {
+    # changedPaths (M10): exactly these entries in this order, and whether the list was cut at its bound.
+    $actual = ConvertTo-VLiteS8Canonical $Record['changedPaths']
+    $expected = ConvertTo-VLiteS8Canonical (ConvertTo-PathEntries $Paths)
+    Assert ($Record['changedPaths'] -is [array] -and $actual -ceq $expected) ($Label + ": changedPaths are $actual, not $expected")
+    Assert ($Record['changedPathsTruncated'] -is [bool] -and $Record['changedPathsTruncated'] -eq $Truncated) ($Label + ": changedPathsTruncated is '$($Record['changedPathsTruncated'])'")
+}
 function Assert-Record($Record, $Probe, [string]$Kind, [string]$Outcome, $Status, $ErrorCode, [string]$Changes, [string]$Label,
-    [switch]$Unknown, [string]$Failure = '', $Operation = @($null, $null, $null)) {
+    [switch]$Unknown, [string]$Failure = '', $Operation = @($null, $null, $null), [string[]]$Paths = $null, [switch]$Truncated) {
     $target = $Probe.Target
     $fake = $Probe.Fake
     Assert-RecordShape $Record $target $Kind $Label
@@ -546,6 +557,18 @@ function Assert-Record($Record, $Probe, [string]$Kind, [string]$Outcome, $Status
     Assert ((ConvertTo-VLiteS8Canonical $Record['status']) -ceq (ConvertTo-VLiteS8Canonical $Status) -and
         (ConvertTo-VLiteS8Canonical $Record['errorCode']) -ceq (ConvertTo-VLiteS8Canonical $ErrorCode)) ($Label + ": the answer recorded is '$($Record['status']) $($Record['errorCode'])'")
     Assert ((@($Record['changes']) -join ',') -ceq $Changes) ($Label + ": the changes recorded are '$(@($Record['changes']) -join ',')', not '$Changes'")
+    # changedPaths (M10): null when no readback after was read to compare; [] when the comparables are equal; a case whose
+    # document changed names its paths (-Paths).
+    $changeList = @($Changes -split ',')
+    if ($changeList -ccontains 'readback') {
+        Assert ($null -eq $Record['changedPaths'] -and $null -eq $Record['changedPathsTruncated']) ($Label + ": changedPaths with no readback after: $(ConvertTo-VLiteS8Canonical $Record['changedPaths']) $($Record['changedPathsTruncated'])")
+    } else {
+        if ($null -eq $Paths) {
+            Assert ($changeList -cnotcontains 'document') ($Label + ': the case must name the paths its document change takes')
+            $Paths = @()
+        }
+        Assert-Paths $Record $Paths $Truncated.IsPresent $Label
+    }
     Assert ($Record['unknownOutcome'] -is [bool] -and $Record['unknownOutcome'] -eq $Unknown.IsPresent) ($Label + ": unknownOutcome is '$($Record['unknownOutcome'])'")
     $expectedError = $null
     if ($Failure.Length -gt 0) { $expectedError = $Failure }
@@ -844,7 +867,7 @@ Case 'probe: no answer is inconclusive with an unknown outcome, a role assignmen
         $probe = New-Probe $type { param($Fake) $Fake.HonourIfNoneMatch = $false; $Fake.HonourIfMatch = $false; $Fake.PutThrows = 'after'
             $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['vliteProbe'] = 'changed' } }
         $record = Invoke-Stopped $probe 'IfMatch' $label
-        Assert-Record $record $probe 'IfMatch' 'not honoured with effect' $null $null 'document' $label -Unknown -Failure 'fixture: the PUT took effect, then had no answer'
+        Assert-Record $record $probe 'IfMatch' 'not honoured with effect' $null $null 'document' $label -Unknown -Failure 'fixture: the PUT took effect, then had no answer' -Paths @('added $.properties.vliteProbe')
     }
     # An answer that is not one is no answer: no exception to pass on, so the pinned unknown stop.
     foreach ($answer in @(@{ value = $null }, @{ value = 'HTTP 412' }, @{ value = @{ status = '412'; errorCode = 'PreconditionFailed' } },
@@ -885,28 +908,29 @@ Case 'probe: any PUT exception, whatever it says, is recorded with an unknown ou
 }
 
 Case 'probe: a change beyond its provider''s stamps is not honoured with effect: the record, then the stop' {
+    # Each effect, and the one path changedPaths names for it (M10).
     $effects = @(
-        @('Microsoft.ContainerRegistry/registries', { param($Item, $Fake) $Item.doc['properties']['adminUserEnabled'] = $true }),
-        @($script:Identity, { param($Item, $Fake) $Item.doc['tags']['vliteProbe'] = 'changed' }),
-        @('Microsoft.Storage/storageAccounts', { param($Item, $Fake) $Item.doc['properties']['accessTier'] = 'Cool' }),
-        @($script:BlobContainer, { param($Item, $Fake) $Item.doc['properties']['publicAccess'] = 'Blob' }),
-        @($script:Role, { param($Item, $Fake) $Item.doc['properties']['condition'] = 'fixture: a condition' }),
-        @($script:App, { param($Item, $Fake) $Item.doc['properties']['template']['scale']['maxReplicas'] = 2 }),
-        @($script:Job, { param($Item, $Fake) $Item.doc['properties']['configuration']['replicaTimeout'] = 600 }))
+        @('Microsoft.ContainerRegistry/registries', { param($Item, $Fake) $Item.doc['properties']['adminUserEnabled'] = $true }, 'changed $.properties.adminUserEnabled'),
+        @($script:Identity, { param($Item, $Fake) $Item.doc['tags']['vliteProbe'] = 'changed' }, 'added $.tags.vliteProbe'),
+        @('Microsoft.Storage/storageAccounts', { param($Item, $Fake) $Item.doc['properties']['accessTier'] = 'Cool' }, 'changed $.properties.accessTier'),
+        @($script:BlobContainer, { param($Item, $Fake) $Item.doc['properties']['publicAccess'] = 'Blob' }, 'changed $.properties.publicAccess'),
+        @($script:Role, { param($Item, $Fake) $Item.doc['properties']['condition'] = 'fixture: a condition' }, 'changed $.properties.condition'),
+        @($script:App, { param($Item, $Fake) $Item.doc['properties']['template']['scale']['maxReplicas'] = 2 }, 'changed $.properties.template.scale.maxReplicas'),
+        @($script:Job, { param($Item, $Fake) $Item.doc['properties']['configuration']['replicaTimeout'] = 600 }, 'changed $.properties.configuration.replicaTimeout'))
     foreach ($effect in $effects) {
         foreach ($kind in @('IfNoneMatch', 'IfMatch')) {
             $label = "$($effect[0]) $kind"
             $probe = New-Probe $effect[0] { param($Fake) $Fake.HonourIfNoneMatch = $false; $Fake.HonourIfMatch = $false; $Fake.Effect = $effect[1] }
             $record = Invoke-Stopped $probe $kind $label
             Assert-Calls $probe $kind $label
-            Assert-Record $record $probe $kind 'not honoured with effect' 200 $null 'document' $label
+            Assert-Record $record $probe $kind 'not honoured with effect' 200 $null 'document' $label -Paths @($effect[2])
         }
     }
     # A change outranks the answer: a 412 with a change is a change, for a role assignment too.
     foreach ($type in @($script:Identity, $script:Role)) {
         $probe = New-Probe $type { param($Fake) $Fake.EffectAlways = $true; $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['vliteProbe'] = 'changed' } }
         $record = Invoke-Stopped $probe 'IfMatch' "$type, honoured with a change"
-        Assert-Record $record $probe 'IfMatch' 'not honoured with effect' 412 'PreconditionFailed' 'document' "$type, honoured with a change"
+        Assert-Record $record $probe 'IfMatch' 'not honoured with effect' 412 'PreconditionFailed' 'document' "$type, honoured with a change" -Paths @('added $.properties.vliteProbe')
     }
 }
 
@@ -923,35 +947,52 @@ Case 'probe: as the live providers answered, each type''s own stamps alone are n
             Assert-Record $record $probe $kind (Get-Outcome $type 'ignored') $status $null '' $label -Operation $operation
         }
     }
-    # A job container's ephemeralStorage "", null and no key are one value, the provider's default (the coordinator's
-    # amendment of M6): any move among them is no effect.
+    # A job's or an app's container's ephemeralStorage "", null and no key are one value, the provider's default (the
+    # coordinator's amendment of M6 for jobs; M10 for apps, whose readbacks show "" too): any move among them is no
+    # effect, and changedPaths is [].
     $none = '<none>'
-    foreach ($move in @(@('', $null), @($null, ''), @('', $none), @($none, ''), @($null, $none), @($none, $null))) {
-        $probe = New-Probe $script:Job { param($Fake)
-            & $script:Ignore $Fake
-            $resources = $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources']
-            if ($move[0] -ceq $none) { $resources.Remove('ephemeralStorage') } else { $resources['ephemeralStorage'] = $move[0] }
-            $Fake.StorageAfter = $move[1]
-            $Fake.Effect = { param($Item, $Fake)
-                $resources = $Item.doc['properties']['template']['containers'][0]['resources']
-                if ($Fake.StorageAfter -ceq '<none>') { $resources.Remove('ephemeralStorage') } else { $resources['ephemeralStorage'] = $Fake.StorageAfter } } }
-        $shown = @(foreach ($value in $move) { if ($value -ceq $none) { 'none' } else { ConvertTo-VLiteS8Canonical $value } })
-        $label = "a job container's ephemeralStorage from $($shown[0]) to $($shown[1])"
-        $record = Invoke-Ignored $probe 'IfNoneMatch' $label
-        Assert-Record $record $probe 'IfNoneMatch' 'ignored' 200 $null '' $label
-        $after = (ConvertFrom-VLiteS8Json (Get-Text $probe.Fake.Served[1]))['properties']['template']['containers'][0]['resources']
-        $carried = if ($move[1] -ceq $none) { -not $after.Contains('ephemeralStorage') } else {
-            $after.Contains('ephemeralStorage') -and (ConvertTo-VLiteS8Canonical $after['ephemeralStorage']) -ceq (ConvertTo-VLiteS8Canonical $move[1]) }
-        Assert $carried ($label + ': the readback after does not carry the new value')
+    foreach ($type in @($script:Job, $script:App)) {
+        $id = $script:TargetIds[[array]::IndexOf($script:Types, $type)]
+        $noun = @{ $script:Job = 'job'; $script:App = 'app' }[$type]
+        foreach ($move in @(@('', $null), @($null, ''), @('', $none), @($none, ''), @($null, $none), @($none, $null))) {
+            $probe = New-Probe $type { param($Fake)
+                & $script:Ignore $Fake
+                $resources = $Fake.Items[$id].doc['properties']['template']['containers'][0]['resources']
+                if ($move[0] -ceq $none) { $resources.Remove('ephemeralStorage') } else { $resources['ephemeralStorage'] = $move[0] }
+                $Fake.StorageAfter = $move[1]
+                $Fake.Effect = { param($Item, $Fake)
+                    $resources = $Item.doc['properties']['template']['containers'][0]['resources']
+                    if ($Fake.StorageAfter -ceq '<none>') { $resources.Remove('ephemeralStorage') } else { $resources['ephemeralStorage'] = $Fake.StorageAfter } } }
+            $shown = @(foreach ($value in $move) { if ($value -ceq $none) { 'none' } else { ConvertTo-VLiteS8Canonical $value } })
+            $label = "a$(if ($noun -ceq 'app') { 'n' }) $noun container's ephemeralStorage from $($shown[0]) to $($shown[1])"
+            $record = Invoke-Ignored $probe 'IfNoneMatch' $label
+            Assert-Record $record $probe 'IfNoneMatch' 'ignored' 200 $null '' $label
+            $after = (ConvertFrom-VLiteS8Json (Get-Text $probe.Fake.Served[1]))['properties']['template']['containers'][0]['resources']
+            $carried = if ($move[1] -ceq $none) { -not $after.Contains('ephemeralStorage') } else {
+                $after.Contains('ephemeralStorage') -and (ConvertTo-VLiteS8Canonical $after['ephemeralStorage']) -ceq (ConvertTo-VLiteS8Canonical $move[1]) }
+            Assert $carried ($label + ': the readback after does not carry the new value')
+        }
     }
 }
 
+function Set-Storage($Doc, [string]$List, $Value) {
+    # properties.template.<List>[0].resources.ephemeralStorage set to Value, or removed for '<none>'; a container (an
+    # init container's shape) is made where the document has none there.
+    $properties = $Doc['properties']
+    if (-not $properties.Contains('template')) { $properties['template'] = [ordered]@{} }
+    $template = $properties['template']
+    if (-not $template.Contains($List) -or $null -eq $template[$List]) { $template[$List] = @(New-Container 'init') }
+    $resources = @($template[$List])[0]['resources']
+    if ($Value -ceq '<none>') { $resources.Remove('ephemeralStorage') } else { $resources['ephemeralStorage'] = $Value }
+}
+
 Case 'probe: only each type''s own stamps: any other change, or one of them on another type, is an effect and stops the run (shape probe M6)' {
+    # Each case, and the one path changedPaths names for it (M10).
     $cases = @(
         @('an identity''s properties.lastModifiedTime', $script:Identity, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:31:00.0000000Z' }),
+            { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:31:00.0000000Z' }, 'added $.properties.lastModifiedTime'),
         @('an app''s properties.updatedOn', $script:App, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z' }),
+            { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z' }, 'added $.properties.updatedOn'),
         @('a blob container''s lastModifiedTime spelled LastModifiedTime', $script:BlobContainer, { param($Fake)
                 # An [ordered] map matches keys without case, so the member is renamed into a new one.
                 $item = $Fake.Items[$script:Ids.containers['s8-data']]
@@ -960,38 +1001,106 @@ Case 'probe: only each type''s own stamps: any other change, or one of them on a
                     if ($key -ceq 'lastModifiedTime') { $properties['LastModifiedTime'] = $item.doc['properties'][$key] } else { $properties[$key] = $item.doc['properties'][$key] }
                 }
                 $item.doc['properties'] = $properties },
-            { param($Item, $Fake) $Item.doc['properties']['LastModifiedTime'] = '2026-12-04T10:31:00.0000000Z' }),
+            { param($Item, $Fake) $Item.doc['properties']['LastModifiedTime'] = '2026-12-04T10:31:00.0000000Z' }, 'changed $.properties.LastModifiedTime'),
         @('a blob container''s lastModifiedTime with its publicAccess', $script:BlobContainer, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:31:00.0000000Z'; $Item.doc['properties']['publicAccess'] = 'Blob' }),
+            { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:31:00.0000000Z'; $Item.doc['properties']['publicAccess'] = 'Blob' },
+            'changed $.properties.publicAccess'),
         @('a grant''s updatedOn with its updatedBy', $script:Role, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z'; $Item.doc['properties']['updatedBy'] = '6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c' }),
-        @('a job container''s ephemeralStorage from "" to 1Gi', $script:Job,
-            { param($Fake) $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '1Gi' }),
-        @('a job container''s ephemeralStorage from none to 1Gi', $script:Job,
-            { param($Fake) $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources'].Remove('ephemeralStorage') },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '1Gi' }),
-        @('a job container''s ephemeralStorage from 2Gi to null', $script:Job, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }),
-        @('a job container''s ephemeralStorage from 2Gi to ""', $script:Job, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' }),
-        @('a job container''s ephemeralStorage from 2Gi to none', $script:Job, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources'].Remove('ephemeralStorage') }),
-        @('a job init container''s ephemeralStorage from "" to null', $script:Job, { param($Fake)
-                $init = New-Container 'init'; $init['resources']['ephemeralStorage'] = ''
-                $Fake.Items[$script:Ids.job].doc['properties']['template']['initContainers'] = @($init) },
-            { param($Item, $Fake) $Item.doc['properties']['template']['initContainers'][0]['resources']['ephemeralStorage'] = $null }),
-        @('an app container''s ephemeralStorage from "" to null', $script:App,
-            { param($Fake) $Fake.Items[$script:Ids.apps['w0']].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }),
+            { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z'; $Item.doc['properties']['updatedBy'] = '6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c' },
+            'changed $.properties.updatedBy'),
         # Live, a grant's 201 answer showed a new createdOn (samples\ra-probe-im.json), while its readback after kept the
         # first (ra-predelete.json). A createdOn that moves in the readback is a re-created grant: an effect.
         @('a grant''s createdOn with its updatedOn', $script:Role, { param($Fake) },
-            { param($Item, $Fake) $Item.doc['properties']['createdOn'] = '2026-12-04T10:31:00.1234567Z'; $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z' }))
+            { param($Item, $Fake) $Item.doc['properties']['createdOn'] = '2026-12-04T10:31:00.1234567Z'; $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z' },
+            'changed $.properties.createdOn'))
     foreach ($case in $cases) {
         $probe = New-Probe $case[1] { param($Fake) & $script:Ignore $Fake; $null = & $case[2] $Fake; $Fake.Effect = $case[3] }
         $record = Invoke-Stopped $probe 'IfNoneMatch' $case[0]
-        Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document' $case[0]
+        Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document' $case[0] -Paths @($case[4])
+    }
+    # A job's or an app's container's ephemeralStorage moving to or from a value that is not "", null or none, or from
+    # one such value to another ("2Gi" to "4Gi"), is an effect; so is any move of an init container's, or of the same
+    # member on another type (the coordinator's amendment of M6; M10). The comparables are what changedPaths compares, so
+    # "" to 1Gi is 1Gi added. Each move: [label, type, the container list, before, after, the path changedPaths names].
+    $none = '<none>'
+    $storage = '$.properties.template.containers[0].resources.ephemeralStorage'
+    $initStorage = '$.properties.template.initContainers[0].resources.ephemeralStorage'
+    $moves = [Collections.Generic.List[object]]::new()
+    foreach ($type in @($script:Job, $script:App)) {
+        $noun = @{ $script:Job = 'a job'; $script:App = 'an app' }[$type]
+        foreach ($move in @(@('', '1Gi', 'added'), @($none, '1Gi', 'added'), @('2Gi', $null, 'removed'), @('2Gi', '', 'removed'),
+            @('2Gi', $none, 'removed'), @('2Gi', '4Gi', 'changed'))) {
+            $shown = @(foreach ($value in $move[0], $move[1]) { if ($value -ceq $none) { 'none' } else { ConvertTo-VLiteS8Canonical $value } })
+            $moves.Add(@("$noun container's ephemeralStorage from $($shown[0]) to $($shown[1])", $type, 'containers', $move[0], $move[1], "$($move[2]) $storage"))
+        }
+        $moves.Add(@("$noun init container's ephemeralStorage from """" to null", $type, 'initContainers', '', $null, "changed $initStorage"))
+    }
+    $moves.Add(@('an identity''s properties.template.containers[0].resources.ephemeralStorage from "" to null', $script:Identity, 'containers', '', $null,
+        "changed $storage"))
+    foreach ($move in $moves) {
+        $probe = New-Probe $move[1] { param($Fake)
+            & $script:Ignore $Fake
+            $Fake.StorageMove = $move
+            Set-Storage @($Fake.Items.Values)[0].doc $move[2] $move[3]
+            $Fake.Effect = { param($Item, $Fake) Set-Storage $Item.doc $Fake.StorageMove[2] $Fake.StorageMove[4] } }
+        $record = Invoke-Stopped $probe 'IfNoneMatch' $move[0]
+        Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document' $move[0] -Paths @($move[5])
+    }
+}
+
+Case 'probe: changedPaths names each place the comparables differ, paths only: sorted, once each, with its kind (M10)' {
+    # An app changed in many places at once: members added, removed and changed at each depth; arrays compared by index,
+    # their extra indices added or removed; a member renamed only in case; names that are no identifier, quoted; and its
+    # stamps, which are no path. The values the change wrote must not reach the record.
+    $identity = $script:Ids.identities['w0']
+    $values = @('20.0.0.9', '20.0.0.3', 'Stopped', 'fixture-tag-value', '1a2b3c4d-0000-4000-8000-0000000000aa', 'fixture-ingress')
+    $probe = New-Probe $script:App { param($Fake) & $script:Ignore $Fake
+        $Fake.Effect = { param($Item, $Fake)
+            $properties = $Item.doc['properties']
+            $properties['outboundIpAddresses'] = @('20.0.0.1', '20.0.0.9', '20.0.0.3')
+            $properties['template']['containers'][0]['args'] = @('--serve-mode')
+            $properties['configuration'].Remove('maxInactiveRevisions')
+            $properties['configuration']['ingress'] = [ordered]@{ fqdn = 'fixture-ingress'; external = $false }
+            $properties['runningStatus'] = 'Stopped'
+            $properties['aaa'] = 1
+            $Item.doc['tags']['x-probe'] = 'fixture-tag-value'
+            $identities = $Item.doc['identity']['userAssignedIdentities']
+            $identities[@($identities.Keys)[0]]['clientId'] = '1a2b3c4d-0000-4000-8000-0000000000aa'
+            # workloadProfileName renamed WorkloadProfileName, its value the same: an [ordered] map matches keys without
+            # case, so it is rebuilt.
+            $renamed = [ordered]@{}
+            foreach ($key in @($properties.Keys)) {
+                if ($key -ceq 'workloadProfileName') { $renamed['WorkloadProfileName'] = $properties[$key] } else { $renamed[$key] = $properties[$key] }
+            }
+            $Item.doc['properties'] = $renamed } }
+    $label = 'an app changed in many places'
+    $record = Invoke-Stopped $probe 'IfNoneMatch' $label
+    Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document' $label -Paths @(
+        ('changed $.identity.userAssignedIdentities["' + $identity + '"].clientId'), 'added $.properties.WorkloadProfileName',
+        'added $.properties.aaa', 'changed $.properties.configuration.ingress', 'removed $.properties.configuration.maxInactiveRevisions',
+        'changed $.properties.outboundIpAddresses[1]', 'added $.properties.outboundIpAddresses[2]', 'changed $.properties.runningStatus',
+        'removed $.properties.template.containers[0].args[1]', 'removed $.properties.workloadProfileName', 'added $.tags["x-probe"]')
+    foreach ($entry in @($record['changedPaths'])) { Assert ((Get-VLiteS8SortedKeys $entry) -ceq 'kind,path') ($label + ": an entry carries $(Get-VLiteS8SortedKeys $entry)") }
+    $text = ConvertTo-VLiteS8Canonical $probe.Fake.Persisted[0]
+    foreach ($value in $values) { Assert ($text.IndexOf($value, [StringComparison]::Ordinal) -lt 0) ($label + ": the record carries the value $value") }
+    Assert ((ConvertTo-VLiteS8Canonical $probe.Fake.Persisted[0]['changedPaths']) -ceq (ConvertTo-VLiteS8Canonical $record['changedPaths'])) ($label + ': the record written names other paths')
+}
+
+Case 'probe: changedPaths stops at its bound, keeping the first paths in its order, and says it was cut (M10)' {
+    # The app's outbound addresses grow by n, each new index a path added: n = the bound lists them all; one more is cut,
+    # and the one left out is the last in ordinal order ([9]), not the last index.
+    $limit = 1024
+    foreach ($case in @(@('exactly the bound', $limit, $false), @('one past the bound', ($limit + 1), $true))) {
+        $probe = New-Probe $script:App { param($Fake) & $script:Ignore $Fake; $Fake.Grow = $case[1]
+            $Fake.Effect = { param($Item, $Fake)
+                $grown = @(for ($i = 0; $i -lt $Fake.Grow; $i++) { '20.1.' + [Math]::Floor($i / 256) + '.' + ($i % 256) })
+                $Item.doc['properties']['outboundIpAddresses'] = @(@($Item.doc['properties']['outboundIpAddresses']) + $grown) } }
+        $record = Invoke-Stopped $probe 'IfNoneMatch' $case[0]
+        $all = [string[]]@(for ($i = 2; $i -lt 2 + $case[1]; $i++) { '$.properties.outboundIpAddresses[' + $i + ']' })
+        [Array]::Sort($all, [StringComparer]::Ordinal)
+        $expected = @($all | Select-Object -First $limit | ForEach-Object { "added $_" })
+        Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document' $case[0] -Paths $expected -Truncated:([bool]$case[2])
+        if ($case[2]) { Assert (@($record['changedPaths'] | Where-Object { $_['path'] -ceq '$.properties.outboundIpAddresses[9]' }).Count -eq 0) 'the cut kept [9]' }
     }
 }
 
@@ -1029,7 +1138,7 @@ Case 'probe: an app''s latestRevisionName and revision count, recorded and compa
     $probe = New-Probe $script:App { param($Fake) $Fake.HonourIfNoneMatch = $false; $Fake.HonourIfMatch = $false
         $Fake.Effect = { param($Item, $Fake) $Item.revisions.Add($Item.doc['name'] + '--r7f8a9b'); $Item.doc['properties']['latestRevisionName'] = $Item.doc['name'] + '--r7f8a9b' } }
     $record = Invoke-Stopped $probe 'IfNoneMatch' 'a new latest revision'
-    Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document,latestRevisionName,revisionCount' 'a new latest revision'
+    Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document,latestRevisionName,revisionCount' 'a new latest revision' -Paths @('changed $.properties.latestRevisionName')
     Assert ($record['latestRevisionNameBefore'] -ceq (Get-AppName '--r4d5e6f') -and $record['latestRevisionNameAfter'] -ceq (Get-AppName '--r7f8a9b') -and
         $record['revisionCountBefore'] -eq 2 -and $record['revisionCountAfter'] -eq 3) 'the new revision is not recorded'
     foreach ($change in @(@('a revision added', { param($Item, $Fake) $Item.revisions.Add($Item.doc['name'] + '--r0c1d2e') }, 3),
@@ -1252,6 +1361,8 @@ Case 'creation: a target whose creation this process does not hold is recorded n
             Assert ($record['skipped'] -ceq $script:NoCreation -and $record['outcome'] -ceq 'inconclusive' -and $null -eq $record['status'] -and
                 $null -eq $record['beforeSha256'] -and $null -eq $record['afterSha256'] -and $record['unknownOutcome'] -eq $false -and
                 $null -eq $record['error'] -and @($record['changes']).Count -eq 0) ($label + ': ' + (ConvertTo-VLiteS8Canonical $record))
+            # Nothing was read to compare (M10).
+            Assert ($null -eq $record['changedPaths'] -and $null -eq $record['changedPathsTruncated']) ($label + ': changedPaths without a readback: ' + (ConvertTo-VLiteS8Canonical $record['changedPaths']))
             Assert ((ConvertTo-VLiteS8Canonical $probe.Fake.Persisted[0]) -ceq (ConvertTo-VLiteS8Canonical $record)) ($label + ': the record returned is not the one written')
         }
     }
@@ -1547,14 +1658,15 @@ function New-ProbeRecord([string]$Type, [string]$Kind, [string]$Outcome, $Status
     # target in the probing process, so no PUT (the registry, always).
     $header = @{ IfNoneMatch = @('If-None-Match', '*'); IfMatch = @('If-Match', '"vlite-s8-probe-mismatch"') }[$Kind]
     $hash = Get-TextHash "fixture: $Type $Kind"
-    $skip = $null; $after = 200
-    if ($Skipped) { $skip = $script:NoCreation; $hash = $null; $after = $null }
-    $record = [ordered]@{ schema = 'vlite.s8-safety-probe/3'; type = $Type; id = $script:TargetIds[[array]::IndexOf($script:Types, $Type)]; kind = $Kind
+    $skip = $null; $after = 200; $paths = @(); $cut = $false
+    if ($Skipped) { $skip = $script:NoCreation; $hash = $null; $after = $null; $paths = $null; $cut = $null }
+    $record = [ordered]@{ schema = 'vlite.s8-safety-probe/4'; type = $Type; id = $script:TargetIds[[array]::IndexOf($script:Types, $Type)]; kind = $Kind
         headerName = $header[0]; headerValue = $header[1]; operationId = 'create-fixture'; creationBodySha256 = (Get-TextHash "fixture: the body of $Type")
         skipped = $skip; status = $Status; errorCode = $ErrorCode; answerSha256 = $hash; operationKind = $null; operationOutcome = $null; operationError = $null
         unknownOutcome = ($null -eq $Status -and -not $Skipped); error = $null; beforeSha256 = $hash; afterStatus = $after; afterSha256 = $hash
         latestRevisionNameBefore = $null; latestRevisionNameAfter = $null; revisionCountBefore = $null; revisionCountAfter = $null
-        executionCountBefore = $null; executionCountAfter = $null; countNote = $null; changes = @(); outcome = $Outcome }
+        executionCountBefore = $null; executionCountAfter = $null; countNote = $null; changes = @(); changedPaths = $paths; changedPathsTruncated = $cut
+        outcome = $Outcome }
     return (ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $record))
 }
 function New-RehearsalProbes {
@@ -1663,6 +1775,7 @@ Case 'table: refuses a ledger record or probe record that is not one' {
     }
     $edits = @(@('not an object', { param($r) 'x' }), @('another schema', { param($r) $r['schema'] = 'vlite.s8-safety-probe/1'; $r }),
         @('the schema before the ignored outcome (M6)', { param($r) $r['schema'] = 'vlite.s8-safety-probe/2'; $r }),
+        @('the schema before changedPaths (M10)', { param($r) $r['schema'] = 'vlite.s8-safety-probe/3'; $r }),
         @('the outcome the ignored one replaced (M6)', { param($r) $r['outcome'] = 'not honoured'; $r }),
         @('a type the table lacks', { param($r) $r['type'] = 'Microsoft.App/managedEnvironments'; $r }),
         @('a kind spelled otherwise', { param($r) $r['kind'] = 'ifMatch'; $r }), @('an unknown outcome', { param($r) $r['outcome'] = 'honored'; $r }),
@@ -1747,6 +1860,9 @@ Case 'R2b runner stops after persisted effect' {
     $message = Get-Message { Invoke-Runner $fake }
     Assert ($message -ceq $script:Stop) 'runner lost stop'
     Assert ($fake.Persisted.Count -eq 1 -and $fake.Persisted[0].outcome -ceq 'not honoured with effect') 'stopping record not persisted'
+    # The record as written names where (M10): a tag whose name is no identifier, quoted.
+    Assert ((ConvertTo-VLiteS8Canonical $fake.Persisted[0].changedPaths) -ceq '[{"kind":"added","path":"$.tags[\"fixture-effect\"]"}]' -and
+        $fake.Persisted[0].changedPathsTruncated -eq $false) "the stopping record's changedPaths are $(ConvertTo-VLiteS8Canonical $fake.Persisted[0].changedPaths)"
     Assert ((Get-Puts $fake).Count -eq 1) 'later probe ran after stop'
 }
 Case 'R2b runner: a 2xx with no effect is recorded ignored, and the probing goes on (shape probe M6)' {
@@ -1817,6 +1933,8 @@ Case 'R2b runner: the live job''s readbacks before and after its re-PUTs are no 
     Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14 -and (Get-Puts $fake).Count -eq 12) "the live job's readbacks stopped the probes: $($records.Count) records, $((Get-Puts $fake).Count) PUTs"
     $jobs = @($records | Where-Object { $_.type -ceq $script:Job })
     Assert ($jobs.Count -eq 2 -and @($jobs | Where-Object { $_.outcome -ceq 'ignored' -and $_.status -eq 201 }).Count -eq 2) "the live job's probes were recorded as $(@($jobs | ForEach-Object { "$($_.kind) $($_.status) $($_.outcome)" }) -join ', ')"
+    # Its comparables are equal, so changedPaths is empty (M10).
+    Assert (@($jobs | Where-Object { $_.changedPaths -is [array] -and @($_.changedPaths).Count -eq 0 -and $_.changedPathsTruncated -eq $false }).Count -eq 2) "the live job's changedPaths are $(@($jobs | ForEach-Object { ConvertTo-VLiteS8Canonical $_.changedPaths }) -join ', ')"
     $order = @($records | ForEach-Object { $_.type })
     Assert ($order[-1] -ceq $script:Role -and $order[-2] -ceq $script:Role -and [array]::IndexOf($order, $script:Job) -lt $order.Count - 2) 'the grant was not probed after the live job'
     Assert ((ConvertTo-VLiteS8Canonical $fake.Items[$script:Ids.job].doc['properties']) -ceq (ConvertTo-VLiteS8Canonical (ConvertFrom-VLiteS8Json $script:LiveJobAfter))) 'the job did not read back the live properties after'
@@ -1924,9 +2042,12 @@ function Test-TransportRunner([switch]$Live) {
     $records = Invoke-VLiteS8SafetyProbes -Plan $script:Plan -Ledger $script:Ledger -Seams $seams -Eligibility (New-TestEligibility)
     Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14) 'transport runner incomplete'
     Assert ($records[0].skipped -ceq $script:NoCreation -and $records[1].skipped -ceq $script:NoCreation) 'the registry, not created in this process, was not recorded as not sent'
+    Assert ($null -eq $records[0].changedPaths -and $null -eq $records[1].changedPaths) 'the registry, not read, names changed paths'
     Assert ($puts.Count -eq 12 -and @($puts | Where-Object { -not $_.identical }).Count -eq 0) 'a PUT that was not its creation''s own bytes, or not one per probe'
     for ($i = 2; $i -lt 14; $i++) {
         $role = $records[$i].type -ceq $script:Role
+        # Nothing changed beyond the stamps, so no path (M10).
+        Assert ($records[$i].changedPaths -is [array] -and @($records[$i].changedPaths).Count -eq 0 -and $records[$i].changedPathsTruncated -eq $false) "transport probe $($records[$i].type) $($records[$i].kind) names changed paths: $(ConvertTo-VLiteS8Canonical $records[$i].changedPaths)"
         if ($Live) {
             $status = 200
             if ($records[$i].type -cin @($script:Role, $script:Job)) { $status = 201 }
@@ -2091,7 +2212,7 @@ W22 @@ s8-safety-probes.ps1 @@ action = 'ProbePut'; method = 'PUT'; id = $Id @@ 
 W23 @@ s8-safety-probes.ps1 @@ $null = & $Persist $Record @@ $null = & $Persist @{ fixture = 'wrong' }
 W24 @@ s8-safety-probes.ps1 @@ action = 'ProbeCreation'; id = $Id @@ action = 'ProbeCreation'; id = 'wrong-id'
 W25 @@ s8-safety-probes.ps1 @@ errorCode = $answer.errorCode; operation = $answer.operation @@ errorCode = $answer.errorCode; operation = $null
-S01 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/3' @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/2'
+S01 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/4' @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/3'
 C01 @@ s8-safety-probes.ps1 @@ $record['skipped'] = $script:VLiteS8SafetyProbeNoCreation @@ $record['skipped'] = $null
 C02 @@ s8-safety-probes.ps1 @@ -not (Test-VLiteS8SafetyProbeSame $creation['operationId'] $Target.operationId) -or @@ $false -or
 C03 @@ s8-safety-probes.ps1 @@ -not (Test-VLiteS8SafetyProbeSame $creation['planSha256'] $Target.planSha256) -or @@ $false -or
@@ -2172,19 +2293,44 @@ N12 @@ s8-safety-probes.ps1 @@ $state.systemData = $document[$key] @@ $null = $d
 M01 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Storage/storageAccounts/blobServices/containers', [StringComparison]::Ordinal)) { $stamp = 'lastModifiedTime' } @@ $stamp = 'lastModifiedTime'
 M02 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn' } @@ if ($null -eq $stamp) { $stamp = 'updatedOn' }
 M03 @@ s8-safety-probes.ps1 @@ ($null -eq $resources[$key] -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0)) @@ $true
-M04 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) { @@ if ($true) {
+M04 @@ s8-safety-probes.ps1 @@ if ([Array]::IndexOf($script:VLiteS8SafetyProbeStorageTypes, $Type) -ge 0) { @@ if ($true) {
 M05 @@ s8-safety-probes.ps1 @@ if ($null -ne $key) { $containers = @($template[$key]) } @@ if ($null -ne $key) { $containers = @($template[$key]) + @($template['initContainers']) }
 M06 @@ s8-safety-probes.ps1 @@ { $resources.Remove($key) } @@ { $resources[$key] = $null }
 M07 @@ s8-safety-probes.ps1 @@ $key = Get-VLiteS8SafetyProbeKey $properties $stamp @@ $key = @($properties.PSBase.Keys | Where-Object { [string]::Equals([string]$_, $stamp, [StringComparison]::OrdinalIgnoreCase) })[0]
 M08 @@ s8-safety-probes.ps1 @@ if ($unknown -or -not $settled) { throw $script:VLiteS8SafetyProbeUnknown } @@ if ($unknown -or -not $settled -or $ignored) { throw $script:VLiteS8SafetyProbeUnknown }
 M09 @@ s8-safety-probes.ps1 @@ elseif ($ignored) { $outcome = 'ignored' } @@ elseif ($ignored) { $outcome = 'inconclusive' }
 M10 @@ s8-safety-probes.ps1 @@ if ($unknown -or -not $settled) { @@ if ($unknown) {
-M11 @@ s8-safety-probes.ps1 @@ (Get-VLiteS8SafetyProbeComparable $Target.type $after.document), (Get-VLiteS8SafetyProbeComparable $Target.type $before.document) @@ (Get-VLiteS8SafetyProbeComparable '' $after.document), (Get-VLiteS8SafetyProbeComparable '' $before.document)
+M11 @@ s8-safety-probes.ps1 @@ (Get-VLiteS8SafetyProbeComparable $Target.type $before.document), (Get-VLiteS8SafetyProbeComparable $Target.type $after.document) @@ (Get-VLiteS8SafetyProbeComparable '' $before.document), (Get-VLiteS8SafetyProbeComparable '' $after.document)
 M12 @@ s8-safety-probes.ps1 @@ 'ignored' = 'no, ignored' @@ 'ignored' = 'no'
 M13 @@ qualify-disposable-writer.ps1 @@ $parsed = [DateTimeOffset]::TryParseExact( @@ $parsed = $false -and [DateTimeOffset]::TryParseExact(
 M14 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn' } @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn'; $created = Get-VLiteS8SafetyProbeKey $properties 'createdOn'; if ($null -ne $created) { $properties.Remove($created) } }
 M15 @@ s8-safety-probes.ps1 @@ ($null -eq $resources[$key] -or  @@ (
 M16 @@ s8-safety-probes.ps1 @@  -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0)) @@ )
+X01 @@ s8-safety-probes.ps1 @@ $record['changedPaths'] = $paths.paths @@ <nothing>
+X02 @@ s8-safety-probes.ps1 @@ $record['changedPathsTruncated'] = $paths.truncated @@ <nothing>
+X03 @@ s8-safety-probes.ps1 @@ $Paths.Add([ordered]@{ path = $Path; kind = 'changed' }) @@ $Paths.Add([ordered]@{ path = $Path; kind = 'changed'; before = (ConvertTo-VLiteS8Canonical $Before); after = (ConvertTo-VLiteS8Canonical $After) })
+X04 @@ s8-safety-probes.ps1 @@ $Paths.Add([ordered]@{ path = $Path; kind = 'changed' }) @@ $Paths.Add([ordered]@{ path = $Path + '=' + (ConvertTo-VLiteS8Canonical $After); kind = 'changed' })
+X05 @@ s8-safety-probes.ps1 @@ [Array]::Sort($keys, [StringComparer]::Ordinal) @@ <nothing>
+X06 @@ s8-safety-probes.ps1 @@ [Array]::Sort($keys, [StringComparer]::Ordinal) @@ [Array]::Sort($keys, [StringComparer]::OrdinalIgnoreCase)
+X07 @@ s8-safety-probes.ps1 @@ $keys = [string[]]@($byPath.Keys) @@ $keys = [string[]]@($byPath.Keys | Select-Object -First $script:VLiteS8SafetyProbePathLimit)
+X08 @@ s8-safety-probes.ps1 @@ else { $Paths.Add([ordered]@{ path = $step; kind = 'removed' }) } @@ <nothing>
+X09 @@ s8-safety-probes.ps1 @@ if (-not $beforeKeys.Contains($key)) { $Paths.Add([ordered]@{ path = $Path + (Get-VLiteS8SafetyProbePathStep $key); kind = 'added' }) } @@ <nothing>
+X10 @@ s8-safety-probes.ps1 @@ if ($afterKeys.Contains($key)) { Add-VLiteS8SafetyProbeDifferences $Before[$key] $After[$key] $step $Paths } @@ if ($afterKeys.Contains($key)) { }
+X11 @@ s8-safety-probes.ps1 @@ $beforeKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) @@ $beforeKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+X12 @@ s8-safety-probes.ps1 @@ if ($Before -is [array] -and $After -is [array]) { @@ if ($false) {
+X13 @@ s8-safety-probes.ps1 @@ for ($i = [int]$shared; $i -lt $Before.Count; $i++) { $Paths.Add([ordered]@{ path = $Path + '[' + $i.ToString([Globalization.CultureInfo]::InvariantCulture) + ']'; kind = 'removed' }) } @@ <nothing>
+X14 @@ s8-safety-probes.ps1 @@ for ($i = [int]$shared; $i -lt $After.Count; $i++) { $Paths.Add([ordered]@{ path = $Path + '[' + $i.ToString([Globalization.CultureInfo]::InvariantCulture) + ']'; kind = 'added' }) } @@ <nothing>
+X15 @@ s8-safety-probes.ps1 @@ if (-not [string]::Equals((ConvertTo-VLiteS8Canonical $Before), (ConvertTo-VLiteS8Canonical $After), [StringComparison]::Ordinal)) { @@ if ($false) {
+X16 @@ s8-safety-probes.ps1 @@ $paths = Get-VLiteS8SafetyProbeChangedPaths $comparables[0] $comparables[1] @@ $paths = Get-VLiteS8SafetyProbeChangedPaths $comparables[1] $comparables[0]
+X17 @@ s8-safety-probes.ps1 @@ if ($Name -cmatch '\A[A-Za-z_][A-Za-z0-9_]*\z') { return '.' + $Name } @@ return '.' + $Name
+X18 @@ s8-safety-probes.ps1 @@ return '[' + (ConvertTo-VLiteS8JsonString $Name) + ']' @@ return '[' + $Name + ']'
+X19 @@ s8-safety-probes.ps1 @@ if ($truncated) { $entries = $entries[0..($script:VLiteS8SafetyProbePathLimit - 1)] } @@ <nothing>
+X20 @@ s8-safety-probes.ps1 @@ $truncated = $entries.Count -gt $script:VLiteS8SafetyProbePathLimit @@ $truncated = $entries.Count -ge $script:VLiteS8SafetyProbePathLimit
+X21 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbePathLimit = 1024 @@ $script:VLiteS8SafetyProbePathLimit = 64
+X22 @@ s8-safety-probes.ps1 @@ changes = [string[]]@(); changedPaths = $null @@ changes = [string[]]@(); changedPaths = @()
+X23 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeStorageTypes = @('Microsoft.App/containerApps', 'Microsoft.App/jobs') @@ $script:VLiteS8SafetyProbeStorageTypes = @('Microsoft.App/jobs')
+X24 @@ s8-safety-probes.ps1 @@ ($resources[$key] -is [string] -and $resources[$key].Length -eq 0) @@ ($resources[$key] -is [string])
+X25 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeStorageTypes = @('Microsoft.App/containerApps', 'Microsoft.App/jobs') @@ $script:VLiteS8SafetyProbeStorageTypes = @('Microsoft.App/containerApps')
 L01 @@ s8-arm-transport.ps1 @@ if ($Response.Headers['Azure-AsyncOperation']) { $url = [string]$Response.Headers['Azure-AsyncOperation']; $kind = 'AzureAsyncOperation' } @@ if ($false) { $url = [string]$Response.Headers['Azure-AsyncOperation']; $kind = 'AzureAsyncOperation' }
 L02 @@ s8-arm-transport.ps1 @@ try { $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers } @@ try { $outcome = Wait-VLiteS8ArmOperation $State $url $kind @{} }
 '@
