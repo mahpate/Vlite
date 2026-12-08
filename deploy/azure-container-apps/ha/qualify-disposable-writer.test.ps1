@@ -8662,9 +8662,20 @@ try {
     # h-wiring D4: with the producer policy approval the live run, without the rehearsal switch, passes its start check
     # (here on to a short quota); if the document's bytes at that commit do not hash to the pin, it refuses before
     # keygen and any Azure call. Run mode names a missing approval. The approval is W1a's at the suite's commit
-    # (B-POLICY).
+    # (B-POLICY), which holds only for the producer W1a names: under this section's fixture driver-step catalog the
+    # approved run refuses at its start check, before keygen and any Azure call, so the approved cases run with the
+    # production catalog, and the fixture catalog is put back after them.
     $hwApproved = Copy-Doc $e3Manifest
     $hwApproved.producerPolicyApproval = @{ path = $script:VLiteS8ProducerPolicyPath; sha256 = (Get-VLiteS8GitHash $sha $script:VLiteS8ProducerPolicyPath); commit = $sha }
+    $hwArm = New-F2gCapacity
+    $hwWorld = New-HwWorld $hwArm.Arm
+    $hwSeams = $hwWorld.Seams
+    $script:D3Calls.Clear()
+    Refuses { Invoke-VLiteS8PhaseTwo -Inputs $hwApproved -InputRoot $scratch -LocalState $local -Transport $hwArm.Transport -LedgerPath (Join-Path $scratch 'hw-fixture-catalog.jsonl') `
+        -BaselinePath $e3Paths.BaselinePath -PrivateRoot $d3Private -KeygenRunner $d3Runner -ActorProbe $runActorProbe @hwSeams } '(?-i)\As8_producer_policy_refused: drv differs from the approved policy\z'
+    Assert ($hwArm.Arm.Requests.Count -eq 0 -and $script:D3Calls.Count -eq 0 -and $hwWorld.State.LogUrls.Count -eq 0 -and
+        -not (Test-Path -LiteralPath (Join-Path $scratch 'hw-fixture-catalog.jsonl'))) 'An approval of another producer''s drv reached keygen, ARM or the workspace'
+    $script:VLiteS8DriverSteps = $f2gProduction
     $hwArm = New-F2gCapacity { param($Usages) $Usages[0].limit = 2.75 }
     Add-VLiteS8FakeArmItem $hwArm.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
         tags = $f2gTags; properties = @{ loginServer = $login } }
@@ -8689,6 +8700,7 @@ try {
         $hwRun.reasons -ccontains 'producerPolicyApproval.sha256 is not the SHA-256 of the document at producerPolicyApproval.commit') "Run admitted a changed policy pin: $($hwRun.reasons -join '; ')"
     $hwRun = Invoke-VLiteS8Qualification Run $e3Manifest $scratch $local
     Assert ($hwRun.status -ceq 'S8_REFUSED' -and $hwRun.azureCalls -eq 0 -and $hwRun.reasons -ccontains $script:VLiteS8NoPolicyStart) "Run without the approval does not name it: $($hwRun.reasons -join '; ')"
+    $script:VLiteS8DriverSteps = $f2gCatalog
     Assert ($script:VLiteS8NoPolicyStart -ceq 'no producer policy approval: the live run refuses at its start check (decision 35(g)); only a rehearsal (-AllowNoProducerPolicy) stops at the checkpoint instead') 'The live run''s no-policy refusal changed'
     Assert ($script:LivePhaseTwoSenders -eq 0) 'A phase-2 case built the live log or evidence sender'
     # The live probe reads the run actor from the S8 subscription's ARM token: the sender's own az
