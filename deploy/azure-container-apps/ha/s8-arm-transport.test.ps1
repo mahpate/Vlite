@@ -899,6 +899,21 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
     $usages = @(& $transport @{ action = 'EnvironmentUsages'; environmentId = $environment })
     Assert ($usages.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $usages[0]) -ceq '{"currentValue":0.5,"limit":10,"name":"ManagedEnvironmentConsumptionCores","unit":"Count"}') "The usages differ: $(ConvertTo-VLiteS8Canonical $usages)"
     Assert ((@($arm.Requests | Where-Object { $_.path -clike '*/usages?*' } | ForEach-Object { "$($_.method) $($_.path)" }) -join ',') -ceq "GET $environment/usages?api-version=2024-03-01") 'Usages were read from another path'
+    # Batch 73 (go-1b, run 56b72561f7e0): the live list carries no unit. The projection keeps unit only when an item
+    # carries it, as given, so its absence stays visible: go-1b's body (checks\usages-diagnosis.txt, all four items)
+    # projects without unit, and a JSON null unit is kept as null.
+    Add-Fault $arm GET "$environment/usages[?]*" 200 ('{"value":[{"currentValue":0,"limit":500,"name":{"localizedValue":"Managed Environment General Purpose Cores","value":"ManagedEnvironmentGeneralPurposeCores"},"usage":0},' +
+        '{"currentValue":0,"limit":500,"name":{"localizedValue":"Managed Environment Memory Optimized Cores","value":"ManagedEnvironmentMemoryOptimizedCores"},"usage":0},' +
+        '{"currentValue":0,"limit":500,"name":{"localizedValue":"Managed Environment Consumption Cores","value":"ManagedEnvironmentConsumptionCores"},"usage":0},' +
+        '{"currentValue":0,"limit":5,"name":{"localizedValue":"Managed Environment Consumption T 4 Gpus","value":"ManagedEnvironmentConsumptionT4Gpus"},"usage":0}]}')
+    $usages = @(& $transport @{ action = 'EnvironmentUsages'; environmentId = $environment })
+    $projected = @($usages | ForEach-Object { ConvertTo-VLiteS8Canonical $_ }) -join "`n"
+    Assert ($projected -ceq (@('{"currentValue":0,"limit":500,"name":"ManagedEnvironmentGeneralPurposeCores"}',
+        '{"currentValue":0,"limit":500,"name":"ManagedEnvironmentMemoryOptimizedCores"}', '{"currentValue":0,"limit":500,"name":"ManagedEnvironmentConsumptionCores"}',
+        '{"currentValue":0,"limit":5,"name":"ManagedEnvironmentConsumptionT4Gpus"}') -join "`n")) "The usages projection of go-1b's live body differs: $projected"
+    Add-Fault $arm GET "$environment/usages[?]*" 200 '{"value":[{"currentValue":0,"limit":500,"name":{"value":"ManagedEnvironmentConsumptionCores"},"unit":null}]}'
+    $usages = @(& $transport @{ action = 'EnvironmentUsages'; environmentId = $environment })
+    Assert ($usages.Count -eq 1 -and (Get-VLiteS8SortedKeys $usages[0]) -ceq 'currentValue,limit,name,unit' -and $null -eq $usages[0]['unit']) "The usages projection does not keep a JSON null unit: $(@($usages[0].Keys) -join ',')"
     Refuses { & $transport @{ action = 'EnvironmentUsages'; environmentId = $script:VLiteS8Originals[2].id } } 'usages are read only for the reused qual environment'
     Add-Fault $arm GET "$environment/usages[?]*" 200 '{"value":[{"name":"ManagedEnvironmentConsumptionCores","currentValue":0,"limit":10}]}'
     Refuses { & $transport @{ action = 'EnvironmentUsages'; environmentId = $environment } } 'malformed ARM usage'

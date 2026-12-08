@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 $azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
 if ($ModuleOverride) { . $ModuleOverride }
-# Batch 72c: a run's log is read again 10 seconds later until it is complete; offline each wait is recorded, never slept.
+# Batch 72c: a run's log is read again 15 seconds later until it is complete; offline each wait is recorded, never slept.
 $script:TaskLogSleeps = [Collections.Generic.List[object]]::new()
 $script:VLiteS8TaskLogSleep = { param($Seconds) $script:TaskLogSleeps.Add($Seconds) }
 $script:Checks = 0
@@ -100,7 +100,7 @@ $runner = {
     if ($line -clike 'az acr run *') { return @{ ExitCode = 0; Stdout = '{"runId":"cb3","status":"Succeeded"}'; Stderr = 'WARNING: Queued a run with ID: cb3' } }
     if ($line -clike 'az acr task logs *') {
         $script:HelpLogReads++
-        if ($script:HelpLogReads -gt 12) { throw 'the help log was read past twice its bound' }
+        if ($script:HelpLogReads -gt 24) { throw 'the help log was read past twice its bound' }
         $log = if ($null -ne $script:HelpLogs) { $script:HelpLogs[[Math]::Min($script:HelpLogReads, $script:HelpLogs.Count) - 1] } else { $script:HelpLog }
         return @{ ExitCode = 0; Stdout = $log; Stderr = '' }
     }
@@ -196,20 +196,21 @@ try {
     $again = Succeeds { Invoke-Help } 'a second help capture'
     Assert (-not [string]::Equals($script:Calls[0].task.path, $taskPath, [StringComparison]::Ordinal) -and (SameBytes $again.bytes $expectedBytes)) 'A second capture reused the directory'
     # Batch 72c, the coordinator's ruling 2 (ACR trial cc5: the first az acr task logs printed nothing, exit 0): the help's
-    # log is read again, 10 seconds later and at most 6 times, until it holds the run's whole completion line, and only
-    # that complete log is parsed. Every case is recorded before the one assertion, so a run against the pre-change module
-    # lists each one it fails.
+    # log is read again, 15 seconds later and at most 12 times (batch 73: the bound widened from 6 reads 10 seconds apart,
+    # after go-1b), until it holds the run's whole completion line, and only that complete log is parsed. Every case is
+    # recorded before the one assertion, so a run against the pre-change module lists each one it fails.
     $logRead = "az acr task logs --registry $registry --run-id cb3 --subscription $sub"
     $notRead = [Collections.Generic.List[string]]::new()
     foreach ($case in @(
             @('an empty first read, then the complete log', @('', (New-Log)), '', 2),
             @('a help without the completion line, then the complete log', @((New-Log -Help @('stale help') -Completion @()), (New-Log)), '', 2),
-            @('a help that never completes', @(, (New-Log -Completion @())), 'az acr task logs did not return the run''s complete log in 6 reads, 10 seconds apart; the run refuses', 6))) {
+            @('eleven incomplete reads, then the complete log on read 12', (@(for ($i = 1; $i -lt 12; $i++) { New-Log -Completion @() }) + @(New-Log)), '', 12),
+            @('a help that never completes', @(, (New-Log -Completion @())), 'az acr task logs did not return the run''s complete log in 12 reads, 15 seconds apart; the run refuses', 12))) {
         $outcome = $null
         $refusal = Get-Failure { $script:Outcome = Invoke-Help -Logs $case[1] }
         if ($refusal -ceq '') { $outcome = $script:Outcome }
         $sleeps = @($script:TaskLogSleeps) -join ','
-        $wanted = @(for ($i = 1; $i -lt $case[3]; $i++) { '10' }) -join ','
+        $wanted = @(for ($i = 1; $i -lt $case[3]; $i++) { '15' }) -join ','
         $reads = @($script:Calls | Select-Object -Skip 1 | Where-Object { [string]::Equals($_.line, $logRead, [StringComparison]::Ordinal) }).Count
         if (-not [string]::Equals($refusal, $case[2], [StringComparison]::Ordinal) -or $script:HelpLogReads -ne $case[3] -or $reads -ne $case[3] -or
             $script:Calls.Count -ne $case[3] + 1 -or -not [string]::Equals($sleeps, $wanted, [StringComparison]::Ordinal) -or (Get-Left).Count -gt 0 -or

@@ -743,14 +743,18 @@ function Wait-VLiteS8ArmExecution($State, [string]$Id, [string]$Name, $DeadlineS
 }
 
 function Get-VLiteS8ArmUsages($State, [string]$EnvironmentId) {
-    # ManagedEnvironmentUsages_List: each quota's name, current value, limit and unit.
+    # ManagedEnvironmentUsages_List: each quota's name, current value and limit, and its unit only when the item carries
+    # one, as given (JSON null included). Batch 73 (go-1b, 2026-12-08): the live list carries no unit at any api-version,
+    # where the REST spec's Usage.unit is the constant "Count"; an absent unit stays absent, so the evidence shows it.
     if ($EnvironmentId -cne $script:VLiteS8EnvironmentId) { throw 'usages are read only for the reused qual environment' }
     $usages = [Collections.Generic.List[object]]::new()
     foreach ($item in (Get-VLiteS8ArmList $State (Get-VLiteS8ArmUsagesPath) '')) {
         $name = $null
         if ($item.name -is [Collections.IDictionary]) { $name = $item.name.value }
         if ($name -isnot [string]) { throw 'malformed ARM usage' }
-        $usages.Add([ordered]@{ name = $name; currentValue = $item.currentValue; limit = $item.limit; unit = $item.unit })
+        $usage = [ordered]@{ name = $name; currentValue = $item.currentValue; limit = $item.limit }
+        if ($item.Contains('unit')) { $usage.unit = $item['unit'] }
+        $usages.Add($usage)
     }
     return ,$usages.ToArray()
 }
