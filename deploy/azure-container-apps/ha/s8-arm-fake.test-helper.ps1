@@ -19,6 +19,13 @@ storage. The reused environment's usages list its consumption-core quota (Usages
 Faults answer instead of a request; an applied fault answers after the request took effect, like a
 create whose response was lost. Hooks run an action before a request is answered, or after it
 took effect, so a suite can change ARM's state at an exact point.
+
+Its defaults are the live shapes the coordinator's shape probe found (2026-12-08, Q:\Temp\shape-probe-report.md), so every
+phase-2, rehearsal and cleanup case runs on them: Microsoft.App spells its systemData times with no offset (M3); an
+identity's create answers 201 naming its own path, relative, as its Location (M2); a job carries no ETag (M7), reads back
+without an env it was created with empty (M5), and its first GET after its delete answers 404 ContainerAppsJobNotFound
+(M4); the usages carry no unit (M1). AppTimeSuffix, IdentityCreateLocation, JobEtag and JobDeletedNotFound give the other
+spellings back, for the cases that pin them.
 #>
 
 # The directory every fake identity reports as its tenantId: the run actor's token names the same one (C3's
@@ -62,8 +69,15 @@ function Copy-VLiteS8FakeArmValue($Value) { ConvertFrom-VLiteS8Json (ConvertTo-J
 
 function Add-VLiteS8FakeArmItem($Arm, [string]$Id, [string]$Type, $Document) {
     $Arm.Serial++
-    $stamp = [DateTimeOffset]::Parse('2026-12-03T00:00:00Z').AddSeconds($Arm.Serial).ToString('o')
-    $Document.etag = '"fake-' + $Arm.Serial + '"'
+    $moment = [DateTimeOffset]::Parse('2026-12-03T00:00:00Z').AddSeconds($Arm.Serial)
+    # Live, Microsoft.App's systemData times carry no offset (M3), as "2026-12-08T01:36:08.2306127"; AppTimeSuffix 'Z' or
+    # '+00:00' gives the other spellings. Every other provider's keep theirs.
+    $stamp = $moment.ToString('o')
+    if ($Type.StartsWith('Microsoft.App/', [StringComparison]::Ordinal)) {
+        $stamp = $moment.UtcDateTime.ToString("yyyy'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff", [Globalization.CultureInfo]::InvariantCulture) + $Arm.AppTimeSuffix
+    }
+    # Live, a job carries no ETag in its PUT, GET or list (M7); JobEtag gives it one, as a Failed create's retry needs.
+    if ($Type -cne 'Microsoft.App/jobs' -or $Arm.JobEtag) { $Document.etag = '"fake-' + $Arm.Serial + '"' }
     $Document.systemData = @{ createdAt = $stamp; lastModifiedAt = $stamp
         createdBy = 'fake-creator'; lastModifiedBy = 'fake-creator'; createdByType = 'Application'; lastModifiedByType = 'Application' }
     $Arm.Items[$Id] = @{ id = $Id; type = $Type; doc = $Document; pending = 0; deleting = -1; outcome = 'Succeeded' }
@@ -109,6 +123,14 @@ function New-VLiteS8FakeArm {
         EnforceDelete = @{}
         OmitSystemData = @{}
         Operations = @{}
+        # The live shapes (the header): '' for Microsoft.App's offset-less times; 'self' for an identity create's
+        # relative Location naming itself (any other text is sent as it is; nothing sends none); no job ETag; and how
+        # many GETs of a deleted job answer ContainerAppsJobNotFound before ResourceNotFound.
+        AppTimeSuffix = ''
+        IdentityCreateLocation = 'self'
+        JobEtag = $false
+        JobDeletedNotFound = 1
+        JobsGone = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
     }
     foreach ($type in $script:VLiteS8FakeArmTypes.Keys) {
         $arm.EnforceCreate[$type] = $true; $arm.EnforceDelete[$type] = $true; $arm.EnforceProbeMatch[$type] = $true
@@ -164,9 +186,10 @@ function New-VLiteS8FakeArm {
     $arm.Diagnostics.Add(@{ id = "$($script:VLiteS8EnvironmentId)/providers/microsoft.insights/diagnosticSettings/vlite-ha-qual-env-20261128"
         name = 'vlite-ha-qual-env-20261128'; properties = @{ workspaceId = $workspace
             logs = @(@{ category = 'ContainerAppConsoleLogs'; enabled = $true }, @{ category = 'ContainerAppSystemLogs'; enabled = $true }) } })
-    # The Jobs spec's ManagedEnvironmentUsages_List example (api-version 2024-03-01).
+    # The Jobs spec's ManagedEnvironmentUsages_List example (api-version 2024-03-01), without its unit: the live service
+    # omits it (go-1b's usages-diagnosis.txt, M1).
     $arm.Usages.Add(@{ name = @{ value = 'ManagedEnvironmentConsumptionCores'; localizedValue = 'Managed Environment Consumption Cores' }
-        currentValue = 0.5; limit = 10; unit = 'Count' })
+        currentValue = 0.5; limit = 10 })
     $arm.Send = { param($Method, $Path, $Body, $Headers) Invoke-VLiteS8FakeArm $arm $Method $Path $Body $Headers }.GetNewClosure()
     return $arm
 }
@@ -187,12 +210,14 @@ function Get-VLiteS8FakeArmDocument($Item, [string]$State) {
             if ($secret -is [Collections.IDictionary]) { $secret.Remove('value') }
         }
     }
-    # A job's readback also carries what ARM derives: each container's ephemeral storage and an endpoint.
+    # A job's readback also carries what ARM derives: each container's ephemeral storage and an endpoint. Live, a
+    # container created with "env": [] reads back with no env (M5).
     if ($Item.type -ceq 'Microsoft.App/jobs' -and $doc.properties.template -is [Collections.IDictionary]) {
         foreach ($container in @($doc.properties.template.containers)) {
             if ($container -is [Collections.IDictionary] -and $container.resources -is [Collections.IDictionary]) {
                 $container.resources.ephemeralStorage = '2Gi'
             }
+            Remove-VLiteS8FakeArmEmptyEnv $container
         }
         $doc.properties.eventStreamEndpoint = 'https://westus2.azurecontainerapps.dev/fake/eventstream'
     }
@@ -204,6 +229,11 @@ function Get-VLiteS8FakeArmDocument($Item, [string]$State) {
         $doc.properties.configuration.replicaTimeout = 0
     }
     return $doc
+}
+
+function Remove-VLiteS8FakeArmEmptyEnv($Container) {
+    if ($Container -is [Collections.IDictionary] -and $Container.Contains('env') -and $Container['env'] -is [array] -and
+        $Container['env'].Count -eq 0) { $Container.Remove('env') }
 }
 
 function New-VLiteS8FakeArmResponse([int]$Status, $Value) {
@@ -225,7 +255,13 @@ function New-VLiteS8FakeArmAbsent($Arm, [string]$Id, [string]$Type) {
 
 function Remove-VLiteS8FakeArmTree($Arm, [string]$Id) {
     foreach ($key in @($Arm.Items.Keys)) {
-        if ($key -ieq $Id -or $key.StartsWith("$Id/", [StringComparison]::OrdinalIgnoreCase)) { $null = $Arm.Items.Remove($key) }
+        if ($key -ieq $Id -or $key.StartsWith("$Id/", [StringComparison]::OrdinalIgnoreCase)) {
+            # Live, a deleted job's first GET answers 404 ContainerAppsJobNotFound, and a later one ResourceNotFound (M4).
+            if ($Arm.Items[$key].type -ceq 'Microsoft.App/jobs' -and $Arm.JobDeletedNotFound -gt 0 -and $null -ne $Arm.JobsGone) {
+                $Arm.JobsGone[$key] = [int]$Arm.JobDeletedNotFound
+            }
+            $null = $Arm.Items.Remove($key)
+        }
     }
 }
 
@@ -393,6 +429,8 @@ function Invoke-VLiteS8FakeArmJob($Arm, [string]$Method, [string]$Job, [string]$
             $copy.Remove('volumeMounts')
             $copy.Remove('probes')
             if ($copy.resources -is [Collections.IDictionary]) { $copy.resources.ephemeralStorage = '2Gi' }
+            # Live, an execution of a job created with "env": [] shows no env either (the shape probe's job 1).
+            Remove-VLiteS8FakeArmEmptyEnv $copy
             $containers.Add($copy)
         }
         $item.executions.Add(@{ name = $name; id = "$prefix/executions/$name"; reads = $Arm.ExecutionPolls; status = 'Running'
@@ -516,7 +554,14 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
         throw "fake ARM: wrong api-version $($query['api-version']) for $type"
     }
     if ($Method -ceq 'GET') {
-        if (-not $Arm.Items.ContainsKey($resource)) { return (New-VLiteS8FakeArmAbsent $Arm $resource $type) }
+        if (-not $Arm.Items.ContainsKey($resource)) {
+            if ($type -ceq 'Microsoft.App/jobs' -and $null -ne $Arm.JobsGone -and $Arm.JobsGone.ContainsKey($resource) -and $Arm.JobsGone[$resource] -gt 0) {
+                $Arm.JobsGone[$resource] = $Arm.JobsGone[$resource] - 1
+                $name = $resource.Substring($resource.LastIndexOf('/') + 1)
+                return (New-VLiteS8FakeArmResponse 404 @{ error = @{ code = 'ContainerAppsJobNotFound'; message = "Container apps job '$name' was not found." } })
+            }
+            return (New-VLiteS8FakeArmAbsent $Arm $resource $type)
+        }
         $item = $Arm.Items[$resource]
         $state = $null
         if ($item.deleting -gt 0) {
@@ -555,6 +600,7 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
             $properties.scope = $resource.Substring(0, $resource.LastIndexOf('/providers/Microsoft.Authorization/', [StringComparison]::OrdinalIgnoreCase))
         }
         $existed = $Arm.Items.ContainsKey($resource)
+        if ($null -ne $Arm.JobsGone) { $Arm.JobsGone.Remove($resource) }
         $oldStamp = if ($existed) { Copy-VLiteS8FakeArmValue $Arm.Items[$resource].doc.systemData } else { $null }
         $doc = @{ name = $name; location = $request.location; tags = $tags; properties = $properties }
         if ($type -cin @('Microsoft.App/containerApps', 'Microsoft.App/jobs') -and $request.identity -is [Collections.IDictionary]) {
@@ -587,7 +633,15 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
             return @{ StatusCode = 202; Body = ''; Headers = @{ $header = "https://management.azure.com$operationPath" } }
         }
         $state = $(if ($pending -gt 0) { 'InProgress' } else { $null })
-        return (New-VLiteS8FakeArmResponse $(if ($existed) { 200 } else { 201 }) (Get-VLiteS8FakeArmDocument $Arm.Items[$resource] $state))
+        $response = New-VLiteS8FakeArmResponse $(if ($existed) { 200 } else { 201 }) (Get-VLiteS8FakeArmDocument $Arm.Items[$resource] $state)
+        # Live, an identity's create answers 201 with its own path, relative, as its Location and no Azure-AsyncOperation;
+        # its re-PUT answers 200 with neither (M2).
+        if ($type -ceq 'Microsoft.ManagedIdentity/userAssignedIdentities' -and -not $existed -and $Arm.IdentityCreateLocation) {
+            $location = [string]$Arm.IdentityCreateLocation
+            if ($location -ceq 'self') { $location = $resource -replace '/resourceGroups/', '/resourcegroups/' }
+            $response.Headers = @{ Location = $location }
+        }
+        return $response
     }
     if ($Method -ceq 'DELETE') {
         if (-not $Arm.Items.ContainsKey($resource)) { return (New-VLiteS8FakeArmResponse 204 $null) }

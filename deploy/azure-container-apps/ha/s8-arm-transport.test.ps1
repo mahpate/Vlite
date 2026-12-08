@@ -1117,10 +1117,15 @@ S17 @@ Resolve-VLiteS8Operation @@ $createdAt -cne (ConvertTo-VLiteS8OwnershipTi
     Assert ((& $transport @{ action = 'GetExact'; id = $ids.apps.gw; settle = $true }).status -ceq 'Absent' -and $script:Sleeps.Count -eq 2) 'A settling readback waited on an absence'
     $arm.Items[$ids.apps.w0].pending = 50
     Refuses { & (New-TestTransport $arm 3) @{ action = 'GetExact'; id = $ids.apps.w0; settle = $true } } 'readback not settled before the deadline'
-    # Usages: the reused environment's quota list, through its pages; nothing else.
+    # Usages: the reused environment's quota list, through its pages; nothing else. The fake's item carries no unit, as
+    # the live list (go-1b, M1); one that carries a unit keeps it, as given.
     $usages = @(& $transport @{ action = 'EnvironmentUsages'; environmentId = $environment })
-    Assert ($usages.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $usages[0]) -ceq '{"currentValue":0.5,"limit":10,"name":"ManagedEnvironmentConsumptionCores","unit":"Count"}') "The usages differ: $(ConvertTo-VLiteS8Canonical $usages)"
+    Assert ($usages.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $usages[0]) -ceq '{"currentValue":0.5,"limit":10,"name":"ManagedEnvironmentConsumptionCores"}') "The usages differ: $(ConvertTo-VLiteS8Canonical $usages)"
     Assert ((@($arm.Requests | Where-Object { $_.path -clike '*/usages?*' } | ForEach-Object { "$($_.method) $($_.path)" }) -join ',') -ceq "GET $environment/usages?api-version=2024-03-01") 'Usages were read from another path'
+    $arm.Usages[0].unit = 'Count'
+    $usages = @(& $transport @{ action = 'EnvironmentUsages'; environmentId = $environment })
+    Assert ($usages.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $usages[0]) -ceq '{"currentValue":0.5,"limit":10,"name":"ManagedEnvironmentConsumptionCores","unit":"Count"}') "The usages with the spec's unit differ: $(ConvertTo-VLiteS8Canonical $usages)"
+    $arm.Usages[0].Remove('unit')
     # Batch 73 (go-1b, run 56b72561f7e0): the live list carries no unit. The projection keeps unit only when an item
     # carries it, as given, so its absence stays visible: go-1b's body (checks\usages-diagnosis.txt, all four items)
     # projects without unit, and a JSON null unit is kept as null.

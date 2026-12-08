@@ -7283,8 +7283,9 @@ try {
     }
     Assert ($script:VLiteS8IncarnationRefusal -ceq 'an identity''s fresh readback does not name the principal and client IDs its create ledgered (h-wiring D6); phase 2 stops before the foundation') 'The D6 refusal changed'
     # A job create that ruling 2 retried is a later ledger operation on the same job. The checkpoint measures the ledger
-    # by its latest line per resource, as packet B does, so phase 2 still retains it and reaches D4's stop.
-    $hwStop = Invoke-HwStop 'a job create retried before the checkpoint' { param($Arm, $World) $Arm.JobCreateFailures = 1 } $script:VLiteS8NoPolicyCheckpoint
+    # by its latest line per resource, as packet B does, so phase 2 still retains it and reaches D4's stop. The retry needs
+    # the failed job's ETag, which a live job never carries (M7), so this fake job carries one.
+    $hwStop = Invoke-HwStop 'a job create retried before the checkpoint' { param($Arm, $World) $Arm.JobCreateFailures = 1; $Arm.JobEtag = $true } $script:VLiteS8NoPolicyCheckpoint
     $hwRetried = @($hwStop.Result.ledger | Where-Object { $_.resourceId -ceq $jobId })
     $hwRetainedLedger = $hwStop.World.State.Blobs["$hwUrl$($hwStop.Result.checkpoint.ledger.name)"]
     Assert ($hwRetried.Count -eq 2 -and $hwRetried[1].operationId -ceq "$($hwRetried[0].operationId)-retry1" -and $null -ne $hwRetainedLedger -and
@@ -7875,11 +7876,13 @@ try {
     $f2gCleanup = Copy-Doc $cleanup
     $f2gCleanup.planSha256 = $f2gPlan.planSha256
     function New-F2gRun([string]$Name, [int]$PollSeconds = 1, [int]$Deadline = 10, [int]$JobFailures = 0,
-        [switch]$WithoutDrv, [string]$JobOperationKind = 'AzureAsyncOperation') {
-        # A run through slice D3 (D2 creates, keygen, the apps and the driver job) on its own fake ARM.
+        [switch]$WithoutDrv, [string]$JobOperationKind = 'AzureAsyncOperation', [switch]$JobEtag) {
+        # A run through slice D3 (D2 creates, keygen, the apps and the driver job) on its own fake ARM. -JobEtag gives its
+        # jobs the ETag a Failed create's retry needs; a live job carries none (M7).
         $arm = New-VLiteS8FakeArm
         $arm.JobCreateFailures = $JobFailures
         $arm.JobCreateOperationKind = $JobOperationKind
+        $arm.JobEtag = [bool]$JobEtag
         $transport = New-VLiteS8ArmTransport -Send $arm.Send -OwnedIds $f2gOwned -RunTokens @($runId) -Sleep { param($Seconds) } `
             -PollSeconds $PollSeconds -DeadlineSeconds $Deadline
         $baseline = Read-VLiteS8Baseline $f2gPlan $transport
@@ -7931,9 +7934,9 @@ try {
         }
         Assert ((Read-VLiteS8Ledger $Run.Path $f2gPlan).Count -eq $Run.Ledger.Count) 'Job retry: ledger cannot reload attempts'
     }
-    $retryDrv = New-F2gRun 'retry-drv' -JobFailures 1
+    $retryDrv = New-F2gRun 'retry-drv' -JobFailures 1 -JobEtag
     Assert-JobRetryEvidence $retryDrv $jobId 1
-    $retryLocation = New-F2gRun 'retry-location' -JobFailures 1 -JobOperationKind Location
+    $retryLocation = New-F2gRun 'retry-location' -JobFailures 1 -JobOperationKind Location -JobEtag
     $locationAttempts = @($retryLocation.Ledger | Where-Object { $_.resourceId -ceq $jobId })
     Assert ($locationAttempts.Count -eq 2 -and $locationAttempts[0].jobCreate.outcome -ceq 'Failed' -and
         $locationAttempts[0].jobCreate.operationBody -ceq 'operation complete' -and
@@ -7941,12 +7944,26 @@ try {
         $locationAttempts[0].jobCreate.readbackBody -match '"triggerType":\s*"Schedule"' -and $locationAttempts[1].jobCreate.matched) `
         'Job retry: Location failed resource outcome or opaque terminal body was lost'
     Assert ((Read-VLiteS8Ledger $retryLocation.Path $f2gPlan).Count -eq $retryLocation.Ledger.Count) 'Job retry: opaque Location evidence cannot reload'
-    $retryStep = New-F2gRun 'retry-step'
+    $retryStep = New-F2gRun 'retry-step' -JobEtag
     $retryStep.Arm.JobCreateFailures = 2
     $null = Invoke-VLiteS8DriverStep $f2gPlan $retryStep.Ledger 'show' @{} $retryStep.Material $retryStep.Transport $retryStep.Persist
     Assert-JobRetryEvidence $retryStep $f2gJob.show 2
     Assert (@($retryStep.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 1) 'Job retry: did not start exactly once'
-    $retryLimit = New-F2gRun 'retry-limit'
+    # M7 (the shape probe, 2026-12-08): a live job carries no ETag, so a create that ends Failed is never retried. The run
+    # stops before any DELETE or start of it, and normal cleanup deletes it by exact ID with no If-Match.
+    $retryNoEtag = New-F2gRun 'retry-no-etag'
+    $retryNoEtag.Arm.JobCreateFailures = 1
+    Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryNoEtag.Ledger 'show' @{} $retryNoEtag.Material $retryNoEtag.Transport $retryNoEtag.Persist } `
+        '\Ajob retry requires the failed job ETag; no re-create\z'
+    $noEtagWrites = @($retryNoEtag.Arm.Requests | Where-Object { $_.path -clike "$($f2gJob.show)[?]*" -and $_.method -cne 'GET' } | ForEach-Object { $_.method })
+    $noEtagOps = @($retryNoEtag.Ledger | Where-Object { $_.resourceId -ceq $f2gJob.show })
+    Assert (($noEtagWrites -join ',') -ceq 'PUT' -and $noEtagOps.Count -eq 1 -and $noEtagOps[0].jobCreate.outcome -ceq 'Failed' -and
+        [string]::IsNullOrEmpty([string]$noEtagOps[0].etag)) "M7: a Failed job create with no ETag was retried, deleted or started: $($noEtagWrites -join ',')"
+    Remove-VLiteS8Run $f2gPlan $retryNoEtag.Ledger $retryNoEtag.Baseline $retryNoEtag.Transport $f2gCleanup $retryNoEtag.Persist
+    $noEtagDeletes = @($retryNoEtag.Arm.Requests | Where-Object { $_.path -clike "$($f2gJob.show)[?]*" -and $_.method -ceq 'DELETE' })
+    Assert ($noEtagDeletes.Count -eq 1 -and -not $noEtagDeletes[0].headers.Contains('If-Match') -and -not $retryNoEtag.Arm.Items.ContainsKey($f2gJob.show)) `
+        'M7: cleanup did not delete the Failed job by exact ID, once, with no If-Match'
+    $retryLimit = New-F2gRun 'retry-limit' -JobEtag
     $retryLimit.Arm.JobCreateFailures = 4
     Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryLimit.Ledger 'show' @{} $retryLimit.Material $retryLimit.Transport $retryLimit.Persist } `
         'job create Failed after three attempts; the run stops and normal cleanup deletes it by exact ID'
@@ -7967,7 +7984,7 @@ try {
     Assert (@($retryMismatch.Arm.Requests | Where-Object { $_.method -ceq 'POST' }).Count -eq 0) 'Job retry: mismatched drv started'
     Remove-VLiteS8Run $f2gPlan $retryMismatch.Ledger $retryMismatch.Baseline $retryMismatch.Transport $f2gCleanup $retryMismatch.Persist
     Assert (-not $retryMismatch.Arm.Items.ContainsKey($jobId)) 'Job retry: mismatched drv was not cleaned up'
-    $retryNo404 = New-F2gRun 'retry-no-404'
+    $retryNo404 = New-F2gRun 'retry-no-404' -JobEtag
     $retryNo404.Arm.JobCreateFailures = 1
     $retryInner = $retryNo404.Transport
     $retryFlags = @{ deleted = $false }
@@ -7995,7 +8012,7 @@ try {
     Refuses { Invoke-VLiteS8DriverStep $f2gPlan $retryUnknown.Ledger 'show' @{} $retryUnknown.Material $retryUnknown.Transport $retryUnknown.Persist } 'Unknown.*no retry'
     Assert ((Get-D2Op $retryUnknown $f2gJob.show).result -ceq 'Unknown' -and
         @($retryUnknown.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path -clike "$($f2gJob.show)[?]*" }).Count -eq 1) 'Job retry: Unknown was retried'
-    $retryUnknownOperation = New-F2gRun 'retry-unknown-operation'
+    $retryUnknownOperation = New-F2gRun 'retry-unknown-operation' -JobEtag
     $retryUnknownOperation.Arm.JobCreateFailures = 1
     $retryUnknownOperation.Arm.Hooks.Add(@{ method = 'PUT'; path = "$($f2gJob.show)[?]*"; times = 1; after = $true
         action = { param($Arm) foreach ($op in $Arm.Operations.Values) { $op.outcome = 'Unknown' } } })
@@ -8046,7 +8063,7 @@ try {
         Assert (($branch | ForEach-Object { "$($_.method) $($_.purpose)" }) -join ',' -ceq
             'GET readback,DELETE delete,GET until-operation-terminal,GET until-absent,GET absence,GET absence,PUT create,GET until-operation-terminal,GET until-present,GET readback') 'Job retry: missing planned request'
     }
-    $retryAccepted = New-F2gRun 'retry-accepted-crash' -WithoutDrv
+    $retryAccepted = New-F2gRun 'retry-accepted-crash' -WithoutDrv -JobEtag
     $retryAccepted.Arm.JobCreateFailures = 1
     $acceptedWriter = $retryAccepted.Persist
     $acceptedCrash = @{ once = $true }
