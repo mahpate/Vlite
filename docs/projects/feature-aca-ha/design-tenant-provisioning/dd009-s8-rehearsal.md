@@ -166,8 +166,10 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
 **Approved inputs** (the coordinator, on the user's behalf, 2026-12-05):
 - **`configurations.capacity`** is exactly this record: 408 ASCII bytes, no BOM and no newline, SHA-256
   `91b7fc83d5ad2aee9971c7afeb4b8d6fc2a49cdcb812276f01666942c94e3103`. It carries the qualify suite's 0.5 vCPU values
-  under a profile ID that no fixture or product test uses. The campaign uses the same bytes, and the approval batch adds
-  this hash to W1b's `approved_records`.
+  under a profile ID that no fixture or product test uses. The campaign uses the same bytes. W1b
+  (`s8-acceptor-policy.json`) stays the draft through batch 73 and go-2, which run no `Run`: only `Run`'s start check
+  reads it, and `Image` and `Rehearsal` are exempt. The coordinator approves it with Run's composition in batch 74,
+  adding this hash to its `approved_records` (the coordinator, 2026-12-07).
 
   ```
   {"schema":"vlite.s8-capacity-record/1","measurement_profile_id":"vlite-s8-aca-0p5cpu.1","budget_bytes":1073741824,"overhead_bytes":4194304,"free_reserve_bytes":134217728,"largest_spool_bytes":83886080,"restore_envelope":{"max_database_bytes":67108864,"max_bundle_bytes":16777216,"max_replay_segment_bytes":8388608,"max_restored_bytes":100663296,"additional_peak_bytes":268435456,"additional_peak_inodes":64}}
@@ -192,8 +194,8 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   runs to the foundation's planned stop rather than the checkpoint's, so C3 and C4 run before the campaign; a rehearsal
   is still never evidence. go-2 names Image and Rehearsal only (the coordinator's ruling (b), 2026-12-07): Rehearsal
   with the approval to the CANDIDATE foundation stop, then cleanup and postflight, and no Run, whose composition is
-  batch 74's. The campaign gets a fresh pin at the approval batch's HA SHA if that batch changes any file of the
-  closure.
+  batch 74's. The campaign's run then gets a fresh pin at batch 74's landed HA SHA, since Run's composition changes the
+  closure (QDW's load list and Run's call site) and W1a is regenerated with it.
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
