@@ -1,7 +1,9 @@
 # DD-009 S8 offline safety hardening
 
-Live qualification is **INCOMPLETE and unauthorized**. `Image` and `Run` still return
-`S8_REFUSED` with `VLiteS8LiveRefusal`, including when the exclusive-use attestation is supplied.
+Live qualification is **INCOMPLETE and unauthorized**. When this hardening landed, `Image` and `Run` returned
+`S8_REFUSED` with `VLiteS8LiveRefusal`, including when the exclusive-use attestation was supplied. Since then `Image`
+and `Rehearsal` (R2) and `Run` (batch 74, S3's `Invoke-VLiteS8RunMode`) are wired, and each refuses before any Azure
+call until the go for its mode ([`dd009-s8-readiness.md`](dd009-s8-readiness.md), section 2).
 This change neither provisions resources nor authorizes a rehearsal.
 
 ## Implemented rulings
