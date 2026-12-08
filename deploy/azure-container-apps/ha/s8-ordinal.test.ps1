@@ -17,8 +17,8 @@ $pendingFrozen = @('qualify-disposable-writer.ps1', 's8-arm-transport.ps1', 's8-
 # the same commit, and R6 moves a pending module here when it converts it.
 $scanned = @('s8-acceptor-policy.ps1', 's8-build.ps1', 's8-campaign-seams.ps1', 's8-campaign.ps1', 's8-capacity.ps1',
     's8-cleanup.ps1', 's8-d9-candidate.ps1', 's8-d9-prerequisites.ps1', 's8-d9-step.ps1', 's8-disposable-writer-evidence.ps1',
-    's8-evidence-dir.ps1', 's8-evidence-export.ps1', 's8-foundation.ps1', 's8-github-capture.ps1', 's8-go.ps1',
-    's8-image-help.ps1', 's8-image.ps1', 's8-producer-policy.ps1', 's8-rehearsal.ps1', 's8-s7-provenance.ps1',
+    's8-evidence-dir.ps1', 's8-evidence-export.ps1', 's8-foundation.ps1', 's8-github-capture.ps1', 's8-github-replay.ps1', 's8-go.ps1',
+    's8-image-help.ps1', 's8-image.ps1', 's8-producer-policy.ps1', 's8-rehearsal.ps1', 's8-run-composition.ps1', 's8-s7-provenance.ps1',
     's8-safety-probes.ps1', 's8-scenarios.ps1', 's8-successor-route.ps1')
 $exemptionPins = @{}
 $script:Checks = 0
