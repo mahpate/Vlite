@@ -468,7 +468,11 @@ function Get-VLiteS8CampaignS802($Apps, $Plan, $Lines, $Capacity) {
         # unreadable one makes the row INCOMPLETE. A rule broken in a readback that was read is an observed violation, and
         # no later read can undo it. A readback without its template or configuration is unreadable, never a FAIL (the
         # coordinator's ruling, the same review). The row records the roles of each, and answers for the first in order.
-        if ($Apps -isnot [Collections.IDictionary] -or $null -eq $Apps[$role]) {
+        # E-N1 (coordinator, the review of 750c2554): Apps has an entry for each role the campaign read, with no readback
+        # ($null) when the answer isn't one JSON object (ConvertFrom-VLiteS8CampaignRead). That role is unreadable, as one
+        # whose readback lacks its template or configuration is: Test-VLiteS8CampaignApp gives neither a verdict. Only a
+        # role with no entry, never read, is unread.
+        if ($Apps -isnot [Collections.IDictionary] -or -not $Apps.Contains($role)) {
             $unread.Add($role); if ($null -eq $missing) { $missing = "no readback of $role" }; continue
         }
         $found = Test-VLiteS8CampaignApp $Apps[$role] $role $Plan
@@ -1732,6 +1736,8 @@ function Invoke-VLiteS8Campaign {
             } else { Add-VLiteS8CampaignEvidence $read802 $seedRead }
             $apps = @{}
             foreach ($role in @('w0', 'gw')) {
+                # Each role read keeps its entry, $null when its answer isn't one JSON object, so S8-02 records it as
+                # unreadable; a role never read has none, and is unread (E-N1, the review of 750c2554).
                 $apps[$role] = ConvertFrom-VLiteS8CampaignRead (Invoke-VLiteS8CampaignSeam $read802 $Seams.ArmGet @{ kind = 'app'; role = $role })
                 # Ruling 2 (coordinator, the review of 75c4e78b): S8-02's judgment over the readbacks so far, which a stop
                 # consults: a rule broken in a readback that was read stands.

@@ -77,7 +77,7 @@ $mutantTable = [ordered]@{
     appFlagPair = @('-not (Test-VLiteS8ArgPair $arguments ''--writer-image-capacity-file'' $script:VLiteS8CapacityFilePath)) {', '$false) {')
     appGwFlag = @('} elseif ($flags -ne 0) {', '} elseif ($false) {')
     appOnce = @('if (-not $violations.Contains($Rule)) { $violations.Add($Rule) }', '$violations.Add($Rule)')
-    s802Readback = @('if ($Apps -isnot [Collections.IDictionary] -or $null -eq $Apps[$role]) {', 'if ($Apps -isnot [Collections.IDictionary]) {')
+    s802Readback = @('if ($Apps -isnot [Collections.IDictionary] -or -not $Apps.Contains($role)) {', 'if ($Apps -isnot [Collections.IDictionary]) {')
     s802Violations = @('if ($violations.Count -gt 0) { return (New-VLiteS8CampaignOutcome ''FAIL''', 'if ($false) { return (New-VLiteS8CampaignOutcome ''FAIL''')
     s802Retained = @('-not [string]::Equals((Get-VLiteS8Sha256 $Capacity[''fileBytes'']), $file[''raw_sha256''], [StringComparison]::Ordinal)) {', '$false) {')
     s802BaseMissing = @('$reaching = @($script:VLiteS8CampaignMissing, $script:VLiteS8CampaignClaimed, $script:VLiteS8CampaignBaseMissing)', '$reaching = @($script:VLiteS8CampaignMissing, $script:VLiteS8CampaignClaimed)')
@@ -96,6 +96,12 @@ $mutantTable = [ordered]@{
     s802UnreadableRecord = @('$unreadable.Add($role); if', '$null = $role; if')
     s802UnreadableFirst = @('if ($null -eq $missing) { $missing = "an unreadable readback of $role" }', '$missing = "an unreadable readback of $role"')
     s802UnreadableFail = @('if ($null -eq $found) { $unreadable.Add($role);', 'if ($null -eq $found) { $violations.Add("$role is unreadable");')
+    # E-N1 (the review of 750c2554): a role the campaign read whose answer isn't one JSON object is unreadable, not unread:
+    # S8-02 mapping it back to unread, the campaign dropping its entry, and the message swapped.
+    s802AnswerUnread = @('-or -not $Apps.Contains($role)) {', '-or $null -eq $Apps[$role]) {')
+    campaignAppAnswer = @('$apps[$role] = ConvertFrom-VLiteS8CampaignRead (Invoke-VLiteS8CampaignSeam $read802 $Seams.ArmGet @{ kind = ''app''; role = $role })',
+        '$readback = ConvertFrom-VLiteS8CampaignRead (Invoke-VLiteS8CampaignSeam $read802 $Seams.ArmGet @{ kind = ''app''; role = $role }); if ($null -ne $readback) { $apps[$role] = $readback }')
+    s802UnreadableMessage = @('if ($null -eq $missing) { $missing = "an unreadable readback of $role" }', 'if ($null -eq $missing) { $missing = "no readback of $role" }')
     # The coordinator's ruling (the review of 75c4e78b): a 200 readback without its template or configuration is unreadable
     # for its role, never a broken rule.
     appUnreadableFail = @(('        return $null' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'), ('        return ,@("$label readback has no template or configuration")' + "`n" + '    }' + "`n" + '    if ($App[''id''] -isnot [string]'))
@@ -1394,6 +1400,18 @@ foreach ($case in @(@(@{ w0 = $noTemplate; gw = $apps.gw }, 'INCOMPLETE: an unre
     $s802 = Get-VLiteS8CampaignS802 $case[0] $plan $started $capacity
     Same "$($s802.status): $($s802.reason) | [$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] [$(@($s802.observations.violations) -join '|')]" $case[1] "S8-02 over $(@($case[0].Keys | Sort-Object) -join ' and '): $($case[1])"
 }
+# E-N1 (coordinator, the review of 750c2554): a role the campaign read has an entry, with no readback ($null) when its
+# answer isn't one JSON object, and it is unreadable; only a role with no entry, never read, is unread.
+foreach ($case in @(@(@{ w0 = $null; gw = $apps.gw }, 'INCOMPLETE: an unreadable readback of w0 | [] [w0] []'),
+        @(@{ w0 = $apps.w0; gw = $null }, 'INCOMPLETE: an unreadable readback of gw | [] [gw] []'),
+        @(@{ w0 = $null; gw = $null }, 'INCOMPLETE: an unreadable readback of w0 | [] [w0,gw] []'),
+        @(@{ gw = $null }, 'INCOMPLETE: no readback of w0 | [w0] [gw] []'),
+        @(@{ w0 = $null }, 'INCOMPLETE: an unreadable readback of w0 | [gw] [w0] []'),
+        @(@{ w0 = $null; gw = $brokenGw }, 'FAIL: a private-volume, no-key or capacity rule is broken | [] [w0] [the live gw must use only its run identity]'))) {
+    $s802 = Get-VLiteS8CampaignS802 $case[0] $plan $started $capacity
+    $readRoles = @(foreach ($role in @($case[0].Keys | Sort-Object)) { if ($null -eq $case[0][$role]) { "$role (read, no readback)" } else { $role } }) -join ' and '
+    Same "$($s802.status): $($s802.reason) | [$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] [$(@($s802.observations.violations) -join '|')]" $case[1] "S8-02 over $readRoles (E-N1): $($case[1])"
+}
 foreach ($bad in @($null, @{}, @{ file = @{ raw_sha256 = ('0' * 64) }; fileBytes = $fileBytes }, @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes).ToUpperInvariant() }; fileBytes = $fileBytes },
         @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes) } }, @{ file = @{ raw_sha256 = (Get-VLiteS8Sha256 $fileBytes) }; fileBytes = 'bytes' })) {
     Same-Row (Get-VLiteS8CampaignS802 $apps $plan $started $bad) 'INCOMPLETE' 'phase 2''s capacity file is not retained' 'S8-02 without its capacity file'
@@ -2686,8 +2704,11 @@ $campaignSeams = @{
     }
     ArmGet = { param($Request)
         if ($Request.kind -ceq 'app') {
-            # The world's appEdit knob may change a readback, so it breaks a rule; appTicks pass on the clock per read.
+            # The world's appEdit knob may change a readback, so it breaks a rule; appTicks pass on the clock per read. Its
+            # appAnswers knob may answer a role's read otherwise: a 200 whose body is no JSON object, another status, or no
+            # answer (E-N1).
             $script:CW.clock = $script:CW.clock.AddTicks($script:CW.appTicks)
+            if ($script:CW.appAnswers -is [Collections.IDictionary] -and $script:CW.appAnswers.Contains($Request.role)) { return $script:CW.appAnswers[$Request.role] }
             $app = New-AppReadback $Request.role
             if ($script:CW.appEdit -is [scriptblock]) { & $script:CW.appEdit $Request.role $app }
             return (New-Read $app)
@@ -2747,7 +2768,7 @@ function New-CampaignWorld([hashtable]$Script, [int]$NotReady = 25) {
         ledger = [Collections.Generic.List[object]]::new(); executions = @{}; current = $null; phase = ''; stopAt = ''; liveBroken = $false
         d9 = @{ acceptance = @{ name = 'acceptance' } }; pre = $preT; post = $postT; posts = 0; deactivated = $false; s801Readable = $false; faultable = $false; s801Rows = @()
         faultNoStatus = $false; gateSeconds = 0; gateTicks = 0; s801Hold = 0; drain = 0; refs = [Collections.Generic.List[string]]::new(); stepForeign = $false
-        listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null; appEdit = $null; appTicks = 0 }
+        listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null; appEdit = $null; appTicks = 0; appAnswers = $null }
     $campaignSeams.Retention = New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType)
         $script:CW.published.Add([ordered]@{ name = $Name; bytes = $Bytes; type = $MediaType }); return ('"0x8DD' + $script:CW.published.Count + '"') }
 }
@@ -3251,6 +3272,18 @@ $stop = 's8_campaign_stopped: S8-02: s8_campaign_seam_refused: ArmGet'
 $run = Invoke-KeptCampaign $happy { $script:CW.appEdit = { param($Role, $App) if ($Role -ceq 'w0') { $App.identity.type = 'SystemAssigned' } } } 'ArmGet' 2
 Same "$($run.message) | $(Format-Stopped $run 'S8-02') | $(@($run.byRow['S8-02'].observations.violations) -join '|') | [$($run.lost -join ',')]" (
     "$stop | FAIL (a private-volume, no-key or capacity rule is broken; then $stop) [console-1,arm-1] | the live w0 must use only its run identity | []") 'S8-02''s broken w0 rule stands when gw''s read throws (ruling 2)'
+# E-N1 (coordinator, the review of 750c2554): a role the campaign read whose answer isn't one JSON object is unreadable, not
+# unread: a 200 with [1] or x, on gw and on w0. S8-02 is INCOMPLETE, it lists that read, and the campaign goes on. Only a
+# role never read, as gw when its read throws (above), is unread. S2's reading: another status and no answer are
+# unreadable too, as row 14's reader takes them.
+foreach ($case in @(@('gw', (New-Read '[1]'), '[1]'), @('gw', (New-Read 'x'), 'x'), @('w0', (New-Read '[1]'), '[1]'), @('w0', (New-Read 'x'), 'x'),
+        @('gw', (New-Read '{"error":{"code":"ContainerAppNotFound"}}' 404), 'a 404'), @('w0', @{}, 'no answer'))) {
+    $run = Invoke-KeptCampaign $happy { $script:CW.appAnswers = @{}; $script:CW.appAnswers[$case[0]] = $case[1] }
+    $s802 = $run.byRow['S8-02']
+    Same ("[$($run.message)] $($s802.status): $($s802.reason) | [$(@($s802.observations.unread) -join ',')] [$(@($s802.observations.unreadable) -join ',')] " +
+        "[$(@($s802.observations.violations) -join '|')] | [$(@($s802.evidence) -join ',')] | $($run.byRow['S8-03'].status) | [$($run.lost -join ',')]") (
+        "[] INCOMPLETE: an unreadable readback of $($case[0]) | [] [$($case[0])] [] | [console-1,arm-1,arm-2] | PASS | []") "the campaign reads $($case[0])'s app and gets $($case[2]): unreadable, not unread (E-N1)"
+}
 # C5 (the review of 2fe27f76): a stop inside a retried work run's second readiness keeps both runs' reads in S8-04.
 $run = Invoke-KeptCampaign $retriedWork {} 'ReadReplicas' 33
 Same "$($run.message) | $(Format-Stopped $run 'S8-04') | $(Format-Stopped $run 'S8-03') | [$($run.lost -join ',')]" ('s8_campaign_stopped: transfer: s8_campaign_seam_refused: ReadReplicas | ' +
