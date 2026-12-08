@@ -5,6 +5,10 @@ The rulings are in that note's section 9, and the Q13 budget in its section 10. 
 the note (`312b7f14`), then batch 73's head `fb77f974` merged (`fa24fea7`), then this slice. A bare file name is in
 `deploy/azure-container-apps/ha/`.
 
+There are two deliveries. Delivery A (`6b93849f`), the composition and the replay, runs from "What it adds" to
+"Residuals and handoffs". Delivery B, Run mode, the d9 reads and the six review fixes, is the last section, "Delivery B".
+Where B moved a piece from the CI child to S3, B's text supersedes A's.
+
 ## What it adds
 
 - **`s8-github-replay.ps1`** (new). The capture document `vlite.s8-github-capture/1`, the memoizing recorder, the
@@ -259,3 +263,425 @@ casts the result instead: `[string[]](Get-VLiteS8D9QueryUrls $Plan)`.
   once QDW loads the modules. Run passes R4's W1b bytes as `-AcceptorPolicy` and R3's W1a bytes as `-ProducerPolicy`.
 - **The note's residuals:** the signed redirect URL, unreferenced objects, the mutable CI run, Run's unprobed grants
   (Q11), and the window as a gate rather than a guarantee (Q13).
+
+## Delivery B: Run mode, the d9 reads and the six review fixes
+
+S3, 2026-12-07. Both reviews of `6b93849f` came back. The coordinator's code review was CLEAR, with no Critical, High or
+Medium finding, and S2's cross-review against the campaign contract found that it HOLDS. The coordinator routed six
+fixes from them. It also moved two pieces from the CI child to S3: Run's sequence, R0 to R14 (the note's sections 4.2
+and 4.3), and the d9 reads in Plan and scope (sections 5.3 and 5.4). Then it added one check to R2: a run folder too
+long for the export refuses. This delivery is on `mahpate-ha-s3-run-composition` after `6b93849f`, with batch 73's head
+`9f0014d8` merged.
+
+### What it adds
+
+- **`s8-run-mode.ps1`** (new). `Invoke-VLiteS8RunMode` (`:309`) is R0 to R14 and section 4.3's outcomes, in the
+  rehearsal's shape (`Invoke-VLiteS8Rehearsal`, `s8-rehearsal.ps1:443-602`). Every live part is one of 17 named seams
+  (`:79`) or an existing function, so QDW's `-Mode Run` only calls it and prints what it returns. Its other functions:
+  - `Assert-VLiteS8RunModeWired` (`:109`), R1. It checks each function a default seam calls and each one Run calls
+    itself, with the parameters Run passes it by name (`:84-107`), then the composition's own check. Every missing name
+    is in one refusal.
+  - `Get-VLiteS8RunModeSeams` (`:137`): the seams by their exact names. An unknown name, or a seam that isn't a script
+    block, refuses.
+  - `Get-VLiteS8RunEvidenceNames` (`:214`) and `Get-VLiteS8RunExportPathLength` (`:234`): R2's bound for the export's
+    paths, the coordinator's addition (below).
+  - `Get-VLiteS8RunModeLanded` (`:250`): R5's landed list (F2 below).
+  - `Get-VLiteS8RunModeRows` (`:263`): section 4.3's `rows=`, the campaign's rows counted per status.
+  - `Get-VLiteS8RunModeExitCode` (`:284`): Q9's exit code, the one place the CLI's exit comes from.
+- **`s8-plan-commands.ps1`.** `Get-VLiteS8D9QueryUrls` (`:797`) builds d9's four read templates: for each job of d9's
+  pool in plan order, the accepted marker's read, then the refused marker's. The plan's d9 jobs must be exactly that
+  pool, numbered from 0 (`$script:VLiteS8D9QueryRefusal`, `:795`).
+  - The template rules move out of `Get-VLiteS8CampaignScopeQueryUrls` into `Get-VLiteS8ScopeQueryTemplate` (`:739`),
+    which both builders call.
+  - `Get-VLiteS8CampaignScopeQueryUrls` keeps its 18 templates (`:757`). `Assert-VLiteS8CommandScope -Campaign` admits
+    d9's four after them (`:915`), and the composition's Plan list takes them from the same function.
+  - The module stays in `s8-ordinal.test.ps1`'s frozen `$pending`, so the ordinal scan skips it. The new code compares
+    ordinally, and the suite pins that (`stepOrdinal` and `stepCase` below).
+- **The composition** (`s8-run-composition.ps1`), with the review fixes below:
+  - C0 admits `-Landed` and `-NotBeforeUtc` (`:273-274`);
+  - the foundation readback keeps the refusal it used to relabel (`:193-221`);
+  - the header says which checks are C0's, and that the campaign's own input check runs at C6.
+- **The suites.** `s8-run-mode.test.ps1` and `s8-plan-commands.test.ps1` are new, and `s8-run-composition.test.ps1`
+  grows from 251 checks to 310. Its stand-in for `Get-VLiteS8D9QueryUrls` is gone: the real one now loads with QDW.
+- **`s8-ordinal.test.ps1`.** `s8-run-mode.ps1` joins `$scanned`, which now holds 26 names, each with 0 violations.
+  `$pending` keeps its nine, and `$pendingFrozen` is unchanged.
+- **The note.** Sections 4.2 and 4.3 as built, section 5.4's d9 reads, section 7's write scope as the coordinator moved
+  it, and the cites in sections 9 and 9.1.
+
+Nothing calls `Invoke-VLiteS8RunMode` yet. QDW's Run still refuses at `VLiteS8LiveRefusal` until the CI child wires it
+(the handoffs below).
+
+### The review fixes
+
+| Fix | What changed | Pinned by | Mutants |
+|---|---|---|---|
+| F1 (S2, Medium): pin the contract offline | The suite's stub campaign calls S2's real `Assert-VLiteS8CampaignInputs`, then the real `New-VLiteS8CampaignRows`, over the composed Context and seams. The fixture's phase 2 gains what that check reads: the seed step's window, transfer-report's line and its retained reference, and the seed receipt at E=1, all under the binding's lineage. The plan gains `environmentId`, and the successor's FQDN starts with w0's app name, as CR-I8-2 requires. | `the composed Context passes the campaign's real input check (Assert-VLiteS8CampaignInputs) and its rows`. Then five pins of what the real check derived (the lineage, w0's app and the bootstrap's key; notBeforeUtc; the seed window; the route receipt's digest; transfer-report's lineage and report ID), and one row per scenario. | `lineageFromInputs`, `notBeforeWrong`, `otherAudience` |
+| F2 (S2): admit at C0 | C0 runs the campaign's own checks on `-Landed` (`New-VLiteS8CampaignRows`) and `-NotBeforeUtc` (`ConvertTo-VLiteS8CampaignTime`) before anything is gated or sent. Their refusals are the campaign's (`landed`, `time`); nothing is forked. Run's R5 passes the go's `landed` as one `string[]`: none is `@()`, and one name is a one-element array. | Seven C0 cases (no list; an unknown name; U+00AD; U+200B; no time; a time without an offset; a local time), each refusing at C0 with nothing else reached. An empty list with R8's UTC time is admitted and reaches the campaign as an empty `string[]`. Run mode's section 8 pins R5. | `landedAtC0`, `notBeforeAtC0`; Run mode's `landedRead`, `landedArray`, `landedText`, `landedCampaign`, `landedUnroll`, `landedCopy`, `compositionLanded` |
+| F3 (S2): keep the inner message | `Read-VLiteS8RunCompositionFoundation` refuses `foundation readback: <what refused>`. Its own refusals name their rule, and the store's refusal is kept as it is. No token can reach it: the store's request (`Invoke-VLiteS8EvidenceRequest`, `s8-evidence-store.ps1:354-359`) drops every sender exception unread and throws only its own fixed text. | Six Q12 cases, each with its whole message. The store's real reader over a sender whose refusal carries a token: the message is the store's own `readback`, and neither it nor the record holds the token. | `readbackInner`, `readbackOwn` |
+| F4 (S2): document and pin | No module change. A stop at gate `d9-attempt` leaves `composition.d9.attempts[i]` with outcome `started` and `n` and `job` null, and `composition.stop` names the gate. D9's real step records each attempt as started before its gated request step runs (`s8-d9-step.ps1:306-317`). By then its candidate is retained, and no request step has run. | A case through D9's real step, swapped in for its stub. | None: it pins behaviour that already held, so it isn't failing-first. `gateAttempt` still dies on the call log. |
+| Low 1: Q6 before retention | No module change: C2 already refused before retaining anything. | In both Q6 cases, `composition.retained` is `$null` and the log shows no publish. | `q6AfterRetain`, the reviewer's |
+| Low 2: the `-Log` publisher | No module change. | `producers.PublishLog` is the same object as the `-Log` publisher, and never the JSON publisher. | `logPublisher`, the reviewer's |
+
+### R2's export bound (the coordinator's addition)
+
+**Why.** The export at R13 writes each blob it lists to `<OutputRoot>\s8-evidence-export\blobs\<the name's segments>`
+(`s8-evidence-export.ps1:276`, `:280`). It refuses any local path over 240 characters (`:235`), a MAX_PATH guard. Run's
+`OutputRoot` is the run folder's next free `export-<k>` (`Invoke-VLiteS8RehearsalExport`, `s8-rehearsal.ps1:342-353`).
+So a run folder that is too long would refuse only at the export, after hours of live work. S7a found this with a long
+pool TEMP.
+
+**The bound, from code.** R2 refuses, before any Azure call, a run folder under which the longest export path would pass
+240 (`s8-run-mode.ps1:328-329`). `Get-VLiteS8RunExportPathLength` (`:234`) builds that path as the exporter does, with
+`[IO.Path]::Combine` and each name's segments:
+- **The export folder** is the last one the run can take, `export-99`: `New-VLiteS8RehearsalExportFolder` takes the
+  next free index up to `$script:VLiteS8RehearsalExportLimit`, 99 (`s8-rehearsal.ps1:50`, `:311-322`). That costs one
+  character against `export-1`.
+- **The names** come from `Get-VLiteS8RunEvidenceNames` (`s8-run-mode.ps1:214`), every form the store writes the run's
+  container under, each at its longest, under the run's prefix `s8/` (`QDW:2104-2110`):
+  - an object, `s8/objects/<64 hex>`, as the readiness probe's reserved name (`s8-evidence-store.ps1:90`): 75
+    characters;
+  - each request of the request-step table and the two fixed names, through the store's own
+    `Get-VLiteS8EvidenceFixedNames` (`:336-352`): at most 33;
+  - a revocation marker, `s8/control/v1/revoked/<64 hex>.json`, built and checked against the store's
+    `$script:VLiteS8EvidenceRevokedPattern` (`:98`): 91, the longest.
+
+  The product's consumed markers, `s8/requests/v1/consumed/<step>/<n>.json` (`drv_request.rs:392`), are at most 37.
+  The function refuses `s8_run_refused: evidence names` if the prefix, the reserved name or the pattern isn't loaded as
+  a non-empty string, or if the pattern no longer admits its marker.
+- **The arithmetic.** After the run folder come `\export-99` (10), `\s8-evidence-export` (19), `\blobs` (6) and
+  `\s8\control\v1\revoked\<64 hex>.json` (92): 127 characters. A run folder of up to 113 characters fits, and 114 or
+  more refuses.
+- **The margin.** A run folder like `Q:\vlite-s8-runs\<run ID>`, go-1b's shape, is 29 characters, 84 under the bound.
+  The suite's own run folders sit under `<TEMP>\vlite-s8-rm-<12 hex>\runs\<run ID>`, 43 characters after TEMP. Its
+  113-character fixture folder needs a root name of at least 5 characters, so the suite needs a TEMP of at most 69
+  characters; a longer one fails that fixture's own check, by name.
+
+**Pinned against the exporter itself.** Under a 113-character folder's `export-99`, the real
+`Assert-VLiteS8EvidenceExportNames` admits all 18 names, with its longest path exactly 240, and the real
+`Get-VLiteS8EvidenceExportClass` classes each one as the run's. Under a 114-character folder's, it refuses `name`. So if
+the exporter's bound changes, or its layout's length does, the suite fails.
+
+**The refusal** is `s8_run_refused: the run folder is too long for the evidence export: its longest export path would be
+<n> characters, and the export refuses one over 240 (s8-evidence-export.ps1)`.
+
+### The suites
+
+#### `s8-run-mode.test.ps1`: 612 checks
+
+The suite runs offline, over recording seams, in an admitted private run folder under the temp directory that a
+`finally` removes. Its scratch folder's name is short (`vlite-s8-rm-` and 12 hex), so every run folder in it stays well
+under R2's export bound. The inputs have s8-inputs version 9's shape, with `ciEvidence`. The `Validate` seam stands in
+for `Test-VLiteS8Inputs`, whose v9 admission S7a lands at assembly.
+1. **R0.** Without the attestation, Run refuses first, says the group isn't attested, and writes nothing. No transport
+   refuses.
+2. **The seams.** The 17 names, in order. An unknown name refuses: `Bogus`, `validate`, and `Validate` with U+00AD or
+   U+200B. So does a seam that isn't a script block. The `Senders` seam is phase 2's own, and it refuses without them.
+3. **The default seams.** Each calls its live function with Run's arguments and nothing else. `Test-VLiteS8Go` is
+   called with `-Mode Run`, `New-VLiteS8EvidenceSender` with `-Log`, and cleanup with the two observations. The default
+   clock is UTC.
+4. **R1.** This checkout is wired. R1's table is derived from the module's syntax tree: exactly the functions it calls
+   from elsewhere, each once, and exactly the parameters it passes each one by name. Only phase 2 and the composition
+   take splatted arguments, and their keys are checked against the real functions' parameters. A missing function or
+   parameter is named, all in one refusal, with the composition's missing names joined in, and a replaced seam needs
+   nothing. At the run, with every seam replaced, a missing function Run calls itself still refuses.
+5. **R2.** Fourteen refusals:
+   - an ordinary folder, one named by the run, a misnamed folder, inputs that aren't a map, and a private folder in a
+     checkout;
+   - a rerun after a phase-2 result, a campaign, a run or a rehearsal, or over a `run.json` folder;
+   - an existing or empty ledger path, a ledger outside the run folder, or one in a folder inside it.
+
+   A refused rerun writes nothing. Then the export bound (the coordinator's addition, below):
+   - a run folder of 113 characters, whose longest export path is exactly 240, is admitted and runs to the end;
+   - one of 114 refuses before anything else, with nothing written;
+   - the names are exactly the 18 the store's tables give (an object, the 14 requests of the step table, the two fixed
+     names and a revocation marker), and the export classes each one as the run's;
+   - under a 113-character folder's `export-99`, the exporter's own name check (`Assert-VLiteS8EvidenceExportNames`)
+     admits all of them, with its longest path exactly 240. Under a 114-character folder's, it refuses `name`;
+   - the names refuse when the evidence prefix, the reserved object name or the revocation pattern isn't loaded as
+     expected.
+6. **R3.** Invalid inputs with their reasons, a malformed validation, and one without a verdict. No approval, or the
+   approval's name with U+00AD. No `ciEvidence`, or its name with U+200B, with U+00AD or in another case. W1a refused,
+   as text, or empty. W1a is read at the approval the inputs name.
+7. **R4.** A draft W1b (`Assert-VLiteS8CapacityListed`'s refusal), or W1b empty or as text. The listing is asked for
+   the candidate and the capacity record's SHA-256. The real reader returns W1b's blob at a commit byte for byte. It
+   refuses a malformed commit, a commit without W1b, one in capitals, and one with U+00AD.
+8. **R5.**
+   - Refused: a go refusal; a go result without `landed`, with `Landed`, or with `landed` as text, a number or a null;
+     and no go result.
+   - A landed name the campaign doesn't know, or one with U+00AD or U+200B, refuses with the campaign's refusal.
+   - The go is asked for the candidate, at the clock's time.
+   - Nothing landed reaches the composition and `run.json` as an empty `string[]`, and one name as a one-element
+     `string[]`. Two names arrive in order, as a copy.
+9. **R6.** A capture's refusal, a capture that isn't a map, and a producer's refusal. The capture is read from the run
+   folder, as `ciEvidence` pins it, for the candidate. The producers replay that capture against W1b.
+10. **R7 and R8.** A baseline mismatch, active seconds of zero or as text, no cleanup seconds, malformed senders, no
+    log evidence sender, no run-actor probe, and a clock without UTC.
+11. **The whole run.** It ends done and planned, with the campaign done and cleanup done, and exits 0.
+    - The rows are counted in the campaign's order. R0 to R13 run in order, and `azureCalls` counts all six ARM
+      requests.
+    - The folder holds the three files, the export and the ledger. The result names each file by its SHA-256.
+    - Phase 2 and the composition each take exactly R1's arguments, never `-AllowNoProducerPolicy`. Their senders and
+      probe are built for Run and the candidate, and they share the window's one gate.
+    - `campaign.json` is the composition's record.
+    - `run.json` keeps the go, the landed names, the capture by its hash and none of its URLs, the window, the stop,
+      the files, the export, the observations, the cleanup time and the outcome.
+12. **Every other outcome.**
+    - FAIL rows exit 2. An unknown status exits 1. The campaign's stop exits 1, with its rows kept.
+    - The campaign's, the composition's and a producer's refusals are `refused`, and so is a stop spelled with U+00AD.
+      So is a window spent at the composition's first gate.
+    - Five unplanned stops, none of which runs the composition: the checkpoint's stop, another stop, phase 2 returning,
+      the foundation's stop with U+200B, and a window spent in phase 2.
+    - An unpersisted phase-2 result. No ledger, which leaves phase 1's cleanup. Cleanup refused, and an unreadable
+      ledger. No export unless cleanup requires one, and a running execution observed.
+    - An unforeseen failure after phase 2 is a reason under `unexpected`, never a throw, and `run.json` is still
+      written. A caller's null record is replaced.
+    - A cleanup over its allowance is recorded, and one of exactly 7200 s is no overrun.
+13. **The exit code and the rows.** Twenty results, each changing one thing in the done run, and two results that aren't
+    maps. The rows are counted in the campaign's status order, then any other status as first seen.
+
+#### `s8-plan-commands.test.ps1`: 82 checks
+
+The suite runs offline, over a phase-2 plan built from the run's own tables as `New-VLiteS8Plan` builds them, with the
+approval Run requires:
+1. **The builder.** `Get-VLiteS8D9QueryUrls` exists, and its two markers are S5's d9-accept contract's
+   (`$script:VLiteS8D9StepContract`), the accepted one first.
+2. **The templates.** There are four: d9-0's, then d9-1's, each the accepted marker's, then the refused one's. Each
+   reads its job and its one marker only, names its execution once, and ends with its timespan.
+3. **What the D9 step sends.** Each template, filled in, is the URL `New-VLiteS8D9StepReader` sends for that job after
+   that final status: its one GET, with the execution and the timespan in place.
+4. **The pool.** Refused: a plan without d9-1, with no d9 job, with a third, with d9's jobs out of order, with one
+   numbered as text, or with one without its name. An entry whose step is `D9`, or `d9` with U+00AD, U+200B or a
+   trailing space, isn't d9's, so the pool stands.
+5. **The template rules.** A d9 query naming its execution twice, or not at all, refuses, and so does a d9 URL with a
+   placeholder of its own.
+6. **The scope.**
+   - The composition's commands pass `Assert-VLiteS8CommandScope` under `-Campaign`, alone and with the campaign's own.
+     Without `-Campaign`, or under `-Rehearsal`, they refuse at d9's first read.
+   - `Get-VLiteS8CampaignScopeQueryUrls` still returns its 18.
+   - Eight d9 reads refuse under `-Campaign`: one read for both markers, d9's line on work's job, every line of d9's
+     execution, another workspace, a fixed timespan, the job as a placeholder too, and U+00AD or U+200B in the URL.
+
+#### `s8-run-composition.test.ps1`: 310 checks
+
+251 before. The new checks are the review fixes' pins above: section 2's happy path now passes the campaign's real input
+check, section 4 gains F2's cases, section 5 gains F3's, L1's and the token case, and section 8 gains F4's.
+
+### Red first (B)
+
+Each suite stops at its first failure, so a red run shows only the first failing case; the mutants are the per-check
+evidence.
+
+| Run | Against | Result, on pwsh and 5.1 alike |
+|---|---|---|
+| Run mode | a stub of the module's five entry points, each doing nothing, through the suite's `-ModulePath` | exit 1 at section 1's first check: `R0: without the attestation, Run refuses (got '', wanted 'S8_REFUSED')` |
+| `s8-plan-commands` | the new suite, against the module at `6b93849f` in a detached worktree | exit 1 at section 1: `Get-VLiteS8D9QueryUrls is defined (s8-plan-commands.ps1)` |
+| composition, F2 | the new suite, against the module at `6b93849f` with the new `s8-plan-commands.ps1` | exit 1 at the first F2 case: `no landed list: reached (got 'C0,C1,C2,C3,C4,C5,C6', wanted 'C0')` |
+| composition, F1 | the real input check in the stub campaign, before the fixture had phase 2's seed, report and receipt | exit 1 at section 2's first check: `the composed Context passes the campaign's real input check (Assert-VLiteS8CampaignInputs) and its rows (got 's8_campaign_refused: seed window', wanted '')` |
+| L1 and L2 | the reviewer's `q6AfterRetain` and `logPublisher`, against the suite at `6b93849f` | both SURVIVE on both shells (`s8-run-composition: 251 checks passed`); the new suite kills both |
+| `s8-ordinal` | the suite at `6b93849f`, with `s8-run-mode.ps1` present | exit 1: `the modules found are not s8-ordinal.test.ps1's pinned lists: unlisted: s8-run-mode.ps1` |
+| R2's export bound | the suite with the export cases, against the module at `930a4a93` (before the check) | exit 1, after the 113-character case passed: `R2 a run folder one character too long for the export: refused (got 'S8_RUN_DONE', wanted 'S8_REFUSED')` |
+
+F3 has no separate red, since the composition suite stopped at F2's case first. Its mutant `readbackInner` restores the
+old text and dies on its assertion. F4 pins behaviour that already held.
+
+**The fix the guard found (B).** The first green run of `s8-ordinal.test.ps1` after the export bound refused one
+violation, on both shells: `s8-run-mode.ps1:329: R2: $exportPath -gt $script:VLiteS8RunExportPathMax`. A plain variable
+could hold text, and `-gt` would then compare by culture. Both operands are now cast to `[long]`, as R13's overrun check
+already did, and the guard passes.
+
+### Mutants (B)
+
+Run with `-Mutants`, as in delivery A: each mutant reruns the whole suite in a new process of the same shell, against
+one exact text replacement in the module, applied in memory. A mutant counts only when its deciding failure is the
+suite's `Assert` or the module's own `s8_*` refusal; anything else fails the runner. The tables below are generated
+from both shells' outputs, which name the same deciding check for every mutant. A character outside ASCII is written
+`<U+XXXX>`, and the commit `acceptorCommit`'s check names, the checkout's HEAD, is written `<HEAD>`.
+
+Two Run-mode mutants, `stopApproval` and `doneStatus`, die on the suite's first whole run (section 3). That check is a
+`Same` on Run's own returned status, but it was labelled `fixture: the whole run with every seam replaced`, which reads
+as scaffolding. It is now `the whole run with every seam replaced ends done`, and both shells' full runs were repeated
+after the change. One export-bound mutant, `exportRequests`, which drops the requests and the fixed names, dies on the
+names pin rather than the 114-character case: the revocation marker it keeps still sets the bound.
+
+**Run mode** (91 mutants; pwsh: `s8-run-mode mutants: 91 killed, the control survives`; 5.1: `s8-run-mode mutants: 91 killed, the control survives`)
+
+| Mutant | What changes | Killed by, on both shells |
+|---|---|---|
+| `attest` | no attestation check | `R0: without the attestation, Run refuses` |
+| `transport` | no transport check | `R0 transport: refused` |
+| `wired` | R1 not called | `R1 at the run, every seam replaced: refused` |
+| `wiredSkip` | a replaced seam's functions still required | `R1: a replaced Go seam needs no Test-VLiteS8Go` |
+| `wiredParameter` | missing parameters not reported | `R1: a function without a parameter Run passes is named` |
+| `compositionWired` | the composition's wiring never checked | `R1: the composition's missing function joins Run's` |
+| `compositionSkip` | the composition's wiring checked with the Composition seam replaced | `R1: a replaced Composition seam takes no composition check` |
+| `seamOrdinal` | seam names compared with `-cnotcontains` | `an unknown seam refuses: Validate<U+00AD>` |
+| `seamsAll` | no check that every seam is a script block | `a seam must be a script block` |
+| `folder` | the run folder not admitted (the call kept in a dead branch) | `R2 ordinary folder: its reason` |
+| `rerun` | no rerun check | `R2 rerun after a phase-2 result: refused` |
+| `rerunDirectory` | a directory named like a run file not refused | `R2 rerun over a run.json folder: refused` |
+| `rerunRehearsal` | `rehearsal.json` not among the run files | `R2 rerun after a rehearsal: refused` |
+| `ledgerExists` | an existing ledger not refused | `R2 existing ledger: refused` |
+| `ledgerFolder` | the ledger's folder not checked (the call kept in a dead branch) | `R2 ledger outside the run folder: refused` |
+| `exportPathCheck` | R2's export bound removed | `R2 a run folder one character too long for the export: refused` |
+| `exportPathBound` | the bound refuses at exactly 240 (`-ge`) | `R2: a run folder of 113 characters, whose longest export path is 240, is admitted` |
+| `exportFolderIndex` | the bound measured under `export-1`, not `export-99` | `R2 a run folder one character too long for the export: refused` |
+| `exportRevoked` | no revocation marker among the names | `R2 a run folder one character too long for the export: refused` |
+| `exportPrefix` | the revocation marker without `s8/` | `R2 a run folder one character too long for the export: refused` |
+| `exportRequests` | no request or fixed names (the call kept in a dead branch) | `the export's names: an object, each request of the step table, the two fixed names and a revocation marker` |
+| `exportNamesGuard` | no check that the store's names are loaded | `the export's names refuse with $VLiteS8EvidencePrefix as ''` |
+| `exportPattern` | no check of the marker against the store's pattern | `the export's names refuse with $VLiteS8EvidenceRevokedPattern as '\Acontrol/v2/revoked/[0-9a-f]{64}\.json\z'` |
+| `validationShape` | a malformed validation admitted | `R3 malformed validation: its reason` |
+| `validationReasons` | invalid inputs admitted | `R3 invalid inputs: refused` |
+| `approval` | no approval check | `R3 no approval: refused` |
+| `ciEvidence` | no `ciEvidence` check | `R3 no ciEvidence: refused` |
+| `memberCase` | member names matched ignoring case | `R3 CiEvidence: refused` |
+| `memberCulture` | member names compared with `-ceq` | `R3 the approval with a soft hyphen: refused` |
+| `producerBytes` | W1a's bytes not checked | `R3 W1a as text: refused` |
+| `listingCapacity` | the listing asked without the capacity record's SHA-256 | `default seam call 2` |
+| `acceptorBytes` | W1b's bytes not checked | `R4 W1b empty: refused` |
+| `capacityArgument` | the capacity SHA-256 never read from the inputs | `R4: the listing is asked for the candidate and the capacity record's SHA-256` |
+| `acceptorCommit` | W1b read at a malformed commit | `R4: no W1b at <HEAD>` |
+| `goMode` | the go asked for Rehearsal | `default seam call 4` |
+| `landedRead` | a fixed landed list | `R5 a go record without landed: refused` |
+| `landedArray` | `landed` as a scalar admitted | `R5 landed as text: refused` |
+| `landedText` | landed items that aren't text admitted | `R5 landed with a number: its reason` |
+| `landedCampaign` | the campaign's check on the names skipped (the call kept in a dead branch) | `R5 landed with an unknown name: refused` |
+| `landedUnroll` | the landed list returned unrolled | `R5: nothing landed reaches the composition as an empty list` |
+| `landedCopy` | the go's own list passed on, not a copy | `R5: nothing landed reaches the composition as an empty list` |
+| `compositionLanded` | the composition takes the list as `object[]` | `R5: nothing landed reaches the composition as an empty list` |
+| `captureShape` | a capture that isn't a map admitted | `R6 no capture: refused` |
+| `ciCheck` | the producers' dry replay skipped | `R6 a producer refusal: refused` |
+| `ciPolicy` | the replay checked against W1a, not W1b | `R6: the producers check against W1b` |
+| `captureCandidate` | the capture read for the run ID, not the candidate | `R6: the capture is the candidate's` |
+| `sendersMode` | phase 2's senders built for Rehearsal | `R7: the three senders are built for Run and the candidate` |
+| `sendersShape` | senders without an evidence sender admitted | `R7 malformed senders: refused` |
+| `evidenceLogMode` | the log evidence sender built for Rehearsal | `R7: the three senders are built for Run and the candidate` |
+| `evidenceLogShape` | no check of the log evidence sender | `R7 no log evidence sender: refused` |
+| `evidenceLogSwitch` | the third sender built without `-Log` | `default seam call 8` |
+| `probeMode` | the run-actor probe built for Rehearsal | `R7: the run-actor probe is built for Run and the candidate` |
+| `probeCheck` | no run-actor probe check | `R7 no run-actor probe: refused` |
+| `notBeforeUtc` | a notBeforeUtc that isn't UTC admitted | `R7 a clock without UTC: refused` |
+| `notBeforeRead` | notBeforeUtc is the window's start | `R7 a clock without UTC: refused` |
+| `attestPhaseTwo` | phase 2 not attested | `R9: phase 2 is attested` |
+| `phaseTwoGate` | phase 2 runs ungated | `R9 and R11: phase 2 and the composition take the window's one gate` |
+| `stopApproval` | the stop classified as without the approval | `the whole run with every seam replaced ends done` |
+| `plannedKind` | any persisted stop is planned | `unplanned: the checkpoint's stop, with the approval` |
+| `persistedFirst` | the result counted as persisted before it is written | `an unpersisted result: unplanned` |
+| `noReturn` | phase 2 returning is taken as the foundation's stop | `unplanned: phase 2 returning` |
+| `resultWrite` | `phase2-result.json` not written | `the run folder: the three files, the export and the ledger` |
+| `onlyPlanned` | the composition runs after any stop | `unplanned: the checkpoint's stop, with the approval` |
+| `campaignStopped` | the campaign's stop recorded as refused | `the campaign's stop: stopped, its rows kept` |
+| `stoppedCulture` | the stop's prefix compared by culture | `a stop spelled with a soft hyphen: refused` |
+| `doneStatus` | a done campaign leaves the run STOPPED | `the whole run with every seam replaced ends done` |
+| `rowsRead` | no rows | `the rows counted per status, in the campaign's order` |
+| `campaignWrite` | `campaign.json` not written | `the run exits 0 with no FAIL row` |
+| `campaignMessage` | the campaign's message not kept | `run.json keeps the campaign's stop` |
+| `compositionRecord` | the composition writes into a throwaway record | `the rows counted per status, in the campaign's order` |
+| `phaseOneOnly` | a missing ledger file not seen | `no ledger: phase 1's cleanup` |
+| `exportRequired` | an export always | `R0 to R13 in order` |
+| `executionsEnded` | the executions taken as ended (the call kept in a dead branch) | `cleanup takes no export, and the running execution` |
+| `counted` | ARM requests not counted | `azureCalls counts every ARM request: phase 2's, the composition's and cleanup's` |
+| `cleanupDone` | cleanup never marked done | `the run: done, planned, the campaign done, cleaned up` |
+| `overrun` | an overrun at exactly the allowance | `a cleanup of exactly its allowance is no overrun` |
+| `runWrite` | `run.json` not written | `the run exits 0 with no FAIL row` |
+| `azureCalls` | `azureCalls` not reported | `azureCalls counts every ARM request: phase 2's, the composition's and cleanup's` |
+| `unexpected` | an unforeseen failure not recorded | `run.json keeps the unforeseen failure under its own name` |
+| `neverThrow` | an unforeseen failure rethrown | `an unforeseen failure after phase 2 is a reason, never a throw` |
+| `exitCleanup` | exit 0 or 2 without cleanup done | `cleanup refused: exit 1` |
+| `exitExact` | the outcome compared with `-cne` | `exit: done with a soft hyphen` |
+| `exitFiles` | `run.json` not required | `exit: no run.json` |
+| `exitHash` | a file's SHA-256 not checked | `exit: run.json named in capitals` |
+| `exitRows` | empty rows admitted | `exit: empty rows` |
+| `exitKnown` | an unknown status admitted | `a row without one of the campaign's statuses: exit 1` |
+| `exitCount` | a count not checked | `exit: a zero count` |
+| `exitFail` | FAIL rows exit 0 | `FAIL rows: done, exit 2` |
+| `rowsNone` | a row without a status counted as NOT EXECUTED | `a row without one of the campaign's statuses: exit 1` |
+| `rowsOrder` | the campaign's status order dropped | `rows: the campaign's statuses in its order, then others as first seen` |
+| `rowsCase` | statuses counted ignoring case | `rows: the campaign's statuses in its order, then others as first seen` |
+
+**plan-commands** (16 mutants; pwsh: `s8-plan-commands mutants: 16 killed, the control survives`; 5.1: `s8-plan-commands mutants: 16 killed, the control survives`)
+
+| Mutant | What changes | Killed by, on both shells |
+|---|---|---|
+| `stepOrdinal` | d9's step compared with `-ceq` | `an entry whose step is d9 with a soft hyphen is not d9's, so the pool stands` |
+| `stepCase` | d9's step compared ignoring case | `an entry whose step is D9 is not d9's, so the pool stands` |
+| `poolStep` | the pool looked up under xfer | `the plan's d9 reads build` |
+| `poolCount` | the job count not checked against the pool | `refused: a plan without d9-1` |
+| `numbered` | the jobs' numbering not checked | `refused: d9's jobs out of order` |
+| `numberType` | a number as text admitted | `refused: a d9 job numbered as text` |
+| `markerOrder` | the markers swapped | `d9's markers are the contract's, the accepted one first` |
+| `markerText` | the accepted marker misspelled | `d9's markers are the contract's, the accepted one first` |
+| `oneMarker` | each read asks for both markers | `template 0 reads no other marker` |
+| `noExecution` | the execution not templated | `template 0 names its execution once` |
+| `scopeD9` | the scope doesn't admit d9's reads | `the composition's commands pass the scope under -Campaign` |
+| `scopeAlways` | the scope admits them without `-Campaign` | `the composition's commands refuse without -Campaign, at d9's first read` |
+| `templateAngle` | a URL with its own placeholder admitted | `a d9 URL with a placeholder of its own refuses` |
+| `templateOnce` | an execution named twice admitted | `a d9 query naming its execution twice refuses` |
+| `templateTimespan` | a fixed timespan | `template 0 ends with its timespan` |
+| `refusalText` | the pool refusal's text cut | `the pool refusal` |
+
+**composition** (36 mutants; pwsh: `s8-run-composition mutants: 36 killed, the control survives`; 5.1: `s8-run-composition mutants: 36 killed, the control survives`)
+
+| Mutant | What changes | Killed by, on both shells |
+|---|---|---|
+| `gateProducers` | the `producers` gate call removed | `C0 to C6 in order: the gates, the retained objects, the readbacks, the successor, the campaign and its seams` |
+| `gateSuccessor` | the `successor` gate call removed | `C0 to C6 in order: the gates, the retained objects, the readbacks, the successor, the campaign and its seams` |
+| `gateCampaign` | the `campaign` gate call removed | `C0 to C6 in order: the gates, the retained objects, the readbacks, the successor, the campaign and its seams` |
+| `gateAttempt` | the `d9-attempt` gate call removed | `C0 to C6 in order: the gates, the retained objects, the readbacks, the successor, the campaign and its seams` |
+| `nullSender` | a missing `-EvidenceLogSend` admitted | `no EvidenceLogSend refuses` |
+| `bindingCheck` | the expectation's binding not compared | `a binding phase 2's expectation would not rebuild` |
+| `identityCheck` | the scope ID not compared | `an inputs scope with U+200B refuses` |
+| `captureHead` | the capture's commit not compared | `a capture of another commit refuses` |
+| `archiveRole` | w0's client ID projected | `the composed Context passes the campaign's real input check (Assert-VLiteS8CampaignInputs) and its rows` |
+| `archiveDigest` | the digest not checked | `Q6: a binding that names w0's projection` |
+| `skew` | no 300 s skew | `Q7: valid from now - 300 s, expiring at the window's end + replicaTimeout + 300 s` |
+| `spanBound` | the bound 100 s longer | `a span 1 s longer refuses` |
+| `replicaTerm` | `replicaTimeout` dropped from `Expires` | `Q7: valid from now - 300 s, expiring at the window's end + replicaTimeout + 300 s` |
+| `approval` | the approval's members reordered | `WP-B1: the seed authorization with the approval's digest over its exact bytes` |
+| `foundationDigest` | the packet's digest not compared | `Q12: a packet whose digest is not phase 2's` |
+| `foundationResult` | the packet's result not checked | `Q12: a packet read back that is not CANDIDATE` |
+| `successor408` | a 408 not retried | `no answer, then a 408, then the app: three GETs, 15 s apart` |
+| `successorReads` | 2 GETs | `no answer, then a 408, then the app: three GETs, 15 s apart` |
+| `successorSleep` | 1 s apart | `no answer, then a 408, then the app: three GETs, 15 s apart` |
+| `memberOrdinal` | members looked up case-insensitively | `the FQDN named FQDN` |
+| `ledgerFresh` | the collector's ledger bytes from the readback, not the file | `C0 to C6 in order: the gates, the retained objects, the readbacks, the successor, the campaign and its seams` |
+| `fixedPublisher` | `RequestStep` publishes through the retention publisher | `the request step publishes through the fixed-name publisher, onto phase 2's ledger` |
+| `d9Result` | D9's `Result` is a new map | `the D9 step's result is the record's, attempts included` |
+| `d9Shape` | D9's collector returns the packet | `the composed Context passes the campaign's real input check (Assert-VLiteS8CampaignInputs) and its rows` |
+| `campaignResult` | the campaign's `Result` is a new map | `the campaign's Result is the record, and the composition returns it` |
+| `stopKept` | the record keeps no stop | `no Transport: the record keeps the refusal` |
+| `wiredParameter` | missing named parameters not reported | `a function without a parameter passed by name is named` |
+| `lineageFromInputs` | F1: the identity's lineage from the inputs, not the binding | `the composed Context passes the campaign's real input check (Assert-VLiteS8CampaignInputs) and its rows` |
+| `notBeforeWrong` | F1: notBeforeUtc is the window's start | `notBeforeUtc and landed are the caller's` |
+| `otherAudience` | F1: the audience made from the FQDN, not backend-trust's | `the successor: w0's FQDN and backend-trust's audience` |
+| `landedAtC0` | F2: C0 doesn't check the landed list (the call kept in a dead branch) | `no landed list: reached` |
+| `notBeforeAtC0` | F2: C0 doesn't check notBeforeUtc (the call kept in a dead branch) | `no notBeforeUtc: reached` |
+| `readbackInner` | F3: the old relabel, `foundation readback` alone | `Q12: a packet whose digest is not phase 2's` |
+| `readbackOwn` | F3: the readback's own refusals wrapped again | `Q12: a packet whose ledger reference is malformed` |
+| `q6AfterRetain` | Low 1: W1b retained before Q6's check | `Q6, w0's projection: refused before anything is retained or published (the review's Low 1)` |
+| `logPublisher` | Low 2: the producers' logs through the JSON publisher | `the producers' raw logs go through the -Log publisher (the review's Low 2)` |
+
+## Handoffs (B)
+
+- **The CI child (QDW and `ci.yml`).**
+  - Load `s8-run-mode.ps1` with a guarded dot-source, as the others are; `s8-producer-policy.ps1` stays last.
+  - Run calls `Invoke-VLiteS8RunMode -Inputs -InputRoot -LocalState -Transport -LedgerPath -BaselinePath
+    -AttestExclusiveResourceGroup`, in place of today's `VLiteS8LiveRefusal` path, with Run's transport (`-RunFaultIds`).
+  - `Format-VLiteS8Result` prints its result: status, qualification, stop, campaign, rows, cleanup, `azureCalls`,
+    reasons, and the SHA-256s of `phase2-result.json`, `campaign.json` and `run.json`.
+  - The process exits with `Get-VLiteS8RunModeExitCode`.
+  - Plan's `composition=` lists `Get-VLiteS8RunCompositionCommands`, checked with `Assert-VLiteS8CommandScope -Campaign`.
+  - `ci.yml`'s pwsh legs already run every `*.test.ps1` (`ci.yml:595`). Its 5.1 list (`ci.yml:599-606`) gains
+    `s8-github-replay.test.ps1`, `s8-run-composition.test.ps1`, `s8-run-mode.test.ps1` and `s8-plan-commands.test.ps1`.
+  - R2 has one new refusal, before any Azure call: `s8_run_refused: the run folder is too long for the evidence export:
+    ...` (above). It reaches `Format-VLiteS8Result` as a reason like R2's others, and needs no QDW change.
+  - W1a is regenerated last, once QDW loads the new modules, whose closure then grows. At this delivery's head,
+    `s8-producer-policy.test.ps1` refuses on both shells, as expected: `the committed producer policy is stale
+    (s8_producer_policy_refused: producer: not the approved blob: ...s8-arm-transport.ps1, ...s8-driver-steps.ps1,
+    ...s8-image.ps1, ...s8-plan-commands.ps1)`. The first three are batch 73's own, changed by `9f0014d8`, where W1a is
+    already stale for them; only `s8-plan-commands.ps1` is this delivery's. The policy file itself is unchanged.
+- **S7a.** R5 reads go v2's `landed` as `Test-VLiteS8Go` returns it, a `string[]`. R3 refuses a missing `ciEvidence`
+  with the same text as v9's admission (`s8_run_refused: ciEvidence is required for Run`).
+- **Superseded from delivery A's handoffs.** `Get-VLiteS8D9QueryUrls` and Run's sequence are now S3's, built here.
+  v9's `ciEvidence` admission is S7a's. Delivery A asked for its two suites in `ci.yml` "on both shells"; only the 5.1
+  list needs them, as above.

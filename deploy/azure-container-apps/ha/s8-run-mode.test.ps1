@@ -44,6 +44,15 @@ $mutantTable = [ordered]@{
     rerunRehearsal = @('$script:VLiteS8RunFiles = @(''phase2-result.json'', ''campaign.json'', ''run.json'', ''rehearsal.json'')', '$script:VLiteS8RunFiles = @(''phase2-result.json'', ''campaign.json'', ''run.json'')')
     ledgerExists = @('if ([string]::IsNullOrEmpty($LedgerPath) -or (Test-Path -LiteralPath $LedgerPath)) {', 'if ([string]::IsNullOrEmpty($LedgerPath)) {')
     ledgerFolder = @('$LedgerPath = Assert-VLiteS8RunFile $folder $LedgerPath $script:VLiteS8RunLedgerFolderRefusal', 'if ($false) { $LedgerPath = Assert-VLiteS8RunFile $folder $LedgerPath $script:VLiteS8RunLedgerFolderRefusal }')
+    # R2, the coordinator's addition: the run folder short enough for the export's 240-character paths.
+    exportPathCheck = @('if ([long]$exportPath -gt [long]$script:VLiteS8RunExportPathMax) { throw ($script:VLiteS8RunExportPathRefusal -f $exportPath) }', '$null = 0')
+    exportPathBound = @('if ([long]$exportPath -gt [long]$script:VLiteS8RunExportPathMax) {', 'if ([long]$exportPath -ge [long]$script:VLiteS8RunExportPathMax) {')
+    exportFolderIndex = @('$root = [IO.Path]::Combine($Folder, ''export-'' + ([int]$script:VLiteS8RehearsalExportLimit).ToString([Globalization.CultureInfo]::InvariantCulture))', '$root = [IO.Path]::Combine($Folder, ''export-1'')')
+    exportRevoked = @('$names.Add($script:VLiteS8EvidencePrefix + $revoked)', '$null = $revoked')
+    exportPrefix = @('$names.Add($script:VLiteS8EvidencePrefix + $revoked)', '$names.Add($revoked)')
+    exportRequests = @('foreach ($name in (Get-VLiteS8EvidenceFixedNames $script:VLiteS8RequestSteps)) { $names.Add($script:VLiteS8EvidencePrefix + [string]$name) }', 'if ($false) { $null = Get-VLiteS8EvidenceFixedNames $script:VLiteS8RequestSteps }')
+    exportNamesGuard = @('if ($value -isnot [string] -or $value.Length -eq 0) { throw $refusal }', '$null = 0')
+    exportPattern = @('if ($revoked -cnotmatch $script:VLiteS8EvidenceRevokedPattern) { throw $refusal }', '$null = 0')
     # R3.
     validationShape = @('if ($validation -isnot [Collections.IDictionary] -or $validation[''Valid''] -isnot [bool]) { throw ''s8_run_refused: validation'' }', '$null = 0')
     validationReasons = @('if (-not $validation[''Valid'']) { throw (@($validation[''Reasons'']) -join ''; '') }', '$null = 0')
@@ -181,7 +190,8 @@ function Get-Refusal([scriptblock]$Action) {
 function Sorted([string[]]$Names) { $copy = [string[]]@($Names); [Array]::Sort($copy, [StringComparer]::Ordinal); return ($copy -join ',') }
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $temp = [IO.Path]::GetTempPath().TrimEnd([char[]]@('\', '/'))
-$scratch = Join-Path $temp ('vlite-s8-run-mode-' + [Guid]::NewGuid().ToString('N'))
+# A short scratch name: R2 refuses a run folder too long for the export, so every run folder here stays well under it.
+$scratch = Join-Path $temp ('vlite-s8-rm-' + [Guid]::NewGuid().ToString('N').Substring(0, 12))
 $null = [IO.Directory]::CreateDirectory($scratch)
 try {
     $privateRoot = New-VLiteS8EvidenceRoot -Parent $scratch -Name 'runs'
@@ -401,7 +411,7 @@ try {
     try { Same (Get-Refusal { Get-VLiteS8RunModeSeams @{} }) 's8_run_refused: seam Senders' 'without phase 2''s senders the seam refuses' }
     finally { $script:VLiteS8PhaseTwoSenders = $savedSenders }
     $case = Invoke-Case -Prepare { param($run, $state) $state.Log.Add('prepared') } -Options @{}
-    Same $case.Outcome.status 'S8_RUN_DONE' 'fixture: the whole run with every seam replaced'
+    Same $case.Outcome.status 'S8_RUN_DONE' 'the whole run with every seam replaced ends done'
 
     # --- 3. The default seams call the live functions with Run's arguments --------------------------------------------
     $defaults = Get-VLiteS8RunModeSeams @{}
@@ -538,6 +548,58 @@ try {
     }
     $case = Invoke-Case -Prepare { param($run, $state) [IO.File]::WriteAllText((Join-Path $run.Folder 'run.json'), '{}') }
     Same (Get-Names $case.Run.Folder) 'run.json' 'R2: a refused rerun writes nothing of its own'
+    # The coordinator's R2 addition: the export at R13 refuses a local path over 240 characters (s8-evidence-export.ps1),
+    # after the campaign's hours, so R2 refuses first a run folder too long for it. The longest export path is the last
+    # export folder's (export-99) revocation marker, \s8\control\v1\revoked\<64 hex>.json, 127 characters after the folder:
+    # a folder of 113 characters fits exactly, and one of 114 doesn't.
+    function New-SizedFolder([string]$RunId, [int]$Length) {
+        # The run's private folder, exactly Length characters long: under an owner-only root whose name pads it.
+        $pad = $Length - $scratch.Length - 2 - $RunId.Length
+        Assert ($pad -ge 5 -and $pad -le 128) "fixture: the temp folder leaves room for a run folder of $Length characters"
+        $root = New-VLiteS8EvidenceRoot -Parent $scratch -Name ('w{0}-' -f $Length).PadRight($pad, 'p')
+        $folder = New-VLiteS8EvidenceDirectory -Root $root -RunId $RunId
+        Same $folder.Length $Length "fixture: a run folder of $Length characters"
+        return $folder
+    }
+    $exportFit = 240 - 127
+    $case = Invoke-Case -Prepare { param($run, $state) $run.Folder = New-SizedFolder $run.RunId $exportFit; $run.Ledger = Join-Path $run.Folder $ledgerName }
+    Same "$($case.Outcome.status) $(@($case.Outcome.reasons) -join '|')" "S8_RUN_DONE $afterFoundation" "R2: a run folder of $exportFit characters, whose longest export path is 240, is admitted"
+    $case = Invoke-Case -Prepare { param($run, $state) $run.Folder = New-SizedFolder $run.RunId ($exportFit + 1); $run.Ledger = Join-Path $run.Folder $ledgerName }
+    Expect-Refused $case ($script:VLiteS8RunExportPathRefusal -f 241) 'R2 a run folder one character too long for the export' ''
+    Same (Get-Names $case.Run.Folder) '' 'R2: a run folder too long for the export holds nothing written'
+    # The bound is the exporter's own. The names are every form the run's evidence container is written under, each at
+    # its longest, and the export's classes take each as the run's; under the 113-character folder's last export folder
+    # the real name check admits them all, its longest path the bound, and under the 114-character folder it refuses.
+    $names = Get-VLiteS8RunEvidenceNames
+    $expectedNames = [Collections.Generic.List[string]]::new()
+    $expectedNames.Add('s8/objects/' + ('0' * 64))
+    foreach ($pair in @(@('d9', 2), @('xfer', 3), @('work', 3), @('stage', 3), @('suffix', 3))) {
+        for ($n = 0; $n -lt $pair[1]; $n++) { $expectedNames.Add("s8/requests/v1/$($pair[0])/$n.json") }
+    }
+    foreach ($name in @('s8/receipts/v1/image.json', 's8/control/v1/campaign-ended.json', ('s8/control/v1/revoked/' + ('0' * 64) + '.json'))) { $expectedNames.Add($name) }
+    Assert ($names -is [string[]]) 'the export''s names are a list of text'
+    Same (Sorted $names) (Sorted $expectedNames.ToArray()) 'the export''s names: an object, each request of the step table, the two fixed names and a revocation marker'
+    Same (@($names | Where-Object { [string]::Equals((Get-VLiteS8EvidenceExportClass $_), 'other', [StringComparison]::Ordinal) }).Count) 0 'the export classes each name as the run''s'
+    foreach ($length in @($exportFit, ($exportFit + 1))) {
+        $folder = [IO.Path]::Combine(('Q:\' + ('f' * ($length - 16))), '0123456789ab')
+        Same $folder.Length $length "fixture: a folder path of $length characters"
+        $blobRoot = [IO.Path]::Combine([IO.Path]::Combine([IO.Path]::Combine($folder, 'export-99'), 's8-evidence-export'), 'blobs')
+        $listing = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        foreach ($name in $names) { $listing.Add($name, @{ path = $null }) }
+        $refusal = Get-Refusal { Assert-VLiteS8EvidenceExportNames $listing $blobRoot }
+        Same (Get-VLiteS8RunExportPathLength $folder) ($length + 127) "the longest export path under a folder of $length characters"
+        if ($length -eq $exportFit) {
+            Same $refusal '' "the exporter's name check admits every name under export-99 of a folder of $length characters"
+            Same (@($listing.Values | ForEach-Object { ([string]$_.path).Length } | Measure-Object -Maximum).Maximum) 240 'and its longest path is the bound'
+        } else { Same $refusal 's8_evidence_export_refused: name' "the exporter's name check refuses under export-99 of a folder of $length characters" }
+    }
+    Same "$($script:VLiteS8RehearsalExportLimit) $($script:VLiteS8RunExportPathMax)" '99 240' 'the last export folder and the export''s bound'
+    foreach ($item in @(@('VLiteS8EvidencePrefix', $null), @('VLiteS8EvidenceReadyName', ''), @('VLiteS8EvidenceRevokedPattern', '\Acontrol/v2/revoked/[0-9a-f]{64}\.json\z'))) {
+        $saved = Get-Variable -Scope Script -Name $item[0] -ValueOnly
+        Set-Variable -Scope Script -Name $item[0] -Value $item[1]
+        try { Same (Get-Refusal { Get-VLiteS8RunEvidenceNames }) 's8_run_refused: evidence names' "the export's names refuse with `$$($item[0]) as '$($item[1])'" }
+        finally { Set-Variable -Scope Script -Name $item[0] -Value $saved }
+    }
 
     # --- 6. R3: the inputs, the approval and ciEvidence by their exact names, and W1a's bytes ---------------------------
     function Rename-Member($Map, [string]$From, [string]$To) {

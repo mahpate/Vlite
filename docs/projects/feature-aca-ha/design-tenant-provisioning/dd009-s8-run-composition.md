@@ -8,9 +8,13 @@ itself (`s8-run-mode.ps1`, section 4.2) and the D9 reads in Plan and scope (`s8-
 their suites. `dd009-s8-run-composition-slice.md` records both.
 
 **Base and citations.** The branch starts at `mahpate-ha-ci-b73-72c` = `206d789d` (batch 73 on 72c `d35f0b83`, with
-S3's `9f48d682`, S2's `750c2554` and B-POLICY `0634fc2a`). Every `file:line` in sections 0 to 8 is at `206d789d`.
-Sections 9 and 10 cite this branch's head, which merges batch 73's head `fb77f974`; QDW changed between the two. A bare
-file name is in `deploy/azure-container-apps/ha/`; QDW is `qualify-disposable-writer.ps1`.
+S3's `9f48d682`, S2's `750c2554` and B-POLICY `0634fc2a`). Every `file:line` in sections 0 to 8 is at `206d789d`,
+except the as-built cites of this branch's own code (`s8-run-mode.ps1`, `s8-run-composition.ps1`,
+`s8-github-replay.ps1` and `s8-plan-commands.ps1`'s batch-74 functions), which are at its head. Sections 9 and 10 cite
+this branch's head, which merges batch 73's head `fb77f974` and then `9f0014d8`; QDW changed between `206d789d` and
+`fb77f974`, and not after. The one exception is section 10's S8-01 waits, which cite S2's commit G
+(`mahpate-ha-s2-campaign` = `ed64cca4`, accepted for batch 74): G adds S8-01's settle wait, and it isn't merged here yet.
+A bare file name is in `deploy/azure-container-apps/ha/`; QDW is `qualify-disposable-writer.ps1`.
 
 ## 0. Where Run stands, and the proposal in brief
 
@@ -372,27 +376,35 @@ This changes three other things:
 
 As built: `Invoke-VLiteS8RunMode` in `s8-run-mode.ps1` (S3; the coordinator moved it from the CI child to S3 on
 2026-12-07), modelled on `Invoke-VLiteS8Rehearsal` (`s8-rehearsal.ps1:443-602`). Every live part is one of 17 seams
-(`$script:VLiteS8RunSeamNames`, `s8-run-mode.ps1:71`) or an existing function, so QDW's `-Mode Run` only calls it and
+(`$script:VLiteS8RunSeamNames`, `s8-run-mode.ps1:79`) or an existing function, so QDW's `-Mode Run` only calls it and
 prints its result. The cites below to `s8-run-mode.ps1` are at this branch's head.
 
 **Before any Azure call.** A refusal here returns `S8_REFUSED` with `azureCalls=0`, writes nothing, and exits 1.
 - **R0.** `-AttestExclusiveResourceGroup` is required (`s8-rehearsal.ps1:450`), and so is an ARM transport.
-- **R1. Run's wiring check** (`Assert-VLiteS8RunModeWired`, `:101`), as `Assert-VLiteS8RehearsalWired` checks the
-  rehearsal's (`:79-94`). `$script:VLiteS8RunNeeds` (`:76`) lists, per seam, the functions its default calls, and under
-  `Run` those Run calls itself; `$script:VLiteS8RunParameters` (`:87`) lists the parameters Run passes each by name,
+- **R1. Run's wiring check** (`Assert-VLiteS8RunModeWired`, `:109`), as `Assert-VLiteS8RehearsalWired` checks the
+  rehearsal's (`s8-rehearsal.ps1:79-94`). `$script:VLiteS8RunNeeds` (`:84`) lists, per seam, the functions its default calls, and under
+  `Run` those Run calls itself; `$script:VLiteS8RunParameters` (`:95`) lists the parameters Run passes each by name,
   phase 2's and the composition's through their splatted arguments' keys. A replaced seam needs nothing. Unless the
   Composition seam is replaced, the composition's own wiring (`Assert-VLiteS8RunCompositionWired`) joins it, every
   missing name in one refusal. The suite derives both tables from the module's syntax tree and pins them.
-- **R2. The run folder** is admitted (`Assert-VLiteS8RunFolder`, `:136-145`), and the ledger is a new file directly in
-  it (`:147-154`).
+- **R2. The run folder** is admitted (`Assert-VLiteS8RunFolder`, `s8-rehearsal.ps1:136-145`), and the ledger is a new
+  file directly in it (`Assert-VLiteS8RunFile`, `s8-rehearsal.ps1:147-154`).
   - The run refuses a rerun when `phase2-result.json`, `campaign.json`, `run.json` or `rehearsal.json` exists there,
     as a file or a folder (ruling 13). A Run takes its own run ID.
+  - The coordinator's addition: the folder must be short enough for the export at R13, which refuses a local path over
+    240 characters (`s8-evidence-export.ps1:235`), only after the campaign. `Get-VLiteS8RunExportPathLength`
+    (`s8-run-mode.ps1:234`) builds the longest path the export could write, as the exporter builds it: the last export
+    folder the run can take (`export-99`, `s8-rehearsal.ps1:50`, `:311-322`), `s8-evidence-export`, `blobs`, then the
+    longest name the evidence container is written under (`Get-VLiteS8RunEvidenceNames`, `s8-run-mode.ps1:214`). That
+    name is a revocation marker, `s8/control/v1/revoked/<64 hex>.json` (`s8-evidence-store.ps1:95-98`), so 127
+    characters follow the folder. A folder of up to 113 characters fits, and a longer one refuses
+    (`s8-run-mode.ps1:328-329`). A folder like `Q:\vlite-s8-runs\<run ID>` is 29.
 - **R3. `Test-VLiteS8Inputs`** (v9's admission is S7a's, on `mahpate-ha-s7a-run-inputs`), then the approval and
   `ciEvidence`, each by its exact name (`Test-VLiteS8RunModeMember`, ordinal), then W1a's bytes at the approval's
   commit (`Read-VLiteS8ProducerPolicy`). The refusals are `$script:VLiteS8NoPolicyStart` and S7a's text,
   `s8_run_refused: ciEvidence is required for Run`.
 - **R4. W1b's listing** (`Assert-VLiteS8CapacityListed`). It refuses a draft W1b, Q10's one status check (section 9).
-  Then W1b's exact bytes from the same blob (`Read-VLiteS8RunAcceptorPolicy`, `:185`, `git cat-file blob` at
+  Then W1b's exact bytes from the same blob (`Read-VLiteS8RunAcceptorPolicy`, `:193`, `git cat-file blob` at
   `<candidate>:<the acceptor policy's path>`), since the listing returns nothing.
 - **R5. The go for Run** at the candidate (`Test-VLiteS8Go -Mode 'Run'`), and its `landed` (go v2, Q4; S7a's
   `d4bdc4dc` returns it as a `[string[]]`). R5 refuses unless it is a list of text, then admits each name by the
@@ -402,8 +414,8 @@ prints its result. The cites below to `s8-run-mode.ps1` are at this branch's hea
   `Test-VLiteS8RunCiEvidence` over W1b. Run passes no resolver: W2's default reads the executing checkout, which every
   live sender's go check holds at the candidate.
 - **R7. The plan and the window.**
-  - The plan, the window's start (`Get-VLiteS8RehearsalWindowStart`, `:171-189`), `limits.activeSeconds` and
-    `cleanupSeconds`, and the gate (`New-VLiteS8RehearsalGate`, `:191-209`).
+  - The plan, the window's start (`Get-VLiteS8RehearsalWindowStart`, `s8-rehearsal.ps1:171-189`), `limits.activeSeconds`
+    and `cleanupSeconds`, and the gate (`New-VLiteS8RehearsalGate`, `s8-rehearsal.ps1:191-209`).
   - The senders for Run: phase 2's log and evidence pair from `$script:VLiteS8PhaseTwoSenders`, whose keys the suite
     pins (`qualify-disposable-writer.test.ps1:4874`). The third, the `-Log` evidence sender, comes from its own Run
     seam (`EvidenceLogSender`), so that pin is unchanged.
@@ -476,7 +488,7 @@ As built, `Invoke-VLiteS8RunMode` returns a map the CI child's `Format-VLiteS8Re
   - `cleanup`: `not run`, `done`, `refused` or `phase-1-only`;
   - the SHA-256 of each file persisted: `phase2Result`, `campaignRecord` and `run`.
 
-**The exit code.** One function computes it: `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:240`).
+**The exit code.** One function computes it: `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:284`).
 - It is 0 or 2 only when all of these hold:
   - the status is `S8_RUN_DONE`, the stop `planned`, the campaign `done` and cleanup `done`, each compared ordinally;
   - all three SHA-256s are 64 lowercase hex;
@@ -572,7 +584,7 @@ rehearsal builds its C4 collection (`s8-rehearsal.ps1:223-252`):
   - The markers are `$script:VLiteS8D9QueryMarkers` (`:794`), held here because the C73 lane loads this file without
     `s8-d9-step.ps1`; the suite pins them to `$script:VLiteS8D9StepContract`.
   - `Get-VLiteS8CampaignScopeQueryUrls` keeps its 18 templates, which QDW's C73 case pins with its equality to S2's set
-    (`qualify-disposable-writer.test.ps1:829`). `Assert-VLiteS8CommandScope -Campaign` admits d9's four as their own set
+    (`qualify-disposable-writer.test.ps1:829-831`). `Assert-VLiteS8CommandScope -Campaign` admits d9's four as their own set
     (`:915`), so the composition's commands pass under `-Campaign`, and refuse without it or under `-Rehearsal`, at d9's
     first read. This replaces the earlier "gains d9's two marker templates per d9 job": the result is the same set of
     admitted reads, with no QDW change.
@@ -646,7 +658,8 @@ The rule throughout, as in batch 73:
   (`qualify-disposable-writer.test.ps1:2452-2462`), since the composition reads `product.scope.lineage` after the seed
   step (decision 35(h) ruling 3);
 - the CLI's refusals for Run and Capture;
-- both new suites added to `ci.yml`'s `ha-powershell` lists on both shells.
+- the new suites in `ci.yml`'s `ha-powershell` job: its pwsh legs already run every `*.test.ps1`
+  (`.github/workflows/ci.yml:595`), so only its 5.1 list (`:599-606`) gains them.
 
 ## 7. Write scope
 
@@ -708,7 +721,7 @@ The coordinator ruled on section 8 on 2026-12-07. Each ruling and where it is bu
 | 6 | The archive target is drv's projected archive-target-g1 bytes, whose SHA-256 must equal `binding.archive_target_digest.value` before they are retained. w0's copy, or a trailing LF, refuses | Composition C2: `Get-VLiteS8RunCompositionArchiveTarget` (`:161-173`) projects with drv's client ID through `Get-VLiteS8TargetValue`, encodes strict UTF-8, and refuses `archive target` before `New-VLiteS8C4Artifact` retains anything; the suite pins that nothing is retained or published |
 | 7 | `ValidFrom` = now - 300 s; `Expires` = the window's end + drv's `replicaTimeout` + 300 s. Added: refuse if `Expires - ValidFrom` > 28800 + 6900 + 600 s | Composition C3: `Get-VLiteS8RunCompositionWindow` (`:175-184`), in whole milliseconds. A span of exactly 36,300,000 ms is admitted and one 1 ms longer refuses. It also refuses an `Expires` at or before now, and a negative `ValidFrom`. `New-VLiteS8D9Candidate` gets a clock that returns the same now |
 | 8 | A `d9-attempt` gate before each D9 attempt | Composition C5: D9's `-RequestStep` is a wrapper that calls `& $Gate 'd9-attempt'`, then `Invoke-VLiteS8RequestStep` with the same named arguments |
-| 9 | Exit 0 = completed with no FAIL row; 2 = completed (the campaign returned, all three files persisted, cleanup done) with one or more FAIL rows; 1 = anything else. `qualification=INCOMPLETE` always | `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:240`), the one function the CI child calls (section 4.3) |
+| 9 | Exit 0 = completed with no FAIL row; 2 = completed (the campaign returned, all three files persisted, cleanup done) with one or more FAIL rows; 1 = anything else. `qualification=INCOMPLETE` always | `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:284`), the one function the CI child calls (section 4.3) |
 | 10 | Refuse a draft W1b at the pre-check (R4). The W1b approval is the coordinator's, in batch 74 | Already code: R4's `Assert-VLiteS8CapacityListed` (`QDW:3465`) refuses a draft before any Azure call, with `s8_capacity_refused: listing: W1b at candidateSha is not approved` (`s8-capacity.ps1:586`). R6 doesn't read W1b's status again |
 | 11 | No safety probes in Run, on condition that the same go's rehearsal (same candidate, same resource group) ran its probes clean before Run. Record the residual | Not S3's code: the condition is the go's and the CI child's. The residual is below |
 | 12 | Read the foundation back from s8-evidence, two exact GETs; no QDW change | Composition C3: `Read-VLiteS8RunCompositionFoundation` (`:193-221`) reads the packet with `Read-VLiteS8EvidenceObject` (its exact name, length, SHA-256, ETag and media type). Its tagged digest must be phase 2's, and `ConvertFrom-VLiteS8C4Packet` must give `vlite.s8-c4-foundation/1` and `CANDIDATE`. Then the packet's ledger is read the same way. A failure refuses `foundation readback: <what refused>`, keeping the store's own message (S2's cross-review F3); the store drops its sender's refusal unread (`s8-evidence-store.ps1:354-359`), so no token or URL reaches it |
@@ -717,13 +730,15 @@ The coordinator ruled on section 8 on 2026-12-07. Each ruling and where it is bu
 ### 9.1 The interface (agreed with the CI child)
 
 R1, Run's wiring check, checks these parameter names, so they are stable:
-- **`Invoke-VLiteS8RunMode`** (`s8-run-mode.ps1:265`) takes `-Inputs -InputRoot -LocalState -Transport -LedgerPath
+- **`Invoke-VLiteS8RunMode`** (`s8-run-mode.ps1:309`) takes `-Inputs -InputRoot -LocalState -Transport -LedgerPath
   -BaselinePath -AttestExclusiveResourceGroup`, and optionally `-Seams` (a test's) and `-Record` (a caller's map that
   receives `run.json`'s content). It returns the result of section 4.3, and never throws after R8.
-  - **`Get-VLiteS8RunModeExitCode $Result`** (`:240`) is Q9's exit code; **`Get-VLiteS8RunModeRows $CampaignRecord`**
-    (`:219`) the `rows=` counts.
-  - **`Assert-VLiteS8RunModeWired $Seams`** (`:101`) is R1, and **`Get-VLiteS8RunModeSeams $Seams`** (`:129`) the live
+  - **`Get-VLiteS8RunModeExitCode $Result`** (`:284`) is Q9's exit code; **`Get-VLiteS8RunModeRows $CampaignRecord`**
+    (`:263`) the `rows=` counts.
+  - **`Assert-VLiteS8RunModeWired $Seams`** (`:109`) is R1, and **`Get-VLiteS8RunModeSeams $Seams`** (`:137`) the live
     parts; an unknown seam name or a non-script-block refuses `s8_run_refused: seam <name>`.
+  - **`Get-VLiteS8RunExportPathLength $Folder`** (`:234`) is R2's export bound, over `Get-VLiteS8RunEvidenceNames`
+    (`:214`).
 - **`Invoke-VLiteS8RunComposition`** (`s8-run-composition.ps1:251`) takes `-Inputs -Phase2 -LedgerPath -Transport
   -LogSend -EvidenceSend -EvidenceLogSend -Capture -AcceptorPolicy -ProducerPolicy -Landed -NotBeforeUtc -WindowStartUtc
   -Gate -Clock -Sleep -Record`, and optionally `-Resolver`.
@@ -785,17 +800,23 @@ execution's end is awaited for R + 300 s (`QDW:2233`, `s8-driver-steps.ps1:688`,
 | | stage: 2 attempts, each its execution, then its refusal line or its output | 2(R + 300) + 1860 |
 | | suffix: 1 attempt, its execution and its output | (R + 300) + 885 |
 | | S8-03's serving poll: 1200 s and a poll (`:1360-1391`) | 1230 |
-| | S8-01: the first repetition's wait (`:1568-1571`); three restarts' windows, each 600 s and a 10 s poll (`:676-703`); scale-zero-one's deactivate wait and window (`:665-673`); the sweep's poll (`:1582`) | 3091 |
+| | S8-01, at `ed64cca4`: the first repetition's 2U wait (`:1602`, `:1609`); commit G's settle reads before the first fault, 10 s apart for at most 600 s from the repetition's start, so 61 reads and 60 sleeps (`:63-64`, `:664-676`; the first repetition only, `:1606-1611`); three restarts' windows, each 600 s and a 10 s poll (`:709-736`); scale-zero-one's deactivate wait (`:699-707`) and window; the sweep's poll (`:1621`) | 3691 |
 | Export | requests only, each within its 60 s timeout (`s8-evidence-export.ps1:119-120`); ungated, after the campaign (R13) | - |
 
-The sum is B(R) = (5R + 5370) + 30 + (9R + 17911) = 14R + 23311 s. That excludes the ARM operations, each awaited up
+The sum is B(R) = (5R + 5370) + 30 + (9R + 18511) = 14R + 23911 s. That excludes the ARM operations, each awaited up
 to the transport's 1800 s (`s8-arm-transport.ps1:1085`, `:523-547`), and every request's own time:
-- R = 300: 27,511 s, 1,289 s inside 28,800;
-- R = 1800: 48,511 s, 19,711 s over;
-- R = 6900: 119,911 s.
+- R = 300: 28,111 s, 689 s inside 28,800;
+- R = 1800: 49,111 s, 20,311 s over;
+- R = 6900: 120,511 s.
 
-B(R) fits only for R up to 392 s, and then with no time left for requests. **The caps can't all be met inside the
+B(R) fits only for R up to 349 s, and then with no time left for requests. **The caps can't all be met inside the
 window, so the gate, not the caps, bounds Run** (section 10.3).
+
+**Commit G's 600 s (coordinator, batch 74).** S2's commit G added S8-01's settle reads, which raised the S8-01 row from
+3091 s, the campaign's sum from 9R + 17911, and B(R) from 14R + 23311 s, where the largest R that fit was 392 s. G's
+10 s sleeps start only before its bound, each at least 10 s after the last, so at most 60 start: 600 s. The windows' rows
+count a 10 s poll past their own 600 s bound, as the accepted table did. That overcounts, since their sleeps can't pass
+600 s either, and is kept as a margin.
 
 ### 10.2 The expected path
 
@@ -813,6 +834,19 @@ operations' total; and D, the time scale-zero-one's replicas take to leave. Thes
 So the run takes about 10E + 13L + P + D + 1307 s, and fits while 10E + 13L + P + D <= 27,493 s, before requests. For
 example, E = L = 600 s, P = 1800 s and D = 120 s give 17,027 s, leaving 11,773 s. The same go's rehearsal measures
 phase 2's share first: its gate log records the elapsed seconds at each of phase 2's gates (`s8-rehearsal.ps1:203-206`).
+Commit G's settle reads add nothing to this estimate. They end at the first read that finds w0 settled, which it takes to
+be the first, since S8-03's poll has just seen w0's writer serve. Each further read adds 10 s, up to 600 s.
+
+**Before phase 2 (a correction to the estimate above, at the merge of batch 73's `9f0014d8`).** The window opens at
+phase 1's baseline capture, "just before the run's first create" (`s8-rehearsal.ps1:172-173`). So the time before
+Run's phase 2 starts also counts: phase 1's own work after its baseline (the run ACR and the image build), the image
+help capture, and the handoff until Run starts. The estimate above leaves that time out, so the margin is what remains
+after it.
+- The image build's hash log and the help capture's log are each read until complete (`s8-image.ps1:240`,
+  `s8-image-help.ps1:92`). Batch 73's go-1b ruling widened each read to at most 12 reads, 15 s apart
+  (`s8-image.ps1:151-152`): up to 165 s of waits each, where it was 50 s.
+- Nothing before phase 2 is gated. Run's first gate is phase 2's `start`, which refuses if that time alone has spent the
+  window, so section 10.3's bounds are unchanged.
 
 ### 10.3 Where the gate cuts
 
@@ -848,11 +882,15 @@ In every case the export and cleanup follow (R13), and the exit is 1 (Q9).
 - **an `xfer` or `stage` attempt:** R + 1230 s;
 - **a D9 attempt:** R + 1185 s;
 - **the last fault to the campaign's end:** 1250 s, plus the listings;
+- **the first fault to the second (`revision-restart` to `replica-deletion`):** the 2U wait, commit G's settle reads and
+  the fault's window, 11 + 600 + 610 = 1221 s (it was 621 s before G);
 - **in phase 2:**
   - an execution with its read: R + 1185 s;
   - each ARM stretch (provision, apps, w0, gw and requestJobs): a series of ARM operations, each up to 1800 s.
 
-At R = 1800, the campaign can pass the window by up to 4,215 s, before cleanup's 7,200 s.
+At R = 1800, the campaign can pass the window by up to 4,215 s, before cleanup's 7,200 s. Commit G leaves that bound
+unchanged: its stretch, 1221 s, is under `suffix` to the first fault at every admitted R, since R + 2415 s is at least
+2,715 s (R = 300).
 
 ## Residuals
 
@@ -864,6 +902,6 @@ At R = 1800, the campaign can pass the window by up to 4,215 s, before cleanup's
   attempt.
 - **Run's grants aren't probed (Q11).** "Run's own grants aren't probed; the same go's rehearsal probed identical
   grants."
-- **The window is a gate, not a guarantee (Q13).** Its caps can't all be met inside 28800 s for R above 392 s, so an
+- **The window is a gate, not a guarantee (Q13).** Its caps can't all be met inside 28800 s for R above 349 s, so an
   admitted step can carry Run past the window: in the campaign by up to R + 2415 s at the caps, and further while ARM
   operations wait (section 10.3). Cleanup's own allowance follows.

@@ -16,7 +16,9 @@ Before any Azure call. A refusal returns S8_REFUSED with azureCalls 0 and writes
 - R1: every function a default seam calls and each one Run calls itself, with the parameters Run passes it by name; and,
   unless the Composition seam is replaced, the composition's own wiring (Assert-VLiteS8RunCompositionWired).
 - R2: the run's private folder (ruling 11), with no phase2-result.json, campaign.json, run.json or rehearsal.json in it
-  (ruling 13), and the ledger a new file directly in it.
+  (ruling 13), and the ledger a new file directly in it. The folder must also be short enough for the export at R13 (the
+  coordinator's addition): the longest path the export could write under it, the last export folder's revocation marker
+  (Get-VLiteS8RunExportPathLength), at most 240 characters, the exporter's own bound.
 - R3: Test-VLiteS8Inputs; then the producer policy approval and ciEvidence, each by its exact name; then W1a's bytes at the
   approval's commit (Read-VLiteS8ProducerPolicy).
 - R4 (Q10): W1b's listing at the candidate (Assert-VLiteS8CapacityListed: approved, listing the run's capacity record
@@ -64,6 +66,12 @@ $script:VLiteS8RunFolderRefusal = 's8_run_refused: the manifest''s directory is 
 $script:VLiteS8RunRerunRefusal = 's8_run_refused: this run folder already holds a run or a rehearsal; a rerun takes a new run ID (ruling 13)'
 $script:VLiteS8RunLedgerRefusal = 'the ledger file already exists; phase 2 never replaces one'
 $script:VLiteS8RunLedgerFolderRefusal = 's8_run_refused: the ledger is not a file directly in the run''s private folder (ruling 11)'
+# The coordinator's R2 addition (batch 74): the export at R13 writes each blob it lists to
+# <run folder>\export-<k>\s8-evidence-export\blobs\<the name's segments>, and refuses a local path over 240 characters
+# (Assert-VLiteS8EvidenceExportNames, s8-evidence-export.ps1), only after the campaign's hours of live work. R2 refuses a
+# run folder too long for it first, before any Azure call.
+$script:VLiteS8RunExportPathMax = 240
+$script:VLiteS8RunExportPathRefusal = 's8_run_refused: the run folder is too long for the evidence export: its longest export path would be {0} characters, and the export refuses one over 240 (s8-evidence-export.ps1)'
 $script:VLiteS8RunCiEvidenceRefusal = 's8_run_refused: ciEvidence is required for Run'
 $script:VLiteS8RunNoReturn = 's8_run_stop: phase 2 returned without a stop'
 $script:VLiteS8RunResultStop = 's8_run_stop: phase 2''s result is not persisted, so the stop is unplanned (ruling 7)'
@@ -80,9 +88,9 @@ $script:VLiteS8RunNeeds = [ordered]@{
     EvidenceLogSender = @('New-VLiteS8EvidenceSender'); PhaseTwo = @('Invoke-VLiteS8PhaseTwo')
     Composition = @('Invoke-VLiteS8RunComposition', 'Assert-VLiteS8RunCompositionWired'); ReadLedger = @('Read-VLiteS8Ledger')
     ExportRequired = @('Test-VLiteS8EvidenceExportRequired'); Exporter = @('Export-VLiteS8Evidence'); Cleanup = @('Invoke-VLiteS8Cleanup')
-    Run = @('Assert-VLiteS8RunFile', 'Assert-VLiteS8RunFolder', 'ConvertTo-VLiteS8RehearsalSeconds', 'Get-VLiteS8RehearsalStopKind',
-        'Get-VLiteS8RehearsalWindowStart', 'Invoke-VLiteS8RehearsalExport', 'New-VLiteS8CampaignRows', 'New-VLiteS8RehearsalGate',
-        'Test-VLiteS8RehearsalExecutionsEnded', 'Write-VLiteS8RehearsalJson') }
+    Run = @('Assert-VLiteS8RunFile', 'Assert-VLiteS8RunFolder', 'ConvertTo-VLiteS8RehearsalSeconds', 'Get-VLiteS8EvidenceFixedNames',
+        'Get-VLiteS8RehearsalStopKind', 'Get-VLiteS8RehearsalWindowStart', 'Invoke-VLiteS8RehearsalExport', 'New-VLiteS8CampaignRows',
+        'New-VLiteS8RehearsalGate', 'Test-VLiteS8RehearsalExecutionsEnded', 'Write-VLiteS8RehearsalJson') }
 # The parameters Run passes each of those functions by name: phase 2's and the composition's through their arguments' keys.
 $script:VLiteS8RunParameters = [ordered]@{
     'Assert-VLiteS8CapacityListed' = @('CandidateSha', 'CapacitySha256', 'Repository')
@@ -203,6 +211,42 @@ function Get-VLiteS8RunModeBytes($Value, [string]$What) {
     return ,$Value
 }
 
+function Get-VLiteS8RunEvidenceNames {
+    # R2: every name form the run's evidence container is written under, each at its longest, under the run's prefix
+    # (Get-VLiteS8EvidenceTarget): an object, named by its bytes' 64-hex SHA-256 (the readiness probe's reserved name is
+    # one); each request of the request-step table and the two fixed names (Get-VLiteS8EvidenceFixedNames,
+    # s8-evidence-store.ps1); and a revocation marker, named by an acceptance key's 64 hex
+    # ($script:VLiteS8EvidenceRevokedPattern), the longest. The product's consumed markers there,
+    # requests/v1/consumed/<step>/<n>.json (drv_request.rs), are shorter than the revocation marker.
+    $refusal = 's8_run_refused: evidence names'
+    foreach ($value in @($script:VLiteS8EvidencePrefix, $script:VLiteS8EvidenceReadyName, $script:VLiteS8EvidenceRevokedPattern)) {
+        if ($value -isnot [string] -or $value.Length -eq 0) { throw $refusal }
+    }
+    $revoked = 'control/v1/revoked/' + ('0' * 64) + '.json'
+    if ($revoked -cnotmatch $script:VLiteS8EvidenceRevokedPattern) { throw $refusal }
+    $names = [Collections.Generic.List[string]]::new()
+    $names.Add($script:VLiteS8EvidencePrefix + $script:VLiteS8EvidenceReadyName)
+    foreach ($name in (Get-VLiteS8EvidenceFixedNames $script:VLiteS8RequestSteps)) { $names.Add($script:VLiteS8EvidencePrefix + [string]$name) }
+    $names.Add($script:VLiteS8EvidencePrefix + $revoked)
+    return ,[string[]]$names.ToArray()
+}
+
+function Get-VLiteS8RunExportPathLength([string]$Folder) {
+    # R2: the longest local path the export at R13 can write under the run folder, built as the exporter builds its paths
+    # (Export-VLiteS8Evidence and Assert-VLiteS8EvidenceExportNames): the run folder's last export folder, export-<the
+    # limit> (New-VLiteS8RehearsalExportFolder, s8-rehearsal.ps1), then s8-evidence-export and blobs, then each segment of
+    # each name.
+    $root = [IO.Path]::Combine($Folder, 'export-' + ([int]$script:VLiteS8RehearsalExportLimit).ToString([Globalization.CultureInfo]::InvariantCulture))
+    $root = [IO.Path]::Combine([IO.Path]::Combine($root, 's8-evidence-export'), 'blobs')
+    $longest = 0
+    foreach ($name in (Get-VLiteS8RunEvidenceNames)) {
+        $path = $root
+        foreach ($segment in $name.Split('/')) { $path = [IO.Path]::Combine($path, $segment) }
+        if ($path.Length -gt $longest) { $longest = $path.Length }
+    }
+    return $longest
+}
+
 function Get-VLiteS8RunModeLanded($Go) {
     # Q4: the landed prerequisites go v2 attests in a record naming Run, as Test-VLiteS8Go returns them: a list of names,
     # possibly empty (the record keeps them sorted and unique, s8-go.ps1). A go result without that list, or with anything
@@ -281,6 +325,8 @@ function Invoke-VLiteS8RunMode {
         $runId = $null
         if ($Inputs -is [Collections.IDictionary]) { $runId = $Inputs['runId'] }
         $folder = Assert-VLiteS8RunFolder $InputRoot $runId $script:VLiteS8RunFolderRefusal
+        $exportPath = Get-VLiteS8RunExportPathLength $folder
+        if ([long]$exportPath -gt [long]$script:VLiteS8RunExportPathMax) { throw ($script:VLiteS8RunExportPathRefusal -f $exportPath) }
         foreach ($name in $script:VLiteS8RunFiles) {
             $path = [IO.Path]::Combine($folder, $name)
             if ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) { throw $script:VLiteS8RunRerunRefusal }
