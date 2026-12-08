@@ -9,8 +9,10 @@ cell it fills is labelled rehearsal and counts toward no gate or row.
 The R2b live-safety review's fixes (findings 1 to 5): a probe runs only under the eligibility New-VLiteS8ProbeEligibility
 issues at the planned stop after a clean C4; its PUT carries the target's own creation bytes, which only the transport
 holds (an ID it created and confirmed in this process); the readback before is checked as cleanup would check it;
-any PUT exception is recorded with an unknown outcome and propagated; a role assignment's answer needs a real one; and
-any 2xx ends the probing.
+any PUT exception is recorded with an unknown outcome and propagated; and a role assignment's answer needs a real one.
+The live shape probe (M6, coordinator ruling 2026-12-08) replaced the residual "any 2xx ends the probing": no provider
+honoured either header, so a 2xx whose readback differs from the one before only in its provider's stamps is recorded
+ignored and the probing goes on; a change beyond them still stops the run, and an unknown outcome still stops the probing.
 
 Seams only: ArmGet(path) -> @{ status; bytes }, ArmList(path) -> items, ArmCreation(id) -> the creation's markers
 @{ operationId; planSha256; bodySha256 } or nothing, ArmProbePut(id, operationId, headerName, headerValue) ->
@@ -25,26 +27,26 @@ if (-not (Test-Path Function:\Invoke-VLiteS8PhaseTwo)) { . (Join-Path $PSScriptR
 $script:VLiteS8SafetyProbeTypes = @('Microsoft.ContainerRegistry/registries', 'Microsoft.ManagedIdentity/userAssignedIdentities',
     'Microsoft.Storage/storageAccounts', 'Microsoft.Storage/storageAccounts/blobServices/containers',
     'Microsoft.Authorization/roleAssignments', 'Microsoft.App/containerApps', 'Microsoft.App/jobs')
-# The type the runner probes last (coordinator, call 4); the others keep the table's order. Any 2xx ends the probing, and
-# a role assignment's identical re-PUT is the likeliest to answer one: run last, it leaves no other type unprobed. The
-# table keeps its own row order.
+# The type the runner probes last (coordinator, call 4); the others keep the table's order. A role assignment's identical
+# re-PUT is the likeliest to answer a 2xx, which then ended the probing: run last, it left no other type unprobed. Since
+# the shape probe (M6) such a 2xx ends nothing, and the grant stays last. The table keeps its own row order.
 $script:VLiteS8SafetyProbeLast = 'Microsoft.Authorization/roleAssignments'
 $script:VLiteS8SafetyTableTypeColumn = 'ARM type created by the harness'
 $script:VLiteS8SafetyTableColumns = @('accepts the conditional headers without an error', 'honours If-None-Match', 'honours If-Match',
     'returns systemData', 'createdAt == lastModifiedAt on a genuine create', 'returns an operation header on DELETE',
     'operation header kind on create and DELETE (S1)')
-# What ARM stamps on any accepted write; a change to anything else is an effect.
+# What ARM stamps on any accepted write, at the top of any readback; each provider's own stamps besides are in
+# Get-VLiteS8SafetyProbeComparable. A change to anything else is an effect.
 $script:VLiteS8SafetyProbeStamps = @('systemData', 'etag')
 # Each kind's one header: If-None-Match * on an existing resource, If-Match with an ETag no resource has.
 $script:VLiteS8SafetyProbeHeaders = [ordered]@{ IfNoneMatch = @('If-None-Match', '*'); IfMatch = @('If-Match', '"vlite-s8-probe-mismatch"') }
-# Each outcome and its label in the table.
-$script:VLiteS8SafetyProbeLabels = [ordered]@{ 'honoured' = 'yes'; 'not honoured' = 'no'; 'not honoured with effect' = 'no, with effect'
+# Each outcome and its label in the table. ignored (M6): a 2xx whose readback changed only in its provider's stamps.
+$script:VLiteS8SafetyProbeLabels = [ordered]@{ 'honoured' = 'yes'; 'ignored' = 'no, ignored'; 'not honoured with effect' = 'no, with effect'
     'inconclusive' = 'inconclusive'; 'answer' = 'answer' }
-$script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/2'
+$script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/3'
 $script:VLiteS8SafetyProbeJobNote = 'Microsoft.App/jobs has no revisions: its execution count is recorded instead'
-$script:VLiteS8SafetyProbeStop = 's8_probe_stop: a safety probe changed a run-owned resource beyond systemData and etag; the run stops, with its record written'
-$script:VLiteS8SafetyProbeIgnored = 's8_probe_stop: a safety probe''s conditional PUT was answered 2xx, so the provider ignored it; probing stops, with its record written'
-$script:VLiteS8SafetyProbeUnknown = 's8_probe_stop: a safety probe''s PUT has an unknown outcome (no answer, or a 5xx); probing stops, with its record written'
+$script:VLiteS8SafetyProbeStop = 's8_probe_stop: a safety probe changed a run-owned resource beyond its provider''s stamps; the run stops, with its record written'
+$script:VLiteS8SafetyProbeUnknown = 's8_probe_stop: a safety probe''s PUT has an unknown outcome (no answer, a 5xx, or a 2xx whose operation is not known to have succeeded); probing stops, with its record written'
 # Why a probe is recorded without a PUT: no creation of the target confirmed in this process (always the imported
 # registry, which phase 1 created in another process).
 $script:VLiteS8SafetyProbeNoCreation = 'no creation of this resource confirmed in this process: its creation bytes are not here, so no PUT'
@@ -385,10 +387,43 @@ function Test-VLiteS8SafetyProbeOwned($Target, $State) {
     return $true
 }
 
-function Get-VLiteS8SafetyProbeComparable($Document) {
-    # A readback less ARM's stamps, canonical: what two readbacks compare.
+function Get-VLiteS8SafetyProbeComparable([string]$Type, $Document) {
+    # A readback less its provider's stamps, canonical: what two readbacks compare. Every type's top-level systemData and
+    # etag; and only these besides (the live shape probe, M6, coordinator ruling 2026-12-08), each member spelled exactly
+    # so: a blob container's properties.lastModifiedTime and a role assignment's properties.updatedOn, whatever their
+    # value, and a job container's properties.template.containers[].resources.ephemeralStorage, read as null when it is
+    # "" or null and compared as it is otherwise. A deep copy is changed, never the readback.
     $copy = [Collections.Hashtable]::new([StringComparer]::Ordinal)
     foreach ($key in @($Document.PSBase.Keys)) { if ([Array]::IndexOf($script:VLiteS8SafetyProbeStamps, [string]$key) -lt 0) { $copy[[string]$key] = $Document[$key] } }
+    $copy = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $copy)
+    $key = Get-VLiteS8SafetyProbeKey $copy 'properties'
+    if ($null -ne $key -and $copy[$key] -is [Collections.IDictionary]) {
+        $properties = $copy[$key]
+        $stamp = $null
+        if ([string]::Equals($Type, 'Microsoft.Storage/storageAccounts/blobServices/containers', [StringComparison]::Ordinal)) { $stamp = 'lastModifiedTime' }
+        if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn' }
+        if ($null -ne $stamp) {
+            $key = Get-VLiteS8SafetyProbeKey $properties $stamp
+            if ($null -ne $key) { $properties.Remove($key) }
+        }
+        if ([string]::Equals($Type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) {
+            $containers = @()
+            $key = Get-VLiteS8SafetyProbeKey $properties 'template'
+            if ($null -ne $key -and $properties[$key] -is [Collections.IDictionary]) {
+                $template = $properties[$key]
+                $key = Get-VLiteS8SafetyProbeKey $template 'containers'
+                if ($null -ne $key) { $containers = @($template[$key]) }
+            }
+            foreach ($container in $containers) {
+                if ($container -isnot [Collections.IDictionary]) { continue }
+                $key = Get-VLiteS8SafetyProbeKey $container 'resources'
+                if ($null -eq $key -or $container[$key] -isnot [Collections.IDictionary]) { continue }
+                $resources = $container[$key]
+                $key = Get-VLiteS8SafetyProbeKey $resources 'ephemeralStorage'
+                if ($null -ne $key -and ($null -eq $resources[$key] -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0))) { $resources[$key] = $null }
+            }
+        }
+    }
     return (ConvertTo-VLiteS8Canonical $copy)
 }
 
@@ -403,13 +438,14 @@ function Invoke-VLiteS8SafetyProbe($Target, [string]$Kind, $Seams, $Eligibility)
     # with no PUT, and the run goes on; one naming another operation, plan or body refuses. Then the readback before,
     # which must still be the target's own as cleanup would judge it, or nothing is sent; one PUT of the creation's own
     # bytes, which only the transport holds, with the kind's one header; the readback after; then the record, written
-    # before anything else happens. A change beyond systemData and etag (or a readback after that can't be read) is "not
-    # honoured with effect": the record, then the pinned stop. Otherwise 412 is honoured, 2xx not honoured, anything else
-    # inconclusive, and a role assignment's real answer is recorded as it is (answer). A PUT with no answer (any
-    # exception, or no status) is inconclusive with an unknown outcome: the record, then that exception (or the pinned
-    # unknown stop); a 5xx answer is recorded as it is, its outcome unknown too, then the pinned unknown stop. A 2xx
-    # means the provider ignored the conditional: the record, then the pinned ignored stop. No PUT follows a stop or an
-    # exception: from the PUT on, any exception spends the eligibility before it propagates (N1).
+    # before anything else happens. A change beyond its provider's stamps (Get-VLiteS8SafetyProbeComparable), or a
+    # readback after that can't be read, is "not honoured with effect": the record, then the pinned stop. Otherwise 412 is
+    # honoured, 2xx ignored, anything else inconclusive, and a role assignment's real answer is recorded as it is (answer).
+    # A PUT with no answer (any exception, or no status) is inconclusive with an unknown outcome: the record, then that
+    # exception (or the pinned unknown stop); a 5xx answer is recorded as it is, its outcome unknown too, then the pinned
+    # unknown stop, as is a 2xx whose operation is not known to have succeeded. A 2xx otherwise means the provider ignored
+    # the conditional and changed nothing: the record, and the probing goes on (the live shape probe, M6). No PUT follows
+    # a stop or an exception: from the PUT on, any exception spends the eligibility before it propagates (N1).
     if ($Seams -isnot [Collections.IDictionary]) { throw 's8_probe_refused: seams' }
     foreach ($name in @('ArmGet', 'ArmList', 'ArmCreation', 'ArmProbePut', 'Persist')) { if ($Seams[$name] -isnot [scriptblock]) { throw 's8_probe_refused: seams' } }
     if ([Array]::IndexOf([string[]]@($script:VLiteS8SafetyProbeHeaders.Keys), $Kind) -lt 0) { throw 's8_probe_refused: kind' }
@@ -473,7 +509,7 @@ function Invoke-VLiteS8SafetyProbe($Target, [string]$Kind, $Seams, $Eligibility)
         if (-not $after.readable) {
             $changes.Add('readback')
         } else {
-            if (-not [string]::Equals((Get-VLiteS8SafetyProbeComparable $after.document), (Get-VLiteS8SafetyProbeComparable $before.document), [StringComparison]::Ordinal)) { $changes.Add('document') }
+            if (-not [string]::Equals((Get-VLiteS8SafetyProbeComparable $Target.type $after.document), (Get-VLiteS8SafetyProbeComparable $Target.type $before.document), [StringComparison]::Ordinal)) { $changes.Add('document') }
             if ($null -ne $before.createdAt -and -not [string]::Equals($after.createdAt, $before.createdAt, [StringComparison]::Ordinal)) { $changes.Add('createdAt') }
             if ([string]::Equals($Target.type, 'Microsoft.App/containerApps', [StringComparison]::Ordinal)) {
                 if (-not [string]::Equals($after.latestRevisionName, $before.latestRevisionName, [StringComparison]::Ordinal)) { $changes.Add('latestRevisionName') }
@@ -487,7 +523,7 @@ function Invoke-VLiteS8SafetyProbe($Target, [string]$Kind, $Seams, $Eligibility)
         elseif ($null -ne $failure -or $null -eq $status) { $outcome = 'inconclusive' }
         elseif ([string]::Equals($Target.type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $outcome = 'answer' }
         elseif ($status -eq 412) { $outcome = 'honoured' }
-        elseif ($ignored) { $outcome = 'not honoured' }
+        elseif ($ignored) { $outcome = 'ignored' }
         $record['beforeSha256'] = $before.sha256
         $record['afterStatus'] = $after.status
         $record['afterSha256'] = $after.sha256
@@ -507,8 +543,7 @@ function Invoke-VLiteS8SafetyProbe($Target, [string]$Kind, $Seams, $Eligibility)
         $null = & $Seams.Persist $record
         if ($changes.Count -gt 0) { throw $script:VLiteS8SafetyProbeStop }
         if ($null -ne $failure) { throw $failure }
-        if ($unknown) { throw $script:VLiteS8SafetyProbeUnknown }
-        if ($ignored) { throw $script:VLiteS8SafetyProbeIgnored }
+        if ($unknown -or -not $settled) { throw $script:VLiteS8SafetyProbeUnknown }
     } catch { Revoke-VLiteS8ProbeEligibility $Eligibility; throw }
     return $record
 }

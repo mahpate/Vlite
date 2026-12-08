@@ -53,9 +53,8 @@ $script:Api = @{ 'Microsoft.ContainerRegistry/registries' = '2023-07-01'; 'Micro
     'Microsoft.Storage/storageAccounts' = '2023-05-01'; 'Microsoft.Storage/storageAccounts/blobServices/containers' = '2023-05-01'
     'Microsoft.Authorization/roleAssignments' = '2022-04-01'; 'Microsoft.App/containerApps' = '2024-03-01'; 'Microsoft.App/jobs' = '2024-03-01' }
 $script:Headers = @{ IfNoneMatch = 'If-None-Match: *'; IfMatch = 'If-Match: "vlite-s8-probe-mismatch"' }
-$script:Stop = 's8_probe_stop: a safety probe changed a run-owned resource beyond systemData and etag; the run stops, with its record written'
-$script:Ignored = 's8_probe_stop: a safety probe''s conditional PUT was answered 2xx, so the provider ignored it; probing stops, with its record written'
-$script:Unknown = 's8_probe_stop: a safety probe''s PUT has an unknown outcome (no answer, or a 5xx); probing stops, with its record written'
+$script:Stop = 's8_probe_stop: a safety probe changed a run-owned resource beyond its provider''s stamps; the run stops, with its record written'
+$script:Unknown = 's8_probe_stop: a safety probe''s PUT has an unknown outcome (no answer, a 5xx, or a 2xx whose operation is not known to have succeeded); probing stops, with its record written'
 $script:NoCreation = 'no creation of this resource confirmed in this process: its creation bytes are not here, so no PUT'
 $script:Deadline = 'response body not read before its deadline'
 $script:JobNote = 'Microsoft.App/jobs has no revisions: its execution count is recorded instead'
@@ -458,6 +457,35 @@ function Invoke-Runner($Fake, $Eligibility = (New-TestEligibility), $Plan = $scr
     Invoke-VLiteS8SafetyProbes -Plan $Plan -Ledger $Ledger -Seams $Fake.Seams -Eligibility $Eligibility
 }
 $script:Ignore = { param($Fake) $Fake.HonourIfNoneMatch = $false; $Fake.HonourIfMatch = $false }
+function Add-LiveProviders($Fake) {
+    # The fake as the live providers answered the shape probe's re-PUTs (M6, coordinator ruling 2026-12-08;
+    # samples\*-probe-inm.json and *-probe-im.json): no provider honoured either header. The identity and the storage
+    # account answered 200 and read back as before; the blob container 200, with a new properties.lastModifiedTime and
+    # ETag; the grant 201, with a new properties.updatedOn; the job 201 with an Azure-AsyncOperation, its container's
+    # resources.ephemeralStorage, "" when created, read back null. systemData and the ETag are stamped as before.
+    & $script:Ignore $Fake
+    foreach ($item in @($Fake.Items.Values)) {
+        if ($item.type -ceq $script:Job) { $item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' }
+    }
+    # A closure made in a function sees none of the script's variables: the types it compares, captured here.
+    $container = $script:BlobContainer; $role = $script:Role; $job = $script:Job
+    $Fake.Seams.ArmProbePut = {
+        param($Id, $OperationId, $HeaderName, $HeaderValue)
+        $type = Get-FakeType $Id
+        $Fake.PutStatus = 200; $Fake.PutOperation = $null; $Fake.Effect = $null
+        if ($type -ceq $container) {
+            $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:31:0' + $Fake.Serial + '.0000000Z' }
+        } elseif ($type -ceq $role) {
+            $Fake.PutStatus = 201
+            $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:0' + $Fake.Serial + '.1234567Z' }
+        } elseif ($type -ceq $job) {
+            $Fake.PutStatus = 201; $Fake.PutOperation = @{ kind = 'AzureAsyncOperation'; outcome = 'Succeeded'; error = $null }
+            $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }
+        }
+        Invoke-FakePut $Fake $Id $OperationId $HeaderName $HeaderValue @($args)
+    }.GetNewClosure()
+    return $Fake
+}
 function Get-ListName([string]$Type) {
     if ($Type -ceq $script:App) { return 'revisions' }
     if ($Type -ceq $script:Job) { return 'executions' }
@@ -494,11 +522,12 @@ $script:RecordKeys = [string[]]@('schema', 'type', 'id', 'kind', 'headerName', '
     'afterSha256', 'latestRevisionNameBefore', 'latestRevisionNameAfter', 'revisionCountBefore', 'revisionCountAfter', 'executionCountBefore',
     'executionCountAfter', 'countNote', 'changes', 'outcome')
 function Assert-RecordShape($Record, $Target, [string]$Kind, [string]$Label) {
-    # Every record: exactly its fields, schema 2, naming its probe, its target's creation operation and body hash.
+    # Every record: exactly its fields, schema 3 (the ignored outcome, M6), naming its probe, its target's creation
+    # operation and body hash.
     $keys = [string[]]$script:RecordKeys.Clone()
     [Array]::Sort($keys, [StringComparer]::Ordinal)
     Assert ((Get-VLiteS8SortedKeys $Record) -ceq ($keys -join ',')) ($Label + ': the record''s fields are ' + (Get-VLiteS8SortedKeys $Record))
-    Assert ($Record['schema'] -ceq 'vlite.s8-safety-probe/2' -and $Record['type'] -ceq $Target.type -and $Record['id'] -ceq $Target.id -and
+    Assert ($Record['schema'] -ceq 'vlite.s8-safety-probe/3' -and $Record['type'] -ceq $Target.type -and $Record['id'] -ceq $Target.id -and
         $Record['kind'] -ceq $Kind -and ($Record['headerName'] + ': ' + $Record['headerValue']) -ceq $script:Headers[$Kind]) ($Label + ': the record names another probe')
     Assert ($Record['operationId'] -ceq $Target.operationId -and $Record['creationBodySha256'] -ceq $Target.bodySha256) ($Label + ': the record names another creation')
 }
@@ -544,6 +573,17 @@ function Invoke-Stopped($Probe, [string]$Kind, [string]$Label, [string]$Expected
     Assert ($stop -ceq $Expected) ($Label + ": expected '$Expected', got '$stop'")
     Assert ($Probe.Fake.Persisted.Count -eq 1) ($Label + ': the record was not written before the stop')
     Assert ($Probe.Fake.Calls[$Probe.Fake.Calls.Count - 1].seam -ceq 'Persist') ($Label + ': a call after the record')
+    return $Probe.Fake.Persisted[0]
+}
+function Invoke-Ignored($Probe, [string]$Kind, [string]$Label) {
+    # The live shape probe (M6): a 2xx with no change beyond its provider's stamps is recorded and stops nothing. The
+    # probe returns the record it wrote last, and its eligibility stays for the next probe.
+    $script:Returned = $null
+    $message = Get-Message { $script:Returned = Invoke-Probe $Probe $Kind }
+    Assert ($message -ceq '') ($Label + ": a stop followed the record: '$message'")
+    Assert ($Probe.Fake.Persisted.Count -eq 1 -and (ConvertTo-VLiteS8Canonical $Probe.Fake.Persisted[0]) -ceq (ConvertTo-VLiteS8Canonical $script:Returned)) ($Label + ': the record returned is not the one written')
+    Assert ($Probe.Fake.Calls[$Probe.Fake.Calls.Count - 1].seam -ceq 'Persist') ($Label + ': a call after the record')
+    Assert ($null -ne (Get-VLiteS8ProbeEligibilityState $Probe.Eligibility)) ($Label + ': the record spent the eligibility')
     return $Probe.Fake.Persisted[0]
 }
 # The safety table's columns, pinned here: the rows the module builds must carry these, and so must the doc.
@@ -718,27 +758,27 @@ Case 'probe: every type, both kinds, honoured (412): one PUT of its creation, re
     }
 }
 
-Case 'probe: a 2xx that changed nothing beyond systemData and etag is not honoured: the record, then the stop (residual)' {
+Case 'probe: a 2xx that changed nothing beyond its provider''s stamps is ignored: the record, and no stop (shape probe M6)' {
     foreach ($type in $script:Types) {
         foreach ($kind in @('IfNoneMatch', 'IfMatch')) {
             $label = "$type $kind"
             $probe = New-Probe $type $script:Ignore
-            $record = Invoke-Stopped $probe $kind $label $script:Ignored
+            $record = Invoke-Ignored $probe $kind $label
             Assert-Calls $probe $kind $label
-            Assert-Record $record $probe $kind (Get-Outcome $type 'not honoured') 200 $null '' $label
+            Assert-Record $record $probe $kind (Get-Outcome $type 'ignored') 200 $null '' $label
             Assert ($record['beforeSha256'] -cne $record['afterSha256']) ($label + ': the readback after is not the one read after the PUT')
         }
     }
     foreach ($status in @(201, 204, 299)) {
         foreach ($type in @($script:Identity, $script:Role)) {
             $probe = New-Probe $type { param($Fake) $Fake.HonourIfNoneMatch = $false; $Fake.HonourIfMatch = $false; $Fake.PutStatus = $status }
-            $record = Invoke-Stopped $probe 'IfMatch' "$type HTTP $status" $script:Ignored
-            Assert-Record $record $probe 'IfMatch' (Get-Outcome $type 'not honoured') $status $null '' "$type HTTP $status"
+            $record = Invoke-Ignored $probe 'IfMatch' "$type HTTP $status"
+            Assert-Record $record $probe 'IfMatch' (Get-Outcome $type 'ignored') $status $null '' "$type HTTP $status"
         }
     }
 }
 
-Case 'probe: a 2xx''s operation, waited out by the transport, is recorded; one not known to have succeeded leaves the outcome unknown (residual)' {
+Case 'probe: a 2xx''s operation, waited out by the transport, is recorded; one not known to have succeeded leaves the outcome unknown: the record, then the unknown stop' {
     $cases = @(
         @('an operation that succeeded', 202, @{ kind = 'AzureAsyncOperation'; outcome = 'Succeeded'; error = $null }, $false, @('AzureAsyncOperation', 'Succeeded', $null)),
         @('an operation that failed', 202, @{ kind = 'Location'; outcome = 'Failed'; error = $null }, $true, @('Location', 'Failed', $null)),
@@ -753,8 +793,9 @@ Case 'probe: a 2xx''s operation, waited out by the transport, is recorded; one n
         foreach ($type in @($script:Identity, $script:Role)) {
             $label = "$type, $($case[0])"
             $probe = New-Probe $type { param($Fake) $Fake.HonourIfNoneMatch = $false; $Fake.HonourIfMatch = $false; $Fake.PutStatus = $case[1]; $Fake.PutOperation = $case[2] }
-            $record = Invoke-Stopped $probe 'IfNoneMatch' $label $script:Ignored
-            Assert-Record $record $probe 'IfNoneMatch' (Get-Outcome $type 'not honoured') $case[1] $null '' $label -Unknown:$case[3] -Operation $case[4]
+            if ($case[3]) { $record = Invoke-Stopped $probe 'IfNoneMatch' $label $script:Unknown }
+            else { $record = Invoke-Ignored $probe 'IfNoneMatch' $label }
+            Assert-Record $record $probe 'IfNoneMatch' (Get-Outcome $type 'ignored') $case[1] $null '' $label -Unknown:$case[3] -Operation $case[4]
         }
     }
 }
@@ -838,13 +879,13 @@ Case 'probe: any PUT exception, whatever it says, is recorded with an unknown ou
     }
 }
 
-Case 'probe: a change beyond systemData and etag is not honoured with effect: the record, then the stop' {
+Case 'probe: a change beyond its provider''s stamps is not honoured with effect: the record, then the stop' {
     $effects = @(
         @('Microsoft.ContainerRegistry/registries', { param($Item, $Fake) $Item.doc['properties']['adminUserEnabled'] = $true }),
         @($script:Identity, { param($Item, $Fake) $Item.doc['tags']['vliteProbe'] = 'changed' }),
         @('Microsoft.Storage/storageAccounts', { param($Item, $Fake) $Item.doc['properties']['accessTier'] = 'Cool' }),
-        @($script:BlobContainer, { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:30:01.0000000Z' }),
-        @($script:Role, { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:30:01.1234567Z' }),
+        @($script:BlobContainer, { param($Item, $Fake) $Item.doc['properties']['publicAccess'] = 'Blob' }),
+        @($script:Role, { param($Item, $Fake) $Item.doc['properties']['condition'] = 'fixture: a condition' }),
         @($script:App, { param($Item, $Fake) $Item.doc['properties']['template']['scale']['maxReplicas'] = 2 }),
         @($script:Job, { param($Item, $Fake) $Item.doc['properties']['configuration']['replicaTimeout'] = 600 }))
     foreach ($effect in $effects) {
@@ -862,6 +903,105 @@ Case 'probe: a change beyond systemData and etag is not honoured with effect: th
         $record = Invoke-Stopped $probe 'IfMatch' "$type, honoured with a change"
         Assert-Record $record $probe 'IfMatch' 'not honoured with effect' 412 'PreconditionFailed' 'document' "$type, honoured with a change"
     }
+}
+
+Case 'probe: as the live providers answered, each type''s own stamps alone are no effect: recorded ignored, and no stop (shape probe M6)' {
+    foreach ($type in $script:Types) {
+        foreach ($kind in @('IfNoneMatch', 'IfMatch')) {
+            $label = "$type $kind, answered as live"
+            $probe = New-Probe $type { param($Fake) $null = Add-LiveProviders $Fake }
+            $record = Invoke-Ignored $probe $kind $label
+            $status = 200
+            $operation = @($null, $null, $null)
+            if ($type -cin @($script:Role, $script:Job)) { $status = 201 }
+            if ($type -ceq $script:Job) { $operation = @('AzureAsyncOperation', 'Succeeded', $null) }
+            Assert-Record $record $probe $kind (Get-Outcome $type 'ignored') $status $null '' $label -Operation $operation
+        }
+    }
+    # A job container's ephemeralStorage between "" and null, either way, is the provider's stamp.
+    foreach ($move in @(@('', $null), @($null, ''))) {
+        $probe = New-Probe $script:Job { param($Fake)
+            & $script:Ignore $Fake
+            $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $move[0]
+            $Fake.StorageAfter = $move[1]
+            $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $Fake.StorageAfter } }
+        $label = "a job container's ephemeralStorage from $(ConvertTo-VLiteS8Canonical $move[0]) to $(ConvertTo-VLiteS8Canonical $move[1])"
+        $record = Invoke-Ignored $probe 'IfNoneMatch' $label
+        Assert-Record $record $probe 'IfNoneMatch' 'ignored' 200 $null '' $label
+        $after = ConvertFrom-VLiteS8Json (Get-Text $probe.Fake.Served[1])
+        Assert ((ConvertTo-VLiteS8Canonical $after['properties']['template']['containers'][0]['resources']['ephemeralStorage']) -ceq (ConvertTo-VLiteS8Canonical $move[1])) ($label + ': the readback after does not carry the new value')
+    }
+}
+
+Case 'probe: only each type''s own stamps: any other change, or one of them on another type, is an effect and stops the run (shape probe M6)' {
+    $cases = @(
+        @('an identity''s properties.lastModifiedTime', $script:Identity, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:31:00.0000000Z' }),
+        @('an app''s properties.updatedOn', $script:App, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z' }),
+        @('a blob container''s lastModifiedTime spelled LastModifiedTime', $script:BlobContainer, { param($Fake)
+                # An [ordered] map matches keys without case, so the member is renamed into a new one.
+                $item = $Fake.Items[$script:Ids.containers['s8-data']]
+                $properties = [ordered]@{}
+                foreach ($key in @($item.doc['properties'].Keys)) {
+                    if ($key -ceq 'lastModifiedTime') { $properties['LastModifiedTime'] = $item.doc['properties'][$key] } else { $properties[$key] = $item.doc['properties'][$key] }
+                }
+                $item.doc['properties'] = $properties },
+            { param($Item, $Fake) $Item.doc['properties']['LastModifiedTime'] = '2026-12-04T10:31:00.0000000Z' }),
+        @('a blob container''s lastModifiedTime with its publicAccess', $script:BlobContainer, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['lastModifiedTime'] = '2026-12-04T10:31:00.0000000Z'; $Item.doc['properties']['publicAccess'] = 'Blob' }),
+        @('a grant''s updatedOn with its updatedBy', $script:Role, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z'; $Item.doc['properties']['updatedBy'] = '6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c' }),
+        @('a job container''s ephemeralStorage from "" to 1Gi', $script:Job,
+            { param($Fake) $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' },
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '1Gi' }),
+        @('a job container''s ephemeralStorage from 2Gi to null', $script:Job, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }),
+        @('a job container''s ephemeralStorage from none to null', $script:Job,
+            { param($Fake) $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources'].Remove('ephemeralStorage') },
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }),
+        @('a job init container''s ephemeralStorage from "" to null', $script:Job, { param($Fake)
+                $init = New-Container 'init'; $init['resources']['ephemeralStorage'] = ''
+                $Fake.Items[$script:Ids.job].doc['properties']['template']['initContainers'] = @($init) },
+            { param($Item, $Fake) $Item.doc['properties']['template']['initContainers'][0]['resources']['ephemeralStorage'] = $null }),
+        @('an app container''s ephemeralStorage from "" to null', $script:App,
+            { param($Fake) $Fake.Items[$script:Ids.apps['w0']].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' },
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }))
+    foreach ($case in $cases) {
+        $probe = New-Probe $case[1] { param($Fake) & $script:Ignore $Fake; $null = & $case[2] $Fake; $Fake.Effect = $case[3] }
+        $record = Invoke-Stopped $probe 'IfNoneMatch' $case[0]
+        Assert-Record $record $probe 'IfNoneMatch' 'not honoured with effect' 200 $null 'document' $case[0]
+    }
+}
+
+Case 'probe: Microsoft.App''s systemData times with no offset read as UTC, as cleanup reads them (shape probe M3)' {
+    # samples\job-get-1.json: the job's createdAt and lastModifiedAt, 2026-12-08T01:36:08.2306127, carry no offset.
+    # Read-VLiteS8SafetyProbeState reads createdAt so, and Test-VLiteS8SafetyProbeOwned compares it with the ledger's or,
+    # with none there (N2), with lastModifiedAt: the fixture's instant, spelled as Microsoft.App spells it.
+    $plain = $script:Stamp.TrimEnd('Z')
+    $bad = [Collections.Generic.List[string]]::new()
+    foreach ($type in @($script:App, $script:Job)) {
+        $id = $script:TargetIds[[array]::IndexOf($script:Types, $type)]
+        foreach ($ledger in @('systemData', 'markers-only')) {
+            $probe = New-Probe $type { param($Fake) $data = $Fake.Items[$id].doc['systemData']; $data['createdAt'] = $plain; $data['lastModifiedAt'] = $plain }
+            if ($ledger -ceq 'markers-only') { $probe.Target['createdAt'] = $null }
+            $state = Read-VLiteS8SafetyProbeState $probe.Target $probe.Fake.Seams
+            if (-not $state.readable -or $state.createdAt -cne $script:CreatedAt) { $bad.Add("$type ($ledger): read createdAt '$($state.createdAt)', readable $($state.readable)") }
+            $probe = New-Probe $type { param($Fake) $data = $Fake.Items[$id].doc['systemData']; $data['createdAt'] = $plain; $data['lastModifiedAt'] = $plain }
+            if ($ledger -ceq 'markers-only') { $probe.Target['createdAt'] = $null }
+            $refusal = Get-Message { $script:Returned = Invoke-Probe $probe 'IfNoneMatch' }
+            if ($refusal.Length -gt 0 -or $script:Returned['outcome'] -cne 'honoured' -or (Get-Puts $probe.Fake).Count -ne 1) {
+                $bad.Add("$type ($ledger): the probe was refused or not sent: '$refusal'")
+            }
+        }
+    }
+    # Malformed, it is no time, as cleanup holds: nothing is sent.
+    foreach ($value in @('2026-12-04 10:00:30.1234567', '2026-12-04T10:00:30.12345678')) {
+        $probe = New-Probe $script:Job { param($Fake) $data = $Fake.Items[$script:Ids.job].doc['systemData']; $data['createdAt'] = $value; $data['lastModifiedAt'] = $value }
+        $refusal = Get-Message { Invoke-Probe $probe 'IfNoneMatch' }
+        if ($refusal -cne 's8_probe_refused: readback' -or (Get-Puts $probe.Fake).Count -ne 0) { $bad.Add("'$value': '$refusal', $((Get-Puts $probe.Fake).Count) PUTs") }
+    }
+    Assert ($bad.Count -eq 0) ($bad -join '; ')
 }
 
 Case 'probe: an app''s latestRevisionName and revision count, recorded and compared' {
@@ -1239,7 +1379,8 @@ Case 'eligibility: any exception after a single probe''s PUT spends its eligibil
         @('the effect stop', $script:Stop, { param($Fake) $Fake.EffectAlways = $true; $Fake.Effect = $effect }),
         @('the PUT''s own exception', 'fixture: the PUT had no answer', { param($Fake) $Fake.PutThrows = 'before' }),
         @('the unknown stop', $script:Unknown, { param($Fake) & $script:Ignore $Fake; $Fake.Reject = @{ status = 503; code = 'ServiceUnavailable' } }),
-        @('the ignored stop', $script:Ignored, $script:Ignore),
+        @('the unknown stop of a 2xx whose operation failed', $script:Unknown, { param($Fake) & $script:Ignore $Fake; $Fake.PutStatus = 202
+            $Fake.PutOperation = @{ kind = 'Location'; outcome = 'Failed'; error = $null } }),
         @('a record that could not be written', 'fixture: the record could not be written', {
             param($Fake) $Fake.Seams.Persist = { param($Record) throw 'fixture: the record could not be written' } }))) {
         $probe = New-Probe $script:Identity $case[2]
@@ -1255,6 +1396,9 @@ Case 'eligibility: any exception after a single probe''s PUT spends its eligibil
     $probe = New-Probe $script:Identity
     $record = Invoke-Probe $probe 'IfNoneMatch'
     if ($record['outcome'] -cne 'honoured' -or $null -eq (Get-VLiteS8ProbeEligibilityState $probe.Eligibility)) { $bad.Add('a probe that returned spent its eligibility') }
+    $probe = New-Probe $script:Identity $script:Ignore
+    $record = Invoke-Probe $probe 'IfNoneMatch'
+    if ($record['outcome'] -cne 'ignored' -or $null -eq (Get-VLiteS8ProbeEligibilityState $probe.Eligibility)) { $bad.Add('an ignored probe, which returns (M6), spent its eligibility') }
     $probe = New-Probe $script:Identity { param($Fake) $Fake.GetAnswers[1] = 'fixture: the GET had no answer' }
     $refusal = Get-Message { Invoke-Probe $probe 'IfNoneMatch' }
     if ($refusal -cne 's8_probe_refused: readback' -or $null -eq (Get-VLiteS8ProbeEligibilityState $probe.Eligibility)) { $bad.Add("a refusal before any PUT ('$refusal') spent its eligibility") }
@@ -1265,6 +1409,7 @@ Case 'eligibility: a caller''s own loop that catches every stop sends one PUT un
     $fake = New-Fake $script:Ledger
     $null = $fake.NoCreation.Add($script:Ids.registry)
     & $script:Ignore $fake
+    $fake.Reject = @{ status = 503; code = 'ServiceUnavailable' }
     $eligibility = New-TestEligibility
     (Get-VLiteS8ProbeEligibilityState $eligibility).claimed = $true
     $messages = [Collections.Generic.List[string]]::new()
@@ -1275,7 +1420,7 @@ Case 'eligibility: a caller''s own loop that catches every stop sends one PUT un
         }
     }
     Assert ((Get-Puts $fake).Count -eq 1) "a caller's own loop sent $((Get-Puts $fake).Count) PUTs under one eligibility"
-    Assert ($messages.Count -eq 12 -and $messages[0] -ceq $script:Ignored -and
+    Assert ($messages.Count -eq 12 -and $messages[0] -ceq $script:Unknown -and
         @($messages | Select-Object -Skip 1 | Where-Object { $_ -cne 's8_probe_refused: eligibility' }).Count -eq 0) "the loop's exceptions: $($messages -join ' | ')"
 }
 
@@ -1383,7 +1528,7 @@ function New-ProbeRecord([string]$Type, [string]$Kind, [string]$Outcome, $Status
     $hash = Get-TextHash "fixture: $Type $Kind"
     $skip = $null; $after = 200
     if ($Skipped) { $skip = $script:NoCreation; $hash = $null; $after = $null }
-    $record = [ordered]@{ schema = 'vlite.s8-safety-probe/2'; type = $Type; id = $script:TargetIds[[array]::IndexOf($script:Types, $Type)]; kind = $Kind
+    $record = [ordered]@{ schema = 'vlite.s8-safety-probe/3'; type = $Type; id = $script:TargetIds[[array]::IndexOf($script:Types, $Type)]; kind = $Kind
         headerName = $header[0]; headerValue = $header[1]; operationId = 'create-fixture'; creationBodySha256 = (Get-TextHash "fixture: the body of $Type")
         skipped = $skip; status = $Status; errorCode = $ErrorCode; answerSha256 = $hash; operationKind = $null; operationOutcome = $null; operationError = $null
         unknownOutcome = ($null -eq $Status -and -not $Skipped); error = $null; beforeSha256 = $hash; afterStatus = $after; afterSha256 = $hash
@@ -1392,12 +1537,12 @@ function New-ProbeRecord([string]$Type, [string]$Kind, [string]$Outcome, $Status
     return (ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $record))
 }
 function New-RehearsalProbes {
-    # Thirteen synthetic records, one of each cell's forms rather than one run's sequence (a 2xx, an unknown outcome or an
-    # effect stops a run): the registry recorded not sent, as phase 2 never creates it, and the job's IfNoneMatch probe
-    # changed it, so no IfMatch probe of it followed.
+    # Thirteen synthetic records, one of each cell's forms rather than one run's sequence (an unknown outcome or an effect
+    # stops a run): the registry recorded not sent, as phase 2 never creates it, and the job's IfNoneMatch probe changed
+    # it, so no IfMatch probe of it followed.
     return @((New-ProbeRecord 'Microsoft.ContainerRegistry/registries' 'IfNoneMatch' 'inconclusive' $null $null -Skipped),
         (New-ProbeRecord 'Microsoft.ContainerRegistry/registries' 'IfMatch' 'inconclusive' $null $null -Skipped),
-        (New-ProbeRecord $script:Identity 'IfNoneMatch' 'honoured' 412 'PreconditionFailed'), (New-ProbeRecord $script:Identity 'IfMatch' 'not honoured' 200 $null),
+        (New-ProbeRecord $script:Identity 'IfNoneMatch' 'honoured' 412 'PreconditionFailed'), (New-ProbeRecord $script:Identity 'IfMatch' 'ignored' 200 $null),
         (New-ProbeRecord 'Microsoft.Storage/storageAccounts' 'IfNoneMatch' 'inconclusive' 400 'InvalidRequestContent'),
         (New-ProbeRecord 'Microsoft.Storage/storageAccounts' 'IfMatch' 'honoured' 412 'PreconditionFailed'),
         (New-ProbeRecord $script:BlobContainer 'IfNoneMatch' 'honoured' 412 'ConditionNotMet'), (New-ProbeRecord $script:BlobContainer 'IfMatch' 'honoured' 412 'ConditionNotMet'),
@@ -1436,7 +1581,7 @@ Case 'table: a rehearsal''s ledgers and probe records fill every column' {
     $notSent = 'rehearsal: inconclusive (not sent)'
     Assert-Rows $rows @(
         (New-Row 'Microsoft.ContainerRegistry/registries' @($yes, $notSent, $notSent, $yes, $yes, $yes, 'rehearsal: create AzureAsyncOperation; DELETE Location')),
-        (New-Row $script:Identity @($yes, $honoured, 'rehearsal: no (HTTP 200)', $yes, $yes, 'rehearsal: no and yes', 'rehearsal: create none; DELETE Location and none')),
+        (New-Row $script:Identity @($yes, $honoured, 'rehearsal: no, ignored (HTTP 200)', $yes, $yes, 'rehearsal: no and yes', 'rehearsal: create none; DELETE Location and none')),
         (New-Row 'Microsoft.Storage/storageAccounts' @($yes, 'rehearsal: inconclusive (HTTP 400 InvalidRequestContent)', $honoured, $yes, $yes, 'rehearsal: no',
             'rehearsal: create Location; DELETE none')),
         (New-Row $script:BlobContainer @($yes, 'rehearsal: yes (HTTP 412 ConditionNotMet)', 'rehearsal: yes (HTTP 412 ConditionNotMet)', 'rehearsal: no', $script:U,
@@ -1496,6 +1641,8 @@ Case 'table: refuses a ledger record or probe record that is not one' {
         Refuses { ConvertTo-VLiteS8SafetyTableRows $copy (New-RehearsalProbes) } 'ledger' ('a ledger record ' + (ConvertTo-VLiteS8Canonical $bad).Substring(0, 12))
     }
     $edits = @(@('not an object', { param($r) 'x' }), @('another schema', { param($r) $r['schema'] = 'vlite.s8-safety-probe/1'; $r }),
+        @('the schema before the ignored outcome (M6)', { param($r) $r['schema'] = 'vlite.s8-safety-probe/2'; $r }),
+        @('the outcome the ignored one replaced (M6)', { param($r) $r['outcome'] = 'not honoured'; $r }),
         @('a type the table lacks', { param($r) $r['type'] = 'Microsoft.App/managedEnvironments'; $r }),
         @('a kind spelled otherwise', { param($r) $r['kind'] = 'ifMatch'; $r }), @('an unknown outcome', { param($r) $r['outcome'] = 'honored'; $r }),
         @('a status that is text', { param($r) $r['status'] = '412'; $r }), @('a status that is no whole number', { param($r) $r['status'] = 412.5; $r }),
@@ -1581,14 +1728,18 @@ Case 'R2b runner stops after persisted effect' {
     Assert ($fake.Persisted.Count -eq 1 -and $fake.Persisted[0].outcome -ceq 'not honoured with effect') 'stopping record not persisted'
     Assert ((Get-Puts $fake).Count -eq 1) 'later probe ran after stop'
 }
-Case 'R2b runner: a 2xx stops the probing after its record (residual)' {
+Case 'R2b runner: a 2xx with no effect is recorded ignored, and the probing goes on (shape probe M6)' {
     $fake = New-RunnerFake
     $fake.HonourIfNoneMatch = $false
-    $message = Get-Message { Invoke-Runner $fake }
-    Assert ($message -ceq $script:Ignored) "a 2xx did not stop the probing: '$message'"
-    Assert ($fake.Persisted.Count -eq 1 -and $fake.Persisted[0].outcome -ceq 'not honoured' -and (Get-Puts $fake).Count -eq 1) 'a PUT after the 2xx, or no record of it'
+    $records = @(foreach ($record in (Invoke-Runner $fake)) { $record })
+    Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14 -and (Get-Puts $fake).Count -eq 14) "the probing did not go on after a 2xx: $($fake.Persisted.Count) records, $((Get-Puts $fake).Count) PUTs"
+    for ($i = 0; $i -lt 14; $i++) {
+        $want = @{ IfNoneMatch = 'ignored'; IfMatch = 'honoured' }[[string]$records[$i].kind]
+        $expected = Get-Outcome $records[$i].type $want
+        Assert ($records[$i].outcome -ceq $expected) "record $i, $($records[$i].type) $($records[$i].kind), is $($records[$i].outcome), not $expected"
+    }
 }
-Case 'R2b runner: the grant goes last, so its 2xx stops the probing only after the app and the job (coordinator, call 4)' {
+Case 'R2b runner: the grant goes last, after the app and the job, and its 2xx with no effect ends nothing (coordinator, call 4; shape probe M6)' {
     # Only the grant ignores its conditional, as a role assignment's identical re-PUT is the likeliest to.
     $fake = New-RunnerFake
     $grant = $script:FirstGrant.id
@@ -1598,18 +1749,36 @@ Case 'R2b runner: the grant goes last, so its 2xx stops the probing only after t
         $fake.HonourIfNoneMatch = $honour; $fake.HonourIfMatch = $honour
         Invoke-FakePut $fake $Id $OperationId $HeaderName $HeaderValue @($args)
     }.GetNewClosure()
-    $message = Get-Message { Invoke-Runner $fake }
-    Assert ($message -ceq $script:Ignored) "the grant's 2xx did not stop the probing: '$message'"
-    $expected = @(@(foreach ($id in $script:RunIds) { if ($id -cne $grant) { $id; $id } }) + @($grant))
+    $message = Get-Message { $script:Returned = Invoke-Runner $fake }
+    Assert ($message -ceq '') "the grant's 2xx stopped the probing: '$message'"
+    $expected = @(foreach ($id in $script:RunIds) { $id; $id })
     $persisted = @($fake.Persisted | ForEach-Object { $_.id })
-    Assert (($persisted -join ' | ') -ceq ($expected -join ' | ')) "the records were for $($persisted -join ' | ')"
+    Assert (($persisted -join ' | ') -ceq ($expected -join ' | ') -and @($script:Returned).Count -eq 14) "the records were for $($persisted -join ' | ')"
     foreach ($type in @($script:App, $script:Job)) {
         $probed = @($fake.Persisted | Where-Object { $_.type -ceq $type -and $_.outcome -ceq 'honoured' -and $_.status -eq 412 })
-        Assert ($probed.Count -eq 2) "$type was not probed both ways before the grant's stop"
+        Assert ($probed.Count -eq 2) "$type was not probed both ways before the grant"
     }
-    $last = $fake.Persisted[$fake.Persisted.Count - 1]
-    Assert ($last.id -ceq $grant -and $last.kind -ceq 'IfNoneMatch' -and $last.status -eq 200 -and $last.outcome -ceq 'answer') "the grant's record was $(ConvertTo-VLiteS8Canonical $last)"
-    Assert ((Get-Puts $fake).Count -eq 13) "$((Get-Puts $fake).Count) PUTs, not thirteen"
+    foreach ($last in @($fake.Persisted | Select-Object -Last 2)) {
+        Assert ($last.id -ceq $grant -and $last.status -eq 200 -and $last.outcome -ceq 'answer') "a grant's record was $(ConvertTo-VLiteS8Canonical $last)"
+    }
+    Assert ((Get-Puts $fake).Count -eq 14) "$((Get-Puts $fake).Count) PUTs, not fourteen"
+}
+Case 'R2b runner: as the live providers answered, every target is probed, the grant last, and nothing stops (shape probe M6)' {
+    $fake = Add-LiveProviders (New-RunnerFake)
+    $null = $fake.NoCreation.Add($script:Ids.registry)
+    $records = @(foreach ($record in (Invoke-Runner $fake)) { $record })
+    Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14 -and (Get-Puts $fake).Count -eq 12) "the live answers did not run every probe: $($records.Count) records, $((Get-Puts $fake).Count) PUTs"
+    $outcomes = @($records | ForEach-Object { "$($_.type.Substring($_.type.LastIndexOf('/') + 1)) $($_.kind) $($_.status) $($_.outcome)" })
+    $expected = @(foreach ($row in @(@('registries', '', 'inconclusive'), @('userAssignedIdentities', 200, 'ignored'), @('storageAccounts', 200, 'ignored'),
+            @('containers', 200, 'ignored'), @('containerApps', 200, 'ignored'), @('jobs', 201, 'ignored'), @('roleAssignments', 201, 'answer'))) {
+        foreach ($kind in @('IfNoneMatch', 'IfMatch')) { "$($row[0]) $kind $($row[1]) $($row[2])" }
+    })
+    Assert (($outcomes -join ' | ') -ceq ($expected -join ' | ')) "the live answers were recorded as $($outcomes -join ' | ')"
+    $rows = ConvertTo-VLiteS8SafetyTableRows $null $records
+    $cells = @($rows | ForEach-Object { $_[$script:Columns[1]] + ' / ' + $_[$script:Columns[2]] })
+    Assert (($cells -join ' | ') -ceq ((@('rehearsal: inconclusive (not sent) / rehearsal: inconclusive (not sent)') + @('rehearsal: no, ignored (HTTP 200) / rehearsal: no, ignored (HTTP 200)') * 3 +
+        @('rehearsal: answer (HTTP 201) / rehearsal: answer (HTTP 201)', 'rehearsal: no, ignored (HTTP 200) / rehearsal: no, ignored (HTTP 200)',
+            'rehearsal: no, ignored (HTTP 201) / rehearsal: no, ignored (HTTP 201)')) -join ' | ')) "the table's header cells read $($cells -join ' | ')"
 }
 Case 'R2b runner propagates readback and persistence refusals' {
     $fake = New-RunnerFake
@@ -1649,8 +1818,11 @@ Case 'R2b runner: a target whose readback cleanup would not own is refused befor
         Assert (@((Get-Puts $fake) | Where-Object { $_.id -ceq $case[1] }).Count -eq 0) ($case[0] + ': a PUT to it')
     }
 }
-Case 'R2b seams and runner use the real bounded transport over fake ARM, PUTting each creation''s own bytes (F1, F2)' {
+function Test-TransportRunner([switch]$Live) {
+    # The runner through the real bounded transport over the fake ARM. Live: the fake answers as the live providers did
+    # (Add-LiveProviders, shape probe M6), and each probe is recorded and none stops; otherwise each PUT is honoured.
     $fake = New-Fake $script:Ledger
+    if ($Live) { $null = Add-LiveProviders $fake }
     $creations = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $sent = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $puts = [Collections.Generic.List[object]]::new()
@@ -1675,7 +1847,7 @@ Case 'R2b seams and runner use the real bounded transport over fake ARM, PUTting
             return @{ StatusCode = 201; Body = (ConvertTo-ArmJson $fake.Items[$id].doc); Headers = @{} }
         }
         $puts.Add(@{ id = $id; identical = [string]::Equals($Body, $sent[$id], [StringComparison]::Ordinal) })
-        $answer = Invoke-FakePut $fake $id $fake.Creation[$id].operationId $name $Headers[$name] @()
+        $answer = & $fake.Seams.ArmProbePut $id $fake.Creation[$id].operationId $name $Headers[$name]
         return @{ StatusCode = [int]$answer.status; Body = (Get-Text $answer.bytes); Headers = @{} }
     }.GetNewClosure()
     $transport = New-VLiteS8ArmTransport -Send $send -OwnedIds $script:TargetIds -Sleep { throw 'probe must never poll' }
@@ -1691,11 +1863,23 @@ Case 'R2b seams and runner use the real bounded transport over fake ARM, PUTting
     Assert ($records[0].skipped -ceq $script:NoCreation -and $records[1].skipped -ceq $script:NoCreation) 'the registry, not created in this process, was not recorded as not sent'
     Assert ($puts.Count -eq 12 -and @($puts | Where-Object { -not $_.identical }).Count -eq 0) 'a PUT that was not its creation''s own bytes, or not one per probe'
     for ($i = 2; $i -lt 14; $i++) {
-        Assert ($records[$i].status -eq 412 -and $records[$i].errorCode -ceq 'PreconditionFailed' -and $records[$i].unknownOutcome -eq $false) 'transport lost ARM answer'
-        Assert ($records[$i].outcome -ceq $(if ($records[$i].type -ceq $script:Role) { 'answer' } else { 'honoured' })) 'transport changed probe outcome'
+        $role = $records[$i].type -ceq $script:Role
+        if ($Live) {
+            $status = 200
+            if ($records[$i].type -cin @($script:Role, $script:Job)) { $status = 201 }
+            # The transport names no error code for a 2xx: its raw reply's code is empty.
+            Assert ($records[$i].status -eq $status -and $records[$i].errorCode -ceq '' -and $records[$i].unknownOutcome -eq $false -and
+                @($records[$i].changes).Count -eq 0) "transport lost the live answer of $($records[$i].type) $($records[$i].kind): $(ConvertTo-VLiteS8Canonical $records[$i])"
+            Assert ($records[$i].outcome -ceq $(if ($role) { 'answer' } else { 'ignored' })) 'transport changed the live probe outcome'
+        } else {
+            Assert ($records[$i].status -eq 412 -and $records[$i].errorCode -ceq 'PreconditionFailed' -and $records[$i].unknownOutcome -eq $false) 'transport lost ARM answer'
+            Assert ($records[$i].outcome -ceq $(if ($role) { 'answer' } else { 'honoured' })) 'transport changed probe outcome'
+        }
     }
     Assert ($sent.Count -eq 6 -and @($sent.Keys | Where-Object { $sent[$_] -cne $creations[$_] }).Count -eq 0) 'the creates were not sent as given'
 }
+Case 'R2b seams and runner use the real bounded transport over fake ARM, PUTting each creation''s own bytes (F1, F2)' { Test-TransportRunner }
+Case 'R2b seams and runner over the real bounded transport, as the live providers answered: each probe recorded, none stopping (shape probe M6)' { Test-TransportRunner -Live }
 Case 'R2b ordinal text refuses ignorable characters but preserves ARM case aliases' {
     foreach ($character in @([char]0x200B, [char]0xFEFF)) {
         $probe = New-Probe $script:App
@@ -1835,7 +2019,7 @@ W22 @@ s8-safety-probes.ps1 @@ action = 'ProbePut'; method = 'PUT'; id = $Id @@ 
 W23 @@ s8-safety-probes.ps1 @@ $null = & $Persist $Record @@ $null = & $Persist @{ fixture = 'wrong' }
 W24 @@ s8-safety-probes.ps1 @@ action = 'ProbeCreation'; id = $Id @@ action = 'ProbeCreation'; id = 'wrong-id'
 W25 @@ s8-safety-probes.ps1 @@ errorCode = $answer.errorCode; operation = $answer.operation @@ errorCode = $answer.errorCode; operation = $null
-S01 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/2' @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/1'
+S01 @@ s8-safety-probes.ps1 @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/3' @@ $script:VLiteS8SafetyProbeSchema = 'vlite.s8-safety-probe/2'
 C01 @@ s8-safety-probes.ps1 @@ $record['skipped'] = $script:VLiteS8SafetyProbeNoCreation @@ $record['skipped'] = $null
 C02 @@ s8-safety-probes.ps1 @@ -not (Test-VLiteS8SafetyProbeSame $creation['operationId'] $Target.operationId) -or @@ $false -or
 C03 @@ s8-safety-probes.ps1 @@ -not (Test-VLiteS8SafetyProbeSame $creation['planSha256'] $Target.planSha256) -or @@ $false -or
@@ -1862,9 +2046,8 @@ F02 @@ s8-safety-probes.ps1 @@ if ($null -ne $failure) { throw $failure } @@ <no
 F03 @@ s8-safety-probes.ps1 @@ if ($null -ne $failure) { $record['error'] = $failure.Exception.Message } @@ <nothing>
 F04 @@ s8-safety-probes.ps1 @@ $unknown = $null -ne $failure -or $null -eq $status -or $status -ge 500 @@ $unknown = $null -ne $failure -or $null -eq $status
 F05 @@ s8-safety-probes.ps1 @@ $record['unknownOutcome'] = ($unknown -or -not $settled) @@ $record['unknownOutcome'] = $unknown
-F06 @@ s8-safety-probes.ps1 @@ if ($unknown) { throw $script:VLiteS8SafetyProbeUnknown } @@ <nothing>
+F06 @@ s8-safety-probes.ps1 @@ if ($unknown -or -not $settled) { throw $script:VLiteS8SafetyProbeUnknown } @@ <nothing>
 F07 @@ s8-safety-probes.ps1 @@ elseif ($null -ne $failure -or $null -eq $status) { $outcome = 'inconclusive' } @@ <nothing>
-G01 @@ s8-safety-probes.ps1 @@ if ($ignored) { throw $script:VLiteS8SafetyProbeIgnored } @@ <nothing>
 G02 @@ s8-safety-probes.ps1 @@ $settled = Test-VLiteS8SafetyProbeSame $operation['outcome'] 'Succeeded' @@ $settled = $true
 G03 @@ s8-safety-probes.ps1 @@ if ($operation['kind'] -is [string]) { $record['operationKind'] = $operation['kind'] } @@ <nothing>
 G04 @@ s8-safety-probes.ps1 @@ if ($operation['outcome'] -is [string]) { $record['operationOutcome'] = $operation['outcome'] } @@ <nothing>
@@ -1914,6 +2097,19 @@ N09 @@ s8-safety-probes.ps1 @@ foreach ($pair in @(@('createdBy', 'lastModifiedB
 N10 @@ s8-safety-probes.ps1 @@ if ($data[$pair[0]] -isnot [string] -or $data[$pair[1]] -isnot [string] -or @@ if (
 N11 @@ s8-safety-probes.ps1 @@ -not [string]::Equals($data[$pair[0]], $data[$pair[1]], [StringComparison]::Ordinal)) { return $false } @@ -not [string]::Equals($data[$pair[0]], $data[$pair[1]], [StringComparison]::OrdinalIgnoreCase)) { return $false }
 N12 @@ s8-safety-probes.ps1 @@ $state.systemData = $document[$key] @@ $null = $document[$key]
+M01 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Storage/storageAccounts/blobServices/containers', [StringComparison]::Ordinal)) { $stamp = 'lastModifiedTime' } @@ $stamp = 'lastModifiedTime'
+M02 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn' } @@ if ($null -eq $stamp) { $stamp = 'updatedOn' }
+M03 @@ s8-safety-probes.ps1 @@ ($null -eq $resources[$key] -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0)) @@ $true
+M04 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) { @@ if ($true) {
+M05 @@ s8-safety-probes.ps1 @@ if ($null -ne $key) { $containers = @($template[$key]) } @@ if ($null -ne $key) { $containers = @($template[$key]) + @($template['initContainers']) }
+M06 @@ s8-safety-probes.ps1 @@ if ($null -ne $key -and ($null -eq $resources[$key] @@ if ($null -eq $key) { $resources['ephemeralStorage'] = $null } elseif ($null -ne $key -and ($null -eq $resources[$key]
+M07 @@ s8-safety-probes.ps1 @@ $key = Get-VLiteS8SafetyProbeKey $properties $stamp @@ $key = @($properties.PSBase.Keys | Where-Object { [string]::Equals([string]$_, $stamp, [StringComparison]::OrdinalIgnoreCase) })[0]
+M08 @@ s8-safety-probes.ps1 @@ if ($unknown -or -not $settled) { throw $script:VLiteS8SafetyProbeUnknown } @@ if ($unknown -or -not $settled -or $ignored) { throw $script:VLiteS8SafetyProbeUnknown }
+M09 @@ s8-safety-probes.ps1 @@ elseif ($ignored) { $outcome = 'ignored' } @@ elseif ($ignored) { $outcome = 'inconclusive' }
+M10 @@ s8-safety-probes.ps1 @@ if ($unknown -or -not $settled) { @@ if ($unknown) {
+M11 @@ s8-safety-probes.ps1 @@ (Get-VLiteS8SafetyProbeComparable $Target.type $after.document), (Get-VLiteS8SafetyProbeComparable $Target.type $before.document) @@ (Get-VLiteS8SafetyProbeComparable '' $after.document), (Get-VLiteS8SafetyProbeComparable '' $before.document)
+M12 @@ s8-safety-probes.ps1 @@ 'ignored' = 'no, ignored' @@ 'ignored' = 'no'
+M13 @@ qualify-disposable-writer.ps1 @@ $parsed = [DateTimeOffset]::TryParseExact( @@ $parsed = $false -and [DateTimeOffset]::TryParseExact(
 '@
     $changes = @(foreach ($line in ($table -split "`r?`n")) { if ($line.Trim()) { ,($line -split ' @@ ') } })
     foreach ($change in $changes) { if ($change.Count -ne 4) { throw "Malformed mutant line: $($change -join ' @@ ')" } }
