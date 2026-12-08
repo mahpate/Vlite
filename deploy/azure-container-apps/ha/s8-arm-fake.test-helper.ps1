@@ -22,10 +22,11 @@ took effect, so a suite can change ARM's state at an exact point.
 
 Its defaults are the live shapes the coordinator's shape probe found (2026-12-08, Q:\Temp\shape-probe-report.md), so every
 phase-2, rehearsal and cleanup case runs on them: Microsoft.App spells its systemData times with no offset (M3); an
-identity's create answers 201 naming its own path, relative, as its Location (M2); a job carries no ETag (M7), reads back
-without an env it was created with empty (M5), and its first GET after its delete answers 404 ContainerAppsJobNotFound
-(M4); the usages carry no unit (M1). AppTimeSuffix, IdentityCreateLocation, JobEtag and JobDeletedNotFound give the other
-spellings back, for the cases that pin them.
+identity's create answers 201 naming its own path, relative, as its Location (M2); a job's create answers 201 with an
+Azure-AsyncOperation whose first poll answers its end (M2, the coordinator's review of 6b82a7a4); a job carries no ETag
+(M7), reads back without an env it was created with empty (M5), and its first GET after its delete answers 404
+ContainerAppsJobNotFound (M4); the usages carry no unit (M1). AppTimeSuffix, IdentityCreateLocation, JobCreateAsync,
+JobEtag and JobDeletedNotFound give the other spellings back, for the cases that pin them.
 #>
 
 # The directory every fake identity reports as its tenantId: the run actor's token names the same one (C3's
@@ -124,10 +125,12 @@ function New-VLiteS8FakeArm {
         OmitSystemData = @{}
         Operations = @{}
         # The live shapes (the header): '' for Microsoft.App's offset-less times; 'self' for an identity create's
-        # relative Location naming itself (any other text is sent as it is; nothing sends none); no job ETag; and how
-        # many GETs of a deleted job answer ContainerAppsJobNotFound before ResourceNotFound.
+        # relative Location naming itself (any other text is sent as it is; nothing sends none); a job create's
+        # Azure-AsyncOperation; no job ETag; and how many GETs of a deleted job answer ContainerAppsJobNotFound before
+        # ResourceNotFound.
         AppTimeSuffix = ''
         IdentityCreateLocation = 'self'
+        JobCreateAsync = $true
         JobEtag = $false
         JobDeletedNotFound = 1
         JobsGone = [Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
@@ -634,6 +637,14 @@ function Invoke-VLiteS8FakeArmRequest($Arm, [string]$Method, [string]$Path, [str
         }
         $state = $(if ($pending -gt 0) { 'InProgress' } else { $null })
         $response = New-VLiteS8FakeArmResponse $(if ($existed) { 200 } else { 201 }) (Get-VLiteS8FakeArmDocument $Arm.Items[$resource] $state)
+        # Live, a job's create answers 201 with an Azure-AsyncOperation, its body InProgress, and the operation's first
+        # poll answers its end (samples\job-put.json and job-op-poll1.json; M2, the coordinator's review of 6b82a7a4).
+        if ($type -ceq 'Microsoft.App/jobs' -and -not $existed -and $Arm.JobCreateAsync) {
+            $Arm.OperationSerial++
+            $operationPath = "/subscriptions/$script:VLiteS8Subscription/providers/Microsoft.Test/operations/$($Arm.OperationSerial)?api-version=2024-01-01"
+            $Arm.Operations[$operationPath] = @{ id = $resource; remaining = 0; outcome = $Arm.Items[$resource].outcome; kind = 'AzureAsyncOperation'; action = 'create' }
+            $response.Headers = @{ 'Azure-AsyncOperation' = "https://management.azure.com$operationPath" }
+        }
         # Live, an identity's create answers 201 with its own path, relative, as its Location and no Azure-AsyncOperation;
         # its re-PUT answers 200 with neither (M2).
         if ($type -ceq 'Microsoft.ManagedIdentity/userAssignedIdentities' -and -not $existed -and $Arm.IdentityCreateLocation) {

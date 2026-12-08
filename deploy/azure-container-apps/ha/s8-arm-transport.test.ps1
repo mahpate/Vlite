@@ -767,6 +767,26 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
             $polls = @($m2.Requests | Where-Object { $_.method -ceq 'GET' -and $_.path -ceq $op }).Count
             Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Present' -and $polls -eq 1 -and ($accepted -join ', ') -ceq "AzureAsyncOperation https://management.azure.com$op") "M2: a $status naming an Azure-AsyncOperation was not polled once, journaled first (refusal '$refusal'; polls $polls; journaled: $($accepted -join ', '))"
         }
+        # Live, a job's create answers 201 with an Azure-AsyncOperation and Retry-After 15, its body InProgress, and the
+        # operation's first poll answers its end (samples\job-put.json and job-op-poll1.json; the URL's signature query,
+        # redacted there, is a fixture's). One poll, the URL journaled with its kind before it, then onTerminal handed the
+        # outcome and that poll's body.
+        $m2 = New-VLiteS8FakeArm
+        $jobOperation = "/subscriptions/$subscription/providers/Microsoft.App/locations/westus2/containerappsjobOperationStatuses/61c6eef8-d378-4c35-855b-e2671171b8df"
+        $jobOp = "$($jobOperation)?api-version=2024-03-01&azureAsyncOperation=true&t=fixture&c=fixture&s=fixture&h=fixture"
+        $jobOpBody = '{"id":"' + $jobOperation + '","name":"61c6eef8-d378-4c35-855b-e2671171b8df","status":"Succeeded","startTime":"2026-12-08T01:36:08.2432193"}'
+        $m2.Faults.Add(@{ method = 'PUT'; path = "$($ids.job)?*"; times = 1; apply = $true; status = 201; body = '{"properties":{"provisioningState":"InProgress"}}'
+            headers = @{ 'Azure-AsyncOperation' = "https://management.azure.com$jobOp"; 'Retry-After' = '15' } })
+        $m2.Faults.Add(@{ method = 'GET'; path = $jobOp; times = 1; status = 200; body = $jobOpBody })
+        $journal = [Collections.Generic.List[string]]::new()
+        $requests = $m2.Requests
+        $onAccepted = { param($Url, $Kind) $journal.Add("accepted $Kind $Url after $($requests.Count) requests") }.GetNewClosure()
+        $onTerminal = { param($Outcome, $Body) $journal.Add("terminal $Outcome $Body") }.GetNewClosure()
+        $refusal = Get-Refusal { $script:ShapeRead = & (New-TestTransport $m2 60) @{ action = 'CreateExact'; id = $ids.job; body = '{"location":"westus2","properties":{"template":{"containers":[]}}}'
+                onAccepted = $onAccepted; onTerminal = $onTerminal } }
+        $polls = @($m2.Requests | Where-Object { $_.method -ceq 'GET' -and $_.path -ceq $jobOp }).Count
+        Check ($refusal -ceq '' -and $script:ShapeRead.status -ceq 'Present' -and $script:ShapeRead.operationOutcome -ceq 'Succeeded' -and $polls -eq 1 -and
+            ($journal -join ' | ') -ceq "accepted AzureAsyncOperation https://management.azure.com$jobOp after 1 requests | terminal Succeeded $jobOpBody") "M2: a job create answered 201 with an Azure-AsyncOperation was not polled once, journaled first, with onTerminal handed its body (refusal '$refusal'; polls $polls; $($journal -join ' | '))"
         foreach ($case in @(@(200, 'CreateExact', 'Azure-AsyncOperation'), @(201, 'CreateExact', 'Azure-AsyncOperation'), @(202, 'CreateExact', 'Location'),
                 @(202, 'CreateExact', 'Azure-AsyncOperation'), @(201, 'DeleteExact', 'Location'), @(202, 'DeleteExact', 'Location'))) {
             $m2 = New-VLiteS8FakeArm
@@ -792,7 +812,8 @@ F01 @@ fake @@ $Arm.EnforceProbeMatch[$type] -and $Headers['If-Match'] @@ $false
             $refusal = Get-Refusal { $script:ShapeTime = ConvertTo-VLiteS8OwnershipTime $case[0] }
             Check ($refusal -ceq '' -and $script:ShapeTime -ceq $case[1]) "M3: '$($case[0])' did not read as $($case[1]) (refusal '$refusal', read '$script:ShapeTime')"
         }
-        foreach ($value in @('2026-12-08T01:36:08.23061270', '2026-12-08T01:36:08.', '2026-12-08 01:36:08.2306127', '2026-12-08t01:36:08.2306127',
+        foreach ($value in @('2026-12-08T01:36:08.23061270', '2026-12-08T01:36:08.', '2026-12-08 01:36:08.2306127', '2026-12-08 01:36:08', '20261208T013608',
+                '2026-12-08t01:36:08.2306127',
                 '2026-12-08T01:36', '2026-12-08', '2026-12-08T1:36:08', '2026-02-30T01:36:08', '2026-12-08T24:00:00', ' 2026-12-08T01:36:08',
                 "2026-12-08T01:36:08`n", '2026-12-08T01:36:08,2306127', '12/08/2026 01:36:08', ('2026-12-08T01:36:0' + [char]0x0668), '', 'yesterday')) {
             $refusal = Get-Refusal { ConvertTo-VLiteS8OwnershipTime $value }
@@ -883,6 +904,10 @@ S14 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'
 S15 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss") @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss", "yyyy'-'MM'-'dd' 'HH':'mm':'ss'.'fffffff")
 S16 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @( @@ $formats = @(
 S17 @@ Resolve-VLiteS8Operation @@ $createdAt -cne (ConvertTo-VLiteS8OwnershipTime $data.lastModifiedAt) @@ $createdAt -cne $data.lastModifiedAt
+S18 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss") @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss", "yyyyMMdd'T'HHmmss")
+S19 @@ ConvertTo-VLiteS8OwnershipTime @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss") @@ [string[]]$formats = @("yyyy'-'MM'-'dd'T'HH':'mm':'ss", "yyyy'-'MM'-'dd' 'HH':'mm':'ss")
+S20 @@ transport @@ if ($kind -ceq 'AzureAsyncOperation' -and $Request.onTerminal -is [scriptblock]) { @@ if ($false) {
+S21 @@ transport @@ $outcome = Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers -JobCreate:$job @@ $outcome = if ($job) { $null } else { Wait-VLiteS8ArmOperation $State $url $kind $Response.Headers -JobCreate:$job }
 '@
         $killed = 0; $survived = 0; $wrong = [Collections.Generic.List[string]]::new()
         try {
@@ -988,7 +1013,11 @@ S17 @@ Resolve-VLiteS8Operation @@ $createdAt -cne (ConvertTo-VLiteS8OwnershipTi
     $arm.PutDelay = 50
     $script:Sleeps.Clear()
     $slow = New-TestTransport $arm 3
+    # The readback's deadline, on a create whose answer names no operation. A job's live create names one, which ends
+    # the wait at its first poll (the fake's default); the R5 cases pin the operation's deadline and the readback's after it.
+    $arm.JobCreateAsync = $false
     Refuses { & $slow @{ action = 'CreateExact'; id = $ids.job; body = $body } } 'Present state not settled before the deadline'
+    $arm.JobCreateAsync = $true
     Assert ($script:Sleeps.Count -eq 3) "Deadline polling slept $($script:Sleeps.Count) times, expected 3"
     $arm.PutDelay = 2
     $script:Sleeps.Clear()

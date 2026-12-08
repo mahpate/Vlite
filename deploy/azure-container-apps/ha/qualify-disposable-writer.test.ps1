@@ -4091,9 +4091,16 @@ try {
         $d3History[$entry.resourceId] = @($d3History[$entry.resourceId] | Where-Object { $_ }) + @($entry.result)
     }
     foreach ($id in $d3Ids) {
-        $expected = if ($id -ceq $jobId) { 'Planned,Dispatched,Dispatched,Dispatched,Confirmed,Confirmed' } else { 'Planned,Dispatched,Confirmed' }
+        # A job's create answers 201 with an Azure-AsyncOperation (live, M2), recorded before its poll; an app's names none.
+        $expected = if ($id -ceq $jobId) { 'Planned,Dispatched,Dispatched,Dispatched,Dispatched,Confirmed,Confirmed' } else { 'Planned,Dispatched,Confirmed' }
         Assert (($d3History[$id] -join ',') -ceq $expected) "Ledger history of $id differs: $($d3History[$id] -join ',')"
     }
+    $d3JobOperation = @(foreach ($line in [IO.File]::ReadAllLines($d3.Path)) {
+        $entry = ConvertFrom-VLiteS8Json $line
+        if ($entry.resourceId -ceq $jobId) { "$($entry.result)|$($entry.operationKind)|$($entry.operationUrl -clike 'https://management.azure.com/*')" }
+    })
+    Assert (($d3JobOperation -join ',') -ceq 'Planned||False,Dispatched||False,Dispatched|AzureAsyncOperation|True,Dispatched||False,Dispatched||False,Confirmed||False,Confirmed||False') `
+        "The driver job's create operation was not recorded once, between its flushed Dispatched record and its outcome, then cleared: $($d3JobOperation -join ',')"
     $appPuts = @($d3.Arm.Requests | Where-Object { $_.method -ceq 'PUT' -and $_.path.Substring(0, $_.path.IndexOf('?')) -cin $d3Ids })
     Assert ($appPuts.Count -eq 3) 'Not one PUT per app'
     $seedPuts = @($d3.Arm.Requests | Where-Object { $null -ne $_.body -and $_.body.Contains($d3Seed) })
@@ -5852,7 +5859,8 @@ try {
         $e3World.State.LogUrls[1].Contains("$($hwProbe.execution)-%27")) 'Section 8: the probe''s line was not read once, after its execution ended and before w0''s create, from its execution'
     $hwDrvHistory = @([IO.File]::ReadAllLines($e3LedgerTwo) | ForEach-Object { ConvertFrom-VLiteS8Json $_ } | Where-Object { $_.resourceId -ceq $jobId } |
         ForEach-Object { "$($_.result)|$($_.executionStatus)|$($null -ne $_.executionName)" })
-    Assert (($hwDrvHistory -join ',') -ceq 'Planned||False,Dispatched||False,Dispatched||False,Dispatched||False,Confirmed||False,Confirmed||False,Confirmed|Dispatched|False,Confirmed|Running|True,Confirmed|Succeeded|True') "Section 8: drv's ledger does not hold its create, then its flushed Dispatched start, its execution and its Succeeded end: $($hwDrvHistory -join ',')"
+    # drv's create answers 201 with an Azure-AsyncOperation, as live (M2), recorded before its poll: a fourth Dispatched.
+    Assert (($hwDrvHistory -join ',') -ceq 'Planned||False,Dispatched||False,Dispatched||False,Dispatched||False,Dispatched||False,Confirmed||False,Confirmed||False,Confirmed|Dispatched|False,Confirmed|Running|True,Confirmed|Succeeded|True') "Section 8: drv's ledger does not hold its create, then its flushed Dispatched start, its execution and its Succeeded end: $($hwDrvHistory -join ',')"
     # $Result.writerImageCapacity, the interface the foundation slice consumes: the file's platform, the three objects'
     # exact bytes, and (after the publish) their ArtifactRefs. The file is the one s8-capacity.ps1 generates from the
     # approved record and the probe's line, and w0's PUT carried exactly its text as writer-image-capacity-g1.
@@ -8241,14 +8249,15 @@ try {
     $f2gReads = [Collections.Generic.List[object]]::new()
     $f2gArm = $f2g.Arm
     $f2gReader = { param($Result) $f2gReads.Add(@{ requests = $f2gArm.Requests.Count; present = $f2gArm.Items.ContainsKey($Result.job) }); 'the output' }.GetNewClosure()
-    # Safety F6 on the step path: the job's ledger record as the file holds it when its delete's
-    # first operation poll goes out.
+    # Safety F6 on the step path: the job's ledger record as the file holds it when each operation's
+    # first poll goes out: its create's (live, a job create answers 201 with an Azure-AsyncOperation,
+    # M2), then its delete's.
     $f2gJournaled = [Collections.Generic.List[string]]::new()
     $f2gLedgerFile = $f2g.Path
     $f2gStatusJob = $f2gJob.status
-    $f2g.Arm.Hooks.Add(@{ method = 'GET'; path = '*/providers/Microsoft.Test/operations/*'; times = 1; action = { param($Arm)
+    $f2g.Arm.Hooks.Add(@{ method = 'GET'; path = '*/providers/Microsoft.Test/operations/*'; times = 2; action = { param($Arm)
         $last = @(foreach ($line in [IO.File]::ReadAllLines($f2gLedgerFile)) { $entry = ConvertFrom-VLiteS8Json $line; if ($entry.resourceId -ceq $f2gStatusJob) { $entry } })[-1]
-        $f2gJournaled.Add("$($last.cleanupState)|$($last.deleteOperationKind)|$($last.deleteAccepted)|$($last.deleteOperationUrl)") }.GetNewClosure() })
+        $f2gJournaled.Add("$($last.result)|$($last.operationKind)|$($last.operationUrl)|$($last.cleanupState)|$($last.deleteOperationKind)|$($last.deleteAccepted)|$($last.deleteOperationUrl)") }.GetNewClosure() })
     $f2gResult = Invoke-VLiteS8DriverStep $f2gPlan $f2g.Ledger 'status' @{ operation = $f2gOperation } $f2g.Material $f2g.Transport $f2g.Persist -ReadOutput $f2gReader
     Assert ((Get-VLiteS8SortedKeys $f2gResult) -ceq 'endTime,execution,job,operationId,output,startTime,status,step,values' -and $f2gResult.step -ceq 'status' -and
         $f2gResult.startTime -ceq '2026-12-03T00:00:00Z' -and $f2gResult.endTime -ceq '2026-12-03T00:05:00Z' -and
@@ -8296,33 +8305,42 @@ try {
         -not $f2g.Arm.Items.ContainsKey($f2gJob.status)) 'The step job was not deleted once, by exact ID, after its last execution read'
     Assert ($f2gReads.Count -eq 1 -and $f2gReads[0].requests -eq $f2g.Arm.Requests.Count -and -not $f2gReads[0].present) 'The output was read other than once, after the job''s delete'
     Assert ($f2g.Material.used.Contains($f2gJob.status)) 'The keygen material does not record the step job it was injected into'
-    # The job's DELETE answers 202 with a Location URL, and its acceptance is journaled before any
-    # poll (owner review S1), so the Dispatched delete is recorded twice: before the DELETE, then
-    # with its receipt, which the final record keeps.
+    # The job's create answers 201 with an Azure-AsyncOperation, journaled before its poll (M2), and its DELETE answers
+    # 202 with a Location URL, its acceptance journaled before any poll (owner review S1). So the Dispatched create is
+    # recorded four times (before the PUT, with its operation, with that operation's outcome, then with its readback),
+    # and the Dispatched delete twice: before the DELETE, then with its receipt, which the final record keeps.
     $f2gHistory = Get-F2gHistory $f2g $f2gJob.status
     Assert (($f2gHistory -join "`n") -ceq (@('Planned|NotStarted||False||False', 'Dispatched|NotStarted||False||False',
-        'Dispatched|NotStarted||False||False', 'Dispatched|NotStarted||False||False', 'Confirmed|NotStarted||False||False', 'Confirmed|NotStarted||False||False',
+        'Dispatched|NotStarted||False||False', 'Dispatched|NotStarted||False||False', 'Dispatched|NotStarted||False||False',
+        'Confirmed|NotStarted||False||False', 'Confirmed|NotStarted||False||False',
         'Confirmed|NotStarted|Dispatched|False||False', 'Confirmed|NotStarted|Running|True||False', 'Confirmed|NotStarted|Succeeded|True||False',
         'Confirmed|NotStarted|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True||False', 'Confirmed|Dispatched|Succeeded|True|Location|True',
         'Absent|Confirmed|Succeeded|True|Location|True') -join "`n")) "The step job's ledger history differs:`n$($f2gHistory -join "`n")"
     # The safety rules on the step path (F2g on the safety result), as on the main path: the create
     # is conditional (F1), the delete is conditional on the last ownership readback's ETag when it
     # has one (F2; live, a job carries none, the shape probe's M7, so its delete goes without
-    # If-Match, and the F2 case below gives its jobs one), and the delete's accepted operation is
-    # journaled with its kind before its first poll, then polled at that URL to its end before the
-    # absence reads (F6). The command list says each.
+    # If-Match, and the F2 case below gives its jobs one), and each accepted operation, the create's
+    # (live, M2) and the delete's, is journaled with its kind before its first poll, then polled at
+    # that URL to its end, the delete's before the absence reads (F6). The command list says each.
     $f2gPlannedPut = @($f2gCommands | Where-Object { $_.method -ceq 'PUT' })[0]
     $f2gPlannedDelete = @($f2gCommands | Where-Object { $_.method -ceq 'DELETE' -and -not $_.retry })[0]
     Assert ($f2gPut[0].headers['If-None-Match'] -ceq '*' -and (ConvertTo-VLiteS8Canonical $f2gPlannedPut.headers) -ceq '{"If-None-Match":"*"}') 'The step job''s create is not conditional (If-None-Match), or its command list does not say so'
     Assert ([string]::IsNullOrEmpty([string]$f2gOp.etag) -and -not $f2gRequests[$f2gDelete[0]].headers.Contains('If-Match') -and
         (ConvertTo-VLiteS8Canonical $f2gPlannedDelete.headers) -ceq '{"If-Match":"<last-ownership-readback-etag-if-returned>"}') 'The step job''s delete, whose last ownership readback carried no ETag, sent an If-Match, or its command list does not say it is conditional on one if returned'
+    $f2gPutIndex = @(for ($index = 0; $index -lt $f2gRequests.Count; $index++) { if ($f2gRequests[$index].method -ceq 'PUT') { $index } })[0]
     $f2gPolls = @(for ($index = 0; $index -lt $f2gRequests.Count; $index++) { if ($f2gRequests[$index].path -clike '*/providers/Microsoft.Test/operations/*') { $index } })
+    $f2gCreatePollUrl = "https://management.azure.com$($f2gRequests[$f2gPutIndex + 1].path)"
     $f2gPollUrl = "https://management.azure.com$($f2gRequests[$f2gDelete[0] + 1].path)"
-    Assert ((@($f2gPolls) -join ',') -ceq (@(1, 2, 3 | ForEach-Object { $f2gDelete[0] + $_ }) -join ',') -and
-        @($f2gPolls | Where-Object { "https://management.azure.com$($f2gRequests[$_].path)" -cne $f2gPollUrl }).Count -eq 0 -and
+    # Live, the create answers 201 with an Azure-AsyncOperation whose first poll ends it (M2): one poll right after the
+    # PUT, before its readbacks, and the operation is cleared once settled (owner review S2).
+    Assert ((@($f2gPolls) -join ',') -ceq ((@($f2gPutIndex + 1) + @(1, 2, 3 | ForEach-Object { $f2gDelete[0] + $_ })) -join ',') -and
+        $f2gCreatePollUrl -cne $f2gPollUrl -and
+        @($f2gPolls | Select-Object -Skip 1 | Where-Object { "https://management.azure.com$($f2gRequests[$_].path)" -cne $f2gPollUrl }).Count -eq 0 -and
+        "$($f2gRequests[$f2gPutIndex + 2].method) $($f2gRequests[$f2gPutIndex + 2].path)" -ceq "GET $($f2gJob.status)?api-version=2024-03-01" -and
         "$($f2gRequests[$f2gDelete[0] + 4].method) $($f2gRequests[$f2gDelete[0] + 4].path)" -ceq "GET $($f2gJob.status)?api-version=2024-03-01" -and
-        $f2gOp.deleteOperationUrl -ceq $f2gPollUrl -and $f2gOp.deleteOperationKind -ceq 'Location' -and $f2gOp.deleteAccepted -eq $true) 'The step job''s delete was not polled at its journaled Location URL to its end (202, 202, 204) before its absence reads'
-    Assert ((@($f2gJournaled) -join "`n") -ceq "Dispatched|Location|True|$f2gPollUrl") "The step job's delete operation was not journaled with its kind before its first poll: $(@($f2gJournaled) -join '; ')"
+        $null -eq $f2gOp.operationUrl -and $null -eq $f2gOp.operationKind -and
+        $f2gOp.deleteOperationUrl -ceq $f2gPollUrl -and $f2gOp.deleteOperationKind -ceq 'Location' -and $f2gOp.deleteAccepted -eq $true) 'The step job''s create was not polled once at its Azure-AsyncOperation before its readbacks and then cleared, or its delete was not polled at its journaled Location URL to its end (202, 202, 204) before its absence reads'
+    Assert ((@($f2gJournaled) -join "`n") -ceq ("Dispatched|AzureAsyncOperation|$f2gCreatePollUrl|NotStarted||False|`nConfirmed|||Dispatched|Location|True|$f2gPollUrl")) "The step job's create or delete operation was not journaled with its kind before its first poll: $(@($f2gJournaled) -join '; ')"
     $f2gRecords = @(foreach ($line in [IO.File]::ReadAllLines($f2g.Path)) { ConvertFrom-VLiteS8Json $line })
     Assert (@($f2gRecords | Where-Object { $_.resourceId -ceq $f2gJob.status -and
         ((ConvertTo-VLiteS8Canonical $_.stepValues) -cne (ConvertTo-VLiteS8Canonical @{ operation = $f2gOperation }) -or
