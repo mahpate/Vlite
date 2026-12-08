@@ -3140,13 +3140,15 @@ try {
     $env:AZURE_CONFIG_DIR = Join-Path $scratch 'no-azure-profile'
     $null = New-Item -ItemType Directory $env:AZURE_CONFIG_DIR
     try {
-        foreach ($mode in 'Run', 'Image', 'Rehearsal', 'Cleanup', 'Capture') {
-            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $mode)
-            Assert ($LASTEXITCODE -eq 1) "CLI $mode refusal did not exit nonzero"
-            Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") "CLI $mode refusal format changed"
-            Assert (($cliLines -join "`n").Contains('missing required input: Manifest')) "CLI $mode hid the missing manifest"
+        # Not $mode: dot-sourced, the harness's own -Mode is that variable, with its ValidateSet, so an assignment it does
+        # not admit would throw here instead of failing the command line's case.
+        foreach ($cliMode in 'Run', 'Image', 'Rehearsal', 'Cleanup', 'Capture') {
+            $cliLines = @(& $hostExecutable -NoProfile -ExecutionPolicy Bypass -File $entryPoint -Mode $cliMode)
+            Assert ($LASTEXITCODE -eq 1) "CLI $cliMode refusal did not exit nonzero"
+            Assert (($cliLines[0..2] -join "`n") -ceq "S8_REFUSED`nqualification=INCOMPLETE`nazureCalls=0") "CLI $cliMode refusal format changed"
+            Assert (($cliLines -join "`n").Contains('missing required input: Manifest')) "CLI $cliMode hid the missing manifest"
             # Batch 74: Run waits for nothing else first; the missing manifest is its one reason, as every mode's.
-            Assert ($cliLines.Count -eq 4 -and $cliLines[3] -ceq 'reasons=["missing required input: Manifest"]') "CLI $mode named more than the missing manifest: $($cliLines -join ' / ')"
+            Assert ($cliLines.Count -eq 4 -and $cliLines[3] -ceq 'reasons=["missing required input: Manifest"]') "CLI $cliMode named more than the missing manifest: $($cliLines -join ' / ')"
         }
         $manifestPath = Join-Path $scratch 'cli-manifest.json'
         [IO.File]::WriteAllText($manifestPath, (ConvertTo-Json -InputObject $manifest -Depth 50), $utf8)
