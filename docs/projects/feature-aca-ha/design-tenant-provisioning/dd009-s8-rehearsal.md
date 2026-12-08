@@ -317,12 +317,14 @@ retains.
    driver executions: foundation ruling (i), which takes the rehearsal to the checkpoint, and the record of the
    capacity probe's filesystem.
    - Each ARM type is probed on one run-owned target (`Get-VLiteS8SafetyProbeTargets`), with the kinds `IfNoneMatch`
-     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/2`).
+     and `IfMatch` (`Invoke-VLiteS8SafetyProbe`). Each probe keeps a record (`vlite.s8-safety-probe/3`).
    - They run only under an eligibility issued at this stop after a clean C4 (`New-VLiteS8ProbeEligibility`), and
      each target passes the run's step gate first (`TargetGate`; `dd009-s8-safety.md`, "R2b live-safety fixes").
-   - A probe whose PUT changed its target (`not honoured with effect`) writes its record first, then stops with
-     `s8_probe_stop`. Any 2xx, an unknown outcome and a PUT exception also stop the probes after the record. Every
-     such stop still goes on to step 8.
+   - A probe whose PUT changed its target beyond its provider's stamps (`not honoured with effect`) writes its record
+     first, then stops with `s8_probe_stop`. An unknown outcome (a 2xx whose operation is not known to have succeeded
+     included) and a PUT exception also stop the probes after the record. Every such stop still goes on to step 8.
+     A 2xx that changed nothing else is recorded `ignored`, and the probing goes on: live, no provider honoured either
+     header (batch 73, the shape probe's M6; `dd009-s8-safety.md`, "Live shape probe fixes").
 8. **Export, then clean up.** `Rehearsal` does both after its probes, or straight after an unplanned stop (rulings 2
    and 3). `-Mode Cleanup` does the same when `Rehearsal` can't finish, and after a phase-1-only stop. Both call S3's
    `Invoke-VLiteS8Cleanup` over the files, which settles from whichever ledger exists, phase 1's or phase 2's, and runs
@@ -498,7 +500,7 @@ changed.
 | (g) Duration and cost | Each ledger operation's `startedAtUtc` and `endedAtUtc`; the baseline's `capturedAtUtc`; the receipt's `builtAt`; the drv-grant and readiness waits; each phase's wall-clock start and end; the subscription's cost records once billing catches up. The harness keeps no execution start and end times, so record them from each execution's readback. | Within protocol section 9's caps (ruling 12): `limits.activeSeconds` 28800 (8 hours), `limits.cleanupSeconds` 7200 (2 hours) and `limits.costUsd` 50. R2's `-StepGate` checks the time since phase 1's `capturedAtUtc` against `activeSeconds` at each step boundary; the operator watches the cost. | A breach stops new work and keeps cleanup's allowance. Flag. |
 | (h) The foundation | C3's packet: its `result` (`CANDIDATE`, `REFUSED` or `INCOMPLETE`), its finding codes, and the number of rows in the protected `bypass.json`. | `CANDIDATE`, with no finding. | `REFUSED` or `INCOMPLETE`: stop, and record the codes. The bypass rows' principals stay in `bypass.json`, outside the repo; only the count is reported. `Format-VLiteS8C4Summary` prints `bypass_nonempty`, not a count. |
 | (i) The log channel's assumed facts | `s8-log-channel.ps1`'s ASSUMED constants, which readiness section 4 lists for the first rehearsal to confirm: the execution suffix's grammar, the replica names, the GET URL's bound, `take 0` listing the columns, ingestion within the read's bound, a whole line of at most 16384 printable ASCII characters, and 300 s of clock skew. | Each holds. | Record which doesn't, and flag. |
-| (j) The safety table | The probe records and the ledgers, through `ConvertTo-VLiteS8SafetyTableRows`. | Each probe ends `honoured`, `not honoured` or `inconclusive`. | `not honoured with effect`: `s8_probe_stop`, then cleanup and postflight. Flag. |
+| (j) The safety table | The probe records and the ledgers, through `ConvertTo-VLiteS8SafetyTableRows`. | Each probe ends `honoured`, `ignored` or `inconclusive` (a role assignment's `answer`). The shape probe saw every provider ignore both headers, so expect `ignored`. | `not honoured with effect`: `s8_probe_stop`, then cleanup and postflight. Flag. |
 | (k) The image | The receipt: `digest`, `binary_sha256`, `buildRunId` and `builtAt`. | The build reports `Succeeded`, and the hash run's complete log (batch 72c: read again until it holds the run's whole completion line; batch 73: at most 12 reads, 15 seconds apart) holds one `VLITE_S8_BINARY_SHA256=` line. | Phase 1 stops. `-Mode Cleanup` settles from phase 1's ledger, then the phase-1-only postflight runs (ruling 5). Flag. |
 | (l) The writers | w0's and gw's revision and replica state, read only through the pinned subscription. | Running. | Record and flag. The harness doesn't stop on it. |
 | (m) Postflight | `postflight=`. | `{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}`. | Nothing is deleted by hand outside the ledger. Flag. |

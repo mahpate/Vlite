@@ -10,19 +10,20 @@ Paths below are relative to `deploy/azure-container-apps/ha/`.
 
 | Finding | Implementation and evidence |
 |---|---|
-| F1: same-ID adoption | `s8-arm-transport.ps1` sends `If-None-Match: *` on every create PUT. `qualify-disposable-writer.ps1` requires matching parsed `systemData.createdAt`/`lastModifiedAt`, creator/modifier and creator/modifier types on first confirmation. It records normalized UTC `createdAt` and `ownershipProof=systemData`. An update or create conflict becomes Unknown/foreign, cannot be reconciled into ownership, and is never deleted. No `systemData` means explicit `ownershipProof=markers-only`, not invented proof. |
+| F1: same-ID adoption | `s8-arm-transport.ps1` sends `If-None-Match: *` on every create PUT. `qualify-disposable-writer.ps1` requires matching parsed `systemData.createdAt`/`lastModifiedAt`, creator/modifier and creator/modifier types on first confirmation. It records normalized UTC `createdAt` and `ownershipProof=systemData`. Microsoft.App writes these times with no offset; since batch 73 that form reads as UTC, parsed exactly ("Live shape probe fixes", M3). An update or create conflict becomes Unknown/foreign, cannot be reconciled into ownership, and is never deleted. No `systemData` means explicit `ownershipProof=markers-only`, not invented proof. |
 | F2: replacement before DELETE | Exact readback returns the ETag (body or response header); the ledger saves the last ownership observation's ETag. DELETE sends that ETag as `If-Match` when available. Pre-delete ownership reads require the saved `createdAt` to match, as well as existing markers, tags and principal bindings. Missing previously observed `systemData` refuses. HTTP 409/412 on either write is not retried or adopted; a delete conflict remains Unknown/foreign. |
 | Exclusive-use precondition | The CLI requires `-AttestExclusiveResourceGroup` for live modes in addition to the unchanged authorization gate. Refusal evidence prints `exclusiveResourceGroup`; every new ledger record carries that boolean from its plan, defaulting to false for unattested offline fixtures. It is immutable through ledger history. No live ledger can currently be produced: both live modes remain refused, with or without the switch. |
 | F3: surviving principal grants | Postflight discovers assignments for every principal retained by ledger history, including after identity deletion. Principal bindings are set-once, so rebuilding latest records does not discard historical principals. It uses `GET /subscriptions/{sub}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=principalId eq '{guid}'` (URL-encoded), following pages. Both request construction and transport validate the exact endpoint, pinned API and lowercase GUID filter. Postflight names all survivors and fails; it never broadens automatic deletion beyond owned IDs in the RG. Unrelated inherited grants remain excluded from the RG inventory and untouched. Decision 36 item 6 (slice H1) leaves the plan's run actor out of this scan: the authenticated deployer holds pre-existing, inherited assignments the run never made. Its run grant is read exact-absent with every planned grant, and the baseline's zero role assignments at or under the group cover the rest. |
 | F4: interrupted deletion | Cleanup reconciles Dispatched/Unknown deletes before continuing in dependency order. A saved operation URL must settle first. Settled exact absence plus a durable accepted-delete receipt records Absent/Confirmed; a still-present owned incarnation may be re-deleted conditionally; a foreign incarnation refuses. Reconciliation never erases a pending cleanup state while persisting ownership readback. A regression fails the terminal append, reloads the durable journal, and verifies cleanup of a second resource resumes. Owner review S3: a saved delete operation that ended in a terminal failure no longer blocks reconciliation; the exact GET decides (below). |
 | F5: baseline drift | Phase-two start, cleanup and postflight compare every saved original/group projection field, including ordinary tags. Inventory additionally reads both NSGs, the VNET and workspace configuration. Existing environment/app projections remain in force. See the exact projection guarantee below; owner review S4 narrows the VNET part to configuration fields. |
-| F6: accepted async deletion | The live sender preserves response headers. A 201/202 operation header prefers `Azure-AsyncOperation` over `Location`. Before polling, the callback durably journals its validated URL, and since owner review S1 the header it came from (`operationKind`/`deleteOperationKind`). Each kind polls by its own contract (S1, below); Failed/Canceled (or Cancelled), a Location error status, a malformed response or deadline exhaustion refuse, except for the known Failed job-create amendment below. Retry-After seconds or dates are clamped to 1-300 seconds within the configured deadline. An accepted DELETE (201/202), or any 202, without an operation URL refuses. A create returning 201 without one must reach settled exact presence (never absence); 200/204 deletes use bounded exact-absence polling. |
+| F6: accepted async deletion | The live sender preserves response headers. A 201/202 operation header prefers `Azure-AsyncOperation` over `Location`; since batch 73 a 200 or 201 polls only its `Azure-AsyncOperation`, and a DeleteExact 201 or any 202 still takes either ("Live shape probe fixes", M2). Before polling, the callback durably journals its validated URL, and since owner review S1 the header it came from (`operationKind`/`deleteOperationKind`). Each kind polls by its own contract (S1, below); Failed/Canceled (or Cancelled), a Location error status, a malformed response or deadline exhaustion refuse, except for the known Failed job-create amendment below. Retry-After seconds or dates are clamped to 1-300 seconds within the configured deadline. An accepted DELETE (201/202), or any 202, without an operation URL refuses. A create returning 201 without one must reach settled exact presence (never absence); 200/204 deletes use bounded exact-absence polling. |
 | Secret-error qualification | `s8-secrets.ps1` replaces raw keygen stderr with a fixed refusal message and bounded integer exit code, an error ID `VLiteS8.GatewayKeygenFailed`, and structured exception `Data.ExitCode`. No stdout/stderr or result object is attached to the error. The fake keygen returns a synthetic secret in stderr; checks cover the formatted exception, all output streams and the structured exit code. |
 
 `s8-arm-fake.test-helper.ps1` independently models per-type conditional-header enforcement,
 versioned ETags, systemData create/update/replacement stamps, principal-filtered paged lists,
 and operation state separate from resource existence. Both header-enforcing and
-header-ignoring behavior are exercised. `s8-plan-commands.ps1` prints conditional headers,
+header-ignoring behavior are exercised. Since batch 73 its defaults are the shapes the
+coordinator's live shape probe read ("Live shape probe fixes", below). `s8-plan-commands.ps1` prints conditional headers,
 seven original projections, runtime-bound operation polls and the principal-scoped lists.
 Request-list comparisons normalize only the explicit runtime placeholders/conditional polls;
 separate safety checks verify those polls, request guards and filtered lists.
@@ -283,7 +284,10 @@ values. GETs return secret names only.
 A known failed job is ownership-confirmed, not treated as foreign merely because its template is
 the provider's failed skeleton. Its retry DELETE requires its ETag, uses the cleanup ledger,
 conditional request and operation polling, then confirms exact settled absence. Only then can
-the next attempt open. Successful creates compare both settled resource readbacks against the
+the next attempt open. Live, a job carries no ETag in a PUT, GET or list (batch 73, the shape
+probe's M7), so this retry never runs live: a job create that ends `Failed` stops the run with
+`job retry requires the failed job ETag; no re-create`, and cleanup deletes the job by exact ID
+with a DELETE that carries no `If-Match`. Successful creates compare both settled resource readbacks against the
 admitted PUT's existing job projection; a mismatch remains owned for cleanup, never started.
 `StartJob` separately requires the latest same-ID ledger create to be Confirmed, provisioned
 Succeeded and readback-matched, with the existing flushed one-start record.
@@ -395,29 +399,33 @@ live-safety fixes" below records it.
   eligibility its runner claimed, checks it before any call and again just before its PUT, and
   from the PUT on spends it on any exception (N1): one PUT with `If-None-Match: *`
   (kind `IfNoneMatch`) or `If-Match: "vlite-s8-probe-mismatch"` (kind `IfMatch`), then the same
-  reads after it. The two readbacks compare in canonical JSON without `systemData` and `etag`,
-  and by `systemData.createdAt`; an app's also by `latestRevisionName` and its revision count, a
-  job's by its execution count, since a job has no revisions (its record says so).
-- Outcomes: `honoured` (412), `not honoured` (2xx, nothing else changed) and `inconclusive` (any
-  other answer, no answer, or not sent); for a role assignment, `answer`: the provider's real
-  HTTP answer, as it is. A change beyond `systemData` and `etag`, or a readback after that can't
-  be read, is `not honoured with effect`, a role assignment's included.
-- The record (`vlite.s8-safety-probe/2`) holds the kind and header, the creation's operation and
+  reads after it. The two readbacks compare in canonical JSON without their provider's stamps
+  (`systemData` and `etag`, and since batch 73 the few each provider writes on any accepted PUT:
+  "Live shape probe fixes", M6), and by `systemData.createdAt`; an app's also by
+  `latestRevisionName` and its revision count, a job's by its execution count, since a job has no
+  revisions (its record says so).
+- Outcomes: `honoured` (412), `ignored` (2xx, nothing changed beyond the stamps; `not honoured`
+  until batch 73) and `inconclusive` (any other answer, no answer, or not sent); for a role
+  assignment, `answer`: the provider's real HTTP answer, as it is. A change beyond the stamps, or
+  a readback after that can't be read, is `not honoured with effect`, a role assignment's included.
+- The record (`vlite.s8-safety-probe/3`) holds the kind and header, the creation's operation and
   body hash, why it was not sent, the answer's status, error code and hash, a 2xx's operation
   (kind, outcome and error), whether the outcome is unknown and the PUT's exception message, the
   hashes of both readbacks, the counts, the changes and the outcome. It is written before
   anything else happens. Then the first of these that applies stops the probes, and no PUT
   follows: an effect (the pinned effect stop, and the run stops); the PUT's own exception,
-  whatever it says, passed on as it was; an unknown outcome, meaning no status or a 5xx (the
-  pinned unknown stop); and any 2xx, since the provider ignored the conditional (the pinned
-  ignored stop). Each pinned stop's message starts `s8_probe_stop:`.
+  whatever it says, passed on as it was; and an unknown outcome, meaning no status, a 5xx, or a
+  2xx whose operation is not known to have succeeded (the pinned unknown stop). An `ignored`
+  probe stops nothing: the probing goes on (batch 73, M6). Each pinned stop's message starts
+  `s8_probe_stop:`.
 - Rows (`ConvertTo-VLiteS8SafetyTableRows`): the ledgers give the first column (the create PUT
   with `If-None-Match: *` was confirmed, or answered with an operation header), `systemData`
   (each resolved readback's ownership proof), `createdAt == lastModifiedAt` (a create proved by
   `systemData`) and the last two columns (each accepted DELETE's operation header, and the
   headers' kinds); the probe records give the two `honours` columns. A cell reads
-  `rehearsal: <value>`, for example `rehearsal: yes (HTTP 412 PreconditionFailed)` or
-  `rehearsal: inconclusive (not sent)`, and what the run did not observe stays
+  `rehearsal: <value>`, for example `rehearsal: yes (HTTP 412 PreconditionFailed)`,
+  `rehearsal: no, ignored (HTTP 200)` or `rehearsal: inconclusive (not sent)`, and what the run
+  did not observe stays
   `unverified (offline)`. A create's operation header shows only in the ledger's own records:
   owner review S2 clears it from the operation's latest record. These cells count toward no gate
   or row.
@@ -473,8 +481,9 @@ start. The qualify suite runs the probes on a phase-2 run's resources and checks
 requests, less those polls, which its fake never starts.
 
 Residuals.
-- A provider that applies the PUT and stamps a field of its own besides `systemData` and `etag`
-  (a container's `lastModifiedTime`, a role assignment's `updatedOn`) reads as an effect and
+- A provider that applies the PUT and stamps a field of its own besides the ones batch 73 reads
+  as stamps (a container's `lastModifiedTime`, a role assignment's `updatedOn` and a job
+  container's `ephemeralStorage` dropped from `""`, each seen live) reads as an effect and
   stops the run: the probe errs toward stopping.
 - An update a provider applies later without naming an operation goes unseen by the probe; one
   it names is waited out first. A wait that fails stops the probes with an unknown outcome, and
@@ -483,9 +492,10 @@ Residuals.
   runner side). A direct call still needs the creation binding, so it can only send a creation's
   own bytes again, to that creation's ID, from the process that created it.
 - The registry is never probed: its two `honours` cells read `rehearsal: inconclusive (not sent)`.
-- Any 2xx stops the probing. The role assignment, the likeliest to answer one, runs last, so its
-  2xx leaves no other row unprobed; a 2xx from an earlier target still leaves the targets after
-  it `unverified (offline)`.
+- Until batch 73 any 2xx stopped the probing, so the role assignment, the likeliest to answer
+  one, ran last. Live, every provider answered 2xx (M6), so an `ignored` 2xx now stops nothing
+  and every target is probed unless an effect, an exception or an unknown outcome stops it. The
+  role assignment still runs last.
 
 ### R2b live-safety fixes (review df86af61, batch 72)
 
@@ -505,7 +515,7 @@ step 7 of `dd009-s8-rehearsal.md`; and W1a (`s8-producer-policy.json`), regenera
 | 3, MEDIUM: an exception without the `s8_probe_refused` prefix was swallowed, and probing went on | any PUT exception is recorded `inconclusive` with an unknown outcome, then passed on as it was; no PUT follows |
 | 4, MEDIUM: no planned-stop or C4 guard | the eligibility, required by the runner before any request, single-use, and checked again before each PUT |
 | 5, LOW: a role assignment's refusal was recorded as `answer` | `answer` needs a real HTTP status; otherwise `inconclusive` |
-| Residual (coordinator): a 2xx means the conditional was ignored | any 2xx ends the probing after its record; an operation it names is waited out with GETs only first, and recorded |
+| Residual (coordinator): a 2xx means the conditional was ignored | any 2xx ends the probing after its record; an operation it names is waited out with GETs only first, and recorded. Batch 73 replaced this (the shape probe's M6): a 2xx that changed nothing beyond its provider's stamps is recorded `ignored`, and the probing goes on |
 | L1-F6 (lane 1): one step gate per probe target | `TargetGate`, before each target's first call |
 
 Judgment calls. The coordinator confirmed each of these but the fourth, which it overruled, and
@@ -517,16 +527,18 @@ accepted both residuals as recorded:
   gateway error can follow a write that took effect.
 - When several stops apply, the order is effect, the PUT's exception, unknown, ignored. A PUT
   exception with an observed effect is recorded `not honoured with effect`, with its message and
-  an unknown outcome, and stops as an effect.
+  an unknown outcome, and stops as an effect. Since batch 73 (M6) an `ignored` probe stops nothing.
 - Any 2xx stops the probing. It was proposed in the table's order, and overruled: the runner
   probes the role assignment last. Its identical re-PUT is the likeliest to answer 2xx, and in
   table order that stop would leave the app's and the job's `honours` cells unverified every time
-  ("Run order", below).
+  ("Run order", below). Since batch 73 (M6) an ignored 2xx stops nothing, and the grant still
+  runs last.
 - `TargetGate` has no default. Its throw spends the eligibility, and the gated target has no
   record. The registry is gated too.
 - The eligibility lives in this process's memory, so a restarted process needs a new one, at a
   new planned stop. The transport keeps no eligibility state.
 - The record schema is now `vlite.s8-safety-probe/2`, and the row builder refuses `/1` records.
+  Batch 73 (M6) made it `/3`, and the row builder refuses `/2`.
 
 #### Red first
 
@@ -670,7 +682,8 @@ the empty one (replaced by a polarity mutant, C04).
 The coordinator kept "any 2xx stops" and overruled table order: the runner probes the role
 assignment last, and every other target in the table's order. The rendered table keeps its row
 order; only the execution order changed. `$script:VLiteS8SafetyProbeLast` names the type, and
-`Invoke-VLiteS8SafetyProbes` runs the other targets first.
+`Invoke-VLiteS8SafetyProbes` runs the other targets first. Batch 73's M6 replaced "any 2xx
+stops" ("Live shape probe fixes", below); the grant still runs last.
 
 - Red first, the new tests against `ca5e4277`'s module, identical on both shells:
   `3 of 46 cases failed (3714 checks passed)`. The new case, a fake whose grant alone ignores its
@@ -732,3 +745,162 @@ Green is in "Green", above. W1a was regenerated with `-WritePolicy` only: exactl
 blobs changed (`s8-safety-probes.ps1` 478e78aa to f466c964, `s8-arm-transport.ps1` 4bfe37d6 to
 90efe738). N01-N12 and B10 are new mutants, and E13 and B02 are re-anchored; each is killed on
 both shells by the case named in the tables above.
+
+### Live shape probe fixes (batch 73)
+
+Before go-2, the coordinator probed ARM's live response shapes (2026-12-08). The probe made
+read-only GETs, plus a gated throwaway identity, storage account, container, grant and two jobs
+(one with an execution). It replayed each live response through the harness's own functions
+(`Q:\Temp\shape-probe-report.md`, with the raw samples). Afterwards the resource group was back to
+its seven baseline resources. Seven mismatches came out of it, and the coordinator ruled on each:
+
+| Finding | Fix |
+|---|---|
+| M1: `ManagedEnvironmentUsages_List` items carry no `unit` | Batch 73's capacity fix (`dd009-s8-readiness.md`, section 1) |
+| M2: an identity's create answers 201 with a `Location` that is its own path, relative (`/subscriptions/.../resourcegroups/...`), with no `Azure-AsyncOperation` and its final body. `Complete-VLiteS8ArmResponse` validated it as an operation URL and threw, at phase 2's first create | A 200 or 201 polls only its `Azure-AsyncOperation`, validated as before. Its `Location` is never polled, and such a create settles by its exact readback. A 202, and a DeleteExact 201, keep the old rule: they need an absolute `Azure-AsyncOperation` or `Location` that `Get-VLiteS8ArmOperationPath` admits. A job's 201 with `Azure-AsyncOperation` is still polled |
+| M3: Microsoft.App writes `systemData` times with no offset (`2026-12-08T01:36:08.2306127`, an environment's `...05.359022`); ACR writes `Z` or `+00:00`. `ConvertTo-VLiteS8OwnershipTime` refused them, the create was marked foreign, and cleanup refused the whole run | The offset-less ISO 8601 round trip, with 0 to 7 fractional digits, reads as UTC (ARM documents these times as UTC). The parse is exact, in the invariant culture, with no other format, so a malformed value still refuses. Its callers are `Resolve-VLiteS8Operation` (two of them), `Read-VLiteS8SafetyProbeState` and `Assert-VLiteS8LedgerRecord`. A fresh job's genuine-create rule (`createdAt` equal to `lastModifiedAt`, by the same creator and type) holds on the live sample |
+| M4: after a job's DELETE (202, polled to 204), the first GET answers 404 `ContainerAppsJobNotFound`. `ResourceNotFound` comes only 10 to 30 seconds later | Absence codes are per type (`Test-VLiteS8ArmAbsentCode`). Every type keeps the four generic codes. A job also takes `ContainerAppsJobNotFound`, and an app `ContainerAppNotFound` (the same provider's convention; apps were not sampled). Each code is compared ordinally, and any other code still refuses |
+| M5: a job PUT with `"env": []` reads back with no `env` key, so C4 projected `[""]` and refused `c4_template_drift` | The projection drops nulls first ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md)) |
+| M6: no provider honoured `If-None-Match: *` or `If-Match` on a PUT, so the probes stopped at their first PUT (the identity's 200), and the rehearsal could never succeed | Below |
+| M7: jobs carry no ETag (PUT, GET or list) | No code change. A job create that ends `Failed` stops the run with `job retry requires the failed job ETag; no re-create`, and cleanup deletes it by exact ID with a DELETE that carries no `If-Match` (202 live) |
+
+What the probe saw live, per type. These are the coordinator's observations outside the harness, not
+rehearsal cells: the table in "Live verification still required" stays the rehearsal's to fill.
+
+| Type | Create | Identical re-PUT, `If-None-Match: *` / `If-Match` | `systemData` | DELETE |
+|---|---|---|---|---|
+| Identity | 201, `Location` its own relative path, final body | 200 / 200, the readback unchanged | none | 200 |
+| Storage account | 202, an absolute `Location` (polled 202, 202, 200) | 200 / 200, the readback unchanged | none | 200 |
+| Blob container | 201 with an ETag | 200 / 200; `properties.lastModifiedTime` and the ETag change | none | 200, `If-Match` accepted |
+| Role assignment | 201, no `Location` | 201 / 201; `properties.updatedOn` changes (the 201 answer also shows a new `createdOn` and a null `createdBy`, but the readback after keeps both) | none | 200 with a body |
+| Job | 201, `Azure-AsyncOperation` (polled to `Succeeded` within about 6 s) | 201 / 201, each naming an `Azure-AsyncOperation`; a container's `resources.ephemeralStorage`, `""` when created, is gone from the readback after (the report's "null" was PowerShell reading a missing member) | no offset; a genuine create's `createdAt == lastModifiedAt` | 202, `Location` (polled 202, then 204), then 404 `ContainerAppsJobNotFound` |
+| Container app | not created (an existing app's `systemData` has no offset) | not probed | no offset | not sampled |
+| Registry | not created by the probe (go-1b's Image created it; its times carry `Z` or `+00:00`) | not probed | `Z` or `+00:00` | not sampled |
+
+#### The probes after M6
+
+The coordinator's ruling amends call 4's "any 2xx ends the probing", whose aim was to leave no type
+unprobed:
+- An identical re-PUT answered 2xx, whose readback after differs from the one before only in its
+  provider's stamps, is that type's recorded outcome `ignored`, and the probing goes on.
+- Any material change still throws the run-stop (`not honoured with effect`), and an unknown
+  outcome still stops the probing.
+- The stamps are exactly these (`Get-VLiteS8SafetyProbeComparable`): every type's `systemData`
+  and `etag`; a blob container's `properties.lastModifiedTime`; a role assignment's
+  `properties.updatedOn`; and a job container's
+  `properties.template.containers[].resources.ephemeralStorage`, where `""`, null and no key are
+  one value, the provider's default. The comparison removes the key when it is `""` or null, and
+  any other value compares exactly, so `""` or no key to `1Gi`, and `2Gi` to `""`, null or no
+  key, are effects. Each member is matched by its exact spelling, and nothing broader is a stamp.
+- The coordinator's amendment of M6 (from the review of `6b82a7a4`, below) set that job rule.
+  M6 first read "between `""` and null", from the report's wording, but live the re-PUT removes
+  the key: `job-get-1.json` reads `{"cpu":0.25,"memory":"0.5Gi","ephemeralStorage":""}`, and
+  `job-probe-inm.json`, `job-probe-im.json` and `job-predelete.json` read
+  `{"cpu":0.25,"memory":"0.5Gi"}`. No sample holds null. Nothing else widened: an app's
+  container (live, an app reads back a derived, non-empty value, `1Gi` or `4Gi`), a job's init
+  containers and a grant's `createdOn` stay exact.
+- The grant stays last. `probes = 'done'` keeps its meaning: every target probed, none with an
+  effect. The safety table then records each type's live outcome.
+
+Judgment calls:
+- `ignored` replaces `not honoured`, with the label `no, ignored`, so a cell reads
+  `rehearsal: no, ignored (HTTP 200)`. The record's schema is `vlite.s8-safety-probe/3`. The row
+  builder refuses a `/2` record and the outcome `not honoured`.
+- A role assignment's 2xx stays `answer`, its real answer recorded as it is, as before. Its
+  `updatedOn` is still a stamp, so a re-PUT that changed nothing else is no effect.
+- "The probing goes on" covers both kinds: an ignored `IfNoneMatch` is followed by the same
+  target's `IfMatch`, then the next target.
+- A 2xx whose operation is not known to have succeeded now stops with the unknown stop. Probing
+  goes on after a 2xx now, so a write still settling must not be followed by another PUT. The
+  unknown stop's message names that case. The effect stop's now reads "beyond its provider's
+  stamps".
+- A job's init containers are not normalized: the live job had none (`initContainers: null`).
+- A grant's `createdOn` moving in its readback is a re-created grant, so it is an effect. Live,
+  only the 201 answer showed a new `createdOn` (`ra-probe-im.json`); the readback after kept the
+  first (`ra-predelete.json`).
+
+#### The fake ARM's defaults
+
+`s8-arm-fake.test-helper.ps1` now answers as the probe saw, so every phase-2, rehearsal and
+cleanup case runs on the live shapes:
+- Microsoft.App `systemData` times carry no offset;
+- an identity's create answers 201 with its own relative path as `Location`;
+- a job's create answers 201 with an `Azure-AsyncOperation`, its body `InProgress`, and that
+  operation's first poll answers its end (`job-put.json`, `job-op-poll1.json`);
+- a job carries no ETag, reads back without an `env` it was created with empty (its executions
+  too, as job 1's did live), and its first GET after its delete answers 404
+  `ContainerAppsJobNotFound`;
+- usages carry no `unit`.
+
+Knobs give back the other spellings for the cases that pin them: `AppTimeSuffix` (`Z` or
+`+00:00`), `IdentityCreateLocation` (none, or an absolute URL), `JobCreateAsync` (a job create
+with no operation header), `JobEtag` and `JobDeletedNotFound`. The F2g job-retry cases set
+`JobEtag`, and so does F2's 412 case on the step path, which pins the DELETE's exact `If-Match`;
+the end-to-end step case runs on the live shape, its DELETE with no `If-Match`. The live PUT
+answers' `Z` spelling for Microsoft.App is not modelled: the harness reads ownership only from
+readbacks.
+
+#### Evidence
+
+Red first, on both shells, each suite against the code before its fix. Every failure was the same
+on both shells:
+- M2 and M4: `Test-ShapeProbeTransport` (`s8-arm-transport.test.ps1`) failed 8 assertions. M4's
+  four: a job's `ContainerAppsJobNotFound` and an app's `ContainerAppNotFound` were no settled
+  absence, a job's `DeleteExact` did not settle on the first, and a DELETE answered with it did
+  not read absent once. M2's four: an identity's 201 with its live relative `Location`, or with an
+  absolute operation `Location`, did not settle by its readback alone; a 200 naming an
+  `Azure-AsyncOperation` was not polled; and a 200 naming a relative one was not refused as an
+  invalid operation URL.
+- M3: 11 assertions. Five were reads of offset-less times: the three live ones, a whole second and
+  one fractional digit. Six were on a drv job carrying the live job's `systemData`: its genuine
+  create, its ledger read back with `createdAt`, the same incarnation, another one, a last
+  modification spelled with `Z`, and a modification a second after the create.
+- M5: `s8-c4-evidence.test.ps1` stopped at `M5: a live container without env projects env [""], not []`.
+- M6: `s8-safety-probes.test.ps1` failed 24 of 55 cases (704 checks passed). The live-provider
+  cases stopped at `s8_probe_stop: a safety probe's conditional PUT was answered 2xx, so the
+  provider ignored it`.
+- The coordinator's amendment of M6 (from the review of `6b82a7a4`): the probe suite, its live
+  provider now removing a job container's `ephemeralStorage` as live, failed 4 of 56 cases (4298
+  checks passed). The runner cases on the live providers stopped at the effect stop on the job,
+  and the new case fed the live job's properties before and after (`job-get-1.json` and
+  `job-predelete.json`'s) read them as an effect.
+
+Green, on both shells:
+- transport: 1074 checks after M2 and M4, 1110 after M3, 1111 on the new fake, and 1114 with the
+  review's pins: a job create answered 201 with an `Azure-AsyncOperation` (polled once, the
+  operation journaled first, `onTerminal` handed the operation's body), and `20261208T013608` and
+  `2026-12-08 01:36:08` refused;
+- C4: 558;
+- probes: 4355 checks in 55 cases, and 4501 in 56 after the amendment;
+- cleanup: 339 checks in 20 cases, on the new fake, its job creates answered as live.
+
+The rehearsal (254 on pwsh) and every other suite ran again at batch 73's final commit
+([`dd009-s8-readiness.md`](dd009-s8-readiness.md), section 4).
+
+Mutants:
+- The transport's shape mutants (`s8-arm-transport.test.ps1 -ShapeMutants`, in memory): S01-S21
+  were each killed on its own `SHAPE:` assertion, by the same one on both shells. The
+  comment-only control S00 survived.
+  - S01-S04 bend M2's rule: a 201's or a 200's `Location` polled, a 200 kept out of the
+    `Azure-AsyncOperation` branch, and a DeleteExact 201's `Location` no longer validated.
+  - S05-S10 bend M4's: any type's code taken, the job's or the app's code dropped, codes compared
+    without case, and the GET's or the DELETE's check blind to the type.
+  - S11-S16 bend M3's parse: no parse, local time, the lenient `TryParse`, minutes or a space
+    admitted, and the format list untyped (it binds the one-format overload).
+  - S17 compares the genuine create's times as raw strings.
+  - S18 and S19 (the review's T7 and T9) admit the basic form `yyyyMMdd'T'HHmmss` and a space for
+    the `T`; S20 and S21 (T6) never hand a job create's operation body to `onTerminal`, and never
+    wait a job create's operation.
+- C4: D68 (the null drop reverted) and D69 (env always `[]`) were killed on both shells, each by
+  the same case, and C00 survived ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md)).
+- The probe suite: {PROBE_MUTANTS}
+
+Residuals:
+- The probe path's `Wait-VLiteS8ArmProbeOperation` still waits out a 2xx's `Location`. M2 changed
+  the create path's rule, not the probe's, and no live re-PUT named a `Location`.
+- `s8-plan-commands.ps1`'s probe comment still says any 2xx stops the probing. Batch 73's
+  remainder doesn't edit that file (S3 owns it), so batch 74 updates it.
+- An app's `ContainerAppNotFound` was not sampled live.
+- R1, the seed's wait for w0, is measured in go-2: w0's first `writer_authority_missing` line
+  (`TimeGenerated` and `IngestedTime`) against the seed execution's `startTime`. The coordinator
+  rules on it before go-3.
