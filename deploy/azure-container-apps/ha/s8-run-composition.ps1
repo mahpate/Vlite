@@ -16,8 +16,10 @@ The steps, each recorded in Record.composition as it is reached:
   (New-VLiteS8CampaignRows and ConvertTo-VLiteS8CampaignTime, whose refusals pass through as theirs); phase 2's result
   holds its plan, ledger, checkpoint, capacity references and product half, and a CANDIDATE foundation whose binding
   New-VLiteS8FoundationExpected rebuilds exactly; the inputs' installation and scope are the binding's; the capture, the
-  inputs' candidate and the binding name one commit; the active window (1 to 28800 s), drv's replicaTimeout (1 to
-  6900 s) and the window's UTC start are in form; and the ledger file exists. Then the six campaign seams are built
+  inputs' candidate and the binding name one commit; the active window, drv's replicaTimeout (1 to 6900 s) and the
+  window's UTC start are in form; and the ledger file exists. The active window is -ActiveSeconds, the one Run floored at
+  R7 for its gate (batch 74 B2): an integer from 1 to 28800 s, any other value refused and never rounded here. The
+  inputs' limits.activeSeconds is not read again. Then the six campaign seams are built
   (New-VLiteS8CampaignSeams, which refuses any transport but Run's). The campaign's own input check
   (Assert-VLiteS8CampaignInputs: phase 2's seed window, transfer report and seed receipt, and CR-I8-2's route) runs at
   C6, before its first call.
@@ -52,6 +54,8 @@ if (-not (Test-Path Function:\Invoke-VLiteS8GitHubReplayProducers)) { . (Join-Pa
 $script:VLiteS8RunCompositionGates = @('producers', 'successor', 'campaign', 'd9-attempt')
 # Section 2.6: WP-B1's approval, the product's APPROVAL constant (d9_readers/wp_b1_tests.rs), its exact ASCII bytes.
 $script:VLiteS8RunCompositionApproval = '{"schema":"vlite.seed-no-readers-approval/1","mode":"absent"}'
+# C0: the longest active window, in whole seconds (8 h). Run's R7 refuses a longer floor first, before any Azure call.
+$script:VLiteS8RunCompositionActiveMax = [long]28800
 # Q7: the candidate's window, in milliseconds: its skew each side, and its longest span, (28800 + 6900 + 600) s.
 $script:VLiteS8RunCompositionSkewMs = [long]300000
 $script:VLiteS8RunCompositionMaxSpanMs = [long]36300000
@@ -253,7 +257,7 @@ function Invoke-VLiteS8RunComposition {
     # Record.campaign the campaign's, each filled as it goes, so a refusal or a stop keeps what was reached.
     param($Inputs, $Phase2, [string]$LedgerPath, [scriptblock]$Transport, [scriptblock]$LogSend, [scriptblock]$EvidenceSend,
         [scriptblock]$EvidenceLogSend, $Capture, [byte[]]$AcceptorPolicy, [byte[]]$ProducerPolicy, [string[]]$Landed, $NotBeforeUtc,
-        $WindowStartUtc, [scriptblock]$Gate, [scriptblock]$Clock, [scriptblock]$Sleep, [Collections.IDictionary]$Record,
+        $WindowStartUtc, $ActiveSeconds, [scriptblock]$Gate, [scriptblock]$Clock, [scriptblock]$Sleep, [Collections.IDictionary]$Record,
         [scriptblock]$Resolver)
     if ($null -eq $Record) { Stop-VLiteS8RunComposition 'record' }
     $composition = [ordered]@{ reached = [Collections.Generic.List[string]]::new(); replay = $null; producers = $null; retained = $null
@@ -295,11 +299,13 @@ function Invoke-VLiteS8RunComposition {
         if ($Capture -isnot [Collections.IDictionary] -or $candidateSha -isnot [string] -or $Capture['headSha'] -isnot [string] -or
             -not [string]::Equals($Capture['headSha'], $candidateSha, [StringComparison]::Ordinal) -or
             -not [string]::Equals($candidateSha, [string]$binding.candidate_commit, [StringComparison]::Ordinal)) { Stop-VLiteS8RunComposition 'capture' }
-        $active = $null
-        if ($Inputs['limits'] -is [Collections.IDictionary]) { $active = $Inputs['limits']['activeSeconds'] }
+        # The active window is Run's own floor (the review of 20c4020c, Medium), so the gate, this window and the campaign
+        # seams' (Get-VLiteS8CampaignSeamWindow, the same floor of the same limits) agree. Only an integer is taken: a
+        # [long] cast here would round half to even, past the gate's floor.
         $timeout = $null
         try { $timeout = $plan['bodies']['drv'].properties.configuration.replicaTimeout } catch { $timeout = $null }
-        if (($active -isnot [int] -and $active -isnot [long]) -or [long]$active -lt 1 -or [long]$active -gt 28800 -or
+        if (($ActiveSeconds -isnot [int] -and $ActiveSeconds -isnot [long]) -or [long]$ActiveSeconds -lt 1 -or
+            [long]$ActiveSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax -or
             ($timeout -isnot [int] -and $timeout -isnot [long]) -or [long]$timeout -lt 1 -or [long]$timeout -gt 6900 -or
             $WindowStartUtc -isnot [DateTime] -or [int]$WindowStartUtc.Kind -ne [int][DateTimeKind]::Utc) { Stop-VLiteS8RunComposition 'window' }
         $ledgerFile = $null
@@ -340,7 +346,7 @@ function Invoke-VLiteS8RunComposition {
             binding_digest = (Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $binding))
             producer_policy_approval = (Copy-VLiteS8RunCompositionRef $checkpoint['policyApproval'] 'c4') }
         $nowMs = [long][DateTimeOffset]::new((Get-VLiteS8RunCompositionNow $Clock)).ToUnixTimeMilliseconds()
-        $window = Get-VLiteS8RunCompositionWindow $nowMs $WindowStartUtc ([long]$active) ([long]$timeout)
+        $window = Get-VLiteS8RunCompositionWindow $nowMs $WindowStartUtc ([long]$ActiveSeconds) ([long]$timeout)
         $candidate = New-VLiteS8D9Candidate -Binding $binding -ArchiveTarget $retained.archiveTarget -Capacity $refs -S7 $produced.s7 `
             -Prerequisites $produced.prerequisites -WpB1 (Get-VLiteS8RunCompositionWpB1 $checkpoint['seedAuthorization']) -C4 $c4 `
             -AcceptorPolicy $retained.acceptorPolicy -AcceptorPolicyBytes $AcceptorPolicy -ProducerPolicyBytes $ProducerPolicy `

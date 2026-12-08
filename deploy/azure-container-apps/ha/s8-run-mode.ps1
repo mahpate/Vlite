@@ -33,7 +33,9 @@ Before any Azure call. A refusal returns S8_REFUSED with azureCalls 0 and writes
   live sender's go check holds at the candidate.
 - R7: the plan; the window (ruling 12: its start at phase 1's baseline, limits.activeSeconds and cleanupSeconds) and its
   gate (New-VLiteS8RehearsalGate, also the composition's Gate); phase 2's two senders and the third, the -Log evidence
-  sender, each built for Run and the candidate; and the run-actor probe for Run.
+  sender, each built for Run and the candidate; and the run-actor probe for Run. activeSeconds is floored once, as the
+  rehearsal's gate takes it, and that floor must be 1 to 28800 s, the composition's own bound at C0: the gate, the
+  composition (-ActiveSeconds) and run.json take it, so no value the inputs admit is refused only after phase 2.
 - R8: notBeforeUtc from the clock, a UTC time.
 From here run.json is written whatever happens (R14), and nothing throws to the caller:
 - R9: phase 2, without -AllowNoProducerPolicy, with the gate, the attestation and the probe. Its planned stop is exactly
@@ -100,8 +102,8 @@ $script:VLiteS8RunParameters = [ordered]@{
     'Invoke-VLiteS8Cleanup' = @('BaselinePath', 'EvidenceDirectory', 'Export', 'HandlesClosed', 'LedgerPath', 'Plan', 'ProcessesStopped', 'Transport')
     'Invoke-VLiteS8PhaseTwo' = @('ActorProbe', 'AttestExclusiveResourceGroup', 'BaselinePath', 'Clock', 'InputRoot', 'Inputs', 'LedgerPath', 'LocalState',
         'Result', 'Senders', 'Sleep', 'StepGate', 'Transport')
-    'Invoke-VLiteS8RunComposition' = @('AcceptorPolicy', 'Capture', 'Clock', 'EvidenceLogSend', 'EvidenceSend', 'Gate', 'Inputs', 'Landed', 'LedgerPath',
-        'LogSend', 'NotBeforeUtc', 'Phase2', 'ProducerPolicy', 'Record', 'Sleep', 'Transport', 'WindowStartUtc')
+    'Invoke-VLiteS8RunComposition' = @('AcceptorPolicy', 'ActiveSeconds', 'Capture', 'Clock', 'EvidenceLogSend', 'EvidenceSend', 'Gate', 'Inputs', 'Landed',
+        'LedgerPath', 'LogSend', 'NotBeforeUtc', 'Phase2', 'ProducerPolicy', 'Record', 'Sleep', 'Transport', 'WindowStartUtc')
     'New-VLiteS8EvidenceSender' = @('CandidateSha', 'GoMode', 'Log')
     'Read-VLiteS8GitHubCapture' = @('CandidateSha', 'CiEvidence', 'InputRoot')
     'Test-VLiteS8EvidenceExportRequired' = @('EvidenceDirectory', 'Ledger', 'Plan')
@@ -358,6 +360,9 @@ function Invoke-VLiteS8RunMode {
         $plan = & $seam['Plan'] $Inputs $InputRoot
         $start = Get-VLiteS8RehearsalWindowStart $BaselinePath $plan
         $activeSeconds = ConvertTo-VLiteS8RehearsalSeconds $Inputs['limits']['activeSeconds'] 'activeSeconds'
+        # The one floor the gate, the composition (-ActiveSeconds) and run.json take: one the composition's C0 would refuse
+        # refuses here, before any Azure call, not at R11 after phase 2 (the review of 20c4020c).
+        if ([long]$activeSeconds -lt 1 -or [long]$activeSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax) { throw 's8_run_refused: limits.activeSeconds' }
         $cleanupSeconds = ConvertTo-VLiteS8RehearsalSeconds $Inputs['limits']['cleanupSeconds'] 'cleanupSeconds'
         $steps = [Collections.Generic.List[object]]::new()
         $gate = New-VLiteS8RehearsalGate $start $activeSeconds $seam['Clock'] $steps
@@ -431,7 +436,8 @@ function Invoke-VLiteS8RunMode {
                     $null = & $seam['Composition'] @{ Inputs = $Inputs; Phase2 = $result; LedgerPath = $LedgerPath; Transport = $Transport
                         LogSend = $built['Log']; EvidenceSend = $built['Evidence']; EvidenceLogSend = $evidenceLog; Capture = $capture
                         AcceptorPolicy = $acceptorPolicy; ProducerPolicy = $producerPolicy; Landed = $landed; NotBeforeUtc = $notBefore
-                        WindowStartUtc = $start; Gate = $gate; Clock = $seam['Clock']; Sleep = $seam['Sleep']; Record = $campaignRecord }
+                        WindowStartUtc = $start; ActiveSeconds = $activeSeconds; Gate = $gate; Clock = $seam['Clock']; Sleep = $seam['Sleep']
+                        Record = $campaignRecord }
                     $outcome.campaign = 'done'
                     $outcome.status = 'S8_RUN_DONE'
                 } catch {

@@ -96,6 +96,12 @@ $mutantTable = [ordered]@{
     probeCheck = @('if ($liveProbe -isnot [scriptblock]) { throw ''s8_run_refused: probe'' }', '$null = 0')
     notBeforeUtc = @('if ($notBefore -isnot [DateTime] -or [int]$notBefore.Kind -ne [int][DateTimeKind]::Utc) { throw ''s8_run_refused: clock'' }', 'if ($notBefore -isnot [DateTime]) { throw ''s8_run_refused: clock'' }')
     notBeforeRead = @('$notBefore = & $seam[''Clock'']', '$notBefore = $start')
+    # R7, batch 74 B2 (the review of 20c4020c): one floor, in the composition's range, passed on.
+    activeRange = @('if ([long]$activeSeconds -lt 1 -or [long]$activeSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax) { throw ''s8_run_refused: limits.activeSeconds'' }', 'if ($false) { throw ''s8_run_refused: limits.activeSeconds'' }')
+    activeLow = @('if ([long]$activeSeconds -lt 1 -or [long]$activeSeconds -gt', 'if ([long]$activeSeconds -gt')
+    activeHigh = @(' -or [long]$activeSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax) {', ') {')
+    activeEdge = @('[long]$activeSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax) {', '[long]$activeSeconds -ge [long]$script:VLiteS8RunCompositionActiveMax) {')
+    activePassed = @('ActiveSeconds = $activeSeconds; Gate = $gate', 'ActiveSeconds = $Inputs[''limits''][''activeSeconds'']; Gate = $gate')
     # R9 and R10.
     attestPhaseTwo = @('StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result }', 'StepGate = $gate; AttestExclusiveResourceGroup = $false; Result = $result }')
     phaseTwoGate = @('StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result }', 'StepGate = { param($Step) }; AttestExclusiveResourceGroup = $true; Result = $result }')
@@ -112,7 +118,7 @@ $mutantTable = [ordered]@{
     rowsRead = @('$outcome.rows = Get-VLiteS8RunModeRows $campaignRecord', '$outcome.rows = $null')
     campaignWrite = @('$Record.campaign.sha256 = Write-VLiteS8RehearsalJson $folder $script:VLiteS8RunCampaignName $campaignRecord', '$Record.campaign.sha256 = $null')
     campaignMessage = @('$Record.campaign.message = $failed', '$null = 0')
-    compositionRecord = @('Sleep = $seam[''Sleep'']; Record = $campaignRecord }', 'Sleep = $seam[''Sleep'']; Record = [ordered]@{} }')
+    compositionRecord = @('Record = $campaignRecord }', 'Record = [ordered]@{} }')
     # R13 and R14.
     phaseOneOnly = @('if (-not [IO.File]::Exists($LedgerPath) -or $result[''plan''] -isnot [Collections.IDictionary]) {', 'if ($result[''plan''] -isnot [Collections.IDictionary]) {')
     exportRequired = @('if (& $seam[''ExportRequired''] $result[''plan''] $ledger $folder) {', 'if ($true) {')
@@ -800,6 +806,9 @@ try {
         @('a baseline mismatch', 'baseline file is not the phase-1 baseline the image receipt binds', $upTo, { param($run, $state) $state.Plan = @{ runId = $run.RunId; baseline = @{ sha256 = ('0' * 64) } } }),
         @('zero active seconds', 's8_rehearsal_refused: limits.activeSeconds', $upTo, { param($run, $state) $run.Inputs.limits.activeSeconds = 0 }),
         @('text active seconds', 's8_rehearsal_refused: limits.activeSeconds', $upTo, { param($run, $state) $run.Inputs.limits.activeSeconds = '28800' }),
+        # Batch 74 B2 (the review of 20c4020c): a floor the composition's C0 would refuse refuses here, before phase 2.
+        @('half a second, floored to 0', 's8_run_refused: limits.activeSeconds', $upTo, { param($run, $state) $run.Inputs.limits.activeSeconds = [double]0.5 }),
+        @('28801 active seconds', 's8_run_refused: limits.activeSeconds', $upTo, { param($run, $state) $run.Inputs.limits.activeSeconds = 28801 }),
         @('no cleanup seconds', 's8_rehearsal_refused: limits.cleanupSeconds', $upTo, { param($run, $state) $run.Inputs.limits.Remove('cleanupSeconds') }),
         @('malformed senders', 's8_run_refused: senders', "$upTo,senders", { param($run, $state) $state.Senders = @{ Log = { } } }),
         @('no log evidence sender', 's8_run_refused: senders', "$upTo,senders,evidence-log-sender", { param($run, $state) $state.EvidenceLog = 'sender' }),
@@ -814,6 +823,20 @@ try {
         $case = Invoke-Case
         Expect-Refused $case 's8_run_refused: probe' 'R7 no run-actor probe' "$upTo,senders,evidence-log-sender"
     } finally { $script:VLiteS8ActorProbe = $savedProbe }
+    # Batch 74 B2 (the review of 20c4020c, Medium): JSON's 28800.0 is a [decimal] on 5.1 and a [double] on pwsh, and R3
+    # admits any positive number. R7 floors it once, and the gate, the composition (-ActiveSeconds) and run.json take that
+    # one [long]: never the inputs' raw value, and never a [long] cast, which would round 1800.5 half to even.
+    foreach ($item in @(@('[decimal] 28800', [decimal]28800, [long]28800, 3600), @('[double] 1800.5', [double]1800.5, [long]1800, 600))) {
+        $value = $item[1]
+        $label = "R7 activeSeconds $($item[0])"
+        $case = Invoke-Case -Options @{ Now = $windowStart.AddSeconds($item[3]) } -Prepare ({ param($run, $state) $run.Inputs.limits.activeSeconds = $value }.GetNewClosure())
+        Same "$($case.Outcome.status) stop=$($case.Outcome.stop) campaign=$($case.Outcome.campaign)" 'S8_RUN_DONE stop=planned campaign=done' "${label}: the run completes (reasons: $(@($case.Outcome.reasons) -join ' || '))"
+        $passed = $case.State.Args.Composition['ActiveSeconds']
+        $type = '<none>'
+        if ($null -ne $passed) { $type = $passed.GetType().FullName }
+        Same "$type $passed" "System.Int64 $($item[2])" "${label}: the composition takes R7's floor, a [long]"
+        Same "$($case.Record.activeSeconds)" "$($item[2])" "${label}: run.json takes the same floor"
+    }
 
     # --- 11. The whole run: phase 2's planned stop, the composition and campaign, the export and cleanup --------------
     $probeBox = @{ seen = '' }

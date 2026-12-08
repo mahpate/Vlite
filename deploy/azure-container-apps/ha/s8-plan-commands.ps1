@@ -632,8 +632,10 @@ function Get-VLiteS8SafetyProbeCommands($Plan) {
     # one PUT of the target's creation with the kind's one header, the polls of an operation a 2xx names, then the same
     # reads after it. The PUT sends the bytes the run's create sent, which only the transport that confirmed that create
     # holds, in this process; so the imported registry, which phase 1's process created, is never sent a request and has
-    # none here. A probe that changed its target, or any 2xx, stops the probing. The targets come in the runner's order:
-    # the table's, with the grant ($script:VLiteS8SafetyProbeLast) last (the coordinator's ruling on call 4).
+    # none here. A 2xx whose reads after differ from those before only in the provider's stamps is recorded ignored, and
+    # the probing goes on (the shape probe's M6, as amended); a change beyond the stamps, or an unknown outcome, stops the
+    # run. The targets come in the runner's order: the table's, with the grant ($script:VLiteS8SafetyProbeLast) last (the
+    # coordinator's ruling on call 4).
     $commands = @()
     # The list itself (the function returns it with a comma): @() around the call would nest it as one element.
     $targets = Get-VLiteS8SafetyProbePlanTargets $Plan
@@ -661,7 +663,7 @@ function Get-VLiteS8SafetyProbeCommands($Plan) {
             $put.headers = @{ $header[0] = $header[1] }
             $put.when = 'only under the planned stop''s eligibility, if this process''s transport confirmed the target''s create (a job''s may be a retry''s, as the ledger shows) and the readback before is still the target''s own as cleanup judges it; one exchange, never replayed'
             $poll = Get-VLiteS8OperationCommand 'rehearsal' 'safety-probe'
-            $poll.when = 'only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only; then the reads after, and the probing stops'
+            $poll.when = 'only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider''s stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run'
             foreach ($command in @($reads['before']) + @($put, $poll) + @($reads['after'])) { $command.kind = $kind; $commands += $command }
         }
     }
