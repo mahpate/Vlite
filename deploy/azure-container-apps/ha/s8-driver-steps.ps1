@@ -835,7 +835,11 @@ function Test-VLiteS8EnvironmentCapacity($Plan, [scriptblock]$Transport) {
             throw "the environment's $script:VLiteS8CoreQuota $field is not a nonnegative number; phase 2 does not start"
         }
     }
-    if ($usage.unit -cne 'Count') { throw "the environment's $script:VLiteS8CoreQuota is not counted in cores; phase 2 does not start" }
+    # The REST spec's Usage.unit is the constant "Count", and the live list omits it (go-1b, 2026-12-08). An absent unit is
+    # that constant; a present one must be exactly the string 'Count', JSON null included.
+    if ($usage.Contains('unit') -and ($usage['unit'] -isnot [string] -or -not [string]::Equals($usage['unit'], 'Count', [StringComparison]::Ordinal))) {
+        throw "the environment's $script:VLiteS8CoreQuota is not counted in cores; phase 2 does not start"
+    }
     $free = [decimal]$usage.limit - [decimal]$usage.currentValue
     $demand = [decimal]$Plan.capacity.cores
     if ($demand -gt $free) {

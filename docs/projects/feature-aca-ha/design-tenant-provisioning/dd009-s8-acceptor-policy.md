@@ -1,12 +1,12 @@
 # DD-009 S8 acceptor policy, v1
 
-**Status:** a draft by the CI child, as decision 41 ruling 4 assigns. It carries P1's placeholders for the run actor and the capacity record, so it can't authorize anything. The coordinator approves it on the user's behalf by landing `approved` bytes on HA: that landing is the approval. Production C4 stays NOT PASSED.
+**Status:** approved. The CI child drafted it, as decision 41 ruling 4 assigns, with P1's placeholders for the run actor and the capacity record, so the draft couldn't authorize anything. The coordinator approved it on the user's behalf in HA batch 73 by landing `approved` bytes on HA: that landing is the approval ("The approval", under Executed evidence). The approval passes no gate: production C4 and D9 stay NOT PASSED.
 
 [`s8-acceptor-policy.json`](../../../../src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json) is D9's acceptor policy, W1b `vlite.s8-acceptor-policy/1` ([`dd009-d9-v1.md`](dd009-d9-v1.md), section 2). `vlite-server` compiles it in and parses it (P1, `d9_readers/policy.rs`). D9 requires the candidate's retained `acceptor_policy` to equal the compiled bytes exactly, and only an `approved` policy authorizes. `deploy/azure-container-apps/ha/s8-acceptor-policy.ps1` derives it from the checkout, and its suite holds the committed bytes to that derivation.
 
 ## Bytes
 
-The file is `C(policy)` in the restricted profile ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Canonical bytes and types"): printable ASCII, keys sorted ordinally, no whitespace, no BOM and no line ending at all, at most 64 KiB. These are also the bytes P1's parser requires: `serde_json`'s sorted output. The draft is 39,656 bytes.
+The file is `C(policy)` in the restricted profile ([`dd009-s8-c4-evidence.md`](dd009-s8-c4-evidence.md), "Canonical bytes and types"): printable ASCII, keys sorted ordinally, no whitespace, no BOM and no line ending at all, at most 64 KiB. These are also the bytes P1's parser requires: `serde_json`'s sorted output. The approved policy is 39,659 bytes, with SHA-256 `f68743c36ec87ef59088c2d977a10c1250c0fb0a10f1ff20e7ec766f7d2bff94`; the draft before it was 39,656 bytes (`a61e985a…`).
 
 ## Fields
 
@@ -122,6 +122,14 @@ J18-J20 (HA batch 59, `85ac50c8`, 2026-12-04; pwsh 7.6 and Windows PowerShell 5.
 - **red first:** against a stub that keeps the draft-only regeneration, the suite fails with "a regeneration reverted the approved policy".
 - **green:** 90 checks on both shells (81 before). The rewrite reproduces a fixture's approved bytes exactly and keeps the draft byte-exact. It writes the draft when there is no committed file. With a new required case, it regenerates the derived sections while keeping the approval inputs. It refuses an unreadable committed file (truncated JSON, `{}`, `[]`, or a leading BOM) instead of writing a fresh draft over it.
 - **mutants:** W33 (the draft-only regeneration) and W34 (an object without `run_actor` and `capacity` admitted) are killed by the new checks on both shells, and the control W00 survives. On pwsh, W01-W32 are still killed.
+
+The approval (the coordinator, on the user's behalf, 2026-12-07, HA batch 73). The approval inputs are the ones ruled on 2026-12-05:
+- **Run actor:** the user's `az login`, directory `72f988bf-86f1-41af-91ab-2d7cd011db47`, object-ID hash `43d2fae145f58379652f00795df7672bb74e2c5ed36e0b46d14effe6656fc6d6` (`ConvertTo-VLiteS8AcceptorRunActor`).
+- **Capacity record:** the approved record `vlite-s8-aca-0p5cpu.1`, SHA-256 `91b7fc83d5ad2aee9971c7afeb4b8d6fc2a49cdcb812276f01666942c94e3103`. It is the only entry in `capacity.approved_records`.
+- **Bytes:** `Get-VLiteS8AcceptorPolicyBytes -Status approved` with those inputs wrote them over the draft. Nothing else changed: the required cases, jobs, protocols, residuals, locators and controls are the draft's. The result is 39,659 bytes, SHA-256 `f68743c3…`, and `Assert-VLiteS8AcceptorPolicyFile` admits it.
+- **green:** this suite passes 90 checks on pwsh 7.6 and Windows PowerShell 5.1.
+- **Tests that pinned the draft:** the approval impact analysis (pool report `d255a38f`) found five Rust tests that treated the committed policy as the draft. They were made status-aware before the approval, in batch 72 (S7a, `bdf1e480`) and batch 73 (S5, `ae6250b9`). `qualify-disposable-writer.test.ps1` and `s8-capacity.test.ps1` read the committed W1b's status from git and expect the listing that status decides.
+- **What it does not do:** the approval removes only the draft's refusal of every candidate at `authorize`. It passes no gate: production C4 and D9 stay NOT PASSED, and `-Mode Run` still refuses the live campaign in batch 73.
 
 The prerequisite jobs and their runner (Python 3.15 on Windows, and real cargo 1.99 on Windows and on Linux under WSL; the three Python files parse under the Python 3.11 grammar CI uses):
 - **offline:** `s8-required-cases.test.py` has 19 tests, run with a fake cargo and, for the streams, a real child process, and is green. Against a stub module it is red: 73 failures and 8 errors. Against batch 57's runner (no `--color never`) the argv test fails.

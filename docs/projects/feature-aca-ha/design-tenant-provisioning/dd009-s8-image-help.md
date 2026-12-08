@@ -36,7 +36,8 @@ nothing produced it: the operator had no command-line path to the image's own ou
   marker; each must be the whole line, and the end must follow the begin. The lines between them are the help: each
   printable ASCII (0x20-0x7e), at least one of them nonempty, joined with LF and ended with one LF, at most 64 KiB.
   Batch 72c (the coordinator's ruling 2, 2026-12-07): a help run that did not succeed refuses before its log is read,
-  and the log is read again, 10 seconds later and at most 6 times, until it holds the run's whole line `Run ID: <run
+  and the log is read again, 15 seconds later and at most 12 times (batch 73, the coordinator's ruling after go-1b:
+  widened from 6 reads 10 seconds apart), until it holds the run's whole line `Run ID: <run
   ID> was successful after <duration>` (`Read-VLiteS8CompleteTaskLog` in `s8-image.ps1`, shared with the binary hash).
   Only that complete log is parsed; one that never completes refuses with that reader's fixed message.
 - **The output.** Phase 1 writes the help create-only to `-HelpPath`, an external path checked with the other outputs

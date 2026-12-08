@@ -167,8 +167,9 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
 **Approved inputs** (the coordinator, on the user's behalf, 2026-12-05):
 - **`configurations.capacity`** is exactly this record: 408 ASCII bytes, no BOM and no newline, SHA-256
   `91b7fc83d5ad2aee9971c7afeb4b8d6fc2a49cdcb812276f01666942c94e3103`. It carries the qualify suite's 0.5 vCPU values
-  under a profile ID that no fixture or product test uses. The campaign uses the same bytes, and the approval batch adds
-  this hash to W1b's `approved_records`.
+  under a profile ID that no fixture or product test uses. The campaign uses the same bytes. W1b
+  (`s8-acceptor-policy.json`) is approved in batch 73 and lists this hash as its one `approved_records` entry (the
+  coordinator's ruling of 2026-12-08). Only `Run`'s start check reads it; `Image` and `Rehearsal` are exempt.
 
   ```
   {"schema":"vlite.s8-capacity-record/1","measurement_profile_id":"vlite-s8-aca-0p5cpu.1","budget_bytes":1073741824,"overhead_bytes":4194304,"free_reserve_bytes":134217728,"largest_spool_bytes":83886080,"restore_envelope":{"max_database_bytes":67108864,"max_bundle_bytes":16777216,"max_replay_segment_bytes":8388608,"max_restored_bytes":100663296,"additional_peak_bytes":268435456,"additional_peak_inodes":64}}
@@ -193,8 +194,8 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   runs to the foundation's planned stop rather than the checkpoint's, so C3 and C4 run before the campaign; a rehearsal
   is still never evidence. go-2 names Image and Rehearsal only (the coordinator's ruling (b), 2026-12-07): Rehearsal
   with the approval to the CANDIDATE foundation stop, then cleanup and postflight, and no Run, whose composition is
-  batch 74's. The campaign gets a fresh pin at the approval batch's HA SHA if that batch changes any file of the
-  closure.
+  batch 74's. The campaign's run then gets a fresh pin at batch 74's landed HA SHA, since Run's composition changes the
+  closure (QDW's load list and Run's call site) and W1a is regenerated with it.
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
@@ -416,10 +417,14 @@ variable `DOCKER_BUILDKIT=1` in yaml file to enable `buildkit`").
   refuses; a read seconds later held the marker. ACR ends a run's log with its whole line `Run ID: <run ID> was
   successful after <duration>` (the trial's `3s`, `5s` and `6s`; the trial's `cc1` failure ended `failed after
   41m54s`). So:
-  - `Read-VLiteS8CompleteTaskLog` reads the log raw, at most 6 times, 10 seconds apart, until it holds that whole line,
+  - `Read-VLiteS8CompleteTaskLog` reads the log raw, at most 12 times, 15 seconds apart, until it holds that whole line,
     ordinal, anchored and naming the run. Only that complete log is parsed, by the binary hash's reader and by the
     help's. A logs command that fails still refuses at once. A log that never completes refuses with `az acr task logs
-    did not return the run's complete log in 6 reads, 10 seconds apart; the run refuses`.
+    did not return the run's complete log in 12 reads, 15 seconds apart; the run refuses`.
+  - Batch 73 widened the bound from 6 reads 10 seconds apart (the coordinator's ruling after go-1b, 2026-12-08). go-1b's
+    hash and help logs were complete on the first read, 22.8 to 24.9 seconds after their runs ended, but the 72c trial
+    needed about 2m20s after its run's end, at or past the old window. Reading still stops at the first complete log;
+    a log that never completes now refuses after about 4.5 minutes, where the cost of a refusal is a rebuilt image.
   - A binary-hash or help run that did not succeed refuses before its log is read, so it never waits out the bound.
   - Phase 1's command list prints each log read once, with that bounded read as its `when`, and
     `Assert-VLiteS8CommandScope` refuses an `acr task logs` command listed any other way.
@@ -495,7 +500,7 @@ changed.
 | (h) The foundation | C3's packet: its `result` (`CANDIDATE`, `REFUSED` or `INCOMPLETE`), its finding codes, and the number of rows in the protected `bypass.json`. | `CANDIDATE`, with no finding. | `REFUSED` or `INCOMPLETE`: stop, and record the codes. The bypass rows' principals stay in `bypass.json`, outside the repo; only the count is reported. `Format-VLiteS8C4Summary` prints `bypass_nonempty`, not a count. |
 | (i) The log channel's assumed facts | `s8-log-channel.ps1`'s ASSUMED constants, which readiness section 4 lists for the first rehearsal to confirm: the execution suffix's grammar, the replica names, the GET URL's bound, `take 0` listing the columns, ingestion within the read's bound, a whole line of at most 16384 printable ASCII characters, and 300 s of clock skew. | Each holds. | Record which doesn't, and flag. |
 | (j) The safety table | The probe records and the ledgers, through `ConvertTo-VLiteS8SafetyTableRows`. | Each probe ends `honoured`, `not honoured` or `inconclusive`. | `not honoured with effect`: `s8_probe_stop`, then cleanup and postflight. Flag. |
-| (k) The image | The receipt: `digest`, `binary_sha256`, `buildRunId` and `builtAt`. | The build reports `Succeeded`, and the hash run's complete log (batch 72c: read again until it holds the run's whole completion line, at most 6 reads) holds one `VLITE_S8_BINARY_SHA256=` line. | Phase 1 stops. `-Mode Cleanup` settles from phase 1's ledger, then the phase-1-only postflight runs (ruling 5). Flag. |
+| (k) The image | The receipt: `digest`, `binary_sha256`, `buildRunId` and `builtAt`. | The build reports `Succeeded`, and the hash run's complete log (batch 72c: read again until it holds the run's whole completion line; batch 73: at most 12 reads, 15 seconds apart) holds one `VLITE_S8_BINARY_SHA256=` line. | Phase 1 stops. `-Mode Cleanup` settles from phase 1's ledger, then the phase-1-only postflight runs (ruling 5). Flag. |
 | (l) The writers | w0's and gw's revision and replica state, read only through the pinned subscription. | Running. | Record and flag. The harness doesn't stop on it. |
 | (m) Postflight | `postflight=`. | `{"managedGroups":1,"resources":7,"roleAssignments":0,"tagged":0}`. | Nothing is deleted by hand outside the ledger. Flag. |
 

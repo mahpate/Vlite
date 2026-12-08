@@ -144,12 +144,15 @@ function Get-VLiteS8ImageHashLogArguments($Plan, [string]$RunId) {
 # line 'Run ID: <run ID> was successful after <duration>' (the trial's 3s, 5s and 6s; cc1's failure ended 'failed after
 # 41m54s'), so each log read is repeated, bounded, until that line is there, and only a complete log is parsed. A logs
 # command that fails refuses at once, and a run that did not succeed refuses before its log is read. The suites replace
-# the sleep.
-$script:VLiteS8TaskLogReads = 6
-$script:VLiteS8TaskLogDelaySeconds = 10
+# the sleep. Batch 73 (the coordinator's ruling after go-1b, 2026-12-08) widened the bound from 6 reads 10 seconds apart
+# to 12 reads 15 seconds apart: go-1b's two logs were complete on the first read, 23 to 25 seconds after their runs
+# ended, but the 72c trial needed about 2m20s after its run's end, at or past the old window. Reading still stops at the
+# first complete log, and a log that never completes refuses after about 4.5 minutes instead of a rebuilt image.
+$script:VLiteS8TaskLogReads = 12
+$script:VLiteS8TaskLogDelaySeconds = 15
 $script:VLiteS8TaskLogSleep = { param($Seconds) Start-Sleep -Seconds $Seconds }
-$script:VLiteS8TaskLogIncomplete = 'az acr task logs did not return the run''s complete log in 6 reads, 10 seconds apart; the run refuses'
-$script:VLiteS8TaskLogWhen = 'until the log holds the run''s whole line "Run ID: <run ID> was successful after <duration>": again 10 seconds later, at most 6 reads; a log that never completes refuses'
+$script:VLiteS8TaskLogIncomplete = 'az acr task logs did not return the run''s complete log in 12 reads, 15 seconds apart; the run refuses'
+$script:VLiteS8TaskLogWhen = 'until the log holds the run''s whole line "Run ID: <run ID> was successful after <duration>": again 15 seconds later, at most 12 reads; a log that never completes refuses'
 
 function Test-VLiteS8TaskLogComplete([string]$Log, [string]$RunId) {
     # The whole line, ordinal and anchored, naming this run; the duration as ACR prints it (6s, 41m54s, 1h2m3s).
