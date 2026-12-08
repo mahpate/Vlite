@@ -1,9 +1,14 @@
 #Requires -Version 5.1
 <#
 DD-009 S8 disposable-writer campaign harness (coordinator decisions 20 and 21).
-CLI: -Mode ValidateInputs|Plan|Run|Image|Rehearsal|Postflight|Cleanup|Tool -Manifest <external s8-inputs.json>,
+CLI: -Mode ValidateInputs|Plan|Run|Image|Rehearsal|Postflight|Cleanup|Tool|Capture -Manifest <external s8-inputs.json>,
 plus -Ledger <external ledger.jsonl> -Baseline <external baseline.json> for Postflight, Rehearsal and Cleanup, and
 -Ledger, -Baseline, -Receipt and -ImageHelp, phase 1's four new files, for Image.
+Capture (batch 74; the coordinator's rulings Q2 and Q3) takes an s8-capture-inputs version 1 manifest in the run's
+private folder: once the go SHA's CI run has finished, and under the go for Run at the candidate, it captures that run's
+GitHub bytes there, create-only, for s8-inputs version 9's ciEvidence (Invoke-VLiteS8CaptureMode, over S3's
+s8-github-replay.ps1). Its one network path is the command line's GitHub sender, whose token goes only to
+api.github.com; it makes no Azure call.
 Cleanup (rehearsal ruling 5) settles a stopped run from its files, phase 1's (given phase 1's s8-image-inputs manifest,
 with -Receipt when phase 1 wrote one) or phase 2's, through s8-cleanup.ps1's core only (Invoke-VLiteS8CleanupCommand,
 s8-rehearsal.ps1): -ProcessesStopped and -HandlesClosed are the operator's observations, -AttestAbsent <op>,... the
@@ -11,12 +16,17 @@ operator's word that an open create never took effect, and the manifest's direct
 where it exports s8-evidence first whenever cleanup requires it. Postflight given phase 1's manifest is phase 1's.
 ValidateInputs and Plan make no Azure call. Plan prints the plan and its exact command list
 (slice E3, s8-plan-commands.ps1), then the scenario table (slice E4, s8-scenarios.ps1), then (R2c)
-the rehearsal's own requests after phase 2's planned stop; given
+the rehearsal's own requests after phase 2's planned stop, then (batch 73) the campaign's own and (batch 74) the rest
+of what Run's composition sends, both under the campaign's scope; given
 phase 1's s8-image-inputs manifest, it prints phase 1's plan and list.
 Postflight only reads (one inventory and exact
 GETs through s8-arm-transport.ps1). Tool makes no Azure call either: it builds vlite-server
 from candidateSha (s8-build.ps1) into the manifest directory and prints the tools block.
-Run refuses until the campaign's go. Image (phase 1, Invoke-VLiteS8ImageMode) and Rehearsal (phase 2 to its planned
+Run (batch 74) is Run's own sequence, S3's Invoke-VLiteS8RunMode (s8-run-mode.ps1): its wiring check, then before any
+Azure call the go for Run at the candidate (its landed prerequisites), the inputs, the producer policy, W1b's listing,
+the capture and the CI check, then phase 2, the campaign's composition (s8-run-composition.ps1), the export and cleanup.
+It prints its outcome, and exits 0 when it completed with no FAIL row, 2 with one or more, and 1 otherwise (the
+coordinator's ruling Q9). Image (phase 1, Invoke-VLiteS8ImageMode) and Rehearsal (phase 2 to its planned
 stop, then the probes, the export and cleanup: s8-rehearsal.ps1) run only with -AttestExclusiveResourceGroup, which
 every ledger record then carries, and under the go commit for their mode at the candidate commit (s8-go.ps1; the
 rehearsal plan's rulings 1, 2 and 6). Both refuse, before any Azure call, until every part of the rehearsal is wired
@@ -150,7 +160,7 @@ and the exported evidenceManifestSha256, never WriterFenceProof/ActuatorStopped.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('ValidateInputs', 'Plan', 'Run', 'Image', 'Rehearsal', 'Postflight', 'Cleanup', 'Tool')][string]$Mode = 'ValidateInputs',
+    [ValidateSet('ValidateInputs', 'Plan', 'Run', 'Image', 'Rehearsal', 'Postflight', 'Cleanup', 'Tool', 'Capture')][string]$Mode = 'ValidateInputs',
     [Alias('Manifest')][string]$InputManifest,
     [Alias('Ledger')][string]$LedgerFile,
     [Alias('Baseline')][string]$BaselineFile,
@@ -468,12 +478,15 @@ function Assert-VLiteS8InputMembers($Object, [string[]]$Members, [string]$Label)
     }
 }
 
-function Assert-VLiteS8CiEvidence($Value, [string]$InputRoot) {
+function Assert-VLiteS8CiEvidence($Value, [string]$InputRoot, [switch]$Unpinned) {
     # Batch 74 (s8-inputs version 9; the coordinator's ruling Q1): the go SHA's CI run, which Run replays from its capture
     # (dd009-s8-run-composition.md sections 2.3 and 3). The repository and the run's numbers are what
     # Get-VLiteS8GitHubRoot admits (s8-github-capture.ps1); the capture is a record in the run folder, checked by its exact
-    # bytes' SHA-256 alone, since its content is the replay's to judge.
-    Assert-VLiteS8InputMembers $Value @('repository', 'runId', 'attempt', 'capture') 'ciEvidence'
+    # bytes' SHA-256 alone, since its content is the replay's to judge. Unpinned: the run to capture, before its capture
+    # exists (s8-capture-inputs version 1, -Mode Capture), so exactly {repository, runId, attempt}.
+    $members = @('repository', 'runId', 'attempt', 'capture')
+    if ($Unpinned) { $members = @('repository', 'runId', 'attempt') }
+    Assert-VLiteS8InputMembers $Value $members 'ciEvidence'
     $repository = $Value['repository']
     if ($repository -isnot [string] -or -not ($repository -cmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') -or
         $repository -cmatch '(?:\A|/)\.{1,2}(?:/|\z)') {
@@ -483,6 +496,7 @@ function Assert-VLiteS8CiEvidence($Value, [string]$InputRoot) {
     foreach ($member in 'runId', 'attempt') {
         if (-not (Test-VLiteS8Int $Value[$member] 1 9007199254740991)) { throw "ciEvidence.$member must be a JSON integer from 1 to 2^53-1" }
     }
+    if ($Unpinned) { return }
     Assert-VLiteS8InputMembers $Value['capture'] @('path', 'sha256') 'ciEvidence.capture'
     $null = Read-VLiteS8RecordBytes $InputRoot $Value['capture'] 'ciEvidence.capture'
 }
@@ -3343,8 +3357,6 @@ function Test-VLiteS8Postflight($Plan, $Baseline, [Collections.Generic.List[obje
         roleAssignments = @($after.assignments).Count }
 }
 
-$script:VLiteS8LiveRefusal = 'live campaign not authorized: it waits for the coordinator go (after S2c/S2d, S3 (d), S5 slice E with CR-S4-1, S6 wiring and S7)'
-
 function New-VLiteS8ReadOnlyTransport([scriptblock]$Transport, [hashtable]$Counter) {
     return {
         param([Collections.IDictionary]$Request)
@@ -3474,12 +3486,78 @@ function Invoke-VLiteS8ImagePlanMode($Inputs, [Collections.IDictionary]$LocalSta
     return $result
 }
 
+# Batch 74 (the coordinator's rulings Q2 and Q3; dd009-s8-run-composition.md section 2.3): -Mode Capture, before Run.
+$script:VLiteS8CaptureInputFields = @('schema', 'version', 'runId', 'candidateSha', 'ciEvidence')
+# Q3: only a go-approved commit's CI run is captured: the go for Run at the candidate.
+$script:VLiteS8CaptureGo = { param([string]$Head, $Now) Test-VLiteS8Go -Repository $script:VLiteS8Repo -Head $Head -Mode 'Run' -Now $Now }
+# W1b at the candidate, from git and never the working tree, as Run's W1b listing reads it (Assert-VLiteS8CapacityListed,
+# s8-capacity.ps1): the producers take their jobs and cases from it, and the capture's core its repository.
+$script:VLiteS8CapturePolicy = {
+    param([string]$CandidateSha)
+    $constants = Get-VLiteS8CapacityConstants
+    $absent = 's8_capture_refused: W1b is not a document at candidateSha'
+    # A commit, as the listing requires: a tree's name would resolve the path too.
+    if ($null -eq (Read-VLiteS8CapacityGit $script:VLiteS8Repo @('cat-file', '-e', "$CandidateSha^{commit}"))) { throw $absent }
+    $bytes = Read-VLiteS8CapacityGit $script:VLiteS8Repo @('cat-file', 'blob', "${CandidateSha}:$($constants.ACCEPTOR_POLICY_PATH)")
+    if ($null -eq $bytes) { throw $absent }
+    if ($bytes.Length -gt $constants.ACCEPTOR_POLICY_MAX_BYTES) { throw "s8_capture_refused: W1b exceeds $($constants.ACCEPTOR_POLICY_MAX_BYTES) bytes" }
+    return ,$bytes
+}
+$script:VLiteS8CaptureFolderRefusal = 's8_capture_refused: the manifest''s directory is not the run''s private folder (owner-only, outside every checkout and named by the run ID, ruling 11)'
+
+function Test-VLiteS8CaptureInputs($Inputs, [Collections.IDictionary]$LocalState) {
+    # s8-capture-inputs version 1 (Q2): exactly {schema, version, runId, candidateSha, ciEvidence}, each by its exact name
+    # (QDW is in s8-ordinal's pending list, so this compares ordinally itself), ciEvidence the run to capture, without a
+    # capture yet. As every mode that reads this checkout, it must be clean at candidateSha: the go is read at it, and
+    # W2 resolves the workflow file in it.
+    if ($Inputs -isnot [Collections.IDictionary]) { throw 's8-capture-inputs must be a JSON object' }
+    Assert-VLiteS8InputMembers $Inputs $script:VLiteS8CaptureInputFields 's8-capture-inputs'
+    if ($Inputs['schema'] -isnot [string] -or -not [string]::Equals($Inputs['schema'], 's8-capture-inputs', [StringComparison]::Ordinal) -or
+        -not (Test-VLiteS8Int $Inputs['version'] 1 1)) { throw 'unknown s8-capture-inputs schema/version (version 1 required)' }
+    if ($Inputs['runId'] -isnot [string] -or $Inputs['runId'] -cnotmatch '\A[0-9a-f]{12}\z') { throw 'runId must be 12 lowercase hex characters' }
+    if ($Inputs['candidateSha'] -isnot [string] -or $Inputs['candidateSha'] -cnotmatch '\A[0-9a-f]{40}\z') {
+        throw 'candidateSha must be a full lowercase Git SHA'
+    }
+    Assert-VLiteS8CiEvidence $Inputs['ciEvidence'] -Unpinned
+    if ($null -eq $LocalState) { $LocalState = Get-VLiteS8LocalState }
+    if ($LocalState.dirty -isnot [bool] -or $LocalState.dirty) { throw 'dirty/unverified campaign checkout' }
+    if (-not [string]::Equals([string]$LocalState.head, [string]$Inputs['candidateSha'], [StringComparison]::Ordinal)) {
+        throw 'candidateSha does not match local HEAD'
+    }
+}
+
+function Invoke-VLiteS8CaptureMode {
+    # -Mode Capture (batch 74; the coordinator's rulings Q2 and Q3): once the go SHA's CI run has finished, its GitHub bytes,
+    # captured into the run's private folder for s8-inputs version 9's ciEvidence. Before any GitHub request: the manifest
+    # and the clean checkout at its candidate, the run folder (ruling 11), the go for Run at the candidate (Q3) and W1b
+    # there. Then S3's core (Invoke-VLiteS8GitHubCaptureRun, s8-github-replay.ps1) runs W3 and W2 over a recorder of the
+    # sender with dry publishers, and writes create-only: a producer's refusal writes nothing. The command line's sender is
+    # the live GitHub sender, whose token goes only to api.github.com (s8-github-capture.ps1). Capture makes no Azure call.
+    param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Send,
+        [scriptblock]$Go = $script:VLiteS8CaptureGo, [scriptblock]$Clock = { [DateTime]::UtcNow },
+        [scriptblock]$Policy = $script:VLiteS8CapturePolicy, [scriptblock]$Resolver)
+    $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @() }
+    try {
+        Test-VLiteS8CaptureInputs $Inputs $LocalState
+        $folder = Assert-VLiteS8RunFolder $InputRoot ([string]$Inputs['runId']) $script:VLiteS8CaptureFolderRefusal
+        $candidate = [string]$Inputs['candidateSha']
+        $result.go = & $Go $candidate (& $Clock)
+        $core = @{ Inputs = $Inputs; InputRoot = $folder; Policy = [byte[]](& $Policy $candidate); Send = $Send; Clock = $Clock }
+        if ($null -ne $Resolver) { $core.Resolver = $Resolver }
+        $result.capture = Invoke-VLiteS8GitHubCaptureRun @core
+        $result.status = 'S8_CAPTURED'
+    } catch { $result.reasons = @($_.Exception.Message) }
+    return $result
+}
+
 function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
     [Collections.IDictionary]$LocalState, [scriptblock]$Transport = { throw 'offline Azure transport forbidden' },
     [string]$LedgerPath, [string]$BaselinePath, [scriptblock]$BuildRunner = $script:VLiteS8BuildRunner, [string]$BuildRoot,
     [scriptblock]$ConfigProbe = $script:VLiteS8CargoConfigProbe, [switch]$AttestExclusiveResourceGroup, [string]$ReceiptPath,
     [string]$HelpPath, [Collections.IDictionary]$ImageOptions = @{}, [Collections.IDictionary]$RehearsalSeams = @{},
-    [string[]]$AttestAbsent, [switch]$ProcessesStopped, [switch]$HandlesClosed, [scriptblock]$CleanupExporter = $script:VLiteS8CleanupExporter) {
+    [string[]]$AttestAbsent, [switch]$ProcessesStopped, [switch]$HandlesClosed, [scriptblock]$CleanupExporter = $script:VLiteS8CleanupExporter,
+    [scriptblock]$GitHubSend = { throw 'offline GitHub sender forbidden' }, [Collections.IDictionary]$CaptureOptions = @{},
+    [Collections.IDictionary]$RunSeams = @{}) {
     if ($Mode -ceq 'Postflight') {
         # Phase 1's postflight after a phase-1-only stop (s8-cleanup.ps1), by the manifest's schema; phase 2's otherwise.
         if ($Inputs -is [Collections.IDictionary] -and $Inputs.schema -ceq 's8-image-inputs') {
@@ -3495,6 +3573,10 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
             -HandlesClosed:$HandlesClosed -Exporter $CleanupExporter)
     }
     if ($Mode -ceq 'Tool') { return (Invoke-VLiteS8ToolMode $Inputs $InputRoot $BuildRunner $BuildRoot $ConfigProbe) }
+    if ($Mode -ceq 'Capture') {
+        # Batch 74 (Q2): no Azure call; its one network path is the GitHub sender, which only the command line builds live.
+        return (Invoke-VLiteS8CaptureMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Send $GitHubSend @CaptureOptions)
+    }
     if ($Mode -ceq 'Image') {
         return (Invoke-VLiteS8ImageMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Transport $Transport -LedgerPath $LedgerPath `
             -BaselinePath $BaselinePath -ReceiptPath $ReceiptPath -HelpPath $HelpPath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup `
@@ -3510,31 +3592,21 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
                 exclusiveResourceGroup = [bool]$AttestExclusiveResourceGroup }
         }
     }
+    if ($Mode -ceq 'Run') {
+        # Batch 74 (S3's s8-run-mode.ps1; dd009-s8-run-composition.md sections 4.2, 4.3 and 9.1): Run's own sequence. Its
+        # wiring check comes first, and it refuses before any Azure call until the go for Run at the candidate, the
+        # inputs, the producer policy, W1b's listing, the capture and the CI check admit it. It never throws: it returns
+        # its outcome, which the command line prints and maps to its exit code (the coordinator's ruling Q9).
+        return (Invoke-VLiteS8RunMode -Inputs $Inputs -InputRoot $InputRoot -LocalState $LocalState -Transport $Transport `
+            -LedgerPath $LedgerPath -BaselinePath $BaselinePath -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup -Seams $RunSeams)
+    }
     if ($Mode -ceq 'Plan' -and $Inputs -is [Collections.IDictionary] -and $Inputs.schema -ceq 's8-image-inputs') {
         return (Invoke-VLiteS8ImagePlanMode $Inputs $LocalState)
     }
     $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState
     $reasons = @($validation.Reasons)
-    if ($Mode -ceq 'Run') { $reasons += $script:VLiteS8LiveRefusal }
-    if ($Mode -ceq 'Run' -and -not $AttestExclusiveResourceGroup) { $reasons += 'exclusive resource group write-use attestation required' }
-    # h-wiring D4: the live run has no rehearsal parameter, so it refuses at its start check without the approval.
-    if ($Mode -ceq 'Run' -and ($Inputs -isnot [Collections.IDictionary] -or @($Inputs.Keys) -cnotcontains 'producerPolicyApproval')) {
-        $reasons += $script:VLiteS8NoPolicyStart
-    }
-    # Batch 74 (s8-inputs version 9; the coordinator's ruling Q1): Run replays the go SHA's CI run from its capture, so it
-    # names a manifest without ciEvidence (by its exact name), as it names a missing approval.
-    if ($Mode -ceq 'Run' -and -not (Test-VLiteS8InputKey $Inputs 'ciEvidence')) { $reasons += $script:VLiteS8NoCiEvidence }
-    # W1b (coordinator ruling, 2026-12-05): Run starts only with a capacity record that the acceptor policy at the
-    # candidate lists (s8-capacity.ps1, git only). Image and Rehearsal are exempt; invalid inputs have their own reasons.
-    if ($Mode -ceq 'Run' -and @($validation.Reasons).Count -eq 0) {
-        try {
-            Assert-VLiteS8CapacityListed -CandidateSha $Inputs.candidateSha -CapacitySha256 $Inputs.configurations.capacity.sha256 `
-                -Repository $script:VLiteS8Repo
-        } catch { $reasons += $_.Exception.Message }
-    }
-    if ($Mode -cnotin @('ValidateInputs', 'Plan', 'Run')) { $reasons += 'unknown mode' }
+    if ($Mode -cnotin @('ValidateInputs', 'Plan')) { $reasons += 'unknown mode' }
     $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = $reasons }
-    if ($Mode -ceq 'Run') { $result.exclusiveResourceGroup = [bool]$AttestExclusiveResourceGroup }
     if ($reasons.Count -eq 0) {
         if ($Mode -ceq 'Plan') {
             try {
@@ -3547,12 +3619,18 @@ function Invoke-VLiteS8Qualification([string]$Mode, $Inputs, [string]$InputRoot,
                 # Batch 73: what -Mode Run's campaign sends after phase 2 through its own seams, under the campaign's scope.
                 $campaign = Get-VLiteS8CampaignCommands $plan
                 Assert-VLiteS8CommandScope $plan $campaign -Campaign
+                # Batch 74: what -Mode Run's composition sends after phase 2 that no list above holds (S3's
+                # Get-VLiteS8RunCompositionCommands: its producers' and its own publishes and readbacks, the D9 step's live
+                # collections and marker reads, and the suffix's live collections), under the campaign's scope.
+                $composition = Get-VLiteS8RunCompositionCommands $plan
+                Assert-VLiteS8CommandScope $plan $composition -Campaign
                 $scenarios = Get-VLiteS8ScenarioTable $plan
                 $result.plan = $plan
                 $result.commands = $commands
                 $result.scenarios = $scenarios
                 $result.rehearsal = $rehearsal
                 $result.campaign = $campaign
+                $result.composition = $composition
                 $result.status = 'S8_PLAN'
             } catch { $result.reasons = @($_.Exception.Message) }
         } else { $result.status = 'S8_INPUTS_VALID' }
@@ -3572,6 +3650,7 @@ function Format-VLiteS8Result($Result) {
         if ($Result.Contains('scenarios')) { 'scenarios=' + (ConvertTo-VLiteS8Canonical @($Result.scenarios)) }
         if ($Result.Contains('rehearsal')) { 'rehearsal=' + (ConvertTo-VLiteS8Canonical @($Result.rehearsal)) }
         if ($Result.Contains('campaign')) { 'campaign=' + (ConvertTo-VLiteS8Canonical @($Result.campaign)) }
+        if ($Result.Contains('composition')) { 'composition=' + (ConvertTo-VLiteS8Canonical @($Result.composition)) }
     }
     if ($Result.status -ceq 'S8_POSTFLIGHT_CLEAN') { 'postflight=' + (ConvertTo-VLiteS8Canonical $Result.postflight) }
     # -Mode Cleanup: what it did, or as far as it got before its refusal (the plan's phase, run and hash).
@@ -3582,9 +3661,39 @@ function Format-VLiteS8Result($Result) {
         'go=' + (ConvertTo-VLiteS8Canonical $Result.go)
         'image=' + (ConvertTo-VLiteS8Canonical $Result.image)
     }
+    # Batch 74: the go that admitted the capture, and the record for s8-inputs version 9's ciEvidence.capture.
+    if ($Result.status -ceq 'S8_CAPTURED') {
+        'go=' + (ConvertTo-VLiteS8Canonical $Result.go)
+        'capture=' + (ConvertTo-VLiteS8Canonical $Result.capture)
+    }
     if ($Result.status -ceq 'S8_REHEARSAL_STOPPED') {
         foreach ($name in 'stop', 'probes', 'cleanup', 'phase2Result', 'rehearsal') { "$name=$([string]$Result[$name])" }
     }
+    # Batch 74: Run's outcome (S3's Invoke-VLiteS8RunMode): how it stopped, how far the campaign and cleanup got, the rows
+    # each status reached, in the campaign's status order, and the SHA-256s of the three files it persisted.
+    if ([string]::Equals([string]$Result.status, 'S8_RUN_DONE', [StringComparison]::Ordinal) -or
+        [string]::Equals([string]$Result.status, 'S8_RUN_STOPPED', [StringComparison]::Ordinal)) {
+        foreach ($name in 'stop', 'campaign', 'cleanup') { "$name=$([string]$Result[$name])" }
+        $rows = 'null'
+        if ($Result['rows'] -is [Collections.IDictionary]) {
+            $rows = ConvertTo-VLiteS8Canonical @(foreach ($key in @($Result['rows'].Keys)) { [ordered]@{ count = $Result['rows'][$key]; status = [string]$key } })
+        }
+        "rows=$rows"
+        foreach ($name in 'phase2Result', 'campaignRecord', 'run') { "$name=$([string]$Result[$name])" }
+    }
+}
+
+function Get-VLiteS8ExitCode([string]$Mode, $Result) {
+    # The command line's exit code. Run's is S3's mapping of its outcome (Get-VLiteS8RunModeExitCode; the coordinator's
+    # ruling Q9): 0 when it completed with no FAIL row, 2 when it completed with one or more, and 1 otherwise. Every other
+    # mode exits 1 when it refused, as does a rehearsal unless it stopped as planned with its probes and cleanup done
+    # and both its files persisted; 0 otherwise.
+    if ([string]::Equals($Mode, 'Run', [StringComparison]::Ordinal)) { return [int](Get-VLiteS8RunModeExitCode $Result) }
+    if ([string]::Equals([string]$Result.status, 'S8_REFUSED', [StringComparison]::Ordinal)) { return 1 }
+    if ([string]::Equals([string]$Result.status, 'S8_REHEARSAL_STOPPED', [StringComparison]::Ordinal) -and -not (Test-VLiteS8RehearsalSucceeded $Result)) {
+        return 1
+    }
+    return 0
 }
 
 # h-wiring: phase 2 calls the log channel (which loads the C4 collector), the evidence store and, after the seed step,
@@ -3600,6 +3709,13 @@ function Format-VLiteS8Result($Result) {
 # -Campaign).
 . (Join-Path $PSScriptRoot 's8-campaign.ps1')
 . (Join-Path $PSScriptRoot 's8-campaign-seams.ps1')
+# Batch 74: -Mode Run's composition (S3's s8-run-composition.ps1, which loads the D9 step and through it the D9
+# candidate, W3's and W2's producers and the GitHub capture), the GitHub replay that Run's producers read and -Mode
+# Capture's core (S3's s8-github-replay.ps1), and Run's sequence (S3's s8-run-mode.ps1). Each loads only if another load
+# has not already: the composition loads the replay itself.
+if (-not (Test-Path Function:\Invoke-VLiteS8RunComposition)) { . (Join-Path $PSScriptRoot 's8-run-composition.ps1') }
+if (-not (Test-Path Function:\Invoke-VLiteS8GitHubCaptureRun)) { . (Join-Path $PSScriptRoot 's8-github-replay.ps1') }
+if (-not (Test-Path Function:\Invoke-VLiteS8RunMode)) { . (Join-Path $PSScriptRoot 's8-run-mode.ps1') }
 # B-POLICY (batch 73): the producer policy (s8-producer-policy.ps1): its one path, W1a's in the product's tree, and the
 # run-time check that an approved document is the running producer's policy (Assert-VLiteS8ProducerPolicy).
 . (Join-Path $PSScriptRoot 's8-producer-policy.ps1')
@@ -3616,8 +3732,8 @@ if ($MyInvocation.InvocationName -ne '.') {
         # Each live transport is built offline; its first request takes the Azure CLI token. Inputs a mode can't plan
         # leave it unbuilt: the mode's own checks refuse them first, in its order, and a request would get this reason.
         # Pre-go lane 1, F1: Image's, Rehearsal's and Run's senders check their go before their first request; Postflight's
-        # and Cleanup's only read and delete. Run's transport is built like Rehearsal's, for the Run go; Run still refuses
-        # at its start check until the campaign's call is composed (VLiteS8LiveRefusal), before any request.
+        # and Cleanup's only read and delete. Run's transport is built like Rehearsal's, for the Run go, with the run's
+        # own w0 and gw as its fault apps (batch 73); Run's own sequence (batch 74) checks its go before any request.
         $transport = { throw 'offline Azure transport forbidden' }
         try {
             # Phase 1's own transport for phase 1's files (its plan owns exactly the run ACR), as Image built it.
@@ -3632,17 +3748,16 @@ if ($MyInvocation.InvocationName -ne '.') {
             $unbuilt = "live transport not built: $($_.Exception.Message)"
             $transport = { throw $unbuilt }.GetNewClosure()
         }
+        # Batch 74: Capture's one network path, built only here (the live switch above); every other mode has none.
+        $gitHubSend = { throw 'offline GitHub sender forbidden' }
+        if ($Mode -ceq 'Capture') { $gitHubSend = New-VLiteS8GitHubSender }
         $result = Invoke-VLiteS8Qualification $Mode $inputs ([IO.Path]::GetDirectoryName($path)) $null $transport `
             -LedgerPath $LedgerFile -BaselinePath $BaselineFile -AttestExclusiveResourceGroup:$AttestExclusiveResourceGroup `
             -ReceiptPath $ReceiptFile -HelpPath $ImageHelpFile -AttestAbsent $AttestAbsent -ProcessesStopped:$ProcessesStopped `
-            -HandlesClosed:$HandlesClosed
+            -HandlesClosed:$HandlesClosed -GitHubSend $gitHubSend
     } catch {
-        $reasons = @($_.Exception.Message)
-        if ($Mode -ceq 'Run') { $reasons += $script:VLiteS8LiveRefusal }
-        $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = $reasons }
+        $result = @{ status = 'S8_REFUSED'; qualification = 'INCOMPLETE'; azureCalls = 0; reasons = @($_.Exception.Message) }
     }
     Format-VLiteS8Result $result
-    if ($result.status -ceq 'S8_REFUSED') { exit 1 }
-    # A rehearsal succeeds only at its planned stop, with its probes and cleanup done and its result and record persisted.
-    if ($result.status -ceq 'S8_REHEARSAL_STOPPED' -and -not (Test-VLiteS8RehearsalSucceeded $result)) { exit 1 }
+    exit (Get-VLiteS8ExitCode $Mode $result)
 }
