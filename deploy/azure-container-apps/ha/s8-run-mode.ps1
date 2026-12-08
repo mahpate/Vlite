@@ -23,9 +23,11 @@ Before any Azure call. A refusal returns S8_REFUSED with azureCalls 0 and writes
   approval's commit (Read-VLiteS8ProducerPolicy).
 - R4 (Q10): W1b's listing at the candidate (Assert-VLiteS8CapacityListed: approved, listing the run's capacity record
   once), then W1b's bytes from that same blob.
-- R5 (Q4): the go for Run at the candidate (Test-VLiteS8Go), and the landed prerequisites it attests: a list of text,
-  each name admitted by the campaign's own check (New-VLiteS8CampaignRows), the one the composition repeats at C0. The
-  list reaches the composition as one string[]: none is @(), one is a one-element array.
+- R5 (Q4): the go for Run at the candidate (Test-VLiteS8Go), through Run's own Go seam: QDW's live gate
+  (Assert-VLiteS8LiveGo) discards its map. The landed prerequisites it attests must be the string[] it returns, each name
+  admitted by the campaign's own check (New-VLiteS8CampaignRows), the one the composition repeats at C0. That list goes
+  to the composition and run.json as the map holds it, never through a function's return: none stays @(), and one name a
+  one-element array.
 - R6 (section 2.5): the capture ciEvidence pins (Read-VLiteS8GitHubCapture), and the producers over a dry replay of it
   (Test-VLiteS8RunCiEvidence). Run passes no resolver: W2's default resolver reads the executing checkout, which every
   live sender's go check holds at the candidate.
@@ -247,17 +249,15 @@ function Get-VLiteS8RunExportPathLength([string]$Folder) {
     return $longest
 }
 
-function Get-VLiteS8RunModeLanded($Go) {
-    # Q4: the landed prerequisites go v2 attests in a record naming Run, as Test-VLiteS8Go returns them: a list of names,
-    # possibly empty (the record keeps them sorted and unique, s8-go.ps1). A go result without that list, or with anything
-    # but text in it, refuses; then the campaign's own check (New-VLiteS8CampaignRows), the one the composition repeats at
-    # C0, admits each name, its refusal kept. Returned as one string[], never unrolled: none is @(), one is one element.
+function Assert-VLiteS8RunModeLanded($Go) {
+    # Q4: the landed prerequisites go v2 attests in a record naming Run, as Test-VLiteS8Go returns them: a string[] in its
+    # map, possibly empty (the record keeps them sorted and unique, s8-go.ps1). Anything else refuses; then the campaign's
+    # own check (New-VLiteS8CampaignRows), the one the composition repeats at C0, admits each name, its refusal kept. It
+    # returns nothing: Run passes the map's own list on (the coordinator's R5 constraint), since through a function's
+    # return none would become $null, which the campaign refuses, and one name a bare string.
     $refusal = 's8_run_refused: go: landed'
-    if (-not (Test-VLiteS8RunModeMember $Go 'landed') -or $Go['landed'] -isnot [array]) { throw $refusal }
-    foreach ($item in $Go['landed']) { if ($item -isnot [string]) { throw $refusal } }
-    $landed = [string[]]@($Go['landed'])
-    try { $null = New-VLiteS8CampaignRows $landed } catch { throw "${refusal}: $([string]$_.Exception.Message)" }
-    return ,$landed
+    if (-not (Test-VLiteS8RunModeMember $Go 'landed') -or $Go['landed'] -isnot [string[]]) { throw $refusal }
+    try { $null = New-VLiteS8CampaignRows $Go['landed'] } catch { throw "${refusal}: $([string]$_.Exception.Message)" }
 }
 
 function Get-VLiteS8RunModeRows($CampaignRecord) {
@@ -345,9 +345,11 @@ function Invoke-VLiteS8RunMode {
         $capacity = $null
         try { $capacity = [string]$Inputs['configurations']['capacity']['sha256'] } catch { $capacity = $null }
         $acceptorPolicy = Get-VLiteS8RunModeBytes (& $seam['Listing'] $candidate $capacity) 'acceptor policy'
-        # R5 (Q4): the go for Run, and what it attests has landed.
+        # R5 (Q4): the go for Run at the candidate, through Run's own Go seam, since QDW's live gate (Assert-VLiteS8LiveGo)
+        # discards Test-VLiteS8Go's map; then what it attests has landed, passed on as the map holds it.
         $go = & $seam['Go'] $candidate (& $seam['Clock'])
-        $landed = Get-VLiteS8RunModeLanded $go
+        Assert-VLiteS8RunModeLanded $go
+        $landed = $go['landed']
         # R6 (section 2.5): the capture, then the producers over a dry replay of it.
         $capture = & $seam['Capture'] $folder $Inputs['ciEvidence'] $candidate
         if ($capture -isnot [Collections.IDictionary]) { throw 's8_run_refused: ci evidence: capture' }

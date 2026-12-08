@@ -1,9 +1,10 @@
 #Requires -Version 5.1
 # DD-009 S8 -Mode Run (batch 74; dd009-s8-run-composition.md sections 4.2 and 4.3): R0 to R14 and every outcome, over
-# recording seams in an admitted run folder, offline. The inputs have s8-inputs version 9's shape, with ciEvidence (S7a
-# lands its admission in Test-VLiteS8Inputs at assembly; here the Validate seam stands in for it). -Mutation <name> runs
-# the suite against one mutant; -Mutants runs every mutant in its own process; -ModulePath runs it against another file
-# (the red-first stub).
+# recording seams in an admitted run folder, offline. The inputs have s8-inputs version 9's shape, with ciEvidence; the
+# Validate seam stands in for Test-VLiteS8Inputs, whose v9 admission S7a's line (merged here) brings. R5's landed chain
+# also runs through the real Test-VLiteS8Go (go v2), over record-only go commits in a scratch repository.
+# -Mutation <name> runs the suite against one mutant; -Mutants runs every mutant in its own process; -ModulePath runs it
+# against another file (the red-first stub).
 param([string]$Mutation = '', [switch]$Mutants, [string]$ModulePath = '')
 $ErrorActionPreference = 'Stop'
 # Under -Mutation, the deciding failure on one line, from the error's first stack frame: the suite's Assert, or a
@@ -58,6 +59,7 @@ $mutantTable = [ordered]@{
     validationReasons = @('if (-not $validation[''Valid'']) { throw (@($validation[''Reasons'']) -join ''; '') }', '$null = 0')
     approval = @('if (-not (Test-VLiteS8RunModeMember $Inputs ''producerPolicyApproval'')) { throw $script:VLiteS8NoPolicyStart }', '$null = 0')
     ciEvidence = @('if (-not (Test-VLiteS8RunModeMember $Inputs ''ciEvidence'')) { throw $script:VLiteS8RunCiEvidenceRefusal }', '$null = 0')
+    ciEvidenceText = @('$script:VLiteS8RunCiEvidenceRefusal = ''s8_run_refused: ciEvidence is required for Run''', '$script:VLiteS8RunCiEvidenceRefusal = ''s8_run_refused: ciEvidence''')
     memberCase = @('if ($key -is [string] -and [string]::Equals($key, $Name, [StringComparison]::Ordinal)) { return $true }', 'if ($key -is [string] -and [string]::Equals($key, $Name, [StringComparison]::OrdinalIgnoreCase)) { return $true }')
     memberCulture = @('if ($key -is [string] -and [string]::Equals($key, $Name, [StringComparison]::Ordinal)) { return $true }', 'if ($key -is [string] -and $key -ceq $Name) { return $true }')
     producerBytes = @('$producerPolicy = Get-VLiteS8RunModeBytes (& $seam[''ProducerPolicy''] $Inputs[''producerPolicyApproval'']) ''producer policy''', '$producerPolicy = & $seam[''ProducerPolicy''] $Inputs[''producerPolicyApproval'']')
@@ -68,12 +70,16 @@ $mutantTable = [ordered]@{
     acceptorCommit = @('if ($CandidateSha -cmatch ''\A[0-9a-f]{40}\z'') {', 'if ($true) {')
     # R5.
     goMode = @('-Head $Head -Mode ''Run'' -Now $Now', '-Head $Head -Mode ''Rehearsal'' -Now $Now')
-    landedRead = @('$landed = Get-VLiteS8RunModeLanded $go', '$landed = [string[]]@(''S5 slice E'')')
-    landedArray = @('if (-not (Test-VLiteS8RunModeMember $Go ''landed'') -or $Go[''landed''] -isnot [array]) { throw $refusal }', 'if (-not (Test-VLiteS8RunModeMember $Go ''landed'')) { throw $refusal }')
-    landedText = @('foreach ($item in $Go[''landed'']) { if ($item -isnot [string]) { throw $refusal } }', '$null = 0')
-    landedCampaign = @('try { $null = New-VLiteS8CampaignRows $landed } catch {', 'try { if ($false) { $null = New-VLiteS8CampaignRows $landed } } catch {')
-    landedUnroll = @('return ,$landed', 'return $landed')
-    landedCopy = @('$landed = [string[]]@($Go[''landed''])', '$landed = $Go[''landed'']')
+    goHead = @('$go = & $seam[''Go''] $candidate (& $seam[''Clock''])', '$go = & $seam[''Go''] ([string]$Inputs[''runId'']) (& $seam[''Clock''])')
+    landedCheck = @('        Assert-VLiteS8RunModeLanded $go', '        if ($false) { Assert-VLiteS8RunModeLanded $go }')
+    landedMember = @('if (-not (Test-VLiteS8RunModeMember $Go ''landed'') -or $Go[''landed''] -isnot [string[]]) { throw $refusal }', 'if ($Go[''landed''] -isnot [string[]]) { throw $refusal }')
+    landedArray = @(' -or $Go[''landed''] -isnot [string[]]) { throw $refusal }', ') { throw $refusal }')
+    landedType = @(' -or $Go[''landed''] -isnot [string[]]) { throw $refusal }', ' -or $Go[''landed''] -isnot [array]) { throw $refusal }')
+    landedCampaign = @('try { $null = New-VLiteS8CampaignRows $Go[''landed''] } catch {', 'try { if ($false) { $null = New-VLiteS8CampaignRows $Go[''landed''] } } catch {')
+    landedRead = @('$landed = $go[''landed'']', '$landed = [string[]]@(''S5 slice E'')')
+    landedUnroll = @('$landed = $go[''landed'']', '$landed = & { $go[''landed''] }')
+    landedStraight = @('$landed = $go[''landed'']', '$landed = [string[]]$go[''landed''].Clone()')
+    recordLanded = @('$Record.landed = $landed', '$Record.landed = [string[]]$landed.Clone()')
     compositionLanded = @('ProducerPolicy = $producerPolicy; Landed = $landed; NotBeforeUtc = $notBefore', 'ProducerPolicy = $producerPolicy; Landed = @($landed); NotBeforeUtc = $notBefore')
     # R6.
     captureShape = @('if ($capture -isnot [Collections.IDictionary]) { throw ''s8_run_refused: ci evidence: capture'' }', '$null = 0')
@@ -356,13 +362,16 @@ try {
     }
 
     function Invoke-Case([hashtable]$Options = @{}, [scriptblock]$Prepare = $null, [switch]$NoAttest, $Transport = { param($Request) $null },
-        [switch]$NullRecord) {
+        [switch]$NullRecord, [string[]]$Default = @(), [string]$Candidate = '') {
+        # Default names seams left to Run's own (Get-VLiteS8RunModeSeams); Candidate replaces the inputs' candidateSha.
         $run = New-Run
+        if ($Candidate.Length -gt 0) { $run.Inputs['candidateSha'] = $Candidate }
         $state = New-State $run $Options
         if ($null -ne $Prepare) { & $Prepare $run $state }
         $record = [ordered]@{}
         if ($NullRecord) { $record = $null }
         $seams = New-Seams $state
+        foreach ($name in $Default) { $seams.Remove($name) }
         $failure = ''
         $outcome = $null
         try {
@@ -627,6 +636,8 @@ try {
     }
     $case = Invoke-Case
     Assert ([object]::ReferenceEquals($case.State.Args.Approval, $case.Run.Inputs['producerPolicyApproval'])) 'R3: W1a is read at the approval the inputs name'
+    # S7a's v9 admission is merged here (7f0eb0f5): Run's own refusal without ciEvidence is that admission's exact text.
+    Same $script:VLiteS8RunCiEvidenceRefusal $script:VLiteS8NoCiEvidence 'R3: no ciEvidence refuses with v9''s admission text (QDW $VLiteS8NoCiEvidence)'
 
     # --- 7. R4: W1b's listing at the candidate, then its bytes --------------------------------------------------------
     $draft = 's8_capacity_refused: listing: W1b at candidateSha is not approved'
@@ -651,16 +662,22 @@ try {
     # --- 8. R5: the go for Run, and the landed prerequisites it attests (Q4) -------------------------------------------
     $landedRefusal = 's8_run_refused: go: landed'
     $campaignLanded = "${landedRefusal}: s8_campaign_refused: landed"
-    # The names are the campaign's to admit (New-VLiteS8CampaignRows); their order and uniqueness are the go record's own
-    # (s8-go.ps1 ConvertTo-VLiteS8GoRecord), so R5 checks neither.
+    # The list must be the string[] Test-VLiteS8Go returns; its names are the campaign's to admit (New-VLiteS8CampaignRows),
+    # and their order and uniqueness are the go record's own (s8-go.ps1 ConvertTo-VLiteS8GoRecord), so R5 checks neither.
+    $nullName = [string[]]::new(2)
+    $nullName[0] = 'K2b'
     foreach ($item in @(
         @('a go refusal', 's8_go_refused: expired', { param($run, $state) $state.GoThrow = 's8_go_refused: expired' }),
         @('a go record without landed', $landedRefusal, { param($run, $state) $state.Go.Remove('landed') }),
         @('a go record with Landed', $landedRefusal, { param($run, $state) Rename-Member $state.Go 'landed' 'Landed' }),
         @('landed as text', $landedRefusal, { param($run, $state) $state.Go.landed = 'S5 slice E' }),
+        @('landed as an empty object[]', $landedRefusal, { param($run, $state) $state.Go.landed = @() }),
+        @('landed as an object[] of a known name', $landedRefusal, { param($run, $state) $state.Go.landed = @('K2b') }),
         @('landed with an unknown name', $campaignLanded, { param($run, $state) $state.Go.landed = [string[]]@('S5 slice F') }),
         @('landed with a soft hyphen', $campaignLanded, { param($run, $state) $state.Go.landed = [string[]]@('K2' + [char]0x00AD + 'b') }),
         @('landed with a zero-width space', $campaignLanded, { param($run, $state) $state.Go.landed = [string[]]@('K2b' + [char]0x200B) }),
+        @('landed with an empty name', $campaignLanded, { param($run, $state) $state.Go.landed = [string[]]@('K2b', '') }),
+        @('landed with a null name', $campaignLanded, { param($run, $state) $state.Go.landed = $nullName }),
         @('landed with a number', $landedRefusal, { param($run, $state) $state.Go.landed = @(1) }),
         @('landed with a null', $landedRefusal, { param($run, $state) $state.Go.landed = @($null) }),
         @('no go result', $landedRefusal, { param($run, $state) $state.Go = $null })
@@ -669,17 +686,94 @@ try {
         Expect-Refused $case $item[1] "R5 $($item[0])" 'validate,producer-policy,listing,go'
     }
     Same "$($case.State.Args.Go.Head) $($case.State.Args.Go.Now.Ticks)" "$candidateSha $($windowStart.AddSeconds(3600).Ticks)" 'R5: the go is asked for the candidate, at the clock''s time'
-    $case = Invoke-Case -Options @{ Go = [ordered]@{ go = $candidateSha; landed = @() } }
-    Same $case.Outcome.status 'S8_RUN_DONE' 'R5: nothing landed is admitted'
-    Assert ($case.State.Args.Composition.Landed -is [string[]] -and $case.State.Args.Composition.Landed.Length -eq 0) 'R5: nothing landed reaches the composition as an empty list'
+    # The coordinator's R5 constraint: the go map's landed goes on as the map holds it, never through a function's return,
+    # where none would become $null and one name a bare string.
     $case = Invoke-Case -Options @{ Go = [ordered]@{ go = $candidateSha; landed = [string[]]@() } }
-    Assert ($case.State.Args.Composition.Landed -is [string[]] -and $case.State.Args.Composition.Landed.Length -eq 0) 'R5: Test-VLiteS8Go''s empty string[] reaches the composition as an empty list'
+    Same $case.Outcome.status 'S8_RUN_DONE' 'R5: nothing landed, Test-VLiteS8Go''s empty string[], is admitted'
+    Assert ($case.State.Args.Composition.Landed -is [string[]] -and $case.State.Args.Composition.Landed.Length -eq 0) 'R5: nothing landed reaches the composition as an empty list'
     Assert ($case.Record.landed -is [string[]] -and $case.Record.landed.Length -eq 0) 'R5: run.json''s landed is that empty list'
     $case = Invoke-Case -Options @{ Go = [ordered]@{ go = $candidateSha; landed = [string[]]@('K2b', 'S5 slice E') } }
     Same ($case.State.Args.Composition.Landed -join '|') 'K2b|S5 slice E' 'R5: the landed names reach the composition, in order'
-    Assert (-not [object]::ReferenceEquals($case.State.Args.Composition.Landed, $case.State.Go.landed)) 'R5: the composition takes a copy, never the go''s own list'
+    Assert ([object]::ReferenceEquals($case.State.Args.Composition.Landed, $case.State.Go.landed)) 'R5: the composition takes the go''s own list, straight from its map'
+    Assert ([object]::ReferenceEquals($case.Record.landed, $case.State.Go.landed)) 'R5: run.json''s landed is the go''s own list'
     $case = Invoke-Case -Options @{ Go = [ordered]@{ go = $candidateSha; landed = [string[]]@('K2b') } }
     Assert ($case.State.Args.Composition.Landed -is [string[]] -and $case.State.Args.Composition.Landed.Length -eq 1) 'R5: one landed name reaches the composition as a one-element list'
+
+    # The landed chain through the real Test-VLiteS8Go (go v2) and Run's own Go seam, on both shells (the coordinator's R5
+    # constraint, from S2's landed-chain probe). QDW's live gate (Assert-VLiteS8LiveGo) discards Test-VLiteS8Go's map, so
+    # R5 reads the go itself, at the candidate. Each go here is a record-only child of a reviewed commit in a scratch
+    # repository, its record built by New-VLiteS8GoRecord: Run only, attesting nothing, K2b, or K2b and S5 slice E; and
+    # one naming only Image and Rehearsal.
+    $goRepo = Join-Path $scratch 'go'
+    $goHooks = Join-Path $scratch 'go-hooks'
+    $null = [IO.Directory]::CreateDirectory($goRepo)
+    $null = [IO.Directory]::CreateDirectory($goHooks)
+    function Invoke-GoGit([string[]]$Arguments) {
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $output = @(& git -C $goRepo -c core.autocrlf=false -c core.safecrlf=false -c commit.gpgsign=false -c "core.hooksPath=$goHooks" @Arguments 2>&1 |
+                ForEach-Object { [string]$_ })
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previous }
+        if ($code -ne 0) { throw "fixture: git $($Arguments -join ' '): $($output -join '; ')" }
+        return ($output -join "`n")
+    }
+    $savedGit = @{}
+    foreach ($name in @('GIT_AUTHOR_DATE', 'GIT_COMMITTER_DATE', 'GIT_INDEX_FILE', 'GIT_DIR', 'GIT_WORK_TREE')) {
+        $savedGit[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+        [Environment]::SetEnvironmentVariable($name, [NullString]::Value, 'Process')
+    }
+    $goHeads = @{}
+    try {
+        # Committed half an hour before the suite's clock, so inside the go's 72 hours.
+        [Environment]::SetEnvironmentVariable('GIT_AUTHOR_DATE', '2026-12-07T10:30:00Z', 'Process')
+        [Environment]::SetEnvironmentVariable('GIT_COMMITTER_DATE', '2026-12-07T10:30:00Z', 'Process')
+        $null = Invoke-GoGit @('init', '--quiet')
+        $null = Invoke-GoGit @('config', 'user.name', 'S8 run-mode test')
+        $null = Invoke-GoGit @('config', 'user.email', 's8-run-mode@example.invalid')
+        [IO.File]::WriteAllText((Join-Path $goRepo 'reviewed.txt'), "reviewed`n", $utf8)
+        $null = Invoke-GoGit @('add', '--all')
+        $null = Invoke-GoGit @('commit', '--quiet', '-m', 'reviewed')
+        $reviewed = Invoke-GoGit @('rev-parse', 'HEAD')
+        # Each go's tree is the reviewed one plus its record, built in a separate index.
+        [Environment]::SetEnvironmentVariable('GIT_INDEX_FILE', (Join-Path $scratch 'go-index'), 'Process')
+        $recordFile = Join-Path $scratch 'go-record.json'
+        foreach ($goSpec in @(@('nothing', [string[]]@()), @('K2b', [string[]]@('K2b')), @('both', [string[]]@('K2b', 'S5 slice E')), @('no Run', $null))) {
+            if ($null -eq $goSpec[1]) { $recordBytes = New-VLiteS8GoRecord -Reviewed $reviewed -Modes @('Image', 'Rehearsal') }
+            else { $recordBytes = New-VLiteS8GoRecord -Reviewed $reviewed -Modes @('Run') -Landed $goSpec[1] }
+            [IO.File]::WriteAllBytes($recordFile, [byte[]]$recordBytes)
+            $null = Invoke-GoGit @('read-tree', $reviewed)
+            $blob = Invoke-GoGit @('hash-object', '-w', '--', $recordFile)
+            $null = Invoke-GoGit @('update-index', '--add', '--cacheinfo', "100644,$blob,$script:VLiteS8GoPath")
+            $tree = Invoke-GoGit @('write-tree')
+            $goHeads[$goSpec[0]] = Invoke-GoGit @('commit-tree', $tree, '-p', $reviewed, '-m', "go: $($goSpec[0])")
+        }
+    } finally {
+        foreach ($name in @($savedGit.Keys)) { [Environment]::SetEnvironmentVariable($name, $savedGit[$name], 'Process') }
+    }
+    $savedRepo = $script:VLiteS8Repo
+    try {
+        $script:VLiteS8Repo = $goRepo
+        foreach ($pin in @(@('nothing', ''), @('K2b', 'K2b'), @('both', 'K2b|S5 slice E'))) {
+            $head = $goHeads[$pin[0]]
+            $count = 0
+            if ($pin[1].Length -gt 0) { $count = $pin[1].Split('|').Length }
+            $label = "R5 through the real go v2, landed $($pin[0])"
+            $case = Invoke-Case -Default @('Go') -Candidate $head
+            Same "$($case.Outcome.status) $(@($case.Outcome.reasons) -join '|')" "S8_RUN_DONE $afterFoundation" "${label}: the run ends done"
+            Same "$($case.Record.go['go']) $($case.Record.go['modes'] -join ',')" "$head Run" "${label}: the go is Test-VLiteS8Go's, for the candidate"
+            $landed = $case.State.Args.Composition.Landed
+            Assert ($landed -is [string[]] -and $landed.Length -eq $count) "${label}: the composition takes a string[] of $count"
+            Same ($landed -join '|') $pin[1] "${label}: the names, in the record's order"
+            Assert ([object]::ReferenceEquals($landed, $case.Record.go['landed'])) "${label}: the composition's list is the go map's own"
+            Assert ([object]::ReferenceEquals($case.Record.landed, $case.Record.go['landed'])) "${label}: run.json's landed is the go map's own"
+            $runFile = Read-Json (Join-Path $case.Run.Folder 'run.json')
+            Assert ($runFile.landed -is [array] -and $runFile.landed.Count -eq $count -and (@($runFile.landed) -join '|') -ceq $pin[1]) "${label}: run.json records the names"
+        }
+        $case = Invoke-Case -Default @('Go') -Candidate $goHeads['no Run']
+        Expect-Refused $case 's8_go_refused: mode-not-named' 'R5 through the real go v2, a record not naming Run' 'validate,producer-policy,listing'
+    } finally { $script:VLiteS8Repo = $savedRepo }
 
     # --- 9. R6: the capture, then the producers over a dry replay ------------------------------------------------------
     foreach ($item in @(
