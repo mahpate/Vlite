@@ -7926,7 +7926,9 @@ try {
     # h-wiring D6: an identity whose fresh readback names another principal or client ID, or that cannot be read, stops
     # phase 2 at the checkpoint with the pinned message, after the identities before it were retained; nothing after it
     # is retained. The fault is set when the binding job is deleted, so only the checkpoint's GET sees it, and the
-    # identity is put back before cleanup.
+    # identity is put back before cleanup. Batch 74 (M9 (B)): the transport sends a GET with no answer again, so "cannot
+    # be read" is no answer through its whole bound, 7 sends (1 and 6 re-sends): the deadline case's body passes its
+    # deadline on all 7.
     $hwOther = New-VLiteS8Guid 'fixture-other-principal'
     $hwOtherId = $identityId.w0
     $hwDeadline = $script:VLiteS8BodyDeadlineError
@@ -7943,7 +7945,7 @@ try {
         $hwField = $case[2]
         $hwAction = switch -CaseSensitive ($hwField) {
             'fault' { { param($A) $A.Faults.Add(@{ method = 'GET'; path = "$hwId`?*"; status = 404; body = '{"error":{"code":"ResourceNotFound"}}'; times = 1 }) }.GetNewClosure() }
-            'deadline' { { param($A) $A.Hooks.Add(@{ method = 'GET'; path = "$hwId`?*"; times = 1; after = $true; action = $hwThrow }) }.GetNewClosure() }
+            'deadline' { { param($A) $A.Hooks.Add(@{ method = 'GET'; path = "$hwId`?*"; times = 7; after = $true; action = $hwThrow }) }.GetNewClosure() }
             # A 200 that names the ledgered principal and client IDs under another identity's ID.
             'id' { { param($A) $p = $A.Items[$hwId].doc.properties; $A.Faults.Add(@{ method = 'GET'; path = "$hwId`?*"; status = 200; times = 1
                         body = '{"id":"' + $hwOtherId + '","properties":{"clientId":"' + $p.clientId + '","principalId":"' + $p.principalId + '"}}' }) }.GetNewClosure() }
@@ -9433,7 +9435,8 @@ try {
     # check and before the quota read: nothing is written, ledgered or dispatched, and keygen's files are gone. The
     # environment must log to azure-monitor through one diagnostic setting to the original workspace, whose customer
     # ID must be the input's, and the run actor must be able to query it. Each ARM read is one ReadRaw through the
-    # transport's sender: a body past its deadline (ruling 5) fails that single read, which is never repeated. The
+    # transport's sender, which sends a read with no answer again (batch 74, M9 (B)): a body past its deadline on all 7
+    # sends, the transport's whole bound (1 and 6 re-sends), fails that read, which the preflight never repeats. The
     # start check's inventory reads the workspace by the same path first, so the stall skips that read.
     $hwLate = $script:VLiteS8BodyDeadlineError
     $hwWorkspaceRead = "$($originals[6].id)?api-version=2023-09-01"
@@ -9450,8 +9453,8 @@ try {
                 param($A) $A.Items[$environmentId].doc.properties.appLogsConfiguration = @{ destination = 'log-analytics'
                     logAnalyticsConfiguration = @{ customerId = $manifest.logWorkspaceCustomerId } } }.GetNewClosure() }) }, 0),
         @('the workspace read''s body passes its deadline', { param($Arm, $World)
-            $Arm.Hooks.Add(@{ method = 'GET'; path = $hwWorkspaceRead; skip = 1; times = 1; after = $true; action = { param($A) throw $hwLate }.GetNewClosure() }) }, 0,
-            { param($Requests) @($Requests | Where-Object { $_.path -ceq $hwWorkspaceRead }).Count -eq 2 -and $Requests[-1].path -ceq $hwWorkspaceRead })
+            $Arm.Hooks.Add(@{ method = 'GET'; path = $hwWorkspaceRead; skip = 1; times = 7; after = $true; action = { param($A) throw $hwLate }.GetNewClosure() }) }, 0,
+            { param($Requests) @($Requests | Where-Object { $_.path -ceq $hwWorkspaceRead }).Count -eq 8 -and $Requests[-1].path -ceq $hwWorkspaceRead })
     )) {
         $hwArm = New-F2gCapacity
         Add-VLiteS8FakeArmItem $hwArm.Arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'

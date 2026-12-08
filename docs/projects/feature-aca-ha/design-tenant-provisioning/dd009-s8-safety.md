@@ -1016,6 +1016,11 @@ Judgment calls:
     leaving the accepted delete Unknown and not foreign (a 409 would have marked it foreign).
   - R5: a wait whose every GET stalls reads each GET 7 times, 10 s apart, and still ends at its own bound.
   - ReadRaw: a late read is sent again 6 times, 10 s apart.
+  - QDW's suite (CR-M9-3, the coordinator's ruling): "cannot be read" is now no answer through the transport's whole
+    bound, 7 sends. D6's case `w0's body past its deadline` passes its deadline on all 7 (`times = 7`, was 1), and
+    still stops phase 2 at w0's fresh read with 35 evidence items. The LA preflight's case `the workspace read's body
+    passes its deadline` does too, and reads the workspace 8 times (the inventory's read, then the failed read's 7;
+    was 2), its last request still that read.
 - The campaign-seams world's transports take a fake `Sleep` (the coordinator's impact 1). A lost list, a list answered
   500, and a lost replicas or executions read are each sent 7 times and recorded, and the last answer still reaches
   the seam: the 500 as its status, so the list names no revision.
@@ -1039,10 +1044,17 @@ Each suite's final version ran against HA's modules (`f1ffed9c`). Every failure 
 - Capture: `LOAD: loading the capture again ran the transport, the evidence reader (runs 1,1, not 0,0) || QDW's load
   did not run the transport and the evidence reader once each, then none again for the capture (load-pin 2,2;3,3 /
   exit=0)`.
+- QDW's suite, over the new transport before CR-M9-3's edits (W1a regenerated and committed in a scratch worktree): D6's
+  deadline case failed first, `got 'no producer policy approval: the foundation is not produced'`, since w0's read
+  answered when sent again. A run with every assertion soft found one more, the same on both shells: the LA
+  preflight's deadline case. It read on past the preflight to `driver step 'seed' is not in the plan's catalog`,
+  failing all five of its checks.
 
 #### Green
 
-On both shells: transport 1202 checks (HA's suite: 1115); campaign-seams 1317; run mode 699; capture 295.
+On both shells: transport 1202 checks (HA's suite: 1115); campaign-seams 1317; run mode 699; capture 295. With
+CR-M9-3's edits and W1a regenerated in a scratch worktree, QDW's suite passes 5897 checks on pwsh and 5893 on
+Windows PowerShell 5.1, and every other HA suite passes on both shells (the CI lists).
 
 #### Mutants
 
@@ -1104,8 +1116,9 @@ On both shells, each killed on an assertion, and each control survives:
     multiplies there. A settle read whose answers stay transient past the sender's bound still ends its wait at once,
     as before; an operation poll reads again. The gate still bounds Run's window (Q13) at its steps: it admits no new
     step once the window is spent, so an overrun is at most the step in progress, by the figures above.
-  - Proposed, not implemented (CR-M9-1, for the coordinator): measure each transport wait's deadline in elapsed time by
-    the same `-Clock` seam, so a settle wait, an execution wait or an operation poll ends within D plus one read's W.
+  - Deferred to after the campaign (CR-M9-1, the coordinator's ruling of 2026-12-08): measure each transport wait's
+    deadline in elapsed time by the same `-Clock` seam, so a settle wait, an execution wait or an operation poll ends
+    within D plus one read's W.
 - **R-ARM-429-RECORD.** Run's run.json keeps the transport's record (CR-R429-1). Rehearsal, cleanup and QDW's printout
   don't yet. After the campaign.
 - **M8.** A codeless 404 only delays the decision, within the wait's bound. If ARM answers only codeless 404s to the
