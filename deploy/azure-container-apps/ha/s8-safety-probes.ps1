@@ -391,8 +391,9 @@ function Get-VLiteS8SafetyProbeComparable([string]$Type, $Document) {
     # A readback less its provider's stamps, canonical: what two readbacks compare. Every type's top-level systemData and
     # etag; and only these besides (the live shape probe, M6, coordinator ruling 2026-12-08), each member spelled exactly
     # so: a blob container's properties.lastModifiedTime and a role assignment's properties.updatedOn, whatever their
-    # value, and a job container's properties.template.containers[].resources.ephemeralStorage, read as null when it is
-    # "" or null and compared as it is otherwise. A deep copy is changed, never the readback.
+    # value; and a job container's properties.template.containers[].resources.ephemeralStorage, removed when it is "" or
+    # null, since "", null and no key are one value, the provider's default (the coordinator's amendment of M6: live, a
+    # re-PUT removed the "" a create read back), and compared as it is otherwise. A deep copy is changed, never the readback.
     $copy = [Collections.Hashtable]::new([StringComparer]::Ordinal)
     foreach ($key in @($Document.PSBase.Keys)) { if ([Array]::IndexOf($script:VLiteS8SafetyProbeStamps, [string]$key) -lt 0) { $copy[[string]$key] = $Document[$key] } }
     $copy = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $copy)
@@ -420,7 +421,7 @@ function Get-VLiteS8SafetyProbeComparable([string]$Type, $Document) {
                 if ($null -eq $key -or $container[$key] -isnot [Collections.IDictionary]) { continue }
                 $resources = $container[$key]
                 $key = Get-VLiteS8SafetyProbeKey $resources 'ephemeralStorage'
-                if ($null -ne $key -and ($null -eq $resources[$key] -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0))) { $resources[$key] = $null }
+                if ($null -ne $key -and ($null -eq $resources[$key] -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0))) { $resources.Remove($key) }
             }
         }
     }

@@ -457,16 +457,19 @@ function Invoke-Runner($Fake, $Eligibility = (New-TestEligibility), $Plan = $scr
     Invoke-VLiteS8SafetyProbes -Plan $Plan -Ledger $Ledger -Seams $Fake.Seams -Eligibility $Eligibility
 }
 $script:Ignore = { param($Fake) $Fake.HonourIfNoneMatch = $false; $Fake.HonourIfMatch = $false }
-function Add-LiveProviders($Fake) {
+function Add-LiveProviders($Fake, [string]$JobAfter = '') {
     # The fake as the live providers answered the shape probe's re-PUTs (M6, coordinator ruling 2026-12-08;
     # samples\*-probe-inm.json and *-probe-im.json): no provider honoured either header. The identity and the storage
     # account answered 200 and read back as before; the blob container 200, with a new properties.lastModifiedTime and
     # ETag; the grant 201, with a new properties.updatedOn; the job 201 with an Azure-AsyncOperation, its container's
-    # resources.ephemeralStorage, "" when created, read back null. systemData and the ETag are stamped as before.
+    # resources.ephemeralStorage, "" when created, gone from the readback after (job-predelete.json; no sample holds
+    # null: the coordinator's amendment of M6). JobAfter, the job's live properties after, replaces them instead.
+    # systemData and the ETag are stamped as before.
     & $script:Ignore $Fake
     foreach ($item in @($Fake.Items.Values)) {
         if ($item.type -ceq $script:Job) { $item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' }
     }
+    $Fake.JobAfter = $JobAfter
     # A closure made in a function sees none of the script's variables: the types it compares, captured here.
     $container = $script:BlobContainer; $role = $script:Role; $job = $script:Job
     $Fake.Seams.ArmProbePut = {
@@ -480,7 +483,9 @@ function Add-LiveProviders($Fake) {
             $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:0' + $Fake.Serial + '.1234567Z' }
         } elseif ($type -ceq $job) {
             $Fake.PutStatus = 201; $Fake.PutOperation = @{ kind = 'AzureAsyncOperation'; outcome = 'Succeeded'; error = $null }
-            $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }
+            $Fake.Effect = { param($Item, $Fake)
+                if ($Fake.JobAfter.Length -gt 0) { $Item.doc['properties'] = ConvertFrom-VLiteS8Json $Fake.JobAfter }
+                else { $Item.doc['properties']['template']['containers'][0]['resources'].Remove('ephemeralStorage') } }
         }
         Invoke-FakePut $Fake $Id $OperationId $HeaderName $HeaderValue @($args)
     }.GetNewClosure()
@@ -918,18 +923,26 @@ Case 'probe: as the live providers answered, each type''s own stamps alone are n
             Assert-Record $record $probe $kind (Get-Outcome $type 'ignored') $status $null '' $label -Operation $operation
         }
     }
-    # A job container's ephemeralStorage between "" and null, either way, is the provider's stamp.
-    foreach ($move in @(@('', $null), @($null, ''))) {
+    # A job container's ephemeralStorage "", null and no key are one value, the provider's default (the coordinator's
+    # amendment of M6): any move among them is no effect.
+    $none = '<none>'
+    foreach ($move in @(@('', $null), @($null, ''), @('', $none), @($none, ''), @($null, $none), @($none, $null))) {
         $probe = New-Probe $script:Job { param($Fake)
             & $script:Ignore $Fake
-            $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $move[0]
+            $resources = $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources']
+            if ($move[0] -ceq $none) { $resources.Remove('ephemeralStorage') } else { $resources['ephemeralStorage'] = $move[0] }
             $Fake.StorageAfter = $move[1]
-            $Fake.Effect = { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $Fake.StorageAfter } }
-        $label = "a job container's ephemeralStorage from $(ConvertTo-VLiteS8Canonical $move[0]) to $(ConvertTo-VLiteS8Canonical $move[1])"
+            $Fake.Effect = { param($Item, $Fake)
+                $resources = $Item.doc['properties']['template']['containers'][0]['resources']
+                if ($Fake.StorageAfter -ceq '<none>') { $resources.Remove('ephemeralStorage') } else { $resources['ephemeralStorage'] = $Fake.StorageAfter } } }
+        $shown = @(foreach ($value in $move) { if ($value -ceq $none) { 'none' } else { ConvertTo-VLiteS8Canonical $value } })
+        $label = "a job container's ephemeralStorage from $($shown[0]) to $($shown[1])"
         $record = Invoke-Ignored $probe 'IfNoneMatch' $label
         Assert-Record $record $probe 'IfNoneMatch' 'ignored' 200 $null '' $label
-        $after = ConvertFrom-VLiteS8Json (Get-Text $probe.Fake.Served[1])
-        Assert ((ConvertTo-VLiteS8Canonical $after['properties']['template']['containers'][0]['resources']['ephemeralStorage']) -ceq (ConvertTo-VLiteS8Canonical $move[1])) ($label + ': the readback after does not carry the new value')
+        $after = (ConvertFrom-VLiteS8Json (Get-Text $probe.Fake.Served[1]))['properties']['template']['containers'][0]['resources']
+        $carried = if ($move[1] -ceq $none) { -not $after.Contains('ephemeralStorage') } else {
+            $after.Contains('ephemeralStorage') -and (ConvertTo-VLiteS8Canonical $after['ephemeralStorage']) -ceq (ConvertTo-VLiteS8Canonical $move[1]) }
+        Assert $carried ($label + ': the readback after does not carry the new value')
     }
 }
 
@@ -955,18 +968,26 @@ Case 'probe: only each type''s own stamps: any other change, or one of them on a
         @('a job container''s ephemeralStorage from "" to 1Gi', $script:Job,
             { param($Fake) $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' },
             { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '1Gi' }),
+        @('a job container''s ephemeralStorage from none to 1Gi', $script:Job,
+            { param($Fake) $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources'].Remove('ephemeralStorage') },
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '1Gi' }),
         @('a job container''s ephemeralStorage from 2Gi to null', $script:Job, { param($Fake) },
             { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }),
-        @('a job container''s ephemeralStorage from none to null', $script:Job,
-            { param($Fake) $Fake.Items[$script:Ids.job].doc['properties']['template']['containers'][0]['resources'].Remove('ephemeralStorage') },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }),
+        @('a job container''s ephemeralStorage from 2Gi to ""', $script:Job, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' }),
+        @('a job container''s ephemeralStorage from 2Gi to none', $script:Job, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources'].Remove('ephemeralStorage') }),
         @('a job init container''s ephemeralStorage from "" to null', $script:Job, { param($Fake)
                 $init = New-Container 'init'; $init['resources']['ephemeralStorage'] = ''
                 $Fake.Items[$script:Ids.job].doc['properties']['template']['initContainers'] = @($init) },
             { param($Item, $Fake) $Item.doc['properties']['template']['initContainers'][0]['resources']['ephemeralStorage'] = $null }),
         @('an app container''s ephemeralStorage from "" to null', $script:App,
             { param($Fake) $Fake.Items[$script:Ids.apps['w0']].doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = '' },
-            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }))
+            { param($Item, $Fake) $Item.doc['properties']['template']['containers'][0]['resources']['ephemeralStorage'] = $null }),
+        # Live, a grant's 201 answer showed a new createdOn (samples\ra-probe-im.json), while its readback after kept the
+        # first (ra-predelete.json). A createdOn that moves in the readback is a re-created grant: an effect.
+        @('a grant''s createdOn with its updatedOn', $script:Role, { param($Fake) },
+            { param($Item, $Fake) $Item.doc['properties']['createdOn'] = '2026-12-04T10:31:00.1234567Z'; $Item.doc['properties']['updatedOn'] = '2026-12-04T10:31:00.1234567Z' }))
     foreach ($case in $cases) {
         $probe = New-Probe $case[1] { param($Fake) & $script:Ignore $Fake; $null = & $case[2] $Fake; $Fake.Effect = $case[3] }
         $record = Invoke-Stopped $probe 'IfNoneMatch' $case[0]
@@ -1780,6 +1801,26 @@ Case 'R2b runner: as the live providers answered, every target is probed, the gr
         @('rehearsal: answer (HTTP 201) / rehearsal: answer (HTTP 201)', 'rehearsal: no, ignored (HTTP 200) / rehearsal: no, ignored (HTTP 200)',
             'rehearsal: no, ignored (HTTP 201) / rehearsal: no, ignored (HTTP 201)')) -join ' | ')) "the table's header cells read $($cells -join ' | ')"
 }
+# samples\job-get-1.json's properties, as served: the job's readback before its probes (the shape probe, 2026-12-08).
+$script:LiveJobBefore = '{"provisioningState":"Succeeded","environmentId":"/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/providers/Microsoft.App/managedEnvironments/vlite-ha-qual-env-20261128","workloadProfileName":"Consumption","outboundIpAddresses":["20.115.194.124","20.115.194.128","20.115.194.137","20.115.194.126","20.29.134.80","20.29.134.79","20.29.134.41","20.29.134.75","20.29.132.146","20.29.134.12","4.149.180.200","4.149.180.226","4.149.180.199","4.149.180.180","4.149.180.182","4.149.180.147","4.149.180.173","4.149.180.193","4.149.180.197","4.149.176.15","20.64.134.21","172.179.51.54","4.155.95.38","20.3.46.41","20.3.35.8","4.155.93.184","4.242.93.25","4.155.123.44","4.246.15.252","4.155.152.154","172.179.180.165","20.3.64.123","20.99.227.155","4.242.121.192","172.193.211.236","20.3.57.132","172.179.60.134","51.143.122.24","4.149.151.77","20.99.153.200","20.109.129.169","48.204.33.130","4.246.15.138","20.99.144.111","4.149.197.217","4.242.123.169","20.120.198.39","4.155.179.131","20.51.89.104","4.149.178.117","20.115.192.110","20.252.0.83","40.125.108.207","48.192.14.31","40.125.97.247","20.3.38.21","4.149.151.84","4.149.196.88","20.72.240.86","4.246.15.148","20.59.40.45","4.246.15.31","4.242.93.59","172.179.143.23","4.155.123.0","20.83.88.48","20.112.49.116","20.252.17.13","20.112.52.106","20.99.215.144","20.80.147.145","4.155.178.106","20.3.56.205","4.149.192.237","20.99.168.154","48.192.13.254","48.200.50.34","20.236.46.248","20.252.27.113","20.99.144.59","40.65.84.170","40.125.85.170","20.3.121.244","20.69.122.107","20.3.218.149","20.114.9.74","20.112.72.255","20.83.113.162","20.83.108.75","4.154.17.58","20.59.37.157","20.109.165.109","20.69.120.95","20.83.99.3","20.69.104.43","40.125.85.210","20.94.252.89","20.109.163.206","20.9.199.92","20.94.201.236","40.65.84.168","4.154.72.150","20.64.215.84","20.83.104.95","20.59.12.77","40.65.83.2","20.69.123.233","20.112.73.43","20.230.233.155","20.64.213.171","20.57.158.115","20.83.107.172","20.83.110.41","20.83.112.2","20.109.166.206","20.230.181.55","20.230.145.214","20.83.112.161","20.83.120.134","20.112.74.69","20.109.184.183","20.230.165.231","20.83.240.87","20.57.145.11","20.64.203.43","20.230.149.93","20.83.250.34","20.109.166.28","20.112.86.72","4.154.20.72","20.230.147.12","20.230.142.7","20.230.184.88","20.114.1.219","40.125.87.236","20.59.18.154","20.3.122.153","20.125.59.200","4.154.77.186","20.112.123.183","20.69.99.40","20.98.84.234","20.230.132.179","4.154.78.27","20.98.72.47","20.69.90.43","20.109.155.149","20.230.180.172","20.64.209.64","20.114.2.174","20.112.124.231","20.59.37.169","20.3.123.233","20.83.248.87","20.83.100.225","4.154.78.66","20.83.122.17","20.69.160.132","20.230.160.196","20.57.153.200","4.246.122.11","4.155.83.135","4.246.106.22","4.154.180.69","52.247.251.45","4.155.19.114","4.246.76.110","4.154.202.174","40.65.89.205","4.155.217.244","4.155.124.183","20.29.165.158","40.125.109.96","20.115.184.35","172.194.248.76","20.252.45.156","40.125.98.176","40.64.96.106","40.125.108.235","20.51.74.94","20.69.82.220","20.69.83.13","20.69.83.5","20.69.83.46","20.115.200.188","20.115.201.160","20.115.201.51","20.115.201.152","20.115.201.28","20.115.201.167","4.149.134.120","4.149.134.146","4.149.133.111","4.149.134.145","4.149.133.205","4.149.133.144","4.149.132.135","4.149.132.138","4.149.133.20","4.149.135.62","20.29.139.120","4.246.51.190","4.149.66.153","4.242.107.55","4.154.251.118","4.246.4.169","20.112.53.50","20.112.43.227","4.246.44.200","4.149.148.210","20.252.114.5","4.155.139.224","48.204.33.160","20.120.235.212","40.91.80.246","20.252.90.104","48.192.73.192","20.252.90.98","4.149.149.253","20.99.200.226","20.29.141.21","172.193.158.150","20.64.192.4","48.200.50.84","20.98.121.222","20.51.69.111","40.91.123.211","172.193.251.83","4.155.162.36","20.3.68.80","20.112.57.35","172.179.60.187","20.29.154.202","20.3.38.247","4.155.162.88","48.202.72.151","20.252.90.99","172.179.159.221","20.3.66.123","4.155.126.188","48.192.73.178","20.51.64.160","20.252.113.222","20.252.89.179","20.51.71.58","4.246.44.16","20.72.229.119","20.29.141.131","20.3.68.97","172.193.158.91","20.29.137.243","4.246.3.7","172.193.250.187","20.252.112.179","4.242.123.212","40.64.95.99","48.204.33.139","48.204.33.132","40.125.98.128","4.149.162.252","52.233.81.191","20.115.163.4","20.109.166.219","52.233.81.175","20.112.124.49","20.109.153.140","4.154.78.200","20.94.225.247","20.112.85.169","20.230.154.12","20.3.198.91","20.3.98.200","20.69.91.33","52.233.93.14","4.155.108.114","20.83.96.100","4.155.169.134","20.94.228.19","20.112.87.70","52.233.92.216","20.3.104.174","20.112.85.168","20.83.126.226","20.3.192.255","20.94.246.203","4.246.121.69","20.64.207.92","20.83.126.230","4.155.108.116","4.154.30.96","4.154.79.244","13.66.155.18","20.112.112.78","4.154.25.107","20.125.61.124","4.154.20.26","52.233.83.91","20.69.180.39","52.247.195.143","20.230.146.55","20.69.103.91","4.246.56.242","20.109.167.5","20.230.165.237","20.59.60.80","52.233.91.201","40.64.127.114","20.83.244.254","20.80.186.26","20.109.152.175","52.233.92.247","13.66.154.200","20.112.112.215","52.233.92.118","20.3.195.88","20.9.176.215","4.155.131.143","20.112.7.90","20.94.228.9","4.155.64.106","52.233.92.194","20.9.195.234","4.154.161.40","20.59.30.84","20.3.105.204","20.94.245.74","20.3.152.155","20.230.165.73","20.112.124.67","4.154.136.217","20.94.252.214","20.94.227.58","20.83.126.231","20.3.209.217","20.69.179.164","20.94.246.202","52.233.82.164","20.94.242.172","40.64.127.30","20.69.164.168","4.149.94.72"],"configuration":{"secrets":null,"triggerType":"Manual","replicaTimeout":300,"replicaRetryLimit":0,"manualTriggerConfig":{"replicaCompletionCount":1,"parallelism":1},"scheduleTriggerConfig":null,"eventTriggerConfig":null,"registries":null,"dapr":null},"template":{"containers":[{"image":"mcr.microsoft.com/k8se/quickstart-jobs:latest","name":"probe","resources":{"cpu":0.25,"memory":"0.5Gi","ephemeralStorage":""},"volumeMounts":[{"volumeName":"vlite-data","mountPath":"/data"}]}],"initContainers":null,"volumes":[{"name":"vlite-data","storageType":"EmptyDir"}]},"eventStreamEndpoint":"https://westus2.azurecontainerapps.dev/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-test-20261126/containerApps/shapeprobe-ce6ae0df-job/eventstream"}'
+# samples\job-predelete.json's properties, as served: the job's readback after both re-PUTs, the same bytes less its
+# container's "ephemeralStorage":"" (its SHA-256 pinned below). The re-PUTs' own 201 answers (job-probe-inm.json,
+# job-probe-im.json) read so too, but provisioningState InProgress while their operations ran; a probe compares readbacks
+# only, after its operation's wait.
+$script:LiveJobAfter = $script:LiveJobBefore.Replace(',"ephemeralStorage":""', '')
+Case 'R2b runner: the live job''s readbacks before and after its re-PUTs are no effect: recorded ignored, and the grant is probed after it (the M6 amendment)' {
+    Assert ((Get-VLiteS8Sha256 (New-Bytes $script:LiveJobAfter)) -ceq 'a66e313dd95bb04dc4297b89c5175e3231b06bb36424a482ed38bb3d93bd5a0e') 'the live job''s properties after are not job-predelete.json''s bytes'
+    $fake = Add-LiveProviders (New-RunnerFake) $script:LiveJobAfter
+    $null = $fake.NoCreation.Add($script:Ids.registry)
+    $fake.Items[$script:Ids.job].doc['properties'] = ConvertFrom-VLiteS8Json $script:LiveJobBefore
+    $records = @(foreach ($record in (Invoke-Runner $fake)) { $record })
+    Assert ($records.Count -eq 14 -and $fake.Persisted.Count -eq 14 -and (Get-Puts $fake).Count -eq 12) "the live job's readbacks stopped the probes: $($records.Count) records, $((Get-Puts $fake).Count) PUTs"
+    $jobs = @($records | Where-Object { $_.type -ceq $script:Job })
+    Assert ($jobs.Count -eq 2 -and @($jobs | Where-Object { $_.outcome -ceq 'ignored' -and $_.status -eq 201 }).Count -eq 2) "the live job's probes were recorded as $(@($jobs | ForEach-Object { "$($_.kind) $($_.status) $($_.outcome)" }) -join ', ')"
+    $order = @($records | ForEach-Object { $_.type })
+    Assert ($order[-1] -ceq $script:Role -and $order[-2] -ceq $script:Role -and [array]::IndexOf($order, $script:Job) -lt $order.Count - 2) 'the grant was not probed after the live job'
+    Assert ((ConvertTo-VLiteS8Canonical $fake.Items[$script:Ids.job].doc['properties']) -ceq (ConvertTo-VLiteS8Canonical (ConvertFrom-VLiteS8Json $script:LiveJobAfter))) 'the job did not read back the live properties after'
+}
 Case 'R2b runner propagates readback and persistence refusals' {
     $fake = New-RunnerFake
     $fake.GetAnswers[1] = 's8_probe_refused: fixture'
@@ -2102,7 +2143,7 @@ M02 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Authorizat
 M03 @@ s8-safety-probes.ps1 @@ ($null -eq $resources[$key] -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0)) @@ $true
 M04 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.App/jobs', [StringComparison]::Ordinal)) { @@ if ($true) {
 M05 @@ s8-safety-probes.ps1 @@ if ($null -ne $key) { $containers = @($template[$key]) } @@ if ($null -ne $key) { $containers = @($template[$key]) + @($template['initContainers']) }
-M06 @@ s8-safety-probes.ps1 @@ if ($null -ne $key -and ($null -eq $resources[$key] @@ if ($null -eq $key) { $resources['ephemeralStorage'] = $null } elseif ($null -ne $key -and ($null -eq $resources[$key]
+M06 @@ s8-safety-probes.ps1 @@ { $resources.Remove($key) } @@ { $resources[$key] = $null }
 M07 @@ s8-safety-probes.ps1 @@ $key = Get-VLiteS8SafetyProbeKey $properties $stamp @@ $key = @($properties.PSBase.Keys | Where-Object { [string]::Equals([string]$_, $stamp, [StringComparison]::OrdinalIgnoreCase) })[0]
 M08 @@ s8-safety-probes.ps1 @@ if ($unknown -or -not $settled) { throw $script:VLiteS8SafetyProbeUnknown } @@ if ($unknown -or -not $settled -or $ignored) { throw $script:VLiteS8SafetyProbeUnknown }
 M09 @@ s8-safety-probes.ps1 @@ elseif ($ignored) { $outcome = 'ignored' } @@ elseif ($ignored) { $outcome = 'inconclusive' }
@@ -2110,6 +2151,9 @@ M10 @@ s8-safety-probes.ps1 @@ if ($unknown -or -not $settled) { @@ if ($unknown
 M11 @@ s8-safety-probes.ps1 @@ (Get-VLiteS8SafetyProbeComparable $Target.type $after.document), (Get-VLiteS8SafetyProbeComparable $Target.type $before.document) @@ (Get-VLiteS8SafetyProbeComparable '' $after.document), (Get-VLiteS8SafetyProbeComparable '' $before.document)
 M12 @@ s8-safety-probes.ps1 @@ 'ignored' = 'no, ignored' @@ 'ignored' = 'no'
 M13 @@ qualify-disposable-writer.ps1 @@ $parsed = [DateTimeOffset]::TryParseExact( @@ $parsed = $false -and [DateTimeOffset]::TryParseExact(
+M14 @@ s8-safety-probes.ps1 @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn' } @@ if ([string]::Equals($Type, 'Microsoft.Authorization/roleAssignments', [StringComparison]::Ordinal)) { $stamp = 'updatedOn'; $created = Get-VLiteS8SafetyProbeKey $properties 'createdOn'; if ($null -ne $created) { $properties.Remove($created) } }
+M15 @@ s8-safety-probes.ps1 @@ ($null -eq $resources[$key] -or  @@ (
+M16 @@ s8-safety-probes.ps1 @@  -or ($resources[$key] -is [string] -and $resources[$key].Length -eq 0)) @@ )
 '@
     $changes = @(foreach ($line in ($table -split "`r?`n")) { if ($line.Trim()) { ,($line -split ' @@ ') } })
     foreach ($change in $changes) { if ($change.Count -ne 4) { throw "Malformed mutant line: $($change -join ' @@ ')" } }
