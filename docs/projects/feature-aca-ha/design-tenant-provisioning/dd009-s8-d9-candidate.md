@@ -104,7 +104,8 @@ bytes, the vectors beside their reader and the key's printable-ASCII fields):
     policy, W1a as text, and no W1a.
   - The validity window: now before it starts or when it expires, an empty window, a negative or fractional start,
     an end given as text or past 2^53-1; a clock that throws, returns two values, returns 0 or returns text.
-  - The committed W1b (a draft) assembles as the acceptor policy, with the S7 job and required-case digest it names,
+  - The committed W1b assembles as the acceptor policy, whatever its status (the draft when this was written; approved
+    since HA batch 73), with the S7 job and required-case digest it names,
     and the policy is not in the key.
 - **Red:** against a stub module whose functions return nothing, both shells fail at
   `product fixture: G's acceptance key`.
