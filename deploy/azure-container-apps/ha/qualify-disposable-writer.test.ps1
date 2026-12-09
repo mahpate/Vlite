@@ -3135,11 +3135,14 @@ try {
         $runNoCi = Copy-Doc $runReady; $runNoCi.Remove('ciEvidence')
         foreach ($early in @($runInvalid, $runNoApproval, $runNoCi)) { $null = Invoke-TestRun $early }
         Assert ($listings.Count -eq 0) "A mode other than Run, or Run before R3 admitted its inputs, checked the W1b listing: $($listings -join '; ')"
-        # Passed, the listing hands on to W1b's bytes and then the go for Run at the candidate (R5), which this checkout
-        # does not hold.
-        $listed = Invoke-TestRun $runReady
-        Assert ((@($listings) -join '|') -ceq "$sha $($manifest.configurations.capacity.sha256) $script:VLiteS8Repo" -and @($listed.reasons).Count -eq 1 -and
-            ([string]@($listed.reasons)[0]).StartsWith('s8_go_refused: ', [StringComparison]::Ordinal)) "Run checked the W1b listing otherwise: $($listings -join '; ') / $($listed.reasons -join '; ')"
+        # Passed, the listing hands on to W1b's bytes and then the go for Run at the candidate (R5). Batch 76: Run's Go seam
+        # here is a fixture that refuses, so the case holds at any HEAD, a go commit naming Run included. It logs its call
+        # in the listing's list, so R4, then R5 at the candidate and the clock's UTC time, then nothing, is exact.
+        # s8-run-mode.test.ps1 pins the default seam's call of Test-VLiteS8Go, and its landed chain through the real go v2.
+        $listed = Invoke-TestRun $runReady @{ Go = { param([string]$Head, $Now)
+                $listings.Add("go $Head $($Now -is [DateTime] -and $Now.Kind -eq [DateTimeKind]::Utc)"); throw 's8_go_refused: fixture' } }
+        Assert ((@($listings) -join '|') -ceq "$sha $($manifest.configurations.capacity.sha256) $script:VLiteS8Repo|go $sha True" -and
+            (@($listed.reasons) -join '|') -ceq 's8_go_refused: fixture') "Run checked the W1b listing otherwise: $($listings -join '; ') / $($listed.reasons -join '; ')"
     }
     & {
         function Assert-VLiteS8CapacityListed([string]$CandidateSha, [string]$CapacitySha256, [string]$Repository) { throw 's8_capacity_refused: listing: fixture' }
