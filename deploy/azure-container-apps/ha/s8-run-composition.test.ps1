@@ -243,15 +243,23 @@ $now = [DateTime]::new(2026, 12, 7, 11, 0, 0, [DateTimeKind]::Utc)
 $nowMs = [long][DateTimeOffset]::new($now).ToUnixTimeMilliseconds()
 $startMs = [long][DateTimeOffset]::new($windowStart).ToUnixTimeMilliseconds()
 # Phase 2's halves the campaign's own input check reads (S2's cross-review F1; s8-campaign.test.ps1's New-SeedProduct and
-# New-ReportValue): the seed receipt at E=1, transfer-report's line for the bootstrap and its retained reference, and the
-# seed step's window, each for this tenant and the binding's scope and lineage.
+# New-ReportValue): campaign-binding's product half, its scope the binding's, with seed-receipt.json as the engine writes it
+# (batch 78: vlite.tenant-seed-receipt/1, its lineage the binding's as a u64; s8-campaign.test.ps1's fixture receipt, whose
+# digest Python computed) and the seed intent naming it; transfer-report's line for the bootstrap and its retained
+# reference; and the seed step's window, each for this tenant and the binding's scope and lineage.
 $tenant = '1' * 32
 $lineage = '0123456789abcdef'
-$seedDigest = '7' * 64
-$receiptBytes = $utf8.GetBytes((ConvertTo-VLiteS8Canonical ([ordered]@{ archive_target = "azure:vhas8$runId/s8-data/tenants/t/"; archive_target_sha256 = ('1' * 64)
-    epoch = 1; head = [ordered]@{ epoch = 1; sequence = 3 }; installation_id = 'a1b2c3d4e5f60718'; lineage = $lineage; no_readers_approval = ('2' * 64)
-    schema = 'vlite.tenant-seed-publish-receipt/2'; scope_id = 'scope-1'; seed_id = 'seed-1'; seed_intent = ('3' * 64); seed_receipt_digest = $seedDigest
-    tenant_id = $tenant; writer_id = ('4' * 32) })))
+$receiptBytes = $ascii.GetBytes('{"schema":"vlite.tenant-seed-receipt/1","operation_id":"2a86946d68dedbf501061905a9466239","configuration_digest":"' + ('ab' * 32) +
+    '","lineage":81985529216486895,"database_digest":"' + ('cd' * 32) + '"}' + "`n")
+$seedDigest = '600171c3f3038183171dbca52500bf19053bfb095b56b3b6518cd7b34221c503'
+$seedOrigins = "seed/seed-origins/v1/$tenant/"
+$seedReceipt = @{ bytes = $receiptBytes; name = "${seedOrigins}seed-receipt.json"; etag = '"0x2"' }
+$intentBytes = $ascii.GetBytes((ConvertTo-VLiteS8Canonical ([ordered]@{ approval_request = [ordered]@{ etag = '"0x1"'; name = "${seedOrigins}approval-request.json"; sha256 = ('2' * 64) }
+    archive_target = [ordered]@{ account = 'vhas80123456789ab'; container = 's8-data'; coordination_container = 's8-authority'; endpoint = $null; prefix = 'seed/' }
+    archive_target_sha256 = ('1' * 64); database_digest = ('cd' * 32); installation_id = 'a1b2c3d4e5f60718'; lineage = $lineage
+    no_readers_approval = [ordered]@{ mode = 'absent'; schema = 'vlite.seed-no-readers-approval/1' }; schema = 'vlite.seed-absent-intent/1'; scope_id = 'scope-1'
+    seed_configuration_digest = ('ab' * 32); seed_id = '2a86946d68dedbf501061905a9466239'
+    seed_receipt = [ordered]@{ etag = $seedReceipt.etag; name = $seedReceipt.name; sha256 = $seedDigest }; tenant_id = $tenant })))
 $reportId = '5' * 64
 $reportRevision = '6' * 32
 $reportLine = 'vlite.dd009-transfer-report/1 ' + (ConvertTo-VLiteS8Canonical ([ordered]@{
@@ -273,7 +281,7 @@ function New-Phase2([hashtable]$Changes = @{}) {
         foundation = [ordered]@{ result = 'CANDIDATE'; codes = @(); packet = (New-RefBytes $packetBytes); digest = (Get-VLiteS8C4Tagged 'vlite.s8-c4-foundation/1' $packetBytes); binding = (New-Binding) }
         checkpoint = [ordered]@{ seedAuthorization = $seedAuthorization; policyApproval = (New-RefBytes $w1a) }
         writerImageCapacity = [ordered]@{ approved_record = (New-Ref '{"capacity":"record"}'); file = (New-Ref '{"capacity":"file"}'); measurement = (New-Ref '{"capacity":"measurement"}') }
-        product = [ordered]@{ seed_intent = @{ bytes = [byte[]](1) }; seed_receipt = @{ bytes = $receiptBytes } }
+        product = [ordered]@{ scope = (New-Binding).scope; seed_intent = @{ bytes = $intentBytes; name = "${seedOrigins}seed-intent.json"; etag = '"0x3"' }; seed_receipt = $seedReceipt }
         seed = [ordered]@{ step = 'seed'; status = 'Succeeded'; startTime = '2026-12-07T09:30:00+00:00'; endTime = '2026-12-07T09:32:00+00:00' }
         report = [ordered]@{ output = [ordered]@{ lines = [ordered]@{ 'vlite.dd009-transfer-report/1' = $reportLine } } }
         transferReport = (New-RefBytes $utf8.GetBytes($reportLine) 'text/plain') }
@@ -463,7 +471,7 @@ $checked = $script:W.args.state
 Same "$($checked.lineage) $($checked.appResourceId) $($checked.key)" "$lineage $((Get-VLiteS8RunIds $runId).apps['w0']) vlite-s8-$runId-bootstrap" 'the real check: the binding''s lineage, w0''s app and the bootstrap''s key'
 Same $checked.notBeforeUtc '2026-12-07T09:00:00Z' 'the real check takes the caller''s notBeforeUtc'
 Same (Canonical $checked.seedWindow) '{"endUtc":"2026-12-07T09:32:00+00:00","startUtc":"2026-12-07T09:30:00+00:00"}' 'the real check''s seed window is phase 2''s seed step'
-Same $checked.routeReceiptDigest (Get-VLiteS8CampaignRouteReceiptDigest $seedDigest) 'the real check binds the route receipt to phase 2''s seed receipt'
+Same "$(Get-VLiteS8Sha256 $receiptBytes) $($checked.routeReceiptDigest)" "$seedDigest 14bc126614a4a5fd948cebb42a5b6d7eb45da00fc73406f5e4ba04fa242d4926" 'the real check binds the route receipt to phase 2''s seed receipt, its exact bytes (Python''s hashlib)'
 Same "$($checked.report.target.lineage) $($checked.report.acknowledgement.report_id)" "$lineage $reportId" 'the real check read transfer-report''s line under the binding''s lineage'
 $scenarioTable = Get-VLiteS8Scenarios
 Same (@($script:W.args.rows).Count) $scenarioTable.Count 'the campaign''s rows over the composed landed list, one per scenario'

@@ -921,12 +921,17 @@ $script:VLiteS8CampaignStageMarker = 'vlite.dd009-c4-stage/1'
 # {"error":"<code>: <message>"} (vlite-server.rs), which the campaign reads through ReadConsole's job query.
 $script:VLiteS8CampaignErrorMarker = '{"error":'
 # Decision 23(d), its bytes as the coordinator ruled them (2026-12-05): a bootstrap transfer of a never-activated tenant
-# binds SHA-256 over "vlite.not-activated/1", LF, and the seed receipt's seed_receipt_digest as lowercase hex.
+# binds SHA-256 over "vlite.not-activated/1", LF, and the seed receipt's digest as lowercase hex: SHA-256 over
+# seed-receipt.json's exact bytes (batch 78), the value the /2 publish receipt carries as its seed_receipt_digest.
 $script:VLiteS8CampaignNotActivated = 'vlite.not-activated/1'
-# seed-receipt.json, as campaign-binding's product half carries it.
-$script:VLiteS8CampaignSeedReceiptSchema = 'vlite.tenant-seed-publish-receipt/2'
-$script:VLiteS8CampaignSeedReceiptMembers = @('archive_target', 'archive_target_sha256', 'epoch', 'head', 'installation_id', 'lineage',
-    'no_readers_approval', 'schema', 'scope_id', 'seed_id', 'seed_intent', 'seed_receipt_digest', 'tenant_id', 'writer_id')
+# seed-receipt.json, the engine's create-only receipt of the seeded database (seed.rs SeedReceipt), as campaign-binding's
+# product half carries it, and the seed intent that names it (no_readers_authorization.rs Intent): their schemas and their
+# members, each in its declaration order.
+$script:VLiteS8CampaignSeedReceiptSchema = 'vlite.tenant-seed-receipt/1'
+$script:VLiteS8CampaignSeedReceiptMembers = @('schema', 'operation_id', 'configuration_digest', 'lineage', 'database_digest')
+$script:VLiteS8CampaignSeedIntentSchema = 'vlite.seed-absent-intent/1'
+$script:VLiteS8CampaignSeedIntentMembers = @('schema', 'tenant_id', 'installation_id', 'scope_id', 'seed_id', 'lineage', 'archive_target',
+    'archive_target_sha256', 'seed_configuration_digest', 'database_digest', 'no_readers_approval', 'approval_request', 'seed_receipt')
 # Operations::operation_id (tenant_provisioning.rs) for the command line's principal (admin.rs CLI_ACTOR).
 $script:VLiteS8CampaignOperationSchema = 'vlite.tenant-operation/1'
 $script:VLiteS8CampaignCliActor = 'cli:tenant-deployment'
@@ -992,21 +997,57 @@ function Get-VLiteS8CampaignRouteReceiptDigest([string]$SeedReceiptDigest) {
 }
 
 function Get-VLiteS8CampaignSeedReceiptDigest($Product, [string]$TenantId, $Identity) {
-    # seed-receipt.json as campaign-binding read it (phase 2's product half): exactly its members, the seed of this tenant
-    # and run identity at E=1. Returns its seed_receipt_digest.
-    $value = $null
-    if ($Product -is [Collections.IDictionary] -and $Product['seed_receipt'] -is [Collections.IDictionary] -and $Product['seed_receipt']['bytes'] -is [byte[]]) {
-        $text = $null
-        try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($Product['seed_receipt']['bytes']) } catch { $text = $null }
-        $value = ConvertFrom-VLiteS8CampaignObject $text $script:VLiteS8CampaignSeedReceiptMembers
+    # Decision 23(d)'s seed receipt digest (batch 78; run B, 2ab6c08d5013): SHA-256 over seed-receipt.json's exact bytes,
+    # LF included. The product half is phase 2's, as ConvertFrom-VLiteS8C4ProductLines returns it: its scope this tenant and
+    # run identity in C4's form; the receipt where WP-B1 keeps it, <authority prefix>seed-origins/v1/<tenant>/
+    # seed-receipt.json, strict UTF-8 and byte for byte the engine's own form of exactly its members (serde_json's compact
+    # form in their declaration order, then LF), its lineage a nonzero u64 whose 16-hex form is the identity's, exact over
+    # the whole range and never read through a JSON number; and the seed intent naming exactly that object, its name, ETag
+    # and digest. Every failure refuses.
+    $refusal = 's8_campaign_refused: seed receipt'
+    $scope = $null; $receipt = $null; $intent = $null
+    if ($Product -is [Collections.IDictionary]) { $scope = $Product['scope']; $receipt = $Product['seed_receipt']; $intent = $Product['seed_intent'] }
+    try { Assert-VLiteS8C4Schema $scope 'scope' } catch { throw $refusal }
+    if (-not [string]::Equals([string]$scope['tenant_id'], $TenantId, [StringComparison]::Ordinal) -or $Identity -isnot [Collections.IDictionary] -or
+        -not (Test-VLiteS8CampaignIdentity $scope $Identity) -or
+        $receipt -isnot [Collections.IDictionary] -or $receipt['bytes'] -isnot [byte[]] -or $intent -isnot [Collections.IDictionary] -or $intent['bytes'] -isnot [byte[]] -or
+        -not [string]::Equals([string]$receipt['name'], "$($scope['authority']['prefix'])seed-origins/v1/$TenantId/seed-receipt.json", [StringComparison]::Ordinal)) {
+        throw $refusal
     }
-    if ($null -eq $value -or -not [string]::Equals([string]$value['schema'], $script:VLiteS8CampaignSeedReceiptSchema, [StringComparison]::Ordinal) -or
-        -not [string]::Equals([string]$value['tenant_id'], $TenantId, [StringComparison]::Ordinal) -or -not (Test-VLiteS8CampaignIdentity $value $Identity) -or
-        ($value['epoch'] -isnot [int] -and $value['epoch'] -isnot [long]) -or [long]$value['epoch'] -ne 1 -or
-        $value['seed_receipt_digest'] -isnot [string] -or $value['seed_receipt_digest'] -cnotmatch '\A[0-9a-f]{64}\z') {
-        throw 's8_campaign_refused: seed receipt'
+    $strict = [Text.UTF8Encoding]::new($false, $true)
+    $text = $null; $intentText = $null
+    try { $text = $strict.GetString($receipt['bytes']); $intentText = $strict.GetString($intent['bytes']) } catch { throw $refusal }
+    $value = ConvertFrom-VLiteS8CampaignObject $text $script:VLiteS8CampaignSeedReceiptMembers
+    if ($null -eq $value -or $value['operation_id'] -cnotmatch '\A[0-9a-f]{32}\z' -or $value['configuration_digest'] -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $value['database_digest'] -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw $refusal
     }
-    return [string]$value['seed_receipt_digest']
+    # The engine's form (serde_json's compact form of SeedReceipt, then LF): the text around the lineage rebuilt from the
+    # parsed values, so only that member order, no whitespace, one LF and this schema are equal; between them, the
+    # lineage's decimal digits as the engine writes a u64, read from the text and never through a JSON number (pwsh reads
+    # one at or above 2^63 as a BigInteger, Windows PowerShell 5.1 as a Decimal). As the product's reader checks it
+    # (no_readers_authorization.rs): a u64, nonzero, whose 16-hex form (cloud_backup.rs lineage_hex) is the identity's.
+    $head = '{"schema":"' + $script:VLiteS8CampaignSeedReceiptSchema + '","operation_id":"' + $value['operation_id'] + '","configuration_digest":"' +
+        $value['configuration_digest'] + '","lineage":'
+    $tail = ',"database_digest":"' + $value['database_digest'] + '"}' + "`n"
+    $digits = ''
+    if ($text.StartsWith($head, [StringComparison]::Ordinal) -and $text.EndsWith($tail, [StringComparison]::Ordinal)) {
+        $digits = $text.Substring($head.Length, $text.Length - $head.Length - $tail.Length)
+    }
+    $lineage = [UInt64]0
+    if ($digits -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+        -not [UInt64]::TryParse($digits, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$lineage) -or
+        -not [string]::Equals($lineage.ToString('x16', [Globalization.CultureInfo]::InvariantCulture), [string]$Identity['lineage'], [StringComparison]::Ordinal)) {
+        throw $refusal
+    }
+    $digest = Get-VLiteS8Sha256 $receipt['bytes']
+    $named = ConvertFrom-VLiteS8CampaignObject $intentText $script:VLiteS8CampaignSeedIntentMembers
+    if ($null -eq $named -or $named['schema'] -isnot [string] -or -not [string]::Equals($named['schema'], $script:VLiteS8CampaignSeedIntentSchema, [StringComparison]::Ordinal) -or
+        -not [string]::Equals((ConvertTo-VLiteS8Canonical $named['seed_receipt']), (ConvertTo-VLiteS8Canonical ([ordered]@{ etag = $receipt['etag']; name = $receipt['name']; sha256 = $digest })),
+            [StringComparison]::Ordinal)) {
+        throw $refusal
+    }
+    return $digest
 }
 
 function ConvertFrom-VLiteS8CampaignReport($Line, [string]$TenantId, $Identity) {
@@ -1339,9 +1380,11 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
         }
         $work = Get-VLiteS8CampaignWorkOutcome $attempt.result (Read-VLiteS8CampaignOutput $Seams $attempt $script:VLiteS8CampaignWorkMarker) $State.operationId $plan.tenantId
         $attempt.record.outcome = $work.outcome; $attempt.record.code = $work.code; $attempt.record.reason = $work.reason
-        # work is one-shot once it reaches its transfer; a refusal before that, with a retry-later code, takes the next n.
+        # work is one-shot once it reaches its transfer. A refusal before that (its line's null outcome: work_transfer sets
+        # worked.outcome whenever it runs, admin.rs) with a code that says nothing about the product takes the next n, as
+        # xfer's and stage's do (F13a, coordinator, 2026-12-09).
         if (-not ([string]::Equals($work.outcome, 'refused', [StringComparison]::Ordinal) -and
-                [Array]::IndexOf([string[]]$script:VLiteS8CampaignRetryLater, [string]$work.code) -ge 0)) { break }
+                (Test-VLiteS8CampaignIndeterminate $work.code))) { break }
     }
     if ([Array]::IndexOf([string[]]@('landed', 'unrecorded'), [string]$work.outcome) -ge 0) {
         $line = $work.line['transfer']
@@ -1381,15 +1424,35 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
         if (-not $verdict.retry) { break }
     }
     if ($null -eq $stage) { return $transfer }
-    # The suffix (S5's section 4): its successor route names w0's FQDN at T's epoch, its live C4 packet this stage.
-    $route = ConvertTo-VLiteS8SuccessorRoute $plan.tenantId ('https://' + $Context.successor.fqdn) $Context.successor.audience $State.lineage $transfer.epoch $State.appResourceId
-    $routeRef = New-VLiteS8C4Artifact $route 'application/json' $Seams.Retention
-    $live = & $Seams.CollectLive (New-VLiteS8C4SuffixLiveStage $stage $Seams.Retention)
-    if ($live -isnot [Collections.IDictionary] -or $live['Ref'] -isnot [Collections.IDictionary]) { throw 'the suffix''s live C4 packet is malformed' }
+    # The suffix (S5's section 4): its successor route names w0's FQDN at T's epoch, its live C4 packet this stage. F12
+    # (coordinator ruling, 2026-12-09): the suffix is only recorded (33(b)), so the harness's own failure while preparing it,
+    # before its request is dispatched, or while reading a run of it that ended (Succeeded or Failed), is contained:
+    # "suffix <phase> failed: <message>" becomes its state and its step's record, and the campaign goes on to S8-03. Its
+    # request step's own throw (an Unknown start or status) and a failed read of a run with no terminal status still stop.
+    $phase = 'route'
+    try {
+        $route = ConvertTo-VLiteS8SuccessorRoute $plan.tenantId ('https://' + $Context.successor.fqdn) $Context.successor.audience $State.lineage $transfer.epoch $State.appResourceId
+        $routeRef = New-VLiteS8C4Artifact $route 'application/json' $Seams.Retention
+        $phase = 'live'
+        $live = & $Seams.CollectLive (New-VLiteS8C4SuffixLiveStage $stage $Seams.Retention)
+        if ($live -isnot [Collections.IDictionary] -or $live['Ref'] -isnot [Collections.IDictionary]) { throw 'the suffix''s live C4 packet is malformed' }
+    } catch {
+        $transfer.suffixState = "suffix $phase failed: $($_.Exception.Message)"
+        $Steps.Add([ordered]@{ step = 'suffix'; n = $null; job = $null; execution = $null; status = $null; request = $null; outcome = 'failed'; code = $null
+            reason = $transfer.suffixState; evidence = @() })
+        return $transfer
+    }
     $values = [ordered]@{ operation_id = $State.operationId; suffix_attempt = $stage.attempt_id; suffix_fence = [long]$stage.fence; campaign_binding = $Context.bindingRef
         c4_foundation = $State.foundationRef; c4_live = $live['Ref']; successor_route = $routeRef }
     $attempt = Invoke-VLiteS8CampaignRequest $Seams 'suffix' $values $Steps
-    $suffix = Get-VLiteS8CampaignWorkOutcome $attempt.result (Read-VLiteS8CampaignOutput $Seams $attempt $script:VLiteS8CampaignWorkMarker) $State.operationId $plan.tenantId
+    $suffix = $null
+    try { $suffix = Get-VLiteS8CampaignWorkOutcome $attempt.result (Read-VLiteS8CampaignOutput $Seams $attempt $script:VLiteS8CampaignWorkMarker) $State.operationId $plan.tenantId }
+    catch {
+        if ([Array]::IndexOf([string[]]@('Succeeded', 'Failed'), [string]$attempt.result['status']) -lt 0) { throw }
+        $attempt.record.outcome = 'failed'; $attempt.record.reason = "suffix read failed: $($_.Exception.Message)"
+        $transfer.suffixState = $attempt.record.reason
+        return $transfer
+    }
     $attempt.record.outcome = $suffix.outcome; $attempt.record.code = $suffix.code; $attempt.record.reason = $suffix.reason
     $transfer.suffixState = "suffix $($suffix.outcome)"
     if ([string]::Equals($suffix.outcome, 'refused', [StringComparison]::Ordinal)) { $transfer.suffixState = "suffix refused $($suffix.code)" }
@@ -1740,7 +1803,8 @@ function Invoke-VLiteS8Campaign {
     # The campaign (dd009-s8-campaign.md): its inputs checked before any call, then rows 1-2, S8-02, D9's acceptance, the
     # transfer, S8-03, S8-04 and S8-01, then campaign-driver closed, each driven only while its row is undecided. Result is
     # filled as it goes. A stop (a seam's throw, D9's stop, a request step's Unknown start, a contract defect) throws
-    # s8_campaign_stopped: <where>: <message>. S8-01, once a repetition began, is FAIL when a repetition FAILed, else
+    # s8_campaign_stopped: <where>: <message>; F12 contains the suffix's own failures, before its request or in reading a run
+    # of it that ended, in the transfer's suffix state. S8-01, once a repetition began, is FAIL when a repetition FAILed, else
     # INCOMPLETE (N1). Every other undecided row keeps the evidence read for it before the stop (B2): a FAIL its reads
     # already decided, which no later read could undo, stands (ruling 6, the review of 2fe27f76); otherwise, with any
     # evidence it ran, so it is INCOMPLETE with the stop as its reason, and with none it is NOT EXECUTED (reading 4,

@@ -290,15 +290,38 @@ $mutantTable = [ordered]@{
     notActivated = @('$script:VLiteS8CampaignNotActivated = ''vlite.not-activated/1''', '$script:VLiteS8CampaignNotActivated = ''vlite.not-activated/2''')
     routeForm = @('if ($SeedReceiptDigest -cnotmatch ''\A[0-9a-f]{64}\z'') { throw ''s8_campaign_refused: seed receipt digest'' }', 'if ($false) { throw ''s8_campaign_refused: seed receipt digest'' }')
     routeLf = @('$script:VLiteS8CampaignNotActivated + "`n" + $SeedReceiptDigest', '$script:VLiteS8CampaignNotActivated + "`r`n" + $SeedReceiptDigest')
-    # The seed receipt.
-    seedSchemaValue = @('$script:VLiteS8CampaignSeedReceiptSchema = ''vlite.tenant-seed-publish-receipt/2''', '$script:VLiteS8CampaignSeedReceiptSchema = ''vlite.tenant-seed-publish-receipt/1''')
-    seedDecode = @('try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($Product[''seed_receipt''][''bytes'']) } catch { $text = $null }', '$text = [Text.Encoding]::UTF8.GetString($Product[''seed_receipt''][''bytes''])')
-    seedSchema = @('if ($null -eq $value -or -not [string]::Equals([string]$value[''schema''], $script:VLiteS8CampaignSeedReceiptSchema, [StringComparison]::Ordinal) -or', 'if ($null -eq $value -or')
-    seedTenant = @('-not [string]::Equals([string]$value[''tenant_id''], $TenantId, [StringComparison]::Ordinal) -or -not (Test-VLiteS8CampaignIdentity $value $Identity) -or', '-not (Test-VLiteS8CampaignIdentity $value $Identity) -or')
-    seedIdentity = @('-not (Test-VLiteS8CampaignIdentity $value $Identity) -or', '$false -or')
-    seedEpochType = @('($value[''epoch''] -isnot [int] -and $value[''epoch''] -isnot [long]) -or [long]$value[''epoch''] -ne 1 -or', '[long]$value[''epoch''] -ne 1 -or')
-    seedEpoch = @('[long]$value[''epoch''] -ne 1 -or', '[long]$value[''epoch''] -lt 1 -or')
-    seedDigest = @('$value[''seed_receipt_digest''] -isnot [string] -or $value[''seed_receipt_digest''] -cnotmatch ''\A[0-9a-f]{64}\z'') {', '$value[''seed_receipt_digest''] -isnot [string]) {')
+    # The seed receipt (batch 78): seed-receipt.json's exact bytes, their binding, and the intent that names them.
+    seedSchemaValue = @('$script:VLiteS8CampaignSeedReceiptSchema = ''vlite.tenant-seed-receipt/1''', '$script:VLiteS8CampaignSeedReceiptSchema = ''vlite.tenant-seed-receipt/2''')
+    seedMembers = @('''lineage'', ''database_digest'')', '''lineage'')')
+    seedScopeForm = @('try { Assert-VLiteS8C4Schema $scope ''scope'' } catch { throw $refusal }', '$null = $scope')
+    seedTenant = @('-not [string]::Equals([string]$scope[''tenant_id''], $TenantId, [StringComparison]::Ordinal) -or $Identity', '$false -or $Identity')
+    seedIdentityType = @('$TenantId, [StringComparison]::Ordinal) -or $Identity -isnot [Collections.IDictionary] -or', '$TenantId, [StringComparison]::Ordinal) -or')
+    seedIdentity = @('-not (Test-VLiteS8CampaignIdentity $scope $Identity) -or', '$false -or')
+    seedReceiptType = @('$receipt -isnot [Collections.IDictionary] -or $receipt[''bytes''] -isnot [byte[]] -or', '$false -or')
+    seedIntentType = @('$intent -isnot [Collections.IDictionary] -or $intent[''bytes''] -isnot [byte[]] -or', '$false -or')
+    seedName = @('-not [string]::Equals([string]$receipt[''name''], "$($scope[''authority''][''prefix''])seed-origins/v1/$TenantId/seed-receipt.json", [StringComparison]::Ordinal)) {', '$false) {')
+    seedDecode = @('$strict = [Text.UTF8Encoding]::new($false, $true)', '$strict = [Text.UTF8Encoding]::new($false, $false)')
+    seedOperationForm = @('$value[''operation_id''] -cnotmatch ''\A[0-9a-f]{32}\z''', '$value[''operation_id''] -cnotmatch ''\A[0-9a-fA-F]{31,32}\z''')
+    seedConfigurationForm = @('$value[''configuration_digest''] -cnotmatch ''\A[0-9a-f]{64}\z''', '$value[''configuration_digest''] -cnotmatch ''\A[0-9a-fA-F]{63,64}\z''')
+    seedDatabaseForm = @('$value[''database_digest''] -cnotmatch ''\A[0-9a-f]{64}\z''', '$value[''database_digest''] -cnotmatch ''\A[0-9a-fA-F]{63,64}\z''')
+    seedEngineHead = @('if ($text.StartsWith($head, [StringComparison]::Ordinal) -and $text.EndsWith(', 'if ($text.EndsWith(')
+    seedEngineTail = @(' -and $text.EndsWith($tail, [StringComparison]::Ordinal)) {', ') {')
+    seedEngineLf = @('$value[''database_digest''] + ''"}'' + "`n"', '$value[''database_digest''] + ''"}'' + "`r`n"')
+    seedLineageLong = @('$lineage = [UInt64]0', '$lineage = [Int64]0', '-not [UInt64]::TryParse(', '-not [Int64]::TryParse(')
+    seedLineageZero = @('$digits -cnotmatch ''\A[1-9][0-9]{0,19}\z''', '$digits -cnotmatch ''\A(?:0|[1-9][0-9]{0,19})\z''')
+    seedLineageLeadingZero = @('$digits -cnotmatch ''\A[1-9][0-9]{0,19}\z''', '$digits -cnotmatch ''\A[0-9]{1,20}\z''')
+    seedLineageHex = @('-not [string]::Equals($lineage.ToString(''x16'', [Globalization.CultureInfo]::InvariantCulture), [string]$Identity[''lineage''], [StringComparison]::Ordinal)) {', '$false) {')
+    seedLineagePad = @('$lineage.ToString(''x16'', [Globalization.CultureInfo]::InvariantCulture)', '$lineage.ToString(''x'', [Globalization.CultureInfo]::InvariantCulture)')
+    seedLineageDouble = @('-not [string]::Equals($lineage.ToString(''x16'', [Globalization.CultureInfo]::InvariantCulture), [string]$Identity[''lineage''], [StringComparison]::Ordinal)) {',
+        '[double]$digits -ne [double][UInt64]::Parse([string]$Identity[''lineage''], [Globalization.NumberStyles]::AllowHexSpecifier)) {')
+    seedDigestNoLf = @('$digest = Get-VLiteS8Sha256 $receipt[''bytes'']', '$digest = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($text.TrimEnd("`n")))')
+    seedDigestUtf16 = @('$digest = Get-VLiteS8Sha256 $receipt[''bytes'']', '$digest = Get-VLiteS8Sha256 ([Text.Encoding]::Unicode.GetBytes($text))')
+    intentMembers = @('$script:VLiteS8CampaignSeedIntentMembers = @(''schema'', ''tenant_id'', ''installation_id'', ''scope_id'', ''seed_id'',', '$script:VLiteS8CampaignSeedIntentMembers = @(''schema'', ''tenant_id'', ''installation_id'', ''scope_id'',')
+    intentSchema = @('$script:VLiteS8CampaignSeedIntentSchema = ''vlite.seed-absent-intent/1''', '$script:VLiteS8CampaignSeedIntentSchema = ''vlite.seed-absent-intent/2''')
+    intentSchemaType = @('$named[''schema''] -isnot [string] -or', '$false -or')
+    intentSchemaValue = @('-not [string]::Equals($named[''schema''], $script:VLiteS8CampaignSeedIntentSchema, [StringComparison]::Ordinal) -or', '$false -or')
+    intentRef = @(('-not [string]::Equals((ConvertTo-VLiteS8Canonical $named[''seed_receipt'']), (ConvertTo-VLiteS8Canonical ([ordered]@{ etag = $receipt[''etag'']; name = $receipt[''name'']; sha256 = $digest })),' + "`n" + '            [StringComparison]::Ordinal)) {'), '$false) {')
+    intentRefEtag = @('etag = $receipt[''etag'']; name', 'etag = $named[''seed_receipt''][''etag'']; name')
     # transfer-report's line.
     reportCode = @('$null -ne $value[''code''] -or -not [string]::Equals([string]$value[''profile'']', '-not [string]::Equals([string]$value[''profile'']')
     reportProfile = @('-not [string]::Equals([string]$value[''profile''], ''disposable-v1'', [StringComparison]::Ordinal) -or', '$false -or')
@@ -402,7 +425,9 @@ $mutantTable = [ordered]@{
     xferVerdict = @('if (-not $accepted) { $transfer.status = $verdict.status;', 'if (-not $accepted) { $transfer.status = ''FAIL'';')
     workReadiness = @('if ([Array]::IndexOf([string[]]@(''Succeeded'', ''Failed''), [string]$attempt.result[''status'']) -ge 0) {', '$null = $attempt; if ($true) {')
     workRetryRefused = @('if (-not ([string]::Equals($work.outcome, ''refused'', [StringComparison]::Ordinal) -and', 'if (-not ($true -and')
-    workRetryCode = @('[Array]::IndexOf([string[]]$script:VLiteS8CampaignRetryLater, [string]$work.code) -ge 0)) { break }', '$true)) { break }')
+    workRetryCode = @('(Test-VLiteS8CampaignIndeterminate $work.code))) { break }', '$true)) { break }')
+    # F13a: before the fix, only S5's retry-later codes took the next n.
+    workRetryLaterOnly = @('(Test-VLiteS8CampaignIndeterminate $work.code))) { break }', '[Array]::IndexOf([string[]]$script:VLiteS8CampaignRetryLater, [string]$work.code) -ge 0)) { break }')
     workUnrecordedWhere = @('if ([Array]::IndexOf([string[]]@(''landed'', ''unrecorded''), [string]$work.outcome) -ge 0) {', 'if ([Array]::IndexOf([string[]]@(''landed''), [string]$work.outcome) -ge 0) {')
     workVerdictBlocked = @('if ([string]::Equals($work.outcome, ''blocked'', [StringComparison]::Ordinal) -or', 'if ($false -or')
     workVerdictRefused = @('([string]::Equals($work.outcome, ''refused'', [StringComparison]::Ordinal) -and -not (Test-VLiteS8CampaignIndeterminate $work.code))) { $transfer.status = ''FAIL'' }', '$false) { $transfer.status = ''FAIL'' }')
@@ -416,6 +441,14 @@ $mutantTable = [ordered]@{
     suffixRefusedState = @('if ([string]::Equals($suffix.outcome, ''refused'', [StringComparison]::Ordinal)) { $transfer.suffixState = "suffix refused $($suffix.code)" }', 'if ($false) { $transfer.suffixState = "suffix refused $($suffix.code)" }')
     suffixPending = @('if ($null -ne $line[''suffix_pending'']) { $transfer.suffixState = [string]$line[''suffix_pending''] }', 'if ($false) { $transfer.suffixState = [string]$line[''suffix_pending''] }')
     suffixEnded = @('elseif ($line[''ended'']) { $transfer.suffixState = ''ended'' }', 'elseif ($false) { $transfer.suffixState = ''ended'' }')
+    # F12 (coordinator ruling, 2026-12-09): the suffix's own failures are contained; its Unknown start or status still stops.
+    f12Prepare = @('$transfer.suffixState = "suffix $phase failed: $($_.Exception.Message)"', 'throw')
+    f12Phase = @('$phase = ''live''', '$null = ''live''')
+    f12PrepareRecord = @('$Steps.Add([ordered]@{ step = ''suffix''; n = $null;', '$null = ([ordered]@{ step = ''suffix''; n = $null;')
+    f12PrepareReturn = @(('            reason = $transfer.suffixState; evidence = @() })' + "`n" + '        return $transfer'), '            reason = $transfer.suffixState; evidence = @() })')
+    f12ReadTerminal = @('if ([Array]::IndexOf([string[]]@(''Succeeded'', ''Failed''), [string]$attempt.result[''status'']) -lt 0) { throw }', 'if ($false) { throw }')
+    f12Read = @('$attempt.record.outcome = ''failed''; $attempt.record.reason = "suffix read failed: $($_.Exception.Message)"', 'throw')
+    f12Start = @('    $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps', '    try { $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps } catch { $transfer.suffixState = "suffix start failed: $($_.Exception.Message)"; return $transfer }')
     # Rows 9 and 10: the serving read, S8-03 and S8-04.
     receiptWait = @('$script:VLiteS8CampaignReceiptWaitSeconds = 1200', '$script:VLiteS8CampaignReceiptWaitSeconds = 600')
     servingEpoch = @('[string]::Equals([string]$_.event.event, ''writer_image_receipt'', [StringComparison]::Ordinal) -and [long]$_.event.E -eq 2 }) | Select-Object -First 1', '[string]::Equals([string]$_.event.event, ''writer_image_receipt'', [StringComparison]::Ordinal) -and [long]$_.event.E -ge 2 }) | Select-Object -First 1')
@@ -707,6 +740,18 @@ $sourceMutants = [ordered]@{
     # Feed::poll_once's line gains a member: the console reader would read it as an unreadable refusal line again.
     pollPinDrift = @('src/server/control_state.rs', 'json!({"event":"control_state_poll_failed","code":error.code}).to_string(),',
         'json!({"event":"control_state_poll_failed","code":error.code,"status":error.status.as_u16()}).to_string(),')
+    # Batch 78: seed-receipt.json's sources drift; each pin in section 15 is the only thing that can kill its drift.
+    seedOrderDrift = @('src/server/tenant_provisioning/seed.rs', "pub(super) struct SeedReceipt {`n    pub(super) schema: String,`n    pub(super) operation_id: String,`n    pub(super) configuration_digest: String,`n",
+        "pub(super) struct SeedReceipt {`n    pub(super) schema: String,`n    pub(super) configuration_digest: String,`n    pub(super) operation_id: String,`n")
+    seedLineageDrift = @('src/server/tenant_provisioning/seed.rs', "    pub(super) lineage: u64,`n", "    pub(super) lineage: String,`n")
+    seedLfDrift = @('src/server/tenant_provisioning/seed.rs', "    let mut body = serde_json::to_vec(receipt).expect(""serializing to memory cannot fail"");`n    body.push(b'\n');`n",
+        "    let mut body = serde_json::to_vec(receipt).expect(""serializing to memory cannot fail"");`n")
+    seedRefDrift = @('src/server/tenant_provisioning/seed/no_readers_authorization.rs', "        seed_receipt_digest: seed_ref.sha256.clone(),`n", "        seed_receipt_digest: published.seed_receipt_digest.clone(),`n")
+    seedLeafDrift = @('src/server/tenant_provisioning/seed/no_readers_authorization.rs', ('    "seed-receipt.json",' + "`n" + '    "seed-intent.json",' + "`n"), ('    "seed-intent.json",' + "`n" + '    "seed-receipt.json",' + "`n"))
+    # The F1 extras (the CI child's audit): the product's reader admits lineage 0, or lineage_hex drops its padding.
+    seedNonzeroDrift = @('src/server/tenant_provisioning/seed/no_readers_authorization.rs', "    if seed.lineage == 0 || cloud::lineage_hex(seed.lineage) != origin.lineage {`n",
+        "    if cloud::lineage_hex(seed.lineage) != origin.lineage {`n")
+    seedHexDrift = @('src/server/cloud_backup.rs', "    format!(""{lineage:016x}"")`n", "    format!(""{lineage:x}"")`n")
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -2173,11 +2218,12 @@ if ($adminSource.Contains('DRV_WORK_MARKER')) {
     $script:AmendmentA = 'enforced'
 }
 
-# 14. The golden vectors (Python's hashlib): the bootstrap operation's ID and 23(d)'s route receipt digest.
+# 14. The golden vectors (Python's hashlib): the bootstrap operation's ID, and 23(d)'s route receipt digest over the digest
+# of section 15's fixture receipt (batch 78: SHA-256 over its 294 bytes).
 $tenant = '0f1e2d3c4b5a69788796a5b4c3d2e1f0'
 $operation = 'f46dbb99a933d2a976fa4df1cd30c849'
-$seedDigest = '843d40ffa03aec213229ac6e1cdedede0c09d247d28c569c2576eaa93e2054ca'
-$routeDigest = '3ceaf52e1a852a800a9c49552502bd32a3027481d3f9512e5a52057813be7b37'
+$seedDigest = '600171c3f3038183171dbca52500bf19053bfb095b56b3b6518cd7b34221c503'
+$routeDigest = '14bc126614a4a5fd948cebb42a5b6d7eb45da00fc73406f5e4ba04fa242d4926'
 $reportId = '563f0cac5a0c492b4f316460650d3aec8c680fc930994d02f4fefb10f365a013'
 $reportRevision = '305ac8fc2595c216010adf08ae3585b9'
 $bootstrapKey = "vlite-s8-$runId-bootstrap"
@@ -2189,36 +2235,223 @@ foreach ($bad in @($seedDigest.ToUpperInvariant(), $seedDigest.Substring(1), "$s
     Refuses { Get-VLiteS8CampaignRouteReceiptDigest $bad } 'seed receipt digest' 'a seed digest out of form'
 }
 
-# 15. The seed receipt, as campaign-binding's product half carries it: exactly its members, this tenant and run, E=1.
-function New-SeedProduct([scriptblock]$Edit = {}) {
-    $receipt = [ordered]@{ archive_target = "azure:vhas8$runId/s8-data/tenants/t/"; archive_target_sha256 = ('1' * 64); epoch = 1
-        head = [ordered]@{ epoch = 1; sequence = 3 }; installation_id = $identity.installationId; lineage = $identity.lineage; no_readers_approval = ('2' * 64)
-        schema = 'vlite.tenant-seed-publish-receipt/2'; scope_id = $identity.scopeId; seed_id = 'seed-1'; seed_intent = ('3' * 64)
-        seed_receipt_digest = $seedDigest; tenant_id = $tenant; writer_id = ('4' * 32) }
-    & $Edit $receipt
-    return @{ seed_receipt = @{ bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $receipt -Depth 5)); name = 'seed-receipt.json'; etag = '"0x1"' } }
+# 15. The seed receipt (batch 78): seed-receipt.json, the engine's create-only receipt of the seeded database, which
+# campaign-binding's product half carries as its fourth line (vlite.dd009-seed-receipt/1). Decision 23(d)'s digest is
+# SHA-256 over its exact bytes, LF included: the value no_readers_authorization.rs requires the /2 publish receipt to carry
+# as its seed_receipt_digest. Run B (2ab6c08d5013) stopped at its input check because S2's reader took these bytes for the
+# /2 receipt; its real lines, read as phase 2 reads them, are the golden vector.
+function Get-SeedDigest($Product, [string]$Tenant, $Identity, [string]$Label) {
+    # The digest, after asserting that the read did not refuse, so a refusal fails this assertion.
+    $script:SeedRead = $null
+    Same (Get-Failure { $script:SeedRead = Get-VLiteS8CampaignSeedReceiptDigest $Product $Tenant $Identity }) '' "$Label is read"
+    return $script:SeedRead
 }
-Same (Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct) $tenant $identity) $seedDigest 'the seed receipt''s digest'
+$runBLines = [string[]]@(
+    'vlite.dd009-product-binding/1 {"archive":{"account":"vhas82ab6c08d5013","container":"s8-data","endpoint":"https://vhas82ab6c08d5013.blob.core.windows.net","prefix":"tenants/synthetic-1/","resolver_id":"vlite.trusted-store/1"},"archive_target_digest":{"protocol":"vlite.archive-target-sha256/1","value":"9b2580d48935cedbac0934f64fa1d636111fd4e4ec7b81fc8fd887158a075115"},"schema":"vlite.dd009-product-binding/1","scope":{"authority":{"account":"vhas82ab6c08d5013","container":"s8-authority","endpoint":"https://vhas82ab6c08d5013.blob.core.windows.net","prefix":"tenants/synthetic-1/","resolver_id":"vlite.trusted-store/1"},"installation_id":"0da8f3b6e6d69d5b","lineage":"48eb73fb59dc0eeb","operations":{"account":"vhas82ab6c08d5013","container":"s8-control","endpoint":"https://vhas82ab6c08d5013.blob.core.windows.net","prefix":"tenants/synthetic-1/tenant-operations/","resolver_id":"vlite.trusted-store/1"},"scope_id":"s8-scope-2ab6c08d5013","tenant_id":"7268a46c720aaab21bebdf6fc9e71a65"}}',
+    'vlite.dd009-seed-authorization/1 {"byte_length":1574,"bytes_base64":"eyJzY2hlbWEiOiJ2bGl0ZS5zZWVkLW5vLXJlYWRlcnMtYXV0aG9yaXphdGlvbi8xIiwidGVuYW50X2lkIjoiNzI2OGE0NmM3MjBhYWFiMjFiZWJkZjZmYzllNzFhNjUiLCJpbnN0YWxsYXRpb25faWQiOiIwZGE4ZjNiNmU2ZDY5ZDViIiwic2NvcGVfaWQiOiJzOC1zY29wZS0yYWI2YzA4ZDUwMTMiLCJzZWVkX2lkIjoiMzZlOTZlNTc2MzkyNTg4YWQzODJhYjc2MWMzMjA5NDIiLCJsaW5lYWdlIjoiNDhlYjczZmI1OWRjMGVlYiIsImFyY2hpdmVfdGFyZ2V0Ijp7ImFjY291bnQiOiJ2aGFzODJhYjZjMDhkNTAxMyIsImNvbnRhaW5lciI6InM4LWRhdGEiLCJjb29yZGluYXRpb25fY29udGFpbmVyIjoiczgtYXV0aG9yaXR5IiwicHJlZml4IjoidGVuYW50cy9zeW50aGV0aWMtMS8iLCJlbmRwb2ludCI6bnVsbH0sImFyY2hpdmVfdGFyZ2V0X3NoYTI1NiI6IjliMjU4MGQ0ODkzNWNlZGJhYzA5MzRmNjRmYTFkNjM2MTExZmQ0ZTRlYzdiODFmYzhmZDg4NzE1OGEwNzUxMTUiLCJzZWVkX2NvbmZpZ3VyYXRpb25fZGlnZXN0IjoiYWJmOGNlYTYwNmZkZTc2ZTA1Y2ZmMGIyNjBmM2JjZWFjYjRiOWRjZDYwMzEzMzQzMDc1N2YwNWQzMTBmMjE4NSIsIm5vX3JlYWRlcnNfYXBwcm92YWwiOnsic2NoZW1hIjoidmxpdGUuc2VlZC1uby1yZWFkZXJzLWFwcHJvdmFsLzEiLCJtb2RlIjoiYWJzZW50In0sImFwcHJvdmFsX3JlcXVlc3QiOnsibmFtZSI6InRlbmFudHMvc3ludGhldGljLTEvc2VlZC1vcmlnaW5zL3YxLzcyNjhhNDZjNzIwYWFhYjIxYmViZGY2ZmM5ZTcxYTY1L2FwcHJvdmFsLXJlcXVlc3QuanNvbiIsInNoYTI1NiI6IjE3NmNhMjhmODcyNTZmMWJhMjg2NGU0NTNhZDk2YmJhYjE2NzQzYmI4ZDg1ZGQwZWRiNzJjM2YwYzM4ZjEzNDEiLCJldGFnIjoiXCIweDhERjU1QzAzNDE2NjQ3NFwiIn0sInNlZWRfaW50ZW50Ijp7Im5hbWUiOiJ0ZW5hbnRzL3N5bnRoZXRpYy0xL3NlZWQtb3JpZ2lucy92MS83MjY4YTQ2YzcyMGFhYWIyMWJlYmRmNmZjOWU3MWE2NS9zZWVkLWludGVudC5qc29uIiwic2hhMjU2IjoiNGNiZGQ0ZmEyNDEyZTMxNzRmZDE0MGUxNDQ1MGYwZjQ1YWExZGFmMGNjNTI1MGM1M2VkYThjNzgwYmM4ODcxNSIsImV0YWciOiJcIjB4OERGNTVDMDM0M0FFNjQzXCIifSwic2VlZF9yZWNlaXB0Ijp7Im5hbWUiOiJ0ZW5hbnRzL3N5bnRoZXRpYy0xL3NlZWQtb3JpZ2lucy92MS83MjY4YTQ2YzcyMGFhYWIyMWJlYmRmNmZjOWU3MWE2NS9zZWVkLXJlY2VpcHQuanNvbiIsInNoYTI1NiI6ImViMGNkNWJmNmYzZmE2MmViYzliN2ViNzJhMTZkNmI0Y2QwNDFiODU2YTA0YmE4ZDdlMjMwNDFmMDg2ZTExODgiLCJldGFnIjoiXCIweDhERjU1QzAzNDI4MTA2OFwiIn0sInNlZWRfcHVibGlzaF9yZWNlaXB0Ijp7Im5hbWUiOiJ0ZW5hbnRzL3N5bnRoZXRpYy0xL3NlZWQtb3JpZ2lucy92MS83MjY4YTQ2YzcyMGFhYWIyMWJlYmRmNmZjOWU3MWE2NS9zZWVkLXB1Ymxpc2gtcmVjZWlwdC5qc29uIiwic2hhMjU2IjoiYzZlNmZkMWNhOGRmNTFkNzA0NjliODc4NTYyMGY5OTJiYmI4OTk2NjFiN2JlYjgwMWY3ZmQxYzk2YTY3ODQ5YSIsImV0YWciOiJcIjB4OERGNTVDMDM0NjUyRUVCXCIifX0=","etag":"\"0x8DF55C0348886FA\"","name":"tenants/synthetic-1/seed-origins/v1/7268a46c720aaab21bebdf6fc9e71a65/no-readers-authorization.json","raw_sha256":"72a22ab75bfc8b0bdf1290d8384f01eca9feaa72e99f41291e32c52e4ba51319","schema":"vlite.dd009-seed-authorization/1","tenant_id":"7268a46c720aaab21bebdf6fc9e71a65"}',
+    'vlite.dd009-seed-intent/1 {"byte_length":1194,"bytes_base64":"eyJzY2hlbWEiOiJ2bGl0ZS5zZWVkLWFic2VudC1pbnRlbnQvMSIsInRlbmFudF9pZCI6IjcyNjhhNDZjNzIwYWFhYjIxYmViZGY2ZmM5ZTcxYTY1IiwiaW5zdGFsbGF0aW9uX2lkIjoiMGRhOGYzYjZlNmQ2OWQ1YiIsInNjb3BlX2lkIjoiczgtc2NvcGUtMmFiNmMwOGQ1MDEzIiwic2VlZF9pZCI6IjM2ZTk2ZTU3NjM5MjU4OGFkMzgyYWI3NjFjMzIwOTQyIiwibGluZWFnZSI6IjQ4ZWI3M2ZiNTlkYzBlZWIiLCJhcmNoaXZlX3RhcmdldCI6eyJhY2NvdW50IjoidmhhczgyYWI2YzA4ZDUwMTMiLCJjb250YWluZXIiOiJzOC1kYXRhIiwiY29vcmRpbmF0aW9uX2NvbnRhaW5lciI6InM4LWF1dGhvcml0eSIsInByZWZpeCI6InRlbmFudHMvc3ludGhldGljLTEvIiwiZW5kcG9pbnQiOm51bGx9LCJhcmNoaXZlX3RhcmdldF9zaGEyNTYiOiI5YjI1ODBkNDg5MzVjZWRiYWMwOTM0ZjY0ZmExZDYzNjExMWZkNGU0ZWM3YjgxZmM4ZmQ4ODcxNThhMDc1MTE1Iiwic2VlZF9jb25maWd1cmF0aW9uX2RpZ2VzdCI6ImFiZjhjZWE2MDZmZGU3NmUwNWNmZjBiMjYwZjNiY2VhY2I0YjlkY2Q2MDMxMzM0MzA3NTdmMDVkMzEwZjIxODUiLCJkYXRhYmFzZV9kaWdlc3QiOiI1YjIyMjkyZWE4MjlkZDAyMTA3MjIxNDI1YjE3YjJlOTc5MWRjMmQ0OTRlYjA4NDRjOTAzOWNmNjQ0YjVmMGFlIiwibm9fcmVhZGVyc19hcHByb3ZhbCI6eyJzY2hlbWEiOiJ2bGl0ZS5zZWVkLW5vLXJlYWRlcnMtYXBwcm92YWwvMSIsIm1vZGUiOiJhYnNlbnQifSwiYXBwcm92YWxfcmVxdWVzdCI6eyJuYW1lIjoidGVuYW50cy9zeW50aGV0aWMtMS9zZWVkLW9yaWdpbnMvdjEvNzI2OGE0NmM3MjBhYWFiMjFiZWJkZjZmYzllNzFhNjUvYXBwcm92YWwtcmVxdWVzdC5qc29uIiwic2hhMjU2IjoiMTc2Y2EyOGY4NzI1NmYxYmEyODY0ZTQ1M2FkOTZiYmFiMTY3NDNiYjhkODVkZDBlZGI3MmMzZjBjMzhmMTM0MSIsImV0YWciOiJcIjB4OERGNTVDMDM0MTY2NDc0XCIifSwic2VlZF9yZWNlaXB0Ijp7Im5hbWUiOiJ0ZW5hbnRzL3N5bnRoZXRpYy0xL3NlZWQtb3JpZ2lucy92MS83MjY4YTQ2YzcyMGFhYWIyMWJlYmRmNmZjOWU3MWE2NS9zZWVkLXJlY2VpcHQuanNvbiIsInNoYTI1NiI6ImViMGNkNWJmNmYzZmE2MmViYzliN2ViNzJhMTZkNmI0Y2QwNDFiODU2YTA0YmE4ZDdlMjMwNDFmMDg2ZTExODgiLCJldGFnIjoiXCIweDhERjU1QzAzNDI4MTA2OFwiIn19","etag":"\"0x8DF55C0343AE643\"","name":"tenants/synthetic-1/seed-origins/v1/7268a46c720aaab21bebdf6fc9e71a65/seed-intent.json","raw_sha256":"4cbdd4fa2412e3174fd140e14450f0f45aa1daf0cc5250c53eda8c780bc88715","schema":"vlite.dd009-seed-intent/1","tenant_id":"7268a46c720aaab21bebdf6fc9e71a65"}',
+    'vlite.dd009-seed-receipt/1 {"byte_length":296,"bytes_base64":"eyJzY2hlbWEiOiJ2bGl0ZS50ZW5hbnQtc2VlZC1yZWNlaXB0LzEiLCJvcGVyYXRpb25faWQiOiIzNmU5NmU1NzYzOTI1ODhhZDM4MmFiNzYxYzMyMDk0MiIsImNvbmZpZ3VyYXRpb25fZGlnZXN0IjoiYWJmOGNlYTYwNmZkZTc2ZTA1Y2ZmMGIyNjBmM2JjZWFjYjRiOWRjZDYwMzEzMzQzMDc1N2YwNWQzMTBmMjE4NSIsImxpbmVhZ2UiOjUyNTQ0MjA5MTM2MzkzOTUwNTEsImRhdGFiYXNlX2RpZ2VzdCI6IjViMjIyOTJlYTgyOWRkMDIxMDcyMjE0MjViMTdiMmU5NzkxZGMyZDQ5NGViMDg0NGM5MDM5Y2Y2NDRiNWYwYWUifQo=","etag":"\"0x8DF55C034281068\"","name":"tenants/synthetic-1/seed-origins/v1/7268a46c720aaab21bebdf6fc9e71a65/seed-receipt.json","raw_sha256":"eb0cd5bf6f3fa62ebc9b7eb72a16d6b4cd041b856a04ba8d7e23041f086e1188","schema":"vlite.dd009-seed-receipt/1","tenant_id":"7268a46c720aaab21bebdf6fc9e71a65"}')
+$runBTenant = '7268a46c720aaab21bebdf6fc9e71a65'
+$runBIdentity = [ordered]@{ installationId = '0da8f3b6e6d69d5b'; scopeId = 's8-scope-2ab6c08d5013'; lineage = '48eb73fb59dc0eeb' }
+$runBDigest = 'eb0cd5bf6f3fa62ebc9b7eb72a16d6b4cd041b856a04ba8d7e23041f086e1188'
+$runBProduct = ConvertFrom-VLiteS8C4ProductLines $runBLines
+$runBReceipt = [byte[]]$runBProduct.seed_receipt.bytes
+Same "$($runBReceipt.Length) $(Get-VLiteS8Sha256 $runBReceipt) $($runBReceipt[$runBReceipt.Length - 1])" "296 $runBDigest 10" 'run B''s seed-receipt.json: its 296 bytes, ending in LF'
+Same (Get-SeedDigest $runBProduct $runBTenant $runBIdentity 'run B''s product half') $runBDigest 'run B''s seed receipt digest: SHA-256 over its exact bytes'
+Same (Get-VLiteS8CampaignRouteReceiptDigest $runBDigest) '659c06e53a40a8a6917c32c102bd0efcbc5b49ecaa0ccc15670f5fd77740b7c3' 'run B''s route receipt digest (Python''s hashlib)'
+# Its sources. seed.rs writes seed-receipt.json create-only: serde_json's compact form of SeedReceipt's five members in
+# their declaration order, its lineage a u64, then LF. WP-B1 retains those bytes as the second of its five objects, at the
+# authority's seed-origins/v1/<tenant>/seed-receipt.json; the seed intent names that object, and the /2 publish receipt's
+# seed_receipt_digest is the reference's SHA-256, its blob's (no_readers_authorization.rs).
+$seedSource = Read-Source 'src/server/tenant_provisioning/seed.rs'
+$nraSource = Read-Source 'src/server/tenant_provisioning/seed/no_readers_authorization.rs'
+function Get-RustFields([string]$Text, [string]$Signature) {
+    # The field names of the struct whose line starts with $Signature, in their declaration order, digits included (section
+    # 13b's Get-RustMembers sorts them and reads none with a digit, such as sha256).
+    return (@([regex]::Matches((Get-RustBody $Text $Signature), '(?m)^    (?:pub(?:\([^)]*\))? )?([a-z][a-z0-9_]*): ') | ForEach-Object { $_.Groups[1].Value }) -join ',')
+}
+Assert $seedSource.Contains("pub(super) const RECEIPT_SCHEMA: &str = ""$($script:VLiteS8CampaignSeedReceiptSchema)"";`n") 'seed-receipt.json''s schema'
+$receiptStruct = Get-RustBody $seedSource 'pub(super) struct SeedReceipt {'
+Same (Get-RustFields $seedSource 'pub(super) struct SeedReceipt {') ($script:VLiteS8CampaignSeedReceiptMembers -join ',') 'SeedReceipt''s members, in their declaration order'
+Assert $receiptStruct.Contains("    pub(super) lineage: u64,`n") 'its lineage is a u64'
+Assert (Get-RustBody $seedSource 'fn create_receipt(').Contains(("    let mut body = serde_json::to_vec(receipt).expect(""serializing to memory cannot fail"");`n" +
+    "    body.push(b'\n');`n")) 'its bytes: serde_json''s compact form, then LF'
+Assert $nraSource.Contains(("const LEAVES: [&str; 5] = [`n" + '    "approval-request.json",' + "`n" + '    "seed-receipt.json",' + "`n")) 'WP-B1''s second object is seed-receipt.json'
+Assert $nraSource.Contains('    LEAVES.map(|leaf| format!("{prefix}seed-origins/v1/{tenant}/{leaf}"))') 'at <prefix>seed-origins/v1/<tenant>/'
+Assert $nraSource.Contains('    let seed_ref = retain(store.as_ref(), &paths[1], &seed_bytes)?;') 'retained as the engine wrote them'
+Assert $nraSource.Contains("            sha256: sha256_hex(&blob.bytes),`n") 'a reference''s sha256 is its blob''s'
+Assert ($nraSource.Contains("        schema: ""$($script:VLiteS8CampaignSeedIntentSchema)"".into(),`n") -and $nraSource.Contains("        seed_receipt: seed_ref.clone(),`n")) 'the seed intent names it'
+Assert $nraSource.Contains("        seed_receipt_digest: seed_ref.sha256.clone(),`n") 'the /2 publish receipt''s seed_receipt_digest is its SHA-256 (decision 23(d))'
+Same (Get-RustFields $nraSource 'struct Intent {') ($script:VLiteS8CampaignSeedIntentMembers -join ',') 'the seed intent''s members, in their declaration order'
+Same (Get-RustFields (Read-Source 'src/server/reader_apply/closure.rs') 'pub(in crate::server) struct ObjectRef {') 'name,sha256,etag' 'a reference''s members'
+# The fixture: this run's seed receipt as the engine writes it, its lineage the identity's (0123456789abcdef as a u64), the
+# seed intent naming it, and the product half campaign-binding prints for them, read as phase 2 reads it. Section 14's
+# digest is over the receipt's 294 bytes.
+$seedOrigins = "authority/seed-origins/v1/$tenant/"
+$seedOperation = '2a86946d68dedbf501061905a9466239'
+function New-SeedReceiptText([string]$Lineage = '81985529216486895') {
+    return ('{"schema":"vlite.tenant-seed-receipt/1","operation_id":"' + $seedOperation + '","configuration_digest":"' + ('ab' * 32) + '","lineage":' + $Lineage +
+        ',"database_digest":"' + ('cd' * 32) + '"}' + "`n")
+}
+function New-SeedIntent([byte[]]$Receipt, [scriptblock]$Edit = {}, [string]$Lineage = '0123456789abcdef') {
+    $intent = [ordered]@{ schema = 'vlite.seed-absent-intent/1'; tenant_id = $tenant; installation_id = $identity.installationId; scope_id = $identity.scopeId
+        seed_id = $seedOperation; lineage = $Lineage
+        archive_target = [ordered]@{ account = "vhas8$runId"; container = 's8-data'; coordination_container = 's8-authority'; prefix = 'authority/'; endpoint = $null }
+        archive_target_sha256 = ('1' * 64); seed_configuration_digest = ('ab' * 32); database_digest = ('cd' * 32)
+        no_readers_approval = [ordered]@{ schema = 'vlite.seed-no-readers-approval/1'; mode = 'absent' }
+        approval_request = [ordered]@{ name = "${seedOrigins}approval-request.json"; sha256 = ('2' * 64); etag = '"0x8DD1"' }
+        seed_receipt = [ordered]@{ name = "${seedOrigins}seed-receipt.json"; sha256 = (Get-VLiteS8Sha256 $Receipt); etag = '"0x8DD2"' } }
+    & $Edit $intent
+    return $intent
+}
+function New-SeedObjectLine([string]$Marker, [string]$Leaf, [byte[]]$Bytes, [string]$Etag) {
+    return ($Marker + ' ' + (ConvertTo-VLiteS8C4Canonical ([ordered]@{ byte_length = $Bytes.Length; bytes_base64 = [Convert]::ToBase64String($Bytes); etag = $Etag
+        name = "$seedOrigins$Leaf"; raw_sha256 = (Get-VLiteS8Sha256 $Bytes); schema = $Marker; tenant_id = $tenant })))
+}
+function New-SeedProduct([byte[]]$Receipt = $null, [scriptblock]$Intent = {}, [string]$Lineage = '0123456789abcdef', [byte[]]$IntentBytes = $null) {
+    if ($null -eq $Receipt) { $Receipt = [Text.Encoding]::ASCII.GetBytes((New-SeedReceiptText)) }
+    if ($null -eq $IntentBytes) { $IntentBytes = [Text.Encoding]::ASCII.GetBytes((ConvertTo-VLiteS8Canonical (New-SeedIntent $Receipt $Intent $Lineage))) }
+    $store = { param([string]$Container, [string]$Prefix)
+        [ordered]@{ account = "vhas8$runId"; container = $Container; endpoint = "https://vhas8$runId.blob.core.windows.net"; prefix = $Prefix; resolver_id = 'vlite.trusted-store/1' } }
+    $binding = [ordered]@{ archive = (& $store 's8-data' 'authority/'); archive_target_digest = [ordered]@{ protocol = 'vlite.archive-target-sha256/1'; value = ('1' * 64) }
+        schema = 'vlite.dd009-product-binding/1'
+        scope = [ordered]@{ authority = (& $store 's8-authority' 'authority/'); installation_id = $identity.installationId; lineage = $Lineage
+            operations = (& $store 's8-control' 'authority/tenant-operations/'); scope_id = $identity.scopeId; tenant_id = $tenant } }
+    $authorization = [Text.Encoding]::ASCII.GetBytes('{"schema":"vlite.seed-no-readers-authorization/1"}')
+    return (ConvertFrom-VLiteS8C4ProductLines ([string[]]@(('vlite.dd009-product-binding/1 ' + (ConvertTo-VLiteS8C4Canonical $binding)),
+        (New-SeedObjectLine 'vlite.dd009-seed-authorization/1' 'no-readers-authorization.json' $authorization '"0x8DD3"'),
+        (New-SeedObjectLine 'vlite.dd009-seed-intent/1' 'seed-intent.json' $IntentBytes '"0x8DD4"'),
+        (New-SeedObjectLine 'vlite.dd009-seed-receipt/1' 'seed-receipt.json' $Receipt '"0x8DD2"'))))
+}
+function Edit-SeedProduct([scriptblock]$Edit) { $product = New-SeedProduct; & $Edit $product; return $product }
+$seedText = New-SeedReceiptText
+$seedBytes = [Text.Encoding]::ASCII.GetBytes($seedText)
+Same "$($seedBytes.Length) $(Get-VLiteS8Sha256 $seedBytes)" "294 $seedDigest" 'the fixture''s receipt is the 294 bytes Python hashed'
+$seedProduct = New-SeedProduct
+Same "$($seedProduct.GetType().Name) $($seedProduct.scope -is [Collections.IDictionary]) $($seedProduct.seed_receipt.bytes -is [byte[]]) $($seedProduct.seed_receipt.name)" "Hashtable True True ${seedOrigins}seed-receipt.json" 'the product half, as ConvertFrom-VLiteS8C4ProductLines returns it'
+Same (Get-SeedDigest $seedProduct $tenant $identity 'the fixture''s product half') $seedDigest 'the fixture''s seed receipt digest'
+# The receipt's own bytes: anything but the engine's exact form of exactly its members refuses. The intent names each, so
+# only the receipt's form decides. The /2 publish receipt is what run B's check expected.
+$configurationDigest = 'ab' * 32
+$databaseDigest = 'cd' * 32
+$slashTwo = '{"archive_target":"azure:vhas8' + $runId + '/s8-data/tenants/t/","archive_target_sha256":"' + ('1' * 64) + '","epoch":1,"head":{"epoch":1,"sequence":3},' +
+    '"installation_id":"' + $identity.installationId + '","lineage":"' + $identity.lineage + '","no_readers_approval":"' + ('2' * 64) + '",' +
+    '"schema":"vlite.tenant-seed-publish-receipt/2","scope_id":"' + $identity.scopeId + '","seed_id":"seed-1","seed_intent":"' + ('3' * 64) + '",' +
+    '"seed_receipt_digest":"' + $seedDigest + '","tenant_id":"' + $tenant + '","writer_id":"' + ('4' * 32) + '"}'
 foreach ($case in @(
-        @({ param($r) $r.schema = 'vlite.tenant-seed-publish-receipt/1' }, 'another schema'),
-        @({ param($r) $r.tenant_id = ('f' * 32) }, 'another tenant'),
-        @({ param($r) $r.installation_id = 'ffffffffffffffff' }, 'another installation'),
-        @({ param($r) $r.scope_id = 'scope-2' }, 'another scope'),
-        @({ param($r) $r.lineage = 'fedcba9876543210' }, 'another lineage'),
-        @({ param($r) $r.epoch = 2 }, 'a seed at E=2'),
-        @({ param($r) $r.epoch = '1' }, 'an epoch as text'),
-        @({ param($r) $r.seed_receipt_digest = $seedDigest.ToUpperInvariant() }, 'an uppercase digest'),
-        @({ param($r) $r.seed_receipt_digest = 7 }, 'a digest that is not text'),
-        @({ param($r) $r.extra = 1 }, 'an extra member'),
-        @({ param($r) $r.Remove('writer_id') }, 'a missing member'))) {
-    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct $case[0]) $tenant $identity } 'seed receipt' $case[1]
+        @($slashTwo, 'the /2 publish receipt'),
+        @($seedText.Replace('vlite.tenant-seed-receipt/1', 'vlite.tenant-seed-receipt/2'), 'another schema'),
+        @($seedText.Replace(',"database_digest":"' + $databaseDigest + '"', ''), 'a missing member'),
+        @($seedText.Replace('"}' + "`n", '","extra":1}' + "`n"), 'an extra member'),
+        @($seedText.Replace('"}' + "`n", '","database_digest":"' + $databaseDigest + '"}' + "`n"), 'a member twice'),
+        @(('{"operation_id":"' + $seedOperation + '","schema":"vlite.tenant-seed-receipt/1","configuration_digest":"' + $configurationDigest +
+            '","lineage":81985529216486895,"database_digest":"' + $databaseDigest + '"}' + "`n"), 'its members in another order'),
+        @($seedText.Replace('","', '", "'), 'whitespace between members'),
+        @($seedText.Replace("`n", "`r`n"), 'CRLF'),
+        @($seedText.Replace("`n", ' '), 'a space for its LF'),
+        @($seedText.Replace("`n", "`r"), 'a CR for its LF'),
+        @($seedText.Substring(0, $seedText.Length - 1), 'no LF'),
+        @($seedText + "`n", 'two LFs'),
+        @($seedText.Replace($seedOperation, $seedOperation.ToUpperInvariant()), 'an uppercase operation ID'),
+        @($seedText.Replace($seedOperation, $seedOperation.Substring(1)), 'an operation ID of 31 hex'),
+        @($seedText.Replace($configurationDigest, $configurationDigest.ToUpperInvariant()), 'an uppercase configuration digest'),
+        @($seedText.Replace($configurationDigest, $configurationDigest.Substring(1)), 'a configuration digest of 63 hex'),
+        @($seedText.Replace($databaseDigest, $databaseDigest.ToUpperInvariant()), 'an uppercase database digest'),
+        @($seedText.Replace($databaseDigest, $databaseDigest.Substring(1)), 'a database digest of 63 hex'),
+        @($seedText.Replace('81985529216486895', '81985529216486896'), 'a lineage one above the identity''s'),
+        @($seedText.Replace('81985529216486895', '81985529216486894'), 'a lineage one below it'),
+        @($seedText.Replace('81985529216486895', '"0123456789abcdef"'), 'the lineage as hex text'),
+        @($seedText.Replace('81985529216486895', '"81985529216486895"'), 'the lineage as decimal text'),
+        @($seedText.Replace('81985529216486895', '081985529216486895'), 'the lineage with a leading zero'),
+        @($seedText.Replace('81985529216486895', '81985529216486895.0'), 'the lineage with a fraction'),
+        @($seedText.Replace('81985529216486895', '8.1985529216486895e16'), 'the lineage with an exponent'))) {
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct ([Text.Encoding]::UTF8.GetBytes([string]$case[0]))) $tenant $identity } 'seed receipt' "a receipt: $($case[1])"
 }
-$seedBytes = [byte[]](New-SeedProduct).seed_receipt.bytes
-$seedBytes[[Text.Encoding]::ASCII.GetString($seedBytes).IndexOf('seed-1', [StringComparison]::Ordinal) + 5] = 0xFF
-Refuses { Get-VLiteS8CampaignSeedReceiptDigest @{ seed_receipt = @{ bytes = $seedBytes } } $tenant $identity } 'seed receipt' 'a receipt that is not UTF-8 inside a string'
-foreach ($bad in @($null, @{}, @{ seed_receipt = @{ bytes = 'text' } }, @{ seed_receipt = @{ bytes = [byte[]](0x7B, 0xFF, 0x7D) } })) {
-    Refuses { Get-VLiteS8CampaignSeedReceiptDigest $bad $tenant $identity } 'seed receipt' 'an unreadable product half'
+$notUtf8 = [byte[]]$seedBytes.Clone()
+$notUtf8[$seedText.IndexOf('tenant-seed', [StringComparison]::Ordinal)] = 0xFF
+foreach ($case in @(@([byte[]](@(0xEF, 0xBB, 0xBF) + $seedBytes), 'a receipt after a byte order mark'), @($notUtf8, 'a receipt that is not UTF-8'))) {
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct ([byte[]]$case[0])) $tenant $identity } 'seed receipt' $case[1]
 }
+# The product half's binding: its scope this tenant and run identity in C4's form, the receipt where WP-B1 keeps it, and
+# both objects' bytes.
+foreach ($case in @(
+        @({ param($p) $p.scope.tenant_id = ('f' * 32) }, 'a scope of another tenant'),
+        @({ param($p) $p.scope.installation_id = 'ffffffffffffffff' }, 'a scope of another installation'),
+        @({ param($p) $p.scope.scope_id = 'scope-2' }, 'another scope'),
+        @({ param($p) $p.scope.lineage = 'fedcba9876543210' }, 'a scope of another lineage'),
+        @({ param($p) $p.scope.authority.resolver_id = 'vlite.trusted-store/2' }, 'a scope out of C4''s form'),
+        @({ param($p) $p.scope = 'scope' }, 'a scope that is not a map'),
+        @({ param($p) $p.Remove('scope') }, 'no scope'),
+        @({ param($p) $p.seed_receipt.bytes = [int[]]@($p.seed_receipt.bytes) }, 'receipt bytes that are not bytes'),
+        @({ param($p) $p.seed_intent.bytes = [int[]]@($p.seed_intent.bytes) }, 'intent bytes that are not bytes'),
+        @({ param($p) $p.seed_intent.bytes = [Text.Encoding]::ASCII.GetString($p.seed_intent.bytes) }, 'intent bytes as text'),
+        @({ param($p) $p.seed_receipt = 'seed-receipt.json' }, 'a receipt that is not a map'),
+        @({ param($p) $p.Remove('seed_receipt') }, 'no receipt'),
+        @({ param($p) $p.Remove('seed_intent') }, 'no intent'))) {
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (Edit-SeedProduct $case[0]) $tenant $identity } 'seed receipt' $case[1]
+}
+foreach ($name in @("${seedOrigins}seed-publish-receipt.json", "authority/seed-origins/v1/$('f' * 32)/seed-receipt.json", "other/seed-origins/v1/$tenant/seed-receipt.json",
+        "authority/seed-origins/v2/$tenant/seed-receipt.json", "${seedOrigins}SEED-RECEIPT.json")) {
+    # The intent names the same object, so only the receipt's place decides.
+    $named = New-SeedProduct -Intent ([scriptblock]::Create("param(`$i) `$i.seed_receipt.name = '$name'"))
+    $named.seed_receipt.name = $name
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest $named $tenant $identity } 'seed receipt' "a receipt at $name"
+}
+Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct) ('f' * 32) $identity } 'seed receipt' 'the product half, for another tenant'
+foreach ($field in @('installationId', 'scopeId', 'lineage')) {
+    $other = [ordered]@{ installationId = $identity.installationId; scopeId = $identity.scopeId; lineage = $identity.lineage }
+    $other[$field] = (@{ installationId = 'ffffffffffffffff'; scopeId = 'scope-2'; lineage = 'fedcba9876543210' })[$field]
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct) $tenant $other } 'seed receipt' "the product half, for another run's $field"
+}
+foreach ($bad in @($null, 'text', @{})) { Refuses { Get-VLiteS8CampaignSeedReceiptDigest $bad $tenant $identity } 'seed receipt' 'an unreadable product half' }
+foreach ($bad in @($null, 'identity')) { Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct) $tenant $bad } 'seed receipt' 'a run identity that is not a map' }
+# The seed intent names exactly these bytes: its schema and exactly its members, and its seed_receipt reference exactly
+# the receipt's name, ETag and digest (no_readers_authorization.rs check_ref).
+foreach ($case in @(
+        @({ param($i) $i.schema = 'vlite.seed-absent-intent/2' }, 'an intent of another schema'),
+        @({ param($i) $i.schema = @('vlite.seed-absent-intent/1') }, 'an intent schema in an array'),
+        @({ param($i) $i.Remove('seed_id') }, 'an intent without a member'),
+        @({ param($i) $i.extra = 1 }, 'an intent with an extra member'),
+        @({ param($i) $i.seed_receipt.sha256 = ('0' * 64) }, 'an intent naming other bytes'),
+        @({ param($i) $i.seed_receipt.name = "${seedOrigins}seed-receipt-2.json" }, 'an intent naming another object'),
+        @({ param($i) $i.seed_receipt.etag = '"0x8DD9"' }, 'an intent naming another ETag'),
+        @({ param($i) $i.seed_receipt.extra = 'x' }, 'a reference with an extra member'),
+        @({ param($i) $i.seed_receipt.Remove('etag') }, 'a reference without its ETag'),
+        @({ param($i) $i.seed_receipt.sha256 = @($i.seed_receipt.sha256) }, 'a reference digest in an array'),
+        @({ param($i) $i.seed_receipt = $null }, 'no reference'))) {
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct -Intent $case[0]) $tenant $identity } 'seed receipt' $case[1]
+}
+$intentText = ConvertTo-VLiteS8Canonical (New-SeedIntent $seedBytes)
+$intentNotUtf8 = [Text.Encoding]::ASCII.GetBytes($intentText)
+$intentNotUtf8[$intentText.IndexOf($seedOperation, [StringComparison]::Ordinal)] = 0xFF
+foreach ($case in @(@($intentNotUtf8, 'an intent that is not UTF-8'), @([Text.Encoding]::ASCII.GetBytes($intentText.Replace('"seed_id":', '"seed_id":"x","seed_id":')), 'an intent with a member twice'),
+        @([Text.Encoding]::ASCII.GetBytes('[]'), 'an intent that is not an object'))) {
+    Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct -IntentBytes ([byte[]]$case[0])) $tenant $identity } 'seed receipt' $case[1]
+}
+# The lineage over the whole u64 range (seed.rs: lineage: u64; a uniformly random nonzero u64, format.rs, so about half of
+# all runs are at or above 2^63): exact on both shells, never read through a JSON number (pwsh reads one at or above 2^63
+# as a BigInteger, Windows PowerShell 5.1 as a Decimal) and never as a signed long. Each value's digest is Python's.
+foreach ($case in @(
+        @('0020000000000001', '9007199254740993', 'bfecda188f830c8de4f3752105502103b21a5d21ffd0c37684898677d0fe6898', @('9007199254740992', '9007199254740994')),
+        @('8000000000000000', '9223372036854775808', '8c2f2bfa52fad3e0e21649751fcb9a57cc199c6949c6da03642d3bc1c9dc542a', @('9223372036854775807', '-9223372036854775808', '9223372036854775809')),
+        @('8000000000000001', '9223372036854775809', '1870db1455c815ab1debf0588b655c905ece42c7f05bea18bcc655936d84a507', @('9223372036854775808', '-9223372036854775807')),
+        @('ffffffffffffffff', '18446744073709551615', '57ce6c936428a3e414985681fdcd253b9e8796ee4f0a496389a4ebb391937309', @('18446744073709551614', '18446744073709551616', '99999999999999999999', '-1')))) {
+    $high = [ordered]@{ installationId = $identity.installationId; scopeId = $identity.scopeId; lineage = $case[0] }
+    $highProduct = New-SeedProduct ([Text.Encoding]::ASCII.GetBytes((New-SeedReceiptText $case[1]))) -Lineage $case[0]
+    Same (Get-SeedDigest $highProduct $tenant $high "lineage $($case[0])") $case[2] "lineage $($case[0]) is $($case[1])"
+    foreach ($wrong in $case[3]) {
+        Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct ([Text.Encoding]::ASCII.GetBytes((New-SeedReceiptText $wrong))) -Lineage $case[0]) $tenant $high } 'seed receipt' "lineage $($case[0]) is not $wrong"
+    }
+}
+# As the product's reader checks it (no_readers_authorization.rs; the CI child's audit, F1): a nonzero u64 whose 16-hex
+# form, cloud_backup.rs lineage_hex, is the run's lineage.
+Assert $nraSource.Contains("    if seed.lineage == 0 || cloud::lineage_hex(seed.lineage) != origin.lineage {`n") 'the product''s reader refuses lineage 0 and binds its 16-hex form'
+Assert (Read-Source 'src/server/cloud_backup.rs').Contains("pub(super) fn lineage_hex(lineage: u64) -> String {`n    format!(""{lineage:016x}"")`n}`n") 'lineage_hex: 16 lowercase hex'
+$zero = [ordered]@{ installationId = $identity.installationId; scopeId = $identity.scopeId; lineage = '0000000000000000' }
+Refuses { Get-VLiteS8CampaignSeedReceiptDigest (New-SeedProduct ([Text.Encoding]::ASCII.GetBytes((New-SeedReceiptText '0'))) -Lineage '0000000000000000') $tenant $zero } 'seed receipt' 'lineage 0, which the product''s reader refuses'
+$one = [ordered]@{ installationId = $identity.installationId; scopeId = $identity.scopeId; lineage = '0000000000000001' }
+$oneBytes = [Text.Encoding]::ASCII.GetBytes((New-SeedReceiptText '1'))
+Same (Get-SeedDigest (New-SeedProduct $oneBytes -Lineage '0000000000000001') $tenant $one 'lineage 1') (Get-VLiteS8Sha256 $oneBytes) 'lineage 1, the least it admits'
 
 # 16. transfer-report's line (amendment A): the bootstrap's acknowledgement and target, in campaign-binding's grammar.
 function New-ReportValue {
@@ -2305,7 +2538,7 @@ Assert ($longReport.Length -gt 16384) 'the long line is over MAX_LINE'
 $campaignPlan = [ordered]@{ runId = $runId; tenantId = $tenant; environmentId = $script:VLiteS8EnvironmentId; image = [ordered]@{ reference = $script:Fx.image }
     resources = (Get-VLiteS8PlanResources $runId) }
 function Copy-Map($Map) { $copy = [ordered]@{}; foreach ($key in @($Map.Keys)) { $copy[$key] = $Map[$key] }; return $copy }
-$requestSha = '561c14eb4a47e8e2d4049f514a45fe5465ae2eaf97bd219c4ba71f18b42e5862'
+$requestSha = 'cfcd1c74b015cf4ffb152a190928bce53e764a1e9a310bba7a7eb310b96ce4a2'
 $requestBytes = New-VLiteS8CampaignTransferRequest $report $campaignPlan $routeDigest $bootstrapKey
 Same "$($requestBytes.Length) $(Get-VLiteS8Sha256 $requestBytes)" "1023 $requestSha" 'xfer''s TransferRequest, byte for byte'
 $upper = Copy-Map $campaignPlan; $upper.environmentId = $script:VLiteS8EnvironmentId.ToUpperInvariant()
@@ -2947,6 +3180,8 @@ $campaignSeams = @{
     }
     ReadOutput = { param($Request)
         $script:CW.outputs.Add($Request)
+        # F12: the world's readThrow knob on a step's script item makes the harness's read of that run throw.
+        if ($null -ne $script:CW.current.readThrow) { throw $script:CW.current.readThrow }
         $count = $script:CW.outputs.Count
         $line = $script:CW.current.line
         $script:CW.refs.Add("query-$count")
@@ -3048,6 +3283,7 @@ $campaignSeams = @{
     }
     CollectLive = { param($Stage)
         $script:CW.live.Add($Stage)
+        if ($null -ne $script:CW.liveThrow) { throw $script:CW.liveThrow }
         if ($script:CW.liveBroken) { return @{ Bytes = [byte[]]@() } }
         return @{ Ref = @{ name = 'objects/' + ('c' * 64); raw_sha256 = ('c' * 64); byte_length = [long]64; media_type = 'application/json'; retention_revision = '"0x8DDC"' } }
     }
@@ -3062,8 +3298,10 @@ function New-CampaignWorld([hashtable]$Script, [int]$NotReady = 25) {
         d9 = @{ acceptance = @{ name = 'acceptance' } }; pre = $preT; post = $postT; posts = 0; deactivated = $false; s801Readable = $false; faultable = $false; s801Rows = @()
         faultNoStatus = $false; gateSeconds = 0; gateTicks = 0; s801Hold = 0; drain = 0; refs = [Collections.Generic.List[string]]::new(); stepForeign = $false
         listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null; appEdit = $null; appTicks = 0; appAnswers = $null
-        unsettled = 0; servingAfter = 0; beforeReads = 0; faults = 0 }
+        unsettled = 0; servingAfter = 0; beforeReads = 0; faults = 0; liveThrow = $null; publishFail = 0 }
     $campaignSeams.Retention = New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType)
+        # F12: the world's publishFail knob refuses that publish, counting from 1.
+        if ($script:CW.publishFail -eq ($script:CW.published.Count + 1)) { throw "the retention refused publish $($script:CW.publishFail)" }
         $script:CW.published.Add([ordered]@{ name = $Name; bytes = $Bytes; type = $MediaType }); return ('"0x8DD' + $script:CW.published.Count + '"') }
 }
 $reportBytes = [Text.Encoding]::UTF8.GetBytes($reportLine)
@@ -3085,8 +3323,9 @@ $ok = @{ status = 'Succeeded' }
 $landedWork = @{ status = 'Failed'; line = (New-WorkLine) }
 $staged = @{ status = 'Succeeded'; line = $stageLine }
 $happy = @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Failed'; line = $suffixRefused }) }
-function Invoke-Transfer([hashtable]$Script, [int]$NotReady = 0) {
+function Invoke-Transfer([hashtable]$Script, [int]$NotReady = 0, [scriptblock]$Knob = {}) {
     New-CampaignWorld $Script $NotReady
+    & $Knob
     # The transfer alone has no D9 wait before it: it starts at 11:00:00, where the campaign's D9 begins.
     $script:CW.clock = [DateTimeOffset]::new(2026, 12, 5, 11, 0, 0, [TimeSpan]::Zero)
     $script:TransferSteps = [Collections.Generic.List[object]]::new()
@@ -3110,6 +3349,16 @@ Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Failed' }) }) 'False INC
 Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Stopped' }) }) 'False INCOMPLETE: xfer''s execution has no terminal status | not run | xfer/0=unknown' 'a Stopped xfer'
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'blocked') }) }) 'False FAIL: work: T was not dispatched and cannot be | not run | xfer/0=accepted,work/0=blocked' 'a blocked T FAILs'
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'unknown') }) }) 'False INCOMPLETE: work: T may have been dispatched | not run | xfer/0=accepted,work/0=unknown' 'an unknown T is INCOMPLETE, never retried'
+# F13a (coordinator, 2026-12-09; the CI child's audit): a work refusal before T, its line's null outcome, with a code that
+# says nothing about the product (an unavailable or indeterminate store as much as a retry-later code) takes the next n, as
+# xfer's and stage's do; at most two runs, and INCOMPLETE if both refuse. Only such a refusal: a product refusal, and T
+# unrecorded under an unavailable store, take none though a next n is scripted. These come first among work's cases, so a
+# mutant that retries more dies on their assertions, not on a later world's missing run.
+$storeRefused = @{ status = 'Failed'; line = $earlyLiteral.Replace('drv_request_missing', 'operation_store_unavailable') }
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($storeRefused, $landedWork); stage = @($refusedStage) }) 'True INCOMPLETE:  | stage refused suffix_headless | xfer/0=accepted,work/0=refused,work/1=landed,stage/0=refused' 'F13a: an unavailable store before T takes the next n, and T lands'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($storeRefused, @{ status = 'Failed'; line = $earlyLiteral.Replace('drv_request_missing', 'cloud_store_unavailable') }) }) 'False INCOMPLETE: work: refused cloud_store_unavailable | not run | xfer/0=accepted,work/0=refused,work/1=refused' 'F13a: an unavailable store twice is INCOMPLETE, after at most two runs'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'refused') }, $landedWork); stage = @($refusedStage) }) 'False FAIL: work: refused drv_request_consumed | not run | xfer/0=accepted,work/0=refused' 'F13a: a product refusal before T takes no next n, though one is scripted'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $unrecordedLine }, $landedWork); stage = @($refusedStage) }) 'False INCOMPLETE: work: T landed, but this operation''s journal does not record it | not run | xfer/0=accepted,work/0=unrecorded' 'F13a: T unrecorded under an unavailable store takes no next n, though one is scripted'
 $transfer = Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $earlyLiteral }, $landedWork); stage = @($refusedStage) }
 Same-Transfer $transfer 'True INCOMPLETE:  | stage refused suffix_headless | xfer/0=accepted,work/0=refused,work/1=landed,stage/0=refused' 'a retry-later work refusal before T takes the next n'
 # B1 (the review of 6559039a): each work run's readiness is its own, on its step record, so a retry keeps the first run's
@@ -3123,7 +3372,6 @@ Same-Transfer $transfer 'False INCOMPLETE: work: its execution has no terminal s
 Same "$(@($works[0].readiness.samples).Count) $($works[1].Contains('readiness')) $($null -eq $transfer.readiness)" '6 False True' 'the first run keeps its readiness; the last, unsampled, leaves the transfer''s empty'
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'refused') }) }) 'False FAIL: work: refused drv_request_consumed | not run | xfer/0=accepted,work/0=refused' 'a definitive work refusal FAILs'
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $earlyLiteral }, @{ status = 'Failed'; line = $earlyLiteral }) }) 'False INCOMPLETE: work: refused drv_request_missing | not run | xfer/0=accepted,work/0=refused,work/1=refused' 'at most two work runs'
-Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = $earlyLiteral.Replace('drv_request_missing', 'cloud_store_unavailable') }) }) 'False INCOMPLETE: work: refused cloud_store_unavailable | not run | xfer/0=accepted,work/0=refused' 'an unavailable store is INCOMPLETE but not retried'
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'routed' { param($v) $v.transfer.epoch = 3 }) }); stage = @($refusedStage) }) 'False FAIL: T landed at epoch 3, not 2 | not run | xfer/0=accepted,work/0=landed' 'T must land at E=2, and no stage follows'
 # N7 (the review of d511bed0): T at an epoch other than 2 FAILs row 6, whatever journal_recorded says.
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'routed' { param($v) $v.code = 'cloud_store_unavailable'; $v.transfer.journal_recorded = $false; $v.transfer.epoch = 3 }) }) }) 'False FAIL: T landed at epoch 3, not 2 | not run | xfer/0=accepted,work/0=unrecorded' 'T at epoch 3 FAILs, unrecorded or not'
@@ -3149,11 +3397,49 @@ foreach ($bad in @([ordered]@{ step = 'work'; n = 0; job = 'j'; execution = 'e';
 }
 Same (Get-Failure { Invoke-Transfer @{ xfer = @(@{ throw = 'request step job x''s start is Unknown (lost)' }) } }) 'request step job x''s start is Unknown (lost)' 'an Unknown start stops'
 Same "$($script:TransferSteps.Count) $($script:TransferSteps[0].outcome)" '1 started' 'and its step is recorded as started'
-Same (Get-Failure { New-CampaignWorld $happy; $script:CW.liveBroken = $true; $context = New-CampaignContext
-        $null = Invoke-VLiteS8CampaignTransfer $context $campaignSeams (Assert-VLiteS8CampaignInputs $context $campaignSeams) ([Collections.Generic.List[object]]::new()) }) 'the suffix''s live C4 packet is malformed' 'a malformed live packet stops'
+# F12 (coordinator ruling, 2026-12-09): the suffix is only recorded (33(b)) and has never run live, so the harness's own
+# failure while preparing it (its route, the route's retention, the live packet's stage, CollectLive or the packet's form),
+# or while reading a suffix run that ended (Succeeded or Failed), is contained: "suffix <phase> failed: <message>" becomes
+# its state and its step's record, and the campaign goes on to S8-03. Its request step's Unknown start or status, and a
+# read of a run with no terminal status, still stop.
+function Invoke-Contained([string]$Label, [scriptblock]$Knob, [hashtable]$Script = $happy) {
+    $script:Contained = $null
+    Same (Get-Failure { $script:Contained = Invoke-Transfer $Script 0 $Knob }) '' "F12: $Label is contained"
+    return $script:Contained
+}
+$beforeSuffix = 'xfer/0=accepted,work/0=landed,stage/0=staged'
+Same-Transfer (Invoke-Contained 'a malformed live packet' { $script:CW.liveBroken = $true }) "True INCOMPLETE:  | suffix live failed: the suffix's live C4 packet is malformed | $beforeSuffix,suffix/=failed" 'F12: a malformed live packet, before any suffix request'
+Same "$($script:CW.used.ContainsKey('suffix')) $(@($script:CW.live).Count) $($script:TransferSteps[3].reason) $(@($script:TransferSteps[3].evidence).Count)" "False 1 suffix live failed: the suffix's live C4 packet is malformed 0" 'no suffix request starts; the step''s record holds the failure'
+Same-Transfer (Invoke-Contained 'CollectLive''s throw' { $script:CW.liveThrow = 's8_c4_refused: live-collect' }) "True INCOMPLETE:  | suffix live failed: s8_c4_refused: live-collect | $beforeSuffix,suffix/=failed" 'F12: CollectLive throws'
+Same-Transfer (Invoke-Contained 'the route''s retention' { $script:CW.publishFail = 2 }) "True INCOMPLETE:  | suffix route failed: the retention refused publish 2 | $beforeSuffix,suffix/=failed" 'F12: the route''s retention refuses'
+Same-Transfer (Invoke-Contained 'the live stage''s retention' { $script:CW.publishFail = 3 }) "True INCOMPLETE:  | suffix live failed: the retention refused publish 3 | $beforeSuffix,suffix/=failed" 'F12: the live stage''s retention refuses'
+Same "$(@($script:CW.live).Count) $($script:CW.used.ContainsKey('suffix'))" '0 False' 'CollectLive is never called with a stage that was not retained'
+foreach ($status in @('Succeeded', 'Failed')) {
+    $suffixScript = @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = $status; readThrow = 's8_log_refused: query' }) }
+    Same-Transfer (Invoke-Contained "the read of a $status suffix run" {} $suffixScript) "True INCOMPLETE:  | suffix read failed: s8_log_refused: query | $beforeSuffix,suffix/0=failed" "F12: the harness can't read a $status suffix run"
+    Same "$($script:TransferSteps[3].status) $($script:TransferSteps[3].reason)" "$status suffix read failed: s8_log_refused: query" 'its step''s record keeps its status and the failure'
+}
+Same-Transfer (Invoke-Contained 'an unreadable line after Succeeded' {} @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Succeeded'; line = 'vlite.dd009-drv-work/1 {' }) }) "True INCOMPLETE:  | suffix unreadable | $beforeSuffix,suffix/0=unreadable" 'F12: an unreadable suffix line after Succeeded is recorded, as before F12'
+Same (Get-Failure { Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Stopped'; readThrow = 's8_log_refused: query' }) } }) 's8_log_refused: query' 'F12: a failed read of a suffix run with no terminal status still stops'
+Same (Get-Failure { Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ throw = 'request step job x''s start is Unknown (lost)' }) } }) 'request step job x''s start is Unknown (lost)' 'F12: the suffix''s Unknown start still stops'
+Same "$($script:TransferSteps.Count) $($script:TransferSteps[3].step) $($script:TransferSteps[3].outcome)" '4 suffix started' 'and its step is recorded as started'
 
 # The campaign end to end.
 function Get-CampaignRows($Campaign) { $byRow = @{}; foreach ($row in $Campaign.rows) { $byRow[[string]$row.id] = $row }; return $byRow }
+# F12 end to end: CollectLive's throw is contained, the campaign goes on, and S8-03, S8-04 and S8-01 are judged as on the
+# happy path; the suffix's Unknown start still stops it.
+New-CampaignWorld $happy 25
+$script:CW.liveThrow = 's8_c4_refused: live-collect'
+$script:F12Result = $null
+Same (Get-Failure { $script:F12Result = Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams }) '' 'F12: the campaign goes on past a contained suffix'
+$f12Rows = Get-CampaignRows $script:F12Result.campaign
+Same "[$($script:F12Result.campaign.stop)] $($f12Rows['S8-03'].status) $($f12Rows['S8-04'].status) $($f12Rows['S8-01'].status): $($f12Rows['S8-01'].reason)" '[] PASS PASS INCOMPLETE: revision-restart: w0''s replicas are unreadable before the fault' 'F12: S8-03, S8-04 and S8-01 are judged'
+Same "$($f12Rows['S8-03'].observations.suffix) | $($script:CW.gates -join ',') | $(@($script:F12Result.campaign.steps | ForEach-Object { "$($_.step)=$($_.outcome)" }) -join ',')" ('suffix live failed: s8_c4_refused: live-collect | ' +
+    'd9,xfer,work,stage,revision-restart | d9=accepted,xfer=accepted,work=landed,stage=staged,suffix=failed') 'F12: the suffix''s state is recorded, and no suffix request starts'
+New-CampaignWorld @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ throw = 'request step job x''s start is Unknown (lost)' }) } 25
+$f12Stop = [ordered]@{}
+Same (Get-Failure { $null = Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams -Result $f12Stop }) 's8_campaign_stopped: transfer: request step job x''s start is Unknown (lost)' 'F12: an Unknown suffix start still stops the campaign'
+Same $f12Stop.campaign.stop 's8_campaign_stopped: transfer: request step job x''s start is Unknown (lost)' 'and it is the campaign''s stop'
 New-CampaignWorld $happy 25
 $campaignContext = New-CampaignContext
 $result = Invoke-VLiteS8Campaign -Context $campaignContext -Seams $campaignSeams
@@ -3899,12 +4185,39 @@ foreach ($case in @(
         @({ param($c) $c.phase2 = Copy-Map $c.phase2; $ref = Copy-Map $c.phase2.transferReport; $ref.raw_sha256 = ('0' * 64); $c.phase2.transferReport = $ref }, 'transfer report'),
         @({ param($c) $c.phase2 = Copy-Map $c.phase2; $ref = Copy-Map $c.phase2.transferReport; $ref.byte_length = [long]1; $c.phase2.transferReport = $ref }, 'transfer report'),
         @({ param($c) $c.phase2 = Copy-Map $c.phase2; $ref = Copy-Map $c.phase2.transferReport; $ref.byte_length = [string]$reportBytes.Length; $c.phase2.transferReport = $ref }, 'transfer report'),
-        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.product = (New-SeedProduct { param($r) $r.epoch = 2 }) }, 'seed receipt'),
+        @({ param($c) $c.phase2 = Copy-Map $c.phase2; $c.phase2.product = (New-SeedProduct ([Text.Encoding]::ASCII.GetBytes((New-SeedReceiptText '81985529216486896')))) }, 'seed receipt'),
         @({ param($c) $c.plan = Copy-Map $campaignPlan; $c.plan.environmentId = '/subscriptions/x' }, 'transfer request'))) {
     $context = New-CampaignContext
     & $case[0] $context
     Refuses { Assert-VLiteS8CampaignInputs $context $campaignSeams } $case[1] "inputs: $($case[1])"
 }
+# Run B (2ab6c08d5013) end to end (batch 78): its phase 2's real product half, transfer-report line and its retained
+# reference, seed window, notBeforeUtc and successor, through the input check that refused it, to xfer's TransferRequest,
+# byte for byte as Python's json.dumps(sort_keys, compact) writes the same values.
+$runBReport = 'vlite.dd009-transfer-report/1 {"acknowledgement":{"expected_epoch":"1","expected_revision":"e30d844e3badc55724faa7fe9c2fce08","report_id":"bee2d011e15bcab6cf664bd62a715331fc731bf01733ef3df1ddaded91d1bf50"},"code":null,"profile":"disposable-v1","report":{"archive_status":null,"archived":{"chain_sha256":"5b22292ea829dd02107221425b17b2e9791dc2d494eb0844c9039cf644b5f0ae","epoch":1,"index_sha256":null,"manifest_sha256":"f148132de9d389f7a95ddeb8355c9e5206f98fbddc9e64b440780e4075c0dba3","sequence":0,"set_id":"20261209T064650Z-c7f934cd092945c5"},"archived_unix_ms":null,"epoch":1,"lineage":"48eb73fb59dc0eeb","loss":{"kind":"unknown"},"observation":null,"phase":"serving","report_id":"bee2d011e15bcab6cf664bd62a715331fc731bf01733ef3df1ddaded91d1bf50","revision":"e30d844e3badc55724faa7fe9c2fce08","scope_id":"s8-scope-2ab6c08d5013","writer_id_prefix":"bac4d19f"},"schema":"vlite.dd009-transfer-report/1","target":{"authority_prefix":"tenants/synthetic-1/","authority_store_id":"https://vhas82ab6c08d5013.blob.core.windows.net/s8-authority","installation_id":"0da8f3b6e6d69d5b","lifecycle_generation":"1","lineage":"48eb73fb59dc0eeb","scope_id":"s8-scope-2ab6c08d5013"},"tenant":{"reserved":false,"routed":false},"tenant_id":"7268a46c720aaab21bebdf6fc9e71a65"}'
+$runBReportBytes = [Text.Encoding]::UTF8.GetBytes($runBReport)
+$runBPlan = [ordered]@{ runId = '2ab6c08d5013'; tenantId = $runBTenant; environmentId = $script:VLiteS8EnvironmentId
+    image = [ordered]@{ reference = 'vhas82ab6c08d5013acr.azurecr.io/vlite-s8@sha256:153fc25375b3f63e0da36132dd494557d8297a20d62cf7d92f3cdb614bb94a60' } }
+$runBContext = [ordered]@{ plan = $runBPlan; ledger = [Collections.Generic.List[object]]::new(); identity = $runBIdentity; landed = @('S5 slice E', 'K2b')
+    phase2 = [ordered]@{ seed = [ordered]@{ step = 'seed'; status = 'Succeeded'; startTime = '2026-12-09T06:46:04+00:00'; endTime = '2026-12-09T06:46:59+00:00' }
+        product = $runBProduct
+        report = @{ output = @{ status = 'Found'; lines = [ordered]@{ 'vlite.dd009-transfer-report/1' = $runBReport } } }
+        transferReport = @{ name = 'objects/0322103bf8a31b970920c9fa601fedfd0d1c24b56e517b9da0b1c120592d8ef5'; raw_sha256 = '0322103bf8a31b970920c9fa601fedfd0d1c24b56e517b9da0b1c120592d8ef5'
+            byte_length = [long]1257; media_type = 'text/plain'; retention_revision = '"0x8DF55C256EAAA2B"' }
+        foundation = [ordered]@{ result = 'CANDIDATE'; codes = @(); packet = $foundationRef; digest = ('d' * 64); binding = $stageBinding }
+        writerImageCapacity = $capacity }
+    notBeforeUtc = '2026-12-09T06:33:37Z'; bindingRef = $bindingRef
+    successor = @{ fqdn = 'vha-s8-2ab6c08d5013-w0.internal.purplewave-414fdeaf.westus2.azurecontainerapps.io'; audience = 'vlite-s8-writer' } }
+Same "$($runBReportBytes.Length) $(Get-VLiteS8Sha256 $runBReportBytes)" '1257 0322103bf8a31b970920c9fa601fedfd0d1c24b56e517b9da0b1c120592d8ef5' 'run B''s transfer-report line is its retained reference''s bytes'
+$script:RunBState = $null
+Same (Get-Failure { $script:RunBState = Assert-VLiteS8CampaignInputs $runBContext $campaignSeams }) '' 'run B''s inputs pass the check that refused them'
+$runBState = $script:RunBState
+Same ("$($runBState.routeReceiptDigest) $($runBState.key) $($runBState.operationId) $($runBState.lineage) $($runBState.appResourceId) " +
+    "$($runBState.seedWindow.startUtc) $($runBState.seedWindow.endUtc)") ('659c06e53a40a8a6917c32c102bd0efcbc5b49ecaa0ccc15670f5fd77740b7c3 vlite-s8-2ab6c08d5013-bootstrap ' +
+    "8c99bb76333b2c3f323809e5baf8123f 48eb73fb59dc0eeb $script:VLiteS8Root/providers/Microsoft.App/containerApps/vha-s8-2ab6c08d5013-w0 " +
+    '2026-12-09T06:46:04+00:00 2026-12-09T06:46:59+00:00') 'what run B''s transfer derives: its route receipt, key, operation, lineage, app and seed window'
+$runBRequest = New-VLiteS8CampaignTransferRequest $runBState.report $runBPlan $runBState.routeReceiptDigest $runBState.key
+Same "$($runBRequest.Length) $(Get-VLiteS8Sha256 $runBRequest)" '1071 40d8a1666b9a68a1cbeababb036c550cbfe233038e60b795ec7342f360feca69' 'run B''s TransferRequest, byte for byte'
 New-CampaignWorld $happy
 $bad = New-CampaignContext
 $bad.bindingRef = $null
