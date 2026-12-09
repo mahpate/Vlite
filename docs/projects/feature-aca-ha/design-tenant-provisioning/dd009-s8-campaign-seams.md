@@ -405,6 +405,14 @@ form choice reads them too (`Test-VLiteS8CampaignSeamField`).
 
 ## The D3 fix, third delivery (2026-12-06)
 
+**Withdrawn by batch 78 (coordinator, 2026-12-08, after run B).** Go-4's run B (`2ab6c08d5013`) refused at the campaign's
+input check, `s8_campaign_refused: seed receipt`. Campaign-binding's product half carries `seed-receipt.json`, WP-B1's
+retained engine receipt, `vlite.tenant-seed-receipt/1` (`seed.rs`; `dd009-seed-publish.md`, WP-B1's object 2), not a /2
+receipt. `vlite.tenant-seed-publish-receipt/2` is the publication receipt's schema, the staging file's own bytes (WP-B1's
+object 4). So this ruling's premise was wrong. Batch 78's campaign reads the /1 receipt and holds no `seed-publish-receipt`
+token, and QDW's D3 is strict again: zero occurrences, in every module, with no exception (`dd009-s8-campaign.md`,
+sections 5 and 14). What follows is the record of the 2026-12-06 delivery.
+
 The coordinator's ruling on D3, a fast-forward on `3d2231a7`, before T2-3. `3d2231a7`'s full QDW stopped at D3 on S2's
 line (`s8-campaign.ps1:761`; [above](#executed-offline-evidence-second-delivery-3d2231a7-2026-12-06)).
 
@@ -412,7 +420,8 @@ line (`s8-campaign.ps1:761`; [above](#executed-offline-evidence-second-delivery-
 - **The pattern stays:** any token that isn't a comment and matches `seed-publish-receipt|seed_publish_receipt`, in every
   HA module that isn't a test or a test helper, fails D3.
 - **One pinned exception:** `s8-campaign.ps1` may hold the string token `vlite.tenant-seed-publish-receipt/2`, exactly once.
-  That is S2's `$script:VLiteS8CampaignSeedReceiptSchema` (`d511bed0`:761), the schema of `seed-receipt.json`. Campaign-binding's
+  That is S2's `$script:VLiteS8CampaignSeedReceiptSchema` (`d511bed0`:761), read then as the schema of `seed-receipt.json`,
+  which it is not (batch 78, above). Campaign-binding's
   product half carries that receipt and the campaign reads it: the binding step's own check, which is D3's designed path
   ("the binding step is its check"). Nothing reads the staging file `<seed-id>.seed-publish-receipt.json`.
 - **Everything else still fails D3:** any other module (a module whose name differs only by case included), any other
@@ -977,8 +986,9 @@ The option-A mutants, by what each changes:
 **QDW stops at its D3 guard, on S2's line, not the second delivery's.** `D3: an HA module reads the seed's staging receipt:
 s8-campaign.ps1:761`. D3 refuses any non-comment token in an HA module that matches `seed-publish-receipt`, to keep
 the seed's staging receipt file (`<seed-id>.seed-publish-receipt.json`) unread. S2's `d511bed0` added
-`$script:VLiteS8CampaignSeedReceiptSchema = 'vlite.tenant-seed-publish-receipt/2'`, the schema of the
-`seed-receipt.json` that campaign-binding's product half carries. Any tree with both HA `7acc113c`'s D3 and
+`$script:VLiteS8CampaignSeedReceiptSchema = 'vlite.tenant-seed-publish-receipt/2'`, read then as the schema of the
+`seed-receipt.json` that campaign-binding's product half carries. Run B (`2ab6c08d5013`) showed that receipt is the
+engine's `vlite.tenant-seed-receipt/1`, and batch 78 withdrew the D3 fix's exception. Any tree with both HA `7acc113c`'s D3 and
 `d511bed0` stops there: the second delivery changes neither file. The coordinator ruled on it the same day:
 [the D3 fix](#the-d3-fix-third-delivery-2026-12-06) admits exactly that one string. R2c, earlier in the same
 straight-line body (line 4838, D3 at 5691), now passes: the batch-72 merge closed `429b05ff`'s base gap.
