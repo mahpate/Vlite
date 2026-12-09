@@ -752,7 +752,7 @@ Commit G changes the same two files and this note, as a fast-forward on `259f6d8
 
 ## 14. Batch 78: the seed receipt (run B), F12 and F13a
 
-Batch 78 (`mahpate-ha-batch78`) is four commits on HA `477e9851` (batch 77): the code and its suites (`4f5c0988`), W1a (`dc663f26`), the suite's last cases (`a2ba3223`), and these notes. Section 5's last three entries are the rulings, and its D3 entry is withdrawn.
+Batch 78 (`mahpate-ha-batch78`), on HA `477e9851` (batch 77), commits the code and its suites (`4f5c0988`), then W1a (`dc663f26`), then the suite's last cases (`a2ba3223`), then these notes. Section 5's last three entries are the rulings, and its D3 entry is withdrawn.
 
 **The code** (`s8-campaign.ps1`).
 - `Get-VLiteS8CampaignSeedReceiptDigest` reads the /1 engine receipt as section 5's ruling (A) sets out. The constants name `vlite.tenant-seed-receipt/1` and its five members, and `vlite.seed-absent-intent/1` and its 13, each in its declaration order. The module holds no `seed-publish-receipt` token.
