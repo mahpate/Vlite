@@ -105,6 +105,8 @@ The rows are evaluated in the order below, because each needs the ones before it
 
 w0's refusal lines are placed against the seed's execution with a margin M of 60 s each way (AD-C1). Lines inside [seed start − M, seed end + M] are recorded but not judged. `TimeGenerated` is the workspace's clock, and the seed window is ARM's.
 
+**The event-line exception (M11, coordinator 2026-12-08, batch 75).** Until the control step publishes, each w0 start logs `{"code":"<code>","event":"control_state_poll_failed"}` (`control_state.rs` `Feed::poll_once`) before main's `startup_or_shutdown_failure`. Its keys sort, so it starts with the refusal marker, but it is the product's own event, not a refusal line, and not one of AD-C7's unreadable lines (section 2). A line that parses as exactly one JSON object whose members are exactly `code` and `event` (ordinal names), whose `event` is the string `control_state_poll_failed` (ordinal) and whose `code` is a string matching `\A[a-z][a-z0-9_]*\z` is kind `event`. No row judges it: it never satisfies, FAILs or caps a row, and rows 1 and 2 record it in their observations' `events` (time, code, replica). Every other line that starts with `{"code":"` keeps the refusal reader's path, so another event, an extra member, another code or a malformed body is still unreadable. Its pin: the suite requires the trimmed line `json!({"event":"control_state_poll_failed","code":error.code}).to_string(),` exactly once in `src/server/control_state.rs`, and a source mutant that drifts it dies on that pin.
+
 | # | Row | Step: inputs → outputs | PASS | FAIL | INCOMPLETE |
 |---|---|---|---|---|---|
 | 0 | campaign-driver (opened) | none: drv executions are collected from here to step 11 | | | |

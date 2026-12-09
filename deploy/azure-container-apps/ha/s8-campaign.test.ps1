@@ -1,10 +1,12 @@
 #Requires -Version 5.1
 # DD-009 S8 campaign (s8-campaign.ps1, dd009-s8-campaign.md), offline. The product lines the campaign reads, pinned
-# against their sources; the refusal, admission, witness and console readers; S8-03's two refusal rows under AD-C1, AD-C2
-# and AD-C8; S8-02's live rules; the revision and replica readers; S8-01's repetitions and its window under AD-C4 and the
-# review of 73b32006, through a fake world; the campaign-driver row; the table's rows the campaign never drives; the
-# transfer under S5's contract and amendment A; S8-03 and S8-04; the campaign end to end; and its -Mode Plan commands.
-# -Mutation <name> runs the suite against one mutant; -Mutants runs every mutant in its own process.
+# against their sources; the refusal, admission, witness and console readers, and Feed::poll_once's event line (M11);
+# S8-03's two refusal rows under AD-C1, AD-C2 and AD-C8; S8-02's live rules; the revision and replica readers; S8-01's
+# repetitions and its window under AD-C4 and the review of 73b32006, through a fake world; the campaign-driver row; the
+# table's rows the campaign never drives; the transfer under S5's contract and amendment A; S8-03 and S8-04; the
+# campaign end to end; and its -Mode Plan commands.
+# -Mutation <name> runs the suite against one mutant of the module, or of a product source it pins (a source mutant);
+# -Mutants runs every mutant in its own process.
 param([string]$Mutation = '', [switch]$Mutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
@@ -673,6 +675,38 @@ $mutantTable = [ordered]@{
     settleRecordFirst = @('$repetition.before = $before', 'if (@($repetition.before).Count -eq 0) { $repetition.before = $before }')
     s801SettleFirst = @('$settle = $true', '$settle = $false')
     s801SettleOnce = @('$settle = $false', '$null = $settle')
+    # M11 (coordinator, 2026-12-08): Feed::poll_once's line is an event only when exact, and no row judges an event: any
+    # event value, its case ignored, extra members or any code read as one; one read as a refusal; and events in rows 1
+    # and 2's spans, satisfying or FAILing a row, or neither recorded nor observed with their code.
+    pollEventAny = @('-not [string]::Equals($value.event, $script:VLiteS8CampaignPollFailed, [StringComparison]::Ordinal) -or', '')
+    pollEventCase = @('[string]::Equals($value.event, $script:VLiteS8CampaignPollFailed, [StringComparison]::Ordinal)', '[string]::Equals($value.event, $script:VLiteS8CampaignPollFailed, [StringComparison]::OrdinalIgnoreCase)')
+    pollExtraKeys = @('$value = ConvertFrom-VLiteS8CampaignObject $Log.TrimEnd() @(''code'', ''event'')',
+        '$value = $null; try { $parsed = @(ConvertFrom-VLiteS8Json $Log.TrimEnd()); if ($parsed.Count -eq 1 -and $parsed[0] -is [Collections.IDictionary] -and $parsed[0].Contains(''code'') -and $parsed[0].Contains(''event'')) { $value = $parsed[0] } } catch { $value = $null }')
+    pollCodeGrammar = @(' -or $value.code -cnotmatch ''\A[a-z][a-z0-9_]*\z''', '')
+    pollAsRefusal = @('{ $entry.kind = ''event''; $entry.code = $pollFailed.code }', '{ $entry.kind = ''refusal''; $entry.code = $pollFailed.code }')
+    pollInSpan = @('{ $events.Add($line); continue }', '{ $events.Add($line) }',
+        'if (-not ([string]::Equals([string]$line.kind, ''refusal'', [StringComparison]::Ordinal) -or (Test-VLiteS8CampaignUnreadable $line ''refusal''))) { continue }',
+        'if (-not ([string]::Equals([string]$line.kind, ''refusal'', [StringComparison]::Ordinal) -or [string]::Equals([string]$line.kind, ''event'', [StringComparison]::Ordinal) -or (Test-VLiteS8CampaignUnreadable $line ''refusal''))) { continue }')
+    pollJudged = @('{ $events.Add($line); continue }', '{ $events.Add($line) }',
+        'if (-not ([string]::Equals([string]$line.kind, ''refusal'', [StringComparison]::Ordinal) -or (Test-VLiteS8CampaignUnreadable $line ''refusal''))) { continue }',
+        'if (-not ([string]::Equals([string]$line.kind, ''refusal'', [StringComparison]::Ordinal) -or [string]::Equals([string]$line.kind, ''event'', [StringComparison]::Ordinal) -or (Test-VLiteS8CampaignUnreadable $line ''refusal''))) { continue }',
+        'elseif (-not $Lowering -and @($judged | Where-Object { Test-VLiteS8CampaignRefusalIs $_ $expected }).Count -eq 0) {',
+        'elseif (-not $Lowering -and @($judged | Where-Object { (Test-VLiteS8CampaignRefusalIs $_ $expected) -or ([string]::Equals([string]$_.kind, ''event'', [StringComparison]::Ordinal) -and [string]::Equals([string]$_.code, [string]$expected[0], [StringComparison]::Ordinal)) }).Count -eq 0) {')
+    pollFails = @('{ $events.Add($line); continue }', '{ $events.Add($line) }',
+        'if (-not ([string]::Equals([string]$line.kind, ''refusal'', [StringComparison]::Ordinal) -or (Test-VLiteS8CampaignUnreadable $line ''refusal''))) { continue }',
+        'if (-not ([string]::Equals([string]$line.kind, ''refusal'', [StringComparison]::Ordinal) -or [string]::Equals([string]$line.kind, ''event'', [StringComparison]::Ordinal) -or (Test-VLiteS8CampaignUnreadable $line ''refusal''))) { continue }',
+        '@($judged | Where-Object { [string]::Equals([string]$_.kind, ''refusal'', [StringComparison]::Ordinal) -and -not (Test-VLiteS8CampaignRefusalIs $_ $expected) })',
+        '@($judged | Where-Object { ([string]::Equals([string]$_.kind, ''refusal'', [StringComparison]::Ordinal) -or [string]::Equals([string]$_.kind, ''event'', [StringComparison]::Ordinal)) -and -not (Test-VLiteS8CampaignRefusalIs $_ $expected) })')
+    pollUnrecorded = @('events = @($events | ForEach-Object { Get-VLiteS8CampaignObservation $_ })', 'events = @()')
+    pollObservedCode = @('if ([string]::Equals([string]$Line.kind, ''event'', [StringComparison]::Ordinal)) { $observation.code = $Line.code }', 'if ($false) { $observation.code = $Line.code }')
+}
+# Source mutants (M11): name -> a product source the suite pins, an exact text found once in it, and its replacement. Each
+# drifts only Read-Source's copy and leaves the module as it is, so only the pin can kill it: each stands for the pin's
+# removal, which it would survive.
+$sourceMutants = [ordered]@{
+    # Feed::poll_once's line gains a member: the console reader would read it as an unreadable refusal line again.
+    pollPinDrift = @('src/server/control_state.rs', 'json!({"event":"control_state_poll_failed","code":error.code}).to_string(),',
+        'json!({"event":"control_state_poll_failed","code":error.code,"status":error.status.as_u16()}).to_string(),')
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -680,7 +714,7 @@ if ($Mutants) {
     $ErrorActionPreference = 'Continue'
     $shell = (Get-Process -Id $PID).Path
     $failures = [Collections.Generic.List[string]]::new()
-    foreach ($name in @($mutantTable.Keys)) {
+    foreach ($name in @(@($mutantTable.Keys) + @($sourceMutants.Keys))) {
         $output = @(& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $PSCommandPath -Mutation $name 2>&1 | ForEach-Object { [string]$_ })
         $code = $LASTEXITCODE
         $text = $output -join "`n"
@@ -693,12 +727,18 @@ if ($Mutants) {
     }
     if ($failures.Count -gt 0) { throw ("s8-campaign mutants: " + ($failures -join '; ')) }
     Exit-VLiteS8AzGuard $azGuard
-    Write-Output "s8-campaign mutants: $($mutantTable.Count - 1) killed, the control survives"
+    Write-Output "s8-campaign mutants: $($mutantTable.Count - 1 + $sourceMutants.Count) killed, the control survives"
     return
 }
 # The module reads functions qualify-disposable-writer.ps1 loads (its header names them).
 . (Join-Path $PSScriptRoot 'qualify-disposable-writer.ps1')
-if ($Mutation) {
+$script:SourceMutant = $null
+if ($Mutation -and $sourceMutants.Contains($Mutation)) {
+    if ($mutantTable.Contains($Mutation)) { throw "Mutant anchor must match exactly once: $Mutation names two mutants" }
+    # Read-Source applies it; the module is loaded as it is.
+    $script:SourceMutant = @($sourceMutants[$Mutation])
+    . $modulePath
+} elseif ($Mutation) {
     if (-not $mutantTable.Contains($Mutation)) { throw "Unknown mutant $Mutation" }
     $source = [IO.File]::ReadAllText($modulePath)
     $mutantEntry = @($mutantTable[$Mutation])
@@ -739,7 +779,16 @@ function Get-Failure([scriptblock]$Action) {
 function Refuses([scriptblock]$Action, [string]$Rule, [string]$Label) {
     Same (Get-Failure $Action) "s8_campaign_refused: $Rule" "$Label refuses"
 }
-function Read-Source([string]$Relative) { return [IO.File]::ReadAllText((Join-Path $repoRoot $Relative)).Replace("`r`n", "`n") }
+function Read-Source([string]$Relative) {
+    $text = [IO.File]::ReadAllText((Join-Path $repoRoot $Relative)).Replace("`r`n", "`n")
+    if ($null -ne $script:SourceMutant -and [string]::Equals($Relative, [string]$script:SourceMutant[0], [StringComparison]::Ordinal)) {
+        $anchor = [string]$script:SourceMutant[1]
+        $at = $text.IndexOf($anchor, [StringComparison]::Ordinal)
+        if ($at -lt 0 -or $text.IndexOf($anchor, $at + 1, [StringComparison]::Ordinal) -ge 0) { throw "Mutant anchor must match exactly once: $Mutation" }
+        $text = $text.Replace($anchor, [string]$script:SourceMutant[2])
+    }
+    return $text
+}
 function Get-RustBody([string]$Text, [string]$Signature) {
     # The one function whose line starts with $Signature, through its closing brace at the same indent.
     $at = $Text.IndexOf("`n" + $Signature, [StringComparison]::Ordinal)
@@ -827,6 +876,10 @@ Same ([regex]::Matches((Read-Source 'src/bin/vlite-server.rs'), [regex]::Escape(
 # serde_json without preserve_order sorts each object's keys, so a line's first key names its kind. Were it ordered by
 # insertion, refusal lines would start with "error" and match no marker: rows would stay INCOMPLETE, never PASS.
 Assert (-not (Read-Source 'Cargo.toml').Contains('preserve_order')) 'Cargo.toml enables preserve_order: the markers no longer name a line''s kind'
+# M11 (coordinator, 2026-12-08): Feed::poll_once logs each failed control-state poll as exactly {code, event}, its keys
+# sorted, so the line starts with the refusal marker. The console reader reads that exact line as an event.
+$pollFailedLine = 'json!({"event":"control_state_poll_failed","code":error.code}).to_string(),'
+Same (@((Read-Source 'src/server/control_state.rs').Split("`n") | Where-Object { [string]::Equals($_.Trim(), $pollFailedLine, [StringComparison]::Ordinal) }).Count) 1 'Feed::poll_once''s control_state_poll_failed line changed: re-derive the console reader''s event line (M11)'
 # S3's data-latch events: log_fields plus the event, and the reason of archive_event_because, printed unwrapped.
 $fields = Get-RustBody (Read-Source 'src/server/archive_admission.rs') '    pub(crate) fn log_fields(&self) -> Value {'
 $names = [string[]]@([regex]::Matches($fields, '"([a-z_]+)":') | ForEach-Object { $_.Groups[1].Value })
@@ -1022,6 +1075,77 @@ function Same-Row($Row, [string]$Status, [string]$Reason, [string]$Label) {
 }
 $passMissing = 'writer_authority_missing 503 before seed start - M'
 $passClaimed = 'writer_authority_claimed 409 after seed end + M'
+# M11 (coordinator, 2026-12-08, batch 75): Feed::poll_once's line for a failed control-state poll,
+# {"code":<code>,"event":"control_state_poll_failed"}, starts with the refusal marker but is the product's own event, not
+# a refusal line: an event, which rows 1 and 2 record and no row judges. Before the control step publishes, each w0 start
+# prints it, then main's startup_or_shutdown_failure and {"error"} lines, which carry no marker. The run-3-shaped world:
+# run 3's seed window, and w0 starting before the seed, between seed end + M and the publish, and after the publish.
+$pollMissing = '{"code":"control_state_missing","event":"control_state_poll_failed"}'
+$pollUnavailable = '{"code":"control_state_unavailable","event":"control_state_poll_failed"}'
+$failMissing = '{"event":"startup_or_shutdown_failure","message":"control_state_missing: control state is not published"}'
+$errorMissing = '{"error":"control_state_missing: control state is not published"}'
+$failClaimed = '{"event":"startup_or_shutdown_failure","message":"writer_authority_claimed: explicit failover is required before another writer starts"}'
+$run3Window = [ordered]@{ startUtc = '2026-12-08T20:08:08Z'; endUtc = '2026-12-08T20:08:45Z' }
+$run3 = @((New-Row '2026-12-08T20:03:02Z' $pollMissing), (New-Row '2026-12-08T20:03:02Z' $failMissing), (New-Row '2026-12-08T20:03:02Z' $errorMissing),
+    (New-Row '2026-12-08T20:11:30Z' $pollMissing), (New-Row '2026-12-08T20:11:30Z' $failMissing), (New-Row '2026-12-08T20:11:30Z' $errorMissing),
+    (New-Row '2026-12-08T20:18:40Z' $lineClaimed), (New-Row '2026-12-08T20:18:40Z' $failClaimed))
+$run3Rows = Get-Seed $run3 $run3Window
+Same-Row $run3Rows['S8-03-seed-claimed'] 'PASS' $passClaimed 'M11: the run-3-shaped world, with a w0 start between seed end + M and the publish'
+Same-Row $run3Rows['S8-03-authority-missing'] 'INCOMPLETE' 'no writer_authority_missing 503 line before seed start - M' 'M11: row 1 still needs its writer_authority_missing line'
+# An exact event line is never judged: whatever its code, before the seed, inside its window or after it, it neither
+# satisfies a row nor FAILs or caps one, so row 1 stays INCOMPLETE without its writer_authority_missing line and row 2
+# without its writer_authority_claimed line.
+foreach ($code in @('writer_authority_missing', 'writer_authority_claimed', 'control_state_missing')) {
+    $eventLine = '{"code":"' + $code + '","event":"control_state_poll_failed"}'
+    $rows = Get-Seed @((New-Row '2026-12-05T09:10:00Z' $eventLine), (New-Row '2026-12-05T09:31:00Z' $eventLine), (New-Row '2026-12-05T09:40:00Z' $eventLine))
+    Same-Row $rows['S8-03-authority-missing'] 'INCOMPLETE' 'no writer_authority_missing 503 line before seed start - M' "M11: a $code event line never satisfies row 1"
+    Same-Row $rows['S8-03-seed-claimed'] 'INCOMPLETE' 'no writer_authority_claimed 409 line after seed end + M' "M11: a $code event line never satisfies row 2"
+    $rows = Get-Seed @((New-Row '2026-12-05T09:10:00Z' $lineMissing), (New-Row '2026-12-05T09:11:00Z' $eventLine), (New-Row '2026-12-05T09:31:00Z' $eventLine),
+        (New-Row '2026-12-05T09:40:00Z' $lineClaimed), (New-Row '2026-12-05T09:41:00Z' $eventLine))
+    Same-Row $rows['S8-03-authority-missing'] 'PASS' $passMissing "M11: a $code event line never FAILs or caps row 1"
+    Same-Row $rows['S8-03-seed-claimed'] 'PASS' $passClaimed "M11: a $code event line never FAILs or caps row 2"
+    Same (@($rows['S8-03-seed-claimed'].observations.events | ForEach-Object { "$($_.time) $($_.code)" }) -join ',') ("2026-12-05T09:11:00.0000000Z $code," +
+        "2026-12-05T09:31:00.0000000Z $code,2026-12-05T09:41:00.0000000Z $code") "M11: the $code event lines are recorded as events, in log order"
+}
+# D-N4: a later read's event lines before b lower neither row.
+$lowered = Get-VLiteS8CampaignSeedRows (Get-Lines @((New-Row '2026-12-05T09:10:00Z' $pollMissing), (New-Row '2026-12-05T09:31:00Z' $pollMissing),
+        (New-Row '2026-12-05T09:40:00Z' $pollMissing))) $seed -Lowering
+Assert ($null -eq $lowered['S8-03-authority-missing'] -and $null -eq $lowered['S8-03-seed-claimed']) 'M11: a later read''s event lines lower neither row (D-N4)'
+# What rows 1 and 2 record of the run-3-shaped world's event lines.
+$run3Seen = $run3Rows['S8-03-seed-claimed'].observations
+Same (@($run3Seen.events | ForEach-Object { "$($_.time) $($_.kind) $($_.code) $($_.replica)" }) -join ',') ("2026-12-08T20:03:02.0000000Z event control_state_missing $($script:Fx.w0Rep1)," +
+    "2026-12-08T20:11:30.0000000Z event control_state_missing $($script:Fx.w0Rep1)") 'M11: row 2 records the event lines, each by its time, code and replica'
+Same (Get-Keys @($run3Seen.events)[0]) 'code,kind,replica,revision,time' 'M11: an event''s observation never holds the line'
+Same "$(@($run3Seen.refusals | ForEach-Object { $_.code }) -join ',') | $(@($run3Seen.recorded).Count) $(@($run3Seen.unreadable).Count)" 'writer_authority_claimed | 0 0' 'M11: no event line is among the refusals row 2 judged, those it recorded or the unreadable lines'
+Same (@($run3Rows['S8-03-authority-missing'].observations.events | ForEach-Object { $_.time }) -join ',') '2026-12-08T20:03:02.0000000Z,2026-12-08T20:11:30.0000000Z' 'M11: row 1 records them too'
+Assert ($pollFailedLine.Contains('"event":"' + $script:VLiteS8CampaignPollFailed + '"')) 'M11: the event the console reader reads is the one Feed::poll_once prints'
+# The exact line is an event, with its code and the refusal marker, a CR after it included; main's two lines carry no marker.
+$m11Lines = Get-Lines @((New-Row '2026-12-08T20:03:02Z' $pollMissing), (New-Row '2026-12-08T20:03:03Z' $pollUnavailable), (New-Row '2026-12-08T20:03:04Z' ($pollMissing + "`r")),
+    (New-Row '2026-12-08T20:03:05Z' $failMissing), (New-Row '2026-12-08T20:03:06Z' $errorMissing))
+Same (@($m11Lines | ForEach-Object { "$($_.kind)/$($_.marker)/$($_.code)" }) -join ',') ('event/refusal/control_state_missing,event/refusal/control_state_unavailable,' +
+    'event/refusal/control_state_missing,other//,other//') 'M11: the exact event line is an event, with its code and the refusal marker'
+Same (Get-Keys $m11Lines[0]) 'code,kind,marker,replica,revision,time' 'M11: an event line has its code and no status'
+# Anything else that starts with the refusal marker keeps the refusal reader's path, so it stays an unreadable refusal line:
+# another event, in another case or with a space; no event or one that isn't a string; an extra or case-alias member; a
+# code outside the grammar, escaped or not; and a malformed body.
+foreach ($bad in @('{"code":"control_state_missing","event":"control_state_poll_succeeded"}', '{"code":"control_state_missing","event":"Control_State_Poll_Failed"}',
+        '{"code":"control_state_missing","event":"CONTROL_STATE_POLL_FAILED"}', '{"code":"control_state_missing","event":"control_state_poll_failed "}',
+        '{"code":"control_state_missing","event":5}', '{"code":"control_state_missing","event":null}', '{"code":"control_state_missing"}',
+        '{"code":"control_state_missing","event":"control_state_poll_failed","status":503}',
+        '{"code":"control_state_missing","error":"control_state_missing: x","event":"control_state_poll_failed"}',
+        '{"code":"control_state_missing","event":"control_state_poll_failed","Event":"control_state_poll_failed"}',
+        '{"code":"Control_state_missing","event":"control_state_poll_failed"}', '{"code":"CONTROL_STATE_MISSING","event":"control_state_poll_failed"}',
+        '{"code":"\u0043ontrol_state_missing","event":"control_state_poll_failed"}', '{"code":"1control_state_missing","event":"control_state_poll_failed"}',
+        '{"code":"_control_state_missing","event":"control_state_poll_failed"}', '{"code":"control-state-missing","event":"control_state_poll_failed"}',
+        '{"code":"control state missing","event":"control_state_poll_failed"}', '{"code":"","event":"control_state_poll_failed"}',
+        '{"code":"control_state_missing\n","event":"control_state_poll_failed"}',
+        '{"code":"control_state_missing","code":"control_state_missing","event":"control_state_poll_failed"}',
+        '{"code":"control_state_missing","event":"control_state_poll_failed"', '{"code":"control_state_missing","event":"control_state_poll_failed"}{}', '{"code":"')) {
+    Same (@((Get-Lines @((New-Row '2026-12-08T20:03:02Z' $bad))) | ForEach-Object { "$($_.kind)/$($_.marker)" }) -join ',') 'unreadable/refusal' "M11: an unreadable refusal line, not an event: $bad"
+}
+# A code that isn't a string carries no refusal marker: it is never an event, and the campaign's query never returns it.
+Same (@((Get-Lines @((New-Row '2026-12-08T20:03:02Z' '{"code":5,"event":"control_state_poll_failed"}'), (New-Row '2026-12-08T20:03:03Z' '{"code":null,"event":"control_state_poll_failed"}'))) |
+        ForEach-Object { "$($_.kind)/$($_.marker)" }) -join ',') 'other/,other/' 'M11: a code that isn''t a string carries no marker'
 $rows = Get-Seed @((New-Row '2026-12-05T09:20:00Z' $lineMissing), (New-Row '2026-12-05T09:30:30Z' $lineBaseMissing),
     (New-Row '2026-12-05T09:40:00Z' $lineClaimed), (New-Row '2026-12-05T09:31:00Z' $lineMissing), (New-Row '2026-12-05T09:21:00Z' $lineAdmission),
     (New-Row '2026-12-05T09:22:00Z' $lineIntentQuarantine))
@@ -1030,7 +1154,7 @@ Same-Row $rows['S8-03-authority-missing'] 'PASS' $passMissing 'row 1'
 Same-Row $rows['S8-03-seed-claimed'] 'PASS' $passClaimed 'row 2'
 $missingSeen = $rows['S8-03-authority-missing'].observations
 # The lines it judged are its refusals (D-N4 renames them, so its judged span can be recorded).
-Same "$(Get-Keys $missingSeen) | $(@($missingSeen.refusals).Count) $(@($missingSeen.recorded).Count) $(@($missingSeen.claims).Count)" 'claims,maybeClaims,recorded,refusals,unreadable | 1 2 0' 'row 1 judges one line and records the window''s two'
+Same "$(Get-Keys $missingSeen) | $(@($missingSeen.refusals).Count) $(@($missingSeen.recorded).Count) $(@($missingSeen.claims).Count)" 'claims,events,maybeClaims,recorded,refusals,unreadable | 1 2 0' 'row 1 judges one line and records the window''s two'
 $firstRefusal = @($missingSeen.refusals)[0]
 Same (Get-Keys $firstRefusal) 'code,kind,replica,revision,status,time' 'an observation never holds the line'
 Same "$($firstRefusal.time) $($firstRefusal.code)" '2026-12-05T09:20:00.0000000Z writer_authority_missing' 'the judged line'
@@ -3052,7 +3176,7 @@ $judgedSeed = $byRow['S8-03-seed-claimed'].observations.judged
 Same ("$($campaign.d9At) | $($judgedSeed.by) $($judgedSeed.from) $($judgedSeed.before) | $($byRow['S8-03-authority-missing'].evidence -join ',') $($byRow['S8-03-seed-claimed'].evidence -join ',') | " +
     "$($byRow['S8-03'].observations.judged.from)") ('2026-12-05T11:00:00.0000000Z | the poll and later reads 2026-12-05T09:00:00.0000000Z 2026-12-05T10:59:55.0000000Z | console-1,console-2 console-1,console-2 | ' +
     '2026-12-05T10:59:55.0000000Z') 'd9At, rows 1 and 2''s span before b and their reads, and S8-03''s span from b (D-N4)'
-Same "$((Get-Keys $byRow['S8-03-authority-missing'].observations.judged)) $((Get-Keys $byRow['S8-03-authority-missing'].observations))" 'before,by,from claims,judged,maybeClaims,recorded,refusals,unreadable' 'rows 1 and 2 record the span they judged'
+Same "$((Get-Keys $byRow['S8-03-authority-missing'].observations.judged)) $((Get-Keys $byRow['S8-03-authority-missing'].observations))" 'before,by,from claims,events,judged,maybeClaims,recorded,refusals,unreadable' 'rows 1 and 2 record the span they judged'
 Same (@($script:CW.consoles[1..2] | ForEach-Object { $_.query }) -join '|') ((Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.witness)) + '|' +
     (Get-VLiteS8CampaignConsoleQuery $script:Fx.w0App @($script:VLiteS8CampaignMarkers.admission))) 'the serving reads are S3''s (w0, witness) and (w0, admission)'
 Same ($script:CW.gates -join ',') 'd9,xfer,work,stage,suffix,revision-restart' 'the gate before each step that starts Azure work'

@@ -7,6 +7,7 @@ table (dd009-s8-readiness.md section 6), in the order the run observes them. Eve
 seam, so its suite runs offline.
 
 ConvertFrom-VLiteS8CampaignRefusal Log         -> a writer's startup refusal line (WriterAuthority::refusal_line), or $null
+ConvertFrom-VLiteS8CampaignPollFailed Log      -> a failed control-state poll's event line (control_state.rs Feed::poll_once; M11), or $null
 ConvertFrom-VLiteS8CampaignAdmission Log       -> an S3 data-latch event line (writer_fence.rs archive_event), or $null
 Get-VLiteS8CampaignConsoleQuery App Markers    -> the console query: an app's lines that start with the markers
 ConvertFrom-VLiteS8CampaignConsole Rows App Identity -> the console rows, checked, classified and in log order
@@ -65,6 +66,10 @@ $script:VLiteS8CampaignReplicaPollSeconds = 10
 # Each line w0 prints is one compact JSON object with sorted keys (serde_json without preserve_order), so its first key
 # names its kind: WriterAuthority::refusal_line's code, S2's witness event's base, and S3's admission_record.
 $script:VLiteS8CampaignMarkers = [ordered]@{ refusal = '{"code":"'; witness = '{"base":'; admission = '{"admission_record":' }
+# M11 (coordinator, 2026-12-08): Feed::poll_once (control_state.rs) logs each failed control-state poll as exactly
+# {"code":<its code>,"event":"control_state_poll_failed"}, so it starts with the refusal marker too. It is the product's
+# own event, not a refusal line: the console reader reads that exact line as an event, which no row judges.
+$script:VLiteS8CampaignPollFailed = 'control_state_poll_failed'
 # refusal_status (writer_authority.rs) for the codes w0 can print before T: the two S8-03 refusal rows' and, inside
 # the seed's window only, the seed's create-to-claim gap's (AD-C1).
 $script:VLiteS8CampaignMissing = @('writer_authority_missing', 503)
@@ -125,6 +130,19 @@ function ConvertFrom-VLiteS8CampaignRefusal($Log) {
     return [ordered]@{ code = $value.code; status = [long]$value.status }
 }
 
+function ConvertFrom-VLiteS8CampaignPollFailed($Log) {
+    # M11: Feed::poll_once's event line: exactly {code, event} by ordinal names, the event exactly
+    # control_state_poll_failed and the code a lower-case snake_case string. Anything else that starts with the refusal
+    # marker is read as a refusal.
+    if ($Log -isnot [string] -or -not $Log.StartsWith($script:VLiteS8CampaignMarkers.refusal, [StringComparison]::Ordinal)) { return $null }
+    $value = ConvertFrom-VLiteS8CampaignObject $Log.TrimEnd() @('code', 'event')
+    if ($null -eq $value -or $value.event -isnot [string] -or -not [string]::Equals($value.event, $script:VLiteS8CampaignPollFailed, [StringComparison]::Ordinal) -or
+        $value.code -isnot [string] -or $value.code -cnotmatch '\A[a-z][a-z0-9_]*\z') {
+        return $null
+    }
+    return [ordered]@{ code = $value.code }
+}
+
 function ConvertFrom-VLiteS8CampaignAdmission($Log) {
     # writer_fence.rs archive_event: archive_admission.rs log_fields plus the event, and archive_event_because's reason.
     if ($Log -isnot [string] -or -not $Log.StartsWith($script:VLiteS8CampaignMarkers.admission, [StringComparison]::Ordinal)) { return $null }
@@ -162,9 +180,10 @@ function Get-VLiteS8CampaignConsoleQuery($App, $Markers) {
 function ConvertFrom-VLiteS8CampaignConsole($Rows, $App, $Identity) {
     # Each row is this run's environment and app, a revision of the app and a replica of the revision, with a UTC time,
     # or the read refuses: a foreign row is a broken channel, not an observation. Each line is classified by its marker:
-    # refusal, witness, admission, unreadable or other (no marker). Unreadable is a marked line that doesn't parse, or a
-    # witness-marked line that is not exactly one event S2 prints, which may hide a claim (the review of 73b32006). Log
-    # order is TimeGenerated, then the order the workspace returned.
+    # refusal, witness, admission, unreadable or other (no marker); Feed::poll_once's exact line, which starts with the
+    # refusal marker, is an event (M11). Unreadable is a marked line that doesn't parse, or a witness-marked line that is
+    # not exactly one event S2 prints, which may hide a claim (the review of 73b32006). Log order is TimeGenerated, then
+    # the order the workspace returned.
     try { Assert-VLiteS8WitnessConsoleApp $App } catch { throw 's8_campaign_refused: console app' }
     try { Assert-VLiteS8RunIdentity $Identity } catch { throw 's8_campaign_refused: identity' }
     $revisionPattern = '\A' + [regex]::Escape($App) + '--[a-z0-9]+(?:-[a-z0-9]+)*\z'
@@ -185,8 +204,11 @@ function ConvertFrom-VLiteS8CampaignConsole($Rows, $App, $Identity) {
             if ($log.StartsWith($script:VLiteS8CampaignMarkers[$name], [StringComparison]::Ordinal)) { $entry.marker = $name }
         }
         if ($log.StartsWith($script:VLiteS8CampaignMarkers.refusal, [StringComparison]::Ordinal)) {
-            $refusal = ConvertFrom-VLiteS8CampaignRefusal $log
-            if ($null -eq $refusal) { $entry.kind = 'unreadable' } else { $entry.kind = 'refusal'; $entry.code = $refusal.code; $entry.status = $refusal.status }
+            $pollFailed = ConvertFrom-VLiteS8CampaignPollFailed $log
+            if ($null -ne $pollFailed) { $entry.kind = 'event'; $entry.code = $pollFailed.code } else {
+                $refusal = ConvertFrom-VLiteS8CampaignRefusal $log
+                if ($null -eq $refusal) { $entry.kind = 'unreadable' } else { $entry.kind = 'refusal'; $entry.code = $refusal.code; $entry.status = $refusal.status }
+            }
         } elseif ($log.StartsWith($script:VLiteS8CampaignMarkers.witness, [StringComparison]::Ordinal)) {
             $entry.kind = 'unreadable'
             $events = $null
@@ -275,6 +297,7 @@ function Get-VLiteS8CampaignObservation($Line) {
         if ($Line.event.Contains('stage')) { $observation.stage = $Line.event.stage }
     }
     if ([string]::Equals([string]$Line.kind, 'unreadable', [StringComparison]::Ordinal)) { $observation.marker = $Line.marker }
+    if ([string]::Equals([string]$Line.kind, 'event', [StringComparison]::Ordinal)) { $observation.code = $Line.code }
     return $observation
 }
 
@@ -291,7 +314,8 @@ function Get-VLiteS8CampaignSeedRows($Lines, $SeedWindow, [switch]$Lowering) {
     # (AD-C8) anywhere may hide one. With Lowering (D-N4, the review of 75c4e78b), only what a later read's lines before b
     # can do to rows 1 and 2: a claim, or a refusal in a row's span with another code or status, FAILs; an unreadable
     # witness line, a quarantine at stage restored or an unreadable refusal line in its span caps. No later read raises a
-    # row, so a missing expected line is no criterion there, and a row nothing lowers is $null.
+    # row, so a missing expected line is no criterion there, and a row nothing lowers is $null. Feed::poll_once's event
+    # lines (M11) are recorded as events, anywhere, and never judged.
     $start = ConvertTo-VLiteS8CampaignTime $SeedWindow.startUtc
     $end = ConvertTo-VLiteS8CampaignTime $SeedWindow.endUtc
     if ([long]$end.UtcTicks -lt [long]$start.UtcTicks) { throw 's8_campaign_refused: seed window' }
@@ -303,10 +327,12 @@ function Get-VLiteS8CampaignSeedRows($Lines, $SeedWindow, [switch]$Lowering) {
     $claims = [Collections.Generic.List[object]]::new()
     $hidden = [Collections.Generic.List[object]]::new()
     $maybe = [Collections.Generic.List[object]]::new()
+    $events = [Collections.Generic.List[object]]::new()
     foreach ($line in @($Lines)) {
         if (Test-VLiteS8CampaignClaim $line) { $claims.Add($line); continue }
         if (Test-VLiteS8CampaignUnreadable $line 'witness') { $hidden.Add($line); continue }
         if (Test-VLiteS8CampaignMaybeClaim $line) { $maybe.Add($line); continue }
+        if ([string]::Equals([string]$line.kind, 'event', [StringComparison]::Ordinal)) { $events.Add($line); continue }
         if (-not ([string]::Equals([string]$line.kind, 'refusal', [StringComparison]::Ordinal) -or (Test-VLiteS8CampaignUnreadable $line 'refusal'))) { continue }
         $ticks = [long]$line.time.UtcTicks
         if ([long]$ticks -lt [long]$before) { $first.Add($line) } elseif ([long]$ticks -gt [long]$after) { $second.Add($line) } else { $recorded.Add($line) }
@@ -319,7 +345,7 @@ function Get-VLiteS8CampaignSeedRows($Lines, $SeedWindow, [switch]$Lowering) {
         $where = $row[3]
         $seen = @{ refusals = @($judged | ForEach-Object { Get-VLiteS8CampaignObservation $_ }); recorded = @($recorded | ForEach-Object { Get-VLiteS8CampaignObservation $_ })
             claims = @($claims | ForEach-Object { Get-VLiteS8CampaignObservation $_ }); unreadable = @($hidden | ForEach-Object { Get-VLiteS8CampaignObservation $_ })
-            maybeClaims = @($maybe | ForEach-Object { Get-VLiteS8CampaignObservation $_ }) }
+            maybeClaims = @($maybe | ForEach-Object { Get-VLiteS8CampaignObservation $_ }); events = @($events | ForEach-Object { Get-VLiteS8CampaignObservation $_ }) }
         $label = "$($expected[0]) $($expected[1])"
         $outcome = $null
         if ($claims.Count -gt 0) { $outcome = New-VLiteS8CampaignOutcome 'FAIL' 'a claim before T' $seen }
