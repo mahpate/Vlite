@@ -8,6 +8,8 @@ $azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
 . (Join-Path $PSScriptRoot 's8-c4-evidence.ps1')
 . (Join-Path $PSScriptRoot 's8-body-fake.test-helper.ps1')
+# The evidence export's GET state, whose lowercase GETs this sender's Invoke-VLiteS8EvidenceSend makes (batch 80).
+. (Join-Path $PSScriptRoot 's8-evidence-export.ps1')
 # Pre-go lane 1, F1: a live sender is built for a go mode and candidate, and its first request checks that go itself
 # (Assert-VLiteS8LiveGo, qualify-disposable-writer.ps1, whose own cases are in its suite). This suite's senders run
 # offline against fixture exchanges. T2-2(c) (coordinator, batch 73): the check passes, each call recorded, only around
@@ -745,6 +747,27 @@ try {
 } finally { Close-VLiteS8ConnectionScope }
 Assert ($inside -ceq '' -and $alive -and $handlerSeam.Made.Count -eq 1 -and $handlerSeam.Made[0].Requests.Count -eq 4 -and $handlerSeam.Made[0].Disposed -and
     [int]$connections.Depth -eq $depth -and $connections.Leases.Count -eq 0) "batch 80: inside a collection every request goes over one handler and client, with the sender's timeout and cap, disposed when it ends ('$inside', $($handlerSeam.Made.Count) made)"
+# Only the collection's own senders opt in. The evidence export's GET state (New-VLiteS8EvidenceExportGetState,
+# s8-evidence-export.ps1) carries no lease, yet its lowercase GETs go through Invoke-VLiteS8EvidenceSend. Without an
+# exchange, live, each still makes its own handler and client and disposes both, inside a collection's scope too, as
+# before batch 80: never leased, and never refused for want of a lease. The Handler seam stands in for the live handler.
+$handlerSeam.Made.Clear()
+$exportState = New-VLiteS8EvidenceExportGetState $evidence 60 $runner $offline $clockBlock 60000
+$exportState.Exchange = $null
+$exportState.Handler = $newHandler
+$exportAnswers = [Collections.Generic.List[string]]::new()
+$exportLeased = -1
+Open-VLiteS8ConnectionScope
+try {
+    foreach ($index in 1, 2) {
+        try { $exportAnswers.Add([string](& $exportState.Invoke $exportState 'GET' $blobUrl $null @{ 'x-ms-version' = $exportState.Version }).StatusCode) }
+        catch { $exportAnswers.Add($_.Exception.Message) }
+    }
+    $exportLeased = $connections.Leases.Count
+} finally { Close-VLiteS8ConnectionScope }
+Assert (($exportAnswers -join ',') -ceq '404,404' -and $exportLeased -eq 0 -and $handlerSeam.Made.Count -eq 2 -and $handlerSeam.Made[0].Disposed -and
+    $handlerSeam.Made[1].Disposed -and $handlerSeam.Made[0].Requests.Count -eq 1 -and $handlerSeam.Made[1].Requests.Count -eq 1 -and
+    [int]$connections.Depth -eq $depth) "batch 80: the export's GET state takes no lease; inside a collection's scope too each GET makes its own handler and client and disposes both ($($exportAnswers -join ','); $($handlerSeam.Made.Count) made, $exportLeased leased)"
 
 # --- Coordinator ruling 5: the sender reads its body within a deadline -------------------------------------------
 # A body past its deadline refuses `deadline`, an unknown outcome to the publisher, as an unreadable body is. The
@@ -1180,7 +1203,11 @@ if ($Mutants) {
         @('E61', 's8-evidence-store.ps1', 'if ($null -eq $TokenRunner -or ($null -eq $Exchange -and $null -eq $Handler)) {', 'if ($null -eq $TokenRunner -or $null -eq $Exchange) {'),
         @('E62', 's8-evidence-store.ps1', '$lease = & $State.Lease $State.Connections $State $new', '$lease = $null'),
         @('E63', 's8-evidence-store.ps1', 'if ($null -ne $made -and $null -eq $lease) {', 'if ($null -ne $made) {'),
-        @('E64', 's8-evidence-store.ps1', 'if ($null -eq $TokenRunner -or ($null -eq $Exchange -and $null -eq $Handler)) {', 'if ($null -eq $TokenRunner) {')
+        @('E64', 's8-evidence-store.ps1', 'if ($null -eq $TokenRunner -or ($null -eq $Exchange -and $null -eq $Handler)) {', 'if ($null -eq $TokenRunner) {'),
+        # Only the collection's senders opt in: a state without a lease (the export's GET state) is leased anyway, or the
+        # export's GET state carries one.
+        @('E65', 's8-evidence-store.ps1', 'if ($null -ne $State.Lease) { $lease = & $State.Lease $State.Connections $State $new }', '$lease = & $State.Lease $State.Connections $State $new'),
+        @('E66', 's8-evidence-export.ps1', 'Invoke = ${function:Invoke-VLiteS8EvidenceExportGet} }', 'Invoke = ${function:Invoke-VLiteS8EvidenceExportGet}; Connections = $script:VLiteS8Connections; Lease = ${function:Get-VLiteS8ConnectionLease} }')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-evstore-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "E01,E02" arrives as one string.

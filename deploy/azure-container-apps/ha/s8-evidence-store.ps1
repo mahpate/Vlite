@@ -272,7 +272,9 @@ function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte
                     $client.MaxResponseContentBufferSize = $State.MaxBytes
                     return @{ Handler = $handler; Client = $client }
                 }
-                $lease = & $State.Lease $State.Connections $State $new
+                # Only a state that carries the lease opts in (New-VLiteS8EvidenceSender's): the evidence export's GET state
+                # (s8-evidence-export.ps1) has none, so its client stays per request, as before batch 80.
+                if ($null -ne $State.Lease) { $lease = & $State.Lease $State.Connections $State $new }
                 if ($null -eq $lease) { $made = & $new } else { $made = $lease }
                 $response = $made.Client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
             }
