@@ -40,3 +40,21 @@ uncommitted, and change nothing else. Expect about 40 s per mutant on pwsh and a
 
 When it finishes, end your summary with the whole content of `<name>.md`. Its last lines say either
 `s8-safety-probes mutants: every mutant killed, the control survived, the checkout unchanged` or what went wrong.
+
+## Rerun with kill sites: run-probe-mutants-sited.ps1
+
+`run-probe-mutants-sited.ps1` applies the suite's own mutant table exactly as `-Mutants` does: a copy of the ha scripts
+and `dd009-s8-safety.md` per mutant, outside the checkout, the find matching exactly once, `S00` a comment-only control.
+It also records, for each kill, the killing case, its message and its throw site: `assertion` (the suite's `Assert`),
+`module` (a module's own `s8_*_refused` or `s8_*_stopped` throw) or `other`. Each mutant is bounded, at 300 s on pwsh
+and 600 s on 5.1, and one that runs longer is recorded as `TIMEOUT`. The safety rules above apply unchanged.
+
+```powershell
+$root = [IO.Path]::GetFullPath((git rev-parse --show-toplevel).Trim())
+Set-Location -LiteralPath $root
+pwsh -NoProfile -File pool-briefs/m10/run-probe-mutants-sited.ps1 -Root $root -Shell <pwsh|powershell.exe> -Ids <ids> -Out pool-results/<name>.md
+```
+
+It writes only `pool-results/<name>.md`: a header, one tab-separated line per mutant (id, verdict, site, seconds, case,
+message, site location), a tally, and the last lines described above. Leave it uncommitted, and change nothing else.
+End your summary with its whole content.
