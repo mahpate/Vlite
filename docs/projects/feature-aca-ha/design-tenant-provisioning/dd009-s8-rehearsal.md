@@ -201,7 +201,7 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   regenerated it again after M11 changed `s8-campaign.ps1` (only that blob moved). go-3 (the coordinator's ruling of
   2026-12-09) names Image, Rehearsal and Run. Its Rehearsal and its Run each carry `producerPolicyApproval`: `path` is
   W1a's, `commit` is batch 75's landed HA SHA, and `sha256` is those bytes' SHA-256. Run takes its own run ID
-  (run-composition ruling 13), and so its own phase 1. It runs only after the coordinator's Q11 checkpoint on that
+  (ruling 13), and so its own phase 1. It runs only after the coordinator's Q11 checkpoint on that
   Rehearsal, and sends no safety probes (Q11).
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
