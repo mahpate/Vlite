@@ -964,9 +964,12 @@ pub(super) struct Generated {
 /// inline secret values, a `command`, HTTP scale rules, extra ingress keys
 /// and shared control-state trust, none of which a reader profile may hold.
 /// This emits only what [`resolve`] accepts: the template's reader command
-/// line and reader layout ([`aca::reader_layout`]), `managedEnvironmentId`
-/// (its spelling, once), the token as a secret reference, internal ingress,
-/// manual scaling and the five projected files, each at its projected path.
+/// line and reader layout as they were before W-AUTH (batch 74;
+/// [`aca::reader_layout`]), without the startup token's file, volume and
+/// mount, which [`resolve`] refuses (R-WAUTH-READER-ADOPTION);
+/// `managedEnvironmentId` (its spelling, once), the token as a secret
+/// reference, internal ingress, manual scaling and the five projected files,
+/// each at its projected path.
 ///
 /// A declaration, not an approval or a source: it emits no [`Approval`]
 /// (the controller's), materializes no secret and proves nothing about
@@ -4477,9 +4480,9 @@ mod tests {
     /// The complete generated pair is retained through the real operation
     /// store and resolves through the real resolver, bytes and digests
     /// unchanged, with test-only trusted evidence. Its reader layout is
-    /// the one `templates.ps1` generates, its command line the reader
-    /// template's, and the production adapter still refuses it: a
-    /// declaration is not a materialized source.
+    /// the one `templates.ps1` generated before W-AUTH (batch 74), its
+    /// command line the reader template's then, and the production adapter
+    /// still refuses it: a declaration is not a materialized source.
     #[test]
     fn a_generated_reader_profile_is_retained_and_resolves_strictly() {
         let input = spec(7);
@@ -4588,7 +4591,9 @@ mod tests {
             template["containers"][0]["volumeMounts"],
             serde_json::from_str::<Value>(aca::GENERATED_READER_MOUNTS).unwrap()
         );
-        // `New-VLiteHaAppTemplate`'s reader arguments, in its order.
+        // `New-VLiteHaAppTemplate`'s reader arguments before W-AUTH (batch
+        // 74), in its order; the template now adds `--token-file`, which
+        // `args` refuses (R-WAUTH-READER-ADOPTION).
         assert_eq!(
             template["containers"][0]["args"],
             json!([

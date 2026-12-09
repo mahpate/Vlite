@@ -3440,7 +3440,8 @@ mod tests {
     }
 
     /// `value` (an app body, its readback or a revision item) declaring the
-    /// reader layout (`templates.ps1`) at secret generation `g`.
+    /// reader layout (`templates.ps1`'s before W-AUTH, batch 74) at secret
+    /// generation `g`.
     fn delivered(mut value: Value, g: u32) -> Value {
         let template = &mut value["properties"]["template"];
         template["volumes"] = json!([
@@ -4700,7 +4701,8 @@ mod tests {
             (409, "reader_secret_source_unproven")
         );
         ArmClient::for_test("http://127.0.0.1:9/", bodies, IdentitySource::Imds, None).unwrap();
-        // The layout exactly as `templates.ps1` generates it.
+        // The layout exactly as `templates.ps1` generated it before W-AUTH
+        // (batch 74).
         let mut generated = desired(IMAGE);
         generated["properties"]["template"]["volumes"] =
             serde_json::from_str(aca::GENERATED_READER_VOLUMES).unwrap();

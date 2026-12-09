@@ -9716,9 +9716,10 @@ mod epic_008 {
     }
 
     // The reader delivery slice (offline, supersedes the all-volumes
-    // prohibition above for the owned reader app only): exactly the
-    // `templates.ps1` reader layout of one replica-local EmptyDir and one
-    // generation of existing ACA secret file projections.
+    // prohibition above for the owned reader app only): exactly the reader
+    // layout `templates.ps1` generated before W-AUTH (batch 74), one
+    // replica-local EmptyDir and one generation of existing ACA secret file
+    // projections.
 
     /// The reader example declaring the layout at secret generation `g`.
     fn delivered_reader(g: u64) -> Value {
@@ -9789,8 +9790,10 @@ mod epic_008 {
         );
     }
 
-    /// The layout `New-VLiteHaReaderTemplate` actually generates (projections
-    /// in its `Sort-Object` order) is the accepted one, byte for byte.
+    /// The layout `New-VLiteHaReaderTemplate` generated before W-AUTH (batch
+    /// 74; projections in its `Sort-Object` order) is the accepted one, byte
+    /// for byte. The current template's startup-token volume and mount are
+    /// refused (R-WAUTH-READER-ADOPTION).
     #[test]
     fn the_generated_reader_template_layout_is_the_accepted_layout() {
         let volumes: Value = serde_json::from_str(aca::GENERATED_READER_VOLUMES).unwrap();

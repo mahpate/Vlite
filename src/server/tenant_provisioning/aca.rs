@@ -1090,12 +1090,14 @@ pub(super) fn secret_drift(desired: Option<&Value>, found: &Value) -> bool {
     }
     seen != want
 }
-/// The reader delivery slice (offline): the reader layout of
-/// `deploy/azure-container-apps/ha/templates.ps1`. Each projection is an
-/// existing ACA secret `<prefix>-g<N>` (all of one generation `N`) projected
-/// as `<file>` under [`READER_SECRET_MOUNT`], in this order: the order
-/// `New-VLiteHaAppTemplate` emits (`$files.Keys | Sort-Object`, by secret
-/// prefix).
+/// The reader delivery slice (offline): the reader layout that
+/// `deploy/azure-container-apps/ha/templates.ps1` generated before W-AUTH
+/// (batch 74). [`reader_delivery`] refuses the current template's, which
+/// adds the startup token's volume and mount (R-WAUTH-READER-ADOPTION).
+/// Each projection is an existing ACA secret `<prefix>-g<N>` (all of one
+/// generation `N`) projected as `<file>` under [`READER_SECRET_MOUNT`], in
+/// this order: the order `New-VLiteHaAppTemplate` emits
+/// (`$files.Keys | Sort-Object`, by secret prefix).
 pub(super) const READER_PROJECTIONS: [(&str, &str); 5] = [
     ("archive-target", "archive-target.json"),
     ("backend-trust", "trust.json"),
@@ -1175,12 +1177,15 @@ pub(super) fn delivery_for_test(generation: u64) -> (Value, Value) {
     reader_layout(generation)
 }
 
-/// The reader layout exactly as `New-VLiteHaReaderTemplate`
-/// (`deploy/azure-container-apps/ha/templates.ps1`) emits it: a pure
-/// offline run at `SecretGeneration = 7` with the `ha/test.ps1` fixture
-/// configuration, `properties.template.volumes` and the container's
-/// `volumeMounts` through `ConvertTo-Json -Compress`. Names and paths only:
-/// the generator's secret values are never part of the layout.
+/// The reader layout as `New-VLiteHaReaderTemplate`
+/// (`deploy/azure-container-apps/ha/templates.ps1`) emitted it before W-AUTH
+/// (batch 74): a pure offline run at `SecretGeneration = 7` with the
+/// `ha/test.ps1` fixture configuration, `properties.template.volumes` and the
+/// container's `volumeMounts` through `ConvertTo-Json -Compress`. Names and
+/// paths only: the generator's secret values are never part of the layout.
+/// The current template adds the startup token's Secret volume, `vlite-token`
+/// at `/run/vlite-token`, and [`reader_delivery`] refuses that layout
+/// (R-WAUTH-READER-ADOPTION).
 #[cfg(test)]
 pub(super) const GENERATED_READER_VOLUMES: &str = r#"[{"name":"vlite-config","storageType":"Secret","secrets":[{"path":"archive-target.json","secretRef":"archive-target-g7"},{"path":"trust.json","secretRef":"backend-trust-g7"},{"path":"control-target.json","secretRef":"control-target-g7"},{"path":"reader.json","secretRef":"reader-config-g7"},{"path":"public-keys.json","secretRef":"verify-g7"}]},{"name":"vlite-data","storageType":"EmptyDir"}]"#;
 #[cfg(test)]
