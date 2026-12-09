@@ -28,18 +28,22 @@ and by default it is `Invoke-VLiteS8RequestStep`, resolved when the step runs.
 - **`Invoke-VLiteS8D9Step`** is the step. Its parameters: `Plan` (`runId`, `tenantId`, `requestSteps`), `Ledger`,
   `Candidate`, `Binding` (the campaign binding the request step digests), `Retention` (C4 retention over the
   content-addressed publisher), `CollectLive` (the bytes of a fresh seed-preflight C4 live packet, called once per
-  attempt), `Publish` (the fixed-name publisher), `Transport`, `Persist`, `Channel` or `ReadOutput`, `RequestStep`
-  and `Result` (an optional map the step fills as it goes, so a caller that catches a stop holds the attempts made; an
-  attempt whose request step threw stays `started`). It returns that map: `candidate` (the retained reference),
+  collection), `Publish` (the fixed-name publisher), `Transport`, `Persist`, `Channel` or `ReadOutput`, `RequestStep`,
+  `Result` (an optional map the step fills as it goes, so a caller that catches a stop holds the attempts made; an
+  attempt whose request step threw stays `started`) and `Clock` (batch 80: the guard's clock, returning a UTC
+  `DateTime`, which the reader also takes; without it, the channel's). It returns that map: `candidate` (the retained reference),
   `expected_candidate_digest`, `idempotency_key`, the `attempts` (n, job, operation ID, request, execution, final
-  status, live packet, outcome, read, code) and the `acceptance` (name, etag, raw SHA-256, length, accepted time).
+  status, live packet, outcome, read, code, and `collections`: each collection's live packet, `observed_from`,
+  `observed_to`, `checked_at`, `age_seconds` and `verdict`) and the `acceptance` (name, etag, raw SHA-256, length,
+  accepted time).
 
 ## Section D, before any write
 
 `Invoke-VLiteS8D9Step` retains, collects and requests nothing unless:
 - the plan has exactly one d9 definition, with a pool of 1 to 10; the ledger is the run's `List[object]`; the
   retention has its publisher; the collector and the three request callbacks are given; a reader is given
-  (`ReadOutput`, or a log channel that `Assert-VLiteS8LogChannel` admits); a request step is given or resolves;
+  (`ReadOutput`, or a log channel that `Assert-VLiteS8LogChannel` admits); a request step is given or resolves; a
+  clock is given, or the channel has one (batch 80);
 - the candidate reads as above, and `New-VLiteS8D9StepValues` admits it over dry references (the candidate's own
   content address, never published):
   - **tenant_id:** the plan's tenant (the job's `--tenant`) is 32 lowercase hex and is
@@ -67,13 +71,24 @@ today), each attempt:
    bytes, refuses (`c4_packet is not fresh`);
 2. builds the values: the new live packet with the SAME candidate artifact, `expected_candidate_digest` and
    `idempotency_key` as every other attempt;
-3. runs the request step (`-Step d9`), which publishes the request and starts the job at its next unstarted n;
-4. classifies the result. Its n must be new and within the pool, or the attempt is a defect.
+3. checks the packet's age (batch 80): it reads its clock once, immediately before the request step, and checks the
+   packet's exact bytes there (`Get-VLiteS8C4LiveCheck`, `dd009-s8-c4-evidence.md`). A packet at most 180 s past its
+   `observed_from` is fresh. A stale one is recorded and the attempt goes back to step 1, with no n consumed: no request
+   published, no job started. A third stale packet in one attempt stops the run (`stale`). A packet without B's
+   window, or observed after the clock, or a clock that is not UTC, stops the step (`c4_packet window`);
+4. runs the request step (`-Step d9`), which publishes the request and starts the job at its next unstarted n;
+5. classifies the result. Its n must be new and within the pool, or the attempt is a defect.
 
 Why:
 - **A request is single-use.** `d9-accept` consumes request n with a create-only marker, so a retry is the next n,
   never a replay; `drv_request_consumed` can only mean a reused n.
 - **B consumes the live packet** it verifies, so every attempt collects a fresh one.
+- **B reads a live packet only within 300 s of its `observed_from`** (`no_reader_sources.rs:948-958`). Run C's two
+  attempts each dispatched a packet that B read 667 s and 675 s after it, so both were refused
+  `cloud_store_unavailable` and the pool was spent (run C's finding, `dd009-s8-readiness.md`). In run C, the request
+  step took 46-49 s to reach B's check, so the step dispatches only a packet at most 180 s old: B's 300 s less a margin
+  D of 120 s (the coordinator's ruling 3, 2026-12-09). A stale packet is collected again before any n is spent, at
+  most twice, since each n is single-use and the pool is small.
 - **The candidate is never regenerated or re-retained.** The acceptance key is create-only, and G adopts an existing
   acceptance for the same candidate and acceptor, so retrying the same candidate is safe after an unknown outcome. A
   different candidate would collide with an acceptance that attempt may have published, and be refused with
@@ -100,7 +115,7 @@ The module keeps it in ONE table, `$script:VLiteS8D9StepContract`, the one place
 - The reader asks for one marker: the accepted one when the execution's final status is `Succeeded`, the refused one
   otherwise. It is `Read-VLiteS8StepOutput $Channel <job> <execution> @(<marker>) <NotBeforeUtc> $Retention`
   (s8-log-channel.ps1): the job is the last segment of the result's job ID, the execution is the result's, and
-  NotBeforeUtc is the channel clock's UTC time, taken just before the request step. Without `ReadOutput`, the step
+  NotBeforeUtc is the guard's clock reading (step 3), taken just before the request step. Without `ReadOutput`, the step
   builds this reader per attempt from `Channel`; the suite injects `ReadOutput`. A found line is parsed by
   `ConvertFrom-VLiteS8C4MarkerLine`, then its closed member set is checked.
 
@@ -124,12 +139,16 @@ names the stop.
 ## Refusals and stops
 
 - `s8_d9_step_refused: <rule>`, before the write it guards: `plan`, `ledger`, `retention`, `collector`,
-  `request callbacks`, `reader`, `request step`, `candidate`, `candidate bytes`, `acceptance key`,
+  `request callbacks`, `reader`, `request step`, `clock`, `candidate`, `candidate bytes`, `acceptance key`,
   `expected_candidate_digest`, `idempotency_key`, `tenant_id`, `run_id`, `binding`, `binding_digest`,
-  `candidate ref`, `c4_packet`, and per attempt `c4_packet bytes` and `c4_packet is not fresh`.
+  `candidate ref`, `c4_packet`, and per collection `c4_packet bytes`, `c4_packet is not fresh` and `c4_packet window`.
 - `s8_d9_step_stopped: defect (<read>) at d9 attempt <k> of <pool>: never retried; the run stops`.
 - `s8_d9_step_stopped: G-refused (qualification_missing) after <pool> d9 attempts, the pool's bound; the run stops`.
 - `s8_d9_step_stopped: exhausted (<read>) after <pool> d9 attempts, the pool's bound; the run stops`.
+- `s8_d9_step_stopped: stale (3 live C4 packets collected, none within 180 s of its observed_from at its request step;
+  B consumes a live packet only within the product's 300 s window (no_reader_sources.rs), so none was dispatched) at d9
+  attempt <k> of <pool>: the run stops` (batch 80). The attempt's outcome is `stale`, with no n and no packet, and its
+  `collections` hold the three.
 - A throw from the request step, unchanged.
 
 No refusal or stop echoes a value or an output line.
@@ -145,10 +164,14 @@ No refusal or stop echoes a value or an output line.
   and the retry is the next n with a fresh packet.
 - The candidate must also be in G's restricted profile and of G's schema, and a candidate result's own digest and
   key must be G's.
-- The live packet's contents are B's to verify; the step checks its size and that it is fresh (never a packet already
-  used, nor the candidate).
-- The reader's clock is read per attempt, after that attempt's packet is retained and before its request; a time that
-  is not UTC refuses (`reader`) there.
+- The live packet's contents are B's to verify; the step checks its size, that it is fresh (never a packet already
+  used, nor the candidate), and, since batch 80, its window against the step's clock.
+- The clock is read once per collection, after its packet is retained and its values built, immediately before the
+  request step. The guard checks the packet there, and the reader starts there (NotBeforeUtc). Without `Clock`, the
+  step reads the channel's clock, so Run's composition, which passes none, uses its channel's. A collection's record
+  joins the attempt at its first collection, with outcome `collecting` until its request step starts.
+- A stale packet is retained before it is checked, so each collection is evidence; the request names only the fresh
+  one.
 
 ## Executed offline evidence (2026-12-04)
 
@@ -202,6 +225,44 @@ Pwsh 7.6.10 and Windows PowerShell 5.1.26100.9711, on `0e4d9ce0` (B-HW WIP) with
     (the replacement character fails G's profile).
 - **The ordinal guard** (`s8-ordinal.test.ps1`) scans the module with zero exemptions: `s8-d9-step.ps1:
   violations=0` and 51 checks on both shells.
+
+## Batch 80 evidence (2026-12-09)
+
+Pwsh 7.6.11 and Windows PowerShell 5.1, on batch 79's `dd3d933b` with batch 80's modules; the cross-suite record is
+`dd009-s8-c4-evidence.md`'s "Batch 80" entry under "Executed evidence".
+- **`s8-d9-step.test.ps1`: 821 checks on both shells.** The new cases, through the stubbed request step and a clock
+  the world sets:
+  - stale, stale, then fresh (181 s, 181 s, 180 s): one request step, at the attempt's first n, naming the fresh
+    packet; the attempt records the three collections with their windows, the clock that checked each, their ages
+    and verdicts; each packet is retained once;
+  - 180 s past `observed_from` is fresh at once;
+  - through the real reader and a log channel, with no `Clock` of the step's own, the guard reads the channel's clock
+    once per collection, and each attempt's reader window starts at that reading;
+  - three stale packets stop the run, naming B's 300 s window, with no request step: no request published and no job
+    started; the caller's `Result` holds the stale attempt and its three collections; a second attempt that is never
+    fresh stops at its own bound, and each attempt keeps its own collections;
+  - a packet without a window, observed after the clock, observed from after the clock or from after its
+    `observed_to`, and a clock that is not UTC each refuse `c4_packet window` with no request and no other
+    collection; no clock and no log channel refuses `clock` before anything is retained, collected or requested.
+- **Red first:** the final suite against `dd3d933b`'s module, with its assertions made non-fatal and a trap that
+  counts a throw and goes on, the same on both shells: 818 checks evaluated, 23 failed and 3 threw, each a batch-80
+  case, and every older check passed.
+- **Mutants:** all 114 and the control, each alone in its own process, on both shells: every mutant killed on an
+  assertion or the module's own refusal, and the control surviving with 821 checks. The 14 new ones:
+  - `guardOff` (every packet dispatched), `windowStop` (a packet without a window dispatched), `clockCheck` (no clock
+    admitted) and `clockDefault` (the channel's clock not taken);
+  - `nConsumed` (a request step for every collection, before the guard), `clockOnce` (one clock reading for all of an
+    attempt's collections) and `readerClockAgain` (the reader's window from another clock reading);
+  - `recollectOff` (no recollection), `recollectUnbounded` (no bound), `recollectBound` and `recollectBoundLow` (the
+    bound off by one either way);
+  - `staleOutcome`, `staleRecorded` and `collectionsKept` (the stale attempt, its record and its collections not kept).
+- **Two scaffold fixes.** Run first, two mutants died in the suite's own code, not on an assertion. `nConsumed` died in
+  the request-step stub, which indexed past its scripted plays: the stub now replays its last play for a call past the
+  script (or answers Failed with no line when none is scripted), so the suite's assertions decide, and `nConsumed` dies
+  on `accepted at once: request steps (got '2', wanted '1')`. The older `resultAttempts` (the step's Result without
+  its attempts) died reading into the missing list: a new check that the Result holds its attempts now kills it,
+  `accepted at once: the result holds its attempts`. The whole table was run again after the first fix, and
+  `resultAttempts` after the second, on both shells.
 
 ## Not in it
 

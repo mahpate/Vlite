@@ -2994,6 +2994,24 @@ bytes. R-C4-LIVE-WINDOW rests on run C's records, in its run folder outside
 the repository, and on the CI child's read-only finding note, a session
 file. The RunA, F13 and R-C4-LIVE-WINDOW rulings are session messages.
 
+##### Since batch 79 (batch 80)
+
+Batch 80's harness fix for run C's finding. The first table updates the
+R-C4-LIVE-WINDOW row above; the second adds the residual the fix leaves.
+Code is cited as batch 80 leaves it, under `deploy/azure-container-apps/ha/`;
+the evidence (red first on both shells, green and the mutants) is
+`dd009-s8-c4-evidence.md`'s batch 80 section, `dd009-s8-d9-step.md` and
+`dd009-s8-campaign.md` section 15. Neither table is a gate input or a
+waiver.
+
+| Row above | Status now | Source |
+|---|---|---|
+| R-C4-LIVE-WINDOW | fixed in batch 80, the harness only and test-first; B's rule is unchanged, and the fix is not yet observed live (run D). (1) One refs cache per Run process (`New-VLiteS8C4RefsCache`), shared by phase 2's retention, the foundation's, and the composition's, D9's and the suffix's live packets. It is keyed by raw SHA-256 alone, as one collection's cache already was: the coordinator's clarification of 2026-12-09 supersedes "keyed by bytes and media type" above. A hit returns a copy of the first retention's exact reference with no store call, a hit of another media type refuses `s8_c4_refused: artifact-type`, also with none, and only a publish that was read back and validated fills it. (2) Only a C4 collection (`Invoke-VLiteS8C4Collect`) opts in to connection reuse: one ARM client and one evidence client for its life, disposed when it ends, on a throw too, with every timeout, cap, redirect, UTF-8, status, retry and unknown rule as before; every other sender keeps a client per request. (3) D9's attempt loop and the suffix's request check the live packet on the clock immediately before the request step: at most 180 s past its `observed_from` (B's 300 s less D = 120 s), else it is collected again with no n consumed, at most twice; then D9 stops (`s8_d9_step_stopped: stale (...)`), and the suffix's failure is F12's, contained (`suffix live failed: s8_c4_live_stale: ...`). Each collection is retained and recorded with its window and verdict. The packets' bytes are unchanged: a cached reference equals the first exact one, as the store's 409 path returns the same ETag. The offline replays, in run C's folder: `checks\c4-replay-local.txt` (sha256 `180e2b9120e0f57a9ffea3f8ff3117832d14fbbfebd310f1acbf4144fc188b75`) puts the collection's local cost at about 30 s, so with (1) and (2) its span is about 62 s at run C's latency, the guard reads about 78 s and B about 132 s; and `checks\d9-offline-replay.txt` (sha256 `233e474b3f630ba1e48c65450779553a5591ec4ed690d7669cf7e132311e6e06`) has B pass both of run C's attempts after its freshness check, while its negative controls reproduce live 1's refusal and catch a flipped byte. Role-definition concurrency, ruling (4), is not needed (replay (i)). | `s8-c4-evidence.ps1:71-122,323-337,1041-1100`; `s8-arm-transport.ps1:129,1431-1460,1521-1555`; `s8-evidence-store.ps1:243-292,325`; `s8-d9-step.ps1:289-290,313-345`; `s8-campaign.ps1:1430-1464`; `dd009-s8-readiness.md` (batch 80) |
+
+| ID | Description | Source | Owner | Status |
+|---|---|---|---|---|
+| R-C4-LIVE-MARGIN | The guard's margin is an estimate. The guard admits a live packet at most 180 s past its `observed_from` on the harness's clock, leaving D = 120 s of B's 300 s for the request step, the job's start and B's read, on the job's clock. Run C measured 46-49 s from the request step to B's check, and replay (i) estimates 50-54 s from the guard to B's read. The guard can't see the job's clock, so that time plus the two clocks' skew must stay within 120 s; past it B refuses again, `cloud_store_unavailable`, which spends a D9 attempt as a retry, and the suffix's request would be refused the same way. | `s8-c4-evidence.ps1:1041-1049`; `src/server/tenant_provisioning/no_reader_sources.rs:948-958`; run C's `checks\d9-console.txt` | S3 / coordinator | recorded (estimate) |
+
 #### S8 campaign evidence placeholders
 
 **Run C recorded the first campaign row results; no Run has qualified.**
@@ -3074,10 +3092,11 @@ Run. Its Rehearsal is run A, by the coordinator's run-A equivalence ruling of
 ##### go-5: the S8 campaign, run C (not qualified)
 
 Each row's result is as run C's `campaign.json` records it, with its reason.
-A row the campaign drives is PASS, FAIL, INCOMPLETE or NOT EXECUTED on run
-C's evidence; a row it never drives keeps its table disposition, OFFLINE,
-INCOMPLETE or NOT PASSED, with the reason "not driven live: its disposition
-stands" (`s8-campaign.ps1:54-56`). go-5 is `6c22007d` on
+A row the campaign drives is PASS, FAIL, INCOMPLETE, PENDING or NOT EXECUTED
+(`s8-campaign.ps1:54`) on run C's evidence; a row it never drives keeps its
+table disposition, OFFLINE, INCOMPLETE or NOT PASSED, with the reason "not
+driven live: its disposition stands" (`s8-campaign.ps1:54-56`). go-5 is
+`6c22007d` on`
 `mahpate-ha-s8-go-5`, on batch 78's landed `0a93895b`: Image, Rehearsal and
 Run. Its Rehearsal is run A, by the coordinator's RunA ruling of 2026-12-09,
 and its Run is run C (`dd009-s8-readiness.md:1200`).

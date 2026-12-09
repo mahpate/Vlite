@@ -82,15 +82,19 @@ also requires `Retention` (`:1633-1635`).
 | `RequestStep` | the composition: `Invoke-VLiteS8RequestStep -Plan -Ledger -Step -Values -Binding -Publish -Transport -Persist` (`s8-driver-steps.ps1:745-801`) with no `-ReadOutput`. `-Publish` is `New-VLiteS8EvidenceFixedPublisher $target $plan.requestSteps $evidenceSend $sleep` (`s8-evidence-store.ps1:449-461`), `-Binding` is the foundation's binding, `-Persist` is `New-VLiteS8LedgerWriter $ledgerPath` (`QDW:1796-1805`) | `& $Seams.RequestStep $Step $Values` (`s8-campaign.ps1:1182`); the campaign gates each step itself (`:1177`) |
 | `ReadOutput` | the composition: `Read-VLiteS8StepOutput $channel $job $execution $markers $notBeforeUtc $retention` (`s8-log-channel.ps1:406`) | `@{job; execution; markers; notBeforeUtc}` (`s8-campaign.ps1:1196`) |
 | `D9Step` | the composition: a closure over `Invoke-VLiteS8D9Step` (`s8-d9-step.ps1:253-344`; section 5.1) | `& $Seams.D9Step` with no argument, returning a map with an `acceptance` map (`s8-campaign.ps1:1759-1762`) |
-| `CollectLive` | the composition: a closure over `New-VLiteS8C4Live` (`s8-c4-evidence.ps1:964-1001`; section 5.2) | the suffix's live stage in, a packet result with `Ref` out (`s8-campaign.ps1:1327-1328`) |
+| `CollectLive` | the composition: a closure over `New-VLiteS8C4Live` (`s8-c4-evidence.ps1:964-1001`; section 5.2) | the suffix's live stage in, a packet result with `Bytes` and `Ref` out, `Ref` naming exactly those bytes (`s8-campaign.ps1:1327-1328`; batch 80: the suffix's guard reads the packet's window from its bytes, `dd009-s8-campaign.md` section 15) |
 | `StepGate` | Run's gate: `New-VLiteS8RehearsalGate` over Run's window (`s8-rehearsal.ps1:191-209`), the gate phase 2 also takes | any name: `d9`, each request step, each fault |
-| `Retention` | `New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $evidenceSend $sleep)` (`s8-c4-evidence.ps1:71-76`, `s8-evidence-store.ps1:440-447`), one instance for the whole composition | `{Publish, refs, artifacts}` |
+| `Retention` | `New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $evidenceSend $sleep) $RetentionCache` (`s8-c4-evidence.ps1:71-76`, `s8-evidence-store.ps1:440-447`), one instance for the whole composition, over Run's one refs cache (batch 80) | `{Publish, refs, artifacts, Cache}` |
 
 The composition builds its own log channel, `New-VLiteS8LogChannel $plan.logWorkspaceCustomerId $senders.Log $clock
 $sleep` (`s8-log-channel.ps1:292`). Phase 2's channel, retention and ledger writer are local to `Invoke-VLiteS8PhaseTwo`
 (`QDW:2401`, `:2433`, `:2409`), and none of them holds state the composition needs. A second ledger writer over the
 same file is safe, because each write is one append and flush (`QDW:1796-1805`). A second retention republishes
-identical bytes through the store's 409 readback.
+identical bytes through the store's 409 readback. Since batch 80 (coordinator ruling 1), Run makes one refs cache
+(`New-VLiteS8C4RefsCache`) and passes it to `Invoke-VLiteS8PhaseTwo` and to the composition as `-RetentionCache`, so
+the composition's retention, its live packets' collections included, finds what phase 2 retained, the foundation's
+collection among it, as the first exact reference, with no store call (`dd009-s8-c4-evidence.md`, batch 80). Without
+`-RetentionCache` a retention keeps its own, as before.
 
 ### 1.3 The values with no producer today
 
@@ -544,15 +548,19 @@ The D9 step's sends, per attempt:
 
 | Caller | Call | Must return |
 |---|---|---|
-| the campaign's suffix | `& $Seams.CollectLive $stage`, the stage already built and republished by `New-VLiteS8C4SuffixLiveStage` (`s8-campaign.ps1:1327`; `s8-c4-evidence.ps1:846-856`) | an IDictionary with `Ref`: `New-VLiteS8C4Live`'s packet result (`s8-c4-evidence.ps1:890-899`) |
+| the campaign's suffix | `& $Seams.CollectLive $stage`, the stage already built and republished by `New-VLiteS8C4SuffixLiveStage` (`s8-campaign.ps1:1327`; `s8-c4-evidence.ps1:846-856`) | an IDictionary with `Bytes` and `Ref`, `Ref` naming exactly those bytes: `New-VLiteS8C4Live`'s packet result (`s8-c4-evidence.ps1:890-899`) |
 | D9 | `& $CollectLive` with no argument (`s8-d9-step.ps1:306-309`) | exactly one `byte[]` of 1 byte to 1 MiB, fresh each time: the composition builds `New-VLiteS8C4SeedPreflightStage $phase2.product $retention` (`s8-c4-evidence.ps1:834-844`), collects, and returns the packet's `Bytes` |
+
+Since batch 80 each caller checks the packet's window on its clock before its request step and collects again while
+it is stale, at most twice (`dd009-s8-d9-step.md`; `dd009-s8-campaign.md` section 15); the collector itself is
+unchanged.
 
 Both shapes wrap one collector, which calls
 `New-VLiteS8C4Live $state $expected $records $ledgerBytes $foundation $stage` (`s8-c4-evidence.ps1:964`), as the
 rehearsal builds its C4 collection (`s8-rehearsal.ps1:223-252`):
 - **`$state`** is
-  `@{ Send = New-VLiteS8FoundationSend (New-VLiteS8RawReader $Transport); Publish = $retention.Publish }`
-  (`s8-foundation.ps1:59-71`, `QDW:2005-2010`).
+  `@{ Send = New-VLiteS8FoundationSend (New-VLiteS8RawReader $Transport); Publish = $retention.Publish; Cache = $retention.Cache }`
+  (`s8-foundation.ps1:59-71`, `QDW:2005-2010`; `Cache` since batch 80).
 - **`$expected`** is `New-VLiteS8FoundationExpected $plan $inputs $phase2` (`s8-foundation.ps1:82-101`), built once. Its
   binding must equal `phase2.foundation.binding` canonically, or the composition refuses `binding`.
 - **`$records` and `$ledgerBytes`** are read from the ledger file at each collection: `Get-VLiteS8LatestByResource
@@ -665,7 +673,7 @@ The rule throughout, as in batch 73:
     writer and no `-ReadOutput`;
   - D9's wrapper gates each attempt;
   - `ReadOutput` maps exactly its four keys;
-  - the suffix's `CollectLive` returns `Ref`, and D9's returns one fresh `byte[]`;
+  - the suffix's `CollectLive` returns the packet's `Bytes` and `Ref` (batch 80), and D9's returns one fresh `byte[]`;
   - a foundation readback whose ETag or bytes differ refuses.
 - **The record through a fake campaign:** a refusal at each of C1 to C5 makes no campaign call; a stop and a return
   keep the composition's record.

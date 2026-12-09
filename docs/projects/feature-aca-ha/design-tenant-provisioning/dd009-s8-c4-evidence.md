@@ -28,19 +28,22 @@ ConvertFrom-VLiteS8C4ProductLines Lines                    -> {scope, archive, a
 ConvertFrom-VLiteS8C4StageLine Lines Binding OperationId   -> {operation_id, attempt_id, fence, reservation}
 New-VLiteS8C4SeedPreflightStage Product Retention          -> the seed-preflight stage
 New-VLiteS8C4SuffixLiveStage Stage Retention               -> the suffix-live stage
-New-VLiteS8C4Retention Publish                             -> a retention context
+New-VLiteS8C4RefsCache                                     -> the run's refs cache (batch 80)
+New-VLiteS8C4Retention Publish [Cache]                     -> a retention context
 New-VLiteS8C4Artifact Bytes MediaType Retention            -> ArtifactRef
 New-VLiteS8C4CampaignBinding Expected Product Incarnations -> CampaignBinding
 Invoke-VLiteS8C4Collect State Expected                     -> observations
 Test-VLiteS8C4 Observations Expected LedgerRecords         -> {result, findings, bypass}
 New-VLiteS8C4Foundation State Expected LedgerRecords LedgerBytes PolicyApproval SeedAuthorization
 New-VLiteS8C4Live State Expected LedgerRecords LedgerBytes Foundation Stage
+Get-VLiteS8C4LiveCheck Bytes Now                           -> {observed_from, observed_to, checked_at, age_seconds, verdict}
+Get-VLiteS8C4LiveStaleReason                               -> a live-packet consumer's stop reason
 ConvertFrom-VLiteS8C4Packet Bytes [Binding]
 Save-VLiteS8C4Evidence Evidence Directory
 Format-VLiteS8C4Summary Evidence
 ```
 
-- `State` is `@{ Send; Publish }`. `Send` is wrapped GET-only before any call: a non-GET refuses `non-GET` and is never sent. `Publish` is the create-only publisher described under Retention. Without one, collection refuses `retention`.
+- `State` is `@{ Send; Publish; Cache }`. `Send` is wrapped GET-only before any call: a non-GET refuses `non-GET` and is never sent. `Publish` is the create-only publisher described under Retention. Without one, collection refuses `retention`. `Cache` is optional: the run's refs cache, which the collection then shares (batch 80, below). A `Cache` that is not one refuses `retention`; without one, the collection keeps its own references, as before.
 - A product object (`seed_authorization`, `seed_intent`, `seed_receipt`, `reservation`) is `{bytes, name, etag}`: the product object's exact bytes, and its product name and ETag, which never become a `retention_revision`.
 - `Expected` holds `runId`, `subscriptionId`, `resourceGroupId`, `directoryId`, `accountId`, `evidenceContainerId`, `containerIds` (every run container, the evidence container included), `identities={w0,gw,drv}`, `apps={w0,gw}`, `jobs`, plan-shaped `grants`, `imageDigest`, `binarySha256`, `candidateCommit`, `harnessCommit`, `toolSha256`, `platform`, `phase1Plan`, `phase2Plan`, `templates` (workload ID to `Get-VLiteS8C4Projection`), `runActorObjectId`, the baseline resource IDs `originals`, `originalTemplates`, and `binding`. Every value the binding also carries must agree with it, or the call refuses `c4_binding_mismatch`. The archive container is never an input: it derives from the binding.
 - `originalTemplates` maps each original app or job in `originals` to the lowercase 64-hex `Get-VLiteS8ArmProjection` of its template, as the phase-1 baseline recorded it (`safety.originalApp.template`), which phase 2 admitted at its start. IDs compare ignoring case. It has exactly one entry per original workload and nothing else, or the call refuses `expected` (the batch-62 audit, N2).
@@ -50,7 +53,7 @@ Format-VLiteS8C4Summary Evidence
 - A builder returns `Bytes` (the packet's canonical bytes), `Sha256` (raw), `Digest` (the packet's `TaggedDigest`), `Ref` (the packet's own `ArtifactRef`, already published), `Binding`, `Artifacts` (raw hash to bytes), the protected `Bypass` rows and local `RunResourceIds`.
 - `ConvertFrom-VLiteS8C4Packet` checks canonical bytes, closed shapes, the scan matrix, page chains, order, digests and result consistency. A live packet names no binding, so it is read against the trusted binding, the second argument; without one the parser refuses. It is a parser, not packet B's verifier.
 
-Refusals throw `s8_c4_refused: <rule>`. The rules are `non-GET`, `retention`, `product-half`, `incarnation`, `binding`, `c4_binding_mismatch`, `foundation-input`, `ledger`, `foundation`, `foundation-time`, `stage`, `stage-line`, `c4_ledger_rewritten`, `packet-schema`, `canonical-profile`, `expected`, and the scan-local rules an incomplete scan records.
+Refusals throw `s8_c4_refused: <rule>`. The rules are `non-GET`, `retention`, `artifact-type`, `product-half`, `incarnation`, `binding`, `c4_binding_mismatch`, `foundation-input`, `ledger`, `foundation`, `foundation-time`, `stage`, `stage-line`, `c4_ledger_rewritten`, `packet-schema`, `canonical-profile`, `expected`, `live-window` (batch 80), and the scan-local rules an incomplete scan records.
 
 ## The product half and the binding
 
@@ -275,11 +278,43 @@ BypassRow = {principalId:GUID, principalType:String, roleDefinitionId:lowercase 
 - It is called as `Publish(name, bytes, media_type)`, where `name` is `objects/<raw_sha256>`, relative to the evidence target's prefix.
 - It must PUT create-only (`If-None-Match: *`) and return the ETag exactly as the response gave it: that is `retention_revision`.
 - Re-publishing identical bytes under the same name reads the existing blob, verifies its exact bytes, and returns its ETag. Different bytes under one name refuse.
-- The collector refuses an empty or malformed ETag (`retention`). Within one collection it reuses its reference for identical bytes, and refuses a second media type for them.
+- The collector refuses an empty or malformed ETag (`retention`). Within one collection it reuses its reference for identical bytes, and refuses a second media type for them (`artifact-type`). With the run's refs cache (batch 80, below), the same holds across every retention and collection that shares it.
 - The parser checks each packet before it is published.
 - `s8-evidence-store.ps1` is that publisher, `New-VLiteS8EvidencePublisher`. Phase 2 uses it (the h-wiring slice, `dd009-s8-readiness.md` section 1) once its readiness probe finds the run actor's grant in effect, for the LA preflight's buffered evidence, the binding read's query and response, and the checkpoint's objects. It sends a create-only Put Blob (`x-ms-version` 2023-11-03, with Content-MD5) under the run actor's Entra token, reads the blob back and returns the PUT's ETag only if the readback's bytes, ETag and media type match. An unknown outcome (no answer, 408, 429 or 5xx) is resolved by the same readback, within three PUTs. Its `Read-VLiteS8EvidenceObject` reads an `ArtifactRef` as P4 says B does: a bounded GET with no conditional header, then the name, length, raw SHA-256, ETag and media type, exactly.
 - `Save-VLiteS8C4Evidence` also writes a local create-only copy outside the checkout: `packet.json`, protected `bypass.json` and `objects/<raw hash>`. It does not establish Azure retention.
 - `Format-VLiteS8C4Summary` prints the result, the codes, run-resource subjects and the digests, never a bypass principal, type, role name or count.
+
+## Batch 80: the refs cache, connection reuse and the live window
+
+Run C (go-5's Run, `9cfe500109da`) stopped at D9: B refused both of its live packets as stale. Its collections each took about 600 s, so B read the packets 667 s and 675 s after their `observed_from`, past its 300 s (run C's finding, `dd009-s8-readiness.md`). The coordinator ruled three harness changes on 2026-12-09, and clarified the first two the same day. B's rule is unchanged, and so is every packet's form. Ruling 4, role-definition concurrency, is not needed: the CI child's replay (i) shows rulings 1 to 3 suffice at run C's latency.
+
+**Ruling 1, the run's refs cache.**
+- `New-VLiteS8C4RefsCache` makes one ordinal `Dictionary[string, object]`. Run makes one (`Invoke-VLiteS8RunMode`, `s8-run-mode.ps1`) and passes it as `-RetentionCache` to phase 2 (`Invoke-VLiteS8PhaseTwo`, `qualify-disposable-writer.ps1`) and to the composition (`Invoke-VLiteS8RunComposition`, `s8-run-composition.ps1`). Each builds its retention over it, `New-VLiteS8C4Retention Publish Cache`, and each C4 collection's state takes its retention's: the foundation's (`Invoke-VLiteS8Foundation`, `s8-foundation.ps1`) and the composition's live packets, for D9's attempts and the suffix.
+- It is a retention's own lookup made run-wide, keyed by the raw SHA-256 alone (the coordinator's clarification):
+  - a hit of the same media type returns a copy of the first retention's exact `ArtifactRef`, with no store call;
+  - a hit of another media type refuses `artifact-type`, with no store call. Keyed with the type, it would be a miss: a create-only PUT on `objects/<hash>`, its readback, then the store's conflict;
+  - a miss publishes as before, and only a publish that returned a valid revision is cached, never a failed or uncertain one.
+- A retention built without one makes its own, and a collection whose state has none keeps its own references, as before. The rehearsal's collection (`Invoke-VLiteS8RehearsalC4`, `s8-rehearsal.ps1`) is such a collection.
+- A packet's bytes are unchanged for the same store state. A cached reference is the first exact reference, and republishing the same bytes returns that same ETag (create-only 409, then the readback). In run C, 267 of a live packet's 282 artifacts repeated the foundation's.
+
+**Ruling 2, connection reuse, opted into by the collector alone.**
+- `Invoke-VLiteS8C4Collect` opens a connection scope (`Open-VLiteS8ConnectionScope`, `s8-arm-transport.ps1`) around its scans and closes it in a `finally`, so on a throw too. That is the scope's one call site.
+- Inside the scope, the live ARM sender (`New-VLiteS8ArmSender`) and the live evidence sender (`New-VLiteS8EvidenceSender`, through `Invoke-VLiteS8EvidenceSend`) each take one lease (`Get-VLiteS8ConnectionLease`): one handler and `HttpClient`, made exactly as each makes its per-request ones (no redirects, its timeout, and the evidence sender's buffer cap). Every request of the collection goes over them, and the scope's close disposes them, the client then the handler. Status, retry, unknown-outcome, body-deadline and strict UTF-8 rules apply per request, as before.
+- Outside a scope, the lease is null, and each sender makes and disposes its client per request, as before. That covers phase 1, phase 2's other calls, the evidence state, the export and cleanup.
+- So reuse applies within exactly three collections: phase 2's foundation (`Invoke-VLiteS8Foundation` → `New-VLiteS8C4Foundation`), the composition's live packets (`New-VLiteS8C4Live`, for D9's attempts and the suffix), and the rehearsal's ruling-10 collection (`Invoke-VLiteS8RehearsalC4`).
+- The evidence sender takes a `Handler` seam, as the ARM sender already does, so its suite can count the handlers it makes. T2-2 follows the ARM sender's rule: a sender without its token runner, or without both its exchange and its handler, is a live default, built only under the command line's live switch.
+
+**Ruling 3, the live window.**
+- A live-packet consumer checks its packet immediately before its request step, on its own clock: `Get-VLiteS8C4LiveCheck Bytes Now`, where Now is a UTC `DateTime` or a `DateTimeOffset`.
+  - The packet's exact bytes are strict UTF-8, one JSON object whose `observed_from` and `observed_to`, under exactly those names, are B's time form, read field by field.
+  - `observed_from <= observed_to <= Now`, in whole seconds. B also refuses a packet from the future; here one clock stamps a packet and checks it, so a packet observed after the check is not one of this run's.
+  - Its age is Now's whole UTC seconds less `observed_from`'s, as B measures it (`now_ms / 1000`). It is fresh at most `$script:VLiteS8C4LiveFreshSeconds` = 180 s: B's 300 s less D = 120 s, since run C's request step took 46-49 s to reach B's check.
+  - Anything else refuses `live-window`. It returns `observed_from`, `observed_to`, `checked_at` (Now), `age_seconds` and `verdict`.
+- A stale packet is retained and recorded, then collected again with no n consumed: no request published and no job started. That happens at most `$script:VLiteS8C4LiveRecollections` = 2 more times, so a stale packet is never dispatched. Then the consumer stops (D9) or records its failure (the suffix, contained under F12), naming the product's window (`Get-VLiteS8C4LiveStaleReason`): "3 live C4 packets collected, none within 180 s of its observed_from at its request step; B consumes a live packet only within the product's 300 s window (no_reader_sources.rs), so none was dispatched".
+- The consumers are D9's attempts (`s8-d9-step.ps1`, `dd009-s8-d9-step.md`) and the suffix's request (`s8-campaign.ps1`, `dd009-s8-campaign.md` section 15).
+- The CI child's replays on run C's real bytes, in its run folder's `checks`:
+  - `c4-replay-local.txt` (sha256 `180e2b9120e0f57a9ffea3f8ff3117832d14fbbfebd310f1acbf4144fc188b75`): a collection's local cost is about 30 s. At run C's latency, with rulings 1 and 2, a live collection spans about 62 s, so the guard would read about 78 s and B about 132 s.
+  - `d9-offline-replay.txt` (sha256 `233e474b3f630ba1e48c65450779553a5591ec4ed690d7669cf7e132311e6e06`): B passes every check after freshness on both of run C's attempts. Its negative controls reproduce live 1's refusal and catch a flipped byte.
 
 ## Strict UTF-8
 
@@ -429,3 +464,38 @@ No ARM listing proves historical credential absence. Production C4 stays NOT PAS
 - **green:** 558 checks on both shells, with S5's item-0 sources present. The new checks use the live job container's bytes (`job-get-1.json`): a container without `env` projects `[]`, which equals the admitted `env: []`'s projection and differs from one with a name. A fixture job admitted with `env: []` and read back without it evaluates CANDIDATE.
 - **red first,** the same on both shells: the final suite against the collector before the fix failed on its first new check, `M5: a live container without env projects env [""], not []`.
 - **mutants:** 2 new, D68 (the null drop reverted) and D69 (every `env` projected `[]`), killed on both shells by `M5: a live container without env projects env [""], not []` and `M5: a readback without env equals an admitted env with a name`. The comment-only control C00 survives, with 558 checks.
+
+**Batch 80, run C's live window** (the coordinator's rulings of 2026-12-09, section "Batch 80" above), on batch 79's `dd3d933b`, whose modules are batch 78's landed `0a93895b`'s, with pwsh 7.6.11 and Windows PowerShell 5.1. Every suite and mutant ran with an empty `AZURE_CONFIG_DIR`, and 5.1 was started with the call operator.
+- **green**, on both shells:
+
+  | Suite | Checks | Batch 80's checks |
+  |---|---|---|
+  | `s8-c4-evidence.test.ps1` | 675 | the run's cache across a foundation and a live collection over one store (the live packet's repeated artifacts are the foundation's exact references, none sent to the store again, and the packet is the one a collection without the cache builds); a type mismatch across collections, refused `artifact-type` with no store call; the same type, the first exact reference with no store call; a failed publish never cached; the connection scope around every send, one client per sender per collection, disposed at its end and on a throw; the live window at 180 s, 181 s and 180.9999999 s, a `DateTimeOffset` clock, a check at `observed_to`, and every `live-window` refusal |
+  | `s8-arm-transport.test.ps1` | 1205 | outside a scope a client per request, disposed; inside one, one client with the sender's timeout for the whole collection, disposed at its end; the sender holds the process's one scope |
+  | `s8-evidence-store.test.ps1` | 502 | the `Handler` seam under T2-2; outside a scope a client per request, disposed; inside one, one client with the sender's timeout and cap, a failed request leaving it to the scope, disposed at its end |
+  | `s8-d9-step.test.ps1` | 821 | `dd009-s8-d9-step.md`, batch 80 |
+  | `s8-campaign.test.ps1` | 1646 | `dd009-s8-campaign.md` section 15 |
+  | `s8-run-composition.test.ps1` | 362 | the composition's retention and its live collector take Run's cache, or share their own; the suffix's `CollectLive` answers `Bytes` and `Ref` |
+  | `s8-run-mode.test.ps1` | 702 | phase 2 and the composition take Run's one cache |
+  | `s8-foundation.test.ps1` | 131 | the foundation's collection takes its retention's cache |
+
+  Also green on both shells: `s8-ordinal.test.ps1` (232; the scanned modules batch 80 changes have no violations), `s8-producer-policy.test.ps1` (275, against the re-pinned W1a) and `s8-rehearsal.test.ps1` (254).
+- **red first:** each final suite against `dd3d933b`'s modules, with its assertions made non-fatal, a script-level trap that counts a throw and goes on, and stand-ins with the old behaviour for the names batch 80 adds (`New-VLiteS8C4RefsCache`, and the connection scope's state, open, close and lease: no lease). The two shells printed the same lines, except that 5.1 words PowerShell's own command-not-found message differently. Every failure and throw is a batch-80 check, and every older check passed:
+
+  | Suite | Evaluated | Failed | Threw |
+  |---|---|---|---|
+  | `s8-c4-evidence.test.ps1` | 670 | 33 | 11 |
+  | `s8-arm-transport.test.ps1` | 579 | 0 | 1 |
+  | `s8-evidence-store.test.ps1` | 502 | 4 | 1 |
+  | `s8-d9-step.test.ps1` | 818 | 23 | 3 |
+  | `s8-campaign.test.ps1` | 1646 | 8 | 1 |
+  | `s8-run-composition.test.ps1` | 362 | 4 | 0 |
+  | `s8-run-mode.test.ps1` | 700 | 1 | 0 |
+  | `s8-foundation.test.ps1` | 131 | 1 | 0 |
+
+  The transport's throw is its reuse block's, which reports its two failed checks together (the sender's scope, and one client per collection) and ends that block, so its later checks were not evaluated. Elsewhere a throw skips the rest of its case (the C4 suite's 11 are its calls of the missing `Get-VLiteS8C4LiveCheck` and `Get-VLiteS8C4LiveStaleReason`, and their follow-ons), and run-mode's 700 is 702 less the two parameters batch 80 adds to its wiring lists.
+- **mutants**, each in its own process, each killed on an assertion or the module's own refusal, on both shells, with every control surviving:
+  - `s8-c4-evidence.test.ps1 -Mutants`, K01-K17 and C00: a collection's own cache instead of its state's (K01) and a retention's own cache always (K02); the cache keyed with the media type, so a mismatch is a miss and publishes (K03), and the mismatch check dropped (K17); a publish cached before its revision is checked (K04); the scope never opened (K05), closed outside `finally` (K06), a lease never found, so a client per request (K07), and nothing disposed (K08); every packet fresh (K09); 180 s stale (K10) and 181 s fresh (K11); age from `observed_to` (K12); a packet observed after the clock admitted (K13); a clock that is not UTC admitted (K14); age rounded, not truncated (K15); the exact-name check dropped, so a time under another case is read (K16);
+  - `s8-arm-transport.test.ps1 -ReuseMutants`, R01-R06 and R00: no lease (R01), a leased client disposed per request (R02), another timeout (R03), a sender with its own scope state (R04), a lease outside any scope (R05), and the outermost close returning before it disposes (R06);
+  - `s8-evidence-store.test.ps1 -Mutants`, E61-E64 and E00: T2-2 refusing a sender with its token runner and `Handler` seam (E61) or refusing only a missing token runner (E64), no lease (E62), and a leased client disposed per request (E63);
+  - the D9 step's, the campaign's, the composition's, run-mode's and the foundation's, in their documents' batch 80 entries.
