@@ -202,7 +202,15 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   2026-12-09) names Image, Rehearsal and Run. Its Rehearsal and its Run each carry `producerPolicyApproval`: `path` is
   W1a's, `commit` is batch 75's landed HA SHA, and `sha256` is those bytes' SHA-256. Run takes its own run ID
   (ruling 13), and so its own phase 1. It runs only after the coordinator's Q11 checkpoint on that
-  Rehearsal, and sends no safety probes (Q11).
+  Rehearsal, and sends no safety probes (Q11). go-4 (the coordinator's go of 2026-12-09, on batch 76's landed HA SHA)
+  names Image, Rehearsal and Run, and carries go-3's pin unchanged: batch 76 changed only QDW's suite, and W1a pins
+  QDW's module, not its suite. Its Rehearsal is run A (the coordinator's run-A equivalence ruling), and its Run, run B,
+  did not qualify: the campaign refused at its own input check. Batch 78 regenerated W1a after the seed receipt fix
+  changed `s8-campaign.ps1` (only that blob moved). go-5 (the coordinator's go of 2026-12-09, on batch 78's landed HA
+  SHA) names Image, Rehearsal and Run. Its Run carries `producerPolicyApproval` with `commit` batch 78's landed HA SHA,
+  `0a93895b`, and `sha256` those bytes' SHA-256. Its Rehearsal is run A, under the coordinator's RunA ruling: a
+  Rehearsal stops at the foundation and never runs the campaign, and the product reads its compiled W1a only on the
+  campaign path. Its Run is run C.
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
