@@ -9,9 +9,38 @@ param(
 # One lane of s8-safety-probes.test.ps1's own mutant table, applied exactly as its -Mutants harness applies it (a copy of
 # the ha scripts and dd009-s8-safety.md per mutant, the find matching once, S00 a comment-only control), with two
 # additions for the record: each copy's Case also prints the throw site of its failure, and each mutant is bounded by
-# MutantSeconds. Each result line: id, verdict, kill site, seconds, killing case, message, site. A kill site is
-# "assertion" (the suite's Assert), "module" (a module's own s8_*_refused or s8_*_stopped throw) or "other".
+# MutantSeconds. Each result line: id, verdict, kill site, seconds, killing case, message, site, and the count of failing
+# cases by kill site. A kill site is "assertion" (the suite's Assert), "module" (a module's own s8_*_refused or
+# s8_*_stopped throw), "module-untyped" (any other throw from a module's own line), "suite-other" (any other throw from
+# the suite's own lines: its fakes, fixtures and worlds) or "unknown". Every failing case is read, and the line names
+# the first one with the best site in that order, so a kill counts on an assertion if any case dies on one.
 $PSNativeCommandUseErrorActionPreference = $false
+$siteOrder = @('assertion', 'module', 'module-untyped', 'suite-other', 'unknown')
+function Read-Fails([string]$Output, [string]$Copy, [string]$CopySuite, [int]$AssertLine) {
+    $outputLines = @($Output -split "`r?`n")
+    for ($i = 0; $i -lt $outputLines.Count; $i++) {
+        if (-not $outputLines[$i].StartsWith('FAIL ', [StringComparison]::Ordinal)) { continue }
+        $record = $outputLines[$i]
+        $j = $i
+        while ($record.LastIndexOf(' @@AT ', [StringComparison]::Ordinal) -lt 0 -and $j + 1 -lt $outputLines.Count -and $j - $i -lt 50 -and
+            -not $outputLines[$j + 1].StartsWith('FAIL ', [StringComparison]::Ordinal)) { $j++; $record += "`n" + $outputLines[$j] }
+        $parts = $record.Substring(5).Split([string[]]@(' : '), 2, [StringSplitOptions]::None)
+        $rest = if ($parts.Count -gt 1) { $parts[1] } else { '' }
+        $cut = $rest.LastIndexOf(' @@AT ', [StringComparison]::Ordinal)
+        $message = if ($cut -ge 0) { $rest.Substring(0, $cut) } else { $rest }
+        $at = if ($cut -ge 0) { $rest.Substring($cut + 6).Trim() } else { '' }
+        $inSuite = $at.StartsWith($CopySuite + ':', [StringComparison]::OrdinalIgnoreCase)
+        $inCopy = $at.StartsWith($Copy + '\', [StringComparison]::OrdinalIgnoreCase)
+        $site = if ([string]::Equals($at, $CopySuite + ':' + $AssertLine, [StringComparison]::OrdinalIgnoreCase)) { 'assertion' }
+            elseif (-not $inSuite -and $message -cmatch '\As8_[a-z0-9_]+_(refused|stopped)\b') { 'module' }
+            elseif ($inCopy -and -not $inSuite) { 'module-untyped' }
+            elseif ($inSuite) { 'suite-other' }
+            else { 'unknown' }
+        if ($at.StartsWith($Copy, [StringComparison]::OrdinalIgnoreCase)) { $at = '<copy>' + $at.Substring($Copy.Length) }
+        [pscustomobject]@{ case = $parts[0]; message = $message; at = $at; site = $site; rank = [array]::IndexOf($siteOrder, $site) }
+        $i = $j
+    }
+}
 $ErrorActionPreference = 'Stop'
 $Root = [IO.Path]::GetFullPath($Root)
 Set-Location -LiteralPath $Root
@@ -104,25 +133,19 @@ foreach ($id in $wanted) {
     $process.Dispose()
     $secs = [int]$one.Elapsed.TotalSeconds
     Remove-Item -LiteralPath $copy -Recurse -Force -ErrorAction SilentlyContinue
-    $fail = @($output -split "`r?`n" | Where-Object { $_.StartsWith('FAIL ') } | Select-Object -First 1)
-    $case = ''; $message = ''; $at = ''; $site = ''
-    if ($fail.Count -eq 1) {
-        $body = $fail[0].Substring(5)
-        $parts = $body.Split([string[]]@(' : '), 2, [StringSplitOptions]::None)
-        $case = $parts[0]
-        $rest = if ($parts.Count -gt 1) { $parts[1] } else { '' }
-        $cut = $rest.LastIndexOf(' @@AT ', [StringComparison]::Ordinal)
-        if ($cut -ge 0) { $message = $rest.Substring(0, $cut); $at = $rest.Substring($cut + 6) } else { $message = $rest }
-        if ($at -ceq ($copySuite + ':' + $assertLine)) { $site = 'assertion' }
-        elseif ($message -cmatch '\As8_[a-z0-9_]+_(refused|stopped)\b' -and -not $at.StartsWith($copySuite, [StringComparison]::OrdinalIgnoreCase)) { $site = 'module' }
-        else { $site = 'other' }
-        $at = $at.Replace($copy, '<copy>')
+    $fails = @(Read-Fails $output $copy $copySuite $assertLine)
+    $case = ''; $message = ''; $at = ''; $site = ''; $sites = ''
+    if ($fails.Count -gt 0) {
+        $best = $fails[0]
+        foreach ($fail in $fails) { if ($fail.rank -lt $best.rank) { $best = $fail } }
+        $case = $best.case; $message = $best.message; $at = $best.at; $site = $best.site
+        $sites = (@(foreach ($name in $siteOrder) { $n = @($fails | Where-Object { $_.site -ceq $name }).Count; if ($n) { "$name=$n" } }) -join ' ')
     }
     if ($id -ceq 'S00') {
         $verdict = if ($exitCode -eq 0) { 'SURVIVED (the comment-only control)' } else { $wrong.Add('S00 killed'); 'KILLED (the control)' }
     } elseif ($timedOut) {
         $verdict = 'TIMEOUT'; $wrong.Add("$id timed out")
-    } elseif ($exitCode -ne 0 -and $output -notmatch 'ParserError|Unexpected token|Missing closing' -and $fail.Count -eq 1) {
+    } elseif ($exitCode -ne 0 -and $output -notmatch 'ParserError|Unexpected token|Missing closing' -and $fails.Count -gt 0) {
         $verdict = 'KILLED'
     } else {
         $verdict = 'SURVIVED'; $wrong.Add($id)
@@ -131,7 +154,7 @@ foreach ($id in $wanted) {
     $tally["$verdict/$site"]++
     $message = $message -replace '\s+', ' '
     if ($message.Length -gt 300) { $message = $message.Substring(0, 300) + '...' }
-    $line = "$id`t$verdict`t$site`t${secs}s`t$case`t$message`t$at"
+    $line = "$id`t$verdict`t$site`t${secs}s`t$case`t$message`t$at`t$sites"
     $lines.Add($line)
     [IO.File]::WriteAllLines($target, [string[]]$lines)
 }
