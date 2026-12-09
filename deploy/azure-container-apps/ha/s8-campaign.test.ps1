@@ -316,6 +316,11 @@ $mutantTable = [ordered]@{
         '[double]$digits -ne [double][UInt64]::Parse([string]$Identity[''lineage''], [Globalization.NumberStyles]::AllowHexSpecifier)) {')
     seedDigestNoLf = @('$digest = Get-VLiteS8Sha256 $receipt[''bytes'']', '$digest = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($text.TrimEnd("`n")))')
     seedDigestUtf16 = @('$digest = Get-VLiteS8Sha256 $receipt[''bytes'']', '$digest = Get-VLiteS8Sha256 ([Text.Encoding]::Unicode.GetBytes($text))')
+    # The same two with the intent's binding gone, so only run B's golden digest can kill them (F5).
+    seedDigestNoLfUnbound = @('$digest = Get-VLiteS8Sha256 $receipt[''bytes'']', '$digest = Get-VLiteS8Sha256 ([Text.Encoding]::UTF8.GetBytes($text.TrimEnd("`n")))',
+        ('-not [string]::Equals((ConvertTo-VLiteS8Canonical $named[''seed_receipt'']), (ConvertTo-VLiteS8Canonical ([ordered]@{ etag = $receipt[''etag'']; name = $receipt[''name'']; sha256 = $digest })),' + "`n" + '            [StringComparison]::Ordinal)) {'), '$false) {')
+    seedDigestUtf16Unbound = @('$digest = Get-VLiteS8Sha256 $receipt[''bytes'']', '$digest = Get-VLiteS8Sha256 ([Text.Encoding]::Unicode.GetBytes($text))',
+        ('-not [string]::Equals((ConvertTo-VLiteS8Canonical $named[''seed_receipt'']), (ConvertTo-VLiteS8Canonical ([ordered]@{ etag = $receipt[''etag'']; name = $receipt[''name'']; sha256 = $digest })),' + "`n" + '            [StringComparison]::Ordinal)) {'), '$false) {')
     intentMembers = @('$script:VLiteS8CampaignSeedIntentMembers = @(''schema'', ''tenant_id'', ''installation_id'', ''scope_id'', ''seed_id'',', '$script:VLiteS8CampaignSeedIntentMembers = @(''schema'', ''tenant_id'', ''installation_id'', ''scope_id'',')
     intentSchema = @('$script:VLiteS8CampaignSeedIntentSchema = ''vlite.seed-absent-intent/1''', '$script:VLiteS8CampaignSeedIntentSchema = ''vlite.seed-absent-intent/2''')
     intentSchemaType = @('$named[''schema''] -isnot [string] -or', '$false -or')
@@ -3348,12 +3353,12 @@ Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Failed'; error = 'drv_re
 Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Failed' }) }) 'False INCOMPLETE: xfer failed with no refusal line | not run | xfer/0=refused' 'a Failed xfer with no refusal line'
 Same-Transfer (Invoke-Transfer @{ xfer = @(@{ status = 'Stopped' }) }) 'False INCOMPLETE: xfer''s execution has no terminal status | not run | xfer/0=unknown' 'a Stopped xfer'
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'blocked') }) }) 'False FAIL: work: T was not dispatched and cannot be | not run | xfer/0=accepted,work/0=blocked' 'a blocked T FAILs'
-Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'unknown') }) }) 'False INCOMPLETE: work: T may have been dispatched | not run | xfer/0=accepted,work/0=unknown' 'an unknown T is INCOMPLETE, never retried'
+Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @(@{ status = 'Failed'; line = (New-WorkLine 'unknown') }, $landedWork); stage = @($refusedStage) }) 'False INCOMPLETE: work: T may have been dispatched | not run | xfer/0=accepted,work/0=unknown' 'an unknown T is INCOMPLETE, never retried, though a next n is scripted'
 # F13a (coordinator, 2026-12-09; the CI child's audit): a work refusal before T, its line's null outcome, with a code that
 # says nothing about the product (an unavailable or indeterminate store as much as a retry-later code) takes the next n, as
 # xfer's and stage's do; at most two runs, and INCOMPLETE if both refuse. Only such a refusal: a product refusal, and T
-# unrecorded under an unavailable store, take none though a next n is scripted. These come first among work's cases, so a
-# mutant that retries more dies on their assertions, not on a later world's missing run.
+# unrecorded under an unavailable store, take none though a next n is scripted. These and the unknown T before them script
+# a next n that must not be taken, so a mutant that retries more dies on their assertions, not on a world's missing run.
 $storeRefused = @{ status = 'Failed'; line = $earlyLiteral.Replace('drv_request_missing', 'operation_store_unavailable') }
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($storeRefused, $landedWork); stage = @($refusedStage) }) 'True INCOMPLETE:  | stage refused suffix_headless | xfer/0=accepted,work/0=refused,work/1=landed,stage/0=refused' 'F13a: an unavailable store before T takes the next n, and T lands'
 Same-Transfer (Invoke-Transfer @{ xfer = @($ok); work = @($storeRefused, @{ status = 'Failed'; line = $earlyLiteral.Replace('drv_request_missing', 'cloud_store_unavailable') }) }) 'False INCOMPLETE: work: refused cloud_store_unavailable | not run | xfer/0=accepted,work/0=refused,work/1=refused' 'F13a: an unavailable store twice is INCOMPLETE, after at most two runs'
