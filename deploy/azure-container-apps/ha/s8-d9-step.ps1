@@ -4,9 +4,10 @@ DD-009 S8 D9 step: decision 41's B-D9 part 2. D9's acceptance runs as the post-c
 (dd009-d9-v1-values.md, sections B to E): tenant-deployment d9-accept in its pre-created job, its values in its request.
 The step checks the candidate against every trusted input of that request (section D) before any write, and retains the
 candidate once. Then, for at most the plan's d9 pool, each attempt collects a FRESH seed-preflight C4 live packet (B
-consumes each one), retains it, builds the values and runs the request step (Invoke-VLiteS8RequestStep,
-s8-driver-steps.ps1), which publishes the request and starts the job at its next n. S5's d9-accept contract (2026-12-04)
-classifies each attempt. dd009-s8-d9-step.md describes it.
+consumes each one), retains it, builds the values and, if the packet is fresh by the step's clock (batch 80: at most
+180 s past its observed_from), runs the request step (Invoke-VLiteS8RequestStep, s8-driver-steps.ps1), which publishes
+the request and starts the job at its next n; a stale packet is collected again, at most twice, with no n consumed.
+S5's d9-accept contract (2026-12-04) classifies each attempt. dd009-s8-d9-step.md describes it.
 
 Get-VLiteS8D9StepCandidate Candidate          -> the candidate's bytes and record, G's digest, G's key and its stem
 New-VLiteS8D9StepValues ...                   -> d9's values {c4_packet, candidate, expected_candidate_digest, idempotency_key}
@@ -261,8 +262,14 @@ function Invoke-VLiteS8D9Step {
     # on. A throw from the request step (an Unknown start, a broken invariant) stops the run as it is. ReadOutput is the
     # suites' reader; without it each attempt reads through Channel from its clock's time just before the request step.
     # Result, when given, is filled as the step goes, so a caller that catches a stop holds the attempts made.
+    # Batch 80 (coordinator ruling 3, 2026-12-09): immediately before each request step the attempt's live packet must be
+    # fresh by its clock (Clock, or Channel's): at most 180 s past its observed_from (Get-VLiteS8C4LiveCheck,
+    # s8-c4-evidence.ps1). A stale one is retained and recorded, then collected again with no n consumed: no request
+    # published, no job started, at most twice more per attempt; then the run stops (stale), naming B's 300 s window. Each
+    # collection's window and verdict is recorded on its attempt.
     param($Plan, $Ledger, $Candidate, $Binding, $Retention, [scriptblock]$CollectLive, [scriptblock]$Publish, [scriptblock]$Transport,
-        [scriptblock]$Persist, $Channel, [scriptblock]$ReadOutput, [scriptblock]$RequestStep, [Collections.IDictionary]$Result)
+        [scriptblock]$Persist, $Channel, [scriptblock]$ReadOutput, [scriptblock]$RequestStep, [Collections.IDictionary]$Result,
+        [scriptblock]$Clock)
     $definitions = @(@($Plan.requestSteps) | Where-Object { $_ -is [Collections.IDictionary] -and $_['step'] -is [string] -and
         [string]::Equals($_['step'], 'd9', [StringComparison]::Ordinal) })
     $pool = $null
@@ -279,6 +286,8 @@ function Invoke-VLiteS8D9Step {
     }
     if ($null -eq $RequestStep) { $RequestStep = ${function:Invoke-VLiteS8RequestStep} }
     if ($null -eq $RequestStep) { Stop-VLiteS8D9Step 'request step' }
+    if ($null -eq $Clock -and $Channel -is [Collections.IDictionary] -and $Channel['Clock'] -is [scriptblock]) { $Clock = $Channel['Clock'] }
+    if ($null -eq $Clock) { Stop-VLiteS8D9Step 'clock' }
     # Section D before any write: the values over dry references, the candidate's own content address, never published.
     $info = Get-VLiteS8D9StepCandidate $Candidate
     $sha = Get-VLiteS8Sha256 $info.bytes
@@ -303,18 +312,37 @@ function Invoke-VLiteS8D9Step {
     $used = [Collections.Generic.HashSet[long]]::new()
     $last = $null
     for ($attempt = 1; $attempt -le [long]$pool; $attempt++) {
-        $live = @(& $CollectLive)
-        if ($live.Count -ne 1 -or $live[0] -isnot [byte[]] -or $live[0].Length -lt 1 -or $live[0].Length -gt $script:VLiteS8D9MaxRecord) {
-            Stop-VLiteS8D9Step 'c4_packet bytes'
+        $collections = [Collections.Generic.List[object]]::new()
+        $record = [ordered]@{ attempt = $attempt; c4_packet = $null; n = $null; job = $null; operationId = $null; request = $null
+            execution = $null; status = $null; outcome = 'collecting'; read = $null; code = $null; collections = $collections }
+        $values = $null
+        $now = $null
+        while ($null -eq $values) {
+            $live = @(& $CollectLive)
+            if ($live.Count -ne 1 -or $live[0] -isnot [byte[]] -or $live[0].Length -lt 1 -or $live[0].Length -gt $script:VLiteS8D9MaxRecord) {
+                Stop-VLiteS8D9Step 'c4_packet bytes'
+            }
+            $liveRef = New-VLiteS8C4Artifact $live[0] 'application/json' $Retention
+            if (-not $packets.Add([string]$liveRef['raw_sha256'])) { Stop-VLiteS8D9Step 'c4_packet is not fresh' }
+            $built = New-VLiteS8D9StepValues $Candidate $candidateRef $liveRef $Plan.runId $Plan.tenantId $Binding
+            # The guard, on the clock read last before the request step.
+            $now = & $Clock
+            $check = $null
+            try { $check = Get-VLiteS8C4LiveCheck $live[0] $now } catch { $check = $null }
+            if ($null -eq $check) { Stop-VLiteS8D9Step 'c4_packet window' }
+            $collections.Add([ordered]@{ c4_packet = $built.c4_packet; observed_from = $check.observed_from; observed_to = $check.observed_to
+                checked_at = $check.checked_at; age_seconds = $check.age_seconds; verdict = $check.verdict })
+            if ($collections.Count -eq 1) { $attempts.Add($record) }
+            if ([string]::Equals($check.verdict, 'fresh', [StringComparison]::Ordinal)) { $values = $built }
+            elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) {
+                $record['outcome'] = 'stale'
+                throw "s8_d9_step_stopped: stale ($(Get-VLiteS8C4LiveStaleReason)) at d9 attempt $attempt of ${pool}: the run stops"
+            }
         }
-        $liveRef = New-VLiteS8C4Artifact $live[0] 'application/json' $Retention
-        if (-not $packets.Add([string]$liveRef['raw_sha256'])) { Stop-VLiteS8D9Step 'c4_packet is not fresh' }
-        $values = New-VLiteS8D9StepValues $Candidate $candidateRef $liveRef $Plan.runId $Plan.tenantId $Binding
         $reader = $ReadOutput
-        if ($null -eq $reader) { $reader = New-VLiteS8D9StepReader $Channel (& $Channel.Clock) $Retention }
-        $record = [ordered]@{ attempt = $attempt; c4_packet = $values.c4_packet; n = $null; job = $null; operationId = $null; request = $null
-            execution = $null; status = $null; outcome = 'started'; read = $null; code = $null }
-        $attempts.Add($record)
+        if ($null -eq $reader) { $reader = New-VLiteS8D9StepReader $Channel $now $Retention }
+        $record['c4_packet'] = $values.c4_packet
+        $record['outcome'] = 'started'
         $step = & $RequestStep -Plan $Plan -Ledger $Ledger -Step 'd9' -Values $values -Binding $Binding -Publish $Publish -Transport $Transport `
             -Persist $Persist -ReadOutput $reader
         $outcome = Get-VLiteS8D9StepOutcome $step $anchors

@@ -68,6 +68,9 @@ $mutantTable = [ordered]@{
     activeEdge = @('[long]$ActiveSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax -or', '[long]$ActiveSeconds -ge [long]$script:VLiteS8RunCompositionActiveMax -or')
     activeMax = @('$script:VLiteS8RunCompositionActiveMax = [long]28800', '$script:VLiteS8RunCompositionActiveMax = [long]28801')
     recordSerializable = @('$Record[''composition''] = $composition', '$composition.gate = $Gate; $Record[''composition''] = $composition')
+    # Batch 80 (ruling 1): Run's one refs cache reaches the composition's retention and its live collector.
+    compositionCache = @('$retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $EvidenceSend $Sleep) $RetentionCache', '$retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $EvidenceSend $Sleep)')
+    collectorCache = @('Publish = $retention.Publish; Cache = $retention.Cache }', 'Publish = $retention.Publish }')
 }
 if ($Mutants) {
     $ErrorActionPreference = 'Continue'
@@ -368,7 +371,10 @@ function New-VLiteS8C4Live($State, $Expected, $LedgerRecords, [byte[]]$LedgerByt
     $script:W.lives++
     $script:W.args.live = @{ State = $State; Expected = $Expected; Records = $LedgerRecords; LedgerBytes = $LedgerBytes; Foundation = $Foundation; Stage = $Stage }
     Log "live $($Stage.kind) $($LedgerBytes.Length)"
-    return @{ Bytes = [byte[]](0x7B, [byte](48 + $script:W.lives), 0x7D); Ref = @{ name = "live-$($script:W.lives)" } }
+    # Batch 80: a packet with B's window, observed at the composition's clock, as D9's guard and the suffix's read it.
+    $observed = $script:now.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+    return @{ Bytes = [byte[]]$utf8.GetBytes('{"invocation_id":"' + $script:W.lives + '","observed_from":"' + $observed + '","observed_to":"' + $observed + '"}')
+        Ref = @{ name = "live-$($script:W.lives)" } }
 }
 function Invoke-VLiteS8RequestStep {
     param($Plan, [Collections.Generic.List[object]]$Ledger, [string]$Step, $Values, $Binding, [scriptblock]$Publish, [scriptblock]$Transport, [scriptblock]$Persist, [scriptblock]$ReadOutput)
@@ -414,7 +420,7 @@ function Invoke-VLiteS8Campaign {
     $null = & $Seams.ReadOutput @{ job = 'job-x'; execution = 'exec-x'; markers = @('marker'); notBeforeUtc = $script:now }
     [IO.File]::AppendAllText($script:ledgerPath, "{`"fixture`":`"later`"}`n")
     $live = & $Seams.CollectLive @{ kind = 'suffix-live' }
-    Assert ($live -is [Collections.IDictionary] -and $live['Ref'] -is [Collections.IDictionary]) 'the suffix''s CollectLive answers a packet with its Ref'
+    Assert ($live -is [Collections.IDictionary] -and $live['Ref'] -is [Collections.IDictionary] -and $live['Bytes'] -is [byte[]]) 'the suffix''s CollectLive answers a packet with its Bytes and Ref (batch 80: the suffix''s guard reads its window from the bytes)'
     if ($script:W.campaignThrow) { throw 's8_campaign_stopped: S8-03: a fixture stop' }
     return $Result
 }
@@ -489,6 +495,8 @@ Same "$($live.Stage.kind) $($live.LedgerBytes.Length) $(@($live.Records) -join '
 Same (Get-VLiteS8Sha256 ([byte[]]$live.Foundation.Bytes)) (Get-VLiteS8Sha256 $packetBytes) 'the live packet''s foundation is the packet read back'
 Same (Get-VLiteS8Sha256 ([byte[]]$live.Foundation.Artifacts[$ledgerRef.raw_sha256])) $ledgerRef.raw_sha256 'and its ledger, by its SHA-256'
 Same (Canonical $live.Expected.binding) (Canonical (New-Binding)) 'the collector''s expectation is phase 2''s'
+# Batch 80 (ruling 1): without Run's refs cache the retention has its own, and the live collector shares it.
+Assert ($script:W.args.retention.Cache -is [Collections.Generic.Dictionary[string, object]] -and [object]::ReferenceEquals($live.State.Cache, $script:W.args.retention.Cache)) 'batch 80: the live collector shares the retention''s refs cache'
 Assert ([object]::ReferenceEquals($script:W.args.producers.Publish, $script:W.args.retention.Publish)) 'the producers retain through the run''s evidence publisher'
 Assert ([object]::ReferenceEquals($script:W.args.producers.PublishLog, $script:W.args.logPublisher)) 'the producers'' raw logs go through the -Log publisher (the review''s Low 2)'
 Assert (-not [object]::ReferenceEquals($script:W.args.producers.PublishLog, $script:W.args.producers.Publish)) 'and never through the JSON publisher'
@@ -670,6 +678,14 @@ Same "$($attempts.Count) $($attempts[0].attempt) $($attempts[0].outcome) $($null
 Same $script:Record.composition.stop $message 'composition.stop names the gate'
 Assert ($script:Record.composition.d9.candidate -is [Collections.IDictionary]) 'D9 retained its candidate before the attempt'
 Assert (-not (@($script:W.log) -join '|').Contains('request d9')) 'no request step ran'
+# Batch 80 (ruling 1): with Run's refs cache, the composition's retention and its live collector both take it, so what
+# phase 2 retained is never published again; D9's guard reads the composition's clock through the channel's.
+New-World
+$runCache = New-VLiteS8C4RefsCache
+$null = Invoke-Composition @{ RetentionCache = $runCache }
+Assert ([object]::ReferenceEquals($script:W.args.retention.Cache, $runCache)) 'batch 80: the composition''s retention takes Run''s refs cache'
+Assert ([object]::ReferenceEquals($script:W.args.live.State.Cache, $runCache)) 'batch 80: and the live collector collects through it'
+Same $runCache.Count 3 'batch 80: Run''s refs cache holds the three objects the composition retained'
 
 # --- 9. Plan: the composition's commands --------------------------------------------------------------------------
 $saved = ${function:Get-VLiteS8FoundationScanList}

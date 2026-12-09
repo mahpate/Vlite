@@ -441,7 +441,7 @@ $mutantTable = [ordered]@{
     stageTerminal = @('if (-not [string]::Equals($status, ''Failed'', [StringComparison]::Ordinal)) { $attempt.record.outcome = ''unknown''; $transfer.suffixState = ''stage unknown''; break }', 'if ($false) { $attempt.record.outcome = ''unknown''; $transfer.suffixState = ''stage unknown''; break }')
     stageRetry = @(('        $transfer.suffixState = $verdict.reason' + "`n" + '        if (-not $verdict.retry) { break }'), ('        $transfer.suffixState = $verdict.reason' + "`n" + '        break'))
     suffixRouteEpoch = @('$State.lineage $transfer.epoch $State.appResourceId', '$State.lineage 3 $State.appResourceId')
-    suffixLive = @('if ($live -isnot [Collections.IDictionary] -or $live[''Ref''] -isnot [Collections.IDictionary]) {', 'if ($false) {')
+    suffixLive = @('if ($packet -isnot [Collections.IDictionary] -or $packet[''Ref''] -isnot [Collections.IDictionary] -or $packet[''Bytes''] -isnot [byte[]] -or', 'if ($false -or')
     suffixFence = @('suffix_fence = [long]$stage.fence;', 'suffix_fence = [long]$stage.fence + 1;')
     suffixRefusedState = @('if ([string]::Equals($suffix.outcome, ''refused'', [StringComparison]::Ordinal)) { $transfer.suffixState = "suffix refused $($suffix.code)" }', 'if ($false) { $transfer.suffixState = "suffix refused $($suffix.code)" }')
     suffixPending = @('if ($null -ne $line[''suffix_pending'']) { $transfer.suffixState = [string]$line[''suffix_pending''] }', 'if ($false) { $transfer.suffixState = [string]$line[''suffix_pending''] }')
@@ -450,10 +450,22 @@ $mutantTable = [ordered]@{
     f12Prepare = @('$transfer.suffixState = "suffix $phase failed: $($_.Exception.Message)"', 'throw')
     f12Phase = @('$phase = ''live''', '$null = ''live''')
     f12PrepareRecord = @('$Steps.Add([ordered]@{ step = ''suffix''; n = $null;', '$null = ([ordered]@{ step = ''suffix''; n = $null;')
-    f12PrepareReturn = @(('            reason = $transfer.suffixState; evidence = @() })' + "`n" + '        return $transfer'), '            reason = $transfer.suffixState; evidence = @() })')
+    f12PrepareReturn = @(('            reason = $transfer.suffixState; evidence = @(); collections = $collections })' + "`n" + '        return $transfer'), '            reason = $transfer.suffixState; evidence = @(); collections = $collections })')
     f12ReadTerminal = @('if ([Array]::IndexOf([string[]]@(''Succeeded'', ''Failed''), [string]$attempt.result[''status'']) -lt 0) { throw }', 'if ($false) { throw }')
     f12Read = @('$attempt.record.outcome = ''failed''; $attempt.record.reason = "suffix read failed: $($_.Exception.Message)"', 'throw')
-    f12Start = @('    $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps', '    try { $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps } catch { $transfer.suffixState = "suffix start failed: $($_.Exception.Message)"; return $transfer }')
+    f12Start = @('    $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps $collections', '    try { $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps $collections } catch { $transfer.suffixState = "suffix start failed: $($_.Exception.Message)"; return $transfer }')
+    # Batch 80 (coordinator ruling 3, 2026-12-09): the suffix's live packet is fresh by the campaign's clock before its
+    # request step, or collected again at most twice; three stale ones are contained, and a stale one is never dispatched.
+    suffixUnguarded = @('if ([string]::Equals($check.verdict, ''fresh'', [StringComparison]::Ordinal)) { $live = $packet }', 'if ($true) { $live = $packet }')
+    suffixRecollectOff = @('elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) { throw', 'else { throw')
+    suffixUnbounded = @('elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) { throw', 'elseif ($false) { throw')
+    suffixRecollectBound = @('elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) { throw', 'elseif ($collections.Count -gt ([int]$script:VLiteS8C4LiveRecollections + 1)) { throw')
+    suffixLiveSha = @('-not [string]::Equals((Get-VLiteS8Sha256 $packet[''Bytes'']), [string]$packet[''Ref''][''raw_sha256''], [StringComparison]::Ordinal)) {', '$false) {')
+    suffixClockOnce = @(('        $live = $null' + "`n" + '        while ($null -eq $live) {'), ('        $live = $null; $suffixClock = & $Seams.Clock' + "`n" + '        while ($null -eq $live) {'),
+        '$check = Get-VLiteS8C4LiveCheck $packet[''Bytes''] (& $Seams.Clock)', '$check = Get-VLiteS8C4LiveCheck $packet[''Bytes''] $suffixClock')
+    suffixStartRecord = @('    $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps $collections', '    $attempt = Invoke-VLiteS8CampaignRequest $Seams ''suffix'' $values $Steps')
+    suffixFailedRecord = @('reason = $transfer.suffixState; evidence = @(); collections = $collections })', 'reason = $transfer.suffixState; evidence = @() })')
+    suffixRequestRecord = @('if ($null -ne $Collections) { $record[''collections''] = $Collections }', '$null = $Collections')
     # Rows 9 and 10: the serving read, S8-03 and S8-04.
     receiptWait = @('$script:VLiteS8CampaignReceiptWaitSeconds = 1200', '$script:VLiteS8CampaignReceiptWaitSeconds = 600')
     servingEpoch = @('[string]::Equals([string]$_.event.event, ''writer_image_receipt'', [StringComparison]::Ordinal) -and [long]$_.event.E -eq 2 }) | Select-Object -First 1', '[string]::Equals([string]$_.event.event, ''writer_image_receipt'', [StringComparison]::Ordinal) -and [long]$_.event.E -ge 2 }) | Select-Object -First 1')
@@ -3290,7 +3302,22 @@ $campaignSeams = @{
         $script:CW.live.Add($Stage)
         if ($null -ne $script:CW.liveThrow) { throw $script:CW.liveThrow }
         if ($script:CW.liveBroken) { return @{ Bytes = [byte[]]@() } }
-        return @{ Ref = @{ name = 'objects/' + ('c' * 64); raw_sha256 = ('c' * 64); byte_length = [long]64; media_type = 'application/json'; retention_revision = '"0x8DDC"' } }
+        # Batch 80: a live packet observed at the world's clock, retained with its Ref. The world's liveAges knob makes the
+        # Nth one that many seconds old already; its liveTakes knob makes the Nth collection take that long, observed from
+        # its start; liveRefWrong gives a Ref that is not the bytes'.
+        $count = $script:CW.live.Count
+        if ($count -gt 6) { throw 'fixture collector: collected past any bound' }
+        $from = $script:CW.clock
+        if ($script:CW.liveAges.Count -ge $count) { $from = $from.AddSeconds(-$script:CW.liveAges[$count - 1]) }
+        if ($script:CW.liveTakes.Count -ge $count) { $script:CW.clock = $script:CW.clock.AddSeconds($script:CW.liveTakes[$count - 1]) }
+        $observed = $from.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        $bytes = [byte[]][Text.Encoding]::ASCII.GetBytes('{"invocation_id":"' + ('{0:d32}' -f $count) + '","observed_from":"' + $observed + '","observed_to":"' + $observed +
+            '","schema":"vlite.s8-c4-live/1"}')
+        $sha = Get-VLiteS8Sha256 $bytes
+        $ref = [ordered]@{ name = "objects/$sha"; raw_sha256 = $sha; byte_length = [long]$bytes.Length; media_type = 'application/json'; retention_revision = '"0x8DDC"' }
+        if ($script:CW.liveRefWrong) { $ref.raw_sha256 = 'c' * 64 }
+        $script:CW.liveRefs.Add($ref)
+        return @{ Bytes = $bytes; Ref = $ref }
     }
 }
 function New-CampaignWorld([hashtable]$Script, [int]$NotReady = 25) {
@@ -3303,7 +3330,8 @@ function New-CampaignWorld([hashtable]$Script, [int]$NotReady = 25) {
         d9 = @{ acceptance = @{ name = 'acceptance' } }; pre = $preT; post = $postT; posts = 0; deactivated = $false; s801Readable = $false; faultable = $false; s801Rows = @()
         faultNoStatus = $false; gateSeconds = 0; gateTicks = 0; s801Hold = 0; drain = 0; refs = [Collections.Generic.List[string]]::new(); stepForeign = $false
         listings = [Collections.Generic.List[string]]::new(); listing = $null; consoleRows = $null; appEdit = $null; appTicks = 0; appAnswers = $null
-        unsettled = 0; servingAfter = 0; beforeReads = 0; faults = 0; liveThrow = $null; publishFail = 0 }
+        unsettled = 0; servingAfter = 0; beforeReads = 0; faults = 0; liveThrow = $null; publishFail = 0
+        liveAges = @(); liveTakes = @(); liveRefWrong = $false; liveRefs = [Collections.Generic.List[object]]::new() }
     $campaignSeams.Retention = New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType)
         # F12: the world's publishFail knob refuses that publish, counting from 1.
         if ($script:CW.publishFail -eq ($script:CW.published.Count + 1)) { throw "the retention refused publish $($script:CW.publishFail)" }
@@ -3428,6 +3456,22 @@ Same-Transfer (Invoke-Contained 'an unreadable line after Succeeded' {} @{ xfer 
 Same (Get-Failure { Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ status = 'Stopped'; readThrow = 's8_log_refused: query' }) } }) 's8_log_refused: query' 'F12: a failed read of a suffix run with no terminal status still stops'
 Same (Get-Failure { Invoke-Transfer @{ xfer = @($ok); work = @($landedWork); stage = @($staged); suffix = @(@{ throw = 'request step job x''s start is Unknown (lost)' }) } }) 'request step job x''s start is Unknown (lost)' 'F12: the suffix''s Unknown start still stops'
 Same "$($script:TransferSteps.Count) $($script:TransferSteps[3].step) $($script:TransferSteps[3].outcome)" '4 suffix started' 'and its step is recorded as started'
+# Batch 80 (coordinator ruling 3, 2026-12-09): the suffix's live packet must be within 180 s of its observed_from by the
+# campaign's clock, read last before its request step. A stale one is recorded and collected again, at most twice; three
+# stale ones are the harness's own failure before dispatch, which F12 contains, naming B's 300 s window. Each collection
+# goes on the suffix step's record.
+$staleReason = ('3 live C4 packets collected, none within 180 s of its observed_from at its request step; B consumes a live packet only within ' +
+    'the product''s 300 s window (no_reader_sources.rs), so none was dispatched')
+function Show-Collections($Record) { return (@($Record['collections'] | ForEach-Object { "$($_.age_seconds) $($_.verdict)" }) -join ',') }
+Same-Transfer (Invoke-Contained 'two slow collections, then one of 180 s' { $script:CW.liveTakes = @(181, 181, 180) }) "True INCOMPLETE:  | suffix refused qualification_missing | $beforeSuffix,suffix/0=refused" 'batch 80: a stale suffix packet is collected again, and the fresh one is dispatched'
+Same "$(@($script:CW.live).Count) $(Show-Collections $script:TransferSteps[3]) | $($script:CW.calls[3].values.c4_live.raw_sha256)" "3 181 stale,181 stale,180 fresh | $($script:CW.liveRefs[2].raw_sha256)" 'batch 80: the suffix''s record keeps each collection, and its request names the fresh packet'
+$first = $script:TransferSteps[3]['collections'][0]
+Same "$(Get-Keys $first) $($first.c4_packet.raw_sha256)" "age_seconds,c4_packet,checked_at,observed_from,observed_to,verdict $($script:CW.liveRefs[0].raw_sha256)" 'batch 80: a collection''s record names its packet'
+Same-Transfer (Invoke-Contained 'a packet 180 s old' { $script:CW.liveAges = @(180) }) "True INCOMPLETE:  | suffix refused qualification_missing | $beforeSuffix,suffix/0=refused" 'batch 80: a suffix packet 180 s old is fresh'
+Same "$(@($script:CW.live).Count) $(Show-Collections $script:TransferSteps[3])" '1 180 fresh' 'batch 80: one collection, fresh at 180 s'
+Same-Transfer (Invoke-Contained 'three stale packets' { $script:CW.liveAges = @(181, 181, 181) }) "True INCOMPLETE:  | suffix live failed: s8_c4_live_stale: $staleReason | $beforeSuffix,suffix/=failed" 'batch 80: three stale suffix packets are contained'
+Same "$($script:CW.used.ContainsKey('suffix')) $(@($script:CW.live).Count) $(Show-Collections $script:TransferSteps[3])" 'False 3 181 stale,181 stale,181 stale' 'batch 80: no suffix request starts, and the failed step keeps its three collections'
+Same-Transfer (Invoke-Contained 'a packet whose Ref is not its bytes' { $script:CW.liveRefWrong = $true }) "True INCOMPLETE:  | suffix live failed: the suffix's live C4 packet is malformed | $beforeSuffix,suffix/=failed" 'batch 80: a live packet whose Ref is not its bytes is malformed'
 
 # The campaign end to end.
 function Get-CampaignRows($Campaign) { $byRow = @{}; foreach ($row in $Campaign.rows) { $byRow[[string]$row.id] = $row }; return $byRow }
@@ -3445,6 +3489,14 @@ New-CampaignWorld @{ xfer = @($ok); work = @($landedWork); stage = @($staged); s
 $f12Stop = [ordered]@{}
 Same (Get-Failure { $null = Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams -Result $f12Stop }) 's8_campaign_stopped: transfer: request step job x''s start is Unknown (lost)' 'F12: an Unknown suffix start still stops the campaign'
 Same $f12Stop.campaign.stop 's8_campaign_stopped: transfer: request step job x''s start is Unknown (lost)' 'and it is the campaign''s stop'
+# Batch 80 end to end: three stale suffix packets are contained, and S8-03, S8-04 and S8-01 are judged as on the happy path.
+New-CampaignWorld $happy 25
+$script:CW.liveAges = @(181, 181, 181)
+$script:B80Result = $null
+Same (Get-Failure { $script:B80Result = Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams }) '' 'batch 80: the campaign goes on past three stale suffix packets'
+$b80Rows = Get-CampaignRows $script:B80Result.campaign
+Same "[$($script:B80Result.campaign.stop)] $($b80Rows['S8-03'].status) $($b80Rows['S8-04'].status) $($b80Rows['S8-01'].status) | $($b80Rows['S8-03'].observations.suffix)" "[] PASS PASS INCOMPLETE | suffix live failed: s8_c4_live_stale: $staleReason" 'batch 80: S8-03, S8-04 and S8-01 are judged, and S8-03 records the suffix''s state'
+Same (@($script:B80Result.campaign.steps | ForEach-Object { "$($_.step)=$($_.outcome)" }) -join ',') 'd9=accepted,xfer=accepted,work=landed,stage=staged,suffix=failed' 'batch 80: no suffix request starts'
 New-CampaignWorld $happy 25
 $campaignContext = New-CampaignContext
 $result = Invoke-VLiteS8Campaign -Context $campaignContext -Seams $campaignSeams
@@ -3478,7 +3530,7 @@ Same (@($script:CW.calls | ForEach-Object { "$($_.step):$(Get-Keys $_.values)" }
     'suffix:c4_foundation,c4_live,campaign_binding,operation_id,successor_route,suffix_attempt,suffix_fence') 'each step''s values'
 Same "$($script:CW.calls[1].values.operation_id) $($script:CW.calls[2].values.operation_id) $($script:CW.calls[3].values.operation_id)" "$operation $operation $operation" 'work, stage and suffix name the operation xfer accepted'
 $suffixValues = $script:CW.calls[3].values
-Same "$($suffixValues.suffix_attempt) $($suffixValues.suffix_fence) $($suffixValues.campaign_binding.raw_sha256) $($suffixValues.c4_foundation.raw_sha256) $($suffixValues.c4_live.raw_sha256)" "$suffixAttempt 3 $('b' * 64) $('f' * 64) $('c' * 64)" 'the stage''s attempt and fence, and the binding and both C4 packets'
+Same "$($suffixValues.suffix_attempt) $($suffixValues.suffix_fence) $($suffixValues.campaign_binding.raw_sha256) $($suffixValues.c4_foundation.raw_sha256) $($suffixValues.c4_live.raw_sha256)" "$suffixAttempt 3 $('b' * 64) $('f' * 64) $($script:CW.liveRefs[0].raw_sha256)" 'the stage''s attempt and fence, and the binding and both C4 packets'
 $routeBytes = ConvertTo-VLiteS8SuccessorRoute $tenant ('https://' + $campaignContext.successor.fqdn) $campaignContext.successor.audience $identity.lineage 2 $script:Fx.ids.apps['w0']
 Same "$($suffixValues.successor_route.raw_sha256) $(@($script:CW.published | ForEach-Object { $_.name }) -join ',')" "$(Get-VLiteS8Sha256 $routeBytes) objects/$requestSha,objects/$(Get-VLiteS8Sha256 $routeBytes),objects/a1de9716dddfe0b3cc2753f2f568654ef7b44895eca650a2a956fd86969c7142" 'the request, the route at T''s epoch and the reservation''s bytes are retained'
 Same "$(@($script:CW.live).Count) $($script:CW.live[0].kind) $($script:CW.live[0].operation_id) $($script:CW.live[0].attempt_id) $($script:CW.live[0].fence)" "1 suffix-live $operation $suffixAttempt 3" 'the live packet''s stage is this stage'

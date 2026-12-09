@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
+# A mutant's run prints the failure that ended it, so each kill is seen to be an assertion's or the module's own.
+trap { if ($env:VLITE_S8_EVIDENCE_MUTANT -ceq '1') { [Console]::Out.WriteLine('DECIDING :: ' + ($_.Exception.Message -replace '\s+', ' ')) }; break }
 . (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
 $azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-evidence-store.ps1')
@@ -675,9 +677,19 @@ foreach ($case in @(@{}, @{ GoMode = 'Postflight'; CandidateSha = $liveCandidate
 # T2-2 (coordinator, batch 73): the sender's own token runner (the Azure CLI) and exchange (an HttpClient) are live
 # defaults. In process, where only the command line sets the live switch (VLiteS8Live, qualify-disposable-writer.ps1), a
 # sender missing either seam refuses once its go mode and candidate are admitted, before anything runs; with both it is
-# built, for either body path.
+# built, for either body path. Batch 80: a Handler seam (the HttpClient's handler) stands in for the exchange.
+$handlerSeam = @{ Made = [Collections.Generic.List[object]]::new() }
+$fakeResponse = ${function:New-VLiteS8FakeResponse}
+$fakeBody = ${function:New-VLiteS8FakeBody}
+$newHandler = {
+    # A fixture handler with three answers queued, each one recorded as made.
+    $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+    foreach ($index in 1..3) { $handler.Enqueue((& $fakeResponse 404 @{ 'x-ms-error-code' = 'BlobNotFound' } (& $fakeBody ([byte[]]::new(0))))) }
+    $handlerSeam.Made.Add($handler)
+    return $handler
+}.GetNewClosure()
 $tokensBefore = $tokenCalls.Count
-foreach ($seams in @(@{}, @{ TokenRunner = $runner }, @{ Exchange = $offline })) {
+foreach ($seams in @(@{}, @{ TokenRunner = $runner }, @{ Exchange = $offline }, @{ Handler = $newHandler })) {
     $message = ''
     try { $null = New-VLiteS8EvidenceSender -GoMode Rehearsal -CandidateSha $liveCandidate -Clock $clockBlock @seams } catch { $message = $_.Exception.Message }
     Assert ($message -ceq 's8_live_refused: the evidence sender (only the command line runs a live default)') "T2-2 an evidence sender missing a seam was built in process: '$message'"
@@ -685,6 +697,9 @@ foreach ($seams in @(@{}, @{ TokenRunner = $runner }, @{ Exchange = $offline }))
 foreach ($log in $false, $true) {
     Assert ((New-VLiteS8EvidenceSender -GoMode Run -CandidateSha $liveCandidate -TokenRunner $runner -Exchange $offline -Clock $clockBlock -Log:$log) -is [scriptblock]) 'T2-2 an evidence sender with both seams was refused'
 }
+$message = ''
+try { $built = New-VLiteS8EvidenceSender -GoMode Run -CandidateSha $liveCandidate -TokenRunner $runner -Handler $newHandler -Clock $clockBlock } catch { $built = $null; $message = $_.Exception.Message }
+Assert ($built -is [scriptblock] -and $handlerSeam.Made.Count -eq 0) "T2-2 (batch 80) an evidence sender with its token runner and a handler seam was refused, or made a handler: '$message'"
 Assert ($tokenCalls.Count -eq $tokensBefore -and $network.n -eq 0) 'T2-2 building an evidence sender asked for a token or reached the network'
 $goSeen = $script:LiveGoChecks.Count
 $tokensBefore = $tokenCalls.Count
@@ -705,6 +720,31 @@ $twice = New-Exchange ({ param($Request, $Body) & $newResponse 404 @{ 'x-ms-erro
 $sender = New-VLiteS8EvidenceSender -GoMode Rehearsal -CandidateSha $liveCandidate 60 $runner $twice.Exchange $clockBlock
 foreach ($index in 1, 2) { $null = & $sender 'GET' $blobUrl $null $getHeaders }
 Assert ($twice.Log.Count -eq 2 -and (@($script:LiveGoChecks | Select-Object -Skip $goSeen) -join '|') -ceq "Rehearsal $liveCandidate") 'sender: a passed go was checked again, or not before the first request'
+# Batch 80 (coordinator ruling 2, 2026-12-09): without an exchange, the sender's own HttpClient goes through its handler,
+# the live one or the Handler seam. Outside a C4 collection's scope each request makes its handler and client, and
+# disposes both; inside it they are made once, every request of the collection goes over them, a failed request leaves
+# them to the scope, and the scope's close disposes them.
+$sender = New-VLiteS8EvidenceSender -GoMode Rehearsal -CandidateSha $liveCandidate -TokenRunner $runner -Clock $clockBlock -Handler $newHandler
+$statuses = @(foreach ($index in 1, 2) { (& $sender 'GET' $blobUrl $null $getHeaders).StatusCode })
+Assert (($statuses -join ',') -ceq '404,404' -and $handlerSeam.Made.Count -eq 2 -and $handlerSeam.Made[0].Disposed -and $handlerSeam.Made[1].Disposed -and
+    $handlerSeam.Made[0].Requests.Count -eq 1 -and $handlerSeam.Made[0].Authorizations[0] -ceq "Bearer $fakeToken") "batch 80: outside a collection each request makes its own handler and client, and disposes both ($($statuses -join ','), $($handlerSeam.Made.Count) made)"
+$handlerSeam.Made.Clear()
+$connections = $script:VLiteS8Connections
+$depth = [int]$connections.Depth
+$inside = ''
+$alive = $false
+Open-VLiteS8ConnectionScope
+try {
+    try { foreach ($index in 1, 2, 3) { $null = & $sender 'GET' $blobUrl $null $getHeaders } } catch { $inside = $_.Exception.Message }
+    $leases = @($connections.Leases)
+    $alive = $handlerSeam.Made.Count -eq 1 -and -not $handlerSeam.Made[0].Disposed -and $leases.Count -eq 1 -and
+        $leases[0].Client.Timeout -eq [TimeSpan]::FromSeconds(60) -and $leases[0].Client.MaxResponseContentBufferSize -eq 16MB
+    # A fourth request finds no answer queued: it fails, and the client stays the collection's.
+    Refuses { & $sender 'GET' $blobUrl $null $getHeaders } 'send'
+    $alive = $alive -and -not $handlerSeam.Made[0].Disposed
+} finally { Close-VLiteS8ConnectionScope }
+Assert ($inside -ceq '' -and $alive -and $handlerSeam.Made.Count -eq 1 -and $handlerSeam.Made[0].Requests.Count -eq 4 -and $handlerSeam.Made[0].Disposed -and
+    [int]$connections.Depth -eq $depth -and $connections.Leases.Count -eq 0) "batch 80: inside a collection every request goes over one handler and client, with the sender's timeout and cap, disposed when it ends ('$inside', $($handlerSeam.Made.Count) made)"
 
 # --- Coordinator ruling 5: the sender reads its body within a deadline -------------------------------------------
 # A body past its deadline refuses `deadline`, an unknown outcome to the publisher, as an unreadable body is. The
@@ -1135,7 +1175,12 @@ if ($Mutants) {
         @('E58', 's8-evidence-store.ps1', 'if ($Log) { return @{ MaxBytes = $script:VLiteS8EvidenceLogMaxBytes', 'if ($true) { return @{ MaxBytes = $script:VLiteS8EvidenceLogMaxBytes'),
         @('E59', 's8-evidence-store.ps1', '$state = New-VLiteS8EvidenceState $Target $Send $null -Log:$Log', '$state = New-VLiteS8EvidenceState $Target $Send $null'),
         # Pre-go lane 1, F1: the sender's first request no longer checks the go.
-        @('E60', 's8-evidence-store.ps1', '& $state.Check', '$null = $state.Check')
+        @('E60', 's8-evidence-store.ps1', '& $state.Check', '$null = $state.Check'),
+        # Batch 80 (coordinator ruling 2, 2026-12-09): the Handler seam under T2-2, and the collection's one client.
+        @('E61', 's8-evidence-store.ps1', 'if ($null -eq $TokenRunner -or ($null -eq $Exchange -and $null -eq $Handler)) {', 'if ($null -eq $TokenRunner -or $null -eq $Exchange) {'),
+        @('E62', 's8-evidence-store.ps1', '$lease = & $State.Lease $State.Connections $State $new', '$lease = $null'),
+        @('E63', 's8-evidence-store.ps1', 'if ($null -ne $made -and $null -eq $lease) {', 'if ($null -ne $made) {'),
+        @('E64', 's8-evidence-store.ps1', 'if ($null -eq $TokenRunner -or ($null -eq $Exchange -and $null -eq $Handler)) {', 'if ($null -eq $TokenRunner) {')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-evstore-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "E01,E02" arrives as one string.
@@ -1166,6 +1211,7 @@ if ($Mutants) {
             $process.StartInfo.UseShellExecute = $false
             $process.StartInfo.RedirectStandardOutput = $true
             $process.StartInfo.RedirectStandardError = $true
+            $process.StartInfo.EnvironmentVariables['VLITE_S8_EVIDENCE_MUTANT'] = '1'
             $null = $process.Start()
             $stdout = $process.StandardOutput.ReadToEndAsync()
             $stderr = $process.StandardError.ReadToEndAsync()
@@ -1178,7 +1224,11 @@ if ($Mutants) {
                 Write-Output 'E00 SURVIVED'
             } else {
                 Assert ($exitCode -ne 0 -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) must be behaviorally killed: $output"
-                Write-Output "$($change[0]) KILLED"
+                # The failure that ended the run, as the suite's trap printed it.
+                $deciding = @($stdout.Result -split "`r?`n" | Where-Object { $_.StartsWith('DECIDING :: ', [StringComparison]::Ordinal) })
+                $why = ''
+                if ($deciding.Count -gt 0) { $why = $deciding[0].Substring(12); if ($why.Length -gt 220) { $why = $why.Substring(0, 220) + '...' } }
+                Write-Output "$($change[0]) KILLED :: $why"
             }
         }
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }

@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param([switch]$Mutants, [switch]$WriteVectors, [string[]]$MutantIds = @())
 $ErrorActionPreference = 'Stop'
+# A mutant's run prints the failure that ended it, so each kill is seen to be an assertion's or the module's own.
+trap { if ($env:VLITE_S8_C4_MUTANT -ceq '1') { [Console]::Out.WriteLine('DECIDING :: ' + ($_.Exception.Message -replace '\s+', ' ')) }; break }
 . (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
 $azGuard = Enter-VLiteS8AzGuard
 . (Join-Path $PSScriptRoot 's8-c4-evidence.ps1')
@@ -943,6 +945,157 @@ try {
 } finally {
     if ([IO.Directory]::Exists($directory)) { Remove-Item -LiteralPath $directory -Recurse -Force }
 }
+
+# --- Batch 80 (coordinator rulings 1 to 3, 2026-12-09): the run's refs cache, a collection's connections, and the check
+# of a live packet's age immediately before its request step ------------------------------------------------------------
+function New-CountingPublisher([string[]]$Fail = @()) {
+    # New-Publisher's create-only store, each call recorded as "<name> <media type>"; a name in Fail throws instead.
+    $inner = New-Publisher
+    $calls = [Collections.Generic.List[string]]::new()
+    $publish = $inner.Publish
+    $counted = {
+        param([string]$Name, [byte[]]$Bytes, [string]$MediaType)
+        $calls.Add("$Name $MediaType")
+        if (@($Fail | Where-Object { [string]::Equals($_, $Name, [StringComparison]::Ordinal) }).Count -gt 0) { throw 'fixture publisher: the store did not answer' }
+        return (& $publish $Name $Bytes $MediaType)
+    }.GetNewClosure()
+    return @{ Store = $inner.Store; Calls = $calls; Publish = $counted }
+}
+function Get-Normalized([byte[]]$Bytes, $Binding) {
+    # A live packet without what makes each one new: its invocation and its window.
+    $packet = ConvertFrom-VLiteS8C4Packet $Bytes $Binding
+    foreach ($field in @('invocation_id', 'observed_from', 'observed_to')) { $packet.Remove($field) }
+    return (ConvertTo-VLiteS8C4Canonical $packet)
+}
+# Ruling 1: one refs cache for the run. Phase 2's retention and its foundation collection fill it; the composition's
+# retention and its live collection, given the same cache, take each artifact retained before as that exact ArtifactRef,
+# with no store call. The live packet is the one a collection without the cache builds over the same store.
+$f = New-Fixture
+$ledger80 = ConvertTo-LedgerBytes $f.Ledger
+$runCache = New-VLiteS8C4RefsCache
+$store80 = New-CountingPublisher
+$phase2 = New-VLiteS8C4Retention $store80.Publish $runCache
+Assert ([object]::ReferenceEquals($phase2.Cache, $runCache) -and (New-VLiteS8C4Retention $store80.Publish).Cache -is [Collections.Generic.Dictionary[string, object]] -and
+    -not [object]::ReferenceEquals((New-VLiteS8C4Retention $store80.Publish).Cache, $runCache)) 'batch 80: a retention keeps the run''s cache, or has its own'
+$policy80 = New-VLiteS8C4Artifact ([Text.Encoding]::UTF8.GetBytes('policy')) 'text/plain' $phase2
+$authorization80 = New-VLiteS8C4Artifact $f.Product.seed_authorization.bytes 'application/json' $phase2
+$foundation80 = New-VLiteS8C4Foundation @{ Send = $f.State.Send; Publish = $phase2.Publish; Cache = $phase2.Cache } $f.Expected $f.Ledger $ledger80 $policy80 $authorization80
+$retained80 = [string[]]$store80.Calls.ToArray()
+$foundationRefs = @{}
+foreach ($ref in @(@(Get-Refs (ConvertFrom-VLiteS8C4Packet $foundation80.Bytes)) + @($foundation80.Ref))) { $foundationRefs[$ref.raw_sha256] = $ref }
+$store80.Calls.Clear()
+$composition80 = New-VLiteS8C4Retention $store80.Publish $runCache
+$stage80 = New-VLiteS8C4SeedPreflightStage $f.Product $composition80
+$live80 = New-VLiteS8C4Live @{ Send = $f.State.Send; Publish = $composition80.Publish; Cache = $composition80.Cache } $f.Expected $f.Ledger $ledger80 $foundation80 $stage80
+$parsed80 = ConvertFrom-VLiteS8C4Packet $live80.Bytes $f.Expected.binding
+$shared = @(@(Get-Refs $parsed80) | Where-Object { $foundationRefs.ContainsKey($_.raw_sha256) })
+Assert ($shared.Count -gt 40) "batch 80: the live packet repeats the foundation's artifacts ($($shared.Count))"
+foreach ($ref in $shared) {
+    Assert ((ConvertTo-VLiteS8C4Canonical $ref) -ceq (ConvertTo-VLiteS8C4Canonical $foundationRefs[$ref.raw_sha256])) "batch 80: a repeated artifact is the foundation's exact ArtifactRef: $($ref.name)"
+}
+$again = @($store80.Calls | Where-Object { $retained80 -ccontains $_ })
+Assert ($again.Count -eq 0 -and $store80.Calls.Count -gt 0) "batch 80: no artifact retained before is sent to the store again ($($again.Count) of $($store80.Calls.Count) calls)"
+Assert ($store80.Calls -ccontains "$($live80.Ref.name) application/json") 'batch 80: the live packet itself is new, and sent'
+$uncached = New-VLiteS8C4Live @{ Send = $f.State.Send; Publish = $store80.Publish } $f.Expected $f.Ledger $ledger80 $foundation80 $stage80
+Assert ((Get-Normalized $live80.Bytes $f.Expected.binding) -ceq (Get-Normalized $uncached.Bytes $f.Expected.binding)) 'batch 80: the packet is the one a collection without the cache builds over the same store'
+# The key is the bytes' SHA-256 alone, as a retention's own refs are keyed (the coordinator's clarification of ruling 1,
+# 2026-12-09). Across collections, the same bytes of the same type are the first exact ref, and of another type refuse
+# artifact-type; neither calls the store. Keyed with the type, a mismatch would be a miss: a create-only PUT on
+# objects/<hash>, its readback, then the store's conflict.
+$typed = New-CountingPublisher
+$typedCache = New-VLiteS8C4RefsCache
+$body80 = [Text.Encoding]::UTF8.GetBytes('{"batch":80}')
+$asJson = New-VLiteS8C4Artifact $body80 'application/json' (New-VLiteS8C4Retention $typed.Publish $typedCache)
+$firstCalls = $typed.Calls.Count
+Refuses { New-VLiteS8C4Artifact $body80 'text/plain' (New-VLiteS8C4Retention $typed.Publish $typedCache) } 'artifact-type'
+Refuses { New-VLiteS8C4Artifact $body80 'application/x-ndjson' (New-VLiteS8C4Retention $typed.Publish $typedCache) } 'artifact-type'
+Assert ($firstCalls -eq 1 -and $typed.Calls.Count -eq 1 -and $typedCache.Count -eq 1) "batch 80: a type mismatch across collections refuses artifact-type with no store call ($($typed.Calls -join '|'))"
+$asJsonAgain = New-VLiteS8C4Artifact $body80 'application/json' (New-VLiteS8C4Retention $typed.Publish $typedCache)
+Assert ($typed.Calls.Count -eq 1 -and (ConvertTo-VLiteS8C4Canonical $asJsonAgain) -ceq (ConvertTo-VLiteS8C4Canonical $asJson)) "batch 80: the same type across collections is the first exact ref, with no store call ($($typed.Calls -join '|'))"
+# A publish that threw, or answered no revision, is never cached: the next retention sends the artifact.
+$failCache = New-VLiteS8C4RefsCache
+$down = New-CountingPublisher @("objects/$(Get-VLiteS8Sha256 $body80)")
+$failed = ''
+try { $null = New-VLiteS8C4Artifact $body80 'application/json' (New-VLiteS8C4Retention $down.Publish $failCache) } catch { $failed = $_.Exception.Message }
+Refuses { New-VLiteS8C4Artifact $body80 'application/json' (New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType) '' } $failCache) } 'retention'
+$up = New-CountingPublisher
+$after = New-VLiteS8C4Artifact $body80 'application/json' (New-VLiteS8C4Retention $up.Publish $failCache)
+Assert ($failed -ceq 'fixture publisher: the store did not answer' -and $up.Calls.Count -eq 1 -and $after.retention_revision -ceq $up.Store[$after.name].etag -and
+    $failCache.Count -eq 1) "batch 80: a failed or refused publish is never cached ('$failed', $($up.Calls.Count) calls)"
+Refuses { New-VLiteS8C4Retention $up.Publish @{} } 'retention'
+Refuses { Invoke-VLiteS8C4Collect @{ Send = $f.State.Send; Publish = $f.State.Publish; Cache = @{} } $f.Expected } 'retention'
+# Ruling 2: a collection's sends share one client per sender, and the collection's end disposes it, on a throw too. The
+# send stands in for a live sender: it takes its lease as the live senders do (Get-VLiteS8ConnectionLease).
+$connections = $script:VLiteS8Connections
+$leaseOf = ${function:Get-VLiteS8ConnectionLease}
+$depth = [int]$connections.Depth
+$scope = @{ Depths = [Collections.Generic.List[int]]::new(); Made = [Collections.Generic.List[object]]::new(); Owner = @{} }
+$fixtureSend = $f.State.Send
+$leasing = {
+    param($Method, $Path, $Body, $Headers)
+    $scope.Depths.Add([int]$connections.Depth)
+    $null = & $leaseOf $connections $scope.Owner { $made = @{ Handler = [IO.MemoryStream]::new(); Client = [IO.MemoryStream]::new() }; $scope.Made.Add($made); return $made }
+    return (& $fixtureSend $Method $Path $Body $Headers)
+}.GetNewClosure()
+$null = Invoke-VLiteS8C4Collect @{ Send = $leasing; Publish = $f.State.Publish } $f.Expected
+Assert ($scope.Depths.Count -gt 10 -and @($scope.Depths | Where-Object { $_ -ne $depth + 1 }).Count -eq 0) "batch 80: every send of a collection is inside its connection scope ($(@($scope.Depths | Select-Object -Unique) -join ','))"
+Assert ($scope.Made.Count -eq 1) "batch 80: one client per sender for a whole collection ($($scope.Made.Count) made)"
+Assert ([int]$connections.Depth -eq $depth -and $connections.Leases.Count -eq 0 -and -not $scope.Made[0].Client.CanRead -and -not $scope.Made[0].Handler.CanRead) 'batch 80: the collection''s end disposes its client and handler, and closes the scope'
+$scope.Depths.Clear(); $scope.Made.Clear()
+$publishes = @{ n = 0 }
+$fixturePublish = $f.State.Publish
+$failing = {
+    param([string]$Name, [byte[]]$Bytes, [string]$MediaType)
+    $publishes.n++
+    if ($publishes.n -ge 3) { throw 'fixture publisher: the store went away' }
+    return (& $fixturePublish $Name $Bytes $MediaType)
+}.GetNewClosure()
+$thrown = ''
+try { $null = Invoke-VLiteS8C4Collect @{ Send = $leasing; Publish = $failing } $f.Expected } catch { $thrown = $_.Exception.Message }
+Assert ($thrown -ceq 'fixture publisher: the store went away' -and $scope.Made.Count -eq 1 -and [int]$connections.Depth -eq $depth -and $connections.Leases.Count -eq 0 -and
+    -not $scope.Made[0].Client.CanRead -and -not $scope.Made[0].Handler.CanRead) "batch 80: a collection that throws still disposes its client and closes its scope ('$thrown', $($scope.Made.Count) made, depth $($connections.Depth))"
+# Ruling 3: the check, from the packet's exact bytes and the consumer's clock in whole UTC seconds, as B measures it.
+function ConvertTo-WindowBytes([string]$From, [string]$To) {
+    return ,([Text.UTF8Encoding]::new($false).GetBytes('{"invocation_id":"' + ('0' * 32) + '","observed_from":"' + $From + '","observed_to":"' + $To + '","schema":"vlite.s8-c4-live/1"}'))
+}
+function Show-Check($Check) {
+    return "$(@($Check.Keys) -join ',') | $($Check.observed_from) $($Check.observed_to) $($Check.checked_at) $($Check.age_seconds) $($Check.age_seconds.GetType().Name) $($Check.verdict)"
+}
+$window = ConvertTo-WindowBytes '2026-12-09T10:00:00Z' '2026-12-09T10:00:30Z'
+$at = [DateTime]::new(2026, 12, 9, 10, 3, 0, [DateTimeKind]::Utc)
+$checked = Show-Check (Get-VLiteS8C4LiveCheck $window $at)
+Assert ($checked -ceq 'observed_from,observed_to,checked_at,age_seconds,verdict | 2026-12-09T10:00:00Z 2026-12-09T10:00:30Z 2026-12-09T10:03:00.0000000Z 180 Int64 fresh') "batch 80: 180 s past observed_from is fresh ($checked)"
+$checked = Show-Check (Get-VLiteS8C4LiveCheck $window $at.AddTicks(9999999))
+Assert ($checked.EndsWith(' 180 Int64 fresh', [StringComparison]::Ordinal)) "batch 80: whole seconds, as B's now_ms / 1000: 180.9999999 s is 180 ($checked)"
+$checked = Show-Check (Get-VLiteS8C4LiveCheck $window $at.AddSeconds(1))
+Assert ($checked.EndsWith(' 181 Int64 stale', [StringComparison]::Ordinal)) "batch 80: 181 s is stale ($checked)"
+$checked = Show-Check (Get-VLiteS8C4LiveCheck $window ([DateTimeOffset]::new(2026, 12, 9, 15, 33, 1, [TimeSpan]::FromMinutes(330))))
+Assert ($checked.EndsWith(' 2026-12-09T10:03:01.0000000Z 181 Int64 stale', [StringComparison]::Ordinal)) "batch 80: a DateTimeOffset is its UTC instant ($checked)"
+$checked = Show-Check (Get-VLiteS8C4LiveCheck $window $at.AddSeconds(-150))
+Assert ($checked.EndsWith(' 30 Int64 fresh', [StringComparison]::Ordinal)) "batch 80: a check at observed_to ($checked)"
+foreach ($clock in @($at.AddSeconds(-151), [DateTime]::SpecifyKind($at, [DateTimeKind]::Local), [DateTime]::SpecifyKind($at, [DateTimeKind]::Unspecified),
+        '2026-12-09T10:03:00Z', $null, [long]1765274580)) {
+    $now80 = $clock
+    Refuses { Get-VLiteS8C4LiveCheck $window $now80 } 'live-window'
+}
+$utf8Strict = [Text.UTF8Encoding]::new($false)
+$invalid = ConvertTo-WindowBytes '2026-12-09T10:00:00Z' '2026-12-09T10:00:30Z'
+$invalid[3] = 0xFF
+foreach ($bytes in @((ConvertTo-WindowBytes '2026-12-09T10:00:31Z' '2026-12-09T10:00:30Z'), (ConvertTo-WindowBytes '2026-12-09T10:00:00.5Z' '2026-12-09T10:00:30Z'),
+        (ConvertTo-WindowBytes '2026-12-09T10:00:00+00:00' '2026-12-09T10:00:30Z'), (ConvertTo-WindowBytes '2026-12-09 10:00:00Z' '2026-12-09T10:00:30Z'),
+        (ConvertTo-WindowBytes '2026-02-30T10:00:00Z' '2026-12-09T10:00:30Z'), (ConvertTo-WindowBytes '2026-12-09T10:00:00z' '2026-12-09T10:00:30Z'),
+        $utf8Strict.GetBytes('{"invocation_id":"x","observed_to":"2026-12-09T10:00:30Z"}'),
+        $utf8Strict.GetBytes('{"Observed_from":"2026-12-09T10:00:00Z","observed_to":"2026-12-09T10:00:30Z"}'),
+        $utf8Strict.GetBytes('{"observed_from":1765274400,"observed_to":"2026-12-09T10:00:30Z"}'),
+        $utf8Strict.GetBytes('[{"observed_from":"2026-12-09T10:00:00Z","observed_to":"2026-12-09T10:00:30Z"}]'),
+        $utf8Strict.GetBytes(' {"observed_from":"2026-12-09T10:00:00Z","observed_to":"2026-12-09T10:00:30Z"}'), $invalid, [byte[]]::new(0))) {
+    $packet80 = [byte[]]$bytes
+    Refuses { Get-VLiteS8C4LiveCheck $packet80 $at } 'live-window'
+}
+$real = Get-VLiteS8C4LiveCheck $live80.Bytes ([DateTime]::UtcNow)
+Assert ($real.verdict -ceq 'fresh' -and $real.observed_from -ceq $parsed80.observed_from -and $real.observed_to -ceq $parsed80.observed_to -and $real.age_seconds -ge 0) 'batch 80: a collected live packet is checked from its own window'
+Assert ((Get-VLiteS8C4LiveStaleReason) -ceq ('3 live C4 packets collected, none within 180 s of its observed_from at its request step; B consumes a live packet only ' +
+    'within the product''s 300 s window (no_reader_sources.rs), so none was dispatched')) 'batch 80: a consumer''s stop names the product''s 300 s window'
 if (-not $Mutants) { Exit-VLiteS8AzGuard $azGuard }
 Write-Output "s8-c4-evidence: $script:Checks checks passed ($itemZero; $amendment3)"
 
@@ -1049,7 +1202,27 @@ if ($Mutants) {
         @('D67', 's8-c4-evidence.ps1', 'if ($id -inotIn $present -and', 'if ($id -inotIn $admitted -and'),
         # Batch 73, the live shape probe (M5): a missing env projects as [], and named envs are still compared.
         @('D68', 's8-c4-evidence.ps1', '@($container.env | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })', '@($container.env | ForEach-Object { $_.name })'),
-        @('D69', 's8-c4-evidence.ps1', '@($container.env | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })', '@()')
+        @('D69', 's8-c4-evidence.ps1', '@($container.env | Where-Object { $null -ne $_ } | ForEach-Object { $_.name })', '@()'),
+        # Batch 80 (coordinator rulings 1 to 3, 2026-12-09): the run's refs cache, the collection's connection scope and the
+        # live packet's check. Each anchor is found once in its file.
+        @('K01', 's8-c4-evidence.ps1', '    $cache = $State[''Cache'']', '    $cache = New-VLiteS8C4RefsCache'),
+        @('K02', 's8-c4-evidence.ps1', '    if ($null -eq $Cache) { $Cache = New-VLiteS8C4RefsCache }', '    $Cache = New-VLiteS8C4RefsCache'),
+        @('K03', 's8-c4-evidence.ps1', '    if ($null -ne $cache -and $cache.ContainsKey($hash)) {', '    if ($null -ne $cache -and $cache.ContainsKey($hash) -and [string]::Equals([string]$cache[$hash][''media_type''], $MediaType, [StringComparison]::Ordinal)) {'),
+        @('K04', 's8-c4-evidence.ps1', '    $revision = & $Retention.Publish $name ([byte[]]$Bytes.Clone()) $MediaType', '    $revision = & $Retention.Publish $name ([byte[]]$Bytes.Clone()) $MediaType; if ($null -ne $cache) { $cache[$hash] = @{ name = $name; raw_sha256 = $hash; byte_length = [long]$Bytes.Length; media_type = $MediaType; retention_revision = [string]$revision } }'),
+        @('K05', 's8-arm-transport.ps1', '    $script:VLiteS8Connections.Depth = [int]$script:VLiteS8Connections.Depth + 1', '    $null = 0'),
+        @('K06', 's8-c4-evidence.ps1', '    finally { Close-VLiteS8ConnectionScope }', '    catch { throw }; Close-VLiteS8ConnectionScope'),
+        @('K07', 's8-arm-transport.ps1', '    foreach ($lease in $Connections.Leases) { if ([object]::ReferenceEquals($lease.Owner, $Owner)) { return $lease } }', '    $null = 0'),
+        @('K08', 's8-arm-transport.ps1', '            if ($disposable -is [IDisposable]) { try { $disposable.Dispose() } catch { $null = $_ } }', '            $null = $disposable'),
+        @('K09', 's8-c4-evidence.ps1', '        $verdict = ''stale''', '        $verdict = ''fresh'''),
+        @('K10', 's8-c4-evidence.ps1', 'if ($age -le [long]$script:VLiteS8C4LiveFreshSeconds)', 'if ($age -lt [long]$script:VLiteS8C4LiveFreshSeconds)'),
+        @('K11', 's8-c4-evidence.ps1', 'if ($age -le [long]$script:VLiteS8C4LiveFreshSeconds)', 'if ($age -le ([long]$script:VLiteS8C4LiveFreshSeconds + 1))'),
+        @('K12', 's8-c4-evidence.ps1', '    $age = $clockSeconds - [long]$seconds[''observed_from'']', '    $age = $clockSeconds - [long]$seconds[''observed_to'']'),
+        @('K13', 's8-c4-evidence.ps1', '        if ([long]$seconds[''observed_to''] -gt $clockSeconds) { throw ''order'' }', ''),
+        @('K14', 's8-c4-evidence.ps1', 'elseif ($Now -is [DateTime] -and [int]$Now.Kind -eq [int][DateTimeKind]::Utc)', 'elseif ($Now -is [DateTime])'),
+        @('K15', 's8-c4-evidence.ps1', '        $clockSeconds = [long]$clock.ToUnixTimeSeconds()', '        $clockSeconds = [long][Math]::Round($clock.ToUnixTimeMilliseconds() / 1000.0)'),
+        @('K16', 's8-c4-evidence.ps1', '            if (-not $named -or $packet[$field] -isnot [string]) { throw ''time'' }', '            if ($packet[$field] -isnot [string]) { throw ''time'' }'),
+        # The coordinator's clarification of ruling 1 (2026-12-09): a cache hit of another media type refuses artifact-type.
+        @('K17', 's8-c4-evidence.ps1', '        if (-not [string]::Equals([string]$cache[$hash][''media_type''], $MediaType, [StringComparison]::Ordinal)) { throw ''s8_c4_refused: artifact-type'' }', '')
     )
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vlite-c4-mutants-' + [guid]::NewGuid().ToString('N'))
     # From -File, "C01,C02" arrives as one string.
@@ -1080,6 +1253,7 @@ if ($Mutants) {
             $process.StartInfo.UseShellExecute = $false
             $process.StartInfo.RedirectStandardOutput = $true
             $process.StartInfo.RedirectStandardError = $true
+            $process.StartInfo.EnvironmentVariables['VLITE_S8_C4_MUTANT'] = '1'
             $null = $process.Start()
             $stdout = $process.StandardOutput.ReadToEndAsync()
             $stderr = $process.StandardError.ReadToEndAsync()
@@ -1092,7 +1266,11 @@ if ($Mutants) {
                 Write-Output 'C00 SURVIVED'
             } else {
                 Assert ($exitCode -ne 0 -and $output -notmatch 'ParserError|Unexpected token|Missing closing') "$($change[0]) must be behaviorally killed: $output"
-                Write-Output "$($change[0]) KILLED"
+                # The failure that ended the run, as the suite's trap printed it.
+                $deciding = @($stdout.Result -split "`r?`n" | Where-Object { $_.StartsWith('DECIDING :: ', [StringComparison]::Ordinal) })
+                $why = ''
+                if ($deciding.Count -gt 0) { $why = $deciding[0].Substring(12); if ($why.Length -gt 220) { $why = $why.Substring(0, 220) + '...' } }
+                Write-Output "$($change[0]) KILLED :: $why"
             }
         }
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }

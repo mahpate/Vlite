@@ -36,6 +36,8 @@ $mutantTable = [ordered]@{
     codes = @('if (@($Foundation.codes).Count -gt 0) { $codes = @($Foundation.codes) -join '', '' }', '')
     originalTemplate = @('$templates[[string]$originalApp.id] = $originalApp.template', '$templates[[string]$originalApp.id] = $originalApp.configuration')
     originalId = @('$templates[[string]$originalApp.id] = $originalApp.template', '$templates[[string]$originalApp.latestRevisionName] = $originalApp.template')
+    # Batch 80 (ruling 1): the foundation's collection shares its retention's refs cache, Run's.
+    foundationCache = @('Publish = $Retention.Publish; Cache = $Retention.Cache }', 'Publish = $Retention.Publish }')
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -180,6 +182,25 @@ try {
     $text = ''
     try { $null = Invoke-VLiteS8Foundation $null $null $result $ledgerPath { throw 'no read' } $null } catch { $text = $_.Exception.Message }
     Assert ($text.Length -gt 0 -and -not [string]::Equals($text, $script:VLiteS8LedgerMoved, [StringComparison]::Ordinal)) "The retained ledger's own bytes were refused as moved: $text"
+    # Batch 80 (ruling 1): the foundation's collection takes its retention's publisher and refs cache, Run's, so the live
+    # packets that follow reuse the refs it retained. The collector is stubbed to keep the state it is given.
+    $kept = @{}
+    foreach ($name in @('New-VLiteS8FoundationExpected', 'Read-VLiteS8Ledger', 'Get-VLiteS8LatestByResource', 'New-VLiteS8C4Foundation')) {
+        $kept[$name] = (Get-Item -LiteralPath "Function:\$name").ScriptBlock
+    }
+    try {
+        Set-Item -LiteralPath Function:\New-VLiteS8FoundationExpected -Value { param($Plan, $Inputs, $Result) return @{ binding = 'fixture' } }
+        Set-Item -LiteralPath Function:\Read-VLiteS8Ledger -Value { param($Path, $Plan) return @() }
+        Set-Item -LiteralPath Function:\Get-VLiteS8LatestByResource -Value { param($Records) return ,@() }
+        Set-Item -LiteralPath Function:\New-VLiteS8C4Foundation -Value { param($State) $script:FoundationState = $State; throw 'fixture collector: the state is kept' }
+        $runCache = New-VLiteS8C4RefsCache
+        $retention = New-VLiteS8C4Retention { param($Name, $Bytes, $MediaType) '"0x8DD1"' } $runCache
+        $script:FoundationState = $null
+        $text = ''
+        try { $null = Invoke-VLiteS8Foundation $null $null $result $ledgerPath { throw 'no read' } $retention } catch { $text = $_.Exception.Message }
+        Assert ($text -ceq 'fixture collector: the state is kept' -and $script:FoundationState -is [Collections.IDictionary] -and
+            [object]::ReferenceEquals($script:FoundationState['Cache'], $runCache) -and [object]::ReferenceEquals($script:FoundationState['Publish'], $retention.Publish)) "batch 80: the foundation's collection takes its retention's publisher and refs cache ('$text')"
+    } finally { foreach ($name in @($kept.Keys)) { Set-Item -LiteralPath "Function:\$name" -Value $kept[$name] } }
 } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
 
 # The foundation's reads (Get-VLiteS8FoundationReads) in Invoke-VLiteS8C4Collect's order, each one ReadRaw admits, and a

@@ -254,11 +254,12 @@ function Read-VLiteS8RunCompositionSuccessor([scriptblock]$ArmGet, [scriptblock]
 
 function Invoke-VLiteS8RunComposition {
     # The header's C0 to C6. Record is the campaign's Result: Record.composition is this composition's record, and
-    # Record.campaign the campaign's, each filled as it goes, so a refusal or a stop keeps what was reached.
+    # Record.campaign the campaign's, each filled as it goes, so a refusal or a stop keeps what was reached. RetentionCache
+    # is Run's one refs cache (batch 80, ruling 1), which phase 2's retention filled; without it the retention has its own.
     param($Inputs, $Phase2, [string]$LedgerPath, [scriptblock]$Transport, [scriptblock]$LogSend, [scriptblock]$EvidenceSend,
         [scriptblock]$EvidenceLogSend, $Capture, [byte[]]$AcceptorPolicy, [byte[]]$ProducerPolicy, [string[]]$Landed, $NotBeforeUtc,
         $WindowStartUtc, $ActiveSeconds, [scriptblock]$Gate, [scriptblock]$Clock, [scriptblock]$Sleep, [Collections.IDictionary]$Record,
-        [scriptblock]$Resolver)
+        [scriptblock]$Resolver, $RetentionCache = $null)
     if ($null -eq $Record) { Stop-VLiteS8RunComposition 'record' }
     $composition = [ordered]@{ reached = [Collections.Generic.List[string]]::new(); replay = $null; producers = $null; retained = $null
         foundation = $null; candidate = $null; successor = $null; d9 = $null; stop = $null }
@@ -311,7 +312,7 @@ function Invoke-VLiteS8RunComposition {
         $ledgerFile = $null
         try { $ledgerFile = Assert-VLiteS8ExternalPath $LedgerPath 'ledger' -MustExist } catch { Stop-VLiteS8RunComposition 'ledger' }
         $target = Get-VLiteS8EvidenceTarget $plan
-        $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $EvidenceSend $Sleep)
+        $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $EvidenceSend $Sleep) $RetentionCache
         $publishLog = New-VLiteS8EvidencePublisher $target $EvidenceLogSend $Sleep -Log
         $fixed = New-VLiteS8EvidenceFixedPublisher $target $plan['requestSteps'] $EvidenceSend $Sleep
         $channel = New-VLiteS8LogChannel $plan['logWorkspaceCustomerId'] $LogSend $Clock $Sleep
@@ -372,7 +373,7 @@ function Invoke-VLiteS8RunComposition {
         $seedStage = ${function:New-VLiteS8C4SeedPreflightStage}
         $readLedger = ${function:Read-VLiteS8Ledger}
         $latest = ${function:Get-VLiteS8LatestByResource}
-        $state = @{ Send = (New-VLiteS8FoundationSend (New-VLiteS8RawReader $Transport)); Publish = $retention.Publish }
+        $state = @{ Send = (New-VLiteS8FoundationSend (New-VLiteS8RawReader $Transport)); Publish = $retention.Publish; Cache = $retention.Cache }
         $foundationLive = $read.live
         $product = $Phase2['product']
         # One collector for both shapes: the ledger file read fresh, then a fresh live packet over this stage.

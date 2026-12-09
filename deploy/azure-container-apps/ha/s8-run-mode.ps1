@@ -35,7 +35,8 @@ Before any Azure call. A refusal returns S8_REFUSED with azureCalls 0 and writes
   gate (New-VLiteS8RehearsalGate, also the composition's Gate); phase 2's two senders and the third, the -Log evidence
   sender, each built for Run and the candidate; and the run-actor probe for Run. activeSeconds is floored once, as the
   rehearsal's gate takes it, and that floor must be 1 to 28800 s, the composition's own bound at C0: the gate, the
-  composition (-ActiveSeconds) and run.json take it, so no value the inputs admit is refused only after phase 2.
+  composition (-ActiveSeconds) and run.json take it, so no value the inputs admit is refused only after phase 2. Then
+  the run's one retention refs cache (New-VLiteS8C4RefsCache, batch 80), which R9 and R11 both take as -RetentionCache.
 - R8: notBeforeUtc from the clock, a UTC time.
 From here run.json is written whatever happens (R14), and nothing throws to the caller:
 - R9: phase 2, without -AllowNoProducerPolicy, with the gate, the attestation and the probe. Its planned stop is exactly
@@ -95,7 +96,7 @@ $script:VLiteS8RunNeeds = [ordered]@{
     Composition = @('Invoke-VLiteS8RunComposition', 'Assert-VLiteS8RunCompositionWired'); ReadLedger = @('Read-VLiteS8Ledger')
     ExportRequired = @('Test-VLiteS8EvidenceExportRequired'); Exporter = @('Export-VLiteS8Evidence'); Cleanup = @('Invoke-VLiteS8Cleanup')
     Run = @('Assert-VLiteS8RunFile', 'Assert-VLiteS8RunFolder', 'ConvertTo-VLiteS8RehearsalSeconds', 'Get-VLiteS8EvidenceFixedNames',
-        'Get-VLiteS8RehearsalStopKind', 'Get-VLiteS8RehearsalWindowStart', 'Invoke-VLiteS8RehearsalExport', 'New-VLiteS8CampaignRows',
+        'Get-VLiteS8RehearsalStopKind', 'Get-VLiteS8RehearsalWindowStart', 'Invoke-VLiteS8RehearsalExport', 'New-VLiteS8C4RefsCache', 'New-VLiteS8CampaignRows',
         'New-VLiteS8RehearsalGate', 'Test-VLiteS8RehearsalExecutionsEnded', 'Write-VLiteS8RehearsalJson') }
 # The parameters Run passes each of those functions by name: phase 2's and the composition's through their arguments' keys.
 $script:VLiteS8RunParameters = [ordered]@{
@@ -103,9 +104,9 @@ $script:VLiteS8RunParameters = [ordered]@{
     'Export-VLiteS8Evidence' = @('OutputRoot', 'Target')
     'Invoke-VLiteS8Cleanup' = @('BaselinePath', 'EvidenceDirectory', 'Export', 'HandlesClosed', 'LedgerPath', 'Plan', 'ProcessesStopped', 'Transport')
     'Invoke-VLiteS8PhaseTwo' = @('ActorProbe', 'AttestExclusiveResourceGroup', 'BaselinePath', 'Clock', 'InputRoot', 'Inputs', 'LedgerPath', 'LocalState',
-        'Result', 'Senders', 'Sleep', 'StepGate', 'Transport')
+        'Result', 'RetentionCache', 'Senders', 'Sleep', 'StepGate', 'Transport')
     'Invoke-VLiteS8RunComposition' = @('AcceptorPolicy', 'ActiveSeconds', 'Capture', 'Clock', 'EvidenceLogSend', 'EvidenceSend', 'Gate', 'Inputs', 'Landed',
-        'LedgerPath', 'LogSend', 'NotBeforeUtc', 'Phase2', 'ProducerPolicy', 'Record', 'Sleep', 'Transport', 'WindowStartUtc')
+        'LedgerPath', 'LogSend', 'NotBeforeUtc', 'Phase2', 'ProducerPolicy', 'Record', 'RetentionCache', 'Sleep', 'Transport', 'WindowStartUtc')
     'New-VLiteS8EvidenceSender' = @('CandidateSha', 'GoMode', 'Log')
     'Read-VLiteS8GitHubCapture' = @('CandidateSha', 'CiEvidence', 'InputRoot')
     'Test-VLiteS8EvidenceExportRequired' = @('EvidenceDirectory', 'Ledger', 'Plan')
@@ -395,6 +396,8 @@ function Invoke-VLiteS8RunMode {
         $logged = @(& $seam['EvidenceLogSender'] 'Run' $candidate)
         if ($logged.Count -ne 1 -or $logged[0] -isnot [scriptblock]) { throw 's8_run_refused: senders' }
         $evidenceLog = $logged[0]
+        # Batch 80 (ruling 1): the run's one retention refs cache, for phase 2's retention and the composition's alike.
+        $refsCache = New-VLiteS8C4RefsCache
         $liveProbe = $script:VLiteS8ActorProbe
         if ($liveProbe -isnot [scriptblock]) { throw 's8_run_refused: probe' }
         $actorProbe = { & $liveProbe 'Run' $candidate }.GetNewClosure()
@@ -430,7 +433,7 @@ function Invoke-VLiteS8RunMode {
                 $senders = { $built }.GetNewClosure()
                 $null = & $seam['PhaseTwo'] @{ Inputs = $Inputs; InputRoot = $InputRoot; LocalState = $LocalState; Transport = $Transport
                     LedgerPath = $LedgerPath; BaselinePath = $BaselinePath; Senders = $senders; ActorProbe = $actorProbe; Clock = $seam['Clock']
-                    Sleep = $seam['Sleep']; StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result }
+                    Sleep = $seam['Sleep']; StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result; RetentionCache = $refsCache }
                 $message = $script:VLiteS8RunNoReturn
             } catch { $message = [string]$_.Exception.Message }
             $stop = [ordered]@{ message = $message; kind = (Get-VLiteS8RehearsalStopKind $message $true); planned = $false }
@@ -459,7 +462,7 @@ function Invoke-VLiteS8RunMode {
                         LogSend = $built['Log']; EvidenceSend = $built['Evidence']; EvidenceLogSend = $evidenceLog; Capture = $capture
                         AcceptorPolicy = $acceptorPolicy; ProducerPolicy = $producerPolicy; Landed = $landed; NotBeforeUtc = $notBefore
                         WindowStartUtc = $start; ActiveSeconds = $activeSeconds; Gate = $gate; Clock = $seam['Clock']; Sleep = $seam['Sleep']
-                        Record = $campaignRecord }
+                        Record = $campaignRecord; RetentionCache = $refsCache }
                     $outcome.campaign = 'done'
                     $outcome.status = 'S8_RUN_DONE'
                 } catch {

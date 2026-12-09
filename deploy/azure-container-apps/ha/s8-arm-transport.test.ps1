@@ -1,4 +1,4 @@
-param([switch]$Mutants, [switch]$ProbeOnly, [switch]$ShapeMutants, [switch]$ThrottleMutants)
+param([switch]$Mutants, [switch]$ProbeOnly, [switch]$ShapeMutants, [switch]$ThrottleMutants, [switch]$ReuseMutants)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 's8-az-guard.test-helper.ps1')
 $azGuard = Enter-VLiteS8AzGuard
@@ -1485,6 +1485,103 @@ T33 @@ transport @@ [StringComparison]::Ordinal)) { return 'body deadline' } @@ 
         if ($wrong.Count -gt 0) { throw "throttle mutants wrong: $($wrong -join '; ')" }
         Exit-VLiteS8AzGuard $azGuard
         Write-Output "s8-arm-transport throttle mutants: $killed killed, $survived control survived; checkout unchanged"
+        return
+    }
+    function Test-ConnectionReuse {
+        # Batch 80 (coordinator ruling 2, 2026-12-09): the live ARM sender makes its handler and client per request and
+        # disposes both, except inside a C4 collection's scope (Open- and Close-VLiteS8ConnectionScope). There it makes
+        # them once, as it makes them per request (its timeout), sends every request of the collection over them, leaves
+        # them to the scope when a request fails, and the scope's close disposes them. Each failure is collected (REUSE:).
+        $failures = [Collections.Generic.List[string]]::new()
+        function Check($Value, [string]$Message) { $script:Checks++; if (-not $Value) { $failures.Add($Message) } }
+        $connections = $script:VLiteS8Connections
+        $depth = [int]$connections.Depth
+        $made = [Collections.Generic.List[object]]::new()
+        $fakeResponse = ${function:New-VLiteS8FakeResponse}
+        $fakeBody = ${function:New-VLiteS8FakeBody}
+        $newHandler = {
+            # A fixture handler with three answers queued, each one recorded as made.
+            $handler = [VLiteS8BodyFake.FixtureHandler]::new()
+            foreach ($index in 1..3) { $handler.Enqueue((& $fakeResponse 200 @{} (& $fakeBody ([Text.Encoding]::UTF8.GetBytes('{}'))))) }
+            $made.Add($handler)
+            return $handler
+        }.GetNewClosure()
+        $path = "$($environment)?api-version=2024-03-01"
+        & {
+            # T2-2(c): the go passes here, where the Rehearsal sender sends.
+            function Assert-VLiteS8LiveGo([string]$Mode, [string]$CandidateSha) { $script:LiveGoChecks.Add("$Mode $CandidateSha") }
+            $sender = New-VLiteS8ArmSender -TimeoutSeconds 45 -Handler $newHandler -TokenRunner $fixtureToken -GoMode Rehearsal -CandidateSha $liveCandidate
+            $limits = $sender.Module.SessionState.PSVariable.GetValue('limits')
+            Check ([object]::ReferenceEquals($limits.Connections, $connections)) 'the sender holds the process''s one connection scope'
+            $statuses = @(foreach ($index in 1, 2) { (& $sender 'GET' $path $null @{}).StatusCode })
+            Check (($statuses -join ',') -ceq '200,200' -and $made.Count -eq 2 -and $made[0].Disposed -and $made[1].Disposed -and $made[0].Requests.Count -eq 1) "outside a collection each ARM request makes its own handler and client and disposes both ($($statuses -join ','); $($made.Count) made)"
+            $made.Clear()
+            $inside = ''
+            $failed = ''
+            $alive = $false
+            Open-VLiteS8ConnectionScope
+            try {
+                try { foreach ($index in 1, 2, 3) { $null = & $sender 'GET' $path $null @{} } } catch { $inside = $_.Exception.Message }
+                $leases = @($connections.Leases)
+                $alive = $made.Count -eq 1 -and -not $made[0].Disposed -and $leases.Count -eq 1 -and $leases[0].Client.Timeout -eq [TimeSpan]::FromSeconds(45)
+                # A fourth request finds no answer queued: it fails, and the client stays the collection's.
+                try { $null = & $sender 'GET' $path $null @{} } catch { $failed = $_.Exception.Message }
+                $alive = $alive -and $failed.Contains('no response queued') -and -not $made[0].Disposed
+            } finally { Close-VLiteS8ConnectionScope }
+            Check ($inside -ceq '' -and $alive -and $made.Count -eq 1 -and $made[0].Requests.Count -eq 4 -and $made[0].Disposed -and [int]$connections.Depth -eq $depth -and
+                $connections.Leases.Count -eq 0) "inside a collection every ARM request goes over one handler and client, with the sender's timeout, disposed only when it ends ('$inside'; '$failed'; $($made.Count) made)"
+        }
+        if ($failures.Count -gt 0) { throw "REUSE: $($failures -join ' || ')" }
+    }
+    Test-ConnectionReuse
+    if ($ReuseMutants) {
+        # Batch 80, ruling 2: each mutant re-defines the transport in memory from a changed copy of its source, then runs
+        # Test-ConnectionReuse, which must fail on its own assertions (REUSE:); R00, a comment-only control, must pass. The
+        # original is re-defined after each mutant, and no mutant touches the checkout.
+        $transportPath = Join-Path $PSScriptRoot 's8-arm-transport.ps1'
+        $source = [IO.File]::ReadAllText($transportPath)
+        $hashes = @{}
+        foreach ($file in @($transportPath, $PSCommandPath)) { $hashes[$file] = (Get-FileHash $file).Hash }
+        $table = @'
+R00 @@ #Requires -Version 5.1 @@ #Requires -Version 5.1<n># comment-only reuse control
+R01 @@ $lease = & $limits.Lease $limits.Connections $limits $new @@ $lease = $null
+R02 @@ if ($null -eq $lease) { $made.Client.Dispose(); $made.Handler.Dispose() } @@ $made.Client.Dispose(); $made.Handler.Dispose()
+R03 @@ $client.Timeout = [TimeSpan]::FromSeconds($limits.Timeout) @@ $client.Timeout = [TimeSpan]::FromSeconds(100)
+R04 @@ Connections = $script:VLiteS8Connections; Lease = ${function:Get-VLiteS8ConnectionLease} } @@ Connections = @{ Depth = 0; Leases = [Collections.Generic.List[object]]::new() }; Lease = ${function:Get-VLiteS8ConnectionLease} }
+R05 @@ if ($Connections -isnot [Collections.IDictionary] -or [int]$Connections.Depth -le 0) { return $null } @@ if ($Connections -isnot [Collections.IDictionary]) { return $null }
+R06 @@ if ([int]$connections.Depth -gt 0) { return } @@ if ([int]$connections.Depth -ge 0) { return }
+'@
+        $killed = 0; $survived = 0; $wrong = [Collections.Generic.List[string]]::new()
+        try {
+            foreach ($line in ($table -split '\r?\n')) {
+                $parts = $line -split ' @@ '
+                if ($parts.Count -ne 3) { throw "malformed reuse mutant: $line" }
+                $find = $parts[1]
+                if ([regex]::Matches($source, [regex]::Escape($find)).Count -ne 1) { throw "reuse mutant $($parts[0]) has no unique anchor" }
+                $replace = $parts[2].Replace('<nothing>', '').Replace('<n>', [Environment]::NewLine)
+                . ([scriptblock]::Create($source.Replace($find, $replace)))
+                # A mutant that leaves the scope open, or its clients undisposed, is cleared before the next.
+                $script:VLiteS8Connections.Depth = 0
+                $script:VLiteS8Connections.Leases.Clear()
+                $failure = ''
+                try { Test-ConnectionReuse } catch { $failure = $_.Exception.Message }
+                if ($parts[0] -ceq 'R00') {
+                    if ($failure.Length -eq 0) { $survived++; Write-Output 'R00 SURVIVED' } else { $wrong.Add("R00: $failure") }
+                } elseif ($failure.StartsWith('REUSE: ', [StringComparison]::Ordinal)) {
+                    $killed++
+                    Write-Output "$($parts[0]) KILLED: $($failure.Substring(0, [Math]::Min(400, $failure.Length)))"
+                } elseif ($failure.Length -gt 0) { $wrong.Add("$($parts[0]) died outside the reuse assertions: $failure") }
+                else { $wrong.Add("$($parts[0]) survived") }
+            }
+        } finally {
+            . ([scriptblock]::Create($source))
+            $script:VLiteS8Connections.Depth = 0
+            $script:VLiteS8Connections.Leases.Clear()
+        }
+        foreach ($file in $hashes.Keys) { Assert ((Get-FileHash $file).Hash -ceq $hashes[$file]) "reuse mutants changed $file" }
+        if ($wrong.Count -gt 0) { throw "reuse mutants wrong: $($wrong -join '; ')" }
+        Exit-VLiteS8AzGuard $azGuard
+        Write-Output "s8-arm-transport reuse mutants: $killed killed, $survived control survived; checkout unchanged"
         return
     }
     function New-Doc([string]$Id, [hashtable]$Properties, [hashtable]$Tags = @{}) {

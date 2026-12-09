@@ -108,7 +108,8 @@ function Invoke-VLiteS8Foundation($Plan, $Inputs, $Result, [string]$LedgerPath, 
     if (-not [string]::Equals((Get-VLiteS8Sha256 $bytes), [string]$Result.checkpoint.ledger.raw_sha256, [StringComparison]::Ordinal)) { throw $script:VLiteS8LedgerMoved }
     $expected = New-VLiteS8FoundationExpected $Plan $Inputs $Result
     $records = Get-VLiteS8LatestByResource (Read-VLiteS8Ledger $LedgerPath $Plan)
-    $state = @{ Send = (New-VLiteS8FoundationSend $ArmGet); Publish = $Retention.Publish }
+    # The collection shares the retention's refs cache, the run's (batch 80, ruling 1), so the live packets reuse its refs.
+    $state = @{ Send = (New-VLiteS8FoundationSend $ArmGet); Publish = $Retention.Publish; Cache = $Retention.Cache }
     $packet = New-VLiteS8C4Foundation $state $expected $records $bytes $Result.checkpoint.policyApproval $Result.checkpoint.seedAuthorization
     $parsed = ConvertFrom-VLiteS8C4Packet $packet.Bytes $expected.binding
     $codes = [Collections.Generic.List[string]]::new()

@@ -240,8 +240,8 @@ function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte
     $verb = [Net.Http.HttpMethod]::Get
     if ($Method -ceq 'PUT') { $verb = [Net.Http.HttpMethod]::Put }
     $request = [Net.Http.HttpRequestMessage]::new($verb, [Uri]::new($Url))
-    $handler = $null
-    $client = $null
+    $made = $null
+    $lease = $null
     $response = $null
     try {
         $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $State.Token)
@@ -258,13 +258,23 @@ function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte
         try {
             if ($null -ne $State.Exchange) { $response = & $State.Exchange $request $State.Timeout }
             else {
-                # ResponseContentRead: the timeout bounds the whole exchange, and HttpClient buffers no more than the cap.
-                $handler = [Net.Http.HttpClientHandler]::new()
-                $handler.AllowAutoRedirect = $false
-                $client = [Net.Http.HttpClient]::new($handler)
-                $client.Timeout = [TimeSpan]::FromSeconds($State.Timeout)
-                $client.MaxResponseContentBufferSize = $State.MaxBytes
-                $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
+                # ResponseContentRead: the timeout bounds the whole exchange, and HttpClient buffers no more than the cap. The
+                # handler (the live one, or the suites' Handler seam) and client are made per request, or once per C4
+                # collection inside its scope (batch 80, ruling 2).
+                $new = {
+                    if ($null -ne $State.Handler) { $handler = & $State.Handler }
+                    else {
+                        $handler = [Net.Http.HttpClientHandler]::new()
+                        $handler.AllowAutoRedirect = $false
+                    }
+                    $client = [Net.Http.HttpClient]::new($handler)
+                    $client.Timeout = [TimeSpan]::FromSeconds($State.Timeout)
+                    $client.MaxResponseContentBufferSize = $State.MaxBytes
+                    return @{ Handler = $handler; Client = $client }
+                }
+                $lease = & $State.Lease $State.Connections $State $new
+                if ($null -eq $lease) { $made = & $new } else { $made = $lease }
+                $response = $made.Client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseContentRead).GetAwaiter().GetResult()
             }
         } catch { $response = $null }
         # The exception is dropped, never wrapped: no message from below reaches the caller.
@@ -273,25 +283,30 @@ function Invoke-VLiteS8EvidenceSend($State, [string]$Method, [string]$Url, [byte
         return @{ StatusCode = [int]$response.StatusCode; Headers = (ConvertFrom-VLiteS8EvidenceResponseHeaders $response); Body = $responseBody }
     } finally {
         if ($response -is [IDisposable]) { $response.Dispose() }
-        if ($null -ne $client) { $client.Dispose() }
-        if ($null -ne $handler) { $handler.Dispose() }
+        # A leased client is the scope's to dispose; a per-request one goes now.
+        if ($null -ne $made -and $null -eq $lease) {
+            if ($null -ne $made.Client) { $made.Client.Dispose() }
+            if ($null -ne $made.Handler) { $made.Handler.Dispose() }
+        }
         $request.Dispose()
     }
 }
 
 function New-VLiteS8EvidenceSender {
-    # The live Send. TokenRunner (Azure CLI), Exchange (the HttpClient request) and Clock are the suites'
-    # seams; the defaults are the live ones. The token stays in this closure only. BodyDeadlineMilliseconds bounds
+    # The live Send. TokenRunner (Azure CLI), Exchange (the HttpClient request), Handler (the HttpClient's handler) and
+    # Clock are the suites' seams; the defaults are the live ones. The token stays in this closure only. BodyDeadlineMilliseconds bounds
     # each response body's read (coordinator ruling 5); the suites shorten it. -Log sends and reads the log path's
     # bodies: text/plain only, within the 64 MiB log bound. Pre-go lane 1, F1: only phase 2 sends through it, so it is
     # always built for a go mode and candidate, and its first request checks the go before anything else
     # (New-VLiteS8LiveGoCheck, qualify-disposable-writer.ps1). T2-2 (coordinator, batch 73): a sender missing its token
-    # runner or its exchange is a live default, built only under the command line's live switch (Assert-VLiteS8Live).
+    # runner, or both its exchange and its handler, is a live default, built only under the command line's live switch
+    # (Assert-VLiteS8Live). Without Exchange, its client is made per request, or once per C4 collection inside the
+    # collector's scope (batch 80, ruling 2; Get-VLiteS8ConnectionLease, s8-arm-transport.ps1).
     param([ValidateRange(5, 300)][int]$TimeoutSeconds = 60, [scriptblock]$TokenRunner, [scriptblock]$Exchange, [scriptblock]$Clock,
         [ValidateRange(1, 300000)][int]$BodyDeadlineMilliseconds = 1000 * $script:VLiteS8EvidenceBodySeconds, [switch]$Log,
-        [string]$GoMode, [string]$CandidateSha)
+        [string]$GoMode, [string]$CandidateSha, [scriptblock]$Handler)
     $check = New-VLiteS8LiveGoCheck $GoMode $CandidateSha
-    if ($null -eq $TokenRunner -or $null -eq $Exchange) { Assert-VLiteS8Live 'the evidence sender' }
+    if ($null -eq $TokenRunner -or ($null -eq $Exchange -and $null -eq $Handler)) { Assert-VLiteS8Live 'the evidence sender' }
     if ($null -eq $TokenRunner) {
         $TokenRunner = {
             param([string[]]$Arguments)
@@ -306,7 +321,8 @@ function New-VLiteS8EvidenceSender {
         Timeout = $TimeoutSeconds; MaxBytes = $limits.MaxBytes; BodyDeadline = $BodyDeadlineMilliseconds
         Version = $script:VLiteS8EvidenceVersion
         MediaTypes = $limits.MediaTypes; Token = $null; TokenAt = [DateTime]::MinValue
-        Invoke = ${function:Invoke-VLiteS8EvidenceSend}; Check = $check }
+        Invoke = ${function:Invoke-VLiteS8EvidenceSend}; Check = $check; Handler = $Handler
+        Connections = $script:VLiteS8Connections; Lease = ${function:Get-VLiteS8ConnectionLease} }
     return {
         param([string]$Method, [string]$Url, [byte[]]$Body, $Headers)
         & $state.Check

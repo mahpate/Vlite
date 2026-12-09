@@ -1271,14 +1271,15 @@ function Get-VLiteS8CampaignRefusalVerdict([string]$Step, $Refusal) {
     return [ordered]@{ retry = $false; status = 'FAIL'; reason = "$Step refused $($Refusal.code)" }
 }
 
-function Invoke-VLiteS8CampaignRequest($Seams, [string]$Step, $Values, $Steps) {
+function Invoke-VLiteS8CampaignRequest($Seams, [string]$Step, $Values, $Steps, $Collections = $null) {
     # One request step: the caller's gate, then RequestStep (Invoke-VLiteS8RequestStep: the request published, the job's
     # one start, its end), recorded in Steps from before its start. A throw (an Unknown start, a broken invariant) or a
-    # malformed result stops the campaign.
+    # malformed result stops the campaign. Collections, the suffix's live packet checks (batch 80), go on its record.
     $null = & $Seams.StepGate $Step
     $start = ConvertTo-VLiteS8CampaignTime (& $Seams.Clock)
     $record = [ordered]@{ step = $Step; n = $null; job = $null; execution = $null; status = $null; request = $null; outcome = 'started'; code = $null
         reason = ''; evidence = @() }
+    if ($null -ne $Collections) { $record['collections'] = $Collections }
     $Steps.Add($record)
     $result = & $Seams.RequestStep $Step $Values
     if ($result -isnot [Collections.IDictionary] -or -not [string]::Equals([string]$result['step'], $Step, [StringComparison]::Ordinal) -or
@@ -1429,22 +1430,38 @@ function Invoke-VLiteS8CampaignTransfer($Context, $Seams, $State, $Steps) {
     # before its request is dispatched, or while reading a run of it that ended (Succeeded or Failed), is contained:
     # "suffix <phase> failed: <message>" becomes its state and its step's record, and the campaign goes on to S8-03. Its
     # request step's own throw (an Unknown start or status) and a failed read of a run with no terminal status still stop.
+    # Batch 80 (coordinator ruling 3): the live packet must be fresh by the campaign's clock, read last before the request
+    # step: at most 180 s past its observed_from (Get-VLiteS8C4LiveCheck, s8-c4-evidence.ps1). A stale one, retained by
+    # the collector, is recorded and collected again, at most twice; a stale packet is never dispatched. Three stale ones
+    # are the harness's own failure before dispatch (s8_c4_live_stale, naming B's 300 s window), which F12 contains.
     $phase = 'route'
+    $collections = [Collections.Generic.List[object]]::new()
     try {
         $route = ConvertTo-VLiteS8SuccessorRoute $plan.tenantId ('https://' + $Context.successor.fqdn) $Context.successor.audience $State.lineage $transfer.epoch $State.appResourceId
         $routeRef = New-VLiteS8C4Artifact $route 'application/json' $Seams.Retention
         $phase = 'live'
-        $live = & $Seams.CollectLive (New-VLiteS8C4SuffixLiveStage $stage $Seams.Retention)
-        if ($live -isnot [Collections.IDictionary] -or $live['Ref'] -isnot [Collections.IDictionary]) { throw 'the suffix''s live C4 packet is malformed' }
+        $live = $null
+        while ($null -eq $live) {
+            $packet = & $Seams.CollectLive (New-VLiteS8C4SuffixLiveStage $stage $Seams.Retention)
+            if ($packet -isnot [Collections.IDictionary] -or $packet['Ref'] -isnot [Collections.IDictionary] -or $packet['Bytes'] -isnot [byte[]] -or
+                -not [string]::Equals((Get-VLiteS8Sha256 $packet['Bytes']), [string]$packet['Ref']['raw_sha256'], [StringComparison]::Ordinal)) {
+                throw 'the suffix''s live C4 packet is malformed'
+            }
+            $check = Get-VLiteS8C4LiveCheck $packet['Bytes'] (& $Seams.Clock)
+            $collections.Add([ordered]@{ c4_packet = $packet['Ref']; observed_from = $check.observed_from; observed_to = $check.observed_to
+                checked_at = $check.checked_at; age_seconds = $check.age_seconds; verdict = $check.verdict })
+            if ([string]::Equals($check.verdict, 'fresh', [StringComparison]::Ordinal)) { $live = $packet }
+            elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) { throw "s8_c4_live_stale: $(Get-VLiteS8C4LiveStaleReason)" }
+        }
     } catch {
         $transfer.suffixState = "suffix $phase failed: $($_.Exception.Message)"
         $Steps.Add([ordered]@{ step = 'suffix'; n = $null; job = $null; execution = $null; status = $null; request = $null; outcome = 'failed'; code = $null
-            reason = $transfer.suffixState; evidence = @() })
+            reason = $transfer.suffixState; evidence = @(); collections = $collections })
         return $transfer
     }
     $values = [ordered]@{ operation_id = $State.operationId; suffix_attempt = $stage.attempt_id; suffix_fence = [long]$stage.fence; campaign_binding = $Context.bindingRef
         c4_foundation = $State.foundationRef; c4_live = $live['Ref']; successor_route = $routeRef }
-    $attempt = Invoke-VLiteS8CampaignRequest $Seams 'suffix' $values $Steps
+    $attempt = Invoke-VLiteS8CampaignRequest $Seams 'suffix' $values $Steps $collections
     $suffix = $null
     try { $suffix = Get-VLiteS8CampaignWorkOutcome $attempt.result (Read-VLiteS8CampaignOutput $Seams $attempt $script:VLiteS8CampaignWorkMarker) $State.operationId $plan.tenantId }
     catch {

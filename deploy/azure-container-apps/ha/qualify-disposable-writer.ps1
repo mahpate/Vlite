@@ -2484,7 +2484,8 @@ function Invoke-VLiteS8PhaseTwo {
     # writer rows the capacity budget is measured over (Get-VLiteS8CapacityRows), in its validation and again at
     # generation. Rehearsal ruling 12: a caller's StepGate runs before each step that starts new Azure work, named in
     # $script:VLiteS8PhaseTwoGates, and a throw there stops phase 2 before the step. Ruling 6:
-    # -AttestExclusiveResourceGroup is carried into the plan, so every ledger record carries it.
+    # -AttestExclusiveResourceGroup is carried into the plan, so every ledger record carries it. Batch 80 (ruling 1):
+    # -RetentionCache, Run's one refs cache, is the retention's, so the composition reuses what this phase retained.
     # Get-VLiteS8PhaseTwoCommands lists exactly these.
     param($Inputs, [string]$InputRoot, [Collections.IDictionary]$LocalState, [scriptblock]$Transport,
         [string]$LedgerPath, [string]$BaselinePath, [string]$PrivateRoot = [IO.Path]::GetTempPath(),
@@ -2492,7 +2493,7 @@ function Invoke-VLiteS8PhaseTwo {
         [scriptblock]$Senders = $script:VLiteS8PhaseTwoSenders, [scriptblock]$Clock = { [DateTime]::UtcNow },
         [scriptblock]$Sleep = { param($Seconds) Start-Sleep -Seconds $Seconds }, [switch]$AllowNoProducerPolicy,
         [scriptblock]$StepGate = $null, [switch]$AttestExclusiveResourceGroup, [scriptblock]$CapacityRows = { Get-VLiteS8CapacityRows },
-        [Collections.IDictionary]$Result = @{})
+        [Collections.IDictionary]$Result = @{}, $RetentionCache = $null)
     $validation = Test-VLiteS8Inputs $Inputs $InputRoot $LocalState -CapacityRows $CapacityRows
     if (-not $validation.Valid) { throw ($validation.Reasons -join '; ') }
     # h-wiring D4: without the approval only a rehearsal runs, and it stops at the checkpoint.
@@ -2564,7 +2565,9 @@ function Invoke-VLiteS8PhaseTwo {
     Invoke-VLiteS8StepGate $StepGate 'evidence'
     try { $Result.evidenceReady = Wait-VLiteS8EvidenceReady $target $built.Evidence $Sleep }
     catch { if ($_.Exception.Message -ceq 's8_evidence_refused: not-ready') { throw $script:VLiteS8EvidenceNotReady }; throw }
-    $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $built.Evidence $Sleep)
+    # Batch 80 (ruling 1): the retention takes Run's one refs cache when given, so the composition's live packets reuse
+    # the refs this phase's foundation collection retained.
+    $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $built.Evidence $Sleep) $RetentionCache
     $Result.preflightEvidence = Publish-VLiteS8PreflightEvidence $preflight $Result.preflight $retention $target $built.Evidence
     # Section 8: the capacity record's three objects, beside the preflight's; the file is the text w0's PUT carried.
     Publish-VLiteS8CapacityEvidence $Result.writerImageCapacity $Inputs.configurations.capacity.sha256 `

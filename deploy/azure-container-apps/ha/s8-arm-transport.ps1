@@ -118,6 +118,16 @@ $script:VLiteS8ArmMaxBytes = 16MB
 # outcome: a write is never replayed, and a poll counts the GET as one poll with no answer, within its own bound.
 $script:VLiteS8ArmBodySeconds = 60
 $script:VLiteS8BodyDeadlineError = 'response body not read before its deadline'
+# Batch 80 (coordinator ruling 2, 2026-12-09): connection reuse for one C4 collection's lifetime, and nowhere else. The
+# C4 collector (Invoke-VLiteS8C4Collect, s8-c4-evidence.ps1) opens this scope around its scans and closes it when the
+# collection ends, on a throw too. Inside it, the live ARM sender and the live evidence sender each make their handler
+# and HttpClient once, exactly as they make their per-request ones (no redirects, the timeout, the cap), send every
+# request of the collection over them, and leave them to the scope, whose close disposes them. Outside it, every sender
+# keeps its client per request. Each sender captures this one object when it is built, since its closure sees no script
+# scope, so it is made once per process; Get-Variable reads it unset as null under Set-StrictMode too.
+if ($null -eq (Get-Variable -Name VLiteS8Connections -Scope Script -ValueOnly -ErrorAction Ignore)) {
+    $script:VLiteS8Connections = @{ Depth = 0; Leases = [Collections.Generic.List[object]]::new() }
+}
 # Rulings R-429 and M9 (batch 74): a transient answer is sent again identically at most this many times, each after its
 # Retry-After (or the default) clamped to 1..60 seconds, within this many seconds of waits per request. A GET's re-sends
 # after no answer (M9 (B)) spend the same budget, and so does each such exchange's own time.
@@ -1418,6 +1428,37 @@ function Read-VLiteS8BoundedBody($Response, [long]$MaxBytes, [int]$DeadlineMilli
     }
 }
 
+function Open-VLiteS8ConnectionScope {
+    # The C4 collector's scope opens (batch 80, ruling 2): until its close, each live sender reuses one client of its own.
+    $script:VLiteS8Connections.Depth = [int]$script:VLiteS8Connections.Depth + 1
+}
+
+function Close-VLiteS8ConnectionScope {
+    # The scope's close, in the collector's finally. At the outermost close every lease is taken out, then its client
+    # and its handler are disposed, each whatever the other's dispose did, so no client outlives its collection.
+    $connections = $script:VLiteS8Connections
+    if ([int]$connections.Depth -gt 0) { $connections.Depth = [int]$connections.Depth - 1 }
+    if ([int]$connections.Depth -gt 0) { return }
+    $leases = $connections.Leases.ToArray()
+    $connections.Leases.Clear()
+    foreach ($lease in $leases) {
+        foreach ($disposable in @($lease.Client, $lease.Handler)) {
+            if ($disposable -is [IDisposable]) { try { $disposable.Dispose() } catch { $null = $_ } }
+        }
+    }
+}
+
+function Get-VLiteS8ConnectionLease($Connections, $Owner, [scriptblock]$New) {
+    # Inside an open scope, Owner's one lease: its handler and client, made by New the first time Owner sends in the
+    # scope, as Owner makes them per request. Outside one, $null: the caller makes its client per request.
+    if ($Connections -isnot [Collections.IDictionary] -or [int]$Connections.Depth -le 0) { return $null }
+    foreach ($lease in $Connections.Leases) { if ([object]::ReferenceEquals($lease.Owner, $Owner)) { return $lease } }
+    $made = & $New
+    $lease = @{ Owner = $Owner; Handler = $made.Handler; Client = $made.Client }
+    $Connections.Leases.Add($lease)
+    return $lease
+}
+
 function New-VLiteS8ArmSender {
     # The live Send: an Azure CLI token for the S8 subscription (refreshed every four minutes) and
     # one bounded HttpClient request without redirects, as secret-projection-collection.ps1 does. Its body is read
@@ -1465,7 +1506,8 @@ function New-VLiteS8ArmSender {
     $limits = @{ Subscription = $script:VLiteS8Subscription; ArmHost = $script:VLiteS8ArmHost; TokenArguments = (Get-VLiteS8ArmTokenArguments)
         MaxBytes = $script:VLiteS8ArmMaxBytes; Timeout = $TimeoutSeconds; Token = $null; TokenAt = [DateTime]::MinValue
         Decode = ${function:ConvertFrom-VLiteS8ArmBodyBytes}; ReadBody = ${function:Read-VLiteS8BoundedBody}
-        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Gate = $gate; TokenRunner = $TokenRunner }
+        BodyDeadline = $BodyDeadlineMilliseconds; Handler = $Handler; Gate = $gate; TokenRunner = $TokenRunner
+        Connections = $script:VLiteS8Connections; Lease = ${function:Get-VLiteS8ConnectionLease} }
     return {
         param([string]$Method, [string]$Path, [string]$Body, $Headers = @{})
         & $limits.Gate $Method $Path
@@ -1476,13 +1518,20 @@ function New-VLiteS8ArmSender {
             $limits.Token = $token.Trim()
             $limits.TokenAt = [DateTime]::UtcNow
         }
-        if ($null -ne $limits.Handler) { $handler = & $limits.Handler }
-        else {
-            $handler = [Net.Http.HttpClientHandler]::new()
-            $handler.AllowAutoRedirect = $false
+        # The handler and client, made per request, or once per C4 collection inside its scope (batch 80, ruling 2).
+        $new = {
+            if ($null -ne $limits.Handler) { $handler = & $limits.Handler }
+            else {
+                $handler = [Net.Http.HttpClientHandler]::new()
+                $handler.AllowAutoRedirect = $false
+            }
+            $client = [Net.Http.HttpClient]::new($handler)
+            $client.Timeout = [TimeSpan]::FromSeconds($limits.Timeout)
+            return @{ Handler = $handler; Client = $client }
         }
-        $client = [Net.Http.HttpClient]::new($handler)
-        $client.Timeout = [TimeSpan]::FromSeconds($limits.Timeout)
+        $lease = & $limits.Lease $limits.Connections $limits $new
+        if ($null -eq $lease) { $made = & $new } else { $made = $lease }
+        $client = $made.Client
         try {
             $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::new($Method), [Uri]::new($limits.ArmHost + $Path))
             $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $limits.Token)
@@ -1501,6 +1550,9 @@ function New-VLiteS8ArmSender {
                 foreach ($header in $response.Headers) { $responseHeaders[$header.Key] = $header.Value -join ',' }
                 return @{ StatusCode = [int]$response.StatusCode; Body = (& $limits.Decode $bytes); Headers = $responseHeaders }
             } finally { $response.Dispose() }
-        } finally { $client.Dispose(); $handler.Dispose() }
+        } finally {
+            # A leased client is the scope's to dispose; a per-request one goes now.
+            if ($null -eq $lease) { $made.Client.Dispose(); $made.Handler.Dispose() }
+        }
     }.GetNewClosure()
 }

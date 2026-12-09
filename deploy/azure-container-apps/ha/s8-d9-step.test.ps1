@@ -88,7 +88,8 @@ $mutantTable = [ordered]@{
     readerMarker = @('if ($Result.status -is [string] -and [string]::Equals($Result.status, $succeeded, [StringComparison]::Ordinal)) { $marker = $accepted }', 'if ($true) { $marker = $accepted }')
     readerJob = @('$job.Substring($job.LastIndexOf([char]''/'') + 1)', '$job.Substring($job.IndexOf([char]''/'') + 1)')
     readerUtc = @(' -or [int]$NotBeforeUtc.Kind -ne [int][DateTimeKind]::Utc) {', ') {')
-    readerNotBefore = @('New-VLiteS8D9StepReader $Channel (& $Channel.Clock) $Retention', 'New-VLiteS8D9StepReader $Channel ((& $Channel.Clock).AddSeconds(-60)) $Retention')
+    readerNotBefore = @('New-VLiteS8D9StepReader $Channel $now $Retention', 'New-VLiteS8D9StepReader $Channel ($now.AddSeconds(-60)) $Retention')
+    readerClockAgain = @('New-VLiteS8D9StepReader $Channel $now $Retention', 'New-VLiteS8D9StepReader $Channel (& $Clock) $Retention')
     # The orchestration: what refuses before any write, the attempts and their bound, the stops.
     poolBound = @('for ($attempt = 1; $attempt -le [long]$pool; $attempt++) {', 'for ($attempt = 1; $attempt -le ([long]$pool + 1); $attempt++) {')
     poolMin = @('$pool -lt 1 -or $pool -gt 10', '$pool -lt 0 -or $pool -gt 10')
@@ -103,7 +104,7 @@ $mutantTable = [ordered]@{
     defaultStep = @('$RequestStep = ${function:Invoke-VLiteS8RequestStep}', '$RequestStep = $null')
     requestStepCheck = @('if ($null -eq $RequestStep) { Stop-VLiteS8D9Step', 'if ($false) { Stop-VLiteS8D9Step')
     dryValues = @('$null = New-VLiteS8D9StepValues $Candidate $dry $dry $Plan.runId $Plan.tenantId $Binding', '$null = $dry')
-    valuesDryRef = @('$values = New-VLiteS8D9StepValues $Candidate $candidateRef $liveRef', '$values = New-VLiteS8D9StepValues $Candidate $dry $liveRef')
+    valuesDryRef = @('$built = New-VLiteS8D9StepValues $Candidate $candidateRef $liveRef', '$built = New-VLiteS8D9StepValues $Candidate $dry $liveRef')
     anchorName = @('name = [string]$info.candidate.binding.scope.operations.prefix + $info.acceptance_key }', 'name = [string]$info.acceptance_key }')
     candidateNotLive = @('$null = $packets.Add([string]$candidateRef[''raw_sha256''])', '$null = $candidateRef')
     collectEachAttempt = @('$live = @(& $CollectLive)', 'if ($attempt -eq 1) { $live = @(& $CollectLive) }')
@@ -121,6 +122,22 @@ $mutantTable = [ordered]@{
         "`r`n" + '            -Persist $Persist -ReadOutput $reader'), ('$step = $null' + "`r`n" + '        try { $step = & $RequestStep -Plan $Plan -Ledger $Ledger -Step ''d9'' -Values $values -Binding $Binding -Publish $Publish -Transport $Transport `' +
         "`r`n" + '            -Persist $Persist -ReadOutput $reader } catch { $step = [ordered]@{ status = ''Failed''; n = [long]($attempt - 1); output = @{ status = ''Pending''; lines = [ordered]@{} } } }'))
     resultAttempts = @('$Result[''attempts''] = $attempts', '$null = $attempts')
+    # Batch 80 (coordinator ruling 3, 2026-12-09): the freshness guard before each request step, and its recollections.
+    guardOff = @('if ([string]::Equals($check.verdict, ''fresh'', [StringComparison]::Ordinal)) { $values = $built }', 'if ($true) { $values = $built }')
+    nConsumed = @('$now = & $Clock', ('$null = & $RequestStep -Plan $Plan -Ledger $Ledger -Step ''d9'' -Values $built -Binding $Binding -Publish $Publish -Transport $Transport ' +
+        '-Persist $Persist -ReadOutput $ReadOutput; $now = & $Clock'))
+    clockOnce = @('$now = & $Clock', 'if ($null -eq $now) { $now = & $Clock }')
+    recollectOff = @('elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) {', 'elseif ($true) {')
+    recollectUnbounded = @('elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) {', 'elseif ($false) {')
+    recollectBound = @('elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) {', 'elseif ($collections.Count -gt ([int]$script:VLiteS8C4LiveRecollections + 1)) {')
+    recollectBoundLow = @('elseif ($collections.Count -gt [int]$script:VLiteS8C4LiveRecollections) {', 'elseif ($collections.Count -ge [int]$script:VLiteS8C4LiveRecollections) {')
+    staleOutcome = @('$record[''outcome''] = ''stale''', '$record[''outcome''] = ''collecting''')
+    staleRecorded = @('if ($collections.Count -eq 1) { $attempts.Add($record) }', 'if ($null -ne $values) { $attempts.Add($record) }')
+    collectionsKept = @('outcome = ''collecting''; read = $null; code = $null; collections = $collections }', 'outcome = ''collecting''; read = $null; code = $null }')
+    windowStop = @('if ($null -eq $check) { Stop-VLiteS8D9Step ''c4_packet window'' }', 'if ($false) { Stop-VLiteS8D9Step ''c4_packet window'' }')
+    clockDefault = @('if ($null -eq $Clock -and $Channel -is [Collections.IDictionary] -and $Channel[''Clock''] -is [scriptblock]) { $Clock = $Channel[''Clock''] }',
+        'if ($false) { $Clock = $Channel[''Clock''] }')
+    clockCheck = @('if ($null -eq $Clock) { Stop-VLiteS8D9Step ''clock'' }', 'if ($false) { Stop-VLiteS8D9Step ''clock'' }')
 }
 if ($Mutants) {
     # Each mutant runs the whole suite in a new process of this shell; the comment-only control must survive. A
@@ -589,18 +606,30 @@ function New-Run {
     $script:Run = @{ calls = [Collections.Generic.List[object]]::new(); collected = 0; plays = @(); live = $null; result = $null }
     $script:Published.Clear(); $script:Urls.Clear(); $script:Sleeps.Clear()
 }
+function New-LivePacket([int]$Count, [DateTime]$From, [DateTime]$To) {
+    # A live packet as C4 writes one, with the window the guard reads (B's time form, whole UTC seconds).
+    $format = 'yyyy-MM-ddTHH:mm:ssZ'
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    return ,([byte[]][Text.Encoding]::ASCII.GetBytes('{"invocation_id":"' + ('{0:d32}' -f $Count) + '","observed_from":"' + $From.ToString($format, $culture) +
+        '","observed_to":"' + $To.ToString($format, $culture) + '","schema":"vlite.s8-c4-live/1"}'))
+}
 $collect = {
-    # A fresh packet each call, unless the run scripts its collector; what that writes passes through as it is.
+    # A fresh packet each call, observed at the step's clock, unless the run scripts its collector; what that writes
+    # passes through as it is.
     $script:Run.collected++
     if ($null -ne $script:Run.live) { & $script:Run.live $script:Run.collected; return }
-    ,([byte[]][Text.Encoding]::ASCII.GetBytes('{"invocation_id":"' + ('{0:d32}' -f $script:Run.collected) + '","schema":"vlite.s8-c4-live/1"}'))
+    New-LivePacket $script:Run.collected $script:Now $script:Now
 }
 $stepStub = {
     param($Plan, $Ledger, $Step, $Values, $Binding, $Publish, $Transport, $Persist, $ReadOutput)
     # The request step: records what it was given, then plays its scripted attempt; n is the attempt's index unless the
-    # play names one, and its output is the given ReadOutput's, as Invoke-VLiteS8RequestStep's is.
+    # play names one, and its output is the given ReadOutput's, as Invoke-VLiteS8RequestStep's is. A call past the script
+    # (a mutant's extra request step) replays the last play, or with none answers Failed with no line, so the suite's
+    # assertions on the calls decide it.
     $index = $script:Run.calls.Count
-    $play = $script:Run.plays[$index]
+    $plays = @($script:Run.plays)
+    $play = @{ status = 'Failed'; read = (New-Pending) }
+    if ($plays.Count -gt 0) { $play = $plays[[Math]::Min($index, $plays.Count - 1)] }
     $script:Run.calls.Add(@{ plan = $Plan; ledger = $Ledger; step = $Step; values = $Values; binding = $Binding; publish = $Publish
         transport = $Transport; persist = $Persist; read = $ReadOutput })
     if ($play.Contains('throw')) { throw $play.throw }
@@ -610,14 +639,19 @@ $stepStub = {
     $result.output = & $ReadOutput $result
     return $result
 }
-$readStub = { param($Result) return $script:Run.plays[$script:Run.calls.Count - 1].read }
+$readStub = {
+    param($Result)
+    $plays = @($script:Run.plays)
+    if ($plays.Count -eq 0) { return (New-Pending) }
+    return $plays[[Math]::Min($script:Run.calls.Count, $plays.Count) - 1].read
+}
 $fixedPublish = { param($Name, $Bytes, $MediaType) throw 'the fixed-name publisher is the request step''s' }
 $transport = { param($Request) throw 'the transport is the request step''s' }
 $persist = { param($Entry) throw 'the ledger is the request step''s' }
 function Invoke-Step([scriptblock]$Edit = { param($p) }) {
     $parts = @{ Plan = $plan; Ledger = [Collections.Generic.List[object]]::new(); Candidate = (New-HarnessResult); Binding = (Copy-Map $harnessRecord.binding)
         Retention = (New-VLiteS8C4Retention $publishObject); CollectLive = $collect; Publish = $fixedPublish; Transport = $transport; Persist = $persist
-        ReadOutput = $readStub; RequestStep = $stepStub; Result = $script:Run.result }
+        ReadOutput = $readStub; RequestStep = $stepStub; Result = $script:Run.result; Clock = { $script:Now } }
     $null = & $Edit $parts
     $script:Run.parts = $parts
     return (Invoke-VLiteS8D9Step @parts)
@@ -652,6 +686,8 @@ $script:Run.plays = @($acceptPlay)
 $out = Invoke-Step
 Assert-Attempts 1 'accepted at once'
 Same (Canonical $out.acceptance) (Canonical $accepted.acceptance) 'accepted at once: the acceptance record'
+# The result holds its attempts list before any case reads into it, so a step that drops it fails here, on an assertion.
+Assert ($out.attempts -is [Collections.Generic.List[object]]) 'accepted at once: the result holds its attempts'
 Same "$($out.attempts.Count) $($out.attempts[0].n) $($out.attempts[0].outcome) $($out.attempts[0].read)" '1 0 accepted acceptance' 'accepted at once: one attempt, n 0'
 Same "$($out.attempts[0].job) $($out.attempts[0].execution) $($out.attempts[0].status)" "$script:VLiteS8Root/providers/Microsoft.App/jobs/$job-0 $job-0-k3x9q2a Succeeded" 'accepted at once: the attempt''s job, execution and status'
 Same (Canonical $out.attempts[0].request) (Canonical (New-StepResult 'Succeeded' $null).request) 'accepted at once: the attempt''s request'
@@ -744,7 +780,7 @@ Same (Get-Failure { Invoke-Step }) "s8_d9_step_stopped: defect (n not fresh) at 
 # A live packet is never reused, and never the candidate; a collector gives one packet's bytes.
 New-Run
 $script:Run.plays = @(@{ status = 'Failed'; read = (New-Pending) }, $acceptPlay)
-$script:Run.live = { param($Count) return ,([byte[]][Text.Encoding]::ASCII.GetBytes('{"invocation_id":"same","schema":"vlite.s8-c4-live/1"}')) }
+$script:Run.live = { param($Count) New-LivePacket 0 $script:Now $script:Now }
 Refuses { Invoke-Step } 'c4_packet is not fresh' 'the same live packet twice'
 Same "$($script:Run.calls.Count) $($script:Run.collected)" '1 2' 'the same live packet twice: refused before the second request'
 New-Run
@@ -761,6 +797,79 @@ foreach ($bad in @(@({ param($Count) 'text' }, 'text'), @({ param($Count) return
     Refuses { Invoke-Step } 'c4_packet bytes' "a collector that gives $($bad[1])"
     Same $script:Run.calls.Count 0 "a collector that gives $($bad[1]): no request"
 }
+
+# Batch 80 (coordinator ruling 3, 2026-12-09): immediately before its request step, an attempt's live packet is fresh by
+# the step's clock, at most 180 s past its observed_from (B's 300 s less D = 120 s). A stale one is retained and recorded,
+# then collected again with no n consumed (no request step: no request published, no job started), at most twice more;
+# a third stale one stops the run, naming B's 300 s window, and none is dispatched. Each collection's window, the clock
+# that checked it, its age and its verdict are recorded on its attempt.
+$staleReason = ('3 live C4 packets collected, none within 180 s of its observed_from at its request step; B consumes a live packet only within ' +
+    'the product''s 300 s window (no_reader_sources.rs), so none was dispatched')
+$manyPlays = @($acceptPlay, $acceptPlay, $acceptPlay, $acceptPlay, $acceptPlay, $acceptPlay)
+function Get-Collections($Attempt) { return (@($Attempt.collections | ForEach-Object { "$($_.age_seconds) $($_.verdict)" }) -join ',') }
+function Set-Takes([int[]]$Takes) {
+    # Each collection is observed when it starts and takes the given seconds of the step's clock (the last one repeats),
+    # so its age at the check is that many.
+    $script:Run.takes = $Takes
+    $script:Run.live = { param($Count)
+        if ($Count -gt 6) { throw 'fixture collector: collected past any bound' }
+        $at = $script:Now
+        $script:Now = $at.AddSeconds($script:Run.takes[[Math]::Min($Count, $script:Run.takes.Count) - 1])
+        New-LivePacket $Count $at $at
+    }
+}
+$script:Now = [DateTime]::new(2026, 12, 9, 10, 0, 0, [DateTimeKind]::Utc)
+New-Run
+$script:Run.plays = $manyPlays
+Set-Takes @(181, 181, 180)
+$out = Invoke-Step
+Same "$($script:Run.collected) $($script:Run.calls.Count) $($out.attempts.Count) $($out.attempts[0].n) $($out.attempts[0].outcome)" '3 1 1 0 accepted' 'batch 80: stale, stale, then fresh: one request step, at the attempt''s first n'
+Same (Get-Collections $out.attempts[0]) '181 stale,181 stale,180 fresh' 'batch 80: 181 s is stale and collected again, 180 s is fresh'
+$kept = @($out.attempts[0].collections)
+Same (Canonical $script:Run.calls[0].values.c4_packet) (Canonical $kept[2].c4_packet) 'batch 80: the request names the fresh packet'
+Same (Canonical $out.attempts[0].c4_packet) (Canonical $kept[2].c4_packet) 'batch 80: the attempt names the fresh packet'
+$distinct = [Collections.Generic.HashSet[string]]::new([string[]]@($kept | ForEach-Object { [string]$_.c4_packet.raw_sha256 }), [StringComparer]::Ordinal)
+Same "$(@($kept | ForEach-Object { Get-Count $_.c4_packet.name }) -join ',') $($distinct.Count)" '1,1,1 3' 'batch 80: three packets, each retained once'
+Same (Get-SortedKeys $kept[0]) 'age_seconds,c4_packet,checked_at,observed_from,observed_to,verdict' 'batch 80: a collection''s record'
+Same "$($kept[0].observed_from) $($kept[0].observed_to) $($kept[0].checked_at) $($kept[2].observed_from) $($kept[2].checked_at)" ('2026-12-09T10:00:00Z ' +
+    '2026-12-09T10:00:00Z 2026-12-09T10:03:01.0000000Z 2026-12-09T10:06:02Z 2026-12-09T10:09:02.0000000Z') 'batch 80: each collection''s window and the clock that checked it'
+New-Run
+$script:Run.plays = $manyPlays
+Set-Takes @(180)
+$out = Invoke-Step
+Same "$($script:Run.collected) $($script:Run.calls.Count) $($out.attempts[0].outcome) $(Get-Collections $out.attempts[0])" '1 1 accepted 180 fresh' 'batch 80: 180 s past observed_from is fresh at once'
+New-Run
+$script:Run.plays = $manyPlays
+$script:Run.result = @{}
+Set-Takes @(181)
+Same (Get-Failure { Invoke-Step }) "s8_d9_step_stopped: stale ($staleReason) at d9 attempt 1 of ${pool}: the run stops" 'batch 80: three stale packets stop the run, naming B''s 300 s window'
+Same "$($script:Run.collected) $($script:Run.calls.Count)" '3 0' 'batch 80: three collections and no request step: no request published, no job started'
+$stale = @($script:Run.result.attempts)
+Same "$($stale.Count) $($stale[0].outcome) [$($stale[0].n)] [$($stale[0].c4_packet)] $(Get-Collections $stale[0])" '1 stale [] [] 181 stale,181 stale,181 stale' 'batch 80: the caller''s Result holds the stale attempt and its three collections'
+Same "$(@($stale[0].collections | ForEach-Object { Get-Count $_.c4_packet.name }) -join ',') $(@($script:Published | Where-Object { $_ -cne $candidateName }).Count)" '1,1,1 3' 'batch 80: each stale packet is retained once, and nothing else but the candidate'
+# The bound is per attempt: a retried attempt collects afresh, and the stop names its attempt.
+New-Run
+$script:Run.plays = @(@{ status = 'Failed'; read = (New-Pending) }) + $manyPlays
+$script:Run.result = @{}
+Set-Takes @(0, 181)
+Same (Get-Failure { Invoke-Step }) "s8_d9_step_stopped: stale ($staleReason) at d9 attempt 2 of ${pool}: the run stops" 'batch 80: a second attempt that is never fresh stops at its own bound'
+Same "$($script:Run.collected) $($script:Run.calls.Count) $(Get-Collections $script:Run.result.attempts[0]) | $(Get-Collections $script:Run.result.attempts[1])" '4 1 0 fresh | 181 stale,181 stale,181 stale' 'batch 80: each attempt keeps its own collections'
+# A packet without B's window, or a clock that is not UTC, stops before any request.
+foreach ($bad in @(
+    @({ param($Count) return ,([byte[]][Text.Encoding]::ASCII.GetBytes('{"invocation_id":"' + ('{0:d32}' -f $Count) + '","schema":"vlite.s8-c4-live/1"}')) }, 'without a window'),
+    @({ param($Count) New-LivePacket $Count $script:Now $script:Now.AddSeconds(1) }, 'observed after the clock'),
+    @({ param($Count) New-LivePacket $Count $script:Now.AddSeconds(1) $script:Now.AddSeconds(1) }, 'observed from after the clock'),
+    @({ param($Count) New-LivePacket $Count $script:Now $script:Now.AddSeconds(-1) }, 'observed from after observed to'))) {
+    New-Run
+    $script:Run.plays = $manyPlays
+    $script:Run.live = $bad[0]
+    Refuses { Invoke-Step } 'c4_packet window' "batch 80: a live packet $($bad[1])"
+    Same "$($script:Run.calls.Count) $($script:Run.collected)" '0 1' "batch 80: a live packet $($bad[1]): no request, no other collection"
+}
+New-Run
+$script:Run.plays = $manyPlays
+Refuses { Invoke-Step { param($p) $p.Clock = { [DateTime]::new(2026, 12, 9, 10, 0, 0, [DateTimeKind]::Local) } } } 'c4_packet window' 'batch 80: a clock that is not UTC'
+Same "$($script:Run.calls.Count) $($script:Run.collected)" '0 1' 'batch 80: a clock that is not UTC: no request'
 
 # Everything that can refuse does so before any write: nothing retained, collected or requested.
 function Assert-Early([scriptblock]$Edit, [string]$Rule, [string]$Label) {
@@ -793,6 +902,7 @@ Assert-Early { param($p) $p.CollectLive = $null } 'collector' 'no live packet co
 foreach ($name in @('Publish', 'Transport', 'Persist')) { Assert-Early { param($p) $p[$name] = $null } 'request callbacks' "no $name" }
 Assert-Early { param($p) $p.ReadOutput = $null } 'reader' 'no reader and no log channel'
 Assert-Early { param($p) $p.ReadOutput = $null; $p.Channel = (New-Channel); $p.Channel.Attempts = 3 } 'reader' 'a log channel with another bound'
+Assert-Early { param($p) $p.Clock = $null } 'clock' 'batch 80: no clock and no log channel'
 # The default request step is Invoke-VLiteS8RequestStep, resolved when the step runs.
 $original = ${function:Invoke-VLiteS8RequestStep}
 Assert ($null -ne $original) 'the request step is loaded with the module''s dependencies'
@@ -806,12 +916,13 @@ try {
     Same "$($script:Run.calls.Count) $($out.attempts[0].outcome)" '1 accepted' 'the default request step is the function of that name when the step runs'
 } finally { Set-Item -LiteralPath Function:\Invoke-VLiteS8RequestStep -Value $original }
 
-# The real reader through the log channel: NotBeforeUtc from the channel's clock just before each request step.
+# The real reader through the log channel: NotBeforeUtc from the channel's clock just before each request step. With no
+# clock of its own, the step's guard reads the channel's (batch 80), once per attempt, and the reader starts there.
 New-Run
 $script:Lines = @{ "$job-0" = @((New-RefusedLine 'qualification_missing')); "$job-1" = @((New-AcceptedLine)) }
 $script:Run.plays = @(@{ status = 'Failed' }, @{ status = 'Succeeded' })
 $script:Now = [DateTime]::new(2026, 12, 4, 11, 0, 0, [DateTimeKind]::Utc)
-$out = Invoke-Step { param($p) $p.ReadOutput = $null; $p.Channel = (New-Channel) }
+$out = Invoke-Step { param($p) $p.ReadOutput = $null; $p.Channel = (New-Channel); $p.Clock = $null }
 Assert-Attempts 2 'the log channel''s reader'
 Same "$($out.attempts[0].read) $($out.attempts[1].read) $($out.acceptance.name)" "refused qualification_missing acceptance $acceptanceName" 'the log channel''s reader: refused, then accepted'
 $queries = @($script:Urls | ForEach-Object { Get-QueryOf $_ })

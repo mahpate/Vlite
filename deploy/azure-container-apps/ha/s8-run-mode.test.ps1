@@ -103,8 +103,8 @@ $mutantTable = [ordered]@{
     activeEdge = @('[long]$activeSeconds -gt [long]$script:VLiteS8RunCompositionActiveMax) {', '[long]$activeSeconds -ge [long]$script:VLiteS8RunCompositionActiveMax) {')
     activePassed = @('ActiveSeconds = $activeSeconds; Gate = $gate', 'ActiveSeconds = $Inputs[''limits''][''activeSeconds'']; Gate = $gate')
     # R9 and R10.
-    attestPhaseTwo = @('StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result }', 'StepGate = $gate; AttestExclusiveResourceGroup = $false; Result = $result }')
-    phaseTwoGate = @('StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result }', 'StepGate = { param($Step) }; AttestExclusiveResourceGroup = $true; Result = $result }')
+    attestPhaseTwo = @('StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result; RetentionCache = $refsCache }', 'StepGate = $gate; AttestExclusiveResourceGroup = $false; Result = $result; RetentionCache = $refsCache }')
+    phaseTwoGate = @('StepGate = $gate; AttestExclusiveResourceGroup = $true; Result = $result; RetentionCache = $refsCache }', 'StepGate = { param($Step) }; AttestExclusiveResourceGroup = $true; Result = $result; RetentionCache = $refsCache }')
     stopApproval = @('kind = (Get-VLiteS8RehearsalStopKind $message $true)', 'kind = (Get-VLiteS8RehearsalStopKind $message $false)')
     plannedKind = @('if ($persisted -and [string]::Equals([string]$stop.kind, ''foundation'', [StringComparison]::Ordinal)) {', 'if ($persisted) {')
     persistedFirst = @('$persisted = $false', '$persisted = $true')
@@ -118,7 +118,10 @@ $mutantTable = [ordered]@{
     rowsRead = @('$outcome.rows = Get-VLiteS8RunModeRows $campaignRecord', '$outcome.rows = $null')
     campaignWrite = @('$Record.campaign.sha256 = Write-VLiteS8RehearsalJson $folder $script:VLiteS8RunCampaignName $campaignRecord', '$Record.campaign.sha256 = $null')
     campaignMessage = @('$Record.campaign.message = $failed', '$null = 0')
-    compositionRecord = @('Record = $campaignRecord }', 'Record = [ordered]@{} }')
+    compositionRecord = @('Record = $campaignRecord; RetentionCache = $refsCache }', 'Record = [ordered]@{}; RetentionCache = $refsCache }')
+    # Batch 80 (ruling 1): one refs cache for the whole Run, phase 2's retention and the composition's alike.
+    runCacheShared = @('Record = $campaignRecord; RetentionCache = $refsCache }', 'Record = $campaignRecord; RetentionCache = (New-VLiteS8C4RefsCache) }')
+    runCachePhaseTwo = @('Result = $result; RetentionCache = $refsCache }', 'Result = $result }')
     # R13 and R14.
     phaseOneOnly = @('if (-not [IO.File]::Exists($LedgerPath) -or $result[''plan''] -isnot [Collections.IDictionary]) {', 'if ($result[''plan''] -isnot [Collections.IDictionary]) {')
     exportRequired = @('if (& $seam[''ExportRequired''] $result[''plan''] $ledger $folder) {', 'if ($true) {')
@@ -898,6 +901,7 @@ try {
     Same "$($c.WindowStartUtc.Ticks) $($c.WindowStartUtc.Kind)" "$($windowStart.Ticks) Utc" 'R11: the window''s start, phase 1''s baseline'
     Same $c.LedgerPath $case.Run.Ledger 'R11: the ledger'
     Assert ([object]::ReferenceEquals($c.Gate, $phase.StepGate)) 'R11: the composition''s gate is phase 2''s'
+    Assert ($phase.RetentionCache -is [Collections.Generic.Dictionary[string, object]] -and [object]::ReferenceEquals($c.RetentionCache, $phase.RetentionCache)) 'batch 80: phase 2 and the composition take Run''s one refs cache'
     Assert ([object]::ReferenceEquals($c.Transport, $phase.Transport)) 'R11: the composition sends through the counted transport'
     Assert ([object]::ReferenceEquals($c.Clock, $phase.Clock) -and [object]::ReferenceEquals($c.Sleep, $phase.Sleep)) 'R11: the composition takes the clock and the sleep'
     $campaignFile = Read-Json (Join-Path $case.Run.Folder 'campaign.json')

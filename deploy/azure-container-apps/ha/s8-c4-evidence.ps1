@@ -68,11 +68,23 @@ function ConvertTo-VLiteS8C4StrictBytes([string]$Text) {
     try { return ,([Text.UTF8Encoding]::new($false, $true).GetBytes($Text)) } catch { throw 's8_c4_refused: scan-body' }
 }
 
-function New-VLiteS8C4Retention([scriptblock]$Publish) {
+function New-VLiteS8C4RefsCache {
+    # Batch 80 (coordinator ruling 1, 2026-12-09): the run-wide retention refs cache. Run makes one and hands it to every
+    # retention it builds (phase 2's, the foundation's collection among them, and the composition's), and each C4
+    # collection takes its retention's. It is a retention's own lookup, run-wide: it maps an artifact's raw SHA-256 to the
+    # first retention's exact ArtifactRef, so identical bytes are published once per run, not once per collection (run C's
+    # live packets republished 267 of their 282 artifacts). Keys compare ordinally.
+    return [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+}
+
+function New-VLiteS8C4Retention([scriptblock]$Publish, $Cache = $null) {
     # One injected create-only publisher (If-None-Match: *) writes every artifact; the ETag it returns is
-    # the retention_revision, and identical bytes reuse their first reference (amendment 1(e)).
+    # the retention_revision, and identical bytes reuse their first reference (amendment 1(e)). Cache is the run's refs
+    # cache (New-VLiteS8C4RefsCache), or a new one for this retention alone.
     if ($null -eq $Publish) { throw 's8_c4_refused: retention' }
-    return @{ Publish = $Publish; artifacts = @{}; refs = @{} }
+    if ($null -eq $Cache) { $Cache = New-VLiteS8C4RefsCache }
+    if ($Cache -isnot [Collections.Generic.Dictionary[string, object]]) { throw 's8_c4_refused: retention' }
+    return @{ Publish = $Publish; artifacts = @{}; refs = @{}; Cache = $Cache }
 }
 
 function Copy-VLiteS8C4Ref($Ref) {
@@ -89,11 +101,23 @@ function New-VLiteS8C4Artifact([byte[]]$Bytes, [string]$MediaType, $Retention) {
         if ($Retention.refs[$hash].media_type -cne $MediaType) { throw 's8_c4_refused: artifact-type' }
         return (Copy-VLiteS8C4Ref $Retention.refs[$hash])
     }
+    # The run's refs cache (batch 80, ruling 1, as the coordinator clarified it on 2026-12-09): the lookup above, run-wide,
+    # keyed by the raw SHA-256 alone. A hit of the same media type is the first retention's exact reference, and a hit of
+    # another type refuses artifact-type; neither calls the store. A miss publishes as before, and only a publish that
+    # returned its revision is cached, never a failed or uncertain one.
+    $cache = $Retention['Cache']
+    if ($null -ne $cache -and $cache.ContainsKey($hash)) {
+        if (-not [string]::Equals([string]$cache[$hash]['media_type'], $MediaType, [StringComparison]::Ordinal)) { throw 's8_c4_refused: artifact-type' }
+        $Retention.artifacts[$hash] = [byte[]]$Bytes.Clone()
+        $Retention.refs[$hash] = Copy-VLiteS8C4Ref $cache[$hash]
+        return (Copy-VLiteS8C4Ref $Retention.refs[$hash])
+    }
     $name = "objects/$hash"
     $revision = & $Retention.Publish $name ([byte[]]$Bytes.Clone()) $MediaType
     if ($revision -isnot [string] -or $revision -cnotmatch '\A[\x21-\x7e]{1,128}\z') { throw 's8_c4_refused: retention' }
     $Retention.artifacts[$hash] = [byte[]]$Bytes.Clone()
     $Retention.refs[$hash] = @{ name = $name; raw_sha256 = $hash; byte_length = [long]$Bytes.Length; media_type = $MediaType; retention_revision = $revision }
+    if ($null -ne $cache) { $cache[$hash] = Copy-VLiteS8C4Ref $Retention.refs[$hash] }
     return (Copy-VLiteS8C4Ref $Retention.refs[$hash])
 }
 
@@ -299,8 +323,22 @@ function Test-VLiteS8C4PageChain($Scan) {
 function Invoke-VLiteS8C4Collect($State, $Expected) {
     Assert-VLiteS8C4Expected $Expected
     if ($State -isnot [Collections.IDictionary] -or $State.Publish -isnot [scriptblock]) { throw 's8_c4_refused: retention' }
-    $context = @{ State = (New-VLiteS8C4State $State.Send); Publish = $State.Publish; artifacts = @{}; refs = @{}
+    # The collection shares its retention's refs cache, the run's (batch 80, ruling 1); a state without one keeps its own refs.
+    $cache = $State['Cache']
+    if ($null -ne $cache -and $cache -isnot [Collections.Generic.Dictionary[string, object]]) { throw 's8_c4_refused: retention' }
+    $context = @{ State = (New-VLiteS8C4State $State.Send); Publish = $State.Publish; artifacts = @{}; refs = @{}; Cache = $cache
         scans = [Collections.Generic.List[object]]::new(); data = @{}; observed_from = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") }
+    # Its ARM reads and evidence publishes reuse one client per sender until the collection ends, on a throw too (batch
+    # 80, ruling 2; Open-VLiteS8ConnectionScope, s8-arm-transport.ps1).
+    Open-VLiteS8ConnectionScope
+    try { Read-VLiteS8C4Scans $context $Expected }
+    finally { Close-VLiteS8ConnectionScope }
+    $context.observed_to = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    return $context
+}
+
+function Read-VLiteS8C4Scans($Context, $Expected) {
+    # The collection's scans, in decision 36's order, each retained into Context.
     $null = Read-VLiteS8C4Scan $context 'resources' (Get-VLiteS8C4Path 'resources' $Expected.resourceGroupId) -List
     $null = Read-VLiteS8C4Scan $context 'account' (Get-VLiteS8ArmExactPath $Expected.accountId)
     $null = Read-VLiteS8C4Scan $context 'containers' (Get-VLiteS8C4Path 'containers' $Expected.accountId) -List
@@ -352,8 +390,6 @@ function Invoke-VLiteS8C4Collect($State, $Expected) {
         $definitions = Read-VLiteS8C4Scan $context "role-definition:$canonicalId" $path
         foreach ($id in $roleGuids[$guid]) { $context.data["role-definition:$($id.ToLowerInvariant())"] = $definitions }
     }
-    $context.observed_to = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-    return $context
 }
 
 function Get-VLiteS8C4SortedStrings($Values, [switch]$Unique) {
@@ -1000,6 +1036,67 @@ function New-VLiteS8C4Live($State, $Expected, $LedgerRecords, [byte[]]$LedgerByt
     $packet.invocation_id = ([BitConverter]::ToString($random)).Replace('-', '').ToLowerInvariant()
     $packet.stage = $Stage
     return (New-VLiteS8C4PacketResult $packet $observations $evaluation $Expected)
+}
+
+# Batch 80 (coordinator ruling 3, 2026-12-09): B consumes a live packet only while its clock, in whole seconds
+# (now_ms / 1000), is at most 300 s past the packet's observed_from (no_reader_sources.rs:948-958). In run C (go-5's Run,
+# 9cfe500109da) a request step took 46-49 s to reach that check, so a consumer dispatches a live packet only while its own
+# clock, in whole seconds, is at most this far past observed_from: B's 300 s less D = 120 s. It is the one constant every
+# live-packet consumer reads: D9's attempts (s8-d9-step.ps1) and the suffix's request (s8-campaign.ps1).
+$script:VLiteS8C4LiveFreshSeconds = 180
+# A stale packet is retained and recorded, then collected again before any request is published or job started, at most
+# this many more times; then the consumer stops, and a stale packet is never dispatched.
+$script:VLiteS8C4LiveRecollections = 2
+
+function Get-VLiteS8C4LiveCheck([byte[]]$Bytes, $Now) {
+    # One collection's check, immediately before its request step. The live packet the request will name is read from its
+    # exact bytes: strict UTF-8, one JSON object whose observed_from and observed_to are B's time form, from no later than
+    # to, and to no later than the clock. Its age is the clock's whole UTC seconds less observed_from's, as B measures it:
+    # fresh at most 180, else stale. Now is a UTC DateTime or a DateTimeOffset. Returns observed_from, observed_to,
+    # checked_at (the clock), age_seconds and verdict; a packet without that window, or any other clock, refuses
+    # `live-window`.
+    $check = $null
+    try {
+        if ($Now -is [DateTimeOffset]) { $clock = $Now.ToUniversalTime() }
+        elseif ($Now -is [DateTime] -and [int]$Now.Kind -eq [int][DateTimeKind]::Utc) { $clock = [DateTimeOffset]::new($Now) }
+        else { throw 'clock' }
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+        if (-not $text.StartsWith('{', [StringComparison]::Ordinal)) { throw 'object' }
+        $packet = ConvertFrom-VLiteS8Json $text
+        if ($packet -isnot [Collections.IDictionary]) { throw 'object' }
+        $seconds = @{}
+        foreach ($field in @('observed_from', 'observed_to')) {
+            # The member under its exact name: the shared JSON reader's maps match names without case. Its time is read
+            # field by field, never through DateTime.ParseExact, which reads a trailing Z as a zone and returns local time.
+            $named = $false
+            foreach ($key in @($packet.Keys)) { if ($key -is [string] -and [string]::Equals($key, $field, [StringComparison]::Ordinal)) { $named = $true } }
+            if (-not $named -or $packet[$field] -isnot [string]) { throw 'time' }
+            $parts = [regex]::Match($packet[$field], '\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z\z')
+            if (-not $parts.Success) { throw 'time' }
+            $utc = [DateTime]::new([int]$parts.Groups[1].Value, [int]$parts.Groups[2].Value, [int]$parts.Groups[3].Value, [int]$parts.Groups[4].Value,
+                [int]$parts.Groups[5].Value, [int]$parts.Groups[6].Value, [DateTimeKind]::Utc)
+            $seconds[$field] = [DateTimeOffset]::new($utc).ToUnixTimeSeconds()
+        }
+        if ([long]$seconds['observed_from'] -gt [long]$seconds['observed_to']) { throw 'order' }
+        # One clock stamps a packet and checks it, so a packet observed after the check is no packet of this run's.
+        $clockSeconds = [long]$clock.ToUnixTimeSeconds()
+        if ([long]$seconds['observed_to'] -gt $clockSeconds) { throw 'order' }
+        $age = $clockSeconds - [long]$seconds['observed_from']
+        $verdict = 'stale'
+        if ($age -le [long]$script:VLiteS8C4LiveFreshSeconds) { $verdict = 'fresh' }
+        $check = [ordered]@{ observed_from = [string]$packet['observed_from']; observed_to = [string]$packet['observed_to']
+            checked_at = $clock.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ', [Globalization.CultureInfo]::InvariantCulture)
+            age_seconds = $age; verdict = $verdict }
+    } catch { $check = $null }
+    if ($null -eq $check) { throw 's8_c4_refused: live-window' }
+    return $check
+}
+
+function Get-VLiteS8C4LiveStaleReason {
+    # Why a consumer stops when none of its collections was fresh, naming the product's 300 s window.
+    return ("$([int]$script:VLiteS8C4LiveRecollections + 1) live C4 packets collected, none within $($script:VLiteS8C4LiveFreshSeconds) s " +
+        "of its observed_from at its request step; B consumes a live packet only within the product's 300 s window " +
+        "(no_reader_sources.rs), so none was dispatched")
 }
 
 function Assert-VLiteS8C4Fields($Value, [string[]]$Fields) {

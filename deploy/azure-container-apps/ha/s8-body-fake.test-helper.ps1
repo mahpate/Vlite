@@ -15,7 +15,8 @@ would instead need a second runspace to answer while the sender blocks, and a ho
 - FixtureContent, an HttpContent over a FixtureBody: ReadAsStreamAsync returns the body itself, or stalls the same
   way (stallOpen). Disposed records that the response was disposed: disposing only the stream leaves it false.
 - FixtureHandler, an HttpMessageHandler: answers queued responses in order and records each request's method and
-  URI and its Authorization header, so a sender runs its own HttpClient request up to the handler.
+  URI and its Authorization header, so a sender runs its own HttpClient request up to the handler. Disposed records
+  that the handler was disposed (batch 80: a sender's own client, or a collection's reused one at its end).
 #>
 
 if ($PSVersionTable.PSEdition -ceq 'Desktop') { Add-Type -AssemblyName System.Net.Http }
@@ -195,10 +196,19 @@ namespace VLiteS8BodyFake
         private readonly Queue<HttpResponseMessage> responses = new Queue<HttpResponseMessage>();
         private readonly List<string> requests = new List<string>();
         private readonly List<string> authorizations = new List<string>();
+        private int disposed;
 
         public void Enqueue(HttpResponseMessage response) { lock (responses) { responses.Enqueue(response); } }
         public string[] Requests { get { lock (responses) { return requests.ToArray(); } } }
         public string[] Authorizations { get { lock (responses) { return authorizations.ToArray(); } } }
+        // Batch 80: whether the handler was disposed, by its HttpClient or by the sender itself.
+        public bool Disposed { get { return disposed != 0; } }
+
+        protected override void Dispose(bool disposing)
+        {
+            Interlocked.Exchange(ref disposed, 1);
+            base.Dispose(disposing);
+        }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
