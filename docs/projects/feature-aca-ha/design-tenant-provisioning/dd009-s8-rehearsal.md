@@ -468,8 +468,8 @@ environment before step 4, and again before step 6 (the coordinator's rulings, 2
 
      Nothing else: no `az containerapp up`, and no workspace or environment option beyond the ID.
    - **Judge the app by its ARM state, not az's exit code**, within a bound: `provisioningState` `Succeeded`, a non-null
-     `latestReadyRevisionName`, and `runningStatus` `Running`. With one minimum replica, a revision is ready only once a
-     replica has started. Record the revision's `runningState` and replicas from its ARM GET.
+     `latestReadyRevisionName`, and `runningStatus` `Running`. That proves the app's ARM state, not a started replica
+     (go-1b met all three with no replica running), so record the revision's `runningState` and replicas from its GET.
    - **Confirm** that the list answers 200 with an empty `value` array, polling for at most 15 minutes.
    - **Remove** the app by its exact ID, and read its GET until 404.
    - **Take the inventory again.** It must equal the before-state ID for ID: the originals, nothing tagged, no role

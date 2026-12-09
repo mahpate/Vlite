@@ -940,9 +940,9 @@ Residuals:
   `when` that Plan prints in its `rehearsal=` line is now:
   `"when":"only after a 2xx naming an operation (the conditional ignored): Azure-AsyncOperation by status, else Location, waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider's stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run"`
   - An app's `ContainerAppNotFound` was not sampled live.
-  - R1, the seed's wait for w0, is measured in go-2: w0's first `writer_authority_missing` line
-    (`TimeGenerated` and `IngestedTime`) against the seed execution's `startTime`. The coordinator
-    rules on it before go-3.
+  - R1, the seed's wait for w0, is N/A by structure (the coordinator's ruling of 2026-12-08): a
+    gateway-trusted backend reads the control state before the writer's authority, so w0 can't print
+    `writer_authority_missing` before the seed (R-W0-CONTROL-FIRST). The refusal stays covered offline.
 
 ### ARM transient answers and codeless 404s (batch 74)
 
