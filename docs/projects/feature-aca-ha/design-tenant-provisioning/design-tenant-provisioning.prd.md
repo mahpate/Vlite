@@ -3254,7 +3254,7 @@ pre-run offline trace, not a live pass (`dd009-s8-readiness.md:1293`).
 | Field | Entry |
 |---|---|
 | Rehearsal | Run A, by the coordinator's extended RunA ruling of 2026-12-10, final for batch 81 landed at `25367ee5`: batch 81 changes no code a Rehearsal or phase 2 runs: W7's read and publish are in Run's composition (`s8-run-composition.ps1:368`, `:395-397`), which Run calls only after phase 2's planned stop, on the CANDIDATE foundation (`s8-run-mode.ps1:453-462`), and W7's PUT and readback are admitted only under `-Campaign` (`s8-plan-commands.ps1:908`, `:921`) (`dd009-s8-readiness.md:1285,1291`). |
-| Run E | `{RUNE}`, {RUNE_WINDOW}, on image `{RUNE_DIGEST_SHORT}`{RUNE_BINARY_NOTE}: {RUNE_OUTCOME}. Its `ciEvidence` is go-7's CI {GO7_CI_RUN}, which passed {GO7_CI_JOBS} of {GO7_CI_JOBS} jobs on attempt {GO7_CI_ATTEMPT} (`dd009-s8-readiness.md:1292`). |
+| Run E | `{RUNE}`, {RUNE_WINDOW}, on image `{RUNE_DIGEST_SHORT}`{RUNE_BINARY_NOTE}: {RUNE_OUTCOME}. Its `ciEvidence` is go-7's CI 48449480777, which passed 40 of 40 jobs on attempt 2 (`dd009-s8-readiness.md:1292`). |
 | Composition | {RUNE_COMPOSITION_SHORT} |
 | Campaign | {RUNE_CAMPAIGN_SHORT} |
 | C4 live window | {RUNE_C4_FIELD} |
