@@ -17,7 +17,12 @@ The steps, each recorded in Record.composition as it is reached:
   holds its plan, ledger, checkpoint, capacity references and product half, and a CANDIDATE foundation whose binding
   New-VLiteS8FoundationExpected rebuilds exactly; the inputs' installation and scope are the binding's; the capture, the
   inputs' candidate and the binding name one commit; the active window, drv's replicaTimeout (1 to 6900 s) and the
-  window's UTC start are in form; and the ledger file exists. The active window is -ActiveSeconds, the one Run floored at
+  window's UTC start are in form; the ledger file exists; and the run's own phase-1 receipt (batch 81, run D's finding:
+  the inputs' image.receipt record, its path under -InputRoot, Run's run folder, and its SHA-256) is the receipt Image
+  wrote for this binding (Read-VLiteS8RunCompositionImageReceipt): canonical v3, exactly the bytes
+  ConvertTo-VLiteS8ImageReceiptBytes writes (no BOM, no trailing LF), its schema the product's and its run, candidate,
+  image digest and binary the binding's, each compared ordinally, for linux/amd64; else `image receipt`, `image receipt:
+  not canonical` or `image receipt: <member>`. The active window is -ActiveSeconds, the one Run floored at
   R7 for its gate (batch 74 B2): an integer from 1 to 28800 s, any other value refused and never rounded here. The
   inputs' limits.activeSeconds is not read again. Then the six campaign seams are built
   (New-VLiteS8CampaignSeams, which refuses any transport but Run's). The campaign's own input check
@@ -27,7 +32,11 @@ The steps, each recorded in Record.composition as it is reached:
   (s8-github-replay.ps1), retained through the run's evidence publishers, the raw log through the -Log one.
 - C2: W1b's bytes, the archive target and the campaign binding, retained. The archive target is drv's projected
   archive-target-g1 (Get-VLiteS8TargetValue with drv's client ID), whose SHA-256 must be the binding's
-  archive_target_digest (Q6): w0's projection, or the bytes with a trailing LF, refuse.
+  archive_target_digest (Q6): w0's projection, or the bytes with a trailing LF, refuse. Then W7 (batch 81, DD-009
+  decision 41): C0's receipt, its exact bytes, published create-only at its fixed name receipts/v1/image.json (W1b's
+  locators.image_receipt) through the fixed-name publisher, where G's runtime() reads it at D9; an answer that is no
+  ETag refuses `image receipt etag`. Record.composition.imageReceipt keeps its name, raw SHA-256 and ETag, as a request
+  step's record does. A Rehearsal never runs the composition, so never publishes W7.
 - C3: the foundation read back from s8-evidence, two exact GETs (Q12): the packet, whose tagged digest must be phase
   2's, then its ledger. A refusal there is `foundation readback: <what refused>`, the store's own message kept (it drops
   its sender's unread, so no token or URL reaches it). WP-B1 (the checkpoint's seed authorization and the approval's
@@ -63,6 +72,11 @@ $script:VLiteS8RunCompositionMaxSpanMs = [long]36300000
 $script:VLiteS8RunCompositionSuccessorReads = 3
 $script:VLiteS8RunCompositionSuccessorSeconds = 15
 $script:VLiteS8RunCompositionArtifact = @('name', 'raw_sha256', 'byte_length', 'media_type', 'retention_revision')
+# Batch 81 (run D's finding: G's runtime() refused "D9 image receipt (W7) is not retained"): W7's fixed name, W1b's
+# locators.image_receipt, where G reads it (trusted_invocation_live_s2.rs), and the receipt schema the product reads
+# (d9_readers/runtime.rs IMAGE_RECEIPT_SCHEMA). The suite pins both to the committed sources.
+$script:VLiteS8RunCompositionImageReceiptName = 'receipts/v1/image.json'
+$script:VLiteS8RunCompositionImageReceiptSchema = 'vlite.s8-image-receipt/3'
 # Every function the composition and the replay call that another module defines, with the parameters they pass it by
 # name (none for a positional call). The suite derives this table from both modules' syntax trees and pins it.
 $script:VLiteS8RunCompositionNeeds = [ordered]@{
@@ -74,6 +88,7 @@ $script:VLiteS8RunCompositionNeeds = [ordered]@{
     'ConvertTo-VLiteS8C4Canonical' = @()
     'ConvertTo-VLiteS8CampaignTime' = @()
     'ConvertTo-VLiteS8Canonical' = @()
+    'ConvertTo-VLiteS8ImageReceiptBytes' = @()
     'Get-VLiteS8ArmExactPath' = @()
     'Get-VLiteS8C4CanonicalBytes' = @()
     'Get-VLiteS8C4Tagged' = @()
@@ -176,6 +191,44 @@ function Get-VLiteS8RunCompositionArchiveTarget($Plan, $Binding) {
     return ,$bytes
 }
 
+function Read-VLiteS8RunCompositionImageReceipt([string]$InputRoot, $Inputs, $Binding) {
+    # Batch 81 (run D's finding; DD-009 decision 41, dd009-d9-v1.md's W7): the run's own phase-1 receipt, the record Image
+    # wrote and R7 checked (the inputs' image.receipt, under the run folder, by its SHA-256). Its exact bytes must be
+    # canonical v3, as ConvertTo-VLiteS8ImageReceiptBytes writes them (no BOM, no trailing LF), and the receipt of this
+    # binding's image: the product's schema, the binding's run, candidate, image digest and binary, each compared
+    # ordinally, for linux/amd64. Returns those bytes, which C2 publishes as W7.
+    $bytes = $null
+    try {
+        if ([string]::IsNullOrWhiteSpace($InputRoot)) { throw 'no run folder' }
+        $record = Get-VLiteS8RunCompositionMember (Get-VLiteS8RunCompositionMember $Inputs 'image') 'receipt'
+        $bytes = Read-VLiteS8RecordBytes $InputRoot $record 'image.receipt'
+    } catch { Stop-VLiteS8RunComposition 'image receipt' }
+    $receipt = $null; $canonical = $null
+    try {
+        $receipt = ConvertFrom-VLiteS8Json ([Text.UTF8Encoding]::new($false, $true).GetString($bytes))
+        $canonical = ConvertTo-VLiteS8ImageReceiptBytes $receipt
+    } catch { Stop-VLiteS8RunComposition 'image receipt: not canonical' }
+    if (-not [string]::Equals((Get-VLiteS8Sha256 $canonical), (Get-VLiteS8Sha256 $bytes), [StringComparison]::Ordinal)) {
+        Stop-VLiteS8RunComposition 'image receipt: not canonical'
+    }
+    foreach ($pair in @(@('schema', $script:VLiteS8RunCompositionImageReceiptSchema), @('runId', (Get-VLiteS8RunCompositionMember $Binding 'run_id')),
+            @('candidateSha', (Get-VLiteS8RunCompositionMember $Binding 'candidate_commit')), @('digest', (Get-VLiteS8RunCompositionMember $Binding 'image_digest')),
+            @('binary_sha256', (Get-VLiteS8RunCompositionMember $Binding 'binary_sha256')), @('platform', 'linux/amd64'))) {
+        # The member as the reader holds it, under its exact name: neither another case nor a one-element array (which a
+        # function's return would unroll into its string) is taken for it.
+        $value = $null
+        if ($receipt -is [Collections.IDictionary]) {
+            foreach ($key in @($receipt.get_Keys())) {
+                if ($key -is [string] -and [string]::Equals($key, [string]$pair[0], [StringComparison]::Ordinal)) { $value = $receipt[$key] }
+            }
+        }
+        if ($value -isnot [string] -or -not [string]::Equals($value, $pair[1], [StringComparison]::Ordinal)) {
+            Stop-VLiteS8RunComposition "image receipt: $($pair[0])"
+        }
+    }
+    return ,$bytes
+}
+
 function Get-VLiteS8RunCompositionWindow([long]$NowMs, [DateTime]$WindowStartUtc, [long]$ActiveSeconds, [long]$ReplicaTimeout) {
     # Q7: valid from now - 300 s; expiring at the window's end + drv's replicaTimeout + 300 s; at most 36300 s long.
     $end = [long][DateTimeOffset]::new($WindowStartUtc).ToUnixTimeMilliseconds() + [long]$ActiveSeconds * 1000
@@ -256,13 +309,14 @@ function Invoke-VLiteS8RunComposition {
     # The header's C0 to C6. Record is the campaign's Result: Record.composition is this composition's record, and
     # Record.campaign the campaign's, each filled as it goes, so a refusal or a stop keeps what was reached. RetentionCache
     # is Run's one refs cache (batch 80, ruling 1), which phase 2's retention filled; without it the retention has its own.
+    # InputRoot is Run's run folder, where the inputs' records are, phase 1's receipt.json among them (batch 81).
     param($Inputs, $Phase2, [string]$LedgerPath, [scriptblock]$Transport, [scriptblock]$LogSend, [scriptblock]$EvidenceSend,
         [scriptblock]$EvidenceLogSend, $Capture, [byte[]]$AcceptorPolicy, [byte[]]$ProducerPolicy, [string[]]$Landed, $NotBeforeUtc,
         $WindowStartUtc, $ActiveSeconds, [scriptblock]$Gate, [scriptblock]$Clock, [scriptblock]$Sleep, [Collections.IDictionary]$Record,
-        [scriptblock]$Resolver, $RetentionCache = $null)
+        [scriptblock]$Resolver, $RetentionCache = $null, [string]$InputRoot = '')
     if ($null -eq $Record) { Stop-VLiteS8RunComposition 'record' }
     $composition = [ordered]@{ reached = [Collections.Generic.List[string]]::new(); replay = $null; producers = $null; retained = $null
-        foundation = $null; candidate = $null; successor = $null; d9 = $null; stop = $null }
+        imageReceipt = $null; foundation = $null; candidate = $null; successor = $null; d9 = $null; stop = $null }
     $Record['composition'] = $composition
     try {
         # C0: every input, before anything is sent.
@@ -311,6 +365,7 @@ function Invoke-VLiteS8RunComposition {
             $WindowStartUtc -isnot [DateTime] -or [int]$WindowStartUtc.Kind -ne [int][DateTimeKind]::Utc) { Stop-VLiteS8RunComposition 'window' }
         $ledgerFile = $null
         try { $ledgerFile = Assert-VLiteS8ExternalPath $LedgerPath 'ledger' -MustExist } catch { Stop-VLiteS8RunComposition 'ledger' }
+        $imageReceipt = Read-VLiteS8RunCompositionImageReceipt $InputRoot $Inputs $binding
         $target = Get-VLiteS8EvidenceTarget $plan
         $retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $EvidenceSend $Sleep) $RetentionCache
         $publishLog = New-VLiteS8EvidencePublisher $target $EvidenceLogSend $Sleep -Log
@@ -336,6 +391,10 @@ function Invoke-VLiteS8RunComposition {
             archiveTarget = (New-VLiteS8C4Artifact $targetBytes 'application/json' $retention)
             binding = (New-VLiteS8C4Artifact (Get-VLiteS8C4CanonicalBytes $binding) 'application/json' $retention) }
         $composition.retained = $retained
+        # W7 (batch 81): C0's receipt, create-only at its fixed name, before any D9 request; recorded as a request is.
+        $etag = & $fixed $script:VLiteS8RunCompositionImageReceiptName $imageReceipt 'application/json'
+        if ($etag -isnot [string] -or $etag -cnotmatch '\A"[\x21-\x7e]{1,126}"\z') { Stop-VLiteS8RunComposition 'image receipt etag' }
+        $composition.imageReceipt = [ordered]@{ name = $script:VLiteS8RunCompositionImageReceiptName; rawSha256 = (Get-VLiteS8Sha256 $imageReceipt); etag = $etag }
 
         # C3: the foundation read back, then WP-B1, C4, the capacity and the window, then the candidate.
         $composition.reached.Add('C3')
@@ -426,10 +485,10 @@ function Invoke-VLiteS8RunComposition {
 }
 
 function Get-VLiteS8RunCompositionCommands($Plan) {
-    # Section 5.3's "no" rows, as the plan's other lists state them: the producers' publishes, the composition's three
-    # and its two readbacks and successor read, then D9's (its candidate, and per attempt its stage's republishes, its live
-    # collection, packet and request step's output reads), then the suffix's live collection. The C4 scans are listed
-    # once per caller, with when.
+    # Section 5.3's "no" rows, as the plan's other lists state them: the producers' publishes, the composition's three,
+    # W7's at its fixed name (batch 81) and its two readbacks and successor read, then D9's (its candidate, and per attempt
+    # its stage's republishes, its live collection, packet and request step's output reads), then the suffix's live
+    # collection. The C4 scans are listed once per caller, with when.
     $ids = Get-VLiteS8RunIds $Plan.runId
     $commands = [Collections.Generic.List[object]]::new()
     foreach ($kind in @('s2-c', 's3-b2', 'cr-s4-1', 's7')) {
@@ -440,6 +499,14 @@ function Get-VLiteS8RunCompositionCommands($Plan) {
     foreach ($object in @('the acceptor policy', 'the archive target', 'the campaign binding')) {
         foreach ($command in (Get-VLiteS8PublishCommands $Plan 'composition' $object)) { $commands.Add($command) }
     }
+    # Batch 81: W7 through the fixed-name publisher, as a request is published: its create-only PUT, then its readback.
+    $receiptUrl = Get-VLiteS8EvidenceUrl $Plan $script:VLiteS8RunCompositionImageReceiptName
+    $receipt = New-VLiteS8UrlCommand 'run' 'composition' 'PUT' $receiptUrl 'publish'
+    $receipt.headers = @{ 'If-None-Match' = '*' }
+    $receipt.object = 'W7, the image receipt'
+    $receipt.when = 'no answer, 408, 429, 5xx or 409 BlobAlreadyExists: the readback decides, and an absent blob gets another create-only PUT 2 seconds later, three PUTs in all; another receipt at the name refuses'
+    $commands.Add($receipt)
+    $commands.Add((New-VLiteS8UrlCommand 'run' 'composition' 'GET' $receiptUrl 'readback'))
     foreach ($object in @('the foundation packet', 'the foundation''s ledger')) {
         $read = New-VLiteS8UrlCommand 'run' 'composition' 'GET' (Get-VLiteS8EvidenceUrl $Plan "objects/$script:VLiteS8ObjectPlaceholder") 'readback'
         $read.object = $object

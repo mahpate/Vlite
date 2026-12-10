@@ -71,6 +71,26 @@ $mutantTable = [ordered]@{
     # Batch 80 (ruling 1): Run's one refs cache reaches the composition's retention and its live collector.
     compositionCache = @('$retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $EvidenceSend $Sleep) $RetentionCache', '$retention = New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $EvidenceSend $Sleep)')
     collectorCache = @('Publish = $retention.Publish; Cache = $retention.Cache }', 'Publish = $retention.Publish }')
+    # Batch 81 (run D's finding): W7, the run's own phase-1 receipt, read at C0 and published at C2.
+    w7Publish = @('$etag = & $fixed $script:VLiteS8RunCompositionImageReceiptName $imageReceipt ''application/json''', '$etag = ''"0x8DDF"''')
+    w7OtherBytes = @('& $fixed $script:VLiteS8RunCompositionImageReceiptName $imageReceipt ''application/json''', '& $fixed $script:VLiteS8RunCompositionImageReceiptName ([byte[]]$imageReceipt[0..($imageReceipt.Length - 2)]) ''application/json''')
+    w7Name = @('$script:VLiteS8RunCompositionImageReceiptName = ''receipts/v1/image.json''', '$script:VLiteS8RunCompositionImageReceiptName = ''receipts/v1/image-receipt.json''')
+    w7Etag = @('if ($etag -isnot [string] -or $etag -cnotmatch ''\A"[\x21-\x7e]{1,126}"\z'') { Stop-VLiteS8RunComposition ''image receipt etag'' }', '$null = 0')
+    w7Record = @('$composition.imageReceipt = [ordered]@{ name = $script:VLiteS8RunCompositionImageReceiptName;', '$null = [ordered]@{ name = $script:VLiteS8RunCompositionImageReceiptName;')
+    w7Pin = @('$bytes = Read-VLiteS8RecordBytes $InputRoot $record ''image.receipt''', '$bytes = [IO.File]::ReadAllBytes((Join-Path $InputRoot ''receipt.json''))')
+    w7Canonical = @('if (-not [string]::Equals((Get-VLiteS8Sha256 $canonical), (Get-VLiteS8Sha256 $bytes), [StringComparison]::Ordinal)) {', 'if ($false) {')
+    w7Profile = @('$canonical = ConvertTo-VLiteS8ImageReceiptBytes $receipt', '$canonical = [Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-VLiteS8Canonical $receipt))')
+    w7Schema = @('$script:VLiteS8RunCompositionImageReceiptSchema = ''vlite.s8-image-receipt/3''', '$script:VLiteS8RunCompositionImageReceiptSchema = ''vlite.s8-image-receipt/2''')
+    w7SchemaCheck = @("@('schema', `$script:VLiteS8RunCompositionImageReceiptSchema), ", '')
+    w7RunIdCheck = @(", @('runId', (Get-VLiteS8RunCompositionMember `$Binding 'run_id'))", '')
+    w7CandidateCheck = @("@('candidateSha', (Get-VLiteS8RunCompositionMember `$Binding 'candidate_commit')), ", '')
+    w7DigestCheck = @(", @('digest', (Get-VLiteS8RunCompositionMember `$Binding 'image_digest'))", '')
+    w7BinaryCheck = @("@('binary_sha256', (Get-VLiteS8RunCompositionMember `$Binding 'binary_sha256')), ", '')
+    w7PlatformCheck = @(", @('platform', 'linux/amd64')", '')
+    w7Type = @('if ($value -isnot [string] -or -not [string]::Equals($value, $pair[1], [StringComparison]::Ordinal)) {', 'if (-not [string]::Equals($value, $pair[1], [StringComparison]::Ordinal)) {')
+    w7Ordinal = @('-not [string]::Equals($value, $pair[1], [StringComparison]::Ordinal)) {', '-not [string]::Equals($value, $pair[1], [StringComparison]::OrdinalIgnoreCase)) {')
+    w7MemberCase = @('[string]::Equals($key, [string]$pair[0], [StringComparison]::Ordinal)) { $value = $receipt[$key] }', '[string]::Equals($key, [string]$pair[0], [StringComparison]::OrdinalIgnoreCase)) { $value = $receipt[$key] }')
+    w7Unrolled = @('{ $value = $receipt[$key] }', '{ $value = Get-VLiteS8RunCompositionMember $receipt $key }')
 }
 if ($Mutants) {
     $ErrorActionPreference = 'Continue'
@@ -301,11 +321,36 @@ $script:RealCampaign = ${function:Invoke-VLiteS8Campaign}
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('s8-runcomp-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $temp
 $ledgerPath = Join-Path $temp 'ledger.jsonl'
+# Batch 81 (run D's finding): W7, the run's own phase-1 receipt as phase 1 writes it (ConvertTo-VLiteS8ImageReceiptBytes,
+# s8-image.ps1): canonical v3 for the binding's run, candidate, image digest and binary, at the inputs' image.receipt
+# record (its path under the run folder, -InputRoot, and its SHA-256), which C0 reads and C2 publishes.
+function New-ReceiptBytes([hashtable]$Changes = @{}, [switch]$Raw) {
+    $receipt = [ordered]@{ baselineSha256 = ('3' * 64); binary_run_id = 'cb2'; binary_sha256 = ('f' * 64); buildArgs = @('VLITE_IMAGE_TESTS=0', 'VLITE_IMAGE_BINS=shipped'); buildRunId = 'cb1'
+        builtAt = '2026-12-07T09:00:00.0000000+00:00'; candidateSha = $commit; digest = ('sha256:' + ('e' * 64)); dockerfile = 'Dockerfile'
+        loginServer = "vhas8${runId}acr.azurecr.io"; phase1PlanSha256 = ('4' * 64); platform = 'linux/amd64'; registryBodySha256 = ('5' * 64)
+        registryId = "$group/providers/Microsoft.ContainerRegistry/registries/vhas8${runId}acr"; registryOperationId = 'create-registry'
+        registryTags = [ordered]@{ vliteMeasurement = $runId }; repository = 'vlite-s8'; runId = $runId; schema = 'vlite.s8-image-receipt/3'
+        tag = $commit; target = 'api' }
+    foreach ($key in $Changes.Keys) { $receipt[$key] = $Changes[$key] }
+    # Raw: the canonical JSON of a receipt outside phase 1's restricted profile, which ConvertTo-VLiteS8ImageReceiptBytes refuses.
+    if ($Raw) { return ,$utf8.GetBytes((ConvertTo-VLiteS8Canonical $receipt)) }
+    return ,(ConvertTo-VLiteS8ImageReceiptBytes $receipt)
+}
+$w7Bytes = New-ReceiptBytes
+$w7Path = Join-Path $temp 'receipt.json'
+function New-W7Inputs([byte[]]$Bytes, [string]$Path = 'receipt.json') {
+    $copy = [ordered]@{}
+    foreach ($key in @($inputs.Keys)) { $copy[$key] = $inputs[$key] }
+    $copy['image'] = [ordered]@{ receipt = [ordered]@{ path = $Path; sha256 = (Get-VLiteS8Sha256 $Bytes) } }
+    return $copy
+}
+$inputs['image'] = [ordered]@{ receipt = [ordered]@{ path = 'receipt.json'; sha256 = (Get-VLiteS8Sha256 $w7Bytes) } }
 function New-World {
     [IO.File]::WriteAllBytes($ledgerPath, $ledgerBytes)
+    [IO.File]::WriteAllBytes($w7Path, $w7Bytes)
     $script:W = @{ log = [Collections.Generic.List[string]]::new(); stopAt = ''; apps = [Collections.Generic.List[object]]::new(); producersThrow = $false
         packetResult = 'CANDIDATE'; store = @{}; expected = (New-Binding); campaignThrow = $false; args = @{}; d9Attempts = 2; lives = 0; refusals = @()
-        readThrow = $null; packetLedger = $null }
+        readThrow = $null; packetLedger = $null; fixedEtag = '"0x8DDF"'; fixedBytes = @{}; fixedThrow = $null }
     $script:W.store[(New-RefBytes $packetBytes).name] = $packetBytes
     $script:W.store[$ledgerRef.name] = $ledgerBytes
     $body = '{"properties":{"configuration":{"ingress":{"fqdn":"vha-s8-' + $runId + '-w0.kindwave-1a2b3c4d.westus2.azurecontainerapps.io"}}}}'
@@ -323,7 +368,10 @@ function New-VLiteS8EvidencePublisher($Target, [scriptblock]$Send, [scriptblock]
     return $publisher
 }
 function New-VLiteS8EvidenceFixedPublisher($Target, $Steps, [scriptblock]$Send, [scriptblock]$Sleep) {
-    $script:W.fixed = { param([string]$Name, [byte[]]$Bytes, [string]$MediaType) '"0x8DDF"' }
+    # Batch 81: the fixed-name publisher logs each publish (W7's at C2; the stubbed request steps publish nothing) and
+    # keeps its bytes, and answers the world's ETag.
+    $world = $script:W
+    $script:W.fixed = { param([string]$Name, [byte[]]$Bytes, [string]$MediaType) $world.log.Add("fixed $Name $MediaType $($Bytes.Length)"); if ($null -ne $world.fixedThrow) { throw $world.fixedThrow }; $world.fixedBytes[$Name] = [byte[]]$Bytes.Clone(); return $world.fixedEtag }.GetNewClosure()
     return $script:W.fixed
 }
 function New-VLiteS8CampaignSeams([scriptblock]$Transport, $LogChannel, $Plan, $Retention) {
@@ -432,7 +480,7 @@ $logSend = { 'log-send' }; $evidenceSend = { 'evidence-send' }; $evidenceLogSend
 $capture = [ordered]@{ headSha = $commit }
 function Invoke-Composition([hashtable]$Changes = @{}, [Collections.IDictionary]$Record = [ordered]@{}) {
     $script:Record = $Record
-    $parameters = @{ Inputs = $inputs; Phase2 = (New-Phase2); LedgerPath = $ledgerPath; Transport = $transport; LogSend = $logSend; EvidenceSend = $evidenceSend
+    $parameters = @{ Inputs = $inputs; InputRoot = $temp; Phase2 = (New-Phase2); LedgerPath = $ledgerPath; Transport = $transport; LogSend = $logSend; EvidenceSend = $evidenceSend
         EvidenceLogSend = $evidenceLogSend; Capture = $capture; AcceptorPolicy = $w1b; ProducerPolicy = $w1a; Landed = [string[]]@('S5 slice E'); NotBeforeUtc = '2026-12-07T09:00:00Z'
         WindowStartUtc = $windowStart; ActiveSeconds = [long]28800; Gate = $gate; Clock = $clock; Sleep = $sleep; Record = $Record; Resolver = { 'resolver' } }
     foreach ($key in $Changes.Keys) { $parameters[$key] = $Changes[$key] }
@@ -458,6 +506,7 @@ $returned = $script:Returned
 $sha = @{ w1b = (Get-VLiteS8Sha256 $w1b); target = (Get-VLiteS8Sha256 $targetBytes); binding = (Get-VLiteS8Sha256 (Get-VLiteS8C4CanonicalBytes (New-Binding))) }
 $expectedLog = @('expected', 'seams 11111111-2222-3333-4444-555555555555', 'gate producers', "replay $commit", "producers $($sha.w1b)",
     "publish evidence objects/$($sha.w1b) application/json", "publish evidence objects/$($sha.target) application/json", "publish evidence objects/$($sha.binding) application/json",
+    "fixed receipts/v1/image.json application/json $($w7Bytes.Length)",
     "read $((New-RefBytes $packetBytes).name)", "read $($ledgerRef.name)", 'gate successor', 'armget app w0', 'gate campaign', 'campaign', 'gate d9', 'd9',
     'seed-stage', "live seed-preflight $($ledgerBytes.Length)", 'gate d9-attempt', 'request d9', 'seed-stage', "live seed-preflight $($ledgerBytes.Length)", 'gate d9-attempt', 'request d9',
     'request xfer', "output job-x exec-x marker $($now.ToString('o'))", "live suffix-live $($ledgerBytes.Length + 20)")
@@ -465,6 +514,16 @@ Same (@($script:W.log) -join '|') ($expectedLog -join '|') 'C0 to C6 in order: t
 Same ($script:Record.composition.reached -join ',') 'C0,C1,C2,C3,C4,C5,C6' 'every step reached'
 Assert ([object]::ReferenceEquals($returned, $script:Record) -and $script:Record.campaign.fixture -ceq 'campaign') 'the campaign''s Result is the record, and the composition returns it'
 Assert ($null -eq $script:Record.composition.stop) 'no stop'
+# Batch 81 (run D's finding: G's runtime() refused "image receipt (W7) is not retained"): W7, the run's own phase-1
+# receipt, is published at W1b's image-receipt locator through the fixed-name publisher at C2, before any D9 request,
+# with the exact bytes the inputs pin, and the record names it, its raw SHA-256 and its ETag.
+$logLines = [string[]]$script:W.log.ToArray()
+$w7At = [Array]::IndexOf($logLines, "fixed receipts/v1/image.json application/json $($w7Bytes.Length)")
+Assert ($w7At -ge 0 -and $w7At -lt [Array]::IndexOf($logLines, 'request d9')) 'batch 81: W7 is published before any D9 request'
+Same (@($logLines | Where-Object { $_.StartsWith('fixed ', [StringComparison]::Ordinal) }).Count) 1 'batch 81: W7 is published once'
+Same (Get-VLiteS8Sha256 ([byte[]]$script:W.fixedBytes['receipts/v1/image.json'])) (Get-VLiteS8Sha256 $w7Bytes) 'batch 81: W7 is the run''s receipt.json, its exact bytes'
+Assert ($script:Record.composition.imageReceipt -is [Collections.IDictionary]) 'batch 81: the record names W7'
+Same (Canonical $script:Record.composition.imageReceipt) (Canonical ([ordered]@{ name = 'receipts/v1/image.json'; rawSha256 = (Get-VLiteS8Sha256 $w7Bytes); etag = '"0x8DDF"' })) 'batch 81: the record names W7''s locator, its raw SHA-256 and its ETag'
 $context = $script:W.args.context
 Same (@($context.Keys) -join ',') 'plan,ledger,identity,notBeforeUtc,bindingRef,phase2,successor,landed' 'the Context''s fields'
 Same (Canonical $context.identity) '{"installationId":"a1b2c3d4e5f60718","lineage":"0123456789abcdef","scopeId":"scope-1"}' 'the identity: the inputs'' installation and scope, the binding''s lineage'
@@ -559,7 +618,7 @@ Refused @{ ActiveSeconds = [double]1800.5 } 'window' 'an active window that is n
 Refused @{ ActiveSeconds = [decimal]28800 } 'window' 'an active window as a decimal, even a whole one: only Run''s integer floor'
 # C0 takes the floor Run passes, never the inputs' own limits.activeSeconds (here a [double], as JSON's 1801.5 is).
 New-World
-$rawInputs = [ordered]@{ candidateSha = $commit; identity = $inputs.identity; limits = [ordered]@{ activeSeconds = [double]1801.5 } }
+$rawInputs = [ordered]@{ candidateSha = $commit; identity = $inputs.identity; limits = [ordered]@{ activeSeconds = [double]1801.5 }; image = $inputs.image }
 Same (Get-Refusal { Invoke-Composition @{ Inputs = $rawInputs; ActiveSeconds = [long]1801 } }) '' 'C0 takes Run''s floor, 1801, and not the inputs'' [double] 1801.5'
 Same $script:Record.composition.candidate.expiresUnixMs ($startMs + 1801000 + 1800000 + 300000) 'the candidate expires at the window''s start + Run''s floor + replicaTimeout + 300 s'
 $longJob = New-Phase2; $longJob.plan.bodies.drv.properties.configuration.replicaTimeout = 6901
@@ -567,6 +626,86 @@ Refused @{ Phase2 = $longJob } 'window' 'a replicaTimeout over 6900 s'
 Refused @{ WindowStartUtc = [DateTime]::new(2026, 12, 7, 10, 0, 0, [DateTimeKind]::Local) } 'window' 'a local window start'
 Refused @{ LedgerPath = (Join-Path $temp 'absent.jsonl') } 'ledger' 'a ledger that does not exist'
 New-World; Same (Get-Refusal { Invoke-Composition @{ Record = $null } }) 's8_run_composition_refused: record' 'no record refuses before anything'
+# Batch 81 (run D's finding): W7 at C0, the run's own phase-1 receipt exactly as the inputs pin it (image.receipt, under
+# -InputRoot), canonical v3 as phase 1 wrote it, and the receipt Image wrote for this run: its schema, run, candidate,
+# image digest, binary and platform, each compared ordinally with the binding's. Anything else refuses at C0, before any
+# gate or publish.
+function W7-Refused([string]$Rule, [string]$Label, [byte[]]$File = $null, [hashtable]$Changes = @{}) {
+    New-World
+    if ($null -ne $File) { [IO.File]::WriteAllBytes($w7Path, $File) }
+    $got = Get-Refusal { Invoke-Composition $Changes }
+    Same $got "s8_run_composition_refused: $Rule" "batch 81: $Label refuses"
+    Same ($script:Record.composition.reached -join ',') 'C0' "batch 81, ${Label}: at C0"
+    $log = @($script:W.log) -join '|'
+    Assert (-not $log.Contains('gate ') -and -not $log.Contains('publish ') -and -not $log.Contains('fixed ')) "batch 81, ${Label}: before any gate or publish"
+    Assert ($null -eq $script:Record.composition.imageReceipt) "batch 81, ${Label}: no W7 recorded"
+}
+W7-Refused 'image receipt' 'no run folder' -Changes @{ InputRoot = '' }
+W7-Refused 'image receipt' 'another run folder' -Changes @{ InputRoot = (Join-Path $temp 'absent') }
+$noImage = [ordered]@{}
+foreach ($key in @($inputs.Keys)) { if (-not [string]::Equals([string]$key, 'image', [StringComparison]::Ordinal)) { $noImage[$key] = $inputs[$key] } }
+W7-Refused 'image receipt' 'inputs without image.receipt' -Changes @{ Inputs = $noImage }
+W7-Refused 'image receipt' 'a receipt file that is absent' -Changes @{ Inputs = (New-W7Inputs $w7Bytes 'absent.json') }
+W7-Refused 'image receipt' 'a receipt.json that is not the one the inputs pin' -File (New-ReceiptBytes @{ builtAt = '2026-12-07T09:00:01.0000000+00:00' })
+$w7Text = $ascii.GetString($w7Bytes)
+foreach ($case in @(@('a trailing LF', [byte[]]($w7Bytes + [byte]10)), @('a BOM', [byte[]](@([byte]0xEF, [byte]0xBB, [byte]0xBF) + $w7Bytes)),
+        @('whitespace', $utf8.GetBytes($w7Text.Replace('","', '", "'))),
+        @('another key order', $utf8.GetBytes('{"binary_run_id":"cb2",' + $w7Text.Substring(1).Replace('"binary_run_id":"cb2",', ''))),
+        @('a soft hyphen', $utf8.GetBytes($w7Text.Replace('"target":"api"', '"target":"a' + [char]0x00AD + 'pi"'))),
+        @('a value past the profile''s 4096 characters', (New-ReceiptBytes @{ dockerfile = ('D' * 4097) } -Raw)),
+        @('no JSON', $utf8.GetBytes('{"runId":')))) {
+    W7-Refused 'image receipt: not canonical' "a receipt with $($case[0])" -File $case[1] -Changes @{ Inputs = (New-W7Inputs $case[1]) }
+}
+# Canonical receipts that are not this binding's, each refused at the first member that differs, compared ordinally under
+# its exact name: the shared reader's maps match names without case, and a function's return unrolls a one-element array.
+$runIdAlias = $utf8.GetBytes('{"RunId":"' + $runId + '",' + $w7Text.Substring(1).Replace(',"runId":"' + $runId + '"', ''))
+foreach ($case in @(
+        @('schema', 'a v2 receipt', (New-ReceiptBytes @{ schema = 'vlite.s8-image-receipt/2' })),
+        @('runId', 'another run''s receipt', (New-ReceiptBytes @{ runId = 'ffffffffffff' })),
+        @('runId', 'a receipt whose runId is a one-element array', (New-ReceiptBytes @{ runId = @($runId) })),
+        @('runId', 'a receipt naming its run RunId', $runIdAlias),
+        @('candidateSha', 'another candidate''s receipt', (New-ReceiptBytes @{ candidateSha = ('c' * 40) })),
+        @('digest', 'another image''s receipt', (New-ReceiptBytes @{ digest = ('sha256:' + ('d' * 64)) })),
+        @('digest', 'a receipt whose digest is in upper case', (New-ReceiptBytes @{ digest = ('sha256:' + ('E' * 64)) })),
+        @('binary_sha256', 'another binary''s receipt', (New-ReceiptBytes @{ binary_sha256 = ('e' * 64) })),
+        @('binary_sha256', 'a receipt whose binary is in upper case', (New-ReceiptBytes @{ binary_sha256 = ('F' * 64) })),
+        @('platform', 'an arm64 receipt', (New-ReceiptBytes @{ platform = 'linux/arm64' })))) {
+    W7-Refused "image receipt: $($case[0])" $case[1] -File $case[2] -Changes @{ Inputs = (New-W7Inputs $case[2]) }
+}
+# The run's own receipt, refused for a binding it is not: another binary, as phase 2's records would name it.
+$otherBinary = New-Phase2; $otherBinary.foundation.binding.binary_sha256 = ('a' * 64)
+New-World; $script:W.expected = $otherBinary.foundation.binding
+Same (Get-Refusal { Invoke-Composition @{ Phase2 = $otherBinary } }) 's8_run_composition_refused: image receipt: binary_sha256' 'batch 81: the run''s receipt refuses for a binding of another binary'
+Assert (-not (@($script:W.log) -join '|').Contains('fixed ')) 'batch 81: and nothing is published'
+# At C2: the fixed-name publisher's own refusal passes through (another receipt at the name: conflict), and an answer that
+# is no ETag refuses; either way nothing is recorded, and nothing after C2 runs.
+New-World; $script:W.fixedThrow = 's8_evidence_refused: conflict'
+Same (Get-Refusal { Invoke-Composition }) 's8_evidence_refused: conflict' 'batch 81: the store''s refusal of the W7 publish passes through'
+Same ($script:Record.composition.reached -join ',') 'C0,C1,C2' 'batch 81: the W7 publish is C2''s'
+Assert ($null -eq $script:Record.composition.imageReceipt -and -not (@($script:W.log) -join '|').Contains('read ')) 'batch 81: a refused W7 publish records nothing, and nothing after it runs'
+New-World; $script:W.fixedEtag = 'no etag'
+Same (Get-Refusal { Invoke-Composition }) 's8_run_composition_refused: image receipt etag' 'batch 81: a W7 publish answered with no ETag refuses'
+Assert ($null -eq $script:Record.composition.imageReceipt -and -not (@($script:W.log) -join '|').Contains('read ')) 'batch 81: an unanswered W7 publish records nothing, and nothing after it runs'
+# Run D's own receipt.json, the bytes the product's runtime test reads (tests/fixtures/ha), which C0 takes for run D's
+# binding exactly as they are, and refuses for another binary.
+$runDBytes = [IO.File]::ReadAllBytes((Join-Path $root 'tests\fixtures\ha\s8-image-receipt-run-433ebc239389.json'))
+Same "$($runDBytes.Length) $(Get-VLiteS8Sha256 $runDBytes)" '1231 c72979ce75011354fe1353c4be37beb8472f949a61a5aadff2661c68e9b4bd11' 'batch 81: run D''s receipt.json, as its inputs pinned it'
+$runDRoot = Join-Path $temp 'run-d'
+$null = New-Item -ItemType Directory -Path $runDRoot
+[IO.File]::WriteAllBytes((Join-Path $runDRoot 'receipt.json'), $runDBytes)
+$runDInputs = [ordered]@{ image = [ordered]@{ receipt = [ordered]@{ path = 'receipt.json'; sha256 = (Get-VLiteS8Sha256 $runDBytes) } } }
+$runDBinding = [ordered]@{ run_id = '433ebc239389'; candidate_commit = '8e53bb9ea1e79a9e269dac51218b6b7718bba88b'
+    image_digest = 'sha256:1e37a5ddea2ec20cd03f98d3d8bfdb8b2a89c29b5aae0979194be912885f70b0'; binary_sha256 = '28b69fc52f17cea1f8fd2e3b582d42a299207749c4e1184fe8db1e5f0086e918' }
+Same (Get-VLiteS8Sha256 (Read-VLiteS8RunCompositionImageReceipt $runDRoot $runDInputs $runDBinding)) (Get-VLiteS8Sha256 $runDBytes) 'batch 81: C0 takes run D''s receipt.json for run D''s binding, its exact bytes'
+$runDBinding.binary_sha256 = '28b69fc52f17cea1f8fd2e3b582d42a299207749c4e1184fe8db1e5f0086e919'
+Same (Get-Refusal { Read-VLiteS8RunCompositionImageReceipt $runDRoot $runDInputs $runDBinding }) 's8_run_composition_refused: image receipt: binary_sha256' 'batch 81: and refuses it for another binary'
+# W7's locator is the committed W1b's locators.image_receipt, where G's runtime() reads it, and one of the fixed-name
+# publisher's closed names; its schema is the product's IMAGE_RECEIPT_SCHEMA (d9_readers/runtime.rs).
+$committedW1b = ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText((Join-Path $root 'src\server\tenant_provisioning\d9_readers\s8-acceptor-policy.json')))
+Same $script:VLiteS8RunCompositionImageReceiptName ([string]$committedW1b['locators']['image_receipt']) 'batch 81: W7''s locator is the committed W1b''s image_receipt'
+Assert ([Array]::IndexOf([string[]]$script:VLiteS8EvidenceFixedNames, [string]$script:VLiteS8RunCompositionImageReceiptName) -ge 0) 'batch 81: W7''s locator is one of the fixed-name publisher''s names'
+$schemaLiteral = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'src\server\tenant_provisioning\d9_readers\runtime.rs')), 'const IMAGE_RECEIPT_SCHEMA: &str = "([^"]+)";').Groups[1].Value
+Same $script:VLiteS8RunCompositionImageReceiptSchema $schemaLiteral 'batch 81: W7''s schema is the product''s IMAGE_RECEIPT_SCHEMA'
 
 # --- 5. C1 to C4's refusals and stops: each keeps what was reached --------------------------------------------------
 foreach ($at in @(@('producers', 'C0'), @('successor', 'C0,C1,C2,C3'), @('campaign', 'C0,C1,C2,C3,C4,C5'), @('d9-attempt', 'C0,C1,C2,C3,C4,C5,C6'))) {
@@ -694,7 +833,17 @@ $commandPlan = [ordered]@{ runId = $runId; logWorkspaceCustomerId = '11111111-22
 $commands = Get-VLiteS8RunCompositionCommands $commandPlan
 $steps = [ordered]@{}
 foreach ($command in $commands) { $steps[$command.step] = 1 + [int]$steps[$command.step] }
-Same (@($steps.Keys | ForEach-Object { "$_=$($steps[$_])" }) -join ',') 'producers=32,composition=9,d9=16,suffix-live=6' 'the commands per step: the producers'' 16 publishes, the composition''s three, two readbacks and successor read, D9''s and the suffix''s'
+Same (@($steps.Keys | ForEach-Object { "$_=$($steps[$_])" }) -join ',') 'producers=32,composition=11,d9=16,suffix-live=6' 'the commands per step: the producers'' 16 publishes, the composition''s three, W7''s publish, two readbacks and successor read, D9''s and the suffix''s'
+# Batch 81: W7's publish at its fixed name, create-only, as the fixed-name publisher sends it, then its readback.
+$w7Url = Get-VLiteS8EvidenceUrl $commandPlan 'receipts/v1/image.json'
+$w7Commands = @($commands | Where-Object { [string]::Equals([string]$_.url, $w7Url, [StringComparison]::Ordinal) })
+function Show-Command($Command) {
+    $headers = 'none'
+    if ($Command['headers'] -is [Collections.IDictionary]) { $headers = Canonical $Command['headers'] }
+    return "$($Command['step']) $($Command['method']) $($Command['purpose']) $headers"
+}
+Same (@($w7Commands | ForEach-Object { Show-Command $_ }) -join ',') 'composition PUT publish {"If-None-Match":"*"},composition GET readback none' 'batch 81: W7''s create-only PUT at its fixed name, then its readback'
+Same ([string]$w7Commands[0].object) 'W7, the image receipt' 'batch 81: the PUT names W7'
 $scans = @($commands | Where-Object { $_.purpose -ceq 'c4-scan' })
 Same (@($scans | ForEach-Object { "$($_.step)$($_.path)" }) -join ',') 'd9/scan-a,d9/scan-b,suffix-live/scan-a,suffix-live/scan-b' 'the C4 scans once per caller, each under its own step'
 Same (@($commands | Where-Object { $_.purpose -ceq 'output' } | ForEach-Object { $_.url }) -join ',') ((Get-VLiteS8D9QueryUrls $commandPlan) -join ',') 'd9''s output reads are Get-VLiteS8D9QueryUrls''s, one builder for the list and the scope'
@@ -765,7 +914,10 @@ try {
         $folder = New-VLiteS8EvidenceDirectory -Root (New-VLiteS8EvidenceRoot -Parent $parent -Name 'runs') -RunId $runId
         $baseline = Join-Path $parent "baseline-$runId.json"
         [IO.File]::WriteAllBytes($baseline, $baselineBytes)
+        # Batch 81: phase 1's receipt.json in the run folder, as Image writes it, which Run's own composition reads at C0.
+        [IO.File]::WriteAllBytes((Join-Path $folder 'receipt.json'), $w7Bytes)
         $joinInputs = [ordered]@{ schema = 's8-inputs'; version = 9; runId = $runId; candidateSha = $commit; identity = $inputs.identity
+            image = [ordered]@{ receipt = [ordered]@{ path = 'receipt.json'; sha256 = (Get-VLiteS8Sha256 $w7Bytes) } }
             limits = [ordered]@{ activeSeconds = $variant[2]; cleanupSeconds = 7200 }
             configurations = [ordered]@{ capacity = [ordered]@{ path = 'capacity.json'; sha256 = ('a' * 64) } }
             producerPolicyApproval = [ordered]@{ path = $script:VLiteS8ProducerPolicyPath; sha256 = ('d' * 64); commit = ('e' * 40) }
@@ -784,6 +936,10 @@ try {
         Same $o.campaignRecord (Get-VLiteS8Sha256 ([IO.File]::ReadAllBytes($campaignPath))) "${label}: Run's result names campaign.json by its SHA-256"
         $campaignFile = ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText($campaignPath))
         Same ($campaignFile.composition.reached -join ',') 'C0,C1,C2,C3,C4,C5,C6' "${label}: campaign.json holds the composition's record"
+        # Batch 81: Run hands its run folder to the composition, which publishes the run's own receipt.json there as W7.
+        $w7Record = $campaignFile.composition.imageReceipt
+        Same "$($w7Record.name) $($w7Record.rawSha256) $($w7Record.etag)" "receipts/v1/image.json $(Get-VLiteS8Sha256 $w7Bytes) `"0x8DDF`"" "${label}: campaign.json records W7, published from the run folder's receipt.json"
+        Same (Get-VLiteS8Sha256 ([byte[]]$script:W.fixedBytes['receipts/v1/image.json'])) (Get-VLiteS8Sha256 $w7Bytes) "${label}: W7's bytes are the run folder's receipt.json"
         Same (@($campaignFile.campaign.rows).Count) $scenarioCount "${label}: and the real campaign's rows, one per scenario"
         Assert ($o.rows -is [Collections.IDictionary]) "${label}: Run counts the campaign's rows"
         $counted = 0

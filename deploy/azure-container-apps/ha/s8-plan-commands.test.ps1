@@ -49,6 +49,11 @@ $mutantTable = [ordered]@{
     probeWhen = @('waited out with GETs only (residual R-PROBE-LOCATION); then the reads after. A 2xx whose reads after differ from those before only in the provider''''s stamps is recorded ignored, and the probing goes on; a change beyond the stamps, or an unknown outcome, stops the run''', 'waited out with GETs only; then the reads after, and the probing stops''')
     rehearsalProbes = @('$commands += Get-VLiteS8SafetyProbeCommands $Plan', '$null = Get-VLiteS8SafetyProbeCommands $Plan')
     grantLast = @('foreach ($entry in $ordered) {', 'foreach ($entry in $targets) {')
+    # Batch 81 (run D's finding): W7's fixed locator, admitted under -Campaign only, by its exact URL.
+    w7Scope = @('$null = $requestUrls.Add((Get-VLiteS8EvidenceUrl $Plan ''receipts/v1/image.json''))', '$null = 0')
+    w7Always = @('if ($Campaign) {', '$null = $requestUrls.Add((Get-VLiteS8EvidenceUrl $Plan ''receipts/v1/image.json'')); if ($Campaign) {')
+    requestUrlsCase = @('$requestUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)', '$requestUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)')
+    requestUrlsCulture = @('$requestUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)', '$requestUrls = [Collections.Generic.HashSet[string]]::new([StringComparer]::InvariantCulture)')
 }
 if ($Mutants) {
     $ErrorActionPreference = 'Continue'
@@ -250,8 +255,44 @@ $outputs = @($commands | Where-Object { $_.Contains('url') -and [string]::Equals
 Same (@($outputs | ForEach-Object { $_.url }) -join "`n") ($urls -join "`n") 'the composition lists d9''s reads by these templates'
 Same (Get-Refusal { Assert-VLiteS8CommandScope $plan $commands -Campaign }) '' 'the composition''s commands pass the scope under -Campaign'
 $beyond = "the command list queries beyond the run's Log Analytics workspace: GET $($urls[0])"
-Same (Get-Refusal { Assert-VLiteS8CommandScope $plan $commands }) $beyond 'the composition''s commands refuse without -Campaign, at d9''s first read'
-Same (Get-Refusal { Assert-VLiteS8CommandScope $plan $commands -Rehearsal }) $beyond 'the composition''s commands refuse under -Rehearsal, at d9''s first read'
+# Batch 81 (run D's finding): W7, the run's own phase-1 receipt, at its fixed locator: the composition lists its
+# create-only PUT and its readback before d9's reads, and they are -Campaign's alone, so without it the list refuses
+# first there. Without W7's two, it refuses at d9's first read, as before.
+$w7Url = Get-VLiteS8EvidenceUrl $plan 'receipts/v1/image.json'
+function Test-W7Url($Command) { return ($Command.Contains('url') -and [string]::Equals([string]$Command['url'], $w7Url, [StringComparison]::Ordinal)) }
+function Show-Command($Command) {
+    $headers = 'none'
+    if ($Command['headers'] -is [Collections.IDictionary]) { $headers = ConvertTo-VLiteS8Canonical $Command['headers'] }
+    return "$($Command['method']) $($Command['purpose']) $headers"
+}
+Same (@($commands | Where-Object { Test-W7Url $_ } | ForEach-Object { Show-Command $_ }) -join ',') 'PUT publish {"If-None-Match":"*"},GET readback none' 'batch 81: the composition lists W7''s create-only PUT and its readback'
+$w7Beyond = "the command list reaches beyond the run's evidence container: PUT $w7Url"
+Same (Get-Refusal { Assert-VLiteS8CommandScope $plan $commands }) $w7Beyond 'batch 81: the composition''s commands refuse without -Campaign, first at W7''s PUT'
+Same (Get-Refusal { Assert-VLiteS8CommandScope $plan $commands -Rehearsal }) $w7Beyond 'batch 81: and under -Rehearsal'
+$withoutW7 = @($commands | Where-Object { -not (Test-W7Url $_) })
+Same ($commands.Count - $withoutW7.Count) 2 'batch 81: W7''s two commands'
+Same (Get-Refusal { Assert-VLiteS8CommandScope $plan $withoutW7 }) $beyond 'the composition''s commands refuse without -Campaign, at d9''s first read'
+Same (Get-Refusal { Assert-VLiteS8CommandScope $plan $withoutW7 -Rehearsal }) $beyond 'the composition''s commands refuse under -Rehearsal, at d9''s first read'
+# Under -Campaign, only W7's exact two: no other receipt name, nor its name in another case or with an ignorable
+# character, and no PUT that could replace it, nor a DELETE.
+function W7-Command([string]$Method, [string]$Url, $Headers) {
+    $command = New-VLiteS8UrlCommand 'run' 'composition' $Method $Url 'publish'
+    if ($null -ne $Headers) { $command.headers = $Headers }
+    return $command
+}
+foreach ($case in @(
+    @('another receipt name', 'PUT', (Get-VLiteS8EvidenceUrl $plan 'receipts/v1/image2.json'), @{ 'If-None-Match' = '*' }),
+    @('the name in another case', 'PUT', (Get-VLiteS8EvidenceUrl $plan 'receipts/v1/Image.json'), @{ 'If-None-Match' = '*' }),
+    @('a soft hyphen in the name', 'PUT', (Get-VLiteS8EvidenceUrl $plan ('receipts/v1/im' + [char]0x00AD + 'age.json')), @{ 'If-None-Match' = '*' }),
+    @('a GET of another receipt name', 'GET', (Get-VLiteS8EvidenceUrl $plan 'receipts/v1/image2.json'), $null),
+    @('a PUT that could replace it', 'PUT', $w7Url, $null),
+    @('a PUT on its ETag', 'PUT', $w7Url, @{ 'If-Match' = '*' }),
+    @('a DELETE', 'DELETE', $w7Url, $null)
+)) {
+    $extra = W7-Command $case[1] $case[2] $case[3]
+    $refusal = "the command list reaches beyond the run's evidence container: $($case[1]) $($case[2])"
+    Same (Get-Refusal { Assert-VLiteS8CommandScope $plan (@($commands) + @($extra)) -Campaign }) $refusal "batch 81: refused under -Campaign: $($case[0])"
+}
 $campaign = Get-VLiteS8CampaignCommands $plan
 Same (Get-Refusal { Assert-VLiteS8CommandScope $plan (@($campaign) + @($commands)) -Campaign }) '' 'the campaign''s and the composition''s commands pass together under -Campaign'
 Same (Get-VLiteS8CampaignScopeQueryUrls $plan).Count 18 'the campaign''s own templates stay its 18: d9''s are the composition''s'

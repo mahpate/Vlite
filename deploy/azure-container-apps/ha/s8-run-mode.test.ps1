@@ -122,6 +122,9 @@ $mutantTable = [ordered]@{
     # Batch 80 (ruling 1): one refs cache for the whole Run, phase 2's retention and the composition's alike.
     runCacheShared = @('Record = $campaignRecord; RetentionCache = $refsCache }', 'Record = $campaignRecord; RetentionCache = (New-VLiteS8C4RefsCache) }')
     runCachePhaseTwo = @('Result = $result; RetentionCache = $refsCache }', 'Result = $result }')
+    # Batch 81 (run D's finding): the composition reads phase 1's receipt.json, W7, from the run folder.
+    compositionInputRoot = @('@{ Inputs = $Inputs; InputRoot = $InputRoot; Phase2 = $result;', '@{ Inputs = $Inputs; Phase2 = $result;')
+    compositionOtherRoot = @('@{ Inputs = $Inputs; InputRoot = $InputRoot; Phase2 = $result;', '@{ Inputs = $Inputs; InputRoot = (Split-Path -Parent $InputRoot); Phase2 = $result;')
     # R13 and R14.
     phaseOneOnly = @('if (-not [IO.File]::Exists($LedgerPath) -or $result[''plan''] -isnot [Collections.IDictionary]) {', 'if ($result[''plan''] -isnot [Collections.IDictionary]) {')
     exportRequired = @('if (& $seam[''ExportRequired''] $result[''plan''] $ledger $folder) {', 'if ($true) {')
@@ -900,6 +903,7 @@ try {
     Same "$($c.NotBeforeUtc.Ticks) $($c.NotBeforeUtc.Kind)" "$($windowStart.AddSeconds(3600).Ticks) Utc" 'R11: notBeforeUtc, read at R8'
     Same "$($c.WindowStartUtc.Ticks) $($c.WindowStartUtc.Kind)" "$($windowStart.Ticks) Utc" 'R11: the window''s start, phase 1''s baseline'
     Same $c.LedgerPath $case.Run.Ledger 'R11: the ledger'
+    Same $c.InputRoot $case.Run.Folder 'batch 81: the composition takes the run folder, where phase 1''s receipt.json is, for W7'
     Assert ([object]::ReferenceEquals($c.Gate, $phase.StepGate)) 'R11: the composition''s gate is phase 2''s'
     Assert ($phase.RetentionCache -is [Collections.Generic.Dictionary[string, object]] -and [object]::ReferenceEquals($c.RetentionCache, $phase.RetentionCache)) 'batch 80: phase 2 and the composition take Run''s one refs cache'
     Assert ([object]::ReferenceEquals($c.Transport, $phase.Transport)) 'R11: the composition sends through the counted transport'

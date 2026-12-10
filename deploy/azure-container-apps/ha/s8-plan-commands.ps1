@@ -73,7 +73,8 @@ must be listed as the bounded read until complete; git only
 for phase 1's checkout; the pinned tool only for gateway-keygen.
 With -Campaign (batch 73) it admits the campaign's own list (Get-VLiteS8CampaignCommands) and, batch 74, -Mode Run's
 composition's (Get-VLiteS8RunCompositionCommands): their Log Analytics reads only by the URL templates that
-Get-VLiteS8CampaignScopeQueryUrls and Get-VLiteS8D9QueryUrls build, each through Get-VLiteS8ScopeQueryTemplate.
+Get-VLiteS8CampaignScopeQueryUrls and Get-VLiteS8D9QueryUrls build, each through Get-VLiteS8ScopeQueryTemplate; and,
+batch 81, W7's fixed locator, receipts/v1/image.json, a create-only PUT and its GET, as a request's.
 The suites compare each list with the requests the fake ARM and the fake runners record.
 #>
 
@@ -835,8 +836,9 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal, [switc
     # Get-VLiteS8CampaignScopeQueryUrls' templates. Batch 74: it also admits -Mode Run's composition's
     # (Get-VLiteS8RunCompositionCommands, s8-run-composition.ps1): d9's output reads, each exactly one of
     # Get-VLiteS8D9QueryUrls' templates; its publishes, readbacks, C4 scans and successor read are the run's own objects,
-    # foundation reads and resource. Without -Campaign, none of them is admitted. A list is the rehearsal's or the
-    # campaign's, never both.
+    # foundation reads and resource. Batch 81: and W7, the run's own phase-1 receipt, at its fixed locator (W1b's
+    # locators.image_receipt): a create-only PUT and its GET, as a request's. Without -Campaign, none of them is admitted.
+    # A list is the rehearsal's or the campaign's, never both.
     if ($Rehearsal -and $Campaign) { throw 'a command list is the rehearsal''s or the campaign''s, not both' }
     $owned = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($entry in @($Plan.resources) + @($Plan.grants)) { $owned[(Get-VLiteS8ArmExactPath $entry.id)] = $entry }
@@ -915,6 +917,8 @@ function Assert-VLiteS8CommandScope($Plan, $Commands, [switch]$Rehearsal, [switc
             }
             foreach ($url in (Get-VLiteS8CampaignScopeQueryUrls $Plan)) { $null = $queries.Add($url) }
             foreach ($url in (Get-VLiteS8D9QueryUrls $Plan)) { $null = $queries.Add($url) }
+            # Batch 81 (run D's finding): the composition publishes W7 there through the fixed-name publisher.
+            $null = $requestUrls.Add((Get-VLiteS8EvidenceUrl $Plan 'receipts/v1/image.json'))
         }
         # Section 8 (F2d ruling 3): drv's own job starts its one capacity probe with no body, its executions are read, and
         # its one line is queried by its template.

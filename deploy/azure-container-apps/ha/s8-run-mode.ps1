@@ -42,7 +42,8 @@ From here run.json is written whatever happens (R14), and nothing throws to the 
 - R9: phase 2, without -AllowNoProducerPolicy, with the gate, the attestation and the probe. Its planned stop is exactly
   the foundation's (a CANDIDATE packet, Get-VLiteS8RehearsalStopKind with the approval); any other stop is unplanned.
 - R10: phase2-result.json. Unless it is persisted, the stop is unplanned.
-- R11: only after a planned stop, the composition and the campaign (Invoke-VLiteS8RunComposition). The campaign's
+- R11: only after a planned stop, the composition and the campaign (Invoke-VLiteS8RunComposition), with the run folder
+  as its -InputRoot, where it reads phase 1's receipt.json for W7 (batch 81). The campaign's
   stop (s8_campaign_stopped) is `stopped`; any other throw, the composition's refusals and gate stops included, is
   `refused`; a return is `done`.
 - R12: campaign.json, the composition's and the campaign's record, whenever R11 started.
@@ -105,7 +106,7 @@ $script:VLiteS8RunParameters = [ordered]@{
     'Invoke-VLiteS8Cleanup' = @('BaselinePath', 'EvidenceDirectory', 'Export', 'HandlesClosed', 'LedgerPath', 'Plan', 'ProcessesStopped', 'Transport')
     'Invoke-VLiteS8PhaseTwo' = @('ActorProbe', 'AttestExclusiveResourceGroup', 'BaselinePath', 'Clock', 'InputRoot', 'Inputs', 'LedgerPath', 'LocalState',
         'Result', 'RetentionCache', 'Senders', 'Sleep', 'StepGate', 'Transport')
-    'Invoke-VLiteS8RunComposition' = @('AcceptorPolicy', 'ActiveSeconds', 'Capture', 'Clock', 'EvidenceLogSend', 'EvidenceSend', 'Gate', 'Inputs', 'Landed',
+    'Invoke-VLiteS8RunComposition' = @('AcceptorPolicy', 'ActiveSeconds', 'Capture', 'Clock', 'EvidenceLogSend', 'EvidenceSend', 'Gate', 'InputRoot', 'Inputs', 'Landed',
         'LedgerPath', 'LogSend', 'NotBeforeUtc', 'Phase2', 'ProducerPolicy', 'Record', 'RetentionCache', 'Sleep', 'Transport', 'WindowStartUtc')
     'New-VLiteS8EvidenceSender' = @('CandidateSha', 'GoMode', 'Log')
     'Read-VLiteS8GitHubCapture' = @('CandidateSha', 'CiEvidence', 'InputRoot')
@@ -458,7 +459,7 @@ function Invoke-VLiteS8RunMode {
                 $campaignRecord = [ordered]@{}
                 $Record.campaign = [ordered]@{ outcome = 'refused'; message = $null; rows = $null; sha256 = $null }
                 try {
-                    $null = & $seam['Composition'] @{ Inputs = $Inputs; Phase2 = $result; LedgerPath = $LedgerPath; Transport = $Transport
+                    $null = & $seam['Composition'] @{ Inputs = $Inputs; InputRoot = $InputRoot; Phase2 = $result; LedgerPath = $LedgerPath; Transport = $Transport
                         LogSend = $built['Log']; EvidenceSend = $built['Evidence']; EvidenceLogSend = $evidenceLog; Capture = $capture
                         AcceptorPolicy = $acceptorPolicy; ProducerPolicy = $producerPolicy; Landed = $landed; NotBeforeUtc = $notBefore
                         WindowStartUtc = $start; ActiveSeconds = $activeSeconds; Gate = $gate; Clock = $seam['Clock']; Sleep = $seam['Sleep']

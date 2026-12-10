@@ -113,6 +113,39 @@ fn the_golden_image_receipt_is_canonical_and_bound_to_its_campaign() {
     assert_eq!(receipt.registry_tags.len(), 3);
 }
 
+/// Batch 81 (run D's finding): the harness's own W7, run 433ebc239389's
+/// phase-1 `receipt.json` exactly as the Run's composition publishes it at
+/// W1b's image-receipt locator, the same file its suite reads. G's reader
+/// takes it as it is: its re-encode check passes, and it is bound to its run
+/// and candidate.
+const RUN_D: &[u8] =
+    include_bytes!("../../../../../tests/fixtures/ha/s8-image-receipt-run-433ebc239389.json");
+
+#[test]
+fn run_ds_receipt_from_the_harness_is_canonical_and_bound_to_its_campaign() {
+    assert_eq!(RUN_D.len(), 1231);
+    assert_eq!(
+        sha_hex(RUN_D),
+        "c72979ce75011354fe1353c4be37beb8472f949a61a5aadff2661c68e9b4bd11"
+    );
+    let candidate = "8e53bb9ea1e79a9e269dac51218b6b7718bba88b";
+    let receipt = image_receipt(RUN_D, "433ebc239389", candidate).unwrap();
+    assert_eq!(serde_json::to_vec(&receipt).unwrap(), RUN_D);
+    assert_eq!(
+        receipt.digest,
+        "sha256:1e37a5ddea2ec20cd03f98d3d8bfdb8b2a89c29b5aae0979194be912885f70b0"
+    );
+    assert_eq!(
+        receipt.binary_sha256,
+        "28b69fc52f17cea1f8fd2e3b582d42a299207749c4e1184fe8db1e5f0086e918"
+    );
+    assert_eq!(receipt.platform, "linux/amd64");
+    refused(
+        image_receipt(RUN_D, "433ebc239388", candidate),
+        "another campaign's",
+    );
+}
+
 /// Anything but the exact canonical bytes of a closed, printable-ASCII
 /// receipt refuses, as does one that names no digest, executable hash,
 /// hashing run or linux/amd64, or another campaign or candidate.
