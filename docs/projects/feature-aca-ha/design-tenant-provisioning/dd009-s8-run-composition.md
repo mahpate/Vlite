@@ -55,41 +55,41 @@ The proposal:
 
 ### 1.1 `Invoke-VLiteS8Campaign`'s Context
 
-`Assert-VLiteS8CampaignInputs` (`s8-campaign.ps1:1627-1672`) checks every field before the campaign's first call, and
-`New-VLiteS8CampaignRows` (`:814-842`, called at `:1686`) reads `landed`. The code reads exactly the eight fields
+`Assert-VLiteS8CampaignInputs` (`s8-campaign.ps1:1772-1817`) checks every field before the campaign's first call, and
+`New-VLiteS8CampaignRows` (`:874-902`, called at `:1832`) reads `landed`. The code reads exactly the eight fields
 below. The doc's Context table (`dd009-s8-campaign.md:47-57`) also names `candidate` and `persist`, which no code reads:
 the candidate lives in `D9Step`'s closure and `persist` in `RequestStep`'s.
 
 | Field | The campaign's check | Source |
 |---|---|---|
-| `plan` | `runId` 12 hex, `tenantId` 32 hex, `image.reference` a string (`:1637-1640`) | phase 2's `Result.plan` (`QDW:2370`) |
-| `ledger` | a `List[object]` (`:1641`) | phase 2's `Result.ledger` (`QDW:2408`), the same list: each request step appends to it |
-| `identity` | `Assert-VLiteS8RunIdentity` (`:1642`): `installationId` 16 hex, `scopeId`, `lineage` 16 hex (`s8-disposable-writer-evidence.ps1:342-351`) | `installationId` and `scopeId` from `inputs.identity`; `lineage` from `phase2.product.scope.lineage`, the binding step's product half (`QDW:2454`). `inputs.identity.lineage` is retired (`QDW:1232-1233`) |
-| `notBeforeUtc` | a time (`:1643`); the lower bound of w0's console reads (`:350`, `:1366`) | the Run clock, read once just before phase 2 starts |
-| `bindingRef` | an IDictionary (`:1644`); the suffix's `campaign_binding` (`:1329`) | **None today.** Proposed: the composition retains `Get-VLiteS8C4CanonicalBytes $phase2.foundation.binding` as `application/json` (section 1.3) |
-| `phase2` | the foundation is CANDIDATE with `packet` and `binding` (`:1645-1649`); `seed.startTime`/`endTime` (`:1652-1657`); the report line and `transferReport` (`:1608-1625`, `:1665`); `product`'s seed receipt (`:1666`); `writerImageCapacity` (`:1738`) | phase 2's `Result` itself, caught at its planned stop |
-| `successor` | `{fqdn, audience}`, CR-I8-2's route at epoch 2 (`:1660-1664`), sent by the suffix (`:1325`) | **None today.** Proposed in section 1.3 |
-| `landed` | each item a known prerequisite (`:819-821`): `S5 slice E`, `K2b` (`s8-scenarios.ps1:62`) | **None today.** Proposed in section 1.3 |
+| `plan` | `runId` 12 hex, `tenantId` 32 hex, `image.reference` a string (`:1782-1785`) | phase 2's `Result.plan` (`QDW:2505`) |
+| `ledger` | a `List[object]` (`:1786`) | phase 2's `Result.ledger` (`QDW:2543`), the same list: each request step appends to it |
+| `identity` | `Assert-VLiteS8RunIdentity` (`:1787`): `installationId` 16 hex, `scopeId`, `lineage` 16 hex (`s8-disposable-writer-evidence.ps1:342-351`) | `installationId` and `scopeId` from `inputs.identity`; `lineage` from `phase2.product.scope.lineage`, the binding step's product half (`QDW:2591`). `inputs.identity.lineage` is retired (`QDW:1362-1363`) |
+| `notBeforeUtc` | a time (`:1788`); the lower bound of w0's console reads (`:377`, `:1506`) | the Run clock, read once just before phase 2 starts |
+| `bindingRef` | an IDictionary (`:1789`); the suffix's `campaign_binding` (`:1462`) | **None today.** Proposed: the composition retains `Get-VLiteS8C4CanonicalBytes $phase2.foundation.binding` as `application/json` (section 1.3) |
+| `phase2` | the foundation is CANDIDATE with `packet` and `binding` (`:1790-1794`); `seed.startTime`/`endTime` (`:1797-1802`); the report line and `transferReport` (`:1753-1770`, `:1810`); `product`'s seed receipt (`:1811`); `writerImageCapacity` (`:1886`) | phase 2's `Result` itself, caught at its planned stop |
+| `successor` | `{fqdn, audience}`, CR-I8-2's route at epoch 2 (`:1805-1809`), sent by the suffix (`:1440`) | **None today.** Proposed in section 1.3 |
+| `landed` | each item a known prerequisite (`:879-881`): `S5 slice E`, `K2b` (`s8-scenarios.ps1:62`) | **None today.** Proposed in section 1.3 |
 
 ### 1.2 The eleven seams
 
-`$script:VLiteS8CampaignSeams` (`s8-campaign.ps1:883-884`) lists eleven seams, and `Assert-VLiteS8CampaignInputs`
-also requires `Retention` (`:1633-1635`).
+`$script:VLiteS8CampaignSeams` (`s8-campaign.ps1:948-949`) lists eleven seams, and `Assert-VLiteS8CampaignInputs`
+also requires `Retention` (`:1778-1780`).
 
 | Seam | Built by | Shape the campaign uses |
 |---|---|---|
 | `ArmGet`, `ReadReplicas`, `Fault`, `ReadConsole`, `Clock`, `Sleep` | `New-VLiteS8CampaignSeams -Transport -LogChannel -Plan -Retention` (`s8-campaign-seams.ps1:469-528`), unchanged | as batch 73 built them |
-| `RequestStep` | the composition: `Invoke-VLiteS8RequestStep -Plan -Ledger -Step -Values -Binding -Publish -Transport -Persist` (`s8-driver-steps.ps1:745-801`) with no `-ReadOutput`. `-Publish` is `New-VLiteS8EvidenceFixedPublisher $target $plan.requestSteps $evidenceSend $sleep` (`s8-evidence-store.ps1:449-461`), `-Binding` is the foundation's binding, `-Persist` is `New-VLiteS8LedgerWriter $ledgerPath` (`QDW:1796-1805`) | `& $Seams.RequestStep $Step $Values` (`s8-campaign.ps1:1182`); the campaign gates each step itself (`:1177`) |
-| `ReadOutput` | the composition: `Read-VLiteS8StepOutput $channel $job $execution $markers $notBeforeUtc $retention` (`s8-log-channel.ps1:406`) | `@{job; execution; markers; notBeforeUtc}` (`s8-campaign.ps1:1196`) |
-| `D9Step` | the composition: a closure over `Invoke-VLiteS8D9Step` (`s8-d9-step.ps1:253-344`; section 5.1) | `& $Seams.D9Step` with no argument, returning a map with an `acceptance` map (`s8-campaign.ps1:1759-1762`) |
-| `CollectLive` | the composition: a closure over `New-VLiteS8C4Live` (`s8-c4-evidence.ps1:964-1001`; section 5.2) | the suffix's live stage in, a packet result with `Bytes` and `Ref` out, `Ref` naming exactly those bytes (`s8-campaign.ps1:1327-1328`; batch 80: the suffix's guard reads the packet's window from its bytes, `dd009-s8-campaign.md` section 15) |
+| `RequestStep` | the composition: `Invoke-VLiteS8RequestStep -Plan -Ledger -Step -Values -Binding -Publish -Transport -Persist` (`s8-driver-steps.ps1:745-801`) with no `-ReadOutput`. `-Publish` is `New-VLiteS8EvidenceFixedPublisher $target $plan.requestSteps $evidenceSend $sleep` (`s8-evidence-store.ps1:467-479`), `-Binding` is the foundation's binding, `-Persist` is `New-VLiteS8LedgerWriter $ledgerPath` (`QDW:1930-1939`) | `& $Seams.RequestStep $Step $Values` (`s8-campaign.ps1:1284`); the campaign gates each step itself (`:1278`) |
+| `ReadOutput` | the composition: `Read-VLiteS8StepOutput $channel $job $execution $markers $notBeforeUtc $retention` (`s8-log-channel.ps1:406`) | `@{job; execution; markers; notBeforeUtc}` (`s8-campaign.ps1:1298`) |
+| `D9Step` | the composition: a closure over `Invoke-VLiteS8D9Step` (`s8-d9-step.ps1:254-372`; section 5.1) | `& $Seams.D9Step` with no argument, returning a map with an `acceptance` map (`s8-campaign.ps1:1907-1910`) |
+| `CollectLive` | the composition: a closure over `New-VLiteS8C4Live` (`s8-c4-evidence.ps1:1002-1039`; section 5.2) | the suffix's live stage in, a packet result with `Bytes` and `Ref` out, `Ref` naming exactly those bytes (`s8-campaign.ps1:1445-1449`; batch 80: the suffix's guard reads the packet's window from its bytes, `dd009-s8-campaign.md` section 15) |
 | `StepGate` | Run's gate: `New-VLiteS8RehearsalGate` over Run's window (`s8-rehearsal.ps1:191-209`), the gate phase 2 also takes | any name: `d9`, each request step, each fault |
-| `Retention` | `New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $evidenceSend $sleep) $RetentionCache` (`s8-c4-evidence.ps1:71-76`, `s8-evidence-store.ps1:440-447`), one instance for the whole composition, over Run's one refs cache (batch 80) | `{Publish, refs, artifacts, Cache}` |
+| `Retention` | `New-VLiteS8C4Retention (New-VLiteS8EvidencePublisher $target $evidenceSend $sleep) $RetentionCache` (`s8-c4-evidence.ps1:80-88`, `s8-evidence-store.ps1:458-465`), one instance for the whole composition, over Run's one refs cache (batch 80) | `{Publish, refs, artifacts, Cache}` |
 
 The composition builds its own log channel, `New-VLiteS8LogChannel $plan.logWorkspaceCustomerId $senders.Log $clock
 $sleep` (`s8-log-channel.ps1:292`). Phase 2's channel, retention and ledger writer are local to `Invoke-VLiteS8PhaseTwo`
-(`QDW:2401`, `:2433`, `:2409`), and none of them holds state the composition needs. A second ledger writer over the
-same file is safe, because each write is one append and flush (`QDW:1796-1805`). A second retention republishes
+(`QDW:2536`, `:2570`, `:2544`), and none of them holds state the composition needs. A second ledger writer over the
+same file is safe, because each write is one append and flush (`QDW:1930-1939`). A second retention republishes
 identical bytes through the store's 409 readback. Since batch 80 (coordinator ruling 1), Run makes one refs cache
 (`New-VLiteS8C4RefsCache`) and passes it to `Invoke-VLiteS8PhaseTwo` and to the composition as `-RetentionCache`, so
 the composition's retention, its live packets' collections included, finds what phase 2 retained, the foundation's
@@ -112,8 +112,8 @@ collection among it, as the first exact reference, with no store call (`dd009-s8
 - The read is retried like a console read: three GETs, 15 seconds apart, while there is no answer, a 408, a 429 or a
   5xx. A 200 without a string FQDN refuses `s8_run_composition_refused: successor`, as does running out of reads.
 - **`audience`** is `plan.documents['backend-trust'].json.audience`, the one writer audience in the documents (the QDW
-  suite's manifest, `qualify-disposable-writer.test.ps1:1333`).
-- The campaign then applies CR-I8-2's two checks itself (`s8-campaign.ps1:1663`, `s8-successor-route.ps1:22-43`).
+  suite's manifest, `qualify-disposable-writer.test.ps1:1465`).
+- The campaign then applies CR-I8-2's two checks itself (`s8-campaign.ps1:1808`, `s8-successor-route.ps1:22-43`).
 - S5 should confirm both sources (Q5).
 
 **`landed`.** The go record names what has landed. Today its schema `vlite.s8-go/1` holds only `modes`, `reviewed`
@@ -129,8 +129,8 @@ v9 field `landed`, which the operator would attest instead (Q4).
 
 **The archive target's retained bytes** (the candidate's `ArchiveTarget`). The bytes are drv's projected
 `archive-target-g1`: `[Text.UTF8Encoding]::new($false, $true).GetBytes((Get-VLiteS8TargetValue
-$plan.documents['archive-target'].json $binding.principals.drv.client_id))` (`s8-secrets.ps1:383-387`; drv's
-secret set, `:54`). They are retained as `application/json`.
+$plan.documents['archive-target'].json $binding.principals.drv.client_id))` (`s8-secrets.ps1:451-455`; drv's
+secret set, `:63`). They are retained as `application/json`.
 - **Why drv's bytes:** d9-accept runs in drv's request job. G compares the retained bytes with the target file this
   invocation connected with (`verify_target`, `trusted_invocation.rs:1293-1302`), and `connect` requires the binding's
   `archive_target_digest` to be that file's live digest (`:557-564`).
@@ -152,7 +152,7 @@ listing check reads them (`s8-capacity.ps1:555-571`), and retained as `applicati
 **The validity window** (`ValidFrom`, `Expires`, in ms). G checks `valid_from <= now < expires` at D9
 (`src/server/failover_suffix/qualification.rs:974-976`). It checks it again at the suffix's qualification: the
 acceptance time inside the window (`:735-736`), and `now < expires` after its live reads (`:1103`). Proposed:
-- `ValidFrom` = the composition's clock minus 300 s, the go's skew allowance (`s8-go.ps1:6`), so a harness clock ahead
+- `ValidFrom` = the composition's clock minus 300 s, the go's skew allowance (`s8-go.ps1:8`), so a harness clock ahead
   of drv's doesn't make the candidate not yet valid;
 - `Expires` = the window's end (phase 1's baseline `capturedAtUtc` plus `limits.activeSeconds` in whole seconds, as
   Run's R7 floors it once (section 4.2), the rehearsal's ruling 12, `s8-rehearsal.ps1:171-189`) plus drv's
@@ -173,15 +173,15 @@ G sets no maximum length (Q7).
 
 | Input | Source |
 |---|---|
-| `Binding` | `phase2.foundation.binding` (`s8-foundation.ps1:116`); it must equal `New-VLiteS8FoundationExpected`'s binding (`:82-101`), which the composition checks |
+| `Binding` | `phase2.foundation.binding` (`s8-foundation.ps1:117`); it must equal `New-VLiteS8FoundationExpected`'s binding (`:82-101`), which the composition checks |
 | `ArchiveTarget` | the retained drv target bytes (section 1.3) |
-| `Capacity` | `phase2.writerImageCapacity`'s `{file, measurement, approved_record}` references, published in phase 2 (`QDW:2436-2437`, `Publish-VLiteS8CapacityEvidence` `:2247`) |
+| `Capacity` | `phase2.writerImageCapacity`'s `{file, measurement, approved_record}` references, published in phase 2 (`QDW:2573-2574`, `Publish-VLiteS8CapacityEvidence` `:2381`) |
 | `S7` | W2's `s7_evidence` for kind `s7` (`s8-s7-provenance.ps1:443-446`), produced in-run (section 2) |
 | `Prerequisites` | W3's `prerequisites`, s2-c, s3-b2 and cr-s4-1 in G's order (`s8-d9-prerequisites.ps1:111-128`), produced in-run (section 2) |
 | `WpB1` | in-run from phase 2's checkpoint (section 2.6) |
 | `C4` | `{foundation = phase2.foundation.packet, foundation_digest = phase2.foundation.digest, binding_digest = Get-VLiteS8C4Tagged 'vlite.s8-c4-binding/1' (Get-VLiteS8C4CanonicalBytes $binding), producer_policy_approval = phase2.checkpoint.policyApproval}`; the candidate checks each (`s8-d9-candidate.ps1:187-195`) |
 | `AcceptorPolicy`, `AcceptorPolicyBytes` | W1b at the candidate, retained (section 1.3) |
-| `ProducerPolicyBytes` | `Read-VLiteS8ProducerPolicy $inputs.producerPolicyApproval` (`QDW:342`), the bytes B-POLICY has already checked against the running producer (`QDW:1166`) |
+| `ProducerPolicyBytes` | `Read-VLiteS8ProducerPolicy $inputs.producerPolicyApproval` (`QDW:376`), the bytes B-POLICY has already checked against the running producer (`QDW:1294`) |
 | `ValidFrom`, `Expires` | section 1.3 |
 | `Clock` | Run's clock, in Unix ms |
 
@@ -197,7 +197,7 @@ G sets no maximum length (Q7).
   and then its run, job and log (`:289`, `:302`, `:312`), through `read_evidence` over the invocation's evidence store
   (`trusted_invocation.rs:756-780`).
 - **That container exists only once phase 2 creates it.** The run actor writes it only after its grant takes effect
-  (`QDW:2429-2433`). The store assigns an ETag at PUT time, so no ETag can be known beforehand.
+  (`QDW:2564-2570`). The store assigns an ETag at PUT time, so no ETag can be known beforehand.
 
 So W2's and W3's records, and the candidate fields built from them, can only be made inside Run, after phase 2's
 foundation. What can be fixed beforehand is their input: the CI run's exact GitHub bytes.
@@ -224,7 +224,7 @@ GitHub token. The producers are unchanged and still make every check they make t
 `captured_unix_ms` is the capture's time, which the capture document records, because Run's producers take a clock that
 returns it. G only checks its format (`d9_readers/s7.rs:101`; `s7_tests.rs:771-773`).
 
-The pinned capture is also bound into the binding: v9's canonical bytes are phase 2's plan (`QDW:2374`), which the
+The pinned capture is also bound into the binding: v9's canonical bytes are phase 2's plan (`QDW:2509`), which the
 checkpoint retains as the binding's `phase2_plan` (C3).
 
 ### 2.3 The capture (before Run)
@@ -232,19 +232,19 @@ checkpoint retains as the binding's `phase2_plan` (C3).
 - **Who and when.** The operator runs it after the go SHA's CI run has finished, with the four W1b jobs successful in
   one attempt: `ha-azurite` for `s7`, and `ha-s2-c`, `ha-s3-b2` and `ha-cr-s4-1` for the capabilities
   (`src/server/tenant_provisioning/d9_readers/s8-acceptor-policy.json`, `s7` and `capabilities`). It runs before
-  s8-inputs v9 is written, within the go's 72 hours (`s8-go.ps1:5`).
+  s8-inputs v9 is written, within the go's 72 hours (`s8-go.ps1:7`).
   - W2 admits only a push or `workflow_dispatch` run (`s8-s7-provenance.ps1:19-21`, `:40`), and `ci.yml` runs on push
     only for `main` (`.github/workflows/ci.yml:3-7`). So an HA go's run is a `workflow_dispatch` on the go's ref, never
     a pull request's run.
   - `scripts/ci_policy.py` routes a `workflow_dispatch` run as full CI (`:115-133`), so the HA jobs run.
 - **Identity.** The operator's GitHub identity, through `gh auth token --hostname github.com`. That is the GitHub
-  sender's live default (`s8-github-capture.ps1:54-60`), built only under the command line's live switch (`:47-53`,
-  `QDW:384`). It needs read access to the repository's actions. The token goes only to `api.github.com`; the log body
-  is fetched anonymously from the signed redirect (`s8-github-capture.ps1:228-229`). No Azure call is made.
+  sender's live default (`s8-github-capture.ps1:57-63`), built only under the command line's live switch (`:50-56`,
+  `QDW:418`). It needs read access to the repository's actions. The token goes only to `api.github.com`; the log body
+  is fetched anonymously from the signed redirect (`s8-github-capture.ps1:231-232`). No Azure call is made.
 - **What it reads.** Exactly what W3 and then W2 (kind `s7`) request, over `ciEvidence`'s run and attempt:
-  - the jobs pages, at most 10 (`:174-202`);
-  - the run (`:210-213`);
-  - per kind, its job (`:214-218`), its log redirect, a 302 with one `Location` (`:219-227`), and its log (`:229`).
+  - the jobs pages, at most 10 (`:177-205`);
+  - the run (`:213-216`);
+  - per kind, its job (`:217-221`), its log redirect, a 302 with one `Location` (`:222-230`), and its log (`:232`).
 
   A request repeated with the same URL, step and anonymity is answered from its first answer, so each such key has one
   answer. Each kind asks for the jobs pages and the run again.
@@ -268,17 +268,17 @@ checkpoint retains as the binding's `phase2_plan` (C3).
 `@{ Send; Served; Refusals; Total }`. As built, `Total` is the capture's exchange count, which the unused-exchange
 check compares with `Served`.
 - **`Send`** has the live sender's signature, `param([string]$Url, [long]$MaxBytes, [string]$Step, [bool]$Anonymous)`
-  (`s8-github-capture.ps1:64`).
+  (`s8-github-capture.ps1:67`).
   - It answers a request whose URL, step and anonymity equal one exchange's, all compared ordinally, and only if
     `MaxBytes` equals the bound that exchange recorded. As built, this is stricter than "at least the body's length":
     the producers ask each step with a fixed bound (1 MiB, and 64 MiB for the log; `s8-github-capture.ps1:183-229` at
     this branch's head), so the same commit's producers ask the replay with the capture's bounds. Any other bound
     refuses `max bytes`.
-  - The answer is a new `[hashtable]`, as `Invoke-VLiteS8GitHubCapture` requires (`:145-148`):
+  - The answer is a new `[hashtable]`, as `Invoke-VLiteS8GitHubCapture` requires (`:148-151`):
     `@{ StatusCode; Body = <a copy of the bytes>; Headers = @{ 'Content-Type' = [string[]]; 'Location' = [string[]] } }`
-    These are the only two headers the producers read (`:154`, `:220`).
+    These are the only two headers the producers read (`:157`, `:223`).
 - **Any other request throws** a fixed text that never echoes the URL. `Invoke-VLiteS8GitHubCapture` reports it as
-  `s8_github_capture_refused: <step> sender` (`:134-144`). The replay records its own rule in `Refusals`, for
+  `s8_github_capture_refused: <step> sender` (`:137-147`). The replay records its own rule in `Refusals`, for
   `run.json`.
 - **After the producers,** every exchange must have been served, or the replay refuses
   `s8_github_replay_refused: unused exchange`. So the capture holds nothing the producers didn't ask for.
@@ -304,8 +304,8 @@ check compares with `Served`.
     follows one of the replay's own, ` (replay: <the replay's first rule>)` is appended.
 - **Producers, after the foundation** (gate `producers`, step C1). They are the same two calls over a fresh replay, with
   `-Publish` the composition's evidence publisher and `-PublishLog`
-  `New-VLiteS8EvidencePublisher $target $evidenceLogSend $sleep -Log` (`s8-evidence-store.ps1:440-447`). The log path
-  needs an evidence sender built with `-Log` (64 MiB, `text/plain`; `:78-79`, `:282-293`): a third sender beside phase
+  `New-VLiteS8EvidencePublisher $target $evidenceLogSend $sleep -Log` (`s8-evidence-store.ps1:458-465`). The log path
+  needs an evidence sender built with `-Log` (64 MiB, `text/plain`; `:78-79`, `:297-310`): a third sender beside phase
   2's two (section 4.2).
   - Each kind publishes its run, job, log and result. The run's bytes are the same for all four kinds, and their
     republish reuses the object.
@@ -316,7 +316,7 @@ check compares with `Served`.
 
 - **`artifact`** is `phase2.checkpoint.seedAuthorization`, the seed authorization the checkpoint retained. G requires it
   to equal the C4 foundation's `seed_authorization` exactly (`qualification.rs:1010`), and the foundation was taken
-  with that same reference (`s8-foundation.ps1:112`). It must also be WP-B1's proof object by raw SHA-256
+  with that same reference (`s8-foundation.ps1:113`). It must also be WP-B1's proof object by raw SHA-256
   (`dd009-s3-d9-p4.md:24-25`).
 - **`semantic_digest`** is `{protocol = 'vlite.wp-b1-approval/1', value = SHA-256 of the exact ASCII bytes
   {"schema":"vlite.seed-no-readers-approval/1","mode":"absent"}}` (`dd009-s3-d9-p4.md:26`). Those bytes are the
@@ -328,15 +328,15 @@ No CI input, no producer run and no live read: the composition builds it from ph
 
 | Where | Refusal |
 |---|---|
-| The capture, the GitHub sender | `s8_github_capture_refused: <step> <request,token,body,oversized,deadline,sender,...>` (`s8-github-capture.ps1:9-11`, `:133-151`) |
+| The capture, the GitHub sender | `s8_github_capture_refused: <step> <request,token,body,oversized,deadline,sender,...>` (`s8-github-capture.ps1:12-14`, `:136-154`) |
 | W2 | `s8_s7_refused: <rule>`; a publisher's refusal as `<rule> publish (s8_evidence_refused: ...)` (`s8-s7-provenance.ps1:27`, `:371-382`) |
 | W3 | `s8_prerequisites_refused: <rule>`, or `<kind>: <W2's message>` (`s8-d9-prerequisites.ps1:19-20`, `:122`) |
 | The replay (new) | `s8_github_replay_refused: <rule>`, for the capture's integrity and unused exchanges |
 | Run's pre-check (new) | `s8_run_refused: ci evidence: <message>`, before any Azure call |
 | The composition (new) | `s8_run_composition_refused: <rule>` (archive target, binding, successor, foundation readback, ...), before the campaign's first call |
 | The candidate | `s8_d9_candidate_refused: <rule>` (`s8-d9-candidate.ps1:22-24`) |
-| D9 | `s8_d9_step_refused: <rule>` before a write, or `s8_d9_step_stopped: ...` (`s8-d9-step.ps1:60-62`, `:336-343`) |
-| The campaign | `s8_campaign_refused: <name>` before its first call, or `s8_campaign_stopped: <at>: <message>` (`s8-campaign.ps1:1631-1672`, `:1835-1884`) |
+| D9 | `s8_d9_step_refused: <rule>` before a write, or `s8_d9_step_stopped: ...` (`s8-d9-step.ps1:61-63`, `:364-371`) |
+| The campaign | `s8_campaign_refused: <name>` before its first call, or `s8_campaign_stopped: <at>: <message>` (`s8-campaign.ps1:1776-1817`, `:1983-2032`) |
 
 ## 3. s8-inputs version 9
 
@@ -344,15 +344,15 @@ The delta from version 8:
 - **`version` 9.** `Test-VLiteS8Inputs` requires 9 (`QDW:1135-1137` reads 8 today), and the suites' golden manifests
   change with it.
 - **One new optional top-level field, `ciEvidence`.** It joins the admitted fields the way `producerPolicyApproval` does
-  (`QDW:1132-1134`).
+  (`QDW:1253-1257`).
   - It has exactly the members `repository`, `runId`, `attempt` and `capture`, admitted ordinally. QDW is still in
     s8-ordinal's pending list, so the new code compares with `String.Equals` and `Ordinal`, not `-cnotin`.
   - `repository` matches `\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z`, without a `.` or `..` segment
-    (`Get-VLiteS8GitHubRoot`, `s8-github-capture.ps1:33-41`).
+    (`Get-VLiteS8GitHubRoot`, `s8-github-capture.ps1:36-44`).
   - `runId` and `attempt` are JSON integers from 1 to 2^53-1: no string, float or boolean
-    (`ConvertTo-VLiteS8GitHubNumber`, `:13-25`).
+    (`ConvertTo-VLiteS8GitHubNumber`, `:16-28`).
   - `capture` has exactly `{path, sha256}`. It is read with `Read-VLiteS8RecordBytes` relative to the run folder, and
-    its SHA-256 is over the capture document's exact bytes (`QDW:429-438`).
+    its SHA-256 is over the capture document's exact bytes (`QDW:463-472`).
 - **Run requires `ciEvidence`.** Without it, Run names the reason (`s8_run_refused: ciEvidence is required for Run`), as
   it names the missing approval (`QDW:3421-3423`). Plan, Rehearsal, Postflight and Cleanup admit a manifest with or
   without it, and Plan checks its record hash.
@@ -367,7 +367,7 @@ The delta from version 8:
 
 ### 4.1 The load list
 
-QDW adds two dot-sources after `s8-campaign-seams.ps1` (`QDW:3499`), in the literal form W1a's closure admits
+QDW adds two dot-sources after `s8-campaign-seams.ps1` (`QDW:3757`), in the literal form W1a's closure admits
 (`s8-producer-policy.ps1:86-104`):
 - `s8-run-composition.ps1` (new, S3). It loads `s8-d9-step.ps1`, which loads `s8-d9-candidate.ps1`, then
   `s8-d9-prerequisites.ps1`, then `s8-s7-provenance.ps1`, then `s8-github-capture.ps1`;
@@ -375,24 +375,24 @@ QDW adds two dot-sources after `s8-campaign-seams.ps1` (`QDW:3499`), in the lite
 
 This changes three other things:
 - **W1a's producer closure grows** by these seven modules, beyond batch 73's own additions, so W1a is regenerated in
-  the same batch. The approval's commit must then be at or after it (B-POLICY, `QDW:1163-1166`).
+  the same batch. The approval's commit must then be at or after it (B-POLICY, `QDW:1291-1294`).
 - **Both new modules join s8-ordinal's `$scanned` list in the same commit, never `$pending`.** They must pass the
   ordinal scan, under the coordinator's rule that `$pending` only shrinks (`dd009-s8-ordinal.md`).
 - **D3 still applies.** Neither new module names the seed's staging receipt in code
-  (`qualify-disposable-writer.test.ps1:457-473`).
+  (`qualify-disposable-writer.test.ps1:469-482`).
 
 ### 4.2 Run's sequence
 
 As built: `Invoke-VLiteS8RunMode` in `s8-run-mode.ps1` (S3; the coordinator moved it from the CI child to S3 on
 2026-12-07), modelled on `Invoke-VLiteS8Rehearsal` (`s8-rehearsal.ps1:443-602`). Every live part is one of 17 seams
-(`$script:VLiteS8RunSeamNames`, `s8-run-mode.ps1:83`) or an existing function, so QDW's `-Mode Run` only calls it and
+(`$script:VLiteS8RunSeamNames`, `s8-run-mode.ps1:87`) or an existing function, so QDW's `-Mode Run` only calls it and
 prints its result. The cites below to `s8-run-mode.ps1` are at this branch's head.
 
 **Before any Azure call.** A refusal here returns `S8_REFUSED` with `azureCalls=0`, writes nothing, and exits 1.
 - **R0.** `-AttestExclusiveResourceGroup` is required (`s8-rehearsal.ps1:450`), and so is an ARM transport.
-- **R1. Run's wiring check** (`Assert-VLiteS8RunModeWired`, `:113`), as `Assert-VLiteS8RehearsalWired` checks the
-  rehearsal's (`s8-rehearsal.ps1:79-94`). `$script:VLiteS8RunNeeds` (`:88`) lists, per seam, the functions its default calls, and under
-  `Run` those Run calls itself; `$script:VLiteS8RunParameters` (`:99`) lists the parameters Run passes each by name,
+- **R1. Run's wiring check** (`Assert-VLiteS8RunModeWired`, `:117`), as `Assert-VLiteS8RehearsalWired` checks the
+  rehearsal's (`s8-rehearsal.ps1:79-94`). `$script:VLiteS8RunNeeds` (`:92`) lists, per seam, the functions its default calls, and under
+  `Run` those Run calls itself; `$script:VLiteS8RunParameters` (`:103`) lists the parameters Run passes each by name,
   phase 2's and the composition's through their splatted arguments' keys. A replaced seam needs nothing. Unless the
   Composition seam is replaced, the composition's own wiring (`Assert-VLiteS8RunCompositionWired`) joins it, every
   missing name in one refusal. The suite derives both tables from the module's syntax tree and pins them.
@@ -402,28 +402,28 @@ prints its result. The cites below to `s8-run-mode.ps1` are at this branch's hea
     as a file or a folder (ruling 13). A Run takes its own run ID.
   - The coordinator's addition: the folder must be short enough for the export at R13, which refuses a local path over
     240 characters (`s8-evidence-export.ps1:235`), only after the campaign. `Get-VLiteS8RunExportPathLength`
-    (`s8-run-mode.ps1:238`) builds the longest path the export could write, as the exporter builds it: the last export
+    (`s8-run-mode.ps1:242`) builds the longest path the export could write, as the exporter builds it: the last export
     folder the run can take (`export-99`, `s8-rehearsal.ps1:50`, `:311-322`), `s8-evidence-export`, `blobs`, then the
-    longest name the evidence container is written under (`Get-VLiteS8RunEvidenceNames`, `s8-run-mode.ps1:218`). That
+    longest name the evidence container is written under (`Get-VLiteS8RunEvidenceNames`, `s8-run-mode.ps1:222`). That
     name is a revocation marker, `s8/control/v1/revoked/<64 hex>.json` (`s8-evidence-store.ps1:95-98`), so 127
     characters follow the folder. A folder of up to 113 characters fits, and a longer one refuses
-    (`s8-run-mode.ps1:330-331`). A folder like `Q:\vlite-s8-runs\<run ID>` is 29.
+    (`s8-run-mode.ps1:354-355`). A folder like `Q:\vlite-s8-runs\<run ID>` is 29.
 - **R3. `Test-VLiteS8Inputs`** (v9's admission is S7a's, merged here from `7f0eb0f5`), then the approval and
   `ciEvidence`, each by its exact name (`Test-VLiteS8RunModeMember`, ordinal), then W1a's bytes at the approval's
   commit (`Read-VLiteS8ProducerPolicy`). The refusals are `$script:VLiteS8NoPolicyStart` and S7a's text,
   `s8_run_refused: ciEvidence is required for Run`, which the suite pins to QDW's `$script:VLiteS8NoCiEvidence`.
 - **R4. W1b's listing** (`Assert-VLiteS8CapacityListed`). It refuses a draft W1b, Q10's one status check (section 9).
-  Then W1b's exact bytes from the same blob (`Read-VLiteS8RunAcceptorPolicy`, `:197`, `git cat-file blob` at
+  Then W1b's exact bytes from the same blob (`Read-VLiteS8RunAcceptorPolicy`, `:201`, `git cat-file blob` at
   `<candidate>:<the acceptor policy's path>`), since the listing returns nothing.
-- **R5. The go for Run** at the candidate, through Run's own Go seam (`:151`): `Test-VLiteS8Go -Mode 'Run'` at
+- **R5. The go for Run** at the candidate, through Run's own Go seam (`:155`): `Test-VLiteS8Go -Mode 'Run'` at
   `candidateSha`, the HEAD that R3's `Test-VLiteS8Inputs` and the live gate both check. QDW's live gate
   (`Assert-VLiteS8LiveGo`) discards `Test-VLiteS8Go`'s map, so R5 can't take `landed` from it (the coordinator's R5
   constraint, from S2's landed-chain probe).
-  - `landed` is go v2's (Q4; S7a's `d4bdc4dc`), a `[string[]]` in the map. `Assert-VLiteS8RunModeLanded` (`:254`)
+  - `landed` is go v2's (Q4; S7a's `d4bdc4dc`), a `[string[]]` in the map. `Assert-VLiteS8RunModeLanded` (`:258`)
     refuses anything else, then admits each name by the campaign's own check (`New-VLiteS8CampaignRows`), the check the
     composition repeats at C0. Order and uniqueness are the go record's.
-  - The check returns nothing. Run takes the map's own list (`:354`) to `run.json` (`:389`) and the composition's
-    `-Landed` (`:438`), never through a function's return, where none would become `$null` (which the campaign refuses)
+  - The check returns nothing. Run takes the map's own list (`:378`) to `run.json` (`:415`) and the composition's
+    `-Landed` (`:464`), never through a function's return, where none would become `$null` (which the campaign refuses)
     and one name a bare string. The suite pins `[]`, `[K2b]` and `[K2b, S5 slice E]` through the real `Test-VLiteS8Go`
     on both shells.
 - **R6. The CI evidence pre-check** (section 2.5): `Read-VLiteS8GitHubCapture` over v9's `ciEvidence`, then
@@ -434,14 +434,14 @@ prints its result. The cites below to `s8-run-mode.ps1` are at this branch's hea
     and `cleanupSeconds`, and the gate (`New-VLiteS8RehearsalGate`, `s8-rehearsal.ps1:191-209`).
   - `limits.activeSeconds` is floored once (`ConvertTo-VLiteS8RehearsalSeconds`), and a floor outside 1 to 28800 s,
     the composition's C0 range (`$script:VLiteS8RunCompositionActiveMax`), refuses `s8_run_refused: limits.activeSeconds`
-    here, before any Azure call (`s8-run-mode.ps1:362-365`). The gate, the composition's `-ActiveSeconds` and `run.json`
+    here, before any Azure call (`s8-run-mode.ps1:386-389`). The gate, the composition's `-ActiveSeconds` and `run.json`
     take that one `[long]`. This is B2's fix for the coordinator's review of `20c4020c` (Medium). JSON's `28800.0` reads
     as a `[double]` on pwsh and a `[decimal]` on 5.1, and R3 admits either. Before B2, the composition read the raw value
     again and refused it as `window`, after phase 2 had run live.
   - The senders for Run: phase 2's log and evidence pair from `$script:VLiteS8PhaseTwoSenders`, whose keys the suite
-    pins (`qualify-disposable-writer.test.ps1:4874`). The third, the `-Log` evidence sender, comes from its own Run
+    pins (`qualify-disposable-writer.test.ps1:5950`). The third, the `-Log` evidence sender, comes from its own Run
     seam (`EvidenceLogSender`), so that pin is unchanged.
-  - The run-actor probe for Run (`QDW:1986-1994`).
+  - The run-actor probe for Run (`QDW:2120-2128`).
 - **R8.** `notBeforeUtc` is read from the clock and must be a UTC `DateTime`. It sends nothing, so it sits before the
   first Azure call, and a clock without UTC refuses `s8_run_refused: clock` with `azureCalls=0`.
 
@@ -449,7 +449,7 @@ prints its result. The cites below to `s8-run-mode.ps1` are at this branch's hea
 writes `rehearsal.json` (`:596-601`). An unforeseen failure is a reason, and `run.json` keeps it as `unexpected`.
 - **R9. Phase 2** runs without `-AllowNoProducerPolicy`, with the gate, the attestation and the probe.
   - Its planned stop is exactly `$script:VLiteS8AfterFoundation` (`s8-foundation.ps1:39`), thrown after
-    `Assert-VLiteS8FoundationCandidate` (`QDW:2488-2489`).
+    `Assert-VLiteS8FoundationCandidate` (`QDW:2625-2626`).
   - `Get-VLiteS8RehearsalStopKind` names it `foundation` when there is an approval (`s8-rehearsal.ps1:211-221`).
   - Any other stop is unplanned, and so is phase 2 returning without one.
 - **R10. `phase2-result.json`**, written as the rehearsal writes it (`:513`). Unless it is persisted, the stop is
@@ -469,7 +469,7 @@ writes `rehearsal.json` (`:596-601`). An unforeseen failure is a reason, and `ru
   whole gate sequence. A throw starting `s8_campaign_stopped: ` (compared ordinally) is the campaign `stopped`; any
   other throw, the composition's refusals and gate stops among them, is `refused`; a return is `done`.
 - **R12. `campaign.json`**, written whenever R11 started. It holds the composition's record and `Result.campaign` (rows,
-  steps, transfer, `d9At`, stop), which the campaign fills as it goes (`s8-campaign.ps1:1685-1690`).
+  steps, transfer, `d9At`, stop), which the campaign fills as it goes (`s8-campaign.ps1:1831-1836`).
 - **R13. The export and cleanup** always follow once phase 2 has started.
   - A stop that left no phase-2 ledger, or no plan in phase 2's result, leaves only phase 1's ACR: `cleanup` is
     `phase-1-only`, and `run.json` names `-Mode Cleanup` with phase 1's files.
@@ -487,17 +487,17 @@ ran its probes clean before Run. The residual is recorded below.
 
 ### 4.3 Outcomes
 
-Every result prints `qualification=INCOMPLETE` (`QDW:3462`). The rows are evidence for review, not a verdict the
+Every result prints `qualification=INCOMPLETE` (`QDW:3686`). The rows are evidence for review, not a verdict the
 harness prints.
 
 | Where Run ends | Files | Export and cleanup | Status | Exit |
 |---|---|---|---|---|
 | A refusal at R0-R8 | none | none: nothing exists | `S8_REFUSED`, `azureCalls=0` | 1 |
-| Phase 2 stops before its foundation, or its foundation is not CANDIDATE (`s8-foundation.ps1:38`, `:119-126`) | `phase2-result.json`, `run.json` | yes, or phase-1-only (`s8-rehearsal.ps1:567-572`) | `S8_RUN_STOPPED`, `stop=unplanned` | 1 |
+| Phase 2 stops before its foundation, or its foundation is not CANDIDATE (`s8-foundation.ps1:38`, `:120-127`) | `phase2-result.json`, `run.json` | yes, or phase-1-only (`s8-rehearsal.ps1:567-572`) | `S8_RUN_STOPPED`, `stop=unplanned` | 1 |
 | `phase2-result.json` was not persisted | `run.json` | yes | `S8_RUN_STOPPED`, `stop=unplanned` | 1 |
 | The composition refuses (C1-C5) | all three | yes | `S8_RUN_STOPPED`, `campaign=refused` | 1 |
 | The campaign refuses (`s8_campaign_refused`) | all three | yes | `S8_RUN_STOPPED`, `campaign=refused` | 1 |
-| The campaign stops (`s8_campaign_stopped`; D9's stop is one) | all three, with its rows decided by the stop rule (`s8-campaign.ps1:1835-1884`) | yes | `S8_RUN_STOPPED`, `campaign=stopped` | 1 |
+| The campaign stops (`s8_campaign_stopped`; D9's stop is one) | all three, with its rows decided by the stop rule (`s8-campaign.ps1:1983-2032`) | yes | `S8_RUN_STOPPED`, `campaign=stopped` | 1 |
 | The campaign returns | all three | yes | `S8_RUN_DONE`, `campaign=done`, `rows=<count per status>` | with cleanup done and all three files persisted: 0 with no FAIL row, 2 with one or more (Q9); otherwise 1 |
 | Cleanup refuses, after any of the above | as above | `cleanup=refused` | as above | 1 |
 
@@ -512,11 +512,11 @@ As built, `Invoke-VLiteS8RunMode` returns a map the CI child's `Format-VLiteS8Re
   - `cleanup`: `not run`, `done`, `refused` or `phase-1-only`;
   - the SHA-256 of each file persisted: `phase2Result`, `campaignRecord` and `run`.
 
-**The exit code.** One function computes it: `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:286`).
+**The exit code.** One function computes it: `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:310`).
 - It is 0 or 2 only when all of these hold:
   - the status is `S8_RUN_DONE`, the stop `planned`, the campaign `done` and cleanup `done`, each compared ordinally;
   - all three SHA-256s are 64 lowercase hex;
-  - the rows are non-empty, and each is one of the campaign's statuses (`s8-campaign.ps1:52`) with a count of at least 1.
+  - the rows are non-empty, and each is one of the campaign's statuses (`s8-campaign.ps1:54`) with a count of at least 1.
 - Then it is 2 when a FAIL row is counted, and 0 otherwise.
 - Anything else is 1.
 
@@ -525,16 +525,16 @@ As built, `Invoke-VLiteS8RunMode` returns a map the CI child's `Format-VLiteS8Re
 ### 5.1 The D9 step
 
 `D9Step` is `{ Invoke-VLiteS8D9Step` followed by its arguments `}`, with `-Result` a map the composition holds, so a
-stop keeps its attempts (`s8-d9-step.ps1:264-265`):
+stop keeps its attempts (`s8-d9-step.ps1:270-272`):
 - `-Plan`, `-Ledger`, and `-Candidate`, which is `New-VLiteS8D9Candidate`'s result;
 - `-Binding` (the foundation's) and `-Retention`;
 - `-CollectLive` (section 5.2);
 - `-Publish` (the fixed-name publisher), `-Transport` and `-Persist`;
-- `-Channel` (the composition's), with no `-ReadOutput`, so each attempt reads from just before its start (`:313-314`);
+- `-Channel` (the composition's), with no `-ReadOutput`, so each attempt reads from just before its start (`:342-343`);
 - `-RequestStep`, a wrapper that runs the gate as `d9-attempt` and then calls `Invoke-VLiteS8RequestStep` with the same
-  named arguments (`:318-319`).
+  named arguments (`:346-347`).
 
-The campaign gates only before `D9Step` (`s8-campaign.ps1:1758`), but D9 starts up to its pool's two jobs
+The campaign gates only before `D9Step` (`s8-campaign.ps1:1906`), but D9 starts up to its pool's two jobs
 (`s8-driver-steps.ps1:126`), so each attempt takes its own gate (Q8).
 
 The D9 step's sends, per attempt:
@@ -544,34 +544,34 @@ The D9 step's sends, per attempt:
 - the live packet, retained (and republished);
 - the request step's nine commands;
 - d9's marker read: `vlite.dd009-d9-accepted/1` after a Succeeded execution, `vlite.dd009-d9-refused/1` otherwise
-  (`s8-d9-step.ps1:35-38`, `:153-172`).
+  (`s8-d9-step.ps1:36-39`, `:154-173`).
 
 ### 5.2 `CollectLive`'s two shapes
 
 | Caller | Call | Must return |
 |---|---|---|
-| the campaign's suffix | `& $Seams.CollectLive $stage`, the stage already built and republished by `New-VLiteS8C4SuffixLiveStage` (`s8-campaign.ps1:1327`; `s8-c4-evidence.ps1:846-856`) | an IDictionary with `Bytes` and `Ref`, `Ref` naming exactly those bytes: `New-VLiteS8C4Live`'s packet result (`s8-c4-evidence.ps1:890-899`) |
-| D9 | `& $CollectLive` with no argument (`s8-d9-step.ps1:306-309`) | exactly one `byte[]` of 1 byte to 1 MiB, fresh each time: the composition builds `New-VLiteS8C4SeedPreflightStage $phase2.product $retention` (`s8-c4-evidence.ps1:834-844`), collects, and returns the packet's `Bytes` |
+| the campaign's suffix | `& $Seams.CollectLive $stage`, the stage already built and republished by `New-VLiteS8C4SuffixLiveStage` (`s8-campaign.ps1:1445`; `s8-c4-evidence.ps1:884-894`) | an IDictionary with `Bytes` and `Ref`, `Ref` naming exactly those bytes: `New-VLiteS8C4Live`'s packet result (`s8-c4-evidence.ps1:928-937`) |
+| D9 | `& $CollectLive` with no argument (`s8-d9-step.ps1:321-324`) | exactly one `byte[]` of 1 byte to 1 MiB, fresh each time: the composition builds `New-VLiteS8C4SeedPreflightStage $phase2.product $retention` (`s8-c4-evidence.ps1:872-882`), collects, and returns the packet's `Bytes` |
 
 Since batch 80 each caller checks the packet's window on its clock before its request step and collects again while
 it is stale, at most twice (`dd009-s8-d9-step.md`; `dd009-s8-campaign.md` section 15); the collector itself is
 unchanged.
 
 Both shapes wrap one collector, which calls
-`New-VLiteS8C4Live $state $expected $records $ledgerBytes $foundation $stage` (`s8-c4-evidence.ps1:964`), as the
+`New-VLiteS8C4Live $state $expected $records $ledgerBytes $foundation $stage` (`s8-c4-evidence.ps1:1002`), as the
 rehearsal builds its C4 collection (`s8-rehearsal.ps1:223-252`):
 - **`$state`** is
   `@{ Send = New-VLiteS8FoundationSend (New-VLiteS8RawReader $Transport); Publish = $retention.Publish; Cache = $retention.Cache }`
-  (`s8-foundation.ps1:59-71`, `QDW:2005-2010`; `Cache` since batch 80).
+  (`s8-foundation.ps1:59-71`, `QDW:2139-2144`; `Cache` since batch 80).
 - **`$expected`** is `New-VLiteS8FoundationExpected $plan $inputs $phase2` (`s8-foundation.ps1:82-101`), built once. Its
   binding must equal `phase2.foundation.binding` canonically, or the composition refuses `binding`.
 - **`$records` and `$ledgerBytes`** are read from the ledger file at each collection: `Get-VLiteS8LatestByResource
   (Read-VLiteS8Ledger ...)` and the file's bytes. That is the pair `Measure-VLiteS8C4Ledger` requires.
-- **`$foundation`** is `@{ Bytes; Artifacts = @{ <ledger raw_sha256> = <ledger bytes> } }` (`s8-c4-evidence.ps1:966`,
-  `:975-986`). Phase 2's result keeps only the packet's reference and digest (`s8-foundation.ps1:116`), so the
+- **`$foundation`** is `@{ Bytes; Artifacts = @{ <ledger raw_sha256> = <ledger bytes> } }` (`s8-c4-evidence.ps1:1004`,
+  `:1013-1024`). Phase 2's result keeps only the packet's reference and digest (`s8-foundation.ps1:117`), so the
   composition reads both back once:
   - the packet, with `Read-VLiteS8EvidenceObject $target $phase2.foundation.packet $evidenceSend`
-    (`s8-evidence-store.ps1:463-486`, which checks the exact name, length, SHA-256, ETag and content type);
+    (`s8-evidence-store.ps1:481-504`, which checks the exact name, length, SHA-256, ETag and content type);
   - then the packet's `ledger` reference, in the same way, after the packet's tagged digest is checked against
     `phase2.foundation.digest`.
 
@@ -581,10 +581,10 @@ rehearsal builds its C4 collection (`s8-rehearsal.ps1:223-252`):
 
 | Requests | Listed by Plan today | Admitted by scope today |
 |---|---|---|
-| The request steps' commands (d9, xfer, work, stage and suffix, per (step, n)) | yes, in phase 2's list (`s8-plan-commands.ps1:537-563`, `:604`) | yes |
-| The campaign's own (ArmGet, ReadReplicas, Fault, ReadConsole, ReadOutput for work, stage and suffix, its three publishes) | yes, `campaign=` (`s8-campaign.ps1:1926-1990`) | yes, `-Campaign` (`s8-plan-commands.ps1:861-872`) |
-| **d9's marker reads**, two markers on each d9 job | **no** | **no**: `Get-VLiteS8CampaignScopeQueryUrls` (`:734-781`) has no d9 template |
-| Each live C4 collection: the foundation's reads, its scan objects, the live ledger and packet; up to 2 for D9 and up to 3 for the suffix | no: the campaign's list defers them to "their owners' listed commands" (`s8-campaign.ps1:1930-1931`) | the reads yes with the approval (`s8-plan-commands.ps1:842-846`); the objects yes (`:832`) |
+| The request steps' commands (d9, xfer, work, stage and suffix, per (step, n)) | yes, in phase 2's list (`s8-plan-commands.ps1:541-567`, `:608`) | yes |
+| The campaign's own (ArmGet, ReadReplicas, Fault, ReadConsole, ReadOutput for work, stage and suffix, its three publishes) | yes, `campaign=` (`s8-campaign.ps1:2074-2138`) | yes, `-Campaign` (`s8-plan-commands.ps1:908-922`) |
+| **d9's marker reads**, two markers on each d9 job | **no** | **no**: `Get-VLiteS8CampaignScopeQueryUrls` (`:760-792`) has no d9 template |
+| Each live C4 collection: the foundation's reads, its scan objects, the live ledger and packet; up to 2 for D9 and up to 3 for the suffix | no: the campaign's list defers them to "their owners' listed commands" (`s8-campaign.ps1:2078-2079`) | the reads yes with the approval (`s8-plan-commands.ps1:889-893`); the objects yes (`:879`) |
 | D9's publishes (the candidate, the stages' republishes, the live packets) | no | yes (objects) |
 | The producers' publishes: per kind its run, job, log (`text/plain`) and result | no | yes (objects) |
 | The composition's publishes (W1b, the archive target, the binding) and readbacks (the foundation packet and its ledger) | no | yes (objects) |
@@ -596,16 +596,16 @@ rehearsal builds its C4 collection (`s8-rehearsal.ps1:223-252`):
 - **S3:** `Get-VLiteS8RunCompositionCommands $Plan`, a pure function of the plan, in the module's style. It lists every
   row marked "no" above:
   - each live collection through `Get-VLiteS8FoundationScanList` (`s8-plan-commands.ps1:423`);
-  - each publish through `Get-VLiteS8PublishCommands` (`:264-275`);
+  - each publish through `Get-VLiteS8PublishCommands` (`:268-279`);
   - the d9 reads, through `Get-VLiteS8D9QueryUrls $Plan` (S3's, below), so the list and the scope share one builder
     (as built, at the CI child's request);
   - each with `step` set to `composition`, `producers`, `d9` or `suffix-live`, and with `when`.
 - **The CI child:**
   - QDW's Plan prints it as `composition=` after `campaign=` and checks it with `Assert-VLiteS8CommandScope -Campaign`.
     It prints the line only when the plan carries `producerPolicyApproval` (S7a's batch-74 hook): `-Campaign` admits the
-    foundation's C4 scans only with the approval (`s8-plan-commands.ps1:892`), and Run refuses without one at R3, so a
-    plan without it has nothing to list, and Plan prints what it printed before batch 74.
-  - `Format-VLiteS8Result` prints the new line (`QDW:3460-3485`).
+    foundation's C4 scans only with the approval (`s8-plan-commands.ps1:892-894`), and Run refuses without one at R3, so
+    a plan without it has nothing to list, and Plan prints what it printed before batch 74.
+  - `Format-VLiteS8Result` prints the new line (`QDW:3684-3727`).
 - **S3, as built (the coordinator's second batch-74 assignment), in `s8-plan-commands.ps1` at this branch's head:**
   - `Get-VLiteS8D9QueryUrls $Plan` (`:799`) returns d9's four templates: for each plan resource whose `requestStep` is
     exactly `d9` (ordinal), in plan order (d9-0, then d9-1), the accepted marker's read, then the refused marker's.
@@ -687,11 +687,11 @@ The rule throughout, as in batch 73:
 - the QDW suite: Run's sequence and the section 4.3 table over stubs, as the rehearsal's suite does (232 checks today);
 - v9's admission, with its golden manifests;
 - the post-seed lineage pin, which gains `s8-run-composition.ps1` and its one lineage reader
-  (`qualify-disposable-writer.test.ps1:2452-2462`), since the composition reads `product.scope.lineage` after the seed
+  (`qualify-disposable-writer.test.ps1:2915-2929`), since the composition reads `product.scope.lineage` after the seed
   step (decision 35(h) ruling 3);
 - the CLI's refusals for Run and Capture;
 - the new suites in `ci.yml`'s `ha-powershell` job: its pwsh legs already run every `*.test.ps1`
-  (`.github/workflows/ci.yml:595`), so only its 5.1 list (`:599-606`) gains them.
+  (`.github/workflows/ci.yml:595`), so only its 5.1 list (`:600-608`) gains them.
 
 ## 7. Write scope
 
@@ -734,9 +734,9 @@ All thirteen are ruled; section 9 records the rulings as built.
 12. **The foundation's bytes.** Read back from `s8-evidence` (proposed: two exact GETs, no QDW change), or kept in
     memory by phase 2?
 13. **The window's size.** Run's window opens at phase 1's baseline capture, as the rehearsal's does. Phase 2 and the
-    whole campaign must fit within `limits.activeSeconds`, at most 28800 s (`QDW:1326-1327`, `s8-scenarios.ps1:70`).
+    whole campaign must fit within `limits.activeSeconds`, at most 28800 s (`QDW:1456-1457`, `s8-scenarios.ps1:70`).
     The campaign's own waits are up to 900 s for a step's line, 900 s for readiness and 1200 s for the receipt
-    (`s8-campaign.ps1:878-880`). S8-01's four faults add their windows to those. Should Run's window open at phase 2's
+    (`s8-campaign.ps1:943-945`). S8-01's four faults add their windows to those. Should Run's window open at phase 2's
     start instead, or does the rehearsal's rule stand?
 
 ## 9. The coordinator's rulings, as built
@@ -746,15 +746,15 @@ The coordinator ruled on section 8 on 2026-12-07. Each ruling and where it is bu
 
 | Q | Ruling | As built |
 |---|---|---|
-| 1 | Accepted: capture beforehand, pin in v9's `ciEvidence`, replay inside Run with no network path and no GitHub token; the producers unchanged. Keep the unused-exchange refusal, the bodies pinned by SHA-256, and the signed redirect URL only in the owner-only run folder, never published | Replay: `New-VLiteS8GitHubReplaySender` (`:288-322`) answers only the pinned exchanges, `Assert-VLiteS8GitHubReplayUsed` (`:324-331`) refuses `unused exchange`, and `Read-VLiteS8GitHubCapture` (`:252-286`) checks each body file's SHA-256 and length. The producers publish only the run, job and log bodies and their results (`s8-github-capture.ps1:230`), and the composition's record keeps only the replay's counts and rules (`composition.replay`), so no URL leaves the run folder |
-| 2 | Capture is QDW `-Mode Capture` over `s8-capture-inputs` v1 (the CI child's CLI). No Azure call; the token only to api.github.com; create-only writes; a producer's refusal writes nothing | Replay: `Invoke-VLiteS8GitHubCaptureRun` (`:345-393`) is the core. It runs W3 then W2 over a recorder with dry publishers, checks the document with its own reader, then writes each distinct body (in SHA-256 order) and the document through `Write-VLiteS8EvidenceFile`; a refusal before that writes nothing. The CI child builds the live sender, which sends the token only to api.github.com (`s8-github-capture.ps1:228-229`) |
+| 1 | Accepted: capture beforehand, pin in v9's `ciEvidence`, replay inside Run with no network path and no GitHub token; the producers unchanged. Keep the unused-exchange refusal, the bodies pinned by SHA-256, and the signed redirect URL only in the owner-only run folder, never published | Replay: `New-VLiteS8GitHubReplaySender` (`:288-322`) answers only the pinned exchanges, `Assert-VLiteS8GitHubReplayUsed` (`:324-331`) refuses `unused exchange`, and `Read-VLiteS8GitHubCapture` (`:252-286`) checks each body file's SHA-256 and length. The producers publish only the run, job and log bodies and their results (`s8-github-capture.ps1:233`), and the composition's record keeps only the replay's counts and rules (`composition.replay`), so no URL leaves the run folder |
+| 2 | Capture is QDW `-Mode Capture` over `s8-capture-inputs` v1 (the CI child's CLI). No Azure call; the token only to api.github.com; create-only writes; a producer's refusal writes nothing | Replay: `Invoke-VLiteS8GitHubCaptureRun` (`:345-393`) is the core. It runs W3 then W2 over a recorder with dry publishers, checks the document with its own reader, then writes each distinct body (in SHA-256 order) and the document through `Write-VLiteS8EvidenceFile`; a refusal before that writes nothing. The CI child builds the live sender, which sends the token only to api.github.com (`s8-github-capture.ps1:231-232`) |
 | 3 | Capture requires the go for Run at the candidate (`Test-VLiteS8Go -Mode Run`) | The CI child's, before the core runs |
-| 4 | `landed` goes in go v2, which the coordinator attests, admitted only in a record naming Run | Run's R5 reads the go through its own Go seam, since QDW's live gate discards `Test-VLiteS8Go`'s map. It takes go v2's `landed`, which S7a's `Test-VLiteS8Go` returns as a `[string[]]`, refuses anything else, and admits each name by the campaign's own check, `New-VLiteS8CampaignRows` (`s8-campaign.ps1:819-821`). The map's own list then goes to `run.json` and the composition, never through a function's return (the coordinator's R5 constraint), pinned through the real go v2 for `[]`, `[K2b]` and `[K2b, S5 slice E]`. The composition repeats the name check at C0, before anything is sent (S2's cross-review F2), and passes `-Landed` into the Context unchanged: none is `@()`, never `$null` |
-| 5 | Ruled for S5: the FQDN is w0's `properties.configuration.ingress.fqdn` from a retained ArmGet before the campaign (3 GETs, 15 s apart); the audience is `documents['backend-trust'].json.audience`. The campaign's CR-I8-2 checks fail closed before any write | Composition C4, gate `successor`: `Read-VLiteS8RunCompositionSuccessor` (`:280-306`) reads w0 through the campaign's own `ArmGet`, so the read is retained. No answer, a 408, a 429 or a 5xx is read again 15 s later, three GETs in all, then refuses `successor unanswered`. Any other status, or a 200 without an FQDN of 1 to 253 printable characters at the exact-case members, refuses `successor`. The campaign builds the route at epoch 2 in its input check, before its first call (`s8-campaign.ps1:1660-1664`); the suite runs that real check over the composed Context |
+| 4 | `landed` goes in go v2, which the coordinator attests, admitted only in a record naming Run | Run's R5 reads the go through its own Go seam, since QDW's live gate discards `Test-VLiteS8Go`'s map. It takes go v2's `landed`, which S7a's `Test-VLiteS8Go` returns as a `[string[]]`, refuses anything else, and admits each name by the campaign's own check, `New-VLiteS8CampaignRows` (`s8-campaign.ps1:879-881`). The map's own list then goes to `run.json` and the composition, never through a function's return (the coordinator's R5 constraint), pinned through the real go v2 for `[]`, `[K2b]` and `[K2b, S5 slice E]`. The composition repeats the name check at C0, before anything is sent (S2's cross-review F2), and passes `-Landed` into the Context unchanged: none is `@()`, never `$null` |
+| 5 | Ruled for S5: the FQDN is w0's `properties.configuration.ingress.fqdn` from a retained ArmGet before the campaign (3 GETs, 15 s apart); the audience is `documents['backend-trust'].json.audience`. The campaign's CR-I8-2 checks fail closed before any write | Composition C4, gate `successor`: `Read-VLiteS8RunCompositionSuccessor` (`:280-306`) reads w0 through the campaign's own `ArmGet`, so the read is retained. No answer, a 408, a 429 or a 5xx is read again 15 s later, three GETs in all, then refuses `successor unanswered`. Any other status, or a 200 without an FQDN of 1 to 253 printable characters at the exact-case members, refuses `successor`. The campaign builds the route at epoch 2 in its input check, before its first call (`s8-campaign.ps1:1805-1809`); the suite runs that real check over the composed Context |
 | 6 | The archive target is drv's projected archive-target-g1 bytes, whose SHA-256 must equal `binding.archive_target_digest.value` before they are retained. w0's copy, or a trailing LF, refuses | Composition C2: `Get-VLiteS8RunCompositionArchiveTarget` (`:180-192`) projects with drv's client ID through `Get-VLiteS8TargetValue`, encodes strict UTF-8, and refuses `archive target` before `New-VLiteS8C4Artifact` retains anything; the suite pins that nothing is retained or published |
 | 7 | `ValidFrom` = now - 300 s; `Expires` = the window's end + drv's `replicaTimeout` + 300 s. Added: refuse if `Expires - ValidFrom` > 28800 + 6900 + 600 s | Composition C3: `Get-VLiteS8RunCompositionWindow` (`:232-241`), in whole milliseconds, over Run's R7 floor (`-ActiveSeconds`, B2). A span of exactly 36,300,000 ms is admitted and one 1 ms longer refuses. It also refuses an `Expires` at or before now, and a negative `ValidFrom`. `New-VLiteS8D9Candidate` gets a clock that returns the same now |
 | 8 | A `d9-attempt` gate before each D9 attempt | Composition C5: D9's `-RequestStep` is a wrapper that calls `& $Gate 'd9-attempt'`, then `Invoke-VLiteS8RequestStep` with the same named arguments |
-| 9 | Exit 0 = completed with no FAIL row; 2 = completed (the campaign returned, all three files persisted, cleanup done) with one or more FAIL rows; 1 = anything else. `qualification=INCOMPLETE` always | `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:286`), the one function the CI child calls (section 4.3) |
+| 9 | Exit 0 = completed with no FAIL row; 2 = completed (the campaign returned, all three files persisted, cleanup done) with one or more FAIL rows; 1 = anything else. `qualification=INCOMPLETE` always | `Get-VLiteS8RunModeExitCode` (`s8-run-mode.ps1:310`), the one function the CI child calls (section 4.3) |
 | 10 | Refuse a draft W1b at the pre-check (R4). The W1b approval is the coordinator's, in batch 74 | Already code: R4's `Assert-VLiteS8CapacityListed` (`QDW:3531`) refuses a draft before any Azure call, with `s8_capacity_refused: listing: W1b at candidateSha is not approved` (`s8-capacity.ps1:586`). R6 doesn't read W1b's status again |
 | 11 | No safety probes in Run, on condition that the same go's rehearsal (same candidate, same resource group) ran its probes clean before Run. Record the residual | Not S3's code: the condition is the go's and the CI child's. The residual is below |
 | 12 | Read the foundation back from s8-evidence, two exact GETs; no QDW change | Composition C3: `Read-VLiteS8RunCompositionFoundation` (`:250-278`) reads the packet with `Read-VLiteS8EvidenceObject` (its exact name, length, SHA-256, ETag and media type). Its tagged digest must be phase 2's, and `ConvertFrom-VLiteS8C4Packet` must give `vlite.s8-c4-foundation/1` and `CANDIDATE`. Then the packet's ledger is read the same way. A failure refuses `foundation readback: <what refused>`, keeping the store's own message (S2's cross-review F3); the store drops its sender's refusal unread (`s8-evidence-store.ps1:372-377`), so no token or URL reaches it |
@@ -763,15 +763,15 @@ The coordinator ruled on section 8 on 2026-12-07. Each ruling and where it is bu
 ### 9.1 The interface (agreed with the CI child)
 
 R1, Run's wiring check, checks these parameter names, so they are stable:
-- **`Invoke-VLiteS8RunMode`** (`s8-run-mode.ps1:311`) takes `-Inputs -InputRoot -LocalState -Transport -LedgerPath
+- **`Invoke-VLiteS8RunMode`** (`s8-run-mode.ps1:335`) takes `-Inputs -InputRoot -LocalState -Transport -LedgerPath
   -BaselinePath -AttestExclusiveResourceGroup`, and optionally `-Seams` (a test's) and `-Record` (a caller's map that
   receives `run.json`'s content). It returns the result of section 4.3, and never throws after R8.
-  - **`Get-VLiteS8RunModeExitCode $Result`** (`:286`) is Q9's exit code; **`Get-VLiteS8RunModeRows $CampaignRecord`**
-    (`:265`) the `rows=` counts.
-  - **`Assert-VLiteS8RunModeWired $Seams`** (`:113`) is R1, and **`Get-VLiteS8RunModeSeams $Seams`** (`:141`) the live
+  - **`Get-VLiteS8RunModeExitCode $Result`** (`:310`) is Q9's exit code; **`Get-VLiteS8RunModeRows $CampaignRecord`**
+    (`:269`) the `rows=` counts.
+  - **`Assert-VLiteS8RunModeWired $Seams`** (`:117`) is R1, and **`Get-VLiteS8RunModeSeams $Seams`** (`:145`) the live
     parts; an unknown seam name or a non-script-block refuses `s8_run_refused: seam <name>`.
-  - **`Get-VLiteS8RunExportPathLength $Folder`** (`:238`) is R2's export bound, over `Get-VLiteS8RunEvidenceNames`
-    (`:218`).
+  - **`Get-VLiteS8RunExportPathLength $Folder`** (`:242`) is R2's export bound, over `Get-VLiteS8RunEvidenceNames`
+    (`:222`).
 - **`Invoke-VLiteS8RunComposition`** (`s8-run-composition.ps1:308`) takes `-Inputs -Phase2 -LedgerPath -Transport
   -LogSend -EvidenceSend -EvidenceLogSend -Capture -AcceptorPolicy -ProducerPolicy -Landed -NotBeforeUtc -WindowStartUtc
   -ActiveSeconds -Gate -Clock -Sleep -Record`, and optionally `-Resolver`, `-RetentionCache` (batch 80) and
@@ -828,34 +828,34 @@ well-formed ETag refuses `image receipt etag`.
 most 28800 s (`:191-209`). It checks only when a named step starts, so a step admitted before the limit runs to its own
 end. Cleanup is outside the window, with its own 7200 s (`s8-cleanup.ps1:42`, ruling 12).
 
-**R.** R is drv's `replicaTimeout`. The inputs admit 300 to 14400 s (`QDW:1022`), and phase 2's probe and the request
-steps admit at most 6900 (`QDW:2272`, `s8-driver-steps.ps1:766`); `templates.ps1:901` defaults it to 1800. An
-execution's end is awaited for R + 300 s (`QDW:2296`, `s8-driver-steps.ps1:688`, `:791`). A log read makes 60 queries
+**R.** R is drv's `replicaTimeout`. The inputs admit 300 to 14400 s (`QDW:1050`), and phase 2's probe and the request
+steps admit at most 6900 (`QDW:2306`, `s8-driver-steps.ps1:766`); `templates.ps1:925` defaults it to 1800. An
+execution's end is awaited for R + 300 s (`QDW:2330`, `s8-driver-steps.ps1:688`, `:791`). A log read makes 60 queries
 15 s apart, so it waits at most 885 s (`s8-log-channel.ps1:104-105`, `:418-419`, `:475-476`).
 
 ### 10.1 Every wait at its cap
 
 | Part | Wait | Cap (s) |
 |---|---|---|
-| Phase 2 | five executions: the probe, seed, binding, control and report (`QDW:2518-2567`) | 5(R + 300) |
-| | three log reads: the probe's line (`QDW:2310`), and the binding's and the report's outputs | 2655 |
-| | drv's grants' floor (`QDW:2129`, `:2368-2394`) | 600 |
+| Phase 2 | five executions: the probe, seed, binding, control and report (`QDW:2553-2604`) | 5(R + 300) |
+| | three log reads: the probe's line (`QDW:2344`), and the binding's and the report's outputs | 2655 |
+| | drv's grants' floor (`QDW:2163`, `:2402-2428`) | 600 |
 | | the evidence container's readiness: 40 polls, 15 s apart (`s8-evidence-store.ps1:91-92`) | 585 |
 | | the preflight's log access: 3 attempts, 15 s apart (`s8-log-channel.ps1:132-133`) | 30 |
 | Composition | the successor: 3 GETs, 15 s apart (`s8-run-composition.ps1:72-73`) | 30 |
-| Campaign | rows 1 and 2's poll: 900 s, then one more 30 s poll (`s8-campaign.ps1:348-360`) | 930 |
-| | D9's start, 2U after their last read (`:1749`) | 11 |
+| Campaign | rows 1 and 2's poll: 900 s, then one more 30 s poll (`s8-campaign.ps1:375-387`) | 930 |
+| | D9's start, 2U after their last read (`:1897`) | 11 |
 | | D9: 2 attempts (pool 2, `s8-driver-steps.ps1:126`), each its execution and its marker read | 2(R + 300) + 1770 |
-| | xfer: 2 attempts (`s8-campaign.ps1:876`), each its execution and, after a Failed one, its refusal line (900 s and a poll, `:1129-1150`) | 2(R + 300) + 1860 |
-| | work: 2 attempts, each its execution, w0's readiness (900 s and a 2 s sample, `:1202-1235`) and its output | 2(R + 300) + 3574 |
+| | xfer: 2 attempts (`s8-campaign.ps1:941`), each its execution and, after a Failed one, its refusal line (900 s and a poll, `:1230-1251`) | 2(R + 300) + 1860 |
+| | work: 2 attempts, each its execution, w0's readiness (900 s and a 2 s sample, `:1304-1337`) and its output | 2(R + 300) + 3574 |
 | | stage: 2 attempts, each its execution, then its refusal line or its output | 2(R + 300) + 1860 |
 | | suffix: 1 attempt, its execution and its output | (R + 300) + 885 |
-| | S8-03's serving poll: 1200 s and a poll (`:1360-1391`) | 1230 |
+| | S8-03's serving poll: 1200 s and a poll (`:1500-1531`) | 1230 |
 | | S8-01, at `ed64cca4`: the first repetition's 2U wait (`:1602`, `:1609`); commit G's settle reads before the first fault, 10 s apart for at most 600 s from the repetition's start, so 61 reads and 60 sleeps (`:63-64`, `:664-676`; the first repetition only, `:1606-1611`); three restarts' windows, each 600 s and a 10 s poll (`:709-736`); scale-zero-one's deactivate wait (`:699-707`) and window; the sweep's poll (`:1621`) | 3691 |
 | Export | requests only, each within its 60 s timeout (`s8-evidence-export.ps1:119-120`); ungated, after the campaign (R13) | - |
 
 The sum is B(R) = (5R + 5370) + 30 + (9R + 18511) = 14R + 23911 s. That excludes the ARM operations, each awaited up
-to the transport's 1800 s (`s8-arm-transport.ps1:1085`, `:523-547`), and every request's own time:
+to the transport's 1800 s (`s8-arm-transport.ps1:1278`, `:705-725`), and every request's own time:
 - R = 300: 28,111 s, 689 s inside 28,800;
 - R = 1800: 49,111 s, 20,311 s over;
 - R = 6900: 120,511 s.
@@ -903,10 +903,10 @@ after it.
 
 Run's gates, in order:
 - phase 2's seventeen: start, preflight, capacity, provision, apps, probe, w0, gw, evidence, seed, seed-start, binding,
-  control, report, requestJobs, checkpoint and foundation (`QDW:2155-2156`);
+  control, report, requestJobs, checkpoint and foundation (`QDW:2189-2190`);
 - the composition's `producers`, `successor` and `campaign`;
-- in the campaign: `d9` (`s8-campaign.ps1:1758`), `d9-attempt` before each D9 attempt, each request step's attempt
-  (`xfer`, `work`, `stage` and `suffix`; `:1177`), and each S8-01 fault (`:1570`).
+- in the campaign: `d9` (`s8-campaign.ps1:1906`), `d9-attempt` before each D9 attempt, each request step's attempt
+  (`xfer`, `work`, `stage` and `suffix`; `:1278`), and each S8-01 fault (`:1714`).
 
 These run ungated:
 - the composition's C2 and C3, between `producers` and `successor`;
@@ -921,8 +921,8 @@ A spent window refuses the next gate with `s8_rehearsal_stop: the active window 
 - **At `producers`, `successor` or `campaign`,** the composition stops with the gate's message, which
   `Record.composition.stop` keeps (`campaign=refused`).
 - **At a campaign gate,** the campaign stops as `s8_campaign_stopped: <at>: s8_rehearsal_stop: ...`
-  (`s8-campaign.ps1:1836`). This holds for `d9-attempt` too: the D9 step doesn't catch its request step's throw
-  (`s8-d9-step.ps1:318`). The stop rule decides the rows: a FAIL stands, a row with evidence is INCOMPLETE, and a row
+  (`s8-campaign.ps1:1984`). This holds for `d9-attempt` too: the D9 step doesn't catch its request step's throw
+  (`s8-d9-step.ps1:346`). The stop rule decides the rows: a FAIL stands, a row with evidence is INCOMPLETE, and a row
   with none is NOT EXECUTED.
 
 In every case the export and cleanup follow (R13), and the exit is 1 (Q9).
