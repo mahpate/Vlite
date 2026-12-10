@@ -2588,51 +2588,54 @@ The owner authorised items 1–5 of the unblock list (items 1–4 are the decisi
   | GATE-006 | EX | Excluded from this deliverable: new opt-in tenants only, with no migration request or waiver. It remains required, unchanged, for any separately authorized existing-tenant migration. |
   | GATE-007 | NOT PASSED | Remaining: every applicable MEAS-001..007, proof and test disposition with independently checked raw manifests, failures, measurement uncertainty and cleanup; measured SLO proposals for workload, capacity, propagation, staleness, loss and recovery (the PRDs supply no numeric targets); the applicable feature TEST-001..016 and design TEST-001..015 plus real ACA storage, maintenance, clock, pause, partition, unknown-outcome, loss and isolation drills; current rehearsed runbooks for manual failover, restore, readers, pin recovery, control, keys, provisioning, cancel, retire, custody, unknown outcomes and exact cleanup; and a named independent gate-owner decision on the accepted technical evidence. |
 
-### Delivery record (draft, as of HA 45bec5b3)
+### {RUNE_DELIVERY_HEADING}
 
-**Draft, not a delivery declaration or gate acceptance.** The code baseline
-is `45bec5b3b3d6f30f8e882c7658e13a0d7f70ce35` (batch 72b); this interim
-refresh replaces the draft at `d38a57d3` (batch 32). All source paths, line
-numbers and CI counts in this section refer to that baseline unless a
-different historical SHA is explicitly named. Abbreviated
-`qualification-protocol.ps1`, `s8-*.ps1` and `*.test.ps1` paths are under
+**{RUNE_DELIVERY_STATUS}; not a gate acceptance, production release or
+activation.** The code baseline is
+`25367ee5708f13860be6534e1559b9c037aaef5a` (batch 81); batch 82, this final
+refresh, changes only documents. It replaces the draft at `45bec5b3` (batch
+72b), which replaced the one at `d38a57d3` (batch 32). All source paths,
+line numbers and CI counts in this section refer to that baseline unless a
+different historical SHA is explicitly named; each residuals table names the
+SHA its sources are cited at. Abbreviated `qualification-protocol.ps1`,
+`s8-*.ps1` and `*.test.ps1` paths are under
 `deploy/azure-container-apps/ha`. The D1-D12 dispositions and gate
 definitions immediately above remain authoritative; this is an evidence
 index, not a replacement contract. The previously recorded WP-B owner
-assignments are in docs commit `5dd63638`. WP-B1 and WP-B4 now exist at this
+assignments are in docs commit `5dd63638`. WP-B1 and WP-B4 exist at this
 baseline as fixture-tested modules (WP-B1, SOURCES and WP-B4 below); that is
 not production composition.
 
-Since this baseline, batches 73 to 78 have landed; go-1 (with go-1b), go-2
-and go-3 ran their rehearsals, and go-3 had no Run. go-4's Run, run B, did
-not qualify: the campaign refused at its own input check, before its first
-call, on a harness model mismatch, which batch 78 fixed. go-5's Run, run C,
-passed that check but did not qualify either: both of D9's attempts were
-refused because B's C4 live observation was stale, a harness timing
-mismatch whose fix is ruled for batch 80 (S8 campaign evidence, below).
-Gates stay **NOT PASSED** throughout.
+Since `45bec5b3`, batches 73 to 81 have landed. go-1 (with go-1b), go-2 and
+go-3 ran their rehearsals, and go-3 had no Run. go-4's Run, run B, did not
+qualify: the campaign refused at its own input check, before its first call,
+on a harness model mismatch, which batch 78 fixed. go-5's Run, run C, passed
+that check but did not qualify either: both of D9's attempts were refused
+because B's C4 live observation was stale, a harness timing mismatch, which
+batch 80 fixed. go-6's Run, run D, did not qualify either: batch 80's guard
+found D9's live packets fresh and B passed, but G refused both of D9's
+attempts because the D9 image receipt (W7) isn't retained, a harness gap,
+which batch 81 fixed. go-7's Run, run E, {RUNE_HEADLINE} (S8 campaign
+evidence, below). Gates stay **NOT PASSED** throughout.
 
-**Batch 77's recheck (docs only, at HA `c65a0865`, batch 76).** The D1-D12
-and named-gate tables were rechecked there: every status holds, and every
-code and document pointer in them reads the same text at `c65a0865`, except
-`dd009-s5-prefix.md`'s, now `:2189-2192`, and this PRD's own, which now give
-this version's lines. The checked integrated evidence and the residuals
-register's first table stay as of `45bec5b3`; the register's later tables
-and the S8 campaign evidence are batch 77's and batch 79's.
-
-**Batch 79's recheck (docs only, at HA `0a93895b`, batch 78).** Batch 78
-changed `s8-campaign.ps1`, three suites, W1a and three documents. No D1-D12
-or gate pointer names a line in any of them except D11's
-`dd009-s5-prefix.md:2189-2192`, which reads the same text at `0a93895b`;
-this PRD's own pointers give this version's lines.
+**Batch 82's refresh (docs only, at HA `25367ee5`).** Each row of the
+checked integrated evidence is re-derived from VLite CI 48441663368 and
+Dashboard UI 48441666972 at that SHA. Each code and document pointer in it,
+in the D1-D12 and named-gate tables and in the K1-K3 and CR-S4 entries
+below, reads, at the line given here, the text it cited at `45bec5b3`
+(`c65a0865` for D11's `dd009-s5-prefix.md`), except POWERSHELL's two
+`ci.yml` ranges, which give the `ha-powershell` job and its Windows
+PowerShell 5.1 list as they stand at this baseline; this PRD's own pointers
+give this version's lines. Batches 77 and 79 rechecked those tables at
+`c65a0865` and `0a93895b`.
 
 #### Checked integrated evidence
 
-| Key | Checked evidence at HA 45bec5b3 | Limit |
+| Key | Checked evidence at HA 25367ee5 | Limit |
 |---|---|---|
-| CI | [VLite CI 47719307785](https://github.com/mahpate/Vlite/actions/runs/47719307785): completed, success, on the exact full SHA above: **40 jobs, 42 check-runs, all successful** (aggregate `CI required` job `146319462132`). | Integrated regression evidence, not ACA qualification or a mutation replay. |
-| UI | [Dashboard UI 47719311738](https://github.com/mahpate/Vlite/actions/runs/47719311738): completed, success, same full SHA (jobs `146302979106` browser and `146302979299` memory mode). | UI regression evidence only. |
-| NATIVE | CI job `146303471773`, `native (ubuntu-latest, stable)`: Nextest `Summary [ 746.983s] 7137 tests run: 7137 passed (4 slow), 152 skipped`. The command is the all-feature workspace/all-target suite (`.github/workflows/ci.yml:144-146`). Each other leg is its own run of that suite: Ubuntu 1.89 `146303471737`, ARM stable `146303471750` and 1.89 `146303471850`, and Docker `146303471597` also report **7137 passed, 152 skipped**; macOS stable `146303471721` and 1.89 `146303471754` report **7090 passed, 152 skipped**. Windows runs it in three hash shards (`ci.yml:270`), with the same passed/skipped on both toolchains: shard 1 **2344/4776**, shard 2 **2445/4675**, shard 3 **2291/4829** (stable `146303471742`, `146303471759`, `146303471717`; 1.89 `146303471704`, `146303471767`, `146303471712`). The native `windows-latest` legs run no Nextest (`ci.yml:143-146`). | The skipped tests are not passes. Unless separately identified, counts below are subsets of job `146303471773` alone, not sums across platforms or additional tests. |
+| CI | [VLite CI 48441663368](https://github.com/mahpate/Vlite/actions/runs/48441663368): completed, success, on the exact full SHA above: **40 jobs, 42 check-runs, all successful** (aggregate `CI required` job `148820943979`). | Integrated regression evidence, not ACA qualification or a mutation replay. |
+| UI | [Dashboard UI 48441666972](https://github.com/mahpate/Vlite/actions/runs/48441666972): completed, success, same full SHA (jobs `148794703160` browser and `148794703863` memory mode). | UI regression evidence only. |
+| NATIVE | CI job `148795798800`, `native (ubuntu-latest, stable)`: Nextest `Summary [ 651.785s] 7150 tests run: 7150 passed (4 slow), 152 skipped`. The command is the all-feature workspace/all-target suite (`.github/workflows/ci.yml:144-146`). Each other leg is its own run of that suite: Ubuntu 1.89 `148795798813`, ARM stable `148795798742` and 1.89 `148795798790`, and Docker `148795798412` also report **7150 passed, 152 skipped**; macOS stable `148795798856` and 1.89 `148795798780` report **7103 passed, 152 skipped**. Windows runs it in three hash shards (`ci.yml:270`), with the same passed/skipped on both toolchains: shard 1 **2350/4783**, shard 2 **2449/4684**, shard 3 **2294/4839** (stable `148795798633`, `148795798703`, `148795798675`; 1.89 `148795798739`, `148795798610`, `148795798618`). The native `windows-latest` legs run no Nextest (`ci.yml:143-146`). | The skipped tests are not passes. Unless separately identified, counts below are subsets of job `148795798800` alone, not sums across platforms or additional tests. |
 | CLI | `tests/server_reader_apply_cli.rs`: **19/19 passed** in NATIVE, in each other Linux/macOS native job and in Docker. The Windows shards report **3, 5, 11** (shards 1-3, both toolchains): 19 tests, not three separate 19-test suites. | Local process/transport fixtures; no live reader enrollment or platform mutation qualification. |
 | FLEET | `src/server/tenant_provisioning/aca/evidence/providers.rs`: **29 passed** under `aca::evidence::providers` in NATIVE. | Production `ArmFleet::read_fleet` still has no attested lease and refuses (`providers.rs:261-267`). |
 | CLOCK | `src/server/tenant_provisioning/projection.rs`: **16 passed** under `projection::tests`; the selected `a_projection_backend_does_not_start_without_a_clock_proof` in `src/server/gateway_trust_tests.rs:550` also passed. | `ClockProof::for_test` is test-only (`projection.rs:374-396`); these 17 results do not supply a production clock proof. |
@@ -2643,16 +2646,32 @@ this PRD's own pointers give this version's lines.
 | RETENTION | `src/server/image_quarantine/tests.rs`: **18 passed**; `src/server/backup_policy_reclaim_tests.rs`: **14 passed**, in NATIVE. Decision 31(c) implementation `f057db5c` and C2 evidence/ruling update `000d4bb4` are ancestors of the baseline. | Only the narrowly journaled live-attempt reclamation is allowed; not old-volume disposal or permission to refund unknown work. |
 | K3-CI | `src/server/reader_apply/closure_tests.rs` and its `closure/replay_tests.rs` child: **25 passed** together under `closure::tests`; `closure/authority_tests.rs`: **33 passed**; `closure/supersede_tests.rs`: **11 passed**; `no_readers_tests.rs`: **27 passed**, in NATIVE. | Pure/fake-source evidence; the production adapter's fixture evidence is WP-B4 below. Historical mutation results are indexed separately below. |
 | WP-B1 | `src/server/tenant_provisioning/seed/no_readers_authorization.rs` with its `_tests.rs` and `_k4_tests.rs`: **54 passed** under `tenant_provisioning::seed::no_readers_authorization` in NATIVE (mounted at `seed.rs:43`). Its header (`:1`): "Immutable, explicit ABSENT seed origins. This is C1, not reader admission." | Fixture/offline evidence of C1 only; not reader admission, production C4 or production composition. |
-| SOURCES | `src/server/tenant_provisioning/no_reader_sources.rs` with its `_tests.rs` and `_bk_tests.rs`: **41 passed** under `tenant_provisioning::no_reader_sources` in NATIVE (`tenant_provisioning.rs:2970`). Its header (`:1-2`): "DD-009 E7, packet B (WP-B4): the trusted live sources of decision 32(b)'s seeded-ABSENT evidence." | Fixture/offline evidence; no live source has been read in a campaign. |
+| SOURCES | `src/server/tenant_provisioning/no_reader_sources.rs` with its `_tests.rs` and `_bk_tests.rs`: **41 passed** under `tenant_provisioning::no_reader_sources` in NATIVE (`tenant_provisioning.rs:2970`). Its header (`:1-2`): "DD-009 E7, packet B (WP-B4): the trusted live sources of decision 32(b)'s seeded-ABSENT evidence." | Fixture/offline evidence. Live, B refused run C's two D9 packets as stale (S8 campaign evidence, go-5) and passed run D's two (go-6); run E's are in go-7's section. |
 | WP-B4 | `src/server/reader_apply/closure/production.rs` with `production_tests.rs`, `production_r1_hook_tests.rs` and `production_azurite_tests.rs`: **27 passed** under `reader_apply::closure::production` in NATIVE (`closure.rs:10`). Its header (`:1-2`): "Retained K3 resource ledger with per-call B-to-K ABSENT authorization. Unsupported inventory producers and archive protection consumers still refuse." | Fixture/offline evidence of the adapter; production composition is pending with S5 E7 (D6), and production C4 stays NOT PASSED. |
-| D9-V1 | `src/server/tenant_provisioning/d9_readers.rs` and its children: **100 passed** under `tenant_provisioning::d9_readers` in NATIVE (`tenant_provisioning.rs:2962`). Its header (`:1-4`) scopes it to decision 41's D9 v1 readers behind G's `LiveBindings`, for the `s8-campaign` domain only. | Decision 41's typed D9 qualification readers, not disposition D9 below. Offline fixtures; no acceptance record has been written or re-verified live (decision 34(c)). |
+| D9-V1 | `src/server/tenant_provisioning/d9_readers.rs` and its children: **101 passed** under `tenant_provisioning::d9_readers` in NATIVE (`tenant_provisioning.rs:2962`). Its header (`:1-4`) scopes it to decision 41's D9 v1 readers behind G's `LiveBindings`, for the `s8-campaign` domain only. | Decision 41's typed D9 qualification readers, not disposition D9 below. Offline fixtures; live, neither run C's D9 nor run D's wrote an acceptance record (each attempt was refused), and run E's {RUNE_D9_RECORD} (decision 34(c)). |
 | CAMPAIGN | `src/server/tenant_provisioning/campaign_binding.rs`: **23 passed** under `tenant_provisioning::campaign_binding` in NATIVE (`tenant_provisioning.rs:2960`). | Fixture/offline evidence; not a campaign run. |
 | E7 SUFFIX | In NATIVE: `suffix_context` **26**, `suffix_custody` **14**, `suffix_seal` **14** and `suffix_journal` **33** under `tenant_provisioning` (`tenant_provisioning.rs:2980`, `:2982`, `:2991` and `:2987-2988`, the last from `failover_suffix/journal.rs`); `failover::operations::phase_two::lifecycle::suffix` **119** (`failover_lifecycle.rs:1112-1113`, from `src/server/failover_suffix.rs` and its children). | Fixture/offline evidence of the E7 suffix packets; on ACA the bootstrap suffix stays Pending with custody held (decision 33(b)). Not a completed ACA suffix. |
 | IMAGE-QUARANTINE | `src/server/image_quarantine/production.rs` with `production_tests.rs` and `production_kv_tests.rs`: **28 passed** under `image_quarantine::production` (`image_quarantine.rs:9`); `image_quarantine/contract_tests.rs`: **21 passed** (`image_quarantine.rs:6`), in NATIVE. The production header (`:1-2`): "Sealed retired-epoch membership and honest inaccessible-member Pending. Membership is not process closure; producer 4 remains unsupported." | Fixture/offline evidence; no production run reaches E6 (Residuals register, I+E6). |
-| AZURITE | CI job `146303471680`: "All 10 HA Azurite targets passed." The nine `HA_AZURITE_TARGETS` (`ci.yml:796`) plus the lib tests in `HA_AZURITE_LIB_TESTS` (`:799`): `tests/cloud_backup_azurite.rs` **1**, `gateway_azurite.rs` **1**, `reader_apply_azurite.rs` **2**, `writer_authority_azurite.rs` **5**, `ha_chaos_azurite.rs` **8**, `ha_disposable_writer_azurite.rs` **97**, `ha_disposable_writer_admission.rs` **15**, `authority_bootstrap_azurite.rs` **2**, `writer_membership_azurite.rs` **1**, lib **7**. The same job reports "All 121 s7 required cases passed in 4 targets." | Explicit emulator runs (Azurite 3.38.0, `ci.yml:847`), separate from NATIVE. The writer-authority target also reports one filtered test and lib 4472 filtered, not passes. The 97-test S7 target (`EXPECTED_TESTS`, `tests/ha_disposable_writer_azurite.rs:84`) is not 97 completed scenario rows. |
-| HA-MARKERS | `ha-s2-c` job `146303471643` (`ci.yml:699`): "All 134 s2-c required cases passed in 2 targets."; `ha-s3-b2` job `146303471683` (`:723`): "All 32 s3-b2 required cases passed in 1 targets."; `ha-cr-s4-1` job `146303471687` (`:747`): "All 21 cr-s4-1 required cases passed in 2 targets." | Named required cases run by `s8-required-cases.py`; not the W1b approval, a live run or a gate. |
-| HA-PYTHON | `ha-python` job `146303471577` (`ci.yml:642`): "All 4 HA Python tests passed." (`:684`): `measure-gateway-entrypoint.test.py` **40**, `measure-gateway-fixture.test.py` **15**, `qualification/test_filerest_probe.py` **27**, `s8-required-cases.test.py` **19**. | Offline tests of the measurement and required-case tooling. |
-| POWERSHELL | `ha-powershell` (`ci.yml:559-633`). Harness jobs `146303471619` (pwsh) and `146303471633` (Windows PowerShell 5.1): "All 1 HA PowerShell suite runs passed." each; `qualify-disposable-writer: 4330 checks passed` (pwsh) and `4326` (5.1); the difference is the pwsh-only `templates.ps1` body comparisons (`qualify-disposable-writer.test.ps1:504-505,1340`). Rest jobs: pwsh `146303471660`, "All 35 HA PowerShell suite runs passed." (34 `*.test.ps1` plus `test.ps1`, `ci.yml:594-596`); 5.1 `146303471747`, "All 24 HA PowerShell suite runs passed." (fixed list, `:597-604`). The 24 S8 suites print the same marker in both shells: acceptor-policy **90**, arm-transport **1013**, c4-evidence **553**, capacity **657 checks, 0 failed**, cleanup **20 cases, 339 checks**, d9-candidate **160**, d9-prerequisites **201**, d9-step **794**, disposable-writer-evidence **184**, evidence-dir **95**, evidence-export **31127**, evidence-store **490**, foundation **130**, github-capture **284**, go **144**, image-help **110**, log-channel **627**, ordinal **206**, producer-policy **271**, rehearsal **232**, s7-provenance **290**, safety-probes **3753 (50 cases)**, scenarios **649**, successor-route **102**. pwsh only: "Disposable writer template tests passed (175 refusals; zero Azure dispatches)." and nine other non-S8 suites. | Offline mocks/refusals; the two shells exercise the same cases and are not additive unique coverage. No live campaign result is claimed. |
+| AZURITE | CI job `148795798435`: "All 10 HA Azurite targets passed." The nine `HA_AZURITE_TARGETS` (`ci.yml:800`) plus the lib tests in `HA_AZURITE_LIB_TESTS` (`:803`): `tests/cloud_backup_azurite.rs` **1**, `gateway_azurite.rs` **1**, `reader_apply_azurite.rs` **2**, `writer_authority_azurite.rs` **5**, `ha_chaos_azurite.rs` **8**, `ha_disposable_writer_azurite.rs` **97**, `ha_disposable_writer_admission.rs` **15**, `authority_bootstrap_azurite.rs` **2**, `writer_membership_azurite.rs` **1**, lib **7**. The same job reports "All 121 s7 required cases passed in 4 targets." | Explicit emulator runs (Azurite 3.38.0, `ci.yml:851`), separate from NATIVE. The writer-authority target also reports one filtered test and lib 4485 filtered, not passes. The 97-test S7 target (`EXPECTED_TESTS`, `tests/ha_disposable_writer_azurite.rs:84`) is not 97 completed scenario rows. |
+| HA-MARKERS | `ha-s2-c` job `148795798580` (`ci.yml:703`): "All 134 s2-c required cases passed in 2 targets."; `ha-s3-b2` job `148795798487` (`:727`): "All 32 s3-b2 required cases passed in 1 targets."; `ha-cr-s4-1` job `148795798619` (`:751`): "All 21 cr-s4-1 required cases passed in 2 targets." | Named required cases run by `s8-required-cases.py`; not the W1b approval, a live run or a gate. |
+| HA-PYTHON | `ha-python` job `148795798347` (`ci.yml:646`): "All 4 HA Python tests passed." (`:688`): `measure-gateway-entrypoint.test.py` **40**, `measure-gateway-fixture.test.py` **15**, `qualification/test_filerest_probe.py` **27**, `s8-required-cases.test.py` **19**. | Offline tests of the measurement and required-case tooling. |
+| POWERSHELL | `ha-powershell` (`ci.yml:561-637`). Harness jobs `148795798462` (pwsh) and `148795798441` (Windows PowerShell 5.1): "All 1 HA PowerShell suite runs passed." each; `qualify-disposable-writer: 5969 checks passed` (pwsh) and `5965` (5.1); the difference is the pwsh-only `templates.ps1` body comparisons (`qualify-disposable-writer.test.ps1:1336-1337,2304`). Rest jobs: pwsh `148795798454`, "All 42 HA PowerShell suite runs passed." (41 `*.test.ps1` plus `test.ps1`, `ci.yml:596-598`); 5.1 `148795798491`, "All 31 HA PowerShell suite runs passed." (fixed list, `:599-608`). The 31 S8 suites print the same marker in both shells: acceptor-policy **90**, arm-transport **1205**, az-guard **69**, c4-evidence **675**, campaign **1646**, campaign-seams **1317**, capacity **657 checks, 0 failed**, cleanup **20 cases, 339 checks**, d9-candidate **160**, d9-prerequisites **201**, d9-step **821**, disposable-writer-evidence **184**, evidence-dir **95**, evidence-export **31159**, evidence-store **503**, foundation **131**, github-capture **295**, github-replay **156**, go **339**, image-help **111**, log-channel **632**, ordinal **232**, plan-commands **114**, producer-policy **275**, rehearsal **254**, run-composition **475**, run-mode **704**, s7-provenance **290**, safety-probes **5392 (58 cases)**, scenarios **649**, successor-route **102**. pwsh only: "Disposable writer template tests passed (196 refusals; zero Azure dispatches)." and nine other non-S8 suites. | Offline mocks/refusals; the two shells exercise the same cases and are not additive unique coverage. No live campaign result is claimed. |
+
+#### Decision 1's items at `25367ee5`
+
+Decision 1 (above) defines "HA delivered" as a technical milestone with
+seven items. This table points to each item's evidence; it is an index, not
+a gate acceptance.
+
+| Item | Evidence |
+|---|---|
+| 1. CI green on the working branch | CI and UI, above: VLite CI 48441663368 and Dashboard UI 48441666972, successful at `25367ee5` on HA (`mahpate-vlite-ha-continue`). Batch 82, which changes only documents, lands on HA only after its own CI and UI pass. |
+| 2. DD-009 S1-S7 done test-first, each with fmt, clippy and the full suites run without fail-fast | The slices' owner records: S1, this PRD's "DD-009 S1" entry (below); S2, `dd009-s2-*.md`; S3, `dd009-s3-*.md`; S4, `dd009-s4-*.md`; S5, `dd009-s5-prefix.md` and `dd009-e7-*.md`; S6, `dd009-s6-*.md`; S7, `dd009-s7-*.md`. At this baseline CI's `lint` job `148795798391` ran fmt and the item's clippy (`.github/workflows/ci.yml:400-401`), and NATIVE (above) the full suite. The residuals register (below) discloses S1 not test-first, scaffold-based reds, SHA-less artifact reds and K2-M9 not executed, and D6's production composition stays pending with S5 E7 (D1-D12, below). |
+| 3. The S8 live campaign in `vlite-ha-test-20261126` with exact-ID cleanup | S8 campaign evidence, below: {RUNE_ITEM3} |
+| 4. Both PRDs carrying the capability boundaries | Decision 1's capability boundaries (above) and the feature PRD's "HA-delivered milestone" entry ([`feature-aca-ha.prd.md`](../feature-aca-ha.prd.md)). |
+| 5. D1-D12 recorded as fail-closed dispositions, with D1 and D2 UNDECIDED and deferred | Decision 1's open-decision dispositions (above) and the D1-D12 delivery dispositions (below). |
+| 6. GATE-002..005 and GATE-007 NOT PASSED with their exact remaining evidence, and GATE-006 EX | Decision 1's gate status (above) and the named gates (below). |
+| 7. Automation off, and no production activation, release or tag | No release or tag since decision 1: the newest release and tag are `v0.7.12`, created 2026-11-25T03:24:09Z, before decision 1 (2026-12-02). No production activation: the gates stay NOT PASSED, and every S8 live write ran in the test RG `vlite-ha-test-20261126` (S8 campaign evidence, below). The coordinator turns its session automation off as the delivery's last step, after this record lands, so this record doesn't attest it; the coordinator's final report does. |
 
 #### D1-D12 delivery dispositions
 
@@ -2673,7 +2692,7 @@ disposition, not completion of its missing evidence.
 | D9 | **Fail closed; exact protected-resource boundary retained.** | ARM; `arm.rs:322-336` refuses singleton, unsupported and unmapped targets; POWERSHELL. | pending: S8 / CI child for the campaign's exact-ID and effective-grant evidence; no broad-prefix relaxation. |
 | D10 | **Fail closed; profile/location/demand not live-qualified.** | ARM; `s8-scenarios.ps1:124-129` and `qualification-protocol.ps1:15-25` retain the profile/quota gate. | pending: S8 / qualification owners; measured strict owned environment/profile and conservative admission accounting. |
 | D11 | **Fail closed; ambiguous outcomes remain Unknown.** | ARM; `arm.rs:1929` tests unknown clock/poll outcomes. S5 `dd009-s5-prefix.md:2189-2192` records exact transfer readback without retry. | pending: S5 integration / S7 fault rows; `s8-scenarios.ps1:226-230` (S8-10, offline) records the S7 response-suppression gap rather than a live pass. |
-| D12 | **Fail closed; runtime/collector acceptance incomplete.** | POWERSHELL; `qualification-protocol.ps1:1-25,197-223` is offline verification and cannot qualify a deployment. The S8 live-run machinery (`s8-rehearsal.ps1`, `s8-go.ps1`, `s8-c4-evidence.ps1`, `s8-cleanup.ps1`) exists and is offline-tested in POWERSHELL: pending evidence, not acceptance. `s8-campaign.ps1` (batch 73) and Run's `s8-run-composition.ps1` and `s8-run-mode.ps1` (batch 74) are on HA at `c65a0865`, offline-tested in `dd009-s8-readiness.md` section 4; go-1 to go-3 ran rehearsals, which are never evidence; go-4's Run, run B, refused at the campaign's input check before its first call, and batch 78 fixed the harness; and go-5's Run, run C, passed that check and reached D9, where both of D9's attempts were refused on B's C4 freshness rule, a harness timing mismatch whose fix is ruled for batch 80 (S8 campaign evidence, below). | pending: S8 / CI child and coordinator-designated gate owners; exact runtime/collector, retention, workload, headroom and SLO evidence. |
+| D12 | **Fail closed; runtime/collector acceptance incomplete.** | POWERSHELL; `qualification-protocol.ps1:1-25,197-223` is offline verification and cannot qualify a deployment. The S8 live-run machinery (`s8-rehearsal.ps1`, `s8-go.ps1`, `s8-c4-evidence.ps1`, `s8-cleanup.ps1`) exists and is offline-tested in POWERSHELL: pending evidence, not acceptance. `s8-campaign.ps1` (batch 73) and Run's `s8-run-composition.ps1` and `s8-run-mode.ps1` (batch 74) are on HA at this baseline, offline-tested in `dd009-s8-readiness.md` section 4; go-1 to go-3 ran rehearsals, which are never evidence; go-4's Run, run B, refused at the campaign's input check before its first call, and batch 78 fixed the harness; go-5's Run, run C, passed that check and reached D9, where both of D9's attempts were refused on B's C4 freshness rule, a harness timing mismatch, which batch 80 fixed; go-6's Run, run D, reached D9 again, where B passed both attempts and G refused both because the D9 image receipt (W7) isn't retained, a harness gap, which batch 81 fixed; and go-7's Run, run E, {RUNE_D12} (S8 campaign evidence, below). | pending: S8 / CI child and coordinator-designated gate owners; exact runtime/collector, retention, workload, headroom and SLO evidence. |
 
 #### Named gates: no new acceptance
 
@@ -2700,20 +2719,20 @@ to `qualification-protocol.ps1` and `s8-scenarios.ps1` are under
 | `recovery_authority` / `actuator_fence_unproven` | **NOT PASSED.** Hard blocker at protocol:18; protocol:121-139 are not platform exclusion. | pending: S5 / actuator-evidence owner; real prior-actuator closure and A+B, never replica absence alone. |
 | `secret_materialization` / `runtime_projection_collection_unproven` | **NOT PASSED.** Hard blocker at protocol:19; protocol:140-146. | pending: runtime collector / secret-projection owner; authenticated exact per-replica evidence. |
 | `archive_target_unbound` | **NOT PASSED.** Seeded `set_readers` stops here before dispatch/preflight (`worker/readers.rs:281-305`; scenarios:218-225). | pending: S8 refusal evidence only. Repair is deferred CR-HA-R1, not a delivery-time reader enablement. |
-| `reader_enrollment_unproven` | **NOT PASSED.** PRD:3694-3702 and scenarios:210-217; READER is fixture evidence. | pending: S4 / reader admission owner; authentic provenance. Seeded reader admission is absent. |
-| `pin_scope_unproven` | **NOT PASSED.** `worker/readers.rs:308-313`; PRD:3697. | pending: S4 / isolation owner; authentic effective pin scope. |
+| `reader_enrollment_unproven` | **NOT PASSED.** PRD:3868-3876 and scenarios:210-217; READER is fixture evidence. | pending: S4 / reader admission owner; authentic provenance. Seeded reader admission is absent. |
+| `pin_scope_unproven` | **NOT PASSED.** `worker/readers.rs:308-313`; PRD:3871. | pending: S4 / isolation owner; authentic effective pin scope. |
 | `fleet_observation_unavailable` / `reader_evidence_unproven` | **NOT PASSED.** `worker/readers.rs:317-326`; FLEET. | pending: S4 / freshness owner (D1); complete source-fresh inventory. |
-| `reader_secret_source_unproven` | **NOT PASSED.** PRD:3698 and scenarios:210-217. | pending: S4 / secret-provenance owner; no fabricated materialization. |
+| `reader_secret_source_unproven` | **NOT PASSED.** PRD:3872 and scenarios:210-217. | pending: S4 / secret-provenance owner; no fabricated materialization. |
 | `create_primitive_unproven` / `campaign-create-primitive` | **NOT PASSED.** ARM; scenarios:121-123 say harness exact-ID PUT is not the product primitive. | pending: primitive-proof owner (D3); S8 cannot convert its own setup into this proof. |
 | `update_fence_unproven` | **NOT PASSED.** ARM; `arm.rs:349-350`. | pending: S4 / primitive-proof owner; ownership-safe update and drained prior selection. |
 | `stop_fence_unproven` | **NOT PASSED.** ARM; `arm.rs:330-336,353`. | pending: primitive-proof owner; exact lifetime/actuator stop evidence. |
 | `delete_fence_unproven` | **NOT PASSED.** ARM; `arm.rs:352`. | pending: primitive-proof owner; no permission for product deletion inferred from cleanup tests. |
-| `qualification_missing` | **NOT PASSED.** Campaign OD-006, scenarios:124-129; PRD:3700. | pending: S8 / profile qualification owner; measured approved profile. |
-| `budget_unapproved` | **NOT PASSED.** Campaign OD-006, scenarios:124-129; PRD:3700. | pending: budget/admission owner; approved authoritative values, not fixture limits. |
+| `qualification_missing` | **NOT PASSED.** Campaign OD-006, scenarios:124-129; PRD:3874. | pending: S8 / profile qualification owner; measured approved profile. |
+| `budget_unapproved` | **NOT PASSED.** Campaign OD-006, scenarios:124-129; PRD:3874. | pending: budget/admission owner; approved authoritative values, not fixture limits. |
 | `projection_freshness_unproven` | **NOT PASSED.** CLOCK; `projection.rs:374-396`; scenarios:210-217. | pending: clock-proof owner (D2); the real binary must have qualified source/consumer continuity. |
 | `campaign-od-006` | **NOT PASSED.** Scenarios:124-129 explicitly retains qualification, quota and budget refusals; live `set_readers` never reaches that preflight. | pending: S8 / profile, quota and budget owners; do not conflate this campaign label with differently numbered historical open decisions. |
-| Production C4 / external IAM history | **NOT PASSED.** Decision 32(b), PRD:3756; WP-B3 boundary at `dd009-no-readers-evidence.md:3-15`. S8's campaign-only collector `s8-c4-evidence.ps1` (POWERSHELL, offline) is pending evidence for the S8 RG alone; `dd009-s8-c4-evidence.md:364`: "No ARM listing proves historical credential absence. Production C4 stays NOT PASSED." | pending: IAM-history qualification owner. S8 may qualify only its own RG; it cannot establish production C4. |
-| `aca-old-volume-closure` | **NOT PASSED.** Decision 33, PRD:3758-3817; [runbook consequence](../../../HA-ACA.md#aca-old-volume-closure-limitation-decision-33). | No positive source in this delivery. pending: S5/S6 must retain Pending custody; graceful-only CR-HA-R3 is deferred and crash closure unavailable. |
+| Production C4 / external IAM history | **NOT PASSED.** Decision 32(b), PRD:3930; WP-B3 boundary at `dd009-no-readers-evidence.md:3-15`. S8's campaign-only collector `s8-c4-evidence.ps1` (POWERSHELL, offline) is pending evidence for the S8 RG alone; `dd009-s8-c4-evidence.md:400`: "No ARM listing proves historical credential absence. Production C4 stays NOT PASSED." | pending: IAM-history qualification owner. S8 may qualify only its own RG; it cannot establish production C4. |
+| `aca-old-volume-closure` | **NOT PASSED.** Decision 33, PRD:3932-3991; [runbook consequence](../../../HA-ACA.md#aca-old-volume-closure-limitation-decision-33). | No positive source in this delivery. pending: S5/S6 must retain Pending custody; graceful-only CR-HA-R3 is deferred and crash closure unavailable. |
 
 The protocol's best result is still `EvidenceCompleteAwaitingGateOwner`,
 not qualification (`qualification-protocol.ps1:1-7,197-223`). No local test
@@ -2723,13 +2742,13 @@ count clears a hard blocker.
 
 These are pointers to the owners' records, not a new replay or an aggregation
 of results from different trees. Each implementation SHA in the table was
-checked to be an ancestor of HA baseline `45bec5b3`; the historical test/mutation
+checked to be an ancestor of HA baseline `25367ee5`; the historical test/mutation
 assertions remain at their recorded SHAs. The separate replay records below
 preserve their own execution bases and provenance.
 
 | Result | Integrated SHA(s) | Owner evidence / current pointer |
 |---|---|---|
-| K1b authentic enrollment; K1c strict memory refusal | `c303e66d`, `dd6fb81d` | [S4 record](dd009-s4-strict-reader.md), lines 457-612. Current CLI evidence is CLI above; no claim that its historical library counts describe batch 72b. |
+| K1b authentic enrollment; K1c strict memory refusal | `c303e66d`, `dd6fb81d` | [S4 record](dd009-s4-strict-reader.md), lines 457-612. Current CLI evidence is CLI above; no claim that its historical library counts describe batch 81. |
 | K2b verified dispatch and enrollment materialization | `9641b24b` | [S4 K2b record](dd009-s4-strict-reader.md), lines 614-701. K2b-M9 was outside that worker's execution; the coordinator's exact-baseline replay is preserved inline below, not attributed to the worker or CI. |
 | K3 original closure | `9e7d56e2` | [Slice D record](dd009-s6-slice-d-closure.md), lines 110-170: original red/green/mutation ledger and its production boundary. |
 | K3 E3 durable journal/replay and survivor repairs | `dd615cf5`, `e3c8be56` | [E3 record](dd009-s6-slice-e3-closure-replay.md), lines 64-118; K3-CI above is the integrated regression pointer, not a fresh mutation campaign. |
@@ -2740,7 +2759,7 @@ preserve their own execution bases and provenance.
 
 These records replace the draft's two pending-evidence entries. K2b-M9 is
 coordinator-reported; the WP-B2 result comes from the checked pinned pool
-report. Neither replay is part of CI `47719307785`, a fresh replay by this
+report. Neither replay is part of CI `48441663368`, a fresh replay by this
 documentation pass, a production-adapter qualification or a gate acceptance.
 
 **K2b-M9: coordinator replay, 2026-12-03 11:45 PST.** Execution base:
@@ -2790,7 +2809,7 @@ The pool execution base is **not** an ancestor of HA. The integrated
 authority-union implementation is `8e088582bace0774c507d18ccedd01a5b38efc0e`.
 This documentation pass independently checked that
 `git diff --exit-code 53ee2f9f 8e088582 -- src\server\reader_apply`
-is empty and that `8e088582` is an ancestor of HA baseline `45bec5b3`.
+is empty and that `8e088582` is an ancestor of HA baseline `25367ee5`.
 The replay therefore covers byte-identical reader-apply code at that
 integration commit; it is not a replay of every later HA change. The
 closure-filtered tests use fake ports and fixtures, and production WP-B4
@@ -2806,7 +2825,7 @@ draft's proposed text is superseded; this pass did not edit
   2026-12-05):** core `3e077b0c`, profile `6b9ab77f` and CLI `1179d6a6` are
   ancestors of HA `c75756db`, where VLite CI run 47544095147 passed all 42
   check-runs." This pass checked that all four SHAs are ancestors of
-  `45bec5b3`. That resolves evidence availability, not production delivery:
+  `25367ee5`. That resolves evidence availability, not production delivery:
   D1/D2, production `Evidence::none`, seeded-origin binding, real
   mutation/secret proofs and E7 composition remain as documented in FLEET,
   CLOCK, READER and D6.
@@ -2820,12 +2839,18 @@ draft's proposed text is superseded; this pass did not edit
 
 #### Residuals register
 
-Recorded residuals at this baseline: accepted limits or open follow-ups that
-the final delivery record must disclose. A row is neither a gate input nor a
-waiver. Status is `recorded` (accepted residual), `being fixed (batch 73)`
-(with the fixing lane where named) or `source arrives with batch 73`.
-Unprefixed `dd009-*.md` paths are in this directory; sources outside HA are
-listed after the table.
+Residuals this delivery record discloses: accepted limits, fixes and open
+follow-ups. A row is neither a gate input nor a waiver. The first table was
+recorded at `45bec5b3`; each later section's first table updates rows above
+it, and its second adds rows, so a row's status is its latest entry:
+`recorded` (an accepted residual; latent, low, theoretical or an estimate
+where so marked), `recorded as design`, `disclosed`, `ruled` or
+`accepted` (a dated coordinator ruling), `deferred` (with when),
+`follow-up`, `open` (with its fix, once ruled), `fixed in batch N` or
+`closed by` a run's record. The first table's statuses now give the
+outcomes batch 77's update records. Unprefixed `dd009-*.md` paths are in
+this directory, and `PRD:` pointers give this version's lines; sources
+outside HA are listed after each section's tables.
 
 | ID | Description | Source at 45bec5b3 | Owner | Status |
 |---|---|---|---|---|
@@ -2840,17 +2865,17 @@ listed after the table.
 | K2-M9 not executed | The exact K2-M9 mutation was outside the S4 worker's write allowlist and is NOT EXECUTED in the owner record; the coordinator replay preserved above is not the worker's. | `dd009-s4-strict-reader.md:675,690-691` | S4 | recorded |
 | Readers accept-quirk | With no control state published, `tenant-deployment readers --request-file` persists the intent and then reports `control_state_missing`; a retry with the same idempotency key is a duplicate. Not on the delivery path. | `dd009-s8-readiness.md:1072` | coordinator ruling (2026-12-05) | recorded |
 | CW07 | A batch-72 mutant's suite case escaped its empty Azure profile: at most one token request and one GET to a nonexistent vault, with no resource touched. Guarded since `ad31a960`, which runs the qualify suite with an empty Azure CLI profile. | `dd009-s8-readiness.md:446-448`; `dd009-s8-rehearsal-mode.md:358` | S8 | recorded |
-| Per-suite empty-profile guard | An empty Azure CLI profile for each suite; at this baseline `ad31a960` runs the qualify suite with one. | `dd009-s8-rehearsal-mode.md:358` | S8 | being fixed (batch 73) |
+| Per-suite empty-profile guard | An empty Azure CLI profile for each suite; at this baseline `ad31a960` runs the qualify suite with one. | `dd009-s8-rehearsal-mode.md:358` | S8 | fixed in batch 73 |
 | G1 ruling-6 phase 2 | The ordinal rewrite of the pending harness modules, plus rule R6, comes to S3 once B-HW lands. | `dd009-s8-ordinal.md:193-195`; `dd009-s3-d9-p4.md:606` | S3 | recorded |
 | s8-ordinal pending modules | Modules exempt from ruling 6's AST guard until phase 2. | `dd009-s8-ordinal.md:37-40`; `s8-ordinal.test.ps1:3-5`; `dd009-s8-readiness.md:428` | S3 | recorded |
-| T2-3 | s8-ordinal's module list. At this baseline the owner record lists eight pending modules and the test nine (it adds `s8-checkpoint.ps1`). | `dd009-s8-ordinal.md:37-40`; `s8-ordinal.test.ps1:3-5` | S3 | being fixed (batch 73) |
-| T2-1, folder admission | `-Mode Cleanup` doesn't admit its folder: no owner-only ACL or other-checkout check, and the local export inherits the folder's ACL. | `dd009-s8-rehearsal-mode.md:362-365` | S8 | being fixed (batch 73) |
-| T2-1, exporter fallback | When the export fails, cleanup takes the newest complete export in the run folder. | `dd009-s8-rehearsal-mode.md:222-224`; `dd009-s8-cleanup.md:116-118` | S8 | being fixed (batch 73) |
-| T2-2, exporter GETs | Postflight and Cleanup need no go, and the exporter's GETs are ungated. | `dd009-s8-rehearsal-mode.md:69-70` | S8 | being fixed (batch 73) |
-| 72b F1 | Batch 72b's review finding F1: culture-aware membership in the L3-N1 body allowlist. | 72b review (outside the repo); sites `qualify-disposable-writer.ps1:645,832` | S7a | being fixed (batch 73) |
-| 72b F2 | Batch 72b's review finding F2: value checks. | 72b review (outside the repo) | S7a | being fixed (batch 73) |
-| C3 foundation at go-1 | go-1 runs without the producer policy approval, so phase 2 stops before C3 builds the foundation packet. | `dd009-s8-readiness.md:244,258,1369` | S8 / coordinator | recorded |
-| S1 not test-first | S1's five tests passed on their first run, with no failing-first stage; worker-pool mutation replay `02ba6d7b` substitutes. `02ba6d7b` is a report commit, not an HA ancestor. | This PRD:2967,2985 | S1 record | recorded |
+| T2-3 | s8-ordinal's module list. At this baseline the owner record lists eight pending modules and the test nine (it adds `s8-checkpoint.ps1`). | `dd009-s8-ordinal.md:37-40`; `s8-ordinal.test.ps1:3-5` | S3 | fixed in batch 73 |
+| T2-1, folder admission | `-Mode Cleanup` doesn't admit its folder: no owner-only ACL or other-checkout check, and the local export inherits the folder's ACL. | `dd009-s8-rehearsal-mode.md:362-365` | S8 | fixed in batch 73 |
+| T2-1, exporter fallback | When the export fails, cleanup takes the newest complete export in the run folder. | `dd009-s8-rehearsal-mode.md:222-224`; `dd009-s8-cleanup.md:116-118` | S8 | fixed in batch 73 |
+| T2-2, exporter GETs | Postflight and Cleanup need no go, and the exporter's GETs are ungated. | `dd009-s8-rehearsal-mode.md:69-70` | S8 | recorded as design in batch 73 |
+| 72b F1 | Batch 72b's review finding F1: culture-aware membership in the L3-N1 body allowlist. | 72b review (outside the repo); sites `qualify-disposable-writer.ps1:645,832` | S7a | fixed in batch 73 |
+| 72b F2 | Batch 72b's review finding F2: value checks. | 72b review (outside the repo) | S7a | fixed in batch 73 |
+| C3 foundation at go-1 | go-1 runs without the producer policy approval, so phase 2 stops before C3 builds the foundation packet. | `dd009-s8-readiness.md:244,258,1369` | S8 / coordinator | closed by run B's record |
+| S1 not test-first | S1's five tests passed on their first run, with no failing-first stage; worker-pool mutation replay `02ba6d7b` substitutes. `02ba6d7b` is a report commit, not an HA ancestor. | This PRD:3345,3363 | S1 record | recorded |
 | Scaffold-based reds | Some failing-first evidence used a compiling scaffold that keeps the old behaviour, so the red is behavioural; for E7's new types there is no pre-change red and the mutants are the evidence. | `dd009-s4-strict-reader.md:492-495`; `dd009-s5-prefix.md:7`; `dd009-e7-scope.md:556` | S4, S5 | recorded |
 | SHA-less artifact reds | Recorded reds without a pinned commit SHA: S4's scaffold red, and S7's template red, which records a legacy-baseline SHA-256 fingerprint instead. | `dd009-s4-strict-reader.md:492-495`; `dd009-s7-template.md:3-17` (fingerprint `:15-16`) | S4, S7 | recorded |
 | R-S8-09L | Coordinator ruling: "S8-09-set-readers live refusal NOT EXECUTED: the W6 work job carries authority; the row needs a readers --request-file job plus an authority-less work; the offline ruling-B drift guard covers the code." Every request step's job takes `--authority-target-file`, and the request steps include no readers step; `work` without that flag is `Command::Work` (ruling B's guard). | `s8-scenarios.ps1:218-225` (the row's premise); `s8-driver-steps.ps1:114-132`; `dd009-s8-readiness.md:1000` | coordinator ruling | recorded |
@@ -2860,12 +2885,12 @@ listed after the table.
 | 927ac22a-U1 | "Frozen manifest spelling versus ARM identity". Deferred as R1. | report `927ac22a`:162 | S3 (with G1) | recorded |
 | 927ac22a-U3 | "Invariant lowercase containment is not always OrdinalIgnoreCase". Deferred as R1. | report `927ac22a`:195 | S3 (with G1) | recorded |
 | Lexical evidence-folder ancestry (subst) | The evidence-folder check walks `DirectoryInfo.Parent` lexically and refuses a reparse point or a `.git` on any ancestor. A subst drive is neither, and its root has no parent, so a folder on a subst drive whose target lies inside a checkout passes the checkout check. The stated trust assumption is "a trusted parent, and no concurrent change to the ancestry", and admission "checks only the supplied directory, not its ancestry". The go, by contrast, binds the checkout by Git's real path, which resolves a subst drive. | `s8-evidence-dir.ps1:54-69`; `dd009-s8-evidence-dir.md:37,166-167`; `s8-go.ps1:43-44` | coordinator | recorded |
-| w0/drv 0.5 vCPU fit | Offline arithmetic on the approved capacity record (checked at `35377df5`): "`Assert-VLiteS8CapacityVolume` checks the budget plus the free reserve (1,207,959,552 bytes) and the restore peak plus the free reserve (402,653,184 bytes) against the CPU's allotment, 2 GiB at 0.5 vCPU." A residual until a live run records drv's capacity probe passing (go-1 and go-2 slots below). | `dd009-s8-rehearsal.md:175-182`; `s8-capacity.ps1:447` | S8 | recorded |
-| T2-2, live defaults | Batch-72 review routing: "suites and mutants may fall back to live defaults if a seam is dropped". Interim measure (coordinator): every suite runs with an empty `AZURE_CONFIG_DIR`; at this baseline only the qualify suite sets one itself (`qualify-disposable-writer.test.ps1:385-387`), and the per-suite guard row above tracks the rest. The fix is the accepted T2-2(a) design: a single `$script:VLiteS8Live = $false`, set true only as the CLI block's first statement; live leaves fail closed; the ARM sender gets a `-TokenRunner` seam. | batch-72 review routing (outside the repo) | CI child | being fixed (batch 73, CI child) |
-| Shallow-clone pin | CI 47538799735 failed both ha-powershell harness legs (jobs 145732772087, 145732772088) with "The pin was read at another commit" (`qualify-disposable-writer.test.ps1:884` at the run's head `52b2e703`; :1673 at this baseline): `actions/checkout@v5` is depth 1, so `rev-list --max-parents=0 HEAD` returned HEAD. Fix `539747ad` gave that job `fetch-depth: 0`. Residual: of the test jobs only ha-powershell fetches full history (the `changes` routing job also does, `ci.yml:43-45`). B-POLICY moves the producer-policy pin (`qualify-disposable-writer.ps1:254`) to W1a's path; it must keep that leg at depth 0 and re-derive the comment at `ci.yml:577-578`. | `.github/workflows/ci.yml:577-581` | B-POLICY | being fixed (batch 73, B-POLICY) |
-| R-C1..R-C4 | Campaign residuals. | `dd009-s8-campaign.md` (not on HA) | S8 | source arrives with batch 73 |
-| AD-C11 | Rolling-restart risk. | `dd009-s8-campaign.md` (not on HA) | S8 | source arrives with batch 73 |
-| S3 R1-R4 | S3's campaign-seam residuals. | `dd009-s8-campaign.md` (not on HA) | S3 | source arrives with batch 73 |
+| w0/drv 0.5 vCPU fit | Offline arithmetic on the approved capacity record (checked at `35377df5`): "`Assert-VLiteS8CapacityVolume` checks the budget plus the free reserve (1,207,959,552 bytes) and the restore peak plus the free reserve (402,653,184 bytes) against the CPU's allotment, 2 GiB at 0.5 vCPU." A residual until a live run records drv's capacity probe passing (go-1 and go-2 slots below). | `dd009-s8-rehearsal.md:175-182`; `s8-capacity.ps1:447` | S8 | closed by run B's record |
+| T2-2, live defaults | Batch-72 review routing: "suites and mutants may fall back to live defaults if a seam is dropped". Interim measure (coordinator): every suite runs with an empty `AZURE_CONFIG_DIR`; at this baseline only the qualify suite sets one itself (`qualify-disposable-writer.test.ps1:385-387`), and the per-suite guard row above tracks the rest. The fix is the accepted T2-2(a) design: a single `$script:VLiteS8Live = $false`, set true only as the CLI block's first statement; live leaves fail closed; the ARM sender gets a `-TokenRunner` seam. | batch-72 review routing (outside the repo) | CI child | fixed in batch 73 |
+| Shallow-clone pin | CI 47538799735 failed both ha-powershell harness legs (jobs 145732772087, 145732772088) with "The pin was read at another commit" (`qualify-disposable-writer.test.ps1:884` at the run's head `52b2e703`; :1673 at this baseline): `actions/checkout@v5` is depth 1, so `rev-list --max-parents=0 HEAD` returned HEAD. Fix `539747ad` gave that job `fetch-depth: 0`. Residual: of the test jobs only ha-powershell fetches full history (the `changes` routing job also does, `ci.yml:43-45`). B-POLICY moves the producer-policy pin (`qualify-disposable-writer.ps1:254`) to W1a's path; it must keep that leg at depth 0 and re-derive the comment at `ci.yml:577-578`. | `.github/workflows/ci.yml:577-581` | B-POLICY | fixed in batch 73 |
+| R-C1..R-C4 | Campaign residuals. | `dd009-s8-campaign.md` (not on HA) | S8 | recorded; source on HA since batch 73 |
+| AD-C11 | Rolling-restart risk. | `dd009-s8-campaign.md` (not on HA) | S8 | recorded; source on HA since batch 73 |
+| S3 R1-R4 | S3's campaign-seam residuals. | `dd009-s8-campaign.md` (not on HA) | S3 | recorded; source on HA since batch 73 (R4 closed) |
 
 **Sources outside HA.** The coordinator ruling quoted for R-S8-09L and
 R-S8-14L (2026-12-05) and the batch-72 review routing quoted for T2-2
@@ -2885,7 +2910,7 @@ owner records and the coordinator's rulings record and the register did not
 yet hold, some of them older than `45bec5b3`, and run B's open finding.
 Sources are at `c65a0865`, except `dd009-s8-readiness.md`,
 `dd009-s8-safety.md`, `dd009-s8-rehearsal.md` and this PRD, which are cited
-as batch 79 leaves them. Neither table is a gate input or a waiver.
+as batch 82 leaves them. Neither table is a gate input or a waiver.
 
 | Row above | Status now | Source |
 |---|---|---|
@@ -2894,36 +2919,36 @@ as batch 79 leaves them. Neither table is a gate input or a waiver.
 | T2-1, folder admission | fixed in batch 73: `-Mode Cleanup` admits its folder with `Assert-VLiteS8RunFolder` (owner-only, outside every checkout) before anything else | `dd009-s8-rehearsal-mode.md:241,406` |
 | T2-1, exporter fallback | fixed in batch 73: cleanup takes the newest complete export only on the container list's exact 403, once the run actor's grant is gone; any other export failure refuses | `dd009-s8-cleanup.md:117-119`; `dd009-s8-rehearsal-mode.md:406` |
 | T2-2, exporter GETs | recorded as design in batch 73: Postflight and Cleanup need no go, so cleanup works after the go expires; their ARM sender is built `-ReadDelete` (GET and DELETE only), and the exporter's GETs stay ungated for the same reason | `dd009-s8-rehearsal-mode.md:76-77` |
-| 72b F1 | fixed in batch 73: the body allowlist's field sets match ordinally (`Array.IndexOf`) | `dd009-s8-readiness.md:166,970` |
-| 72b F2 | fixed in batch 73: each exact name and value is one string, compared ordinally | `dd009-s8-readiness.md:166,970` |
+| 72b F1 | fixed in batch 73: the body allowlist's field sets match ordinally (`Array.IndexOf`) | `dd009-s8-readiness.md:166,976` |
+| 72b F2 | fixed in batch 73: each exact name and value is one string, compared ordinally | `dd009-s8-readiness.md:166,976` |
 | T2-2, live defaults | fixed in batch 73: `$script:VLiteS8Live` is `$false` until the command line's first statement sets it, and the ARM sender takes `-TokenRunner` | `qualify-disposable-writer.ps1:416,3766-3767`; `s8-arm-transport.ps1:1435`; `dd009-s8-rehearsal-mode.md:407` |
 | Shallow-clone pin | fixed in batch 73: ha-powershell checks out with `fetch-depth: 0`, and B-POLICY's pin is W1a's path | `.github/workflows/ci.yml:579-583`; `qualify-disposable-writer.ps1:3762-3764` |
 | R-C1..R-C4 | recorded; the source is on HA since batch 73: R-C1, S8-09-set-readers NOT EXECUTED; R-C2, S8-14 NOT EXECUTED; R-C3, ReadReplicas' `ready` can lag w0's `/ready`; R-C4, product lines read with the shared JSON reader, not a strict one | `dd009-s8-campaign.md:124-125,190,194,215,337` |
 | AD-C11 | recorded; the source is on HA since batch 73: a container ready and unchanged across the fault is `INCOMPLETE`, not `FAIL`. Its rolling-restart residual is R-C5, below | `dd009-s8-campaign.md:225-226` |
 | S3 R1-R4 | recorded; the source is on HA since batch 73. R4 is closed by S3's second delivery (`3d2231a7`) | `dd009-s8-campaign-seams.md:1147-1155` |
-| C3 foundation at go-1 | closed by run B's record: go-4's Run built the foundation to its planned stop (packet CANDIDATE, retained), as go-2's run `3a3eec2602d5` and go-3's run A did in rehearsal | `dd009-s8-readiness.md:1182`; S8 campaign evidence, below |
-| w0/drv 0.5 vCPU fit | closed by run B's record: drv's capacity probe ended `Succeeded`, and w0, which follows the probe and its volume fit, was created and started (Q11's console), as in go-2's run `3a3eec2602d5` and go-3's run A | `dd009-s8-rehearsal.md:186-188`; `dd009-s8-readiness.md:1182` |
+| C3 foundation at go-1 | closed by run B's record: go-4's Run built the foundation to its planned stop (packet CANDIDATE, retained), as go-2's run `3a3eec2602d5` and go-3's run A did in rehearsal | `dd009-s8-readiness.md:1188`; S8 campaign evidence, below |
+| w0/drv 0.5 vCPU fit | closed by run B's record: drv's capacity probe ended `Succeeded`, and w0, which follows the probe and its volume fit, was created and started (Q11's console), as in go-2's run `3a3eec2602d5` and go-3's run A | `dd009-s8-rehearsal.md:186-188`; `dd009-s8-readiness.md:1188` |
 
 | ID | Description | Source | Owner | Status |
 |---|---|---|---|---|
 | R-RUN-WINDOW | The window is a gate, not a guarantee (Q13): the caps' sum, B(R) = 14R + 23911 s, fits the 28,800 s window only for R up to 349 s. At R = 1800, go-3's and go-4's, it is 49,111 s, 20,311 s over, so an admitted step can carry Run past the window. Cleanup runs outside it, with its own 7200 s (run A's took 715 s, and run B's export and cleanup 606 s). | `dd009-s8-run-composition.md:835-846,934-936` | S3 / coordinator | recorded |
-| R-ARM-READY-EARLY | ARM's app-level readiness (`Succeeded`, the latest revision ready, `runningStatus` `Running`) doesn't prove a started replica: go-1b's reactivation check read all three while the revision was `Activating` and its one replica `NotRunning`. The campaign doesn't rely on it: it reads replica and container state, and S8-01 waits for w0 to settle (G). Low. | `dd009-s8-campaign.md:227-235`; `s8-campaign.ps1:583-586`; `dd009-s8-rehearsal.md:478-480` | S2 / coordinator | recorded |
-| R-COND-PUT | No provider honours `If-None-Match: *` or `If-Match` on a PUT (M6), so a create's `If-None-Match: *` is no guard live; ownership rests on the absence read and `systemData`'s genuine-create proof. The shape probe sampled no app; live, on w0, probe 09 (`IfNoneMatch`) answered 201 with its operation `Succeeded` and an effect in go-2's run `3a3eec2602d5` (changes `[document]`, schema /3) and in go-3's run A (`changedPaths` only `maxInactiveRevisions`, ruled provider normalization), the revision count 1 both times. | `dd009-s8-safety.md:776` and the section after it; `dd009-s8-readiness.md:1159` | S8 / coordinator | recorded |
+| R-ARM-READY-EARLY | ARM's app-level readiness (`Succeeded`, the latest revision ready, `runningStatus` `Running`) doesn't prove a started replica: go-1b's reactivation check read all three while the revision was `Activating` and its one replica `NotRunning`. The campaign doesn't rely on it: it reads replica and container state, and S8-01 waits for w0 to settle (G). Low. | `dd009-s8-campaign.md:227-235`; `s8-campaign.ps1:583-586`; `dd009-s8-rehearsal.md:496-498` | S2 / coordinator | recorded |
+| R-COND-PUT | No provider honours `If-None-Match: *` or `If-Match` on a PUT (M6), so a create's `If-None-Match: *` is no guard live; ownership rests on the absence read and `systemData`'s genuine-create proof. The shape probe sampled no app; live, on w0, probe 09 (`IfNoneMatch`) answered 201 with its operation `Succeeded` and an effect in go-2's run `3a3eec2602d5` (changes `[document]`, schema /3) and in go-3's run A (`changedPaths` only `maxInactiveRevisions`, ruled provider normalization), the revision count 1 both times. | `dd009-s8-safety.md:776` and the section after it; `dd009-s8-readiness.md:1165` | S8 / coordinator | recorded |
 | R-JOB-NO-ETAG | Jobs carry no ETag (M7): a job create that ends `Failed` is never re-created, and cleanup's DELETE of a job carries no `If-Match`. | `dd009-s8-safety.md:289-291,777` | S8 | recorded |
 | R-PROBE-LOCATION | The probe path's `Wait-VLiteS8ArmProbeOperation` still waits out a 2xx's `Location`; M2 changed the create path's rule, not the probe's, and no live re-PUT named a `Location`. | `dd009-s8-safety.md:936-941` | S8 | recorded |
 | R-TIME-LENIENT-OFFSET | `ConvertTo-VLiteS8OwnershipTime` reads a time ending `Z` or `±hh:mm` with `[DateTimeOffset]::TryParse` in the invariant culture, as before M3, so other layouts read too (`2026-12-08 01:36:08Z`, `12/08/2026 01:36:08Z`), each as the right instant. Only the offset-less form (M3) is exact. Low and pre-existing; no change (the coordinator, 2026-12-08). | `qualify-disposable-writer.ps1:2777-2795` (the branch, `:2784-2786`) | S8 / coordinator | recorded |
 | R-EXIT-UNKNOWN-STATUS | Outside Run, `Get-VLiteS8ExitCode` exits 1 only for `S8_REFUSED` and a rehearsal stop that didn't succeed, with no allowlist of the module's statuses, so a status the module never emits would exit 0. Run's mapping (Q9) exits 1 for an unknown status. From batch 74's hooks review (its M1 follow-up). Low: the records quote each status line. | `qualify-disposable-writer.ps1:3726-3740` | S7a / coordinator | recorded |
-| R-ARM-429 | Transient ARM answers (R-429, M9): the re-send relies on ARM rejecting a throttled request before applying it; a write answered 5xx or with no answer is never sent again and stays Unknown. A request can wait up to 300 s more (in theory 1140 s), settle waits and operation polls multiply that per read, and the gate still bounds Run's window at its steps. | `dd009-s8-safety.md:1102-1130`; `dd009-s8-readiness.md:1096` | S3 | recorded |
-| R-ARM-429-RECORD | Run's run.json keeps the transport's record (CR-R429-1); Rehearsal, cleanup and QDW's printout don't yet. | `dd009-s8-safety.md:1134-1135`; `dd009-s8-readiness.md:1097` | S3 | deferred (after the campaign) |
+| R-ARM-429 | Transient ARM answers (R-429, M9): the re-send relies on ARM rejecting a throttled request before applying it; a write answered 5xx or with no answer is never sent again and stays Unknown. A request can wait up to 300 s more (in theory 1140 s), settle waits and operation polls multiply that per read, and the gate still bounds Run's window at its steps. | `dd009-s8-safety.md:1102-1130`; `dd009-s8-readiness.md:1102` | S3 | recorded |
+| R-ARM-429-RECORD | Run's run.json keeps the transport's record (CR-R429-1); Rehearsal, cleanup and QDW's printout don't yet. | `dd009-s8-safety.md:1134-1135`; `dd009-s8-readiness.md:1103` | S3 | deferred (after the campaign) |
 | CR-M9-1 | Each transport wait's deadline measured in elapsed time by the same `-Clock` seam, so a wait ends within D plus one read's W. | `dd009-s8-safety.md:1131-1133` | S3 | deferred (after the campaign) |
-| M8 | A codeless 404 only delays the decision within the wait's bound; if ARM answers only codeless 404s to the bound, the outcome is Unknown and the cleanup refuses, for a later cleanup to settle. | `dd009-s8-safety.md:1136-1137`; `dd009-s8-readiness.md:1098` | S3 | recorded |
-| W-AUTH, token not witnessed | The backends' startup token (`backend-token-g<N>`) is inert and projected outside `/run/vlite`, so `/ready`'s witness doesn't cover it. | `dd009-s8-readiness.md:1117` | S7a | recorded |
-| W-AUTH, same-shape swap | A different token of the right shape in the private generation file goes undetected, as `gw-seed` would; no change (the coordinator). | `dd009-s8-readiness.md:1130` | coordinator | recorded |
-| W-AUTH, pre-W-AUTH generation file | A generation file written before W-AUTH lacks the token, so its rerun refuses until the reviewed manual rotation procedure adds one. | `dd009-s8-readiness.md:1131` | coordinator | recorded |
-| R-WAUTH-READER-ADOPTION | Rust's reader inputs refuse a reader that `deploy.ps1` made after W-AUTH (`aca::reader_delivery`'s exact layout; no `--token-file`): fail closed. Adopting those readers is existing-tenant migration, out of scope. | `dd009-s8-readiness.md:1133` | coordinator | recorded |
-| R-W0-CONTROL-FIRST | Under gateway trust, w0 reads the control state before the writer's authority, so it can't print `writer_authority_missing` before the seed: R1 is N/A. The refusal stays covered offline. Run B didn't reach S8-03-authority-missing: the campaign refused at its input check. | `dd009-s8-readiness.md:178,1182`; `dd009-s8-safety.md:943-945` | coordinator | recorded |
-| NOT SAMPLED probes | Run A's probes stopped at 09 (w0's `IfNoneMatch`), so its five later probes weren't sampled: w0's `IfMatch`, drv's job `IfNoneMatch` and `IfMatch`, and the role assignment's `IfNoneMatch` and `IfMatch`. Run sends no probes (Q11). | `dd009-s8-readiness.md:1161` | coordinator | recorded |
-| maxInactiveRevisions | Run A's probe 09 changed only `$.properties.configuration.maxInactiveRevisions`, which the creation body never sets; the coordinator ruled it provider normalization (Q11 PASS). The probe still reads it as an effect. | `dd009-s8-readiness.md:1161` | coordinator | recorded |
+| M8 | A codeless 404 only delays the decision within the wait's bound; if ARM answers only codeless 404s to the bound, the outcome is Unknown and the cleanup refuses, for a later cleanup to settle. | `dd009-s8-safety.md:1136-1137`; `dd009-s8-readiness.md:1104` | S3 | recorded |
+| W-AUTH, token not witnessed | The backends' startup token (`backend-token-g<N>`) is inert and projected outside `/run/vlite`, so `/ready`'s witness doesn't cover it. | `dd009-s8-readiness.md:1123` | S7a | recorded |
+| W-AUTH, same-shape swap | A different token of the right shape in the private generation file goes undetected, as `gw-seed` would; no change (the coordinator). | `dd009-s8-readiness.md:1136` | coordinator | recorded |
+| W-AUTH, pre-W-AUTH generation file | A generation file written before W-AUTH lacks the token, so its rerun refuses until the reviewed manual rotation procedure adds one. | `dd009-s8-readiness.md:1137` | coordinator | recorded |
+| R-WAUTH-READER-ADOPTION | Rust's reader inputs refuse a reader that `deploy.ps1` made after W-AUTH (`aca::reader_delivery`'s exact layout; no `--token-file`): fail closed. Adopting those readers is existing-tenant migration, out of scope. | `dd009-s8-readiness.md:1139` | coordinator | recorded |
+| R-W0-CONTROL-FIRST | Under gateway trust, w0 reads the control state before the writer's authority, so it can't print `writer_authority_missing` before the seed: R1 is N/A. The refusal stays covered offline. Run B didn't reach S8-03-authority-missing: the campaign refused at its input check. | `dd009-s8-readiness.md:178,1188`; `dd009-s8-safety.md:943-945` | coordinator | recorded |
+| NOT SAMPLED probes | Run A's probes stopped at 09 (w0's `IfNoneMatch`), so its five later probes weren't sampled: w0's `IfMatch`, drv's job `IfNoneMatch` and `IfMatch`, and the role assignment's `IfNoneMatch` and `IfMatch`. Run sends no probes (Q11). | `dd009-s8-readiness.md:1167` | coordinator | recorded |
+| maxInactiveRevisions | Run A's probe 09 changed only `$.properties.configuration.maxInactiveRevisions`, which the creation body never sets; the coordinator ruled it provider normalization (Q11 PASS). The probe still reads it as an effect. | `dd009-s8-readiness.md:1167` | coordinator | recorded |
 | Q11, Run's grants not probed | Run sends no safety probes; the same go's Rehearsal probed identical grants. | `dd009-s8-run-composition.md:932-933` | coordinator | recorded |
 | Signed redirect URL | The capture keeps the log redirect's signed URL in the owner-only run folder; it expires within minutes and is never published. | `dd009-s8-run-composition.md:926-927` | S3 | recorded |
 | Unreferenced objects | A producer refusal after some publishes leaves create-only, unreferenced objects in `s8-evidence`; they are exported and deleted with the run. | `dd009-s8-run-composition.md:928-929` | S3 | recorded |
@@ -2937,13 +2962,13 @@ as batch 79 leaves them. Neither table is a gate input or a waiver.
 | Ordinal guard, frozen list | A commit can extend the frozen list along with `$pending`, and the guard can't tell, except for the fixtures' two names; review holds that edit. | `dd009-s8-ordinal.md:466-467` | S3 | recorded |
 | C4 collector limits | Bypass readers, unconsulted denies, limited history, mutation between snapshots, no continuity controls, no in-product re-evaluation, storage immutability unprovable without ARM, product objects over about 12 KiB, and an original workload's template held to its list item's (unverified offline). Production C4 stays NOT PASSED. | `dd009-s8-c4-evidence.md:352-364` | CI child | recorded |
 | Request wall clock | A poll counts its GETs and waits, not each GET's own time, so stalled bodies stretch the log read (up to 75 minutes) and an ARM poll (about 3.5 hours at the defaults); two non-S8 senders stay unbounded once their headers arrive. | `dd009-s8-readiness.md:789-793` | CI child | recorded |
-| Test timing (R-QDW-TEST-CLOCK) | Phase 1's re-checks before the probe stay bound to the manifest's hash, so the qualify suite must reach the last of them within the hour (the coordinator's residual 10). | `dd009-s8-readiness.md:997` | coordinator | recorded |
-| Toolchain identity | The tool-build record holds a build number, not which `cl.exe` or `cc` ran; discovery stays trusted. | `dd009-s8-readiness.md:1266` | S8 | recorded |
-| Reverted step change | A step job's change reverted between its two readbacks is undetectable. | `dd009-s8-readiness.md:1596` | S8 | recorded |
+| Test timing (R-QDW-TEST-CLOCK) | Phase 1's re-checks before the probe stay bound to the manifest's hash, so the qualify suite must reach the last of them within the hour (the coordinator's residual 10). | `dd009-s8-readiness.md:1003` | coordinator | recorded |
+| Toolchain identity | The tool-build record holds a build number, not which `cl.exe` or `cc` ran; discovery stays trusted. | `dd009-s8-readiness.md:1350` | S8 | recorded |
+| Reverted step change | A step job's change reverted between its two readbacks is undetectable. | `dd009-s8-readiness.md:1680` | S8 | recorded |
 | R-PROJECTION-MIN-RACE | The projection reader installs generation N+1 before its poll callback raises the verifier's minimum, so `/ready` and verification can see N+1 with minimum N for microseconds. Seen once, as a macOS CI flake (run 48222910050, job 148028314829, at `gateway_trust_tests.rs:702`). Pre-existing (EPIC-003). | `src/server/gateway_trust.rs:287-294`; `src/server/gateway_trust_tests.rs:701-702` | gateway trust (EPIC-003) | recorded |
-| PowerShell 7.6.11 | PowerShell updated itself from 7.6.10 to 7.6.11 at about 03:55Z on 2026-12-09, between run A and run B. Nothing in the HA scripts or `ci.yml` names a 7.6 patch level, and QDW requires 5.1. | `dd009-s8-readiness.md:1180` | coordinator | disclosed |
-| Run-A-for-go-4 equivalence | Run A stands as go-4's Rehearsal for Q11: `git diff --name-only 7cd4679d 36458084` lists exactly QDW's suite and `s8-go.json` (the coordinator's ruling of 2026-12-09). The disclosed differences are the go record, batch 76's suite and PowerShell 7.6.11. | `dd009-s8-readiness.md:1180` | coordinator | ruled (2026-12-09) |
-| Seed receipt model (run B's finding) | The campaign reads campaign-binding's fourth line, WP-B1's `seed-receipt.json` (the engine's `vlite.tenant-seed-receipt/1`), as `vlite.tenant-seed-publish-receipt/2`, so run B's campaign refused at its input check (`s8_campaign_refused: seed receipt`), before its first call: a harness model mismatch; the product is consistent. Ruled option (A), the harness only: `seed_receipt_digest` is the SHA-256 of `seed-receipt.json`'s exact bytes, the value the product requires, so decision 23(d)'s value (PRD:3361) is unchanged. | `dd009-s8-readiness.md:1190`; at `c65a0865`, `s8-campaign.ps1:927-928,994-1010` and `no_readers_authorization.rs:767-772` | S3 | open: batch 78 fixes it test-first; go-5 and run C follow |
+| PowerShell 7.6.11 | PowerShell updated itself from 7.6.10 to 7.6.11 at about 03:55Z on 2026-12-09, between run A and run B. Nothing in the HA scripts or `ci.yml` names a 7.6 patch level, and QDW requires 5.1. | `dd009-s8-readiness.md:1186` | coordinator | disclosed |
+| Run-A-for-go-4 equivalence | Run A stands as go-4's Rehearsal for Q11: `git diff --name-only 7cd4679d 36458084` lists exactly QDW's suite and `s8-go.json` (the coordinator's ruling of 2026-12-09). The disclosed differences are the go record, batch 76's suite and PowerShell 7.6.11. | `dd009-s8-readiness.md:1186` | coordinator | ruled (2026-12-09) |
+| Seed receipt model (run B's finding) | The campaign reads campaign-binding's fourth line, WP-B1's `seed-receipt.json` (the engine's `vlite.tenant-seed-receipt/1`), as `vlite.tenant-seed-publish-receipt/2`, so run B's campaign refused at its input check (`s8_campaign_refused: seed receipt`), before its first call: a harness model mismatch; the product is consistent. Ruled option (A), the harness only: `seed_receipt_digest` is the SHA-256 of `seed-receipt.json`'s exact bytes, the value the product requires, so decision 23(d)'s value (PRD:3535) is unchanged. | `dd009-s8-readiness.md:1196`; at `c65a0865`, `s8-campaign.ps1:927-928,994-1010` and `no_readers_authorization.rs:767-772` | S3 | open: batch 78 fixes it test-first; go-5 and run C follow |
 
 ##### Since batch 77 (batch 79, at `0a93895b`)
 
@@ -2954,17 +2979,17 @@ findings of the CI child's audit of run C's fixtures against the product
 72b F1 and F2 rows), the RunA ruling, and the items of the coordinator's
 list that the register did not yet hold. Code is cited at `0a93895b`
 (`s8-campaign.ps1` moved in batch 78), and `dd009-s8-readiness.md`,
-`dd009-s8-rehearsal.md`, `dd009-s8-campaign.md` and this PRD as batch 79
+`dd009-s8-rehearsal.md`, `dd009-s8-campaign.md` and this PRD as batch 82
 leaves them. Neither table is a gate input or a waiver.
 
 | Row above | Status now | Source |
 |---|---|---|
-| Seed receipt model (run B's finding) | fixed in batch 78 (`0a93895b`), the harness only and test-first: the campaign reads the /1 engine receipt in its exact form and hashes its exact bytes, and run B's real lines are its suite's golden vector; verified live by run C: its input check admitted run C's seed receipt, and the campaign reached D9 at 14:25:31Z, past run B's stop | `dd009-s8-campaign.md:340-347` and section 14; `dd009-s8-readiness.md:1194,1205` |
-| R-W0-CONTROL-FIRST | recorded, and observed again in run C: w0 printed `control_state_missing` before the control publish and no `writer_authority_missing` 503 line before seed start, so S8-03-authority-missing stays INCOMPLETE | `dd009-s8-readiness.md:1205` |
+| Seed receipt model (run B's finding) | fixed in batch 78 (`0a93895b`), the harness only and test-first: the campaign reads the /1 engine receipt in its exact form and hashes its exact bytes, and run B's real lines are its suite's golden vector; verified live by run C: its input check admitted run C's seed receipt, and the campaign reached D9 at 14:25:31Z, past run B's stop | `dd009-s8-campaign.md:340-347` and section 14; `dd009-s8-readiness.md:1200,1211` |
+| R-W0-CONTROL-FIRST | recorded, and observed again in run C: w0 printed `control_state_missing` before the control publish and no `writer_authority_missing` 503 line before seed start, so S8-03-authority-missing stays INCOMPLETE | `dd009-s8-readiness.md:1211` |
 
 | ID | Description | Source | Owner | Status |
 |---|---|---|---|---|
-| R-C4-LIVE-WINDOW | Run C's D9 refused as stale. B's C4 check requires `now - live.observed_from <= 300 s`, and the harness's live collection runs its 141 scans in sequence, each retaining its request and response create-only with a readback, every call on a new client, so it re-publishes what the foundation retained. Run C's live packets spanned 601 s and 607 s and were read 667 s and 675 s after their `observed_from`, so both of D9's attempts were refused `cloud_store_unavailable` and the pool was exhausted. Ruled (coordinator, 2026-12-09), a harness fix in batch 80 (S3): one run-wide refs cache keyed by bytes and media type, connection reuse within each C4 collection, and a pre-dispatch guard (`Clock - observed_from <= 180 s`, otherwise collect again without consuming an n, at most 2 more times, then stop), covering D9 and suffix-live. B's rule is unchanged. Run D waits for two offline replays: the collection's local cost, and B's later checks on run C's bytes. | `dd009-s8-readiness.md:1215`; `src/server/tenant_provisioning/no_reader_sources.rs:948-958`; `dd009-s8-c4-evidence.md:300`; `s8-c4-evidence.ps1:299-356`; `s8-evidence-store.ps1:404-437` | S3 / coordinator | open (fix ruled) |
+| R-C4-LIVE-WINDOW | Run C's D9 refused as stale. B's C4 check requires `now - live.observed_from <= 300 s`, and the harness's live collection runs its 141 scans in sequence, each retaining its request and response create-only with a readback, every call on a new client, so it re-publishes what the foundation retained. Run C's live packets spanned 601 s and 607 s and were read 667 s and 675 s after their `observed_from`, so both of D9's attempts were refused `cloud_store_unavailable` and the pool was exhausted. Ruled (coordinator, 2026-12-09), a harness fix in batch 80 (S3): one run-wide refs cache keyed by bytes and media type, connection reuse within each C4 collection, and a pre-dispatch guard (`Clock - observed_from <= 180 s`, otherwise collect again without consuming an n, at most 2 more times, then stop), covering D9 and suffix-live. B's rule is unchanged. Run D waits for two offline replays: the collection's local cost, and B's later checks on run C's bytes. | `dd009-s8-readiness.md:1221`; `src/server/tenant_provisioning/no_reader_sources.rs:948-958`; `dd009-s8-c4-evidence.md:300`; `s8-c4-evidence.ps1:299-356`; `s8-evidence-store.ps1:404-437` | S3 / coordinator | open (fix ruled) |
 | R-AUDIT-F3 | W1b's open shape. The D9 candidate's producer reads the acceptor policy open-shape (`Read-VLiteS8D9Policy` takes the members it needs), and its suite's positive fixture has 6 of W1b's 12 members, where the product's `AcceptorPolicy` is closed (12 members, `deny_unknown_fields`) and D9 authorizes only retained bytes equal to the compiled ones. Latent: the committed W1b is complete (12 members, `approved`, 39659 bytes, no final LF) and unchanged since `3b8501de`. Later: check the closed shape, with the committed W1b as the positive fixture. | `s8-d9-candidate.ps1:113-121`; `s8-d9-candidate.test.ps1:149-160`; `src/server/tenant_provisioning/d9_readers/policy.rs:15-30`; `src/server/tenant_provisioning/d9_readers/authorize.rs:18-26` | S3 | recorded (latent) |
 | R-AUDIT-F4 | The environment ID compared OrdinalIgnoreCase. `New-VLiteS8CampaignTransferRequest` admits the plan's environment ID case-insensitively and copies the plan's own spelling into the TransferRequest, which its suite asserts with an uppercase spelling; the product checks the binding's ARM-ID form (`TargetBinding::valid`), then compares the environment ID exactly. Latent: plan admission requires the harness's own spelling (`-cne`). Later: emit `$script:VLiteS8EnvironmentId`. | `s8-campaign.ps1:1095-1098,1106`; `s8-campaign.test.ps1:2549-2550`; `qualify-disposable-writer.ps1:1420-1421,1516`; `src/server/failover.rs:728,737`; `src/server/failover_proof.rs:91` | S3 | recorded (latent) |
 | R-AUDIT-F5 | `route_receipt_digest` is only shape-checked. The product checks decision 23(d)'s digest as 64 hex and compares it as an opaque value; it never recomputes it from the seed receipt, so a wrong seed digest would be bound live, not refused. Batch 78's real-bytes golden (run B's receipt, its digest, the route digest and the 1071-byte TransferRequest) is the only guard; keep it. | `src/server/failover.rs:743`; `src/server/failover_proof.rs:98`; `s8-campaign.test.ps1:2258-2266,4221-4225`; `dd009-s8-campaign.md:347` | S3 | recorded |
@@ -2978,8 +3003,8 @@ leaves them. Neither table is a gate input or a waiver.
 | R-AUDIT-F13d | The retry rule's `_(unavailable\|indeterminate)` suffix also admits definite refusals: `operation_input_unavailable` (retained input missing or corrupt), `transfer_provenance_unavailable` (a retained link that differs) and, outside these paths, `lifecycle_transition_unavailable`. Such a refusal takes its retry and ends `INCOMPLETE`, not `FAIL`. Latent: a valid transfer carries no contents. Later: an explicit allowlist. | `s8-campaign.ps1:1253-1256`; `src/server/tenant_provisioning.rs:1006-1021`; `src/server/control_state_suffix.rs:95-124` | S3 | deferred (coordinator, 2026-12-09) |
 | R-AUDIT-F14 | The code cap. The product's refused-before-run code is any `[a-z0-9_]+`, and the harness caps it at 64 characters. Theoretical: no product code is longer. | `s8-campaign.ps1:1123`; `src/server/tenant_provisioning/admin.rs:2843-2851` | S3 | recorded (theoretical) |
 | R-AUDIT-F8 | Lines never seen live. The drv-work line, the stage line (its harness golden copies Rust's), d9's accepted and refused lines, and the witness and S3 events are hand-built on each side; each matches the source. Follow-up: take each one run C printed from its export and add it to the harness suites as a golden, as batch 78 did with run B's seed receipt. | `s8-c4-evidence.test.ps1:41`; `s8-campaign.test.ps1:2258-2266` | S3 / CI child | follow-up: of these, run C printed only d9's refused line, once per attempt (its export's `objects/874a3930…` and `objects/699edab7…`) |
-| RunA equivalence for go-5 | Run A stands as go-5's Rehearsal: `git diff --no-renames --name-status 7cd4679d 6c22007d` lists 13 paths, all within the ruled RunA set, and a Rehearsal stops at the foundation, while the product reads its compiled W1a only on the campaign path (the coordinator's ruling of 2026-12-09, quoted verbatim). | `dd009-s8-readiness.md:1202` | coordinator | ruled (2026-12-09) |
-| Idle environment (409) | The reused qual environment goes inactive when idle; the inventory's `httpRouteConfigs` read then answers 409 `ContainerAppEnvironmentNeedsReactivation`, and the run refuses before any write (go-1's first Image, 2026-12-07). Fail closed by design. The operator's preflight reactivates the environment with a throwaway app, a step the coordinator approved, outside the ledger and never evidence. | `dd009-s8-rehearsal.md:454-466` | coordinator / S8 | recorded |
+| RunA equivalence for go-5 | Run A stands as go-5's Rehearsal: `git diff --no-renames --name-status 7cd4679d 6c22007d` lists 13 paths, all within the ruled RunA set, and a Rehearsal stops at the foundation, while the product reads its compiled W1a only on the campaign path (the coordinator's ruling of 2026-12-09, quoted verbatim). | `dd009-s8-readiness.md:1208` | coordinator | ruled (2026-12-09) |
+| Idle environment (409) | The reused qual environment goes inactive when idle; the inventory's `httpRouteConfigs` read then answers 409 `ContainerAppEnvironmentNeedsReactivation`, and the run refuses before any write (go-1's first Image, 2026-12-07). Fail closed by design. The operator's preflight reactivates the environment with a throwaway app, a step the coordinator approved, outside the ledger and never evidence. | `dd009-s8-rehearsal.md:472-484` | coordinator / S8 | recorded |
 | 5.1 map literals | A `@{}` or `[ordered]@{}` literal's keys compare OrdinalIgnoreCase on pwsh 7.6 but CurrentCultureIgnoreCase on Windows PowerShell 5.1, which ignores U+FEFF, so there a key with a U+FEFF prefix finds the entry. The JSON decoders in the scanned modules build explicit comparers; the other literals have constant keys, or refuse untrusted keys first with an ordinal check, a claim that ruling 6's phase 2 checks with a guard rule. | `dd009-s8-ordinal.md:133-141` | S3 (with G1) | recorded |
 | Counts kept as recorded | Owner records keep each slice's own counts. R02's ledger and the batch-32 draft (`23785abe`) give the S7 target 57 tests; at `45bec5b3` it has 97 (AZURITE above). The template suite's 171 refusals, in the template slice's record and in the capacity and ordinal sweeps, all before `113451db`, are 175 since it (POWERSHELL above) and 196 at `0a93895b` (`dd009-s8-readiness.md`'s table). | `dd009-s7-harness.md:585`; `tests/ha_disposable_writer_azurite.rs:84`; `dd009-s7-template.md:159,177,195-199`; `dd009-s8-capacity.md:284`; `dd009-s8-ordinal.md:91` | PRD owner | disclosed |
 
@@ -3012,22 +3037,72 @@ waiver.
 |---|---|---|---|---|
 | R-C4-LIVE-MARGIN | The guard's margin is an estimate. The guard admits a live packet at most 180 s past its `observed_from` on the harness's clock, leaving D = 120 s of B's 300 s for the request step, the job's start and B's read, on the job's clock. Run C measured 46-49 s from the request step to B's check, and replay (i) estimates 50-54 s from the guard to B's read. The guard can't see the job's clock, so that time plus the two clocks' skew must stay within 120 s; past it B refuses again, `cloud_store_unavailable`, which spends a D9 attempt as a retry, and the suffix's request would be refused the same way. | `s8-c4-evidence.ps1:1041-1049`; `src/server/tenant_provisioning/no_reader_sources.rs:948-958`; run C's `checks\d9-console.txt` | S3 / coordinator | recorded (estimate) |
 
-#### S8 campaign evidence placeholders
+##### Since batch 80 (batch 82, at `25367ee5`)
 
-**Run C recorded the first campaign row results; no Run has qualified.**
-POWERSHELL is offline coverage, and a rehearsal is never evidence. go-4's
+The final pass. The first table updates rows above whose status batch 80's
+landing, run D or run E changes; the second adds go-6's extended RunA
+ruling, go-7's extended RunA ruling, a residual of batch 80's connection
+reuse, run D's finding, the two suffix residuals of S3's pre-run trace for
+go-7, the D9 acceptance's retention, and run E's findings. Code and the
+other documents are cited at `25367ee5`, and `dd009-s8-readiness.md` and
+this PRD as batch 82 leaves them; run D's finding cites the code run D ran,
+at `97ff2e14`. Neither table is a gate input or a waiver.
+
+| Row above | Status now | Source |
+|---|---|---|
+| R-C4-LIVE-WINDOW | closed by run D's record: batch 80's fix, landed at `97ff2e14` (its row above), holds live, under the ruling as the coordinator's two clarifications to S3 bound it: the run-wide refs cache keyed by the raw SHA-256 alone, keeping the artifact-type refusal; connection reuse opt-in, for the C4 collection only; c4-evidence's "## Residuals" and the request-step table unchanged. Run D's two D9 attempts each collected their live packet once, in 98 s and 87 s; the guard found both fresh, 106 s and 101 s past their `observed_from`; and B's checks passed, its reads at most 164 s and 157 s past it (a bound: the refused line's console time), within its 300 s. G then refused both on W7 (R-W7-NOT-RETAINED, below). Batch 80's span of about 62 s, the guard's read at about 78 s and B's at about 132 s are replay (i)'s model, not measurements, from run C's local cost (about 30 s), per-GET cost and export timings (530 blob calls at about 1.0 s each). | `dd009-s8-readiness.md:1227,1235,1260`; `s8-c4-evidence.ps1:99-114,333-335`; `dd009-s8-c4-evidence.md:317` |
+| R-C4-LIVE-MARGIN | recorded (estimate); run D bounds it live: at most 58 s and 56 s from the guard's check to B's read (B's bound less the guard's age, on two clocks), within D = 120 s. Its 50-54 s is replay (i)'s model, not a measurement (R-C4-LIVE-WINDOW, above). Run E: {RUNE_C4_MARGIN} | `dd009-s8-readiness.md:1260` |
+| Seed receipt model (run B's finding) | fixed in batch 78; verified live again by run D: its input check admitted run D's seed receipt, and the campaign reached D9 at 23:10:00Z. Run E: {RUNE_SEED} | `dd009-s8-readiness.md:1256` |
+| R-W0-CONTROL-FIRST | recorded, and observed again in run D: w0 printed only `control_state_missing` before the control publish and no `writer_authority_missing` 503 line before seed start, so S8-03-authority-missing stays INCOMPLETE. Run E: {RUNE_W0_CONTROL_FIRST} | `dd009-s8-readiness.md:1256` |
+| R-AUDIT-F9 | open: run D stopped at D9 too, before the transfer, so these paths are still never live. Run E: {RUNE_F9} | `dd009-s8-readiness.md:1256` |
+| R-AUDIT-F8 | follow-up: of these, run D printed only d9's refused line, once per attempt (its export's `objects/d92523c6…` and `objects/c0ebc555…`). Run E: {RUNE_F8} | `dd009-s8-readiness.md:1256` |
+
+| ID | Description | Source | Owner | Status |
+|---|---|---|---|---|
+| Extended RunA for go-6 | Run A stands as go-6's Rehearsal under the coordinator's extended RunA ruling, final for batch 80 landed at `97ff2e14` and quoted verbatim in the readiness report with its basis: batch 80 changes code a Rehearsal runs, so the extension rests on run D's own phase 2, which runs the changed collector before any campaign step, and the campaign proceeds only on the CANDIDATE foundation; four conditions, each met at `97ff2e14`: callers that don't opt in are unchanged, the packets' bytes are unchanged (the CI child's differential replay of run C), there is no Rust, Cargo, Dockerfile, workflow or deployment-body change beyond W1a, and the live-packet guard is Run-only. | `dd009-s8-readiness.md:1242,1248,1254` | coordinator | ruled (2026-12-09) |
+| R-C4-REUSE-COOKIES | Found by the CI child's EQUIV review of batch 80 (2026-12-09) and verified by S3 at `97ff2e14`: within one C4 collection, each leased handler keeps `UseCookies` at its default, true on pwsh 7.6.11 and on 5.1, since neither sender sets it where the handler is made, so a `Set-Cookie` on one response would be sent on that sender's later requests in the same collection; before batch 80 each request had its own fresh, empty cookie container. The packets' bytes can't change: a scan retains only its canonical `{method, path}` as its request, never wire headers (`Read-VLiteS8C4Scan`), so any effect stays on the wire, and the CI child's differential replay of run C found the packets unchanged; ARM and Blob authenticate by header. | `s8-arm-transport.ps1:1522-1527`; `s8-evidence-store.ps1:264-269`; `s8-c4-evidence.ps1:215-307` (the request, `:227`); `dd009-s8-readiness.md:1242` | S3 | recorded; post-delivery hardening sets `UseCookies = $false` in both places, test-first with an `HttpClientHandler`-derived fixture, since the suites' `FixtureHandler` (`s8-body-fake.test-helper.ps1:194`), an `HttpMessageHandler`, bypasses cookie handling |
+| R-W7-NOT-RETAINED | Run D's finding: G reads the D9 image receipt, W7, at the evidence prefix plus W1b's locator, `receipts/v1/image.json`, when it reads the runtime, after B's checks, and refuses `qualification_missing` if it isn't retained. At `97ff2e14` no harness script publishes it, so G refused both of run D's D9 attempts there and the pool was exhausted: a harness gap (B-EVID, the coordinator's verdict); G's rule is correct and unchanged. S3's offline G replay of run D, with W7 supplied, accepts both attempts, and without it reproduces run D's refusal byte for byte: offline evidence that the fix suffices for D9, not a live pass. | `dd009-s8-readiness.md:1267`; `src/server/tenant_provisioning/d9_readers/runtime.rs:152`; at `97ff2e14`, `s8-acceptor-policy.ps1:415` and `s8-evidence-store.ps1:43,97` | CI child | fixed in batch 81 (`25367ee5`); live, run E: {RUNE_W7} |
+| Extended RunA for go-7 | Run A stands as go-7's Rehearsal under the coordinator's extended RunA ruling, final for batch 81 landed at `25367ee5` and quoted verbatim in the readiness report with its basis: batch 81 changes no code a Rehearsal or phase 2 runs: W7's read and publish are in Run's composition, which Run calls only after phase 2's planned stop on the CANDIDATE foundation; four conditions, each met at `25367ee5`: a Rehearsal sends none of it, phase 2 is unchanged since go-6, there is no Rust, Cargo, Dockerfile, workflow or deployment-body change beyond W1a, and the paths from `7cd4679d` lie within go-6's extended RunA set and batch 81's 10. | `dd009-s8-readiness.md:1285,1291` | coordinator | ruled (2026-12-10) |
+| R-SUFFIX-LIVE-WINDOW | Found by S3's pre-run offline trace for go-7 (P3). The suffix's run checks B's C4 window, `now - observed_from <= 300 s`, a second time: in its no-readers closure, after G's mode (b) and the staged claim. Batch 80's 180 s guard budgets the request step up to B, not G and the claim: the margin then is about 145 s at run D's guard ages and about 70 s at the guard's limit, and G's live duration in mode (b) is unmeasured. If it's hit, the suffix refuses after its claim, keeps custody and is recorded only, and no row changes. | `src/server/tenant_provisioning/no_reader_sources.rs:1549-1556`, then `:952`; `dd009-s8-readiness.md:1293` | S3 | open, recorded only (33(b)); optional post-delivery hardening, the harness only: budget G in the guard, or record the suffix job's stderr times. Run E: {RUNE_R1} |
+| R-SUFFIX-G-PENDING | Found by the same trace. G's mode (b) at the suffix needs w0's claim at E=2: until w0 has made it, G refuses "writer epoch 2 has no claim yet (pending)". The campaign samples w0's readiness after work, for up to 900 s, before the stage, so w0 has normally claimed by the time the suffix runs G. | `src/server/tenant_provisioning/d9_readers/capacity.rs:161`; `dd009-s8-readiness.md:1293` | {REG_G_PENDING_OWNER} | recorded only (33(b)). Run E: {RUNE_R2} |
+| R-D9-ACCEPTANCE-RETENTION | Found by S3 (the coordinator's task P4, 2026-12-10). d9-accept writes the acceptance to the operations store, which run D's candidate (`objects/561e9708…`) binds to the run's `s8-control` container under `tenants/synthetic-1/tenant-operations/`: at `dd009-d9/acceptances/<key>.json`, by a conditional create it then reads back, with its publication receipt at `dd009-d9/objects/<sha256>`. Only w0 and gw (Reader) and drv (Contributor) have a role on `s8-control`. The run actor's only grant is on `s8-evidence` (Contributor), and the export holds `s8-evidence` alone, so no run folder retains either object, and cleanup deletes `s8-control` with the run's storage account. The run's evidence of an acceptance is instead d9-accept's accepted line, which it prints only after G's `acceptance_object` has read the acceptance back byte-equal, and whose `name`, `etag`, `raw_sha256`, `byte_length` and `accepted_at_unix_ms` the d9 step records in `campaign.json` (`composition.d9.acceptance`); and the suffix's live read of it, if the campaign reaches the suffix. | `src/server/failover_suffix/qualification.rs:498` (the key, `:516`), `:532` (the create, `:577-580`, and the read-back, `:581`) and `:1148-1163`; `qualify-disposable-writer.ps1:328-339` (`s8-control`, `:334-335`; the run actor, `:338`); `s8-d9-step.ps1:236-237`; `dd009-e7-scope.md:1909` | CI child (B-EVID) | open, post-delivery hardening: a retained copy needs a grant-matrix change, for an exporter of that prefix. Run E: {RUNE_ACCEPTANCE} |
+{RUNE_NEW_ROWS}
+
+**Sources outside HA (batch 82).** Run C's two offline replays rest on its
+records (`checks\c4-replay-local.txt`, `checks\c4-timing-probe.txt` and
+`checks\d9-offline-replay.txt`, in its run folder outside the repository),
+the CI child's differential replay on `b80-replay-97ff2e14.txt` (in its go-6
+kit and in run D's `checks\`), S3's offline G replay on
+`checks\g-offline-replay.txt` (in run D's folder), S3's pre-run trace for
+go-7 on `p3-post-d9-trace.txt` (in the coordinator's review folder), run D's
+rows, finding and candidate on run D's records and run E's rows on run E's
+records, each in its run folder. The extended RunA ruling, go-7's extended
+RunA ruling, S3's P4 finding, the coordinator's verdict on run D and its two
+clarifications of batch 80's ruling are session messages.
+
+#### S8 campaign evidence
+
+**{RUNE_LEAD_HEADLINE}** POWERSHELL is offline coverage, and a rehearsal is
+never evidence. In brief, with the detail in each go's section below: run A,
+go-3's Rehearsal, reached the foundation's planned stop and passed Q11, and
+the coordinator's rulings let it stand as go-4's to go-7's Rehearsal. go-4's
 Run, run B, the first Run, did not qualify: the campaign refused at its own
-input check, before its first call. go-5's Run, run C, passed that check but
-did not qualify either: both of D9's attempts were refused because B's C4
-live observation was stale, a harness timing mismatch whose fix is ruled for
-batch 80. The scenario table (`s8-scenarios.ps1:111-260`, unchanged at
-`0a93895b`) contains planned `live` rows; that label is not an execution
-result. `s8-campaign.ps1` and its owner record `dd009-s8-campaign.md` are on
-HA since batch 73, and Run's composition and mode since batch 74. Decision 33
-overrides the second-transfer plans while bootstrap custody is held. Batch 77
-records the rehearsals' and run B's outcomes below, from the coordinator's
-rulings and run B's records, and batch 79 records go-5's and run C's, from
-the coordinator's rulings and run C's records.
+input check, before its first call. go-5's Run, run C, passed that check and
+recorded the first campaign row results, but did not qualify either: both of
+D9's attempts were refused because B's C4 live observation was stale. go-6's
+Run, run D, did not qualify either: batch 80's guard found both live packets
+fresh and B's checks passed, but G refused both of D9's attempts because the
+D9 image receipt (W7) isn't retained. go-7's Run, run E, {RUNE_LEAD}.
+Through run D, each Postflight printed `S8_POSTFLIGHT_CLEAN`, the RG equal
+to its 7-resource baseline, and run E's is in go-7's section. The scenario
+table (`s8-scenarios.ps1:111-260`, unchanged at `25367ee5`) contains planned
+`live` rows; that label is not an execution result. `s8-campaign.ps1` and
+its owner record `dd009-s8-campaign.md` are on HA since batch 73, and Run's
+composition and mode since batch 74. Decision 33 overrides the
+second-transfer plans while bootstrap custody is held. Batch 77 records the
+rehearsals' and run B's outcomes below, batch 79 go-5's and run C's, and
+batch 82 go-6's, go-7's, run D's and run E's, each from the coordinator's
+rulings and the runs' records.
 
 ##### go-1 and go-1b: rehearsals without the producer policy approval
 
@@ -3051,7 +3126,7 @@ the coordinator's rulings and run C's records.
 |---|---|
 | Go commit | `7cd4679d` on `mahpate-ha-s8-go-3`, on batch 75's landed `3b8501de`: Image, Rehearsal and Run, landed `["K2b","S5 slice E"]`. |
 | Run A | `b25702b49e1b`: the foundation's planned stop with the packet CANDIDATE, and an export of 286 blobs. Its probes stopped with effect at 09 (w0's `IfNoneMatch`), on provider normalization alone, and left five NOT SAMPLED. Cleanup took 715 s, and Postflight printed `S8_POSTFLIGHT_CLEAN` (7/0/1/0). |
-| Q11 | PASS, with the cleanup-window refinement (`dd009-s8-readiness.md:1159`). |
+| Q11 | PASS, with the cleanup-window refinement (`dd009-s8-readiness.md:1165`). |
 | Run | none: go-3's CI failed QDW's suite by construction (the go-at-HEAD finding), so Capture could never pass. Batch 76 fixes the suite. |
 
 ##### go-4: the S8 campaign, run B (not qualified)
@@ -3060,15 +3135,15 @@ Each row's result is one of PASS, FAIL, INCOMPLETE, BLOCKED or NOT EXECUTED,
 recorded only from run B's evidence. go-4 is `36458084` on
 `mahpate-ha-s8-go-4`, on batch 76's landed `c65a0865`: Image, Rehearsal and
 Run. Its Rehearsal is run A, by the coordinator's run-A equivalence ruling of
-2026-12-09, and its Run is run B (`dd009-s8-readiness.md:1178`).
+2026-12-09, and its Run is run B (`dd009-s8-readiness.md:1184`).
 
 | Field | Entry |
 |---|---|
 | Run B | `2ab6c08d5013`, 2026-12-09 06:33:07Z to 07:21:23Z, on image `sha256:153fc253…`, whose `vlite-server` binary is byte-identical to run A's: `S8_RUN_STOPPED`, qualification INCOMPLETE, 917 Azure calls, exit code 1. Its `ciEvidence` is go-4's CI 48233957741, which passed 40 of 40 jobs on attempt 1. |
 | Composition | C0 to C6. Phase 2 stopped as planned at the foundation, with the packet CANDIDATE (`objects/e803956c…`) retained. The producers s2-c, s3-b2 and cr-s4-1 were at `36458084`; S7 passed 121 of 121; the replay served 14 of 14; the successor read answered 200; the D9 candidate was created, and d9 never ran. |
-| Campaign | refused with `s8_campaign_refused: seed receipt` at its input check (C6's `Assert-VLiteS8CampaignInputs`), before its first call, so no row ran: a harness model mismatch, and the product is consistent (run B's finding, `dd009-s8-readiness.md:1190`). |
+| Campaign | refused with `s8_campaign_refused: seed receipt` at its input check (C6's `Assert-VLiteS8CampaignInputs`), before its first call, so no row ran: a harness model mismatch, and the product is consistent (run B's finding, `dd009-s8-readiness.md:1196`). |
 | Export, cleanup and postflight | `export-1`: 304 blobs, with all 270 objects the packet references. Cleanup removed 38 resources, and the export and cleanup took 606 s of 7200 s. Postflight printed `S8_POSTFLIGHT_CLEAN` (7/0/1/0), and the coordinator's own RG check agreed. Q11's console clauses hold under the cleanup-window refinement. |
-| Records | `run.json` `29658a85…`, `campaign.json` `de291d22…` and `phase2-result.json` `343bc1ca…` (`dd009-s8-readiness.md:1182`). |
+| Records | `run.json` `29658a85…`, `campaign.json` `de291d22…` and `phase2-result.json` `343bc1ca…` (`dd009-s8-readiness.md:1188`). |
 
 | Row | Scenario rows (`s8-scenarios.ps1`) | Result | Artifact refs | Constraints / owner |
 |---|---|---|---|---|
@@ -3096,18 +3171,18 @@ A row the campaign drives is PASS, FAIL, INCOMPLETE, PENDING or NOT EXECUTED
 (`s8-campaign.ps1:54`) on run C's evidence; a row it never drives keeps its
 table disposition, OFFLINE, INCOMPLETE or NOT PASSED, with the reason "not
 driven live: its disposition stands" (`s8-campaign.ps1:54-56`). go-5 is
-`6c22007d` on`
+`6c22007d` on
 `mahpate-ha-s8-go-5`, on batch 78's landed `0a93895b`: Image, Rehearsal and
 Run. Its Rehearsal is run A, by the coordinator's RunA ruling of 2026-12-09,
-and its Run is run C (`dd009-s8-readiness.md:1200`).
+and its Run is run C (`dd009-s8-readiness.md:1206`).
 
 | Field | Entry |
 |---|---|
 | Run C | `9cfe500109da`, 2026-12-09 13:37:07Z to 15:14:10Z, on image `sha256:16ff87dc…`, whose `vlite-server` binary embeds batch 78's W1a, so it is not run B's: `S8_RUN_STOPPED`, qualification INCOMPLETE, 1213 Azure calls, exit code 1. Its `ciEvidence` is go-5's CI 48300229509, which passed 40 of 40 jobs on attempt 1. |
 | Composition | C0 to C6. Phase 2 stopped as planned at the foundation, with the packet CANDIDATE (`objects/7a772c54…`) retained. The producers s2-c, s3-b2 and cr-s4-1 were at `6c22007d`; S7 passed 121 of 121; the replay served 14 of 14; the successor read answered 200; the D9 candidate was created (`objects/a2d469e1…`), and D9 ran. |
-| Campaign | passed its input check, which admitted run C's seed receipt (batch 78's fix, verified live), and reached D9 at 14:25:31Z. Both of D9's attempts, the pool's bound, were refused `cloud_store_unavailable` (503) on B's C4 freshness rule: the live packets were read 667 s and 675 s after their `observed_from`, against its 300 s. The step and the campaign stopped there (`s8_d9_step_stopped`, `s8_campaign_stopped`), so no row after D9 ran: a harness timing mismatch, and the product rule is correct and unchanged (run C's finding, `dd009-s8-readiness.md:1215`). |
+| Campaign | passed its input check, which admitted run C's seed receipt (batch 78's fix, verified live), and reached D9 at 14:25:31Z. Both of D9's attempts, the pool's bound, were refused `cloud_store_unavailable` (503) on B's C4 freshness rule: the live packets were read 667 s and 675 s after their `observed_from`, against its 300 s. The step and the campaign stopped there (`s8_d9_step_stopped`, `s8_campaign_stopped`), so no row after D9 ran: a harness timing mismatch, and the product rule is correct and unchanged (run C's finding, `dd009-s8-readiness.md:1221`). |
 | Export, cleanup and postflight | `export-1`: 348 blobs, with all 270 objects the packet references. Cleanup removed 38 resources, and the export and cleanup took 931 s of 7200 s. Postflight printed `S8_POSTFLIGHT_CLEAN` (7/0/1/0), and the coordinator's own RG check agreed. Q11's console clauses hold, with no flag, under the cleanup-window refinement. |
-| Records | `run.json` `cd0d234a…`, `campaign.json` `1e64a266…` and `phase2-result.json` `932fe950…` (`dd009-s8-readiness.md:1205`) |
+| Records | `run.json` `cd0d234a…`, `campaign.json` `1e64a266…` and `phase2-result.json` `932fe950…` (`dd009-s8-readiness.md:1211`) |
 
 | Row | Scenario rows (`s8-scenarios.ps1`) | Result | Artifact refs | Constraints / owner |
 |---|---|---|---|---|
@@ -3128,15 +3203,95 @@ and its Run is run C (`dd009-s8-readiness.md:1200`).
 | S8-14 | :247-258 | NOT EXECUTED ("R-C2: w0 prints no line for its skipped scheduled collection (backup_policy.rs run_job), and no drv listing verb or run-actor grant on s8-data can show the archive unchanged (AD-C6)"); S8-14-classification and S8-14-races OFFLINE | none: the row did not run | as go-4's |
 | Runtime, capacity, IAM, raw manifests and cleanup | protocol:152-223; decisions 31-33 | campaign-driver NOT EXECUTED ("stopped at d9"); campaign-create-primitive and campaign-od-006 NOT PASSED; not executed as campaign evidence | run C's image, capacity, export, cleanup and Postflight records (above); no campaign evidence | as go-4's |
 
+##### go-6: the S8 campaign, run D (not qualified)
+
+Each row's result is as run D's `campaign.json` records it, with its reason,
+under go-5's rule (above). go-6 is `8e53bb9e` on `mahpate-ha-s8-go-6`, on
+batch 80's landed `97ff2e14`: Image, Rehearsal and Run. Its Rehearsal is run
+A, by the coordinator's extended RunA ruling of 2026-12-09, and its Run is
+run D (`dd009-s8-readiness.md:1246`).
+
+| Field | Entry |
+|---|---|
+| Rehearsal | Run A, by the coordinator's extended RunA ruling of 2026-12-09, final for batch 80 landed at `97ff2e14`: run D's own phase 2 re-runs batch 80's collector before any campaign step (`s8-run-mode.ps1:434-436`), and Run composes the campaign only after the foundation's planned stop (`:439`, `:452-461`), on the CANDIDATE foundation (`s8-run-composition.ps1:284`); its condition (ii), the CI child's differential replay, found run C's packets unchanged (`dd009-s8-readiness.md:1242,1248,1254`). |
+| Run D | `433ebc239389`, 2026-12-09 22:31:16Z to 23:35:12Z, on image `sha256:1e37a5dd…`, whose `vlite-server` binary embeds batch 80's W1a, so it is not run C's: `S8_RUN_STOPPED`, qualification INCOMPLETE, 1213 Azure calls, exit code 1. Its `ciEvidence` is go-6's CI 48397941634, which passed 40 of 40 jobs on attempt 2 (`dd009-s8-readiness.md:1255`). |
+| Composition | C0 to C6. Phase 2 stopped as planned at the foundation, with the packet CANDIDATE (`objects/9152d520…`) retained. The producers s2-c, s3-b2 and cr-s4-1 were at `8e53bb9e`; S7 passed 121 of 121; the replay served 14 of 14; the successor read answered 200; the D9 candidate was created (`objects/561e9708…`), and D9 ran. |
+| Campaign | passed its input check, admitting run D's seed receipt, and reached D9 at 23:10:00Z. Batch 80's guard found both live packets fresh, 106 s and 101 s past their `observed_from`, and B's checks passed, but G refused both of D9's attempts, the pool's bound, `qualification_missing` (409), because the D9 image receipt (W7) isn't retained. The step and the campaign stopped there (`s8_d9_step_stopped`, `s8_campaign_stopped`), so no row after D9 ran: a harness gap, which batch 81 fixed, and G's rule is correct and unchanged (run D's finding, `dd009-s8-readiness.md:1267`). |
+| C4 live window | Under batch 80's guard, each attempt's live packet was collected once and found fresh. Run D measured spans of 98 s and 87 s, the guard's checks at 106 s and 101 s past `observed_from`, and B's reads at most 164 s and 157 s past it (a bound: the refused line's console time), so at most 58 s and 56 s after the guard's. Batch 80's span of about 62 s, the guard's read at about 78 s and B's at about 132 s are replay (i)'s model, not measurements (its inputs: run C's local cost, about 30 s, its per-GET cost and its export timings, 530 blob calls at about 1.0 s each; `dd009-s8-readiness.md:1260`). |
+| Export, cleanup and postflight | `export-1`: 360 blobs, with all 270 objects the packet references. Cleanup removed 38 resources, and the export and cleanup took 699 s of 7200 s. Postflight printed `S8_POSTFLIGHT_CLEAN` (7/0/1/0), and the coordinator's own RG check agreed. Q11's console clauses hold under run C's cleanup-window refinement; the checker's 3 flags (one w0 start, 23:29:37Z) and gw's 339 `control_state_unavailable` polls all follow cleanup's first role-assignment delete (begun 23:26:13Z, succeeded 23:26:15Z; `checks\activity-log-run.txt`); before it, w0 and gw printed only the expected lines. |
+| Records | `run.json` `abf69d6c…`, `campaign.json` `8b08c3cf…` and `phase2-result.json` `818f3bb3…` (`dd009-s8-readiness.md:1266`) |
+
+| Row | Scenario rows (`s8-scenarios.ps1`) | Result | Artifact refs | Constraints / owner |
+|---|---|---|---|---|
+| S8-01 | :130-137 (live) | NOT EXECUTED ("stopped at d9") | none: the row did not run | as go-4's |
+| S8-02 | :138-146 | PASS ("private volume, no key, and a writer start past its capacity checks"); S8-02-isolation INCOMPLETE (its disposition) | w0's console query and its result (`objects/6a291251…`, `objects/e1858226…`), and the w0 and gw app reads, each request and response (`objects/4f2900d1…`, `objects/f8cd3cc4…`, `objects/d117add8…`, `objects/1c6a9117…`); no violation, unread or unreadable source | as go-4's |
+| S8-03 | :147-176 | NOT EXECUTED ("stopped at d9"); S8-03-authority-missing INCOMPLETE ("no writer_authority_missing 503 line before seed start - M"; R-W0-CONTROL-FIRST); S8-03-seed-claimed PASS ("writer_authority_claimed 409 after seed end + M"); S8-03-fresh-install and S8-03-interruptions OFFLINE | the two refusal subrows: w0's console query and its result (`objects/6a291251…`, `objects/e1858226…`); none for the rest | as go-4's |
+| S8-04 | :177-185 | NOT EXECUTED ("stopped at d9"); S8-04-faults OFFLINE | none: the row did not run | as go-4's |
+| S8-05 | :186-193 | NOT EXECUTED ("blocked by decision 33(d)"); S8-05-interruptions OFFLINE; decision 33(d) expects BLOCKED / NOT EXECUTED (`dd009-s8-readiness.md:376`) | none: the row did not run | as go-4's |
+| S8-06A | :194-197 | NOT EXECUTED ("blocked by decision 33(d)"); decision 33(d) expects BLOCKED / NOT EXECUTED | none: the row did not run | as go-4's |
+| S8-06B | :198-199 (offline) | OFFLINE | none: offline | as go-4's |
+| S8-07 | :200-203 (offline) | OFFLINE | none: offline | as go-4's |
+| S8-08 | :204-209 | NOT EXECUTED ("blocked by decision 33(d)"); S8-08-residual OFFLINE; decision 33(d) expects BLOCKED / NOT EXECUTED | none: the row did not run | as go-4's |
+| S8-09 | :210-225 | NOT PASSED; S8-09-set-readers NOT EXECUTED ("R-C1: under W6 the work request job carries --authority-target-file, so archive_target_unbound needs an rdrs step and an authority-less work step; a follow-up CR (AD-C6). Offline: ruling B's source-order drift guard in s8-scenarios.test.ps1") | none: the row did not run | as go-4's |
+| S8-10 | :226-230 (offline) | OFFLINE | none: offline | as go-4's |
+| S8-11 | :231-239 | NOT EXECUTED ("blocked by decision 33(d)"); S8-11-disk-full OFFLINE; decision 33(d) expects BLOCKED / NOT EXECUTED | none: the row did not run | as go-4's |
+| S8-12 | :240-244 | NOT EXECUTED ("blocked by decision 33(d)"); decision 33(d) expects BLOCKED / NOT EXECUTED | none: the row did not run | as go-4's |
+| S8-13 | :245-246 (offline) | OFFLINE | none: offline | as go-4's |
+| S8-14 | :247-258 | NOT EXECUTED ("R-C2: w0 prints no line for its skipped scheduled collection (backup_policy.rs run_job), and no drv listing verb or run-actor grant on s8-data can show the archive unchanged (AD-C6)"); S8-14-classification and S8-14-races OFFLINE | none: the row did not run | as go-4's |
+| Runtime, capacity, IAM, raw manifests and cleanup | protocol:152-223; decisions 31-33 | campaign-driver NOT EXECUTED ("stopped at d9"); campaign-create-primitive and campaign-od-006 NOT PASSED; not executed as campaign evidence | run D's image, capacity, export, cleanup and Postflight records (above); no campaign evidence | as go-4's |
+
+##### go-7: the S8 campaign, run E ({RUNE_VERDICT})
+
+Each row's result is as run E's `campaign.json` records it, with its reason,
+under go-5's rule (above). go-7 is `d821b417` on `mahpate-ha-s8-go-7`, on
+batch 81's landed `25367ee5`: Image, Rehearsal and Run. Its Rehearsal is run
+A, by the coordinator's extended RunA ruling of 2026-12-10, and its Run is
+run E (`dd009-s8-readiness.md:1283`). Before run E, S3's offline trace of
+its path after D9 (the coordinator's task P3) found no W7-like gap, and the
+four seams it replayed over run D's records all PASS: the coordinator's
+pre-run offline trace, not a live pass (`dd009-s8-readiness.md:1293`).
+
+| Field | Entry |
+|---|---|
+| Rehearsal | Run A, by the coordinator's extended RunA ruling of 2026-12-10, final for batch 81 landed at `25367ee5`: batch 81 changes no code a Rehearsal or phase 2 runs: W7's read and publish are in Run's composition (`s8-run-composition.ps1:368`, `:395-397`), which Run calls only after phase 2's planned stop, on the CANDIDATE foundation (`s8-run-mode.ps1:453-462`), and W7's PUT and readback are admitted only under `-Campaign` (`s8-plan-commands.ps1:908`, `:921`) (`dd009-s8-readiness.md:1285,1291`). |
+| Run E | `{RUNE}`, {RUNE_WINDOW}, on image `{RUNE_DIGEST_SHORT}`{RUNE_BINARY_NOTE}: {RUNE_OUTCOME}. Its `ciEvidence` is go-7's CI {GO7_CI_RUN}, which passed {GO7_CI_JOBS} of {GO7_CI_JOBS} jobs on attempt {GO7_CI_ATTEMPT} (`dd009-s8-readiness.md:1292`). |
+| Composition | {RUNE_COMPOSITION_SHORT} |
+| Campaign | {RUNE_CAMPAIGN_SHORT} |
+| C4 live window | {RUNE_C4_FIELD} |
+| Export, cleanup and postflight | {RUNE_CLEANUP} {RUNE_Q11_SHORT} |
+| Records | {RUNE_RECORDS} (`dd009-s8-readiness.md:1304`) |
+
+| Row | Scenario rows (`s8-scenarios.ps1`) | Result | Artifact refs | Constraints / owner |
+|---|---|---|---|---|
+| S8-01 | :130-137 (live) | {RUNE_ROW:S8-01} | {RUNE_REFS:S8-01} | as go-4's |
+| S8-02 | :138-146 | {RUNE_ROW:S8-02} | {RUNE_REFS:S8-02} | as go-4's |
+| S8-03 | :147-176 | {RUNE_ROW:S8-03} | {RUNE_REFS:S8-03} | as go-4's |
+| S8-04 | :177-185 | {RUNE_ROW:S8-04} | {RUNE_REFS:S8-04} | as go-4's |
+| S8-05 | :186-193 | {RUNE_ROW:S8-05} | {RUNE_REFS:S8-05} | as go-4's |
+| S8-06A | :194-197 | {RUNE_ROW:S8-06A} | {RUNE_REFS:S8-06A} | as go-4's |
+| S8-06B | :198-199 (offline) | {RUNE_ROW:S8-06B} | {RUNE_REFS:S8-06B} | as go-4's |
+| S8-07 | :200-203 (offline) | {RUNE_ROW:S8-07} | {RUNE_REFS:S8-07} | as go-4's |
+| S8-08 | :204-209 | {RUNE_ROW:S8-08} | {RUNE_REFS:S8-08} | as go-4's |
+| S8-09 | :210-225 | {RUNE_ROW:S8-09} | {RUNE_REFS:S8-09} | as go-4's |
+| S8-10 | :226-230 (offline) | {RUNE_ROW:S8-10} | {RUNE_REFS:S8-10} | as go-4's |
+| S8-11 | :231-239 | {RUNE_ROW:S8-11} | {RUNE_REFS:S8-11} | as go-4's |
+| S8-12 | :240-244 | {RUNE_ROW:S8-12} | {RUNE_REFS:S8-12} | as go-4's |
+| S8-13 | :245-246 (offline) | {RUNE_ROW:S8-13} | {RUNE_REFS:S8-13} | as go-4's |
+| S8-14 | :247-258 | {RUNE_ROW:S8-14} | {RUNE_REFS:S8-14} | as go-4's |
+| Runtime, capacity, IAM, raw manifests and cleanup | protocol:152-223; decisions 31-33 | {RUNE_ROW:runtime} | {RUNE_REFS:runtime} | as go-4's |
+
 AZURITE's 97-test S7 target includes R02 and support tests, not this
 scenario matrix; R02 explicitly lacks D6 (`dd009-s7-harness.md:571-647`,
 `tests/ha_disposable_writer_azurite.rs:5381-5386`).
 
 The earlier draft's owner-document follow-up on `dd009-s8-readiness.md:236`
-is closed: that line now describes the seed step (`426cc2f0`, an ancestor of
-this baseline). The final pass must reconcile time-bound prerequisite
-statements against its final SHA; this draft does not mark historical owner
-records complete.
+was closed at `45bec5b3`, where that line described the seed step
+(`426cc2f0`, an ancestor of this baseline); that step is now at `:270`. This
+final pass reconciles the record's time-bound statements against `25367ee5`:
+the checked integrated evidence is re-derived there, the SOURCES and D9-V1
+limits name the campaign's live reads, D12 and the S8 campaign evidence run
+through run E, and the readiness report's status and "Not done" give the
+live runs. It does not mark historical owner records complete.
 
 ### OD-002 slice 1b follow-up N1-N3: `ArmFleet` reads fail closed (offline, 2026-12-02; agent implementation decisions)
 

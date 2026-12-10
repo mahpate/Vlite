@@ -210,7 +210,25 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   SHA) names Image, Rehearsal and Run. Its Run carries `producerPolicyApproval` with `commit` batch 78's landed HA SHA,
   `0a93895b`, and `sha256` those bytes' SHA-256. Its Rehearsal is run A, under the coordinator's RunA ruling: a
   Rehearsal stops at the foundation and never runs the campaign, and the product reads its compiled W1a only on the
-  campaign path. Its Run is run C.
+  campaign path. Its Run is run C. Batch 80 regenerated W1a after the C4 live-window fix changed nine of the 34 scripts
+  it pins, `qualify-disposable-writer.ps1`, `s8-arm-transport.ps1`, `s8-c4-evidence.ps1`, `s8-campaign.ps1`,
+  `s8-d9-step.ps1`, `s8-evidence-store.ps1`, `s8-foundation.ps1`, `s8-run-composition.ps1` and `s8-run-mode.ps1` (only
+  those blobs moved). go-6 (the coordinator's go of 2026-12-09, on batch 80's landed HA SHA)
+  names Image, Rehearsal and Run. Its Run carries `producerPolicyApproval` with `commit` batch 80's landed HA SHA,
+  `97ff2e14`, and `sha256` those bytes' SHA-256. Its Rehearsal is run A, under the coordinator's extended RunA ruling,
+  final for batch 80 landed at `97ff2e14`. The reason differs from go-5's: batch 80 changes the collector a Rehearsal
+  runs, so the extension rests on run D's own phase 2, which re-runs the changed collector before any campaign step
+  (`s8-run-mode.ps1:434-436`), with the composition, and so the campaign, only after the foundation's planned stop
+  (`:439`, `:452-461`) on the CANDIDATE foundation (`s8-run-composition.ps1:284`); and on the CI child's differential
+  replay of run C at `97ff2e14`, which found its packets unchanged. Its Run is run D. Batch 81 regenerated W1a after the
+  W7 fix changed three of the 34 scripts it pins, `s8-plan-commands.ps1`, `s8-run-composition.ps1` and `s8-run-mode.ps1`
+  (only those blobs moved). go-7 (the coordinator's go of 2026-12-10, on batch 81's landed HA SHA)
+  names Image, Rehearsal and Run. Its Run carries `producerPolicyApproval` with `commit` batch 81's landed HA SHA,
+  `25367ee5`, and `sha256` those bytes' SHA-256. Its Rehearsal is run A, under the coordinator's extended RunA ruling,
+  final for batch 81 landed at `25367ee5`. Batch 81 changes no code a Rehearsal or phase 2 runs: W7's read and publish
+  are in Run's composition (`s8-run-composition.ps1:368`, `:395-397`), which Run calls only after phase 2's planned
+  stop, on the CANDIDATE foundation (`s8-run-mode.ps1:453-462`), and W7's PUT and readback are admitted only under
+  `-Campaign` (`s8-plan-commands.ps1:908`, `:921`). Its Run is run E.
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
