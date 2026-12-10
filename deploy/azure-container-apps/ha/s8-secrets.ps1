@@ -26,10 +26,12 @@ and no role gets an admin credential (README "Private material").
   configurations.budget as the archive policy. The two targets name the run account and
   containers, and the harness adds each app's own identity client_id at injection.
 - Decision 35(h) ruling 3 (coordinator, 2026-12-04): drv also projects archive-policy-g1, because
-  its seed step's `authority seed-publish` requires --archive-policy-file. It is w0's exact bytes,
-  and the policy is schema-checked (Assert-VLiteS8ArchivePolicy): backup_policy.rs Policy's
-  fields only, so no credential field, on documents.archive-target's own target, enabled and
-  archiving, as seed-publish admits it.
+  its seed step's `authority seed-publish` requires --archive-policy-file. drv's and w0's
+  archive-policy-g1 are each the one configurations.budget record, with that role's own client_id
+  injected into its target at injection, exactly as the targets get it. Apart from target.client_id,
+  the two values are byte-identical. The policy is schema-checked (Assert-VLiteS8ArchivePolicy):
+  backup_policy.rs Policy's fields only, so no credential field, on documents.archive-target's own
+  target, enabled and archiving, as seed-publish admits it.
 - Decision 41 ruling 1: drv also projects evidence-target-g1 (/run/vlite/evidence-target.json), the
   run's evidence container under the evidence prefix, which every drv step after the checkpoint
   reads its request from (--evidence-target-file). The harness derives it, never from an input, in
@@ -50,7 +52,8 @@ $script:VLiteS8SecretGeneration = 1
 # F2e ruling 1: the absent reader's set, and its reader.json projection, are dropped (decision 32).
 # Decision 35(h): so is the deferred second writer's; CR-HA-R3 adds w1 back.
 # Decision 35(h) ruling 3: drv's set is ruling 1's two targets plus archive-policy-g1, which its seed
-# step's seed-publish requires (--archive-policy-file); its value is w0's, the one configurations.budget.
+# step's seed-publish requires (--archive-policy-file); its value is the one configurations.budget, with drv's own
+# client_id injected into its target, as w0's is with w0's.
 # Decision 41 ruling 1: drv's set grows by one to four, evidence-target-g1, which every drv step after the
 # checkpoint reads (--evidence-target-file) to read its request: the run's evidence container, by managed identity.
 # Section 8 (readiness): w0's set grows by one to six, writer-image-capacity-g1, its measured capacity file, as
@@ -408,7 +411,7 @@ function Get-VLiteS8SecretValues($Plan, [string]$Role, $Material, [string]$Clien
             'verify-g1' { $Material.bundle }
             'gateway-config-g1' { $Plan.documents['gateway-config'].text }
             'backend-trust-g1' { $Plan.documents['backend-trust'].text }
-            'archive-policy-g1' { $Plan.documents['archive-policy'].text }
+            'archive-policy-g1' { Get-VLiteS8PolicyValue $Plan.documents['archive-policy'].json $ClientId }
             'control-target-g1' { Get-VLiteS8TargetValue $Plan.documents['control-target'].json $ClientId }
             'archive-target-g1' { Get-VLiteS8TargetValue $Plan.documents['archive-target'].json $ClientId }
             'evidence-target-g1' { Get-VLiteS8TargetValue (Get-VLiteS8EvidenceTargetDocument $Plan) $ClientId }
@@ -451,6 +454,16 @@ function Get-VLiteS8EvidenceTargetDocument($Plan) {
 function Get-VLiteS8TargetValue($Target, [string]$ClientId) {
     $copy = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Target)
     $copy.client_id = $ClientId
+    return (ConvertTo-VLiteS8Canonical $copy)
+}
+
+function Get-VLiteS8PolicyValue($Policy, [string]$ClientId) {
+    # Decision 35(h) ruling 3: the one configurations.budget record, with the role's own client_id injected into its
+    # target exactly as Get-VLiteS8TargetValue gives the targets theirs. The writer's archive runtime connects with this
+    # target, not the authority target (backup_policy.rs publish), and the identity endpoint refuses a token request that
+    # names no client_id from an app with only a user-assigned identity (run E: HTTP 400, writer_archive_initial_base_failed).
+    $copy = ConvertFrom-VLiteS8Json (ConvertTo-VLiteS8Canonical $Policy)
+    $copy.target.client_id = $ClientId
     return (ConvertTo-VLiteS8Canonical $copy)
 }
 

@@ -1376,7 +1376,8 @@ try {
         "[--writer-profile legacy|disposable-v1 | VLITE_WRITER_PROFILE] [--writer-image-root <dir>] [--writer-image-capacity-file <json>] " +
         "(disposable-v1 only; it requires both: the capacity file is its measured capacity profile, vlite.writer-image-capacity/1, with no environment variable)`n"
     # Decision 35(h) ruling 3: drv projects this policy too, for seed-publish, which admits it only with
-    # documents.archive-target's own target (backup_policy::check_writer_target).
+    # documents.archive-target's own target (backup_policy::check_writer_target). The record carries no client_id: each
+    # role's projection is this record with that role's own client_id injected into its target, as the targets get it.
     $policy = @{ target = @{ account = "vhas8$runId"; container = 's8-data'; coordination_container = 's8-authority'
             prefix = 'tenants/synthetic-1/'; auth = 'managed_identity' }
         enabled = $true; interval_secs = 3600; retention_enabled = $false
@@ -4623,6 +4624,7 @@ try {
 
     # Secret values: exactly each role's set; client_id is the role identity's, added to its targets.
     $clientW0 = New-VLiteS8FakeArmGuid 'client|values-w0'
+    $clientDrv = New-VLiteS8FakeArmGuid 'client|values-drv'
     # Section 8: w0's capacity file exists only once phase 2 generated it from drv's probe; until then w0 has no values.
     Refuses { Get-VLiteS8SecretValues $d2Plan 'w0' $material $clientW0 } ('(?-i)\A' + [regex]::Escape($script:VLiteS8CapacityFileMissing) + '\z')
     $d3CapacityText = '{"schema":"vlite.writer-image-capacity/1","fixture":"d3"}' + "`n"
@@ -4645,9 +4647,8 @@ try {
     Assert ((@($values.Keys) -join ',') -ceq ($script:VLiteS8SecretNames.w0 -join ',')) 'w0 values are not its secret set'
     Assert ($values['backend-token-g1'] -ceq $material.backendToken) 'w0''s startup token value is not the material''s'
     Assert ($values['writer-image-capacity-g1'] -ceq $d3CapacityText) 'w0''s capacity value is not the generated file''s exact text'
-    Assert ($values['verify-g1'] -ceq $material.bundle -and $values['archive-policy-g1'] -ceq $d2Plan.documents['archive-policy'].text -and
+    Assert ($values['verify-g1'] -ceq $material.bundle -and
         $values['backend-trust-g1'] -ceq $d2Plan.documents['backend-trust'].text) 'w0 values are not the bundle and the hashed documents'
-    Assert ($values['archive-policy-g1'] -ceq [IO.File]::ReadAllText((Resolve-VLiteS8EvidencePath $scratch $manifest.configurations.budget.path))) 'The archive policy value is not the exact hashed record'
     foreach ($pair in @(@('control-target-g1', 'account,auth,client_id,container,prefix', 's8-control'),
         @('archive-target-g1', 'account,auth,client_id,container,coordination_container,prefix', 's8-data'))) {
         $target = ConvertFrom-VLiteS8Json $values[$pair[0]]
@@ -4658,8 +4659,9 @@ try {
     Assert ((@($gwValues.Keys) -join ',') -ceq ($script:VLiteS8SecretNames.gw -join ',') -and $gwValues['gw-seed-g1'] -ceq $material.seed -and
         $gwValues['gateway-config-g1'] -ceq $d2Plan.documents['gateway-config'].text -and $gwValues['verify-g1'] -ceq $material.bundle) 'gw values differ'
     # Decision 35(h) ruling 3: the closed sets are decision 25 ruling 1's, with exactly archive-policy-g1 added to drv's,
-    # because its seed step's seed-publish requires --archive-policy-file. Its bytes are w0's: the one hashed
-    # configurations.budget record, which carries no credential field (Assert-VLiteS8ArchivePolicy). Decision 41 ruling 1:
+    # because its seed step's seed-publish requires --archive-policy-file. drv's and w0's archive-policy-g1 are each the
+    # one configurations.budget record, with that role's own client_id injected into its target at injection, exactly as
+    # the targets get it. Apart from target.client_id, the two values are byte-identical. Decision 41 ruling 1:
     # drv's grows by evidence-target-g1, which every drv step after the checkpoint reads its request with. Section 8: w0's
     # grows by writer-image-capacity-g1, its measured capacity file, as templates.ps1's generation-1 writer projects it.
     # W-AUTH: w0's grows by backend-token-g1, its inert startup token, projected as backend.token by its own volume.
@@ -4673,14 +4675,34 @@ try {
         'ruling 1''s with exactly archive-policy-g1 (decision 35(h) ruling 3: seed-publish requires --archive-policy-file) and ' +
         'evidence-target-g1, projected as evidence-target.json (decision 41 ruling 1), added to drv''s, and writer-image-capacity-g1, ' +
         'projected as writer-image-capacity.json (section 8), and backend-token-g1, projected as backend.token by vlite-token at /run/vlite-token (W-AUTH), added to w0''s')
-    $drvValues = Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientW0
+    $drvValues = Get-VLiteS8SecretValues $d2Plan 'drv' $material $clientDrv
     Assert ((@($drvValues.Keys) -join ',') -ceq 'archive-policy-g1,archive-target-g1,control-target-g1,evidence-target-g1') 'drv values differ'
-    Assert ($drvValues['archive-policy-g1'] -ceq $values['archive-policy-g1'] -and
-        $drvValues['archive-policy-g1'] -ceq [IO.File]::ReadAllText((Resolve-VLiteS8EvidencePath $scratch $manifest.configurations.budget.path))) 'drv''s archive policy is not w0''s exact bytes, the hashed configurations.budget record'
+    # The writer's archive runtime connects with the policy's own target, not the authority target (backup_policy.rs
+    # publish), so a policy target without the role's client_id asks the identity endpoint for a system-assigned identity,
+    # which an app with only its user-assigned one lacks: run E's HTTP 400. Each role's policy target is that role's
+    # archive target on all six keys, and the rest of the value is the hashed record, in the targets' canonical form.
+    $sixKeys = 'account,auth,client_id,container,coordination_container,prefix'
+    $budgetCanonical = ConvertTo-VLiteS8Canonical (ConvertFrom-VLiteS8Json ([IO.File]::ReadAllText((Resolve-VLiteS8EvidencePath $scratch $manifest.configurations.budget.path))))
+    foreach ($case in @(@('w0', $values, $clientW0), @('drv', $drvValues, $clientDrv))) {
+        $policyValue = $case[1]['archive-policy-g1']
+        $policy = ConvertFrom-VLiteS8Json $policyValue
+        $archive = ConvertFrom-VLiteS8Json $case[1]['archive-target-g1']
+        $differing = @(foreach ($key in $sixKeys.Split(',')) {
+            if ($policy.target[$key] -isnot [string] -or -not [string]::Equals($policy.target[$key], $archive[$key], [StringComparison]::Ordinal)) { $key }
+        })
+        Assert ((Get-VLiteS8SortedKeys $policy.target) -ceq $sixKeys -and (Get-VLiteS8SortedKeys $archive) -ceq $sixKeys -and $differing.Count -eq 0 -and
+            [string]::Equals($policy.target.client_id, $case[2], [StringComparison]::Ordinal)) ("$($case[0])'s archive policy target is not its archive target on " +
+            "all six keys, client_id included (decision 35(h) ruling 3): $policyValue")
+        $policy.target.Remove('client_id')
+        Assert ($policyValue -ceq (ConvertTo-VLiteS8Canonical (ConvertFrom-VLiteS8Json $policyValue)) -and (ConvertTo-VLiteS8Canonical $policy) -ceq $budgetCanonical) (
+            "$($case[0])'s archive policy is not the configurations.budget record with only its own client_id injected, as the targets get it: $policyValue")
+    }
+    Assert ($drvValues['archive-policy-g1'] -cne $values['archive-policy-g1'] -and
+        $drvValues['archive-policy-g1'].Replace($clientDrv, $clientW0) -ceq $values['archive-policy-g1']) 'drv''s and w0''s archive policies are not byte-identical apart from target.client_id'
     # HW4-09: drv's fourth file is the other targets' non-secret shape, the run account's evidence container under the
     # evidence prefix by managed identity, with drv's client ID and no key, SAS or endpoint; a target carrying a key,
     # naming another container or without a valid prefix refuses.
-    Assert ($drvValues['evidence-target-g1'] -ceq ('{"account":"vhas8' + $runId + '","auth":"managed_identity","client_id":"' + $clientW0 +
+    Assert ($drvValues['evidence-target-g1'] -ceq ('{"account":"vhas8' + $runId + '","auth":"managed_identity","client_id":"' + $clientDrv +
         '","container":"s8-evidence","prefix":"s8/"}')) "drv's evidence target is not the run's evidence container under its prefix: $($drvValues['evidence-target-g1'])"
     $hwTarget = [ordered]@{ account = "vhas8$runId"; auth = 'managed_identity'; container = 's8-evidence'; prefix = 's8/' }
     foreach ($case in @(@{ key = 'account_key'; value = 'c2VjcmV0' }, @{ key = 'sas'; value = 'sv=2023-11-03' }, @{ key = 'endpoint'; value = "https://vhas8$runId.blob.core.windows.net" })) {
@@ -4750,7 +4772,7 @@ try {
     $null = Invoke-VLiteS8Transport Transport $gateRecord @{ action = 'CreateExact'; id = $appId.w0; body = '{"location":"eastus"}' } $d2Plan $appIntent $injection
     $gateBody = ConvertFrom-VLiteS8Json $gateCalls[0].body
     Assert ($gateCalls.Count -eq 1 -and $gateBody.location -ceq 'westus2' -and $gateBody.tags.vliteMeasurementOperation -ceq 'gate-app' -and
-        $gateBody.properties.configuration.secrets[0].value -ceq $d2Plan.documents['archive-policy'].text) 'The app gate did not send the plan body with its values'
+        $gateBody.properties.configuration.secrets[0].value -ceq $w0Values['archive-policy-g1']) 'The app gate did not send the plan body with its values'
     $gateCalls.Clear()
     $foreignLedger = [Collections.Generic.List[object]]::new()
     foreach ($record in $gateLedger) { $foreignLedger.Add((Copy-Doc $record)) }
@@ -4882,6 +4904,13 @@ try {
         }
         foreach ($key in 'control-target-g1', 'archive-target-g1', 'evidence-target-g1') {
             if ($sent.Contains($key)) { Assert ((ConvertFrom-VLiteS8Json $sent[$key]).client_id -ceq $client) "$role $key is not bound to its own identity" }
+        }
+        # Decision 35(h) ruling 3: the policy's target, which the writer's archive runtime connects with, is the role's own
+        # archive target, bound to its own identity.
+        if ($sent.Contains('archive-policy-g1')) {
+            $sentPolicyTarget = (ConvertFrom-VLiteS8Json $sent['archive-policy-g1']).target
+            Assert ((ConvertTo-VLiteS8Canonical $sentPolicyTarget) -ceq (ConvertTo-VLiteS8Canonical (ConvertFrom-VLiteS8Json $sent['archive-target-g1'])) -and
+                $sentPolicyTarget.client_id -ceq $client) "$role archive-policy-g1's target is not its own archive target, bound to its own identity"
         }
         # The ledger hash is the redacted body: no markers, no values.
         $unmarked = Copy-Doc $body
