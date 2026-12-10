@@ -25,7 +25,7 @@ Older [gateway boundary tables](projects/feature-aca-ha/gateway.md) and
 [local test evidence](projects/feature-aca-ha/gateway-test-plan.md) are not
 proof of current writer HA or ACA qualification.
 
-The [{RUNF_DELIVERY_LINKTEXT}](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#{RUNF_DELIVERY_ANCHOR})
+The [final delivery record at HA c3314d01](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#delivery-record-final-at-ha-c3314d01)
 indexes the checked CI results, remaining gates, recorded residuals and the
 S8 campaign's results, runs A to F.
 It is not a gate acceptance, production qualification, release or
