@@ -25,9 +25,9 @@ Older [gateway boundary tables](projects/feature-aca-ha/gateway.md) and
 [local test evidence](projects/feature-aca-ha/gateway-test-plan.md) are not
 proof of current writer HA or ACA qualification.
 
-The [{RUNE_DELIVERY_LINKTEXT}](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#{RUNE_DELIVERY_ANCHOR})
+The [{RUNF_DELIVERY_LINKTEXT}](projects/feature-aca-ha/design-tenant-provisioning/design-tenant-provisioning.prd.md#{RUNF_DELIVERY_ANCHOR})
 indexes the checked CI results, remaining gates, recorded residuals and the
-S8 campaign's results, runs A to E.
+S8 campaign's results, runs A to F.
 It is not a gate acceptance, production qualification, release or
 activation. The
 [old-volume closure limitation](#aca-old-volume-closure-limitation-decision-33)

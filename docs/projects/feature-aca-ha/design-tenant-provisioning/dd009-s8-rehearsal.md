@@ -228,7 +228,11 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   final for batch 81 landed at `25367ee5`. Batch 81 changes no code a Rehearsal or phase 2 runs: W7's read and publish
   are in Run's composition (`s8-run-composition.ps1:368`, `:395-397`), which Run calls only after phase 2's planned
   stop, on the CANDIDATE foundation (`s8-run-mode.ps1:453-462`), and W7's PUT and readback are admitted only under
-  `-Campaign` (`s8-plan-commands.ps1:908`, `:921`). Its Run is run E.
+  `-Campaign` (`s8-plan-commands.ps1:908`, `:921`). Its Run is run E. Batch 83 regenerated W1a after the per-role
+  archive policy and the campaign-driver row changed {W1A83_MOVED}. go-8 (the coordinator's go of {GO8_DATE}, on batch
+  83's landed HA SHA) names Image, Rehearsal and Run. Its Run carries `producerPolicyApproval` with `commit` batch 83's
+  landed HA SHA, `{B83}`, and `sha256` those bytes' SHA-256. Its Rehearsal is run A, under the coordinator's extended
+  RunA ruling, final for batch 83 landed at `{B83}`. {GO8_REH_BASIS} Its Run is run F.
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
