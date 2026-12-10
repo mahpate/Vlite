@@ -1827,7 +1827,7 @@ thread_local! {
 type NamingHook = Box<dyn FnOnce(&Path)>;
 
 /// Test hook: runs `hook` (once, on this thread) at the naming boundary.
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 pub(super) fn before_naming(hook: impl FnOnce(&Path) + 'static) {
     BEFORE_NAMING.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }

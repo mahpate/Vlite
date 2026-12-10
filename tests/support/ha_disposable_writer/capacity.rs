@@ -534,6 +534,8 @@ pub fn binary_sha256(path: &Path) -> HarnessResult<String> {
 /// The filesystem name startup compares, from the harness's own `statfs` of
 /// `directory`, in the server's spelling: `ext4`, `xfs`, `tmpfs`, `overlay`
 /// or `btrfs`, and otherwise `0x` and the magic number in hex.
+// `f_type` is `u32` on macOS but signed or wider on Linux.
+#[allow(clippy::unnecessary_cast)]
 pub fn filesystem_name(directory: &Path) -> HarnessResult<String> {
     let path = CString::new(directory.as_os_str().as_bytes())
         .map_err(|_| refused("the measured directory's path holds a NUL"))?;
