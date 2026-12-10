@@ -229,10 +229,20 @@ command line refuses a manifest inside the checkout or under a link. Nothing in 
   are in Run's composition (`s8-run-composition.ps1:368`, `:395-397`), which Run calls only after phase 2's planned
   stop, on the CANDIDATE foundation (`s8-run-mode.ps1:453-462`), and W7's PUT and readback are admitted only under
   `-Campaign` (`s8-plan-commands.ps1:908`, `:921`). Its Run is run E. Batch 83 regenerated W1a after the per-role
-  archive policy and the campaign-driver row changed {W1A83_MOVED}. go-8 (the coordinator's go of {GO8_DATE}, on batch
-  83's landed HA SHA) names Image, Rehearsal and Run. Its Run carries `producerPolicyApproval` with `commit` batch 83's
-  landed HA SHA, `{B83}`, and `sha256` those bytes' SHA-256. Its Rehearsal is run A, under the coordinator's extended
-  RunA ruling, final for batch 83 landed at `{B83}`. {GO8_REH_BASIS} Its Run is run F.
+  archive policy and the campaign-driver row changed two of the 34 scripts it pins, `s8-campaign.ps1` and
+  `s8-secrets.ps1` (only those blobs moved). go-8 (the coordinator's go of 2026-12-10, on batch 83's landed HA SHA)
+  names Image, Rehearsal and Run. Its Run carries `producerPolicyApproval` with `commit` batch 83's landed HA SHA,
+  `c3314d01`, and `sha256` those bytes' SHA-256. Its Rehearsal is run A, under the coordinator's extended RunA ruling,
+  final for batch 83 landed at `c3314d01`. Batch 83 changes what phase 2 sends only in `archive-policy-g1`'s value, for
+  drv and w0, so go-7's conditions (i) and (ii) don't hold for it: the value goes out in drv's and w0's create PUTs and
+  in probe 09's re-PUT, drv's seed step reads it, and every w0 start reads and checks it; the ruling rests instead on
+  new grounds: the input format, the secret names and files and the body shapes are unchanged; no Rehearsal step judges
+  the value's content (seed-publish and each w0 start parse the policy's target as the Target type, which already
+  carries and checks the archive target's `client_id`, and compare its location only, and probe 09's re-PUT does not
+  depend on the bytes); the policy target's identity is used only by w0's archive runtime, after a claim, which only a
+  Run reaches; no product reader compares policy captures across roles; the Run's own phase 2 sends and uses the new
+  values before the campaign, and a seed-step refusal there is an unplanned stop, after which Run runs no campaign and
+  cleans up; and batch 83's campaign-driver change is judged only in a Run, after phase 2. Its Run is run F.
 
 **The scenario capacity rows** (S2's; the coordinator accepted them on 2026-12-05; readiness section 8, "S per
 scenario"). A rehearsal's inputs must stay within the constants the rows assume:
