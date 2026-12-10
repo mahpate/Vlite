@@ -2606,17 +2606,17 @@ assignments are in docs commit `5dd63638`. WP-B1 and WP-B4 exist at this
 baseline as fixture-tested modules (WP-B1, SOURCES and WP-B4 below); that is
 not production composition.
 
-Since `45bec5b3`, batches 73 to 81 have landed. go-1 (with go-1b), go-2 and
-go-3 ran their rehearsals, and go-3 had no Run. go-4's Run, run B, did not
-qualify: the campaign refused at its own input check, before its first call,
-on a harness model mismatch, which batch 78 fixed. go-5's Run, run C, passed
-that check but did not qualify either: both of D9's attempts were refused
-because B's C4 live observation was stale, a harness timing mismatch, which
-batch 80 fixed. go-6's Run, run D, did not qualify either: batch 80's guard
-found D9's live packets fresh and B passed, but G refused both of D9's
-attempts because the D9 image receipt (W7) isn't retained, a harness gap,
-which batch 81 fixed. go-7's Run, run E, {RUNE_HEADLINE} (S8 campaign
-evidence, below). Gates stay **NOT PASSED** throughout.
+Since `45bec5b3`, batches 72c and 73 to 81 have landed. go-1 (with go-1b),
+go-2 and go-3 ran their rehearsals, and go-3 had no Run. go-4's Run, run B,
+did not qualify: the campaign refused at its own input check, before its
+first call, on a harness model mismatch, which batch 78 fixed. go-5's Run,
+run C, passed that check but did not qualify either: both of D9's attempts
+were refused because B's C4 live observation was stale, a harness timing
+mismatch, which batch 80 fixed. go-6's Run, run D, did not qualify either:
+batch 80's guard found D9's live packets fresh and B passed, but G refused
+both of D9's attempts because the D9 image receipt (W7) isn't retained, a
+harness gap, which batch 81 fixed. go-7's Run, run E, {RUNE_HEADLINE} (S8
+campaign evidence, below). Gates stay **NOT PASSED** throughout.
 
 **Batch 82's refresh (docs only, at HA `25367ee5`).** Each row of the
 checked integrated evidence is re-derived from VLite CI 48441663368 and
@@ -3050,7 +3050,7 @@ at `97ff2e14`. Neither table is a gate input or a waiver.
 
 | Row above | Status now | Source |
 |---|---|---|
-| R-C4-LIVE-WINDOW | closed by run D's record: batch 80's fix, landed at `97ff2e14` (its row above), holds live, under the ruling as the coordinator's two clarifications to S3 bound it: the run-wide refs cache keyed by the raw SHA-256 alone, keeping the artifact-type refusal; connection reuse opt-in, for the C4 collection only; c4-evidence's "## Residuals" and the request-step table unchanged. Run D's two D9 attempts each collected their live packet once, in 98 s and 87 s; the guard found both fresh, 106 s and 101 s past their `observed_from`; and B's checks passed, its reads at most 164 s and 157 s past it (a bound: the refused line's console time), within its 300 s. G then refused both on W7 (R-W7-NOT-RETAINED, below). Batch 80's span of about 62 s, the guard's read at about 78 s and B's at about 132 s are replay (i)'s model, not measurements, from run C's local cost (about 30 s), per-GET cost and export timings (530 blob calls at about 1.0 s each). | `dd009-s8-readiness.md:1227,1235,1260`; `s8-c4-evidence.ps1:99-114,333-335`; `dd009-s8-c4-evidence.md:317` |
+| R-C4-LIVE-WINDOW | closed for D9 by run D's record (the suffix's live window is still unobserved; R-SUFFIX-LIVE-WINDOW, below): batch 80's fix, landed at `97ff2e14` (its row above), holds live, under the ruling as the coordinator's two messages to S3 bound it (2026-12-09T16:36:04Z, two clarifications; 16:52:27Z, one more constraint): the run-wide refs cache keyed by the raw SHA-256 alone, keeping the artifact-type refusal; connection reuse opt-in, for the C4 collection only; c4-evidence's "## Residuals" and the request-step table unchanged. Run D's two D9 attempts each collected their live packet once, in 98 s and 87 s; the guard found both fresh, 106 s and 101 s past their `observed_from`; and B's checks passed, its reads at most 164 s and 157 s past it (a bound: the refused line's console time), within its 300 s. G then refused both on W7 (R-W7-NOT-RETAINED, below). Batch 80's span of about 62 s, the guard's read at about 78 s and B's at about 132 s are replay (i)'s model, not measurements, from run C's local cost (about 30 s), per-GET cost and evidence-store calls (530 at about 1.0 s each: replay (i)'s remainder of live 1's 601 s, not a recorded timing). | `dd009-s8-readiness.md:1227,1235,1260`; `s8-c4-evidence.ps1:99-114,333-335`; `dd009-s8-c4-evidence.md:317` |
 | R-C4-LIVE-MARGIN | recorded (estimate); run D bounds it live: at most 58 s and 56 s from the guard's check to B's read (B's bound less the guard's age, on two clocks), within D = 120 s. Its 50-54 s is replay (i)'s model, not a measurement (R-C4-LIVE-WINDOW, above). Run E: {RUNE_C4_MARGIN} | `dd009-s8-readiness.md:1260` |
 | Seed receipt model (run B's finding) | fixed in batch 78; verified live again by run D: its input check admitted run D's seed receipt, and the campaign reached D9 at 23:10:00Z. Run E: {RUNE_SEED} | `dd009-s8-readiness.md:1256` |
 | R-W0-CONTROL-FIRST | recorded, and observed again in run D: w0 printed only `control_state_missing` before the control publish and no `writer_authority_missing` 503 line before seed start, so S8-03-authority-missing stays INCOMPLETE. Run E: {RUNE_W0_CONTROL_FIRST} | `dd009-s8-readiness.md:1256` |
@@ -3078,7 +3078,7 @@ go-7 on `p3-post-d9-trace.txt` (in the coordinator's review folder), run D's
 rows, finding and candidate on run D's records and run E's rows on run E's
 records, each in its run folder. The extended RunA ruling, go-7's extended
 RunA ruling, S3's P4 finding, the coordinator's verdict on run D and its two
-clarifications of batch 80's ruling are session messages.
+messages to S3 binding batch 80's ruling are session messages.
 
 #### S8 campaign evidence
 
@@ -3151,7 +3151,7 @@ Run. Its Rehearsal is run A, by the coordinator's run-A equivalence ruling of
 | S8-02 | :138-146 | not executed: the campaign refused at its input check (run B) | none: no row ran | Exact private-volume, secret and capacity-file projections. Marker/open-descriptor isolation remains INCOMPLETE without an approved observation source (:143-146). S8 / CI child. |
 | S8-03 | :147-176 | not executed: the campaign refused at its input check (run B); S8-03-authority-missing was not reached | none: no row ran | Seed/ABSENT provenance and bootstrap transfer/claim/first-head/readiness receipts; the bootstrap suffix stays Pending with custody held (33(b)). The authority-missing and seed-claimed subrows are refusals; fresh-install and interruptions are offline. S5 slice E and S8 / CI child. |
 | S8-04 | :177-185 | not executed: the campaign refused at its input check (run B) | none: no row ran | First-head admission latch; the fault subrow is offline (S7 B04, B05, A01). S8 / CI child. |
-| S8-05 | :186-193 | not executed: the campaign refused at its input check (run B); decision 33(d) expects BLOCKED / NOT EXECUTED (`dd009-s8-readiness.md:376`) | none: no row ran | No second transfer. Do not populate latency, loss or recovery fields from a different tenant or a fixture. S8 / CI child records the exact blocking custody. |
+| S8-05 | :186-193 | not executed: the campaign refused at its input check (run B); decision 33(d) expects BLOCKED / NOT EXECUTED (`dd009-s8-readiness.md:421`) | none: no row ran | No second transfer. Do not populate latency, loss or recovery fields from a different tenant or a fixture. S8 / CI child records the exact blocking custody. |
 | S8-06A | :194-197 | not executed: the campaign refused at its input check (run B); decision 33(d) expects BLOCKED / NOT EXECUTED | none: no row ran | As S8-05. |
 | S8-06B | :198-199 (offline) | not executed: the campaign refused at its input check (run B) | none: no row ran | Barrier rows run only in S7 (B01, B03); not live-qualified. |
 | S8-07 | :200-203 (offline) | not executed: the campaign refused at its input check (run B) | none: no row ran | S7 B06, B08, B09, B10; not live-qualified. |
@@ -3190,7 +3190,7 @@ and its Run is run C (`dd009-s8-readiness.md:1206`).
 | S8-02 | :138-146 | PASS ("private volume, no key, and a writer start past its capacity checks"); S8-02-isolation INCOMPLETE (its disposition) | w0's console query and its result (`objects/0bce915e…`, `objects/cd5d10d1…`), and the w0 and gw app reads, each request and response (`objects/90c740da…`, `objects/ba8b6e22…`, `objects/6cbe8cb3…`, `objects/972ff649…`); no violation, unread or unreadable source | as go-4's |
 | S8-03 | :147-176 | NOT EXECUTED ("stopped at d9"); S8-03-authority-missing INCOMPLETE ("no writer_authority_missing 503 line before seed start - M"; R-W0-CONTROL-FIRST); S8-03-seed-claimed PASS ("writer_authority_claimed 409 after seed end + M"); S8-03-fresh-install and S8-03-interruptions OFFLINE | the two refusal subrows: w0's console query and its result (`objects/0bce915e…`, `objects/cd5d10d1…`); none for the rest | as go-4's |
 | S8-04 | :177-185 | NOT EXECUTED ("stopped at d9"); S8-04-faults OFFLINE | none: the row did not run | as go-4's |
-| S8-05 | :186-193 | NOT EXECUTED ("blocked by decision 33(d)"); S8-05-interruptions OFFLINE; decision 33(d) expects BLOCKED / NOT EXECUTED (`dd009-s8-readiness.md:376`) | none: the row did not run | as go-4's |
+| S8-05 | :186-193 | NOT EXECUTED ("blocked by decision 33(d)"); S8-05-interruptions OFFLINE; decision 33(d) expects BLOCKED / NOT EXECUTED (`dd009-s8-readiness.md:421`) | none: the row did not run | as go-4's |
 | S8-06A | :194-197 | NOT EXECUTED ("blocked by decision 33(d)"); decision 33(d) expects BLOCKED / NOT EXECUTED | none: the row did not run | as go-4's |
 | S8-06B | :198-199 (offline) | OFFLINE | none: offline | as go-4's |
 | S8-07 | :200-203 (offline) | OFFLINE | none: offline | as go-4's |
@@ -3217,7 +3217,7 @@ run D (`dd009-s8-readiness.md:1246`).
 | Run D | `433ebc239389`, 2026-12-09 22:31:16Z to 23:35:12Z, on image `sha256:1e37a5dd…`, whose `vlite-server` binary embeds batch 80's W1a, so it is not run C's: `S8_RUN_STOPPED`, qualification INCOMPLETE, 1213 Azure calls, exit code 1. Its `ciEvidence` is go-6's CI 48397941634, which passed 40 of 40 jobs on attempt 2 (`dd009-s8-readiness.md:1255`). |
 | Composition | C0 to C6. Phase 2 stopped as planned at the foundation, with the packet CANDIDATE (`objects/9152d520…`) retained. The producers s2-c, s3-b2 and cr-s4-1 were at `8e53bb9e`; S7 passed 121 of 121; the replay served 14 of 14; the successor read answered 200; the D9 candidate was created (`objects/561e9708…`), and D9 ran. |
 | Campaign | passed its input check, admitting run D's seed receipt, and reached D9 at 23:10:00Z. Batch 80's guard found both live packets fresh, 106 s and 101 s past their `observed_from`, and B's checks passed, but G refused both of D9's attempts, the pool's bound, `qualification_missing` (409), because the D9 image receipt (W7) isn't retained. The step and the campaign stopped there (`s8_d9_step_stopped`, `s8_campaign_stopped`), so no row after D9 ran: a harness gap, which batch 81 fixed, and G's rule is correct and unchanged (run D's finding, `dd009-s8-readiness.md:1267`). |
-| C4 live window | Under batch 80's guard, each attempt's live packet was collected once and found fresh. Run D measured spans of 98 s and 87 s, the guard's checks at 106 s and 101 s past `observed_from`, and B's reads at most 164 s and 157 s past it (a bound: the refused line's console time), so at most 58 s and 56 s after the guard's. Batch 80's span of about 62 s, the guard's read at about 78 s and B's at about 132 s are replay (i)'s model, not measurements (its inputs: run C's local cost, about 30 s, its per-GET cost and its export timings, 530 blob calls at about 1.0 s each; `dd009-s8-readiness.md:1260`). |
+| C4 live window | Under batch 80's guard, each attempt's live packet was collected once and found fresh. Run D measured spans of 98 s and 87 s, the guard's checks at 106 s and 101 s past `observed_from`, and B's reads at most 164 s and 157 s past it (a bound: the refused line's console time), so at most 58 s and 56 s after the guard's. Batch 80's span of about 62 s, the guard's read at about 78 s and B's at about 132 s are replay (i)'s model, not measurements (its inputs: run C's local cost, about 30 s, its per-GET cost and its evidence-store calls, 530 at about 1.0 s each, replay (i)'s remainder of live 1's 601 s rather than a recorded timing; `dd009-s8-readiness.md:1260`). |
 | Export, cleanup and postflight | `export-1`: 360 blobs, with all 270 objects the packet references. Cleanup removed 38 resources, and the export and cleanup took 699 s of 7200 s. Postflight printed `S8_POSTFLIGHT_CLEAN` (7/0/1/0), and the coordinator's own RG check agreed. Q11's console clauses hold under run C's cleanup-window refinement; the checker's 3 flags (one w0 start, 23:29:37Z) and gw's 339 `control_state_unavailable` polls all follow cleanup's first role-assignment delete (begun 23:26:13Z, succeeded 23:26:15Z; `checks\activity-log-run.txt`); before it, w0 and gw printed only the expected lines. |
 | Records | `run.json` `abf69d6c…`, `campaign.json` `8b08c3cf…` and `phase2-result.json` `818f3bb3…` (`dd009-s8-readiness.md:1266`) |
 
@@ -3227,7 +3227,7 @@ run D (`dd009-s8-readiness.md:1246`).
 | S8-02 | :138-146 | PASS ("private volume, no key, and a writer start past its capacity checks"); S8-02-isolation INCOMPLETE (its disposition) | w0's console query and its result (`objects/6a291251…`, `objects/e1858226…`), and the w0 and gw app reads, each request and response (`objects/4f2900d1…`, `objects/f8cd3cc4…`, `objects/d117add8…`, `objects/1c6a9117…`); no violation, unread or unreadable source | as go-4's |
 | S8-03 | :147-176 | NOT EXECUTED ("stopped at d9"); S8-03-authority-missing INCOMPLETE ("no writer_authority_missing 503 line before seed start - M"; R-W0-CONTROL-FIRST); S8-03-seed-claimed PASS ("writer_authority_claimed 409 after seed end + M"); S8-03-fresh-install and S8-03-interruptions OFFLINE | the two refusal subrows: w0's console query and its result (`objects/6a291251…`, `objects/e1858226…`); none for the rest | as go-4's |
 | S8-04 | :177-185 | NOT EXECUTED ("stopped at d9"); S8-04-faults OFFLINE | none: the row did not run | as go-4's |
-| S8-05 | :186-193 | NOT EXECUTED ("blocked by decision 33(d)"); S8-05-interruptions OFFLINE; decision 33(d) expects BLOCKED / NOT EXECUTED (`dd009-s8-readiness.md:376`) | none: the row did not run | as go-4's |
+| S8-05 | :186-193 | NOT EXECUTED ("blocked by decision 33(d)"); S8-05-interruptions OFFLINE; decision 33(d) expects BLOCKED / NOT EXECUTED (`dd009-s8-readiness.md:421`) | none: the row did not run | as go-4's |
 | S8-06A | :194-197 | NOT EXECUTED ("blocked by decision 33(d)"); decision 33(d) expects BLOCKED / NOT EXECUTED | none: the row did not run | as go-4's |
 | S8-06B | :198-199 (offline) | OFFLINE | none: offline | as go-4's |
 | S8-07 | :200-203 (offline) | OFFLINE | none: offline | as go-4's |
