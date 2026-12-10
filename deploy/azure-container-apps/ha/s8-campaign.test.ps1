@@ -260,6 +260,15 @@ $mutantTable = [ordered]@{
     driverCleanup = @('[string]::Equals([string]$record[''cleanupState''], ''Confirmed'', [StringComparison]::Ordinal))) { $unlisted.Add($job) }', '$true)) { $unlisted.Add($job) }')
     driverCleanupCase = @('[string]::Equals([string]$record[''cleanupState''], ''Confirmed'', [StringComparison]::Ordinal))) { $unlisted.Add($job) }', '[string]::Equals([string]$record[''cleanupState''], ''Confirmed'', [StringComparison]::OrdinalIgnoreCase))) { $unlisted.Add($job) }')
     driverFailFirst = @('if ($foreign.Count -gt 0) {', 'if ($foreign.Count -gt 0 -and $unknown.Count -eq 0) {')
+    # Phase 2's own capacity-probe job (run E): known by the plan's exact ID, given by the campaign, and a listing of it
+    # still judges it.
+    driverProbe = @('} elseif ($null -ne $Probe -and [string]::Equals($job, $Probe, [StringComparison]::Ordinal)) {', '} elseif ($false) {')
+    driverProbeCase = @('[string]::Equals($job, $Probe, [StringComparison]::Ordinal)) {', '[string]::Equals($job, $Probe, [StringComparison]::OrdinalIgnoreCase)) {')
+    driverProbeShape = @('if ($null -ne $Probe -and ($Probe -isnot [string] -or $Probe.Length -eq 0)) {', 'if ($false) {')
+    driverProbeEmpty = @('($Probe -isnot [string] -or $Probe.Length -eq 0)) {', '($Probe -isnot [string])) {')
+    driverProbeListing = @('        if ($listed.ContainsKey($job)) {', '        if ($listed.ContainsKey($job) -and -not [string]::Equals($job, [string]$Probe, [StringComparison]::Ordinal)) {')
+    driverProbePassed = @('$unreadable.ToArray() $probeJob) $driverHold.evidence', '$unreadable.ToArray()) $driverHold.evidence')
+    driverProbeId = @('$probeJob = [string](Get-VLiteS8RunIds ([string]$state.plan[''runId''])).job', '$probeJob = [string](Get-VLiteS8RunIds ([string]$state.plan[''runId''])).apps[''w0'']')
     # The table's rows.
     rowsLanded = @('-or [Array]::IndexOf([string[]]$script:VLiteS8ScenarioPrerequisites, $item) -lt 0) { throw ''s8_campaign_refused: landed'' }', ') { throw ''s8_campaign_refused: landed'' }')
     rowsBlocked = @('$row.reason = ''blocked by decision 33(d)''', '$row.reason = ''blocked''')
@@ -654,7 +663,7 @@ $mutantTable = [ordered]@{
     servingJudged = @("if (`$null -ne `$Transfer) { `$Holder['judged'] = Get-VLiteS8CampaignS803 `$Transfer (@(`$latest.witness) + @(`$latest.admission)) }", "`$null = `$Transfer")
     servingLatest = @('$latest[$name] = $mine', '$latest[$name] = @()')
     servingJudgedPass = @('$servingHold -Transfer $transfer -Seed $state.seed;', '$servingHold -Seed $state.seed;')
-    driverJudged = @("`$driverHold['judged'] = Get-VLiteS8CampaignDriverRow `$Context.ledger `$executions `$unreadable.ToArray()", "`$null = `$executions")
+    driverJudged = @("`$driverHold['judged'] = Get-VLiteS8CampaignDriverRow `$Context.ledger `$executions `$unreadable.ToArray() `$probeJob", "`$null = `$executions")
     s803StandsEpoch = @('''a claim at another epoch'' $observations; $stands = $true }', '''a claim at another epoch'' $observations }')
     s803StandsSecond = @('''a second claim at E=2'' $observations; $stands = $true }', '''a second claim at E=2'' $observations }')
     s803StandsReceipt = @('''w0 claimed E=2 without its receipt'' $observations }', '''w0 claimed E=2 without its receipt'' $observations; $stands = $true }')
@@ -2080,6 +2089,24 @@ foreach ($state in @(@('Absent', 'NotStarted'), @('Confirmed', 'Confirmed'), @('
     Same-Row (Get-VLiteS8CampaignDriverRow ($ledger + @($record)) @{}) 'INCOMPLETE' $unlisted "a job $($state -join '/') still needs its listing"
 }
 Same-Row (Get-VLiteS8CampaignDriverRow ($startedXfer + @(New-LedgerRecord 'step-binding' 'Microsoft.App/jobs' $bindingJob 'vha-s8-123456abcdef-binding-d4e5f6' 'Running')) @{}) 'INCOMPLETE' 'a drv start is Unknown or has no terminal status' 'an Unknown start comes before an unlisted job'
+# Phase 2's own capacity-probe job (section 8; run E, 59b862cb3f2b): phase 2's probe starts it once, lists its executions
+# after its end and stops unless it shows exactly its one, and the transport refuses any start of it once an app exists
+# (qualify-disposable-writer.ps1). It stays until cleanup, and the seam lists only request jobs, so row 14 knows it by the
+# plan's own ID, Get-VLiteS8RunIds' job, and takes phase 2's listing for it. A listing, if any, still judges it, and every
+# other started job that still exists still needs its own.
+$probeJob = (Get-VLiteS8RunIds $runId).job
+$probeLedger = $startedXfer + @(New-LedgerRecord 'create-job-drv' 'Microsoft.App/jobs' $probeJob "vha-s8-$runId-drv-7pkgk9k" 'Succeeded')
+$xferListed = @{ $xferJob = @('vha-s8-123456abcdef-xfer-0-a1b2c3') }
+Same-Row (Get-VLiteS8CampaignDriverRow $probeLedger $xferListed @() $probeJob) 'PASS' $pass14 'phase 2''s probe job, started and still existing, takes phase 2''s listing'
+Same-Row (Get-VLiteS8CampaignDriverRow $probeLedger $xferListed) 'INCOMPLETE' $unlisted 'with no probe job named, it needs its listing'
+Same-Row (Get-VLiteS8CampaignDriverRow $probeLedger $xferListed @() $probeJob.ToUpperInvariant()) 'INCOMPLETE' $unlisted 'the probe job is the plan''s exact ID'
+Same-Row (Get-VLiteS8CampaignDriverRow $probeLedger @{} @() $probeJob) 'INCOMPLETE' $unlisted 'a started request job beside it still needs its listing'
+Same-Row (Get-VLiteS8CampaignDriverRow ($probeLedger + @(New-LedgerRecord 'create-job-drv' 'Microsoft.App/jobs' $probeJob "vha-s8-$runId-drv-7pkgk9k" 'Running')) $xferListed @() $probeJob) 'INCOMPLETE' 'a drv start is Unknown or has no terminal status' 'a probe with no terminal status'
+$probeListed = @{ $xferJob = @('vha-s8-123456abcdef-xfer-0-a1b2c3'); $probeJob = @("vha-s8-$runId-drv-7pkgk9k", "vha-s8-$runId-drv-zz9yx8") }
+Same-Row (Get-VLiteS8CampaignDriverRow $probeLedger $probeListed @() $probeJob) 'FAIL' 'a drv job shows an execution beside its one start, or without one' 'a listing of the probe job still judges it'
+foreach ($bad in @('', 5, @($probeJob))) {
+    Refuses { Get-VLiteS8CampaignDriverRow $probeLedger $xferListed @() $bad } 'probe' "the probe job '$bad'"
+}
 # Any dictionary: one keyed by ordinal strings is read without regard to case, as ARM compares IDs (driver-probe).
 $ordinal = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
 $ordinal[$xferJob.ToUpperInvariant()] = [object[]]@('vha-s8-123456abcdef-xfer-0-a1b2c3', 'vha-s8-123456abcdef-xfer-0-z9y8x7')
@@ -4187,6 +4214,13 @@ New-CampaignWorld $happy 25
 $script:CW.executions["$($script:VLiteS8Root)/providers/Microsoft.App/jobs/vha-s8-$runId-drv-xfer-2"] = @("vha-s8-$runId-drv-xfer-2-zz9yx")
 $byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams).campaign
 Same-Row $byRow['campaign-driver'] 'FAIL' 'a drv job shows an execution beside its one start, or without one' 'an execution on a spare request job'
+# Run E (59b862cb3f2b): phase 2's capacity-probe job, started once and Succeeded, still exists at row 14's judgement. Row 14
+# takes phase 2's listing for it, by the plan's own ID.
+New-CampaignWorld $happy 25
+$script:CW.ledger.Add((New-LedgerRecord 'create-job-drv' 'Microsoft.App/jobs' (Get-VLiteS8RunIds $runId).job "vha-s8-$runId-drv-7pkgk9k" 'Succeeded'))
+$byRow = Get-CampaignRows (Invoke-VLiteS8Campaign -Context (New-CampaignContext) -Seams $campaignSeams).campaign
+Same-Row $byRow['campaign-driver'] 'PASS' $pass14 'run E: phase 2''s probe job, started once and still existing at the judgement'
+Same (@($byRow['campaign-driver'].observations.executions | Where-Object { [string]$_.job -ceq (Get-VLiteS8RunIds $runId).job } | ForEach-Object { "$($_.execution)=$($_.status)" }) -join ',') "vha-s8-$runId-drv-7pkgk9k=Succeeded" 'its start is observed'
 # Without slice E the transfer rows wait, and nothing past row 1's read is driven.
 New-CampaignWorld $happy 25
 $waiting = New-CampaignContext

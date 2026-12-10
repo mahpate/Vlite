@@ -25,7 +25,7 @@ Test-VLiteS8CampaignSettled Replicas           -> G: w0 settled: a replica liste
 Get-VLiteS8CampaignWindowVerdict Lines From Serving -> S8-01's window: its claims, and lines that may hide one
 Invoke-VLiteS8CampaignFault Context Seams Fault [Sink] [-Settle] -> one S8-01 repetition on w0 (AD-C4, the review of 73b32006; G)
 ConvertFrom-VLiteS8CampaignExecutions Read     -> a request job's executions listing: listed (its names), absent (404) or unreadable
-Get-VLiteS8CampaignDriverRow Ledger Executions [Unreadable] -> campaign-driver: every drv execution the run started
+Get-VLiteS8CampaignDriverRow Ledger Executions [Unreadable] [Probe] -> campaign-driver: every drv execution the run started
 New-VLiteS8CampaignRows Landed                 -> the table's rows, with each row the campaign never drives already decided
 ConvertFrom-VLiteS8CampaignReport Line Tenant Identity -> transfer-report's acknowledgement and six target fields (amendment A)
 New-VLiteS8CampaignTransferRequest Report Plan Digest Key -> xfer's TransferRequest, its canonical bytes
@@ -816,15 +816,18 @@ function ConvertFrom-VLiteS8CampaignExecutions($Read) {
     $result.names = $names.ToArray()
     return $result
 }
-function Get-VLiteS8CampaignDriverRow($Ledger, $Executions, $Unreadable = @()) {
+function Get-VLiteS8CampaignDriverRow($Ledger, $Executions, $Unreadable = @(), $Probe = $null) {
     # campaign-driver: every drv job the run started has exactly one execution with a terminal status (a Failed one is a
     # result). The latest record of each operation is its state. Executions maps each listed job's ID to the execution
     # names its list shows: any dictionary, each list strings only, its IDs read without regard to case, as ARM compares
     # them. A started job its own step deleted (Absent, cleanup Confirmed) was listed by that step before the delete; one
     # that still exists must be listed here (the review of 73b32006). Unreadable names the request jobs whose listing could
     # not be read: no PASS can rule out an execution there, so the row is INCOMPLETE once its FAILs are judged
-    # (coordinator, the readings of 2fe27f76).
+    # (coordinator, the readings of 2fe27f76). Probe is phase 2's own capacity-probe job, by the plan's exact ID (section 8,
+    # run E): phase 2's probe listed it with its one execution after its end, and no start of it can follow once an app
+    # exists, so unlisted here it takes that listing. A listing of it here still judges it.
     if ($Executions -isnot [Collections.IDictionary]) { throw 's8_campaign_refused: executions' }
+    if ($null -ne $Probe -and ($Probe -isnot [string] -or $Probe.Length -eq 0)) { throw 's8_campaign_refused: probe' }
     $unreadableJobs = [Collections.Generic.List[string]]::new()
     foreach ($job in @($Unreadable)) {
         if ($job -isnot [string]) { throw 's8_campaign_refused: executions' }
@@ -857,6 +860,8 @@ function Get-VLiteS8CampaignDriverRow($Ledger, $Executions, $Unreadable = @()) {
         if ($listed.ContainsKey($job)) {
             $names = [string[]]$listed[$job]
             if ($names.Count -ne 1 -or -not [string]::Equals($names[0], [string]$record['executionName'], [StringComparison]::Ordinal)) { $foreign.Add($job) }
+        } elseif ($null -ne $Probe -and [string]::Equals($job, $Probe, [StringComparison]::Ordinal)) {
+            # Phase 2's own capacity-probe job: phase 2's listing stands for it.
         } elseif (-not ([string]::Equals([string]$record['result'], 'Absent', [StringComparison]::Ordinal) -and
                 [string]::Equals([string]$record['cleanupState'], 'Confirmed', [StringComparison]::Ordinal))) { $unlisted.Add($job) }
     }
@@ -1971,14 +1976,16 @@ function Invoke-VLiteS8Campaign {
             # row's evidence, joined as each arrives (B2).
             $executions = [ordered]@{}
             $unreadable = [Collections.Generic.List[string]]::new()
+            # Phase 2's own capacity-probe job, by the plan's own ID, as phase 2 names it: the seam lists only request jobs.
+            $probeJob = [string](Get-VLiteS8RunIds ([string]$state.plan['runId'])).job
             foreach ($job in @(@($state.plan['resources']) | Where-Object { $_ -is [Collections.IDictionary] -and $null -ne $_['requestStep'] })) {
                 $listing = ConvertFrom-VLiteS8CampaignExecutions (Invoke-VLiteS8CampaignSeam $driverHold $Seams.ArmGet @{ kind = 'executions'; job = [string]$job['name'] })
                 if ([string]::Equals($listing.state, 'listed', [StringComparison]::Ordinal)) { $executions[[string]$job['id']] = $listing.names }
                 elseif ([string]::Equals($listing.state, 'unreadable', [StringComparison]::Ordinal)) { $unreadable.Add([string]$job['id']) }
                 # Ruling 6: the row's judgment over the listings so far, which a stop consults; its FAIL is a listing's own.
-                $driverHold['judged'] = Get-VLiteS8CampaignDriverRow $Context.ledger $executions $unreadable.ToArray()
+                $driverHold['judged'] = Get-VLiteS8CampaignDriverRow $Context.ledger $executions $unreadable.ToArray() $probeJob
             }
-            & $set 'campaign-driver' (Get-VLiteS8CampaignDriverRow $Context.ledger $executions $unreadable.ToArray()) $driverHold.evidence
+            & $set 'campaign-driver' (Get-VLiteS8CampaignDriverRow $Context.ledger $executions $unreadable.ToArray() $probeJob) $driverHold.evidence
         }
     } catch {
         $message = "s8_campaign_stopped: ${at}: $($_.Exception.Message)"
