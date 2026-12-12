@@ -144,6 +144,9 @@ struct Inner {
     stop: watch::Sender<bool>,
     /// DD-009 S3: fixed for the attempt; `Some` exactly when disposable.
     budget: Option<admission::Budget>,
+    /// Set by a maintenance claim: this writer publishes a new full archive
+    /// baseline at once, whatever the runtime directory published before.
+    fresh_base: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -173,6 +176,7 @@ impl WriterFence {
                 claim,
                 stop,
                 budget: admission.as_ref().map(admission::Admission::budget),
+                fresh_base: std::sync::atomic::AtomicBool::new(false),
                 gate: Mutex::new(Gate {
                     state: State::Starting,
                     uncertain: false,
@@ -226,6 +230,25 @@ impl WriterFence {
 
     pub(super) fn is_disposable(&self) -> bool {
         self.budget().is_some()
+    }
+
+    /// Marks this writer as started from offline maintenance (see
+    /// [`Self::needs_fresh_base`]).
+    pub(super) fn require_fresh_base(&self) {
+        if let Some(inner) = &self.inner {
+            inner
+                .fresh_base
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the startup archive base must be published even when this
+    /// runtime directory already published one: the file was rewritten
+    /// offline, so readers roll over to a new baseline at this epoch.
+    pub(super) fn needs_fresh_base(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.fresh_base.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// A disposable writer's startup attempt; `None` for any other fence.

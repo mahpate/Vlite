@@ -1797,7 +1797,10 @@ impl Runtime {
             // DD-009 S3: a disposable writer's data latch opens only on this
             // attempt's own confirmed baseline, whatever this runtime
             // directory published before.
-            if !handle.writer_fence.is_disposable() && lock(&self.state)?.status.published > 0 {
+            if !handle.writer_fence.is_disposable()
+                && !handle.writer_fence.needs_fresh_base()
+                && lock(&self.state)?.status.published > 0
+            {
                 return Ok(false);
             }
             self.run_now(handle)?;
@@ -5397,6 +5400,23 @@ mod tests {
         assert_eq!(status(&env.runtime)["published"], 1);
         env.runtime.initial_base(&h);
         assert_eq!(status(&env.runtime)["published"], 1);
+    }
+
+    #[test]
+    fn a_maintenance_restart_publishes_a_fresh_base_despite_earlier_sets() {
+        let (env, store) = setup_ha();
+        let h = Handle::new(&env.service);
+        env.runtime.run_now(&h).unwrap();
+        let first = store.read().unwrap().record.head.unwrap();
+        env.runtime.initial_base(&h);
+        assert_eq!(status(&env.runtime)["published"], 1);
+        env.service.writer_fence.require_fresh_base();
+        put(&env, 5..=5);
+        env.runtime.initial_base(&h);
+        assert_eq!(status(&env.runtime)["published"], 2);
+        let fresh = store.read().unwrap().record.head.unwrap();
+        assert_ne!(fresh.set_id, first.set_id);
+        assert_eq!(fresh.sequence, 5);
     }
 
     #[test]

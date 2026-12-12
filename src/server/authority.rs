@@ -678,7 +678,11 @@ impl AuthorityStore {
     /// Conditional write of a maintenance successor of `current`. An unknown
     /// outcome counts only on the exact bytes read back; otherwise it is
     /// `Unresolved` (the caller re-reads and matches its operation ID).
-    fn put_maintenance(&self, current: &Observed, record: Record) -> Result<Observed, AuthorityError> {
+    fn put_maintenance(
+        &self,
+        current: &Observed,
+        record: Record,
+    ) -> Result<Observed, AuthorityError> {
         let bytes = Self::encode(&record)?;
         match self
             .store
@@ -1677,7 +1681,10 @@ mod tests {
             store.verify_writer(&claim),
             Err(AuthorityError::Fenced { observed_epoch: 2 })
         ));
-        assert!(matches!(store.claim(&frozen, 1), Err(AuthorityError::Invalid)));
+        assert!(matches!(
+            store.claim(&frozen, 1),
+            Err(AuthorityError::Invalid)
+        ));
         assert!(matches!(
             store.claim_maintenance(&frozen, OP, 1),
             Err(AuthorityError::Invalid)
@@ -1706,7 +1713,13 @@ mod tests {
         let (_, frozen) = frozen(&store);
         let sha = "d".repeat(64);
         assert!(matches!(
-            store.maintenance_ready(&frozen, &"9".repeat(32), 10, &sha, MaintenanceOutcome::Compacted),
+            store.maintenance_ready(
+                &frozen,
+                &"9".repeat(32),
+                10,
+                &sha,
+                MaintenanceOutcome::Compacted
+            ),
             Err(AuthorityError::Invalid)
         ));
         assert!(matches!(
@@ -1721,7 +1734,10 @@ mod tests {
             .maintenance_ready(&ready, OP, 10, &sha, MaintenanceOutcome::Compacted)
             .unwrap();
         assert_eq!(again, ready);
-        assert!(matches!(store.claim(&ready, 1), Err(AuthorityError::Invalid)));
+        assert!(matches!(
+            store.claim(&ready, 1),
+            Err(AuthorityError::Invalid)
+        ));
         assert!(matches!(
             store.claim_maintenance(&ready, &"9".repeat(32), 1),
             Err(AuthorityError::Invalid)
@@ -1729,7 +1745,11 @@ mod tests {
         let (claim, claimed) = store.claim_maintenance(&ready, OP, 7).unwrap();
         assert!(claimed.record.maintenance.is_none());
         assert_eq!(claim.epoch, 2);
-        assert!(!String::from_utf8(memory.raw(KEY).unwrap()).unwrap().contains("maintenance"));
+        assert!(
+            !String::from_utf8(memory.raw(KEY).unwrap())
+                .unwrap()
+                .contains("maintenance")
+        );
         assert!(matches!(
             store.claim_maintenance(&ready, OP, 8),
             Err(AuthorityError::Lost)
@@ -1742,10 +1762,22 @@ mod tests {
         let (_, store) = setup();
         let (_, frozen) = frozen(&store);
         let ready = store
-            .maintenance_ready(&frozen, OP, 12, &"d".repeat(64), MaintenanceOutcome::Compacted)
+            .maintenance_ready(
+                &frozen,
+                OP,
+                12,
+                &"d".repeat(64),
+                MaintenanceOutcome::Compacted,
+            )
             .unwrap();
         let original = store
-            .maintenance_ready(&ready, OP, 12, &"e".repeat(64), MaintenanceOutcome::Original)
+            .maintenance_ready(
+                &ready,
+                OP,
+                12,
+                &"e".repeat(64),
+                MaintenanceOutcome::Original,
+            )
             .unwrap();
         let m = original.record.maintenance.unwrap();
         assert_eq!(m.outcome, Some(MaintenanceOutcome::Original));
@@ -1778,7 +1810,13 @@ mod tests {
         assert_eq!(store.read().unwrap(), frozen);
         memory.fault(Op::Put, KEY, Fault::Before, 0, 1);
         assert!(matches!(
-            store.maintenance_ready(&frozen, OP, 10, &"d".repeat(64), MaintenanceOutcome::Original),
+            store.maintenance_ready(
+                &frozen,
+                OP,
+                10,
+                &"d".repeat(64),
+                MaintenanceOutcome::Original
+            ),
             Err(AuthorityError::Unresolved)
         ));
         assert_eq!(store.read().unwrap(), frozen);
@@ -1800,17 +1838,27 @@ mod tests {
         ] {
             let mut bad = good.clone();
             let (parent, leaf) = pointer.rsplit_once('/').unwrap_or(("", pointer));
-            let target = if parent.is_empty() { &mut bad } else { &mut bad[parent] };
+            let target = if parent.is_empty() {
+                &mut bad
+            } else {
+                &mut bad[parent]
+            };
             target[leaf] = value;
             memory.set_raw(KEY, &serde_json::to_vec(&bad).unwrap());
-            assert!(matches!(store.read(), Err(AuthorityError::Invalid)), "{pointer}");
+            assert!(
+                matches!(store.read(), Err(AuthorityError::Invalid)),
+                "{pointer}"
+            );
         }
         let mut stale = good.clone();
         stale["maintenance"] = serde_json::json!({
             "operation_id": OP, "state": "ready", "sequence": 9,
             "database_sha256": "d".repeat(64), "outcome": "compacted"});
         memory.set_raw(KEY, &serde_json::to_vec(&stale).unwrap());
-        assert!(matches!(store.read(), Err(AuthorityError::Invalid)), "below base");
+        assert!(
+            matches!(store.read(), Err(AuthorityError::Invalid)),
+            "below base"
+        );
         memory.set_raw(KEY, &serde_json::to_vec(&good).unwrap());
         assert_eq!(store.read().unwrap().record, frozen.record);
     }

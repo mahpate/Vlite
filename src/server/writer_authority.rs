@@ -7,7 +7,10 @@ use tokio::sync::watch;
 
 use super::{
     ApiError, Service,
-    authority::{AuthorityError, AuthorityStore, HeadRef, Observed, Phase, Record, WriterProfile},
+    authority::{
+        AuthorityError, AuthorityStore, HeadRef, Maintenance, Observed, Phase, Record,
+        WriterProfile,
+    },
     cloud_backup::{MAX_DATABASE_BYTES, PinKind, Sets},
     cloud_recovery::{Staging, rename_no_replace, sync_directory},
     gateway_mode::{flags, utf8},
@@ -24,6 +27,9 @@ mod bootstrap;
 mod disposable;
 /// DD-009 S2: the disposable writer image (`--writer-profile disposable-v1`).
 pub(in crate::server) mod image;
+/// Offline maintenance job: `vlite-server maintenance`.
+mod maintenance_job;
+pub use maintenance_job::maintenance_command;
 /// DD-009 decision 22(d): a REST request's fault-barrier site.
 #[cfg(any(test, feature = "ha-fault-barriers"))]
 pub(in crate::server) mod request_site;
@@ -251,6 +257,9 @@ pub struct WriterAuthority {
 struct Prepared {
     observed: Observed,
     restored: Option<(u64, u64)>,
+    /// The `Ready` maintenance handoff this start verified at the database
+    /// path instead of restoring the base; its claim consumes it.
+    maintenance: Option<String>,
 }
 
 fn base_refusal(code: &'static str, message: impl Into<String>) -> String {
@@ -296,6 +305,8 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_image_attempt_exists"
         | "writer_image_membership_sealed"
         | "writer_archive_state_not_fresh"
+        | "writer_maintenance_in_progress"
+        | "writer_maintenance_mismatch"
         | "lifecycle_reserved"
         | "lifecycle_write_disabled"
         | "cloud_set_unavailable"
@@ -428,8 +439,12 @@ impl WriterAuthority {
         self.prepared = Some(Prepared {
             observed: observed.clone(),
             restored: None,
+            maintenance: None,
         });
         let record = &observed.record;
+        if let Some(maintenance) = &record.maintenance {
+            return self.prepare_maintenance(database, record, maintenance);
+        }
         let Some(base) = record.base.as_ref().filter(|_| record.writer_id.is_none()) else {
             // Nothing is restored, so the claim needs the authority's own
             // lineage at `database`. A missing file can only be opened by
@@ -513,6 +528,83 @@ impl WriterAuthority {
             "set_id": base.set_id, "epoch": base.epoch, "sequence": base.sequence,
             "lineage": record.lineage,
             "superseded": had_database.then(|| superseded.display().to_string()),
+        })))
+    }
+
+    /// Offline maintenance: a `Frozen` handoff refuses (the job owns the
+    /// file); a `Ready` one is started from the file the job installed at
+    /// `database`, never from the archived base, once its digest, sequence
+    /// and lineage match the handoff.
+    fn prepare_maintenance(
+        &mut self,
+        database: &Path,
+        record: &Record,
+        maintenance: &Maintenance,
+    ) -> Result<Option<Value>, String> {
+        let refuse = |message: &str| base_refusal("writer_maintenance_mismatch", message);
+        let (Some(sequence), Some(sha256), Some(outcome)) = (
+            maintenance.sequence,
+            maintenance.database_sha256.as_deref(),
+            maintenance.outcome,
+        ) else {
+            return Err(base_refusal(
+                "writer_maintenance_in_progress",
+                format!(
+                    "offline maintenance {} holds the writer; wait for it to finish or recover it",
+                    maintenance.operation_id
+                ),
+            ));
+        };
+        match std::fs::symlink_metadata(database) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Err(refuse("the maintained database must be a regular file")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(refuse("no database exists at the configured path"));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "writer_authority_unavailable: cannot read the maintained database: {error}"
+                ));
+            }
+        }
+        let (digest, _) = super::cloud_backup::hash_file(database).map_err(|error| {
+            format!("writer_authority_unavailable: cannot hash the maintained database: {error}")
+        })?;
+        if digest != sha256 {
+            return Err(refuse(
+                "the database at the configured path is not the one maintenance installed",
+            ));
+        }
+        let detail = crate::maintenance::inspect_detail(database).map_err(|error| {
+            refuse(&format!(
+                "the maintained database failed inspection: {error}"
+            ))
+        })?;
+        let lineage = detail
+            .lineage
+            .filter(|lineage| format!("{lineage:016x}") == record.lineage)
+            .ok_or_else(|| refuse("the maintained database lineage differs from the authority"))?;
+        if detail.inspection.commits != sequence {
+            return Err(refuse(
+                "the maintained database sequence differs from the handoff",
+            ));
+        }
+        // The ANN snapshot is a disposable cache of the pre-maintenance file.
+        match std::fs::remove_file(crate::Database::ann_snapshot_path(database)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "writer_authority_unavailable: cannot drop the ANN cache: {error}"
+                ));
+            }
+        }
+        let prepared = self.prepared.as_mut().expect("prepared observation");
+        prepared.restored = Some((sequence, lineage));
+        prepared.maintenance = Some(maintenance.operation_id.clone());
+        Ok(Some(json!({
+            "maintenance": maintenance.operation_id, "outcome": outcome,
+            "sequence": sequence, "lineage": record.lineage,
         })))
     }
 }
@@ -660,9 +752,9 @@ fn claim_prepared(
     sequence: Option<u64>,
     prepared: Option<Prepared>,
 ) -> Result<WriterFence, String> {
-    let (observed, restored) = match prepared {
-        Some(prepared) => (prepared.observed, prepared.restored),
-        None => (store.read().map_err(describe)?, None),
+    let (observed, restored, maintenance) = match prepared {
+        Some(prepared) => (prepared.observed, prepared.restored, prepared.maintenance),
+        None => (store.read().map_err(describe)?, None, None),
     };
     check_profile(&observed.record, None)?;
     if lineage.map(|lineage| format!("{lineage:016x}")).as_deref()
@@ -685,6 +777,20 @@ fn claim_prepared(
         );
     }
     if let Some(base) = &observed.record.base {
+        // A maintenance start verified the installed file at the handoff's
+        // sequence, which may follow the base; anything else, the base's.
+        let expected = match (&observed.record.maintenance, &maintenance) {
+            (None, None) => base.sequence,
+            (Some(handoff), Some(id)) if handoff.operation_id == *id => {
+                handoff.sequence.unwrap_or(u64::MAX)
+            }
+            _ => {
+                return Err(base_refusal(
+                    "writer_maintenance_mismatch",
+                    "startup did not verify the maintenance handoff it would claim",
+                ));
+            }
+        };
         match restored {
             None => {
                 return Err(base_refusal(
@@ -693,7 +799,7 @@ fn claim_prepared(
                 ));
             }
             Some((restored_sequence, restored_lineage))
-                if sequence == Some(base.sequence)
+                if sequence == Some(expected)
                     && sequence == Some(restored_sequence)
                     && lineage == Some(restored_lineage) => {}
             Some(_) => {
@@ -702,6 +808,11 @@ fn claim_prepared(
                 ));
             }
         }
+    } else if observed.record.maintenance.is_some() || maintenance.is_some() {
+        return Err(base_refusal(
+            "writer_maintenance_mismatch",
+            "a maintenance handoff requires an archived base",
+        ));
     }
     // design-tenant-provisioning ITEM-007: a target a managed lifecycle
     // operation holds stays unwritable until that operation enables writes.
@@ -709,12 +820,17 @@ fn claim_prepared(
     Guards::of(&store)
         .check_write_enable()
         .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
-    let (claim, _) = store
-        .claim(&observed, super::admin::now_ms() as u64)
-        .map_err(describe)?;
+    let (claim, _) = match &maintenance {
+        Some(id) => store.claim_maintenance(&observed, id, super::admin::now_ms() as u64),
+        None => store.claim(&observed, super::admin::now_ms() as u64),
+    }
+    .map_err(describe)?;
     let epoch = claim.epoch;
     let writer_prefix = claim.writer_id[..8].to_owned();
     let fence = WriterFence::new(store, claim);
+    if maintenance.is_some() {
+        fence.require_fresh_base();
+    }
     for state in [State::Claiming, State::Recovering, State::Serving] {
         fence
             .transition(state)
@@ -910,7 +1026,7 @@ async fn recheck_parked(
 mod tests {
     use super::*;
     use crate::server::{
-        authority::{Record, WriterProfile},
+        authority::{Claim, MaintenanceOutcome, Record, WriterProfile},
         cloud_backup::{
             Blob, Cond, ObjectStore, StoreError,
             fake::{Fault, Memory, Op},
@@ -2049,12 +2165,209 @@ mod tests {
         }
     }
 
-    fn enroll(database: &Path, authority: WriterAuthority) -> Result<Service, String> {
+    pub(super) fn enroll(database: &Path, authority: WriterAuthority) -> Result<Service, String> {
         Service::try_new(crate::Database::open(database).unwrap())
             .unwrap()
             .with_serve_mode(super::super::ServeMode::Writer)
             .unwrap()
             .with_writer_authority(authority)
+    }
+
+    pub(super) const OP: &str = "0123456789abcdef0123456789abcdef";
+
+    pub(super) fn attached(env: &Env) -> WriterAuthority {
+        let (objects, prefix) = env.sets.coordination();
+        WriterAuthority {
+            store: AuthorityStore::new(objects, prefix),
+            sets: env.sets.clone(),
+            target: serde_json::from_slice(
+                &std::fs::read(env.dir.path().join("target.json")).unwrap(),
+            )
+            .unwrap(),
+            prepared: None,
+            policy: None,
+            image: None,
+            memory_bindings: false,
+            capacity_file: None,
+        }
+    }
+
+    /// The serving writer's file (archived to 6) plus garbage and one
+    /// unarchived write (99).
+    pub(super) fn serving_writer(env: &Env, store: &AuthorityStore, owner: &Claim) -> PathBuf {
+        checkpoint_ha(env, store, owner, 5..=6);
+        let database = env.dir.path().join("writer.vlite");
+        std::fs::copy(env.dir.path().join("source.vlite"), &database).unwrap();
+        let mut db = crate::Database::open(&database).unwrap();
+        let payload = vec![b'x'; 4096];
+        for id in 100..=140 {
+            db.put(id, &[1.0, 2.0, 3.0], &payload).unwrap();
+        }
+        for id in 100..=140 {
+            db.delete(id).unwrap();
+        }
+        db.put(99, &[1.0, 2.0, 3.0], b"unarchived").unwrap();
+        db.close().unwrap();
+        database
+    }
+
+    /// [`serving_writer`], then a `Frozen` handoff on the authority.
+    fn frozen_writer(env: &Env, store: &AuthorityStore, owner: &Claim) -> (PathBuf, Observed) {
+        let database = serving_writer(env, store, owner);
+        let serving = store.read().unwrap();
+        let frozen = store
+            .maintenance_freeze(&serving, serving.record.epoch, &serving.record.revision, OP)
+            .unwrap();
+        (database, frozen)
+    }
+
+    fn ready(store: &AuthorityStore, frozen: &Observed, database: &Path, compacted: bool) {
+        let (sha, _) = super::super::cloud_backup::hash_file(database).unwrap();
+        let sequence = crate::maintenance::inspect_detail(database)
+            .unwrap()
+            .inspection
+            .commits;
+        let outcome = if compacted {
+            MaintenanceOutcome::Compacted
+        } else {
+            MaintenanceOutcome::Original
+        };
+        store
+            .maintenance_ready(frozen, OP, sequence, &sha, outcome)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_ready_maintenance_handoff_starts_from_the_installed_file_once() {
+        for compacted in [false, true] {
+            let (env, store, owner) = setup_ha();
+            let (database, frozen) = frozen_writer(&env, &store, &owner);
+            let before = std::fs::metadata(&database).unwrap().len();
+            if compacted {
+                let staging = env.dir.path().join("compaction-staging");
+                let candidate = env.dir.path().join("candidate.vlite");
+                let report = crate::maintenance::compact_identity_preserving(
+                    &database, &staging, &candidate, true,
+                )
+                .unwrap();
+                assert!(report.candidate_bytes < before);
+                std::fs::remove_file(&database).unwrap();
+                std::fs::rename(&candidate, &database).unwrap();
+                std::fs::remove_dir_all(&staging).unwrap();
+            }
+            ready(&store, &frozen, &database, compacted);
+            let mut authority = attached(&env);
+            let report = authority.prepare_database(&database).unwrap().unwrap();
+            assert_eq!(report["maintenance"], OP, "{compacted}");
+            assert_eq!(
+                report["outcome"],
+                if compacted { "compacted" } else { "original" }
+            );
+            assert_eq!(env.pins(), 0, "no archived base is restored");
+            assert!(
+                !database
+                    .with_file_name("writer.vlite.superseded-epoch1")
+                    .exists()
+            );
+            let service = enroll(&database, authority).unwrap();
+            assert_eq!(service.writer_fence.epoch(), Some(2));
+            assert!(service.writer_fence.needs_fresh_base());
+            let record = store.read().unwrap().record;
+            assert!(record.maintenance.is_none(), "the handoff is single-use");
+            assert!(record.writer_id.is_some());
+            drop(service);
+            let db = crate::Database::open_read_only(&database).unwrap();
+            assert_eq!(db.get(99).unwrap().unwrap().payload, b"unarchived");
+            assert!(db.get(6).unwrap().is_some() && db.get(100).unwrap().is_none());
+            db.close().unwrap();
+            if compacted {
+                assert!(std::fs::metadata(&database).unwrap().len() < before);
+            }
+            // Consumed: the same file cannot be claimed again.
+            let error = attached(&env).prepare_database(&database).err();
+            let error = match error {
+                Some(error) => error,
+                None => enroll(&database, attached(&env)).err().unwrap(),
+            };
+            assert!(error.starts_with("writer_authority_claimed:"), "{error}");
+        }
+    }
+
+    #[test]
+    fn maintenance_refusals_leave_the_file_and_authority_unchanged() {
+        for case in ["frozen", "digest", "missing", "directory"] {
+            let (env, store, owner) = setup_ha();
+            let (database, frozen) = frozen_writer(&env, &store, &owner);
+            if case != "frozen" {
+                ready(&store, &frozen, &database, false);
+            }
+            match case {
+                "digest" => {
+                    let mut db = crate::Database::open(&database).unwrap();
+                    db.put(98, &[1.0, 2.0, 3.0], b"after ready").unwrap();
+                    db.close().unwrap();
+                }
+                "missing" => std::fs::remove_file(&database).unwrap(),
+                "directory" => {
+                    std::fs::remove_file(&database).unwrap();
+                    std::fs::create_dir(&database).unwrap();
+                }
+                _ => {}
+            }
+            let bytes = std::fs::read(&database).ok();
+            let record = env.meta.raw("vlite/prod/authority.json");
+            let error = attached(&env).prepare_database(&database).unwrap_err();
+            let code = if case == "frozen" {
+                "writer_maintenance_in_progress:"
+            } else {
+                "writer_maintenance_mismatch:"
+            };
+            assert!(error.starts_with(code), "{case}: {error}");
+            assert_eq!(std::fs::read(&database).ok(), bytes, "{case}");
+            assert_eq!(env.meta.raw("vlite/prod/authority.json"), record, "{case}");
+            assert_eq!(env.pins(), 0, "{case}");
+            assert_eq!(
+                WriterAuthority::refusal_line(&error)["status"],
+                409,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_maintenance_claim_requires_the_verified_handoff() {
+        let (env, store, owner) = setup_ha();
+        let (database, frozen) = frozen_writer(&env, &store, &owner);
+        ready(&store, &frozen, &database, false);
+        // A start prepared before the handoff became ready cannot claim it.
+        let mut stale = attached(&env);
+        stale.prepared = Some(Prepared {
+            observed: frozen.clone(),
+            restored: None,
+            maintenance: None,
+        });
+        let error = enroll(&database, stale).err().unwrap();
+        assert!(error.starts_with("writer_maintenance_mismatch:"), "{error}");
+        // The ordinary test claim path refuses the handoff too.
+        let lineage = crate::maintenance::inspect_detail(&database)
+            .unwrap()
+            .lineage;
+        assert!(claim(attached(&env).store, lineage).is_err());
+        assert!(store.read().unwrap().record.maintenance.is_some());
+    }
+
+    #[test]
+    fn a_discarded_handoff_falls_back_to_the_archived_base() {
+        let (env, store, owner) = setup_ha();
+        let (database, frozen) = frozen_writer(&env, &store, &owner);
+        store.maintenance_discard(&frozen, OP).unwrap();
+        let mut authority = attached(&env);
+        let report = authority.prepare_database(&database).unwrap().unwrap();
+        assert_eq!(report["sequence"], 6);
+        assert!(report["superseded"].is_string());
+        let service = enroll(&database, authority).unwrap();
+        assert_eq!(service.writer_fence.epoch(), Some(3));
+        assert!(!service.writer_fence.needs_fresh_base());
     }
 
     #[test]

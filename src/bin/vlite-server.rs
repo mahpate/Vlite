@@ -1783,7 +1783,7 @@ async fn main() -> std::process::ExitCode {
         Some("gateway") => return gateway(args[1..].to_vec()).await,
         Some(
             command @ ("gateway-keygen" | "gateway-measure" | "control-state" | "failover"
-            | "authority" | "tenant-deployment" | "writer-image-probe"),
+            | "authority" | "maintenance" | "tenant-deployment" | "writer-image-probe"),
         ) => {
             return gateway_tool(command.to_owned(), args[1..].to_vec()).await;
         }
@@ -1846,6 +1846,7 @@ async fn gateway_tool(command: String, args: Vec<OsString>) -> std::process::Exi
     let bootstrap = cfg!(feature = "ha-fault-barriers")
         && command == "authority"
         && args.first().is_some_and(|verb| verb == "prepare-transfer");
+    let maintenance = command == "maintenance";
     let compact = command == "gateway-measure" || command == "writer-image-probe" || bootstrap;
     let result = tokio::task::spawn_blocking(move || match command.as_str() {
         "gateway-keygen" => vlite::server::gateway_keygen(&args),
@@ -1853,6 +1854,7 @@ async fn gateway_tool(command: String, args: Vec<OsString>) -> std::process::Exi
         "writer-image-probe" => vlite::server::writer_image_probe(&args),
         "failover" => vlite::server::failover_command(&args),
         "authority" => vlite::server::authority_command(&args),
+        "maintenance" => vlite::server::maintenance_command(&args),
         "tenant-deployment" => vlite::server::tenant_deployment_command(&args),
         _ => vlite::server::control_state_command(&args),
     })
@@ -1876,6 +1878,13 @@ async fn gateway_tool(command: String, args: Vec<OsString>) -> std::process::Exi
                 // The one CAS's outcome is unknown: distinct from a refusal,
                 // so a driver never takes it for one it may simply rerun.
                 std::process::ExitCode::from(TRANSFER_UNRESOLVED_EXIT)
+            } else if maintenance
+                && (message.starts_with("maintenance_unresolved: ")
+                    || message.starts_with("writer_authority_unresolved: "))
+            {
+                // An unconfirmed journal or handoff write: rerun the same
+                // command to resume; never treat it as a refusal.
+                std::process::ExitCode::from(MAINTENANCE_UNRESOLVED_EXIT)
             } else {
                 std::process::ExitCode::FAILURE
             }
@@ -1886,6 +1895,9 @@ async fn gateway_tool(command: String, args: Vec<OsString>) -> std::process::Exi
 /// `authority prepare-transfer`'s exit status when its one CAS's outcome is
 /// unknown (DD-009 S7 bootstrap, fault-barrier builds only).
 const TRANSFER_UNRESOLVED_EXIT: u8 = 4;
+
+/// `maintenance`'s exit status when a write's outcome is unknown.
+const MAINTENANCE_UNRESOLVED_EXIT: u8 = 4;
 
 const CLOUD_USAGE: &str = "usage: vlite-server cloud-sets --target-file <json> [--shared-key-file <path>] | vlite-server cloud-restore --target-file <json> [--shared-key-file <path>] --set <set-id> --output <new-dir> --admin-username <name> --admin-password-file <path> [--mode rekey|seed] [--archive-checkpoint latest|<sequence>] (default rekey: new lineage, imported accounts disabled, no credentials or sessions restored; seed is deferred HA scope and refused). --archive-checkpoint replays the set's verified log archive to exactly that checkpoint (latest, or a listed checkpoint sequence; times and other sequences are refused, never rounded). The output directory must not exist; its parent must; it receives database.vlite and admin/ in one step. The target file holds the cloud backup policy's target JSON; the emulator shared key falls back to VLITE_CLOUD_BACKUP_SHARED_KEY_FILE. Prints a JSON report; nothing is selected or started. A database literally named cloud-sets or cloud-restore needs a ./ prefix.";
 

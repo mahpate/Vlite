@@ -109,7 +109,7 @@ pub use tenant_provisioning::{
     TenantDeployments, TenantDeploymentsConfig, tenant_deployment_command,
 };
 pub use writer_authority::image::probe::command as writer_image_probe;
-pub use writer_authority::{WriterAuthority, authority_command};
+pub use writer_authority::{WriterAuthority, authority_command, maintenance_command};
 
 #[doc(hidden)]
 pub use writer_authority::image::membership::harness::membership_azurite_race;
