@@ -36,6 +36,8 @@ pub(super) struct Auth {
     admin_file: Option<PathBuf>,
     read_only_file: Option<PathBuf>,
     generation: u64,
+    revoked_fingerprints: Vec<String>,
+    read_only_revoked: bool,
 }
 
 #[derive(Default)]
@@ -373,13 +375,7 @@ pub(super) fn load_control(options: &ServerOptions) -> std::io::Result<Arc<Admin
         _ => None,
     };
     Ok(Arc::new(AdminState {
-        auth: Mutex::new(Auth {
-            admin: options.admin_token.clone(),
-            read_only: options.read_only_token.clone(),
-            admin_file: options.admin_token_file.clone(),
-            read_only_file: options.read_only_token_file.clone(),
-            generation: 1,
-        }),
+        auth: Mutex::new(Auth::load(options, directory.as_deref())?),
         directory,
         credentials,
         tenants,
@@ -898,9 +894,90 @@ fn identity(s: &Service, role: &Role, open: bool, user: Option<&super::users::Pr
         }
     }
 }
+#[cfg(test)]
+mod token_revocation_tests;
+
+const TOKEN_REVOCATIONS: &str = "read-only-token-revocations.json";
+
+fn token_fingerprint(token: &BearerToken) -> String {
+    let length = token.0.iter().position(|byte| *byte == 0).unwrap_or(256);
+    hex(&Sha256::digest(&token.0[..length]))
+}
+
+fn read_token_revocations(directory: &FilePath) -> std::io::Result<Vec<String>> {
+    let read = || {
+        let path = directory.join(TOKEN_REVOCATIONS);
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(std::io::Error::other("expected a regular file"));
+            }
+            Ok(_) => {}
+        }
+        let fingerprints: Vec<String> = serde_json::from_slice(&std::fs::read(path)?)
+            .map_err(|_| std::io::Error::other("invalid fingerprint list"))?;
+        if fingerprints.is_empty()
+            || fingerprints.iter().any(|fingerprint| {
+                fingerprint.len() != 64
+                    || !fingerprint
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+        {
+            return Err(std::io::Error::other("invalid SHA-256 fingerprint"));
+        }
+        Ok(fingerprints)
+    };
+    read().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("read-only token revocation marker: {error}"),
+        )
+    })
+}
+
+impl Auth {
+    fn load(options: &ServerOptions, directory: Option<&FilePath>) -> std::io::Result<Self> {
+        let mut auth = Self {
+            admin: options.admin_token.clone(),
+            read_only: options.read_only_token.clone(),
+            admin_file: options.admin_token_file.clone(),
+            read_only_file: options.read_only_token_file.clone(),
+            generation: 1,
+            ..Self::default()
+        };
+        auth.refresh_revocations(directory)?;
+        auth.reject_revoked();
+        Ok(auth)
+    }
+
+    fn refresh_revocations(&mut self, directory: Option<&FilePath>) -> std::io::Result<()> {
+        if let Some(directory) = directory {
+            self.revoked_fingerprints
+                .extend(read_token_revocations(directory)?);
+            self.revoked_fingerprints.sort_unstable();
+            self.revoked_fingerprints.dedup();
+        }
+        Ok(())
+    }
+
+    fn reject_revoked(&mut self) {
+        if let Some(token) = &self.read_only {
+            self.read_only_revoked = self
+                .revoked_fingerprints
+                .contains(&token_fingerprint(token));
+            if self.read_only_revoked {
+                self.read_only = None;
+            }
+        }
+    }
+}
+
 fn token_status(a: &Auth) -> Value {
     json!({"generation":a.generation,"admin_file_configured":a.admin_file.is_some(),
-        "read_only_configured":a.read_only.is_some(),"read_only_file_configured":a.read_only_file.is_some()})
+        "read_only_configured":a.read_only.is_some(),"read_only_file_configured":a.read_only_file.is_some(),
+        "read_only_revoked":a.read_only_revoked})
 }
 async fn tokens(State(s): State<Service>) -> Result<Json<Value>, ApiError> {
     let auth = s.admin.auth.lock().map_err(internal)?;
@@ -933,6 +1010,16 @@ async fn reload(State(s): State<Service>) -> Result<Json<Value>, ApiError> {
         {
             return Err(invalid("admin and read-only tokens must differ"));
         }
+        let mut updated = snapshot.clone();
+        updated
+            .refresh_revocations(state.directory.as_deref())
+            .map_err(internal)?;
+        updated.admin = admin;
+        updated.read_only = read_only;
+        if updated.read_only_file.is_some() {
+            updated.read_only_revoked = false;
+        }
+        updated.reject_revoked();
         let mut a = state.auth.lock().map_err(internal)?;
         if a.generation != snapshot.generation {
             return Err(ApiError::new(
@@ -941,19 +1028,50 @@ async fn reload(State(s): State<Service>) -> Result<Json<Value>, ApiError> {
                 "credentials changed during reload; inspect status before retrying",
             ));
         }
-        a.admin = admin;
-        a.read_only = read_only;
-        a.generation += 1;
+        updated.generation += 1;
+        *a = updated;
         Ok(Json(token_status(&a)))
     })
     .await
     .map_err(internal)?
 }
 async fn revoke(State(s): State<Service>) -> Result<Json<Value>, ApiError> {
-    let mut a = s.admin.auth.lock().map_err(internal)?;
-    a.read_only = None;
-    a.generation += 1;
-    Ok(Json(token_status(&a)))
+    tokio::task::spawn_blocking(move || {
+        let mut a = s.admin.auth.lock().map_err(internal)?;
+        let mut updated = a.clone();
+        updated
+            .refresh_revocations(s.admin.directory.as_deref())
+            .map_err(internal)?;
+        if let Some(token) = &updated.read_only {
+            let fingerprint = token_fingerprint(token);
+            if !updated.revoked_fingerprints.contains(&fingerprint) {
+                updated.revoked_fingerprints.push(fingerprint);
+            }
+            updated.read_only_revoked = true;
+        }
+        if let Some(directory) = &s.admin.directory
+            && !updated.revoked_fingerprints.is_empty()
+        {
+            let bytes = serde_json::to_vec(&updated.revoked_fingerprints).map_err(internal)?;
+            let mut file = tempfile::NamedTempFile::new_in(directory).map_err(internal)?;
+            file.write_all(&bytes).map_err(internal)?;
+            file.as_file().sync_all().map_err(internal)?;
+            file.persist(directory.join(TOKEN_REVOCATIONS)).map_err(internal)?;
+            sync_directory(directory)?;
+        }
+        updated.read_only = None;
+        updated.generation += 1;
+        *a = updated;
+        let mut status = token_status(&a);
+        if s.admin.directory.is_none() {
+            status["note"] = json!(
+                "Revocation is runtime-only without an admin directory; a restart may reload the token."
+            );
+        }
+        Ok(Json(status))
+    })
+    .await
+    .map_err(internal)?
 }
 async fn audit(State(s): State<Service>) -> Result<Json<Value>, ApiError> {
     Ok(Json(

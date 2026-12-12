@@ -31,6 +31,21 @@ const VERSION: &str = "vle1";
 const KEY_BUNDLE_SCHEMA_VERSION: u32 = 1;
 /// Bound on the header value before any decoding.
 const MAX_TOKEN_BYTES: usize = 64 * 1024;
+const STALE_CODE: &str = "envelope_stale";
+
+/// Only this reserved, pre-execution authentication refusal permits a
+/// gateway to refresh and resend. The caller must also require HTTP 401.
+pub(super) fn is_stale_rejection(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        error: ErrorCode,
+    }
+    #[derive(Deserialize)]
+    struct ErrorCode {
+        code: String,
+    }
+    serde_json::from_slice::<ErrorBody>(body).is_ok_and(|body| body.error.code == STALE_CODE)
+}
 
 /// What the gateway asserts. `iat`, `exp` are Unix milliseconds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,7 +88,7 @@ impl Refusal {
                 "credential expired; request a new one",
             ),
             Self::Stale => (
-                "envelope_stale",
+                STALE_CODE,
                 "principal envelope was issued from an older control-state generation",
             ),
             _ => ("envelope_invalid", "valid principal envelope required"),
