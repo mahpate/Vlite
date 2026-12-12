@@ -61,14 +61,22 @@ Super admins work in **Administration**. Its **Users & access** tab holds:
   (viewers read graphs only); **Graphs** and **Graph access** narrow graph use.
   Temporary passwords must be changed at next sign-in.
 - **Tenants:** list tenants with their state, collection and vector counts, and
-  create one with an optional vector limit. **Show usage and API keys** lists
+  expand **Create a shared tenant** to create a namespace with an optional vector
+  limit (not a dedicated writer or reader). **Manage an existing tenant** holds
+  the lifecycle controls. **Show usage and API keys** lists
   its collections, usage and key counts. **Save name and limit** renames it or
   changes the limit; a lower limit keeps existing vectors but refuses new ones.
   **Suspend** blocks the tenant's API keys over REST and gRPC, refuses new keys,
   blocks its users' sign-in and ends their sessions; data stays. **Resume**
   restores sign-in and unexpired, unrevoked keys. **Delete** needs the tenant's
   collections and graphs dropped first; it blocks bound keys and removes the
-  tenant's user accounts.
+  tenant's user accounts. The same page holds **Dedicated ACA provisioning
+  (intent only)**: load operations, check or cancel one, and expand the forms for
+  dedicated creation, reader configuration, retirement or first-key delivery.
+  This is not a second dashboard. Dedicated requests still only record intent,
+  require `--tenant-deployments-file` and direct-server super-admin access, and
+  do not deploy or route ACA apps. Existing `#admin-tenant-deployments` links
+  open this part of **Tenants**.
 - **API keys:** create, list, rotate with a grace period and revoke keys scoped
   to collections, graphs and operations. Optional limits: tenant ID, requests/s
   (`1..1000000`), total/per-collection vectors (`0..9007199254740991`).

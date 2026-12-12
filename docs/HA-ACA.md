@@ -964,7 +964,12 @@ control-state object. Routes, bodies and errors are listed in the
 
 **Dashboard.** A super administrator signed in to the server directly can
 list the operations and their phases under **Administration → Users &
-access → Tenant deployments**, 20 at a time. The same panel can also
+access → Tenants → Dedicated ACA provisioning (intent only)**, 20 at a time.
+Shared namespace creation and tenant lifecycle management now live on this
+same **Tenants** page; there is no separate Tenant deployments navigation entry.
+Existing `#admin-tenant-deployments` links still open the dedicated controls.
+Expand the individual forms for dedicated creation, reader configuration,
+retirement or first-key delivery. The same panel can also
 submit `create`, `readers` and `retire` intents, check an operation's status
 and `cancel` it. Like the routes above, it only records the request. Cloud
 execution stays switched off (OD-002), so nothing is deployed, routed,

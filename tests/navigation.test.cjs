@@ -21,7 +21,6 @@ const layout = {
   "change-feed": ["observability", "change-feed"],
   operations: ["administration", "operations"],
   users: ["administration", "users"], credentials: ["administration", "users"], tenants: ["administration", "users"],
-  "admin-tenant-deployments": ["administration", "users"],
   "admin-token-management": ["administration", "users"], "admin-persistent-audit": ["administration", "users"],
   "admin-backups": ["administration", "admin-backups"], "admin-backup-schedule": ["administration", "admin-backups"], "admin-cloud-backup": ["administration", "admin-backups"], "admin-compaction": ["administration", "admin-backups"],
   "admin-pitr": ["administration", "admin-backups"], replication: ["administration", "admin-backups"],
@@ -41,7 +40,8 @@ test("every section hash selects its workspace and view", () => {
 test("links from earlier dashboard versions open the view that holds them now", () => {
   for (const [alias, id] of [
     ["collection-search", "search"], ["collection-retrieval", "retrieval"], ["collection-explore", "explore"],
-    ["admin-health", "operations"], ["admin-credential-form", "credentials"], ["admin-webhooks", "webhooks"]
+    ["admin-health", "operations"], ["admin-credential-form", "credentials"], ["admin-webhooks", "webhooks"],
+    ["admin-tenant-deployments", "tenants"]
   ]) assert.deepEqual(resolveRoute(`#${alias}`), resolveRoute(id));
   for (const [anchor, section] of [["admin-health", "operations"], ["admin-credential-form", "credentials"], ["admin-webhooks", "webhooks"]]) {
     const offset = html.indexOf(`id="${anchor}"`);
@@ -144,7 +144,7 @@ test("revealing a view or control shows its section under grouped tabs", () => {
   assert.deepEqual(labels("workspace-tabs"), ["Health", "Users & access", "Backup & recovery", "Server settings"]);
   assert.deepEqual(selected("workspace-tabs"), ["Users & access"]);
   assert.equal(elements.get("workspace-tabs").getAttribute("aria-label"), "Administration views");
-  assert.deepEqual(labels("workspace-subtabs"), ["Users", "API keys", "Tenants", "Tenant deployments", "Admin tokens", "Audit log"]);
+  assert.deepEqual(labels("workspace-subtabs"), ["Users", "API keys", "Tenants", "Admin tokens", "Audit log"]);
   assert.deepEqual(selected("workspace-subtabs"), ["API keys"]);
   assert.equal(elements.get("workspace-subtabs").getAttribute("aria-label"), "Users & access tools");
   assert.equal(elements.get("credentials").getAttribute("aria-labelledby"), "workspace-subtabs-credentials");
@@ -188,6 +188,31 @@ test("revealing a view or control shows its section under grouped tabs", () => {
   assert.equal(elements.get("workspace-tabs").hidden, true);
   assert.equal(elements.get("requests").getAttribute("role"), null);
   assert.equal(reveal("not-a-control"), null);
+});
+
+test("tenant workflows share one page and legacy deployment links reveal its advanced controls", () => {
+  const { root, elements, sections } = dashboardDom();
+  const reveal = root.VLiteNavigation.reveal;
+  const visible = () => sections.filter(section => !section.hidden).map(section => section.id);
+  assert.deepEqual(resolveRoute("#admin-tenant-deployments"), resolveRoute("#tenants"));
+  reveal("tenants");
+  const tools = elements.get("workspace-subtabs").children;
+  assert.equal(tools.filter(link => /tenant/i.test(link.textContent)).length, 1);
+  assert.equal(elements.get("admin-tenant-deployments").open, false);
+  for (const id of ["tenant-create", "tenant-usage", "tenant-deployment-create",
+    "tenant-deployment-readers", "tenant-deployment-retire", "tenant-deployment-issue"]) {
+    reveal(id);
+    assert.deepEqual(visible(), ["tenants"], id);
+    for (let parent = elements.get(id).parentElement; parent; parent = parent.parentElement) {
+      if (parent.tagName === "DETAILS") assert.equal(parent.open, true, id);
+    }
+    assert.equal(elements.get("tenants").getAttribute("aria-labelledby"), "workspace-subtabs-tenants");
+  }
+  reveal("users");
+  elements.get("admin-tenant-deployments").open = false;
+  reveal("admin-tenant-deployments");
+  assert.deepEqual(visible(), ["tenants"]);
+  assert.equal(elements.get("admin-tenant-deployments").open, true);
 });
 
 test("admin integration shares transport and exposes all module controls", () => {

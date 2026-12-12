@@ -29,14 +29,15 @@
   const viewTools = {
     editor: [["editor", "One record"], ["write-json", "Bulk JSON"]],
     "data-tools": [["data-tools", "Quick import & export"], ["resumable-import", "Large file import"]],
-    users: [["users", "Users"], ["credentials", "API keys"], ["tenants", "Tenants"], ["admin-tenant-deployments", "Tenant deployments"], ["admin-token-management", "Admin tokens"], ["admin-persistent-audit", "Audit log"]],
+    users: [["users", "Users"], ["credentials", "API keys"], ["tenants", "Tenants"], ["admin-token-management", "Admin tokens"], ["admin-persistent-audit", "Audit log"]],
     "admin-backups": [["admin-backups", "Backups"], ["admin-backup-schedule", "Schedule"], ["admin-cloud-backup", "Cloud backup"], ["admin-compaction", "File compaction"], ["admin-pitr", "Point-in-time restore"], ["replication", "Replication"], ["admin-auto-failover", "Automatic failover"]],
     "admin-auto-maintenance": [["admin-auto-maintenance", "Automation"], ["webhooks", "Webhooks"], ["transport-security", "TLS certificates"]]
   };
   // Links from earlier dashboard versions keep working.
   const aliases = {
     "collection-search": "search", "collection-retrieval": "retrieval", "collection-explore": "explore",
-    "admin-health": "operations", "admin-credential-form": "credentials", "admin-webhooks": "webhooks"
+    "admin-health": "operations", "admin-credential-form": "credentials", "admin-webhooks": "webhooks",
+    "admin-tenant-deployments": "tenants"
   };
   // Each route is [workspace, section, tab]; every section has exactly one route.
   const routes = { database: ["overview", "database", "database"], graph: ["graph", "graph", "graph"], "key-value": ["key-value", "key-value", "key-value"], memory: ["memory", "memory", "memory"], requests: ["developer", "requests", "requests"] };

@@ -924,7 +924,25 @@ class TenantDeploymentApi(AdminApi):
 def exercise_tenant_deployments(browser):
     fake = TenantDeploymentApi()
     context, page, errors = mocked_page(browser, fake)
-    control(page, "#admin-tenant-deployments")
+    control(page, "#tenants")
+    expect(page.locator("#workspace-subtabs [role=tab]")).to_have_text(
+        ["Users", "API keys", "Tenants", "Admin tokens", "Audit log"])
+    for selector in ("#tenant-shared-create", "#tenant-manage", "#admin-tenant-deployments",
+                     "#tenant-deployment-create-form", "#tenant-deployment-credentials",
+                     "#tenant-deployment-readers-form", "#tenant-deployment-retire-form"):
+        expect(page.locator(selector)).to_have_js_property("open", False)
+    for target, button in (("tenant-shared-create", "tenant-create"), ("tenant-manage", "tenant-usage"),
+                           ("admin-tenant-deployments", "tenant-deployment-refresh")):
+        page.locator(f"#tenants a[href='#{target}']").click()
+        expect(page.locator("main > section:not([hidden])")).to_have_attribute("id", "tenants")
+        expect(page.locator(f"#{button}")).to_be_visible()
+    expect(page.locator("#workspace-subtabs-tenants")).to_have_attribute("aria-selected", "true")
+    summary = page.locator("#tenant-deployment-create-form > summary")
+    summary.focus()
+    summary.press("Enter")
+    expect(page.locator("#tenant-deployment-create")).to_be_visible()
+    summary.press("Enter")
+    expect(page.locator("#tenant-deployment-create")).to_be_hidden()
     status = page.locator("#tenant-deployment-status")
     expect(status).to_have_text("Tenant deployment operations not loaded.")
     assert not calls(fake, DEPLOY_OPS, "GET"), "Tenant deployments must not be read on connection"

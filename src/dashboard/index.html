@@ -723,15 +723,20 @@
   </section>
   <section id="tenants" class="wide">
     <h2>Tenants</h2>
-    <p>Create a namespace, then give people access: add editor or viewer accounts for it in <a href="#users">Users</a>, or issue a scoped API key bound to its tenant ID in <a href="#credentials">API keys</a>. To create its first collection, use collections <code>*</code> and grant the <code>collections</code> operation. This is namespace isolation, not a separate database process.</p>
+    <p>Manage tenant records and provisioning requests in one place. <a href="#tenant-shared-create">Create a shared tenant</a> for namespace isolation on this server, <a href="#tenant-manage">manage an existing tenant</a>, or inspect <a href="#admin-tenant-deployments">dedicated ACA provisioning</a>. Dedicated requests are recorded only; they do not deploy writer or reader apps yet.</p>
     <p id="tenant-note" data-admin-availability="tenants">Sign in as a super admin. Tenants require admin authentication and a private VLITE_ADMIN_DIR.</p>
     <button id="tenant-list" type="button" data-admin data-feature="tenants">List active tenants</button>
-    <h3>Create a tenant</h3>
+    <pre id="tenant-result" aria-live="polite"></pre>
+    <details id="tenant-shared-create">
+    <summary>Create a shared tenant</summary>
+    <p>Create a namespace, then give people access: add editor or viewer accounts for it in <a href="#users">Users</a>, or issue a scoped API key bound to its tenant ID in <a href="#credentials">API keys</a>. To create its first collection, use collections <code>*</code> and grant the <code>collections</code> operation. This is namespace isolation, not a separate database process.</p>
     <label>Tenant name (required, 1..64 UTF-8 bytes; no control characters)<input id="tenant-name" maxlength="64" required></label>
     <label>Tenant aggregate vector limit (0..9007199254740991; blank = unlimited)<input id="tenant-max-vectors" inputmode="numeric" placeholder="Unlimited"></label>
     <p>Zero prevents vector growth. This limit covers all collections in the tenant. Larger u64 limits require a direct API client.</p>
     <button id="tenant-create" type="button" data-admin data-feature="tenants">Create tenant</button>
-    <h3>Manage an existing tenant</h3>
+    </details>
+    <details id="tenant-manage">
+    <summary>Manage an existing tenant</summary>
     <label>Tenant ID to manage (32 hexadecimal characters; copy from the list)<input id="tenant-id" maxlength="32" pattern="[0-9a-fA-F]{32}" spellcheck="false"></label>
     <button id="tenant-usage" type="button" class="secondary" data-admin data-feature="tenants tenant_lifecycle">Show usage and API keys</button>
     <label>New name (blank keeps the current name)<input id="tenant-new-name" maxlength="64"></label>
@@ -743,10 +748,9 @@
     <button id="tenant-resume" type="button" class="secondary" data-admin data-feature="tenants tenant_lifecycle">Resume tenant</button>
     <p>Delete only an empty tenant: drop its collections and graphs first. Deleting disables its bound API keys and removes its user accounts; it does not delete database records for you.</p>
     <button id="tenant-delete" type="button" class="danger" data-admin data-feature="tenants">Delete empty tenant</button>
-    <pre id="tenant-result" aria-live="polite"></pre>
-  </section>
-  <section id="admin-tenant-deployments" class="wide">
-    <h2>Tenant deployments</h2>
+    </details>
+    <details id="admin-tenant-deployments">
+    <summary>Dedicated ACA provisioning (intent only)</summary>
     <p>Record a request to create a tenant, change its reader replicas or retire it, and see where each request stands. Recording is all that happens today: nothing is deployed, routed, started or stopped in Azure, because cloud execution is not available yet (OD-002). Every request asks you to confirm first.</p>
     <p>Off unless the server starts with <code>--tenant-deployments-file</code>. Needs a super admin signed in to the server directly; the HA gateway refuses admin routes.</p>
     <p id="tenant-deployment-status" class="tenant-deployment-status" role="status" aria-live="polite" data-tone="idle">Tenant deployment operations not loaded.</p>
@@ -769,6 +773,8 @@
       <p id="tenant-deployment-operation-help" class="field-help">Sign in to use this.</p>
       <p id="tenant-deployment-operation-message" class="td-message" role="status" aria-live="polite"></p>
     </fieldset>
+    <details id="tenant-deployment-credentials">
+    <summary>Deliver the tenant's first API key</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Deliver the tenant's first API key (create requests only)</legend>
       <p class="field-help">Acts on the create operation in <strong>Operation ID</strong> above; select <strong>Check status</strong> first. Issue asks the server for the tenant's first API key, bound to that tenant and every collection in it, with the grant chosen here. Its token is shown once, on this page only, and is never saved. Then acknowledge the exact key you stored. Issue and Replace need HTTPS. This does not route or deploy the tenant or enable production provisioning: the server refuses Issue (<code>seed_unrecorded</code>) until the tenant's first database is recorded, which needs cloud execution (OD-002).</p>
@@ -809,8 +815,11 @@
       <p id="tenant-deployment-delivery-help" class="field-help">Sign in to use this.</p>
       <p id="tenant-deployment-delivery-message" class="td-message" role="status" aria-live="polite"></p>
     </fieldset>
+    </details>
+    <details id="tenant-deployment-create-form">
+    <summary>Request a dedicated tenant</summary>
     <fieldset class="tenant-deployment-schedule td-form">
-      <legend>Create a tenant</legend>
+      <legend>Dedicated tenant configuration</legend>
       <p class="field-help">Adds the tenant on this server now, under a new random ID and with no route, and records a request to deploy it. Each Create request adds another tenant record right away; it counts toward the server's tenant limit and stays even if the request is later cancelled. You need two files from whoever plans the deployment: the writer profile and the initialization settings. Their format is not final yet (OD-006); the server stores them exactly as given and does not check them now.</p>
       <div class="tenant-deployment-grid">
         <label>Tenant name (required, up to 64 characters; accented letters and emoji count as more than one; names need not be unique)<input id="tenant-deployment-name" data-admin maxlength="64" autocomplete="off"></label>
@@ -828,6 +837,9 @@
       <button id="tenant-deployment-create" data-admin type="button">Record create request</button>
       <p id="tenant-deployment-create-message" class="td-message" role="status" aria-live="polite"></p>
     </fieldset>
+    </details>
+    <details id="tenant-deployment-readers-form">
+    <summary>Configure reader replicas</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Change reader replicas</legend>
       <p class="field-help">Reader replicas are read-only copies of a tenant that can take search traffic off its writer. They are not available yet (ITEM-008): the request is recorded but will not start any replica.</p>
@@ -849,6 +861,9 @@
       <button id="tenant-deployment-readers" data-admin type="button">Record reader request</button>
       <p id="tenant-deployment-readers-message" class="td-message" role="status" aria-live="polite"></p>
     </fieldset>
+    </details>
+    <details id="tenant-deployment-retire-form">
+    <summary>Retire a dedicated tenant</summary>
     <fieldset class="tenant-deployment-schedule td-form">
       <legend>Retire a tenant</legend>
       <p class="field-help">When it runs, retiring removes the tenant's route and stops its apps. No data is deleted. It needs the receipt of the tenant's latest finished operation: select <strong>Use this operation</strong> on it, or check its status and copy "Receipt". No operation can finish until cloud execution exists, so there is no receipt to use yet.</p>
@@ -860,6 +875,8 @@
       <button id="tenant-deployment-retire" data-admin type="button" class="danger">Record retirement request</button>
       <p id="tenant-deployment-retire-message" class="td-message" role="status" aria-live="polite"></p>
     </fieldset>
+    </details>
+    </details>
   </section>
   <section id="admin-token-management" class="wide">
     <h2>Admin tokens and recent activity</h2>
