@@ -753,11 +753,9 @@ fn ready_generation(process: &Proc) -> Option<u64> {
 /// Waits until each named process answers `/ready` with `generation`, or
 /// fails naming the first one that did not and its last answer. Each
 /// process polls the control state on its own, so right after a publish
-/// some may still decide from the previous generation: a gateway routes and
-/// authorizes from its own snapshot and stamps that generation on its
-/// envelopes, which a backend that already polled the new one refuses as
-/// 401 `envelope_stale` (the documented propagation window). So a call is
-/// made only once every process that serves it has observed the publish.
+/// some may still decide from the previous generation. A gateway refreshes
+/// and remints once on a backend's pre-execution `envelope_stale` refusal;
+/// tests needing all replicas to have converged still use this barrier.
 #[track_caller]
 fn observe(generation: u64, within: Duration, processes: &[(&str, &Proc)]) {
     let deadline = Instant::now() + within;
@@ -775,6 +773,156 @@ fn observe(generation: u64, within: Duration, processes: &[(&str, &Proc)]) {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn tenants_created_after_gateway_start_do_not_interrupt_unchanged_tenants() {
+    let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT")
+        .expect("set VLITE_AZURITE_BLOB_ENDPOINT to a local Azurite Blob endpoint");
+    let endpoint = endpoint.trim_end_matches('/');
+    let key_text =
+        std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| WELL_KNOWN_KEY.into());
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(key_text.trim())
+        .unwrap();
+    let unique = format!("{:x}-skew", now_ms());
+    let data = format!("vlite-gw-data-{unique}");
+    let coordination = format!("vlite-gw-coord-{unique}");
+    for name in [&data, &coordination] {
+        assert_eq!(container(endpoint, &key, "PUT", name), 201);
+    }
+    let directory = tempfile::tempdir_in(".").unwrap();
+    let root = directory.path();
+    let paths = Paths {
+        target: root.join("target.json"),
+        key: root.join("emulator.key"),
+        admin: root.join("admin"),
+    };
+    std::fs::write(&paths.key, &key_text).unwrap();
+    std::fs::write(
+        &paths.target,
+        json!({"account":ACCOUNT,"container":data,"coordination_container":coordination,
+            "prefix":"gw/","endpoint":endpoint,"auth":"emulator_shared_key"})
+        .to_string(),
+    )
+    .unwrap();
+    let signing_key = root.join("gateway.key");
+    let bundle = root.join("gateway.public.json");
+    let (ok, value, stderr) = cli(&[
+        "gateway-keygen".as_ref(),
+        "--kid".as_ref(),
+        "k1".as_ref(),
+        "--generation".as_ref(),
+        "1".as_ref(),
+        "--signing-key-out".as_ref(),
+        signing_key.as_os_str(),
+        "--public-bundle-out".as_ref(),
+        bundle.as_os_str(),
+    ]);
+    assert!(ok, "{value} {stderr}");
+    let issuer_db = root.join("issuer.vlite");
+    let backend_db = root.join("backend.vlite");
+    let issuer = standalone(&issuer_db, &paths.admin);
+    let old_tenant =
+        admin(&issuer, "POST", "/v1/admin/tenants", json!({"name":"old"}))["tenant"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let (old_token, _, lineage) = issue(&issuer, &old_tenant, None);
+    drop(issuer);
+    // The issuer can keep administering this lineage without opening the
+    // backend's database; only the backend below receives data requests.
+    std::fs::copy(&issuer_db, &backend_db).unwrap();
+    control_state(&paths, "publish", &[]);
+    let control = json!({"target_file":paths.target,"object":"gateway/control-state.json",
+        "shared_key_file":paths.key});
+    let trust = root.join("trust.json");
+    std::fs::write(
+        &trust,
+        json!({"audience":"shared-pool","public_key_bundle_file":bundle,
+            "control_state":control,"s_ctl_ms":120000,"poll_interval_ms":20,
+            "skew_ms":1000,"max_lifetime_ms":5000,"readiness_propagation_ms":0})
+        .to_string(),
+    )
+    .unwrap();
+    let backend = backend(&backend_db, &trust);
+    let route = |tenant: &str| {
+        json!({"tenant":tenant,"kind":"shared-pool",
+            "writer":format!("http://{}",backend.address),
+            "audience":"shared-pool","lineage":lineage})
+    };
+    let routes = root.join("routes.json");
+    write_directory(&routes, &[route(&old_tenant)]);
+    let routed = control_state(
+        &paths,
+        "update",
+        &["--directory-file".as_ref(), routes.as_os_str()],
+    );
+    assert_eq!(routed["generation"], 2);
+    let config = root.join("gateway.json");
+    // Deliberately keep both gateway pollers behind the backend. Requests
+    // must close the skew themselves, not wait for periodic convergence.
+    std::fs::write(
+        &config,
+        json!({"bind":"127.0.0.1:0","allow_remote":false,"control_state":control,
+            "s_ctl_ms":120000,"poll_interval_ms":60000,"max_replicas":2,
+            "envelope_lifetime_ms":5000,"public_key_bundle_file":bundle,
+            "signing_key_file":signing_key,"active_kid":"k1",
+            "readiness_propagation_ms":0,"drain_timeout_ms":5000,
+            "max_request_bytes":1048576,"max_in_flight":64,
+            "upstream_timeout_ms":10000,"max_buckets":1024})
+        .to_string(),
+    )
+    .unwrap();
+    let gateways = [gateway(&config), gateway(&config)];
+    let issuer = standalone(&issuer_db, &paths.admin);
+    let new_tenant =
+        admin(&issuer, "POST", "/v1/admin/tenants", json!({"name":"new"}))["tenant"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let (new_token, _, new_lineage) = issue(&issuer, &new_tenant, None);
+    assert_eq!(new_lineage, lineage);
+    drop(issuer);
+    write_directory(&routes, &[route(&old_tenant), route(&new_tenant)]);
+    let published = control_state(
+        &paths,
+        "update",
+        &[
+            "--reimport-if-generation".as_ref(),
+            "2".as_ref(),
+            "--directory-file".as_ref(),
+            routes.as_os_str(),
+        ],
+    );
+    assert_eq!(published["generation"], 3);
+    eventually("backend generation fence", OBSERVE, || {
+        backend.call("GET", "/ready", "", &[]).body["minimum_generation"] == 3
+    });
+    for gateway in &gateways {
+        assert_eq!(ready_generation(gateway), Some(2), "skew must be exercised");
+        let reply = gateway.call(
+            "GET",
+            "/v1/collections",
+            "",
+            &[("Authorization", &bearer(&old_token))],
+        );
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert_eq!(ready_generation(gateway), Some(3));
+        let reply = gateway.call(
+            "GET",
+            "/v1/collections",
+            "",
+            &[("Authorization", &bearer(&new_token))],
+        );
+        assert_eq!(reply.status, 200, "{reply:?}");
+    }
+    drop(gateways);
+    drop(backend);
+    for name in [&data, &coordination] {
+        assert_eq!(container(endpoint, &key, "DELETE", name), 202);
     }
 }
 

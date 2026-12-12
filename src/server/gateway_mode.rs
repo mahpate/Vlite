@@ -25,7 +25,9 @@
 //! stops reading a response loses it, so neither holds an in-flight slot
 //! indefinitely. Reader failures before a response head, 503s, and lineage
 //! or binding-generation mismatches fall back to the writer once. Writes are
-//! never retried: a connection failure after a write may have been sent is
+//! retried only after the backend's typed, pre-execution `envelope_stale`
+//! refusal: refresh control state, reauthorize and remint, exactly once.
+//! A connection failure after a write may have been sent is
 //! `502 write_outcome_unknown` (`gateway::ambiguous_write`).
 //!
 //! Past `drain_timeout_ms` at shutdown every request still running is
@@ -568,6 +570,14 @@ impl Gateway {
     }
 
     async fn forward(self: Arc<Self>, request: Request) -> Result<Response, ApiError> {
+        self.forward_attempt(request, false).await
+    }
+
+    async fn forward_attempt(
+        self: Arc<Self>,
+        request: Request,
+        refreshed: bool,
+    ) -> Result<Response, ApiError> {
         let (parts, body) = request.into_parts();
         let path = parts.uri.path();
         if path == "/health" || path == "/ready" {
@@ -677,7 +687,9 @@ impl Gateway {
             legacy,
             false,
         )?;
-        if let Some(limit) = grant.requests_per_second {
+        if let Some(limit) = grant.requests_per_second
+            && !refreshed
+        {
             let share = gateway::replica_share(limit, self.max_replicas).map_err(|_| {
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -734,6 +746,75 @@ impl Gateway {
             .await?;
             let (delivery, failure) = match sent {
                 Ok(Ok(upstream)) => {
+                    if upstream.status() == StatusCode::UNAUTHORIZED {
+                        // Refusal::error emits a small, fixed-length JSON error.
+                        // An untyped, incomplete or unbounded response proves
+                        // nothing about whether the backend executed a write.
+                        if upstream.content_length().is_some_and(|len| len <= 4096)
+                            && upstream
+                                .headers()
+                                .get(header::CONTENT_TYPE)
+                                .is_some_and(|value| value.as_bytes() == b"application/json")
+                        {
+                            let headers = response_headers(upstream.headers());
+                            let bytes = dispatch(
+                                upstream.bytes(),
+                                self.upstream_timeout,
+                                &mut cancel,
+                                target.operation,
+                            )
+                            .await?
+                            .map_err(|_| upstream_failure(false, true, target.operation))?
+                            .map_err(|error| {
+                                upstream_failure(false, error.is_timeout(), target.operation)
+                            })?;
+                            let stale = principal_envelope::is_stale_rejection(&bytes);
+                            if stale && !refreshed {
+                                let feed = self.feed.clone();
+                                let poll = tokio::task::spawn_blocking(move || feed.poll_once());
+                                tokio::select! {
+                                    biased;
+                                    () = cancelled(&mut cancel) => {
+                                        return Err(drain_cancelled("control_refresh", target.operation, false));
+                                    }
+                                    result = tokio::time::timeout(self.upstream_timeout, poll) => {
+                                        result.map_err(|_| ApiError::new(
+                                            StatusCode::SERVICE_UNAVAILABLE,
+                                            "control_state_refresh_timeout",
+                                            "control state refresh timed out",
+                                        ))?.map_err(super::internal)??;
+                                    }
+                                }
+                                log_stderr(
+                                    "info",
+                                    "gateway",
+                                    json!({"event":"gateway_envelope_refresh"}).to_string(),
+                                );
+                                drop(permit);
+                                // Re-run authentication, admission, scope and
+                                // routing against the refreshed view, not the
+                                // old grant. Charge the client request once.
+                                return Box::pin(self.forward_attempt(
+                                    Request::from_parts(parts, Body::from(body)),
+                                    true,
+                                ))
+                                .await;
+                            }
+                            if !stale {
+                                self.check_epoch(tenant, &target, &headers)
+                                    .map_err(|refusal| refusal.error(target.operation))?;
+                            }
+                            let mut response = Response::new(Body::from(bytes));
+                            *response.status_mut() = StatusCode::UNAUTHORIZED;
+                            *response.headers_mut() = headers;
+                            if let Some(cookie) = refresh {
+                                response.headers_mut().append(header::SET_COOKIE, cookie);
+                            }
+                            return Ok(response);
+                        }
+                        // A generic 401 is not a reader-fallback signal either.
+                        break upstream;
+                    }
                     if target.fallback.is_none()
                         || (eligible_reader(&upstream, &target)
                             && self
@@ -1712,6 +1793,121 @@ mod tests {
 
     async fn routed_request(gateway: Arc<Gateway>, token: &str, write: bool) -> Response {
         request_with_body(gateway, token, write, Body::from(r#"{"limit":3}"#)).await
+    }
+
+    async fn stale_backend(always_stale: bool, generic_401: bool) -> Upstream {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let signer = Signer::from_seed("gw-1", &[7; 32]).unwrap();
+        let verifier = Arc::new(
+            principal_envelope::Verifier::new(
+                vec![("gw-1".into(), signer.public_key())],
+                principal_envelope::Policy {
+                    minimum_generation: 2,
+                    ..principal_envelope::tests::policy(Some(TENANT))
+                },
+            )
+            .unwrap(),
+        );
+        let router = Router::new().fallback(move |request: Request| {
+            let captured = captured.clone();
+            let verifier = verifier.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1024).await.unwrap();
+                let token = parts.headers[principal_envelope::HEADER].to_str().unwrap();
+                let verified = verifier.verify(token, admin::now_ms() as u64);
+                captured.lock().unwrap().push((parts.headers, body));
+                if generic_401 {
+                    return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "denied")
+                        .into_response();
+                }
+                if always_stale {
+                    return principal_envelope::Refusal::Stale.error().into_response();
+                }
+                match verified {
+                    Err(refusal) => refusal.error().into_response(),
+                    Ok(_) => (StatusCode::CREATED, "executed once").into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Upstream {
+            endpoint,
+            requests,
+            task,
+        }
+    }
+
+    fn skewed_gateway(backend: &Upstream) -> (Arc<Gateway>, String, control_state::Objects) {
+        let mut record = control_state::Route::shared_for_test(TENANT);
+        record.writer = backend.endpoint.clone();
+        record.audience = "backend-a".into();
+        let (mut gateway, token, objects) = gateway_with_route(record);
+        Arc::get_mut(&mut gateway).unwrap().upstream_timeout = Duration::from_secs(10);
+        objects
+            .update(admin::now_ms() as u64, |snapshot| Ok(snapshot.clone()))
+            .unwrap();
+        (gateway, token, objects)
+    }
+
+    #[tokio::test]
+    async fn stale_envelope_refreshes_and_remints_once_with_the_same_write_body() {
+        let backend = stale_backend(false, false).await;
+        let (gateway, token, _) = skewed_gateway(&backend);
+        let response = routed_request(gateway.clone(), &token, true).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(gateway.feed.current().unwrap().generation(), 2);
+        let requests = backend.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, requests[1].1);
+        assert_eq!(requests[1].1, r#"{"limit":3}"#);
+        assert_ne!(
+            requests[0].0[principal_envelope::HEADER],
+            requests[1].0[principal_envelope::HEADER]
+        );
+    }
+
+    #[tokio::test]
+    async fn second_stale_envelope_is_surfaced_without_a_retry_loop() {
+        let backend = stale_backend(true, false).await;
+        let (gateway, token, _) = skewed_gateway(&backend);
+        let response = routed_request(gateway, &token, true).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(response).await, "envelope_stale");
+        assert_eq!(backend.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn generic_401_is_not_retried_or_refreshed() {
+        let backend = stale_backend(false, true).await;
+        let (gateway, token, _) = skewed_gateway(&backend);
+        let response = routed_request(gateway.clone(), &token, true).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error_code(response).await, "unauthorized");
+        assert_eq!(backend.requests.lock().unwrap().len(), 1);
+        assert_eq!(gateway.feed.current().unwrap().generation(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_envelope_refresh_refuses_a_revoked_principal_before_resend() {
+        let backend = stale_backend(false, false).await;
+        let (gateway, token, objects) = skewed_gateway(&backend);
+        objects
+            .apply(
+                admin::now_ms() as u64,
+                &control_state::Edit::Revoke("aaaaaaaaaaaa".into()),
+                None,
+                None,
+            )
+            .unwrap();
+        let response = routed_request(gateway.clone(), &token, true).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(error_code(response).await, "envelope_stale");
+        assert_eq!(backend.requests.lock().unwrap().len(), 1);
+        assert_eq!(gateway.feed.current().unwrap().generation(), 3);
     }
 
     async fn request_with_body(
