@@ -1729,6 +1729,70 @@ and [restore security procedure](DOCKER-OPERATIONS.md#run-check-and-restore).
 the isolated output after inspection. Never overwrite the old database to
 test recovery or reuse old credentials on the new lineage.
 
+## Offline compaction with an authority handoff (TEST only, unqualified)
+
+**When:** reclaiming space in a legacy-profile HA writer's database while
+keeping its lineage, credentials, accounts and memory bindings. Downtime is
+expected; ordinary failover (which restores an archived base) is never used
+for this. Not qualified on ACA; run it only on synthetic data in the TEST
+subscription. No production window or schedule is configured.
+**Prerequisites:** a legacy writer on an NFS Azure Files share
+(`WriterStorageType = 'NfsAzureFile'` in the HA config; SMB is refused because
+the install step needs `rename_no_replace`), a `MaintenanceJobName`, an
+optional `MaintenanceWindow = 'HH:MM-HH:MM'` (UTC, enforced again by `run`),
+and the image that carries `vlite-server maintenance`.
+
+Every phase runs as a one-shot ACA Job execution using the writer identity,
+because the authority store is managed-identity only. The Job mounts only
+the archive target as a secret (`/run/vlite/archive-target.json`) and, for
+`run`, `abort` and `finalize`, the writer's NFS share at `/data`. Run the
+phases with the driver; it is a dry run that prints the plan unless
+`-Execute` is given, and it refuses the production resource group, storage
+account and app names:
+
+```powershell
+$d = 'deploy\azure-container-apps\ha\maintenance-driver.ps1'
+$op = '<32 lowercase hex operation id>'
+pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step status -OperationId $op -Execute
+pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step freeze -OperationId $op `
+  -ExpectedEpoch <E> -ExpectedRevision <revision> -Execute
+pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step stop-writer -Execute
+pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step run -OperationId $op -Execute
+pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step start-writer -Execute
+# verify data, credentials, readers' rollover, then:
+pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step finalize -OperationId $op -Execute
+```
+
+1. `freeze` moves the authority to E+1 in state `Frozen` only if it still
+   matches the observed epoch and revision; the serving writer is fenced.
+2. `stop-writer` stops every writer revision and confirms zero replicas.
+   `run` and `abort` refuse while any writer revision is active.
+3. `run` keeps the frozen file as `<db>.pre-maintenance-<op>`, compacts it
+   with the identity-preserving primitive, verifies the candidate, installs
+   it and marks the handoff `Ready`.
+4. `start-writer` activates the writer. Exactly one startup consumes `Ready`
+   (single use), serves the compacted file under the same lineage and
+   publishes a fresh archive base; readers roll over to it with the
+   nondestructive same-claim baseline rollover.
+5. `finalize` removes the preserved original after the handoff was consumed.
+
+The journal `<authority prefix>maintenance/<op>.json` is advanced only by
+conditional writes. Rerunning any phase with the same operation ID resumes or
+refuses; it never guesses. Exit 4 (`maintenance_unresolved`) means the
+outcome is unknown: rerun `status`, then the same phase. The driver reports
+an execution that outlives `TimeoutSeconds` as unknown, not failed.
+
+**Back out:** before `start-writer`, `abort` reinstalls the original source
+and hands it off instead, so the original resumes after an aborted stop.
+`discard -AcknowledgeUnarchivedLoss` drops the handoff: the next start
+restores the archived base and loses unarchived writes. Never delete the
+journal, the preserved original or the authority record to clear a refusal.
+
+Dashboard sign-in sessions do not survive the writer restart; sign in again.
+Revoking the configured read-only token persists in
+`<admin dir>/read-only-token-revocations.json` (SHA-256 of the token), so an
+unchanged token configuration stays revoked after any restart.
+
 ## Writer and reader refusal codes
 
 The HTTP column gives the `ApiError` status, not a promise of an HTTP response:
@@ -1797,6 +1861,12 @@ slice records. A log event or field alone is not an HTTP error code.
 - ACA gateway load and staleness measurements, or a completed ACA run of the
   Blob fencing measurement.
 - Query routing of writes to readers, position tokens or read-your-writes overrides.
+- A scheduled ACA trigger or ACA-qualified run of the
+  [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified).
+  The phases are run manually through the driver. Automated ARM mutation stays
+  refused because ACA ignored `If-None-Match: *` and overwrote an existing
+  resource, so neither a GET before the PUT, tags nor elapsed time can fence a
+  stale actuator.
 - Managed tenant provisioning, reader fleets, retirement or migration on ACA:
   the `tenant-deployment` surface records intent only, and its control worker
   refuses before any cloud call (see
