@@ -1,0 +1,183 @@
+#Requires -Version 7.2
+# Offline tests of maintenance-driver.ps1: every Azure CLI call is mocked; the
+# real az is forbidden.
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'maintenance-driver.ps1')
+
+function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+function Assert-Throws([scriptblock]$Action, [string]$Pattern) {
+    $failure = $null
+    try { & $Action | Out-Null } catch { $failure = $_.Exception.Message }
+    Assert ($failure -and $failure -match $Pattern) "Expected refusal /$Pattern/; received: $failure"
+}
+
+$groupId = '/subscriptions/test-sub/resourceGroups/test-rg'
+$config = @{
+    EnableHa = $true; AllowUnqualifiedWriterStorage = $true; EnableReaders = $true
+    SubscriptionId = 'test-sub'; ResourceGroup = 'test-rg'; Location = 'test-region'
+    DeploymentId = 'test-ha'; Environment = 'test-ha-env'
+    SubnetId = '/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.Network/virtualNetworks/test-vnet/subnets/test-subnet'
+    GatewayName = 'test-gateway'; WriterName = 'test-writer'; ReaderName = 'test-reader'
+    StorageAccount = 'teststorage'; ShareName = 'test-ha-share'; WriterStorageName = 'test-ha-storage'
+    WriterStorageType = 'NfsAzureFile'
+    Image = ('example.invalid/vlite@sha256:' + ('a' * 64)); WorkloadProfileName = 'Consumption'
+    GatewayMinReplicas = 2; GatewayMaxReplicas = 4; GatewayHttpConcurrency = 5
+    ReaderMinReplicas = 1; ReaderMaxReplicas = 3; ReaderHttpConcurrency = 5
+    ReaderCapacityBytes = 1048576; ReaderStalenessBoundMs = 10000; ReaderPollIntervalMs = 100
+    SCtlMs = 5000; PollIntervalMs = 100; EnvelopeLifetimeMs = 1000; MaxLifetimeMs = 1000
+    SkewMs = 100; ReadinessPropagationMs = 1000; DrainTimeoutMs = 1000; SafetyMarginMs = 1000
+    GatewayTerminationGracePeriodSeconds = 4; WriterTerminationGracePeriodSeconds = 4
+    ReaderTerminationGracePeriodSeconds = 4
+    GatewayStartupBudgetSeconds = 100; WriterStartupBudgetSeconds = 100; ReaderStartupBudgetSeconds = 100
+    WriterStopBudgetMs = 1000; ReaderStopBudgetMs = 1000
+    MaxRequestBytes = 1024; MaxInFlight = 10; UpstreamTimeoutMs = 1000; MaxBuckets = 10
+    SecretGeneration = 7; ActiveKid = 'test-key'; WriterAudience = 'test-writer'; ReaderAudience = 'test-reader'
+    TimeoutSeconds = 60
+    ControlTargetFile = '/run/vlite/control-target.json'; ControlObject = 'control.json'
+    SigningKeyFile = '/run/vlite/signing-key'; PublicKeyBundleFile = '/run/vlite/public-keys.json'
+    ReaderTargetFile = '/run/vlite/archive-target.json'; FollowerDir = '/data'
+    MaintenanceJobName = 'test-maintain'; MaintenanceCpu = 1; MaintenanceMemory = '2Gi'
+    MaintenanceWindow = '01:00-03:00'
+}
+foreach ($role in @('Gateway', 'Writer', 'Reader')) {
+    $config["${role}IdentityId"] = "$groupId/providers/Microsoft.ManagedIdentity/userAssignedIdentities/test-$($role.ToLowerInvariant())"
+    $config["${role}Cpu"] = 0.25
+    $config["${role}Memory"] = '0.5Gi'
+}
+$config.ControlTarget = @{
+    account = 'teststorage'; container = 'test-control'; coordination_container = 'test-control-coordination'
+    prefix = 'test/control/'; auth = 'managed_identity'; client_id = 'test-gateway-client'
+}
+$config.ArchiveTarget = @{
+    account = 'teststorage'; container = 'test-data'; coordination_container = 'test-coordination'
+    prefix = 'test/tenant/'; auth = 'managed_identity'; client_id = 'test-writer-client'
+}
+$op = '0123456789abcdef0123456789abcdef'
+$tags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'maintenance' }
+
+$script:calls = [Collections.Generic.List[string]]::new()
+$script:manifests = [Collections.Generic.List[object]]::new()
+$script:world = $null
+function New-World {
+    $script:calls.Clear(); $script:manifests.Clear()
+    $script:world = @{
+        Active = $false; Replicas = 0; Jobs = @(); ExecutionStatus = @('Running', 'Succeeded'); Polls = 0
+        WriterTags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'writer' }
+    }
+}
+function Invoke-VLiteAz([string[]]$Arguments) {
+    $line = $Arguments -join ' '
+    $script:calls.Add($line)
+    $w = $script:world
+    switch -Regex -CaseSensitive ($line) {
+        '^containerapp revision list ' { return ,@(@{ name = 'test-writer--r1'; properties = @{ active = $w.Active } }) }
+        '^containerapp revision deactivate ' { $w.Active = $false; $w.Replicas = 0; return }
+        '^containerapp revision activate ' { $w.Active = $true; $w.Replicas = 1; return ,@{} }
+        '^containerapp replica list ' {
+            $r = @(); for ($i = 0; $i -lt $w.Replicas; $i++) {
+                $r += @{ properties = @{ containers = @(@{ name = 'vlite'; ready = $true; started = $true }) } }
+            }
+            return ,$r
+        }
+        '^containerapp show ' {
+            return ,@{ tags = $w.WriterTags; properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' } }
+        }
+        '^containerapp job list ' { return ,@($w.Jobs) }
+        '^containerapp job (create|update) ' {
+            $path = $Arguments[[Array]::IndexOf($Arguments, '--yaml') + 1]
+            Assert (Test-Path -LiteralPath $path -PathType Leaf) 'Manifest missing at apply.'
+            $script:manifests.Add((Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable))
+            return ,@{}
+        }
+        '^containerapp job start ' { return ,@{ name = 'test-maintain-x1' } }
+        '^containerapp job execution show ' {
+            $s = $w.ExecutionStatus[[Math]::Min($w.Polls, $w.ExecutionStatus.Count - 1)]; $w.Polls++
+            return ,@{ properties = @{ status = $s } }
+        }
+    }
+    throw "Unexpected Azure operation: $line"
+}
+function Start-Sleep { }
+function az { throw 'Real Azure CLI is forbidden in these tests.' }
+
+# Dry runs never contact Azure and show the exact runtime invocation.
+New-World
+$plan = Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op
+Assert ($script:calls.Count -eq 0) 'A dry run contacted Azure.'
+Assert ($plan -ccontains "vlite-server maintenance run --target-file /run/vlite/archive-target.json --operation-id $op --database /data/vectors.vlite --writer-stopped confirmed --window 01:00-03:00") "Dry-run plan differs: $($plan -join ' | ')"
+$plan = Invoke-VLiteHaMaintenanceStep -Config $config -Step freeze -OperationId $op -ExpectedEpoch 4 -ExpectedRevision ('b' * 32)
+Assert ($plan[0] -cmatch "--expected-epoch 4 --expected-revision $('b' * 32)\z") 'Freeze dry run differs.'
+foreach ($s in @('stop-writer', 'start-writer')) {
+    Invoke-VLiteHaMaintenanceStep -Config $config -Step $s | Out-Null
+}
+Assert ($script:calls.Count -eq 0) 'Writer step dry runs contacted Azure.'
+
+# Refusals happen before any Azure call.
+foreach ($case in @(
+        @{ Key = 'ResourceGroup'; Value = 'asendme-rg'; Pattern = 'protected' },
+        @{ Key = 'WriterName'; Value = 'vlite-app'; Pattern = 'protected|singleton|vlite-app' },
+        @{ Key = 'TimeoutSeconds'; Value = 1; Pattern = 'TimeoutSeconds' })) {
+    $c = $config.Clone(); $c[$case.Key] = $case.Value
+    New-World
+    Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $c -Step status -OperationId $op -Execute } $case.Pattern
+    Assert ($script:calls.Count -eq 0) "Azure contacted before refusal of $($case.Key)."
+}
+$c = $config.Clone(); $c.ArchiveTarget = $config.ArchiveTarget.Clone(); $c.ArchiveTarget.account = 'asendmeops96997023'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $c -Step status -OperationId $op } 'protected'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op -ExpectedEpoch 1 } 'only for freeze'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step discard -OperationId $op } 'AcknowledgeUnarchivedLoss'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId 'ABC' } 'OperationId'
+
+# run refuses while the writer is active, before touching the Job.
+New-World; $script:world.Active = $true; $script:world.Replicas = 1
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op -Execute } 'stop-writer first'
+Assert (-not ($script:calls -match '^containerapp job')) 'The Job was touched while the writer was active.'
+New-World; $script:world.Replicas = 1
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step abort -OperationId $op -Execute } 'still running'
+
+# Full happy path: status, freeze, stop, run, start, finalize.
+New-World; $script:world.Active = $true; $script:world.Replicas = 1
+$out = Invoke-VLiteHaMaintenanceStep -Config $config -Step status -OperationId $op -Execute
+Assert ($out -cmatch 'status execution test-maintain-x1 Succeeded') 'status result differs.'
+Assert (@($script:calls | Where-Object { $_ -cmatch '^containerapp job create --name test-maintain --subscription test-sub --resource-group test-rg --yaml ' }).Count -eq 1) 'First status must create the Job.'
+Assert (-not $script:manifests[0].properties.template.volumes.Where({ $_.name -ceq 'vlite-data' })) 'status must not mount the database.'
+$script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags })
+$script:world.Polls = 0
+Invoke-VLiteHaMaintenanceStep -Config $config -Step freeze -OperationId $op -ExpectedEpoch 4 -ExpectedRevision ('b' * 32) -Execute | Out-Null
+Assert ($script:calls[-4] -cmatch '^containerapp job update --name test-maintain ') 'An owned Job must be updated, not recreated.'
+Assert (($script:manifests[-1].properties.template.containers[0].args -join ' ') -cmatch '^maintenance freeze .*--expected-epoch 4 ') 'freeze manifest differs.'
+Invoke-VLiteHaMaintenanceStep -Config $config -Step stop-writer -Execute | Out-Null
+Assert (-not $script:world.Active -and $script:world.Replicas -eq 0) 'stop-writer did not stop the writer.'
+$script:world.Polls = 0
+Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op -Execute | Out-Null
+$runManifest = $script:manifests[-1]
+Assert ((@($runManifest.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-data' })).Count -eq 1) 'run must mount the database.'
+Assert (@($runManifest.properties.configuration.secrets).Count -eq 1) 'run must project only the authority target.'
+$out = Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute
+Assert ($script:world.Active -and $out -cmatch 'ready') 'start-writer did not wait for a ready writer.'
+$script:world.Polls = 0
+Invoke-VLiteHaMaintenanceStep -Config $config -Step finalize -OperationId $op -Execute | Out-Null
+Assert (($script:manifests[-1].properties.template.containers[0].args -join ' ') -cmatch '^maintenance finalize ') 'finalize manifest differs.'
+
+# Temporary manifests are removed; they hold the authority projection.
+Assert (-not (Get-ChildItem ([IO.Path]::GetTempPath()) -Directory -Filter 'vlite-maint-*' -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTimeUtc -gt [DateTime]::UtcNow.AddMinutes(-5) })) 'A maintenance manifest directory was left behind.'
+
+# Failed or unknown executions are reported, never treated as success.
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags }); $script:world.ExecutionStatus = @('Failed')
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op -Execute } 'ended Failed'
+# Unowned or duplicated Jobs are refused before apply.
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'maintenance' } })
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step status -OperationId $op -Execute } 'unowned'
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags }, @{ name = 'test-maintain'; tags = $tags })
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step status -OperationId $op -Execute } 'duplicated'
+Assert ($script:manifests.Count -eq 0) 'A refused Job was applied.'
+# An unowned writer is never activated.
+New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } 'unowned'
+Assert (-not ($script:calls -match 'revision activate')) 'An unowned writer was activated.'
+
+# deploy.ps1 never runs maintenance; only this driver does.
+$deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')
+Assert ($deploySource -notmatch 'Maintenance') 'deploy.ps1 must not reference maintenance.'
+'maintenance-driver tests passed'

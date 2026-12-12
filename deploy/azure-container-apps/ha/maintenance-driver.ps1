@@ -1,0 +1,168 @@
+#Requires -Version 7.2
+# Operator driver for offline HA writer maintenance (identity-preserving
+# compaction through the authority maintenance handoff). One invocation runs
+# one step; nothing is chained implicitly, so an operator (or a qualification
+# script) observes every outcome before the next step:
+#
+#   status      job: print authority + journal state (read epoch/revision here)
+#   freeze      job: fence the serving writer at E+1 (needs ExpectedEpoch/Revision)
+#   stop-writer deactivate every writer revision and confirm zero replicas
+#   run         re-confirm zero writer replicas, then job: compact + install + Ready
+#   start-writer reactivate the latest writer revision; its startup consumes Ready
+#               and publishes a fresh base (readers roll over), then wait ready
+#   finalize    job: remove the preserved original once the handoff was consumed
+#   abort       job (writer stopped): reinstall the original source instead
+#   discard     job: drop the handoff (needs AcknowledgeUnarchivedLoss)
+#
+# Without -Execute it performs no Azure call: it renders and validates the step
+# and prints the exact Azure CLI argv it would run. Job steps render a
+# per-operation manifest with New-VLiteHaMaintenanceJobTemplate, apply it to the
+# dedicated maintenance Job and wait for that execution's terminal status; the
+# runtime output is in the Job's console logs. There is no schedule trigger:
+# MaintenanceWindow is re-enforced by `run` itself.
+[CmdletBinding()]
+param(
+    [string]$ConfigPath,
+    [ValidateSet('status', 'freeze', 'stop-writer', 'run', 'start-writer', 'finalize', 'abort', 'discard')]
+    [string]$Step,
+    [string]$OperationId,
+    [string]$ExpectedEpoch,
+    [string]$ExpectedRevision,
+    [switch]$AcknowledgeUnarchivedLoss,
+    [switch]$Execute
+)
+
+. (Join-Path $PSScriptRoot 'deploy.ps1')
+
+# Production resources the HA driver must never address.
+$script:VLiteHaProtected = @('asendme-rg', 'asendmeops96997023')
+
+function Assert-VLiteHaMaintenanceTarget([hashtable]$Config) {
+    Test-VLiteHaParameters -Config $Config | Out-Null
+    if ($Config.TimeoutSeconds -isnot [int] -or $Config.TimeoutSeconds -lt 60) {
+        throw 'Config.TimeoutSeconds (>= 60) bounds every wait and is required.'
+    }
+    foreach ($key in @('ResourceGroup', 'StorageAccount', 'WriterName', 'MaintenanceJobName')) {
+        if ([string]$Config[$key] -cin $script:VLiteHaProtected -or [string]$Config[$key] -cin $script:VLiteHaSingletonNames) {
+            throw "Config.$key names a protected production resource; the maintenance driver refuses it."
+        }
+    }
+    if ($Config.ArchiveTarget -is [hashtable] -and [string]$Config.ArchiveTarget.account -cin $script:VLiteHaProtected) {
+        throw 'Config.ArchiveTarget names a protected production account; the maintenance driver refuses it.'
+    }
+}
+
+function Assert-VLiteHaWriterStopped([hashtable]$Config) {
+    $revisions = Get-VLiteHaArray @('containerapp', 'revision', 'list', '--name', $Config.WriterName,
+        '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup)
+    foreach ($revision in $revisions) {
+        if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
+            throw 'Malformed revision inventory; refusing to infer a stopped writer.'
+        }
+        if ($revision.properties.active) { throw 'A writer revision is active; run stop-writer first. The job was not started.' }
+        $replicas = Get-VLiteHaArray @('containerapp', 'replica', 'list', '--name', $Config.WriterName,
+            '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup,
+            '--revision', $revision.name)
+        if ($replicas.Count -ne 0) { throw 'A writer replica is still running; the job was not started.' }
+    }
+}
+
+function Wait-VLiteHaJobExecution([hashtable]$Config, [string]$Execution) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Config.TimeoutSeconds)
+    do {
+        $state = Invoke-VLiteAz @('containerapp', 'job', 'execution', 'show', '--name', $Config.MaintenanceJobName,
+            '--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup,
+            '--job-execution-name', $Execution)
+        $status = [string]$state.properties.status
+        if ($status -ceq 'Succeeded') { return $status }
+        if ($status -cin @('Failed', 'Stopped', 'Degraded')) {
+            throw "Maintenance execution $Execution ended $status; read its console log. Rerun the same OperationId to resume (exit 4 means unresolved)."
+        }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "Maintenance execution $Execution did not finish within TimeoutSeconds; its outcome is unknown. Do not start the writer; check status."
+        }
+        Start-Sleep -Seconds 10
+    } while ($true)
+}
+
+function Invoke-VLiteHaMaintenanceStep {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Step,
+        [string]$OperationId,
+        [string]$ExpectedEpoch,
+        [string]$ExpectedRevision,
+        [switch]$AcknowledgeUnarchivedLoss,
+        [switch]$Execute
+    )
+    $ErrorActionPreference = 'Stop'
+    $Config = $Config.Clone()
+    Assert-VLiteHaMaintenanceTarget $Config
+    $scope = @('--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup)
+    $plan = [Collections.Generic.List[string]]::new()
+
+    if ($Step -ceq 'stop-writer') {
+        if (-not $Execute) { return @("deactivate every revision of $($Config.WriterName) and confirm zero replicas") }
+        Stop-VLiteRevisions $Config
+        Assert-VLiteHaWriterStopped $Config
+        return @("writer $($Config.WriterName) stopped: zero active revisions and replicas")
+    }
+    if ($Step -ceq 'start-writer') {
+        if (-not $Execute) { return @("activate the latest revision of $($Config.WriterName) and wait until ready") }
+        $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Config.WriterName) + $scope)
+        Assert-VLiteHaOwned $app $Config 'writer'
+        $revision = [string]$app.properties.latestRevisionName
+        if ($revision -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') { throw 'The writer has no latest revision to activate.' }
+        Invoke-VLiteAz (@('containerapp', 'revision', 'activate', '--name', $Config.WriterName, '--revision', $revision) + $scope) | Out-Null
+        Wait-VLiteHaReady $Config $Config.WriterName $revision 1
+        return @("writer revision $revision ready")
+    }
+
+    $phaseArgs = @{}
+    if ($Step -ceq 'freeze') { $phaseArgs.ExpectedEpoch = $ExpectedEpoch; $phaseArgs.ExpectedRevision = $ExpectedRevision }
+    elseif ($ExpectedEpoch -or $ExpectedRevision) { throw 'ExpectedEpoch and ExpectedRevision are valid only for freeze.' }
+    if ($AcknowledgeUnarchivedLoss) { $phaseArgs.AcknowledgeUnarchivedLoss = $true }
+    $secrets = @{ "archive-target-g$([int]$Config.SecretGeneration)" = ($Config.ArchiveTarget | ConvertTo-Json -Compress -Depth 5) }
+    $environmentId = "/subscriptions/$($Config.SubscriptionId)/resourceGroups/$($Config.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($Config.Environment)"
+    $template = New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $secrets `
+        -OperationId $OperationId -Phase $Step @phaseArgs
+    $argv = $template.properties.template.containers[0].args -join ' '
+    if (-not $Execute) {
+        $plan.Add("vlite-server $argv")
+        if ($Step -cin @('run', 'abort')) { $plan.Insert(0, "confirm $($Config.WriterName) has zero active revisions and replicas") }
+        $plan.Add("az containerapp job create|update --name $($Config.MaintenanceJobName) --yaml <manifest>; job start; wait for the execution")
+        return $plan.ToArray()
+    }
+    if ($Step -cin @('run', 'abort')) { Assert-VLiteHaWriterStopped $Config }
+    $existing = Get-VLiteHaArray (@('containerapp', 'job', 'list') + $scope)
+    $matches = @($existing | Where-Object { $_.name -ceq $Config.MaintenanceJobName })
+    if ($matches.Count -gt 1) { throw 'The maintenance Job is duplicated in inventory.' }
+    if ($matches.Count -eq 1) { Assert-VLiteHaOwned $matches[0] $Config 'maintenance' }
+    $verb = if ($matches.Count -eq 1) { 'update' } else { 'create' }
+    $root = Join-Path ([IO.Path]::GetTempPath()) "vlite-maint-$([Guid]::NewGuid().ToString('N'))"
+    Set-VLitePrivateDirectory $root
+    try {
+        $manifest = Join-Path $root 'job.json'
+        [IO.File]::WriteAllText($manifest, ($template | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
+        Invoke-VLiteAz (@('containerapp', 'job', $verb, '--name', $Config.MaintenanceJobName) + $scope + @('--yaml', $manifest)) | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $started = Invoke-VLiteAz (@('containerapp', 'job', 'start', '--name', $Config.MaintenanceJobName) + $scope)
+    $execution = [string]$started.name
+    if ($execution -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') { throw 'The job start returned no execution name; its outcome is unknown.' }
+    $status = Wait-VLiteHaJobExecution $Config $execution
+    @("maintenance $Step execution $execution $status ($argv)")
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    if (-not $ConfigPath -or -not $Step) { throw 'Usage: maintenance-driver.ps1 -ConfigPath <config.psd1> -Step <step> [-OperationId <32 hex>] [-Execute]' }
+    $loaded = Import-PowerShellDataFile -LiteralPath $ConfigPath
+    $bound = @{}
+    foreach ($name in @('OperationId', 'ExpectedEpoch', 'ExpectedRevision')) {
+        if ($PSBoundParameters.ContainsKey($name)) { $bound[$name] = $PSBoundParameters[$name] }
+    }
+    Invoke-VLiteHaMaintenanceStep -Config $loaded -Step $Step @bound `
+        -AcknowledgeUnarchivedLoss:$AcknowledgeUnarchivedLoss -Execute:$Execute
+}

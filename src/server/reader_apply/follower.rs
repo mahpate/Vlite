@@ -91,8 +91,8 @@ impl ReaderApplyConfig {
                 "follower_dir must be absolute without dot components",
             ));
         }
-        if config.capacity_bytes == 0 {
-            return Err(invalid("capacity_bytes must be positive"));
+        if !(1..=cloud::MAX_DATABASE_BYTES).contains(&config.capacity_bytes) {
+            return Err(invalid("capacity_bytes must be between 1 and 1073741824"));
         }
         if !(1..=3_600_000).contains(&config.staleness_bound_ms) {
             return Err(invalid("staleness_bound_ms must be between 1 and 3600000"));

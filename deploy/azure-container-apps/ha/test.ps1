@@ -841,6 +841,116 @@ Assert ($deploySource -notmatch $fieldListLiteral -and
     [regex]::Matches($templatesSource, $fieldListLiteral).Count -eq 1) 'Blob target field list must be defined once ($script:VLiteHaBlobTargetFields).'
 Assert-Throws { Assert-VLiteHaQualification $workerConfig } 'HA deployment is blocked'
 
+# Offline maintenance ACA Job: one manual, never-retried replica runs
+# `vlite-server maintenance run` against the legacy writer's NFS volume as the
+# writer identity, with only the writer's authority target projected.
+$nfsWriter = New-VLiteHaWriterTemplate (& { $c = $config.Clone(); $c.WriterStorageType = 'NfsAzureFile'; $c }) $environmentId (New-TestSecrets 'Writer') 'g7-nfs'
+$nfsVolume = @($nfsWriter.properties.template.volumes | Where-Object { $_.name -ceq 'vlite-data' })
+Assert ($nfsVolume.Count -eq 1 -and $nfsVolume[0].storageType -ceq 'NfsAzureFile' -and
+    $nfsVolume[0].storageName -ceq $config.WriterStorageName -and -not $nfsVolume[0].ContainsKey('mountOptions')) 'NFS writer volume differs.'
+$smbConfig = $config.Clone(); $smbConfig.WriterStorageType = 'AzureFile'
+Assert ((New-VLiteHaWriterTemplate $smbConfig $environmentId (New-TestSecrets 'Writer') 'g7-test' | ConvertTo-Json -Depth 30) -ceq
+    ($writer | ConvertTo-Json -Depth 30)) 'Explicit AzureFile changed the default writer template.'
+foreach ($bad in @('azurefile', 'Nfs', 'NfsAzureFile ')) {
+    $c = $config.Clone(); $c.WriterStorageType = $bad
+    Assert-Throws { New-VLiteHaWriterTemplate $c $environmentId (New-TestSecrets 'Writer') 'g7-test' } 'AzureFile or NfsAzureFile'
+}
+$maintConfig = $config.Clone()
+$maintConfig.WriterStorageType = 'NfsAzureFile'
+$maintConfig.MaintenanceJobName = 'test-maintain'
+$maintConfig.MaintenanceCpu = 1
+$maintConfig.MaintenanceMemory = '2Gi'
+$maintOp = '0123456789abcdef0123456789abcdef'
+function New-MaintSecrets([hashtable]$Candidate = $maintConfig) {
+    @{ "archive-target-g$($Candidate.SecretGeneration)" = ($Candidate.ArchiveTarget | ConvertTo-Json -Compress) }
+}
+$mjob = New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $maintOp
+$mprops = $mjob.properties; $mconf = $mprops.configuration
+Assert-Keys $mconf @('triggerType', 'replicaTimeout', 'replicaRetryLimit', 'manualTriggerConfig', 'secrets') 'Maintenance Job configuration'
+Assert ($mjob.name -ceq 'test-maintain' -and $mconf.triggerType -ceq 'Manual' -and $mconf.replicaRetryLimit -eq 0 -and
+    $mconf.manualTriggerConfig.parallelism -eq 1 -and $mconf.manualTriggerConfig.replicaCompletionCount -eq 1 -and
+    $mconf.replicaTimeout -eq 3600) 'Maintenance Job must be one manual replica that is never retried.'
+Assert ($mjob.tags.vliteHaRole -ceq 'maintenance' -and $mjob.tags.vliteHaProduction -ceq 'false') 'Maintenance tags differ.'
+Assert ((@($mjob.identity.userAssignedIdentities.Keys) -join ',') -ceq $config.WriterIdentityId) 'Maintenance Job must act as the writer identity only.'
+$mcont = @($mprops.template.containers)
+Assert ($mcont.Count -eq 1 -and $mcont[0].image -ceq $config.Image -and $mcont[0].env.Count -eq 0 -and
+    -not $mcont[0].ContainsKey('probes') -and $mcont[0].resources.cpu -eq 1 -and $mcont[0].resources.memory -ceq '2Gi') 'Maintenance container differs.'
+Assert (($mcont[0].args -join ' ') -ceq
+    "maintenance run --target-file /run/vlite/archive-target.json --operation-id $maintOp --database /data/vectors.vlite --writer-stopped confirmed") 'Maintenance invocation changed.'
+Assert ($mcont[0].args[7] -ceq $nfsWriter.properties.template.containers[0].args[0]) 'Maintenance database is not the writer database.'
+$jobSource = Get-Content -Raw -LiteralPath (Get-RustSource @('src', 'server', 'writer_authority', 'maintenance_job.rs'))
+Assert ($jobSource.Contains('[run only: --writer-stopped confirmed (required)') -and
+    $jobSource.Contains('--window HH:MM-HH:MM (UTC)')) 'Maintenance Job invokes a CLI the server does not parse.'
+$mvol = @($mprops.template.volumes)
+Assert ($mvol.Count -eq 2 -and ($mvol[1] | ConvertTo-Json -Compress) -ceq ($nfsVolume[0] | ConvertTo-Json -Compress) -and
+    $mvol[0].secrets.Count -eq 1 -and $mvol[0].secrets[0].path -ceq 'archive-target.json' -and
+    (@($mcont[0].volumeMounts | ForEach-Object { "$($_.volumeName)=$($_.mountPath)" }) -join ',') -ceq
+    'vlite-config=/run/vlite,vlite-data=/data') 'Maintenance Job does not mount exactly the writer NFS volume and authority target.'
+Assert ((@($mconf.secrets.name) -join ',') -ceq 'archive-target-g7') 'Maintenance secret allowlist differs.'
+Assert (($mjob | ConvertTo-Json -Depth 30) -notmatch 'admin-token|VLITE_AUTH_TOKEN|shared_key|gw-seed|trust|ingress|backend-token') 'Maintenance Job carries serving or admin material.'
+$windowed = $maintConfig.Clone(); $windowed.MaintenanceWindow = '23:30-01:00'; $windowed.MaintenanceReplicaTimeoutSeconds = 7200
+$wjob = New-VLiteHaMaintenanceJobTemplate $windowed $environmentId (New-MaintSecrets) $maintOp
+Assert (($wjob.properties.template.containers[0].args -join ' ').EndsWith('--writer-stopped confirmed --window 23:30-01:00') -and
+    $wjob.properties.configuration.replicaTimeout -eq 7200) 'Maintenance window or timeout ignored.'
+$rev = 'fedcba9876543210fedcba9876543210'
+$phaseCases = [ordered]@{
+    freeze = @{ Args = "--expected-epoch 41 --expected-revision $rev"; Data = $false; Extra = @{ ExpectedEpoch = '41'; ExpectedRevision = $rev } }
+    abort = @{ Args = '--database /data/vectors.vlite'; Data = $true; Extra = @{} }
+    finalize = @{ Args = '--database /data/vectors.vlite'; Data = $true; Extra = @{} }
+    discard = @{ Args = '--acknowledge-unarchived-loss discard'; Data = $false; Extra = @{ AcknowledgeUnarchivedLoss = $true } }
+    status = @{ Args = ''; Data = $false; Extra = @{} }
+}
+foreach ($phase in $phaseCases.Keys) {
+    $case = $phaseCases[$phase]; $extra = $case.Extra
+    $pjob = New-VLiteHaMaintenanceJobTemplate $windowed $environmentId (New-MaintSecrets) $maintOp -Phase $phase @extra
+    $pc = $pjob.properties.template.containers[0]
+    Assert ((("maintenance $phase --target-file /run/vlite/archive-target.json --operation-id $maintOp " + $case.Args).TrimEnd()) -ceq ($pc.args -join ' ')) "Maintenance $phase invocation differs: $($pc.args -join ' ')"
+    Assert ((@($pjob.properties.template.volumes).Count -eq 2) -eq $case.Data -and
+        (@($pc.volumeMounts).Count -eq 2) -eq $case.Data) "Maintenance $phase database mount differs."
+}
+foreach ($bad in @(@{ ExpectedEpoch = '41' }, @{ ExpectedRevision = $rev }, @{ ExpectedEpoch = '01'; ExpectedRevision = $rev },
+        @{ ExpectedEpoch = '-1'; ExpectedRevision = $rev }, @{ ExpectedEpoch = '1'; ExpectedRevision = $rev.ToUpperInvariant() })) {
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $maintOp -Phase freeze @bad } 'freeze requires'
+}
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $maintOp -ExpectedEpoch 1 } 'only for freeze'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $maintOp -Phase discard } 'AcknowledgeUnarchivedLoss'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $maintOp -AcknowledgeUnarchivedLoss } 'AcknowledgeUnarchivedLoss'
+foreach ($bad in @('Run', 'compact', '')) {
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $maintOp -Phase $bad } 'Phase must be'
+}
+foreach ($case in @(
+    @('MaintenanceWindow', '24:00-01:00', 'HH:MM-HH:MM'), @('MaintenanceWindow', '01:00-01:00', 'HH:MM-HH:MM'),
+    @('MaintenanceWindow', '1:00-02:00', 'HH:MM-HH:MM'), @('MaintenanceWindow', "01:00-02:00`n", 'HH:MM-HH:MM'),
+    @('MaintenanceReplicaTimeoutSeconds', 299, 'integer'), @('MaintenanceReplicaTimeoutSeconds', 86401, 'integer'),
+    @('MaintenanceJobName', 'test-writer', 'must differ'), @('MaintenanceJobName', 'vlite-app', 'lowercase ACA name'),
+    @('MaintenanceCpu', 3, 'MaintenanceCpu'), @('MaintenanceMemory', '1Gi', 'MaintenanceMemory'),
+    @('WriterStorageType', 'AzureFile', 'must be NfsAzureFile')
+)) {
+    $bad = $maintConfig.Clone(); $bad[$case[0]] = $case[1]
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $bad $environmentId (New-MaintSecrets) $maintOp } $case[2]
+}
+$noType = $maintConfig.Clone(); $noType.Remove('WriterStorageType')
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $noType $environmentId (New-MaintSecrets) $maintOp } 'must be NfsAzureFile'
+foreach ($key in @('MaintenanceJobName', 'MaintenanceCpu', 'MaintenanceMemory')) {
+    $bad = $maintConfig.Clone(); $bad.Remove($key)
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $bad $environmentId (New-MaintSecrets) $maintOp } 'is required'
+}
+foreach ($op in @('', '0123456789ABCDEF0123456789ABCDEF', ('0' * 31), ('0' * 33), "$maintOp`n")) {
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $op } 'OperationId'
+}
+$extraM = New-MaintSecrets; $extraM['admin-token'] = 'TEST-ONLY-ADMIN'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId $extraM $maintOp } 'extra secrets'
+$otherTarget = $maintConfig.ArchiveTarget.Clone(); $otherTarget.prefix = 'test/other/'
+Assert-Throws {
+    New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId @{ 'archive-target-g7' = ($otherTarget | ConvertTo-Json -Compress) } $maintOp
+} 'must match the validated Config value'
+$sharedKey = $maintConfig.Clone(); $sharedKey.ArchiveTarget = $maintConfig.ArchiveTarget.Clone(); $sharedKey.ArchiveTarget.auth = 'shared_key'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $sharedKey $environmentId (New-MaintSecrets $sharedKey) $maintOp } 'managed_identity'
+Assert-Throws {
+    New-VLiteHaMaintenanceJobTemplate $maintConfig ($environmentId -replace 'test-ha-env$', 'other-env') (New-MaintSecrets) $maintOp
+} 'EnvironmentId'
+Assert ($deploySource -notmatch 'New-VLiteHaMaintenanceJobTemplate|MaintenanceJobName') 'deploy.ps1 must not render or apply the maintenance Job.'
+
 function Add-WriterRevision([string]$Revision, [bool]$Active) {
     $script:writerRevisions.Add($Revision)
     $script:active[$Revision] = $Active

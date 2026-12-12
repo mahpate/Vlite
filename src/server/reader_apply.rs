@@ -1967,10 +1967,6 @@ pub(in crate::server) mod tests {
         });
         std::fs::write(&file, valid.to_string()).unwrap();
         ReaderApplyConfig::load(&file, &served).unwrap();
-        let mut large = valid.clone();
-        large["capacity_bytes"] = json!(1073741825u64);
-        std::fs::write(&file, large.to_string()).unwrap();
-        ReaderApplyConfig::load(&file, &served).unwrap();
         let mut isolated = valid.clone();
         isolated["isolated_pins"] = json!(true);
         std::fs::write(&file, isolated.to_string()).unwrap();
@@ -1986,6 +1982,7 @@ pub(in crate::server) mod tests {
             ("unknown", json!("never-echo")),
             ("isolated_pins", json!("never-echo")),
             ("capacity_bytes", json!(0)),
+            ("capacity_bytes", json!(1073741825u64)),
             ("staleness_bound_ms", json!(0)),
             ("staleness_bound_ms", json!(3600001)),
             ("poll_interval_ms", json!(0)),

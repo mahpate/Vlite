@@ -30,6 +30,13 @@
 # deploy.ps1) also requires WorkerJobName/IdentityId/Cpu/Memory and ControlTarget,
 # accepts an optional WorkerReplicaTimeoutSeconds, and its Secrets hold only
 # control-target-g<SecretGeneration>.
+# Legacy writers accept an optional WriterStorageType: AzureFile (default, SMB)
+# or NfsAzureFile. The offline maintenance Job (New-VLiteHaMaintenanceJobTemplate,
+# never applied by deploy.ps1; one manifest per Phase and OperationId) requires
+# the legacy profile with NfsAzureFile, MaintenanceJobName/Cpu/Memory, accepts
+# MaintenanceReplicaTimeoutSeconds (default 3600) and MaintenanceWindow
+# (HH:MM-HH:MM UTC), runs as the writer identity, and its Secrets hold only
+# archive-target-g<SecretGeneration> (exactly Config.ArchiveTarget).
 
 # Fields of the Rust Blob target (cloud_backup.rs Target, minus the
 # emulator-only endpoint); shared by every target check here and in deploy.ps1.
@@ -247,7 +254,7 @@ function Assert-VLiteHaDisposableWriter {
     param([hashtable]$Config)
     foreach ($key in $Config.Keys) {
         if ($key -match 'Share|Binding|AzureFiles?|Nfs|AccountKey|SharedKey|StorageKey|AccessKey|SasToken|ConnectionString|MountOptions|DatabasePath|DbPath|DataPath|Files?Account|Files?Storage' -or
-            $key -in @('WriterStorageName', 'StorageName', 'StorageType', 'AllowUnqualifiedWriterStorage')) {
+            $key -in @('WriterStorageName', 'WriterStorageType', 'StorageName', 'StorageType', 'AllowUnqualifiedWriterStorage')) {
             throw "Config.$key is prohibited for disposable-v1; Files, keys and legacy database paths cannot be ignored."
         }
     }
@@ -334,6 +341,7 @@ function Test-VLiteHaParameters {
         $Config.WriterStorageName -cnotmatch '^[a-z][a-z0-9-]{0,62}$')) {
         throw 'Config.WriterStorageName must explicitly name the HA environment Azure Files storage binding.'
     }
+    if (-not $disposable) { Get-VLiteHaWriterStorageType $Config | Out-Null }
     if ($Config.WorkloadProfileName -cne 'Consumption') {
         throw 'Config.WorkloadProfileName must be Consumption; Dedicated requires separate measured capacity approval.'
     }
@@ -484,6 +492,30 @@ function New-VLiteHaWriterArchivePolicy {
     $policy
 }
 
+# The legacy writer's shared database volume. WriterStorageType defaults to the
+# SMB AzureFile binding; NfsAzureFile names an NFS Azure Files binding, which
+# offline maintenance requires because its no-replace renames refuse SMB/CIFS
+# (cloud_recovery.rs rename_no_replace). NFS takes no SMB mount options.
+function New-VLiteHaWriterDataVolume {
+    param([hashtable]$Config)
+    if ((Get-VLiteHaWriterStorageType $Config) -ceq 'NfsAzureFile') {
+        return @{ name = 'vlite-data'; storageType = 'NfsAzureFile'; storageName = $Config.WriterStorageName }
+    }
+    @{
+        name = 'vlite-data'; storageType = 'AzureFile'; storageName = $Config.WriterStorageName
+        mountOptions = 'uid=10001,gid=10001,file_mode=0600,dir_mode=0700'
+    }
+}
+
+function Get-VLiteHaWriterStorageType {
+    param([hashtable]$Config)
+    if (-not $Config.ContainsKey('WriterStorageType')) { return 'AzureFile' }
+    if ($Config.WriterStorageType -isnot [string] -or $Config.WriterStorageType -cnotin @('AzureFile', 'NfsAzureFile')) {
+        throw 'Config.WriterStorageType must be exactly AzureFile or NfsAzureFile.'
+    }
+    $Config.WriterStorageType
+}
+
 function New-VLiteHaAppTemplate {
     param(
         [hashtable]$Config, [string]$EnvironmentId, [hashtable]$Secrets,
@@ -619,10 +651,7 @@ function New-VLiteHaAppTemplate {
             $volumes += @{ name = 'vlite-data'; storageType = 'EmptyDir' }
             $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
         } else {
-            $volumes += @{
-                name = 'vlite-data'; storageType = 'AzureFile'; storageName = $Config.WriterStorageName
-                mountOptions = 'uid=10001,gid=10001,file_mode=0600,dir_mode=0700'
-            }
+            $volumes += New-VLiteHaWriterDataVolume $Config
             $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
         }
     } elseif ($Role -eq 'Reader') {
@@ -999,6 +1028,149 @@ function New-VLiteHaWorkerJobTemplate {
                         @{ volumeName = 'vlite-config'; mountPath = '/run/vlite' },
                         @{ volumeName = 'vlite-data'; mountPath = '/data' }
                     )
+                })
+            }
+        }
+    }
+}
+# Offline maintenance ACA Job (`vlite-server maintenance <Phase>`). Offline
+# renderer only: no I/O and no Azure call; deploy.ps1 never applies it. Blob
+# authority access is managed identity only, so every phase (freeze, run,
+# abort, discard, finalize, status) runs as this Job, acting as the writer
+# identity through the writer's archive/authority target: the same authority
+# actor, never concurrently, because `freeze` fenced the writer and the
+# operator confirmed zero writer replicas before `run`. A manual execution
+# starts one never-retried replica (a retry would restart a step the journal
+# already advanced; an unknown outcome is resumed by rerunning the same
+# operation explicitly). run, abort and finalize mount the legacy writer's
+# shared database volume, which must be NfsAzureFile because the job's
+# no-replace renames refuse SMB/CIFS. There is no schedule trigger: the
+# operator driver (maintenance-driver.ps1) renders one manifest per phase and
+# operation, and MaintenanceWindow (HH:MM-HH:MM UTC) is enforced again by the
+# runtime for `run`.
+function New-VLiteHaMaintenanceJobTemplate {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$EnvironmentId,
+        [Parameter(Mandatory)][hashtable]$Secrets,
+        [Parameter(Mandatory)][string]$OperationId,
+        [string]$Phase = 'run',
+        [string]$ExpectedEpoch,
+        [string]$ExpectedRevision,
+        [switch]$AcknowledgeUnarchivedLoss
+    )
+    Test-VLiteHaParameters -Config $Config | Out-Null
+    if ((Get-VLiteHaWriterProfile $Config) -cne 'legacy') {
+        throw 'Offline maintenance needs the legacy writer''s shared database volume; disposable-v1 has none.'
+    }
+    if ((Get-VLiteHaWriterStorageType $Config) -cne 'NfsAzureFile') {
+        throw 'Config.WriterStorageType must be NfsAzureFile: offline maintenance refuses SMB/CIFS volumes, whose renames can replace on the server.'
+    }
+    $expectedEnvironmentId = "/subscriptions/$($Config.SubscriptionId)/resourceGroups/$($Config.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($Config.Environment)"
+    if (-not [string]::Equals($EnvironmentId, $expectedEnvironmentId, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'EnvironmentId must be the full resource ID matching Config.SubscriptionId, ResourceGroup and the new HA Environment.'
+    }
+    if ($OperationId -cnotmatch '^[0-9a-f]{32}\z') { throw 'OperationId must be 32 lowercase hexadecimal characters.' }
+    if ($Phase -cnotin @('freeze', 'run', 'abort', 'discard', 'finalize', 'status')) {
+        throw 'Phase must be exactly freeze, run, abort, discard, finalize or status.'
+    }
+    $freezeArgs = @()
+    if ($Phase -ceq 'freeze') {
+        if ($ExpectedEpoch -cnotmatch '^(?:0|[1-9][0-9]{0,18})\z' -or $ExpectedRevision -cnotmatch '^[0-9a-f]{32}\z') {
+            throw 'freeze requires ExpectedEpoch (a decimal epoch) and ExpectedRevision (32 lowercase hex) read from status.'
+        }
+        $freezeArgs = @('--expected-epoch', $ExpectedEpoch, '--expected-revision', $ExpectedRevision)
+    } elseif ($PSBoundParameters.ContainsKey('ExpectedEpoch') -or $PSBoundParameters.ContainsKey('ExpectedRevision')) {
+        throw 'ExpectedEpoch and ExpectedRevision are valid only for freeze.'
+    }
+    if ($AcknowledgeUnarchivedLoss -xor ($Phase -ceq 'discard')) {
+        throw 'discard, and only discard, requires AcknowledgeUnarchivedLoss: the next writer start restores the archived base and loses unarchived writes.'
+    }
+    Assert-VLiteHaKeys $Config @('MaintenanceJobName')
+    if ($Config.ArchiveTarget -isnot [hashtable]) { throw 'Config.ArchiveTarget must be an object.' }
+    $name = $Config.MaintenanceJobName
+    if ($name -isnot [string] -or $name.Length -lt 3 -or $name.Length -gt 32 -or
+        $name -cnotmatch '^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\z' -or $name -cin $script:VLiteHaSingletonNames) {
+        throw 'Config.MaintenanceJobName must be a new lowercase ACA name of 3..32 characters, without consecutive or trailing hyphens.'
+    }
+    foreach ($key in @('Environment', 'GatewayName', 'WriterName', 'ReaderName', 'WorkerJobName')) {
+        if ($name -ceq $Config[$key]) { throw 'Config.MaintenanceJobName must differ from the environment, every serving app and the worker Job.' }
+    }
+    Assert-VLiteHaResources $Config 'Maintenance'
+    $values = $Config.Clone()
+    if (-not $values.ContainsKey('MaintenanceReplicaTimeoutSeconds')) { $values.MaintenanceReplicaTimeoutSeconds = 3600 }
+    Assert-VLiteHaInteger $values 'MaintenanceReplicaTimeoutSeconds' 300 86400
+    $window = @()
+    if ($Config.ContainsKey('MaintenanceWindow')) {
+        $w = $Config.MaintenanceWindow
+        if ($w -isnot [string] -or $w -cnotmatch '^(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:[01][0-9]|2[0-3]):[0-5][0-9]\z' -or
+            $w.Substring(0, 5) -ceq $w.Substring(6, 5)) {
+            throw 'Config.MaintenanceWindow must be HH:MM-HH:MM (UTC, two distinct times; may wrap midnight).'
+        }
+        if ($Phase -ceq 'run') { $window = @('--window', $w) }
+    }
+    $secretName = "archive-target-g$([int]$Config.SecretGeneration)"
+    if ($Secrets.Count -ne 1 -or -not $Secrets.ContainsKey($secretName) -or $Secrets[$secretName] -isnot [string]) {
+        throw "Maintenance Secrets must contain only the $secretName authority-target projection; extra secrets (including admin credentials) are prohibited."
+    }
+    Assert-VLiteHaConfigDocument -Json $Secrets[$secretName] -Expected $Config.ArchiveTarget -Label 'Maintenance authority target projection'
+    if ($Config.ArchiveTarget['auth'] -cne 'managed_identity') {
+        throw 'Config.ArchiveTarget must use managed_identity; shared keys are prohibited for the maintenance Job.'
+    }
+    $projection = $Config.ArchiveTarget | ConvertTo-Json -Compress -Depth 5
+
+    $phaseArgs = switch -CaseSensitive ($Phase) {
+        'freeze' { $freezeArgs }
+        'run' { @('--database', '/data/vectors.vlite', '--writer-stopped', 'confirmed') + $window }
+        'abort' { @('--database', '/data/vectors.vlite') }
+        'finalize' { @('--database', '/data/vectors.vlite') }
+        'discard' { @('--acknowledge-unarchived-loss', 'discard') }
+        default { @() }
+    }
+    $mountsData = $Phase -cin @('run', 'abort', 'finalize')
+    $volumes = @(@{
+        name = 'vlite-config'; storageType = 'Secret'
+        secrets = @(@{ secretRef = $secretName; path = 'archive-target.json' })
+    })
+    $mounts = @(@{ volumeName = 'vlite-config'; mountPath = '/run/vlite' })
+    if ($mountsData) {
+        $volumes += New-VLiteHaWriterDataVolume $Config
+        $mounts += @{ volumeName = 'vlite-data'; mountPath = '/data' }
+    }
+    $identityAssignments = @{}
+    $identityAssignments[$Config.WriterIdentityId] = @{}
+    @{
+        name = $name
+        location = $Config.Location
+        tags = @{
+            vliteHaDeployment = $Config.DeploymentId
+            vliteHaRole = 'maintenance'
+            vliteHaProduction = 'false'
+            vliteHaStorage = 'unqualified-azure-files'
+        }
+        identity = @{ type = 'UserAssigned'; userAssignedIdentities = $identityAssignments }
+        properties = @{
+            environmentId = $EnvironmentId
+            workloadProfileName = $Config.WorkloadProfileName
+            configuration = @{
+                triggerType = 'Manual'
+                replicaTimeout = [int]$values.MaintenanceReplicaTimeoutSeconds
+                replicaRetryLimit = 0
+                manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
+                secrets = @(@{ name = $secretName; value = $projection })
+            }
+            template = @{
+                volumes = $volumes
+                containers = @(@{
+                    name = 'vlite'
+                    image = $Config.Image
+                    command = @('/usr/local/bin/vlite-server')
+                    args = @('maintenance', $Phase, '--target-file', '/run/vlite/archive-target.json',
+                        '--operation-id', $OperationId) + $phaseArgs
+                    env = @()
+                    resources = @{ cpu = [double]$Config.MaintenanceCpu; memory = $Config.MaintenanceMemory }
+                    volumeMounts = $mounts
                 })
             }
         }
