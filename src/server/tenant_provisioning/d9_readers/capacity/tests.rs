@@ -138,6 +138,7 @@ fn authority(memory: &Memory, epoch: u64, transferred: bool, writer: Option<&str
         head: None,
         claimed_unix_ms: writer.map(|_| CLAIMED),
         writer_profile: Some(WriterProfile::DisposableV1),
+        maintenance: None,
     };
     record.validate().unwrap();
     memory.set_raw(

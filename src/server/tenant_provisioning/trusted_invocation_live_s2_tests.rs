@@ -212,6 +212,7 @@ impl S2 {
             head: None,
             claimed_unix_ms: Some(CLAIMED),
             writer_profile: Some(WriterProfile::DisposableV1),
+            maintenance: None,
         };
         record.validate().unwrap();
         self.put_authority("authority.json", &serde_json::to_vec(&record).unwrap());

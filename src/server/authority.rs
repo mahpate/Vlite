@@ -65,6 +65,67 @@ fn present_profile<'de, D: serde::Deserializer<'de>>(
     WriterProfile::deserialize(deserializer).map(Some)
 }
 
+/// Offline maintenance handoff state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum MaintenanceState {
+    /// The writer is fenced and no writer may claim; the job owns the file.
+    Frozen,
+    /// The job installed `database_sha256` at `sequence`; exactly one
+    /// startup may claim with that file instead of restoring the base.
+    Ready,
+}
+
+/// Which file a `Ready` handoff installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum MaintenanceOutcome {
+    /// The verified identity-preserving compaction candidate.
+    Compacted,
+    /// The original frozen source (aborted maintenance).
+    Original,
+}
+
+/// An offline maintenance handoff on the authority record. Present only
+/// while no writer holds the record; [`AuthorityStore::claim`] refuses it
+/// and only [`AuthorityStore::claim_maintenance`] consumes a `Ready` one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Maintenance {
+    pub operation_id: String,
+    pub state: MaintenanceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<MaintenanceOutcome>,
+}
+
+impl Maintenance {
+    fn valid(&self, base: Option<&HeadRef>) -> bool {
+        let id = self.operation_id.len() == 32 && lower_hex(self.operation_id.as_bytes());
+        id && match self.state {
+            MaintenanceState::Frozen => {
+                self.sequence.is_none() && self.database_sha256.is_none() && self.outcome.is_none()
+            }
+            MaintenanceState::Ready => {
+                self.outcome.is_some()
+                    && self.database_sha256.as_deref().is_some_and(is_sha256)
+                    && self
+                        .sequence
+                        .is_some_and(|s| base.is_none_or(|base| s >= base.sequence))
+            }
+        }
+    }
+}
+
+fn present_maintenance<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Maintenance>, D::Error> {
+    Maintenance::deserialize(deserializer).map(Some)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +151,14 @@ pub(super) struct Record {
         deserialize_with = "present_profile"
     )]
     pub writer_profile: Option<WriterProfile>,
+    /// Offline maintenance handoff; absent otherwise, so records without
+    /// maintenance keep their bytes and older binaries refuse a marked one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_maintenance"
+    )]
+    pub maintenance: Option<Maintenance>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -114,6 +183,14 @@ impl Record {
                 .base
                 .as_ref()
                 .is_some_and(|base| !base.valid() || base.epoch >= self.epoch || self.epoch == 1)
+        {
+            return Err(AuthorityError::Invalid);
+        }
+        if let Some(maintenance) = &self.maintenance
+            && (self.writer_id.is_some()
+                || self.phase != Phase::Recovering
+                || self.writer_profile.is_some()
+                || !maintenance.valid(self.base.as_ref()))
         {
             return Err(AuthorityError::Invalid);
         }
@@ -313,6 +390,7 @@ impl AuthorityStore {
             head: None,
             claimed_unix_ms: None,
             writer_profile: profile,
+            maintenance: None,
         };
         let bytes = Self::encode(&record)?;
         match self.store.put(&self.key, &bytes, Cond::Create) {
@@ -331,6 +409,33 @@ impl AuthorityStore {
         prepared: &Observed,
         now_ms: u64,
     ) -> Result<(Claim, Observed), AuthorityError> {
+        if prepared.record.maintenance.is_some() {
+            return Err(AuthorityError::Invalid);
+        }
+        self.claim_clearing(prepared, now_ms)
+    }
+
+    /// Claims a record whose `Ready` maintenance handoff is `operation_id`,
+    /// consuming it in the same CAS: the handoff is single-use.
+    pub fn claim_maintenance(
+        &self,
+        prepared: &Observed,
+        operation_id: &str,
+        now_ms: u64,
+    ) -> Result<(Claim, Observed), AuthorityError> {
+        match &prepared.record.maintenance {
+            Some(m) if m.state == MaintenanceState::Ready && m.operation_id == operation_id => {
+                self.claim_clearing(prepared, now_ms)
+            }
+            _ => Err(AuthorityError::Invalid),
+        }
+    }
+
+    fn claim_clearing(
+        &self,
+        prepared: &Observed,
+        now_ms: u64,
+    ) -> Result<(Claim, Observed), AuthorityError> {
         prepared.record.validate()?;
         if prepared.record.writer_id.is_some() || prepared.record.phase != Phase::Recovering {
             return Err(AuthorityError::Invalid);
@@ -344,6 +449,7 @@ impl AuthorityStore {
         record.writer_id = Some(claim.writer_id.clone());
         record.revision.clone_from(&claim.revision);
         record.claimed_unix_ms = Some(now_ms);
+        record.maintenance = None;
         let bytes = Self::encode(&record)?;
         let observed = match self
             .store
@@ -490,6 +596,9 @@ impl AuthorityStore {
         if current.record.epoch != expected_epoch || current.record.revision != expected_revision {
             return Err(AuthorityError::Invalid);
         }
+        if current.record.maintenance.is_some() {
+            return Err(AuthorityError::Invalid);
+        }
         let mut record = current.record.clone();
         record.epoch = record.epoch.checked_add(1).ok_or(AuthorityError::Invalid)?;
         record.base = record.head.take().or(record.base);
@@ -529,6 +638,9 @@ impl AuthorityStore {
         candidate: &Record,
     ) -> Result<Observed, AuthorityError> {
         current.record.validate()?;
+        if current.record.maintenance.is_some() {
+            return Err(AuthorityError::Invalid);
+        }
         let mut successor = current.record.clone();
         successor.epoch = successor
             .epoch
@@ -561,6 +673,116 @@ impl AuthorityStore {
             },
             Err(_) => Err(AuthorityError::Unavailable),
         }
+    }
+
+    /// Conditional write of a maintenance successor of `current`. An unknown
+    /// outcome counts only on the exact bytes read back; otherwise it is
+    /// `Unresolved` (the caller re-reads and matches its operation ID).
+    fn put_maintenance(&self, current: &Observed, record: Record) -> Result<Observed, AuthorityError> {
+        let bytes = Self::encode(&record)?;
+        match self
+            .store
+            .put(&self.key, &bytes, Cond::Match(&current.etag))
+        {
+            Ok(etag) => Ok(Observed { record, etag }),
+            Err(StoreError::Conflict) => Err(AuthorityError::Lost),
+            Err(StoreError::Unknown(_)) => match self.readback(&bytes)? {
+                (observed, true) => Ok(observed),
+                (_, false) => Err(AuthorityError::Unresolved),
+            },
+            Err(_) => Err(AuthorityError::Unavailable),
+        }
+    }
+
+    /// Starts offline maintenance: a transfer (E+1, the head frozen as the
+    /// base, no writer) that also records a `Frozen` handoff, so the epoch
+    /// fences the serving writer and no startup can claim until the job
+    /// marks it `Ready`. Disposable targets and an existing handoff refuse.
+    pub fn maintenance_freeze(
+        &self,
+        current: &Observed,
+        expected_epoch: u64,
+        expected_revision: &str,
+        operation_id: &str,
+    ) -> Result<Observed, AuthorityError> {
+        current.record.validate()?;
+        if current.record.epoch != expected_epoch
+            || current.record.revision != expected_revision
+            || current.record.maintenance.is_some()
+            || current.record.writer_profile.is_some()
+        {
+            return Err(AuthorityError::Invalid);
+        }
+        let mut record = current.record.clone();
+        record.epoch = record.epoch.checked_add(1).ok_or(AuthorityError::Invalid)?;
+        record.base = record.head.take().or(record.base);
+        record.writer_id = None;
+        record.phase = Phase::Recovering;
+        record.revision = Self::fresh_id()?;
+        record.claimed_unix_ms = None;
+        record.maintenance = Some(Maintenance {
+            operation_id: operation_id.into(),
+            state: MaintenanceState::Frozen,
+            sequence: None,
+            database_sha256: None,
+            outcome: None,
+        });
+        self.put_maintenance(current, record)
+    }
+
+    /// Marks `operation_id` `Ready` with the installed file. Allowed from
+    /// `Frozen` or (to switch outcome before any claim) from `Ready`; an
+    /// identical `Ready` is returned unchanged, so a resumed job converges.
+    pub fn maintenance_ready(
+        &self,
+        current: &Observed,
+        operation_id: &str,
+        sequence: u64,
+        database_sha256: &str,
+        outcome: MaintenanceOutcome,
+    ) -> Result<Observed, AuthorityError> {
+        current.record.validate()?;
+        let ready = Maintenance {
+            operation_id: operation_id.into(),
+            state: MaintenanceState::Ready,
+            sequence: Some(sequence),
+            database_sha256: Some(database_sha256.into()),
+            outcome: Some(outcome),
+        };
+        match &current.record.maintenance {
+            Some(m) if *m == ready => return Ok(current.clone()),
+            Some(m) if m.operation_id == operation_id => {}
+            _ => return Err(AuthorityError::Invalid),
+        }
+        let mut record = current.record.clone();
+        record.revision = Self::fresh_id()?;
+        record.maintenance = Some(ready);
+        self.put_maintenance(current, record)
+    }
+
+    /// Abandons `operation_id` without its file: E+1 and no handoff, so the
+    /// next startup restores the archived base as after any failover. Any
+    /// writes after that base are lost; operators use this only when the
+    /// frozen file itself cannot be recovered.
+    pub fn maintenance_discard(
+        &self,
+        current: &Observed,
+        operation_id: &str,
+    ) -> Result<Observed, AuthorityError> {
+        current.record.validate()?;
+        if current
+            .record
+            .maintenance
+            .as_ref()
+            .is_none_or(|m| m.operation_id != operation_id)
+        {
+            return Err(AuthorityError::Invalid);
+        }
+        let mut record = current.record.clone();
+        record.epoch = record.epoch.checked_add(1).ok_or(AuthorityError::Invalid)?;
+        record.revision = Self::fresh_id()?;
+        record.maintenance = None;
+        self.put_maintenance(current, record)
     }
 }
 
@@ -1430,5 +1652,183 @@ mod tests {
             Err(StoreError::Conflict)
         ));
         assert_eq!(store.read().unwrap().record.head, Some(head(1, 11)));
+    }
+
+    const OP: &str = "0123456789abcdef0123456789abcdef";
+
+    fn frozen(store: &AuthorityStore) -> (Claim, Observed) {
+        let (claim, served) = serving(store);
+        let frozen = store
+            .maintenance_freeze(&served, 1, &served.record.revision, OP)
+            .unwrap();
+        (claim, frozen)
+    }
+
+    #[test]
+    fn maintenance_freeze_fences_the_writer_and_blocks_every_claim() {
+        let (_, store) = setup();
+        let (claim, frozen) = frozen(&store);
+        assert_eq!(frozen.record.epoch, 2);
+        assert_eq!(frozen.record.base, Some(head(1, 10)));
+        assert!(frozen.record.head.is_none() && frozen.record.writer_id.is_none());
+        assert_eq!(frozen.record.phase, Phase::Recovering);
+        assert_eq!(store.read().unwrap(), frozen);
+        assert!(matches!(
+            store.verify_writer(&claim),
+            Err(AuthorityError::Fenced { observed_epoch: 2 })
+        ));
+        assert!(matches!(store.claim(&frozen, 1), Err(AuthorityError::Invalid)));
+        assert!(matches!(
+            store.claim_maintenance(&frozen, OP, 1),
+            Err(AuthorityError::Invalid)
+        ));
+        assert!(matches!(
+            store.prepare_transfer(&frozen, 2, &frozen.record.revision),
+            Err(AuthorityError::Invalid)
+        ));
+        let mut successor = frozen.record.clone();
+        successor.epoch = 3;
+        successor.revision = "f".repeat(32);
+        assert!(matches!(
+            store.transfer_exact(&frozen, &successor),
+            Err(AuthorityError::Invalid)
+        ));
+        assert!(matches!(
+            store.maintenance_freeze(&frozen, 2, &frozen.record.revision, OP),
+            Err(AuthorityError::Invalid)
+        ));
+        assert_eq!(store.read().unwrap(), frozen);
+    }
+
+    #[test]
+    fn maintenance_ready_claim_is_single_use_and_clears_the_handoff() {
+        let (memory, store) = setup();
+        let (_, frozen) = frozen(&store);
+        let sha = "d".repeat(64);
+        assert!(matches!(
+            store.maintenance_ready(&frozen, &"9".repeat(32), 10, &sha, MaintenanceOutcome::Compacted),
+            Err(AuthorityError::Invalid)
+        ));
+        assert!(matches!(
+            store.maintenance_ready(&frozen, OP, 9, &sha, MaintenanceOutcome::Compacted),
+            Err(AuthorityError::Unavailable | AuthorityError::Invalid)
+        ));
+        let ready = store
+            .maintenance_ready(&frozen, OP, 10, &sha, MaintenanceOutcome::Compacted)
+            .unwrap();
+        assert_eq!(ready.record.epoch, 2);
+        let again = store
+            .maintenance_ready(&ready, OP, 10, &sha, MaintenanceOutcome::Compacted)
+            .unwrap();
+        assert_eq!(again, ready);
+        assert!(matches!(store.claim(&ready, 1), Err(AuthorityError::Invalid)));
+        assert!(matches!(
+            store.claim_maintenance(&ready, &"9".repeat(32), 1),
+            Err(AuthorityError::Invalid)
+        ));
+        let (claim, claimed) = store.claim_maintenance(&ready, OP, 7).unwrap();
+        assert!(claimed.record.maintenance.is_none());
+        assert_eq!(claim.epoch, 2);
+        assert!(!String::from_utf8(memory.raw(KEY).unwrap()).unwrap().contains("maintenance"));
+        assert!(matches!(
+            store.claim_maintenance(&ready, OP, 8),
+            Err(AuthorityError::Lost)
+        ));
+        assert_eq!(store.verify_writer(&claim).unwrap(), claimed);
+    }
+
+    #[test]
+    fn maintenance_ready_can_switch_to_the_original_before_any_claim() {
+        let (_, store) = setup();
+        let (_, frozen) = frozen(&store);
+        let ready = store
+            .maintenance_ready(&frozen, OP, 12, &"d".repeat(64), MaintenanceOutcome::Compacted)
+            .unwrap();
+        let original = store
+            .maintenance_ready(&ready, OP, 12, &"e".repeat(64), MaintenanceOutcome::Original)
+            .unwrap();
+        let m = original.record.maintenance.unwrap();
+        assert_eq!(m.outcome, Some(MaintenanceOutcome::Original));
+        assert_eq!(m.database_sha256.as_deref(), Some("e".repeat(64).as_str()));
+    }
+
+    #[test]
+    fn maintenance_discard_bumps_the_epoch_and_restores_the_base_path() {
+        let (_, store) = setup();
+        let (_, frozen) = frozen(&store);
+        assert!(matches!(
+            store.maintenance_discard(&frozen, &"9".repeat(32)),
+            Err(AuthorityError::Invalid)
+        ));
+        let discarded = store.maintenance_discard(&frozen, OP).unwrap();
+        assert_eq!(discarded.record.epoch, 3);
+        assert!(discarded.record.maintenance.is_none());
+        assert_eq!(discarded.record.base, Some(head(1, 10)));
+        store.claim(&discarded, 1).unwrap();
+    }
+
+    #[test]
+    fn maintenance_unknown_outcomes_resolve_by_exact_readback() {
+        let (memory, store) = setup();
+        let (_, served) = serving(&store);
+        memory.fault(Op::Put, KEY, Fault::After, 0, 1);
+        let frozen = store
+            .maintenance_freeze(&served, 1, &served.record.revision, OP)
+            .unwrap();
+        assert_eq!(store.read().unwrap(), frozen);
+        memory.fault(Op::Put, KEY, Fault::Before, 0, 1);
+        assert!(matches!(
+            store.maintenance_ready(&frozen, OP, 10, &"d".repeat(64), MaintenanceOutcome::Original),
+            Err(AuthorityError::Unresolved)
+        ));
+        assert_eq!(store.read().unwrap(), frozen);
+    }
+
+    #[test]
+    fn maintenance_field_is_strict() {
+        let (memory, store) = setup();
+        let (_, frozen) = frozen(&store);
+        let good: serde_json::Value = serde_json::from_slice(&memory.raw(KEY).unwrap()).unwrap();
+        assert_eq!(good["maintenance"]["state"], "frozen");
+        for (pointer, value) in [
+            ("maintenance", serde_json::Value::Null),
+            ("maintenance/operation_id", serde_json::json!("ABC")),
+            ("maintenance/state", serde_json::json!("done")),
+            ("maintenance/extra", serde_json::json!(1)),
+            ("maintenance/sequence", serde_json::json!(10)),
+            ("writer_id", serde_json::json!("f".repeat(32))),
+        ] {
+            let mut bad = good.clone();
+            let (parent, leaf) = pointer.rsplit_once('/').unwrap_or(("", pointer));
+            let target = if parent.is_empty() { &mut bad } else { &mut bad[parent] };
+            target[leaf] = value;
+            memory.set_raw(KEY, &serde_json::to_vec(&bad).unwrap());
+            assert!(matches!(store.read(), Err(AuthorityError::Invalid)), "{pointer}");
+        }
+        let mut stale = good.clone();
+        stale["maintenance"] = serde_json::json!({
+            "operation_id": OP, "state": "ready", "sequence": 9,
+            "database_sha256": "d".repeat(64), "outcome": "compacted"});
+        memory.set_raw(KEY, &serde_json::to_vec(&stale).unwrap());
+        assert!(matches!(store.read(), Err(AuthorityError::Invalid)), "below base");
+        memory.set_raw(KEY, &serde_json::to_vec(&good).unwrap());
+        assert_eq!(store.read().unwrap().record, frozen.record);
+    }
+
+    #[test]
+    fn maintenance_refuses_disposable_targets() {
+        let (_, store) = setup();
+        let created = store
+            .create_profiled(
+                "installation",
+                "scope",
+                "0123456789abcdef",
+                Some(WriterProfile::DisposableV1),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.maintenance_freeze(&created, 1, &created.record.revision, OP),
+            Err(AuthorityError::Invalid)
+        ));
     }
 }

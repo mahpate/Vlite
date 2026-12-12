@@ -273,6 +273,7 @@ impl World {
             }),
             claimed_unix_ms: Some(42),
             writer_profile: None,
+            maintenance: None,
         };
         initial.validate().unwrap();
         memory.set_raw(
