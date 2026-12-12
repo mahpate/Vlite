@@ -91,8 +91,8 @@ impl ReaderApplyConfig {
                 "follower_dir must be absolute without dot components",
             ));
         }
-        if !(1..=cloud::MAX_DATABASE_BYTES).contains(&config.capacity_bytes) {
-            return Err(invalid("capacity_bytes must be between 1 and 1073741824"));
+        if config.capacity_bytes == 0 {
+            return Err(invalid("capacity_bytes must be positive"));
         }
         if !(1..=3_600_000).contains(&config.staleness_bound_ms) {
             return Err(invalid("staleness_bound_ms must be between 1 and 3600000"));
@@ -128,15 +128,18 @@ struct State {
     served: usize,
     released: bool,
     strict_head: Option<crate::server::authority::HeadRef>,
+    record: Record,
+    manifest: Manifest,
+    ha: Option<HaIdentity>,
+    pin: String,
+    reset_standby: bool,
+    retired_pins: Vec<(String, String)>,
 }
 
 struct Follower {
     sets: Sets,
     config: ReaderApplyConfig,
-    record: Record,
-    manifest: Manifest,
-    ha: Option<HaIdentity>,
-    pin: String,
+    pin_reason: String,
     slots: [PathBuf; 2],
     progress: Arc<Progress>,
     state: Mutex<State>,
@@ -553,16 +556,19 @@ impl ReaderApply {
             inner: Arc::new(Follower {
                 sets,
                 config,
-                record: fetched.record,
-                manifest: fetched.manifest,
-                ha: authority.and(fetched.ha),
-                pin: pin.id,
+                pin_reason: reason,
                 slots: dirs.map(|dir| dir.join("database.vlite")),
                 progress,
                 state: Mutex::new(State {
                     served: 0,
                     released: false,
                     strict_head,
+                    record: fetched.record,
+                    manifest: fetched.manifest,
+                    ha: authority.and(fetched.ha),
+                    pin: pin.id,
+                    reset_standby: false,
+                    retired_pins: Vec::new(),
                 }),
             }),
             worker: None,
@@ -669,17 +675,185 @@ fn release(sets: &Sets, isolated: bool, set: &str, pin: &str, now: u64) -> bool 
 }
 
 impl Follower {
+    /// Only the unserved slot is disposable. Keep the old baseline and pin
+    /// until the new copy is verified against the same authority observation.
+    fn rollover(
+        &self,
+        service: &Service,
+        state: &mut State,
+        authority: &crate::server::authority::Observed,
+        anchor: Duration,
+        now: u64,
+    ) -> Result<Step, ApiError> {
+        use crate::server::authority::Phase;
+        let refused = || {
+            error(
+                "reader_apply_reseed_required",
+                "rollover requires a nonregressing full baseline of the same claim",
+            )
+        };
+        let head = authority.record.head.as_ref().ok_or_else(refused)?;
+        let identity = state.ha.as_ref().ok_or_else(refused)?;
+        identity.check_scope(&state.manifest.installation_id, &authority.record)?;
+        if authority.record.phase != Phase::Serving
+            || authority.record.epoch != identity.epoch
+            || authority.record.writer_id.as_ref() != Some(&identity.writer_id)
+            || head.epoch != identity.epoch
+            || head.sequence < self.progress.applied().0
+        {
+            return Err(refused());
+        }
+        if let Some(target) = &self.config.enrollment_target {
+            target.resolve(&self.sets, Some(authority))?;
+        }
+        let pin = if self.config.isolated_pins {
+            self.sets.pin_reader(&head.set_id, &self.pin_reason, now)?
+        } else {
+            self.sets
+                .pin(&head.set_id, &self.pin_reason, PinKind::Operation, now)?
+        };
+        let standby = 1 - state.served;
+        // A failed fetch may leave an incomplete standby. The next ordinary
+        // follow must restore it from the intact served generation first.
+        state.reset_standby = true;
+        let prepared = (|| {
+            let dir = self.slots[standby].parent().expect("slot directory");
+            let meta = fs::symlink_metadata(dir).map_err(io_error)?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(error(
+                    "reader_apply_invalid",
+                    "a follower slot is not a real directory",
+                ));
+            }
+            fs::remove_dir_all(dir).map_err(io_error)?;
+            cloud::create_private_subdir(dir).map_err(io_error)?;
+            let fetched =
+                self.sets
+                    .fetch_with(&head.set_id, &pin.id, dir, self.config.capacity_bytes)?;
+            let ha = fetched.ha.as_ref().ok_or_else(refused)?;
+            if fetched.record.manifest_sha256 != head.manifest_sha256
+                || fetched.manifest.installation_id != state.manifest.installation_id
+                || ha != identity
+                || fetched.manifest.source_lineage != state.manifest.source_lineage
+                || fetched.manifest.database.commits < self.progress.applied().0
+            {
+                return Err(refused());
+            }
+            let followed = self.sets.follow_archive_ha(
+                &fetched.record,
+                &fetched.manifest,
+                &fetched.database,
+                head,
+            )?;
+            let sequence = match followed {
+                Follow::Applied { sequence, .. } | Follow::Current { sequence } => sequence,
+                Follow::Reseed(reason) => {
+                    return Err(error("reader_apply_reseed_required", reason));
+                }
+            };
+            let verification = crate::maintenance::verify(&fetched.database)
+                .map_err(|e| error("reader_apply_verify_failed", e.to_string()))?;
+            if sequence != head.sequence
+                || verification.inspection.commits != sequence
+                || verification.inspection.incomplete_tail_bytes != 0
+            {
+                return Err(error(
+                    "reader_apply_verify_failed",
+                    "rollover copy differs from selected head",
+                ));
+            }
+            if verification.bytes > self.config.capacity_bytes {
+                return Err(error(
+                    "reader_capacity_exceeded",
+                    "the follower exceeds its capacity ceiling",
+                ));
+            }
+            let next = Database::open_read_only(&fetched.database)
+                .map_err(|e| error("reader_apply_open_failed", e.to_string()))?;
+            if next.lineage().map(cloud::lineage_hex).as_ref() != Some(&identity.lineage) {
+                return Err(refused());
+            }
+            if let Some(target) = &self.config.enrollment_target {
+                target.validate(&self.config.target_file)?;
+            }
+            let current = self.sets.read_authority()?.ok_or_else(refused)?;
+            if current.etag != authority.etag || current.record != authority.record {
+                return Err(error(
+                    "reader_apply_authority_moved",
+                    "authority moved during rollover preparation",
+                ));
+            }
+            service
+                .swap_reader_generation(next)
+                .map_err(|e| error("reader_apply_swap_failed", e.to_string()))?;
+            Ok((fetched, sequence))
+        })();
+        let (fetched, sequence) = match prepared {
+            Ok(value) => value,
+            Err(error) => {
+                if !release(
+                    &self.sets,
+                    self.config.isolated_pins,
+                    &head.set_id,
+                    &pin.id,
+                    now,
+                ) {
+                    state.retired_pins.push((head.set_id.clone(), pin.id));
+                }
+                return Err(error);
+            }
+        };
+        let old_set = std::mem::replace(&mut state.record, fetched.record).set_id;
+        let old_pin = std::mem::replace(&mut state.pin, pin.id);
+        state.manifest = fetched.manifest;
+        state.ha = fetched.ha;
+        state.served = standby;
+        state.strict_head = self.config.enrollment_target.as_ref().map(|_| head.clone());
+        if !self
+            .progress
+            .publish(sequence, Some(head.epoch), anchor, now)
+        {
+            self.progress.hold(sequence, Some(head.epoch));
+            log_clock_invalid();
+        }
+        if !release(
+            &self.sets,
+            self.config.isolated_pins,
+            &old_set,
+            &old_pin,
+            now,
+        ) {
+            state.retired_pins.push((old_set, old_pin));
+        }
+        log_stderr(
+            "info",
+            "reader_apply",
+            json!({
+                "event":"reader_apply_rollover","set_id":head.set_id,"sequence":sequence
+            })
+            .to_string(),
+        );
+        Ok(Step::Swapped)
+    }
+
     fn release(&self, now: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.release_retired(&mut state, now);
         if !state.released {
             state.released = release(
                 &self.sets,
                 self.config.isolated_pins,
-                &self.record.set_id,
-                &self.pin,
+                &state.record.set_id,
+                &state.pin,
                 now,
             );
         }
+    }
+
+    fn release_retired(&self, state: &mut State, now: u64) {
+        state
+            .retired_pins
+            .retain(|(set, pin)| !release(&self.sets, self.config.isolated_pins, set, pin, now));
     }
 
     fn step(&self, service: &Service, now: u64) -> Step {
@@ -687,6 +861,7 @@ impl Follower {
         if self.progress.failure().is_some() || state.released {
             return Step::Stopped;
         }
+        self.release_retired(&mut state, now);
         // Anchored before the authoritative read: the reads, apply and swap
         // of this step consume the staleness bound.
         let Some(anchor) = self.progress.sample() else {
@@ -695,6 +870,33 @@ impl Follower {
         };
         let result = (|| {
             let authority = self.sets.read_authority()?;
+            if authority
+                .as_ref()
+                .and_then(|a| a.record.head.as_ref())
+                .is_some_and(|head| head.set_id != state.record.set_id)
+            {
+                return match self.rollover(
+                    service,
+                    &mut state,
+                    authority.as_ref().expect("checked authority"),
+                    anchor,
+                    now,
+                ) {
+                    Ok(step) => Ok(step),
+                    Err(error) => {
+                        log_stderr(
+                            "warn",
+                            "reader_apply",
+                            json!({
+                                "event":"reader_apply_rollover_refused",
+                                "code":error.code,"reason":error.message
+                            })
+                            .to_string(),
+                        );
+                        Ok(Step::Retry)
+                    }
+                };
+            }
             if let Some(target) = &self.config.enrollment_target {
                 if authority.as_ref().is_some_and(|observed| {
                     observed.record.phase == crate::server::authority::Phase::Recovering
@@ -710,7 +912,7 @@ impl Follower {
                     )?;
                 }
             }
-            if self.ha.is_some() && authority.is_none() {
+            if state.ha.is_some() && authority.is_none() {
                 return Err(crate::server::authority::AuthorityError::Missing.into());
             }
             let head = authority
@@ -736,7 +938,7 @@ impl Follower {
                 })
                 .transpose()?;
             if let Some(head) = head {
-                if head.set_id != self.record.set_id {
+                if head.set_id != state.record.set_id {
                     return Err(error(
                         "reader_apply_reseed_required",
                         "a newer published set needs a re-seed",
@@ -748,9 +950,9 @@ impl Follower {
                         "the archive head moved backwards",
                     ));
                 }
-                if let Some(identity) = &self.ha {
+                if let Some(identity) = &state.ha {
                     identity.check_scope(
-                        &self.manifest.installation_id,
+                        &state.manifest.installation_id,
                         &authority.as_ref().expect("head has an authority").record,
                     )?;
                 }
@@ -763,7 +965,7 @@ impl Follower {
                     .find(|record| record.state == SetState::Published);
                 if newest.is_some_and(|record| {
                     (record.created_unix_ms, &record.set_id)
-                        > (self.record.created_unix_ms, &self.record.set_id)
+                        > (state.record.created_unix_ms, &state.record.set_id)
                 }) {
                     return Err(error(
                         "reader_apply_reseed_required",
@@ -775,7 +977,7 @@ impl Follower {
                     .iter()
                     .filter_map(|set| set.record.as_ref())
                     .any(|record| {
-                        record.set_id == self.record.set_id && record.state == SetState::Published
+                        record.set_id == state.record.set_id && record.state == SetState::Published
                     })
                 {
                     return Err(error(
@@ -787,19 +989,54 @@ impl Follower {
             // Only an HA follower stamps. While the authority recovers, the
             // head is its base, whose epoch is below the record's, so a
             // gateway that already names the new epoch refuses the stamp.
-            let epoch = self.ha.as_ref().and(head).map(|head| head.epoch);
+            let epoch = state.ha.as_ref().and(head).map(|head| head.epoch);
             let standby = 1 - state.served;
+            if state.reset_standby {
+                let dir = self.slots[standby].parent().expect("slot directory");
+                match fs::symlink_metadata(dir) {
+                    Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                    Ok(_) => {
+                        return Err(error(
+                            "reader_apply_invalid",
+                            "a follower slot is not a real directory",
+                        ));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        cloud::create_private_subdir(dir).map_err(io_error)?;
+                    }
+                    Err(error) => return Err(io_error(error)),
+                }
+                let len = fs::metadata(&self.slots[state.served])
+                    .map_err(io_error)?
+                    .len();
+                cloud::check_restore_space(
+                    cloud::free_bytes(&self.config.follower_dir),
+                    len.saturating_add(cloud::RESTORE_SPACE_MARGIN),
+                )?;
+                match fs::remove_file(&self.slots[standby]) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_error(error)),
+                }
+                let mut input = fs::File::open(&self.slots[state.served]).map_err(io_error)?;
+                let mut output =
+                    cloud::create_private_file(&self.slots[standby]).map_err(io_error)?;
+                std::io::copy(&mut input, &mut output).map_err(io_error)?;
+                output.sync_all().map_err(io_error)?;
+                state.reset_standby = false;
+            }
             let followed = match head {
                 Some(head) => self.sets.follow_archive_ha(
-                    &self.record,
-                    &self.manifest,
+                    &state.record,
+                    &state.manifest,
                     &self.slots[standby],
                     head,
                 )?,
-                None => {
-                    self.sets
-                        .follow_archive(&self.record, &self.manifest, &self.slots[standby])?
-                }
+                None => self.sets.follow_archive(
+                    &state.record,
+                    &state.manifest,
+                    &self.slots[standby],
+                )?,
             };
             // A recovering authority's frozen base confirms nothing: what is
             // served is recorded, but the earlier anchor is kept.
@@ -871,7 +1108,7 @@ impl Follower {
                 "info",
                 "reader_apply",
                 json!({
-                    "event":"reader_apply_applied","set_id":self.record.set_id,
+                    "event":"reader_apply_applied","set_id":state.record.set_id,
                     "sequence":sequence,"segments":segments
                 })
                 .to_string(),
@@ -880,6 +1117,12 @@ impl Follower {
         })();
         match result {
             Ok(step) => step,
+            Err(error) if state.reset_standby => {
+                log_stderr("warn", "reader_apply", json!({
+                    "event":"reader_apply_rollover_retry","code":error.code,"reason":error.message
+                }).to_string());
+                Step::Retry
+            }
             Err(error)
                 if (error.status == StatusCode::SERVICE_UNAVAILABLE
                     && matches!(
@@ -901,8 +1144,8 @@ impl Follower {
                 state.released = release(
                     &self.sets,
                     self.config.isolated_pins,
-                    &self.record.set_id,
-                    &self.pin,
+                    &state.record.set_id,
+                    &state.pin,
                     now,
                 );
                 Step::Failed

@@ -3,6 +3,9 @@
 //! read-only while it advances a second one; a verified, advanced file is
 //! opened read-only and swapped in under the database write lock, so a read
 //! sees either the old generation or the new one, never a partial apply.
+//! A same-claim full baseline can replace the active set without enrollment:
+//! prepare and verify only the unserved slot, recheck authority, then swap
+//! and release the old pin. Refusals preserve the served copy and can retry.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -322,9 +325,18 @@ impl Service {
             }
         };
         match previous {
-            Ok(previous) => previous
-                .close()
-                .map_err(|error| std::io::Error::other(error.to_string())),
+            Ok(previous) => {
+                // Replacement has committed. A cleanup error must not make
+                // the follower discard the pin of the now-served generation.
+                if let Err(error) = previous.close() {
+                    log_stderr(
+                        "error",
+                        "reader_apply",
+                        json!({"event":"reader_apply_previous_close_failed","reason":error.to_string()}).to_string(),
+                    );
+                }
+                Ok(())
+            }
             Err((next, reason)) => refuse(next, reason),
         }
     }
@@ -1592,7 +1604,8 @@ pub(in crate::server) mod tests {
         }
         assert!(service.reader_stale(31_001));
         strict_successor(&env, &authority);
-        assert_eq!(apply.step(&service, 32_000), Step::Failed);
+        assert_eq!(apply.step(&service, 32_000), Step::Retry);
+        assert!(apply.progress().failure().is_none());
         assert_eq!(apply.progress().observation(), before);
         let owner = service.database.read().unwrap();
         assert!(owner.as_ref().unwrap().get(8).unwrap().is_none());
@@ -1954,6 +1967,10 @@ pub(in crate::server) mod tests {
         });
         std::fs::write(&file, valid.to_string()).unwrap();
         ReaderApplyConfig::load(&file, &served).unwrap();
+        let mut large = valid.clone();
+        large["capacity_bytes"] = json!(1073741825u64);
+        std::fs::write(&file, large.to_string()).unwrap();
+        ReaderApplyConfig::load(&file, &served).unwrap();
         let mut isolated = valid.clone();
         isolated["isolated_pins"] = json!(true);
         std::fs::write(&file, isolated.to_string()).unwrap();
@@ -1969,7 +1986,6 @@ pub(in crate::server) mod tests {
             ("unknown", json!("never-echo")),
             ("isolated_pins", json!("never-echo")),
             ("capacity_bytes", json!(0)),
-            ("capacity_bytes", json!(1073741825u64)),
             ("staleness_bound_ms", json!(0)),
             ("staleness_bound_ms", json!(3600001)),
             ("poll_interval_ms", json!(0)),
@@ -2697,15 +2713,19 @@ pub(in crate::server) mod tests {
                 "vlite/prod/authority.json",
                 &serde_json::to_vec(&current).unwrap(),
             );
-            assert_eq!(apply.step(&service, 2_000), Step::Failed);
             assert_eq!(
-                apply.progress().failure().as_deref(),
-                Some(if replaced {
-                    "a newer published set needs a re-seed"
-                } else {
-                    "the archive head moved backwards"
-                }),
+                apply.step(&service, 2_000),
+                if replaced { Step::Retry } else { Step::Failed }
             );
+            if replaced {
+                assert!(apply.progress().failure().is_none());
+                assert_eq!(env.pins(), 1);
+            } else {
+                assert_eq!(
+                    apply.progress().failure().as_deref(),
+                    Some("the archive head moved backwards")
+                );
+            }
         }
     }
 
@@ -2764,7 +2784,7 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
-    fn reader_apply_step_newer_set_fails_and_releases_pin() {
+    fn reader_apply_step_newer_set_without_authority_still_requires_reseed() {
         let env = setup();
         let apply = enroll(&env);
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
@@ -2775,6 +2795,295 @@ pub(in crate::server) mod tests {
             Some("a newer published set needs a re-seed")
         );
         assert_eq!(env.pins(), 0);
+    }
+
+    fn publish_rollover(
+        env: &Env,
+        authority: &crate::server::authority::AuthorityStore,
+        claim: &crate::server::authority::Claim,
+    ) -> cloud::HaManifest {
+        let current = authority.read().unwrap();
+        let mut manifest = env
+            .sets
+            .open_archive_ha_at(current.record.head.as_ref().unwrap())
+            .unwrap()
+            .manifest;
+        let uploads: Vec<_> = manifest
+            .manifest
+            .objects
+            .iter()
+            .map(|entry| {
+                cloud::Upload::bytes(
+                    if entry.role == cloud::ROLE_DATABASE {
+                        cloud::ROLE_DATABASE
+                    } else {
+                        cloud::ROLE_BUNDLE
+                    },
+                    env.data
+                        .raw(&format!(
+                            "vlite/prod/sets/{}/objects/{}",
+                            manifest.manifest.set_id, entry.sha256
+                        ))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        manifest.manifest.set_id = cloud::new_set_id(3_000).unwrap();
+        env.sets
+            .publish_ha(
+                authority,
+                claim,
+                &manifest,
+                &uploads,
+                3_000,
+                &cloud::fake::open,
+            )
+            .unwrap();
+        manifest
+    }
+
+    #[test]
+    fn reader_apply_rollover_success_and_equal_sequence() {
+        use crate::server::cloud_recovery::tests::checkpoint_ha;
+        for advance in [false, true] {
+            let (env, authority, claim) = setup_strict_ha();
+            let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            let old = std::fs::read(slot(&env, "reader-a")).unwrap();
+            let manifest = publish_rollover(&env, &authority, &claim);
+            if advance {
+                checkpoint_ha(&env, &authority, &claim, 5..=6);
+            }
+            assert_eq!(apply.step(&service, 3_000), Step::Swapped);
+            assert_eq!(std::fs::read(slot(&env, "reader-a")).unwrap(), old);
+            assert_eq!(apply.progress().applied().0, if advance { 6 } else { 4 });
+            let pins = env.sets.reader_pins().unwrap();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(pins[0].0, manifest.manifest.set_id);
+            assert!(apply.progress().failure().is_none());
+            checkpoint_ha(
+                &env,
+                &authority,
+                &claim,
+                if advance { 7..=8 } else { 5..=8 },
+            );
+            assert_eq!(apply.step(&service, 4_000), Step::Swapped);
+            assert!(
+                service
+                    .database
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .get(8)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn reader_apply_rollover_legacy_ha_and_repeated_sets() {
+        let (env, authority, claim) = crate::server::cloud_recovery::tests::setup_ha();
+        let apply = enroll(&env);
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        for _ in 0..2 {
+            let old = std::fs::read(slot(&env, "reader-a")).unwrap();
+            let manifest = publish_rollover(&env, &authority, &claim);
+            let served = service.clone();
+            env.data.hook(
+                Op::Get,
+                &manifest
+                    .manifest
+                    .objects
+                    .iter()
+                    .find(|entry| entry.role == cloud::ROLE_DATABASE)
+                    .unwrap()
+                    .sha256,
+                move || {
+                    assert!(
+                        served
+                            .database
+                            .read()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .get(4)
+                            .unwrap()
+                            .is_some()
+                    );
+                },
+            );
+            assert_eq!(apply.step(&service, 3_000), Step::Swapped);
+            assert_eq!(apply.progress().applied().0, 4);
+            assert_eq!(env.sets.reader_pins().unwrap().len(), 0);
+            let listing = env.sets.list().unwrap();
+            let pins: Vec<_> = listing
+                .sets
+                .iter()
+                .filter_map(|set| set.record.as_ref())
+                .filter(|record| !record.pins.is_empty())
+                .collect();
+            assert_eq!(pins.len(), 1);
+            assert_eq!(pins[0].set_id, manifest.manifest.set_id);
+            assert_eq!(std::fs::read(slot(&env, "reader-a")).unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn reader_apply_rollover_rejects_baseline_below_served_even_with_later_head() {
+        let (env, authority, claim) = setup_strict_ha();
+        let baseline = authority.read().unwrap().record;
+        crate::server::cloud_recovery::tests::checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let apply = strict_attempt(&env, strict_config(&env)).unwrap();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let before = apply.progress().observation();
+        // Model a stale publisher: bypass its own regression guard so the
+        // reader must independently reject the lower full baseline.
+        env.meta.set_raw(
+            "vlite/prod/authority.json",
+            &serde_json::to_vec(&baseline).unwrap(),
+        );
+        publish_rollover(&env, &authority, &claim);
+        crate::server::cloud_recovery::tests::checkpoint_ha(&env, &authority, &claim, 7..=8);
+        assert_eq!(apply.step(&service, 3_000), Step::Retry);
+        assert_eq!(apply.progress().observation(), before);
+        assert!(apply.progress().failure().is_none());
+        assert!(
+            service
+                .database
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get(6)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            service
+                .database
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get(8)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(env.sets.reader_pins().unwrap()[0].0, env.set_id);
+    }
+
+    #[test]
+    fn reader_apply_rollover_refusals_preserve_served_slot_and_retry() {
+        for case in [
+            "corrupt",
+            "capacity",
+            "space",
+            "moved",
+            "lineage",
+            "regression",
+        ] {
+            let (env, authority, claim) = setup_strict_ha();
+            let mut config = strict_config(&env);
+            if case == "capacity" {
+                config.capacity_bytes = std::fs::metadata(env.dir.path().join("source.vlite"))
+                    .unwrap()
+                    .len();
+            }
+            let apply = strict_attempt(&env, config).unwrap();
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            let before = apply.progress().observation();
+            let original_authority = authority.read().unwrap().record;
+            let old = std::fs::read(slot(&env, "reader-a")).unwrap();
+            let manifest = publish_rollover(&env, &authority, &claim);
+            let baseline = authority.read().unwrap();
+            if case == "capacity" {
+                crate::server::cloud_recovery::tests::checkpoint_ha(
+                    &env,
+                    &authority,
+                    &claim,
+                    5..=6,
+                );
+            } else if case == "corrupt" {
+                let entry = manifest
+                    .manifest
+                    .objects
+                    .iter()
+                    .find(|entry| entry.role == cloud::ROLE_DATABASE)
+                    .unwrap();
+                env.data.set_raw(
+                    &format!(
+                        "vlite/prod/sets/{}/objects/{}",
+                        manifest.manifest.set_id, entry.sha256
+                    ),
+                    b"corrupt",
+                );
+            } else if case == "moved" {
+                let (store, prefix) = env.sets.coordination();
+                let authority = crate::server::authority::AuthorityStore::new(store, prefix);
+                let sha = &manifest
+                    .manifest
+                    .objects
+                    .iter()
+                    .find(|entry| entry.role == cloud::ROLE_DATABASE)
+                    .unwrap()
+                    .sha256;
+                env.data.hook(Op::Get, sha, move || {
+                    let current = authority.read().unwrap();
+                    authority
+                        .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+                        .unwrap();
+                });
+            } else if case == "lineage" || case == "regression" {
+                let mut record = baseline.record.clone();
+                if case == "lineage" {
+                    record.lineage = "f".repeat(16);
+                } else {
+                    record.head.as_mut().unwrap().sequence = 3;
+                }
+                env.meta.set_raw(
+                    "vlite/prod/authority.json",
+                    &serde_json::to_vec(&record).unwrap(),
+                );
+            }
+            if case == "space" {
+                cloud::FREE_BYTES.with(|free| free.set(Some(Some(0))));
+            }
+            let result = apply.step(&service, 3_000);
+            cloud::FREE_BYTES.with(|free| free.set(None));
+            assert_eq!(result, Step::Retry, "{case}");
+            assert_eq!(apply.progress().observation(), before, "{case}");
+            assert!(apply.progress().failure().is_none(), "{case}");
+            assert_eq!(
+                std::fs::read(slot(&env, "reader-a")).unwrap(),
+                old,
+                "{case}"
+            );
+            assert_eq!(env.sets.reader_pins().unwrap().len(), 1, "{case}");
+            assert_eq!(env.sets.reader_pins().unwrap()[0].0, env.set_id, "{case}");
+            assert!(
+                service
+                    .database
+                    .read()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .get(6)
+                    .unwrap()
+                    .is_none()
+            );
+            if case == "space" {
+                assert_eq!(apply.step(&service, 4_000), Step::Swapped);
+            } else if case != "moved" {
+                env.meta.set_raw(
+                    "vlite/prod/authority.json",
+                    &serde_json::to_vec(&original_authority).unwrap(),
+                );
+                assert_eq!(apply.step(&service, 4_000), Step::Confirmed, "{case}");
+                assert!(apply.progress().failure().is_none(), "{case}");
+            }
+        }
     }
 
     #[test]
