@@ -626,4 +626,138 @@ mod tests {
         loaded.flags |= 0x4000;
         assert_eq!(scan(&loaded).unwrap_err().code, "unsupported_source");
     }
+
+    #[test]
+    fn public_identity_preserving_compaction_requires_ack_and_reclaims_space() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("frozen.vlite");
+        let mut db = Database::create(&source, 2).unwrap();
+        let payload = vec![b'x'; 4096];
+        for id in 1..=64 {
+            db.put(id, &[id as f32, 1.0], &payload).unwrap();
+        }
+        for id in 1..64 {
+            db.delete(id).unwrap();
+        }
+        let lineage = db.lineage().unwrap();
+        db.close().unwrap();
+        let source_bytes = std::fs::read(&source).unwrap();
+        let sequence = scan_path(&source).unwrap().unwrap().sequence;
+        let staging = dir.path().join("staging");
+        let candidate = dir.path().join("candidate.vlite");
+
+        assert!(matches!(
+            crate::maintenance::compact_identity_preserving(
+                &source,
+                &staging,
+                &candidate,
+                false
+            ),
+            Err(crate::maintenance::IdentityPreservingCompactionError::HistoryAcknowledgementRequired)
+        ));
+        assert!(!staging.exists());
+        assert!(!candidate.exists());
+
+        let report =
+            crate::maintenance::compact_identity_preserving(&source, &staging, &candidate, true)
+                .unwrap();
+        assert_eq!(report.lineage, lineage);
+        assert_eq!(report.sequence, sequence);
+        assert_eq!(report.history_floor_sequence, report.sequence);
+        assert_eq!(report.source_bytes, source_bytes.len() as u64);
+        assert!(report.candidate_bytes < report.source_bytes);
+        assert_eq!(
+            report.bytes_reclaimed,
+            report.source_bytes - report.candidate_bytes
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        let compacted = Database::open(&candidate).unwrap();
+        assert_eq!(compacted.lineage(), Some(lineage));
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted.get(64).unwrap().unwrap().payload, payload);
+        compacted.close().unwrap();
+    }
+
+    #[test]
+    fn public_identity_preserving_compaction_surfaces_source_refusals() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("ttl.vlite");
+        let mut db = Database::create(&source, 2).unwrap();
+        db.put_with_expiry(1, &[1.0, 1.0], b"x", &Metadata::new(), Some(1))
+            .unwrap();
+        db.close().unwrap();
+
+        let staging = dir.path().join("staging");
+        let candidate = dir.path().join("candidate.vlite");
+        assert!(matches!(
+            crate::maintenance::compact_identity_preserving(&source, &staging, &candidate, true),
+            Err(
+                crate::maintenance::IdentityPreservingCompactionError::SourceRefused {
+                    code: "ttl_compaction_unsupported",
+                    ..
+                }
+            )
+        ));
+        assert!(!staging.exists());
+        assert!(!candidate.exists());
+    }
+
+    #[test]
+    fn public_identity_preserving_compaction_rejects_aliased_output_paths() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("frozen.vlite");
+        Database::create(&source, 2).unwrap().close().unwrap();
+
+        let staging = dir.path().join("stage");
+        let aliased_candidate = dir.path().join("missing").join("..").join("stage");
+        assert!(matches!(
+            crate::maintenance::compact_identity_preserving(
+                &source,
+                &staging,
+                &aliased_candidate,
+                true
+            ),
+            Err(crate::maintenance::IdentityPreservingCompactionError::OutputPathConflict)
+        ));
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn public_identity_preserving_compaction_preserves_existing_outputs() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("frozen.vlite");
+        Database::create(&source, 2).unwrap().close().unwrap();
+        let staging = dir.path().join("staging");
+        let candidate = dir.path().join("candidate.vlite");
+        std::fs::write(&candidate, b"keep existing output").unwrap();
+
+        assert!(matches!(
+            crate::maintenance::compact_identity_preserving(&source, &staging, &candidate, true),
+            Err(crate::maintenance::IdentityPreservingCompactionError::OutputAlreadyExists(
+                path
+            )) if path == candidate
+        ));
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read(candidate).unwrap(), b"keep existing output");
+    }
+
+    #[test]
+    fn public_identity_preserving_compaction_reports_when_no_space_is_reclaimed() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("minimal.vlite");
+        let mut db = Database::create(&source, 2).unwrap();
+        db.put(1, &[1.0, 0.0], b"x").unwrap();
+        db.close().unwrap();
+
+        let result = crate::maintenance::compact_identity_preserving(
+            &source,
+            dir.path().join("staging"),
+            dir.path().join("candidate.vlite"),
+            true,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::maintenance::IdentityPreservingCompactionError::SpaceNotReclaimed { .. })
+        ));
+    }
 }

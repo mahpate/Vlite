@@ -1022,9 +1022,27 @@ cargo run --bin vlite-maintain -- restore backup.vlite restored.vlite
 cargo run --bin vlite-maintain -- compact vectors.vlite compact.vlite
 ```
 
+For a frozen format 5 file, the checked identity-preserving path converts to a
+new directory store and backs that up to a new single-file candidate:
+
+```text
+cargo run --bin vlite-maintain -- compact-identity-preserving frozen.vlite staging candidate.vlite --acknowledge-history-truncation
+```
+
+This command requires the explicit acknowledgement because feed history below
+the final sequence is truncated. It refuses unsupported source state, existing
+or aliased output paths, and candidates that do not reclaim space. The report
+confirms preserved lineage and sequence, the resulting history floor, and byte
+counts. The source remains untouched. The staging directory and candidate may
+remain after a failed operation, so inspect them before retrying. This is an
+offline file-copy operation only; it does not transfer maintenance authority
+or qualify live Azure Container Apps storage, failover or recovery.
+
 The library equivalents are `vlite::maintenance::{inspect, backup, restore,
 compact}`; `upgrade`, `verify` and `drill` serve opt-in v4 workflows (see
-[collections and advanced retrieval](CAPABILITIES.md)).
+[collections and advanced retrieval](CAPABILITIES.md). The checked API is
+`maintenance::compact_identity_preserving(frozen_source, staging_directory,
+candidate_file, acknowledge_history_truncation)`.
 
 - **Inspect** reports the format version, dimensions, live records, commit
   frames (a batch counts once), file bytes, valid-prefix bytes and

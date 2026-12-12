@@ -69,6 +69,216 @@ pub struct CompactionReport {
     pub output: Inspection,
 }
 
+/// Successful checked, identity-preserving copy-out compaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityPreservingCompactionReport {
+    pub lineage: u64,
+    pub sequence: u64,
+    /// Change-feed history below this sequence is not present in the candidate.
+    pub history_floor_sequence: u64,
+    pub source_bytes: u64,
+    pub candidate_bytes: u64,
+    pub bytes_reclaimed: u64,
+}
+
+/// A checked identity-preserving compaction refusal or failure.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum IdentityPreservingCompactionError {
+    HistoryAcknowledgementRequired,
+    OutputPathConflict,
+    OutputAlreadyExists(PathBuf),
+    SourceRefused {
+        code: &'static str,
+        detail: String,
+    },
+    CandidateMismatch(String),
+    Operation(Error),
+    SpaceNotReclaimed {
+        source_bytes: u64,
+        candidate_bytes: u64,
+    },
+}
+
+impl std::fmt::Display for IdentityPreservingCompactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HistoryAcknowledgementRequired => {
+                write!(
+                    f,
+                    "history_ack_required: acknowledge feed-history truncation"
+                )
+            }
+            Self::OutputPathConflict => {
+                write!(
+                    f,
+                    "output_path_conflict: source, staging and candidate paths must differ"
+                )
+            }
+            Self::OutputAlreadyExists(path) => {
+                write!(f, "output_exists: {} already exists", path.display())
+            }
+            Self::SourceRefused { code, detail } => write!(f, "{code}: {detail}"),
+            Self::CandidateMismatch(detail) => write!(f, "validation_failed: {detail}"),
+            Self::Operation(error) => write!(f, "{error}"),
+            Self::SpaceNotReclaimed {
+                source_bytes,
+                candidate_bytes,
+            } => write!(
+                f,
+                "space_not_reclaimed: source_bytes={source_bytes} candidate_bytes={candidate_bytes}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for IdentityPreservingCompactionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Operation(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+fn prospective_canonical_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::Normal(name) => {
+                let next = resolved.join(name);
+                match std::fs::canonicalize(&next) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => resolved = next,
+                    Err(error) => return Err(error),
+                }
+            }
+            _ => resolved.push(component.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
+fn paths_alias(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+/// Builds a fresh identity-preserving candidate from a closed, frozen v5
+/// single-file copy. The source and outputs must be distinct; both output
+/// paths must be new. This checked path refuses unsupported source state,
+/// validates the candidate's preserved logical state, and succeeds only when
+/// the candidate is smaller than the frozen source.
+///
+/// The caller must explicitly acknowledge that feed history below the final
+/// sequence is truncated. The source is never modified. The staging directory
+/// and candidate are not automatically removed if an operation fails.
+pub fn compact_identity_preserving(
+    frozen_source: impl AsRef<Path>,
+    staging_directory: impl AsRef<Path>,
+    candidate_file: impl AsRef<Path>,
+    acknowledge_history_truncation: bool,
+) -> std::result::Result<IdentityPreservingCompactionReport, IdentityPreservingCompactionError> {
+    if !acknowledge_history_truncation {
+        return Err(IdentityPreservingCompactionError::HistoryAcknowledgementRequired);
+    }
+
+    let frozen_source = frozen_source.as_ref();
+    let staging_directory = staging_directory.as_ref();
+    let candidate_file = candidate_file.as_ref();
+    if frozen_source == staging_directory
+        || frozen_source == candidate_file
+        || staging_directory == candidate_file
+    {
+        return Err(IdentityPreservingCompactionError::OutputPathConflict);
+    }
+    if frozen_source.is_dir() {
+        return Err(IdentityPreservingCompactionError::SourceRefused {
+            code: "unsupported_source",
+            detail: "source must be a frozen single-file database".into(),
+        });
+    }
+    for output in [staging_directory, candidate_file] {
+        let exists = match std::fs::symlink_metadata(output) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(IdentityPreservingCompactionError::Operation(Error::Io(
+                    error,
+                )));
+            }
+        };
+        if exists {
+            return Err(IdentityPreservingCompactionError::OutputAlreadyExists(
+                output.to_path_buf(),
+            ));
+        }
+    }
+    let frozen_identity = prospective_canonical_path(frozen_source)
+        .map_err(|error| IdentityPreservingCompactionError::Operation(Error::Io(error)))?;
+    let staging_identity = prospective_canonical_path(staging_directory)
+        .map_err(|error| IdentityPreservingCompactionError::Operation(Error::Io(error)))?;
+    let candidate_identity = prospective_canonical_path(candidate_file)
+        .map_err(|error| IdentityPreservingCompactionError::Operation(Error::Io(error)))?;
+    if paths_alias(&frozen_identity, &staging_identity)
+        || paths_alias(&frozen_identity, &candidate_identity)
+        || paths_alias(&staging_identity, &candidate_identity)
+    {
+        return Err(IdentityPreservingCompactionError::OutputPathConflict);
+    }
+
+    let transformed = match compaction::transform(frozen_source, staging_directory, candidate_file)
+    {
+        Ok(transformed) => transformed,
+        Err(compaction::TransformError::Refused(refusal)) => {
+            return Err(IdentityPreservingCompactionError::SourceRefused {
+                code: refusal.code,
+                detail: refusal.detail,
+            });
+        }
+        Err(compaction::TransformError::Mismatch(detail)) => {
+            return Err(IdentityPreservingCompactionError::CandidateMismatch(detail));
+        }
+        Err(compaction::TransformError::Failed(error)) => {
+            return Err(IdentityPreservingCompactionError::Operation(error));
+        }
+    };
+
+    let source_bytes = transformed.before.file_bytes;
+    let candidate_bytes = transformed.after.file_bytes;
+    if candidate_bytes >= source_bytes {
+        return Err(IdentityPreservingCompactionError::SpaceNotReclaimed {
+            source_bytes,
+            candidate_bytes,
+        });
+    }
+
+    Ok(IdentityPreservingCompactionReport {
+        lineage: transformed.before.lineage,
+        sequence: transformed.before.sequence,
+        history_floor_sequence: transformed.after.sequence,
+        source_bytes,
+        candidate_bytes,
+        bytes_reclaimed: source_bytes - candidate_bytes,
+    })
+}
+
 /// Read-only source under an exclusive lock. A directory store reads as its
 /// logical byte stream, so every tool accepts it (and `backup` packs it into
 /// a single file).
