@@ -1134,6 +1134,118 @@ fn step_is_persisted_before_dispatch_and_uncertain_until_settled() {
 }
 
 #[test]
+fn a_bound_name_admits_exactly_one_create_request_per_operation() {
+    let w = world();
+    let id = accepted_id(&w);
+    w.ops.claim(&id, "worker-a", None).unwrap();
+    let create = |digest: &[u8]| Action {
+        resource: APP.into(),
+        operation: aca::CREATE_APP.into(),
+        request_digest: sha(digest),
+        destructive: false,
+    };
+    assert_eq!(
+        w.ops
+            .record(&id, "worker-a", &create(b"profile-1"))
+            .unwrap(),
+        Decision::Dispatch(1)
+    );
+    w.ops.settle(&id, "worker-a", 1, "created").unwrap();
+    // A stale or changed profile must never PUT the spent name again, even
+    // after the first create settled or the app was deleted.
+    assert_eq!(
+        w.ops
+            .record(&id, "worker-a", &create(b"profile-2"))
+            .unwrap_err()
+            .code,
+        "create_name_spent"
+    );
+    let delete = Action {
+        resource: APP.into(),
+        operation: "delete-app".into(),
+        request_digest: sha(b"delete"),
+        destructive: true,
+    };
+    assert_eq!(
+        w.ops.record(&id, "worker-a", &delete).unwrap(),
+        Decision::Dispatch(2)
+    );
+    w.ops.settle(&id, "worker-a", 2, "deleted").unwrap();
+    for operation in [aca::CREATE_APP, aca::CREATE] {
+        let again = Action {
+            operation: operation.into(),
+            ..create(b"profile-3")
+        };
+        assert_eq!(
+            w.ops.record(&id, "worker-a", &again).unwrap_err().code,
+            "create_name_spent"
+        );
+    }
+    // The identical settled create is still only Settled, never re-sent.
+    assert_eq!(
+        w.ops
+            .record(&id, "worker-a", &create(b"profile-1"))
+            .unwrap(),
+        Decision::Settled(1)
+    );
+    // Another resource is unaffected.
+    let sibling = Action {
+        resource: format!("{APP}-reader"),
+        ..create(b"profile-1")
+    };
+    assert_eq!(
+        w.ops.record(&id, "worker-a", &sibling).unwrap(),
+        Decision::Dispatch(3)
+    );
+}
+
+#[test]
+fn racing_actuators_get_exactly_one_dispatch_and_a_superseded_fence_is_stale() {
+    let w = world();
+    let id = accepted_id(&w);
+    let fence = w.ops.claim(&id, "worker-a", None).unwrap();
+    let create = Action {
+        resource: APP.into(),
+        operation: aca::CREATE_APP.into(),
+        request_digest: sha(b"profile-1"),
+        destructive: false,
+    };
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| w.ops.record_fenced(&id, &fence, &create)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let dispatched = results
+        .iter()
+        .filter(|r| matches!(r, Ok(Decision::Dispatch(_))))
+        .count();
+    assert_eq!(dispatched, 1, "{results:?}");
+    assert!(results.iter().all(|r| {
+        matches!(r, Ok(Decision::Dispatch(1) | Decision::Reconcile(1)))
+            || r.as_ref()
+                .is_err_and(|e| e.code == "operation_journal_conflict")
+    }));
+    // A crashed dispatch is never re-sent by a fresh attempt of the same
+    // worker: it cannot claim without a stopped-actuator proof.
+    assert_eq!(
+        w.ops.claim(&id, "worker-a-restart", None).unwrap_err().code,
+        "actuator_fence_unproven"
+    );
+    let stopped = ActuatorStopped::proven_for_test("worker-a", fence.epoch);
+    let successor = w.ops.claim(&id, "worker-b", Some(&stopped)).unwrap();
+    assert_eq!(
+        w.ops.record_fenced(&id, &fence, &create).unwrap_err().code,
+        "actuator_fence_stale"
+    );
+    // The successor only reconciles the unknown create.
+    assert_eq!(
+        w.ops.record_fenced(&id, &successor, &create).unwrap(),
+        Decision::Reconcile(1)
+    );
+}
+
+#[test]
 fn ambiguous_step_write_is_reconciled_not_redispatched() {
     let w = world();
     let id = accepted_id(&w);

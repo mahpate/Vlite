@@ -2597,13 +2597,13 @@ pub(super) fn run_to(
             // The proofs resolve per profile from the operator's record and
             // live usages; with no admin directory, preflight refuses before
             // the adapter is built or anything is claimed.
-            &match preflight {
+            &match &preflight {
                 Some(directory) => {
-                    super::worker::Proofs::production(&directory, client_id.clone(), now)
+                    super::worker::Proofs::production(directory, client_id.clone(), now)
                 }
                 None => super::worker::Proofs::default(),
             },
-            &super::worker::production_arm(client_id),
+            &super::worker::production_arm(client_id, preflight.clone()),
             operation.as_deref(),
             &attempt,
             now,
@@ -2759,7 +2759,7 @@ fn transfer_worked<R: StagedRunners>(
         deployments,
         log,
         &super::worker::Proofs::default(),
-        &super::worker::production_arm(None),
+        &super::worker::production_arm(None, None),
         Some(&operation),
         Some(authority),
         attempt,

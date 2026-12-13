@@ -46,6 +46,19 @@ struct Record {
     quota: Option<QuotaRecord>,
     #[serde(default)]
     budget: Option<BudgetRecord>,
+    #[serde(default)]
+    isolation: Option<IsolationRecord>,
+}
+
+/// The create-fence boundary the operator declares
+/// ([`super::isolation`]): proven live on every read, never asserted.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IsolationRecord {
+    resource_group: String,
+    actuator_identity: String,
+    actuator_object_id: String,
+    trusted_admins: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,10 +126,19 @@ impl Record {
                 && subscription(&record.environment)
                     .is_some_and(|sub| sub.eq_ignore_ascii_case(&b.subscription))
         });
+        let isolation_ok = record.isolation.as_ref().is_none_or(|i| {
+            super::isolation::declared(
+                &i.resource_group,
+                &i.actuator_identity,
+                &i.actuator_object_id,
+                &i.trusted_admins,
+            )
+        });
         if record.schema != SCHEMA
             || environment != Some(resource_id::Type::ManagedEnvironment)
             || !qualification_ok
             || !budget_ok
+            || !isolation_ok
         {
             return Err(record_invalid());
         }
@@ -135,6 +157,14 @@ impl Usages for ArmClient {
     }
 }
 
+impl super::isolation::Rbac for ArmClient {
+    fn authorization(&self, path: &str, api: &str) -> Result<Vec<u8>, String> {
+        ArmClient::authorization_read(self, path, api)
+    }
+}
+
+type Reader<T> = Box<dyn Fn() -> Result<Box<T>, ApiError>>;
+
 /// The three proofs for one profile; any may be absent.
 #[derive(Default)]
 pub(in super::super) struct Resolved {
@@ -147,22 +177,26 @@ pub(in super::super) struct Resolved {
 /// both used only when a profile is resolved.
 pub(in super::super) struct Source {
     record: PathBuf,
-    usages: Box<dyn Fn() -> Result<Box<dyn Usages>, ApiError>>,
+    usages: Reader<dyn Usages>,
+    rbac: Reader<dyn super::isolation::Rbac>,
 }
 
 impl Source {
-    /// The record under `admin_dir`, and usages read as the managed
-    /// identity `client_id` selects.
+    /// The record under `admin_dir`, and usages and authorization listings
+    /// read as the managed identity `client_id` selects.
     pub(in super::super) fn production(admin_dir: &Path, client_id: Option<String>) -> Self {
+        let client = move || {
+            ArmClient::new(
+                BTreeMap::new(),
+                crate::server::cloud_backup::azure::IdentitySource::from_env(),
+                client_id.clone(),
+            )
+        };
+        let rbac = client.clone();
         Self {
             record: admin_dir.join(RECORD),
-            usages: Box::new(move || {
-                Ok(Box::new(ArmClient::new(
-                    BTreeMap::new(),
-                    crate::server::cloud_backup::azure::IdentitySource::from_env(),
-                    client_id.clone(),
-                )?))
-            }),
+            usages: Box::new(move || Ok(Box::new(client()?))),
+            rbac: Box::new(move || Ok(Box::new(rbac()?))),
         }
     }
 
@@ -178,7 +212,34 @@ impl Source {
                     .take()
                     .ok_or_else(|| invalid("test usages are read once"))
             }),
+            rbac: Box::new(|| Err(invalid("no test authorization reader"))),
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn with_rbac(
+        mut self,
+        rbac: impl Fn() -> Box<dyn super::isolation::Rbac> + 'static,
+    ) -> Self {
+        self.rbac = Box::new(move || Ok(rbac()));
+        self
+    }
+
+    /// The create-fence proof ([`super::isolation::prove`]), read live now
+    /// when the record declares a boundary; `None` without one.
+    pub(in super::super) fn isolation(
+        &self,
+    ) -> Result<Option<super::isolation::Isolated>, ApiError> {
+        let Some(declared) = self.read()?.and_then(|record| record.isolation) else {
+            return Ok(None);
+        };
+        let boundary = super::isolation::Boundary {
+            resource_group: declared.resource_group,
+            actuator_object_id: declared.actuator_object_id,
+            trusted_admins: declared.trusted_admins.into_iter().collect(),
+        };
+        let reader = (self.rbac)()?;
+        super::isolation::prove(&*reader, &boundary, &declared.actuator_identity).map(Some)
     }
 
     fn read(&self) -> Result<Option<Record>, ApiError> {
@@ -702,6 +763,67 @@ mod tests {
             assert_eq!(
                 w.source.resolve(&profile(), NOW).err().unwrap().code,
                 "preflight_record_invalid"
+            );
+        }
+    }
+
+    /// Counts its reads and refuses each, so a test sees whether the
+    /// boundary was read live at all.
+    struct Denied(std::rc::Rc<std::cell::Cell<usize>>);
+    impl super::super::isolation::Rbac for Denied {
+        fn authorization(&self, _path: &str, _api: &str) -> Result<Vec<u8>, String> {
+            self.0.set(self.0.get() + 1);
+            Err("http_403".into())
+        }
+    }
+
+    fn isolation_outcome(section: Option<Value>) -> (Result<bool, String>, usize) {
+        let mut declared = record();
+        if let Some(section) = section {
+            declared["isolation"] = section;
+        }
+        let w = world(Some(&bytes(&declared)), Ok(cores(0.0, 10.0)));
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = reads.clone();
+        let source = w
+            .source
+            .with_rbac(move || Box::new(Denied(counter.clone())));
+        let result = source
+            .isolation()
+            .map(|proved| proved.is_some())
+            .map_err(|error| error.code.to_string());
+        (result, reads.get())
+    }
+
+    #[test]
+    fn a_declared_isolation_boundary_is_read_live_and_never_asserted() {
+        let rg = format!("/subscriptions/{SUB}/resourceGroups/tenants");
+        let identity = format!(
+            "/subscriptions/{SUB}/resourceGroups/ids/providers/Microsoft.ManagedIdentity/userAssignedIdentities/actuator"
+        );
+        let oid = "11111111-1111-1111-1111-111111111111";
+        let section = |rg: &str, identity: &str| {
+            json!({"resource_group": rg, "actuator_identity": identity,
+                "actuator_object_id": oid,
+                "trusted_admins": ["22222222-2222-2222-2222-222222222222"]})
+        };
+        // No section: unbound, and nothing read.
+        assert_eq!(isolation_outcome(None), (Ok(false), 0));
+        // A declared section is only a claim: the live read refuses here.
+        let (result, reads) = isolation_outcome(Some(section(&rg, &identity)));
+        assert_eq!(result, Err("isolation_unproven".into()));
+        assert!(reads >= 1);
+        // A malformed section is an invalid record, read nowhere.
+        let mut extra = section(&rg, &identity);
+        extra["note"] = json!("x");
+        for bad in [
+            section(&format!("{rg}/providers/Microsoft.App"), &identity),
+            section(&rg, &rg),
+            extra,
+        ] {
+            assert_eq!(
+                isolation_outcome(Some(bad)),
+                (Err("preflight_record_invalid".into()), 0)
             );
         }
     }

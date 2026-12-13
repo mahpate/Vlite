@@ -127,25 +127,62 @@ pub(super) type Built = Result<Box<dyn aca::Arm>, ApiError>;
 /// The production ARM adapter: ITEM-020's [`arm::ArmClient`] for the
 /// profile's desired bodies, authenticating as the platform managed
 /// identity (`client_id` selects a user-assigned one). Building it sends
-/// nothing; tokens are fetched on the first call. It refuses every new
-/// create even given the operation ID: the operation-bound PUT
-/// ([`arm::ArmClient::with_bound_creates`]) is an upsert that can overwrite
-/// an app a competing creator made after the pre-read, and its
-/// `systemData.createdBy` readback accepts any app our identity created,
-/// including a late dispatch of an earlier attempt. Neither is a proven
-/// create-only or ownership fence, so production admission stays closed
-/// (`create_primitive_unproven`) until an exclusive, never-reused
-/// operation namespace and actuator contract is established.
+/// nothing but the isolation reads below; tokens are fetched on the first
+/// call. The operation-bound PUT ([`arm::ArmClient::with_bound_creates`])
+/// is an upsert that can overwrite an app a competing creator made after
+/// the pre-read, and its `systemData.createdBy` readback names only the
+/// identity. So it binds an adapter only when the operator's preflight
+/// record under `admin_dir` declares an isolation boundary, a live RBAC
+/// read proves it now ([`aca::isolation::prove`]), and every desired body
+/// lies inside that boundary's resource group; the PUT's token must then
+/// carry the proven actuator ([`arm::ArmClient::with_actuator`]). Without
+/// a declared boundary it stays unbound (`create_primitive_unproven`); a
+/// declared boundary that does not prove, or a body outside it, refuses
+/// building (`isolation_unproven`). Trusted administrators of the boundary
+/// remain a stated trust assumption, not something this fences.
 pub(super) fn production_arm(
     client_id: Option<String>,
+    admin_dir: Option<std::path::PathBuf>,
 ) -> impl Fn(Option<&str>, &BTreeMap<String, Value>) -> Built {
-    move |_operation_id, bodies| {
-        Ok(Box::new(arm::ArmClient::new(
+    move |operation_id, bodies| {
+        let client = arm::ArmClient::new(
             bodies.clone(),
             crate::server::cloud_backup::azure::IdentitySource::from_env(),
             client_id.clone(),
-        )?))
+        )?;
+        let (Some(operation_id), Some(directory)) = (operation_id, &admin_dir) else {
+            return Ok(Box::new(client));
+        };
+        let source = aca::preflight_evidence::Source::production(directory, client_id.clone());
+        Ok(Box::new(bind(client, operation_id, bodies, || {
+            source.isolation()
+        })?))
     }
+}
+
+/// Binds `client` to `operation_id`'s creates when `isolation` proves a
+/// boundary containing every body; unbound when none is declared.
+fn bind(
+    client: arm::ArmClient,
+    operation_id: &str,
+    bodies: &BTreeMap<String, Value>,
+    isolation: impl FnOnce() -> Result<Option<aca::isolation::Isolated>, ApiError>,
+) -> Result<arm::ArmClient, ApiError> {
+    let Some(isolated) = isolation()? else {
+        return Ok(client);
+    };
+    if !bodies
+        .keys()
+        .all(|id| aca::isolation::contains(&isolated, id))
+    {
+        return Err(super::conflict(
+            "isolation_unproven",
+            "a desired resource lies outside the proven isolation boundary",
+        ));
+    }
+    Ok(client
+        .with_bound_creates(operation_id)?
+        .with_actuator(&isolated.actuator_object_id))
 }
 
 /// The job name of `--aca-job`, an exact ACA Job resource ID
@@ -1403,7 +1440,7 @@ mod tests {
         // No production adapter dispatches new creates, even given a
         // (well-formed or not) operation ID: the bound create is not a
         // create-only or ownership fence (see `production_arm`).
-        let production = production_arm(None);
+        let production = production_arm(None, None);
         assert!(!production(None, &bodies).unwrap().dispatches_new_creates());
         let op = "0123456789abcdef0123456789abcdef";
         for given in [op, "", "0123456789ABCDEF0123456789ABCDEF", &op[1..]] {
@@ -1415,13 +1452,15 @@ mod tests {
         }
         let bodies = BTreeMap::from([(writer("contoso"), json!({"location": "westus2"}))]);
         assert!(
-            production_arm(Some("01234567-89ab-cdef-0123-456789abcdef".into()))(None, &bodies)
-                .is_ok()
+            production_arm(Some("01234567-89ab-cdef-0123-456789abcdef".into()), None)(
+                None, &bodies
+            )
+            .is_ok()
         );
         let w = world();
         let id = w.submit("a", "contoso");
         let built = Cell::new(0);
-        let production = production_arm(None);
+        let production = production_arm(None, None);
         let counted = |_: Option<&str>, bodies: &BTreeMap<String, Value>| {
             built.set(built.get() + 1);
             production(None, bodies)
@@ -1440,6 +1479,57 @@ mod tests {
         refused(&done, Outcome::Blocked, "qualification_missing");
         assert_eq!(built.get(), 0);
         assert!(w.journal_object(&id).is_none());
+    }
+
+    /// A production adapter binds creates only to a live isolation proof
+    /// whose resource group holds every desired body; an undeclared boundary
+    /// stays unbound, and a failed proof or a body outside it refuses.
+    #[test]
+    fn production_binds_creates_only_inside_a_proven_isolation_boundary() {
+        use super::super::aca::isolation::Isolated;
+        let op = "0123456789abcdef0123456789abcdef";
+        let client = |bodies: &BTreeMap<String, Value>| {
+            arm::ArmClient::new(
+                bodies.clone(),
+                crate::server::cloud_backup::azure::IdentitySource::from_env(),
+                None,
+            )
+            .unwrap()
+        };
+        let proved = |group: &str| {
+            Ok(Some(Isolated {
+                resource_group: format!(
+                    "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/{group}"
+                ),
+                actuator_object_id: "11111111-1111-1111-1111-111111111111".into(),
+                digest: "d".repeat(64),
+            }))
+        };
+        let inside = BTreeMap::from([(writer("contoso"), json!({"location": "westus2"}))]);
+        let bound = bind(client(&inside), op, &inside, || proved("RG-1")).unwrap();
+        assert!(Arm::dispatches_new_creates(&bound));
+        let unbound = bind(client(&inside), op, &inside, || Ok(None)).unwrap();
+        assert!(!Arm::dispatches_new_creates(&unbound));
+        let code = |result: Result<arm::ArmClient, ApiError>| result.err().unwrap().code;
+        assert_eq!(
+            code(bind(client(&inside), op, &inside, || proved("rg-10"))),
+            "isolation_unproven"
+        );
+        let mut outside = inside.clone();
+        outside.insert(
+            writer("contoso").replace("rg-1", "rg-2"),
+            json!({"location": "westus2"}),
+        );
+        assert_eq!(
+            code(bind(client(&outside), op, &outside, || proved("rg-1"))),
+            "isolation_unproven"
+        );
+        assert_eq!(
+            code(bind(client(&inside), op, &inside, || {
+                Err(super::super::conflict("isolation_unproven", "denied"))
+            })),
+            "isolation_unproven"
+        );
     }
 
     /// Forwards the wrapped adapter's capability; any port call panics.
@@ -1478,7 +1568,7 @@ mod tests {
         let id = w.submit("a", "contoso");
         let control = w.memory.raw(CONTROL).unwrap();
         let built = Cell::new(0);
-        let production = production_arm(None);
+        let production = production_arm(None, None);
         let wrapped =
             |_: Option<&str>, bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
                 built.set(built.get() + 1);
