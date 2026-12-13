@@ -187,6 +187,113 @@ fn run_resumes_after_a_crash_between_the_install_renames() {
     db.close().unwrap();
 }
 
+/// Journals Installing with a built candidate, as a job that died right
+/// after compaction would; returns the source and candidate facts and the
+/// candidate's path.
+#[cfg(unix)]
+fn journal_installing(env: &Env, database: &Path, lineage: &str) -> (Facts, Facts, PathBuf) {
+    let work = suffixed(database, &format!(".maintenance-{OP}"));
+    let source = facts(database, lineage).unwrap();
+    let candidate = work.join("candidate.vlite");
+    std::fs::create_dir_all(&work).unwrap();
+    crate::maintenance::compact_identity_preserving(
+        database,
+        work.join("staging"),
+        &candidate,
+        true,
+    )
+    .unwrap();
+    let built = facts(&candidate, lineage).unwrap();
+    let job = job(env);
+    let (mut journal, etag) = job.journal().unwrap();
+    journal.source = Some(source.clone());
+    journal.candidate = Some(built.clone());
+    journal.step = Step::Installing;
+    job.log.write(&mut journal, Some(&etag)).unwrap();
+    (source, built, candidate)
+}
+
+/// An NFS link move interrupted before its unlink leaves both names on one
+/// inode, at either install move or at abort's reinstall. Run and abort each
+/// finish it in their own direction and keep the exact source or candidate.
+#[cfg(unix)]
+#[test]
+fn run_and_abort_finish_an_interrupted_link_move() {
+    for (boundary, then_abort) in [(1, false), (2, false), (1, true), (2, true)] {
+        let (env, store, owner) = setup_ha();
+        let database = serving_writer(&env, &store, &owner);
+        freeze(&env).unwrap();
+        let lineage = store.read().unwrap().record.lineage;
+        let (source, built, candidate) = journal_installing(&env, &database, &lineage);
+        std::fs::hard_link(&database, original(&database)).unwrap();
+        if boundary == 2 {
+            std::fs::remove_file(&database).unwrap();
+            std::fs::hard_link(&candidate, &database).unwrap();
+        }
+        let case = format!("boundary {boundary} abort {then_abort}");
+        if then_abort {
+            let report = cmd(&env, "abort", &["--database", db_arg(&database)]).unwrap();
+            assert_eq!(report["journal"]["outcome"], "original", "{case}");
+            assert_eq!(sha(&database).unwrap().unwrap(), source.sha256, "{case}");
+        } else {
+            let report = run(&env, &database, None).unwrap();
+            assert_eq!(report["journal"]["step"], "ready", "{case}");
+            assert_eq!(sha(&database).unwrap().unwrap(), built.sha256, "{case}");
+            assert_eq!(
+                sha(&original(&database)).unwrap().unwrap(),
+                source.sha256,
+                "{case}"
+            );
+            // The reinstall itself interrupted: original and database share
+            // the source inode; abort keeps the database name.
+            std::fs::remove_file(&database).unwrap();
+            std::fs::hard_link(original(&database), &database).unwrap();
+            let report = cmd(&env, "abort", &["--database", db_arg(&database)]).unwrap();
+            assert_eq!(report["journal"]["outcome"], "original", "{case}");
+            assert_eq!(sha(&database).unwrap().unwrap(), source.sha256, "{case}");
+        }
+        assert!(!original(&database).exists(), "{case}");
+        start_writer(&env, &database);
+        let db = crate::Database::open_read_only(&database).unwrap();
+        assert_eq!(
+            db.get(99).unwrap().unwrap().payload,
+            b"unarchived",
+            "{case}"
+        );
+        db.close().unwrap();
+    }
+}
+
+/// Linux NFS (simulated: NFS magic, `RENAME_NOREPLACE` rejected): run and
+/// abort install by link and unlink; on SMB the same run moves nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn run_and_abort_install_by_link_on_nfs_and_refuse_smb() {
+    use crate::server::cloud_recovery::{
+        CIFS_SUPER_MAGIC, NFS_SUPER_MAGIC, clear_simulated_file_system, simulate_file_system,
+        simulate_noreplace_rejected,
+    };
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let source = sha(&database).unwrap().unwrap();
+    freeze(&env).unwrap();
+    simulate_noreplace_rejected(true);
+    simulate_file_system(|_| Some(Ok(CIFS_SUPER_MAGIC)));
+    let error = run(&env, &database, None).unwrap_err();
+    assert!(error.contains("SMB/CIFS"), "{error}");
+    assert_eq!(sha(&database).unwrap().unwrap(), source);
+    assert!(!original(&database).exists());
+    simulate_file_system(|_| Some(Ok(NFS_SUPER_MAGIC)));
+    let report = run(&env, &database, None);
+    let abort = cmd(&env, "abort", &["--database", db_arg(&database)]);
+    simulate_noreplace_rejected(false);
+    clear_simulated_file_system();
+    assert_eq!(report.unwrap()["journal"]["step"], "ready");
+    assert_eq!(abort.unwrap()["journal"]["outcome"], "original");
+    assert_eq!(sha(&database).unwrap().unwrap(), source);
+    assert!(!original(&database).exists());
+}
+
 #[test]
 fn run_refuses_a_changed_source_and_discard_needs_acknowledgement() {
     let (env, store, owner) = setup_ha();

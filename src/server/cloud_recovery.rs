@@ -736,6 +736,166 @@ pub(in crate::server) fn rename_no_replace(from: &FilePath, to: &FilePath) -> st
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// Test-only: `move_file_no_clobber` skips the no-replace rename as if
+    /// the file system rejected its flag (NFS answers `EINVAL`).
+    static REJECT_NOREPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: makes `move_file_no_clobber` on this thread behave as if the
+/// kernel rejected `RENAME_NOREPLACE`.
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::server) fn simulate_noreplace_rejected(rejected: bool) {
+    REJECT_NOREPLACE.with(|seam| seam.set(rejected));
+}
+
+/// Moves the regular file `from` onto the free name `to`, never replacing
+/// anything there. It is `rename_no_replace`, except on Linux NFS, whose
+/// client rejects `RENAME_NOREPLACE` (`EINVAL`): there it links `to` (the
+/// server refuses an existing name with `EEXIST`), syncs `to`'s directory,
+/// unlinks `from` and syncs `from`'s directory. An interruption between the
+/// link and the unlink leaves both names on one inode; `complete_file_move`
+/// finishes that move. Only NFS on both sides takes the link path: SMB/CIFS
+/// and unidentified file systems stay refused, and any other rejection of
+/// the flag stays `Unsupported`.
+pub(in crate::server) fn move_file_no_clobber(
+    from: &FilePath,
+    to: &FilePath,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        let rejected = REJECT_NOREPLACE.with(|seam| seam.get());
+        #[cfg(not(test))]
+        let rejected = false;
+        let renamed = if rejected {
+            // The seam still applies the same parent checks first.
+            OpenedParent::open(from)?;
+            OpenedParent::open(to)?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "simulated EINVAL",
+            ))
+        } else {
+            rename_no_replace(from, to)
+        };
+        match renamed {
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                link_move_on_nfs(from, to, error)
+            }
+            other => other,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rename_no_replace(from, to)
+    }
+}
+
+/// The NFS link-then-unlink move; `rejected` is the rename's refusal,
+/// returned unchanged when either side is not NFS.
+#[cfg(target_os = "linux")]
+fn link_move_on_nfs(
+    from: &FilePath,
+    to: &FilePath,
+    rejected: std::io::Error,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (source, target) = (OpenedParent::open(from)?, OpenedParent::open(to)?);
+    for (path, opened) in [(from, &source), (to, &target)] {
+        if opened_filesystem(path.parent().unwrap_or(FilePath::new(".")), &opened.dir)?
+            != NFS_SUPER_MAGIC
+        {
+            return Err(rejected);
+        }
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the descriptor is open, the name NUL-terminated, and stat is
+    // writable and read only on success.
+    if unsafe {
+        libc::fstatat(
+            source.dir.as_raw_fd(),
+            source.name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: initialized above.
+    if unsafe { stat.assume_init() }.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "{} is not a regular file; NFS moves only files; nothing was moved",
+                from.display()
+            ),
+        ));
+    }
+    // SAFETY: both descriptors are open and both names NUL-terminated.
+    if unsafe {
+        libc::linkat(
+            source.dir.as_raw_fd(),
+            source.name.as_ptr(),
+            target.dir.as_raw_fd(),
+            target.name.as_ptr(),
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let parent = |path: &FilePath| match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    sync_directory(&parent(to))?;
+    // SAFETY: the descriptor is open and the name NUL-terminated.
+    if unsafe { libc::unlinkat(source.dir.as_raw_fd(), source.name.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    sync_directory(&parent(from))
+}
+
+/// Finishes a `move_file_no_clobber` from `from` to `to` that an
+/// interruption left with both names on one inode: unlinks `from` and syncs
+/// its directory. Returns whether it did; anything else (either name
+/// missing, or two different files) is left alone.
+pub(in crate::server) fn complete_file_move(
+    from: &FilePath,
+    to: &FilePath,
+) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let stat = |path: &FilePath| match std::fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(meta)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+        let (Some(a), Some(b)) = (stat(from)?, stat(to)?) else {
+            return Ok(false);
+        };
+        if !(a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()) {
+            return Ok(false);
+        }
+        std::fs::remove_file(from)?;
+        let parent = match from.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => FilePath::new("."),
+        };
+        sync_directory(parent)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (from, to);
+        Ok(false)
+    }
+}
+
 /// Other platforms have no rename without replacement here: refused.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(in crate::server) fn rename_no_replace(
@@ -2369,6 +2529,64 @@ pub(in crate::server) mod tests {
         simulate_file_system(|_| Some(Ok(0xEF53)));
         rename_no_replace(&from, &to).unwrap();
         clear_simulated_file_system();
+        assert_eq!(std::fs::read(&to).unwrap(), b"x");
+    }
+
+    /// Linux NFS: with `RENAME_NOREPLACE` rejected, a file moves by link and
+    /// unlink onto a free name only; an occupied name, a directory, or a
+    /// side that is not NFS (SMB/CIFS, ext4, unidentified) moves nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn move_file_no_clobber_links_on_nfs_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::write(&from, b"x").unwrap();
+        let taken = dir.path().join("taken");
+        std::fs::write(&taken, b"keep").unwrap();
+        let to = dir.path().join("to");
+        simulate_noreplace_rejected(true);
+        for refused in [Some(CIFS_SUPER_MAGIC), Some(0xEF53), None] {
+            simulate_file_system(move |_| {
+                Some(refused.ok_or_else(|| std::io::Error::other("down")))
+            });
+            let error = move_file_no_clobber(&from, &to).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{error}");
+            assert_eq!(std::fs::read(&from).unwrap(), b"x");
+            assert!(!to.exists());
+        }
+        simulate_file_system(|_| Some(Ok(NFS_SUPER_MAGIC)));
+        let error = move_file_no_clobber(&from, &taken).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+        assert_eq!(std::fs::read(&from).unwrap(), b"x");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let error = move_file_no_clobber(&folder, &to).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{error}");
+        assert!(folder.is_dir() && !to.exists());
+        move_file_no_clobber(&from, &to).unwrap();
+        simulate_noreplace_rejected(false);
+        clear_simulated_file_system();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"x");
+    }
+
+    /// An interrupted link move (both names, one inode) completes by
+    /// unlinking the source; two different files are never touched.
+    #[cfg(unix)]
+    #[test]
+    fn complete_file_move_finishes_only_a_dual_named_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::write(&from, b"x").unwrap();
+        assert!(!complete_file_move(&from, &to).unwrap());
+        std::fs::write(&to, b"x").unwrap();
+        assert!(!complete_file_move(&from, &to).unwrap());
+        assert!(from.exists() && to.exists());
+        std::fs::remove_file(&to).unwrap();
+        std::fs::hard_link(&from, &to).unwrap();
+        assert!(complete_file_move(&from, &to).unwrap());
+        assert!(!from.exists());
         assert_eq!(std::fs::read(&to).unwrap(), b"x");
     }
 

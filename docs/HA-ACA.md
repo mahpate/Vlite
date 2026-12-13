@@ -1829,11 +1829,19 @@ ACA must restart the fenced writer container for it to consume `Ready`; that
 restart behaviour is not yet qualified. Use `abort` (after `unschedule`) to
 back out a frozen scheduled operation.
 
-**NFS install blocker:** an isolated ACA probe on an `NfsAzureFile` mount
-(nfs4) returned `EINVAL` for `renameat2(RENAME_NOREPLACE)`, which `run` and
-`abort` require to install a candidate or the original without clobbering.
-They refuse fail-closed there, so the maintenance install has not completed
-on ACA; an NFS-safe install protocol is outstanding. The SMB refusal stays.
+**NFS install (unqualified):** an isolated ACA probe on an `NfsAzureFile`
+mount (nfs4) returned `EINVAL` for `renameat2(RENAME_NOREPLACE)`. When that
+no-clobber rename reports unsupported and both directories are on NFS (and
+the source is a regular file), `run` and `abort` instead hard-link the file to
+the free destination name (an occupied name is refused, never replaced),
+fsync the destination directory, unlink the source name and fsync the source
+directory. An interruption between the link and the unlink leaves both names
+on one inode; a rerun of `run` completes the move in the install direction,
+and `abort` keeps the database name and drops the alias. Any other dual-name
+or mismatched-inode state is refused. SMB/CIFS and unidentified filesystems
+still refuse. The ACA probe established the link, collision, flock and crash
+primitives only; a full maintenance run on the ACA NFS mount, cross-host
+interruption and power loss are not yet qualified.
 
 Dashboard sign-in sessions do not survive the writer restart; sign in again.
 Revoking the configured read-only token persists in
@@ -1910,8 +1918,8 @@ slice records. A log event or field alone is not an HTTP error code.
 - Query routing of writes to readers, position tokens or read-your-writes overrides.
 - An ACA-qualified run, manual or scheduled, of the
   [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified):
-  ACA's NFS mount refuses the no-clobber rename the install needs (see the
-  NFS install blocker there). Automated ARM mutation stays
+  the NFS link/unlink install fallback is tested only on local Linux (see
+  the NFS install note there). Automated ARM mutation stays
   refused because ACA ignored `If-None-Match: *` and overwrote an existing
   resource, so neither a GET before the PUT, tags nor elapsed time can fence a
   stale actuator.

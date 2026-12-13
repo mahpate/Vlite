@@ -27,7 +27,7 @@ use super::{WriterAuthority, describe, summary};
 use crate::server::{
     authority::{AuthorityError, AuthorityStore, MaintenanceOutcome, MaintenanceState},
     cloud_backup::{Cond, ObjectStore, StoreError, hash_file, sha_hex},
-    cloud_recovery::{rename_no_replace, sync_directory},
+    cloud_recovery::{complete_file_move, move_file_no_clobber, sync_directory},
     gateway_mode::{flags, utf8},
 };
 
@@ -1025,14 +1025,18 @@ impl Job {
         }
         let source = journal.source.clone().expect("journaled source");
         let built = journal.candidate.clone().expect("journaled candidate");
+        // An NFS link move interrupted before its unlink leaves both names on
+        // one inode; finish it in this install's direction first.
+        complete_file_move(database, &original).map_err(io("finish preserving the original"))?;
+        complete_file_move(&candidate, database).map_err(io("finish installing the candidate"))?;
         let (at_db, at_original, at_candidate) =
             (sha(database)?, sha(&original)?, sha(&candidate)?);
         let is = |at: &Option<String>, facts: &Facts| at.as_deref() == Some(facts.sha256.as_str());
         if is(&at_db, &source) && at_original.is_none() && is(&at_candidate, &built) {
-            rename_no_replace(database, &original).map_err(io("preserve the original"))?;
-            rename_no_replace(&candidate, database).map_err(io("install the candidate"))?;
+            move_file_no_clobber(database, &original).map_err(io("preserve the original"))?;
+            move_file_no_clobber(&candidate, database).map_err(io("install the candidate"))?;
         } else if at_db.is_none() && is(&at_original, &source) && is(&at_candidate, &built) {
-            rename_no_replace(&candidate, database).map_err(io("install the candidate"))?;
+            move_file_no_clobber(&candidate, database).map_err(io("install the candidate"))?;
         } else if !(is(&at_db, &built) && is(&at_original, &source)) {
             return Err(fail(
                 "maintenance_state_conflict",
@@ -1104,6 +1108,9 @@ impl Job {
         }
         let lineage = observed.record.lineage.clone();
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
+        // Both names on the original's inode: an interrupted NFS link move
+        // (either preserving it or reinstalling it); keep the database name.
+        complete_file_move(&original, database).map_err(io("finish reinstalling the original"))?;
         if present(&original)? {
             let at_original = sha(&original)?;
             if journal.source.as_ref().map(|s| &s.sha256) != at_original.as_ref() {
@@ -1121,7 +1128,7 @@ impl Job {
                 }
                 std::fs::remove_file(database).map_err(io("remove the candidate"))?;
             }
-            rename_no_replace(&original, database).map_err(io("reinstall the original"))?;
+            move_file_no_clobber(&original, database).map_err(io("reinstall the original"))?;
             let parent = database
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
