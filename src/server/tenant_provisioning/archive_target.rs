@@ -449,6 +449,12 @@ fn newest(ops: &Operations, tenant: &str) -> Result<Option<u64>, ApiError> {
     Ok(newest)
 }
 
+/// The readiness consumer (`tenant-deployment ready`): the create's own
+/// bound target, checked exactly as every other consumer checks it.
+pub(super) fn bound(ops: &Operations, intent: &Intent) -> Result<Archive, ApiError> {
+    verify(ops, intent)
+}
+
 /// The writer consumer: the create's own bound target, checked against its
 /// writer profile.
 pub(super) fn writer(
@@ -979,7 +985,8 @@ pub(super) mod tests {
     }
 
     /// An accepted create bound to `target(1)` and its writer profile.
-    fn bound() -> (Arc<Memory>, Operations, Intent, aca::Profile) {
+    pub(in crate::server::tenant_provisioning) fn bound()
+    -> (Arc<Memory>, Operations, Intent, aca::Profile) {
         let memory = Arc::new(Memory::default());
         let ops = Operations::new(memory.clone(), PREFIX);
         let bytes = profile_bytes(Some(WRITER_MI));

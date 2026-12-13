@@ -3305,6 +3305,7 @@ pub(super) mod no_reader_sources;
 pub(super) mod no_readers_seam;
 pub(super) mod projection;
 mod reader_inputs;
+mod ready;
 mod resource_id;
 mod seed;
 // DD-009 E7 lane I (CR-I8-2): the successor route's decode and checks.

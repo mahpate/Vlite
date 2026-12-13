@@ -1589,7 +1589,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; ready publishes only the create's pending validation admission, proves its bound writer's readiness and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -1748,6 +1748,18 @@ pub(super) enum Command {
     },
     Status {
         operation: String,
+    },
+    /// ITEM-010: the production readiness of a create's bound writer
+    /// ([`super::ready::ready`]); publishes only the pending validation
+    /// admission and reports activation refused without a clock proof.
+    Ready {
+        operation: String,
+        writer_app: String,
+        validator: String,
+        files: super::ready::Files,
+        client_id: Option<String>,
+        /// The control target, set once the command line is fully parsed.
+        control: Option<control_state::Source>,
     },
     /// The writer archive target of the create linked to an HA deployment
     /// ([`super::archive_target::writer_secret_with_custody`]); read-only, unaudited.
@@ -2423,6 +2435,22 @@ pub(super) fn run_to(
             Ok(json!({"duplicate": accepted.duplicate, "operation": view(deployments, intent)?}))
         }
         Command::Status { operation } => cli_status(deployments, &operation),
+        Command::Ready {
+            operation,
+            writer_app,
+            validator,
+            files,
+            client_id,
+            control,
+        } => super::ready::ready(
+            &deployments.ops,
+            &control.ok_or_else(|| invalid("ready needs its control target"))?,
+            &operation,
+            &writer_app,
+            &validator,
+            &files,
+            client_id,
+        ),
         Command::TransferReport { tenant, authority } => {
             transfer::report_to(&deployments.objects, &authority, &tenant, out)
         }
@@ -2956,6 +2984,9 @@ fn command_to(
     if let Command::Work { preflight, .. } = &mut command {
         *preflight = Some(directory.clone());
     }
+    if let Command::Ready { control, .. } = &mut command {
+        *control = Some(source.clone());
+    }
     let io = |what: &'static str| {
         move |error: std::io::Error| format!("admin_dir_invalid: {what}: {}", error.kind())
     };
@@ -3006,7 +3037,7 @@ pub(super) fn parse_command(
         "readers" => Some(Kind::SetReaders),
         "migrate" => Some(Kind::Migrate),
         "retire" => Some(Kind::Retire),
-        "status" | "archive-target" | "approve-readers" | "work" | "transfer-report"
+        "status" | "ready" | "archive-target" | "approve-readers" | "work" | "transfer-report"
         | "transfer" | "campaign-binding" | "transfer-stage" => None,
         other if Verb::parse(other).is_some() => None,
         _ => return Err(usage("the verb is not recognized")),
@@ -3027,6 +3058,16 @@ pub(super) fn parse_command(
         Some(Kind::Create) => allowed.push("--request-file"),
         Some(_) => allowed.extend(["--request-file", "--tenant"]),
         None if verb == "status" => allowed.push("--operation"),
+        None if verb == "ready" => allowed.extend(
+            [
+                "--operation",
+                "--writer-app",
+                "--gateway-trust-file",
+                "--validator",
+            ]
+            .iter()
+            .chain(&AUTHORITY),
+        ),
         None if verb == "archive-target" => allowed.push("--deployment"),
         None if verb == "approve-readers" => allowed.push("--request-file"),
         None if verb == "work" => allowed.extend(
@@ -3219,6 +3260,46 @@ pub(super) fn parse_command(
         None if verb == "status" => Command::Status {
             operation: utf8("--operation", required("--operation")?)?,
         },
+        None if verb == "ready" => {
+            let operation = utf8("--operation", required("--operation")?)?;
+            if !is_hex(&operation, 32) {
+                return Err(usage("--operation must be 32 lowercase hex"));
+            }
+            let writer_app = utf8("--writer-app", required("--writer-app")?)?;
+            if !matches!(
+                super::resource_id::parse(&writer_app),
+                Some((super::resource_id::Type::ContainerApp, _))
+            ) {
+                return Err(usage(
+                    "--writer-app must be a Container App resource ID \
+                     /subscriptions/<sub>/resourceGroups/<group>/providers/Microsoft.App/containerApps/<app>",
+                ));
+            }
+            let validator = utf8("--validator", required("--validator")?)?;
+            if validator.len() != 12
+                || !validator
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+            {
+                return Err(usage("--validator must be a 12-character credential ID"));
+            }
+            let trust = PathBuf::from(required("--gateway-trust-file")?);
+            let (authority_target, authority_key) =
+                authority_files.ok_or_else(|| usage("--authority-target-file is required"))?;
+            Command::Ready {
+                operation,
+                writer_app,
+                validator,
+                files: super::ready::Files {
+                    trust,
+                    authority_target,
+                    authority_key,
+                },
+                client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
+                    .map_err(|error| error.to_string())?,
+                control: None,
+            }
+        }
         None if verb == "archive-target" => Command::ArchiveTarget {
             deployment: utf8("--deployment", required("--deployment")?)?,
         },
@@ -6368,6 +6449,81 @@ mod tests {
         assert!(
             USAGE.contains("| app-names --key <key> --labels <label,...> [--principal <actor>] |")
         );
+    }
+
+    /// `ready` names exactly one create, its bound writer app, the
+    /// validator credential and the stores it reads; malformed input is
+    /// refused before any admin directory or store is opened.
+    #[test]
+    fn cli_ready_parses_only_a_complete_bound_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.json");
+        std::fs::write(
+            &target,
+            json!({"account": "contosoctl", "container": "control", "prefix": "p/"}).to_string(),
+        )
+        .unwrap();
+        let target = target.to_str().unwrap().to_owned();
+        let operation = "0123456789abcdef0123456789abcdef";
+        let app = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.App/containerApps/contoso-writer";
+        let line = |changes: &[(&str, Option<&str>)]| {
+            let mut flags = vec![
+                ("--operation", operation),
+                ("--writer-app", app),
+                ("--validator", "abcdefgh2345"),
+                ("--gateway-trust-file", "trust.json"),
+                ("--authority-target-file", "authority.json"),
+                ("--target-file", target.as_str()),
+                ("--object", "control/state.json"),
+                ("--admin-dir", "admin"),
+            ];
+            for (name, value) in changes {
+                flags.retain(|(flag, _)| flag != name);
+                if let Some(value) = value {
+                    flags.push((name, value));
+                }
+            }
+            let mut args = vec![OsString::from("ready")];
+            for (flag, value) in flags {
+                args.extend([OsString::from(flag), OsString::from(value)]);
+            }
+            args
+        };
+        let (command, _, _) = parse_command(&line(&[])).unwrap();
+        assert!(matches!(
+            command,
+            Command::Ready { ref operation, ref validator, control: None, .. }
+                if operation == "0123456789abcdef0123456789abcdef" && validator == "abcdefgh2345"
+        ));
+        let storage = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/contosoarchive";
+        for (refused, changes) in [
+            ("operation", &[("--operation", None)][..]),
+            ("short operation", &[("--operation", Some("0123"))]),
+            (
+                "upper operation",
+                &[("--operation", Some("0123456789ABCDEF0123456789ABCDEF"))],
+            ),
+            ("writer", &[("--writer-app", None)]),
+            ("writer type", &[("--writer-app", Some(storage))]),
+            ("writer text", &[("--writer-app", Some("w"))]),
+            ("validator", &[("--validator", None)]),
+            ("validator length", &[("--validator", Some("abcdefgh234"))]),
+            (
+                "validator alphabet",
+                &[("--validator", Some("abcdefgh2341"))],
+            ),
+            ("trust", &[("--gateway-trust-file", None)]),
+            ("authority", &[("--authority-target-file", None)]),
+            ("foreign flag", &[("--deployment", Some("d"))]),
+        ] {
+            let error = parse_command(&line(changes)).err().unwrap();
+            assert!(error.starts_with("invalid_arguments"), "{refused}: {error}");
+        }
+        assert!(USAGE.contains(
+            "| ready --operation <id> --writer-app <container app resource id> \
+             --gateway-trust-file <file> --validator <credential id> \
+             --authority-target-file <file> [--authority-shared-key-file <file>] |"
+        ));
     }
 
     #[test]

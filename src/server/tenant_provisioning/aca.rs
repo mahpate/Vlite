@@ -1957,7 +1957,7 @@ fn endpoint_valid(endpoint: &str) -> bool {
 /// The code of every cloud action whose outcome is unknown.
 pub(super) const OUTCOME_UNKNOWN: &str = "cloud_outcome_unknown";
 
-fn unknown() -> ApiError {
+pub(super) fn unknown() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         OUTCOME_UNKNOWN,

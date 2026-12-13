@@ -958,6 +958,25 @@ vlite-server tenant-deployment <resume|cancel> --operation <id> --request-file a
 
 `--tenant` is required for `readers`/`retire` and refused for `create`.
 
+`ready` validates a dedicated create's writer before activation:
+
+```sh
+vlite-server tenant-deployment ready --operation <id> \
+  --writer-app <container app resource id> --gateway-trust-file trust.json \
+  --validator <credential id> --authority-target-file archive.json \
+  --target-file ... --object ... --admin-dir ...
+```
+
+It accepts only the operation's bound writer app, a `control_projection`
+trust file for the create's tenant, and target files naming exactly the
+archive and control projection that the create's archive-target record
+binds. It checks these before connecting to the archive or projection
+store. It publishes only the
+create's pending validation admission, proves the writer's authenticated
+readiness, and prints the proof and the route it would activate. Activation is
+reported as refused (`serving_freshness_unproven`) until a clocked
+serving-freshness proof exists, so `ready` never activates a route.
+
 Operation records live under `<prefix>tenant-operations/` beside the
 control-state object. Routes, bodies and errors are listed in the
 [API reference](API.md#managed-tenant-deployments-intent-only-opt-in-off-by-default).
