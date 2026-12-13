@@ -5,14 +5,23 @@
 //! preflight proofs yet (OD-006), so no production path reaches it.
 //!
 //! Safety, in the order the checks run:
-//! - every new call is refused before any token or request, so this
-//!   adapter sends only GETs (token, reads and polls of persisted handles).
+//! - every new call is refused before any token or request, except a
+//!   create on an adapter bound to one operation
+//!   ([`ArmClient::with_bound_creates`]) at that operation's own derived
+//!   app name ([`aca::bound_app_name`]); unbound adapters send only GETs
+//!   (token, reads and polls of persisted handles). A bound create sends
+//!   exactly one tagged PUT, is never retried, and any uncertain reply
+//!   keeps a pollable handle rather than settling. Readback of a bound app
+//!   counts as ours only when ARM's `systemData.createdBy` is our own
+//!   principal, so an app created by anyone else at that name is never
+//!   adopted (residual: such a race is detected, not prevented, and stays
+//!   unknown for an operator).
 //!   The local checks still run first, in order: a mapped, non-singleton
 //!   container app (an app listed stop-only, with no body, may only be
 //!   stopped), and for a create or update exactly the profile body whose
 //!   digest the driver asked for, plus the owner tag;
-//! - a new create is refused (`create_primitive_unproven`) after these
-//!   local checks and before any token or request: a live test found ACA
+//! - any other new create is refused (`create_primitive_unproven`, or
+//!   `create_name_unbound` on a bound adapter) after these local checks and before any token or request: a live test found ACA
 //!   updated an existing app despite `If-None-Match: *`, so a pre-read 404
 //!   followed by a PUT is not create-only. Create handles persisted earlier
 //!   still poll;
@@ -105,6 +114,9 @@ pub(super) struct ArmClient {
     credential: ManagementCredential,
     http: Client,
     clock: Clock,
+    /// The operation whose bound app names this adapter may create
+    /// ([`Self::with_bound_creates`]); `None` refuses every new create.
+    bound: Option<String>,
 }
 
 impl ArmClient {
@@ -172,13 +184,52 @@ impl ArmClient {
             credential: ManagementCredential::new(identity, client_id)?,
             http: azure::client(no_proxy)?,
             clock: Clock::default(),
+            bound: None,
+        })
+    }
+
+    /// The operation-bound create contract: lets this adapter dispatch a
+    /// new create, and only at a container app named
+    /// [`aca::bound_app_name`] of `operation_id` (32 lowercase hex). ACA has
+    /// no proven create-only primitive (a PUT with `If-None-Match: *`
+    /// overwrote an existing app), so safety rests on three bindings instead:
+    /// - the name: derived from the operation ID, which the create intent
+    ///   binds to its tenant before submission, so no other operation, tenant
+    ///   or deployment ever addresses it, and the driver's pre-read refuses
+    ///   (never adopts) anything already there;
+    /// - the actor: one claimed attempt per operation dispatches the single
+    ///   PUT, never retried; every reply that is not a coded rejection leaves
+    ///   a pollable readback handle (outcome unknown until reconciled);
+    /// - provenance: a tagged bound app reads as ours only when ARM's
+    ///   `systemData` records our own principal as its creator (see
+    ///   [`creator_matches`]), so a racing creator that our PUT overwrote and
+    ///   tagged is never settled, adopted or activated: it stays unknown.
+    ///
+    /// Updates, deletes and stops stay refused. The residual window (a
+    /// foreign app created at this name between the pre-read and the PUT) is
+    /// detected, not prevented, and left for operator reconciliation.
+    pub(super) fn with_bound_creates(mut self, operation_id: &str) -> Result<Self, ApiError> {
+        if !is_hex(operation_id, 32) {
+            return Err(invalid("a bound create needs a 32-hex operation ID"));
+        }
+        self.bound = Some(operation_id.into());
+        Ok(self)
+    }
+
+    /// Whether `id` is a container app at a name bound to this adapter's
+    /// operation.
+    fn bound_app(&self, id: &str) -> bool {
+        self.bound.as_deref().is_some_and(|operation| {
+            resource_id::parse(id).is_some_and(|(kind, name)| {
+                kind == Type::ContainerApp && aca::is_bound_app_name(operation, name)
+            })
         })
     }
 
     /// ITEM-013 prerequisite (offline): also lets this adapter stop each of
     /// `ids`, and only stop them, with no profile body. A Stop sends no body,
     /// so it needs none. A new stop is still refused (`stop_fence_unproven`,
-    /// see [`Self::refusal`]); a stop handle persisted earlier still polls,
+    /// see [`Self::admit`]); a stop handle persisted earlier still polls,
     /// proven only by our owner tag and a complete inactive revision
     /// inventory. Each ID must be a
     /// well-formed, non-singleton container app ID that is not also mapped,
@@ -250,7 +301,7 @@ impl ArmClient {
     /// One GET with the token, only ever to a URL under the base; no
     /// redirect is followed and nothing is retried. `None` when no response
     /// arrived. The adapter sends nothing else: every new mutation is
-    /// refused ([`Self::refusal`]).
+    /// refused ([`Self::admit`]).
     fn fetch(&self, url: &Url, token: &str, observation: Option<&Observation>) -> Option<Reply> {
         if !self.under(url) {
             return None;
@@ -305,7 +356,9 @@ impl ArmClient {
         }
     }
 
-    /// Why a new call is refused, before any token or request. The local
+    /// The tagged body of an admitted new call, else why it is refused,
+    /// before any token or request. Only a create at a bound name of a bound
+    /// adapter is admitted ([`Self::with_bound_creates`]). The local
     /// checks come first, with their own codes: a valid, mapped (or, for a
     /// Stop only, stop-only), non-singleton container app and, for a write,
     /// the profile body the driver's digest names, with our owner tag. Every
@@ -316,41 +369,101 @@ impl ArmClient {
     /// document no conditional header for either; that proves nothing
     /// either way). Between such a GET and the mutation a replacement could
     /// be overwritten, deleted or stopped, and readback could not tell.
-    fn refusal(&self, call: &Call) -> ArmError {
+    fn admit(&self, call: &Call) -> Result<Vec<u8>, ArmError> {
         let (kind, name) = match resource_id::parse(&call.resource) {
             Some(parsed) => parsed,
-            None => return refused("resource_id_invalid"),
+            None => return Err(refused("resource_id_invalid")),
         };
         if resource_id::singleton(name) {
-            return refused("singleton_refused");
+            return Err(refused("singleton_refused"));
         }
         if kind != Type::ContainerApp {
-            return refused("resource_type_unsupported");
+            return Err(refused("resource_type_unsupported"));
         }
         let Some(body) = self.body(&call.resource) else {
-            return match call.verb {
+            return Err(match call.verb {
                 Verb::Stop if self.stop_only.contains(&call.resource.to_ascii_lowercase()) => {
                     refused("stop_fence_unproven")
                 }
                 _ => refused("resource_unmapped"),
-            };
+            });
         };
         let sendable = |config_digest: &str| {
             if digest::config_digest(body) == config_digest {
-                tagged(body, &call.owner).err()
+                tagged(body, &call.owner)
             } else {
-                Some(refused("config_digest_mismatch"))
+                Err(refused("config_digest_mismatch"))
             }
         };
         match &call.verb {
             Verb::Put { config_digest } => {
-                sendable(config_digest).unwrap_or_else(|| refused("create_primitive_unproven"))
+                let body = sendable(config_digest)?;
+                if self.bound_app(&call.resource) {
+                    Ok(body)
+                } else if self.bound.is_some() {
+                    Err(refused("create_name_unbound"))
+                } else {
+                    Err(refused("create_primitive_unproven"))
+                }
             }
             Verb::Update { config_digest } => {
-                sendable(config_digest).unwrap_or_else(|| refused("update_fence_unproven"))
+                sendable(config_digest)?;
+                Err(refused("update_fence_unproven"))
             }
-            Verb::Delete => refused("delete_fence_unproven"),
-            Verb::Stop => refused("stop_fence_unproven"),
+            Verb::Delete => Err(refused("delete_fence_unproven")),
+            Verb::Stop => Err(refused("stop_fence_unproven")),
+        }
+    }
+
+    /// The one PUT of an admitted bound create (see
+    /// [`Self::with_bound_creates`]), never retried. Refused, with nothing
+    /// sent, without a clock or a token; refused after sending only for a
+    /// coded ARM rejection. Any other outcome (no response, a 5xx, an
+    /// uncoded reply) is unknown: the handle reads the resource back, and
+    /// only an exact readback with our provenance settles it.
+    fn create(&self, call: &Call, body: Vec<u8>) -> Result<String, ArmError> {
+        let started = self.clock.now().ok_or_else(|| refused("clock_unavailable"))?;
+        let seal = |handle: &Handle| {
+            let envelope = Envelope {
+                api: API_VERSION.into(),
+                deadline: started.checked_add(POLL_BUDGET_MS)?,
+                op: handle.persisted(),
+                owner: call.owner.clone(),
+                started,
+            };
+            envelope.valid().then_some(())?;
+            envelope.persisted()
+        };
+        let readback = Handle::Resource(&call.resource, Type::ContainerApp);
+        let base = seal(&readback).ok_or_else(|| refused("handle_invalid"))?;
+        let token = self.token().ok_or_else(|| refused("token_unavailable"))?;
+        let sent = self
+            .http
+            .put(self.url(&call.resource, ""))
+            .header("authorization", &token)
+            .header("content-type", "application/json")
+            .body(body)
+            .send();
+        let Ok(response) = sent else {
+            return Ok(base);
+        };
+        let status = response.status().as_u16();
+        let monitor = response
+            .headers()
+            .get("azure-asyncoperation")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Url::parse(value).ok())
+            .filter(|url| self.under(url));
+        let reply = Reply {
+            status,
+            body: azure::read_limited(response, BODY_MAX).ok(),
+        };
+        match (status, reply.code()) {
+            (200..=202, _) => Ok(monitor
+                .and_then(|url| seal(&Handle::Async(url, Box::new(readback))))
+                .unwrap_or(base)),
+            (400 | 401 | 403 | 404 | 409 | 422 | 429, Some(code)) => Err(ArmError::Refused(code)),
+            _ => Ok(base),
         }
     }
 
@@ -580,21 +693,23 @@ impl ArmClient {
 }
 
 impl Arm for ArmClient {
-    /// Never: no server-enforced create-only primitive is proven for ACA
-    /// (`arm19a`), and [`Self::refusal`] refuses any new create regardless.
+    /// Only for an adapter bound to an operation
+    /// ([`Self::with_bound_creates`]), and then only at that operation's
+    /// bound names. No server-enforced create-only primitive is proven for
+    /// ACA (`arm19a`); otherwise [`Self::admit`] refuses any new create.
     fn dispatches_new_creates(&self) -> bool {
-        false
+        self.bound.is_some()
     }
 
     /// Never: no server-enforced conditional update (If-Match/ETag) is
-    /// proven for ACA, and [`Self::refusal`] refuses any new update regardless.
+    /// proven for ACA, and [`Self::admit`] refuses any new update regardless.
     /// Update handles persisted earlier still poll.
     fn dispatches_new_updates(&self) -> bool {
         false
     }
 
     /// Never: no server-enforced ownership fence binding the owner-check
-    /// GET to the DELETE is proven for ACA, and [`Self::refusal`] refuses any
+    /// GET to the DELETE is proven for ACA, and [`Self::admit`] refuses any
     /// new delete regardless. Delete handles persisted earlier still poll.
     fn dispatches_new_deletes(&self) -> bool {
         false
@@ -602,16 +717,18 @@ impl Arm for ArmClient {
 
     /// Never: no server-enforced ownership fence binding the owner-check
     /// GET to the revision deactivations is proven for ACA, and
-    /// [`Self::refusal`] refuses any new stop regardless. Stop handles
+    /// [`Self::admit`] refuses any new stop regardless. Stop handles
     /// persisted earlier still poll.
     fn dispatches_new_stops(&self) -> bool {
         false
     }
 
     /// Refuses every new call before any token or request (see
-    /// [`Self::refusal`]); handles persisted earlier still poll.
+    /// [`Self::admit`]) except an admitted bound create, sent once
+    /// ([`Self::create`]); handles persisted earlier still poll.
     fn begin(&self, call: &Call) -> Result<String, ArmError> {
-        Err(self.refusal(call))
+        let body = self.admit(call)?;
+        self.create(call, body)
     }
 
     fn poll(&self, operation: &str) -> Result<Poll, ArmError> {
@@ -660,6 +777,10 @@ impl Arm for ArmClient {
             return Ok(None);
         };
         let owner = owner_tag(&found)?;
+        // Our tag on a bound app proves nothing alone: our PUT is an upsert.
+        if owner.is_some() && self.bound_app(resource) && !creator_matches(&found, &token) {
+            return Err(ArmError::Unknown);
+        }
         let config_digest = match self.body(resource) {
             Some(body) => digest::observed_digest(body, &found),
             None => UNMAPPED.into(),
@@ -1011,6 +1132,44 @@ fn sanitize(code: &str) -> Option<String> {
         .take(CODE_MAX)
         .collect();
     (!code.is_empty()).then_some(code)
+}
+
+/// Whether ARM records the principal of `token` (`Bearer <JWT>`) as the
+/// creator of `found`: `systemData.createdByType` is `Application` or
+/// `ManagedIdentity` and `systemData.createdBy` equals the token's `oid`,
+/// `appid` or `azp` claim (ASCII case-insensitively). The claims are read,
+/// not verified: the token is our own, just issued by our identity
+/// endpoint. Anything missing or malformed is no match.
+fn creator_matches(found: &Value, token: &str) -> bool {
+    use base64::Engine;
+    let claims = token
+        .strip_prefix("Bearer ")
+        .and_then(|jwt| jwt.split('.').nth(1))
+        .and_then(|payload| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload.trim_end_matches('='))
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<UniqueJson>(&bytes).ok())
+        .map(|UniqueJson(claims)| claims);
+    let Some(claims) = claims else {
+        return false;
+    };
+    let system = found.get("systemData");
+    let field = |name: &str| system.and_then(|data| data.get(name)).and_then(Value::as_str);
+    let service = field("createdByType").is_some_and(|kind| {
+        kind.eq_ignore_ascii_case("Application") || kind.eq_ignore_ascii_case("ManagedIdentity")
+    });
+    let Some(creator) = field("createdBy").filter(|creator| !creator.is_empty()) else {
+        return false;
+    };
+    service
+        && ["oid", "appid", "azp"].iter().any(|claim| {
+            claims
+                .get(*claim)
+                .and_then(Value::as_str)
+                .is_some_and(|ours| ours.eq_ignore_ascii_case(creator))
+        })
 }
 
 fn refused(code: &str) -> ArmError {
@@ -5153,4 +5312,328 @@ mod tests {
         assert_eq!(submitted.ops.journal(operation).unwrap(), journal);
         assert_eq!(submitted.step().outcome, StepOutcome::Uncertain {});
     }
-}
+
+    // ---------------------------------------- operation-bound creates
+
+    const BOUND_OP: &str = "0123456789abcdef0123456789abcdef";
+    const PRINCIPAL: &str = "11111111-2222-3333-4444-555555555555";
+
+    fn bound_app() -> String {
+        app(&aca::bound_app_name(BOUND_OP, "writer").unwrap())
+    }
+
+    /// The management token as IMDS issues it: a JWT naming our principal.
+    fn jwt_token() -> Step {
+        use base64::Engine;
+        let claims = json!({"oid": "99999999-0000-0000-0000-000000000000", "appid": PRINCIPAL});
+        let payload =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+        on(
+            TOKEN,
+            ok(json!({"access_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
+                "expires_on": "99999999999"})),
+        )
+    }
+
+    fn bound_adapter(base: &str, id: &str) -> ArmClient {
+        adapter(base, mapped(id), None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap()
+    }
+
+    /// `found` at the bound app, created by `creator`.
+    fn bound_found(id: &str, owner: Option<&str>, creator: &str) -> Value {
+        let mut echo = found(IMAGE, owner);
+        let name = id.rsplit('/').next().unwrap();
+        echo["id"] = json!(id);
+        echo["name"] = json!(name);
+        echo["systemData"] =
+            json!({"createdBy": creator, "createdByType": "Application", "lastModifiedBy": creator});
+        echo
+    }
+
+    #[test]
+    fn bound_app_names_are_deterministic_valid_and_operation_specific() {
+        let name = aca::bound_app_name(BOUND_OP, "writer").unwrap();
+        assert_eq!(Some(&name), aca::bound_app_name(BOUND_OP, "writer").as_ref());
+        assert!(name.starts_with("writer-") && name.len() == "writer-".len() + 16);
+        assert!(aca::is_bound_app_name(BOUND_OP, &name));
+        let other = "fedcba9876543210fedcba9876543210";
+        assert_ne!(aca::bound_app_name(other, "writer").unwrap(), name);
+        assert!(!aca::is_bound_app_name(other, &name));
+        assert_ne!(aca::bound_app_name(BOUND_OP, "reader-1").unwrap(), name);
+        let longest = aca::bound_app_name(BOUND_OP, "abcdefghijklmno").unwrap();
+        assert_eq!(longest.len(), 32);
+        for label in ["", "Writer", "1writer", "writer-", "w--r", "abcdefghijklmnop", "w_r"] {
+            assert_eq!(aca::bound_app_name(BOUND_OP, label), None, "{label}");
+        }
+        assert_eq!(aca::bound_app_name("not-an-operation", "writer"), None);
+        assert_eq!(aca::bound_app_name(&BOUND_OP.to_ascii_uppercase(), "writer"), None);
+        for name in ["writer", "app-1", &name.to_ascii_uppercase(), &format!("{name}0")] {
+            assert!(!aca::is_bound_app_name(BOUND_OP, name), "{name}");
+        }
+    }
+
+    /// Only an adapter bound to an operation dispatches new creates, and
+    /// then only at that operation's bound names; every other refusal stays.
+    #[test]
+    fn bound_creates_admit_only_the_operations_own_names() {
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let id = app("app-1");
+        assert!(!adapter(&base, mapped(&id), None).dispatches_new_creates());
+        for op in ["", "xyz", &BOUND_OP.to_ascii_uppercase()] {
+            assert!(adapter(&base, mapped(&id), None).with_bound_creates(op).is_err());
+        }
+        let arm = bound_adapter(&base, &id);
+        assert!(arm.dispatches_new_creates());
+        assert!(!arm.dispatches_new_updates());
+        assert!(!arm.dispatches_new_deletes());
+        assert!(!arm.dispatches_new_stops());
+        assert_eq!(
+            arm.begin(&call(&id, create())),
+            Err(refused("create_name_unbound"))
+        );
+        let bound = bound_app();
+        let arm = bound_adapter(&base, &bound);
+        let other = Verb::Put {
+            config_digest: digest::config_digest(&desired("example.azurecr.io/other:2")),
+        };
+        assert_eq!(
+            arm.begin(&call(&bound, other)),
+            Err(refused("config_digest_mismatch"))
+        );
+        assert_eq!(
+            arm.begin(&call(&bound, update())),
+            Err(refused("update_fence_unproven"))
+        );
+        assert_eq!(
+            arm.begin(&call(&bound, Verb::Delete)),
+            Err(refused("delete_fence_unproven"))
+        );
+        assert_eq!(
+            arm.begin(&call(&bound, Verb::Stop)),
+            Err(refused("stop_fence_unproven"))
+        );
+        let foreign = aca::bound_app_name("fedcba9876543210fedcba9876543210", "writer").unwrap();
+        let foreign = app(&foreign);
+        let arm = bound_adapter(&base, &foreign);
+        assert_eq!(
+            arm.begin(&call(&foreign, create())),
+            Err(refused("create_name_unbound"))
+        );
+        // A reserved owner tag in the body still refuses before any request.
+        let mut body = desired(IMAGE);
+        body["tags"]["VLITE-TENANT"] = json!("someone");
+        let arm = adapter(&base, vec![(bound.clone(), body.clone())], None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap();
+        let tagged_call = call(
+            &bound,
+            Verb::Put {
+                config_digest: digest::config_digest(&body),
+            },
+        );
+        assert_eq!(arm.begin(&tagged_call), Err(refused("owner_tag_reserved")));
+        assert!(fake.finish().is_empty());
+    }
+
+    /// One PUT of exactly the tagged profile body; the handle monitors the
+    /// async operation and falls back to the resource readback.
+    #[test]
+    fn a_bound_create_sends_one_tagged_put_and_returns_a_pollable_handle() {
+        let (listener, base) = bind();
+        let id = bound_app();
+        let monitor = format!("{base}/subscriptions/x/operations/op-1?api-version={API_VERSION}");
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(
+                    line("PUT", &id),
+                    reply(
+                        201,
+                        &[("azure-asyncoperation", &monitor)],
+                        &bound_found(&id, Some(OWNER), PRINCIPAL).to_string(),
+                    ),
+                ),
+            ],
+        );
+        let arm = bound_adapter(&base, &id);
+        let handle = arm.begin(&call(&id, create())).unwrap();
+        assert_eq!(handle, v1(format!("async:{monitor} resource:{id}")));
+        let seen = fake.finish();
+        let put = &seen[1];
+        assert!(put.header("authorization").unwrap().starts_with("Bearer eyJ"));
+        assert_eq!(put.header("content-type"), Some("application/json"));
+        assert_eq!(put.header("if-match"), None);
+        let sent: Value = serde_json::from_slice(&put.body).unwrap();
+        let expected: Value =
+            serde_json::from_slice(&tagged(&desired(IMAGE), OWNER).unwrap()).unwrap();
+        assert_eq!(sent, expected);
+        assert_eq!(sent["tags"]["vlite-tenant"], json!(OWNER));
+    }
+
+    /// Whatever the reply, nothing is retried: a dropped connection, a 5xx,
+    /// an uncoded 4xx or a monitor off the base leaves a readback handle
+    /// (outcome unknown); only a coded ARM rejection is refused.
+    #[test]
+    fn a_bound_create_never_retries_and_keeps_unknown_outcomes_pollable() {
+        let id = bound_app();
+        let resource = v1(format!("resource:{id}"));
+        let cases: Vec<(Step, Result<String, ArmError>)> = vec![
+            (dropped(line("PUT", &id)), Ok(resource.clone())),
+            (on(line("PUT", &id), status(500)), Ok(resource.clone())),
+            (on(line("PUT", &id), status(409)), Ok(resource.clone())),
+            (
+                on(
+                    line("PUT", &id),
+                    reply(201, &[("azure-asyncoperation", "https://elsewhere.example/op")], "{}"),
+                ),
+                Ok(resource.clone()),
+            ),
+            (on(line("PUT", &id), status(200)), Ok(resource.clone())),
+            (
+                on(line("PUT", &id), arm_error(409, "ContainerAppOperationInProgress")),
+                Err(refused("ContainerAppOperationInProgress")),
+            ),
+            (
+                on(line("PUT", &id), arm_error(403, "AuthorizationFailed")),
+                Err(refused("AuthorizationFailed")),
+            ),
+        ];
+        for (step, expected) in cases {
+            let (listener, base) = bind();
+            let fake = serve(listener, vec![jwt_token(), step]);
+            let arm = bound_adapter(&base, &id);
+            assert_eq!(arm.begin(&call(&id, create())), expected);
+            assert_eq!(fake.finish().len(), 2);
+        }
+        // No token: nothing was sent.
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![on(TOKEN, status(500))]);
+        let arm = bound_adapter(&base, &id);
+        assert_eq!(
+            arm.begin(&call(&id, create())),
+            Err(refused("token_unavailable"))
+        );
+        assert_eq!(fake.finish().len(), 1);
+        // A stopped clock refuses before any token.
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let mut arm = bound_adapter(&base, &id);
+        *TestClock::install(&mut arm, START).sample.lock().unwrap() = None;
+        assert_eq!(
+            arm.begin(&call(&id, create())),
+            Err(refused("clock_unavailable"))
+        );
+        assert!(fake.finish().is_empty());
+    }
+
+    /// The PUT is an upsert, so our tag proves nothing on its own: a bound
+    /// app reads as ours only when ARM records our own principal as its
+    /// creator. Anything else stays unknown (never adopted, never settled).
+    #[test]
+    fn a_bound_app_reads_as_ours_only_with_our_creator_provenance() {
+        let id = bound_app();
+        let listing = || {
+            let name = id.rsplit('/').next().unwrap();
+            on(
+                line("GET", &format!("{id}/revisions")),
+                page(vec![entry(&format!("{name}--r1"), true, 1, IMAGE)], None),
+            )
+        };
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(line("GET", &id), ok(bound_found(&id, Some(OWNER), PRINCIPAL))),
+                listing(),
+            ],
+        );
+        let observed = bound_adapter(&base, &id).read(&id).unwrap().unwrap();
+        assert_eq!(observed.owner.as_deref(), Some(OWNER));
+        assert_eq!(observed.config_digest, digest::config_digest(&desired(IMAGE)));
+        fake.finish();
+        let mut uppercase = bound_found(&id, Some(OWNER), &PRINCIPAL.to_ascii_uppercase());
+        uppercase["systemData"]["createdByType"] = json!("ManagedIdentity");
+        let mut missing = bound_found(&id, Some(OWNER), PRINCIPAL);
+        missing.as_object_mut().unwrap().remove("systemData");
+        let mut user = bound_found(&id, Some(OWNER), PRINCIPAL);
+        user["systemData"]["createdByType"] = json!("User");
+        let foreign = bound_found(&id, Some(OWNER), "someone@example.com");
+        for (found, expected) in [
+            (uppercase, true),
+            (missing, false),
+            (user, false),
+            (foreign, false),
+        ] {
+            let (listener, base) = bind();
+            let mut script = vec![jwt_token(), on(line("GET", &id), ok(found))];
+            if expected {
+                script.push(listing());
+            }
+            let fake = serve(listener, script);
+            let read = bound_adapter(&base, &id).read(&id);
+            assert_eq!(read.is_ok(), expected, "{read:?}");
+            fake.finish();
+        }
+        // A token that names no principal proves no provenance.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![token(), on(line("GET", &id), ok(bound_found(&id, Some(OWNER), PRINCIPAL)))],
+        );
+        assert_eq!(bound_adapter(&base, &id).read(&id), Err(ArmError::Unknown));
+        fake.finish();
+        // An untagged app there is someone else's: reported, for the
+        // driver's never-adopt pre-read, without provenance.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                token(),
+                on(line("GET", &id), ok(bound_found(&id, None, "someone@example.com"))),
+                listing(),
+            ],
+        );
+        let observed = bound_adapter(&base, &id).read(&id).unwrap().unwrap();
+        assert_eq!(observed.owner, None);
+        fake.finish();
+        // An unbound adapter reads as before, with no provenance check.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                token(),
+                on(line("GET", &id), ok(bound_found(&id, Some(OWNER), "someone@example.com"))),
+                listing(),
+            ],
+        );
+        let observed = adapter(&base, mapped(&id), None).read(&id).unwrap().unwrap();
+        assert_eq!(observed.owner.as_deref(), Some(OWNER));
+        fake.finish();
+    }
+
+    /// The offline profile precondition: every owned app is bound.
+    #[test]
+    fn a_profile_requires_bound_names_for_every_owned_app() {
+        let profile = |name: &str| {
+            let document = json!({"resources": [
+                {"id": format!("{SCOPE}/managedEnvironments/env-1"), "ownership": "verified",
+                    "body": {"location": "westus2"}},
+                {"id": app(name), "ownership": "owned", "body": desired(IMAGE)}
+            ]});
+            aca::Profile::parse(document.to_string().as_bytes()).unwrap()
+        };
+        let bound = aca::bound_app_name(BOUND_OP, "writer").unwrap();
+        assert!(profile(&bound).require_bound_creates(BOUND_OP).is_ok());
+        let error = profile("app-1").require_bound_creates(BOUND_OP).unwrap_err();
+        assert_eq!(error.code, "create_name_unbound");
+        let other = "fedcba9876543210fedcba9876543210";
+        assert_eq!(
+            profile(&bound).require_bound_creates(other).unwrap_err().code,
+            "create_name_unbound"
+        );
+    }}
