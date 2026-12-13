@@ -329,7 +329,11 @@ fn check_profile(raw: &[u8; 32]) -> Result<()> {
     } else if flags & format::FLAG_TEMPORAL != 0 && !crate::property_graph::temporal::supported() {
         Some(Profile::TemporalUnavailable)
     } else {
-        let unknown = flags & !(format::FLAG_GRAPH | format::FLAG_HISTORY | format::FLAG_TEMPORAL);
+        let unknown = flags
+            & !(format::FLAG_GRAPH
+                | format::FLAG_HISTORY
+                | format::FLAG_TEMPORAL
+                | format::FLAG_GRAPH_REVISIONS);
         (unknown != 0).then_some(Profile::UnknownFlags(unknown))
     };
     if let Some(reason) = unsupported {
@@ -471,6 +475,7 @@ fn inventory(loaded: &format::Loaded, prefix: &str) -> Result<Inventory> {
             graphs,
             None,
             loaded.sequence,
+            false,
             |id, count, bytes| {
                 if let Some(hash) = hashes.get_mut(&id) {
                     field(hash, &count.to_le_bytes());

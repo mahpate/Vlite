@@ -13,17 +13,25 @@
 #   finalize    job: remove the preserved original once the handoff was consumed
 #   abort       job (writer stopped): reinstall the original source instead
 #   discard     job: drop the handoff (needs AcknowledgeUnarchivedLoss)
+#   schedule    apply the Schedule-triggered Job (Config.MaintenanceSchedule cron
+#               + MaintenanceWindow); every execution runs `maintenance
+#               scheduled`, which freezes, waits for the fenced writer to exit,
+#               compacts, waits for the restarted writer to claim and finalizes
+#   unschedule  delete the scheduled Job (manual steps refuse to replace it)
+#   observe     read-only, even with -Execute: one JSON evidence record of the
+#               writer's revisions and per-replica restartCount/ready/state and
+#               the latest executions of both maintenance Jobs
 #
 # Without -Execute it performs no Azure call: it renders and validates the step
 # and prints the exact Azure CLI argv it would run. Job steps render a
 # per-operation manifest with New-VLiteHaMaintenanceJobTemplate, apply it to the
 # dedicated maintenance Job and wait for that execution's terminal status; the
-# runtime output is in the Job's console logs. There is no schedule trigger:
-# MaintenanceWindow is re-enforced by `run` itself.
+# runtime output is in the Job's console logs. MaintenanceWindow is re-enforced
+# by `run` and `maintenance scheduled` themselves.
 [CmdletBinding()]
 param(
     [string]$ConfigPath,
-    [ValidateSet('status', 'freeze', 'stop-writer', 'run', 'start-writer', 'finalize', 'abort', 'discard')]
+    [ValidateSet('status', 'freeze', 'stop-writer', 'run', 'start-writer', 'finalize', 'abort', 'discard', 'schedule', 'unschedule', 'observe')]
     [string]$Step,
     [string]$OperationId,
     [string]$ExpectedEpoch,
@@ -85,6 +93,85 @@ function Wait-VLiteHaJobExecution([hashtable]$Config, [string]$Execution) {
     } while ($true)
 }
 
+function Get-VLiteHaMaintenanceJob([hashtable]$Config, [string[]]$Scope, [string]$Name) {
+    $existing = Get-VLiteHaArray (@('containerapp', 'job', 'list') + $Scope)
+    $matches = @($existing | Where-Object { $_.name -ceq $Name })
+    if ($matches.Count -gt 1) { throw "The maintenance Job $Name is duplicated in inventory." }
+    if ($matches.Count -eq 0) { return $null }
+    Assert-VLiteHaOwned $matches[0] $Config 'maintenance'
+    $matches[0]
+}
+
+function Test-VLiteHaScheduledJob($Job) {
+    $null -ne $Job -and [string]$Job.properties.configuration.triggerType -ceq 'Schedule'
+}
+
+# Read-only acceptance evidence: each app's revisions and per-replica
+# restart/readiness (a fenced writer exits and ACA restarts it; a reader's
+# rollover keeps its replica and restartCount), plus the latest executions of
+# the manual and scheduled maintenance Jobs.
+function Get-VLiteHaAppEvidence([hashtable]$Config, [string[]]$Scope, [string]$Name, [string]$Role) {
+    $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Name) + $Scope)
+    Assert-VLiteHaOwned $app $Config $Role
+    $revisions = Get-VLiteHaArray (@('containerapp', 'revision', 'list', '--name', $Name) + $Scope)
+    $revisionEvidence = foreach ($revision in $revisions) {
+        if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
+            throw 'Malformed revision inventory; no evidence was recorded.'
+        }
+        $replicas = @()
+        if ($revision.properties.active) {
+            $replicas = foreach ($replica in (Get-VLiteHaArray (@('containerapp', 'replica', 'list', '--name', $Name,
+                    '--revision', $revision.name) + $Scope))) {
+                $container = @($replica.properties.containers | Where-Object { $_.name -ceq 'vlite' })
+                if ($container.Count -ne 1) { throw 'Malformed replica inventory; no evidence was recorded.' }
+                [ordered]@{
+                    name = [string]$replica.name; created = [string]$replica.properties.createdTime
+                    restartCount = $container[0].restartCount; ready = $container[0].ready
+                    started = $container[0].started; runningState = [string]$container[0].runningState
+                }
+            }
+        }
+        [ordered]@{
+            name = [string]$revision.name; active = $revision.properties.active
+            runningState = [string]$revision.properties.runningState; health = [string]$revision.properties.healthState
+            replicas = @($replicas)
+        }
+    }
+    [ordered]@{
+        name = $Name; latestRevision = [string]$app.properties.latestRevisionName
+        latestReadyRevision = [string]$app.properties.latestReadyRevisionName
+        runningStatus = [string]$app.properties.runningStatus
+        revisions = @($revisionEvidence)
+    }
+}
+
+function Get-VLiteHaMaintenanceEvidence([hashtable]$Config, [string[]]$Scope, [string]$ManualName, [string]$ScheduledName) {
+    $writer = Get-VLiteHaAppEvidence $Config $Scope $Config.WriterName 'writer'
+    $reader = $null
+    if ($Config.EnableReaders) { $reader = Get-VLiteHaAppEvidence $Config $Scope $Config.ReaderName 'reader' }
+    $jobs = foreach ($name in @($ManualName, $ScheduledName)) {
+        $job = Get-VLiteHaMaintenanceJob $Config $Scope $name
+        if ($null -eq $job) { [ordered]@{ name = $name; exists = $false }; continue }
+        $executions = Get-VLiteHaArray (@('containerapp', 'job', 'execution', 'list', '--name', $name) + $Scope)
+        $latest = @($executions | Sort-Object { [string]$_.properties.startTime } -Descending | Select-Object -First 5 | ForEach-Object {
+                [ordered]@{
+                    name = [string]$_.name; status = [string]$_.properties.status
+                    start = [string]$_.properties.startTime; end = [string]$_.properties.endTime
+                }
+            })
+        [ordered]@{
+            name = $name; exists = $true; trigger = [string]$job.properties.configuration.triggerType
+            executions = $latest
+        }
+    }
+    [ordered]@{
+        observedAt = [DateTime]::UtcNow.ToString('o')
+        writer = $writer
+        reader = $reader
+        jobs = @($jobs)
+    }
+}
+
 function Invoke-VLiteHaMaintenanceStep {
     [CmdletBinding()]
     param(
@@ -101,12 +188,24 @@ function Invoke-VLiteHaMaintenanceStep {
     Assert-VLiteHaMaintenanceTarget $Config
     $scope = @('--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup)
     $plan = [Collections.Generic.List[string]]::new()
+    $manualName = $Config.MaintenanceJobName
+    $scheduledName = Get-VLiteHaScheduledMaintenanceJobName $manualName
 
     if ($Step -ceq 'stop-writer') {
         if (-not $Execute) { return @("deactivate every revision of $($Config.WriterName) and confirm zero replicas") }
         Stop-VLiteRevisions $Config
         Assert-VLiteHaWriterStopped $Config
         return @("writer $($Config.WriterName) stopped: zero active revisions and replicas")
+    }
+    if ($Step -ceq 'observe') {
+        if ($OperationId -or $ExpectedEpoch -or $ExpectedRevision -or $AcknowledgeUnarchivedLoss) {
+            throw 'observe takes no OperationId, ExpectedEpoch, ExpectedRevision or AcknowledgeUnarchivedLoss.'
+        }
+        if (-not $Execute) {
+            return @("az containerapp show/revision list/replica list --name $($Config.WriterName) (read-only)",
+                "az containerapp job list; job execution list --name $manualName and $scheduledName (read-only)")
+        }
+        return @(Get-VLiteHaMaintenanceEvidence $Config $scope $manualName $scheduledName | ConvertTo-Json -Depth 8 -Compress)
     }
     if ($Step -ceq 'start-writer') {
         if (-not $Execute) { return @("activate the latest revision of $($Config.WriterName) and wait until ready") }
@@ -119,37 +218,80 @@ function Invoke-VLiteHaMaintenanceStep {
         return @("writer revision $revision ready")
     }
 
+    if ($Step -cin @('schedule', 'unschedule')) {
+        if ($OperationId -or $ExpectedEpoch -or $ExpectedRevision -or $AcknowledgeUnarchivedLoss) {
+            throw "$Step takes no OperationId, ExpectedEpoch, ExpectedRevision or AcknowledgeUnarchivedLoss."
+        }
+    }
+    if ($Step -ceq 'unschedule') {
+        if (-not $Execute) { return @("az containerapp job delete --name $scheduledName (only if it is the owned scheduled Job)") }
+        $deleted = [Collections.Generic.List[string]]::new()
+        # The manual name is checked too: older drivers scheduled under MaintenanceJobName itself.
+        foreach ($name in @($scheduledName, $manualName)) {
+            $job = Get-VLiteHaMaintenanceJob $Config $scope $name
+            if ($null -eq $job) { continue }
+            if (-not (Test-VLiteHaScheduledJob $job)) {
+                if ($name -ceq $scheduledName) { throw "The maintenance Job $name is not scheduled; refusing to delete it." }
+                continue
+            }
+            Invoke-VLiteAz (@('containerapp', 'job', 'delete', '--name', $name, '--yes') + $scope) | Out-Null
+            $deleted.Add("scheduled maintenance Job $name deleted")
+        }
+        if ($deleted.Count -eq 0) { return @("no scheduled maintenance Job $scheduledName; nothing to unschedule") }
+        return $deleted.ToArray()
+    }
+
     $phaseArgs = @{}
     if ($Step -ceq 'freeze') { $phaseArgs.ExpectedEpoch = $ExpectedEpoch; $phaseArgs.ExpectedRevision = $ExpectedRevision }
     elseif ($ExpectedEpoch -or $ExpectedRevision) { throw 'ExpectedEpoch and ExpectedRevision are valid only for freeze.' }
     if ($AcknowledgeUnarchivedLoss) { $phaseArgs.AcknowledgeUnarchivedLoss = $true }
     $secrets = @{ "archive-target-g$([int]$Config.SecretGeneration)" = ($Config.ArchiveTarget | ConvertTo-Json -Compress -Depth 5) }
     $environmentId = "/subscriptions/$($Config.SubscriptionId)/resourceGroups/$($Config.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($Config.Environment)"
-    $template = New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $secrets `
-        -OperationId $OperationId -Phase $Step @phaseArgs
+    $scheduled = $Step -ceq 'schedule'
+    if ($scheduled) {
+        $template = New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $secrets -Phase scheduled
+    } else {
+        $template = New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $secrets `
+            -OperationId $OperationId -Phase $Step @phaseArgs
+    }
+    $jobName = $template.name
+    if ($jobName -cne $(if ($scheduled) { $scheduledName } else { $manualName })) { throw 'The maintenance template named an unexpected Job.' }
     $argv = $template.properties.template.containers[0].args -join ' '
     if (-not $Execute) {
         $plan.Add("vlite-server $argv")
+        if ($scheduled) {
+            $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest> (cron $($Config.MaintenanceSchedule) UTC); no manual start")
+            return $plan.ToArray()
+        }
         if ($Step -cin @('run', 'abort')) { $plan.Insert(0, "confirm $($Config.WriterName) has zero active revisions and replicas") }
-        $plan.Add("az containerapp job create|update --name $($Config.MaintenanceJobName) --yaml <manifest>; job start; wait for the execution")
+        $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest>; job start; wait for the execution")
         return $plan.ToArray()
     }
     if ($Step -cin @('run', 'abort')) { Assert-VLiteHaWriterStopped $Config }
-    $existing = Get-VLiteHaArray (@('containerapp', 'job', 'list') + $scope)
-    $matches = @($existing | Where-Object { $_.name -ceq $Config.MaintenanceJobName })
-    if ($matches.Count -gt 1) { throw 'The maintenance Job is duplicated in inventory.' }
-    if ($matches.Count -eq 1) { Assert-VLiteHaOwned $matches[0] $Config 'maintenance' }
-    $verb = if ($matches.Count -eq 1) { 'update' } else { 'create' }
+    $manualJob = Get-VLiteHaMaintenanceJob $Config $scope $manualName
+    if (Test-VLiteHaScheduledJob $manualJob) {
+        throw "Maintenance Job $manualName was scheduled by an older driver; run unschedule first."
+    }
+    $scheduledJob = Get-VLiteHaMaintenanceJob $Config $scope $scheduledName
+    if ($null -ne $scheduledJob -and -not (Test-VLiteHaScheduledJob $scheduledJob)) {
+        throw "Maintenance Job $scheduledName exists but is not scheduled; refusing to replace it."
+    }
+    if (-not $scheduled -and $null -ne $scheduledJob) {
+        throw "Scheduled maintenance Job $scheduledName exists; run unschedule before a manual step so no cron execution races it."
+    }
+    $job = if ($scheduled) { $scheduledJob } else { $manualJob }
+    $verb = if ($null -ne $job) { 'update' } else { 'create' }
     $root = Join-Path ([IO.Path]::GetTempPath()) "vlite-maint-$([Guid]::NewGuid().ToString('N'))"
     Set-VLitePrivateDirectory $root
     try {
         $manifest = Join-Path $root 'job.json'
         [IO.File]::WriteAllText($manifest, ($template | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
-        Invoke-VLiteAz (@('containerapp', 'job', $verb, '--name', $Config.MaintenanceJobName) + $scope + @('--yaml', $manifest)) | Out-Null
+        Invoke-VLiteAz (@('containerapp', 'job', $verb, '--name', $jobName) + $scope + @('--yaml', $manifest)) | Out-Null
     } finally {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
-    $started = Invoke-VLiteAz (@('containerapp', 'job', 'start', '--name', $Config.MaintenanceJobName) + $scope)
+    if ($scheduled) { return @("maintenance Job $jobName scheduled at cron $($Config.MaintenanceSchedule) UTC ($argv)") }
+    $started = Invoke-VLiteAz (@('containerapp', 'job', 'start', '--name', $jobName) + $scope)
     $execution = [string]$started.name
     if ($execution -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') { throw 'The job start returned no execution name; its outcome is unknown.' }
     $status = Wait-VLiteHaJobExecution $Config $execution

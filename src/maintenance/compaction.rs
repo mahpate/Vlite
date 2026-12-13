@@ -10,9 +10,11 @@
 //!
 //! Exact preservation: lineage, global sequence `S`, collection IDs, names,
 //! settings, record bodies, record revisions, allocator high-waters, graph
-//! IDs/names/keys/labels/properties/endpoints/attachments/schema/indexes.
-//! Monotonic preservation: graph node/edge revisions may rise to at most `S`
-//! and never fall, so stale CAS tokens fail and the next write exceeds `S`.
+//! IDs/names/keys/labels/properties/endpoints/attachments/schema/indexes,
+//! and graph node/edge revisions (restated by `FLAG_GRAPH_REVISIONS`
+//! snapshots), so CAS tokens and identities derived from a revision, such as
+//! memory receipts, survive. Graph change-feed cursors from before the
+//! compaction become stale.
 
 use super::{require_complete, source};
 use crate::{Error, Result, format};
@@ -127,7 +129,7 @@ pub(crate) fn scan(loaded: &format::Loaded) -> std::result::Result<Manifest, Ref
             "compact or stored-precision images are not supported",
         ));
     }
-    let known = format::FLAG_GRAPH | format::FLAG_HISTORY;
+    let known = format::FLAG_GRAPH | format::FLAG_HISTORY | format::FLAG_GRAPH_REVISIONS;
     if flags & !known != 0 {
         return Err(refuse(
             "unsupported_source",
@@ -268,15 +270,13 @@ pub(crate) fn scan(loaded: &format::Loaded) -> std::result::Result<Manifest, Ref
     })
 }
 
-/// Proves `after` preserves `before`. Graph revisions may rise to at most
-/// `S` but never fall; everything else must match exactly.
+/// Proves `after` preserves `before` exactly.
 pub(crate) fn compare(before: &Manifest, after: &Manifest) -> std::result::Result<(), String> {
-    let s = before.sequence;
     let fail = |what: &str| Err(format!("candidate does not preserve {what}"));
     if after.lineage != before.lineage {
         return fail("lineage");
     }
-    if after.sequence != s {
+    if after.sequence != before.sequence {
         return fail("the global commit sequence");
     }
     if after.dimensions != before.dimensions {
@@ -310,19 +310,10 @@ pub(crate) fn compare(before: &Manifest, after: &Manifest) -> std::result::Resul
                 {
                     return fail("graph content, attachments, schema or indexes");
                 }
-                for (revisions_old, revisions_new) in [
-                    (&old.node_revisions, &new.node_revisions),
-                    (&old.edge_revisions, &new.edge_revisions),
-                ] {
-                    if revisions_old.len() != revisions_new.len() {
-                        return fail("graph entity sets");
-                    }
-                    for (entity, &revision) in revisions_old {
-                        match revisions_new.get(entity) {
-                            Some(&next) if next >= revision && next <= s => {}
-                            _ => return fail("monotonic graph revisions"),
-                        }
-                    }
+                if new.node_revisions != old.node_revisions
+                    || new.edge_revisions != old.edge_revisions
+                {
+                    return fail("graph node or edge revisions");
                 }
             }
         }
@@ -435,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_source_round_trips_twice_with_monotonic_graph_revisions() {
+    fn rich_source_round_trips_twice_with_exact_graph_revisions() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("src.vlite");
         rich(&file);
@@ -452,12 +443,27 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(graph.next_node_id, 3, "deleted highest node ID is retained");
+        let before = result
+            .before
+            .graphs
+            .as_ref()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(graph.node_revisions, before.node_revisions);
+        assert_eq!(graph.edge_revisions, before.edge_revisions);
         assert!(
             graph
                 .node_revisions
                 .values()
-                .all(|&revision| revision <= result.after.sequence)
+                .any(|&revision| revision < result.after.sequence),
+            "the fixture keeps a node revision below S"
         );
+        let candidate_flags = crate::format::load(&mut std::fs::File::open(&candidate).unwrap())
+            .unwrap()
+            .flags;
+        assert_ne!(candidate_flags & crate::format::FLAG_GRAPH_REVISIONS, 0);
         let second = transform(
             &candidate,
             &dir.path().join("staging2"),
@@ -466,6 +472,7 @@ mod tests {
         .unwrap();
         assert_eq!(second.after.sequence, result.before.sequence);
         assert_eq!(second.after.lineage, result.before.lineage);
+        assert_eq!(second.after.graphs, result.before.graphs);
     }
 
     #[test]
@@ -492,8 +499,8 @@ mod tests {
         assert!(mutated(&|m| {
             *first_graph(m).edge_revisions.values_mut().next().unwrap() = s + 1;
         }));
-        // Raising a graph revision to S is allowed.
-        assert!(!mutated(&|m| {
+        // Raising a graph revision, even to at most S, is not preservation.
+        assert!(mutated(&|m| {
             *first_graph(m).edge_revisions.values_mut().next().unwrap() = s;
         }));
         assert!(mutated(&|m| {

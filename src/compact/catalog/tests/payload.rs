@@ -117,6 +117,7 @@ pub(super) fn fingerprint(loaded: &Loaded) -> Vec<String> {
             graph,
             None,
             loaded.sequence,
+            false,
             |id, count, body| {
                 let revisions =
                     crate::property_graph::frame::kept_revisions(graph.graph(id).unwrap(), None);

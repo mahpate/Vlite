@@ -137,6 +137,11 @@ fn recognized(name: &str, directory: bool) -> bool {
             | "audit.1.jsonl"
             | "next-startup"
             | "control-state.lock"
+            // Fingerprints of revoked bearer tokens. Bearer tokens are
+            // excluded from the bundle (a restore provisions new ones), so
+            // the marker stays with this installation's admin directory,
+            // which in-place maintenance and failover keep byte-identical.
+            | admin::TOKEN_REVOCATIONS
     ) || temporary(name)
         || generated(name)
         || name
@@ -967,6 +972,7 @@ mod tests {
             "audit.1.jsonl",
             "next-startup",
             "control-state.lock",
+            "read-only-token-revocations.json",
             ".tmpAbC123",
             "backup-1700000000000-1.vlite",
             "backup-1700000000000-1.vlite.manifest.json",
@@ -997,12 +1003,20 @@ mod tests {
             assert!(!recognized(name, false), "{name}");
         }
         assert!(!recognized(".tmpAbC123", true));
+        assert!(!recognized("read-only-token-revocations.json", true));
+        assert!(!migration_sidecar_known(
+            "read-only-token-revocations.json",
+            false,
+            true
+        ));
         assert!(!recognized("users.json", true));
         assert!(!recognized("staging", true));
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("users.json"), b"[]").unwrap();
         std::fs::create_dir(dir.path().join("cloud-backup")).unwrap();
+        // A durable read-only revocation must not block publishing a base.
+        std::fs::write(dir.path().join(admin::TOKEN_REVOCATIONS), b"[]").unwrap();
         assert!(check_directory(dir.path()).is_ok());
         std::fs::write(dir.path().join("unrecognized-policy.json"), b"{}").unwrap();
         let error = check_directory(dir.path()).unwrap_err();

@@ -149,7 +149,7 @@ fn snapshot_bodies(
     offset: u64,
 ) -> Result<Vec<GraphBody>> {
     let mut bodies = Vec::new();
-    compacted_bodies(state, None, floor, |graph, count, body| {
+    compacted_bodies(state, None, floor, false, |graph, count, body| {
         if graph.0 != owner {
             return Err(corrupt(offset, "graph base snapshot owner mismatch"));
         }

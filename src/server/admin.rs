@@ -897,7 +897,7 @@ fn identity(s: &Service, role: &Role, open: bool, user: Option<&super::users::Pr
 #[cfg(test)]
 mod token_revocation_tests;
 
-const TOKEN_REVOCATIONS: &str = "read-only-token-revocations.json";
+pub(super) const TOKEN_REVOCATIONS: &str = "read-only-token-revocations.json";
 
 fn token_fingerprint(token: &BearerToken) -> String {
     let length = token.0.iter().position(|byte| *byte == 0).unwrap_or(256);

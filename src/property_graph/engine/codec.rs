@@ -41,7 +41,8 @@ pub const ENTRY_HEADER_BYTES: usize = 8;
 
 /// Entry tags (closed set). Tag 12 carries a declared schema (EPIC-008; layout
 /// in [`super::schema`]). Tags 13..=15 (Gap 3) appear only in files that use
-/// graph expiry. Tags 65..=69 (Gap 4, [`TemporalEntry`]) appear only in files
+/// graph expiry. Tags 16 and 17 appear only in snapshot bodies of files with
+/// `FLAG_GRAPH_REVISIONS`. Tags 65..=69 (Gap 4, [`TemporalEntry`]) appear only in files
 /// with the temporal capability flag.
 pub mod tag {
     pub const CREATE_GRAPH: u8 = 1;
@@ -59,6 +60,8 @@ pub mod tag {
     pub const NODE_EXPIRY: u8 = 13;
     pub const EDGE_EXPIRY: u8 = 14;
     pub const RECLAIM: u8 = 15;
+    pub const NODE_REVISION: u8 = 16;
+    pub const EDGE_REVISION: u8 = 17;
     pub const VECTOR_MUTATION: u8 = 64;
     pub const TEMPORAL_PUT_EDGE: u8 = 65;
     pub const TEMPORAL_APPEND_SEGMENT: u8 = 66;
@@ -149,6 +152,17 @@ pub enum GraphEntry {
     Reclaim {
         at_ms: u64,
     },
+    /// Snapshot only: the revision of the node restated directly before,
+    /// below the snapshot sequence. Payload: `node_id u64`, `revision u64`.
+    NodeRevision {
+        node_id: NodeId,
+        revision: u64,
+    },
+    /// Snapshot only: the same for the edge restated directly before.
+    EdgeRevision {
+        edge_id: EdgeId,
+        revision: u64,
+    },
     /// One `encode_batch_entries` entry for `collection`, carried verbatim.
     /// Only its envelope is checked here; the adapter validates its content.
     VectorMutation {
@@ -178,6 +192,8 @@ impl GraphEntry {
             Self::NodeExpiry { .. } => tag::NODE_EXPIRY,
             Self::EdgeExpiry { .. } => tag::EDGE_EXPIRY,
             Self::Reclaim { .. } => tag::RECLAIM,
+            Self::NodeRevision { .. } => tag::NODE_REVISION,
+            Self::EdgeRevision { .. } => tag::EDGE_REVISION,
             Self::VectorMutation { .. } => tag::VECTOR_MUTATION,
             Self::Temporal(entry) => entry.tag(),
         }
@@ -208,6 +224,12 @@ impl GraphEntry {
             | Self::NodeExpiry { .. }
             | Self::EdgeExpiry { .. }
             | Self::Reclaim { .. } => Ok(()),
+            Self::NodeRevision { revision, .. } | Self::EdgeRevision { revision, .. } => {
+                if *revision == 0 {
+                    return Err(GraphError::Corrupt("zero graph revision"));
+                }
+                Ok(())
+            }
             Self::PutNode {
                 key,
                 labels,
@@ -486,6 +508,17 @@ fn encode_payload(entry: &GraphEntry, bytes: &mut Vec<u8>) {
             }
         }
         GraphEntry::Reclaim { at_ms } => bytes.extend_from_slice(&at_ms.to_le_bytes()),
+        GraphEntry::NodeRevision {
+            node_id: NodeId(id),
+            revision,
+        }
+        | GraphEntry::EdgeRevision {
+            edge_id: EdgeId(id),
+            revision,
+        } => {
+            bytes.extend_from_slice(&id.to_le_bytes());
+            bytes.extend_from_slice(&revision.to_le_bytes());
+        }
         GraphEntry::VectorMutation { collection, entry } => {
             bytes.extend_from_slice(&collection.to_le_bytes());
             bytes.extend_from_slice(&[0, 0]);
@@ -557,6 +590,7 @@ fn payload_len(entry: &GraphEntry) -> Result<usize, GraphError> {
             8 + if expires_at_ms.is_some() { 8 } else { 0 }
         }
         GraphEntry::Reclaim { .. } => 8,
+        GraphEntry::NodeRevision { .. } | GraphEntry::EdgeRevision { .. } => 16,
         GraphEntry::VectorMutation { entry, .. } => entry
             .len()
             .checked_add(4)
@@ -791,6 +825,14 @@ fn decode_payload(tag: u8, payload: &[u8]) -> Result<GraphEntry, GraphError> {
             expires_at_ms: r.deadline()?,
         },
         tag::RECLAIM => GraphEntry::Reclaim { at_ms: r.u64()? },
+        tag::NODE_REVISION => GraphEntry::NodeRevision {
+            node_id: NodeId(r.u64()?),
+            revision: r.u64()?,
+        },
+        tag::EDGE_REVISION => GraphEntry::EdgeRevision {
+            edge_id: EdgeId(r.u64()?),
+            revision: r.u64()?,
+        },
         tag::VECTOR_MUTATION => {
             let collection = r.u16()?;
             r.reserved_u16()?;
@@ -1413,7 +1455,7 @@ mod tests {
 
     #[test]
     fn unknown_tags_are_rejected() {
-        for tag in (0..=255u8).filter(|t| !matches!(t, 1..=15 | 64..=69)) {
+        for tag in (0..=255u8).filter(|t| !matches!(t, 1..=17 | 64..=69)) {
             assert_eq!(
                 decode_one(&raw(tag, &[])),
                 Err(GraphError::UnknownEntryTag(tag)),

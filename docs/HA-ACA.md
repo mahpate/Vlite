@@ -1768,7 +1768,11 @@ subscription. No production window or schedule is configured.
 (`WriterStorageType = 'NfsAzureFile'` in the HA config; SMB is refused because
 the install step needs `rename_no_replace`), a `MaintenanceJobName`, an
 optional `MaintenanceWindow = 'HH:MM-HH:MM'` (UTC, enforced again by `run`),
-and the image that carries `vlite-server maintenance`.
+and the image that carries `vlite-server maintenance`. If that image is in a
+private Azure Container Registry, set `ImageRegistryServer =
+'<name>.azurecr.io'` (`Image` must be pulled from it): the app and maintenance
+Job templates then pull with each role's own identity (the writer identity for
+the Job), so grant those identities AcrPull. Without it, no registry is emitted.
 
 Every phase runs as a one-shot ACA Job execution using the writer identity,
 because the authority store is managed-identity only. The Job mounts only
@@ -1815,6 +1819,113 @@ and hands it off instead, so the original resumes after an aborted stop.
 `discard -AcknowledgeUnarchivedLoss` drops the handoff: the next start
 restores the archived base and loses unarchived writes. Never delete the
 journal, the preserved original or the authority record to clear a refusal.
+
+`status` also answers before any freeze: with no journal for the operation it
+reports `journal: null` with the current authority epoch and revision, which
+are the `-ExpectedEpoch` and `-ExpectedRevision` for `freeze`. `run` refuses
+before any cleanup or change when `--work-dir` overlaps the database, its
+preserved original or the admin directory (aliases and symlinks resolved),
+and it never removes a pre-existing work directory it did not create.
+
+Memory receipts keep their identity: compaction preserves each graph record's
+revision (image flag 128), so a replayed request returns its original receipt
+ID and sequence after the handoff. Upgrade readers before the first
+compaction; older binaries refuse flagged images (`UnsupportedFeature`). Graph
+change-feed cursors and `graph_sequence` are not preserved; consumers resume
+from a fresh read.
+
+### Scheduled execution
+
+With `MaintenanceWindow` and `MaintenanceSchedule` (five-field cron, UTC) in
+the HA config, `-Step schedule` applies the Job with a `Schedule` trigger
+(parallelism 1, no retries) running `vlite-server maintenance scheduled`;
+it does not start an execution. The scheduled Job is named
+`<MaintenanceJobName>-sched` (so `MaintenanceJobName` is at most 26
+characters), distinct from the manual Job `MaintenanceJobName`; neither step
+creates, replaces or deletes the other's Job. `-Step unschedule` deletes only
+the owned `-sched` Job with a `Schedule` trigger (and a Job an older driver
+scheduled under `MaintenanceJobName` itself). Manual steps still refuse while
+the scheduled Job exists, so no cron execution races them: run `unschedule`
+first. Each execution:
+
+- skips when another execution holds `<db>.maintenance.lock`, outside the
+  window, within `--min-interval-hours` (default 20) of the last operation,
+  or when no archived writer is serving;
+- otherwise freezes the authority; the serving writer fences itself and
+  exits, and its restarts refuse while the handoff is `Frozen`;
+- waits up to `--stop-timeout-seconds` for the writer's database lock to
+  free, runs, installs the candidate (`Ready`), waits up to
+  `--claim-timeout-seconds` for the restarted writer to consume it, then
+  finalizes;
+- records the operation in `<authority prefix>maintenance/scheduled.json`;
+  any later execution resumes an unfinished operation, even outside the
+  window.
+
+ACA must restart the fenced writer container for it to consume `Ready`; that
+restart behaviour is not yet qualified. Use `abort` (after `unschedule`) to
+back out a frozen scheduled operation.
+
+**Acceptance evidence:** `-Step observe -Execute` is read-only. It prints one
+JSON record: the writer's latest and latest-ready revisions, each revision's
+active/running/health state, each active replica's `restartCount`, `ready`,
+`started` and `runningState`, and the five latest executions (name, status,
+start, end) of both the manual and `-sched` Jobs. Run it before `freeze` or
+`schedule`, while frozen (the writer's `restartCount` rises as fenced
+restarts refuse), and after the claim (one ready replica, the execution
+`Succeeded`). Pair each record with the Job and writer console logs and with
+`status` output (journal `Ready`, then consumed and finalized). With
+`EnableReaders`, the record carries the same fields for the reader app. A
+nondestructive reader rollover keeps the same reader replica name and
+`restartCount` across the new archive baseline. A Job or
+fixture process does not prove ACA restart behaviour; only these records from
+a real ACA writer do.
+
+**NFS install (unqualified):** an isolated ACA probe on an `NfsAzureFile`
+mount (nfs4) returned `EINVAL` for `renameat2(RENAME_NOREPLACE)`. When that
+no-clobber rename reports unsupported and both directories are on NFS (and
+the source is a regular file), `run` and `abort` instead hard-link the file to
+the free destination name (an occupied name is refused, never replaced),
+fsync the destination directory, unlink the source name and fsync the source
+directory. An interruption between the link and the unlink leaves both names
+on one inode; a rerun of `run` completes the move in the install direction,
+and `abort` keeps the database name and drops the alias. Any other dual-name
+or mismatched-inode state is refused. SMB/CIFS and unidentified filesystems
+still refuse. The ACA probe established the link, collision, flock and crash
+primitives. A default maintenance acceptance run and the six-case process
+abort and interruption matrix on the ACA NFS mount have since passed (see the
+next paragraph). Cross-host interruption and power loss are not yet qualified.
+
+**NFS exclusive read lock:** the NFSv4 client refuses an exclusive `flock` on
+a read-only descriptor with `EBADF`, which made automatic baseline publication
+and `cloud-backup/run` fail on the ACA NFS mount (both verify and inspect the
+staged file under an exclusive lock). Maintenance sources and exclusive
+directory reads now retry only that `EBADF` through a second handle opened
+read-write, which is never written, and keep it only when it names the same
+file (device and inode) as the read-only handle. Reads still use the read-only
+handle. A held lock still returns `Locked`, and a replaced path, a refused
+write-capable open or any other lock error fails closed. Local filesystems
+are unchanged. With this fix (commit `720ebce7`), the default maintenance
+acceptance ran on an isolated ACA Job with the writer and admin directories on
+an nfs4 `NfsAzureFile` mount. It used the unchanged production binary with no
+diagnostic preload. Execution `ha-maint-nfs-46b476-3fkwv1n` passed all 25
+checks, including the automatic baseline and `cloud-backup/run`. Its writer
+and reader were processes inside that Job, so this run does not qualify a
+standalone ACA writer restarting after fencing. The same commit, image and
+nfs4 mount then passed all six process abort and interruption cases, each
+with full fixture cleanup (execution names prefixed `ha-maint-nfs-46b476-`):
+
+| Case | Execution | Checks |
+|------|-----------|--------|
+| abort while frozen | `tnfxfa7` | 25 |
+| abort once Ready | `cz8b385` | 27 |
+| resume after the original was linked | `zsrfs9g` | 28 |
+| resume after the candidate was linked | `5g4vdmv` | 28 |
+| abort after the original was linked | `3wdthl9` | 28 |
+| abort after the candidate was linked | `vdrhqtw` | 28 |
+
+These interrupt processes inside one Job; they do not qualify a standalone
+ACA writer restart, cross-host interruption, storage power loss or the final
+integrated build, which all remain unqualified.
 
 Dashboard sign-in sessions do not survive the writer restart; sign in again.
 Revoking the configured read-only token persists in
@@ -1889,9 +2000,10 @@ slice records. A log event or field alone is not an HTTP error code.
 - ACA gateway load and staleness measurements, or a completed ACA run of the
   Blob fencing measurement.
 - Query routing of writes to readers, position tokens or read-your-writes overrides.
-- A scheduled ACA trigger or ACA-qualified run of the
-  [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified).
-  The phases are run manually through the driver. Automated ARM mutation stays
+- An ACA-qualified run, manual or scheduled, of the
+  [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified):
+  the NFS link/unlink install fallback is tested only on local Linux (see
+  the NFS install note there). Automated ARM mutation stays
   refused because ACA ignored `If-None-Match: *` and overwrote an existing
   resource, so neither a GET before the PUT, tags nor elapsed time can fence a
   stale actuator.

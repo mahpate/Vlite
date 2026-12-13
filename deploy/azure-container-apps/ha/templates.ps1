@@ -309,6 +309,13 @@ function Test-VLiteHaParameters {
     if ($Config.Image -isnot [string] -or $Config.Image -cnotmatch '^[^\s@]+@sha256:[a-fA-F0-9]{64}$') {
         throw 'Config.Image must be an explicit image digest reference (...@sha256:<64 hex>); tags and default images are prohibited.'
     }
+    if ($Config.ContainsKey('ImageRegistryServer')) {
+        $registry = $Config.ImageRegistryServer
+        if ($registry -isnot [string] -or $registry -cnotmatch '^[a-z0-9]{5,50}\.azurecr\.io\z' -or
+            -not $Config.Image.StartsWith("$registry/", [StringComparison]::Ordinal)) {
+            throw 'Config.ImageRegistryServer must be the private <name>.azurecr.io registry that Config.Image is pulled from.'
+        }
+    }
     if ($Config.DeploymentId -isnot [string] -or $Config.DeploymentId -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}$') {
         throw 'Config.DeploymentId must be a short opaque lowercase identifier (1..63 characters).'
     }
@@ -660,6 +667,20 @@ function New-VLiteHaAppTemplate {
     }
     $identityAssignments = @{}
     $identityAssignments[$Config["${Role}IdentityId"]] = @{}
+    $configuration = @{
+        activeRevisionsMode = 'Single'
+        secrets = $appSecrets
+        ingress = @{
+            external = ($Role -eq 'Gateway')
+            targetPort = 8080
+            transport = 'http'
+            allowInsecure = $false
+            additionalPortMappings = @()
+            stickySessions = @{ affinity = 'none' }
+            traffic = @(@{ latestRevision = $true; weight = 100 })
+        }
+    }
+    Add-VLiteHaImageRegistry $Config $configuration $Config["${Role}IdentityId"]
     @{
         name = $Config["${Role}Name"]
         location = $Config.Location
@@ -673,19 +694,7 @@ function New-VLiteHaAppTemplate {
         properties = @{
             managedEnvironmentId = $EnvironmentId
             workloadProfileName = $Config.WorkloadProfileName
-            configuration = @{
-                activeRevisionsMode = 'Single'
-                secrets = $appSecrets
-                ingress = @{
-                    external = ($Role -eq 'Gateway')
-                    targetPort = 8080
-                    transport = 'http'
-                    allowInsecure = $false
-                    additionalPortMappings = @()
-                    stickySessions = @{ affinity = 'none' }
-                    traffic = @(@{ latestRevision = $true; weight = 100 })
-                }
-            }
+            configuration = $configuration
             template = @{
                 revisionSuffix = $Revision
                 terminationGracePeriodSeconds = [int]$Config["${Role}TerminationGracePeriodSeconds"]
@@ -724,6 +733,14 @@ function New-VLiteHaAppTemplate {
                 })
             }
         }
+    }
+}
+
+# A private registry (Config.ImageRegistryServer) is pulled with the role's own
+# user-assigned identity, so no extra identity is attached to any app or Job.
+function Add-VLiteHaImageRegistry([hashtable]$Config, [hashtable]$Configuration, [string]$IdentityId) {
+    if ($Config.ContainsKey('ImageRegistryServer')) {
+        $Configuration.registries = @(@{ server = $Config.ImageRegistryServer; identity = $IdentityId })
     }
 }
 
@@ -1044,17 +1061,26 @@ function New-VLiteHaWorkerJobTemplate {
 # already advanced; an unknown outcome is resumed by rerunning the same
 # operation explicitly). run, abort and finalize mount the legacy writer's
 # shared database volume, which must be NfsAzureFile because the job's
-# no-replace renames refuse SMB/CIFS. There is no schedule trigger: the
-# operator driver (maintenance-driver.ps1) renders one manifest per phase and
+# no-replace renames refuse SMB/CIFS. The operator driver
+# (maintenance-driver.ps1) renders one manual manifest per phase and
 # operation, and MaintenanceWindow (HH:MM-HH:MM UTC) is enforced again by the
-# runtime for `run`.
+# runtime for `run`. Phase `scheduled` instead renders a Schedule-triggered
+# Job (Config.MaintenanceSchedule cron, MaintenanceWindow required, no
+# OperationId): each execution runs `maintenance scheduled`, which starts at
+# most one operation per window, waits for the fenced writer to stop,
+# compacts, waits for the restarted writer to claim and finalizes, and
+# resumes any unfinished operation on its next execution. The scheduled Job is
+# named Get-VLiteHaScheduledMaintenanceJobName (MaintenanceJobName + '-sched'),
+# so it never collides with the manual Job.
+function Get-VLiteHaScheduledMaintenanceJobName([string]$Name) { "$Name-sched" }
+
 function New-VLiteHaMaintenanceJobTemplate {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Config,
         [Parameter(Mandatory)][string]$EnvironmentId,
         [Parameter(Mandatory)][hashtable]$Secrets,
-        [Parameter(Mandatory)][string]$OperationId,
+        [string]$OperationId,
         [string]$Phase = 'run',
         [string]$ExpectedEpoch,
         [string]$ExpectedRevision,
@@ -1071,9 +1097,16 @@ function New-VLiteHaMaintenanceJobTemplate {
     if (-not [string]::Equals($EnvironmentId, $expectedEnvironmentId, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'EnvironmentId must be the full resource ID matching Config.SubscriptionId, ResourceGroup and the new HA Environment.'
     }
-    if ($OperationId -cnotmatch '^[0-9a-f]{32}\z') { throw 'OperationId must be 32 lowercase hexadecimal characters.' }
-    if ($Phase -cnotin @('freeze', 'run', 'abort', 'discard', 'finalize', 'status')) {
-        throw 'Phase must be exactly freeze, run, abort, discard, finalize or status.'
+    if ($Phase -cnotin @('freeze', 'run', 'abort', 'discard', 'finalize', 'status', 'scheduled')) {
+        throw 'Phase must be exactly freeze, run, abort, discard, finalize, status or scheduled.'
+    }
+    $scheduled = $Phase -ceq 'scheduled'
+    if ($scheduled) {
+        if ($PSBoundParameters.ContainsKey('OperationId')) {
+            throw 'scheduled takes no OperationId: each execution starts or resumes its own operation.'
+        }
+    } elseif ($OperationId -cnotmatch '^[0-9a-f]{32}\z') {
+        throw 'OperationId must be 32 lowercase hexadecimal characters.'
     }
     $freezeArgs = @()
     if ($Phase -ceq 'freeze') {
@@ -1090,12 +1123,15 @@ function New-VLiteHaMaintenanceJobTemplate {
     Assert-VLiteHaKeys $Config @('MaintenanceJobName')
     if ($Config.ArchiveTarget -isnot [hashtable]) { throw 'Config.ArchiveTarget must be an object.' }
     $name = $Config.MaintenanceJobName
-    if ($name -isnot [string] -or $name.Length -lt 3 -or $name.Length -gt 32 -or
+    if ($name -isnot [string] -or $name.Length -lt 3 -or $name.Length -gt 26 -or
         $name -cnotmatch '^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\z' -or $name -cin $script:VLiteHaSingletonNames) {
-        throw 'Config.MaintenanceJobName must be a new lowercase ACA name of 3..32 characters, without consecutive or trailing hyphens.'
+        throw 'Config.MaintenanceJobName must be a new lowercase ACA name of 3..26 characters (its scheduled Job appends -sched), without consecutive or trailing hyphens.'
     }
+    $scheduledName = Get-VLiteHaScheduledMaintenanceJobName $name
     foreach ($key in @('Environment', 'GatewayName', 'WriterName', 'ReaderName', 'WorkerJobName')) {
-        if ($name -ceq $Config[$key]) { throw 'Config.MaintenanceJobName must differ from the environment, every serving app and the worker Job.' }
+        if ($name -ceq $Config[$key] -or $scheduledName -ceq $Config[$key]) {
+            throw 'Config.MaintenanceJobName (and its -sched scheduled Job) must differ from the environment, every serving app and the worker Job.'
+        }
     }
     Assert-VLiteHaResources $Config 'Maintenance'
     $values = $Config.Clone()
@@ -1108,7 +1144,14 @@ function New-VLiteHaMaintenanceJobTemplate {
             $w.Substring(0, 5) -ceq $w.Substring(6, 5)) {
             throw 'Config.MaintenanceWindow must be HH:MM-HH:MM (UTC, two distinct times; may wrap midnight).'
         }
-        if ($Phase -ceq 'run') { $window = @('--window', $w) }
+        if ($Phase -cin @('run', 'scheduled')) { $window = @('--window', $w) }
+    }
+    if ($scheduled) {
+        if ($window.Count -eq 0) { throw 'scheduled requires Config.MaintenanceWindow.' }
+        $cron = $Config['MaintenanceSchedule']
+        if ($cron -isnot [string] -or $cron -cnotmatch '^[0-9*/,-]+(?: [0-9*/,-]+){4}\z') {
+            throw 'scheduled requires Config.MaintenanceSchedule, a five-field UTC cron expression such as */15 * * * *.'
+        }
     }
     $secretName = "archive-target-g$([int]$Config.SecretGeneration)"
     if ($Secrets.Count -ne 1 -or -not $Secrets.ContainsKey($secretName) -or $Secrets[$secretName] -isnot [string]) {
@@ -1126,9 +1169,10 @@ function New-VLiteHaMaintenanceJobTemplate {
         'abort' { @('--database', '/data/vectors.vlite') }
         'finalize' { @('--database', '/data/vectors.vlite') }
         'discard' { @('--acknowledge-unarchived-loss', 'discard') }
+        'scheduled' { @('--database', '/data/vectors.vlite') + $window }
         default { @() }
     }
-    $mountsData = $Phase -cin @('run', 'abort', 'finalize')
+    $mountsData = $Phase -cin @('run', 'abort', 'finalize', 'scheduled')
     $volumes = @(@{
         name = 'vlite-config'; storageType = 'Secret'
         secrets = @(@{ secretRef = $secretName; path = 'archive-target.json' })
@@ -1140,8 +1184,24 @@ function New-VLiteHaMaintenanceJobTemplate {
     }
     $identityAssignments = @{}
     $identityAssignments[$Config.WriterIdentityId] = @{}
+    $configuration = @{
+        triggerType = 'Manual'
+        replicaTimeout = [int]$values.MaintenanceReplicaTimeoutSeconds
+        replicaRetryLimit = 0
+        manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
+        secrets = @(@{ name = $secretName; value = $projection })
+    }
+    Add-VLiteHaImageRegistry $Config $configuration $Config.WriterIdentityId
+    $invocation = @('maintenance', $Phase, '--target-file', '/run/vlite/archive-target.json')
+    if ($scheduled) {
+        $configuration.Remove('manualTriggerConfig')
+        $configuration.triggerType = 'Schedule'
+        $configuration.scheduleTriggerConfig = @{ cronExpression = $cron; parallelism = 1; replicaCompletionCount = 1 }
+    } else {
+        $invocation += @('--operation-id', $OperationId)
+    }
     @{
-        name = $name
+        name = if ($scheduled) { $scheduledName } else { $name }
         location = $Config.Location
         tags = @{
             vliteHaDeployment = $Config.DeploymentId
@@ -1153,21 +1213,14 @@ function New-VLiteHaMaintenanceJobTemplate {
         properties = @{
             environmentId = $EnvironmentId
             workloadProfileName = $Config.WorkloadProfileName
-            configuration = @{
-                triggerType = 'Manual'
-                replicaTimeout = [int]$values.MaintenanceReplicaTimeoutSeconds
-                replicaRetryLimit = 0
-                manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
-                secrets = @(@{ name = $secretName; value = $projection })
-            }
+            configuration = $configuration
             template = @{
                 volumes = $volumes
                 containers = @(@{
                     name = 'vlite'
                     image = $Config.Image
                     command = @('/usr/local/bin/vlite-server')
-                    args = @('maintenance', $Phase, '--target-file', '/run/vlite/archive-target.json',
-                        '--operation-id', $OperationId) + $phaseArgs
+                    args = $invocation + $phaseArgs
                     env = @()
                     resources = @{ cpu = [double]$Config.MaintenanceCpu; memory = $Config.MaintenanceMemory }
                     volumeMounts = $mounts

@@ -1018,6 +1018,9 @@ impl GraphState {
             .ok_or(GraphError::GraphNotFound(graph_id))?;
         let undo = match entry {
             GraphEntry::CreateGraph { .. } | GraphEntry::VectorMutation { .. } => unreachable!(),
+            GraphEntry::NodeRevision { .. } | GraphEntry::EdgeRevision { .. } => {
+                return Err(GraphError::Corrupt("graph revision outside a snapshot"));
+            }
             GraphEntry::PutSchema { schema } => {
                 let old = std::mem::replace(&mut graph.schema, schema.clone());
                 graph.rebuild_property_indexes();

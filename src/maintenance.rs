@@ -13,7 +13,7 @@ pub use crate::property_graph::{
     GraphCounts, GraphInspection, GraphVerification, StripGraphReport, enable_graph, inspect_graph,
     strip_graph, verify_graph,
 };
-use crate::{Database, EncryptionKey, Error, LockedFile, Result, format, import, lock};
+use crate::{Database, EncryptionKey, Error, LockedFile, Result, format, import};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -289,7 +289,9 @@ pub(crate) fn source(path: &Path) -> Result<LockedFile> {
             crate::directory::Access::ReadExclusive,
         )?));
     }
-    lock(File::open(path)?)
+    let file = File::open(path)?;
+    let lock = crate::lock_read_exclusive(&file, path)?;
+    Ok(crate::LockedFile(crate::Backing::Disk(file), lock))
 }
 
 pub(crate) fn inspection(loaded: &format::Loaded) -> Inspection {
@@ -1168,6 +1170,8 @@ pub(crate) fn write_v5_image(
         sequence = sequence.checked_add(1).ok_or(Error::SequenceExhausted)?;
         Ok(sequence)
     };
+    // Recomputed below from the state this image restates.
+    let extra_flags = extra_flags & !format::FLAG_GRAPH_REVISIONS;
     let mut flags = if cipher.is_some() {
         format::FLAG_ENCRYPTED | extra_flags
     } else {
@@ -1183,6 +1187,16 @@ pub(crate) fn write_v5_image(
         }
         flags |= format::FLAG_COMPACT;
     }
+    // A precision image keeps revisions in its catalog supplement instead.
+    if !precise
+        && extra_flags & format::FLAG_GRAPH != 0
+        && loaded.graph.as_ref().is_some_and(|state| {
+            crate::property_graph::frame::restates_revisions(state, graph_now_ms, floor)
+        })
+    {
+        flags |= format::FLAG_GRAPH_REVISIONS;
+    }
+    let graph_revisions = flags & format::FLAG_GRAPH_REVISIONS != 0;
     #[cfg(test)]
     let graph_blocks = crate::compact::graph_blocks_for(loaded, flags);
     #[cfg(test)]
@@ -1324,6 +1338,7 @@ pub(crate) fn write_v5_image(
                 state,
                 graph_now_ms,
                 floor,
+                graph_revisions,
                 |graph, count, body| {
                     if precise
                         && let Some(previous) = current.replace(graph).filter(|&id| id != graph)
@@ -1618,8 +1633,14 @@ mod tests {
                 .get(id)
                 .is_some_and(|expiry| *expiry <= now_ms)
         };
-        let flags =
+        let revisions = loaded.graph.as_ref().is_some_and(|state| {
+            crate::property_graph::frame::restates_revisions(state, Some(now_ms), floor)
+        });
+        let mut flags =
             (loaded.flags & (format::FLAG_ENCRYPTED | format::FLAG_GRAPH)) | format::FLAG_HISTORY;
+        if revisions {
+            flags |= format::FLAG_GRAPH_REVISIONS;
+        }
         let mut bytes = format::header_v5_flags(
             loaded.dimensions,
             lineage,
@@ -1681,9 +1702,16 @@ mod tests {
             crate::property_graph::frame::compacted_bodies(
                 state,
                 Some(now_ms),
-                0,
+                floor,
+                revisions,
                 |_, count, body| {
-                    bytes.extend(seal(format::graph_frame(floor, 0, count, body)));
+                    // Revision entries are only valid in snapshot frames.
+                    let frame = if revisions {
+                        format::graph_snapshot_frame(floor, count, body)
+                    } else {
+                        format::graph_frame(floor, 0, count, body)
+                    };
+                    bytes.extend(seal(frame));
                     Ok(())
                 },
             )
@@ -1865,6 +1893,20 @@ mod tests {
         assert_eq!(default.records[&6].payload, b"overwritten");
         let graph = actual.graph.as_ref().unwrap();
         assert_eq!(graph.graphs().count(), 2);
+        assert_ne!(actual.flags & format::FLAG_GRAPH_REVISIONS, 0);
+        let source = loaded.graph.as_ref().unwrap();
+        let revisions = |state: &crate::property_graph::engine::GraphState| {
+            state
+                .graphs()
+                .flat_map(|g| {
+                    g.nodes()
+                        .map(|n| n.revision)
+                        .chain(g.edges().map(|e| e.revision))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(revisions(graph), revisions(source));
+        assert!(revisions(graph).iter().any(|revision| *revision < floor));
         assert_eq!(graph.last_sequence(), floor);
         graph.check_invariants().unwrap();
 

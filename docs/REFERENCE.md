@@ -1013,7 +1013,9 @@ path. Paced and background runs are limited to 200 queries, 100,000 records and
 `vlite-maintain` inspects, backs up, restores and compacts closed databases.
 Stop every owner first: each operation takes the source's exclusive lock and
 returns `Locked` instead of waiting. Sources open read-only, and inspection
-validates the whole file.
+validates the whole file. On NFSv4, which refuses an exclusive lock on a
+read-only descriptor, the lock is held through a second write-capable handle
+that is never written, so the source must be writable there.
 
 ```text
 cargo run --bin vlite-maintain -- inspect vectors.vlite

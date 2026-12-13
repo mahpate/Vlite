@@ -859,10 +859,22 @@ fn build_image(
 pub(crate) fn open(directory: &Path, access: Access) -> Result<Chain> {
     let lock_path = directory.join(LOCK);
     let lock = match access {
-        Access::Write => OpenOptions::new().read(true).write(true).open(&lock_path)?,
-        Access::ReadExclusive | Access::ReadShared => File::open(&lock_path)?,
+        Access::Write => {
+            let lock = OpenOptions::new().read(true).write(true).open(&lock_path)?;
+            lock_file(&lock, false)?;
+            lock
+        }
+        Access::ReadExclusive => {
+            let lock = File::open(&lock_path)?;
+            // A write-capable handle when NFSv4 refuses the read-only one.
+            crate::lock_read_exclusive(&lock, &lock_path)?.unwrap_or(lock)
+        }
+        Access::ReadShared => {
+            let lock = File::open(&lock_path)?;
+            lock_file(&lock, true)?;
+            lock
+        }
     };
-    lock_file(&lock, access == Access::ReadShared)?;
     let names = decode_manifest(&fs::read(directory.join(MANIFEST))?)?;
     let (segments, layout) = open_segments(directory, &names, access == Access::Write)?;
     let mut highest = names

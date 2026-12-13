@@ -1024,7 +1024,10 @@ enum Backing {
     Chain(Box<directory::Chain>),
 }
 
-struct LockedFile(Backing);
+/// The second field is a lock-only handle to the backing file, held when the
+/// read-only backing handle could not carry an exclusive lock
+/// (`lock_read_exclusive`); it is never read or written.
+struct LockedFile(Backing, Option<File>);
 
 /// Minimal stand-in for `fs::Metadata` that works for every backing.
 #[allow(dead_code)]
@@ -1070,11 +1073,11 @@ impl Seek for Backing {
 
 impl LockedFile {
     fn disk(file: File) -> Self {
-        Self(Backing::Disk(file))
+        Self(Backing::Disk(file), None)
     }
 
     fn chain(chain: directory::Chain) -> Self {
-        Self(Backing::Chain(Box::new(chain)))
+        Self(Backing::Chain(Box::new(chain)), None)
     }
 
     fn chain_mut(&mut self) -> Option<&mut directory::Chain> {
@@ -1089,7 +1092,7 @@ impl LockedFile {
     }
 
     fn memory(bytes: Vec<u8>) -> Self {
-        Self(Backing::Memory(storage::MemFile::from_bytes(bytes)))
+        Self(Backing::Memory(storage::MemFile::from_bytes(bytes)), None)
     }
 
     fn sync_all(&self) -> io::Result<()> {
@@ -1120,6 +1123,9 @@ impl LockedFile {
     }
 
     fn unlock(&self) -> io::Result<()> {
+        if let Some(lock) = &self.1 {
+            return lock.unlock();
+        }
         match &self.0 {
             Backing::Disk(file) => file.unlock(),
             Backing::Memory(_) => Ok(()),
@@ -1207,6 +1213,153 @@ fn lock(file: File) -> Result<LockedFile> {
         Ok(()) => Ok(LockedFile::disk(file)),
         Err(TryLockError::WouldBlock) => Err(Error::Locked),
         Err(TryLockError::Error(error)) => Err(Error::Io(error)),
+    }
+}
+
+/// Linux `EBADF`, the NFSv4 client's refusal of a write lock on a handle
+/// opened only for reading (`lock_read_exclusive`).
+#[cfg(unix)]
+const EBADF: i32 = 9;
+
+/// Takes the exclusive OS lock for `file`, a read-only handle opened from
+/// `path`. A Linux NFSv4 client grants an exclusive (write) lock only on
+/// state opened for writing and refuses the read-only handle with `EBADF`;
+/// then a second handle to the same file, opened read-write but never read
+/// or written, takes the lock and is returned to be held (and dropped)
+/// with `file`. A busy lock is `Locked` on either handle. Every other
+/// failure fails closed, including a write-capable open being refused and
+/// `path` no longer naming `file`'s inode once the lock is held.
+pub(crate) fn lock_read_exclusive(file: &File, path: &Path) -> Result<Option<File>> {
+    lock_read_exclusive_with(file, path, &|file: &File| file.try_lock())
+}
+
+fn lock_read_exclusive_with(
+    file: &File,
+    path: &Path,
+    try_lock: &dyn Fn(&File) -> std::result::Result<(), TryLockError>,
+) -> Result<Option<File>> {
+    let error = match try_lock(file) {
+        Ok(()) => return Ok(None),
+        Err(TryLockError::WouldBlock) => return Err(Error::Locked),
+        Err(TryLockError::Error(error)) => error,
+    };
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(EBADF) {
+        use std::os::unix::fs::MetadataExt;
+        let lock = OpenOptions::new().read(true).write(true).open(path)?;
+        match try_lock(&lock) {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(Error::Locked),
+            Err(TryLockError::Error(error)) => return Err(Error::Io(error)),
+        }
+        let (held, read) = (lock.metadata()?, file.metadata()?);
+        if (held.dev(), held.ino()) != (read.dev(), read.ino()) {
+            let _ = lock.unlock();
+            return Err(Error::Io(io::Error::other(
+                "the path no longer names the opened file",
+            )));
+        }
+        return Ok(Some(lock));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Err(Error::Io(error))
+}
+
+/// The NFSv4 refusal (`EBADF` on the read-only handle's exclusive lock) is
+/// injected; the write-capable fallback then locks on the local file system.
+#[cfg(all(test, unix))]
+mod read_exclusive_lock_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn nfs_refusal(calls: &Cell<u32>, file: &File) -> std::result::Result<(), TryLockError> {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            return Err(TryLockError::Error(io::Error::from_raw_os_error(EBADF)));
+        }
+        file.try_lock()
+    }
+
+    fn busy(path: &Path) -> bool {
+        let peer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        matches!(peer.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
+    #[test]
+    fn refused_read_only_lock_is_held_by_a_write_capable_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.vlite");
+        std::fs::write(&path, b"bytes").unwrap();
+        let file = File::open(&path).unwrap();
+        let calls = Cell::new(0);
+        let lock = lock_read_exclusive_with(&file, &path, &|f: &File| nfs_refusal(&calls, f))
+            .unwrap()
+            .expect("a lock-only handle");
+        assert_eq!(calls.get(), 2);
+        let held = LockedFile(Backing::Disk(file), Some(lock));
+        assert!(busy(&path), "the exclusive lock excludes a peer");
+        let mut bytes = Vec::new();
+        let mut reader = &held;
+        io::Read::read_to_end(&mut reader, &mut bytes).unwrap();
+        assert_eq!(bytes, b"bytes", "reads use the read-only handle");
+        drop(held);
+        assert!(!busy(&path), "dropping the handle releases the lock");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"bytes",
+            "the file is never written"
+        );
+    }
+
+    #[test]
+    fn a_busy_or_replaced_file_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.vlite");
+        std::fs::write(&path, b"bytes").unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        holder.try_lock().unwrap();
+        let file = File::open(&path).unwrap();
+        let calls = Cell::new(0);
+        let busy_result =
+            lock_read_exclusive_with(&file, &path, &|f: &File| nfs_refusal(&calls, f));
+        assert!(matches!(busy_result, Err(Error::Locked)), "{busy_result:?}");
+        holder.unlock().unwrap();
+
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"other").unwrap();
+        let calls = Cell::new(0);
+        let replaced = lock_read_exclusive_with(&file, &path, &|f: &File| {
+            if calls.get() == 0 {
+                std::fs::rename(&replacement, &path).unwrap();
+            }
+            nfs_refusal(&calls, f)
+        });
+        assert!(matches!(replaced, Err(Error::Io(_))), "{replaced:?}");
+        assert!(!busy(&path), "the mismatched handle's lock is released");
+    }
+
+    #[test]
+    fn other_lock_errors_do_not_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.vlite");
+        std::fs::write(&path, b"bytes").unwrap();
+        let file = File::open(&path).unwrap();
+        let calls = Cell::new(0);
+        let result = lock_read_exclusive_with(&file, &path, &|_: &File| {
+            calls.set(calls.get() + 1);
+            Err(TryLockError::Error(io::Error::from_raw_os_error(5)))
+        });
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+        assert_eq!(calls.get(), 1, "no write-capable handle is opened");
     }
 }
 

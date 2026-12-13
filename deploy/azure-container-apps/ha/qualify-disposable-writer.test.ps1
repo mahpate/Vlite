@@ -2085,7 +2085,7 @@ try {
     Assert ($templateEnvAt -gt 0 -and $templateLines[$templateEnvAt - 1] -ceq 'env = @(' -and $templateLines[$templateEnvAt + 4] -ceq ')' -and
         @(0..3 | Where-Object { $templateLines[$templateEnvAt + $_] -ceq $templateEnv[$_] }).Count -eq 4 -and
         @($templateLines | Where-Object { $_.Contains('VLITE_HA_PROJECTION_') }).Count -eq 4) 'templates.ps1''s app env is no longer the four projection-witness variables S8 admits'
-    Assert (@($templateLines | Where-Object { $_ -ceq 'env = @()' }).Count -eq 1 -and @($templateLines | Where-Object { $_ -clike 'env = *' }).Count -eq 2) 'templates.ps1''s job env is no longer empty, or another template carries env'
+    Assert (@($templateLines | Where-Object { $_ -ceq 'env = @()' }).Count -eq 2 -and @($templateLines | Where-Object { $_ -clike 'env = *' }).Count -eq 3) 'templates.ps1''s failover and maintenance job envs are no longer empty, or another template carries env'
     # The product's witness reads exactly these variables, and DEPLOYMENT_ID's grammar is the one admission checks.
     $projectionLines = @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'src/server/secret_projection.rs')) | ForEach-Object { $_.Trim() })
     foreach ($line in @('pub const ENV_DEPLOYMENT_ID: &str = "VLITE_HA_PROJECTION_DEPLOYMENT_ID";', 'pub const ENV_APP_NAME: &str = "VLITE_HA_PROJECTION_APP_NAME";',
@@ -2298,6 +2298,17 @@ try {
             @($read['identity.userAssignedIdentities.*']).Count -eq 0) "templates.ps1's $($pair[1]) no longer maps the role's identity to an empty object"
         $read.Remove('identity.userAssignedIdentities')
         $read.Remove('identity.userAssignedIdentities.*')
+        if ($pair[0] -ceq 'app') {
+            # The writer's data volume comes from New-VLiteHaWriterDataVolume; fold in every key its hashtables carry.
+            $helper = @([Management.Automation.Language.Parser]::ParseFile($templatesPath, [ref]$null, [ref]$null).FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'New-VLiteHaWriterDataVolume' }, $true))
+            Assert ($helper.Count -eq 1) 'templates.ps1 does not define New-VLiteHaWriterDataVolume once'
+            $volumeKeys = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($table in @($helper[0].Body.FindAll({ param($n) $n -is [Management.Automation.Language.HashtableAst] }, $true))) {
+                foreach ($pairAst in $table.KeyValuePairs) { $null = $volumeKeys.Add($pairAst.Item1.Value) }
+            }
+            Assert ($read.Contains('properties.template.volumes[]')) 'templates.ps1''s New-VLiteHaAppTemplate no longer builds volumes'
+            foreach ($key in $volumeKeys) { $null = $read['properties.template.volumes[]'].Add($key) }
+        }
         $readText = Format-TemplateFields $read @{}
         $gateText = Format-TemplateFields $script:VLiteS8BodyFields[$pair[0]] $keptOut[$pair[0]]
         Assert ($readText -ceq $gateText) "templates.ps1's $($pair[1]) generates other fields than the gate admits for its $($pair[0]) bodies (L3-N1):`n$readText`n--- the gate, with what S8 keeps out:`n$gateText"

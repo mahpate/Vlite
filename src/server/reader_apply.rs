@@ -3,9 +3,12 @@
 //! read-only while it advances a second one; a verified, advanced file is
 //! opened read-only and swapped in under the database write lock, so a read
 //! sees either the old generation or the new one, never a partial apply.
-//! A same-claim full baseline can replace the active set without enrollment:
+//! An authoritative, nonregressing full baseline can replace the active set
+//! in the same claim or a later epoch with the same installation/scope/lineage:
 //! prepare and verify only the unserved slot, recheck authority, then swap
 //! and release the old pin. Refusals preserve the served copy and can retry.
+//! Strict receipt-bound enrollment remains claim-scoped. Follower identity
+//! advances with the swap; a restart re-enrolls against current authority.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -990,7 +993,10 @@ pub(in crate::server) mod tests {
         );
     }
 
-    fn strict_successor(env: &Env, authority: &crate::server::authority::AuthorityStore) {
+    fn strict_successor(
+        env: &Env,
+        authority: &crate::server::authority::AuthorityStore,
+    ) -> crate::server::authority::Claim {
         let current = authority.read().unwrap();
         let old = env
             .sets
@@ -1010,7 +1016,13 @@ pub(in crate::server) mod tests {
                 .prepare_transfer(&current, current.record.epoch, &current.record.revision)
                 .unwrap()
         };
-        let (claim, _) = authority.claim(&prepared, 2_000).unwrap();
+        let (claim, _) = if let Some(maintenance) = &prepared.record.maintenance {
+            authority
+                .claim_maintenance(&prepared, &maintenance.operation_id, 2_000)
+                .unwrap()
+        } else {
+            authority.claim(&prepared, 2_000).unwrap()
+        };
         let mut manifest = old.manifest;
         let mut uploads: Vec<_> = manifest
             .manifest
@@ -1087,6 +1099,7 @@ pub(in crate::server) mod tests {
         if snapshot_sequence == 4 {
             crate::server::cloud_recovery::tests::checkpoint_ha(env, authority, &claim, 5..=8);
         }
+        claim
     }
 
     #[test]
@@ -2924,6 +2937,201 @@ pub(in crate::server) mod tests {
             assert_eq!(pins.len(), 1);
             assert_eq!(pins[0].set_id, manifest.manifest.set_id);
             assert_eq!(std::fs::read(slot(&env, "reader-a")).unwrap(), old);
+        }
+    }
+
+    #[test]
+    fn reader_apply_rollover_later_epoch_maintenance_and_restart() {
+        use crate::server::authority::MaintenanceOutcome;
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        for outcome in [MaintenanceOutcome::Compacted, MaintenanceOutcome::Original] {
+            for advance in [false, true] {
+                let (env, authority, original) = setup_ha();
+                if advance {
+                    checkpoint_ha(&env, &authority, &original, 5..=6);
+                }
+                let apply = enroll_manual(&env);
+                let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+                let before = apply.progress().observation();
+                let old = std::fs::read(slot(&env, "reader-a")).unwrap();
+                let current = authority.read().unwrap();
+                let operation = "a".repeat(32);
+                let frozen = authority
+                    .maintenance_freeze(
+                        &current,
+                        current.record.epoch,
+                        &current.record.revision,
+                        &operation,
+                    )
+                    .unwrap();
+                apply.progress().set_clock_ms(40_000);
+                assert_eq!(apply.step(&service, 40_000), Step::Confirmed);
+                assert_eq!(apply.progress().observation(), before);
+                assert!(service.reader_stale(0));
+                let source = std::fs::read(env.dir.path().join("source.vlite")).unwrap();
+                authority
+                    .maintenance_ready(
+                        &frozen,
+                        &operation,
+                        current.record.head.as_ref().unwrap().sequence,
+                        &cloud::sha_hex(&source),
+                        outcome,
+                    )
+                    .unwrap();
+                let successor = strict_successor(&env, &authority);
+                assert!(successor.epoch > original.epoch);
+                assert_ne!(successor.writer_id, original.writer_id);
+                let sequence = authority.read().unwrap().record.head.unwrap().sequence;
+                assert_eq!(apply.step(&service, 40_001), Step::Swapped);
+                assert_eq!(apply.progress().applied(), (sequence, 40_001));
+                assert_eq!(apply.progress().epoch(), Some(successor.epoch));
+                assert!(!service.reader_stale(0));
+                assert_eq!(std::fs::read(slot(&env, "reader-a")).unwrap(), old);
+                assert_eq!(apply.step(&service, 40_002), Step::Confirmed);
+                checkpoint_ha(&env, &authority, &successor, sequence + 1..=sequence + 2);
+                assert_eq!(apply.step(&service, 40_003), Step::Swapped);
+                assert_eq!(apply.progress().applied().0, sequence + 2);
+                // Repeated rollover uses the adopted identity, not startup's.
+                let later = strict_successor(&env, &authority);
+                let latest_sequence = authority.read().unwrap().record.head.unwrap().sequence;
+                assert_eq!(apply.step(&service, 40_004), Step::Swapped);
+                assert_eq!(apply.progress().epoch(), Some(later.epoch));
+                apply.stop();
+                drop(service);
+                // Restore the authoritative full baseline plus its archive.
+                let restarted = enroll(&env);
+                assert_eq!(restarted.progress().epoch(), Some(later.epoch));
+                assert_eq!(restarted.progress().applied().0, latest_sequence);
+                restarted.stop();
+            }
+        }
+    }
+
+    #[test]
+    fn reader_apply_rollover_later_epoch_full_baseline_must_cover_served_sequence() {
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        let (env, authority, claim) = setup_ha();
+        let baseline = authority.read().unwrap().record;
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let apply = enroll_manual(&env);
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        let before = apply.progress().observation();
+        // Bypass the publisher's floor to independently exercise the reader:
+        // the new epoch archives a later head but still has a full base at 4.
+        env.meta.set_raw(
+            "vlite/prod/authority.json",
+            &serde_json::to_vec(&baseline).unwrap(),
+        );
+        let successor = strict_successor(&env, &authority);
+        let selected = authority.read().unwrap();
+        assert!(successor.epoch > claim.epoch);
+        assert!(selected.record.head.as_ref().unwrap().sequence > 6);
+        apply.progress().set_clock_ms(40_000);
+        assert_eq!(apply.step(&service, 40_000), Step::Retry);
+        assert_eq!(apply.progress().observation(), before);
+        assert!(apply.progress().failure().is_none());
+        assert!(service.reader_stale(0));
+        assert_eq!(env.pins(), 1);
+        let served = service.database.read().unwrap();
+        let served = served.as_ref().unwrap();
+        assert!(served.get(6).unwrap().is_some());
+        assert!(served.get(8).unwrap().is_none());
+    }
+
+    #[test]
+    fn reader_apply_rollover_later_epoch_refusals_retry_without_confirmation() {
+        use crate::server::cloud_recovery::tests::setup_ha;
+        for case in [
+            "installation",
+            "scope",
+            "lineage",
+            "writer",
+            "same_epoch_writer",
+            "regression",
+            "base_high_water",
+            "frozen",
+            "superseded",
+        ] {
+            let (env, authority, original) = setup_ha();
+            let apply = enroll_manual(&env);
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            let before = apply.progress().observation();
+            let old = std::fs::read(slot(&env, "reader-a")).unwrap();
+            strict_successor(&env, &authority);
+            let selected = authority.read().unwrap();
+            let mut record = selected.record.clone();
+            match case {
+                "installation" => record.installation_id = "other".into(),
+                "scope" => record.scope_id = "other".into(),
+                "lineage" => record.lineage = "f".repeat(16),
+                "writer" => record.writer_id = Some("f".repeat(32)),
+                "same_epoch_writer" => {
+                    record.epoch = original.epoch;
+                    record.base = None;
+                    record.head.as_mut().unwrap().epoch = original.epoch;
+                }
+                "regression" => record.head.as_mut().unwrap().sequence = 3,
+                "base_high_water" => record.base.as_mut().unwrap().sequence = 5,
+                "frozen" => {
+                    authority
+                        .maintenance_freeze(
+                            &selected,
+                            record.epoch,
+                            &record.revision,
+                            &"a".repeat(32),
+                        )
+                        .unwrap();
+                }
+                "superseded" => {
+                    let selected_head = record.head.as_ref().unwrap();
+                    let manifest = env.sets.open_archive_ha_at(selected_head).unwrap().manifest;
+                    let sha = manifest
+                        .manifest
+                        .objects
+                        .iter()
+                        .find(|entry| entry.role == cloud::ROLE_DATABASE)
+                        .unwrap()
+                        .sha256
+                        .clone();
+                    let (store, prefix) = env.sets.coordination();
+                    let moved = crate::server::authority::AuthorityStore::new(store, prefix);
+                    env.data.hook(Op::Get, &sha, move || {
+                        let current = moved.read().unwrap();
+                        moved
+                            .prepare_transfer(
+                                &current,
+                                current.record.epoch,
+                                &current.record.revision,
+                            )
+                            .unwrap();
+                    });
+                }
+                _ => unreachable!(),
+            }
+            if case != "frozen" {
+                env.meta.set_raw(
+                    "vlite/prod/authority.json",
+                    &serde_json::to_vec(&record).unwrap(),
+                );
+            }
+            apply.progress().set_clock_ms(40_000);
+            assert_eq!(apply.step(&service, 40_000), Step::Retry, "{case}");
+            assert_eq!(apply.progress().observation(), before, "{case}");
+            assert!(apply.progress().failure().is_none(), "{case}");
+            assert!(service.reader_stale(0), "{case}");
+            assert_eq!(
+                std::fs::read(slot(&env, "reader-a")).unwrap(),
+                old,
+                "{case}"
+            );
+            assert_eq!(env.pins(), 1, "{case}");
+            if case != "frozen" && case != "superseded" {
+                env.meta.set_raw(
+                    "vlite/prod/authority.json",
+                    &serde_json::to_vec(&selected.record).unwrap(),
+                );
+                assert_eq!(apply.step(&service, 40_001), Step::Swapped, "{case}");
+            }
         }
     }
 

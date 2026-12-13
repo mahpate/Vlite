@@ -618,6 +618,168 @@ fn startup_policy_publishes_initial_base_and_restart_uses_the_existing_runtime()
     );
 }
 
+/// A retained-admin writer (policy persisted through the admin API, not
+/// --archive-policy-file) publishes the post-maintenance base at startup,
+/// without anyone requesting a backup.
+#[test]
+#[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
+fn maintenance_restart_publishes_a_fresh_base_from_retained_admin_policy() {
+    let endpoint = std::env::var("VLITE_AZURITE_BLOB_ENDPOINT").expect("Azurite endpoint");
+    let key_text =
+        std::env::var("VLITE_AZURITE_ACCOUNT_KEY").unwrap_or_else(|_| DEVELOPMENT_KEY.into());
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let containers = Containers {
+        endpoint: endpoint.trim_end_matches('/').into(),
+        key: base64::engine::general_purpose::STANDARD
+            .decode(key_text.trim())
+            .unwrap(),
+        names: [
+            format!("vlite-maint-{unique:x}-data"),
+            format!("vlite-maint-{unique:x}-coord"),
+        ],
+    };
+    for name in &containers.names {
+        assert_eq!(containers.request(reqwest::Method::PUT, name), 201);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("writer.vlite");
+    let db = Database::create_with_format(&database, 2, FormatVersion::V5).unwrap();
+    let lineage = format!("{:016x}", db.lineage().unwrap());
+    db.close().unwrap();
+    let target_value = json!({
+        "account":ACCOUNT,"container":containers.names[0],
+        "coordination_container":containers.names[1],"prefix":"e2e/maintenance/",
+        "endpoint":containers.endpoint,"auth":"emulator_shared_key"
+    });
+    let target = directory.path().join("target.json");
+    let key = directory.path().join("emulator.key");
+    let admin = directory.path().join("admin");
+    std::fs::write(&target, target_value.to_string()).unwrap();
+    std::fs::write(&key, key_text.trim()).unwrap();
+    let mut initial = command();
+    initial
+        .arg(&database)
+        .args(["--insecure-local", "--bind", "127.0.0.1:0"])
+        .env("VLITE_ADMIN_DIR", &admin)
+        .env("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE", &key);
+    let initial = Server::spawn(initial);
+    let configured = client()
+        .put(format!("{}/v1/admin/cloud-backup", initial.url))
+        .json(
+            &json!({"target":target_value,"enabled":true,"interval_secs":604800,
+            "drill_every":0,"archive":{"enabled":true,"interval_secs":3600}}),
+        )
+        .send()
+        .unwrap();
+    assert!(configured.status().is_success(), "{configured:?}");
+    let configured: Value = configured.json().unwrap();
+    drop(initial);
+    operator(
+        &["authority", "init"],
+        &target,
+        &key,
+        &[
+            "--installation-id",
+            configured["installation_id"].as_str().unwrap(),
+            "--scope-id",
+            "maintenance",
+            "--lineage",
+            &lineage,
+        ],
+    );
+    let start = || {
+        let mut start = writer_command(&database, &target, &key);
+        start
+            .env("VLITE_ADMIN_DIR", &admin)
+            .env("VLITE_CLOUD_BACKUP_SHARED_KEY_FILE", &key);
+        Server::spawn(start)
+    };
+    let wait_head = |epoch: u64| {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            let shown = operator(&["authority", "show"], &target, &key, &[]);
+            if shown["head"]["epoch"] == epoch {
+                return shown;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no epoch-{epoch} archive base was published: {shown}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+    let mut writer = start();
+    // The first claim publishes the initial base on its own as well.
+    let first = wait_head(1);
+    writer.write(1);
+    for id in 1..=20 {
+        let response = client()
+            .put(format!("{}/v1/vectors/{}", writer.url, id + 100))
+            .json(&json!({"vector":[1.0, 2.0]}))
+            .send()
+            .unwrap();
+        assert!(response.status().is_success(), "{response:?}");
+    }
+    for id in 102..=120 {
+        let deleted = client()
+            .delete(format!("{}/v1/vectors/{id}", writer.url))
+            .send()
+            .unwrap();
+        assert!(deleted.status().is_success(), "{deleted:?}");
+    }
+    let before = operator(&["authority", "show"], &target, &key, &[]);
+    assert_eq!(before["head"], first["head"], "no scheduled run is due");
+    let operation = format!("{unique:032x}");
+    let frozen = operator(
+        &["maintenance", "freeze"],
+        &target,
+        &key,
+        &[
+            "--operation-id",
+            &operation,
+            "--expected-epoch",
+            &before["epoch"].to_string(),
+            "--expected-revision",
+            before["revision"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(frozen["authority"]["epoch"], 2);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while writer.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "frozen writer did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ready = operator(
+        &["maintenance", "run"],
+        &target,
+        &key,
+        &[
+            "--operation-id",
+            &operation,
+            "--database",
+            database.to_str().unwrap(),
+            "--admin-dir",
+            admin.to_str().unwrap(),
+            "--writer-stopped",
+            "confirmed",
+        ],
+    );
+    assert_eq!(ready["journal"]["step"], "ready", "{ready}");
+    writer = start();
+    let after = wait_head(2);
+    assert_ne!(after["head"]["set_id"], before["head"]["set_id"]);
+    for (id, expected) in [(1, 200), (101, 200), (102, 404)] {
+        let response = client()
+            .get(format!("{}/v1/vectors/{id}", writer.url))
+            .send()
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected, "vector {id}");
+    }
+}
+
 #[test]
 #[ignore = "needs a local Azurite Blob endpoint in VLITE_AZURITE_BLOB_ENDPOINT"]
 fn startup_policy_refuses_target_and_persisted_installation_mismatches() {

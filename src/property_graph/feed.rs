@@ -274,6 +274,8 @@ impl FeedGraphs {
                 | GraphEntry::NodeExpiry { .. }
                 | GraphEntry::EdgeExpiry { .. }
                 | GraphEntry::Reclaim { .. }
+                | GraphEntry::NodeRevision { .. }
+                | GraphEntry::EdgeRevision { .. }
                 | GraphEntry::VectorMutation { .. } => continue,
                 // Gap 4: the decode refused temporal entries without the
                 // capability, as replay does; other feeds refuse them rather
