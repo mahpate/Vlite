@@ -203,7 +203,7 @@ ADMIN_SPECIAL = {
     "tenant-save-settings", "tenant-suspend", "tenant-resume", "replication-export",
     "obs-refresh", "webhook-list", "tenant-list", "compaction-refresh", "compaction-cancel", "cloud-backup-unpin",
     "tenant-deployment-refresh", "tenant-deployment-create", "tenant-deployment-readers", "tenant-deployment-retire",
-    "tenant-deployment-check", "tenant-deployment-cancel",
+    "tenant-deployment-check", "tenant-deployment-cancel", "tenant-deployment-ready",
 }
 ADMIN_DYNAMIC = {
     "/v1/admin/tenants/{id}": '`/v1/admin/tenants/${value}`',
@@ -326,6 +326,13 @@ chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/{action}", "te
     ('on(TD("cancel"),', 'ctx.api("POST", pending.path, pending.body'),
     ("function deploymentCancelRequest(op, key)", "path: `/v1/admin/tenant-deployment-operations/${op.operation_id}/cancel`"),
     ("function deploymentCancelRequest(op, key)", "expected_operation_generation: op.operation_generation"),
+), "tenant-deployments.js")
+# Check writer readiness posts the writer app and validator only; the server takes every file from its configuration.
+chain("POST", "/v1/admin/tenant-deployment-operations/{operation}/ready", "tenant-deployment-ready", (
+    ('on(TD("ready"),', 'deploymentReadyRequest(id, $(TD("ready-app")).value, $(TD("ready-validator")).value)'),
+    ('on(TD("ready"),', 'ctx.api("POST", path, body,'),
+    ("function deploymentReadyRequest(id, writerApp, validator)",
+     "path: `/v1/admin/tenant-deployment-operations/${id}/ready`, body: { writer_app: app, validator: check }"),
 ), "tenant-deployments.js")
 
 # Collection management, resumable import and index lifecycle.
@@ -583,6 +590,8 @@ def checker_regressions(sources, scripts, html):
          '"get-node": { path: "nodes/get"', '"get-node": { path: "edges/get"'),
         ("rest:POST /v1/admin/tenant-deployment-operations/{operation}/{action}",
          "${op.operation_id}/cancel`", "${op.operation_id}/resume`"),
+        ("rest:POST /v1/admin/tenant-deployment-operations/{operation}/ready",
+         "${id}/ready`", "${id}/cancel`"),
     ):
         script = INVENTORY[key].script
         assert sources[script].count(before) == 1, f"Update mutation fixture: {before}"

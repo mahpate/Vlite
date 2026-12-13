@@ -43,6 +43,7 @@ const ids = ["tenant-list", "tenant-name", "tenant-max-vectors", "tenant-create"
     "retire-tenant", "retire-receipt", "retire-reason", "retire", "retire-message",
     "grant-name", "grant-days", "grant-graphs", "issue", "ack-confirm", "ack-text", "acknowledge", "replace-confirm", "replace-text", "replace",
     "token", "token-copy", "token-dismiss", "delivery-help", "delivery-message",
+    "ready-app", "ready-validator", "ready", "ready-message",
     ...["read", "search", "search_build", "write", "import", "index", "collections", "diagnostics", "backup", "graph_read", "graph_write"].map((op) => `grant-op-${op}`),
     ...["writer", "init", "reader", "scaling"].flatMap((p) => [`${p}-file`, `${p}-text`, `${p}-note`])].map((id) => `tenant-deployment-${id}`)];
 const elements = Object.fromEntries(ids.map((id) => [id, element(id, id.endsWith("-result") ? "PRE" : "BUTTON")]));
@@ -1514,7 +1515,7 @@ async function tenantDeploymentWriteTests() {
   const { sha256Hex, deploymentContent, deploymentCreateSubmission, deploymentReadersSubmission, deploymentRetireSubmission, deploymentTerminal,
     deploymentCancelRequest, deploymentCancelConfirm, deploymentRetryable, deploymentProfileText, deploymentExplain, DEPLOY_HINTS, DEPLOY_SETTLED,
     deploymentAck, deploymentReleasePending, deploymentReleaseConfirm, deploymentSavedCancel, DEPLOY_PHASES, DEPLOY_KINDS, RELEASE_PENDING, RELEASE_LOST, RELEASE_REFUSED,
-    deploymentPrincipal, deploymentCancelOwner, deploymentCancelScope, deploymentApiScope } = utils;
+    deploymentPrincipal, deploymentCancelOwner, deploymentCancelScope, deploymentApiScope, READY_HINTS } = utils;
   const nodeSha = (data) => require("node:crypto").createHash("sha256").update(data).digest("hex");
   const plain = (value) => JSON.parse(JSON.stringify(value));
   const fail = (status, code) => Object.assign(new Error(`HTTP ${status}: ${code}: x`), { status, code });
@@ -1676,20 +1677,21 @@ async function tenantDeploymentWriteTests() {
   // not_a_transfer (DD-009 E7, the transfer-stage review) comes only from the command line's transfer-stage verb and staged work run.
   // admin_dir_invalid and invalid_arguments (DD-009 E7 P5: d9-accept maps the admin-directory lock's refusals into its refused line)
   // come only from the command line's flags and its --admin-dir lock: no route takes an admin directory or command-line flags.
-  const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "admin_dir_invalid", "authority_identity_mismatch",
+  const NOT_FROM_PANEL_ROUTES = new Set(["activation_route_invalid", "actuator_fence_stale", "actuator_fence_unproven", "actuator_not_owner", "admin_dir_invalid", 
     "control_state_exists", "credential_delivery_unacknowledged", "directory_invalid", "invalid_arguments", "lifecycle_cancellation_requested", "lifecycle_guard_held",
     "lifecycle_managed_tenant", "lifecycle_target_mismatch", "migration_source_released", "not_a_transfer", "operation_suffix_only",
-    "projection_freshness_unproven", "qualification_missing", "readiness_unproven", "rollback_requires_reconciliation", "seed_mismatch", "suffix_headless",
+    "qualification_missing", "rollback_requires_reconciliation", "suffix_headless",
     "tenant_migration_ack_required", "transfer_acknowledgement_mismatch", "transfer_dispatched", "transfer_indeterminate", "transfer_not_landed", "transfer_refused",
     "transfer_target_not_managed"]);
   assert.ok(raised.size > 40, "the error code scan found too few codes; check the pattern");
-  assert.deepEqual([...raised].filter((code) => !Object.hasOwn(DEPLOY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code)).sort(), [],
-    "new tenant deployment error codes need a plain explanation in DEPLOY_HINTS (tenant-deployments.js)");
+  // The readiness check (ITEM-010) explains its own codes in READY_HINTS, a superset of DEPLOY_HINTS.
+  assert.deepEqual([...raised].filter((code) => !Object.hasOwn(READY_HINTS, code) && !NOT_FROM_PANEL_ROUTES.has(code)).sort(), [],
+    "new tenant deployment error codes need a plain explanation in DEPLOY_HINTS or READY_HINTS (tenant-deployments.js)");
   assert.deepEqual([...NOT_FROM_PANEL_ROUTES].filter((code) => !raised.has(code)), [], "codes no longer raised: drop them from NOT_FROM_PANEL_ROUTES");
   const rustFiles = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => entry.isDirectory() ? rustFiles(`${dir}/${entry.name}`)
     : entry.name.endsWith(".rs") ? [`${dir}/${entry.name}`] : []);
   const server = rustFiles("src/server").map((path) => fs.readFileSync(path, "utf8")).join("\n");
-  assert.deepEqual(Object.keys(DEPLOY_HINTS).filter((code) => !server.includes(`"${code}"`)), [], "explained codes the server no longer uses");
+  assert.deepEqual(Object.keys(READY_HINTS).filter((code) => !server.includes(`"${code}"`)), [], "explained codes the server no longer uses");
   for (const code of ["tenant_deployments_not_configured", "admin_auth_required", "read_only", "forbidden_scope", "gateway_tenant_required", "not_found",
     "operation_not_found", "tenant_deployment_action_unknown", "operation_request_invalid", "operation_request_conflict", "action_request_conflict",
     "operation_generation_stale", "pin_scope_unproven", "retirement_required", "operation_terminal", "readers_in_progress", "retirement_in_progress",
@@ -1704,6 +1706,27 @@ async function tenantDeploymentWriteTests() {
   assert.match(DEPLOY_HINTS.transfer_cli_only, /only from the command line[\s\S]*coordination store[\s\S]*Nothing was recorded[\s\S]*tenant-deployment work or cancel[\s\S]*--operation[\s\S]*--authority-target-file/);
   assert.match(DEPLOY_HINTS.tenants_commit_indeterminate, /refresh the Tenants list[\s\S]*same request key/);
   for (const code of ["readers_in_progress", "retirement_in_progress", "withdrawal_capacity"]) assert.match(DEPLOY_HINTS[code], /cancel may stay recorded/, code);
+
+  // Check writer readiness (ITEM-010): the request carries only the writer app and the validator, never a file path.
+  for (const [code, hint] of Object.entries(READY_HINTS)) assert.ok(typeof hint === "string" && hint.length > 20 && !/[<>]/.test(hint), code);
+  const readyOp = "0123456789abcdef0123456789abcdef";
+  const readyApp = "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/containerApps/w-1";
+  assert.deepEqual(JSON.parse(JSON.stringify(utils.deploymentReadyRequest(readyOp, ` ${readyApp} `, " abcdefgh2345 "))),
+    { path: `/v1/admin/tenant-deployment-operations/${readyOp}/ready`, body: { writer_app: readyApp, validator: "abcdefgh2345" } });
+  assert.throws(() => utils.deploymentReadyRequest("../x", readyApp, "abcdefgh2345"), /Operation ID[\s\S]*nothing was sent/);
+  assert.throws(() => utils.deploymentReadyRequest(readyOp, "/subscriptions/s/resourceGroups/rg/providers/Microsoft.App/jobs/w", "abcdefgh2345"), /Writer app[\s\S]*nothing was sent/);
+  for (const bad of ["abcdefgh234", "abcdefgh2341", "ABCDEFGH2345", ""]) assert.throws(() => utils.deploymentReadyRequest(readyOp, readyApp, bad), /Validator[\s\S]*nothing was sent/, bad);
+  const readyProof = { digest: "d1", route_digest: "r1", epoch: 3, lineage: 7, freshness: "causal" };
+  assert.equal(utils.deploymentReadyReport({ operation_id: readyOp, proof: readyProof, route: {},
+    activation: { state: "refused", code: "serving_freshness_unproven", message: "needs a clock proof" } }, readyOp),
+    `The writer of operation ${readyOp} is ready (proof d1, authority epoch 3, causal freshness).\nRoute activation is refused: serving_freshness_unproven (needs a clock proof). The tenant is not routed.`);
+  assert.match(utils.deploymentReadyReport({ operation_id: readyOp, proof: { ...readyProof, freshness: "clock" }, activation: { state: "eligible" } }, readyOp),
+    /eligible, but this check never activates the route/);
+  for (const bad of [null, { operation_id: "f".repeat(32), proof: readyProof, activation: { state: "refused" } },
+    { operation_id: readyOp, proof: { ...readyProof, freshness: "assumed" }, activation: { state: "refused" } },
+    { operation_id: readyOp, proof: readyProof, activation: { state: "activated" } }]) {
+    assert.throws(() => utils.deploymentReadyReport(bad, readyOp), /did not confirm a readiness proof/);
+  }
 
   // Whitespace-only profiles are refused before anything is sent.
   assert.throws(() => deploymentContent("  \r\n\t\n", "Writer profile"), /Writer profile contains only spaces or blank lines/);

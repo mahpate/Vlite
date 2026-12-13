@@ -100,6 +100,8 @@
     operation_journal_conflict: "The operation's step record changed at the same moment. Check its status, then try again.",
     operation_journal_rolled_back: "The server's step record for this operation was restored from an older copy (it is older than the server's record of who last ran it), so the server refuses to use it. Nothing changed. Do not edit operation records by hand; check the server log and report the operation ID to the server operator.",
     operation_step_conflict: "The operation's recorded step does not match. Check its status, then try again.",
+    create_name_spent: "This operation already created a resource with that name, and a name is never created twice (a changed profile or a create after a delete cannot reuse it). Nothing was sent to Azure; check the operation status and the server log.",
+    serving_freshness_unproven: "The writer is ready, but the tenant is not routed: a routed writer serves only under a qualified clock proof, which the server does not have yet. Nothing was routed; this is expected today.",
     prior_action_unknown: "An earlier step's outcome is not known yet. Nothing new runs until it is settled; check the server log.",
     cleanup_pending: "An earlier step still needs cleaning up before the operation can end. Do not edit records by hand; check the server log.",
     readers_in_progress: "A reader change for this tenant already started and must be finished first. The cancel may stay recorded on the server, but it changed nothing.",
@@ -151,6 +153,51 @@
     tenant_suspended: "This tenant is suspended, so no credential can be issued for it. Resume the tenant first.",
     candidate_superseded: "Another request replaced or cancelled this candidate before its token reached this page, so no token is shown (it would not work). Select Check status to read the current candidate.",
   };
+  // Check writer readiness (ITEM-010): the server reads the writer back and never routes the tenant.
+  const READY_HINTS = {
+    ...DEPLOY_HINTS,
+    operation_request_invalid: "The server refused a field (the first line says which): only a create can be checked, with its writer app's resource ID and a 12-character validator credential ID. Nothing was published.",
+    tenant_deployments_ready_not_configured: "Readiness checks are off on this server: its --tenant-deployments-file has no ready object (gateway trust file and authority target file). Nothing was published.",
+    ready_trust_invalid: "The server's configured gateway trust file is not readable or valid. Nothing was published; report it to the server operator.",
+    ready_trust_unbound: "The server's configured gateway trust file is not this tenant's control projection. Nothing was published; report it to the server operator.",
+    ready_projection_unbound: "The server's configured stores are not the ones this create is bound to. Nothing was published; report it to the server operator.",
+    ready_target_unbound: "The server's configured authority store is not the one this create is bound to. Nothing was published; report it to the server operator.",
+    writer_unbound: "That writer app is not the one this operation created. Enter the writer app this create made.",
+    writer_absent: "The writer app does not exist (yet). Check the operation status and try again after it is created.",
+    writer_unobserved: "The writer app could not be read back as this operation's app, so it is treated as unknown and never adopted. Check the operation status and the server log.",
+    writer_unready: "The writer did not report ready as a writer yet. Wait and select Check writer readiness again.",
+    readiness_unproven: "The writer, archive, authority or policy state does not prove readiness yet. Wait and try again; if it persists, check the server log.",
+    served_endpoint_unproven: "The writer app has no internal-only, HTTPS-only ingress at its own name, so its endpoint is not proven. Nothing was routed.",
+    projection_freshness_unproven: "The writer has not yet echoed the pending admission just published. Wait and select Check writer readiness again.",
+    seed_mismatch: "A different first database (seed) is already recorded for this operation. Nothing was routed; check the server log.",
+    authority_identity_mismatch: "The authority store belongs to another installation, scope, lineage or writer profile. Nothing was routed; check the server log.",
+    step_conflict: "The operation's step record changed at the same moment. Check its status, then try again.",
+  };
+  const READY_APP = /^\/subscriptions\/[^/]+\/resourceGroups\/[^/]+\/providers\/Microsoft\.App\/containerApps\/[^/]+$/i;
+  const READY_VALIDATOR = /^[a-z2-7]{12}$/;
+  // The request names only the writer app and the validator; the server takes every file from its own configuration.
+  function deploymentReadyRequest(id, writerApp, validator) {
+    if (!OPERATION_ID.test(id ?? "")) throw new Error("Operation ID must be the 32-character ID of a create; nothing was sent");
+    const app = String(writerApp ?? "").trim(), check = String(validator ?? "").trim();
+    if (!READY_APP.test(app)) throw new Error("Writer app must be its Azure resource ID: /subscriptions/…/resourceGroups/…/providers/Microsoft.App/containerApps/…; nothing was sent");
+    if (!READY_VALIDATOR.test(check)) throw new Error("Validator must be a 12-character credential ID (lowercase letters and digits 2 to 7); nothing was sent");
+    return { path: `/v1/admin/tenant-deployment-operations/${id}/ready`, body: { writer_app: app, validator: check } };
+  }
+  // The readiness report, checked before it is shown. Activation is reported, never attempted, by this route.
+  function deploymentReadyReport(value, id) {
+    const proof = value?.proof, activation = value?.activation;
+    if (!object(value) || value.operation_id !== id || !object(proof) || typeof proof.digest !== "string"
+      || !Number.isSafeInteger(proof.epoch) || !["causal", "clock"].includes(proof.freshness)
+      || !object(activation) || !["refused", "eligible"].includes(activation.state)) {
+      throw new Error("The server's answer did not confirm a readiness proof for this operation.");
+    }
+    return [
+      `The writer of operation ${id} is ready (proof ${proof.digest}, authority epoch ${proof.epoch}, ${proof.freshness} freshness).`,
+      activation.state === "refused"
+        ? `Route activation is refused: ${typeof activation.code === "string" ? activation.code : "--"}${typeof activation.message === "string" ? ` (${activation.message})` : ""}. The tenant is not routed.`
+        : "Route activation is eligible, but this check never activates the route.",
+    ].join("\n");
+  }
   const DEPLOY_RETRY = "The server may already have recorded this, or part of it. Select the same button again without changing anything: it repeats the same request key, so the server records it at most once and finishes what it started. If you change anything first, it counts as a new request.";
   // invalid_input may also follow a recorded request, so the key is kept; but resending at once fails the same way.
   const DEPLOY_RETRY_AFTER_FIX = "Resending does not help until the cause is fixed. \"tenant capacity reached\" means the server already holds 1,024 tenant records; deleted tenants still count, so deleting one does not free a slot: report it to the server operator. This page keeps the request key: once the cause is fixed, select the same button again without changing the form. That repeats the same request key, so the request is recorded at most once and the server finishes what it started. Changing the form first sends a new request; the earlier one then stays listed under Load operations, reserving nothing.";
@@ -635,14 +682,15 @@
   const TD = (name) => `tenant-deployment-${name}`;
   const TD_PROFILES = ["writer", "init", "reader", "scaling"];
   const TD_FIELDS = ["operation", "name", "max-vectors", "resources", "secrets", "readers-tenant", "readers-mode", "readers-min", "readers-max",
-    "readers-routing", "retire-tenant", "retire-receipt", "retire-reason", ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
-  const TD_BUTTONS = ["check", "cancel", "create", "readers", "retire"].map(TD);
+    "readers-routing", "retire-tenant", "retire-receipt", "retire-reason", "ready-app", "ready-validator",
+    ...TD_PROFILES.flatMap((p) => [`${p}-file`, `${p}-text`])].map(TD);
+  const TD_BUTTONS = ["check", "cancel", "create", "readers", "retire", "ready"].map(TD);
   // Delivery (DD-002): grant fields, consent boxes, action buttons and the one-time token box.
   const TD_GRANT_FIELDS = ["grant-name", "grant-days", "grant-graphs", ...DELIVERY_OPS.map((op) => `grant-op-${op}`)].map(TD);
   const TD_DELIVERY = ["issue", "ack-confirm", "acknowledge", "replace-confirm", "replace", "token-copy", "token-dismiss",
     "ack-text", "replace-text", "token", "delivery-help"].map(TD);
   const TD_NOTES = TD_PROFILES.map((p) => TD(`${p}-note`));
-  const TD_MESSAGES = { tdOperation: TD("operation-message"), tdCreate: TD("create-message"), tdReaders: TD("readers-message"), tdRetire: TD("retire-message"), tdDelivery: TD("delivery-message") };
+  const TD_MESSAGES = { tdOperation: TD("operation-message"), tdCreate: TD("create-message"), tdReaders: TD("readers-message"), tdRetire: TD("retire-message"), tdDelivery: TD("delivery-message"), tdReady: TD("ready-message") };
   // Which form each field belongs to: editing a form discards its pending request key.
   const TD_FORM_FIELDS = {
     tdCreate: ["name", "max-vectors", "resources", "secrets", "writer-file", "writer-text", "init-file", "init-text"].map(TD),
@@ -979,6 +1027,22 @@
       }
       show(TD_MESSAGES.tdOperation, deploymentTerminal(op) ? "This operation has ended; it cannot be cancelled." : `Next step: ${typeof op.next_step === "string" ? op.next_step : "--"}`);
     }, deploymentExplain);
+    // Check writer readiness: publishes this create's pending admission and reads its writer back; it never routes the tenant.
+    on(TD("ready"), "tdReady", async (mark) => {
+      need("tenantDeployments");
+      const id = tdOperationId();
+      const { path, body } = deploymentReadyRequest(id, $(TD("ready-app")).value, $(TD("ready-validator")).value);
+      if (!await ctx.confirm([
+        `Check the writer readiness of operation ${id}?`,
+        `Writer app: ${body.writer_app}. Validator credential ID: ${body.validator}.`,
+        "The server publishes this create's pending admission and reads the writer back. It does not route the tenant or change any app.",
+      ].join("\n"))) { if (current(mark)) show(TD_MESSAGES.tdReady, "Nothing was sent."); return; }
+      if (!current(mark)) return;
+      show(TD_MESSAGES.tdReady, "Checking…");
+      const value = await ctx.api("POST", path, body, { data: false, inspectorSummary: { action: "ready", operation: id } });
+      if (!current(mark)) return;
+      show(TD_MESSAGES.tdReady, deploymentReadyReport(value, id));
+    }, (error) => deploymentExplain(error, READY_HINTS));
     // Cancels refused while their release looked pending; their explanation comes from RELEASE_HINTS.
     const tdReleaseRefusals = new WeakSet();
     on(TD("cancel"), "tdOperation", async (mark) => {
@@ -1176,7 +1240,7 @@
           tdLastPrincipal = null;
         }
         tdPrincipal = null; reset();
-        $(TD("operation")).value = "";
+        $(TD("operation")).value = ""; $(TD("ready-app")).value = ""; $(TD("ready-validator")).value = "";
         for (const form of Object.keys(TD_FORM_FIELDS)) tdClearForm(form);
         $(TD("grant-name")).value = ""; $(TD("grant-graphs")).value = ""; $(TD("grant-days")).value = "30";
         for (const op of DELIVERY_OPS) $(TD(`grant-op-${op}`)).checked = false;
@@ -1195,6 +1259,7 @@
     RELEASE_PENDING, RELEASE_LOST, RELEASE_REFUSED, deploymentPrincipal, deploymentApiScope, deploymentCancelOwner,
     deploymentCancelScope, DEPLOY_RETRY_AFTER_FIX, deliveryGrant, deliveryState, deliveryRequest, deliveryMask,
     deliveryBound, deliveryGrantText, DELIVERY_OPS, DELIVERY_HINTS, DELIVERY_UNKNOWN, TD_MESSAGES,
+        deploymentReadyRequest, deploymentReadyReport, READY_HINTS,
   };
   const api = { init, utils };
   if (typeof window !== "undefined") window.VLiteTenantDeployments = api;

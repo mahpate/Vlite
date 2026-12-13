@@ -117,7 +117,7 @@ class OpenApiTests(unittest.TestCase):
         source = (ROOT / "src" / "server" / "tenant_provisioning.rs").read_text(encoding="utf-8")
         routes = re.search(r"fn routes\(\).*?\n}", source, re.S).group(0)
         served = set(re.findall(r'"(/v1/admin/tenant-deployment[^"]*)",?\s*(get|post)\(', routes))
-        self.assertEqual(len(served), 7, served)
+        self.assertEqual(len(served), 8, served)
         # Every served route is documented, with no extra method.
         for path, method in served:
             self.assertTrue(path in paths, f"{path} is not in src/openapi.json")
@@ -130,7 +130,7 @@ class OpenApiTests(unittest.TestCase):
             return paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]
 
         submits = [path for path, method in served
-                   if method == "post" and not path.endswith("{action}")]
+                   if method == "post" and not path.endswith(("{action}", "/ready"))]
         self.assertEqual(len(submits), 4)
         for path in submits:
             self.assertEqual(body(path), submission, path)
@@ -140,6 +140,18 @@ class OpenApiTests(unittest.TestCase):
             for status in ("200", "202"):
                 answer = responses[status]["content"]["application/json"]["schema"]
                 self.assertEqual(answer, {"$ref": "#/components/schemas/TenantDeploymentAccepted"})
+        # ITEM-010: ready names only the writer app and validator; every file comes from the server's config.
+        ready = paths["/v1/admin/tenant-deployment-operations/{operation}/ready"]["post"]
+        request = body("/v1/admin/tenant-deployment-operations/{operation}/ready")
+        self.assertFalse(request["additionalProperties"])
+        self.assertEqual(set(request["properties"]), {"writer_app", "validator"})
+        self.assertEqual(set(request["required"]), {"writer_app", "validator"})
+        self.assertTrue({"200", "401", "403", "404", "409", "422", "503"} <= set(ready["responses"]))
+        report = ready["responses"]["200"]["content"]["application/json"]["schema"]
+        self.assertEqual(report["properties"]["activation"]["properties"]["state"]["enum"], ["refused", "eligible"])
+        self.assertIn("serving_freshness_unproven", ready["description"])
+        for code in ("tenant_deployments_ready_not_configured", "ready_target_unbound", "writer_unbound"):
+            self.assertIn(code, ready["responses"]["409"]["description"])
         operation = "/v1/admin/tenant-deployment-operations/{operation}"
         self.assertTrue({"200", "401", "403", "404", "409", "503"}
                         <= set(paths[operation]["get"]["responses"]))
