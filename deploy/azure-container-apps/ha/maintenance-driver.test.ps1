@@ -262,6 +262,19 @@ $noReaders = $sc.Clone(); $noReaders.EnableReaders = $false
 New-World; $evidence = Invoke-VLiteHaMaintenanceStep -Config $noReaders -Step observe -Execute | ConvertFrom-Json -AsHashtable
 Assert ($null -eq $evidence.reader -and -not ($script:calls -match 'test-reader')) 'observe addressed a disabled reader.'
 
+# A private registry is pulled with the role's own identity; omitted, manifests carry no registries.
+Assert ($null -eq $runManifest.properties.configuration.registries) 'A registry appeared without ImageRegistryServer.'
+$rc = $config.Clone(); $rc.ImageRegistryServer = 'testacr01.azurecr.io'; $rc.Image = 'testacr01.azurecr.io/vlite@sha256:' + ('a' * 64)
+$job = New-VLiteHaMaintenanceJobTemplate -Config $rc -EnvironmentId '/subscriptions/test-sub/resourceGroups/test-rg/providers/Microsoft.App/managedEnvironments/test-ha-env' `
+    -Secrets @{ 'archive-target-g7' = ($rc.ArchiveTarget | ConvertTo-Json -Compress -Depth 5) } -OperationId $op -Phase status
+$registries = @($job.properties.configuration.registries)
+Assert ($registries.Count -eq 1 -and $registries[0].server -ceq 'testacr01.azurecr.io' -and $registries[0].identity -ceq $rc.WriterIdentityId -and
+    @($job.identity.userAssignedIdentities.Keys).Count -eq 1) 'The maintenance Job must pull with the writer identity only.'
+foreach ($bad in @(@{ ImageRegistryServer = 'other01.azurecr.io' }, @{ ImageRegistryServer = 'testacr01.example.com'; Image = 'testacr01.example.com/vlite@sha256:' + ('a' * 64) })) {
+    $b = $rc.Clone(); foreach ($k in $bad.Keys) { $b[$k] = $bad[$k] }
+    Assert-Throws { Test-VLiteHaParameters -Config $b } 'ImageRegistryServer'
+}
+
 # An unowned writer is never activated.
 New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } 'unowned'

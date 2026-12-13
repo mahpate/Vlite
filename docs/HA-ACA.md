@@ -1740,7 +1740,11 @@ subscription. No production window or schedule is configured.
 (`WriterStorageType = 'NfsAzureFile'` in the HA config; SMB is refused because
 the install step needs `rename_no_replace`), a `MaintenanceJobName`, an
 optional `MaintenanceWindow = 'HH:MM-HH:MM'` (UTC, enforced again by `run`),
-and the image that carries `vlite-server maintenance`.
+and the image that carries `vlite-server maintenance`. If that image is in a
+private Azure Container Registry, set `ImageRegistryServer =
+'<name>.azurecr.io'` (`Image` must be pulled from it): the app and maintenance
+Job templates then pull with each role's own identity (the writer identity for
+the Job), so grant those identities AcrPull. Without it, no registry is emitted.
 
 Every phase runs as a one-shot ACA Job execution using the writer identity,
 because the authority store is managed-identity only. The Job mounts only

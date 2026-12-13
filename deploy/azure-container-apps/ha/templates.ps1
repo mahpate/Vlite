@@ -309,6 +309,13 @@ function Test-VLiteHaParameters {
     if ($Config.Image -isnot [string] -or $Config.Image -cnotmatch '^[^\s@]+@sha256:[a-fA-F0-9]{64}$') {
         throw 'Config.Image must be an explicit image digest reference (...@sha256:<64 hex>); tags and default images are prohibited.'
     }
+    if ($Config.ContainsKey('ImageRegistryServer')) {
+        $registry = $Config.ImageRegistryServer
+        if ($registry -isnot [string] -or $registry -cnotmatch '^[a-z0-9]{5,50}\.azurecr\.io\z' -or
+            -not $Config.Image.StartsWith("$registry/", [StringComparison]::Ordinal)) {
+            throw 'Config.ImageRegistryServer must be the private <name>.azurecr.io registry that Config.Image is pulled from.'
+        }
+    }
     if ($Config.DeploymentId -isnot [string] -or $Config.DeploymentId -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}$') {
         throw 'Config.DeploymentId must be a short opaque lowercase identifier (1..63 characters).'
     }
@@ -660,6 +667,20 @@ function New-VLiteHaAppTemplate {
     }
     $identityAssignments = @{}
     $identityAssignments[$Config["${Role}IdentityId"]] = @{}
+    $configuration = @{
+        activeRevisionsMode = 'Single'
+        secrets = $appSecrets
+        ingress = @{
+            external = ($Role -eq 'Gateway')
+            targetPort = 8080
+            transport = 'http'
+            allowInsecure = $false
+            additionalPortMappings = @()
+            stickySessions = @{ affinity = 'none' }
+            traffic = @(@{ latestRevision = $true; weight = 100 })
+        }
+    }
+    Add-VLiteHaImageRegistry $Config $configuration $Config["${Role}IdentityId"]
     @{
         name = $Config["${Role}Name"]
         location = $Config.Location
@@ -673,19 +694,7 @@ function New-VLiteHaAppTemplate {
         properties = @{
             managedEnvironmentId = $EnvironmentId
             workloadProfileName = $Config.WorkloadProfileName
-            configuration = @{
-                activeRevisionsMode = 'Single'
-                secrets = $appSecrets
-                ingress = @{
-                    external = ($Role -eq 'Gateway')
-                    targetPort = 8080
-                    transport = 'http'
-                    allowInsecure = $false
-                    additionalPortMappings = @()
-                    stickySessions = @{ affinity = 'none' }
-                    traffic = @(@{ latestRevision = $true; weight = 100 })
-                }
-            }
+            configuration = $configuration
             template = @{
                 revisionSuffix = $Revision
                 terminationGracePeriodSeconds = [int]$Config["${Role}TerminationGracePeriodSeconds"]
@@ -724,6 +733,14 @@ function New-VLiteHaAppTemplate {
                 })
             }
         }
+    }
+}
+
+# A private registry (Config.ImageRegistryServer) is pulled with the role's own
+# user-assigned identity, so no extra identity is attached to any app or Job.
+function Add-VLiteHaImageRegistry([hashtable]$Config, [hashtable]$Configuration, [string]$IdentityId) {
+    if ($Config.ContainsKey('ImageRegistryServer')) {
+        $Configuration.registries = @(@{ server = $Config.ImageRegistryServer; identity = $IdentityId })
     }
 }
 
@@ -1174,6 +1191,7 @@ function New-VLiteHaMaintenanceJobTemplate {
         manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
         secrets = @(@{ name = $secretName; value = $projection })
     }
+    Add-VLiteHaImageRegistry $Config $configuration $Config.WriterIdentityId
     $invocation = @('maintenance', $Phase, '--target-file', '/run/vlite/archive-target.json')
     if ($scheduled) {
         $configuration.Remove('manualTriggerConfig')

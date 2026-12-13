@@ -855,6 +855,17 @@ foreach ($bad in @('azurefile', 'Nfs', 'NfsAzureFile ')) {
     $c = $config.Clone(); $c.WriterStorageType = $bad
     Assert-Throws { New-VLiteHaWriterTemplate $c $environmentId (New-TestSecrets 'Writer') 'g7-test' } 'AzureFile or NfsAzureFile'
 }
+# A private registry is pulled with each role's own identity, never an extra one.
+Assert ($null -eq $writer.properties.configuration.registries) 'A registry appeared without ImageRegistryServer.'
+$acrConfig = $config.Clone(); $acrConfig.ImageRegistryServer = 'testacr01.azurecr.io'; $acrConfig.Image = 'testacr01.azurecr.io/vlite@sha256:' + ('a' * 64)
+foreach ($role in @('Gateway', 'Writer')) {
+    $app = New-VLiteHaAppTemplate -Config $acrConfig -EnvironmentId $environmentId -Secrets (New-TestSecrets $role) -Revision 'g7-acr' -Role $role
+    $registries = @($app.properties.configuration.registries)
+    Assert ($registries.Count -eq 1 -and $registries[0].server -ceq 'testacr01.azurecr.io' -and
+        $registries[0].identity -ceq $acrConfig["${role}IdentityId"] -and @($app.identity.userAssignedIdentities.Keys).Count -eq 1) "$role registry pull identity differs."
+}
+$acrConfig.Image = 'other01.azurecr.io/vlite@sha256:' + ('a' * 64)
+Assert-Throws { Test-VLiteHaParameters -Config $acrConfig } 'ImageRegistryServer'
 $maintConfig = $config.Clone()
 $maintConfig.WriterStorageType = 'NfsAzureFile'
 $maintConfig.MaintenanceJobName = 'test-maintain'
