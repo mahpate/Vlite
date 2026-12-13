@@ -18,6 +18,9 @@
 #               scheduled`, which freezes, waits for the fenced writer to exit,
 #               compacts, waits for the restarted writer to claim and finalizes
 #   unschedule  delete the scheduled Job (manual steps refuse to replace it)
+#   observe     read-only, even with -Execute: one JSON evidence record of the
+#               writer's revisions and per-replica restartCount/ready/state and
+#               the latest executions of both maintenance Jobs
 #
 # Without -Execute it performs no Azure call: it renders and validates the step
 # and prints the exact Azure CLI argv it would run. Job steps render a
@@ -28,7 +31,7 @@
 [CmdletBinding()]
 param(
     [string]$ConfigPath,
-    [ValidateSet('status', 'freeze', 'stop-writer', 'run', 'start-writer', 'finalize', 'abort', 'discard', 'schedule', 'unschedule')]
+    [ValidateSet('status', 'freeze', 'stop-writer', 'run', 'start-writer', 'finalize', 'abort', 'discard', 'schedule', 'unschedule', 'observe')]
     [string]$Step,
     [string]$OperationId,
     [string]$ExpectedEpoch,
@@ -103,6 +106,63 @@ function Test-VLiteHaScheduledJob($Job) {
     $null -ne $Job -and [string]$Job.properties.configuration.triggerType -ceq 'Schedule'
 }
 
+# Read-only acceptance evidence: the writer's revisions and per-replica
+# restart/readiness (a fenced writer exits and ACA restarts it), plus the latest
+# executions of the manual and scheduled maintenance Jobs.
+function Get-VLiteHaMaintenanceEvidence([hashtable]$Config, [string[]]$Scope, [string]$ManualName, [string]$ScheduledName) {
+    $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Config.WriterName) + $Scope)
+    Assert-VLiteHaOwned $app $Config 'writer'
+    $revisions = Get-VLiteHaArray (@('containerapp', 'revision', 'list', '--name', $Config.WriterName) + $Scope)
+    $revisionEvidence = foreach ($revision in $revisions) {
+        if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
+            throw 'Malformed revision inventory; no evidence was recorded.'
+        }
+        $replicas = @()
+        if ($revision.properties.active) {
+            $replicas = foreach ($replica in (Get-VLiteHaArray (@('containerapp', 'replica', 'list', '--name', $Config.WriterName,
+                    '--revision', $revision.name) + $Scope))) {
+                $container = @($replica.properties.containers | Where-Object { $_.name -ceq 'vlite' })
+                if ($container.Count -ne 1) { throw 'Malformed replica inventory; no evidence was recorded.' }
+                [ordered]@{
+                    name = [string]$replica.name; created = [string]$replica.properties.createdTime
+                    restartCount = $container[0].restartCount; ready = $container[0].ready
+                    started = $container[0].started; runningState = [string]$container[0].runningState
+                }
+            }
+        }
+        [ordered]@{
+            name = [string]$revision.name; active = $revision.properties.active
+            runningState = [string]$revision.properties.runningState; health = [string]$revision.properties.healthState
+            replicas = @($replicas)
+        }
+    }
+    $jobs = foreach ($name in @($ManualName, $ScheduledName)) {
+        $job = Get-VLiteHaMaintenanceJob $Config $Scope $name
+        if ($null -eq $job) { [ordered]@{ name = $name; exists = $false }; continue }
+        $executions = Get-VLiteHaArray (@('containerapp', 'job', 'execution', 'list', '--name', $name) + $Scope)
+        $latest = @($executions | Sort-Object { [string]$_.properties.startTime } -Descending | Select-Object -First 5 | ForEach-Object {
+                [ordered]@{
+                    name = [string]$_.name; status = [string]$_.properties.status
+                    start = [string]$_.properties.startTime; end = [string]$_.properties.endTime
+                }
+            })
+        [ordered]@{
+            name = $name; exists = $true; trigger = [string]$job.properties.configuration.triggerType
+            executions = $latest
+        }
+    }
+    [ordered]@{
+        observedAt = [DateTime]::UtcNow.ToString('o')
+        writer = [ordered]@{
+            name = $Config.WriterName; latestRevision = [string]$app.properties.latestRevisionName
+            latestReadyRevision = [string]$app.properties.latestReadyRevisionName
+            runningStatus = [string]$app.properties.runningStatus
+            revisions = @($revisionEvidence)
+        }
+        jobs = @($jobs)
+    }
+}
+
 function Invoke-VLiteHaMaintenanceStep {
     [CmdletBinding()]
     param(
@@ -127,6 +187,16 @@ function Invoke-VLiteHaMaintenanceStep {
         Stop-VLiteRevisions $Config
         Assert-VLiteHaWriterStopped $Config
         return @("writer $($Config.WriterName) stopped: zero active revisions and replicas")
+    }
+    if ($Step -ceq 'observe') {
+        if ($OperationId -or $ExpectedEpoch -or $ExpectedRevision -or $AcknowledgeUnarchivedLoss) {
+            throw 'observe takes no OperationId, ExpectedEpoch, ExpectedRevision or AcknowledgeUnarchivedLoss.'
+        }
+        if (-not $Execute) {
+            return @("az containerapp show/revision list/replica list --name $($Config.WriterName) (read-only)",
+                "az containerapp job list; job execution list --name $manualName and $scheduledName (read-only)")
+        }
+        return @(Get-VLiteHaMaintenanceEvidence $Config $scope $manualName $scheduledName | ConvertTo-Json -Depth 8 -Compress)
     }
     if ($Step -ceq 'start-writer') {
         if (-not $Execute) { return @("activate the latest revision of $($Config.WriterName) and wait until ready") }

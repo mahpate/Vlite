@@ -75,9 +75,13 @@ function Invoke-VLiteAz([string[]]$Arguments) {
         '^containerapp revision activate ' { $w.Active = $true; $w.Replicas = 1; return ,@{} }
         '^containerapp replica list ' {
             $r = @(); for ($i = 0; $i -lt $w.Replicas; $i++) {
-                $r += @{ properties = @{ containers = @(@{ name = 'vlite'; ready = $true; started = $true }) } }
+                $r += @{ name = "test-writer--r1-$i"; properties = @{ createdTime = '2026-12-12T00:00:00Z'; containers = @(@{ name = 'vlite'; ready = $true; started = $true; restartCount = 3; runningState = 'Running' }) } }
             }
             return ,$r
+        }
+        '^containerapp job execution list --name (\S+) ' {
+            return ,@(@{ name = "$($Matches[1])-old"; properties = @{ status = 'Succeeded'; startTime = '2026-12-12T01:00:00Z'; endTime = '2026-12-12T01:05:00Z' } },
+                @{ name = "$($Matches[1])-new"; properties = @{ status = 'Running'; startTime = '2026-12-12T02:00:00Z' } })
         }
         '^containerapp show ' {
             return ,@{ tags = $w.WriterTags; properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' } }
@@ -225,6 +229,24 @@ Assert ($script:manifests.Count -eq 0 -and -not ($script:calls -match 'job delet
 New-World; $script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'maintenance' }; properties = $schedTrigger })
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } 'unowned'
 Assert (-not ($script:calls -match 'job delete')) 'An unowned Job was deleted.'
+# observe is read-only even with -Execute and records restart and execution evidence.
+New-World
+$plan = Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe
+Assert ($script:calls.Count -eq 0 -and ($plan -join ' ') -cmatch 'read-only') 'observe dry run contacted Azure.'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe -OperationId $op } 'takes no OperationId'
+New-World; $script:world.Active = $true; $script:world.Replicas = 1
+$script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = $tags; properties = $schedTrigger })
+$evidence = Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe -Execute | ConvertFrom-Json -AsHashtable
+Assert (-not ($script:calls -cnotmatch '^containerapp (show|revision list|replica list|job list|job execution list) ')) "observe made a non-read call: $($script:calls -join ' | ')"
+$replica = $evidence.writer.revisions[0].replicas[0]
+Assert ($replica.restartCount -eq 3 -and $replica.ready -ceq $true -and $replica.runningState -ceq 'Running') 'observe lost replica restart evidence.'
+$manualEvidence = @($evidence.jobs | Where-Object { $_.name -ceq 'test-maintain' })[0]
+$schedEvidence = @($evidence.jobs | Where-Object { $_.name -ceq 'test-maintain-sched' })[0]
+Assert ($manualEvidence.exists -ceq $false -and $schedEvidence.trigger -ceq 'Schedule' -and
+    $schedEvidence.executions[0].name -ceq 'test-maintain-sched-new' -and $schedEvidence.executions[0].status -ceq 'Running') 'observe Job evidence differs.'
+New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe -Execute } 'unowned'
+
 # An unowned writer is never activated.
 New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } 'unowned'

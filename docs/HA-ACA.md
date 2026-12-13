@@ -1833,6 +1833,18 @@ ACA must restart the fenced writer container for it to consume `Ready`; that
 restart behaviour is not yet qualified. Use `abort` (after `unschedule`) to
 back out a frozen scheduled operation.
 
+**Acceptance evidence:** `-Step observe -Execute` is read-only. It prints one
+JSON record: the writer's latest and latest-ready revisions, each revision's
+active/running/health state, each active replica's `restartCount`, `ready`,
+`started` and `runningState`, and the five latest executions (name, status,
+start, end) of both the manual and `-sched` Jobs. Run it before `freeze` or
+`schedule`, while frozen (the writer's `restartCount` rises as fenced
+restarts refuse), and after the claim (one ready replica, the execution
+`Succeeded`). Pair each record with the Job and writer console logs and with
+`status` output (journal `Ready`, then consumed and finalized). A Job or
+fixture process does not prove ACA restart behaviour; only these records from
+a real ACA writer do.
+
 **NFS install (unqualified):** an isolated ACA probe on an `NfsAzureFile`
 mount (nfs4) returned `EINVAL` for `renameat2(RENAME_NOREPLACE)`. When that
 no-clobber rename reports unsupported and both directories are on NFS (and
