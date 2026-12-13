@@ -1847,6 +1847,18 @@ still refuse. The ACA probe established the link, collision, flock and crash
 primitives only; a full maintenance run on the ACA NFS mount, cross-host
 interruption and power loss are not yet qualified.
 
+**NFS exclusive read lock:** the NFSv4 client refuses an exclusive `flock` on
+a read-only descriptor with `EBADF`, which made automatic baseline publication
+and `cloud-backup/run` fail on the ACA NFS mount (both verify and inspect the
+staged file under an exclusive lock). Maintenance sources and exclusive
+directory reads now retry only that `EBADF` through a second handle opened
+read-write, which is never written, and keep it only when it names the same
+file (device and inode) as the read-only handle. Reads still use the read-only
+handle. A held lock still returns `Locked`, and a replaced path, a refused
+write-capable open or any other lock error fails closed. Local filesystems
+are unchanged. This fix has unit coverage only; it is not yet qualified on
+the ACA NFS mount.
+
 Dashboard sign-in sessions do not survive the writer restart; sign in again.
 Revoking the configured read-only token persists in
 `<admin dir>/read-only-token-revocations.json` (SHA-256 of the token), so an
