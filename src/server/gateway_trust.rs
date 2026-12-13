@@ -181,6 +181,21 @@ impl GatewayTrustConfig {
             verifier,
         })
     }
+
+    /// Of a `control_projection` trust file: its audience, projection
+    /// store, tenant and `s_ctl_ms`, for the provisioning publisher of
+    /// exactly the projection this backend decides from.
+    pub(in crate::server) fn projection(&self) -> Option<(&str, &Source, &str, u64)> {
+        match &self.view {
+            ViewSource::Projection(projection) => Some((
+                &self.file.audience,
+                &projection.store,
+                &projection.tenant,
+                self.file.s_ctl_ms,
+            )),
+            ViewSource::Full(_) => None,
+        }
+    }
 }
 
 /// A started trust: connected, read once, polling.

@@ -1,0 +1,195 @@
+use super::*;
+use crate::server::principal_envelope::tests as env;
+use archive_target::tests::bound;
+
+const AUDIENCE: &str = "https://contoso-writer.example";
+
+/// The record-bound archive and control projection of
+/// `archive_target::tests::linked`.
+const ARCHIVE: Location<'static> = (
+    "contosoarchive",
+    "sets",
+    Some("coordination"),
+    "tenants/contoso/",
+);
+const PROJECTION: Location<'static> = (
+    "contosoarchive",
+    "control-projection",
+    Some("control-coordination"),
+    "tenants/contoso/",
+);
+
+fn target_file(dir: &Path, name: &str, at: Location<'_>) -> PathBuf {
+    let path = dir.join(name);
+    let mut value = json!({"account": at.0, "container": at.1, "prefix": at.3});
+    if let Some(coordination) = at.2 {
+        value["coordination_container"] = json!(coordination);
+    }
+    std::fs::write(&path, value.to_string()).unwrap();
+    path
+}
+
+/// A trust file in `dir` with `view` as its control view.
+fn trust_file(dir: &Path, view: Value) -> PathBuf {
+    let bundle = dir.join("bundle.json");
+    std::fs::write(&bundle, env::public_bundle(&[&env::signer("k1", 1)], 1)).unwrap();
+    let mut file = json!({"audience": AUDIENCE, "public_key_bundle_file": bundle,
+        "s_ctl_ms": 30_000, "poll_interval_ms": 10, "skew_ms": 1_000,
+        "max_lifetime_ms": 60_000, "readiness_propagation_ms": 0});
+    for (name, value) in view.as_object().unwrap() {
+        file[name] = value.clone();
+    }
+    let path = dir.join("trust.json");
+    std::fs::write(&path, file.to_string()).unwrap();
+    path
+}
+
+fn projection_view(projection_target: &Path, tenant: &str) -> Value {
+    json!({"control_projection": {"store": {"target_file": projection_target,
+        "object": "control/projection.json"}, "tenant": tenant}})
+}
+
+/// `ready` over the bound create `intent` with the given files. The control
+/// target and the writer are never reached by any case here.
+fn run(ops: &Operations, intent: &Intent, files: &Files) -> Result<Value, ApiError> {
+    let control = control_state::Source {
+        target_file: PathBuf::from("unreached-control-target.json"),
+        object: "control/state.json".into(),
+        shared_key_file: None,
+    };
+    let app = format!(
+        "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/{}",
+        aca::bound_app_name(&intent.operation_id, "writer").unwrap()
+    );
+    ready(
+        ops,
+        &control,
+        &intent.operation_id,
+        &app,
+        "abcdefgh2345",
+        files,
+        None,
+    )
+}
+
+/// The trust file must be the create tenant's projection view, and both
+/// target files must name exactly the stores the create's archive-target
+/// record binds; every refusal comes before any store is contacted.
+#[test]
+fn ready_reads_only_the_bound_stores_of_the_create_tenant() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let (_memory, ops, intent, _) = bound();
+    let authority = target_file(dir, "authority.json", ARCHIVE);
+    let projection = target_file(dir, "projection.json", PROJECTION);
+    let files = |trust: PathBuf, authority_target: PathBuf| Files {
+        trust,
+        authority_target,
+        authority_key: None,
+    };
+    let code = |files: Files| run(&ops, &intent, &files).unwrap_err().code;
+
+    // The full control state is not the tenant's view.
+    let full = trust_file(
+        dir,
+        json!({"control_state": {"target_file": &projection, "object": "control/state.json"}}),
+    );
+    assert_eq!(code(files(full, authority.clone())), "ready_trust_unbound");
+    // Another tenant's projection.
+    let other = trust_file(
+        dir,
+        projection_view(&projection, "fedcba9876543210fedcba9876543210"),
+    );
+    assert_eq!(code(files(other, authority.clone())), "ready_trust_unbound");
+    // An invalid trust file.
+    let broken = dir.join("broken.json");
+    std::fs::write(&broken, b"{}").unwrap();
+    assert_eq!(
+        code(files(broken, authority.clone())),
+        "ready_trust_invalid"
+    );
+
+    let trust = trust_file(dir, projection_view(&projection, &intent.tenant_id));
+    // An authority target outside the bound archive, field by field.
+    for (at, location) in [
+        (
+            "sets",
+            (
+                "contosoother",
+                "sets",
+                Some("coordination"),
+                "tenants/contoso/",
+            ),
+        ),
+        (
+            "container",
+            (
+                "contosoarchive",
+                "other",
+                Some("coordination"),
+                "tenants/contoso/",
+            ),
+        ),
+        (
+            "coordination",
+            ("contosoarchive", "sets", None, "tenants/contoso/"),
+        ),
+        (
+            "prefix",
+            (
+                "contosoarchive",
+                "sets",
+                Some("coordination"),
+                "tenants/other/",
+            ),
+        ),
+        ("projection", PROJECTION),
+    ] {
+        let wrong = target_file(dir, "wrong-authority.json", location);
+        assert_eq!(
+            code(files(trust.clone(), wrong)),
+            "ready_target_unbound",
+            "{at}"
+        );
+    }
+    let missing = dir.join("missing.json");
+    assert_eq!(code(files(trust.clone(), missing)), "ready_target_unbound");
+    // The bound authority, but the trust file's projection store is the
+    // archive rather than the record's control projection.
+    let misplaced = trust_file(dir, projection_view(&authority, &intent.tenant_id));
+    assert_eq!(
+        code(files(misplaced, authority.clone())),
+        "ready_target_unbound"
+    );
+}
+
+/// A causal proof is reported with its activation refused, never eligible.
+#[test]
+fn a_causal_ready_proof_reports_activation_refused() {
+    let proof = Proof {
+        digest: "d".repeat(64),
+        operation_id: "0".repeat(32),
+        route_digest: "r".repeat(64),
+        epoch: 2,
+        lineage: 0xabc,
+        clocked: false,
+    };
+    let route = Route {
+        tenant: "0123456789abcdef0123456789abcdef".into(),
+        kind: control_state::Kind::Dedicated,
+        writer: "https://w.example".into(),
+        reader: None,
+        audience: AUDIENCE.into(),
+        lineage: 0xabc,
+        epoch: Some(2),
+        authority_mode: None,
+        binding_generation: 0,
+        read_routing: control_state::ReadRouting::WriterOnly,
+    };
+    let value = report(&proof, &route);
+    assert_eq!(value["proof"]["freshness"], "causal");
+    assert_eq!(value["proof"]["lineage"], "0000000000000abc");
+    assert_eq!(value["activation"]["state"], "refused");
+    assert_eq!(value["activation"]["code"], "serving_freshness_unproven");
+    assert_eq!(value["route"]["writer"], "https://w.example");
+}
