@@ -406,6 +406,17 @@ impl ArmClient {
         }
     }
 
+    /// Read-only: one GET of the container app `id`, `None` when it does not
+    /// exist, else why it is unknown. It sends nothing but that GET (and the
+    /// token request).
+    pub(super) fn app_readback(&self, id: &str) -> Result<Option<Value>, String> {
+        if resource_id::parse(id).map(|(kind, _)| kind) != Some(Type::ContainerApp) {
+            return Err("app_invalid".into());
+        }
+        let token = self.token().ok_or("token_unavailable")?;
+        self.get(id, &token)
+    }
+
     /// Read-only: one GET of a managed environment's usage list
     /// (`{environment}/usages`), as a JSON object, else why it is unknown.
     /// It sends nothing but that GET (and the token request).
@@ -5635,6 +5646,94 @@ mod tests {
 
     /// An RBAC read is one GET of a plain Authorization path; anything else
     /// is refused before a token or request.
+    /// The production served observation: one ARM readback of the writer
+    /// app, then one `/ready` GET at exactly its internal FQDN; an absent,
+    /// unreadable or unqualified app sends no `/ready` GET, and a redirect,
+    /// non-200, oversized or non-JSON `/ready` answer refuses.
+    #[test]
+    fn served_fetch_reads_back_the_app_then_its_own_internal_ready() {
+        use super::super::Served;
+        let id = app("vlw-abc");
+        let fqdn = "vlw-abc.internal.blue-1.westus2.azurecontainerapps.io";
+        let readback = json!({
+            "id": id,
+            "properties": {"configuration": {"ingress": {
+                "external": false, "fqdn": fqdn, "allowInsecure": false
+            }}}
+        });
+        let ready = json!({"status": "ready", "mode": "writer", "epoch": 3});
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                token(),
+                on(line("GET", &id), ok(readback.clone())),
+                on("GET /ready", ok(ready.clone())),
+            ],
+        );
+        let arm = adapter(&base, Vec::new(), None);
+        let http = azure::client(true).unwrap();
+        let served = Served::fetch(
+            &id,
+            |id| arm.app_readback(id),
+            |url| {
+                assert_eq!(url.as_str(), format!("https://{fqdn}/ready"));
+                Served::ready_get_with(&http, &Url::parse(&format!("{base}/ready")).unwrap())
+            },
+        )
+        .unwrap();
+        assert_eq!(served, Served::for_test(fqdn, 3));
+        assert_eq!(fake.finish().len(), 3);
+
+        let no_ready = |url: &Url| -> Result<Value, String> { panic!("unexpected GET {url}") };
+        let refusal = |found: Result<Option<Value>, String>| {
+            Served::fetch(&id, |_| found, no_ready).unwrap_err().code
+        };
+        assert_eq!(refusal(Ok(None)), "writer_absent");
+        assert_eq!(refusal(Err("http_403".into())), "writer_unobserved");
+        let mut external = readback.clone();
+        external["properties"]["configuration"]["ingress"]["external"] = json!(true);
+        assert_eq!(refusal(Ok(Some(external))), "served_endpoint_unproven");
+        assert_eq!(
+            arm.app_readback(&format!("{SCOPE}/managedEnvironments/env-1")),
+            Err("app_invalid".into())
+        );
+
+        let answers = [
+            reply(
+                302,
+                &[("location", "https://elsewhere.example/ready")],
+                "{}",
+            ),
+            reply(503, &[], &ready.to_string()),
+            ok(json!({"pad": "x".repeat(70 * 1024)})),
+            reply(200, &[], "not json"),
+        ];
+        for answer in answers {
+            let (listener, base) = bind();
+            let fake = serve(listener, vec![on("GET /ready", answer)]);
+            let code = Served::fetch(
+                &id,
+                |_| Ok(Some(readback.clone())),
+                |_| Served::ready_get_with(&http, &Url::parse(&format!("{base}/ready")).unwrap()),
+            )
+            .unwrap_err()
+            .code;
+            fake.finish();
+            assert_eq!(code, "writer_unready");
+        }
+        for url in [
+            "http://vlw-abc.internal.x.io/ready",
+            "https://vlw-abc.internal.x.io/other",
+            "https://vlw-abc.internal.x.io/ready?x=1",
+        ] {
+            assert_eq!(
+                Served::ready_get(&Url::parse(url).unwrap()),
+                Err("url_invalid".into())
+            );
+        }
+    }
+
     #[test]
     fn an_authorization_read_gets_only_a_plain_authorization_path() {
         let path = format!(

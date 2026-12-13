@@ -2252,6 +2252,54 @@ impl Served {
     /// `/ready` body reporting `status: ready`, `mode: writer` and a
     /// positive epoch. Anything else is no observation.
     pub(super) fn observe(app_id: &str, app: &Value, ready: &Value) -> Option<Self> {
+        let fqdn = Self::fqdn_of(app_id, app)?;
+        let epoch = ready.get("epoch")?.as_u64().filter(|e| *e > 0)?;
+        (ready.get("status")?.as_str()? == "ready" && ready.get("mode")?.as_str()? == "writer")
+            .then_some(Self { fqdn, epoch })
+    }
+
+    /// The production observation: one ARM readback of `app_id`
+    /// (`read_app`), then, only if its ingress qualifies, one `GET
+    /// https://<fqdn>/ready` (`get_ready`) at exactly the FQDN it names.
+    /// An absent app, unqualified ingress or any unready answer refuses;
+    /// nothing is retried or cached, so each proof attempt observes anew.
+    pub(super) fn fetch(
+        app_id: &str,
+        read_app: impl FnOnce(&str) -> Result<Option<Value>, String>,
+        get_ready: impl FnOnce(&reqwest::Url) -> Result<Value, String>,
+    ) -> Result<Self, ApiError> {
+        let app = read_app(app_id)
+            .map_err(|why| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "writer_unobserved",
+                    format!("the writer app could not be read back ({why})"),
+                )
+            })?
+            .ok_or_else(|| conflict("writer_absent", "the writer app does not exist"))?;
+        let fqdn = Self::fqdn_of(app_id, &app).ok_or_else(|| {
+            conflict(
+                "served_endpoint_unproven",
+                "the writer app has no internal-only, HTTPS-only ingress at its own name",
+            )
+        })?;
+        let url = reqwest::Url::parse(&format!("https://{fqdn}/ready"))
+            .map_err(|_| conflict("served_endpoint_unproven", "the writer FQDN is not a URL"))?;
+        let unready = |why: &str| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "writer_unready",
+                format!("the writer did not report ready as writer ({why})"),
+            )
+        };
+        let ready = get_ready(&url).map_err(|why| unready(&why))?;
+        Self::observe(app_id, &app, &ready).ok_or_else(|| unready("unqualified_body"))
+    }
+
+    /// The internal ingress FQDN of `app`, the readback of `app_id`, if it
+    /// is internal-only, refuses plain HTTP and is
+    /// `<app name>.internal.<environment domain>`.
+    fn fqdn_of(app_id: &str, app: &Value) -> Option<String> {
         let (resource_id::Type::ContainerApp, name) = resource_id::parse(app_id)? else {
             return None;
         };
@@ -2286,12 +2334,38 @@ impl Served {
         {
             return None;
         }
-        let epoch = ready.get("epoch")?.as_u64().filter(|e| *e > 0)?;
-        (ready.get("status")?.as_str()? == "ready" && ready.get("mode")?.as_str()? == "writer")
-            .then(|| Self {
-                fqdn: fqdn.to_owned(),
-                epoch,
-            })
+        Some(fqdn.to_owned())
+    }
+
+    /// The production `/ready` read for [`Self::fetch`]: one HTTPS GET of
+    /// exactly `url` (never a redirect, nothing retried), 10-second limit,
+    /// at most 64 KiB of JSON, and only a 200 counts.
+    pub(super) fn ready_get(url: &reqwest::Url) -> Result<Value, String> {
+        if url.scheme() != "https" || url.path() != "/ready" || url.query().is_some() {
+            return Err("url_invalid".into());
+        }
+        Self::ready_get_with(
+            &crate::server::cloud_backup::azure::client(false).map_err(|_| "client")?,
+            url,
+        )
+    }
+
+    fn ready_get_with(
+        http: &reqwest::blocking::Client,
+        url: &reqwest::Url,
+    ) -> Result<Value, String> {
+        let response = http
+            .get(url.clone())
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .map_err(|_| "unavailable")?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Err(format!("http_{status}"));
+        }
+        let body = crate::server::cloud_backup::azure::read_limited(response, 64 * 1024)
+            .map_err(|_| "body_unreadable")?;
+        serde_json::from_slice(&body).map_err(|_| "unparseable".into())
     }
 
     #[cfg(test)]
