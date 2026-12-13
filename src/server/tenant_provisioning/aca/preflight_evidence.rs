@@ -1,0 +1,708 @@
+//! OD-006: the production source of [`preflight`]'s proofs, each bound to
+//! the one profile it was evaluated for ([`Profile::binding`]).
+//!
+//! - Qualification and budget come from the operator's record
+//!   ([`RECORD`] under the locked admin directory), read strictly (unknown
+//!   fields and duplicate keys refuse). The record asserts what the
+//!   operator qualified and approved; this module only checks that the
+//!   profile stays inside it and never invents either. Without the record,
+//!   or a section of it, that proof is absent and preflight refuses as
+//!   before (`qualification_missing`, `quota_unproven`, `budget_unapproved`).
+//! - Qualification covers a profile only when every app it owns runs in the
+//!   record's environment and only the record's digest-pinned images, and
+//!   the record is unexpired. An owned app mounting Azure Files (SMB or NFS)
+//!   refuses `storage_unqualified`: that storage is not power-loss
+//!   qualified, and a live NFS mount refused `RENAME_NOREPLACE`.
+//! - Quota is a live, read-only usage read of the record's environment
+//!   (`ManagedEnvironmentConsumptionCores`): headroom is limit minus current,
+//!   memory headroom is [`MIB_PER_CORE`] per core (the Consumption profile's
+//!   ratio; ACA reports no memory quota), and the app headroom is the
+//!   record's per-environment grant. An unreadable or ambiguous usage list
+//!   leaves quota unproven.
+//! - Budget covers a profile only when every owned resource and the
+//!   environment are in the approved subscription and the profile's peak is
+//!   within the approved caps.
+use super::*;
+use crate::server::tenant_provisioning::arm::ArmClient;
+use std::path::{Path, PathBuf};
+
+/// The operator's record, relative to the admin directory.
+pub(in super::super) const RECORD: &str = "tenant-provisioning/preflight.json";
+const SCHEMA: &str = "vlite.tenant-preflight/1";
+const RECORD_MAX: u64 = 64 * 1024;
+/// The usage the quota proof reads.
+const CORES: &str = "ManagedEnvironmentConsumptionCores";
+/// Consumption workload profile: 2 GiB of memory per core.
+const MIB_PER_CORE: u64 = 2048;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    schema: String,
+    environment: String,
+    #[serde(default)]
+    qualification: Option<QualificationRecord>,
+    #[serde(default)]
+    quota: Option<QuotaRecord>,
+    #[serde(default)]
+    budget: Option<BudgetRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QualificationRecord {
+    images: Vec<String>,
+    evidence_sha256: String,
+    qualified_by: String,
+    expires_unix_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuotaRecord {
+    apps_per_environment: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BudgetRecord {
+    approved_by: String,
+    subscription: String,
+    max_apps: u32,
+    max_cores_milli: u64,
+    max_memory_mib: u64,
+}
+
+fn record_invalid() -> ApiError {
+    conflict(
+        "preflight_record_invalid",
+        "the operator's preflight record does not match its schema",
+    )
+}
+
+fn pinned(image: &str) -> bool {
+    image.split_once("@sha256:").is_some_and(|(repo, hash)| {
+        !repo.is_empty()
+            && !repo.chars().any(|c| c.is_whitespace() || c.is_control())
+            && is_hex(hash, 64)
+    })
+}
+
+/// The subscription GUID of a strict resource ID, lowercased.
+fn subscription(id: &str) -> Option<String> {
+    resource_id::parse(id)?;
+    let rest = id.get("/subscriptions/".len()..)?;
+    Some(rest.split('/').next()?.to_ascii_lowercase())
+}
+
+impl Record {
+    fn parse(bytes: &[u8]) -> Result<Self, ApiError> {
+        let UniqueJson(value) =
+            serde_json::from_slice::<UniqueJson>(bytes).map_err(|_| record_invalid())?;
+        let record: Self = serde_json::from_value(value).map_err(|_| record_invalid())?;
+        let environment = resource_id::parse(&record.environment).map(|(kind, _)| kind);
+        let qualification_ok = record.qualification.as_ref().is_none_or(|q| {
+            !q.images.is_empty()
+                && q.images.iter().all(|image| pinned(image))
+                && is_hex(&q.evidence_sha256, 64)
+                && text(&q.qualified_by)
+        });
+        let budget_ok = record.budget.as_ref().is_none_or(|b| {
+            text(&b.approved_by)
+                && b.subscription.len() == 36
+                && subscription(&record.environment)
+                    .is_some_and(|sub| sub.eq_ignore_ascii_case(&b.subscription))
+        });
+        if record.schema != SCHEMA
+            || environment != Some(resource_id::Type::ManagedEnvironment)
+            || !qualification_ok
+            || !budget_ok
+        {
+            return Err(record_invalid());
+        }
+        Ok(record)
+    }
+}
+
+/// A read-only source of a managed environment's usage list.
+pub(in super::super) trait Usages {
+    fn environment_usages(&self, environment: &str) -> Result<Value, String>;
+}
+
+impl Usages for ArmClient {
+    fn environment_usages(&self, environment: &str) -> Result<Value, String> {
+        ArmClient::environment_usages(self, environment)
+    }
+}
+
+/// The three proofs for one profile; any may be absent.
+#[derive(Default)]
+pub(in super::super) struct Resolved {
+    pub(in super::super) qualification: Option<Qualification>,
+    pub(in super::super) quota: Option<QuotaProof>,
+    pub(in super::super) budget: Option<BudgetApproval>,
+}
+
+/// The production proof source: the record's path and a usage reader,
+/// both used only when a profile is resolved.
+pub(in super::super) struct Source {
+    record: PathBuf,
+    usages: Box<dyn Fn() -> Result<Box<dyn Usages>, ApiError>>,
+}
+
+impl Source {
+    /// The record under `admin_dir`, and usages read as the managed
+    /// identity `client_id` selects.
+    pub(in super::super) fn production(admin_dir: &Path, client_id: Option<String>) -> Self {
+        Self {
+            record: admin_dir.join(RECORD),
+            usages: Box::new(move || {
+                Ok(Box::new(ArmClient::new(
+                    BTreeMap::new(),
+                    crate::server::cloud_backup::azure::IdentitySource::from_env(),
+                    client_id.clone(),
+                )?))
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn for_test(record: PathBuf, usages: Box<dyn Usages>) -> Self {
+        let usages = std::sync::Mutex::new(Some(usages));
+        Self {
+            record,
+            usages: Box::new(move || {
+                usages
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| invalid("test usages are read once"))
+            }),
+        }
+    }
+
+    fn read(&self) -> Result<Option<Record>, ApiError> {
+        let metadata = match std::fs::symlink_metadata(&self.record) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(record_invalid()),
+        };
+        if !metadata.is_file() || metadata.len() > RECORD_MAX {
+            return Err(record_invalid());
+        }
+        let bytes = std::fs::read(&self.record).map_err(|_| record_invalid())?;
+        Record::parse(&bytes).map(Some)
+    }
+
+    /// The proofs that cover `profile` at `now_ms`. Quota is read only once
+    /// qualification covers the profile, so an unqualified profile sends
+    /// nothing.
+    pub(in super::super) fn resolve(
+        &self,
+        profile: &Profile,
+        now_ms: u64,
+    ) -> Result<Resolved, ApiError> {
+        if !profile.valid() {
+            return Ok(Resolved::default());
+        }
+        let Some(record) = self.read()? else {
+            return Ok(Resolved::default());
+        };
+        let binding = profile.binding();
+        let owned = owned_apps(profile);
+        let Some(qualified) = &record.qualification else {
+            return Ok(Resolved::default());
+        };
+        if !qualifies(&record, qualified, &owned, now_ms)? {
+            return Ok(Resolved::default());
+        }
+        let mut resolved = Resolved {
+            qualification: Some(Qualification {
+                profile: Some(binding.clone()),
+            }),
+            ..Resolved::default()
+        };
+        if let Some(quota) = &record.quota {
+            let usages = (self.usages)()?;
+            resolved.quota = headroom(
+                usages.environment_usages(&record.environment).ok(),
+                quota.apps_per_environment,
+            )
+            .map(|headroom| QuotaProof {
+                headroom,
+                profile: Some(binding.clone()),
+            });
+        }
+        if let Some(budget) = &record.budget {
+            let peak = profile.peak;
+            let within = budget.max_apps >= peak.apps
+                && budget.max_cores_milli >= peak.cores_milli
+                && budget.max_memory_mib >= peak.memory_mib
+                && profile.resources.iter().all(|desired| {
+                    subscription(&desired.resource)
+                        .is_some_and(|sub| sub.eq_ignore_ascii_case(&budget.subscription))
+                });
+            if within {
+                resolved.budget = Some(BudgetApproval {
+                    profile: Some(binding),
+                });
+            }
+        }
+        Ok(resolved)
+    }
+}
+
+/// The bodies of the apps the profile creates.
+fn owned_apps(profile: &Profile) -> Vec<&Value> {
+    profile
+        .resources
+        .iter()
+        .filter(|desired| desired.app && desired.ownership == Ownership::Owned)
+        .filter_map(|desired| profile.bodies.get(&desired.resource))
+        .collect()
+}
+
+/// Whether the record qualifies every owned app; Azure Files storage on any
+/// of them refuses outright.
+fn qualifies(
+    record: &Record,
+    qualified: &QualificationRecord,
+    owned: &[&Value],
+    now_ms: u64,
+) -> Result<bool, ApiError> {
+    for body in owned {
+        let volumes: &[Value] = match at(body, &["properties", "template", "volumes"])? {
+            None => &[],
+            Some(Value::Array(volumes)) => volumes,
+            Some(_) => return Ok(false),
+        };
+        for volume in volumes {
+            let storage = at(volume, &["storageType"])?.and_then(Value::as_str);
+            if storage.is_some_and(|kind| {
+                kind.eq_ignore_ascii_case("AzureFile") || kind.eq_ignore_ascii_case("NfsAzureFile")
+            }) {
+                return Err(conflict(
+                    "storage_unqualified",
+                    "an owned app mounts Azure Files storage, which is not qualified for a writer",
+                ));
+            }
+        }
+    }
+    if owned.is_empty() || qualified.expires_unix_ms <= now_ms {
+        return Ok(false);
+    }
+    for body in owned {
+        let named = [
+            at(body, &["properties", "environmentId"])?,
+            at(body, &["properties", "managedEnvironmentId"])?,
+        ];
+        let environment = match named {
+            [Some(id), None] | [None, Some(id)] => id.as_str(),
+            _ => None,
+        };
+        if !environment.is_some_and(|id| id.eq_ignore_ascii_case(&record.environment)) {
+            return Ok(false);
+        }
+        let template = at(body, &["properties", "template"])?;
+        let mut images = Vec::new();
+        for key in ["containers", "initContainers"] {
+            match template.map(|t| at(t, &[key])).transpose()?.flatten() {
+                None => {}
+                Some(Value::Array(containers)) => {
+                    for container in containers {
+                        images.push(at(container, &["image"])?.and_then(Value::as_str));
+                    }
+                }
+                Some(_) => return Ok(false),
+            }
+        }
+        if images.is_empty()
+            || !images
+                .iter()
+                .all(|image| image.is_some_and(|image| qualified.images.iter().any(|q| q == image)))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The headroom one usage list proves, or `None`: exactly one
+/// [`CORES`] entry with finite, non-negative values and a limit at least
+/// its current value.
+fn headroom(usages: Option<Value>, apps: u32) -> Option<Demand> {
+    let list = usages?.get("value")?.as_array()?.clone();
+    let mut found = list.iter().filter(|usage| {
+        usage
+            .get("name")
+            .and_then(|name| name.get("value"))
+            .and_then(Value::as_str)
+            == Some(CORES)
+    });
+    let usage = match (found.next(), found.next()) {
+        (Some(usage), None) => usage,
+        _ => return None,
+    };
+    let number = |key| {
+        usage
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1e9)
+    };
+    let (current, limit) = (number("currentValue")?, number("limit")?);
+    if limit < current {
+        return None;
+    }
+    // Millicores, rounded down: the headroom is never overstated.
+    let cores_milli = ((limit - current) * 1000.0).floor() as u64;
+    Some(Demand {
+        apps,
+        cores_milli,
+        memory_mib: cores_milli.checked_mul(MIB_PER_CORE)? / 1000,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SUB: &str = "00000000-0000-0000-0000-000000000001";
+    const IMAGE: &str = "example.azurecr.io/vlite@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const NOW: u64 = 1_000_000;
+
+    fn env() -> String {
+        format!(
+            "/subscriptions/{SUB}/resourceGroups/rg/providers/Microsoft.App/managedEnvironments/env1"
+        )
+    }
+
+    fn app_id(name: &str) -> String {
+        format!(
+            "/subscriptions/{SUB}/resourceGroups/rg/providers/Microsoft.App/containerApps/{name}"
+        )
+    }
+
+    fn body(image: &str, volumes: Value) -> Value {
+        json!({"properties": {
+            "environmentId": env(),
+            "configuration": {"activeRevisionsMode": "Single"},
+            "template": {
+                "containers": [{"name": "vlite", "image": image,
+                    "resources": {"cpu": 0.5, "memory": "1Gi"}}],
+                "scale": {"maxReplicas": 1},
+                "volumes": volumes,
+            }
+        }})
+    }
+
+    fn profile_with(body: Value, peak: Demand) -> Profile {
+        let id = app_id("t-writer");
+        let mut profile = Profile::for_test(
+            vec![Desired {
+                resource: id.clone(),
+                config_digest: "a".repeat(64),
+                app: true,
+                ownership: Ownership::Owned,
+            }],
+            peak,
+        );
+        profile.bodies.insert(id, body);
+        profile
+    }
+
+    fn peak() -> Demand {
+        Demand {
+            apps: 1,
+            cores_milli: 1000,
+            memory_mib: 2048,
+        }
+    }
+
+    fn profile() -> Profile {
+        profile_with(body(IMAGE, json!([])), peak())
+    }
+
+    fn record() -> Value {
+        json!({
+            "schema": SCHEMA,
+            "environment": env(),
+            "qualification": {"images": [IMAGE], "evidence_sha256": "b".repeat(64),
+                "qualified_by": "operator", "expires_unix_ms": NOW + 1},
+            "quota": {"apps_per_environment": 5},
+            "budget": {"approved_by": "finance", "subscription": SUB,
+                "max_apps": 5, "max_cores_milli": 4000, "max_memory_mib": 8192},
+        })
+    }
+
+    struct Fixed(Result<Value, String>, std::rc::Rc<std::cell::Cell<usize>>);
+    impl Usages for Fixed {
+        fn environment_usages(&self, environment: &str) -> Result<Value, String> {
+            assert_eq!(environment, env());
+            self.1.set(self.1.get() + 1);
+            self.0.clone()
+        }
+    }
+
+    fn cores(current: f64, limit: f64) -> Value {
+        json!({"value": [
+            {"name": {"value": "ManagedEnvironmentCount"}, "currentValue": 1.0, "limit": 15.0},
+            {"name": {"value": CORES, "localizedValue": "Cores"},
+                "currentValue": current, "limit": limit, "unit": "Count"},
+        ]})
+    }
+
+    struct World {
+        _dir: tempfile::TempDir,
+        source: Source,
+        reads: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    fn world(record: Option<&[u8]>, usages: Result<Value, String>) -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RECORD);
+        if let Some(bytes) = record {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let source = Source::for_test(path, Box::new(Fixed(usages, reads.clone())));
+        World {
+            _dir: dir,
+            source,
+            reads,
+        }
+    }
+
+    fn bytes(value: &Value) -> Vec<u8> {
+        serde_json::to_vec(value).unwrap()
+    }
+
+    fn check(resolved: Resolved, profile: Profile) -> Result<(), String> {
+        preflight(
+            profile,
+            resolved.qualification.as_ref(),
+            resolved.quota.as_ref(),
+            resolved.budget.as_ref(),
+        )
+        .map(|_| ())
+        .map_err(|error| error.code.to_string())
+    }
+
+    fn outcome(record: Option<Value>, usages: Result<Value, String>, profile: Profile) -> String {
+        let w = world(record.as_ref().map(bytes).as_deref(), usages);
+        match w.source.resolve(&profile, NOW) {
+            Ok(resolved) => check(resolved, profile)
+                .err()
+                .unwrap_or_else(|| "ok".into()),
+            Err(error) => error.code.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_complete_record_and_usage_read_pass_preflight() {
+        assert_eq!(
+            outcome(Some(record()), Ok(cores(1.0, 3.0)), profile()),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn each_missing_part_keeps_its_refusal() {
+        let usages = || Ok(cores(1.0, 3.0));
+        assert_eq!(outcome(None, usages(), profile()), "qualification_missing");
+        let without = |key: &str| {
+            let mut record = record();
+            record.as_object_mut().unwrap().remove(key);
+            Some(record)
+        };
+        assert_eq!(
+            outcome(without("qualification"), usages(), profile()),
+            "qualification_missing"
+        );
+        assert_eq!(
+            outcome(without("quota"), usages(), profile()),
+            "quota_unproven"
+        );
+        assert_eq!(
+            outcome(without("budget"), usages(), profile()),
+            "budget_unapproved"
+        );
+    }
+
+    #[test]
+    fn qualification_covers_only_its_images_environment_and_lifetime() {
+        let usages = || Ok(cores(0.0, 10.0));
+        let other = IMAGE.replace("1111", "2222");
+        assert_eq!(
+            outcome(
+                Some(record()),
+                usages(),
+                profile_with(body(&other, json!([])), peak())
+            ),
+            "qualification_missing"
+        );
+        let tag = "example.azurecr.io/vlite:latest";
+        let mut record_tag = record();
+        record_tag["qualification"]["images"] = json!([tag]);
+        assert_eq!(
+            outcome(
+                Some(record_tag),
+                usages(),
+                profile_with(body(tag, json!([])), peak())
+            ),
+            "preflight_record_invalid"
+        );
+        let mut elsewhere = body(IMAGE, json!([]));
+        elsewhere["properties"]["environmentId"] = json!(env().replace("env1", "env2"));
+        assert_eq!(
+            outcome(Some(record()), usages(), profile_with(elsewhere, peak())),
+            "qualification_missing"
+        );
+        let mut both = body(IMAGE, json!([]));
+        both["properties"]["managedEnvironmentId"] = json!(env());
+        assert_eq!(
+            outcome(Some(record()), usages(), profile_with(both, peak())),
+            "qualification_missing"
+        );
+        let mut expired = record();
+        expired["qualification"]["expires_unix_ms"] = json!(NOW);
+        assert_eq!(
+            outcome(Some(expired), usages(), profile()),
+            "qualification_missing"
+        );
+    }
+
+    #[test]
+    fn azure_files_storage_refuses_and_sends_nothing() {
+        for kind in ["AzureFile", "NfsAzureFile", "nfsazurefile"] {
+            let volumes = json!([{"name": "data", "storageType": kind, "storageName": "s"}]);
+            let w = world(Some(&bytes(&record())), Ok(cores(0.0, 10.0)));
+            let error = w
+                .source
+                .resolve(&profile_with(body(IMAGE, volumes), peak()), NOW)
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "storage_unqualified", "{kind}");
+            assert_eq!(w.reads.get(), 0);
+        }
+        let empty = json!([{"name": "data", "storageType": "EmptyDir"}]);
+        assert_eq!(
+            outcome(
+                Some(record()),
+                Ok(cores(0.0, 10.0)),
+                profile_with(body(IMAGE, empty), peak())
+            ),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn an_unqualified_profile_reads_no_usage() {
+        let mut record = record();
+        record["qualification"]["images"] = json!([IMAGE.replace("1111", "3333")]);
+        let w = world(Some(&bytes(&record)), Ok(cores(0.0, 10.0)));
+        let resolved = w.source.resolve(&profile(), NOW).unwrap();
+        assert!(resolved.qualification.is_none() && resolved.quota.is_none());
+        assert_eq!(w.reads.get(), 0);
+    }
+
+    #[test]
+    fn quota_is_proven_only_by_one_well_formed_cores_usage() {
+        let p = profile;
+        assert_eq!(
+            outcome(Some(record()), Ok(cores(9.5, 10.0)), p()),
+            "quota_exceeded"
+        );
+        assert_eq!(outcome(Some(record()), Ok(cores(9.0, 10.0)), p()), "ok");
+        assert_eq!(
+            outcome(Some(record()), Ok(cores(5.0, 4.0)), p()),
+            "quota_unproven"
+        );
+        assert_eq!(
+            outcome(Some(record()), Err("http_403".into()), p()),
+            "quota_unproven"
+        );
+        assert_eq!(
+            outcome(Some(record()), Ok(json!({"value": []})), p()),
+            "quota_unproven"
+        );
+        let mut twice = cores(0.0, 10.0);
+        let entry = twice["value"][1].clone();
+        twice["value"].as_array_mut().unwrap().push(entry);
+        assert_eq!(outcome(Some(record()), Ok(twice), p()), "quota_unproven");
+        let mut text = cores(0.0, 10.0);
+        text["value"][1]["limit"] = json!("10");
+        assert_eq!(outcome(Some(record()), Ok(text), p()), "quota_unproven");
+        let mut few = record();
+        few["quota"]["apps_per_environment"] = json!(0);
+        assert_eq!(
+            outcome(Some(few), Ok(cores(0.0, 10.0)), p()),
+            "quota_exceeded"
+        );
+    }
+
+    #[test]
+    fn budget_covers_only_its_subscription_and_caps() {
+        let mut small = record();
+        small["budget"]["max_cores_milli"] = json!(999);
+        assert_eq!(
+            outcome(Some(small), Ok(cores(0.0, 10.0)), profile()),
+            "budget_unapproved"
+        );
+        let mut other = record();
+        other["budget"]["subscription"] = json!("00000000-0000-0000-0000-000000000002");
+        assert_eq!(
+            outcome(Some(other), Ok(cores(0.0, 10.0)), profile()),
+            "preflight_record_invalid"
+        );
+    }
+
+    #[test]
+    fn proofs_cover_only_the_profile_they_were_read_for() {
+        let w = world(Some(&bytes(&record())), Ok(cores(0.0, 10.0)));
+        let resolved = w.source.resolve(&profile(), NOW).unwrap();
+        let bigger = Demand {
+            cores_milli: 1500,
+            ..peak()
+        };
+        let mut drifted = profile_with(body(IMAGE, json!([])), bigger);
+        assert_eq!(
+            check(resolved, drifted.clone()).unwrap_err(),
+            "qualification_mismatch"
+        );
+        let resolved = world(Some(&bytes(&record())), Ok(cores(0.0, 10.0)))
+            .source
+            .resolve(&profile(), NOW)
+            .unwrap();
+        drifted.resources[0].config_digest = "c".repeat(64);
+        drifted.peak = peak();
+        assert_eq!(
+            check(resolved, drifted).unwrap_err(),
+            "qualification_mismatch"
+        );
+    }
+
+    #[test]
+    fn a_malformed_record_refuses_rather_than_passing_or_vanishing() {
+        let mut unknown = record();
+        unknown["extra"] = json!(1);
+        let mut schema = record();
+        schema["schema"] = json!("vlite.tenant-preflight/2");
+        let mut evidence = record();
+        evidence["qualification"]["evidence_sha256"] = json!("nothex");
+        for bad in [
+            bytes(&unknown),
+            bytes(&schema),
+            bytes(&evidence),
+            br#"{"schema":"a","schema":"b"}"#.to_vec(),
+            b"not json".to_vec(),
+        ] {
+            let w = world(Some(&bad), Ok(cores(0.0, 10.0)));
+            assert_eq!(
+                w.source.resolve(&profile(), NOW).err().unwrap().code,
+                "preflight_record_invalid"
+            );
+        }
+    }
+}

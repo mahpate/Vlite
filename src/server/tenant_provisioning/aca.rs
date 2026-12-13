@@ -58,6 +58,7 @@ use crate::server::unique_json::UniqueJson;
 use std::time::Duration;
 
 pub(super) mod evidence;
+pub(super) mod preflight_evidence;
 
 /// Owner tag value prefix on every resource this contract creates.
 pub(super) const OWNER_TAG: &str = "vlite-tenant";
@@ -528,6 +529,25 @@ impl Profile {
         &self.bodies
     }
 
+    /// Refuses (`create_name_unbound`) unless every app this operation owns
+    /// is named [`bound_app_name`] of `operation_id`: the precondition for an
+    /// adapter that dispatches new creates
+    /// ([`super::arm::ArmClient::with_bound_creates`]).
+    pub(super) fn require_bound_creates(&self, operation_id: &str) -> Result<(), ApiError> {
+        let unbound = self.resources.iter().any(|desired| {
+            desired.ownership == Ownership::Owned
+                && !resource_id::parse(&desired.resource)
+                    .is_some_and(|(_, name)| is_bound_app_name(operation_id, name))
+        });
+        if unbound {
+            return Err(conflict(
+                "create_name_unbound",
+                "an owned app is not named for this operation; no create was recorded",
+            ));
+        }
+        Ok(())
+    }
+
     /// EPIC-005 ITEM-012 (offline contract): the one container app a
     /// reader profile owns. Otherwise the profile may only verify container
     /// apps and managed environments: it names no environment storage, and
@@ -840,6 +860,28 @@ impl Profile {
         self.peak
     }
 
+    /// What a production preflight proof is bound to: every resource's ID,
+    /// ownership and configuration digest in order, and the peak demand.
+    fn binding(&self) -> String {
+        let mut text = String::from("vlite.preflight-binding/1\n");
+        for desired in &self.resources {
+            text.push_str(&format!(
+                "{}\0{:?}\0{}\0{}\n",
+                desired.resource.to_ascii_lowercase(),
+                desired.ownership,
+                desired.app,
+                desired.config_digest
+            ));
+        }
+        let Demand {
+            apps,
+            cores_milli,
+            memory_mib,
+        } = self.peak;
+        text.push_str(&format!("{apps}\0{cores_milli}\0{memory_mib}\n"));
+        sha256_hex(text.as_bytes())
+    }
+
     fn valid(&self) -> bool {
         let mut names = std::collections::BTreeSet::new();
         let apps = self.resources.iter().filter(|d| d.app).count();
@@ -881,6 +923,42 @@ pub(super) fn seed_key_reference(operation_id: &str) -> Result<String, ApiError>
     }
     let digest = sha256_hex(format!("vlite.seed-key/1\0{operation_id}").as_bytes());
     Ok(format!("s{}-g1@{operation_id}", &digest[..16]))
+}
+
+/// The longest label of an operation-bound app name ([`bound_app_name`]).
+const BOUND_LABEL_MAX: usize = 15;
+
+/// An operation-bound container app name: `{label}-{16 hex}`, the hex
+/// a domain-separated digest of the operation ID and the label (at most 32
+/// characters, a valid ACA name). The operation ID is known before
+/// submission and the create intent binds it to its tenant, so only that
+/// operation's single claimed attempt ever creates at this name (see
+/// [`super::arm::ArmClient::with_bound_creates`]). It is no server-side
+/// create-only primitive: anything already there is detected by the
+/// pre-read, and a racing creator by provenance readback, never adopted.
+pub(super) fn bound_app_name(operation_id: &str, label: &str) -> Option<String> {
+    let bytes = label.as_bytes();
+    let valid = is_hex(operation_id, 32)
+        && (1..=BOUND_LABEL_MAX).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[bytes.len() - 1] != b'-'
+        && !label.contains("--")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    if !valid {
+        return None;
+    }
+    let digest = sha256_hex(format!("vlite.app-name/1\0{operation_id}\0{label}").as_bytes());
+    Some(format!("{label}-{}", &digest[..16]))
+}
+
+/// Whether `name` is [`bound_app_name`] of `operation_id` for its own label
+/// (compared exactly: ACA app names are lowercase).
+pub(super) fn is_bound_app_name(operation_id: &str, name: &str) -> bool {
+    name.rsplit_once('-')
+        .and_then(|(label, _)| bound_app_name(operation_id, label))
+        .is_some_and(|bound| bound == name)
 }
 
 fn seed_key_name(reference: &str) -> Result<&str, ApiError> {
@@ -1557,35 +1635,51 @@ fn scaled(decimal: &str, unit: u64) -> Option<u64> {
     (whole.parse::<u64>().ok()?.checked_mul(unit)?).checked_add(part / scale)
 }
 
-/// Qualification evidence for the profile (feature-aca-ha gates). Only
-/// tests construct it.
-pub(super) struct Qualification(());
-/// Proven quota headroom in the target region. Only tests construct it.
+/// Qualification evidence for the profile (feature-aca-ha gates). Outside
+/// tests only [`preflight_evidence`] constructs it, bound to one profile
+/// ([`Profile::binding`]).
+pub(super) struct Qualification {
+    profile: Option<String>,
+}
+/// Proven quota headroom in the target environment, bound like
+/// [`Qualification`].
 pub(super) struct QuotaProof {
     headroom: Demand,
+    profile: Option<String>,
 }
-/// An approved cost budget (OD-006). Only tests construct it.
-pub(super) struct BudgetApproval(());
+/// An approved cost budget (OD-006), bound like [`Qualification`].
+pub(super) struct BudgetApproval {
+    profile: Option<String>,
+}
 
 #[cfg(test)]
 impl Qualification {
     pub(super) fn for_test() -> Self {
-        Self(())
+        Self { profile: None }
     }
 }
 
 #[cfg(test)]
 impl QuotaProof {
     pub(super) fn for_test(headroom: Demand) -> Self {
-        Self { headroom }
+        Self {
+            headroom,
+            profile: None,
+        }
     }
 }
 
 #[cfg(test)]
 impl BudgetApproval {
     pub(super) fn for_test() -> Self {
-        Self(())
+        Self { profile: None }
     }
+}
+
+/// Whether a proof bound to `bound` covers `profile` (an unbound test proof
+/// covers any).
+fn covers(bound: Option<&String>, profile: &Profile) -> bool {
+    bound.is_none_or(|bound| *bound == profile.binding())
 }
 
 /// A profile that passed [`preflight`]; the only input `provision` takes.
@@ -1615,10 +1709,16 @@ pub(super) fn preflight(
         return Err(invalid("deployment profile is invalid"));
     }
     profile.seed_launch()?;
-    if qualification.is_none() {
+    let Some(qualification) = qualification else {
         return Err(conflict(
             "qualification_missing",
             "the profile has no accepted qualification evidence",
+        ));
+    };
+    if !covers(qualification.profile.as_ref(), &profile) {
+        return Err(conflict(
+            "qualification_mismatch",
+            "the qualification evidence was accepted for another profile",
         ));
     }
     let Some(quota) = quota else {
@@ -1627,6 +1727,12 @@ pub(super) fn preflight(
             "no quota proof covers the profile's peak demand",
         ));
     };
+    if !covers(quota.profile.as_ref(), &profile) {
+        return Err(conflict(
+            "quota_mismatch",
+            "the quota proof was read for another profile",
+        ));
+    }
     let (peak, room) = (profile.peak, quota.headroom);
     if peak.apps > room.apps
         || peak.cores_milli > room.cores_milli
@@ -1637,10 +1743,16 @@ pub(super) fn preflight(
             "the profile's peak demand exceeds the proven quota headroom",
         ));
     }
-    if budget.is_none() {
+    let Some(budget) = budget else {
         return Err(conflict(
             "budget_unapproved",
             "no approved cost budget covers the profile (OD-006)",
+        ));
+    };
+    if !covers(budget.profile.as_ref(), &profile) {
+        return Err(conflict(
+            "budget_mismatch",
+            "the budget approval was evaluated for another profile",
         ));
     }
     Ok(Preflighted { profile })

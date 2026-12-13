@@ -1589,7 +1589,7 @@ pub(super) async fn operation_action(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; every verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | archive-target --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -1771,6 +1771,10 @@ pub(super) enum Command {
         attempt: String,
         /// The managed identity for ARM tokens: the target's client ID.
         client_id: Option<String>,
+        /// The locked admin directory holding the operator's preflight
+        /// record ([`super::aca::preflight_evidence`]); none refuses
+        /// preflight.
+        preflight: Option<PathBuf>,
     },
     /// DD-009 decision 23(a): the loss report of the target's authority
     /// ([`transfer::report`]); read-only, unaudited.
@@ -2586,12 +2590,19 @@ pub(super) fn run_to(
             operation,
             attempt,
             client_id,
+            preflight,
         } => work(
             deployments,
             log,
-            // No production proof exists yet (OD-006), so preflight refuses
-            // before the adapter is built or anything is claimed.
-            &super::worker::Proofs::default(),
+            // The proofs resolve per profile from the operator's record and
+            // live usages; with no admin directory, preflight refuses before
+            // the adapter is built or anything is claimed.
+            &match preflight {
+                Some(directory) => {
+                    super::worker::Proofs::production(&directory, client_id.clone(), now)
+                }
+                None => super::worker::Proofs::default(),
+            },
             &super::worker::production_arm(client_id),
             operation.as_deref(),
             &attempt,
@@ -2877,12 +2888,59 @@ pub(super) fn tenant_deployment_command_to(
             super::trusted_invocation::DrvConnected::connect(files)
         });
     }
+    if let Some((verb, rest)) = args.split_first()
+        && verb == "app-names"
+    {
+        return app_names(rest);
+    }
     let mut ran = false;
     let result = command_to(args, out, &mut ran);
     if let (Err(error), Some(lined), false) = (&result, Lined::of(args), ran) {
         lined.refused(out, error);
     }
     result
+}
+
+/// `app-names`: the operation ID a create submitted by `--principal`
+/// (default the command line's own actor) under `--key` receives, with the
+/// operation-bound names ([`aca::bound_app_name`]) its profile must give
+/// each labelled owned app and its seed key reference. Offline and pure:
+/// it reads no admin directory or store, and names nothing as reserved.
+fn app_names(args: &[OsString]) -> Result<Value, String> {
+    use crate::server::gateway_mode::{flags, utf8};
+    let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {USAGE}");
+    let mut values = flags(args, &["--key", "--labels", "--principal"], USAGE)?;
+    let mut take = |name: &'static str| {
+        values
+            .remove(name)
+            .map(|value| utf8(name, value))
+            .transpose()
+    };
+    let key = take("--key")?.ok_or_else(|| usage("--key is required"))?;
+    let labels = take("--labels")?.ok_or_else(|| usage("--labels is required"))?;
+    let principal = take("--principal")?.unwrap_or_else(|| CLI_ACTOR.to_owned());
+    if !text(&principal) || !text(&key) || key.len() > 256 {
+        return Err(usage(
+            "--principal and --key must be 1-256 printable characters",
+        ));
+    }
+    let id = Operations::operation_id(&principal, &key);
+    let mut apps = serde_json::Map::new();
+    for label in labels.split(',') {
+        let name = aca::bound_app_name(&id, label).ok_or_else(|| {
+            usage("each label must be 1-15 lowercase letters, digits or single hyphens, starting with a letter")
+        })?;
+        if apps.insert(label.to_owned(), json!(name)).is_some() {
+            return Err(usage("a label is given more than once"));
+        }
+    }
+    let seed = aca::seed_key_reference(&id).map_err(|error| usage(&error.message))?;
+    Ok(json!({
+        "principal": principal,
+        "operation_id": id,
+        "apps": apps,
+        "seed_key_reference": seed,
+    }))
 }
 
 /// [`tenant_deployment_command_to`] past d9-accept: `ran` is set once the
@@ -2892,9 +2950,12 @@ fn command_to(
     out: &mut dyn std::io::Write,
     ran: &mut bool,
 ) -> Result<Value, String> {
-    let (command, source, admin_dir) = parse_command(args)?;
+    let (mut command, source, admin_dir) = parse_command(args)?;
     let (directory, lock) = hold_admin_dir(&admin_dir, USAGE)
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    if let Command::Work { preflight, .. } = &mut command {
+        *preflight = Some(directory.clone());
+    }
     let io = |what: &'static str| {
         move |error: std::io::Error| format!("admin_dir_invalid: {what}: {}", error.kind())
     };
@@ -3270,6 +3331,7 @@ pub(super) fn parse_command(
                     attempt,
                     client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
                         .map_err(|error| error.to_string())?,
+                    preflight: None,
                 },
             }
         }
@@ -6219,6 +6281,91 @@ mod tests {
             "{error}"
         );
         assert!(USAGE.contains("| d9-accept --tenant <id> --request <n> |"));
+    }
+
+    /// `app-names` computes, offline, the operation ID a create's key gets
+    /// and the operation-bound names its profile must give its owned apps
+    /// for the worker to create them, so a requester can write the profile
+    /// before submitting. It reads no admin directory or store.
+    #[test]
+    fn cli_app_names_are_the_ones_the_create_binds() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        let names = command_line(&args(&[
+            "app-names",
+            "--key",
+            "contoso",
+            "--labels",
+            "writer,reader-1",
+        ]))
+        .unwrap();
+        let id = Operations::operation_id(CLI_ACTOR, "contoso");
+        assert_eq!(
+            names,
+            json!({
+                "principal": CLI_ACTOR,
+                "operation_id": id,
+                "apps": {
+                    "writer": aca::bound_app_name(&id, "writer").unwrap(),
+                    "reader-1": aca::bound_app_name(&id, "reader-1").unwrap(),
+                },
+                "seed_key_reference": aca::seed_key_reference(&id).unwrap(),
+            })
+        );
+        // A dashboard create is keyed by its signed-in administrator.
+        let names = command_line(&args(&[
+            "app-names",
+            "--key",
+            "contoso",
+            "--labels",
+            "writer",
+            "--principal",
+            "admin_token",
+        ]))
+        .unwrap();
+        let id = Operations::operation_id("admin_token", "contoso");
+        assert_eq!(names["operation_id"], json!(id));
+        assert_eq!(
+            names["apps"]["writer"],
+            json!(aca::bound_app_name(&id, "writer").unwrap())
+        );
+        let long = "k".repeat(257);
+        for refused in [
+            &["app-names", "--labels", "writer"][..],
+            &["app-names", "--key", "contoso"],
+            &["app-names", "--key", "", "--labels", "writer"],
+            &["app-names", "--key", &long, "--labels", "writer"],
+            &["app-names", "--key", "contoso", "--labels", "Writer"],
+            &["app-names", "--key", "contoso", "--labels", "writer,"],
+            &["app-names", "--key", "contoso", "--labels", "writer,writer"],
+            &[
+                "app-names",
+                "--key",
+                "contoso",
+                "--labels",
+                "w",
+                "--admin-dir",
+                "x",
+            ],
+            &["app-names", "--key", "a\tb", "--labels", "writer"],
+            &[
+                "app-names",
+                "--key",
+                "k",
+                "--labels",
+                "w",
+                "--principal",
+                "",
+            ],
+        ] {
+            let error = command_line(&args(refused)).unwrap_err();
+            assert!(
+                error.starts_with("invalid_arguments"),
+                "{refused:?}: {error}"
+            );
+        }
+        assert!(
+            USAGE.contains("| app-names --key <key> --labels <label,...> [--principal <actor>] |")
+        );
     }
 
     #[test]
