@@ -22,14 +22,37 @@
 //! outside the trusted set refuses `isolation_unproven`. Only principals
 //! holding a role-assignment write (trusted, by this check) can change the
 //! result after the read, which is what makes the read a usable fence.
+//!
+//! Absence of `*/write` does not prove a principal cannot act as the
+//! actuator: `jobs/start/action` may override a job's image, command and
+//! environment and run it as the job's identity, `getAuthToken/action`
+//! opens exec/console into a running replica (and its identity endpoint),
+//! and session pools, sandboxes, Dapr components, source control and
+//! builds run code too. Rather than enumerate a moving list, **every
+//! non-read `Microsoft.App` action** is privileged: an `actions` pattern
+//! that can match a `Microsoft.App/` action not ending in `/read` grants
+//! it, and `notActions` are not credited against this class (fail closed).
+//! The actuator may hold only exact `containerApps/write` and
+//! `managedEnvironments/join/action` literals.
+//!
+//! The surfaces are the provisioning group, the actuator identity, each
+//! declared host (a container app the identity is attached to, such as the
+//! control app) and each host's managed environment, read from the host
+//! itself; a host that does not carry the identity refuses. That the
+//! identity is attached to no undeclared compute is a stated trust
+//! assumption: ARM cannot list an identity's attachments, and attaching it
+//! anew needs `assign/action`, which is privileged here.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Actions that let a principal create or replace an app in the group, run
-/// code as the actuator identity, or change the grants themselves.
+/// Any action matching a non-read `Microsoft.App` operation.
+const APP_CONTROL: &str = "Microsoft.App/* (any non-read action)";
+const APP_WRITE: &str = "Microsoft.App/containerApps/write";
+const ENVIRONMENT_JOIN: &str = "Microsoft.App/managedEnvironments/join/action";
+
+/// Actions outside `Microsoft.App` that let a principal run code as the
+/// actuator identity or change the grants themselves.
 const PRIVILEGED: &[&str] = &[
-    "Microsoft.App/containerApps/write",
-    "Microsoft.App/jobs/write",
     "Microsoft.Authorization/roleAssignments/write",
     "Microsoft.Authorization/roleDefinitions/write",
     "Microsoft.Authorization/roleEligibilitySchedules/write",
@@ -39,8 +62,9 @@ const PRIVILEGED: &[&str] = &[
     "Microsoft.ManagedIdentity/userAssignedIdentities/write",
     "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write",
 ];
-/// The only privileged action the actuator itself may hold.
-const ACTUATOR_MAY: &str = "Microsoft.App/containerApps/write";
+/// The only privileged actions the actuator itself may hold, each granted
+/// by its exact literal.
+const ACTUATOR_MAY: &[&str] = &[APP_WRITE, ENVIRONMENT_JOIN];
 
 /// The operator-declared boundary (object IDs, lowercase GUIDs).
 #[derive(Clone, Debug)]
@@ -48,6 +72,8 @@ pub(in super::super) struct Boundary {
     pub(in super::super) resource_group: String,
     pub(in super::super) actuator_object_id: String,
     pub(in super::super) trusted_admins: BTreeSet<String>,
+    /// Container apps the actuator identity is attached to.
+    pub(in super::super) hosts: Vec<String>,
 }
 
 /// One ARM scope's raw listings: role assignments (unfiltered at the scope,
@@ -82,7 +108,8 @@ fn guid(value: &str) -> Option<String> {
     ok.then_some(lower)
 }
 
-/// A strict resource group ID, or a user-assigned identity in one.
+/// A strict resource group ID, or a user-assigned identity, container app
+/// or managed environment in one.
 fn scope(id: &str) -> bool {
     let s: Vec<&str> = id.split('/').collect();
     let fixed = |i: usize, want: &str| s.get(i).is_some_and(|v| v.eq_ignore_ascii_case(want));
@@ -102,12 +129,37 @@ fn scope(id: &str) -> bool {
             5 => true,
             9 => {
                 fixed(5, "providers")
-                    && fixed(6, "Microsoft.ManagedIdentity")
-                    && fixed(7, "userAssignedIdentities")
+                    && ((fixed(6, "Microsoft.ManagedIdentity")
+                        && fixed(7, "userAssignedIdentities"))
+                        || (fixed(6, "Microsoft.App")
+                            && (fixed(7, "containerApps") || fixed(7, "managedEnvironments"))))
                     && plain(s[8], 128)
             }
             _ => false,
         }
+}
+
+fn kind(id: &str, provider: &str, kind: &str) -> bool {
+    let s: Vec<&str> = id.split('/').collect();
+    scope(id)
+        && s.len() == 9
+        && s[6].eq_ignore_ascii_case(provider)
+        && s[7].eq_ignore_ascii_case(kind)
+}
+
+/// Whether `pattern` can match some `Microsoft.App/` action that does not
+/// end in `/read`.
+fn app_control(pattern: &str) -> bool {
+    fn reaches(p: &[u8], prefix: &[u8]) -> bool {
+        match (p.split_first(), prefix.split_first()) {
+            (_, None) => true,
+            (Some((b'*', _)), _) => true,
+            (Some((c, p)), Some((d, prefix))) => c.eq_ignore_ascii_case(d) && reaches(p, prefix),
+            (None, Some(_)) => false,
+        }
+    }
+    reaches(pattern.as_bytes(), b"microsoft.app/")
+        && !pattern.to_ascii_lowercase().ends_with("/read")
 }
 
 /// Case-insensitive ARM action glob (`*` matches any run of characters).
@@ -188,7 +240,7 @@ fn definition_key(id: &str) -> Option<String> {
 }
 
 fn granted(definition: &Definition) -> BTreeSet<&'static str> {
-    PRIVILEGED
+    let mut rights: BTreeSet<&'static str> = PRIVILEGED
         .iter()
         .copied()
         .filter(|action| {
@@ -197,30 +249,55 @@ fn granted(definition: &Definition) -> BTreeSet<&'static str> {
                     && !p.not_actions.iter().any(|n| glob(n, action))
             })
         })
-        .collect()
+        .collect();
+    for action in definition
+        .properties
+        .permissions
+        .iter()
+        .flat_map(|p| &p.actions)
+        .filter(|a| app_control(a))
+    {
+        let exact = ACTUATOR_MAY
+            .iter()
+            .copied()
+            .find(|allowed| allowed.eq_ignore_ascii_case(action));
+        rights.insert(exact.unwrap_or(APP_CONTROL));
+    }
+    rights
 }
 
 /// Read-only Microsoft.Authorization GETs: `path` is a checked scope plus a
-/// fixed listing suffix, or a checked role definition ID.
+/// fixed listing suffix, or a checked role definition ID. `app` reads a
+/// declared host container app (`None` when absent).
 pub(in super::super) trait Rbac {
     fn authorization(&self, path: &str, api: &str) -> Result<Vec<u8>, String>;
+    fn app(&self, id: &str) -> Result<Option<Value>, String>;
 }
 
 const ASSIGNMENTS_API: &str = "2022-04-01";
 const ELIGIBILITY_API: &str = "2020-10-01";
 
 /// Whether the operator's declared boundary is well formed: a resource
-/// group, a user-assigned identity, a GUID object ID and GUID admins.
+/// group, a user-assigned identity, at least one host container app, a GUID
+/// object ID and GUID admins.
 pub(in super::super) fn declared(
     resource_group: &str,
     identity: &str,
+    hosts: &[String],
     actuator_object_id: &str,
     trusted_admins: &[String],
 ) -> bool {
     scope(resource_group)
         && resource_group.split('/').count() == 5
-        && scope(identity)
-        && identity.split('/').count() == 9
+        && kind(
+            identity,
+            "Microsoft.ManagedIdentity",
+            "userAssignedIdentities",
+        )
+        && !hosts.is_empty()
+        && hosts
+            .iter()
+            .all(|host| kind(host, "Microsoft.App", "containerApps"))
         && guid(actuator_object_id).is_some()
         && trusted_admins.iter().all(|admin| guid(admin).is_some())
 }
@@ -255,18 +332,43 @@ pub(in super::super) fn prove(
     if !declared(
         &boundary.resource_group,
         identity,
+        &boundary.hosts,
         &boundary.actuator_object_id,
         &admins,
     ) {
         return Err(unproven("the declared isolation boundary is invalid"));
     }
+    let mut scopes: Vec<String> = vec![boundary.resource_group.clone(), identity.to_owned()];
+    for host in &boundary.hosts {
+        let app = reader
+            .app(host)
+            .map_err(|_| unproven("a declared host could not be read"))?
+            .ok_or_else(|| unproven("a declared host does not exist"))?;
+        let carries = app["identity"]["userAssignedIdentities"]
+            .as_object()
+            .is_some_and(|ids| ids.keys().any(|id| id.eq_ignore_ascii_case(identity)));
+        if !carries {
+            return Err(unproven(
+                "a declared host does not carry the actuator identity",
+            ));
+        }
+        let environment = app["properties"]["environmentId"]
+            .as_str()
+            .or_else(|| app["properties"]["managedEnvironmentId"].as_str())
+            .filter(|id| kind(id, "Microsoft.App", "managedEnvironments"))
+            .ok_or_else(|| unproven("a declared host's environment is not readable"))?;
+        scopes.push(host.clone());
+        scopes.push(environment.to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    scopes.retain(|scope| seen.insert(scope.to_ascii_lowercase()));
     let read = |path: String, api: &str| {
         reader
             .authorization(&path, api)
             .map_err(|_| unproven("an authorization listing could not be read"))
     };
     let mut listings = Vec::new();
-    for scope in [boundary.resource_group.as_str(), identity] {
+    for scope in &scopes {
         let assignments = read(
             format!("{scope}/providers/Microsoft.Authorization/roleAssignments"),
             ASSIGNMENTS_API,
@@ -275,7 +377,7 @@ pub(in super::super) fn prove(
             format!("{scope}/providers/Microsoft.Authorization/roleEligibilityScheduleInstances"),
             ELIGIBILITY_API,
         )?;
-        listings.push((scope, assignments, eligibilities));
+        listings.push((scope.as_str(), assignments, eligibilities));
     }
     let mut referenced = BTreeMap::new();
     for (_, assignments, eligibilities) in &listings {
@@ -346,6 +448,14 @@ pub(in super::super) fn evaluate(
     {
         return Err(unproven("the provisioning resource group was not read"));
     }
+    if boundary.hosts.is_empty()
+        || !boundary.hosts.iter().all(|host| {
+            kind(host, "Microsoft.App", "containerApps")
+                && surfaces.iter().any(|s| s.scope.eq_ignore_ascii_case(host))
+        })
+    {
+        return Err(unproven("a declared actuator host was not read"));
+    }
     let mut digest = b"vlite.isolation/1\0".to_vec();
     digest.extend_from_slice(group.as_bytes());
     digest.push(0);
@@ -353,6 +463,10 @@ pub(in super::super) fn evaluate(
     for admin in &trusted {
         digest.push(0);
         digest.extend_from_slice(admin.as_bytes());
+    }
+    for host in &boundary.hosts {
+        digest.push(1);
+        digest.extend_from_slice(host.to_ascii_lowercase().as_bytes());
     }
     let mut actuator_creates = false;
     for surface in surfaces {
@@ -395,13 +509,13 @@ pub(in super::super) fn evaluate(
                 ));
             }
             if p.principal_type.as_deref() != Some("ServicePrincipal")
-                || rights.iter().any(|r| *r != ACTUATOR_MAY)
+                || rights.iter().any(|r| !ACTUATOR_MAY.contains(r))
             {
                 return Err(unproven(
-                    "the actuator holds more than container app write, or is not a service principal",
+                    "the actuator holds more than container app write and environment join, or is not a service principal",
                 ));
             }
-            actuator_creates = true;
+            actuator_creates |= rights.contains(APP_WRITE);
         }
     }
     if !actuator_creates {
@@ -466,8 +580,12 @@ mod tests {
             resource_group: RG.into(),
             actuator_object_id: MI.to_uppercase(),
             trusted_admins: [ADMIN.to_owned()].into(),
+            hosts: vec![HOST.into()],
         }
     }
+
+    const HOST: &str = "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/ctl/providers/Microsoft.App/containerApps/control";
+    const ENV: &str = "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/ctl/providers/Microsoft.App/managedEnvironments/ctl-env";
 
     fn run(
         grants: &[(&str, &str, &str)],
@@ -476,14 +594,23 @@ mod tests {
     ) -> Result<Isolated, ApiError> {
         let a = assignments(grants);
         let e = assignments(eligible);
+        let none = assignments(&[]);
         evaluate(
             &boundary(),
-            &[Surface {
-                scope: RG,
-                assignments: &a,
-                eligibilities: &e,
-                definitions: defs,
-            }],
+            &[
+                Surface {
+                    scope: RG,
+                    assignments: &a,
+                    eligibilities: &e,
+                    definitions: defs,
+                },
+                Surface {
+                    scope: HOST,
+                    assignments: &none,
+                    eligibilities: &none,
+                    definitions: defs,
+                },
+            ],
         )
     }
 
@@ -575,7 +702,8 @@ mod tests {
         ] {
             assert_eq!(refused(extra, eligible), "isolation_unproven", "{extra:?}");
         }
-        // A NotActions that removes every privileged action grants none.
+        // Removing app writes no longer suffices: `Microsoft.App/*` still
+        // grants jobs/start, getAuthToken (exec) and session executions.
         let narrow = definitions(&[(
             "bbbbbbbb-0000-0000-0000-000000000005",
             &["Microsoft.App/*"],
@@ -586,7 +714,124 @@ mod tests {
         )]);
         let mut grants = BASE.to_vec();
         grants.push((OTHER, "User", "bbbbbbbb-0000-0000-0000-000000000005"));
-        run(&grants, &[], &narrow).unwrap();
+        assert_eq!(
+            run(&grants, &[], &narrow).unwrap_err().code,
+            "isolation_unproven"
+        );
+    }
+
+    #[test]
+    fn any_action_that_runs_code_as_the_identity_refuses() {
+        // Each of these lets a holder run code as an attached identity
+        // without any `*/write` (official Microsoft.App operations).
+        let executing = [
+            "Microsoft.App/jobs/start/action",
+            "Microsoft.App/jobs/getAuthToken/action",
+            "Microsoft.App/containerApps/getAuthToken/action",
+            "Microsoft.App/containerApps/listSecrets/action",
+            "Microsoft.App/containerApps/sourcecontrols/write",
+            "Microsoft.App/managedEnvironments/daprComponents/write",
+            "Microsoft.App/sessionPools/executions/action",
+            "Microsoft.App/sandboxGroups/sandboxes/executeCommand/action",
+            "Microsoft.App/*/action",
+            "microsoft.app/JOBS/*",
+            "Microsoft.*",
+            "*/action",
+        ];
+        for (n, action) in executing.iter().enumerate() {
+            let id = format!("dddddddd-0000-0000-0000-{n:012}");
+            // Even a notActions that lists the action is not credited.
+            let defs = definitions(&[(&id, &[action], &[action])]);
+            let mut grants = BASE.to_vec();
+            grants.push((OTHER, "ServicePrincipal", &id));
+            assert_eq!(
+                run(&grants, &[], &defs).unwrap_err().code,
+                "isolation_unproven",
+                "{action}"
+            );
+            // The actuator may not hold it either.
+            let actuator =
+                definitions(&[(&id, &["Microsoft.App/containerApps/write", action], &[])]);
+            assert_eq!(
+                run(&[(MI, "ServicePrincipal", &id)], &[], &actuator)
+                    .unwrap_err()
+                    .code,
+                "isolation_unproven",
+                "actuator {action}"
+            );
+        }
+        // Reads, including wildcard reads, stay harmless; the actuator may
+        // join the environment by exact literal.
+        let defs = definitions(&[
+            (
+                "eeeeeeee-0000-0000-0000-000000000001",
+                &["Microsoft.App/*/read", "Microsoft.Insights/*", "*/read"],
+                &[],
+            ),
+            (
+                "eeeeeeee-0000-0000-0000-000000000002",
+                &[
+                    "microsoft.app/containerapps/WRITE",
+                    "Microsoft.App/managedEnvironments/join/action",
+                    "Microsoft.App/containerApps/read",
+                ],
+                &[],
+            ),
+        ]);
+        let grants = [
+            (
+                MI,
+                "ServicePrincipal",
+                "eeeeeeee-0000-0000-0000-000000000002",
+            ),
+            (
+                OTHER,
+                "ServicePrincipal",
+                "eeeeeeee-0000-0000-0000-000000000001",
+            ),
+            (ADMIN, "User", OWNER),
+        ];
+        run(&grants, &[], &defs).unwrap();
+        // A wildcard that covers the actuator's writes is not its literal.
+        let defs = definitions(&[(
+            "eeeeeeee-0000-0000-0000-000000000003",
+            &["Microsoft.App/containerApps/*"],
+            &[],
+        )]);
+        assert_eq!(
+            run(
+                &[(
+                    MI,
+                    "ServicePrincipal",
+                    "eeeeeeee-0000-0000-0000-000000000003"
+                )],
+                &[],
+                &defs
+            )
+            .unwrap_err()
+            .code,
+            "isolation_unproven"
+        );
+        // Join alone is no create right.
+        let defs = definitions(&[(
+            "eeeeeeee-0000-0000-0000-000000000004",
+            &["Microsoft.App/managedEnvironments/join/action"],
+            &[],
+        )]);
+        assert_eq!(
+            run(
+                &[(
+                    MI,
+                    "ServicePrincipal",
+                    "eeeeeeee-0000-0000-0000-000000000004"
+                )],
+                &[],
+                &defs
+            )
+            .unwrap_err()
+            .code,
+            "isolation_unproven"
+        );
     }
 
     #[test]
@@ -675,6 +920,9 @@ mod tests {
     struct Fake {
         group: Vec<u8>,
         identity: Vec<u8>,
+        host: Vec<u8>,
+        environment: Vec<u8>,
+        app: Option<serde_json::Value>,
         eligible: Vec<u8>,
         defs: serde_json::Value,
         read: std::cell::RefCell<Vec<(String, String)>>,
@@ -690,10 +938,12 @@ mod tests {
             if let Some(scope) =
                 path.strip_suffix("/providers/Microsoft.Authorization/roleAssignments")
             {
-                return Ok(if scope == RG {
-                    self.group.clone()
-                } else {
-                    self.identity.clone()
+                return Ok(match scope {
+                    RG => self.group.clone(),
+                    IDENTITY => self.identity.clone(),
+                    HOST => self.host.clone(),
+                    ENV => self.environment.clone(),
+                    other => panic!("unexpected scope {other}"),
                 });
             }
             if path.ends_with("/roleEligibilityScheduleInstances") {
@@ -707,16 +957,110 @@ mod tests {
                 .ok_or("http_404")?;
             Ok(serde_json::to_vec(found).unwrap())
         }
+
+        fn app(&self, id: &str) -> Result<Option<serde_json::Value>, String> {
+            self.read.borrow_mut().push((id.into(), "app".into()));
+            if self.fail == Some("app") {
+                return Err("http_403".into());
+            }
+            assert_eq!(id, HOST);
+            Ok(self.app.clone())
+        }
     }
 
     fn fake(group: &[(&str, &str, &str)], identity: &[(&str, &str, &str)]) -> Fake {
         Fake {
             group: assignments(group),
             identity: assignments(identity),
+            host: assignments(&[]),
+            environment: assignments(&[]),
+            app: Some(json!({
+                "id": HOST,
+                "identity": {"type": "UserAssigned",
+                    "userAssignedIdentities": {IDENTITY.to_uppercase(): {}}},
+                "properties": {"environmentId": ENV}
+            })),
             eligible: assignments(&[]),
             defs: serde_json::from_slice(&definitions(&[])).unwrap(),
             read: Default::default(),
             fail: None,
+        }
+    }
+
+    #[test]
+    fn the_actuators_host_and_its_environment_are_fenced_surfaces() {
+        let reader = fake(BASE, &[]);
+        prove(&reader, &boundary(), IDENTITY).unwrap();
+        let read = reader.read.borrow();
+        for scope in [HOST, ENV] {
+            assert!(
+                read.iter().any(|(p, _)| p
+                    == &format!("{scope}/providers/Microsoft.Authorization/roleAssignments"))
+            );
+        }
+        drop(read);
+        // A foreign exec/token grant visible only at the host or its
+        // environment lets that principal run code as the actuator.
+        let defs = definitions(&[(
+            "ffffffff-0000-0000-0000-000000000001",
+            &["Microsoft.App/containerApps/getAuthToken/action"],
+            &[],
+        )]);
+        for at_host in [true, false] {
+            let mut reader = fake(BASE, &[]);
+            let grant = assignments(&[(OTHER, "User", "ffffffff-0000-0000-0000-000000000001")]);
+            if at_host {
+                reader.host = grant;
+            } else {
+                reader.environment = grant;
+            }
+            reader.defs = serde_json::from_slice(&defs).unwrap();
+            assert_eq!(
+                prove(&reader, &boundary(), IDENTITY).unwrap_err().code,
+                "isolation_unproven",
+                "at_host={at_host}"
+            );
+        }
+        // An unreadable, absent, identity-less or environment-less host refuses.
+        let mut reader = fake(BASE, &[]);
+        reader.fail = Some("app");
+        assert!(prove(&reader, &boundary(), IDENTITY).is_err());
+        let mut reader = fake(BASE, &[]);
+        reader.app = None;
+        assert!(prove(&reader, &boundary(), IDENTITY).is_err());
+        let mut reader = fake(BASE, &[]);
+        reader.app.as_mut().unwrap()["identity"] = json!({"type": "UserAssigned", "userAssignedIdentities": {format!("{IDENTITY}-2"): {}}});
+        assert!(prove(&reader, &boundary(), IDENTITY).is_err());
+        let mut reader = fake(BASE, &[]);
+        reader.app.as_mut().unwrap()["properties"] = json!({"environmentId": RG});
+        assert!(prove(&reader, &boundary(), IDENTITY).is_err());
+        // A boundary with no host is never read.
+        let mut hostless = boundary();
+        hostless.hosts.clear();
+        let reader = fake(BASE, &[]);
+        assert!(prove(&reader, &hostless, IDENTITY).is_err());
+        assert!(reader.read.borrow().is_empty());
+    }
+
+    #[test]
+    fn app_control_covers_every_non_read_microsoft_app_pattern() {
+        for p in [
+            "*",
+            "*/action",
+            "Microsoft.*",
+            "microsoft.app/*",
+            "Microsoft.App/jobs/start/action",
+            "Microsoft.App/*/getAuthToken/action",
+        ] {
+            assert!(app_control(p), "{p}");
+        }
+        for p in [
+            "*/read",
+            "Microsoft.App/*/read",
+            "Microsoft.Storage/*",
+            "Microsoft.Insights/*",
+        ] {
+            assert!(!app_control(p), "{p}");
         }
     }
 
