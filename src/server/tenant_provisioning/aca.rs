@@ -58,6 +58,7 @@ use crate::server::unique_json::UniqueJson;
 use std::time::Duration;
 
 pub(super) mod evidence;
+pub(super) mod preflight_evidence;
 
 /// Owner tag value prefix on every resource this contract creates.
 pub(super) const OWNER_TAG: &str = "vlite-tenant";
@@ -859,6 +860,28 @@ impl Profile {
         self.peak
     }
 
+    /// What a production preflight proof is bound to: every resource's ID,
+    /// ownership and configuration digest in order, and the peak demand.
+    fn binding(&self) -> String {
+        let mut text = String::from("vlite.preflight-binding/1\n");
+        for desired in &self.resources {
+            text.push_str(&format!(
+                "{}\0{:?}\0{}\0{}\n",
+                desired.resource.to_ascii_lowercase(),
+                desired.ownership,
+                desired.app,
+                desired.config_digest
+            ));
+        }
+        let Demand {
+            apps,
+            cores_milli,
+            memory_mib,
+        } = self.peak;
+        text.push_str(&format!("{apps}\0{cores_milli}\0{memory_mib}\n"));
+        sha256_hex(text.as_bytes())
+    }
+
     fn valid(&self) -> bool {
         let mut names = std::collections::BTreeSet::new();
         let apps = self.resources.iter().filter(|d| d.app).count();
@@ -1612,35 +1635,51 @@ fn scaled(decimal: &str, unit: u64) -> Option<u64> {
     (whole.parse::<u64>().ok()?.checked_mul(unit)?).checked_add(part / scale)
 }
 
-/// Qualification evidence for the profile (feature-aca-ha gates). Only
-/// tests construct it.
-pub(super) struct Qualification(());
-/// Proven quota headroom in the target region. Only tests construct it.
+/// Qualification evidence for the profile (feature-aca-ha gates). Outside
+/// tests only [`preflight_evidence`] constructs it, bound to one profile
+/// ([`Profile::binding`]).
+pub(super) struct Qualification {
+    profile: Option<String>,
+}
+/// Proven quota headroom in the target environment, bound like
+/// [`Qualification`].
 pub(super) struct QuotaProof {
     headroom: Demand,
+    profile: Option<String>,
 }
-/// An approved cost budget (OD-006). Only tests construct it.
-pub(super) struct BudgetApproval(());
+/// An approved cost budget (OD-006), bound like [`Qualification`].
+pub(super) struct BudgetApproval {
+    profile: Option<String>,
+}
 
 #[cfg(test)]
 impl Qualification {
     pub(super) fn for_test() -> Self {
-        Self(())
+        Self { profile: None }
     }
 }
 
 #[cfg(test)]
 impl QuotaProof {
     pub(super) fn for_test(headroom: Demand) -> Self {
-        Self { headroom }
+        Self {
+            headroom,
+            profile: None,
+        }
     }
 }
 
 #[cfg(test)]
 impl BudgetApproval {
     pub(super) fn for_test() -> Self {
-        Self(())
+        Self { profile: None }
     }
+}
+
+/// Whether a proof bound to `bound` covers `profile` (an unbound test proof
+/// covers any).
+fn covers(bound: Option<&String>, profile: &Profile) -> bool {
+    bound.is_none_or(|bound| *bound == profile.binding())
 }
 
 /// A profile that passed [`preflight`]; the only input `provision` takes.
@@ -1670,10 +1709,16 @@ pub(super) fn preflight(
         return Err(invalid("deployment profile is invalid"));
     }
     profile.seed_launch()?;
-    if qualification.is_none() {
+    let Some(qualification) = qualification else {
         return Err(conflict(
             "qualification_missing",
             "the profile has no accepted qualification evidence",
+        ));
+    };
+    if !covers(qualification.profile.as_ref(), &profile) {
+        return Err(conflict(
+            "qualification_mismatch",
+            "the qualification evidence was accepted for another profile",
         ));
     }
     let Some(quota) = quota else {
@@ -1682,6 +1727,12 @@ pub(super) fn preflight(
             "no quota proof covers the profile's peak demand",
         ));
     };
+    if !covers(quota.profile.as_ref(), &profile) {
+        return Err(conflict(
+            "quota_mismatch",
+            "the quota proof was read for another profile",
+        ));
+    }
     let (peak, room) = (profile.peak, quota.headroom);
     if peak.apps > room.apps
         || peak.cores_milli > room.cores_milli
@@ -1692,10 +1743,16 @@ pub(super) fn preflight(
             "the profile's peak demand exceeds the proven quota headroom",
         ));
     }
-    if budget.is_none() {
+    let Some(budget) = budget else {
         return Err(conflict(
             "budget_unapproved",
             "no approved cost budget covers the profile (OD-006)",
+        ));
+    };
+    if !covers(budget.profile.as_ref(), &profile) {
+        return Err(conflict(
+            "budget_mismatch",
+            "the budget approval was evaluated for another profile",
         ));
     }
     Ok(Preflighted { profile })

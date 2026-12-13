@@ -2618,6 +2618,7 @@ async fn dd009_a_transfer_acts_only_from_the_command_line_over_its_store() {
         operation: Some(id.clone()),
         attempt: "worker-1".into(),
         client_id: None,
+        preflight: None,
     };
     assert_eq!(run_f(work).unwrap_err().code, "transfer_cli_only");
     assert_eq!(

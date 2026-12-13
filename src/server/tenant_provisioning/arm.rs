@@ -1,8 +1,9 @@
 //! design-tenant-provisioning EPIC-008: the Azure Resource Manager adapter
 //! behind the [`Arm`] port, for `Microsoft.App` at api-version
 //! [`API_VERSION`]. The control worker builds it only after every gate
-//! passes ([`super::worker::production_arm`]); production cannot pass the
-//! preflight proofs yet (OD-006), so no production path reaches it.
+//! passes ([`super::worker::production_arm`]); production never binds
+//! creates (see [`ArmClient::with_bound_creates`] for why the bound create
+//! is not a create-only or ownership fence), so production sends only GETs.
 //!
 //! Safety, in the order the checks run:
 //! - every new call is refused before any token or request, except a
@@ -207,7 +208,12 @@ impl ArmClient {
     ///
     /// Updates, deletes and stops stay refused. The residual window (a
     /// foreign app created at this name between the pre-read and the PUT) is
-    /// detected, not prevented, and left for operator reconciliation.
+    /// detected, not prevented: the PUT overwrites it. Provenance names only
+    /// the identity, so an app our identity created in another dispatch
+    /// (a late PUT of an earlier attempt) also reads as ours. Neither is a
+    /// create-only or ownership fence, so production never binds an adapter
+    /// ([`super::worker::production_arm`]); only tests do.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn with_bound_creates(mut self, operation_id: &str) -> Result<Self, ApiError> {
         if !is_hex(operation_id, 32) {
             return Err(invalid("a bound create needs a 32-hex operation ID"));
@@ -352,6 +358,23 @@ impl ArmClient {
                 }
                 Ok(Some(found))
             }
+            status => Err(format!("http_{status}")),
+        }
+    }
+
+    /// Read-only: one GET of a managed environment's usage list
+    /// (`{environment}/usages`), as a JSON object, else why it is unknown.
+    /// It sends nothing but that GET (and the token request).
+    pub(super) fn environment_usages(&self, environment: &str) -> Result<Value, String> {
+        if resource_id::parse(environment).map(|(kind, _)| kind) != Some(Type::ManagedEnvironment) {
+            return Err("environment_invalid".into());
+        }
+        let token = self.token().ok_or("token_unavailable")?;
+        let reply = self
+            .fetch(&self.url(environment, "/usages"), &token, None)
+            .ok_or("unavailable")?;
+        match reply.status {
+            200 => reply.json().ok_or_else(|| "unparseable".into()),
             status => Err(format!("http_{status}")),
         }
     }
@@ -1138,11 +1161,15 @@ fn sanitize(code: &str) -> Option<String> {
 }
 
 /// Whether ARM records the principal of `token` (`Bearer <JWT>`) as the
-/// creator of `found`: `systemData.createdByType` is `Application` or
-/// `ManagedIdentity` and `systemData.createdBy` equals the token's `oid`,
-/// `appid` or `azp` claim (ASCII case-insensitively). The claims are read,
-/// not verified: the token is our own, just issued by our identity
-/// endpoint. Anything missing or malformed is no match.
+/// creator of `found`: `systemData.createdByType` is `Application` and
+/// `systemData.createdBy` equals the token's `appid` (v1) or `azp` (v2)
+/// claim (ASCII case-insensitively). A live managed-identity create in
+/// the isolated test RG recorded `createdByType: Application` and the
+/// identity's client (app) ID, not its object ID (`oid`), which is
+/// therefore never matched. The claims are read, not verified: the token
+/// is our own, just issued by our identity endpoint. Anything missing or
+/// malformed is no match. This names the identity only, never one
+/// dispatch: see [`ArmClient::with_bound_creates`].
 fn creator_matches(found: &Value, token: &str) -> bool {
     use base64::Engine;
     let claims = token
@@ -1164,14 +1191,13 @@ fn creator_matches(found: &Value, token: &str) -> bool {
             .and_then(|data| data.get(name))
             .and_then(Value::as_str)
     };
-    let service = field("createdByType").is_some_and(|kind| {
-        kind.eq_ignore_ascii_case("Application") || kind.eq_ignore_ascii_case("ManagedIdentity")
-    });
+    let service =
+        field("createdByType").is_some_and(|kind| kind.eq_ignore_ascii_case("Application"));
     let Some(creator) = field("createdBy").filter(|creator| !creator.is_empty()) else {
         return false;
     };
     service
-        && ["oid", "appid", "azp"].iter().any(|claim| {
+        && ["appid", "azp"].iter().any(|claim| {
             claims
                 .get(*claim)
                 .and_then(Value::as_str)
@@ -5052,6 +5078,7 @@ mod tests {
                     memory_mib: 100_000,
                 })),
                 budget: Some(BudgetApproval::for_test()),
+                source: None,
             };
             let adapter = |_: Option<&str>,
                            bodies: &BTreeMap<String, Value>|
@@ -5606,8 +5633,11 @@ mod tests {
             digest::config_digest(&desired(IMAGE))
         );
         fake.finish();
-        let mut uppercase = bound_found(&id, Some(OWNER), &PRINCIPAL.to_ascii_uppercase());
-        uppercase["systemData"]["createdByType"] = json!("ManagedIdentity");
+        let uppercase = bound_found(&id, Some(OWNER), &PRINCIPAL.to_ascii_uppercase());
+        let mut managed = bound_found(&id, Some(OWNER), PRINCIPAL);
+        managed["systemData"]["createdByType"] = json!("ManagedIdentity");
+        // The token's oid is never the recorded creator (live probe).
+        let object_id = bound_found(&id, Some(OWNER), "99999999-0000-0000-0000-000000000000");
         let mut missing = bound_found(&id, Some(OWNER), PRINCIPAL);
         missing.as_object_mut().unwrap().remove("systemData");
         let mut user = bound_found(&id, Some(OWNER), PRINCIPAL);
@@ -5615,6 +5645,8 @@ mod tests {
         let foreign = bound_found(&id, Some(OWNER), "someone@example.com");
         for (found, expected) in [
             (uppercase, true),
+            (managed, false),
+            (object_id, false),
             (missing, false),
             (user, false),
             (foreign, false),
@@ -5679,6 +5711,90 @@ mod tests {
             .unwrap();
         assert_eq!(observed.owner.as_deref(), Some(OWNER));
         fake.finish();
+    }
+
+    /// The bound create is not a create-only or ownership fence (review of
+    /// a1b505bf), which is why production never binds one: a competing
+    /// creator that lands after the pre-read is overwritten by our single
+    /// PUT and only detected afterwards (its provenance stays foreign), and
+    /// a late dispatch of an earlier attempt by our own identity reads as
+    /// ours, since provenance names the identity, not the dispatch.
+    #[test]
+    fn a_competing_creator_or_late_dispatch_is_not_fenced_by_a_bound_create() {
+        let id = bound_app();
+        let competitor = "someone@example.com";
+        // The pre-read saw nothing; a competitor then created the app. Our
+        // PUT is still dispatched (ARM upserts), so nothing prevented it.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(
+                    line("PUT", &id),
+                    reply(
+                        200,
+                        &[],
+                        &bound_found(&id, Some(OWNER), competitor).to_string(),
+                    ),
+                ),
+            ],
+        );
+        let arm = bound_adapter(&base, &id);
+        assert_eq!(
+            arm.begin(&call(&id, create())),
+            Ok(v1(format!("resource:{id}")))
+        );
+        assert!(fake.finish()[1].line.starts_with("PUT "));
+        // Afterwards it is detected, not adopted: the readback is unknown.
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(
+                    line("GET", &id),
+                    ok(bound_found(&id, Some(OWNER), competitor)),
+                ),
+            ],
+        );
+        assert_eq!(bound_adapter(&base, &id).read(&id), Err(ArmError::Unknown));
+        fake.finish();
+        // A late PUT of an earlier attempt by the same identity is
+        // indistinguishable from this attempt's create.
+        let (listener, base) = bind();
+        let name = id.rsplit('/').next().unwrap().to_owned();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(
+                    line("GET", &id),
+                    ok(bound_found(&id, Some(OWNER), PRINCIPAL)),
+                ),
+                on(
+                    line("GET", &format!("{id}/revisions")),
+                    page(vec![entry(&format!("{name}--r1"), true, 1, IMAGE)], None),
+                ),
+            ],
+        );
+        assert!(bound_adapter(&base, &id).read(&id).unwrap().is_some());
+        fake.finish();
+        // So the production adapter, even given the operation ID, refuses
+        // every new create before any token or request.
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let build = super::super::worker::production_arm(None);
+        let mut bodies = BTreeMap::new();
+        bodies.insert(id.clone(), desired(IMAGE));
+        let production = build(Some(BOUND_OP), &bodies).unwrap();
+        assert!(!production.dispatches_new_creates());
+        assert_eq!(
+            production.begin(&call(&id, create())),
+            Err(refused("create_primitive_unproven"))
+        );
+        assert!(fake.finish().is_empty());
+        let _ = base;
     }
 
     /// The offline profile precondition: every owned app is bound.

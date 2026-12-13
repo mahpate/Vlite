@@ -63,13 +63,55 @@ mod readers;
 /// polls, so the production adapter's `poll` must pace itself.
 const POLLS: usize = 30;
 
-/// The preflight proofs. Their types have no production constructor yet
-/// (OD-006), so production always runs with none and refuses.
+/// The preflight proofs: either fixed (tests; production's default has
+/// none and refuses) or resolved per profile from the production source
+/// ([`aca::preflight_evidence`]), each bound to the profile it covers.
 #[derive(Default)]
 pub(super) struct Proofs {
     pub(super) qualification: Option<aca::Qualification>,
     pub(super) quota: Option<aca::QuotaProof>,
     pub(super) budget: Option<aca::BudgetApproval>,
+    pub(super) source: Option<(aca::preflight_evidence::Source, u64)>,
+}
+
+impl Proofs {
+    /// The operator's preflight record under the locked `admin_dir`, and
+    /// live usage reads as `client_id`, at `now_ms`.
+    pub(super) fn production(
+        admin_dir: &std::path::Path,
+        client_id: Option<String>,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            source: Some((
+                aca::preflight_evidence::Source::production(admin_dir, client_id),
+                now_ms,
+            )),
+            ..Self::default()
+        }
+    }
+
+    /// [`aca::preflight`] with these proofs, resolved for `profile` first
+    /// when they come from a source.
+    pub(super) fn preflight(&self, profile: aca::Profile) -> Result<aca::Preflighted, ApiError> {
+        match &self.source {
+            None => aca::preflight(
+                profile,
+                self.qualification.as_ref(),
+                self.quota.as_ref(),
+                self.budget.as_ref(),
+            ),
+            Some((source, now_ms)) => {
+                let resolved = source.resolve(&profile, *now_ms)?;
+                aca::preflight(
+                    profile,
+                    resolved.qualification.as_ref(),
+                    resolved.quota.as_ref(),
+                    resolved.budget.as_ref(),
+                )
+            }
+        }
+    }
 }
 
 /// Builds the ARM port for one profile's desired resource bodies. The
@@ -85,24 +127,24 @@ pub(super) type Built = Result<Box<dyn aca::Arm>, ApiError>;
 /// The production ARM adapter: ITEM-020's [`arm::ArmClient`] for the
 /// profile's desired bodies, authenticating as the platform managed
 /// identity (`client_id` selects a user-assigned one). Building it sends
-/// nothing; tokens are fetched on the first call. Given the operation ID
-/// (every owned app named for it), it dispatches the operation-bound
-/// creates; otherwise it refuses every new create. Every gate in [`work`]
-/// runs before it is built, and production cannot pass preflight yet
-/// (OD-006), so production never builds it.
+/// nothing; tokens are fetched on the first call. It refuses every new
+/// create even given the operation ID: the operation-bound PUT
+/// ([`arm::ArmClient::with_bound_creates`]) is an upsert that can overwrite
+/// an app a competing creator made after the pre-read, and its
+/// `systemData.createdBy` readback accepts any app our identity created,
+/// including a late dispatch of an earlier attempt. Neither is a proven
+/// create-only or ownership fence, so production admission stays closed
+/// (`create_primitive_unproven`) until an exclusive, never-reused
+/// operation namespace and actuator contract is established.
 pub(super) fn production_arm(
     client_id: Option<String>,
 ) -> impl Fn(Option<&str>, &BTreeMap<String, Value>) -> Built {
-    move |operation_id, bodies| {
-        let client = arm::ArmClient::new(
+    move |_operation_id, bodies| {
+        Ok(Box::new(arm::ArmClient::new(
             bodies.clone(),
             crate::server::cloud_backup::azure::IdentitySource::from_env(),
             client_id.clone(),
-        )?;
-        Ok(Box::new(match operation_id {
-            Some(operation_id) => client.with_bound_creates(operation_id)?,
-            None => client,
-        }))
+        )?))
     }
 }
 
@@ -460,13 +502,7 @@ fn run(
         .require_bound_creates(&intent.operation_id)
         .is_ok()
         .then_some(intent.operation_id.as_str());
-    let preflighted = aca::preflight(
-        profile,
-        proofs.qualification.as_ref(),
-        proofs.quota.as_ref(),
-        proofs.budget.as_ref(),
-    )
-    .map_err(blocked)?;
+    let preflighted = proofs.preflight(profile).map_err(blocked)?;
     let arm = adapter(bound, &bodies).map_err(blocked)?;
     // A journal with no step has no persisted handle to resume, so the
     // attempt could only dispatch new creates: refuse those the adapter
@@ -775,6 +811,7 @@ mod tests {
                 memory_mib: 100_000,
             })),
             budget: Some(BudgetApproval::for_test()),
+            source: None,
         }
     }
 
@@ -1112,6 +1149,7 @@ mod tests {
                     qualification: Some(Qualification::for_test()),
                     quota: small,
                     budget: Some(BudgetApproval::for_test()),
+                    source: None,
                 },
                 "quota_exceeded",
             ),
@@ -1362,20 +1400,17 @@ mod tests {
     #[test]
     fn the_production_adapter_is_built_only_behind_every_gate() {
         let bodies = BTreeMap::from([(writer("contoso"), json!({"location": "westus2"}))]);
-        // Only an operation-bound adapter dispatches new creates, and only
-        // for a well-formed operation ID.
+        // No production adapter dispatches new creates, even given a
+        // (well-formed or not) operation ID: the bound create is not a
+        // create-only or ownership fence (see `production_arm`).
         let production = production_arm(None);
         assert!(!production(None, &bodies).unwrap().dispatches_new_creates());
         let op = "0123456789abcdef0123456789abcdef";
-        assert!(
-            production(Some(op), &bodies)
-                .unwrap()
-                .dispatches_new_creates()
-        );
-        for bad in ["", "0123456789ABCDEF0123456789ABCDEF", &op[1..]] {
-            assert_eq!(
-                production(Some(bad), &bodies).err().unwrap().code,
-                "operation_request_invalid"
+        for given in [op, "", "0123456789ABCDEF0123456789ABCDEF", &op[1..]] {
+            assert!(
+                !production(Some(given), &bodies)
+                    .unwrap()
+                    .dispatches_new_creates()
             );
         }
         let bodies = BTreeMap::from([(writer("contoso"), json!({"location": "westus2"}))]);
@@ -1528,6 +1563,7 @@ mod tests {
             operation: operation.map(str::to_owned),
             attempt: "worker-1".into(),
             client_id: None,
+            preflight: None,
         };
         let error =
             admin::run(&w.deployments(), &w.store, Some(&log), command(None), NOW).unwrap_err();
@@ -1559,6 +1595,30 @@ mod tests {
         let result =
             admin::run(&idle.deployments(), &idle.store, None, command(None), NOW).unwrap();
         assert_eq!(result, json!({"outcome": "idle", "releases_recovered": []}));
+    }
+
+    /// The CLI's production proofs come from the locked admin directory's
+    /// preflight record: absent, preflight refuses as before; malformed, it
+    /// refuses as such. Neither reads usage nor builds an adapter.
+    #[test]
+    fn the_cli_core_resolves_preflight_from_the_admin_record() {
+        let w = world();
+        let id = w.submit("a", "contoso");
+        let dir = tempfile::tempdir().unwrap();
+        let command = || admin::Command::Work {
+            operation: Some(id.clone()),
+            attempt: "worker-1".into(),
+            client_id: None,
+            preflight: Some(dir.path().to_owned()),
+        };
+        let error = admin::run(&w.deployments(), &w.store, None, command(), NOW).unwrap_err();
+        assert_eq!(error.code, "qualification_missing");
+        let record = dir.path().join(aca::preflight_evidence::RECORD);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, b"{\"schema\":\"other\"}").unwrap();
+        let error = admin::run(&w.deployments(), &w.store, None, command(), NOW).unwrap_err();
+        assert_eq!(error.code, "preflight_record_invalid");
+        assert!(w.journal_object(&id).is_none());
     }
 
     #[test]
@@ -1680,6 +1740,7 @@ mod tests {
             operation: None,
             attempt: "worker-1".into(),
             client_id: None,
+            preflight: None,
         }
     }
 

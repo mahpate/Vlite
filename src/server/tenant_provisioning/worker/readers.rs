@@ -303,13 +303,7 @@ pub(super) fn run(
         .require_bound_creates(&intent.operation_id)
         .is_ok()
         .then_some(intent.operation_id.as_str());
-    let preflighted = aca::preflight(
-        resolved.profile,
-        proofs.qualification.as_ref(),
-        proofs.quota.as_ref(),
-        proofs.budget.as_ref(),
-    )
-    .map_err(blocked)?;
+    let preflighted = proofs.preflight(resolved.profile).map_err(blocked)?;
     let scope = evidence.scope.as_ref().ok_or_else(|| {
         let mut error = pin_scope_unproven();
         error.message = format!("{}; {}", error.message, unclaimed(held));

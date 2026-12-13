@@ -1771,6 +1771,10 @@ pub(super) enum Command {
         attempt: String,
         /// The managed identity for ARM tokens: the target's client ID.
         client_id: Option<String>,
+        /// The locked admin directory holding the operator's preflight
+        /// record ([`super::aca::preflight_evidence`]); none refuses
+        /// preflight.
+        preflight: Option<PathBuf>,
     },
     /// DD-009 decision 23(a): the loss report of the target's authority
     /// ([`transfer::report`]); read-only, unaudited.
@@ -2586,12 +2590,19 @@ pub(super) fn run_to(
             operation,
             attempt,
             client_id,
+            preflight,
         } => work(
             deployments,
             log,
-            // No production proof exists yet (OD-006), so preflight refuses
-            // before the adapter is built or anything is claimed.
-            &super::worker::Proofs::default(),
+            // The proofs resolve per profile from the operator's record and
+            // live usages; with no admin directory, preflight refuses before
+            // the adapter is built or anything is claimed.
+            &match preflight {
+                Some(directory) => {
+                    super::worker::Proofs::production(&directory, client_id.clone(), now)
+                }
+                None => super::worker::Proofs::default(),
+            },
             &super::worker::production_arm(client_id),
             operation.as_deref(),
             &attempt,
@@ -2939,9 +2950,12 @@ fn command_to(
     out: &mut dyn std::io::Write,
     ran: &mut bool,
 ) -> Result<Value, String> {
-    let (command, source, admin_dir) = parse_command(args)?;
+    let (mut command, source, admin_dir) = parse_command(args)?;
     let (directory, lock) = hold_admin_dir(&admin_dir, USAGE)
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    if let Command::Work { preflight, .. } = &mut command {
+        *preflight = Some(directory.clone());
+    }
     let io = |what: &'static str| {
         move |error: std::io::Error| format!("admin_dir_invalid: {what}: {}", error.kind())
     };
@@ -3317,6 +3331,7 @@ pub(super) fn parse_command(
                     attempt,
                     client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
                         .map_err(|error| error.to_string())?,
+                    preflight: None,
                 },
             }
         }
