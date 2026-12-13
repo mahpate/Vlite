@@ -57,6 +57,7 @@ struct Record {
 struct IsolationRecord {
     resource_group: String,
     actuator_identity: String,
+    actuator_hosts: Vec<String>,
     actuator_object_id: String,
     trusted_admins: Vec<String>,
 }
@@ -130,6 +131,7 @@ impl Record {
             super::isolation::declared(
                 &i.resource_group,
                 &i.actuator_identity,
+                &i.actuator_hosts,
                 &i.actuator_object_id,
                 &i.trusted_admins,
             )
@@ -160,6 +162,10 @@ impl Usages for ArmClient {
 impl super::isolation::Rbac for ArmClient {
     fn authorization(&self, path: &str, api: &str) -> Result<Vec<u8>, String> {
         ArmClient::authorization_read(self, path, api)
+    }
+
+    fn app(&self, id: &str) -> Result<Option<Value>, String> {
+        ArmClient::app_readback(self, id)
     }
 }
 
@@ -237,6 +243,7 @@ impl Source {
             resource_group: declared.resource_group,
             actuator_object_id: declared.actuator_object_id,
             trusted_admins: declared.trusted_admins.into_iter().collect(),
+            hosts: declared.actuator_hosts,
         };
         let reader = (self.rbac)()?;
         super::isolation::prove(&*reader, &boundary, &declared.actuator_identity).map(Some)
@@ -775,6 +782,10 @@ mod tests {
             self.0.set(self.0.get() + 1);
             Err("http_403".into())
         }
+        fn app(&self, _id: &str) -> Result<Option<Value>, String> {
+            self.0.set(self.0.get() + 1);
+            Err("http_403".into())
+        }
     }
 
     fn isolation_outcome(section: Option<Value>) -> (Result<bool, String>, usize) {
@@ -802,9 +813,12 @@ mod tests {
             "/subscriptions/{SUB}/resourceGroups/ids/providers/Microsoft.ManagedIdentity/userAssignedIdentities/actuator"
         );
         let oid = "11111111-1111-1111-1111-111111111111";
+        let host = format!(
+            "/subscriptions/{SUB}/resourceGroups/ctl/providers/Microsoft.App/containerApps/control"
+        );
         let section = |rg: &str, identity: &str| {
             json!({"resource_group": rg, "actuator_identity": identity,
-                "actuator_object_id": oid,
+                "actuator_hosts": [host], "actuator_object_id": oid,
                 "trusted_admins": ["22222222-2222-2222-2222-222222222222"]})
         };
         // No section: unbound, and nothing read.
@@ -816,10 +830,16 @@ mod tests {
         // A malformed section is an invalid record, read nowhere.
         let mut extra = section(&rg, &identity);
         extra["note"] = json!("x");
+        let mut hostless = section(&rg, &identity);
+        hostless["actuator_hosts"] = json!([]);
+        let mut job_host = section(&rg, &identity);
+        job_host["actuator_hosts"] = json!([format!("{rg}/providers/Microsoft.App/jobs/j")]);
         for bad in [
             section(&format!("{rg}/providers/Microsoft.App"), &identity),
             section(&rg, &rg),
             extra,
+            hostless,
+            job_host,
         ] {
             assert_eq!(
                 isolation_outcome(Some(bad)),
