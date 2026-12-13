@@ -422,7 +422,10 @@ impl ArmClient {
     /// uncoded reply) is unknown: the handle reads the resource back, and
     /// only an exact readback with our provenance settles it.
     fn create(&self, call: &Call, body: Vec<u8>) -> Result<String, ArmError> {
-        let started = self.clock.now().ok_or_else(|| refused("clock_unavailable"))?;
+        let started = self
+            .clock
+            .now()
+            .ok_or_else(|| refused("clock_unavailable"))?;
         let seal = |handle: &Handle| {
             let envelope = Envelope {
                 api: API_VERSION.into(),
@@ -1156,7 +1159,11 @@ fn creator_matches(found: &Value, token: &str) -> bool {
         return false;
     };
     let system = found.get("systemData");
-    let field = |name: &str| system.and_then(|data| data.get(name)).and_then(Value::as_str);
+    let field = |name: &str| {
+        system
+            .and_then(|data| data.get(name))
+            .and_then(Value::as_str)
+    };
     let service = field("createdByType").is_some_and(|kind| {
         kind.eq_ignore_ascii_case("Application") || kind.eq_ignore_ascii_case("ManagedIdentity")
     });
@@ -5046,7 +5053,9 @@ mod tests {
                 })),
                 budget: Some(BudgetApproval::for_test()),
             };
-            let adapter = |bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+            let adapter = |_: Option<&str>,
+                           bodies: &BTreeMap<String, Value>|
+             -> Result<Box<dyn Arm>, ApiError> {
                 let identity = IdentitySource::Platform {
                     endpoint: format!("{base}/msi/token"),
                     header: "hdr-secret".into(),
@@ -5330,8 +5339,10 @@ mod tests {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
         on(
             TOKEN,
-            ok(json!({"access_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
-                "expires_on": "99999999999"})),
+            ok(
+                json!({"access_token": format!("eyJhbGciOiJub25lIn0.{payload}.sig"),
+                "expires_on": "99999999999"}),
+            ),
         )
     }
 
@@ -5347,15 +5358,17 @@ mod tests {
         let name = id.rsplit('/').next().unwrap();
         echo["id"] = json!(id);
         echo["name"] = json!(name);
-        echo["systemData"] =
-            json!({"createdBy": creator, "createdByType": "Application", "lastModifiedBy": creator});
+        echo["systemData"] = json!({"createdBy": creator, "createdByType": "Application", "lastModifiedBy": creator});
         echo
     }
 
     #[test]
     fn bound_app_names_are_deterministic_valid_and_operation_specific() {
         let name = aca::bound_app_name(BOUND_OP, "writer").unwrap();
-        assert_eq!(Some(&name), aca::bound_app_name(BOUND_OP, "writer").as_ref());
+        assert_eq!(
+            Some(&name),
+            aca::bound_app_name(BOUND_OP, "writer").as_ref()
+        );
         assert!(name.starts_with("writer-") && name.len() == "writer-".len() + 16);
         assert!(aca::is_bound_app_name(BOUND_OP, &name));
         let other = "fedcba9876543210fedcba9876543210";
@@ -5364,12 +5377,28 @@ mod tests {
         assert_ne!(aca::bound_app_name(BOUND_OP, "reader-1").unwrap(), name);
         let longest = aca::bound_app_name(BOUND_OP, "abcdefghijklmno").unwrap();
         assert_eq!(longest.len(), 32);
-        for label in ["", "Writer", "1writer", "writer-", "w--r", "abcdefghijklmnop", "w_r"] {
+        for label in [
+            "",
+            "Writer",
+            "1writer",
+            "writer-",
+            "w--r",
+            "abcdefghijklmnop",
+            "w_r",
+        ] {
             assert_eq!(aca::bound_app_name(BOUND_OP, label), None, "{label}");
         }
         assert_eq!(aca::bound_app_name("not-an-operation", "writer"), None);
-        assert_eq!(aca::bound_app_name(&BOUND_OP.to_ascii_uppercase(), "writer"), None);
-        for name in ["writer", "app-1", &name.to_ascii_uppercase(), &format!("{name}0")] {
+        assert_eq!(
+            aca::bound_app_name(&BOUND_OP.to_ascii_uppercase(), "writer"),
+            None
+        );
+        for name in [
+            "writer",
+            "app-1",
+            &name.to_ascii_uppercase(),
+            &format!("{name}0"),
+        ] {
             assert!(!aca::is_bound_app_name(BOUND_OP, name), "{name}");
         }
     }
@@ -5383,7 +5412,11 @@ mod tests {
         let id = app("app-1");
         assert!(!adapter(&base, mapped(&id), None).dispatches_new_creates());
         for op in ["", "xyz", &BOUND_OP.to_ascii_uppercase()] {
-            assert!(adapter(&base, mapped(&id), None).with_bound_creates(op).is_err());
+            assert!(
+                adapter(&base, mapped(&id), None)
+                    .with_bound_creates(op)
+                    .is_err()
+            );
         }
         let arm = bound_adapter(&base, &id);
         assert!(arm.dispatches_new_creates());
@@ -5464,7 +5497,11 @@ mod tests {
         assert_eq!(handle, v1(format!("async:{monitor} resource:{id}")));
         let seen = fake.finish();
         let put = &seen[1];
-        assert!(put.header("authorization").unwrap().starts_with("Bearer eyJ"));
+        assert!(
+            put.header("authorization")
+                .unwrap()
+                .starts_with("Bearer eyJ")
+        );
         assert_eq!(put.header("content-type"), Some("application/json"));
         assert_eq!(put.header("if-match"), None);
         let sent: Value = serde_json::from_slice(&put.body).unwrap();
@@ -5488,13 +5525,20 @@ mod tests {
             (
                 on(
                     line("PUT", &id),
-                    reply(201, &[("azure-asyncoperation", "https://elsewhere.example/op")], "{}"),
+                    reply(
+                        201,
+                        &[("azure-asyncoperation", "https://elsewhere.example/op")],
+                        "{}",
+                    ),
                 ),
                 Ok(resource.clone()),
             ),
             (on(line("PUT", &id), status(200)), Ok(resource.clone())),
             (
-                on(line("PUT", &id), arm_error(409, "ContainerAppOperationInProgress")),
+                on(
+                    line("PUT", &id),
+                    arm_error(409, "ContainerAppOperationInProgress"),
+                ),
                 Err(refused("ContainerAppOperationInProgress")),
             ),
             (
@@ -5548,13 +5592,19 @@ mod tests {
             listener,
             vec![
                 jwt_token(),
-                on(line("GET", &id), ok(bound_found(&id, Some(OWNER), PRINCIPAL))),
+                on(
+                    line("GET", &id),
+                    ok(bound_found(&id, Some(OWNER), PRINCIPAL)),
+                ),
                 listing(),
             ],
         );
         let observed = bound_adapter(&base, &id).read(&id).unwrap().unwrap();
         assert_eq!(observed.owner.as_deref(), Some(OWNER));
-        assert_eq!(observed.config_digest, digest::config_digest(&desired(IMAGE)));
+        assert_eq!(
+            observed.config_digest,
+            digest::config_digest(&desired(IMAGE))
+        );
         fake.finish();
         let mut uppercase = bound_found(&id, Some(OWNER), &PRINCIPAL.to_ascii_uppercase());
         uppercase["systemData"]["createdByType"] = json!("ManagedIdentity");
@@ -5583,7 +5633,13 @@ mod tests {
         let (listener, base) = bind();
         let fake = serve(
             listener,
-            vec![token(), on(line("GET", &id), ok(bound_found(&id, Some(OWNER), PRINCIPAL)))],
+            vec![
+                token(),
+                on(
+                    line("GET", &id),
+                    ok(bound_found(&id, Some(OWNER), PRINCIPAL)),
+                ),
+            ],
         );
         assert_eq!(bound_adapter(&base, &id).read(&id), Err(ArmError::Unknown));
         fake.finish();
@@ -5594,7 +5650,10 @@ mod tests {
             listener,
             vec![
                 token(),
-                on(line("GET", &id), ok(bound_found(&id, None, "someone@example.com"))),
+                on(
+                    line("GET", &id),
+                    ok(bound_found(&id, None, "someone@example.com")),
+                ),
                 listing(),
             ],
         );
@@ -5607,11 +5666,17 @@ mod tests {
             listener,
             vec![
                 token(),
-                on(line("GET", &id), ok(bound_found(&id, Some(OWNER), "someone@example.com"))),
+                on(
+                    line("GET", &id),
+                    ok(bound_found(&id, Some(OWNER), "someone@example.com")),
+                ),
                 listing(),
             ],
         );
-        let observed = adapter(&base, mapped(&id), None).read(&id).unwrap().unwrap();
+        let observed = adapter(&base, mapped(&id), None)
+            .read(&id)
+            .unwrap()
+            .unwrap();
         assert_eq!(observed.owner.as_deref(), Some(OWNER));
         fake.finish();
     }
@@ -5629,11 +5694,17 @@ mod tests {
         };
         let bound = aca::bound_app_name(BOUND_OP, "writer").unwrap();
         assert!(profile(&bound).require_bound_creates(BOUND_OP).is_ok());
-        let error = profile("app-1").require_bound_creates(BOUND_OP).unwrap_err();
+        let error = profile("app-1")
+            .require_bound_creates(BOUND_OP)
+            .unwrap_err();
         assert_eq!(error.code, "create_name_unbound");
         let other = "fedcba9876543210fedcba9876543210";
         assert_eq!(
-            profile(&bound).require_bound_creates(other).unwrap_err().code,
+            profile(&bound)
+                .require_bound_creates(other)
+                .unwrap_err()
+                .code,
             "create_name_unbound"
         );
-    }}
+    }
+}

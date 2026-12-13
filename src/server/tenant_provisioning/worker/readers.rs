@@ -298,6 +298,11 @@ pub(super) fn run(
     let materialization = reader_inputs::Materialization::of(ops, &intent.operation_id, &resolved);
     let endpoint = resolved.endpoint;
     let bodies = resolved.profile.bodies().clone();
+    let bound = resolved
+        .profile
+        .require_bound_creates(&intent.operation_id)
+        .is_ok()
+        .then_some(intent.operation_id.as_str());
     let preflighted = aca::preflight(
         resolved.profile,
         proofs.qualification.as_ref(),
@@ -330,7 +335,7 @@ pub(super) fn run(
     materialization.check(ops).map_err(blocked)?;
     // Built after every input gate: the reader-secret-source refusal
     // (`ArmClient::new`) still precedes this one. It sends nothing.
-    let arm = adapter(&bodies).map_err(blocked)?;
+    let arm = adapter(bound, &bodies).map_err(blocked)?;
     // A change with no journaled step has nothing to recover: it can only
     // dispatch the plan's new create or in-place update, so one the
     // adapter cannot make is refused here, before claiming would strand
@@ -920,10 +925,11 @@ mod tests {
         attempt: &str,
         adapted: &Adapted,
     ) -> Attempt {
-        let adapter = |bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            adapted.borrow_mut().push(bodies.clone());
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter =
+            |_: Option<&str>, bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                adapted.borrow_mut().push(bodies.clone());
+                Ok(Box::new(arm.clone()))
+            };
         work_readers(
             &w.objects, &w.ops, proofs, evidence, &adapter, id, attempt, NOW,
         )
@@ -1085,10 +1091,11 @@ mod tests {
             let (store, objects, ops) = recording(&f.w);
             let calls = f.arm.calls();
             let adapted = std::cell::Cell::new(0);
-            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-                adapted.set(adapted.get() + 1);
-                Ok(Box::new(f.arm.clone()))
-            };
+            let adapter =
+                |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                    adapted.set(adapted.get() + 1);
+                    Ok(Box::new(f.arm.clone()))
+                };
             reader_inputs::RESOLVE_CALLS.set(0);
             let done = work_readers(
                 &objects,
@@ -1144,11 +1151,12 @@ mod tests {
                 "claim" => f.verified.binding().claim.name.clone(),
                 _ => f.verified.binding().first_head.name.clone(),
             };
-            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-                // Same authentic bytes, a different ETag: never a fresh claim.
-                f.meta.set_raw(&name, &f.meta.raw(&name).unwrap());
-                Ok(Box::new(f.arm.clone()))
-            };
+            let adapter =
+                |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                    // Same authentic bytes, a different ETag: never a fresh claim.
+                    f.meta.set_raw(&name, &f.meta.raw(&name).unwrap());
+                    Ok(Box::new(f.arm.clone()))
+                };
             let done = work_readers(
                 &f.w.objects,
                 &f.w.ops,
@@ -1399,10 +1407,11 @@ mod tests {
                 .collect();
             let (store, objects, ops) = recording(&w);
             let adapted = std::cell::Cell::new(0);
-            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-                adapted.set(adapted.get() + 1);
-                Ok(Box::new(arm.clone()))
-            };
+            let adapter =
+                |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                    adapted.set(adapted.get() + 1);
+                    Ok(Box::new(arm.clone()))
+                };
             reader_inputs::RESOLVE_CALLS.set(0);
             let done = work_readers(
                 &objects,
@@ -1451,9 +1460,10 @@ mod tests {
         let (w, arm, reader) = dd009_setup(false);
         let arm_calls = arm.calls();
         let (store, objects, ops) = recording(&w);
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            panic!("legacy production refusal must precede adapter construction")
-        };
+        let adapter =
+            |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                panic!("legacy production refusal must precede adapter construction")
+            };
         for proofs in [Proofs::default(), full()] {
             let run = || {
                 work_readers(
@@ -1750,9 +1760,10 @@ mod tests {
         // A restarted control plane (fresh store clients) rereads the same
         // approval.
         let restarted = || {
-            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-                Ok(Box::new(arm.clone()))
-            };
+            let adapter =
+                |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                    Ok(Box::new(arm.clone()))
+                };
             work(
                 &Objects::new(w.memory.clone(), CONTROL),
                 &Operations::new(w.memory.clone(), PREFIX),
@@ -3128,23 +3139,24 @@ mod tests {
             b.evidence(observer(&arm, &log)),
         );
         let after_b = RefCell::new(None);
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            // A is paused here, after every precheck and before its claim:
-            // B runs to completion and publishes its own reader app.
-            if after_b.borrow().is_none() {
-                let done = attempt(
-                    &w,
-                    (&full(), &evidence_b),
-                    &arm,
-                    &b.id,
-                    "worker-b",
-                    &Adapted::default(),
-                );
-                assert_eq!(done.outcome, Outcome::Applied);
-                *after_b.borrow_mut() = Some((arm.calls(), w.memory.raw(CONTROL)));
-            }
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter =
+            |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                // A is paused here, after every precheck and before its claim:
+                // B runs to completion and publishes its own reader app.
+                if after_b.borrow().is_none() {
+                    let done = attempt(
+                        &w,
+                        (&full(), &evidence_b),
+                        &arm,
+                        &b.id,
+                        "worker-b",
+                        &Adapted::default(),
+                    );
+                    assert_eq!(done.outcome, Outcome::Applied);
+                    *after_b.borrow_mut() = Some((arm.calls(), w.memory.raw(CONTROL)));
+                }
+                Ok(Box::new(arm.clone()))
+            };
         let done = work_readers(
             &w.objects,
             &w.ops,
@@ -3412,7 +3424,9 @@ mod tests {
                 if ops.journal(&id).unwrap().attempt.is_none() {
                     return true; // the claim itself
                 }
-                let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                let adapter = |_: Option<&str>,
+                               _: &BTreeMap<String, Value>|
+                 -> Result<Box<dyn Arm>, ApiError> {
                     Ok(Box::new(arm2.clone()))
                 };
                 let done = work_readers(

@@ -72,25 +72,37 @@ pub(super) struct Proofs {
     pub(super) budget: Option<aca::BudgetApproval>,
 }
 
-/// Builds the ARM port for one profile's desired resource bodies.
-pub(super) type Adapter<'a> =
-    dyn Fn(&BTreeMap<String, Value>) -> Result<Box<dyn aca::Arm>, ApiError> + 'a;
+/// Builds the ARM port for one profile's desired resource bodies. The
+/// operation ID is given only when every app the profile owns is named for
+/// it ([`aca::Profile::require_bound_creates`]): the precondition for an
+/// adapter that dispatches new creates
+/// ([`arm::ArmClient::with_bound_creates`]).
+pub(super) type Adapter<'a> = dyn Fn(Option<&str>, &BTreeMap<String, Value>) -> Built + 'a;
+
+/// A built ARM port.
+pub(super) type Built = Result<Box<dyn aca::Arm>, ApiError>;
 
 /// The production ARM adapter: ITEM-020's [`arm::ArmClient`] for the
 /// profile's desired bodies, authenticating as the platform managed
 /// identity (`client_id` selects a user-assigned one). Building it sends
-/// nothing; tokens are fetched on the first call. Every gate in [`work`]
+/// nothing; tokens are fetched on the first call. Given the operation ID
+/// (every owned app named for it), it dispatches the operation-bound
+/// creates; otherwise it refuses every new create. Every gate in [`work`]
 /// runs before it is built, and production cannot pass preflight yet
 /// (OD-006), so production never builds it.
 pub(super) fn production_arm(
     client_id: Option<String>,
-) -> impl Fn(&BTreeMap<String, Value>) -> Result<Box<dyn aca::Arm>, ApiError> {
-    move |bodies| {
-        Ok(Box::new(arm::ArmClient::new(
+) -> impl Fn(Option<&str>, &BTreeMap<String, Value>) -> Built {
+    move |operation_id, bodies| {
+        let client = arm::ArmClient::new(
             bodies.clone(),
             crate::server::cloud_backup::azure::IdentitySource::from_env(),
             client_id.clone(),
-        )?))
+        )?;
+        Ok(Box::new(match operation_id {
+            Some(operation_id) => client.with_bound_creates(operation_id)?,
+            None => client,
+        }))
     }
 }
 
@@ -444,6 +456,10 @@ fn run(
     // before any proof, adapter or claim.
     archive_target::writer(ops, loaded, &profile).map_err(blocked)?;
     let bodies = profile.bodies().clone();
+    let bound = profile
+        .require_bound_creates(&intent.operation_id)
+        .is_ok()
+        .then_some(intent.operation_id.as_str());
     let preflighted = aca::preflight(
         profile,
         proofs.qualification.as_ref(),
@@ -451,7 +467,7 @@ fn run(
         proofs.budget.as_ref(),
     )
     .map_err(blocked)?;
-    let arm = adapter(&bodies).map_err(blocked)?;
+    let arm = adapter(bound, &bodies).map_err(blocked)?;
     // A journal with no step has no persisted handle to resume, so the
     // attempt could only dispatch new creates: refuse those the adapter
     // cannot make before the claim and any port call, leaving it retryable.
@@ -568,8 +584,13 @@ mod tests {
 
     /// The EPIC-008 example's owned writer app, alone, for `name`.
     fn profile(name: &str) -> String {
+        profile_for(&writer(name))
+    }
+
+    /// The EPIC-008 example's owned writer app, alone, at `app`.
+    fn profile_for(app: &str) -> String {
         json!({"resources": [{
-            "id": writer(name),
+            "id": app,
             "ownership": "owned",
             "body": {
                 "location": "westus2",
@@ -794,7 +815,21 @@ mod tests {
         }
 
         fn submit_with_resources(&self, key: &str, name: &str, resources: &[String]) -> String {
-            let profile = profile(name);
+            self.submit_profile(key, name, resources, profile(name))
+        }
+
+        /// Accepts and reserves a create whose one owned app is `app`.
+        fn submit_app(&self, key: &str, name: &str, app: &str) -> String {
+            self.submit_profile(key, name, &[app.to_owned()], profile_for(app))
+        }
+
+        fn submit_profile(
+            &self,
+            key: &str,
+            name: &str,
+            resources: &[String],
+            profile: String,
+        ) -> String {
             // Each tenant's create links its own HA deployment.
             let mut target = archive_target::tests::linked(1);
             target.deployment_id = Some(format!("{name}-ha"));
@@ -832,9 +867,10 @@ mod tests {
             operation: Option<&str>,
             attempt: &str,
         ) -> Result<Option<Attempt>, ApiError> {
-            let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-                Ok(Box::new(arm.clone()))
-            };
+            let adapter =
+                |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                    Ok(Box::new(arm.clone()))
+                };
             work(
                 &self.objects,
                 &self.ops,
@@ -1035,10 +1071,11 @@ mod tests {
         let id = w.submit("a", "contoso");
         let built = Cell::new(0);
         let arm = FakeArm::default();
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            built.set(built.get() + 1);
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter =
+            |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                built.set(built.get() + 1);
+                Ok(Box::new(arm.clone()))
+            };
         let full = full();
         let quota = || {
             Some(QuotaProof::for_test(Demand {
@@ -1113,10 +1150,11 @@ mod tests {
         let bound = w.memory.raw(&name).unwrap();
         let arm = FakeArm::default();
         let built = Cell::new(0);
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            built.set(built.get() + 1);
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter =
+            |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                built.set(built.get() + 1);
+                Ok(Box::new(arm.clone()))
+            };
         let mut tampered: Value = serde_json::from_slice(&bound).unwrap();
         tampered["target"]["account"] = json!("otherarchive");
         let mut newer: Value = serde_json::from_slice(&bound).unwrap();
@@ -1165,10 +1203,11 @@ mod tests {
         let linked = w.memory.raw(&name).unwrap();
         let arm = FakeArm::default();
         let built = Cell::new(0);
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            built.set(built.get() + 1);
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter =
+            |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                built.set(built.get() + 1);
+                Ok(Box::new(arm.clone()))
+            };
         let mut rebound: Value = serde_json::from_slice(&linked).unwrap();
         rebound["operation_id"] = json!("0".repeat(32));
         let rebound = serde_json::to_vec(&rebound).unwrap();
@@ -1246,9 +1285,10 @@ mod tests {
         w.memory
             .set_raw(&path, &serde_json::to_vec(&intent).unwrap());
         let before = w.memory.raw(CONTROL).unwrap();
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            panic!("a mismatched profile must be refused before the ARM adapter")
-        };
+        let adapter =
+            |_: Option<&str>, _: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                panic!("a mismatched profile must be refused before the ARM adapter")
+            };
         let result = work(
             &w.objects,
             &w.ops,
@@ -1275,21 +1315,81 @@ mod tests {
         assert_eq!(arm.calls(), 1);
     }
 
+    /// The worker hands the adapter the operation ID, so it may dispatch the
+    /// operation-bound creates, only when every app the profile owns is
+    /// named for that operation ([`aca::bound_app_name`]).
+    #[test]
+    fn only_a_profile_named_for_its_operation_binds_the_adapter() {
+        let probe = world();
+        // The operation ID is derived from (principal, idempotency key), so
+        // a requester can name the apps before submitting.
+        let id = probe.submit("a", "contoso");
+        let bound = writer("contoso").replace(
+            "contoso-writer",
+            &aca::bound_app_name(&id, "writer").unwrap(),
+        );
+        let other = "fedcba9876543210fedcba9876543210";
+        let foreign = writer("contoso").replace(
+            "contoso-writer",
+            &aca::bound_app_name(other, "writer").unwrap(),
+        );
+        let cases = [
+            (probe, None, None),
+            (world(), Some(&foreign), None),
+            (world(), Some(&bound), Some(id.clone())),
+        ];
+        for (w, app, expected) in cases {
+            if let Some(app) = app {
+                assert_eq!(w.submit_app("a", "contoso", app), id);
+            }
+            let given = std::cell::RefCell::new(Vec::new());
+            let arm = FakeArm::default();
+            let adapter = |operation: Option<&str>,
+                           _: &BTreeMap<String, Value>|
+             -> Result<Box<dyn Arm>, ApiError> {
+                given.borrow_mut().push(operation.map(str::to_owned));
+                Ok(Box::new(arm.clone()))
+            };
+            work(&w.objects, &w.ops, &full(), &adapter, None, "worker-1", NOW)
+                .unwrap()
+                .unwrap();
+            assert_eq!(given.into_inner(), vec![expected]);
+        }
+    }
+
     /// The production adapter is ITEM-020's `ArmClient`. Building it sends
     /// nothing, and without production proofs it is never built.
     #[test]
     fn the_production_adapter_is_built_only_behind_every_gate() {
         let bodies = BTreeMap::from([(writer("contoso"), json!({"location": "westus2"}))]);
+        // Only an operation-bound adapter dispatches new creates, and only
+        // for a well-formed operation ID.
+        let production = production_arm(None);
+        assert!(!production(None, &bodies).unwrap().dispatches_new_creates());
+        let op = "0123456789abcdef0123456789abcdef";
         assert!(
-            production_arm(Some("01234567-89ab-cdef-0123-456789abcdef".into()))(&bodies).is_ok()
+            production(Some(op), &bodies)
+                .unwrap()
+                .dispatches_new_creates()
+        );
+        for bad in ["", "0123456789ABCDEF0123456789ABCDEF", &op[1..]] {
+            assert_eq!(
+                production(Some(bad), &bodies).err().unwrap().code,
+                "operation_request_invalid"
+            );
+        }
+        let bodies = BTreeMap::from([(writer("contoso"), json!({"location": "westus2"}))]);
+        assert!(
+            production_arm(Some("01234567-89ab-cdef-0123-456789abcdef".into()))(None, &bodies)
+                .is_ok()
         );
         let w = world();
         let id = w.submit("a", "contoso");
         let built = Cell::new(0);
         let production = production_arm(None);
-        let counted = |bodies: &BTreeMap<String, Value>| {
+        let counted = |_: Option<&str>, bodies: &BTreeMap<String, Value>| {
             built.set(built.get() + 1);
-            production(bodies)
+            production(None, bodies)
         };
         let done = work(
             &w.objects,
@@ -1344,10 +1444,11 @@ mod tests {
         let control = w.memory.raw(CONTROL).unwrap();
         let built = Cell::new(0);
         let production = production_arm(None);
-        let wrapped = |bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            built.set(built.get() + 1);
-            Ok(Box::new(NoPort(production(bodies)?)))
-        };
+        let wrapped =
+            |_: Option<&str>, bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
+                built.set(built.get() + 1);
+                Ok(Box::new(NoPort(production(None, bodies)?)))
+            };
         for _ in 0..2 {
             let done = work(&w.objects, &w.ops, &full(), &wrapped, None, "worker-1", NOW)
                 .unwrap()
@@ -1466,9 +1567,9 @@ mod tests {
         let id = w.submit("a", "contoso");
         let log = audit::Log::open(w.directory.path()).unwrap();
         let arm = FakeArm::default();
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter = |_: Option<&str>,
+                       _: &BTreeMap<String, Value>|
+         -> Result<Box<dyn Arm>, ApiError> { Ok(Box::new(arm.clone())) };
         let result = admin::work(
             &w.deployments(),
             Some(&log),
@@ -1872,9 +1973,9 @@ mod tests {
         let live = w.submit("c", "northwind");
         let live_tenant = w.ops.load(&live).unwrap().intent.tenant_id;
         let arm = FakeArm::default();
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter = |_: Option<&str>,
+                       _: &BTreeMap<String, Value>|
+         -> Result<Box<dyn Arm>, ApiError> { Ok(Box::new(arm.clone())) };
         let result = admin::work(
             &w.deployments(),
             None,
@@ -1911,9 +2012,9 @@ mod tests {
         let tenant = lose_release(&w, &id);
         let other = w.submit("b", "fabrikam");
         let arm = FakeArm::default();
-        let adapter = |_: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
-            Ok(Box::new(arm.clone()))
-        };
+        let adapter = |_: Option<&str>,
+                       _: &BTreeMap<String, Value>|
+         -> Result<Box<dyn Arm>, ApiError> { Ok(Box::new(arm.clone())) };
         let work = || {
             admin::work(
                 &w.deployments(),
