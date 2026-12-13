@@ -3928,6 +3928,8 @@ mod epic_004 {
             ("operation_id", serde_json::json!("a".repeat(31))),
             ("generation", serde_json::json!("2")),
             ("generation", serde_json::json!(-1)),
+            ("minimum_generation", serde_json::json!("2")),
+            ("minimum_generation", serde_json::json!(1.5)),
         ] {
             let mut body = pending.clone();
             body[key] = value;
@@ -4054,6 +4056,187 @@ mod epic_004 {
             )
         );
         assert!(w.objects.read().unwrap().0.record_for(T).is_none());
+    }
+
+    const READY_ENV: &str = "blue-1.westus2.azurecontainerapps.io";
+
+    /// The world, its serving create and the bound writer app's ID and its
+    /// internal-only ARM readback.
+    fn ready_world() -> (World, Intent, AuthorityStore, String, Value) {
+        let w = world();
+        let (intent, store) = serving(&w);
+        let name = aca::bound_app_name(&intent.operation_id, "writer").unwrap();
+        let id = format!(
+            "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.App/containerApps/{name}"
+        );
+        let readback = serde_json::json!({
+            "id": id,
+            "properties": {"configuration": {"ingress": {
+                "external": false, "fqdn": format!("{name}.internal.{READY_ENV}"),
+                "allowInsecure": false
+            }}}
+        });
+        (w, intent, store, id, readback)
+    }
+
+    fn ready_publisher(w: &World) -> projection::Publisher {
+        projection::Publisher::new(
+            Objects::new(w.memory.clone(), CONTROL),
+            w.memory.clone(),
+            "control/projection-t.json",
+            10_000,
+        )
+        .unwrap()
+    }
+
+    /// `ready_create` against a writer answering `answer(op, published)`
+    /// at its `/ready`, where `published` is the projection generation the
+    /// composition published before the fetch.
+    fn ready_with(
+        w: &World,
+        intent: &Intent,
+        store: &AuthorityStore,
+        id: &str,
+        readback: &Value,
+        answer: impl FnOnce(&str, u64) -> Value,
+    ) -> Result<(Proof, Route), ApiError> {
+        let publisher = ready_publisher(w);
+        let projection = std::cell::Cell::new(0);
+        ready_create(
+            &w.ops,
+            store,
+            intent,
+            &publisher,
+            &format!("backend-{T}"),
+            "vvvvvvvvvvvv",
+            || NOW,
+            id,
+            |asked| {
+                assert_eq!(asked, id);
+                // Published before the writer is observed.
+                assert!(w.memory.get("control/projection-t.json", 1 << 20).is_ok());
+                projection.set(w.objects.read().unwrap().0.generation());
+                Ok(Some(readback.clone()))
+            },
+            |url| {
+                assert_eq!(
+                    url.host_str(),
+                    readback
+                        .pointer("/properties/configuration/ingress/fqdn")
+                        .and_then(Value::as_str)
+                );
+                Ok(answer(&intent.operation_id, projection.get()))
+            },
+            |_| Ok(Some(app(&ours(T), &sha(APP1.as_bytes()), &[false, true]))),
+            |head| {
+                assert_eq!(head.manifest_sha256, MANIFEST);
+                Ok(MANIFEST.into())
+            },
+            None,
+        )
+    }
+
+    fn echo(op: &str, generation: u64, minimum: u64) -> Value {
+        serde_json::json!({"status":"ready","mode":"writer","epoch":1,
+            "generation":generation,"minimum_generation":minimum,
+            "admission":"pending","operation_id":op})
+    }
+
+    /// The production composition publishes this create's pending
+    /// admission, then proves the writer's echo of it at the served FQDN
+    /// for exactly the writer-only route; the proof is causal, so
+    /// activation still refuses it and no route is written.
+    #[test]
+    fn ready_create_proves_the_echoed_pending_admission_and_never_activates() {
+        let (w, intent, store, id, readback) = ready_world();
+        let (proof, route) = ready_with(&w, &intent, &store, &id, &readback, |op, g| {
+            assert!(g > 0);
+            echo(op, g, g)
+        })
+        .unwrap();
+        let name = id.rsplit('/').next().unwrap();
+        assert_eq!(route.writer, format!("https://{name}.internal.{READY_ENV}"));
+        assert_eq!(
+            (route.reader.as_ref(), route.lineage, route.epoch),
+            (None, LINEAGE, Some(1))
+        );
+        assert_eq!(route.read_routing, control_state::ReadRouting::WriterOnly);
+        assert_eq!(proof.route_digest, control_state::route_digest(&route));
+        let op = intent.operation_id.clone();
+        w.ops.issue_candidate(&op, "aaaaaaaaaaaa").unwrap();
+        w.ops.acknowledge_delivery(&op, 1, "aaaaaaaaaaaa").unwrap();
+        let delivered = w.ops.delivered(&op).unwrap();
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        let error = activate_create(
+            &w.ops,
+            &w.objects,
+            &guards,
+            &intent,
+            &route,
+            &proof,
+            &delivered,
+            NOW,
+            || Ok(NOW),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "serving_freshness_unproven");
+        assert!(w.objects.read().unwrap().0.record_for(T).is_none());
+    }
+
+    /// No echo, another operation's echo, an older generation or a verifier
+    /// floor below the published generation proves nothing.
+    #[test]
+    fn ready_create_refuses_without_this_operations_fresh_echo_and_floor() {
+        let other = "f".repeat(32);
+        type Answer = fn(&str, u64, &str) -> Value;
+        let cases: [(Answer, &str); 4] = [
+            (
+                |_, g, _| serde_json::json!({"status":"ready","mode":"writer","epoch":1,"generation":g,"minimum_generation":g}),
+                "projection_freshness_unproven",
+            ),
+            (
+                |_, g, other| echo(other, g, g),
+                "projection_freshness_unproven",
+            ),
+            (
+                |op, g, _| echo(op, g - 1, g),
+                "projection_freshness_unproven",
+            ),
+            (|op, g, _| echo(op, g, g - 1), "readiness_unproven"),
+        ];
+        for (answer, code) in cases {
+            let (w, intent, store, id, readback) = ready_world();
+            let error = ready_with(&w, &intent, &store, &id, &readback, |op, g| {
+                answer(op, g, &other)
+            })
+            .unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(w.objects.read().unwrap().0.record_for(T).is_none());
+        }
+    }
+
+    /// Only this operation's bound writer app is observed, and a routed
+    /// tenant gets no pending admission at all.
+    #[test]
+    fn ready_create_refuses_an_unbound_writer_or_a_routed_tenant() {
+        let (w, intent, store, id, readback) = ready_world();
+        let foreign = id.replace(id.rsplit('/').next().unwrap(), "writer-0123456789abcdef");
+        let error = ready_with(&w, &intent, &store, &foreign, &readback, |op, g| {
+            echo(op, g, g)
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "writer_unbound");
+
+        w.objects
+            .update(NOW, |current| {
+                Ok(current.clone().with_directory(vec![route()]))
+            })
+            .unwrap();
+        let error = ready_with(&w, &intent, &store, &id, &readback, |_, _| {
+            panic!("a routed tenant's writer is never asked")
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "projection_pending_unbound");
     }
 
     #[test]

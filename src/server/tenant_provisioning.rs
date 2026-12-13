@@ -2249,6 +2249,10 @@ pub(super) struct Served {
     /// The control generation the writer reports deciding from (0 when it
     /// reports none).
     generation: u64,
+    /// The lowest control generation `A` its verifier still accepts an
+    /// envelope at (`minimum_generation`, 0 when it reports none): every
+    /// envelope minted before it is refused.
+    minimum: u64,
     /// The operation of the pending validation admission it reports
     /// deciding from (`"admission":"pending"`), if any.
     pending_operation: Option<String>,
@@ -2259,16 +2263,18 @@ impl Served {
     /// internal-only ingress that refuses plain HTTP and whose FQDN is
     /// `<app name>.internal.<environment domain>`; `ready` is that app's
     /// `/ready` body reporting `status: ready`, `mode: writer` and a
-    /// positive epoch, and, if present, a numeric `generation` and a pending
-    /// admission naming a 32-hex `operation_id`. Anything else is no
-    /// observation.
+    /// positive epoch, and, if present, a numeric `generation` and
+    /// `minimum_generation` and a pending admission naming a 32-hex
+    /// `operation_id`. Anything else is no observation.
     pub(super) fn observe(app_id: &str, app: &Value, ready: &Value) -> Option<Self> {
         let fqdn = Self::fqdn_of(app_id, app)?;
         let epoch = ready.get("epoch")?.as_u64().filter(|e| *e > 0)?;
-        let generation = match ready.get("generation") {
-            None => 0,
-            Some(generation) => generation.as_u64()?,
+        let number = |key: &str| match ready.get(key) {
+            None => Some(0),
+            Some(value) => value.as_u64(),
         };
+        let generation = number("generation")?;
+        let minimum = number("minimum_generation")?;
         let pending_operation = match (ready.get("admission"), ready.get("operation_id")) {
             (None, None) => None,
             (Some(admission), Some(operation)) => {
@@ -2285,6 +2291,7 @@ impl Served {
                 fqdn,
                 epoch,
                 generation,
+                minimum,
                 pending_operation,
             })
     }
@@ -2405,6 +2412,7 @@ impl Served {
             fqdn: fqdn.to_owned(),
             epoch,
             generation: 0,
+            minimum: 0,
             pending_operation: None,
         }
     }
@@ -2543,6 +2551,90 @@ fn writer_only(route: &Route, intent: &Intent, lineage: u64, epoch: u64) -> bool
         && route.lineage == lineage
         && epoch > 0
         && route.epoch == Some(epoch)
+}
+
+/// The production readiness composition of a create: publishes this
+/// operation's pending validation admission for its unrouted tenant
+/// (`publisher`, read-only for `validator` at `audience`), then observes the
+/// writer anew (`read_app`/`get_ready` through [`Served::fetch`], then
+/// `read_writer`), resolves the verified archive manifest of the authority
+/// head (`archive_manifest`) and proves readiness for the exact writer-only
+/// route at the served FQDN. The writer must be this operation's own
+/// [`aca::bound_app_name`] app. Its policy generation is the projection
+/// generation published here, observed as the writer verifier's
+/// `minimum_generation`. Without `clock` the proof is causal: it validates
+/// the bootstrap, and [`activate_create`] still refuses it. Nothing here
+/// writes the route, the guard or the authority.
+#[allow(clippy::too_many_arguments)]
+fn ready_create(
+    ops: &Operations,
+    authority: &AuthorityStore,
+    intent: &Intent,
+    publisher: &projection::Publisher,
+    audience: &str,
+    validator: &str,
+    wall: impl Fn() -> u64,
+    writer_app_id: &str,
+    read_app: impl FnOnce(&str) -> Result<Option<Value>, String>,
+    get_ready: impl FnOnce(&reqwest::Url) -> Result<Value, String>,
+    read_writer: impl FnOnce(&str) -> Result<Option<aca::Observed>, ApiError>,
+    archive_manifest: impl FnOnce(&authority::HeadRef) -> Result<String, ApiError>,
+    clock: Option<&projection::ClockProof>,
+) -> Result<(Proof, Route), ApiError> {
+    if intent.kind() != Kind::Create {
+        return Err(invalid("only a create operation proves readiness"));
+    }
+    let bound = match resource_id::parse(writer_app_id) {
+        Some((resource_id::Type::ContainerApp, name)) => {
+            aca::is_bound_app_name(&intent.operation_id, name)
+        }
+        _ => false,
+    };
+    if !bound {
+        return Err(conflict(
+            "writer_unbound",
+            "the writer app is not this operation's own bound app",
+        ));
+    }
+    let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
+    let pending = projection::Pending {
+        operation_id: intent.operation_id.clone(),
+        audience: audience.to_owned(),
+        lineage: seed.lineage,
+        validator: validator.to_owned(),
+    };
+    let projection_generation = publisher
+        .publish(&intent.tenant_id, Some(&pending), wall)?
+        .source_generation();
+    let served = Served::fetch(writer_app_id, read_app, get_ready)?;
+    let writer = read_writer(writer_app_id)?
+        .ok_or_else(|| conflict("writer_absent", "the writer app does not exist"))?;
+    let record = authority.read()?.record;
+    let head = record.head.as_ref().ok_or_else(proof_refused)?;
+    let archive_manifest_sha256 = archive_manifest(head)?;
+    let route = Route {
+        tenant: intent.tenant_id.clone(),
+        kind: control_state::Kind::Dedicated,
+        writer: format!("https://{}", served.fqdn),
+        reader: None,
+        audience: audience.to_owned(),
+        lineage: seed.lineage,
+        epoch: Some(record.epoch),
+        authority_mode: None,
+        binding_generation: 0,
+        read_routing: control_state::ReadRouting::WriterOnly,
+    };
+    let readiness = Readiness {
+        archive_manifest_sha256,
+        writer,
+        policy_generation_required: projection_generation,
+        policy_generation_observed: served.minimum,
+        route,
+        served,
+        projection_generation,
+    };
+    let proof = prove(ops, authority, intent, &readiness, clock)?;
+    Ok((proof, readiness.route))
 }
 
 /// ITEM-010 credential delivery: one candidate at a time, replaced only
