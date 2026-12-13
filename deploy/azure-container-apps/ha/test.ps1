@@ -911,6 +911,7 @@ foreach ($phase in $phaseCases.Keys) {
 $sched = $windowed.Clone(); $sched.MaintenanceSchedule = '*/15 * * * *'
 $sjob = New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-MaintSecrets) -Phase scheduled
 $sconf = $sjob.properties.configuration; $sc = $sjob.properties.template.containers[0]
+Assert ($sjob.name -ceq 'test-maintain-sched' -and $sjob.name -cne $mjob.name) 'The scheduled maintenance Job must have its own deterministic name.'
 Assert-Keys $sconf @('triggerType', 'replicaTimeout', 'replicaRetryLimit', 'scheduleTriggerConfig', 'secrets') 'Scheduled maintenance configuration'
 Assert-Keys $sconf.scheduleTriggerConfig @('cronExpression', 'parallelism', 'replicaCompletionCount') 'Scheduled maintenance trigger'
 Assert ($sconf.triggerType -ceq 'Schedule' -and $sconf.scheduleTriggerConfig.cronExpression -ceq '*/15 * * * *' -and
@@ -945,6 +946,7 @@ foreach ($case in @(
     @('MaintenanceWindow', '1:00-02:00', 'HH:MM-HH:MM'), @('MaintenanceWindow', "01:00-02:00`n", 'HH:MM-HH:MM'),
     @('MaintenanceReplicaTimeoutSeconds', 299, 'integer'), @('MaintenanceReplicaTimeoutSeconds', 86401, 'integer'),
     @('MaintenanceJobName', 'test-writer', 'must differ'), @('MaintenanceJobName', 'vlite-app', 'lowercase ACA name'),
+    @('MaintenanceJobName', ('m' * 27), 'lowercase ACA name'), @('ReaderName', 'test-maintain-sched', 'must differ'),
     @('MaintenanceCpu', 3, 'MaintenanceCpu'), @('MaintenanceMemory', '1Gi', 'MaintenanceMemory'),
     @('WriterStorageType', 'AzureFile', 'must be NfsAzureFile')
 )) {

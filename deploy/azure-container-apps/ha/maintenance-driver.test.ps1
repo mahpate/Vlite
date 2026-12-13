@@ -180,19 +180,49 @@ $plan = Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule
 Assert ($script:calls.Count -eq 0 -and $plan[0] -ceq 'vlite-server maintenance scheduled --target-file /run/vlite/archive-target.json --database /data/vectors.vlite --window 01:00-03:00') "schedule dry run differs: $($plan -join ' | ')"
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -OperationId $op } 'takes no OperationId'
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step schedule } 'MaintenanceSchedule'
+$schedTrigger = @{ configuration = @{ triggerType = 'Schedule' } }
+$manualTrigger = @{ configuration = @{ triggerType = 'Manual' } }
 New-World
+$plan = Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule
+Assert ($plan[1] -cmatch '^az containerapp job create\|update --name test-maintain-sched ') "schedule must target the -sched Job: $($plan[1])"
+$plan = Invoke-VLiteHaMaintenanceStep -Config $sc -Step status -OperationId $op
+Assert ($plan[-1] -cmatch '^az containerapp job create\|update --name test-maintain --yaml ') "manual steps must target MaintenanceJobName: $($plan[-1])"
 Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute | Out-Null
-Assert ($script:manifests.Count -eq 1 -and $script:manifests[0].properties.configuration.triggerType -ceq 'Schedule' -and
+Assert ($script:manifests.Count -eq 1 -and $script:manifests[0].name -ceq 'test-maintain-sched' -and
+    $script:manifests[0].properties.configuration.triggerType -ceq 'Schedule' -and
     $script:manifests[0].properties.configuration.scheduleTriggerConfig.cronExpression -ceq '*/15 * * * *') 'schedule manifest differs.'
+Assert ($script:calls -match '^containerapp job create --name test-maintain-sched ') 'schedule must create the -sched Job.'
 Assert (-not ($script:calls -match '^containerapp job start') -and -not ($script:calls -match 'revision (de)?activate')) 'schedule must not start the Job or touch the writer.'
-New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags; properties = @{ configuration = @{ triggerType = 'Schedule' } } })
+# The manual Job's existence never makes schedule replace it, and vice versa.
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags; properties = $manualTrigger })
+Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute | Out-Null
+Assert (@($script:calls | Where-Object { $_ -cmatch '^containerapp job (create|update) ' }).Count -eq 1 -and
+    ($script:calls -match '^containerapp job create --name test-maintain-sched ')) 'schedule touched the manual Job instead of creating the -sched Job.'
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = $tags; properties = $schedTrigger })
+Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute | Out-Null
+Assert ($script:calls -match '^containerapp job update --name test-maintain-sched ') 'An owned scheduled Job must be updated.'
+# Manual steps refuse while the scheduled Job exists, without touching either Job.
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = $tags; properties = $schedTrigger })
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step status -OperationId $op -Execute } 'run unschedule'
-Assert ($script:manifests.Count -eq 0) 'A manual step replaced the scheduled Job.'
+Assert ($script:manifests.Count -eq 0 -and -not ($script:calls -match 'job (start|delete)')) 'A manual step ran beside the scheduled Job.'
 Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute | Out-Null
-Assert ($script:calls[-1] -cmatch '^containerapp job delete --name test-maintain --yes ') 'unschedule must delete the owned scheduled Job.'
-New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags; properties = @{ configuration = @{ triggerType = 'Manual' } } })
+Assert (@($script:calls -match '^containerapp job delete ').Count -eq 1 -and ($script:calls -match '^containerapp job delete --name test-maintain-sched --yes ')) 'unschedule must delete only the owned -sched Job.'
+# unschedule leaves the manual Job alone but removes a legacy Job scheduled under MaintenanceJobName.
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags; properties = $manualTrigger })
+$out = Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute
+Assert (-not ($script:calls -match 'job delete') -and $out -cmatch 'nothing to unschedule') 'unschedule deleted the manual Job.'
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags; properties = $schedTrigger })
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step status -OperationId $op -Execute } 'older driver'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute } 'older driver'
+Assert ($script:manifests.Count -eq 0) 'A legacy scheduled Job was replaced.'
+Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute | Out-Null
+Assert ($script:calls[-1] -cmatch '^containerapp job delete --name test-maintain --yes ') 'unschedule must remove a legacy scheduled Job.'
+# A non-scheduled Job at the -sched name is never deleted or replaced.
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = $tags; properties = $manualTrigger })
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } 'not scheduled'
-New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'maintenance' }; properties = @{ configuration = @{ triggerType = 'Schedule' } } })
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute } 'not scheduled'
+Assert ($script:manifests.Count -eq 0 -and -not ($script:calls -match 'job delete')) 'A manual -sched Job was replaced or deleted.'
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'maintenance' }; properties = $schedTrigger })
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } 'unowned'
 Assert (-not ($script:calls -match 'job delete')) 'An unowned Job was deleted.'
 # An unowned writer is never activated.

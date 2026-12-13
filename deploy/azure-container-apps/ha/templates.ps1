@@ -1052,7 +1052,11 @@ function New-VLiteHaWorkerJobTemplate {
 # OperationId): each execution runs `maintenance scheduled`, which starts at
 # most one operation per window, waits for the fenced writer to stop,
 # compacts, waits for the restarted writer to claim and finalizes, and
-# resumes any unfinished operation on its next execution.
+# resumes any unfinished operation on its next execution. The scheduled Job is
+# named Get-VLiteHaScheduledMaintenanceJobName (MaintenanceJobName + '-sched'),
+# so it never collides with the manual Job.
+function Get-VLiteHaScheduledMaintenanceJobName([string]$Name) { "$Name-sched" }
+
 function New-VLiteHaMaintenanceJobTemplate {
     [CmdletBinding()]
     param(
@@ -1102,12 +1106,15 @@ function New-VLiteHaMaintenanceJobTemplate {
     Assert-VLiteHaKeys $Config @('MaintenanceJobName')
     if ($Config.ArchiveTarget -isnot [hashtable]) { throw 'Config.ArchiveTarget must be an object.' }
     $name = $Config.MaintenanceJobName
-    if ($name -isnot [string] -or $name.Length -lt 3 -or $name.Length -gt 32 -or
+    if ($name -isnot [string] -or $name.Length -lt 3 -or $name.Length -gt 26 -or
         $name -cnotmatch '^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\z' -or $name -cin $script:VLiteHaSingletonNames) {
-        throw 'Config.MaintenanceJobName must be a new lowercase ACA name of 3..32 characters, without consecutive or trailing hyphens.'
+        throw 'Config.MaintenanceJobName must be a new lowercase ACA name of 3..26 characters (its scheduled Job appends -sched), without consecutive or trailing hyphens.'
     }
+    $scheduledName = Get-VLiteHaScheduledMaintenanceJobName $name
     foreach ($key in @('Environment', 'GatewayName', 'WriterName', 'ReaderName', 'WorkerJobName')) {
-        if ($name -ceq $Config[$key]) { throw 'Config.MaintenanceJobName must differ from the environment, every serving app and the worker Job.' }
+        if ($name -ceq $Config[$key] -or $scheduledName -ceq $Config[$key]) {
+            throw 'Config.MaintenanceJobName (and its -sched scheduled Job) must differ from the environment, every serving app and the worker Job.'
+        }
     }
     Assert-VLiteHaResources $Config 'Maintenance'
     $values = $Config.Clone()
@@ -1176,7 +1183,7 @@ function New-VLiteHaMaintenanceJobTemplate {
         $invocation += @('--operation-id', $OperationId)
     }
     @{
-        name = $name
+        name = if ($scheduled) { $scheduledName } else { $name }
         location = $Config.Location
         tags = @{
             vliteHaDeployment = $Config.DeploymentId

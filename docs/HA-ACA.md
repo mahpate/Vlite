@@ -1807,9 +1807,13 @@ from a fresh read.
 With `MaintenanceWindow` and `MaintenanceSchedule` (five-field cron, UTC) in
 the HA config, `-Step schedule` applies the Job with a `Schedule` trigger
 (parallelism 1, no retries) running `vlite-server maintenance scheduled`;
-it does not start an execution. `-Step unschedule` deletes the owned
-scheduled Job. The scheduled and manual Jobs share `MaintenanceJobName`, so
-the manual steps refuse while the scheduled Job exists: run `unschedule`
+it does not start an execution. The scheduled Job is named
+`<MaintenanceJobName>-sched` (so `MaintenanceJobName` is at most 26
+characters), distinct from the manual Job `MaintenanceJobName`; neither step
+creates, replaces or deletes the other's Job. `-Step unschedule` deletes only
+the owned `-sched` Job with a `Schedule` trigger (and a Job an older driver
+scheduled under `MaintenanceJobName` itself). Manual steps still refuse while
+the scheduled Job exists, so no cron execution races them: run `unschedule`
 first. Each execution:
 
 - skips when another execution holds `<db>.maintenance.lock`, outside the

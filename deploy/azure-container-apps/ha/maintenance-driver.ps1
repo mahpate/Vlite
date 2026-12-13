@@ -90,13 +90,17 @@ function Wait-VLiteHaJobExecution([hashtable]$Config, [string]$Execution) {
     } while ($true)
 }
 
-function Get-VLiteHaMaintenanceJob([hashtable]$Config, [string[]]$Scope) {
+function Get-VLiteHaMaintenanceJob([hashtable]$Config, [string[]]$Scope, [string]$Name) {
     $existing = Get-VLiteHaArray (@('containerapp', 'job', 'list') + $Scope)
-    $matches = @($existing | Where-Object { $_.name -ceq $Config.MaintenanceJobName })
-    if ($matches.Count -gt 1) { throw 'The maintenance Job is duplicated in inventory.' }
+    $matches = @($existing | Where-Object { $_.name -ceq $Name })
+    if ($matches.Count -gt 1) { throw "The maintenance Job $Name is duplicated in inventory." }
     if ($matches.Count -eq 0) { return $null }
     Assert-VLiteHaOwned $matches[0] $Config 'maintenance'
     $matches[0]
+}
+
+function Test-VLiteHaScheduledJob($Job) {
+    $null -ne $Job -and [string]$Job.properties.configuration.triggerType -ceq 'Schedule'
 }
 
 function Invoke-VLiteHaMaintenanceStep {
@@ -115,6 +119,8 @@ function Invoke-VLiteHaMaintenanceStep {
     Assert-VLiteHaMaintenanceTarget $Config
     $scope = @('--subscription', $Config.SubscriptionId, '--resource-group', $Config.ResourceGroup)
     $plan = [Collections.Generic.List[string]]::new()
+    $manualName = $Config.MaintenanceJobName
+    $scheduledName = Get-VLiteHaScheduledMaintenanceJobName $manualName
 
     if ($Step -ceq 'stop-writer') {
         if (-not $Execute) { return @("deactivate every revision of $($Config.WriterName) and confirm zero replicas") }
@@ -139,12 +145,21 @@ function Invoke-VLiteHaMaintenanceStep {
         }
     }
     if ($Step -ceq 'unschedule') {
-        if (-not $Execute) { return @("az containerapp job delete --name $($Config.MaintenanceJobName) (only if it is the owned scheduled Job)") }
-        $job = Get-VLiteHaMaintenanceJob $Config $scope
-        if ($null -eq $job) { return @("no maintenance Job $($Config.MaintenanceJobName); nothing to unschedule") }
-        if ([string]$job.properties.configuration.triggerType -cne 'Schedule') { throw 'The maintenance Job is not scheduled; refusing to delete it.' }
-        Invoke-VLiteAz (@('containerapp', 'job', 'delete', '--name', $Config.MaintenanceJobName, '--yes') + $scope) | Out-Null
-        return @("scheduled maintenance Job $($Config.MaintenanceJobName) deleted")
+        if (-not $Execute) { return @("az containerapp job delete --name $scheduledName (only if it is the owned scheduled Job)") }
+        $deleted = [Collections.Generic.List[string]]::new()
+        # The manual name is checked too: older drivers scheduled under MaintenanceJobName itself.
+        foreach ($name in @($scheduledName, $manualName)) {
+            $job = Get-VLiteHaMaintenanceJob $Config $scope $name
+            if ($null -eq $job) { continue }
+            if (-not (Test-VLiteHaScheduledJob $job)) {
+                if ($name -ceq $scheduledName) { throw "The maintenance Job $name is not scheduled; refusing to delete it." }
+                continue
+            }
+            Invoke-VLiteAz (@('containerapp', 'job', 'delete', '--name', $name, '--yes') + $scope) | Out-Null
+            $deleted.Add("scheduled maintenance Job $name deleted")
+        }
+        if ($deleted.Count -eq 0) { return @("no scheduled maintenance Job $scheduledName; nothing to unschedule") }
+        return $deleted.ToArray()
     }
 
     $phaseArgs = @{}
@@ -160,34 +175,44 @@ function Invoke-VLiteHaMaintenanceStep {
         $template = New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $secrets `
             -OperationId $OperationId -Phase $Step @phaseArgs
     }
+    $jobName = $template.name
+    if ($jobName -cne $(if ($scheduled) { $scheduledName } else { $manualName })) { throw 'The maintenance template named an unexpected Job.' }
     $argv = $template.properties.template.containers[0].args -join ' '
     if (-not $Execute) {
         $plan.Add("vlite-server $argv")
         if ($scheduled) {
-            $plan.Add("az containerapp job create|update --name $($Config.MaintenanceJobName) --yaml <manifest> (cron $($Config.MaintenanceSchedule) UTC); no manual start")
+            $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest> (cron $($Config.MaintenanceSchedule) UTC); no manual start")
             return $plan.ToArray()
         }
         if ($Step -cin @('run', 'abort')) { $plan.Insert(0, "confirm $($Config.WriterName) has zero active revisions and replicas") }
-        $plan.Add("az containerapp job create|update --name $($Config.MaintenanceJobName) --yaml <manifest>; job start; wait for the execution")
+        $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest>; job start; wait for the execution")
         return $plan.ToArray()
     }
     if ($Step -cin @('run', 'abort')) { Assert-VLiteHaWriterStopped $Config }
-    $job = Get-VLiteHaMaintenanceJob $Config $scope
-    if (-not $scheduled -and $null -ne $job -and [string]$job.properties.configuration.triggerType -ceq 'Schedule') {
-        throw 'The maintenance Job is scheduled; run unschedule before a manual step so no cron execution races it.'
+    $manualJob = Get-VLiteHaMaintenanceJob $Config $scope $manualName
+    if (Test-VLiteHaScheduledJob $manualJob) {
+        throw "Maintenance Job $manualName was scheduled by an older driver; run unschedule first."
     }
+    $scheduledJob = Get-VLiteHaMaintenanceJob $Config $scope $scheduledName
+    if ($null -ne $scheduledJob -and -not (Test-VLiteHaScheduledJob $scheduledJob)) {
+        throw "Maintenance Job $scheduledName exists but is not scheduled; refusing to replace it."
+    }
+    if (-not $scheduled -and $null -ne $scheduledJob) {
+        throw "Scheduled maintenance Job $scheduledName exists; run unschedule before a manual step so no cron execution races it."
+    }
+    $job = if ($scheduled) { $scheduledJob } else { $manualJob }
     $verb = if ($null -ne $job) { 'update' } else { 'create' }
     $root = Join-Path ([IO.Path]::GetTempPath()) "vlite-maint-$([Guid]::NewGuid().ToString('N'))"
     Set-VLitePrivateDirectory $root
     try {
         $manifest = Join-Path $root 'job.json'
         [IO.File]::WriteAllText($manifest, ($template | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
-        Invoke-VLiteAz (@('containerapp', 'job', $verb, '--name', $Config.MaintenanceJobName) + $scope + @('--yaml', $manifest)) | Out-Null
+        Invoke-VLiteAz (@('containerapp', 'job', $verb, '--name', $jobName) + $scope + @('--yaml', $manifest)) | Out-Null
     } finally {
         Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if ($scheduled) { return @("maintenance Job $($Config.MaintenanceJobName) scheduled at cron $($Config.MaintenanceSchedule) UTC ($argv)") }
-    $started = Invoke-VLiteAz (@('containerapp', 'job', 'start', '--name', $Config.MaintenanceJobName) + $scope)
+    if ($scheduled) { return @("maintenance Job $jobName scheduled at cron $($Config.MaintenanceSchedule) UTC ($argv)") }
+    $started = Invoke-VLiteAz (@('containerapp', 'job', 'start', '--name', $jobName) + $scope)
     $execution = [string]$started.name
     if ($execution -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') { throw 'The job start returned no execution name; its outcome is unknown.' }
     $status = Wait-VLiteHaJobExecution $Config $execution
