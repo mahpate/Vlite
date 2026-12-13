@@ -1354,6 +1354,19 @@ impl Operations {
             if let Some(step) = journal.steps.iter().rev().find(|s| s.action == *action) {
                 return Ok((None, Decision::Settled(step.sequence)));
             }
+            // A bound name is created at most once per operation: a stale or
+            // changed profile (or a create after a delete) must never PUT a
+            // name that a different request already addressed.
+            if aca::is_create(&action.operation)
+                && journal.steps.iter().any(|s| {
+                    s.action.resource == action.resource && aca::is_create(&s.action.operation)
+                })
+            {
+                return Err(conflict(
+                    "create_name_spent",
+                    "this resource name was already created by this operation",
+                ));
+            }
             let sequence = journal.steps.len() as u64 + 1;
             let mut next = journal.clone();
             next.steps.push(Step {

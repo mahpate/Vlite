@@ -1,9 +1,11 @@
 //! design-tenant-provisioning EPIC-008: the Azure Resource Manager adapter
 //! behind the [`Arm`] port, for `Microsoft.App` at api-version
 //! [`API_VERSION`]. The control worker builds it only after every gate
-//! passes ([`super::worker::production_arm`]); production never binds
-//! creates (see [`ArmClient::with_bound_creates`] for why the bound create
-//! is not a create-only or ownership fence), so production sends only GETs.
+//! passes ([`super::worker::production_arm`]); production binds creates
+//! only behind a live RBAC isolation proof of the provisioning resource
+//! group ([`super::aca::isolation`]) and pins the token's object ID to the
+//! proven actuator, so a bound create's `createdBy` check identifies this
+//! dispatch except against the declared trusted administrators.
 //!
 //! Safety, in the order the checks run:
 //! - every new call is refused before any token or request, except a
@@ -118,6 +120,8 @@ pub(super) struct ArmClient {
     /// The operation whose bound app names this adapter may create
     /// ([`Self::with_bound_creates`]); `None` refuses every new create.
     bound: Option<String>,
+    /// The object ID a create's token must carry ([`Self::with_actuator`]).
+    actuator: Option<String>,
 }
 
 impl ArmClient {
@@ -186,6 +190,7 @@ impl ArmClient {
             http: azure::client(no_proxy)?,
             clock: Clock::default(),
             bound: None,
+            actuator: None,
         })
     }
 
@@ -210,16 +215,55 @@ impl ArmClient {
     /// foreign app created at this name between the pre-read and the PUT) is
     /// detected, not prevented: the PUT overwrites it. Provenance names only
     /// the identity, so an app our identity created in another dispatch
-    /// (a late PUT of an earlier attempt) also reads as ours. Neither is a
-    /// create-only or ownership fence, so production never binds an adapter
-    /// ([`super::worker::production_arm`]); only tests do.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// (a late PUT of an earlier attempt) also reads as ours. Neither alone
+    /// is a create-only or ownership fence. Production binds an adapter only
+    /// with a live RBAC isolation proof ([`super::aca::isolation`]) and its
+    /// actuator ([`Self::with_actuator`]): then no other supported principal
+    /// can write in the group or act as the identity, the journal admits
+    /// one create request per name per never-reused operation, and so the
+    /// residual writers are the declared trusted administrators only
+    /// ([`super::worker::production_arm`]).
     pub(super) fn with_bound_creates(mut self, operation_id: &str) -> Result<Self, ApiError> {
         if !is_hex(operation_id, 32) {
             return Err(invalid("a bound create needs a 32-hex operation ID"));
         }
         self.bound = Some(operation_id.into());
         Ok(self)
+    }
+
+    /// Requires every create's token to carry the object ID (`oid` claim)
+    /// `object_id`, the isolation proof's actuator; any other token is
+    /// refused before the PUT, so a misconfigured client ID can never create
+    /// outside the proven boundary.
+    pub(super) fn with_actuator(mut self, object_id: &str) -> Self {
+        self.actuator = Some(object_id.into());
+        self
+    }
+
+    /// Read-only: one GET of an Azure RBAC path
+    /// (`…/providers/Microsoft.Authorization/…`) at `api`, its body bytes on
+    /// 200, else why it is unknown. Sends nothing but that GET (and the token
+    /// request); refuses any path that is not a plain absolute path.
+    pub(super) fn authorization_read(&self, path: &str, api: &str) -> Result<Vec<u8>, String> {
+        let plain = path.starts_with('/')
+            && path.contains("/providers/Microsoft.Authorization/")
+            && !path.contains(['?', '#', '%', '\\'])
+            && !path
+                .split('/')
+                .any(|segment| segment == "." || segment == "..")
+            && api.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !plain {
+            return Err("path_invalid".into());
+        }
+        let token = self.token().ok_or("token_unavailable")?;
+        let reply = self
+            .fetch(&self.url_version(path, "", api), &token, None)
+            .ok_or("unavailable")?;
+        match (reply.status, reply.body) {
+            (200, Some(body)) => Ok(body),
+            (200, None) => Err("unreadable".into()),
+            (status, _) => Err(format!("http_{status}")),
+        }
     }
 
     /// Whether `id` is a container app at a name bound to this adapter's
@@ -463,6 +507,13 @@ impl ArmClient {
         let readback = Handle::Resource(&call.resource, Type::ContainerApp);
         let base = seal(&readback).ok_or_else(|| refused("handle_invalid"))?;
         let token = self.token().ok_or_else(|| refused("token_unavailable"))?;
+        if let Some(actuator) = &self.actuator {
+            let oid = claims(&token)
+                .and_then(|c| c.get("oid").and_then(Value::as_str).map(str::to_owned));
+            if !oid.is_some_and(|oid| oid.eq_ignore_ascii_case(actuator)) {
+                return Err(refused("actuator_identity_mismatch"));
+            }
+        }
         let sent = self
             .http
             .put(self.url(&call.resource, ""))
@@ -1171,18 +1222,7 @@ fn sanitize(code: &str) -> Option<String> {
 /// malformed is no match. This names the identity only, never one
 /// dispatch: see [`ArmClient::with_bound_creates`].
 fn creator_matches(found: &Value, token: &str) -> bool {
-    use base64::Engine;
-    let claims = token
-        .strip_prefix("Bearer ")
-        .and_then(|jwt| jwt.split('.').nth(1))
-        .and_then(|payload| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(payload.trim_end_matches('='))
-                .ok()
-        })
-        .and_then(|bytes| serde_json::from_slice::<UniqueJson>(&bytes).ok())
-        .map(|UniqueJson(claims)| claims);
-    let Some(claims) = claims else {
+    let Some(claims) = claims(token) else {
         return false;
     };
     let system = found.get("systemData");
@@ -1203,6 +1243,22 @@ fn creator_matches(found: &Value, token: &str) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|ours| ours.eq_ignore_ascii_case(creator))
         })
+}
+
+/// The unverified claims of `token` (`Bearer <JWT>`): our own token, just
+/// issued by our identity endpoint. `None` when malformed.
+fn claims(token: &str) -> Option<Value> {
+    use base64::Engine;
+    token
+        .strip_prefix("Bearer ")
+        .and_then(|jwt| jwt.split('.').nth(1))
+        .and_then(|payload| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload.trim_end_matches('='))
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice::<UniqueJson>(&bytes).ok())
+        .map(|UniqueJson(claims)| claims)
 }
 
 fn refused(code: &str) -> ArmError {
@@ -5538,6 +5594,89 @@ mod tests {
         assert_eq!(sent["tags"]["vlite-tenant"], json!(OWNER));
     }
 
+    /// The isolation proof's actuator binds the PUT's token: a token for any
+    /// other object ID (a misconfigured client ID) is refused after only the
+    /// token request, before anything reaches the group.
+    #[test]
+    fn a_bound_create_sends_nothing_under_a_token_for_another_actuator() {
+        let id = bound_app();
+        for (actuator, puts) in [
+            ("99999999-0000-0000-0000-000000000000", 1),
+            ("99999999-0000-0000-0000-00000000000A", 0),
+            ("88888888-0000-0000-0000-000000000000", 0),
+        ] {
+            let (listener, base) = bind();
+            let mut steps = vec![jwt_token()];
+            if puts == 1 {
+                steps.push(on(
+                    line("PUT", &id),
+                    reply(
+                        201,
+                        &[],
+                        &bound_found(&id, Some(OWNER), PRINCIPAL).to_string(),
+                    ),
+                ));
+            }
+            let fake = serve(listener, steps);
+            let arm = bound_adapter(&base, &id).with_actuator(actuator);
+            let begun = arm.begin(&call(&id, create()));
+            let seen = fake.finish();
+            assert_eq!(
+                seen.iter().filter(|r| r.line.starts_with("PUT ")).count(),
+                puts
+            );
+            if puts == 0 {
+                assert_eq!(begun, Err(refused("actuator_identity_mismatch")));
+            } else {
+                assert!(begun.is_ok());
+            }
+        }
+    }
+
+    /// An RBAC read is one GET of a plain Authorization path; anything else
+    /// is refused before a token or request.
+    #[test]
+    fn an_authorization_read_gets_only_a_plain_authorization_path() {
+        let path = format!(
+            "{}/roleAssignments",
+            SCOPE.replace("Microsoft.App", "Microsoft.Authorization")
+        );
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(
+                    format!("GET {path}?api-version=2022-04-01"),
+                    ok(json!({"value": []})),
+                ),
+            ],
+        );
+        let arm = adapter(&base, Vec::new(), None);
+        for bad in [
+            "/subscriptions/x/providers/Microsoft.App/containerApps",
+            "relative/providers/Microsoft.Authorization/roleAssignments",
+            "/subscriptions/x/providers/Microsoft.Authorization/roleAssignments?$filter=x",
+            "/subscriptions/x/../providers/Microsoft.Authorization/roleAssignments",
+            "/subscriptions/x/providers/Microsoft.Authorization/roleAssignments%2F..",
+        ] {
+            assert_eq!(
+                arm.authorization_read(bad, "2022-04-01"),
+                Err("path_invalid".into())
+            );
+        }
+        assert_eq!(
+            arm.authorization_read(&path, "2022-04-01&x=1"),
+            Err("path_invalid".into())
+        );
+        let body = arm.authorization_read(&path, "2022-04-01").unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"value": []})
+        );
+        assert_eq!(fake.finish().len(), 2);
+    }
+
     /// Whatever the reply, nothing is retried: a dropped connection, a 5xx,
     /// an uncoded 4xx or a monitor off the base leaves a readback handle
     /// (outcome unknown); only a coded ARM rejection is refused.
@@ -5714,7 +5853,9 @@ mod tests {
     }
 
     /// The bound create is not a create-only or ownership fence (review of
-    /// a1b505bf), which is why production never binds one: a competing
+    /// a1b505bf), which is why production binds one only inside a proven
+    /// RBAC isolation boundary, where no supported competitor can write: a
+    /// competing
     /// creator that lands after the pre-read is overwritten by our single
     /// PUT and only detected afterwards (its provenance stays foreign), and
     /// a late dispatch of an earlier attempt by our own identity reads as
@@ -5784,7 +5925,7 @@ mod tests {
         // every new create before any token or request.
         let (listener, base) = bind();
         let fake = serve(listener, vec![]);
-        let build = super::super::worker::production_arm(None);
+        let build = super::super::worker::production_arm(None, None);
         let mut bodies = BTreeMap::new();
         bodies.insert(id.clone(), desired(IMAGE));
         let production = build(Some(BOUND_OP), &bodies).unwrap();

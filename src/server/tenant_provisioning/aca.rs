@@ -58,13 +58,19 @@ use crate::server::unique_json::UniqueJson;
 use std::time::Duration;
 
 pub(super) mod evidence;
+pub(super) mod isolation;
 pub(super) mod preflight_evidence;
 
 /// Owner tag value prefix on every resource this contract creates.
 pub(super) const OWNER_TAG: &str = "vlite-tenant";
 /// Journal action names.
-const CREATE: &str = "create";
-const CREATE_APP: &str = "create-app";
+pub(super) const CREATE: &str = "create";
+pub(super) const CREATE_APP: &str = "create-app";
+
+/// A journal action that creates its resource (once per name per operation).
+pub(super) fn is_create(operation: &str) -> bool {
+    operation == CREATE || operation == CREATE_APP
+}
 const VERIFY: &str = "verify";
 const DELETE_APP: &str = "delete-app";
 const STOP_APP: &str = "stop-app";
