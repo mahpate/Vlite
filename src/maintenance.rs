@@ -13,7 +13,7 @@ pub use crate::property_graph::{
     GraphCounts, GraphInspection, GraphVerification, StripGraphReport, enable_graph, inspect_graph,
     strip_graph, verify_graph,
 };
-use crate::{Database, EncryptionKey, Error, LockedFile, Result, format, import, lock};
+use crate::{Database, EncryptionKey, Error, LockedFile, Result, format, import};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -289,7 +289,9 @@ pub(crate) fn source(path: &Path) -> Result<LockedFile> {
             crate::directory::Access::ReadExclusive,
         )?));
     }
-    lock(File::open(path)?)
+    let file = File::open(path)?;
+    let lock = crate::lock_read_exclusive(&file, path)?;
+    Ok(crate::LockedFile(crate::Backing::Disk(file), lock))
 }
 
 pub(crate) fn inspection(loaded: &format::Loaded) -> Inspection {
