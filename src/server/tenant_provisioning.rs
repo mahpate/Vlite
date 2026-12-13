@@ -2215,6 +2215,79 @@ struct Readiness {
     /// The exact writer-only route the readiness observation covered; the
     /// activation may publish only this route.
     route: Route,
+    /// What the writer itself answered at the endpoint its readback names.
+    served: Served,
+}
+
+/// The writer's own `/ready` answer, fetched over HTTPS at the internal
+/// ingress FQDN its ARM readback reports. Only [`Served::observe`] makes
+/// one outside tests. It binds the route's writer URL to the app the
+/// operation owns: a route naming any other endpoint proves nothing. It is
+/// not process identity: the authority record still has to agree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Served {
+    /// `properties.configuration.ingress.fqdn` of the writer app's readback.
+    fqdn: String,
+    /// The epoch the writer's `/ready` reports serving at (`mode: writer`).
+    epoch: u64,
+}
+
+impl Served {
+    /// Strict: `app` is the readback of the container app `app_id`, with
+    /// internal-only ingress that refuses plain HTTP and whose FQDN is
+    /// `<app name>.internal.<environment domain>`; `ready` is that app's
+    /// `/ready` body reporting `status: ready`, `mode: writer` and a
+    /// positive epoch. Anything else is no observation.
+    pub(super) fn observe(app_id: &str, app: &Value, ready: &Value) -> Option<Self> {
+        let (resource_id::Type::ContainerApp, name) = resource_id::parse(app_id)? else {
+            return None;
+        };
+        let name = name.to_ascii_lowercase();
+        if !app
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.eq_ignore_ascii_case(app_id))
+        {
+            return None;
+        }
+        let ingress = app.pointer("/properties/configuration/ingress")?;
+        if ingress.get("external") != Some(&Value::Bool(false))
+            || ingress.get("allowInsecure") == Some(&Value::Bool(true))
+        {
+            return None;
+        }
+        let fqdn = ingress.get("fqdn")?.as_str()?;
+        let labels: Vec<&str> = fqdn.split('.').collect();
+        let label = |l: &&str| {
+            (1..=63).contains(&l.len())
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        };
+        if fqdn.len() > 253
+            || labels.len() < 4
+            || labels[0] != name
+            || labels[1] != "internal"
+            || !labels.iter().all(label)
+        {
+            return None;
+        }
+        let epoch = ready.get("epoch")?.as_u64().filter(|e| *e > 0)?;
+        (ready.get("status")?.as_str()? == "ready" && ready.get("mode")?.as_str()? == "writer")
+            .then(|| Self {
+                fqdn: fqdn.to_owned(),
+                epoch,
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(fqdn: &str, epoch: u64) -> Self {
+        Self {
+            fqdn: fqdn.to_owned(),
+            epoch,
+        }
+    }
 }
 
 /// ITEM-010 readiness proof, bound to its operation and exact route. Only
@@ -2270,13 +2343,15 @@ fn prove(
         || readiness.policy_generation_required == 0
         || readiness.policy_generation_observed < readiness.policy_generation_required
         || !writer_only(route, intent, seed.lineage, record.epoch)
+        || readiness.served.epoch != record.epoch
+        || route.writer != format!("https://{}", readiness.served.fqdn)
     {
         return Err(proof_refused());
     }
     let route_digest = control_state::route_digest(route);
     let digest = sha256_hex(
         format!(
-            "vlite.readiness/2\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            "vlite.readiness/3\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
             intent.operation_id,
             record.lineage,
             record.epoch,
@@ -2286,6 +2361,7 @@ fn prove(
             active[0].name,
             readiness.policy_generation_observed,
             route_digest,
+            readiness.served.fqdn,
         )
         .as_bytes(),
     );

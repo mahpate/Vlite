@@ -3621,6 +3621,7 @@ mod epic_004 {
                 tenant: tenant.into(),
                 ..route()
             },
+            served: Served::for_test(&format!("writer-{T}.internal"), 1),
         }
     }
 
@@ -3660,6 +3661,15 @@ mod epic_004 {
                 ..readiness(T)
             },
             incomplete,
+            // The writer answered at another endpoint, or at another epoch.
+            Readiness {
+                served: Served::for_test("writer-other.internal", 1),
+                ..readiness(T)
+            },
+            Readiness {
+                served: Served::for_test(&format!("writer-{T}.internal"), 2),
+                ..readiness(T)
+            },
         ];
         for case in &cases {
             assert_eq!(
@@ -3681,6 +3691,77 @@ mod epic_004 {
                 .unwrap_err()
                 .code,
             "readiness_unproven"
+        );
+    }
+
+    #[test]
+    fn served_observation_binds_internal_ingress_of_the_named_app_and_writer_ready() {
+        let id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.App/containerApps/vlw-abc";
+        let fqdn = "vlw-abc.internal.blue-1.westus2.azurecontainerapps.io";
+        let app = |external: Value, fqdn: &str| {
+            serde_json::json!({
+                "id": id,
+                "properties": {"configuration": {"ingress": {
+                    "external": external, "fqdn": fqdn, "allowInsecure": false
+                }}}
+            })
+        };
+        let ready = serde_json::json!({"status": "ready", "mode": "writer", "epoch": 7});
+        assert_eq!(
+            Served::observe(id, &app(Value::Bool(false), fqdn), &ready),
+            Some(Served::for_test(fqdn, 7))
+        );
+        let refused = [
+            (app(Value::Bool(true), fqdn), ready.clone()),
+            (app(Value::Null, fqdn), ready.clone()),
+            (
+                app(
+                    Value::Bool(false),
+                    "vlw-abc.blue-1.westus2.azurecontainerapps.io",
+                ),
+                ready.clone(),
+            ),
+            (
+                app(
+                    Value::Bool(false),
+                    "vlw-other.internal.blue-1.westus2.azurecontainerapps.io",
+                ),
+                ready.clone(),
+            ),
+            (
+                app(Value::Bool(false), "vlw-abc.internal.Blue.io"),
+                ready.clone(),
+            ),
+            (
+                app(Value::Bool(false), fqdn),
+                serde_json::json!({"status": "ready", "mode": "reader", "epoch": 7}),
+            ),
+            (
+                app(Value::Bool(false), fqdn),
+                serde_json::json!({"status": "ready", "mode": "writer", "epoch": 0}),
+            ),
+            (
+                app(Value::Bool(false), fqdn),
+                serde_json::json!({"status": "starting", "mode": "writer", "epoch": 7}),
+            ),
+            (
+                app(Value::Bool(false), fqdn),
+                serde_json::json!({"status": "ready", "mode": "writer", "epoch": "7"}),
+            ),
+        ];
+        for (app, ready) in &refused {
+            assert_eq!(Served::observe(id, app, ready), None, "{app} {ready}");
+        }
+        let mut insecure = app(Value::Bool(false), fqdn);
+        insecure["properties"]["configuration"]["ingress"]["allowInsecure"] = Value::Bool(true);
+        let mut other = app(Value::Bool(false), fqdn);
+        other["id"] = Value::String(id.replace("vlw-abc", "vlw-xyz"));
+        for app in [insecure, other] {
+            assert_eq!(Served::observe(id, &app, &ready), None);
+        }
+        assert_eq!(
+            Served::observe("/not/an/app", &app(Value::Bool(false), fqdn), &ready),
+            None
         );
     }
 
