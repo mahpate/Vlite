@@ -4015,6 +4015,47 @@ mod epic_004 {
         }
     }
 
+    /// A causal (pending-admission) proof validates bootstrap only: the
+    /// route it would publish makes the tenant routed, where the writer
+    /// needs a clock proof to serve, so activating on it would deliver a
+    /// writer that answers 503. It is refused before any route write.
+    #[test]
+    fn a_causal_proof_never_activates_a_route() {
+        let w = world();
+        let (intent, store) = serving(&w);
+        let op = intent.operation_id.clone();
+        let echo = Readiness {
+            served: Served::for_test(&format!("writer-{T}.internal"), 1).pending_for_test(&op, 2),
+            projection_generation: 2,
+            ..readiness(T)
+        };
+        let causal = prove(&w.ops, &store, &intent, &echo, None).unwrap();
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        w.ops.issue_candidate(&op, "aaaaaaaaaaaa").unwrap();
+        w.ops.acknowledge_delivery(&op, 1, "aaaaaaaaaaaa").unwrap();
+        let delivered = w.ops.delivered(&op).unwrap();
+        let error = activate_create(
+            &w.ops,
+            &w.objects,
+            &guards,
+            &intent,
+            &route(),
+            &causal,
+            &delivered,
+            NOW,
+            || Ok(NOW),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "serving_freshness_unproven"
+            )
+        );
+        assert!(w.objects.read().unwrap().0.record_for(T).is_none());
+    }
+
     #[test]
     fn activation_requires_the_proven_route_and_revoked_candidates() {
         let w = world();
