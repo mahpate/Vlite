@@ -30,6 +30,9 @@ pub(in crate::server) struct Deployments {
     /// A serving process's hold on its admin directory's control-state
     /// lock (`TenantDeploymentsConfig::open`); the OS releases it on exit.
     locked_admin: Option<(PathBuf, std::fs::File)>,
+    /// The `ready` route's control target and bound files, from the
+    /// `--tenant-deployments-file`'s optional `ready` object.
+    ready: Option<(control_state::Source, super::ready::Files)>,
 }
 
 impl Deployments {
@@ -42,6 +45,15 @@ impl Deployments {
             objects: Objects::new(store.clone(), control_object),
             ops: Operations::new(store, ops_prefix),
             locked_admin: None,
+            ready: None,
+        }
+    }
+
+    /// Serves `ready` from `files` over the control target `control`.
+    fn with_ready(self, control: control_state::Source, files: super::ready::Files) -> Self {
+        Self {
+            ready: Some((control, files)),
+            ..self
         }
     }
 
@@ -110,13 +122,28 @@ impl Service {
 
 /// A validated `--tenant-deployments-file`: the control-state source the
 /// routes work on (`{target_file, object, shared_key_file?}`, the
-/// `control-state` CLI's inputs). Nothing is contacted yet.
+/// `control-state` CLI's inputs), and optionally the files the `ready`
+/// route reads (`ready: {gateway_trust_file, authority_target_file,
+/// authority_shared_key_file?}`, the `ready` CLI's). Nothing is contacted
+/// yet.
 pub struct TenantDeploymentsConfig {
     source: control_state::Source,
+    ready: Option<super::ready::Files>,
 }
 
 fn runtime_invalid(detail: impl std::fmt::Display) -> String {
     format!("tenant_deployments_invalid: {detail}")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
+    target_file: PathBuf,
+    object: String,
+    #[serde(default)]
+    shared_key_file: Option<PathBuf>,
+    #[serde(default)]
+    ready: Option<super::ready::Files>,
 }
 
 impl TenantDeploymentsConfig {
@@ -124,10 +151,17 @@ impl TenantDeploymentsConfig {
         use crate::server::gateway_trust::{MAX_CONFIG_BYTES, read_bounded};
         let bytes = read_bounded(path, MAX_CONFIG_BYTES, "tenant deployments file")
             .map_err(runtime_invalid)?;
-        let source: control_state::Source =
-            serde_json::from_slice(&bytes).map_err(runtime_invalid)?;
+        let file: ConfigFile = serde_json::from_slice(&bytes).map_err(runtime_invalid)?;
+        let source = control_state::Source {
+            target_file: file.target_file,
+            object: file.object,
+            shared_key_file: file.shared_key_file,
+        };
         source.validate().map_err(runtime_invalid)?;
-        Ok(Self { source })
+        Ok(Self {
+            source,
+            ready: file.ready,
+        })
     }
 
     /// Takes the admin directory's control-state lock for the process's
@@ -154,6 +188,10 @@ impl TenantDeploymentsConfig {
         })?;
         let deployments = Deployments::connect(&self.source)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        let deployments = match self.ready {
+            Some(files) => deployments.with_ready(self.source, files),
+            None => deployments,
+        };
         Ok(TenantDeployments(Arc::new(Deployments {
             locked_admin: Some((directory, lock)),
             ..deployments
@@ -1584,6 +1622,62 @@ pub(super) async fn operation_action(
     if let Some(token) = token {
         result["token"] = Value::String(token);
     }
+    Ok(Json(result))
+}
+
+/// The writer and validator a `ready` names; every store and trust file
+/// comes from the server's own configuration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReadyRequest {
+    writer_app: String,
+    validator: String,
+}
+
+/// ITEM-010: publishes only the create's pending validation admission,
+/// proves its bound writer's readiness and reports the proof, with its
+/// activation refused until serving freshness is proven. The same work as
+/// `tenant-deployment ready`, over the files the server's
+/// `--tenant-deployments-file` names under `ready`.
+pub(super) async fn operation_ready(
+    State(service): State<Service>,
+    Path(operation): Path<String>,
+    role: Option<Extension<Role>>,
+    principal: Option<Extension<users::Principal>>,
+    input: Result<Json<ReadyRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = rest_actor(&service, role, principal)?;
+    let input = body(input)?;
+    let deployments = configured(&service)?;
+    super::ready::request_valid(&operation, &input.writer_app, &input.validator)
+        .map_err(invalid)?;
+    let Some((control, files)) = deployments.ready.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "tenant_deployments_ready_not_configured",
+            "this server's tenant deployments file names no ready files",
+        ));
+    };
+    let result = {
+        let operation = operation.clone();
+        blocking(move || {
+            let client_id =
+                cloud_recovery::target_client_id(&control.target_file).map_err(|error| {
+                    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code, error.message)
+                })?;
+            super::ready::ready(
+                &deployments.ops,
+                &control,
+                &operation,
+                &input.writer_app,
+                &input.validator,
+                &files,
+                client_id,
+            )
+        })
+        .await?
+    };
+    record(&service, action_event(&actor, &operation, "ready"));
     Ok(Json(result))
 }
 
@@ -3262,27 +3356,9 @@ pub(super) fn parse_command(
         },
         None if verb == "ready" => {
             let operation = utf8("--operation", required("--operation")?)?;
-            if !is_hex(&operation, 32) {
-                return Err(usage("--operation must be 32 lowercase hex"));
-            }
             let writer_app = utf8("--writer-app", required("--writer-app")?)?;
-            if !matches!(
-                super::resource_id::parse(&writer_app),
-                Some((super::resource_id::Type::ContainerApp, _))
-            ) {
-                return Err(usage(
-                    "--writer-app must be a Container App resource ID \
-                     /subscriptions/<sub>/resourceGroups/<group>/providers/Microsoft.App/containerApps/<app>",
-                ));
-            }
             let validator = utf8("--validator", required("--validator")?)?;
-            if validator.len() != 12
-                || !validator
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-            {
-                return Err(usage("--validator must be a 12-character credential ID"));
-            }
+            super::ready::request_valid(&operation, &writer_app, &validator).map_err(usage)?;
             let trust = PathBuf::from(required("--gateway-trust-file")?);
             let (authority_target, authority_key) =
                 authority_files.ok_or_else(|| usage("--authority-target-file is required"))?;
@@ -3658,6 +3734,80 @@ mod tests {
 
     fn fixture() -> Fixture {
         fixture_with(true, Some(TOKEN))
+    }
+
+    /// ITEM-010: the REST `ready` takes only the writer and validator from
+    /// the request; its stores come from the server's configuration, and
+    /// without them it refuses before touching any.
+    #[tokio::test]
+    async fn rest_ready_uses_only_the_configured_ready_files() {
+        let mut f = fixture();
+        let operation = f.create("onboard-contoso").await;
+        let id = operation["operation_id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/admin/tenant-deployment-operations/{id}/ready");
+        let app = format!(
+            "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/{}",
+            super::super::aca::bound_app_name(&id, "writer").unwrap()
+        );
+        let input = json!({"writer_app": app, "validator": "abcdefgh2345"});
+
+        let (status, body) = f.call_as(None, "POST", &path, Some(input.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, body) = f.call("POST", &path, Some(input.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            body["error"]["code"],
+            "tenant_deployments_ready_not_configured"
+        );
+        // A request cannot name a file, nor a malformed writer or validator.
+        for wrong in [
+            json!({"writer_app": app, "validator": "abcdefgh2345", "gateway_trust_file": "x"}),
+            json!({"writer_app": "writer", "validator": "abcdefgh2345"}),
+            json!({"writer_app": app, "validator": "ABCDEFGH2345"}),
+        ] {
+            let (status, body) = f.call("POST", &path, Some(wrong)).await;
+            assert!(status.is_client_error(), "{status} {body}");
+            assert_ne!(
+                body["error"]["code"],
+                "tenant_deployments_ready_not_configured"
+            );
+        }
+
+        let files = super::super::ready::Files {
+            trust: f.directory.path().join("missing-trust.json"),
+            authority_target: f.directory.path().join("missing-authority.json"),
+            authority_key: None,
+        };
+        let control = control_state::Source {
+            target_file: f.directory.path().join("control-target.json"),
+            object: "control/state.json".into(),
+            shared_key_file: None,
+        };
+        std::fs::write(
+            &control.target_file,
+            json!({"account": "contosoctl", "container": "control", "prefix": "ctl/"}).to_string(),
+        )
+        .unwrap();
+        let deployments = f.deployments().with_ready(control.clone(), files.clone());
+        let expected = super::super::ready::ready(
+            &deployments.ops,
+            &control,
+            &id,
+            &app,
+            "abcdefgh2345",
+            &files,
+            None,
+        )
+        .unwrap_err();
+        f.service = f
+            .service
+            .clone()
+            .with_tenant_deployments(Arc::new(deployments));
+        f.app = crate::server::configured_routes(f.service.clone());
+        let (status, body) = f.call("POST", &path, Some(input)).await;
+        assert_eq!(status, expected.status, "{body}");
+        assert_eq!(body["error"]["code"], expected.code, "{body}");
+        assert_ne!(status, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -6651,10 +6801,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (config, base) = runtime_files(directory.path());
         assert!(TenantDeploymentsConfig::read(&config).is_ok());
+        let mut ready = base.clone();
+        ready["ready"] = json!({"gateway_trust_file": "trust.json",
+            "authority_target_file": "authority.json"});
+        std::fs::write(&config, ready.to_string()).unwrap();
+        assert!(
+            TenantDeploymentsConfig::read(&config)
+                .unwrap()
+                .ready
+                .is_some()
+        );
         for change in [
             json!({"unknown": true}),
             json!({"object": "../escape"}),
             json!({"object": "owner.json"}),
+            json!({"ready": {"gateway_trust_file": "trust.json"}}),
+            json!({"ready": {"gateway_trust_file": "t", "authority_target_file": "a", "writer_app": "w"}}),
         ] {
             let mut value = base.clone();
             for (name, field) in change.as_object().unwrap() {

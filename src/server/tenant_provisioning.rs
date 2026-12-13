@@ -3447,6 +3447,10 @@ pub(super) fn routes() -> Router<Service> {
             get(admin::operation_status),
         )
         .route(
+            "/v1/admin/tenant-deployment-operations/{operation}/ready",
+            post(admin::operation_ready),
+        )
+        .route(
             "/v1/admin/tenant-deployment-operations/{operation}/{action}",
             post(admin::operation_action),
         )

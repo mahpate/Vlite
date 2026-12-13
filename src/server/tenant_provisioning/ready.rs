@@ -24,11 +24,46 @@ use reader_inputs::Archive;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-/// The files `ready` reads its stores and trust from.
+/// The files `ready` reads its stores and trust from. The REST route takes
+/// them only from the server's `--tenant-deployments-file`, never from a
+/// request.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Files {
+    #[serde(rename = "gateway_trust_file")]
     pub(super) trust: PathBuf,
+    #[serde(rename = "authority_target_file")]
     pub(super) authority_target: PathBuf,
+    #[serde(default, rename = "authority_shared_key_file")]
     pub(super) authority_key: Option<PathBuf>,
+}
+
+/// The request shape both surfaces accept: a 32-hex operation, a Container
+/// App resource ID and a 12-character credential ID.
+pub(super) fn request_valid(
+    operation: &str,
+    writer_app: &str,
+    validator: &str,
+) -> Result<(), &'static str> {
+    if !is_hex(operation, 32) {
+        return Err("the operation must be 32 lowercase hex");
+    }
+    if !matches!(
+        resource_id::parse(writer_app),
+        Some((resource_id::Type::ContainerApp, _))
+    ) {
+        return Err(
+            "the writer app must be a Container App resource ID /subscriptions/<sub>/resourceGroups/<group>/providers/Microsoft.App/containerApps/<app>",
+        );
+    }
+    if validator.len() != 12
+        || !validator
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    {
+        return Err("the validator must be a 12-character credential ID");
+    }
+    Ok(())
 }
 
 /// One store's location as an archive-target record binds it.

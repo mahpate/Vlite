@@ -977,6 +977,15 @@ readiness, and prints the proof and the route it would activate. Activation is
 reported as refused (`serving_freshness_unproven`) until a clocked
 serving-freshness proof exists, so `ready` never activates a route.
 
+The server runs the same check at
+`POST /v1/admin/tenant-deployment-operations/{operation}/ready` and in the
+dashboard's **Check writer readiness** form. The request carries only
+`writer_app` and `validator`. The file paths come from an optional `ready`
+object in the `--tenant-deployments-file` JSON:
+`"ready": {"gateway_trust_file", "authority_target_file", "authority_shared_key_file"?}`.
+Without that object the route answers 409
+`tenant_deployments_ready_not_configured`.
+
 Operation records live under `<prefix>tenant-operations/` beside the
 control-state object. Routes, bodies and errors are listed in the
 [API reference](API.md#managed-tenant-deployments-intent-only-opt-in-off-by-default).

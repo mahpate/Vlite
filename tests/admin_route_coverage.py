@@ -109,6 +109,8 @@ INVENTORY = {
     ("POST", "/v1/admin/tenant-deployments/{tenant}/readers"): ("tenant-deployments.js", "tenant-deployment-readers"),
     ("POST", "/v1/admin/tenant-deployments/{tenant}/retire"): ("tenant-deployments.js", "tenant-deployment-retire"),
     ("GET", "/v1/admin/tenant-deployment-operations/{operation}"): ("tenant-deployments.js", "tenant-deployment-check"),
+    # ITEM-010 Check writer readiness: its own static route, never an {action} verb.
+    ("POST", "/v1/admin/tenant-deployment-operations/{operation}/ready"): ("tenant-deployments.js", "tenant-deployment-ready"),
     # The dashboard sends cancel and the DD-002 first-credential delivery actions (tenant-deployment-issue,
     # -acknowledge and -replace; the one-time token is shown only on the page, never stored). Resume, rollback and
     # release stay API/CLI only.
@@ -136,6 +138,8 @@ GRAPH_ONLY = {("GET", "/v1/admin/graph/stats"): ("graph.js", "graph-stats")}
 # must be exactly the server's action verbs, so a new server action has to be classified here first.
 DASHBOARD_ACTIONS = {"cancel", "issue-credentials", "acknowledge-delivery", "replace-credentials"}
 API_ONLY_ACTIONS = {"resume", "rollback", "release"}
+# Static routes beside {action} (the router prefers them), each inventoried with its own control above.
+DEDICATED_ROUTES = {"ready"}
 ACTION_PATH = re.compile(
     r"tenant-deployment-operations/\$\{[^}]+\}/(?:([a-z-]+)|\$\{\s*([A-Za-z_$][\w$]*)\s*\})")
 
@@ -213,11 +217,12 @@ def main():
     deployments = scripts["tenant-deployments.js"]
     for verb in ["readers", "retire", "cancel"]:
         assert f"}}/{verb}`" in deployments, f"Missing tenant deployment {verb} request path"
+    assert not server_actions() & DEDICATED_ROUTES, "A dedicated route cannot also be an {action} verb"
     assert server_actions() == DASHBOARD_ACTIONS | API_ONLY_ACTIONS, (
         f"Classify the server's tenant deployment actions: {sorted(server_actions() ^ (DASHBOARD_ACTIONS | API_ONLY_ACTIONS))}")
     # Every dashboard script, so an action path cannot move to another script unseen.
     actions = set().union(*(operation_actions(path.name, path.read_text(encoding="utf-8"))
-                            for path in sorted(dashboard.glob("*.js"))))
+                            for path in sorted(dashboard.glob("*.js")))) - DEDICATED_ROUTES
     assert not actions & API_ONLY_ACTIONS, (
         f"The dashboard must never send the tenant deployment {sorted(actions & API_ONLY_ACTIONS)} action")
     assert actions == DASHBOARD_ACTIONS, (
