@@ -543,11 +543,12 @@ fn a_trust_file_selects_exactly_one_strictly_validated_control_view() {
     }
 }
 
-/// The production start of a projection backend: no approved clock-proof
-/// source exists (OD-005), so it refuses before reading its projection and
-/// never opens a database or serves. Its loopback store is never contacted.
+/// The production start of a projection backend has no clock proof
+/// (OD-005), so it decides causally from its first projection read: an
+/// unreachable projection store refuses the start, and it never opens a
+/// database or serves.
 #[test]
-fn a_projection_backend_does_not_start_without_a_clock_proof() {
+fn a_projection_backend_does_not_start_without_a_readable_projection() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
     let target = json!({"account":"devstoreaccount1","container":"data",
@@ -559,11 +560,8 @@ fn a_projection_backend_does_not_start_without_a_clock_proof() {
     view["control_projection"]["store"]["shared_key_file"] = json!(dir.join("shared.key"));
     let config = trust_config(dir, view).ok().unwrap();
     match GatewayTrust::start(config) {
-        Ok(_) => panic!("a projection backend started without a clock proof"),
-        Err(error) => assert!(
-            error.starts_with("projection_freshness_unproven: "),
-            "{error}"
-        ),
+        Ok(_) => panic!("a projection backend started without its projection"),
+        Err(error) => assert!(error.starts_with("projection_unavailable: "), "{error}"),
     }
 }
 
@@ -585,8 +583,8 @@ async fn ready_until(router: &Router, done: impl Fn(StatusCode, &Value) -> bool)
 /// read-only, while the control state still routes nothing to the tenant
 /// (so the public gateway cannot reach it). Its poll thread follows new
 /// witnesses and raises the minimum `A`, and never extends a witness by
-/// rereading it. It starts only with a test-only clock proof: without one
-/// (production, OD-005) even a valid published projection is refused.
+/// rereading it. Without a clock proof (production, OD-005) it decides the
+/// pending admission causally; a routed projection still needs the proof.
 #[tokio::test]
 async fn a_projection_backend_serves_only_the_pending_validator_read_only() {
     use credentials::Op;
@@ -613,12 +611,51 @@ async fn a_projection_backend_serves_only_the_pending_validator_read_only() {
     let header = principal_envelope::HEADER;
     let code = |body: &Value| body["error"]["code"].as_str().map(str::to_owned);
 
-    match start(None) {
-        Ok(_) => panic!("started without a clock proof"),
-        Err(error) => assert!(
-            error.starts_with("projection_freshness_unproven: "),
-            "{error}"
+    // Without a clock proof (production, OD-005) the pending validation is
+    // decided causally: the backend starts and echoes its admission.
+    let Ok((router, trust, lineage, _, _)) = start(None) else {
+        panic!("a pending projection backend starts without a clock proof");
+    };
+    let (status, body) = call(&router, "GET", "/ready", &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (
+            &body["admission"],
+            &body["operation_id"],
+            &body["generation"]
         ),
+        (&json!("pending"), &json!(fixture::OP), &json!(2))
+    );
+    let validator = key
+        .sign(&claims_for(
+            fixture::VALIDATOR,
+            Some(fixture::T),
+            lineage,
+            &[Op::Read],
+            2,
+        ))
+        .unwrap();
+    let (status, _) = call(&router, "GET", "/v1/collections", &[(header, &validator)]).await;
+    assert_eq!(status, StatusCode::OK);
+    trust.stop();
+    // A routed tenant's projection still needs the clock proof.
+    {
+        let backend = service();
+        let lineage = backend.lineage.unwrap();
+        let memory = fixture::world(true, lineage);
+        fixture::publisher(&memory)
+            .publish(fixture::T, None, now)
+            .unwrap();
+        let config = trust_config(dir, projection_view(dir, fixture::NAME, fixture::T))
+            .ok()
+            .unwrap();
+        match GatewayTrust::start_projection_on(config, memory, None) {
+            Ok(_) => panic!("a routed projection backend started without a clock proof"),
+            Err(error) => assert!(
+                error.starts_with("projection_freshness_unproven: "),
+                "{error}"
+            ),
+        }
     }
 
     let Ok((router, trust, lineage, memory, pending)) = start(Some(ClockProof::for_test(1_000)))
@@ -690,7 +727,10 @@ async fn a_projection_backend_serves_only_the_pending_validator_read_only() {
         (&body["generation"], &body["minimum_generation"]),
         (&json!(2), &json!(2))
     );
-    assert!(body.get("admission").is_none() && body.get("pending").is_none());
+    assert_eq!(
+        (&body["admission"], &body["operation_id"]),
+        (&json!("pending"), &json!(fixture::OP))
+    );
 
     // A new source generation in a new witness: the poll thread accepts it
     // and raises the minimum, so an envelope from generation 2 is stale.

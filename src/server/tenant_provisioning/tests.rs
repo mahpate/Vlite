@@ -3734,7 +3734,58 @@ mod epic_004 {
                 ..route()
             },
             served: Served::for_test(&format!("writer-{T}.internal"), 1),
+            projection_generation: 0,
         }
+    }
+
+    /// A clockless readiness is admitted only on the writer's own echo of
+    /// this operation's pending admission at a generation at least the one
+    /// published for it.
+    #[test]
+    fn a_clockless_readiness_needs_the_writers_echo_of_this_pending_admission() {
+        let w = world();
+        let (intent, store) = serving(&w);
+        let op = intent.operation_id.clone();
+        let echo = |operation: &str, generation: u64, published: u64| Readiness {
+            served: Served::for_test(&format!("writer-{T}.internal"), 1)
+                .pending_for_test(operation, generation),
+            projection_generation: published,
+            ..readiness(T)
+        };
+        let other = "f".repeat(32);
+        for case in [
+            echo(&other, 2, 2),
+            echo(&op, 1, 2),
+            echo(&op, 0, 0),
+            echo(&op, 2, 0),
+            Readiness {
+                projection_generation: 2,
+                ..readiness(T)
+            },
+        ] {
+            assert_eq!(
+                prove(&w.ops, &store, &intent, &case, None)
+                    .unwrap_err()
+                    .code,
+                "projection_freshness_unproven"
+            );
+        }
+        let causal = prove(&w.ops, &store, &intent, &echo(&op, 2, 2), None).unwrap();
+        let later = prove(&w.ops, &store, &intent, &echo(&op, 3, 2), None).unwrap();
+        let clock = projection::ClockProof::for_test(50);
+        let clocked = prove(&w.ops, &store, &intent, &echo(&op, 2, 2), Some(&clock)).unwrap();
+        assert_eq!((causal.epoch, causal.lineage), (1, LINEAGE));
+        assert_ne!(causal.digest, later.digest);
+        assert_ne!(causal.digest, clocked.digest);
+        // The echo never waives the readiness checks themselves.
+        let mut moved = echo(&op, 2, 2);
+        moved.policy_generation_observed = 2;
+        assert_eq!(
+            prove(&w.ops, &store, &intent, &moved, None)
+                .unwrap_err()
+                .code,
+            "readiness_unproven"
+        );
     }
 
     #[test]
@@ -3863,6 +3914,35 @@ mod epic_004 {
         ];
         for (app, ready) in &refused {
             assert_eq!(Served::observe(id, app, ready), None, "{app} {ready}");
+        }
+        let op = "a".repeat(32);
+        let pending = serde_json::json!({"status": "ready", "mode": "writer", "epoch": 7,
+            "generation": 2, "admission": "pending", "operation_id": op});
+        assert_eq!(
+            Served::observe(id, &app(Value::Bool(false), fqdn), &pending),
+            Some(Served::for_test(fqdn, 7).pending_for_test(&op, 2))
+        );
+        for (key, value) in [
+            ("admission", serde_json::json!("routed")),
+            ("operation_id", serde_json::json!("A".repeat(32))),
+            ("operation_id", serde_json::json!("a".repeat(31))),
+            ("generation", serde_json::json!("2")),
+            ("generation", serde_json::json!(-1)),
+        ] {
+            let mut body = pending.clone();
+            body[key] = value;
+            assert_eq!(
+                Served::observe(id, &app(Value::Bool(false), fqdn), &body),
+                None
+            );
+        }
+        for key in ["admission", "operation_id"] {
+            let mut body = pending.clone();
+            body.as_object_mut().unwrap().remove(key);
+            assert_eq!(
+                Served::observe(id, &app(Value::Bool(false), fqdn), &body),
+                None
+            );
         }
         let mut insecure = app(Value::Bool(false), fqdn);
         insecure["properties"]["configuration"]["ingress"]["allowInsecure"] = Value::Bool(true);

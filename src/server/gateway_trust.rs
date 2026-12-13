@@ -22,8 +22,11 @@
 //! design-tenant-provisioning ITEM-006: a trust file with
 //! `control_projection` instead of `control_state` decides from its one
 //! tenant's control projection (`tenant_provisioning::projection`), never
-//! the shared control state. Its start is refused without a qualified clock
-//! proof, which nothing outside tests can supply yet (OD-005).
+//! the shared control state. Without a qualified clock proof, which nothing
+//! outside tests can supply yet (OD-005), it starts and serves only while
+//! its projection is a pending validation admission (decided causally), and
+//! `/ready` then also echoes `"admission":"pending"` and the `operation_id`;
+//! a routed tenant's projection is refused.
 
 use super::cloud_backup::ObjectStore;
 use super::control_state::{Feed, Source};
@@ -194,8 +197,9 @@ pub(super) struct Trust {
 
 /// What a trusted backend decides from: the shared control state, or
 /// (design-tenant-provisioning ITEM-006, by the trust file's
-/// `control_projection`) its tenant's control projection. The projection
-/// view refuses every decision without a qualified clock proof (OD-005).
+/// `control_projection`) its tenant's control projection. Without a
+/// qualified clock proof (OD-005) the projection view decides only a pending
+/// validation admission, causally.
 enum View {
     Full(Arc<Feed>),
     Projection(Arc<Reader>),
@@ -219,8 +223,9 @@ impl GatewayTrust {
                     .coordination()
                     .map_err(|error| format!("control projection store: {error}"))?;
                 // No approved clock-proof source exists (OD-005) and nothing
-                // in the trust file is clock evidence: the reader refuses
-                // its first poll, so this backend never serves.
+                // in the trust file is clock evidence: the reader decides
+                // causally, so only a pending validation admission starts
+                // and serves; a routed (active) projection is refused.
                 return Self::start_projection(file, verifier, projection, store, &prefix, None);
             }
         };
@@ -258,8 +263,9 @@ impl GatewayTrust {
         Ok(Self(trust))
     }
 
-    /// The projection view's start: one accepted projection read (refused
-    /// without `clock`), then the poll thread raising the minimum `A`.
+    /// The projection view's start: one accepted projection read (without
+    /// `clock`, only a pending admission), then the poll thread raising the
+    /// minimum `A`.
     fn start_projection(
         file: TrustFile,
         verifier: Verifier,
@@ -454,12 +460,23 @@ impl Trust {
         if self.draining.load(Ordering::SeqCst) {
             return Err(draining());
         }
-        let generation = match &self.view {
-            View::Full(feed) => feed.current()?.generation(),
-            View::Projection(reader) => reader.current()?.source_generation(),
+        let (generation, pending) = match &self.view {
+            View::Full(feed) => (feed.current()?.generation(), None),
+            View::Projection(reader) => {
+                let projection = reader.current()?;
+                let pending = projection.pending_operation().map(str::to_owned);
+                (projection.source_generation(), pending)
+            }
         };
-        Ok(json!({"status":"ready","generation":generation,
-            "minimum_generation":self.verifier.minimum()}))
+        let mut body = json!({"status":"ready","generation":generation,
+            "minimum_generation":self.verifier.minimum()});
+        // The control worker's readiness proof binds this echo to its own
+        // operation and to the generation it published for it.
+        if let Some(operation) = pending {
+            body["admission"] = json!("pending");
+            body["operation_id"] = json!(operation);
+        }
+        Ok(body)
     }
 }
 

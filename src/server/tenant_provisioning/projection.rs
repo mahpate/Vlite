@@ -17,10 +17,16 @@
 //! keeps no cache, so a restarted or resumed worker publishes only from a
 //! new source read.
 //!
-//! A backend (`Reader`) accepts a witness only with a `ClockProof`, the
-//! approved pairwise clock uncertainty backed by qualified evidence; without
-//! one every decision is 503 `projection_freshness_unproven` (OD-005), and
-//! there is no production constructor. A new revision's remaining validity,
+//! A backend (`Reader`) accepts an active (routed) or revoked witness only
+//! with a `ClockProof`, the approved pairwise clock uncertainty backed by
+//! qualified evidence; without one every such decision is 503
+//! `projection_freshness_unproven` (OD-005), and there is no production
+//! constructor. Without a proof a backend decides causally, and only for a
+//! pending validation admission: that witness is valid for its own budget
+//! (at most S_ctl) on the backend's monotonic clock from the first read of
+//! its revision, never renewed by rereads, and withdrawn by the first
+//! non-pending witness. No wall clock is compared and no proof is implied.
+//! With a proof, a new revision's remaining validity,
 //! `deadline - wall - uncertainty`, is anchored to the monotonic clock and
 //! never extended by rereading the same witness, however healthy the
 //! projection reads are. A wall clock that falls behind the monotonic one by
@@ -34,10 +40,10 @@
 //! Not covered (see the PRD, section 15): there is no production publisher
 //! (the control worker, ITEM-010/016). A backend opts in only by its
 //! `--gateway-trust-file`'s `control_projection` (exclusive with
-//! `control_state`, so there is no full-feed fallback), and without a clock
-//! proof its start is refused before any projection read. Only a `create`
-//! reservation can carry a pending admission, and the private readiness
-//! proof channel is EPIC-004.
+//! `control_state`, so there is no full-feed fallback); without a clock
+//! proof it serves only a pending validation and refuses a routed tenant.
+//! Only a `create`
+//! reservation can carry a pending admission.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::*;
@@ -146,6 +152,14 @@ impl Projection {
 
     pub(in crate::server) fn source_generation(&self) -> u64 {
         self.source_generation
+    }
+
+    /// The operation of a pending validation admission, if this is one.
+    pub(in crate::server) fn pending_operation(&self) -> Option<&str> {
+        match &self.admission {
+            Some(Admission::Pending { pending }) => Some(&pending.operation_id),
+            _ => None,
+        }
     }
 
     /// Whether an envelope for `tenant` naming `audience` is served by this
@@ -403,7 +417,52 @@ struct Accepted {
     expires: u64,
 }
 
+fn missing() -> ApiError {
+    unavailable(
+        "projection_missing",
+        "the control projection is not published",
+    )
+}
+
+fn not_read() -> ApiError {
+    unavailable(
+        "projection_unavailable",
+        "the control projection has not been read",
+    )
+}
+
 impl Accepted {
+    /// Refuses a witness that does not succeed this one: an older revision,
+    /// source generation or read start, other content at the same source
+    /// generation (a fork) or at the same revision.
+    fn check_succession(&self, projection: &Projection, digest: &str) -> Result<(), ApiError> {
+        let old = &self.projection;
+        if projection.witness_revision < old.witness_revision
+            || projection.source_generation < old.source_generation
+            || (projection.source_generation == old.source_generation
+                && projection.source_digest != old.source_digest)
+            || projection.read_start_unix_ms < old.read_start_unix_ms
+            || (projection.witness_revision == old.witness_revision && digest != self.digest)
+        {
+            return Err(unavailable(
+                "projection_regressed",
+                "the control projection went backwards",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Causal mode's decision on this witness at monotonic `mono`.
+    fn causal(&self, mono: u64) -> Result<u64, ApiError> {
+        if self.projection.pending_operation().is_none() {
+            return Err(unproven());
+        }
+        if mono >= self.expires {
+            return Err(stale());
+        }
+        Ok(self.projection.source_generation)
+    }
+
     fn expired(&mut self, wall: u64, mono: u64, uncertainty: u64) -> bool {
         if wall.saturating_add(uncertainty) >= self.projection.deadline_unix_ms {
             // Remember wall expiry on the monotonic clock too; a later wall
@@ -532,36 +591,18 @@ impl Reader {
 
     /// The clocks are sampled under the lock, after the read, so that
     /// concurrent callers present nondecreasing monotonic times. Without a
-    /// clock proof nothing is read.
+    /// clock proof only a pending admission is decided (`poll_causal`).
     fn poll_with(&self, now: impl FnOnce() -> (u64, u64)) -> Result<u64, ApiError> {
         if self.clock.is_none() {
-            return Err(unproven());
+            return self.poll_causal(now);
         }
         let read = read(&*self.store, &self.name, &self.tenant, self.s_ctl_ms);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (wall, mono) = now();
         let uncertainty = self.check_clock(&mut state, wall, mono)?;
-        let (projection, digest, _) = read?.ok_or_else(|| {
-            unavailable(
-                "projection_missing",
-                "the control projection is not published",
-            )
-        })?;
+        let (projection, digest, _) = read?.ok_or_else(missing)?;
         if let Some(accepted) = &state.accepted {
-            let old = &accepted.projection;
-            if projection.witness_revision < old.witness_revision
-                || projection.source_generation < old.source_generation
-                || (projection.source_generation == old.source_generation
-                    && projection.source_digest != old.source_digest)
-                || projection.read_start_unix_ms < old.read_start_unix_ms
-                || (projection.witness_revision == old.witness_revision
-                    && digest != accepted.digest)
-            {
-                return Err(unavailable(
-                    "projection_regressed",
-                    "the control projection went backwards",
-                ));
-            }
+            accepted.check_succession(&projection, &digest)?;
         }
         // A causally completed source read cannot start beyond the proven
         // pairwise allowance. In particular, restart must not accept a future
@@ -604,17 +645,52 @@ impl Reader {
         self.current_with(|| (wall, mono))
     }
 
+    /// Causal mode, without a clock proof: only a pending admission is
+    /// usable. Its validity is the witness's own budget (`deadline -
+    /// read_start`, at most S_ctl) on this backend's monotonic clock from
+    /// the first read of that revision, so no wall clock is compared and no
+    /// clock proof is implied. A reread never renews it; any non-pending
+    /// witness (activation, revocation, cancellation) withdraws it at once
+    /// and stays the regression floor. Only the operation's own validator,
+    /// read-only, at an unrouted tenant can be admitted this way, so a
+    /// stalled publisher can extend that validator's reads by at most S_ctl
+    /// after this backend last saw a newer pending witness.
+    fn poll_causal(&self, now: impl FnOnce() -> (u64, u64)) -> Result<u64, ApiError> {
+        let read = read(&*self.store, &self.name, &self.tenant, self.s_ctl_ms);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, mono) = now();
+        let (projection, digest, _) = read?.ok_or_else(missing)?;
+        if let Some(accepted) = &mut state.accepted {
+            accepted.check_succession(&projection, &digest)?;
+            if projection.witness_revision == accepted.projection.witness_revision {
+                return accepted.causal(mono);
+            }
+        }
+        let budget = projection.deadline_unix_ms - projection.read_start_unix_ms;
+        let pending = projection.pending_operation().is_some();
+        let accepted = state.accepted.insert(Accepted {
+            projection: Arc::new(projection),
+            digest,
+            expires: if pending {
+                mono.saturating_add(budget)
+            } else {
+                mono
+            },
+        });
+        accepted.causal(mono)
+    }
+
     /// The projection to decide with, or the fail-closed 503.
     fn current_with(&self, now: impl FnOnce() -> (u64, u64)) -> Result<Arc<Projection>, ApiError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let (wall, mono) = now();
+        if self.clock.is_none() {
+            let accepted = state.accepted.as_mut().ok_or_else(not_read)?;
+            accepted.causal(mono)?;
+            return Ok(accepted.projection.clone());
+        }
         let uncertainty = self.check_clock(&mut state, wall, mono)?;
-        let accepted = state.accepted.as_mut().ok_or_else(|| {
-            unavailable(
-                "projection_unavailable",
-                "the control projection has not been read",
-            )
-        })?;
+        let accepted = state.accepted.as_mut().ok_or_else(not_read)?;
         if accepted.expired(wall, mono, uncertainty) {
             return Err(stale());
         }
@@ -956,15 +1032,14 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
-    fn every_decision_needs_a_clock_proof() {
+    fn a_routed_decision_needs_a_clock_proof() {
         let memory = world(true, 0x1234);
         publisher(&memory).publish(T, None, || 1_000).unwrap();
-        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = read.clone();
-        memory.hook(StoreOp::Get, NAME, move || {
-            flag.store(true, Ordering::SeqCst)
-        });
         let unproven = Reader::new(memory.clone(), NAME, T, S_CTL, None).unwrap();
+        assert_eq!(
+            code(unproven.current_at(1_000, 0)),
+            "projection_unavailable"
+        );
         assert_eq!(
             code(unproven.poll_at(1_000, 0)),
             "projection_freshness_unproven"
@@ -974,8 +1049,87 @@ pub(in crate::server) mod tests {
             "projection_freshness_unproven"
         );
         assert_eq!(code(unproven.poll()), "projection_freshness_unproven");
-        // Without a proof the reader does not even read the projection.
-        assert!(!read.load(Ordering::SeqCst));
+    }
+
+    fn causal(memory: &Arc<Memory>) -> Reader {
+        Reader::new(memory.clone(), NAME, T, S_CTL, None).unwrap()
+    }
+
+    /// Without a clock proof a pending validation admission is decided by
+    /// the backend's monotonic clock alone: its own budget from the first
+    /// read of its revision, whatever the wall clocks say, never renewed by
+    /// a reread; a new pending witness carries a new budget.
+    #[test]
+    fn a_pending_admission_is_decided_causally_without_a_clock_proof() {
+        let memory = world(false, 0x1234);
+        let pending = pending("backend-t", 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending), || 1_000)
+            .unwrap();
+        let reader = causal(&memory);
+        // Wall time is ignored: a far-past or far-future wall changes nothing.
+        assert_eq!(reader.poll_at(u64::MAX, 100).unwrap(), 2);
+        let projection = reader.current_at(0, 100).unwrap();
+        assert_eq!(projection.pending_operation(), Some(OP));
+        assert_eq!(reader.poll_at(0, 100 + S_CTL - 1).unwrap(), 2);
+        assert!(reader.current_at(0, 100 + S_CTL - 1).is_ok());
+        assert_eq!(code(reader.poll_at(0, 100 + S_CTL)), "projection_stale");
+        assert_eq!(code(reader.current_at(0, 100 + S_CTL)), "projection_stale");
+        // A republished pending witness (a new source read) renews it.
+        publisher(&memory)
+            .publish(T, Some(&pending), || 2_000)
+            .unwrap();
+        assert_eq!(reader.poll_at(0, 200 + S_CTL).unwrap(), 2);
+        assert!(reader.current_at(0, 199 + 2 * S_CTL).is_ok());
+        assert_eq!(
+            code(reader.current_at(0, 200 + 2 * S_CTL)),
+            "projection_stale"
+        );
+    }
+
+    /// Cancellation or revocation withdraws a causal pending admission at
+    /// the first poll that sees it, and that witness stays the regression
+    /// floor: a replayed pending witness cannot bring the admission back.
+    #[test]
+    fn a_non_pending_witness_withdraws_a_causal_admission_for_good() {
+        let memory = world(false, 0x1234);
+        let objects = Objects::new(memory.clone(), SOURCE);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        let replay = memory.raw(NAME).unwrap();
+        let reader = causal(&memory);
+        reader.poll_at(0, 0).unwrap();
+        objects.update(2, |c| c.request_cancel(T, OP, 1)).unwrap();
+        publisher(&memory).publish(T, None, || 2_000).unwrap();
+        assert_eq!(code(reader.poll_at(0, 1)), "projection_freshness_unproven");
+        assert_eq!(
+            code(reader.current_at(0, 1)),
+            "projection_freshness_unproven"
+        );
+        assert_eq!(code(reader.poll_at(0, 2)), "projection_freshness_unproven");
+        memory.set_raw(NAME, &replay);
+        assert_eq!(code(reader.poll_at(0, 3)), "projection_regressed");
+        assert_eq!(
+            code(reader.current_at(0, 3)),
+            "projection_freshness_unproven"
+        );
+        // An altered witness at the accepted revision is also refused.
+        let memory = world(false, 0x1234);
+        publisher(&memory)
+            .publish(T, Some(&pending("backend-t", 0x1234)), || 1_000)
+            .unwrap();
+        let reader = causal(&memory);
+        reader.poll_at(0, 0).unwrap();
+        let mut altered: Value = serde_json::from_slice(&memory.raw(NAME).unwrap()).unwrap();
+        altered["deadline_unix_ms"] = json!(1_000 + S_CTL - 1);
+        memory.set_raw(NAME, &serde_json::to_vec(&altered).unwrap());
+        assert_eq!(code(reader.poll_at(0, 1)), "projection_regressed");
+        // A missing or unreadable projection never extends the old witness.
+        memory.fault(StoreOp::Get, "projection", Fault::Refuse, 0, 1);
+        assert_eq!(code(reader.poll_at(0, 2)), "projection_unavailable");
+        assert!(reader.current_at(0, S_CTL - 1).is_ok());
+        assert_eq!(code(reader.current_at(0, S_CTL)), "projection_stale");
     }
 
     #[test]

@@ -2230,6 +2230,9 @@ struct Readiness {
     route: Route,
     /// What the writer itself answered at the endpoint its readback names.
     served: Served,
+    /// The control-state generation of the pending validation admission the
+    /// publisher wrote for this operation (0 when none was published).
+    projection_generation: u64,
 }
 
 /// The writer's own `/ready` answer, fetched over HTTPS at the internal
@@ -2243,6 +2246,12 @@ pub(super) struct Served {
     fqdn: String,
     /// The epoch the writer's `/ready` reports serving at (`mode: writer`).
     epoch: u64,
+    /// The control generation the writer reports deciding from (0 when it
+    /// reports none).
+    generation: u64,
+    /// The operation of the pending validation admission it reports
+    /// deciding from (`"admission":"pending"`), if any.
+    pending_operation: Option<String>,
 }
 
 impl Served {
@@ -2250,12 +2259,34 @@ impl Served {
     /// internal-only ingress that refuses plain HTTP and whose FQDN is
     /// `<app name>.internal.<environment domain>`; `ready` is that app's
     /// `/ready` body reporting `status: ready`, `mode: writer` and a
-    /// positive epoch. Anything else is no observation.
+    /// positive epoch, and, if present, a numeric `generation` and a pending
+    /// admission naming a 32-hex `operation_id`. Anything else is no
+    /// observation.
     pub(super) fn observe(app_id: &str, app: &Value, ready: &Value) -> Option<Self> {
         let fqdn = Self::fqdn_of(app_id, app)?;
         let epoch = ready.get("epoch")?.as_u64().filter(|e| *e > 0)?;
+        let generation = match ready.get("generation") {
+            None => 0,
+            Some(generation) => generation.as_u64()?,
+        };
+        let pending_operation = match (ready.get("admission"), ready.get("operation_id")) {
+            (None, None) => None,
+            (Some(admission), Some(operation)) => {
+                let operation = operation.as_str().filter(|op| is_hex(op, 32))?;
+                if admission.as_str()? != "pending" {
+                    return None;
+                }
+                Some(operation.to_owned())
+            }
+            _ => return None,
+        };
         (ready.get("status")?.as_str()? == "ready" && ready.get("mode")?.as_str()? == "writer")
-            .then_some(Self { fqdn, epoch })
+            .then_some(Self {
+                fqdn,
+                epoch,
+                generation,
+                pending_operation,
+            })
     }
 
     /// The production observation: one ARM readback of `app_id`
@@ -2373,7 +2404,18 @@ impl Served {
         Self {
             fqdn: fqdn.to_owned(),
             epoch,
+            generation: 0,
+            pending_operation: None,
         }
+    }
+
+    /// [`Self::for_test`] echoing a pending admission of `operation` at
+    /// control generation `generation`.
+    #[cfg(test)]
+    pub(super) fn pending_for_test(mut self, operation: &str, generation: u64) -> Self {
+        self.generation = generation;
+        self.pending_operation = Some(operation.to_owned());
+        self
     }
 }
 
@@ -2391,8 +2433,12 @@ pub(super) struct Proof {
 /// ITEM-010: proves the writer serves the seeded lineage at the current
 /// epoch, its first archive checkpoint is the authority head, exactly one
 /// revision of the operation's writer is active and the required policy
-/// generation is applied. Without a qualified clock proof (OD-005) the
-/// freshness of the published state cannot be proven, so it refuses first.
+/// generation is applied. Its freshness is either a qualified clock proof
+/// (OD-005, which nothing outside tests supplies) or, for this create's
+/// unrouted tenant, causal: the writer itself reports deciding from the
+/// pending validation admission of exactly this operation at a control
+/// generation at least the one published for it. Anything else refuses
+/// first with `projection_freshness_unproven`.
 fn prove(
     ops: &Operations,
     authority: &AuthorityStore,
@@ -2400,11 +2446,16 @@ fn prove(
     readiness: &Readiness,
     clock: Option<&projection::ClockProof>,
 ) -> Result<Proof, ApiError> {
-    if clock.is_none() {
+    let served = &readiness.served;
+    let causal = served.pending_operation.as_deref() == Some(intent.operation_id.as_str())
+        && readiness.projection_generation > 0
+        && served.generation >= readiness.projection_generation;
+    if clock.is_none() && !causal {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "projection_freshness_unproven",
-            "no qualified clock proof covers the readiness observation",
+            "neither a qualified clock proof nor the writer's echo of this \
+             operation's pending admission covers the readiness observation",
         ));
     }
     let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
@@ -2438,7 +2489,7 @@ fn prove(
     let route_digest = control_state::route_digest(route);
     let digest = sha256_hex(
         format!(
-            "vlite.readiness/3\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            "vlite.readiness/4\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
             intent.operation_id,
             record.lineage,
             record.epoch,
@@ -2449,6 +2500,8 @@ fn prove(
             readiness.policy_generation_observed,
             route_digest,
             readiness.served.fqdn,
+            if clock.is_some() { "clock" } else { "causal" },
+            readiness.served.generation,
         )
         .as_bytes(),
     );
