@@ -689,16 +689,17 @@ impl Follower {
         let refused = || {
             error(
                 "reader_apply_reseed_required",
-                "rollover requires a nonregressing full baseline of the same claim",
+                "rollover requires an authoritative nonregressing full baseline",
             )
         };
         let head = authority.record.head.as_ref().ok_or_else(refused)?;
         let identity = state.ha.as_ref().ok_or_else(refused)?;
         identity.check_scope(&state.manifest.installation_id, &authority.record)?;
         if authority.record.phase != Phase::Serving
-            || authority.record.epoch != identity.epoch
-            || authority.record.writer_id.as_ref() != Some(&identity.writer_id)
-            || head.epoch != identity.epoch
+            || authority.record.epoch < identity.epoch
+            || (authority.record.epoch == identity.epoch
+                && authority.record.writer_id.as_ref() != Some(&identity.writer_id))
+            || head.epoch != authority.record.epoch
             || head.sequence < self.progress.applied().0
         {
             return Err(refused());
@@ -706,6 +707,25 @@ impl Follower {
         if let Some(target) = &self.config.enrollment_target {
             target.resolve(&self.sets, Some(authority))?;
         }
+        let selected_identity = HaIdentity {
+            writer_id: authority.record.writer_id.clone().ok_or_else(refused)?,
+            epoch: authority.record.epoch,
+            scope_id: identity.scope_id.clone(),
+            lineage: identity.lineage.clone(),
+        };
+        // A successor's full file must cover both the served high-water mark
+        // and the predecessor head fenced into its authority base.
+        let baseline_floor = if selected_identity.epoch > identity.epoch {
+            self.progress.applied().0.max(
+                authority
+                    .record
+                    .base
+                    .as_ref()
+                    .map_or(0, |base| base.sequence),
+            )
+        } else {
+            self.progress.applied().0
+        };
         let pin = if self.config.isolated_pins {
             self.sets.pin_reader(&head.set_id, &self.pin_reason, now)?
         } else {
@@ -733,9 +753,9 @@ impl Follower {
             let ha = fetched.ha.as_ref().ok_or_else(refused)?;
             if fetched.record.manifest_sha256 != head.manifest_sha256
                 || fetched.manifest.installation_id != state.manifest.installation_id
-                || ha != identity
+                || ha != &selected_identity
                 || fetched.manifest.source_lineage != state.manifest.source_lineage
-                || fetched.manifest.database.commits < self.progress.applied().0
+                || fetched.manifest.database.commits < baseline_floor
             {
                 return Err(refused());
             }
@@ -872,7 +892,7 @@ impl Follower {
             let authority = self.sets.read_authority()?;
             if authority
                 .as_ref()
-                .and_then(|a| a.record.head.as_ref())
+                .and_then(|a| a.record.head.as_ref().or(a.record.base.as_ref()))
                 .is_some_and(|head| head.set_id != state.record.set_id)
             {
                 return match self.rollover(
