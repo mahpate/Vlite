@@ -8,7 +8,10 @@
 //! checks. The result equals replaying the same bodies with
 //! [`GraphState::apply_at`]; anything a canonical writer cannot produce is
 //! rejected. Gap 4: a temporal edge's `PutEdge` also restates its revision,
-//! which only a snapshot accepts, so the edge keeps it.
+//! which only a snapshot accepts, so the edge keeps it. A file with
+//! `FLAG_GRAPH_REVISIONS` restates every other node or edge revision below
+//! the snapshot sequence with a `NodeRevision`/`EdgeRevision` entry directly
+//! after it, so offline compaction keeps revisions exact.
 
 use super::super::codec::TemporalEntry;
 use super::*;
@@ -259,6 +262,43 @@ impl GraphState {
                 })?;
                 graph.segments.insert(edge_id, segments);
                 self.temporal = true;
+                Ok(Phase::Edges)
+            }
+            // A restated revision below the snapshot sequence directly
+            // follows its node or edge, before any deadline.
+            GraphEntry::NodeRevision { node_id, revision }
+                if phase == Phase::Nodes
+                    && revision < sequence
+                    && graph.node_expiry.get(node_id).is_none() =>
+            {
+                let node = graph
+                    .nodes
+                    .last_entry()
+                    .filter(|last| *last.key() == node_id)
+                    .ok_or(NON_CANONICAL)?
+                    .into_mut();
+                if node.revision != sequence {
+                    return Err(NON_CANONICAL);
+                }
+                node.revision = revision;
+                Ok(Phase::Nodes)
+            }
+            GraphEntry::EdgeRevision { edge_id, revision }
+                if phase == Phase::Edges
+                    && revision < sequence
+                    && !graph.segments.contains_key(&edge_id)
+                    && graph.edge_expiry.get(edge_id).is_none() =>
+            {
+                let edge = graph
+                    .edges
+                    .last_entry()
+                    .filter(|last| *last.key() == edge_id)
+                    .ok_or(NON_CANONICAL)?
+                    .into_mut();
+                if edge.revision != sequence {
+                    return Err(NON_CANONICAL);
+                }
+                edge.revision = revision;
                 Ok(Phase::Edges)
             }
             // Gap 3: a deadline directly follows the entity it belongs to.
@@ -914,5 +954,89 @@ mod tests {
             Some(5)
         );
         assert_eq!(built, replayed(50, &snapshot_bodies(&state, usize::MAX)));
+    }
+
+    /// `FLAG_GRAPH_REVISIONS`: a restated revision directly follows its
+    /// entity (before its deadline), is below the snapshot sequence, and
+    /// appears only in snapshots.
+    #[test]
+    fn snapshot_revisions_directly_follow_their_entity() {
+        let mut state = GraphState::new();
+        add_schema_graph(&mut state);
+        add_deadlines(&mut state);
+        let entries = snapshot_bodies(&state, usize::MAX)[0].entries.clone();
+        let at =
+            |wanted: &dyn Fn(&GraphEntry) -> bool| entries.iter().position(wanted).unwrap() + 1;
+        let node2 =
+            at(&|e| matches!(e, GraphEntry::PutNode { node_id, .. } if *node_id == NodeId(2)));
+        let edge = at(&|e| matches!(e, GraphEntry::PutEdge { .. }));
+        let GraphEntry::PutEdge { edge_id, .. } = entries[edge - 1] else {
+            unreachable!()
+        };
+        let node_revision = |id, revision| GraphEntry::NodeRevision {
+            node_id: NodeId(id),
+            revision,
+        };
+        let edge_revision = |revision| GraphEntry::EdgeRevision { edge_id, revision };
+        let with = |inserts: &[(usize, GraphEntry)]| {
+            let mut changed = entries.clone();
+            for (index, entry) in inserts.iter().rev() {
+                changed.insert(*index, entry.clone());
+            }
+            vec![GraphBody {
+                graph_id: GraphId(1),
+                entries: changed,
+            }]
+        };
+        let canonical = with(&[(node2, node_revision(2, 7)), (edge, edge_revision(9))]);
+        let built = GraphState::from_snapshot(50, canonical.clone()).unwrap();
+        let graph = built.graph(GraphId(1)).unwrap();
+        assert_eq!(graph.node(NodeId(2)).unwrap().revision, 7);
+        assert_eq!(graph.edge(edge_id).unwrap().revision, 9);
+        assert_eq!(
+            graph.node_expiry(NodeId(2)),
+            Some(5),
+            "deadline still loads"
+        );
+        let cases: Vec<(&str, Vec<GraphBody>)> = vec![
+            (
+                "revision at the sequence",
+                with(&[(node2, node_revision(2, 50))]),
+            ),
+            ("zero revision", with(&[(node2, node_revision(2, 0))])),
+            (
+                "repeated revision",
+                with(&[(node2, node_revision(2, 7)), (node2, node_revision(2, 6))]),
+            ),
+            (
+                "revision of another node",
+                with(&[(node2, node_revision(1, 7))]),
+            ),
+            (
+                "revision after its deadline",
+                with(&[(node2 + 1, node_revision(2, 7))]),
+            ),
+            (
+                "node revision among edges",
+                with(&[(edge, node_revision(2, 7))]),
+            ),
+            (
+                "edge revision among nodes",
+                with(&[(node2, edge_revision(9))]),
+            ),
+            (
+                "revision before any entity",
+                with(&[(1, node_revision(2, 7))]),
+            ),
+        ];
+        for (name, bodies) in cases {
+            assert!(
+                GraphState::from_snapshot(50, bodies).is_err(),
+                "accepted: {name}"
+            );
+        }
+        // Replay (op 12) never accepts a restated revision.
+        let mut replay = GraphState::new();
+        assert!(replay.apply_at(50, &canonical[0], true).is_err());
     }
 }

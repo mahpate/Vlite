@@ -31,7 +31,10 @@ use crate::server::{
     gateway_mode::{flags, utf8},
 };
 
-const USAGE: &str = "vlite-server maintenance freeze|run|abort|discard|finalize|status --target-file <json> [--shared-key-file <path>] --operation-id <32 lowercase hex> [freeze only, both required: --expected-epoch <n> --expected-revision <32 lowercase hex>] [run, abort, finalize: --database <path>] [run only: --writer-stopped confirmed (required) --admin-dir <dir> --work-dir <dir on the database volume> --window HH:MM-HH:MM (UTC)] [discard only: --acknowledge-unarchived-loss discard (required)]";
+const USAGE: &str = "vlite-server maintenance freeze|run|abort|discard|finalize|status --target-file <json> [--shared-key-file <path>] --operation-id <32 lowercase hex> [freeze only, both required: --expected-epoch <n> --expected-revision <32 lowercase hex>] [run, abort, finalize: --database <path>] [run only: --writer-stopped confirmed (required) --admin-dir <dir> --work-dir <dir on the database volume> --window HH:MM-HH:MM (UTC)] [discard only: --acknowledge-unarchived-loss discard (required)]; or: vlite-server maintenance scheduled --target-file <json> [--shared-key-file <path>] --database <path> --window HH:MM-HH:MM (UTC) [--admin-dir <dir>] [--work-dir <dir>] [--stop-timeout-seconds <n, default 900>] [--claim-timeout-seconds <n, default 900>] [--min-interval-hours <n, default 20>]";
+const SCHEDULE_SCHEMA: &str = "vlite.maintenance-schedule/1";
+/// Seconds between probes while a scheduled run waits on the writer.
+const POLL_SECONDS: u64 = 5;
 const JOURNAL_SCHEMA: &str = "vlite.maintenance-journal/1";
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 
@@ -160,7 +163,7 @@ fn maintenance_command_with(
         .filter(|verb| {
             matches!(
                 *verb,
-                "freeze" | "run" | "abort" | "discard" | "finalize" | "status"
+                "freeze" | "run" | "abort" | "discard" | "finalize" | "status" | "scheduled"
             )
         })
         .unwrap_or("invalid")
@@ -169,8 +172,11 @@ fn maintenance_command_with(
         let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {USAGE}");
         if verb == "invalid" {
             return Err(usage(
-                "the verb must be freeze, run, abort, discard, finalize or status",
+                "the verb must be freeze, run, abort, discard, finalize, status or scheduled",
             ));
+        }
+        if verb == "scheduled" {
+            return scheduled_command(&args[1..], connect, &now_ms);
         }
         let mut allowed = vec!["--target-file", "--shared-key-file", "--operation-id"];
         match verb.as_str() {
@@ -282,6 +288,325 @@ fn maintenance_command_with(
 
 type Window = (u32, u32);
 
+/// The schedule pointer beside the journals: the operation the cron job
+/// last started, so a later execution resumes it instead of starting
+/// another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Schedule {
+    schema: String,
+    operation_id: String,
+    started_unix_ms: u64,
+}
+
+struct ScheduleOptions {
+    database: PathBuf,
+    admin: Option<PathBuf>,
+    work: Option<PathBuf>,
+    window: Window,
+    stop_timeout: u64,
+    claim_timeout: u64,
+    min_interval_ms: u64,
+}
+
+/// `maintenance scheduled`: one cron execution of the ACA maintenance job.
+/// Inside the window, with a writer serving and no recent operation, it
+/// freezes the authority (the serving writer fences itself, drains and
+/// exits; its restarts refuse while the handoff is `Frozen`), waits until
+/// the writer's exclusive database lock is free, compacts and installs the
+/// candidate (`Ready`), waits for the restarted writer to claim it and
+/// finalizes. Any execution resumes an unfinished operation, also outside
+/// the window, so a crash or timeout is recovered by the next one.
+fn scheduled_command(
+    args: &[OsString],
+    connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,
+    now_ms: &impl Fn() -> u64,
+) -> Result<Value, String> {
+    let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {USAGE}");
+    let mut values = flags(
+        args,
+        &[
+            "--target-file",
+            "--shared-key-file",
+            "--database",
+            "--window",
+            "--admin-dir",
+            "--work-dir",
+            "--stop-timeout-seconds",
+            "--claim-timeout-seconds",
+            "--min-interval-hours",
+        ],
+        USAGE,
+    )?;
+    let mut required = |name: &str| {
+        values
+            .remove(name)
+            .ok_or_else(|| usage(&format!("{name} is required")))
+    };
+    let target = PathBuf::from(required("--target-file")?);
+    let database = PathBuf::from(required("--database")?);
+    let window = parse_window(&utf8("--window", required("--window")?)?)
+        .ok_or_else(|| usage("--window must be HH:MM-HH:MM"))?;
+    let mut number = |name: &str, default: u64| {
+        values
+            .remove(name)
+            .map(|value| {
+                utf8(name, value)?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n <= 7 * 24 * 3600)
+                    .ok_or_else(|| usage(&format!("{name} must be a number up to one week")))
+            })
+            .unwrap_or(Ok(default))
+    };
+    let stop_timeout = number("--stop-timeout-seconds", 900)?;
+    let claim_timeout = number("--claim-timeout-seconds", 900)?;
+    let min_interval_ms = number("--min-interval-hours", 20)? * 3_600_000;
+    let options = ScheduleOptions {
+        admin: values.remove("--admin-dir").map(PathBuf::from),
+        work: values.remove("--work-dir").map(PathBuf::from),
+        database,
+        window,
+        stop_timeout,
+        claim_timeout,
+        min_interval_ms,
+    };
+    let key = values.remove("--shared-key-file").map(PathBuf::from);
+    let store = connect(&target, key.as_deref())?.store;
+    scheduled(store, &options, now_ms)
+}
+
+/// Waits (polling) until `probe` holds or `timeout` seconds pass.
+fn wait_until(
+    timeout: u64,
+    mut probe: impl FnMut() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    loop {
+        if probe()? {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(POLL_SECONDS));
+    }
+}
+
+/// Whether no process holds the database's OS lock (a stopped writer).
+/// The probe takes and drops the same exclusive lock a writer holds.
+fn writer_released(database: &Path) -> Result<bool, String> {
+    if !present(database)? {
+        return Err(fail(
+            "maintenance_state_conflict",
+            format!("no database file exists at {}", database.display()),
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(database)
+        .map_err(io("open the database for the lock probe"))?;
+    match file.try_lock() {
+        Ok(()) => {
+            file.unlock().map_err(io("release the lock probe"))?;
+            Ok(true)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(io("probe the database lock")(error)),
+    }
+}
+
+fn scheduled(
+    store: AuthorityStore,
+    options: &ScheduleOptions,
+    now_ms: &impl Fn() -> u64,
+) -> Result<Value, String> {
+    // One scheduled execution at a time per database (overlapping cron
+    // executions); the lock file lives on the database volume.
+    let run_lock = suffixed(&options.database, ".maintenance.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&run_lock)
+        .map_err(io("open the scheduled-run lock"))?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Ok(json!({"scheduled": "skipped", "reason": "another_execution_running"}));
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(io("take the scheduled-run lock")(error));
+        }
+    }
+    let objects = store.objects();
+    let key = format!("{}maintenance/scheduled.json", store.prefix());
+    let pointer = match objects.get(&key, MAX_JOURNAL_BYTES) {
+        Ok(blob) => Some((
+            serde_json::from_slice::<Schedule>(&blob.bytes)
+                .ok()
+                .filter(|s| s.schema == SCHEDULE_SCHEMA)
+                .ok_or_else(|| {
+                    fail(
+                        "maintenance_journal_invalid",
+                        "the schedule pointer is unreadable",
+                    )
+                })?,
+            blob.etag,
+        )),
+        Err(StoreError::NotFound) => None,
+        Err(error) => {
+            return Err(fail(
+                "maintenance_journal_unavailable",
+                format!("cannot read the schedule pointer ({error:?})"),
+            ));
+        }
+    };
+    let job = |store: AuthorityStore, op: String| Job {
+        log: Log::new(&store, &op),
+        store,
+        op,
+    };
+    // An unfinished operation is resumed whatever the time.
+    if let Some((schedule, _)) = &pointer
+        && let Some((journal, _)) = Log::new(&store, &schedule.operation_id).read()?
+        && !matches!(journal.step, Step::Finalized | Step::Discarded)
+    {
+        let job = job(store, schedule.operation_id.clone());
+        return drive(&job, journal, options, "resumed");
+    }
+    let now = now_ms();
+    if !in_window(options.window, now) {
+        return Ok(json!({"scheduled": "skipped", "reason": "outside_window"}));
+    }
+    if let Some((schedule, _)) = &pointer
+        && now.saturating_sub(schedule.started_unix_ms) < options.min_interval_ms
+    {
+        return Ok(
+            json!({"scheduled": "skipped", "reason": "recently_maintained",
+            "operation_id": schedule.operation_id}),
+        );
+    }
+    let observed = store.read().map_err(describe)?;
+    let record = &observed.record;
+    if record.maintenance.is_some() {
+        return Err(fail(
+            "maintenance_state_conflict",
+            "the authority holds a maintenance handoff the schedule did not start; recover it with its operation id",
+        ));
+    }
+    if record.writer_id.is_none()
+        || record.writer_profile.is_some()
+        || (record.base.is_none() && record.head.is_none())
+    {
+        return Ok(json!({"scheduled": "skipped", "reason": "no_serving_archived_writer"}));
+    }
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| fail("internal_error", "no randomness"))?;
+    let op = sha_hex(&bytes)[..32].to_owned();
+    let schedule = Schedule {
+        schema: SCHEDULE_SCHEMA.into(),
+        operation_id: op.clone(),
+        started_unix_ms: now,
+    };
+    let body = serde_json::to_vec(&schedule).expect("schedule encodes");
+    let cond = match &pointer {
+        Some((_, etag)) => Cond::Match(etag),
+        None => Cond::Create,
+    };
+    match objects.put(&key, &body, cond) {
+        Ok(_) => {}
+        Err(StoreError::Conflict) => {
+            return Err(fail(
+                "maintenance_journal_conflict",
+                "another execution changed the schedule pointer; rerun to resume from it",
+            ));
+        }
+        Err(StoreError::Unknown(_)) => match objects.get(&key, MAX_JOURNAL_BYTES) {
+            Ok(blob) if blob.bytes == body => {}
+            _ => {
+                return Err(fail(
+                    "maintenance_unresolved",
+                    "the schedule pointer update could not be confirmed; rerun to resume",
+                ));
+            }
+        },
+        Err(error) => {
+            return Err(fail(
+                "maintenance_journal_unavailable",
+                format!("cannot write the schedule pointer ({error:?})"),
+            ));
+        }
+    }
+    let (epoch, revision) = (record.epoch, record.revision.clone());
+    let job = job(store, op);
+    // A refused freeze (a racing archive moved the revision) is retried
+    // against a fresh read by `drive`; the journal already exists.
+    if let Err(error) = job.freeze(epoch, &revision)
+        && !error.starts_with("maintenance_freeze_refused")
+    {
+        return Err(error);
+    }
+    let (journal, _) = job.journal()?;
+    drive(&job, journal, options, "started")
+}
+
+/// Advances a scheduled operation as far as the writer allows.
+fn drive(
+    job: &Job,
+    journal: Journal,
+    options: &ScheduleOptions,
+    scheduled: &str,
+) -> Result<Value, String> {
+    let database = &options.database;
+    let finish = |mut report: Value, stage: &str| {
+        report["scheduled"] = json!(scheduled);
+        report["stage"] = json!(stage);
+        Ok(report)
+    };
+    let (observed, state) = job.handoff()?;
+    if state.is_none() && journal.step == Step::Frozen {
+        // The journal landed but the freeze did not: retry it against the
+        // same serving epoch, or give the operation up if the authority
+        // moved on (nothing was fenced or touched).
+        if observed.record.epoch.checked_add(1) == Some(journal.frozen_epoch)
+            && observed.record.writer_id.is_some()
+        {
+            job.freeze(observed.record.epoch, &observed.record.revision)?;
+        } else {
+            let (mut journal, etag) = job.journal()?;
+            journal.step = Step::Discarded;
+            job.log.write(&mut journal, Some(&etag))?;
+            return job.report(&journal).and_then(|r| finish(r, "abandoned"));
+        }
+    }
+    let (_, state) = job.handoff()?;
+    if state == Some(MaintenanceState::Frozen) {
+        if !wait_until(options.stop_timeout, || writer_released(database))? {
+            return Err(fail(
+                "maintenance_writer_running",
+                "the fenced writer still holds the database lock; the next execution resumes, or abort",
+            ));
+        }
+        let work = options
+            .work
+            .clone()
+            .unwrap_or_else(|| suffixed(database, &format!(".maintenance-{}", job.op)));
+        job.run(database, &work, options.admin.as_deref())?;
+    }
+    let (journal, _) = job.journal()?;
+    if matches!(journal.step, Step::Finalized | Step::Discarded) {
+        return job.report(&journal).and_then(|r| finish(r, "done"));
+    }
+    let consumed = wait_until(options.claim_timeout, || Ok(job.handoff()?.1.is_none()))?;
+    if !consumed {
+        return job.status().and_then(|r| finish(r, "awaiting_writer"));
+    }
+    job.finalize(database).and_then(|r| finish(r, "finalized"))
+}
+
 fn parse_window(text: &str) -> Option<Window> {
     let minute = |part: &str| {
         let (h, m) = part.split_once(':')?;
@@ -310,6 +635,106 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Regular-file presence; anything else at the path refuses.
+/// `path` with every existing ancestor resolved (symlinks and aliases
+/// followed), so overlap checks compare real locations.
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(io("resolve a path"))?;
+    let mut rest = Vec::new();
+    let mut at = absolute.as_path();
+    loop {
+        match std::fs::canonicalize(at) {
+            Ok(mut real) => {
+                for part in rest.iter().rev() {
+                    real.push(part);
+                }
+                return Ok(real);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = at.file_name().ok_or_else(|| {
+                    fail(
+                        "invalid_arguments",
+                        format!("{} cannot be resolved", path.display()),
+                    )
+                })?;
+                rest.push(name.to_os_string());
+                at = at.parent().ok_or_else(|| {
+                    fail(
+                        "invalid_arguments",
+                        format!("{} cannot be resolved", path.display()),
+                    )
+                })?;
+            }
+            Err(error) => return Err(io("resolve a path")(error)),
+        }
+    }
+}
+
+/// Refuses a work directory that is, contains or lies inside the database,
+/// its preserved original or the admin directory: the job clears its work
+/// directory, which must never reach data it does not own.
+fn check_work(
+    work: &Path,
+    database: &Path,
+    original: &Path,
+    admin: Option<&Path>,
+) -> Result<(), String> {
+    let work = resolve(work)?;
+    let mut guarded = vec![resolve(database)?, resolve(original)?];
+    if let Some(admin) = admin {
+        guarded.push(resolve(admin)?);
+    }
+    let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    for other in &guarded {
+        let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+        if overlaps(&work, other) || (cfg!(windows) && overlaps(&fold(&work), &fold(other))) {
+            return Err(fail(
+                "invalid_arguments",
+                format!(
+                    "--work-dir {} overlaps {}; use a directory of its own",
+                    work.display(),
+                    other.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+const WORK_MARKER: &str = ".vlite-maintenance-work";
+
+/// Empties the work directory, but only one this operation created (it
+/// holds the operation's marker); `recreate` leaves a fresh marked one.
+/// An unmarked existing directory is refused, never erased.
+fn reset_work(work: &Path, op: &str, recreate: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(work) {
+        Ok(metadata) => {
+            let owned = metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && std::fs::read(work.join(WORK_MARKER)).is_ok_and(|m| m == op.as_bytes());
+            if !owned {
+                return Err(fail(
+                    "maintenance_work_dir_unowned",
+                    format!(
+                        "{} exists and was not created by this operation; remove it or choose another --work-dir",
+                        work.display()
+                    ),
+                ));
+            }
+            std::fs::remove_dir_all(work).map_err(io("clear the work directory"))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io("inspect the work directory")(error)),
+    }
+    if recreate {
+        if let Some(parent) = work.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(io("create the work directory"))?;
+        }
+        std::fs::create_dir(work).map_err(io("create the work directory"))?;
+        std::fs::write(work.join(WORK_MARKER), op).map_err(io("mark the work directory"))?;
+    }
+    Ok(())
+}
+
 fn present(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(true),
@@ -482,6 +907,8 @@ impl Job {
 
     fn run(&self, database: &Path, work: &Path, admin: Option<&Path>) -> Result<Value, String> {
         let (mut journal, mut etag) = self.journal()?;
+        let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
+        check_work(work, database, &original, admin)?;
         let (observed, state) = self.handoff()?;
         match (state, journal.step) {
             (Some(MaintenanceState::Ready), Step::Ready | Step::Aborted) => {
@@ -499,7 +926,7 @@ impl Job {
                 journal.step = Step::Ready;
                 journal.outcome = Some(MaintenanceOutcome::Compacted);
                 self.log.write(&mut journal, Some(&etag))?;
-                let _ = std::fs::remove_dir_all(work);
+                let _ = reset_work(work, &self.op, false);
                 return self.report(&journal);
             }
             (
@@ -514,7 +941,6 @@ impl Job {
             }
         }
         let lineage = observed.record.lineage.clone();
-        let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
         let candidate = work.join("candidate.vlite");
         let parent = database
             .parent()
@@ -539,12 +965,7 @@ impl Job {
             journal.source = Some(source.clone());
             journal.step = Step::Compacting;
             etag = self.log.write(&mut journal, Some(&etag))?;
-            match std::fs::remove_dir_all(work) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io("clear the work directory")(error)),
-            }
-            std::fs::create_dir_all(work).map_err(io("create the work directory"))?;
+            reset_work(work, &self.op, true)?;
             let report = match crate::maintenance::compact_identity_preserving(
                 database,
                 work.join("staging"),
@@ -555,7 +976,7 @@ impl Job {
                 Err(crate::maintenance::IdentityPreservingCompactionError::SpaceNotReclaimed {
                     ..
                 }) => {
-                    let _ = std::fs::remove_dir_all(work);
+                    let _ = reset_work(work, &self.op, false);
                     return self.hand_off_original(
                         database,
                         &mut journal,
@@ -632,7 +1053,7 @@ impl Job {
         journal.step = Step::Ready;
         journal.outcome = Some(MaintenanceOutcome::Compacted);
         self.log.write(&mut journal, Some(&etag))?;
-        let _ = std::fs::remove_dir_all(work);
+        let _ = reset_work(work, &self.op, false);
         self.report(&journal)
     }
 
@@ -708,7 +1129,7 @@ impl Job {
             sync_directory(parent).map_err(io("sync the database directory"))?;
         }
         let work = suffixed(database, &format!(".maintenance-{}", self.op));
-        let _ = std::fs::remove_dir_all(work);
+        let _ = reset_work(&work, &self.op, false);
         self.hand_off_original(database, &mut journal, &etag, &lineage, "aborted")
     }
 
@@ -772,8 +1193,17 @@ impl Job {
     }
 
     fn status(&self) -> Result<Value, String> {
-        let (journal, _) = self.journal()?;
-        self.report(&journal)
+        match self.log.read()? {
+            Some((journal, _)) => self.report(&journal),
+            // Before freeze: report the authority so the operator can read
+            // the epoch and revision freeze expects.
+            None => {
+                let observed = self.store.read().map_err(describe)?;
+                let mut authority = summary(&observed.record);
+                authority["maintenance"] = json!(observed.record.maintenance);
+                Ok(json!({"operation_id": self.op, "journal": null, "authority": authority}))
+            }
+        }
     }
 }
 

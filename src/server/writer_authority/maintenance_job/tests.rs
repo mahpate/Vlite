@@ -352,3 +352,269 @@ fn an_unconfirmed_journal_write_resolves_by_readback_or_refuses() {
         }
     }
 }
+
+fn schedule_options(database: &Path, admin: Option<&Path>) -> ScheduleOptions {
+    ScheduleOptions {
+        database: database.to_path_buf(),
+        admin: admin.map(Path::to_path_buf),
+        work: None,
+        window: parse_window("11:00-13:00").unwrap(),
+        stop_timeout: 0,
+        claim_timeout: 0,
+        min_interval_ms: 20 * 3_600_000,
+    }
+}
+
+fn tick(env: &Env, options: &ScheduleOptions, at: u64) -> Result<Value, String> {
+    scheduled(attached(env).store, options, &|| at)
+}
+
+fn pointer(env: &Env) -> Option<Schedule> {
+    let store = attached(env).store;
+    let key = format!("{}maintenance/scheduled.json", store.prefix());
+    store
+        .objects()
+        .get(&key, MAX_JOURNAL_BYTES)
+        .ok()
+        .map(|blob| serde_json::from_slice(&blob.bytes).unwrap())
+}
+
+#[test]
+fn scheduled_waits_for_the_writer_then_compacts_and_finalizes() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let admin = admin_dir(&env);
+    let admin_before = admin_digest(&admin).unwrap();
+    let lineage = crate::maintenance::inspect_detail(&database)
+        .unwrap()
+        .lineage;
+    let before = std::fs::metadata(&database).unwrap().len();
+    let options = schedule_options(&database, Some(&admin));
+    // The fenced writer has not exited yet: it still holds the lock.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&database)
+        .unwrap();
+    held.try_lock().unwrap();
+    let error = tick(&env, &options, NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_writer_running", "{error}");
+    let frozen = store.read().unwrap().record;
+    assert_eq!(
+        frozen.maintenance.as_ref().map(|m| m.state),
+        Some(MaintenanceState::Frozen)
+    );
+    assert!(frozen.writer_id.is_none(), "the serving writer is fenced");
+    drop(held);
+    assert_eq!(std::fs::metadata(&database).unwrap().len(), before);
+    // The next execution resumes, outside the window too, and installs
+    // the candidate; the restarted writer has not claimed it yet.
+    let ready = tick(&env, &options, NOON + 6 * 3_600_000).unwrap();
+    assert_eq!(ready["scheduled"], "resumed");
+    assert_eq!(ready["stage"], "awaiting_writer");
+    assert_eq!(ready["journal"]["step"], "ready");
+    let op = pointer(&env).unwrap().operation_id;
+    assert_eq!(ready["journal"]["operation_id"], op.as_str());
+    start_writer(&env, &database);
+    let done = tick(&env, &options, NOON + 7 * 3_600_000).unwrap();
+    assert_eq!(done["stage"], "finalized", "{done}");
+    assert!(done["journal"]["reclaimed_bytes"].as_u64().unwrap() > 0);
+    assert!(std::fs::metadata(&database).unwrap().len() < before);
+    assert_eq!(admin_digest(&admin).unwrap(), admin_before);
+    assert_eq!(
+        crate::maintenance::inspect_detail(&database)
+            .unwrap()
+            .lineage,
+        lineage
+    );
+    assert_eq!(env.pins(), 0, "no archived base was restored");
+    // Inside the window but within the minimum interval: nothing starts.
+    let again = tick(&env, &options, NOON + 3_600_000 / 2).unwrap();
+    assert_eq!(again["reason"], "recently_maintained");
+    assert_eq!(pointer(&env).unwrap().operation_id, op);
+    assert!(store.read().unwrap().record.maintenance.is_none());
+}
+
+#[test]
+fn scheduled_skips_or_refuses_without_touching_the_authority() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    let outside = tick(&env, &options, NOON + 6 * 3_600_000).unwrap();
+    assert_eq!(outside["reason"], "outside_window");
+    // Another execution holds the run lock.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(suffixed(&database, ".maintenance.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let busy = tick(&env, &options, NOON).unwrap();
+    assert_eq!(busy["reason"], "another_execution_running");
+    drop(lock);
+    let serving = store.read().unwrap().record;
+    assert!(serving.maintenance.is_none() && serving.writer_id.is_some());
+    assert!(pointer(&env).is_none());
+    // An operator's handoff is not adopted by the schedule.
+    freeze(&env).unwrap();
+    let error = tick(&env, &options, NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_state_conflict", "{error}");
+    assert_eq!(
+        cmd(&env, "status", &[]).unwrap()["journal"]["step"],
+        "frozen"
+    );
+    // The CLI form parses the same options and refuses an operation id.
+    let target = env.dir.path().join("target.json");
+    let mut args: Vec<OsString> = vec![
+        "scheduled".into(),
+        "--target-file".into(),
+        target.into_os_string(),
+        "--database".into(),
+        database.clone().into_os_string(),
+        "--window".into(),
+        "11:00-13:00".into(),
+        "--stop-timeout-seconds".into(),
+        "0".into(),
+    ];
+    let error = maintenance_command_with(&args, |_, _| Ok(attached(&env)), || NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_state_conflict", "{error}");
+    args.extend(["--operation-id".into(), OP.into()]);
+    let error = maintenance_command_with(&args, |_, _| Ok(attached(&env)), || NOON).unwrap_err();
+    assert_eq!(code(&error), "invalid_arguments", "{error}");
+}
+
+/// The execution crashed after journaling and recording the pointer but
+/// before the freeze landed.
+fn crashed_before_freeze(env: &Env, frozen_epoch: u64) -> String {
+    let store = attached(env).store;
+    let op = "0123456789abcdef0123456789abcdef".to_owned();
+    let mut journal = Journal {
+        schema: JOURNAL_SCHEMA.into(),
+        operation_id: op.clone(),
+        step: Step::Frozen,
+        frozen_epoch,
+        source: None,
+        candidate: None,
+        admin_sha256: None,
+        outcome: None,
+        reclaimed_bytes: None,
+        updated_unix_ms: 0,
+    };
+    Log::new(&store, &op).write(&mut journal, None).unwrap();
+    let schedule = Schedule {
+        schema: SCHEDULE_SCHEMA.into(),
+        operation_id: op.clone(),
+        started_unix_ms: NOON,
+    };
+    store
+        .objects()
+        .put(
+            &format!("{}maintenance/scheduled.json", store.prefix()),
+            &serde_json::to_vec(&schedule).unwrap(),
+            Cond::Create,
+        )
+        .unwrap();
+    op
+}
+
+#[test]
+fn scheduled_recovers_an_execution_that_crashed_before_the_freeze() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    let epoch = store.read().unwrap().record.epoch;
+    crashed_before_freeze(&env, epoch + 1);
+    let ready = tick(&env, &options, NOON).unwrap();
+    assert_eq!(ready["scheduled"], "resumed");
+    assert_eq!(ready["journal"]["step"], "ready", "{ready}");
+
+    // A journal whose freeze can no longer apply is abandoned untouched.
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    let before = store.read().unwrap().record;
+    crashed_before_freeze(&env, before.epoch + 5);
+    let abandoned = tick(&env, &options, NOON).unwrap();
+    assert_eq!(abandoned["stage"], "abandoned");
+    assert_eq!(abandoned["journal"]["step"], "discarded");
+    let after = store.read().unwrap().record;
+    assert_eq!(
+        (after.epoch, after.revision),
+        (before.epoch, before.revision)
+    );
+    assert!(
+        !suffixed(
+            &database,
+            ".pre-maintenance-0123456789abcdef0123456789abcdef"
+        )
+        .exists()
+    );
+}
+#[test]
+fn a_work_directory_overlapping_the_database_refuses_and_keeps_it() {
+    let (env, store, owner) = setup_ha();
+    let source = serving_writer(&env, &store, &owner);
+    let work = env.dir.path().join("acceptance-overlap");
+    std::fs::create_dir(&work).unwrap();
+    let database = work.join("writer.vlite");
+    std::fs::rename(source, &database).unwrap();
+    let before = std::fs::read(&database).unwrap();
+    freeze(&env).unwrap();
+    // The database's own directory, an alias of it and a further ancestor
+    // all contain it.
+    let alias = work.join("..").join("acceptance-overlap");
+    for dir in [work.clone(), alias, env.dir.path().to_path_buf()] {
+        let args = [
+            "--database",
+            db_arg(&database),
+            "--writer-stopped",
+            "confirmed",
+            "--work-dir",
+            dir.to_str().unwrap(),
+        ];
+        let error = cmd(&env, "run", &args).unwrap_err();
+        assert!(error.starts_with("invalid_arguments"), "{error}");
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+    }
+    assert_eq!(
+        cmd(&env, "status", &[]).unwrap()["journal"]["step"],
+        "frozen"
+    );
+}
+
+#[test]
+fn an_existing_unowned_work_directory_is_refused_and_left_intact() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let work = env.dir.path().join("someone-elses");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("keep.txt"), b"mine").unwrap();
+    let before = std::fs::read(&database).unwrap();
+    freeze(&env).unwrap();
+    let args = [
+        "--database",
+        db_arg(&database),
+        "--writer-stopped",
+        "confirmed",
+        "--work-dir",
+        work.to_str().unwrap(),
+    ];
+    let error = cmd(&env, "run", &args).unwrap_err();
+    assert!(error.starts_with("maintenance_work_dir_unowned"), "{error}");
+    assert_eq!(std::fs::read(work.join("keep.txt")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+}
+
+#[test]
+fn status_before_freeze_reports_the_authority_without_a_journal() {
+    let (env, store, owner) = setup_ha();
+    let _database = serving_writer(&env, &store, &owner);
+    let before = store.read().unwrap().record;
+    let result = cmd(&env, "status", &[]).unwrap();
+    assert!(result["journal"].is_null(), "{result}");
+    assert_eq!(result["authority"]["epoch"], before.epoch);
+    assert_eq!(result["authority"]["revision"], before.revision);
+    assert_eq!(store.read().unwrap().record, before);
+}

@@ -1788,6 +1788,53 @@ and hands it off instead, so the original resumes after an aborted stop.
 restores the archived base and loses unarchived writes. Never delete the
 journal, the preserved original or the authority record to clear a refusal.
 
+`status` also answers before any freeze: with no journal for the operation it
+reports `journal: null` with the current authority epoch and revision, which
+are the `-ExpectedEpoch` and `-ExpectedRevision` for `freeze`. `run` refuses
+before any cleanup or change when `--work-dir` overlaps the database, its
+preserved original or the admin directory (aliases and symlinks resolved),
+and it never removes a pre-existing work directory it did not create.
+
+Memory receipts keep their identity: compaction preserves each graph record's
+revision (image flag 128), so a replayed request returns its original receipt
+ID and sequence after the handoff. Upgrade readers before the first
+compaction; older binaries refuse flagged images (`UnsupportedFeature`). Graph
+change-feed cursors and `graph_sequence` are not preserved; consumers resume
+from a fresh read.
+
+### Scheduled execution
+
+With `MaintenanceWindow` and `MaintenanceSchedule` (five-field cron, UTC) in
+the HA config, `-Step schedule` applies the Job with a `Schedule` trigger
+(parallelism 1, no retries) running `vlite-server maintenance scheduled`;
+it does not start an execution. `-Step unschedule` deletes the owned
+scheduled Job. The scheduled and manual Jobs share `MaintenanceJobName`, so
+the manual steps refuse while the scheduled Job exists: run `unschedule`
+first. Each execution:
+
+- skips when another execution holds `<db>.maintenance.lock`, outside the
+  window, within `--min-interval-hours` (default 20) of the last operation,
+  or when no archived writer is serving;
+- otherwise freezes the authority; the serving writer fences itself and
+  exits, and its restarts refuse while the handoff is `Frozen`;
+- waits up to `--stop-timeout-seconds` for the writer's database lock to
+  free, runs, installs the candidate (`Ready`), waits up to
+  `--claim-timeout-seconds` for the restarted writer to consume it, then
+  finalizes;
+- records the operation in `<authority prefix>maintenance/scheduled.json`;
+  any later execution resumes an unfinished operation, even outside the
+  window.
+
+ACA must restart the fenced writer container for it to consume `Ready`; that
+restart behaviour is not yet qualified. Use `abort` (after `unschedule`) to
+back out a frozen scheduled operation.
+
+**NFS install blocker:** an isolated ACA probe on an `NfsAzureFile` mount
+(nfs4) returned `EINVAL` for `renameat2(RENAME_NOREPLACE)`, which `run` and
+`abort` require to install a candidate or the original without clobbering.
+They refuse fail-closed there, so the maintenance install has not completed
+on ACA; an NFS-safe install protocol is outstanding. The SMB refusal stays.
+
 Dashboard sign-in sessions do not survive the writer restart; sign in again.
 Revoking the configured read-only token persists in
 `<admin dir>/read-only-token-revocations.json` (SHA-256 of the token), so an
@@ -1861,9 +1908,10 @@ slice records. A log event or field alone is not an HTTP error code.
 - ACA gateway load and staleness measurements, or a completed ACA run of the
   Blob fencing measurement.
 - Query routing of writes to readers, position tokens or read-your-writes overrides.
-- A scheduled ACA trigger or ACA-qualified run of the
-  [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified).
-  The phases are run manually through the driver. Automated ARM mutation stays
+- An ACA-qualified run, manual or scheduled, of the
+  [offline compaction handoff](#offline-compaction-with-an-authority-handoff-test-only-unqualified):
+  ACA's NFS mount refuses the no-clobber rename the install needs (see the
+  NFS install blocker there). Automated ARM mutation stays
   refused because ACA ignored `If-None-Match: *` and overwrote an existing
   resource, so neither a GET before the PUT, tags nor elapsed time can fence a
   stale actuator.

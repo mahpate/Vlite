@@ -85,6 +85,16 @@ pub(crate) fn decode_frame(
         .ok()
         .filter(|body| reclaim_count(body) == id)
         .filter(|body| snapshot.is_none() || body.entries.iter().all(restated))
+        // Restated revisions exist only in snapshots.
+        .filter(|body| {
+            snapshot.is_some()
+                || !body.entries.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        GraphEntry::NodeRevision { .. } | GraphEntry::EdgeRevision { .. }
+                    )
+                })
+        })
         // Gap 4: a temporal `PutEdge` restates a revision only in a
         // snapshot, within `1..=` its sequence.
         .filter(|body| {
@@ -115,6 +125,8 @@ fn restated(entry: &GraphEntry) -> bool {
                 expires_at_ms: Some(_),
                 ..
             }
+            | GraphEntry::NodeRevision { .. }
+            | GraphEntry::EdgeRevision { .. }
             | GraphEntry::Attach { .. }
             | GraphEntry::GraphHighWater { .. }
             // Gap 4: a temporal edge with its whole series.
@@ -341,11 +353,14 @@ impl PendingSnapshot {
 /// deadline follows its node or edge as an expiry entry. Without `now_ms`
 /// (a P3a preserving relocation) every node and edge is kept. Gap 4: a
 /// snapshot at `floor` restates each temporal edge's revision; a compacted
-/// file (`floor` zero) does not.
+/// file (`floor` zero) does not. With `revisions` (a non-precision
+/// snapshot, `FLAG_GRAPH_REVISIONS`) every other node or edge revision below
+/// `floor` follows its entity, before its deadline.
 pub(crate) fn compacted_bodies(
     state: &GraphState,
     now_ms: Option<u64>,
     floor: u64,
+    revisions: bool,
     mut emit: impl FnMut(GraphId, u32, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let encode = |body: &GraphBody| {
@@ -364,12 +379,18 @@ pub(crate) fn compacted_bodies(
                     node_id: node.id,
                     expires_at_ms: Some(deadline),
                 });
+            let revision =
+                (revisions && node.revision < floor).then_some(GraphEntry::NodeRevision {
+                    node_id: node.id,
+                    revision: node.revision,
+                });
             std::iter::once(GraphEntry::PutNode {
                 node_id: node.id,
                 key: node.key.clone(),
                 labels: node.labels.clone(),
                 properties: node.properties.clone(),
             })
+            .chain(revision)
             .chain(expiry)
         });
         let edges = kept_edges(graph, now_ms).flat_map(|edge| {
@@ -379,8 +400,16 @@ pub(crate) fn compacted_bodies(
                     edge_id: edge.id,
                     expires_at_ms: Some(deadline),
                 });
+            let revision =
+                (revisions && edge.revision < floor && graph.segments(edge.id).is_none())
+                    .then_some(GraphEntry::EdgeRevision {
+                        edge_id: edge.id,
+                        revision: edge.revision,
+                    });
             // Gap 4: a temporal edge is restated with its whole series.
-            std::iter::once(graph.edge_snapshot_entry(edge, floor)).chain(expiry)
+            std::iter::once(graph.edge_snapshot_entry(edge, floor))
+                .chain(revision)
+                .chain(expiry)
         });
         let attachments = live_nodes().flat_map(|node| {
             graph
@@ -442,6 +471,18 @@ fn kept_edges(graph: &Graph, now_ms: Option<u64>) -> impl Iterator<Item = &Graph
     graph
         .edges()
         .filter(move |edge| !now_ms.is_some_and(|now| graph.edge_expired(edge, now)))
+}
+
+/// Whether a non-precision snapshot of `state` at `floor` restates any
+/// revision ([`compacted_bodies`] with `revisions`), which needs
+/// `FLAG_GRAPH_REVISIONS`.
+pub(crate) fn restates_revisions(state: &GraphState, now_ms: Option<u64>, floor: u64) -> bool {
+    floor != 0
+        && state.graphs().any(|graph| {
+            kept_nodes(graph, now_ms).any(|node| node.revision < floor)
+                || kept_edges(graph, now_ms)
+                    .any(|edge| edge.revision < floor && graph.segments(edge.id).is_none())
+        })
 }
 
 /// The (ID, revision) pairs of the nodes and of the edges of `graph` that

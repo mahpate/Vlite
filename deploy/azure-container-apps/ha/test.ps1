@@ -908,6 +908,28 @@ foreach ($phase in $phaseCases.Keys) {
     Assert ((@($pjob.properties.template.volumes).Count -eq 2) -eq $case.Data -and
         (@($pc.volumeMounts).Count -eq 2) -eq $case.Data) "Maintenance $phase database mount differs."
 }
+$sched = $windowed.Clone(); $sched.MaintenanceSchedule = '*/15 * * * *'
+$sjob = New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-MaintSecrets) -Phase scheduled
+$sconf = $sjob.properties.configuration; $sc = $sjob.properties.template.containers[0]
+Assert-Keys $sconf @('triggerType', 'replicaTimeout', 'replicaRetryLimit', 'scheduleTriggerConfig', 'secrets') 'Scheduled maintenance configuration'
+Assert-Keys $sconf.scheduleTriggerConfig @('cronExpression', 'parallelism', 'replicaCompletionCount') 'Scheduled maintenance trigger'
+Assert ($sconf.triggerType -ceq 'Schedule' -and $sconf.scheduleTriggerConfig.cronExpression -ceq '*/15 * * * *' -and
+    $sconf.scheduleTriggerConfig.parallelism -eq 1 -and $sconf.scheduleTriggerConfig.replicaCompletionCount -eq 1 -and
+    $sconf.replicaRetryLimit -eq 0 -and $sconf.replicaTimeout -eq 7200) 'Scheduled maintenance must be one never-retried cron replica.'
+Assert (($sc.args -join ' ') -ceq
+    'maintenance scheduled --target-file /run/vlite/archive-target.json --database /data/vectors.vlite --window 23:30-01:00') "Scheduled maintenance invocation differs: $($sc.args -join ' ')"
+Assert (@($sjob.properties.template.volumes).Count -eq 2 -and @($sc.volumeMounts).Count -eq 2) 'Scheduled maintenance must mount the writer database.'
+Assert ($jobSource.Contains('maintenance scheduled') -and $jobSource.Contains('--min-interval-hours')) 'Scheduled maintenance invokes a CLI the server does not parse.'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-MaintSecrets) $maintOp -Phase scheduled } 'takes no OperationId'
+$unwindowed = $maintConfig.Clone(); $unwindowed.MaintenanceSchedule = '0 * * * *'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $unwindowed $environmentId (New-MaintSecrets) -Phase scheduled } 'requires Config.MaintenanceWindow'
+foreach ($cron in @($null, '', '* * * *', '* * * * * *', "0 * * * *`n", '0 * * * MON', 7)) {
+    $bad = $windowed.Clone(); if ($null -ne $cron) { $bad.MaintenanceSchedule = $cron }
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $bad $environmentId (New-MaintSecrets) -Phase scheduled } 'MaintenanceSchedule'
+}
+$manualFromSched = New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-MaintSecrets) $maintOp
+Assert ($manualFromSched.properties.configuration.triggerType -ceq 'Manual' -and
+    -not $manualFromSched.properties.configuration.ContainsKey('scheduleTriggerConfig')) 'A manual phase must ignore MaintenanceSchedule.'
 foreach ($bad in @(@{ ExpectedEpoch = '41' }, @{ ExpectedRevision = $rev }, @{ ExpectedEpoch = '01'; ExpectedRevision = $rev },
         @{ ExpectedEpoch = '-1'; ExpectedRevision = $rev }, @{ ExpectedEpoch = '1'; ExpectedRevision = $rev.ToUpperInvariant() })) {
     Assert-Throws { New-VLiteHaMaintenanceJobTemplate $maintConfig $environmentId (New-MaintSecrets) $maintOp -Phase freeze @bad } 'freeze requires'

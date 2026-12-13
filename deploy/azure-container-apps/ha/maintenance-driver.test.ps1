@@ -90,6 +90,7 @@ function Invoke-VLiteAz([string[]]$Arguments) {
             return ,@{}
         }
         '^containerapp job start ' { return ,@{ name = 'test-maintain-x1' } }
+        '^containerapp job delete ' { return }
         '^containerapp job execution show ' {
             $s = $w.ExecutionStatus[[Math]::Min($w.Polls, $w.ExecutionStatus.Count - 1)]; $w.Polls++
             return ,@{ properties = @{ status = $s } }
@@ -172,6 +173,28 @@ Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step status -Oper
 New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags }, @{ name = 'test-maintain'; tags = $tags })
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step status -OperationId $op -Execute } 'duplicated'
 Assert ($script:manifests.Count -eq 0) 'A refused Job was applied.'
+# schedule applies the cron Job without starting it; manual steps refuse to replace it.
+$sc = $config.Clone(); $sc.MaintenanceSchedule = '*/15 * * * *'
+New-World
+$plan = Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule
+Assert ($script:calls.Count -eq 0 -and $plan[0] -ceq 'vlite-server maintenance scheduled --target-file /run/vlite/archive-target.json --database /data/vectors.vlite --window 01:00-03:00') "schedule dry run differs: $($plan -join ' | ')"
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -OperationId $op } 'takes no OperationId'
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step schedule } 'MaintenanceSchedule'
+New-World
+Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute | Out-Null
+Assert ($script:manifests.Count -eq 1 -and $script:manifests[0].properties.configuration.triggerType -ceq 'Schedule' -and
+    $script:manifests[0].properties.configuration.scheduleTriggerConfig.cronExpression -ceq '*/15 * * * *') 'schedule manifest differs.'
+Assert (-not ($script:calls -match '^containerapp job start') -and -not ($script:calls -match 'revision (de)?activate')) 'schedule must not start the Job or touch the writer.'
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags; properties = @{ configuration = @{ triggerType = 'Schedule' } } })
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step status -OperationId $op -Execute } 'run unschedule'
+Assert ($script:manifests.Count -eq 0) 'A manual step replaced the scheduled Job.'
+Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute | Out-Null
+Assert ($script:calls[-1] -cmatch '^containerapp job delete --name test-maintain --yes ') 'unschedule must delete the owned scheduled Job.'
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = $tags; properties = @{ configuration = @{ triggerType = 'Manual' } } })
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } 'not scheduled'
+New-World; $script:world.Jobs = @(@{ name = 'test-maintain'; tags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'maintenance' }; properties = @{ configuration = @{ triggerType = 'Schedule' } } })
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } 'unowned'
+Assert (-not ($script:calls -match 'job delete')) 'An unowned Job was deleted.'
 # An unowned writer is never activated.
 New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } 'unowned'

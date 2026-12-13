@@ -699,7 +699,9 @@ impl TtlGraphs {
                 GraphEntry::CreateGraph { .. }
                 | GraphEntry::DropGraph
                 | GraphEntry::VectorMutation { .. }
-                | GraphEntry::Reclaim { .. } => continue,
+                | GraphEntry::Reclaim { .. }
+                | GraphEntry::NodeRevision { .. }
+                | GraphEntry::EdgeRevision { .. } => continue,
             };
             run.push(operation, ttl);
         }

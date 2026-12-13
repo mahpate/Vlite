@@ -2413,6 +2413,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn receipt_older_than_the_high_water_replays_identically_after_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.vlite");
+        let mut db = database(&path);
+        let first = request("first", "k1");
+        provision(&mut db, &first.scope);
+        let original = remember(&mut db, &first);
+        // An unrelated later write moves the high-water past the receipt.
+        remember(&mut db, &distinct_request("second", "k2"));
+        assert!(original.receipt_revision < db.sequence);
+        let before = remember(&mut db, &first);
+        assert!(before.replayed);
+        db.close().unwrap();
+        let candidate = dir.path().join("compacted.vlite");
+        crate::maintenance::compaction::transform(&path, &dir.path().join("staging"), &candidate)
+            .unwrap();
+        let mut db = Database::open(&candidate).unwrap();
+        let after = remember(&mut db, &first);
+        assert!(after.replayed);
+        assert_eq!(after, before);
+        assert_eq!(after.receipt_revision, original.receipt_revision);
+    }
+
     fn memory_evidence(id: &str, scope: &MemoryScope) -> MemoryEvidence {
         MemoryEvidence {
             id: id.into(),

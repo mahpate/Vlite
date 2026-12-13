@@ -41,7 +41,7 @@ pub(crate) const FLAG_HISTORY: u16 = 8;
 /// builds reject it with `UnsupportedFeature(FLAG_COMPACT)`.
 pub(crate) const FLAG_COMPACT: u16 = 16;
 /// Header flags this build accepts in addition to `KNOWN_FLAGS`.
-const GRAPH_READER_FLAGS: u16 = FLAG_GRAPH | FLAG_HISTORY | FLAG_COMPACT;
+const GRAPH_READER_FLAGS: u16 = FLAG_GRAPH | FLAG_HISTORY | FLAG_COMPACT | FLAG_GRAPH_REVISIONS;
 pub(crate) const OP_TIME_ANCHOR: u8 = 11;
 /// Advance frame (Speed P2): valid only as the first frame of a
 /// `FLAG_HISTORY` log. Its sequence `S` is the checkpoint the following
@@ -77,6 +77,12 @@ pub(crate) const FLAG_PRECISION: u16 = 32;
 /// `UnsupportedFeature(FLAG_TEMPORAL)` before loading anything.
 pub(crate) const FLAG_TEMPORAL: u16 = 64;
 // Gap 4: end temporal capability flag.
+/// Header flag (v5): a `FLAG_HISTORY | FLAG_GRAPH` image whose op-15
+/// snapshot restates node and edge revisions below the checkpoint sequence
+/// (graph entry tags 16 and 17), so a checkpoint or offline compaction keeps
+/// every graph revision exactly. Set only when some revision is below the
+/// floor; older builds refuse it with `UnsupportedFeature(FLAG_GRAPH_REVISIONS)`.
+pub(crate) const FLAG_GRAPH_REVISIONS: u16 = 128;
 /// Precise collection create (P3a): a schema (`u16`, 1), the stored
 /// precision (`u8`: 1 float32, 2 float16) and five zero bytes, then an op-5
 /// body. Valid only after the image of a `FLAG_PRECISION` log, which
@@ -1470,6 +1476,11 @@ pub(crate) fn read_log_header_with<R: Read + Seek>(
             // Gap 4: temporal entries live in graph frames only.
             if flags & FLAG_TEMPORAL != 0 && flags & FLAG_GRAPH == 0 {
                 return Err(corrupt(0, "temporal flag without the graph flag"));
+            }
+            if flags & FLAG_GRAPH_REVISIONS != 0
+                && flags & (FLAG_GRAPH | FLAG_HISTORY) != FLAG_GRAPH | FLAG_HISTORY
+            {
+                return Err(corrupt(0, "graph revisions flag without a graph image"));
             }
         } else if bytes[26..28] != [0; 2] {
             return Err(corrupt(0, "nonzero reserved database header bytes"));
