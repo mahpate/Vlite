@@ -2428,6 +2428,9 @@ pub(super) struct Proof {
     route_digest: String,
     epoch: u64,
     lineage: u64,
+    /// Covered by a qualified clock proof, not only by the writer's echo of
+    /// the pending admission. Only a clocked proof can activate a route.
+    clocked: bool,
 }
 
 /// ITEM-010: proves the writer serves the seeded lineage at the current
@@ -2438,7 +2441,8 @@ pub(super) struct Proof {
 /// unrouted tenant, causal: the writer itself reports deciding from the
 /// pending validation admission of exactly this operation at a control
 /// generation at least the one published for it. Anything else refuses
-/// first with `projection_freshness_unproven`.
+/// first with `projection_freshness_unproven`. A causal proof validates the
+/// bootstrap only; [`activate_create`] refuses it.
 fn prove(
     ops: &Operations,
     authority: &AuthorityStore,
@@ -2511,7 +2515,21 @@ fn prove(
         route_digest,
         epoch: record.epoch,
         lineage: seed.lineage,
+        clocked: clock.is_some(),
     })
+}
+
+/// A route publication would make the tenant routed, and a routed tenant's
+/// writer serves only under a qualified clock proof (OD-005): a causal proof
+/// validates the bootstrap, never the serving.
+fn serving_freshness_unproven() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "serving_freshness_unproven",
+        "the readiness proof is causal only: activation needs a qualified clock \
+         proof (a measured control-to-writer clock uncertainty below the \
+         projection's staleness bound) so the routed writer can serve",
+    )
 }
 
 /// The writer-only dedicated route of `intent`'s tenant, seeded lineage
@@ -2994,8 +3012,9 @@ fn publish_view(
 /// ([`Minted::deliver`] releases it for the private delivery, OD-004). A
 /// retry never mints silently: once a candidate is recorded it
 /// is refused (`delivery_candidate_exists`) before anything is minted, and
-/// only [`replace_published_candidate`] issues another. No production
-/// caller yet; activation still needs readiness proof (OD-005).
+/// only [`replace_published_candidate`] issues another. Its production
+/// caller is the `issue-credentials` operation action; activation still
+/// needs a clocked readiness proof (OD-005).
 pub(super) fn publish_candidate(
     ops: &Operations,
     objects: &Objects,
@@ -3057,9 +3076,12 @@ pub(super) fn replace_published_candidate(
 /// bound to the tenant and seeded lineage, recorded there as this
 /// operation's candidate at the acknowledged delivery generation with
 /// exactly the delivery's replaced candidates, and every replaced candidate
-/// revoked there; only [`publish_candidate`] publishes it for a reserved
-/// tenant, and it has no production caller yet (OD-004), so production
-/// still fails closed with `credential_view_unpublished`.
+/// revoked there; only [`publish_candidate`] (the `issue-credentials`
+/// action) publishes it for a reserved tenant. The proof must be clocked:
+/// a causal one is refused (`serving_freshness_unproven`) before any
+/// route write, since the routed writer could not serve without a clock
+/// proof. Nothing outside tests supplies one yet, so production fails
+/// closed here.
 /// `now` timestamps bookkeeping; only a new route write needs a fresh
 /// credential observation from `clock`. A committed receipt needs none.
 #[allow(clippy::too_many_arguments)]
@@ -3108,6 +3130,9 @@ pub(super) fn activate_create(
         }
         guards.release(&intent.tenant_id, &intent.operation_id)?;
         return ops.release(objects, intent, now);
+    }
+    if !proof.clocked {
+        return Err(serving_freshness_unproven());
     }
     let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
     if proof.operation_id != intent.operation_id
