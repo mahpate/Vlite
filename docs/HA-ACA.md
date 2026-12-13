@@ -1863,9 +1863,9 @@ on one inode; a rerun of `run` completes the move in the install direction,
 and `abort` keeps the database name and drops the alias. Any other dual-name
 or mismatched-inode state is refused. SMB/CIFS and unidentified filesystems
 still refuse. The ACA probe established the link, collision, flock and crash
-primitives. A default maintenance acceptance run on the ACA NFS mount has
-since passed (see the next paragraph). The abort and interruption cases on
-that mount, cross-host interruption and power loss are not yet qualified.
+primitives. A default maintenance acceptance run and the six-case process
+abort and interruption matrix on the ACA NFS mount have since passed (see the
+next paragraph). Cross-host interruption and power loss are not yet qualified.
 
 **NFS exclusive read lock:** the NFSv4 client refuses an exclusive `flock` on
 a read-only descriptor with `EBADF`, which made automatic baseline publication
@@ -1882,8 +1882,22 @@ an nfs4 `NfsAzureFile` mount. It used the unchanged production binary with no
 diagnostic preload. Execution `ha-maint-nfs-46b476-3fkwv1n` passed all 25
 checks, including the automatic baseline and `cloud-backup/run`. Its writer
 and reader were processes inside that Job, so this run does not qualify a
-standalone ACA writer restarting after fencing. NFS abort/interruption,
-storage power loss and the final integrated build are also not yet qualified.
+standalone ACA writer restarting after fencing. The same commit, image and
+nfs4 mount then passed all six process abort and interruption cases, each
+with full fixture cleanup (execution names prefixed `ha-maint-nfs-46b476-`):
+
+| Case | Execution | Checks |
+|------|-----------|--------|
+| abort while frozen | `tnfxfa7` | 25 |
+| abort once Ready | `cz8b385` | 27 |
+| resume after the original was linked | `zsrfs9g` | 28 |
+| resume after the candidate was linked | `5g4vdmv` | 28 |
+| abort after the original was linked | `3wdthl9` | 28 |
+| abort after the candidate was linked | `vdrhqtw` | 28 |
+
+These interrupt processes inside one Job; they do not qualify a standalone
+ACA writer restart, cross-host interruption, storage power loss or the final
+integrated build, which all remain unqualified.
 
 Dashboard sign-in sessions do not survive the writer restart; sign in again.
 Revoking the configured read-only token persists in
