@@ -1483,7 +1483,9 @@ async fn run() -> Result<i32, Box<dyn Error>> {
     let (listener, address) = bound
         .or(late)
         .expect("the data listener is bound before or after the router");
-    if config.archive_policy_file.is_some() {
+    // Both file policies and retained admin policies need the claimed writer's
+    // startup baseline. The runtime checks whether archiving is enabled.
+    if config.authority_target_file.is_some() {
         if config.writer_image_root.is_some() {
             // Decision 22(e): a disposable writer's first baseline publication
             // runs on a detached post-bind worker, so its listener serves

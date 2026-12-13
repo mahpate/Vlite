@@ -1794,6 +1794,18 @@ impl Runtime {
             barrier::reach(Barrier::AfterClaimBeforeFirstHead, &site);
         }
         let result: Result<bool, ApiError> = (|| {
+            {
+                let mut loaded = lock(&self.state)?;
+                loaded.settle(&self.dir)?;
+                if loaded
+                    .policy
+                    .as_ref()
+                    .and_then(Policy::archive_interval_ms)
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+            }
             // DD-009 S3: a disposable writer's data latch opens only on this
             // attempt's own confirmed baseline, whatever this runtime
             // directory published before.
@@ -5387,9 +5399,7 @@ mod tests {
     fn initial_base_runs_only_without_a_published_set_and_records_failure() {
         let env = setup();
         let h = Handle::new(&env.service);
-        env.runtime
-            .configure(policy(json!({"drill_every":0})), &h, BASE)
-            .unwrap();
+        env.runtime.configure(archiving(), &h, BASE).unwrap();
         let mut refused = h.clone();
         refused.encrypted = true;
         env.runtime.initial_base(&refused);
@@ -5402,21 +5412,77 @@ mod tests {
         assert_eq!(status(&env.runtime)["published"], 1);
     }
 
-    #[test]
-    fn a_maintenance_restart_publishes_a_fresh_base_despite_earlier_sets() {
+    #[tokio::test]
+    async fn a_maintenance_restart_publishes_a_fresh_base_from_retained_admin_policy() {
         let (env, store) = setup_ha();
         let h = Handle::new(&env.service);
+        let mut policy = archiving();
+        policy.interval_secs = 604_800;
+        env.runtime.configure(policy, &h, now()).unwrap();
         env.runtime.run_now(&h).unwrap();
         let first = store.read().unwrap().record.head.unwrap();
-        env.runtime.initial_base(&h);
-        assert_eq!(status(&env.runtime)["published"], 1);
-        env.service.writer_fence.require_fresh_base();
+        assert!(env.runtime.shutdown(Duration::from_secs(1)));
+        let admin_directory = env.root.join("admin");
+        std::fs::create_dir(&admin_directory).unwrap();
+        std::fs::rename(
+            env.root.join("cloud-backup"),
+            admin_directory.join("cloud-backup"),
+        )
+        .unwrap();
+        let persisted = Arc::new(
+            Runtime::open_with(
+                admin_directory.join("cloud-backup"),
+                connector(&env.meta, &env.data),
+            )
+            .unwrap(),
+        );
+        let options = admin::ServerOptions {
+            admin_directory: Some(admin_directory),
+            database_path: Some(env.root.join("live.vlite")),
+            ..Default::default()
+        };
+        let control = admin::load_control(&options).unwrap();
+        assert!(control.cloud.set(persisted.clone()).is_ok());
+        let (service, _router) =
+            admin::configured_service(env.service.clone(), options, Some(control)).unwrap();
+        assert!(service.admin.directory.is_some());
+        service.initialize_archive_base().await;
+        assert_eq!(status(&persisted)["published"], 1);
+        service.writer_fence.require_fresh_base();
         put(&env, 5..=5);
-        env.runtime.initial_base(&h);
-        assert_eq!(status(&env.runtime)["published"], 2);
+        service.initialize_archive_base().await;
+        assert_eq!(status(&persisted)["published"], 2);
         let fresh = store.read().unwrap().record.head.unwrap();
         assert_ne!(fresh.set_id, first.set_id);
         assert_eq!(fresh.sequence, 5);
+    }
+
+    #[test]
+    fn initial_base_preserves_persisted_policy_opt_outs_after_maintenance() {
+        for policy in [
+            None,
+            Some(policy(json!({"enabled":false,"archive":{"enabled":true}}))),
+            Some(policy(json!({"enabled":true}))),
+            Some(policy(json!({"enabled":true,"archive":{"enabled":false}}))),
+        ] {
+            let (env, store) = setup_ha();
+            let h = Handle::new(&env.service);
+            env.runtime.run_now(&h).unwrap();
+            let first = store.read().unwrap().record.head.unwrap();
+            if let Some(policy) = policy {
+                env.runtime.configure(policy, &h, BASE).unwrap();
+            } else {
+                env.runtime.update(|loaded| loaded.policy = None).unwrap();
+            }
+            assert!(env.runtime.shutdown(Duration::from_secs(1)));
+            let persisted = reopen(&env);
+            env.service.writer_fence.require_fresh_base();
+            put(&env, 5..=5);
+            let before = status(&persisted);
+            persisted.initial_base(&h);
+            assert_eq!(status(&persisted), before);
+            assert_eq!(store.read().unwrap().record.head.unwrap(), first);
+        }
     }
 
     #[test]
