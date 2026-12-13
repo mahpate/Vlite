@@ -4943,6 +4943,7 @@ mod tests {
             },
             policy_generation_required: 1,
             policy_generation_observed: 1,
+            served: Served::for_test(&format!("writer-{tenant}.internal"), 1),
             route,
         };
         let authority =
