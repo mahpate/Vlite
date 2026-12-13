@@ -63,6 +63,7 @@ function New-World {
     $script:world = @{
         Active = $false; Replicas = 0; Jobs = @(); ExecutionStatus = @('Running', 'Succeeded'); Polls = 0
         WriterTags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'writer' }
+        ReaderTags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'reader' }
     }
 }
 function Invoke-VLiteAz([string[]]$Arguments) {
@@ -70,6 +71,10 @@ function Invoke-VLiteAz([string[]]$Arguments) {
     $script:calls.Add($line)
     $w = $script:world
     switch -Regex -CaseSensitive ($line) {
+        '^containerapp revision list --name test-reader ' { return ,@(@{ name = 'test-reader--r1'; properties = @{ active = $true } }) }
+        '^containerapp replica list --name test-reader ' {
+            return ,@(@{ name = 'test-reader--r1-0'; properties = @{ createdTime = '2026-12-11T00:00:00Z'; containers = @(@{ name = 'vlite'; ready = $true; started = $true; restartCount = 0; runningState = 'Running' }) } })
+        }
         '^containerapp revision list ' { return ,@(@{ name = 'test-writer--r1'; properties = @{ active = $w.Active } }) }
         '^containerapp revision deactivate ' { $w.Active = $false; $w.Replicas = 0; return }
         '^containerapp revision activate ' { $w.Active = $true; $w.Replicas = 1; return ,@{} }
@@ -82,6 +87,9 @@ function Invoke-VLiteAz([string[]]$Arguments) {
         '^containerapp job execution list --name (\S+) ' {
             return ,@(@{ name = "$($Matches[1])-old"; properties = @{ status = 'Succeeded'; startTime = '2026-12-12T01:00:00Z'; endTime = '2026-12-12T01:05:00Z' } },
                 @{ name = "$($Matches[1])-new"; properties = @{ status = 'Running'; startTime = '2026-12-12T02:00:00Z' } })
+        }
+        '^containerapp show --name test-reader ' {
+            return ,@{ tags = $w.ReaderTags; properties = @{ latestRevisionName = 'test-reader--r1'; latestReadyRevisionName = 'test-reader--r1' } }
         }
         '^containerapp show ' {
             return ,@{ tags = $w.WriterTags; properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' } }
@@ -240,12 +248,19 @@ $evidence = Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe -Execute | C
 Assert (-not ($script:calls -cnotmatch '^containerapp (show|revision list|replica list|job list|job execution list) ')) "observe made a non-read call: $($script:calls -join ' | ')"
 $replica = $evidence.writer.revisions[0].replicas[0]
 Assert ($replica.restartCount -eq 3 -and $replica.ready -ceq $true -and $replica.runningState -ceq 'Running') 'observe lost replica restart evidence.'
+$readerReplica = $evidence.reader.revisions[0].replicas[0]
+Assert ($evidence.reader.name -ceq 'test-reader' -and $readerReplica.name -ceq 'test-reader--r1-0' -and $readerReplica.restartCount -eq 0) 'observe lost reader replica evidence.'
 $manualEvidence = @($evidence.jobs | Where-Object { $_.name -ceq 'test-maintain' })[0]
 $schedEvidence = @($evidence.jobs | Where-Object { $_.name -ceq 'test-maintain-sched' })[0]
 Assert ($manualEvidence.exists -ceq $false -and $schedEvidence.trigger -ceq 'Schedule' -and
     $schedEvidence.executions[0].name -ceq 'test-maintain-sched-new' -and $schedEvidence.executions[0].status -ceq 'Running') 'observe Job evidence differs.'
 New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe -Execute } 'unowned'
+New-World; $script:world.ReaderTags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'writer' }
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe -Execute } 'role mismatch'
+$noReaders = $sc.Clone(); $noReaders.EnableReaders = $false
+New-World; $evidence = Invoke-VLiteHaMaintenanceStep -Config $noReaders -Step observe -Execute | ConvertFrom-Json -AsHashtable
+Assert ($null -eq $evidence.reader -and -not ($script:calls -match 'test-reader')) 'observe addressed a disabled reader.'
 
 # An unowned writer is never activated.
 New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }

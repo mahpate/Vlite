@@ -1841,7 +1841,10 @@ start, end) of both the manual and `-sched` Jobs. Run it before `freeze` or
 `schedule`, while frozen (the writer's `restartCount` rises as fenced
 restarts refuse), and after the claim (one ready replica, the execution
 `Succeeded`). Pair each record with the Job and writer console logs and with
-`status` output (journal `Ready`, then consumed and finalized). A Job or
+`status` output (journal `Ready`, then consumed and finalized). With
+`EnableReaders`, the record carries the same fields for the reader app. A
+nondestructive reader rollover keeps the same reader replica name and
+`restartCount` across the new archive baseline. A Job or
 fixture process does not prove ACA restart behaviour; only these records from
 a real ACA writer do.
 
@@ -1856,8 +1859,9 @@ on one inode; a rerun of `run` completes the move in the install direction,
 and `abort` keeps the database name and drops the alias. Any other dual-name
 or mismatched-inode state is refused. SMB/CIFS and unidentified filesystems
 still refuse. The ACA probe established the link, collision, flock and crash
-primitives only; a full maintenance run on the ACA NFS mount, cross-host
-interruption and power loss are not yet qualified.
+primitives. A default maintenance acceptance run on the ACA NFS mount has
+since passed (see the next paragraph). The abort and interruption cases on
+that mount, cross-host interruption and power loss are not yet qualified.
 
 **NFS exclusive read lock:** the NFSv4 client refuses an exclusive `flock` on
 a read-only descriptor with `EBADF`, which made automatic baseline publication
@@ -1868,8 +1872,14 @@ read-write, which is never written, and keep it only when it names the same
 file (device and inode) as the read-only handle. Reads still use the read-only
 handle. A held lock still returns `Locked`, and a replaced path, a refused
 write-capable open or any other lock error fails closed. Local filesystems
-are unchanged. This fix has unit coverage only; it is not yet qualified on
-the ACA NFS mount.
+are unchanged. With this fix (commit `720ebce7`), the default maintenance
+acceptance ran on an isolated ACA Job with the writer and admin directories on
+an nfs4 `NfsAzureFile` mount. It used the unchanged production binary with no
+diagnostic preload. Execution `ha-maint-nfs-46b476-3fkwv1n` passed all 25
+checks, including the automatic baseline and `cloud-backup/run`. Its writer
+and reader were processes inside that Job, so this run does not qualify a
+standalone ACA writer restarting after fencing. NFS abort/interruption,
+storage power loss and the final integrated build are also not yet qualified.
 
 Dashboard sign-in sessions do not survive the writer restart; sign in again.
 Revoking the configured read-only token persists in

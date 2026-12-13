@@ -106,20 +106,21 @@ function Test-VLiteHaScheduledJob($Job) {
     $null -ne $Job -and [string]$Job.properties.configuration.triggerType -ceq 'Schedule'
 }
 
-# Read-only acceptance evidence: the writer's revisions and per-replica
-# restart/readiness (a fenced writer exits and ACA restarts it), plus the latest
-# executions of the manual and scheduled maintenance Jobs.
-function Get-VLiteHaMaintenanceEvidence([hashtable]$Config, [string[]]$Scope, [string]$ManualName, [string]$ScheduledName) {
-    $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Config.WriterName) + $Scope)
-    Assert-VLiteHaOwned $app $Config 'writer'
-    $revisions = Get-VLiteHaArray (@('containerapp', 'revision', 'list', '--name', $Config.WriterName) + $Scope)
+# Read-only acceptance evidence: each app's revisions and per-replica
+# restart/readiness (a fenced writer exits and ACA restarts it; a reader's
+# rollover keeps its replica and restartCount), plus the latest executions of
+# the manual and scheduled maintenance Jobs.
+function Get-VLiteHaAppEvidence([hashtable]$Config, [string[]]$Scope, [string]$Name, [string]$Role) {
+    $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Name) + $Scope)
+    Assert-VLiteHaOwned $app $Config $Role
+    $revisions = Get-VLiteHaArray (@('containerapp', 'revision', 'list', '--name', $Name) + $Scope)
     $revisionEvidence = foreach ($revision in $revisions) {
         if (-not $revision.name -or $revision.properties.active -isnot [bool]) {
             throw 'Malformed revision inventory; no evidence was recorded.'
         }
         $replicas = @()
         if ($revision.properties.active) {
-            $replicas = foreach ($replica in (Get-VLiteHaArray (@('containerapp', 'replica', 'list', '--name', $Config.WriterName,
+            $replicas = foreach ($replica in (Get-VLiteHaArray (@('containerapp', 'replica', 'list', '--name', $Name,
                     '--revision', $revision.name) + $Scope))) {
                 $container = @($replica.properties.containers | Where-Object { $_.name -ceq 'vlite' })
                 if ($container.Count -ne 1) { throw 'Malformed replica inventory; no evidence was recorded.' }
@@ -136,6 +137,18 @@ function Get-VLiteHaMaintenanceEvidence([hashtable]$Config, [string[]]$Scope, [s
             replicas = @($replicas)
         }
     }
+    [ordered]@{
+        name = $Name; latestRevision = [string]$app.properties.latestRevisionName
+        latestReadyRevision = [string]$app.properties.latestReadyRevisionName
+        runningStatus = [string]$app.properties.runningStatus
+        revisions = @($revisionEvidence)
+    }
+}
+
+function Get-VLiteHaMaintenanceEvidence([hashtable]$Config, [string[]]$Scope, [string]$ManualName, [string]$ScheduledName) {
+    $writer = Get-VLiteHaAppEvidence $Config $Scope $Config.WriterName 'writer'
+    $reader = $null
+    if ($Config.EnableReaders) { $reader = Get-VLiteHaAppEvidence $Config $Scope $Config.ReaderName 'reader' }
     $jobs = foreach ($name in @($ManualName, $ScheduledName)) {
         $job = Get-VLiteHaMaintenanceJob $Config $Scope $name
         if ($null -eq $job) { [ordered]@{ name = $name; exists = $false }; continue }
@@ -153,12 +166,8 @@ function Get-VLiteHaMaintenanceEvidence([hashtable]$Config, [string[]]$Scope, [s
     }
     [ordered]@{
         observedAt = [DateTime]::UtcNow.ToString('o')
-        writer = [ordered]@{
-            name = $Config.WriterName; latestRevision = [string]$app.properties.latestRevisionName
-            latestReadyRevision = [string]$app.properties.latestReadyRevisionName
-            runningStatus = [string]$app.properties.runningStatus
-            revisions = @($revisionEvidence)
-        }
+        writer = $writer
+        reader = $reader
         jobs = @($jobs)
     }
 }
