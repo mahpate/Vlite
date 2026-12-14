@@ -1618,6 +1618,34 @@ mod linux {
             assert_eq!(intent["bundle_digest"], json!(sha256_hex(&bundle)));
             no_key_stored(&memory, &key);
 
+            // The installer's completion of this bundle, as its writer would
+            // report it. Before settlement it is not observed.
+            let receipt = seed::published(&d.ops, handoff, &id).unwrap().receipt;
+            #[cfg(target_os = "linux")]
+            let (_install_dirs, completed) = {
+                let source = seed_tests::private_dir();
+                let path = source.path().join("bundle.json");
+                fs::write(&path, &bundle).unwrap();
+                let data = seed_tests::private_dir();
+                let target = data.path().join("vectors.vlite");
+                seed::install::install(&path, data.path(), &target, &id, &hex(&key)).unwrap();
+                let completed = fs::read(seed::install::completion_path(&target).unwrap()).unwrap();
+                ((source, data), completed)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let completed = Vec::<u8>::new();
+            let observed = |bytes: &[u8]| {
+                seed::install::completion_observed(
+                    &d.ops.journal(&id).unwrap(),
+                    &id,
+                    WRITER,
+                    &receipt,
+                    &bundle,
+                    bytes,
+                )
+            };
+            assert!(!observed(&completed));
+
             // The writer's bound readback settles the step to this bundle.
             let readback = self::arm([found(&live(&body))]);
             assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
@@ -1629,6 +1657,17 @@ mod linux {
                 &seed::published(&d.ops, handoff, &id).unwrap().receipt,
                 &bundle,
             ));
+            // Settled, only the exact completion of this install is observed.
+            #[cfg(target_os = "linux")]
+            {
+                assert!(observed(&completed));
+                let mut edited = completed.clone();
+                let last = edited.len() - 2;
+                edited[last] ^= 1;
+                assert!(!observed(&edited));
+            }
+            assert!(!observed(b""));
+            assert!(!observed(&bundle));
             let p = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
             assert!(p.observed(&live(&body)));
             let mut key_only = live(&body);

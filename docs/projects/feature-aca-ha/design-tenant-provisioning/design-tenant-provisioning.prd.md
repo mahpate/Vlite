@@ -5067,6 +5067,29 @@ create-only placement. It adds no service, flag or dependency.
    A different observation is `step_conflict`. `provenance()`, which encrypted
    readiness requires, refuses `seed_install_unproven` until
    `seed::install::settled` matches this operation, writer, receipt and bundle.
+6. **Completion receipt and restart.** After the database is durably placed,
+   the installer places `<name>.install-complete.json` with the same sealed
+   primitive. Its schema is `vlite.tenant-seed-install-completion/1`, and it
+   binds the authorization, the bundle digest, the lineage and the database
+   digest. The writer starts only after init succeeds, so:
+   - Without a completion, the target must be absent or exactly the seed
+     (`Placed(Created|Matched)`). A crash between the database and the
+     completion is completed by replay. An evolved database without a
+     completion is `seed_install_conflict` and kept.
+   - With the exact completion, a restart never writes the database
+     (`Restarted`). It opens the database read-only under the delivered key
+     and requires a private single-link regular file with this lineage,
+     dimensions, encryption and no commit timestamps. Data the writer added is
+     kept. A foreign database (another key, lineage, dimensions or
+     configuration, a link, a directory or a non-database) is
+     `seed_install_conflict` and kept. A database removed after completion is
+     never re-seeded. A database held open by a running writer is
+     `seed_install_failed`, which is retriable.
+   - A different or non-private completion is `seed_install_conflict`.
+   - A lineage-changing offline compaction of the writer data is refused on
+     restart, by design.
+   - `seed::install::completion_observed` is the control-side check: it is true
+     only for the exact completion bytes of a `settled` step.
 
 ARM/aca admission of the generated shape:
 `arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`
@@ -5081,11 +5104,14 @@ installer.
 **Still unsatisfied (exact authorities, not relaxations):**
 1. Scoped OD-006 approval of this exact init-container shape. `seed_writer`
    still reports `install` refused (OD-002).
-2. **R-INSTALL-RECEIPT-OBSERVATION.** The installer's `/data` claim is not
-   observable from the control side, because writer `/ready` does not expose it.
-   Settlement therefore rests on the ARM readback of the bound launch, not on an
-   observed install. A served-lineage binding of the claim must be added to
-   authenticated readiness before acceptance. A stale ARM actuator is still
+2. **R-INSTALL-RECEIPT-OBSERVATION (partly closed).** The installer now
+   writes a completion receipt, and the control side can check it
+   (`completion_observed`). No writer surface reports it yet: writer `/ready`
+   does not expose it, and that hook belongs to the shared server. Settlement
+   therefore still rests on the ARM readback of the bound launch, which is
+   delivery evidence, not an observed install. Before acceptance, authenticated
+   writer readiness must report the completion bytes, and `provenance()` must
+   require `completion_observed`. A stale ARM actuator is still
    `update_fence_unproven`.
 3. Live ACA behavior: Secret-volume projection, the secret size limit, ARM
    secret ordering, and init-before-main ordering on restart.

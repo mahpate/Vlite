@@ -3416,13 +3416,15 @@ fn seed_install(args: &[OsString]) -> Result<Value, String> {
     crate::crypto::wipe(&mut key.into_bytes());
     let installed = result.map_err(|error| format!("{}: {}", error.code, error.message))?;
     Ok(json!({
-        "placement": match installed.placement {
-            seed::Placement::Created => "created",
-            seed::Placement::Matched => "matched",
+        "placement": match installed.outcome {
+            seed::install::Outcome::Placed(seed::Placement::Created) => "created",
+            seed::install::Outcome::Placed(seed::Placement::Matched) => "matched",
+            seed::install::Outcome::Restarted => "restarted",
         },
         "operation_id": installed.receipt.operation_id,
         "lineage": installed.receipt.lineage,
         "database_digest": installed.receipt.database_digest,
+        "completion_digest": installed.completion_digest,
     }))
 }
 

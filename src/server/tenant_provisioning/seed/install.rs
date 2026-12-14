@@ -25,18 +25,29 @@
 //! writer's bound readback, and readiness requires it settled to exactly the
 //! delivered bundle ([`settled`]).
 //!
+//! Once the seed is durably in place the installer records a completion
+//! receipt binding the operation, step, writer, bundle and seed
+//! ([`completion_path`]); the writer starts only after that. The init
+//! container reruns before every later start, and from then on the
+//! database is the writer's: a replay never places, rewrites or recreates
+//! it, but admits it only while it still shows this install's identity
+//! (private single-link file, delivered key, pinned configuration, seed
+//! lineage), keeping and refusing anything else. The control side can
+//! check a reported completion exactly ([`completion_observed`]).
+//!
 //! This proves no authority by itself: ACA approving the init container
 //! (OD-006), the mount being the tenant's isolated share (OD-002), live
 //! Secret-volume semantics and a stale ARM actuator (`update_fence_unproven`)
-//! stay open; the claim on `/data` is not observed by the control side (no
-//! writer endpoint reports it), and readiness still refuses
-//! `serving_freshness_unproven`.
+//! stay open; the claim and completion on `/data` are not observed by the
+//! control side (no writer endpoint reports them), and readiness still
+//! refuses `serving_freshness_unproven`.
 use super::*;
 use base64::prelude::BASE64_STANDARD;
 
 pub(in crate::server::tenant_provisioning) const BUNDLE_SCHEMA: &str =
     "vlite.tenant-seed-install-bundle/2";
 const CLAIM_SCHEMA: &str = "vlite.tenant-seed-install-claim/1";
+const COMPLETION_SCHEMA: &str = "vlite.tenant-seed-install-completion/1";
 /// The journal action of an install authorization (one per operation).
 const INSTALL: &str = "seed-install";
 
@@ -229,11 +240,24 @@ pub(in crate::server::tenant_provisioning) fn bundle(
     Ok(bytes)
 }
 
-/// What [`install`] placed.
+/// How [`install`] completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server::tenant_provisioning) enum Outcome {
+    /// The seed was placed (or an interrupted install's seed found exactly
+    /// in place) and then the completion receipt recorded.
+    Placed(Placement),
+    /// The install had completed: the writer's database was left untouched
+    /// and shown to still be this install's (see [`install`]).
+    Restarted,
+}
+
+/// What [`install`] did, for which seed, and the digest of its completion
+/// receipt ([`completion_path`]).
 #[derive(Debug)]
 pub(in crate::server::tenant_provisioning) struct Installed {
-    pub(in crate::server::tenant_provisioning) placement: Placement,
+    pub(in crate::server::tenant_provisioning) outcome: Outcome,
     pub(in crate::server::tenant_provisioning) receipt: SeedReceipt,
+    pub(in crate::server::tenant_provisioning) completion_digest: String,
 }
 
 /// The 32 key bytes of exactly 64 lowercase hex characters.
@@ -265,11 +289,16 @@ fn read_bundle(path: &Path) -> Result<Vec<u8>, ApiError> {
 }
 
 /// Verifies the bundle at `bundle_path` for `operation_id` and the
-/// delivered `key_hex`, then places its database create-only at `target`
-/// in `dir`. A replay whose target already holds exactly these bytes is
-/// [`Placement::Matched`]; any other existing or partial target is kept and
-/// refused (`seed_install_conflict`). Refused before any write unless the
-/// bundle verifies completely.
+/// delivered `key_hex`, claims `dir` for it, places its database
+/// create-only at `target` and then, durably, its completion receipt
+/// ([`completion_path`]). Before the completion, a replay whose target
+/// holds exactly the seed is [`Placement::Matched`], and any other existing
+/// or partial target is kept and refused (`seed_install_conflict`). After
+/// it, a replay never writes the database: it is [`Outcome::Restarted`]
+/// only when the database still shows this install's identity (see
+/// `keeps_identity`), and is otherwise kept and refused, as is a different
+/// completion. Refused before any write unless the bundle verifies
+/// completely.
 pub(in crate::server::tenant_provisioning) fn install(
     bundle_path: &Path,
     dir: &Path,
@@ -342,10 +371,136 @@ pub(in crate::server::tenant_provisioning) fn install(
         return Err(install_conflict());
     }
     place_installed(dir, &claim_path, &claim)?;
+    let completion_path = completion_path(target).ok_or_else(install_failed)?;
+    let completion = completion(operation_id, authorized, &raw_bundle, &bundle.receipt);
+    // A completed install's replay (every later start of the writer's
+    // revision): the database is the writer's now and is never placed,
+    // rewritten or recreated, only shown to still be this install's.
+    match inspect_install(&completion_path, &completion, None)? {
+        Found::Exact => {
+            keeps_identity(target, &config, &key, bundle.receipt.lineage)?;
+            return Ok(Installed {
+                outcome: Outcome::Restarted,
+                receipt: bundle.receipt,
+                completion_digest: sha256_hex(&completion),
+            });
+        }
+        Found::Refused => return Err(install_conflict()),
+        Found::Absent => {}
+    }
+    // Not completed: the writer has never started on this mount (it starts
+    // only after this init succeeds, which is after the completion is
+    // durable), so the target is absent or exactly the seed (an interrupted
+    // install); anything else is kept and refused.
     let placement = place_installed(dir, target, &database)?;
+    place_installed(dir, &completion_path, &completion)?;
     Ok(Installed {
-        placement,
+        outcome: Outcome::Placed(placement),
         receipt: bundle.receipt,
+        completion_digest: sha256_hex(&completion),
+    })
+}
+
+/// Shows that the writer's database at `target`, possibly evolved since the
+/// install completed, is still this install's: a private single-link
+/// regular file (never followed) that opens read-only with the delivered
+/// `key` as the pinned configuration with the seed's `lineage`. Nothing is
+/// written. A database held by a running writer is `seed_install_failed`
+/// (retriable); one that is absent, foreign, re-keyed, re-lineaged (an
+/// offline compaction makes a new lineage) or does not open cleanly (an
+/// incomplete tail the writer would refuse too) is kept and refused.
+fn keeps_identity(
+    target: &Path,
+    config: &SeedConfig,
+    key: &EncryptionKey,
+    lineage: u64,
+) -> Result<(), ApiError> {
+    let shown = || -> Result<(u64, u64), ApiError> {
+        match std::fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return Err(install_conflict()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(install_conflict());
+            }
+            Err(_) => return Err(install_failed()),
+        }
+        let file = open_unfollowed(target, false).map_err(|_| install_failed())?;
+        let meta = file.metadata().map_err(|_| install_failed())?;
+        let facts = facts(&file).map_err(|_| install_failed())?;
+        if !meta.file_type().is_file() || facts.links != 1 || facts.private != Some(true) {
+            return Err(install_conflict());
+        }
+        Ok(facts.id)
+    };
+    let before = shown()?;
+    let db = match Database::open_read_only_encrypted(target, key) {
+        Ok(db) => db,
+        Err(crate::Error::Locked | crate::Error::Io(_)) => return Err(install_failed()),
+        Err(_) => return Err(install_conflict()),
+    };
+    if db.lineage() != Some(lineage)
+        || db.dimensions() != config.dimensions
+        || !db.is_encrypted()
+        || db.has_commit_timestamps()
+    {
+        return Err(install_conflict());
+    }
+    drop(db);
+    // The file opened is the file shown: not replaced in between.
+    if shown()? != before {
+        return Err(install_conflict());
+    }
+    Ok(())
+}
+
+/// The completion receipt [`install`] places beside `target` once the seed
+/// is durably in place, and before the writer can start.
+pub(in crate::server::tenant_provisioning) fn completion_path(target: &Path) -> Option<PathBuf> {
+    let name = target.file_name()?.to_str()?;
+    Some(target.with_file_name(format!("{name}.install-complete.json")))
+}
+
+/// The exact completion receipt of the install of `bundle` (raw bytes)
+/// authorized by `authorized` for `operation_id`'s seed `receipt`. The
+/// installer and the control side derive the same bytes.
+fn completion(
+    operation_id: &str,
+    authorized: &Authorization,
+    bundle: &[u8],
+    receipt: &SeedReceipt,
+) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema": COMPLETION_SCHEMA,
+        "operation_id": operation_id,
+        "attempt": authorized.attempt,
+        "step": authorized.step,
+        "writer": authorized.writer,
+        "request_digest": authorized.request_digest,
+        "bundle_digest": sha256_hex(bundle),
+        "lineage": receipt.lineage,
+        "database_digest": receipt.database_digest,
+    }))
+    .expect("serializing to memory cannot fail")
+}
+
+/// Whether `observed` is exactly the completion receipt of the install of
+/// `receipt` into `writer` that `journal` settled to `bundle` ([`settled`]).
+/// This is the control side's check of a writer-reported completion; no
+/// writer endpoint reports it yet, so readiness cannot use it.
+#[allow(dead_code)]
+pub(in crate::server::tenant_provisioning) fn completion_observed(
+    journal: &Journal,
+    operation_id: &str,
+    writer: &str,
+    receipt: &SeedReceipt,
+    bundle: &[u8],
+    observed: &[u8],
+) -> bool {
+    if !settled(journal, operation_id, writer, receipt, bundle) {
+        return false;
+    }
+    authorization(journal, operation_id, writer, receipt).is_some_and(|(authorized, _)| {
+        completion(operation_id, &authorized, bundle, receipt) == observed
     })
 }
 
@@ -574,14 +729,33 @@ mod tests {
         let data = private_dir();
         let target = data.path().join("vectors.vlite");
         let first = install(&path, data.path(), &target, OP, &key_hex(7)).unwrap();
-        assert_eq!(first.placement, Placement::Created);
+        assert_eq!(first.outcome, Outcome::Placed(Placement::Created));
         let database = BASE64_STANDARD
             .decode(valid["database_base64"].as_str().unwrap())
             .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), database);
         assert_eq!(first.receipt.operation_id, OP);
         let again = install(&path, data.path(), &target, OP, &key_hex(7)).unwrap();
-        assert_eq!(again.placement, Placement::Matched);
+        assert_eq!(again.outcome, Outcome::Restarted);
+        assert_eq!(again.completion_digest, first.completion_digest);
+        assert_eq!(std::fs::read(&target).unwrap(), database);
+
+        // The completion names exactly this authorized bundle and seed.
+        let completion = std::fs::read(completion_path(&target).unwrap()).unwrap();
+        assert_eq!(first.completion_digest, sha256_hex(&completion));
+        let completion: Value = serde_json::from_slice(&completion).unwrap();
+        assert_eq!(completion["schema"], COMPLETION_SCHEMA);
+        assert_eq!(completion["operation_id"], OP);
+        assert_eq!(completion["step"], valid["authorization"]["step"]);
+        assert_eq!(
+            completion["bundle_digest"],
+            json!(sha256_hex(bundle.as_bytes()))
+        );
+        assert_eq!(completion["lineage"], valid["receipt"]["lineage"]);
+        assert_eq!(
+            completion["database_digest"],
+            valid["receipt"]["database_digest"]
+        );
 
         // The claim names exactly this authorized bundle.
         let claim: Value =
@@ -646,8 +820,196 @@ mod tests {
         let crashed_target = crashed.path().join("vectors.vlite");
         install(&path, crashed.path(), &crashed_target, OP, &key_hex(7)).unwrap();
         std::fs::remove_file(&crashed_target).unwrap();
+        std::fs::remove_file(completion_path(&crashed_target).unwrap()).unwrap();
         let resumed = install(&path, crashed.path(), &crashed_target, OP, &key_hex(7)).unwrap();
-        assert_eq!(resumed.placement, Placement::Created);
+        assert_eq!(resumed.outcome, Outcome::Placed(Placement::Created));
         assert_eq!(std::fs::read(&crashed_target).unwrap(), database);
+        assert!(completion_path(&crashed_target).unwrap().exists());
+
+        // A crash after the database, before the completion: the replay
+        // finds exactly the seed and records the completion.
+        std::fs::remove_file(completion_path(&crashed_target).unwrap()).unwrap();
+        let completed = install(&path, crashed.path(), &crashed_target, OP, &key_hex(7)).unwrap();
+        assert_eq!(completed.outcome, Outcome::Placed(Placement::Matched));
+        assert_eq!(completed.completion_digest, first.completion_digest);
+        assert_eq!(std::fs::read(&crashed_target).unwrap(), database);
+    }
+
+    /// One installed mount: (bundle file dir, data dir, bundle path, target).
+    #[cfg(target_os = "linux")]
+    fn installed(bundle: &str) -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf) {
+        let source = private_dir();
+        let path = source.path().join("bundle.json");
+        std::fs::write(&path, bundle).unwrap();
+        let data = private_dir();
+        let target = data.path().join("vectors.vlite");
+        install(&path, data.path(), &target, OP, &key_hex(7)).unwrap();
+        (source, data, path, target)
+    }
+
+    /// Once completed, a replay never writes the database: a missing,
+    /// different or unprivate completion, a database removed or replaced by
+    /// another (other key, lineage, configuration, a link or a directory),
+    /// or a database without a completion, is kept and refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_completed_install_admits_only_its_own_database_and_rewrites_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let bundle = fixture().to_string();
+        let refused = |dir: &Path, path: &Path, target: &Path| {
+            install(path, dir, target, OP, &key_hex(7))
+                .unwrap_err()
+                .code
+        };
+
+        // A different completion (another step's) is kept and refused.
+        let (_s, data, path, target) = installed(&bundle);
+        let completion = completion_path(&target).unwrap();
+        let mut other: Value =
+            serde_json::from_slice(&std::fs::read(&completion).unwrap()).unwrap();
+        other["step"] = json!(3);
+        std::fs::write(&completion, other.to_string()).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        assert_eq!(
+            refused(data.path(), &path, &target),
+            "seed_install_conflict"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&completion).unwrap()).unwrap(),
+            other
+        );
+
+        // A completion not shown private is refused.
+        let (_s, data, path, target) = installed(&bundle);
+        let completion = completion_path(&target).unwrap();
+        std::fs::set_permissions(&completion, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            refused(data.path(), &path, &target),
+            "seed_install_conflict"
+        );
+
+        // The database removed after completion is never re-seeded.
+        let (_s, data, path, target) = installed(&bundle);
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(
+            refused(data.path(), &path, &target),
+            "seed_install_conflict"
+        );
+        assert!(!target.exists());
+
+        // An evolved database without a completion is refused, kept.
+        let (_s, data, path, target) = installed(&bundle);
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let mut db = Database::open_encrypted(&target, &key).unwrap();
+        db.put(1, &[1.0, 2.0, 3.0], b"x").unwrap();
+        drop(db);
+        std::fs::remove_file(completion_path(&target).unwrap()).unwrap();
+        let evolved = std::fs::read(&target).unwrap();
+        assert_eq!(
+            refused(data.path(), &path, &target),
+            "seed_install_conflict"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), evolved);
+        assert!(!completion_path(&target).unwrap().exists());
+
+        // Foreign databases under this claim and completion are kept.
+        let foreign = |make: &dyn Fn(&Path)| {
+            let (_s, data, path, target) = installed(&bundle);
+            std::fs::remove_file(&target).unwrap();
+            make(&target);
+            let held = std::fs::symlink_metadata(&target)
+                .is_ok_and(|m| m.is_file())
+                .then(|| std::fs::read(&target).unwrap());
+            assert_eq!(
+                refused(data.path(), &path, &target),
+                "seed_install_conflict"
+            );
+            if let Some(held) = held {
+                assert_eq!(std::fs::read(&target).unwrap(), held);
+            }
+        };
+        let create = |target: &Path, dimensions: usize, key: u8, timestamps: bool| {
+            let options = CreateOptions {
+                format: Some(FormatVersion::V5),
+                encryption: Some(EncryptionKey::from_bytes([key; 32])),
+                commit_timestamps: timestamps,
+            };
+            drop(Database::create_with_options(target, dimensions, options).unwrap());
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        // Same key and configuration, but a new lineage.
+        foreign(&|t| create(t, 3, 7, false));
+        // Another key.
+        foreign(&|t| create(t, 3, 8, false));
+        // Other dimensions.
+        foreign(&|t| create(t, 4, 7, false));
+        // Commit timestamps.
+        foreign(&|t| create(t, 3, 7, true));
+        // Not a database.
+        foreign(&|t| {
+            std::fs::write(t, b"foreign").unwrap();
+            std::fs::set_permissions(t, std::fs::Permissions::from_mode(0o600)).unwrap();
+        });
+        // A link to this very install's seed, and a directory.
+        let (_keep, _seeded, _p, seeded_target) = installed(&bundle);
+        foreign(&|t| std::os::unix::fs::symlink(&seeded_target, t).unwrap());
+        foreign(&|t| std::fs::create_dir(t).unwrap());
+        // The seed itself, hard-linked (two links) or not private.
+        foreign(&|t| std::fs::hard_link(&seeded_target, t).unwrap());
+        foreign(&|t| {
+            std::fs::copy(&seeded_target, t).unwrap();
+            std::fs::set_permissions(t, std::fs::Permissions::from_mode(0o640)).unwrap();
+        });
+    }
+
+    /// A completed install's database held open by a running writer is
+    /// retriable, never a conflict, and is not touched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_completed_install_held_by_its_writer_is_retriable() {
+        let (_s, data, path, target) = installed(&fixture().to_string());
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let db = Database::open_encrypted(&target, &key).unwrap();
+        let before = std::fs::read(&target).unwrap();
+        assert_eq!(
+            install(&path, data.path(), &target, OP, &key_hex(7))
+                .unwrap_err()
+                .code,
+            "seed_install_failed"
+        );
+        drop(db);
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        assert_eq!(
+            install(&path, data.path(), &target, OP, &key_hex(7))
+                .unwrap()
+                .outcome,
+            Outcome::Restarted
+        );
+    }
+
+    /// The generated init container reruns before every start of the
+    /// writer's revision: once the legitimate writer has added data, the
+    /// same bundle's replay must keep that data, not refuse or rewrite it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_after_the_writer_added_data_keeps_it() {
+        let bundle = fixture().to_string();
+        let source = private_dir();
+        let path = source.path().join("bundle.json");
+        std::fs::write(&path, &bundle).unwrap();
+        let data = private_dir();
+        let target = data.path().join("vectors.vlite");
+        install(&path, data.path(), &target, OP, &key_hex(7)).unwrap();
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let mut db = Database::open_encrypted(&target, &key).unwrap();
+        db.put(1, &[1.0, 2.0, 3.0], b"tenant data").unwrap();
+        drop(db);
+        let evolved = std::fs::read(&target).unwrap();
+
+        let restarted = install(&path, data.path(), &target, OP, &key_hex(7)).unwrap();
+        assert_eq!(restarted.outcome, Outcome::Restarted);
+        assert_eq!(std::fs::read(&target).unwrap(), evolved);
+        assert_eq!(Database::open_encrypted(&target, &key).unwrap().len(), 1);
     }
 }
