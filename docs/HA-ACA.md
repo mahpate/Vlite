@@ -982,7 +982,7 @@ The server runs the same check at
 dashboard's **Check writer readiness** form. The request carries only
 `writer_app` and `validator`. The file paths come from an optional `ready`
 object in the `--tenant-deployments-file` JSON:
-`"ready": {"gateway_trust_file", "authority_target_file", "authority_shared_key_file"?}`.
+`"ready": {"gateway_trust_file", "authority_target_file", "authority_shared_key_file"?, "validator_signer_file"?}`. The optional validator signer file is `{"public_key_bundle_file", "active_kid", "signing_key_file", "lifetime_ms"}` (lifetime 1..=300000 ms) under the admin directory; its `active_kid` must be the tenant-scoped `validator-<tenant>`, and the writer admits it only if that public key is in the writer's own gateway bundle. Without it the readiness proof is unauthenticated and activation is refused `validator_signer_unproven`.
 Without that object the route answers 409
 `tenant_deployments_ready_not_configured`.
 

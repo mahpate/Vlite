@@ -86,6 +86,7 @@ fn ready_reads_only_the_bound_stores_of_the_create_tenant() {
         trust,
         authority_target,
         authority_key: None,
+        validator_signer: None,
     };
     let code = |files: Files| run(&ops, &intent, &files).unwrap_err().code;
 
@@ -173,6 +174,7 @@ fn a_causal_ready_proof_reports_activation_refused() {
         epoch: 2,
         lineage: 0xabc,
         clocked: false,
+        authenticated: false,
     };
     let route = Route {
         tenant: "0123456789abcdef0123456789abcdef".into(),
@@ -192,4 +194,69 @@ fn a_causal_ready_proof_reports_activation_refused() {
     assert_eq!(value["activation"]["state"], "refused");
     assert_eq!(value["activation"]["code"], "serving_freshness_unproven");
     assert_eq!(value["route"]["writer"], "https://w.example");
+    assert_eq!(value["proof"]["validation"], "unauthenticated");
+
+    // A clocked but unauthenticated proof is still refused, for its signer.
+    let clocked = Proof {
+        clocked: true,
+        ..proof
+    };
+    let value = report(&clocked, &route);
+    assert_eq!(value["activation"]["code"], "validator_signer_unproven");
+    let value = report(
+        &Proof {
+            authenticated: true,
+            ..clocked
+        },
+        &route,
+    );
+    assert_eq!(value["proof"]["validation"], "authenticated");
+    assert_eq!(value["activation"]["state"], "eligible");
+}
+
+/// The validator signer file loads only a well-formed, bounded signer whose
+/// seed matches its named key; defects never echo key material.
+#[test]
+fn the_validator_signer_file_loads_only_a_bounded_matching_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let kid = ValidatorSigner::kid_for("0123456789abcdef0123456789abcdef");
+    let (seed, bundle) = crate::server::principal_envelope::generate(&kid, 1).unwrap();
+    let (_, other_bundle) = crate::server::principal_envelope::generate(&kid, 1).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let seed_file = write("validator.seed", seed.as_bytes());
+    let bundle_file = write("validator-bundle.json", bundle.to_string().as_bytes());
+    let other_file = write("other-bundle.json", other_bundle.to_string().as_bytes());
+    let signer = |bundle: &Path, kid: &str, lifetime: u64| {
+        write(
+            "signer.json",
+            json!({"public_key_bundle_file": bundle, "active_kid": kid,
+                "signing_key_file": seed_file, "lifetime_ms": lifetime})
+            .to_string()
+            .as_bytes(),
+        )
+    };
+
+    let loaded = load_validator_signer(&signer(&bundle_file, &kid, 30_000)).unwrap();
+    assert_eq!(loaded.signer.metadata().active_kid, kid);
+    assert_eq!(loaded.lifetime_ms, 30_000);
+
+    for (case, path) in [
+        ("zero lifetime", signer(&bundle_file, &kid, 0)),
+        ("long lifetime", signer(&bundle_file, &kid, 300_001)),
+        (
+            "unknown kid",
+            signer(&bundle_file, "validator-other", 30_000),
+        ),
+        ("foreign public key", signer(&other_file, &kid, 30_000)),
+        ("missing file", dir.path().join("absent.json")),
+        ("not a signer", write("signer.json", br#"{"extra":1}"#)),
+    ] {
+        let error = load_validator_signer(&path).err().expect(case);
+        assert_eq!(error.code, "validator_signer_invalid", "{case}");
+        assert!(!error.message.contains(seed.trim()), "{case}");
+    }
 }

@@ -522,6 +522,18 @@ impl Snapshot {
         verify(&self.0, token, now)
     }
 
+    /// The grant of `id` if it is valid, unrevoked and unexpired at `now`,
+    /// without its secret: what a gateway would forward for it.
+    pub(super) fn live_grant(&self, id: &str, now: u64) -> Option<Grant> {
+        self.0
+            .iter()
+            .find(|e| e.id == id)
+            .filter(|e| {
+                e.revoked_unix_ms.is_none() && now < e.expires_unix_ms && e.validate().is_some()
+            })
+            .and_then(Entry::grant)
+    }
+
     /// Revokes `id` in this snapshot (idempotent: an earlier revocation time
     /// is kept). 404 `credential_not_found` when the snapshot lacks it.
     pub(super) fn revoke(&mut self, id: &str, now: u64) -> Result<(), ApiError> {

@@ -36,6 +36,64 @@ pub(super) struct Files {
     pub(super) authority_target: PathBuf,
     #[serde(default, rename = "authority_shared_key_file")]
     pub(super) authority_key: Option<PathBuf>,
+    /// The tenant's validator signer file ([`SignerFile`]). Without it the
+    /// readiness proof is unauthenticated and activation is refused
+    /// `validator_signer_unproven`.
+    #[serde(default, rename = "validator_signer_file")]
+    pub(super) validator_signer: Option<PathBuf>,
+}
+
+/// A tenant-scoped validator signer under the admin directory: the public
+/// bundle naming its key, the active key identity (`validator-<tenant>`),
+/// its signing seed file and the envelope lifetime. The writer trusts it
+/// only if the operator delivered that public key into the writer's bundle.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignerFile {
+    public_key_bundle_file: PathBuf,
+    active_kid: String,
+    signing_key_file: PathBuf,
+    lifetime_ms: u64,
+}
+
+const MAX_VALIDATOR_LIFETIME_MS: u64 = 300_000;
+
+/// Loads the validator signer at `path`; any defect refuses
+/// `validator_signer_invalid` without echoing key material.
+pub(super) fn load_validator_signer(path: &Path) -> Result<ValidatorSigner, ApiError> {
+    use crate::server::{gateway_trust, principal_envelope};
+    let invalid = |why: String| refused("validator_signer_invalid", why);
+    let file: SignerFile = serde_json::from_slice(
+        &gateway_trust::read_bounded(path, gateway_trust::MAX_CONFIG_BYTES, "validator signer")
+            .map_err(invalid)?,
+    )
+    .map_err(|_| invalid("the validator signer file is not a signer file".into()))?;
+    if !(1..=MAX_VALIDATOR_LIFETIME_MS).contains(&file.lifetime_ms) {
+        return Err(invalid(format!(
+            "lifetime_ms must be 1..={MAX_VALIDATOR_LIFETIME_MS}"
+        )));
+    }
+    let bundle = gateway_trust::read_bounded(
+        &file.public_key_bundle_file,
+        gateway_trust::MAX_CONFIG_BYTES,
+        "validator public key bundle",
+    )
+    .map_err(invalid)?;
+    let mut text = gateway_trust::read_bounded(&file.signing_key_file, 1024, "validator key")
+        .map_err(invalid)?;
+    let seed = std::str::from_utf8(&text)
+        .map_err(|_| "invalid signing material")
+        .and_then(principal_envelope::decode_seed);
+    text.fill(0);
+    let mut seed = seed.map_err(|why| invalid(why.into()))?;
+    let signer = principal_envelope::Signer::from_gateway_bundle(
+        principal_envelope::GatewayKeyBundle::new(&bundle, &file.active_kid, Some(&seed[..])),
+    );
+    seed.fill(0);
+    Ok(ValidatorSigner {
+        signer: signer.map_err(|why| invalid(why.into()))?,
+        lifetime_ms: file.lifetime_ms,
+    })
 }
 
 /// The request shape both surfaces accept: a 32-hex operation, a Container
@@ -165,6 +223,11 @@ pub(super) fn ready(
     client_id: Option<String>,
 ) -> Result<Value, ApiError> {
     let (loaded, bound) = bind(ops, operation, &files.trust)?;
+    let validation = files
+        .validator_signer
+        .as_deref()
+        .map(load_validator_signer)
+        .transpose()?;
     let intent = &loaded.intent;
     let archive = &bound.archive;
     let projection_at = archive
@@ -256,13 +319,22 @@ pub(super) fn ready(
                 .manifest_sha256)
         },
         None,
+        validation.as_ref(),
+        Served::authenticated_get,
     )?;
     Ok(report(&proof, &route))
 }
 
-/// The proof, its route and the activation decision a causal proof gets.
+/// The proof, its route and the activation decision: a causal proof is
+/// refused for freshness first, then an unauthenticated one.
 fn report(proof: &Proof, route: &Route) -> Value {
-    let refusal = (!proof.clocked).then(serving_freshness_unproven);
+    let refusal = if !proof.clocked {
+        Some(serving_freshness_unproven())
+    } else if !proof.authenticated {
+        Some(validator_signer_unproven())
+    } else {
+        None
+    };
     json!({
         "operation_id": proof.operation_id,
         "proof": {
@@ -271,6 +343,7 @@ fn report(proof: &Proof, route: &Route) -> Value {
             "epoch": proof.epoch,
             "lineage": format!("{:016x}", proof.lineage),
             "freshness": if proof.clocked { "clock" } else { "causal" },
+            "validation": if proof.authenticated { "authenticated" } else { "unauthenticated" },
         },
         "route": route,
         "activation": match refusal {
