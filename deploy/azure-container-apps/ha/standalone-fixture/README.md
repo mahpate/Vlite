@@ -465,6 +465,35 @@ The parent session independently ran Linux tests on a clean checkout of
 
 These are intermediate results. No new image or ACA qualification was run.
 
+These checks ran on the merged tree `4ac5ccc4`, which is published as
+`8ded994e` with these docs added. All of them passed:
+
+| Check | Result |
+| --- | --- |
+| Linux `cargo test --locked --features server --lib -- server::tenant_provisioning server::gateway server::credentials` | 1469 passed, 0 failed, 4 ignored |
+| `cargo test --locked --features server,mcp --test graph_surface_parity` | 7 passed, 0 failed |
+| `cargo clippy --locked --features server --all-targets -- -D warnings` | clean |
+| `maintenance-driver.test.ps1` | passed |
+| `test.ps1` | passed |
+| `disposable-writer-template.test.ps1` | 196 refusals |
+| `s8-ordinal.test.ps1` | 232 checks |
+| `qualify-disposable-writer.test.ps1` | 5976 checks |
+| `build_site_docs.py` | 44 docs rendered |
+| `tests/api_reference.py` | 954 items |
+
+Limitations:
+- **Evidence form:** the results are filtered console output, not retained
+  full logs. The parent session recovered the commands and results into
+  `ha-8ded994e-integration-execution.json` (SHA-256
+  `424a185ff70dc3d7d89196c96d6d9b9d92c4a58c25faf3d73593b3d56d4f2ec3`). That
+  file is not an independent rerun.
+- **Not run:**
+  - the full Linux lib suite and Windows cargo tests
+  - the Azurite tests
+  - the dashboard, site-link and diagram checks; those files are unchanged
+    from `6ff41680`
+  - any image build or container, topology or ACA run
+
 ## Control/seed baseline record (2f1cdf61 image, fixture 9a2132cd)
 
 The parent session ran an actual-container control and Azurite fixture
@@ -504,4 +533,4 @@ The parent session's files are in
 | --- | --- |
 | `ha-2f1-control-seed-baseline-c.json` | `cf618ae877a733c6d1a649dc51b5d29b707123a6be03837fa568547eae1c5929` |
 | matching `.log` | `a97c3d62035d89e756253ed4ec4d3f326a73dcd6f7b047760ddaff083ff545e6` |
-| `ha-control-seed-runtime.py` (fixture script) | `3d227214fd35f8b563a8e4355907ef63d00ef39e18e4318b8efd89b4c2a495b5` |
+| `ha-control-seed-baseline-c-2f1.py` (the preserved script for this run; the working runtime script has since changed) | `3d227214fd35f8b563a8e4355907ef63d00ef39e18e4318b8efd89b4c2a495b5` |
