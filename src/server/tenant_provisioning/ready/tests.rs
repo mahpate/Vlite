@@ -230,9 +230,10 @@ fn the_validator_signer_file_loads_only_a_bounded_matching_key() {
     let seed_file = write("validator.seed", seed.as_bytes());
     let bundle_file = write("validator-bundle.json", bundle.to_string().as_bytes());
     let other_file = write("other-bundle.json", other_bundle.to_string().as_bytes());
-    let signer = |bundle: &Path, kid: &str, lifetime: u64| {
+    // Each case writes its own file, so no case can overwrite another's input.
+    let signer = |name: &str, bundle: &Path, kid: &str, lifetime: u64| {
         write(
-            "signer.json",
+            &format!("{name}.json"),
             json!({"public_key_bundle_file": bundle, "active_kid": kid,
                 "signing_key_file": seed_file, "lifetime_ms": lifetime})
             .to_string()
@@ -240,23 +241,44 @@ fn the_validator_signer_file_loads_only_a_bounded_matching_key() {
         )
     };
 
-    let loaded = load_validator_signer(&signer(&bundle_file, &kid, 30_000)).unwrap();
+    let loaded = load_validator_signer(&signer("valid", &bundle_file, &kid, 30_000)).unwrap();
     assert_eq!(loaded.signer.metadata().active_kid, kid);
     assert_eq!(loaded.lifetime_ms, 30_000);
 
-    for (case, path) in [
-        ("zero lifetime", signer(&bundle_file, &kid, 0)),
-        ("long lifetime", signer(&bundle_file, &kid, 300_001)),
+    let lifetime = format!("lifetime_ms must be 1..={MAX_VALIDATOR_LIFETIME_MS}");
+    let cases = [
+        ("zero lifetime", signer("zero", &bundle_file, &kid, 0)),
+        (
+            "long lifetime",
+            signer("long", &bundle_file, &kid, MAX_VALIDATOR_LIFETIME_MS + 1),
+        ),
         (
             "unknown kid",
-            signer(&bundle_file, "validator-other", 30_000),
+            signer("kid", &bundle_file, "validator-other", 30_000),
         ),
-        ("foreign public key", signer(&other_file, &kid, 30_000)),
+        (
+            "foreign public key",
+            signer("foreign", &other_file, &kid, 30_000),
+        ),
         ("missing file", dir.path().join("absent.json")),
-        ("not a signer", write("signer.json", br#"{"extra":1}"#)),
-    ] {
-        let error = load_validator_signer(&path).err().expect(case);
+        ("not a signer", write("extra.json", br#"{"extra":1}"#)),
+    ];
+    let mut messages = Vec::new();
+    for (case, path) in &cases {
+        let error = load_validator_signer(path).err().expect(case);
         assert_eq!(error.code, "validator_signer_invalid", "{case}");
         assert!(!error.message.contains(seed.trim()), "{case}");
+        messages.push(error.message);
     }
+    // Each defect is refused for its own reason, not as malformed JSON.
+    let not_a_signer = "the validator signer file is not a signer file";
+    assert_eq!(messages[0], lifetime);
+    assert_eq!(messages[1], lifetime);
+    for (i, message) in messages.iter().enumerate().take(5) {
+        assert_ne!(message, not_a_signer, "{}", cases[i].0);
+    }
+    assert!(messages[2] != lifetime && messages[3] != lifetime);
+    assert_ne!(messages[2], messages[4]);
+    assert_ne!(messages[3], messages[4]);
+    assert_eq!(messages[5], not_a_signer);
 }
