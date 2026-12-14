@@ -187,7 +187,21 @@ pub(super) fn verify_restored(
     set: &crate::memory::binding::BindingSet,
     now_ms: u64,
 ) -> Result<(usize, usize), &'static str> {
-    let mut db = Database::open_read_only(path).map_err(|_| RECORDS_UNREADABLE)?;
+    verify_restored_with_key(path, set, now_ms, None)
+}
+
+/// [`verify_restored`] with the caller's key for an encrypted database copy.
+pub(super) fn verify_restored_with_key(
+    path: &std::path::Path,
+    set: &crate::memory::binding::BindingSet,
+    now_ms: u64,
+    key: Option<&crate::EncryptionKey>,
+) -> Result<(usize, usize), &'static str> {
+    let mut db = match key {
+        Some(key) => Database::open_read_only_encrypted(path, key),
+        None => Database::open_read_only(path),
+    }
+    .map_err(|_| RECORDS_UNREADABLE)?;
     let orphans = prepare(&mut db, &reserved::Bindings::new(set.clone()), now_ms)?;
     Ok((set.bindings.len(), orphans.len()))
 }

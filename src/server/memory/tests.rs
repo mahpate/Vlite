@@ -283,7 +283,7 @@ fn a_read_only_database_writes_no_record() {
 }
 
 #[test]
-fn a_read_only_replica_still_refuses_a_file_that_contradicts_its_records() {
+fn verify_restored_checks_plaintext_binding_records() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("replica-record.vlite");
     let mut db = Database::create(&path, 2).unwrap();
@@ -291,13 +291,59 @@ fn a_read_only_replica_still_refuses_a_file_that_contradicts_its_records() {
     db.create_collection("notes_ev", spec()).unwrap();
     assert_eq!(prepare(&mut db, &bindings(BINDINGS)), Ok(()));
     drop(db);
-    let mut db = Database::open_read_only(&path).unwrap();
-    assert_eq!(prepare(&mut db, &bindings(BINDINGS)), Ok(()));
+    assert_eq!(
+        verify_restored(&path, bindings(BINDINGS).set(), NOW),
+        Ok((1, 0))
+    );
     let longer = BINDINGS.replace("86400000", "86400001");
     assert_eq!(
-        prepare(&mut db, &bindings(&longer)),
+        verify_restored(&path, bindings(&longer).set(), NOW),
         Err("a memory binding changed its graph, evidence collection or receipt window")
     );
+}
+
+#[test]
+fn verify_restored_checks_encrypted_records_without_applying_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("encrypted.vlite");
+    let key = crate::EncryptionKey::from_bytes([7; 32]);
+    let mut db = Database::create_with_options(
+        &path,
+        2,
+        CreateOptions {
+            encryption: Some(key.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.create_graph("notes_graph").unwrap();
+    db.create_collection("notes_ev", spec()).unwrap();
+    let original = bindings(BINDINGS);
+    prepare(&mut db, &original).unwrap();
+    assert!(record(&db, "notes_graph").is_some());
+    assert!(provisioned(&db, "notes_graph", &scope("@root", "a", None)));
+    drop(db);
+    let before = std::fs::read(&path).unwrap();
+
+    let wrong = crate::EncryptionKey::from_bytes([8; 32]);
+    for missing_or_wrong in [None, Some(&wrong)] {
+        assert_eq!(
+            verify_restored_with_key(&path, original.set(), NOW, missing_or_wrong),
+            Err(RECORDS_UNREADABLE)
+        );
+    }
+    let check =
+        |file: &reserved::Bindings| verify_restored_with_key(&path, file.set(), NOW, Some(&key));
+    assert_eq!(check(&original), Ok((1, 0)));
+    assert_eq!(check(&reserved::Bindings::default()), Ok((0, 1)));
+    let changed = BINDINGS.replace(r#""agent":"a""#, r#""agent":"c""#);
+    assert_eq!(
+        check(&bindings(&changed)),
+        Err("a memory binding changed without a higher generation")
+    );
+    let rotated = changed.replace(r#""generation":1"#, r#""generation":2"#);
+    assert_eq!(check(&bindings(&rotated)), Ok((1, 0)));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 #[test]
