@@ -83,6 +83,67 @@ fn encoded_bytes(segment: &LogSegment) -> u64 {
         .saturating_add(84)
 }
 
+/// Authenticate the exported bytes before uploading any of them, including the
+/// first suffix (which has no earlier index to bind its header).
+fn check_segment_profile(
+    segment: &LogSegment,
+    manifest: &Manifest,
+    key: Option<&EncryptionKey>,
+) -> Result<(), ApiError> {
+    let bad = || {
+        pitr(
+            "pitr_source_diverged",
+            "the segment does not match the HA archive profile",
+        )
+    };
+    let mut header =
+        crate::format::read_log_header(&mut std::io::Cursor::new(&segment.header), key)
+            .map_err(|_| bad())?;
+    if header.raw != segment.header || header.lineage != Some(segment.lineage) {
+        return Err(bad());
+    }
+    if let Some(expected) = &manifest.database.header_sha256 {
+        if sha_hex(&header.raw) != *expected {
+            return Err(bad());
+        }
+        // next_frame authenticates every on-disk frame. Its offsets here are
+        // relative to the suffix, not the primary file.
+        let mut frames = std::io::Cursor::new(&segment.frames);
+        header.length = segment.frames.len() as u64;
+        let mut offset = 0;
+        let mut sequence = segment.base_sequence;
+        let timestamped = header.flags & crate::format::FLAG_TIMESTAMPS != 0;
+        let mut pending_anchor = false;
+        while offset < header.length {
+            let frame = crate::format::next_frame(&mut frames, &header, offset)
+                .map_err(|_| bad())?
+                .ok_or_else(bad)?;
+            if sequence.checked_add(1) != Some(frame.sequence) {
+                return Err(bad());
+            }
+            if frame.operation == crate::format::OP_TIME_ANCHOR {
+                if !timestamped || pending_anchor {
+                    return Err(bad());
+                }
+                pending_anchor = true;
+            } else {
+                if timestamped != pending_anchor
+                    || !crate::format::frame_allowed(header.version, header.flags, &frame.disk)
+                {
+                    return Err(bad());
+                }
+                sequence = frame.sequence;
+                pending_anchor = false;
+            }
+            offset += frame.disk.len() as u64;
+        }
+        if pending_anchor || sequence != segment.last_sequence {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
 /// A replay target. Only exact archived checkpoints are supported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::server) enum ArchiveTarget {
@@ -247,6 +308,7 @@ pub(in crate::server) struct HaArchive {
     pub set_id: String,
     pub manifest: HaManifest,
     pub head: HeadRef,
+    opened_binding: String,
     database_sha256: String,
     index: Option<HaIndex>,
 }
@@ -270,6 +332,12 @@ impl RestorePlan {
 }
 
 impl HaArchive {
+    // The parsed manifest and head are accessible to callers. An append must
+    // still use the pair verified at open, including its encryption profile.
+    fn binding(head: &HeadRef, manifest: &HaManifest) -> Result<String, ApiError> {
+        Ok(sha_hex(&encode(&(head, manifest))?))
+    }
+
     pub(in crate::server) fn checkpoints(&self) -> &[HaCheckpoint] {
         self.index.as_ref().map_or(&[], |i| &i.checkpoints)
     }
@@ -354,7 +422,7 @@ impl HaIndex {
     ) -> Result<(), ApiError> {
         manifest.check()?;
         let baseline = &manifest.manifest;
-        let database = baseline.check(set_id, &baseline.installation_id)?.0;
+        let database = manifest.entries(set_id, &baseline.installation_id)?.0;
         check_database_size(database.bytes)?;
         let bad = || corrupt("the HA archive index is invalid or belongs to another baseline");
         if self.schema != HA_INDEX_SCHEMA
@@ -364,6 +432,11 @@ impl HaIndex {
             || self.baseline_sequence != baseline.database.commits
             || self.baseline_sha256 != database.sha256
             || !is_sha256(&self.header_sha256)
+            || baseline
+                .database
+                .header_sha256
+                .as_ref()
+                .is_some_and(|sha| sha != &self.header_sha256)
             || self.checkpoints.is_empty()
             || self.checkpoints.len() > MAX_CHECKPOINTS
             || head.epoch != self.authority.epoch
@@ -477,7 +550,7 @@ impl Sets {
                 "the HA manifest epoch differs from the authority head",
             ));
         }
-        let (database, bundle) = manifest.manifest.check(id, &record.installation_id)?;
+        let (database, bundle) = manifest.entries(id, &record.installation_id)?;
         check_database_size(database.bytes)?;
         if bundle.bytes > recovery_bundle::MAX_BYTES {
             return Err(corrupt("the HA baseline recovery bundle is too large"));
@@ -507,6 +580,7 @@ impl Sets {
         };
         Ok(HaArchive {
             set_id: id.clone(),
+            opened_binding: HaArchive::binding(head, &manifest)?,
             manifest,
             head: head.clone(),
             database_sha256,
@@ -519,8 +593,9 @@ impl Sets {
     /// no pin and no payload read.
     pub(in crate::server) fn restore_plan(&self, head: &HeadRef) -> Result<RestorePlan, ApiError> {
         let archive = self.open_archive_ha_at(head)?;
-        let manifest = &archive.manifest.manifest;
-        let (database, bundle) = manifest.check(&archive.set_id, &manifest.installation_id)?;
+        let manifest = &archive.manifest;
+        let (database, bundle) =
+            manifest.entries(&archive.set_id, &manifest.manifest.installation_id)?;
         Ok(RestorePlan {
             database: database.bytes,
             bundle: bundle.bytes,
@@ -562,6 +637,9 @@ impl Sets {
         if observed.record.head.as_ref() != Some(&archive.head) {
             return Err(AuthorityError::HeadMoved(observed.clone()).into());
         }
+        if HaArchive::binding(&archive.head, &archive.manifest)? != archive.opened_binding {
+            return Err(corrupt("the opened HA head or manifest changed").into());
+        }
         if observed.record.writer_id.as_deref() != Some(&identity.writer_id)
             || observed.record.epoch != identity.epoch
             || observed.record.scope_id != identity.scope_id
@@ -589,9 +667,26 @@ impl Sets {
         authority: &AuthorityStore,
         claim: &Claim,
     ) -> Result<HaCheckpoint, HaArchiveError> {
+        self.append_checkpoint_ha_with_key(
+            archive, segment, bundle, now, authorize, authority, claim, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::server) fn append_checkpoint_ha_with_key(
+        &self,
+        archive: &HaArchive,
+        segment: &LogSegment,
+        bundle: &dyn Fn(&str) -> Result<Vec<u8>, ApiError>,
+        now: u64,
+        authorize: Authorize<'_>,
+        authority: &AuthorityStore,
+        claim: &Claim,
+        key: Option<&EncryptionKey>,
+    ) -> Result<HaCheckpoint, HaArchiveError> {
         let mut step = work::Step::new(self.work.clone());
         let appended = self.append_checkpoint_ha_step(
-            archive, segment, bundle, now, authorize, authority, claim, &mut step,
+            archive, segment, bundle, now, authorize, authority, claim, key, &mut step,
         );
         step.settle(match &appended {
             Ok(_) => work::Ended::Advanced,
@@ -611,6 +706,7 @@ impl Sets {
         authorize: Authorize<'_>,
         authority: &AuthorityStore,
         claim: &Claim,
+        key: Option<&EncryptionKey>,
         step: &mut work::Step,
     ) -> Result<HaCheckpoint, HaArchiveError> {
         let observed = authority.verify_writer(claim)?;
@@ -618,6 +714,7 @@ impl Sets {
         let id = &archive.set_id;
         let manifest = &archive.manifest.manifest;
         let identity = &archive.manifest.authority;
+        manifest.require_key(key)?;
         if archive.head.set_id != *id {
             return Err(corrupt("the HA archive set differs from its head").into());
         }
@@ -668,6 +765,7 @@ impl Sets {
         if total.saturating_add(bytes) > MAX_ARCHIVE_BYTES {
             return Err(pitr("pitr_archive_full", "the HA archive reached its size limit").into());
         }
+        check_segment_profile(segment, manifest, key)?;
         let segment_upload = Upload::bytes(ROLE_SEGMENT, segment.to_bytes());
         let chain_sha256 = ha_chain(
             &archive.head.chain_sha256,
@@ -990,6 +1088,7 @@ impl Sets {
             index.baseline_sequence,
             &index.checkpoints,
             work::Space::Legacy,
+            None,
         )
     }
 
@@ -1001,7 +1100,18 @@ impl Sets {
         dir: &FilePath,
         head: &HeadRef,
     ) -> Result<Replayed, ApiError> {
-        self.replay_archive_ha_in(fetched, target, dir, head, work::Space::Legacy)
+        self.replay_archive_ha_with_key(fetched, target, dir, head, None)
+    }
+
+    pub(in crate::server) fn replay_archive_ha_with_key(
+        &self,
+        fetched: &Fetched,
+        target: ArchiveTarget,
+        dir: &FilePath,
+        head: &HeadRef,
+        key: Option<&EncryptionKey>,
+    ) -> Result<Replayed, ApiError> {
+        self.replay_archive_ha_in(fetched, target, dir, head, work::Space::Legacy, key)
     }
 
     fn replay_archive_ha_in(
@@ -1011,9 +1121,11 @@ impl Sets {
         dir: &FilePath,
         head: &HeadRef,
         space: work::Space<'_>,
+        key: Option<&EncryptionKey>,
     ) -> Result<Replayed, ApiError> {
         let archive = self.open_archive_ha_at(head)?;
         archive.check_fetched(fetched)?;
+        fetched.manifest.require_key(key)?;
         let Some(index) = &archive.index else {
             return Err(not_found(
                 "pitr_archive_missing",
@@ -1033,6 +1145,7 @@ impl Sets {
             index.baseline_sequence,
             &checkpoints,
             space,
+            key,
         )
     }
 
@@ -1056,11 +1169,39 @@ impl Sets {
         head: &HeadRef,
         space: work::Space<'_>,
     ) -> Result<Option<Replayed>, ApiError> {
+        self.restore_ha_head_in_with_key(fetched, dir, head, space, None)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::server) fn restore_ha_head_with_key(
+        &self,
+        fetched: &Fetched,
+        dir: &FilePath,
+        head: &HeadRef,
+        key: Option<&EncryptionKey>,
+    ) -> Result<Option<Replayed>, ApiError> {
+        self.restore_ha_head_in_with_key(fetched, dir, head, work::Space::Legacy, key)
+    }
+
+    pub(super) fn restore_ha_head_in_with_key(
+        &self,
+        fetched: &Fetched,
+        dir: &FilePath,
+        head: &HeadRef,
+        space: work::Space<'_>,
+        key: Option<&EncryptionKey>,
+    ) -> Result<Option<Replayed>, ApiError> {
         if head.index_sha256.is_some() {
-            self.replay_archive_ha_in(fetched, ArchiveTarget::Latest, dir, head, space)
+            self.replay_archive_ha_in(fetched, ArchiveTarget::Latest, dir, head, space, key)
                 .map(Some)
         } else {
             self.open_archive_ha_at(head)?.check_fetched(fetched)?;
+            fetched.manifest.require_key(key)?;
+            if let Some(key) = key {
+                fetched
+                    .manifest
+                    .check_encrypted_header(&fetched.database, key)?;
+            }
             Ok(None)
         }
     }
@@ -1075,6 +1216,7 @@ impl Sets {
         baseline_sequence: u64,
         checkpoints: &[Checkpoint],
         space: work::Space<'_>,
+        key: Option<&EncryptionKey>,
     ) -> Result<Replayed, ApiError> {
         let id = &fetched.record.set_id;
         let manifest = &fetched.manifest;
@@ -1098,7 +1240,7 @@ impl Sets {
         let path = &checkpoints[..=position];
         let needed: u64 = path.iter().map(|c| c.segment_bytes).sum();
         space.before_replay(fetched.verification.bytes, needed, dir)?;
-        let mut follower = ReplicaFollower::open(&fetched.database, None).map_err(|e| {
+        let mut follower = ReplicaFollower::open(&fetched.database, key).map_err(|e| {
             note_engine_write(&e);
             corrupt(format!("the baseline cannot be replayed: {e}"))
         })?;
@@ -1109,7 +1251,13 @@ impl Sets {
         }
         self.apply_segments(id, manifest, header_sha256, path, &mut follower)?;
         let checkpoint = path[position].clone();
-        let verification = seal(follower, &fetched.database, checkpoint.sequence, manifest)?;
+        let verification = seal_with_key(
+            follower,
+            &fetched.database,
+            checkpoint.sequence,
+            manifest,
+            key,
+        )?;
         let bundle = self.checkpoint_bundle(id, manifest, &checkpoint)?;
         Ok(Replayed {
             checkpoint,
@@ -1126,6 +1274,17 @@ impl Sets {
         database: &FilePath,
         head: &HeadRef,
     ) -> Result<Follow, ApiError> {
+        self.follow_archive_ha_with_key(record, manifest, database, head, None)
+    }
+
+    pub(in crate::server) fn follow_archive_ha_with_key(
+        &self,
+        record: &Record,
+        manifest: &Manifest,
+        database: &FilePath,
+        head: &HeadRef,
+        key: Option<&EncryptionKey>,
+    ) -> Result<Follow, ApiError> {
         let archive = self.open_archive_ha_at(head)?;
         if record.set_id != head.set_id
             || record.manifest_sha256 != head.manifest_sha256
@@ -1133,8 +1292,21 @@ impl Sets {
         {
             return Err(corrupt("the followed baseline differs from the HA head"));
         }
-        let mut follower = match ReplicaFollower::open(database, None) {
+        manifest.require_key(key)?;
+        if let Some(key) = key {
+            manifest.check_encrypted_header(database, key)?;
+        }
+        let mut follower = match ReplicaFollower::open(database, key) {
             Ok(follower) => follower,
+            Err(
+                crate::Error::EncryptionKeyRequired
+                | crate::Error::EncryptionKeyMismatch { .. }
+                | crate::Error::NotEncrypted,
+            ) => {
+                return Err(corrupt(
+                    "the followed copy does not match the HA key/profile",
+                ));
+            }
             Err(error) => {
                 return Ok(Follow::Reseed(format!(
                     "the copy cannot be followed: {error}"
@@ -1179,7 +1351,7 @@ impl Sets {
             .expect("checkpoints have an index")
             .header_sha256;
         self.apply_segments(&record.set_id, manifest, header, path, &mut follower)?;
-        seal(follower, database, head.sequence, manifest)?;
+        seal_with_key(follower, database, head.sequence, manifest, key)?;
         Ok(Follow::Applied {
             sequence: head.sequence,
             segments: path.len(),
@@ -1390,6 +1562,17 @@ fn seal(
     sequence: u64,
     manifest: &Manifest,
 ) -> Result<maintenance::Verification, ApiError> {
+    seal_with_key(follower, database, sequence, manifest, None)
+}
+
+fn seal_with_key(
+    follower: ReplicaFollower,
+    database: &FilePath,
+    sequence: u64,
+    manifest: &Manifest,
+    key: Option<&EncryptionKey>,
+) -> Result<maintenance::Verification, ApiError> {
+    manifest.require_key(key)?;
     if follower.applied_sequence() != sequence {
         return Err(corrupt("the replay did not reach the checkpoint"));
     }
@@ -1397,10 +1580,10 @@ fn seal(
         note_engine_write(&e);
         corrupt(format!("the replayed database cannot be closed: {e}"))
     })?;
-    let verification = maintenance::verify(database)
-        .map_err(|e| corrupt(format!("the replayed database failed verification: {e}")))?;
-    let detail = maintenance::inspect_detail(database)
-        .map_err(|e| corrupt(format!("the replayed database failed inspection: {e}")))?;
+    if let Some(key) = key {
+        manifest.check_encrypted_header(database, key)?;
+    }
+    let (verification, detail) = verify_snapshot(database, key)?;
     if verification.inspection.commits != sequence
         || verification.inspection.incomplete_tail_bytes != 0
         || detail.lineage.map(lineage_hex) != manifest.source_lineage
@@ -1505,6 +1688,7 @@ mod tests {
         observed: Observed,
         archive: HaArchive,
         segment: LogSegment,
+        uploads: [Upload; 2],
         dir: tempfile::TempDir,
     }
 
@@ -1531,18 +1715,36 @@ mod tests {
     }
 
     fn setup() -> Env {
+        setup_profile(None)
+    }
+
+    fn setup_profile(key: Option<&EncryptionKey>) -> Env {
         let meta = Arc::new(Memory::default());
         let data = Arc::new(Memory::default());
         let sets = Sets::new(meta.clone(), data.clone(), false, PREFIX.into());
         let authority = Arc::new(AuthorityStore::new(meta.clone(), PREFIX.into()));
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.vlite");
-        let mut database = Database::create(&source, 3).unwrap();
+        let mut database = Database::create_with_options(
+            &source,
+            3,
+            crate::CreateOptions {
+                encryption: key.cloned(),
+                commit_timestamps: key.is_some(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         database.put(1, &[1.0, 0.0, 0.0], b"one").unwrap();
         database.close().unwrap();
-        let verification = maintenance::verify(&source).unwrap();
-        let detail = maintenance::inspect_detail(&source).unwrap();
-        let database_upload = Upload::file(ROLE_DATABASE, source.clone()).unwrap();
+        let snapshot = dir.path().join("snapshot.vlite");
+        match key {
+            Some(key) => maintenance::backup_with_key(&source, &snapshot, key),
+            None => maintenance::backup(&source, &snapshot),
+        }
+        .unwrap();
+        let (verification, detail) = verify_snapshot(&snapshot, key).unwrap();
+        let database_upload = Upload::file(ROLE_DATABASE, snapshot.clone()).unwrap();
         let id = new_set_id(1_700_000_000_000).unwrap();
         let mut manifest = Manifest::new(
             &id,
@@ -1567,8 +1769,16 @@ mod tests {
             .create(INSTALL, "scope", manifest.source_lineage.as_ref().unwrap())
             .unwrap();
         let (claim, _) = authority.claim(&created, 1).unwrap();
+        let schema = if let Some(key) = key {
+            manifest.encrypted = true;
+            manifest.database.header_sha256 =
+                Some(encrypted_header_sha256(&snapshot, key).unwrap());
+            HA_ENCRYPTED_MANIFEST_SCHEMA
+        } else {
+            HA_MANIFEST_SCHEMA
+        };
         let manifest = HaManifest {
-            schema: HA_MANIFEST_SCHEMA.into(),
+            schema: schema.into(),
             authority: HaIdentity {
                 writer_id: claim.writer_id.clone(),
                 epoch: claim.epoch,
@@ -1578,10 +1788,10 @@ mod tests {
             manifest,
         };
         let observed = sets
-            .publish_ha(&authority, &claim, &manifest, &uploads, 1, &fake::open)
+            .publish_ha_with_key(&authority, &claim, &manifest, &uploads, 1, &fake::open, key)
             .unwrap();
         let archive = sets.open_archive_ha(&authority, &claim).unwrap();
-        let mut database = Database::open(&source).unwrap();
+        let mut database = Database::open_inner(&source, key).unwrap();
         database.put(2, &[0.0, 1.0, 0.0], b"two").unwrap();
         let segment = database
             .export_log(archive.next_base(), MAX_SEGMENT_BYTES)
@@ -1596,6 +1806,7 @@ mod tests {
             observed,
             archive,
             segment,
+            uploads,
             dir,
         }
     }
@@ -1611,6 +1822,303 @@ mod tests {
             &env.authority,
             &env.claim,
         )
+    }
+
+    #[test]
+    fn encrypted_ha_exact_head_and_tail_preserve_ciphertext_and_revisions() {
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let wrong = EncryptionKey::from_bytes([8; 32]);
+        let env = setup_profile(Some(&key));
+        let baseline = &env.archive.head;
+        let pin = env
+            .sets
+            .pin(&baseline.set_id, "restore", PinKind::Operation, 2)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fetch = |dir: &FilePath, key| {
+            env.sets
+                .fetch_with_key(&baseline.set_id, &pin.id, dir, MAX_DATABASE_BYTES, key)
+        };
+        for key in [None, Some(&wrong)] {
+            assert!(fetch(tempfile::tempdir().unwrap().path(), key).is_err());
+        }
+        assert!(
+            env.sets
+                .fetch_with_key(&baseline.set_id, &pin.id, dir.path(), 1, Some(&key))
+                .is_err()
+        );
+        assert!(
+            env.sets
+                .fetch_with_key(
+                    &baseline.set_id,
+                    "no-pin",
+                    dir.path(),
+                    MAX_DATABASE_BYTES,
+                    Some(&key)
+                )
+                .is_err()
+        );
+        assert!(!dir.path().join("database.vlite").exists());
+        let fetched = fetch(dir.path(), Some(&key)).unwrap();
+        assert!(Database::open(&fetched.database).is_err());
+        for absent_or_wrong in [None, Some(&wrong)] {
+            assert!(
+                env.sets
+                    .restore_ha_head_with_key(&fetched, dir.path(), baseline, absent_or_wrong)
+                    .is_err()
+            );
+        }
+        assert!(
+            env.sets
+                .restore_ha_head_with_key(&fetched, dir.path(), baseline, Some(&key))
+                .unwrap()
+                .is_none()
+        );
+        let append_suffix = |archive: &HaArchive, segment: &LogSegment, key| {
+            env.sets.append_checkpoint_ha_with_key(
+                archive,
+                segment,
+                &|chain| Ok(bundle_bytes(&archive.manifest.manifest, chain)),
+                3,
+                &fake::open,
+                &env.authority,
+                &env.claim,
+                key,
+            )
+        };
+        let names = env.data.names();
+        let mut truncated = env.segment.clone();
+        truncated.frames.pop();
+        let plain = setup();
+        let mut damaged = env.segment.clone();
+        damaged.frames = plain.segment.frames.clone(); // valid plaintext frames, authentic encrypted header
+        let foreign = setup_profile(Some(&key));
+        let mut foreign_frames = env.segment.clone();
+        foreign_frames.frames = foreign.segment.frames;
+        for (segment, key) in [
+            (&env.segment, None),
+            (&env.segment, Some(&wrong)),
+            (&truncated, Some(&key)),
+            (&foreign_frames, Some(&key)),
+            (&damaged, Some(&key)),
+        ] {
+            assert!(append_suffix(&env.archive, segment, key).is_err());
+        }
+        assert_eq!(env.data.names(), names);
+        assert_eq!(env.authority.read().unwrap(), env.observed);
+        append_suffix(&env.archive, &env.segment, Some(&key)).unwrap();
+        let frozen = env
+            .sets
+            .open_archive_ha(&env.authority, &env.claim)
+            .unwrap();
+
+        let source = env.dir.path().join("source.vlite");
+        let mut db = Database::open_encrypted(&source, &key).unwrap();
+        db.put(1, &[0.0, 0.0, 1.0], b"one updated").unwrap();
+        let revision = db.revision(1).unwrap();
+        let lineage = db.lineage();
+        let segment = db
+            .export_log(frozen.next_base(), MAX_SEGMENT_BYTES)
+            .unwrap();
+        db.close().unwrap();
+        append_suffix(&frozen, &segment, Some(&key)).unwrap();
+        let latest = env.authority.read().unwrap().record.head.unwrap();
+        assert!(env.sets.restore_plan(&latest).unwrap().segments > 0);
+
+        let before = hash_file(&fetched.database).unwrap();
+        for key in [None, Some(&wrong)] {
+            assert!(
+                env.sets
+                    .restore_ha_head_with_key(&fetched, dir.path(), &frozen.head, key)
+                    .is_err()
+            );
+        }
+        assert_eq!(hash_file(&fetched.database).unwrap(), before);
+        let replay = env
+            .sets
+            .restore_ha_head_with_key(&fetched, dir.path(), &frozen.head, Some(&key))
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay.verification.inspection.commits, frozen.head.sequence);
+        let db = Database::open_encrypted(&fetched.database, &key).unwrap();
+        assert_eq!(db.get(1).unwrap().unwrap().payload, b"one");
+        assert_eq!(db.revision(1).unwrap(), Some(baseline.sequence));
+        assert_eq!(db.revision(2).unwrap(), Some(frozen.head.sequence));
+        db.close().unwrap();
+        let follow = |key| {
+            env.sets.follow_archive_ha_with_key(
+                &fetched.record,
+                &fetched.manifest,
+                &fetched.database,
+                &latest,
+                key,
+            )
+        };
+        let before = hash_file(&fetched.database).unwrap();
+        for key in [None, Some(&wrong)] {
+            assert!(follow(key).is_err());
+        }
+        assert_eq!(hash_file(&fetched.database).unwrap(), before);
+        assert_eq!(
+            follow(Some(&key)).unwrap(),
+            Follow::Applied {
+                sequence: latest.sequence,
+                segments: 1
+            }
+        );
+        assert_eq!(
+            follow(Some(&key)).unwrap(),
+            Follow::Current {
+                sequence: latest.sequence
+            }
+        );
+        assert!(follow(Some(&wrong)).is_err());
+        assert_eq!(
+            hash_file(&source).unwrap(),
+            hash_file(&fetched.database).unwrap()
+        );
+        let db = Database::open_encrypted(&fetched.database, &key).unwrap();
+        assert_eq!(db.lineage(), lineage);
+        assert_eq!(db.get(1).unwrap().unwrap().payload, b"one updated");
+        assert_eq!(db.revision(1).unwrap(), revision);
+        assert_eq!(db.revision(2).unwrap(), Some(frozen.head.sequence));
+        db.close().unwrap();
+        assert!(maintenance::verify(&fetched.database).is_err());
+        env.sets.release(&baseline.set_id, &pin.id, 4).unwrap();
+    }
+
+    #[test]
+    fn ha_append_uses_the_profile_verified_at_open() {
+        let key = EncryptionKey::from_bytes([3; 32]);
+        let mut env = setup_profile(Some(&key));
+        env.archive.manifest.schema = HA_MANIFEST_SCHEMA.into();
+        env.archive.manifest.manifest.encrypted = false;
+        env.archive.manifest.manifest.database.header_sha256 = None;
+        env.archive.manifest.check().unwrap();
+        let names = env.data.names();
+        let Err(HaArchiveError::Api(error)) = append(&env) else {
+            panic!("append did not refuse the substituted manifest");
+        };
+        assert_eq!(error.message, "the opened HA head or manifest changed");
+        assert_eq!(env.data.names(), names);
+        assert_eq!(env.authority.read().unwrap(), env.observed);
+    }
+
+    #[test]
+    fn ha_publication_rejects_mismatched_profile_key_or_source_before_writes() {
+        let key = EncryptionKey::from_bytes([3; 32]);
+        let wrong = EncryptionKey::from_bytes([5; 32]);
+        let encrypted = setup_profile(Some(&key));
+        let plain = setup();
+        for (env, expected_key) in [(&encrypted, Some(&key)), (&plain, None)] {
+            let mut manifest = env.archive.manifest.clone();
+            manifest.manifest.set_id = new_set_id(1_700_000_001_000).unwrap();
+            let publish = |manifest: &HaManifest, uploads: &[Upload], key| {
+                env.sets.publish_ha_with_key(
+                    &env.authority,
+                    &env.claim,
+                    manifest,
+                    uploads,
+                    3,
+                    &fake::open,
+                    key,
+                )
+            };
+            let names = env.data.names();
+            assert!(publish(&manifest, &env.uploads, Some(&wrong)).is_err());
+            if expected_key.is_some() {
+                assert!(publish(&manifest, &env.uploads, None).is_err());
+                let mut bad = manifest.clone();
+                bad.manifest.database.header_sha256 = Some("0".repeat(64));
+                assert!(publish(&bad, &env.uploads, expected_key).is_err());
+                bad.manifest.database.header_sha256 = None;
+                assert!(parse_ha_manifest(&encode(&bad).unwrap()).is_err());
+                let mut bad = manifest.clone();
+                bad.manifest.database.crc32 ^= 1;
+                assert!(publish(&bad, &env.uploads, expected_key).is_err());
+                assert!(
+                    manifest
+                        .manifest
+                        .check(&manifest.manifest.set_id, INSTALL)
+                        .is_err()
+                );
+            }
+            let mut bad = manifest.clone();
+            bad.schema = if expected_key.is_some() {
+                HA_MANIFEST_SCHEMA
+            } else {
+                HA_ENCRYPTED_MANIFEST_SCHEMA
+            }
+            .into();
+            assert!(parse_ha_manifest(&encode(&bad).unwrap()).is_err());
+            assert!(publish(&bad, &env.uploads, expected_key).is_err());
+            let other = if expected_key.is_some() {
+                &plain
+            } else {
+                &encrypted
+            };
+            let mut wrong_payload = manifest.clone();
+            wrong_payload.manifest.objects = other.archive.manifest.manifest.objects.clone();
+            assert!(publish(&wrong_payload, &other.uploads, expected_key).is_err());
+            assert_eq!(env.data.names(), names);
+            assert!(
+                env.meta
+                    .raw(&env.sets.record_key(&manifest.manifest.set_id))
+                    .is_none()
+            );
+            assert_eq!(env.authority.read().unwrap(), env.observed);
+            publish(&manifest, &env.uploads, expected_key).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pin = plain
+            .sets
+            .pin(&plain.archive.set_id, "fetch", PinKind::Operation, 4)
+            .unwrap();
+        assert!(
+            plain
+                .sets
+                .fetch_with_key(
+                    &plain.archive.set_id,
+                    &pin.id,
+                    dir.path(),
+                    MAX_DATABASE_BYTES,
+                    Some(&key)
+                )
+                .is_err()
+        );
+        let fetched = plain
+            .sets
+            .fetch(&plain.archive.set_id, &pin.id, dir.path())
+            .unwrap();
+        assert!(
+            plain
+                .sets
+                .follow_archive_ha(
+                    &fetched.record,
+                    &fetched.manifest,
+                    &encrypted.dir.path().join("snapshot.vlite"),
+                    &plain.archive.head
+                )
+                .is_err()
+        );
+        assert!(
+            plain
+                .sets
+                .restore_ha_head_with_key(&fetched, dir.path(), &plain.archive.head, Some(&key))
+                .is_err()
+        );
+        assert!(
+            plain
+                .sets
+                .follow_archive_ha_with_key(
+                    &fetched.record,
+                    &fetched.manifest,
+                    &fetched.database,
+                    &plain.archive.head,
+                    Some(&key)
+                )
+                .is_err()
+        );
     }
 
     #[test]
