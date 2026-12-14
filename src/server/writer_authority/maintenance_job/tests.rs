@@ -9,13 +9,17 @@ use crate::server::{
 const NOON: u64 = 12 * 3_600_000;
 
 fn cmd(env: &Env, verb: &str, extra: &[&str]) -> Result<Value, String> {
+    cmd_keyed(env, verb, extra, KeyEnv::default())
+}
+
+fn cmd_keyed(env: &Env, verb: &str, extra: &[&str], key_env: KeyEnv) -> Result<Value, String> {
     let mut args: Vec<OsString> = vec![verb.into()];
     args.push("--target-file".into());
     args.push(env.dir.path().join("target.json").into_os_string());
     args.push("--operation-id".into());
     args.push(OP.into());
     args.extend(extra.iter().map(OsString::from));
-    maintenance_command_with(&args, |_, _| Ok(attached(env)), || NOON)
+    maintenance_command_with(&args, key_env, |_, _| Ok(attached(env)), || NOON)
 }
 
 fn freeze(env: &Env) -> Result<Value, String> {
@@ -72,6 +76,7 @@ fn job(env: &Env) -> Job {
         log: Log::new(&store, OP),
         store,
         op: OP.into(),
+        key: None,
     }
 }
 
@@ -160,7 +165,7 @@ fn run_resumes_after_a_crash_between_the_install_renames() {
     // source aside.
     let lineage = store.read().unwrap().record.lineage;
     let work = suffixed(&database, &format!(".maintenance-{OP}"));
-    let source = facts(&database, &lineage).unwrap();
+    let source = facts(&database, &lineage, None).unwrap();
     let candidate = work.join("candidate.vlite");
     std::fs::create_dir_all(&work).unwrap();
     crate::maintenance::compact_identity_preserving(
@@ -170,7 +175,7 @@ fn run_resumes_after_a_crash_between_the_install_renames() {
         true,
     )
     .unwrap();
-    let built = facts(&candidate, &lineage).unwrap();
+    let built = facts(&candidate, &lineage, None).unwrap();
     let job = job(&env);
     let (mut journal, etag) = job.journal().unwrap();
     journal.source = Some(source);
@@ -193,7 +198,7 @@ fn run_resumes_after_a_crash_between_the_install_renames() {
 #[cfg(unix)]
 fn journal_installing(env: &Env, database: &Path, lineage: &str) -> (Facts, Facts, PathBuf) {
     let work = suffixed(database, &format!(".maintenance-{OP}"));
-    let source = facts(database, lineage).unwrap();
+    let source = facts(database, lineage, None).unwrap();
     let candidate = work.join("candidate.vlite");
     std::fs::create_dir_all(&work).unwrap();
     crate::maintenance::compact_identity_preserving(
@@ -203,7 +208,7 @@ fn journal_installing(env: &Env, database: &Path, lineage: &str) -> (Facts, Fact
         true,
     )
     .unwrap();
-    let built = facts(&candidate, lineage).unwrap();
+    let built = facts(&candidate, lineage, None).unwrap();
     let job = job(env);
     let (mut journal, etag) = job.journal().unwrap();
     journal.source = Some(source.clone());
@@ -302,7 +307,7 @@ fn run_refuses_a_changed_source_and_discard_needs_acknowledgement() {
     // A first attempt journals the source facts, then dies in compaction.
     let job = job(&env);
     let (mut journal, etag) = job.journal().unwrap();
-    journal.source = Some(facts(&database, &store.read().unwrap().record.lineage).unwrap());
+    journal.source = Some(facts(&database, &store.read().unwrap().record.lineage, None).unwrap());
     journal.step = Step::Compacting;
     job.log.write(&mut journal, Some(&etag)).unwrap();
     // A writer that was not really stopped keeps writing.
@@ -376,11 +381,15 @@ fn argument_and_window_refusals_change_nothing() {
         .iter()
         .map(OsString::from)
         .collect();
-    let error = maintenance_command_with(&args, |_, _| Ok(attached(&env)), || NOON).unwrap_err();
+    let error =
+        maintenance_command_with(&args, KeyEnv::default(), |_, _| Ok(attached(&env)), || NOON)
+            .unwrap_err();
     assert_eq!(code(&error), "invalid_arguments", "{error}");
     args[4] = OP.into();
     args[0] = "compact".into();
-    let error = maintenance_command_with(&args, |_, _| Ok(attached(&env)), || NOON).unwrap_err();
+    let error =
+        maintenance_command_with(&args, KeyEnv::default(), |_, _| Ok(attached(&env)), || NOON)
+            .unwrap_err();
     assert_eq!(code(&error), "invalid_arguments", "{error}");
     freeze(&env).unwrap();
     let windowed = |window: &str| {
@@ -469,6 +478,7 @@ fn schedule_options(database: &Path, admin: Option<&Path>) -> ScheduleOptions {
         stop_timeout: 0,
         claim_timeout: 0,
         min_interval_ms: 20 * 3_600_000,
+        key: None,
     }
 }
 
@@ -585,10 +595,14 @@ fn scheduled_skips_or_refuses_without_touching_the_authority() {
         "--stop-timeout-seconds".into(),
         "0".into(),
     ];
-    let error = maintenance_command_with(&args, |_, _| Ok(attached(&env)), || NOON).unwrap_err();
+    let error =
+        maintenance_command_with(&args, KeyEnv::default(), |_, _| Ok(attached(&env)), || NOON)
+            .unwrap_err();
     assert_eq!(code(&error), "maintenance_state_conflict", "{error}");
     args.extend(["--operation-id".into(), OP.into()]);
-    let error = maintenance_command_with(&args, |_, _| Ok(attached(&env)), || NOON).unwrap_err();
+    let error =
+        maintenance_command_with(&args, KeyEnv::default(), |_, _| Ok(attached(&env)), || NOON)
+            .unwrap_err();
     assert_eq!(code(&error), "invalid_arguments", "{error}");
 }
 
@@ -724,4 +738,383 @@ fn status_before_freeze_reports_the_authority_without_a_journal() {
     assert_eq!(result["authority"]["epoch"], before.epoch);
     assert_eq!(result["authority"]["revision"], before.revision);
     assert_eq!(store.read().unwrap().record, before);
+}
+
+const KEY: [u8; 32] = [7; 32];
+
+/// An encrypted HA writer whose archived base holds rows 1..=4 plus deleted
+/// garbage, stopped after one unarchived write (99).
+struct Encrypted {
+    ha: crate::server::backup_policy::tests::Env,
+    _dir: tempfile::TempDir,
+    target: PathBuf,
+    database: PathBuf,
+    key_file: PathBuf,
+}
+
+fn encrypted_writer() -> Encrypted {
+    use crate::server::backup_policy::{
+        Handle,
+        tests::{archiving, encrypted_ha},
+    };
+    let key = crate::EncryptionKey::from_bytes(KEY);
+    let (ha, _) = encrypted_ha(&key, archiving());
+    {
+        let mut guard = ha.service.database.write().unwrap();
+        let db = guard.as_mut().unwrap();
+        let payload = vec![b'x'; 4096];
+        for id in 100..=140 {
+            db.put(id, &[1.0, 2.0, 3.0], &payload).unwrap();
+        }
+        for id in 100..=140 {
+            db.delete(id).unwrap();
+        }
+    }
+    ha.runtime.run_now(&Handle::new(&ha.service)).unwrap();
+    {
+        let mut guard = ha.service.database.write().unwrap();
+        let mut db = guard.take().unwrap();
+        db.put(99, &[1.0, 2.0, 3.0], b"unarchived").unwrap();
+        db.close().unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.json");
+    std::fs::write(
+        &target,
+        br#"{"account":"vlitebackup","container":"vlite-data","coordination_container":"vlite-meta","prefix":"vlite/prod/"}"#,
+    )
+    .unwrap();
+    let key_file = dir.path().join("database.key");
+    std::fs::write(&key_file, KEY).unwrap();
+    Encrypted {
+        database: ha.root.join("live.vlite"),
+        ha,
+        _dir: dir,
+        target,
+        key_file,
+    }
+}
+
+fn encrypted_authority(e: &Encrypted, key: Option<crate::EncryptionKey>) -> WriterAuthority {
+    let prefix = || "vlite/prod/".to_string();
+    let mut authority = WriterAuthority {
+        store: AuthorityStore::new(e.ha.meta.clone(), prefix()),
+        sets: crate::server::cloud_backup::Sets::new(
+            e.ha.meta.clone(),
+            e.ha.data.clone(),
+            false,
+            prefix(),
+        ),
+        target: serde_json::from_slice(&std::fs::read(&e.target).unwrap()).unwrap(),
+        prepared: None,
+        policy: None,
+        image: None,
+        memory_bindings: false,
+        capacity_file: None,
+        encryption_key: None,
+    };
+    authority.set_encryption_key(key);
+    authority
+}
+
+fn enc_cmd(e: &Encrypted, verb: &str, extra: &[&str], key_env: KeyEnv) -> Result<Value, String> {
+    let mut args: Vec<OsString> = vec![verb.into()];
+    args.push("--target-file".into());
+    args.push(e.target.clone().into_os_string());
+    args.push("--operation-id".into());
+    args.push(OP.into());
+    args.extend(extra.iter().map(OsString::from));
+    maintenance_command_with(
+        &args,
+        key_env,
+        |_, _| Ok(encrypted_authority(e, None)),
+        || NOON,
+    )
+}
+
+fn enc_freeze(e: &Encrypted) {
+    let record = encrypted_authority(e, None).store.read().unwrap().record;
+    let epoch = record.epoch.to_string();
+    let args = [
+        "--expected-epoch",
+        &epoch,
+        "--expected-revision",
+        &record.revision,
+    ];
+    enc_cmd(e, "freeze", &args, KeyEnv::default()).unwrap();
+}
+
+fn enc_step(e: &Encrypted) -> Value {
+    enc_cmd(e, "status", &[], KeyEnv::default()).unwrap()["journal"]["step"].clone()
+}
+
+fn enc_run(e: &Encrypted, key_env: KeyEnv, extra: &[&str]) -> Result<Value, String> {
+    let mut args = vec![
+        "--database",
+        db_arg(&e.database),
+        "--writer-stopped",
+        "confirmed",
+    ];
+    args.extend(extra);
+    enc_cmd(e, "run", &args, key_env)
+}
+fn run_keyed(env: &Env, database: &Path, key_env: KeyEnv, extra: &[&str]) -> Result<Value, String> {
+    let mut args = vec![
+        "--database",
+        db_arg(database),
+        "--writer-stopped",
+        "confirmed",
+    ];
+    args.extend(extra);
+    cmd_keyed(env, "run", &args, key_env)
+}
+
+fn hex_env(key: &[u8; 32]) -> KeyEnv {
+    KeyEnv {
+        hex: Some(
+            key.iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into(),
+        ),
+        ..KeyEnv::default()
+    }
+}
+
+#[test]
+fn an_encrypted_database_compacts_with_its_key_and_keeps_its_encryption() {
+    let e = encrypted_writer();
+    let database = e.database.clone();
+    let key = crate::EncryptionKey::from_bytes(KEY);
+    let admin = e.ha.root.join("admin");
+    std::fs::create_dir_all(admin.join("keys")).unwrap();
+    std::fs::write(admin.join("accounts.json"), b"{\"accounts\":[]}").unwrap();
+    let admin_before = admin_digest(&admin).unwrap();
+    let detail = crate::maintenance::inspect_detail_with_key(&database, &key).unwrap();
+    let key_id = crate::Database::open_read_only_encrypted(&database, &key)
+        .unwrap()
+        .encryption_key_id();
+    assert!(key_id.is_some());
+    let before = std::fs::metadata(&database).unwrap().len();
+    let source = std::fs::read(&database).unwrap();
+    enc_freeze(&e);
+    // Without a key, or with a wrong one, the source cannot be read: the
+    // job stays frozen and builds nothing.
+    let wrong = e.ha.root.join("wrong.key");
+    std::fs::write(&wrong, [8u8; 32]).unwrap();
+    let candidate = suffixed(&database, &format!(".maintenance-{OP}"));
+    for (case, key_env, extra) in [
+        ("missing", KeyEnv::default(), vec![]),
+        (
+            "wrong file",
+            KeyEnv::default(),
+            vec!["--encryption-key-file", wrong.to_str().unwrap()],
+        ),
+        ("wrong hex", hex_env(&[8; 32]), vec![]),
+    ] {
+        let error = enc_run(&e, key_env, &extra).unwrap_err();
+        assert_eq!(
+            code(&error),
+            "maintenance_database_invalid",
+            "{case}: {error}"
+        );
+        assert_eq!(enc_step(&e), "frozen", "{case}");
+        assert!(!candidate.join("candidate.vlite").exists(), "{case}");
+        assert_eq!(std::fs::read(&database).unwrap(), source, "{case}");
+    }
+    let report = enc_run(
+        &e,
+        KeyEnv::default(),
+        &[
+            "--encryption-key-file",
+            e.key_file.to_str().unwrap(),
+            "--admin-dir",
+            admin.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(report["journal"]["step"], "ready", "{report}");
+    assert_eq!(report["journal"]["outcome"], "compacted");
+    // A restarted writer consumes the handoff only with its startup key.
+    for absent_or_wrong in [None, Some(crate::EncryptionKey::from_bytes([8; 32]))] {
+        let error = encrypted_authority(&e, absent_or_wrong)
+            .prepare_database(&database)
+            .unwrap_err();
+        assert!(error.starts_with("writer_"), "{error}");
+    }
+    let mut authority = encrypted_authority(&e, Some(key.clone()));
+    authority.prepare_database(&database).unwrap().unwrap();
+    let service = crate::server::Service::try_new_with_encryption_key(
+        crate::Database::open_encrypted(&database, &key).unwrap(),
+        key.clone(),
+    )
+    .unwrap()
+    .with_serve_mode(crate::server::ServeMode::Writer)
+    .unwrap()
+    .with_writer_authority(authority)
+    .unwrap();
+    assert!(service.writer_fence.needs_fresh_base());
+    drop(service);
+    let done = enc_cmd(
+        &e,
+        "finalize",
+        &["--database", db_arg(&database)],
+        KeyEnv::default(),
+    )
+    .unwrap();
+    assert_eq!(done["journal"]["step"], "finalized", "{done}");
+    assert!(std::fs::metadata(&database).unwrap().len() < before);
+    assert_eq!(admin_digest(&admin).unwrap(), admin_before);
+    let after = crate::maintenance::inspect_detail_with_key(&database, &key).unwrap();
+    assert_eq!(after.lineage, detail.lineage);
+    let db = crate::Database::open_read_only_encrypted(&database, &key).unwrap();
+    assert_eq!(db.encryption_key_id(), key_id);
+    assert_eq!(db.get(99).unwrap().unwrap().payload, b"unarchived");
+    assert!(db.get(4).unwrap().is_some() && db.get(100).unwrap().is_none());
+    db.close().unwrap();
+    assert!(crate::Database::open_read_only(&database).is_err());
+}
+
+#[test]
+fn abort_reads_an_encrypted_source_only_with_its_key() {
+    let e = encrypted_writer();
+    let source = std::fs::read(&e.database).unwrap();
+    enc_freeze(&e);
+    let args = ["--database", db_arg(&e.database)];
+    let error = enc_cmd(&e, "abort", &args, KeyEnv::default()).unwrap_err();
+    assert_eq!(code(&error), "maintenance_database_invalid", "{error}");
+    let report = enc_cmd(&e, "abort", &args, hex_env(&KEY)).unwrap();
+    assert_eq!(report["journal"]["outcome"], "original", "{report}");
+    assert_eq!(std::fs::read(&e.database).unwrap(), source);
+}
+#[test]
+fn a_key_for_a_plaintext_database_is_refused() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let source = std::fs::read(&database).unwrap();
+    freeze(&env).unwrap();
+    let error = run_keyed(&env, &database, hex_env(&KEY), &[]).unwrap_err();
+    assert_eq!(code(&error), "maintenance_database_invalid", "{error}");
+    assert_eq!(
+        cmd(&env, "status", &[]).unwrap()["journal"]["step"],
+        "frozen"
+    );
+    assert_eq!(std::fs::read(&database).unwrap(), source);
+}
+#[test]
+fn scheduled_compacts_an_encrypted_database_with_its_key() {
+    let e = encrypted_writer();
+    let key = crate::EncryptionKey::from_bytes(KEY);
+    let lineage = crate::maintenance::inspect_detail_with_key(&e.database, &key)
+        .unwrap()
+        .lineage;
+    let before = std::fs::metadata(&e.database).unwrap().len();
+    let source = std::fs::read(&e.database).unwrap();
+    let store = || encrypted_authority(&e, None).store;
+    // Keyless, the scheduled run freezes but cannot read the source.
+    let keyless = schedule_options(&e.database, None);
+    let error = scheduled(store(), &keyless, &|| NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_database_invalid", "{error}");
+    assert_eq!(std::fs::read(&e.database).unwrap(), source);
+    // The keyed execution resumes the same operation and installs.
+    let options = ScheduleOptions {
+        key: Some(key.clone()),
+        ..schedule_options(&e.database, None)
+    };
+    let ready = scheduled(store(), &options, &|| NOON + 60_000).unwrap();
+    assert_eq!(ready["stage"], "awaiting_writer", "{ready}");
+    let mut authority = encrypted_authority(&e, Some(key.clone()));
+    authority.prepare_database(&e.database).unwrap().unwrap();
+    let service = crate::server::Service::try_new_with_encryption_key(
+        crate::Database::open_encrypted(&e.database, &key).unwrap(),
+        key.clone(),
+    )
+    .unwrap()
+    .with_serve_mode(crate::server::ServeMode::Writer)
+    .unwrap()
+    .with_writer_authority(authority)
+    .unwrap();
+    drop(service);
+    let done = scheduled(store(), &options, &|| NOON + 120_000).unwrap();
+    assert_eq!(done["stage"], "finalized", "{done}");
+    assert!(std::fs::metadata(&e.database).unwrap().len() < before);
+    let after = crate::maintenance::inspect_detail_with_key(&e.database, &key).unwrap();
+    assert_eq!(after.lineage, lineage);
+    assert!(crate::Database::open_read_only(&e.database).is_err());
+}
+#[test]
+fn encryption_key_sources_are_exclusive_and_limited_to_reading_verbs() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let key_file = env.dir.path().join("database.key");
+    std::fs::write(&key_file, KEY).unwrap();
+    let file_flag = ["--encryption-key-file", key_file.to_str().unwrap()];
+    for verb in ["freeze", "discard", "finalize", "status"] {
+        let error = cmd(&env, verb, &file_flag).unwrap_err();
+        assert_eq!(code(&error), "invalid_arguments", "{verb}: {error}");
+    }
+    freeze(&env).unwrap();
+    let both = KeyEnv {
+        passphrase: Some("passphrase".into()),
+        ..hex_env(&KEY)
+    };
+    for (case, key_env, extra) in [
+        ("file and hex", hex_env(&KEY), &file_flag[..]),
+        ("passphrase and hex", both, &[][..]),
+    ] {
+        let error = run_keyed(&env, &database, key_env, extra).unwrap_err();
+        assert!(
+            error.contains("select only one encryption key source"),
+            "{case}: {error}"
+        );
+    }
+    for bad in ["07", &"g".repeat(64), &"0".repeat(66)] {
+        let key_env = KeyEnv {
+            hex: Some(bad.into()),
+            ..KeyEnv::default()
+        };
+        let error = run_keyed(&env, &database, key_env, &[]).unwrap_err();
+        assert!(error.contains("exactly 64 hexadecimal"), "{error}");
+        assert!(
+            !error.contains(bad) || bad.len() < 3,
+            "key material is not echoed"
+        );
+    }
+    // The job never started compacting.
+    assert_eq!(
+        cmd(&env, "status", &[]).unwrap()["journal"]["step"],
+        "frozen"
+    );
+}
+
+#[test]
+fn key_files_and_passphrases_parse_like_server_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("raw");
+    std::fs::write(&raw, KEY).unwrap();
+    let phrase = dir.path().join("phrase");
+    std::fs::write(&phrase, b"correct horse\r\n").unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::write(&empty, b"\n").unwrap();
+    assert!(encryption_key(None, KeyEnv::default()).unwrap().is_none());
+    assert!(
+        encryption_key(Some(raw.into()), KeyEnv::default())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        encryption_key(Some(phrase.into()), KeyEnv::default())
+            .unwrap()
+            .is_some()
+    );
+    let env = KeyEnv {
+        passphrase: Some("correct horse".into()),
+        ..KeyEnv::default()
+    };
+    assert!(encryption_key(None, env).unwrap().is_some());
+    let error = encryption_key(Some(empty.into()), KeyEnv::default()).unwrap_err();
+    assert_eq!(code(&error), "invalid_arguments", "{error}");
+    let error =
+        encryption_key(Some(dir.path().join("absent").into()), KeyEnv::default()).unwrap_err();
+    assert_eq!(code(&error), "invalid_arguments", "{error}");
 }

@@ -1820,6 +1820,19 @@ pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step finalize -OperationId $op -Exe
    nondestructive same-claim baseline rollover.
 5. `finalize` removes the preserved original after the handoff was consumed.
 
+**Encrypted writers:** `run`, `abort` and `scheduled` read the database, so
+they need its key from exactly one of `--encryption-key-file`,
+`VLITE_ENCRYPTION_KEY` or `VLITE_ENCRYPTION_KEY_HEX`, parsed as at server
+startup (a 32-byte file is a raw key, any other file a passphrase with
+trailing CR/LF removed; hex is exactly 64 characters). `freeze`, `discard`,
+`finalize` and `status` never read the database and reject the flag. A
+missing or wrong key, or a key for a plaintext database, fails with
+`maintenance_database_invalid` before any candidate exists and leaves the
+handoff `Frozen`; rerun with the right key or `abort`. The candidate keeps
+the lineage, key ID and encryption descriptor, and the restarted writer
+consumes `Ready` with its own startup key. The driver does not template
+keys: give the maintenance Jobs the writer's existing key secret or file.
+
 The journal `<authority prefix>maintenance/<op>.json` is advanced only by
 conditional writes. Rerunning any phase with the same operation ID resumes or
 refuses; it never guesses. Exit 4 (`maintenance_unresolved`) means the

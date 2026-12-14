@@ -195,13 +195,49 @@ pub fn compact_identity_preserving(
     candidate_file: impl AsRef<Path>,
     acknowledge_history_truncation: bool,
 ) -> std::result::Result<IdentityPreservingCompactionReport, IdentityPreservingCompactionError> {
+    identity_preserving(
+        frozen_source.as_ref(),
+        staging_directory.as_ref(),
+        candidate_file.as_ref(),
+        None,
+        acknowledge_history_truncation,
+    )
+}
+
+/// [`compact_identity_preserving`] for an encrypted frozen source. The source
+/// is authenticated with `key` while it is scanned; the staging directory and
+/// candidate are written with the same key and keep the source's encryption
+/// profile (key ID and descriptor), which validation checks along with the
+/// logical state. A wrong key is `EncryptionKeyMismatch` and a key for a plain
+/// source `NotEncrypted`, both before any output exists. The keyless function
+/// keeps refusing encrypted sources.
+pub fn compact_identity_preserving_with_key(
+    frozen_source: impl AsRef<Path>,
+    staging_directory: impl AsRef<Path>,
+    candidate_file: impl AsRef<Path>,
+    key: &EncryptionKey,
+    acknowledge_history_truncation: bool,
+) -> std::result::Result<IdentityPreservingCompactionReport, IdentityPreservingCompactionError> {
+    identity_preserving(
+        frozen_source.as_ref(),
+        staging_directory.as_ref(),
+        candidate_file.as_ref(),
+        Some(key),
+        acknowledge_history_truncation,
+    )
+}
+
+fn identity_preserving(
+    frozen_source: &Path,
+    staging_directory: &Path,
+    candidate_file: &Path,
+    key: Option<&EncryptionKey>,
+    acknowledge_history_truncation: bool,
+) -> std::result::Result<IdentityPreservingCompactionReport, IdentityPreservingCompactionError> {
     if !acknowledge_history_truncation {
         return Err(IdentityPreservingCompactionError::HistoryAcknowledgementRequired);
     }
 
-    let frozen_source = frozen_source.as_ref();
-    let staging_directory = staging_directory.as_ref();
-    let candidate_file = candidate_file.as_ref();
     if frozen_source == staging_directory
         || frozen_source == candidate_file
         || staging_directory == candidate_file
@@ -243,22 +279,22 @@ pub fn compact_identity_preserving(
         return Err(IdentityPreservingCompactionError::OutputPathConflict);
     }
 
-    let transformed = match compaction::transform(frozen_source, staging_directory, candidate_file)
-    {
-        Ok(transformed) => transformed,
-        Err(compaction::TransformError::Refused(refusal)) => {
-            return Err(IdentityPreservingCompactionError::SourceRefused {
-                code: refusal.code,
-                detail: refusal.detail,
-            });
-        }
-        Err(compaction::TransformError::Mismatch(detail)) => {
-            return Err(IdentityPreservingCompactionError::CandidateMismatch(detail));
-        }
-        Err(compaction::TransformError::Failed(error)) => {
-            return Err(IdentityPreservingCompactionError::Operation(error));
-        }
-    };
+    let transformed =
+        match compaction::transform_keyed(frozen_source, staging_directory, candidate_file, key) {
+            Ok(transformed) => transformed,
+            Err(compaction::TransformError::Refused(refusal)) => {
+                return Err(IdentityPreservingCompactionError::SourceRefused {
+                    code: refusal.code,
+                    detail: refusal.detail,
+                });
+            }
+            Err(compaction::TransformError::Mismatch(detail)) => {
+                return Err(IdentityPreservingCompactionError::CandidateMismatch(detail));
+            }
+            Err(compaction::TransformError::Failed(error)) => {
+                return Err(IdentityPreservingCompactionError::Operation(error));
+            }
+        };
 
     let source_bytes = transformed.before.file_bytes;
     let candidate_bytes = transformed.after.file_bytes;

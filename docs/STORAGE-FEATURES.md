@@ -51,6 +51,12 @@ let db = Database::open_encrypted(path, &key)?;
   encrypted backup: its scratch restore stays encrypted, gets a fresh lineage,
   passes the same count, graph and exact self-search probes, and is deleted;
   a missing, wrong or unneeded key is refused before any scratch file exists.
+  `compact_identity_preserving_with_key` is the checked identity-preserving
+  compaction for an encrypted frozen file: the candidate keeps the lineage,
+  sequence, key ID and encryption descriptor and opens only with the same key.
+  The keyless version refuses an encrypted source (`EncryptionKeyRequired`);
+  a wrong key (`EncryptionKeyMismatch`) or a key for a plain file
+  (`NotEncrypted`) is refused before any staging or candidate output exists.
 - **Sidecars.** ANN snapshots and disk-ANN files are refused
   (`SidecarUnavailable`) because they would hold plaintext vectors; rebuild
   HNSW in memory instead.
@@ -440,7 +446,10 @@ first.
 The feature is experimental and off unless started or enabled. It is
 qualified only for Linux with the database and admin directory on one local
 ext4 filesystem, for files up to 1 GiB. SMB/Azure Files, NFS, overlay and
-native Windows or macOS stay disabled with a reason. See
+native Windows or macOS stay disabled with a reason. Managed compaction of an
+encrypted database also stays disabled (`encrypted_compaction_unqualified`);
+the HA maintenance handoff (`vlite-server maintenance run`) compacts encrypted
+writers offline with their key. See
 [API.md](API.md#file-compaction-experimental-off-by-default) for routes and
 limits.
 

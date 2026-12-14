@@ -5,8 +5,14 @@
 //! currently exposes; it never mutates its input and never infers erased
 //! history. The transform converts a *frozen copy* into a fresh directory
 //! store and packs that store into a fresh single-file candidate using only
-//! the public `convert_to_directory` and `backup` paths, then proves the
-//! candidate preserves every supported logical field.
+//! the public `convert_to_directory` and `backup` paths (or their
+//! `*_with_key` variants for an encrypted source), then proves the candidate
+//! preserves every supported logical field and the encryption profile.
+//!
+//! Encrypted sources are only scanned through the keyed entry points, which
+//! authenticate with the supplied key while loading; a missing or wrong key
+//! fails closed and never falls back to plaintext. The keyless entry points
+//! keep refusing encrypted sources.
 //!
 //! Exact preservation: lineage, global sequence `S`, collection IDs, names,
 //! settings, record bodies, record revisions, allocator high-waters, graph
@@ -69,7 +75,23 @@ pub(crate) struct GraphManifest {
     pub edge_revisions: BTreeMap<u64, u64>,
 }
 
-/// Canonical logical manifest of a supported plain v5 single file.
+/// Persisted encryption identity of a source: the key ID and the encoded
+/// descriptor (KDF, parameters, salt and key check). It contains no key
+/// material; `Debug` still prints only the key ID.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EncryptionProfile {
+    pub key_id: u64,
+    pub descriptor: [u8; crate::crypto::DESCRIPTOR_SIZE],
+}
+
+impl std::fmt::Debug for EncryptionProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EncryptionProfile(key_id={:016x})", self.key_id)
+    }
+}
+
+/// Canonical logical manifest of a supported v5 single file: plain, or
+/// encrypted when scanned with its key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Manifest {
     pub lineage: u64,
@@ -78,6 +100,8 @@ pub(crate) struct Manifest {
     pub collection_high: u16,
     pub collections: BTreeMap<u16, CollectionManifest>,
     pub graphs: Option<BTreeMap<u16, GraphManifest>>,
+    /// `None` for a plain source.
+    pub encryption: Option<EncryptionProfile>,
     pub file_bytes: u64,
 }
 
@@ -88,8 +112,21 @@ fn digest_debug(hasher: &mut Sha256, value: &impl std::fmt::Debug) {
 }
 
 /// Scans a replayed source. Returns the canonical manifest or the first
-/// refusal from the persisted-state evidence source.
+/// refusal from the persisted-state evidence source. Encrypted sources are
+/// refused; see [`scan_keyed`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan(loaded: &format::Loaded) -> std::result::Result<Manifest, Refusal> {
+    scan_keyed(loaded, None)
+}
+
+/// [`scan`] of a source loaded with `key`. With `None` this is exactly
+/// [`scan`]. With a key, the source must be consistently encrypted (the key
+/// was already authenticated by `format::load_with`); every other refusal
+/// still applies.
+pub(crate) fn scan_keyed(
+    loaded: &format::Loaded,
+    key: Option<&crate::EncryptionKey>,
+) -> std::result::Result<Manifest, Refusal> {
     if loaded.version != format::V5 {
         return Err(refuse(
             "unsupported_source",
@@ -103,12 +140,27 @@ pub(crate) fn scan(loaded: &format::Loaded) -> std::result::Result<Manifest, Ref
         ));
     }
     let flags = loaded.flags;
-    if flags & format::FLAG_ENCRYPTED != 0 || loaded.cipher.is_some() {
-        return Err(refuse(
-            "encrypted_compaction_unqualified",
-            "encrypted files are not qualified for compaction",
-        ));
-    }
+    let encrypted_flag = flags & format::FLAG_ENCRYPTED != 0;
+    let encryption = if key.is_none() {
+        if encrypted_flag || loaded.cipher.is_some() {
+            return Err(refuse(
+                "encrypted_compaction_unqualified",
+                "encrypted files are not qualified for compaction",
+            ));
+        }
+        None
+    } else {
+        let Some(cipher) = loaded.cipher.as_ref().filter(|_| encrypted_flag) else {
+            return Err(refuse(
+                "unsupported_source",
+                "a key was supplied for an unencrypted or inconsistently encrypted source",
+            ));
+        };
+        Some(EncryptionProfile {
+            key_id: cipher.descriptor.key_id,
+            descriptor: cipher.descriptor.encode(),
+        })
+    };
     if flags & format::FLAG_TIMESTAMPS != 0 || !loaded.commit_times.is_empty() {
         return Err(refuse(
             "unsupported_source",
@@ -129,7 +181,10 @@ pub(crate) fn scan(loaded: &format::Loaded) -> std::result::Result<Manifest, Ref
             "compact or stored-precision images are not supported",
         ));
     }
-    let known = format::FLAG_GRAPH | format::FLAG_HISTORY | format::FLAG_GRAPH_REVISIONS;
+    let mut known = format::FLAG_GRAPH | format::FLAG_HISTORY | format::FLAG_GRAPH_REVISIONS;
+    if encryption.is_some() {
+        known |= format::FLAG_ENCRYPTED;
+    }
     if flags & !known != 0 {
         return Err(refuse(
             "unsupported_source",
@@ -266,6 +321,7 @@ pub(crate) fn scan(loaded: &format::Loaded) -> std::result::Result<Manifest, Ref
         collection_high: loaded.collection_high,
         collections,
         graphs,
+        encryption,
         file_bytes: loaded.end + loaded.incomplete_bytes,
     })
 }
@@ -319,15 +375,29 @@ pub(crate) fn compare(before: &Manifest, after: &Manifest) -> std::result::Resul
         }
         _ => return fail("graph enablement"),
     }
+    if after.encryption != before.encryption {
+        return fail("the encryption profile");
+    }
     Ok(())
 }
 
 /// Scans a closed source path (exclusive lock) without transforming it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn scan_path(path: &Path) -> Result<std::result::Result<Manifest, Refusal>> {
+    scan_path_keyed(path, None)
+}
+
+/// [`scan_path`] that loads with `key`. An encrypted source without a key is
+/// `Error::EncryptionKeyRequired`, a wrong key `Error::EncryptionKeyMismatch`
+/// and a key for a plain source `Error::NotEncrypted`.
+pub(crate) fn scan_path_keyed(
+    path: &Path,
+    key: Option<&crate::EncryptionKey>,
+) -> Result<std::result::Result<Manifest, Refusal>> {
     let mut file = source(path)?;
-    let loaded = format::load(&mut file)?;
+    let loaded = format::load_with(&mut file, key)?;
     require_complete(&loaded)?;
-    Ok(scan(&loaded))
+    Ok(scan_keyed(&loaded, key))
 }
 
 /// Failure of a two-hop transform.
@@ -364,10 +434,32 @@ pub(crate) fn transform(
     staging: &Path,
     candidate: &Path,
 ) -> std::result::Result<Transformed, TransformError> {
-    let before = scan_path(frozen)?.map_err(TransformError::Refused)?;
-    super::convert_to_directory(frozen, staging)?;
-    super::backup(staging, candidate)?;
-    let after = scan_path(candidate)?.map_err(|refusal| {
+    transform_keyed(frozen, staging, candidate, None)
+}
+
+/// [`transform`] with `key`: an encrypted source is authenticated while
+/// scanning, converted and packed with the keyed primitives (which keep its
+/// descriptor), and the candidate is rescanned with the same key. With `None`
+/// this is exactly [`transform`]. Key and source failures happen before any
+/// output is created.
+pub(crate) fn transform_keyed(
+    frozen: &Path,
+    staging: &Path,
+    candidate: &Path,
+    key: Option<&crate::EncryptionKey>,
+) -> std::result::Result<Transformed, TransformError> {
+    let before = scan_path_keyed(frozen, key)?.map_err(TransformError::Refused)?;
+    match key {
+        Some(key) => {
+            super::convert_to_directory_with_key(frozen, staging, key)?;
+            super::backup_with_key(staging, candidate, key)?;
+        }
+        None => {
+            super::convert_to_directory(frozen, staging)?;
+            super::backup(staging, candidate)?;
+        }
+    }
+    let after = scan_path_keyed(candidate, key)?.map_err(|refusal| {
         TransformError::Mismatch(format!("candidate scan refused: {}", refusal.detail))
     })?;
     compare(&before, &after).map_err(TransformError::Mismatch)?;
@@ -385,7 +477,11 @@ mod tests {
     use tempfile::tempdir;
 
     fn rich(path: &Path) {
-        let mut db = Database::create_with_options(path, 2, CreateOptions::default()).unwrap();
+        rich_with(path, CreateOptions::default());
+    }
+
+    fn rich_with(path: &Path, options: CreateOptions) {
+        let mut db = Database::create_with_options(path, 2, options).unwrap();
         for id in 1..=5u64 {
             db.put(id, &[id as f32, 0.5], format!("p{id}").as_bytes())
                 .unwrap();
@@ -434,6 +530,8 @@ mod tests {
         let result = transform(&file, &dir.path().join("staging"), &candidate).unwrap();
         assert_eq!(result.before.lineage, result.after.lineage);
         assert_eq!(result.after.sequence, result.before.sequence);
+        assert_eq!(result.before.encryption, None);
+        assert_eq!(result.after.encryption, None);
         let graph = result
             .after
             .graphs
@@ -766,5 +864,303 @@ mod tests {
             result,
             Err(crate::maintenance::IdentityPreservingCompactionError::SpaceNotReclaimed { .. })
         ));
+    }
+
+    fn encrypted(key: &EncryptionKey) -> CreateOptions {
+        CreateOptions {
+            encryption: Some(key.clone()),
+            ..CreateOptions::default()
+        }
+    }
+
+    /// Fails unless the transform failed before creating any output and left
+    /// the frozen source byte-for-byte unchanged.
+    fn assert_untouched(source: &Path, bytes: &[u8], staging: &Path, candidate: &Path) {
+        assert_eq!(
+            std::fs::read(source).unwrap(),
+            bytes,
+            "source bytes changed"
+        );
+        assert!(!staging.exists(), "staging was created");
+        assert!(!candidate.exists(), "candidate was created");
+    }
+
+    #[test]
+    fn keyed_rich_source_round_trips_twice_with_identity_and_profile() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("enc.vlite");
+        let key = EncryptionKey::from_bytes([7u8; 32]);
+        rich_with(&file, encrypted(&key));
+        let source_bytes = std::fs::read(&file).unwrap();
+        let candidate = dir.path().join("restore-1.vlite");
+        let result =
+            transform_keyed(&file, &dir.path().join("staging"), &candidate, Some(&key)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), source_bytes);
+
+        let profile = result
+            .before
+            .encryption
+            .clone()
+            .expect("encryption profile");
+        assert_eq!(result.after.encryption.as_ref(), Some(&profile));
+        assert_eq!(result.after.lineage, result.before.lineage);
+        assert_eq!(result.after.sequence, result.before.sequence);
+        assert_eq!(result.after.collection_high, result.before.collection_high);
+        assert_eq!(result.after.collections, result.before.collections);
+        assert_eq!(result.after.graphs, result.before.graphs);
+        let graph = result
+            .after
+            .graphs
+            .as_ref()
+            .expect("the graph category is scanned")
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(graph.next_node_id, 3, "deleted highest node ID is retained");
+        assert!(!graph.edge_revisions.is_empty());
+
+        let loaded =
+            format::load_with(&mut std::fs::File::open(&candidate).unwrap(), Some(&key)).unwrap();
+        assert_ne!(loaded.flags & format::FLAG_ENCRYPTED, 0);
+        assert_ne!(loaded.flags & format::FLAG_GRAPH_REVISIONS, 0);
+        assert!(matches!(
+            format::load(&mut std::fs::File::open(&candidate).unwrap()),
+            Err(Error::EncryptionKeyRequired)
+        ));
+        let db = Database::open_read_only_encrypted(&candidate, &key).unwrap();
+        assert_eq!(db.lineage(), Some(result.before.lineage));
+        assert_eq!(db.get(2).unwrap().unwrap().payload, b"two-again");
+        assert_eq!(db.get(4).unwrap().unwrap().payload, b"p4");
+        assert!(db.get(5).unwrap().is_none());
+        drop(db);
+
+        let candidate_bytes = std::fs::read(&candidate).unwrap();
+        let second = transform_keyed(
+            &candidate,
+            &dir.path().join("staging2"),
+            &dir.path().join("restore-2.vlite"),
+            Some(&key),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&candidate).unwrap(), candidate_bytes);
+        compare(&result.before, &second.after).unwrap();
+        assert_eq!(second.after.encryption, Some(profile));
+        assert_eq!(second.after.lineage, result.before.lineage);
+        assert_eq!(second.after.sequence, result.before.sequence);
+        assert_eq!(second.after.graphs, result.before.graphs);
+    }
+
+    #[test]
+    fn keyed_compaction_produces_a_smaller_encrypted_candidate() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("enc.vlite");
+        let key = EncryptionKey::from_bytes([7u8; 32]);
+        let mut db = Database::create_with_options(&file, 2, encrypted(&key)).unwrap();
+        let payload = vec![b'x'; 4096];
+        for id in 1..=64 {
+            db.put(id, &[id as f32, 1.0], &payload).unwrap();
+        }
+        for id in 1..64 {
+            db.delete(id).unwrap();
+        }
+        db.close().unwrap();
+        let source_bytes = std::fs::read(&file).unwrap();
+        let candidate = dir.path().join("candidate.vlite");
+        let result =
+            transform_keyed(&file, &dir.path().join("staging"), &candidate, Some(&key)).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), source_bytes);
+        assert!(result.before.encryption.is_some());
+        assert_eq!(result.after.encryption, result.before.encryption);
+        assert!(result.after.file_bytes < result.before.file_bytes);
+        assert!(std::fs::metadata(&candidate).unwrap().len() < source_bytes.len() as u64);
+        let db = Database::open_read_only_encrypted(&candidate, &key).unwrap();
+        assert_eq!(db.len(), 1);
+        assert_eq!(db.get(64).unwrap().unwrap().payload, payload);
+        assert!(db.get(1).unwrap().is_none());
+    }
+
+    #[test]
+    fn missing_and_wrong_keys_fail_closed_without_outputs() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("enc.vlite");
+        let key = EncryptionKey::from_bytes([7u8; 32]);
+        rich_with(&file, encrypted(&key));
+        let source_bytes = std::fs::read(&file).unwrap();
+        let staging = dir.path().join("staging");
+        let candidate = dir.path().join("candidate.vlite");
+
+        for result in [
+            transform_keyed(&file, &staging, &candidate, None),
+            transform(&file, &staging, &candidate),
+        ] {
+            assert!(matches!(
+                result,
+                Err(TransformError::Failed(Error::EncryptionKeyRequired))
+            ));
+            assert_untouched(&file, &source_bytes, &staging, &candidate);
+        }
+        assert!(matches!(
+            scan_path_keyed(&file, None),
+            Err(Error::EncryptionKeyRequired)
+        ));
+        assert!(matches!(
+            scan_path(&file),
+            Err(Error::EncryptionKeyRequired)
+        ));
+
+        let wrong_bytes = [9u8; 32];
+        let wrong = EncryptionKey::from_bytes(wrong_bytes);
+        let error = transform_keyed(&file, &staging, &candidate, Some(&wrong)).unwrap_err();
+        assert!(matches!(
+            error,
+            TransformError::Failed(Error::EncryptionKeyMismatch { .. })
+        ));
+        assert_untouched(&file, &source_bytes, &staging, &candidate);
+        let hex: String = wrong_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let TransformError::Failed(inner) = &error else {
+            unreachable!()
+        };
+        for rendered in [format!("{error:?}"), inner.to_string()] {
+            assert!(
+                !rendered.contains(&format!("{wrong_bytes:?}")),
+                "{rendered}"
+            );
+            assert!(!rendered.contains(&hex), "{rendered}");
+        }
+        assert!(matches!(
+            scan_path_keyed(&file, Some(&wrong)),
+            Err(Error::EncryptionKeyMismatch { .. })
+        ));
+
+        // A key for a plain source is not silently ignored.
+        let plain = dir.path().join("plain.vlite");
+        rich(&plain);
+        let plain_bytes = std::fs::read(&plain).unwrap();
+        assert!(matches!(
+            transform_keyed(&plain, &staging, &candidate, Some(&key)),
+            Err(TransformError::Failed(Error::NotEncrypted))
+        ));
+        assert_untouched(&plain, &plain_bytes, &staging, &candidate);
+    }
+
+    #[test]
+    fn a_valid_key_does_not_bypass_source_refusals() {
+        let dir = tempdir().unwrap();
+        let key = EncryptionKey::from_bytes([7u8; 32]);
+        let staging = dir.path().join("staging");
+        let candidate = dir.path().join("candidate.vlite");
+
+        let ttl = dir.path().join("ttl.vlite");
+        let mut db = Database::create_with_options(&ttl, 2, encrypted(&key)).unwrap();
+        db.put_with_expiry(1, &[1.0, 1.0], b"x", &Metadata::new(), Some(1))
+            .unwrap();
+        db.close().unwrap();
+        let ttl_bytes = std::fs::read(&ttl).unwrap();
+        match transform_keyed(&ttl, &staging, &candidate, Some(&key)) {
+            Err(TransformError::Refused(refusal)) => {
+                assert_eq!(refusal.code, "ttl_compaction_unsupported");
+                assert_eq!(refusal.evidence, "persisted_source");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_untouched(&ttl, &ttl_bytes, &staging, &candidate);
+
+        let stamped = dir.path().join("stamped.vlite");
+        let options = CreateOptions {
+            commit_timestamps: true,
+            ..encrypted(&key)
+        };
+        Database::create_with_options(&stamped, 2, options)
+            .unwrap()
+            .close()
+            .unwrap();
+        assert_eq!(
+            scan_path_keyed(&stamped, Some(&key))
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "unsupported_source"
+        );
+
+        let file = dir.path().join("enc.vlite");
+        rich_with(&file, encrypted(&key));
+        let mut loaded = format::load_with(&mut source(&file).unwrap(), Some(&key)).unwrap();
+        scan_keyed(&loaded, Some(&key)).unwrap();
+        assert_eq!(
+            scan(&loaded).unwrap_err().code,
+            "encrypted_compaction_unqualified"
+        );
+        let original = loaded.flags;
+        loaded.flags |= 0x4000;
+        assert_eq!(
+            scan_keyed(&loaded, Some(&key)).unwrap_err().code,
+            "unsupported_source"
+        );
+        loaded.flags = original & !format::FLAG_ENCRYPTED;
+        assert_eq!(
+            scan_keyed(&loaded, Some(&key)).unwrap_err().code,
+            "unsupported_source"
+        );
+        assert_eq!(
+            scan(&loaded).unwrap_err().code,
+            "encrypted_compaction_unqualified"
+        );
+        loaded.flags = original;
+        loaded.incomplete_bytes = 1;
+        assert_eq!(
+            scan_keyed(&loaded, Some(&key)).unwrap_err().code,
+            "unsupported_source"
+        );
+
+        let plain = dir.path().join("plain.vlite");
+        rich(&plain);
+        let mut loaded = format::load(&mut source(&plain).unwrap()).unwrap();
+        assert_eq!(
+            scan_keyed(&loaded, Some(&key)).unwrap_err().code,
+            "unsupported_source"
+        );
+        loaded.flags |= format::FLAG_ENCRYPTED;
+        assert_eq!(
+            scan_keyed(&loaded, Some(&key)).unwrap_err().code,
+            "unsupported_source"
+        );
+
+        // A torn encrypted tail is rejected before any output exists.
+        let length = std::fs::metadata(&file).unwrap().len();
+        let handle = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        handle.set_len(length - 3).unwrap();
+        drop(handle);
+        let torn_bytes = std::fs::read(&file).unwrap();
+        assert!(transform_keyed(&file, &staging, &candidate, Some(&key)).is_err());
+        assert_untouched(&file, &torn_bytes, &staging, &candidate);
+    }
+
+    #[test]
+    fn compare_rejects_encryption_profile_changes_and_debug_hides_descriptor() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("enc.vlite");
+        let key = EncryptionKey::from_bytes([7u8; 32]);
+        rich_with(&file, encrypted(&key));
+        let base = scan_path_keyed(&file, Some(&key)).unwrap().unwrap();
+        compare(&base, &base).unwrap();
+        let mutated = |change: &dyn Fn(&mut Manifest)| {
+            let mut copy = base.clone();
+            change(&mut copy);
+            compare(&base, &copy).is_err() && compare(&copy, &base).is_err()
+        };
+        assert!(mutated(&|m| m.encryption.as_mut().unwrap().key_id ^= 1));
+        assert!(mutated(
+            &|m| m.encryption.as_mut().unwrap().descriptor[0] ^= 1
+        ));
+        let last = crate::crypto::DESCRIPTOR_SIZE - 1;
+        assert!(mutated(
+            &|m| m.encryption.as_mut().unwrap().descriptor[last] ^= 1
+        ));
+        assert!(mutated(&|m| m.encryption = None));
+
+        let profile = base.encryption.as_ref().unwrap();
+        let rendered = format!("{base:?}");
+        assert!(rendered.contains(&format!("key_id={:016x}", profile.key_id)));
+        assert!(!rendered.contains(&format!("{:?}", profile.descriptor)));
     }
 }

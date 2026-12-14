@@ -498,6 +498,93 @@ fn keyed_drill_probes_an_encrypted_backup_and_refuses_missing_or_wrong_keys() {
 }
 
 #[test]
+fn identity_preserving_compaction_keeps_an_encrypted_identity_with_its_key() {
+    use maintenance::IdentityPreservingCompactionError as E;
+    let directory = tempdir().unwrap();
+    let source = directory.path().join("frozen.vlite");
+    let key = EncryptionKey::from_bytes([0x5a; 32]);
+    let options = CreateOptions {
+        encryption: Some(key.clone()),
+        ..CreateOptions::default()
+    };
+    let mut db = Database::create_with_options(&source, 2, options).unwrap();
+    for id in 100..400 {
+        db.put(id, &[id as f32, 1.0], &[7u8; 256]).unwrap();
+    }
+    for id in 100..400 {
+        db.delete(id).unwrap();
+    }
+    db.put(5, &[1.0, 0.0], b"five").unwrap();
+    db.create_graph("people").unwrap();
+    db.graph_mut("people")
+        .unwrap()
+        .create_node("alice", &["Person"], &Metadata::new())
+        .unwrap();
+    let lineage = db.lineage().unwrap();
+    db.close().unwrap();
+    let before = sha(&source);
+    let staging = directory.path().join("staging");
+    let candidate = directory.path().join("candidate.vlite");
+    let untouched = |label: &str| {
+        assert_eq!(sha(&source), before, "{label}");
+        assert!(!staging.exists() && !candidate.exists(), "{label}");
+    };
+
+    assert!(matches!(
+        maintenance::compact_identity_preserving(&source, &staging, &candidate, true),
+        Err(E::Operation(Error::EncryptionKeyRequired))
+    ));
+    untouched("missing key");
+    let wrong = EncryptionKey::from_bytes([0x5b; 32]);
+    assert!(matches!(
+        maintenance::compact_identity_preserving_with_key(
+            &source, &staging, &candidate, &wrong, true
+        ),
+        Err(E::Operation(Error::EncryptionKeyMismatch { .. }))
+    ));
+    untouched("wrong key");
+    assert!(matches!(
+        maintenance::compact_identity_preserving_with_key(
+            &source, &staging, &candidate, &key, false
+        ),
+        Err(E::HistoryAcknowledgementRequired)
+    ));
+    untouched("unacknowledged");
+
+    let report = maintenance::compact_identity_preserving_with_key(
+        &source, &staging, &candidate, &key, true,
+    )
+    .unwrap();
+    assert_eq!(report.lineage, lineage);
+    assert!(report.bytes_reclaimed > 0);
+    assert_eq!(sha(&source), before);
+    assert!(Database::open_read_only(&candidate).is_err());
+    let compacted = Database::open_encrypted(&candidate, &key).unwrap();
+    assert_eq!(compacted.lineage(), Some(lineage));
+    assert_eq!(compacted.get(5).unwrap().unwrap().payload, b"five");
+    assert!(compacted.get(100).unwrap().is_none());
+    assert_eq!(compacted.graph("people").unwrap().info().node_count, 1);
+    let key_id = compacted.encryption_key_id();
+    assert!(key_id.is_some());
+    compacted.close().unwrap();
+    let original = Database::open_read_only_encrypted(&source, &key).unwrap();
+    assert_eq!(original.encryption_key_id(), key_id);
+
+    let plain = directory.path().join("plain.vlite");
+    fixture(&plain);
+    assert!(matches!(
+        maintenance::compact_identity_preserving_with_key(
+            &plain,
+            directory.path().join("s2"),
+            directory.path().join("c2.vlite"),
+            &key,
+            true
+        ),
+        Err(E::Operation(Error::NotEncrypted))
+    ));
+    assert!(!directory.path().join("c2.vlite").exists());
+}
+#[test]
 fn v4_restore_and_compaction_relineage_but_keep_data() {
     let directory = tempdir().unwrap();
     let source = directory.path().join("source.vlite");

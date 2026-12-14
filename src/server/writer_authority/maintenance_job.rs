@@ -31,7 +31,7 @@ use crate::server::{
     gateway_mode::{flags, utf8},
 };
 
-const USAGE: &str = "vlite-server maintenance freeze|run|abort|discard|finalize|status --target-file <json> [--shared-key-file <path>] --operation-id <32 lowercase hex> [freeze only, both required: --expected-epoch <n> --expected-revision <32 lowercase hex>] [run, abort, finalize: --database <path>] [run only: --writer-stopped confirmed (required) --admin-dir <dir> --work-dir <dir on the database volume> --window HH:MM-HH:MM (UTC)] [discard only: --acknowledge-unarchived-loss discard (required)]; or: vlite-server maintenance scheduled --target-file <json> [--shared-key-file <path>] --database <path> --window HH:MM-HH:MM (UTC) [--admin-dir <dir>] [--work-dir <dir>] [--stop-timeout-seconds <n, default 900>] [--claim-timeout-seconds <n, default 900>] [--min-interval-hours <n, default 20>]";
+const USAGE: &str = "vlite-server maintenance freeze|run|abort|discard|finalize|status --target-file <json> [--shared-key-file <path>] --operation-id <32 lowercase hex> [freeze only, both required: --expected-epoch <n> --expected-revision <32 lowercase hex>] [run, abort, finalize: --database <path>] [run only: --writer-stopped confirmed (required) --admin-dir <dir> --work-dir <dir on the database volume> --window HH:MM-HH:MM (UTC)] [run, abort: --encryption-key-file <path>] [discard only: --acknowledge-unarchived-loss discard (required)]; or: vlite-server maintenance scheduled --target-file <json> [--shared-key-file <path>] --database <path> --window HH:MM-HH:MM (UTC) [--admin-dir <dir>] [--work-dir <dir>] [--stop-timeout-seconds <n, default 900>] [--claim-timeout-seconds <n, default 900>] [--min-interval-hours <n, default 20>] [--encryption-key-file <path>]. An encrypted database needs its key for run, abort and scheduled: --encryption-key-file, VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX (exactly one)";
 const SCHEDULE_SCHEMA: &str = "vlite.maintenance-schedule/1";
 /// Seconds between probes while a scheduled run waits on the writer.
 const POLL_SECONDS: u64 = 5;
@@ -145,15 +145,96 @@ impl Log {
     }
 }
 
+/// The `VLITE_ENCRYPTION_KEY` (passphrase) and `VLITE_ENCRYPTION_KEY_HEX`
+/// environment values, consulted only by the verbs that read the database.
+#[derive(Default)]
+struct KeyEnv {
+    passphrase: Option<OsString>,
+    hex: Option<OsString>,
+}
+
+/// The database encryption key from at most one of `--encryption-key-file`
+/// and the environment, parsed as `vlite-server` startup does: a 32-byte
+/// file is the raw key, any other file a passphrase (trailing CR/LF
+/// stripped). Key material is never echoed.
+fn encryption_key(
+    file: Option<OsString>,
+    env: KeyEnv,
+) -> Result<Option<crate::EncryptionKey>, String> {
+    let invalid = |detail: &str| fail("invalid_arguments", detail);
+    if usize::from(file.is_some())
+        + usize::from(env.passphrase.is_some())
+        + usize::from(env.hex.is_some())
+        > 1
+    {
+        return Err(invalid("select only one encryption key source"));
+    }
+    let passphrase = |bytes: &[u8]| {
+        crate::EncryptionKey::from_passphrase(bytes)
+            .map_err(|_| invalid("the encryption passphrase is invalid"))
+    };
+    if let Some(path) = file {
+        let mut bytes = std::fs::read(&path).map_err(|error| {
+            invalid(&format!(
+                "cannot read --encryption-key-file {}: {error}",
+                Path::new(&path).display()
+            ))
+        })?;
+        let key = match <[u8; 32]>::try_from(bytes.as_slice()) {
+            Ok(raw) => Ok(crate::EncryptionKey::from_bytes(raw)),
+            Err(_) => {
+                let end = bytes
+                    .iter()
+                    .rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+                    .map_or(0, |n| n + 1);
+                passphrase(&bytes[..end])
+            }
+        };
+        crate::crypto::wipe(&mut bytes);
+        return key.map(Some);
+    }
+    if let Some(hex) = env.hex {
+        let hex = hex.to_str().unwrap_or_default();
+        let digit = |pair: &[u8]| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        };
+        let mut raw = [0u8; 32];
+        if hex.len() != 64
+            || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || raw
+                .iter_mut()
+                .zip(hex.as_bytes().chunks(2))
+                .any(|(byte, pair)| digit(pair).map(|value| *byte = value).is_none())
+        {
+            return Err(invalid(
+                "VLITE_ENCRYPTION_KEY_HEX must contain exactly 64 hexadecimal characters",
+            ));
+        }
+        return Ok(Some(crate::EncryptionKey::from_bytes(raw)));
+    }
+    env.passphrase
+        .map(|value| passphrase(value.to_string_lossy().as_bytes()))
+        .transpose()
+}
+
 /// Blocking operator command; call off the async runtime.
 pub fn maintenance_command(args: &[OsString]) -> Result<Value, String> {
-    maintenance_command_with(args, WriterAuthority::connect, || {
-        crate::server::admin::now_ms() as u64
-    })
+    maintenance_command_with(
+        args,
+        KeyEnv {
+            passphrase: std::env::var_os("VLITE_ENCRYPTION_KEY"),
+            hex: std::env::var_os("VLITE_ENCRYPTION_KEY_HEX"),
+        },
+        WriterAuthority::connect,
+        || crate::server::admin::now_ms() as u64,
+    )
 }
 
 fn maintenance_command_with(
     args: &[OsString],
+    key_env: KeyEnv,
     connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,
     now_ms: impl Fn() -> u64,
 ) -> Result<Value, String> {
@@ -176,7 +257,7 @@ fn maintenance_command_with(
             ));
         }
         if verb == "scheduled" {
-            return scheduled_command(&args[1..], connect, &now_ms);
+            return scheduled_command(&args[1..], key_env, connect, &now_ms);
         }
         let mut allowed = vec!["--target-file", "--shared-key-file", "--operation-id"];
         match verb.as_str() {
@@ -187,8 +268,10 @@ fn maintenance_command_with(
                 "--admin-dir",
                 "--work-dir",
                 "--window",
+                "--encryption-key-file",
             ]),
-            "abort" | "finalize" => allowed.push("--database"),
+            "abort" => allowed.extend(["--database", "--encryption-key-file"]),
+            "finalize" => allowed.push("--database"),
             "discard" => allowed.push("--acknowledge-unarchived-loss"),
             _ => {}
         }
@@ -250,12 +333,19 @@ fn maintenance_command_with(
         }
         let admin = values.remove("--admin-dir").map(PathBuf::from);
         let work = values.remove("--work-dir").map(PathBuf::from);
+        // Only run and abort read the database's contents.
+        let database_key = if matches!(verb.as_str(), "run" | "abort") {
+            encryption_key(values.remove("--encryption-key-file"), key_env)?
+        } else {
+            None
+        };
         let key = values.remove("--shared-key-file").map(PathBuf::from);
         let store = connect(&target, key.as_deref())?.store;
         let job = Job {
             log: Log::new(&store, &op),
             store,
             op,
+            key: database_key,
         };
         match verb.as_str() {
             "freeze" => {
@@ -307,6 +397,7 @@ struct ScheduleOptions {
     stop_timeout: u64,
     claim_timeout: u64,
     min_interval_ms: u64,
+    key: Option<crate::EncryptionKey>,
 }
 
 /// `maintenance scheduled`: one cron execution of the ACA maintenance job.
@@ -319,6 +410,7 @@ struct ScheduleOptions {
 /// the window, so a crash or timeout is recovered by the next one.
 fn scheduled_command(
     args: &[OsString],
+    key_env: KeyEnv,
     connect: impl FnOnce(&Path, Option<&Path>) -> Result<WriterAuthority, String>,
     now_ms: &impl Fn() -> u64,
 ) -> Result<Value, String> {
@@ -335,6 +427,7 @@ fn scheduled_command(
             "--stop-timeout-seconds",
             "--claim-timeout-seconds",
             "--min-interval-hours",
+            "--encryption-key-file",
         ],
         USAGE,
     )?;
@@ -370,6 +463,7 @@ fn scheduled_command(
         stop_timeout,
         claim_timeout,
         min_interval_ms,
+        key: encryption_key(values.remove("--encryption-key-file"), key_env)?,
     };
     let key = values.remove("--shared-key-file").map(PathBuf::from);
     let store = connect(&target, key.as_deref())?.store;
@@ -468,6 +562,7 @@ fn scheduled(
         log: Log::new(&store, &op),
         store,
         op,
+        key: options.key.clone(),
     };
     // An unfinished operation is resumed whatever the time.
     if let Some((schedule, _)) = &pointer
@@ -757,8 +852,9 @@ fn sha(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// Digest, length and sequence of a database file whose lineage must be
-/// the authority's.
-fn facts(path: &Path, lineage: &str) -> Result<Facts, String> {
+/// the authority's. An encrypted file is authenticated with `key`; a
+/// missing or wrong key, or a key for a plaintext file, refuses.
+fn facts(path: &Path, lineage: &str, key: Option<&crate::EncryptionKey>) -> Result<Facts, String> {
     if !present(path)? {
         return Err(fail(
             "maintenance_state_conflict",
@@ -766,7 +862,7 @@ fn facts(path: &Path, lineage: &str) -> Result<Facts, String> {
         ));
     }
     let (sha256, bytes) = hash_file(path).map_err(io("hash"))?;
-    let detail = crate::maintenance::inspect_detail(path)
+    let detail = super::inspect_detail(path, key)
         .map_err(|error| fail("maintenance_database_invalid", error))?;
     if detail.lineage.map(|l| format!("{l:016x}")).as_deref() != Some(lineage) {
         return Err(fail(
@@ -814,6 +910,8 @@ struct Job {
     store: AuthorityStore,
     log: Log,
     op: String,
+    /// The database encryption key, for an encrypted database.
+    key: Option<crate::EncryptionKey>,
 }
 
 impl Job {
@@ -954,7 +1052,7 @@ impl Job {
                     format!("{} exists before installation", original.display()),
                 ));
             }
-            let source = facts(database, &lineage)?;
+            let source = facts(database, &lineage, self.key.as_ref())?;
             if journal.source.as_ref().is_some_and(|s| *s != source) {
                 return Err(fail(
                     "maintenance_source_changed",
@@ -966,12 +1064,16 @@ impl Job {
             journal.step = Step::Compacting;
             etag = self.log.write(&mut journal, Some(&etag))?;
             reset_work(work, &self.op, true)?;
-            let report = match crate::maintenance::compact_identity_preserving(
-                database,
-                work.join("staging"),
-                &candidate,
-                true,
-            ) {
+            let staging = work.join("staging");
+            let compacted = match &self.key {
+                Some(key) => crate::maintenance::compact_identity_preserving_with_key(
+                    database, staging, &candidate, key, true,
+                ),
+                None => crate::maintenance::compact_identity_preserving(
+                    database, staging, &candidate, true,
+                ),
+            };
+            let report = match compacted {
                 Ok(report) => report,
                 Err(crate::maintenance::IdentityPreservingCompactionError::SpaceNotReclaimed {
                     ..
@@ -992,7 +1094,7 @@ impl Job {
                     ));
                 }
             };
-            let built = facts(&candidate, &lineage)?;
+            let built = facts(&candidate, &lineage, self.key.as_ref())?;
             if built.sequence != source.sequence || report.sequence != source.sequence {
                 return Err(fail(
                     "maintenance_candidate_invalid",
@@ -1071,7 +1173,7 @@ impl Job {
         lineage: &str,
         reason: &str,
     ) -> Result<Value, String> {
-        let at = facts(database, lineage)?;
+        let at = facts(database, lineage, self.key.as_ref())?;
         if journal.source.as_ref().is_some_and(|s| *s != at) {
             return Err(fail(
                 "maintenance_source_changed",

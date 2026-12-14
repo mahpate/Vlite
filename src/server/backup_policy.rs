@@ -3239,7 +3239,7 @@ pub(super) mod tests {
 
     pub(in crate::server) struct Env {
         _dir: tempfile::TempDir,
-        root: PathBuf,
+        pub(in crate::server) root: PathBuf,
         pub(in crate::server) meta: Arc<Memory>,
         pub(in crate::server) data: Arc<Memory>,
         pub(in crate::server) service: Service,
