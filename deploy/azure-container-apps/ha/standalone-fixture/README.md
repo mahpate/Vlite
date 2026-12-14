@@ -560,6 +560,10 @@ admin directory that process already holds locked:
   a qualified isolation boundary.
 - **Refusals kept:** `install` (OD-002) and `activation` are always refused.
 
+The checkpoint also adds a positive encrypted `ready_create` composition
+case, on the delivered, operation-bound writer. The parent session ran it as
+part of its acceptance; see the record below.
+
 The CLI verbs are still refused `admin_dir_busy` while a server holds the
 admin directory.
 
@@ -567,8 +571,15 @@ This closes the restart-free seeding gap from the 9a2132cd baseline **in
 source only**. The parent session's runtime gate for this source, with no
 control restart over HTTP, is still pending.
 
-My checks ran on `c83fc95e`. Each command was fail-fast and wrote a full log
-to my session files `ha-c83fc95e-checks/`:
+My checks ran on `c83fc95e`. Each command wrote a full log to my session files
+`ha-c83fc95e-checks/`, and its exit status was printed separately. The
+wrappers were **not** fail-fast:
+
+- The bash wrapper used `set -o pipefail` but not `set -e`, and chained the
+  checks with `;`.
+- The PowerShell loop printed `$LASTEXITCODE` without throwing or exiting.
+
+Every printed status was 0:
 
 | Check | Result | Log SHA-256 |
 | --- | --- | --- |
