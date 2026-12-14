@@ -534,3 +534,74 @@ The parent session's files are in
 | `ha-2f1-control-seed-baseline-c.json` | `cf618ae877a733c6d1a649dc51b5d29b707123a6be03837fa568547eae1c5929` |
 | matching `.log` | `a97c3d62035d89e756253ed4ec4d3f326a73dcd6f7b047760ddaff083ff545e6` |
 | `ha-control-seed-baseline-c-2f1.py` (the preserved script for this run; the working runtime script has since changed) | `3d227214fd35f8b563a8e4355907ef63d00ef39e18e4318b8efd89b4c2a495b5` |
+
+## Integration record: provisioning checkpoint 257fa324 (in-process seed/key routes)
+
+This branch merges provisioning checkpoint
+`257fa324dd5112b827081d510625b3c4da6ed249` as merge commit `c83fc95e`, with
+no conflicts. After the merge, `src`, `tests`, `site`, `docs/API.md` and the
+Cargo files are byte-identical to that checkpoint.
+
+The checkpoint adds two admin routes:
+
+- `POST /v1/admin/tenant-deployment-operations/{operation}/seed-writer`
+- `POST /v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key`
+
+They do the same work as the CLI verbs, in the serving process and under the
+admin directory that process already holds locked:
+
+- **No restart:** a second process is not needed, so control does not stop.
+- **Request binding:** the body is `{"deployment_id"}` only. A deployment
+  that does not link the create named in the path gets 409
+  `deployment_operation_mismatch` before anything changes.
+- **Audit:** the audited actor is the authenticated administrator.
+- **Key delivery:** it authenticates as the server's control target
+  identity. It is still refused (`create_primitive_unproven`) unless there is
+  a qualified isolation boundary.
+- **Refusals kept:** `install` (OD-002) and `activation` are always refused.
+
+The CLI verbs are still refused `admin_dir_busy` while a server holds the
+admin directory.
+
+This closes the restart-free seeding gap from the 9a2132cd baseline **in
+source only**. The parent session's runtime gate for this source, with no
+control restart over HTTP, is still pending.
+
+My checks ran on `c83fc95e`. Each command was fail-fast and wrote a full log
+to my session files `ha-c83fc95e-checks/`:
+
+| Check | Result | Log SHA-256 |
+| --- | --- | --- |
+| Linux `cargo test --locked --features server --lib -- server::tenant_provisioning server::gateway server::credentials` (`pipefail`) | 1471 passed, 0 failed, 4 ignored; exit 0 | `2fefe9ca6f99212cec086e517e8e7a882a4b71840596293cf8f21bdcc8bbbcaf` |
+| `cargo test --locked --features server,mcp --test graph_surface_parity` | 7 passed, 0 failed; exit 0 | `db5ef930cea02ee7a1df43fdadd766e2e3f1aed330f9fa11443ea3456026300b` |
+| `cargo clippy --locked --features server --all-targets -- -D warnings` | exit 0 | `3b8f44e3cd8b5a9c7895ca4ec121d866c5d688f09c3aeeef804c82158014e76d` |
+| `cargo fmt --check` | exit 0 (empty log) | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `tests/openapi_contract.py` | OK; exit 0 | `c3fec1f077fd8e740901ee0135f259cea1b28e3bfced9e79ed94d571d7d88dc7` |
+| `tests/admin_route_coverage.py` | 72 method/actions across 61 paths; exit 0 | `2995c539b316ddbbb0b407ba5232270a93e7618d27f367bf28b8cc80ea7c00de` |
+| `tests/api_reference.py` | 956 items (REST 192); exit 0 | `d5ac807c20e5d01177fd2948c25f24abd5bbc41abd8383fc3394ea6c733fd0ed` |
+| `build_site_docs.py` | 44 docs rendered; exit 0 | `8199321dd55f4aaaea90ac5a337bd066a6ba48e3b9d9470be2ba1d4640f14d18` |
+| `maintenance-driver.test.ps1` | passed; exit 0 | `04fa238d43ab394fe64ac935fc17f73d52ff70a86e1120600ae766dab920da2c` |
+| `test.ps1` | passed; exit 0 | `92e10473a658d3f913853072d81010c523cde15e921a3ac5407c33713c56431e` |
+
+The provisioning owner reported these results for `257fa324`. They are the
+owner's evidence, and I did not rerun them:
+
+- QDW: 5976 checks passed, exit 0
+- Windows: 1442 passed, 0 failed, 4 ignored
+- WSL: 1466 passed, 0 failed, 4 ignored
+- parity: 7 passed
+- clippy and fmt: clean
+- four Python checks
+- 956 API items
+
+Not run on the merge:
+
+- QDW (the source is identical to `257fa324`)
+- the full Linux lib suite and Windows cargo tests
+- the Azurite tests
+- the dashboard, site-link and diagram checks
+- any image build or container, topology or ACA run
+
+Still unproven or refused: seed installation (OD-002), runtime receipt of the
+key, reader secret delivery, and production activation and freshness
+(`serving_freshness_unproven`).
