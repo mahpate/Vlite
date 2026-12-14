@@ -2555,7 +2555,8 @@ fn writer_only(route: &Route, intent: &Intent, lineage: u64, epoch: u64) -> bool
 
 /// The production readiness composition of a create: publishes this
 /// operation's pending validation admission for its unrouted tenant
-/// (`publisher`, read-only for `validator` at `audience`), then observes the
+/// (`publisher`, read-only for `validator` at `audience`; `validator` must be
+/// the operation's live published candidate, see [`validator_bound`]), then observes the
 /// writer anew (`read_app`/`get_ready` through [`Served::fetch`], then
 /// `read_writer`), resolves the verified archive manifest of the authority
 /// head (`archive_manifest`) and proves readiness for the exact writer-only
@@ -2597,6 +2598,14 @@ fn ready_create(
         ));
     }
     let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
+    validator_bound(
+        ops,
+        publisher.source(),
+        intent,
+        validator,
+        seed.lineage,
+        wall(),
+    )?;
     let pending = projection::Pending {
         operation_id: intent.operation_id.clone(),
         audience: audience.to_owned(),
@@ -2635,6 +2644,45 @@ fn ready_create(
     };
     let proof = prove(ops, authority, intent, &readiness, clock)?;
     Ok((proof, readiness.route))
+}
+
+/// The pending admission names only this operation's current candidate:
+/// the one its delivery record names, whose publication the shared view
+/// records exactly and still holds live for the tenant at the seeded
+/// lineage. Anything else (another ID, an unpublished, replaced, revoked or
+/// expired candidate, or one bound elsewhere) is refused before any
+/// projection is written.
+fn validator_bound(
+    ops: &Operations,
+    objects: &Objects,
+    intent: &Intent,
+    validator: &str,
+    lineage: u64,
+    now: u64,
+) -> Result<(), ApiError> {
+    let unbound = || {
+        conflict(
+            "validator_unbound",
+            "the validator is not this operation's published, live candidate credential",
+        )
+    };
+    let delivery = ops
+        .delivery(&intent.operation_id)?
+        .filter(|delivery| delivery.credential_id == validator)
+        .ok_or_else(unbound)?;
+    let (snapshot, _) = objects.read()?;
+    let bound = snapshot.records_publication(
+        &intent.tenant_id,
+        &intent.operation_id,
+        delivery.generation,
+        &delivery.credential_id,
+        &delivery.revoked,
+    ) && snapshot.live_credential(validator, now)
+        == Some((Some(intent.tenant_id.clone()), lineage));
+    if !bound {
+        return Err(unbound());
+    }
+    Ok(())
 }
 
 /// ITEM-010 credential delivery: one candidate at a time, replaced only

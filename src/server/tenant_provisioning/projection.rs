@@ -312,6 +312,11 @@ impl Publisher {
         })
     }
 
+    /// The shared control state this publisher reads.
+    pub(in crate::server) fn source(&self) -> &Objects {
+        &self.source
+    }
+
     /// Issues a new witness for `tenant` from a new source read; `wall`
     /// (Unix ms) is read before it. Nothing is written on any refusal.
     pub(in crate::server) fn publish(

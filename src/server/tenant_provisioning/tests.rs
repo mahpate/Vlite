@@ -4060,11 +4060,27 @@ mod epic_004 {
 
     const READY_ENV: &str = "blue-1.westus2.azurecontainerapps.io";
 
-    /// The world, its serving create and the bound writer app's ID and its
+    fn validator_grant() -> CandidateGrant {
+        CandidateGrant {
+            name: "initial".into(),
+            operations: vec!["read".into()],
+            graphs: None,
+            expires_unix_ms: NOW + 1_000_000,
+        }
+    }
+
+    /// The world, its serving create with its published (unacknowledged)
+    /// validator candidate, and the bound writer app's ID and its
     /// internal-only ARM readback.
     fn ready_world() -> (World, Intent, AuthorityStore, String, Value) {
         let w = world();
         let (intent, store) = serving(&w);
+        publish_candidate(&w.ops, &w.objects, &intent, &validator_grant(), NOW).unwrap();
+        let (id, readback) = ready_app(&intent);
+        (w, intent, store, id, readback)
+    }
+
+    fn ready_app(intent: &Intent) -> (String, Value) {
         let name = aca::bound_app_name(&intent.operation_id, "writer").unwrap();
         let id = format!(
             "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.App/containerApps/{name}"
@@ -4076,7 +4092,7 @@ mod epic_004 {
                 "allowInsecure": false
             }}}
         });
-        (w, intent, store, id, readback)
+        (id, readback)
     }
 
     fn ready_publisher(w: &World) -> projection::Publisher {
@@ -4100,6 +4116,27 @@ mod epic_004 {
         readback: &Value,
         answer: impl FnOnce(&str, u64) -> Value,
     ) -> Result<(Proof, Route), ApiError> {
+        let validator = current_validator(w, intent);
+        ready_as(w, intent, store, id, readback, &validator, answer)
+    }
+
+    fn current_validator(w: &World, intent: &Intent) -> String {
+        w.ops
+            .delivery(&intent.operation_id)
+            .unwrap()
+            .unwrap()
+            .credential_id
+    }
+
+    fn ready_as(
+        w: &World,
+        intent: &Intent,
+        store: &AuthorityStore,
+        id: &str,
+        readback: &Value,
+        validator: &str,
+        answer: impl FnOnce(&str, u64) -> Value,
+    ) -> Result<(Proof, Route), ApiError> {
         let publisher = ready_publisher(w);
         let projection = std::cell::Cell::new(0);
         ready_create(
@@ -4108,7 +4145,7 @@ mod epic_004 {
             intent,
             &publisher,
             &format!("backend-{T}"),
-            "vvvvvvvvvvvv",
+            validator,
             || NOW,
             id,
             |asked| {
@@ -4163,8 +4200,8 @@ mod epic_004 {
         assert_eq!(route.read_routing, control_state::ReadRouting::WriterOnly);
         assert_eq!(proof.route_digest, control_state::route_digest(&route));
         let op = intent.operation_id.clone();
-        w.ops.issue_candidate(&op, "aaaaaaaaaaaa").unwrap();
-        w.ops.acknowledge_delivery(&op, 1, "aaaaaaaaaaaa").unwrap();
+        let validator = current_validator(&w, &intent);
+        w.ops.acknowledge_delivery(&op, 1, &validator).unwrap();
         let delivered = w.ops.delivered(&op).unwrap();
         let guards = Guards::new(w.memory.clone(), TARGET);
         let error = activate_create(
@@ -4213,6 +4250,44 @@ mod epic_004 {
             assert_eq!(error.code, code);
             assert!(w.objects.read().unwrap().0.record_for(T).is_none());
         }
+    }
+
+    /// The pending admission names only this operation's current, published
+    /// and live candidate: another ID, a replaced (revoked) candidate or a
+    /// recorded but unpublished one is refused before any projection is
+    /// written or the writer is asked.
+    #[test]
+    fn ready_create_refuses_a_validator_that_is_not_the_live_published_candidate() {
+        let never = |_: &str, _: u64| -> Value { panic!("an unbound validator never asks") };
+        let unwritten = |w: &World| w.memory.get("control/projection-t.json", 1 << 20).is_err();
+
+        let (w, intent, store, id, readback) = ready_world();
+        let error =
+            ready_as(&w, &intent, &store, &id, &readback, "vvvvvvvvvvvv", never).unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "validator_unbound")
+        );
+        assert!(unwritten(&w));
+
+        let replaced = current_validator(&w, &intent);
+        replace_published_candidate(&w.ops, &w.objects, &intent, 1, &validator_grant(), NOW)
+            .unwrap();
+        let error = ready_as(&w, &intent, &store, &id, &readback, &replaced, never).unwrap_err();
+        assert_eq!(error.code, "validator_unbound");
+        assert!(unwritten(&w));
+        ready_with(&w, &intent, &store, &id, &readback, |op, g| echo(op, g, g)).unwrap();
+
+        let w = world();
+        let (intent, store) = serving(&w);
+        let (id, readback) = ready_app(&intent);
+        w.ops
+            .issue_candidate(&intent.operation_id, "cccccccccccc")
+            .unwrap();
+        let error =
+            ready_as(&w, &intent, &store, &id, &readback, "cccccccccccc", never).unwrap_err();
+        assert_eq!(error.code, "validator_unbound");
+        assert!(unwritten(&w));
     }
 
     /// Only this operation's bound writer app is observed, and a routed
