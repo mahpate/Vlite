@@ -5114,13 +5114,13 @@ create-only placement. It adds no service, flag or dependency.
      4561-4572). The listing is `Op::Read` with `Reach::Filtered`, which a
      tenant validator may read, and readiness already reads it. The isolation
      rule is unchanged.
-   - **Pending shared hook (not applied).** The writer side of the listing
-     needs one additive hunk in `src/server/collections.rs::list`: add
-     `seed_install` to the response when `seed_install_report` is `Some`.
-     Until that hook is arbitrated and lands, the observation refuses
-     `seed_install_unobserved` (no report) and readiness fails closed. The
-     published `info()` hunk (`64ae57d8`) is unreachable to tenants; the
-     proposed hook moves the report from `info()` to the listing.
+   - **Writer hook (integration-cleared 2026-12-14).** The listing handler
+     `src/server/collections.rs::list` adds `seed_install` to its response
+     when `seed_install_report` is `Some`, from the same read handle as the
+     items. `list_core`, gRPC and route admission are unchanged. The report
+     was removed from `server.rs::info()`, which tenants cannot reach.
+     Without a report the observation still refuses
+     `seed_install_unobserved`.
    - Admission requires a 200 whose completion bytes equal
      `expected_completion` and whose lineage equals the seed receipt's.
      Anything else is `seed_install_unobserved` (503): an absent report,
@@ -5149,10 +5149,8 @@ installer.
      identity of the opened database.
    - The writer and the init container must run as the same UID for the
      privacy check.
-   - The writer-side listing hook in `collections.rs::list` is pending
-     shared-file arbitration; until then readiness refuses
-     `seed_install_unobserved`. The listing's 200 for the tenant validator
-     on a live writer is not yet qualified.
+   - The listing's 200 with `seed_install` for the tenant validator on a
+     live writer image is not yet qualified.
    - A stale ARM actuator is still `update_fence_unproven`.
 3. Live ACA behavior: Secret-volume projection, the secret size limit, ARM
    secret ordering, and init-before-main ordering on restart.

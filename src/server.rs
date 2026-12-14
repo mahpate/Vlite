@@ -2737,19 +2737,13 @@ async fn info(
     service
         .run_read(move |db| {
             scope.collection(db, &Target::Legacy)?;
-            let mut body = json!({
+            Ok(Json(json!({
                 "dimensions": db.dimensions(),
                 "format_version": db.format_version(),
                 "records": db.len(),
                 "is_encrypted": db.is_encrypted(),
                 "encryption_key_id": db.encryption_key_id().map(|key_id| key_id.to_string())
-            });
-            if let Some(report) =
-                tenant_provisioning::seed_install_report(db.lineage(), db.is_encrypted())
-            {
-                body["seed_install"] = report;
-            }
-            Ok(Json(body))
+            })))
         })
         .await
 }

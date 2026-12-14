@@ -185,22 +185,46 @@ async fn list(
     State(service): State<Service>,
     Extension(role): Extension<admin::Role>,
 ) -> Result<Json<Value>, ApiError> {
-    let (items, format_version) = list_core(&service, role).await?;
+    // A tenant-provisioned writer reports its seed install completion here:
+    // the listing is the read a tenant-scoped validator may make, unlike the
+    // legacy `default` information.
+    let (items, format_version, report) = list_read(&service, role, true).await?;
     let items = items.iter().map(info_json).collect::<Vec<_>>();
-    Ok(Json(
-        json!({"items": items, "format_version": format_version}),
-    ))
+    let mut body = json!({"items": items, "format_version": format_version});
+    if let Some(report) = report {
+        body["seed_install"] = report;
+    }
+    Ok(Json(body))
 }
 
 /// Transport-neutral listing filtered to the caller's grants; returns the
 /// collections and the datafile format version.
+#[cfg_attr(not(feature = "grpc"), allow(dead_code))]
 pub(super) async fn list_core(
     service: &Service,
     role: admin::Role,
 ) -> Result<(Vec<CollectionInfo>, u32), ApiError> {
+    let (items, format_version, _) = list_read(service, role, false).await?;
+    Ok((items, format_version))
+}
+
+/// One read of the filtered listing and, when `install` is set, the seed
+/// install report of the same open database.
+async fn list_read(
+    service: &Service,
+    role: admin::Role,
+    install: bool,
+) -> Result<(Vec<CollectionInfo>, u32, Option<Value>), ApiError> {
     let scope = service.scope(role);
     service
-        .run_read(move |db| Ok((scope.list_collections(db)?, db.format_version())))
+        .run_read(move |db| {
+            let report = install
+                .then(|| {
+                    super::tenant_provisioning::seed_install_report(db.lineage(), db.is_encrypted())
+                })
+                .flatten();
+            Ok((scope.list_collections(db)?, db.format_version(), report))
+        })
         .await
 }
 
