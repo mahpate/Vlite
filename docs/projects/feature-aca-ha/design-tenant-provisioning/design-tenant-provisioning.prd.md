@@ -5179,7 +5179,8 @@ create-only placement. It adds no service, flag or dependency.
    The fixture's journal, claims and ARM are test doubles. It proves product
    bundle, key and completion generation only, not live authority, OD-002,
    OD-006 or ACA Secret-volume semantics. The tenant validator grant for the
-   signed listing is built by the qualifier against the exported lineage.
+   signed listing is built by the qualifier against the exported lineage;
+   item 9 exports the original provisioning-issued validator instead.
    The fixture contains the key: delete it after qualification and never
    commit it.
 
@@ -5192,6 +5193,96 @@ create-only placement. It adds no service, flag or dependency.
    also installed as a root-owned 0644 read-only file, the shape the parent
    observed for ACA Secret-volume projection. The writer start and the
    signed `/v1/collections` read remain the parent's qualification.
+9. **Test-only original-validator fixture (opt-in, separate mode).**
+   `admin::tests::custody::linux::delivery::an_installer_create_proves_ready_only_through_its_own_validator`
+   drives one installer create through the real product readiness path:
+   - `seed_writer`, fenced `deliver`, the real `install` and the opened-file
+     `seed_install_report`;
+   - authority `establish`, `claim` and `advance_head`;
+   - `publish_candidate`, which issues the tenant's automatic validator
+     grant and publishes `control/projection-ready.json` with the pending
+     admission;
+   - `ready_create`, which signs the listing envelope with that validator's
+     signer.
+
+   It refuses each of these with `seed_install_unobserved`, and the tenant
+   stays unrouted:
+   - no validator signer;
+   - another tenant's kid (no envelope is sent);
+   - a listing that is unreported, has another lineage or another
+     completion, or returns HTTP 403.
+
+   It then accepts the exact report. On acceptance it checks:
+   - the envelope verifies to the original validator grant (`api_credential`,
+     its lineage, `iat`/`exp` 60 s apart);
+   - the projection admits that grant, and only for its lineage, and refuses
+     a user grant;
+   - the production `GatewayTrustConfig` built from the exported trust inputs
+     starts causally for that tenant and refuses another
+     (`projection_invalid`);
+   - `activate_create` still refuses `serving_freshness_unproven`.
+
+   Failing first: these mutants of `tenant_provisioning.rs` each fail the
+   test on its own refusal assertions:
+   - dropping the lineage comparison in `observe_install`;
+   - accepting any completion;
+   - skipping install observation in `ready_create`.
+
+   Replacing the envelope's projection generation with 0 survives, because
+   the envelope generation is `max(served minimum, published)` and the
+   served minimum already equals it.
+
+   Only when `VLITE_TEST_SEED_INSTALL_VALIDATOR_FIXTURE_DIR` is set (an
+   absolute, absent path) does it export, after every assertion, with the
+   same 0700/0600 create-new, unfollowed rules as item 8. It exports the
+   five item 8 install files plus:
+   - `validator-public-keys.json`: the writer's `public_key_bundle_file`
+     (or merge its key into the existing bundle);
+   - `validator-signing-key` and `validator-signer.json`: the automatic
+     signer in `ready::load_validator_signer` form. Its paths are the
+     absolute export paths, and the export round-trips it through that
+     loader;
+   - `validator-principal.json`: the exact principal;
+   - `validator-envelope`: the captured 60 s envelope;
+   - `control-projection.json`: the exact published projection bytes;
+   - `manifest.json`: schema `vlite.test-seed-install-validator-fixture/1`
+     with:
+     - the operation, tenant, writer and lineage;
+     - the validator's `credential_id`, kid, audience `backend-t`, envelope
+       generation, envelope lifetime and credential expiry (30 days);
+     - the projection object, tenant, source generation and `s_ctl_ms`
+       3600000.
+
+   The item 8 six-file mode and its schema are unchanged. Each mode is
+   enabled only by its own variable.
+
+   Writer trust for qualification: `audience` `backend-t`, the exported key
+   bundle, `control_projection{store{target_file, object, shared_key_file?},
+   tenant}`, `s_ctl_ms` 3600000, `poll_interval_ms` < `s_ctl_ms` and
+   `max_lifetime_ms` >= 60000. Upload `control-projection.json` byte for
+   byte to the store's `<prefix><object>` before the writer starts. The
+   causal budget starts at the first read. Because the envelope lives 60 s,
+   re-sign it immediately before the signed `GET /v1/collections`. Re-signing
+   is opt-in and only for the captured principal, which must round-trip byte
+   for byte:
+
+   ```sh
+   VLITE_TEST_SEED_INSTALL_VALIDATOR_FIXTURE_DIR=/abs/new/fx cargo test --locked \
+     --features server --lib -- --exact \
+     server::tenant_provisioning::admin::tests::custody::linux::delivery::an_installer_create_proves_ready_only_through_its_own_validator
+   VLITE_TEST_VALIDATOR_ENVELOPE_FIXTURE_DIR=/abs/new/fx \
+   VLITE_TEST_VALIDATOR_ENVELOPE_OUT=/abs/existing-dir/envelope \
+     cargo test --locked --features server --lib -- --exact \
+     server::tenant_provisioning::admin::tests::custody::linux::delivery::a_validator_fixture_envelope_is_resigned_only_for_its_captured_principal
+   ```
+
+   The envelope output is created exclusively with mode 0600. An existing
+   output refuses. The fixture contains the seed key and the validator
+   signing key: delete it after qualification and never commit it. The
+   journal, claims, ARM and `/ready` are test doubles, and the projection
+   proof is causal only (`serving_freshness_unproven`, OD-005). This proves
+   product issuance and signing for the original validator, not live
+   authority, OD-002, OD-006, ARM/FQDN readiness or freshness.
 
 ARM/aca admission of the generated shape:
 `arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`
