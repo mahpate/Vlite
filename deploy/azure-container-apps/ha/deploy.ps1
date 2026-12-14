@@ -79,7 +79,7 @@ param(
 # Assert-VLiteHaWriterArchiveSecret, Assert-VLiteHaReaderArchiveSecret) is consumed from this file.
 . (Join-Path $PSScriptRoot 'secret-materialization.ps1')
 
-function Invoke-VLiteAz([string[]]$Arguments) {
+function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
     # Do not forward native diagnostics: a failed manifest request can echo secrets.
     $output = & az @Arguments --only-show-errors --output json 2>$null
     if ($LASTEXITCODE -ne 0) {
@@ -87,6 +87,9 @@ function Invoke-VLiteAz([string[]]$Arguments) {
     }
     if (-not $output) {
         if (($Arguments[0..2] -join ' ') -eq 'containerapp revision deactivate') { return }
+        # A synchronous delete prints nothing on success; only a caller that confirms absence by a read opts in.
+        if ($EmptyDelete -and $Arguments.Count -gt 2 -and $Arguments[2] -ceq 'delete' -and
+            [Array]::IndexOf($Arguments, '--yes') -gt 2 -and [Array]::IndexOf($Arguments, '--no-wait') -lt 0) { return }
         throw 'Azure CLI returned no JSON; refusing an unverifiable result.'
     }
     try {

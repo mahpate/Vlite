@@ -3,6 +3,7 @@
 # real az is forbidden.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'maintenance-driver.ps1')
+$script:RealInvokeVLiteAz = ${function:Invoke-VLiteAz}
 
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 function Assert-Throws([scriptblock]$Action, [string]$Pattern) {
@@ -66,10 +67,11 @@ function New-World {
         ReaderTags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'reader' }
     }
 }
-function Invoke-VLiteAz([string[]]$Arguments) {
+function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
     $line = $Arguments -join ' '
     $script:calls.Add($line)
     $w = $script:world
+    Assert ($EmptyDelete -eq ($line -cmatch '^containerapp job delete ')) "EmptyDelete opt-in differs for: $line"
     switch -Regex -CaseSensitive ($line) {
         '^containerapp revision list --name test-reader ' { return ,@(@{ name = 'test-reader--r1'; properties = @{ active = $true } }) }
         '^containerapp replica list --name test-reader ' {
@@ -102,7 +104,7 @@ function Invoke-VLiteAz([string[]]$Arguments) {
             return ,@{}
         }
         '^containerapp job start ' { return ,@{ name = 'test-maintain-x1' } }
-        '^containerapp job delete ' { return }
+        '^containerapp job delete --name (\S+) ' { $gone = $Matches[1]; $w.Jobs = @($w.Jobs | Where-Object { $_.name -cne $gone }); return }
         '^containerapp job execution show ' {
             $s = $w.ExecutionStatus[[Math]::Min($w.Polls, $w.ExecutionStatus.Count - 1)]; $w.Polls++
             return ,@{ properties = @{ status = $s } }
@@ -228,7 +230,7 @@ Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step status -Operatio
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute } 'older driver'
 Assert ($script:manifests.Count -eq 0) 'A legacy scheduled Job was replaced.'
 Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute | Out-Null
-Assert ($script:calls[-1] -cmatch '^containerapp job delete --name test-maintain --yes ') 'unschedule must remove a legacy scheduled Job.'
+Assert ($script:calls[-2] -cmatch '^containerapp job delete --name test-maintain --yes ' -and $script:calls[-1] -cmatch '^containerapp job list ') 'unschedule must remove a legacy scheduled Job, then confirm its absence.'
 # A non-scheduled Job at the -sched name is never deleted or replaced.
 New-World; $script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = $tags; properties = $manualTrigger })
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } 'not scheduled'
@@ -237,6 +239,63 @@ Assert ($script:manifests.Count -eq 0 -and -not ($script:calls -match 'job delet
 New-World; $script:world.Jobs = @(@{ name = 'test-maintain-sched'; tags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'maintenance' }; properties = $schedTrigger })
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } 'unowned'
 Assert (-not ($script:calls -match 'job delete')) 'An unowned Job was deleted.'
+# unschedule through the REAL Invoke-VLiteAz: only the az boundary is recorded. ACA's job delete prints nothing on
+# success; absence must then be confirmed by a read, and any failure or unconfirmed absence is unknown, never replayed.
+$script:mockInvokeVLiteAz = ${function:Invoke-VLiteAz}
+$script:az = $null
+function az {
+    $line = ($args | Where-Object { $_ -cne '--only-show-errors' -and $_ -cne '--output' -and $_ -cne 'json' }) -join ' '
+    $script:az.Calls.Add($line)
+    $global:LASTEXITCODE = 0
+    switch -Regex -CaseSensitive ($line) {
+        '^containerapp job list ' {
+            if ($script:az.ListFails -and $script:az.Calls.Count -gt 1) { $global:LASTEXITCODE = 1; return }
+            return (ConvertTo-Json -Depth 8 -InputObject @($script:az.Jobs))
+        }
+        '^containerapp job delete --name (\S+) --yes( |$)' {
+            if ($script:az.DeleteExit) { $global:LASTEXITCODE = $script:az.DeleteExit; return }
+            if (-not $script:az.KeepAfterDelete) { $gone = $Matches[1]; $script:az.Jobs = @($script:az.Jobs | Where-Object { $_.name -cne $gone }) }
+            return
+        }
+        '^containerapp (job (start|create|update|delete)|delete)( |$)' { return }
+    }
+    throw "Unexpected az call: $line"
+}
+function New-AzWorld([hashtable]$Knobs = @{}) {
+    $script:az = @{ Calls = [Collections.Generic.List[string]]::new()
+        Jobs = @(@{ name = 'test-maintain-sched'; tags = $tags; properties = $schedTrigger }) }
+    foreach ($k in $Knobs.Keys) { $script:az[$k] = $Knobs[$k] }
+}
+${function:Invoke-VLiteAz} = $script:RealInvokeVLiteAz
+try {
+    New-AzWorld
+    $out = Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute
+    Assert (($out -join ' ') -cmatch 'test-maintain-sched deleted \(absence confirmed') "Real empty delete stdout was not accepted: $out"
+    Assert (($script:az.Calls -join '|') -cmatch '\Acontainerapp job list [^|]+\|containerapp job delete --name test-maintain-sched --yes [^|]+\|containerapp job list [^|]+\|containerapp job list [^|]+\z') "unschedule call sequence differs: $($script:az.Calls -join ' | ')"
+    foreach ($case in @(
+            @{ Knobs = @{ KeepAfterDelete = $true }; Pattern = 'unknown outcome.*still listed' },
+            @{ Knobs = @{ DeleteExit = 1 }; Pattern = 'unknown outcome.*Cause: Azure CLI failed' },
+            @{ Knobs = @{ ListFails = $true }; Pattern = 'unknown outcome.*Absence readback failed' })) {
+        New-AzWorld $case.Knobs
+        Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step unschedule -Execute } $case.Pattern
+        Assert (@($script:az.Calls -match '^containerapp job delete ').Count -eq 1) "A delete was replayed: $($script:az.Calls -join ' | ')"
+    }
+    # Empty success output stays refused for every other operation.
+    New-AzWorld
+    foreach ($argv in @(@('containerapp', 'job', 'start', '--name', 'x'), @('containerapp', 'job', 'create', '--name', 'x'),
+            @('containerapp', 'delete', '--name', 'x'), @('containerapp', 'job', 'update', '--name', 'x'))) {
+        Assert-Throws { Invoke-VLiteAz $argv } 'returned no JSON'
+        Assert-Throws { Invoke-VLiteAz $argv -EmptyDelete } 'returned no JSON'
+    }
+    # Without the caller's opt-in, or for an asynchronous or unconfirmed delete, empty output stays refused.
+    foreach ($argv in @(, @('containerapp', 'job', 'delete', '--name', 'x', '--yes'))) { Assert-Throws { Invoke-VLiteAz $argv } 'returned no JSON' }
+    foreach ($argv in @(@('containerapp', 'job', 'delete', '--name', 'x', '--yes', '--no-wait'), @('containerapp', 'job', 'delete', '--name', 'x'))) {
+        Assert-Throws { Invoke-VLiteAz $argv -EmptyDelete } 'returned no JSON'
+    }
+} finally {
+    ${function:Invoke-VLiteAz} = $script:mockInvokeVLiteAz
+    function az { throw 'Real Azure CLI is forbidden in these tests.' }
+}
 # observe is read-only even with -Execute and records restart and execution evidence.
 New-World
 $plan = Invoke-VLiteHaMaintenanceStep -Config $sc -Step observe

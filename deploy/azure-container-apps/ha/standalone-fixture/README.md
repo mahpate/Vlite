@@ -225,7 +225,10 @@ Offline refusals verified:
    3. Wait for one execution with `{"scheduled":"started","stage":"finalized"}`
       and positive reclaimed bytes.
    4. Run `verify -Round 2`, then `reader -Round 3 -MinReaderEpoch <new epoch>`.
-   5. Run `driver -Step unschedule -Execute`.
+   5. Run `driver -Step unschedule -Execute`. It deletes the owned Job once and
+      then confirms absence with a read-only job list. A failed delete, failed
+      readback or a Job still listed is reported as an unknown outcome and is
+      never retried; run `driver -Step observe` before rerunning unschedule.
 
 ## RBAC boundary
 

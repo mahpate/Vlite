@@ -17,7 +17,7 @@
 #               + MaintenanceWindow); every execution runs `maintenance
 #               scheduled`, which freezes, waits for the fenced writer to exit,
 #               compacts, waits for the restarted writer to claim and finalizes
-#   unschedule  delete the scheduled Job (manual steps refuse to replace it)
+#   unschedule  delete the scheduled Job once, then confirm its absence by a read-only list (manual steps refuse to replace it)
 #   observe     read-only, even with -Execute: one JSON evidence record of the
 #               writer's revisions and per-replica restartCount/ready/state and
 #               the latest executions of both maintenance Jobs
@@ -234,8 +234,18 @@ function Invoke-VLiteHaMaintenanceStep {
                 if ($name -ceq $scheduledName) { throw "The maintenance Job $name is not scheduled; refusing to delete it." }
                 continue
             }
-            Invoke-VLiteAz (@('containerapp', 'job', 'delete', '--name', $name, '--yes') + $scope) | Out-Null
-            $deleted.Add("scheduled maintenance Job $name deleted")
+            # One delete, never replayed: a failure or an unconfirmed absence leaves the outcome unknown.
+            $unknown = "Deleting scheduled maintenance Job $name has an unknown outcome; it was not retried. Run observe (read-only) before rerunning unschedule."
+            try {
+                Invoke-VLiteAz (@('containerapp', 'job', 'delete', '--name', $name, '--yes') + $scope) -EmptyDelete | Out-Null
+            } catch {
+                throw "$unknown Cause: $($_.Exception.Message)"
+            }
+            try { $after = Get-VLiteHaMaintenanceJob $Config $scope $name } catch {
+                throw "$unknown Absence readback failed: $($_.Exception.Message)"
+            }
+            if ($null -ne $after) { throw "$unknown The Job is still listed after delete." }
+            $deleted.Add("scheduled maintenance Job $name deleted (absence confirmed by read-only job list)")
         }
         if ($deleted.Count -eq 0) { return @("no scheduled maintenance Job $scheduledName; nothing to unschedule") }
         return $deleted.ToArray()
