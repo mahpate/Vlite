@@ -1835,6 +1835,561 @@ mod linux {
             }
         }
 
+        /// Opt-in only, like [`FIXTURE_DIR`]: an absolute path naming a
+        /// directory that does not yet exist. When set, the validator
+        /// readiness test below exports there the install fixture together
+        /// with the operation's own validator, its automatic signer and the
+        /// pending control projection its readiness published.
+        const VALIDATOR_FIXTURE_DIR: &str = "VLITE_TEST_SEED_INSTALL_VALIDATOR_FIXTURE_DIR";
+
+        /// Opt-in only: a validator fixture directory exported above, and an
+        /// absolute path that does not yet exist for a fresh envelope of its
+        /// captured principal (see the re-sign test).
+        const ENVELOPE_FIXTURE_DIR: &str = "VLITE_TEST_VALIDATOR_ENVELOPE_FIXTURE_DIR";
+        const ENVELOPE_OUT: &str = "VLITE_TEST_VALIDATOR_ENVELOPE_OUT";
+        const VALIDATOR_FIXTURE_SCHEMA: &str = "vlite.test-seed-install-validator-fixture/1";
+        const AUDIENCE: &str = "backend-t";
+        /// The longest witness budget a trust file admits: the exported
+        /// pending projection admits the validator for at most this long
+        /// after a writer first reads it.
+        const FIXTURE_S_CTL_MS: u64 = 3_600_000;
+
+        fn wall_ms() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        }
+
+        /// The claims of `token`, after `verifier` accepts it at `now`.
+        fn verified_claims(
+            verifier: &crate::server::principal_envelope::Verifier,
+            token: &str,
+            now: u64,
+        ) -> (
+            Arc<credentials::Grant>,
+            crate::server::principal_envelope::Claims,
+        ) {
+            let grant = verifier.verify(token, now).unwrap();
+            let payload = token.split('.').nth(2).unwrap();
+            let claims = serde_json::from_slice(
+                &base64::Engine::decode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, payload).unwrap(),
+            )
+            .unwrap();
+            (grant, claims)
+        }
+
+        /// Candidate C's original readiness: the encrypted create's own bound
+        /// writer, installed from exactly its delivered bundle, proves ready
+        /// only through the operation's published validator, signed by the
+        /// tenant's automatic validator key under the pending projection
+        /// `ready_create` itself publishes, and only once that writer's
+        /// listing reports the exact authorized completion. The proof stays
+        /// causal: activation still refuses `serving_freshness_unproven`.
+        /// Opt-in ([`VALIDATOR_FIXTURE_DIR`]), it exports that validator,
+        /// signer and projection with the install fixture, at real wall time
+        /// so a live writer can authenticate the same principal.
+        #[test]
+        fn an_installer_create_proves_ready_only_through_its_own_validator() {
+            use crate::server::authority::{AuthorityStore, HeadRef};
+            use crate::server::principal_envelope::{Policy, Verifier};
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            use crate::server::tenant_provisioning::{
+                CandidateGrant, Guards, activate_create, establish_authority, projection,
+                publish_candidate, ready, ready_create,
+            };
+            const DOMAIN: &str = "blue-1.westus2.azurecontainerapps.io";
+            const PROJECTION: &str = "control/projection-ready.json";
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let name = aca::bound_app_name(&op, "writer").unwrap();
+            let bound = format!(
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/{name}"
+            );
+            let accepted = reserved_with(&d, "contoso", |p| {
+                seed_tests::create::installer_for(p, &op);
+                p["resources"][0]["id"] = json!(bound);
+            });
+            let intent = &accepted.intent;
+            let tenant = intent.tenant_id.clone();
+            assert_eq!(intent.operation_id, op);
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let key = fs::read(key_path(dir.path(), "contoso")).unwrap()[32..].to_vec();
+            let handoff = d.handoff().unwrap();
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            assert!(arm.sent.borrow()[1].1.contains(&name));
+            let sent: Value =
+                serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            let bundle = seed::install::bundle(&d.ops, handoff, &op).unwrap();
+            let authorized: Value = serde_json::from_slice(&bundle).unwrap();
+            assert_eq!(
+                authorized["authorization"]["writer"],
+                json!(bound.to_ascii_lowercase())
+            );
+            let receipt = seed::published(&d.ops, handoff, &op).unwrap().receipt;
+            let expected = seed::install::expected_completion(
+                &d.ops.journal(&op).unwrap(),
+                &op,
+                &bound,
+                &receipt,
+                &bundle,
+            )
+            .unwrap();
+
+            // The generated installer of that bundle, and what the writer
+            // serving the installed database reports.
+            let source = seed_tests::private_dir();
+            let path = source.path().join("bundle.json");
+            fs::write(&path, &bundle).unwrap();
+            let data = seed_tests::private_dir();
+            let target = data.path().join("vectors.vlite");
+            seed::install::install(&path, data.path(), &target, &op, &hex(&key)).unwrap();
+            let observation =
+                seed::install::seed_install_report(&target, Some(receipt.lineage), true).unwrap();
+
+            // A serving authority at the seeded lineage and this operation's
+            // validator candidate, published at real wall time so the
+            // exported principal is live on a real writer.
+            let t = wall_ms();
+            let store = AuthorityStore::new(memory.clone(), "target/".into());
+            let guards = Guards::new(memory.clone(), "target/");
+            let prepared = establish_authority(
+                &d.ops,
+                &d.objects,
+                &store,
+                &guards,
+                intent,
+                "install-1",
+                "scope-1",
+            )
+            .unwrap();
+            let (claim, observed) = store.claim(&prepared, NOW).unwrap();
+            let manifest = "1".repeat(64);
+            store
+                .advance_head(
+                    &claim,
+                    &observed,
+                    HeadRef {
+                        epoch: claim.epoch,
+                        set_id: "20240101T000000Z-0123456789abcdef".into(),
+                        manifest_sha256: manifest.clone(),
+                        index_sha256: None,
+                        sequence: 1,
+                        chain_sha256: "2".repeat(64),
+                    },
+                )
+                .unwrap();
+            let candidate = CandidateGrant {
+                name: "initial".into(),
+                operations: vec!["read".into()],
+                graphs: None,
+                expires_unix_ms: t + 30 * 24 * 3_600_000,
+            };
+            publish_candidate(&d.ops, &d.objects, intent, &candidate, t).unwrap();
+            let validator = d.ops.delivery(&op).unwrap().unwrap().credential_id;
+            let p = provenance(&d.ops, handoff, &op, &bound).unwrap().unwrap();
+            assert_eq!(p.completion(), Some((expected.as_slice(), receipt.lineage)));
+            let auto = d.custody().unwrap().validator(&d.ops, &tenant).unwrap();
+            let public = serde_json::to_vec(&json!({
+                "schema_version": 1, "delivery_generation": 1, "keys": [auto.public],
+            }))
+            .unwrap();
+            let verifier = || {
+                Verifier::from_bundle(
+                    &public,
+                    Policy {
+                        audience: AUDIENCE.into(),
+                        tenant: Some(tenant.clone()),
+                        skew_ms: 1_000,
+                        max_lifetime_ms: 60_000,
+                        minimum_generation: 1,
+                    },
+                )
+                .unwrap()
+            };
+
+            let fqdn = format!("{name}.internal.{DOMAIN}");
+            let mut app = live(&sent);
+            app["id"] = json!(bound);
+            let ingress = &mut app["properties"]["configuration"]["ingress"];
+            if ingress.is_null() {
+                *ingress = json!({"external": false, "allowInsecure": false});
+            }
+            ingress["fqdn"] = json!(fqdn);
+            assert!(p.observed(&app));
+            let writer = aca::Observed {
+                owner: Some(format!("{}:{}", aca::OWNER_TAG, tenant)),
+                config_digest: "c".repeat(64),
+                succeeded: true,
+                revisions: aca::Revisions::Complete(vec![aca::Revision {
+                    name: "r0".into(),
+                    active: true,
+                    config_digest: "c".repeat(64),
+                }]),
+                mounts: false,
+            };
+            let publisher = projection::Publisher::new(
+                crate::server::control_state::Objects::new(memory.clone(), CONTROL),
+                memory.clone(),
+                PROJECTION,
+                FIXTURE_S_CTL_MS,
+            )
+            .unwrap();
+            let routed = || d.objects.read().unwrap().0.record_for(&tenant).is_some();
+            let captured = RefCell::new(None::<String>);
+            let ready = |validation: Option<&ValidatorSigner>, listing: (u16, Value)| {
+                let generation = std::cell::Cell::new(0);
+                ready_create(
+                    &d.ops,
+                    &store,
+                    intent,
+                    &publisher,
+                    AUDIENCE,
+                    &validator,
+                    || t,
+                    &bound,
+                    |_| {
+                        generation.set(d.objects.read().unwrap().0.generation());
+                        Ok(Some(app.clone()))
+                    },
+                    |url| {
+                        assert_eq!(url.host_str(), Some(fqdn.as_str()));
+                        let g = generation.get();
+                        Ok(
+                            json!({"status": "ready", "mode": "writer", "epoch": claim.epoch,
+                            "generation": g, "minimum_generation": g,
+                            "admission": "pending", "operation_id": op}),
+                        )
+                    },
+                    |_| Ok(Some(writer.clone())),
+                    |_| Ok(manifest.clone()),
+                    None,
+                    validation,
+                    |url, token| {
+                        assert_eq!(url.as_str(), format!("https://{fqdn}/v1/collections"));
+                        verifier().verify(token, t).unwrap();
+                        Ok(200)
+                    },
+                    Some(&p),
+                    |url, token| {
+                        assert_eq!(url.as_str(), format!("https://{fqdn}/v1/collections"));
+                        *captured.borrow_mut() = Some(token.to_owned());
+                        Ok(listing)
+                    },
+                )
+            };
+            let listing = |report: Option<Value>| {
+                let mut body = json!({"items": [], "format_version": 1});
+                if let Some(report) = report {
+                    body["seed_install"] = report;
+                }
+                (200, body)
+            };
+
+            // Without a validator signer, or with another key, the install is
+            // never observed; nor is a listing without this exact completion.
+            assert_eq!(
+                ready(None, listing(Some(observation.clone())))
+                    .unwrap_err()
+                    .code,
+                "seed_install_unobserved"
+            );
+            let other = crate::server::principal_envelope::tests::signer("gateway-1", 7);
+            let unscoped = ValidatorSigner {
+                signer: other,
+                lifetime_ms: 60_000,
+                required: false,
+            };
+            assert_eq!(
+                ready(Some(&unscoped), listing(Some(observation.clone())))
+                    .unwrap_err()
+                    .code,
+                "validator_signer_unscoped"
+            );
+            assert!(captured.borrow().is_none());
+            let mut mismatched = observation.clone();
+            mismatched["database_lineage"] = json!(receipt.lineage + 1);
+            let mut foreign = observation.clone();
+            foreign["completion_base64"] = json!(BASE64_STANDARD.encode(b"{}"));
+            for (listed, why) in [
+                (listing(None), "unreported"),
+                (listing(Some(mismatched)), "mismatched"),
+                (listing(Some(foreign)), "mismatched"),
+                ((403, Value::Null), "http_403"),
+            ] {
+                let error = ready(Some(&auto.signer), listed).unwrap_err();
+                assert_eq!(error.code, "seed_install_unobserved");
+                assert!(error.message.contains(why), "{}", error.message);
+                assert!(!routed());
+            }
+
+            let (proof, route) =
+                ready(Some(&auto.signer), listing(Some(observation.clone()))).unwrap();
+            assert_eq!(route.writer, format!("https://{fqdn}"));
+            assert_eq!(route.lineage, receipt.lineage);
+            assert_eq!(proof.operation_id, op);
+            assert!(!proof.clocked);
+            assert!(!routed());
+
+            // The observed envelope is the tenant's automatic validator key
+            // asserting exactly the operation's validator credential.
+            let token = captured.borrow().clone().unwrap();
+            let (grant, claims) = verified_claims(&verifier(), &token, t);
+            assert_eq!(grant.id, validator);
+            assert!(grant.api_credential);
+            assert_eq!(grant.lineage, receipt.lineage);
+            assert_eq!(claims.principal, credentials::Principal::of(&grant));
+            assert_eq!(claims.principal.tenant_id(), Some(tenant.as_str()));
+            assert_eq!(claims.aud, AUDIENCE);
+            assert_eq!((claims.iat, claims.exp), (t, t + 60_000));
+
+            // The published projection admits that validator, read-only and
+            // pending for this operation, and nothing else.
+            let projected = memory.raw(PROJECTION).unwrap();
+            let witness: projection::Projection = serde_json::from_slice(&projected).unwrap();
+            assert_eq!(witness.pending_operation(), Some(op.as_str()));
+            assert!(witness.serves(Some(&tenant), AUDIENCE, Some(receipt.lineage)));
+            assert!(!witness.serves(Some(&tenant), AUDIENCE, Some(receipt.lineage + 1)));
+            assert!(claims.generation >= witness.source_generation());
+            witness.admit_grant(&grant).unwrap();
+            let user = credentials::Grant::for_user(
+                validator.clone(),
+                "session".into(),
+                Some(tenant.clone()),
+                &[credentials::Op::Read],
+                receipt.lineage,
+                u64::MAX / 2,
+            );
+            assert!(witness.admit_grant(&user).is_err());
+
+            // A writer's production trust file naming exactly that projection
+            // and the validator public keys starts causally (no clock proof,
+            // OD-005) on it; one deciding another tenant does not.
+            let trust_dir = seed_tests::private_dir();
+            let keys = trust_dir.path().join("validator-public-keys.json");
+            fs::write(&keys, &public).unwrap();
+            let start = |for_tenant: &str| {
+                let file = json!({
+                    "audience": AUDIENCE, "public_key_bundle_file": keys,
+                    "control_projection": {"store": {
+                        "target_file": trust_dir.path().join("target.json"), "object": PROJECTION,
+                    }, "tenant": for_tenant},
+                    "s_ctl_ms": FIXTURE_S_CTL_MS, "poll_interval_ms": 1_000, "skew_ms": 1_000,
+                    "max_lifetime_ms": 60_000, "readiness_propagation_ms": 0,
+                });
+                let path = trust_dir.path().join("trust.json");
+                fs::write(&path, file.to_string()).unwrap();
+                let config = crate::server::gateway_trust::GatewayTrustConfig::read(&path).unwrap();
+                crate::server::gateway_trust::GatewayTrust::start_projection_on(
+                    config,
+                    memory.clone(),
+                    None,
+                )
+            };
+            start(&tenant).unwrap().stop();
+            let Err(other) = start(&"f".repeat(32)) else {
+                panic!("a projection backend of another tenant started");
+            };
+            assert!(other.starts_with("projection_invalid: "), "{other}");
+
+            d.ops.acknowledge_delivery(&op, 1, &validator).unwrap();
+            let delivered = d.ops.delivered(&op).unwrap();
+            let error = activate_create(
+                &d.ops,
+                &d.objects,
+                &guards,
+                intent,
+                &route,
+                &proof,
+                &delivered,
+                t,
+                || Ok(t),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "serving_freshness_unproven");
+            assert!(!routed());
+
+            // Only after every assertion: the opt-in export. Secrets go only
+            // to private files, never to output.
+            let Some(out) = std::env::var_os(VALIDATOR_FIXTURE_DIR) else {
+                return;
+            };
+            let out = Path::new(&out);
+            let validator_key = fs::read(dir.path().join(format!("tenant-validator-{tenant}.key")))
+                .unwrap()[32..]
+                .to_vec();
+            let seed_text =
+                base64::Engine::encode(&base64::prelude::BASE64_URL_SAFE_NO_PAD, &validator_key);
+            let signer_file = |root: &Path| {
+                json!({
+                    "public_key_bundle_file": root.join("validator-public-keys.json"),
+                    "active_kid": ValidatorSigner::kid_for(&tenant),
+                    "signing_key_file": root.join("validator-signing-key"),
+                    "lifetime_ms": 60_000,
+                })
+                .to_string()
+            };
+            // The exported key is the automatic signer's: the product loader
+            // reads it and its envelope verifies under the public bundle.
+            let check = seed_tests::private_dir();
+            let check_root = check.path().join("signer");
+            export_install_fixture(
+                &check_root,
+                &[
+                    ("validator-public-keys.json", &public),
+                    ("validator-signing-key", seed_text.as_bytes()),
+                    ("validator-signer.json", signer_file(&check_root).as_bytes()),
+                ],
+            )
+            .unwrap();
+            let loaded =
+                ready::load_validator_signer(&check_root.join("validator-signer.json")).unwrap();
+            let resigned = loaded.signer.sign(&claims).unwrap();
+            assert_eq!(verified_claims(&verifier(), &resigned, t).1, claims);
+
+            let principal = serde_json::to_vec(&claims.principal).unwrap();
+            let manifest = json!({
+                "schema": VALIDATOR_FIXTURE_SCHEMA,
+                "operation_id": op,
+                "tenant_id": tenant,
+                "writer": bound.to_ascii_lowercase(),
+                "database_lineage": receipt.lineage,
+                "bundle_sha256": sha256_hex(&bundle),
+                "completion_sha256": sha256_hex(&expected),
+                "validator": {
+                    "credential_id": validator,
+                    "active_kid": ValidatorSigner::kid_for(&tenant),
+                    "audience": AUDIENCE,
+                    "envelope_generation": claims.generation,
+                    "envelope_lifetime_ms": 60_000,
+                    "credential_expires_unix_ms": candidate.expires_unix_ms,
+                },
+                "control_projection": {
+                    "object": PROJECTION,
+                    "tenant": tenant,
+                    "source_generation": witness.source_generation(),
+                    "s_ctl_ms": FIXTURE_S_CTL_MS,
+                    "sha256": sha256_hex(&projected),
+                },
+                "files": {
+                    "bundle": "bundle.json",
+                    "encryption_key_hex": "encryption-key.hex",
+                    "operation_id": "operation-id",
+                    "expected_completion": "expected-completion.json",
+                    "expected_observation": "expected-observation.json",
+                    "validator_public_keys": "validator-public-keys.json",
+                    "validator_signing_key": "validator-signing-key",
+                    "validator_signer": "validator-signer.json",
+                    "validator_principal": "validator-principal.json",
+                    "validator_envelope": "validator-envelope",
+                    "control_projection": "control-projection.json",
+                },
+            });
+            let operation = op.clone();
+            let key_hex = hex(&key);
+            let observation = observation.to_string();
+            let manifest = manifest.to_string();
+            let signer = signer_file(out);
+            export_install_fixture(
+                out,
+                &[
+                    ("bundle.json", &bundle),
+                    ("encryption-key.hex", key_hex.as_bytes()),
+                    ("operation-id", operation.as_bytes()),
+                    ("expected-completion.json", &expected),
+                    ("expected-observation.json", observation.as_bytes()),
+                    ("validator-public-keys.json", &public),
+                    ("validator-signing-key", seed_text.as_bytes()),
+                    ("validator-signer.json", signer.as_bytes()),
+                    ("validator-principal.json", &principal),
+                    ("validator-envelope", token.as_bytes()),
+                    ("control-projection.json", &projected),
+                    ("manifest.json", manifest.as_bytes()),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("{VALIDATOR_FIXTURE_DIR}: export refused: {:?}", e.kind()));
+        }
+
+        /// Opt-in only ([`ENVELOPE_FIXTURE_DIR`], [`ENVELOPE_OUT`]): a fresh
+        /// envelope, by the exported automatic validator signer through the
+        /// product loader, for exactly the exported principal at its
+        /// audience and generation; the captured one lives only 60 s. It is
+        /// the same key asserting the same captured principal, not a new
+        /// one: the principal must round-trip byte for byte. Unset, nothing
+        /// is read or written.
+        #[test]
+        fn a_validator_fixture_envelope_is_resigned_only_for_its_captured_principal() {
+            use crate::server::principal_envelope::{Claims, Policy, Verifier};
+            use crate::server::tenant_provisioning::ready;
+            let (Some(root), Some(out)) = (
+                std::env::var_os(ENVELOPE_FIXTURE_DIR),
+                std::env::var_os(ENVELOPE_OUT),
+            ) else {
+                return;
+            };
+            let root = Path::new(&root);
+            let out = Path::new(&out);
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(manifest["schema"], VALIDATOR_FIXTURE_SCHEMA);
+            let v = &manifest["validator"];
+            let principal_bytes = fs::read(root.join("validator-principal.json")).unwrap();
+            let principal: credentials::Principal =
+                serde_json::from_slice(&principal_bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&principal).unwrap(), principal_bytes);
+            assert_eq!(
+                principal.tenant_id(),
+                manifest["tenant_id"].as_str(),
+                "the principal is not the fixture tenant's"
+            );
+            let signer = ready::load_validator_signer(&root.join("validator-signer.json")).unwrap();
+            assert_eq!(signer.signer.metadata().active_kid, v["active_kid"]);
+            let now = wall_ms();
+            let claims = Claims {
+                aud: v["audience"].as_str().unwrap().to_owned(),
+                iat: now,
+                exp: now + signer.lifetime_ms,
+                generation: v["envelope_generation"].as_u64().unwrap(),
+                principal,
+            };
+            let token = signer.signer.sign(&claims).unwrap();
+            let verifier = Verifier::from_bundle(
+                &fs::read(root.join("validator-public-keys.json")).unwrap(),
+                Policy {
+                    audience: claims.aud.clone(),
+                    tenant: claims.principal.tenant_id().map(str::to_owned),
+                    skew_ms: 1_000,
+                    max_lifetime_ms: signer.lifetime_ms,
+                    minimum_generation: 1,
+                },
+            )
+            .unwrap();
+            let grant = verifier.verify(&token, now).unwrap();
+            assert_eq!(grant.id, v["credential_id"].as_str().unwrap());
+            let parent = out.parent().unwrap();
+            let name = out.file_name().unwrap().to_str().unwrap();
+            assert!(out.is_absolute() && parent.is_dir());
+            write_private(parent, name, token.as_bytes())
+                .unwrap_or_else(|e| panic!("{ENVELOPE_OUT}: refused: {:?}", e.kind()));
+        }
+
+        /// One create-only, unfollowed, owner-only file `name` in `dir`.
+        fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(dir.join(name))?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        }
+
         /// Delivery acts only under the claim that seeded the create: another
         /// attempt's fence, or a superseded generation of it, writes nothing
         /// (no journal step, intent or bundle) and sends nothing.
