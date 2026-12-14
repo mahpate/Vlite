@@ -48,6 +48,8 @@ mod bootstrap_tests;
 pub(super) mod custody;
 pub(super) mod filerest;
 pub(in crate::server) mod no_readers_authorization;
+#[cfg(target_os = "linux")]
+mod sealed;
 
 pub(super) const RECEIPT_SCHEMA: &str = "vlite.tenant-seed-receipt/1";
 /// Separates configuration digests from content digests.

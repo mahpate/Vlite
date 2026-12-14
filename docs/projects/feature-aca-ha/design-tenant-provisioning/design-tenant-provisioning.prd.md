@@ -4808,3 +4808,46 @@ No ACR, identity, app or other Azure resource was created.
     - A pathname-link negative control failed at the inode-identity assertion.
     - It is **not** an install primitive: `place` forbids pathname removal, while the probe removed its staging name only in a quiescent directory.
     - Race-safe staging cleanup, executor authority, OD-002 placement and a production caller remain unproved, so installation stays refused and ITEM-010 stays **Partial**.
+
+## Sealed exclusive placement candidate for NFS (offline, unwired, 2026-12-12)
+
+Evaluates the coordinator's "exclusive create at the final path" candidate for the
+mount where `O_TMPFILE` answers `EOPNOTSUPP`. Code: `seed/sealed.rs`
+(`place_sealed`, Linux, test-only callers); probe:
+`deploy/azure-container-apps/ha/verify-seed-sealed-place.py`. `place` and
+`install_create_from` are unchanged and installation stays refused (OD-002).
+
+- **Visibility while writing.** The name is created `O_CREAT|O_EXCL|O_NOFOLLOW`
+  with mode `0000` and written and `fsync`ed through the creating handle; only then
+  `fchmod(fd, 0600)`. A non-root observer (the writer runs as UID 10001) gets
+  `EACCES`, so a partial is never opened as a database. A root /
+  `CAP_DAC_OVERRIDE` observer is not excluded.
+- **No staging name.** Nothing is renamed, linked or removed by path, so the
+  named-FD probe's staging-cleanup problem does not arise.
+- **Replay.** An exact private single-link file matches (`Placement::Matched`);
+  a sealed entry (complete or torn), a foreign, non-private or linked entry is
+  `seed_install_conflict`, preserved and never followed.
+- **Crash.** A crash before `fchmod` leaves a sealed file at the target; every
+  retry refuses and preserves it, so the tenant stays pending manual review (the
+  Windows install-file rule). Prefix completion was rejected.
+- **Identity.** After `fchmod`, directory sync and a fresh `O_NOFOLLOW` open must
+  show the created `(dev, ino)`, one link, private and exact bytes; a target
+  replaced while sealed is refused and both files kept.
+
+Evidence: 3 Linux unit tests (WSL ext4, as root, so the `EACCES` assertion is
+skipped there) and the probe passing 8/8 stages on WSL ext4 as UID/GID 10001
+(`create_sealed`, `write_sealed`, `observer_denied` errno 13, `exclusive` errno 17,
+`unseal`, `dir_sync`, `readback`, `sealed_kept`). Not yet run on the owned ACA NFS
+mount: NFSv4 writes through a handle created with mode `0000`, `fchmod`, `fsync`
+and stable `fileid` are exactly what it must show there.
+
+Still unsatisfied regardless of the primitive (exact prerequisites, not
+relaxations):
+1. OD-002 / ITEM-008 executor and placement authority: the control-worker Job does
+   not mount the writer's share, so no authorized process reaches the target.
+2. Ordering: the install must precede the writer's first start; a writer started
+   with `--create-if-missing` occupies the target and makes the install conflict.
+3. A production caller and its journal/claim record (`install_create_from` has
+   none).
+4. A cleanup rule for a sealed leftover after cancellation; until then it is
+   preserved and refused.
