@@ -574,6 +574,148 @@ pub(super) mod create {
         }
     }
 
+    /// `document` (a seeded profile) with a `/data` share mount and the
+    /// exact candidate C installer of this create.
+    pub(in crate::server::tenant_provisioning) fn with_installer(document: &mut Value) {
+        installer_for(document, &Operations::operation_id(ADMIN, IDEMPOTENCY));
+    }
+
+    /// The first resource's writer launch with the exact generated seed
+    /// installer of create `op` over a `data` Azure Files volume.
+    pub(in crate::server::tenant_provisioning) fn installer_for(document: &mut Value, op: &str) {
+        let template = &mut document["resources"][0]["body"]["properties"]["template"];
+        template["containers"][0]["volumeMounts"] =
+            json!([{"volumeName": "data", "mountPath": "/data"}]);
+        template["volumes"] = json!([
+            {"name": "data", "storageType": "AzureFile", "storageName": "tenant-a-data"},
+            aca::seed_install_volume(op).unwrap()
+        ]);
+        template["initContainers"] =
+            json!([aca::seed_install_init(op, &template["containers"][0]).unwrap()]);
+    }
+
+    fn admit(document: &Value) -> Result<(), ApiError> {
+        let bytes = serde_json::to_vec(document).unwrap();
+        let ops = Operations::new(Arc::new(Memory::default()), "provisioning");
+        let payload = Payload::Create {
+            name: "contoso".into(),
+            max_vectors: None,
+            writer_profile: sha256_hex(&bytes),
+            initialization: sha256_hex(EMPTY),
+            resources: vec![WRITER.into()],
+            secret_versions: vec![SECRET.into()],
+            archive_target: None,
+        };
+        ops.accept(ADMIN, IDEMPOTENCY, &payload, &[bytes, EMPTY.to_vec()], 0)
+            .map(|_| ())
+    }
+
+    #[test]
+    fn only_the_exact_generated_seed_installer_is_admitted() {
+        let mut valid: Value = serde_json::from_slice(&profile(Some(referenced(SECRET)))).unwrap();
+        with_installer(&mut valid);
+        admit(&valid).unwrap();
+        let op = Operations::operation_id(ADMIN, IDEMPOTENCY);
+        assert_eq!(
+            aca::seed_install_operation(&valid["resources"][0]["body"]).as_deref(),
+            Some(op.as_str())
+        );
+
+        let template = "/resources/0/body/properties/template";
+        let init = format!("{template}/initContainers/0");
+        let other = "fedcba9876543210fedcba9876543210";
+        let main = valid
+            .pointer(&format!("{template}/containers/0"))
+            .unwrap()
+            .clone();
+        let mut cases: Vec<(String, Value)> = vec![
+            (
+                format!("{init}/image"),
+                json!("example.azurecr.io/other@sha256:".to_owned() + &"1".repeat(64)),
+            ),
+            (format!("{init}/command"), json!(["/bin/sh", "-c"])),
+            (format!("{init}/args/1"), json!("seed-writer")),
+            (format!("{init}/args/3"), json!(other)),
+            (format!("{init}/env/0/secretRef"), json!("other-key-g1")),
+            (format!("{init}/name"), json!("installer")),
+            (format!("{init}/resources/cpu"), json!(2.0)),
+            (format!("{init}/volumeMounts/0/mountPath"), json!("/srv")),
+            (
+                format!("{init}/volumeMounts/1/mountPath"),
+                json!("/run/vlite"),
+            ),
+            (
+                format!("{template}/volumes/1/secrets/0/secretRef"),
+                json!("other-bundle-g1"),
+            ),
+            (
+                format!("{template}/volumes/1/storageType"),
+                json!("EmptyDir"),
+            ),
+            // Another operation's complete generated pair.
+            (
+                format!("{template}/initContainers"),
+                json!([aca::seed_install_init(other, &main).unwrap()]),
+            ),
+            (format!("{template}/initContainers"), json!([])),
+        ];
+        let mut both = valid
+            .pointer(&format!("{template}/initContainers"))
+            .unwrap()
+            .clone();
+        both.as_array_mut()
+            .unwrap()
+            .push(json!({"name": "foreign", "image": "busybox"}));
+        cases.push((format!("{template}/initContainers"), both));
+        cases.push((
+            format!("{template}/volumes"),
+            json!([
+                {"name": "data", "storageType": "AzureFile", "storageName": "tenant-a-data"},
+                aca::seed_install_volume(other).unwrap()
+            ]),
+        ));
+        let mut denied: Vec<Value> = Vec::new();
+        for (path, replacement) in cases {
+            let mut document = valid.clone();
+            *document
+                .pointer_mut(&path)
+                .unwrap_or_else(|| panic!("{path}")) = replacement;
+            denied.push(document);
+        }
+        // The writer itself may never mount the bundle, and the installer
+        // field has no second spelling.
+        let mut document = valid.clone();
+        document
+            .pointer_mut(&format!("{template}/containers/0/volumeMounts"))
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"volumeName": "seed-install", "mountPath": "/run/vlite"}));
+        denied.push(document);
+        let mut document = valid.clone();
+        let generated = document
+            .pointer(&format!("{template}/initContainers"))
+            .unwrap()
+            .clone();
+        document.pointer_mut(template).unwrap()["InitContainers"] = generated;
+        denied.push(document);
+        // A plain (unencrypted) create gets no installer.
+        let mut document: Value = serde_json::from_slice(&profile(Some(plain(3)))).unwrap();
+        with_installer(&mut document);
+        denied.push(document);
+        let plain = denied.len() - 1;
+        for (i, document) in denied.iter().enumerate() {
+            assert!(admit(document).is_err(), "case {i} was admitted");
+            if i != plain {
+                assert_ne!(
+                    aca::seed_install_operation(&document["resources"][0]["body"]).as_deref(),
+                    Some(op.as_str()),
+                    "case {i} is still recognized as this create's installer"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_restart_rebinds_the_exact_key_version_to_the_authoritative_create() {
         let bytes = profile(Some(referenced(SECRET)));

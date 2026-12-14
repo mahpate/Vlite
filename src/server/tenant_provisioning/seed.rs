@@ -19,7 +19,14 @@
 //! caller-supplied target path create-only (offline prerequisite only, and
 //! available only on Linux and Windows; it proves no mount, receiver
 //! identity, key authority, fencing or writer authority, and nothing in
-//! production calls it: installation into the writer stays refused, OD-002).
+//! production calls it; its `O_TMPFILE` is unsupported on the owned ACA
+//! NFS mount).
+//!
+//! [`install`] is candidate C: key delivery carries the published seed as
+//! an operation-bound bundle secret to a product-generated init container
+//! that verifies it and places it with the sealed placement before the
+//! writer starts. Its launch proves no authority (OD-006 for the init,
+//! OD-002 for the mount); readiness still refuses unproven freshness.
 //!
 //! [`seed_writer`] is the production caller of [`seed_create_from`] and
 //! [`publish_create_from`]: the admin `seed-writer` verb stages the create's
@@ -47,6 +54,7 @@ pub(super) mod bootstrap;
 mod bootstrap_tests;
 pub(super) mod custody;
 pub(super) mod filerest;
+pub(super) mod install;
 pub(in crate::server) mod no_readers_authorization;
 #[cfg(target_os = "linux")]
 mod sealed;

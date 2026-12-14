@@ -934,7 +934,9 @@ mod linux {
                 intent["handoff_destination_digest"],
                 json!(manifest.destination_digest)
             );
-            assert_eq!(intent["schema"], "vlite.writer-key-delivery/2");
+            assert_eq!(intent["schema"], "vlite.writer-key-delivery/3");
+            assert_eq!(intent["bundle_name"], Value::Null);
+            assert_eq!(intent["bundle_digest"], Value::Null);
             no_key_stored(&memory, &key);
         }
 
@@ -1496,6 +1498,92 @@ mod linux {
             assert_eq!(silent(&d, "fabrikam"), "deployment_link_unbound");
             assert_eq!(memory.raw(&intent).unwrap(), recorded);
             no_key_stored(&memory, &bytes[32..]);
+        }
+
+        /// Candidate C: a create declaring its own generated seed installer
+        /// receives, in its one create, the key and then exactly its bundle;
+        /// the journal binds the bundle digest and readiness provenance
+        /// requires the live app to still name exactly those two secrets.
+        #[test]
+        fn an_installer_create_sends_the_key_then_its_exact_bundle_once() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let id = reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op))
+                .intent
+                .operation_id;
+            assert_eq!(id, op);
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let key = fs::read(key_path(dir.path(), "contoso")).unwrap()[32..].to_vec();
+            let name = view(&d, "contoso").unwrap()["writer_key"]["reference"]
+                .as_str()
+                .unwrap()
+                .split('@')
+                .next()
+                .unwrap()
+                .to_owned();
+            let handoff = d.handoff().unwrap();
+            let bundle = seed::install::bundle(&d.ops, handoff, &id).unwrap();
+            let bundle_name = aca::seed_bundle_name(&id).unwrap();
+
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            let body: Value =
+                serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            assert_eq!(
+                body["properties"]["configuration"]["secrets"],
+                json!([
+                    {"name": name, "value": hex(&key)},
+                    {"name": bundle_name, "value": String::from_utf8(bundle.clone()).unwrap()}
+                ])
+            );
+            assert_eq!(
+                aca::seed_install_operation(&body).as_deref(),
+                Some(id.as_str())
+            );
+            let intent: Value =
+                serde_json::from_slice(&memory.raw(&d.ops.name(&id, DELIVERY)).unwrap()).unwrap();
+            assert_eq!(intent["schema"], "vlite.writer-key-delivery/3");
+            assert_eq!(intent["bundle_name"], json!(bundle_name));
+            assert_eq!(intent["bundle_digest"], json!(sha256_hex(&bundle)));
+            no_key_stored(&memory, &key);
+
+            let p = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
+            assert!(p.observed(&live(&body)));
+            let mut key_only = live(&body);
+            key_only["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            let mut uninstalled = live(&body);
+            uninstalled["properties"]["template"]
+                .as_object_mut()
+                .unwrap()
+                .remove("initContainers");
+            assert!(!p.observed(&key_only));
+            assert!(!p.observed(&uninstalled));
+
+            // A journal whose bundle digest differs is never provenance.
+            let path = d.ops.name(&id, DELIVERY);
+            let recorded = memory.raw(&path).unwrap();
+            let mut edited: Value = serde_json::from_slice(&recorded).unwrap();
+            edited["bundle_digest"] = json!("0".repeat(64));
+            memory.set_raw(&path, edited.to_string().as_bytes());
+            assert_eq!(
+                provenance(&d.ops, handoff, &id, WRITER)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code,
+                "seed_key_provenance_unproven"
+            );
+            memory.set_raw(&path, &recorded);
+
+            // The one create is never resent.
+            let again = self::arm([]);
+            assert_ne!(run(&d, &again).ok(), Some(Delivery::Dispatched));
+            assert!(methods(&again).iter().all(|m| m != "PUT"));
         }
 
         #[test]

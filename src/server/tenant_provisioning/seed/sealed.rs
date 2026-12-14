@@ -10,18 +10,16 @@
 //! it is preserved and refused on every retry (`seed_install_conflict`),
 //! the same rule as the Windows install file.
 //!
-//! **Unwired.** [`super::place`] and `install_create_from` are unchanged.
-//! Adopting this needs authorized NFS evidence that the creating handle
-//! can write a mode-0000 file, that other opens are denied, and that
-//! `fchmod`, `fsync` and identity read-back behave as on local file systems
-//! (see `deploy/azure-container-apps/ha/verify-seed-sealed-place.py`), plus
-//! OD-002: an authorized installer that reaches the writer's share before
-//! the writer starts. A privileged (root) observer can still open a sealed
-//! file.
+//! Called only by the generated seed installer ([`super::install`]);
+//! [`super::place`] and `install_create_from` are unchanged. Single-client
+//! syscall and Rust evidence on the owned ACA NFS mount exists (see
+//! `deploy/azure-container-apps/ha/verify-seed-sealed-place.py`); it is not
+//! OD-002 (the mount being the tenant's isolated share), cross-client
+//! isolation or crash durability. A privileged (root) observer can still
+//! open a sealed file.
 use super::*;
 
 /// [`place_sealed_with`] with no hook.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn place_sealed(dir: &Path, target: &Path, bytes: &[u8]) -> Result<Placement, ApiError> {
     place_sealed_with(dir, target, bytes, &mut |_| {})
 }
@@ -38,7 +36,6 @@ pub(super) fn place_sealed(dir: &Path, target: &Path, bytes: &[u8]) -> Result<Pl
 /// After unsealing, the target must read back as the very file created
 /// (identity, one link, private, exact bytes), else it is refused and both
 /// files are kept.
-#[cfg_attr(not(test), allow(dead_code))]
 fn place_sealed_with(
     dir: &Path,
     target: &Path,
