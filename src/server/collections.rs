@@ -219,9 +219,7 @@ async fn list_read(
     service
         .run_read(move |db| {
             let report = install
-                .then(|| {
-                    super::tenant_provisioning::seed_install_report(db.lineage(), db.is_encrypted())
-                })
+                .then(|| super::tenant_provisioning::seed_install_report(db))
                 .flatten();
             Ok((scope.list_collections(db)?, db.format_version(), report))
         })

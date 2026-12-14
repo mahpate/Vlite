@@ -34,8 +34,9 @@
 //! lineage), keeping and refusing anything else.
 //!
 //! Readiness observes the install itself, never its ARM delivery: the
-//! writer reports the completion beside the database it opened on its
-//! authenticated collection listing ([`seed_install_report`]), and the
+//! writer reports the completion beside its pinned database path on its
+//! authenticated collection listing only while the file it opened is that
+//! pinned entry itself ([`served_install_report`]), and the
 //! control side admits only exactly the completion of the journal's
 //! authorized step for the delivered bundle ([`expected_completion`]) with
 //! the seed's lineage on the live handle. The step's settlement on the
@@ -547,6 +548,40 @@ pub(in crate::server::tenant_provisioning) fn seed_install_report(
         "completion_base64": BASE64_STANDARD.encode(&bytes),
         "database_lineage": lineage,
     }))
+}
+
+/// The [`seed_install_report`] of the database `db` the server opened, only
+/// when that open file is the installer's `pinned` target itself: the
+/// entry at `pinned`, never followed, is a regular file with the open
+/// handle's device and inode. Any other database (a copy or reader file
+/// with the same key and lineage, a later or compacted generation at
+/// another path, a replaced or linked pinned entry, an in-memory database)
+/// reports nothing.
+pub(in crate::server::tenant_provisioning) fn served_install_report(
+    pinned: &Path,
+    db: &Database,
+) -> Option<Value> {
+    let crate::Backing::Disk(opened) = &db.file.0 else {
+        return None;
+    };
+    if !is_opened_file(pinned, opened) {
+        return None;
+    }
+    seed_install_report(pinned, db.lineage(), db.is_encrypted())
+}
+
+#[cfg(unix)]
+fn is_opened_file(pinned: &Path, opened: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(entry), Ok(open)) = (std::fs::symlink_metadata(pinned), opened.metadata()) else {
+        return false;
+    };
+    entry.file_type().is_file() && entry.dev() == open.dev() && entry.ino() == open.ino()
+}
+
+#[cfg(not(unix))]
+fn is_opened_file(_: &Path, _: &std::fs::File) -> bool {
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -1126,5 +1161,57 @@ mod tests {
         assert_eq!(restarted.outcome, Outcome::Restarted);
         assert_eq!(std::fs::read(&target).unwrap(), evolved);
         assert_eq!(Database::open_encrypted(&target, &key).unwrap().len(), 1);
+    }
+
+    /// The live report binds to the file the server actually opened: only
+    /// the installer's pinned target itself reports its completion. Another
+    /// encrypted database with the same key and lineage (a copy, a reader's
+    /// file), an in-memory database, or a pinned entry that is a link to the
+    /// opened file, never borrows that completion.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_opened_pinned_database_reports_its_completion() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_s, data, _path, target) = installed(&fixture().to_string());
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let installed = std::fs::read(completion_path(&target).unwrap()).unwrap();
+
+        let other = private_dir();
+        let copy = other.path().join("vectors.vlite");
+        std::fs::copy(&target, &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let copied = Database::open_encrypted(&copy, &key).unwrap();
+        let served = Database::open_encrypted(&target, &key).unwrap();
+        assert_eq!(copied.lineage(), served.lineage());
+        assert!(copied.is_encrypted());
+        assert_eq!(served_install_report(&target, &copied), None);
+
+        let report = served_install_report(&target, &served).unwrap();
+        assert_eq!(
+            report["completion_base64"],
+            json!(BASE64_STANDARD.encode(&installed))
+        );
+
+        let memory = Database::create_in_memory(3, CreateOptions::default()).unwrap();
+        assert_eq!(served_install_report(&target, &memory), None);
+
+        // A pinned entry that only links to the opened file is not it.
+        let linked = private_dir();
+        let link = linked.path().join("vectors.vlite");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let beside = completion_path(&link).unwrap();
+        std::fs::write(&beside, &installed).unwrap();
+        std::fs::set_permissions(&beside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(seed_install_report(&link, served.lineage(), true).is_some());
+        assert_eq!(served_install_report(&link, &served), None);
+
+        // Nor does an entry that replaced the opened file after it opened.
+        let moved = data.path().join("moved.vlite");
+        std::fs::rename(&target, &moved).unwrap();
+        std::fs::copy(&moved, &target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(seed_install_report(&target, served.lineage(), true).is_some());
+        assert_eq!(served_install_report(&target, &served), None);
+        drop(data);
     }
 }

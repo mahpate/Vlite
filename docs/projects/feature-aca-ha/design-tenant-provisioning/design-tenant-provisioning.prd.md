@@ -5129,6 +5129,23 @@ create-only placement. It adds no service, flag or dependency.
      signer.
    - Nothing is recorded, so there is no settled-before-observation
      precondition and no journal mutation: every readiness observes again.
+   - **Opened-file binding (2026-12-14).** The live hook passes the open
+     `Database` handle itself (`tenant_provisioning::seed_install_report(db)`
+     calls `seed::install::served_install_report`). It reports only when the
+     entry at `/data/vectors.vlite` is, unfollowed, a regular file with the
+     same device and inode as the file the server holds open
+     (`Backing::Disk`). Otherwise it reports nothing. That rules out:
+     - another encrypted database with the same key and lineage (a byte copy,
+       or a reader's `/data/reader-a/database.vlite`);
+     - a pinned entry that links to, or has replaced, the opened file;
+     - an in-memory database;
+     - a managed-compaction generation served from another path. This is
+       fail-closed: that writer is no longer the install.
+
+     On non-Unix builds nothing is reported. No `server.rs`, `ops.rs` or
+     `lib.rs` change is needed: the crate-private open file is read only.
+     Failing first: `seed::install::tests::only_the_opened_pinned_database_reports_its_completion`
+     failed on a same-lineage copy before the binding was added.
 8. **Test-only install fixture export (for actual-image qualification).**
    `admin::tests::custody::linux::delivery::an_installer_create_sends_the_key_then_its_exact_bundle_once`
    runs the real `seed_writer` and fenced `deliver` (in-memory coordination,
@@ -5191,8 +5208,9 @@ installer.
    still reports `install` refused (OD-002).
 2. **R-INSTALL-RECEIPT-OBSERVATION (closed offline, item 7).** Remaining live
    limits:
-   - The report path is bound by the admitted writer argv, not by file
-     identity of the opened database.
+   - The report path is pinned by the admitted writer argv and bound to the
+     opened file's identity (item 7). The live image is not yet qualified
+     with this binding.
    - The writer and the init container must run as the same UID for the
      privacy check.
    - The listing's 200 with `seed_install` for the tenant validator on a

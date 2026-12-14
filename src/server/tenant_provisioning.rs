@@ -3681,19 +3681,12 @@ pub(in crate::server) mod landed_fixture;
 pub(in crate::server) use seed::no_readers_authorization::AbsentSeedApproval;
 
 /// What the writer reports on its authenticated collection listing of a
-/// generated seed install into the database it serves (opened at the
-/// installer's fixed path, which the admitted writer argument pins), from
-/// the live handle's `lineage` and encryption; see
-/// [`seed::install::seed_install_report`]. `None` reports nothing.
-pub(in crate::server) fn seed_install_report(
-    lineage: Option<u64>,
-    encrypted: bool,
-) -> Option<Value> {
-    seed::install::seed_install_report(
-        std::path::Path::new(seed::install::DATABASE_PATH),
-        lineage,
-        encrypted,
-    )
+/// generated seed install into the database `db` it serves: only while that
+/// open file is the entry at the installer's fixed path (which the admitted
+/// writer argument pins); see [`seed::install::served_install_report`].
+/// `None` reports nothing.
+pub(in crate::server) fn seed_install_report(db: &crate::Database) -> Option<Value> {
+    seed::install::served_install_report(std::path::Path::new(seed::install::DATABASE_PATH), db)
 }
 
 /// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
