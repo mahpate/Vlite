@@ -341,6 +341,7 @@ impl Fake {
             image: None,
             memory_bindings: false,
             capacity_file: None,
+            encryption_key: None,
         }
     }
 

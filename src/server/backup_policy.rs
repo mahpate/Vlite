@@ -1870,7 +1870,7 @@ impl Runtime {
     /// Runs one archive checkpoint now (tests drive the scheduler path
     /// through `claim_due_at` and this).
     #[cfg(test)]
-    fn archive_now(&self, handle: &Handle) -> Result<Value, ApiError> {
+    pub(super) fn archive_now(&self, handle: &Handle) -> Result<Value, ApiError> {
         let _active = self.enter()?;
         let _busy = self.try_busy()?;
         self.archive_cycle(handle)
@@ -2558,15 +2558,7 @@ impl Runtime {
             let committed = {
                 #[cfg(any(test, feature = "ha-fault-barriers"))]
                 let _site = writer_fence::barrier_site::enter(handle.writer_fence.barrier_site());
-                sets.publish_ha_with_key(
-                    store,
-                    claim,
-                    &ha,
-                    &uploads,
-                    now,
-                    &authorize,
-                    handle.key(),
-                )
+                sets.publish_ha_with_key(store, claim, &ha, &uploads, now, &authorize, handle.key())
             }
             .map_err(|error| {
                 if let cloud::HaPublicationError::Authority(error) = &error {
@@ -3236,7 +3228,7 @@ pub(super) mod reclaim;
 mod reclaim_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::cloud_backup::fake::{Fault, Memory, Op};
     use super::*;
     use axum::{body::Body, http::Request};
@@ -3245,13 +3237,13 @@ mod tests {
 
     pub(super) const BASE: u64 = 1_700_000_000_000;
 
-    pub(super) struct Env {
+    pub(in crate::server) struct Env {
         _dir: tempfile::TempDir,
         root: PathBuf,
-        pub(super) meta: Arc<Memory>,
-        pub(super) data: Arc<Memory>,
-        pub(super) service: Service,
-        pub(super) runtime: Arc<Runtime>,
+        pub(in crate::server) meta: Arc<Memory>,
+        pub(in crate::server) data: Arc<Memory>,
+        pub(in crate::server) service: Service,
+        pub(in crate::server) runtime: Arc<Runtime>,
     }
 
     fn target() -> Value {
@@ -5231,7 +5223,7 @@ mod tests {
         }
     }
 
-    pub(super) fn archiving() -> Policy {
+    pub(in crate::server) fn archiving() -> Policy {
         policy(json!({"enabled":true,"drill_every":0,
             "archive":{"enabled":true,"interval_secs":60}}))
     }
@@ -5316,11 +5308,11 @@ mod tests {
         assert!(archive_index(&env, &head.set_id).is_none());
     }
 
-    const ENCRYPTED_MARKER: &[u8] = b"encrypted-ha-plaintext-marker";
+    pub(in crate::server) const ENCRYPTED_MARKER: &[u8] = b"encrypted-ha-plaintext-marker";
 
     /// An encrypted memory server under HA writer authority, configured with
     /// `policy` the way startup does: authority first, then the policy.
-    fn encrypted_ha(
+    pub(in crate::server) fn encrypted_ha(
         key: &crate::EncryptionKey,
         policy: Policy,
     ) -> (Env, super::super::authority::AuthorityStore) {
@@ -5369,8 +5361,11 @@ mod tests {
             )
             .unwrap();
         let (claim, _) = store.claim(&prepared, BASE).unwrap();
-        let fence = WriterFence::new(AuthorityStore::new(meta.clone(), "vlite/prod/".into()), claim)
-            .with_target(serde_json::from_value(target()).unwrap());
+        let fence = WriterFence::new(
+            AuthorityStore::new(meta.clone(), "vlite/prod/".into()),
+            claim,
+        )
+        .with_target(serde_json::from_value(target()).unwrap());
         fence.transition(State::Recovering).unwrap();
         fence.transition(State::Serving).unwrap();
         service.writer_fence = fence;
@@ -5388,7 +5383,7 @@ mod tests {
         (env, store)
     }
 
-    fn assert_ciphertext_only(env: &Env) {
+    pub(in crate::server) fn assert_ciphertext_only(env: &Env) {
         for name in env.data.names() {
             let bytes = env.data.raw(&name).unwrap();
             assert!(
@@ -5438,7 +5433,8 @@ mod tests {
             let mut guard = env.service.database.write().unwrap();
             let db = guard.as_mut().unwrap();
             for id in 5..=6u64 {
-                db.put(id, &[id as f32, 0.25, 1.0], ENCRYPTED_MARKER).unwrap();
+                db.put(id, &[id as f32, 0.25, 1.0], ENCRYPTED_MARKER)
+                    .unwrap();
             }
         }
         let archived = env.runtime.archive_now(&h).unwrap();
@@ -5448,7 +5444,12 @@ mod tests {
         assert!(next.sequence > head.sequence);
         assert_ciphertext_only(&env);
 
-        let sets = Sets::new(env.meta.clone(), env.data.clone(), false, "vlite/prod/".into());
+        let sets = Sets::new(
+            env.meta.clone(),
+            env.data.clone(),
+            false,
+            "vlite/prod/".into(),
+        );
         let pin = sets
             .pin(&next.set_id, "check", cloud::PinKind::Operation, now())
             .unwrap();

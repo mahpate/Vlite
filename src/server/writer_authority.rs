@@ -252,6 +252,9 @@ pub struct WriterAuthority {
     /// DD-009 slice C: the `--writer-image-capacity-file` a disposable start
     /// loads at its precheck.
     capacity_file: Option<PathBuf>,
+    /// The database key: an encrypted HA writer restores, replays and
+    /// inspects its archived base with it.
+    encryption_key: Option<crate::EncryptionKey>,
 }
 
 struct Prepared {
@@ -368,6 +371,11 @@ impl WriterAuthority {
     /// writer never reads it; the binary refuses the flag without
     /// disposable-v1.
     #[doc(hidden)]
+    pub fn set_encryption_key(&mut self, key: Option<crate::EncryptionKey>) {
+        self.encryption_key = key;
+    }
+
+    #[doc(hidden)]
     pub fn set_capacity_file(&mut self, path: Option<PathBuf>) {
         self.capacity_file = path;
     }
@@ -399,21 +407,23 @@ impl WriterAuthority {
             image: None,
             memory_bindings: false,
             capacity_file: None,
+            encryption_key: None,
         })
     }
 
-    /// Rejects configurations for which the plaintext, persistent restore is unsafe.
+    /// Rejects configurations for which the persistent restore is unsafe. An
+    /// encrypted database restores with its key ([`Self::set_encryption_key`]),
+    /// and its archive must then carry the encrypted HA profile.
     #[doc(hidden)]
     pub fn check_database_configuration(
         persistent: bool,
-        encrypted: bool,
         selected: bool,
         recovery: bool,
     ) -> Result<(), String> {
-        if !persistent || encrypted || selected || recovery {
+        if !persistent || selected || recovery {
             return Err(base_refusal(
                 "writer_authority_base_unverified",
-                "archive recovery requires a persistent, unencrypted database without a managed selection or recovery mode",
+                "archive recovery requires a persistent database without a managed selection or recovery mode",
             ));
         }
         Ok(())
@@ -499,6 +509,7 @@ impl WriterAuthority {
             &download,
             "writer startup base restore",
             MAX_DATABASE_BYTES,
+            self.encryption_key.as_ref(),
         )?;
         // The engine has no WAL or lock sidecar. Drop the disposable ANN cache
         // so no cache from the superseded database can be loaded after restore.
@@ -575,7 +586,7 @@ impl WriterAuthority {
                 "the database at the configured path is not the one maintenance installed",
             ));
         }
-        let detail = crate::maintenance::inspect_detail(database).map_err(|error| {
+        let detail = inspect_detail(database, self.encryption_key.as_ref()).map_err(|error| {
             refuse(&format!(
                 "the maintained database failed inspection: {error}"
             ))
@@ -623,16 +634,29 @@ fn restore_base(
     download: &Path,
     pin_reason: &str,
     capacity: u64,
+    key: Option<&crate::EncryptionKey>,
 ) -> Result<(PathBuf, u64), String> {
-    restore_pinned(sets, record, base, pin_reason, |pin| {
+    restore_pinned(sets, record, base, pin_reason, key, |pin| {
         let fetched = sets
-            .fetch_with(&base.set_id, pin, download, capacity)
+            .fetch_with_key(&base.set_id, pin, download, capacity, key)
             .map_err(restore_error)?;
         check_fetched(&fetched, record, base)?;
-        sets.restore_ha_head(&fetched, download, base)
+        sets.restore_ha_head_with_key(&fetched, download, base, key)
             .map_err(restore_error)?;
         Ok(fetched)
     })
+}
+
+/// [`crate::maintenance::inspect_detail`], authenticated with `key` for an
+/// encrypted database.
+fn inspect_detail(
+    path: &Path,
+    key: Option<&crate::EncryptionKey>,
+) -> crate::Result<crate::maintenance::InspectionDetail> {
+    match key {
+        Some(key) => crate::maintenance::inspect_detail_with_key(path, key),
+        None => crate::maintenance::inspect_detail(path),
+    }
 }
 
 /// DD-009 slice C (CR-S3-7): [`restore_base`] for a disposable attempt,
@@ -646,7 +670,7 @@ fn restore_permitted(
     permit: super::cloud_backup::work::RestorePermit,
     pin_reason: &str,
 ) -> Result<(PathBuf, u64), String> {
-    restore_pinned(sets, record, base, pin_reason, |pin| {
+    restore_pinned(sets, record, base, pin_reason, None, |pin| {
         let (fetched, _) = sets.restore_permitted(permit, pin).map_err(restore_error)?;
         check_fetched(&fetched, record, base)?;
         Ok(fetched)
@@ -687,6 +711,7 @@ fn restore_pinned(
     record: &Record,
     base: &HeadRef,
     pin_reason: &str,
+    key: Option<&crate::EncryptionKey>,
     fetch: impl FnOnce(&str) -> Result<super::cloud_backup::Fetched, String>,
 ) -> Result<(PathBuf, u64), String> {
     let io_error = |error: std::io::Error| {
@@ -703,7 +728,7 @@ fn restore_pinned(
         .map_err(restore_error)?;
     let verified = (|| {
         let fetched = fetch(&pin.id)?;
-        let detail = crate::maintenance::inspect_detail(&fetched.database).map_err(|error| {
+        let detail = inspect_detail(&fetched.database, key).map_err(|error| {
             mismatch(format!("the restored database failed inspection: {error}"))
         })?;
         if detail.inspection.commits != base.sequence
@@ -1251,6 +1276,7 @@ mod tests {
             image: None,
             memory_bindings: false,
             capacity_file: None,
+            encryption_key: None,
         }
     }
 
@@ -2162,6 +2188,7 @@ mod tests {
             image: None,
             memory_bindings: false,
             capacity_file: None,
+            encryption_key: None,
         }
     }
 
@@ -2189,6 +2216,7 @@ mod tests {
             image: None,
             memory_bindings: false,
             capacity_file: None,
+            encryption_key: None,
         }
     }
 
@@ -2507,21 +2535,98 @@ mod tests {
         env.meta.hook(Op::Get, &key, || {
             panic!("unsafe configuration accessed the set")
         });
-        for (persistent, encrypted, selected, recovery) in [
-            (false, false, false, false),
-            (true, true, false, false),
-            (true, false, true, false),
-            (true, false, false, true),
+        for (persistent, selected, recovery) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
         ] {
-            let error = WriterAuthority::check_database_configuration(
-                persistent, encrypted, selected, recovery,
-            )
-            .unwrap_err();
+            let error =
+                WriterAuthority::check_database_configuration(persistent, selected, recovery)
+                    .unwrap_err();
             assert!(
                 error.starts_with("writer_authority_base_unverified:"),
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn an_encrypted_writer_restores_its_archived_base_only_with_its_key() {
+        use crate::server::backup_policy::{
+            Handle,
+            tests::{ENCRYPTED_MARKER, archiving, encrypted_ha},
+        };
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let (env, store) = encrypted_ha(&key, archiving());
+        env.runtime.run_now(&Handle::new(&env.service)).unwrap();
+        let observed = store.read().unwrap();
+        store
+            .prepare_transfer(&observed, 1, &observed.record.revision)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("writer.vlite");
+        let writer = |key: Option<crate::EncryptionKey>| {
+            let mut authority = WriterAuthority {
+                store: AuthorityStore::new(env.meta.clone(), "vlite/prod/".into()),
+                sets: Sets::new(
+                    env.meta.clone(),
+                    env.data.clone(),
+                    false,
+                    "vlite/prod/".into(),
+                ),
+                target: serde_json::from_value(json!({"account":"vlitebackup",
+                    "container":"vlite-data","coordination_container":"vlite-meta",
+                    "prefix":"vlite/prod/"}))
+                .unwrap(),
+                prepared: None,
+                policy: None,
+                image: None,
+                memory_bindings: false,
+                capacity_file: None,
+                encryption_key: None,
+            };
+            authority.set_encryption_key(key);
+            authority
+        };
+        for absent_or_wrong in [None, Some(crate::EncryptionKey::from_bytes([8; 32]))] {
+            let wrong = absent_or_wrong.is_some();
+            let error = writer(absent_or_wrong)
+                .prepare_database(&database)
+                .unwrap_err();
+            assert!(error.starts_with("writer_authority_"), "{wrong}: {error}");
+            assert!(!database.exists(), "{wrong}");
+        }
+        let report = writer(Some(key.clone()))
+            .prepare_database(&database)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            report["sequence"],
+            observed.record.head.as_ref().unwrap().sequence
+        );
+        assert!(crate::Database::open_read_only(&database).is_err());
+        let restored = crate::Database::open_read_only_encrypted(&database, &key).unwrap();
+        let record = restored.get(1).unwrap().unwrap();
+        assert_eq!(record.payload.to_vec(), ENCRYPTED_MARKER);
+        let bytes = std::fs::read(&database).unwrap();
+        assert!(
+            !bytes
+                .windows(ENCRYPTED_MARKER.len())
+                .any(|w| w == ENCRYPTED_MARKER),
+            "the restored file holds only ciphertext"
+        );
+    }
+
+    #[test]
+    fn a_plaintext_archived_base_refuses_a_database_key() {
+        let (env, store, _) = setup_ha();
+        let mut authority = prepared(&env, &store);
+        authority.set_encryption_key(Some(crate::EncryptionKey::from_bytes([7; 32])));
+        let database = env.dir.path().join("writer.vlite");
+        let error = authority.prepare_database(&database).unwrap_err();
+        assert!(error.starts_with("writer_authority_"), "{error}");
+        assert!(!database.exists());
+        assert_eq!(env.pins(), 0);
     }
 
     #[test]
@@ -2632,6 +2737,7 @@ mod tests {
                 image: None,
                 memory_bindings: false,
                 capacity_file: None,
+                encryption_key: None,
             };
             let before = store.read().unwrap().record;
             let files = entries(env.dir.path());

@@ -1267,6 +1267,7 @@ impl Sets {
         })
     }
 
+    #[cfg(test)]
     pub(in crate::server) fn follow_archive_ha(
         &self,
         record: &Record,
@@ -1874,6 +1875,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        #[allow(clippy::result_large_err)]
         let append_suffix = |archive: &HaArchive, segment: &LogSegment, key| {
             env.sets.append_checkpoint_ha_with_key(
                 archive,

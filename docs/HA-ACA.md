@@ -166,8 +166,14 @@ a missing database also returns `writer_authority_lineage_mismatch` before
 installation/scope, lineage, epoch, index/chain or sequence) returns HTTP 409
 `writer_authority_base_mismatch` without replacing the local file.
 Unsupported recovery configurations return HTTP 409
-`writer_authority_base_unverified` before downloading: encryption, nonpersistent
-durability, a managed-compaction selected candidate, or recovery mode.
+`writer_authority_base_unverified` before downloading: nonpersistent
+durability, a managed-compaction selected candidate, recovery mode, or an
+encrypted database on a `disposable-v1` writer image.
+An encrypted writer restores with its own database key (`--encryption-key-file`,
+`VLITE_ENCRYPTION_KEY` or `VLITE_ENCRYPTION_KEY_HEX`): the archived base must carry
+the encrypted HA profile (`vlite.cloud-backup-ha-encrypted-manifest/1`) for that
+key, and every checkpoint is authenticated while it is replayed. A missing or
+wrong key, or a key with a plaintext archive, refuses without creating the database.
 The CLI rejects `--durability none` before authority access.
 A changed authority or lost claim CAS returns
 `writer_authority_conflict`. No automatic reclaim or election occurs.
@@ -647,10 +653,16 @@ revisions stopped and never decrement or overwrite authority.
 ## Add or replace a reader
 
 **When:** adding isolated read capacity or replacing a stale/failed follower.
-**Prerequisites:** a Published baseline and verified archive, an unencrypted
-database, reader-scoped Blob permissions including operation pins, private
+**Prerequisites:** a Published baseline and verified archive,
+reader-scoped Blob permissions including operation pins, private
 per-replica storage, and room for two follower generations plus staging.
-Never mount the writer's database share on a reader.
+Never mount the writer's database share on a reader. For an encrypted
+database, start the reader with the writer's database key through the same
+key options (`--encryption-key-file`, `VLITE_ENCRYPTION_KEY` or
+`VLITE_ENCRYPTION_KEY_HEX`). Enrollment, following, rollover and standby then
+fetch, replay and verify the encrypted HA archive with it, and both follower
+slots stay encrypted. A missing or wrong key, or a key with a plaintext
+archive, refuses enrollment without writing a slot.
 
 Create `C:\private\reader-apply.json` with these fields (numbers below are
 illustrative local inputs, not recommended defaults):

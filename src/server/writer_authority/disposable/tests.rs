@@ -190,6 +190,7 @@ impl Fixture {
             image: None,
             memory_bindings: false,
             capacity_file: Some(self.capacity.clone()),
+            encryption_key: None,
         }
     }
 
@@ -489,6 +490,20 @@ fn configuration_and_root_refusals_precede_the_authority_read() {
         assert!(tree(&fixture.root).is_empty());
     }
     assert_eq!((fixture.gets(), fixture.puts()), (0, 0));
+}
+
+/// A disposable image's keyless restore permit does not take an encrypted
+/// database: refused before the root, the authority read or any attempt.
+#[test]
+fn a_disposable_image_refuses_an_encrypted_database_at_the_precheck() {
+    let fixture = Fixture::transferred(DISPOSABLE, false);
+    let mut authority = fixture.authority(BUDGET);
+    authority.set_encryption_key(Some(crate::EncryptionKey::from_bytes([7; 32])));
+    let error = authority.prepare_image(&fixture.root).unwrap_err();
+    refused(&error, "writer_authority_base_unverified");
+    assert!(!fixture.root.exists(), "nothing is created");
+    assert_eq!((fixture.gets(), fixture.puts()), (0, 0));
+    assert!(authority.image_paths().is_none());
 }
 
 /// Section 5: default and release builds off Linux refuse every root, before

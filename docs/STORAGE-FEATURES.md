@@ -44,7 +44,8 @@ let db = Database::open_encrypted(path, &key)?;
 - **Maintenance.** `maintenance::reencrypt(src, dest, old_key, new_key)`
   rotates keys into a validated copy with a new salt; retire the old file and
   its backups yourself. `inspect_with_key`, `verify_with_key`,
-  `backup_with_key`, `restore_with_key` and `compact_with_key` handle
+  `backup_with_key`, `restore_with_key`, `compact_with_key` and
+  `inspect_detail_with_key` handle
   encrypted files, and the keyless versions return `EncryptionKeyRequired`.
   Backups stay encrypted. `drill_with_key` runs the restore drill on an
   encrypted backup: its scratch restore stays encrypted, gets a fresh lineage,

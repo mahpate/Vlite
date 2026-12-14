@@ -39,22 +39,6 @@ fn reader_apply_requires_reader_mode() {
 }
 
 #[test]
-fn reader_apply_refuses_encryption_before_reading_files() {
-    let dir = tempfile::tempdir().unwrap();
-    refused(
-        &dir.path().join("database"),
-        &dir.path().join("missing.json"),
-        &[
-            "--serve-mode",
-            "reader",
-            "--encryption-key-file",
-            "missing-key",
-        ],
-        "a reader that applies the archive cannot open an encrypted database",
-    );
-}
-
-#[test]
 fn reader_apply_refuses_invalid_configuration_before_network_access() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("reader.json");
@@ -224,7 +208,11 @@ impl StrictFixture {
     }
 
     fn refused(&self, message: &str) {
-        self.assert_refused(&self.run(&[]), message);
+        self.refused_with(&[], message);
+    }
+
+    fn refused_with(&self, options: &[&str], message: &str) {
+        self.assert_refused(&self.run(options), message);
     }
 }
 
@@ -375,12 +363,23 @@ fn reader_apply_strict_binds_archive_target_bytes_and_authority_locator() {
 }
 
 #[test]
-fn reader_apply_strict_preserves_encryption_refusal() {
+fn reader_apply_takes_the_database_key_into_enrollment() {
     let fixture = StrictFixture::new();
+    let key = fixture.dir.path().join("database.key");
+    std::fs::write(&key, [7u8; 32]).unwrap();
+    let key = key.to_str().unwrap();
+    // The key is accepted; enrollment then stops at the missing store key.
+    fixture.refused_with(&["--encryption-key-file", key], "invalid_shared_key:");
+    let hex = Path::new("0707070707070707070707070707070707070707070707070707070707070707");
     fixture.assert_refused(
-        &fixture.run(&["--encryption-key-file", "missing-key"]),
-        "a reader that applies the archive cannot open an encrypted database",
+        &fixture.run_with_env(
+            &["--encryption-key-file", key],
+            &[("VLITE_ENCRYPTION_KEY_HEX", hex)],
+            "127.0.0.1:0",
+        ),
+        "select only one encryption key source",
     );
+    fixture.assert_refused(&fixture.run(&["--encryption-key-file", "missing-key"]), "");
 }
 
 #[test]

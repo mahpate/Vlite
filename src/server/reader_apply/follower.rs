@@ -43,6 +43,30 @@ pub struct ReaderApplyConfig {
     /// omission/downgrade in the strict DD-009 profile.
     #[serde(default)]
     pub enrollment_target: Option<EnrollmentTarget>,
+    /// The database key, never read from the configuration file: the server
+    /// supplies it from its own key custody. Required for an encrypted HA
+    /// set and refused for an unencrypted one.
+    #[serde(skip)]
+    pub encryption_key: Option<crate::EncryptionKey>,
+}
+
+fn verify_copy(
+    path: &Path,
+    key: Option<&crate::EncryptionKey>,
+) -> Result<crate::maintenance::Verification, ApiError> {
+    match key {
+        Some(key) => crate::maintenance::verify_with_key(path, key),
+        None => crate::maintenance::verify(path),
+    }
+    .map_err(|e| error("reader_apply_verify_failed", e.to_string()))
+}
+
+fn open_copy(path: &Path, key: Option<&crate::EncryptionKey>) -> Result<Database, ApiError> {
+    match key {
+        Some(key) => Database::open_read_only_encrypted(path, key),
+        None => Database::open_read_only(path),
+    }
+    .map_err(|e| error("reader_apply_open_failed", e.to_string()))
 }
 
 fn invalid(detail: &str) -> String {
@@ -432,8 +456,14 @@ impl ReaderApply {
             for dir in &dirs {
                 cloud::create_private_subdir(dir).map_err(io_error)?;
             }
-            let fetched =
-                sets.fetch_with(&chosen.set_id, &pin.id, &dirs[0], config.capacity_bytes)?;
+            let key = config.encryption_key.as_ref();
+            let fetched = sets.fetch_with_key(
+                &chosen.set_id,
+                &pin.id,
+                &dirs[0],
+                config.capacity_bytes,
+                key,
+            )?;
             let followed = match head {
                 Some(head) => {
                     if fetched.ha.is_none()
@@ -452,11 +482,12 @@ impl ReaderApply {
                             &fetched.manifest.installation_id,
                             &authority.as_ref().expect("head has an authority").record,
                         )?;
-                    sets.follow_archive_ha(
+                    sets.follow_archive_ha_with_key(
                         &fetched.record,
                         &fetched.manifest,
                         &fetched.database,
                         head,
+                        key,
                     )?
                 }
                 None => {
@@ -489,8 +520,7 @@ impl ReaderApply {
             if let Some(target) = &config.enrollment_target {
                 for dir in &dirs {
                     let path = dir.join("database.vlite");
-                    let verification = crate::maintenance::verify(&path)
-                        .map_err(|e| error("reader_apply_verify_failed", e.to_string()))?;
+                    let verification = verify_copy(&path, key)?;
                     if verification.inspection.commits != sequence
                         || verification.inspection.incomplete_tail_bytes != 0
                     {
@@ -499,8 +529,7 @@ impl ReaderApply {
                             "strict served copy differs from selected head",
                         ));
                     }
-                    let database = Database::open_read_only(&path)
-                        .map_err(|e| error("reader_apply_open_failed", e.to_string()))?;
+                    let database = open_copy(&path, key)?;
                     let matches = database.lineage().map(cloud::lineage_hex).as_deref()
                         == Some(target.lineage.as_str());
                     database
@@ -747,9 +776,14 @@ impl Follower {
             }
             fs::remove_dir_all(dir).map_err(io_error)?;
             cloud::create_private_subdir(dir).map_err(io_error)?;
-            let fetched =
-                self.sets
-                    .fetch_with(&head.set_id, &pin.id, dir, self.config.capacity_bytes)?;
+            let key = self.config.encryption_key.as_ref();
+            let fetched = self.sets.fetch_with_key(
+                &head.set_id,
+                &pin.id,
+                dir,
+                self.config.capacity_bytes,
+                key,
+            )?;
             let ha = fetched.ha.as_ref().ok_or_else(refused)?;
             if fetched.record.manifest_sha256 != head.manifest_sha256
                 || fetched.manifest.installation_id != state.manifest.installation_id
@@ -759,11 +793,12 @@ impl Follower {
             {
                 return Err(refused());
             }
-            let followed = self.sets.follow_archive_ha(
+            let followed = self.sets.follow_archive_ha_with_key(
                 &fetched.record,
                 &fetched.manifest,
                 &fetched.database,
                 head,
+                key,
             )?;
             let sequence = match followed {
                 Follow::Applied { sequence, .. } | Follow::Current { sequence } => sequence,
@@ -771,8 +806,7 @@ impl Follower {
                     return Err(error("reader_apply_reseed_required", reason));
                 }
             };
-            let verification = crate::maintenance::verify(&fetched.database)
-                .map_err(|e| error("reader_apply_verify_failed", e.to_string()))?;
+            let verification = verify_copy(&fetched.database, key)?;
             if sequence != head.sequence
                 || verification.inspection.commits != sequence
                 || verification.inspection.incomplete_tail_bytes != 0
@@ -788,8 +822,7 @@ impl Follower {
                     "the follower exceeds its capacity ceiling",
                 ));
             }
-            let next = Database::open_read_only(&fetched.database)
-                .map_err(|e| error("reader_apply_open_failed", e.to_string()))?;
+            let next = open_copy(&fetched.database, key)?;
             if next.lineage().map(cloud::lineage_hex).as_ref() != Some(&identity.lineage) {
                 return Err(refused());
             }
@@ -1046,11 +1079,12 @@ impl Follower {
                 state.reset_standby = false;
             }
             let followed = match head {
-                Some(head) => self.sets.follow_archive_ha(
+                Some(head) => self.sets.follow_archive_ha_with_key(
                     &state.record,
                     &state.manifest,
                     &self.slots[standby],
                     head,
+                    self.config.encryption_key.as_ref(),
                 )?,
                 None => self.sets.follow_archive(
                     &state.record,
@@ -1105,8 +1139,7 @@ impl Follower {
                     "the follower exceeds its capacity ceiling",
                 ));
             }
-            let next = Database::open_read_only(&self.slots[standby])
-                .map_err(|e| error("reader_apply_open_failed", e.to_string()))?;
+            let next = open_copy(&self.slots[standby], self.config.encryption_key.as_ref())?;
             service
                 .swap_reader_generation(next)
                 .map_err(|e| error("reader_apply_swap_failed", e.to_string()))?;

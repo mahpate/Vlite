@@ -336,8 +336,21 @@ fn inspect_inner(path: &Path, key: Option<&EncryptionKey>) -> Result<Inspection>
 
 /// Like `inspect`, also reporting lineage, collections and open import jobs.
 pub fn inspect_detail(path: impl AsRef<Path>) -> Result<InspectionDetail> {
-    let mut file = source(path.as_ref())?;
-    let loaded = format::load(&mut file)?;
+    inspect_detail_inner(path.as_ref(), None)
+}
+
+/// `inspect_detail` for an encrypted file; validates every frame's
+/// authentication tag.
+pub fn inspect_detail_with_key(
+    path: impl AsRef<Path>,
+    key: &EncryptionKey,
+) -> Result<InspectionDetail> {
+    inspect_detail_inner(path.as_ref(), Some(key))
+}
+
+fn inspect_detail_inner(path: &Path, key: Option<&EncryptionKey>) -> Result<InspectionDetail> {
+    let mut file = source(path)?;
+    let loaded = format::load_with(&mut file, key)?;
     Ok(InspectionDetail {
         inspection: inspection(&loaded),
         lineage: loaded.lineage,

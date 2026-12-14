@@ -302,8 +302,8 @@ impl Service {
     pub(super) fn swap_reader_generation(&self, next: Database) -> std::io::Result<()> {
         let refusal = if !next.is_read_only() {
             Some("the new generation is not read-only")
-        } else if next.is_encrypted() {
-            Some("the new generation is encrypted")
+        } else if next.is_encrypted() != self.encryption_key.is_some() {
+            Some("the new generation's encryption differs from the service")
         } else if self.lineage.is_none() || next.lineage() != self.lineage {
             Some("the new generation has another lineage")
         } else if next.format_version() != self.format_version {
@@ -322,6 +322,13 @@ impl Service {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             match owner.as_mut() {
+                Some(current)
+                    if current.is_read_only()
+                        && (current.is_encrypted(), current.encryption_key_id())
+                            != (next.is_encrypted(), next.encryption_key_id()) =>
+                {
+                    Err((next, "the new generation has another encryption key"))
+                }
                 Some(current) if current.is_read_only() => Ok(std::mem::replace(current, next)),
                 Some(_) => Err((next, "the served database is writable")),
                 None => Err((next, "the database is closed")),
@@ -387,6 +394,7 @@ pub(in crate::server) mod tests {
             poll_interval_ms: 10_000,
             isolated_pins: false,
             enrollment_target: None,
+            encryption_key: None,
         }
     }
 
@@ -1225,6 +1233,7 @@ pub(in crate::server) mod tests {
             poll_interval_ms: config.poll_interval_ms,
             isolated_pins: config.isolated_pins,
             enrollment_target: config.enrollment_target.clone(),
+            encryption_key: config.encryption_key.clone(),
         }
     }
 
@@ -2938,6 +2947,112 @@ pub(in crate::server) mod tests {
             assert_eq!(pins[0].set_id, manifest.manifest.set_id);
             assert_eq!(std::fs::read(slot(&env, "reader-a")).unwrap(), old);
         }
+    }
+
+    /// An encrypted HA writer's archive (published by the real backup
+    /// runtime) is enrolled, followed and rolled over only with its key.
+    #[test]
+    fn encrypted_ha_reader_follows_and_rolls_over_only_with_its_key() {
+        use crate::server::backup_policy::{
+            Handle,
+            tests::{ENCRYPTED_MARKER, archiving, encrypted_ha},
+        };
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let (env, _) = encrypted_ha(&key, archiving());
+        let h = Handle::new(&env.service);
+        env.runtime.run_now(&h).unwrap();
+        let sets = cloud::Sets::new(
+            env.meta.clone(),
+            env.data.clone(),
+            false,
+            "vlite/prod/".into(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let config = |key: Option<crate::EncryptionKey>| ReaderApplyConfig {
+            target_file: dir.path().join("target.json"),
+            shared_key_file: None,
+            follower_dir: dir.path().join("followers"),
+            capacity_bytes: cloud::MAX_DATABASE_BYTES,
+            staleness_bound_ms: 30_000,
+            poll_interval_ms: 10_000,
+            isolated_pins: false,
+            enrollment_target: None,
+            encryption_key: key,
+        };
+        let slot = |name: &str| {
+            dir.path()
+                .join("followers")
+                .join(name)
+                .join("database.vlite")
+        };
+        for absent_or_wrong in [None, Some(crate::EncryptionKey::from_bytes([8; 32]))] {
+            assert!(
+                ReaderApply::enroll_with(sets.clone(), config(absent_or_wrong), "replica", 1_000)
+                    .is_err()
+            );
+            assert!(!slot("reader-a").exists());
+        }
+        let apply =
+            ReaderApply::enroll_with(sets.clone(), config(Some(key.clone())), "replica", 1_000)
+                .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        let served = Database::open_read_only_encrypted(slot("reader-a"), &key).unwrap();
+        assert!(Database::open_read_only(slot("reader-a")).is_err());
+        let service = Service::try_new_with_encryption_key(served, key.clone())
+            .unwrap()
+            .with_serve_mode(ServeMode::Reader)
+            .unwrap()
+            .with_reader_apply(&apply);
+        let written = |ids: std::ops::RangeInclusive<u64>| {
+            let mut guard = env.service.database.write().unwrap();
+            let db = guard.as_mut().unwrap();
+            for id in ids {
+                db.put(id, &[id as f32, 0.25, 1.0], ENCRYPTED_MARKER)
+                    .unwrap();
+            }
+        };
+        let get = |id| {
+            service
+                .database
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .get(id)
+                .unwrap()
+                .map(|record| record.payload.to_vec())
+        };
+        // Follow: an archived checkpoint is applied under the key.
+        written(5..=6);
+        env.runtime.archive_now(&h).unwrap();
+        assert_eq!(apply.step(&service, 2_000), Step::Swapped);
+        assert_eq!(get(6).as_deref(), Some(ENCRYPTED_MARKER));
+        // Rollover: a new encrypted baseline set replaces the followed one.
+        written(7..=8);
+        env.runtime.run_now(&h).unwrap();
+        assert_eq!(apply.step(&service, 3_000), Step::Swapped);
+        assert_eq!(get(8).as_deref(), Some(ENCRYPTED_MARKER));
+        for name in ["reader-a", "reader-b"] {
+            let bytes = std::fs::read(slot(name)).unwrap();
+            assert!(
+                !bytes
+                    .windows(ENCRYPTED_MARKER.len())
+                    .any(|window| window == ENCRYPTED_MARKER),
+                "{name} holds plaintext"
+            );
+        }
+        apply.stop();
+    }
+
+    /// A plaintext archive given a database key is refused before any slot
+    /// is written; without a key it enrolls as before.
+    #[test]
+    fn plaintext_ha_reader_refuses_a_database_key() {
+        let (env, _, _) = crate::server::cloud_recovery::tests::setup_ha();
+        let mut keyed = config(&env);
+        keyed.encryption_key = Some(crate::EncryptionKey::from_bytes([7; 32]));
+        assert!(ReaderApply::enroll_with(env.sets.clone(), keyed, "replica", 1_000).is_err());
+        assert!(!slot(&env, "reader-a").exists());
+        assert_eq!(enroll(&env).progress().applied().0, 4);
     }
 
     #[test]

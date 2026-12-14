@@ -283,6 +283,14 @@ impl WriterAuthority {
         if self.memory_bindings {
             return Err(memory_bindings_unsupported());
         }
+        // The restore permit's replay is keyless: an encrypted database's
+        // disposable image is not qualified.
+        if self.encryption_key.is_some() {
+            return Err(base_refusal(
+                "writer_authority_base_unverified",
+                "a disposable writer image cannot hold an encrypted database",
+            ));
+        }
         // Decision 24(d), slice C: the measured capacity profile, loaded at
         // the precheck (strict and bounded), before anything is created.
         let capacity = match &self.capacity_file {
