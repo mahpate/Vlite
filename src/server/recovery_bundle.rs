@@ -46,10 +46,13 @@ pub(super) const EXCLUDED: [&str; 10] = [
 /// Profile refusals: database shapes a cloud backup set cannot yet carry
 /// with a complete verify/drill/restore path. Returned as `(code, message)`.
 /// Served memory is carried in a `/2` bundle (section 14.5), not refused.
-pub(super) fn refusal(encrypted: bool) -> Option<(&'static str, &'static str)> {
-    encrypted.then_some((
+/// An encrypted database is carried only under HA writer authority (`ha`),
+/// whose encrypted manifest profile, keyed drill and replicas share the
+/// server's existing key custody.
+pub(super) fn refusal(encrypted: bool, ha: bool) -> Option<(&'static str, &'static str)> {
+    (encrypted && !ha).then_some((
         "encrypted_cloud_backup_unqualified",
-        "cloud backup of an encrypted database is not supported yet: the isolated restore drill has no keyed path and key custody is outside this milestone",
+        "cloud backup of an encrypted database is supported only for an HA writer (encrypted HA manifest profile with a keyed drill); a standalone server and every restore remain refused",
     ))
 }
 
@@ -1027,10 +1030,12 @@ mod tests {
     #[test]
     fn refusals_name_unsupported_profiles() {
         assert_eq!(
-            refusal(true).unwrap().0,
+            refusal(true, false).unwrap().0,
             "encrypted_cloud_backup_unqualified"
         );
-        assert!(refusal(false).is_none());
+        assert!(refusal(true, true).is_none());
+        assert!(refusal(false, false).is_none());
+        assert!(refusal(false, true).is_none());
     }
 
     #[test]

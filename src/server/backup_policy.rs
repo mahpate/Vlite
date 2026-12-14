@@ -655,7 +655,7 @@ pub(super) struct Handle {
     admin: Weak<admin::AdminState>,
     webhooks: Arc<webhooks::Dispatcher>,
     served: Arc<reserved::Served>,
-    encrypted: bool,
+    key: Option<crate::EncryptionKey>,
     file_backed: bool,
     metrics: Arc<Metrics>,
     writer_fence: writer_fence::WriterFence,
@@ -669,7 +669,7 @@ impl Handle {
             admin: Arc::downgrade(&s.admin),
             webhooks: s.webhooks.clone(),
             served: s.memory_bindings.clone(),
-            encrypted: s.encryption_key.is_some(),
+            key: s.encryption_key.clone(),
             file_backed: s.ops.file_backed(),
             metrics: s.metrics.clone(),
             writer_fence: s.writer_fence.clone(),
@@ -683,10 +683,13 @@ impl Handle {
                 "cloud backups need a file-backed database; this server runs in memory or in recovery mode",
             ));
         }
-        match recovery_bundle::refusal(self.encrypted) {
-            Some((code, message)) => Err(ApiError::new(StatusCode::CONFLICT, code, message)),
-            None => Ok(()),
-        }
+        self.refusal_for_policy()
+    }
+
+    /// The database key. Admission ([`Handle::refusal_for_policy`]) only lets
+    /// an HA writer use it: its sets carry the encrypted manifest profile.
+    fn key(&self) -> Option<&crate::EncryptionKey> {
+        self.key.as_ref()
     }
 
     fn audit(&self, event: Value) {
@@ -1050,6 +1053,7 @@ pub(super) fn check_memory(
     bundle: &recovery_bundle::Bundle,
     database: &FilePath,
     workdir: &FilePath,
+    key: Option<&crate::EncryptionKey>,
 ) -> Result<Option<Value>, ApiError> {
     let Some(set) = recovery_bundle::memory_set(bundle)
         .map_err(|message| conflict("cloud_restore_memory_invalid", message))?
@@ -1057,10 +1061,13 @@ pub(super) fn check_memory(
         return Ok(None);
     };
     let scratch = workdir.join(admin::name("memory-check-"));
-    let restored = maintenance::restore(database, &scratch);
+    let restored = match key {
+        Some(key) => maintenance::restore_with_key(database, &scratch, key),
+        None => maintenance::restore(database, &scratch),
+    };
     let checked = restored
         .map_err(ApiError::from)
-        .and_then(|_| verify_memory(&scratch, &set));
+        .and_then(|_| verify_memory(&scratch, &set, key));
     let removed = std::fs::remove_file(&scratch);
     let report = checked?;
     if let Err(error) = removed
@@ -1076,12 +1083,31 @@ pub(super) fn check_memory(
 fn verify_memory(
     path: &FilePath,
     set: &crate::memory::binding::BindingSet,
+    key: Option<&crate::EncryptionKey>,
 ) -> Result<Value, ApiError> {
-    let (_, orphans) = super::memory::verify_restored(path, set, now())
+    let (_, orphans) = super::memory::verify_restored_with_key(path, set, now(), key)
         .map_err(|message| conflict("cloud_restore_memory_failed", message))?;
     let mut report = recovery_bundle::memory_summary(set);
     report["orphan_records"] = json!(orphans);
     Ok(report)
+}
+
+/// [`maintenance::verify`] and [`maintenance::inspect_detail`] of an
+/// encrypted database copy in one authenticated pass.
+fn verify_encrypted(
+    path: &FilePath,
+    key: &crate::EncryptionKey,
+) -> Result<(maintenance::Verification, maintenance::InspectionDetail), ApiError> {
+    let (verification, loaded) = maintenance::verify_loaded(path, Some(key))?;
+    let detail = maintenance::InspectionDetail {
+        inspection: maintenance::inspection(&loaded),
+        lineage: loaded.lineage,
+        collections: loaded.collections.len(),
+        open_imports: crate::import::Registry::from_markers(&loaded.imports)
+            .open_jobs()
+            .count(),
+    };
+    Ok((verification, detail))
 }
 
 /// Pulls schedule times that lie in the future back to `now`. A clock that
@@ -2204,8 +2230,15 @@ impl Runtime {
                     #[cfg(any(test, feature = "ha-fault-barriers"))]
                     let _site =
                         writer_fence::barrier_site::enter(handle.writer_fence.barrier_site());
-                    sets.append_checkpoint_ha(
-                        archive, &segment, &bundle, now, &authorize, store, claim,
+                    sets.append_checkpoint_ha_with_key(
+                        archive,
+                        &segment,
+                        &bundle,
+                        now,
+                        &authorize,
+                        store,
+                        claim,
+                        handle.key(),
                     )
                 }
                 .map_err(|error| {
@@ -2457,8 +2490,17 @@ impl Runtime {
         let after = recovery_bundle::capture(&admin, &handle.webhooks, now)?;
         recovery_bundle::stable(&before, &after)?;
         drop(admin);
-        let verification = maintenance::verify(staged.path())?;
-        let detail = maintenance::inspect_detail(staged.path())?;
+        let (verification, detail) = match handle.key() {
+            Some(key) => verify_encrypted(staged.path(), key)?,
+            None => (
+                maintenance::verify(staged.path())?,
+                maintenance::inspect_detail(staged.path())?,
+            ),
+        };
+        let header_sha256 = handle
+            .key()
+            .map(|key| cloud::encrypted_header_sha256(staged.path(), key))
+            .transpose()?;
         let database =
             Upload::file(cloud::ROLE_DATABASE, staged.path().to_path_buf()).map_err(internal)?;
         let database_sha256 = database.sha256.clone();
@@ -2480,7 +2522,7 @@ impl Runtime {
             ),
         ];
         let set_id = cloud::new_set_id(now)?;
-        let manifest = Manifest::new(
+        let mut manifest = Manifest::new(
             &set_id,
             installation,
             now,
@@ -2489,13 +2531,22 @@ impl Runtime {
             &uploads,
             capture,
         );
+        if header_sha256.is_some() {
+            manifest.encrypted = true;
+            manifest.database.header_sha256 = header_sha256;
+        }
         // A run fenced by an expired shutdown wait never publishes: the set
         // protocol asks again before its first write and before every
         // commit; collection removes what it left.
         if let Some(observed) = authority {
             let (store, claim) = handle.writer_fence.authority().ok_or_else(unavailable)?;
             let ha = cloud::HaManifest {
-                schema: "vlite.cloud-backup-ha-manifest/1".into(),
+                schema: if handle.key().is_some() {
+                    cloud::HA_ENCRYPTED_MANIFEST_SCHEMA
+                } else {
+                    "vlite.cloud-backup-ha-manifest/1"
+                }
+                .into(),
                 authority: cloud::HaIdentity {
                     writer_id: claim.writer_id.clone(),
                     epoch: claim.epoch,
@@ -2507,7 +2558,15 @@ impl Runtime {
             let committed = {
                 #[cfg(any(test, feature = "ha-fault-barriers"))]
                 let _site = writer_fence::barrier_site::enter(handle.writer_fence.barrier_site());
-                sets.publish_ha(store, claim, &ha, &uploads, now, &authorize)
+                sets.publish_ha_with_key(
+                    store,
+                    claim,
+                    &ha,
+                    &uploads,
+                    now,
+                    &authorize,
+                    handle.key(),
+                )
             }
             .map_err(|error| {
                 if let cloud::HaPublicationError::Authority(error) = &error {
@@ -2640,9 +2699,14 @@ impl Runtime {
     ) -> (Value, Option<ApiError>) {
         let result = (|| -> Result<Value, ApiError> {
             let work = self.workdir()?;
-            let fetched = sets.fetch(set_id, &pin.id, work.path())?;
-            let report = maintenance::drill(&fetched.database, work.path())?;
-            let memory = check_memory(&fetched.bundle, &fetched.database, work.path())?;
+            let key = handle.key();
+            let fetched =
+                sets.fetch_with_key(set_id, &pin.id, work.path(), cloud::MAX_DATABASE_BYTES, key)?;
+            let report = match key {
+                Some(key) => maintenance::drill_with_key(&fetched.database, work.path(), key)?,
+                None => maintenance::drill(&fetched.database, work.path())?,
+            };
+            let memory = check_memory(&fetched.bundle, &fetched.database, work.path(), key)?;
             Ok(json!({"backup":inspection(&report.backup),
                 "scratch_lineage":lineage_hex(report.scratch_lineage),
                 "collections":report.collections,"probes":report.probes,
@@ -2844,7 +2908,7 @@ impl Runtime {
         admin_dir: &FilePath,
     ) -> Result<Value, ApiError> {
         handle.refuse_disposable("cloud_backup_restore_disabled", "restore")?;
-        handle.refusal_for_policy()?;
+        handle.refusal_for_restore()?;
         let _active = self.enter()?;
         let (sets, _, _) = self.connect()?;
         let held = self.hold(&sets, set_id, "restore")?;
@@ -2858,7 +2922,7 @@ impl Runtime {
             let restored = maintenance::restore(&fetched.database, &destination)?;
             // A copy whose memory fails the startup checks is never offered.
             let memory = match memory
-                .map(|set| verify_memory(&destination, &set))
+                .map(|set| verify_memory(&destination, &set, None))
                 .transpose()
             {
                 Ok(memory) => memory,
@@ -2889,9 +2953,19 @@ impl Runtime {
 }
 
 impl Handle {
-    /// Policy changes and restores are refused for an encrypted database.
+    /// An encrypted database is admitted only under HA writer authority.
     fn refusal_for_policy(&self) -> Result<(), ApiError> {
-        match recovery_bundle::refusal(self.encrypted) {
+        let ha = self.writer_fence.authority().is_some();
+        match recovery_bundle::refusal(self.key.is_some(), ha) {
+            Some((code, message)) => Err(conflict(code, message)),
+            None => Ok(()),
+        }
+    }
+
+    /// Restores refuse every encrypted database: the restored admin
+    /// directory would need the key custody of the new server.
+    fn refusal_for_restore(&self) -> Result<(), ApiError> {
+        match recovery_bundle::refusal(self.key.is_some(), false) {
             Some((code, message)) => Err(conflict(code, message)),
             None => Ok(()),
         }
@@ -4034,7 +4108,7 @@ mod tests {
         let env = setup();
         let h = Handle::new(&env.service);
         let mut encrypted = h.clone();
-        encrypted.encrypted = true;
+        encrypted.key = Some(crate::EncryptionKey::from_bytes([7; 32]));
         assert_eq!(
             code(env.runtime.configure(policy(json!({})), &encrypted, BASE)),
             "encrypted_cloud_backup_unqualified"
@@ -4387,7 +4461,7 @@ mod tests {
             "cloud_set_not_found"
         );
         let mut encrypted = h.clone();
-        encrypted.encrypted = true;
+        encrypted.key = Some(crate::EncryptionKey::from_bytes([7; 32]));
         assert_eq!(
             code(env.runtime.restore(&encrypted, &id, &admin_dir)),
             "encrypted_cloud_backup_unqualified"
@@ -5242,6 +5316,203 @@ mod tests {
         assert!(archive_index(&env, &head.set_id).is_none());
     }
 
+    const ENCRYPTED_MARKER: &[u8] = b"encrypted-ha-plaintext-marker";
+
+    /// An encrypted memory server under HA writer authority, configured with
+    /// `policy` the way startup does: authority first, then the policy.
+    fn encrypted_ha(
+        key: &crate::EncryptionKey,
+        policy: Policy,
+    ) -> (Env, super::super::authority::AuthorityStore) {
+        use super::super::{
+            authority::AuthorityStore,
+            writer_fence::{State, WriterFence},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (meta, data) = (Arc::new(Memory::default()), Arc::new(Memory::default()));
+        let path = root.join("live.vlite");
+        let mut database = Database::create_with_options(
+            &path,
+            3,
+            crate::CreateOptions {
+                encryption: Some(key.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for id in 1..=4u64 {
+            database
+                .put(id, &[id as f32, 0.5, -1.0], ENCRYPTED_MARKER)
+                .unwrap();
+        }
+        database.create_graph("g0").unwrap();
+        database.create_graph("g1").unwrap();
+        super::super::memory::write_records_to(&mut database, &recovery_bundle::memory_bindings());
+        let mut service = Service::try_new_with_encryption_key(database, key.clone())
+            .unwrap()
+            .with_bindings(reserved::Bindings::new(recovery_bundle::memory_bindings()));
+        service
+            .ops
+            .configure(None, Some(path), None, &ops::Schedule::default())
+            .unwrap();
+        let runtime =
+            Runtime::open_with(root.join("cloud-backup"), connector(&meta, &data)).unwrap();
+        let installation = "0123456789abcdef";
+        runtime.seed_installation(installation).unwrap();
+        let store = AuthorityStore::new(meta.clone(), "vlite/prod/".into());
+        let prepared = store
+            .create(
+                installation,
+                "runtime",
+                &lineage_hex(service.lineage).unwrap(),
+            )
+            .unwrap();
+        let (claim, _) = store.claim(&prepared, BASE).unwrap();
+        let fence = WriterFence::new(AuthorityStore::new(meta.clone(), "vlite/prod/".into()), claim)
+            .with_target(serde_json::from_value(target()).unwrap());
+        fence.transition(State::Recovering).unwrap();
+        fence.transition(State::Serving).unwrap();
+        service.writer_fence = fence;
+        let env = Env {
+            _dir: dir,
+            meta,
+            data,
+            service,
+            runtime: Arc::new(runtime),
+            root,
+        };
+        env.runtime
+            .configure(policy, &Handle::new(&env.service), BASE)
+            .unwrap();
+        (env, store)
+    }
+
+    fn assert_ciphertext_only(env: &Env) {
+        for name in env.data.names() {
+            let bytes = env.data.raw(&name).unwrap();
+            assert!(
+                !bytes
+                    .windows(ENCRYPTED_MARKER.len())
+                    .any(|window| window == ENCRYPTED_MARKER),
+                "{name} holds plaintext"
+            );
+        }
+    }
+
+    #[test]
+    fn encrypted_ha_writer_publishes_archives_and_drills_with_its_key() {
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let (env, store) = encrypted_ha(
+            &key,
+            policy(json!({"enabled":true,"drill_every":1,
+                "archive":{"enabled":true,"interval_secs":60}})),
+        );
+        let h = Handle::new(&env.service);
+        let published = env.runtime.run_now(&h).unwrap();
+        assert_eq!(published["drill"]["ok"], true, "{published}");
+        assert_eq!(
+            published["drill"]["detail"]["memory"]["bindings"], 2,
+            "{published}"
+        );
+        assert_eq!(published["drill"]["detail"]["memory"]["orphan_records"], 0);
+        let head = store.read().unwrap().record.head.unwrap();
+        assert_eq!(published["set_id"], head.set_id);
+        let manifest: Value = serde_json::from_slice(
+            &env.data
+                .raw(&format!("vlite/prod/sets/{}/manifest.json", head.set_id))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["schema"], cloud::HA_ENCRYPTED_MANIFEST_SCHEMA);
+        assert_eq!(manifest["manifest"]["encrypted"], true);
+        assert_eq!(
+            manifest["manifest"]["database"]["header_sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+
+        {
+            let mut guard = env.service.database.write().unwrap();
+            let db = guard.as_mut().unwrap();
+            for id in 5..=6u64 {
+                db.put(id, &[id as f32, 0.25, 1.0], ENCRYPTED_MARKER).unwrap();
+            }
+        }
+        let archived = env.runtime.archive_now(&h).unwrap();
+        assert_eq!(archived["set_id"], head.set_id, "{archived}");
+        assert_eq!(archived["checkpoints"], 1, "{archived}");
+        let next = store.read().unwrap().record.head.unwrap();
+        assert!(next.sequence > head.sequence);
+        assert_ciphertext_only(&env);
+
+        let sets = Sets::new(env.meta.clone(), env.data.clone(), false, "vlite/prod/".into());
+        let pin = sets
+            .pin(&next.set_id, "check", cloud::PinKind::Operation, now())
+            .unwrap();
+        let keyless = tempfile::tempdir_in(&env.root).unwrap();
+        assert!(sets.fetch(&next.set_id, &pin.id, keyless.path()).is_err());
+        let wrong = crate::EncryptionKey::from_bytes([8; 32]);
+        let mismatched = tempfile::tempdir_in(&env.root).unwrap();
+        assert!(
+            sets.fetch_with_key(
+                &next.set_id,
+                &pin.id,
+                mismatched.path(),
+                cloud::MAX_DATABASE_BYTES,
+                Some(&wrong),
+            )
+            .is_err()
+        );
+        let work = tempfile::tempdir_in(&env.root).unwrap();
+        let fetched = sets
+            .fetch_with_key(
+                &next.set_id,
+                &pin.id,
+                work.path(),
+                cloud::MAX_DATABASE_BYTES,
+                Some(&key),
+            )
+            .unwrap();
+        let replayed = sets
+            .restore_ha_head_with_key(&fetched, work.path(), &next, Some(&key))
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed.checkpoint.sequence, next.sequence);
+        let restored = Database::open_read_only_encrypted(&fetched.database, &key).unwrap();
+        assert_eq!(restored.get(6).unwrap().unwrap().payload, ENCRYPTED_MARKER);
+        restored.close().unwrap();
+        assert!(Database::open_read_only(&fetched.database).is_err());
+    }
+
+    #[test]
+    fn encrypted_ha_writer_refuses_restore_and_a_mismatched_key() {
+        let key = crate::EncryptionKey::from_bytes([7; 32]);
+        let (env, store) = encrypted_ha(&key, archiving());
+        let h = Handle::new(&env.service);
+        env.runtime.run_now(&h).unwrap();
+        let head = store.read().unwrap().record.head.unwrap();
+        let admin_dir = env.root.join("admin");
+        std::fs::create_dir(&admin_dir).unwrap();
+        assert_eq!(
+            code(env.runtime.restore(&h, &head.set_id, &admin_dir)),
+            "encrypted_cloud_backup_unqualified"
+        );
+        assert_eq!(std::fs::read_dir(&admin_dir).unwrap().count(), 0);
+
+        let mut mismatched = h.clone();
+        mismatched.key = Some(crate::EncryptionKey::from_bytes([8; 32]));
+        put(&env, 5..=6);
+        let before = env.data.names();
+        assert!(env.runtime.run_now(&mismatched).is_err());
+        assert!(env.runtime.archive_now(&mismatched).is_err());
+        assert_eq!(env.data.names(), before);
+        assert_eq!(store.read().unwrap().record.head.unwrap(), head);
+        assert_ciphertext_only(&env);
+    }
+
     #[test]
     fn runtime_ha_transfer_fences_publish_and_archive_without_committing() {
         for archive in [false, true] {
@@ -5401,7 +5672,7 @@ mod tests {
         let h = Handle::new(&env.service);
         env.runtime.configure(archiving(), &h, BASE).unwrap();
         let mut refused = h.clone();
-        refused.encrypted = true;
+        refused.key = Some(crate::EncryptionKey::from_bytes([7; 32]));
         env.runtime.initial_base(&refused);
         assert_eq!(status(&env.runtime)["published"], 0);
         assert!(status(&env.runtime)["last_error"]["code"].is_string());
