@@ -1974,7 +1974,10 @@ without restarting. A strict gateway-identity check failed because ACA
 autoscaled the gateway. The record, including that failure and its follow-up,
 is in the fixture README. The run does not qualify later commits, the
 integrated image, or production. The README also records a local-topology pass
-of the `7eec2a8d` image; that is local evidence only.
+of the `7eec2a8d` image; that is local evidence only. It also records an
+actual-container topology pass of the merged `2f1cdf61` image (run `4caae1f4`).
+That is local validation only, not final-image, ACA or production
+qualification.
 
 ## Writer and reader refusal codes
 

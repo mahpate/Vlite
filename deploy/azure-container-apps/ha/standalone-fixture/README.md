@@ -389,3 +389,50 @@ This is intermediate local evidence for 7eec2a8d only. It is not ACA
 qualification, and it does not qualify the final image. The evidence is in
 the parent session's files, as `ha-7eec2a8d-parent-retry-topology.json` and
 `.parent-gates.json`.
+
+## Container-topology record (2f1cdf61, merged image)
+
+The parent session checked out published commit
+`2f1cdf6138f43e6bf8bcc06e81283681db16fb7d` in a new, clean detached
+directory and built the API image from it. That commit includes provisioning
+checkpoint 6290a0c6.
+
+Build identity:
+- Image: `sha256:9ca80a3782c906cf9d9f94c44500ec85acc74f592188979a57b19044a6a4ba95`.
+- OCI config, from the build output:
+  `sha256:bc675992f9762ad9021ce93e52d61560652ad2c5f2a5b9ddac7b6e176add7baa`.
+- Binary SHA-256:
+  `0309096a30437809bc50efdb2fe9c25a90fbc48d49ec73d36ea8ec612a21cc72`.
+
+The parent then ran the unchanged `ha-container-topology.py` adapter as run
+`4caae1f4`, with every component in actual containers. All 78 checks and all
+7 parent gates passed.
+
+What the run showed:
+- **Manual cycle:** epoch 1→2 at source and candidate sequence 18, reclaiming
+  1231573 bytes.
+- **Scheduled command:** epoch 2→3 at sequence 32, reclaiming 1253171 bytes.
+  An immediate replay was skipped as `recently_maintained`.
+- **Reader:** rounds 1, 2 and 3 produced 26, 27 and 28 reader-backed
+  responses, with zero fallbacks.
+- **Unchanged containers:** the actual reader and gateway container IDs,
+  server PIDs and `StartedAt` times did not change.
+- **Runtime identity:** UID 10001 and the binary were verified at every phase.
+- **Live control:** generation 3, epoch 1 and the ETag were unchanged.
+- **Cleanup:** all 19 API containers, Azurite, the clients and the owned
+  directory were cleaned up. An independent check confirmed the API containers
+  and directory were absent, and the checkout stayed clean.
+
+Evidence files, in the parent session's files:
+
+| File | SHA-256 |
+| --- | --- |
+| `ha-2f1cdf61-parent-container-topology.json` | `d914b2add7888ddb6cba3f8a794124d897de2bb303acb97f76c5dd59542436fc` |
+| `.parent-gates.json` (companion) | `668ea7715c0f098c13c38280caea2b3849b098b1b232edafe8e70a5c8b1d1261` |
+| `image-build.log` | `2c41f9c05ceafd3197af66f00bc4fb96cbbdd9de63991f17ca17ea3987e570f8` |
+
+A run log (`.log`) is also kept.
+
+This validates the merged image locally only. It does not cover pending
+provisioning automation, the final image, ACA or NFS, a real cron trigger, or
+production freshness. Existing production refusals remain in place.
