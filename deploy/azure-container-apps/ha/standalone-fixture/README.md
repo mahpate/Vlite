@@ -568,8 +568,8 @@ The CLI verbs are still refused `admin_dir_busy` while a server holds the
 admin directory.
 
 This closes the restart-free seeding gap from the 9a2132cd baseline **in
-source only**. The parent session's runtime gate for this source, with no
-control restart over HTTP, is still pending.
+source only**. The parent's runtime gate for it is recorded separately, in
+"Parent acceptance record: restart-free seed publication" below.
 
 My checks ran on `c83fc95e`. Each command wrote a full log to my session files
 `ha-c83fc95e-checks/`, and its exit status was printed separately. The
