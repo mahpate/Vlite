@@ -29,7 +29,9 @@ Usage (WSL, as root, docker available):
   python3 local-topology.py --bin /root/sturdy-target/debug/vlite-server \
       --work /root/sa-topo --result /mnt/q/Temp/<dir>/local-topology.json [--keep]
 Cleanup removes only what this run created: its Azurite container, its own
-processes and its own --work/run-<id> directory.
+processes and its own --work/run-<id> directory. It stops and joins the writer
+restart loop first. The run fails (status "failed", exit 1) unless every check
+passed AND every cleanup flag is true.
 """
 import argparse, base64, datetime, email.utils, hashlib, hmac, json, os, re, secrets
 import shutil, signal, socket, subprocess, sys, threading, time, urllib.request, urllib.error
@@ -228,7 +230,8 @@ class Topology:
         tokens = json.loads(line[len("VLITE_FIXTURE_TOKENS "):])
         self.lineage = tokens["lineage"]
         self.step("bootstrap init", tenant=tokens["tenant"], lineage=self.lineage)
-        threading.Thread(target=self.writer_loop, daemon=True).start()
+        self.writer_thread = threading.Thread(target=self.writer_loop, daemon=True)
+        self.writer_thread.start()
         writer = f"http://127.0.0.1:{self.writer_port}"
         wait_for("writer /ready", lambda: http("GET", writer + "/ready")[0] == 200, 120)
         shown = wait_for("head epoch 1", lambda: (s := self.operator("authority", "show")).get("head") and
@@ -354,22 +357,37 @@ class Topology:
         self.result["gateway_reader_fallbacks_total"] = self.fallbacks()
         self.result["status"] = "passed"
 
-    def cleanup(self):
-        self.stop_writer.set()
-        for proc in self.procs.values():
+    def stop_processes(self):
+        for proc in list(self.procs.values()):
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
-        for proc in self.procs.values():
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        for proc in list(self.procs.values()):
             try:
                 proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=20)
+
+    def cleanup(self):
+        self.stop_writer.set()
+        self.stop_processes()
+        # The restart loop may have spawned a writer while the first pass ran:
+        # join it, then stop anything it started, before reporting success.
+        thread = getattr(self, "writer_thread", None)
+        if thread is not None:
+            thread.join(timeout=60)
+        self.stop_processes()
         removed = subprocess.run(["docker", "rm", "-f", self.azurite], capture_output=True).returncode == 0
-        self.result["cleanup"] = {"processes_stopped": all(p.poll() is not None for p in self.procs.values()),
+        self.result["cleanup"] = {"writer_loop_stopped": thread is None or not thread.is_alive(),
+                                  "processes_stopped": all(p.poll() is not None for p in self.procs.values()),
                                   "azurite_removed": removed}
         if not self.args.keep:
-            shutil.rmtree(self.root)
+            shutil.rmtree(self.root, ignore_errors=True)
             self.result["cleanup"]["run_dir_removed"] = not os.path.exists(self.root)
+        return all(self.result["cleanup"].values())
 
 
 def main():
@@ -389,9 +407,18 @@ def main():
         topology.result["writer_runs"] = topology.writer_runs
         raise
     finally:
-        topology.cleanup()
+        try:
+            clean = topology.cleanup()
+        except Exception as error:
+            clean = False
+            topology.result.setdefault("cleanup", {})["error"] = str(error)
+        if not clean and topology.result.get("status") == "passed":
+            topology.result["status"] = "failed"
+            topology.result["error"] = "cleanup incomplete"
         write_json(args.result, topology.result)
         print(f"result {topology.result['status']}: {args.result}")
+    if topology.result["status"] != "passed":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

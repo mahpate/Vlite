@@ -35,9 +35,12 @@ Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
 - `<work>/run-<hex>`;
 - the processes it spawned.
 
-Cleanup removes exactly those. `--keep` retains the run directory only. Exit
-code 0 and `"status": "passed"` mean every check passed. The result JSON
-records:
+Cleanup stops and joins the writer restart loop, then removes exactly those.
+`--keep` retains the run directory only. Exit code 0 and `"status": "passed"`
+mean every check passed AND every cleanup flag is true (`writer_loop_stopped`,
+`processes_stopped`, `azurite_removed` and, without `--keep`,
+`run_dir_removed`); incomplete cleanup fails the run with exit 1. The result
+JSON records:
 
 - `bin_sha256`;
 - every step and check;
@@ -152,8 +155,10 @@ of any other share.
 1. `az containerapp env show`: `properties.defaultDomain`, `location`,
    `vnetConfiguration.infrastructureSubnetId`.
 2. Parent provisions a NEW NFS share in `vlitehanfs121246b476` plus a NEW
-   environment storage mapping. The share root must be empty and owned by
-   `10001:10001` (image user); `bootstrap.sh init` refuses otherwise.
+   environment storage mapping. `bootstrap.sh init` refuses unless the share
+   root is an empty directory writable by the image user (uid 10001). It does
+   not check UID/GID ownership itself; making the root owned by `10001:10001`
+   is the usual way to meet the writable requirement.
 3. Fresh Blob prefixes. A rerun needs a new `DeploymentId`, new app/Job names
    and new prefixes in `config.psd1`. A second writer against an existing
    authority is refused (`writer_authority_claimed`), by design.
