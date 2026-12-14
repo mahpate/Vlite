@@ -193,7 +193,7 @@ pub(super) fn delivery_arm(
     body: &Value,
 ) -> Result<arm::ArmClient, ApiError> {
     let bodies = BTreeMap::from([(writer.to_owned(), body.clone())]);
-    let client = arm::ArmClient::new(
+    let client = arm::ArmClient::for_key_delivery(
         bodies.clone(),
         crate::server::cloud_backup::azure::IdentitySource::from_env(),
         client_id.clone(),

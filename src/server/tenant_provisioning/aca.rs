@@ -552,6 +552,27 @@ impl Profile {
         if !profile.valid() {
             return Err(invalid("deployment profile is invalid"));
         }
+        // Candidate C: the generated installer belongs only on the one
+        // owned writer of an encrypted create, which `seed_launch` binds.
+        let installers: Vec<&String> = profile
+            .bodies
+            .iter()
+            .filter(|(_, body)| seed_install_operation(body).is_some())
+            .map(|(id, _)| id)
+            .collect();
+        if !installers.is_empty() {
+            let mut owned = profile
+                .resources
+                .iter()
+                .filter(|d| d.ownership == Ownership::Owned);
+            let writer = match (owned.next(), owned.next()) {
+                (Some(writer), None) if writer.app => Some(&writer.resource),
+                _ => None,
+            };
+            if profile.seed_key_version().is_none() || writer.is_none_or(|w| installers != [w]) {
+                return Err(seed_launch_invalid());
+            }
+        }
         Ok(profile)
     }
 
@@ -712,7 +733,12 @@ impl Profile {
         };
         let body = &self.bodies[&writer.resource];
         let template = at(body, &["properties", "template"])?.ok_or_else(seed_launch_invalid)?;
-        if at(template, &["initContainers"])?.is_some() {
+        // Candidate C: the only init container a seeded writer may declare
+        // is exactly the product-generated seed installer of this create.
+        if at(template, &["initContainers"])?.is_some()
+            && seed_install_operation(body).as_deref()
+                != Some(secret_ref.split_once('@').map_or("", |(_, op)| op))
+        {
             return Err(seed_launch_invalid());
         }
         let containers = at(template, &["containers"])?
@@ -735,7 +761,7 @@ impl Profile {
                     || !paths.insert(path)
                     || at(mount, &["volumeName"])?
                         .and_then(Value::as_str)
-                        .is_none_or(str::is_empty)
+                        .is_none_or(|name| name.is_empty() || name == SEED_INSTALL)
                 {
                     return Err(seed_launch_invalid());
                 }
@@ -1004,6 +1030,140 @@ fn seed_launch_invalid() -> ApiError {
     invalid(
         "a seeded writer requires the pinned explicit server launch and its sole bound key input",
     )
+}
+
+/// Candidate C: the name of the product-generated seed installer init
+/// container and of the Secret volume carrying its bundle.
+pub(super) const SEED_INSTALL: &str = "seed-install";
+/// Where the installer reads its bundle; never mounted by the writer.
+pub(super) const SEED_BUNDLE_MOUNT: &str = "/run/vlite-seed";
+pub(super) const SEED_BUNDLE_FILE: &str = "bundle.json";
+
+/// The ACA secret carrying `operation_id`'s seed install bundle:
+/// generation one, domain-separated from the key secret's name.
+pub(super) fn seed_bundle_name(operation_id: &str) -> Option<String> {
+    if !is_hex(operation_id, 32) {
+        return None;
+    }
+    let digest = sha256_hex(format!("vlite.seed-bundle/1\0{operation_id}").as_bytes());
+    Some(format!("b{}-g1", &digest[..16])).filter(|name| secret_name(name))
+}
+
+/// The exact bundle volume of `operation_id`'s installer.
+pub(super) fn seed_install_volume(operation_id: &str) -> Option<Value> {
+    Some(serde_json::json!({
+        "name": SEED_INSTALL,
+        "storageType": "Secret",
+        "secrets": [{"secretRef": seed_bundle_name(operation_id)?, "path": SEED_BUNDLE_FILE}],
+    }))
+}
+
+/// The exact installer init container of `operation_id` for the writer
+/// container `main`: the same digest-pinned image and resources, the fixed
+/// `seed-install` verb, only the bound key secret, and only the writer's
+/// own `/data` mount plus the bundle. `None` if `main` lacks a string
+/// image, resources or exactly one `/data` mount.
+pub(super) fn seed_install_init(operation_id: &str, main: &Value) -> Option<Value> {
+    let image = main.get("image")?.as_str()?;
+    let resources = main.get("resources")?;
+    let mut data = main
+        .get("volumeMounts")?
+        .as_array()?
+        .iter()
+        .filter(|m| m.get("mountPath").and_then(Value::as_str) == Some("/data"));
+    let data = match (data.next(), data.next()) {
+        (Some(data), None) => data,
+        _ => return None,
+    };
+    let reference = seed_key_reference(operation_id).ok()?;
+    let key = reference.split_once('@')?.0;
+    Some(serde_json::json!({
+        "name": SEED_INSTALL,
+        "image": image,
+        "command": ["/usr/local/bin/vlite-server"],
+        "args": ["tenant-deployment", "seed-install", "--operation", operation_id],
+        "env": [{"name": "VLITE_ENCRYPTION_KEY_HEX", "secretRef": key}],
+        "resources": resources,
+        "volumeMounts": [data, {"volumeName": SEED_INSTALL, "mountPath": SEED_BUNDLE_MOUNT}],
+    }))
+}
+
+/// The operation whose exact generated installer `body` declares: its one
+/// init container equals [`seed_install_init`] of the body's one container,
+/// its volumes hold [`seed_install_volume`] exactly once, and nothing else
+/// there is named for the installer or is a Secret volume. Any other
+/// declaration (a second or foreign init, any changed field, a spelling in
+/// another letter case) is `None`.
+pub(super) fn seed_install_operation(body: &Value) -> Option<String> {
+    let template = body.get("properties")?.get("template")?.as_object()?;
+    let only = |key: &str| {
+        let mut spelled = template.keys().filter(|k| k.eq_ignore_ascii_case(key));
+        matches!((spelled.next(), spelled.next()), (Some(k), None) if k == key)
+    };
+    if !only("initContainers") || !only("volumes") || !only("containers") {
+        return None;
+    }
+    let [init] = template.get("initContainers")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let [main] = template.get("containers")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let operation = init.get("args")?.get(3)?.as_str()?;
+    if *init != seed_install_init(operation, main)? {
+        return None;
+    }
+    let generated = seed_install_volume(operation)?;
+    let volumes = template.get("volumes")?.as_array()?;
+    let rest: Vec<Value> = volumes
+        .iter()
+        .filter(|v| **v != generated)
+        .cloned()
+        .collect();
+    let named = |v: &Value| {
+        v.as_object().is_some_and(|v| {
+            v.iter().any(|(k, n)| {
+                k.eq_ignore_ascii_case("name")
+                    && n.as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(SEED_INSTALL))
+            })
+        })
+    };
+    let main_mounts_bundle = main
+        .get("volumeMounts")
+        .and_then(Value::as_array)
+        .is_some_and(|m| m.iter().any(named_mount));
+    (volumes.len() == rest.len() + 1
+        && !rest.iter().any(named)
+        && !secret_volume(&serde_json::json!({ "volumes": rest }))
+        && !main_mounts_bundle)
+        .then(|| operation.to_owned())
+}
+
+fn named_mount(mount: &Value) -> bool {
+    mount.as_object().is_some_and(|m| {
+        m.iter().any(|(k, n)| {
+            k.eq_ignore_ascii_case("volumeName")
+                && n.as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(SEED_INSTALL))
+        })
+    })
+}
+
+/// `value` with the exact generated installer volume of a body declaring
+/// [`seed_install_operation`] removed, for the secret screens only; any
+/// other body unchanged.
+pub(super) fn without_seed_install_volume(body: &Value) -> Value {
+    let mut screened = body.clone();
+    if let Some(operation) = seed_install_operation(body)
+        && let Some(generated) = seed_install_volume(&operation)
+        && let Some(volumes) = screened
+            .pointer_mut("/properties/template/volumes")
+            .and_then(Value::as_array_mut)
+    {
+        volumes.retain(|v| *v != generated);
+    }
+    screened
 }
 
 fn reader_invalid(message: &'static str) -> ApiError {
@@ -1477,7 +1637,15 @@ fn check_body(body: &Value, app: bool) -> Result<(), ApiError> {
 /// (existing operations may have been accepted before the admission check).
 pub(super) fn writer_input(bytes: &[u8]) -> Result<Value, ApiError> {
     let value = unique(bytes)?;
-    if secret(&value) {
+    // Candidate C: only the exact generated installer's bundle volume is
+    // exempt from the screen; the retained value is kept as given.
+    let mut screened = value.clone();
+    if let Some(entries) = screened.get_mut("resources").and_then(Value::as_array_mut) {
+        for body in entries.iter_mut().filter_map(|entry| entry.get_mut("body")) {
+            *body = without_seed_install_volume(body);
+        }
+    }
+    if secret(&screened) {
         Err(secret_material())
     } else {
         Ok(value)

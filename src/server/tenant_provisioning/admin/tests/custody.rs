@@ -519,8 +519,8 @@ mod linux {
     }
     /// Without a declared, live-proven isolation boundary under the locked
     /// admin directory, `deliver-writer-key` refuses before any intent,
-    /// token or request; an unlinked deployment or an unlocked control plane
-    /// refuses too.
+    /// token or request; so does a create not held by the claim that seeded
+    /// it, and an unlinked deployment or an unlocked control plane.
     #[test]
     fn deliver_writer_key_refuses_outside_a_proven_isolation_boundary() {
         let dir = seed_tests::private_dir();
@@ -534,7 +534,7 @@ mod linux {
                 .unwrap_err()
                 .code
         };
-        assert_eq!(code(&d, "contoso"), "create_primitive_unproven");
+        assert_eq!(code(&d, "contoso"), "seed_install_unauthorized");
         assert_eq!(code(&d, "fabrikam"), "deployment_link_unbound");
         let unlocked = Deployments::new(memory.clone(), CONTROL, PREFIX);
         assert_eq!(code(&unlocked, "contoso"), "operation_request_invalid");
@@ -685,21 +685,32 @@ mod linux {
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["error"]["code"], "deployment_operation_mismatch");
         }
-        // Without a declared isolation boundary the transport refuses
-        // before any request, exactly as the CLI verb does.
+        // Unseeded, delivery refuses before any token or request; the
+        // seeded case below reaches the isolation-bound transport.
         let (status, body) = runtime.block_on(served.call(
             "POST",
             &path(&id, "deliver-writer-key"),
             Some(input.clone()),
         ));
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "create_primitive_unproven");
+        assert_eq!(body["error"]["code"], "seed_install_unauthorized");
         assert_eq!(memory.names(), names);
 
         let (status, body) =
             runtime.block_on(served.call("POST", &path(&id, "seed-writer"), Some(input.clone())));
         assert_eq!(status, StatusCode::OK, "{body}");
         let manifest = seed::published(&d.ops, d.handoff().unwrap(), &id).unwrap();
+        // Seeded, under the claim that seeded it: without a declared
+        // isolation boundary the transport still refuses before any request.
+        let seeded = memory.names();
+        let (status, refused) = runtime.block_on(served.call(
+            "POST",
+            &path(&id, "deliver-writer-key"),
+            Some(input.clone()),
+        ));
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"]["code"], "create_primitive_unproven");
+        assert_eq!(memory.names(), seeded);
 
         assert_eq!(body["writer_seed"]["operation_id"], json!(id));
         assert_eq!(
@@ -822,8 +833,28 @@ mod linux {
             arm.sent.borrow().iter().map(|s| s.0.clone()).collect()
         }
 
+        /// The claim that seeded the create, as admin delivery takes it.
+        fn fence(d: &Deployments) -> Fence {
+            let (loaded, _, _) = crate::server::tenant_provisioning::archive_target::linked_writer(
+                &d.ops, "contoso",
+            )
+            .unwrap();
+            let journal = d.ops.journal(&loaded.intent.operation_id).unwrap();
+            Fence {
+                attempt: "admin-seed".to_owned(),
+                epoch: journal.fence,
+            }
+        }
+
         fn run(d: &Deployments, arm: &Arm) -> Result<Delivery, ApiError> {
-            deliver(&d.ops, "contoso", || d.custody(), d.handoff().unwrap(), arm)
+            deliver(
+                &d.ops,
+                "contoso",
+                &fence(d),
+                || d.custody(),
+                d.handoff().unwrap(),
+                arm,
+            )
         }
 
         /// The accepted create, seeded and published for its writer.
@@ -934,7 +965,9 @@ mod linux {
                 intent["handoff_destination_digest"],
                 json!(manifest.destination_digest)
             );
-            assert_eq!(intent["schema"], "vlite.writer-key-delivery/2");
+            assert_eq!(intent["schema"], "vlite.writer-key-delivery/3");
+            assert_eq!(intent["bundle_name"], Value::Null);
+            assert_eq!(intent["bundle_digest"], Value::Null);
             no_key_stored(&memory, &key);
         }
 
@@ -1118,6 +1151,7 @@ mod linux {
                     None,
                     |_, _| panic!("no envelope is presented"),
                     given,
+                    |_, _| panic!("no install is observed"),
                 )
                 .unwrap_err();
                 assert_eq!(error.code, "seed_key_provenance_unproven");
@@ -1274,6 +1308,7 @@ mod linux {
                     None,
                     |_, _| panic!("an unsigned readiness presents no envelope"),
                     Some(&p),
+                    |_, _| panic!("a create without an installer observes no install"),
                 )
             };
 
@@ -1458,6 +1493,7 @@ mod linux {
                 let code = deliver(
                     &d.ops,
                     deployment,
+                    &fence(d),
                     || d.custody(),
                     d.handoff().unwrap(),
                     &arm,
@@ -1496,6 +1532,379 @@ mod linux {
             assert_eq!(silent(&d, "fabrikam"), "deployment_link_unbound");
             assert_eq!(memory.raw(&intent).unwrap(), recorded);
             no_key_stored(&memory, &bytes[32..]);
+        }
+
+        /// Opt-in only: an absolute path naming a directory that does not
+        /// yet exist. When set, the installer test below exports the
+        /// product-generated install fixture there (Linux only) after all its
+        /// assertions pass; unset, nothing is written outside temporary
+        /// directories. See the PRD's candidate-C fixture section.
+        const FIXTURE_DIR: &str = "VLITE_TEST_SEED_INSTALL_FIXTURE_DIR";
+
+        /// Creates `dir` fresh (never an existing name, link or directory)
+        /// owner-only, and each file in it create-only, unfollowed, 0600.
+        fn export_install_fixture(dir: &Path, files: &[(&str, &[u8])]) -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+            if !dir.is_absolute() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+            let meta = fs::symlink_metadata(dir)?;
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            if !meta.is_dir()
+                || meta.mode() & 0o077 != 0
+                || meta.uid() != unsafe { libc::geteuid() }
+            {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            for (name, bytes) in files {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(dir.join(name))?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            fs::File::open(dir)?.sync_all()
+        }
+
+        #[test]
+        fn the_install_fixture_export_takes_only_a_fresh_private_directory() {
+            use std::os::unix::fs::MetadataExt;
+            let root = seed_tests::private_dir();
+            let fresh = root.path().join("fixture");
+            export_install_fixture(&fresh, &[("a", b"1"), ("b", b"2")]).unwrap();
+            assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+            for name in ["a", "b"] {
+                assert_eq!(
+                    fs::metadata(fresh.join(name)).unwrap().mode() & 0o777,
+                    0o600
+                );
+            }
+            // An existing directory, file or link (even dangling) is refused
+            // and left as it was; so is a relative path.
+            let existing = root.path().join("existing");
+            fs::create_dir(&existing).unwrap();
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(root.path().join("absent"), &link).unwrap();
+            for refused in [&existing, &fresh.join("a"), &link] {
+                assert_eq!(
+                    export_install_fixture(refused, &[("a", b"x")])
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+            }
+            assert!(fs::read_dir(&existing).unwrap().next().is_none());
+            assert_eq!(fs::read(fresh.join("a")).unwrap(), b"1");
+            assert!(!root.path().join("absent").exists());
+            assert_eq!(
+                export_install_fixture(Path::new("relative"), &[])
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            // A repeated file name never overwrites the one just written.
+            let twice = root.path().join("twice");
+            assert_eq!(
+                export_install_fixture(&twice, &[("a", b"1"), ("a", b"2")])
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(twice.join("a")).unwrap(), b"1");
+        }
+
+        /// Candidate C: a create declaring its own generated seed installer
+        /// receives, in its one create, the key and then exactly its bundle;
+        /// the journal binds the bundle digest and readiness provenance
+        /// requires the live app to still name exactly those two secrets.
+        #[test]
+        fn an_installer_create_sends_the_key_then_its_exact_bundle_once() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let id = reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op))
+                .intent
+                .operation_id;
+            assert_eq!(id, op);
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let key = fs::read(key_path(dir.path(), "contoso")).unwrap()[32..].to_vec();
+            let name = view(&d, "contoso").unwrap()["writer_key"]["reference"]
+                .as_str()
+                .unwrap()
+                .split('@')
+                .next()
+                .unwrap()
+                .to_owned();
+            let handoff = d.handoff().unwrap();
+            let bundle_name = aca::seed_bundle_name(&id).unwrap();
+            // No bundle exists before its install is a journaled step.
+            assert_eq!(
+                seed::install::bundle(&d.ops, handoff, &id)
+                    .unwrap_err()
+                    .code,
+                "seed_install_unauthorized"
+            );
+
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            let bundle = seed::install::bundle(&d.ops, handoff, &id).unwrap();
+            let authorized: Value = serde_json::from_slice(&bundle).unwrap();
+            let journal = d.ops.journal(&id).unwrap();
+            let step = journal
+                .steps
+                .iter()
+                .find(|s| s.action.operation == "seed-install")
+                .unwrap();
+            assert_eq!(
+                (
+                    &authorized["authorization"]["attempt"],
+                    &authorized["authorization"]["step"],
+                    &authorized["authorization"]["request_digest"],
+                    &authorized["authorization"]["writer"],
+                ),
+                (
+                    &json!("admin-seed"),
+                    &json!(step.sequence),
+                    &json!(step.action.request_digest),
+                    &json!(WRITER.to_ascii_lowercase()),
+                )
+            );
+            // Authorized but unsettled, readiness provenance already names
+            // the exact completion the live writer must report: settlement
+            // is not a precondition of observing the install.
+            let receipt = seed::published(&d.ops, handoff, &id).unwrap().receipt;
+            let expected = seed::install::expected_completion(
+                &d.ops.journal(&id).unwrap(),
+                &id,
+                WRITER,
+                &receipt,
+                &bundle,
+            )
+            .unwrap();
+            let unsettled = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
+            assert_eq!(
+                unsettled.completion(),
+                Some((expected.as_slice(), receipt.lineage))
+            );
+            let body: Value =
+                serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            assert_eq!(
+                body["properties"]["configuration"]["secrets"],
+                json!([
+                    {"name": name, "value": hex(&key)},
+                    {"name": bundle_name, "value": String::from_utf8(bundle.clone()).unwrap()}
+                ])
+            );
+            assert_eq!(
+                aca::seed_install_operation(&body).as_deref(),
+                Some(id.as_str())
+            );
+            let intent: Value =
+                serde_json::from_slice(&memory.raw(&d.ops.name(&id, DELIVERY)).unwrap()).unwrap();
+            assert_eq!(intent["schema"], "vlite.writer-key-delivery/3");
+            assert_eq!(intent["bundle_name"], json!(bundle_name));
+            assert_eq!(intent["bundle_digest"], json!(sha256_hex(&bundle)));
+            no_key_stored(&memory, &key);
+
+            // The installer of this bundle writes exactly that completion.
+            #[cfg(target_os = "linux")]
+            let (_install_dirs, observation) = {
+                let source = seed_tests::private_dir();
+                let path = source.path().join("bundle.json");
+                fs::write(&path, &bundle).unwrap();
+                let data = seed_tests::private_dir();
+                let target = data.path().join("vectors.vlite");
+                seed::install::install(&path, data.path(), &target, &id, &hex(&key)).unwrap();
+                let completed = fs::read(seed::install::completion_path(&target).unwrap()).unwrap();
+                assert_eq!(completed, expected);
+                // What the writer serving that database reports.
+                let observation =
+                    seed::install::seed_install_report(&target, Some(receipt.lineage), true)
+                        .unwrap();
+                assert_eq!(
+                    observation,
+                    json!({
+                        "completion_base64": BASE64_STANDARD.encode(&expected),
+                        "database_lineage": receipt.lineage,
+                    })
+                );
+                ((source, data), observation)
+            };
+
+            // The writer's bound readback settles the step to this bundle
+            // (delivery evidence); the expected completion is unchanged.
+            let readback = self::arm([found(&live(&body))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert!(seed::install::settled(
+                &d.ops.journal(&id).unwrap(),
+                &id,
+                WRITER,
+                &receipt,
+                &bundle,
+            ));
+            let p = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
+            assert_eq!(p.completion(), Some((expected.as_slice(), receipt.lineage)));
+            // Another writer's install has no authorized completion.
+            assert!(
+                seed::install::expected_completion(
+                    &d.ops.journal(&id).unwrap(),
+                    &id,
+                    &format!("{WRITER}2"),
+                    &receipt,
+                    &bundle,
+                )
+                .is_none()
+            );
+            assert!(p.observed(&live(&body)));
+            let mut key_only = live(&body);
+            key_only["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            let mut uninstalled = live(&body);
+            uninstalled["properties"]["template"]
+                .as_object_mut()
+                .unwrap()
+                .remove("initContainers");
+            assert!(!p.observed(&key_only));
+            assert!(!p.observed(&uninstalled));
+
+            // A journal whose bundle digest differs is never provenance.
+            let path = d.ops.name(&id, DELIVERY);
+            let recorded = memory.raw(&path).unwrap();
+            let mut edited: Value = serde_json::from_slice(&recorded).unwrap();
+            edited["bundle_digest"] = json!("0".repeat(64));
+            memory.set_raw(&path, edited.to_string().as_bytes());
+            assert_eq!(
+                provenance(&d.ops, handoff, &id, WRITER)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code,
+                "seed_key_provenance_unproven"
+            );
+            memory.set_raw(&path, &recorded);
+
+            // The one create is never resent.
+            let again = self::arm([]);
+            assert_ne!(run(&d, &again).ok(), Some(Delivery::Dispatched));
+            assert!(methods(&again).iter().all(|m| m != "PUT"));
+
+            // Only after every assertion: the opt-in fixture export. The key
+            // is written only to its private file, never printed.
+            if let Some(out) = std::env::var_os(FIXTURE_DIR) {
+                let manifest = json!({
+                    "schema": "vlite.test-seed-install-fixture/1",
+                    "operation_id": id,
+                    "writer": WRITER.to_ascii_lowercase(),
+                    "database_lineage": receipt.lineage,
+                    "bundle_sha256": sha256_hex(&bundle),
+                    "completion_sha256": sha256_hex(&expected),
+                    "files": {
+                        "bundle": "bundle.json",
+                        "encryption_key_hex": "encryption-key.hex",
+                        "operation_id": "operation-id",
+                        "expected_completion": "expected-completion.json",
+                        "expected_observation": "expected-observation.json",
+                    },
+                });
+                let operation = id.clone();
+                let key_hex = hex(&key);
+                let observation = observation.to_string();
+                let manifest = manifest.to_string();
+                export_install_fixture(
+                    Path::new(&out),
+                    &[
+                        ("bundle.json", &bundle),
+                        ("encryption-key.hex", key_hex.as_bytes()),
+                        ("operation-id", operation.as_bytes()),
+                        ("expected-completion.json", &expected),
+                        ("expected-observation.json", observation.as_bytes()),
+                        ("manifest.json", manifest.as_bytes()),
+                    ],
+                )
+                .unwrap_or_else(|e| panic!("{FIXTURE_DIR}: export refused: {:?}", e.kind()));
+            }
+        }
+
+        /// Delivery acts only under the claim that seeded the create: another
+        /// attempt's fence, or a superseded generation of it, writes nothing
+        /// (no journal step, intent or bundle) and sends nothing.
+        #[test]
+        fn delivery_under_any_other_or_stale_claim_sends_and_records_nothing() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let held = fence(&d);
+            let before = memory.names();
+            let snapshot: Vec<_> = before.iter().map(|n| memory.raw(n)).collect();
+            for (other, code) in [
+                (
+                    Fence {
+                        attempt: "worker-a".to_owned(),
+                        epoch: held.epoch,
+                    },
+                    "actuator_not_owner",
+                ),
+                (
+                    Fence {
+                        attempt: held.attempt.clone(),
+                        epoch: held.epoch + 1,
+                    },
+                    "actuator_fence_stale",
+                ),
+            ] {
+                let arm = arm([]);
+                let error = deliver(
+                    &d.ops,
+                    "contoso",
+                    &other,
+                    || d.custody(),
+                    d.handoff().unwrap(),
+                    &arm,
+                )
+                .unwrap_err();
+                assert_eq!(error.code, code, "{}", error.message);
+                assert!(arm.sent.borrow().is_empty());
+                assert_eq!(memory.names(), before);
+                let now: Vec<_> = before.iter().map(|n| memory.raw(n)).collect();
+                assert!(now == snapshot, "a refused delivery changed state");
+            }
+            assert_eq!(
+                seed::install::bundle(&d.ops, d.handoff().unwrap(), &op)
+                    .unwrap_err()
+                    .code,
+                "seed_install_unauthorized"
+            );
+            // Under the held claim the install is one step: a replay
+            // reconciles that step and never resends the create.
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            let again = self::arm([status(404)]);
+            assert_eq!(
+                run(&d, &again).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert!(methods(&again).iter().all(|m| m != "PUT"));
+            let steps = d.ops.journal(&op).unwrap().steps;
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| s.action.operation == "seed-install")
+                    .count(),
+                1
+            );
         }
 
         #[test]

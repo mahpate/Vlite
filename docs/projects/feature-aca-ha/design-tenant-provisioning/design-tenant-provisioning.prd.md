@@ -4837,9 +4837,15 @@ mount where `O_TMPFILE` answers `EOPNOTSUPP`. Code: `seed/sealed.rs`
 Evidence: 3 Linux unit tests (WSL ext4, as root, so the `EACCES` assertion is
 skipped there) and the probe passing 8/8 stages on WSL ext4 as UID/GID 10001
 (`create_sealed`, `write_sealed`, `observer_denied` errno 13, `exclusive` errno 17,
-`unseal`, `dir_sync`, `readback`, `sealed_kept`). Not yet run on the owned ACA NFS
-mount: NFSv4 writes through a handle created with mode `0000`, `fchmod`, `fsync`
-and stable `fileid` are exactly what it must show there.
+`unseal`, `dir_sync`, `readback`, `sealed_kept`). The parent then qualified it
+on the owned ACA NFS mount (2026-12-12): the exact compiled Rust test binary ran
+the three sealed tests and the byte-exact committed probe passed all 8 stages, as
+permanent UID/GID 10001 with no supplementary groups (evidence
+`ha-76af4069-exact-qualification.json`, SHA-256
+`e5ce7ce51e0c4db4ff20dbd669d6e1fb6d97166271efe6059a51e19e1426ec52`). This is
+single-client syscall/Rust evidence only. It does not establish caller, claim or
+journal authority, same-owner or cross-client isolation, crash or power-loss
+durability, cleanup authorization, OD-002/OD-006 or production freshness.
 
 Still unsatisfied regardless of the primitive (exact prerequisites, not
 relaxations):
@@ -4884,12 +4890,31 @@ not a code change. Existing regressions already pin every refusal cited below.
   Admitting it needs an **encrypted backup/restore key-custody decision**. Its
   code also lives in `backup_policy.rs` and `writer_authority.rs`, which are
   owned elsewhere or QDW-pinned.
-- **Related gap found while tracing B1 (not an installation blocker).** The
-  seeded argv requires `--archive-policy-file`. Startup then runs
-  `initialize_archive_base`, which for an encrypted database reaches the same
-  `encrypted_cloud_backup_unqualified` refusal. The writer logs the failure and
-  still serves, so an encrypted seeded writer currently has no archive baseline.
-  The key-custody decision above covers this as well.
+- **Related gap found while tracing B1 (not an installation blocker; corrected
+  2026-12-12 from the coordinator's independent trace).** The seeded argv
+  requires `--archive-policy-file`. That startup goes through
+  `admin.rs::configured_service`, then `runtime.configure`, then
+  `backup_policy.rs::refusal_for_policy`. For an encrypted database it returns
+  `encrypted_cloud_backup_unqualified` as a **startup error**, before
+  `initialize_archive_base` runs. An encrypted seeded writer with a file policy
+  therefore does not start; it does not serve without an archive baseline. The
+  log-and-continue path applies only to a runtime that is already configured.
+  Evidence: `ha-76af4069-encrypted-archive-gates.log` SHA-256
+  `95fdc21174a8cb1c16b4e2f7553c2c6aa091d23f4d740b3008ada21315def96c`, plus two
+  frozen regressions: `unsupported_sources_and_foreign_prefixes_are_refused` and
+  `initial_base_runs_only_without_a_published_set_and_records_failure`.
+
+  The keyed archive work is wider than restore. All of these are keyless or
+  refuse encryption today:
+  - `cloud_backup` `Manifest::check` and the fetch-path `verify`/`inspect`;
+  - archive replay/follow, which opens `ReplicaFollower(.., None)`;
+  - seal verification;
+  - `maintenance::drill` and `probe`. `maintenance::restore_with_key` already
+    exists.
+
+  The seed `Original` custody and the ACA secret projection are reusable inputs,
+  so no external key service is needed. This is a separate encrypted
+  startup/readiness prerequisite; the refusal stays.
 - **C. Product-generated init container in the writer's own app.** Ordering would
   be inherent, and the worker's reach would not widen. It is closed by:
   - `seed_launch` and `aca.rs` screening (`initContainers`);
@@ -4932,3 +4957,275 @@ The writer's lineage check remains the backstop. Until a decision is made,
 `seed_writer` keeps reporting the install refused (OD-002), and the
 `serving_freshness_unproven`, `update_fence_unproven`, `reader_enrollment_unproven`
 and `projection_freshness_unproven` gates are unchanged.
+
+### Candidate C: generated seed-install init container (offline, 2026-12-12; coordinator-directed scope, agent implementation decisions)
+
+The coordinator chose C as the implementation direction: one narrowly specified,
+product-generated installer, not general init-container permission and not
+blanket OD-006 approval. Nothing here activates production or claims authority.
+
+- **Launch contract (`aca.rs`, writer/install sections only).** `seed_launch`
+  admits `properties.template.initContainers` only when it is exactly the shape
+  `seed_install_init` generates:
+  - one init container on the writer's own digest-pinned image;
+  - `command` `/usr/local/bin/vlite-server`;
+  - args `tenant-deployment seed-install --operation <id>`, where `<id>` is the
+    operation after `@` in the writer's seed `secret_ref`;
+  - `VLITE_ENCRYPTION_KEY_HEX` from the same seed secret, and no other env;
+  - the writer's `/data` mount and the generated Secret volume at
+    `/run/vlite-seed` (one item, `bundle.json`, from secret
+    `seed_bundle_name(<id>)`), and nothing else.
+
+  A foreign or malformed init container, a foreign operation, or the install
+  volume mounted into the main container is refused `operation_request_invalid`.
+  `writer_input` screens the body with only the generated volume removed. Helpers:
+  `SEED_INSTALL`, `SEED_BUNDLE_MOUNT`/`SEED_BUNDLE_FILE`, `seed_bundle_name`,
+  `seed_install_volume`, `seed_install_init`, `seed_install_operation`,
+  `named_mount`, `without_seed_install_volume`.
+- **Operation-bound handoff grant (`arm.rs`, writer key delivery only).**
+  `ArmClient::for_key_delivery` and `KeyDelivery::checked` admit an installer
+  profile's create only with exactly two secrets, in order:
+  1. the key: 64 lowercase hex characters;
+  2. the bound bundle: 1 to `MAX_BUNDLE` (64 KiB) bytes.
+
+  The grant is the bundle secret itself. It is created once with the writer and
+  carries only this operation's published seed, so the installer reads no Blob
+  handoff and needs no storage credential. Reader-specific sections are
+  untouched.
+- **Bundle and installer (`seed/install.rs`, new).**
+  - `bundle` packs the published, journaled seed (`seed::published` readback:
+    receipt, pinned configuration, exact encrypted database bytes) for an
+    encrypted create only.
+  - `install` admits it only when it is this operation's, the database is exactly
+    the receipt's digest, and it opens with the delivered key as the pinned
+    configuration with the receipt's lineage.
+  - It then places it with the sealed primitive (`place_sealed`, Linux only) at
+    `/data/vectors.vlite`. Replay of identical bytes is `Matched`; any other
+    occupant is `seed_install_conflict` and preserved. Off Linux it is
+    `seed_install_unavailable`.
+  - The key bytes are wiped after use, and uppercase hex is refused.
+- **Custody receipt (`seed/custody/delivery.rs`).** The delivery record is
+  schema `/3` with `secret_names`, `bundle_name` and `bundle_digest` (null for a
+  plain create). Provenance rebuilds the bundle digest from the published seed.
+  A readback is `observed` only with the exact secret names. Delivery sends the key
+  and then the bundle exactly once, and an unknown outcome is only read back.
+- **CLI.** `tenant-deployment seed-install --operation <32 lowercase hex>` is the
+  fixed verb, with no admin directory or store flags (`admin.rs::seed_install`,
+  USAGE).
+- **QDW/S8 unchanged by design.** `qualify-disposable-writer.ps1` L3-N1 and the
+  S8 drift guards admit only `templates.ps1` bodies, which never carry the
+  installer. The provisioning body is generated and admitted only by `aca.rs`, so
+  their init-container refusals stay as they are; no shape was widened there.
+
+Regressions:
+- `install.rs`: 4 tests;
+- `seed_tests::create::only_the_exact_generated_seed_installer_is_admitted`;
+- `arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`;
+- `admin::tests::custody::linux::delivery::an_installer_create_sends_the_key_then_its_exact_bundle_once`;
+- `admin::tests::cli_seed_install_takes_only_its_operation`;
+- `admin::tests::custody::linux::delivery::delivery_under_any_other_or_stale_claim_sends_and_records_nothing`.
+
+#### Install authority: caller, claim, journal and receipt (offline)
+
+This follow-up uses only the existing operation journal fence and the sealed
+create-only placement. It adds no service, flag or dependency.
+
+1. **Caller claim before any effect.** `admin.rs::deliver_writer_key` first
+   requires the journal's seed claim: attempt `admin-seed` and a recorded seed.
+   Otherwise it refuses `seed_install_unauthorized` before it acquires an ARM
+   token or transport. `custody::delivery::deliver` takes that `Fence`. Everything
+   before `Operations::holds` only reads: launch screening, local custody and the
+   published seed. Another attempt's fence is `actuator_not_owner`, and an older
+   epoch is `actuator_fence_stale`. Neither records, writes nor sends anything.
+2. **Journaled authorization.** For an installer profile,
+   `seed::install::authorize` records a non-destructive, fenced `seed-install`
+   step before the bundle, the delivery intent or ARM. It runs only when the
+   journal's `recorded_seed` equals the published receipt. Its request digest
+   binds the operation, lowercase writer and receipt. Replay of the step is
+   `Reconcile`, and an unknown ARM outcome is only read back
+   (`writer_key_delivery_unconfirmed`, no second PUT).
+3. **Bundle `/2` carries the authorization.** `bundle()` refuses
+   `seed_install_unauthorized` without that journal step. The bundle carries
+   `{attempt, step, writer, request_digest}` (`deny_unknown_fields`). `install()`
+   recomputes the digest and refuses any tampered, other-writer, step-0,
+   empty-attempt or missing authorization (`seed_install_bundle_invalid`).
+4. **Create-only installer claim before the database.** On the target, the
+   installer places `<name>.install-claim.json` with the sealed primitive before
+   it places the database.
+   - The claim holds the schema `vlite.tenant-seed-install-claim/1`, the
+     authorization and the bundle digest.
+   - A target that is already present without this claim is
+     `seed_install_conflict`, with nothing written. This applies even to
+     identical bytes.
+   - A claim for another step or operation is refused, and the database is
+     untouched.
+   - After a crash between the claim and the database, a replay of the same
+     bundle completes, and identical replay is `Matched`.
+5. **Receipt and readiness lineage.** Only a bound readback settles the
+   delivery step. That readback is GET-only: it needs the exact secret names
+   and the generated init shape on the app. It settles with the observation
+   `bundle sha256:<hex>`, and a different observation is `step_conflict`.
+   Settlement is **delivery evidence only**; readiness never requires it.
+   `provenance()` refuses `seed_install_unproven` without the journal's
+   authorized step for this operation, writer and receipt, and otherwise
+   derives the exact expected completion bytes
+   (`seed::install::expected_completion`).
+6. **Completion receipt and restart.** After the database is durably placed,
+   the installer places `<name>.install-complete.json` with the same sealed
+   primitive. Its schema is `vlite.tenant-seed-install-completion/1`, and it
+   binds the authorization, the bundle digest, the lineage and the database
+   digest. The writer starts only after init succeeds, so:
+   - Without a completion, the target must be absent or exactly the seed
+     (`Placed(Created|Matched)`). A crash between the database and the
+     completion is completed by replay. An evolved database without a
+     completion is `seed_install_conflict` and kept.
+   - With the exact completion, a restart never writes the database
+     (`Restarted`). It opens the database read-only under the delivered key
+     and requires a private single-link regular file with this lineage,
+     dimensions, encryption and no commit timestamps. Data the writer added is
+     kept. A foreign database (another key, lineage, dimensions or
+     configuration, a link, a directory or a non-database) is
+     `seed_install_conflict` and kept. A database removed after completion is
+     never re-seeded. A database held open by a running writer is
+     `seed_install_failed`, which is retriable.
+   - A different or non-private completion is `seed_install_conflict`.
+   - A lineage-changing offline compaction of the writer data is refused on
+     restart, by design.
+7. **Observed install (2026-12-12, retargeted 2026-12-14).** The writer
+   reports its completion as `seed_install: {completion_base64,
+   database_lineage}` on the authenticated collection listing
+   (`GET /v1/collections`). It
+   reports only for an encrypted database with a lineage. It reads the receipt
+   beside the generated writer's fixed path `/data/vectors.vlite` (pinned by
+   the admitted writer argv), with the lineage of the handle it actually
+   opened. It reports only a private, single-link, regular, unfollowed file of
+   at most 4 KiB, with the completion schema and that same lineage
+   (`seed::install::seed_install_report`).
+   - `ready_create` observes it after the `launched` check and before the
+     authenticated `/v1/collections` check (`Served::observe_install`). The
+     read is the validator's envelope GET of exactly
+     `https://<served fqdn>/v1/collections` (`Served::listing_get`: HTTPS
+     only, no redirect or retry, 10 s, 64 KiB).
+   - Why the listing: the parent's live check of image `70557662`
+     (`ha-70557662-archive-auth-v2-{plaintext,encrypted}.log`) showed that
+     `GET /v1/database` refuses a tenanted signed principal with 403. That
+     refusal is the intended isolation rule: `authorize_need` treats it as a
+     legacy `default` route, which no tenant owns (`server.rs` test
+     4561-4572). The listing is `Op::Read` with `Reach::Filtered`, which a
+     tenant validator may read, and readiness already reads it. The isolation
+     rule is unchanged.
+   - **Writer hook (integration-cleared 2026-12-14).** The listing handler
+     `src/server/collections.rs::list` adds `seed_install` to its response
+     when `seed_install_report` is `Some`, from the same read handle as the
+     items. `list_core`, gRPC and route admission are unchanged. The report
+     was removed from `server.rs::info()`, which tenants cannot reach.
+     Without a report the observation still refuses
+     `seed_install_unobserved`.
+   - Admission requires a 200 whose completion bytes equal
+     `expected_completion` and whose lineage equals the seed receipt's.
+     Anything else is `seed_install_unobserved` (503): an absent report,
+     edited, truncated or extended bytes, another operation, attempt, step or
+     bundle, another lineage, a non-200, a transport error, or no validator
+     signer.
+   - Nothing is recorded, so there is no settled-before-observation
+     precondition and no journal mutation: every readiness observes again.
+   - **Opened-file binding (2026-12-14).** The live hook passes the open
+     `Database` handle itself (`tenant_provisioning::seed_install_report(db)`
+     calls `seed::install::served_install_report`). It reports only when the
+     entry at `/data/vectors.vlite` is, unfollowed, a regular file with the
+     same device and inode as the file the server holds open
+     (`Backing::Disk`). Otherwise it reports nothing. That rules out:
+     - another encrypted database with the same key and lineage (a byte copy,
+       or a reader's `/data/reader-a/database.vlite`);
+     - a pinned entry that links to, or has replaced, the opened file;
+     - an in-memory database;
+     - a managed-compaction generation served from another path. This is
+       fail-closed: that writer is no longer the install.
+
+     On non-Unix builds nothing is reported. No `server.rs`, `ops.rs` or
+     `lib.rs` change is needed: the crate-private open file is read only.
+     Failing first: `seed::install::tests::only_the_opened_pinned_database_reports_its_completion`
+     failed on a same-lineage copy before the binding was added.
+8. **Test-only install fixture export (for actual-image qualification).**
+   `admin::tests::custody::linux::delivery::an_installer_create_sends_the_key_then_its_exact_bundle_once`
+   runs the real `seed_writer` and fenced `deliver` (in-memory coordination,
+   ARM double answering 404 then 201) and installs the bundle. Only when
+   `VLITE_TEST_SEED_INSTALL_FIXTURE_DIR` is set, and only after every
+   assertion passes, it exports the product-generated fixture. The path must
+   be absolute and must not exist. It is created owner-only (0700); each file
+   is created exclusively, unfollowed, 0600. An existing name, including a
+   link, refuses with nothing written into it. Unset, nothing is exported.
+   The key is never printed. Files:
+   - `bundle.json`: the exact bundle from the create's secret
+     `seed_bundle_name(op)`; mount it at `/run/vlite-seed/bundle.json`.
+   - `encryption-key.hex`: the seed key, for `VLITE_ENCRYPTION_KEY_HEX` and
+     the writer.
+   - `operation-id`: the `--operation` value.
+   - `expected-completion.json`: the exact receipt the CLI must write.
+   - `expected-observation.json`: the exact `seed_install` the writer's
+     `GET /v1/collections` must return, from `seed_install_report` on that
+     test install.
+   - `manifest.json`: operation, writer, lineage and the bundle and completion
+     SHA-256 digests. It contains no key material.
+
+   Reproduction (Linux):
+
+   ```sh
+   VLITE_TEST_SEED_INSTALL_FIXTURE_DIR=/abs/new/dir cargo test --locked \
+     --features server --lib -- --exact \
+     server::tenant_provisioning::admin::tests::custody::linux::delivery::an_installer_create_sends_the_key_then_its_exact_bundle_once
+   ```
+
+   The fixture's journal, claims and ARM are test doubles. It proves product
+   bundle, key and completion generation only, not live authority, OD-002,
+   OD-006 or ACA Secret-volume semantics. The tenant validator grant for the
+   signed listing is built by the qualifier against the exported lineage.
+   The fixture contains the key: delete it after qualification and never
+   commit it.
+
+   Local cross-check (2026-12-14, WSL Docker, no Azure). The actual
+   `6c15ee70` image (`vlite-ha-installer-6c15ee70:46b47623`) ran
+   `tenant-deployment seed-install` as UID 10001 on an exported fixture. The
+   first run returned `created` and the second `restarted`, both exit 0.
+   `install-complete.json` was byte-identical to `expected-completion.json`,
+   and `expected-observation.json` decodes to those same bytes. The bundle
+   also installed as a root-owned 0644 read-only file, the shape the parent
+   observed for ACA Secret-volume projection. The writer start and the
+   signed `/v1/collections` read remain the parent's qualification.
+
+ARM/aca admission of the generated shape:
+`arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`
+now also refuses at the ARM PUT any init container with a changed image, verb or
+secret ref. The same applies to an extra foreign init container, an empty or
+absent list, a respelled `InitContainers`, or another operation's complete
+generated init container.
+`seed_tests::create::only_the_exact_generated_seed_installer_is_admitted` covers
+admission. QDW/S8 code is unchanged, because its bodies never carry the
+installer.
+
+**Still unsatisfied (exact authorities, not relaxations):**
+1. Scoped OD-006 approval of this exact init-container shape. `seed_writer`
+   still reports `install` refused (OD-002).
+2. **R-INSTALL-RECEIPT-OBSERVATION (closed offline, item 7).** Remaining live
+   limits:
+   - The report path is pinned by the admitted writer argv and bound to the
+     opened file's identity (item 7). The live image is not yet qualified
+     with this binding.
+   - The writer and the init container must run as the same UID for the
+     privacy check.
+   - The listing's 200 with `seed_install` for the tenant validator on a
+     live writer image is not yet qualified.
+   - A stale ARM actuator is still `update_fence_unproven`.
+3. Live ACA behavior: Secret-volume projection, the secret size limit, ARM
+   secret ordering, and init-before-main ordering on restart.
+4. Production freshness: `serving_freshness_unproven` stays.
+5. Cross-client isolation, crash or power-loss durability, and cleanup of a
+   sealed leftover.
+6. **Encrypted archive startup prerequisite.** An installed encrypted writer
+   started with `--archive-policy-file` still refuses
+   `encrypted_cloud_backup_unqualified` at startup (see above). That keyed
+   archive work is separate and is not enabled here.
+
+OD-002, `update_fence_unproven`, `reader_enrollment_unproven`,
+`projection_freshness_unproven` and the missing production evidence providers are
+unchanged.

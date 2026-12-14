@@ -1790,7 +1790,7 @@ pub(super) async fn operation_deliver_writer_key(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] [--validator-signer-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | seed-writer --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; deliver-writer-key creates the deployment's linked writer once with its retained seed key as its one ACA secret, only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; seed-writer seeds the deployment's linked encrypted create under the locked admin directory and publishes it to the writer destination its profile configures, which deliver-writer-key requires first (while a server holds the admin directory, both run in process through its admin routes POST /v1/admin/tenant-deployment-operations/<operation>/seed-writer and /deliver-writer-key instead); ready publishes only the create's pending validation admission, proves its bound writer's readiness (an encrypted create's only on the key deliver-writer-key delivered for its published seed) and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | seed-install --operation <id> | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] [--validator-signer-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | seed-writer --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; seed-install is the fixed verb of the generated installer init container only: it verifies the delivered bundle with VLITE_ENCRYPTION_KEY_HEX and places its seed create-only at the writer's /data/vectors.vlite (Linux only; no admin directory); deliver-writer-key creates the deployment's linked writer once with its retained seed key as an ACA secret (and, when its profile carries the generated seed installer, the published seed as an install bundle secret), only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; seed-writer seeds the deployment's linked encrypted create under the locked admin directory and publishes it to the writer destination its profile configures, which deliver-writer-key requires first (while a server holds the admin directory, both run in process through its admin routes POST /v1/admin/tenant-deployment-operations/<operation>/seed-writer and /deliver-writer-key instead); ready publishes only the create's pending validation admission, proves its bound writer's readiness (an encrypted create's only on the key deliver-writer-key delivered for its published seed) and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -2612,6 +2612,11 @@ pub(super) fn run(
 /// The transport refuses (`create_primitive_unproven`) unless the preflight
 /// record under the locked admin directory declares an isolation boundary a
 /// live RBAC read proves, with the writer inside it; nothing is then sent.
+/// A profile with the generated seed installer also receives the published
+/// seed as its operation-bound install bundle secret, only under the claim
+/// that seeded the create and once that install is recorded as its fenced
+/// journal step; the installer's run is not observed here and proves no
+/// OD-002/OD-006 authority.
 fn deliver_writer_key(
     deployments: &Deployments,
     log: Option<&audit::Log>,
@@ -2637,6 +2642,22 @@ fn deliver_writer_key(
         .bodies()
         .get(&writer)
         .ok_or_else(|| invalid("the linked create has no writer body"))?;
+    // Delivery takes no claim of its own: it acts only under the claim that
+    // seeded the create ([`seed_writer`]'s, still current), never one it
+    // could win from another attempt. Nothing, not even a token, is
+    // requested without it.
+    let journal = deployments.ops.journal(&intent.operation_id)?;
+    if journal.attempt.as_deref() != Some(SEED_ATTEMPT) || super::recorded_seed(&journal).is_none()
+    {
+        return Err(conflict(
+            "seed_install_unauthorized",
+            "the create is not held by the claim that seeded it; nothing is sent",
+        ));
+    }
+    let fence = super::Fence {
+        attempt: SEED_ATTEMPT.to_owned(),
+        epoch: journal.fence,
+    };
     let client =
         super::worker::delivery_arm(client_id, directory, &intent.operation_id, &writer, body)?;
     let owner = format!("{}:{}", super::aca::OWNER_TAG, intent.tenant_id);
@@ -2644,6 +2665,7 @@ fn deliver_writer_key(
     let outcome = deliver(
         &deployments.ops,
         deployment,
+        &fence,
         || deployments.custody(),
         deployments.handoff()?,
         &transport,
@@ -2701,8 +2723,9 @@ const SEED_ATTEMPT: &str = "admin-seed";
 /// the writer and storage its accepted profile configures. It claims the
 /// operation as [`SEED_ATTEMPT`] (refused while any other attempt holds
 /// it) and keeps every admission, replay and unknown-outcome rule of
-/// [`super::seed::seed_writer`]. It sends nothing to ARM: installation into
-/// the writer's mount (OD-002) and activation stay refused.
+/// [`super::seed::seed_writer`]. It sends nothing to ARM and installs
+/// nothing: the generated installer receives the seed only through
+/// [`deliver_writer_key`], and OD-002 and activation stay refused.
 fn seed_writer(
     deployments: &Deployments,
     log: Option<&audit::Log>,
@@ -3309,6 +3332,11 @@ pub(super) fn tenant_deployment_command_to(
     {
         return app_names(rest);
     }
+    if let Some((verb, rest)) = args.split_first()
+        && verb == "seed-install"
+    {
+        return seed_install(rest);
+    }
     let mut ran = false;
     let result = command_to(args, out, &mut ran);
     if let (Err(error), Some(lined), false) = (&result, Lined::of(args), ran) {
@@ -3356,6 +3384,47 @@ fn app_names(args: &[OsString]) -> Result<Value, String> {
         "operation_id": id,
         "apps": apps,
         "seed_key_reference": seed,
+    }))
+}
+
+/// `seed-install --operation <id>`: the fixed verb of the generated seed
+/// installer init container ([`aca::seed_install_init`]). It reads the
+/// delivered bundle and key from its own fixed mount and environment and
+/// places the verified seed create-only at the writer's database path
+/// ([`seed::install::install`]). It reads no admin directory and claims no
+/// authority: running it is not OD-002 or OD-006 approval.
+fn seed_install(args: &[OsString]) -> Result<Value, String> {
+    use crate::server::gateway_mode::{flags, utf8};
+    let usage = |detail: &str| format!("invalid_arguments: {detail}; usage: {USAGE}");
+    let mut values = flags(args, &["--operation"], USAGE)?;
+    let operation = values
+        .remove("--operation")
+        .map(|value| utf8("--operation", value))
+        .transpose()?
+        .ok_or_else(|| usage("--operation is required"))?;
+    if !is_hex(&operation, 32) {
+        return Err(usage("--operation must be 32 lowercase hex characters"));
+    }
+    let key = std::env::var("VLITE_ENCRYPTION_KEY_HEX").unwrap_or_default();
+    let result = seed::install::install(
+        std::path::Path::new(seed::install::BUNDLE_PATH),
+        std::path::Path::new(seed::install::DATA_DIR),
+        std::path::Path::new(seed::install::DATABASE_PATH),
+        &operation,
+        &key,
+    );
+    crate::crypto::wipe(&mut key.into_bytes());
+    let installed = result.map_err(|error| format!("{}: {}", error.code, error.message))?;
+    Ok(json!({
+        "placement": match installed.outcome {
+            seed::install::Outcome::Placed(seed::Placement::Created) => "created",
+            seed::install::Outcome::Placed(seed::Placement::Matched) => "matched",
+            seed::install::Outcome::Restarted => "restarted",
+        },
+        "operation_id": installed.receipt.operation_id,
+        "lineage": installed.receipt.lineage,
+        "database_digest": installed.receipt.database_digest,
+        "completion_digest": installed.completion_digest,
     }))
 }
 
@@ -6927,7 +6996,48 @@ mod tests {
             );
         }
         assert!(
-            USAGE.contains("| app-names --key <key> --labels <label,...> [--principal <actor>] |")
+            USAGE.contains("| app-names --key <key> --labels <label,...> [--principal <actor>] | seed-install --operation <id> |")
+        );
+    }
+
+    /// `seed-install` takes exactly one lowercase 32-hex `--operation` and
+    /// no store or admin flag; a well-formed line reaches only the
+    /// installer, which refuses here (no delivered bundle mount) by code.
+    #[test]
+    fn cli_seed_install_takes_only_its_operation() {
+        let args = |line: &[&str]| line.iter().map(OsString::from).collect::<Vec<_>>();
+        let operation = "0123456789abcdef0123456789abcdef";
+        let upper = operation.to_ascii_uppercase();
+        for refused in [
+            &["seed-install"][..],
+            &["seed-install", "--operation"],
+            &["seed-install", "--operation", &operation[1..]],
+            &["seed-install", "--operation", &upper],
+            &["seed-install", "--operation", operation, "--admin-dir", "x"],
+            &[
+                "seed-install",
+                "--operation",
+                operation,
+                "--operation",
+                operation,
+            ],
+        ] {
+            let error = command_line(&args(refused)).unwrap_err();
+            assert!(
+                error.starts_with("invalid_arguments"),
+                "{refused:?}: {error}"
+            );
+        }
+        let error = command_line(&args(&["seed-install", "--operation", operation])).unwrap_err();
+        assert!(
+            [
+                "seed_install_unavailable",
+                "seed_install_bundle_invalid",
+                "seed_key_unavailable"
+            ]
+            .iter()
+            .any(|code| error.starts_with(code)),
+            "{error}"
         );
     }
 

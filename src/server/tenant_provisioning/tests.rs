@@ -4199,6 +4199,7 @@ mod epic_004 {
             validation,
             authenticated,
             None,
+            |_, _| panic!("a plaintext create observes no install"),
         )
     }
 
@@ -4324,6 +4325,99 @@ mod epic_004 {
             signer: crate::server::principal_envelope::tests::signer(kid, 7),
             lifetime_ms: 30_000,
             required: true,
+        }
+    }
+
+    /// The installer's completion is observed only through the validator's
+    /// authenticated `GET /v1/collections` on the served writer, and only an
+    /// exact completion on the seed's lineage is admitted; every other
+    /// answer refuses `seed_install_unobserved`.
+    #[test]
+    fn install_observation_admits_only_the_exact_completion_on_the_seed_lineage() {
+        use crate::server::principal_envelope::{Policy, Verifier};
+        use base64::Engine;
+        let kid = ValidatorSigner::kid_for(T);
+        let validation = validator_signer(&kid);
+        let mut grant = credentials::Grant::for_user(
+            "validatorabc".into(),
+            "v".into(),
+            Some(T.into()),
+            &[credentials::Op::Read],
+            0x1234,
+            u64::MAX / 2,
+        );
+        grant.api_credential = true;
+        let served = Served::for_test("writer-t.internal", 1);
+        let expected = b"exact completion".to_vec();
+        let report = |completion: &[u8], lineage: u64| {
+            json!({"seed_install": {
+                "completion_base64": base64::prelude::BASE64_STANDARD.encode(completion),
+                "database_lineage": lineage,
+            }})
+        };
+        let observe = |answer: Result<(u16, Value), String>| {
+            served.observe_install(
+                &validation,
+                &grant,
+                &format!("backend-{T}"),
+                3,
+                NOW,
+                &expected,
+                7,
+                |url, envelope| {
+                    assert_eq!(url.as_str(), "https://writer-t.internal/v1/collections");
+                    let verifier = Verifier::new(
+                        vec![(kid.clone(), validation.signer.public_key())],
+                        Policy {
+                            audience: format!("backend-{T}"),
+                            tenant: Some(T.into()),
+                            skew_ms: 1_000,
+                            max_lifetime_ms: 60_000,
+                            minimum_generation: 3,
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(verifier.verify(envelope, NOW).unwrap().id, "validatorabc");
+                    answer
+                },
+            )
+        };
+
+        observe(Ok((200, report(&expected, 7)))).unwrap();
+
+        let mut edited = expected.clone();
+        edited[0] ^= 1;
+        let mut extended = expected.clone();
+        extended.push(b'x');
+        let mut no_lineage = report(&expected, 7);
+        no_lineage["seed_install"]
+            .as_object_mut()
+            .unwrap()
+            .remove("database_lineage");
+        let refused = [
+            Ok((200, json!({"lineage": 7}))),
+            Ok((200, report(&edited, 7))),
+            Ok((200, report(&extended, 7))),
+            Ok((200, report(&expected[1..], 7))),
+            Ok((200, report(&expected, 8))),
+            Ok((200, no_lineage)),
+            Ok((
+                200,
+                json!({"seed_install": {"completion_base64": "not base64!", "database_lineage": 7}}),
+            )),
+            Ok((200, report(&expected, 7)["seed_install"].clone())),
+            Ok((401, Value::Null)),
+            Ok((503, report(&expected, 7))),
+            Err("unavailable".to_string()),
+        ];
+        for answer in refused {
+            let shown = format!("{answer:?}");
+            let error = observe(answer).unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::SERVICE_UNAVAILABLE, "seed_install_unobserved"),
+                "{shown}"
+            );
         }
     }
 

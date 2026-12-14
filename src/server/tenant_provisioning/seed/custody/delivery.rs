@@ -4,8 +4,12 @@
 //! (digest-pinned image, explicit command and args, sole key input) plus
 //! exactly one ACA app secret `{name, value}`, the shape of the existing
 //! app-secret contract (`secret-application.ps1`), sent only after the app
-//! reads absent. A value-free intent is created before the body exists; once
-//! it exists the key is never sent again, only the app is read back.
+//! reads absent. A body carrying the generated seed installer
+//! ([`aca::seed_install_operation`]) receives a second secret: the
+//! operation-bound install bundle ([`seed::install::bundle`]) its init
+//! container verifies and places before the writer starts. A value-free
+//! intent (binding the bundle's digest) is created before the body exists;
+//! once it exists the key is never sent again, only the app is read back.
 //!
 //! Delivery follows `seed-writer`: nothing is read or sent until the exact
 //! seed for this writer is published to its configured storage and still
@@ -30,7 +34,7 @@ use reqwest::{Method, Url};
 pub(in crate::server::tenant_provisioning) const BASE: &str = "https://management.azure.com";
 pub(in crate::server::tenant_provisioning) const API_VERSION: &str = "2026-07-01";
 const INTENT: &str = "writer-key-delivery.json";
-const SCHEMA: &str = "vlite.writer-key-delivery/2";
+const SCHEMA: &str = "vlite.writer-key-delivery/3";
 
 /// Seals [`Transport`]: only the bound production adapter and test
 /// recordings implement it.
@@ -145,8 +149,18 @@ fn observe(arm: &dyn Transport, url: &Url) -> Option<Option<Value>> {
     }
 }
 
+/// The secret names a delivery sends: the key, then the install bundle of
+/// a body carrying the generated installer.
+fn secret_names<'a>(name: &'a str, bundle: Option<&'a str>) -> Value {
+    match bundle {
+        None => json!([{"name": name}]),
+        Some(bundle) => json!([{"name": name}, {"name": bundle}]),
+    }
+}
+
 /// The live app carries the operation's owner, the bound environment and
-/// the retained launch, and names the key secret exactly once.
+/// the retained launch (its generated installer, if any, included), and
+/// names exactly the delivered secrets.
 fn bound(
     found: &Value,
     body: &Value,
@@ -154,6 +168,7 @@ fn bound(
     owner: &str,
     environment: &str,
     name: &str,
+    bundle: Option<&str>,
 ) -> bool {
     let live = environments(found);
     found
@@ -164,10 +179,9 @@ fn bound(
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("Microsoft.App/containerApps"))
-        && found.pointer("/properties/configuration/secrets") == Some(&json!([{"name": name}]))
-        && found
-            .pointer("/properties/template/initContainers")
-            .is_none()
+        && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, bundle))
+        && found.pointer("/properties/template/initContainers")
+            == body.pointer("/properties/template/initContainers")
         && found.pointer("/properties/template/volumes")
             == body.pointer("/properties/template/volumes")
         && digest::observed_digest(body, found) == digest::config_digest(body)
@@ -184,10 +198,15 @@ fn bound(
 
 /// Delivers the retained original to the writer linked to `deployment`, at
 /// most once. Only the locked admin's `custody` can supply the original;
-/// the caller supplies no body, name or value.
+/// the caller supplies no body, name or value. `fence` must still hold the
+/// open operation (the claim that seeded it) before anything is recorded,
+/// written or sent; a generated installer's install is first recorded
+/// as a fenced journal step ([`seed::install::authorize`]) and settled to
+/// the delivered bundle only on the writer's bound readback.
 pub(in crate::server::tenant_provisioning) fn deliver(
     ops: &Operations,
     deployment: &str,
+    fence: &Fence,
     custody: impl FnOnce() -> Result<Directory, ApiError>,
     handoff: &seed::Handoff,
     arm: &dyn Transport,
@@ -205,11 +224,31 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         [one] => one,
         _ => return Err(launch()),
     };
+    // A generated installer must be this create's own; its bundle secret
+    // and Secret volume are then the only additions admitted.
+    let bundle_name = match aca::seed_install_operation(body) {
+        None => None,
+        Some(op) if op == intent.operation_id => {
+            Some(aca::seed_bundle_name(&op).ok_or_else(launch)?)
+        }
+        Some(_) => return Err(launch()),
+    };
+    let screened = aca::without_seed_install_volume(body);
     let mut secrets = Vec::new();
-    if refs(body, &mut secrets).is_none()
-        || secrets != [name]
+    // The key is referenced once by the writer (and once more by a
+    // generated installer); the bundle only by the installer's volume.
+    let mut wanted = vec![name];
+    if let Some(bundle) = bundle_name.as_deref() {
+        wanted.extend([name, bundle]);
+    }
+    wanted.sort_unstable();
+    let refs_ok = refs(body, &mut secrets).is_some() && {
+        secrets.sort_unstable();
+        secrets == wanted
+    };
+    if !refs_ok
         || body.pointer("/properties/configuration/secrets").is_some()
-        || body
+        || screened
             .pointer("/properties/template/volumes")
             .is_some_and(|v| {
                 !v.as_array().is_some_and(|volumes| {
@@ -248,6 +287,27 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         Err(e) if e.code == "seed_handoff_unpublished" => return Err(unstaged()),
         Err(e) => return Err(e),
     };
+    // Everything above only reads; nothing is recorded, written or sent
+    // unless the caller still holds the operation's claim.
+    ops.holds(&intent.operation_id, fence)?;
+    let step = match bundle_name {
+        None => None,
+        Some(_) => Some(
+            match seed::install::authorize(
+                ops,
+                fence,
+                &intent.operation_id,
+                &staged.destination.writer,
+                &staged.receipt,
+            )? {
+                Decision::Dispatch(n) | Decision::Reconcile(n) | Decision::Settled(n) => n,
+            },
+        ),
+    };
+    let bundle = bundle_name
+        .as_ref()
+        .map(|_| seed::install::bundle(ops, handoff, &intent.operation_id))
+        .transpose()?;
     let owner = format!("{}:{}", aca::OWNER_TAG, intent.tenant_id);
     let mut url = Url::parse(&format!("{BASE}{writer}")).map_err(|_| launch())?;
     url.query_pairs_mut()
@@ -266,6 +326,8 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         "seed_lineage": staged.receipt.lineage,
         "seed_digest": staged.receipt.database_digest,
         "handoff_destination_digest": staged.destination_digest,
+        "bundle_name": bundle_name,
+        "bundle_digest": bundle.as_deref().map(sha256_hex),
     }))
     .map_err(|_| mismatch())?;
     let key = ops.name(&intent.operation_id, INTENT);
@@ -275,7 +337,25 @@ pub(in crate::server::tenant_provisioning) fn deliver(
             return Err(mismatch());
         }
         match observe(arm, &url).ok_or_else(unconfirmed)? {
-            Some(found) if bound(&found, body, writer, &owner, environment, name) => {
+            Some(found)
+                if bound(
+                    &found,
+                    body,
+                    writer,
+                    &owner,
+                    environment,
+                    name,
+                    bundle_name.as_deref(),
+                ) =>
+            {
+                if let (Some(n), Some(bundle)) = (step, bundle.as_deref()) {
+                    ops.settle_fenced(
+                        &intent.operation_id,
+                        fence,
+                        n,
+                        &seed::install::observed(bundle),
+                    )?;
+                }
                 Ok(Delivery::NamesPresent)
             }
             Some(_) => Err(target()),
@@ -291,10 +371,18 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     if !ops.create(&key, &record)? {
         return reconcile();
     }
-    match original.create_writer(arm, url, body, name, &owner) {
+    let install = bundle_name.as_deref().zip(bundle.as_deref());
+    match original.create_writer(arm, url, body, name, install, &owner) {
         Ok(reply) if (200..300).contains(&reply.status) => Ok(Delivery::Dispatched),
         _ => Err(unconfirmed()),
     }
+}
+
+pub(in crate::server::tenant_provisioning) fn install_unproven() -> ApiError {
+    conflict(
+        "seed_install_unproven",
+        "the writer's seed install is not recorded under the operation's claim and settled to its delivered bundle",
+    )
 }
 
 pub(in crate::server::tenant_provisioning) fn provenance_unproven() -> ApiError {
@@ -318,6 +406,10 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
     owner: String,
     environment: String,
     secret_name: String,
+    bundle_name: Option<String>,
+    /// For a generated installer's create: the exact completion receipt
+    /// its writer must report for the authorized install.
+    completion: Option<Vec<u8>>,
     pub(in crate::server::tenant_provisioning) seed: Seed,
 }
 
@@ -335,6 +427,14 @@ impl KeyProvenance {
             && self.seed == *seed
     }
 
+    /// The completion receipt (exact bytes) and database lineage the live
+    /// writer must report, for a create with a generated installer.
+    pub(in crate::server::tenant_provisioning) fn completion(&self) -> Option<(&[u8], u64)> {
+        self.completion
+            .as_deref()
+            .map(|bytes| (bytes, self.seed.lineage))
+    }
+
     /// The live readback `app` is the delivered writer on its retained
     /// launch, naming exactly the one key secret.
     pub(in crate::server::tenant_provisioning) fn observed(&self, app: &Value) -> bool {
@@ -345,6 +445,7 @@ impl KeyProvenance {
             &self.owner,
             &self.environment,
             &self.secret_name,
+            self.bundle_name.as_deref(),
         )
     }
 }
@@ -401,6 +502,23 @@ pub(in crate::server::tenant_provisioning) fn provenance(
         Err(e) if e.code == "seed_handoff_unpublished" => return Err(provenance_unproven()),
         Err(e) => return Err(e),
     };
+    // A generated installer's bundle must be the one recorded: rebuilt from
+    // the published seed, it hashes to the recorded digest.
+    let bundle_name = match aca::seed_install_operation(body) {
+        None => None,
+        Some(op) if op == operation_id => aca::seed_bundle_name(&op),
+        Some(_) => return Err(provenance_unproven()),
+    };
+    let rebuilt = match &bundle_name {
+        None => None,
+        Some(_) => Some(seed::install::bundle(ops, handoff, operation_id)?),
+    };
+    let bundle_digest = rebuilt.as_deref().map(sha256_hex);
+    if record.get("bundle_name") != Some(&json!(bundle_name))
+        || record.get("bundle_digest") != Some(&json!(bundle_digest))
+    {
+        return Err(provenance_unproven());
+    }
     if !manifest.destination.writer.eq_ignore_ascii_case(writer)
         || record.get("seed_lineage") != Some(&json!(manifest.receipt.lineage))
         || text("seed_digest") != manifest.receipt.database_digest
@@ -408,13 +526,32 @@ pub(in crate::server::tenant_provisioning) fn provenance(
     {
         return Err(provenance_unproven());
     }
+    // The install was authorized under the operation's claim: readiness
+    // must then observe exactly its completion from the live writer. The
+    // step's ARM settlement is delivery evidence only and is not required
+    // (the writer may report its completion before any readback).
+    let completion = match &rebuilt {
+        None => None,
+        Some(bundle) => Some(
+            seed::install::expected_completion(
+                &ops.journal(operation_id)?,
+                operation_id,
+                writer,
+                &manifest.receipt,
+                bundle,
+            )
+            .ok_or_else(install_unproven)?,
+        ),
+    };
     Ok(Some(KeyProvenance {
+        completion,
         operation_id: intent.operation_id.clone(),
         writer: writer.to_owned(),
         body: body.clone(),
         owner: format!("{}:{}", aca::OWNER_TAG, intent.tenant_id),
         environment: environment.to_owned(),
         secret_name: secret_name.to_owned(),
+        bundle_name,
         seed: manifest.receipt.seed(),
     }))
 }
@@ -428,13 +565,18 @@ impl Original {
         url: Url,
         body: &Value,
         name: &str,
+        install: Option<(&str, &[u8])>,
         owner: &str,
     ) -> Result<Reply, ApiError> {
         let mut body = body.clone();
         body["tags"][aca::OWNER_TAG] = json!(owner);
+        let mut secrets = vec![json!({"name": name, "value": "0".repeat(64)})];
+        if let Some((bundle, bytes)) = install {
+            let value = std::str::from_utf8(bytes).map_err(|_| refused())?;
+            secrets.push(json!({"name": bundle, "value": value}));
+        }
         // Size the buffer first so serialization never reallocates the key.
-        body["properties"]["configuration"]["secrets"] =
-            json!([{"name": name, "value": "0".repeat(64)}]);
+        body["properties"]["configuration"]["secrets"] = Value::Array(secrets);
         let size = serde_json::to_vec(&body).map_err(|_| refused())?.len();
         let mut encoded = self.encoded();
         let value = String::from_utf8(encoded.to_vec()).map_err(|_| refused());
