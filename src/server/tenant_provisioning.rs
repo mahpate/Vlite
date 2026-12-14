@@ -2463,6 +2463,34 @@ impl Served {
                 format!("the writer did not authenticate the validator ({why})"),
             )
         };
+        let (url, token) = self
+            .envelope(
+                validation,
+                grant,
+                audience,
+                published,
+                now,
+                "/v1/collections",
+            )
+            .map_err(refused)?;
+        match get(&url, &token) {
+            Ok(200) => Ok(()),
+            Ok(status) => Err(refused(format!("http_{status}"))),
+            Err(why) => Err(refused(why)),
+        }
+    }
+
+    /// One validator envelope for `grant` at `audience` (see
+    /// [`Self::authenticate`]) and the served writer's URL of `path`.
+    fn envelope(
+        &self,
+        validation: &ValidatorSigner,
+        grant: &credentials::Grant,
+        audience: &str,
+        published: u64,
+        now: u64,
+        path: &str,
+    ) -> Result<(reqwest::Url, String), String> {
         let claims = crate::server::principal_envelope::Claims {
             aud: audience.to_owned(),
             iat: now,
@@ -2470,17 +2498,91 @@ impl Served {
             generation: self.minimum.max(published),
             principal: credentials::Principal::of(grant),
         };
-        let token = validation
-            .signer
-            .sign(&claims)
-            .map_err(|why| refused(why.into()))?;
-        let url = reqwest::Url::parse(&format!("https://{}/v1/collections", self.fqdn))
-            .map_err(|_| conflict("served_endpoint_unproven", "the writer FQDN is not a URL"))?;
-        match get(&url, &token) {
-            Ok(200) => Ok(()),
-            Ok(status) => Err(refused(format!("http_{status}"))),
-            Err(why) => Err(refused(why)),
+        let token = validation.signer.sign(&claims).map_err(String::from)?;
+        let url = reqwest::Url::parse(&format!("https://{}{path}", self.fqdn))
+            .map_err(|_| "fqdn_invalid".to_owned())?;
+        Ok((url, token))
+    }
+
+    /// Observes the generated installer's completion on the live writer:
+    /// the validator's authenticated `GET https://<served fqdn>/v1/database`
+    /// (by `get`, see [`Self::info_get`]) must answer 200 with a
+    /// `seed_install` report whose completion is exactly `expected` (the
+    /// journal's authorized install of the delivered bundle) on a database
+    /// whose live handle shows `lineage` (the seed's). Anything else refuses
+    /// `seed_install_unobserved`. Nothing is recorded: every readiness
+    /// observes it anew.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_install(
+        &self,
+        validation: &ValidatorSigner,
+        grant: &credentials::Grant,
+        audience: &str,
+        published: u64,
+        now: u64,
+        expected: &[u8],
+        lineage: u64,
+        get: impl FnOnce(&reqwest::Url, &str) -> Result<(u16, Value), String>,
+    ) -> Result<(), ApiError> {
+        let refused = |why: String| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "seed_install_unobserved",
+                format!(
+                    "the live writer did not report this operation's authorized seed install completion ({why})"
+                ),
+            )
+        };
+        let (url, token) = self
+            .envelope(validation, grant, audience, published, now, "/v1/database")
+            .map_err(refused)?;
+        let body = match get(&url, &token) {
+            Ok((200, body)) => body,
+            Ok((status, _)) => return Err(refused(format!("http_{status}"))),
+            Err(why) => return Err(refused(why)),
+        };
+        let report = body
+            .get("seed_install")
+            .ok_or_else(|| refused("unreported".into()))?;
+        let completion = report
+            .get("completion_base64")
+            .and_then(Value::as_str)
+            .and_then(|text| base64::Engine::decode(&base64::prelude::BASE64_STANDARD, text).ok());
+        if completion.as_deref() != Some(expected)
+            || report.get("database_lineage").and_then(Value::as_u64) != Some(lineage)
+        {
+            return Err(refused("mismatched".into()));
         }
+        Ok(())
+    }
+
+    /// The production read for [`Self::observe_install`]: one HTTPS GET of
+    /// exactly `url` (`/v1/database`) with the envelope in
+    /// [`principal_envelope::HEADER`] (never a redirect, nothing retried),
+    /// 10-second limit; the status and, for a 200, at most 64 KiB of JSON.
+    ///
+    /// [`principal_envelope::HEADER`]: crate::server::principal_envelope::HEADER
+    pub(super) fn info_get(url: &reqwest::Url, envelope: &str) -> Result<(u16, Value), String> {
+        if url.scheme() != "https" || url.path() != "/v1/database" || url.query().is_some() {
+            return Err("url_invalid".into());
+        }
+        let http = crate::server::cloud_backup::azure::client(false).map_err(|_| "client")?;
+        let response = http
+            .get(url.clone())
+            .header(crate::server::principal_envelope::HEADER, envelope)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .map_err(|_| "unavailable")?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Ok((status, Value::Null));
+        }
+        let body = crate::server::cloud_backup::azure::read_limited(response, 64 * 1024)
+            .map_err(|_| "body_unreadable")?;
+        Ok((
+            200,
+            serde_json::from_slice(&body).map_err(|_| "unparseable")?,
+        ))
     }
 
     /// The production read for [`Self::authenticate`]: one HTTPS GET of
@@ -2689,6 +2791,7 @@ fn ready_create(
     validation: Option<&ValidatorSigner>,
     get_authenticated: impl FnOnce(&reqwest::Url, &str) -> Result<u16, String>,
     provenance: Option<&seed::custody::delivery::KeyProvenance>,
+    get_info: impl FnOnce(&reqwest::Url, &str) -> Result<(u16, Value), String>,
 ) -> Result<(Proof, Route), ApiError> {
     if intent.kind() != Kind::Create {
         return Err(invalid("only a create operation proves readiness"));
@@ -2753,6 +2856,28 @@ fn ready_create(
     )?;
     if !launched {
         return Err(seed::custody::delivery::provenance_unproven());
+    }
+    // A writer installed by the generated init container is ready only once
+    // the live writer reports that operation's exact authorized completion
+    // on the database it opened; ARM delivery alone never proves it.
+    if let Some((expected, lineage)) = provenance.and_then(|p| p.completion()) {
+        let validation = validation.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "seed_install_unobserved",
+                "observing the seed install completion needs the tenant's validator signer",
+            )
+        })?;
+        served.observe_install(
+            validation,
+            &grant,
+            audience,
+            projection_generation,
+            wall(),
+            expected,
+            lineage,
+            get_info,
+        )?;
     }
     let authenticated = match validation {
         None => false,
@@ -3545,6 +3670,22 @@ pub(in crate::server) use transfer::TransferLanded;
 pub(in crate::server) mod landed_fixture;
 
 pub(in crate::server) use seed::no_readers_authorization::AbsentSeedApproval;
+
+/// What the writer reports on its authenticated database information of a
+/// generated seed install into the database it serves (opened at the
+/// installer's fixed path, which the admitted writer argument pins), from
+/// the live handle's `lineage` and encryption; see
+/// [`seed::install::seed_install_report`]. `None` reports nothing.
+pub(in crate::server) fn seed_install_report(
+    lineage: Option<u64>,
+    encrypted: bool,
+) -> Option<Value> {
+    seed::install::seed_install_report(
+        std::path::Path::new(seed::install::DATABASE_PATH),
+        lineage,
+        encrypted,
+    )
+}
 
 /// DD-009 S5 23(c): one publication of `vlite-server authority seed-publish`,
 /// over the private seed types (S2 owns its parsing and policy admission).

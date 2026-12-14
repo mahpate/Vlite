@@ -5061,12 +5061,15 @@ create-only placement. It adds no service, flag or dependency.
      untouched.
    - After a crash between the claim and the database, a replay of the same
      bundle completes, and identical replay is `Matched`.
-5. **Receipt and readiness lineage.** Only a bound readback settles the step.
-   That readback is GET-only: it needs the exact secret names and the generated
-   init shape on the app. It settles with the observation `bundle sha256:<hex>`.
-   A different observation is `step_conflict`. `provenance()`, which encrypted
-   readiness requires, refuses `seed_install_unproven` until
-   `seed::install::settled` matches this operation, writer, receipt and bundle.
+5. **Receipt and readiness lineage.** Only a bound readback settles the
+   delivery step. That readback is GET-only: it needs the exact secret names
+   and the generated init shape on the app. It settles with the observation
+   `bundle sha256:<hex>`, and a different observation is `step_conflict`.
+   Settlement is **delivery evidence only**; readiness never requires it.
+   `provenance()` refuses `seed_install_unproven` without the journal's
+   authorized step for this operation, writer and receipt, and otherwise
+   derives the exact expected completion bytes
+   (`seed::install::expected_completion`).
 6. **Completion receipt and restart.** After the database is durably placed,
    the installer places `<name>.install-complete.json` with the same sealed
    primitive. Its schema is `vlite.tenant-seed-install-completion/1`, and it
@@ -5088,8 +5091,28 @@ create-only placement. It adds no service, flag or dependency.
    - A different or non-private completion is `seed_install_conflict`.
    - A lineage-changing offline compaction of the writer data is refused on
      restart, by design.
-   - `seed::install::completion_observed` is the control-side check: it is true
-     only for the exact completion bytes of a `settled` step.
+7. **Observed install (2026-12-12).** The writer reports its completion on the
+   authenticated database information (`GET /v1/database`, the `info` hunk in
+   `server.rs`) as `seed_install: {completion_base64, database_lineage}`. It
+   reports only for an encrypted database with a lineage. It reads the receipt
+   beside the generated writer's fixed path `/data/vectors.vlite` (pinned by
+   the admitted writer argv), with the lineage of the handle it actually
+   opened. It reports only a private, single-link, regular, unfollowed file of
+   at most 4 KiB, with the completion schema and that same lineage
+   (`seed::install::seed_install_report`).
+   - `ready_create` observes it after the `launched` check and before the
+     authenticated `/v1/collections` check (`Served::observe_install`). The
+     read is the validator's envelope GET of exactly
+     `https://<served fqdn>/v1/database` (HTTPS only, no redirect or retry,
+     10 s, 64 KiB).
+   - Admission requires a 200 whose completion bytes equal
+     `expected_completion` and whose lineage equals the seed receipt's.
+     Anything else is `seed_install_unobserved` (503): an absent report,
+     edited, truncated or extended bytes, another operation, attempt, step or
+     bundle, another lineage, a non-200, a transport error, or no validator
+     signer.
+   - Nothing is recorded, so there is no settled-before-observation
+     precondition and no journal mutation: every readiness observes again.
 
 ARM/aca admission of the generated shape:
 `arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`
@@ -5104,15 +5127,15 @@ installer.
 **Still unsatisfied (exact authorities, not relaxations):**
 1. Scoped OD-006 approval of this exact init-container shape. `seed_writer`
    still reports `install` refused (OD-002).
-2. **R-INSTALL-RECEIPT-OBSERVATION (partly closed).** The installer now
-   writes a completion receipt, and the control side can check it
-   (`completion_observed`). No writer surface reports it yet: writer `/ready`
-   does not expose it, and that hook belongs to the shared server. Settlement
-   therefore still rests on the ARM readback of the bound launch, which is
-   delivery evidence, not an observed install. Before acceptance, authenticated
-   writer readiness must report the completion bytes, and `provenance()` must
-   require `completion_observed`. A stale ARM actuator is still
-   `update_fence_unproven`.
+2. **R-INSTALL-RECEIPT-OBSERVATION (closed offline, item 7).** Remaining live
+   limits:
+   - The report path is bound by the admitted writer argv, not by file
+     identity of the opened database.
+   - The writer and the init container must run as the same UID for the
+     privacy check.
+   - The validator principal's `default`-collection scope must let `info`
+     answer 200 on a live writer; this is not yet qualified.
+   - A stale ARM actuator is still `update_fence_unproven`.
 3. Live ACA behavior: Secret-volume projection, the secret size limit, ARM
    secret ordering, and init-before-main ordering on restart.
 4. Production freshness: `serving_freshness_unproven` stays.

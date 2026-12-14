@@ -1151,6 +1151,7 @@ mod linux {
                     None,
                     |_, _| panic!("no envelope is presented"),
                     given,
+                    |_, _| panic!("no install is observed"),
                 )
                 .unwrap_err();
                 assert_eq!(error.code, "seed_key_provenance_unproven");
@@ -1307,6 +1308,7 @@ mod linux {
                     None,
                     |_, _| panic!("an unsigned readiness presents no envelope"),
                     Some(&p),
+                    |_, _| panic!("a create without an installer observes no install"),
                 )
             };
 
@@ -1590,13 +1592,22 @@ mod linux {
                     &json!(WRITER.to_ascii_lowercase()),
                 )
             );
-            // Dispatched is not settled: no readiness provenance yet.
+            // Authorized but unsettled, readiness provenance already names
+            // the exact completion the live writer must report: settlement
+            // is not a precondition of observing the install.
+            let receipt = seed::published(&d.ops, handoff, &id).unwrap().receipt;
+            let expected = seed::install::expected_completion(
+                &d.ops.journal(&id).unwrap(),
+                &id,
+                WRITER,
+                &receipt,
+                &bundle,
+            )
+            .unwrap();
+            let unsettled = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
             assert_eq!(
-                provenance(&d.ops, handoff, &id, WRITER)
-                    .map(|_| ())
-                    .unwrap_err()
-                    .code,
-                "seed_install_unproven"
+                unsettled.completion(),
+                Some((expected.as_slice(), receipt.lineage))
             );
             let body: Value =
                 serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
@@ -1618,11 +1629,9 @@ mod linux {
             assert_eq!(intent["bundle_digest"], json!(sha256_hex(&bundle)));
             no_key_stored(&memory, &key);
 
-            // The installer's completion of this bundle, as its writer would
-            // report it. Before settlement it is not observed.
-            let receipt = seed::published(&d.ops, handoff, &id).unwrap().receipt;
+            // The installer of this bundle writes exactly that completion.
             #[cfg(target_os = "linux")]
-            let (_install_dirs, completed) = {
+            let _install_dirs = {
                 let source = seed_tests::private_dir();
                 let path = source.path().join("bundle.json");
                 fs::write(&path, &bundle).unwrap();
@@ -1630,23 +1639,12 @@ mod linux {
                 let target = data.path().join("vectors.vlite");
                 seed::install::install(&path, data.path(), &target, &id, &hex(&key)).unwrap();
                 let completed = fs::read(seed::install::completion_path(&target).unwrap()).unwrap();
-                ((source, data), completed)
+                assert_eq!(completed, expected);
+                (source, data)
             };
-            #[cfg(not(target_os = "linux"))]
-            let completed = Vec::<u8>::new();
-            let observed = |bytes: &[u8]| {
-                seed::install::completion_observed(
-                    &d.ops.journal(&id).unwrap(),
-                    &id,
-                    WRITER,
-                    &receipt,
-                    &bundle,
-                    bytes,
-                )
-            };
-            assert!(!observed(&completed));
 
-            // The writer's bound readback settles the step to this bundle.
+            // The writer's bound readback settles the step to this bundle
+            // (delivery evidence); the expected completion is unchanged.
             let readback = self::arm([found(&live(&body))]);
             assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
             assert_eq!(methods(&readback), ["GET"]);
@@ -1654,21 +1652,22 @@ mod linux {
                 &d.ops.journal(&id).unwrap(),
                 &id,
                 WRITER,
-                &seed::published(&d.ops, handoff, &id).unwrap().receipt,
+                &receipt,
                 &bundle,
             ));
-            // Settled, only the exact completion of this install is observed.
-            #[cfg(target_os = "linux")]
-            {
-                assert!(observed(&completed));
-                let mut edited = completed.clone();
-                let last = edited.len() - 2;
-                edited[last] ^= 1;
-                assert!(!observed(&edited));
-            }
-            assert!(!observed(b""));
-            assert!(!observed(&bundle));
             let p = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
+            assert_eq!(p.completion(), Some((expected.as_slice(), receipt.lineage)));
+            // Another writer's install has no authorized completion.
+            assert!(
+                seed::install::expected_completion(
+                    &d.ops.journal(&id).unwrap(),
+                    &id,
+                    &format!("{WRITER}2"),
+                    &receipt,
+                    &bundle,
+                )
+                .is_none()
+            );
             assert!(p.observed(&live(&body)));
             let mut key_only = live(&body);
             key_only["properties"]["configuration"]["secrets"]

@@ -407,6 +407,9 @@ pub(in crate::server::tenant_provisioning) struct KeyProvenance {
     environment: String,
     secret_name: String,
     bundle_name: Option<String>,
+    /// For a generated installer's create: the exact completion receipt
+    /// its writer must report for the authorized install.
+    completion: Option<Vec<u8>>,
     pub(in crate::server::tenant_provisioning) seed: Seed,
 }
 
@@ -422,6 +425,14 @@ impl KeyProvenance {
         self.operation_id == operation_id
             && self.writer.eq_ignore_ascii_case(writer_app)
             && self.seed == *seed
+    }
+
+    /// The completion receipt (exact bytes) and database lineage the live
+    /// writer must report, for a create with a generated installer.
+    pub(in crate::server::tenant_provisioning) fn completion(&self) -> Option<(&[u8], u64)> {
+        self.completion
+            .as_deref()
+            .map(|bytes| (bytes, self.seed.lineage))
     }
 
     /// The live readback `app` is the delivered writer on its retained
@@ -515,20 +526,25 @@ pub(in crate::server::tenant_provisioning) fn provenance(
     {
         return Err(provenance_unproven());
     }
-    // The install was authorized under the operation's claim and settled
-    // to exactly this bundle on the writer's bound readback.
-    if let Some(bundle) = &rebuilt
-        && !seed::install::settled(
-            &ops.journal(operation_id)?,
-            operation_id,
-            writer,
-            &manifest.receipt,
-            bundle,
-        )
-    {
-        return Err(install_unproven());
-    }
+    // The install was authorized under the operation's claim: readiness
+    // must then observe exactly its completion from the live writer. The
+    // step's ARM settlement is delivery evidence only and is not required
+    // (the writer may report its completion before any readback).
+    let completion = match &rebuilt {
+        None => None,
+        Some(bundle) => Some(
+            seed::install::expected_completion(
+                &ops.journal(operation_id)?,
+                operation_id,
+                writer,
+                &manifest.receipt,
+                bundle,
+            )
+            .ok_or_else(install_unproven)?,
+        ),
+    };
     Ok(Some(KeyProvenance {
+        completion,
         operation_id: intent.operation_id.clone(),
         writer: writer.to_owned(),
         body: body.clone(),

@@ -21,9 +21,8 @@
 //! the bundle and, before the database, places a create-only claim of the
 //! writer's `/data` for exactly this operation, step and bundle
 //! ([`claim_path`]): a mount already claimed by anything else is preserved
-//! and refused with nothing written. Delivery settles the step only on the
-//! writer's bound readback, and readiness requires it settled to exactly the
-//! delivered bundle ([`settled`]).
+//! and refused with nothing written. Delivery settles the step on the
+//! writer's bound readback (delivery evidence only).
 //!
 //! Once the seed is durably in place the installer records a completion
 //! receipt binding the operation, step, writer, bundle and seed
@@ -32,15 +31,20 @@
 //! database is the writer's: a replay never places, rewrites or recreates
 //! it, but admits it only while it still shows this install's identity
 //! (private single-link file, delivered key, pinned configuration, seed
-//! lineage), keeping and refusing anything else. The control side can
-//! check a reported completion exactly ([`completion_observed`]).
+//! lineage), keeping and refusing anything else.
+//!
+//! Readiness observes the install itself, never its ARM delivery: the
+//! writer reports the completion beside the database it opened on its
+//! authenticated database information ([`seed_install_report`]), and the
+//! control side admits only exactly the completion of the journal's
+//! authorized step for the delivered bundle ([`expected_completion`]) with
+//! the seed's lineage on the live handle. The step's settlement on the
+//! writer's bound readback stays delivery evidence and is not required.
 //!
 //! This proves no authority by itself: ACA approving the init container
 //! (OD-006), the mount being the tenant's isolated share (OD-002), live
 //! Secret-volume semantics and a stale ARM actuator (`update_fence_unproven`)
-//! stay open; the claim and completion on `/data` are not observed by the
-//! control side (no writer endpoint reports them), and readiness still
-//! refuses `serving_freshness_unproven`.
+//! stay open, and readiness still refuses `serving_freshness_unproven`.
 use super::*;
 use base64::prelude::BASE64_STANDARD;
 
@@ -144,7 +148,9 @@ pub(in crate::server::tenant_provisioning) fn observed(bundle: &[u8]) -> String 
 }
 
 /// Whether `journal` settled the install of `receipt` into `writer` to
-/// exactly `bundle` (as [`observed`]).
+/// exactly `bundle` (as [`observed`]): delivery evidence of the writer's
+/// bound readback, never proof the installer ran.
+#[cfg(all(test, target_os = "linux"))]
 pub(in crate::server::tenant_provisioning) fn settled(
     journal: &Journal,
     operation_id: &str,
@@ -483,25 +489,64 @@ fn completion(
     .expect("serializing to memory cannot fail")
 }
 
-/// Whether `observed` is exactly the completion receipt of the install of
-/// `receipt` into `writer` that `journal` settled to `bundle` ([`settled`]).
-/// This is the control side's check of a writer-reported completion; no
-/// writer endpoint reports it yet, so readiness cannot use it.
-#[allow(dead_code)]
-pub(in crate::server::tenant_provisioning) fn completion_observed(
+/// The exact completion receipt the install of `receipt` into `writer`,
+/// authorized by `journal`'s step (whatever its settlement), writes for
+/// `bundle`; `None` without that step. Readiness requires the live writer
+/// to report exactly these bytes ([`seed_install_report`]).
+pub(in crate::server::tenant_provisioning) fn expected_completion(
     journal: &Journal,
     operation_id: &str,
     writer: &str,
     receipt: &SeedReceipt,
     bundle: &[u8],
-    observed: &[u8],
-) -> bool {
-    if !settled(journal, operation_id, writer, receipt, bundle) {
-        return false;
+) -> Option<Vec<u8>> {
+    authorization(journal, operation_id, writer, receipt)
+        .map(|(authorized, _)| completion(operation_id, &authorized, bundle, receipt))
+}
+
+/// The largest completion receipt a writer reports.
+const MAX_COMPLETION: u64 = 4 * 1024;
+
+/// What a writer serving the database it opened at `database` (with that
+/// open handle's `lineage` and encryption) reports of its seed install on
+/// its authenticated database information: the exact completion receipt
+/// beside it (a private single-link regular file, never followed, of this
+/// schema and recording that same lineage), base64, with the lineage.
+/// `None` (nothing reported) for a plaintext or lineage-less database or
+/// any other file. The report proves nothing by itself; the control side
+/// admits only the exact receipt of its authorized install
+/// ([`expected_completion`]) for its seed's lineage.
+pub(in crate::server::tenant_provisioning) fn seed_install_report(
+    database: &Path,
+    lineage: Option<u64>,
+    encrypted: bool,
+) -> Option<Value> {
+    let lineage = lineage.filter(|_| encrypted)?;
+    let path = completion_path(database)?;
+    if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
     }
-    authorization(journal, operation_id, writer, receipt).is_some_and(|(authorized, _)| {
-        completion(operation_id, &authorized, bundle, receipt) == observed
-    })
+    let file = open_unfollowed(&path, false).ok()?;
+    let meta = file.metadata().ok()?;
+    let facts = facts(&file).ok()?;
+    if !meta.file_type().is_file()
+        || meta.len() > MAX_COMPLETION
+        || facts.links != 1
+        || facts.private == Some(false)
+    {
+        return None;
+    }
+    let bytes = read_capped(&file, MAX_COMPLETION).ok()??;
+    let recorded: Value = serde_json::from_slice(&bytes).ok()?;
+    if recorded.get("schema")?.as_str()? != COMPLETION_SCHEMA
+        || recorded.get("lineage")?.as_u64()? != lineage
+    {
+        return None;
+    }
+    Some(json!({
+        "completion_base64": BASE64_STANDARD.encode(&bytes),
+        "database_lineage": lineage,
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -716,6 +761,76 @@ mod tests {
             run(bundle.as_bytes(), OP, &key_hex(7)).unwrap_err().code,
             "seed_install_unavailable"
         );
+    }
+
+    /// The writer reports exactly the installed completion of its own
+    /// encrypted database's lineage, and nothing for a plaintext or
+    /// lineage-less database or any other, linked, oversized, public or
+    /// differently recorded file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_writer_reports_only_its_installed_completion() {
+        use std::os::unix::fs::PermissionsExt;
+        let valid = fixture();
+        let lineage = valid["receipt"]["lineage"].as_u64().unwrap();
+        let source = private_dir();
+        let path = source.path().join("bundle.json");
+        std::fs::write(&path, valid.to_string()).unwrap();
+        let data = private_dir();
+        let target = data.path().join("vectors.vlite");
+        install(&path, data.path(), &target, OP, &key_hex(7)).unwrap();
+        let receipt = completion_path(&target).unwrap();
+        let installed = std::fs::read(&receipt).unwrap();
+
+        let report = seed_install_report(&target, Some(lineage), true).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "completion_base64": BASE64_STANDARD.encode(&installed),
+                "database_lineage": lineage,
+            })
+        );
+        assert_eq!(seed_install_report(&target, Some(lineage + 1), true), None);
+        assert_eq!(seed_install_report(&target, Some(lineage), false), None);
+        assert_eq!(seed_install_report(&target, None, true), None);
+        let elsewhere = private_dir();
+        let absent = elsewhere.path().join("vectors.vlite");
+        assert_eq!(seed_install_report(&absent, Some(lineage), true), None);
+
+        // A second link, a symlink, a public file, an oversized or
+        // differently recorded receipt is never reported.
+        let link = elsewhere.path().join("link");
+        std::fs::hard_link(&receipt, &link).unwrap();
+        assert_eq!(seed_install_report(&target, Some(lineage), true), None);
+        std::fs::remove_file(&link).unwrap();
+        assert!(seed_install_report(&target, Some(lineage), true).is_some());
+
+        let write = |bytes: &[u8], mode: u32| {
+            let other = private_dir();
+            let database = other.path().join("vectors.vlite");
+            let file = completion_path(&database).unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let reported = seed_install_report(&database, Some(lineage), true);
+            (other, reported)
+        };
+        assert!(write(&installed, 0o600).1.is_some());
+        assert_eq!(write(&installed, 0o644).1, None);
+        let mut recorded: Value = serde_json::from_slice(&installed).unwrap();
+        recorded["schema"] = json!("vlite.other/1");
+        assert_eq!(write(recorded.to_string().as_bytes(), 0o600).1, None);
+        let mut recorded: Value = serde_json::from_slice(&installed).unwrap();
+        recorded["lineage"] = json!(lineage + 1);
+        assert_eq!(write(recorded.to_string().as_bytes(), 0o600).1, None);
+        let mut padded = installed.clone();
+        padded.resize(MAX_COMPLETION as usize + 1, b' ');
+        assert_eq!(write(&padded, 0o600).1, None);
+        assert_eq!(write(b"not json", 0o600).1, None);
+
+        let other = private_dir();
+        let database = other.path().join("vectors.vlite");
+        std::os::unix::fs::symlink(&receipt, completion_path(&database).unwrap()).unwrap();
+        assert_eq!(seed_install_report(&database, Some(lineage), true), None);
     }
 
     #[cfg(target_os = "linux")]

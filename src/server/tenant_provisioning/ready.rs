@@ -337,6 +337,7 @@ pub(super) fn ready(
         validation.as_ref(),
         Served::authenticated_get,
         provenance.as_ref(),
+        Served::info_get,
     )?;
     let mut report = report(&proof, &route);
     report["validator_key"] = validator_key;
