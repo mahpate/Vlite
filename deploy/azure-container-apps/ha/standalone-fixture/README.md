@@ -605,3 +605,90 @@ Not run on the merge:
 Still unproven or refused: seed installation (OD-002), runtime receipt of the
 key, reader secret delivery, and production activation and freshness
 (`serving_freshness_unproven`).
+
+## Parent acceptance record: restart-free seed publication (257fa324, run b73cd8c9)
+
+The parent session qualified checkpoint
+`257fa324dd5112b827081d510625b3c4da6ed249` on its own. This record is copied
+from the parent handover section "December 14: restart-free seed publication
+independently qualified". I did not rerun any of it, and the files listed are
+in the parent session's files.
+
+**Source tests.** These ran on a clean detached Q: checkout of exactly
+257fa324:
+
+- 39 focused Linux tests passed, 0 failed, 0 ignored.
+- They cover custody, both new Linux tests, readiness and activation
+  composition, and runtime lock and authentication.
+- Full output: `ha-257fa324-parent-runtime-readiness-linux.log`, SHA-256
+  `ff5402160f63137dcd4e27aca4464a44eb85244dd6af57935bc884ceecc482ac`.
+
+The owner's report, including QDW 5976 with exit 0, is kept separately in
+`ha-257fa324-owner-report.json`, SHA-256
+`a1206f6be1269e04400a179a98b0e34db73379af39f3bb210de01eb15be421c9`. That
+report is not an independent rerun, and it is not full logs.
+
+**Image.** The repository Dockerfile built target `api` with these settings:
+
+- `VLITE_IMAGE_TESTS=0`
+- `VLITE_IMAGE_BINS=shipped`
+- the full source revision label
+
+These settings mean the image-build test suite did not run. Pins:
+
+- Image/index: `sha256:908970f51f7e9d3f86692f2a8d1ef4328954919c872e731fd815de1c07c9bcdf`
+- Runtime manifest: `sha256:d7a784c86ed7b77dcd3a6aaebb2ae647e958a5637672fea66b1bde4a4166d9c2`
+- OCI config: `sha256:69eee016bbb567c3baf647cf58caaa84e1ca43df468a1900baf8cd2d5e8c2699`
+- Server binary: `f990eb01df7338e4bb5092dc171cc2e1dbdd0bd29f2741234bfd60de691bea15`
+- Build artifacts: `ha-257fa324-parent-image-build.log` (SHA-256
+  `3db1d3473e3dd8be5a46b20a0a857a61c3b3caf7a86530a1f01565a4891eae02`),
+  `ha-257fa324-parent-image-inspect.json`, `ha-257fa324-parent-image.id` and
+  `ha-257fa324-parent-binary.sha256`.
+
+**Runtime run.** The unchanged isolated runtime fixture passed 47 of 47
+checks in run `b73cd8c9`. It is not a weakened harness: the fixture hash
+(`66e05a79...`) and the imported plumbing hash
+(`eef5a9b874feb858705d882a9f8807671b0e334cd198273622625813d02f7103`) are the
+same as in the 2f1 runtime run that failed first.
+
+What the run showed:
+
+- **Seed publication:** the real authenticated `seed-writer` POST succeeded,
+  and a replay gave the same result.
+- **No restart:** the control container's ID, PID and start time stayed the
+  same at four points: before create, after a refused CLI call, after REST
+  publication, and after the replay.
+- **Request refusals:** both stage routes refused unauthenticated, read-only,
+  unknown-field and operation-mismatch requests.
+- **Key delivery:** without a qualified isolation boundary, it stays refused
+  `create_primitive_unproven`.
+- **CLI:** both standalone CLI verbs still return `admin_dir_busy`.
+- **Secrets:** the original key is retained, and the audit records the
+  authenticated actor. Captured responses, CLI output and the audit contain no
+  key material or bearer tokens.
+
+Evidence:
+
+- `ha-257fa324-control-isolated-runtime.json`: SHA-256
+  `eeeb2a7dccb28b05ac17df9af0704328da4da0f35911f19d077a33e98163ded5`
+- the matching `.log`: SHA-256
+  `85f4f4b4f086d0b769ced39c6a6ca2c8f45299577367b481a008788c4c08e17f`
+
+Cleanup succeeded. The parent checked separately that all session-labelled
+containers and networks, and `/tmp/ha-control-runtime-257fa324-46b476`, are
+gone. No Azure operations were done.
+
+**Scope.** This closes, locally, the restart-free seeding gap shown by the
+9a2132cd baseline. It qualifies only local restart-free seed publication and
+the refusal behavior.
+
+It does not qualify:
+
+- live ARM key delivery
+- validator trust bootstrap
+- reader lifecycle or reader secret delivery
+- writer-mount installation
+- ACA operation
+- the final integrated image
+
+OD-002 and `serving_freshness_unproven` are still enforced.
