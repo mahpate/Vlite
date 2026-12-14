@@ -1231,8 +1231,13 @@ one `worker/readers.rs` Spec literal, `secret_projection::declared`, and tests.
   `/run/vlite-token/backend.token`, and only with that volume. A reader takes
   its token from exactly one source; never also `VLITE_AUTH_TOKEN`.
 - The four projection-witness env values are checked as one binding (deployment
-  grammar, the owned app and the generation) and are excluded from the profile's
-  env.
+  grammar, the owned app and the generation). They are removed only from the
+  copy that `parse_reader` runs the secret screen on; the retained profile and
+  every digest keep the original body, env included.
+- The fixture comparisons in `test.ps1` use `[string]::Equals(..., Ordinal)`.
+  `-ceq` ignores U+00AD and U+200D, so a fixture `backend-token-g7` followed by
+  U+00AD passed. Negative controls append each mark to a fixture secret name and
+  to the app name, and must be refused.
 - The token's secret is named for delivery and staging only, and is outside the
   projection and readiness digests. `ArmClient::stage_reader_secrets` refuses a
   token reference that differs from the delivered token.

@@ -590,16 +590,34 @@ function ConvertTo-SortedJson($Value) {
     }
     return ConvertTo-Json -InputObject $Value -Compress
 }
-foreach ($pair in @(
-    @('volumes', $reader.properties.template.volumes), @('volumeMounts', $readerContainer.volumeMounts),
-    @('args', $readerContainer.args), @('env', $readerContainer.env),
-    @('secrets', @($reader.properties.configuration.secrets.name))
-)) {
-    $actual = ConvertTo-SortedJson @($pair[1])
-    $expected = ConvertTo-SortedJson @($readerFixture[$pair[0]])
-    Assert ($actual -ceq $expected) "Reader $($pair[0]) differs from tests/fixtures/ha/reader-template-g7.json: $actual"
+# -ceq ignores U+00AD/U+200D; the fixture gate must compare ordinally.
+function Test-ReaderFixture($Fixture) {
+    foreach ($pair in @(
+        @('volumes', $reader.properties.template.volumes), @('volumeMounts', $readerContainer.volumeMounts),
+        @('args', $readerContainer.args), @('env', $readerContainer.env),
+        @('secrets', @($reader.properties.configuration.secrets.name))
+    )) {
+        $actual = ConvertTo-SortedJson @($pair[1])
+        $expected = ConvertTo-SortedJson @($Fixture[$pair[0]])
+        if (-not [string]::Equals($actual, $expected, [StringComparison]::Ordinal)) {
+            return "Reader $($pair[0]) differs from tests/fixtures/ha/reader-template-g7.json: $actual"
+        }
+    }
+    if (-not ([string]::Equals($reader.name, $Fixture.app_name, [StringComparison]::Ordinal) -and
+        [string]::Equals($config.DeploymentId, $Fixture.deployment_id, [StringComparison]::Ordinal))) {
+        return 'Reader fixture binding differs.'
+    }
+    return $null
 }
-Assert ($reader.name -ceq $readerFixture.app_name -and $config.DeploymentId -ceq $readerFixture.deployment_id) 'Reader fixture binding differs.'
+$fixtureFailure = Test-ReaderFixture $readerFixture
+Assert ($null -eq $fixtureFailure) "$fixtureFailure"
+foreach ($mark in @([char]0x00AD, [char]0x200D)) {
+    $tampered = $readerFixture.Clone(); $names = @($readerFixture.secrets); $names[-1] = $names[-1] + $mark
+    $tampered.secrets = $names
+    Assert ((Test-ReaderFixture $tampered) -clike 'Reader secrets differs*') "Fixture gate accepts U+$(([int]$mark).ToString('X4')) in a secret name."
+    $tampered = $readerFixture.Clone(); $tampered.app_name = $readerFixture.app_name + $mark
+    Assert ((Test-ReaderFixture $tampered) -ceq 'Reader fixture binding differs.') "Fixture gate accepts U+$(([int]$mark).ToString('X4')) in the app name."
+}
 foreach ($role in @('Gateway', 'Writer', 'Reader')) {
     $template = $templates[$role]
     $props = $template.properties
