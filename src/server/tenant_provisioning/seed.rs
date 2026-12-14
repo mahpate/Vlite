@@ -19,17 +19,24 @@
 //! caller-supplied target path create-only (offline prerequisite only, and
 //! available only on Linux and Windows; it proves no mount, receiver
 //! identity, key authority, fencing or writer authority, and nothing in
-//! production calls it).
+//! production calls it: installation into the writer stays refused, OD-002).
 //!
-//! Not decided here, so callers must supply them and nothing in production
-//! calls this yet:
+//! [`seed_writer`] is the production caller of [`seed_create_from`] and
+//! [`publish_create_from`]: the admin `seed-writer` verb stages the create's
+//! seed under [`custody`] and publishes it to the seed handoff. Publication
+//! is not installation; [`published`] reads it back for key delivery and
+//! readiness provenance.
+//!
+//! Not decided here, so callers must supply them:
 //! - the operation-owned staging directory: the caller passes an existing
 //!   directory; proving it is the tenant's isolated host/mount is open
 //!   (OD-002, isolated host/mount evidence);
 //! - qualification of the retained writer profile and execution environment
 //!   (OD-006); extracting its seed configuration does not qualify it;
 //! - writer delivery: [`custody`] retains an encrypted create's original
-//!   in private admin state. This does not prove ACA received that original.
+//!   in private admin state; `custody::delivery` dispatches it as the
+//!   writer's ACA secret once, and readiness requires that delivery's
+//!   readback provenance. Neither installs the published seed.
 use super::*;
 use crate::{CreateOptions, Database, EncryptionKey, FormatVersion, MAX_DIMENSIONS};
 use std::io::{Read, Write as _};

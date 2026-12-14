@@ -213,6 +213,7 @@ fn connect_at(target: &Path, key: Option<&Path>, at: Location<'_>) -> Result<Set
 /// The production readiness of `operation`'s writer `writer_app`, for the
 /// validator credential `validator`; `control` is the shared control state
 /// the projection is published from and `client_id` the ARM identity.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ready(
     ops: &Operations,
     control: &control_state::Source,
@@ -221,8 +222,15 @@ pub(super) fn ready(
     validator: &str,
     files: &Files,
     client_id: Option<String>,
+    handoff: Option<&seed::Handoff>,
 ) -> Result<Value, ApiError> {
     let (loaded, bound) = bind(ops, operation, &files.trust)?;
+    // Without a configured handoff only an unencrypted create can be ready:
+    // `ready_create` refuses an encrypted one lacking key provenance.
+    let provenance = handoff
+        .map(|handoff| seed::custody::delivery::provenance(ops, handoff, operation, writer_app))
+        .transpose()?
+        .flatten();
     let validation = files
         .validator_signer
         .as_deref()
@@ -321,6 +329,7 @@ pub(super) fn ready(
         None,
         validation.as_ref(),
         Served::authenticated_get,
+        provenance.as_ref(),
     )?;
     Ok(report(&proof, &route))
 }

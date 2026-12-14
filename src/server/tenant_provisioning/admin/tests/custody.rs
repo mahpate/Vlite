@@ -640,6 +640,154 @@ mod linux {
         }
 
         #[test]
+        fn readiness_provenance_binds_the_delivered_key_to_its_published_seed_and_live_app() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let handoff = d.handoff().unwrap();
+            let code = |r: Result<_, ApiError>| r.map(|_: Option<_>| ()).unwrap_err().code;
+            // Published but not yet delivered: no key provenance.
+            assert_eq!(
+                code(provenance(&d.ops, handoff, &id, WRITER)),
+                "seed_key_provenance_unproven"
+            );
+            let sent = {
+                let arm = arm([status(404), status(201)]);
+                assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+                serde_json::from_slice::<Value>(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap()
+            };
+            let seed = seed::published(&d.ops, handoff, &id)
+                .unwrap()
+                .receipt
+                .seed();
+            let p = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
+            assert!(p.binds(&id, &WRITER.to_uppercase(), &seed));
+            assert!(!p.binds(&"0".repeat(32), WRITER, &seed));
+            assert!(!p.binds(&id, &format!("{WRITER}-other"), &seed));
+            let mut other = seed.clone();
+            other.lineage += 1;
+            assert!(!p.binds(&id, WRITER, &other));
+            // Another writer is not this delivery's.
+            assert_eq!(
+                code(provenance(&d.ops, handoff, &id, &format!("{WRITER}-other"))),
+                "seed_key_provenance_unproven"
+            );
+
+            // The live app must still be the delivered launch naming only
+            // the key secret; ARM never shows the value.
+            assert!(p.observed(&live(&sent)));
+            let mut renamed = live(&sent);
+            renamed["properties"]["configuration"]["secrets"] = json!([{"name": "other"}]);
+            let mut second = live(&sent);
+            second["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "extra"}));
+            let mut unowned = live(&sent);
+            unowned["tags"]["vlite-tenant"] = json!("vlite-tenant:other");
+            let mut mounted = live(&sent);
+            mounted["properties"]["template"]["volumes"] =
+                json!([{"name": "extra", "storageType": "Secret"}]);
+            let mut image = live(&sent);
+            image["properties"]["template"]["containers"][0]["image"] = json!(format!(
+                "example.azurecr.io/vlite@sha256:{}",
+                "1".repeat(64)
+            ));
+            for app in [renamed, second, unowned, mounted, image] {
+                assert!(!p.observed(&app), "{app}");
+            }
+
+            // A tampered intent or published seed is never provenance.
+            let intent = d.ops.name(&id, DELIVERY);
+            let recorded = memory.raw(&intent).unwrap();
+            let mut edited: Value = serde_json::from_slice(&recorded).unwrap();
+            edited["seed_digest"] = json!("0".repeat(64));
+            memory.set_raw(&intent, edited.to_string().as_bytes());
+            assert_eq!(
+                code(provenance(&d.ops, handoff, &id, WRITER)),
+                "seed_key_provenance_unproven"
+            );
+            memory.set_raw(&intent, &recorded);
+            let digest = seed::published(&d.ops, handoff, &id)
+                .unwrap()
+                .receipt
+                .database_digest;
+            let database = memory
+                .names()
+                .into_iter()
+                .find(|name| name.ends_with(&format!("{id}/database-{digest}.vlite")))
+                .unwrap();
+            let bytes = memory.raw(&database).unwrap();
+            let mut tampered = bytes.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 1;
+            memory.set_raw(&database, &tampered);
+            assert_eq!(
+                code(provenance(&d.ops, handoff, &id, WRITER)),
+                "seed_handoff_unverified"
+            );
+            memory.set_raw(&database, &bytes);
+            assert!(provenance(&d.ops, handoff, &id, WRITER).unwrap().is_some());
+        }
+
+        /// Readiness itself refuses an encrypted create without the key
+        /// provenance of its own bound writer, before publishing anything.
+        #[test]
+        fn ready_refuses_an_encrypted_create_without_its_own_key_provenance() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let accepted = staged(&d);
+            let intent = &accepted.intent;
+            let id = &intent.operation_id;
+            let bound = format!(
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/{}",
+                aca::bound_app_name(id, "writer").unwrap()
+            );
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            let elsewhere = provenance(&d.ops, d.handoff().unwrap(), id, WRITER)
+                .unwrap()
+                .unwrap();
+            let publisher = crate::server::tenant_provisioning::projection::Publisher::new(
+                crate::server::control_state::Objects::new(memory.clone(), CONTROL),
+                memory.clone(),
+                "control/projection-ready.json",
+                10_000,
+            )
+            .unwrap();
+            let authority =
+                crate::server::authority::AuthorityStore::new(memory.clone(), "a/".into());
+            for given in [None, Some(&elsewhere)] {
+                let before = memory.names();
+                let error = crate::server::tenant_provisioning::ready_create(
+                    &d.ops,
+                    &authority,
+                    intent,
+                    &publisher,
+                    "backend-t",
+                    "abcdefgh2345",
+                    || NOW,
+                    &bound,
+                    |_| panic!("no app is read"),
+                    |_| panic!("no writer is asked"),
+                    |_| panic!("no writer is observed"),
+                    |_| panic!("no archive is read"),
+                    None,
+                    None,
+                    |_, _| panic!("no envelope is presented"),
+                    given,
+                )
+                .unwrap_err();
+                assert_eq!(error.code, "seed_key_provenance_unproven");
+                assert_eq!(memory.names(), before);
+            }
+        }
+
+        #[test]
         fn restart_only_reads_back_and_never_resends_or_takes_names_as_proof() {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
