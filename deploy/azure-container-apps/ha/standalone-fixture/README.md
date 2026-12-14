@@ -1196,3 +1196,116 @@ local checks only, not runtime acceptance.
 
 **Excluded:** the docs-only `5efd661c` and the sealed-placement candidate
 `76af4069` (provisioning lane).
+
+## Parent acceptance record: integration checkpoint 0699c873
+
+The parent accepted `0699c873c73ee0ca2c3b5e628c6b452f83c80a04` for source
+composition and the recorded checks only. It verified:
+
+- the parents `47e27187` and `897ab16e`;
+- exact source and build-input equality with the already qualified `897ab16e`;
+- all 16 committed log, wrapper and status hashes;
+- all 32 probe blobs and the 2 attribute files;
+- the completed `c27779cd` checks with outer rc=0, keeping the first attempt's
+  outer rc=1.
+
+Manifest: `ha-0699c873-integration-qualification.json` in the parent session's
+files, SHA-256 `a66ea7398a38900af8a0ea77edbdcbc03e62c0466565875266fcefc2d2c38691`.
+This accepts no new runtime, image, installer, encryption or freshness behavior.
+
+## Integration record: R-WAUTH-READER-ADOPTION (current generated reader template)
+
+Implemented on `0699c873` at `acfeb2b7625e645e6a374dcca71eff077aadcda3`. Only
+the reader sections of `aca.rs` and `arm.rs` changed, plus `reader_inputs.rs`,
+one `worker/readers.rs` Spec literal, `secret_projection::declared`, and tests.
+
+**What changed:**
+
+- `tests/fixtures/ha/reader-template-g7.json` is the actual
+  `New-VLiteHaReaderTemplate` output. `test.ps1` regenerates the template and
+  compares it with the fixture.
+- `aca::reader_delivery` accepts the legacy `reader_layout` exactly, or exactly
+  `reader_token_layout`: that layout plus the `vlite-token` Secret volume, which
+  projects only `backend-token-g<N>` as `backend.token` at `/run/vlite-token`.
+- The reader's arguments admit `--token-file` only at
+  `/run/vlite-token/backend.token`, and only with that volume. A reader takes
+  its token from exactly one source; never also `VLITE_AUTH_TOKEN`.
+- The four projection-witness env values are checked as one binding (deployment
+  grammar, the owned app and the generation) and are excluded from the profile's
+  env.
+- The token's secret is named for delivery and staging only, and is outside the
+  projection and readiness digests. `ArmClient::stage_reader_secrets` refuses a
+  token reference that differs from the delivered token.
+- `reader_inputs::generate` emits the same shape when given a projection
+  deployment ID. It refuses a token reference other than `backend-token-g<N>`
+  and an invalid binding.
+- The legacy pre-W-AUTH layout and the `VLITE_AUTH_TOKEN` secret-reference
+  profile are unchanged and still accepted.
+
+**Tests:**
+
+- `the_current_generated_reader_template_resolves` resolves the fixture and
+  checks the secret names, that the token is excluded from the approval's
+  delivery, generator equality with the fixture, and g8. It also checks that a
+  foreign-app binding and a legacy-token approval are refused.
+- `the_current_template_refuses_every_token_or_binding_deviation` covers 24
+  resolver and 4 generator negatives with exact codes.
+- **Failing-first:** with token-layout acceptance removed from `reader_delivery`,
+  both tests failed on assertions (7 passed, 2 failed), and the restore was
+  confirmed by source grep. With the fixture changed from g7 to g8, `test.ps1`
+  failed (exit 1) on the volumes comparison.
+
+**Checks on `acfeb2b7`.** These are fail-fast wrappers in my session files
+under `ha-rwauth-checks/`:
+
+- The PowerShell wrapper checks HEAD, resets and propagates every command's
+  exit code (the `wsl` exit included), and requires the inner `ALL_OK`.
+- The inner runner uses `set -euo pipefail` with an `ERR` trap.
+- The outer wrapper exited 0.
+
+| Command | Exit | Result | Log SHA-256 |
+|---|---|---|---|
+| `wsl -e bash linux-checks.sh` | 0 | inner `ALL_OK` | empty log |
+| Linux `cargo test --locked --features server --lib -- server::tenant_provisioning server::secret_projection server::gateway server::credentials` | 0 | 1485 passed, 0 failed, 4 ignored (Azurite) | `d10b8fef7542e80b72e2b8a7220c8621954bb86b0f89fd2b4b98139c7a7f44e3` |
+| Linux `cargo test --locked --features server,mcp --test graph_surface_parity` | 0 | 7 passed | `5212e3675206756dfde9d02d376b876df32ea0bf5247aaa1ac521d854569e899` |
+| Linux `cargo clippy --locked --features server --all-targets -- -D warnings` | 0 | clean | `f773bf60fef2fbb8f443d31e17f03abc3677cca18e47b28f03e1815d2ebab4a7` |
+| Linux `cargo fmt --check` | 0 | clean | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `python tests/openapi_contract.py` | 0 | OK | `2593ffc16797a92baed1808a11f28f1f52b4865d3dd5ed4dedacc09331e01687` |
+| `python tests/admin_route_coverage.py` | 0 | 72 method/actions, 61 paths | `2995c539b316ddbbb0b407ba5232270a93e7618d27f367bf28b8cc80ea7c00de` |
+| `python tests/api_reference.py` | 0 | 956 items | `d5ac807c20e5d01177fd2948c25f24abd5bbc41abd8383fc3394ea6c733fd0ed` |
+| `python scripts/build_site_docs.py site <tmp>` | 0 | built; temp removed | `1f9837749a31a06bd11d5622e537684c21f07973b32025630719811821f82af0` |
+| `pwsh maintenance-driver.test.ps1` | 0 | passed | `04fa238d43ab394fe64ac935fc17f73d52ff70a86e1120600ae766dab920da2c` |
+| `pwsh test.ps1` | 0 | passed, including fixture equality; no Azure | `92e10473a658d3f913853072d81010c523cde15e921a3ac5407c33713c56431e` |
+
+Wrapper and status hashes:
+
+- `run-checks.ps1`: `71dab3b264797f11e8507364c9daefeb2f57176cb663c4ab66260f00f9b38e45`
+- `linux-checks.sh`: `0d9a151fb6fdfce86da9aa0dcd62958f21ee890883fe8fe3c1b82010b5946b6a`
+- `status.txt`: `117e38856eac9a4439426db149aa91b1fc1d889e9e3a50ee8c034cf0d93d6b16`
+- `win-status.txt`: `124591c27440b90990f5876a841729fbde53babd0cd80b37f09e5ecf7c01c4e8`
+- `outer-exit.txt` (exit=0): `ee3e1d62d50adb58c35770ea939bded4e89a62fe9243fcfdfd8a936f685c77f8`
+
+**Not run:**
+
+- `qualify-disposable-writer.test.ps1` (no change to `admin.rs` or `writer_authority.rs`)
+- Windows cargo, Azurite and dashboard tours
+- any image, container or ACA run
+
+**Scope.** This is reader profile adoption only, not reader lifecycle
+completion. Still refused or unproven:
+
+- production `reader_secret_source_unproven`
+- OD-006
+- `pin_scope_unproven`
+- `update_fence_unproven`
+- `reader_enrollment_unproven`
+- `projection_freshness_unproven`
+- `serving_freshness_unproven`
+- writer-only routing
+- live ARM delivery and installation (OD-002)
+- final image and ACA qualification
+- **encrypted reader catch-up.** On `76af4069` an encrypted seeded writer with
+  an archive policy refuses before its initial archive publication, and cloud
+  fetch and replay are keyless. Encrypted archive and keyed replay
+  (`acafa853`, `12756b75` and the keyed drill) are the next convergence
+  prerequisite.
