@@ -262,7 +262,53 @@ Offline refusals verified:
 - **Restart stand-in:** local runs replace ACA's restart with a restart loop and
   use loopback http.
 - **Not proved here:** storage or host power loss, cross-host failover,
-  standalone ACA restart semantics (until the ACA run passes), the final
-  integrated image, and any production schedule (none is authorized).
+  constant gateway replica membership under ACA autoscaling, any image built
+  from a later commit (including the final integrated image), and any
+  production schedule (none is authorized). ACA restart semantics are proved
+  only for the 7a3e78cb image below.
 - **Dashboard sessions:** they do not survive a writer restart (documented, not
   asserted).
+
+## Live ACA qualification record (7a3e78cb)
+
+On 2026-12-14 the parent session ran this fixture once in the TEST
+subscription `82506e98-9fdb-41f5-ab67-031005041a26`. The run used source
+`7a3e78cbc3e0cd7a04b854c016a5b20f01da9a72` and image
+`sha256:809de1f75550c959981256320b9678f7513e30a61b8e42f84c27ebcc0a02454b`
+(binary SHA-256 `5f2f518e…dd34`). It is an isolated nonproduction record. It
+does not qualify any later commit, the integrated image, or production.
+
+Results:
+- **Manual cycle:** epoch 1→2. The journal finalized `compacted` and
+  reclaimed 1231573 bytes.
+- **Scheduled cycle:** a real ACA cron execution (06:30Z, `Succeeded`) took
+  epoch 2→3. It reclaimed 1253171 bytes. The writer replica was restarted by
+  ACA exactly once (`restartCount` 0→1).
+- **Lineage:** installation and lineage stayed unchanged across both cycles.
+- **Seed and churn assertions:** they passed in every phase.
+- **Reader rollover:** the reader answered every reader-phase read itself, at
+  epochs 1, 2 and 3. That was 26, 27 and 28 responses, with zero gateway
+  fallbacks. The reader never restarted.
+- **Control state:** three Blob control-route readbacks showed it unchanged at
+  generation 3.
+
+Recorded failures, kept rather than replaced:
+- **Gateway membership:** the strict post-cron check that the gateway replica
+  identities were unchanged failed. ACA events show HTTP-metric scale-in 4→2
+  before the cron and scale-out 2→4 after it. The accepted follow-up proves:
+  - the reader and the two surviving gateway replicas did not restart;
+  - the new gateway replicas had zero restarts.
+  It does not prove constant gateway membership.
+- **Unschedule:** the Job was deleted, but the CLI wrapper then falsely
+  rejected the empty successful output. Absence was confirmed by an
+  independent read. The wrapper is fixed in a later commit; that fix is
+  covered by tests, not by this live run.
+
+Cleanup passed:
+- the fixture apps, Jobs, Blob prefixes, NFS share and mapping are removed;
+- the private state is removed;
+- the shared foundation (10 resources) is retained.
+
+Limitations remain: a shared identity, the operator control projection for the
+reader, Azure Files power-loss durability unqualified, and production
+activation still `serving_freshness_unproven`.

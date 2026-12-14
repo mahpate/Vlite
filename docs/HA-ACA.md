@@ -1964,8 +1964,16 @@ the operator who runs `maintenance-driver.ps1` needs ARM actions.
 Known deviations:
 - one shared identity;
 - the reader uses the operator control target, not DD-009 reader permission;
-- no serving-freshness proof;
-- a standalone ACA run is still to be executed.
+- no serving-freshness proof.
+
+One live ACA run of this fixture passed on 2026-12-14 in the TEST
+subscription, at source `7a3e78cb` with image `sha256:809de1f7…2454b`. It
+covered a manual cycle (epoch 1→2) and a genuine cron cycle (epoch 2→3), each
+reclaiming about 1.2 MB. ACA restarted the writer once; the reader rolled over
+without restarting. A strict gateway-identity check failed because ACA
+autoscaled the gateway. The record, including that failure and its follow-up,
+is in the fixture README. The run does not qualify later commits, the
+integrated image, or production.
 
 ## Writer and reader refusal codes
 
