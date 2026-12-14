@@ -63,6 +63,22 @@ impl Directory {
         Err(refused())
     }
 
+    /// The private `tenant-seeds` staging directory inside the pinned admin
+    /// directory, created owner-only if absent. Seeds staged there sit
+    /// beside the original that seals them and are never exported.
+    pub(in super::super) fn seeds(&self) -> Result<PathBuf, ApiError> {
+        let path = self.path.join("tenant-seeds");
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(&path) {
+            Ok(()) => Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(path),
+            Err(_) => Err(refused()),
+        }
+    }
+
     /// Only admin create receives `accepted`; materialization can only
     /// reread. A crash before both objects are durable strands this create
     /// for reconciliation, never regenerates the first key.
