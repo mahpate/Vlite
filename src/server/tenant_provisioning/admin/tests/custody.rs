@@ -1534,6 +1534,91 @@ mod linux {
             no_key_stored(&memory, &bytes[32..]);
         }
 
+        /// Opt-in only: an absolute path naming a directory that does not
+        /// yet exist. When set, the installer test below exports the
+        /// product-generated install fixture there (Linux only) after all its
+        /// assertions pass; unset, nothing is written outside temporary
+        /// directories. See the PRD's candidate-C fixture section.
+        const FIXTURE_DIR: &str = "VLITE_TEST_SEED_INSTALL_FIXTURE_DIR";
+
+        /// Creates `dir` fresh (never an existing name, link or directory)
+        /// owner-only, and each file in it create-only, unfollowed, 0600.
+        fn export_install_fixture(dir: &Path, files: &[(&str, &[u8])]) -> std::io::Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+            if !dir.is_absolute() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+            let meta = fs::symlink_metadata(dir)?;
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            if !meta.is_dir()
+                || meta.mode() & 0o077 != 0
+                || meta.uid() != unsafe { libc::geteuid() }
+            {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            for (name, bytes) in files {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(dir.join(name))?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            fs::File::open(dir)?.sync_all()
+        }
+
+        #[test]
+        fn the_install_fixture_export_takes_only_a_fresh_private_directory() {
+            use std::os::unix::fs::MetadataExt;
+            let root = seed_tests::private_dir();
+            let fresh = root.path().join("fixture");
+            export_install_fixture(&fresh, &[("a", b"1"), ("b", b"2")]).unwrap();
+            assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+            for name in ["a", "b"] {
+                assert_eq!(
+                    fs::metadata(fresh.join(name)).unwrap().mode() & 0o777,
+                    0o600
+                );
+            }
+            // An existing directory, file or link (even dangling) is refused
+            // and left as it was; so is a relative path.
+            let existing = root.path().join("existing");
+            fs::create_dir(&existing).unwrap();
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(root.path().join("absent"), &link).unwrap();
+            for refused in [&existing, &fresh.join("a"), &link] {
+                assert_eq!(
+                    export_install_fixture(refused, &[("a", b"x")])
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+            }
+            assert!(fs::read_dir(&existing).unwrap().next().is_none());
+            assert_eq!(fs::read(fresh.join("a")).unwrap(), b"1");
+            assert!(!root.path().join("absent").exists());
+            assert_eq!(
+                export_install_fixture(Path::new("relative"), &[])
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            // A repeated file name never overwrites the one just written.
+            let twice = root.path().join("twice");
+            assert_eq!(
+                export_install_fixture(&twice, &[("a", b"1"), ("a", b"2")])
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(twice.join("a")).unwrap(), b"1");
+        }
+
         /// Candidate C: a create declaring its own generated seed installer
         /// receives, in its one create, the key and then exactly its bundle;
         /// the journal binds the bundle digest and readiness provenance
@@ -1631,7 +1716,7 @@ mod linux {
 
             // The installer of this bundle writes exactly that completion.
             #[cfg(target_os = "linux")]
-            let _install_dirs = {
+            let (_install_dirs, observation) = {
                 let source = seed_tests::private_dir();
                 let path = source.path().join("bundle.json");
                 fs::write(&path, &bundle).unwrap();
@@ -1640,7 +1725,18 @@ mod linux {
                 seed::install::install(&path, data.path(), &target, &id, &hex(&key)).unwrap();
                 let completed = fs::read(seed::install::completion_path(&target).unwrap()).unwrap();
                 assert_eq!(completed, expected);
-                (source, data)
+                // What the writer serving that database reports.
+                let observation =
+                    seed::install::seed_install_report(&target, Some(receipt.lineage), true)
+                        .unwrap();
+                assert_eq!(
+                    observation,
+                    json!({
+                        "completion_base64": BASE64_STANDARD.encode(&expected),
+                        "database_lineage": receipt.lineage,
+                    })
+                );
+                ((source, data), observation)
             };
 
             // The writer's bound readback settles the step to this bundle
@@ -1701,6 +1797,42 @@ mod linux {
             let again = self::arm([]);
             assert_ne!(run(&d, &again).ok(), Some(Delivery::Dispatched));
             assert!(methods(&again).iter().all(|m| m != "PUT"));
+
+            // Only after every assertion: the opt-in fixture export. The key
+            // is written only to its private file, never printed.
+            if let Some(out) = std::env::var_os(FIXTURE_DIR) {
+                let manifest = json!({
+                    "schema": "vlite.test-seed-install-fixture/1",
+                    "operation_id": id,
+                    "writer": WRITER.to_ascii_lowercase(),
+                    "database_lineage": receipt.lineage,
+                    "bundle_sha256": sha256_hex(&bundle),
+                    "completion_sha256": sha256_hex(&expected),
+                    "files": {
+                        "bundle": "bundle.json",
+                        "encryption_key_hex": "encryption-key.hex",
+                        "operation_id": "operation-id",
+                        "expected_completion": "expected-completion.json",
+                        "expected_observation": "expected-observation.json",
+                    },
+                });
+                let operation = id.clone();
+                let key_hex = hex(&key);
+                let observation = observation.to_string();
+                let manifest = manifest.to_string();
+                export_install_fixture(
+                    Path::new(&out),
+                    &[
+                        ("bundle.json", &bundle),
+                        ("encryption-key.hex", key_hex.as_bytes()),
+                        ("operation-id", operation.as_bytes()),
+                        ("expected-completion.json", &expected),
+                        ("expected-observation.json", observation.as_bytes()),
+                        ("manifest.json", manifest.as_bytes()),
+                    ],
+                )
+                .unwrap_or_else(|e| panic!("{FIXTURE_DIR}: export refused: {:?}", e.kind()));
+            }
         }
 
         /// Delivery acts only under the claim that seeded the create: another

@@ -5129,6 +5129,52 @@ create-only placement. It adds no service, flag or dependency.
      signer.
    - Nothing is recorded, so there is no settled-before-observation
      precondition and no journal mutation: every readiness observes again.
+8. **Test-only install fixture export (for actual-image qualification).**
+   `admin::tests::custody::linux::delivery::an_installer_create_sends_the_key_then_its_exact_bundle_once`
+   runs the real `seed_writer` and fenced `deliver` (in-memory coordination,
+   ARM double answering 404 then 201) and installs the bundle. Only when
+   `VLITE_TEST_SEED_INSTALL_FIXTURE_DIR` is set, and only after every
+   assertion passes, it exports the product-generated fixture. The path must
+   be absolute and must not exist. It is created owner-only (0700); each file
+   is created exclusively, unfollowed, 0600. An existing name, including a
+   link, refuses with nothing written into it. Unset, nothing is exported.
+   The key is never printed. Files:
+   - `bundle.json`: the exact bundle from the create's secret
+     `seed_bundle_name(op)`; mount it at `/run/vlite-seed/bundle.json`.
+   - `encryption-key.hex`: the seed key, for `VLITE_ENCRYPTION_KEY_HEX` and
+     the writer.
+   - `operation-id`: the `--operation` value.
+   - `expected-completion.json`: the exact receipt the CLI must write.
+   - `expected-observation.json`: the exact `seed_install` the writer's
+     `GET /v1/collections` must return, from `seed_install_report` on that
+     test install.
+   - `manifest.json`: operation, writer, lineage and the bundle and completion
+     SHA-256 digests. It contains no key material.
+
+   Reproduction (Linux):
+
+   ```sh
+   VLITE_TEST_SEED_INSTALL_FIXTURE_DIR=/abs/new/dir cargo test --locked \
+     --features server --lib -- --exact \
+     server::tenant_provisioning::admin::tests::custody::linux::delivery::an_installer_create_sends_the_key_then_its_exact_bundle_once
+   ```
+
+   The fixture's journal, claims and ARM are test doubles. It proves product
+   bundle, key and completion generation only, not live authority, OD-002,
+   OD-006 or ACA Secret-volume semantics. The tenant validator grant for the
+   signed listing is built by the qualifier against the exported lineage.
+   The fixture contains the key: delete it after qualification and never
+   commit it.
+
+   Local cross-check (2026-12-14, WSL Docker, no Azure). The actual
+   `6c15ee70` image (`vlite-ha-installer-6c15ee70:46b47623`) ran
+   `tenant-deployment seed-install` as UID 10001 on an exported fixture. The
+   first run returned `created` and the second `restarted`, both exit 0.
+   `install-complete.json` was byte-identical to `expected-completion.json`,
+   and `expected-observation.json` decodes to those same bytes. The bundle
+   also installed as a root-owned 0644 read-only file, the shape the parent
+   observed for ACA Secret-volume projection. The writer start and the
+   signed `/v1/collections` read remain the parent's qualification.
 
 ARM/aca admission of the generated shape:
 `arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`
