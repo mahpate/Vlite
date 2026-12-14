@@ -5091,9 +5091,10 @@ create-only placement. It adds no service, flag or dependency.
    - A different or non-private completion is `seed_install_conflict`.
    - A lineage-changing offline compaction of the writer data is refused on
      restart, by design.
-7. **Observed install (2026-12-12).** The writer reports its completion on the
-   authenticated database information (`GET /v1/database`, the `info` hunk in
-   `server.rs`) as `seed_install: {completion_base64, database_lineage}`. It
+7. **Observed install (2026-12-12, retargeted 2026-12-14).** The writer
+   reports its completion as `seed_install: {completion_base64,
+   database_lineage}` on the authenticated collection listing
+   (`GET /v1/collections`). It
    reports only for an encrypted database with a lineage. It reads the receipt
    beside the generated writer's fixed path `/data/vectors.vlite` (pinned by
    the admitted writer argv), with the lineage of the handle it actually
@@ -5103,8 +5104,23 @@ create-only placement. It adds no service, flag or dependency.
    - `ready_create` observes it after the `launched` check and before the
      authenticated `/v1/collections` check (`Served::observe_install`). The
      read is the validator's envelope GET of exactly
-     `https://<served fqdn>/v1/database` (HTTPS only, no redirect or retry,
-     10 s, 64 KiB).
+     `https://<served fqdn>/v1/collections` (`Served::listing_get`: HTTPS
+     only, no redirect or retry, 10 s, 64 KiB).
+   - Why the listing: the parent's live check of image `70557662`
+     (`ha-70557662-archive-auth-v2-{plaintext,encrypted}.log`) showed that
+     `GET /v1/database` refuses a tenanted signed principal with 403. That
+     refusal is the intended isolation rule: `authorize_need` treats it as a
+     legacy `default` route, which no tenant owns (`server.rs` test
+     4561-4572). The listing is `Op::Read` with `Reach::Filtered`, which a
+     tenant validator may read, and readiness already reads it. The isolation
+     rule is unchanged.
+   - **Pending shared hook (not applied).** The writer side of the listing
+     needs one additive hunk in `src/server/collections.rs::list`: add
+     `seed_install` to the response when `seed_install_report` is `Some`.
+     Until that hook is arbitrated and lands, the observation refuses
+     `seed_install_unobserved` (no report) and readiness fails closed. The
+     published `info()` hunk (`64ae57d8`) is unreachable to tenants; the
+     proposed hook moves the report from `info()` to the listing.
    - Admission requires a 200 whose completion bytes equal
      `expected_completion` and whose lineage equals the seed receipt's.
      Anything else is `seed_install_unobserved` (503): an absent report,
@@ -5133,8 +5149,10 @@ installer.
      identity of the opened database.
    - The writer and the init container must run as the same UID for the
      privacy check.
-   - The validator principal's `default`-collection scope must let `info`
-     answer 200 on a live writer; this is not yet qualified.
+   - The writer-side listing hook in `collections.rs::list` is pending
+     shared-file arbitration; until then readiness refuses
+     `seed_install_unobserved`. The listing's 200 for the tenant validator
+     on a live writer is not yet qualified.
    - A stale ARM actuator is still `update_fence_unproven`.
 3. Live ACA behavior: Secret-volume projection, the secret size limit, ARM
    secret ordering, and init-before-main ordering on restart.

@@ -2505,13 +2505,15 @@ impl Served {
     }
 
     /// Observes the generated installer's completion on the live writer:
-    /// the validator's authenticated `GET https://<served fqdn>/v1/database`
-    /// (by `get`, see [`Self::info_get`]) must answer 200 with a
+    /// the validator's authenticated `GET https://<served fqdn>/v1/collections`
+    /// (by `get`, see [`Self::listing_get`]) must answer 200 with a
     /// `seed_install` report whose completion is exactly `expected` (the
     /// journal's authorized install of the delivered bundle) on a database
     /// whose live handle shows `lineage` (the seed's). Anything else refuses
     /// `seed_install_unobserved`. Nothing is recorded: every readiness
-    /// observes it anew.
+    /// observes it anew. The listing is the route a tenant-scoped principal
+    /// may read; the legacy `/v1/database` addresses `default`, which no
+    /// tenant owns, and stays refused to it.
     #[allow(clippy::too_many_arguments)]
     fn observe_install(
         &self,
@@ -2534,7 +2536,14 @@ impl Served {
             )
         };
         let (url, token) = self
-            .envelope(validation, grant, audience, published, now, "/v1/database")
+            .envelope(
+                validation,
+                grant,
+                audience,
+                published,
+                now,
+                "/v1/collections",
+            )
             .map_err(refused)?;
         let body = match get(&url, &token) {
             Ok((200, body)) => body,
@@ -2557,13 +2566,13 @@ impl Served {
     }
 
     /// The production read for [`Self::observe_install`]: one HTTPS GET of
-    /// exactly `url` (`/v1/database`) with the envelope in
+    /// exactly `url` (`/v1/collections`) with the envelope in
     /// [`principal_envelope::HEADER`] (never a redirect, nothing retried),
     /// 10-second limit; the status and, for a 200, at most 64 KiB of JSON.
     ///
     /// [`principal_envelope::HEADER`]: crate::server::principal_envelope::HEADER
-    pub(super) fn info_get(url: &reqwest::Url, envelope: &str) -> Result<(u16, Value), String> {
-        if url.scheme() != "https" || url.path() != "/v1/database" || url.query().is_some() {
+    pub(super) fn listing_get(url: &reqwest::Url, envelope: &str) -> Result<(u16, Value), String> {
+        if url.scheme() != "https" || url.path() != "/v1/collections" || url.query().is_some() {
             return Err("url_invalid".into());
         }
         let http = crate::server::cloud_backup::azure::client(false).map_err(|_| "client")?;
@@ -2791,7 +2800,7 @@ fn ready_create(
     validation: Option<&ValidatorSigner>,
     get_authenticated: impl FnOnce(&reqwest::Url, &str) -> Result<u16, String>,
     provenance: Option<&seed::custody::delivery::KeyProvenance>,
-    get_info: impl FnOnce(&reqwest::Url, &str) -> Result<(u16, Value), String>,
+    get_listing: impl FnOnce(&reqwest::Url, &str) -> Result<(u16, Value), String>,
 ) -> Result<(Proof, Route), ApiError> {
     if intent.kind() != Kind::Create {
         return Err(invalid("only a create operation proves readiness"));
@@ -2876,7 +2885,7 @@ fn ready_create(
             wall(),
             expected,
             lineage,
-            get_info,
+            get_listing,
         )?;
     }
     let authenticated = match validation {
@@ -3671,7 +3680,7 @@ pub(in crate::server) mod landed_fixture;
 
 pub(in crate::server) use seed::no_readers_authorization::AbsentSeedApproval;
 
-/// What the writer reports on its authenticated database information of a
+/// What the writer reports on its authenticated collection listing of a
 /// generated seed install into the database it serves (opened at the
 /// installer's fixed path, which the admitted writer argument pins), from
 /// the live handle's `lineage` and encryption; see

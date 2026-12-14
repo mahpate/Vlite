@@ -4329,7 +4329,7 @@ mod epic_004 {
     }
 
     /// The installer's completion is observed only through the validator's
-    /// authenticated `GET /v1/database` on the served writer, and only an
+    /// authenticated `GET /v1/collections` on the served writer, and only an
     /// exact completion on the seed's lineage is admitted; every other
     /// answer refuses `seed_install_unobserved`.
     #[test]
@@ -4365,7 +4365,7 @@ mod epic_004 {
                 &expected,
                 7,
                 |url, envelope| {
-                    assert_eq!(url.as_str(), "https://writer-t.internal/v1/database");
+                    assert_eq!(url.as_str(), "https://writer-t.internal/v1/collections");
                     let verifier = Verifier::new(
                         vec![(kid.clone(), validation.signer.public_key())],
                         Policy {

@@ -35,7 +35,7 @@
 //!
 //! Readiness observes the install itself, never its ARM delivery: the
 //! writer reports the completion beside the database it opened on its
-//! authenticated database information ([`seed_install_report`]), and the
+//! authenticated collection listing ([`seed_install_report`]), and the
 //! control side admits only exactly the completion of the journal's
 //! authorized step for the delivered bundle ([`expected_completion`]) with
 //! the seed's lineage on the live handle. The step's settlement on the
@@ -509,7 +509,7 @@ const MAX_COMPLETION: u64 = 4 * 1024;
 
 /// What a writer serving the database it opened at `database` (with that
 /// open handle's `lineage` and encryption) reports of its seed install on
-/// its authenticated database information: the exact completion receipt
+/// its authenticated collection listing: the exact completion receipt
 /// beside it (a private single-link regular file, never followed, of this
 /// schema and recording that same lineage), base64, with the lineage.
 /// `None` (nothing reported) for a plaintext or lineage-less database or
