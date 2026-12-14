@@ -436,3 +436,72 @@ A run log (`.log`) is also kept.
 This validates the merged image locally only. It does not cover pending
 provisioning automation, the final image, ACA or NFS, a real cron trigger, or
 production freshness. Existing production refusals remain in place.
+
+## Integration record: provisioning checkpoint 6ff41680
+
+This branch merges provisioning checkpoint
+`6ff41680c9b356acaa0d309619dc2b4ff7eb9ec8` without conflicts. After the merge,
+`src`, `tests`, `site` and the Cargo files are byte-identical to that
+checkpoint.
+
+What the checkpoint changes:
+- **Encrypted creates:** `ready` now refuses an encrypted create unless both
+  of these hold:
+  - writer-key delivery provenance is bound to that operation's own verified
+    published seed;
+  - a launch of the writer that carries that provenance is observed.
+- **Unencrypted creates:** they must carry no provenance.
+
+What it does not prove: seed installation in the writer, runtime receipt of
+the key, or production freshness.
+
+The parent session independently ran Linux tests on a clean checkout of
+`6ff41680`:
+
+| Test selectors | Passed / failed / ignored | Log | Log SHA-256 |
+| --- | --- | --- | --- |
+| custody and ready | 23 / 0 / 0 | `ha-6ff41680-parent-custody-ready-linux.log` | `ebf2e533ec3bd815cfb2579caca77377f751b286971ee3fbbe7e48766aec6f14` |
+| ready composition, activation, runtime lock and REST ready | 13 / 0 / 0 | `ha-6ff41680-parent-ready-composition-linux.log` | `93b7b51047d73d1d72a96eb83d27a7897bc92a82df5b0b8416c6a98ab610f6f0` |
+
+These are intermediate results. No new image or ACA qualification was run.
+
+## Control/seed baseline record (2f1cdf61 image, fixture 9a2132cd)
+
+The parent session ran an actual-container control and Azurite fixture
+(run `9a2132cd`) on the accepted `2f1cdf61` image
+`sha256:9ca80a3782c906cf9d9f94c44500ec85acc74f592188979a57b19044a6a4ba95`.
+All 26 checks passed.
+
+What it showed:
+- **Control container:**
+  - It served with native, verified TLS and ran as UID 10001.
+  - A REST create and its replay, authenticated with `admin_token`, succeeded
+    and were audited.
+  - The private original state stayed unchanged.
+- **Seed CLI while control runs:** a separate seed CLI run was refused with
+  `admin_dir_busy`. The control container ID, server PID and start time
+  stayed unchanged.
+- **Seed CLI after control is explicitly stopped:**
+  - Seed publication and its replay succeeded identically.
+  - The CLI audit actor was `cli:tenant-deployment`.
+  - The OD-002 and activation refusals were retained.
+  - No checked response or audit entry contained the original key or token.
+
+This demonstrates the restart-free gap at baseline: seeding currently requires
+control to be stopped. It does **not** close that gap.
+
+The run's first attempt failed an unauthenticated OpenAPI assertion because of
+fixture setup. That evidence is preserved as baseline-a, and the corrected
+authenticated read passed.
+
+All 7 containers and the owned work directory were removed, and the parent
+independently verified their absence. There was no Azure work and no new image.
+
+The parent session's files are in
+`C:\Users\mahpate\.copilot\session-state\46b47623-8544-48a4-a35e-453a8af167f1\files`:
+
+| File | SHA-256 |
+| --- | --- |
+| `ha-2f1-control-seed-baseline-c.json` | `cf618ae877a733c6d1a649dc51b5d29b707123a6be03837fa568547eae1c5929` |
+| matching `.log` | `a97c3d62035d89e756253ed4ec4d3f326a73dcd6f7b047760ddaff083ff545e6` |
+| `ha-control-seed-runtime.py` (fixture script) | `3d227214fd35f8b563a8e4355907ef63d00ef39e18e4318b8efd89b4c2a495b5` |
