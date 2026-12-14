@@ -1973,7 +1973,8 @@ reclaiming about 1.2 MB. ACA restarted the writer once; the reader rolled over
 without restarting. A strict gateway-identity check failed because ACA
 autoscaled the gateway. The record, including that failure and its follow-up,
 is in the fixture README. The run does not qualify later commits, the
-integrated image, or production.
+integrated image, or production. The README also records a local-topology pass
+of the `7eec2a8d` image; that is local evidence only.
 
 ## Writer and reader refusal codes
 

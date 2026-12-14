@@ -312,3 +312,50 @@ Cleanup passed:
 Limitations remain: a shared identity, the operator control projection for the
 reader, Azure Files power-loss durability unqualified, and production
 activation still `serving_freshness_unproven`.
+
+## Local-topology record (7eec2a8d)
+
+On 2026-12-14 the parent session built the Linux image of source
+`7eec2a8d3f854d0a4d868cd9ff9884dfd1bcd49b` (binary SHA-256
+`516602e41f11e002a9e90fdd976d327d96ad6467693723c698c4a189a7ed5f39`). It then
+ran `local-topology.py` against that image (run `d274f503`), and the run
+passed 54 checks with 0 failures.
+
+What the run showed:
+- **Manual cycle:** epoch 1→2, finalized and `compacted`, reclaiming 1231573
+  bytes.
+- **Scheduled cycle:** epoch 2→3, finalized and `compacted`, reclaiming
+  1253171 bytes.
+- **Identity:** installation and lineage stayed unchanged.
+- **Reader:** at epochs 1, 2 and 3 there were 26, 27 and 28 reader-backed
+  reads. The reader process stayed the same and there were no gateway
+  fallbacks.
+- **Control route:** three live Blob readbacks showed it unchanged at
+  generation 3 with `read_routing` set to `readers`.
+- **Parent cleanup gates:** every cleanup flag was set. No owned processes,
+  container or run directory remained.
+
+An earlier attempt (run `422d72fb`) is preserved as `failed` with the error
+`cleanup incomplete`. Every cleanup flag in that run was true. The parent's
+own wrapper had dropped cleanup's boolean return; with the corrected wrapper,
+a fresh retry passed.
+
+The parent session also started the actual 7eec2a8d API container, with an
+ephemeral token and no network (`--network none`). It returned HTTP 200, ran
+as user 10001:10001, and the database was owned by 10001:10001. The binary
+SHA-256 matched the one above, and the exact container was removed afterwards.
+The evidence file is `ha-7eec2a8d-parent-container-smoke-authenticated.json`
+(SHA-256 `bfd928c36077b90350e9d99354d7aaec149b1c85bf3eca935a014ee37b8f8307`).
+
+The container's default refusal when no auth is configured is preserved as a
+separate result, in `ha-7eec2a8d-parent-container-smoke.json` (SHA-256
+`76fb9507de658f32d76d71c84a1d4b58e3643640a912c27e0a6cafa9a002f6a0`). It is not
+reclassified as a pass.
+
+This smoke test proves only that the container starts as non-root. It does not
+qualify the HA container topology.
+
+This is intermediate local evidence for 7eec2a8d only. It is not ACA
+qualification, and it does not qualify the final image. The evidence is in
+the parent session's files, as `ha-7eec2a8d-parent-retry-topology.json` and
+`.parent-gates.json`.
