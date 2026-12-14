@@ -265,6 +265,31 @@ mod linux {
         assert!(memory.names().is_empty());
     }
 
+    /// Without a declared, live-proven isolation boundary under the locked
+    /// admin directory, `deliver-writer-key` refuses before any intent,
+    /// token or request; an unlinked deployment or an unlocked control plane
+    /// refuses too.
+    #[test]
+    fn deliver_writer_key_refuses_outside_a_proven_isolation_boundary() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        submit(&d, "contoso").unwrap();
+        let names = memory.names();
+        let key = fs::read(key_path(dir.path(), "contoso")).unwrap();
+        let code = |d: &Deployments, deployment: &str| {
+            deliver_writer_key(d, None, deployment, None)
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(code(&d, "contoso"), "create_primitive_unproven");
+        assert_eq!(code(&d, "fabrikam"), "deployment_link_unbound");
+        let unlocked = Deployments::new(memory.clone(), CONTROL, PREFIX);
+        assert_eq!(code(&unlocked, "contoso"), "operation_request_invalid");
+        assert_eq!(memory.names(), names);
+        assert_eq!(fs::read(key_path(dir.path(), "contoso")).unwrap(), key);
+    }
+
     mod delivery {
         use super::*;
         use crate::server::tenant_provisioning::seed::custody::delivery::{

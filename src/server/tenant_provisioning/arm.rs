@@ -1276,6 +1276,257 @@ fn refused(code: &str) -> ArmError {
     ArmError::Refused(code.into())
 }
 
+impl ArmClient {
+    /// The production writer key delivery transport
+    /// ([`super::seed::custody::delivery`]): this adapter's bound create
+    /// contract ([`Self::with_bound_creates`]), applied to the one
+    /// value-bearing create of the writer app. Refused unless the adapter is
+    /// bound to an operation and an isolation actuator
+    /// ([`super::worker::delivery_arm`]). `owner` is the operation's tenant
+    /// owner tag value.
+    pub(super) fn key_delivery(&self, owner: &str) -> Result<KeyDelivery<'_>, ApiError> {
+        if self.bound.is_none() || self.actuator.is_none() {
+            return Err(super::conflict(
+                "create_primitive_unproven",
+                "writer key delivery needs an operation-bound adapter with a proven isolation actuator",
+            ));
+        }
+        Ok(KeyDelivery {
+            arm: self,
+            owner: owner.into(),
+            writer: std::sync::OnceLock::new(),
+            absent: std::sync::atomic::AtomicBool::new(false),
+            put: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+/// See [`ArmClient::key_delivery`]. It serves one writer app, the first one
+/// asked for: a GET reads it (an app present but not recorded as created by
+/// our identity is unknown, never present-and-ours), and one PUT, only
+/// after this adapter read it absent, sends exactly the mapped profile body
+/// with our owner tag and one 64-hex secret it references, with a token of
+/// the proven actuator. Nothing is retried, redirected or resent.
+pub(super) struct KeyDelivery<'a> {
+    arm: &'a ArmClient,
+    owner: String,
+    writer: std::sync::OnceLock<String>,
+    absent: std::sync::atomic::AtomicBool,
+    put: std::sync::atomic::AtomicBool,
+}
+
+fn delivery_refused(detail: &'static str) -> ApiError {
+    super::conflict("writer_key_delivery_refused", detail)
+}
+
+/// Whether `value` holds a `secretRef` naming `name`.
+fn references(value: &Value, name: &str) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|v| references(v, name)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            (k.eq_ignore_ascii_case("secretRef") && v.as_str() == Some(name)) || references(v, name)
+        }),
+        _ => false,
+    }
+}
+
+fn wipe_secrets(secrets: &mut Value) {
+    if let Value::Array(secrets) = secrets {
+        for secret in secrets {
+            if let Some(Value::String(text)) = secret.get_mut("value").map(Value::take) {
+                crate::crypto::wipe(&mut text.into_bytes());
+            }
+        }
+    }
+}
+
+fn wipe_value(value: &mut Value) {
+    if let Some(secrets) = value.pointer_mut("/properties/configuration/secrets") {
+        wipe_secrets(secrets);
+    }
+}
+
+impl KeyDelivery<'_> {
+    /// The mapped, bound writer app `url` addresses, pinned on first use.
+    fn writer(&self, url: &Url) -> Result<&str, ApiError> {
+        use super::seed::custody::delivery::{API_VERSION as VERSION, BASE as PUBLIC};
+        let prefix = format!("{PUBLIC}/");
+        let id = url
+            .as_str()
+            .strip_suffix(&format!("?api-version={VERSION}"))
+            .and_then(|rest| rest.strip_prefix(&prefix))
+            .map(|path| format!("/{path}"))
+            .filter(|id| url.as_str() == format!("{PUBLIC}{id}?api-version={VERSION}"))
+            .ok_or_else(|| delivery_refused("not the public writer app URL"))?;
+        if !self.arm.bound_app(&id) {
+            return Err(super::conflict(
+                "create_name_unbound",
+                "writer key delivery addresses only an app name bound to this operation",
+            ));
+        }
+        if self.arm.body(&id).is_none() {
+            return Err(delivery_refused("the writer has no mapped profile body"));
+        }
+        let pinned = self.writer.get_or_init(|| id.clone());
+        if *pinned != id {
+            return Err(delivery_refused("one adapter delivers one writer"));
+        }
+        Ok(pinned)
+    }
+
+    fn get(&self, writer: &str) -> Result<Reply, ApiError> {
+        let unknown = || {
+            super::conflict(
+                "writer_key_delivery_unconfirmed",
+                "the writer app could not be read as absent or as created by our identity",
+            )
+        };
+        let token = self.arm.token().ok_or_else(unknown)?;
+        match self.arm.get(writer, &token) {
+            Ok(None) => {
+                self.absent.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Reply {
+                    status: 404,
+                    body: Some(Vec::new()),
+                })
+            }
+            Ok(Some(found)) if creator_matches(&found, &token) => Ok(Reply {
+                status: 200,
+                body: Some(found.to_string().into_bytes()),
+            }),
+            _ => Err(unknown()),
+        }
+    }
+
+    /// The sent body, checked against the mapped profile; the bytes to send.
+    fn checked(
+        &self,
+        writer: &str,
+        request: &reqwest::blocking::Request,
+    ) -> Result<Vec<u8>, ApiError> {
+        let shape =
+            || delivery_refused("the body is not the profile with one referenced 64-hex secret");
+        let bytes = request
+            .body()
+            .and_then(|body| body.as_bytes())
+            .ok_or_else(shape)?
+            .to_vec();
+        let parsed = serde_json::from_slice::<UniqueJson>(&bytes).map(|UniqueJson(v)| v);
+        let Ok(mut sent) = parsed else {
+            let mut bytes = bytes;
+            crate::crypto::wipe(&mut bytes);
+            return Err(shape());
+        };
+        let secrets = sent
+            .pointer("/properties/configuration/secrets")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let profile = self.arm.body(writer).ok_or_else(shape)?;
+        let expected = tagged(profile, &self.owner)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .map(|mut expected| {
+                expected["properties"]["configuration"]["secrets"] = secrets.clone();
+                expected
+            });
+        let one = secrets.as_array().filter(|s| s.len() == 1).and_then(|s| {
+            let secret = s[0].as_object().filter(|o| o.len() == 2)?;
+            let name = secret.get("name")?.as_str()?;
+            let value = secret.get("value")?.as_str()?;
+            (!name.is_empty()
+                && value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && references(profile, name))
+            .then_some(())
+        });
+        let matched = one.is_some() && expected.as_ref() == Some(&sent);
+        wipe_value(&mut sent);
+        if let Some(mut expected) = expected {
+            wipe_value(&mut expected);
+        }
+        let mut secrets = secrets;
+        wipe_secrets(&mut secrets);
+        if !matched {
+            let mut bytes = bytes;
+            crate::crypto::wipe(&mut bytes);
+            return Err(shape());
+        }
+        Ok(bytes)
+    }
+
+    fn put(&self, writer: &str, request: &reqwest::blocking::Request) -> Result<Reply, ApiError> {
+        use std::sync::atomic::Ordering;
+        if !self.absent.load(Ordering::SeqCst) {
+            return Err(delivery_refused("the writer was not read absent first"));
+        }
+        let mut bytes = self.checked(writer, request)?;
+        if self.put.swap(true, Ordering::SeqCst) {
+            crate::crypto::wipe(&mut bytes);
+            return Err(delivery_refused("the one create was already sent"));
+        }
+        let unknown = || {
+            super::conflict(
+                "writer_key_delivery_unconfirmed",
+                "the writer create may have been applied; reconcile it read-only",
+            )
+        };
+        let Some(token) = self.arm.token() else {
+            crate::crypto::wipe(&mut bytes);
+            return Err(super::conflict(
+                "token_unavailable",
+                "no management token; nothing was sent",
+            ));
+        };
+        let actuator = self.arm.actuator.as_deref().unwrap_or_default();
+        let oid =
+            claims(&token).and_then(|c| c.get("oid").and_then(Value::as_str).map(str::to_owned));
+        if !oid.is_some_and(|oid| oid.eq_ignore_ascii_case(actuator)) {
+            crate::crypto::wipe(&mut bytes);
+            return Err(super::conflict(
+                "actuator_identity_mismatch",
+                "the management token does not carry the proven isolation actuator; nothing was sent",
+            ));
+        }
+        // The client consumes and drops the body; reqwest cannot wipe it.
+        let response = self
+            .arm
+            .http
+            .put(self.arm.url(writer, ""))
+            .header("authorization", &token)
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .map_err(|_| unknown())?;
+        let status = response.status().as_u16();
+        Ok(Reply {
+            status,
+            body: azure::read_limited(response, BODY_MAX).ok(),
+        })
+    }
+}
+
+impl super::seed::custody::delivery::sealed::Sealed for KeyDelivery<'_> {}
+
+impl super::seed::custody::delivery::Transport for KeyDelivery<'_> {
+    fn send(
+        &self,
+        request: reqwest::blocking::Request,
+    ) -> Result<super::seed::custody::delivery::Reply, ApiError> {
+        let writer = self.writer(request.url())?;
+        let reply = match *request.method() {
+            reqwest::Method::GET if request.body().is_none() => self.get(writer)?,
+            reqwest::Method::PUT => self.put(writer, &request)?,
+            _ => return Err(delivery_refused("only one GET or the one PUT")),
+        };
+        Ok(super::seed::custody::delivery::Reply {
+            status: reply.status,
+            bytes: reply.body.unwrap_or_default(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::aca::Driver;
@@ -6062,5 +6313,278 @@ mod tests {
                 .code,
             "create_name_unbound"
         );
+    }
+
+    // ------------------------------------------------ writer key delivery
+
+    const ACTUATOR: &str = "99999999-0000-0000-0000-000000000000";
+    const SEED: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    use reqwest::Method;
+
+    /// The retained writer launch: one container reading `seed-key`.
+    fn key_body() -> Value {
+        let mut body = desired(IMAGE);
+        body["properties"]["template"]["containers"][0]["env"] =
+            json!([{"name": "VLITE_SEED_KEY", "secretRef": "seed-key"}]);
+        body
+    }
+
+    fn key_adapter(base: &str, id: &str) -> ArmClient {
+        adapter(base, vec![(id.to_owned(), key_body())], None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap()
+            .with_actuator(ACTUATOR)
+    }
+
+    /// A request as `delivery::deliver` builds it, at the public ARM URL.
+    fn key_request(method: Method, id: &str, body: Option<&Value>) -> reqwest::blocking::Request {
+        use super::super::seed::custody::delivery::{API_VERSION as V, BASE};
+        let url = Url::parse(&format!("{BASE}{id}?api-version={V}")).unwrap();
+        let mut request = reqwest::blocking::Request::new(method, url);
+        if let Some(body) = body {
+            *request.body_mut() = Some(serde_json::to_vec(body).unwrap().into());
+        }
+        request
+    }
+
+    /// The one value-bearing body: the tagged launch plus one secret.
+    fn key_put(secrets: Value) -> Value {
+        let mut body: Value = serde_json::from_slice(&tagged(&key_body(), OWNER).unwrap()).unwrap();
+        body["properties"]["configuration"]["secrets"] = secrets;
+        body
+    }
+
+    fn sent(
+        delivery: &KeyDelivery<'_>,
+        request: reqwest::blocking::Request,
+    ) -> Result<(u16, Vec<u8>), String> {
+        use super::super::seed::custody::delivery::Transport;
+        delivery
+            .send(request)
+            .map(|reply| (reply.status, reply.bytes))
+            .map_err(|error| error.code.to_string())
+    }
+
+    /// Key delivery needs both the bound create contract and the proven
+    /// actuator; without either, nothing is built or sent.
+    #[test]
+    fn key_delivery_needs_a_bound_adapter_with_a_proven_actuator() {
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let id = bound_app();
+        let unbound = adapter(&base, vec![(id.clone(), key_body())], None);
+        let bound = adapter(&base, vec![(id.clone(), key_body())], None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap();
+        for arm in [unbound.with_actuator(ACTUATOR), bound] {
+            assert_eq!(
+                arm.key_delivery(OWNER).err().unwrap().code,
+                "create_primitive_unproven"
+            );
+        }
+        assert!(fake.finish().is_empty());
+    }
+
+    /// Only the public URL of the one mapped, operation-bound writer, by one
+    /// GET or PUT, is served; anything else refuses before any request.
+    #[test]
+    fn key_delivery_serves_only_the_bound_writer_url() {
+        use super::super::seed::custody::delivery::BASE;
+        let (listener, base) = bind();
+        let fake = serve(listener, vec![]);
+        let id = bound_app();
+        let foreign =
+            app(&aca::bound_app_name("fedcba9876543210fedcba9876543210", "writer").unwrap());
+        let arm = adapter(
+            &base,
+            vec![
+                (id.clone(), key_body()),
+                (foreign.clone(), key_body()),
+                (app("app-1"), key_body()),
+            ],
+            None,
+        )
+        .with_bound_creates(BOUND_OP)
+        .unwrap()
+        .with_actuator(ACTUATOR);
+        let delivery = arm.key_delivery(OWNER).unwrap();
+        assert_eq!(
+            sent(&delivery, key_request(Method::GET, &foreign, None)),
+            Err("create_name_unbound".into())
+        );
+        assert_eq!(
+            sent(&delivery, key_request(Method::GET, &app("app-1"), None)),
+            Err("create_name_unbound".into())
+        );
+        let unmapped = app(&aca::bound_app_name(BOUND_OP, "reader-1").unwrap());
+        assert_eq!(
+            sent(&delivery, key_request(Method::GET, &unmapped, None)),
+            Err("writer_key_delivery_refused".into())
+        );
+        for url in [
+            format!("{base}{id}?api-version={API_VERSION}"),
+            format!("{BASE}{id}?api-version=2024-03-01"),
+            format!("{BASE}{id}?api-version={API_VERSION}&x=1"),
+            format!("{BASE}{id}/listSecrets?api-version={API_VERSION}"),
+            format!("{BASE}{id}"),
+        ] {
+            let request = reqwest::blocking::Request::new(Method::GET, Url::parse(&url).unwrap());
+            let code = sent(&delivery, request).unwrap_err();
+            assert!(
+                ["writer_key_delivery_refused", "create_name_unbound"].contains(&code.as_str()),
+                "{url}: {code}"
+            );
+        }
+        for method in [Method::POST, Method::DELETE, Method::PATCH] {
+            assert_eq!(
+                sent(&delivery, key_request(method, &id, None)),
+                Err("writer_key_delivery_refused".into())
+            );
+        }
+        // A PUT before the writer reads absent sends nothing, not even a token.
+        assert_eq!(
+            sent(
+                &delivery,
+                key_request(
+                    Method::PUT,
+                    &id,
+                    Some(&key_put(json!([{"name": "seed-key", "value": SEED}])))
+                )
+            ),
+            Err("writer_key_delivery_refused".into())
+        );
+        assert!(fake.finish().is_empty());
+    }
+
+    /// A GET reads absent as 404, an app ARM records as created by our
+    /// identity as 200, and anything else (a foreign creator, an error) as
+    /// unknown, never as present-and-ours.
+    #[test]
+    fn key_delivery_reads_a_foreign_creator_as_unknown() {
+        let id = bound_app();
+        for (answer, expected) in [
+            (status(404), Ok(404)),
+            (ok(bound_found(&id, Some(OWNER), PRINCIPAL)), Ok(200)),
+            (
+                ok(bound_found(&id, Some(OWNER), "someone-else")),
+                Err("writer_key_delivery_unconfirmed".to_owned()),
+            ),
+            (
+                status(403),
+                Err("writer_key_delivery_unconfirmed".to_owned()),
+            ),
+        ] {
+            let (listener, base) = bind();
+            let fake = serve(listener, vec![jwt_token(), on(line("GET", &id), answer)]);
+            let arm = key_adapter(&base, &id);
+            let delivery = arm.key_delivery(OWNER).unwrap();
+            let got =
+                sent(&delivery, key_request(Method::GET, &id, None)).map(|(status, _)| status);
+            assert_eq!(got, expected);
+            fake.finish();
+        }
+    }
+
+    /// After an absent read, a body other than the tagged launch with one
+    /// referenced 64-hex secret is refused with no PUT; the exact body is
+    /// sent once with the actuator's token, and never again.
+    #[test]
+    fn key_delivery_sends_one_exact_put_after_an_absent_read() {
+        let id = bound_app();
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![
+                jwt_token(),
+                on(line("GET", &id), status(404)),
+                on(
+                    line("PUT", &id),
+                    reply(
+                        201,
+                        &[],
+                        &bound_found(&id, Some(OWNER), PRINCIPAL).to_string(),
+                    ),
+                ),
+            ],
+        );
+        let arm = key_adapter(&base, &id);
+        let delivery = arm.key_delivery(OWNER).unwrap();
+        assert_eq!(
+            sent(&delivery, key_request(Method::GET, &id, None))
+                .unwrap()
+                .0,
+            404
+        );
+        let good = key_put(json!([{"name": "seed-key", "value": SEED}]));
+        let mut retagged = good.clone();
+        retagged["tags"]["vlite-tenant"] = json!("vlite-tenant:other");
+        let mut imaged = good.clone();
+        imaged["properties"]["template"]["containers"][0]["image"] =
+            json!("example.azurecr.io/other:2");
+        let mut extra = good.clone();
+        extra["properties"]["configuration"]["ingress"] = json!({"external": true});
+        for bad in [
+            key_put(json!([])),
+            key_put(json!([{"name": "seed-key", "value": SEED}, {"name": "x", "value": SEED}])),
+            key_put(json!([{"name": "seed-key", "value": SEED.to_ascii_uppercase()}])),
+            key_put(json!([{"name": "seed-key", "value": &SEED[1..]}])),
+            key_put(json!([{"name": "other", "value": SEED}])),
+            key_put(json!([{"name": "seed-key", "value": SEED, "keyVaultUrl": "https://x"}])),
+            retagged,
+            imaged,
+            extra,
+        ] {
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(&bad))),
+                Err("writer_key_delivery_refused".into()),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good)))
+                .unwrap()
+                .0,
+            201
+        );
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+            Err("writer_key_delivery_refused".into())
+        );
+        let seen = fake.finish();
+        let put = &seen[2];
+        assert!(
+            put.header("authorization")
+                .unwrap()
+                .starts_with("Bearer eyJ")
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&put.body).unwrap(), good);
+    }
+
+    /// A token for any identity other than the proven actuator sends no PUT.
+    #[test]
+    fn key_delivery_sends_nothing_under_another_actuator() {
+        let id = bound_app();
+        let (listener, base) = bind();
+        let fake = serve(
+            listener,
+            vec![jwt_token(), on(line("GET", &id), status(404))],
+        );
+        let arm = adapter(&base, vec![(id.clone(), key_body())], None)
+            .with_bound_creates(BOUND_OP)
+            .unwrap()
+            .with_actuator("88888888-0000-0000-0000-000000000000");
+        let delivery = arm.key_delivery(OWNER).unwrap();
+        assert_eq!(
+            sent(&delivery, key_request(Method::GET, &id, None))
+                .unwrap()
+                .0,
+            404
+        );
+        let good = key_put(json!([{"name": "seed-key", "value": SEED}]));
+        assert_eq!(
+            sent(&delivery, key_request(Method::PUT, &id, Some(&good))),
+            Err("actuator_identity_mismatch".into())
+        );
+        assert_eq!(fake.finish().len(), 2);
     }
 }

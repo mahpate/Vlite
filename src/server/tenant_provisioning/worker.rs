@@ -160,6 +160,28 @@ pub(super) fn production_arm(
     }
 }
 
+/// The production writer key delivery adapter: [`production_arm`]'s
+/// isolation binding for the one `writer` body of `operation_id`. Refused
+/// (`create_primitive_unproven`) unless the preflight record under
+/// `admin_dir` declares an isolation boundary that a live RBAC read proves
+/// now, with `writer` inside it ([`arm::ArmClient::key_delivery`]).
+pub(super) fn delivery_arm(
+    client_id: Option<String>,
+    admin_dir: &std::path::Path,
+    operation_id: &str,
+    writer: &str,
+    body: &Value,
+) -> Result<arm::ArmClient, ApiError> {
+    let bodies = BTreeMap::from([(writer.to_owned(), body.clone())]);
+    let client = arm::ArmClient::new(
+        bodies.clone(),
+        crate::server::cloud_backup::azure::IdentitySource::from_env(),
+        client_id.clone(),
+    )?;
+    let source = aca::preflight_evidence::Source::production(admin_dir, client_id);
+    bind(client, operation_id, &bodies, || source.isolation())
+}
+
 /// Binds `client` to `operation_id`'s creates when `isolation` proves a
 /// boundary containing every body; unbound when none is declared.
 fn bind(
