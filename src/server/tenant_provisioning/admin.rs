@@ -3008,7 +3008,18 @@ pub(super) fn run_to(
                 }
                 None => super::worker::Proofs::default(),
             },
-            &super::worker::production_arm(client_id, preflight.clone()),
+            &super::worker::production_arm(
+                client_id,
+                preflight.clone(),
+                // The tenant reader tokens are held in this runtime's own
+                // custody; without it a reader's secrets stay refused.
+                deployments.custody().ok().map(|custody| {
+                    let ops = deployments.ops.clone();
+                    let tokens: super::arm::ReaderTokens =
+                        std::sync::Arc::new(move |tenant: &str| custody.reader_token(&ops, tenant));
+                    tokens
+                }),
+            ),
             operation.as_deref(),
             &attempt,
             now,
@@ -3164,7 +3175,7 @@ fn transfer_worked<R: StagedRunners>(
         deployments,
         log,
         &super::worker::Proofs::default(),
-        &super::worker::production_arm(None, None),
+        &super::worker::production_arm(None, None, None),
         Some(&operation),
         Some(authority),
         attempt,

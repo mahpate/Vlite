@@ -221,6 +221,22 @@ pub(super) trait Arm {
     /// already-stopped app still settles by readback when no step was ever
     /// recorded for it, and journaled stops are resumed either way.
     fn dispatches_new_stops(&self) -> bool;
+    /// Stage the values of a reader app's referenced secrets for its next
+    /// create: `secrets` (the resolved projections) plus the tenant's reader
+    /// token under `token_ref`. Called before the reader worker claims
+    /// anything, so a refusal records nothing. Adapters that never send
+    /// secret values (fakes) accept and ignore it; one that sends them
+    /// ([`super::arm::ArmClient`]) refuses unless the set is exactly the
+    /// body's declared one and its token source is custody-backed.
+    fn stage_reader_secrets(
+        &self,
+        _app: &str,
+        _tenant: &str,
+        _token_ref: &str,
+        _secrets: &[super::reader_inputs::SecretFile],
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
     /// Starts `call`. `Ok` is a handle [`Arm::poll`] can watch; it may name
     /// an effect the platform never accepted (an outcome unknown when the
     /// request was sent), whose poll then never reports `Succeeded` on its
@@ -1133,25 +1149,9 @@ fn one<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 /// which names exist, never their contents. A body without the reader
 /// layout (a writer's) is not compared.
 pub(super) fn secret_drift(desired: Option<&Value>, found: &Value) -> bool {
-    let Some(Ok(Some(delivery))) = desired.map(reader_delivery) else {
+    let Some(want) = desired.and_then(reader_secret_names) else {
         return false;
     };
-    let mut want: BTreeSet<&str> = delivery
-        .projections
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let containers = desired
-        .and_then(|body| body.pointer("/properties/template/containers"))
-        .and_then(Value::as_array);
-    for container in containers.into_iter().flatten() {
-        let env = container.get("env").and_then(Value::as_array);
-        for var in env.into_iter().flatten() {
-            if let Some(name) = var.get("secretRef").and_then(Value::as_str) {
-                want.insert(name);
-            }
-        }
-    }
     let live = one(found, "properties")
         .and_then(|p| one(p, "configuration"))
         .and_then(|c| one(c, "secrets"))
@@ -1168,11 +1168,35 @@ pub(super) fn secret_drift(desired: Option<&Value>, found: &Value) -> bool {
             return true;
         }
         match map.get("name").and_then(Value::as_str) {
-            Some(name) if seen.insert(name) => {}
+            Some(name) if seen.insert(name.to_owned()) => {}
             _ => return true,
         }
     }
     seen != want
+}
+
+/// The exact secret names a reader body declaring the reader layout needs:
+/// its generation's projections plus each `secretRef` its containers' `env`
+/// names. `None` for a body without the layout (or an invalid one).
+pub(super) fn reader_secret_names(desired: &Value) -> Option<BTreeSet<String>> {
+    let delivery = reader_delivery(desired).ok()??;
+    let mut want: BTreeSet<String> = delivery
+        .projections
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let containers = desired
+        .pointer("/properties/template/containers")
+        .and_then(Value::as_array);
+    for container in containers.into_iter().flatten() {
+        let env = container.get("env").and_then(Value::as_array);
+        for var in env.into_iter().flatten() {
+            if let Some(name) = var.get("secretRef").and_then(Value::as_str) {
+                want.insert(name.to_owned());
+            }
+        }
+    }
+    Some(want)
 }
 /// The reader delivery slice (offline): the reader layout that
 /// `deploy/azure-container-apps/ha/templates.ps1` generated before W-AUTH

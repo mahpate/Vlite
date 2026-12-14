@@ -140,18 +140,38 @@ pub(super) type Built = Result<Box<dyn aca::Arm>, ApiError>;
 /// declared boundary that does not prove, or a body outside it, refuses
 /// building (`isolation_unproven`). Trusted administrators of the boundary
 /// remain a stated trust assumption, not something this fences.
+///
+/// With `reader_tokens` (the admin's custody-backed tenant reader tokens), a
+/// bound adapter for an operation also sends a reader's declared secrets on
+/// its create ([`arm::ArmClient::with_reader_source`]); without them, or
+/// unbound, a reader layout still refuses (`reader_secret_source_unproven`).
+/// The reader worker reaches the adapter only past OD-006 preflight and its
+/// pin scope (`pin_scope_unproven` while production supplies none), so this
+/// source is dormant in production until those gates prove.
 pub(super) fn production_arm(
     client_id: Option<String>,
     admin_dir: Option<std::path::PathBuf>,
+    reader_tokens: Option<arm::ReaderTokens>,
 ) -> impl Fn(Option<&str>, &BTreeMap<String, Value>) -> Built {
     move |operation_id, bodies| {
-        let client = arm::ArmClient::new(
-            bodies.clone(),
-            crate::server::cloud_backup::azure::IdentitySource::from_env(),
-            client_id.clone(),
-        )?;
+        let identity = crate::server::cloud_backup::azure::IdentitySource::from_env;
         let (Some(operation_id), Some(directory)) = (operation_id, &admin_dir) else {
-            return Ok(Box::new(client));
+            return Ok(Box::new(arm::ArmClient::new(
+                bodies.clone(),
+                identity(),
+                client_id.clone(),
+            )?));
+        };
+        // Only an operation-bound adapter with custody-backed reader tokens
+        // may send a reader's declared secrets; any other keeps refusing them.
+        let client = match &reader_tokens {
+            Some(tokens) => arm::ArmClient::with_reader_source(
+                bodies.clone(),
+                identity(),
+                client_id.clone(),
+                tokens.clone(),
+            )?,
+            None => arm::ArmClient::new(bodies.clone(), identity(), client_id.clone())?,
         };
         let source = aca::preflight_evidence::Source::production(directory, client_id.clone());
         Ok(Box::new(bind(client, operation_id, bodies, || {
@@ -1462,7 +1482,7 @@ mod tests {
         // No production adapter dispatches new creates, even given a
         // (well-formed or not) operation ID: the bound create is not a
         // create-only or ownership fence (see `production_arm`).
-        let production = production_arm(None, None);
+        let production = production_arm(None, None, None);
         assert!(!production(None, &bodies).unwrap().dispatches_new_creates());
         let op = "0123456789abcdef0123456789abcdef";
         for given in [op, "", "0123456789ABCDEF0123456789ABCDEF", &op[1..]] {
@@ -1474,15 +1494,17 @@ mod tests {
         }
         let bodies = BTreeMap::from([(writer("contoso"), json!({"location": "westus2"}))]);
         assert!(
-            production_arm(Some("01234567-89ab-cdef-0123-456789abcdef".into()), None)(
-                None, &bodies
-            )
+            production_arm(
+                Some("01234567-89ab-cdef-0123-456789abcdef".into()),
+                None,
+                None
+            )(None, &bodies)
             .is_ok()
         );
         let w = world();
         let id = w.submit("a", "contoso");
         let built = Cell::new(0);
-        let production = production_arm(None, None);
+        let production = production_arm(None, None, None);
         let counted = |_: Option<&str>, bodies: &BTreeMap<String, Value>| {
             built.set(built.get() + 1);
             production(None, bodies)
@@ -1590,7 +1612,7 @@ mod tests {
         let id = w.submit("a", "contoso");
         let control = w.memory.raw(CONTROL).unwrap();
         let built = Cell::new(0);
-        let production = production_arm(None, None);
+        let production = production_arm(None, None, None);
         let wrapped =
             |_: Option<&str>, bodies: &BTreeMap<String, Value>| -> Result<Box<dyn Arm>, ApiError> {
                 built.set(built.get() + 1);

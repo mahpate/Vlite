@@ -4,6 +4,7 @@ use super::*;
 use std::fs::File;
 
 pub(in super::super) mod delivery;
+pub(in super::super) mod reader_token;
 pub(in super::super) mod validator;
 
 fn refused() -> ApiError {
