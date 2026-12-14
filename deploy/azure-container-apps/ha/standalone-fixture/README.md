@@ -1035,3 +1035,164 @@ manifest):**
 - The request, execution, replica, start, inventory and delete-ownership
   records are bound by the manifest. `create-intent` is committed but not
   listed in the manifest.
+
+## Parent acceptance record: integration checkpoint 47e27187
+
+The parent session independently accepted
+`47e2718738c0fdac79081a9f886ebe69b692ad0f`. The acceptance covers the merge
+composition and the local checks recorded above. It is **not** a new runtime
+or image acceptance.
+
+What the parent verified:
+
+- All 11 log hashes in the `b4862de5` check table.
+- All 32 published probe evidence blobs.
+
+Provenance: parent files `ha-4601bd0c-integration-execution.json`, SHA-256
+`fee8138a71327e94bb83abaa339c630eb4584d314b3b2a9f96aefdc9d3ccd456`.
+
+**Nuance in the `b4862de5` record.** The inner Linux runner
+(`linux-checks.sh`) was fail-fast. The outer PowerShell wrapper, however,
+*printed* the WSL exit status instead of propagating it. The parent recovered
+the actual `wsl` exit code, which was 0, so the acceptance does not rely on
+the outer process's exit code. The wrappers for the next checkpoint (below)
+propagate the WSL exit code and fail on it.
+
+## Integration record: provisioning checkpoint 897ab16e (reader-token custody and create-time reader secret staging)
+
+Provisioning checkpoint `897ab16e51383214d54bc6606a466d94fb7f5713` was merged
+no-ff into the accepted baseline `47e27187` as
+`c27779cd349e4ce30018eae1c551cd9faba347f3`. The merge had no conflicts. Its
+direct parent is `b4862de5`.
+
+On the merge, the following match `897ab16e` exactly (empty diff): `src`,
+`tests`, `site`, `docs/API.md`, `Cargo.toml`, `Cargo.lock`, `build.rs`,
+`.cargo` and `docs/projects`. `deploy` is unchanged from `47e27187`, so all
+earlier byte-exact probe evidence is retained as it was.
+
+**Scope, as stated by the provisioning owner:**
+
+- **Token custody.** Each tenant gets one random reader token under the
+  locked admin directory. Only its SHA-256 is committed, in a create-only
+  Blob record. A lost, tampered or foreign token refuses with
+  `reader_token_custody_unproven`; it is never regenerated.
+- **Create-time staging.** `Arm::stage_reader_secrets` stages the exact
+  checked secret set of a reader create into the bound PUT.
+- **Dormant in production.** OD-006 (`profile_unsupported`) and
+  `pin_scope_unproven` refuse before the adapter is built, so no reader is
+  created.
+
+What this checkpoint is **not**:
+
+- completed reader admission, enrollment or scaling;
+- live ARM delivery;
+- seed installation.
+
+Who presents the reader token is undecided. These refusals are unchanged:
+
+- `update_fence_unproven`
+- `reader_enrollment_unproven`
+- `projection_freshness_unproven`
+- `serving_freshness_unproven`
+- writer-only routing
+
+**Parent source qualification of `897ab16e` (independent, in parallel).**
+These files are in the parent session's files directory.
+
+- **Linux selector run.** The parent compiled a clean detached Q: checkout
+  fresh on Linux and ran the tenant-provisioning selector: 1387 passed,
+  0 failed, 4 ignored (Azurite cases).
+  - Log: `ha-897ab16e-parent-readers-linux.log`, SHA-256
+    `9ff70cef8637ef4f789b0b1d027407ff076d89f111a0fad86be473d3cfa68b32`.
+  - Manifest: `ha-897ab16e-parent-reader-qualification.json`, SHA-256
+    `fd172d638d32f5196e8443d8771d95cf100a34fc27095db5d83149428c6aac93`.
+  - The parent's initial Linux-git guard failed before any test ran, because
+    of the Windows gitdir metadata. The corrected native Windows guard is
+    preserved, and both the WSL and outer exit codes were 0.
+- **Container carrier run.** The exact `897ab16e` reader-token custody
+  regression also passed as UID/GID 10001 inside the parent's existing
+  pinned Python carrier. The container had no network, all capabilities
+  dropped, a read-only root, and private ext4 storage.
+  - Manifest: `ha-897ab16e-reader-custody-container-qualification.json`,
+    SHA-256
+    `36c8a7e180ec6e7eaf1e9a7b0e91f983fc459499ebae0464378356edc108ec6d`. It
+    binds the runner, success and failure logs.
+  - The first try used tmpfs storage. The existing custody filesystem
+    allowlist correctly refused it.
+  - This is a library-test carrier, **not** an application-image
+    acceptance.
+
+The parent hashes above were rechecked in this session. Earlier parent image
+and runtime acceptances apply to their own sources and do not carry over.
+
+The unwired sealed-placement candidate `76af4069` belongs to the provisioning
+lane and is **not** part of this integration.
+
+My checks ran on `c27779cd`. Logs, statuses and wrappers are in my session
+files under `ha-c27779cd-checks/`.
+
+- **Outer wrapper (`run-checks.ps1`):**
+  - Sets `$ErrorActionPreference='Stop'` and first checks the exact HEAD.
+  - Records `START`/`EXIT <rc>` for every command in `win-status.txt`, and
+    exits with the first nonzero code. That includes the **`wsl` exit code
+    itself**.
+  - Then requires `status.txt` to end with `ALL_OK`.
+  - Its own exit code is captured in `outer-exit.txt`.
+- **Inner Linux runner (`linux-checks.sh`):** uses `set -euo pipefail` with
+  an `ERR` trap and runs no git. The outer wrapper's Windows HEAD check binds
+  the tree.
+
+| Command | Exit | Result | Log SHA-256 |
+|---|---|---|---|
+| `wsl -e bash linux-checks.sh` (outer) | 0 | inner `status.txt` ends `ALL_OK` | `wsl-linux-checks.log` (empty) |
+| Linux `cargo test --locked --features server --lib -- server::tenant_provisioning server::gateway server::credentials` | 0 | 1476 passed, 0 failed, 4 ignored (Azurite) | `a8b504e5d45a66a84b6f5ac1fa5ccbd4065cb47417007aac7e98ddd5281a4c1a` |
+| Linux `cargo test --locked --features server,mcp --test graph_surface_parity` | 0 | 7 passed | `3d1285095efdcf455de25325baf5389f412a90568e7b5762ac6e4b82cddce422` |
+| Linux `cargo clippy --locked --features server --all-targets -- -D warnings` | 0 | clean | `4d62d028833f39debc1f31b6b4a9009d4217dce6f303e4a897082d6154ac0595` |
+| Linux `cargo fmt --check` | 0 | clean (empty log) | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `python tests/openapi_contract.py` | 0 | OK | `d390fe2360bdae4b11899fc14a3d6690ad83b29f32d2b786c2561066f4bf22c4` |
+| `python tests/admin_route_coverage.py` | 0 | 72 method/actions, 61 paths | `2995c539b316ddbbb0b407ba5232270a93e7618d27f367bf28b8cc80ea7c00de` |
+| `python tests/api_reference.py` | 0 | 956 public API items documented | `d5ac807c20e5d01177fd2948c25f24abd5bbc41abd8383fc3394ea6c733fd0ed` |
+| `python scripts/build_site_docs.py site <tmp>` | 0 | built; temp output removed | `33f1e15e6fbbb7400fb22efae611385de23aea20f92346f7336f7ce0a87c6392` |
+| `pwsh maintenance-driver.test.ps1` | 0 | passed | `04fa238d43ab394fe64ac935fc17f73d52ff70a86e1120600ae766dab920da2c` |
+| `pwsh test.ps1` | 0 | native assertions and recording mocks passed; no Azure | `92e10473a658d3f913853072d81010c523cde15e921a3ac5407c33713c56431e` |
+| `pwsh qualify-disposable-writer.test.ps1` | 0 | 5976 checks passed | `ec76d488fa92968f310937e06936275571f844cf0adf7a95041277bdcc86e717` |
+
+Wrapper and status hashes:
+
+- `run-checks.ps1`: `9f16ee480ec39e98c642de165ce610131741348c4c104834867565b98cea1bea`
+- `linux-checks.sh`: `045172e9c97c94d2cabe582f93a6c283183e4af763938e503aa2d69c09be5ec3`
+- `win-status.txt`: `d75b3490d907ed25b2f2d44b44355908ed478dffc21354a94fc2d6e0323c850e`
+- `status.txt`: `e1534df0fee328cd77f20db619cb1281a5d73098381d4fbe836026d6f9f78961`
+- `outer-exit.txt` (`run-checks.ps1 exit=0`): `ee3e1d62d50adb58c35770ea939bded4e89a62fe9243fcfdfd8a936f685c77f8`
+
+**Attempt 1 (preserved, `-attempt1` suffixes).** The first inner runner
+checked HEAD with git inside WSL. WSL git cannot read this worktree's Windows
+gitdir pointer, so it failed before any test. The wrapper stopped on that
+`wsl` exit 1 (`outer-exit-attempt1.txt`: `run-checks.ps1 exit=1`). The rerun
+moved the HEAD check to the Windows wrapper only; the checks are unchanged.
+
+**Not run for this checkpoint:**
+
+- Windows cargo
+- Azurite tests
+- dashboard tours and site-link checks (no `src/dashboard` or `site` change from `897ab16e`)
+- any image build, container run or ACA run
+
+The checkpoint is source-identical to `897ab16e`, so the owner's evidence and
+the parent qualifications above apply to the same source. My own runs are
+local checks only, not runtime acceptance.
+
+**Still refused or unproven:**
+
+- OD-002 installation
+- OD-006
+- `pin_scope_unproven`
+- `update_fence_unproven`
+- `reader_enrollment_unproven`
+- `projection_freshness_unproven`
+- `serving_freshness_unproven`
+- writer-only routing
+- final image and ACA qualification
+
+**Excluded:** the docs-only `5efd661c` and the sealed-placement candidate
+`76af4069` (provisioning lane).
