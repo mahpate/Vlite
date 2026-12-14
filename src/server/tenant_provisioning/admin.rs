@@ -2613,8 +2613,10 @@ pub(super) fn run(
 /// record under the locked admin directory declares an isolation boundary a
 /// live RBAC read proves, with the writer inside it; nothing is then sent.
 /// A profile with the generated seed installer also receives the published
-/// seed as its operation-bound install bundle secret; the installer's run
-/// is not observed here and proves no OD-002/OD-006 authority.
+/// seed as its operation-bound install bundle secret, only under the claim
+/// that seeded the create and once that install is recorded as its fenced
+/// journal step; the installer's run is not observed here and proves no
+/// OD-002/OD-006 authority.
 fn deliver_writer_key(
     deployments: &Deployments,
     log: Option<&audit::Log>,
@@ -2640,6 +2642,22 @@ fn deliver_writer_key(
         .bodies()
         .get(&writer)
         .ok_or_else(|| invalid("the linked create has no writer body"))?;
+    // Delivery takes no claim of its own: it acts only under the claim that
+    // seeded the create ([`seed_writer`]'s, still current), never one it
+    // could win from another attempt. Nothing, not even a token, is
+    // requested without it.
+    let journal = deployments.ops.journal(&intent.operation_id)?;
+    if journal.attempt.as_deref() != Some(SEED_ATTEMPT) || super::recorded_seed(&journal).is_none()
+    {
+        return Err(conflict(
+            "seed_install_unauthorized",
+            "the create is not held by the claim that seeded it; nothing is sent",
+        ));
+    }
+    let fence = super::Fence {
+        attempt: SEED_ATTEMPT.to_owned(),
+        epoch: journal.fence,
+    };
     let client =
         super::worker::delivery_arm(client_id, directory, &intent.operation_id, &writer, body)?;
     let owner = format!("{}:{}", super::aca::OWNER_TAG, intent.tenant_id);
@@ -2647,6 +2665,7 @@ fn deliver_writer_key(
     let outcome = deliver(
         &deployments.ops,
         deployment,
+        &fence,
         || deployments.custody(),
         deployments.handoff()?,
         &transport,

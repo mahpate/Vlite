@@ -7143,6 +7143,44 @@ mod tests {
                 Err("writer_key_delivery_refused".into())
             );
         }
+        // Only the exact generated init container is sent: a changed,
+        // foreign, extra, missing or respelled one is refused at ARM.
+        let init = |edit: &dyn Fn(&mut Value)| {
+            let mut sent = put(json!([k, b]));
+            edit(&mut sent["properties"]["template"]);
+            sent
+        };
+        for bad in [
+            init(&|t| t["initContainers"][0]["image"] = json!("busybox")),
+            init(&|t| t["initContainers"][0]["args"][1] = json!("seed-writer")),
+            init(&|t| t["initContainers"][0]["env"][0]["secretRef"] = json!("other-g1")),
+            init(&|t| {
+                t["initContainers"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name": "foreign", "image": "busybox"}))
+            }),
+            init(&|t| t["initContainers"] = json!([])),
+            init(&|t| {
+                t.as_object_mut().unwrap().remove("initContainers");
+            }),
+            init(&|t| {
+                let generated = t.as_object_mut().unwrap().remove("initContainers").unwrap();
+                t["InitContainers"] = generated;
+            }),
+            init(&|t| {
+                t["initContainers"] = json!([aca::seed_install_init(
+                    "fedcba9876543210fedcba9876543210",
+                    &t["containers"][0]
+                )
+                .unwrap()])
+            }),
+        ] {
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(&bad))),
+                Err("writer_key_delivery_refused".into())
+            );
+        }
         let good = put(json!([k, b]));
         assert_eq!(
             sent(&delivery, key_request(Method::PUT, &id, Some(&good)))

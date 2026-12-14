@@ -5022,18 +5022,74 @@ Regressions:
 - `seed_tests::create::only_the_exact_generated_seed_installer_is_admitted`;
 - `arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`;
 - `admin::tests::custody::linux::delivery::an_installer_create_sends_the_key_then_its_exact_bundle_once`;
-- `admin::tests::cli_seed_install_takes_only_its_operation`.
+- `admin::tests::cli_seed_install_takes_only_its_operation`;
+- `admin::tests::custody::linux::delivery::delivery_under_any_other_or_stale_claim_sends_and_records_nothing`.
+
+#### Install authority: caller, claim, journal and receipt (offline)
+
+This follow-up uses only the existing operation journal fence and the sealed
+create-only placement. It adds no service, flag or dependency.
+
+1. **Caller claim before any effect.** `admin.rs::deliver_writer_key` first
+   requires the journal's seed claim: attempt `admin-seed` and a recorded seed.
+   Otherwise it refuses `seed_install_unauthorized` before it acquires an ARM
+   token or transport. `custody::delivery::deliver` takes that `Fence`. Everything
+   before `Operations::holds` only reads: launch screening, local custody and the
+   published seed. Another attempt's fence is `actuator_not_owner`, and an older
+   epoch is `actuator_fence_stale`. Neither records, writes nor sends anything.
+2. **Journaled authorization.** For an installer profile,
+   `seed::install::authorize` records a non-destructive, fenced `seed-install`
+   step before the bundle, the delivery intent or ARM. It runs only when the
+   journal's `recorded_seed` equals the published receipt. Its request digest
+   binds the operation, lowercase writer and receipt. Replay of the step is
+   `Reconcile`, and an unknown ARM outcome is only read back
+   (`writer_key_delivery_unconfirmed`, no second PUT).
+3. **Bundle `/2` carries the authorization.** `bundle()` refuses
+   `seed_install_unauthorized` without that journal step. The bundle carries
+   `{attempt, step, writer, request_digest}` (`deny_unknown_fields`). `install()`
+   recomputes the digest and refuses any tampered, other-writer, step-0,
+   empty-attempt or missing authorization (`seed_install_bundle_invalid`).
+4. **Create-only installer claim before the database.** On the target, the
+   installer places `<name>.install-claim.json` with the sealed primitive before
+   it places the database.
+   - The claim holds the schema `vlite.tenant-seed-install-claim/1`, the
+     authorization and the bundle digest.
+   - A target that is already present without this claim is
+     `seed_install_conflict`, with nothing written. This applies even to
+     identical bytes.
+   - A claim for another step or operation is refused, and the database is
+     untouched.
+   - After a crash between the claim and the database, a replay of the same
+     bundle completes, and identical replay is `Matched`.
+5. **Receipt and readiness lineage.** Only a bound readback settles the step.
+   That readback is GET-only: it needs the exact secret names and the generated
+   init shape on the app. It settles with the observation `bundle sha256:<hex>`.
+   A different observation is `step_conflict`. `provenance()`, which encrypted
+   readiness requires, refuses `seed_install_unproven` until
+   `seed::install::settled` matches this operation, writer, receipt and bundle.
+
+ARM/aca admission of the generated shape:
+`arm::tests::key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle`
+now also refuses at the ARM PUT any init container with a changed image, verb or
+secret ref. The same applies to an extra foreign init container, an empty or
+absent list, a respelled `InitContainers`, or another operation's complete
+generated init container.
+`seed_tests::create::only_the_exact_generated_seed_installer_is_admitted` covers
+admission. QDW/S8 code is unchanged, because its bodies never carry the
+installer.
 
 **Still unsatisfied (exact authorities, not relaxations):**
 1. Scoped OD-006 approval of this exact init-container shape. `seed_writer`
    still reports `install` refused (OD-002).
-2. Caller, claim and journal authority for the install itself. The init
-   container verifies content but holds no claim, and no journal entry records
-   its placement.
+2. **R-INSTALL-RECEIPT-OBSERVATION.** The installer's `/data` claim is not
+   observable from the control side, because writer `/ready` does not expose it.
+   Settlement therefore rests on the ARM readback of the bound launch, not on an
+   observed install. A served-lineage binding of the claim must be added to
+   authenticated readiness before acceptance. A stale ARM actuator is still
+   `update_fence_unproven`.
 3. Live ACA behavior: Secret-volume projection, the secret size limit, ARM
    secret ordering, and init-before-main ordering on restart.
-4. Install receipt and lineage at readiness. `ready` does not yet bind the
-   served lineage to the install, and `serving_freshness_unproven` stays.
+4. Production freshness: `serving_freshness_unproven` stays.
 5. Cross-client isolation, crash or power-loss durability, and cleanup of a
    sealed leftover.
 6. **Encrypted archive startup prerequisite.** An installed encrypted writer

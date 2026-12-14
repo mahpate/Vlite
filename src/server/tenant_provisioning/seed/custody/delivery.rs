@@ -198,10 +198,15 @@ fn bound(
 
 /// Delivers the retained original to the writer linked to `deployment`, at
 /// most once. Only the locked admin's `custody` can supply the original;
-/// the caller supplies no body, name or value.
+/// the caller supplies no body, name or value. `fence` must still hold the
+/// open operation (the claim that seeded it) before anything is recorded,
+/// written or sent; a generated installer's install is first recorded
+/// as a fenced journal step ([`seed::install::authorize`]) and settled to
+/// the delivered bundle only on the writer's bound readback.
 pub(in crate::server::tenant_provisioning) fn deliver(
     ops: &Operations,
     deployment: &str,
+    fence: &Fence,
     custody: impl FnOnce() -> Result<Directory, ApiError>,
     handoff: &seed::Handoff,
     arm: &dyn Transport,
@@ -282,6 +287,23 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         Err(e) if e.code == "seed_handoff_unpublished" => return Err(unstaged()),
         Err(e) => return Err(e),
     };
+    // Everything above only reads; nothing is recorded, written or sent
+    // unless the caller still holds the operation's claim.
+    ops.holds(&intent.operation_id, fence)?;
+    let step = match bundle_name {
+        None => None,
+        Some(_) => Some(
+            match seed::install::authorize(
+                ops,
+                fence,
+                &intent.operation_id,
+                &staged.destination.writer,
+                &staged.receipt,
+            )? {
+                Decision::Dispatch(n) | Decision::Reconcile(n) | Decision::Settled(n) => n,
+            },
+        ),
+    };
     let bundle = bundle_name
         .as_ref()
         .map(|_| seed::install::bundle(ops, handoff, &intent.operation_id))
@@ -326,6 +348,14 @@ pub(in crate::server::tenant_provisioning) fn deliver(
                     bundle_name.as_deref(),
                 ) =>
             {
+                if let (Some(n), Some(bundle)) = (step, bundle.as_deref()) {
+                    ops.settle_fenced(
+                        &intent.operation_id,
+                        fence,
+                        n,
+                        &seed::install::observed(bundle),
+                    )?;
+                }
                 Ok(Delivery::NamesPresent)
             }
             Some(_) => Err(target()),
@@ -346,6 +376,13 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         Ok(reply) if (200..300).contains(&reply.status) => Ok(Delivery::Dispatched),
         _ => Err(unconfirmed()),
     }
+}
+
+pub(in crate::server::tenant_provisioning) fn install_unproven() -> ApiError {
+    conflict(
+        "seed_install_unproven",
+        "the writer's seed install is not recorded under the operation's claim and settled to its delivered bundle",
+    )
 }
 
 pub(in crate::server::tenant_provisioning) fn provenance_unproven() -> ApiError {
@@ -461,14 +498,11 @@ pub(in crate::server::tenant_provisioning) fn provenance(
         Some(op) if op == operation_id => aca::seed_bundle_name(&op),
         Some(_) => return Err(provenance_unproven()),
     };
-    let bundle_digest = match &bundle_name {
+    let rebuilt = match &bundle_name {
         None => None,
-        Some(_) => Some(sha256_hex(&seed::install::bundle(
-            ops,
-            handoff,
-            operation_id,
-        )?)),
+        Some(_) => Some(seed::install::bundle(ops, handoff, operation_id)?),
     };
+    let bundle_digest = rebuilt.as_deref().map(sha256_hex);
     if record.get("bundle_name") != Some(&json!(bundle_name))
         || record.get("bundle_digest") != Some(&json!(bundle_digest))
     {
@@ -480,6 +514,19 @@ pub(in crate::server::tenant_provisioning) fn provenance(
         || text("handoff_destination_digest") != manifest.destination_digest
     {
         return Err(provenance_unproven());
+    }
+    // The install was authorized under the operation's claim and settled
+    // to exactly this bundle on the writer's bound readback.
+    if let Some(bundle) = &rebuilt
+        && !seed::install::settled(
+            &ops.journal(operation_id)?,
+            operation_id,
+            writer,
+            &manifest.receipt,
+            bundle,
+        )
+    {
+        return Err(install_unproven());
     }
     Ok(Some(KeyProvenance {
         operation_id: intent.operation_id.clone(),

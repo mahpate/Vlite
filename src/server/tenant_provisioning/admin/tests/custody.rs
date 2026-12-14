@@ -519,8 +519,8 @@ mod linux {
     }
     /// Without a declared, live-proven isolation boundary under the locked
     /// admin directory, `deliver-writer-key` refuses before any intent,
-    /// token or request; an unlinked deployment or an unlocked control plane
-    /// refuses too.
+    /// token or request; so does a create not held by the claim that seeded
+    /// it, and an unlinked deployment or an unlocked control plane.
     #[test]
     fn deliver_writer_key_refuses_outside_a_proven_isolation_boundary() {
         let dir = seed_tests::private_dir();
@@ -534,7 +534,7 @@ mod linux {
                 .unwrap_err()
                 .code
         };
-        assert_eq!(code(&d, "contoso"), "create_primitive_unproven");
+        assert_eq!(code(&d, "contoso"), "seed_install_unauthorized");
         assert_eq!(code(&d, "fabrikam"), "deployment_link_unbound");
         let unlocked = Deployments::new(memory.clone(), CONTROL, PREFIX);
         assert_eq!(code(&unlocked, "contoso"), "operation_request_invalid");
@@ -685,21 +685,32 @@ mod linux {
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(body["error"]["code"], "deployment_operation_mismatch");
         }
-        // Without a declared isolation boundary the transport refuses
-        // before any request, exactly as the CLI verb does.
+        // Unseeded, delivery refuses before any token or request; the
+        // seeded case below reaches the isolation-bound transport.
         let (status, body) = runtime.block_on(served.call(
             "POST",
             &path(&id, "deliver-writer-key"),
             Some(input.clone()),
         ));
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"]["code"], "create_primitive_unproven");
+        assert_eq!(body["error"]["code"], "seed_install_unauthorized");
         assert_eq!(memory.names(), names);
 
         let (status, body) =
             runtime.block_on(served.call("POST", &path(&id, "seed-writer"), Some(input.clone())));
         assert_eq!(status, StatusCode::OK, "{body}");
         let manifest = seed::published(&d.ops, d.handoff().unwrap(), &id).unwrap();
+        // Seeded, under the claim that seeded it: without a declared
+        // isolation boundary the transport still refuses before any request.
+        let seeded = memory.names();
+        let (status, refused) = runtime.block_on(served.call(
+            "POST",
+            &path(&id, "deliver-writer-key"),
+            Some(input.clone()),
+        ));
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"]["code"], "create_primitive_unproven");
+        assert_eq!(memory.names(), seeded);
 
         assert_eq!(body["writer_seed"]["operation_id"], json!(id));
         assert_eq!(
@@ -822,8 +833,28 @@ mod linux {
             arm.sent.borrow().iter().map(|s| s.0.clone()).collect()
         }
 
+        /// The claim that seeded the create, as admin delivery takes it.
+        fn fence(d: &Deployments) -> Fence {
+            let (loaded, _, _) = crate::server::tenant_provisioning::archive_target::linked_writer(
+                &d.ops, "contoso",
+            )
+            .unwrap();
+            let journal = d.ops.journal(&loaded.intent.operation_id).unwrap();
+            Fence {
+                attempt: "admin-seed".to_owned(),
+                epoch: journal.fence,
+            }
+        }
+
         fn run(d: &Deployments, arm: &Arm) -> Result<Delivery, ApiError> {
-            deliver(&d.ops, "contoso", || d.custody(), d.handoff().unwrap(), arm)
+            deliver(
+                &d.ops,
+                "contoso",
+                &fence(d),
+                || d.custody(),
+                d.handoff().unwrap(),
+                arm,
+            )
         }
 
         /// The accepted create, seeded and published for its writer.
@@ -1460,6 +1491,7 @@ mod linux {
                 let code = deliver(
                     &d.ops,
                     deployment,
+                    &fence(d),
                     || d.custody(),
                     d.handoff().unwrap(),
                     &arm,
@@ -1525,11 +1557,47 @@ mod linux {
                 .unwrap()
                 .to_owned();
             let handoff = d.handoff().unwrap();
-            let bundle = seed::install::bundle(&d.ops, handoff, &id).unwrap();
             let bundle_name = aca::seed_bundle_name(&id).unwrap();
+            // No bundle exists before its install is a journaled step.
+            assert_eq!(
+                seed::install::bundle(&d.ops, handoff, &id)
+                    .unwrap_err()
+                    .code,
+                "seed_install_unauthorized"
+            );
 
             let arm = arm([status(404), status(201)]);
             assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            let bundle = seed::install::bundle(&d.ops, handoff, &id).unwrap();
+            let authorized: Value = serde_json::from_slice(&bundle).unwrap();
+            let journal = d.ops.journal(&id).unwrap();
+            let step = journal
+                .steps
+                .iter()
+                .find(|s| s.action.operation == "seed-install")
+                .unwrap();
+            assert_eq!(
+                (
+                    &authorized["authorization"]["attempt"],
+                    &authorized["authorization"]["step"],
+                    &authorized["authorization"]["request_digest"],
+                    &authorized["authorization"]["writer"],
+                ),
+                (
+                    &json!("admin-seed"),
+                    &json!(step.sequence),
+                    &json!(step.action.request_digest),
+                    &json!(WRITER.to_ascii_lowercase()),
+                )
+            );
+            // Dispatched is not settled: no readiness provenance yet.
+            assert_eq!(
+                provenance(&d.ops, handoff, &id, WRITER)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code,
+                "seed_install_unproven"
+            );
             let body: Value =
                 serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
             assert_eq!(
@@ -1550,6 +1618,17 @@ mod linux {
             assert_eq!(intent["bundle_digest"], json!(sha256_hex(&bundle)));
             no_key_stored(&memory, &key);
 
+            // The writer's bound readback settles the step to this bundle.
+            let readback = self::arm([found(&live(&body))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert!(seed::install::settled(
+                &d.ops.journal(&id).unwrap(),
+                &id,
+                WRITER,
+                &seed::published(&d.ops, handoff, &id).unwrap().receipt,
+                &bundle,
+            ));
             let p = provenance(&d.ops, handoff, &id, WRITER).unwrap().unwrap();
             assert!(p.observed(&live(&body)));
             let mut key_only = live(&body);
@@ -1584,6 +1663,78 @@ mod linux {
             let again = self::arm([]);
             assert_ne!(run(&d, &again).ok(), Some(Delivery::Dispatched));
             assert!(methods(&again).iter().all(|m| m != "PUT"));
+        }
+
+        /// Delivery acts only under the claim that seeded the create: another
+        /// attempt's fence, or a superseded generation of it, writes nothing
+        /// (no journal step, intent or bundle) and sends nothing.
+        #[test]
+        fn delivery_under_any_other_or_stale_claim_sends_and_records_nothing() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let held = fence(&d);
+            let before = memory.names();
+            let snapshot: Vec<_> = before.iter().map(|n| memory.raw(n)).collect();
+            for (other, code) in [
+                (
+                    Fence {
+                        attempt: "worker-a".to_owned(),
+                        epoch: held.epoch,
+                    },
+                    "actuator_not_owner",
+                ),
+                (
+                    Fence {
+                        attempt: held.attempt.clone(),
+                        epoch: held.epoch + 1,
+                    },
+                    "actuator_fence_stale",
+                ),
+            ] {
+                let arm = arm([]);
+                let error = deliver(
+                    &d.ops,
+                    "contoso",
+                    &other,
+                    || d.custody(),
+                    d.handoff().unwrap(),
+                    &arm,
+                )
+                .unwrap_err();
+                assert_eq!(error.code, code, "{}", error.message);
+                assert!(arm.sent.borrow().is_empty());
+                assert_eq!(memory.names(), before);
+                let now: Vec<_> = before.iter().map(|n| memory.raw(n)).collect();
+                assert!(now == snapshot, "a refused delivery changed state");
+            }
+            assert_eq!(
+                seed::install::bundle(&d.ops, d.handoff().unwrap(), &op)
+                    .unwrap_err()
+                    .code,
+                "seed_install_unauthorized"
+            );
+            // Under the held claim the install is one step: a replay
+            // reconciles that step and never resends the create.
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            let again = self::arm([status(404)]);
+            assert_eq!(
+                run(&d, &again).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert!(methods(&again).iter().all(|m| m != "PUT"));
+            let steps = d.ops.journal(&op).unwrap().steps;
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| s.action.operation == "seed-install")
+                    .count(),
+                1
+            );
         }
 
         #[test]
