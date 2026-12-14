@@ -110,6 +110,11 @@ mod linux {
     /// [`submit`] as `submit` runs it: against published control state,
     /// reserving the new tenant unrouted.
     fn reserved(d: &Deployments, key: &str) -> Accepted {
+        reserved_with(d, key, |_| {})
+    }
+
+    /// [`reserved`] of [`request_with`]'s `edit`ed profile.
+    fn reserved_with(d: &Deployments, key: &str, edit: impl FnOnce(&mut Value)) -> Accepted {
         if d.objects.read().is_err() {
             let empty = tempfile::tempdir().unwrap();
             let credentials = credentials::Store::load(empty.path()).unwrap();
@@ -118,7 +123,15 @@ mod linux {
                 .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
                 .unwrap();
         }
-        let accepted = submit(d, key).unwrap();
+        let accepted = accept(
+            d,
+            CLI_ACTOR,
+            Kind::Create,
+            None,
+            request_with(key, edit),
+            NOW,
+        )
+        .unwrap();
         let tenant = tenants::Tenant::for_test(&accepted.intent.tenant_id, None);
         reserve_for(d, &accepted.intent, Some(&tenant), NOW).unwrap();
         accepted
@@ -310,7 +323,7 @@ mod linux {
         let names = memory.names();
         let key = fs::read(key_path(dir.path(), "contoso")).unwrap();
         let code = |d: &Deployments, deployment: &str| {
-            deliver_writer_key(d, None, deployment, None)
+            deliver_writer_key(d, None, CLI_ACTOR, deployment, None, None)
                 .unwrap_err()
                 .code
         };
@@ -332,7 +345,7 @@ mod linux {
         let memory = Arc::new(Memory::default());
         let d = open(&memory, dir.path());
         let id = reserved(&d, "contoso").intent.operation_id;
-        let out = seed_writer(&d, None, "contoso").unwrap();
+        let out = seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
         let seeded = &out["writer_seed"];
         let manifest = seed::published(&d.ops, d.handoff().unwrap(), &id).unwrap();
         assert_eq!(seeded["operation_id"], json!(id));
@@ -370,7 +383,10 @@ mod linux {
         let snapshot: Vec<_> = names.iter().map(|n| memory.raw(n)).collect();
         drop(d);
         let d = open(&memory, dir.path());
-        assert_eq!(seed_writer(&d, None, "contoso").unwrap(), out);
+        assert_eq!(
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap(),
+            out
+        );
         assert_eq!(memory.names(), names);
         let again: Vec<_> = names.iter().map(|n| memory.raw(n)).collect();
         assert_eq!(again, snapshot);
@@ -386,8 +402,11 @@ mod linux {
         let d = open(&memory, dir.path());
         let id = reserved(&d, "contoso").intent.operation_id;
         let names = memory.names();
-        let code =
-            |d: &Deployments, deployment: &str| seed_writer(d, None, deployment).unwrap_err().code;
+        let code = |d: &Deployments, deployment: &str| {
+            seed_writer(d, None, CLI_ACTOR, deployment, None)
+                .unwrap_err()
+                .code
+        };
         assert_eq!(code(&d, "fabrikam"), "deployment_link_unbound");
         let unlocked = Deployments::new(memory.clone(), CONTROL, PREFIX);
         assert_eq!(code(&unlocked, "contoso"), "seed_key_custody_unproven");
@@ -415,6 +434,118 @@ mod linux {
         assert_eq!(code(&d, "contoso"), "seed_destination_unconfigured");
         assert_eq!(d.ops.journal(&id).unwrap().attempt, None);
         assert!(!other.path().join("tenant-seeds").exists());
+    }
+
+    /// The serving process runs `seed-writer` and `deliver-writer-key`
+    /// in process under the admin directory it holds locked: no CLI (which
+    /// stays `admin_dir_busy`), no second lock, no restart. The deployment
+    /// must link the path's operation, and the authenticated administrator,
+    /// not the CLI, is audited.
+    #[test]
+    fn the_running_runtime_stages_its_writer_in_process_under_its_own_lock() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let mut d = open(&memory, dir.path());
+        let id = reserved(&d, "contoso").intent.operation_id;
+        let root = tempfile::tempdir().unwrap();
+        let (config, value) = runtime_files(root.path());
+        d.control = Some(TenantDeploymentsConfig::read(&config).unwrap().source);
+        let d = Arc::new(d);
+        let mut served = fixture_with(false, Some(TOKEN));
+        served.app = crate::server::configured_routes(
+            served.service.clone().with_tenant_deployments(d.clone()),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let path = |operation: &str, stage: &str| {
+            format!("/v1/admin/tenant-deployment-operations/{operation}/{stage}")
+        };
+        let input = json!({"deployment_id": "contoso"});
+        let names = memory.names();
+        let (status, body) = runtime.block_on(served.call_as(
+            None,
+            "POST",
+            &path(&id, "seed-writer"),
+            Some(input.clone()),
+        ));
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let other = "0".repeat(id.len());
+        for stage in ["seed-writer", "deliver-writer-key"] {
+            let (status, body) =
+                runtime.block_on(served.call("POST", &path(&other, stage), Some(input.clone())));
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["error"]["code"], "deployment_operation_mismatch");
+        }
+        // Without a declared isolation boundary the transport refuses
+        // before any request, exactly as the CLI verb does.
+        let (status, body) = runtime.block_on(served.call(
+            "POST",
+            &path(&id, "deliver-writer-key"),
+            Some(input.clone()),
+        ));
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "create_primitive_unproven");
+        assert_eq!(memory.names(), names);
+
+        let (status, body) =
+            runtime.block_on(served.call("POST", &path(&id, "seed-writer"), Some(input.clone())));
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let manifest = seed::published(&d.ops, d.handoff().unwrap(), &id).unwrap();
+
+        assert_eq!(body["writer_seed"]["operation_id"], json!(id));
+        assert_eq!(
+            body["writer_seed"]["seed_digest"],
+            json!(manifest.receipt.database_digest)
+        );
+        assert!(
+            body["writer_seed"]["install"]
+                .as_str()
+                .unwrap()
+                .starts_with("refused")
+        );
+        let (status, again) =
+            runtime.block_on(served.call("POST", &path(&id, "seed-writer"), Some(input)));
+        assert_eq!((status, &again), (StatusCode::OK, &body));
+
+        let audited: String = fs::read_dir(served.directory.path())
+            .unwrap()
+            .filter_map(|entry| fs::read(entry.unwrap().path()).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect();
+        let published: Vec<Value> = audited
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["event"] == "tenant_writer_seed_published")
+            .collect();
+        // Each call is audited; the replay republishes the same seed.
+        assert_eq!(published.len(), 2, "{audited}");
+        for event in &published {
+            assert_eq!(event["actor"], "admin_token");
+            assert_ne!(event["actor"], CLI_ACTOR);
+            assert_eq!(event["seed_digest"], body["writer_seed"]["seed_digest"]);
+        }
+
+        // The runtime still holds the directory: the CLI verbs stay refused.
+        for verb in ["seed-writer", "deliver-writer-key"] {
+            let args: Vec<OsString> = [
+                verb,
+                "--deployment",
+                "contoso",
+                "--target-file",
+                value["target_file"].as_str().unwrap(),
+                "--object",
+                "control/state.json",
+                "--admin-dir",
+                dir.path().to_str().unwrap(),
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect();
+            let error = command_line(&args).unwrap_err();
+            assert!(error.starts_with("admin_dir_busy"), "{error}");
+        }
     }
 
     mod delivery {
@@ -491,7 +622,7 @@ mod linux {
         /// The accepted create, seeded and published for its writer.
         fn staged(d: &Deployments) -> Accepted {
             let accepted = reserved(d, "contoso");
-            seed_writer(d, None, "contoso").unwrap();
+            seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
             accepted
         }
 
@@ -618,7 +749,7 @@ mod linux {
             assert!(arm.sent.borrow().is_empty());
             assert_eq!(memory.names(), before);
 
-            let published = seed_writer(&d, None, "contoso").unwrap();
+            let published = seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
             let digest = published["writer_seed"]["seed_digest"].as_str().unwrap();
             let database = memory
                 .names()
@@ -785,6 +916,207 @@ mod linux {
                 assert_eq!(error.code, "seed_key_provenance_unproven");
                 assert_eq!(memory.names(), before);
             }
+        }
+
+        /// The encrypted create's own operation-bound writer, delivered its
+        /// key for its own published seed, composes through `ready_create`:
+        /// provenance binds, the live launch is observed and the causal
+        /// proof names the writer-only route, which activation still refuses
+        /// (`serving_freshness_unproven`). A live launch or secret changed
+        /// since delivery is `seed_key_provenance_unproven`, with no route.
+        #[test]
+        fn ready_create_serves_an_encrypted_create_only_on_its_delivered_bound_writer() {
+            use crate::server::authority::{AuthorityStore, HeadRef};
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            use crate::server::tenant_provisioning::{
+                CandidateGrant, Guards, aca, activate_create, establish_authority,
+                publish_candidate, ready_create,
+            };
+            const TARGET: &str = "target/";
+            const DOMAIN: &str = "blue-1.westus2.azurecontainerapps.io";
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            let name = aca::bound_app_name(&op, "writer").unwrap();
+            let bound = format!(
+                "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/{name}"
+            );
+            let accepted = reserved_with(&d, "contoso", |profile| {
+                profile["resources"][0]["id"] = json!(bound);
+            });
+            let intent = &accepted.intent;
+            assert_eq!(intent.operation_id, op);
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let arm = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
+            assert!(arm.sent.borrow()[1].1.contains(&name));
+            let sent: Value =
+                serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+
+            // A serving authority at the seeded lineage, and this
+            // operation's published validator candidate.
+            let store = AuthorityStore::new(memory.clone(), TARGET.into());
+            let guards = Guards::new(memory.clone(), TARGET);
+            let prepared = establish_authority(
+                &d.ops,
+                &d.objects,
+                &store,
+                &guards,
+                intent,
+                "install-1",
+                "scope-1",
+            )
+            .unwrap();
+            let (claim, observed) = store.claim(&prepared, NOW).unwrap();
+            let manifest = "1".repeat(64);
+            store
+                .advance_head(
+                    &claim,
+                    &observed,
+                    HeadRef {
+                        epoch: claim.epoch,
+                        set_id: "20240101T000000Z-0123456789abcdef".into(),
+                        manifest_sha256: manifest.clone(),
+                        index_sha256: None,
+                        sequence: 1,
+                        chain_sha256: "2".repeat(64),
+                    },
+                )
+                .unwrap();
+            let grant = CandidateGrant {
+                name: "initial".into(),
+                operations: vec!["read".into()],
+                graphs: None,
+                expires_unix_ms: NOW + 1_000_000,
+            };
+            publish_candidate(&d.ops, &d.objects, intent, &grant, NOW).unwrap();
+            let validator = d.ops.delivery(&op).unwrap().unwrap().credential_id;
+            let handoff = d.handoff().unwrap();
+            let p = provenance(&d.ops, handoff, &op, &bound).unwrap().unwrap();
+
+            let fqdn = format!("{name}.internal.{DOMAIN}");
+            let mut app = live(&sent);
+            app["id"] = json!(bound);
+            let ingress = &mut app["properties"]["configuration"]["ingress"];
+            if ingress.is_null() {
+                *ingress = json!({"external": false, "allowInsecure": false});
+            }
+            ingress["fqdn"] = json!(fqdn);
+            assert!(p.observed(&app));
+            let writer = aca::Observed {
+                owner: Some(format!("{}:{}", aca::OWNER_TAG, intent.tenant_id)),
+                config_digest: "c".repeat(64),
+                succeeded: true,
+                revisions: aca::Revisions::Complete(vec![aca::Revision {
+                    name: "r0".into(),
+                    active: true,
+                    config_digest: "c".repeat(64),
+                }]),
+                mounts: false,
+            };
+            let publisher = crate::server::tenant_provisioning::projection::Publisher::new(
+                crate::server::control_state::Objects::new(memory.clone(), CONTROL),
+                memory.clone(),
+                "control/projection-ready.json",
+                10_000,
+            )
+            .unwrap();
+            let routed = || {
+                d.objects
+                    .read()
+                    .unwrap()
+                    .0
+                    .record_for(&intent.tenant_id)
+                    .is_some()
+            };
+            let ready = |live: Value| {
+                let generation = std::cell::Cell::new(0);
+                ready_create(
+                    &d.ops,
+                    &store,
+                    intent,
+                    &publisher,
+                    "backend-t",
+                    &validator,
+                    || NOW,
+                    &bound,
+                    |asked| {
+                        assert_eq!(asked, bound);
+                        generation.set(d.objects.read().unwrap().0.generation());
+                        Ok(Some(live))
+                    },
+                    |url| {
+                        assert_eq!(url.host_str(), Some(fqdn.as_str()));
+                        let g = generation.get();
+                        Ok(
+                            json!({"status": "ready", "mode": "writer", "epoch": claim.epoch,
+                            "generation": g, "minimum_generation": g,
+                            "admission": "pending", "operation_id": op}),
+                        )
+                    },
+                    |asked| {
+                        assert_eq!(asked, bound);
+                        Ok(Some(writer.clone()))
+                    },
+                    |head| {
+                        assert_eq!(head.manifest_sha256, manifest);
+                        Ok(manifest.clone())
+                    },
+                    None,
+                    None,
+                    |_, _| panic!("an unsigned readiness presents no envelope"),
+                    Some(&p),
+                )
+            };
+
+            // A launch or secret changed since delivery proves nothing.
+            let mut renamed = app.clone();
+            renamed["properties"]["configuration"]["secrets"] = json!([{"name": "other"}]);
+            let mut extra = app.clone();
+            extra["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name": "extra"}));
+            let mut image = app.clone();
+            image["properties"]["template"]["containers"][0]["image"] = json!(format!(
+                "example.azurecr.io/vlite@sha256:{}",
+                "1".repeat(64)
+            ));
+            let mut args = app.clone();
+            args["properties"]["template"]["containers"][0]["args"] = json!(["--unbound"]);
+            for changed in [renamed, extra, image, args] {
+                let error = ready(changed.clone()).unwrap_err();
+                assert_eq!(error.code, "seed_key_provenance_unproven", "{changed}");
+                assert!(!routed());
+            }
+
+            let (proof, route) = ready(app).unwrap();
+            assert_eq!(route.writer, format!("https://{fqdn}"));
+            assert_eq!(route.tenant, intent.tenant_id);
+            assert_eq!(route.read_routing, control_state::ReadRouting::WriterOnly);
+            assert!(route.reader.is_none());
+            assert_eq!(proof.operation_id, op);
+            assert_eq!(proof.route_digest, control_state::route_digest(&route));
+            assert!(!proof.clocked);
+            assert!(!routed());
+
+            d.ops.acknowledge_delivery(&op, 1, &validator).unwrap();
+            let delivered = d.ops.delivered(&op).unwrap();
+            let error = activate_create(
+                &d.ops,
+                &d.objects,
+                &guards,
+                intent,
+                &route,
+                &proof,
+                &delivered,
+                NOW,
+                || Ok(NOW),
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "serving_freshness_unproven");
+            assert!(!routed());
         }
 
         #[test]
