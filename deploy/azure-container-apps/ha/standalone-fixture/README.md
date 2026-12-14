@@ -355,6 +355,34 @@ reclassified as a pass.
 This smoke test proves only that the container starts as non-root. It does not
 qualify the HA container topology.
 
+The parent session then ran a container-topology adapter,
+`ha-container-topology.py` (SHA-256
+`a113634743b03879861e56946812cf1feedecf471ee901a416fd5310d0288ad7`), with the
+same 7eec2a8d image. The writer, reader, gateway, bootstrap and maintenance
+steps all ran inside non-root containers. All 78 topology checks passed, and
+all 7 parent gates passed.
+
+What the run showed:
+- **Manual cycle:** epoch 1→2 at sequence 18, reclaiming 1231573 bytes.
+- **Scheduled cycle:** epoch 2→3 at sequence 32, reclaiming 1253171 bytes. An
+  immediate retry was skipped.
+- **Reader:** rounds 26, 27 and 28 with zero fallbacks.
+- **Unchanged containers:** the actual reader and gateway container IDs,
+  server PIDs and `StartedAt` times did not change.
+- **Live Blob control:** generation 3, epoch 1 and the ETag were unchanged.
+- **Cleanup:** all 19 API containers were removed, along with the exact
+  Azurite container, the clients and the owned directory. The parent checked
+  this independently.
+
+The evidence is `ha-7eec2a8d-parent-container-topology.json` (SHA-256
+`04b79e34ee06d6cc45664c60ec76f5ce4c3c81b4e42298dd004a4c2991b83d37`) and
+`.parent-gates.json` (SHA-256
+`668ea7715c0f098c13c38280caea2b3849b098b1b232edafe8e70a5c8b1d1261`).
+
+This run used the host network, Azurite and a native bind directory. It does
+not qualify ACA, NFS, a genuine cron trigger, the final image or production
+freshness.
+
 This is intermediate local evidence for 7eec2a8d only. It is not ACA
 qualification, and it does not qualify the final image. The evidence is in
 the parent session's files, as `ha-7eec2a8d-parent-retry-topology.json` and
