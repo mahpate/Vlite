@@ -30,6 +30,9 @@ pub(in crate::server) struct Deployments {
     /// A serving process's hold on its admin directory's control-state
     /// lock (`TenantDeploymentsConfig::open`); the OS releases it on exit.
     locked_admin: Option<(PathBuf, std::fs::File)>,
+    /// The control target a serving process was opened over, whose
+    /// managed identity `deliver-writer-key` authenticates to ARM as.
+    control: Option<control_state::Source>,
     /// The `ready` route's control target and bound files, from the
     /// `--tenant-deployments-file`'s optional `ready` object.
     ready: Option<(control_state::Source, super::ready::Files)>,
@@ -50,6 +53,7 @@ impl Deployments {
             handoff: seed::Handoff::new(store.clone(), &format!("{ops_prefix}-seed-handoff")).ok(),
             ops: Operations::new(store, ops_prefix),
             locked_admin: None,
+            control: None,
             ready: None,
         }
     }
@@ -203,11 +207,12 @@ impl TenantDeploymentsConfig {
         let deployments = Deployments::connect(&self.source)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         let deployments = match self.ready {
-            Some(files) => deployments.with_ready(self.source, files),
+            Some(files) => deployments.with_ready(self.source.clone(), files),
             None => deployments,
         };
         Ok(TenantDeployments(Arc::new(Deployments {
             locked_admin: Some((directory, lock)),
+            control: Some(self.source),
             ..deployments
         })))
     }
@@ -1696,9 +1701,95 @@ pub(super) async fn operation_ready(
     Ok(Json(result))
 }
 
+/// The deployment whose linked create a writer route stages.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WriterRequest {
+    deployment_id: String,
+}
+
+/// `seed-writer` and `deliver-writer-key` in process: the same work as the
+/// CLI verbs, under the admin directory this serving process already holds
+/// locked, so no second process (and no restart) is needed. The
+/// deployment must link exactly the path's create; the actor audited is
+/// the authenticated administrator.
+async fn writer_stage(
+    service: Service,
+    operation: String,
+    role: Option<Extension<Role>>,
+    principal: Option<Extension<users::Principal>>,
+    input: Result<Json<WriterRequest>, JsonRejection>,
+    stage: &'static str,
+) -> Result<Json<Value>, ApiError> {
+    let actor = rest_actor(&service, role, principal)?;
+    let input = body(input)?;
+    let deployments = configured(&service)?;
+    let log = service.admin.audit_log.clone();
+    let (audited, path) = (actor.clone(), operation.clone());
+    let result = blocking(move || {
+        let (log, deployment) = (log.as_deref(), input.deployment_id.as_str());
+        if stage == "seed-writer" {
+            return seed_writer(&deployments, log, &actor, deployment, Some(&operation));
+        }
+        let client_id = match &deployments.control {
+            Some(control) => {
+                cloud_recovery::target_client_id(&control.target_file).map_err(|error| {
+                    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, error.code, error.message)
+                })?
+            }
+            None => {
+                return Err(invalid(
+                    "writer key delivery needs the server's control target",
+                ));
+            }
+        };
+        deliver_writer_key(
+            &deployments,
+            log,
+            &actor,
+            deployment,
+            Some(&operation),
+            client_id,
+        )
+    })
+    .await?;
+    record(&service, action_event(&audited, &path, stage));
+    Ok(Json(result))
+}
+
+/// `POST .../{operation}/seed-writer` ([`writer_stage`]).
+pub(super) async fn operation_seed_writer(
+    State(service): State<Service>,
+    Path(operation): Path<String>,
+    role: Option<Extension<Role>>,
+    principal: Option<Extension<users::Principal>>,
+    input: Result<Json<WriterRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    writer_stage(service, operation, role, principal, input, "seed-writer").await
+}
+
+/// `POST .../{operation}/deliver-writer-key` ([`writer_stage`]).
+pub(super) async fn operation_deliver_writer_key(
+    State(service): State<Service>,
+    Path(operation): Path<String>,
+    role: Option<Extension<Role>>,
+    principal: Option<Extension<users::Principal>>,
+    input: Result<Json<WriterRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    writer_stage(
+        service,
+        operation,
+        role,
+        principal,
+        input,
+        "deliver-writer-key",
+    )
+    .await
+}
+
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] [--validator-signer-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | seed-writer --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; deliver-writer-key creates the deployment's linked writer once with its retained seed key as its one ACA secret, only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; seed-writer seeds the deployment's linked encrypted create under the locked admin directory and publishes it to the writer destination its profile configures, which deliver-writer-key requires first; ready publishes only the create's pending validation admission, proves its bound writer's readiness (an encrypted create's only on the key deliver-writer-key delivered for its published seed) and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] [--validator-signer-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | seed-writer --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; deliver-writer-key creates the deployment's linked writer once with its retained seed key as its one ACA secret, only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; seed-writer seeds the deployment's linked encrypted create under the locked admin directory and publishes it to the writer destination its profile configures, which deliver-writer-key requires first (while a server holds the admin directory, both run in process through its admin routes POST /v1/admin/tenant-deployment-operations/<operation>/seed-writer and /deliver-writer-key instead); ready publishes only the create's pending validation admission, proves its bound writer's readiness (an encrypted create's only on the key deliver-writer-key delivered for its published seed) and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -2523,11 +2614,13 @@ pub(super) fn run(
 fn deliver_writer_key(
     deployments: &Deployments,
     log: Option<&audit::Log>,
+    actor: &str,
     deployment: &str,
+    operation: Option<&str>,
     client_id: Option<String>,
 ) -> Result<Value, ApiError> {
     use super::seed::custody::delivery::{Delivery, deliver};
-    let (loaded, profile, _) = super::archive_target::linked_writer(&deployments.ops, deployment)?;
+    let (loaded, profile, _) = linked_writer(deployments, deployment, operation)?;
     let (directory, _) = deployments
         .locked_admin
         .as_ref()
@@ -2563,7 +2656,7 @@ fn deliver_writer_key(
             log,
             json!({
                 "event": "tenant_writer_key_dispatched",
-                "actor": CLI_ACTOR,
+                "actor": actor,
                 "deployment_id": deployment,
                 "operation_id": intent.operation_id,
                 "tenant_id": intent.tenant_id,
@@ -2582,6 +2675,23 @@ fn deliver_writer_key(
     }))
 }
 
+/// The create `deployment` links, which must be `operation` when the
+/// caller names one (a REST route's path), before anything changes.
+fn linked_writer(
+    deployments: &Deployments,
+    deployment: &str,
+    operation: Option<&str>,
+) -> Result<(Loaded, super::aca::Profile, Value), ApiError> {
+    let linked = super::archive_target::linked_writer(&deployments.ops, deployment)?;
+    match operation {
+        Some(operation) if operation != linked.0.intent.operation_id => Err(conflict(
+            "deployment_operation_mismatch",
+            "the deployment does not link this operation's create",
+        )),
+        _ => Ok(linked),
+    }
+}
+
 /// The actuator attempt under which the locked admin seeds a create.
 const SEED_ATTEMPT: &str = "admin-seed";
 
@@ -2595,9 +2705,11 @@ const SEED_ATTEMPT: &str = "admin-seed";
 fn seed_writer(
     deployments: &Deployments,
     log: Option<&audit::Log>,
+    actor: &str,
     deployment: &str,
+    operation: Option<&str>,
 ) -> Result<Value, ApiError> {
-    let (loaded, profile, _) = super::archive_target::linked_writer(&deployments.ops, deployment)?;
+    let (loaded, profile, _) = linked_writer(deployments, deployment, operation)?;
     if profile.seed_key_version().is_none() {
         return Err(invalid(
             "seed-writer seeds only an encrypted create whose key the admin directory holds",
@@ -2625,7 +2737,7 @@ fn seed_writer(
         log,
         json!({
             "event": "tenant_writer_seed_published",
-            "actor": CLI_ACTOR,
+            "actor": actor,
             "deployment_id": deployment,
             "operation_id": intent.operation_id,
             "tenant_id": intent.tenant_id,
@@ -2817,8 +2929,10 @@ pub(super) fn run_to(
         Command::DeliverWriterKey {
             deployment,
             client_id,
-        } => deliver_writer_key(deployments, log, &deployment, client_id),
-        Command::SeedWriter { deployment } => seed_writer(deployments, log, &deployment),
+        } => deliver_writer_key(deployments, log, CLI_ACTOR, &deployment, None, client_id),
+        Command::SeedWriter { deployment } => {
+            seed_writer(deployments, log, CLI_ACTOR, &deployment, None)
+        }
         Command::ApproveReaders { request } => {
             let (view, new) =
                 super::archive_target::approve_readers(&deployments.ops, &parse(&request)?)?;

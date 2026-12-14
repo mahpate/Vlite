@@ -126,6 +126,16 @@ BACKEND_ONLY = {
         "design-tenant-provisioning ITEM-024: tenant migration is excluded from the dashboard (do not use it); "
         "the Tenant deployments panel offers create, readers, retire, cancel and create-stage credential delivery only"
     ),
+    # ITEM-010 in-process writer stages: steps of automatic provisioning run under the serving process's own
+    # admin-directory lock, not operator controls; the panel's create request is what provisions.
+    ("POST", "/v1/admin/tenant-deployment-operations/{operation}/seed-writer"): (
+        "design-tenant-provisioning ITEM-010: publishing the encrypted writer seed is an automatic provisioning stage "
+        "(no manual dashboard control); installation and activation stay refused"
+    ),
+    ("POST", "/v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key"): (
+        "design-tenant-provisioning ITEM-010: delivering the writer key is an automatic provisioning stage "
+        "(no manual dashboard control); refused create_primitive_unproven without a qualified isolation boundary"
+    ),
 }
 
 # Graph routes (src/server/graph.rs).
@@ -139,7 +149,7 @@ GRAPH_ONLY = {("GET", "/v1/admin/graph/stats"): ("graph.js", "graph-stats")}
 DASHBOARD_ACTIONS = {"cancel", "issue-credentials", "acknowledge-delivery", "replace-credentials"}
 API_ONLY_ACTIONS = {"resume", "rollback", "release"}
 # Static routes beside {action} (the router prefers them), each inventoried with its own control above.
-DEDICATED_ROUTES = {"ready"}
+DEDICATED_ROUTES = {"ready", "seed-writer", "deliver-writer-key"}
 ACTION_PATH = re.compile(
     r"tenant-deployment-operations/\$\{[^}]+\}/(?:([a-z-]+)|\$\{\s*([A-Za-z_$][\w$]*)\s*\})")
 

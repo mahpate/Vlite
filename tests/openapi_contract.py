@@ -117,7 +117,7 @@ class OpenApiTests(unittest.TestCase):
         source = (ROOT / "src" / "server" / "tenant_provisioning.rs").read_text(encoding="utf-8")
         routes = re.search(r"fn routes\(\).*?\n}", source, re.S).group(0)
         served = set(re.findall(r'"(/v1/admin/tenant-deployment[^"]*)",?\s*(get|post)\(', routes))
-        self.assertEqual(len(served), 8, served)
+        self.assertEqual(len(served), 10, served)
         # Every served route is documented, with no extra method.
         for path, method in served:
             self.assertTrue(path in paths, f"{path} is not in src/openapi.json")
@@ -130,7 +130,7 @@ class OpenApiTests(unittest.TestCase):
             return paths[path]["post"]["requestBody"]["content"]["application/json"]["schema"]
 
         submits = [path for path, method in served
-                   if method == "post" and not path.endswith(("{action}", "/ready"))]
+                   if method == "post" and not path.endswith(("{action}", "/ready", "/seed-writer", "/deliver-writer-key"))]
         self.assertEqual(len(submits), 4)
         for path in submits:
             self.assertEqual(body(path), submission, path)
@@ -152,6 +152,20 @@ class OpenApiTests(unittest.TestCase):
         self.assertIn("serving_freshness_unproven", ready["description"])
         for code in ("tenant_deployments_ready_not_configured", "ready_target_unbound", "writer_unbound"):
             self.assertIn(code, ready["responses"]["409"]["description"])
+        # ITEM-010: the in-process writer stages name only the linked deployment.
+        for stage, answer in (("seed-writer", "writer_seed"), ("deliver-writer-key", "writer_key_delivery")):
+            path = f"/v1/admin/tenant-deployment-operations/{{operation}}/{stage}"
+            request = body(path)
+            self.assertFalse(request["additionalProperties"])
+            self.assertEqual(request["required"], ["deployment_id"])
+            self.assertEqual(set(request["properties"]), {"deployment_id"})
+            responses = paths[path]["post"]["responses"]
+            self.assertTrue({"200", "400", "401", "403", "409", "422", "503"} <= set(responses), path)
+            self.assertIn("deployment_operation_mismatch", responses["409"]["description"])
+            report = responses["200"]["content"]["application/json"]["schema"]
+            self.assertEqual(report["required"], [answer])
+        self.assertIn("create_primitive_unproven", paths[
+            "/v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key"]["post"]["responses"]["409"]["description"])
         operation = "/v1/admin/tenant-deployment-operations/{operation}"
         self.assertTrue({"200", "401", "403", "404", "409", "503"}
                         <= set(paths[operation]["get"]["responses"]))
