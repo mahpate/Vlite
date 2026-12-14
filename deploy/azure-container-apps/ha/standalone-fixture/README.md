@@ -318,7 +318,8 @@ activation still `serving_freshness_unproven`.
 On 2026-12-14 the parent session built the Linux image of source
 `7eec2a8d3f854d0a4d868cd9ff9884dfd1bcd49b` (binary SHA-256
 `516602e41f11e002a9e90fdd976d327d96ad6467693723c698c4a189a7ed5f39`). It then
-ran `local-topology.py` against that image (run `d274f503`), and the run
+ran `local-topology.py` with the binary extracted from that image, as host
+processes rather than in running containers (run `d274f503`). The run
 passed 54 checks with 0 failures.
 
 What the run showed:
@@ -366,7 +367,8 @@ What the run showed:
 - **Manual cycle:** epoch 1→2 at sequence 18, reclaiming 1231573 bytes.
 - **Scheduled cycle:** epoch 2→3 at sequence 32, reclaiming 1253171 bytes. An
   immediate retry was skipped.
-- **Reader:** rounds 26, 27 and 28 with zero fallbacks.
+- **Reader:** rounds 1, 2 and 3 produced 26, 27 and 28 reader-backed
+  responses, with zero fallbacks.
 - **Unchanged containers:** the actual reader and gateway container IDs,
   server PIDs and `StartedAt` times did not change.
 - **Live Blob control:** generation 3, epoch 1 and the ETag were unchanged.
