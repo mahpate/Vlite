@@ -1072,6 +1072,14 @@ function New-VLiteHaWorkerJobTemplate {
 # resumes any unfinished operation on its next execution. The scheduled Job is
 # named Get-VLiteHaScheduledMaintenanceJobName (MaintenanceJobName + '-sched'),
 # so it never collides with the manual Job.
+# Encrypted writer (Config.WriterEncrypted = $true): run, abort and scheduled
+# need the database key, so the caller passes EncryptionKeyVariable (the
+# writer's own VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY) and Secrets
+# carries the writer's key value as encryption-key-g<SecretGeneration>. The
+# container gets that variable only as a secretRef: never in argv, never as a
+# plain env value, and never as --encryption-key-file (a projected 64-hex file
+# would be read as a passphrase, not the raw key). freeze, discard, finalize
+# and status never receive the key.
 function Get-VLiteHaScheduledMaintenanceJobName([string]$Name) { "$Name-sched" }
 
 function New-VLiteHaMaintenanceJobTemplate {
@@ -1084,7 +1092,8 @@ function New-VLiteHaMaintenanceJobTemplate {
         [string]$Phase = 'run',
         [string]$ExpectedEpoch,
         [string]$ExpectedRevision,
-        [switch]$AcknowledgeUnarchivedLoss
+        [switch]$AcknowledgeUnarchivedLoss,
+        [string]$EncryptionKeyVariable
     )
     Test-VLiteHaParameters -Config $Config | Out-Null
     if ((Get-VLiteHaWriterProfile $Config) -cne 'legacy') {
@@ -1154,8 +1163,38 @@ function New-VLiteHaMaintenanceJobTemplate {
         }
     }
     $secretName = "archive-target-g$([int]$Config.SecretGeneration)"
-    if ($Secrets.Count -ne 1 -or -not $Secrets.ContainsKey($secretName) -or $Secrets[$secretName] -isnot [string]) {
-        throw "Maintenance Secrets must contain only the $secretName authority-target projection; extra secrets (including admin credentials) are prohibited."
+    $keySecretName = "encryption-key-g$([int]$Config.SecretGeneration)"
+    $encrypted = $false
+    if ($Config.ContainsKey('WriterEncrypted')) {
+        if ($Config.WriterEncrypted -isnot [bool]) { throw 'Config.WriterEncrypted must be $true or $false.' }
+        $encrypted = $Config.WriterEncrypted
+    }
+    $keyEnv = @()
+    if ($PSBoundParameters.ContainsKey('EncryptionKeyVariable')) {
+        if (-not ([string]::Equals($EncryptionKeyVariable, 'VLITE_ENCRYPTION_KEY_HEX', [StringComparison]::Ordinal) -or
+                [string]::Equals($EncryptionKeyVariable, 'VLITE_ENCRYPTION_KEY', [StringComparison]::Ordinal))) {
+            throw 'EncryptionKeyVariable must be exactly VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY, the writer''s own key variable.'
+        }
+        if ($Phase -cnotin @('run', 'abort', 'scheduled')) {
+            throw 'Only run, abort and scheduled receive the database key; freeze, discard, finalize and status never do.'
+        }
+        if (-not $encrypted) { throw 'EncryptionKeyVariable requires Config.WriterEncrypted = $true.' }
+        if (-not $Secrets.ContainsKey($keySecretName) -or $Secrets[$keySecretName] -isnot [string]) {
+            throw "An encrypted maintenance Job needs the writer's key as secret $keySecretName."
+        }
+        $keyValue = $Secrets[$keySecretName]
+        if ([string]::Equals($EncryptionKeyVariable, 'VLITE_ENCRYPTION_KEY_HEX', [StringComparison]::Ordinal)) {
+            if ($keyValue -cnotmatch '^[0-9a-fA-F]{64}\z') { throw "Secret $keySecretName must be exactly 64 hexadecimal characters." }
+        } elseif ($keyValue.Length -eq 0) {
+            throw "Secret $keySecretName must be a nonempty passphrase."
+        }
+        $keyEnv = @(@{ name = $EncryptionKeyVariable; secretRef = $keySecretName })
+    } elseif ($encrypted -and $Phase -cin @('run', 'abort', 'scheduled')) {
+        throw "Phase $Phase of an encrypted writer needs the writer's key: pass EncryptionKeyVariable and secret $keySecretName."
+    }
+    $expectedSecrets = 1 + $keyEnv.Count
+    if ($Secrets.Count -ne $expectedSecrets -or -not $Secrets.ContainsKey($secretName) -or $Secrets[$secretName] -isnot [string]) {
+        throw "Maintenance Secrets must contain only the $secretName authority-target projection (and, for an encrypted run, abort or scheduled phase, $keySecretName); extra secrets (including admin credentials) are prohibited."
     }
     Assert-VLiteHaConfigDocument -Json $Secrets[$secretName] -Expected $Config.ArchiveTarget -Label 'Maintenance authority target projection'
     if ($Config.ArchiveTarget['auth'] -cne 'managed_identity') {
@@ -1191,6 +1230,7 @@ function New-VLiteHaMaintenanceJobTemplate {
         manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
         secrets = @(@{ name = $secretName; value = $projection })
     }
+    if ($keyEnv.Count -eq 1) { $configuration.secrets += @{ name = $keySecretName; value = $Secrets[$keySecretName] } }
     Add-VLiteHaImageRegistry $Config $configuration $Config.WriterIdentityId
     $invocation = @('maintenance', $Phase, '--target-file', '/run/vlite/archive-target.json')
     if ($scheduled) {
@@ -1221,7 +1261,7 @@ function New-VLiteHaMaintenanceJobTemplate {
                     image = $Config.Image
                     command = @('/usr/local/bin/vlite-server')
                     args = $invocation + $phaseArgs
-                    env = @()
+                    env = $keyEnv
                     resources = @{ cpu = [double]$Config.MaintenanceCpu; memory = $Config.MaintenanceMemory }
                     volumeMounts = $mounts
                 })

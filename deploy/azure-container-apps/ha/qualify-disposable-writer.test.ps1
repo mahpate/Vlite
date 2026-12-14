@@ -2085,7 +2085,10 @@ try {
     Assert ($templateEnvAt -gt 0 -and $templateLines[$templateEnvAt - 1] -ceq 'env = @(' -and $templateLines[$templateEnvAt + 4] -ceq ')' -and
         @(0..3 | Where-Object { $templateLines[$templateEnvAt + $_] -ceq $templateEnv[$_] }).Count -eq 4 -and
         @($templateLines | Where-Object { $_.Contains('VLITE_HA_PROJECTION_') }).Count -eq 4) 'templates.ps1''s app env is no longer the four projection-witness variables S8 admits'
-    Assert (@($templateLines | Where-Object { $_ -ceq 'env = @()' }).Count -eq 2 -and @($templateLines | Where-Object { $_ -clike 'env = *' }).Count -eq 3) 'templates.ps1''s failover and maintenance job envs are no longer empty, or another template carries env'
+    # The maintenance Job (not an S8 body) carries only an encrypted writer's key variable, by secretRef and never a value.
+    Assert (@($templateLines | Where-Object { $_ -ceq 'env = @()' }).Count -eq 1 -and @($templateLines | Where-Object { $_ -ceq 'env = $keyEnv' }).Count -eq 1 -and
+        @($templateLines | Where-Object { $_ -ceq '$keyEnv = @(@{ name = $EncryptionKeyVariable; secretRef = $keySecretName })' }).Count -eq 1 -and
+        @($templateLines | Where-Object { $_ -clike 'env = *' }).Count -eq 3) 'templates.ps1''s failover job env is no longer empty, the maintenance job env is no longer only its key secretRef, or another template carries env'
     # The product's witness reads exactly these variables, and DEPLOYMENT_ID's grammar is the one admission checks.
     $projectionLines = @([IO.File]::ReadAllLines((Join-Path $script:VLiteS8Repo 'src/server/secret_projection.rs')) | ForEach-Object { $_.Trim() })
     foreach ($line in @('pub const ENV_DEPLOYMENT_ID: &str = "VLITE_HA_PROJECTION_DEPLOYMENT_ID";', 'pub const ENV_APP_NAME: &str = "VLITE_HA_PROJECTION_APP_NAME";',

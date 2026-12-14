@@ -1830,8 +1830,23 @@ missing or wrong key, or a key for a plaintext database, fails with
 `maintenance_database_invalid` before any candidate exists and leaves the
 handoff `Frozen`; rerun with the right key or `abort`. The candidate keeps
 the lineage, key ID and encryption descriptor, and the restarted writer
-consumes `Ready` with its own startup key. The driver does not template
-keys: give the maintenance Jobs the writer's existing key secret or file.
+consumes `Ready` with its own startup key. With `WriterEncrypted = $true` in
+the driver configuration, `run`, `abort` and `schedule` mirror the writer's
+own key custody: before applying the Job, the driver reads the writer's
+`vlite` container, requires exactly one `VLITE_ENCRYPTION_KEY_HEX` or
+`VLITE_ENCRYPTION_KEY` env entry backed by a `secretRef` (the provisioning
+installer's shape), reads that secret's value and stores it in the Job's own
+secret `encryption-key-g<SecretGeneration>`, projected as the same variable
+by `secretRef`. The key never appears in argv, plans, output or logs; the
+temporary manifest lives in a private directory removed after the apply.
+`freeze`, `status`, `finalize` and `discard` get no key secret or variable.
+It refuses, before any Job apply: `WriterEncrypted` set for a writer without
+a key variable (or not a `[bool]`), a writer key variable without
+`WriterEncrypted`, a literal `value` instead of a `secretRef`, several or
+non-ordinal key variable names, a writer reading `--encryption-key-file`
+(not mirrored: a projected file is a passphrase unless exactly 32 raw bytes,
+so the driver keeps the writer's variable instead) and a malformed key.
+Plaintext manifests are unchanged.
 
 The journal `<authority prefix>maintenance/<op>.json` is advanced only by
 conditional writes. Rerunning any phase with the same operation ID resumes or

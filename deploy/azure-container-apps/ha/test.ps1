@@ -1033,6 +1033,53 @@ Assert-Throws {
     New-VLiteHaMaintenanceJobTemplate $maintConfig ($environmentId -replace 'test-ha-env$', 'other-env') (New-MaintSecrets) $maintOp
 } 'EnvironmentId'
 Assert ($deploySource -notmatch 'New-VLiteHaMaintenanceJobTemplate|MaintenanceJobName') 'deploy.ps1 must not render or apply the maintenance Job.'
+# Encrypted writers: run, abort and scheduled receive the writer's own key variable through a Job
+# secretRef (never argv, never a value in env); every other phase stays keyless.
+$encConfig = $sched.Clone(); $encConfig.WriterEncrypted = $true
+$hexKey = 'ab' * 32
+function New-EncSecrets([string]$Value = $hexKey) { $s = New-MaintSecrets $encConfig; $s['encryption-key-g7'] = $Value; $s }
+foreach ($phase in @('run', 'abort', 'scheduled')) {
+    $opArgs = if ($phase -ceq 'scheduled') { @{} } else { @{ OperationId = $maintOp } }
+    $plain = New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-MaintSecrets) -Phase $phase @opArgs
+    foreach ($variable in @('VLITE_ENCRYPTION_KEY_HEX', 'VLITE_ENCRYPTION_KEY')) {
+        $ejob = New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-EncSecrets) -Phase $phase -EncryptionKeyVariable $variable @opArgs
+        $ec = $ejob.properties.template.containers[0]
+        Assert ([string]::Equals(($ec.args -join ' '), ($plain.properties.template.containers[0].args -join ' '), [StringComparison]::Ordinal)) "Encrypted $phase argv differs from plaintext."
+        Assert (@($ec.env).Count -eq 1 -and [string]::Equals($ec.env[0].name, $variable, [StringComparison]::Ordinal) -and
+            [string]::Equals($ec.env[0].secretRef, 'encryption-key-g7', [StringComparison]::Ordinal) -and @($ec.env[0].Keys).Count -eq 2) "Encrypted $phase key env differs."
+        Assert ([string]::Equals((@($ejob.properties.configuration.secrets.name) -join ','), 'archive-target-g7,encryption-key-g7', [StringComparison]::Ordinal)) "Encrypted $phase secret allowlist differs."
+        Assert ([string]::Equals(@($ejob.properties.configuration.secrets | Where-Object { $_.name -ceq 'encryption-key-g7' })[0].value, $hexKey, [StringComparison]::Ordinal)) "Encrypted $phase key value differs."
+        Assert (([regex]::Matches(($ejob | ConvertTo-Json -Depth 30), $hexKey)).Count -eq 1) "Encrypted $phase key appears outside its secret."
+        Assert ((@($ejob.properties.template.volumes) | ConvertTo-Json -Depth 10 -Compress) -ceq (@($plain.properties.template.volumes) | ConvertTo-Json -Depth 10 -Compress)) "Encrypted $phase volumes differ."
+    }
+}
+foreach ($case in $phaseCases.GetEnumerator() | Where-Object { $_.Key -cne 'abort' }) {
+    $extra = $case.Value.Extra
+    $kjob = New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase $case.Key @extra
+    Assert (@($kjob.properties.template.containers[0].env).Count -eq 0 -and @($kjob.properties.configuration.secrets).Count -eq 1) "Encrypted $($case.Key) must stay keyless."
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-EncSecrets) $maintOp -Phase $case.Key @extra } 'extra secrets'
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase $case.Key -EncryptionKeyVariable VLITE_ENCRYPTION_KEY_HEX @extra } 'only run, abort and scheduled'
+}
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp } 'needs the writer''s key'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -Phase abort } 'needs the writer''s key'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) -Phase scheduled } 'needs the writer''s key'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-EncSecrets) $maintOp } 'needs the writer''s key'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-MaintSecrets $encConfig) $maintOp -EncryptionKeyVariable VLITE_ENCRYPTION_KEY_HEX } 'encryption-key-g7'
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-EncSecrets) $maintOp -EncryptionKeyVariable VLITE_ENCRYPTION_KEY_HEX } 'WriterEncrypted'
+foreach ($variable in @('VLITE_ENCRYPTION_KEY_FILE', 'vlite_encryption_key_hex', "VLITE_ENCRYPTION_KEY_HEX$([char]0xAD)", "VLITE_ENCRYPTION_KEY$([char]0x200D)", '')) {
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-EncSecrets) $maintOp -EncryptionKeyVariable $variable } 'EncryptionKeyVariable'
+}
+foreach ($bad in @(('ab' * 31), ('zz' * 32), ('ab' * 32 + 'a'), ('ab' * 31 + "a$([char]0xAD)b"), ('ab' * 32 + "`n"), '')) {
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-EncSecrets $bad) $maintOp -EncryptionKeyVariable VLITE_ENCRYPTION_KEY_HEX } '64 hexadecimal'
+}
+Assert-Throws { New-VLiteHaMaintenanceJobTemplate $encConfig $environmentId (New-EncSecrets '') $maintOp -EncryptionKeyVariable VLITE_ENCRYPTION_KEY } 'nonempty'
+foreach ($flag in @('true', 1, $null)) {
+    $bad = $sched.Clone(); $bad.WriterEncrypted = $flag
+    Assert-Throws { New-VLiteHaMaintenanceJobTemplate $bad $environmentId (New-MaintSecrets $bad) $maintOp } 'WriterEncrypted must be'
+}
+$explicitPlain = $sched.Clone(); $explicitPlain.WriterEncrypted = $false
+Assert (((New-VLiteHaMaintenanceJobTemplate $explicitPlain $environmentId (New-MaintSecrets) $maintOp) | ConvertTo-Json -Depth 30) -ceq
+    ((New-VLiteHaMaintenanceJobTemplate $sched $environmentId (New-MaintSecrets) $maintOp) | ConvertTo-Json -Depth 30)) 'WriterEncrypted = $false changed the plaintext Job.'
 
 function Add-WriterRevision([string]$Revision, [bool]$Active) {
     $script:writerRevisions.Add($Revision)

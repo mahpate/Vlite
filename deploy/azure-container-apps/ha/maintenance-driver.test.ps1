@@ -65,6 +65,8 @@ function New-World {
         Active = $false; Replicas = 0; Jobs = @(); ExecutionStatus = @('Running', 'Succeeded'); Polls = 0
         WriterTags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'writer' }
         ReaderTags = @{ vliteHaDeployment = 'test-ha'; vliteHaRole = 'reader' }
+        WriterContainers = @(@{ name = 'vlite'; args = @('serve'); env = @(@{ name = 'VLITE_ADMIN_DIR'; value = '/data/admin' }) })
+        WriterSecrets = @{}
     }
 }
 function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
@@ -94,7 +96,13 @@ function Invoke-VLiteAz([string[]]$Arguments, [switch]$EmptyDelete) {
             return ,@{ tags = $w.ReaderTags; properties = @{ latestRevisionName = 'test-reader--r1'; latestReadyRevisionName = 'test-reader--r1' } }
         }
         '^containerapp show ' {
-            return ,@{ tags = $w.WriterTags; properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1' } }
+            return ,@{ tags = $w.WriterTags; properties = @{ latestRevisionName = 'test-writer--r1'; latestReadyRevisionName = 'test-writer--r1'
+                    template = @{ containers = $w.WriterContainers } } }
+        }
+        '^containerapp secret show --name test-writer --secret-name (\S+) ' {
+            $name = $Matches[1]
+            Assert ($w.WriterSecrets.ContainsKey($name)) "Unknown writer secret $name"
+            return ,@{ name = $name; value = $w.WriterSecrets[$name] }
         }
         '^containerapp job list ' { return ,@($w.Jobs) }
         '^containerapp job (create|update) ' {
@@ -338,6 +346,94 @@ foreach ($bad in @(@{ ImageRegistryServer = 'other01.azurecr.io' }, @{ ImageRegi
 New-World; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' }
 Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $config -Step start-writer -Execute } 'unowned'
 Assert (-not ($script:calls -match 'revision activate')) 'An unowned writer was activated.'
+
+# An encrypted writer's maintenance Job mirrors the writer's own key custody: run, abort and scheduled carry its
+# secretRef variable, copied into encryption-key-g7; argv, plans and output never hold the key; other phases get none.
+$ec = $config.Clone(); $ec.WriterEncrypted = $true
+$hexKey = '0123456789abcdef' * 4
+function Set-EncryptedWriter([string]$Variable = 'VLITE_ENCRYPTION_KEY_HEX', [string]$Value = $hexKey) {
+    $script:world.WriterContainers = @(@{ name = 'vlite'; args = @('serve')
+            env = @(@{ name = 'VLITE_ADMIN_DIR'; value = '/data/admin' }, @{ name = $Variable; secretRef = 'writer-db-key' }) })
+    $script:world.WriterSecrets = @{ 'writer-db-key' = $Value }
+}
+New-World
+$plan = Invoke-VLiteHaMaintenanceStep -Config $ec -Step run -OperationId $op
+Assert ($script:calls.Count -eq 0) 'An encrypted dry run contacted Azure.'
+Assert ($plan -ccontains "vlite-server maintenance run --target-file /run/vlite/archive-target.json --operation-id $op --database /data/vectors.vlite --writer-stopped confirmed --window 01:00-03:00") 'Encrypted dry-run argv must equal plaintext.'
+Assert (($plan -join ' ') -cmatch 'Job secret encryption-key-g7.*value withheld') "Encrypted dry run hides its key step: $($plan -join ' | ')"
+Assert (-not (($plan -join ' ') -cmatch '0{64}')) 'The dry-run placeholder key leaked into the plan.'
+$sec = $ec.Clone(); $sec.MaintenanceSchedule = '*/15 * * * *'
+$plan = Invoke-VLiteHaMaintenanceStep -Config $sec -Step schedule
+Assert ($plan[1] -cmatch '^az containerapp job create\|update ' -and $plan[2] -cmatch 'encryption-key-g7') "Encrypted schedule dry run differs: $($plan -join ' | ')"
+foreach ($case in @(@{ Step = 'run'; Config = $ec }, @{ Step = 'abort'; Config = $ec }, @{ Step = 'schedule'; Config = $sec })) {
+    foreach ($variable in @('VLITE_ENCRYPTION_KEY_HEX', 'VLITE_ENCRYPTION_KEY')) {
+        $value = if ($variable -ceq 'VLITE_ENCRYPTION_KEY') { 'correct horse battery staple' } else { $hexKey }
+        New-World; Set-EncryptedWriter $variable $value
+        $stepArgs = if ($case.Step -ceq 'schedule') { @{} } else { @{ OperationId = $op } }
+        $out = Invoke-VLiteHaMaintenanceStep -Config $case.Config -Step $case.Step @stepArgs -Execute
+        Assert ($script:manifests.Count -eq 1) "$($case.Step) applied no Job."
+        $m = $script:manifests[0]
+        $secretsOut = @($m.properties.configuration.secrets)
+        $keySecret = @($secretsOut | Where-Object { $_.name -ceq 'encryption-key-g7' })
+        Assert ($secretsOut.Count -eq 2 -and $keySecret.Count -eq 1 -and [string]::Equals($keySecret[0].value, $value, [StringComparison]::Ordinal)) "$($case.Step) key secret differs."
+        $envOut = @($m.properties.template.containers[0].env)
+        Assert ($envOut.Count -eq 1 -and [string]::Equals($envOut[0].name, $variable, [StringComparison]::Ordinal) -and
+            [string]::Equals($envOut[0].secretRef, 'encryption-key-g7', [StringComparison]::Ordinal) -and -not $envOut[0].ContainsKey('value')) "$($case.Step) key env differs."
+        $joinedArgs = $m.properties.template.containers[0].args -join ' '
+        Assert (-not $joinedArgs.Contains($value) -and -not $joinedArgs.Contains('--encryption-key-file')) "$($case.Step) put the key in argv."
+        Assert (-not (($out -join ' ').Contains($value)) -and -not (($script:calls -join ' ').Contains($value))) "$($case.Step) leaked the key into output or argv."
+        Assert ($script:calls -cmatch '^containerapp secret show --name test-writer --secret-name writer-db-key ') "$($case.Step) did not read the writer's secret."
+    }
+}
+# Keyless phases never read or project the key, even for an encrypted writer.
+foreach ($step in @('status', 'finalize', 'discard')) {
+    New-World; Set-EncryptedWriter
+    $extra = if ($step -ceq 'discard') { @{ AcknowledgeUnarchivedLoss = $true } } else { @{} }
+    try { Invoke-VLiteHaMaintenanceStep -Config $ec -Step $step -OperationId $op @extra -Execute | Out-Null } catch {
+        if ($_.Exception.Message -cmatch 'key') { throw }
+    }
+    Assert (-not ($script:calls -match 'secret show') -and -not ($script:calls -match '^containerapp show ')) "$step read the writer key."
+    foreach ($m in $script:manifests) {
+        Assert (@($m.properties.configuration.secrets).Count -eq 1 -and @($m.properties.template.containers[0].env).Count -eq 0) "$step projected the key."
+    }
+}
+New-World; Set-EncryptedWriter
+Invoke-VLiteHaMaintenanceStep -Config $ec -Step freeze -OperationId $op -ExpectedEpoch 4 -ExpectedRevision ('b' * 32) -Execute | Out-Null
+Assert (-not ($script:calls -match 'secret show') -and @($script:manifests[0].properties.template.containers[0].env).Count -eq 0) 'freeze projected the key.'
+# Custody mismatches and unsupported custody are refused before any Job apply.
+$refusals = @(
+    @{ Name = 'encrypted config, plaintext writer'; Config = $ec; Setup = {}; Pattern = 'WriterEncrypted is set but' },
+    @{ Name = 'plaintext config, encrypted writer'; Config = $config; Setup = { Set-EncryptedWriter }; Pattern = 'set Config.WriterEncrypted' },
+    @{ Name = 'literal key value'; Config = $ec; Setup = { $script:world.WriterContainers = @(@{ name = 'vlite'; env = @(@{ name = 'VLITE_ENCRYPTION_KEY_HEX'; value = $hexKey }) }) }; Pattern = 'secretRef, never a literal' },
+    @{ Name = 'key file argument'; Config = $ec; Setup = { Set-EncryptedWriter; $script:world.WriterContainers[0].args = @('serve', '--encryption-key-file', '/run/k') }; Pattern = 'key file' },
+    @{ Name = 'two key variables'; Config = $ec; Setup = { Set-EncryptedWriter; $script:world.WriterContainers[0].env += @{ name = 'VLITE_ENCRYPTION_KEY'; secretRef = 'other' } }; Pattern = 'exactly one of' },
+    @{ Name = 'soft-hyphen variable'; Config = $ec; Setup = { Set-EncryptedWriter "VLITE_ENCRYPTION_KEY_HEX$([char]0x00AD)" }; Pattern = 'exactly one of' },
+    @{ Name = 'zero-width-joiner variable'; Config = $ec; Setup = { Set-EncryptedWriter "VLITE_ENCRYPTION$([char]0x200D)_KEY" }; Pattern = 'exactly one of' },
+    @{ Name = 'two vlite containers'; Config = $ec; Setup = { Set-EncryptedWriter; $script:world.WriterContainers += @{ name = 'vlite' } }; Pattern = 'single vlite container' },
+    @{ Name = 'bad hex value'; Config = $ec; Setup = { Set-EncryptedWriter 'VLITE_ENCRYPTION_KEY_HEX' ($hexKey.Substring(1) + 'g') }; Pattern = '64 hexadecimal' },
+    @{ Name = 'unowned writer'; Config = $ec; Setup = { Set-EncryptedWriter; $script:world.WriterTags = @{ vliteHaDeployment = 'other'; vliteHaRole = 'writer' } }; Pattern = 'unowned' })
+foreach ($case in $refusals) {
+    foreach ($step in @('run', 'abort')) {
+        New-World; & $case.Setup
+        Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $case.Config -Step $step -OperationId $op -Execute } $case.Pattern
+        Assert ($script:manifests.Count -eq 0 -and -not ($script:calls -match '^containerapp job (create|update|start) ')) "$($case.Name): $step applied a Job."
+    }
+}
+New-World; Set-EncryptedWriter
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $sc -Step schedule -Execute } 'set Config.WriterEncrypted'
+Assert ($script:manifests.Count -eq 0) 'A plaintext schedule was applied for an encrypted writer.'
+$bad = $ec.Clone(); $bad.WriterEncrypted = 'true'
+New-World
+Assert-Throws { Invoke-VLiteHaMaintenanceStep -Config $bad -Step run -OperationId $op } 'WriterEncrypted'
+# A plaintext writer keeps byte-identical manifests whether WriterEncrypted is absent or false.
+New-World
+Invoke-VLiteHaMaintenanceStep -Config $config -Step run -OperationId $op -Execute | Out-Null
+$plainJson = $script:manifests[0] | ConvertTo-Json -Depth 30
+$pf = $config.Clone(); $pf.WriterEncrypted = $false
+New-World
+Invoke-VLiteHaMaintenanceStep -Config $pf -Step run -OperationId $op -Execute | Out-Null
+Assert ([string]::Equals($plainJson, ($script:manifests[0] | ConvertTo-Json -Depth 30), [StringComparison]::Ordinal) -and
+    @($script:manifests[0].properties.template.containers[0].env).Count -eq 0) 'WriterEncrypted = $false changed the plaintext manifest.'
 
 # deploy.ps1 never runs maintenance; only this driver does.
 $deploySource = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'deploy.ps1')

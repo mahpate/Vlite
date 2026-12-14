@@ -28,6 +28,12 @@
 # dedicated maintenance Job and wait for that execution's terminal status; the
 # runtime output is in the Job's console logs. MaintenanceWindow is re-enforced
 # by `run` and `maintenance scheduled` themselves.
+#
+# Encrypted writers (Config.WriterEncrypted = $true): run, abort and schedule
+# read the writer's single VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY
+# secretRef, copy its value into Job secret encryption-key-g<SecretGeneration>
+# and project it as the same variable. The key is never in argv or output;
+# other steps get no key. Custody mismatches are refused before any apply.
 [CmdletBinding()]
 param(
     [string]$ConfigPath,
@@ -104,6 +110,47 @@ function Get-VLiteHaMaintenanceJob([hashtable]$Config, [string[]]$Scope, [string
 
 function Test-VLiteHaScheduledJob($Job) {
     $null -ne $Job -and [string]$Job.properties.configuration.triggerType -ceq 'Schedule'
+}
+
+# The writer's own key custody: its `vlite` container reads the database key from
+# exactly one of VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY, each an ACA
+# secretRef (the provisioning installer's contract). Returns $null for a
+# plaintext writer, else the variable and secret name; anything else (a key
+# file argument, a literal value, several or unknown key variables) is refused.
+function Get-VLiteHaWriterKeyReference([hashtable]$Config, [string[]]$Scope) {
+    $app = Invoke-VLiteAz (@('containerapp', 'show', '--name', $Config.WriterName) + $Scope)
+    Assert-VLiteHaOwned $app $Config 'writer'
+    $containers = @($app.properties.template.containers | Where-Object { [string]::Equals([string]$_.name, 'vlite', [StringComparison]::Ordinal) })
+    if ($containers.Count -ne 1) { throw 'The writer has no single vlite container; its key custody is unreadable. The Job was not applied.' }
+    foreach ($arg in @($containers[0].args) + @($containers[0].command)) {
+        if (([string]$arg).StartsWith('--encryption-key-file', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The writer reads a key file; the maintenance Job mirrors only a secretRef key variable. The Job was not applied.'
+        }
+    }
+    $keyEnv = @($containers[0].env | Where-Object { ([string]$_.name).IndexOf('ENCRYPTION', [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if ($keyEnv.Count -eq 0) { return $null }
+    $entry = $keyEnv[0]
+    if ($entry -isnot [System.Collections.IDictionary]) { throw 'The writer key variable is malformed. The Job was not applied.' }
+    $variable = [string]$entry.name
+    if ($keyEnv.Count -ne 1 -or -not ([string]::Equals($variable, 'VLITE_ENCRYPTION_KEY_HEX', [StringComparison]::Ordinal) -or
+            [string]::Equals($variable, 'VLITE_ENCRYPTION_KEY', [StringComparison]::Ordinal))) {
+        throw 'The writer must read its key from exactly one of VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY. The Job was not applied.'
+    }
+    $secretRef = $entry['secretRef']
+    if ($entry.ContainsKey('value') -or $secretRef -isnot [string] -or $secretRef -cnotmatch '^[a-z0-9](?:[a-z0-9-]{0,251}[a-z0-9])?\z') {
+        throw "The writer's $variable must be a secretRef, never a literal value. The Job was not applied."
+    }
+    @{ Variable = $variable; SecretRef = $secretRef }
+}
+
+function Get-VLiteHaWriterKeyValue([hashtable]$Config, [string[]]$Scope, [hashtable]$Reference) {
+    $secret = Invoke-VLiteAz (@('containerapp', 'secret', 'show', '--name', $Config.WriterName,
+            '--secret-name', $Reference.SecretRef) + $Scope)
+    if ($secret -isnot [System.Collections.IDictionary] -or -not [string]::Equals([string]$secret['name'], $Reference.SecretRef, [StringComparison]::Ordinal) -or
+        $secret['value'] -isnot [string]) {
+        throw "The writer secret $($Reference.SecretRef) returned no inline value; its contents are withheld. The Job was not applied."
+    }
+    $secret['value']
 }
 
 # Read-only acceptance evidence: each app's revisions and per-replica
@@ -258,23 +305,43 @@ function Invoke-VLiteHaMaintenanceStep {
     $secrets = @{ "archive-target-g$([int]$Config.SecretGeneration)" = ($Config.ArchiveTarget | ConvertTo-Json -Compress -Depth 5) }
     $environmentId = "/subscriptions/$($Config.SubscriptionId)/resourceGroups/$($Config.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($Config.Environment)"
     $scheduled = $Step -ceq 'schedule'
-    if ($scheduled) {
-        $template = New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $secrets -Phase scheduled
+    $keyed = $Step -cin @('run', 'abort', 'schedule')
+    $encrypted = $Config.ContainsKey('WriterEncrypted') -and $Config.WriterEncrypted -is [bool] -and $Config.WriterEncrypted
+    $keySecretName = "encryption-key-g$([int]$Config.SecretGeneration)"
+    $render = {
+        param([hashtable]$Secrets, [hashtable]$KeyArgs)
+        if ($scheduled) {
+            New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $Secrets -Phase scheduled @KeyArgs
+        } else {
+            New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $Secrets `
+                -OperationId $OperationId -Phase $Step @phaseArgs @KeyArgs
+        }
+    }
+    # The dry run validates the keyed shape with a placeholder that is never applied.
+    $placeholder = @{}
+    if ($keyed -and $encrypted) {
+        $placeholder = @{ EncryptionKeyVariable = 'VLITE_ENCRYPTION_KEY_HEX' }
+        $dry = $secrets.Clone(); $dry[$keySecretName] = '0' * 64
+        $template = & $render $dry $placeholder
     } else {
-        $template = New-VLiteHaMaintenanceJobTemplate -Config $Config -EnvironmentId $environmentId -Secrets $secrets `
-            -OperationId $OperationId -Phase $Step @phaseArgs
+        $template = & $render $secrets @{}
     }
     $jobName = $template.name
     if ($jobName -cne $(if ($scheduled) { $scheduledName } else { $manualName })) { throw 'The maintenance template named an unexpected Job.' }
     $argv = $template.properties.template.containers[0].args -join ' '
     if (-not $Execute) {
         $plan.Add("vlite-server $argv")
+        $keyLine = if (-not $keyed) { $null } elseif ($encrypted) {
+            "read $($Config.WriterName)'s key secretRef (VLITE_ENCRYPTION_KEY_HEX or VLITE_ENCRYPTION_KEY); copy its value into Job secret $keySecretName, projected as the same variable (value withheld, never in argv)"
+        } else { "confirm $($Config.WriterName) reads no encryption key (Config.WriterEncrypted is not set)" }
         if ($scheduled) {
             $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest> (cron $($Config.MaintenanceSchedule) UTC); no manual start")
+            $plan.Add($keyLine)
             return $plan.ToArray()
         }
         if ($Step -cin @('run', 'abort')) { $plan.Insert(0, "confirm $($Config.WriterName) has zero active revisions and replicas") }
         $plan.Add("az containerapp job create|update --name $jobName --yaml <manifest>; job start; wait for the execution")
+        if ($keyLine) { $plan.Add($keyLine) }
         return $plan.ToArray()
     }
     if ($Step -cin @('run', 'abort')) { Assert-VLiteHaWriterStopped $Config }
@@ -291,6 +358,25 @@ function Invoke-VLiteHaMaintenanceStep {
     }
     $job = if ($scheduled) { $scheduledJob } else { $manualJob }
     $verb = if ($null -ne $job) { 'update' } else { 'create' }
+    if ($keyed) {
+        # Mirror the writer's own key custody, in both directions, before anything is applied.
+        $reference = Get-VLiteHaWriterKeyReference $Config $scope
+        if ($encrypted -and $null -eq $reference) {
+            throw "Config.WriterEncrypted is set but $($Config.WriterName) reads no key; the Job was not applied."
+        }
+        if (-not $encrypted -and $null -ne $reference) {
+            throw "$($Config.WriterName) reads its database key from $($reference.Variable); set Config.WriterEncrypted = `$true. The Job was not applied."
+        }
+        if ($encrypted) {
+            $keySecrets = $secrets.Clone()
+            $keySecrets[$keySecretName] = Get-VLiteHaWriterKeyValue $Config $scope $reference
+            $template = & $render $keySecrets @{ EncryptionKeyVariable = $reference.Variable }
+            $keySecrets = $null
+            if ($template.name -cne $jobName -or ($template.properties.template.containers[0].args -join ' ') -cne $argv) {
+                throw 'The keyed maintenance template differs from the planned one; the Job was not applied.'
+            }
+        }
+    }
     $root = Join-Path ([IO.Path]::GetTempPath()) "vlite-maint-$([Guid]::NewGuid().ToString('N'))"
     Set-VLitePrivateDirectory $root
     try {
