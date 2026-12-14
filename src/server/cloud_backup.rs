@@ -34,7 +34,7 @@
 //! anything. Every destructive step takes the resulting [`Janitor`].
 use super::writer_authority::image::{LocalWrites, note_local_write};
 use super::*;
-use crate::maintenance;
+use crate::{EncryptionKey, maintenance};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path as FilePath, PathBuf};
@@ -598,6 +598,17 @@ pub(super) struct DatabaseSummary {
     pub open_imports: usize,
     pub bytes: u64,
     pub crc32: u32,
+    /// Only the encrypted HA profile binds the exact header and key descriptor.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_header"
+    )]
+    pub header_sha256: Option<String>,
+}
+
+fn present_header<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -654,7 +665,7 @@ pub(super) struct Manifest {
     pub created_unix_ms: u64,
     pub vlite_version: String,
     pub source_lineage: Option<String>,
-    /// Always false in this profile; an encrypted manifest is refused.
+    /// True only inside an explicitly encrypted HA envelope.
     pub encrypted: bool,
     pub rekey_only: bool,
     pub database: DatabaseSummary,
@@ -663,6 +674,7 @@ pub(super) struct Manifest {
 }
 
 const HA_MANIFEST_SCHEMA: &str = "vlite.cloud-backup-ha-manifest/1";
+pub(super) const HA_ENCRYPTED_MANIFEST_SCHEMA: &str = "vlite.cloud-backup-ha-encrypted-manifest/1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -701,8 +713,7 @@ pub(super) struct HaManifest {
 impl HaManifest {
     fn check(&self) -> Result<(), ApiError> {
         let identity = &self.authority;
-        if self.schema != HA_MANIFEST_SCHEMA
-            || identity.writer_id.len() != 32
+        if identity.writer_id.len() != 32
             || !lower_hex(identity.writer_id.as_bytes())
             || identity.epoch == 0
             || !(1..=128).contains(&identity.scope_id.len())
@@ -717,9 +728,21 @@ impl HaManifest {
         {
             return Err(corrupt("the HA manifest identity or schema is invalid"));
         }
-        self.manifest
-            .check(&self.manifest.set_id, &self.manifest.installation_id)?;
+        self.entries(&self.manifest.set_id, &self.manifest.installation_id)?;
         Ok(())
+    }
+
+    fn entries(
+        &self,
+        id: &str,
+        installation: &str,
+    ) -> Result<(&ObjectEntry, &ObjectEntry), ApiError> {
+        let encrypted = match self.schema.as_str() {
+            HA_MANIFEST_SCHEMA => false,
+            HA_ENCRYPTED_MANIFEST_SCHEMA => true,
+            _ => return Err(corrupt("unsupported HA manifest schema")),
+        };
+        self.manifest.check_profile(id, installation, encrypted)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -807,6 +830,7 @@ impl Manifest {
                 open_imports: detail.open_imports,
                 bytes: verification.bytes,
                 crc32: verification.crc32,
+                header_sha256: None,
             },
             objects: uploads
                 .iter()
@@ -826,13 +850,28 @@ impl Manifest {
         set_id: &str,
         installation_id: &str,
     ) -> Result<(&ObjectEntry, &ObjectEntry), ApiError> {
+        self.check_profile(set_id, installation_id, false)
+    }
+
+    fn check_profile(
+        &self,
+        set_id: &str,
+        installation_id: &str,
+        encrypted: bool,
+    ) -> Result<(&ObjectEntry, &ObjectEntry), ApiError> {
         if self.schema != MANIFEST_SCHEMA {
             return Err(corrupt("unsupported manifest schema"));
         }
         if self.set_id != set_id || self.installation_id != installation_id {
             return Err(corrupt("manifest does not describe this set"));
         }
-        if self.encrypted || !self.rekey_only {
+        if self.encrypted != encrypted
+            || !self.rekey_only
+            || match self.database.header_sha256.as_deref() {
+                Some(sha) => !encrypted || !is_sha256(sha),
+                None => encrypted,
+            }
+        {
             return Err(corrupt(
                 "manifest profile is not restorable by this version",
             ));
@@ -851,6 +890,90 @@ impl Manifest {
         };
         Ok((role(ROLE_DATABASE)?, role(ROLE_BUNDLE)?))
     }
+
+    fn require_key(&self, key: Option<&EncryptionKey>) -> Result<(), ApiError> {
+        match (self.encrypted, key.is_some()) {
+            (true, false) => Err(corrupt("the encrypted archive requires a database key")),
+            (false, true) => Err(corrupt(
+                "the unencrypted archive does not accept a database key",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn check_snapshot(
+        &self,
+        verification: &maintenance::Verification,
+        detail: &maintenance::InspectionDetail,
+    ) -> Result<(), ApiError> {
+        let summary = &self.database;
+        let i = &verification.inspection;
+        if verification.bytes != summary.bytes
+            || verification.crc32 != summary.crc32
+            || i.format_version != summary.format_version
+            || i.dimensions != summary.dimensions
+            || i.live_records != summary.live_records
+            || i.commits != summary.commits
+            || i.incomplete_tail_bytes != 0
+        {
+            return Err(corrupt("the database copy differs from its manifest"));
+        }
+        if detail.lineage.map(lineage_hex) != self.source_lineage
+            || detail.collections != summary.collections
+            || detail.open_imports != summary.open_imports
+        {
+            return Err(corrupt("the database structure differs from its manifest"));
+        }
+        Ok(())
+    }
+
+    fn check_encrypted_header(
+        &self,
+        database: &FilePath,
+        key: &EncryptionKey,
+    ) -> Result<(), ApiError> {
+        let sha = encrypted_header_sha256(database, key)?;
+        if self.database.header_sha256.as_ref() != Some(&sha) {
+            return Err(corrupt(
+                "the database header differs from the encrypted HA baseline",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Authenticate the snapshot header without opening the database for writing.
+pub(super) fn encrypted_header_sha256(
+    path: &FilePath,
+    key: &EncryptionKey,
+) -> Result<String, ApiError> {
+    let mut file = maintenance::source(path)?;
+    let header = crate::format::read_log_header(&mut file, Some(key)).map_err(|e| {
+        corrupt(format!(
+            "the encrypted database header failed verification: {e}"
+        ))
+    })?;
+    Ok(sha_hex(&header.raw))
+}
+
+fn verify_snapshot(
+    path: &FilePath,
+    key: Option<&EncryptionKey>,
+) -> Result<(maintenance::Verification, maintenance::InspectionDetail), ApiError> {
+    let (verification, loaded) = maintenance::verify_loaded(path, key)
+        .map_err(|e| corrupt(format!("the database copy failed verification: {e}")))?;
+    Ok((verification, snapshot_detail(&loaded)))
+}
+
+fn snapshot_detail(loaded: &crate::format::Loaded) -> maintenance::InspectionDetail {
+    maintenance::InspectionDetail {
+        inspection: maintenance::inspection(loaded),
+        lineage: loaded.lineage,
+        collections: loaded.collections.len(),
+        open_imports: crate::import::Registry::from_markers(&loaded.imports)
+            .open_jobs()
+            .count(),
+    }
 }
 
 pub(super) enum Source {
@@ -867,6 +990,74 @@ pub(super) struct Upload {
 }
 
 impl Upload {
+    fn check_database(
+        &self,
+        manifest: &Manifest,
+        key: Option<&EncryptionKey>,
+    ) -> Result<(), ApiError> {
+        fn check(
+            file: &mut (impl Read + std::io::Seek),
+            manifest: &Manifest,
+            upload: &Upload,
+            key: Option<&EncryptionKey>,
+        ) -> Result<(), ApiError> {
+            let header = crate::format::read_log_header(file, key).map_err(|e| {
+                corrupt(format!(
+                    "the snapshot header does not match the archive profile: {e}"
+                ))
+            })?;
+            check_database_size(header.length)?;
+            let detail = if let Some(expected) = &manifest.database.header_sha256 {
+                if sha_hex(&header.raw) != *expected {
+                    return Err(corrupt(
+                        "the snapshot header differs from the encrypted HA manifest",
+                    ));
+                }
+                let loaded =
+                    crate::format::load_known(file, header.cipher.as_ref()).map_err(|e| {
+                        corrupt(format!("the encrypted snapshot failed verification: {e}"))
+                    })?;
+                maintenance::require_complete(&loaded)?;
+                Some(snapshot_detail(&loaded))
+            } else {
+                None
+            };
+            // Bind the checked source to the digest that upload() will read back.
+            file.rewind().map_err(internal)?;
+            let mut hash = Sha256::new();
+            let mut crc32 = 0;
+            let mut buf = vec![0; 1 << 16];
+            loop {
+                let n = file.read(&mut buf).map_err(internal)?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+                if detail.is_some() {
+                    crc32 = crate::format::crc32_update(crc32, &buf[..n]);
+                }
+            }
+            if hex(&hash.finalize()) != upload.sha256 || header.length != upload.bytes {
+                return Err(corrupt("the checked database is not the prepared upload"));
+            }
+            if let Some(detail) = detail {
+                manifest.check_snapshot(
+                    &maintenance::Verification {
+                        inspection: detail.inspection.clone(),
+                        bytes: header.length,
+                        crc32,
+                    },
+                    &detail,
+                )?;
+            }
+            Ok(())
+        }
+        match &self.source {
+            Source::File(path) => check(&mut maintenance::source(path)?, manifest, self, key),
+            Source::Bytes(bytes) => check(&mut std::io::Cursor::new(bytes), manifest, self, key),
+        }
+    }
+
     pub(super) fn file(role: &'static str, path: PathBuf) -> std::io::Result<Self> {
         let (sha256, bytes) = hash_file(&path)?;
         Ok(Self {
@@ -1362,9 +1553,23 @@ impl Sets {
         now: u64,
         authorize: Authorize<'_>,
     ) -> Result<super::authority::Observed, HaPublicationError> {
+        self.publish_ha_with_key(authority, claim, manifest, uploads, now, authorize, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_ha_with_key(
+        &self,
+        authority: &super::authority::AuthorityStore,
+        claim: &super::authority::Claim,
+        manifest: &HaManifest,
+        uploads: &[Upload],
+        now: u64,
+        authorize: Authorize<'_>,
+        key: Option<&EncryptionKey>,
+    ) -> Result<super::authority::Observed, HaPublicationError> {
         let mut step = work::Step::new(self.work.clone());
         let published = self.publish_ha_step(
-            authority, claim, manifest, uploads, now, authorize, &mut step,
+            authority, claim, manifest, uploads, now, authorize, key, &mut step,
         );
         step.settle(match &published {
             Ok(_) => work::Ended::Advanced,
@@ -1387,6 +1592,7 @@ impl Sets {
         uploads: &[Upload],
         now: u64,
         authorize: Authorize<'_>,
+        key: Option<&EncryptionKey>,
         step: &mut work::Step,
     ) -> Result<super::authority::Observed, HaPublicationError> {
         use super::authority::{AuthorityError, HeadRef};
@@ -1394,6 +1600,7 @@ impl Sets {
         let observed = authority.verify_writer(claim)?;
         manifest.check_authority(&observed.record)?;
         let inner = &manifest.manifest;
+        inner.require_key(key)?;
         if uploads.len() != inner.objects.len()
             || inner.objects.iter().any(|entry| {
                 !uploads.iter().any(|upload| {
@@ -1405,7 +1612,12 @@ impl Sets {
         {
             return Err(internal("the HA manifest does not describe the uploads").into());
         }
-        let (database, _) = inner.check(&inner.set_id, &inner.installation_id)?;
+        let (database, _) = manifest.entries(&inner.set_id, &inner.installation_id)?;
+        uploads
+            .iter()
+            .find(|u| u.role == ROLE_DATABASE)
+            .ok_or_else(|| corrupt("missing HA database upload"))?
+            .check_database(inner, key)?;
         let manifest_bytes = encode(manifest)?;
         if manifest_bytes.len() as u64 > META_MAX {
             return Err(corrupt("the HA manifest exceeds the metadata size limit").into());
@@ -2095,6 +2307,30 @@ impl Sets {
         capacity_bytes: u64,
         space: work::Space<'_>,
     ) -> Result<Fetched, ApiError> {
+        self.fetch_in_with_key(id, pin_id, dir, capacity_bytes, space, None)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn fetch_with_key(
+        &self,
+        id: &str,
+        pin_id: &str,
+        dir: &FilePath,
+        capacity_bytes: u64,
+        key: Option<&EncryptionKey>,
+    ) -> Result<Fetched, ApiError> {
+        self.fetch_in_with_key(id, pin_id, dir, capacity_bytes, work::Space::Legacy, key)
+    }
+
+    fn fetch_in_with_key(
+        &self,
+        id: &str,
+        pin_id: &str,
+        dir: &FilePath,
+        capacity_bytes: u64,
+        space: work::Space<'_>,
+        db_key: Option<&EncryptionKey>,
+    ) -> Result<Fetched, ApiError> {
         let key = self.record_key(id);
         let blob = match self.meta.get(&key, META_MAX) {
             Err(StoreError::NotFound) => {
@@ -2132,11 +2368,15 @@ impl Sets {
         if sha_hex(&manifest_blob.bytes) != record.manifest_sha256 {
             return Err(corrupt("the manifest does not match the published record"));
         }
-        let (manifest, ha) = match parse_ha_manifest(&manifest_blob.bytes) {
-            Ok(envelope) => (envelope.manifest, Some(envelope.authority)),
-            Err(_) => (parse_manifest(&manifest_blob.bytes)?, None),
+        let (manifest, ha, encrypted) = match parse_ha_manifest(&manifest_blob.bytes) {
+            Ok(envelope) => {
+                let encrypted = envelope.schema == HA_ENCRYPTED_MANIFEST_SCHEMA;
+                (envelope.manifest, Some(envelope.authority), encrypted)
+            }
+            Err(_) => (parse_manifest(&manifest_blob.bytes)?, None, false),
         };
-        let (db, bundle_entry) = manifest.check(id, &record.installation_id)?;
+        let (db, bundle_entry) = manifest.check_profile(id, &record.installation_id, encrypted)?;
+        manifest.require_key(db_key)?;
         if bundle_entry.bytes > recovery_bundle::MAX_BYTES {
             return Err(corrupt("the recovery bundle is too large"));
         }
@@ -2196,28 +2436,11 @@ impl Sets {
         }
         let bundle = recovery_bundle::parse(&bundle_blob.bytes).map_err(corrupt)?;
 
-        let verification = maintenance::verify(&database)
-            .map_err(|e| corrupt(format!("the database copy failed verification: {e}")))?;
-        let summary = &manifest.database;
-        let i = &verification.inspection;
-        if verification.bytes != summary.bytes
-            || verification.crc32 != summary.crc32
-            || i.format_version != summary.format_version
-            || i.dimensions != summary.dimensions
-            || i.live_records != summary.live_records
-            || i.commits != summary.commits
-            || i.incomplete_tail_bytes != 0
-        {
-            return Err(corrupt("the database copy differs from its manifest"));
+        if let Some(key) = db_key {
+            manifest.check_encrypted_header(&database, key)?;
         }
-        let detail = maintenance::inspect_detail(&database)
-            .map_err(|e| corrupt(format!("the database copy failed inspection: {e}")))?;
-        if detail.lineage.map(lineage_hex) != manifest.source_lineage
-            || detail.collections != summary.collections
-            || detail.open_imports != summary.open_imports
-        {
-            return Err(corrupt("the database structure differs from its manifest"));
-        }
+        let (verification, detail) = verify_snapshot(&database, db_key)?;
+        manifest.check_snapshot(&verification, &detail)?;
         if bundle.installation_id != manifest.installation_id
             || bundle.source_lineage != manifest.source_lineage
             || bundle.database_sha256 != db.sha256
