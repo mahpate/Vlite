@@ -2233,6 +2233,35 @@ struct Readiness {
     /// The control-state generation of the pending validation admission the
     /// publisher wrote for this operation (0 when none was published).
     projection_generation: u64,
+    /// The writer answered 200 to a read the operation's validator
+    /// credential made through an envelope signed by a tenant-scoped
+    /// validator signer ([`ValidatorSigner`]) at the served FQDN.
+    authenticated: bool,
+}
+
+/// The operator-provided, tenant-scoped signer of the validator's
+/// readiness envelope. Its key identity must be `validator-<tenant>`: it is
+/// never the gateway's global signing key, and the writer trusts it only
+/// if the operator put its public key in that writer's bundle.
+pub(super) struct ValidatorSigner {
+    pub(super) signer: crate::server::principal_envelope::Signer,
+    /// The envelope lifetime, at most the writer's `max_lifetime_ms`.
+    pub(super) lifetime_ms: u64,
+}
+
+impl ValidatorSigner {
+    /// The key identity a validator signer of `tenant` must carry.
+    pub(super) fn kid_for(tenant: &str) -> String {
+        format!("validator-{tenant}")
+    }
+}
+
+fn validator_signer_unproven() -> ApiError {
+    conflict(
+        "validator_signer_unproven",
+        "no tenant-scoped validator signer is configured, so the writer's \
+         authenticated readiness is unobserved",
+    )
 }
 
 /// The writer's own `/ready` answer, fetched over HTTPS at the internal
@@ -2406,6 +2435,67 @@ impl Served {
         serde_json::from_slice(&body).map_err(|_| "unparseable".into())
     }
 
+    /// The validator's authenticated read: one envelope for `grant` (the
+    /// operation's live candidate) at `audience`, signed by the
+    /// tenant-scoped `validation` signer at the higher of the writer's
+    /// minimum and the `published` projection generation, presented by
+    /// `get` on `GET https://<served fqdn>/v1/collections`. Only a 200
+    /// authenticates; any other answer refuses `validator_unauthenticated`.
+    fn authenticate(
+        &self,
+        validation: &ValidatorSigner,
+        grant: &credentials::Grant,
+        audience: &str,
+        published: u64,
+        now: u64,
+        get: impl FnOnce(&reqwest::Url, &str) -> Result<u16, String>,
+    ) -> Result<(), ApiError> {
+        let refused = |why: String| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "validator_unauthenticated",
+                format!("the writer did not authenticate the validator ({why})"),
+            )
+        };
+        let claims = crate::server::principal_envelope::Claims {
+            aud: audience.to_owned(),
+            iat: now,
+            exp: now.saturating_add(validation.lifetime_ms),
+            generation: self.minimum.max(published),
+            principal: credentials::Principal::of(grant),
+        };
+        let token = validation
+            .signer
+            .sign(&claims)
+            .map_err(|why| refused(why.into()))?;
+        let url = reqwest::Url::parse(&format!("https://{}/v1/collections", self.fqdn))
+            .map_err(|_| conflict("served_endpoint_unproven", "the writer FQDN is not a URL"))?;
+        match get(&url, &token) {
+            Ok(200) => Ok(()),
+            Ok(status) => Err(refused(format!("http_{status}"))),
+            Err(why) => Err(refused(why)),
+        }
+    }
+
+    /// The production read for [`Self::authenticate`]: one HTTPS GET of
+    /// exactly `url` with the envelope in [`principal_envelope::HEADER`]
+    /// (never a redirect, nothing retried), 10-second limit; the status only.
+    ///
+    /// [`principal_envelope::HEADER`]: crate::server::principal_envelope::HEADER
+    pub(super) fn authenticated_get(url: &reqwest::Url, envelope: &str) -> Result<u16, String> {
+        if url.scheme() != "https" || url.path() != "/v1/collections" || url.query().is_some() {
+            return Err("url_invalid".into());
+        }
+        let http = crate::server::cloud_backup::azure::client(false).map_err(|_| "client")?;
+        let response = http
+            .get(url.clone())
+            .header(crate::server::principal_envelope::HEADER, envelope)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .map_err(|_| "unavailable")?;
+        Ok(response.status().as_u16())
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(fqdn: &str, epoch: u64) -> Self {
         Self {
@@ -2439,6 +2529,9 @@ pub(super) struct Proof {
     /// Covered by a qualified clock proof, not only by the writer's echo of
     /// the pending admission. Only a clocked proof can activate a route.
     clocked: bool,
+    /// The writer authenticated the validator's signed read
+    /// ([`Readiness::authenticated`]); activation requires it.
+    authenticated: bool,
 }
 
 /// ITEM-010: proves the writer serves the seeded lineage at the current
@@ -2501,7 +2594,7 @@ fn prove(
     let route_digest = control_state::route_digest(route);
     let digest = sha256_hex(
         format!(
-            "vlite.readiness/4\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+            "vlite.readiness/5\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
             intent.operation_id,
             record.lineage,
             record.epoch,
@@ -2514,6 +2607,11 @@ fn prove(
             readiness.served.fqdn,
             if clock.is_some() { "clock" } else { "causal" },
             readiness.served.generation,
+            if readiness.authenticated {
+                "authenticated"
+            } else {
+                "unauthenticated"
+            },
         )
         .as_bytes(),
     );
@@ -2524,6 +2622,7 @@ fn prove(
         epoch: record.epoch,
         lineage: seed.lineage,
         clocked: clock.is_some(),
+        authenticated: readiness.authenticated,
     })
 }
 
@@ -2581,6 +2680,8 @@ fn ready_create(
     read_writer: impl FnOnce(&str) -> Result<Option<aca::Observed>, ApiError>,
     archive_manifest: impl FnOnce(&authority::HeadRef) -> Result<String, ApiError>,
     clock: Option<&projection::ClockProof>,
+    validation: Option<&ValidatorSigner>,
+    get_authenticated: impl FnOnce(&reqwest::Url, &str) -> Result<u16, String>,
 ) -> Result<(Proof, Route), ApiError> {
     if intent.kind() != Kind::Create {
         return Err(invalid("only a create operation proves readiness"));
@@ -2598,7 +2699,7 @@ fn ready_create(
         ));
     }
     let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
-    validator_bound(
+    let grant = validator_bound(
         ops,
         publisher.source(),
         intent,
@@ -2606,6 +2707,14 @@ fn ready_create(
         seed.lineage,
         wall(),
     )?;
+    if let Some(validation) = validation
+        && validation.signer.metadata().active_kid != ValidatorSigner::kid_for(&intent.tenant_id)
+    {
+        return Err(conflict(
+            "validator_signer_unscoped",
+            "the validator signer's key identity is not this tenant's validator key",
+        ));
+    }
     let pending = projection::Pending {
         operation_id: intent.operation_id.clone(),
         audience: audience.to_owned(),
@@ -2613,9 +2722,23 @@ fn ready_create(
         validator: validator.to_owned(),
     };
     let projection_generation = publisher
-        .publish(&intent.tenant_id, Some(&pending), wall)?
+        .publish(&intent.tenant_id, Some(&pending), &wall)?
         .source_generation();
     let served = Served::fetch(writer_app_id, read_app, get_ready)?;
+    let authenticated = match validation {
+        None => false,
+        Some(validation) => {
+            served.authenticate(
+                validation,
+                &grant,
+                audience,
+                projection_generation,
+                wall(),
+                get_authenticated,
+            )?;
+            true
+        }
+    };
     let writer = read_writer(writer_app_id)?
         .ok_or_else(|| conflict("writer_absent", "the writer app does not exist"))?;
     let record = authority.read()?.record;
@@ -2641,6 +2764,7 @@ fn ready_create(
         route,
         served,
         projection_generation,
+        authenticated,
     };
     let proof = prove(ops, authority, intent, &readiness, clock)?;
     Ok((proof, readiness.route))
@@ -2659,7 +2783,7 @@ fn validator_bound(
     validator: &str,
     lineage: u64,
     now: u64,
-) -> Result<(), ApiError> {
+) -> Result<credentials::Grant, ApiError> {
     let unbound = || {
         conflict(
             "validator_unbound",
@@ -2682,7 +2806,7 @@ fn validator_bound(
     if !bound {
         return Err(unbound());
     }
-    Ok(())
+    snapshot.live_grant(validator, now).ok_or_else(unbound)
 }
 
 /// ITEM-010 credential delivery: one candidate at a time, replaced only
@@ -3273,6 +3397,9 @@ pub(super) fn activate_create(
     }
     if !proof.clocked {
         return Err(serving_freshness_unproven());
+    }
+    if !proof.authenticated {
+        return Err(validator_signer_unproven());
     }
     let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
     if proof.operation_id != intent.operation_id

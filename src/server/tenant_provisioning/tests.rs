@@ -3735,6 +3735,7 @@ mod epic_004 {
             },
             served: Served::for_test(&format!("writer-{T}.internal"), 1),
             projection_generation: 0,
+            authenticated: true,
         }
     }
 
@@ -4137,6 +4138,31 @@ mod epic_004 {
         validator: &str,
         answer: impl FnOnce(&str, u64) -> Value,
     ) -> Result<(Proof, Route), ApiError> {
+        ready_signed(
+            w,
+            intent,
+            store,
+            id,
+            readback,
+            validator,
+            answer,
+            None,
+            |_, _| panic!("an unsigned readiness never presents an envelope"),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ready_signed(
+        w: &World,
+        intent: &Intent,
+        store: &AuthorityStore,
+        id: &str,
+        readback: &Value,
+        validator: &str,
+        answer: impl FnOnce(&str, u64) -> Value,
+        validation: Option<&ValidatorSigner>,
+        authenticated: impl FnOnce(&reqwest::Url, &str) -> Result<u16, String>,
+    ) -> Result<(Proof, Route), ApiError> {
         let publisher = ready_publisher(w);
         let projection = std::cell::Cell::new(0);
         ready_create(
@@ -4170,6 +4196,8 @@ mod epic_004 {
                 Ok(MANIFEST.into())
             },
             None,
+            validation,
+            authenticated,
         )
     }
 
@@ -4288,6 +4316,145 @@ mod epic_004 {
             ready_as(&w, &intent, &store, &id, &readback, "cccccccccccc", never).unwrap_err();
         assert_eq!(error.code, "validator_unbound");
         assert!(unwritten(&w));
+    }
+
+    fn validator_signer(kid: &str) -> ValidatorSigner {
+        ValidatorSigner {
+            signer: crate::server::principal_envelope::tests::signer(kid, 7),
+            lifetime_ms: 30_000,
+        }
+    }
+
+    /// With the tenant's validator signer, readiness presents an envelope
+    /// for exactly the live candidate at the served FQDN, verifiable by the
+    /// writer's own verifier (tenant, audience, published generation), and
+    /// only a 200 authenticates. Unsigned readiness stays unauthenticated,
+    /// and a signer scoped to another tenant is refused before publishing.
+    #[test]
+    fn ready_create_authenticates_the_validator_at_the_served_writer() {
+        use crate::server::principal_envelope::{Policy, Verifier};
+        let kid = ValidatorSigner::kid_for(T);
+        let validation = validator_signer(&kid);
+        let (w, intent, store, id, readback) = ready_world();
+        let validator = current_validator(&w, &intent);
+        let published = std::cell::Cell::new(0);
+        let (signed, _) = ready_signed(
+            &w,
+            &intent,
+            &store,
+            &id,
+            &readback,
+            &validator,
+            |op, g| {
+                published.set(g);
+                echo(op, g, g)
+            },
+            Some(&validation),
+            |url, envelope| {
+                let name = id.rsplit('/').next().unwrap();
+                assert_eq!(
+                    url.as_str(),
+                    format!("https://{name}.internal.{READY_ENV}/v1/collections")
+                );
+                let verifier = Verifier::new(
+                    vec![(kid.clone(), validation.signer.public_key())],
+                    Policy {
+                        audience: format!("backend-{T}"),
+                        tenant: Some(T.into()),
+                        skew_ms: 1_000,
+                        max_lifetime_ms: 60_000,
+                        minimum_generation: published.get(),
+                    },
+                )
+                .unwrap();
+                let grant = verifier.verify(envelope, NOW).unwrap();
+                assert_eq!(grant.id, validator);
+                Ok(200)
+            },
+        )
+        .unwrap();
+        assert!(signed.authenticated);
+
+        let (w, intent, store, id, readback) = ready_world();
+        let (unsigned, _) =
+            ready_with(&w, &intent, &store, &id, &readback, |op, g| echo(op, g, g)).unwrap();
+        assert!(!unsigned.authenticated);
+        assert_ne!(signed.digest, unsigned.digest);
+
+        for answer in [Ok(401), Ok(503), Err("unavailable".to_string())] {
+            let (w, intent, store, id, readback) = ready_world();
+            let validator = current_validator(&w, &intent);
+            let error = ready_signed(
+                &w,
+                &intent,
+                &store,
+                &id,
+                &readback,
+                &validator,
+                |op, g| echo(op, g, g),
+                Some(&validation),
+                |_, _| answer,
+            )
+            .unwrap_err();
+            assert_eq!(
+                (error.status, error.code),
+                (StatusCode::SERVICE_UNAVAILABLE, "validator_unauthenticated")
+            );
+        }
+
+        let (w, intent, store, id, readback) = ready_world();
+        let validator = current_validator(&w, &intent);
+        let foreign = validator_signer(&ValidatorSigner::kid_for(OTHER));
+        let error = ready_signed(
+            &w,
+            &intent,
+            &store,
+            &id,
+            &readback,
+            &validator,
+            |_, _| panic!("an unscoped signer never asks the writer"),
+            Some(&foreign),
+            |_, _| panic!("an unscoped signer never presents an envelope"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "validator_signer_unscoped");
+        assert!(w.memory.get("control/projection-t.json", 1 << 20).is_err());
+    }
+
+    /// Even a clocked proof activates nothing unless the writer
+    /// authenticated the validator.
+    #[test]
+    fn an_unauthenticated_proof_never_activates_a_route() {
+        let w = world();
+        let (intent, store) = serving(&w);
+        let clock = projection::ClockProof::for_test(50);
+        let unauthenticated = Readiness {
+            authenticated: false,
+            ..readiness(T)
+        };
+        let proof = prove(&w.ops, &store, &intent, &unauthenticated, Some(&clock)).unwrap();
+        let op = intent.operation_id.clone();
+        w.ops.issue_candidate(&op, "aaaaaaaaaaaa").unwrap();
+        w.ops.acknowledge_delivery(&op, 1, "aaaaaaaaaaaa").unwrap();
+        let delivered = w.ops.delivered(&op).unwrap();
+        let guards = Guards::new(w.memory.clone(), TARGET);
+        let error = activate_create(
+            &w.ops,
+            &w.objects,
+            &guards,
+            &intent,
+            &route(),
+            &proof,
+            &delivered,
+            NOW,
+            || Ok(NOW),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (error.status, error.code),
+            (StatusCode::CONFLICT, "validator_signer_unproven")
+        );
+        assert!(w.objects.read().unwrap().0.record_for(T).is_none());
     }
 
     /// Only this operation's bound writer app is observed, and a routed

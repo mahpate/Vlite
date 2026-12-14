@@ -301,6 +301,7 @@ impl World {
             policy_generation_observed: 3,
             served: Served::for_test(&format!("writer-{}.internal", self.tenant()), 1),
             projection_generation: 0,
+            authenticated: true,
             route: route.clone(),
         };
         let unproven = prove(&self.ops, &authority, &self.intent, &readiness, None).unwrap_err();

@@ -760,6 +760,11 @@ impl Snapshot {
         live.then(|| (entry["tenant_id"].as_str().map(str::to_owned), lineage))
     }
 
+    /// The grant of the live credential `id` (see `credentials::Snapshot::live_grant`).
+    pub(super) fn live_grant(&self, id: &str, now: u64) -> Option<credentials::Grant> {
+        self.credentials.live_grant(id, now)
+    }
+
     /// Tenant admission (deleted: 503, suspended: 403) from this snapshot.
     pub(super) fn admit(&self, tenant: &str) -> Result<(), ApiError> {
         tenants::admit(&self.tenants, tenant).map(drop)

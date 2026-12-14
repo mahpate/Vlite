@@ -1683,7 +1683,7 @@ pub(super) async fn operation_ready(
 
 // -------------------------------------------------------------------- CLI
 
-const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; deliver-writer-key creates the deployment's linked writer once with its retained seed key as its one ACA secret, only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; ready publishes only the create's pending validation admission, proves its bound writer's readiness and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
+const USAGE: &str = "vlite-server tenant-deployment <create|readers|migrate|retire> --request-file <file> [--tenant <id>] | transfer-report --tenant <id> | transfer --tenant <id> --request-file <file> | campaign-binding --tenant <id> | transfer-stage --operation <id> | d9-accept --tenant <id> --request <n> | app-names --key <key> --labels <label,...> [--principal <actor>] | status --operation <id> | ready --operation <id> --writer-app <container app resource id> --gateway-trust-file <file> --validator <credential id> --authority-target-file <file> [--authority-shared-key-file <file>] [--validator-signer-file <file>] | archive-target --deployment <id> | deliver-writer-key --deployment <id> | approve-readers --request-file <file> | work [--operation <id>] [--aca-job <job resource id>] | <resume|cancel|acknowledge-delivery|replace-credentials|rollback|release> --operation <id> --request-file <file> (issue-credentials and replace-credentials only over the admin HTTPS API); transfer-report, transfer, campaign-binding, transfer-stage, d9-accept, and the work and cancel of a transfer also take --authority-target-file <file> [--authority-shared-key-file <file>] naming the target's coordination store; the work of a transfer also takes the flags of a staged suffix run, all together: --suffix-attempt <id> --suffix-fence <n> --campaign-binding-file <file> --evidence-target-file <file> [--evidence-shared-key-file <file>] --c4-foundation-file <file> --c4-live-file <file> --successor-route-file <file>; in a drv job (DD-009 W6), transfer, transfer-stage and the work of a transfer take --request <n> (one digit) with --tenant <id> --evidence-target-file <file> [--evidence-shared-key-file <file>] in place of --request-file or --operation, and read request <n> from that store; the staged work of a transfer takes --suffix-request <n> with the same flags in place of --operation and the suffix flags, and reads its stage, campaign binding, C4 pair and successor route through request <n>; d9-accept also takes --evidence-target-file <file> [--evidence-shared-key-file <file>], reads request <n> (one digit) from that store, and prints one line first, vlite.dd009-d9-accepted/1 or vlite.dd009-d9-refused/1; app-names is offline and prints the operation ID of a create under that key (by default the command line's own) with the operation-bound names its profile must give each labelled owned app and its seed key reference; deliver-writer-key creates the deployment's linked writer once with its retained seed key as its one ACA secret, only through an operation-bound adapter inside a live-proven isolation boundary, and an unknown outcome is only read back; ready publishes only the create's pending validation admission, proves its bound writer's readiness and prints the proof with its activation refused until a clock proof exists; every other verb also takes --target-file <file> --object <name> --admin-dir <dir> [--shared-key-file <file>]";
 
 /// DD-009 E7 item 0 amendment 3 P3: the flags of a staged suffix run of
 /// one transfer's `work`, with CR-I8-2's `--successor-route-file`. All but
@@ -3237,6 +3237,7 @@ pub(super) fn parse_command(
                 "--writer-app",
                 "--gateway-trust-file",
                 "--validator",
+                "--validator-signer-file",
             ]
             .iter()
             .chain(&AUTHORITY),
@@ -3450,6 +3451,7 @@ pub(super) fn parse_command(
                     trust,
                     authority_target,
                     authority_key,
+                    validator_signer: values.remove("--validator-signer-file").map(PathBuf::from),
                 },
                 client_id: crate::server::cloud_recovery::target_client_id(&source.target_file)
                     .map_err(|error| error.to_string())?,
@@ -3862,6 +3864,7 @@ mod tests {
             trust: f.directory.path().join("missing-trust.json"),
             authority_target: f.directory.path().join("missing-authority.json"),
             authority_key: None,
+            validator_signer: None,
         };
         let control = control_state::Source {
             target_file: f.directory.path().join("control-target.json"),
@@ -5261,6 +5264,7 @@ mod tests {
             policy_generation_observed: 1,
             served: Served::for_test(&format!("writer-{tenant}.internal"), 1),
             projection_generation: 0,
+            authenticated: false,
             route,
         };
         let authority =
@@ -6769,7 +6773,8 @@ mod tests {
         assert!(USAGE.contains(
             "| ready --operation <id> --writer-app <container app resource id> \
              --gateway-trust-file <file> --validator <credential id> \
-             --authority-target-file <file> [--authority-shared-key-file <file>] |"
+             --authority-target-file <file> [--authority-shared-key-file <file>] \
+             [--validator-signer-file <file>] |"
         ));
     }
 
