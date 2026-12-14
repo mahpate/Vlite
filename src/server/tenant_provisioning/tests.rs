@@ -4323,6 +4323,7 @@ mod epic_004 {
         ValidatorSigner {
             signer: crate::server::principal_envelope::tests::signer(kid, 7),
             lifetime_ms: 30_000,
+            required: true,
         }
     }
 
@@ -4402,6 +4403,53 @@ mod epic_004 {
                 (StatusCode::SERVICE_UNAVAILABLE, "validator_unauthenticated")
             );
         }
+
+        // The automatic signer the writer may not yet trust: a rejection
+        // leaves the proof unauthenticated; only a 200 authenticates.
+        let automatic = ValidatorSigner {
+            required: false,
+            ..validator_signer(&kid)
+        };
+        for (answer, authenticated) in [
+            (Ok(401), false),
+            (Err("unavailable".to_string()), false),
+            (Ok(200), true),
+        ] {
+            let (w, intent, store, id, readback) = ready_world();
+            let validator = current_validator(&w, &intent);
+            let (proof, _) = ready_signed(
+                &w,
+                &intent,
+                &store,
+                &id,
+                &readback,
+                &validator,
+                |op, g| echo(op, g, g),
+                Some(&automatic),
+                |_, _| answer.clone(),
+            )
+            .unwrap();
+            assert_eq!(proof.authenticated, authenticated);
+        }
+        let (w, intent, store, id, readback) = ready_world();
+        let validator = current_validator(&w, &intent);
+        let foreign = ValidatorSigner {
+            required: false,
+            ..validator_signer(&ValidatorSigner::kid_for(OTHER))
+        };
+        let error = ready_signed(
+            &w,
+            &intent,
+            &store,
+            &id,
+            &readback,
+            &validator,
+            |_, _| panic!("an unscoped signer never asks the writer"),
+            Some(&foreign),
+            |_, _| panic!("an unscoped signer never presents an envelope"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "validator_signer_unscoped");
 
         let (w, intent, store, id, readback) = ready_world();
         let validator = current_validator(&w, &intent);

@@ -93,6 +93,7 @@ pub(super) fn load_validator_signer(path: &Path) -> Result<ValidatorSigner, ApiE
     Ok(ValidatorSigner {
         signer: signer.map_err(|why| invalid(why.into()))?,
         lifetime_ms: file.lifetime_ms,
+        required: true,
     })
 }
 
@@ -223,6 +224,7 @@ pub(super) fn ready(
     files: &Files,
     client_id: Option<String>,
     handoff: Option<&seed::Handoff>,
+    custody: Option<&seed::custody::Directory>,
 ) -> Result<Value, ApiError> {
     let (loaded, bound) = bind(ops, operation, &files.trust)?;
     // Without a configured handoff only an unencrypted create can be ready:
@@ -231,11 +233,16 @@ pub(super) fn ready(
         .map(|handoff| seed::custody::delivery::provenance(ops, handoff, operation, writer_app))
         .transpose()?
         .flatten();
-    let validation = files
-        .validator_signer
-        .as_deref()
-        .map(load_validator_signer)
-        .transpose()?;
+    // An explicit signer file wins; else the tenant's automatic signer from
+    // the private admin custody; else the proof stays unauthenticated.
+    let (validation, validator_key) = match (&files.validator_signer, custody) {
+        (Some(path), _) => (Some(load_validator_signer(path)?), Value::Null),
+        (None, Some(custody)) => {
+            let automatic = custody.validator(ops, &loaded.intent.tenant_id)?;
+            (Some(automatic.signer), automatic.public)
+        }
+        (None, None) => (None, Value::Null),
+    };
     let intent = &loaded.intent;
     let archive = &bound.archive;
     let projection_at = archive
@@ -331,7 +338,9 @@ pub(super) fn ready(
         Served::authenticated_get,
         provenance.as_ref(),
     )?;
-    Ok(report(&proof, &route))
+    let mut report = report(&proof, &route);
+    report["validator_key"] = validator_key;
+    Ok(report)
 }
 
 /// The proof, its route and the activation decision: a causal proof is
