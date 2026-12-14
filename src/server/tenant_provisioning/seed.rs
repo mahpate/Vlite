@@ -676,6 +676,57 @@ pub(super) fn publish_create_from(
     )
 }
 
+/// The production seed caller: seeds create `operation_id` in `dir` with
+/// its key from `source` ([`seed_create_from`]) and publishes it through
+/// `handoff` ([`publish_create_from`]) to the one writer and storage the
+/// accepted profile configures. An unconfigured destination is refused
+/// before `source` is asked or any file is created. Every admission, replay
+/// and unknown-outcome rule is the composed functions' own. Publishing is
+/// not installation into the writer's mount (OD-002) or writer readiness.
+pub(super) fn seed_writer(
+    ops: &Operations,
+    objects: &Objects,
+    handoff: &Handoff,
+    operation_id: &str,
+    fence: &Fence,
+    dir: &Path,
+    source: &dyn SeedKeySource,
+) -> Result<HandoffManifest, ApiError> {
+    let destination = configured_destination(&aca::Profile::resolve(&ops.load(operation_id)?)?)?;
+    seed_create_from(ops, objects, operation_id, fence, dir, source)?;
+    publish_create_from(
+        ops,
+        objects,
+        handoff,
+        operation_id,
+        fence,
+        dir,
+        source,
+        &destination,
+    )
+}
+
+/// The handoff manifest published for create `operation_id`, once it is
+/// well formed, binds the accepted configuration and configured
+/// destination, holds exactly the journaled seed, and its database object
+/// is exactly the receipt's bytes. No journaled seed, or no manifest, is
+/// [`handoff_unpublished`]; nothing is written.
+pub(super) fn published(
+    ops: &Operations,
+    handoff: &Handoff,
+    operation_id: &str,
+) -> Result<HandoffManifest, ApiError> {
+    let loaded = ops.load(operation_id)?;
+    let config = SeedConfig::from_loaded(&loaded)?;
+    let destination = configured_destination(&aca::Profile::resolve(&loaded)?)?;
+    let seed = recorded_seed(&ops.journal(operation_id)?).ok_or_else(handoff_unpublished)?;
+    let manifest = handoff.bound(operation_id, &config, &destination, Some(&seed))?;
+    if sha256_hex(&handoff.database(&manifest)?) != manifest.receipt.database_digest {
+        return Err(handoff_unverified());
+    }
+    Ok(manifest)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish(
     ops: &Operations,
@@ -986,7 +1037,7 @@ fn configured(loaded: &Loaded, requested: &Destination) -> Result<Destination, A
     Ok(destination)
 }
 
-fn configured_destination(profile: &aca::Profile) -> Result<Destination, ApiError> {
+pub(super) fn configured_destination(profile: &aca::Profile) -> Result<Destination, ApiError> {
     use super::resource_id::{Type, parse, singleton};
     let bodies = profile.bodies();
     let unconfigured = || {

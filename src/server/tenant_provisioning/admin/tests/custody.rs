@@ -5,6 +5,9 @@ fn request(key: &str) -> Submission {
     request_with(key, |_| {})
 }
 
+/// The writer's environment storage every seedable create here configures.
+const STORAGE: &str = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env/storages/tenant-data";
+
 fn request_with(key: &str, edit: impl FnOnce(&mut Value)) -> Submission {
     let mut value = create_request(key, "encrypted");
     let reference = aca::seed_key_reference(&Operations::operation_id(CLI_ACTOR, key)).unwrap();
@@ -13,12 +16,24 @@ fn request_with(key: &str, edit: impl FnOnce(&mut Value)) -> Submission {
         "dimensions": 3, "encryption": {"mode": "secret_reference", "secretRef": reference},
     });
     seed_tests::create::launch(&mut profile);
+    profile["resources"].as_array_mut().unwrap().push(json!({
+        "id": STORAGE, "ownership": "verified", "body": {"properties": {
+            "azureFile": {"shareName": "tenant-data", "accessMode": "ReadWrite"}
+        }}
+    }));
     edit(&mut profile);
+    let resources: Vec<Value> = profile["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| resource["id"].clone())
+        .collect();
     let profile = profile.to_string();
     let init = r#"{"mode":"empty"}"#;
     value["contents"] = json!([profile, init]);
     value["request"]["writer_profile"] = json!(sha(&profile));
     value["request"]["initialization"] = json!(sha(init));
+    value["request"]["resources"] = json!(resources);
     value["request"]["secret_versions"] = json!([reference]);
     let mut target = linked(1);
     target.deployment_id = Some(key.into());
@@ -90,6 +105,23 @@ mod linux {
             locked_admin: Some((path.into(), lock)),
             ..Deployments::new(memory.clone(), CONTROL, PREFIX)
         }
+    }
+
+    /// [`submit`] as `submit` runs it: against published control state,
+    /// reserving the new tenant unrouted.
+    fn reserved(d: &Deployments, key: &str) -> Accepted {
+        if d.objects.read().is_err() {
+            let empty = tempfile::tempdir().unwrap();
+            let credentials = credentials::Store::load(empty.path()).unwrap();
+            let store = tenants::Store::load(empty.path()).unwrap();
+            d.objects
+                .create(Snapshot::import(&credentials, Some(&store)).unwrap(), NOW)
+                .unwrap();
+        }
+        let accepted = submit(d, key).unwrap();
+        let tenant = tenants::Tenant::for_test(&accepted.intent.tenant_id, None);
+        reserve_for(d, &accepted.intent, Some(&tenant), NOW).unwrap();
+        accepted
     }
 
     fn view(d: &Deployments, deployment: &str) -> Result<Value, ApiError> {
@@ -290,6 +322,101 @@ mod linux {
         assert_eq!(fs::read(key_path(dir.path(), "contoso")).unwrap(), key);
     }
 
+    /// `seed-writer` seeds the linked create with its retained original in
+    /// the admin directory's private staging and publishes it for exactly
+    /// its configured writer; a replay changes nothing. It never exports
+    /// the key and leaves installation and activation refused.
+    #[test]
+    fn seed_writer_publishes_the_linked_create_once_for_its_configured_writer() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let id = reserved(&d, "contoso").intent.operation_id;
+        let out = seed_writer(&d, None, "contoso").unwrap();
+        let seeded = &out["writer_seed"];
+        let manifest = seed::published(&d.ops, d.handoff().unwrap(), &id).unwrap();
+        assert_eq!(seeded["operation_id"], json!(id));
+        assert_eq!(
+            seeded["seed_digest"],
+            json!(manifest.receipt.database_digest)
+        );
+        assert_eq!(seeded["seed_lineage"], json!(manifest.receipt.lineage));
+        assert_eq!(
+            seeded["destination_digest"],
+            json!(manifest.destination_digest)
+        );
+        assert!(seeded["install"].as_str().unwrap().starts_with("refused"));
+        assert!(
+            seeded["activation"]
+                .as_str()
+                .unwrap()
+                .starts_with("refused")
+        );
+        assert_eq!(
+            fs::metadata(dir.path().join("tenant-seeds"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let key = fs::read(key_path(dir.path(), "contoso")).unwrap();
+        for name in memory.names() {
+            let stored = memory.raw(&name).unwrap();
+            assert!(!stored.windows(32).any(|s| s == &key[32..]));
+            assert!(!String::from_utf8_lossy(&stored).contains(&hex(&key[32..])));
+        }
+        let names = memory.names();
+        let snapshot: Vec<_> = names.iter().map(|n| memory.raw(n)).collect();
+        drop(d);
+        let d = open(&memory, dir.path());
+        assert_eq!(seed_writer(&d, None, "contoso").unwrap(), out);
+        assert_eq!(memory.names(), names);
+        let again: Vec<_> = names.iter().map(|n| memory.raw(n)).collect();
+        assert_eq!(again, snapshot);
+    }
+
+    /// Unlinked, unlocked, held by another attempt or without exactly one
+    /// configured writer storage: nothing is seeded or published, and an
+    /// unconfigured destination refuses before the operation is claimed.
+    #[test]
+    fn seed_writer_refuses_unbound_unlocked_foreign_or_unconfigured_creates() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let id = reserved(&d, "contoso").intent.operation_id;
+        let names = memory.names();
+        let code =
+            |d: &Deployments, deployment: &str| seed_writer(d, None, deployment).unwrap_err().code;
+        assert_eq!(code(&d, "fabrikam"), "deployment_link_unbound");
+        let unlocked = Deployments::new(memory.clone(), CONTROL, PREFIX);
+        assert_eq!(code(&unlocked, "contoso"), "seed_key_custody_unproven");
+        assert_eq!(memory.names(), names);
+        d.ops.claim(&id, "worker-a", None).unwrap();
+        assert_eq!(code(&d, "contoso"), "actuator_fence_unproven");
+        assert!(!dir.path().join("tenant-seeds").exists());
+        assert_eq!(
+            seed::published(&d.ops, d.handoff().unwrap(), &id)
+                .unwrap_err()
+                .code,
+            "seed_handoff_unpublished"
+        );
+
+        let other = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, other.path());
+        let no_storage = request_with("contoso", |profile| {
+            profile["resources"].as_array_mut().unwrap().pop();
+        });
+        let id = accept(&d, CLI_ACTOR, Kind::Create, None, no_storage, NOW)
+            .unwrap()
+            .intent
+            .operation_id;
+        assert_eq!(code(&d, "contoso"), "seed_destination_unconfigured");
+        assert_eq!(d.ops.journal(&id).unwrap().attempt, None);
+        assert!(!other.path().join("tenant-seeds").exists());
+    }
+
     mod delivery {
         use super::*;
         use crate::server::tenant_provisioning::seed::custody::delivery::{
@@ -358,7 +485,14 @@ mod linux {
         }
 
         fn run(d: &Deployments, arm: &Arm) -> Result<Delivery, ApiError> {
-            deliver(&d.ops, "contoso", || d.custody(), arm)
+            deliver(&d.ops, "contoso", || d.custody(), d.handoff().unwrap(), arm)
+        }
+
+        /// The accepted create, seeded and published for its writer.
+        fn staged(d: &Deployments) -> Accepted {
+            let accepted = reserved(d, "contoso");
+            seed_writer(d, None, "contoso").unwrap();
+            accepted
         }
 
         /// What a later read of the delivered app would show: ARM lists
@@ -387,7 +521,7 @@ mod linux {
 
         /// Delivers once successfully and returns the PUT body.
         fn delivered(d: &Deployments) -> Value {
-            submit(d, "contoso").unwrap();
+            staged(d);
             let arm = arm([status(404), status(201)]);
             assert_eq!(run(d, &arm).unwrap(), Delivery::Dispatched);
             serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap()
@@ -398,7 +532,7 @@ mod linux {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
             let d = open(&memory, dir.path());
-            let accepted = submit(&d, "contoso").unwrap();
+            let accepted = staged(&d);
             let id = &accepted.intent.operation_id;
             let key = fs::read(key_path(dir.path(), "contoso")).unwrap()[32..].to_vec();
             let encoded = hex(&key);
@@ -451,7 +585,58 @@ mod linux {
             assert_eq!(intent["writer"], WRITER);
             assert_eq!(intent["secret_name"], name);
             assert_eq!(intent["projected_sha256"], sha(&encoded));
+            // ...and the exact seed published for this writer before it.
+            let manifest = seed::published(&d.ops, d.handoff().unwrap(), id).unwrap();
+            assert_eq!(intent["seed_lineage"], json!(manifest.receipt.lineage));
+            assert_eq!(
+                intent["seed_digest"],
+                json!(manifest.receipt.database_digest)
+            );
+            assert_eq!(
+                intent["handoff_destination_digest"],
+                json!(manifest.destination_digest)
+            );
+            assert_eq!(intent["schema"], "vlite.writer-key-delivery/2");
             no_key_stored(&memory, &key);
+        }
+
+        /// The value-bearing create is the writer's first effect only after
+        /// its exact seed is published: an unseeded create, or a published
+        /// seed that no longer verifies, sends nothing and journals nothing.
+        #[test]
+        fn an_unseeded_or_unverified_seed_handoff_sends_nothing() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = reserved(&d, "contoso").intent.operation_id;
+            let before = memory.names();
+            let arm = arm([]);
+            assert_eq!(
+                run(&d, &arm).unwrap_err().code,
+                "writer_key_delivery_seed_unstaged"
+            );
+            assert!(arm.sent.borrow().is_empty());
+            assert_eq!(memory.names(), before);
+
+            let published = seed_writer(&d, None, "contoso").unwrap();
+            let digest = published["writer_seed"]["seed_digest"].as_str().unwrap();
+            let database = memory
+                .names()
+                .into_iter()
+                .find(|name| name.ends_with(&format!("{id}/database-{digest}.vlite")))
+                .unwrap();
+            let bytes = memory.raw(&database).unwrap();
+            let mut tampered = bytes.clone();
+            let last = tampered.len() - 1;
+            tampered[last] ^= 1;
+            memory.set_raw(&database, &tampered);
+            let arm = self::arm([]);
+            assert_eq!(run(&d, &arm).unwrap_err().code, "seed_handoff_unverified");
+            assert!(arm.sent.borrow().is_empty());
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_none());
+            memory.set_raw(&database, &bytes);
+            let arm = self::arm([status(404), status(201)]);
+            assert_eq!(run(&d, &arm).unwrap(), Delivery::Dispatched);
         }
 
         #[test]
@@ -508,7 +693,7 @@ mod linux {
                 let dir = seed_tests::private_dir();
                 let memory = Arc::new(Memory::default());
                 let d = open(&memory, dir.path());
-                submit(&d, "contoso").unwrap();
+                staged(&d);
                 let first = arm([status(404), failure]);
                 assert_eq!(
                     run(&d, &first).unwrap_err().code,
@@ -531,7 +716,7 @@ mod linux {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
             let d = open(&memory, dir.path());
-            let id = submit(&d, "contoso").unwrap().intent.operation_id;
+            let id = staged(&d).intent.operation_id;
             memory.fault(Op::Put, DELIVERY, Fault::After, 0, 1);
             // The landed-but-unacknowledged intent may have been anyone's:
             // read the app back, never send.
@@ -555,7 +740,7 @@ mod linux {
             let dir = seed_tests::private_dir();
             let memory = Arc::new(Memory::default());
             let d = open(&memory, dir.path());
-            let id = submit(&d, "contoso").unwrap().intent.operation_id;
+            let id = staged(&d).intent.operation_id;
             let before = memory.names();
             for reply in [
                 found(&json!({"properties": {}})),
@@ -583,9 +768,15 @@ mod linux {
             let id = Operations::operation_id(CLI_ACTOR, "contoso");
             let silent = |d: &Deployments, deployment: &str| {
                 let arm = arm([]);
-                let code = deliver(&d.ops, deployment, || d.custody(), &arm)
-                    .unwrap_err()
-                    .code;
+                let code = deliver(
+                    &d.ops,
+                    deployment,
+                    || d.custody(),
+                    d.handoff().unwrap(),
+                    &arm,
+                )
+                .unwrap_err()
+                .code;
                 assert!(arm.sent.borrow().is_empty());
                 code
             };

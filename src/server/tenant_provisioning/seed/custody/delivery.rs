@@ -7,6 +7,11 @@
 //! reads absent. A value-free intent is created before the body exists; once
 //! it exists the key is never sent again, only the app is read back.
 //!
+//! Delivery follows `seed-writer`: nothing is read or sent until the exact
+//! seed for this writer is published to its configured storage and still
+//! verifies, and the intent records that seed's lineage and digest so the
+//! key a writer receives is bound to the database it was seeded with.
+//!
 //! ACA ignores `If-None-Match: *`, so a pre-read 404 alone does not make the
 //! PUT create-only. The one production transport
 //! ([`crate::server::tenant_provisioning::arm::KeyDelivery`]) therefore holds
@@ -25,7 +30,7 @@ use reqwest::{Method, Url};
 pub(in crate::server::tenant_provisioning) const BASE: &str = "https://management.azure.com";
 pub(in crate::server::tenant_provisioning) const API_VERSION: &str = "2026-07-01";
 const INTENT: &str = "writer-key-delivery.json";
-const SCHEMA: &str = "vlite.writer-key-delivery/1";
+const SCHEMA: &str = "vlite.writer-key-delivery/2";
 
 /// Seals [`Transport`]: only the bound production adapter and test
 /// recordings implement it.
@@ -76,6 +81,13 @@ fn launch() -> ApiError {
     conflict(
         "writer_key_delivery_launch_unbound",
         "the retained writer launch is not a key-only create this path can deliver",
+    )
+}
+
+fn unstaged() -> ApiError {
+    conflict(
+        "writer_key_delivery_seed_unstaged",
+        "the writer's seed is not yet created and published with this original (run seed-writer); no key is sent",
     )
 }
 
@@ -177,6 +189,7 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     ops: &Operations,
     deployment: &str,
     custody: impl FnOnce() -> Result<Directory, ApiError>,
+    handoff: &seed::Handoff,
     arm: &dyn Transport,
 ) -> Result<Delivery, ApiError> {
     let (loaded, profile, _) = archive_target::linked_writer(ops, deployment)?;
@@ -227,6 +240,14 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     {
         return Err(launch());
     }
+    // The key goes only to a writer whose seed, sealed with this very
+    // original, is already published for it: the intent binds that seed.
+    let staged = match seed::published(ops, handoff, &intent.operation_id) {
+        Ok(manifest) if manifest.destination.writer.eq_ignore_ascii_case(writer) => manifest,
+        Ok(_) => return Err(launch()),
+        Err(e) if e.code == "seed_handoff_unpublished" => return Err(unstaged()),
+        Err(e) => return Err(e),
+    };
     let owner = format!("{}:{}", aca::OWNER_TAG, intent.tenant_id);
     let mut url = Url::parse(&format!("{BASE}{writer}")).map_err(|_| launch())?;
     url.query_pairs_mut()
@@ -242,6 +263,9 @@ pub(in crate::server::tenant_provisioning) fn deliver(
         "config_digest": digest::config_digest(body),
         "secret_name": name,
         "projected_sha256": original.writer_binding()["projected_sha256"],
+        "seed_lineage": staged.receipt.lineage,
+        "seed_digest": staged.receipt.database_digest,
+        "handoff_destination_digest": staged.destination_digest,
     }))
     .map_err(|_| mismatch())?;
     let key = ops.name(&intent.operation_id, INTENT);
