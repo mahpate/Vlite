@@ -4851,3 +4851,84 @@ relaxations):
    none).
 4. A cleanup rule for a sealed leftover after cancellation; until then it is
    preserved and refused.
+
+### Installer caller evaluation (2026-12-12; agent finding, not an owner decision; no code changed)
+
+This evaluates which existing mechanism could call a seed installer before the
+writer's first start, with a durable claim and journal record. Nothing was wired:
+each candidate is closed by an existing refusal that needs an authority decision,
+not a code change. Existing regressions already pin every refusal cited below.
+
+- **Ordering hazard 2 above is already closed for seeded creates.**
+  `aca.rs::seed_launch` admits a writer with an encrypted seed only through an
+  exact argv: digest-pinned image, `command` set to `/usr/local/bin/vlite-server`,
+  no `--create-if-missing`, no `initContainers`, and one container. Writer
+  startup with an established authority and no database refuses
+  `writer_authority_lineage_mismatch` instead of creating one
+  (`tests.rs::only_the_seeded_lineage_claims_the_established_authority`). A
+  premature start therefore fails closed and leaves the target empty. The real
+  ordering requirement is simply "installed before the first successful claim".
+- **B1. Blob seed publication, then the writer's `prepare_database` restore.**
+  This is the existing install-before-claim path (`authority seed-publish`,
+  `SeedPublication`, `seed::bootstrap::seed_publish`, then
+  `WriterAuthority::prepare_database`). It is closed for the production
+  create:
+  - `seed_publish` refuses encryption before any write
+    (`bootstrap_tests::encrypted_configuration_refuses_before_any_write`), and
+    `SeedPublication` pins `Encryption::None`.
+  - The production `seed_writer` (admin) seeds only encrypted creates.
+  - Encrypted cloud backup and restore are refused
+    (`recovery_bundle::refusal`, `encrypted_cloud_backup_unqualified`: no keyed
+    restore path; key custody is outside this milestone).
+
+  Admitting it needs an **encrypted backup/restore key-custody decision**. Its
+  code also lives in `backup_policy.rs` and `writer_authority.rs`, which are
+  owned elsewhere or QDW-pinned.
+- **Related gap found while tracing B1 (not an installation blocker).** The
+  seeded argv requires `--archive-policy-file`. Startup then runs
+  `initialize_archive_base`, which for an encrypted database reaches the same
+  `encrypted_cloud_backup_unqualified` refusal. The writer logs the failure and
+  still serves, so an encrypted seeded writer currently has no archive baseline.
+  The key-custody decision above covers this as well.
+- **C. Product-generated init container in the writer's own app.** Ordering would
+  be inherent, and the worker's reach would not widen. It is closed by:
+  - `seed_launch` and `aca.rs` screening (`initContainers`);
+  - `seed/filerest.rs` and `seed/custody/delivery.rs`;
+  - QDW L3-N1 (`qualify-disposable-writer.ps1`: an init container runs outside
+    the vlite container's image, command, env and args checks);
+  - the S8 drift guards.
+
+  Admitting it needs an **OD-006 strict writer launch contract** that names
+  exactly one init container: the same digest-pinned image, a fixed install verb,
+  the writer's `/data` mount only, and no secrets other than the handoff read
+  grant.
+- **A. The control worker installs into the writer's share.** Closed by the Job's
+  fixed mounts, which carry no seed material
+  (`worker_seed_material_prohibited`). A per-operation mount would give the worker
+  every tenant's writer data. This needs the **OD-002 / ITEM-008 executor and
+  placement decision**.
+- **B2. The writer self-installs from the handoff at startup.** This needs:
+  - a new `vlite-server` input (that file is owned by another worker);
+  - an admission rule, because the writer is not the claimant and cannot prove its
+    ARM identity, which the handoff `Destination` names;
+  - a handoff read grant.
+
+  This is a new contract with the same OD-006 dependency as C.
+- **Primitive.** `install_create_from` cannot run on the ACA NFS mount
+  (`O_TMPFILE` returns errno 95, `EOPNOTSUPP`). The sealed placement candidate is
+  still under parent qualification. Whichever caller is chosen, its durable
+  record and cleanup rule (items 3 and 4 above) remain to be defined.
+
+**Recommendation for the owner decision.** Prefer C under OD-006. The launch
+contract already admits only an exact argv, so a single, product-generated,
+digest-pinned `seed-install` init container is a bounded extension. It would:
+
+- verify the handoff manifest and database digest, as `seed::published` already
+  does;
+- place the seed with the sealed primitive once that is NFS-qualified;
+- exit before the writer starts.
+
+The writer's lineage check remains the backstop. Until a decision is made,
+`seed_writer` keeps reporting the install refused (OD-002), and the
+`serving_freshness_unproven`, `update_fence_unproven`, `reader_enrollment_unproven`
+and `projection_freshness_unproven` gates are unchanged.
