@@ -2239,14 +2239,20 @@ struct Readiness {
     authenticated: bool,
 }
 
-/// The operator-provided, tenant-scoped signer of the validator's
-/// readiness envelope. Its key identity must be `validator-<tenant>`: it is
-/// never the gateway's global signing key, and the writer trusts it only
-/// if the operator put its public key in that writer's bundle.
+/// The tenant-scoped signer of the validator's readiness envelope: an
+/// operator-provided file, or else the automatic per-tenant key held in
+/// the private admin custody. Its key identity must be `validator-<tenant>`:
+/// it is never the gateway's global signing key, and the writer trusts it
+/// only once its public key is in that writer's bundle.
 pub(super) struct ValidatorSigner {
     pub(super) signer: crate::server::principal_envelope::Signer,
     /// The envelope lifetime, at most the writer's `max_lifetime_ms`.
     pub(super) lifetime_ms: u64,
+    /// An operator-configured signer the writer must accept, so a rejection
+    /// refuses. The automatic one may not yet be in the writer's bundle
+    /// (provisioning cannot author it): a rejection then leaves the proof
+    /// unauthenticated rather than refusing; only a 200 authenticates.
+    pub(super) required: bool,
 }
 
 impl ValidatorSigner {
@@ -2750,17 +2756,18 @@ fn ready_create(
     }
     let authenticated = match validation {
         None => false,
-        Some(validation) => {
-            served.authenticate(
-                validation,
-                &grant,
-                audience,
-                projection_generation,
-                wall(),
-                get_authenticated,
-            )?;
-            true
-        }
+        Some(validation) => match served.authenticate(
+            validation,
+            &grant,
+            audience,
+            projection_generation,
+            wall(),
+            get_authenticated,
+        ) {
+            Ok(()) => true,
+            Err(error) if validation.required => return Err(error),
+            Err(_) => false,
+        },
     };
     let writer = read_writer(writer_app_id)?
         .ok_or_else(|| conflict("writer_absent", "the writer app does not exist"))?;

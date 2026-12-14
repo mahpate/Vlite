@@ -310,6 +310,114 @@ mod linux {
         assert!(memory.names().is_empty());
     }
 
+    /// The automatic validator signer is created once in the locked private
+    /// admin directory, committed by its public key, and reread unchanged;
+    /// a lost, tampered, foreign or recommitted key refuses and is never
+    /// regenerated under the recorded identity.
+    #[test]
+    fn automatic_validator_signer_is_created_once_and_never_replaced() {
+        use crate::server::principal_envelope::{
+            Verifier,
+            tests::{TENANT, claims, policy},
+        };
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let custody = d.custody().unwrap();
+        let code = |tenant: &str| custody.validator(&d.ops, tenant).err().unwrap().code;
+        for bad in ["", "ABCDEF0123456789abcdef0123456789", "0123456789abcdef"] {
+            assert_eq!(code(bad), "validator_signer_custody_unproven");
+        }
+        assert!(memory.names().is_empty());
+
+        let first = custody.validator(&d.ops, TENANT).unwrap();
+        let kid = format!("validator-{TENANT}");
+        assert_eq!(first.public["kid"], kid);
+        assert_eq!(first.signer.signer.metadata().active_kid, kid);
+        assert_eq!(first.signer.lifetime_ms, 60_000);
+        let p = dir.path().join(format!("tenant-validator-{TENANT}.key"));
+        let bytes = fs::read(&p).unwrap();
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let names = memory.names();
+        assert_eq!(names.len(), 1, "{names:?}");
+        let record = names[0].clone();
+        assert!(record.ends_with(&format!("/validators/{TENANT}.json")));
+        let committed = memory.raw(&record).unwrap();
+        let committed_json: Value = serde_json::from_slice(&committed).unwrap();
+        assert_eq!(committed_json["public_key"], first.public["public_key"]);
+        assert!(!committed.windows(32).any(|s| s == &bytes[32..]));
+
+        // The exposed public entry verifies what the signer signs.
+        let bundle = serde_json::to_vec(&json!({
+            "schema_version": 1, "delivery_generation": 1, "keys": [first.public],
+        }))
+        .unwrap();
+        let verifier = Verifier::from_bundle(&bundle, policy(Some(TENANT))).unwrap();
+        let token = first.signer.signer.sign(&claims(1, 1_000, 2_000)).unwrap();
+        verifier.verify(&token, 1_500).unwrap();
+
+        // Reread, including across a restart, is the same key and record.
+        let again = custody.validator(&d.ops, TENANT).unwrap();
+        assert_eq!(again.public, first.public);
+        drop(custody);
+        drop(d);
+        let d = open(&memory, dir.path());
+        let custody = d.custody().unwrap();
+        assert_eq!(
+            custody.validator(&d.ops, TENANT).unwrap().public,
+            first.public
+        );
+        // A crash after the key but before its record completes the record.
+        memory.remove(&record);
+        assert_eq!(
+            custody.validator(&d.ops, TENANT).unwrap().public,
+            first.public
+        );
+        assert_eq!(memory.raw(&record).unwrap(), committed);
+
+        let refused = || {
+            assert_eq!(
+                custody.validator(&d.ops, TENANT).err().unwrap().code,
+                "validator_signer_custody_unproven"
+            );
+        };
+        // A foreign commitment refuses.
+        let mut foreign = committed_json.clone();
+        foreign["public_key"] = json!("A".repeat(43));
+        memory.set_raw(&record, &serde_json::to_vec(&foreign).unwrap());
+        refused();
+        memory.set_raw(&record, &committed);
+        // Non-private, tampered, truncated or another tenant's key refuses.
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        refused();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut tampered = bytes.clone();
+        tampered[3] ^= 1;
+        fs::write(&p, &tampered).unwrap();
+        refused();
+        fs::write(&p, &bytes[..63]).unwrap();
+        refused();
+        let other = "fedcba9876543210fedcba9876543210";
+        custody.validator(&d.ops, other).unwrap();
+        fs::copy(dir.path().join(format!("tenant-validator-{other}.key")), &p).unwrap();
+        refused();
+        // A lost key is never regenerated under its recorded identity.
+        fs::remove_file(&p).unwrap();
+        refused();
+        assert!(!p.exists());
+        assert_eq!(memory.raw(&record).unwrap(), committed);
+        fs::write(&p, &bytes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            custody.validator(&d.ops, TENANT).unwrap().public,
+            first.public
+        );
+    }
+
     /// Without a declared, live-proven isolation boundary under the locked
     /// admin directory, `deliver-writer-key` refuses before any intent,
     /// token or request; an unlinked deployment or an unlocked control plane

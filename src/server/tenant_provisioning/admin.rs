@@ -1693,6 +1693,7 @@ pub(super) async fn operation_ready(
                 &files,
                 client_id,
                 deployments.handoff.as_ref(),
+                deployments.custody().ok().as_ref(),
             )
         })
         .await?
@@ -2818,6 +2819,7 @@ pub(super) fn run_to(
             &files,
             client_id,
             deployments.handoff.as_ref(),
+            deployments.custody().ok().as_ref(),
         ),
         Command::TransferReport { tenant, authority } => {
             transfer::report_to(&deployments.objects, &authority, &tenant, out)
@@ -4095,6 +4097,7 @@ mod tests {
             &files,
             None,
             deployments.handoff.as_ref(),
+            None,
         )
         .unwrap_err();
         f.service = f
