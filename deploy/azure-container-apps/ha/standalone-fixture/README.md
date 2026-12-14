@@ -703,3 +703,335 @@ It does not qualify:
 - the final integrated image
 
 OD-002 and `serving_freshness_unproven` are still enforced.
+
+## Integration record: provisioning checkpoint b4862de5 (automatic validator signer custody)
+
+This branch merges provisioning checkpoint
+`b4862de579f0f38affaba244eb87ef8d42670320` as merge commit `4601bd0c`, with
+no conflicts. After the merge, `src`, `tests`, `site`, `docs/API.md`,
+`docs/projects`, `build.rs`, `.cargo` and the Cargo files are byte-identical
+to that checkpoint.
+
+**What the checkpoint adds:** with Linux admin custody, provisioning now
+generates one Ed25519 validator signer per tenant automatically.
+
+- **Key file:** `tenant-validator-<tenant>.key` in the admin directory. It
+  holds a binding tag and the seed, and must be private, single-link and of
+  the exact length.
+- **Public record:** a create-only record,
+  `<ops prefix>/validators/<tenant>.json`
+  (`vlite.validator-signer/1`), commits the public key.
+- **Refusal instead of regeneration:** if the key is lost, replaced or
+  tampered, or its record does not match, the request is refused with 409
+  `validator_signer_custody_unproven`. A new key is never generated.
+- **Crash recovery:** a crash between writing the key and writing its record
+  is completed on the next call.
+- **Ready report:** it now includes `validator_key` (`{kid, public_key}` or
+  null).
+- **Signer precedence:** an explicit `validator_signer_file` still wins and
+  is `required: true`, so a rejection refuses. The automatic signer is
+  `required: false`: a rejection leaves the proof unauthenticated, and only a
+  200 authenticates it.
+
+**What it does not do:**
+
+- It does not deliver writer trust. Provisioning cannot install the public
+  key into the writer bundle, so default readiness stays unauthenticated
+  until an operator adds that key.
+- It does not unblock activation.
+- `install` (OD-002), `activation`, `create_primitive_unproven` and
+  `serving_freshness_unproven` are all still refused or reported as before.
+
+The parent independently accepted `b4862de5` for the **targeted validator
+slice only**:
+
+- **Checkout:** an immutable, clean checkout of the exact SHA at
+  `Q:\Temp\vlite-ha-validator-b4862de5-46b47623`.
+- **Command:** Linux
+  `cargo test --locked --features server --lib -- server::tenant_provisioning::admin::tests::custody server::tenant_provisioning::tests::epic_004 server::tenant_provisioning::ready::tests`,
+  run under `set -euo pipefail` with `tee`. The outer PowerShell got WSL
+  exit 0.
+- **Result:** 188 passed, 0 failed, 0 ignored, 4422 filtered out. Diff-check
+  passed.
+- **Parent files:**
+  - `ha-b4862de5-parent-validator-linux.log`, SHA-256
+    `ccadba503a57c5f9efab8ab042bfe42829edab42e913c670a458d7b0864c5a27`
+  - `ha-b4862de5-parent-validator-qualification.json`, SHA-256
+    `cb74d5d45a720c1e4eca1c528c4525240bb47663341b2272b3cda950fb4de7c7`
+
+That acceptance is **not**:
+
+- a full-suite run
+- a failing-first run
+- a new image or runtime run
+- acceptance of writer trust
+
+Earlier image and runtime acceptance (`7eec`, `2f1cdf61`, and `257fa324` run
+b73cd8c9) applies to its own source. It does **not** carry over to this
+changed source. No new image was built for this intermediate checkpoint.
+
+My checks ran on `4601bd0c`, using genuinely fail-fast wrappers. Logs,
+statuses and wrappers are in my session files `ha-4601bd0c-checks/`.
+
+- **Linux:** `linux-checks.sh` uses `set -euo pipefail` and an `ERR` trap,
+  and writes `START`/`EXIT` lines to `status.txt`.
+- **Windows:** the PowerShell wrapper uses `$ErrorActionPreference='Stop'`,
+  writes `START`/`EXIT` lines to `win-status.txt`, and throws on the first
+  nonzero `$LASTEXITCODE`.
+
+Two first attempts failed because of wrapper mistakes, not the product. Both
+were stopped by the fail-fast logic, and their evidence is kept:
+
+- The Linux attempt exited 127 because `cargo` was not on `PATH` in the
+  non-login shell (`status-attempt1-cargo-not-on-path.txt`).
+- `test.ps1` exited 64 because I gave pwsh the wrong path
+  (`test.ps1-attempt1-wrong-path.log`, `win-status-attempt1.txt`).
+
+After fixing only the wrappers, every check passed:
+
+| Check | Result | Log SHA-256 |
+| --- | --- | --- |
+| Linux `cargo test --locked --features server --lib -- server::tenant_provisioning server::gateway server::credentials` | 1472 passed, 0 failed, 4 ignored; exit 0 | `74d8aa229bd4ad1bc99919f80e18b64e9173c6420e4b380cd62e70d9c577c1f0` |
+| Linux `cargo test --locked --features server,mcp --test graph_surface_parity` | 7 passed, 0 failed; exit 0 | `ce0cc2c4aa8265bada9df9e6acc7fe721eeaa69d49a2057bbddf3d450d1569c6` |
+| Linux `cargo clippy --locked --features server --all-targets -- -D warnings` | exit 0 | `afeb6de3a7fa66233cb55f436dfb1b0f01212d9f671737a521d8cf1a459b514a` |
+| Linux `cargo fmt --check` | exit 0 (empty log) | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| `tests/openapi_contract.py` | OK; exit 0 | `31975e7eecf0ed24ccda2469dc016e996e0b2f0ee678c8fd2db30eb808fd414f` |
+| `tests/admin_route_coverage.py` | 72 method/actions across 61 paths; exit 0 | `2995c539b316ddbbb0b407ba5232270a93e7618d27f367bf28b8cc80ea7c00de` |
+| `tests/api_reference.py` | 956 items (REST 192); exit 0 | `d5ac807c20e5d01177fd2948c25f24abd5bbc41abd8383fc3394ea6c733fd0ed` |
+| `build_site_docs.py` (scratch output removed) | 44 docs rendered; exit 0 | `fd56a034de5886cd6804e747e279029bc136eb3973d8d6c3d6453faeb3ae3139` |
+| `maintenance-driver.test.ps1` | passed; exit 0 | `04fa238d43ab394fe64ac935fc17f73d52ff70a86e1120600ae766dab920da2c` |
+| `test.ps1` | passed; exit 0 | `92e10473a658d3f913853072d81010c523cde15e921a3ac5407c33713c56431e` |
+| `qualify-disposable-writer.test.ps1` (pins `admin.rs` lines, which changed) | exit 0; `qualify-disposable-writer: 5976 checks passed` | `ec76d488fa92968f310937e06936275571f844cf0adf7a95041277bdcc86e717` |
+
+Wrapper hashes: `linux-checks.sh`
+`e82c0cef9b177d554134d336c3762537f75d5d87f7c857f7d0b18ec94a70c7f0`; final
+`status.txt` `e1534df0fee328cd77f20db619cb1281a5d73098381d4fbe836026d6f9f78961`;
+final `win-status.txt` (ends `ALL_OK`)
+`d3c09629422dae56f81831de0add68d18163ea04986c7815a3beb2c72d820635`.
+
+Not run on the merge:
+
+- the full Linux lib suite and Windows cargo tests
+- the Azurite tests
+- the dashboard, site-link and diagram checks
+- any image build or container, topology or ACA run
+
+Still unproven or refused:
+
+- seed installation (OD-002)
+- runtime receipt of the key
+- validator public-key delivery into the writer bundle
+- reader secret delivery
+- production activation and freshness (`serving_freshness_unproven`)
+
+## Parent evidence record: seed open-file placement probe (ext4 vs ACA NFS)
+
+The parent session qualified the Linux placement primitive behind seed
+installation on its own. Its probe mirrors `seed.rs::create_unplaced` and
+`seed.rs::name_opened` from source `257fa324`. **This is not production
+qualification**, and it is not an installer run.
+
+The probe, `evidence/seed-openfile/verify-ha-seed-openfile.py`, is reusable.
+Run it as root inside a Linux container:
+
+`python verify-ha-seed-openfile.py --target <canonical dir> --expect-filesystem <ext4|nfs4> --run <8 hex>`
+
+As root, the parent only:
+
+- checks the mount type from `/proc/self/mountinfo`
+- creates and chowns a run directory
+- runs the checks in a UID/GID 10001 child
+
+The child runs seven stages:
+
+1. `identity_and_mount`
+2. `open_unnamed_tmpfile` (`O_TMPFILE`)
+3. `write_and_sync_exact_bytes`
+4. `existing_destination_refused`
+5. `name_opened_file` (`linkat` through `/proc/self/fd`)
+6. `repeat_link_refused`
+7. `directory_sync_and_close`
+
+The parent then removes only the files it expects, after checking them, and
+prints a `VLITE_SEED_OPENFILE_REPORT=` line.
+
+Results. Both runs used image
+`docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d`:
+
+| Run | Filesystem | Result |
+| --- | --- | --- |
+| `8a21d4f0` (local Docker) | ext4, UID/GID 10001 | all 7 stages passed; directory removed |
+| `a936b5f2` (synthetic ACA job `ha-seed-openfile-a936b5f2`, test subscription, resource group `vlite-ha-delivery-1212-46b476`, NFS Azure Files volume `maintenance-nfs`) | nfs4, UID/GID 10001 | `identity_and_mount` passed; `open_unnamed_tmpfile` failed with errno 95 `EOPNOTSUPP`; child exit 1; directory removed |
+
+On the NFS run, `linkat` was never attempted. Stages 3 to 7 are listed under
+`nfs_not_attempted`.
+
+Cleanup:
+
+- The probe job is absent afterwards.
+- The pre-existing maintenance job `ha-maint-nfs-46b476` was preserved: the
+  `jobs-before` and `jobs-after` inventories are identical.
+- The local directory was removed.
+
+**Conclusion:** the current Linux seed placement primitive is unsupported on
+this actual ACA NFS mount, because `O_TMPFILE` fails before `linkat`. This
+rules out the current installer, unchanged, on that mount. It does not rule
+out every possible installer.
+
+OD-002 stays refused. The evidence covers only synthetic, single-client
+syscall observations. It does not cover:
+
+- the complete Rust installer
+- placement authority
+- power loss
+- multiple clients
+- production
+
+**Harness history (kept on purpose):**
+
+- The first create attempt was rejected with ARM `MismatchingResourceName`,
+  because the copied job request still had the old name
+  `ha-nfs-probe-46b476`.
+- Inventory then showed no new job. Only `request.name` was corrected.
+- See `ha-seed-openfile-first-create-error.json`. The first NFS log fetch,
+  `ha-seed-openfile-nfs.log`, has only connection lines. The report is in
+  `ha-seed-openfile-nfs-second.log`.
+
+**Evidence files:**
+
+- All files in `evidence/seed-openfile/` are committed byte-for-byte as the
+  parent recorded them. Line endings are not normalized, because the
+  directory `.gitattributes` sets `* -text`.
+- Each committed blob's SHA-256 equals the parent's recorded hash. The
+  binding manifest, `ha-seed-openfile-qualification.json`, is
+  `560423cc8e5a68f4c798d8f8846d501bd805fa533bfa0688bff14399a0159422`.
+- The probe input was recorded with **CRLF** line endings: 8861 bytes and
+  201 CRLF lines. Its SHA-256 is
+  `ef85c7bf5e0e7d65082affe283dfa9b8453a6f360c7a1ec5572430975b23e683`. That
+  is the value the job decoded and the value the probe self-reported as
+  `source_sha256`.
+- An LF-normalized copy would be 8660 bytes, with SHA-256
+  `149d954e1abeff26fd776eba004eadacb9f74c772faaf240a66bb086544a64df`, which
+  does not match the run. That is why the file is kept unnormalized.
+
+Other files and their SHA-256:
+
+| File | SHA-256 |
+| --- | --- |
+| `ha-seed-openfile-ext4.log` | `3bd6f0b207cc4bbd0575008994a379f212dec475a0ea0141f0b298b174f47ee9` |
+| `ha-seed-openfile-nfs-second.log` | `4279f3853a9c4c6ae98079bcebd10f287f808a96cbeb87f2765e723680cc5964` |
+| `ha-seed-openfile-executions.json` | `271c8de0bde7261833cd980e7520c987661a529df2d7b66da28a64548b9c4552` |
+| `ha-seed-openfile-job-request.json` | `8985bbc6978104a70b65a7827e24d807cf2e0baef6518714d38206864e238c02` |
+| `ha-seed-openfile-jobs-before.json` and `jobs-after.json` | `84159e3046c7a767aa2b79409cfe2bea8458b6551d22f03603e51c98711daace` |
+| `ha-seed-openfile-delete-ownership.json` | `b94d4b1d432491169c4adbda2191acae2b111c610eec2569397c2657e19b875a` |
+| `ha-seed-openfile-first-create-error.json` | `beec2c5d9eee6eeac7535add2301173d9adc331cbcf51a4bd50685f17a101fe3` |
+
+Also committed, though not listed in the manifest:
+
+- `create-intent` (no identity or secrets)
+- `start`
+- `job-response`
+- `nfs.log` (the first fetch)
+
+The job carried no identity and no secrets; the response shows `"secrets": null`.
+## Parent evidence record: named-staging open-FD link probe (ext4 and ACA NFS)
+
+The parent session ran a second, separate probe. It tests an alternative
+placement technique for NFS, kept next to the `O_TMPFILE` failure above:
+exclusive named staging, then `linkat` through `/proc/self/fd`. This does
+**not** extend product or image acceptance. The probe is not product code
+(`candidate_is_product_implementation: false`). The existing implementation
+it is compared with is `257fa324`.
+
+The probe is reusable: `evidence/seed-named-fd/verify-ha-seed-named-fd.py`.
+Run it as root inside a Linux container:
+
+`python verify-ha-seed-named-fd.py --target <canonical dir> --expect-filesystem <ext4|nfs4> --run <8 hex> [--link-source fd|path]`
+
+The root parent does only the setup and runs the checks in a UID/GID 10001
+child with no extra groups. The child runs eight checks:
+
+1. `identity_and_mount`
+2. `create_exclusive_private_staging_and_sync`
+3. `existing_destination_refused` (the occupied destination is preserved)
+4. `replace_original_staging_path`
+5. `link_open_descriptor_not_replacement` (the final name is the original
+   open inode, not the replacement)
+6. `repeat_link_refused`
+7. `quiescent_fixture_unlink_and_close`
+8. `directory_sync`
+
+All runs used image
+`docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d`:
+
+| Run | Filesystem | Link source | Result |
+| --- | --- | --- | --- |
+| `bc80ef61` (local) | ext4 | `fd` | all 8 passed; directory removed |
+| `e924a71d` (local negative control) | ext4 | `path` | checks 1 to 4 passed; failed at `link_open_descriptor_not_replacement`, "Final does not identify the original open file", which is the intended inode assertion and not scaffolding; child exit 1; directory removed |
+| `f7c09a2e` (synthetic ACA job `ha-seed-named-fd-f7c09a2e`, test subscription, resource group `vlite-ha-delivery-1212-46b476`, NFS volume `maintenance-nfs`) | nfs4 | `fd` | all 8 passed; execution `Succeeded`, exit 0; directory removed |
+
+Cleanup:
+
+- The probe job is absent afterwards.
+- `ha-maint-nfs-46b476` is preserved: the `jobs-before` and `jobs-after`
+  inventories are identical.
+- The local containers and directories were checked independently and are
+  absent.
+
+**Limits.** This is not a production replacement:
+
+- The existing `seed.rs::place` forbids removing a pathname. The probe
+  unlinks the held staging pathname only inside its quiescent synthetic
+  fixture.
+- None of the following is proved:
+  - race-safe staging cleanup
+  - placement authority
+  - OD-002 isolation
+  - a production installation caller
+  - multiple clients
+  - crash or power loss
+- The unchanged `O_TMPFILE` installer still fails on NFS.
+- No product code or activation gate changed.
+- A pinned Python syscall probe is not the Rust installer.
+
+OD-002 stays refused.
+
+**Harness corrections (kept on purpose; the files listed are in the
+manifest):**
+
+- WSL argument transport expanded the scratch variable too early, so no
+  directory was created (`ext4-invocation-error.log`).
+- A stdin attempt kept a trailing CR in the final argument, so both
+  invocations were refused before the probe ran
+  (`ext4-invocation-error-2.log`, `control-invocation-error.log`).
+- Base64 transport fixed the input. The first real child was then refused
+  with EACCES, because its root-owned bind parent had mode 0700
+  (`ext4-parent-permissions-error.log`).
+- Only that synthetic bind parent was changed, to mode 0755. Each probe
+  directory stayed private: mode 0700, owned by UID 10001.
+
+**Evidence files:**
+
+- All files in `evidence/seed-named-fd/` are committed byte-for-byte as the
+  parent recorded them. Line endings are not normalized, because the
+  directory `.gitattributes` sets `* -text`.
+- Each committed blob's SHA-256 matches the parent file, including every
+  entry in the manifest's `evidence` list. The manifest,
+  `ha-seed-named-fd-qualification.json`, is
+  `4bd26cea1eabac0074325fb73a6a533e9c9e08bf2d132e629c4ccaf35d9c78d4`.
+- The probe that was executed has **CRLF** line endings: 11263 bytes and
+  245 CRLF lines. Its SHA-256 is
+  `e7daff88a2aeee615884f133e2e559e41f7bb1ab8d45676fa93257fc05539380`, and
+  every run self-reported that value as `source_sha256`.
+- LF-normalized Git text would be 11018 bytes, with SHA-256
+  `8681a0ae993c4a8c5a671d80e18576aa7dea072d728df20a1568a740ca569d09`, which
+  does not match the runs.
+- Raw logs: `ha-seed-named-fd-ext4.log`
+  (`4daeaa5ce7d4ffb7fe1f531ce5d866be77ed3800b8ae388b1e45459db8019bd4`),
+  `ha-seed-named-fd-negative-control.log`
+  (`abcfd2b5417c383b61256bc2b9685f453867d4eb43e7aac6d33cfed0e5f113df`) and
+  `ha-seed-named-fd-nfs.log`
+  (`2f860c046187132ff22e951a39af00f4c3e33fd8d603f352f817a50f112dc37d`).
+- The request, execution, replica, start, inventory and delete-ownership
+  records are bound by the manifest. `create-intent` is committed but not
+  listed in the manifest.

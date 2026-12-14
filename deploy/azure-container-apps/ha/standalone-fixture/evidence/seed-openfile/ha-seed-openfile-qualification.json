@@ -1,0 +1,177 @@
+{
+  "schema": "vlite.seed-openfile-qualification/1",
+  "source_commit": "257fa324dd5112b827081d510625b3c4da6ed249",
+  "source_functions": [
+    "seed.rs::create_unplaced",
+    "seed.rs::name_opened"
+  ],
+  "subscription": "82506e98-9fdb-41f5-ab67-031005041a26",
+  "resource_group": "vlite-ha-delivery-1212-46b476",
+  "image": "docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d",
+  "local": {
+    "child_exit": 0,
+    "child_stderr": "",
+    "cleanup": {
+      "removed": true
+    },
+    "probe": {
+      "checks": [
+        {
+          "name": "identity_and_mount",
+          "passed": true
+        },
+        {
+          "name": "open_unnamed_tmpfile",
+          "passed": true
+        },
+        {
+          "name": "write_and_sync_exact_bytes",
+          "passed": true
+        },
+        {
+          "name": "existing_destination_refused",
+          "passed": true
+        },
+        {
+          "name": "name_opened_file",
+          "passed": true
+        },
+        {
+          "name": "repeat_link_refused",
+          "passed": true
+        },
+        {
+          "name": "directory_sync_and_close",
+          "passed": true
+        }
+      ],
+      "filesystem": "ext4",
+      "gid": 10001,
+      "result": "passed",
+      "uid": 10001
+    },
+    "result": "passed",
+    "root": "/probe-mount/vlite-46b476-seed-openfile-8a21d4f0",
+    "run": "8a21d4f0",
+    "schema": "vlite.seed-openfile-probe/1",
+    "scope": "single-client syscall observation; no installation, isolation, cross-client or crash proof",
+    "session": "46b47623-8544-48a4-a35e-453a8af167f1",
+    "source_sha256": "ef85c7bf5e0e7d65082affe283dfa9b8453a6f360c7a1ec5572430975b23e683",
+    "timestamp": "2026-12-14T01:29:11.786315-08:00"
+  },
+  "nfs": {
+    "child_exit": 1,
+    "child_stderr": "",
+    "cleanup": {
+      "removed": true
+    },
+    "probe": {
+      "checks": [
+        {
+          "name": "identity_and_mount",
+          "passed": true
+        },
+        {
+          "errno": 95,
+          "error": "[Errno 95] Operation not supported: '/mount/qualification/vlite-46b476-seed-openfile-a936b5f2'",
+          "name": "open_unnamed_tmpfile",
+          "passed": false
+        }
+      ],
+      "filesystem": "nfs4",
+      "gid": 10001,
+      "result": "failed",
+      "uid": 10001
+    },
+    "result": "failed",
+    "root": "/mount/qualification/vlite-46b476-seed-openfile-a936b5f2",
+    "run": "a936b5f2",
+    "schema": "vlite.seed-openfile-probe/1",
+    "scope": "single-client syscall observation; no installation, isolation, cross-client or crash proof",
+    "session": "46b47623-8544-48a4-a35e-453a8af167f1",
+    "source_sha256": "ef85c7bf5e0e7d65082affe283dfa9b8453a6f360c7a1ec5572430975b23e683",
+    "timestamp": "2026-12-14T01:31:52.964649-08:00"
+  },
+  "execution": {
+    "startTime": "2026-12-14T01:31:29-08:00",
+    "detailedStatus": {
+      "replicas": [
+        {
+          "containers": [
+            {
+              "additionalInformation": "ProcessExited",
+              "code": 1,
+              "name": "seed-openfile",
+              "status": "Terminated"
+            }
+          ],
+          "name": "ha-seed-openfile-a936b5f2-sffhn7x-glscz"
+        }
+      ]
+    },
+    "name": "ha-seed-openfile-a936b5f2-sffhn7x",
+    "status": "Failed"
+  },
+  "nfs_not_attempted": [
+    "write_and_sync_exact_bytes",
+    "existing_destination_refused",
+    "name_opened_file",
+    "repeat_link_refused",
+    "directory_sync_and_close"
+  ],
+  "conclusion": "The existing Linux seed placement primitive is unsupported on this actual ACA NFS mount: O_TMPFILE returns EOPNOTSUPP before linkat. OD-002 remains refused.",
+  "scope": "Synthetic single-client syscall observations, not the complete Rust installer, placement authority, power-loss, cross-client or production qualification.",
+  "cleanup": {
+    "local_directory": true,
+    "maintenance_job_preserved": true,
+    "nfs_directory_reported_removed": true,
+    "probe_job_absent": true
+  },
+  "evidence": [
+    {
+      "name": "verify-ha-seed-openfile.py",
+      "bytes": 8861,
+      "sha256": "ef85c7bf5e0e7d65082affe283dfa9b8453a6f360c7a1ec5572430975b23e683"
+    },
+    {
+      "name": "ha-seed-openfile-ext4.log",
+      "bytes": 1788,
+      "sha256": "3bd6f0b207cc4bbd0575008994a379f212dec475a0ea0141f0b298b174f47ee9"
+    },
+    {
+      "name": "ha-seed-openfile-nfs-second.log",
+      "bytes": 1139,
+      "sha256": "4279f3853a9c4c6ae98079bcebd10f287f808a96cbeb87f2765e723680cc5964"
+    },
+    {
+      "name": "ha-seed-openfile-executions.json",
+      "bytes": 13701,
+      "sha256": "271c8de0bde7261833cd980e7520c987661a529df2d7b66da28a64548b9c4552"
+    },
+    {
+      "name": "ha-seed-openfile-job-request.json",
+      "bytes": 13642,
+      "sha256": "8985bbc6978104a70b65a7827e24d807cf2e0baef6518714d38206864e238c02"
+    },
+    {
+      "name": "ha-seed-openfile-jobs-before.json",
+      "bytes": 347,
+      "sha256": "84159e3046c7a767aa2b79409cfe2bea8458b6551d22f03603e51c98711daace"
+    },
+    {
+      "name": "ha-seed-openfile-jobs-after.json",
+      "bytes": 347,
+      "sha256": "84159e3046c7a767aa2b79409cfe2bea8458b6551d22f03603e51c98711daace"
+    },
+    {
+      "name": "ha-seed-openfile-delete-ownership.json",
+      "bytes": 368,
+      "sha256": "b94d4b1d432491169c4adbda2191acae2b111c610eec2569397c2657e19b875a"
+    },
+    {
+      "name": "ha-seed-openfile-first-create-error.json",
+      "bytes": 408,
+      "sha256": "beec2c5d9eee6eeac7535add2301173d9adc331cbcf51a4bd50685f17a101fe3"
+    }
+  ]
+}

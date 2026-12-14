@@ -1,0 +1,17 @@
+Unable to find image 'python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d' locally
+docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d: Pulling from library/python
+c088b11f575c: Pulling fs layer
+0a69011ed158: Pulling fs layer
+3b257888febe: Pulling fs layer
+40748add9f4f: Pulling fs layer
+c088b11f575c: Download complete
+0a69011ed158: Download complete
+3b257888febe: Download complete
+40748add9f4f: Download complete
+40748add9f4f: Pull complete
+0a69011ed158: Pull complete
+3b257888febe: Pull complete
+c088b11f575c: Pull complete
+Digest: sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d
+Status: Downloaded newer image for python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d
+VLITE_SEED_OPENFILE_REPORT={"child_exit": 0, "child_stderr": "", "cleanup": {"removed": true}, "probe": {"checks": [{"name": "identity_and_mount", "passed": true}, {"name": "open_unnamed_tmpfile", "passed": true}, {"name": "write_and_sync_exact_bytes", "passed": true}, {"name": "existing_destination_refused", "passed": true}, {"name": "name_opened_file", "passed": true}, {"name": "repeat_link_refused", "passed": true}, {"name": "directory_sync_and_close", "passed": true}], "filesystem": "ext4", "gid": 10001, "result": "passed", "uid": 10001}, "result": "passed", "root": "/probe-mount/vlite-46b476-seed-openfile-8a21d4f0", "run": "8a21d4f0", "schema": "vlite.seed-openfile-probe/1", "scope": "single-client syscall observation; no installation, isolation, cross-client or crash proof", "session": "46b47623-8544-48a4-a35e-453a8af167f1", "source_sha256": "ef85c7bf5e0e7d65082affe283dfa9b8453a6f360c7a1ec5572430975b23e683", "timestamp": "2026-12-14T09:29:11.786315+00:00"}

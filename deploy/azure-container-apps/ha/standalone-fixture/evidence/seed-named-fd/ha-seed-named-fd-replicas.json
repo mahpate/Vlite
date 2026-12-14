@@ -1,0 +1,26 @@
+[
+  {
+    "id": "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.App/jobs/ha-seed-named-fd-f7c09a2e/executions/ha-seed-named-fd-f7c09a2e-prtclqk/replicas/ha-seed-named-fd-f7c09a2e-prtclqk-qwzrs",
+    "name": "ha-seed-named-fd-f7c09a2e-prtclqk-qwzrs",
+    "properties": {
+      "containers": [
+        {
+          "execEndpoint": "wss://westus2.azurecontainerapps.dev/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/containerApps/ha-seed-named-fd-f7c09a2e/revisions/ha-seed-named-fd-f7c09a2e-prtclqk/replicas/ha-seed-named-fd-f7c09a2e-prtclqk-qwzrs/containers/seed-named-fd/exec",
+          "logStreamEndpoint": "https://westus2.azurecontainerapps.dev/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/jobs/ha-seed-named-fd-f7c09a2e/executions/ha-seed-named-fd-f7c09a2e-prtclqk/replicas/ha-seed-named-fd-f7c09a2e-prtclqk-qwzrs/containers/seed-named-fd/logstream",
+          "name": "seed-named-fd",
+          "ready": false,
+          "restartCount": 0,
+          "runningState": "Terminated",
+          "runningStateDetails": "Container was terminated with reason: ProcessExited, exit code: 0.",
+          "started": false
+        }
+      ],
+      "createdTime": "2026-12-14T09:47:28Z",
+      "initContainers": [],
+      "runningState": "NotRunning",
+      "runningStateDetails": "System Envoy Container was terminated with reason: ManuallyStopped, exit code: 0. System Proxy Container was terminated with reason: ManuallyStopped, exit code: 0. Container seed-named-fd was terminated with reason: ProcessExited, exit code: 0."
+    },
+    "resourceGroup": "vlite-ha-delivery-1212-46b476",
+    "type": "Microsoft.App/containerapps/revisions/replicas"
+  }
+]

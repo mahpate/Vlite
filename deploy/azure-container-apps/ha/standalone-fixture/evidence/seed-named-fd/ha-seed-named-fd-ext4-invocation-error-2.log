@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "/probe.py", line 245, in <module>
+    sys.exit(main(parser.parse_args()))
+             ~~~~^^^^^^^^^^^^^^^^^^^^^
+  File "/probe.py", line 183, in main
+    require(re.fullmatch(r"[a-f0-9]{8}", args.run) is not None, "Invalid run identifier")
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/probe.py", line 25, in require
+    raise AssertionError(message)
+AssertionError: Invalid run identifier

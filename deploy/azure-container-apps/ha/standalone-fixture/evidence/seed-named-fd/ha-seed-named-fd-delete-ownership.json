@@ -1,0 +1,9 @@
+{
+  "id": "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.App/jobs/ha-seed-named-fd-f7c09a2e",
+  "name": "ha-seed-named-fd-f7c09a2e",
+  "tags": {
+    "purpose": "synthetic-seed-named-fd-probe",
+    "vlite-run": "f7c09a2e",
+    "vlite-session": "46b47623-8544-48a4-a35e-453a8af167f1"
+  }
+}

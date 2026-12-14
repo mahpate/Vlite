@@ -1,0 +1,10 @@
+{
+  "action": "create-new-owned-synthetic-probe",
+  "name": "ha-seed-openfile-a936b5f2",
+  "url": "https://management.azure.com/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.App/jobs/ha-seed-openfile-a936b5f2?api-version=2025-01-01",
+  "script_sha256": "ef85c7bf5e0e7d65082affe283dfa9b8453a6f360c7a1ec5572430975b23e683",
+  "run": "a936b5f2",
+  "image": "docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d",
+  "no_identity_or_secrets": true,
+  "retries": 0
+}

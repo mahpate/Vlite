@@ -1,0 +1,6 @@
+{
+  "timestamp": "2026-12-14T09:47:00.2714883+00:00",
+  "resource": "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.App/jobs/ha-seed-named-fd-f7c09a2e",
+  "source_sha256": "e7daff88a2aeee615884f133e2e559e41f7bb1ab8d45676fa93257fc05539380",
+  "operation": "create manual synthetic probe job; one execution; no identities or secrets"
+}

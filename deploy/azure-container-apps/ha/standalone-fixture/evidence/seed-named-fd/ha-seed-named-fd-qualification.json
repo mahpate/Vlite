@@ -1,0 +1,293 @@
+{
+  "schema": "vlite.seed-named-fd-qualification/1",
+  "existing_implementation_commit": "257fa324dd5112b827081d510625b3c4da6ed249",
+  "candidate_is_product_implementation": false,
+  "subscription": "82506e98-9fdb-41f5-ab67-031005041a26",
+  "resource_group": "vlite-ha-delivery-1212-46b476",
+  "image": "docker.io/library/python@sha256:e123d49d13f666b842ae2b925bf30703910481c67c89edc0a6b42e09d2b2168d",
+  "local": {
+    "child_exit": 0,
+    "child_stderr": "",
+    "cleanup": {
+      "removed": true
+    },
+    "probe": {
+      "checks": [
+        {
+          "name": "identity_and_mount",
+          "passed": true
+        },
+        {
+          "name": "create_exclusive_private_staging_and_sync",
+          "passed": true
+        },
+        {
+          "name": "existing_destination_refused",
+          "passed": true
+        },
+        {
+          "name": "replace_original_staging_path",
+          "passed": true
+        },
+        {
+          "name": "link_open_descriptor_not_replacement",
+          "passed": true
+        },
+        {
+          "name": "repeat_link_refused",
+          "passed": true
+        },
+        {
+          "name": "quiescent_fixture_unlink_and_close",
+          "passed": true
+        },
+        {
+          "name": "directory_sync",
+          "passed": true
+        }
+      ],
+      "filesystem": "ext4",
+      "gid": 10001,
+      "groups": [],
+      "link_source": "fd",
+      "result": "passed",
+      "uid": 10001
+    },
+    "result": "passed",
+    "root": "/probe-mount/vlite-46b476-seed-named-fd-bc80ef61",
+    "run": "bc80ef61",
+    "schema": "vlite.seed-named-fd-probe/1",
+    "scope": "single-client syscall observation; no production installer, race-safe staging cleanup, isolation, cross-client or crash proof",
+    "session": "46b47623-8544-48a4-a35e-453a8af167f1",
+    "source_sha256": "e7daff88a2aeee615884f133e2e559e41f7bb1ab8d45676fa93257fc05539380",
+    "timestamp": "2026-12-14T09:46:36.055409+00:00"
+  },
+  "negative_control": {
+    "child_exit": 1,
+    "child_stderr": "",
+    "cleanup": {
+      "removed": true
+    },
+    "probe": {
+      "checks": [
+        {
+          "name": "identity_and_mount",
+          "passed": true
+        },
+        {
+          "name": "create_exclusive_private_staging_and_sync",
+          "passed": true
+        },
+        {
+          "name": "existing_destination_refused",
+          "passed": true
+        },
+        {
+          "name": "replace_original_staging_path",
+          "passed": true
+        },
+        {
+          "errno": null,
+          "error": "Final does not identify the original open file",
+          "name": "link_open_descriptor_not_replacement",
+          "passed": false
+        }
+      ],
+      "filesystem": "ext4",
+      "gid": 10001,
+      "groups": [],
+      "link_source": "path",
+      "result": "failed",
+      "uid": 10001
+    },
+    "result": "failed",
+    "root": "/probe-mount/vlite-46b476-seed-named-fd-e924a71d",
+    "run": "e924a71d",
+    "schema": "vlite.seed-named-fd-probe/1",
+    "scope": "single-client syscall observation; no production installer, race-safe staging cleanup, isolation, cross-client or crash proof",
+    "session": "46b47623-8544-48a4-a35e-453a8af167f1",
+    "source_sha256": "e7daff88a2aeee615884f133e2e559e41f7bb1ab8d45676fa93257fc05539380",
+    "timestamp": "2026-12-14T09:46:37.568935+00:00"
+  },
+  "nfs": {
+    "child_exit": 0,
+    "child_stderr": "",
+    "cleanup": {
+      "removed": true
+    },
+    "probe": {
+      "checks": [
+        {
+          "name": "identity_and_mount",
+          "passed": true
+        },
+        {
+          "name": "create_exclusive_private_staging_and_sync",
+          "passed": true
+        },
+        {
+          "name": "existing_destination_refused",
+          "passed": true
+        },
+        {
+          "name": "replace_original_staging_path",
+          "passed": true
+        },
+        {
+          "name": "link_open_descriptor_not_replacement",
+          "passed": true
+        },
+        {
+          "name": "repeat_link_refused",
+          "passed": true
+        },
+        {
+          "name": "quiescent_fixture_unlink_and_close",
+          "passed": true
+        },
+        {
+          "name": "directory_sync",
+          "passed": true
+        }
+      ],
+      "filesystem": "nfs4",
+      "gid": 10001,
+      "groups": [],
+      "link_source": "fd",
+      "result": "passed",
+      "uid": 10001
+    },
+    "result": "passed",
+    "root": "/mount/qualification/vlite-46b476-seed-named-fd-f7c09a2e",
+    "run": "f7c09a2e",
+    "schema": "vlite.seed-named-fd-probe/1",
+    "scope": "single-client syscall observation; no production installer, race-safe staging cleanup, isolation, cross-client or crash proof",
+    "session": "46b47623-8544-48a4-a35e-453a8af167f1",
+    "source_sha256": "e7daff88a2aeee615884f133e2e559e41f7bb1ab8d45676fa93257fc05539380",
+    "timestamp": "2026-12-14T09:47:52.203893+00:00"
+  },
+  "execution": [
+    {
+      "detailedStatus": {
+        "replicas": [
+          {
+            "containers": [
+              {
+                "additionalInformation": "ProcessExited",
+                "code": 0,
+                "name": "seed-named-fd",
+                "status": "Terminated"
+              }
+            ],
+            "name": "ha-seed-named-fd-f7c09a2e-prtclqk-qwzrs"
+          }
+        ]
+      },
+      "startTime": "2026-12-14T09:47:28+00:00",
+      "status": "Succeeded",
+      "name": "ha-seed-named-fd-f7c09a2e-prtclqk"
+    }
+  ],
+  "conclusion": "Named exclusive staging plus open-FD linkat works on this actual NFS mount, including preserving an occupied destination and linking the original inode after its staging pathname is replaced. Ordinary pathname linking fails the same inode-identity assertion in the ext4 negative control.",
+  "limitations": [
+    "Not a drop-in replacement: existing seed.rs::place forbids pathname removal; the probe unlinks the held staging pathname only inside its quiescent synthetic fixture.",
+    "No race-safe staging cleanup, authorized placement executor, OD-002 isolation, production installation caller, cross-client or crash/power-loss proof.",
+    "The existing O_TMPFILE implementation remains unsupported on this NFS mount; no product code or activation gate changed.",
+    "A pinned Python syscall probe is not execution of the Rust installer."
+  ],
+  "cleanup": {
+    "probe_job_absent": true,
+    "nfs_directory_reported_removed": true,
+    "maintenance_job_preserved": true,
+    "local_containers_independently_absent": true,
+    "local_directories_independently_absent": true
+  },
+  "harness_corrections": [
+    "Initial WSL shell argument transport expanded the scratch variable before execution; no scratch directory was created.",
+    "An stdin-based attempt retained a trailing CR in the final argument; both invocations refused before the probe.",
+    "Base64 transport fixed shell input; the first real child refused because its root-owned bind parent was mode0700.",
+    "Changing only the synthetic bind parent to mode0755 allowed traversal; each actual probe directory remained private mode0700 owned by UID10001."
+  ],
+  "evidence": [
+    {
+      "bytes": 11263,
+      "sha256": "e7daff88a2aeee615884f133e2e559e41f7bb1ab8d45676fa93257fc05539380",
+      "name": "verify-ha-seed-named-fd.py"
+    },
+    {
+      "bytes": 1146,
+      "sha256": "4daeaa5ce7d4ffb7fe1f531ce5d866be77ed3800b8ae388b1e45459db8019bd4",
+      "name": "ha-seed-named-fd-ext4.log"
+    },
+    {
+      "bytes": 1066,
+      "sha256": "abcfd2b5417c383b61256bc2b9685f453867d4eb43e7aac6d33cfed0e5f113df",
+      "name": "ha-seed-named-fd-negative-control.log"
+    },
+    {
+      "bytes": 1449,
+      "sha256": "2f860c046187132ff22e951a39af00f4c3e33fd8d603f352f817a50f112dc37d",
+      "name": "ha-seed-named-fd-nfs.log"
+    },
+    {
+      "bytes": 16881,
+      "sha256": "ff42fc3539db91e3c63a94c58e54df5f0fd4c7e75e9df39c5c12722f71b5c925",
+      "name": "ha-seed-named-fd-executions.json"
+    },
+    {
+      "bytes": 1844,
+      "sha256": "1d33e2e41c0450b2127b0dea48344f4768a03a772290361675dde27aada27e0a",
+      "name": "ha-seed-named-fd-replicas.json"
+    },
+    {
+      "bytes": 16702,
+      "sha256": "192798f328628b0052df653a14d907122a7baf2a01b9f1f980791f6b376f95b4",
+      "name": "ha-seed-named-fd-job-request.json"
+    },
+    {
+      "bytes": 25786,
+      "sha256": "af17ed99abe40b8d6a62737e27b735a3c8b3f98537f22b4b5bd94ceaf9c7f6c4",
+      "name": "ha-seed-named-fd-job-response.json"
+    },
+    {
+      "bytes": 315,
+      "sha256": "1815f3749022ce1a37556bc0d9d5bc3e323f4aadff61dabd0ea2c5c2179f651b",
+      "name": "ha-seed-named-fd-start.json"
+    },
+    {
+      "bytes": 347,
+      "sha256": "84159e3046c7a767aa2b79409cfe2bea8458b6551d22f03603e51c98711daace",
+      "name": "ha-seed-named-fd-jobs-before.json"
+    },
+    {
+      "bytes": 347,
+      "sha256": "84159e3046c7a767aa2b79409cfe2bea8458b6551d22f03603e51c98711daace",
+      "name": "ha-seed-named-fd-jobs-after.json"
+    },
+    {
+      "bytes": 368,
+      "sha256": "5ba7b92aae26ea68615310e4988bbafd7fea5557e5c18634d9eae1741113c480",
+      "name": "ha-seed-named-fd-delete-ownership.json"
+    },
+    {
+      "bytes": 66,
+      "sha256": "672a6c33ab18b5ef8b304b3643977924315f4410070f8098f79006a04d7fcd04",
+      "name": "ha-seed-named-fd-ext4-invocation-error.log"
+    },
+    {
+      "bytes": 497,
+      "sha256": "bedc6f88190572f45820c75359861f5b6c64a07b435b767a2db1347f7645f5d4",
+      "name": "ha-seed-named-fd-ext4-invocation-error-2.log"
+    },
+    {
+      "bytes": 233,
+      "sha256": "93651c7db2442fa5f4f61565cee87cc54041fd4679476125d018fbf0d0bdfec4",
+      "name": "ha-seed-named-fd-control-invocation-error.log"
+    },
+    {
+      "bytes": 842,
+      "sha256": "a789d1214932ae973a4d62318a8f1c3ee7e5c8043e6f4c8ebe1407b46de41a39",
+      "name": "ha-seed-named-fd-ext4-parent-permissions-error.log"
+    }
+  ]
+}

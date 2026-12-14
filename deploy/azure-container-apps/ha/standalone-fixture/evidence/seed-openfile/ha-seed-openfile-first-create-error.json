@@ -1,0 +1,7 @@
+{
+  "code": "MismatchingResourceName",
+  "message": "The provided resource name 'ha-nfs-probe-46b476' did not match the name in the Url 'ha-seed-openfile-a936b5f2'.",
+  "cause": "Copied job request retained the historical resource name.",
+  "post_failure_inventory": ["ha-maint-nfs-46b476"],
+  "correction": "Changed only request.name to match the new probe URL after confirming no new job exists."
+}

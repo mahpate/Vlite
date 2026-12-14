@@ -1,0 +1,10 @@
+[
+  {
+    "id": "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26/resourceGroups/vlite-ha-delivery-1212-46b476/providers/Microsoft.App/jobs/ha-maint-nfs-46b476",
+    "name": "ha-maint-nfs-46b476",
+    "tags": {
+      "purpose": "ha-maintenance-qualification",
+      "vlite-session": "46b47623-8544-48a4-a35e-453a8af167f1"
+    }
+  }
+]

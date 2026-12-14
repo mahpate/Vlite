@@ -1,0 +1,3 @@
+usage: probe.py [-h] --target TARGET --expect-filesystem EXPECT_FILESYSTEM
+                --run RUN [--link-source {fd,path}] [--child]
+probe.py: error: argument --link-source: invalid choice: 'path\r' (choose from 'fd', 'path')
