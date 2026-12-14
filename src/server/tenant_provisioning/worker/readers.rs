@@ -327,9 +327,18 @@ pub(super) fn run(
     let (checked, action) =
         anchored(ops, objects, loaded, &reader.writer_apps, &app, &endpoint).map_err(blocked)?;
     materialization.check(ops).map_err(blocked)?;
-    // Built after every input gate: the reader-secret-source refusal
-    // (`ArmClient::new`) still precedes this one. It sends nothing.
+    // Built after every input gate. Only an operation-bound adapter with the
+    // admin's reader-token custody stages a reader's declared secrets (each
+    // checked against its digest and the body's names); any other refuses
+    // here (`reader_secret_source_unproven`). Staging sends nothing.
     let arm = adapter(bound, &bodies).map_err(blocked)?;
+    arm.stage_reader_secrets(
+        &app,
+        &intent.tenant_id,
+        &resolved.token_secret_ref,
+        &resolved.secrets,
+    )
+    .map_err(blocked)?;
     // A change with no journaled step has nothing to recover: it can only
     // dispatch the plan's new create or in-place update, so one the
     // adapter cannot make is refused here, before claiming would strand

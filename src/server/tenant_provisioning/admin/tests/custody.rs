@@ -418,6 +418,105 @@ mod linux {
         );
     }
 
+    /// The per-tenant reader token is minted once, committed only by its
+    /// SHA-256, reread across a restart and never regenerated when lost,
+    /// tampered or non-private.
+    #[test]
+    fn automatic_reader_token_is_created_once_and_never_replaced() {
+        use crate::server::principal_envelope::tests::TENANT;
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let custody = d.custody().unwrap();
+        for bad in ["", "ABCDEF0123456789abcdef0123456789", "0123456789abcdef"] {
+            assert_eq!(
+                custody.reader_token(&d.ops, bad).err().unwrap().code,
+                "reader_token_custody_unproven"
+            );
+        }
+        assert!(memory.names().is_empty());
+
+        let first = custody.reader_token(&d.ops, TENANT).unwrap();
+        let value = first.expose().to_owned();
+        assert_eq!(value.len(), 64);
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        let p = dir.path().join(format!("tenant-reader-token-{TENANT}.key"));
+        let bytes = fs::read(&p).unwrap();
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let names = memory.names();
+        assert_eq!(names.len(), 1, "{names:?}");
+        let record = names[0].clone();
+        assert!(record.ends_with(&format!("/reader-tokens/{TENANT}.json")));
+        let committed = memory.raw(&record).unwrap();
+        let committed_json: Value = serde_json::from_slice(&committed).unwrap();
+        assert_eq!(
+            committed_json["token_sha256"],
+            crate::server::tenant_provisioning::sha256_hex(value.as_bytes())
+        );
+        assert!(!String::from_utf8_lossy(&committed).contains(&value));
+
+        drop(first);
+        drop(custody);
+        drop(d);
+        let d = open(&memory, dir.path());
+        let custody = d.custody().unwrap();
+        assert_eq!(
+            custody.reader_token(&d.ops, TENANT).unwrap().expose(),
+            value
+        );
+        // A crash after the token but before its record completes the record.
+        memory.remove(&record);
+        assert_eq!(
+            custody.reader_token(&d.ops, TENANT).unwrap().expose(),
+            value
+        );
+        assert_eq!(memory.raw(&record).unwrap(), committed);
+
+        let refused = || {
+            assert_eq!(
+                custody.reader_token(&d.ops, TENANT).err().unwrap().code,
+                "reader_token_custody_unproven"
+            );
+        };
+        let mut foreign = committed_json.clone();
+        foreign["token_sha256"] = json!("0".repeat(64));
+        memory.set_raw(&record, &serde_json::to_vec(&foreign).unwrap());
+        refused();
+        memory.set_raw(&record, &committed);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        refused();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut tampered = bytes.clone();
+        tampered[3] ^= 1;
+        fs::write(&p, &tampered).unwrap();
+        refused();
+        let other = "fedcba9876543210fedcba9876543210";
+        custody.reader_token(&d.ops, other).unwrap();
+        fs::copy(
+            dir.path().join(format!("tenant-reader-token-{other}.key")),
+            &p,
+        )
+        .unwrap();
+        refused();
+        fs::remove_file(&p).unwrap();
+        refused();
+        assert!(!p.exists());
+        assert_eq!(memory.raw(&record).unwrap(), committed);
+        fs::write(&p, &bytes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            custody.reader_token(&d.ops, TENANT).unwrap().expose(),
+            value
+        );
+    }
     /// Without a declared, live-proven isolation boundary under the locked
     /// admin directory, `deliver-writer-key` refuses before any intent,
     /// token or request; an unlinked deployment or an unlocked control plane

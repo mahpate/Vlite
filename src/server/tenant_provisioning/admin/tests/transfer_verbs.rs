@@ -279,7 +279,7 @@ impl Lab {
             &self.deployments(),
             Some(&self.log()),
             &super::super::super::worker::Proofs::default(),
-            &super::super::super::worker::production_arm(None, None),
+            &super::super::super::worker::production_arm(None, None, None),
             Some(operation),
             Some(&authority(&self.target, AUTHORITY)),
             attempt,

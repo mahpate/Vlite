@@ -1749,7 +1749,10 @@ fn create_unplaced(dir: &Path, _partial: &Path) -> std::io::Result<std::fs::File
         .open(dir)
         .map_err(|error| match error.raw_os_error() {
             // A kernel without `O_TMPFILE` (EISDIR) or a file system
-            // without it (EOPNOTSUPP): unavailable, not a failure.
+            // without it (EOPNOTSUPP): unavailable, not a failure. The
+            // owned ACA Azure Files NFS (nfs4) mount answers EOPNOTSUPP
+            // (qualified by the coordinator), so installing there is
+            // `install_unavailable`.
             Some(libc::EISDIR | libc::EOPNOTSUPP) => std::io::ErrorKind::Unsupported.into(),
             _ => error,
         })

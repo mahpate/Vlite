@@ -4787,3 +4787,24 @@ No ACR, identity, app or other Azure resource was created.
 - `pwsh -NoProfile -File deploy/azure-container-apps/ha/secret-projection-collection.test.ps1` covers plan binding, digest-pinned image refusal and app/revision image binding (before and after exec), per-replica refusal paths, auth-body and resize framing, the WebSocket async-output regression, and confirms the collector remains unwired and qualification still refuses.
 - `secret-materialization.test.ps1` adds the projection-env body tamper cases.
 - `test.ps1` asserts the exact template env.
+
+### Reader secret source: per-tenant token custody and create-time staging (offline, 2026-12-12; agent implementation decisions)
+
+- **Token custody.** `seed::custody::reader_token` mints one random 256-bit reader token per tenant inside the locked private admin directory, in `tenant-reader-token-<tenant>.key` (mode 0600, single link, tag-bound to the tenant). A create-only `{prefix}/reader-tokens/<tenant>.json` record commits its SHA-256, never the value. A crash between the key and the record completes the record. A lost, tampered, non-private or foreign key, or a foreign commitment, refuses `reader_token_custody_unproven` and is never regenerated.
+- **Staging (`Arm::stage_reader_secrets`).** The reader worker stages each create after the adapter is built. `ArmClient::with_reader_source` (production `Command::Work` passes the runtime custody) accepts only the exact reader delivery layout. Staging requires all of the following, else `reader_secret_source_unproven`:
+  - a bound, mapped app;
+  - `reader_delivery` is `Some`;
+  - a token ref that is an env `secretRef` and not a projection;
+  - unique names whose bytes match their approved SHA-256;
+  - the names plus the token equal the body's secret set exactly.
+- **PUT.** A bound create whose body declares secrets is sent only with its staged set, inserted as `configuration.secrets`. A body that already states `secrets` refuses `body_invalid`, and staged values are wiped on drop. `ArmClient::new` still refuses reader layouts.
+- **Dormant in production.** OD-006 (`profile_unsupported`) and `pin_scope_unproven` refuse before the adapter is built, so no reader is created yet. Who presents the reader token (the control plane or the gateway) is not decided here. `update_fence_unproven`, `reader_enrollment_unproven`, `projection_freshness_unproven`, `serving_freshness_unproven` and writer-only routing are unchanged.
+- **Seed installation evidence (coordinator-qualified, 2026-12-12).**
+  - **`O_TMPFILE` (current sequence).** The exact `seed.rs` Linux sequence was run under UID/GID 10001 on the owned ACA Azure Files NFS (nfs4) mount: `O_TMPFILE|O_RDWR|O_CLOEXEC`, mode 0600. It fails with errno 95 `EOPNOTSUPP`, and `linkat` was not attempted. Evidence: execution `ha-seed-openfile-a936b5f2-sffhn7x`, `verify-ha-seed-openfile.py` SHA-256 `ef85c7bf5e0e7d65082affe283dfa9b8453a6f360c7a1ec5572430975b23e683`.
+    - The same sequence passes on ext4.
+    - `create_unplaced` maps `EOPNOTSUPP` to `seed_install_unavailable`, so `install_create_from` is concretely unsupported on that mount, not merely untested.
+  - **Named-fd probe (design input only).** Exclusive named staging plus `linkat(/proc/self/fd/<fd>, AT_SYMLINK_FOLLOW)` passed eight syscall checks on the same mount. Evidence: `verify-ha-seed-named-fd.py` SHA-256 `e7daff88a2aeee615884f133e2e559e41f7bb1ab8d45676fa93257fc05539380`, `ha-seed-named-fd-qualification.json` SHA-256 `4bd26cea1eabac0074325fb73a6a533e9c9e08bf2d132e629c4ccaf35d9c78d4`.
+    - It still passed after the staging name was renamed and replaced, and occupied destinations stayed unchanged.
+    - A pathname-link negative control failed at the inode-identity assertion.
+    - It is **not** an install primitive: `place` forbids pathname removal, while the probe removed its staging name only in a quiescent directory.
+    - Race-safe staging cleanup, executor authority, OD-002 placement and a production caller remain unproved, so installation stays refused and ITEM-010 stays **Partial**.
