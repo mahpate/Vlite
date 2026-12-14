@@ -1,0 +1,260 @@
+# Standalone ACA writer/reader maintenance fixture (TEST-ONLY)
+
+Synthetic data only. This fixture runs the production templates
+(`..\templates.ps1`, `..\maintenance-driver.ps1`) for one dedicated tenant
+(gateway + writer + reader) and exercises a manual and a scheduled offline
+maintenance cycle. It is not a production deployment path and must never name
+production resources: `prepare.ps1` and `maintenance-driver.ps1` refuse
+`asendme-rg`, `asendmeops96997023` and `vlite-app`.
+
+| File | Role |
+|---|---|
+| `config.psd1` | Fixture config (test subscription/RG/environment, names, Blob prefixes, timings). |
+| `prepare.ps1` | Offline render of every manifest plus the driver config. No Azure call. |
+| `bootstrap.sh` | Bootstrap Job script (`init`, `route`); also used by the local runner. LF only. |
+| `assert.ps1` | Data/credential assertions through the gateway (`seed`, `churn`, `verify`, `reader`). |
+| `local-topology.py` | Complete local topology qualification (Linux + Azurite, real processes). |
+
+Image is a parameter. Label every result with the image's source pin. For
+example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
+`4809ede7` only.
+
+## 1. Local complete-topology qualification (no Azure)
+
+```
+# WSL, as root; build the exact checkout under test
+CARGO_TARGET_DIR=/root/<own-target> cargo build --features server --bin vlite-server
+python3 deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
+  --bin /root/<own-target>/debug/vlite-server --work /root/sa-topo \
+  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep]
+```
+
+Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
+
+- one `sa-topo-azurite-<hex>` container;
+- `<work>/run-<hex>`;
+- the processes it spawned.
+
+Cleanup removes exactly those. `--keep` retains the run directory only. Exit
+code 0 and `"status": "passed"` mean every check passed. The result JSON
+records:
+
+- `bin_sha256`;
+- every step and check;
+- per-phase assertion summaries;
+- the journals and reclaimed bytes;
+- writer restarts;
+- the cleanup outcome.
+
+The runner starts `bootstrap.sh init`, then a writer under a restart loop (the
+ACA restart stand-in), a reader and the gateway. All three use the production
+arguments, with loopback and Azurite substitutions. It then runs:
+
+1. `seed`, then `churn` (four overwrite passes of 300 × 256-dim vectors, then
+   280 deletes), then `reader/1`.
+2. **Manual cycle**:
+   - `maintenance freeze` (expected epoch/revision), after which the writer
+     exits;
+   - `maintenance run --writer-stopped confirmed --window`, leaving the
+     journal `ready`;
+   - the writer restart claims the candidate (head epoch == authority epoch);
+   - `maintenance finalize`.
+   It then checks:
+   - the journal step is `finalized`;
+   - reclaimed bytes ≥ 64 KiB;
+   - the epoch advanced and no handoff is left;
+   - the route stays at epoch 1.
+   Then `verify/1` and `reader/2` at the new epoch.
+3. `churn/2`, which creates fresh dead bytes with the same final state.
+4. **Scheduled cycle**: one `maintenance scheduled --window` execution must
+   report `started`/`finalized`. The same journal checks apply, and an
+   immediate rerun must be `skipped`/`recently_maintained`. Then `verify/2` and
+   `reader/3`.
+5. The reader and gateway processes were never restarted.
+
+### Gateway continuity vs reader-backed evidence
+
+The gateway sends reads to the reader only when the route has
+`read_routing: "readers"` plus a reader URL (`bootstrap.sh route <writer>
+<audience> <reader>`). Otherwise reads, and reader failures via fallback, are
+served by the writer.
+
+- **`seed`, `churn`, `verify`: gateway continuity only.** Any backend may
+  answer. Because reads go to a reader that tails the archive, each read
+  retries until it matches, for up to `-ConsistencySeconds` (default 60, longer
+  than the reader staleness bound). The retries are recorded as
+  `consistency_retries`.
+- **`reader`: reader-backed evidence.** Every data read must carry the
+  reader-only response headers:
+  - `x-vlite-applied-sequence`;
+  - `x-vlite-lineage` equal to the tenant lineage;
+  - `x-vlite-epoch` ≥ the post-maintenance epoch.
+  `--serve-mode reader` alone emits these, and the gateway forwards them only
+  after its lineage, binding and epoch checks. The per-read evidence is saved
+  in `reader-<round>.json`. The local runner also requires:
+  - zero new `gateway_reader_fallback` events during the phase;
+  - the same reader PID.
+  No admission or freshness gate is bypassed: the route is the normal
+  fixture route.
+
+### Result recorded at integration
+
+Local Linux run, real processes plus Azurite, at the commit that added this
+file. All checks passed:
+
+| Item | Result |
+|---|---|
+| seed / churn / churn-2 | 11 / 44 / 44 checks |
+| reader rounds 1 / 2 / 3 | 26 / 27 / 28 reader-backed reads at epochs 1 / 2 / 3, 0 fallbacks |
+| manual cycle | finalized, epoch 1→2, reclaimed 1,231,573 bytes |
+| scheduled cycle | started/finalized, epoch 2→3, reclaimed 1,253,171 bytes; rerun skipped |
+| verify rounds 1 / 2 | 32 / 33 checks: same token valid, revoked token still 401, admin refused, deleted ids stay 404 |
+| restarts | writer restarted only by maintenance; reader and gateway never restarted |
+
+Fixture defects found and fixed by this run, which would also have failed on
+ACA:
+
+- the issued credential lacked the `search` operation (403 `forbidden_scope`);
+- the seed value `0.7` is not exact in f32;
+- read-after-write continuity reads did not tolerate reader lag.
+
+## 2. Standalone ACA run (parent session executes every Azure mutation)
+
+Target: subscription `82506e98-9fdb-41f5-ab67-031005041a26`, RG
+`vlite-ha-delivery-1212-46b476`, environment `vlite-ha-env-46b476`.
+
+### Owned inventory (the only things cleanup may delete)
+
+| Kind | Names (from `<OutDir>\fixture.json`) |
+|---|---|
+| Apps | `ha-sa-w-46b476` (writer, NFS), `ha-sa-r-46b476` (reader, EmptyDir), `ha-sa-gw-46b476` (gateway, external ingress) |
+| Jobs | `ha-sa-boot-init`, `ha-sa-boot-route`, `ha-sa-maint` (manual), `ha-sa-maint-sched` (cron `*/15 * * * *`, window `00:00-23:59`) |
+| Blob | account `vlitehablob121346b476`, containers `maintenance-data` + `maintenance-coordination`, only under `ha/standalone/ha-sa-46b476/tenant/` and `ha/standalone/ha-sa-46b476/control/` |
+| NFS | the fixture's OWN share (`-NfsShareName`) in `vlitehanfs121246b476` and its OWN environment storage mapping (`-NfsStorageName`) |
+| Local | `<OutDir>`, the key directory, `tokens.txt`, evidence dir |
+
+Retained and never modified:
+
+- the environment;
+- UAMI `ha-maint-live-46b476`;
+- the ACR and storage accounts;
+- the existing `maintenance-qualification` share and `maintenance-nfs` mapping
+  (`prepare.ps1` refuses both);
+- the completed `ha-maint-nfs-46b476` Job;
+- all production resources.
+
+Cleanup deletes the inventoried apps, Jobs, Blob prefixes, the owned mapping
+and the owned share as resources. Never clear or repurpose share-root contents
+of any other share.
+
+### Prerequisites
+
+1. `az containerapp env show`: `properties.defaultDomain`, `location`,
+   `vnetConfiguration.infrastructureSubnetId`.
+2. Parent provisions a NEW NFS share in `vlitehanfs121246b476` plus a NEW
+   environment storage mapping. The share root must be empty and owned by
+   `10001:10001` (image user); `bootstrap.sh init` refuses otherwise.
+3. Fresh Blob prefixes. A rerun needs a new `DeploymentId`, new app/Job names
+   and new prefixes in `config.psd1`. A second writer against an existing
+   authority is refused (`writer_authority_claimed`), by design.
+4. Private keys (never commit; delete after):
+   `vlite-server gateway-keygen --kid ha-sa-k1 --generation 1 --signing-key-out <keys>\sk --public-bundle-out <keys>\pk.json`
+5. Render (OutDir must not exist; it holds secret values):
+
+```
+pwsh -File prepare.ps1 -Image <registry/vlite-s8@sha256:...> -Location <loc> -SubnetId <subnetId> `
+  -EnvironmentDomain <defaultDomain> -SigningKeyFile <keys>\sk -PublicKeyBundleFile <keys>\pk.json `
+  -NfsShareName <owned share> -NfsStorageName <owned mapping> -OutDir <new private dir> [-RepoRoot <pinned checkout>]
+```
+
+Outputs:
+
+- `driver.psd1`;
+- `writer.json`, `reader.json`, `gateway.json`;
+- `boot-init.json`, `boot-route.json`;
+- `fixture.json` (inventory, URLs, prefixes, revision).
+
+Offline refusals verified:
+
+- the existing share or mapping name;
+- invalid share or mapping names;
+- an existing OutDir;
+- unequal audiences;
+- protected production names.
+
+### Sequence
+
+`$rg='vlite-ha-delivery-1212-46b476'; $o=<OutDir>; $ha=<repo>\deploy\azure-container-apps\ha`
+
+1. **Bootstrap.** `az containerapp job create -g $rg -n ha-sa-boot-init --yaml $o\boot-init.json`, then
+   start it and wait for Succeeded. Save the single `VLITE_FIXTURE_TOKENS {...}`
+   log line to a private `tokens.txt`.
+2. **Writer.** `az containerapp create -g $rg -n ha-sa-w-46b476 --yaml $o\writer.json`.
+   It is ready when `maintenance-driver.ps1 -Step status` shows head epoch 1.
+3. **Route.** Create and start `ha-sa-boot-route`; expect `VLITE_FIXTURE_ROUTED`
+   with the reader URL (read_routing `readers`).
+4. **Reader, then gateway.** Create both from `reader.json` and `gateway.json`. The reader log must
+   show `reader_apply_enrolled`, then `reader_apply_applied`.
+5. **Data.** `pwsh -File assert.ps1 -GatewayUrl <gatewayUrl> -TokensFile tokens.txt -StateDir <evidence>`
+   with `-Phase seed`, then `-Phase churn`, then `-Phase reader -Round 1`.
+6. **Manual maintenance.** Run `pwsh -File $ha\maintenance-driver.ps1 -ConfigPath $o\driver.psd1 -Execute -Step ...`,
+   using one `-OperationId <32 lowercase hex>` for the whole cycle:
+   - `status` (record epoch E and revision R);
+   - `freeze -ExpectedEpoch E -ExpectedRevision R`;
+   - `stop-writer`;
+   - `run`;
+   - `start-writer`;
+   - `finalize`.
+   Omit `-Execute` to print each command first. The abort path is `abort`,
+   which resumes the original source after an aborted stop. Save the
+   `finalize` output: its journal must be `finalized` with positive
+   `reclaimed_bytes`.
+7. **Verify.** Run `assert.ps1 -Phase verify -Round 1`, then `-Phase reader -Round 2 -MinReaderEpoch <new epoch>`.
+   Also record:
+   - reader `restartCount` unchanged;
+   - reader log `reader_apply_rollover` (not `..._refused`);
+   - `driver -Step observe`.
+8. **Scheduled maintenance.**
+   1. Run `assert.ps1 -Phase churn -Round 2`.
+   2. Run `driver -Step schedule -Execute`, which creates `ha-sa-maint-sched`.
+   3. Wait for one execution with `{"scheduled":"started","stage":"finalized"}`
+      and positive reclaimed bytes.
+   4. Run `verify -Round 2`, then `reader -Round 3 -MinReaderEpoch <new epoch>`.
+   5. Run `driver -Step unschedule -Execute`.
+
+## RBAC boundary
+
+- **Scheduled Job (`ha-sa-maint-sched`):** makes no ARM calls. It uses the
+  Blob freeze/handoff, NFS file locking (`<db>.maintenance.lock`) and ACA's
+  automatic restart of the frozen writer. Its UAMI needs only:
+  - AcrPull;
+  - Storage Blob Data Contributor on the archive/coordination containers;
+  - the NFS mount.
+  Do NOT grant it Container Apps or RG roles.
+- **Manual cycle:** only the operator running `maintenance-driver.ps1` needs ARM
+  actions:
+  - `Microsoft.App/containerApps/read` and `write` (stop/start, revision
+    deactivate/activate);
+  - `Microsoft.App/jobs/read`, `write`, `start/action` and
+    `executions/read`;
+  - `Microsoft.App/managedEnvironments/join/action`.
+  All of these are scoped to the fixture RG and given to the operator
+  principal, not the workload UAMI. The parent alone grants any such role.
+
+## Deviations (do not over-claim)
+
+- **Shared identity:** one shared UAMI serves every role (writer, reader,
+  gateway, Jobs).
+- **Reader control access:** the reader's control access is the operator
+  control target bound to the reader client. This is NOT DD-009 reader
+  permission or a store-bound projection.
+- **Not freshness proof:** this run is not production serving-freshness proof,
+  and does not activate DD-009 tenant readiness.
+- **Audience:** `ReaderAudience` must equal `WriterAudience`.
+- **Restart stand-in:** local runs replace ACA's restart with a restart loop and
+  use loopback http.
+- **Not proved here:** storage or host power loss, cross-host failover,
+  standalone ACA restart semantics (until the ACA run passes), the final
+  integrated image, and any production schedule (none is authorized).
+- **Dashboard sessions:** they do not survive a writer restart (documented, not
+  asserted).

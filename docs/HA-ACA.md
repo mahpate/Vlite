@@ -1932,6 +1932,41 @@ Revoking the configured read-only token persists in
 `<admin dir>/read-only-token-revocations.json` (SHA-256 of the token), so an
 unchanged token configuration stays revoked after any restart.
 
+### Standalone writer/reader fixture
+
+`deploy/azure-container-apps/ha/standalone-fixture/` (see its `README.md`)
+renders one synthetic tenant from the production templates:
+- a writer app on its own NFS share;
+- a reader app;
+- a gateway;
+- the manual and scheduled maintenance Jobs.
+
+It is TEST-only.
+
+`local-topology.py` runs that complete topology as local processes against
+Azurite. It drives traffic through the gateway across a manual cycle and a
+scheduled cycle (epoch 1→2→3). Each cycle must finalize its journal and
+reclaim at least 64 KiB. The checks are:
+- scoped credentials, revocation and admin state stay unchanged;
+- deleted ids stay deleted;
+- the reader answers every reader-phase read itself, at the new epoch, which
+  the reader-only `x-vlite-*` headers prove;
+- the gateway never falls back from the reader;
+- the gateway and reader are never restarted.
+
+Gateway reads that follow a write may reach a reader that has not yet applied
+it. That reader lag is bounded by the reader staleness limit, so the fixture
+retries those reads for a bounded time and records `consistency_retries`.
+
+The scheduled Job makes no ARM calls and needs no Container Apps role. Only
+the operator who runs `maintenance-driver.ps1` needs ARM actions.
+
+Known deviations:
+- one shared identity;
+- the reader uses the operator control target, not DD-009 reader permission;
+- no serving-freshness proof;
+- a standalone ACA run is still to be executed.
+
 ## Writer and reader refusal codes
 
 The HTTP column gives the `ApiError` status, not a promise of an HTTP response:

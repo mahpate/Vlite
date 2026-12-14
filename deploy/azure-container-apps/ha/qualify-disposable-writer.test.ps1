@@ -7908,6 +7908,9 @@ try {
     $hwStepJobs = "$provider/Microsoft.App/jobs/vha-s8-$runId-drv-*"
     function Invoke-HwStop([string]$Label, [scriptblock]$Change, [string]$Message, $Inputs = $e3Manifest, [switch]$Live, [scriptblock]$Restore = { param($Arm, $World) },
         [int]$PollSeconds = 1, [scriptblock]$Gate = $null) {
+        # The section itself can outlast the hour (9efcff53's run refused h-wiring D6 as stale), so each case measures it
+        # from its own start.
+        Update-HwCreatedAt @($Inputs)
         $arm = New-VLiteS8FakeArm
         Add-VLiteS8FakeArmItem $arm $registryId 'Microsoft.ContainerRegistry/registries' @{ name = "vhas8${runId}acr"; location = 'westus2'
             tags = $hwAcrTags; properties = @{ loginServer = $login } }
