@@ -460,6 +460,15 @@ impl Profile {
                     {
                         template.remove("volumes");
                     }
+                    // The template's non-secret projection-witness binding
+                    // (exact names, string values); `reader_inputs` checks
+                    // their values. Anything else still meets the screen.
+                    if let Some(env) = body
+                        .pointer_mut("/properties/template/containers/0/env")
+                        .and_then(Value::as_array_mut)
+                    {
+                        env.retain(|entry| !projection_binding(entry));
+                    }
                 }
             }
         }
@@ -1175,15 +1184,38 @@ pub(super) fn secret_drift(desired: Option<&Value>, found: &Value) -> bool {
     seen != want
 }
 
+/// The reader template's non-secret projection-witness binding variables
+/// (`secret_projection`), in the order `New-VLiteHaAppTemplate` emits them.
+pub(super) const READER_PROJECTION_ENV: [&str; 4] = [
+    crate::server::secret_projection::ENV_DEPLOYMENT_ID,
+    crate::server::secret_projection::ENV_APP_NAME,
+    crate::server::secret_projection::ENV_ROLE,
+    crate::server::secret_projection::ENV_GENERATION,
+];
+
+/// An env entry that is exactly `{name: <binding variable>, value: <string>}`.
+fn projection_binding(entry: &Value) -> bool {
+    entry.as_object().is_some_and(|map| {
+        map.len() == 2
+            && map.get("value").is_some_and(Value::is_string)
+            && map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| READER_PROJECTION_ENV.contains(&name))
+    })
+}
+
 /// The exact secret names a reader body declaring the reader layout needs:
-/// its generation's projections plus each `secretRef` its containers' `env`
-/// names. `None` for a body without the layout (or an invalid one).
+/// its generation's projections, its startup token's secret if it declares
+/// the token volume, plus each `secretRef` its containers' `env` names.
+/// `None` for a body without the layout (or an invalid one).
 pub(super) fn reader_secret_names(desired: &Value) -> Option<BTreeSet<String>> {
     let delivery = reader_delivery(desired).ok()??;
     let mut want: BTreeSet<String> = delivery
         .projections
         .into_iter()
         .map(|(name, _)| name)
+        .chain(delivery.token)
         .collect();
     let containers = desired
         .pointer("/properties/template/containers")
@@ -1199,9 +1231,10 @@ pub(super) fn reader_secret_names(desired: &Value) -> Option<BTreeSet<String>> {
     Some(want)
 }
 /// The reader delivery slice (offline): the reader layout that
-/// `deploy/azure-container-apps/ha/templates.ps1` generated before W-AUTH
-/// (batch 74). [`reader_delivery`] refuses the current template's, which
-/// adds the startup token's volume and mount (R-WAUTH-READER-ADOPTION).
+/// `deploy/azure-container-apps/ha/templates.ps1` generates. Before W-AUTH
+/// (batch 74) it had only these projections; the current template adds the
+/// startup token's own Secret volume ([`reader_token_layout`],
+/// R-WAUTH-READER-ADOPTION), never one of these projections.
 /// Each projection is an existing ACA secret `<prefix>-g<N>` (all of one
 /// generation `N`) projected as `<file>` under [`READER_SECRET_MOUNT`], in
 /// this order: the order `New-VLiteHaAppTemplate` emits
@@ -1230,21 +1263,32 @@ pub(super) fn secret_name(name: &str) -> bool {
 }
 
 /// Whether `generation` is a supported reader secret generation: `N >= 1`
-/// whose every projection name `<prefix>-g<N>` is a [`secret_name`]. An
-/// oversized generation is refused, never truncated or renamed.
+/// whose every projection name `<prefix>-g<N>`, and the startup token's
+/// `backend-token-g<N>`, is a [`secret_name`]. An oversized generation is
+/// refused, never truncated or renamed.
 pub(super) fn reader_generation(generation: u64) -> bool {
     generation >= 1
         && READER_PROJECTIONS
             .iter()
-            .all(|(prefix, _)| secret_name(&format!("{prefix}-g{generation}")))
+            .map(|(prefix, _)| *prefix)
+            .chain([READER_TOKEN_PREFIX])
+            .all(|prefix| secret_name(&format!("{prefix}-g{generation}")))
 }
 /// Where the secret volume is mounted.
 pub(super) const READER_SECRET_MOUNT: &str = "/run/vlite";
 /// Where the replica-local EmptyDir is mounted: the follower directory.
 pub(super) const READER_DATA_MOUNT: &str = "/data";
+/// The current template's startup token (W-AUTH): the ACA secret
+/// `backend-token-g<N>` projected alone as [`READER_TOKEN_FILE`] by its own
+/// Secret volume, outside [`READER_SECRET_MOUNT`] and so outside every
+/// projection digest and readiness witness.
+pub(super) const READER_TOKEN_PREFIX: &str = "backend-token";
+pub(super) const READER_TOKEN_MOUNT: &str = "/run/vlite-token";
+pub(super) const READER_TOKEN_FILE: &str = "/run/vlite-token/backend.token";
 const CONFIG_VOLUME: &str = "vlite-config";
+const TOKEN_VOLUME: &str = "vlite-token";
 const DATA_VOLUME: &str = "vlite-data";
-const DELIVERY: &str = "a reader profile may declare only its owned app's replica-local EmptyDir and one generation of the reader layout's ACA secret file projections";
+const DELIVERY: &str = "a reader profile may declare only its owned app's replica-local EmptyDir, one generation of the reader layout's ACA secret file projections and, optionally, that generation's startup token volume";
 
 /// A reader app's declared delivery: which existing ACA secret each
 /// projected file names. A declaration only: it is not qualified
@@ -1256,27 +1300,58 @@ pub(super) struct Delivery {
     pub(super) generation: u64,
     /// `(secret reference, absolute projected path)`, in layout order.
     pub(super) projections: Vec<(String, String)>,
+    /// The startup token's secret (`backend-token-g<N>`, at
+    /// [`READER_TOKEN_FILE`]) when the body declares the current template's
+    /// token volume ([`reader_token_layout`]); never one of `projections`.
+    pub(super) token: Option<String>,
 }
 
-/// The reader layout's `(volumes, volumeMounts)` at `generation`: the one
-/// declaration [`reader_delivery`] accepts (ha-reader-profile-generation).
+/// The pre-W-AUTH reader layout's `(volumes, volumeMounts)` at
+/// `generation` (ha-reader-profile-generation): the projections and the
+/// EmptyDir; the token then comes from `VLITE_AUTH_TOKEN`.
 pub(super) fn reader_layout(generation: u64) -> (Value, Value) {
+    layout(generation, false)
+}
+
+/// The current template's reader layout at `generation`
+/// (R-WAUTH-READER-ADOPTION): [`reader_layout`] with the startup token's
+/// Secret volume and mount between the projections and the EmptyDir.
+pub(super) fn reader_token_layout(generation: u64) -> (Value, Value) {
+    layout(generation, true)
+}
+
+fn layout(generation: u64, token: bool) -> (Value, Value) {
     let secrets: Vec<Value> = READER_PROJECTIONS
         .iter()
         .map(|(prefix, file)| {
             serde_json::json!({"secretRef": format!("{prefix}-g{generation}"), "path": file})
         })
         .collect();
-    (
-        serde_json::json!([
-            {"name": CONFIG_VOLUME, "storageType": "Secret", "secrets": secrets},
-            {"name": DATA_VOLUME, "storageType": "EmptyDir"}
-        ]),
-        serde_json::json!([
-            {"volumeName": CONFIG_VOLUME, "mountPath": READER_SECRET_MOUNT},
-            {"volumeName": DATA_VOLUME, "mountPath": READER_DATA_MOUNT}
-        ]),
-    )
+    let mut volumes = vec![serde_json::json!(
+        {"name": CONFIG_VOLUME, "storageType": "Secret", "secrets": secrets}
+    )];
+    let mut mounts = vec![serde_json::json!(
+        {"volumeName": CONFIG_VOLUME, "mountPath": READER_SECRET_MOUNT}
+    )];
+    if token {
+        let file = READER_TOKEN_FILE
+            .strip_prefix(READER_TOKEN_MOUNT)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .expect("token file is under its mount");
+        volumes.push(serde_json::json!({
+            "name": TOKEN_VOLUME,
+            "storageType": "Secret",
+            "secrets": [{"secretRef": format!("{READER_TOKEN_PREFIX}-g{generation}"), "path": file}]
+        }));
+        mounts.push(serde_json::json!(
+            {"volumeName": TOKEN_VOLUME, "mountPath": READER_TOKEN_MOUNT}
+        ));
+    }
+    volumes.push(serde_json::json!({"name": DATA_VOLUME, "storageType": "EmptyDir"}));
+    mounts.push(serde_json::json!(
+        {"volumeName": DATA_VOLUME, "mountPath": READER_DATA_MOUNT}
+    ));
+    (Value::Array(volumes), Value::Array(mounts))
 }
 
 /// The reader layout's `(volumes, volumeMounts)` at `generation`.
@@ -1291,13 +1366,18 @@ pub(super) fn delivery_for_test(generation: u64) -> (Value, Value) {
 /// `ha/test.ps1` fixture configuration, `properties.template.volumes` and the
 /// container's `volumeMounts` through `ConvertTo-Json -Compress`. Names and
 /// paths only: the generator's secret values are never part of the layout.
-/// The current template adds the startup token's Secret volume, `vlite-token`
-/// at `/run/vlite-token`, and [`reader_delivery`] refuses that layout
-/// (R-WAUTH-READER-ADOPTION).
+/// The current template's layout is [`GENERATED_READER_TEMPLATE`].
 #[cfg(test)]
 pub(super) const GENERATED_READER_VOLUMES: &str = r#"[{"name":"vlite-config","storageType":"Secret","secrets":[{"path":"archive-target.json","secretRef":"archive-target-g7"},{"path":"trust.json","secretRef":"backend-trust-g7"},{"path":"control-target.json","secretRef":"control-target-g7"},{"path":"reader.json","secretRef":"reader-config-g7"},{"path":"public-keys.json","secretRef":"verify-g7"}]},{"name":"vlite-data","storageType":"EmptyDir"}]"#;
 #[cfg(test)]
 pub(super) const GENERATED_READER_MOUNTS: &str = r#"[{"volumeName":"vlite-config","mountPath":"/run/vlite"},{"volumeName":"vlite-data","mountPath":"/data"}]"#;
+/// The current `New-VLiteHaReaderTemplate` output (names and paths only) at
+/// `SecretGeneration = 7`: volumes, mounts, args, env and secret names.
+/// `ha/test.ps1` regenerates the template and compares it with this file,
+/// so the Rust reader inputs are tested against the actual generator.
+#[cfg(test)]
+pub(super) const GENERATED_READER_TEMPLATE: &str =
+    include_str!("../../../tests/fixtures/ha/reader-template-g7.json");
 
 /// The reader delivery slice: `None` if `body` declares no `volumes` or
 /// `volumeMounts` at all; the [`Delivery`] if it declares exactly the
@@ -1343,13 +1423,16 @@ pub(super) fn reader_delivery(body: &Value) -> Result<Option<Delivery>, ApiError
         .filter(|n| reader_generation(*n))
         .ok_or_else(refuse)?;
     // Raw values, not `declarations`' null-stripped ones: the retained body
-    // must state the layout exactly.
-    let (volumes, mounts) = reader_layout(generation);
-    if body.pointer("/properties/template/volumes") != Some(&volumes)
-        || body.pointer("/properties/template/containers/0/volumeMounts") != Some(&mounts)
-    {
-        return Err(refuse());
-    }
+    // must state one layout exactly.
+    let volumes_now = body.pointer("/properties/template/volumes");
+    let mounts_now = body.pointer("/properties/template/containers/0/volumeMounts");
+    let token = [false, true]
+        .into_iter()
+        .find(|token| {
+            let (volumes, mounts) = layout(generation, *token);
+            volumes_now == Some(&volumes) && mounts_now == Some(&mounts)
+        })
+        .ok_or_else(refuse)?;
     let projections = READER_PROJECTIONS
         .iter()
         .map(|(prefix, file)| {
@@ -1362,6 +1445,7 @@ pub(super) fn reader_delivery(body: &Value) -> Result<Option<Delivery>, ApiError
     Ok(Some(Delivery {
         generation,
         projections,
+        token: token.then(|| format!("{READER_TOKEN_PREFIX}-g{generation}")),
     }))
 }
 

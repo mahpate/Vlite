@@ -1,0 +1,52 @@
+{
+  "description": "Names and paths only: New-VLiteHaReaderTemplate (deploy/azure-container-apps/ha/templates.ps1) at SecretGeneration 7 with the ha/test.ps1 fixture configuration. ha/test.ps1 regenerates and compares it; tenant_provisioning reader tests resolve it (R-WAUTH-READER-ADOPTION). No secret value is recorded.",
+  "app_name": "test-reader",
+  "deployment_id": "test-ha",
+  "volumes": [
+    {
+      "name": "vlite-config",
+      "storageType": "Secret",
+      "secrets": [
+        {"secretRef": "archive-target-g7", "path": "archive-target.json"},
+        {"secretRef": "backend-trust-g7", "path": "trust.json"},
+        {"secretRef": "control-target-g7", "path": "control-target.json"},
+        {"secretRef": "reader-config-g7", "path": "reader.json"},
+        {"secretRef": "verify-g7", "path": "public-keys.json"}
+      ]
+    },
+    {
+      "name": "vlite-token",
+      "storageType": "Secret",
+      "secrets": [{"secretRef": "backend-token-g7", "path": "backend.token"}]
+    },
+    {"name": "vlite-data", "storageType": "EmptyDir"}
+  ],
+  "volumeMounts": [
+    {"volumeName": "vlite-config", "mountPath": "/run/vlite"},
+    {"volumeName": "vlite-token", "mountPath": "/run/vlite-token"},
+    {"volumeName": "vlite-data", "mountPath": "/data"}
+  ],
+  "args": [
+    "/data/reader-a/database.vlite",
+    "--serve-mode", "reader",
+    "--bind", "0.0.0.0:8080",
+    "--allow-remote",
+    "--gateway-trust-file", "/run/vlite/trust.json",
+    "--token-file", "/run/vlite-token/backend.token",
+    "--reader-apply-file", "/run/vlite/reader.json"
+  ],
+  "env": [
+    {"name": "VLITE_HA_PROJECTION_DEPLOYMENT_ID", "value": "test-ha"},
+    {"name": "VLITE_HA_PROJECTION_APP_NAME", "value": "test-reader"},
+    {"name": "VLITE_HA_PROJECTION_ROLE", "value": "reader"},
+    {"name": "VLITE_HA_PROJECTION_GENERATION", "value": "7"}
+  ],
+  "secrets": [
+    "archive-target-g7",
+    "backend-trust-g7",
+    "control-target-g7",
+    "reader-config-g7",
+    "verify-g7",
+    "backend-token-g7"
+  ]
+}

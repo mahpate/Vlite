@@ -200,6 +200,18 @@ impl SecretProjection {
         Ok(Self { files, ..self })
     }
 
+    /// The binding a declared environment states (`get` returns the value of
+    /// a binding variable it sets), checked exactly as [`Self::from_env`]
+    /// checks the process's: reader profile admission
+    /// (R-WAUTH-READER-ADOPTION). Returns `(deployment, app, role,
+    /// generation)`; `None` when no variable is set.
+    pub(crate) fn declared(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<(String, String, &'static str, u32)>, String> {
+        Self::from_vars(|name| get(name).map(OsString::from), PathBuf::from(MOUNT))
+            .map(|binding| binding.map(|b| (b.deployment_id, b.app_name, b.role, b.generation)))
+    }
+
     /// Public gateway `/ready` must not expose a fingerprint of its secret files.
     pub(super) fn ready_report(&self) -> Result<Option<Value>, ApiError> {
         if self.role == "gateway" {

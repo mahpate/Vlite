@@ -887,7 +887,8 @@ impl Arm for ArmClient {
     /// (`reader_secret_source_unproven`), with nothing staged or sent,
     /// unless this adapter has a reader token source and is bound, `app` is
     /// a mapped bound app declaring the reader layout, `token_ref` is one of
-    /// its env secret references (not a projection), the staged names are
+    /// its env secret references (not a projection) or, for the current
+    /// layout, exactly its startup token volume's secret, the staged names are
     /// exactly the body's declared ones ([`aca::reader_secret_names`]), and
     /// every file's bytes are UTF-8 matching its digest. No error repeats a
     /// value.
@@ -916,6 +917,10 @@ impl Arm for ArmClient {
             .iter()
             .any(|(name, _)| name == token_ref)
             || !want.contains(token_ref)
+            || delivery
+                .token
+                .as_deref()
+                .is_some_and(|token| token != token_ref)
         {
             return Err(reader_source_refused());
         }

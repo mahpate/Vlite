@@ -570,6 +570,36 @@ $readerArgs = $reader.properties.template.containers[0].args -join ' '
 Assert ($reader.properties.template.containers[0].args[0] -ceq '/data/reader-a/database.vlite') 'Reader positional path is not slot A.'
 Assert ($readerArgs -match '--reader-apply-file /run/vlite/reader.json$') 'Reader apply contract missing.'
 Assert ($readerArgs -notmatch '--(create|durability|group-commit|admin|grpc|ann-snapshot)') 'Reader has prohibited flags.'
+# The Rust reader inputs resolve this shared fixture (R-WAUTH-READER-ADOPTION); it must stay the generated layout.
+$readerFixture = Get-Content -Raw -LiteralPath (Join-Path $repo 'tests/fixtures/ha/reader-template-g7.json') |
+    ConvertFrom-Json -AsHashtable
+$readerContainer = $reader.properties.template.containers[0]
+function ConvertTo-SortedJson($Value) {
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $keys = @($Value.Keys | Sort-Object -CaseSensitive)
+        return '{' + (@($keys | ForEach-Object { (ConvertTo-Json -InputObject ([string]$_) -Compress) + ':' + (ConvertTo-SortedJson $Value[$_]) }) -join ',') + '}'
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $table = [ordered]@{}; foreach ($p in $Value.PSObject.Properties) { $table[$p.Name] = $p.Value }
+        return ConvertTo-SortedJson $table
+    }
+    if ($Value -is [string]) { return ConvertTo-Json -InputObject $Value -Compress }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        return '[' + (@($Value | ForEach-Object { ConvertTo-SortedJson $_ }) -join ',') + ']'
+    }
+    return ConvertTo-Json -InputObject $Value -Compress
+}
+foreach ($pair in @(
+    @('volumes', $reader.properties.template.volumes), @('volumeMounts', $readerContainer.volumeMounts),
+    @('args', $readerContainer.args), @('env', $readerContainer.env),
+    @('secrets', @($reader.properties.configuration.secrets.name))
+)) {
+    $actual = ConvertTo-SortedJson @($pair[1])
+    $expected = ConvertTo-SortedJson @($readerFixture[$pair[0]])
+    Assert ($actual -ceq $expected) "Reader $($pair[0]) differs from tests/fixtures/ha/reader-template-g7.json: $actual"
+}
+Assert ($reader.name -ceq $readerFixture.app_name -and $config.DeploymentId -ceq $readerFixture.deployment_id) 'Reader fixture binding differs.'
 foreach ($role in @('Gateway', 'Writer', 'Reader')) {
     $template = $templates[$role]
     $props = $template.properties

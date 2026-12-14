@@ -10370,7 +10370,7 @@ mod epic_008 {
     // exactly the reader layout's EmptyDir and one secret generation.
 
     const STORAGE: &str = "a reader profile must not name environment storage";
-    const MOUNTS: &str = "a reader profile may declare only its owned app's replica-local EmptyDir and one generation of the reader layout's ACA secret file projections";
+    const MOUNTS: &str = "a reader profile may declare only its owned app's replica-local EmptyDir, one generation of the reader layout's ACA secret file projections and, optionally, that generation's startup token volume";
     const ONE_APP: &str = "a reader profile owns exactly one app";
     const SEED_CONFIG: &str = "a reader profile must not specify seed configuration";
 
@@ -10581,8 +10581,9 @@ mod epic_008 {
 
     /// The layout `New-VLiteHaReaderTemplate` generated before W-AUTH (batch
     /// 74; projections in its `Sort-Object` order) is the accepted one, byte
-    /// for byte. The current template's startup-token volume and mount are
-    /// refused (R-WAUTH-READER-ADOPTION).
+    /// for byte. The current template adds its startup-token volume and
+    /// mount (`aca::reader_token_layout`, R-WAUTH-READER-ADOPTION), pinned to
+    /// `tests/fixtures/ha/reader-template-g7.json` in reader_inputs tests.
     #[test]
     fn the_generated_reader_template_layout_is_the_accepted_layout() {
         let volumes: Value = serde_json::from_str(aca::GENERATED_READER_VOLUMES).unwrap();

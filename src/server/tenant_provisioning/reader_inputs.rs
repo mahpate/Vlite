@@ -525,7 +525,7 @@ fn resolve_profile(
         return Err(mismatch("the reader profile names another environment"));
     }
     let body = &bodies[&doc.reader_app_id];
-    let process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
+    let mut process = app(body, &doc, scaling.min_replicas, scaling.max_replicas)?;
     let resource_id = identity(body)?;
     let (files, client_id, staleness_bound_ms) = files(&doc, &process, archive, bound, verified)?;
     let identity = Identity {
@@ -544,6 +544,28 @@ fn resolve_profile(
     let delivery = aca::reader_delivery(body)?.ok_or_else(|| {
         undelivered("the reader app must declare the reader layout that projects its files")
     })?;
+    match (process.token_file, &delivery.token) {
+        (true, Some(token)) => process.token_secret_ref = token.clone(),
+        (false, None) => {}
+        (true, None) => {
+            return Err(undelivered(
+                "the reader's --token-file needs the reader layout's startup token volume",
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(role_unsafe(
+                "the reader layout's startup token volume needs --token-file and no VLITE_AUTH_TOKEN",
+            ));
+        }
+    }
+    if let Some((app, generation)) = &process.binding {
+        let owned = doc.reader_app_id.rsplit('/').next().unwrap_or_default();
+        if !app.eq_ignore_ascii_case(owned) || u64::from(*generation) != delivery.generation {
+            return Err(mismatch(
+                "the reader's projection binding must name its own app and its delivered secret generation",
+            ));
+        }
+    }
     if delivery
         .projections
         .iter()
@@ -919,8 +941,16 @@ pub(super) struct Spec {
     /// The one generation `N >= 1` of the existing `<prefix>-g<N>` secrets
     /// the reader layout projects ([`aca::READER_PROJECTIONS`]).
     pub(super) generation: u64,
-    /// The existing ACA secret `VLITE_AUTH_TOKEN` references.
+    /// The existing ACA secret holding the reader's startup token: what
+    /// `VLITE_AUTH_TOKEN` references, or with `projection_deployment_id`
+    /// exactly the layout's `backend-token-g<N>`.
     pub(super) token_secret_ref: String,
+    /// `Some(deployment ID)` emits the current template's form
+    /// (R-WAUTH-READER-ADOPTION): the startup token's own Secret volume and
+    /// `--token-file`, no `VLITE_AUTH_TOKEN`, and the projection-witness
+    /// binding for this deployment, the reader app's name and `generation`.
+    /// `None` emits the pre-W-AUTH form.
+    pub(super) projection_deployment_id: Option<String>,
     pub(super) min_replicas: u32,
     pub(super) max_replicas: u32,
     pub(super) cpu: f64,
@@ -964,9 +994,11 @@ pub(super) struct Generated {
 /// inline secret values, a `command`, HTTP scale rules, extra ingress keys
 /// and shared control-state trust, none of which a reader profile may hold.
 /// This emits only what [`resolve`] accepts: the template's reader command
-/// line and reader layout as they were before W-AUTH (batch 74;
-/// [`aca::reader_layout`]), without the startup token's file, volume and
-/// mount, which [`resolve`] refuses (R-WAUTH-READER-ADOPTION);
+/// line and reader layout, either as they were before W-AUTH (batch 74;
+/// [`aca::reader_layout`], the token from `VLITE_AUTH_TOKEN`) or, with
+/// [`Spec::projection_deployment_id`], as the current template emits them
+/// ([`aca::reader_token_layout`], `--token-file` and the projection-witness
+/// binding; R-WAUTH-READER-ADOPTION);
 /// `managedEnvironmentId` (its spelling, once), the token as a secret
 /// reference, internal ingress, manual scaling and the five projected files,
 /// each at its projected path.
@@ -1001,6 +1033,25 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
         return Err(role_unsafe(
             "the reader token must not reference a projected file's secret",
         ));
+    }
+    if let Some(deployment) = &spec.projection_deployment_id {
+        if spec.token_secret_ref != projected(aca::READER_TOKEN_PREFIX) {
+            return Err(credential_unresolved());
+        }
+        let app = spec.reader_app_id.rsplit('/').next().unwrap_or_default();
+        let generation = spec.generation.to_string();
+        let declared = crate::server::secret_projection::SecretProjection::declared(|name| {
+            aca::READER_PROJECTION_ENV
+                .iter()
+                .zip([deployment.as_str(), app, "reader", &generation])
+                .find(|(key, _)| **key == name)
+                .map(|(_, value)| value.to_owned())
+        });
+        if !matches!(declared, Ok(Some(_))) {
+            return Err(profile_invalid(
+                "the reader's projection binding needs a canonical deployment ID and a lowercase reader app name",
+            ));
+        }
     }
     if spec.min_replicas == 0 || spec.min_replicas > spec.max_replicas {
         return Err(scaling_invalid(
@@ -1059,7 +1110,35 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
     let control_storage = storage_at(bound_at(bound));
     let mut assigned = serde_json::Map::new();
     assigned.insert(spec.identity.resource_id.clone(), serde_json::json!({}));
-    let (volumes, mounts) = aca::reader_layout(spec.generation);
+    let mut args = vec![
+        READER_DATABASE,
+        "--serve-mode",
+        "reader",
+        "--bind",
+        READER_BIND,
+        "--allow-remote",
+        "--gateway-trust-file",
+        trust.as_str(),
+    ];
+    let ((volumes, mounts), env) = match &spec.projection_deployment_id {
+        None => (
+            aca::reader_layout(spec.generation),
+            serde_json::json!([{"name": "VLITE_AUTH_TOKEN", "secretRef": spec.token_secret_ref}]),
+        ),
+        Some(deployment) => {
+            args.extend(["--token-file", aca::READER_TOKEN_FILE]);
+            let app = spec.reader_app_id.rsplit('/').next().unwrap_or_default();
+            let generation = spec.generation.to_string();
+            let values = [deployment.as_str(), app, "reader", &generation];
+            let env: Vec<Value> = aca::READER_PROJECTION_ENV
+                .iter()
+                .zip(values)
+                .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+                .collect();
+            (aca::reader_token_layout(spec.generation), Value::Array(env))
+        }
+    };
+    args.extend(["--reader-apply-file", apply.as_str()]);
     let body = serde_json::json!({
         "location": spec.location,
         "identity": {"type": "UserAssigned", "userAssignedIdentities": assigned},
@@ -1073,13 +1152,8 @@ pub(super) fn generate(spec: &Spec) -> Result<Generated, ApiError> {
                 "containers": [{
                     "name": "vlite",
                     "image": spec.image,
-                    "args": [
-                        READER_DATABASE, "--serve-mode", "reader",
-                        "--bind", READER_BIND, "--allow-remote",
-                        "--gateway-trust-file", trust,
-                        "--reader-apply-file", apply
-                    ],
-                    "env": [{"name": "VLITE_AUTH_TOKEN", "secretRef": spec.token_secret_ref}],
+                    "args": args,
+                    "env": env,
                     "resources": {"cpu": spec.cpu, "memory": spec.memory},
                     "volumeMounts": mounts
                 }],
@@ -1302,7 +1376,13 @@ struct Process {
     database: String,
     apply_file: String,
     trust_file: String,
+    /// From `VLITE_AUTH_TOKEN`'s secret reference, or (with `token_file`)
+    /// from the delivery's startup token volume once that is resolved.
     token_secret_ref: String,
+    /// `--token-file` at [`aca::READER_TOKEN_FILE`] (the current template).
+    token_file: bool,
+    /// The declared projection-witness binding: `(app name, generation)`.
+    binding: Option<(String, u32)>,
 }
 
 /// The container keys a reader may set; anything else (`command`, `Args`
@@ -1361,7 +1441,21 @@ fn app(body: &Value, doc: &ProfileDoc, min: u32, max: u32) -> Result<Process, Ap
         ));
     }
     let (mut process, port) = args(container.get("args"))?;
-    process.token_secret_ref = token(container.get("env"))?;
+    let (reference, binding) = token(container.get("env"))?;
+    process.binding = binding;
+    match (process.token_file, reference) {
+        // The delivery's token volume supplies it (`resolve_profile`).
+        (true, None) => {}
+        (false, Some(reference)) if aca::secret_name(&reference) => {
+            process.token_secret_ref = reference;
+        }
+        (true, Some(_)) => {
+            return Err(role_unsafe(
+                "the reader takes its startup token from exactly one source: the token file or VLITE_AUTH_TOKEN",
+            ));
+        }
+        _ => return Err(credential_unresolved()),
+    }
 
     let ingress = get(body, &["properties", "configuration", "ingress"])?
         .and_then(Value::as_object)
@@ -1411,7 +1505,8 @@ fn args(args: Option<&Value>) -> Result<(Process, u16), ApiError> {
     if database.starts_with('-') {
         return Err(unsafe_args());
     }
-    let (mut mode, mut apply, mut trust, mut bind, mut remote) = (None, None, None, None, false);
+    let (mut mode, mut apply, mut trust, mut bind, mut token_file, mut remote) =
+        (None, None, None, None, None, false);
     let mut rest = rest.iter();
     while let Some(option) = rest.next() {
         let slot = match *option {
@@ -1423,6 +1518,7 @@ fn args(args: Option<&Value>) -> Result<(Process, u16), ApiError> {
             "--reader-apply-file" => &mut apply,
             "--gateway-trust-file" => &mut trust,
             "--bind" => &mut bind,
+            "--token-file" => &mut token_file,
             _ => return Err(unsafe_args()),
         };
         if slot
@@ -1437,6 +1533,10 @@ fn args(args: Option<&Value>) -> Result<(Process, u16), ApiError> {
     else {
         return Err(unsafe_args());
     };
+    // Only the current template's token volume file, never another path.
+    if token_file.is_some_and(|file| file != aca::READER_TOKEN_FILE) {
+        return Err(unsafe_args());
+    }
     let bind: std::net::SocketAddr = bind.parse().map_err(|_| unsafe_args())?;
     if bind.ip().is_loopback() || bind.port() == 0 {
         return Err(role_unsafe(
@@ -1449,18 +1549,32 @@ fn args(args: Option<&Value>) -> Result<(Process, u16), ApiError> {
             apply_file: apply.to_owned(),
             trust_file: trust.to_owned(),
             token_secret_ref: String::new(),
+            token_file: token_file.is_some(),
+            binding: None,
         },
         bind.port(),
     ))
 }
 
-/// The reader's environment: logging only, plus `VLITE_AUTH_TOKEN` from a
-/// platform secret reference (returned). No writer, admin or second token
-/// setting; names compare case-insensitively.
-fn token(env: Option<&Value>) -> Result<String, ApiError> {
+fn credential_unresolved() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "reader_credential_unresolved",
+        "the reader needs its startup token from the reader layout's token file or VLITE_AUTH_TOKEN from a valid container app secret reference",
+    )
+}
+
+/// The reader's environment: logging only, `VLITE_AUTH_TOKEN` from a
+/// platform secret reference (returned, if set), and the template's
+/// non-secret projection-witness binding, all four or none, checked as the
+/// server checks it and naming the reader role (returned as `(app name,
+/// generation)`). No writer, admin or second token setting; names compare
+/// case-insensitively.
+#[allow(clippy::type_complexity)]
+fn token(env: Option<&Value>) -> Result<(Option<String>, Option<(String, u32)>), ApiError> {
     let unsafe_env = || {
         role_unsafe(
-            "the reader environment may set only RUST_LOG, VLITE_SLOW_QUERY_MS and the VLITE_AUTH_TOKEN secret reference, each once",
+            "the reader environment may set only RUST_LOG, VLITE_SLOW_QUERY_MS, the VLITE_AUTH_TOKEN secret reference and the VLITE_HA_PROJECTION_* binding values, each once",
         )
     };
     let entries = match env {
@@ -1470,6 +1584,7 @@ fn token(env: Option<&Value>) -> Result<String, ApiError> {
     };
     let mut names = BTreeSet::new();
     let mut reference = None;
+    let mut binding = BTreeMap::new();
     for entry in entries {
         let entry = entry
             .as_object()
@@ -1485,16 +1600,32 @@ fn token(env: Option<&Value>) -> Result<String, ApiError> {
         match (name, entry.get("value"), entry.get("secretRef")) {
             ("RUST_LOG" | "VLITE_SLOW_QUERY_MS", Some(Value::String(_)), None) => {}
             ("VLITE_AUTH_TOKEN", None, Some(Value::String(r))) => reference = Some(r.clone()),
+            (name, Some(Value::String(value)), None)
+                if aca::READER_PROJECTION_ENV.contains(&name) =>
+            {
+                binding.insert(name, value.clone());
+            }
             _ => return Err(unsafe_env()),
         }
     }
-    reference.filter(|r| aca::secret_name(r)).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "reader_credential_unresolved",
-            "the reader needs VLITE_AUTH_TOKEN from a valid container app secret reference",
-        )
+    let binding = crate::server::secret_projection::SecretProjection::declared(|name| {
+        binding.get(name).cloned()
     })
+    .map_err(|_| {
+        role_unsafe(
+            "the reader's projection binding must set all four VLITE_HA_PROJECTION_* values canonically, or none",
+        )
+    })?;
+    let binding = match binding {
+        None => None,
+        Some((_, app, "reader", generation)) => Some((app, generation)),
+        Some(_) => {
+            return Err(role_unsafe(
+                "the reader's projection binding must name the reader role",
+            ));
+        }
+    };
+    Ok((reference, binding))
 }
 
 // ------------------------------------------------------------ the files
@@ -2321,10 +2452,20 @@ mod tests {
         }
 
         /// Pinned to this case's exact bytes and, where readable, its
-        /// declared bindings, so refusals come from validation.
+        /// declared bindings, so refusals come from validation. The token
+        /// is the layout's startup token secret where the body declares
+        /// one (the current template), else `VLITE_AUTH_TOKEN`'s.
         fn approval(&self) -> Approval {
             let doc: Value = serde_json::from_slice(&self.profile).unwrap_or(Value::Null);
             let field = |name: &str| doc[name].as_str().unwrap_or_default().to_owned();
+            let token = doc["resources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| r["id"] == doc["reader_app_id"])
+                .and_then(|r| aca::reader_delivery(&r["body"]).ok().flatten())
+                .and_then(|d| d.token)
+                .unwrap_or_else(|| TOKEN_REF.into());
             Approval {
                 reader_profile: sha(&self.profile),
                 scaling_rule: sha(&self.scaling),
@@ -2333,7 +2474,7 @@ mod tests {
                 environment_id: field("environment_id"),
                 endpoint: field("endpoint"),
                 audience: field("audience"),
-                token_secret_ref: TOKEN_REF.into(),
+                token_secret_ref: token,
                 delivery: approved_delivery_for_test(&doc),
                 identity: reader_identity(),
             }
@@ -4430,6 +4571,7 @@ mod tests {
             image: image(),
             generation,
             token_secret_ref: TOKEN_REF.into(),
+            projection_deployment_id: None,
             min_replicas: 1,
             max_replicas: 2,
             cpu: 0.5,
@@ -4481,8 +4623,10 @@ mod tests {
     /// store and resolves through the real resolver, bytes and digests
     /// unchanged, with test-only trusted evidence. Its reader layout is
     /// the one `templates.ps1` generated before W-AUTH (batch 74), its
-    /// command line the reader template's then, and the production adapter
-    /// still refuses it: a declaration is not a materialized source.
+    /// command line the reader template's then (a retained legacy contract;
+    /// the current template is `the_current_generated_reader_template_resolves`),
+    /// and the production adapter still refuses it: a declaration is not a
+    /// materialized source.
     #[test]
     fn a_generated_reader_profile_is_retained_and_resolves_strictly() {
         let input = spec(7);
@@ -4592,8 +4736,9 @@ mod tests {
             serde_json::from_str::<Value>(aca::GENERATED_READER_MOUNTS).unwrap()
         );
         // `New-VLiteHaAppTemplate`'s reader arguments before W-AUTH (batch
-        // 74), in its order; the template now adds `--token-file`, which
-        // `args` refuses (R-WAUTH-READER-ADOPTION).
+        // 74), in its order; the current template's `--token-file` form is
+        // generated with `projection_deployment_id`
+        // (`the_current_generated_reader_template_resolves`).
         assert_eq!(
             template["containers"][0]["args"],
             json!([
@@ -4625,6 +4770,369 @@ mod tests {
         .unwrap();
         assert_ne!(g8.profile, generated.profile);
         assert_eq!(generated_case(&g8).run().unwrap().delivery.generation, 8);
+    }
+
+    /// The current reader template (`tests/fixtures/ha/reader-template-g7.json`,
+    /// which `ha/test.ps1` compares with a fresh `New-VLiteHaReaderTemplate`).
+    fn template() -> Value {
+        serde_json::from_str(aca::GENERATED_READER_TEMPLATE).unwrap()
+    }
+
+    /// The fixture's env with its app name replaced by this module's reader
+    /// app's (the binding must name the app it runs as).
+    fn template_env() -> Value {
+        let mut env = template()["env"].clone();
+        for var in env.as_array_mut().unwrap() {
+            if var["name"] == "VLITE_HA_PROJECTION_APP_NAME" {
+                var["value"] = json!("t1-reader");
+            }
+        }
+        env
+    }
+
+    /// The current-template inputs: the startup token's generation secret
+    /// and the fixture's deployment.
+    fn current(generation: u64) -> Spec {
+        Spec {
+            token_secret_ref: format!("backend-token-g{generation}"),
+            projection_deployment_id: Some(template()["deployment_id"].as_str().unwrap().into()),
+            ..spec(generation)
+        }
+    }
+
+    /// The generated profile with its reader container's layout, args and
+    /// env replaced by the fixture's verbatim (app name aside), changed by
+    /// `edit`, as a case whose approval pins the changed bytes.
+    fn template_with(edit: impl FnOnce(&mut Value)) -> Result<Resolved, ApiError> {
+        let generated = generate(&spec(7)).unwrap();
+        let mut doc: Value = serde_json::from_slice(&generated.profile).unwrap();
+        let fixture = template();
+        let body = generated_body(&mut doc);
+        body["properties"]["template"]["volumes"] = fixture["volumes"].clone();
+        let container = &mut body["properties"]["template"]["containers"][0];
+        container["volumeMounts"] = fixture["volumeMounts"].clone();
+        container["args"] = fixture["args"].clone();
+        container["env"] = template_env();
+        edit(&mut doc);
+        Case::new(&doc, &serde_json::from_slice(&generated.scaling).unwrap()).run()
+    }
+
+    fn template_container(doc: &mut Value) -> &mut Value {
+        &mut generated_body(doc)["properties"]["template"]["containers"][0]
+    }
+
+    /// R-WAUTH-READER-ADOPTION: the actual generated reader template (its
+    /// startup token Secret volume, `--token-file` and projection-witness
+    /// binding) resolves strictly, and the generator emits exactly it. The
+    /// token is the layout's `backend-token-g<N>` secret, never a projected
+    /// file's: not in the prepared payload or the approved projection
+    /// digests. Production delivery is still refused.
+    #[test]
+    fn the_current_generated_reader_template_resolves() {
+        let fixture = template();
+        let resolved = template_with(|_| {}).unwrap();
+        assert_eq!(resolved.token_secret_ref, "backend-token-g7");
+        assert_eq!(resolved.delivery.token.as_deref(), Some("backend-token-g7"));
+        assert_eq!(resolved.delivery.generation, 7);
+        let mut names: Vec<&str> = resolved.secrets.iter().map(|s| s.name.as_str()).collect();
+        assert!(!names.contains(&"backend-token-g7"));
+        names.push(&resolved.token_secret_ref);
+        let want: Vec<&str> = fixture["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap())
+            .collect();
+        assert_eq!(names, want);
+        let body = &resolved.profile.bodies()[&reader_app()];
+        assert_eq!(
+            aca::reader_secret_names(body).unwrap(),
+            want.iter().map(|s| s.to_string()).collect()
+        );
+        // The generator emits the template: same layout, args and env.
+        let generated = generate(&current(7)).unwrap();
+        let case = generated_case(&generated);
+        assert!(!case.approval().delivery.contains_key("backend-token-g7"));
+        let doc: Value = serde_json::from_slice(&generated.profile).unwrap();
+        let emitted = doc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(reader_app()))
+            .unwrap();
+        let template = &emitted["body"]["properties"]["template"];
+        let container = &template["containers"][0];
+        assert_eq!(template["volumes"], fixture["volumes"]);
+        assert_eq!(container["volumeMounts"], fixture["volumeMounts"]);
+        assert_eq!(container["args"], fixture["args"]);
+        assert_eq!(container["env"], template_env());
+        let resolved = case.run().unwrap();
+        assert_eq!(resolved.token_secret_ref, "backend-token-g7");
+        let error = super::super::arm::ArmClient::new(
+            resolved.profile.bodies().clone(),
+            crate::server::cloud_backup::azure::IdentitySource::Imds,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.code, "reader_secret_source_unproven");
+        // Another generation is another exact layout and token secret.
+        let g8 = generated_case(&generate(&current(8)).unwrap())
+            .run()
+            .unwrap();
+        assert_eq!(g8.token_secret_ref, "backend-token-g8");
+        // The template naming its fixture app is not this reader's binding.
+        refused(
+            template_with(|doc| {
+                template_container(doc)["env"] = fixture["env"].clone();
+            }),
+            "reader_input_binding_mismatch",
+        );
+        // An approval of the legacy env token does not approve the file.
+        let generated = generate(&current(7)).unwrap();
+        let case = generated_case(&generated);
+        let approval = Approval {
+            token_secret_ref: TOKEN_REF.into(),
+            ..case.approval()
+        };
+        refused(
+            resolve(
+                &case.loaded(),
+                &case.writers,
+                Some(&archive()),
+                Some(&approval),
+            ),
+            "reader_profile_unapproved",
+        );
+    }
+
+    /// Every deviation from the current template's token source, token
+    /// layout or projection binding is refused: two token sources, a file
+    /// without its volume or a volume without its file, another path,
+    /// secret, generation, order or item, and a binding that is partial,
+    /// duplicated, recased, secret-sourced, non-canonical or names another
+    /// role, app or generation. The generator refuses such inputs too.
+    #[test]
+    fn the_current_template_refuses_every_token_or_binding_deviation() {
+        type Edit = Box<dyn FnOnce(&mut Value)>;
+        let env = |edit: fn(&mut Vec<Value>)| -> Edit {
+            Box::new(move |doc: &mut Value| {
+                let env = template_container(doc)["env"].as_array_mut().unwrap();
+                edit(env);
+            })
+        };
+        let binding = |name: &'static str, value: Value| -> Edit {
+            Box::new(move |doc: &mut Value| {
+                for var in template_container(doc)["env"].as_array_mut().unwrap() {
+                    if var["name"] == name {
+                        var["value"] = value.clone();
+                    }
+                }
+            })
+        };
+        let args = |edit: fn(&mut Vec<Value>)| -> Edit {
+            Box::new(move |doc: &mut Value| {
+                edit(template_container(doc)["args"].as_array_mut().unwrap());
+            })
+        };
+        let volumes = |edit: fn(&mut Value)| -> Edit {
+            Box::new(move |doc: &mut Value| {
+                edit(&mut generated_body(doc)["properties"]["template"]["volumes"]);
+            })
+        };
+        let mounts = |edit: fn(&mut Value)| -> Edit {
+            Box::new(move |doc: &mut Value| edit(&mut template_container(doc)["volumeMounts"]))
+        };
+        let drop_token_file = |args: &mut Vec<Value>| {
+            let at = args.iter().position(|a| a == "--token-file").unwrap();
+            args.drain(at..at + 2);
+        };
+        let env_token = |env: &mut Vec<Value>| {
+            env.push(json!({"name": "VLITE_AUTH_TOKEN", "secretRef": "backend-token-g7"}));
+        };
+        let cases: Vec<(&str, Edit, &str)> = vec![
+            ("both sources", env(env_token), "reader_role_unsafe"),
+            (
+                "volume without file",
+                args(drop_token_file),
+                "reader_credential_unresolved",
+            ),
+            (
+                "volume with env token",
+                Box::new(move |doc: &mut Value| {
+                    drop_token_file(template_container(doc)["args"].as_array_mut().unwrap());
+                    env_token(template_container(doc)["env"].as_array_mut().unwrap());
+                }),
+                "reader_role_unsafe",
+            ),
+            (
+                "file without volume",
+                Box::new(|doc: &mut Value| {
+                    let (volumes, mounts) = aca::reader_layout(7);
+                    generated_body(doc)["properties"]["template"]["volumes"] = volumes;
+                    template_container(doc)["volumeMounts"] = mounts;
+                }),
+                "reader_file_undelivered",
+            ),
+            (
+                "other token path",
+                args(|a| {
+                    let at = a.iter().position(|a| a == "--token-file").unwrap();
+                    a[at + 1] = json!("/run/vlite/backend.token");
+                }),
+                "reader_role_unsafe",
+            ),
+            (
+                "token file twice",
+                args(|a| {
+                    a.push(json!("--token-file"));
+                    a.push(json!("/run/vlite-token/backend.token"));
+                }),
+                "reader_role_unsafe",
+            ),
+            (
+                "other token generation",
+                volumes(|v| v[1]["secrets"][0]["secretRef"] = json!("backend-token-g8")),
+                "reader_profile_invalid",
+            ),
+            (
+                "other token secret",
+                volumes(|v| v[1]["secrets"][0]["secretRef"] = json!("reader-admin-token")),
+                "reader_profile_invalid",
+            ),
+            (
+                "projected secret as token",
+                volumes(|v| v[1]["secrets"][0]["secretRef"] = json!("verify-g7")),
+                "reader_profile_invalid",
+            ),
+            (
+                "other token item path",
+                volumes(|v| v[1]["secrets"][0]["path"] = json!("token")),
+                "reader_profile_invalid",
+            ),
+            (
+                "extra token item",
+                volumes(|v| {
+                    let item = v[1]["secrets"][0].clone();
+                    v[1]["secrets"].as_array_mut().unwrap().push(item);
+                }),
+                "reader_profile_invalid",
+            ),
+            (
+                "swapped volumes",
+                volumes(|v| v.as_array_mut().unwrap().swap(1, 2)),
+                "reader_profile_invalid",
+            ),
+            (
+                "other token mount",
+                mounts(|m| m[1]["mountPath"] = json!("/run/vlite/token")),
+                "reader_profile_invalid",
+            ),
+            (
+                "token mount dropped",
+                mounts(|m| {
+                    m.as_array_mut().unwrap().remove(1);
+                }),
+                "reader_profile_invalid",
+            ),
+            (
+                "writer role",
+                binding("VLITE_HA_PROJECTION_ROLE", json!("writer")),
+                "reader_role_unsafe",
+            ),
+            (
+                "other generation",
+                binding("VLITE_HA_PROJECTION_GENERATION", json!("8")),
+                "reader_input_binding_mismatch",
+            ),
+            (
+                "non-canonical generation",
+                binding("VLITE_HA_PROJECTION_GENERATION", json!("07")),
+                "reader_role_unsafe",
+            ),
+            (
+                "other app",
+                binding("VLITE_HA_PROJECTION_APP_NAME", json!("t2-reader")),
+                "reader_input_binding_mismatch",
+            ),
+            (
+                "uppercase app",
+                binding("VLITE_HA_PROJECTION_APP_NAME", json!("T1-READER")),
+                "reader_role_unsafe",
+            ),
+            (
+                "bad deployment",
+                binding("VLITE_HA_PROJECTION_DEPLOYMENT_ID", json!("Test_HA")),
+                "reader_role_unsafe",
+            ),
+            (
+                "partial binding",
+                env(|e| {
+                    e.pop();
+                }),
+                "reader_role_unsafe",
+            ),
+            (
+                "duplicate binding",
+                env(|e| {
+                    let last = e[3].clone();
+                    e.push(last);
+                }),
+                "reader_role_unsafe",
+            ),
+            (
+                "recased binding name",
+                // Unlisted env literals are refused as secret material.
+                env(|e| e[2]["name"] = json!("vlite_ha_projection_role")),
+                "reader_profile_invalid",
+            ),
+            (
+                "secret-sourced binding",
+                env(|e| {
+                    e[2] = json!({"name": "VLITE_HA_PROJECTION_ROLE", "secretRef": "verify-g7"});
+                }),
+                "reader_role_unsafe",
+            ),
+        ];
+        for (name, edit, code) in cases {
+            let error = template_with(edit)
+                .err()
+                .unwrap_or_else(|| panic!("{name} resolved"));
+            assert_eq!(error.code, code, "{name}: {}", error.message);
+        }
+        // The generator refuses the same deviations at the source.
+        for (input, code) in [
+            (
+                Spec {
+                    token_secret_ref: TOKEN_REF.into(),
+                    ..current(7)
+                },
+                "reader_credential_unresolved",
+            ),
+            (
+                Spec {
+                    token_secret_ref: "backend-token-g8".into(),
+                    ..current(7)
+                },
+                "reader_credential_unresolved",
+            ),
+            (
+                Spec {
+                    projection_deployment_id: Some("Test_HA".into()),
+                    ..current(7)
+                },
+                "reader_profile_invalid",
+            ),
+            (
+                Spec {
+                    reader_app_id: format!("{SUB}/containerApps/T1-Reader"),
+                    ..current(7)
+                },
+                "reader_profile_invalid",
+            ),
+        ] {
+            assert_eq!(generate(&input).unwrap_err().code, code);
+        }
     }
 
     /// Inputs the generator cannot turn into the supported shape are

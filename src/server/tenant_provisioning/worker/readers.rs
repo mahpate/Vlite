@@ -596,6 +596,7 @@ mod tests {
             image: format!("example.azurecr.io/vlite@sha256:{}", "a".repeat(64)),
             generation: 1,
             token_secret_ref: TOKEN_REF.into(),
+            projection_deployment_id: None,
             min_replicas: 1,
             max_replicas: 2,
             cpu: 0.5,
