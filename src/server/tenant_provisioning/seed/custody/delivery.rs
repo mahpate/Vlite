@@ -7,34 +7,38 @@
 //! reads absent. A value-free intent is created before the body exists; once
 //! it exists the key is never sent again, only the app is read back.
 //!
-//! No production transport exists: ACA ignores `If-None-Match: *`, so a
-//! pre-read 404 does not make the PUT create-only, and neither a 2xx nor a
-//! listed secret name proves the bytes a writer received or what it runs.
-//! Writer activation stays refused until that provenance evidence exists.
-// Only the Linux admin custody tests reach this path; nothing in production.
-#![cfg_attr(not(all(test, target_os = "linux")), allow(dead_code))]
+//! ACA ignores `If-None-Match: *`, so a pre-read 404 alone does not make the
+//! PUT create-only. The one production transport
+//! ([`crate::server::tenant_provisioning::arm::KeyDelivery`]) therefore holds
+//! the PUT to the operation-bound create contract: the writer must sit at the
+//! operation's bound name inside a live-proven RBAC isolation boundary, the
+//! token must carry the proven actuator, and a found app reads as present
+//! only when ARM records our identity as its creator. Neither a 2xx nor a
+//! listed secret name proves the bytes a writer received or what it runs:
+//! writer activation stays refused until that provenance evidence exists.
 use super::*;
 use crate::server::tenant_provisioning::{archive_target, digest, resource_id};
 use crate::server::unique_json::UniqueJson;
 use reqwest::blocking::Request;
 use reqwest::{Method, Url};
 
-const BASE: &str = "https://management.azure.com";
-const API_VERSION: &str = "2026-07-01";
+pub(in crate::server::tenant_provisioning) const BASE: &str = "https://management.azure.com";
+pub(in crate::server::tenant_provisioning) const API_VERSION: &str = "2026-07-01";
 const INTENT: &str = "writer-key-delivery.json";
 const SCHEMA: &str = "vlite.writer-key-delivery/1";
 
-mod offline {
-    pub trait Recording {}
+/// Seals [`Transport`]: only the bound production adapter and test
+/// recordings implement it.
+pub(in crate::server::tenant_provisioning) mod sealed {
+    pub trait Sealed {}
 }
 #[cfg(all(test, target_os = "linux"))]
-pub(in crate::server::tenant_provisioning) use offline::Recording;
+pub(in crate::server::tenant_provisioning) use sealed::Sealed as Recording;
 
 /// One ARM request for the target writer app. An adapter must authorize only
 /// that app, bound the reply, and never redirect, retry or list secret values.
-/// Only a recording adapter exists until create-only delivery is qualified.
 pub(in crate::server::tenant_provisioning) trait Transport:
-    offline::Recording
+    sealed::Sealed
 {
     fn send(&self, request: Request) -> Result<Reply, ApiError>;
 }
