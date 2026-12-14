@@ -2682,10 +2682,14 @@ fn ready_create(
     clock: Option<&projection::ClockProof>,
     validation: Option<&ValidatorSigner>,
     get_authenticated: impl FnOnce(&reqwest::Url, &str) -> Result<u16, String>,
+    provenance: Option<&seed::custody::delivery::KeyProvenance>,
 ) -> Result<(Proof, Route), ApiError> {
     if intent.kind() != Kind::Create {
         return Err(invalid("only a create operation proves readiness"));
     }
+    let encrypted = aca::Profile::resolve(&ops.load(&intent.operation_id)?)?
+        .seed_key_version()
+        .is_some();
     let bound = match resource_id::parse(writer_app_id) {
         Some((resource_id::Type::ContainerApp, name)) => {
             aca::is_bound_app_name(&intent.operation_id, name)
@@ -2699,6 +2703,13 @@ fn ready_create(
         ));
     }
     let seed = recorded_seed(&ops.journal(&intent.operation_id)?).ok_or_else(seed_unrecorded)?;
+    // An encrypted writer is served only on the key delivered for this
+    // operation's own published seed; an unencrypted one carries none.
+    let provenance = match (encrypted, provenance) {
+        (false, None) => None,
+        (true, Some(p)) if p.binds(&intent.operation_id, writer_app_id, &seed) => Some(p),
+        _ => return Err(seed::custody::delivery::provenance_unproven()),
+    };
     let grant = validator_bound(
         ops,
         publisher.source(),
@@ -2724,7 +2735,19 @@ fn ready_create(
     let projection_generation = publisher
         .publish(&intent.tenant_id, Some(&pending), &wall)?
         .source_generation();
-    let served = Served::fetch(writer_app_id, read_app, get_ready)?;
+    let mut launched = provenance.is_none();
+    let served = Served::fetch(
+        writer_app_id,
+        |id| {
+            let app = read_app(id)?;
+            launched |= matches!((&app, provenance), (Some(app), Some(p)) if p.observed(app));
+            Ok(app)
+        },
+        get_ready,
+    )?;
+    if !launched {
+        return Err(seed::custody::delivery::provenance_unproven());
+    }
     let authenticated = match validation {
         None => false,
         Some(validation) => {

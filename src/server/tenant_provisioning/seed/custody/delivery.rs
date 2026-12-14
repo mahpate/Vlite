@@ -297,6 +297,128 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     }
 }
 
+pub(in crate::server::tenant_provisioning) fn provenance_unproven() -> ApiError {
+    conflict(
+        "seed_key_provenance_unproven",
+        "the encrypted writer's key delivery is not proven bound to its published seed and live app",
+    )
+}
+
+/// What readiness needs of an encrypted create's writer: the recorded key
+/// delivery of exactly this operation, tenant and writer, the seed it binds
+/// still published and verifying for that writer, and the retained launch
+/// the live app must still carry while naming only that key secret. Only
+/// [`provenance`] builds one. It proves the delivered key belongs to the
+/// published seed, never that the seed is installed in the writer's mount
+/// (OD-002) nor which bytes the writer received.
+pub(in crate::server::tenant_provisioning) struct KeyProvenance {
+    operation_id: String,
+    writer: String,
+    body: Value,
+    owner: String,
+    environment: String,
+    secret_name: String,
+    pub(in crate::server::tenant_provisioning) seed: Seed,
+}
+
+impl KeyProvenance {
+    /// This provenance is `operation_id`'s, for writer `writer_app` and
+    /// the journaled `seed`.
+    pub(in crate::server::tenant_provisioning) fn binds(
+        &self,
+        operation_id: &str,
+        writer_app: &str,
+        seed: &Seed,
+    ) -> bool {
+        self.operation_id == operation_id
+            && self.writer.eq_ignore_ascii_case(writer_app)
+            && self.seed == *seed
+    }
+
+    /// The live readback `app` is the delivered writer on its retained
+    /// launch, naming exactly the one key secret.
+    pub(in crate::server::tenant_provisioning) fn observed(&self, app: &Value) -> bool {
+        bound(
+            app,
+            &self.body,
+            &self.writer,
+            &self.owner,
+            &self.environment,
+            &self.secret_name,
+        )
+    }
+}
+
+/// The key provenance of `operation_id`'s writer `writer_app`: `None` for
+/// a create whose seed is unencrypted; for an encrypted one, its recorded
+/// key delivery read back against the retained create and launch and the
+/// published seed handoff (re-verified), else `seed_key_provenance_unproven`
+/// (or the handoff's own verification refusal). Read-only.
+pub(in crate::server::tenant_provisioning) fn provenance(
+    ops: &Operations,
+    handoff: &seed::Handoff,
+    operation_id: &str,
+    writer_app: &str,
+) -> Result<Option<KeyProvenance>, ApiError> {
+    let loaded = ops.load(operation_id)?;
+    let profile = aca::Profile::resolve(&loaded)?;
+    if profile.seed_key_version().is_none() {
+        return Ok(None);
+    }
+    let intent = &loaded.intent;
+    let raw = ops
+        .get(&ops.name(operation_id, INTENT))?
+        .ok_or_else(provenance_unproven)?
+        .0;
+    let record = serde_json::from_slice::<UniqueJson>(&raw)
+        .map_err(|_| provenance_unproven())?
+        .0;
+    let text = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or_default();
+    let writer = text("writer");
+    let body = profile
+        .bodies()
+        .get(writer)
+        .ok_or_else(provenance_unproven)?;
+    let environment = match environments(body)[..] {
+        [one] => one,
+        _ => return Err(provenance_unproven()),
+    };
+    let reference = aca::seed_key_reference(operation_id)?;
+    let secret_name = reference.split_once('@').ok_or_else(provenance_unproven)?.0;
+    if text("schema") != SCHEMA
+        || text("operation_id") != intent.operation_id
+        || text("tenant_id") != intent.tenant_id
+        || text("request_digest") != intent.request_digest
+        || !writer.eq_ignore_ascii_case(writer_app)
+        || text("environment") != environment
+        || text("config_digest") != digest::config_digest(body)
+        || text("secret_name") != secret_name
+    {
+        return Err(provenance_unproven());
+    }
+    let manifest = match seed::published(ops, handoff, operation_id) {
+        Ok(manifest) => manifest,
+        Err(e) if e.code == "seed_handoff_unpublished" => return Err(provenance_unproven()),
+        Err(e) => return Err(e),
+    };
+    if !manifest.destination.writer.eq_ignore_ascii_case(writer)
+        || record.get("seed_lineage") != Some(&json!(manifest.receipt.lineage))
+        || text("seed_digest") != manifest.receipt.database_digest
+        || text("handoff_destination_digest") != manifest.destination_digest
+    {
+        return Err(provenance_unproven());
+    }
+    Ok(Some(KeyProvenance {
+        operation_id: intent.operation_id.clone(),
+        writer: writer.to_owned(),
+        body: body.clone(),
+        owner: format!("{}:{}", aca::OWNER_TAG, intent.tenant_id),
+        environment: environment.to_owned(),
+        secret_name: secret_name.to_owned(),
+        seed: manifest.receipt.seed(),
+    }))
+}
+
 impl Original {
     /// The only value-bearing request: shaped in memory from the retained
     /// body and handed to `arm` once. Never returned, logged or stored.

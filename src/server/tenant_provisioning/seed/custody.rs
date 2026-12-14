@@ -64,8 +64,9 @@ impl Directory {
     }
 
     /// The private `tenant-seeds` staging directory inside the pinned admin
-    /// directory, created owner-only if absent. Seeds staged there sit
-    /// beside the original that seals them and are never exported.
+    /// directory, created owner-only if absent. Seeds are staged there
+    /// beside the original that seals them; an encrypted seed may then be
+    /// published to the seed handoff, but the original is never exported.
     pub(in super::super) fn seeds(&self) -> Result<PathBuf, ApiError> {
         let path = self.path.join("tenant-seeds");
         #[cfg_attr(not(unix), allow(unused_mut))]
