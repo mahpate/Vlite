@@ -46,7 +46,10 @@ let db = Database::open_encrypted(path, &key)?;
   its backups yourself. `inspect_with_key`, `verify_with_key`,
   `backup_with_key`, `restore_with_key` and `compact_with_key` handle
   encrypted files, and the keyless versions return `EncryptionKeyRequired`.
-  Backups stay encrypted.
+  Backups stay encrypted. `drill_with_key` runs the restore drill on an
+  encrypted backup: its scratch restore stays encrypted, gets a fresh lineage,
+  passes the same count, graph and exact self-search probes, and is deleted;
+  a missing, wrong or unneeded key is refused before any scratch file exists.
 - **Sidecars.** ANN snapshots and disk-ANN files are refused
   (`SidecarUnavailable`) because they would hold plaintext vectors; rebuild
   HNSW in memory instead.

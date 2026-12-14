@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 use vlite::{
-    CollectionSettings, CollectionSpec, Database, Error, FormatVersion, Metadata, MetadataValue,
-    maintenance,
+    CollectionSettings, CollectionSpec, CreateOptions, Database, EncryptionKey, Error,
+    FormatVersion, Metadata, MetadataValue, maintenance,
 };
 
 fn fixture(path: &Path) {
@@ -420,6 +420,81 @@ fn drill_restores_probes_and_removes_its_scratch_file() {
         .unwrap();
     assert!(maintenance::drill(&legacy, &workdir).is_err());
     assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0);
+}
+
+#[test]
+fn keyed_drill_probes_an_encrypted_backup_and_refuses_missing_or_wrong_keys() {
+    let directory = tempdir().unwrap();
+    let workdir = directory.path().join("work");
+    fs::create_dir(&workdir).unwrap();
+    let backup = directory.path().join("encrypted.vlite");
+    let key = EncryptionKey::from_bytes([0x4b; 32]);
+    let options = CreateOptions {
+        encryption: Some(key.clone()),
+        ..CreateOptions::default()
+    };
+    let mut db = Database::create_with_options(&backup, 2, options).unwrap();
+    db.put(5, &[1.0, 0.0], b"five").unwrap();
+    db.put(2, &[0.0, 1.0], b"two").unwrap();
+    db.create_collection(
+        "docs",
+        CollectionSpec {
+            dimensions: 3,
+            settings: CollectionSettings::default(),
+        },
+    )
+    .unwrap();
+    db.collection_mut("docs")
+        .unwrap()
+        .put(8, &[1.0, 2.0, 3.0], b"eight")
+        .unwrap();
+    db.create_graph("people").unwrap();
+    let mut graph = db.graph_mut("people").unwrap();
+    graph
+        .create_node("alice", &["Person"], &Metadata::new())
+        .unwrap();
+    graph
+        .create_node("bob", &["Person"], &Metadata::new())
+        .unwrap();
+    graph
+        .create_edge(None, "alice", "KNOWS", "bob", &Metadata::new())
+        .unwrap();
+    let lineage = db.lineage().unwrap();
+    db.close().unwrap();
+    let before = sha(&backup);
+    let empty = |workdir: &Path| fs::read_dir(workdir).unwrap().count() == 0;
+
+    assert!(matches!(
+        maintenance::drill(&backup, &workdir),
+        Err(Error::EncryptionKeyRequired)
+    ));
+    assert!(matches!(
+        maintenance::drill_with_key(&backup, &workdir, &EncryptionKey::from_bytes([0x4c; 32])),
+        Err(Error::EncryptionKeyMismatch { .. })
+    ));
+    assert!(empty(&workdir));
+    assert_eq!(sha(&backup), before);
+
+    let report = maintenance::drill_with_key(&backup, &workdir, &key).unwrap();
+    assert_eq!(report.backup.live_records, 3);
+    assert_eq!((report.collections, report.probes), (2, 2));
+    assert!(report.scratch_lineage.is_some());
+    assert_ne!(report.scratch_lineage, Some(lineage));
+    assert!(empty(&workdir));
+    assert_eq!(sha(&backup), before);
+    // The keyed drill changes nothing: the backup still opens with its key.
+    let reopened = Database::open_encrypted(&backup, &key).unwrap();
+    assert_eq!(reopened.lineage(), Some(lineage));
+    assert_eq!(reopened.graph("people").unwrap().info().node_count, 2);
+    reopened.close().unwrap();
+
+    let plain = directory.path().join("plain.vlite");
+    fixture(&plain);
+    assert!(matches!(
+        maintenance::drill_with_key(&plain, &workdir, &key),
+        Err(Error::NotEncrypted)
+    ));
+    assert!(empty(&workdir));
 }
 
 #[test]

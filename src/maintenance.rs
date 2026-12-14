@@ -843,9 +843,28 @@ fn drill_failure(reason: &'static str) -> Error {
 /// deleted. Mismatches are reported as `Corrupt` with offset 0. Neither the
 /// backup nor any other file is modified.
 pub fn drill(backup_path: impl AsRef<Path>, workdir: impl AsRef<Path>) -> Result<DrillReport> {
+    drill_inner(backup_path.as_ref(), workdir.as_ref(), None)
+}
+
+/// `drill` of an encrypted backup: the scratch restore keeps the backup's
+/// encryption and is opened with `key`. A missing, wrong or unneeded key is
+/// refused before any scratch file is created.
+pub fn drill_with_key(
+    backup_path: impl AsRef<Path>,
+    workdir: impl AsRef<Path>,
+    key: &EncryptionKey,
+) -> Result<DrillReport> {
+    drill_inner(backup_path.as_ref(), workdir.as_ref(), Some(key))
+}
+
+fn drill_inner(
+    backup_path: &Path,
+    workdir: &Path,
+    key: Option<&EncryptionKey>,
+) -> Result<DrillReport> {
     let (expected, same_graph) = {
-        let mut file = source(backup_path.as_ref())?;
-        let loaded = format::load(&mut file)?;
+        let mut file = source(backup_path)?;
+        let loaded = format::load_with(&mut file, key)?;
         require_complete(&loaded)?;
         let expected: Vec<(String, usize)> = loaded
             .collections
@@ -857,12 +876,12 @@ pub fn drill(backup_path: impl AsRef<Path>, workdir: impl AsRef<Path>) -> Result
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis());
-    let scratch: PathBuf = workdir.as_ref().join(format!(
+    let scratch: PathBuf = workdir.join(format!(
         "drill-{millis}-{:016x}.vlite",
         format::new_lineage()?
     ));
-    let backup = restore(backup_path, &scratch)?;
-    let result = probe(&scratch, &expected, same_graph);
+    let backup = restore_inner(backup_path, &scratch, key)?;
+    let result = probe(&scratch, key, &expected, same_graph);
     let removed = std::fs::remove_file(&scratch);
     let (scratch_lineage, probes) = result?;
     removed?;
@@ -883,10 +902,14 @@ fn graph_check(loaded: format::Loaded) -> impl FnOnce(&Database) -> bool {
 
 fn probe(
     path: &Path,
+    key: Option<&EncryptionKey>,
     expected: &[(String, usize)],
     same_graph: impl FnOnce(&Database) -> bool,
 ) -> Result<(Option<u64>, usize)> {
-    let db = Database::open(path)?;
+    let db = match key {
+        Some(key) => Database::open_encrypted(path, key)?,
+        None => Database::open(path)?,
+    };
     let infos = db.collections()?;
     if infos.len() != expected.len()
         || infos
