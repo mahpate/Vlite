@@ -5320,3 +5320,85 @@ installer.
 OD-002, `update_fence_unproven`, `reader_enrollment_unproven`,
 `projection_freshness_unproven` and the missing production evidence providers are
 unchanged.
+
+### Attested inherited-grant isolation (option B, offline, 2026-12-15; owner-approved scope, agent implementation decisions)
+
+**Why.** In the shared test subscription, the live preflight create for
+`aa558f78` stopped at `isolation_unproven`. Of the privileged grants, 87 sit at
+subscription or management-group scope and belong to 76 principals. These
+grants are inherited from above the resource group, so the operator can neither
+remove them nor reasonably list every principal under `trusted_admins`. The owner
+chose option B: a narrower isolation model that is opt-in and attested, rather
+than a clean subscription.
+
+**What changed** (`src/server/tenant_provisioning/aca/isolation.rs`,
+`src/server/tenant_provisioning/aca/preflight_evidence.rs`):
+- `Boundary` has an optional `inherited: Attestation { attested_by, principals }`.
+  `isolation::attestation()` builds it only when:
+  - `attested_by` is non-empty text of at most 2048 bytes with no control characters;
+  - the principals list is non-empty;
+  - every principal is a GUID (lowercased) and none repeats;
+  - the actuator is not among the principals.
+- The evaluator skips a privileged grant held by an attested principal only if
+  the grant's scope is exactly one of:
+  - `/`;
+  - `/providers/Microsoft.Management/managementGroups/<name>`, where `<name>` is
+    1-90 characters from `[A-Za-z0-9-_().]`;
+  - `/subscriptions/<guid>`, the subscription of the provisioning group (`above()`).
+
+  The attestation is never applied:
+  - to a grant at or below any resource group;
+  - to a host's own group;
+  - to a foreign subscription;
+  - to an odd scope spelling;
+  - to an unnamed principal.
+
+  A newly inherited principal therefore still refuses. The rules for the
+  actuator are unchanged: it may hold only exact `containerApps/write` and
+  `managedEnvironments/join/action`, and an inherited Owner on the actuator still
+  refuses.
+- Without an attestation, the boundary digest stays byte-identical to v1.
+  With an attestation, the digest uses its own domain,
+  `vlite.isolation/2-attested`, and binds the attester and the sorted principals.
+  Both digests are pinned by tests.
+- The preflight record's `isolation` section accepts an optional
+  `inherited_attestation: {"attested_by": "...", "principals": ["<oid>", ...]}`
+  with `deny_unknown_fields`. The rules for this field:
+  - It may be absent; `null` is invalid.
+  - A malformed attestation makes the whole record `preflight_record_invalid`, and
+    no Azure read happens.
+  - A well-formed attestation is still only a claim: the role-assignment,
+    eligibility and definition listings are read live, and an unreadable
+    boundary still refuses `isolation_unproven`.
+
+**Stated trust assumption (added).** The attested principals join the trusted
+administrators and Azure root/tenant administrators as principals that
+application code cannot fence. Attesting is an operator decision that is
+recorded with its attester. It is not a proof.
+
+Regressions:
+- `server::tenant_provisioning::aca::isolation::tests::strict_mode_digest_is_pinned`
+- `server::tenant_provisioning::aca::isolation::tests::an_attested_principal_may_hold_privileged_grants_only_above_every_group`
+- `server::tenant_provisioning::aca::isolation::tests::an_attestation_never_covers_a_group_its_children_or_an_odd_scope`
+- `server::tenant_provisioning::aca::isolation::tests::a_malformed_attestation_refuses`
+- `server::tenant_provisioning::aca::isolation::tests::the_attestation_is_bound_into_a_distinct_digest`
+- `server::tenant_provisioning::aca::preflight_evidence::tests::an_inherited_attestation_is_parsed_strictly_and_still_proven_live`
+
+Mutation check: all 26 hand-written mutants were killed by an assertion, none by a scaffolding crash. They cover:
+- the `above` scope rules: root, subscription prefix and match, and the management-group path, name length and characters;
+- the attestation rules: empty, duplicate, actuator and attester text;
+- the attested skip in `evaluate`: revalidation, principal, scope and none;
+- the digest domain, tag, attester length, attester and principals;
+- the preflight `present`, parse, mapping and `deny_unknown_fields`.
+
+The baseline passed 25/0. Each mutant was rebuilt in a separate copy and target directory.
+
+**Unchanged.** Option B removes only the `isolation_unproven` stop in a shared
+subscription. Dashboard-driven tenant deploys stay unavailable, because these
+remain:
+- `serving_freshness_unproven`;
+- `pin_scope_unproven`;
+- the update, stop and delete fences (`update_fence_unproven`);
+- the intent-only dashboard.
+
+OD-002 and the production evidence providers are unchanged.

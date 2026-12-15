@@ -42,6 +42,21 @@
 //! identity is attached to no undeclared compute is a stated trust
 //! assumption: ARM cannot list an identity's attachments, and attaching it
 //! anew needs `assign/action`, which is privileged here.
+//!
+//! **Attested inherited grants (opt-in).** In a shared subscription, owners
+//! and contributors inherited from the tenant root, a management group or
+//! the subscription are typically outside the operator's control and not
+//! enumerable as trusted administrators. An operator may instead attest a
+//! named set of such principals (`Boundary::inherited`). A privileged grant
+//! held by an attested principal is then skipped only when its scope is
+//! exactly `/`, a management group or the provisioning group's own
+//! subscription. The attestation never covers the actuator (refused when
+//! built), a grant at or below any resource group, or an unnamed
+//! principal, so a new inherited principal still refuses. The attested
+//! principals become an added stated trust assumption, like the trusted
+//! administrators. The digest of an attested result uses its own domain
+//! (`vlite.isolation/2-attested`) and binds the attester and the sorted
+//! principals; without an attestation the digest is unchanged from v1.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +89,67 @@ pub(in super::super) struct Boundary {
     pub(in super::super) trusted_admins: BTreeSet<String>,
     /// Container apps the actuator identity is attached to.
     pub(in super::super) hosts: Vec<String>,
+    /// Principals the operator attests may hold privileged grants inherited
+    /// from above every resource group.
+    pub(in super::super) inherited: Option<Attestation>,
+}
+
+/// The operator's attestation that `principals` (object IDs) may hold
+/// privileged grants at the tenant root, a management group or the
+/// surface's subscription. It never covers a grant at or below a resource
+/// group, the actuator, or a principal it does not name.
+#[derive(Clone, Debug)]
+pub(in super::super) struct Attestation {
+    pub(in super::super) attested_by: String,
+    pub(in super::super) principals: BTreeSet<String>,
+}
+
+/// A well-formed attestation: a named attester and at least one distinct
+/// GUID principal, none of them the actuator. Principals are lowercased.
+pub(in super::super) fn attestation(
+    attested_by: &str,
+    principals: &[String],
+    actuator_object_id: &str,
+) -> Option<Attestation> {
+    let actuator = guid(actuator_object_id)?;
+    let set = principals
+        .iter()
+        .map(|p| guid(p))
+        .collect::<Option<BTreeSet<_>>>()?;
+    (text(attested_by)
+        && !set.is_empty()
+        && set.len() == principals.len()
+        && !set.contains(&actuator))
+    .then(|| Attestation {
+        attested_by: attested_by.to_owned(),
+        principals: set,
+    })
+}
+
+/// Whether a grant's `scope` is exactly the tenant root, a management
+/// group, or the subscription holding `group` (lowercase): strictly above
+/// every resource group, never at or below one.
+fn above(scope: &str, group: &str) -> bool {
+    if scope == "/" {
+        return true;
+    }
+    match scope.split('/').collect::<Vec<_>>().as_slice() {
+        ["", subscriptions, sub] if subscriptions.eq_ignore_ascii_case("subscriptions") => {
+            guid(sub).is_some_and(|sub| group.split('/').nth(2) == Some(sub.as_str()))
+        }
+        ["", providers, namespace, groups, name]
+            if providers.eq_ignore_ascii_case("providers")
+                && namespace.eq_ignore_ascii_case("Microsoft.Management")
+                && groups.eq_ignore_ascii_case("managementGroups") =>
+        {
+            !name.is_empty()
+                && name.len() <= 90
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_().".contains(c))
+        }
+        _ => false,
+    }
 }
 
 /// One ARM scope's raw listings: role assignments (unfiltered at the scope,
@@ -195,6 +271,8 @@ struct GrantProperties {
     principal_id: String,
     #[serde(default)]
     principal_type: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -456,7 +534,21 @@ pub(in super::super) fn evaluate(
     {
         return Err(unproven("a declared actuator host was not read"));
     }
-    let mut digest = b"vlite.isolation/1\0".to_vec();
+    let attested = match &boundary.inherited {
+        None => None,
+        Some(claim) => {
+            let principals: Vec<String> = claim.principals.iter().cloned().collect();
+            Some(
+                attestation(&claim.attested_by, &principals, &actuator)
+                    .ok_or_else(|| unproven("the inherited-grant attestation is invalid"))?,
+            )
+        }
+    };
+    let mut digest = if attested.is_some() {
+        b"vlite.isolation/2-attested\0".to_vec()
+    } else {
+        b"vlite.isolation/1\0".to_vec()
+    };
     digest.extend_from_slice(group.as_bytes());
     digest.push(0);
     digest.extend_from_slice(actuator.as_bytes());
@@ -467,6 +559,15 @@ pub(in super::super) fn evaluate(
     for host in &boundary.hosts {
         digest.push(1);
         digest.extend_from_slice(host.to_ascii_lowercase().as_bytes());
+    }
+    if let Some(attested) = &attested {
+        digest.push(2);
+        digest.extend_from_slice(&(attested.attested_by.len() as u64).to_be_bytes());
+        digest.extend_from_slice(attested.attested_by.as_bytes());
+        for principal in &attested.principals {
+            digest.push(3);
+            digest.extend_from_slice(principal.as_bytes());
+        }
     }
     let mut actuator_creates = false;
     for surface in surfaces {
@@ -501,6 +602,13 @@ pub(in super::super) fn evaluate(
                 .and_then(|key| definitions.get(&key))
                 .ok_or_else(|| unproven("an assignment's role definition was not read"))?;
             if rights.is_empty() || trusted.contains(&principal) {
+                continue;
+            }
+            if attested
+                .as_ref()
+                .is_some_and(|a| a.principals.contains(&principal))
+                && p.scope.as_deref().is_some_and(|s| above(s, &group))
+            {
                 continue;
             }
             if principal != actuator {
@@ -581,6 +689,7 @@ mod tests {
             actuator_object_id: MI.to_uppercase(),
             trusted_admins: [ADMIN.to_owned()].into(),
             hosts: vec![HOST.into()],
+            inherited: None,
         }
     }
 
@@ -620,6 +729,235 @@ mod tests {
         (OTHER, "User", READER),
         (OTHER, "Group", READER),
     ];
+
+    #[test]
+    fn strict_mode_digest_is_pinned() {
+        // Without an attestation the digest is byte-identical to before.
+        assert_eq!(
+            run(BASE, &[], &definitions(&[])).unwrap().digest,
+            "641dda6132b4ee7a05f5004f08b8ebeeaa52a8b8a9883b468f1daf050145591f"
+        );
+    }
+
+    const SUBSCRIPTION: &str = "/subscriptions/82506e98-9fdb-41f5-ab67-031005041a26";
+    const GROUP_OF_GROUPS: &str = "/providers/Microsoft.Management/managementGroups/corp-root";
+    /// A principal holding inherited rights the operator cannot remove.
+    const INHERITED: &str = "77777777-6666-5555-4444-333333333333";
+    const UNNAMED: &str = "66666666-5555-4444-3333-222222222222";
+
+    fn scoped(grants: &[(&str, &str, &str, Option<&str>)]) -> Vec<u8> {
+        let value: Vec<_> = grants
+            .iter()
+            .map(|(principal, kind, role, scope)| {
+                let mut properties = json!({"roleDefinitionId": def_id(role),
+                    "principalId": principal, "principalType": kind});
+                if let Some(scope) = scope {
+                    properties["scope"] = json!(scope);
+                }
+                json!({ "properties": properties })
+            })
+            .collect();
+        serde_json::to_vec(&json!({ "value": value })).unwrap()
+    }
+
+    /// `BASE` at the group, then `extra`.
+    fn with_base(extra: &[(&str, &str, &str, Option<&str>)]) -> Vec<u8> {
+        let mut all: Vec<_> = BASE.iter().map(|&(p, k, r)| (p, k, r, Some(RG))).collect();
+        all.extend_from_slice(extra);
+        scoped(&all)
+    }
+
+    fn attested(principals: &[&str]) -> Boundary {
+        Boundary {
+            inherited: Some(Attestation {
+                attested_by: "platform-security".into(),
+                principals: principals.iter().map(|p| p.to_string()).collect(),
+            }),
+            ..boundary()
+        }
+    }
+
+    fn judge(
+        boundary: &Boundary,
+        assignments: &[u8],
+        eligible: &[u8],
+    ) -> Result<Isolated, ApiError> {
+        let defs = definitions(&[]);
+        let none = scoped(&[]);
+        evaluate(
+            boundary,
+            &[
+                Surface {
+                    scope: RG,
+                    assignments,
+                    eligibilities: eligible,
+                    definitions: &defs,
+                },
+                Surface {
+                    scope: HOST,
+                    assignments: &none,
+                    eligibilities: &none,
+                    definitions: &defs,
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn an_attested_principal_may_hold_privileged_grants_only_above_every_group() {
+        let none = scoped(&[]);
+        let upper = SUBSCRIPTION.to_uppercase();
+        let widest = format!(
+            "/PROVIDERS/microsoft.management/MANAGEMENTGROUPS/{}",
+            "a-_().".repeat(15)
+        );
+        for scope in [
+            SUBSCRIPTION,
+            upper.as_str(),
+            GROUP_OF_GROUPS,
+            widest.as_str(),
+            "/",
+        ] {
+            for (kind, eligible) in [
+                ("User", false),
+                ("Group", false),
+                ("ServicePrincipal", false),
+                ("Group", true),
+            ] {
+                let grant = [(INHERITED, kind, OWNER, Some(scope))];
+                let (a, e) = if eligible {
+                    (with_base(&[]), scoped(&grant))
+                } else {
+                    (with_base(&grant), none.clone())
+                };
+                // Unattested, an inherited Owner refuses as before.
+                assert_eq!(
+                    judge(&boundary(), &a, &e).unwrap_err().code,
+                    "isolation_unproven",
+                    "{scope} {kind}"
+                );
+                let proved = judge(&attested(&[&INHERITED.to_uppercase()]), &a, &e)
+                    .unwrap_or_else(|error| panic!("{scope} {kind}: {}", error.message));
+                assert_eq!(proved.actuator_object_id, MI);
+            }
+        }
+    }
+
+    #[test]
+    fn an_attestation_never_covers_a_group_its_children_or_an_odd_scope() {
+        let none = scoped(&[]);
+        let app = format!("{RG}/providers/Microsoft.App/containerApps/x");
+        let sibling = format!("{SUBSCRIPTION}/resourceGroups/elsewhere");
+        let trailing = format!("{SUBSCRIPTION}/");
+        let below_mg = format!("{GROUP_OF_GROUPS}/x");
+        let sub = SUBSCRIPTION.rsplit('/').next().unwrap();
+        let not_subscriptions = format!("/resourceGroups/{sub}");
+        let too_long = format!(
+            "/providers/Microsoft.Management/managementGroups/{}",
+            "a".repeat(91)
+        );
+        for scope in [
+            Some(RG),
+            Some(app.as_str()),
+            Some(sibling.as_str()),
+            Some(HOST),
+            Some(ENV),
+            Some("/subscriptions/00000000-0000-0000-0000-000000000001"),
+            Some("/subscriptions/not-a-guid"),
+            Some(trailing.as_str()),
+            Some(not_subscriptions.as_str()),
+            Some(below_mg.as_str()),
+            Some(too_long.as_str()),
+            Some("/providers/Microsoft.Management/managementGroups/"),
+            Some("/providers/Microsoft.Management/managementGroups/a b"),
+            Some("/providers/Microsoft.Resources/managementGroups/x"),
+            Some("/resources/Microsoft.Management/managementGroups/x"),
+            Some("/providers/Microsoft.Management/resourceGroups/x"),
+            Some("//"),
+            Some(""),
+            None,
+        ] {
+            let a = with_base(&[(INHERITED, "User", OWNER, scope)]);
+            assert_eq!(
+                judge(&attested(&[INHERITED]), &a, &none).unwrap_err().code,
+                "isolation_unproven",
+                "{scope:?}"
+            );
+        }
+        // A principal the attestation does not name refuses even when its
+        // grant is inherited.
+        let a = with_base(&[
+            (INHERITED, "User", OWNER, Some(SUBSCRIPTION)),
+            (UNNAMED, "Group", OWNER, Some(GROUP_OF_GROUPS)),
+        ]);
+        assert_eq!(
+            judge(&attested(&[INHERITED]), &a, &none).unwrap_err().code,
+            "isolation_unproven"
+        );
+        // The actuator's own rules are unchanged: an inherited Owner refuses.
+        let a = with_base(&[(MI, "ServicePrincipal", OWNER, Some(SUBSCRIPTION))]);
+        assert_eq!(
+            judge(&attested(&[INHERITED]), &a, &none).unwrap_err().code,
+            "isolation_unproven"
+        );
+    }
+
+    #[test]
+    fn a_malformed_attestation_refuses() {
+        let none = scoped(&[]);
+        let a = with_base(&[(INHERITED, "User", OWNER, Some(SUBSCRIPTION))]);
+        let mut unnamed = attested(&[INHERITED]);
+        unnamed.inherited.as_mut().unwrap().attested_by = String::new();
+        let mut control = attested(&[INHERITED]);
+        control.inherited.as_mut().unwrap().attested_by = "a\nb".into();
+        for bad in [
+            attested(&[]),
+            attested(&[INHERITED, "not-a-guid"]),
+            attested(&[INHERITED, MI]),
+            attested(&[INHERITED, &MI.to_uppercase()]),
+            unnamed,
+            control,
+        ] {
+            assert_eq!(
+                judge(&bad, &a, &none).unwrap_err().code,
+                "isolation_unproven",
+                "{:?}",
+                bad.inherited
+            );
+        }
+    }
+
+    #[test]
+    fn the_attestation_is_bound_into_a_distinct_digest() {
+        let none = scoped(&[]);
+        let a = with_base(&[]);
+        let strict = judge(&boundary(), &a, &none).unwrap().digest;
+        let attest = judge(&attested(&[INHERITED]), &a, &none).unwrap().digest;
+        assert_ne!(strict, attest);
+        // The attested format is pinned, domain tag included.
+        assert_eq!(
+            attest,
+            "1b68ab67033b01f0cbc50cdbce03f888dc605204e7caec11621094a038f0da7b"
+        );
+        // Principal case and order do not matter; the set and attester do.
+        assert_eq!(
+            judge(&attested(&[UNNAMED, &INHERITED.to_uppercase()]), &a, &none)
+                .unwrap()
+                .digest,
+            judge(&attested(&[INHERITED, UNNAMED]), &a, &none)
+                .unwrap()
+                .digest
+        );
+        assert_ne!(
+            judge(&attested(&[INHERITED, UNNAMED]), &a, &none)
+                .unwrap()
+                .digest,
+            attest
+        );
+        let mut other = attested(&[INHERITED]);
+        other.inherited.as_mut().unwrap().attested_by = "someone-else".into();
+        assert_ne!(judge(&other, &a, &none).unwrap().digest, attest);
+    }
 
     #[test]
     fn only_the_actuator_and_trusted_admins_may_create_or_change_grants() {

@@ -60,6 +60,24 @@ struct IsolationRecord {
     actuator_hosts: Vec<String>,
     actuator_object_id: String,
     trusted_admins: Vec<String>,
+    /// Principals the operator attests may hold privileged grants inherited
+    /// from the tenant root, a management group or the subscription.
+    /// Absent means none; `null` is invalid.
+    #[serde(default, deserialize_with = "present")]
+    inherited_attestation: Option<InheritedAttestation>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InheritedAttestation>, D::Error> {
+    InheritedAttestation::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InheritedAttestation {
+    attested_by: String,
+    principals: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,7 +152,10 @@ impl Record {
                 &i.actuator_hosts,
                 &i.actuator_object_id,
                 &i.trusted_admins,
-            )
+            ) && i.inherited_attestation.as_ref().is_none_or(|a| {
+                super::isolation::attestation(&a.attested_by, &a.principals, &i.actuator_object_id)
+                    .is_some()
+            })
         });
         if record.schema != SCHEMA
             || environment != Some(resource_id::Type::ManagedEnvironment)
@@ -239,11 +260,23 @@ impl Source {
         let Some(declared) = self.read()?.and_then(|record| record.isolation) else {
             return Ok(None);
         };
+        let inherited = match &declared.inherited_attestation {
+            None => None,
+            Some(a) => Some(
+                super::isolation::attestation(
+                    &a.attested_by,
+                    &a.principals,
+                    &declared.actuator_object_id,
+                )
+                .ok_or_else(record_invalid)?,
+            ),
+        };
         let boundary = super::isolation::Boundary {
             resource_group: declared.resource_group,
             actuator_object_id: declared.actuator_object_id,
             trusted_admins: declared.trusted_admins.into_iter().collect(),
             hosts: declared.actuator_hosts,
+            inherited,
         };
         let reader = (self.rbac)()?;
         super::isolation::prove(&*reader, &boundary, &declared.actuator_identity).map(Some)
@@ -844,6 +877,184 @@ mod tests {
             assert_eq!(
                 isolation_outcome(Some(bad)),
                 (Err("preflight_record_invalid".into()), 0)
+            );
+        }
+    }
+
+    /// A recording reader that serves one resource group whose only
+    /// privileged grants outside the actuator are inherited from the
+    /// subscription, so the record alone decides the verdict.
+    struct Inherited {
+        group: String,
+        identity: String,
+        host: String,
+        environment: String,
+    }
+    const INHERITED_OID: &str = "33333333-3333-3333-3333-333333333333";
+    const ACTUATOR_OID: &str = "11111111-1111-1111-1111-111111111111";
+    impl super::super::isolation::Rbac for Inherited {
+        fn authorization(&self, path: &str, _api: &str) -> Result<Vec<u8>, String> {
+            let owner = format!(
+                "/subscriptions/{SUB}/providers/Microsoft.Authorization/roleDefinitions/8e3af657-a8ff-443c-a75c-2fe8c4bcb635"
+            );
+            let writer = format!(
+                "/subscriptions/{SUB}/providers/Microsoft.Authorization/roleDefinitions/aaaaaaaa-0000-0000-0000-000000000001"
+            );
+            if path == owner || path == writer {
+                let actions = if path == owner {
+                    json!(["*"])
+                } else {
+                    json!([
+                        "Microsoft.App/containerApps/write",
+                        "Microsoft.App/containerApps/read"
+                    ])
+                };
+                return Ok(serde_json::to_vec(&json!({"id": path, "properties":
+                    {"permissions": [{"actions": actions, "notActions": []}]}}))
+                .unwrap());
+            }
+            let value = if path
+                == format!(
+                    "{}/providers/Microsoft.Authorization/roleAssignments",
+                    self.group
+                ) {
+                json!([
+                    {"properties": {"roleDefinitionId": writer, "principalId": ACTUATOR_OID,
+                        "principalType": "ServicePrincipal", "scope": self.group}},
+                    {"properties": {"roleDefinitionId": owner, "principalId": INHERITED_OID,
+                        "principalType": "Group", "scope": format!("/subscriptions/{SUB}")}}
+                ])
+            } else {
+                json!([])
+            };
+            Ok(serde_json::to_vec(&json!({ "value": value })).unwrap())
+        }
+        fn app(&self, id: &str) -> Result<Option<Value>, String> {
+            assert_eq!(id, self.host);
+            Ok(Some(json!({
+                "identity": {"type": "UserAssigned",
+                    "userAssignedIdentities": {&self.identity: {}}},
+                "properties": {"environmentId": self.environment}
+            })))
+        }
+    }
+
+    /// The complete record, declaring the [`Inherited`] boundary with
+    /// `attestation` as its `inherited_attestation`, if any.
+    fn attested_record(attestation: Option<Value>) -> (Value, String, String, String) {
+        let rg = format!("/subscriptions/{SUB}/resourceGroups/tenants");
+        let identity = format!(
+            "/subscriptions/{SUB}/resourceGroups/ids/providers/Microsoft.ManagedIdentity/userAssignedIdentities/actuator"
+        );
+        let host = format!(
+            "/subscriptions/{SUB}/resourceGroups/ctl/providers/Microsoft.App/containerApps/control"
+        );
+        let mut section = json!({"resource_group": rg, "actuator_identity": identity,
+            "actuator_hosts": [host], "actuator_object_id": ACTUATOR_OID,
+            "trusted_admins": ["22222222-2222-2222-2222-222222222222"]});
+        if let Some(attestation) = attestation {
+            section["inherited_attestation"] = attestation;
+        }
+        let mut declared = record();
+        declared["isolation"] = section;
+        (declared, rg, identity, host)
+    }
+
+    fn attested_outcome(
+        attestation: Option<Value>,
+        live: bool,
+    ) -> (Result<Option<String>, String>, usize) {
+        let (declared, rg, identity, host) = attested_record(attestation);
+        let w = world(Some(&bytes(&declared)), Ok(cores(0.0, 10.0)));
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = reads.clone();
+        let environment = format!(
+            "/subscriptions/{SUB}/resourceGroups/ctl/providers/Microsoft.App/managedEnvironments/ctl-env"
+        );
+        let source = w
+            .source
+            .with_rbac(move || -> Box<dyn super::super::isolation::Rbac> {
+                if live {
+                    counter.set(counter.get() + 1);
+                    Box::new(Inherited {
+                        group: rg.clone(),
+                        identity: identity.clone(),
+                        host: host.clone(),
+                        environment: environment.clone(),
+                    })
+                } else {
+                    Box::new(Denied(counter.clone()))
+                }
+            });
+        let result = source
+            .isolation()
+            .map(|proved| proved.map(|proved| proved.actuator_object_id))
+            .map_err(|error| error.code.to_string());
+        (result, reads.get())
+    }
+
+    #[test]
+    fn an_inherited_attestation_is_parsed_strictly_and_still_proven_live() {
+        let good = json!({"attested_by": "platform-security",
+            "principals": [INHERITED_OID.to_uppercase()]});
+        // Unattested, the subscription-scope Owner refuses as before.
+        let (result, reads) = attested_outcome(None, true);
+        assert_eq!(result, Err("isolation_unproven".into()));
+        assert!(reads >= 1);
+        // Attested, the same live boundary is proven.
+        assert_eq!(
+            attested_outcome(Some(good.clone()), true).0,
+            Ok(Some(ACTUATOR_OID.into()))
+        );
+        // A well-formed attestation leaves the other proofs untouched.
+        assert_eq!(
+            outcome(
+                Some(attested_record(Some(good.clone())).0),
+                Ok(cores(1.0, 3.0)),
+                profile()
+            ),
+            "ok"
+        );
+        // The attestation is only a claim: an unreadable boundary refuses.
+        let (result, reads) = attested_outcome(Some(good.clone()), false);
+        assert_eq!(result, Err("isolation_unproven".into()));
+        assert!(reads >= 1);
+        // A malformed attestation is an invalid record, read nowhere.
+        let mut extra = good.clone();
+        extra["expires"] = json!(1);
+        let mut unnamed = good.clone();
+        unnamed["attested_by"] = json!("");
+        let mut control = good.clone();
+        control["attested_by"] = json!("a\u{7}b");
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove("attested_by");
+        for bad in [
+            extra,
+            unnamed,
+            control,
+            missing,
+            json!({"attested_by": "x", "principals": []}),
+            json!({"attested_by": "x", "principals": ["not-a-guid"]}),
+            json!({"attested_by": "x", "principals": [INHERITED_OID, INHERITED_OID.to_uppercase()]}),
+            json!({"attested_by": "x", "principals": [ACTUATOR_OID.to_uppercase()]}),
+            json!({"attested_by": "x", "principals": [INHERITED_OID, ACTUATOR_OID]}),
+            json!(null),
+            json!([INHERITED_OID]),
+        ] {
+            assert_eq!(
+                attested_outcome(Some(bad.clone()), true),
+                (Err("preflight_record_invalid".into()), 0),
+                "{bad}"
+            );
+            // The whole record is invalid, so no other proof resolves.
+            assert_eq!(
+                outcome(
+                    Some(attested_record(Some(bad.clone())).0),
+                    Ok(cores(1.0, 3.0)),
+                    profile()
+                ),
+                "preflight_record_invalid",
+                "{bad}"
             );
         }
     }
