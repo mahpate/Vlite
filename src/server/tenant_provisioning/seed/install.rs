@@ -1163,6 +1163,89 @@ mod tests {
         assert_eq!(Database::open_encrypted(&target, &key).unwrap().len(), 1);
     }
 
+    /// Offline encrypted compaction of the installed, evolved database: while
+    /// the maintenance source lock is held the original bundle's replay is
+    /// retriable and writes nothing; once the identity-preserving candidate
+    /// is installed with the maintenance job's no-clobber moves (the
+    /// original saved beside it), the same replay restarts on exactly that
+    /// candidate, keeping its data and the original completion, which the
+    /// writer serving the file reports.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_compacted_install_is_retriable_while_compacting_and_restarts_on_its_candidate() {
+        use crate::server::cloud_recovery::{move_file_no_clobber, sync_directory};
+        let bundle = fixture().to_string();
+        let lineage = serde_json::from_str::<Value>(&bundle).unwrap()["receipt"]["lineage"]
+            .as_u64()
+            .unwrap();
+        let (_s, data, path, target) = installed(&bundle);
+        let completion = std::fs::read(completion_path(&target).unwrap()).unwrap();
+        let key = EncryptionKey::from_bytes([7; 32]);
+        let payload = vec![b'x'; 4096];
+        let mut db = Database::open_encrypted(&target, &key).unwrap();
+        for id in 1..=64 {
+            db.put(id, &[id as f32, 1.0, 2.0], &payload).unwrap();
+        }
+        for id in 1..64 {
+            db.delete(id).unwrap();
+        }
+        db.close().unwrap();
+        let evolved = std::fs::read(&target).unwrap();
+        let replay = || install(&path, data.path(), &target, OP, &key_hex(7));
+
+        let held = crate::maintenance::source(&target).unwrap();
+        assert_eq!(replay().unwrap_err().code, "seed_install_failed");
+        assert_eq!(std::fs::read(&target).unwrap(), evolved);
+        drop(held);
+
+        let work = private_dir();
+        let candidate = work.path().join("candidate.vlite");
+        let report = crate::maintenance::compact_identity_preserving_with_key(
+            &target,
+            work.path().join("staging"),
+            &candidate,
+            &key,
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.lineage, lineage);
+        assert!(
+            report.bytes_reclaimed > report.source_bytes / 2,
+            "{report:?}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), evolved);
+        let compacted = std::fs::read(&candidate).unwrap();
+        let original = data
+            .path()
+            .join(format!("vectors.vlite.pre-maintenance-{OP}"));
+        move_file_no_clobber(&target, &original).unwrap();
+        move_file_no_clobber(&candidate, &target).unwrap();
+        sync_directory(data.path()).unwrap();
+
+        let restarted = replay().unwrap();
+        assert_eq!(restarted.outcome, Outcome::Restarted);
+        assert_eq!(restarted.completion_digest, sha256_hex(&completion));
+        assert_eq!(std::fs::read(&path).unwrap(), bundle.as_bytes());
+        assert_eq!(std::fs::read(&target).unwrap(), compacted);
+        assert_eq!(std::fs::read(&original).unwrap(), evolved);
+        assert_eq!(
+            std::fs::read(completion_path(&target).unwrap()).unwrap(),
+            completion
+        );
+        let served = Database::open_encrypted(&target, &key).unwrap();
+        assert_eq!(served.lineage(), Some(lineage));
+        assert_eq!(served.len(), 1);
+        assert_eq!(served.get(64).unwrap().unwrap().payload, payload);
+        assert!(served.get(1).unwrap().is_none());
+        assert_eq!(
+            served_install_report(&target, &served),
+            Some(json!({
+                "completion_base64": BASE64_STANDARD.encode(&completion),
+                "database_lineage": lineage,
+            }))
+        );
+    }
+
     /// The live report binds to the file the server actually opened: only
     /// the installer's pinned target itself reports its completion. Another
     /// encrypted database with the same key and lineage (a copy, a reader's
