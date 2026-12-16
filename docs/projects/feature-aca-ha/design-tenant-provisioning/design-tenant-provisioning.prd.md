@@ -5492,7 +5492,7 @@ the run the disposable group was deleted, and the protected group's resources
 and role assignments and the subscription's role assignment count were
 unchanged.
 
-**Operator live check (OD-002; not yet run).** The full `prove` path is now an
+**Operator live check (OD-002; see the 2026-12-16 result below).** The full `prove` path is an
 ignored Linux test that an operator runs; CI never runs it. Run it on Linux
 where the managed identity that `VLITE_LIVE_CLIENT_ID` selects is served
 (`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, else IMDS). That identity needs read
@@ -5540,3 +5540,58 @@ blocker for the actuator's role. These remain:
 - the update, stop and delete fences (`update_fence_unproven`);
 - the intent-only dashboard;
 - OD-002 and the production evidence providers.
+
+### 2026-12-16: live isolation refused (OD-002)
+
+The earlier role-only exercise did not run `prove`. A separate, disposable
+TEST deployment ran `live_managed_identity_isolation` from `e02f82d8` on a
+single no-ingress Container App, using a dedicated user-assigned identity
+and private image
+`sha256:48c79383e524426b45f24627e9630fe6be15fef972cc61f66436218684f835ac`.
+The operator attached the identity. Its direct grants were Container Apps
+Contributor on the dedicated group and AcrPull on the registry. The record
+opted into the relaxed role with no trusted admins or inherited attestation.
+
+The production reader reached the evaluator and **failed** with
+`code=isolation_unproven reason=untrusted_principal` (exit 101). This was
+not a transport failure. It did not establish isolation, evaluate a tenant
+profile or authorize a create. The host's Ready status was not the verdict.
+
+An independent operator read of the group, identity, host and environment
+found 75 distinct privileged inherited assignments and 10 privileged PIM
+eligibilities across 74 principals (28 users, 36 service principals and 10
+groups). The earlier inventory counted 87 grants across 76 principals but
+omitted IDs; the membership changes cannot be inferred from those counts.
+The private inventory is for review, **not** an attestation. Re-read the
+current boundary and obtain a named operator's attestation covering the
+individually reviewed inherited principals before retrying Option B. A
+successful retry would still not authorize identity attachment, updates,
+stops, deletes or takeover.
+
+### 2026-12-16: keep encrypted seed claims available (EPIC-009, ITEM-022)
+
+With complete offline preflight evidence and a dispatch-capable adapter,
+the ordinary worker used to claim a `secret_reference` create before
+`Driver::provision` invariably refused `seed_key_provenance_unproven`. The
+empty journal then belonged to `worker-1` instead of being available to
+`seed-writer`. `Preflighted::seed_gate` now checks launch, key binding and
+provenance both before adapter construction in the worker and at the
+direct driver's original check. Reservation, foreign claim, profile,
+inventory, archive binding and preflight still take precedence.
+
+`the_worker_refuses_an_encrypted_create_before_its_claim` reproduced the
+generation/fence change from 0 to 1. Two refused attempts now leave every
+object unchanged, without constructing the adapter or calling its ARM
+port. `seed-writer` then claims as `admin-seed`; automatic selection skips
+the claim and a different named attempt is fenced. No old claim is released,
+and neither selection order nor the separate key delivery gate changed.
+
+**Writer authority is separate.** `transfer_exact` freezes the last head
+or base and clears the writer at the new epoch. A conditional claim
+chooses one winner but does not bind that writer to the intended ACA
+deployment. The lifecycle target binding for the later route is not such a
+check. A restarted predecessor meeting the same restore, lineage and
+write-enable checks can compete. The sealed installer proves initial file
+identity, not continuing exclusive access, crash durability or exclusion of
+an old actuator. The installed-writer and production failover gates remain
+open.

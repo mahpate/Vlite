@@ -476,6 +476,11 @@ This check does not qualify overlay-on-CIFS or other network filesystems.
 An existing superseded path refuses startup.
 Disposable ANN caches are removed so no stale cache is loaded.
 Only then does the writer claim the observed epoch, with no CAS retry.
+The compare-and-swap picks **one winner**, not a particular deployment.
+The authority record does not name the intended successor. A restarted
+predecessor that meets the same restore and claim checks could win instead.
+Keep previous writers excluded; a successful claim does not prove that
+another revision cannot write the shared file.
 Commits after the verified base are not restored: they were never archived.
 The superseded file preserves them for forensics only, is never served, and
 operators may delete it after review. The next backup publishes a fresh HA
@@ -927,16 +932,16 @@ future qualified path must keep.
 ## Managed tenant deployments (local intent only, not ACA-qualified)
 
 Submitting a lifecycle **intent** does not deploy or route a tenant. The
-[control worker](#control-worker-and-aca-job-offline-only) and the separate
+[control worker](#control-worker-and-aca-job) and the separate
 writer key delivery command can contact Azure. Neither is an automatic
 production rollout. For managed tenants today, use the manual procedures
 in this guide.
 
 | Request | What runs locally today | Qualified on ACA |
 |---------|-------------------------|------------------|
-| `create` | Records the intent, creates **unrouted** tenant metadata from the persisted ID and reserves the tenant (phase `reserved`). Cloud execution refuses (OD-002). | No |
+| `create` | Records the intent, creates **unrouted** tenant metadata from the persisted ID and reserves the tenant (phase `reserved`). It does not dispatch the deployment. | No |
 | `status` | Read-only view of the records (below). | No |
-| `work` | Checks one accepted create against its reservation, profile, archive binding and preflight evidence. Without a qualifying record the create stays unclaimed. A provisioned tenant is still unrouted. | No |
+| `work` | Automatically selects only creates. Named reader changes and transfers have separate gates. A create needs its reservation, profile, archive binding and preflight evidence before a new claim. A provisioned tenant is still unrouted. | No |
 | `seed-writer`, `deliver-writer-key` | Separate encrypted-create path. The former claims and publishes the seed; the latter can dispatch a bound writer create inside a proven isolation boundary. Neither proves installation or activates a route. | No |
 | `resume` | Records the action as an idempotent no-op; it never runs a cloud step. A `present` reader change answers 409 `pin_scope_unproven`. | No |
 | `cancel` | Seals and releases a reserved operation that has not activated (`retirement_required` once activated). Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
@@ -1224,7 +1229,7 @@ failure to work around. Passing suites do not complete the epic or any gate:
 OD-002/004/005/006, ITEM-008, ITEM-021, MEAS-005/006 and GATE-005 stay open,
 and auto-failover stays off by default.
 
-### Control worker and ACA Job (offline only)
+### Control worker and ACA Job
 
 `vlite-server tenant-deployment work` is the control worker
 (design-tenant-provisioning ITEM-022). **This is not a dry run.** For a
@@ -1271,12 +1276,24 @@ the following, once:
    `--operation`, the worker lists the operations prefix once per invocation
    and stops at the first unreadable store or record (it fails closed rather
    than skipping it). Neither claims anything.
+
+   Two named operations take other paths before the create gates below:
+   - A `set_readers` change for a present fleet reloads the writer/archive
+     binding and stored reader approval. Production has no authenticated
+     coordination, pin scope or fleet observer. Managed enrollment refuses
+     `reader_enrollment_unproven`; a legacy change that passes input checks
+     and preflight still refuses `pin_scope_unproven` before a claim.
+     This worker does not compose reader removal.
+   - A [transfer](#transfer-a-managed-targets-writer-dd-009-command-line-only)
+     requires the CLI and `--authority-target-file` for the bound store.
+     Without that store it refuses `transfer_cli_only`. Do not pass the
+     authority file for any other operation or for automatic selection.
 2. **Create gates before a new claim:**
    `operation_not_provisionable` (the reservation is gone or cancelled, or the
    operation is sealed); `actuator_fence_unproven` if another attempt already
    holds the claim (see step 3); then the writer profile, which refuses 409
-   `profile_unsupported` for any kind other than `create` (reachable only
-   with `--operation`), 503 `operation_input_unavailable` if the retained
+   `profile_unsupported` for a non-create that reaches this path,
+   503 `operation_input_unavailable` if the retained
    profile content is missing or corrupt, and 422 `operation_request_invalid`
    if the profile is legacy or does not match the strict writer-profile
    schema. The accepted inventory and stored archive target must match.
@@ -1289,6 +1306,13 @@ the following, once:
    checks live Consumption core headroom and the operator's app allowance
    (`quota_unproven`, `quota_exceeded`) and the approved subscription and
    peak caps (`budget_unapproved`).
+
+   The worker checks the seed launch and key binding next. For a valid
+   `secret_reference` seed it refuses `seed_key_provenance_unproven` before
+   building the adapter or claiming the operation. Use `seed-writer` for
+   the separate custody-checked `admin-seed` claim. Repeated automatic
+   runs can select the same unclaimed create; use `--operation` to work
+   another one. This does not release a claim made by a previous worker.
 
    A new ARM create requires operation-bound names and a live proof of the
    declared resource group, actuator identity, host apps and environments.
@@ -1315,7 +1339,7 @@ the following, once:
    never retries an action, and apart from the step 0 release sweep it
    never writes the control state. Only the
    existing activation compare-and-swap publishes a route, and that needs
-   readiness and delivery proofs that nothing produces yet.
+   separate readiness, delivery and serving-freshness evidence.
 
 A result is printed as JSON on stdout with exit 0. An error is printed as
 `{"error": "<code>: ..."}` on stderr with exit 1, the same as the other verbs.
