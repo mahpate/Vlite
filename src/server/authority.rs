@@ -734,6 +734,29 @@ impl AuthorityStore {
         self.put_maintenance(current, record)
     }
 
+    /// Retire a candidate before abort changes the file. Even a still
+    /// Frozen observation must advance its ETag: an unresolved Ready PUT
+    /// against the old version may otherwise land after the replacement.
+    pub fn maintenance_refreeze(
+        &self,
+        current: &Observed,
+        operation_id: &str,
+    ) -> Result<Observed, AuthorityError> {
+        current.record.validate()?;
+        let mut record = current.record.clone();
+        let handoff = record
+            .maintenance
+            .as_mut()
+            .filter(|m| m.operation_id == operation_id)
+            .ok_or(AuthorityError::Invalid)?;
+        handoff.state = MaintenanceState::Frozen;
+        handoff.sequence = None;
+        handoff.database_sha256 = None;
+        handoff.outcome = None;
+        record.revision = Self::fresh_id()?;
+        self.put_maintenance(current, record)
+    }
+
     /// Marks `operation_id` `Ready` with the installed file. Allowed from
     /// `Frozen` or (to switch outcome before any claim) from `Ready`; an
     /// identical `Ready` is returned unchanged, so a resumed job converges.

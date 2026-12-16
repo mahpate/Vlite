@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 
 use super::{WriterAuthority, describe, summary};
 use crate::server::{
-    authority::{AuthorityError, AuthorityStore, MaintenanceOutcome, MaintenanceState},
-    cloud_backup::{Cond, ObjectStore, StoreError, hash_file, sha_hex},
+    authority::{AuthorityError, AuthorityStore, MaintenanceOutcome, MaintenanceState, Observed},
+    cloud_backup::{Cond, ObjectStore, StoreError, hash_file, lower_hex, sha_hex},
     cloud_recovery::{complete_file_move, move_file_no_clobber, sync_directory},
     gateway_mode::{flags, utf8},
     tenant_provisioning::{Interlock, InterlockGuard, maintenance_interlock},
@@ -53,6 +53,7 @@ enum Step {
     Frozen,
     Compacting,
     Installing,
+    Publishing,
     Ready,
     Aborted,
     Discarded,
@@ -77,6 +78,29 @@ struct Journal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reclaimed_bytes: Option<u64>,
     updated_unix_ms: u64,
+}
+
+impl Journal {
+    fn publication(&self) -> Result<(MaintenanceOutcome, &Facts), String> {
+        match (self.outcome, &self.source, &self.candidate) {
+            (Some(MaintenanceOutcome::Original), Some(source), _) if self.step != Step::Ready => {
+                Ok((MaintenanceOutcome::Original, source))
+            }
+            (Some(MaintenanceOutcome::Compacted), Some(source), Some(candidate))
+                if self.step != Step::Aborted && source.sequence == candidate.sequence =>
+            {
+                Ok((MaintenanceOutcome::Compacted, candidate))
+            }
+            _ => Err(fail(
+                "maintenance_journal_invalid",
+                "the handoff needs an outcome and matching file facts",
+            )),
+        }
+    }
+}
+
+fn valid_operation(id: &str) -> bool {
+    id.len() == 32 && lower_hex(id.as_bytes())
 }
 
 fn fail(code: &str, message: impl std::fmt::Display) -> String {
@@ -105,7 +129,13 @@ impl Log {
         match self.objects.get(&self.key, MAX_JOURNAL_BYTES) {
             Ok(blob) => serde_json::from_slice::<Journal>(&blob.bytes)
                 .ok()
-                .filter(|journal| journal.schema == JOURNAL_SCHEMA)
+                .filter(|journal| {
+                    journal.schema == JOURNAL_SCHEMA
+                        && valid_operation(&journal.operation_id)
+                        && self
+                            .key
+                            .ends_with(&format!("/{}.json", journal.operation_id))
+                })
                 .map(|journal| Some((journal, blob.etag)))
                 .ok_or_else(|| fail("maintenance_journal_invalid", "the journal is unreadable")),
             Err(StoreError::NotFound) => Ok(None),
@@ -284,11 +314,7 @@ fn maintenance_command_with(
         };
         let target = PathBuf::from(required("--target-file")?);
         let op = utf8("--operation-id", required("--operation-id")?)?;
-        if op.len() != 32
-            || !op
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !valid_operation(&op) {
             return Err(usage("--operation-id must be 32 lowercase hex characters"));
         }
         let database = match verb.as_str() {
@@ -542,7 +568,7 @@ fn scheduled(
         Ok(blob) => Some((
             serde_json::from_slice::<Schedule>(&blob.bytes)
                 .ok()
-                .filter(|s| s.schema == SCHEDULE_SCHEMA)
+                .filter(|s| s.schema == SCHEDULE_SCHEMA && valid_operation(&s.operation_id))
                 .ok_or_else(|| {
                     fail(
                         "maintenance_journal_invalid",
@@ -678,7 +704,7 @@ fn drive(
             return job.report(&journal).and_then(|r| finish(r, "abandoned"));
         }
     }
-    let (_, state) = job.handoff()?;
+    let (observed, state) = job.handoff()?;
     if state == Some(MaintenanceState::Frozen) {
         // In the install gap (the original saved aside, the candidate not yet
         // installed) a fenced writer still holds the original's inode; `run`
@@ -697,6 +723,9 @@ fn drive(
             .clone()
             .unwrap_or_else(|| suffixed(database, &format!(".maintenance-{}", job.op)));
         job.run(database, &work, options.admin.as_deref())?;
+    } else if state == Some(MaintenanceState::Ready) {
+        let (mut journal, etag) = job.journal()?;
+        job.settle_ready(&observed, &mut journal, &etag)?;
     }
     let (journal, _) = job.journal()?;
     if matches!(journal.step, Step::Finalized | Step::Discarded) {
@@ -957,9 +986,7 @@ impl Job {
 
     /// The authority's handoff state for this operation; `None` when it
     /// holds none (consumed, discarded or never frozen).
-    fn handoff(
-        &self,
-    ) -> Result<(crate::server::authority::Observed, Option<MaintenanceState>), String> {
+    fn handoff(&self) -> Result<(Observed, Option<MaintenanceState>), String> {
         let observed = self.store.read().map_err(describe)?;
         let state = match &observed.record.maintenance {
             Some(m) if m.operation_id == self.op => Some(m.state),
@@ -1027,6 +1054,70 @@ impl Job {
         self.report(&journal)
     }
 
+    /// Persist the exact file and outcome before a writer can consume the
+    /// single-use handoff. A claim can race the final journal write.
+    fn publish(
+        &self,
+        observed: &Observed,
+        journal: &mut Journal,
+        etag: &str,
+        outcome: MaintenanceOutcome,
+    ) -> Result<(), String> {
+        journal.step = Step::Publishing;
+        journal.outcome = Some(outcome);
+        let (_, file) = journal.publication()?;
+        let file = file.clone();
+        let etag = self.log.write(journal, Some(etag))?;
+        let ready = self
+            .store
+            .maintenance_ready(observed, &self.op, file.sequence, &file.sha256, outcome)
+            .map_err(describe)?;
+        self.settle_ready(&ready, journal, &etag)
+    }
+
+    /// Reconcile from authority alone, never from a possibly serving file.
+    fn settle_ready(
+        &self,
+        observed: &Observed,
+        journal: &mut Journal,
+        etag: &str,
+    ) -> Result<(), String> {
+        let conflict = || {
+            fail(
+                "maintenance_state_conflict",
+                "the handoff differs from the journal",
+            )
+        };
+        let ready = observed.record.maintenance.as_ref().ok_or_else(conflict)?;
+        // Older jobs recorded Installing but no intent. Only a still
+        // visible, exact Ready can settle that legacy publication.
+        if journal.step == Step::Installing && journal.outcome.is_none() {
+            journal.outcome = Some(MaintenanceOutcome::Compacted);
+        }
+        let (outcome, file) = journal.publication()?;
+        if observed.record.epoch != journal.frozen_epoch
+            || ready.operation_id != journal.operation_id
+            || ready.state != MaintenanceState::Ready
+            || ready.outcome != Some(outcome)
+            || ready.sequence != Some(file.sequence)
+            || ready.database_sha256.as_ref() != Some(&file.sha256)
+        {
+            return Err(conflict());
+        }
+        let step = match outcome {
+            MaintenanceOutcome::Compacted => Step::Ready,
+            MaintenanceOutcome::Original => Step::Aborted,
+        };
+        if journal.step != step {
+            if !matches!(journal.step, Step::Publishing | Step::Installing) {
+                return Err(conflict());
+            }
+            journal.step = step;
+            self.log.write(journal, Some(etag))?;
+        }
+        Ok(())
+    }
+
     fn run(&self, database: &Path, work: &Path, admin: Option<&Path>) -> Result<Value, String> {
         // Taken before the journal and handoff are read, so every decision
         // is on the state found once a replay is waited out; held across
@@ -1036,23 +1127,29 @@ impl Job {
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
         check_work(work, database, &original, admin)?;
         let (observed, state) = self.handoff()?;
+        if state.is_some() && observed.record.epoch != journal.frozen_epoch {
+            return Err(fail(
+                "maintenance_state_conflict",
+                "the frozen epoch differs from the journal",
+            ));
+        }
         match (state, journal.step) {
-            (Some(MaintenanceState::Ready), Step::Ready | Step::Aborted) => {
+            (Some(MaintenanceState::Ready), _) => {
+                self.settle_ready(&observed, &mut journal, &etag)?;
                 return self.report(&journal);
             }
-            (Some(MaintenanceState::Ready), Step::Installing)
-                if observed
-                    .record
-                    .maintenance
-                    .as_ref()
-                    .and_then(|m| m.database_sha256.as_ref())
-                    == journal.candidate.as_ref().map(|c| &c.sha256) =>
-            {
-                // The handoff landed but its journal step did not.
-                journal.step = Step::Ready;
-                journal.outcome = Some(MaintenanceOutcome::Compacted);
-                self.log.write(&mut journal, Some(&etag))?;
-                let _ = reset_work(work, &self.op, false);
+            (Some(MaintenanceState::Frozen), Step::Publishing) => {
+                let (outcome, file) = journal.publication()?;
+                if facts(database, &observed.record.lineage, self.key.as_ref())? != *file
+                    || (outcome == MaintenanceOutcome::Compacted
+                        && sha(&original)? != journal.source.as_ref().map(|s| s.sha256.clone()))
+                {
+                    return Err(fail(
+                        "maintenance_state_conflict",
+                        "the installed files differ from the handoff intent",
+                    ));
+                }
+                self.publish(&observed, &mut journal, &etag, outcome)?;
                 return self.report(&journal);
             }
             (
@@ -1111,7 +1208,7 @@ impl Job {
                         database,
                         &mut journal,
                         &etag,
-                        &lineage,
+                        &observed,
                         "space_not_reclaimed",
                     );
                 }
@@ -1174,20 +1271,13 @@ impl Job {
             ));
         }
         sync_directory(&parent).map_err(io("sync the database directory"))?;
-        let (observed, _) = self.handoff()?;
-        self.store
-            .maintenance_ready(
-                &observed,
-                &self.op,
-                built.sequence,
-                &built.sha256,
-                MaintenanceOutcome::Compacted,
-            )
-            .map_err(describe)?;
-        journal.step = Step::Ready;
-        journal.outcome = Some(MaintenanceOutcome::Compacted);
-        self.log.write(&mut journal, Some(&etag))?;
         let _ = reset_work(work, &self.op, false);
+        self.publish(
+            &observed,
+            &mut journal,
+            &etag,
+            MaintenanceOutcome::Compacted,
+        )?;
         self.report(&journal)
     }
 
@@ -1198,30 +1288,18 @@ impl Job {
         database: &Path,
         journal: &mut Journal,
         etag: &str,
-        lineage: &str,
+        observed: &Observed,
         reason: &str,
     ) -> Result<Value, String> {
-        let at = facts(database, lineage, self.key.as_ref())?;
+        let at = facts(database, &observed.record.lineage, self.key.as_ref())?;
         if journal.source.as_ref().is_some_and(|s| *s != at) {
             return Err(fail(
                 "maintenance_source_changed",
                 "the database is not the journaled original",
             ));
         }
-        let (observed, _) = self.handoff()?;
-        self.store
-            .maintenance_ready(
-                &observed,
-                &self.op,
-                at.sequence,
-                &at.sha256,
-                MaintenanceOutcome::Original,
-            )
-            .map_err(describe)?;
         journal.source = Some(at);
-        journal.step = Step::Aborted;
-        journal.outcome = Some(MaintenanceOutcome::Original);
-        self.log.write(journal, Some(etag))?;
+        self.publish(observed, journal, etag, MaintenanceOutcome::Original)?;
         let mut report = self.report(journal)?;
         report["reason"] = json!(reason);
         Ok(report)
@@ -1232,25 +1310,34 @@ impl Job {
         // out must refuse, not have its serving candidate replaced.
         let _interlock = install_interlock(database)?;
         let (mut journal, etag) = self.journal()?;
-        let (observed, state) = self.handoff()?;
+        let (mut observed, state) = self.handoff()?;
         if state.is_none() {
             return Err(fail(
                 "maintenance_already_consumed",
                 "the authority holds no handoff for this operation; a writer may already have started",
             ));
         }
-        let lineage = observed.record.lineage.clone();
+        if observed.record.epoch != journal.frozen_epoch {
+            return Err(fail(
+                "maintenance_state_conflict",
+                "the frozen epoch differs from the journal",
+            ));
+        }
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
         // Authenticate before even completing an interrupted link move. A
         // digest alone cannot prove that abort has the right database key.
         if present(&original)? {
-            let at = facts(&original, &lineage, self.key.as_ref())?;
+            let at = facts(&original, &observed.record.lineage, self.key.as_ref())?;
             if journal.source.as_ref() != Some(&at) {
                 return Err(fail(
                     "maintenance_state_conflict",
                     "the preserved original does not match the journal",
                 ));
             }
+            observed = self
+                .store
+                .maintenance_refreeze(&observed, &self.op)
+                .map_err(describe)?;
         }
         // Both names on the original's inode: an interrupted NFS link move
         // (either preserving it or reinstalling it); keep the database name.
@@ -1273,7 +1360,7 @@ impl Job {
             sync_directory(parent).map_err(io("sync the database directory"))?;
         }
         let work = suffixed(database, &format!(".maintenance-{}", self.op));
-        let report = self.hand_off_original(database, &mut journal, &etag, &lineage, "aborted")?;
+        let report = self.hand_off_original(database, &mut journal, &etag, &observed, "aborted")?;
         let _ = reset_work(&work, &self.op, false);
         Ok(report)
     }
@@ -1304,17 +1391,27 @@ impl Job {
         if journal.step == Step::Finalized {
             return self.report(&journal);
         }
-        // Only a maintenance claim consumes a handoff at the frozen epoch
-        // (discard moves past it), so a writer there, or any later epoch,
-        // proves the installed file was taken over.
-        let consumed = observed.record.epoch > journal.frozen_epoch
-            || (observed.record.epoch == journal.frozen_epoch
-                && observed.record.writer_id.is_some());
-        if state.is_some() || !matches!(journal.step, Step::Ready | Step::Aborted) || !consumed {
-            return Err(fail(
+        let unclaimed = || {
+            fail(
                 "maintenance_not_consumed",
                 "finalize needs the handoff claimed by the writer started from it",
-            ));
+            )
+        };
+        if state.is_some()
+            || !matches!(journal.step, Step::Publishing | Step::Ready | Step::Aborted)
+        {
+            return Err(unclaimed());
+        }
+        // Discard also advances the epoch, but cannot leave a head from
+        // the frozen epoch as the next writer's base. Only its claimant can.
+        let (_, file) = journal.publication()?;
+        let claimed =
+            observed.record.epoch == journal.frozen_epoch && observed.record.writer_id.is_some();
+        let transferred = observed.record.base.as_ref().is_some_and(|base| {
+            base.epoch == journal.frozen_epoch && base.sequence >= file.sequence
+        });
+        if !claimed && !transferred {
+            return Err(unclaimed());
         }
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
         if let Some(at) = sha(&original)? {

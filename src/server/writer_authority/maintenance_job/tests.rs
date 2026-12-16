@@ -641,6 +641,277 @@ fn crashed_before_freeze(env: &Env, frozen_epoch: u64) -> String {
 }
 
 #[test]
+fn scheduled_recovers_a_lost_ready_journal_write_before_or_after_the_claim() {
+    for claim_first in [true, false] {
+        let (env, store, owner) = setup_ha();
+        let database = serving_writer(&env, &store, &owner);
+        let options = schedule_options(&database, None);
+        let op = crashed_before_freeze(&env, store.read().unwrap().record.epoch + 1);
+        let observed = store.read().unwrap();
+        store
+            .maintenance_freeze(
+                &observed,
+                observed.record.epoch,
+                &observed.record.revision,
+                &op,
+            )
+            .unwrap();
+        let meta = env.meta.clone();
+        env.meta.hook(Op::Put, "authority.json", move || {
+            meta.fault(Op::Put, "maintenance/", Fault::Refuse, 0, 1);
+        });
+        let error = tick(&env, &options, NOON).unwrap_err();
+        assert_eq!(code(&error), "maintenance_journal_unavailable");
+        let (intent, _) = Log::new(&store, &op).read().unwrap().unwrap();
+        assert_eq!(intent.outcome, Some(MaintenanceOutcome::Compacted));
+        let handoff = store.read().unwrap().record.maintenance.unwrap();
+        assert_eq!(handoff.state, MaintenanceState::Ready);
+        assert_eq!(handoff.operation_id, op);
+        assert_eq!(handoff.database_sha256, sha(&database).unwrap());
+        let saved = suffixed(&database, &format!(".pre-maintenance-{op}"));
+        assert!(saved.exists());
+        let later = NOON + 6 * 3_600_000;
+        if !claim_first {
+            let retry = tick(&env, &options, later).unwrap();
+            assert_eq!(retry["journal"]["step"], "ready");
+            assert_eq!(retry["stage"], "awaiting_writer");
+        }
+        start_writer(&env, &database);
+        let active = sha(&database).unwrap();
+        let done = tick(&env, &options, later).unwrap();
+        assert_eq!(done["stage"], "finalized");
+        assert_eq!(done["journal"]["outcome"], "compacted");
+        assert!(done["journal"]["reclaimed_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(sha(&database).unwrap(), active);
+        assert!(!saved.exists());
+    }
+}
+
+#[test]
+fn an_original_handoff_can_be_claimed_before_abort_journals_its_result() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    freeze(&env).unwrap();
+    let meta = env.meta.clone();
+    env.meta.hook(Op::Put, "authority.json", move || {
+        meta.fault(Op::Put, "maintenance/", Fault::Refuse, 0, 1);
+    });
+    let args = ["--database", db_arg(&database)];
+    let error = cmd(&env, "abort", &args).unwrap_err();
+    assert_eq!(code(&error), "maintenance_journal_unavailable");
+    start_writer(&env, &database);
+    let done = cmd(&env, "finalize", &args).unwrap();
+    assert_eq!(done["journal"]["outcome"], "original");
+    assert_eq!(done["journal"]["reclaimed_bytes"], 0);
+}
+
+#[test]
+fn no_space_recovery_retries_only_the_original_handoff() {
+    let (env, store, _) = setup_ha();
+    let database = env.dir.path().join("source.vlite");
+    let before = sha(&database).unwrap();
+    freeze(&env).unwrap();
+    env.meta
+        .fault(Op::Put, "authority.json", Fault::Refuse, 0, 1);
+    run(&env, &database, None).unwrap_err();
+    let pending = cmd(&env, "status", &[]).unwrap();
+    assert_eq!(pending["authority"]["maintenance"]["state"], "frozen");
+    assert_eq!(pending["journal"]["step"], "publishing");
+    assert_eq!(pending["journal"]["outcome"], "original");
+    let meta = env.meta.clone();
+    env.meta.hook(Op::Put, "authority.json", move || {
+        meta.fault(Op::Put, "maintenance/", Fault::Refuse, 0, 1);
+    });
+    let error = run(&env, &database, None).unwrap_err();
+    assert_eq!(code(&error), "maintenance_journal_unavailable");
+    let ready = store.read().unwrap().record.maintenance.unwrap();
+    assert_eq!(ready.outcome, Some(MaintenanceOutcome::Original));
+    assert_eq!(ready.database_sha256, before);
+    assert_eq!(
+        run(&env, &database, None).unwrap()["journal"]["step"],
+        "aborted"
+    );
+    start_writer(&env, &database);
+    let done = job(&env).finalize(&database).unwrap();
+    assert_eq!(done["journal"]["reclaimed_bytes"], 0);
+    assert_eq!(sha(&database).unwrap(), before);
+}
+
+#[test]
+fn a_refused_publication_intent_leaves_no_claimable_handoff() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    freeze(&env).unwrap();
+    env.meta.fault(Op::Put, "maintenance/", Fault::Refuse, 2, 1);
+    let error = run(&env, &database, None).unwrap_err();
+    assert_eq!(code(&error), "maintenance_journal_unavailable");
+    assert_eq!(
+        store.read().unwrap().record.maintenance.unwrap().state,
+        MaintenanceState::Frozen
+    );
+    assert!(original(&database).exists());
+    assert_eq!(
+        run(&env, &database, None).unwrap()["journal"]["step"],
+        "ready"
+    );
+}
+
+#[test]
+fn a_legacy_install_reconciles_only_the_exact_visible_candidate() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    freeze(&env).unwrap();
+    run(&env, &database, None).unwrap();
+    let job = job(&env);
+    let (mut legacy, etag) = job.journal().unwrap();
+    legacy.step = Step::Installing;
+    legacy.outcome = None;
+    job.log.write(&mut legacy, Some(&etag)).unwrap();
+    let built = legacy.candidate.as_ref().unwrap();
+    let mut observed = store.read().unwrap();
+    for (outcome, seq, digest) in [
+        (
+            MaintenanceOutcome::Original,
+            built.sequence,
+            built.sha256.clone(),
+        ),
+        (
+            MaintenanceOutcome::Compacted,
+            built.sequence + 1,
+            built.sha256.clone(),
+        ),
+        (
+            MaintenanceOutcome::Compacted,
+            built.sequence,
+            "f".repeat(64),
+        ),
+    ] {
+        observed = store
+            .maintenance_ready(&observed, OP, seq, &digest, outcome)
+            .unwrap();
+        let error = run(&env, &database, None).unwrap_err();
+        assert_eq!(code(&error), "maintenance_state_conflict");
+        assert_eq!(job.journal().unwrap().0, legacy);
+        assert_eq!(store.read().unwrap(), observed);
+    }
+    store
+        .maintenance_ready(
+            &observed,
+            OP,
+            built.sequence,
+            &built.sha256,
+            MaintenanceOutcome::Compacted,
+        )
+        .unwrap();
+    assert_eq!(
+        run(&env, &database, None).unwrap()["journal"]["step"],
+        "ready"
+    );
+}
+
+#[test]
+fn abort_withdraws_the_old_candidate_before_switching_the_handoff() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    freeze(&env).unwrap();
+    run(&env, &database, None).unwrap();
+    let prepared = store.read().unwrap();
+    let candidate = sha(&database).unwrap();
+    let source = sha(&original(&database)).unwrap();
+    let args = ["--database", db_arg(&database)];
+    env.meta
+        .fault(Op::Put, "authority.json", Fault::Refuse, 0, 1);
+    cmd(&env, "abort", &args).unwrap_err();
+    assert_eq!(sha(&database).unwrap(), candidate);
+    assert_eq!(sha(&original(&database)).unwrap(), source);
+    env.meta
+        .fault(Op::Put, "authority.json", Fault::Refuse, 1, 1);
+    cmd(&env, "abort", &args).unwrap_err();
+    assert_eq!(
+        store.read().unwrap().record.maintenance.unwrap().state,
+        MaintenanceState::Frozen
+    );
+    assert!(store.claim_maintenance(&prepared, OP, NOON).is_err());
+    assert_eq!(sha(&database).unwrap(), source);
+    let ready = cmd(&env, "abort", &args).unwrap();
+    assert_eq!(ready["journal"]["outcome"], "original");
+    start_writer(&env, &database);
+    assert_eq!(
+        job(&env).finalize(&database).unwrap()["journal"]["reclaimed_bytes"],
+        0
+    );
+}
+
+#[test]
+fn a_transferred_base_proves_consumption_only_at_the_handoff_epoch_and_sequence() {
+    for complete in [false, true] {
+        let (env, store, owner) = setup_ha();
+        let database = serving_writer(&env, &store, &owner);
+        freeze(&env).unwrap();
+        run(&env, &database, None).unwrap();
+        let ready = store.read().unwrap();
+        let sequence = ready.record.maintenance.as_ref().unwrap().sequence.unwrap();
+        let (claim, claimed) = store.claim_maintenance(&ready, OP, NOON).unwrap();
+        let mut head = claimed.record.base.clone().unwrap();
+        head.epoch = claim.epoch;
+        head.sequence = if complete { sequence } else { sequence - 1 };
+        let served = store.advance_head(&claim, &claimed, head).unwrap();
+        let next = store
+            .prepare_transfer(&served, claim.epoch, &served.record.revision)
+            .unwrap();
+        store.claim(&next, NOON + 1).unwrap();
+        let result = job(&env).finalize(&database);
+        if complete {
+            assert_eq!(result.unwrap()["journal"]["step"], "finalized");
+            assert!(!original(&database).exists());
+        } else {
+            assert_eq!(code(&result.unwrap_err()), "maintenance_not_consumed");
+            assert!(original(&database).exists());
+        }
+    }
+}
+
+#[test]
+fn a_claim_cannot_finalize_another_operations_journal() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    freeze(&env).unwrap();
+    run(&env, &database, None).unwrap();
+    start_writer(&env, &database);
+    let job = job(&env);
+    let (mut journal, etag) = job.journal().unwrap();
+    journal.operation_id = "9".repeat(32);
+    job.log.write(&mut journal, Some(&etag)).unwrap();
+    assert_eq!(
+        code(&job.finalize(&database).unwrap_err()),
+        "maintenance_journal_invalid"
+    );
+    assert!(original(&database).exists());
+}
+
+#[test]
+fn discard_without_its_journal_update_is_not_a_claim() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    freeze(&env).unwrap();
+    run(&env, &database, None).unwrap();
+    let saved = sha(&original(&database)).unwrap().unwrap();
+    env.meta.fault(Op::Put, "maintenance/", Fault::Refuse, 0, 1);
+    let error = cmd(
+        &env,
+        "discard",
+        &["--acknowledge-unarchived-loss", "discard"],
+    )
+    .unwrap_err();
+    assert_eq!(code(&error), "maintenance_journal_unavailable");
+    let discarded = store.read().unwrap();
+    store.claim(&discarded, NOON).unwrap();
+    let error = cmd(&env, "finalize", &["--database", db_arg(&database)]).unwrap_err();
+    assert_eq!(code(&error), "maintenance_not_consumed");
+    assert_eq!(sha(&original(&database)).unwrap(), Some(saved));
+}
+
+#[test]
 fn scheduled_recovers_an_execution_that_crashed_before_the_freeze() {
     let (env, store, owner) = setup_ha();
     let database = serving_writer(&env, &store, &owner);
