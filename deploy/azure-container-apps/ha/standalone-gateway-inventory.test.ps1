@@ -1,0 +1,160 @@
+#Requires -Version 7.4
+# Synthetic, offline recordings only; no Azure commands or external state.
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'standalone-fixture\gateway-inventory.ps1')
+function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
+function Copy-Recording($Value) { return , (ConvertFrom-Json -AsHashtable -InputObject (ConvertTo-Json -InputObject $Value -Depth 100)) }
+function Assert-Refused([string]$Label, [scriptblock]$Change) {
+    $args = Copy-Recording $script:recording
+    & $Change $args
+    $errorText = $null
+    try { Test-VLiteHaStandaloneGatewayInventory @args | Out-Null } catch { $errorText = $_.Exception.Message }
+    Assert ($errorText -ceq 'gateway_inventory_refused: invalid, incomplete, or contradictory evidence; details withheld.') "Expected safe refusal: $Label"
+}
+
+$config = @{
+    EnableHa = $true; AllowUnqualifiedWriterStorage = $true; EnableReaders = $true
+    SubscriptionId = 'synthetic-sub'; ResourceGroup = 'synthetic-group'; Location = 'synthetic-region'
+    DeploymentId = 'synthetic-ha'; Environment = 'synthetic-env'
+    GatewayName = 'synthetic-gateway'; WriterName = 'synthetic-writer'; ReaderName = 'synthetic-reader'
+    ShareName = 'synthetic-share'; WriterStorageName = 'synthetic-storage'
+    Image = ('example.invalid/vlite@sha256:' + ('a' * 64)); WorkloadProfileName = 'Consumption'
+    GatewayMinReplicas = 2; GatewayMaxReplicas = 4; GatewayHttpConcurrency = 5
+    ReaderMinReplicas = 1; ReaderMaxReplicas = 3; ReaderHttpConcurrency = 5
+    ReaderCapacityBytes = 1048576; ReaderStalenessBoundMs = 10000; ReaderPollIntervalMs = 100
+    SCtlMs = 5000; PollIntervalMs = 100; EnvelopeLifetimeMs = 1000; MaxLifetimeMs = 1000
+    SkewMs = 100; ReadinessPropagationMs = 1000; DrainTimeoutMs = 1000; SafetyMarginMs = 1000
+    GatewayTerminationGracePeriodSeconds = 4; WriterTerminationGracePeriodSeconds = 4; ReaderTerminationGracePeriodSeconds = 4
+    GatewayStartupBudgetSeconds = 100; WriterStartupBudgetSeconds = 100; ReaderStartupBudgetSeconds = 100
+    WriterStopBudgetMs = 1000; ReaderStopBudgetMs = 1000
+    MaxRequestBytes = 1024; MaxInFlight = 10; UpstreamTimeoutMs = 1000; MaxBuckets = 10
+    SecretGeneration = 1; ActiveKid = 'synthetic-key'; WriterAudience = 'synthetic-writer'; ReaderAudience = 'synthetic-reader'
+    ControlTargetFile = '/run/vlite/control-target.json'; ControlObject = 'control.json'
+    SigningKeyFile = '/run/vlite/signing-key'; PublicKeyBundleFile = '/run/vlite/public-keys.json'
+    ReaderTargetFile = '/run/vlite/archive-target.json'; FollowerDir = '/data'
+}
+$group = "/subscriptions/$($config.SubscriptionId)/resourceGroups/$($config.ResourceGroup)"
+foreach ($role in @('Gateway', 'Writer', 'Reader')) {
+    $config["${role}IdentityId"] = "$group/providers/Microsoft.ManagedIdentity/userAssignedIdentities/test-$($role.ToLowerInvariant())"
+    $config["${role}Cpu"] = 0.25
+    $config["${role}Memory"] = '0.5Gi'
+}
+$environment = "$group/providers/Microsoft.App/managedEnvironments/$($config.Environment)"
+$secrets = @{
+    'control-target-g1' = 'synthetic-control'
+    'gateway-config-g1' = (ConvertTo-Json -Compress -Depth 20 (New-VLiteHaGatewayConfig $config -ReaderOnlyQualification))
+    'gw-seed-g1' = 'synthetic-secret-never-print'
+    'verify-g1' = 'synthetic-verification'
+}
+$render = New-VLiteHaGatewayTemplate $config $environment $secrets 'g1' -ReaderOnlyQualification
+$revisionName = "$($config.GatewayName)--g1"
+$appId = "$group/providers/Microsoft.App/containerApps/$($config.GatewayName)"
+$revisionId = "$appId/revisions/$revisionName"
+$fqdn = 'synthetic.example.invalid'
+$app = Copy-Recording $render
+$app.id = $appId
+$app.properties.provisioningState = 'Succeeded'
+$app.properties.latestRevisionName = $revisionName
+$app.properties.latestReadyRevisionName = $revisionName
+$app.properties.configuration.ingress.fqdn = $fqdn
+$app.properties.configuration.ingress.traffic = @(@{ revisionName = $revisionName; weight = 100 })
+$app.properties.configuration.secrets = @($render.properties.configuration.secrets | ForEach-Object { @{ name = $_.name } })
+$revision = @{ id = $revisionId; name = $revisionName; properties = @{
+        active = $true; replicas = 2; healthState = 'Healthy'; runningState = 'Running'
+        provisioningState = 'Provisioned'; template = (Copy-Recording $render.properties.template)
+    } }
+$replicas = @(
+    foreach ($n in 1, 2) {
+        $name = "$revisionName-replica$n"
+        @{ name = $name; id = "$revisionId/replicas/$name"; properties = @{
+                runningState = 'Running'; containers = @(@{ name = 'vlite'; runningState = 'Running'; ready = $true; started = $true })
+            } }
+    }
+)
+$script:recording = @{
+    App = $app; Revisions = @{ value = @($revision) }
+    ReplicaInventories = @(@{ revisionName = $revisionName; inventory = @{ value = $replicas } })
+    Render = $render; Config = $config; ExpectedImage = $config.Image
+    ExpectedRevision = $revisionName; ExpectedFqdn = $fqdn
+}
+$partial = Test-VLiteHaStandaloneGatewayInventory @recording
+Assert ($partial.status -ceq 'PartialConfigurationUnverified' -and -not $partial.configurationAttestedByCaller -and
+    -not $partial.fleetFallbackCounterProven -and -not $partial.qualified) 'Missing attestation must remain partial.'
+$attested = Test-VLiteHaStandaloneGatewayInventory @recording -ConfigurationAttested $true
+Assert ($attested.status -ceq 'InventoryValidatedConfigurationAttested' -and $attested.configurationAttestedByCaller -and
+    -not $attested.fleetFallbackCounterProven -and -not $attested.qualified) 'Attestation must not imply qualification or fleet counters.'
+Assert ((ConvertTo-Json $attested) -cnotmatch 'synthetic-secret-never-print') 'Result disclosed a secret.'
+$json = ConvertTo-Json -InputObject $recording -Depth 100
+$raw = ConvertFrom-Json -InputObject $json
+$rawArgs = @{}
+foreach ($property in $raw.PSObject.Properties) { $rawArgs[$property.Name] = $property.Value }
+Assert ((Test-VLiteHaStandaloneGatewayInventory @rawArgs).status -ceq 'PartialConfigurationUnverified') 'Raw PSCustomObject recording should be accepted.'
+$latest = Copy-Recording $recording
+$latest.App.properties.configuration.ingress.traffic = @(@{ latestRevision = $true; weight = 100 })
+$latest.App.properties.environmentId = $latest.App.properties.managedEnvironmentId
+$latest.App.properties.Remove('managedEnvironmentId')
+Assert ((Test-VLiteHaStandaloneGatewayInventory @latest).status -ceq 'PartialConfigurationUnverified') 'Latest traffic and environmentId readback should be accepted.'
+$old = Copy-Recording $recording
+$oldName = "$($config.GatewayName)--old"
+$oldId = "$appId/revisions/$oldName"
+$old.Revisions.value += @{ id = $oldId; name = $oldName; properties = @{ active = $false; replicas = 0 } }
+$old.ReplicaInventories += @{ revisionName = $oldName; inventory = @{ value = @() } }
+Assert ((Test-VLiteHaStandaloneGatewayInventory @old).status -ceq 'PartialConfigurationUnverified') 'A completely inventoried inactive empty revision should be accepted.'
+
+Assert-Refused 'wrong digest' { param($a) $a.App.properties.template.containers[0].image = 'example.invalid/vlite@sha256:' + ('b' * 64) }
+Assert-Refused 'revision digest' { param($a) $a.Revisions.value[0].properties.template.containers[0].image = 'example.invalid/vlite@sha256:' + ('b' * 64) }
+Assert-Refused 'tag image' { param($a) $a.ExpectedImage = 'example.invalid/vlite:latest' }
+Assert-Refused 'traffic weight' { param($a) $a.App.properties.configuration.ingress.traffic[0].weight = 99 }
+Assert-Refused 'traffic revision' { param($a) $a.App.properties.configuration.ingress.traffic[0].revisionName += 'x' }
+Assert-Refused 'additional traffic target' { param($a) $a.App.properties.configuration.ingress.traffic += @{ revisionName = 'other'; weight = 0 } }
+Assert-Refused 'extra serving revision' {
+    param($a)
+    $r = Copy-Recording $a.Revisions.value[0]
+    $r.name += 'extra'; $r.id = "$($a.App.id)/revisions/$($r.name)"
+    $a.Revisions.value += $r
+    $a.ReplicaInventories += @{ revisionName = $r.name; inventory = @{ value = @() } }
+}
+Assert-Refused 'inactive revision with replicas' {
+    param($a)
+    $r = Copy-Recording $a.Revisions.value[0]
+    $r.name += 'old'; $r.id = "$($a.App.id)/revisions/$($r.name)"; $r.properties.active = $false
+    $a.Revisions.value += $r
+    $a.ReplicaInventories += @{ revisionName = $r.name; inventory = @{ value = @() } }
+}
+Assert-Refused 'missing replica' { param($a) $a.ReplicaInventories[0].inventory.value = @($a.ReplicaInventories[0].inventory.value[0]) }
+Assert-Refused 'duplicate replicas' { param($a) $a.ReplicaInventories[0].inventory.value[1] = $a.ReplicaInventories[0].inventory.value[0] }
+Assert-Refused 'unready replica' { param($a) $a.ReplicaInventories[0].inventory.value[0].properties.containers[0].ready = $false }
+Assert-Refused 'wrong replica id' { param($a) $a.ReplicaInventories[0].inventory.value[0].id += 'x' }
+Assert-Refused 'projection change' { param($a) $a.Revisions.value[0].properties.template.volumes[0].secrets[0].path = 'other' }
+Assert-Refused 'render change' { param($a) $a.Render.properties.template.scale.minReplicas = 1 }
+Assert-Refused 'mount change' { param($a) $a.App.properties.template.containers[0].volumeMounts[0].mountPath = '/other' }
+Assert-Refused 'probe change' { param($a) $a.App.properties.template.containers[0].probes[1].httpGet.path = '/health' }
+Assert-Refused 'ingress change' { param($a) $a.App.properties.configuration.ingress.targetPort = 9999 }
+Assert-Refused 'role change' { param($a) $a.App.tags.vliteHaRole = 'writer' }
+Assert-Refused 'launch change' { param($a) $a.App.properties.template.containers[0].args[0] = 'writer' }
+Assert-Refused 'policy default' {
+    param($a)
+    $s = @($a.Render.properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')[0]
+    $doc = ConvertFrom-Json -AsHashtable $s.value
+    $doc.Remove('read_policy'); $s.value = ConvertTo-Json -Compress -Depth 20 $doc
+}
+Assert-Refused 'duplicate config keys' {
+    param($a)
+    $s = @($a.Render.properties.configuration.secrets | Where-Object name -CEQ 'gateway-config-g1')[0]
+    $s.value = $s.value.Insert(1, '"read_policy":"default",')
+}
+Assert-Refused 'wrong expected FQDN' { param($a) $a.ExpectedFqdn = 'other.example.invalid' }
+Assert-Refused 'wrong environment' { param($a) $a.App.properties.managedEnvironmentId += 'x' }
+Assert-Refused 'unknown pagination' { param($a) $a.Revisions.nextLink = 'next' }
+Assert-Refused 'malformed bool' { param($a) $a.Revisions.value[0].properties.active = 'true' }
+Assert-Refused 'malformed replica list' { param($a) $a.ReplicaInventories[0].inventory.value = 'not-an-array' }
+Assert-Refused 'malformed attestation' { param($a) $a.ConfigurationAttested = 'true' }
+Assert-Refused 'non-ordinal revision' { param($a) $a.ExpectedRevision = $a.ExpectedRevision.ToUpperInvariant() }
+Assert-Refused 'non-ordinal FQDN' { param($a) $a.App.properties.configuration.ingress.fqdn = $a.ExpectedFqdn.ToUpperInvariant() }
+Assert-Refused 'non-ordinal command' { param($a) $a.App.properties.template.containers[0].args[0] = 'GATEWAY' }
+Assert-Refused 'non-ordinal role' { param($a) $a.App.tags.vliteHaRole = 'GATEWAY' }
+Assert-Refused 'unknown secret name' { param($a) $a.App.properties.configuration.secrets[0].name += 'x' }
+Assert-Refused 'unhealthy revision' { param($a) $a.Revisions.value[0].properties.healthState = 'Degraded' }
+Assert-Refused 'one replica' { param($a) $a.Revisions.value[0].properties.replicas = 1; $a.ReplicaInventories[0].inventory.value = @($a.ReplicaInventories[0].inventory.value[0]) }
+
+'standalone gateway inventory: synthetic offline tests passed'
