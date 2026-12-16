@@ -14,7 +14,7 @@ production resources: `prepare.ps1` and `maintenance-driver.ps1` refuse
 | `bootstrap.sh` | Bootstrap Job script (`init`, `route`); also used by the local runner. LF only. |
 | `assert.ps1` | Data/credential assertions through the gateway (`seed`, `churn`, `verify`, `reader`). |
 | `local-topology.py` | Complete local topology qualification (Linux + Azurite, real processes). |
-| `local-topology.test.py` | Offline stdlib tests for the opt-in strict cutover reads (`python3 -B local-topology.test.py`). |
+| `local-topology.test.py` | Offline stdlib tests for strict and planned cutover (`python3 -B local-topology.test.py`). |
 
 Image is a parameter. Label every result with the image's source pin. For
 example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
@@ -27,7 +27,7 @@ example, `vlitehaq121346b476.azurecr.io/vlite-s8@sha256:24b8a020...e566` proves
 CARGO_TARGET_DIR=/root/<own-target> cargo build --features server --bin vlite-server
 python3 deploy/azure-container-apps/ha/standalone-fixture/local-topology.py \
   --bin /root/<own-target>/debug/vlite-server --work /root/sa-topo \
-  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads]
+  --result /mnt/q/Temp/<new-dir>/local-topology.json [--keep] [--check-cutover-reads] [--planned-cut]
 ```
 
 Requires docker (Azurite 3.38.0), pwsh 7.2+ and python3. Each run owns:
@@ -172,6 +172,39 @@ evidence:
 
 No token, response body or header value is stored. Sampler exceptions are
 redacted.
+
+### Encrypted planned cutover (`--planned-cut`, opt-in)
+
+Use a `vlite-server` build that supports `maintenance freeze --planned-cut
+encrypted-v1` and `maintenance scheduled --planned-cut encrypted-v1`. The
+runner checks both parsers without a target or a key, before creating the
+run directory or starting Azurite. An older or incompatible binary is
+rejected without a topology run or result file; there is no legacy fallback.
+
+The runner generates a fresh database key in memory for each run. The
+existing `bootstrap.sh init` creates the encrypted database through its
+temporary server. The legacy standalone writer archives it and the same
+reader tails the encrypted archive across both maintenance cycles. The key
+is supplied as `VLITE_ENCRYPTION_KEY_HEX` only to bootstrap init, writer,
+reader, and the key-consuming `maintenance run`, `abort`, and `scheduled`
+verbs. It is not passed to route, freeze, finalize or gateway, or written
+to arguments, configuration, logs or results.
+
+This mode automatically enables strict cutover probes. It leaves the reader's
+10 s staleness bound unchanged and waits 21 s after each actual writer exit
+before launching any restart. Each cycle must show a measured hold of at
+least 20 s and a complete valid reader response that both starts past 10 s
+after the exit and finishes before the first restart. A refused restart
+cannot lengthen the measured hold. All the strict checks still apply, including
+no retry or fallback and convergence on the journal candidate. Manual
+finalize waits for the successor head, no maintenance handoff, and an absent
+`planned` field in `authority show` (neither `requested` nor `sealed`).
+The scheduled command drives its own finalization; the fixture also checks
+that its completed authority has no remaining handoff or planned cut.
+
+The result adds `planned_cut: "encrypted-v1"` and, for each cycle,
+`first_writer_restart_s`, `writer_hold_s`, `successor_launch_gap_s`, and
+`past_bound_valid_samples` in `cutover_reads`.
 
 ### Result recorded at integration
 

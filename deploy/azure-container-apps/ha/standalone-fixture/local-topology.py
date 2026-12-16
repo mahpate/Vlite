@@ -20,18 +20,20 @@ verify (gateway/writer continuity) and assert reader (reader-backed evidence).
 Every cycle asserts a finalized journal with positive reclaimed bytes and the
 epoch advance; the route stays at epoch 1 throughout.
 
-Deviations from the ACA render, all transport-only: loopback http instead of
+Default deviations from the ACA render: loopback http instead of
 ACA ingress TLS, Azurite emulator_shared_key instead of managed identity, a
 native directory instead of the NFS share, archive interval 60 s instead of
 300 s (so the reader tails within the assert timeout), and no ACA probes.
 
 Usage (WSL, as root, docker available):
   python3 local-topology.py --bin /root/sturdy-target/debug/vlite-server \
-      --work /root/sa-topo --result /mnt/q/Temp/<dir>/local-topology.json [--keep] [--check-cutover-reads]
+      --work /root/sa-topo --result /mnt/q/Temp/<dir>/local-topology.json [--keep] [--check-cutover-reads] [--planned-cut]
 --check-cutover-reads (opt-in, off by default) additionally samples one
 single-attempt gateway read about every 200 ms across each manual and scheduled
 cycle, from before the freeze until the reader serves the successor, and fails
 unless every read was reader-served (see README "Strict cutover reads").
+--planned-cut additionally qualifies encrypted planned maintenance and holds
+writer restarts past the unchanged reader staleness bound.
 Cleanup removes only what this run created: its Azurite container, its own
 processes and its own --work/run-<id> directory. It stops and joins the writer
 restart loop first. The run fails (status "failed", exit 1) unless every check
@@ -50,6 +52,11 @@ SCOPE = "ha-sa-tenant"
 OBJECT = "control.json"
 WINDOW = "00:00-23:59"
 MIN_RECLAIMED = 64 * 1024
+ENCRYPTION_KEY_ENV = "VLITE_ENCRYPTION_KEY_HEX"
+PLANNED_FLAGS = ("--planned-cut", "encrypted-v1")
+READER_STALENESS_MS = 10000
+PLANNED_MIN_GAP = 20            # seconds of enforced writer absence
+PLANNED_RESTART_DELAY = PLANNED_MIN_GAP + 1
 # --check-cutover-reads (opt-in): strict, single-attempt reads during each cycle.
 CUTOVER_PATH = "/v1/collections/docs/vectors/1"
 CUTOVER_VECTOR = [1.0, 0.0]
@@ -229,7 +236,7 @@ def cutover_kind(sample, epochs):
 
 
 def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, predecessor, successor, candidate,
-                     writer_marks, fallbacks, thread_error, thread_alive, thread_stopped):
+                     writer_marks, fallbacks, thread_error, thread_alive, thread_stopped, planned_cut=False):
     """Strict verdict plus bounded, nonsecret evidence for one sampled maintenance cycle.
 
     observed_end is the monotonic time stop was requested; thread_alive whether
@@ -312,7 +319,7 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, prede
     later = [(k, t) for k, t in marks if old_exit is not None and t > old_exit]
     launch = later[-1][1] if later and later[-1][0] == "launch" else None
     gap = [ok for s, ok in zip(samples, valid)
-           if old_exit is not None and launch is not None and s["t0"] > old_exit and s["t1"] < launch]
+           if launch is not None and s["t0"] > old_exit and s["t1"] < launch]
     if old_exit is None:
         failures.append("no old writer exit observed after the cycle began")
     elif launch is None:
@@ -338,6 +345,23 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, prede
         entry = by_epoch.setdefault(str(e), {"samples": 0, "sequence_min": q, "sequence_max": q})
         entry["samples"] += 1
         entry["sequence_min"], entry["sequence_max"] = min(entry["sequence_min"], q), max(entry["sequence_max"], q)
+    planned_evidence = {}
+    if planned_cut:
+        # Use the first attempted restart, even if it was refused. Time spent
+        # in refused restarts cannot make a short enforced hold qualify.
+        first_launch = next((t for k, t in later if k == "launch"), None)
+        hold = None if first_launch is None else first_launch - old_exit
+        past_bound = 0
+        if first_launch is not None and observed_end is not None and first_launch <= observed_end:
+            bound = old_exit + READER_STALENESS_MS / 1000
+            past_bound = sum(ok for s, ok in zip(samples, valid) if s["t0"] > bound and s["t1"] < first_launch)
+        if hold is None or hold < PLANNED_MIN_GAP:
+            failures.append(f"planned writer hold must be at least {PLANNED_MIN_GAP}s")
+        if not past_bound:
+            failures.append(f"no complete valid read past the {READER_STALENESS_MS}ms reader bound during the hold")
+        planned_evidence = {"first_writer_restart_s": rel(first_launch), "writer_hold_s": hold,
+                            "successor_launch_gap_s": None if launch is None else launch - old_exit,
+                            "past_bound_valid_samples": past_bound}
     return {"passed": not failures, "failures": failures[:CUTOVER_FAILURES], "failure_count": len(failures),
             "path": CUTOVER_PATH, "interval_ms": round(CUTOVER_INTERVAL * 1000), "retries": 0,
             "samples": len(samples), "valid_samples": sum(valid), "status_counts": dict(statuses),
@@ -353,7 +377,7 @@ def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, prede
             "max_start_interval_s": round(longest, 3),
             "gateway_reader_fallbacks": {"before": fallbacks[0], "after": fallbacks[1]},
             "sampler": {"alive_at_stop": thread_alive, "stopped": thread_stopped, "error": thread_error},
-            "segments": segments}
+            "segments": segments, **planned_evidence}
 
 
 class Topology:
@@ -372,13 +396,34 @@ class Topology:
         self.cutover_samplers = []
         self.stop_writer = threading.Event()
         self.result = {"schema": "vlite.standalone-local-topology/1", "run": self.run, "steps": [], "checks": []}
+        self.planned_cut = bool(getattr(args, "planned_cut", False))
+        self.encryption_key = secrets.token_hex(32) if self.planned_cut else None
+        if self.planned_cut:
+            self.result["planned_cut"] = PLANNED_FLAGS[1]
         if self.cutover_opt_in():
             self.result["cutover_reads"] = {}
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("VLITE_")}
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("VLITE_")}
 
     def cutover_opt_in(self):
         # Subclasses (the container adapter) build args without this attribute: default off.
-        return bool(getattr(self.args, "check_cutover_reads", False))
+        return self.planned_cut or bool(getattr(self.args, "check_cutover_reads", False))
+
+    def database_env(self, env):
+        if self.encryption_key is None:
+            return env
+        return {**env, ENCRYPTION_KEY_ENV: self.encryption_key}
+
+    def preflight_planned_cut(self):
+        if not self.planned_cut:
+            return
+        for verb in ("freeze", "scheduled"):
+            # Deliberately omit the required target. The real parser validates
+            # flags first, so this distinguishes support without opening a store.
+            probe = subprocess.run([self.args.bin, "maintenance", verb, *PLANNED_FLAGS], env=self.env,
+                                   capture_output=True, text=True, timeout=30)
+            if probe.returncode != 1 or "invalid_arguments: --target-file is required" not in probe.stderr:
+                raise SystemExit(f"--planned-cut requires a vlite-server that supports maintenance {verb} "
+                                 f"{' '.join(PLANNED_FLAGS)}; no topology was started")
 
     # ---------- plumbing ----------
     def step(self, name, **detail):
@@ -395,14 +440,21 @@ class Topology:
     def cli(self, *argv, env=None):
         p = subprocess.run([self.args.bin, *argv], env=env or self.env, capture_output=True, text=True, timeout=1800)
         if p.returncode != 0:
-            raise SystemExit(f"vlite-server {' '.join(argv[:2])} failed ({p.returncode}): {p.stderr.strip()[-2000:]}")
-        return p.stdout
+            detail = redact(p.stderr, (self.encryption_key,)).strip()[-2000:]
+            raise SystemExit(f"vlite-server {' '.join(argv[:2])} failed ({p.returncode}): {detail}")
+        return redact(p.stdout, (self.encryption_key,))
 
-    def cli_json(self, *argv):
-        out = self.cli(*argv).strip()
+    def cli_json(self, *argv, env=None):
+        out = (self.cli(*argv) if env is None else self.cli(*argv, env=env)).strip()
         return json.loads(out[out.index("{"):])
 
     def operator(self, *argv):
+        if self.planned_cut and argv[0] == "maintenance":
+            verb = argv[1]
+            env = self.database_env(self.env) if verb in ("run", "abort", "scheduled") else self.env
+            if verb in ("freeze", "scheduled"):
+                argv += PLANNED_FLAGS
+            return self.cli_json(*argv, "--target-file", self.archive_target, "--shared-key-file", self.key, env=env)
         return self.cli_json(*argv, "--target-file", self.archive_target, "--shared-key-file", self.key)
 
     def spawn(self, name, argv, env=None):
@@ -446,7 +498,7 @@ class Topology:
         os.makedirs(self.follower)
         self.reader_apply = os.path.join(self.cfg, "reader.json")
         write_json(self.reader_apply, {"capacity_bytes": 1073741824, "follower_dir": self.follower, "poll_interval_ms": 100,
-                                       "staleness_bound_ms": 10000, "target_file": self.archive_target,
+                                       "staleness_bound_ms": READER_STALENESS_MS, "target_file": self.archive_target,
                                        "shared_key_file": self.key})
         self.gateway_port = free_port()
         self.gateway_cfg = os.path.join(self.cfg, "gateway.json")
@@ -466,13 +518,16 @@ class Topology:
                "VLITE_FIXTURE_ARCHIVE": self.archive_target, "VLITE_FIXTURE_CONTROL": self.control_target,
                "VLITE_FIXTURE_SHARED_KEY_FILE": self.key, "VLITE_FIXTURE_CONTROL_OBJECT": OBJECT,
                "VLITE_FIXTURE_SCOPE": SCOPE, "VLITE_FIXTURE_PORT": str(free_port())}
+        if argv[0] == "init":
+            env = self.database_env(env)
         p = subprocess.run(["bash", os.path.join(HERE, "bootstrap.sh"), *argv], env=env, capture_output=True, text=True,
                            timeout=600)
+        stderr = redact(p.stderr, (self.encryption_key,))
         with open(os.path.join(self.logs, f"bootstrap-{argv[0]}.log"), "a") as f:
-            f.write(p.stderr)
+            f.write(stderr)
         if p.returncode != 0:
-            raise SystemExit(f"bootstrap {argv[0]} failed: {p.stderr.strip()[-2000:]}")
-        return p.stdout
+            raise SystemExit(f"bootstrap {argv[0]} failed: {stderr.strip()[-2000:]}")
+        return redact(p.stdout, (self.encryption_key,))
 
     # ---------- processes ----------
     def writer_loop(self):
@@ -480,7 +535,7 @@ class Topology:
                 "--gateway-trust-file", self.trust, "--token-file", self.token_file, "--durability", "full",
                 "--authority-target-file", self.archive_target, "--authority-shared-key-file", self.key,
                 "--archive-policy-file", self.policy]
-        env = {**self.env, "VLITE_CLOUD_BACKUP_SHARED_KEY_FILE": self.key}
+        env = self.database_env({**self.env, "VLITE_CLOUD_BACKUP_SHARED_KEY_FILE": self.key})
         while not self.stop_writer.is_set():
             self.writer_marks.append(("launch", time.monotonic()))
             proc = self.spawn("writer", argv, env)
@@ -489,14 +544,17 @@ class Topology:
             self.writer_marks.append(("exit", time.monotonic()))
             self.writer_runs.append({"pid": proc.pid, "started": started, "seconds": round(time.time() - started, 1),
                                      "exit": code})
-            if not self.stop_writer.is_set():
+            if self.planned_cut:
+                self.stop_writer.wait(PLANNED_RESTART_DELAY)
+            elif not self.stop_writer.is_set():
                 time.sleep(2)  # ACA restart backoff stand-in
 
     def start(self):
         out = self.bootstrap("init")
         line = next(l for l in out.splitlines() if l.startswith("VLITE_FIXTURE_TOKENS "))
         self.tokens_file = os.path.join(self.root, "tokens.txt")
-        open(self.tokens_file, "w").write(line)
+        with open(self.tokens_file, "w") as f:
+            f.write(line)
         tokens = json.loads(line[len("VLITE_FIXTURE_TOKENS "):])
         self.lineage = tokens["lineage"]
         self.step("bootstrap init", tenant=tokens["tenant"], lineage=self.lineage)
@@ -510,7 +568,10 @@ class Topology:
         reader_argv = [self.args.bin, os.path.join(self.follower, "reader-a", "database.vlite"), "--serve-mode", "reader",
                        "--bind", f"127.0.0.1:{self.reader_port}", "--gateway-trust-file", self.trust,
                        "--token-file", self.token_file, "--reader-apply-file", self.reader_apply]
-        self.reader = self.spawn("reader", reader_argv)
+        if self.planned_cut:
+            self.reader = self.spawn("reader", reader_argv, self.database_env(self.env))
+        else:
+            self.reader = self.spawn("reader", reader_argv)
         reader = f"http://127.0.0.1:{self.reader_port}"
         wait_for("reader /ready", lambda: http("GET", reader + "/ready")[0] == 200, 180)
         self.step("reader ready", pid=self.reader.pid)
@@ -572,6 +633,8 @@ class Topology:
         self.check(f"{label}: epoch advanced", shown["epoch"] > epoch_before and shown["head"]["epoch"] == shown["epoch"],
                    f"{epoch_before} -> {shown['epoch']} head {shown['head']['epoch']}")
         self.check(f"{label}: no handoff left", not shown.get("maintenance"), json.dumps(shown.get("maintenance")))
+        if self.planned_cut:
+            self.check(f"{label}: no planned cut left", "planned" not in shown)
         self.check(f"{label}: route still at epoch 1 (G9 floor)", self.route_epoch() == 1)
         self.result[label] = {"journal": journal, "reclaimed_bytes": max(reclaimed), "epoch_before": epoch_before,
                               "epoch_after": shown["epoch"], "head_set": shown["head"].get("set_id")}
@@ -590,9 +653,11 @@ class Topology:
                               "--writer-stopped", "confirmed", "--window", WINDOW)
         self.check("manual: run left the journal ready", ready["journal"]["step"] == "ready", ready["journal"]["step"])
         self.step("manual run", step=ready["journal"]["step"])
-        target = frozen["authority"]["epoch"]
+        # A planned request can be acknowledged before sealing advances the epoch.
+        target = before["epoch"] + 1 if self.planned_cut else frozen["authority"]["epoch"]
         wait_for(f"head epoch {target}", lambda: (s := self.operator("authority", "show")).get("head") and
-                 s["head"].get("epoch") == target and not s.get("maintenance"), 240)
+                 s["head"].get("epoch") == target and not s.get("maintenance")
+                 and (not self.planned_cut or "planned" not in s), 240)
         report = self.operator("maintenance", "finalize", "--operation-id", operation, "--database", self.database)
         self.step("manual finalize", step=(report.get("journal") or {}).get("step"))
         self.result["manual_report"] = report
@@ -643,7 +708,7 @@ class Topology:
         url = self.gateway_url + CUTOVER_PATH
         floor = getattr(self, "reader_high_water", None)
         before = self.fallbacks()
-        sampler = CutoverSampler(lambda: cutover_get(url, token), self.lineage, secrets=(token,))
+        sampler = CutoverSampler(lambda: cutover_get(url, token), self.lineage, secrets=(token, self.encryption_key))
         self.cutover_samplers.append(sampler)
         cycle_start = None
         try:
@@ -651,6 +716,10 @@ class Topology:
             deadline = time.monotonic() + CUTOVER_FIRST_SECONDS
             while not sampler.samples and sampler.thread.is_alive() and time.monotonic() < deadline:
                 time.sleep(0.02)
+            if self.planned_cut:
+                self.check(f"{label}: reader probe valid before freeze",
+                           bool(sampler.samples) and floor is not None and cutover_converged(
+                               sampler.samples[0], *floor))
             cycle_start = time.monotonic()
             epoch = cycle()
             successor, candidate = self.cutover_target(label)
@@ -670,7 +739,7 @@ class Topology:
                     floor=floor, predecessor=info.get("epoch_before", floor[0] if floor else None),
                     successor=successor, candidate=candidate, writer_marks=list(self.writer_marks),
                     fallbacks=(before, self.fallbacks()), thread_error=sampler.error, thread_alive=alive,
-                    thread_stopped=stopped)
+                    thread_stopped=stopped, planned_cut=self.planned_cut)
             except Exception as error:
                 evidence = {"passed": False, "failures": [f"evaluation error: {type(error).__name__}"],
                             "failure_count": 1,
@@ -754,13 +823,17 @@ def parse_args(argv=None):
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--check-cutover-reads", action="store_true",
                         help="opt-in: strict single-attempt reader reads across each maintenance cycle")
+    parser.add_argument("--planned-cut", action="store_true",
+                        help="opt-in: encrypted planned maintenance with strict cutover reads and a writer hold")
     return parser.parse_args(argv)
 
 
 def main():
     args = parse_args()
     topology = Topology(args)
-    topology.result["bin_sha256"] = hashlib.sha256(open(args.bin, "rb").read()).hexdigest()
+    topology.preflight_planned_cut()
+    with open(args.bin, "rb") as binary:
+        topology.result["bin_sha256"] = hashlib.sha256(binary.read()).hexdigest()
     try:
         topology.run_all()
     except BaseException as error:
