@@ -23,6 +23,9 @@ pub(in crate::server::writer_authority) struct Expected<'a> {
     pub epoch: u64,
     pub revision: &'a str,
     pub etag: &'a str,
+    /// The successor's template binding: required, and fresh, on a bound
+    /// record ([`AuthorityStore::prepare_transfer_rebinding`]).
+    pub binding: Option<&'a str>,
 }
 
 /// Each step of [`prepare_transfer_once`], as it happens; the S2d control
@@ -72,7 +75,12 @@ pub(in crate::server::writer_authority) fn prepare_transfer_once(
     {
         return Err(Refused::Mismatch(observed));
     }
-    let cas = store.prepare_transfer_proven(&observed, expected.epoch, expected.revision);
+    let cas = store.prepare_transfer_proven(
+        &observed,
+        expected.epoch,
+        expected.revision,
+        expected.binding,
+    );
     step(Step::Cas(&cas));
     let readback = store.read();
     step(Step::Readback(&readback));
@@ -89,9 +97,14 @@ pub(in crate::server::writer_authority) fn observation(value: &Observed) -> Valu
     json!({"record": value.record, "etag": value.etag})
 }
 
-/// `authority prepare-transfer`'s own flags, all required.
-pub(in crate::server::writer_authority) const FLAGS: [&str; 3] =
-    ["--expected-epoch", "--expected-revision", "--expected-etag"];
+/// `authority prepare-transfer`'s own flags: the three expectations, all
+/// required, and the optional replacement binding.
+pub(in crate::server::writer_authority) const FLAGS: [&str; 4] = [
+    "--expected-epoch",
+    "--expected-revision",
+    "--expected-etag",
+    "--authority-binding",
+];
 
 /// The longest `--expected-etag` accepted.
 const MAX_ETAG: usize = 256;
@@ -134,12 +147,17 @@ pub(in crate::server::writer_authority) fn command(
             !etag.is_empty() && etag.len() <= MAX_ETAG && !etag.chars().any(char::is_control)
         })
         .ok_or_else(|| usage("--expected-etag must be 1 to 256 characters without controls"))?;
+    let binding = match values.remove("--authority-binding") {
+        None => None,
+        Some(value) => Some(super::binding_argument(value, usage)?),
+    };
     let key = values.remove("--shared-key-file").map(PathBuf::from);
     let authority = connect(&target, key.as_deref())?;
     let expected = Expected {
         epoch,
         revision: &revision,
         etag: &etag,
+        binding: binding.as_deref(),
     };
     prepare_transfer_once(&authority.store, &expected, |_| true, |_| {})
         .map(

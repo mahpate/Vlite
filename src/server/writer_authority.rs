@@ -44,7 +44,7 @@ macro_rules! bootstrap_usage {
         "|prepare-transfer"
     };
     (flags) => {
-        " [prepare-transfer only (test and fault-barrier builds), all required: --expected-epoch <n> --expected-revision <32 lowercase hex> --expected-etag <etag>]"
+        " [prepare-transfer only (test and fault-barrier builds), all required: --expected-epoch <n> --expected-revision <32 lowercase hex> --expected-etag <etag>] [prepare-transfer only, optional: --authority-binding <32 lowercase hex>]"
     };
 }
 #[cfg(not(any(test, feature = "ha-fault-barriers")))]
@@ -57,7 +57,7 @@ macro_rules! bootstrap_usage {
 const AUTHORITY_USAGE: &str = concat!(
     "vlite-server authority init|show|seed-publish",
     bootstrap_usage!(verb),
-    " --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>] [seed-publish only, optional pair: --tenant-id <32 lowercase hex> --approve-no-readers absent-v1]",
+    " --target-file <json> [--shared-key-file <path>] [init only, all required: --installation-id <id> --scope-id <id> --lineage <16 lowercase hex>] [init only: --writer-profile legacy|disposable-v1] [init only: --authority-binding <32 lowercase hex>] [seed-publish only, all required: --installation-id <id> --scope-id <id> --archive-policy-file <json> --staging-dir <dir> --seed-id <32 lowercase hex> --dimensions <n>] [seed-publish only, optional pair: --tenant-id <32 lowercase hex> --approve-no-readers absent-v1]",
     bootstrap_usage!(flags),
 );
 
@@ -88,6 +88,10 @@ fn summary(record: &Record) -> Value {
     // is unchanged.
     if let Some(profile) = record.writer_profile {
         summary["writer_profile"] = json!(profile);
+    }
+    // Only a bound record names its (nonsecret) binding.
+    if let Some(binding) = &record.binding {
+        summary["binding"] = json!(binding);
     }
     if let Some(plan) = &record.planned {
         // The cut also contains a writer ID. Keep it out of operator output.
@@ -136,9 +140,37 @@ fn check_profile(record: &Record, profile: Option<WriterProfile>) -> Result<(), 
     ))
 }
 
+/// The opt-in template binding: a writer prepares and claims a record only
+/// when its `--authority-binding` equals the record's exactly (both absent
+/// included), checked before any database effect. Neither value is echoed.
+fn check_binding(record: &Record, binding: Option<&str>) -> Result<(), String> {
+    let message = match (record.binding.as_deref(), binding) {
+        (recorded, presented) if recorded == presented => return Ok(()),
+        (Some(_), None) => {
+            "the writer authority is bound to a template and this writer has no --authority-binding"
+        }
+        (None, Some(_)) => {
+            "the writer authority is unbound and this writer has an --authority-binding"
+        }
+        _ => {
+            "the writer authority is bound to another template than this writer's --authority-binding"
+        }
+    };
+    Err(base_refusal("writer_authority_binding_mismatch", message))
+}
+
 /// Blocking operator command; call off the async runtime.
 pub fn authority_command(args: &[OsString]) -> Result<Value, String> {
     authority_command_with(args, WriterAuthority::connect)
+}
+
+/// An `--authority-binding` value: 32 lowercase hex, never echoed.
+fn binding_argument(value: OsString, usage: impl Fn(&str) -> String) -> Result<String, String> {
+    value
+        .into_string()
+        .ok()
+        .filter(|binding| super::authority::valid_binding(binding))
+        .ok_or_else(|| usage("--authority-binding must be 32 lowercase hexadecimal characters"))
 }
 
 /// [`authority_command`] with the target connection injected, so tests can
@@ -167,6 +199,7 @@ fn authority_command_with(
                 "--scope-id",
                 "--lineage",
                 "--writer-profile",
+                "--authority-binding",
             ]),
             "seed-publish" => allowed.extend([
                 "--installation-id",
@@ -198,6 +231,15 @@ fn authority_command_with(
                 _ => return Err(usage("--writer-profile must be legacy or disposable-v1")),
             },
         };
+        let binding = match values.remove("--authority-binding") {
+            None => None,
+            Some(value) => Some(binding_argument(value, usage)?),
+        };
+        if binding.is_some() && profile == Some(WriterProfile::DisposableV1) {
+            return Err(usage(
+                "--authority-binding is not supported with --writer-profile disposable-v1",
+            ));
+        }
         let mut required = |name: &str| {
             values
                 .remove(name)
@@ -226,7 +268,7 @@ fn authority_command_with(
         let store = connect(&target, key.as_deref())?.store;
         let observed = match init {
             Some((installation, scope, lineage)) => {
-                store.create_profiled(&installation, &scope, &lineage, profile)
+                store.create_bound(&installation, &scope, &lineage, profile, binding.as_deref())
             }
             None => store.read(),
         }
@@ -268,6 +310,8 @@ pub struct WriterAuthority {
     /// The database key: an encrypted HA writer restores, replays and
     /// inspects its archived base with it.
     encryption_key: Option<crate::EncryptionKey>,
+    /// `--authority-binding`: the template binding this writer presents.
+    binding: Option<String>,
 }
 
 struct Prepared {
@@ -314,6 +358,7 @@ fn refusal_status(code: &str) -> Option<axum::http::StatusCode> {
         | "writer_authority_target_mismatch"
         | "writer_fenced"
         | "writer_profile_mismatch"
+        | "writer_authority_binding_mismatch"
         | "writer_memory_bindings_unsupported"
         | "writer_image_root_unverified"
         | "writer_image_capacity_invalid"
@@ -393,6 +438,16 @@ impl WriterAuthority {
         self.capacity_file = path;
     }
 
+    /// `--authority-binding`: the template binding (32 lowercase hex, checked
+    /// by the binary) this writer presents. Startup requires the record's
+    /// binding to equal it exactly, both absent included, before any
+    /// database restore, move or pin, and claims only on that equality. A
+    /// disposable start refuses one.
+    #[doc(hidden)]
+    pub fn set_binding(&mut self, binding: Option<String>) {
+        self.binding = binding;
+    }
+
     #[doc(hidden)]
     pub fn connect(target: &Path, key: Option<&Path>) -> Result<Self, String> {
         let invalid =
@@ -419,6 +474,7 @@ impl WriterAuthority {
             policy: None,
             image: None,
             memory_bindings: false,
+            binding: None,
             capacity_file: None,
             encryption_key: None,
         })
@@ -459,6 +515,7 @@ impl WriterAuthority {
             error => describe(error),
         })?;
         check_profile(&observed.record, None)?;
+        check_binding(&observed.record, self.binding.as_deref())?;
         self.prepared = Some(Prepared {
             observed: observed.clone(),
             restored: None,
@@ -781,7 +838,7 @@ fn restore_pinned(
 
 #[cfg(test)]
 pub(super) fn claim(store: AuthorityStore, lineage: Option<u64>) -> Result<WriterFence, String> {
-    claim_prepared(store, lineage, None, None)
+    claim_prepared(store, lineage, None, None, None)
 }
 
 fn claim_prepared(
@@ -789,12 +846,14 @@ fn claim_prepared(
     lineage: Option<u64>,
     sequence: Option<u64>,
     prepared: Option<Prepared>,
+    binding: Option<&str>,
 ) -> Result<WriterFence, String> {
     let (observed, restored, maintenance) = match prepared {
         Some(prepared) => (prepared.observed, prepared.restored, prepared.maintenance),
         None => (store.read().map_err(describe)?, None, None),
     };
     check_profile(&observed.record, None)?;
+    check_binding(&observed.record, binding)?;
     if lineage.map(|lineage| format!("{lineage:016x}")).as_deref()
         != Some(observed.record.lineage.as_str())
     {
@@ -859,8 +918,10 @@ fn claim_prepared(
         .check_write_enable()
         .map_err(|refusal| format!("{}: {}", refusal.code(), refusal.message()))?;
     let (claim, _) = match &maintenance {
-        Some(id) => store.claim_maintenance(&observed, id, super::admin::now_ms() as u64),
-        None => store.claim(&observed, super::admin::now_ms() as u64),
+        Some(id) => {
+            store.claim_maintenance_bound(&observed, id, binding, super::admin::now_ms() as u64)
+        }
+        None => store.claim_bound(&observed, binding, super::admin::now_ms() as u64),
     }
     .map_err(describe)?;
     let epoch = claim.epoch;
@@ -927,8 +988,14 @@ impl Service {
         if let Some(image) = authority.image.take() {
             return disposable::claim(self, authority, image, sequence);
         }
-        let fence = claim_prepared(authority.store, self.lineage, sequence, authority.prepared)?
-            .with_target(authority.target);
+        let fence = claim_prepared(
+            authority.store,
+            self.lineage,
+            sequence,
+            authority.prepared,
+            authority.binding.as_deref(),
+        )?
+        .with_target(authority.target);
         self.with_writer_fence(fence)
             .map_err(|_| "internal_error: cannot install writer authority".into())
     }
@@ -1314,6 +1381,7 @@ mod tests {
             policy: None,
             image: None,
             memory_bindings: false,
+            binding: None,
             capacity_file: None,
             encryption_key: None,
         }
@@ -1831,6 +1899,7 @@ mod tests {
             epoch: observed.record.epoch,
             revision: &observed.record.revision,
             etag: &observed.etag,
+            binding: None,
         };
         let name = |step: Step<'_>| match step {
             Step::Observed(_) => "observed",
@@ -2226,6 +2295,7 @@ mod tests {
             policy: None,
             image: None,
             memory_bindings: false,
+            binding: None,
             capacity_file: None,
             encryption_key: None,
         }
@@ -2254,6 +2324,7 @@ mod tests {
             policy: None,
             image: None,
             memory_bindings: false,
+            binding: None,
             capacity_file: None,
             encryption_key: None,
         }
@@ -2435,6 +2506,281 @@ mod tests {
         let service = enroll(&database, authority).unwrap();
         assert_eq!(service.writer_fence.epoch(), Some(3));
         assert!(!service.writer_fence.needs_fresh_base());
+    }
+
+    const BOUND: &str = "00112233445566778899aabbccddeeff";
+    const REBOUND: &str = "ffeeddccbbaa99887766554433221100";
+    const HA_KEY: &str = "vlite/prod/authority.json";
+
+    fn bound(env: &Env, binding: Option<&str>) -> WriterAuthority {
+        let mut authority = attached(env);
+        authority.set_binding(binding.map(str::to_owned));
+        authority
+    }
+
+    /// As if the record had been created with `binding`
+    /// (`authority init --authority-binding`).
+    fn bind_raw(env: &Env, binding: &str) {
+        let mut record: Value = serde_json::from_slice(&env.meta.raw(HA_KEY).unwrap()).unwrap();
+        record["binding"] = json!(binding);
+        env.meta
+            .set_raw(HA_KEY, &serde_json::to_vec(&record).unwrap());
+    }
+
+    fn assert_binding_refused(error: &str, says: &str) {
+        assert!(
+            error.starts_with("writer_authority_binding_mismatch: "),
+            "{error}"
+        );
+        assert!(error.contains(says), "{error}");
+        assert!(
+            !error.contains(BOUND) && !error.contains(REBOUND),
+            "{error}"
+        );
+        assert_eq!(WriterAuthority::refusal_line(error)["status"], 409);
+    }
+
+    /// The opt-in template binding: a writer whose `--authority-binding`
+    /// differs from the record's (missing, extra or another template) is
+    /// refused before any restore, move, pin or authority write; the exact
+    /// binding restores, claims and keeps it.
+    #[test]
+    fn a_binding_mismatch_is_refused_before_any_database_effect() {
+        let (env, store, owner) = setup_ha();
+        checkpoint_ha(&env, &store, &owner, 5..=6);
+        let served = store.read().unwrap();
+        let moved = store
+            .prepare_transfer_rebinding(
+                &served,
+                served.record.epoch,
+                &served.record.revision,
+                Some(BOUND),
+            )
+            .unwrap();
+        let database = env.dir.path().join("writer.vlite");
+        std::fs::copy(env.dir.path().join("source.vlite"), &database).unwrap();
+        let entries = || {
+            let mut names: Vec<_> = std::fs::read_dir(env.dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let (files, bytes, record) = (
+            entries(),
+            std::fs::read(&database).unwrap(),
+            env.meta.raw(HA_KEY),
+        );
+        for (binding, says) in [
+            (None, "this writer has no --authority-binding"),
+            (Some(REBOUND), "bound to another template"),
+        ] {
+            let error = bound(&env, binding)
+                .prepare_database(&database)
+                .unwrap_err();
+            assert_binding_refused(&error, says);
+            assert_eq!(entries(), files);
+            assert_eq!(std::fs::read(&database).unwrap(), bytes);
+            assert_eq!(env.meta.raw(HA_KEY), record);
+            assert_eq!(env.pins(), 0);
+        }
+        let mut authority = bound(&env, Some(BOUND));
+        let report = authority.prepare_database(&database).unwrap().unwrap();
+        assert!(report["superseded"].is_string());
+        let service = enroll(&database, authority).unwrap();
+        assert_eq!(service.writer_fence.epoch(), Some(moved.record.epoch));
+        assert_eq!(store.read().unwrap().record.binding.as_deref(), Some(BOUND));
+
+        // An unbound record refuses a bound writer, and the legacy unbound
+        // writer is unchanged.
+        let (env, store, _) = setup_ha();
+        let database = env.dir.path().join("writer.vlite");
+        let mut authority = prepared(&env, &store);
+        authority.set_binding(Some(BOUND.into()));
+        let error = authority.prepare_database(&database).unwrap_err();
+        assert_binding_refused(&error, "is unbound");
+        assert!(!database.exists());
+        let mut authority = attached(&env);
+        authority.prepare_database(&database).unwrap().unwrap();
+        enroll(&database, authority).unwrap();
+        assert!(store.read().unwrap().record.binding.is_none());
+    }
+
+    /// A start prepared under one binding cannot claim once a new transfer
+    /// has replaced it: its claim's CAS is conditioned on the record it
+    /// prepared from. The new template then restores and claims.
+    #[test]
+    fn a_stale_template_cannot_consume_a_newly_transferred_authority() {
+        let (env, store, _) = setup_ha();
+        let served = store.read().unwrap();
+        let first = store
+            .prepare_transfer_rebinding(
+                &served,
+                served.record.epoch,
+                &served.record.revision,
+                Some(BOUND),
+            )
+            .unwrap();
+        let database = env.dir.path().join("writer.vlite");
+        let mut stale = bound(&env, Some(BOUND));
+        stale.prepare_database(&database).unwrap().unwrap();
+        for refused in [None, Some(BOUND), Some("00")] {
+            assert!(
+                store
+                    .prepare_transfer_rebinding(
+                        &first,
+                        first.record.epoch,
+                        &first.record.revision,
+                        refused
+                    )
+                    .is_err()
+            );
+        }
+        let second = store
+            .prepare_transfer_rebinding(
+                &first,
+                first.record.epoch,
+                &first.record.revision,
+                Some(REBOUND),
+            )
+            .unwrap();
+        assert!(enroll(&database, stale).is_err());
+        assert_eq!(store.read().unwrap(), second);
+        let error = bound(&env, Some(BOUND))
+            .prepare_database(&database)
+            .unwrap_err();
+        assert_binding_refused(&error, "bound to another template");
+        let mut fresh = bound(&env, Some(REBOUND));
+        fresh.prepare_database(&database).unwrap().unwrap();
+        let service = enroll(&database, fresh).unwrap();
+        assert_eq!(service.writer_fence.epoch(), Some(second.record.epoch));
+        assert_eq!(
+            store.read().unwrap().record.binding.as_deref(),
+            Some(REBOUND)
+        );
+    }
+
+    /// A maintenance handoff keeps the binding, and its `Ready` handoff is
+    /// consumed only by a restart of the exact same template.
+    #[test]
+    fn a_bound_ready_handoff_is_consumed_only_by_the_same_template() {
+        let (env, store, owner) = setup_ha();
+        bind_raw(&env, BOUND);
+        let (database, frozen) = frozen_writer(&env, &store, &owner);
+        assert_eq!(frozen.record.binding.as_deref(), Some(BOUND));
+        ready(&store, &frozen, &database, false);
+        let (bytes, record) = (std::fs::read(&database).unwrap(), env.meta.raw(HA_KEY));
+        for (binding, says) in [(None, "no --authority-binding"), (Some(REBOUND), "another")] {
+            let error = bound(&env, binding)
+                .prepare_database(&database)
+                .unwrap_err();
+            assert_binding_refused(&error, says);
+            assert_eq!(std::fs::read(&database).unwrap(), bytes);
+            assert_eq!(env.meta.raw(HA_KEY), record);
+            assert_eq!(env.pins(), 0);
+        }
+        let mut authority = bound(&env, Some(BOUND));
+        let report = authority.prepare_database(&database).unwrap().unwrap();
+        assert_eq!(report["maintenance"], OP);
+        let service = enroll(&database, authority).unwrap();
+        assert_eq!(service.writer_fence.epoch(), Some(2));
+        let record = store.read().unwrap().record;
+        assert!(record.maintenance.is_none());
+        assert_eq!(record.binding.as_deref(), Some(BOUND));
+    }
+
+    /// `authority init --authority-binding` writes the binding, `init` and
+    /// `show` print it only when present, and `prepare-transfer` of a bound
+    /// record needs a fresh `--authority-binding`. A malformed value, or one
+    /// with disposable-v1 or another verb, never reaches the store or is
+    /// echoed.
+    #[test]
+    fn authority_commands_write_print_and_replace_the_binding() {
+        let meta = Arc::new(Memory::default());
+        let run = |args: &[&str]| {
+            authority_command_with(&os(args), |_, _| {
+                Ok(connected(&meta, &Arc::new(Memory::default())))
+            })
+        };
+        let init = [
+            "init",
+            "--target-file",
+            "target.json",
+            "--installation-id",
+            "installation",
+            "--scope-id",
+            "scope",
+            "--lineage",
+            "0123456789abcdef",
+            "--authority-binding",
+        ];
+        let refused = |args: &[&str], says: &str| {
+            let error =
+                authority_command_with(&os(args), |_, _| -> Result<WriterAuthority, String> {
+                    panic!("refused arguments must not reach the store")
+                })
+                .unwrap_err();
+            assert!(
+                error.starts_with("invalid_arguments: ") && error.contains(says),
+                "{args:?}: {error}"
+            );
+            assert!(!error.contains("do-not-echo-this-value"), "{error}");
+        };
+        let malformed = "--authority-binding must be 32 lowercase hexadecimal characters";
+        for bad in ["", "0011", &BOUND.to_uppercase(), "do-not-echo-this-value"] {
+            refused(&[&init[..], &[bad]].concat(), malformed);
+        }
+        refused(
+            &[&init[..], &[BOUND, "--writer-profile", "disposable-v1"]].concat(),
+            "not supported with --writer-profile disposable-v1",
+        );
+        refused(
+            &[
+                "show",
+                "--target-file",
+                "t.json",
+                "--authority-binding",
+                BOUND,
+            ],
+            "is not an option of this command",
+        );
+        let created = run(&[&init[..], &[BOUND]].concat()).unwrap();
+        assert_eq!(created["binding"], BOUND);
+        let shown = run(&["show", "--target-file", "target.json"]).unwrap();
+        assert_eq!(shown["binding"], BOUND);
+        let transfer = |binding: Option<&str>| {
+            let shown = run(&["show", "--target-file", "target.json"]).unwrap();
+            let epoch = shown["epoch"].to_string();
+            let mut args = vec![
+                "prepare-transfer".to_owned(),
+                "--target-file".into(),
+                "target.json".into(),
+                "--expected-epoch".into(),
+                epoch,
+                "--expected-revision".into(),
+                shown["revision"].as_str().unwrap().into(),
+                "--expected-etag".into(),
+                shown["etag"].as_str().unwrap().into(),
+            ];
+            if let Some(binding) = binding {
+                args.extend(["--authority-binding".into(), binding.into()]);
+            }
+            authority_command_with(&os(&args), |_, _| {
+                Ok(connected(&meta, &Arc::new(Memory::default())))
+            })
+        };
+        let before = meta.raw(KEY);
+        for binding in [None, Some(BOUND)] {
+            let error = transfer(binding).unwrap_err();
+            assert!(error.starts_with("authority_cas: Invalid"), "{error}");
+            assert_eq!(meta.raw(KEY), before);
+        }
+        let moved = transfer(Some(REBOUND)).unwrap();
+        assert_eq!(moved["cas"]["record"]["binding"], REBOUND);
+        assert_eq!(moved["cas"]["record"]["epoch"], 2);
+        let record: Record = serde_json::from_slice(&meta.raw(KEY).unwrap()).unwrap();
+        assert_eq!(record.binding.as_deref(), Some(REBOUND));
     }
 
     #[test]
@@ -2621,6 +2967,7 @@ mod tests {
                 policy: None,
                 image: None,
                 memory_bindings: false,
+                binding: None,
                 capacity_file: None,
                 encryption_key: None,
             };
@@ -2775,6 +3122,7 @@ mod tests {
                 policy: None,
                 image: None,
                 memory_bindings: false,
+                binding: None,
                 capacity_file: None,
                 encryption_key: None,
             };

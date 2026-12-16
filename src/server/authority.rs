@@ -168,6 +168,31 @@ pub(super) struct Record {
         deserialize_with = "planned::present"
     )]
     pub planned: Option<Box<Planned>>,
+    /// Opt-in template binding of a non-disposable HA writer: 32 lowercase
+    /// hex chosen by the operator at creation or replaced only by an
+    /// explicit transfer, and kept by every other transition (they clone
+    /// the record). A writer must present exactly this value to prepare or
+    /// claim, so a stale revision cannot consume a newer transfer or `Ready`
+    /// handoff. A nonsecret configuration check, never a fencing claim.
+    /// Absent, so a legacy record's bytes are unchanged; a binary that
+    /// predates the field refuses a bound record.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_binding"
+    )]
+    pub binding: Option<String>,
+}
+
+fn present_binding<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+/// A well-formed template binding: exactly 32 lowercase hex.
+pub(super) fn valid_binding(binding: &str) -> bool {
+    binding.len() == 32 && lower_hex(binding.as_bytes())
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -188,6 +213,10 @@ impl Record {
             || self.epoch == 0
             || !hex_id(&self.revision, 32)
             || self.writer_id.as_deref().is_some_and(|id| !hex_id(id, 32))
+            || self
+                .binding
+                .as_deref()
+                .is_some_and(|binding| !valid_binding(binding) || self.writer_profile.is_some())
             || self
                 .base
                 .as_ref()
@@ -389,6 +418,23 @@ impl AuthorityStore {
         lineage: &str,
         profile: Option<WriterProfile>,
     ) -> Result<Observed, AuthorityError> {
+        self.create_bound(installation_id, scope_id, lineage, profile, None)
+    }
+
+    /// [`Self::create_profiled`] with an optional template binding. A
+    /// binding is refused on a disposable profile and when malformed,
+    /// before any write.
+    pub fn create_bound(
+        &self,
+        installation_id: &str,
+        scope_id: &str,
+        lineage: &str,
+        profile: Option<WriterProfile>,
+        binding: Option<&str>,
+    ) -> Result<Observed, AuthorityError> {
+        if binding.is_some_and(|binding| !valid_binding(binding) || profile.is_some()) {
+            return Err(AuthorityError::Invalid);
+        }
         let record = Record {
             schema: SCHEMA.into(),
             installation_id: installation_id.into(),
@@ -404,6 +450,7 @@ impl AuthorityStore {
             writer_profile: profile,
             maintenance: None,
             planned: None,
+            binding: binding.map(str::to_owned),
         };
         let bytes = Self::encode(&record)?;
         match self.store.put(&self.key, &bytes, Cond::Create) {
@@ -422,7 +469,20 @@ impl AuthorityStore {
         prepared: &Observed,
         now_ms: u64,
     ) -> Result<(Claim, Observed), AuthorityError> {
-        if prepared.record.maintenance.is_some() {
+        self.claim_bound(prepared, None, now_ms)
+    }
+
+    /// [`Self::claim`] by a writer configured with `binding`: the prepared
+    /// record's binding must equal it exactly (both absent included), else
+    /// `Invalid` before any write. The CAS is conditioned on the prepared
+    /// version, so a binding replaced since then loses it.
+    pub fn claim_bound(
+        &self,
+        prepared: &Observed,
+        binding: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(Claim, Observed), AuthorityError> {
+        if prepared.record.maintenance.is_some() || prepared.record.binding.as_deref() != binding {
             return Err(AuthorityError::Invalid);
         }
         self.claim_clearing(prepared, now_ms)
@@ -436,6 +496,20 @@ impl AuthorityStore {
         operation_id: &str,
         now_ms: u64,
     ) -> Result<(Claim, Observed), AuthorityError> {
+        self.claim_maintenance_bound(prepared, operation_id, None, now_ms)
+    }
+
+    /// [`Self::claim_maintenance`] with [`Self::claim_bound`]'s binding check.
+    pub fn claim_maintenance_bound(
+        &self,
+        prepared: &Observed,
+        operation_id: &str,
+        binding: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(Claim, Observed), AuthorityError> {
+        if prepared.record.binding.as_deref() != binding {
+            return Err(AuthorityError::Invalid);
+        }
         match &prepared.record.maintenance {
             Some(m) if m.state == MaintenanceState::Ready && m.operation_id == operation_id => {
                 self.claim_clearing(prepared, now_ms)
@@ -570,21 +644,41 @@ impl AuthorityStore {
         }
     }
 
+    /// The legacy transfer: unbound records only. A bound record needs an
+    /// explicit replacement binding ([`Self::prepare_transfer_rebinding`]),
+    /// so this (and every automatic or unqualified transfer built on it)
+    /// refuses one with `Invalid` before any write.
     pub fn prepare_transfer(
         &self,
         current: &Observed,
         expected_epoch: u64,
         expected_revision: &str,
     ) -> Result<Observed, AuthorityError> {
+        self.prepare_transfer_rebinding(current, expected_epoch, expected_revision, None)
+    }
+
+    /// [`Self::prepare_transfer`] that writes `binding` on the successor, so
+    /// only a writer of the template it names can claim it. An unbound
+    /// record stays unbound without one; a bound record requires a fresh
+    /// one: missing, malformed or equal to the current binding is `Invalid`
+    /// before any write.
+    pub fn prepare_transfer_rebinding(
+        &self,
+        current: &Observed,
+        expected_epoch: u64,
+        expected_revision: &str,
+        binding: Option<&str>,
+    ) -> Result<Observed, AuthorityError> {
         self.transfer(
             current,
             expected_epoch,
             expected_revision,
+            binding,
             AuthorityError::Lost,
         )
     }
 
-    /// [`Self::prepare_transfer`] for the DD-009 S7 bootstrap's shared CAS
+    /// [`Self::prepare_transfer_rebinding`] for the DD-009 S7 bootstrap's shared CAS
     /// (the coordinator's ruling on its decision 3): `Lost` only when the
     /// store refused the write definitely. An unknown outcome read back as
     /// any record but its own is `Unresolved`: unchanged, the request may yet
@@ -596,11 +690,13 @@ impl AuthorityStore {
         current: &Observed,
         expected_epoch: u64,
         expected_revision: &str,
+        binding: Option<&str>,
     ) -> Result<Observed, AuthorityError> {
         self.transfer(
             current,
             expected_epoch,
             expected_revision,
+            binding,
             AuthorityError::Unresolved,
         )
     }
@@ -612,6 +708,7 @@ impl AuthorityStore {
         current: &Observed,
         expected_epoch: u64,
         expected_revision: &str,
+        binding: Option<&str>,
         unknown: AuthorityError,
     ) -> Result<Observed, AuthorityError> {
         current.record.validate()?;
@@ -621,7 +718,20 @@ impl AuthorityStore {
         if current.record.maintenance.is_some() || current.record.planned.is_some() {
             return Err(AuthorityError::Invalid);
         }
+        match (current.record.binding.as_deref(), binding) {
+            (None, None) => {}
+            (Some(_), None) => return Err(AuthorityError::Invalid),
+            (old, Some(new)) => {
+                if !valid_binding(new)
+                    || old == Some(new)
+                    || current.record.writer_profile.is_some()
+                {
+                    return Err(AuthorityError::Invalid);
+                }
+            }
+        }
         let mut record = current.record.clone();
+        record.binding = binding.map(str::to_owned);
         record.epoch = record.epoch.checked_add(1).ok_or(AuthorityError::Invalid)?;
         record.base = record.head.take().or(record.base);
         record.writer_id = None;
@@ -660,7 +770,12 @@ impl AuthorityStore {
         candidate: &Record,
     ) -> Result<Observed, AuthorityError> {
         current.record.validate()?;
-        if current.record.maintenance.is_some() || current.record.planned.is_some() {
+        // A managed transfer never names a replacement binding, so a bound
+        // record (which would keep its old one) is refused.
+        if current.record.maintenance.is_some()
+            || current.record.planned.is_some()
+            || current.record.binding.is_some()
+        {
             return Err(AuthorityError::Invalid);
         }
         let mut successor = current.record.clone();
@@ -2101,5 +2216,203 @@ mod tests {
             store.maintenance_freeze(&created, 1, &created.record.revision, OP),
             Err(AuthorityError::Invalid)
         ));
+    }
+
+    const BOUND: &str = "00112233445566778899aabbccddeeff";
+    const REBOUND: &str = "ffeeddccbbaa99887766554433221100";
+
+    fn create_bound(store: &AuthorityStore, binding: Option<&str>) -> Observed {
+        store
+            .create_bound("installation", "scope", "0123456789abcdef", None, binding)
+            .unwrap()
+    }
+
+    #[test]
+    fn binding_is_strict_on_the_wire_and_absent_keeps_legacy_bytes() {
+        let (memory, store) = setup();
+        let legacy = create(&store);
+        let plain = serde_json::to_value(&legacy.record).unwrap();
+        assert!(plain.get("binding").is_none());
+        assert!(
+            !String::from_utf8(memory.raw(KEY).unwrap())
+                .unwrap()
+                .contains("binding")
+        );
+        let mut bound = plain.clone();
+        bound["binding"] = serde_json::json!(BOUND);
+        let decoded: Record = serde_json::from_value(bound).unwrap();
+        assert_eq!(decoded.binding.as_deref(), Some(BOUND));
+        decoded.validate().unwrap();
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(BOUND.to_uppercase()),
+            serde_json::json!(&BOUND[1..]),
+            serde_json::json!(format!("{BOUND}0")),
+            serde_json::json!(BOUND.replace('0', "g")),
+            serde_json::json!(7),
+        ] {
+            let mut wire = plain.clone();
+            wire["binding"] = bad.clone();
+            let refused = serde_json::from_value::<Record>(wire)
+                .map_err(|_| ())
+                .and_then(|record| record.validate().map_err(|_| ()));
+            assert!(refused.is_err(), "{bad}");
+        }
+        let (_, other) = setup();
+        for bad in ["", "0011", &BOUND.to_uppercase()] {
+            assert!(matches!(
+                other.create_bound("i", "s", "0123456789abcdef", None, Some(bad)),
+                Err(AuthorityError::Invalid)
+            ));
+        }
+        assert!(matches!(
+            other.create_bound(
+                "i",
+                "s",
+                "0123456789abcdef",
+                Some(WriterProfile::DisposableV1),
+                Some(BOUND)
+            ),
+            Err(AuthorityError::Invalid)
+        ));
+        assert!(matches!(other.read(), Err(AuthorityError::Missing)));
+    }
+
+    #[test]
+    fn a_claim_requires_the_exact_binding_before_any_write() {
+        for (recorded, presented, ok) in [
+            (None, None, true),
+            (Some(BOUND), Some(BOUND), true),
+            (Some(BOUND), None, false),
+            (None, Some(BOUND), false),
+            (Some(BOUND), Some(REBOUND), false),
+        ] {
+            let (memory, store) = setup();
+            let prepared = create_bound(&store, recorded);
+            let before = memory.raw(KEY);
+            let claimed = store.claim_bound(&prepared, presented, 1);
+            if ok {
+                let (_, claimed) = claimed.unwrap();
+                assert_eq!(claimed.record.binding.as_deref(), recorded);
+            } else {
+                assert!(matches!(claimed, Err(AuthorityError::Invalid)));
+                assert_eq!(memory.raw(KEY), before, "{recorded:?} {presented:?}");
+            }
+        }
+        // The legacy claim is the unbound one.
+        let (_, store) = setup();
+        let bound = create_bound(&store, Some(BOUND));
+        assert!(matches!(
+            store.claim(&bound, 1),
+            Err(AuthorityError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn a_transfer_replaces_a_binding_only_with_a_fresh_one() {
+        let (memory, store) = setup();
+        let prepared = create_bound(&store, Some(BOUND));
+        let (claim, claimed) = store.claim_bound(&prepared, Some(BOUND), 1).unwrap();
+        let served = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+        let (epoch, revision) = (served.record.epoch, served.record.revision.clone());
+        let before = memory.raw(KEY);
+        for refused in [
+            store.prepare_transfer(&served, epoch, &revision),
+            store.prepare_transfer_rebinding(&served, epoch, &revision, None),
+            store.prepare_transfer_rebinding(&served, epoch, &revision, Some(BOUND)),
+            store.prepare_transfer_rebinding(&served, epoch, &revision, Some("00")),
+            store.prepare_transfer_proven(&served, epoch, &revision, None),
+            store.transfer_exact(&served, &successor(&served)),
+        ] {
+            assert!(matches!(refused, Err(AuthorityError::Invalid)));
+        }
+        assert_eq!(memory.raw(KEY), before);
+        let moved = store
+            .prepare_transfer_rebinding(&served, epoch, &revision, Some(REBOUND))
+            .unwrap();
+        assert_eq!(moved.record.binding.as_deref(), Some(REBOUND));
+        assert_eq!(moved.record.epoch, 2);
+        // A stale revision of the old template cannot consume it.
+        assert!(matches!(
+            store.claim_bound(&moved, Some(BOUND), 2),
+            Err(AuthorityError::Invalid)
+        ));
+        assert_eq!(store.read().unwrap(), moved);
+        // A binding replaced after a writer prepared loses the claim's CAS.
+        let (_, unbound) = setup();
+        let legacy = create(&unbound);
+        let bound = unbound
+            .prepare_transfer_rebinding(&legacy, 1, &legacy.record.revision, Some(BOUND))
+            .unwrap();
+        assert_eq!(bound.record.binding.as_deref(), Some(BOUND));
+        assert!(matches!(
+            unbound.claim_bound(&legacy, None, 3),
+            Err(AuthorityError::Lost)
+        ));
+        let (_, claimed) = store.claim_bound(&moved, Some(REBOUND), 3).unwrap();
+        assert_eq!(claimed.record.binding.as_deref(), Some(REBOUND));
+    }
+
+    #[test]
+    fn maintenance_and_planned_cuts_keep_the_binding() {
+        let (_, store) = setup();
+        let prepared = create_bound(&store, Some(BOUND));
+        let (claim, claimed) = store.claim_bound(&prepared, Some(BOUND), 1).unwrap();
+        let served = store.advance_head(&claim, &claimed, head(1, 10)).unwrap();
+        let frozen = store
+            .maintenance_freeze(&served, 1, &served.record.revision, OP)
+            .unwrap();
+        let refrozen = store.maintenance_refreeze(&frozen, OP).unwrap();
+        let sha = "d".repeat(64);
+        let ready = store
+            .maintenance_ready(&refrozen, OP, 10, &sha, MaintenanceOutcome::Original)
+            .unwrap();
+        for step in [&frozen, &refrozen, &ready] {
+            assert_eq!(step.record.binding.as_deref(), Some(BOUND));
+        }
+        for wrong in [None, Some(REBOUND)] {
+            assert!(matches!(
+                store.claim_maintenance_bound(&ready, OP, wrong, 2),
+                Err(AuthorityError::Invalid)
+            ));
+        }
+        assert!(matches!(
+            store.claim_maintenance(&ready, OP, 2),
+            Err(AuthorityError::Invalid)
+        ));
+        assert_eq!(store.read().unwrap(), ready);
+        let discarded = store.maintenance_discard(&ready, OP).unwrap();
+        assert_eq!(discarded.record.binding.as_deref(), Some(BOUND));
+
+        let (_, store) = setup();
+        let prepared = create_bound(&store, Some(BOUND));
+        let (claim, claimed) = store.claim_bound(&prepared, Some(BOUND), 1).unwrap();
+        let mut full = head(1, 10);
+        full.index_sha256 = None;
+        let served = store.advance_head(&claim, &claimed, full).unwrap();
+        let request = store.request_cut(&served, OP).unwrap();
+        let cancelled = store.cancel_cut(&request, OP).unwrap();
+        let request = store.request_cut(&cancelled, OP).unwrap();
+        let sealed = store
+            .seal_cut(&request, &claim, OP, &"c".repeat(64), 123, 10)
+            .unwrap();
+        let ready = store
+            .maintenance_ready(&sealed, OP, 10, &sha, MaintenanceOutcome::Compacted)
+            .unwrap();
+        for step in [&request, &cancelled, &sealed, &ready] {
+            assert_eq!(step.record.binding.as_deref(), Some(BOUND));
+        }
+        let (_, consumed) = store
+            .claim_maintenance_bound(&ready, OP, Some(BOUND), 2)
+            .unwrap();
+        assert_eq!(consumed.record.binding.as_deref(), Some(BOUND));
+        let recovered = store
+            .recover_cut_claim(&consumed, OP, &sha, MaintenanceOutcome::Compacted)
+            .unwrap();
+        assert_eq!(recovered.record.binding.as_deref(), Some(BOUND));
+        assert!(store.claim_maintenance(&recovered, OP, 3).is_err());
+        let barrier = store.barrier().unwrap().unwrap();
+        assert_eq!(barrier.record.binding.as_deref(), Some(BOUND));
     }
 }

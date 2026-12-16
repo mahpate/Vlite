@@ -1552,6 +1552,7 @@ fn encrypted_authority(e: &Encrypted, key: Option<crate::EncryptionKey>) -> Writ
         policy: None,
         image: None,
         memory_bindings: false,
+        binding: None,
         capacity_file: None,
         encryption_key: None,
     };
