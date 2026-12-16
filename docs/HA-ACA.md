@@ -876,15 +876,12 @@ future qualified path must keep.
   reader app is stopped. Once unpublished, the removal cannot be cancelled
   (`readers_in_progress`). It completes only after every reader app is proven
   stopped (`readers_incomplete` otherwise).
-- **Scale-in (smaller `present` fleet):** the reader app is updated in place
-  while its endpoint stays published. Nothing is withdrawn first. The change
-  seals only once the reduced fleet is observed eligible
-  (`reader_fleet_not_reduced` until then). Reads stay on the writer only
-  because reader routing is disabled (`writer_only`), not because of the
-  reduction. Before reader routing can be qualified (ITEM-021), a present
-  reduction must withdraw the endpoint first and a cancelled update must be
-  rolled back. Neither exists. An uncertain stop or update stays unknown and
-  is never resent or reported as success.
+- **Scale-in (smaller `present` fleet):** the offline driver withdraws the
+  endpoint before updating the reader app in place. It republishes only
+  with a receipt after observing the reduced fleet eligible. An uncertain
+  stop or update is never resent or reported as success. Reader routing
+  remains `writer_only`; rollback of cancelled updates is still missing
+  (ITEM-021).
 - **Abandoned pins:** control may release only `reader-apply:<replica>`
   operation pins created before a proven stop of that replica
   (`replica_stop_unproven` without proof). Each release is journaled first and
@@ -899,8 +896,9 @@ future qualified path must keep.
   records or prove effective production scope. A production observation and
   stop-proof source does not exist.
 - **Cleanup debt:** cancelling a reader add deletes only the reader it
-  created. A cancelled reader update is not rolled back: the app keeps the
-  new configuration while the route is unchanged. A stopped
+  created. Cancelling after withdrawal does not restore the endpoint or
+  roll back the app. Any dispatched update or stop must be proven terminal
+  before cancellation can seal. A stopped
   reader app is retained and reused by the next scale-out. An uncertain pin
   release is resolved only by rerunning recovery. Retirement must name the
   latest receipt and also stops owned readers.
@@ -944,7 +942,7 @@ in this guide.
 | `work` | Automatically selects only creates. Named reader changes and transfers have separate gates. A create needs its reservation, profile, archive binding and preflight evidence before a new claim. A provisioned tenant is still unrouted. | No |
 | `seed-writer`, `deliver-writer-key` | Separate encrypted-create path. The former claims and publishes the seed; the latter can dispatch a bound writer create inside a proven isolation boundary. Neither proves installation or activates a route. | No |
 | `resume` | Records the action as an idempotent no-op; it never runs a cloud step. A `present` reader change answers 409 `pin_scope_unproven`. | No |
-| `cancel` | Seals and releases a reserved operation that has not activated (`retirement_required` once activated). Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
+| `cancel` | Requests cancellation before activation. Sealing and release require settled actions and completed cleanup (`cleanup_pending` otherwise). An activated create needs retirement. Withdraws an unreserved reader change or retirement so it can never reserve; an unreserved `create` or `migrate` answers `transition_unavailable`. | No |
 | `readers`, `retire` | Recorded as intent only (`accepted`, `observed.reserved: false`). The actuators exist only in offline fixtures. | No |
 | `migrate`, `rollback`, `release` | Excluded (see below). | No |
 | `transfer-report`, `transfer` | Command line only, for a managed (`disposable-v1`) target: moves its writer authority to the next epoch (T), and nothing after T ([transfer](#transfer-a-managed-targets-writer-dd-009-command-line-only)). `work` and `cancel` of a transfer also need the target's store. No HTTPS route accepts a transfer. | No |
@@ -998,7 +996,14 @@ The server runs the same check at
 dashboard's **Check writer readiness** form. The request carries only
 `writer_app` and `validator`. The file paths come from an optional `ready`
 object in the `--tenant-deployments-file` JSON:
-`"ready": {"gateway_trust_file", "authority_target_file", "authority_shared_key_file"?, "validator_signer_file"?}`. The optional validator signer file is `{"public_key_bundle_file", "active_kid", "signing_key_file", "lifetime_ms"}` (lifetime 1..=300000 ms) under the admin directory; its `active_kid` must be the tenant-scoped `validator-<tenant>`, and the writer admits it only if that public key is in the writer's own gateway bundle. Without it the readiness proof is unauthenticated and activation is refused `validator_signer_unproven`.
+`"ready": {"gateway_trust_file", "authority_target_file", "authority_shared_key_file"?, "validator_signer_file"?}`.
+An explicit signer file under the admin directory takes precedence:
+`{"public_key_bundle_file", "active_kid", "signing_key_file", "lifetime_ms"}`
+(lifetime 1..=300000 ms). Otherwise, with private admin custody, `ready`
+uses the tenant's automatic signer and reports its public `validator_key`.
+The writer must trust the `validator-<tenant>` key in its own gateway
+bundle. Without either signer the proof stays unauthenticated. Signing
+does not establish serving freshness.
 Without that object the route answers 409
 `tenant_deployments_ready_not_configured`.
 
@@ -1015,9 +1020,9 @@ Existing `#admin-tenant-deployments` links still open the dedicated controls.
 Expand the individual forms for dedicated creation, reader configuration,
 retirement or first-key delivery. The same panel can also
 submit `create`, `readers` and `retire` intents, check an operation's status
-and `cancel` it. Like the routes above, it only records the request. Cloud
-execution stays switched off (OD-002), so nothing is deployed, routed,
-started or stopped in Azure, and reader fleets stay blocked until ITEM-008. Every
+and `cancel` it. These forms do not deploy, route, stop or delete Azure
+apps. A separate worker or writer key delivery may already have acted on
+an intent. Reader fleets stay blocked until ITEM-008. Every
 submission asks for confirmation first, and each field explains where its
 value comes from:
 
@@ -1030,7 +1035,9 @@ value comes from:
   when one exists, the retirement receipt.
 - Cancel always reads the latest status first and sends the tokens it just
   read. A stale token is explained, and **Check status** reads it again.
-- A cancel seals the operation before it releases the reservation. If the
+- `cleanup_pending` means the cancellation has **not** sealed. Escalate
+  outstanding effects for reconciliation; repeating **Cancel** cannot
+  delete an app. A cancel seals before it releases the reservation. If the
   release fails, status shows `cancelled` with `observed.reserved` still
   true and the next step `cancel again to release the reservation`. An
   exact resend of that cancel (same account, same key) finishes the
@@ -1119,8 +1126,9 @@ REST uses the authenticated admin principal. Switching surface or principal
 creates a different operation and can allocate another unrouted tenant.
 Within the same principal's namespace, the same key with different content
 answers `operation_request_conflict`. The
-tenant stays unrouted, and status keeps `next_step` at "cloud execution is
-blocked (OD-002)". Submission does not grant quota, approve a budget or
+tenant stays unrouted. The reserved create's `next_step` text "cloud
+execution is blocked (OD-002)" is not evidence that a worker has not
+dispatched a create. Submission does not grant quota, approve a budget or
 deliver credentials.
 
 **Status.** `GET /v1/admin/tenant-deployment-operations/{operation}` (or
@@ -1128,7 +1136,7 @@ deliver credentials.
 `succeeded`, `cancelled`, `retired`), `next_step`, the generation tokens
 (`operation_generation`, `lifecycle_generation`, `receipt_digest`),
 `desired`, and `observed` (`reserved`, `routed`, `cancellation_requested`,
-`journal_steps`, `uncertain_steps`, `terminal`). It never shows the
+`release_pending`, `journal_steps`, `uncertain_steps`, `terminal`). It never shows the
 idempotency key, profile contents, secrets or tokens. `observed` reports the
 operation records, not live Azure state.
 
@@ -1137,10 +1145,16 @@ operation records, not live Azure state.
 "expected_lifecycle_generation", "expected_receipt"?}` with the tokens from
 the latest status. Stale tokens answer 409 `operation_generation_stale` (read
 the status again). The same key with a different request answers
-`action_request_conflict`. A refused action writes no record. `resume` is not
-cloud execution. Cancelling a reserved `create` seals the operation and
-releases the reservation. If status shows `cancelling`, repeat the same
-request. A cancelled create keeps its non-routable tenant metadata.
+`action_request_conflict`. `resume` is not cloud execution. `cancel` can
+record the action and request cancellation before it can finish. Before
+dispatch, a reserved `create` with no outstanding effects can seal and
+release immediately. After dispatch, unresolved actions, an unreleased
+guard or a created app without journaled deletion or absence block the
+seal (`cleanup_pending`). The operation can remain `cancelling` with its
+reservation held. Escalate for reconciliation and cleanup; only retry the
+same request once the blockers are resolved. This differs from `cancelled`
+with a failed release, which can be retried as described above. A cancelled
+create keeps its non-routable tenant metadata.
 Cancelling an accepted, unreserved reader change or retirement **withdraws**
 it atomically with its reservation and seals it `cancelled`. It can never
 reserve afterwards, and the slot and route are left as they were. If its
@@ -1156,8 +1170,8 @@ nothing. An unreserved `create` or `migrate` still answers
 stay denied (`pin_scope_unproven`, ITEM-008) and reader routing stays
 `writer_only`. The offline contract that a future qualified actuator must keep
 is in [provisioned reader fleets](#provisioned-reader-fleets-offline-contract-not-available).
-It covers removal (unpublish before stop), present scale-in (in place, with
-the endpoint still published), anchoring and cleanup debt. The retirement
+It covers removal (unpublish before stop), present scale-in (withdraw
+before update), anchoring and cleanup debt. The retirement
 contract removes the route and stops apps. It never deletes data
 (`data_disposition` accepts only `retain`).
 
@@ -1171,20 +1185,23 @@ barrier, cutover, migration credential delivery or source release. Move tenants 
 with the reviewed manual procedures.
 
 **Retained data.** Cancellation and retirement keep databases, archives,
-writer authority, credentials and control records. In the offline contract,
+writer authority and control records. Requesting cancellation of a create
+revokes its candidate credential in the same control-state write. In the offline contract,
 cancellation deletes only apps that the operation itself created, and
 retirement stops apps and removes the route. A resource that existed before
-the first dispatch is refused, never adopted, even with the owner tag. Today
-no app is created, so an admin cancel deletes nothing. Do not delete
+the first dispatch is refused, never adopted, even with the owner tag.
+Neither admin `cancel` nor the worker's release sweep performs Azure
+cleanup. A created app can remain live and billable. Do not delete
 operation records, edit lifecycle entries by hand or remove control state to
 "unstick" an operation.
 
-**Uncertain outcomes.** `uncertain_steps > 0` means a cloud step's outcome is
-unknown. Today only offline fixtures can produce one, because no adapter
-runs. The contract reconciles through the persisted ARM operation and
-readback. It never resends an unknown action, never adopts a foreign
-resource and never retries destructively to clear debt. A cancel cannot seal
-while an action or guard is unresolved. Slots reserved without a plan by
+**Uncertain outcomes.** `uncertain_steps > 0` means a journaled action's
+outcome is unknown. Preserve the operation ID, attempt and records. The
+operator must reconcile any persisted ARM operation and resource readback
+before cleanup. Without conclusive evidence, leave the slot held. Do not
+resend an unknown action, adopt a foreign resource or
+manually clear the reservation. A cancel cannot seal while an action or
+guard is unresolved. Slots reserved without a plan by
 local builds from EPIC-002 (1d8000b9) through e36403e1 lack provenance and
 have no automated repair. A differing route refuses. A same-route slot with
 a newer receipt may be accepted by a same-operation retry. After it is
@@ -1352,7 +1369,7 @@ Once an operation is selected, the error also ends with
 | `provisioned` | 0 | Every profile resource was created or verified, and every step is settled. The tenant stays unrouted. | Do not infer readiness or activation. |
 | `blocked` | 1 | A gate or the claim refused. Nothing was dispatched. | Resolve the named code, or wait for its owner decision. Rerunning does not clear `actuator_fence_unproven`. |
 | `failed` | 1 | The attempt ended without provisioning (for example, Azure refused an action), and every journaled step is settled. It is not retryable: the operation stays claimed by this attempt until an `ActuatorStopped` proof exists (OD-002). | Read `status`, then escalate. A new attempt cannot take over this claim. |
-| `unknown` | 1 | A step's outcome, or the claim's own write, is unknown. It is never reported as success, and `status` shows `uncertain_steps > 0`. | Do not rerun, and do not edit records. Escalate (see uncertain outcomes above). |
+| `unknown` | 1 | A step's outcome, the claim's own write or the journal readback is unknown. A claim can be uncertain before any step is recorded, so zero `uncertain_steps` does not rule this out. | Do not rerun, and do not edit records. Escalate (see uncertain outcomes above). |
 
 Each attempt on a selected operation appends a `tenant_deployment_attempt`
 event (operation, attempt, outcome and refusal code) to the admin
