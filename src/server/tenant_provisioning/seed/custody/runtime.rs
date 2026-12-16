@@ -1,0 +1,535 @@
+//! Nonsecret config for the exact encrypted legacy seed-installer launch.
+//! Binding reads the existing operation journal; rendering does no I/O.
+use super::*;
+use crate::server::cloud_backup::{AuthMode, Target};
+use crate::server::tenant_provisioning::{archive_target, reader_inputs::Identity};
+use crate::server::{backup_policy, control_state, gateway_trust, principal_envelope};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+const TRUST: &str = "trust.json";
+const VERIFY: &str = "public-keys.json";
+const CONTROL: &str = "control-target.json";
+const ARCHIVE: &str = "archive-target.json";
+const POLICY: &str = "archive-policy.json";
+
+pub(in crate::server::tenant_provisioning) const MOUNT: &str = "/run/vlite";
+
+/// One file relative to `MOUNT`, and its operation-bound ACA secret name.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::server::tenant_provisioning) struct FileProjection {
+    pub(in crate::server::tenant_provisioning) filename: &'static str,
+    pub(in crate::server::tenant_provisioning) secret_name: String,
+    pub(in crate::server::tenant_provisioning) bytes: Vec<u8>,
+}
+
+/// Trusted operator inputs, independent of the retained writer app JSON.
+/// The projection publisher must use the same audience and object.
+pub(in crate::server::tenant_provisioning) struct OperatorTrust<'a> {
+    pub(in crate::server::tenant_provisioning) gateway_public_bundle: &'a [u8],
+    pub(in crate::server::tenant_provisioning) audience: &'a str,
+    pub(in crate::server::tenant_provisioning) control_object: &'a str,
+    pub(in crate::server::tenant_provisioning) s_ctl_ms: u64,
+    pub(in crate::server::tenant_provisioning) poll_interval_ms: u64,
+    pub(in crate::server::tenant_provisioning) skew_ms: u64,
+    pub(in crate::server::tenant_provisioning) max_lifetime_ms: u64,
+    pub(in crate::server::tenant_provisioning) readiness_propagation_ms: u64,
+}
+
+pub(in crate::server::tenant_provisioning) struct BoundWriter {
+    operation: String,
+    tenant: String,
+    archive: Target,
+    control: Target,
+}
+
+fn refused(detail: &'static str) -> ApiError {
+    conflict("seed_runtime_config_unproven", detail)
+}
+
+/// Re-read the authenticated create and archive binding via the supplied
+/// operations store. `identity` is the writer's trusted resource/client ID
+/// pair. Matching the retained declaration proves neither RBAC nor runtime
+/// identity.
+pub(in crate::server::tenant_provisioning) fn bind(
+    ops: &Operations,
+    operation: &str,
+    identity: &Identity,
+) -> Result<BoundWriter, ApiError> {
+    if !is_hex(operation, 32) {
+        return Err(refused("a valid create operation ID is required"));
+    }
+    let loaded = ops.load(operation)?;
+    let profile = aca::Profile::resolve(&loaded)?;
+    if profile.seed_key_version().is_none() {
+        return Err(refused("an encrypted create is required"));
+    }
+    let archive = archive_target::writer(ops, &loaded, &profile)?;
+    if !matches!(&loaded.intent.payload, Payload::Create {
+        archive_target: Some(target), ..
+    } if target.valid() && is_hex(&archive.tenant_id, 32))
+    {
+        return Err(refused("unsupported bound archive or control target"));
+    }
+    let body = profile
+        .resources()
+        .iter()
+        .find(|app| app.app && app.ownership == aca::Ownership::Owned)
+        .and_then(|app| profile.bodies().get(&app.resource))
+        .filter(|body| aca::seed_install_operation(body).as_deref() == Some(operation))
+        .ok_or_else(|| refused("the exact seeded installer launch is required"))?;
+    let expected = json!({"identity": {"type": "UserAssigned",
+        "userAssignedIdentities": { (&identity.resource_id): {} }}});
+    let declared = body
+        .pointer("/identity/userAssignedIdentities")
+        .and_then(Value::as_object);
+    if !identity.valid()
+        || !archive.writer_identities.iter().any(|bound| {
+            bound
+                .resource_id
+                .eq_ignore_ascii_case(&identity.resource_id)
+                && bound.client_id == identity.client_id
+        })
+        || aca::identity_drift(Some(&expected), body)
+        || !declared.is_some_and(|ids| {
+            ids.len() == 1
+                && ids
+                    .values()
+                    .all(|value| value.as_object().is_some_and(|v| v.is_empty()))
+        })
+    {
+        return Err(refused(
+            "the writer must declare exactly the bound managed identity",
+        ));
+    }
+    let control = archive
+        .control_projection
+        .ok_or_else(|| refused("a distinct bound tenant control projection is required"))?;
+    let archive_target = Target {
+        account: archive.account,
+        container: archive.container,
+        coordination_container: archive.coordination_container,
+        prefix: archive.prefix,
+        endpoint: None,
+        auth: AuthMode::ManagedIdentity,
+        client_id: Some(identity.client_id.clone()),
+    };
+    let control = Target {
+        account: control.account,
+        container: control.container,
+        coordination_container: control.coordination_container,
+        prefix: control.prefix,
+        ..archive_target.clone()
+    };
+    Ok(BoundWriter {
+        operation: loaded.intent.operation_id,
+        tenant: archive.tenant_id,
+        archive: archive_target,
+        control,
+    })
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle {
+    schema_version: u32,
+    delivery_generation: u64,
+    keys: Vec<PublicKey>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicKey {
+    kid: String,
+    public_key: String,
+}
+
+impl BoundWriter {
+    pub(in crate::server::tenant_provisioning) fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    /// Render exactly the five nonsecret files; token, install bundle and DB
+    /// key delivery remain separate. The validator must come from private
+    /// custody for this tenant. Only its public key enters the projection.
+    pub(in crate::server::tenant_provisioning) fn generate(
+        &self,
+        trust: &OperatorTrust<'_>,
+        validator: &validator::Automatic,
+    ) -> Result<[FileProjection; 5], ApiError> {
+        let invalid_trust = || refused("unsupported operator trust settings");
+        if trust.audience.is_empty()
+            || trust.audience.len() > 2048
+            || trust.audience.chars().any(char::is_control)
+            || !control_state::valid_object_name(trust.control_object)
+            || trust.poll_interval_ms == 0
+            || trust.poll_interval_ms >= trust.s_ctl_ms
+            || trust.max_lifetime_ms == 0
+            || [
+                trust.s_ctl_ms,
+                trust.skew_ms,
+                trust.max_lifetime_ms,
+                trust.readiness_propagation_ms,
+            ]
+            .into_iter()
+            .any(|v| v > gateway_trust::MAX_MS)
+        {
+            return Err(invalid_trust());
+        }
+        let signer = &validator.signer;
+        let kid = ValidatorSigner::kid_for(&self.tenant);
+        if signer.signer.metadata().active_kid != kid
+            || signer.lifetime_ms == 0
+            || signer.lifetime_ms > trust.max_lifetime_ms
+        {
+            return Err(refused(
+                "the custody validator is not usable for this tenant and trust lifetime",
+            ));
+        }
+
+        let invalid_bundle = || {
+            refused(
+                "one distinct operator gateway public key is required alongside the custody validator",
+            )
+        };
+        if trust.gateway_public_bundle.len() as u64 > gateway_trust::MAX_CONFIG_BYTES {
+            return Err(invalid_bundle());
+        }
+        let mut bundle: Bundle =
+            serde_json::from_slice(trust.gateway_public_bundle).map_err(|_| invalid_bundle())?;
+        // The runtime accepts at most two keys. Do not silently drop any
+        // gateway rotation key or accept a gateway key under a validator ID.
+        let [gateway] = bundle.keys.as_slice() else {
+            return Err(invalid_bundle());
+        };
+        let public_key = URL_SAFE_NO_PAD.encode(signer.signer.public_key());
+        if gateway.kid.starts_with("validator-") || gateway.public_key == public_key {
+            return Err(invalid_bundle());
+        }
+        bundle.keys.push(PublicKey { kid, public_key });
+        let bundle = encode(&bundle)?;
+        principal_envelope::Verifier::from_bundle(
+            &bundle,
+            principal_envelope::Policy {
+                audience: trust.audience.into(),
+                tenant: None,
+                skew_ms: trust.skew_ms,
+                max_lifetime_ms: trust.max_lifetime_ms,
+                minimum_generation: 1,
+            },
+        )
+        .map_err(|_| invalid_bundle())?;
+
+        let trust_file = json!({
+            "audience": trust.audience,
+            "public_key_bundle_file": format!("{MOUNT}/{VERIFY}"),
+            "control_projection": {
+                "tenant": self.tenant,
+                "store": {"target_file": format!("{MOUNT}/{CONTROL}"), "object": trust.control_object}
+            },
+            "s_ctl_ms": trust.s_ctl_ms,
+            "poll_interval_ms": trust.poll_interval_ms,
+            "skew_ms": trust.skew_ms,
+            "max_lifetime_ms": trust.max_lifetime_ms,
+            "readiness_propagation_ms": trust.readiness_propagation_ms,
+        });
+        // Match the legacy HA template's defaults without enabling deletion.
+        let policy = backup_policy::Policy {
+            target: self.archive.clone(),
+            enabled: true,
+            interval_secs: 3600,
+            retention_enabled: false,
+            keep_sets: backup_policy::MIN_KEEP_SETS,
+            keep_days: backup_policy::MIN_KEEP_DAYS,
+            orphan_grace_hours: 24,
+            drill_every: 24,
+            archive: Some(backup_policy::ArchivePolicy {
+                enabled: true,
+                interval_secs: 300,
+            }),
+            disposable_writer: None,
+        };
+        policy
+            .validate()
+            .map_err(|_| refused("unsupported legacy writer archive policy"))?;
+
+        Ok([
+            (TRUST, encode(&trust_file)?),
+            (VERIFY, bundle),
+            (CONTROL, encode(&self.control)?),
+            (ARCHIVE, encode(&self.archive)?),
+            (POLICY, encode(&policy)?),
+        ]
+        .map(|(filename, bytes)| {
+            let digest = sha256_hex(
+                format!("vlite.seed-runtime/1\0{}\0{filename}", self.operation).as_bytes(),
+            );
+            FileProjection {
+                filename,
+                secret_name: format!("r{}-g1", &digest[..16]),
+                bytes,
+            }
+        }))
+    }
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, ApiError> {
+    serde_json::to_vec(value).map_err(|_| refused("could not encode the runtime projection"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::cloud_backup::fake::Memory;
+    use crate::server::principal_envelope::tests::{public_bundle, signer};
+    use crate::server::tenant_provisioning::seed_tests;
+
+    fn accepted(
+        name: &str,
+        target: archive_target::ArchiveTarget,
+        installer: bool,
+        declare_identity: bool,
+    ) -> (Operations, String) {
+        let op = Operations::operation_id("admin", name);
+        let secret = aca::seed_key_reference(&op).unwrap();
+        let app = format!(
+            "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/containerApps/{}",
+            aca::bound_app_name(&op, "writer").unwrap()
+        );
+        let mut profile = json!({
+            "resources": [{"id": app, "ownership": "owned", "body": {
+                "location": "westus2",
+                "properties": {
+                    "environmentId": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-1/providers/Microsoft.App/managedEnvironments/vlite-env",
+                    "configuration": {"activeRevisionsMode": "Single"},
+                    "template": {
+                        "containers": [{
+                            "name": "vlite", "resources": {"cpu": 0.5, "memory": "1Gi"},
+                            "image": format!("example.azurecr.io/vlite@sha256:{}", "0".repeat(64)),
+                        }],
+                        "scale": {"minReplicas": 1, "maxReplicas": 1},
+                    },
+                },
+            }}],
+            "seed_configuration": {"dimensions": 3,
+                "encryption": {"mode": "secret_reference", "secretRef": secret}},
+        });
+        if declare_identity {
+            profile["resources"][0]["body"]["identity"] = json!({
+                "type": "UserAssigned",
+                "userAssignedIdentities": { (&target.writer_identities[0].resource_id): {} },
+            });
+        }
+        seed_tests::create::launch(&mut profile);
+        if installer {
+            seed_tests::create::installer_for(&mut profile, &op);
+        }
+        let bytes = serde_json::to_vec(&profile).unwrap();
+        let init = br#"{"mode":"empty"}"#;
+        let ops = Operations::new(Arc::new(Memory::default()), "ops");
+        let create = Payload::Create {
+            name: "contoso".into(),
+            max_vectors: None,
+            writer_profile: sha256_hex(&bytes),
+            initialization: sha256_hex(init),
+            resources: vec![app],
+            secret_versions: vec![secret],
+            archive_target: Some(target),
+        };
+        let intent = ops
+            .accept("admin", name, &create, &[bytes, init.to_vec()], 0)
+            .unwrap()
+            .intent;
+        assert_eq!(intent.operation_id, op);
+        (ops, op)
+    }
+
+    fn validator(tenant: &str) -> validator::Automatic {
+        validator::Automatic {
+            signer: ValidatorSigner {
+                signer: signer(&ValidatorSigner::kid_for(tenant), 9),
+                lifetime_ms: 60_000,
+                required: false,
+            },
+            public: Value::Null,
+        }
+    }
+
+    fn trust(bundle: &[u8]) -> OperatorTrust<'_> {
+        OperatorTrust {
+            gateway_public_bundle: bundle,
+            audience: "contoso-writer",
+            control_object: "control/projection.json",
+            s_ctl_ms: 5_000,
+            poll_interval_ms: 1_000,
+            skew_ms: 1_000,
+            max_lifetime_ms: 60_000,
+            readiness_propagation_ms: 0,
+        }
+    }
+
+    #[test]
+    fn exact_mount_files_load_and_use_the_bound_identity_and_both_public_keys() {
+        let target = archive_target::tests::linked(1);
+        let identity = target.writer_identities[0].clone();
+        let (ops, op) = accepted("render-runtime", target, true, true);
+        let writer = bind(&ops, &op, &identity).unwrap();
+        let gateway = signer("gateway", 8);
+        let verifier_bytes = public_bundle(&[&gateway], 5);
+        let operator = trust(&verifier_bytes);
+        let validator = validator(writer.tenant());
+        let files = writer.generate(&operator, &validator).unwrap();
+        assert_eq!(files, writer.generate(&operator, &validator).unwrap());
+        let mut names = BTreeSet::new();
+        let dir = seed_tests::private_dir();
+        for file in &files {
+            assert!(aca::secret_name(&file.secret_name));
+            assert!(names.insert(&file.secret_name));
+            std::fs::write(dir.path().join(file.filename), &file.bytes).unwrap();
+        }
+        assert_eq!(
+            files.each_ref().map(|file| file.filename),
+            [TRUST, VERIFY, CONTROL, ARCHIVE, POLICY]
+        );
+        let mut trust_file: Value = serde_json::from_slice(&files[0].bytes).unwrap();
+        assert_eq!(
+            trust_file["public_key_bundle_file"],
+            "/run/vlite/public-keys.json"
+        );
+        assert_eq!(
+            trust_file["control_projection"]["store"]["target_file"],
+            "/run/vlite/control-target.json"
+        );
+        assert!(trust_file.get("control_state").is_none());
+        // Only the bundle path must resolve locally for the actual trust loader.
+        trust_file["public_key_bundle_file"] = json!(dir.path().join(VERIFY));
+        std::fs::write(dir.path().join(TRUST), encode(&trust_file).unwrap()).unwrap();
+        let parsed = gateway_trust::GatewayTrustConfig::read(&dir.path().join(TRUST)).unwrap();
+        let (audience, source, tenant, staleness) = parsed.projection().unwrap();
+        assert_eq!(
+            (audience, tenant, staleness),
+            (operator.audience, writer.tenant(), 5_000)
+        );
+        assert_eq!(source.object, operator.control_object);
+        assert!(source.shared_key_file.is_none());
+
+        assert_eq!(
+            serde_json::from_slice::<Value>(&files[1].bytes).unwrap(),
+            serde_json::from_slice::<Value>(&public_bundle(
+                &[&gateway, &validator.signer.signer],
+                5,
+            ))
+            .unwrap()
+        );
+        for filename in [ARCHIVE, CONTROL] {
+            let client =
+                crate::server::cloud_recovery::target_client_id(&dir.path().join(filename))
+                    .unwrap();
+            assert_eq!(client.as_deref(), Some(identity.client_id.as_str()));
+        }
+        let control: Target = serde_json::from_slice(&files[2].bytes).unwrap();
+        assert_eq!(
+            control.coordination_container.as_deref(),
+            Some("control-coordination")
+        );
+        let authority: Target = serde_json::from_slice(&files[3].bytes).unwrap();
+        assert_eq!(
+            authority.coordination_container.as_deref(),
+            Some("coordination")
+        );
+        let policy = backup_policy::read_writer_policy(&dir.path().join(POLICY)).unwrap();
+        assert_eq!(policy.target, authority);
+        assert!(!policy.retention_enabled && policy.disposable_writer.is_none());
+
+        let target = archive_target::tests::linked(1);
+        let (other_ops, other_op) = accepted("other-runtime", target, true, true);
+        let other = bind(&other_ops, &other_op, &identity).unwrap();
+        let other_files = other
+            .generate(&operator, &self::validator(other.tenant()))
+            .unwrap();
+        assert!(
+            other_files
+                .iter()
+                .all(|file| !names.contains(&file.secret_name))
+        );
+    }
+
+    #[test]
+    fn binding_refuses_missing_projection_wrong_identity_and_non_installer_launch() {
+        let linked = archive_target::tests::linked(1);
+        let identity = linked.writer_identities[0].clone();
+        let mut wrong = identity.clone();
+        wrong.client_id = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee".into();
+        for (target, installer, declare, identity) in [
+            (archive_target::tests::target(1), true, true, &identity),
+            (linked.clone(), true, false, &identity),
+            (linked.clone(), false, true, &identity),
+            (linked, true, true, &wrong),
+        ] {
+            let (ops, op) = accepted("refuse-runtime", target, installer, declare);
+            assert_eq!(
+                bind(&ops, &op, identity).err().unwrap().code,
+                "seed_runtime_config_unproven"
+            );
+        }
+    }
+
+    #[test]
+    fn binding_refuses_when_the_authenticated_archive_generation_is_stale() {
+        let target = archive_target::tests::linked(1);
+        let identity = target.writer_identities[0].clone();
+        let (ops, op) = accepted("stale-runtime", target, true, true);
+        let writer = bind(&ops, &op, &identity).unwrap();
+        let newer = format!("{}/archive-targets/{}/g2.json", ops.prefix, writer.tenant());
+        assert!(ops.create(&newer, b"{}").unwrap());
+        assert_eq!(
+            bind(&ops, &op, &identity).err().unwrap().code,
+            "archive_target_stale"
+        );
+    }
+
+    #[test]
+    fn rendering_refuses_rotation_collisions_nonpublic_fields_and_unusable_trust() {
+        let target = archive_target::tests::linked(1);
+        let identity = target.writer_identities[0].clone();
+        let (ops, op) = accepted("refuse-trust", target, true, true);
+        let writer = bind(&ops, &op, &identity).unwrap();
+        let valid = validator(writer.tenant());
+        let gateway = signer("gateway", 8);
+        let bundle = public_bundle(&[&gateway], 1);
+        let mut extra: Value = serde_json::from_slice(&bundle).unwrap();
+        extra["keys"][0]["signing_key"] = json!("must not be copied");
+        for invalid in [
+            public_bundle(&[&gateway, &signer("gateway-previous", 7)], 1),
+            public_bundle(&[&signer("gateway", 9)], 1),
+            public_bundle(&[&signer(&ValidatorSigner::kid_for(writer.tenant()), 8)], 1),
+            public_bundle(&[&gateway], 0),
+            encode(&extra).unwrap(),
+        ] {
+            assert!(writer.generate(&trust(&invalid), &valid).is_err());
+        }
+        assert!(
+            writer
+                .generate(
+                    &trust(&bundle),
+                    &validator("0123456789abcdef0123456789abcdef")
+                )
+                .is_err()
+        );
+        for operator in [
+            OperatorTrust {
+                max_lifetime_ms: 59_999,
+                ..trust(&bundle)
+            },
+            OperatorTrust {
+                control_object: "authority.json",
+                ..trust(&bundle)
+            },
+            OperatorTrust {
+                poll_interval_ms: 5_000,
+                ..trust(&bundle)
+            },
+        ] {
+            assert!(writer.generate(&operator, &valid).is_err());
+        }
+    }
+}
