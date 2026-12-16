@@ -78,8 +78,10 @@ impl Clock {
 pub(super) struct Observation {
     sequence: u64,
     epoch: Option<u64>,
-    anchor: Duration,
-    /// Wall time of the confirming step, for diagnostics only.
+    /// `None` while what is served was never confirmed current.
+    anchor: Option<Duration>,
+    /// Wall time of the confirming step, for diagnostics only; 0 when
+    /// never confirmed.
     wall_unix_ms: u64,
 }
 
@@ -185,17 +187,31 @@ impl Progress {
     ) -> bool {
         let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
         if self.clock.now().is_none_or(|now| anchor > now)
-            || observed.is_some_and(|previous| anchor < previous.anchor)
+            || observed.is_some_and(|previous| previous.anchor > Some(anchor))
         {
             return false;
         }
         *observed = Some(Observation {
             sequence,
             epoch,
-            anchor,
+            anchor: Some(anchor),
             wall_unix_ms,
         });
         true
+    }
+
+    /// Records the first served `sequence` and `epoch` when they confirm no
+    /// freshness (a recovering authority's frozen base): the position and
+    /// stamp are kept, but the age stays unknown until a later step
+    /// publishes a confirmation. Call only on a progress with nothing
+    /// recorded yet.
+    pub(super) fn record_unconfirmed(&self, sequence: u64, epoch: Option<u64>) {
+        *self.observed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Observation {
+            sequence,
+            epoch,
+            anchor: None,
+            wall_unix_ms: 0,
+        });
     }
 
     /// Records a newly served `sequence` and `epoch` that do not confirm
@@ -221,7 +237,7 @@ impl Progress {
     /// unknown age (none yet, or a clock below the anchor) is stale.
     pub(super) fn freshness(&self, observed: Option<Observation>) -> Freshness {
         let age_ms = observed.and_then(|observation| {
-            let age = self.clock.now()?.checked_sub(observation.anchor)?;
+            let age = self.clock.now()?.checked_sub(observation.anchor?)?;
             u64::try_from(age.as_nanos().div_ceil(1_000_000)).ok()
         });
         let bound = self.bound();
@@ -234,7 +250,7 @@ impl Progress {
     }
 
     /// The served sequence and the wall time (diagnostic only) of the step
-    /// that last confirmed it current.
+    /// that last confirmed it current, 0 when none did.
     pub(super) fn applied(&self) -> (u64, u64) {
         self.observation().map_or((0, 0), |observation| {
             (observation.sequence, observation.wall_unix_ms)
@@ -1749,7 +1765,7 @@ pub(in crate::server) mod tests {
         assert_eq!(apply.progress().applied().0, 8);
         assert_eq!(
             apply.progress().observation().unwrap().anchor,
-            std::time::Duration::from_millis(1_000)
+            Some(std::time::Duration::from_millis(1_000))
         );
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
         checkpoint_ha(&env, &authority, &claim, 9..=10);
@@ -1761,7 +1777,7 @@ pub(in crate::server) mod tests {
         assert_eq!(apply.step(&service, 5_000), Step::Swapped);
         assert_eq!(
             apply.progress().observation().unwrap().anchor,
-            std::time::Duration::from_millis(2_000)
+            Some(std::time::Duration::from_millis(2_000))
         );
         assert_eq!(apply.progress().applied().0, 10);
     }
@@ -2691,15 +2707,16 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn ha_reader_frozen_base_is_not_a_freshness_confirmation() {
+        // An existing follower keeps its earlier confirmation's anchor.
         use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
         let (env, authority, claim) = setup_ha();
         checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let apply = enroll_manual(&env);
+        assert_eq!(apply.progress().applied(), (6, 1_000));
         let current = authority.read().unwrap();
         let recovering = authority
             .prepare_transfer(&current, current.record.epoch, &current.record.revision)
             .unwrap();
-        let apply = enroll_manual(&env);
-        assert_eq!(apply.progress().applied(), (6, 1_000));
         let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
         apply.progress().set_clock_ms(2_000);
         assert_eq!(apply.step(&service, 2_000), Step::Confirmed);
@@ -2713,6 +2730,96 @@ pub(in crate::server) mod tests {
         // The frozen base keeps the old epoch, below the recovering record's.
         assert_eq!(apply.progress().epoch(), Some(claim.epoch));
         assert!(recovering.record.epoch > claim.epoch);
+    }
+
+    #[tokio::test]
+    async fn ha_replacement_reader_on_a_frozen_base_is_unconfirmed_until_a_serving_head() {
+        // ITEM-039/ITEM-020: a replacement reader enrolling (non-strict)
+        // from a recovering authority still serves the frozen base it
+        // verified, at its epoch and as its anti-regression floor, but the
+        // base confirms no freshness: readiness and reads refuse as stale,
+        // and neither repeated steps nor restarts on the base renew it. A
+        // later verified serving successor confirms it without a restart.
+        use crate::server::cloud_recovery::tests::{checkpoint_ha, setup_ha};
+        let (env, authority, claim) = setup_ha();
+        checkpoint_ha(&env, &authority, &claim, 5..=6);
+        let current = authority.read().unwrap();
+        let recovering = authority
+            .prepare_transfer(&current, current.record.epoch, &current.record.revision)
+            .unwrap();
+        assert_eq!(recovering.record.base.as_ref().unwrap().sequence, 6);
+        let enroll_at = |at: u64| {
+            ReaderApply::enroll_clocked(
+                env.sets.clone(),
+                config(&env),
+                "replica",
+                at,
+                Progress::manual_clock(at),
+            )
+            .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message))
+        };
+        for at in [1_000, 31_001, 90_000] {
+            let apply = enroll_at(at);
+            let progress = apply.progress();
+            let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+            assert!(service.reader_stale(at), "enrolled at {at}");
+            assert_eq!(progress.applied(), (6, 0), "{at}");
+            assert_eq!(progress.epoch(), Some(claim.epoch), "{at}");
+            let freshness = progress.freshness(progress.observation());
+            assert_eq!((freshness.age_ms, freshness.stale), (None, true), "{at}");
+            for uri in ["/ready", "/v1/vectors/6"] {
+                let (code, body) = error_code(&service, uri).await;
+                assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{at} {uri}");
+                assert_eq!(body["error"]["code"], "reader_stale", "{at} {uri}");
+            }
+            let (code, body) = error_code(&service, "/v1/admin/serve-status").await;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(body["reader"]["stale"], true, "{at}");
+            assert_eq!(body["reader"]["age_ms"], serde_json::Value::Null, "{at}");
+            assert_eq!(body["reader"]["failed"], false, "{at}");
+            // Repeated steps on the frozen base confirm nothing.
+            for later in [at + 1_000, at + 2_000] {
+                progress.set_clock_ms(later);
+                assert_eq!(apply.step(&service, later), Step::Confirmed, "{later}");
+                assert_eq!(progress.applied(), (6, 0), "{later}");
+                assert!(service.reader_stale(later), "{later}");
+            }
+            apply.stop();
+            drop(service);
+        }
+        let apply = enroll_at(100_000);
+        let progress = apply.progress();
+        let service = reader(&slot(&env, "reader-a")).with_reader_apply(&apply);
+        assert!(service.reader_stale(100_000));
+        let successor = strict_successor(&env, &authority);
+        assert!(successor.epoch >= recovering.record.epoch);
+        let serving = authority.read().unwrap();
+        let sequence = serving.record.head.as_ref().unwrap().sequence;
+        assert!(sequence > 6);
+        // The verified base stays the floor: a regressing head is refused.
+        let mut regressed = serving.record.clone();
+        regressed.head.as_mut().unwrap().sequence = 5;
+        env.meta.set_raw(
+            "vlite/prod/authority.json",
+            &serde_json::to_vec(&regressed).unwrap(),
+        );
+        progress.set_clock_ms(105_000);
+        assert_eq!(apply.step(&service, 105_000), Step::Retry);
+        assert_eq!(progress.applied(), (6, 0));
+        assert!(service.reader_stale(105_000));
+        env.meta.set_raw(
+            "vlite/prod/authority.json",
+            &serde_json::to_vec(&serving.record).unwrap(),
+        );
+        // The serving successor confirms, without a restart.
+        progress.set_clock_ms(110_000);
+        assert_eq!(apply.step(&service, 110_000), Step::Swapped);
+        assert_eq!(progress.applied(), (sequence, 110_000));
+        assert_eq!(progress.epoch(), Some(successor.epoch));
+        assert!(!service.reader_stale(110_000));
+        assert_eq!(status(&service, "/ready").await, StatusCode::OK);
+        assert_eq!(status(&service, "/v1/vectors/8").await, StatusCode::OK);
+        apply.stop();
     }
 
     #[test]
