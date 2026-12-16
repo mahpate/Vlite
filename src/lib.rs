@@ -2772,6 +2772,52 @@ impl Database {
         self.cipher.is_some()
     }
 
+    /// Hashes the complete encrypted image from this handle's open file.
+    #[cfg(feature = "server")]
+    #[allow(dead_code)] // The server maintenance coordinator is not wired up yet.
+    pub(crate) fn maintenance_image(&self) -> crate::Result<(String, u64)> {
+        use sha2::{Digest, Sha256};
+
+        self.ensure_healthy()?;
+        let Backing::Disk(file) = &self.file.0 else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "maintenance image requires a single disk file",
+            )
+            .into());
+        };
+        if !self.is_encrypted() {
+            return Err(Error::NotEncrypted);
+        }
+        if !self.read_only {
+            match &self.flusher {
+                Some(flusher) => flusher.sync_now().map_err(Error::CommitIndeterminate)?,
+                None => self.file.sync_all()?,
+            }
+        }
+
+        let _scan = self.lock_log_scan()?;
+        if file.metadata()?.len() != self.end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "maintenance image length differs from the loaded end",
+            )
+            .into());
+        }
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(0))?;
+        let mut hash = Sha256::new();
+        let length = io::copy(&mut reader, &mut hash)?;
+        if length != self.end || file.metadata()?.len() != self.end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "maintenance image length changed during the scan",
+            )
+            .into());
+        }
+        Ok((format!("{:x}", hash.finalize()), length))
+    }
+
     /// Whether commits carry wall-clock timestamps (timestamp restore).
     pub fn has_commit_timestamps(&self) -> bool {
         self.flags & format::FLAG_TIMESTAMPS != 0
@@ -4583,6 +4629,149 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         done()
+    }
+
+    #[cfg(feature = "server")]
+    fn maintenance_image_options() -> CreateOptions {
+        CreateOptions {
+            encryption: Some(EncryptionKey::from_bytes([0x61; 32])),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn maintenance_image_hashes_writer_and_read_only_bytes() {
+        use sha2::{Digest, Sha256};
+
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let path = directory.path().join("image.vlite");
+        let options = maintenance_image_options();
+        let key = options.encryption.clone().unwrap();
+        let mut writer = Database::create_with_options(&path, 1, options).unwrap();
+        writer.put(1, &[1.0], &vec![0x42; 128 * 1024]).unwrap();
+        assert_eq!(writer.unsynced_commits(), 1);
+        let writer_image = writer.maintenance_image().unwrap();
+        assert_eq!(writer.unsynced_commits(), 0);
+        writer.put(2, &[2.0], b"next").unwrap();
+        let writer_image_after_put = writer.maintenance_image().unwrap();
+        assert!(writer_image_after_put.1 > writer_image.1);
+        writer.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = (format!("{:x}", Sha256::digest(&bytes)), bytes.len() as u64);
+        assert_eq!(writer_image_after_put, expected);
+        let reader = Database::open_read_only_encrypted(&path, &key).unwrap();
+        assert_eq!(reader.maintenance_image().unwrap(), expected);
+        reader.close().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn maintenance_image_refuses_unloaded_tail_and_truncation() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        for read_only in [false, true] {
+            let path = directory.path().join(format!("tail-{read_only}.vlite"));
+            let options = maintenance_image_options();
+            let key = options.encryption.clone().unwrap();
+            let mut writer = Database::create_with_options(&path, 1, options).unwrap();
+            writer.put(1, &[1.0], b"commit").unwrap();
+            writer.close().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let db = if read_only {
+                Database::open_read_only_encrypted(&path, &key).unwrap()
+            } else {
+                Database::open_encrypted(&path, &key).unwrap()
+            };
+            // Simulate out-of-band writes on platforms that enforce file locks.
+            db.file.unlock().unwrap();
+            let mut external = OpenOptions::new().append(true).open(&path).unwrap();
+            external.write_all(b"V").unwrap();
+            drop(external);
+            assert!(matches!(
+                db.maintenance_image(),
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), [&bytes[..], b"V"].concat());
+            assert!(matches!(
+                Database::open_read_only_encrypted(&path, &key),
+                Err(Error::IncompleteTail { offset, bytes: 1 }) if offset == bytes.len() as u64
+            ));
+
+            let external = OpenOptions::new().write(true).open(&path).unwrap();
+            external.set_len(bytes.len() as u64 - 1).unwrap();
+            assert!(matches!(
+                db.maintenance_image(),
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            assert_eq!(external.metadata().unwrap().len(), bytes.len() as u64 - 1);
+        }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn maintenance_image_refuses_unsupported_and_unhealthy_handles() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let plain = Database::create(directory.path().join("plain.vlite"), 1).unwrap();
+        assert!(matches!(
+            plain.maintenance_image(),
+            Err(Error::NotEncrypted)
+        ));
+        let memory = Database::create_in_memory(1, maintenance_image_options()).unwrap();
+        let chain = Database::create_directory(
+            directory.path().join("chain"),
+            1,
+            maintenance_image_options(),
+        )
+        .unwrap();
+        for db in [&memory, &chain] {
+            assert!(matches!(
+                db.maintenance_image(),
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
+            ));
+        }
+        let mut writer = Database::create_with_options(
+            directory.path().join("sync-failure.vlite"),
+            1,
+            maintenance_image_options(),
+        )
+        .unwrap();
+        writer.put(1, &[1.0], b"commit").unwrap();
+        writer.flusher.as_ref().unwrap().inject_sync_failure();
+        assert!(matches!(
+            writer.maintenance_image(),
+            Err(Error::CommitIndeterminate(error))
+                if error.to_string() == "injected periodic sync failure"
+        ));
+        assert!(matches!(writer.maintenance_image(), Err(Error::Poisoned)));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn maintenance_image_follows_open_descriptor_not_path() {
+        use sha2::{Digest, Sha256};
+
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let path = directory.path().join("image.vlite");
+        let options = maintenance_image_options();
+        let key = options.encryption.clone().unwrap();
+        Database::create_with_options(&path, 1, options)
+            .unwrap()
+            .close()
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = (format!("{:x}", Sha256::digest(&bytes)), bytes.len() as u64);
+        let db = Database::open_read_only_encrypted(&path, &key).unwrap();
+        std::fs::rename(&path, directory.path().join("original.vlite")).unwrap();
+        Database::create_with_options(&path, 1, maintenance_image_options())
+            .unwrap()
+            .close()
+            .unwrap();
+        let replacement = std::fs::read(&path).unwrap();
+        assert_eq!(replacement.len(), bytes.len());
+        assert_ne!(replacement, bytes);
+        assert_eq!(db.maintenance_image().unwrap(), expected);
     }
 
     #[test]
