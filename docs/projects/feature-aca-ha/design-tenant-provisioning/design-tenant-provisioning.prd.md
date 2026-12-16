@@ -4890,7 +4890,9 @@ not a code change. Existing regressions already pin every refusal cited below.
   Admitting it needs an **encrypted backup/restore key-custody decision**. Its
   code also lives in `backup_policy.rs` and `writer_authority.rs`, which are
   owned elsewhere or QDW-pinned.
-- **Related gap found while tracing B1 (not an installation blocker; corrected
+- **Historical finding, superseded for HA writers only** by the keyed archive
+  work and the 2026-12-16 installed-writer exercise below.
+  **Related gap found while tracing B1 (not an installation blocker; corrected
   2026-12-12 from the coordinator's independent trace).** The seeded argv
   requires `--archive-policy-file`. That startup goes through
   `admin.rs::configured_service`, then `runtime.configure`, then
@@ -5312,10 +5314,10 @@ installer.
 4. Production freshness: `serving_freshness_unproven` stays.
 5. Cross-client isolation, crash or power-loss durability, and cleanup of a
    sealed leftover.
-6. **Encrypted archive startup prerequisite.** An installed encrypted writer
-   started with `--archive-policy-file` still refuses
-   `encrypted_cloud_backup_unqualified` at startup (see above). That keyed
-   archive work is separate and is not enabled here.
+6. **Encrypted archive startup prerequisite (historical).** At this point
+   `--archive-policy-file` gave `encrypted_cloud_backup_unqualified`.
+   Superseded for the local HA writer only; see the installed-writer
+   exercise on 2026-12-16 below.
 
 OD-002, `update_fence_unproven`, `reader_enrollment_unproven`,
 `projection_freshness_unproven` and the missing production evidence providers are
@@ -5614,3 +5616,41 @@ preflight inputs; `readers::run` still checks the tenant archive binding
 immediately after `startable`, before dispatch and profile preflight.
 All 667 scenario checks passed under PowerShell 7 and Windows PowerShell
 5.1. This is source and admission evidence, not a live S8 run.
+
+### 2026-12-16: installed encrypted seed and maintenance (ITEM-010, local)
+
+`70557662` and the keyed maintenance integration supersede the earlier
+blanket encrypted startup refusal. `recovery_bundle::refusal` still refuses
+an encrypted source **without** HA writer authority. The keyed HA archive
+path is not general encrypted cloud restore support. `58094eab` integrates
+buffered startup replay (`73fb06a3`); these runs do not measure production
+Azure Files startup time.
+
+The `2723b1be` Linux server ran with native local files and Azurite. The
+plaintext control (`bd248a75`) kept sequences 18 and 32 and reclaimed
+1,231,573 and 1,253,171 bytes. The encrypted runs used a synthetic seed
+from the provisioning code (in-memory coordination and an ARM double),
+the real `seed-install` command before writer start, a serving archived
+writer, reader and gateway in non-root containers, and a signed fixture
+principal. The writer alone reported the expected installation.
+
+1. An installer replay during manual maintenance failed with
+   `seed_install_failed`. The restart loop stopped and timed out even
+   though maintenance reached Ready. That response alone did not establish
+   the underlying OS error.
+2. In `2f81e996` a bounded replay retry after each initial refusal succeeded.
+   Manual and scheduled compaction preserved sequences 18 and 32 through
+   epochs 1 to 2 to 3, reclaiming 1,231,853 and 1,253,563 bytes. Replays
+   matched the journaled candidates. The same reader returned all 81
+   responses without gateway fallback. This is a successful execution, not
+   evidence that retries on the installer alone suffice.
+3. In `2507ed34` a controlled exclusive lock blocked replay without changing
+   the installed database or completion. Replay succeeded after unlock.
+   In the actual manual cycle the old writer had exited, but the installer
+   started just before `run`. The source inode showed a shared read lock
+   during the overlap. `run` failed before compaction with
+   `maintenance_database_invalid: database is already locked`.
+
+All three runs cleaned up. Local lock ordering is distinct from ACA init
+ordering, NFS exclusion and durability, principal isolation, successor
+authority and production freshness. No production gate changes.
