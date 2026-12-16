@@ -2891,5 +2891,213 @@ mod linux {
             assert_eq!(cancel(&d, &id).unwrap(), TerminalOutcome::Cancelled);
             released(&d, &id);
         }
+
+        /// A generated installer's create whose writer states `resources`
+        /// (the init copies them), delivered once: its operation and the
+        /// sent body.
+        fn installed(d: &Deployments, resources: Value) -> (String, Value) {
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(d, "contoso", |p| {
+                p["resources"][0]["body"]["properties"]["template"]["containers"][0]["resources"] =
+                    resources;
+                seed_tests::create::installer_for(p, &op);
+            });
+            seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(d, &first).unwrap(), Delivery::Dispatched);
+            let body = serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            (op, body)
+        }
+
+        /// `app` as ACA reads it back reporting `main`'s and the init's
+        /// `resources.ephemeralStorage` (`None`: not reported).
+        fn ephemeral(app: &Value, main: Option<&str>, init: Option<&str>) -> Value {
+            let mut app = app.clone();
+            let template = &mut app["properties"]["template"];
+            if let Some(size) = main {
+                template["containers"][0]["resources"]["ephemeralStorage"] = json!(size);
+            }
+            if let Some(size) = init {
+                template["initContainers"][0]["resources"]["ephemeralStorage"] = json!(size);
+            }
+            app
+        }
+
+        /// A readback of `app` that is not the bound launch: refused
+        /// unproven after only its read, settling nothing, and not the
+        /// delivered writer's provenance either.
+        fn unproven(d: &Deployments, op: &str, app: &Value, case: &str) {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let readback = arm([found(app)]);
+            let error = run(d, &readback).unwrap_err();
+            assert_eq!(error.code, "writer_key_delivery_target_unproven", "{case}");
+            assert_eq!(methods(&readback), ["GET"], "{case}");
+            assert_eq!(unresolved(d, op), 1, "{case}");
+            let provenance = provenance(&d.ops, d.handoff().unwrap(), op, WRITER)
+                .unwrap()
+                .unwrap();
+            assert!(!provenance.observed(app), "{case}");
+        }
+
+        /// ITEM-010: ACA adds its default `resources.ephemeralStorage` to a
+        /// container that omits it (live: an installer init stated at 0.25
+        /// vCPU and 0.5Gi read back with "1Gi"). An installer launch whose
+        /// live main and init both report exactly the documented default
+        /// for their stated cpu (0.25: 1Gi, 0.5: 2Gi, 1: 4Gi, more: 8Gi) is
+        /// still the bound launch: its provenance holds and its readback
+        /// settles the install without resending. A cpu with no documented
+        /// size (0.75) is never assumed one.
+        #[test]
+        fn an_installer_read_back_with_the_documented_ephemeral_storage_default_is_bound() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            for (resources, size) in [
+                (json!({"cpu": 0.25, "memory": "0.5Gi"}), "1Gi"),
+                (json!({"cpu": 0.5, "memory": "1Gi"}), "2Gi"),
+                (json!({"cpu": 1, "memory": "2Gi"}), "4Gi"),
+                (json!({"cpu": 2, "memory": "4Gi"}), "8Gi"),
+            ] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let (op, body) = installed(&d, resources);
+                let app = ephemeral(&live(&body), Some(size), Some(size));
+                let provenance = provenance(&d.ops, d.handoff().unwrap(), &op, WRITER)
+                    .unwrap()
+                    .unwrap();
+                assert!(provenance.observed(&app), "{size}");
+                let readback = arm([found(&app)]);
+                assert_eq!(
+                    run(&d, &readback).unwrap(),
+                    Delivery::NamesPresent,
+                    "{size}"
+                );
+                assert_eq!(methods(&readback), ["GET"]);
+                assert_eq!(unresolved(&d, &op), 0, "{size}");
+            }
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(&d, json!({"cpu": 0.75, "memory": "1.5Gi"}));
+            for size in ["2Gi", "4Gi"] {
+                let app = ephemeral(&live(&body), Some(size), Some(size));
+                unproven(&d, &op, &app, size);
+            }
+        }
+
+        /// Only that provider addition, exactly: a size missing on the main,
+        /// another or misspelled size on either, one not the stated cpu's
+        /// default, or an init whose stated cpu, memory or any other field
+        /// differs, or that gains any unknown field, is not the bound
+        /// launch. The defaulted launch still settles afterwards.
+        #[test]
+        fn an_installer_read_back_with_any_other_ephemeral_storage_or_init_change_is_unproven() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(&d, json!({"cpu": 0.5, "memory": "1Gi"}));
+            let app = live(&body);
+            let defaulted = ephemeral(&app, Some("2Gi"), Some("2Gi"));
+            let changed = |edit: &dyn Fn(&mut Value)| {
+                let mut app = defaulted.clone();
+                edit(&mut app["properties"]["template"]["initContainers"][0]);
+                app
+            };
+            let mut second = defaulted.clone();
+            let init = second["properties"]["template"]["initContainers"][0].clone();
+            second["properties"]["template"]["initContainers"]
+                .as_array_mut()
+                .unwrap()
+                .push(init);
+            for (case, app) in [
+                (
+                    "only the init reports it",
+                    ephemeral(&app, None, Some("2Gi")),
+                ),
+                (
+                    "the init another size",
+                    ephemeral(&app, Some("2Gi"), Some("1Gi")),
+                ),
+                (
+                    "the main another size",
+                    ephemeral(&app, Some("4Gi"), Some("2Gi")),
+                ),
+                (
+                    "neither the cpu's size",
+                    ephemeral(&app, Some("4Gi"), Some("4Gi")),
+                ),
+                (
+                    "spelled otherwise",
+                    ephemeral(&app, Some("2Gi"), Some("2.0Gi")),
+                ),
+                (
+                    "a numeric size",
+                    changed(&|i| i["resources"]["ephemeralStorage"] = json!(2)),
+                ),
+                (
+                    "the key in another case",
+                    changed(&|i| {
+                        let resources = i["resources"].as_object_mut().unwrap();
+                        resources.remove("ephemeralStorage");
+                        resources.insert("EphemeralStorage".into(), json!("2Gi"));
+                    }),
+                ),
+                (
+                    "the init's cpu",
+                    changed(&|i| i["resources"]["cpu"] = json!(0.25)),
+                ),
+                (
+                    "the init resized with its size",
+                    changed(&|i| {
+                        i["resources"] =
+                            json!({"cpu": 0.25, "memory": "0.5Gi", "ephemeralStorage": "1Gi"})
+                    }),
+                ),
+                (
+                    "the init's memory",
+                    changed(&|i| i["resources"]["memory"] = json!("2Gi")),
+                ),
+                (
+                    "an unknown resource",
+                    changed(&|i| i["resources"]["gpu"] = json!(1)),
+                ),
+                (
+                    "an unknown init field",
+                    changed(&|i| i["probes"] = json!([])),
+                ),
+                (
+                    "the init's args",
+                    changed(&|i| i["args"][3] = json!("0".repeat(32))),
+                ),
+                (
+                    "the init's mounts",
+                    changed(&|i| i["volumeMounts"][1]["mountPath"] = json!("/x")),
+                ),
+                ("a second init", second),
+            ] {
+                unproven(&d, &op, &app, case);
+            }
+            let readback = arm([found(&defaulted)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(unresolved(&d, &op), 0);
+        }
+
+        /// A stated ephemeral storage is never relaxed: an installer stating
+        /// "1Gi" at 0.5 vCPU read back with the default "2Gi" instead is
+        /// unproven; read back as stated, it is bound.
+        #[test]
+        fn a_stated_installer_ephemeral_storage_still_compares_exactly() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(
+                &d,
+                json!({"cpu": 0.5, "memory": "1Gi", "ephemeralStorage": "1Gi"}),
+            );
+            let defaulted = ephemeral(&live(&body), Some("2Gi"), Some("2Gi"));
+            unproven(&d, &op, &defaulted, "a stated size replaced by the default");
+            let readback = arm([found(&live(&body))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(unresolved(&d, &op), 0);
+        }
     }
 }

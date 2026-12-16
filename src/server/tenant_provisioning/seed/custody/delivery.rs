@@ -192,9 +192,67 @@ fn secret_names<'a>(name: &'a str, bundle: Option<&'a str>) -> Value {
     }
 }
 
+const INIT_CONTAINERS: &str = "/properties/template/initContainers";
+const EPHEMERAL_STORAGE: &str = "ephemeralStorage";
+
+/// The ephemeral storage ACA documents for a container's vCPUs (0.25:
+/// 1 GiB; 0.5: 2 GiB; 1: 4 GiB; more: 8 GiB), which its readback reports
+/// as `resources.ephemeralStorage` for a container stated without one.
+/// `None` for stated `resources` that name one, or any other cpu.
+fn ephemeral_default(resources: Option<&Value>) -> Option<&'static str> {
+    let resources = resources?.as_object()?;
+    if resources.contains_key(EPHEMERAL_STORAGE) {
+        return None;
+    }
+    let cpu = resources.get("cpu")?.as_f64()?;
+    [(0.25, "1Gi"), (0.5, "2Gi"), (1.0, "4Gi")]
+        .into_iter()
+        .find_map(|(vcpu, size)| (cpu == vcpu).then_some(size))
+        .or((cpu > 1.0).then_some("8Gi"))
+}
+
+/// Live container `found` reports exactly the ephemeral storage ACA adds
+/// to `want`, which states none.
+fn defaulted(found: &Value, want: &Value) -> bool {
+    ephemeral_default(want.get("resources")).is_some_and(|size| {
+        found
+            .pointer("/resources/ephemeralStorage")
+            .and_then(Value::as_str)
+            == Some(size)
+    })
+}
+
+/// `found`'s init containers as `body` states them (ITEM-010): ACA adds
+/// its default `resources.ephemeralStorage` to a container stated without
+/// one, so that one key is dropped from a live init container, only when
+/// the body's main container and that init container both omit it and
+/// the live main and init both report exactly the documented default for
+/// their stated cpu. Every other field and value is left to compare
+/// exactly.
+fn observed_init(found: &Value, body: &Value) -> Option<Value> {
+    let mut init = found.pointer(INIT_CONTAINERS)?.clone();
+    let main = matches!((container(found), container(body)),
+        (Some(live), Some(want)) if defaulted(live, want));
+    if let (true, Some(live), Some(want)) = (
+        main,
+        init.as_array_mut(),
+        body.pointer(INIT_CONTAINERS).and_then(Value::as_array),
+    ) && live.len() == want.len()
+    {
+        for (live, want) in live.iter_mut().zip(want) {
+            if defaulted(live, want)
+                && let Some(resources) = live.get_mut("resources").and_then(Value::as_object_mut)
+            {
+                resources.remove(EPHEMERAL_STORAGE);
+            }
+        }
+    }
+    Some(init)
+}
+
 /// The live app carries the operation's owner, the bound environment and
-/// the retained launch (its generated installer, if any, included), and
-/// names exactly the delivered secrets.
+/// the retained launch (its generated installer, if any, included, as
+/// [`observed_init`] reads it), and names exactly the delivered secrets.
 fn bound(
     found: &Value,
     body: &Value,
@@ -214,8 +272,7 @@ fn bound(
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("Microsoft.App/containerApps"))
         && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, bundle))
-        && found.pointer("/properties/template/initContainers")
-            == body.pointer("/properties/template/initContainers")
+        && observed_init(found, body).as_ref() == body.pointer(INIT_CONTAINERS)
         && found.pointer("/properties/template/volumes")
             == body.pointer("/properties/template/volumes")
         && digest::observed_digest(body, found) == digest::config_digest(body)
