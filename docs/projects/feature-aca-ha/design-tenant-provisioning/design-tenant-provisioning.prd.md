@@ -5568,6 +5568,12 @@ individually reviewed inherited principals before retrying Option B. A
 successful retry would still not authorize identity attachment, updates,
 stops, deletes or takeover.
 
+At `2026-12-16T04:28:08.2476114Z` the post-deletion check confirmed the
+disposable group was absent, both exact grants and all assignments for
+the dedicated principal were gone, and the ten protected resource IDs
+were unchanged. Subscription role assignments returned to 2,463, the
+pre-exercise count. Cleanup did not change the failed isolation verdict.
+
 ### 2026-12-16: keep encrypted seed claims available (EPIC-009, ITEM-022)
 
 With complete offline preflight evidence and a dispatch-capable adapter,
@@ -5595,3 +5601,16 @@ write-enable checks can compete. The sealed installer proves initial file
 identity, not continuing exclusive access, crash durability or exclusion of
 an old actuator. The installed-writer and production failover gates remain
 open.
+
+### 2026-12-16: re-derive S8-03 and S8-09-set-readers (DD-009, offline)
+
+`95c50e05` restores the scenario checks after `70557662` and `556355a4`.
+`prepare_image` rejects a configured database key as
+`writer_authority_base_unverified` after the memory-binding check and before
+the capacity file or authority read. The admitted plaintext w0 has neither
+a key-file flag nor a key environment variable. Its expected refusal did
+not change. For a named reader change, `Command::Work` now builds the
+preflight inputs; `readers::run` still checks the tenant archive binding
+immediately after `startable`, before dispatch and profile preflight.
+All 667 scenario checks passed under PowerShell 7 and Windows PowerShell
+5.1. This is source and admission evidence, not a live S8 run.

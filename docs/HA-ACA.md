@@ -2018,7 +2018,16 @@ renders one synthetic tenant from the production templates:
 - a gateway;
 - the manual and scheduled maintenance Jobs.
 
-It is TEST-only.
+It is TEST-only. The default render creates a plaintext database. For a
+new encrypted fixture, add `-Encrypted` to the
+[standalone `prepare.ps1` invocation](../deploy/azure-container-apps/ha/standalone-fixture/README.md#prerequisites).
+Use one render for the entire run: each invocation generates a different
+database key. The writer, reader and boot-init manifests carry the key as
+an ACA secret referenced by `VLITE_ENCRYPTION_KEY_HEX`. Use the generated
+`driver.psd1` (`WriterEncrypted = $true`) for maintenance; the driver
+copies the deployed writer's key into the Job's own secret. Neither the
+gateway nor boot-route needs a key. Removing local manifests does not
+remove deployed secrets.
 
 `local-topology.py` runs that complete topology as local processes against
 Azurite. It drives traffic through the gateway across a manual cycle and a

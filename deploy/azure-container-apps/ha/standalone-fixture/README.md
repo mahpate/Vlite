@@ -180,7 +180,7 @@ the encrypted maintenance custody natively, so no post-render edits are needed:
 - only `writer.json`, `reader.json` and `boot-init.json` carry it, each as its
   own ACA secret `encryption-key-g<SecretGeneration>` read through a secretRef
   variable `VLITE_ENCRYPTION_KEY_HEX`. It never appears as an argument, a
-  literal variable value or a file;
+  literal environment value or mounted key file;
 - `boot-init` creates the database encrypted, the reader opens the encrypted
   archive with the same key, and `boot-route` and `gateway.json` hold no key;
 - `driver.psd1` sets `WriterEncrypted = $true`, so the maintenance Job mirrors
@@ -188,8 +188,11 @@ the encrypted maintenance custody natively, so no post-render edits are needed:
 - `fixture.json` records only the value-free custody under `encryption`
   (secret name, variable, roles), and the console output never prints the key.
 
-Rendering twice yields two different keys. The key exists only in the three
-private manifests, so deleting OutDir after the run deletes the key too.
+Rendering twice yields two different keys. Do not mix renders or render a
+new key for an existing database. Deleting OutDir removes the three local
+manifest copies, not the secrets in deployed apps or Jobs. Keep the key
+available until the fixture data is no longer needed, then remove the
+fixture resources and local files as part of cleanup.
 
 Outputs:
 
@@ -199,8 +202,8 @@ Outputs:
 - `fixture.json` (inventory, URLs, prefixes, revision; with `-Encrypted`, also
   the value-free `encryption` custody).
 
-OutDir is created owner-only: on Windows, a protected ACL granting only the
-current user; on Linux and macOS, mode 0700.
+Before writing manifests, the renderer restricts the new OutDir to the
+current user: a protected ACL on Windows, mode 0700 on Linux and macOS.
 
 Offline refusals verified:
 
@@ -291,10 +294,13 @@ Offline refusals verified:
 - **Restart stand-in:** local runs replace ACA's restart with a restart loop and
   use loopback http.
 - **Not proved here:** storage or host power loss, cross-host failover,
-  constant gateway replica membership under ACA autoscaling, any image built
-  from a later commit (including the final integrated image), and any
-  production schedule (none is authorized). ACA restart semantics are proved
-  only for the 7a3e78cb image below.
+  constant gateway replica membership under ACA autoscaling or any
+  production schedule (none is authorized). The writer restarted in the
+  `7a3e78cb` run below and in the [plaintext and encrypted `aa558f78`
+  runs](../../../../docs/HA-ACA.md#standalone-writerreader-fixture).
+  These observations are specific to those deployments, not an ACA restart
+  guarantee or qualification of later images. The `aa558f78` encrypted run
+  predated `-Encrypted` and used a private post-render edit.
 - **Dashboard sessions:** they do not survive a writer restart (documented, not
   asserted).
 
