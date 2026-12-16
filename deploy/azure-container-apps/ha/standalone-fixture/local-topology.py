@@ -127,7 +127,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-CUTOVER_OPENER = urllib.request.build_opener(_NoRedirect)
+CUTOVER_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def cutover_get(url, token, timeout=None):
@@ -540,7 +540,8 @@ class Topology:
         return record
 
     def fallbacks(self):
-        return open(os.path.join(self.logs, "gateway.log"), errors="replace").read().count("gateway_reader_fallback")
+        with open(os.path.join(self.logs, "gateway.log"), errors="replace") as log:
+            return log.read().count("gateway_reader_fallback")
 
     def check_reader_round(self, round_, min_epoch):
         before = self.fallbacks()

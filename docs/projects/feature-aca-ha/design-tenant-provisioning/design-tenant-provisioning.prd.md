@@ -5770,6 +5770,15 @@ preserves the candidate, then resumes after release. Missing both names
 still refuses. File validation remains in the same install path used
 by manual recovery.
 
+`8b87089d` takes the exclusive claim lock **before** reading the journal
+and handoff. Previously an abort waiting on replay could replace the
+serving database after a successor had consumed Ready; a run could still
+move files after discard. Regressions now require both refusals before
+any move. The scheduled gap test resumes outside the maintenance window
+and refuses missing or mismatched candidates without losing the original
+or the frozen handoff. Writers do not take the installer lock, so the
+operator stop requirement still applies.
+
 ### 2026-12-16: Generated installer resource readback (ITEM-010)
 
 `c40fcef4` and `1ee5fcdf` bind an omitted `ephemeralStorage` only when

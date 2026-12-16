@@ -1943,7 +1943,10 @@ Plaintext manifests are unchanged.
 `<db>.install-claim.json` file in place. The database inode changes during
 compaction; the claim does not. `seed-install` takes a shared lock on that
 file while checking a replay. `run` and `abort` take an exclusive lock
-through the file changes and handoff, not while waiting for a successor.
+before reading the journal and handoff. They hold it through file changes
+and handoff, not while waiting for a successor. If a successor consumed
+the handoff during the lock wait, `abort` leaves its database in place.
+The writer does not take this lock: keep it stopped throughout an abort.
 On contention, replay waits up to 10 seconds (`seed_install_failed`) and
 maintenance up to 30 seconds (`maintenance_database_busy`). Check `status`
 and retry the same operation after contention clears. Never remove a claim
