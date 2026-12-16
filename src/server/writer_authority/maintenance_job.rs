@@ -1028,6 +1028,10 @@ impl Job {
     }
 
     fn run(&self, database: &Path, work: &Path, admin: Option<&Path>) -> Result<Value, String> {
+        // Taken before the journal and handoff are read, so every decision
+        // is on the state found once a replay is waited out; held across
+        // inspection, compaction, the moves and the handoff.
+        let _interlock = install_interlock(database)?;
         let (mut journal, mut etag) = self.journal()?;
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
         check_work(work, database, &original, admin)?;
@@ -1062,8 +1066,6 @@ impl Job {
                 ));
             }
         }
-        // Held across inspection, compaction, the moves and the handoff.
-        let _interlock = install_interlock(database)?;
         let lineage = observed.record.lineage.clone();
         let candidate = work.join("candidate.vlite");
         let parent = database
@@ -1226,6 +1228,9 @@ impl Job {
     }
 
     fn abort(&self, database: &Path) -> Result<Value, String> {
+        // Before the handoff is read: one consumed while a replay is waited
+        // out must refuse, not have its serving candidate replaced.
+        let _interlock = install_interlock(database)?;
         let (mut journal, etag) = self.journal()?;
         let (observed, state) = self.handoff()?;
         if state.is_none() {
@@ -1234,7 +1239,6 @@ impl Job {
                 "the authority holds no handoff for this operation; a writer may already have started",
             ));
         }
-        let _interlock = install_interlock(database)?;
         let lineage = observed.record.lineage.clone();
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
         // Both names on the original's inode: an interrupted NFS link move

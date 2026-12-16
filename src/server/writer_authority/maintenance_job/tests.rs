@@ -677,8 +677,9 @@ fn scheduled_recovers_an_execution_that_crashed_before_the_freeze() {
 /// A scheduled execution that died in the install gap (the original saved
 /// aside, the candidate not yet installed) resumes it. The fenced writer's
 /// lock is probed on the preserved original, which the writer still holds
-/// while it runs; once released the journaled candidate is installed.
-/// Without either file at its name the gap is still refused.
+/// while it runs; once released the journaled candidate is installed, even
+/// outside the window, and only it. Without either file at its name the gap
+/// is still refused.
 #[cfg(unix)]
 #[test]
 fn scheduled_resumes_the_install_gap_probing_the_preserved_original() {
@@ -713,7 +714,24 @@ fn scheduled_resumes_the_install_gap_probing_the_preserved_original() {
     assert!(!database.exists());
     assert_eq!(sha(&candidate).unwrap().unwrap(), built.sha256);
     drop(writer);
-    let ready = tick(&env, &options, NOON).unwrap();
+    // A missing or wrong candidate refuses, keeping the preserved original
+    // and the frozen handoff, and creates nothing at the database name.
+    let kept = env.dir.path().join("kept.vlite");
+    std::fs::rename(&candidate, &kept).unwrap();
+    for wrong in [None, Some(b"not the candidate")] {
+        if let Some(bytes) = wrong {
+            std::fs::write(&candidate, bytes).unwrap();
+        }
+        let error = tick(&env, &options, NOON).unwrap_err();
+        assert_eq!(code(&error), "maintenance_state_conflict", "{error}");
+        assert!(!database.exists());
+        assert_eq!(sha(&original(&database)).unwrap().unwrap(), source.sha256);
+        let maintenance = store.read().unwrap().record.maintenance.unwrap();
+        assert_eq!(maintenance.state, MaintenanceState::Frozen);
+    }
+    std::fs::rename(&kept, &candidate).unwrap();
+    // An unfinished operation resumes outside the window.
+    let ready = tick(&env, &options, NOON + 6 * 3_600_000).unwrap();
     assert_eq!(ready["scheduled"], "resumed");
     assert_eq!(ready["journal"]["step"], "ready", "{ready}");
     assert_eq!(sha(&database).unwrap().unwrap(), built.sha256);
@@ -893,6 +911,89 @@ fn a_scheduled_run_behind_a_seed_install_replay_refuses_then_resumes() {
     let ready = tick(&env, &options, NOON + 6 * 3_600_000).unwrap();
     assert_eq!(ready["scheduled"], "resumed");
     assert_eq!(ready["journal"]["step"], "ready", "{ready}");
+}
+
+/// Holds a replay on `claim` until `maintenance` opens the marker to wait
+/// for it, applies `change` meanwhile, then releases the replay.
+#[cfg(target_os = "linux")]
+fn while_waiting(
+    claim: &Path,
+    maintenance: impl FnOnce() -> Result<Value, String> + Send,
+    change: impl FnOnce(),
+) -> Result<Value, String> {
+    let marker = replay_interlock(claim);
+    let path = std::fs::canonicalize(claim).unwrap();
+    let opened = || {
+        let fds = std::fs::read_dir("/proc/self/fd").unwrap();
+        let on = fds.filter(|fd| {
+            std::fs::read_link(fd.as_ref().unwrap().path()).ok() == Some(path.clone())
+        });
+        on.count() > 1
+    };
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(maintenance);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !opened() {
+            assert!(
+                !waiting.is_finished(),
+                "maintenance returned without waiting"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "maintenance never waited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        change();
+        drop(marker);
+        waiting.join().unwrap()
+    })
+}
+
+/// Maintenance decides on the handoff it finds once it holds the interlock,
+/// not the one it saw before waiting out a replay: an abort whose Ready
+/// handoff a successor consumed meanwhile refuses with the serving candidate
+/// in place, and a run whose handoff was discarded moves nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn maintenance_decides_on_the_handoff_it_holds_after_waiting_out_a_replay() {
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let claim = install_claim(&database);
+    let source = sha(&database).unwrap().unwrap();
+    freeze(&env).unwrap();
+    run(&env, &database, None).unwrap();
+    let mut serving = None;
+    let error = while_waiting(
+        &claim,
+        || cmd(&env, "abort", &["--database", db_arg(&database)]),
+        || {
+            start_writer(&env, &database);
+            serving = sha(&database).unwrap();
+        },
+    )
+    .unwrap_err();
+    assert_eq!(code(&error), "maintenance_already_consumed", "{error}");
+    assert_eq!(sha(&database).unwrap(), serving);
+    assert_eq!(sha(&original(&database)).unwrap().unwrap(), source);
+
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let claim = install_claim(&database);
+    freeze(&env).unwrap();
+    let lineage = store.read().unwrap().record.lineage;
+    let (source, built, candidate) = journal_installing(&env, &database, &lineage);
+    let discard = ["--acknowledge-unarchived-loss", "discard"];
+    let error = while_waiting(
+        &claim,
+        || run(&env, &database, None),
+        || assert!(cmd(&env, "discard", &discard).is_ok()),
+    )
+    .unwrap_err();
+    assert_eq!(code(&error), "maintenance_not_frozen", "{error}");
+    assert_eq!(sha(&database).unwrap().unwrap(), source.sha256);
+    assert!(!original(&database).exists());
+    assert_eq!(sha(&candidate).unwrap().unwrap(), built.sha256);
 }
 
 #[test]
