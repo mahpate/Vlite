@@ -674,6 +674,69 @@ fn scheduled_recovers_an_execution_that_crashed_before_the_freeze() {
     );
 }
 
+/// A scheduled execution that died in the install gap (the original saved
+/// aside, the candidate not yet installed) resumes it. The fenced writer's
+/// lock is probed on the preserved original, which the writer still holds
+/// while it runs; once released the journaled candidate is installed.
+/// Without either file at its name the gap is still refused.
+#[cfg(unix)]
+#[test]
+fn scheduled_resumes_the_install_gap_probing_the_preserved_original() {
+    // The pointer the execution recorded before it died.
+    fn schedule_op(env: &Env) {
+        let store = attached(env).store;
+        let schedule = Schedule {
+            schema: SCHEDULE_SCHEMA.into(),
+            operation_id: OP.into(),
+            started_unix_ms: NOON,
+        };
+        let key = format!("{}maintenance/scheduled.json", store.prefix());
+        let body = serde_json::to_vec(&schedule).unwrap();
+        store.objects().put(&key, &body, Cond::Create).unwrap();
+    }
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    freeze(&env).unwrap();
+    let lineage = store.read().unwrap().record.lineage;
+    let (source, built, candidate) = journal_installing(&env, &database, &lineage);
+    schedule_op(&env);
+    let writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&database)
+        .unwrap();
+    writer.try_lock().unwrap();
+    std::fs::rename(&database, original(&database)).unwrap();
+    let error = tick(&env, &options, NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_writer_running", "{error}");
+    assert!(!database.exists());
+    assert_eq!(sha(&candidate).unwrap().unwrap(), built.sha256);
+    drop(writer);
+    let ready = tick(&env, &options, NOON).unwrap();
+    assert_eq!(ready["scheduled"], "resumed");
+    assert_eq!(ready["journal"]["step"], "ready", "{ready}");
+    assert_eq!(sha(&database).unwrap().unwrap(), built.sha256);
+    assert_eq!(sha(&original(&database)).unwrap().unwrap(), source.sha256);
+
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = schedule_options(&database, None);
+    freeze(&env).unwrap();
+    let lineage = store.read().unwrap().record.lineage;
+    let (_, built, candidate) = journal_installing(&env, &database, &lineage);
+    schedule_op(&env);
+    std::fs::rename(&database, env.dir.path().join("elsewhere.vlite")).unwrap();
+    let error = tick(&env, &options, NOON).unwrap_err();
+    assert_eq!(code(&error), "maintenance_state_conflict", "{error}");
+    assert!(!database.exists() && !original(&database).exists());
+    assert_eq!(sha(&candidate).unwrap().unwrap(), built.sha256);
+    assert_eq!(
+        cmd(&env, "status", &[]).unwrap()["journal"]["step"],
+        "installing"
+    );
+}
+
 /// The private install claim a provisioning seed install leaves beside the
 /// database: the install interlock's marker.
 #[cfg(target_os = "linux")]

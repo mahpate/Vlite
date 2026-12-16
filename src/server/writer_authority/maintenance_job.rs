@@ -680,7 +680,13 @@ fn drive(
     }
     let (_, state) = job.handoff()?;
     if state == Some(MaintenanceState::Frozen) {
-        if !wait_until(options.stop_timeout, || writer_released(database))? {
+        // In the install gap (the original saved aside, the candidate not yet
+        // installed) a fenced writer still holds the original's inode; `run`
+        // validates the exact files before resuming.
+        let original = suffixed(database, &format!(".pre-maintenance-{}", job.op));
+        let gap = journal.step == Step::Installing && !present(database)? && present(&original)?;
+        let probed = if gap { &original } else { database };
+        if !wait_until(options.stop_timeout, || writer_released(probed))? {
             return Err(fail(
                 "maintenance_writer_running",
                 "the fenced writer still holds the database lock; the next execution resumes, or abort",
