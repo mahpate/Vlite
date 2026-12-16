@@ -113,11 +113,13 @@ maintenance, but 133 HTTP 502s across it. With the flag, the runner samples
 each manual and scheduled cycle separately. It sends one
 `GET /v1/collections/docs/vectors/1` (fixture token, expected `[1.0,0.0]`)
 through the gateway about every 200 ms. Each read is a single attempt with no
-retry and a 5 s timeout. A background thread stamps every read with
-`time.monotonic()`. Sampling starts before the freeze: the first read must
-complete before the cycle begins. It continues through rollover until the
+retry, no redirect following (a 3xx is recorded as a failed read) and a 5 s
+timeout. Error responses are closed. A background thread stamps every read
+with `time.monotonic()`. Sampling starts before the freeze: the first read
+must complete before the cycle begins. It continues through rollover until the
 reader serves the successor epoch at an applied sequence ≥ the journal
 candidate's sequence (at most 240 s, the same as the reader assert timeout).
+The observation ends when the runner requests the sampler to stop.
 
 A cycle passes only if all of the following hold:
 
@@ -130,14 +132,18 @@ A cycle passes only if all of the following hold:
 - Positions are ≥ the high-water of the preceding `reader` round. The
   predecessor before the scheduled cycle may lag `churn/2`, but not that
   floor.
-- The last read shows the converged successor.
+- The last read shows the converged successor. No successor-epoch read was
+  below the journal candidate's sequence, even if a later read converged.
 - There were no new `gateway_reader_fallback` events.
-- No pause between reads exceeded 1 s.
+- No interval between read starts exceeded 1 s. This counts a read that
+  blocks in full, and includes the final interval from the last read start to
+  the end of observation.
 - At least one complete valid read fell strictly after the old writer exited
   and before the running successor writer was launched. The writer marks are
   monotonic, taken before spawn and after exit. Restarts refused while frozen
   fall inside this gap.
-- The sampler thread raised nothing and was joined.
+- The sampler thread was still running when stop was requested, raised
+  nothing, and was joined.
 
 Anything incomplete fails: a cycle exception, an unknown successor, or a
 missing writer mark. So does a final `cutover_reads` entry that is not
@@ -155,11 +161,13 @@ evidence:
 - `writer_served_200`;
 - the floor, the predecessor and successor epochs, and the candidate
   sequence;
-- the per-epoch sequence range, `position_regressions` and `below_floor`;
-- the cycle start, the old writer exit and the successor launch, as seconds
-  from sampling start;
+- the per-epoch sequence range, `position_regressions`, `below_floor` and
+  `below_candidate`;
+- the cycle start, the old writer exit, the successor launch and
+  `observed_end_s`, as seconds from sampling start;
 - `interim_writer_launches`, `gap_samples` and `gap_valid_samples`;
-- `converged_s`, `max_idle_s`, the fallback counts and the sampler state;
+- `converged_s`, `max_start_interval_s`, the fallback counts and the sampler
+  state (`alive_at_stop`, `stopped`, `error`);
 - run-length `segments` (≤ 40, with the middle elided).
 
 No token, response body or header value is stored. Sampler exceptions are

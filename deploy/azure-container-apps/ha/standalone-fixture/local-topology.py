@@ -56,7 +56,7 @@ CUTOVER_VECTOR = [1.0, 0.0]
 CUTOVER_INTERVAL = 0.2           # seconds between read starts
 CUTOVER_TIMEOUT = 5              # per read; a timeout is a failed read
 CUTOVER_JOIN_SECONDS = CUTOVER_TIMEOUT + 5
-CUTOVER_MAX_IDLE = 1.0           # longest allowed pause between reads
+CUTOVER_MAX_START_INTERVAL = 1.0  # longest allowed time between read starts, and last start to observation end
 CUTOVER_FIRST_SECONDS = 30       # first complete read, before freeze
 CUTOVER_CONVERGE_SECONDS = 240   # successor convergence after the cycle (assert reader timeout)
 CUTOVER_SEGMENTS = 40
@@ -120,17 +120,29 @@ def redact(text, secrets_):
     return text
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is returned as an HTTPError (a failed read), never followed with a second request."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+CUTOVER_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def cutover_get(url, token, timeout=None):
-    """One authenticated GET, never retried: (status, body, headers, transport error type)."""
+    """One authenticated GET, never retried or redirected: (status, body, headers, transport error type)."""
     request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout or CUTOVER_TIMEOUT) as r:
+        with CUTOVER_OPENER.open(request, timeout=timeout or CUTOVER_TIMEOUT) as r:
             return r.status, r.read(), dict(r.headers.items()), None
     except urllib.error.HTTPError as e:
         try:
             body = e.read()
         except (OSError, HTTPException):
             body = b""
+        finally:
+            e.close()
         return e.code, body, dict(e.headers.items()) if e.headers else {}, None
     except (OSError, HTTPException) as e:
         return None, b"", {}, type(getattr(e, "reason", e)).__name__
@@ -216,9 +228,13 @@ def cutover_kind(sample, epochs):
     return f"invalid reader {sample['status']} epoch {sample.get('epoch')}"
 
 
-def evaluate_cutover(samples, *, origin, cycle_start, floor, predecessor, successor, candidate, writer_marks,
-                     fallbacks, thread_error, thread_stopped):
-    """Strict verdict plus bounded, nonsecret evidence for one sampled maintenance cycle."""
+def evaluate_cutover(samples, *, origin, cycle_start, observed_end, floor, predecessor, successor, candidate,
+                     writer_marks, fallbacks, thread_error, thread_alive, thread_stopped):
+    """Strict verdict plus bounded, nonsecret evidence for one sampled maintenance cycle.
+
+    observed_end is the monotonic time stop was requested; thread_alive whether
+    the sampler was still running then (an early exit leaves the tail unsampled).
+    """
     failures = []
     origin = origin if origin is not None else (samples[0]["t0"] if samples else 0.0)
 
@@ -229,6 +245,8 @@ def evaluate_cutover(samples, *, origin, cycle_start, floor, predecessor, succes
     valid = [cutover_valid(s, epochs) for s in samples]
     if thread_error:
         failures.append(f"sampler thread failed: {thread_error}")
+    if not thread_alive:
+        failures.append("sampler thread exited before stop was requested")
     if not thread_stopped:
         failures.append("sampler thread did not stop")
     if not samples:
@@ -265,14 +283,24 @@ def evaluate_cutover(samples, *, origin, cycle_start, floor, predecessor, succes
     below = sum(1 for e, q in positions if e < floor[0] or q < floor[1]) if floor else 0
     if below:
         failures.append(f"{below} reads below prior reader round high-water epoch {floor[0]} sequence {floor[1]}")
+    early = (sum(1 for e, q in positions if e == successor and q < candidate)
+             if isinstance(successor, int) and isinstance(candidate, int) else 0)
+    if early:
+        failures.append(f"{early} successor-epoch reads below journal candidate sequence {candidate}")
     if not samples or cycle_start is None or not samples[0]["t1"] < cycle_start:
         failures.append("no complete read before freeze")
     if not (samples and cutover_converged(samples[-1], successor, candidate)):
         failures.append(f"reader did not converge to successor epoch {successor} at sequence >= {candidate}")
     converged = next((s["t1"] for s in samples if cutover_converged(s, successor, candidate)), None)
-    idle = max((b["t0"] - a["t1"] for a, b in zip(samples, samples[1:])), default=0.0)
-    if idle > CUTOVER_MAX_IDLE:
-        failures.append(f"sampling idle {idle:.3f}s > {CUTOVER_MAX_IDLE}s")
+    # Start-to-start, so a read that blocks counts in full, plus the final
+    # interval from the last read start to the end of observation.
+    starts = [s["t0"] for s in samples] + ([observed_end] if observed_end is not None else [])
+    gaps = [max(0.0, b - a) for a, b in zip(starts, starts[1:])]
+    longest = max(gaps, default=0.0)
+    if observed_end is None:
+        failures.append("observation end unknown")
+    if longest > CUTOVER_MAX_START_INTERVAL:
+        failures.append(f"read start interval {longest:.3f}s > {CUTOVER_MAX_START_INTERVAL}s")
     if fallbacks[0] != fallbacks[1]:
         failures.append(f"gateway reader fallbacks {fallbacks[0]} -> {fallbacks[1]}")
 
@@ -316,13 +344,16 @@ def evaluate_cutover(samples, *, origin, cycle_start, floor, predecessor, succes
             "writer_served_200": writer, "floor": {"epoch": floor[0], "sequence": floor[1]} if floor else None,
             "predecessor_epoch": predecessor, "successor_epoch": successor, "candidate_sequence": candidate,
             "positions": by_epoch, "position_regressions": regressions, "below_floor": below,
+            "below_candidate": early,
             "first_read_completed_s": rel(samples[0]["t1"]) if samples else None, "cycle_start_s": rel(cycle_start),
             "old_writer_exit_s": rel(old_exit), "successor_launch_s": rel(launch),
             "interim_writer_launches": max(0, sum(1 for k, _ in later if k == "launch") - (launch is not None)),
             "gap_samples": len(gap), "gap_valid_samples": sum(gap), "converged_s": rel(converged),
-            "last_read_s": rel(samples[-1]["t1"]) if samples else None, "max_idle_s": round(idle, 3),
+            "last_read_s": rel(samples[-1]["t1"]) if samples else None, "observed_end_s": rel(observed_end),
+            "max_start_interval_s": round(longest, 3),
             "gateway_reader_fallbacks": {"before": fallbacks[0], "after": fallbacks[1]},
-            "sampler": {"stopped": thread_stopped, "error": thread_error}, "segments": segments}
+            "sampler": {"alive_at_stop": thread_alive, "stopped": thread_stopped, "error": thread_error},
+            "segments": segments}
 
 
 class Topology:
@@ -628,18 +659,21 @@ class Topology:
                    and not (sampler.samples and cutover_converged(sampler.samples[-1], successor, candidate))):
                 time.sleep(CUTOVER_INTERVAL)
         finally:
+            observed_end, alive = time.monotonic(), sampler.thread.is_alive()  # before stop is requested
             stopped = sampler.stop()
             try:
                 successor, candidate = self.cutover_target(label)
                 info = self.result.get(label) if isinstance(self.result.get(label), dict) else {}
                 evidence = evaluate_cutover(
-                    list(sampler.samples), origin=sampler.origin, cycle_start=cycle_start, floor=floor,
-                    predecessor=info.get("epoch_before", floor[0] if floor else None), successor=successor,
-                    candidate=candidate, writer_marks=list(self.writer_marks), fallbacks=(before, self.fallbacks()),
-                    thread_error=sampler.error, thread_stopped=stopped)
+                    list(sampler.samples), origin=sampler.origin, cycle_start=cycle_start, observed_end=observed_end,
+                    floor=floor, predecessor=info.get("epoch_before", floor[0] if floor else None),
+                    successor=successor, candidate=candidate, writer_marks=list(self.writer_marks),
+                    fallbacks=(before, self.fallbacks()), thread_error=sampler.error, thread_alive=alive,
+                    thread_stopped=stopped)
             except Exception as error:
                 evidence = {"passed": False, "failures": [f"evaluation error: {type(error).__name__}"],
-                            "failure_count": 1, "sampler": {"stopped": stopped, "error": sampler.error}}
+                            "failure_count": 1,
+                            "sampler": {"alive_at_stop": alive, "stopped": stopped, "error": sampler.error}}
             reads[label] = evidence
         self.step(f"{label} strict cutover reads", samples=evidence.get("samples"),
                   valid=evidence.get("valid_samples"), statuses=evidence.get("status_counts"),

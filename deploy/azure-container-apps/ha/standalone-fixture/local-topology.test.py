@@ -63,8 +63,9 @@ def timeline(override=None):
 
 
 def evaluate(samples=None, **change):
-    kwargs = dict(origin=0.0, cycle_start=0.1, floor=(1, 18), predecessor=1, successor=2, candidate=30,
-                  writer_marks=MARKS, fallbacks=(3, 3), thread_error=None, thread_stopped=True)
+    kwargs = dict(origin=0.0, cycle_start=0.1, observed_end=12.1, floor=(1, 18), predecessor=1, successor=2,
+                  candidate=30, writer_marks=MARKS, fallbacks=(3, 3), thread_error=None, thread_alive=True,
+                  thread_stopped=True)
     kwargs.update(change)
     return fixture.evaluate_cutover(timeline() if samples is None else samples, **kwargs)
 
@@ -150,24 +151,55 @@ class EvaluateCutover(unittest.TestCase):
         self.assertIn("before freeze", failures(evidence))
         self.assertIn("before freeze", failures(evaluate(cycle_start=None)))
 
-    def gap_samples(self, last_dt):
-        samples = [read(0.0, hdrs=headers(1, 20)), read(0.1, hdrs=headers(1, 20), dt=1.9),
-                   read(EXIT, hdrs=headers(1, 20), dt=2.0), read(4.0, hdrs=headers(1, 20), dt=last_dt)]
-        t = 6.6
-        while t < 9:
-            samples.append(read(round(t, 3), hdrs=headers(2, 30)))
-            t += 0.2
-        return samples
-
     def test_gap_read_must_be_strictly_between_writer_exit_and_successor_launch(self):
-        evidence = evaluate(self.gap_samples(2.5))  # touches the launch mark: not strictly before
+        # Short gap 2.0..2.4 with regular 0.2 s starts: the read starting at the
+        # exit mark and the read ending at the launch mark are both outside it.
+        marks = [("launch", -100.0), ("exit", 2.0), ("launch", 2.4)]
+        touching = timeline({2.2: lambda t: read(t, hdrs=headers(1, 20), dt=0.2)})
+        evidence = evaluate(touching, writer_marks=marks)
         self.assertFalse(evidence["passed"])
         self.assertEqual(1, evidence["failure_count"], failures(evidence))
         self.assertIn("between old writer exit and successor launch", failures(evidence))
         self.assertEqual(0, evidence["gap_samples"])
-        evidence = evaluate(self.gap_samples(2.49))
-        self.assertTrue(evidence["passed"], failures(evidence))
+        evidence = evaluate(touching, writer_marks=[("launch", -100.0), ("exit", 1.999), ("launch", 2.4)])
+        self.assertTrue(evidence["passed"], failures(evidence))  # the 2.0 read now starts after the exit
         self.assertEqual(1, evidence["gap_valid_samples"])
+        evidence = evaluate(timeline({2.2: lambda t: read(t, hdrs=headers(1, 20), dt=0.19)}), writer_marks=marks)
+        self.assertTrue(evidence["passed"], failures(evidence))  # ends before the launch
+        self.assertEqual(1, evidence["gap_valid_samples"])
+
+    def test_blocked_read_fails_even_when_the_next_read_starts_at_once(self):
+        # One read blocks 4 s; the next starts the moment it returns (end-to-start 0).
+        blocked = {3.0: lambda t: read(t, hdrs=headers(1, 20), dt=4.0)}
+        blocked.update({round(3.2 + i * 0.2, 3): None for i in range(19)})
+        evidence = evaluate(timeline(blocked))
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertIn("read start interval", failures(evidence))
+        self.assertEqual(4.0, evidence["max_start_interval_s"])
+
+    def test_final_interval_runs_to_observation_end(self):
+        evidence = evaluate(observed_end=13.5)  # last start 12.0: a 1.5 s unobserved tail
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertIn("read start interval", failures(evidence))
+        self.assertEqual(1.5, evidence["max_start_interval_s"])
+        self.assertEqual(13.5, evidence["observed_end_s"])
+        self.assertIn("observation end", failures(evaluate(observed_end=None)))
+        self.assertTrue(evaluate(observed_end=12.9)["passed"])
+
+    def test_sampler_must_be_alive_when_stop_is_requested(self):
+        evidence = evaluate(thread_alive=False)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("exited before stop was requested", failures(evidence))
+        self.assertIs(False, evidence["sampler"]["alive_at_stop"])
+
+    def test_early_successor_read_below_candidate_fails_even_if_it_later_converges(self):
+        evidence = evaluate(timeline({8.0: lambda t: read(t, hdrs=headers(2, 25))}))
+        self.assertFalse(evidence["passed"])
+        self.assertEqual(1, evidence["failure_count"], failures(evidence))
+        self.assertIn("below journal candidate", failures(evidence))
+        self.assertEqual(1, evidence["below_candidate"])
 
     def test_writer_marks_must_show_exit_then_running_successor(self):
         self.assertIn("successor writer launch", failures(evaluate(writer_marks=MARKS + [("exit", 9.0)])))
@@ -183,8 +215,8 @@ class EvaluateCutover(unittest.TestCase):
         self.assertIn("sampler thread", failures(evaluate(thread_stopped=False)))
         self.assertIn("no samples", failures(evaluate([])))
         self.assertFalse(evaluate([])["passed"])
-        idle = evaluate(timeline({round(9.0 + i * 0.2, 3): None for i in range(8)}))
-        self.assertIn("idle", failures(idle))
+        paused = evaluate(timeline({round(9.0 + i * 0.2, 3): None for i in range(8)}))
+        self.assertIn("read start interval", failures(paused))
 
     def test_unknown_cycle_outcome_or_floor_fails(self):
         self.assertIn("successor", failures(evaluate(successor=None, candidate=None)))
@@ -265,6 +297,9 @@ class FakeGateway:
                     return self.reply(401, b"{}", {})
                 if gateway.mode == "down":
                     return self.reply(502, BAD_GATEWAY, {})
+                if gateway.mode == "redirect":  # once: a followed redirect would then get a 200
+                    gateway.mode = "pred"
+                    return self.reply(302, b"", {"Location": fixture.CUTOVER_PATH})
                 self.reply(200, BODY, headers(*((1, 20) if gateway.mode == "pred" else (2, 30))))
 
             def reply(self, status, body, extra):
@@ -304,6 +339,34 @@ class CutoverGet(unittest.TestCase):
         self.assertEqual((200, True, 20, 1, True, True), (sample["status"], sample["reader"], sample["sequence"],
                                                           sample["epoch"], sample["lineage_ok"], sample["vector_ok"]))
         self.assertNotIn(TOKEN, json.dumps(sample))
+
+    def test_redirect_is_returned_not_followed(self):
+        gateway = FakeGateway()
+        self.addCleanup(gateway.close)
+        gateway.mode = "redirect"
+        status, body, hdrs, transport = fixture.cutover_get(gateway.url + fixture.CUTOVER_PATH, TOKEN)
+        self.assertEqual((302, None), (status, transport))
+        self.assertEqual([True], gateway.auth)  # exactly one request
+        sample = fixture.cutover_read(status, body, hdrs, LINEAGE)
+        self.assertEqual((302, False, False), (sample["status"], sample["reader"], sample["vector_ok"]))
+        evidence = evaluate(timeline({3.0: lambda t: dict(sample, t0=t, t1=t + 0.05, transport=None)}))
+        self.assertFalse(evidence["passed"])
+        self.assertIn("302", failures(evidence))
+
+    def test_http_error_response_is_closed(self):
+        body = io.BytesIO(BAD_GATEWAY)
+        raised = []  # keeps the error alive: closing must be explicit, not left to garbage collection
+
+        class Opener:
+            def open(self, request, timeout=None):
+                raised.append(fixture.urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, body))
+                raise raised[-1]
+
+        with mock.patch.object(fixture, "CUTOVER_OPENER", Opener()):
+            status, raw, _, transport = fixture.cutover_get("http://127.0.0.1:9" + fixture.CUTOVER_PATH, TOKEN)
+        self.assertEqual((502, BAD_GATEWAY, None), (status, raw, transport))
+        self.assertEqual(1, len(raised))
+        self.assertTrue(body.closed)
 
     def test_transport_failure_is_typed(self):
         status, _, _, transport = fixture.cutover_get(f"http://127.0.0.1:{fixture.free_port()}/x", TOKEN, timeout=2)
@@ -422,7 +485,7 @@ class CutoverCycle(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def cycle(self, gap="pred", fallback=False, fail=False):
+    def cycle(self, gap="pred", fallback=False, fail=False, tail=0.0):
         def run():
             time.sleep(0.3)
             self.topo.writer_marks.append(("exit", time.monotonic()))
@@ -438,6 +501,7 @@ class CutoverCycle(unittest.TestCase):
             self.topo.result["manual"] = {"journal": {"candidate": {"sequence": 30}}, "epoch_before": 1,
                                           "epoch_after": 2}
             self.gateway.mode = "succ"
+            time.sleep(tail)  # the cycle is still running (e.g. rollover bookkeeping)
             return 2
         return run
 
@@ -481,6 +545,34 @@ class CutoverCycle(unittest.TestCase):
         self.assertIsInstance(error, RuntimeError)
         self.assertFalse(evidence["passed"])
         self.assertIn("successor", failures(evidence))
+
+    def test_clean_cycle_with_tail_passes(self):
+        value, error, evidence = self.run_cycle(tail=1.5)  # sampling continues through the tail
+        self.assertIsNone(error)
+        self.assertTrue(evidence["passed"], failures(evidence))
+        self.assertIs(True, evidence["sampler"]["alive_at_stop"])
+        self.assertLessEqual(evidence["max_start_interval_s"], fixture.CUTOVER_MAX_START_INTERVAL)
+
+    def test_sampler_returning_early_before_cycle_completion_fails(self):
+        class EarlySampler(fixture.CutoverSampler):
+            """Exits cleanly right after its first successor read, while the cycle still runs."""
+
+            def __init__(self, fetch, *args, **kwargs):
+                def once():
+                    status, body, hdrs, transport = fetch()
+                    if {k.lower(): v for k, v in hdrs.items()}.get("x-vlite-epoch") == "2":
+                        self.stopping.set()
+                    return status, body, hdrs, transport
+                super().__init__(once, *args, **kwargs)
+
+        with mock.patch.object(fixture, "CutoverSampler", EarlySampler):
+            _, error, evidence = self.run_cycle(tail=1.5)
+        self.assertIsInstance(error, SystemExit)
+        self.assertFalse(evidence["passed"])
+        self.assertIn("exited before stop was requested", failures(evidence))
+        self.assertIn("read start interval", failures(evidence))
+        self.assertIs(False, evidence["sampler"]["alive_at_stop"])
+        self.assertFalse(self.topo.result["checks"][-1]["ok"])
 
 
 if __name__ == "__main__":
