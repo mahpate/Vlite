@@ -1931,6 +1931,17 @@ non-ordinal key variable names, a writer reading `--encryption-key-file`
 so the driver keeps the writer's variable instead) and a malformed key.
 Plaintext manifests are unchanged.
 
+**Provisioning-installed writers on Linux:** keep the private
+`<db>.install-claim.json` file in place. The database inode changes during
+compaction; the claim does not. `seed-install` takes a shared lock on that
+file while checking a replay. `run` and `abort` take an exclusive lock
+through the file changes and handoff, not while waiting for a successor.
+On contention, replay waits up to 10 seconds (`seed_install_failed`) and
+maintenance up to 30 seconds (`maintenance_database_busy`). Check `status`
+and retry the same operation after contention clears. Never remove a claim
+to clear a refusal. A missing claim on a legacy database requires no such
+lock. The lock neither stops a writer nor proves storage isolation.
+
 The journal `<authority prefix>maintenance/<op>.json` is advanced only by
 conditional writes. Rerunning any phase with the same operation ID resumes or
 refuses; it never guesses. Exit 4 (`maintenance_unresolved`) means the
@@ -1983,6 +1994,13 @@ first. Each execution:
 - records the operation in `<authority prefix>maintenance/scheduled.json`;
   any later execution resumes an unfinished operation, even outside the
   window.
+
+If an execution stopped after saving the original but before installing
+the candidate, the active pathname can be absent. Only for a frozen
+`installing` operation does the schedule then probe the preserved
+`<db>.pre-maintenance-<op>` for the writer lock. Recovery still checks
+the journaled files before installing. Do not create an empty database
+or rename the original by hand.
 
 ACA must restart the fenced writer container for it to consume `Ready`. This
 was observed on the standalone TEST writer, not established as a platform

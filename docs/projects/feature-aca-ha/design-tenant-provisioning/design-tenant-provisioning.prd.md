@@ -5751,3 +5751,21 @@ Older intents without a step permit readback only. A later absent read
 does not rule out a delayed create. No encrypted writer deletion authority
 was added. A seed without delivery can still cancel, and existing sealed
 records replay. Covered by integrated Linux custody and legacy API tests.
+
+### 2026-12-16: Installer replay and interrupted maintenance (ITEM-010, local)
+
+The two observed contention orders need the same stable file, not retries
+on the database inode that maintenance replaces. `929a50d6` coordinates
+Linux replay and maintenance through shared and exclusive locks on the
+existing private claim. Linux tests cover both orders, an unsafe marker,
+abort and scheduled retry. With no claim, legacy maintenance does not
+create one. This is coordination between cooperating processes, not
+exclusive mount authority.
+
+`314368d9` fixes scheduled recovery when the source has moved aside but
+the candidate has not yet taken its place. In the frozen installing step
+only, a missing active pathname selects the preserved original for the
+writer lock probe. The scheduled regression first sees a held lock and
+preserves the candidate, then resumes after release. Missing both names
+still refuses. File validation remains in the same install path used
+by manual recovery.
