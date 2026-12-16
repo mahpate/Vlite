@@ -29,6 +29,7 @@ use crate::server::{
     cloud_backup::{Cond, ObjectStore, StoreError, hash_file, sha_hex},
     cloud_recovery::{complete_file_move, move_file_no_clobber, sync_directory},
     gateway_mode::{flags, utf8},
+    tenant_provisioning::{Interlock, InterlockGuard, maintenance_interlock},
 };
 
 const USAGE: &str = "vlite-server maintenance freeze|run|abort|discard|finalize|status --target-file <json> [--shared-key-file <path>] --operation-id <32 lowercase hex> [freeze only, both required: --expected-epoch <n> --expected-revision <32 lowercase hex>] [run, abort, finalize: --database <path>] [run only: --writer-stopped confirmed (required) --admin-dir <dir> --work-dir <dir on the database volume> --window HH:MM-HH:MM (UTC)] [run, abort: --encryption-key-file <path>] [discard only: --acknowledge-unarchived-loss discard (required)]; or: vlite-server maintenance scheduled --target-file <json> [--shared-key-file <path>] --database <path> --window HH:MM-HH:MM (UTC) [--admin-dir <dir>] [--work-dir <dir>] [--stop-timeout-seconds <n, default 900>] [--claim-timeout-seconds <n, default 900>] [--min-interval-hours <n, default 20>] [--encryption-key-file <path>]. An encrypted database needs its key for run, abort and scheduled: --encryption-key-file, VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX (exactly one)";
@@ -679,7 +680,13 @@ fn drive(
     }
     let (_, state) = job.handoff()?;
     if state == Some(MaintenanceState::Frozen) {
-        if !wait_until(options.stop_timeout, || writer_released(database))? {
+        // In the install gap (the original saved aside, the candidate not yet
+        // installed) a fenced writer still holds the original's inode; `run`
+        // validates the exact files before resuming.
+        let original = suffixed(database, &format!(".pre-maintenance-{}", job.op));
+        let gap = journal.step == Step::Installing && !present(database)? && present(&original)?;
+        let probed = if gap { &original } else { database };
+        if !wait_until(options.stop_timeout, || writer_released(probed))? {
             return Err(fail(
                 "maintenance_writer_running",
                 "the fenced writer still holds the database lock; the next execution resumes, or abort",
@@ -840,6 +847,23 @@ fn present(path: &Path) -> Result<bool, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io("stat")(error)),
     }
+}
+
+/// Takes the seed install interlock beside `database` for the file work of
+/// a run or abort (see [`maintenance_interlock`]); `None` when no seed
+/// install claimed the database. Never taken while waiting on the writer.
+fn install_interlock(database: &Path) -> Result<Option<InterlockGuard>, String> {
+    maintenance_interlock(database).map_err(|error| match error {
+        Interlock::Busy => fail(
+            "maintenance_database_busy",
+            "a seed install replay (or another maintenance run) holds the install interlock beside the database; nothing was changed, rerun to resume",
+        ),
+        Interlock::Unsafe => fail(
+            "maintenance_state_conflict",
+            "the seed install claim beside the database is not a private single-link regular file; it was not followed or changed",
+        ),
+        Interlock::Failed(error) => io("take the seed install interlock")(error),
+    })
 }
 
 fn sha(path: &Path) -> Result<Option<String>, String> {
@@ -1004,6 +1028,10 @@ impl Job {
     }
 
     fn run(&self, database: &Path, work: &Path, admin: Option<&Path>) -> Result<Value, String> {
+        // Taken before the journal and handoff are read, so every decision
+        // is on the state found once a replay is waited out; held across
+        // inspection, compaction, the moves and the handoff.
+        let _interlock = install_interlock(database)?;
         let (mut journal, mut etag) = self.journal()?;
         let original = suffixed(database, &format!(".pre-maintenance-{}", self.op));
         check_work(work, database, &original, admin)?;
@@ -1200,6 +1228,9 @@ impl Job {
     }
 
     fn abort(&self, database: &Path) -> Result<Value, String> {
+        // Before the handoff is read: one consumed while a replay is waited
+        // out must refuse, not have its serving candidate replaced.
+        let _interlock = install_interlock(database)?;
         let (mut journal, etag) = self.journal()?;
         let (observed, state) = self.handoff()?;
         if state.is_none() {

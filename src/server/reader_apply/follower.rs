@@ -558,7 +558,15 @@ impl ReaderApply {
         progress.set_bound(config.staleness_bound_ms);
         // Only an HA follower, whose authority scope is checked, stamps.
         let epoch = head.filter(|_| fetched.ha.is_some()).map(|head| head.epoch);
-        if !progress.publish(sequence, epoch, anchor, now) {
+        // A recovering authority's frozen base is served at its verified
+        // position and epoch, but it confirms no freshness: a replacement
+        // reader stays stale until a serving head confirms it.
+        let recovering = authority.as_ref().is_some_and(|observed| {
+            observed.record.phase == crate::server::authority::Phase::Recovering
+        });
+        if recovering {
+            progress.record_unconfirmed(sequence, epoch);
+        } else if !progress.publish(sequence, epoch, anchor, now) {
             clean_slots(&dirs);
             release(&sets, isolated, &chosen.set_id, &pin.id, now);
             return Err(clock_invalid());

@@ -1,11 +1,11 @@
 //! design-tenant-provisioning EPIC-009 ITEM-022: the control worker.
 //!
-//! One `vlite-server tenant-deployment work` invocation selects at most one
-//! accepted create operation, passes every gate, claims the operation
-//! through the operation journal's compare-and-swap and runs exactly one
-//! provision attempt through the ARM port ([`aca::Arm`]).
+//! Without an operation ID, `vlite-server tenant-deployment work` selects
+//! at most one accepted create. A create that passes the gates is claimed
+//! through the operation journal's compare-and-swap for one provision
+//! attempt through the ARM port ([`aca::Arm`]).
 //!
-//! - Every gate refuses before the claim, so before any port call: the
+//! - Before a new claim or deployment action (not before live reads), the
 //!   reservation must be held and uncancelled, the retained profile must
 //!   resolve ([`aca::Profile::resolve`]; every kind but create is
 //!   `profile_unsupported`) and agree with the accepted resource inventory.
@@ -13,17 +13,21 @@
 //!   ([`archive_target::writer`]: `archive_target_unbound`,
 //!   `archive_target_mismatch`, `archive_target_stale`,
 //!   `archive_target_identity_mismatch`).
-//!   [`aca::preflight`] needs qualification, quota
-//!   and budget proofs that no production code can produce yet
-//!   (`qualification_missing` first). Only then is the production adapter
+//!   [`aca::preflight`] checks qualification, quota and budget. Production
+//!   resolves the operator's record and live usage ([`Proofs::production`]);
+//!   missing qualification refuses first. An encrypted (`secret_reference`)
+//!   create then refuses `seed_key_provenance_unproven`
+//!   ([`aca::Preflighted::seed_gate`], as the driver would), leaving a
+//!   new claim for `seed-writer`. Only then is the production adapter
 //!   ([`production_arm`], ITEM-020's `ArmClient`) built, and an operation
 //!   with no journaled step that would need a new create the adapter
-//!   cannot make ([`aca::Arm::dispatches_new_creates`]; `ArmClient` never
-//!   can) refuses `create_primitive_unproven`. Claiming first
+//!   cannot make ([`aca::Arm::dispatches_new_creates`]; production needs
+//!   live isolation and operation-bound names) refuses
+//!   `create_primitive_unproven`. Claiming first
 //!   would strand the operation: no later attempt can take it over without
 //!   an `ActuatorStopped` proof (OD-002). A resumed attempt polls and
-//!   settles its journaled creates, then [`aca::Driver`] refuses the first
-//!   new one the same way, unrecorded: `blocked`, with its claim standing.
+//!   settles its journaled creates; an unsupported new create is still
+//!   refused unrecorded by [`aca::Driver`], with its claim standing.
 //! - Exactly one claim: an operation another attempt claimed first, or won
 //!   in a race, refuses `actuator_fence_unproven` (naming the holder before
 //!   any other gate); the worker does not try another operation.
@@ -49,10 +53,10 @@
 //!   exact pair at that deployment and generation
 //!   ([`archive_target::for_reader`]), checks them against the change
 //!   ([`reader_inputs::resolve`]; no stored approval
-//!   `reader_approval_unavailable`), and then refuses before the claim at
-//!   preflight (`qualification_missing`: no production proof exists,
-//!   OD-006) or, with every proof, `pin_scope_unproven`: this entry point
-//!   has no pin scope or fleet observation source. [`readers::work_readers`]
+//!   `reader_approval_unavailable`). Managed enrollment lacks coordination
+//!   (`reader_enrollment_unproven`); legacy changes that pass preflight
+//!   refuse `pin_scope_unproven` before the claim. This entry point has
+//!   no pin scope or fleet observation source. [`readers::work_readers`]
 //!   composes the same gates with explicitly supplied evidence; no
 //!   production caller has any.
 use super::*;
@@ -582,6 +586,12 @@ fn run(
         .is_ok()
         .then_some(intent.operation_id.as_str());
     let preflighted = proofs.preflight(profile).map_err(blocked)?;
+    // The driver refuses an encrypted create whatever the attempt, so a
+    // claim here would only fence out that create's own `seed-writer`:
+    // refuse it the same way first, before the adapter and the claim.
+    preflighted
+        .seed_gate(&intent.operation_id)
+        .map_err(blocked)?;
     let arm = adapter(bound, &bodies).map_err(blocked)?;
     // A journal with no step has no persisted handle to resume, so the
     // attempt could only dispatch new creates: refuse those the adapter

@@ -4890,7 +4890,9 @@ not a code change. Existing regressions already pin every refusal cited below.
   Admitting it needs an **encrypted backup/restore key-custody decision**. Its
   code also lives in `backup_policy.rs` and `writer_authority.rs`, which are
   owned elsewhere or QDW-pinned.
-- **Related gap found while tracing B1 (not an installation blocker; corrected
+- **Historical finding, superseded for HA writers only** by the keyed archive
+  work and the 2026-12-16 installed-writer exercise below.
+  **Related gap found while tracing B1 (not an installation blocker; corrected
   2026-12-12 from the coordinator's independent trace).** The seeded argv
   requires `--archive-policy-file`. That startup goes through
   `admin.rs::configured_service`, then `runtime.configure`, then
@@ -5312,10 +5314,10 @@ installer.
 4. Production freshness: `serving_freshness_unproven` stays.
 5. Cross-client isolation, crash or power-loss durability, and cleanup of a
    sealed leftover.
-6. **Encrypted archive startup prerequisite.** An installed encrypted writer
-   started with `--archive-policy-file` still refuses
-   `encrypted_cloud_backup_unqualified` at startup (see above). That keyed
-   archive work is separate and is not enabled here.
+6. **Encrypted archive startup prerequisite (historical).** At this point
+   `--archive-policy-file` gave `encrypted_cloud_backup_unqualified`.
+   Superseded for the local HA writer only; see the installed-writer
+   exercise on 2026-12-16 below.
 
 OD-002, `update_fence_unproven`, `reader_enrollment_unproven`,
 `projection_freshness_unproven` and the missing production evidence providers are
@@ -5492,12 +5494,46 @@ the run the disposable group was deleted, and the protected group's resources
 and role assignments and the subscription's role assignment count were
 unchanged.
 
+**Operator live check (OD-002; see the 2026-12-16 result below).** The full `prove` path is an
+ignored Linux test that an operator runs; CI never runs it. Run it on Linux
+where the managed identity that `VLITE_LIVE_CLIENT_ID` selects is served
+(`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, else IMDS). That identity needs read
+access to the role assignments, eligibilities, definitions and declared host
+apps. The operator's own record goes at
+`$VLITE_LIVE_ADMIN_DIR/tenant-provisioning/preflight.json`:
+
+```sh
+VLITE_LIVE_ADMIN_DIR=<admin dir> VLITE_LIVE_CLIENT_ID=<client id> \
+  cargo test --locked --features server --lib -- --ignored --nocapture live_managed_identity_isolation
+```
+
+Limits:
+- It calls only `Source::production(..).isolation()` and that source's ARM
+  reads. It has no test transport, built-in IDs, generated attestation or
+  approval. The record must declare `isolation` itself, with any
+  `inherited_attestation` or `relaxed_actuator_roles`.
+- It passes only on `Some(Isolated)` and prints only
+  `isolation_proven digest=<sha256>`.
+- Any refusal fails the test, printing only `code=<code> reason=<label>` and
+  never the error's message. The labels are:
+  - `admin_dir_and_client_id_required` (`live_input_missing`);
+  - `record_or_isolation_absent` (`isolation_record_missing`);
+  - `record_schema_mismatch` (`preflight_record_invalid`);
+  - `untrusted_principal` (`isolation_unproven` carrying the exact
+    untrusted-principal text);
+  - `boundary_not_proven` (any other `isolation_unproven`, including an
+    unreadable host or listing);
+  - `refused` (any other code).
+- It proves only the create-fence boundary. It runs no preflight, quota,
+  budget or create, and it closes neither OD-002 nor the blockers below.
+
 Regressions:
 - `server::tenant_provisioning::aca::isolation::tests::a_relaxed_built_in_role_at_the_group_is_the_actuators_create_right`
 - `server::tenant_provisioning::aca::isolation::tests::a_relaxed_role_refuses_outside_the_group_for_anyone_else_or_when_widened`
 - `server::tenant_provisioning::aca::isolation::tests::a_malformed_relaxed_set_refuses`
 - `server::tenant_provisioning::aca::isolation::tests::the_relaxed_set_is_bound_into_a_distinct_digest`
 - `server::tenant_provisioning::aca::preflight_evidence::tests::relaxed_actuator_roles_are_parsed_strictly_and_still_proven_live`
+- `server::tenant_provisioning::aca::preflight_evidence::tests::the_live_isolation_check_prints_only_a_digest_or_a_fixed_refusal`
 
 **Unchanged.** Relaxed mode removes only the `RoleDefinitionLimitExceeded`
 blocker for the actuator's role. These remain:
@@ -5506,3 +5542,240 @@ blocker for the actuator's role. These remain:
 - the update, stop and delete fences (`update_fence_unproven`);
 - the intent-only dashboard;
 - OD-002 and the production evidence providers.
+
+### 2026-12-16: live isolation refused (OD-002)
+
+The earlier role-only exercise did not run `prove`. A separate, disposable
+TEST deployment ran `live_managed_identity_isolation` from `e02f82d8` on a
+single no-ingress Container App, using a dedicated user-assigned identity
+and private image
+`sha256:48c79383e524426b45f24627e9630fe6be15fef972cc61f66436218684f835ac`.
+The operator attached the identity. Its direct grants were Container Apps
+Contributor on the dedicated group and AcrPull on the registry. The record
+opted into the relaxed role with no trusted admins or inherited attestation.
+
+The production reader reached the evaluator and **failed** with
+`code=isolation_unproven reason=untrusted_principal` (exit 101). This was
+not a transport failure. It did not establish isolation, evaluate a tenant
+profile or authorize a create. The host's Ready status was not the verdict.
+
+An independent operator read of the group, identity, host and environment
+found 75 distinct privileged inherited assignments and 10 privileged PIM
+eligibilities across 74 principals (28 users, 36 service principals and 10
+groups). The earlier inventory counted 87 grants across 76 principals but
+omitted IDs; the membership changes cannot be inferred from those counts.
+The private inventory is for review, **not** an attestation. Re-read the
+current boundary and obtain a named operator's attestation covering the
+individually reviewed inherited principals before retrying Option B. A
+successful retry would still not authorize identity attachment, updates,
+stops, deletes or takeover.
+
+At `2026-12-16T04:28:08.2476114Z` the post-deletion check confirmed the
+disposable group was absent, both exact grants and all assignments for
+the dedicated principal were gone, and the ten protected resource IDs
+were unchanged. Subscription role assignments returned to 2,463, the
+pre-exercise count. Cleanup did not change the failed isolation verdict.
+
+### 2026-12-16: keep encrypted seed claims available (EPIC-009, ITEM-022)
+
+With complete offline preflight evidence and a dispatch-capable adapter,
+the ordinary worker used to claim a `secret_reference` create before
+`Driver::provision` invariably refused `seed_key_provenance_unproven`. The
+empty journal then belonged to `worker-1` instead of being available to
+`seed-writer`. `Preflighted::seed_gate` now checks launch, key binding and
+provenance both before adapter construction in the worker and at the
+direct driver's original check. Reservation, foreign claim, profile,
+inventory, archive binding and preflight still take precedence.
+
+`the_worker_refuses_an_encrypted_create_before_its_claim` reproduced the
+generation/fence change from 0 to 1. Two refused attempts now leave every
+object unchanged, without constructing the adapter or calling its ARM
+port. `seed-writer` then claims as `admin-seed`; automatic selection skips
+the claim and a different named attempt is fenced. No old claim is released,
+and neither selection order nor the separate key delivery gate changed.
+
+**Writer authority is separate.** `transfer_exact` freezes the last head
+or base and clears the writer at the new epoch. A conditional claim
+chooses one winner but does not bind that writer to the intended ACA
+deployment. The lifecycle target binding for the later route is not such a
+check. A restarted predecessor meeting the same restore, lineage and
+write-enable checks can compete. The sealed installer proves initial file
+identity, not continuing exclusive access, crash durability or exclusion of
+an old actuator. The installed-writer and production failover gates remain
+open.
+
+### 2026-12-16: re-derive S8-03 and S8-09-set-readers (DD-009, offline)
+
+`95c50e05` restores the scenario checks after `70557662` and `556355a4`.
+`prepare_image` rejects a configured database key as
+`writer_authority_base_unverified` after the memory-binding check and before
+the capacity file or authority read. The admitted plaintext w0 has neither
+a key-file flag nor a key environment variable. Its expected refusal did
+not change. For a named reader change, `Command::Work` now builds the
+preflight inputs; `readers::run` still checks the tenant archive binding
+immediately after `startable`, before dispatch and profile preflight.
+All 667 scenario checks passed under PowerShell 7 and Windows PowerShell
+5.1. This is source and admission evidence, not a live S8 run.
+
+### 2026-12-16: installed encrypted seed and maintenance (ITEM-010, local)
+
+`70557662` and the keyed maintenance integration supersede the earlier
+blanket encrypted startup refusal. `recovery_bundle::refusal` still refuses
+an encrypted source **without** HA writer authority. The keyed HA archive
+path is not general encrypted cloud restore support. `58094eab` integrates
+buffered startup replay (`73fb06a3`); these runs do not measure production
+Azure Files startup time.
+
+The `2723b1be` Linux server ran with native local files and Azurite. The
+plaintext control (`bd248a75`) kept sequences 18 and 32 and reclaimed
+1,231,573 and 1,253,171 bytes. The encrypted runs used a synthetic seed
+from the provisioning code (in-memory coordination and an ARM double),
+the real `seed-install` command before writer start, a serving archived
+writer, reader and gateway in non-root containers, and a signed fixture
+principal. The writer alone reported the expected installation.
+
+1. An installer replay during manual maintenance failed with
+   `seed_install_failed`. The restart loop stopped and timed out even
+   though maintenance reached Ready. That response alone did not establish
+   the underlying OS error.
+2. In `2f81e996` a bounded replay retry after each initial refusal succeeded.
+   Manual and scheduled compaction preserved sequences 18 and 32 through
+   epochs 1 to 2 to 3, reclaiming 1,231,853 and 1,253,563 bytes. Replays
+   matched the journaled candidates. The same reader returned all 81
+   responses without gateway fallback. This is a successful execution, not
+   evidence that retries on the installer alone suffice.
+3. In `2507ed34` a controlled exclusive lock blocked replay without changing
+   the installed database or completion. Replay succeeded after unlock.
+   In the actual manual cycle the old writer had exited, but the installer
+   started just before `run`. The source inode showed a shared read lock
+   during the overlap. `run` failed before compaction with
+   `maintenance_database_invalid: database is already locked`.
+
+4. In `e89db054` the same 81 reader-round responses passed and both
+   journals finalized, but continuous sampling **failed**. The two gaps
+   between serving writer containers lasted 17.49 and 18.47 seconds.
+   Strictly inside them, 19 and 22 one-shot authenticated reads returned
+   the expected vector with reader headers. Across the full manual and
+   scheduled intervals, 66 and 67 requests returned HTTP 502. Each interval
+   also had one 200 without a usable reader position, for 135 gateway
+   fallbacks total. The first 502s were about ten seconds after the
+   respective freeze commands began, consistent with the reader's bound.
+   These observations include Docker orchestration and restart delays,
+   not just compaction time. They do not isolate a cause for every request.
+
+All four runs cleaned up. Local lock ordering is distinct from ACA init
+ordering, NFS exclusion and durability, principal isolation, successor
+authority and production freshness. No production gate changes.
+
+### 2026-12-16: ACA seed installer and main restart (ITEM-010, isolated)
+
+One no-ingress TEST app used the `aa558f78` image
+`sha256:f796e23d5bc40bcdfebce5b71b56ed17304bc36c9b7de5d3eb88af17fe802b66`,
+the generated synthetic bundle and key from the Linux export, and the
+Candidate C init command and mounts. This was a manually rendered probe
+with an `EmptyDir` data volume and a witness instead of a serving writer,
+not an actuator-created tenant. Only init mounted the Secret volume at
+`/run/vlite-seed` and received `VLITE_ENCRYPTION_KEY_HEX`. The generated
+installer uses `sealed::place_sealed` (exclusive final name, mode 0000
+until synced, then 0600), not the older `O_TMPFILE` path.
+
+On revision `ha-seedinit-46b476c--slel3t0`, the witness checked UID/GID
+10001, absence of the bundle mount, private single-link database, claim
+and completion, and the expected database and completion digests. It wrote
+a marker and exited. On the same replica it checked the files again and
+reported the matching marker. The main container was ready with one
+restart; init was terminated with zero restarts. Init logs were unavailable;
+this is evidence from the witness and replica state, not an observed
+installer CLI placement report. Do not assume a fresh init invocation for
+every main restart.
+
+The test reused the fixture identity without new grants. The disposable
+group was absent and the ten retained resource IDs unchanged at 05:20 UTC.
+This does not qualify NFS, replica replacement, same-owner exclusion, live
+signed writer observation, automatic provisioning or production HA.
+
+### 2026-12-16: Installed encrypted writer on ACA NFS (ITEM-010, isolated)
+
+Revision `ha-seednfs-46b476d--15n4vhz` used the same `aa558f78` image
+as the EmptyDir experiment, a fresh synthetic seed and a separate
+`RootSquash` NFS share and mapping. The key was a secret reference in
+both containers. Only `seed-install` mounted the bundle. ACA added
+`ephemeralStorage: 1Gi` to both 0.25 CPU, 0.5Gi resource blocks.
+The main witness checked the NFSv4 source, UID/GID 10001, private
+single-link files and completion digest. It ran a real encrypted writer
+on loopback with full durability, checked the authenticated collections
+report against the completion and lineage, and wrote and read vector 17.
+
+The same replica (`jv7ts`) reopened the evolved file after one main
+restart and no init restart. After the app reported Stopped with zero
+replicas, a new replica (`qz7vk`) on the same revision reached Running
+with init Terminated and zero main restarts. Both opens verified the
+same committed database, claim and completion hashes and vector value.
+This is evidence from resulting files and the serving process, not an
+installer stdout trace. After a second confirmed stop at zero replicas,
+the disposable group, mapping and share were removed. At 05:41 UTC the
+original ten resource IDs and retained NFS profile matched the baseline.
+No new grants. This proves sequential persistence in one test, not
+cross-client exclusion, power-loss durability, archived writer authority
+or automatic provisioning.
+
+### 2026-12-16: Installed cutover controls (ITEM-010, local)
+
+Linux/Azurite controls at `38e3cfad` used an optimized server, an explicit
+500 ms authority recheck and a pre-created successor container. The reader
+bound stayed 10,000 ms. Each manual and scheduled journal finalized with
+sequences 18 and 32 respectively, preserving the installation markers.
+
+| Restart model | Manual / scheduled one-shot reads | Reads strictly inside serving-writer gaps | Gap duration (seconds) |
+|---|---|---|---|
+| Main only `3a53ece1` | 112 / 127 | 13 / 32 | 2.77 / 6.57 |
+| Init before each launch `a125f036` | 145 / 145 | 33 / 26 | 6.98 / 5.60 |
+
+All sampled gateway replies had the expected vector, lineage and reader
+position, direct readiness was 200 and there were no fallbacks. A
+scheduled main-only launch refused while maintenance was still frozen;
+the next launch consumed Ready. In the replica control the manual reader
+rollover was observed about 9.53 seconds after observing Frozen. There is
+little margin. These runs changed multiple timing factors together and
+precede the interlock repair. They do not prove default-settings
+availability or rule out the earlier contention failures.
+
+### 2026-12-16: Writer delivery and cancellation (EPIC-004, ITEM-011)
+
+`85cf6303` orders a key-only create against cancellation by recording
+its fenced journal action before the independent delivery intent and PUT.
+The installer already records `seed-install`. If the closing journal CAS
+wins, no new create can dispatch. If the create wins, an uncertain action
+blocks sealing; after settlement the durable intent still blocks it.
+Older intents without a step permit readback only. A later absent read
+does not rule out a delayed create. No encrypted writer deletion authority
+was added. A seed without delivery can still cancel, and existing sealed
+records replay. Covered by integrated Linux custody and legacy API tests.
+
+### 2026-12-16: Installer replay and interrupted maintenance (ITEM-010, local)
+
+The two observed contention orders need the same stable file, not retries
+on the database inode that maintenance replaces. `929a50d6` coordinates
+Linux replay and maintenance through shared and exclusive locks on the
+existing private claim. Linux tests cover both orders, an unsafe marker,
+abort and scheduled retry. With no claim, legacy maintenance does not
+create one. This is coordination between cooperating processes, not
+exclusive mount authority.
+
+`314368d9` fixes scheduled recovery when the source has moved aside but
+the candidate has not yet taken its place. In the frozen installing step
+only, a missing active pathname selects the preserved original for the
+writer lock probe. The scheduled regression first sees a held lock and
+preserves the candidate, then resumes after release. Missing both names
+still refuses. File validation remains in the same install path used
+by manual recovery.
+
+### 2026-12-16: Generated installer resource readback (ITEM-010)
+
+`c40fcef4` and `1ee5fcdf` bind an omitted `ephemeralStorage` only when
+absent on both containers or reported as a pair with the documented
+size (0.25, 0.5, 1 and over 1 vCPU: `1Gi`, `2Gi`, `4Gi` and `8Gi`,
+respectively). Only the 0.25 pair was observed in the isolated NFS run.
+The integrated custody, installer and ARM suites cover main-only and
+init-only additions, wrong types, explicit sizes, altered init fields
+and unchanged key-only readback. No general ARM projection rule changed.

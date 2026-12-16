@@ -643,6 +643,121 @@ mod linux {
         assert!(!other.path().join("tenant-seeds").exists());
     }
 
+    /// A dispatch-capable ARM port that only counts what reaches it.
+    #[derive(Clone, Default)]
+    struct Port(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl Port {
+        fn hit(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    impl aca::Arm for Port {
+        fn dispatches_new_creates(&self) -> bool {
+            true
+        }
+        fn dispatches_new_updates(&self) -> bool {
+            true
+        }
+        fn dispatches_new_deletes(&self) -> bool {
+            true
+        }
+        fn dispatches_new_stops(&self) -> bool {
+            true
+        }
+        fn begin(&self, _: &aca::Call) -> Result<String, aca::ArmError> {
+            self.hit();
+            Err(aca::ArmError::Unknown)
+        }
+        fn poll(&self, _: &str) -> Result<aca::Poll, aca::ArmError> {
+            self.hit();
+            Err(aca::ArmError::Unknown)
+        }
+        fn read(&self, _: &str) -> Result<Option<aca::Observed>, aca::ArmError> {
+            self.hit();
+            Ok(None)
+        }
+    }
+
+    /// EPIC-009 ITEM-022: the control worker can never provision an
+    /// encrypted create (the driver refuses `seed_key_provenance_unproven`),
+    /// so even with every offline proof, its bound archive target and a
+    /// dispatch-capable adapter it refuses the same way before building
+    /// that adapter or claiming. Nothing changes, so the create's own
+    /// `seed-writer` claim stays free; earlier gates and a holder's fence
+    /// still come first.
+    #[test]
+    fn the_worker_refuses_an_encrypted_create_before_its_claim() {
+        let dir = seed_tests::private_dir();
+        let memory = Arc::new(Memory::default());
+        let d = open(&memory, dir.path());
+        let id = reserved(&d, "contoso").intent.operation_id;
+        let journal = d.ops.journal(&id).unwrap();
+        let names = memory.names();
+        let stored = || names.iter().map(|n| memory.raw(n)).collect::<Vec<_>>();
+        let before = stored();
+        let (port, built) = (Port::default(), std::cell::Cell::new(0));
+        let adapter = |_: Option<&str>, _: &BTreeMap<String, Value>| -> worker::Built {
+            built.set(built.get() + 1);
+            Ok(Box::new(port.clone()))
+        };
+        let full = worker::Proofs {
+            qualification: Some(aca::Qualification::for_test()),
+            quota: Some(aca::QuotaProof::for_test(aca::Demand {
+                apps: 10,
+                cores_milli: 10_000,
+                memory_mib: 100_000,
+            })),
+            budget: Some(aca::BudgetApproval::for_test()),
+            source: None,
+        };
+        let work = |proofs: &worker::Proofs, operation: Option<&str>, attempt: &str| {
+            let done = worker::work(
+                &d.objects, &d.ops, proofs, &adapter, operation, attempt, NOW,
+            )
+            .unwrap()
+            .expect("an operation is selected");
+            assert_eq!(done.intent.operation_id, id);
+            (done.outcome, done.error.unwrap())
+        };
+        let (outcome, error) = work(&worker::Proofs::default(), None, "worker-0");
+        assert_eq!(
+            (outcome, error.code),
+            (worker::Outcome::Blocked, "qualification_missing")
+        );
+        for attempt in ["worker-1", "worker-2"] {
+            let (outcome, error) = work(&full, None, attempt);
+            assert_eq!(d.ops.journal(&id).unwrap(), journal, "{}", error.message);
+            assert_eq!(
+                (outcome, error.code),
+                (worker::Outcome::Blocked, "seed_key_provenance_unproven")
+            );
+            assert!(!error.message.contains("claimed"), "{}", error.message);
+        }
+        assert_eq!((built.get(), port.0.get()), (0, 0));
+        assert_eq!(memory.names(), names);
+        assert_eq!(stored(), before);
+        // The create's own seed claim, then its fence, is still the first
+        // thing any other attempt meets.
+        seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+        let seeded = d.ops.journal(&id).unwrap();
+        assert_eq!(seeded.attempt.as_deref(), Some("admin-seed"));
+        assert!(
+            worker::work(&d.objects, &d.ops, &full, &adapter, None, "worker-3", NOW)
+                .unwrap()
+                .is_none()
+        );
+        let (outcome, error) = work(&worker::Proofs::default(), Some(&id), "worker-3");
+        assert_eq!(
+            (outcome, error.code),
+            (worker::Outcome::Blocked, "actuator_fence_unproven")
+        );
+        assert!(error.message.contains("admin-seed"), "{}", error.message);
+        assert_eq!((built.get(), port.0.get()), (0, 0));
+        assert_eq!(d.ops.journal(&id).unwrap(), seeded);
+    }
+
     /// The serving process runs `seed-writer` and `deliver-writer-key`
     /// in process under the admin directory it holds locked: no CLI (which
     /// stays `admin_dir_busy`), no second lock, no restart. The deployment
@@ -846,7 +961,7 @@ mod linux {
             }
         }
 
-        fn run(d: &Deployments, arm: &Arm) -> Result<Delivery, ApiError> {
+        fn run(d: &Deployments, arm: &dyn Transport) -> Result<Delivery, ApiError> {
             deliver(
                 &d.ops,
                 "contoso",
@@ -2504,6 +2619,550 @@ mod linux {
                 assert!(arm.sent.borrow().is_empty());
                 assert_eq!(memory.names(), before);
             }
+        }
+
+        /// [`Arm`], running `race` once just before request `at` is sent.
+        struct Racing<'a> {
+            arm: Arm,
+            at: usize,
+            race: RefCell<Option<Box<dyn FnOnce() + 'a>>>,
+        }
+
+        impl Recording for Racing<'_> {}
+
+        impl Transport for Racing<'_> {
+            fn send(&self, request: reqwest::blocking::Request) -> Result<Reply, ApiError> {
+                let race = (self.arm.sent.borrow().len() == self.at)
+                    .then(|| self.race.borrow_mut().take())
+                    .flatten();
+                if let Some(race) = race {
+                    race();
+                }
+                self.arm.send(request)
+            }
+        }
+
+        /// The CLI `cancel` verb: requested unless a terminal is sealed, then
+        /// released (a sealed terminal replays).
+        fn cancel(d: &Deployments, id: &str) -> Result<TerminalOutcome, ApiError> {
+            let intent = d.ops.load(id)?.intent;
+            if d.ops.terminal(id)?.is_none() {
+                crate::server::tenant_provisioning::request_cancel(
+                    &d.ops, &d.objects, &intent, NOW,
+                )?;
+            }
+            Ok(d.ops.release(&d.objects, &intent, NOW)?.outcome().clone())
+        }
+
+        fn slot(d: &Deployments, id: &str) -> Slot {
+            let tenant = d.ops.load(id).unwrap().intent.tenant_id;
+            let (snapshot, _) = d.objects.read().unwrap();
+            snapshot.lifecycle(&tenant).unwrap().slot.clone()
+        }
+
+        /// A cancel refused `cleanup_pending`: nothing sealed, the journal
+        /// open and the reservation still held, its cancellation requested.
+        fn pending(d: &Deployments, id: &str, error: ApiError) {
+            assert_eq!(error.code, "cleanup_pending", "{}", error.message);
+            assert!(d.ops.terminal(id).unwrap().is_none());
+            assert!(!d.ops.journal(id).unwrap().closed);
+            assert!(matches!(
+                slot(d, id),
+                Slot::Reserved { operation_id, cancellation_requested: true, .. }
+                    if operation_id == id
+            ));
+        }
+
+        /// Sealed `Cancelled`, the journal closed and the slot released.
+        fn released(d: &Deployments, id: &str) {
+            assert_eq!(
+                d.ops.terminal(id).unwrap().map(|t| t.outcome),
+                Some(TerminalOutcome::Cancelled)
+            );
+            assert!(d.ops.journal(id).unwrap().closed);
+            assert!(matches!(
+                slot(d, id),
+                Slot::Released { operation_id, .. } if operation_id == id
+            ));
+        }
+
+        fn unresolved(d: &Deployments, id: &str) -> usize {
+            d.ops
+                .journal(id)
+                .unwrap()
+                .steps
+                .iter()
+                .filter(|s| s.outcome == StepOutcome::Uncertain {})
+                .count()
+        }
+
+        /// EPIC-004 ITEM-011: a key-only delivery may have created a live
+        /// writer no action of this operation can delete, so a cancel never
+        /// seals `Cancelled` over it nor releases its reservation: neither
+        /// once the create is sent nor once a bound readback settles it.
+        #[test]
+        fn a_delivered_key_only_writer_keeps_a_cancel_cleanup_pending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = Operations::operation_id(CLI_ACTOR, "contoso");
+            let sent = delivered(&d);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+            let readback = arm([found(&live(&sent))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &id), 0);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+        }
+
+        /// The same for a generated installer's create: its install step,
+        /// settled to the bundle by the bound readback, resolves only the
+        /// install, never the delivered writer.
+        #[test]
+        fn a_delivered_installer_writer_keeps_a_cancel_cleanup_pending_once_settled() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(&d, "contoso", |p| seed_tests::create::installer_for(p, &op));
+            seed_writer(&d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(&d, &first).unwrap(), Delivery::Dispatched);
+            let body: Value =
+                serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            pending(&d, &op, cancel(&d, &op).unwrap_err());
+            let readback = arm([found(&live(&body))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &op), 0);
+            pending(&d, &op, cancel(&d, &op).unwrap_err());
+        }
+
+        /// A create whose answer was lost may have landed: reading the
+        /// writer absent later proves nothing (ARM may still be creating
+        /// it), so the cancel stays pending and nothing is resent.
+        #[test]
+        fn a_lost_writer_create_keeps_a_cancel_cleanup_pending_even_when_read_absent() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let first = arm([status(404), Err(conflict("lost", "lost"))]);
+            assert_eq!(
+                run(&d, &first).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+            let absent = arm([status(404)]);
+            assert_eq!(
+                run(&d, &absent).unwrap_err().code,
+                "writer_key_delivery_unconfirmed"
+            );
+            assert_eq!(methods(&absent), ["GET"]);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+        }
+
+        /// An intent recorded before its create was a journal step (an
+        /// earlier binary's) still holds a cancel. Its readback is read-only:
+        /// no step is recorded or settled for it, and nothing is sent.
+        #[test]
+        fn a_legacy_delivery_intent_without_its_step_keeps_a_cancel_cleanup_pending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = Operations::operation_id(CLI_ACTOR, "contoso");
+            let sent = delivered(&d);
+            let name = d.ops.name(&id, "journal.json");
+            let mut journal: Value = serde_json::from_slice(&memory.raw(&name).unwrap()).unwrap();
+            journal["steps"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|s| s["action"]["operation"] != "writer-key-delivery");
+            memory.set_raw(&name, &serde_json::to_vec(&journal).unwrap());
+            let legacy = d.ops.journal(&id).unwrap();
+            assert_eq!(unresolved(&d, &id), 0);
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_some());
+
+            let readback = arm([found(&live(&sent))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(d.ops.journal(&id).unwrap(), legacy);
+            pending(&d, &id, cancel(&d, &id).unwrap_err());
+        }
+
+        /// A cancel sealed while a first delivery is in flight, before its
+        /// create is recorded, ends it: nothing is recorded or sent after
+        /// the seal, and the sealed cancel replays.
+        #[test]
+        fn a_cancel_sealed_before_the_create_is_recorded_stops_the_delivery() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let cancelled = RefCell::new(None);
+            let racing = Racing {
+                arm: arm([status(404), status(201)]),
+                at: 0,
+                race: RefCell::new(Some(Box::new(|| {
+                    *cancelled.borrow_mut() = Some(cancel(&d, &id));
+                }))),
+            };
+            let result = run(&d, &racing);
+            assert_eq!(
+                cancelled.borrow_mut().take().unwrap().unwrap(),
+                TerminalOutcome::Cancelled
+            );
+            released(&d, &id);
+            assert_eq!(methods(&racing.arm), ["GET"]);
+            assert_eq!(result.unwrap_err().code, "operation_terminal");
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_none());
+            assert_eq!(cancel(&d, &id).unwrap(), TerminalOutcome::Cancelled);
+            released(&d, &id);
+        }
+
+        /// The create's step and the cancel's closing journal CAS are one
+        /// order, not a pre-read: a seal committing between the step's read
+        /// and its write wins, and the retried record finds the journal
+        /// closed. No intent is created and the key is never sent.
+        #[test]
+        fn a_cancel_seal_winning_the_journal_cas_over_the_create_step_stops_the_delivery() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (shared, op) = (memory.clone(), id.clone());
+            memory.hook(Op::Put, "journal.json", move || {
+                let other = Deployments::new(shared, CONTROL, PREFIX);
+                tx.send(cancel(&other, &op).map_err(|e| e.code)).unwrap();
+            });
+            let arm = arm([status(404), status(201)]);
+            let result = run(&d, &arm);
+            assert_eq!(
+                rx.try_recv().expect("no seal raced the create's step"),
+                Ok(TerminalOutcome::Cancelled)
+            );
+            released(&d, &id);
+            assert_eq!(methods(&arm), ["GET"]);
+            assert_eq!(result.unwrap_err().code, "operation_terminal");
+            assert!(memory.raw(&d.ops.name(&id, DELIVERY)).is_none());
+        }
+
+        /// A cancel racing a recorded create (its step landed first) sees
+        /// that step and stays pending while the create is sent.
+        #[test]
+        fn a_cancel_racing_a_recorded_writer_create_stays_cleanup_pending() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let cancelled = RefCell::new(None);
+            let racing = Racing {
+                arm: arm([status(404), status(201)]),
+                at: 1,
+                race: RefCell::new(Some(Box::new(|| {
+                    *cancelled.borrow_mut() = Some(cancel(&d, &id));
+                }))),
+            };
+            assert_eq!(run(&d, &racing).unwrap(), Delivery::Dispatched);
+            assert_eq!(methods(&racing.arm), ["GET", "PUT"]);
+            pending(&d, &id, cancelled.borrow_mut().take().unwrap().unwrap_err());
+        }
+
+        /// Only a possible delivery holds a cancel: a seeded create whose
+        /// delivery recorded nothing (a found target refuses before any
+        /// record) still seals `Cancelled` and releases, and that sealed
+        /// terminal replays whatever is written later.
+        #[test]
+        fn a_seeded_create_without_a_delivery_still_cancels_and_replays() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = staged(&d).intent.operation_id;
+            let occupied = arm([found(&json!({"properties": {}}))]);
+            assert_eq!(
+                run(&d, &occupied).unwrap_err().code,
+                "writer_key_delivery_target_unproven"
+            );
+            assert_eq!(methods(&occupied), ["GET"]);
+            assert_eq!(cancel(&d, &id).unwrap(), TerminalOutcome::Cancelled);
+            released(&d, &id);
+            memory.set_raw(&d.ops.name(&id, DELIVERY), b"{}");
+            assert_eq!(cancel(&d, &id).unwrap(), TerminalOutcome::Cancelled);
+            released(&d, &id);
+        }
+
+        /// A generated installer's create whose writer states `resources`
+        /// (the init copies them), delivered once: its operation and the
+        /// sent body.
+        fn installed(d: &Deployments, resources: Value) -> (String, Value) {
+            let op = Operations::operation_id(CLI_ACTOR, "contoso");
+            reserved_with(d, "contoso", |p| {
+                p["resources"][0]["body"]["properties"]["template"]["containers"][0]["resources"] =
+                    resources;
+                seed_tests::create::installer_for(p, &op);
+            });
+            seed_writer(d, None, CLI_ACTOR, "contoso", None).unwrap();
+            let first = arm([status(404), status(201)]);
+            assert_eq!(run(d, &first).unwrap(), Delivery::Dispatched);
+            let body = serde_json::from_slice(first.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            (op, body)
+        }
+
+        /// `app` as ACA reads it back reporting `main`'s and the init's
+        /// `resources.ephemeralStorage` (`None`: not reported).
+        fn ephemeral(app: &Value, main: Option<&str>, init: Option<&str>) -> Value {
+            let mut app = app.clone();
+            let template = &mut app["properties"]["template"];
+            if let Some(size) = main {
+                template["containers"][0]["resources"]["ephemeralStorage"] = json!(size);
+            }
+            if let Some(size) = init {
+                template["initContainers"][0]["resources"]["ephemeralStorage"] = json!(size);
+            }
+            app
+        }
+
+        /// A readback of `app` that is not the bound launch: refused
+        /// unproven after only its read, settling nothing, and not the
+        /// delivered writer's provenance either.
+        fn unproven(d: &Deployments, op: &str, app: &Value, case: &str) {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let readback = arm([found(app)]);
+            let error = run(d, &readback).unwrap_err();
+            assert_eq!(error.code, "writer_key_delivery_target_unproven", "{case}");
+            assert_eq!(methods(&readback), ["GET"], "{case}");
+            assert_eq!(unresolved(d, op), 1, "{case}");
+            let provenance = provenance(&d.ops, d.handoff().unwrap(), op, WRITER)
+                .unwrap()
+                .unwrap();
+            assert!(!provenance.observed(app), "{case}");
+        }
+
+        /// ITEM-010: ACA adds its default `resources.ephemeralStorage` to a
+        /// container that omits it (live: an installer init stated at 0.25
+        /// vCPU and 0.5Gi read back with "1Gi"). An installer launch whose
+        /// live main and init both report exactly the documented default
+        /// for their stated cpu (0.25: 1Gi, 0.5: 2Gi, 1: 4Gi, more: 8Gi) is
+        /// still the bound launch: its provenance holds and its readback
+        /// settles the install without resending. A cpu with no documented
+        /// size (0.75) is never assumed one.
+        #[test]
+        fn an_installer_read_back_with_the_documented_ephemeral_storage_default_is_bound() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            for (resources, size) in [
+                (json!({"cpu": 0.25, "memory": "0.5Gi"}), "1Gi"),
+                (json!({"cpu": 0.5, "memory": "1Gi"}), "2Gi"),
+                (json!({"cpu": 1, "memory": "2Gi"}), "4Gi"),
+                (json!({"cpu": 2, "memory": "4Gi"}), "8Gi"),
+            ] {
+                let dir = seed_tests::private_dir();
+                let memory = Arc::new(Memory::default());
+                let d = open(&memory, dir.path());
+                let (op, body) = installed(&d, resources);
+                let app = ephemeral(&live(&body), Some(size), Some(size));
+                let provenance = provenance(&d.ops, d.handoff().unwrap(), &op, WRITER)
+                    .unwrap()
+                    .unwrap();
+                assert!(provenance.observed(&app), "{size}");
+                let readback = arm([found(&app)]);
+                assert_eq!(
+                    run(&d, &readback).unwrap(),
+                    Delivery::NamesPresent,
+                    "{size}"
+                );
+                assert_eq!(methods(&readback), ["GET"]);
+                assert_eq!(unresolved(&d, &op), 0, "{size}");
+            }
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(&d, json!({"cpu": 0.75, "memory": "1.5Gi"}));
+            for size in ["2Gi", "4Gi"] {
+                let app = ephemeral(&live(&body), Some(size), Some(size));
+                unproven(&d, &op, &app, size);
+            }
+        }
+
+        /// Only that provider addition, exactly: a size missing on the main,
+        /// another or misspelled size on either, one not the stated cpu's
+        /// default, or an init whose stated cpu, memory or any other field
+        /// differs, or that gains any unknown field, is not the bound
+        /// launch. The defaulted launch still settles afterwards.
+        #[test]
+        fn an_installer_read_back_with_any_other_ephemeral_storage_or_init_change_is_unproven() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(&d, json!({"cpu": 0.5, "memory": "1Gi"}));
+            let app = live(&body);
+            let defaulted = ephemeral(&app, Some("2Gi"), Some("2Gi"));
+            let changed = |edit: &dyn Fn(&mut Value)| {
+                let mut app = defaulted.clone();
+                edit(&mut app["properties"]["template"]["initContainers"][0]);
+                app
+            };
+            let mut second = defaulted.clone();
+            let init = second["properties"]["template"]["initContainers"][0].clone();
+            second["properties"]["template"]["initContainers"]
+                .as_array_mut()
+                .unwrap()
+                .push(init);
+            for (case, app) in [
+                (
+                    "only the init reports it",
+                    ephemeral(&app, None, Some("2Gi")),
+                ),
+                (
+                    "the init another size",
+                    ephemeral(&app, Some("2Gi"), Some("1Gi")),
+                ),
+                (
+                    "the main another size",
+                    ephemeral(&app, Some("4Gi"), Some("2Gi")),
+                ),
+                (
+                    "neither the cpu's size",
+                    ephemeral(&app, Some("4Gi"), Some("4Gi")),
+                ),
+                (
+                    "spelled otherwise",
+                    ephemeral(&app, Some("2Gi"), Some("2.0Gi")),
+                ),
+                (
+                    "a numeric size",
+                    changed(&|i| i["resources"]["ephemeralStorage"] = json!(2)),
+                ),
+                (
+                    "the key in another case",
+                    changed(&|i| {
+                        let resources = i["resources"].as_object_mut().unwrap();
+                        resources.remove("ephemeralStorage");
+                        resources.insert("EphemeralStorage".into(), json!("2Gi"));
+                    }),
+                ),
+                (
+                    "the init's cpu",
+                    changed(&|i| i["resources"]["cpu"] = json!(0.25)),
+                ),
+                (
+                    "the init resized with its size",
+                    changed(&|i| {
+                        i["resources"] =
+                            json!({"cpu": 0.25, "memory": "0.5Gi", "ephemeralStorage": "1Gi"})
+                    }),
+                ),
+                (
+                    "the init's memory",
+                    changed(&|i| i["resources"]["memory"] = json!("2Gi")),
+                ),
+                (
+                    "an unknown resource",
+                    changed(&|i| i["resources"]["gpu"] = json!(1)),
+                ),
+                (
+                    "an unknown init field",
+                    changed(&|i| i["probes"] = json!([])),
+                ),
+                (
+                    "the init's args",
+                    changed(&|i| i["args"][3] = json!("0".repeat(32))),
+                ),
+                (
+                    "the init's mounts",
+                    changed(&|i| i["volumeMounts"][1]["mountPath"] = json!("/x")),
+                ),
+                ("a second init", second),
+            ] {
+                unproven(&d, &op, &app, case);
+            }
+            let readback = arm([found(&defaulted)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(unresolved(&d, &op), 0);
+        }
+
+        /// A stated ephemeral storage is never relaxed: an installer stating
+        /// "1Gi" at 0.5 vCPU read back with the default "2Gi" instead is
+        /// unproven; read back as stated, it is bound.
+        #[test]
+        fn a_stated_installer_ephemeral_storage_still_compares_exactly() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(
+                &d,
+                json!({"cpu": 0.5, "memory": "1Gi", "ephemeralStorage": "1Gi"}),
+            );
+            let defaulted = ephemeral(&live(&body), Some("2Gi"), Some("2Gi"));
+            unproven(&d, &op, &defaulted, "a stated size replaced by the default");
+            let readback = arm([found(&live(&body))]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(unresolved(&d, &op), 0);
+        }
+
+        /// A generated installer whose main and init state no ephemeral
+        /// storage is bound only with neither reporting one or both
+        /// reporting exactly the documented default: a live main reporting
+        /// it alone (the default, another size or type, or null), or
+        /// otherwise beside the init's default, is not the bound launch.
+        /// The exact pair, and the readback as sent, still are.
+        #[test]
+        fn an_installer_main_reporting_ephemeral_storage_without_its_init_is_unproven() {
+            use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let (op, body) = installed(&d, json!({"cpu": 0.5, "memory": "1Gi"}));
+            let app = live(&body);
+            let main = |size: Value, init: Option<&str>| {
+                let mut app = ephemeral(&app, None, init);
+                app["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
+                    size;
+                app
+            };
+            for (case, app) in [
+                ("the main's default alone", main(json!("2Gi"), None)),
+                ("the main's numeric size alone", main(json!(2), None)),
+                ("the main's other size alone", main(json!("4Gi"), None)),
+                ("the main's null alone", main(Value::Null, None)),
+                ("the main's numeric size", main(json!(2), Some("2Gi"))),
+                ("the main's null", main(Value::Null, Some("2Gi"))),
+            ] {
+                unproven(&d, &op, &app, case);
+            }
+            let pair = ephemeral(&app, Some("2Gi"), Some("2Gi"));
+            let provenance = provenance(&d.ops, d.handoff().unwrap(), &op, WRITER)
+                .unwrap()
+                .unwrap();
+            assert!(provenance.observed(&app));
+            assert!(provenance.observed(&pair));
+            let readback = arm([found(&pair)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &op), 0);
+        }
+
+        /// A key-only launch has no generated init to pair with, so the
+        /// installer's pairing leaves its readback as it was: a main
+        /// reporting ACA's storage alone is still its bound writer.
+        #[test]
+        fn a_key_only_read_back_is_unaffected_by_the_installer_storage_pairing() {
+            let dir = seed_tests::private_dir();
+            let memory = Arc::new(Memory::default());
+            let d = open(&memory, dir.path());
+            let id = Operations::operation_id(CLI_ACTOR, "contoso");
+            let sent = delivered(&d);
+            assert!(
+                sent.pointer("/properties/template/initContainers")
+                    .is_none()
+            );
+            let mut app = live(&sent);
+            app["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] =
+                json!("2Gi");
+            let readback = arm([found(&app)]);
+            assert_eq!(run(&d, &readback).unwrap(), Delivery::NamesPresent);
+            assert_eq!(methods(&readback), ["GET"]);
+            assert_eq!(unresolved(&d, &id), 0);
         }
     }
 }

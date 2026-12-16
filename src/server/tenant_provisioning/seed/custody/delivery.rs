@@ -35,6 +35,40 @@ pub(in crate::server::tenant_provisioning) const BASE: &str = "https://managemen
 pub(in crate::server::tenant_provisioning) const API_VERSION: &str = "2026-07-01";
 const INTENT: &str = "writer-key-delivery.json";
 const SCHEMA: &str = "vlite.writer-key-delivery/3";
+/// The journal action of a key-only writer create (one per operation).
+const CREATE_WRITER: &str = "writer-key-delivery";
+/// The observation a settled key-only create step records.
+const NAMES_PRESENT: &str = "writer key names present";
+
+/// The fenced journal step a key-only create is recorded as before its
+/// intent exists, binding the exact value-free intent `record`. A
+/// generated installer's create is recorded as its install instead
+/// ([`seed::install::authorize`]).
+fn create_action(operation_id: &str, record: &[u8]) -> Action {
+    Action {
+        resource: CREATE_WRITER.to_owned(),
+        operation: CREATE_WRITER.to_owned(),
+        request_digest: sha256_hex(
+            format!(
+                "vlite.writer-key-delivery/1\0{operation_id}\0{}",
+                sha256_hex(record)
+            )
+            .as_bytes(),
+        ),
+        destructive: false,
+    }
+}
+
+/// Whether a writer key delivery intent of `operation_id` exists: once it
+/// may, the writer may have been created, and no action of the operation
+/// can delete it (EPIC-004 ITEM-011), so the operation never seals
+/// `Cancelled`. Read by the sealing journal CAS.
+pub(in crate::server::tenant_provisioning) fn recorded(
+    ops: &Operations,
+    operation_id: &str,
+) -> Result<bool, ApiError> {
+    Ok(ops.get(&ops.name(operation_id, INTENT))?.is_some())
+}
 
 /// Seals [`Transport`]: only the bound production adapter and test
 /// recordings implement it.
@@ -158,9 +192,82 @@ fn secret_names<'a>(name: &'a str, bundle: Option<&'a str>) -> Value {
     }
 }
 
+const INIT_CONTAINERS: &str = "/properties/template/initContainers";
+const EPHEMERAL_STORAGE: &str = "ephemeralStorage";
+
+/// The ephemeral storage ACA documents for a container's vCPUs (0.25:
+/// 1 GiB; 0.5: 2 GiB; 1: 4 GiB; more: 8 GiB), which its readback reports
+/// as `resources.ephemeralStorage` for a container stated without one.
+/// `None` for stated `resources` that name one, or any other cpu.
+fn ephemeral_default(resources: Option<&Value>) -> Option<&'static str> {
+    let resources = resources?.as_object()?;
+    if resources.contains_key(EPHEMERAL_STORAGE) {
+        return None;
+    }
+    let cpu = resources.get("cpu")?.as_f64()?;
+    [(0.25, "1Gi"), (0.5, "2Gi"), (1.0, "4Gi")]
+        .into_iter()
+        .find_map(|(vcpu, size)| (cpu == vcpu).then_some(size))
+        .or((cpu > 1.0).then_some("8Gi"))
+}
+
+/// Live container `found` reports exactly the ephemeral storage ACA adds
+/// to `want`, which states none.
+fn defaulted(found: &Value, want: &Value) -> bool {
+    ephemeral_default(want.get("resources")).is_some_and(|size| {
+        found
+            .pointer("/resources/ephemeralStorage")
+            .and_then(Value::as_str)
+            == Some(size)
+    })
+}
+
+/// `container`'s `resources` name an ephemeral storage, in any form.
+fn names_storage(container: &Value) -> bool {
+    container
+        .get("resources")
+        .and_then(Value::as_object)
+        .is_some_and(|r| r.contains_key(EPHEMERAL_STORAGE))
+}
+
+/// `found`'s init containers are `body`'s (ITEM-010). ACA adds its default
+/// `resources.ephemeralStorage` to a container stated without one, so for
+/// a generated installer whose body's main and every init container omit
+/// it, a live main reporting that key binds only when it and every live
+/// init report exactly the documented default for their stated cpu, each
+/// init then compared without it; a live main reporting it otherwise
+/// (alone, another size or type, null) never binds. Every other case,
+/// field and value compares exactly.
+fn init_bound(found: &Value, body: &Value) -> bool {
+    let (found_init, body_init) = (
+        found.pointer(INIT_CONTAINERS),
+        body.pointer(INIT_CONTAINERS),
+    );
+    let (Some(Value::Array(live)), Some(Value::Array(want)), Some(main), Some(stated)) =
+        (found_init, body_init, container(found), container(body))
+    else {
+        return found_init == body_init;
+    };
+    if !names_storage(main) || names_storage(stated) || want.iter().any(names_storage) {
+        return live == want;
+    }
+    defaulted(main, stated)
+        && live.len() == want.len()
+        && live.iter().zip(want).all(|(live, want)| {
+            let mut live = live.clone();
+            defaulted(&live, want)
+                && live
+                    .get_mut("resources")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|r| r.remove(EPHEMERAL_STORAGE))
+                    .is_some()
+                && live == *want
+        })
+}
+
 /// The live app carries the operation's owner, the bound environment and
-/// the retained launch (its generated installer, if any, included), and
-/// names exactly the delivered secrets.
+/// the retained launch (its generated installer, if any, included, as
+/// [`init_bound`] reads it), and names exactly the delivered secrets.
 fn bound(
     found: &Value,
     body: &Value,
@@ -180,8 +287,7 @@ fn bound(
             .and_then(Value::as_str)
             .is_some_and(|t| t.eq_ignore_ascii_case("Microsoft.App/containerApps"))
         && found.pointer("/properties/configuration/secrets") == Some(&secret_names(name, bundle))
-        && found.pointer("/properties/template/initContainers")
-            == body.pointer("/properties/template/initContainers")
+        && init_bound(found, body)
         && found.pointer("/properties/template/volumes")
             == body.pointer("/properties/template/volumes")
         && digest::observed_digest(body, found) == digest::config_digest(body)
@@ -202,7 +308,9 @@ fn bound(
 /// open operation (the claim that seeded it) before anything is recorded,
 /// written or sent; a generated installer's install is first recorded
 /// as a fenced journal step ([`seed::install::authorize`]) and settled to
-/// the delivered bundle only on the writer's bound readback.
+/// the delivered bundle only on the writer's bound readback. A key-only
+/// create is likewise a fenced step, recorded once the target reads absent
+/// and before its intent exists, and settled only on that readback.
 pub(in crate::server::tenant_provisioning) fn deliver(
     ops: &Operations,
     deployment: &str,
@@ -331,6 +439,9 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     }))
     .map_err(|_| mismatch())?;
     let key = ops.name(&intent.operation_id, INTENT);
+    let created = bundle_name
+        .is_none()
+        .then(|| create_action(&intent.operation_id, &record));
     // Once an intent may exist, only read the app back; never resend.
     let reconcile = || {
         if ops.get(&key)?.ok_or_else(unconfirmed)?.0 != record {
@@ -356,6 +467,24 @@ pub(in crate::server::tenant_provisioning) fn deliver(
                         &seed::install::observed(bundle),
                     )?;
                 }
+                // A key-only create's own recorded step settles; an intent
+                // an earlier binary recorded without one is only read back:
+                // no step is recorded for it now.
+                if let Some(action) = &created {
+                    let journal = ops.journal(&intent.operation_id)?;
+                    if let Some(step) = journal
+                        .steps
+                        .iter()
+                        .find(|s| s.action == *action && s.outcome == StepOutcome::Uncertain {})
+                    {
+                        ops.settle_fenced(
+                            &intent.operation_id,
+                            fence,
+                            step.sequence,
+                            NAMES_PRESENT,
+                        )?;
+                    }
+                }
                 Ok(Delivery::NamesPresent)
             }
             Some(_) => Err(target()),
@@ -367,6 +496,19 @@ pub(in crate::server::tenant_provisioning) fn deliver(
     }
     if observe(arm, &url).ok_or_else(target)?.is_some() {
         return Err(target());
+    }
+    // A key-only create is a fenced journal step before its intent exists,
+    // as an installer's install is, so the sealing journal CAS orders the
+    // two: a seal that closed the journal first ends this delivery
+    // (`operation_terminal`) before any intent or request, and one after
+    // finds the step unresolved. An unresolved step without an intent sent
+    // nothing (the create follows only a created intent); a settled one
+    // without it is not ours to repeat.
+    if let Some(action) = &created {
+        match ops.record_fenced(&intent.operation_id, fence, action)? {
+            Decision::Dispatch(_) | Decision::Reconcile(_) => {}
+            Decision::Settled(_) => return Err(unconfirmed()),
+        }
     }
     if !ops.create(&key, &record)? {
         return reconcile();

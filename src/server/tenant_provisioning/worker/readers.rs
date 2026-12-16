@@ -83,10 +83,10 @@
 //! `succeeded` outcome. Production ([`work`]) runs this same composition
 //! with [`Evidence::none`]: the tenant's store-bound archive record, its
 //! deployment link, its control projection, the verified create's writer
-//! apps and the stored approval are reread and checked (step 3), and then
-//! it refuses before the claim at preflight (step 4; no production proof
-//! exists, OD-006) or, given every proof, at the missing pin scope
-//! (`pin_scope_unproven`). No production caller can
+//! apps and the stored approval are reread and checked (step 3). Managed
+//! enrollment lacks coordination (`reader_enrollment_unproven`). Legacy
+//! changes that pass preflight (step 4) still refuse before the claim at
+//! the missing pin scope (`pin_scope_unproven`). No production caller can
 //! supply any other [`Evidence`]: the offline authenticated collectors have no
 //! production providers. They establish no platform or clock qualification.
 use super::*;

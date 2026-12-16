@@ -1672,11 +1672,11 @@ local token configuration.
 
 ## Managed tenant deployments (intent only, opt-in, off by default)
 
-These admin routes record durable, idempotent tenant lifecycle intents in the
-control-state store. They do **not** provision, deploy, route or stop any
-Azure resource. A production ARM adapter is wired behind fail-closed gates,
-but the control worker refuses before any claim or cloud call in production,
-and there is no ACA-qualified behavior. The operator runbook and its local test evidence are
+Submitting an intent records it in the control-state store; it does not
+deploy or route the tenant. The separate control worker and
+`deliver-writer-key` can read live Azure state and dispatch a writer create
+when their respective gates pass. Neither activates a route. Automatic
+provisioning is not ACA-qualified. The operator runbook and its evidence are
 in [HA-ACA](HA-ACA.md#managed-tenant-deployments-local-intent-only-not-aca-qualified).
 
 The routes are off by default. Without
@@ -1687,26 +1687,26 @@ above) authenticated, well-formed requests answer 409
 reject a request before this check. Enabling them
 needs `VLITE_ADMIN_DIR` and an admin token, and refuses `--insecure-local` and
 `--durability none`. The server then holds the admin directory's lock, and
-`vlite-server tenant-deployment ...` (same contracts, offline) answers
+`vlite-server tenant-deployment ...` using that directory answers
 `admin_dir_busy`. Requests without admin credentials get
 401 `admin_auth_required`. `GET /v1/capabilities` reports
 `features.tenant_deployments: true` exactly when these routes are configured
-(`false` otherwise; older servers omit it). It says nothing about cloud
-execution, which stays refused. The dashboard keeps its Tenant deployments card
+(`false` otherwise; older servers omit it). This is not evidence of cloud
+execution or qualification. The dashboard keeps its Tenant deployments card
 locked unless the flag is `true`.
 
 | Route | Effect today |
 |-------|--------------|
-| `POST /v1/admin/tenant-deployments` | `create`: records the intent, creates unrouted tenant metadata and reserves the tenant (202, phase `reserved`). Cloud execution refuses (OD-002). |
+| `POST /v1/admin/tenant-deployments` | `create`: records the intent, creates unrouted tenant metadata and reserves the tenant (202, phase `reserved`). No deployment is dispatched by submission. |
 | `POST /v1/admin/tenant-deployments/{tenant}/readers` | Records a reader change (202, phase `accepted`, `observed.reserved: false`). Nothing runs it. |
 | `POST /v1/admin/tenant-deployments/{tenant}/retire` | Records a retirement naming `expected_receipt` (`data_disposition: "retain"` only). Nothing runs it. |
 | `POST /v1/admin/tenant-deployments/{tenant}/migrations` | **Excluded.** Records an unreserved intent that nothing runs. Migration is not implemented. Do not use it. |
 | `GET /v1/admin/tenant-deployment-operations` | Lists redacted operation status from records (not live Azure state), ascending by operation ID. `limit` is 1-100 (default 50); pass `next_after` back unchanged as the opaque `after` cursor for the next page (`null` means the last page). A legacy 32-character lowercase-hex operation ID is also accepted as `after`. |
 | `GET /v1/admin/tenant-deployment-operations/{operation}` | Status: `phase`, `next_step`, generation tokens, `desired` and `observed` from the records (not live Azure state). |
-| `POST /v1/admin/tenant-deployment-operations/{operation}/{action}` | `resume` (no-op, never cloud execution) and `cancel`. Every other action is refused (below). |
+| `POST /v1/admin/tenant-deployment-operations/{operation}/{action}` | `resume` (no-op, never cloud execution), `cancel` and credential delivery (below). |
 | `POST /v1/admin/tenant-deployment-operations/{operation}/ready` | Checks a create's writer readiness. Body `{"writer_app", "validator"}` only; the trust and authority files come from the server's `ready` configuration (409 `tenant_deployments_ready_not_configured` without it). An encrypted create is refused 409 `seed_key_provenance_unproven` unless its writer is the launch `deliver-writer-key` delivered for its verified published seed. Publishes only the pending validation admission and returns the proof with `activation.state: "refused"` (`serving_freshness_unproven`); it never routes the tenant. Without an explicit `validator_signer_file`, a control service holding `VLITE_ADMIN_DIR` custody creates one `validator-<tenant>` signer per tenant (create-only, never regenerated; 409 `validator_signer_custody_unproven` if its key or record is missing, foreign or tampered), signs with it, and returns its public `validator_key`; until that key is in the writer's bundle the proof stays `unauthenticated`. |
 | `POST /v1/admin/tenant-deployment-operations/{operation}/seed-writer` | Seeds a create's encrypted writer in the serving process, under the admin directory it already holds locked (no restart; the CLI verb is refused `admin_dir_busy` while it runs). Body `{"deployment_id"}` only; a deployment that does not link this path's create is 409 `deployment_operation_mismatch` before any change. Returns `writer_seed` (`deployment_id`, `operation_id`, `seed_lineage`, `seed_digest`, `destination_digest`, `install`, `activation`); a replay republishes the same seed. Sends nothing to ARM; `install` (OD-002) and `activation` are always refused. Audited with the authenticated administrator as actor. |
-| `POST /v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key` | Delivers a create's writer key in the serving process, under the same lock. Body `{"deployment_id"}` only, linking this path's create. At most once, sets the retained key as the one secret of the operation-bound writer app via an ARM client bound to the operation and the server's control target identity (422 `operation_request_invalid` without one). Refused 409 `create_primitive_unproven` before any ARM request without a qualified isolation boundary. Returns `writer_key_delivery` (`outcome` `dispatched` or `names_present`; `activation` always refused). |
+| `POST /v1/admin/tenant-deployment-operations/{operation}/deliver-writer-key` | Body `{"deployment_id"}` only, linking this path's create. Under the existing seed claim, can create the operation-bound writer app once with its retained key and, for a generated installer, its separate seed bundle. Requires the server's control target and live isolation proof. No declared boundary gives 409 `create_primitive_unproven`; a declared boundary can require ARM reads and fail `isolation_unproven` before the create. Returns `writer_key_delivery` (`outcome` `dispatched` or `names_present`; neither proves installation or activates a route). |
 
 Submission responses are 202 while the operation is not terminal; an
 identical retry of an ended operation returns 200 with its recorded state.
@@ -1757,7 +1757,15 @@ using tokens from the latest status. Results:
   `tenant_deployment_action_unknown`. Unknown operation: 404
   `operation_not_found`.
 * `resume` of a `present` reader change: 409 `pin_scope_unproven` (ITEM-008).
-* `cancel`: seals and releases a reserved, unactivated operation. It answers
+* `cancel`: requests cancellation, then attempts to seal and release the
+  unactivated reservation. It does not delete apps. A 409 `cleanup_pending`
+  can leave the cancellation recorded but unsealed (`cancelling`): reconcile
+  uncertain effects, outstanding app cleanup and lifecycle guards before
+  retrying. A recorded `deliver-writer-key` intent (key-only or installer)
+  keeps an unsealed cancellation `cleanup_pending` even with zero uncertain
+  steps: the operation cannot establish deletion of the writer. Neither
+  `names_present` nor a later 404 releases that reservation. This differs
+  from `observed.release_pending` after a seal. `cancel` answers
   409 `retirement_required` once activated and `operation_terminal` once
   ended, with one exception. If the release after the seal failed, the
   operation reads `cancelled` with `observed.reserved` true. A cancel with a
