@@ -18,6 +18,7 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -34,8 +35,15 @@ use crate::server::{
 
 const USAGE: &str = "vlite-server maintenance freeze|run|abort|discard|finalize|status --target-file <json> [--shared-key-file <path>] --operation-id <32 lowercase hex> [freeze only, both required: --expected-epoch <n> --expected-revision <32 lowercase hex>] [run, abort, finalize: --database <path>] [run only: --writer-stopped confirmed (required) --admin-dir <dir> --work-dir <dir on the database volume> --window HH:MM-HH:MM (UTC)] [run, abort: --encryption-key-file <path>] [discard only: --acknowledge-unarchived-loss discard (required)]; or: vlite-server maintenance scheduled --target-file <json> [--shared-key-file <path>] --database <path> --window HH:MM-HH:MM (UTC) [--admin-dir <dir>] [--work-dir <dir>] [--stop-timeout-seconds <n, default 900>] [--claim-timeout-seconds <n, default 900>] [--min-interval-hours <n, default 20>] [--encryption-key-file <path>]. An encrypted database needs its key for run, abort and scheduled: --encryption-key-file, VLITE_ENCRYPTION_KEY or VLITE_ENCRYPTION_KEY_HEX (exactly one)";
 const SCHEDULE_SCHEMA: &str = "vlite.maintenance-schedule/1";
-/// Seconds between probes while a scheduled run waits on the writer.
+/// Seconds between probes of the remote handoff while a scheduled run waits
+/// for the restarted writer's claim, and of a fenced writer's OS lock once
+/// it has been held for `PROMPT_FOR`.
 const POLL_SECONDS: u64 = 5;
+/// A fenced writer usually exits within seconds of its fence and its
+/// successor cannot start before the next probe sees it gone, so its local
+/// OS lock is probed this often for the first `PROMPT_FOR` of a wait.
+const PROMPT_POLL: Duration = Duration::from_millis(250);
+const PROMPT_FOR: Duration = Duration::from_secs(10);
 const JOURNAL_SCHEMA: &str = "vlite.maintenance-journal/1";
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
 
@@ -497,21 +505,41 @@ fn scheduled_command(
     scheduled(store, &options, now_ms)
 }
 
-/// Waits (polling) until `probe` holds or `timeout` seconds pass.
+/// Waits (polling) until `probe` holds or `timeout` seconds pass. It probes
+/// at once, then after each `interval` of the time waited so far, never
+/// sleeping past the timeout; a probe error ends the wait.
 fn wait_until(
     timeout: u64,
+    interval: fn(Duration) -> Duration,
     mut probe: impl FnMut() -> Result<bool, String>,
 ) -> Result<bool, String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout);
     loop {
         if probe()? {
             return Ok(true);
         }
-        if std::time::Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Ok(false);
         }
-        std::thread::sleep(std::time::Duration::from_secs(POLL_SECONDS));
+        std::thread::sleep(interval(now - started).min(deadline - now));
     }
+}
+
+/// Probe intervals for a fenced writer's local OS lock: prompt at first,
+/// then the remote cadence while it is still held.
+fn writer_interval(waited: Duration) -> Duration {
+    if waited < PROMPT_FOR {
+        PROMPT_POLL
+    } else {
+        Duration::from_secs(POLL_SECONDS)
+    }
+}
+
+/// Probe intervals for the remote handoff.
+fn remote_interval(_: Duration) -> Duration {
+    Duration::from_secs(POLL_SECONDS)
 }
 
 /// Whether no process holds the database's OS lock (a stopped writer).
@@ -712,7 +740,9 @@ fn drive(
         let original = suffixed(database, &format!(".pre-maintenance-{}", job.op));
         let gap = journal.step == Step::Installing && !present(database)? && present(&original)?;
         let probed = if gap { &original } else { database };
-        if !wait_until(options.stop_timeout, || writer_released(probed))? {
+        if !wait_until(options.stop_timeout, writer_interval, || {
+            writer_released(probed)
+        })? {
             return Err(fail(
                 "maintenance_writer_running",
                 "the fenced writer still holds the database lock; the next execution resumes, or abort",
@@ -731,7 +761,9 @@ fn drive(
     if matches!(journal.step, Step::Finalized | Step::Discarded) {
         return job.report(&journal).and_then(|r| finish(r, "done"));
     }
-    let consumed = wait_until(options.claim_timeout, || Ok(job.handoff()?.1.is_none()))?;
+    let consumed = wait_until(options.claim_timeout, remote_interval, || {
+        Ok(job.handoff()?.1.is_none())
+    })?;
     if !consumed {
         return job.status().and_then(|r| finish(r, "awaiting_writer"));
     }

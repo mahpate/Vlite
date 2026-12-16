@@ -1,6 +1,6 @@
 use super::*;
 use crate::server::{
-    cloud_backup::fake::{Fault, Op},
+    cloud_backup::fake::{Fault, Memory, Op},
     cloud_recovery::tests::{Env, setup_ha},
     writer_authority::tests::{OP, attached, enroll, serving_writer},
 };
@@ -496,6 +496,158 @@ fn pointer(env: &Env) -> Option<Schedule> {
         .map(|blob| serde_json::from_slice(&blob.bytes).unwrap())
 }
 
+/// The pointer a scheduled execution of `OP` records before it freezes.
+fn schedule_op(env: &Env) {
+    let store = attached(env).store;
+    let schedule = Schedule {
+        schema: SCHEDULE_SCHEMA.into(),
+        operation_id: OP.into(),
+        started_unix_ms: NOON,
+    };
+    let key = format!("{}maintenance/scheduled.json", store.prefix());
+    let body = serde_json::to_vec(&schedule).unwrap();
+    store.objects().put(&key, &body, Cond::Create).unwrap();
+}
+
+/// The fenced writer's own handle on the database, holding its OS lock.
+fn writer_lock(database: &Path) -> std::fs::File {
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(database)
+        .unwrap();
+    held.try_lock().unwrap();
+    held
+}
+
+/// Counts every later authority read until another hook replaces it.
+fn count_reads(
+    meta: &std::sync::Arc<Memory>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let again = meta.clone();
+    meta.hook(Op::Get, "authority.json", move || {
+        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        count_reads(&again, reads);
+    });
+}
+
+/// A fenced writer exiting just after a probe of its OS lock is seen
+/// promptly, not a whole remote poll later. The restarted writer's claim is
+/// still polled at the remote cadence, the wait ending at its timeout.
+#[test]
+fn scheduled_probes_the_writer_promptly_and_the_claim_at_the_remote_cadence() {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = |stop_timeout, claim_timeout| ScheduleOptions {
+        stop_timeout,
+        claim_timeout,
+        ..schedule_options(&database, None)
+    };
+    freeze(&env).unwrap();
+    schedule_op(&env);
+    let held = writer_lock(&database);
+    // Compaction's first journal write follows the probe that saw the exit.
+    let compacting = Arc::new(Mutex::new(None));
+    let seen = compacting.clone();
+    env.meta
+        .hook(Op::Put, &format!("maintenance/{OP}"), move || {
+            *seen.lock().unwrap() = Some(Instant::now());
+        });
+    let exit = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+        Instant::now()
+    });
+    let ready = tick(&env, &options(30, 0), NOON).unwrap();
+    let exited = exit.join().unwrap();
+    assert_eq!(ready["journal"]["step"], "ready", "{ready}");
+    let compacting = compacting.lock().unwrap().expect("compaction ran");
+    let noticed = compacting.saturating_duration_since(exited);
+    assert!(
+        noticed < Duration::from_secs(2),
+        "exit seen after {noticed:?}"
+    );
+    // Resumed waits for the claim, identical but for their timeout: one
+    // more second waited costs at most one more read of the handoff.
+    let mut awaited = Vec::new();
+    for claim_timeout in [0, 1] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        count_reads(&env.meta, reads.clone());
+        let started = Instant::now();
+        let waiting = tick(&env, &options(0, claim_timeout), NOON).unwrap();
+        assert_eq!(waiting["stage"], "awaiting_writer", "{waiting}");
+        awaited.push((reads.load(Ordering::SeqCst), started.elapsed()));
+    }
+    let [(once, _), (polled, waited)] = awaited[..] else {
+        unreachable!()
+    };
+    assert!(
+        polled <= once + 1,
+        "{polled} reads over a second, {once} at once"
+    );
+    assert!(
+        (Duration::from_secs(1)..Duration::from_secs(4)).contains(&waited),
+        "claim awaited for {waited:?}"
+    );
+}
+
+/// A writer still running at the stop timeout is refused then, not up to a
+/// whole poll later, with the database and the frozen handoff untouched; a
+/// failing probe is refused at once, not retried until the timeout.
+#[test]
+fn scheduled_refuses_a_writer_still_running_at_the_stop_timeout() {
+    use std::time::{Duration, Instant};
+    let (env, store, owner) = setup_ha();
+    let database = serving_writer(&env, &store, &owner);
+    let options = |stop_timeout| ScheduleOptions {
+        stop_timeout,
+        ..schedule_options(&database, None)
+    };
+    let source = sha(&database).unwrap().unwrap();
+    let held = writer_lock(&database);
+    let started = Instant::now();
+    let error = tick(&env, &options(1), NOON).unwrap_err();
+    let waited = started.elapsed();
+    drop(held);
+    assert_eq!(code(&error), "maintenance_writer_running", "{error}");
+    assert!(
+        (Duration::from_secs(1)..Duration::from_secs(4)).contains(&waited),
+        "refused after {waited:?}"
+    );
+    assert_eq!(sha(&database).unwrap().unwrap(), source);
+    let maintenance = store.read().unwrap().record.maintenance.unwrap();
+    assert_eq!(maintenance.state, MaintenanceState::Frozen);
+    let moved = env.dir.path().join("elsewhere.vlite");
+    std::fs::rename(&database, &moved).unwrap();
+    let started = Instant::now();
+    let error = tick(&env, &options(30), NOON).unwrap_err();
+    let waited = started.elapsed();
+    assert_eq!(code(&error), "maintenance_state_conflict", "{error}");
+    assert!(waited < Duration::from_secs(4), "refused after {waited:?}");
+    assert!(!database.exists());
+    assert_eq!(sha(&moved).unwrap().unwrap(), source);
+}
+
+/// Only the start of a wait on the writer's lock probes promptly; a lock
+/// held longer, and the remote handoff, are probed at the remote cadence.
+#[test]
+fn writer_probes_back_off_to_the_remote_cadence() {
+    let remote = Duration::from_secs(POLL_SECONDS);
+    assert_eq!(writer_interval(Duration::ZERO), PROMPT_POLL);
+    assert_eq!(writer_interval(PROMPT_FOR - PROMPT_POLL), PROMPT_POLL);
+    assert_eq!(writer_interval(PROMPT_FOR), remote);
+    assert_eq!(writer_interval(Duration::from_secs(900)), remote);
+    assert_eq!(remote_interval(Duration::ZERO), remote);
+}
+
 #[test]
 fn scheduled_waits_for_the_writer_then_compacts_and_finalizes() {
     let (env, store, owner) = setup_ha();
@@ -954,18 +1106,6 @@ fn scheduled_recovers_an_execution_that_crashed_before_the_freeze() {
 #[cfg(unix)]
 #[test]
 fn scheduled_resumes_the_install_gap_probing_the_preserved_original() {
-    // The pointer the execution recorded before it died.
-    fn schedule_op(env: &Env) {
-        let store = attached(env).store;
-        let schedule = Schedule {
-            schema: SCHEDULE_SCHEMA.into(),
-            operation_id: OP.into(),
-            started_unix_ms: NOON,
-        };
-        let key = format!("{}maintenance/scheduled.json", store.prefix());
-        let body = serde_json::to_vec(&schedule).unwrap();
-        store.objects().put(&key, &body, Cond::Create).unwrap();
-    }
     let (env, store, owner) = setup_ha();
     let database = serving_writer(&env, &store, &owner);
     let options = schedule_options(&database, None);
