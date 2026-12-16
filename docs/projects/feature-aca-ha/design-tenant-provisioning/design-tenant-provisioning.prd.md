@@ -5651,6 +5651,45 @@ principal. The writer alone reported the expected installation.
    during the overlap. `run` failed before compaction with
    `maintenance_database_invalid: database is already locked`.
 
-All three runs cleaned up. Local lock ordering is distinct from ACA init
+4. In `e89db054` the same 81 reader-round responses passed and both
+   journals finalized, but continuous sampling **failed**. The two gaps
+   between serving writer containers lasted 17.49 and 18.47 seconds.
+   Strictly inside them, 19 and 22 one-shot authenticated reads returned
+   the expected vector with reader headers. Across the full manual and
+   scheduled intervals, 66 and 67 requests returned HTTP 502. Each interval
+   also had one 200 without a usable reader position, for 135 gateway
+   fallbacks total. The first 502s were about ten seconds after the
+   respective freeze commands began, consistent with the reader's bound.
+   These observations include Docker orchestration and restart delays,
+   not just compaction time. They do not isolate a cause for every request.
+
+All four runs cleaned up. Local lock ordering is distinct from ACA init
 ordering, NFS exclusion and durability, principal isolation, successor
 authority and production freshness. No production gate changes.
+
+### 2026-12-16: ACA seed installer and main restart (ITEM-010, isolated)
+
+One no-ingress TEST app used the `aa558f78` image
+`sha256:f796e23d5bc40bcdfebce5b71b56ed17304bc36c9b7de5d3eb88af17fe802b66`,
+the generated synthetic bundle and key from the Linux export, and the
+Candidate C init command and mounts. This was a manually rendered probe
+with an `EmptyDir` data volume and a witness instead of a serving writer,
+not an actuator-created tenant. Only init mounted the Secret volume at
+`/run/vlite-seed` and received `VLITE_ENCRYPTION_KEY_HEX`. The generated
+installer uses `sealed::place_sealed` (exclusive final name, mode 0000
+until synced, then 0600), not the older `O_TMPFILE` path.
+
+On revision `ha-seedinit-46b476c--slel3t0`, the witness checked UID/GID
+10001, absence of the bundle mount, private single-link database, claim
+and completion, and the expected database and completion digests. It wrote
+a marker and exited. On the same replica it checked the files again and
+reported the matching marker. The main container was ready with one
+restart; init was terminated with zero restarts. Init logs were unavailable;
+this is evidence from the witness and replica state, not an observed
+installer CLI placement report. Do not assume a fresh init invocation for
+every main restart.
+
+The test reused the fixture identity without new grants. The disposable
+group was absent and the ten retained resource IDs unchanged at 05:20 UTC.
+This does not qualify NFS, replica replacement, same-owner exclusion, live
+signed writer observation, automatic provisioning or production HA.

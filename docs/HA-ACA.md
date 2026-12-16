@@ -1228,8 +1228,18 @@ writer and janitor on the prefix is upgraded and the cloud grant is qualified.
 Writer-storage mount exclusion is also not enforced (OD-006). Treat every
 permission statement here as a design requirement, not a verified property.
 
-**Local fault suites.** These run without Azure and are the only evidence for
-this surface:
+**Installer startup on ACA (TEST only).** An isolated `seed-install` init
+container read its generated bundle from a Secret volume and its key from
+an app secret. On the same replica, a non-root witness verified the database
+and completion digests before and after a main-container restart. The main
+restart count rose to one; the init restart count stayed at zero. Do not
+depend on init running again on every writer restart. This was an `EmptyDir`
+probe, not a serving writer or persistent storage qualification. The generated
+installer uses create-only sealed placement, not the generic `O_TMPFILE`
+installer. Neither this probe nor single-client NFS tests establish mount
+exclusion, recovery after node loss or production provisioning authority.
+
+**Local fault suites.** These run without Azure:
 
 | Command | Shows | Does not show |
 |---------|-------|---------------|
@@ -2054,8 +2064,16 @@ reclaim at least 64 KiB. The checks are:
 - deleted ids stay deleted;
 - the reader answers every reader-phase read itself, at the new epoch, which
   the reader-only `x-vlite-*` headers prove;
-- the gateway never falls back from the reader;
+- the gateway never falls back during each reader-check round;
 - the gateway and reader are never restarted.
+
+The rounds run **before and after** each cutover. They do not prove that
+reads stay available while the writer is down. During a separate local
+encrypted run, both rounds after maintenance passed, but continuous probes
+saw gateway 502s after the reader exhausted its 10-second freshness budget.
+Measure one-shot reads during the gap, verify the reader-only headers and
+check the fallback counter across the entire run. A running reader process
+or an eventual 200 from the writer is not enough.
 
 Gateway reads that follow a write may reach a reader that has not yet applied
 it. That reader lag is bounded by the reader staleness limit, so the fixture
