@@ -81,7 +81,7 @@ mod linux {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    fn open(memory: &Arc<Memory>, path: &Path) -> Deployments {
+    fn model_overlay(path: &Path) {
         // Unit fixtures can be on a CI container's overlay. Model only the
         // filesystem type; locking, inode, mode, bytes and sync are real.
         crate::server::cloud_recovery::clear_simulated_file_system();
@@ -94,6 +94,10 @@ mod linux {
                 (p == root).then_some(Ok(libc::EXT4_SUPER_MAGIC as u32))
             });
         }
+    }
+
+    fn open(memory: &Arc<Memory>, path: &Path) -> Deployments {
+        model_overlay(path);
         let lock = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -777,7 +781,10 @@ mod linux {
         served.app = crate::server::configured_routes(
             served.service.clone().with_tenant_deployments(d.clone()),
         );
+        // The filesystem seam is thread-local; writer_stage uses spawn_blocking.
+        let admin = dir.path().to_owned();
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .on_thread_start(move || model_overlay(&admin))
             .enable_all()
             .build()
             .unwrap();
@@ -842,14 +849,10 @@ mod linux {
             runtime.block_on(served.call("POST", &path(&id, "seed-writer"), Some(input)));
         assert_eq!((status, &again), (StatusCode::OK, &body));
 
-        let audited: String = fs::read_dir(served.directory.path())
-            .unwrap()
-            .filter_map(|entry| fs::read(entry.unwrap().path()).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .collect();
+        let audited = fs::read_to_string(served.directory.path().join("audit.jsonl")).unwrap();
         let published: Vec<Value> = audited
             .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|event| event["event"] == "tenant_writer_seed_published")
             .collect();
         // Each call is audited; the replay republishes the same seed.

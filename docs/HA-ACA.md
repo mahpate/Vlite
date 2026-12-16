@@ -1908,12 +1908,18 @@ pwsh $d -ConfigPath C:\private\ha-test.psd1 -Step finalize -OperationId $op -Exe
    `run` and `abort` refuse while any writer revision is active.
 3. `run` keeps the frozen file as `<db>.pre-maintenance-<op>`, compacts it
    with the identity-preserving primitive, verifies the candidate, installs
-   it and marks the handoff `Ready`.
+   it, journals the intended handoff (`publishing`) and marks the
+   authority `Ready`.
 4. `start-writer` activates the writer. Exactly one startup consumes `Ready`
    (single use), serves the compacted file under the same lineage and
    publishes a fresh archive base; readers roll over to it with the
    nondestructive same-claim baseline rollover.
 5. `finalize` removes the preserved original after the handoff was consumed.
+   Finalize before transferring again: the evidence is a writer in the
+   frozen epoch or a retained archive base from that epoch at or beyond
+   the handed-off sequence. A later epoch alone can also follow `discard`
+   and is not proof. If neither witness remains, keep the original and
+   reconcile the operation; do not force cleanup.
 
 **Encrypted writers:** `run`, `abort` and `scheduled` read the database, so
 they need its key from exactly one of `--encryption-key-file`,
@@ -1963,8 +1969,29 @@ refuses; it never guesses. Exit 4 (`maintenance_unresolved`) means the
 outcome is unknown: rerun `status`, then the same phase. The driver reports
 an execution that outlives `TimeoutSeconds` as unknown, not failed.
 
+**Interrupted handoff:** `publishing` records the original or compacted
+file before a startup can claim it. Check both the journal and authority:
+
+- If still `Frozen`, retry the same phase with the same key. `run` verifies
+  the installed file against the recorded intent before retrying publication.
+- If `Ready`, the job reconciles the operation, frozen epoch, outcome,
+  sequence and digest without replacing the database. An older `installing`
+  journal without an outcome needs an exact, still visible compacted handoff.
+- If the writer already claimed it, use `finalize` after verifying the
+  successor. A scheduled execution can finalize directly from `publishing`
+  even if the last journal write failed. Never replay installation over a
+  serving writer.
+
+Use an upgraded maintenance Job for recovery. Older Jobs do not understand
+`publishing`; stop older executions before switching versions.
+
 **Back out:** before `start-writer`, `abort` reinstalls the original source
 and hands it off instead, so the original resumes after an aborted stop.
+It authenticates the saved source before withdrawing the candidate. A
+missing or incorrect key cannot replace a ready candidate. Withdrawal
+conditionally restores `Frozen` before any file moves; if interrupted here,
+keep writers stopped and retry `abort` with the same operation ID, even if
+the journal still says `ready`.
 `discard -AcknowledgeUnarchivedLoss` drops the handoff: the next start
 restores the archived base and loses unarchived writes. Never delete the
 journal, the preserved original or the authority record to clear a refusal.
@@ -2009,6 +2036,12 @@ first. Each execution:
 - records the operation in `<authority prefix>maintenance/scheduled.json`;
   any later execution resumes an unfinished operation, even outside the
   window.
+
+The writer-lock probe runs immediately, then every 250 ms for the first
+10 seconds and every 5 seconds thereafter. The remote claim check runs
+immediately and then every 5 seconds. Sleeps are capped at the remaining
+timeout; zero still probes once. These intervals do not change the reader
+staleness limit or guarantee a restart within it.
 
 If an execution stopped after saving the original but before installing
 the candidate, the active pathname can be absent. Only for a frozen

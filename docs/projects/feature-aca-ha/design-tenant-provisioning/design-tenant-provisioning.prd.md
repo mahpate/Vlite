@@ -5814,3 +5814,67 @@ into sampling; the successor launched at 11.501 seconds after two interim
 launches. Reader convergence at 12.156 seconds exceeded the unchanged
 10-second freshness budget. The five-second lock polling interval can
 delay progress by nearly another full interval after the writer stops.
+
+### 2026-12-16: Recoverable maintenance and bounded polling (ITEM-010, local)
+
+`6d2680c3` authenticates the preserved encrypted source before abort can
+replace the active candidate. The negative case previously returned an
+authentication error **after** replacement. `cecb1e61` journals `publishing`
+before exposing `Ready`; a lost journal update can now be reconciled
+without reinstalling a file a successor might have opened. Abort must
+conditionally withdraw the old handoff before switching files. Finalization
+requires a claimant in the frozen epoch or a retained archive base from
+that epoch reaching the handed-off sequence. Discard or a later epoch alone
+is insufficient. The recovery regressions failed before the correction,
+including the separate transfer case. `a262c81e` corrects the CLI expectation
+for an unreachable projection, not the clock requirement for a readable one.
+
+`9e430752` probes the local writer lock every 250 ms for the first ten
+seconds, then every five seconds. Remote claim polling remains at five
+seconds. With default writer rechecks and the same ten-second reader limit,
+the strict topology passed 23/23 manual and 55/55 scheduled reads, with no
+fallback. Scheduled convergence was 8.017 seconds rather than 12.156;
+nine requests completed entirely during scheduled writer downtime. This
+run does not bound ACA restart times.
+
+The same revision passed 4,690 Linux server-feature library tests (18
+ignored), ten Azurite integrations and 36 CLI cases. Independent Windows
+checks passed 61 maintenance/authority cases, the gateway CLI case, both
+supported S8 PowerShell hosts and 40 Python fixture tests. The shipped
+Linux image and native server are distinct builds. CI also exercised
+Rust 1.89 with all features: the in-process custody test must model the
+fixture's overlay filesystem on Tokio's blocking threads and parse only
+`audit.jsonl`, not concatenate unrelated directory entries. Both native
+and overlay custody suites passed all 43 cases after those test-only fixes.
+The six documented maintenance items were missing from the API inventory;
+the console guide exceeded the word budget. Neither check was relaxed.
+
+The earlier encrypted main-only control (`8b87089d`, 500 ms recheck)
+passed 200 one-shot probes. The first replacement-replica trial on
+`9e430752` passed 116 manual cutover probes but **failed** the subsequent
+read of vector 11. A host suspension and a 27,648-second clock adjustment
+overlapped the trial; the reader logged rollover to sequence 19 on wake.
+This trial neither verifies the new vector nor establishes
+behavior across suspension. Do not count it as a completed pair of cycles.
+
+Two fresh monitored runs of `9e430752` used the provisioning installer,
+encrypted archived writer, Azurite and pre-created successors, with a
+500 ms writer recheck and unchanged ten-second reader bound. Main-only
+restart passed 87 manual and 113 scheduled one-shot reads; replacement
+with installer replay passed 90 manual and 89 scheduled. Respectively
+13/12 and 22/22 requests completed entirely between serving writers.
+Neither run used gateway fallback or restarted the reader or gateway.
+Each also passed 81 explicit reader requests across epochs 1, 2 and 3,
+including the new vectors after each compaction. Both journals finalized
+with matching source/candidate sequences (18 manual, 32 scheduled).
+Independent checks confirmed marker locking, installed identity, cleanup
+and sample coverage. The largest clock-monitor gap was under 260 ms.
+
+These short local handoffs do not qualify multi-minute maintenance.
+`Frozen` alone does not prove that the last acknowledged write is in the
+archive. Renewing reader freshness during a long stop would require
+closing write admission, draining accepted writes, proving an exact final
+archive position and confirming that position independently on each reader
+while the write hold remains authoritative. Keep ordinary recovering
+observations unconfirmed. The reader-enabled gateway has no per-request
+writer selector; a reader response is not proof of a writer installation.

@@ -54,29 +54,24 @@ The server, not the console, enforces access:
 
 ## Dashboard administration walkthrough
 
-Super admins work in **Administration**. Its **Users & access** tab holds:
+Super admins: **Administration → Users & access**.
 
-- **Users:** create, update or delete super admin, editor and viewer accounts.
-  Editors and viewers see one tenant's collections and graphs, or all of them
-  (viewers read graphs only); **Graphs** and **Graph access** narrow graph use.
-  Temporary passwords must be changed at next sign-in.
-- **Tenants:** list tenants with their state, collection and vector counts, and
-  expand **Create a shared tenant** to create a namespace with an optional vector
-  limit (not a dedicated writer or reader). **Manage an existing tenant** holds
-  the lifecycle controls. **Show usage and API keys** lists
-  its collections, usage and key counts. **Save name and limit** renames it or
-  changes the limit; a lower limit keeps existing vectors but refuses new ones.
-  **Suspend** blocks the tenant's API keys over REST and gRPC, refuses new keys,
-  blocks its users' sign-in and ends their sessions; data stays. **Resume**
-  restores sign-in and unexpired, unrevoked keys. **Delete** needs the tenant's
-  collections and graphs dropped first; it blocks bound keys and removes the
-  tenant's user accounts. The same page holds **Dedicated ACA provisioning
-  (intent only)**: load operations, check or cancel one, and expand the forms for
-  dedicated creation, reader configuration, retirement or first-key delivery.
-  This is not a second dashboard. Dedicated requests still only record intent,
-  require `--tenant-deployments-file` and direct-server super-admin access, and
-  do not deploy or route ACA apps. Existing `#admin-tenant-deployments` links
-  open this part of **Tenants**.
+- **Users:** manage super admins, editors and viewers. Scope editors/viewers
+  to one tenant or all. **Graphs** and **Graph access** restrict graph use
+  (viewers read only). Change temporary passwords at next sign-in.
+- **Tenants:** check status, collections, vectors and keys. **Create a shared
+  tenant** adds a namespace, not dedicated replicas. Lowering its optional
+  vector limit under **Manage an existing tenant** blocks growth without
+  deleting data. **Suspend** disables
+  REST/gRPC keys, issuance and sign-in, ends sessions and retains data.
+  **Resume** restores sign-in and valid keys. Drop collections and graphs
+  before **Delete**, which blocks bound keys and removes tenant users.
+- **Dedicated ACA provisioning (intent only)** (`#admin-tenant-deployments`)
+  in **Tenants** requires direct-server super-admin access and
+  `--tenant-deployments-file`. Request creation, reader changes or retirement;
+  check or cancel operations and retrieve the first key. The panel neither
+  deploys nor routes apps. First-key delivery requires server-side
+  [`seed-writer`](HA-ACA.md#managed-tenant-deployments-local-intent-only-not-aca-qualified).
 - **API keys:** create, list, rotate with a grace period and revoke keys scoped
   to collections, graphs and operations. Optional limits: tenant ID, requests/s
   (`1..1000000`), total/per-collection vectors (`0..9007199254740991`).
