@@ -735,7 +735,8 @@ impl Profile {
         let template = at(body, &["properties", "template"])?.ok_or_else(seed_launch_invalid)?;
         // Candidate C: the only init container a seeded writer may declare
         // is exactly the product-generated seed installer of this create.
-        if at(template, &["initContainers"])?.is_some()
+        let installer = at(template, &["initContainers"])?.is_some();
+        if installer
             && seed_install_operation(body).as_deref()
                 != Some(secret_ref.split_once('@').map_or("", |(_, op)| op))
         {
@@ -756,12 +757,19 @@ impl Profile {
                 let path = at(mount, &["mountPath"])?
                     .and_then(Value::as_str)
                     .ok_or_else(seed_launch_invalid)?;
+                // Only the installer's writer has the generated startup
+                // token mount, which `seed_install_operation` pins exactly.
+                let token = installer && *mount == seed_token_mount();
                 if mount.as_object().map(|m| m.len()) != Some(2)
-                    || !matches!(path, "/data" | "/run/vlite")
+                    || !(matches!(path, "/data" | "/run/vlite") || token)
                     || !paths.insert(path)
                     || at(mount, &["volumeName"])?
                         .and_then(Value::as_str)
-                        .is_none_or(|name| name.is_empty() || name == SEED_INSTALL)
+                        .is_none_or(|name| {
+                            name.is_empty()
+                                || name == SEED_INSTALL
+                                || (installer && !token && name.eq_ignore_ascii_case(TOKEN_VOLUME))
+                        })
                 {
                     return Err(seed_launch_invalid());
                 }
@@ -781,24 +789,9 @@ impl Profile {
         }
         // An exhaustive argv grammar excludes create flags, key-file overrides,
         // shell evaluation and image-default CMD, not just a literal flag scan.
-        if at(container, &["args"])?
-            != Some(&serde_json::json!([
-                "/data/vectors.vlite",
-                "--serve-mode",
-                "writer",
-                "--bind",
-                "0.0.0.0:8080",
-                "--allow-remote",
-                "--gateway-trust-file",
-                "/run/vlite/trust.json",
-                "--durability",
-                "full",
-                "--authority-target-file",
-                "/run/vlite/archive-target.json",
-                "--archive-policy-file",
-                "/run/vlite/archive-policy.json"
-            ]))
-        {
+        // A generated installer's writer reads its one startup token from
+        // its generated projection (W-AUTH); a key-only launch is unchanged.
+        if at(container, &["args"])? != Some(&seed_launch_args(installer)) {
             return Err(seed_launch_invalid());
         }
         let env = match at(container, &["env"])? {
@@ -834,7 +827,9 @@ impl Profile {
                     }
                 }
                 "VLITE_AUTH_TOKEN" => {
-                    if entry.as_object().map(|e| e.len()) != Some(2)
+                    // An installer's writer has its one token source already.
+                    if installer
+                        || entry.as_object().map(|e| e.len()) != Some(2)
                         || !at(entry, &["secretRef"])?
                             .and_then(Value::as_str)
                             .is_some_and(secret_name)
@@ -1058,6 +1053,65 @@ pub(super) fn seed_install_volume(operation_id: &str) -> Option<Value> {
     }))
 }
 
+/// The file the startup token of a generated installer's writer is
+/// projected as, under [`READER_TOKEN_MOUNT`] ([`READER_TOKEN_FILE`]).
+const SEED_TOKEN_FILE: &str = "backend.token";
+
+/// The ACA secret carrying the inert startup token (W-AUTH) of
+/// `operation_id`'s installer-enabled writer: generation one,
+/// domain-separated from the key's and the bundle's names. Key delivery
+/// alone mints its value.
+pub(super) fn seed_token_name(operation_id: &str) -> Option<String> {
+    if !is_hex(operation_id, 32) {
+        return None;
+    }
+    let digest = sha256_hex(format!("vlite.seed-token/1\0{operation_id}").as_bytes());
+    Some(format!("t{}-g1", &digest[..16])).filter(|name| secret_name(name))
+}
+
+/// The exact startup token volume of `operation_id`'s installer-enabled
+/// writer: [`seed_token_name`] alone, projected as [`READER_TOKEN_FILE`].
+pub(super) fn seed_token_volume(operation_id: &str) -> Option<Value> {
+    Some(serde_json::json!({
+        "name": TOKEN_VOLUME,
+        "storageType": "Secret",
+        "secrets": [{"secretRef": seed_token_name(operation_id)?, "path": SEED_TOKEN_FILE}],
+    }))
+}
+
+/// The writer main's one mount of [`seed_token_volume`].
+pub(super) fn seed_token_mount() -> Value {
+    serde_json::json!({"volumeName": TOKEN_VOLUME, "mountPath": READER_TOKEN_MOUNT})
+}
+
+/// The pinned seeded writer argv; with `token`, the generated installer's
+/// writer additionally reads its one startup token through `--token-file`
+/// (W-AUTH, as `New-VLiteHaAppTemplate` orders it).
+pub(super) fn seed_launch_args(token: bool) -> Value {
+    let mut args = vec![
+        "/data/vectors.vlite",
+        "--serve-mode",
+        "writer",
+        "--bind",
+        "0.0.0.0:8080",
+        "--allow-remote",
+        "--gateway-trust-file",
+        "/run/vlite/trust.json",
+    ];
+    if token {
+        args.extend(["--token-file", READER_TOKEN_FILE]);
+    }
+    args.extend([
+        "--durability",
+        "full",
+        "--authority-target-file",
+        "/run/vlite/archive-target.json",
+        "--archive-policy-file",
+        "/run/vlite/archive-policy.json",
+    ]);
+    serde_json::json!(args)
+}
+
 /// The exact installer init container of `operation_id` for the writer
 /// container `main`: the same digest-pinned image and resources, the fixed
 /// `seed-install` verb, only the bound key secret, and only the writer's
@@ -1090,10 +1144,12 @@ pub(super) fn seed_install_init(operation_id: &str, main: &Value) -> Option<Valu
 
 /// The operation whose exact generated installer `body` declares: its one
 /// init container equals [`seed_install_init`] of the body's one container,
-/// its volumes hold [`seed_install_volume`] exactly once, and nothing else
-/// there is named for the installer or is a Secret volume. Any other
-/// declaration (a second or foreign init, any changed field, a spelling in
-/// another letter case) is `None`.
+/// its volumes hold [`seed_install_volume`] and [`seed_token_volume`]
+/// exactly once each, the main mounts the token volume exactly as
+/// [`seed_token_mount`] and never the bundle, and nothing else there is
+/// named for either or is a Secret volume. Any other declaration (a second
+/// or foreign init, any changed field, a spelling in another letter case, a
+/// launch without its token projection) is `None`.
 pub(super) fn seed_install_operation(body: &Value) -> Option<String> {
     let template = body.get("properties")?.get("template")?.as_object()?;
     let only = |key: &str| {
@@ -1114,54 +1170,71 @@ pub(super) fn seed_install_operation(body: &Value) -> Option<String> {
         return None;
     }
     let generated = seed_install_volume(operation)?;
+    let token = seed_token_volume(operation)?;
     let volumes = template.get("volumes")?.as_array()?;
+    let once = |want: &Value| volumes.iter().filter(|v| *v == want).count() == 1;
     let rest: Vec<Value> = volumes
         .iter()
-        .filter(|v| **v != generated)
+        .filter(|v| **v != generated && **v != token)
         .cloned()
         .collect();
     let named = |v: &Value| {
         v.as_object().is_some_and(|v| {
             v.iter().any(|(k, n)| {
                 k.eq_ignore_ascii_case("name")
-                    && n.as_str()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(SEED_INSTALL))
+                    && n.as_str().is_some_and(|n| {
+                        n.eq_ignore_ascii_case(SEED_INSTALL) || n.eq_ignore_ascii_case(TOKEN_VOLUME)
+                    })
             })
         })
     };
-    let main_mounts_bundle = main
-        .get("volumeMounts")
-        .and_then(Value::as_array)
-        .is_some_and(|m| m.iter().any(named_mount));
-    (volumes.len() == rest.len() + 1
+    let mounts = main.get("volumeMounts").and_then(Value::as_array);
+    let main_mounts_bundle = mounts.is_some_and(|m| m.iter().any(named_mount));
+    let mount = seed_token_mount();
+    let main_mounts_token = mounts.is_some_and(|m| {
+        let mut token = m.iter().filter(|m| {
+            names_volume(m, TOKEN_VOLUME)
+                || m.get("mountPath").and_then(Value::as_str) == Some(READER_TOKEN_MOUNT)
+        });
+        matches!((token.next(), token.next()), (Some(only), None) if *only == mount)
+    });
+    (once(&generated)
+        && once(&token)
+        && volumes.len() == rest.len() + 2
         && !rest.iter().any(named)
         && !secret_volume(&serde_json::json!({ "volumes": rest }))
-        && !main_mounts_bundle)
+        && !main_mounts_bundle
+        && main_mounts_token)
         .then(|| operation.to_owned())
 }
 
 fn named_mount(mount: &Value) -> bool {
+    names_volume(mount, SEED_INSTALL)
+}
+
+/// `mount` names volume `volume`, in any letter case.
+fn names_volume(mount: &Value, volume: &str) -> bool {
     mount.as_object().is_some_and(|m| {
         m.iter().any(|(k, n)| {
             k.eq_ignore_ascii_case("volumeName")
-                && n.as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(SEED_INSTALL))
+                && n.as_str().is_some_and(|n| n.eq_ignore_ascii_case(volume))
         })
     })
 }
 
-/// `value` with the exact generated installer volume of a body declaring
-/// [`seed_install_operation`] removed, for the secret screens only; any
-/// other body unchanged.
+/// `value` with the exact generated installer volumes (bundle and startup
+/// token) of a body declaring [`seed_install_operation`] removed, for the
+/// secret screens only; any other body unchanged.
 pub(super) fn without_seed_install_volume(body: &Value) -> Value {
     let mut screened = body.clone();
     if let Some(operation) = seed_install_operation(body)
         && let Some(generated) = seed_install_volume(&operation)
+        && let Some(token) = seed_token_volume(&operation)
         && let Some(volumes) = screened
             .pointer_mut("/properties/template/volumes")
             .and_then(Value::as_array_mut)
     {
-        volumes.retain(|v| *v != generated);
+        volumes.retain(|v| *v != generated && *v != token);
     }
     screened
 }

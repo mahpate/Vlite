@@ -1738,9 +1738,11 @@ mod linux {
         }
 
         /// Candidate C: a create declaring its own generated seed installer
-        /// receives, in its one create, the key and then exactly its bundle;
-        /// the journal binds the bundle digest and readiness provenance
-        /// requires the live app to still name exactly those two secrets.
+        /// receives, in its one create, the key, then exactly its bundle,
+        /// then its writer's freshly minted startup token (W-AUTH); the
+        /// journal binds the bundle digest (never the token) and readiness
+        /// provenance requires the live app to still name exactly those
+        /// three secrets on the retained launch.
         #[test]
         fn an_installer_create_sends_the_key_then_its_exact_bundle_once() {
             use crate::server::tenant_provisioning::seed::custody::delivery::provenance;
@@ -1814,13 +1816,41 @@ mod linux {
             );
             let body: Value =
                 serde_json::from_slice(arm.sent.borrow()[1].3.as_ref().unwrap()).unwrap();
+            let secrets = body["properties"]["configuration"]["secrets"]
+                .as_array()
+                .unwrap();
             assert_eq!(
-                body["properties"]["configuration"]["secrets"],
-                json!([
-                    {"name": name, "value": hex(&key)},
-                    {"name": bundle_name, "value": String::from_utf8(bundle.clone()).unwrap()}
-                ])
+                secrets[..2],
+                [
+                    json!({"name": name, "value": hex(&key)}),
+                    json!({"name": bundle_name, "value": String::from_utf8(bundle.clone()).unwrap()})
+                ]
             );
+            // Third, the writer's own startup token: generated for this one
+            // create, inert 64 lowercase hex, never the key, never stored.
+            let token_name = aca::seed_token_name(&id).unwrap();
+            assert_eq!(secrets.len(), 3);
+            assert_eq!(secrets[2].as_object().unwrap().len(), 2);
+            assert_eq!(secrets[2]["name"], json!(token_name));
+            let token = secrets[2]["value"].as_str().unwrap().to_owned();
+            assert!(
+                token.len() == 64
+                    && token
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    && token != hex(&key)
+            );
+            let main = &body["properties"]["template"]["containers"][0];
+            assert_eq!(main["args"], aca::seed_launch_args(true));
+            assert!(
+                !body["properties"]["template"]["initContainers"]
+                    .to_string()
+                    .contains(&token_name)
+            );
+            for stored in memory.names() {
+                let stored = memory.raw(&stored).unwrap();
+                assert!(!String::from_utf8_lossy(&stored).contains(&token));
+            }
             assert_eq!(
                 aca::seed_install_operation(&body).as_deref(),
                 Some(id.as_str())
@@ -1883,8 +1913,23 @@ mod linux {
                 .is_none()
             );
             assert!(p.observed(&live(&body)));
-            let mut key_only = live(&body);
+            let mut tokenless = live(&body);
+            tokenless["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            let mut key_only = tokenless.clone();
             key_only["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+            let mut swapped = live(&body);
+            swapped["properties"]["configuration"]["secrets"]
+                .as_array_mut()
+                .unwrap()
+                .swap(1, 2);
+            let mut unprojected = live(&body);
+            unprojected["properties"]["template"]["volumes"]
                 .as_array_mut()
                 .unwrap()
                 .pop();
@@ -1893,7 +1938,10 @@ mod linux {
                 .as_object_mut()
                 .unwrap()
                 .remove("initContainers");
+            assert!(!p.observed(&tokenless));
             assert!(!p.observed(&key_only));
+            assert!(!p.observed(&swapped));
+            assert!(!p.observed(&unprojected));
             assert!(!p.observed(&uninstalled));
 
             // A journal whose bundle digest differs is never provenance.

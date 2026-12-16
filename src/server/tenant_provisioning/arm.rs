@@ -181,8 +181,8 @@ impl ArmClient {
 
     /// [`Self::new`] for the writer key delivery transport
     /// ([`Self::key_delivery`]) only: a writer body may also declare the
-    /// exact generated seed installer's bundle volume
-    /// ([`aca::seed_install_operation`]), whose secret that transport alone
+    /// exact generated seed installer's bundle and startup token volumes
+    /// ([`aca::seed_install_operation`]), whose secrets that transport alone
     /// sends. Any other Secret volume is still refused, and the general PUT
     /// path still refuses such a body (no staged source).
     pub(super) fn for_key_delivery(
@@ -1633,9 +1633,19 @@ impl KeyDelivery<'_> {
                 expected
             });
         // Candidate C: a profile declaring the exact generated installer
-        // also receives its one bundle secret, second, by its bound name.
-        let bundle = aca::seed_install_operation(profile).and_then(|op| aca::seed_bundle_name(&op));
-        let count = if bundle.is_some() { 2 } else { 1 };
+        // also receives its one bundle secret, second, and its writer's one
+        // inert startup token (W-AUTH), third, each by its bound name.
+        let install = aca::seed_install_operation(profile)
+            .and_then(|op| Some((aca::seed_bundle_name(&op)?, aca::seed_token_name(&op)?)));
+        let bundle = install.as_ref().map(|(bundle, _)| bundle.as_str());
+        let token = install.as_ref().map(|(_, token)| token.as_str());
+        let count = if install.is_some() { 3 } else { 1 };
+        let hex64 = |value: &str| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        };
         let one = secrets
             .as_array()
             .filter(|s| s.len() == count)
@@ -1644,13 +1654,11 @@ impl KeyDelivery<'_> {
                 let name = secret.get("name")?.as_str()?;
                 let value = secret.get("value")?.as_str()?;
                 let key = !name.is_empty()
-                    && Some(name) != bundle.as_deref()
-                    && value.len() == 64
-                    && value
-                        .bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    && Some(name) != bundle
+                    && Some(name) != token
+                    && hex64(value)
                     && references(profile, name);
-                let installer = bundle.as_deref().is_none_or(|bundle| {
+                let installer = bundle.is_none_or(|bundle| {
                     s[1].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
                         o.get("name").and_then(Value::as_str) == Some(bundle)
                             && o.get("value").and_then(Value::as_str).is_some_and(|v| {
@@ -1659,7 +1667,16 @@ impl KeyDelivery<'_> {
                             && references(profile, bundle)
                     })
                 });
-                (key && installer).then_some(())
+                let startup = token.is_none_or(|token| {
+                    s[2].as_object().filter(|o| o.len() == 2).is_some_and(|o| {
+                        o.get("name").and_then(Value::as_str) == Some(token)
+                            && o.get("value")
+                                .and_then(Value::as_str)
+                                .is_some_and(|v| hex64(v) && v != value)
+                            && references(profile, token)
+                    })
+                });
+                (key && installer && startup).then_some(())
             });
         let matched = one.is_some() && expected.as_ref() == Some(&sent);
         wipe_value(&mut sent);
@@ -7077,10 +7094,14 @@ mod tests {
         let main = &mut template["containers"][0];
         main["resources"] = json!({"cpu": 0.5, "memory": "1Gi"});
         main["env"] = json!([{"name": "VLITE_ENCRYPTION_KEY_HEX", "secretRef": key}]);
-        main["volumeMounts"] = json!([{"volumeName": "data", "mountPath": "/data"}]);
+        main["volumeMounts"] = json!([
+            {"volumeName": "data", "mountPath": "/data"},
+            aca::seed_token_mount()
+        ]);
         template["volumes"] = json!([
             {"name": "data", "storageType": "AzureFile", "storageName": "tenant-data"},
-            aca::seed_install_volume(BOUND_OP).unwrap()
+            aca::seed_install_volume(BOUND_OP).unwrap(),
+            aca::seed_token_volume(BOUND_OP).unwrap()
         ]);
         template["initContainers"] =
             json!([aca::seed_install_init(BOUND_OP, &template["containers"][0]).unwrap()]);
@@ -7092,12 +7113,14 @@ mod tests {
     }
 
     /// An installer profile's one create carries exactly the bound key
-    /// first and the bound bundle second, nothing else and nothing larger.
+    /// first, the bound bundle second and its writer's distinct inert
+    /// startup token third, nothing else and nothing larger.
     #[test]
     fn key_delivery_of_an_installer_sends_exactly_the_key_and_its_bundle() {
         let id = bound_app();
         let (body, key) = installer_body();
         let bundle = aca::seed_bundle_name(BOUND_OP).unwrap();
+        let token = aca::seed_token_name(BOUND_OP).unwrap();
         let (listener, base) = bind();
         let fake = serve(
             listener,
@@ -7132,16 +7155,30 @@ mod tests {
         };
         let k = json!({"name": key, "value": SEED});
         let b = json!({"name": bundle, "value": "{\"schema\":\"x\"}"});
+        let t = json!({"name": token, "value": "f".repeat(64)});
         let large = "x".repeat(super::super::seed::install::MAX_BUNDLE + 1);
         for bad in [
             put(json!([k])),
-            put(json!([b, k])),
-            put(json!([k, b, {"name": "x", "value": SEED}])),
-            put(json!([k, {"name": bundle, "value": ""}])),
-            put(json!([k, {"name": bundle, "value": large}])),
-            put(json!([k, {"name": "b0000000000000000-g1", "value": "x"}])),
-            put(json!([k, {"name": bundle, "value": "x", "keyVaultUrl": "https://x"}])),
-            put(json!([{"name": bundle, "value": SEED}, b])),
+            put(json!([k, b])),
+            put(json!([b, k, t])),
+            put(json!([k, t, b])),
+            put(json!([k, b, t, {"name": "x", "value": SEED}])),
+            put(json!([k, {"name": bundle, "value": ""}, t])),
+            put(json!([k, {"name": bundle, "value": large}, t])),
+            put(json!([k, {"name": "b0000000000000000-g1", "value": "x"}, t])),
+            put(json!([k, {"name": bundle, "value": "x", "keyVaultUrl": "https://x"}, t])),
+            put(json!([{"name": bundle, "value": SEED}, b, t])),
+            // The token: missing, reusing the key, not 64 lowercase hex,
+            // misnamed, the reader's name, or with any other member.
+            put(json!([k, b, {"name": token, "value": SEED}])),
+            put(json!([k, b, {"name": token, "value": "F".repeat(64)}])),
+            put(json!([k, b, {"name": token, "value": "f".repeat(63)}])),
+            put(json!([k, b, {"name": token, "value": "{\"schema\":\"x\"}"}])),
+            put(json!([k, b, {"name": "t0000000000000000-g1", "value": "f".repeat(64)}])),
+            put(json!([k, b, {"name": "backend-token-g1", "value": "f".repeat(64)}])),
+            put(
+                json!([k, b, {"name": token, "value": "f".repeat(64), "keyVaultUrl": "https://x"}]),
+            ),
         ] {
             assert_eq!(
                 sent(&delivery, key_request(Method::PUT, &id, Some(&bad))),
@@ -7151,7 +7188,7 @@ mod tests {
         // Only the exact generated init container is sent: a changed,
         // foreign, extra, missing or respelled one is refused at ARM.
         let init = |edit: &dyn Fn(&mut Value)| {
-            let mut sent = put(json!([k, b]));
+            let mut sent = put(json!([k, b, t]));
             edit(&mut sent["properties"]["template"]);
             sent
         };
@@ -7186,7 +7223,7 @@ mod tests {
                 Err("writer_key_delivery_refused".into())
             );
         }
-        let good = put(json!([k, b]));
+        let good = put(json!([k, b, t]));
         assert_eq!(
             sent(&delivery, key_request(Method::PUT, &id, Some(&good)))
                 .unwrap()
@@ -7199,7 +7236,7 @@ mod tests {
             good
         );
 
-        // The same two secrets for a profile without the installer are refused.
+        // The same secrets for a profile without the installer are refused.
         let (listener, base) = bind();
         let fake = serve(
             listener,
@@ -7208,19 +7245,25 @@ mod tests {
         let mut plain = body.clone();
         let template = plain["properties"]["template"].as_object_mut().unwrap();
         template.remove("initContainers");
-        template["volumes"].as_array_mut().unwrap().pop();
+        template["volumes"].as_array_mut().unwrap().truncate(1);
+        template["containers"][0]["volumeMounts"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
         let arm = adapter(&base, vec![(id.clone(), plain.clone())], None)
             .with_bound_creates(BOUND_OP)
             .unwrap()
             .with_actuator(ACTUATOR);
         let delivery = arm.key_delivery(OWNER).unwrap();
         sent(&delivery, key_request(Method::GET, &id, None)).unwrap();
-        let mut two: Value = serde_json::from_slice(&tagged(&plain, OWNER).unwrap()).unwrap();
-        two["properties"]["configuration"]["secrets"] = json!([k, b]);
-        assert_eq!(
-            sent(&delivery, key_request(Method::PUT, &id, Some(&two))),
-            Err("writer_key_delivery_refused".into())
-        );
+        for secrets in [json!([k, b]), json!([k, b, t]), json!([k, t])] {
+            let mut extra: Value = serde_json::from_slice(&tagged(&plain, OWNER).unwrap()).unwrap();
+            extra["properties"]["configuration"]["secrets"] = secrets;
+            assert_eq!(
+                sent(&delivery, key_request(Method::PUT, &id, Some(&extra))),
+                Err("writer_key_delivery_refused".into())
+            );
+        }
         fake.finish();
     }
 
